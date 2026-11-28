@@ -218,12 +218,19 @@ fn build_sealed_tx_envelopes(
         }
         LoweredPayload::Weiroll { .. }
         | LoweredPayload::Makina { .. }
-        | LoweredPayload::Multicall3 { .. } => Ok(vec![SealedTxEnvelope {
-            to: request.target_address,
-            value: request.native_value,
-            nonce: request.nonce,
-            data: encoded_envelope.clone(),
-        }]),
+        | LoweredPayload::Multicall3 { .. } => {
+            if request.target_address.is_zero() {
+                return Err(LoweringError::InvalidCallSpec(
+                    "batched/VM target_address must be non-zero".to_owned(),
+                ));
+            }
+            Ok(vec![SealedTxEnvelope {
+                to: request.target_address,
+                value: request.native_value,
+                nonce: request.nonce,
+                data: encoded_envelope.clone(),
+            }])
+        }
     }
 }
 
@@ -339,7 +346,7 @@ fn prepare_calls_with_mandatory_guard<'a>(
     if uses_unpinned_or_runtime
         && matches!(
             request.target,
-            ExecutionTarget::Weiroll | ExecutionTarget::Makina { .. }
+            ExecutionTarget::Weiroll | ExecutionTarget::Makina { .. } | ExecutionTarget::Multicall3
         )
     {
         if !decoded.has_economic_bound() {
@@ -437,9 +444,10 @@ const AAVE_BORROW_SELECTOR: [u8; 4] = [0xa4, 0x15, 0xbc, 0xad];
 /// selector, and pinned address arguments). Returns `None` when `call`'s economic target cannot be
 /// derived from `call` itself (forcing `M2` fail-closed rejection with `E5005`).
 ///
-/// On batched/VM targets (`Weiroll`, `Makina`, `Multicall3`), `msg.sender` seen by invoked
-/// contracts (`ERC20.transfer`, `ERC20.approve`, `Permit2.approve`, Aave `supply`/`repay`/`withdraw`)
-/// is strictly `request.executor` (matching `request.sender` ONLY when `executor == sender`).
+/// On batched/VM targets (`Weiroll`, `Makina`, `Multicall3`), `LoweredBundle` seals
+/// `tx.to == request.target_address`, so `msg.sender` seen by invoked contracts (`ERC20.transfer`,
+/// `ERC20.approve`, `Permit2.approve`, Aave `supply`/`repay`/`withdraw`) is strictly
+/// `request.target_address` (failing closed when `request.target_address` is `Address::ZERO`).
 fn derive_call_economic_target(
     request: &LoweringRequest,
     policy: &LoweringPolicy,
@@ -449,9 +457,12 @@ fn derive_call_economic_target(
     let effective_caller = match request.target {
         ExecutionTarget::RawCalldata => request.sender,
         ExecutionTarget::Weiroll | ExecutionTarget::Makina { .. } | ExecutionTarget::Multicall3 => {
-            request.executor
+            request.target_address
         }
     };
+    if effective_caller.is_zero() {
+        return None;
+    }
     let selector = call.selector?;
     match (selector, arg_idx) {
         (ERC20_TRANSFER_SELECTOR, 1) => Some(DerivedCallTarget::Erc20Transfer {
