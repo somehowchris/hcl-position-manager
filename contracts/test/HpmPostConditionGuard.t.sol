@@ -5,6 +5,7 @@ import {
     HpmPostConditionGuard,
     IERC20View,
     IBeaconView,
+    IBeaconProxyView,
     IDiamondLoupeView,
     IAavePoolView,
     IComptrollerView
@@ -78,6 +79,54 @@ contract MockBeacon is IBeaconView {
 
     function implementation() external view override returns (address) {
         return _impl;
+    }
+}
+
+/// @notice Distinct Beacon proxy exposing a verified `beacon()` getter for inclusion-time binding.
+contract MockBeaconProxy is IBeaconProxyView {
+    address private _beacon;
+
+    constructor(address initialBeacon) {
+        _beacon = initialBeacon;
+    }
+
+    function setBeacon(address newBeacon) external {
+        _beacon = newBeacon;
+    }
+
+    function beacon() external view override returns (address) {
+        return _beacon;
+    }
+}
+
+/// @notice Opaque Beacon proxy without an on-chain beacon getter (like plain OZ BeaconProxy).
+contract MockOpaqueBeaconProxy {
+    address private immutable _BEACON;
+
+    constructor(address initialBeacon) {
+        _BEACON = initialBeacon;
+    }
+
+    fallback() external {
+        revert("opaque proxy: no beacon getter");
+    }
+}
+
+/// @notice Malformed proxy whose fallback succeeds with empty returndata (must fail closed).
+contract MockEmptyReturnProxy {
+    fallback() external {}
+}
+
+/// @notice Malformed proxy returning a 32-byte word with dirty upper 96 bits (non-canonical address).
+contract MockDirtyBeaconWordProxy {
+    uint256 private immutable _RAW_WORD;
+
+    constructor(address b) {
+        _RAW_WORD = (uint256(1) << 160) | uint256(uint160(b));
+    }
+
+    function beacon() external view returns (uint256) {
+        return _RAW_WORD;
     }
 }
 
@@ -182,7 +231,9 @@ contract HpmPostConditionGuardTest {
 
     address private constant ALICE = address(0xA11CE);
     address private constant ROUTER = address(0xB0B0);
+    address private constant UNDEPLOYED = address(0xDEAD);
     bytes4 private constant SWAP_SELECTOR = bytes4(keccak256("swapExactTokenForToken(uint256)"));
+    bytes32 private constant EMPTY_CODEHASH = keccak256("");
 
     HpmPostConditionGuard private guard;
     MockERC20 private tokenIn;
@@ -191,6 +242,11 @@ contract HpmPostConditionGuardTest {
     MockImplementationV1 private implV1;
     MockImplementationV2 private implV2;
     MockBeacon private beacon;
+    MockBeacon private alternateBeacon;
+    MockBeaconProxy private beaconProxy;
+    MockOpaqueBeaconProxy private opaqueBeaconProxy;
+    MockEmptyReturnProxy private emptyReturnProxy;
+    MockDirtyBeaconWordProxy private dirtyWordProxy;
     MockDiamond private diamond;
     MockAavePool private aavePool;
     MockComptroller private comptroller;
@@ -204,6 +260,11 @@ contract HpmPostConditionGuardTest {
         implV1 = new MockImplementationV1();
         implV2 = new MockImplementationV2();
         beacon = new MockBeacon(address(implV1));
+        alternateBeacon = new MockBeacon(address(implV2));
+        beaconProxy = new MockBeaconProxy(address(beacon));
+        opaqueBeaconProxy = new MockOpaqueBeaconProxy(address(beacon));
+        emptyReturnProxy = new MockEmptyReturnProxy();
+        dirtyWordProxy = new MockDirtyBeaconWordProxy(address(beacon));
         diamond = new MockDiamond();
         diamond.setFacet(SWAP_SELECTOR, address(implV1));
         aavePool = new MockAavePool();
@@ -261,6 +322,21 @@ contract HpmPostConditionGuardTest {
         }
     }
 
+    function _validBeaconCheck()
+        internal
+        view
+        returns (HpmPostConditionGuard.BeaconCodehashCheck memory)
+    {
+        return HpmPostConditionGuard.BeaconCodehashCheck({
+            proxy: address(beaconProxy),
+            expectedProxyHash: address(beaconProxy).codehash,
+            beaconLookupSelector: IBeaconProxyView.beacon.selector,
+            expectedBeacon: address(beacon),
+            expectedBeaconHash: address(beacon).codehash,
+            expectedImplHash: address(implV1).codehash
+        });
+    }
+
     // -------------------------------------------------------------------------
     // 2. Codehash, Beacon & Diamond Facet Pinning (FC-02)
     // -------------------------------------------------------------------------
@@ -274,9 +350,7 @@ contract HpmPostConditionGuardTest {
 
         HpmPostConditionGuard.BeaconCodehashCheck[] memory beaconChecks =
             new HpmPostConditionGuard.BeaconCodehashCheck[](1);
-        beaconChecks[0] = HpmPostConditionGuard.BeaconCodehashCheck({
-            beacon: address(beacon), expectedImplHash: address(implV1).codehash
-        });
+        beaconChecks[0] = _validBeaconCheck();
 
         HpmPostConditionGuard.DiamondFacetCheck[] memory diamondChecks =
             new HpmPostConditionGuard.DiamondFacetCheck[](1);
@@ -331,6 +405,63 @@ contract HpmPostConditionGuardTest {
         guard.assertCodehashes(codeChecks, emptyB, emptyD);
     }
 
+    function testCodehashRevertsOnEmptyCodehashExpectedForContractAndFundedEoa() public {
+        HEVM.deal(ALICE, 1 ether);
+        require(ALICE.codehash == EMPTY_CODEHASH, "funded EOA must have EMPTY_CODEHASH");
+
+        HpmPostConditionGuard.CodehashCheck[] memory codeChecks =
+            new HpmPostConditionGuard.CodehashCheck[](1);
+        HpmPostConditionGuard.BeaconCodehashCheck[] memory emptyB =
+            new HpmPostConditionGuard.BeaconCodehashCheck[](0);
+        HpmPostConditionGuard.DiamondFacetCheck[] memory emptyD =
+            new HpmPostConditionGuard.DiamondFacetCheck[](0);
+
+        // Even though ALICE.codehash == keccak256(""), pinning EMPTY_CODEHASH MUST revert.
+        codeChecks[0] =
+            HpmPostConditionGuard.CodehashCheck({target: ALICE, expectedHash: EMPTY_CODEHASH});
+        HEVM.expectRevert(
+            abi.encodeWithSelector(HpmPostConditionGuard.InvalidExpectedCodehash.selector, ALICE)
+        );
+        guard.assertCodehashes(codeChecks, emptyB, emptyD);
+
+        codeChecks[0] = HpmPostConditionGuard.CodehashCheck({
+            target: address(implV1), expectedHash: EMPTY_CODEHASH
+        });
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.InvalidExpectedCodehash.selector, address(implV1)
+            )
+        );
+        guard.assertCodehashes(codeChecks, emptyB, emptyD);
+    }
+
+    function testCodehashRevertsOnEmptyRuntimeTargetEoaAndUndeployed() public {
+        HEVM.deal(ALICE, 1 ether);
+
+        HpmPostConditionGuard.CodehashCheck[] memory codeChecks =
+            new HpmPostConditionGuard.CodehashCheck[](1);
+        HpmPostConditionGuard.BeaconCodehashCheck[] memory emptyB =
+            new HpmPostConditionGuard.BeaconCodehashCheck[](0);
+        HpmPostConditionGuard.DiamondFacetCheck[] memory emptyD =
+            new HpmPostConditionGuard.DiamondFacetCheck[](0);
+
+        codeChecks[0] = HpmPostConditionGuard.CodehashCheck({
+            target: ALICE, expectedHash: address(implV1).codehash
+        });
+        HEVM.expectRevert(
+            abi.encodeWithSelector(HpmPostConditionGuard.EmptyContractCode.selector, ALICE)
+        );
+        guard.assertCodehashes(codeChecks, emptyB, emptyD);
+
+        codeChecks[0] = HpmPostConditionGuard.CodehashCheck({
+            target: UNDEPLOYED, expectedHash: address(implV1).codehash
+        });
+        HEVM.expectRevert(
+            abi.encodeWithSelector(HpmPostConditionGuard.EmptyContractCode.selector, UNDEPLOYED)
+        );
+        guard.assertCodehashes(codeChecks, emptyB, emptyD);
+    }
+
     function testBeaconUpgradeBetweenQuoteAndInclusionRevertsFC02() public {
         bytes32 pinnedHash = address(implV1).codehash;
         beacon.upgradeTo(address(implV2));
@@ -339,9 +470,8 @@ contract HpmPostConditionGuardTest {
             new HpmPostConditionGuard.CodehashCheck[](0);
         HpmPostConditionGuard.BeaconCodehashCheck[] memory beaconChecks =
             new HpmPostConditionGuard.BeaconCodehashCheck[](1);
-        beaconChecks[0] = HpmPostConditionGuard.BeaconCodehashCheck({
-            beacon: address(beacon), expectedImplHash: pinnedHash
-        });
+        beaconChecks[0] = _validBeaconCheck();
+        beaconChecks[0].expectedImplHash = pinnedHash;
         HpmPostConditionGuard.DiamondFacetCheck[] memory emptyD =
             new HpmPostConditionGuard.DiamondFacetCheck[](0);
 
@@ -352,6 +482,212 @@ contract HpmPostConditionGuardTest {
                 address(implV2),
                 pinnedHash,
                 address(implV2).codehash
+            )
+        );
+        guard.assertCodehashes(emptyC, beaconChecks, emptyD);
+    }
+
+    function testBeaconProxyRepointRevertsFC02() public {
+        // Original beacon still points to implV1, but the execution proxy was repointed to
+        // alternateBeacon (pointing to implV2). Explicit proxy binding catches this drift!
+        beaconProxy.setBeacon(address(alternateBeacon));
+
+        HpmPostConditionGuard.CodehashCheck[] memory emptyC =
+            new HpmPostConditionGuard.CodehashCheck[](0);
+        HpmPostConditionGuard.BeaconCodehashCheck[] memory beaconChecks =
+            new HpmPostConditionGuard.BeaconCodehashCheck[](1);
+        beaconChecks[0] = _validBeaconCheck();
+        HpmPostConditionGuard.DiamondFacetCheck[] memory emptyD =
+            new HpmPostConditionGuard.DiamondFacetCheck[](0);
+
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.BeaconProxyMismatch.selector,
+                address(beaconProxy),
+                address(beacon),
+                address(alternateBeacon)
+            )
+        );
+        guard.assertCodehashes(emptyC, beaconChecks, emptyD);
+    }
+
+    function testBeaconProxyWithoutVerifiableLookupRevertsFailClosed() public {
+        HpmPostConditionGuard.CodehashCheck[] memory emptyC =
+            new HpmPostConditionGuard.CodehashCheck[](0);
+        HpmPostConditionGuard.BeaconCodehashCheck[] memory beaconChecks =
+            new HpmPostConditionGuard.BeaconCodehashCheck[](1);
+        HpmPostConditionGuard.DiamondFacetCheck[] memory emptyD =
+            new HpmPostConditionGuard.DiamondFacetCheck[](0);
+
+        // 1. Opaque proxy (no beacon() getter) reverts fail-closed.
+        beaconChecks[0] = HpmPostConditionGuard.BeaconCodehashCheck({
+            proxy: address(opaqueBeaconProxy),
+            expectedProxyHash: address(opaqueBeaconProxy).codehash,
+            beaconLookupSelector: IBeaconProxyView.beacon.selector,
+            expectedBeacon: address(beacon),
+            expectedBeaconHash: address(beacon).codehash,
+            expectedImplHash: address(implV1).codehash
+        });
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.BeaconProxyBindingUnverifiable.selector,
+                address(opaqueBeaconProxy),
+                IBeaconProxyView.beacon.selector
+            )
+        );
+        guard.assertCodehashes(emptyC, beaconChecks, emptyD);
+
+        // 2. Zero selector reverts fail-closed.
+        beaconChecks[0] = _validBeaconCheck();
+        beaconChecks[0].beaconLookupSelector = bytes4(0);
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.BeaconProxyBindingUnverifiable.selector,
+                address(beaconProxy),
+                bytes4(0)
+            )
+        );
+        guard.assertCodehashes(emptyC, beaconChecks, emptyD);
+
+        // 3. Proxy fallback returning empty bytes reverts fail-closed.
+        beaconChecks[0] = HpmPostConditionGuard.BeaconCodehashCheck({
+            proxy: address(emptyReturnProxy),
+            expectedProxyHash: address(emptyReturnProxy).codehash,
+            beaconLookupSelector: IBeaconProxyView.beacon.selector,
+            expectedBeacon: address(beacon),
+            expectedBeaconHash: address(beacon).codehash,
+            expectedImplHash: address(implV1).codehash
+        });
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.BeaconProxyBindingUnverifiable.selector,
+                address(emptyReturnProxy),
+                IBeaconProxyView.beacon.selector
+            )
+        );
+        guard.assertCodehashes(emptyC, beaconChecks, emptyD);
+
+        // 4. Proxy returning dirty upper 96 bits reverts fail-closed.
+        beaconChecks[0] = HpmPostConditionGuard.BeaconCodehashCheck({
+            proxy: address(dirtyWordProxy),
+            expectedProxyHash: address(dirtyWordProxy).codehash,
+            beaconLookupSelector: IBeaconProxyView.beacon.selector,
+            expectedBeacon: address(beacon),
+            expectedBeaconHash: address(beacon).codehash,
+            expectedImplHash: address(implV1).codehash
+        });
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.BeaconProxyBindingUnverifiable.selector,
+                address(dirtyWordProxy),
+                IBeaconProxyView.beacon.selector
+            )
+        );
+        guard.assertCodehashes(emptyC, beaconChecks, emptyD);
+
+        // 5. Proxy returning address(0) reverts fail-closed.
+        beaconProxy.setBeacon(address(0));
+        beaconChecks[0] = _validBeaconCheck();
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.BeaconProxyBindingUnverifiable.selector,
+                address(beaconProxy),
+                IBeaconProxyView.beacon.selector
+            )
+        );
+        guard.assertCodehashes(emptyC, beaconChecks, emptyD);
+    }
+
+    function testBeaconRevertsOnEmptyRuntimeAndEmptyExpectedCodehashes() public {
+        HEVM.deal(ALICE, 1 ether);
+
+        HpmPostConditionGuard.CodehashCheck[] memory emptyC =
+            new HpmPostConditionGuard.CodehashCheck[](0);
+        HpmPostConditionGuard.BeaconCodehashCheck[] memory beaconChecks =
+            new HpmPostConditionGuard.BeaconCodehashCheck[](1);
+        HpmPostConditionGuard.DiamondFacetCheck[] memory emptyD =
+            new HpmPostConditionGuard.DiamondFacetCheck[](0);
+
+        // Empty expected hashes rejected across proxy, beacon, and impl slots.
+        beaconChecks[0] = _validBeaconCheck();
+        beaconChecks[0].expectedProxyHash = EMPTY_CODEHASH;
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.InvalidExpectedCodehash.selector, address(beaconProxy)
+            )
+        );
+        guard.assertCodehashes(emptyC, beaconChecks, emptyD);
+
+        beaconChecks[0] = _validBeaconCheck();
+        beaconChecks[0].expectedBeaconHash = EMPTY_CODEHASH;
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.InvalidExpectedCodehash.selector, address(beacon)
+            )
+        );
+        guard.assertCodehashes(emptyC, beaconChecks, emptyD);
+
+        beaconChecks[0] = _validBeaconCheck();
+        beaconChecks[0].expectedImplHash = EMPTY_CODEHASH;
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.InvalidExpectedCodehash.selector, address(beacon)
+            )
+        );
+        guard.assertCodehashes(emptyC, beaconChecks, emptyD);
+
+        // EOA proxy rejected with EmptyContractCode.
+        beaconChecks[0] = _validBeaconCheck();
+        beaconChecks[0].proxy = ALICE;
+        HEVM.expectRevert(
+            abi.encodeWithSelector(HpmPostConditionGuard.EmptyContractCode.selector, ALICE)
+        );
+        guard.assertCodehashes(emptyC, beaconChecks, emptyD);
+
+        // Beacon upgraded to funded EOA (codehash == keccak256("")) rejected with EmptyContractCode.
+        beacon.upgradeTo(ALICE);
+        beaconChecks[0] = _validBeaconCheck();
+        HEVM.expectRevert(
+            abi.encodeWithSelector(HpmPostConditionGuard.EmptyContractCode.selector, ALICE)
+        );
+        guard.assertCodehashes(emptyC, beaconChecks, emptyD);
+
+        // Beacon upgraded to address(0) rejected with EmptyContractCode.
+        beacon.upgradeTo(address(0));
+        HEVM.expectRevert(
+            abi.encodeWithSelector(HpmPostConditionGuard.EmptyContractCode.selector, address(0))
+        );
+        guard.assertCodehashes(emptyC, beaconChecks, emptyD);
+    }
+
+    function testBeaconRevertsOnProxyOrBeaconCodehashDrift() public {
+        HpmPostConditionGuard.CodehashCheck[] memory emptyC =
+            new HpmPostConditionGuard.CodehashCheck[](0);
+        HpmPostConditionGuard.BeaconCodehashCheck[] memory beaconChecks =
+            new HpmPostConditionGuard.BeaconCodehashCheck[](1);
+        HpmPostConditionGuard.DiamondFacetCheck[] memory emptyD =
+            new HpmPostConditionGuard.DiamondFacetCheck[](0);
+
+        beaconChecks[0] = _validBeaconCheck();
+        beaconChecks[0].expectedProxyHash = address(implV2).codehash;
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.CodehashMismatch.selector,
+                address(beaconProxy),
+                address(implV2).codehash,
+                address(beaconProxy).codehash
+            )
+        );
+        guard.assertCodehashes(emptyC, beaconChecks, emptyD);
+
+        beaconChecks[0] = _validBeaconCheck();
+        beaconChecks[0].expectedBeaconHash = address(implV2).codehash;
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.CodehashMismatch.selector,
+                address(beacon),
+                address(implV2).codehash,
+                address(beacon).codehash
             )
         );
         guard.assertCodehashes(emptyC, beaconChecks, emptyD);
@@ -380,6 +716,56 @@ contract HpmPostConditionGuardTest {
                 pinnedHash,
                 address(implV2).codehash
             )
+        );
+        guard.assertCodehashes(emptyC, emptyB, diamondChecks);
+    }
+
+    function testDiamondFacetRevertsOnEmptyExpectedHashAndEmptyRuntime() public {
+        HEVM.deal(ALICE, 1 ether);
+
+        HpmPostConditionGuard.CodehashCheck[] memory emptyC =
+            new HpmPostConditionGuard.CodehashCheck[](0);
+        HpmPostConditionGuard.BeaconCodehashCheck[] memory emptyB =
+            new HpmPostConditionGuard.BeaconCodehashCheck[](0);
+        HpmPostConditionGuard.DiamondFacetCheck[] memory diamondChecks =
+            new HpmPostConditionGuard.DiamondFacetCheck[](1);
+
+        // 1. EMPTY_CODEHASH expected hash rejected.
+        diamondChecks[0] = HpmPostConditionGuard.DiamondFacetCheck({
+            diamond: address(diamond), selector: SWAP_SELECTOR, expectedFacetHash: EMPTY_CODEHASH
+        });
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.InvalidExpectedCodehash.selector, address(diamond)
+            )
+        );
+        guard.assertCodehashes(emptyC, emptyB, diamondChecks);
+
+        // 2. Diamond address itself is an EOA -> EmptyContractCode.
+        diamondChecks[0] = HpmPostConditionGuard.DiamondFacetCheck({
+            diamond: ALICE, selector: SWAP_SELECTOR, expectedFacetHash: address(implV1).codehash
+        });
+        HEVM.expectRevert(
+            abi.encodeWithSelector(HpmPostConditionGuard.EmptyContractCode.selector, ALICE)
+        );
+        guard.assertCodehashes(emptyC, emptyB, diamondChecks);
+
+        // 3. Facet resolved to funded EOA -> EmptyContractCode.
+        diamond.setFacet(SWAP_SELECTOR, ALICE);
+        diamondChecks[0] = HpmPostConditionGuard.DiamondFacetCheck({
+            diamond: address(diamond),
+            selector: SWAP_SELECTOR,
+            expectedFacetHash: address(implV1).codehash
+        });
+        HEVM.expectRevert(
+            abi.encodeWithSelector(HpmPostConditionGuard.EmptyContractCode.selector, ALICE)
+        );
+        guard.assertCodehashes(emptyC, emptyB, diamondChecks);
+
+        // 4. Unregistered selector returning address(0) -> EmptyContractCode.
+        diamond.setFacet(SWAP_SELECTOR, address(0));
+        HEVM.expectRevert(
+            abi.encodeWithSelector(HpmPostConditionGuard.EmptyContractCode.selector, address(0))
         );
         guard.assertCodehashes(emptyC, emptyB, diamondChecks);
     }
@@ -795,8 +1181,7 @@ contract HpmPostConditionGuardTest {
             HpmPostConditionGuard.CodehashCheck(address(implV1), address(implV1).codehash);
 
         b.beaconChecks = new HpmPostConditionGuard.BeaconCodehashCheck[](1);
-        b.beaconChecks[0] =
-            HpmPostConditionGuard.BeaconCodehashCheck(address(beacon), address(implV1).codehash);
+        b.beaconChecks[0] = _validBeaconCheck();
 
         b.diamondChecks = new HpmPostConditionGuard.DiamondFacetCheck[](1);
         b.diamondChecks[0] = HpmPostConditionGuard.DiamondFacetCheck(
