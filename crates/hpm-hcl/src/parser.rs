@@ -1,0 +1,978 @@
+//! Span-preserving `hcl-edit` CST parser with multi-block error recovery and raw numeric
+//! lexeme preservation (`SPEC-01 §2.2`, `HCL-001`).
+
+use hcl_edit::Span as HclSpan;
+use hcl_edit::expr::{BinaryOperator, Expression, ObjectKey, TraversalOperator, UnaryOperator};
+use hcl_edit::structure::{Attribute, Block, BlockLabel, Body, Structure};
+use hpm_domain::{
+    DiagCode, Diagnostic, DiagnosticEnvelope, DiagnosticLabel, FileId, FixApplicability,
+    Remediation, SourceFile, SourceSpan, TextEdit,
+};
+use smallvec::SmallVec;
+
+use crate::ast::{
+    AstArena, AttrId, AttrNode, BinaryOpKind, BlockId, BlockKind, BlockNode, ExprId, ExprKind,
+    ExprNode, LabelKind, LabelNode, ObjectEntry, ObjectKeyKind, TraversalOpKind, TraversalOpNode,
+    UnaryOpKind,
+};
+
+/// Result of Pass 1 + Pass 2: a flat-arena AST plus any syntax/lexeme diagnostics accumulated
+/// across all top-level blocks.
+#[derive(Debug)]
+pub struct ParseOutput {
+    /// Arena-backed parsed AST for all successfully parsed blocks.
+    pub arena: AstArena,
+    /// Accumulated syntax (`E0001`) and oversized-literal (`E0102`) diagnostics.
+    pub diagnostics: DiagnosticEnvelope,
+}
+
+/// Validates raw input bytes as UTF-8 and constructs a [`SourceFile`], emitting `E8003` on
+/// invalid UTF-8 (`SPEC-01 §2`).
+///
+/// # Errors
+///
+/// Returns a structured [`Diagnostic`] (`E8003` or `E8001` on capacity overflow) when `bytes`
+/// cannot be decoded as valid UTF-8.
+pub fn source_file_from_bytes(
+    file_id: FileId,
+    path: impl Into<String>,
+    bytes: &[u8],
+) -> Result<SourceFile, Diagnostic> {
+    let path_str = path.into();
+    let text = core::str::from_utf8(bytes).map_err(|err| {
+        Diagnostic::new(
+            DiagCode::E8003,
+            format!(
+                "file `{path_str}` contains invalid UTF-8 starting at byte {}",
+                err.valid_up_to()
+            ),
+        )
+        .with_help("re-encode the HCL source file as valid UTF-8")
+    })?;
+    SourceFile::new(file_id, path_str, text).map_err(|err| {
+        Diagnostic::new(
+            DiagCode::E8003,
+            format!("failed indexing source file: {err}"),
+        )
+    })
+}
+
+/// Parses an entire [`SourceFile`] using `hcl-edit` with top-level block error recovery.
+///
+/// A syntax error or oversized unquoted integer (`E0102`) inside one block NEVER aborts parsing
+/// of sibling blocks: every top-level block is parsed independently, exact UTF-8-safe byte spans
+/// are preserved relative to `source`, and all diagnostics are accumulated in canonical order.
+#[must_use]
+pub fn parse_source(source: &SourceFile) -> ParseOutput {
+    let mut arena = AstArena::new();
+    let mut diagnostics = DiagnosticEnvelope::new();
+
+    let text = source.text();
+    match hcl_edit::parser::parse_body(text) {
+        Ok(body) => {
+            lower_top_body(source, &body, 0, &mut arena, &mut diagnostics);
+        }
+        Err(full_err) => {
+            let full_err_offset = full_err.location().offset();
+            let full_diag = make_syntax_error_diag(source, 0, &full_err);
+            let chunks = split_top_level_chunks(text);
+            let mut full_err_covered = false;
+
+            for chunk in chunks {
+                let Some(slice) = text.get(chunk.start..chunk.end) else {
+                    continue;
+                };
+                if slice.trim().is_empty() {
+                    continue;
+                }
+                let before = diagnostics.diagnostics.len();
+                parse_chunk_with_recovery(source, chunk, &mut arena, &mut diagnostics);
+                let emitted = diagnostics.diagnostics.len() > before;
+                if emitted && chunk.start <= full_err_offset && full_err_offset <= chunk.end {
+                    full_err_covered = true;
+                }
+            }
+
+            if !full_err_covered {
+                diagnostics.push(full_diag);
+            }
+        }
+    }
+
+    diagnostics.sort_canonical();
+    ParseOutput { arena, diagnostics }
+}
+
+/// Half-open byte range of a single top-level block or statement chunk inside the source buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Chunk {
+    start: usize,
+    end: usize,
+    unclosed_brace: bool,
+}
+
+#[derive(Default)]
+struct DelimDepth {
+    brace: u32,
+    bracket: u32,
+    paren: u32,
+}
+
+impl DelimDepth {
+    const fn is_zero(&self) -> bool {
+        self.brace == 0 && self.bracket == 0 && self.paren == 0
+    }
+
+    const fn step(&mut self, b: u8) -> bool {
+        match b {
+            b'{' => self.brace = self.brace.saturating_add(1),
+            b'}' => {
+                self.brace = self.brace.saturating_sub(1);
+                return self.is_zero();
+            }
+            b'[' => self.bracket = self.bracket.saturating_add(1),
+            b']' => self.bracket = self.bracket.saturating_sub(1),
+            b'(' => self.paren = self.paren.saturating_add(1),
+            b')' => self.paren = self.paren.saturating_sub(1),
+            _ => {}
+        }
+        false
+    }
+}
+
+/// Splits `src` into top-level block/statement chunks while accurately respecting comments,
+/// quoted strings, `${...}` interpolations, heredocs, and nested braces/brackets/parens.
+fn split_top_level_chunks(src: &str) -> Vec<Chunk> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut chunks = Vec::new();
+
+    let mut pos = 0usize;
+    let mut chunk_start: Option<usize> = None;
+    let mut depth = DelimDepth::default();
+    let mut saw_equals_at_zero = false;
+
+    while pos < len {
+        let Some(&b) = bytes.get(pos) else {
+            break;
+        };
+
+        if b == b'#' || (b == b'/' && bytes.get(pos.saturating_add(1)) == Some(&b'/')) {
+            pos = advance_to_newline(bytes, pos);
+            continue;
+        }
+        if b == b'/' && bytes.get(pos.saturating_add(1)) == Some(&b'*') {
+            pos = advance_past_block_comment(bytes, pos);
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            if b == b'\n'
+                && depth.is_zero()
+                && saw_equals_at_zero
+                && let Some(start) = chunk_start.take()
+            {
+                chunks.push(Chunk {
+                    start,
+                    end: pos,
+                    unclosed_brace: false,
+                });
+                saw_equals_at_zero = false;
+            }
+            pos = pos.saturating_add(1);
+            continue;
+        }
+        if chunk_start.is_none() {
+            chunk_start = Some(pos);
+        }
+        if b == b'"' {
+            pos = advance_past_string(bytes, pos);
+            continue;
+        }
+        if b == b'<'
+            && bytes.get(pos.saturating_add(1)) == Some(&b'<')
+            && let Some(after_heredoc) = try_advance_heredoc(bytes, pos)
+        {
+            pos = after_heredoc;
+            continue;
+        }
+
+        if b == b'=' && depth.is_zero() {
+            saw_equals_at_zero = true;
+        }
+        let closed_block = depth.step(b);
+        pos = pos.saturating_add(1);
+        if closed_block && let Some(start) = chunk_start.take() {
+            chunks.push(Chunk {
+                start,
+                end: pos,
+                unclosed_brace: false,
+            });
+            saw_equals_at_zero = false;
+        }
+    }
+
+    if let Some(start) = chunk_start {
+        chunks.push(Chunk {
+            start,
+            end: len,
+            unclosed_brace: depth.brace > 0,
+        });
+    }
+    chunks
+}
+
+fn advance_to_newline(bytes: &[u8], mut pos: usize) -> usize {
+    while let Some(&b) = bytes.get(pos) {
+        if b == b'\n' {
+            break;
+        }
+        pos = pos.saturating_add(1);
+    }
+    pos
+}
+
+fn advance_past_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut pos = start.saturating_add(2);
+    while let Some(&b) = bytes.get(pos) {
+        if b == b'*' && bytes.get(pos.saturating_add(1)) == Some(&b'/') {
+            return pos.saturating_add(2);
+        }
+        pos = pos.saturating_add(1);
+    }
+    bytes.len()
+}
+
+fn advance_past_string(bytes: &[u8], start: usize) -> usize {
+    let mut pos = start.saturating_add(1);
+    let mut interp_depth = 0u32;
+    while let Some(&b) = bytes.get(pos) {
+        if b == b'\\' {
+            pos = pos.saturating_add(2);
+            continue;
+        }
+        if interp_depth == 0 {
+            if b == b'"' {
+                return pos.saturating_add(1);
+            }
+            if b == b'$' && bytes.get(pos.saturating_add(1)) == Some(&b'{') {
+                interp_depth = interp_depth.saturating_add(1);
+                pos = pos.saturating_add(2);
+                continue;
+            }
+        } else if b == b'{' {
+            interp_depth = interp_depth.saturating_add(1);
+        } else if b == b'}' {
+            interp_depth = interp_depth.saturating_sub(1);
+        } else if b == b'"' {
+            pos = advance_past_string(bytes, pos);
+            continue;
+        }
+        pos = pos.saturating_add(1);
+    }
+    bytes.len()
+}
+
+fn try_advance_heredoc(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start.saturating_add(2);
+    if bytes.get(pos) == Some(&b'-') {
+        pos = pos.saturating_add(1);
+    }
+    let marker_start = pos;
+    while let Some(&b) = bytes.get(pos) {
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+            pos = pos.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    if pos == marker_start {
+        return None;
+    }
+    let marker = bytes.get(marker_start..pos)?;
+    // Must be followed by optional spaces/CR then newline.
+    while let Some(&b) = bytes.get(pos) {
+        if b == b' ' || b == b'\t' || b == b'\r' {
+            pos = pos.saturating_add(1);
+        } else if b == b'\n' {
+            pos = pos.saturating_add(1);
+            break;
+        } else {
+            return None;
+        }
+    }
+    // Scan line-by-line until a line whose trimmed content equals `marker`.
+    while pos < bytes.len() {
+        let line_start = pos;
+        let line_end = advance_to_newline(bytes, pos);
+        let line = bytes.get(line_start..line_end)?;
+        let trimmed = trim_ascii_bytes(line);
+        let next = if line_end < bytes.len() {
+            line_end.saturating_add(1)
+        } else {
+            line_end
+        };
+        if trimmed == marker {
+            return Some(next);
+        }
+        pos = next;
+    }
+    Some(bytes.len())
+}
+
+const fn trim_ascii_bytes(mut slice: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = slice.split_first() {
+        if first.is_ascii_whitespace() {
+            slice = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = slice.split_last() {
+        if last.is_ascii_whitespace() {
+            slice = rest;
+        } else {
+            break;
+        }
+    }
+    slice
+}
+
+fn parse_chunk_with_recovery(
+    source: &SourceFile,
+    chunk: Chunk,
+    arena: &mut AstArena,
+    diagnostics: &mut DiagnosticEnvelope,
+) {
+    let text = source.text();
+    let Some(chunk_text) = text.get(chunk.start..chunk.end) else {
+        return;
+    };
+
+    match hcl_edit::parser::parse_body(chunk_text) {
+        Ok(body) => {
+            lower_top_body(source, &body, chunk.start, arena, diagnostics);
+        }
+        Err(err) => {
+            // If a missing closing brace caused two or more top-level blocks to merge into one
+            // chunk, recover by splitting on column-0 top-level block keywords.
+            if chunk.unclosed_brace {
+                let sub_splits = split_unclosed_top_blocks(chunk_text);
+                if sub_splits.len() > 1 {
+                    for (rel_s, rel_e) in sub_splits {
+                        let sub = Chunk {
+                            start: chunk.start.saturating_add(rel_s),
+                            end: chunk.start.saturating_add(rel_e),
+                            unclosed_brace: false,
+                        };
+                        parse_chunk_with_recovery(source, sub, arena, diagnostics);
+                    }
+                    return;
+                }
+            }
+
+            // First scan for oversized unquoted integers (> u64::MAX) which `hcl-edit` rejects at
+            // parse time; report each with `E0102` + machine-applicable fix-it!
+            let oversized = find_oversized_unquoted_integers(chunk_text);
+            if !oversized.is_empty() {
+                for (rel_s, rel_e) in oversized {
+                    let abs_s = chunk.start.saturating_add(rel_s);
+                    let abs_e = chunk.start.saturating_add(rel_e);
+                    let span = make_span(source.id(), abs_s, abs_e);
+                    let raw_digits = text.get(abs_s..abs_e).unwrap_or("");
+                    let lc = source.line_col(span.start);
+                    diagnostics.push(
+                        Diagnostic::new(
+                            DiagCode::E0102,
+                            format!(
+                                "unquoted integer literal `{raw_digits}` exceeds u64::MAX at {}:{}",
+                                lc.line, lc.col
+                            ),
+                        )
+                        .with_span(span)
+                        .with_label(DiagnosticLabel {
+                            span,
+                            message: "exceeds u64::MAX (18446744073709551615)".to_owned(),
+                            is_primary: true,
+                        })
+                        .with_help(
+                            "quote large 256-bit amounts via `raw(\"<digits>\", asset.<name>)` or `units(\"<decimal>\", asset.<name>)`",
+                        )
+                        .with_remediation(Remediation {
+                            message: "wrap oversized integer literal in `raw(...)`".to_owned(),
+                            edits: vec![TextEdit {
+                                span,
+                                replacement: format!("raw(\"{raw_digits}\", asset.<asset_name>)"),
+                            }],
+                            applicability: FixApplicability::MaybeIncorrect,
+                        }),
+                    );
+                }
+                return;
+            }
+
+            // Otherwise emit exact E0001 syntax error span mapped into `SourceFile`.
+            diagnostics.push(make_syntax_error_diag(source, chunk.start, &err));
+        }
+    }
+}
+
+fn make_syntax_error_diag(
+    source: &SourceFile,
+    base_offset: usize,
+    err: &hcl_edit::parser::Error,
+) -> Diagnostic {
+    let text = source.text();
+    let rel_offset = err.location().offset();
+    let abs_start = base_offset.saturating_add(rel_offset).min(text.len());
+    let safe_start = text.floor_char_boundary(abs_start);
+    let safe_end = next_char_boundary(text, safe_start);
+    let span = make_span(source.id(), safe_start, safe_end);
+    let lc = source.line_col(span.start);
+    Diagnostic::new(
+        DiagCode::E0001,
+        format!(
+            "HCL syntax error at line {}, column {}: {}",
+            lc.line,
+            lc.col,
+            err.message()
+        ),
+    )
+    .with_span(span)
+    .with_label(DiagnosticLabel {
+        span,
+        message: err.message().to_owned(),
+        is_primary: true,
+    })
+    .with_help("check block braces, attribute `=` assignments, and expression syntax")
+}
+
+/// Splits a chunk that had an unclosed `{` along column-0 top-level block headers so subsequent
+/// blocks still parse cleanly.
+fn split_unclosed_top_blocks(chunk_text: &str) -> Vec<(usize, usize)> {
+    const TOP_KEYWORDS: [&str; 22] = [
+        "workspace ",
+        "portfolio ",
+        "module ",
+        "input ",
+        "var ",
+        "locals ",
+        "locals{",
+        "asset ",
+        "contract ",
+        "risk_mandate ",
+        "read ",
+        "position ",
+        "template ",
+        "use ",
+        "output ",
+        "deposit ",
+        "update ",
+        "withdraw ",
+        "swap ",
+        "claim ",
+        "borrow ",
+        "repay ",
+    ];
+    const EXTRA_KEYWORDS: [&str; 2] = ["bridge ", "call "];
+
+    let mut cut_points = vec![0usize];
+    let bytes = chunk_text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes.get(i) == Some(&b'\n') {
+            let line_start = i.saturating_add(1);
+            if let Some(rest) = chunk_text.get(line_start..) {
+                let starts_top = TOP_KEYWORDS.iter().any(|kw| rest.starts_with(kw))
+                    || EXTRA_KEYWORDS.iter().any(|kw| rest.starts_with(kw));
+                if starts_top {
+                    cut_points.push(line_start);
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    cut_points.push(chunk_text.len());
+
+    let mut ranges = Vec::new();
+    for pair in cut_points.windows(2) {
+        if let [s, e] = *pair
+            && s < e
+        {
+            ranges.push((s, e));
+        }
+    }
+    ranges
+}
+
+/// Scans `chunk_text` outside comments and string literals for unquoted integer tokens exceeding
+/// `u64::MAX`, returning their relative `(start, end)` byte ranges.
+fn find_oversized_unquoted_integers(chunk_text: &str) -> Vec<(usize, usize)> {
+    let bytes = chunk_text.as_bytes();
+    let len = bytes.len();
+    let mut found = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < len {
+        let Some(&b) = bytes.get(pos) else {
+            break;
+        };
+        if b == b'#' || (b == b'/' && bytes.get(pos.saturating_add(1)) == Some(&b'/')) {
+            pos = advance_to_newline(bytes, pos);
+            continue;
+        }
+        if b == b'/' && bytes.get(pos.saturating_add(1)) == Some(&b'*') {
+            pos = advance_past_block_comment(bytes, pos);
+            continue;
+        }
+        if b == b'"' {
+            pos = advance_past_string(bytes, pos);
+            continue;
+        }
+        if b.is_ascii_digit() {
+            // Ensure not immediately preceded by identifier char, hex `0x`, or decimal `.`.
+            let prev = pos.checked_sub(1).and_then(|p| bytes.get(p).copied());
+            let part_of_ident_or_float =
+                prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == b'_' || p == b'.');
+            let start = pos;
+            while let Some(&d) = bytes.get(pos) {
+                if d.is_ascii_digit() {
+                    pos = pos.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            let next = bytes.get(pos).copied();
+            let is_float_or_hex =
+                next.is_some_and(|n| n == b'.' || n == b'e' || n == b'E' || n == b'x' || n == b'X');
+            if !part_of_ident_or_float
+                && !is_float_or_hex
+                && let Some(tok) = chunk_text.get(start..pos)
+                && tok.parse::<u64>().is_err()
+            {
+                found.push((start, pos));
+            }
+            continue;
+        }
+        pos = pos.saturating_add(1);
+    }
+
+    found
+}
+
+fn lower_top_body(
+    source: &SourceFile,
+    body: &Body,
+    base_offset: usize,
+    arena: &mut AstArena,
+    diagnostics: &mut DiagnosticEnvelope,
+) {
+    for structure in body {
+        match structure {
+            Structure::Block(block) => {
+                if let Some(block_id) = lower_block(source, block, base_offset, arena, diagnostics)
+                {
+                    arena.top_blocks.push(block_id);
+                }
+            }
+            Structure::Attribute(attr) => {
+                if let Some(attr_id) = lower_attr(source, attr, base_offset, arena, diagnostics) {
+                    arena.top_attrs.push(attr_id);
+                }
+            }
+        }
+    }
+}
+
+fn lower_block(
+    source: &SourceFile,
+    block: &Block,
+    base_offset: usize,
+    arena: &mut AstArena,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<BlockId> {
+    let ident_str = block.ident.as_str();
+    let ident_sym = match arena.intern(ident_str) {
+        Ok(s) => s,
+        Err(err) => {
+            diagnostics.push(Diagnostic::new(DiagCode::E0001, err.to_string()));
+            return None;
+        }
+    };
+    let kind = BlockKind::from_ident(ident_str, ident_sym);
+    let block_span = translate_span(source.id(), block.span(), base_offset);
+    let ident_span = translate_span(source.id(), block.ident.span(), base_offset);
+
+    let mut label_buf: SmallVec<[LabelNode; 2]> = SmallVec::new();
+    for label in &block.labels {
+        let (label_kind, raw_str) = match label {
+            BlockLabel::String(s) => (LabelKind::String, s.as_str()),
+            BlockLabel::Ident(i) => (LabelKind::Ident, i.as_str()),
+        };
+        let Ok(sym) = arena.intern(raw_str) else {
+            diagnostics.push(Diagnostic::new(
+                DiagCode::E0001,
+                "string pool capacity exceeded while interning block label",
+            ));
+            return None;
+        };
+        label_buf.push(LabelNode {
+            value: sym,
+            kind: label_kind,
+            span: translate_span(source.id(), label.span(), base_offset),
+        });
+    }
+    let labels = arena.push_labels(&label_buf).ok()?;
+
+    let mut attr_buf: SmallVec<[AttrId; 8]> = SmallVec::new();
+    let mut child_block_buf: SmallVec<[BlockId; 4]> = SmallVec::new();
+    for structure in &block.body {
+        match structure {
+            Structure::Attribute(attr) => {
+                if let Some(id) = lower_attr(source, attr, base_offset, arena, diagnostics) {
+                    attr_buf.push(id);
+                }
+            }
+            Structure::Block(nested) => {
+                if let Some(id) = lower_block(source, nested, base_offset, arena, diagnostics) {
+                    child_block_buf.push(id);
+                }
+            }
+        }
+    }
+
+    let attrs = arena.push_child_attrs(&attr_buf).ok()?;
+    let blocks = arena.push_child_blocks(&child_block_buf).ok()?;
+
+    arena
+        .push_block(BlockNode {
+            kind,
+            ident: ident_sym,
+            ident_span,
+            labels,
+            attrs,
+            blocks,
+            span: block_span,
+        })
+        .ok()
+}
+
+fn lower_attr(
+    source: &SourceFile,
+    attr: &Attribute,
+    base_offset: usize,
+    arena: &mut AstArena,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<AttrId> {
+    let key_sym = arena.intern(attr.key.as_str()).ok()?;
+    let key_span = translate_span(source.id(), attr.key.span(), base_offset);
+    let attr_span = translate_span(source.id(), attr.span(), base_offset);
+    let value = lower_expr(source, &attr.value, base_offset, arena, diagnostics)?;
+    arena
+        .push_attr(AttrNode {
+            key: key_sym,
+            key_span,
+            value,
+            span: attr_span,
+        })
+        .ok()
+}
+
+fn lower_expr(
+    source: &SourceFile,
+    expr: &Expression,
+    base_offset: usize,
+    arena: &mut AstArena,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<ExprId> {
+    let span = translate_span(source.id(), expr.span(), base_offset);
+    let kind = match expr {
+        Expression::Null(_) => ExprKind::Null,
+        Expression::Bool(b) => ExprKind::Bool(*b.value()),
+        Expression::Number(num) => lower_number_expr(source, num, span, arena)?,
+        Expression::String(s) => ExprKind::String(arena.intern(s.value()).ok()?),
+        Expression::StringTemplate(t) => {
+            ExprKind::TemplateString(arena.intern(&t.to_string()).ok()?)
+        }
+        Expression::HeredocTemplate(h) => {
+            ExprKind::TemplateString(arena.intern(&h.template.to_string()).ok()?)
+        }
+        Expression::Parenthesis(p) => {
+            return lower_expr(source, p.inner(), base_offset, arena, diagnostics);
+        }
+        Expression::Variable(v) => ExprKind::Var(arena.intern(v.as_str()).ok()?),
+        Expression::Array(arr) => lower_array_expr(source, arr, base_offset, arena, diagnostics)?,
+        Expression::Object(obj) => lower_object_expr(source, obj, base_offset, arena, diagnostics)?,
+        Expression::Traversal(trav) => {
+            lower_traversal_expr(source, trav, base_offset, arena, diagnostics)?
+        }
+        Expression::FuncCall(fc) => lower_func_call(source, fc, base_offset, arena, diagnostics)?,
+        Expression::Conditional(cond) => {
+            let c = lower_expr(source, &cond.cond_expr, base_offset, arena, diagnostics)?;
+            let t = lower_expr(source, &cond.true_expr, base_offset, arena, diagnostics)?;
+            let f = lower_expr(source, &cond.false_expr, base_offset, arena, diagnostics)?;
+            ExprKind::Conditional {
+                cond: c,
+                then_expr: t,
+                else_expr: f,
+            }
+        }
+        Expression::UnaryOp(u) => {
+            let inner = lower_expr(source, &u.expr, base_offset, arena, diagnostics)?;
+            let op = match *u.operator.value() {
+                UnaryOperator::Neg => UnaryOpKind::Neg,
+                UnaryOperator::Not => UnaryOpKind::Not,
+            };
+            ExprKind::Unary { op, expr: inner }
+        }
+        Expression::BinaryOp(b) => {
+            let lhs = lower_expr(source, &b.lhs_expr, base_offset, arena, diagnostics)?;
+            let rhs = lower_expr(source, &b.rhs_expr, base_offset, arena, diagnostics)?;
+            ExprKind::Binary {
+                op: map_binary_op(*b.operator.value()),
+                lhs,
+                rhs,
+            }
+        }
+        Expression::ForExpr(fe) => lower_for_expr(source, fe, base_offset, arena, diagnostics)?,
+    };
+
+    arena.push_expr(ExprNode { kind, span }).ok()
+}
+
+const fn map_binary_op(op: BinaryOperator) -> BinaryOpKind {
+    match op {
+        BinaryOperator::Eq => BinaryOpKind::Eq,
+        BinaryOperator::NotEq => BinaryOpKind::NotEq,
+        BinaryOperator::Less => BinaryOpKind::Less,
+        BinaryOperator::LessEq => BinaryOpKind::LessEq,
+        BinaryOperator::Greater => BinaryOpKind::Greater,
+        BinaryOperator::GreaterEq => BinaryOpKind::GreaterEq,
+        BinaryOperator::Plus => BinaryOpKind::Plus,
+        BinaryOperator::Minus => BinaryOpKind::Minus,
+        BinaryOperator::Mul => BinaryOpKind::Mul,
+        BinaryOperator::Div => BinaryOpKind::Div,
+        BinaryOperator::Mod => BinaryOpKind::Mod,
+        BinaryOperator::And => BinaryOpKind::And,
+        BinaryOperator::Or => BinaryOpKind::Or,
+    }
+}
+
+fn lower_array_expr(
+    source: &SourceFile,
+    arr: &hcl_edit::expr::Array,
+    base_offset: usize,
+    arena: &mut AstArena,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<ExprKind> {
+    let mut ids: SmallVec<[ExprId; 8]> = SmallVec::new();
+    for item in arr {
+        ids.push(lower_expr(source, item, base_offset, arena, diagnostics)?);
+    }
+    Some(ExprKind::Array(arena.push_expr_list(&ids).ok()?))
+}
+
+fn lower_object_expr(
+    source: &SourceFile,
+    obj: &hcl_edit::expr::Object,
+    base_offset: usize,
+    arena: &mut AstArena,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<ExprKind> {
+    let mut entries: SmallVec<[ObjectEntry; 8]> = SmallVec::new();
+    for (k, v) in obj {
+        let key_span = translate_span(source.id(), k.span(), base_offset);
+        let key = match k {
+            ObjectKey::Ident(id) => ObjectKeyKind::Ident(arena.intern(id.as_str()).ok()?),
+            ObjectKey::Expression(ke) => {
+                ObjectKeyKind::Expr(lower_expr(source, ke, base_offset, arena, diagnostics)?)
+            }
+        };
+        let value = lower_expr(source, v.expr(), base_offset, arena, diagnostics)?;
+        entries.push(ObjectEntry {
+            key,
+            key_span,
+            value,
+        });
+    }
+    Some(ExprKind::Object(arena.push_object_entries(&entries).ok()?))
+}
+
+fn lower_traversal_expr(
+    source: &SourceFile,
+    trav: &hcl_edit::expr::Traversal,
+    base_offset: usize,
+    arena: &mut AstArena,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<ExprKind> {
+    let root = lower_expr(source, &trav.expr, base_offset, arena, diagnostics)?;
+    let mut ops: SmallVec<[TraversalOpNode; 4]> = SmallVec::new();
+    for op in &trav.operators {
+        let op_span = translate_span(source.id(), op.span(), base_offset);
+        let op_kind = match op.value() {
+            TraversalOperator::GetAttr(ident) => {
+                TraversalOpKind::GetAttr(arena.intern(ident.as_str()).ok()?)
+            }
+            TraversalOperator::Index(idx_expr) => TraversalOpKind::Index(lower_expr(
+                source,
+                idx_expr,
+                base_offset,
+                arena,
+                diagnostics,
+            )?),
+            TraversalOperator::LegacyIndex(idx) => TraversalOpKind::LegacyIndex(*idx.value()),
+            TraversalOperator::AttrSplat(_) | TraversalOperator::FullSplat(_) => {
+                TraversalOpKind::Splat
+            }
+        };
+        ops.push(TraversalOpNode {
+            kind: op_kind,
+            span: op_span,
+        });
+    }
+    Some(ExprKind::Traversal {
+        root,
+        ops: arena.push_traversal_ops(&ops).ok()?,
+    })
+}
+
+fn lower_number_expr(
+    source: &SourceFile,
+    num: &hcl_edit::Formatted<hcl_edit::Number>,
+    span: SourceSpan,
+    arena: &mut AstArena,
+) -> Option<ExprKind> {
+    let raw_slice = source.slice(span).map(str::trim).filter(|s| !s.is_empty());
+    let raw_sym = if let Some(raw) = raw_slice {
+        arena.intern(raw).ok()?
+    } else {
+        arena.intern(&num.value().to_string()).ok()?
+    };
+
+    if let Some(value) = num.value().as_u64() {
+        return Some(ExprKind::Int {
+            value,
+            raw: raw_sym,
+        });
+    }
+    if let Some(signed) = num.value().as_i64() {
+        if let Ok(value) = u64::try_from(signed) {
+            return Some(ExprKind::Int {
+                value,
+                raw: raw_sym,
+            });
+        }
+        let mag = signed.unsigned_abs();
+        let inner = arena
+            .push_expr(ExprNode {
+                kind: ExprKind::Int {
+                    value: mag,
+                    raw: raw_sym,
+                },
+                span,
+            })
+            .ok()?;
+        return Some(ExprKind::Unary {
+            op: UnaryOpKind::Neg,
+            expr: inner,
+        });
+    }
+    Some(ExprKind::Float { raw: raw_sym })
+}
+
+fn lower_func_call(
+    source: &SourceFile,
+    fc: &hcl_edit::expr::FuncCall,
+    base_offset: usize,
+    arena: &mut AstArena,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<ExprKind> {
+    let ns = if let Some(first_ns) = fc.name.namespace.first() {
+        Some(arena.intern(first_ns.as_str()).ok()?)
+    } else {
+        None
+    };
+    let name = arena.intern(fc.name.name.as_str()).ok()?;
+    let name_span = translate_span(source.id(), fc.name.name.span(), base_offset);
+    let mut arg_ids: SmallVec<[ExprId; 4]> = SmallVec::new();
+    for arg in &fc.args {
+        arg_ids.push(lower_expr(source, arg, base_offset, arena, diagnostics)?);
+    }
+    let args = arena.push_expr_list(&arg_ids).ok()?;
+    Some(ExprKind::FuncCall {
+        ns,
+        name,
+        name_span,
+        args,
+    })
+}
+
+fn lower_for_expr(
+    source: &SourceFile,
+    fe: &hcl_edit::expr::ForExpr,
+    base_offset: usize,
+    arena: &mut AstArena,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<ExprKind> {
+    let key_var = match &fe.intro.key_var {
+        Some(k) => Some(arena.intern(k.as_str()).ok()?),
+        None => None,
+    };
+    let value_var = arena.intern(fe.intro.value_var.as_str()).ok()?;
+    let collection = lower_expr(
+        source,
+        &fe.intro.collection_expr,
+        base_offset,
+        arena,
+        diagnostics,
+    )?;
+    let key_expr = match &fe.key_expr {
+        Some(ke) => Some(lower_expr(source, ke, base_offset, arena, diagnostics)?),
+        None => None,
+    };
+    let value_expr = lower_expr(source, &fe.value_expr, base_offset, arena, diagnostics)?;
+    let cond = match &fe.cond {
+        Some(c) => Some(lower_expr(
+            source,
+            &c.expr,
+            base_offset,
+            arena,
+            diagnostics,
+        )?),
+        None => None,
+    };
+    Some(ExprKind::ForExpr {
+        key_var,
+        value_var,
+        collection,
+        key_expr,
+        value_expr,
+        cond,
+    })
+}
+
+fn translate_span(
+    file_id: FileId,
+    span: Option<core::ops::Range<usize>>,
+    base_offset: usize,
+) -> SourceSpan {
+    let Some(range) = span else {
+        return make_span(file_id, base_offset, base_offset);
+    };
+    let start = base_offset.saturating_add(range.start);
+    let end = base_offset.saturating_add(range.end);
+    make_span(file_id, start, end)
+}
+
+fn make_span(file_id: FileId, start: usize, end: usize) -> SourceSpan {
+    let s = u32::try_from(start).unwrap_or(u32::MAX);
+    let e = u32::try_from(end).unwrap_or(u32::MAX);
+    SourceSpan::new(file_id, s, e)
+}
+
+fn next_char_boundary(text: &str, start: usize) -> usize {
+    if start >= text.len() {
+        return text.len();
+    }
+    let candidate = start.saturating_add(1).min(text.len());
+    text.ceil_char_boundary(candidate)
+}

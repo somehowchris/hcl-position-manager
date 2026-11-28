@@ -15,9 +15,11 @@ context: |
   Non-Negotiable Engineering Constraints:
   1. Strict Idiomatic Rust: First-party ZERO `dyn` trait objects across all `hpm-*` crates & public
      interfaces (enforced via Clippy + `xtask no-dyn`; internal `dyn` in third-party deps like
-     `miette::Report` never leaked), minimal `Box`, minimal `clone`/`Copy`/`to_owned`, ZERO
-     panics/unwraps/expects/unchecked indexing. Executable plans MUST use the pure typed HCL
-     evaluator (NEVER Rhai, which boxes `dyn Variant`).
+     `miette::Report` never leaked), minimal `Box`, Allocation & Clone-Budget Discipline (`#148`:
+     `&'static str`/`Cow<'static, str>` error & DTO statics, `Arc<JsonAbi>`, `Arc<str>`/`SmolStr`
+     repeated IDs, borrowed scope layers, zero-alloc `.windows(2)` checks, `xtask alloc-budget`
+     telemetry), ZERO panics/unwraps/expects/unchecked indexing. Executable plans MUST use the pure
+     typed HCL evaluator (NEVER Rhai, which boxes `dyn Variant`).
   2. Execution Contract Invariant: Concrete backend lowering (`hpm-lowering`) MUST occur BEFORE
      local REVM simulation and BEFORE user approval. `hpm-exec` MUST verify byte-identity against
      the approved `ExecutionId` before signing.
@@ -46,6 +48,11 @@ context: |
   10. Local Minikube Full-Stack Deployment Gate: Final E2E deployment tests MUST run on local
       Minikube hosting `erpc`, DBs/PVCs, OTEL collector, `hpm-api`, background indexer/router,
       Next.js UI, and ephemeral Anvil fork smoke job, with manifests passing `kubeconform` + `trivy config`.
+  11. Permanent PR & Engineering Standards (`#60`, `.github/PULL_REQUEST_TEMPLATE.md`): Every PR from
+      PR #2 onward MUST include real Playwright/Chrome DevTools MCP before/after screenshots (visual
+      changes), Mermaid `flowchart` + `stateDiagram-v2` diagrams (methodological changes), transparent
+      pros/cons + radical simplification audit, peak hot-path performance engineering, and comparable
+      2 vCPU-pinned (`./bench/run-2vcpu.sh`) Criterion benchmark tables for critical business logic.
 
 rules:
   proposal:

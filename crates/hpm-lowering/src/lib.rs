@@ -1,0 +1,1425 @@
+//! Concrete backend lowering (`Weiroll`, `Makina`, `Multicall3`, `RawCalldata`), mandatory
+//! terminal `HpmPostConditionGuard` sealing (`FC-10`), and canonical BLAKE3 `ExecutionId` sealing
+//! (`ADR-016`, `SPEC-02 §3`, `FC-01`, `FC-03`, `FC-07`).
+//!
+//! Executes strictly **BEFORE** local REVM simulation (`hpm-sim`) and operator approval so that
+//! the simulated bytes, operator-approved `ExecutionId`/`approval_digest`, and broadcast
+//! transaction payload are cryptographically byte-identical.
+//!
+//! Zero first-party `dyn` trait objects (closed enum dispatch over [`ExecutionTarget`]), zero
+//! `unsafe`, zero floating-point types, and zero panics/`unwrap`/`expect`/`as` casts.
+
+pub mod error;
+pub mod guard;
+pub mod makina;
+pub mod multicall3;
+pub mod raw;
+pub mod seal;
+pub mod spec;
+pub mod weiroll;
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+use alloy_primitives::{Address, B256, U256};
+use alloy_sol_types::{SolCall, sol};
+use bytes::Bytes;
+use hpm_domain::{DiagCode, ExecutionTarget};
+use hpm_execution_ir::{
+    BackendCapFlags, IrError, LoweredBundle, LoweredPayload, PostConditionCommitment,
+    SealedCodePin, SealedDiamondFacetPin, SealedProxyExpectation, SealedTxEnvelope,
+    backend_capabilities,
+};
+use hpm_registry::ProxyKind;
+
+use crate::makina::lower_makina;
+use crate::multicall3::{encode_static_calldata, lower_multicall3};
+use crate::raw::lower_raw_calldata;
+
+/// Canonical schema version for lowered execution envelopes (`"1.0.0"`).
+pub const LOWERING_SCHEMA_VERSION: &str = hpm_domain::SCHEMA_VERSION;
+
+pub use error::{LoweringError, LoweringWarning};
+pub use guard::{
+    ALLOWLISTED_GUARD_SELECTORS, AaveHealthCheck, BalanceDeltaCheck, BalanceFloorCheck,
+    BeaconCodehashCheck, CodehashCheck, CompoundLiquidityCheck, DebtTokenCapCheck,
+    DecodedGuardChecks, DecodedGuardDetails, DiamondFacetCheck, MaxSpendCheck, PostConditionBundle,
+    ZeroAllowanceCheck, assertBalanceDeltasCall, assertBalanceFloorsCall, assertCodehashesCall,
+    assertDeadlineCall, assertLendingInvariantsCall, assertMaxSpendsCall, assertPostConditionsCall,
+    assertZeroAllowancesCall, build_assert_deadline_guard_spec,
+    build_assert_lending_invariants_call, build_assert_post_conditions_call,
+    build_post_condition_guard_spec, decode_and_verify_guard_calldata,
+    decode_and_verify_guard_details, is_allowlisted_guard_selector,
+};
+pub use makina::{
+    CaliberInstruction, CaliberSwapOrder, DebtPositionKind, MEDICI_V1_ODD_SENTINEL,
+    MakinaMerkleTree, MerkleOddPadding, compute_caliber_masked_state_hash, compute_commands_hash,
+    compute_makina_core_v2_leaf, compute_makina_leaf, compute_makina_x_leaf,
+    compute_masked_state_hash, compute_medici_v1_leaf, compute_merkle_root_from_proof,
+    compute_packed_address_array_hash, compute_slot_index_bitmap,
+    decode_caliber_account_for_position_return, decode_makina_x_account_for_position_return,
+    encode_caliber_account_for_position_calldata, encode_caliber_harvest_calldata,
+    encode_caliber_manage_flash_loan_calldata, encode_caliber_manage_position_calldata,
+    encode_makina_x_account_for_position_calldata, encode_medici_v1_calldata, hash_sorted_pair,
+    verify_merkle_proof,
+};
+pub use multicall3::{
+    ERC20_APPROVE_SELECTOR, ERC20_TRANSFER_FROM_SELECTOR, ERC20_TRANSFER_SELECTOR,
+    MULTICALL3_ADDRESS, Multicall3CallManifestEntry, encode_multicall3_envelope,
+    extract_multicall3_call_manifest, is_erc20_bool_return_selector,
+    verify_multicall3_batch_results_with_allowlist, verify_multicall3_erc20_return_data,
+    verify_multicall3_erc20_return_data_with_allowlist,
+};
+pub use seal::{
+    BroadcastReceiptStatus, SealedBundle, attach_sealed_to_atomic_bundle, compute_approval_digest,
+    compute_policy_proof_hash, seal_lowered_bundle, verify_execution_id_byte_identity,
+    verify_sealed_bundle_for_broadcast,
+};
+pub use spec::{
+    ArgMutability, AtomicityRequirement, CallArg, CallArgRole, CallFailureMode, CallKind,
+    CallerContextRequirement, GuardBoundTarget, LoweringCall, LoweringPolicy, LoweringRequest,
+    MAINNET_USDT_ADDRESS, MakinaContext, MakinaDispatchSpec, MakinaInstructionMetadata,
+    MakinaInstructionType, MakinaPairedAccounting, MakinaSwapOrderSpec, MutableSlotGuardBinding,
+    OptionalClaimPolicy, PostConditionGuardPolicy, PostConditionGuardSpec, ReturnCaptureMode,
+    ReturnDataShape, SafeErc20ReturnPolicy, UnpinnedSlotPolicy,
+};
+pub use weiroll::{
+    DecodedWeirollCommand, SlotCommitment, WEIROLL_ALLOWED_FLAGS_MASK, WEIROLL_CALLTYPE_MASK,
+    WEIROLL_DYNAMIC_SLOT_BIT, WEIROLL_END_OF_ARGS, WEIROLL_FLAG_EXTENDED_COMMAND,
+    WEIROLL_FLAG_TUPLE_RETURN, WEIROLL_FORBIDDEN_UNPINNED_BITS_MASK, WEIROLL_MAX_STATE_SLOTS,
+    WEIROLL_NO_OUTPUT, WEIROLL_RESERVED_SLOT, WeirollDialect, WeirollEncodedProgram,
+    abi_encode_weiroll_dynamic_bytes, compile_weiroll_program as encode_weiroll_program,
+    compile_weiroll_program_for_dialect, decode_weiroll_command_word, derive_canonical_arg_role,
+    encode_weiroll_command_word, validate_weiroll_command_word,
+    validate_weiroll_command_word_for_dialect, validate_weiroll_program,
+    validate_weiroll_program_for_dialect,
+};
+
+sol! {
+    /// Standard Weiroll VM entrypoint `execute(bytes32[] commands, bytes[] state)`.
+    function execute(bytes32[] commands, bytes[] state) external payable returns (bytes[]);
+}
+
+/// Lowers a [`LoweringRequest`] into a concrete, sealed [`SealedBundle`] via static closed-enum
+/// dispatch over [`ExecutionTarget`] (zero `dyn`).
+///
+/// Enforces:
+/// - `FC-10` mandatory terminal `HpmPostConditionGuard` `STATICCALL` inside the same reverting
+///   atomic transaction for all state-changing bundles (rejecting `RawCalldata` when required);
+/// - `BackendCapFlags` capability matrix checks (`E4005`);
+/// - `FC-03` canonical ABI role derivation, flag/selector/spender/recipient/numeric-bound pinning
+///   (`E5005`), and Enso `DELEGATECALL` rejection (`E4005`);
+/// - Makina slot-index MSB-first bitmap & pre-sim active Merkle root verification (`E5015`);
+/// - Multicall3 `allowFailure = false`, caller-context, zero-value optional claims, and ERC-20
+///   wrapper/return guards;
+/// - Exact native ETH conservation;
+/// - Canonical BLAKE3 [`hpm_domain::ExecutionId`] & `approval_digest` sealing (`FC-01`).
+///
+/// # Errors
+///
+/// Returns [`LoweringError`] on any guard, capability, availability, capacity, policy, or Merkle
+/// root check failure.
+pub fn lower_bundle(
+    request: &LoweringRequest,
+    policy: &LoweringPolicy,
+) -> Result<SealedBundle, LoweringError> {
+    let _span = tracing::debug_span!(
+        "hpm_lowering.lower_bundle",
+        bundle_id = request.bundle_id,
+        chain = %request.chain,
+        target = ?request.target,
+        call_count = request.calls.len(),
+    )
+    .entered();
+
+    let (effective_calls, active_guard) = prepare_calls_with_mandatory_guard(request, policy)?;
+
+    let (payload, encoded_envelope, warnings) = match request.target {
+        ExecutionTarget::Weiroll => lower_weiroll_target(request, &effective_calls, policy)?,
+        ExecutionTarget::Makina { dialect } => {
+            lower_makina(request, &effective_calls, dialect, policy)?
+        }
+        ExecutionTarget::Multicall3 => lower_multicall3(request, &effective_calls, policy)?,
+        ExecutionTarget::RawCalldata => lower_raw_calldata(request, policy)?,
+    };
+
+    let transactions = build_sealed_tx_envelopes(request, &payload, &encoded_envelope)?;
+    let mut required_boundaries = request.required_boundaries.clone();
+    required_boundaries.sort_unstable();
+    required_boundaries.dedup();
+    let mut sealed_code_pins = request.sealed_code_pins.clone();
+    sealed_code_pins.sort();
+    sealed_code_pins.dedup();
+
+    let postcondition_commitment = active_guard
+        .as_ref()
+        .map(|verified| build_postcondition_commitment(verified, &payload))
+        .transpose()?;
+
+    let bundle = LoweredBundle {
+        bundle_id: request.bundle_id,
+        program_id: request.program_id,
+        wave: request.wave,
+        chain: request.chain,
+        target: request.target,
+        sender: request.sender,
+        executor: request.executor,
+        target_address: request.target_address,
+        native_value: request.native_value,
+        nonce: request.nonce,
+        max_fee_per_gas: request.max_fee_per_gas,
+        max_priority_fee_per_gas: request.max_priority_fee_per_gas,
+        gas_limit: request.gas_limit,
+        block_ref: request.block_ref,
+        verified_codehashes: request.verified_codehashes.clone(),
+        verified_impl_codehashes: request.verified_impl_codehashes.clone(),
+        mandate_hash: request.mandate_hash,
+        expires_at_unix_secs: request.expires_at_unix_secs,
+        transactions,
+        required_boundaries: required_boundaries.clone(),
+        sealed_code_pins,
+        postcondition_commitment,
+        payload,
+    };
+
+    bundle.validate_sealed_invariants()?;
+
+    Ok(seal_lowered_bundle(
+        bundle,
+        required_boundaries,
+        encoded_envelope,
+        warnings,
+    ))
+}
+
+fn build_sealed_tx_envelopes(
+    request: &LoweringRequest,
+    payload: &LoweredPayload,
+    encoded_envelope: &Bytes,
+) -> Result<Vec<SealedTxEnvelope>, LoweringError> {
+    match payload {
+        LoweredPayload::RawCalldata { txs } => {
+            let mut out = Vec::with_capacity(txs.len());
+            for (idx, tx) in txs.iter().enumerate() {
+                let offset = u64::try_from(idx).map_err(|_| IrError::CapacityExceeded)?;
+                let nonce = request.nonce.checked_add(offset).ok_or_else(|| {
+                    LoweringError::InvalidCallSpec(
+                        "RawCalldata sequential nonce overflow".to_owned(),
+                    )
+                })?;
+                out.push(SealedTxEnvelope {
+                    to: tx.to,
+                    value: tx.value,
+                    nonce,
+                    data: tx.call_data.clone(),
+                });
+            }
+            Ok(out)
+        }
+        LoweredPayload::Weiroll { .. }
+        | LoweredPayload::Makina { .. }
+        | LoweredPayload::Multicall3 { .. } => {
+            if request.target_address.is_zero() {
+                return Err(LoweringError::InvalidCallSpec(
+                    "batched/VM target_address must be non-zero".to_owned(),
+                ));
+            }
+            Ok(vec![SealedTxEnvelope {
+                to: request.target_address,
+                value: request.native_value,
+                nonce: request.nonce,
+                data: encoded_envelope.clone(),
+            }])
+        }
+    }
+}
+
+struct VerifiedGuardContext<'a> {
+    spec: &'a PostConditionGuardSpec,
+    decoded: DecodedGuardChecks,
+    encoded_calldata: Bytes,
+}
+
+fn build_postcondition_commitment(
+    verified: &VerifiedGuardContext<'_>,
+    payload: &LoweredPayload,
+) -> Result<PostConditionCommitment, LoweringError> {
+    let guard_idx_usize = match payload {
+        LoweredPayload::Weiroll { commands, .. } | LoweredPayload::Makina { commands, .. } => {
+            let words_used = if verified.spec.guard_call.args.len() > 6 {
+                2usize
+            } else {
+                1usize
+            };
+            commands.len().checked_sub(words_used).ok_or_else(|| {
+                LoweringError::MissingMandatoryPostConditionGuard {
+                    code: DiagCode::E5001,
+                    detail: "empty Weiroll/Makina command list cannot seal terminal guard"
+                        .to_owned(),
+                }
+            })?
+        }
+        LoweredPayload::Multicall3 { calls } => calls.len().checked_sub(1).ok_or_else(|| {
+            LoweringError::MissingMandatoryPostConditionGuard {
+                code: DiagCode::E5001,
+                detail: "empty Multicall3 call list cannot seal terminal guard".to_owned(),
+            }
+        })?,
+        LoweredPayload::RawCalldata { .. } => {
+            return Err(LoweringError::UnsupportedCapability {
+                code: DiagCode::E4005,
+                target: ExecutionTarget::RawCalldata,
+                capability: "ATOMIC_POSTCONDITION_GUARD",
+                detail: "RawCalldata cannot commit an atomic terminal postcondition guard"
+                    .to_owned(),
+            });
+        }
+    };
+
+    let mandatory_guard_call_index =
+        u32::try_from(guard_idx_usize).map_err(|_| IrError::CapacityExceeded)?;
+    let checks_digest = PostConditionCommitment::compute_checks_digest(&verified.encoded_calldata);
+
+    Ok(PostConditionCommitment {
+        guard_address: verified.spec.guard_address,
+        mandatory_guard_call_index,
+        checks_digest,
+        min_output_check_count: verified.decoded.min_output_checks,
+        health_check_count: verified.decoded.health_checks,
+        codehash_pin_count: verified.decoded.codehash_pins,
+    })
+}
+
+/// Validates and appends the mandatory terminal `HpmPostConditionGuard` `STATICCALL` for any
+/// state-changing bundle (`FC-10`) and enforces `M2` on-chain economic bounds for any unpinned
+/// `MutableBounded` or numeric `RuntimeReturn` slot.
+fn prepare_calls_with_mandatory_guard<'a>(
+    request: &'a LoweringRequest,
+    policy: &LoweringPolicy,
+) -> Result<(Cow<'a, [LoweringCall]>, Option<VerifiedGuardContext<'a>>), LoweringError> {
+    let has_state_change = request
+        .calls
+        .iter()
+        .any(|c| c.call_kind != CallKind::StaticCall);
+    let uses_unpinned_or_runtime =
+        weiroll::bundle_uses_unpinned_or_runtime_numeric_slots(&request.calls);
+
+    if !has_state_change && !uses_unpinned_or_runtime {
+        return Ok((Cow::Borrowed(&request.calls), None));
+    }
+
+    if policy.post_condition_guard_policy == PostConditionGuardPolicy::AllowUnguardedSequential
+        && request.post_condition_guard.is_none()
+        && !uses_unpinned_or_runtime
+    {
+        return Ok((Cow::Borrowed(&request.calls), None));
+    }
+
+    // State-changing bundle under MandatoryForStateChanges (default): require atomic guard!
+    if request.target == ExecutionTarget::RawCalldata {
+        return Err(LoweringError::UnsupportedCapability {
+            code: DiagCode::E4005,
+            target: ExecutionTarget::RawCalldata,
+            capability: "ATOMIC_POSTCONDITION_GUARD",
+            detail: "RawCalldata cannot atomically revert earlier state-changing transactions on terminal HpmPostConditionGuard failure; use Weiroll, Makina, or Multicall3"
+                .to_owned(),
+        });
+    }
+
+    let Some(guard) = &request.post_condition_guard else {
+        return Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: "state-changing or unpinned/runtime-wired execution bundle MUST include a terminal HpmPostConditionGuard STATICCALL (FC-10 / M2)"
+                .to_owned(),
+        });
+    };
+
+    let (decoded_details, encoded_calldata) = validate_post_condition_guard_spec(guard)?;
+    let decoded = decoded_details.summary;
+    if has_state_change && !decoded.has_non_deadline_check() {
+        return Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: "state-changing HpmPostConditionGuard call cannot be deadline-only; include at least one balance, spend, lending, allowance, or codehash check (FC-10)"
+                .to_owned(),
+        });
+    }
+    if uses_unpinned_or_runtime
+        && matches!(
+            request.target,
+            ExecutionTarget::Weiroll | ExecutionTarget::Makina { .. } | ExecutionTarget::Multicall3
+        )
+    {
+        if !decoded.has_economic_bound() {
+            return Err(LoweringError::PolicyViolation {
+                code: DiagCode::E5005,
+                detail: "FC-03 / M2 violation: unpinned MutableBounded slot or numeric RuntimeReturn requires a pinned terminal HpmPostConditionGuard with non-vacuous economic bounds"
+                    .to_owned(),
+            });
+        }
+        verify_mutable_and_runtime_slot_bindings(request, policy, guard, &decoded_details)?;
+    }
+
+    // Avoid cloning when the caller already appended the exact identical terminal guard call
+    // (common for pre-signed Makina Merkle leaves whose leaf commits the terminal guard!).
+    let effective = if request.calls.last() == Some(&guard.guard_call) {
+        Cow::Borrowed(request.calls.as_slice())
+    } else {
+        let mut owned = Vec::with_capacity(request.calls.len().saturating_add(1));
+        owned.extend_from_slice(&request.calls);
+        owned.push(guard.guard_call.clone());
+        Cow::Owned(owned)
+    };
+    Ok((
+        effective,
+        Some(VerifiedGuardContext {
+            spec: guard,
+            decoded,
+            encoded_calldata,
+        }),
+    ))
+}
+
+/// Concrete economic target derived directly from a [`LoweringCall`] (its target contract,
+/// canonical ABI selector, and pinned address arguments) — NEVER trusted from arbitrary
+/// caller-declared `slot_bindings` alone (`M2` / `FC-03`).
+enum DerivedCallTarget {
+    Erc20Transfer {
+        token: Address,
+        recipient: Address,
+        spender: Address,
+    },
+    Erc20TransferFrom {
+        token: Address,
+        from: Address,
+        recipient: Address,
+    },
+    Approve {
+        token: Address,
+        spender: Address,
+        owner: Address,
+    },
+    Erc4626DepositOrMint {
+        vault: Address,
+        receiver: Address,
+    },
+    Erc4626WithdrawOrRedeem {
+        vault: Address,
+        owner: Address,
+    },
+    AaveSupplyOrRepay {
+        pool: Address,
+        asset: Address,
+        on_behalf_of: Address,
+        spender: Address,
+    },
+    AaveWithdraw {
+        pool: Address,
+        asset: Address,
+        recipient: Address,
+        account: Address,
+    },
+    AaveBorrow {
+        pool: Address,
+        on_behalf_of: Address,
+    },
+    PinnedArgDerived {
+        call_target: Address,
+        tokens: Vec<Address>,
+        recipients: Vec<Address>,
+        caller: Address,
+    },
+}
+
+const PERMIT2_APPROVE_SELECTOR: [u8; 4] = [0x87, 0x51, 0x7c, 0x45];
+const ERC4626_DEPOSIT_SELECTOR: [u8; 4] = [0x6e, 0x55, 0x3f, 0x65];
+const ERC4626_MINT_SELECTOR: [u8; 4] = [0x94, 0xbf, 0x80, 0x4d];
+const ERC4626_WITHDRAW_SELECTOR: [u8; 4] = [0xb4, 0x60, 0xaf, 0x94];
+const ERC4626_REDEEM_SELECTOR: [u8; 4] = [0xba, 0x08, 0x76, 0x52];
+const AAVE_SUPPLY_SELECTOR: [u8; 4] = [0x61, 0x7b, 0xa0, 0x37];
+const AAVE_WITHDRAW_SELECTOR: [u8; 4] = [0x69, 0x32, 0x8d, 0xec];
+const AAVE_REPAY_SELECTOR: [u8; 4] = [0x57, 0x3a, 0xde, 0x81];
+const AAVE_BORROW_SELECTOR: [u8; 4] = [0xa4, 0x15, 0xbc, 0xad];
+
+/// Derives the authoritative economic target directly from `call` (`call.target`, canonical ABI
+/// selector, and pinned address arguments). Returns `None` when `call`'s economic target cannot be
+/// derived from `call` itself (forcing `M2` fail-closed rejection with `E5005`).
+///
+/// On batched/VM targets (`Weiroll`, `Makina`, `Multicall3`), `LoweredBundle` seals
+/// `tx.to == request.target_address`, so `msg.sender` seen by invoked contracts (`ERC20.transfer`,
+/// `ERC20.approve`, `Permit2.approve`, Aave `supply`/`repay`/`withdraw`) is strictly
+/// `request.target_address` (failing closed when `request.target_address` is `Address::ZERO`).
+fn derive_call_economic_target(
+    request: &LoweringRequest,
+    policy: &LoweringPolicy,
+    call: &LoweringCall,
+    arg_idx: usize,
+) -> Option<DerivedCallTarget> {
+    let effective_caller = match request.target {
+        ExecutionTarget::RawCalldata => request.sender,
+        ExecutionTarget::Weiroll | ExecutionTarget::Makina { .. } | ExecutionTarget::Multicall3 => {
+            request.target_address
+        }
+    };
+    if effective_caller.is_zero() {
+        return None;
+    }
+    let selector = call.selector?;
+    match (selector, arg_idx) {
+        (ERC20_TRANSFER_SELECTOR, 1) => Some(DerivedCallTarget::Erc20Transfer {
+            token: call.target,
+            recipient: extract_pinned_address_arg(call, 0)?,
+            spender: effective_caller,
+        }),
+        (ERC20_TRANSFER_FROM_SELECTOR, 2) => Some(DerivedCallTarget::Erc20TransferFrom {
+            token: call.target,
+            from: extract_pinned_address_arg(call, 0)?,
+            recipient: extract_pinned_address_arg(call, 1)?,
+        }),
+        (ERC20_APPROVE_SELECTOR, 1) => Some(DerivedCallTarget::Approve {
+            token: call.target,
+            spender: extract_pinned_address_arg(call, 0)?,
+            owner: effective_caller,
+        }),
+        (PERMIT2_APPROVE_SELECTOR, 2) => Some(DerivedCallTarget::Approve {
+            token: extract_pinned_address_arg(call, 0)?,
+            spender: extract_pinned_address_arg(call, 1)?,
+            owner: effective_caller,
+        }),
+        (ERC4626_DEPOSIT_SELECTOR | ERC4626_MINT_SELECTOR, 0) => {
+            Some(DerivedCallTarget::Erc4626DepositOrMint {
+                vault: call.target,
+                receiver: extract_pinned_address_arg(call, 1)?,
+            })
+        }
+        (ERC4626_WITHDRAW_SELECTOR | ERC4626_REDEEM_SELECTOR, 0) => {
+            Some(DerivedCallTarget::Erc4626WithdrawOrRedeem {
+                vault: call.target,
+                owner: extract_pinned_address_arg(call, 2)?,
+            })
+        }
+        (AAVE_SUPPLY_SELECTOR, 1) => Some(DerivedCallTarget::AaveSupplyOrRepay {
+            pool: call.target,
+            asset: extract_pinned_address_arg(call, 0)?,
+            on_behalf_of: extract_pinned_address_arg(call, 2)?,
+            spender: effective_caller,
+        }),
+        (AAVE_REPAY_SELECTOR, 1) => Some(DerivedCallTarget::AaveSupplyOrRepay {
+            pool: call.target,
+            asset: extract_pinned_address_arg(call, 0)?,
+            on_behalf_of: extract_pinned_address_arg(call, 3)?,
+            spender: effective_caller,
+        }),
+        (AAVE_WITHDRAW_SELECTOR, 1) => Some(DerivedCallTarget::AaveWithdraw {
+            pool: call.target,
+            asset: extract_pinned_address_arg(call, 0)?,
+            recipient: extract_pinned_address_arg(call, 2)?,
+            account: effective_caller,
+        }),
+        (AAVE_BORROW_SELECTOR, 1) => Some(DerivedCallTarget::AaveBorrow {
+            pool: call.target,
+            on_behalf_of: extract_pinned_address_arg(call, 4)?,
+        }),
+        _ => derive_pinned_arg_target(call, selector, policy, effective_caller),
+    }
+}
+
+fn derive_pinned_arg_target(
+    call: &LoweringCall,
+    selector: [u8; 4],
+    policy: &LoweringPolicy,
+    caller: Address,
+) -> Option<DerivedCallTarget> {
+    let mut tokens = Vec::new();
+    let mut recipients = Vec::new();
+    for (i, arg) in call.args.iter().enumerate() {
+        let Some(addr) = extract_pinned_address_arg(call, i) else {
+            continue;
+        };
+        let declared_role = match arg {
+            CallArg::StaticWord { role, .. } => *role,
+            _ => continue,
+        };
+        let effective_role =
+            derive_canonical_arg_role(call.target, selector, i, policy).unwrap_or(declared_role);
+        match effective_role {
+            CallArgRole::TokenAddress => tokens.push(addr),
+            CallArgRole::Recipient => recipients.push(addr),
+            _ => {}
+        }
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    Some(DerivedCallTarget::PinnedArgDerived {
+        call_target: call.target,
+        tokens,
+        recipients,
+        caller,
+    })
+}
+
+fn binding_matches_derived_call(derived: &DerivedCallTarget, target: GuardBoundTarget) -> bool {
+    match derived {
+        DerivedCallTarget::PinnedArgDerived {
+            call_target,
+            tokens,
+            recipients,
+            caller,
+        } => match target {
+            GuardBoundTarget::OutputFloorOrDelta {
+                token: t,
+                account: a,
+                ..
+            } => {
+                tokens.contains(&t)
+                    && (recipients.contains(&a) || (recipients.is_empty() && a == *caller))
+            }
+            GuardBoundTarget::MaxSpend {
+                token: t,
+                account: a,
+                ..
+            }
+            | GuardBoundTarget::DebtCap {
+                debt_token: t,
+                account: a,
+                ..
+            } => tokens.contains(&t) && a == *caller,
+            GuardBoundTarget::HealthTarget {
+                market: m,
+                account: a,
+                ..
+            } => m == *call_target && a == *caller,
+        },
+        _ => binding_matches_canonical_call(derived, target),
+    }
+}
+
+fn binding_matches_canonical_call(derived: &DerivedCallTarget, target: GuardBoundTarget) -> bool {
+    match (derived, target) {
+        (
+            DerivedCallTarget::Erc20Transfer {
+                token,
+                spender: actor,
+                ..
+            }
+            | DerivedCallTarget::Approve {
+                token,
+                owner: actor,
+                ..
+            }
+            | DerivedCallTarget::AaveSupplyOrRepay {
+                asset: token,
+                spender: actor,
+                ..
+            }
+            | DerivedCallTarget::Erc20TransferFrom {
+                token, from: actor, ..
+            }
+            | DerivedCallTarget::Erc4626WithdrawOrRedeem {
+                vault: token,
+                owner: actor,
+            },
+            GuardBoundTarget::MaxSpend {
+                token: t,
+                account: a,
+                ..
+            },
+        ) => t == *token && a == *actor,
+        (
+            DerivedCallTarget::Erc20Transfer {
+                token, recipient, ..
+            }
+            | DerivedCallTarget::Erc20TransferFrom {
+                token, recipient, ..
+            }
+            | DerivedCallTarget::Erc4626DepositOrMint {
+                vault: token,
+                receiver: recipient,
+            }
+            | DerivedCallTarget::AaveWithdraw {
+                asset: token,
+                recipient,
+                ..
+            },
+            GuardBoundTarget::OutputFloorOrDelta {
+                token: t,
+                account: a,
+                ..
+            },
+        ) => t == *token && a == *recipient,
+        (
+            DerivedCallTarget::AaveSupplyOrRepay {
+                pool,
+                on_behalf_of: acct,
+                ..
+            }
+            | DerivedCallTarget::AaveBorrow {
+                pool,
+                on_behalf_of: acct,
+            }
+            | DerivedCallTarget::AaveWithdraw {
+                pool,
+                account: acct,
+                ..
+            },
+            GuardBoundTarget::HealthTarget {
+                market: m,
+                account: a,
+                ..
+            },
+        ) => m == *pool && a == *acct,
+        _ => false,
+    }
+}
+
+/// Enforces `M2` call-derived per-slot bound matching: EVERY unpinned `MutableBounded` or numeric
+/// `RuntimeReturn` argument MUST match an economic target derived directly from `call` itself AND
+/// be enforced by a matching non-vacuous decoded `HpmPostConditionGuard` check.
+fn verify_mutable_and_runtime_slot_bindings(
+    request: &LoweringRequest,
+    policy: &LoweringPolicy,
+    guard: &PostConditionGuardSpec,
+    decoded: &DecodedGuardDetails,
+) -> Result<(), LoweringError> {
+    for (call_idx, call) in request.calls.iter().enumerate() {
+        if call == &guard.guard_call {
+            continue;
+        }
+        for (arg_idx, arg) in call.args.iter().enumerate() {
+            match arg {
+                CallArg::StaticWord {
+                    mutability: ArgMutability::MutableBounded { min, max },
+                    ..
+                } => verify_mutable_slot_binding(
+                    request, policy, guard, decoded, call_idx, arg_idx, call, *min, *max,
+                )?,
+                CallArg::RuntimeReturn { .. } => {
+                    verify_runtime_return_binding(
+                        request, policy, guard, decoded, call_idx, arg_idx, call,
+                    )?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal M2 call-derived per-slot bound verification avoids wrapper allocation"
+)]
+fn verify_mutable_slot_binding(
+    request: &LoweringRequest,
+    policy: &LoweringPolicy,
+    guard: &PostConditionGuardSpec,
+    decoded: &DecodedGuardDetails,
+    call_idx: usize,
+    arg_idx: usize,
+    call: &LoweringCall,
+    min: U256,
+    max: U256,
+) -> Result<(), LoweringError> {
+    let Some(derived) = derive_call_economic_target(request, policy, call, arg_idx) else {
+        return Err(LoweringError::PolicyViolation {
+            code: DiagCode::E5005,
+            detail: format!(
+                "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} MutableBounded[{min}, {max}] economic target cannot be derived from call target & pinned ABI args"
+            ),
+        });
+    };
+
+    if let Some(binding) = guard
+        .slot_bindings
+        .iter()
+        .find(|b| b.call_index == call_idx && b.arg_index == arg_idx)
+    {
+        let bound_matches_interval = match binding.target {
+            GuardBoundTarget::OutputFloorOrDelta { min_bound, .. } => {
+                !min_bound.is_zero() && min_bound >= min
+            }
+            GuardBoundTarget::MaxSpend { max_bound, .. } => {
+                max_bound < U256::MAX && max_bound <= max
+            }
+            GuardBoundTarget::DebtCap { max_debt_bound, .. } => {
+                max_debt_bound < U256::MAX && max_debt_bound <= max
+            }
+            GuardBoundTarget::HealthTarget {
+                min_health_or_liquidity,
+                ..
+            } => !min_health_or_liquidity.is_zero(),
+        };
+        if binding_matches_derived_call(&derived, binding.target)
+            && bound_matches_interval
+            && decoded.satisfies_bound_target(binding.target)
+            && verify_derived_transfer_bounds(&derived, decoded, min, max)
+        {
+            return Ok(());
+        }
+        return Err(LoweringError::PolicyViolation {
+            code: DiagCode::E5005,
+            detail: format!(
+                "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} MutableBounded[{min}, {max}] binding {:?} does not match the call-derived economic target or lacks a non-vacuous HpmPostConditionGuard check",
+                binding.target
+            ),
+        });
+    }
+
+    if verify_derived_canonical_mutable(&derived, decoded, min, max) {
+        return Ok(());
+    }
+
+    Err(LoweringError::PolicyViolation {
+        code: DiagCode::E5005,
+        detail: format!(
+            "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} MutableBounded[{min}, {max}] lacks a matching non-vacuous HpmPostConditionGuard check covering the call-derived target"
+        ),
+    })
+}
+
+fn verify_runtime_return_binding(
+    request: &LoweringRequest,
+    policy: &LoweringPolicy,
+    guard: &PostConditionGuardSpec,
+    decoded: &DecodedGuardDetails,
+    call_idx: usize,
+    arg_idx: usize,
+    call: &LoweringCall,
+) -> Result<(), LoweringError> {
+    let Some(derived) = derive_call_economic_target(request, policy, call, arg_idx) else {
+        return Err(LoweringError::PolicyViolation {
+            code: DiagCode::E5005,
+            detail: format!(
+                "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} RuntimeReturn economic target cannot be derived from call target & pinned ABI args"
+            ),
+        });
+    };
+
+    if let Some(binding) = guard
+        .slot_bindings
+        .iter()
+        .find(|b| b.call_index == call_idx && b.arg_index == arg_idx)
+    {
+        if binding_matches_derived_call(&derived, binding.target)
+            && decoded.satisfies_bound_target(binding.target)
+        {
+            return Ok(());
+        }
+        return Err(LoweringError::PolicyViolation {
+            code: DiagCode::E5005,
+            detail: format!(
+                "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} RuntimeReturn binding {:?} does not match the call-derived economic target or lacks a non-vacuous HpmPostConditionGuard check",
+                binding.target
+            ),
+        });
+    }
+
+    if verify_derived_canonical_runtime(&derived, decoded) {
+        return Ok(());
+    }
+
+    Err(LoweringError::PolicyViolation {
+        code: DiagCode::E5005,
+        detail: format!(
+            "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} RuntimeReturn lacks a matching non-vacuous HpmPostConditionGuard check covering the call-derived target"
+        ),
+    })
+}
+
+fn verify_derived_transfer_bounds(
+    derived: &DerivedCallTarget,
+    decoded: &DecodedGuardDetails,
+    min: U256,
+    max: U256,
+) -> bool {
+    match derived {
+        DerivedCallTarget::Erc20Transfer {
+            token,
+            recipient,
+            spender,
+        }
+        | DerivedCallTarget::Erc20TransferFrom {
+            token,
+            from: spender,
+            recipient,
+        } => {
+            let floor_ok = min.is_zero()
+                || decoded.satisfies_bound_target(GuardBoundTarget::OutputFloorOrDelta {
+                    token: *token,
+                    account: *recipient,
+                    min_bound: min,
+                });
+            let spend_ok = decoded.satisfies_bound_target(GuardBoundTarget::MaxSpend {
+                token: *token,
+                account: *spender,
+                max_bound: max,
+            });
+            floor_ok && spend_ok
+        }
+        _ => true,
+    }
+}
+
+fn extract_pinned_address_arg(call: &LoweringCall, idx: usize) -> Option<Address> {
+    match call.args.get(idx)? {
+        CallArg::StaticWord {
+            word,
+            mutability: ArgMutability::Pinned,
+            ..
+        } if word.0.get(0..12).is_some_and(|p| p.iter().all(|&b| b == 0)) => {
+            let addr = Address::from_slice(word.0.get(12..32)?);
+            (!addr.is_zero()).then_some(addr)
+        }
+        _ => None,
+    }
+}
+
+fn verify_derived_canonical_mutable(
+    derived: &DerivedCallTarget,
+    decoded: &DecodedGuardDetails,
+    min: U256,
+    max: U256,
+) -> bool {
+    let check_spend = |token: Address, account: Address| -> bool {
+        decoded.satisfies_bound_target(GuardBoundTarget::MaxSpend {
+            token,
+            account,
+            max_bound: max,
+        })
+    };
+    let check_floor = |token: Address, account: Address| -> bool {
+        min.is_zero()
+            || decoded.satisfies_bound_target(GuardBoundTarget::OutputFloorOrDelta {
+                token,
+                account,
+                min_bound: min,
+            })
+    };
+    match derived {
+        DerivedCallTarget::Erc20Transfer {
+            token,
+            recipient,
+            spender,
+        } => check_spend(*token, *spender) && check_floor(*token, *recipient),
+        DerivedCallTarget::Erc20TransferFrom {
+            token,
+            from,
+            recipient,
+        } => check_spend(*token, *from) && check_floor(*token, *recipient),
+        DerivedCallTarget::Approve {
+            token,
+            spender,
+            owner,
+        } => {
+            check_spend(*token, *owner)
+                || decoded.has_zero_allowance_check(*token, *owner, *spender)
+        }
+        DerivedCallTarget::Erc4626DepositOrMint { vault, receiver } => decoded
+            .satisfies_bound_target(GuardBoundTarget::OutputFloorOrDelta {
+                token: *vault,
+                account: *receiver,
+                min_bound: min.max(U256::from(1u64)),
+            }),
+        DerivedCallTarget::Erc4626WithdrawOrRedeem { vault, owner } => check_spend(*vault, *owner),
+        DerivedCallTarget::AaveSupplyOrRepay {
+            pool,
+            asset,
+            on_behalf_of,
+            spender,
+        } => {
+            check_spend(*asset, *spender)
+                || decoded.satisfies_bound_target(GuardBoundTarget::HealthTarget {
+                    market: *pool,
+                    account: *on_behalf_of,
+                    min_health_or_liquidity: U256::from(1u64),
+                })
+        }
+        DerivedCallTarget::AaveWithdraw {
+            pool,
+            asset,
+            recipient,
+            account,
+        } => {
+            decoded.satisfies_bound_target(GuardBoundTarget::OutputFloorOrDelta {
+                token: *asset,
+                account: *recipient,
+                min_bound: min.max(U256::from(1u64)),
+            }) || decoded.satisfies_bound_target(GuardBoundTarget::HealthTarget {
+                market: *pool,
+                account: *account,
+                min_health_or_liquidity: U256::from(1u64),
+            })
+        }
+        DerivedCallTarget::AaveBorrow { pool, on_behalf_of } => {
+            decoded.satisfies_bound_target(GuardBoundTarget::HealthTarget {
+                market: *pool,
+                account: *on_behalf_of,
+                min_health_or_liquidity: U256::from(1u64),
+            })
+        }
+        DerivedCallTarget::PinnedArgDerived { .. } => false,
+    }
+}
+
+fn verify_derived_canonical_runtime(
+    derived: &DerivedCallTarget,
+    decoded: &DecodedGuardDetails,
+) -> bool {
+    let max_non_vacuous = U256::MAX.saturating_sub(U256::from(1u64));
+    let any_spend = |token: Address, account: Address| -> bool {
+        decoded.satisfies_bound_target(GuardBoundTarget::MaxSpend {
+            token,
+            account,
+            max_bound: max_non_vacuous,
+        })
+    };
+    let any_floor = |token: Address, account: Address| -> bool {
+        decoded.satisfies_bound_target(GuardBoundTarget::OutputFloorOrDelta {
+            token,
+            account,
+            min_bound: U256::from(1u64),
+        })
+    };
+    match derived {
+        DerivedCallTarget::Erc20Transfer {
+            token,
+            recipient,
+            spender,
+        } => any_floor(*token, *recipient) || any_spend(*token, *spender),
+        DerivedCallTarget::Erc20TransferFrom {
+            token,
+            from,
+            recipient,
+        } => any_floor(*token, *recipient) || any_spend(*token, *from),
+        DerivedCallTarget::Approve {
+            token,
+            spender,
+            owner,
+        } => {
+            any_spend(*token, *owner) || decoded.has_zero_allowance_check(*token, *owner, *spender)
+        }
+        DerivedCallTarget::Erc4626DepositOrMint { vault, receiver } => any_floor(*vault, *receiver),
+        DerivedCallTarget::Erc4626WithdrawOrRedeem { vault, owner } => any_spend(*vault, *owner),
+        DerivedCallTarget::AaveSupplyOrRepay {
+            pool,
+            asset,
+            on_behalf_of,
+            spender,
+        } => {
+            any_spend(*asset, *spender)
+                || decoded.satisfies_bound_target(GuardBoundTarget::HealthTarget {
+                    market: *pool,
+                    account: *on_behalf_of,
+                    min_health_or_liquidity: U256::from(1u64),
+                })
+        }
+        DerivedCallTarget::AaveWithdraw {
+            pool,
+            asset,
+            recipient,
+            account,
+        } => {
+            any_floor(*asset, *recipient)
+                || decoded.satisfies_bound_target(GuardBoundTarget::HealthTarget {
+                    market: *pool,
+                    account: *account,
+                    min_health_or_liquidity: U256::from(1u64),
+                })
+        }
+        DerivedCallTarget::AaveBorrow { pool, on_behalf_of } => {
+            decoded.satisfies_bound_target(GuardBoundTarget::HealthTarget {
+                market: *pool,
+                account: *on_behalf_of,
+                min_health_or_liquidity: U256::from(1u64),
+            })
+        }
+        DerivedCallTarget::PinnedArgDerived { .. } => false,
+    }
+}
+
+fn validate_post_condition_guard_spec(
+    guard: &PostConditionGuardSpec,
+) -> Result<(DecodedGuardDetails, Bytes), LoweringError> {
+    if guard.guard_address.is_zero() || guard.guard_call.target != guard.guard_address {
+        return Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: "HpmPostConditionGuard address must be non-zero and match guard_call.target"
+                .to_owned(),
+        });
+    }
+    if guard.guard_call.call_kind != CallKind::StaticCall {
+        return Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: "terminal HpmPostConditionGuard call MUST use CallKind::StaticCall".to_owned(),
+        });
+    }
+    if guard.guard_call.failure_mode != CallFailureMode::MustSucceed {
+        return Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: "terminal HpmPostConditionGuard call MUST enforce CallFailureMode::MustSucceed"
+                .to_owned(),
+        });
+    }
+    if !guard.guard_call.native_value.is_zero() {
+        return Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: "terminal HpmPostConditionGuard STATICCALL cannot forward native ETH value"
+                .to_owned(),
+        });
+    }
+    let selector = guard.guard_call.selector.ok_or_else(|| {
+        LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: "terminal HpmPostConditionGuard call requires a pinned allowlisted selector"
+                .to_owned(),
+        }
+    })?;
+    if !is_allowlisted_guard_selector(selector) {
+        return Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: format!(
+                "terminal guard selector 0x{} is not an allowlisted HpmPostConditionGuard entrypoint (FC-10)",
+                hex::encode(selector)
+            ),
+        });
+    }
+
+    // Every argument of HpmPostConditionGuard MUST be Pinned so relayers can never weaken guard
+    // thresholds in Makina's unchecked slots (M2 / FC-10).
+    for (idx, arg) in guard.guard_call.args.iter().enumerate() {
+        let pinned_static = matches!(
+            arg,
+            CallArg::StaticWord {
+                mutability: ArgMutability::Pinned,
+                ..
+            } | CallArg::DynamicBytes {
+                mutability: ArgMutability::Pinned,
+                ..
+            } | CallArg::AbiEncodedDynamicTail {
+                mutability: ArgMutability::Pinned,
+                ..
+            }
+        );
+        if !pinned_static {
+            return Err(LoweringError::MissingMandatoryPostConditionGuard {
+                code: DiagCode::E5001,
+                detail: format!(
+                    "HpmPostConditionGuard arg #{idx} MUST be Pinned static/ABI-encoded data (no MutableBounded or RuntimeReturn)"
+                ),
+            });
+        }
+    }
+
+    let (encoded_calldata, _) = encode_static_calldata(
+        0,
+        &guard.guard_call,
+        ExecutionTarget::Multicall3,
+        &LoweringPolicy::default(),
+    )?;
+    let decoded_details = decode_and_verify_guard_details(&encoded_calldata)?;
+    let decoded = decoded_details.summary;
+
+    if guard.min_output_check_count != decoded.min_output_checks
+        || guard.health_check_count != decoded.health_checks
+        || guard.codehash_pin_count != decoded.codehash_pins
+    {
+        return Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: format!(
+                "declared PostConditionGuardSpec counts ({}, {}, {}) disagree with ABI-decoded guard calldata counts ({}, {}, {})",
+                guard.min_output_check_count,
+                guard.health_check_count,
+                guard.codehash_pin_count,
+                decoded.min_output_checks,
+                decoded.health_checks,
+                decoded.codehash_pins,
+            ),
+        });
+    }
+
+    Ok((decoded_details, encoded_calldata))
+}
+
+fn lower_weiroll_target(
+    request: &LoweringRequest,
+    calls: &[LoweringCall],
+    policy: &LoweringPolicy,
+) -> Result<(LoweredPayload, Bytes, Vec<LoweringWarning>), LoweringError> {
+    let caps = backend_capabilities(ExecutionTarget::Weiroll);
+    let mut sum_value = U256::ZERO;
+    for (idx, call) in calls.iter().enumerate() {
+        if call.caller_context == CallerContextRequirement::RequiresOriginMsgSender
+            && !caps
+                .flags
+                .contains(BackendCapFlags::PRESERVES_ORIGIN_MSG_SENDER)
+        {
+            return Err(LoweringError::UnsupportedCapability {
+                code: DiagCode::E4005,
+                target: ExecutionTarget::Weiroll,
+                capability: "PRESERVES_ORIGIN_MSG_SENDER",
+                detail: format!(
+                    "call #{idx} requires msg.sender == originating EOA, but Weiroll VM executes calls from the VM/smart-account address"
+                ),
+            });
+        }
+        sum_value = sum_value.checked_add(call.native_value).ok_or_else(|| {
+            LoweringError::InvalidCallSpec("Weiroll native ETH value sum overflow".to_owned())
+        })?;
+    }
+
+    if sum_value != request.native_value {
+        return Err(LoweringError::NativeValueMismatch {
+            expected_total: request.native_value,
+            actual_sum: sum_value,
+        });
+    }
+
+    let encoded = compile_weiroll_program_for_dialect(calls, WeirollDialect::EnsoPinnedVm, policy)?;
+    let envelope = Bytes::from(
+        executeCall {
+            commands: encoded.commands.clone(),
+            state: encoded
+                .state
+                .iter()
+                .map(|s| alloy_primitives::Bytes::from(s.slice(..)))
+                .collect(),
+        }
+        .abi_encode(),
+    );
+    let payload = LoweredPayload::Weiroll {
+        commands: encoded.commands,
+        state: encoded.state,
+    };
+    Ok((payload, envelope, Vec::new()))
+}
+
+/// Populates pinned contract, proxy implementation, and complete [`SealedCodePin`] expectations
+/// from `registry` (`FC-02` / Blocker #3).
+///
+/// Binds every touched call target, guard address, executor, and primary target address onto
+/// `request` so `ExecutionId` cryptographically commits deployed runtime, proxy architecture,
+/// invoked selectors, and implementation identities. Returns the number of manifest entries bound.
+pub fn pin_registry_codehashes(
+    request: &mut LoweringRequest,
+    registry: &hpm_registry::ContractRegistry,
+) -> usize {
+    let empty_facets: BTreeMap<Address, Vec<SealedDiamondFacetPin>> = BTreeMap::new();
+    pin_registry_codehashes_inner(
+        request,
+        registry,
+        &empty_facets,
+        PinDiamondMode::SkipMissing,
+    )
+    .unwrap_or(0)
+}
+
+/// Fail-closed variant of [`pin_registry_codehashes`] enforcing complete proxy and Diamond pins (`FC-02`).
+///
+/// Requires explicit pinned EIP-2535 Diamond facet expectations in `diamond_facets` and non-empty
+/// implementation hashes for every manifest proxy.
+///
+/// # Errors
+///
+/// Returns [`LoweringError::PolicyViolation`] with [`DiagCode::E5005`] if any touched manifest
+/// proxy lacks a pinned implementation codehash or any touched EIP-2535 Diamond lacks pinned
+/// selector facets.
+pub fn pin_registry_codehashes_strict(
+    request: &mut LoweringRequest,
+    registry: &hpm_registry::ContractRegistry,
+    diamond_facets: &BTreeMap<Address, Vec<SealedDiamondFacetPin>>,
+) -> Result<usize, LoweringError> {
+    pin_registry_codehashes_inner(
+        request,
+        registry,
+        diamond_facets,
+        PinDiamondMode::FailClosed,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PinDiamondMode {
+    SkipMissing,
+    FailClosed,
+}
+
+fn pin_registry_codehashes_inner(
+    request: &mut LoweringRequest,
+    registry: &hpm_registry::ContractRegistry,
+    diamond_facets: &BTreeMap<Address, Vec<SealedDiamondFacetPin>>,
+    mode: PinDiamondMode,
+) -> Result<usize, LoweringError> {
+    let chain_id = request.chain.chain_id();
+    let mut selectors_by_addr: BTreeMap<Address, Vec<[u8; 4]>> = BTreeMap::new();
+    for call in &request.calls {
+        if let Some(sel) = call.selector {
+            selectors_by_addr.entry(call.target).or_default().push(sel);
+        }
+    }
+    if let Some(guard) = &request.post_condition_guard
+        && let Some(sel) = guard.guard_call.selector
+    {
+        selectors_by_addr
+            .entry(guard.guard_address)
+            .or_default()
+            .push(sel);
+    }
+
+    let mut addrs = Vec::with_capacity(request.calls.len().saturating_add(3));
+    addrs.push(request.executor);
+    addrs.push(request.target_address);
+    if let Some(guard) = &request.post_condition_guard {
+        addrs.push(guard.guard_address);
+    }
+    for call in &request.calls {
+        addrs.push(call.target);
+    }
+    addrs.sort_unstable();
+    addrs.dedup();
+
+    let mut staged_codehashes: Vec<(Address, B256)> = Vec::new();
+    let mut staged_impl_hashes: Vec<(Address, B256)> = Vec::new();
+    let mut staged_pins: Vec<SealedCodePin> = Vec::new();
+
+    for addr in addrs {
+        let Some(verified) = registry.get_by_address(chain_id, addr) else {
+            continue;
+        };
+        let mut invoked = selectors_by_addr.remove(&addr).unwrap_or_default();
+        invoked.sort_unstable();
+        invoked.dedup();
+
+        let pin = if hpm_registry::is_empty_or_zero_codehash(verified.codehash) {
+            None
+        } else {
+            build_sealed_proxy_expectation(verified, diamond_facets.get(&addr), mode)?.map(
+                |proxy| SealedCodePin {
+                    address: addr,
+                    expected_runtime_codehash: verified.codehash,
+                    invoked_selectors: invoked,
+                    proxy,
+                },
+            )
+        };
+
+        staged_codehashes.push((addr, verified.codehash));
+        if let Some(impl_hash) = verified.implementation_codehash {
+            let impl_key = verified.implementation.unwrap_or(addr);
+            staged_impl_hashes.push((impl_key, impl_hash));
+        }
+        if let (Some(beacon_addr), Some(beacon_hash)) =
+            (verified.beacon_address, verified.beacon_codehash)
+        {
+            staged_impl_hashes.push((beacon_addr, beacon_hash));
+        }
+        if let Some(code_pin) = pin {
+            staged_pins.push(code_pin);
+        }
+    }
+
+    let mut bound = 0usize;
+    for (addr, hash) in staged_codehashes {
+        if request.verified_codehashes.insert(addr, hash).is_none() {
+            bound = bound.saturating_add(1);
+        }
+    }
+    for (key, hash) in staged_impl_hashes {
+        let _ = request.verified_impl_codehashes.insert(key, hash);
+    }
+    for code_pin in staged_pins {
+        request
+            .sealed_code_pins
+            .retain(|p| p.address != code_pin.address);
+        request.sealed_code_pins.push(code_pin);
+    }
+    Ok(bound)
+}
+
+fn build_sealed_proxy_expectation(
+    verified: &hpm_registry::VerifiedContract,
+    diamond_facets: Option<&Vec<SealedDiamondFacetPin>>,
+    mode: PinDiamondMode,
+) -> Result<Option<SealedProxyExpectation>, LoweringError> {
+    let require_impl = || -> Result<Option<B256>, LoweringError> {
+        match verified.implementation_codehash {
+            Some(hash) if !hpm_registry::is_empty_or_zero_codehash(hash) => Ok(Some(hash)),
+            _ if mode == PinDiamondMode::FailClosed => Err(LoweringError::PolicyViolation {
+                code: DiagCode::E5005,
+                detail: format!(
+                    "manifest proxy {} ({:?}) missing non-empty implementation_codehash",
+                    verified.address, verified.proxy_kind
+                ),
+            }),
+            _ => Ok(None),
+        }
+    };
+
+    match verified.proxy_kind {
+        ProxyKind::None => Ok(Some(SealedProxyExpectation::None)),
+        ProxyKind::Eip1967 => Ok(require_impl()?.map(|hash| SealedProxyExpectation::Eip1967 {
+            expected_impl_address: verified.implementation,
+            expected_impl_codehash: hash,
+        })),
+        ProxyKind::Eip1967Beacon => {
+            let Some(impl_hash) = require_impl()? else {
+                return Ok(None);
+            };
+            match verified.validate_beacon_pin(verified.beacon_address, verified.beacon_codehash) {
+                Ok(()) => Ok(Some(SealedProxyExpectation::Eip1967Beacon {
+                    expected_beacon_address: verified.beacon_address,
+                    expected_beacon_codehash: verified.beacon_codehash,
+                    expected_impl_address: verified.implementation,
+                    expected_impl_codehash: impl_hash,
+                })),
+                Err(err) if mode == PinDiamondMode::FailClosed => {
+                    Err(LoweringError::PolicyViolation {
+                        code: DiagCode::E5005,
+                        detail: format!(
+                            "FC-02 Beacon proxy {} requires pinned non-zero beacon_address and non-empty beacon_codehash: {err}",
+                            verified.address
+                        ),
+                    })
+                }
+                Err(_) => Ok(None),
+            }
+        }
+        ProxyKind::Eip1167Clone => {
+            Ok(
+                require_impl()?.map(|hash| SealedProxyExpectation::Eip1167Clone {
+                    expected_impl_address: verified.implementation,
+                    expected_impl_codehash: hash,
+                }),
+            )
+        }
+        ProxyKind::CompoundMTokenDelegator => {
+            Ok(
+                require_impl()?.map(|hash| SealedProxyExpectation::CompoundMTokenDelegator {
+                    expected_impl_address: verified.implementation,
+                    expected_impl_codehash: hash,
+                }),
+            )
+        }
+        ProxyKind::CompoundUnitroller => {
+            Ok(
+                require_impl()?.map(|hash| SealedProxyExpectation::CompoundUnitroller {
+                    expected_impl_address: verified.implementation,
+                    expected_impl_codehash: hash,
+                }),
+            )
+        }
+        ProxyKind::Eip2535Diamond => match diamond_facets {
+            Some(facets) if !facets.is_empty() => {
+                Ok(Some(SealedProxyExpectation::Eip2535Diamond {
+                    selector_facets: facets.clone(),
+                }))
+            }
+            _ if mode == PinDiamondMode::FailClosed => Err(LoweringError::PolicyViolation {
+                code: DiagCode::E5005,
+                detail: format!(
+                    "EIP-2535 Diamond {} requires explicit pinned selector_facets (FC-02)",
+                    verified.address
+                ),
+            }),
+            _ => Ok(None),
+        },
+    }
+}

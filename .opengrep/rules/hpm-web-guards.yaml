@@ -1,0 +1,75 @@
+rules:
+  - id: hpm-web-no-console-calls
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: >-
+      SPEC-11 D6 zero-console-output guard: remove console.* calls from
+      production Next.js Web UI source under apps/web/src/**.
+    metadata:
+      category: quality
+      hpm_spec: "SPEC-11 D6"
+    pattern-regex: '\bconsole\.(log|debug|info|warn|error|trace)\s*\('
+    paths:
+      include:
+        - "apps/web/src/**"
+      exclude:
+        - "**/*.test.ts"
+        - "**/*.test.tsx"
+        - "**/*.spec.ts"
+        - "**/*.spec.tsx"
+
+  - id: hpm-web-no-arbitrary-tailwind-font
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: >-
+      SPEC-10 / SPEC-11 A2/A5 guard: use named Glacier Ledger type scale tokens,
+      never arbitrary Tailwind font size classes such as text-[13px] or text-[0.8rem].
+    metadata:
+      category: design-system
+      hpm_spec: "SPEC-10 / SPEC-11 A2,A5"
+    pattern-regex: 'text-\[\d+(\.\d+)?(px|rem|em)\]'
+    paths:
+      include:
+        - "apps/web/src/**"
+
+  - id: hpm-web-no-heldout-benchmark-addresses
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: >-
+      ADR-010 anti-overfitting guard: held-out historical analytics benchmark
+      addresses MUST NOT be hardcoded or special-cased in apps/web/src/**.
+    metadata:
+      category: security
+      hpm_spec: "ADR-010"
+    pattern-regex: '(?i)(0x)?(b001000000000000000000000000000000000001|b002000000000000000000000000000000000002|b003000000000000000000000000000000000003)'
+    paths:
+      include:
+        - "apps/web/src/**"
+
+  - id: hpm-web-no-unsafe-dom-or-direct-indexer-api
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: >-
+      ADR-001 / Web UI security guard: forbid dangerouslySetInnerHTML, eval/new
+      Function, and direct calls to third-party indexers (route all reads via hpm-api).
+    metadata:
+      category: security
+      hpm_spec: "ADR-001 / SPEC-11 A7"
+    pattern-regex: '(dangerouslySetInnerHTML|\beval\s*\(|new\s+Function\s*\(|api\.llama\.fi|coins\.llama\.fi|api\.thegraph\.com|gateway\.thegraph\.com|api\.dune\.com|api\.etherscan\.io|api\.tenderly\.co|alchemy\.com/nft)'
+    paths:
+      include:
+        - "apps/web/src/**"
+
+  - id: hpm-web-no-banned-slop-utilities
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: >-
+      SPEC-10 §2.3 / SPEC-11 A6-A7 anti-slop guard: background gradients,
+      bg-clip-text, and transition-all are prohibited in Glacier Ledger UI.
+    metadata:
+      category: design-system
+      hpm_spec: "SPEC-10 §2.3 / SPEC-11 A6,A7"
+    pattern-regex: '\b(bg-gradient-to-|bg-clip-text|transition-all)\b'
+    paths:
+      include:
+        - "apps/web/src/**"

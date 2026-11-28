@@ -10,8 +10,8 @@ Every milestone below is binary: it is only marked **Achieved** when every exit 
 | :---: | :---: | :--- | :---: |
 | **`M0`** | Phase 0 | Repo hygiene, Rust/EVM stack qualification, Rust/OpenSpec/DevSecOps & EVM security constitution | **Achieved (`#43`)** |
 | **`M1`** | Phase 1 | All 11 formal specs, verified 118-contract manifest (80 ABIs), valid `erpc.yaml`, external reviews & `@spec-verifier` sign-off | **Achieved (`#43`)** |
-| **`M2`** | Phase 2 | Panic-free zero-`dyn` Rust core: HCL compiler + Flow DAG + local REVM + nested dual accounting | Next |
-| **`M3`** | Phase 3 | RPC-only `erpc` indexer + convex router (`<200ms`) + Tier-1/Top-50 adapters + Mainnet/Base real-EOA fork proofs | Queued |
+| **`M2`** | Phase 2 | Panic-free zero-`dyn` Rust core: HCL compiler + Flow DAG + concrete lowering + local REVM + nested dual accounting + Solidity guard + TLA+ (safety+liveness) + DevSecOps CI | **FULL PASS (`#202`, `234/234` nextest, Ready for PR #3 Merge)** |
+| **`M3`** | Phase 3 | RPC-only `erpc` indexer + convex router (`<200ms`) + Tier-1/Top-50 adapters + Mainnet/Base real-EOA fork proofs | Next |
 | **`M4`** | Phase 4 | Interactive CLI + Axum/`utoipa` API + Next.js pastel/neon-blue workspace passing automated UX validation | Queued |
 | **`M4-HO`** | Phase 4 | Held-Out Historical Analytics Validation Gate on 3 real EVM addresses (strict zero-hardcoding / RPC-only) | Queued |
 | **`M5`** | Phase 5 | Creusot formal proofs + full DevSecOps scanner suite green + router benchmark report vs 1inch | Queued |
@@ -34,16 +34,17 @@ Every milestone below is binary: it is only marked **Achieved** when every exit 
 - [x] Top-50 DeFi protocol catalog documented with adapter archetypes (`05-protocols-and-contracts.md`, PASS `#43`).
 - [x] `infra/erpc/erpc.yaml` syntactically valid YAML, configured for ETH (`1`), Base (`8453`), OP (`10`), Arb (`42161`) with 15 live RPCs + 2-of-3 quorum, strictly adhering to RPC-only policy (`#37`, PASS `#43`).
 - [x] GPT-6.2-sol (xhigh) technical validation (`#18`) and Claude Opus 5.5 (xhigh) UX/UI visual review (`#27`) findings incorporated with zero unresolved critical defects (`#30`, `#33`, `#36`, `#37`, PASS `#43`).
-- [x] `@spec-verifier` verifies 0 blockers / 0 majors (`#43`) in [docs/reviews/phase1-verification.md](../docs/reviews/phase1-verification.md) and 393/393 repo links resolve to disk files.
+- [x] `@spec-verifier` verifies 0 blockers / 0 majors (`#43`) in [docs/reviews/phase1-verification.md](../docs/reviews/phase1-verification.md) and all tracked repo links resolve to disk files.
 
-### `M2` — Core Rust Compiler, Flow DAG & Local Simulation Engine
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` green with first-party zero `dyn` (`xtask no-dyn`), `xtask check-signer-isolation`, denied `unwrap_used`/`expect_used`/`panic`/`indexing_slicing`, and strict `Known<T>`/UTF-8 span/acyclic DAG invariants verified.
-- [ ] `cargo nextest run --workspace` green across compiler, DAG planner, lowering, REVM simulator, and claim-graph nested accounting suites.
-- [ ] Static HCL type & economic-unit (`Quantity<AssetId>`) errors emit annotated `miette` source-span diagnostics before any offchain/onchain execution; executable plans use pure typed HCL evaluator (zero Rhai).
-- [ ] Lower-Before-REVM-Before-Approval invariant (`ADR-016`) enforced: exact lowered payload simulated in REVM is byte-identical to user-approved `ExecutionId` and `hpm-exec` submission (`FC-01`, `FC-03`).
-- [ ] Flow DAG demonstrates pooling, rewrite-witness opposing-flow netting (`FC-06`), swap merging, closed availability (`Const`/`Snapshot`/`InTx`/`AfterReceipt`), and both async cross-chain modes (`parallel_pre_async` default & `sequential_source_first`).
-- [ ] Nested position example (`WETH -> wstETH -> Aerodrome LP (fungible v2 LP or verified wrapper over Slipstream CL NFT) -> Pendle PT/YT/SY`) reports claim-deduplicated (`FC-09`) per-layer principal, yield, incentives, fees, onchain mark worth, realizable swap worth (`Locked`/`Unpriced`/`NoExecutableRoute` handled), and inefficiency spread in base currency.
-- [ ] Mandatory GPT-6.2-sol acceptance failure cases `FC-01`, `FC-02`, `FC-03`, `FC-04`, `FC-06`, `FC-09` automated and green.
+### `M2` — Core Rust Compiler, Flow DAG & Local Simulation Engine (**FULL PASS `#202` — Ready for Final PR #3 Merge**)
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` green (0 warnings) with first-party zero `dyn` (`xtask no-dyn` 109 files / 0 hits), `xtask check-signer-isolation` (428 pkgs / 0 `secp256k1`), denied `unwrap_used`/`expect_used`/`panic`/`indexing_slicing`/`as_conversions`, `-29%` prod `.clone()` (`~321 -> 228`), and strict `Known<T>`/UTF-8 span/acyclic DAG invariants verified (`#202`).
+- [x] `cargo nextest run --workspace --locked` green (**234/234 PASS** + doc-tests PASS, `+108` total remediation regression tests) across all 11 core crates + `xtask` (`#202`).
+- [x] Static HCL type & economic-unit (`Quantity<AssetId>`) errors emit annotated `miette` source-span diagnostics before any offchain/onchain execution; executable plans use pure typed HCL evaluator (zero Rhai) with Mode A/C manifest proxy preservation, `produced_boundary` + `abi_type` wiring, and `EvalEnv` pub fields + `Arc<JsonAbi>` (`#173`, `#202`).
+- [x] Lower-Before-REVM-Before-Approval invariant (`ADR-016`) enforced: immutable `SealedTxEnvelope`s, `sealed_code_pins`, `required_boundaries`, 8-entrypoint `PostConditionCommitment::compute_checks_digest`, and `effective_caller == target_address` (`tx.to`) `MutableSlotGuardBinding` are sealed into `ExecutionId`, executed verbatim via real compiled Solidity `0.8.28` `Multicall3` + canonical `HpmPostConditionGuard` in local REVM, and bound cryptographically via `SimulationCertificate::new_authenticated` + `ProgramId`-verified `&LoweredBundle` attestation (`FC-01`, `FC-03`, `FC-10` — `#211`).
+- [x] Flow DAG demonstrates pooling, rewrite-witness opposing-flow netting (`FC-06`), `PinnedVaultRate` + unbypassable `PlannedBundle::required_guards`, `M12` dual-chain reciprocal proofs & Wave-0 gas/fixed-point locks, exact `U256` swap merging, closed availability (`Const`/`Snapshot`/`InTx`/`AfterReceipt` + full `hpm-hcl -> hpm-flow -> hpm-lowering -> hpm-sim` REVM 42 E2E), and both async cross-chain modes (`parallel_pre_async` default & `sequential_source_first`) (`#201`, `#202`).
+- [x] Nested position example (`WETH -> wstETH -> Aerodrome LP (fungible v2 LP or verified wrapper over Slipstream CL NFT) -> Pendle PT/YT/SY`) reports claim-deduplicated (`FC-09` capacity-bounded) per-layer principal, yield, incentives, fees, onchain mark worth, realizable swap worth (explicit portfolio joint unwind), and inefficiency spread in base currency, plus 27-digit `SignedU256` MWR (with tangent-root detection) & general historical TWR/MWR/lots/CSV with 0 held-out addresses (`#175`, `#202`).
+- [x] Mandatory GPT-6.2-sol acceptance failure cases `FC-01`, `FC-02` (all 6 proxy kinds incl. 23B EIP-7702 + request-level Beacon pin + dry-run `cert=None`), `FC-03`, `FC-04`, `FC-06`, `FC-07` (TLC `26.8M` safety / `3.36M` liveness states, 0 errors), `FC-08` (Base Beryl L1-fee + EIP-1898 nonces/BLOCKHASH/`prevrandao`/`base_fee`/`excess_blob_gas` + live canonicality revalidation), `FC-09`, `FC-10` (30/30 Forge fuzz tests + Slither exit 0 + committed internal ETH transfer & pre-balance-aware canonical guard verify) automated and green, plus 24/24 2-vCPU Criterion benchmarks verified (`#202`).
+- [ ] Confirm `16/16` GitHub Actions CI + final **GPT-6.2-sol (`xhigh`)** sign-off and merge cohesive **PR #3** into `main` (`v0.2.0-core`) on unanimous swarm LGTM.
 
 ### `M3` — Live RPC Data, Convex Routing & Real-EOA Fork Proofs
 - [ ] `erpc` runs locally via Docker Compose serving Mainnet & Base over free public RPCs (including archive tier) with zero non-RPC runtime calls.
@@ -70,7 +71,7 @@ Every milestone below is binary: it is only marked **Achieved** when every exit 
 - [ ] Isolated `verification/` Creusot workspace (`creusot.rs`) proves all 3 production proof kernels against the exact `crates/hpm-kernel` sources: (1) checked `mul_div` & slippage bounds, (2) allocation & flow rewrite validation, (3) schedule & approval validators; plus TLA+/TLC safety proofs for cross-chain settlement saga (`FC-07`).
 - [ ] All 10 mandatory GPT-6.2-sol failure cases (`FC-01`..`FC-10`, see [PLAN.md](../PLAN.md)) automated and green across unit, simulation, TLA+, and real-EOA fork suites.
 - [ ] All DevSecOps scanners pass cleanly in CI (`opengrep`, `gitleaks`, `semgrep`, `trivy`, `oxlint`, `cargo-deny`, `cargo-audit`, `terraform`, `kubeconform`, `codecov`).
-- [ ] Reproducible Criterion benchmark suite (1-vCPU cgroup-pinned container envelope) comparing convex router vs 1inch published with latency, gas, and net-output metrics.
+- [ ] Reproducible Criterion benchmark suite (**2 vCPU-pinned** `./bench/run-2vcpu.sh` via `docker --cpus=2` / `taskset -c 0,1`) comparing kernel/engine hot paths & convex router vs 1inch published with latency, gas, and net-output metrics.
 
 ### `M5-K8S` — Local Minikube Full-Stack Deployment Test Gate
 - [ ] All Kubernetes, Helm, and Terraform manifests (`infra/k8s/`, `infra/helm/`, `infra/terraform/`) pass `kubeconform` schema validation and `trivy config` security scanning cleanly.

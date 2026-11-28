@@ -63,7 +63,7 @@ flowchart TD
 
 ## 3. Canonical Rust Workspace DAG (`hpm-*`, Edition 2024, Resolver 3)
 
-> Adopted from `#13`, `#14`, `#16`, legacy stack qualification (`#17`), and GPT-6.2-sol technical advisory (`#18`): stable `rustc 1.98.1`/`1.100.0`, pinned `revm =42.0.1`, `revm-inspectors 0.42.2`, `alloy-evm =0.38.0`, `alloy 1.7.3`/`2.5.0`, `alloy-trie 0.9.8`, `alloy-rlp 0.3.16`, `base-common-{evm,chains} 1.4.2` (Git SHA `5034ef8...`), `yoke-derive 0.8.4`, zero `secp256k1`, `op-revm` rejected. First-party zero-`dyn` enforced across all `hpm-*` crates and public interfaces.
+> Adopted from `#13`, `#14`, `#16`, Rust/EVM stack qualification (`ADR-013`), and GPT-6.2-sol technical advisory (`#18`): stable `rustc 1.98.1`/`1.100.0`, pinned `revm =42.0.1`, `revm-inspectors 0.42.2`, `alloy-evm =0.38.0`, `alloy 1.7.3`/`2.5.0`, `alloy-trie 0.9.8`, `alloy-rlp 0.3.16`, `base-common-{evm,chains} 1.4.2` (Git SHA `5034ef8...`), `yoke-derive 0.8.4`, zero `secp256k1`, `op-revm` rejected. First-party zero-`dyn` enforced across all `hpm-*` crates and public interfaces.
 
 ```text
 hpm-kernel        -> (empty)

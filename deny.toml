@@ -1,0 +1,62 @@
+# cargo-deny configuration for HCL Position Manager.
+# Run: cargo deny check
+
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 transitively pinned by elliptic-curve 0.13.8 (^0.5) via revm-precompile 42.0.1 & alloy-signer 2.6.1; revm-precompile operates on public EVM inputs and production signing uses out-of-process HSM/KMS/WalletConnect/EIP-1193/EIP-712 QR per docs/research/evm-devsecops/OFFCHAIN_EVM_DEVSECOPS.md; remove once Alloy/REVM migrate to elliptic-curve 0.14 / crypto-bigint >= 0.7.6" },
+]
+
+[licenses]
+version = 2
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "MPL-2.0",
+  "CC0-1.0",
+  "0BSD",
+]
+confidence-threshold = 0.9
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+  # Permanent bans across the entire workspace
+  { crate = "secp256k1", reason = "C secp256k1 bindings forbidden; revm and alloy use pure-Rust k256" },
+  { crate = "coins-bip32", reason = "HD key derivation forbidden in core workspace" },
+  { crate = "coins-bip39", reason = "Mnemonic seed phrases forbidden in core workspace" },
+  { crate = "yubihsm", reason = "HSM SDK forbidden; external wallets connect via EIP-1193/WalletConnect/QR" },
+  { crate = "alloy-signer-ledger", reason = "Hardware wallet USB SDK forbidden; use EIP-1193/WalletConnect/QR" },
+  { crate = "alloy-signer-trezor", reason = "Hardware wallet USB SDK forbidden; use EIP-1193/WalletConnect/QR" },
+  { crate = "alloy-signer-aws", reason = "Cloud KMS signer forbidden" },
+  { crate = "alloy-signer-gcp", reason = "Cloud KMS signer forbidden" },
+  { crate = "alloy", reason = "Meta-crate pulls broad features/signers; depend on individual alloy crates" },
+  { crate = "ethers", reason = "Deprecated legacy Ethereum stack" },
+  { crate = "op-revm", reason = "Lags on revm 38 and lacks Base Azul/Beryl/Cobalt forks; use base-common-evm" },
+  { crate = "rhai", reason = "Dynamic boxed scripting violates zero-dyn & static U256 unit safety" },
+  { crate = "anyhow", reason = "Use concrete typed thiserror enums across libraries and binaries" },
+  { crate = "dashmap", reason = "Sync shard RwLock deadlock risk across .await; use scc instead" },
+  # Key-custody isolation wrappers (DEVSECOPS_AND_TOOLING.md §3.1)
+  { crate = "alloy-signer-local", wrappers = ["hpm-exec"], reason = "Private-key signing strictly isolated to hpm-exec (re-add hpm-fork-proofs when Phase 4 fork proofs depend on alloy-signer-local)" },
+  { crate = "eth-keystore", wrappers = ["alloy-signer-local"], reason = "Keystore decryption strictly isolated to alloy-signer-local (itself restricted to hpm-exec)" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = [
+  "https://github.com/base/base",
+]

@@ -1,0 +1,40 @@
+[package]
+name = "hpm-flow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[[bench]]
+name = "flow_plan_bench"
+harness = false
+
+[dependencies]
+alloy-primitives.workspace = true
+alloy-sol-types.workspace = true
+bytes.workspace = true
+hpm-domain.workspace = true
+hpm-execution-ir.workspace = true
+hpm-kernel.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+hex.workspace = true
+hpm-hcl.workspace = true
+hpm-lowering.workspace = true
+hpm-registry.workspace = true
+hpm-rpc.workspace = true
+hpm-sim.workspace = true
+proptest.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

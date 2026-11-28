@@ -1,0 +1,55 @@
+[package]
+name = "hpm-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+alloy-consensus.workspace = true
+alloy-dyn-abi.workspace = true
+alloy-eip7928.workspace = true
+alloy-eips.workspace = true
+alloy-evm.workspace = true
+alloy-hardforks.workspace = true
+alloy-json-abi.workspace = true
+alloy-primitives.workspace = true
+alloy-rlp.workspace = true
+alloy-rpc-types-eth.workspace = true
+alloy-sol-types.workspace = true
+alloy-trie.workspace = true
+base-common-chains.workspace = true
+base-common-evm.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+hashbrown.workspace = true
+hex.workspace = true
+hpm-domain.workspace = true
+hpm-execution-ir.workspace = true
+hpm-kernel.workspace = true
+hpm-registry.workspace = true
+hpm-rpc.workspace = true
+parking_lot.workspace = true
+revm.workspace = true
+revm-inspectors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "revm_sim_bench"
+harness = false
+
+[lints]
+workspace = true
