@@ -1,0 +1,64 @@
+# OpenSpec Project Configuration (Fission-AI/OpenSpec v2)
+# Human-readable mirror: openspec/project.md | Master Plan: PLAN.md | Live State: STATE.md
+
+schema: spec-driven
+
+context: |
+  Project: HCL Position Manager
+  Repository: /vol/md1/hcl-position-manager
+  Mission: Declarative HCL-based DeFi position management engine with 3-stage execution
+  (compile-time static ABI/type verification via miette, offchain RPC/convex-routing simulation,
+  atomic onchain execution via Weiroll/Makina/Multicall3/calldata), local REVM simulation,
+  ephemeral real-EOA Mainnet & Base fork proofs, nested dual-valuation accounting, interactive
+  CLI, Axum/utoipa OpenAPI 3.1 API, and Swiss-abstract pastel + neon-light-blue Next.js UI.
+
+  Non-Negotiable Engineering Constraints:
+  1. Strict Idiomatic Rust: First-party ZERO `dyn` trait objects across all `hpm-*` crates & public
+     interfaces (enforced via Clippy + `xtask no-dyn`; internal `dyn` in third-party deps like
+     `miette::Report` never leaked), minimal `Box`, minimal `clone`/`Copy`/`to_owned`, ZERO
+     panics/unwraps/expects/unchecked indexing. Executable plans MUST use the pure typed HCL
+     evaluator (NEVER Rhai, which boxes `dyn Variant`).
+  2. Execution Contract Invariant: Concrete backend lowering (`hpm-lowering`) MUST occur BEFORE
+     local REVM simulation and BEFORE user approval. `hpm-exec` MUST verify byte-identity against
+     the approved `ExecutionId` before signing.
+  3. No Backwards-Compatibility Shims: Clean semver refactoring; never carry deprecated shims.
+  4. RPC-Only Runtime Data: All onchain data MUST flow via `erpc` (free public RPCs initially,
+     swappable for self-hosted Reth nodes). Zero DefiLlama/Subgraph/Dune/Etherscan runtime deps.
+     Optional CLI external swap quote APIs (e.g. 1inch) MUST be simulated locally in REVM.
+  5. Local REVM Only & Real-EOA Signed Fork Proofs: Never use external simulation APIs (e.g. Tenderly).
+     Foundry ephemeral Ethereum Mainnet & Base proofs MUST fund a real local EOA via signed
+     transfers/wraps/swaps/Lido stake and broadcast real signed transactions (`eth_sendRawTransaction`)
+     through `hpm-exec` — NEVER misuse `vm.prank`, `anvil_impersonateAccount`, or storage-slot cheats.
+  6. Cross-Chain Durable Saga & Async Safety: Support both `parallel_pre_async` (default) and
+     `sequential_source_first`; journal source intents, track destination fill/refund independently,
+     reserve settled proceeds at most once (TLA+/TLC verified), always re-simulate fresh state,
+     re-lower concrete bytes, and require explicit user approval at every `AfterReceipt` boundary.
+  7. Formal Verification & QA: Isolated `verification/` Creusot proofs for the 3 core `hpm-kernel`
+     modules; all 10 mandatory GPT-6.2-sol failure cases (`FC-01`..`FC-10`); GPT-6.2-sol (xhigh)
+     technical validation; Claude Opus 5.5 (xhigh) UX/UI review; full DevSecOps scanner CI (`gitleaks`
+     mandatory from Day 1); measurable UX validation framework (`lintapple`, WCAG 2.2 AA/AAA, CVD,
+     ICU i18n, Chrome DevTools MCP + Playwright/CUA, CLS=0).
+  8. Repo Hygiene: `.reference/` is strictly gitignored and NEVER committed.
+  9. Held-Out Historical Analytics Discipline: Benchmark addresses
+     (`0x28e05904f9508eada06207dab8841420e6aa6e45`, `0xa7c03283e48e1bcd70f7c648ea8781fe0f343ae4`,
+     `0x583fd6d3006cb29031b728c7737eefd7d1cde2e9`) MUST NEVER be hardcoded, special-cased, or
+     pre-baked; all historical discovery & accounting MUST be 100% general and RPC-only via `erpc`.
+  10. Local Minikube Full-Stack Deployment Gate: Final E2E deployment tests MUST run on local
+      Minikube hosting `erpc`, DBs/PVCs, OTEL collector, `hpm-api`, background indexer/router,
+      Next.js UI, and ephemeral Anvil fork smoke job, with manifests passing `kubeconform` + `trivy config`.
+
+rules:
+  proposal:
+    - Reference the exact capability domain in `openspec/specs/INDEX.md` and target `docs/specs/*.md`.
+    - Identify affected Rust crates, contract manifests, or UI views explicitly.
+    - Declare which non-negotiable engineering guards apply.
+  specs:
+    - Use RFC 2119 requirement keywords (MUST, SHALL, SHOULD, MAY).
+    - Define unambiguous data models, state machines, invariants, failure modes, and testable scenarios.
+    - Mark Creusot formal verification targets explicitly where math, accounting, or graph soundness applies.
+  design:
+    - Enforce static enum dispatch (zero `dyn`) and bounded allocation budgets in Rust designs.
+    - Maintain cross-spec consistency across compiler, flow DAG, router, accounting, CLI, API, and UI schemas.
+  tasks:
+    - Every task must specify a concrete, automated verification command (`cargo nextest`, `forge test`, `oxlint`, etc.).
+    - Update `PLAN.md` and `STATE.md` upon phase or milestone state transitions.

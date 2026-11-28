@@ -1,0 +1,45 @@
+# Legacy reference archives (unpacked locally for audit only — NEVER commit)
+.reference/
+
+# Rust / Cargo
+target/
+Cargo.lock.bak
+**/*.rs.bk
+*.profraw
+*.profdata
+mutants.out*/
+
+# Node / Next.js / Frontend
+node_modules/
+.next/
+.turbo/
+.vercel/
+dist/
+build/
+.pnpm-store/
+
+# Foundry / Solidity build artifacts
+/out/
+/cache/
+/broadcast/
+lcov.info
+
+# Environment & secrets
+*.env
+.env*
+!.env.example
+
+# Logs, coverage & temporary files
+coverage/
+*.log
+tmp/
+*.tmp
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/*.log
