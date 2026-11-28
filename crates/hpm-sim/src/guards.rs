@@ -1,7 +1,7 @@
 //! Evaluation of all 7 mandatory scam/drain & safety invariant guards (`SPEC-03 §3.2`, `E5010`).
 //!
-//! Uses `hpm-kernel`'s Creusot-aligned cross-multiplied drain, slippage, spread, and health-factor
-//! guards (zero integer-division truncation bypasses!).
+//! Uses `hpm-kernel`'s checked cross-multiplied drain, slippage, spread, and health-factor guards
+//! (zero integer-division truncation bypasses!).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,7 +27,21 @@ const UNLIMITED_ALLOWANCE_THRESHOLD: U256 = U256::from_limbs([
     0x7FFF_FFFF_FFFF_FFFF,
 ]);
 
-/// Observed post-simulation lending health reading for an account/protocol.
+/// Lifecycle stage at which a lending health reading was captured (`FC-10`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed health-factor evaluation stage ontology (intermediate vs final band)"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HealthCheckStage {
+    /// Intermediate step inside a multi-step batch (enforces `mandate.health.intermediate_floor_bps()`).
+    Intermediate,
+    /// Terminal post-execution portfolio state (enforces the final band lower bound
+    /// `max(target_bps - tolerance_bps, intermediate_floor_bps)`).
+    Final,
+}
+
+/// Observed post-simulation lending health reading for an account/protocol (`FC-10`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HealthReading {
     /// Protocol name (e.g., `"aave_v3"`, `"moonwell_core"`).
@@ -36,6 +50,11 @@ pub struct HealthReading {
     pub collateral_base: u128,
     /// Debt value in smallest base units (`0` means `Health::NoDebt`).
     pub debt_base: u128,
+    /// Protocol liquidation threshold in basis points (`0..=10_000`; e.g., `8_000` for 80% LT so
+    /// effective risk-adjusted collateral = `floor(collateral_base * 8_000 / 10_000)`).
+    pub liquidation_threshold_bps: u32,
+    /// Intermediate-step vs. terminal final-band evaluation stage.
+    pub stage: HealthCheckStage,
 }
 
 /// Expected minimum output or post-condition balance-delta assertion checked offchain in REVM.
@@ -64,6 +83,20 @@ pub struct BalanceReconciliationEntry {
     pub actual_net_in: U256,
 }
 
+/// Observed silent sub-call failure inside a `Multicall3` batch (including non-reverting ERC-20
+/// `transfer`/`transferFrom`/`approve` calls returning `false`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Multicall3SubcallFailure {
+    /// Zero-based index of the failing sub-call inside the `Multicall3` batch.
+    pub call_index: usize,
+    /// Target contract address of the failing sub-call.
+    pub target: Address,
+    /// Optional 4-byte function selector of the failing sub-call.
+    pub selector: Option<[u8; 4]>,
+    /// Human-readable failure description.
+    pub reason: String,
+}
+
 /// All inputs required to run the 7 mandatory scam/drain & invariant guards (`SPEC-03 §3.2`).
 #[derive(Clone, Debug)]
 pub struct GuardEvalContext<'a> {
@@ -88,6 +121,8 @@ pub struct GuardEvalContext<'a> {
     pub call_frames: &'a [CallFrame],
     /// Detected Gnosis Safe `ExecutionFromModuleFailure` logs.
     pub safe_module_failures: &'a [SafeModuleFailure],
+    /// Detected silent `Multicall3` sub-call / ERC-20 `false`-return failures.
+    pub multicall3_failures: &'a [Multicall3SubcallFailure],
     /// Detected runtime `SELFDESTRUCT` records.
     pub selfdestructs: &'a [SelfDestructRecord],
     /// Decoded ERC-20 `Transfer` logs.
@@ -100,10 +135,24 @@ pub struct GuardEvalContext<'a> {
     pub expected_outputs: &'a [ExpectedOutputCheck],
     /// Transaction chain used to construct canonical [`AssetId`]s for transfer logs.
     pub chain: hpm_domain::Chain,
-    /// Transaction sender address (excluded from unauthorized-recipient alerts when receiving).
+    /// Transaction sender address.
     pub sender: Address,
-    /// Transaction executor address (excluded from unauthorized-recipient alerts when receiving).
+    /// Transaction executor address.
     pub executor: Address,
+    /// Full protected custody account set (`{sender, executor} ∪ managed_accounts`) used to scope
+    /// outbound transfer & ETH recipient checks accurately.
+    pub custody_accounts: &'a BTreeSet<Address>,
+    /// Any held assets on managed custody accounts that lacked valuation evidence in `asset_prices`
+    /// (MUST block certification — zero silent `$0` pricing!).
+    pub unpriced_custody_assets: &'a [AssetId],
+    /// Pre-state verified contracts whose proxy/implementation drift set `requires_reapproval = true`
+    /// (`FC-02`: MUST block certification until resealed & reapproved!).
+    pub reapproval_required_addresses: &'a [Address],
+    /// Live post-simulation protocol health probe failures (e.g., Compound v2 shortfall > 0 or
+    /// reverted `getUserAccountData` / `getAccountLiquidity` probe).
+    pub protocol_probe_failures: &'a [(String, String)],
+    /// Mandatory onchain post-condition guard enforcement failures (`FC-10` / Blocker #4).
+    pub postcondition_failures: &'a [String],
 }
 
 /// Evaluates all 7 `AnomalyKind` scam/drain guards plus slippage and Safe silent-failure checks.
@@ -116,6 +165,8 @@ pub fn evaluate_all_guards(ctx: &GuardEvalContext<'_>) -> Result<Vec<AnomalyAler
     let mut alert_seq: u32 = 1;
 
     check_net_base_drain(ctx, &mut alerts, &mut alert_seq)?;
+    check_unpriced_custody_assets(ctx, &mut alerts, &mut alert_seq);
+    check_postcondition_enforcement(ctx, &mut alerts, &mut alert_seq);
     check_valuation_spread(ctx, &mut alerts, &mut alert_seq);
     check_unexpected_approvals(ctx, &mut alerts, &mut alert_seq);
     check_untrusted_code_and_safe_failures(ctx, &mut alerts, &mut alert_seq);
@@ -125,6 +176,50 @@ pub fn evaluate_all_guards(ctx: &GuardEvalContext<'_>) -> Result<Vec<AnomalyAler
     check_expected_output_slippage(ctx, &mut alerts, &mut alert_seq)?;
 
     Ok(alerts)
+}
+
+fn check_postcondition_enforcement(
+    ctx: &GuardEvalContext<'_>,
+    alerts: &mut Vec<AnomalyAlert>,
+    seq: &mut u32,
+) {
+    for detail in ctx.postcondition_failures {
+        alerts.push(AnomalyAlert {
+            alert_id: next_id("E5010-FC10-GUARD", seq),
+            severity: AlertSeverity::Critical,
+            kind: AnomalyKind::UntrustedCodeExecution {
+                target: ctx.executor,
+                call_type: "MISSING_OR_UNEXECUTED_POSTCONDITION_GUARD".to_owned(),
+                observed_codehash: B256::ZERO,
+            },
+            summary: detail.clone(),
+            blocks_approval: true,
+        });
+    }
+}
+
+fn check_unpriced_custody_assets(
+    ctx: &GuardEvalContext<'_>,
+    alerts: &mut Vec<AnomalyAlert>,
+    seq: &mut u32,
+) {
+    let threshold_bps = ctx.mandate.max_drain_bps.raw();
+    for asset in ctx.unpriced_custody_assets {
+        alerts.push(AnomalyAlert {
+            alert_id: next_id("E5010-UNPRICED", seq),
+            severity: AlertSeverity::Critical,
+            kind: AnomalyKind::ValuationSpreadAnomaly {
+                onchain_mark_base_raw: "0".to_owned(),
+                swap_realizable_base_raw: "0".to_owned(),
+                spread_bps: BPS_DENOMINATOR,
+                threshold_bps,
+            },
+            summary: format!(
+                "managed custody holds non-zero balance of unpriced asset {asset}; certification denied due to missing valuation evidence"
+            ),
+            blocks_approval: true,
+        });
+    }
 }
 
 fn next_id(prefix: &str, seq: &mut u32) -> String {
@@ -267,6 +362,38 @@ fn check_untrusted_code_and_safe_failures(
         });
     }
 
+    // 1b. Silent Multicall3 sub-call failures / non-reverting ERC-20 `false` returns
+    for failure in ctx.multicall3_failures {
+        alerts.push(AnomalyAlert {
+            alert_id: next_id("E7002-MC3-FALSE", seq),
+            severity: AlertSeverity::Critical,
+            kind: AnomalyKind::UntrustedCodeExecution {
+                target: failure.target,
+                call_type: "MULTICALL3_SUBCALL_FAILURE".to_owned(),
+                observed_codehash: B256::ZERO,
+            },
+            summary: failure.reason.clone(),
+            blocks_approval: true,
+        });
+    }
+
+    // 1c. Proxy/implementation drift requiring operator reapproval (`FC-02`)
+    for &addr in ctx.reapproval_required_addresses {
+        alerts.push(AnomalyAlert {
+            alert_id: next_id("E3032-REAPPROVAL", seq),
+            severity: AlertSeverity::Critical,
+            kind: AnomalyKind::UntrustedCodeExecution {
+                target: addr,
+                call_type: "PROXY_REAPPROVAL_REQUIRED".to_owned(),
+                observed_codehash: B256::ZERO,
+            },
+            summary: format!(
+                "pre-state contract {addr} detected proxy/implementation drift requiring resealing and reapproval (FC-02)"
+            ),
+            blocks_approval: true,
+        });
+    }
+
     // 2. Runtime SELFDESTRUCT observation
     for sd in ctx.selfdestructs {
         alerts.push(AnomalyAlert {
@@ -286,6 +413,14 @@ fn check_untrusted_code_and_safe_failures(
     }
 
     // 3. Unverified code execution / DELEGATECALL / codehash drift
+    check_call_frame_codehashes(ctx, alerts, seq);
+}
+
+fn check_call_frame_codehashes(
+    ctx: &GuardEvalContext<'_>,
+    alerts: &mut Vec<AnomalyAlert>,
+    seq: &mut u32,
+) {
     // Note: DELEGATECALL/CALLCODE to an unverified target is ALWAYS blocked even when
     // `verified_codehashes` is empty!
     for frame in ctx.call_frames {
@@ -361,43 +496,47 @@ fn check_recipient_mismatch(
     alerts: &mut Vec<AnomalyAlert>,
     seq: &mut u32,
 ) {
-    if ctx.allowed_recipients.is_empty() {
-        return;
-    }
-    // Check ERC-20 transfers where tokens exit the sender/executor to an unexpected address.
+    // Check outbound ERC-20 transfers FROM managed custody accounts to destinations outside
+    // `custody_accounts ∪ allowed_recipients` (NEVER skipping when `allowed_recipients` is empty,
+    // and NEVER false-flagging third-party AMM internal transfers!).
     for xfer in ctx.erc20_transfers {
         if xfer.amount.is_zero() || xfer.to.is_zero() {
             continue;
         }
-        let is_allowed = xfer.to == ctx.sender
-            || xfer.to == ctx.executor
-            || ctx.allowed_recipients.contains(&xfer.to);
+        if !ctx.custody_accounts.contains(&xfer.from) {
+            continue;
+        }
+        let is_allowed =
+            ctx.custody_accounts.contains(&xfer.to) || ctx.allowed_recipients.contains(&xfer.to);
         if !is_allowed {
             alerts.push(AnomalyAlert {
                 alert_id: next_id("E5010-RECIPIENT", seq),
                 severity: AlertSeverity::Critical,
                 kind: AnomalyKind::RecipientMismatch {
                     asset: AssetId::erc20(ctx.chain, xfer.token),
-                    expected_recipient: ctx.sender,
+                    expected_recipient: xfer.from,
                     actual_recipient: xfer.to,
                     amount_raw: xfer.amount.to_string(),
                 },
                 summary: format!(
-                    "ERC-20 token {} transferred {} to undeclared recipient {}",
-                    xfer.token, xfer.amount, xfer.to
+                    "ERC-20 token {} transferred {} from managed custody {} to undeclared recipient {}",
+                    xfer.token, xfer.amount, xfer.from, xfer.to
                 ),
                 blocks_approval: true,
             });
         }
     }
 
-    // Check internal native ETH value transfers exiting to an undeclared recipient.
+    // Check committed outbound native ETH value transfers FROM managed custody accounts
+    // (skipping reverted or ancestor-rolled-back frames).
     for frame in ctx.call_frames {
-        if frame.value.is_zero() || !frame.succeeded {
+        if frame.value.is_zero() || !frame.committed {
             continue;
         }
-        let is_allowed = frame.target == ctx.sender
-            || frame.target == ctx.executor
+        if !ctx.custody_accounts.contains(&frame.caller) {
+            continue;
+        }
+        let is_allowed = ctx.custody_accounts.contains(&frame.target)
             || ctx.allowed_recipients.contains(&frame.target);
         if !is_allowed {
             alerts.push(AnomalyAlert {
@@ -405,13 +544,13 @@ fn check_recipient_mismatch(
                 severity: AlertSeverity::Critical,
                 kind: AnomalyKind::RecipientMismatch {
                     asset: AssetId::native(ctx.chain),
-                    expected_recipient: ctx.sender,
+                    expected_recipient: frame.caller,
                     actual_recipient: frame.target,
                     amount_raw: frame.value.to_string(),
                 },
                 summary: format!(
-                    "native ETH value {} wei exited to undeclared recipient {}",
-                    frame.value, frame.target
+                    "native ETH value {} wei exited managed custody {} to undeclared recipient {}",
+                    frame.value, frame.caller, frame.target
                 ),
                 blocks_approval: true,
             });
@@ -424,16 +563,53 @@ fn check_health_factors(
     alerts: &mut Vec<AnomalyAlert>,
     seq: &mut u32,
 ) -> Result<(), SimError> {
-    let required_min_bps = ctx.mandate.health.intermediate_floor_bps();
+    let intermediate_floor = ctx.mandate.health.intermediate_floor_bps();
+    let final_floor = ctx
+        .mandate
+        .health
+        .target_bps()
+        .saturating_sub(ctx.mandate.health.tolerance_bps())
+        .max(intermediate_floor);
+
+    for (protocol, detail) in ctx.protocol_probe_failures {
+        alerts.push(AnomalyAlert {
+            alert_id: next_id("E5001-HEALTH-PROBE", seq),
+            severity: AlertSeverity::Critical,
+            kind: AnomalyKind::HealthFactorViolation {
+                protocol: protocol.clone(),
+                observed_hf_bps: 0,
+                required_min_bps: final_floor,
+            },
+            summary: format!("post-simulation lending health probe failed on {protocol}: {detail}"),
+            blocks_approval: true,
+        });
+    }
+
     for reading in ctx.health_readings {
-        let healthy =
-            health_ratio_ge_bps(reading.collateral_base, reading.debt_base, required_min_bps)?;
+        if reading.liquidation_threshold_bps > BPS_DENOMINATOR {
+            return Err(SimError::Math(hpm_kernel::KernelMathError::InvalidInput));
+        }
+        let required_min_bps = match reading.stage {
+            HealthCheckStage::Intermediate => intermediate_floor,
+            HealthCheckStage::Final => final_floor,
+        };
+        let risk_adjusted_collateral = hpm_kernel::checked_mul_div_u128(
+            reading.collateral_base,
+            u128::from(reading.liquidation_threshold_bps),
+            u128::from(BPS_DENOMINATOR),
+            Rounding::Down,
+        )?;
+        let healthy = health_ratio_ge_bps(
+            risk_adjusted_collateral,
+            reading.debt_base,
+            required_min_bps,
+        )?;
         if !healthy {
             let observed_hf_bps = if reading.debt_base == 0 {
                 u32::MAX
             } else {
                 let raw = hpm_kernel::checked_mul_div_u128(
-                    reading.collateral_base,
+                    risk_adjusted_collateral,
                     u128::from(BPS_DENOMINATOR),
                     reading.debt_base,
                     Rounding::Down,
@@ -449,8 +625,12 @@ fn check_health_factors(
                     required_min_bps,
                 },
                 summary: format!(
-                    "protocol {} health factor {} bps fell below required floor {} bps",
-                    reading.protocol, observed_hf_bps, required_min_bps
+                    "protocol {} risk-adjusted health factor {} bps (LT={} bps, stage={:?}) fell below required floor {} bps",
+                    reading.protocol,
+                    observed_hf_bps,
+                    reading.liquidation_threshold_bps,
+                    reading.stage,
+                    required_min_bps
                 ),
                 blocks_approval: true,
             });

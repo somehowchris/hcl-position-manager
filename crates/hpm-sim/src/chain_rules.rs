@@ -14,7 +14,9 @@ use alloy_eips::eip7840::BlobParams;
 use alloy_evm::eth::spec::EthSpec;
 use alloy_evm::{EvmEnv, spec_by_timestamp_and_block_number};
 use alloy_hardforks::EthereumHardforks;
-use alloy_primitives::{Address, Bytes as AlloyBytes, Signature, TxKind, U256, address, b256};
+use alloy_primitives::{
+    Address, B256, Bytes as AlloyBytes, Signature, TxKind, U256, address, b256,
+};
 use base_common_chains::ChainUpgrades;
 use base_common_evm::{BaseSpecId, BaseTransaction, BaseUpgrade, L1BlockInfo};
 use hpm_domain::Chain;
@@ -158,6 +160,8 @@ pub struct MainnetSimContext {
     pub base_fee: u64,
     /// Block coinbase / beneficiary address.
     pub beneficiary: Address,
+    /// Block `PREVRANDAO` (`mix_hash`) value — strictly separated from `header.block_hash` (`FC-08`).
+    pub prevrandao: B256,
     /// Block gas limit.
     pub block_gas_limit: u64,
     /// Resolved REVM [`SpecId`].
@@ -202,10 +206,18 @@ impl MainnetSimContext {
             timestamp,
             base_fee,
             beneficiary,
+            prevrandao: B256::ZERO,
             block_gas_limit: 60_000_000,
             spec_id,
             blob_params,
         })
+    }
+
+    /// Sets the explicit block `PREVRANDAO` (`mix_hash`) value (`FC-08`).
+    #[must_use]
+    pub const fn with_prevrandao(mut self, prevrandao: B256) -> Self {
+        self.prevrandao = prevrandao;
+        self
     }
 
     /// Builds an [`EvmEnv`] for `EthEvmFactory` with explicit BPO-aware `BlobParams` (`SPEC-03 §2.2`).
@@ -219,7 +231,7 @@ impl MainnetSimContext {
             base_fee_per_gas: Some(self.base_fee),
             blob_gas_used: Some(0),
             excess_blob_gas: Some(self.header.excess_blob_gas.unwrap_or(0)),
-            mix_hash: self.header.block_hash,
+            mix_hash: self.prevrandao,
             ..Header::default()
         };
         EvmEnv::for_eth_block(
@@ -245,6 +257,8 @@ pub struct BaseSimContext {
     pub base_fee: u64,
     /// Sequencer / coinbase fee recipient address.
     pub beneficiary: Address,
+    /// Block `PREVRANDAO` value — strictly separated from `header.block_hash` (`FC-08`).
+    pub prevrandao: B256,
     /// L2 block gas limit.
     pub block_gas_limit: u64,
     /// Resolved Base hardfork [`BaseSpecId`].
@@ -305,10 +319,18 @@ impl BaseSimContext {
             timestamp,
             base_fee,
             beneficiary,
+            prevrandao: B256::ZERO,
             block_gas_limit: 150_000_000,
             spec_id,
             l1_fee_config,
         })
+    }
+
+    /// Sets the explicit block `PREVRANDAO` value (`FC-08`).
+    #[must_use]
+    pub const fn with_prevrandao(mut self, prevrandao: B256) -> Self {
+        self.prevrandao = prevrandao;
+        self
     }
 
     /// Builds an [`EvmEnv<BaseSpecId>`] mirroring `BaseEvmEnvBuilder` without linking `reth`.
@@ -325,7 +347,7 @@ impl BaseSimContext {
             gas_limit: self.block_gas_limit,
             basefee: self.base_fee,
             difficulty: U256::ZERO,
-            prevrandao: Some(self.header.block_hash),
+            prevrandao: Some(self.prevrandao),
             blob_excess_gas_and_price: Some(BlobExcessGasAndPrice {
                 excess_blob_gas: 0,
                 blob_gasprice: 1,
@@ -394,6 +416,15 @@ impl ChainSimulator {
                 chain: header.chain,
                 timestamp: header.timestamp,
             }),
+        }
+    }
+
+    /// Attaches an explicit `PREVRANDAO` value (distinct from `header.block_hash`, `FC-08`).
+    #[must_use]
+    pub fn with_prevrandao(self, prevrandao: B256) -> Self {
+        match self {
+            Self::EthereumMainnet(ctx) => Self::EthereumMainnet(ctx.with_prevrandao(prevrandao)),
+            Self::BaseMainnet(ctx) => Self::BaseMainnet(ctx.with_prevrandao(prevrandao)),
         }
     }
 

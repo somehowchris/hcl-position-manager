@@ -192,45 +192,51 @@ impl LotLedger {
             ));
         }
         let lot_dedup_key = (req.position_id.clone(), req.asset, req.lot_id.clone());
-        if !self.seen_lot_ids.insert(lot_dedup_key) {
+        if self.seen_lot_ids.contains(&lot_dedup_key) {
             return Err(AccountingError::InvalidInput(format!(
                 "duplicate lot_id `{}` for position `{}` asset {}",
                 req.lot_id, req.position_id, req.asset
             )));
         }
+
+        // Compute ALL fallible updates BEFORE mutating any ledger state so failed acquisitions
+        // leave `seen_lot_ids`, `lots`, counters, and `journal` completely untouched.
+        let ext_cf = if req.cash_flow_kind == CashFlowKind::ExternalDeposit {
+            SignedU256::positive(req.cost_base)
+        } else {
+            SignedU256::ZERO
+        };
+        let next_external_cashflow = self.cumulative_external_cashflow.checked_add(ext_cf)?;
+
         let key = (req.position_id.clone(), req.asset);
-        let queue = self.lots.entry(key).or_default();
-        queue.push_back(TaxLot {
+        let lot = TaxLot {
             lot_id: req.lot_id.clone(),
             position_id: req.position_id.clone(),
             asset: req.asset,
             acquired_unix_secs: req.timestamp_unix_secs,
             remaining_quantity: req.quantity,
             remaining_cost_base: req.cost_base,
-        });
-
-        let ext_cf = if req.cash_flow_kind == CashFlowKind::ExternalDeposit {
-            SignedU256::positive(req.cost_base)
-        } else {
-            SignedU256::ZERO
         };
-        self.cumulative_external_cashflow =
-            self.cumulative_external_cashflow.checked_add(ext_cf)?;
-        self.journal.push(CashFlowEvent {
+        let event = CashFlowEvent {
             timestamp_unix_secs: req.timestamp_unix_secs,
             position_id: Some(req.position_id),
             kind: req.cash_flow_kind,
             external_cashflow_base_raw: ext_cf.to_raw_signed_string(),
             memo: format!("acquire lot {}", req.lot_id),
-        });
+        };
+
+        let _inserted = self.seen_lot_ids.insert(lot_dedup_key);
+        self.lots.entry(key).or_default().push_back(lot);
+        self.cumulative_external_cashflow = next_external_cashflow;
+        self.journal.push(event);
         Ok(())
     }
 
     /// Relieves lots for a partial or full disposal using the configured [`CostBasisMethod`]
     /// (`Fifo`, `WeightedAverage`, or `SpecificId`).
     ///
-    /// Guarantees exact cost-basis conservation: relieving the last unit of a lot ALWAYS relieves
-    /// 100% of its remaining cost basis (zero rounding dust leakage!).
+    /// Guarantees exact cost-basis conservation AND full atomicity: if any lot relief or checked
+    /// arithmetic step fails, no lots, counters, or journal entries are modified.
     ///
     /// # Errors
     ///
@@ -247,9 +253,9 @@ impl LotLedger {
         }
 
         let key = (req.position_id.clone(), req.asset);
-        let queue =
+        let existing_queue =
             self.lots
-                .get_mut(&key)
+                .get(&key)
                 .ok_or_else(|| AccountingError::InsufficientLotQuantity {
                     position_id: req.position_id.clone(),
                     asset: req.asset,
@@ -258,7 +264,7 @@ impl LotLedger {
                 })?;
 
         let mut total_avail = U256::ZERO;
-        for lot in queue.iter() {
+        for lot in existing_queue {
             total_avail = total_avail
                 .checked_add(lot.remaining_quantity)
                 .ok_or(KernelMathError::Overflow)?;
@@ -272,10 +278,13 @@ impl LotLedger {
             });
         }
 
+        // Stage lot mutations on a local copy and validate EVERY checked accumulation before
+        // committing to `self` so any mid-operation error leaves the ledger untouched!
+        let mut staged_queue = existing_queue.clone();
         let (relieved_cost, consumed_lots) = match self.method {
-            CostBasisMethod::Fifo => relieve_fifo(queue, req.quantity)?,
+            CostBasisMethod::Fifo => relieve_fifo(&mut staged_queue, req.quantity)?,
             CostBasisMethod::WeightedAverage => {
-                relieve_weighted_average(queue, req.quantity, total_avail)?
+                relieve_weighted_average(&mut staged_queue, req.quantity, total_avail)?
             }
             CostBasisMethod::SpecificId => {
                 let target_id = req.specific_lot_id.as_deref().ok_or_else(|| {
@@ -283,12 +292,18 @@ impl LotLedger {
                         "SpecificId cost-basis disposal requires specific_lot_id".to_owned(),
                     )
                 })?;
-                relieve_specific_id(queue, target_id, req.quantity, &req.position_id, req.asset)?
+                relieve_specific_id(
+                    &mut staged_queue,
+                    target_id,
+                    req.quantity,
+                    &req.position_id,
+                    req.asset,
+                )?
             }
         };
 
         let realized_pnl_base = SignedU256::from_diff(req.proceeds_base, relieved_cost);
-        self.cumulative_realized_pnl = self
+        let next_realized_pnl = self
             .cumulative_realized_pnl
             .checked_add(realized_pnl_base)?;
 
@@ -297,15 +312,22 @@ impl LotLedger {
         } else {
             SignedU256::ZERO
         };
-        self.cumulative_external_cashflow =
-            self.cumulative_external_cashflow.checked_add(ext_cf)?;
-        self.journal.push(CashFlowEvent {
+        let next_external_cashflow = self.cumulative_external_cashflow.checked_add(ext_cf)?;
+
+        let event = CashFlowEvent {
             timestamp_unix_secs: req.timestamp_unix_secs,
             position_id: Some(req.position_id.clone()),
             kind: req.cash_flow_kind,
             external_cashflow_base_raw: ext_cf.to_raw_signed_string(),
             memo: format!("dispose {}", req.quantity),
-        });
+        };
+
+        if let Some(target_queue) = self.lots.get_mut(&key) {
+            *target_queue = staged_queue;
+        }
+        self.cumulative_realized_pnl = next_realized_pnl;
+        self.cumulative_external_cashflow = next_external_cashflow;
+        self.journal.push(event);
 
         Ok(DisposalResult {
             relieved_cost_base: relieved_cost,

@@ -325,14 +325,14 @@ struct HeldValuationAcc {
     held_count: usize,
     mark_valued_count: usize,
     unwind_valued_count: usize,
+    joint_valued_count: usize,
     flags: u8,
 }
 
 impl HeldValuationAcc {
-    const FLAG_JOINT: u8 = 1 << 0;
-    const FLAG_LOCKED: u8 = 1 << 1;
-    const FLAG_NO_ROUTE: u8 = 1 << 2;
-    const FLAG_TRAP: u8 = 1 << 3;
+    const FLAG_LOCKED: u8 = 1 << 0;
+    const FLAG_NO_ROUTE: u8 = 1 << 1;
+    const FLAG_TRAP: u8 = 1 << 2;
 
     const fn has(&self, mask: u8) -> bool {
         (self.flags & mask) != 0
@@ -367,17 +367,14 @@ impl HeldValuationAcc {
                 .checked_add(parsed)
                 .ok_or(KernelMathError::Overflow)?;
             self.unwind_valued_count = self.unwind_valued_count.saturating_add(1);
-            let joint_val = match &val.joint_realizable_base {
-                Some(jraw) => {
-                    self.flags |= Self::FLAG_JOINT;
-                    parse_u256(jraw)?
-                }
-                None => parsed,
-            };
-            self.sum_joint = self
-                .sum_joint
-                .checked_add(joint_val)
-                .ok_or(KernelMathError::Overflow)?;
+            if let Some(ref jraw) = val.joint_realizable_base {
+                let joint_val = parse_u256(jraw)?;
+                self.sum_joint = self
+                    .sum_joint
+                    .checked_add(joint_val)
+                    .ok_or(KernelMathError::Overflow)?;
+                self.joint_valued_count = self.joint_valued_count.saturating_add(1);
+            }
         }
         self.sum_slip = self
             .sum_slip
@@ -491,6 +488,9 @@ fn finalize_held_aggregation(
         mark_outcome == ValuationOutcome::Valued || mark_outcome == ValuationOutcome::Incomplete;
     let has_unwind = unwind_outcome == ValuationOutcome::Valued
         || unwind_outcome == ValuationOutcome::Incomplete;
+    let all_have_joint = acc.held_count > 0
+        && unwind_outcome == ValuationOutcome::Valued
+        && acc.joint_valued_count == acc.held_count;
 
     Ok(DualValuation {
         base_currency,
@@ -498,8 +498,7 @@ fn finalize_held_aggregation(
         unwind_outcome,
         onchain_mark_base: has_mark.then(|| net_mark.to_string()),
         swap_realizable_base: has_unwind.then(|| net_realizable.to_string()),
-        joint_realizable_base: (acc.has(HeldValuationAcc::FLAG_JOINT) && has_unwind)
-            .then(|| net_joint.to_string()),
+        joint_realizable_base: all_have_joint.then(|| net_joint.to_string()),
         inefficiency_gap_base: gap_base,
         inefficiency_gap_bps: gap_bps,
         friction_breakdown: FrictionBreakdown {
@@ -559,7 +558,97 @@ fn zero_friction() -> FrictionBreakdown {
     }
 }
 
-fn parse_u256(raw: &str) -> Result<U256, AccountingError> {
+/// Reconciles a [`DualValuation`] against a merged, exit-capacity-bounded [`ClaimGraph`]
+/// realizable bound (`FC-09`), clamping `swap_realizable_base` and `joint_realizable_base` to
+/// `bounded_claim_realizable` and recomputing spread, unexplained leak, and inefficiency status.
+///
+/// # Errors
+///
+/// Returns [`AccountingError::InvalidInput`] or [`AccountingError::Math`] if string amounts cannot
+/// be parsed or 256-bit arithmetic overflows.
+pub(crate) fn reconcile_dual_valuation_with_capacity_bound(
+    val: &DualValuation,
+    bounded_claim_realizable: U256,
+    policy: DualValuationPolicy,
+) -> Result<DualValuation, AccountingError> {
+    if val.unwind_outcome != ValuationOutcome::Valued {
+        return Ok(val.clone());
+    }
+    let Some(ref raw_real) = val.swap_realizable_base else {
+        return Ok(val.clone());
+    };
+    let current_real = parse_u256(raw_real)?;
+    let clamped_real = current_real.min(bounded_claim_realizable);
+    let clamped_joint = match &val.joint_realizable_base {
+        Some(raw_j) => Some(parse_u256(raw_j)?.min(bounded_claim_realizable)),
+        None => None,
+    };
+    if clamped_real == current_real
+        && clamped_joint.as_ref().map(ToString::to_string).as_deref()
+            == val.joint_realizable_base.as_deref()
+    {
+        return Ok(val.clone());
+    }
+
+    let slip = parse_u256(&val.friction_breakdown.slippage_base)?;
+    let exit_fees = parse_u256(&val.friction_breakdown.protocol_exit_fees_base)?;
+    let gas = parse_u256(&val.friction_breakdown.gas_cost_base)?;
+    let explained = slip
+        .checked_add(exit_fees)
+        .ok_or(KernelMathError::Overflow)?
+        .checked_add(gas)
+        .ok_or(KernelMathError::Overflow)?;
+
+    let (gap_base, gap_bps, unexplained_leak, status) = if val.mark_outcome
+        == ValuationOutcome::Valued
+        && let Some(ref raw_mark) = val.onchain_mark_base
+    {
+        let mark = parse_u256(raw_mark)?;
+        let signed_gap = SignedU256::from_diff(mark, clamped_real);
+        let positive_gap = mark.saturating_sub(clamped_real);
+        let bps = compute_gap_bps_u256(mark, clamped_real)?;
+        let unexplained = positive_gap.saturating_sub(explained);
+        let next_status = if val.status == InefficiencyStatus::CriticalAnomalyOrTrap {
+            InefficiencyStatus::CriticalAnomalyOrTrap
+        } else {
+            classify_spread_status(bps, policy)
+        };
+        (
+            Some(signed_gap.to_raw_signed_string()),
+            Some(bps),
+            unexplained.to_string(),
+            next_status,
+        )
+    } else {
+        (
+            val.inefficiency_gap_base.clone(),
+            val.inefficiency_gap_bps,
+            val.friction_breakdown.unexplained_leak_base.clone(),
+            val.status,
+        )
+    };
+
+    Ok(DualValuation {
+        base_currency: val.base_currency,
+        mark_outcome: val.mark_outcome,
+        unwind_outcome: val.unwind_outcome,
+        onchain_mark_base: val.onchain_mark_base.clone(),
+        swap_realizable_base: Some(clamped_real.to_string()),
+        joint_realizable_base: clamped_joint.map(|v| v.to_string()),
+        inefficiency_gap_base: gap_base,
+        inefficiency_gap_bps: gap_bps,
+        friction_breakdown: FrictionBreakdown {
+            slippage_base: val.friction_breakdown.slippage_base.clone(),
+            protocol_exit_fees_base: val.friction_breakdown.protocol_exit_fees_base.clone(),
+            gas_cost_base: val.friction_breakdown.gas_cost_base.clone(),
+            unexplained_leak_base: unexplained_leak,
+        },
+        status,
+        completeness: val.completeness,
+    })
+}
+
+pub(crate) fn parse_u256(raw: &str) -> Result<U256, AccountingError> {
     U256::from_str_radix(raw, 10)
         .map_err(|e| AccountingError::InvalidInput(format!("invalid U256 decimal '{raw}': {e}")))
 }

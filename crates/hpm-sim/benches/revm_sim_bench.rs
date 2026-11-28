@@ -11,13 +11,13 @@ use hpm_domain::{
     AssetId, BorrowAuthority, Bps, Chain, ExecutionTarget, HealthBand, MandateMode,
     MetamorphicPolicy, PlanId, ProgramId, ProtocolId, RawCalldataPolicy, RiskMandate,
 };
-use hpm_execution_ir::{LoweredBundle, LoweredPayload, RawCallTx};
+use hpm_execution_ir::{LoweredBundle, LoweredPayload, RawCallTx, SealedTxEnvelope};
 use hpm_rpc::SnapshotHeader;
 use hpm_sim::{
     AssetBasePrice, BASE_BERYL_TIMESTAMP, BASE_FEE_VAULT, BASE_L1_FEE_VAULT,
     BASE_OPERATOR_FEE_VAULT, BaseL1FeeConfig, MAINNET_BPO2_TIMESTAMP, OfflineWitnessDb,
-    OfflineWitnessSnapshot, SimBackendDb, SimulationBlockMode, SimulationRequest, Simulator,
-    WitnessMissPolicy,
+    OfflineWitnessSnapshot, PostConditionEnforcement, SimBackendDb, SimulationBlockMode,
+    SimulationRequest, Simulator, WitnessMissPolicy,
 };
 
 const SENDER: Address = address!("0x1000000000000000000000000000000000000001");
@@ -88,6 +88,15 @@ fn build_mainnet_fixture<'a>(
         verified_impl_codehashes: BTreeMap::new(),
         mandate_hash,
         expires_at_unix_secs: eth_header.timestamp + 600,
+        transactions: vec![SealedTxEnvelope {
+            to: RECEIVER,
+            value: U256::from(1_000_000_000_000_000u64),
+            nonce: 0,
+            data: Bytes::new(),
+        }],
+        required_boundaries: Vec::new(),
+        sealed_code_pins: Vec::new(),
+        postcondition_commitment: None,
         payload: LoweredPayload::RawCalldata {
             txs: vec![RawCallTx {
                 to: RECEIVER,
@@ -108,20 +117,25 @@ fn build_mainnet_fixture<'a>(
         header: eth_header,
         block_mode: SimulationBlockMode::HistoricalReplay,
         beneficiary: COINBASE,
+        prevrandao: B256::ZERO,
         base_l1_fee_config: BaseL1FeeConfig::LoadFromPredeploy,
         mandate,
         base_currency: AssetId::native(Chain::EthereumMainnet),
         expected_execution_id: None,
-        encoded_envelope: None,
+        postcondition_enforcement: PostConditionEnforcement::AllowUnguardedDryRun,
         registry: None,
         contract_checks: Vec::new(),
         tracked_balances: Vec::new(),
         tracked_allowances: Vec::new(),
         allowed_spenders: BTreeSet::new(),
         allowed_recipients: eth_recipients,
+        managed_accounts: BTreeSet::new(),
+        void_return_erc20_allowlist: BTreeSet::new(),
+        expected_safe_module: None,
         asset_prices: eth_prices,
         realizable_unwind_override_base: None,
         health_readings: Vec::new(),
+        health_probes: Vec::new(),
         expected_outputs: Vec::new(),
         max_call_frames: 256,
     };
@@ -173,6 +187,15 @@ fn build_base_fixture<'a>(
         verified_impl_codehashes: BTreeMap::new(),
         mandate_hash,
         expires_at_unix_secs: base_header.timestamp + 600,
+        transactions: vec![SealedTxEnvelope {
+            to: RECEIVER,
+            value: U256::from(1_000_000_000_000_000u64),
+            nonce: 0,
+            data: Bytes::new(),
+        }],
+        required_boundaries: Vec::new(),
+        sealed_code_pins: Vec::new(),
+        postcondition_commitment: None,
         payload: LoweredPayload::RawCalldata {
             txs: vec![RawCallTx {
                 to: RECEIVER,
@@ -190,22 +213,27 @@ fn build_base_fixture<'a>(
         header: base_header,
         block_mode: SimulationBlockMode::HistoricalReplay,
         beneficiary: COINBASE,
+        prevrandao: B256::ZERO,
         base_l1_fee_config: BaseL1FeeConfig::realistic_offline_post_jovian(
             base_header.block_number,
         ),
         mandate,
         base_currency: AssetId::native(Chain::Base),
         expected_execution_id: None,
-        encoded_envelope: None,
+        postcondition_enforcement: PostConditionEnforcement::AllowUnguardedDryRun,
         registry: None,
         contract_checks: Vec::new(),
         tracked_balances: Vec::new(),
         tracked_allowances: Vec::new(),
         allowed_spenders: BTreeSet::new(),
         allowed_recipients: base_recipients,
+        managed_accounts: BTreeSet::new(),
+        void_return_erc20_allowlist: BTreeSet::new(),
+        expected_safe_module: None,
         asset_prices: base_prices,
         realizable_unwind_override_base: None,
         health_readings: Vec::new(),
+        health_probes: Vec::new(),
         expected_outputs: Vec::new(),
         max_call_frames: 256,
     };

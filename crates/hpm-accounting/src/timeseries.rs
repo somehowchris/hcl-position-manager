@@ -129,14 +129,54 @@ pub struct TimedCashFlow {
     pub amount_base: i128,
 }
 
+/// Full-precision 256-bit cash-flow point `(timestamp_unix_secs, investor_cashflow_base)` for
+/// MWR/XIRR calculation without dropping flows exceeding `i128::MAX`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WideTimedCashFlow {
+    /// Event Unix timestamp in seconds.
+    pub timestamp_unix_secs: u64,
+    /// Investor perspective cashflow (`-` investment, `+` return/withdrawal/ending NAV).
+    pub amount_base: SignedU256,
+}
+
+/// Explicit outcome of deterministic fixed-point Money-Weighted Return (MWR / XIRR) root-finding.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed MWR solver outcome ontology distinguishing unique, ambiguous, missing, and overflow cases"
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MwrOutcome {
+    /// Unique root found inside `[-9_999 bps, +1_000_000 bps]`.
+    Solved(i64),
+    /// Multiple distinct roots exist inside `[-9_999 bps, +1_000_000 bps]` (non-monotonic cashflow
+    /// series such as `[-100, +230, -132]`); IRR is financially ambiguous.
+    AmbiguousMultipleRoots {
+        /// Distinct root estimates in basis points sorted ascending.
+        roots_bps: Vec<i64>,
+    },
+    /// No root exists inside `[-9_999 bps, +1_000_000 bps]`.
+    NoRootInRange,
+    /// Fewer than 2 non-zero cashflows, zero duration, or all cashflows share the same sign.
+    InsufficientData,
+    /// Fixed-point NPV evaluation overflowed `i128` bounds at a probe point.
+    NumericOverflow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TwrState {
+    Uninitialized,
+    Active,
+    Incomplete,
+}
+
 struct SeriesAcc {
     twr_wealth: U256,
     peak_wealth: U256,
     max_drawdown_bps: u32,
-    has_active_twr_period: bool,
+    twr_state: TwrState,
     prev_nav: Option<U256>,
     net_external_cf: SignedU256,
-    investor_flows: Vec<TimedCashFlow>,
+    investor_flows: Vec<WideTimedCashFlow>,
     rows: Vec<HistoricalCheckpointRow>,
 }
 
@@ -147,7 +187,7 @@ impl SeriesAcc {
             twr_wealth: initial,
             peak_wealth: initial,
             max_drawdown_bps: 0,
-            has_active_twr_period: false,
+            twr_state: TwrState::Uninitialized,
             prev_nav: None,
             net_external_cf: SignedU256::ZERO,
             investor_flows: Vec::with_capacity(capacity),
@@ -164,26 +204,23 @@ impl SeriesAcc {
         let cf = cp.external_cashflow_base;
 
         if idx == 0 {
-            if let Some(start_nav) = nav_opt
-                && let Ok(nav_i128) = i128::try_from(start_nav)
-                && nav_i128 > 0
-                && let Some(neg) = nav_i128.checked_neg()
-            {
-                self.investor_flows.push(TimedCashFlow {
-                    timestamp_unix_secs: cp.block_ref.timestamp,
-                    amount_base: neg,
-                });
+            if let Some(start_nav) = nav_opt {
+                if !start_nav.is_zero() {
+                    self.investor_flows.push(WideTimedCashFlow {
+                        timestamp_unix_secs: cp.block_ref.timestamp,
+                        amount_base: SignedU256::negative(start_nav),
+                    });
+                }
+            } else if !cf.is_zero() {
+                self.twr_state = TwrState::Incomplete;
             }
             self.prev_nav = nav_opt;
         } else {
             self.net_external_cf = self.net_external_cf.checked_add(cf)?;
-            if !cf.is_zero()
-                && let Some(cf_i128) = cf.to_i128()
-                && let Some(inv_cf) = cf_i128.checked_neg()
-            {
-                self.investor_flows.push(TimedCashFlow {
+            if !cf.is_zero() {
+                self.investor_flows.push(WideTimedCashFlow {
                     timestamp_unix_secs: cp.block_ref.timestamp,
-                    amount_base: inv_cf,
+                    amount_base: cf.negate(),
                 });
             }
             self.update_twr_and_drawdown(nav_opt, cf)?;
@@ -192,30 +229,15 @@ impl SeriesAcc {
             }
         }
 
-        let row_twr_bps = if self.has_active_twr_period {
-            Some(wealth_index_to_return_bps(self.twr_wealth)?)
-        } else {
-            None
-        };
-        let row_money_weighted_bps = if idx > 0
-            && let Some(cur_nav) = nav_opt
-            && let Ok(cur_nav_i128) = i128::try_from(cur_nav)
-        {
-            let mut prefix_flows = self.investor_flows.clone();
-            prefix_flows.push(TimedCashFlow {
-                timestamp_unix_secs: cp.block_ref.timestamp,
-                amount_base: cur_nav_i128,
-            });
-            compute_mwr_bps(&prefix_flows, MwrHorizon::CumulativeWindow)
-        } else {
-            None
+        let row_twr_bps = match self.twr_state {
+            TwrState::Active => Some(wealth_index_to_return_bps(self.twr_wealth)?),
+            TwrState::Uninitialized | TwrState::Incomplete => None,
         };
 
-        self.rows.push(build_portfolio_row(
-            cp,
-            row_twr_bps,
-            row_money_weighted_bps,
-        )?);
+        // Prefix MWR is NOT recomputed O(N^2) on every row; the window MWR is attached to the
+        // terminal portfolio row and callers needing a full prefix curve call
+        // `compute_prefix_mwr_series` on demand.
+        self.rows.push(build_portfolio_row(cp, row_twr_bps, None)?);
         for layer in &cp.position_layers {
             self.rows.push(build_layer_row(cp, layer)?);
         }
@@ -227,23 +249,38 @@ impl SeriesAcc {
         nav_opt: Option<U256>,
         cf: SignedU256,
     ) -> Result<(), AccountingError> {
-        if let (Some(p_nav), Some(c_nav)) = (self.prev_nav, nav_opt) {
+        if self.twr_state == TwrState::Incomplete {
+            return Ok(());
+        }
+        let Some(c_nav) = nav_opt else {
+            // An external cash flow occurring across an unpriced checkpoint breaks TWR linking;
+            // NEVER bridge over the missing valuation as if the deposit were investment return!
+            if !cf.is_zero() {
+                self.twr_state = TwrState::Incomplete;
+            }
+            return Ok(());
+        };
+        if let Some(p_nav) = self.prev_nav {
             let start_capital = SignedU256::positive(p_nav).checked_add(cf)?;
-            if !start_capital.is_negative() && !start_capital.is_zero() {
-                self.twr_wealth = checked_mul_div_u256_val(
-                    self.twr_wealth,
-                    c_nav,
-                    start_capital.magnitude(),
-                    Rounding::Down,
-                )?;
-                self.has_active_twr_period = true;
-                if self.twr_wealth > self.peak_wealth {
-                    self.peak_wealth = self.twr_wealth;
-                } else if self.peak_wealth > U256::ZERO {
-                    let dd = compute_gap_bps_u256(self.peak_wealth, self.twr_wealth)?;
-                    if dd > self.max_drawdown_bps {
-                        self.max_drawdown_bps = dd;
-                    }
+            if start_capital.is_negative() || start_capital.is_zero() {
+                if !c_nav.is_zero() {
+                    self.twr_state = TwrState::Incomplete;
+                }
+                return Ok(());
+            }
+            self.twr_wealth = checked_mul_div_u256_val(
+                self.twr_wealth,
+                c_nav,
+                start_capital.magnitude(),
+                Rounding::Down,
+            )?;
+            self.twr_state = TwrState::Active;
+            if self.twr_wealth > self.peak_wealth {
+                self.peak_wealth = self.twr_wealth;
+            } else if self.peak_wealth > U256::ZERO {
+                let dd = compute_gap_bps_u256(self.peak_wealth, self.twr_wealth)?;
+                if dd > self.max_drawdown_bps {
+                    self.max_drawdown_bps = dd;
                 }
             }
         }
@@ -369,33 +406,46 @@ pub fn build_historical_analytics_export(
             .then_with(|| a.layer_depth.cmp(&b.layer_depth))
     });
 
-    let start_nav = first
-        .onchain_mark_base
-        .or(first.swap_realizable_base)
-        .unwrap_or(U256::ZERO);
-    let end_nav = last
-        .onchain_mark_base
-        .or(last.swap_realizable_base)
-        .unwrap_or(U256::ZERO);
+    let first_nav_opt = first.onchain_mark_base.or(first.swap_realizable_base);
+    let last_nav_opt = last.onchain_mark_base.or(last.swap_realizable_base);
+    let start_nav = first_nav_opt.unwrap_or(U256::ZERO);
+    let end_nav = last_nav_opt.unwrap_or(U256::ZERO);
     let total_pnl = SignedU256::from_diff(end_nav, start_nav).checked_sub(acc.net_external_cf)?;
 
-    let window_twr_bps = if acc.has_active_twr_period {
-        Some(wealth_index_to_return_bps(acc.twr_wealth)?)
-    } else {
-        None
+    let window_twr_bps = match acc.twr_state {
+        TwrState::Active => Some(wealth_index_to_return_bps(acc.twr_wealth)?),
+        TwrState::Uninitialized | TwrState::Incomplete => None,
     };
 
     let window_money_weighted_bps = if checkpoints.len() > 1
-        && let Ok(end_nav_i128) = i128::try_from(end_nav)
+        && first_nav_opt.is_some()
+        && let Some(terminal_nav) = last_nav_opt
     {
-        acc.investor_flows.push(TimedCashFlow {
+        acc.investor_flows.push(WideTimedCashFlow {
             timestamp_unix_secs: to_unix_secs,
-            amount_base: end_nav_i128,
+            amount_base: SignedU256::positive(terminal_nav),
         });
-        compute_mwr_bps(&acc.investor_flows, MwrHorizon::CumulativeWindow)
+        match compute_mwr_outcome_wide(&acc.investor_flows, MwrHorizon::CumulativeWindow) {
+            MwrOutcome::Solved(bps) => Some(bps),
+            MwrOutcome::AmbiguousMultipleRoots { .. }
+            | MwrOutcome::NoRootInRange
+            | MwrOutcome::InsufficientData
+            | MwrOutcome::NumericOverflow => None,
+        }
     } else {
         None
     };
+
+    // Attach window MWR to the terminal portfolio row without O(N^2) prefix recomputation.
+    if let Some(mwr_bps) = window_money_weighted_bps
+        && let Some(terminal_row) = acc
+            .rows
+            .iter_mut()
+            .rev()
+            .find(|r| r.position_id.is_none() && r.timestamp_unix_secs == to_unix_secs)
+    {
+        terminal_row.cumulative_mwr_bps = Some(mwr_bps);
+    }
 
     let summary = HistoricalPerformanceSummary {
         start_nav_base_raw: start_nav.to_string(),
@@ -419,87 +469,249 @@ pub fn build_historical_analytics_export(
     })
 }
 
-/// Computes cashflow-adjusted Money-Weighted Return (MWR / XIRR) in basis points.
+/// Computes the on-demand prefix MWR curve across a chronological slice of
+/// [`HistoricalCheckpointInput`]s (one [`MwrOutcome`] per checkpoint).
+#[must_use]
+pub fn compute_prefix_mwr_series(
+    checkpoints: &[HistoricalCheckpointInput],
+    horizon: MwrHorizon,
+) -> Vec<MwrOutcome> {
+    let mut outcomes = Vec::with_capacity(checkpoints.len());
+    let mut flows: Vec<WideTimedCashFlow> = Vec::with_capacity(checkpoints.len());
+    let mut has_start_nav = false;
+
+    for (idx, cp) in checkpoints.iter().enumerate() {
+        let nav_opt = cp.onchain_mark_base.or(cp.swap_realizable_base);
+        if idx == 0 {
+            if let Some(start_nav) = nav_opt {
+                has_start_nav = true;
+                if !start_nav.is_zero() {
+                    flows.push(WideTimedCashFlow {
+                        timestamp_unix_secs: cp.block_ref.timestamp,
+                        amount_base: SignedU256::negative(start_nav),
+                    });
+                }
+            }
+            outcomes.push(MwrOutcome::InsufficientData);
+            continue;
+        }
+        if !cp.external_cashflow_base.is_zero() {
+            flows.push(WideTimedCashFlow {
+                timestamp_unix_secs: cp.block_ref.timestamp,
+                amount_base: cp.external_cashflow_base.negate(),
+            });
+        }
+        if has_start_nav && let Some(cur_nav) = nav_opt {
+            flows.push(WideTimedCashFlow {
+                timestamp_unix_secs: cp.block_ref.timestamp,
+                amount_base: SignedU256::positive(cur_nav),
+            });
+            outcomes.push(compute_mwr_outcome_wide(&flows, horizon));
+            let _ = flows.pop();
+        } else {
+            outcomes.push(MwrOutcome::InsufficientData);
+        }
+    }
+    outcomes
+}
+
+/// Computes cashflow-adjusted Money-Weighted Return (MWR / XIRR) in basis points, returning
+/// `Some(bps)` ONLY when a unique root exists inside `[-9_999 bps, +1_000_000 bps]`.
 ///
-/// Uses pure deterministic checked `i128` fixed-point `ln`/`exp` bisection in `[-99.99%, +10,000%]`
-/// (`SPEC-04 §4.3`, zero IEEE-754 floats, zero NaN/Inf). Returns `None` if fewer than 2 cashflows
-/// exist, all cashflows share the same sign, or no root exists inside `[-9_999 bps, +1_000_000 bps]`.
+/// For explicit distinction between ambiguous multi-root series, no-root series, insufficient data,
+/// and numeric overflow, call [`compute_mwr_outcome`] or [`compute_mwr_outcome_wide`].
 #[must_use]
 pub fn compute_mwr_bps(flows: &[TimedCashFlow], horizon: MwrHorizon) -> Option<i64> {
-    if flows.len() < 2 {
-        return None;
+    match compute_mwr_outcome(flows, horizon) {
+        MwrOutcome::Solved(bps) => Some(bps),
+        MwrOutcome::AmbiguousMultipleRoots { .. }
+        | MwrOutcome::NoRootInRange
+        | MwrOutcome::InsufficientData
+        | MwrOutcome::NumericOverflow => None,
     }
-    let has_pos = flows.iter().any(|f| f.amount_base > 0);
-    let has_neg = flows.iter().any(|f| f.amount_base < 0);
+}
+
+/// Computes the full [`MwrOutcome`] for `i128` cash flows by delegating to the wide 256-bit
+/// multi-root-aware fixed-point solver [`compute_mwr_outcome_wide`].
+#[must_use]
+pub fn compute_mwr_outcome(flows: &[TimedCashFlow], horizon: MwrHorizon) -> MwrOutcome {
+    let wide: Vec<WideTimedCashFlow> = flows
+        .iter()
+        .map(|f| WideTimedCashFlow {
+            timestamp_unix_secs: f.timestamp_unix_secs,
+            amount_base: SignedU256::from_i128(f.amount_base),
+        })
+        .collect();
+    compute_mwr_outcome_wide(&wide, horizon)
+}
+
+/// Computes cashflow-adjusted Money-Weighted Return (MWR / XIRR) over full 256-bit signed cash
+/// flows using pure deterministic checked `i128` fixed-point math (`SCALE = 10^12`, zero floats).
+///
+/// Scans an ascending grid over `[-9_999 bps, +1_000_000 bps]` and bisects every sign-change
+/// bracket to `<= 1 bps` accuracy so non-monotonic cash-flow series with multiple IRRs (e.g.,
+/// `[-100, +230, -132]`) return [`MwrOutcome::AmbiguousMultipleRoots`] instead of returning an
+/// arbitrary root or falsely reporting no root.
+#[must_use]
+pub fn compute_mwr_outcome_wide(flows: &[WideTimedCashFlow], horizon: MwrHorizon) -> MwrOutcome {
+    if flows.len() < 2 {
+        return MwrOutcome::InsufficientData;
+    }
+    let has_pos = flows
+        .iter()
+        .any(|f| !f.amount_base.is_zero() && !f.amount_base.is_negative());
+    let has_neg = flows.iter().any(|f| f.amount_base.is_negative());
     if !has_pos || !has_neg {
-        return None;
+        return MwrOutcome::InsufficientData;
     }
 
-    let t_min = flows.iter().map(|f| f.timestamp_unix_secs).min()?;
-    let t_max = flows.iter().map(|f| f.timestamp_unix_secs).max()?;
+    let Some(t_min) = flows.iter().map(|f| f.timestamp_unix_secs).min() else {
+        return MwrOutcome::InsufficientData;
+    };
+    let Some(t_max) = flows.iter().map(|f| f.timestamp_unix_secs).max() else {
+        return MwrOutcome::InsufficientData;
+    };
     if t_max <= t_min {
-        return None;
+        return MwrOutcome::InsufficientData;
     }
+    let t_span = i128::from(t_max.saturating_sub(t_min));
     let period_secs: i128 = match horizon {
-        MwrHorizon::CumulativeWindow => i128::from(t_max.saturating_sub(t_min)),
+        MwrHorizon::CumulativeWindow => t_span,
         MwrHorizon::Annualized365Days => 31_536_000, // 365 * 86_400
     };
 
-    // Normalize flow magnitudes so intermediate products never overflow `i128` even for 18-decimal
-    // wei balances (`10^24` -> scaled into `<= 10^12`).
-    let max_abs = flows
-        .iter()
-        .map(|f| f.amount_base.unsigned_abs())
-        .max()
-        .unwrap_or(0);
-    if max_abs == 0 {
-        return None;
-    }
-    let scale_down_shift: u32 = if max_abs > 1_000_000_000_000u128 {
-        let ratio = max_abs.checked_div(1_000_000_000_000u128).unwrap_or(1);
-        128u32.saturating_sub(ratio.leading_zeros())
-    } else {
-        0
+    let norm_flows = match normalize_wide_flows(flows, t_min) {
+        Ok(v) => v,
+        Err(outcome) => return outcome,
     };
 
-    let norm_flows: Vec<(i128, i128)> = flows
+    scan_mwr_roots(&norm_flows, t_span, period_secs)
+}
+
+fn normalize_wide_flows(
+    flows: &[WideTimedCashFlow],
+    t_min: u64,
+) -> Result<Vec<(i128, i128)>, MwrOutcome> {
+    let max_bit_len = flows
         .iter()
-        .map(|f| {
-            let dt = i128::from(f.timestamp_unix_secs.saturating_sub(t_min));
-            let scaled_amt = f.amount_base.checked_shr(scale_down_shift).unwrap_or(0);
-            (dt, scaled_amt)
-        })
-        .collect();
-
-    let mut lo: i64 = MWR_MIN_BPS;
-    let mut hi: i64 = MWR_MAX_BPS;
-    let npv_lo = evaluate_npv(&norm_flows, period_secs, lo)?;
-    let npv_hi = evaluate_npv(&norm_flows, period_secs, hi)?;
-
-    if npv_lo == 0 {
-        return Some(lo);
+        .map(|f| f.amount_base.magnitude().bit_len())
+        .max()
+        .unwrap_or(0);
+    if max_bit_len == 0 {
+        return Err(MwrOutcome::InsufficientData);
     }
-    if npv_hi == 0 {
-        return Some(hi);
+    // Scale ALL flows uniformly by a shared power-of-two shift so the largest magnitude fits in
+    // `<= 40` bits (`~10^12`), leaving `> 86` bits of headroom inside `i128` during NPV evaluation
+    // without dropping wide `U256` flows exceeding `i128::MAX`!
+    let shift = max_bit_len.saturating_sub(40);
+
+    let mut norm = Vec::with_capacity(flows.len());
+    for f in flows {
+        let dt = i128::from(f.timestamp_unix_secs.saturating_sub(t_min));
+        let shifted_mag = if shift >= 256 {
+            U256::ZERO
+        } else {
+            f.amount_base.magnitude().wrapping_shr(shift)
+        };
+        let unsigned_mag = u128::try_from(shifted_mag).map_err(|_| MwrOutcome::NumericOverflow)?;
+        let positive_amt = i128::try_from(unsigned_mag).map_err(|_| MwrOutcome::NumericOverflow)?;
+        let signed = if f.amount_base.is_negative() {
+            positive_amt
+                .checked_neg()
+                .ok_or(MwrOutcome::NumericOverflow)?
+        } else {
+            positive_amt
+        };
+        norm.push((dt, signed));
     }
-    // Require sign change across bracket (otherwise no unique root in range).
-    if (npv_lo > 0 && npv_hi > 0) || (npv_lo < 0 && npv_hi < 0) {
-        return None;
+    Ok(norm)
+}
+
+fn build_mwr_scan_grid() -> Vec<i64> {
+    let mut grid = Vec::with_capacity(200);
+    let segments: [(i64, i64, i64); 6] = [
+        (MWR_MIN_BPS, -9_000, 250),
+        (-9_000, -2_000, 250),
+        (-2_000, 5_000, 100),
+        (5_000, 20_000, 500),
+        (20_000, 100_000, 2_500),
+        (100_000, MWR_MAX_BPS, 50_000),
+    ];
+    for (start, end, step) in segments {
+        let mut r = start;
+        while r < end {
+            if grid.last().copied() != Some(r) {
+                grid.push(r);
+            }
+            r = r.saturating_add(step);
+        }
+    }
+    if grid.last().copied() != Some(MWR_MAX_BPS) {
+        grid.push(MWR_MAX_BPS);
+    }
+    grid
+}
+
+fn scan_mwr_roots(norm_flows: &[(i128, i128)], t_span: i128, period_secs: i128) -> MwrOutcome {
+    let grid = build_mwr_scan_grid();
+    let mut roots: Vec<i64> = Vec::new();
+    let mut prev_sample: Option<(i64, i128)> = None;
+
+    for r_bps in grid {
+        let Some(val) = evaluate_objective(norm_flows, t_span, period_secs, r_bps) else {
+            return MwrOutcome::NumericOverflow;
+        };
+        if val == 0 {
+            push_distinct_root(&mut roots, r_bps);
+        } else if let Some((prev_r, prev_val)) = prev_sample
+            && prev_val != 0
+            && (prev_val > 0) != (val > 0)
+        {
+            let Some(root) =
+                bisect_root_bracket(norm_flows, t_span, period_secs, prev_r, r_bps, prev_val)
+            else {
+                return MwrOutcome::NumericOverflow;
+            };
+            push_distinct_root(&mut roots, root);
+        }
+        prev_sample = Some((r_bps, val));
     }
 
-    let lo_positive = npv_lo > 0;
-    // Bisect until bracket width <= 1 bps (~20 iterations for 1_010_000 bps range).
+    match roots.as_slice() {
+        [] => MwrOutcome::NoRootInRange,
+        [only] => MwrOutcome::Solved(*only),
+        _ => MwrOutcome::AmbiguousMultipleRoots { roots_bps: roots },
+    }
+}
+
+fn push_distinct_root(roots: &mut Vec<i64>, candidate: i64) {
+    if roots
+        .last()
+        .is_none_or(|&prev| candidate.saturating_sub(prev) > 2)
+    {
+        roots.push(candidate);
+    }
+}
+
+fn bisect_root_bracket(
+    norm_flows: &[(i128, i128)],
+    t_span: i128,
+    period_secs: i128,
+    mut lo: i64,
+    mut hi: i64,
+    lo_val: i128,
+) -> Option<i64> {
+    let lo_positive = lo_val > 0;
     let mut iter: u32 = 0;
     while hi.saturating_sub(lo) > 1 && iter < 48 {
         let diff = hi.checked_sub(lo)?;
         let half = diff.checked_div(2)?;
         let mid = lo.checked_add(half)?;
-        let npv_mid = evaluate_npv(&norm_flows, period_secs, mid)?;
-        if npv_mid == 0 {
+        let val_mid = evaluate_objective(norm_flows, t_span, period_secs, mid)?;
+        if val_mid == 0 {
             return Some(mid);
         }
-        let mid_positive = npv_mid > 0;
-        if mid_positive == lo_positive {
+        if (val_mid > 0) == lo_positive {
             lo = mid;
         } else {
             hi = mid;
@@ -507,9 +719,8 @@ pub fn compute_mwr_bps(flows: &[TimedCashFlow], horizon: MwrHorizon) -> Option<i
         iter = iter.saturating_add(1);
     }
 
-    // Return the endpoint with smaller |NPV|.
-    let final_lo = evaluate_npv(&norm_flows, period_secs, lo)?;
-    let final_hi = evaluate_npv(&norm_flows, period_secs, hi)?;
+    let final_lo = evaluate_objective(norm_flows, t_span, period_secs, lo)?;
+    let final_hi = evaluate_objective(norm_flows, t_span, period_secs, hi)?;
     if final_lo.unsigned_abs() <= final_hi.unsigned_abs() {
         Some(lo)
     } else {
@@ -517,35 +728,55 @@ pub fn compute_mwr_bps(flows: &[TimedCashFlow], horizon: MwrHorizon) -> Option<i
     }
 }
 
-/// Evaluates `NPV(r_bps) = sum_j CF_j * exp(-(dt_j / period) * ln(1 + r_bps / 10_000))` in pure
-/// checked `i128` fixed-point arithmetic (`SCALE = 10^12`).
-fn evaluate_npv(norm_flows: &[(i128, i128)], period_secs: i128, r_bps: i64) -> Option<i128> {
-    // x = (10_000 + r_bps) * (FP_SCALE / 10_000)
+/// Evaluates a strictly sign-preserving fixed-point NPV objective (`SCALE = 10^12`):
+/// - For `r_bps >= 0`: `NPV(r) = sum_j CF_j * exp(-(dt_j / period) * ln(1 + r))`
+/// - For `r_bps < 0`: `FV(r) = (1 + r)^(t_span / period) * NPV(r) = sum_j CF_j * exp(((t_span - dt_j) / period) * ln(1 + r))`
+///
+/// In BOTH regimes every exponential argument is strictly `<= 0` so every factor lies in `[0, 1]`,
+/// eliminating positive-exponent overflow completely even across multi-decade horizons!
+fn evaluate_objective(
+    norm_flows: &[(i128, i128)],
+    t_span: i128,
+    period_secs: i128,
+    r_bps: i64,
+) -> Option<i128> {
     let bps_plus = i128::from(BPS_DENOMINATOR).checked_add(i128::from(r_bps))?;
-    if bps_plus <= 0 {
+    if bps_plus <= 0 || period_secs <= 0 {
         return None;
     }
     let unit_bps_scale = FP_SCALE.checked_div(i128::from(BPS_DENOMINATOR))?; // 10^8
     let x_scaled = bps_plus.checked_mul(unit_bps_scale)?;
     let ln_one_plus_r = fp_ln(x_scaled)?;
 
-    let mut total_npv: i128 = 0;
+    let mut total: i128 = 0;
     for &(dt, amt) in norm_flows {
         if amt == 0 {
             continue;
         }
-        let term = if dt == 0 {
-            amt.checked_mul(FP_SCALE)?
+        let term = if r_bps >= 0 {
+            if dt == 0 {
+                amt.checked_mul(FP_SCALE)?
+            } else {
+                let prod = dt.checked_mul(ln_one_plus_r)?;
+                let exp_arg = prod.checked_div(period_secs)?.checked_neg()?;
+                let discount = fp_exp(exp_arg)?;
+                amt.checked_mul(discount)?
+            }
         } else {
-            // exponent = -dt * ln(1 + r) / period_secs
-            let prod = dt.checked_mul(ln_one_plus_r)?;
-            let exp_arg = prod.checked_div(period_secs)?.checked_neg()?;
-            let discount = fp_exp(exp_arg)?;
-            amt.checked_mul(discount)?
+            let rem = t_span.checked_sub(dt)?;
+            if rem == 0 {
+                amt.checked_mul(FP_SCALE)?
+            } else {
+                // rem > 0 and ln_one_plus_r < 0 => exp_arg <= 0 always!
+                let prod = rem.checked_mul(ln_one_plus_r)?;
+                let exp_arg = prod.checked_div(period_secs)?;
+                let factor = fp_exp(exp_arg)?;
+                amt.checked_mul(factor)?
+            }
         };
-        total_npv = total_npv.checked_add(term)?;
+        total = total.checked_add(term)?;
     }
-    Some(total_npv)
+    Some(total)
 }
 
 /// Deterministic checked fixed-point natural logarithm `ln(x / FP_SCALE) * FP_SCALE` for `x > 0`.

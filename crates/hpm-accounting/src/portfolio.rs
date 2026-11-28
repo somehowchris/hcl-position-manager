@@ -8,13 +8,16 @@ use std::collections::BTreeSet;
 use alloy_primitives::{Address, U256};
 use hpm_domain::{
     AssetId, BlockRef, Chain, DualValuation, Health, PortfolioSnapshot, PositionId, PositionNode,
-    ProtocolId, ReceiptStandard, SCHEMA_VERSION, ValuationCompleteness, YieldBreakdownItem,
-    YieldComponentKind,
+    ProtocolId, ReceiptStandard, SCHEMA_VERSION, ValuationCompleteness, ValuationOutcome,
+    YieldBreakdownItem, YieldComponentKind,
 };
 use hpm_kernel::{BPS_DENOMINATOR, CustodyNodeMode, KernelMathError, Rounding};
 
 use crate::claim_graph::{ClaimGraph, LiabilityClaim, OwnershipClaim};
-use crate::dual_valuation::{DualValuationPolicy, aggregate_held_dual_valuations};
+use crate::dual_valuation::{
+    DualValuationPolicy, aggregate_held_dual_valuations, parse_u256,
+    reconcile_dual_valuation_with_capacity_bound,
+};
 use crate::error::AccountingError;
 use crate::signed_math::{SignedU256, checked_mul_div_u256_val};
 
@@ -190,24 +193,55 @@ pub fn build_portfolio_snapshot(
         register_claims_recursive(root_spec, input.denom.base_currency, &mut graph)?;
     }
 
-    // Verify claim graph invariants (acyclicity + conservation + Creusot `aggregate_tree_nav`).
+    // Verify claim graph invariants (acyclicity + conservation + kernel `aggregate_tree_nav`).
     let nav_summary = graph.compute_deduplicated_nav()?;
 
-    // Pass 2: Build recursive PositionNodes, deduplicated DualValuations, and deduplicated totals
-    // strictly from the finalized merged custody status in `ClaimGraph`.
+    // Pass 2: Build recursive PositionNodes, capacity-bounded DualValuations, and deduplicated
+    // totals strictly from the finalized merged custody status in `ClaimGraph`.
     let mut state = Pass2State::default();
     let mut positions = Vec::with_capacity(input.position_trees.len());
     for root_spec in &input.position_trees {
-        let node = build_position_node_recursive(root_spec, &input.denom, &graph, &mut state)?;
+        let node = build_position_node_recursive(
+            root_spec,
+            &input.denom,
+            &graph,
+            input.policy,
+            &mut state,
+        )?;
         positions.push(node);
     }
 
+    let held_refs: Vec<(&DualValuation, CustodyNodeMode)> = state
+        .held_valuations
+        .iter()
+        .map(|(dv, mode)| (dv, *mode))
+        .collect();
     let total_dual_valuation = aggregate_held_dual_valuations(
         input.denom.base_currency,
-        &state.held_valuations,
+        &held_refs,
         nav_summary.deducted_liabilities_base,
         input.policy,
     )?;
+
+    // Single-source-of-truth NAV invariant (`FC-09`): published portfolio totals MUST match
+    // `ClaimGraph::compute_deduplicated_nav()` whenever mark / unwind valuations are complete!
+    if total_dual_valuation.mark_outcome == ValuationOutcome::Valued
+        && total_dual_valuation.onchain_mark_base.as_deref()
+            != Some(nav_summary.net_mark_base.to_string().as_str())
+    {
+        return Err(AccountingError::InvalidInput(
+            "published portfolio mark NAV diverged from ClaimGraph deduplicated NAV".to_owned(),
+        ));
+    }
+    if total_dual_valuation.unwind_outcome == ValuationOutcome::Valued
+        && total_dual_valuation.swap_realizable_base.as_deref()
+            != Some(nav_summary.net_realizable_base.to_string().as_str())
+    {
+        return Err(AccountingError::InvalidInput(
+            "published portfolio realizable NAV diverged from ClaimGraph capacity-bounded NAV"
+                .to_owned(),
+        ));
+    }
 
     let completeness = total_dual_valuation.completeness;
     let d = &input.denom;
@@ -265,10 +299,10 @@ struct PortfolioTotals {
 }
 
 #[derive(Default)]
-struct Pass2State<'a> {
+struct Pass2State {
     visited_attribution_roots: BTreeSet<alloy_primitives::B256>,
     visited_held_roots: BTreeSet<alloy_primitives::B256>,
-    held_valuations: Vec<(&'a DualValuation, CustodyNodeMode)>,
+    held_valuations: Vec<(DualValuation, CustodyNodeMode)>,
     totals: PortfolioTotals,
 }
 
@@ -283,6 +317,7 @@ fn register_claims_recursive(
             actual: spec.dual_valuation.base_currency,
         });
     }
+    validate_spec_claim_matches_dual_valuation(spec)?;
     let _claim_id = graph.upsert_claim(spec.claim.clone())?;
     for child in &spec.children {
         register_claims_recursive(child, base_currency, graph)?;
@@ -290,17 +325,53 @@ fn register_claims_recursive(
     Ok(())
 }
 
-fn build_position_node_recursive<'a>(
-    spec: &'a PositionLayerSpec,
+fn validate_spec_claim_matches_dual_valuation(
+    spec: &PositionLayerSpec,
+) -> Result<(), AccountingError> {
+    if spec.dual_valuation.mark_outcome == ValuationOutcome::Valued
+        && let Some(ref raw_mark) = spec.dual_valuation.onchain_mark_base
+    {
+        let dv_mark = parse_u256(raw_mark)?;
+        if dv_mark != spec.claim.mark_value_base {
+            return Err(AccountingError::InvalidInput(format!(
+                "position '{}' DualValuation mark ({dv_mark}) diverges from OwnershipClaim mark ({})",
+                spec.position_id, spec.claim.mark_value_base
+            )));
+        }
+    }
+    if spec.dual_valuation.unwind_outcome == ValuationOutcome::Valued
+        && let Some(ref raw_real) = spec.dual_valuation.swap_realizable_base
+    {
+        let dv_real = parse_u256(raw_real)?;
+        let bounded = spec.claim.capacity_bounded_realizable_base()?;
+        if dv_real != spec.claim.realizable_value_base && dv_real != bounded {
+            return Err(AccountingError::InvalidInput(format!(
+                "position '{}' DualValuation realizable ({dv_real}) diverges from OwnershipClaim realizable ({} / bounded {bounded})",
+                spec.position_id, spec.claim.realizable_value_base
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn build_position_node_recursive(
+    spec: &PositionLayerSpec,
     denom: &DenomDisplaySpec,
     graph: &ClaimGraph,
-    state: &mut Pass2State<'a>,
+    policy: DualValuationPolicy,
+    state: &mut Pass2State,
 ) -> Result<PositionNode, AccountingError> {
     let root_hash = spec.claim.root.canonical_hash();
     let merged_claim = graph
         .get_claim(&spec.claim.root)
         .ok_or(AccountingError::Math(KernelMathError::InvalidInput))?;
     let is_effectively_held = merged_claim.is_effectively_held();
+    let bounded_claim_realizable = merged_claim.capacity_bounded_realizable_base()?;
+    let reconciled_dual_valuation = reconcile_dual_valuation_with_capacity_bound(
+        &spec.dual_valuation,
+        bounded_claim_realizable,
+        policy,
+    )?;
 
     // Count each unique held custody root AT MOST ONCE across the entire portfolio graph (FC-09!).
     let count_in_nav = is_effectively_held && state.visited_held_roots.insert(root_hash);
@@ -311,7 +382,7 @@ fn build_position_node_recursive<'a>(
     };
     state
         .held_valuations
-        .push((&spec.dual_valuation, node_mode));
+        .push((reconciled_dual_valuation.clone(), node_mode));
 
     let accrued_yield = spec.attribution.accrued_yield()?;
     let fees = spec.attribution.total_fees()?;
@@ -347,7 +418,7 @@ fn build_position_node_recursive<'a>(
     let mut min_health_bps = health_to_bps_opt(spec.health)?;
 
     for child_spec in &spec.children {
-        let child_node = build_position_node_recursive(child_spec, denom, graph, state)?;
+        let child_node = build_position_node_recursive(child_spec, denom, graph, policy, state)?;
         for flag in &child_node.risk_flags {
             propagated_flags.insert(flag.clone());
         }
@@ -395,7 +466,7 @@ fn build_position_node_recursive<'a>(
             &denom.symbol,
         ),
         yield_breakdown: spec.attribution.to_yield_breakdown(denom),
-        dual_valuation: spec.dual_valuation.clone(),
+        dual_valuation: reconciled_dual_valuation,
         health_factor_bps: min_health_bps,
         risk_flags: propagated_flags.into_iter().collect(),
         children,

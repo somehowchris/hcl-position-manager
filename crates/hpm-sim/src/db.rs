@@ -39,6 +39,10 @@ pub enum WitnessMissPolicy {
 /// Immutable base state snapshot shared across concurrent candidate REVM simulations via `Arc`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OfflineWitnessSnapshot {
+    /// Optional pinned block header this offline witness state was captured at (`FC-08`).
+    /// When `Some(hdr)`, `Simulator::simulate_bundle` enforces exact header equality against
+    /// `req.header` and `bundle.block_ref` (rejecting mismatched block A DB vs block B header!).
+    pub pinned_header: Option<SnapshotHeader>,
     /// Pinned account states (`balance`, `nonce`, `code_hash`, optional inline `code`).
     pub accounts: BTreeMap<Address, AccountInfo>,
     /// Runtime bytecodes indexed by `keccak256(bytecode)`.
@@ -54,6 +58,34 @@ impl OfflineWitnessSnapshot {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty witness snapshot pinned explicitly to `header` (`FC-08`).
+    #[must_use]
+    pub fn pinned_to(header: SnapshotHeader) -> Self {
+        let mut snap = Self {
+            pinned_header: Some(header),
+            ..Self::default()
+        };
+        if header.block_number > 0 {
+            snap.block_hashes
+                .insert(header.block_number.saturating_sub(1), header.parent_hash);
+        }
+        snap.block_hashes
+            .insert(header.block_number, header.block_hash);
+        snap
+    }
+
+    /// Pins this snapshot to `header` (`FC-08`) and seeds `header.block_hash` / `parent_hash`.
+    pub fn set_pinned_header(&mut self, header: SnapshotHeader) -> &mut Self {
+        self.pinned_header = Some(header);
+        if header.block_number > 0 {
+            self.block_hashes
+                .insert(header.block_number.saturating_sub(1), header.parent_hash);
+        }
+        self.block_hashes
+            .insert(header.block_number, header.block_hash);
+        self
     }
 
     /// Registers an EOA with `balance` and `nonce`.
@@ -74,10 +106,45 @@ impl OfflineWitnessSnapshot {
         self.insert_eoa(address, U256::ZERO, 0)
     }
 
+    /// Registers a deployed contract using checked bytecode decoding (`Bytecode::new_raw_checked`),
+    /// returning a typed [`SimError::InvalidTxEnv`] instead of panicking on malformed EIP-7702 /
+    /// EOF delegation bytecode (`FC-08`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError::InvalidTxEnv`] if `runtime_bytecode` fails REVM bytecode validation.
+    pub fn try_insert_contract(
+        &mut self,
+        address: Address,
+        runtime_bytecode: &[u8],
+        balance: U256,
+        nonce: u64,
+    ) -> Result<B256, SimError> {
+        let code_hash = keccak256(runtime_bytecode);
+        let bytecode = Bytecode::new_raw_checked(AlloyBytes::copy_from_slice(runtime_bytecode))
+            .map_err(|e| {
+                SimError::InvalidTxEnv(format!(
+                    "malformed contract/delegation bytecode at {address}: {e:?}"
+                ))
+            })?;
+        self.code_by_hash.insert(code_hash, bytecode.clone());
+        let info = AccountInfo {
+            balance,
+            nonce,
+            code_hash,
+            code: Some(bytecode),
+            ..AccountInfo::default()
+        };
+        self.accounts.insert(address, info);
+        Ok(code_hash)
+    }
+
     /// Registers a deployed contract with exact runtime bytecode, balance, and nonce.
     ///
     /// Automatically computes `keccak256(runtime_bytecode)` and indexes the bytecode in
-    /// `code_by_hash`.
+    /// `code_by_hash`. Falls back to raw legacy bytecode storage if `runtime_bytecode` is an
+    /// intentionally malformed delegation byte sequence in negative security tests (use
+    /// [`Self::try_insert_contract`] when strict decode rejection is desired).
     pub fn insert_contract(
         &mut self,
         address: Address,
@@ -86,7 +153,9 @@ impl OfflineWitnessSnapshot {
         nonce: u64,
     ) -> B256 {
         let code_hash = keccak256(runtime_bytecode);
-        let bytecode = Bytecode::new_raw(AlloyBytes::copy_from_slice(runtime_bytecode));
+        let raw = AlloyBytes::copy_from_slice(runtime_bytecode);
+        let bytecode =
+            Bytecode::new_raw_checked(raw.clone()).unwrap_or_else(|_| Bytecode::new_legacy(raw));
         self.code_by_hash.insert(code_hash, bytecode.clone());
         let info = AccountInfo {
             balance,
@@ -225,7 +294,7 @@ struct ForkStateCache {
 enum BridgeRequest {
     Basic {
         address: Address,
-        fallback_nonce: Option<u64>,
+        known_nonce: Option<u64>,
         reply: mpsc::SyncSender<Result<Option<AccountInfo>, SimError>>,
     },
     Storage {
@@ -235,7 +304,7 @@ enum BridgeRequest {
     },
     BlockHash {
         number: u64,
-        reply: mpsc::SyncSender<Result<B256, SimError>>,
+        reply: mpsc::SyncSender<Result<Vec<(u64, B256)>, SimError>>,
     },
 }
 
@@ -266,14 +335,14 @@ impl ErpcDbBridge {
                     match req {
                         BridgeRequest::Basic {
                             address,
-                            fallback_nonce,
+                            known_nonce,
                             reply,
                         } => {
                             let res = rt.block_on(fetch_basic_pinned(
                                 &client,
                                 &header,
                                 address,
-                                fallback_nonce,
+                                known_nonce,
                             ));
                             let _ = reply.send(res);
                         }
@@ -287,7 +356,8 @@ impl ErpcDbBridge {
                             let _ = reply.send(res);
                         }
                         BridgeRequest::BlockHash { number, reply } => {
-                            let res = rt.block_on(fetch_block_hash(&client, &header, number));
+                            let res =
+                                rt.block_on(fetch_ancestor_block_hashes(&client, &header, number));
                             let _ = reply.send(res);
                         }
                     }
@@ -304,7 +374,7 @@ async fn fetch_basic_pinned(
     client: &ErpcClient,
     header: &SnapshotHeader,
     address: Address,
-    fallback_nonce: Option<u64>,
+    known_nonce: Option<u64>,
 ) -> Result<Option<AccountInfo>, SimError> {
     let balance = client
         .get_balance_pinned(header, address)
@@ -323,11 +393,28 @@ async fn fetch_basic_pinned(
                 block_hash: header.block_hash,
                 reason: e.to_string(),
             })?;
+    // FC-08: Fetch exact EIP-1898 block-hash-pinned `eth_getTransactionCount` rather than
+    // guessing or synthesizing nonces!
+    let nonce = match known_nonce {
+        Some(n) => n,
+        None => client
+            .get_transaction_count_pinned(header, address)
+            .await
+            .map_err(|e| SimError::RpcUnavailable {
+                chain: header.chain,
+                block_hash: header.block_hash,
+                reason: e.to_string(),
+            })?,
+    };
     let is_contract = !code_bytes.is_empty();
-    let nonce = fallback_nonce.unwrap_or_else(|| u64::from(is_contract));
     if is_contract {
         let code_hash = keccak256(&code_bytes);
-        let bytecode = Bytecode::new_raw(AlloyBytes::copy_from_slice(&code_bytes));
+        let bytecode = Bytecode::new_raw_checked(AlloyBytes::copy_from_slice(&code_bytes))
+            .map_err(|e| {
+                SimError::EvmExecutionError(format!(
+                    "malformed contract/delegation bytecode from eRPC at {address}: {e:?}"
+                ))
+            })?;
         Ok(Some(AccountInfo {
             balance,
             nonce,
@@ -365,20 +452,50 @@ async fn fetch_storage_pinned(
     Ok(U256::from_be_bytes(word.0))
 }
 
-async fn fetch_block_hash(
+/// Resolves ancestor block hashes strictly by walking `parent_hash` links via
+/// `ErpcClient::fetch_block_by_hash` from the pinned `header` (`FC-08`: immune to block-number
+/// reorgs and never uses unpinned `eth_getBlockByNumber`!).
+async fn fetch_ancestor_block_hashes(
     client: &ErpcClient,
     header: &SnapshotHeader,
-    number: u64,
-) -> Result<B256, SimError> {
-    let blk = client
-        .fetch_snapshot_header(header.chain, alloy_eips::BlockNumberOrTag::Number(number))
-        .await
-        .map_err(|e| SimError::RpcUnavailable {
-            chain: header.chain,
-            block_hash: header.block_hash,
-            reason: e.to_string(),
-        })?;
-    Ok(blk.block_hash)
+    target_number: u64,
+) -> Result<Vec<(u64, B256)>, SimError> {
+    // EVM `BLOCKHASH(n)` is only defined for the last 256 ancestor blocks (`[H - 256, H - 1]`).
+    if target_number == header.block_number {
+        return Ok(vec![(header.block_number, header.block_hash)]);
+    }
+    if target_number > header.block_number
+        || header.block_number.saturating_sub(target_number) > 256
+    {
+        return Ok(vec![(target_number, B256::ZERO)]);
+    }
+
+    let mut chain_links = Vec::new();
+    let mut cur_number = header.block_number.saturating_sub(1);
+    let mut cur_hash = header.parent_hash;
+    chain_links.push((cur_number, cur_hash));
+
+    while cur_number > target_number {
+        let blk = client
+            .fetch_block_by_hash(header.chain, cur_hash)
+            .await
+            .map_err(|e| SimError::RpcUnavailable {
+                chain: header.chain,
+                block_hash: header.block_hash,
+                reason: e.to_string(),
+            })?;
+        if blk.block_number != cur_number {
+            return Err(SimError::ReorgDetected {
+                expected: cur_hash,
+                observed: blk.block_hash,
+            });
+        }
+        cur_number = cur_number.saturating_sub(1);
+        cur_hash = blk.parent_hash;
+        chain_links.push((cur_number, cur_hash));
+    }
+
+    Ok(chain_links)
 }
 
 #[derive(Debug)]
@@ -456,13 +573,13 @@ impl DatabaseRef for ErpcForkDb {
         }
 
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let fallback_nonce = self.inner.known_nonces.get(&address).copied();
+        let known_nonce = self.inner.known_nonces.get(&address).copied();
         self.inner
             .bridge
             .tx
             .send(BridgeRequest::Basic {
                 address,
-                fallback_nonce,
+                known_nonce,
                 reply: reply_tx,
             })
             .map_err(|e| SimError::RpcUnavailable {
@@ -548,6 +665,16 @@ impl DatabaseRef for ErpcForkDb {
         if number == self.inner.header.block_number {
             return Ok(self.inner.header.block_hash);
         }
+        if number == self.inner.header.block_number.saturating_sub(1)
+            && self.inner.header.block_number > 0
+        {
+            return Ok(self.inner.header.parent_hash);
+        }
+        if number > self.inner.header.block_number
+            || self.inner.header.block_number.saturating_sub(number) > 256
+        {
+            return Ok(B256::ZERO);
+        }
         let cached = self.inner.cache.read().block_hashes.get(&number).copied();
         if let Some(hash) = cached {
             return Ok(hash);
@@ -567,14 +694,21 @@ impl DatabaseRef for ErpcForkDb {
                 reason: format!("eRPC bridge channel closed: {e}"),
             })?;
 
-        let hash = reply_rx.recv().map_err(|e| SimError::RpcUnavailable {
+        let links = reply_rx.recv().map_err(|e| SimError::RpcUnavailable {
             chain: self.inner.header.chain,
             block_hash: self.inner.header.block_hash,
             reason: format!("eRPC bridge reply dropped: {e}"),
         })??;
 
-        self.inner.cache.write().block_hashes.insert(number, hash);
-        Ok(hash)
+        let mut target_hash = B256::ZERO;
+        let mut guard = self.inner.cache.write();
+        for (blk_num, blk_hash) in links {
+            guard.block_hashes.insert(blk_num, blk_hash);
+            if blk_num == number {
+                target_hash = blk_hash;
+            }
+        }
+        Ok(target_hash)
     }
 }
 
@@ -592,6 +726,19 @@ pub enum SimBackendDb {
 }
 
 impl SimBackendDb {
+    /// Returns the pinned [`SnapshotHeader`] bound to this state backend, if set (`FC-08`).
+    ///
+    /// Always `Some` for [`Self::ErpcFork`] and `Some` for [`Self::OfflineWitness`] whenever the
+    /// witness snapshot was created with [`OfflineWitnessSnapshot::pinned_to`] or
+    /// [`OfflineWitnessSnapshot::set_pinned_header`].
+    #[must_use]
+    pub fn pinned_header(&self) -> Option<&SnapshotHeader> {
+        match self {
+            Self::OfflineWitness(db) => db.snapshot().pinned_header.as_ref(),
+            Self::ErpcFork(db) => Some(db.header()),
+        }
+    }
+
     /// Creates an isolated per-candidate [`CacheDB`] write overlay over this shared immutable
     /// backend snapshot (`O(1)` clone of `Arc` internals).
     #[must_use]

@@ -10,27 +10,31 @@ use alloy_sol_types::{SolCall, sol};
 use base_common_evm::{BaseEvmFactory, BaseHaltReason};
 use hpm_domain::{
     AnomalyAlert, ApprovalDeltaDto, AssetId, CanonicalWriter, Chain, DiagCode, DualValuation,
-    ExecutionId, FrictionBreakdown, GasBreakdown, InefficiencyStatus, PlanId, RiskMandate,
-    SCHEMA_VERSION, SimulationCertificate, SimulationReport, StateDiffSummary, TokenDeltaDto,
-    ValuationCompleteness, ValuationOutcome,
+    ExecutionId, ExecutionTarget, FrictionBreakdown, GasBreakdown, InefficiencyStatus, PlanId,
+    RiskMandate, SCHEMA_VERSION, SimulationCertificate, SimulationReport, StateDiffSummary,
+    TokenDeltaDto, ValuationCompleteness, ValuationOutcome,
 };
-use hpm_execution_ir::{LoweredBundle, LoweredPayload, Multicall3Call};
+use hpm_execution_ir::{
+    LoweredBundle, LoweredPayload, Multicall3Call, PostConditionCommitment, SealedCodePin,
+    SealedProxyExpectation,
+};
 use hpm_kernel::{
     ApprovalCheckResult, BPS_DENOMINATOR, ReceiptGate, Rounding, checked_mul_div_u256,
     evaluate_approval_gate, inefficiency_gap_bps_u128,
 };
 use hpm_registry::{
-    COMPOUND_UNITROLLER_IMPL_SLOT, ContractRegistry, EIP1967_BEACON_SLOT,
+    COMPOUND_UNITROLLER_IMPL_SLOT, ContractRegistry, DiamondFacetPin, EIP1967_BEACON_SLOT,
     EIP1967_IMPLEMENTATION_SLOT, FACET_ADDRESS_SELECTOR, IMPLEMENTATION_SELECTOR,
     LiveContractObservation, LiveVerificationReceipt, MutableProxyPolicy, ObservedDiamondFacet,
-    ProxyVerificationMode, extract_eip7702_delegate, verify_live_contract,
+    ProxyVerificationMode, eip7702_designator_codehash, extract_eip7702_delegate,
+    verify_eip7702_designator_bytes, verify_live_contract,
 };
 use hpm_rpc::SnapshotHeader;
 use revm::context::TxEnv;
 use revm::context::result::{ExecutionResult, Output};
 use revm::database::CacheDB;
-use revm::state::EvmState;
-use revm::{DatabaseCommit, DatabaseRef};
+use revm::state::{AccountInfo, Bytecode, EvmState};
+use revm::{Database, DatabaseCommit, DatabaseRef};
 use revm_inspectors::access_list::AccessListInspector;
 
 use crate::chain_rules::{
@@ -43,14 +47,46 @@ use crate::decode::{
 };
 use crate::error::SimError;
 use crate::guards::{
-    BalanceReconciliationEntry, ExpectedOutputCheck, GuardEvalContext, HealthReading,
-    evaluate_all_guards,
+    BalanceReconciliationEntry, ExpectedOutputCheck, GuardEvalContext, HealthCheckStage,
+    HealthReading, Multicall3SubcallFailure, evaluate_all_guards,
 };
 use crate::inspector::{CallFrame, HpmInspector, SafeModuleFailure, SelfDestructRecord};
+
+/// Canonical Ethereum Mainnet USDT address (known legacy void-return ERC-20 token).
+pub const MAINNET_USDT_ADDRESS: Address =
+    alloy_primitives::address!("0xdAC17F958D2ee523a2206206994597C13D831ec7");
+
+/// Returns the default allowlist of known legacy void-returning ERC-20 tokens for `chain`
+/// (currently Ethereum Mainnet USDT only; empty on Base).
+#[must_use]
+pub fn default_void_return_erc20_allowlist(chain: Chain) -> BTreeSet<Address> {
+    let mut set = BTreeSet::new();
+    if chain == Chain::EthereumMainnet {
+        set.insert(MAINNET_USDT_ADDRESS);
+    }
+    set
+}
 
 sol! {
     function balanceOf(address account) external view returns (uint256);
     function allowance(address owner, address spender) external view returns (uint256);
+
+    function getUserAccountData(address user)
+        external
+        view
+        returns (
+            uint256 totalCollateralBase,
+            uint256 totalDebtBase,
+            uint256 availableBorrowsBase,
+            uint256 currentLiquidationThreshold,
+            uint256 ltv,
+            uint256 healthFactor
+        );
+
+    function getAccountLiquidity(address account)
+        external
+        view
+        returns (uint256 error, uint256 liquidity, uint256 shortfall);
 
     struct Call3 {
         address target;
@@ -91,6 +127,37 @@ sol! {
         uint128 bitmap,
         bytes32[] calldata proof
     ) external payable returns (bool, bytes memory);
+}
+
+/// Onchain lending health probe evaluated directly against post-simulation REVM state overlay
+/// (`FC-10`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed onchain lending health-probe ontology (Aave v3 and Compound v2 / Moonwell)"
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProtocolHealthProbe {
+    /// Calls Aave v3 `Pool.getUserAccountData(account)` on the post-simulation overlay and
+    /// converts the returned risk-adjusted collateral, debt, and liquidation threshold into a
+    /// [`HealthCheckStage::Final`] health reading.
+    AaveV3 {
+        /// Protocol label (e.g., `"aave_v3"`).
+        protocol: String,
+        /// Aave v3 Pool contract address.
+        pool: Address,
+        /// Account address whose borrowing health is checked.
+        account: Address,
+    },
+    /// Calls Compound v2 / Moonwell `Comptroller.getAccountLiquidity(account)` on the
+    /// post-simulation overlay, failing closed if `error != 0` or `shortfall > 0`.
+    CompoundV2 {
+        /// Protocol label (e.g., `"moonwell_core"`).
+        protocol: String,
+        /// Comptroller / Unitroller proxy address.
+        comptroller: Address,
+        /// Account address whose liquidity/shortfall is checked.
+        account: Address,
+    },
 }
 
 /// Pre-state contract/proxy verification descriptor executed in Step 1 (`FC-02`).
@@ -162,6 +229,25 @@ impl AssetBasePrice {
     }
 }
 
+/// Policy for enforcing a mandatory terminal `HpmPostConditionGuard` (`FC-10`).
+///
+/// Controls whether `LoweredBundle::postcondition_commitment` is required before issuing a
+/// [`SimulationCertificate`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed post-condition guard enforcement policy ontology"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PostConditionEnforcement {
+    /// Strict production default (`FC-10`): any state-changing bundle MUST seal a non-vacuous
+    /// `PostConditionCommitment` inside a single atomic reverting transaction AND actually execute
+    /// that guard successfully in local REVM before a [`SimulationCertificate`] can be issued.
+    MandatoryForStateChanging,
+    /// Permits unguarded dry-run certification (e.g., simple native ETH transfer tests or
+    /// benchmarks without a deployed guard contract).
+    AllowUnguardedDryRun,
+}
+
 /// Complete configuration for running the 7-step local REVM simulation pipeline on a
 /// [`LoweredBundle`].
 #[derive(Clone, Debug)]
@@ -174,6 +260,9 @@ pub struct SimulationRequest<'a> {
     pub block_mode: SimulationBlockMode,
     /// Block beneficiary / coinbase address.
     pub beneficiary: Address,
+    /// Explicit block `PREVRANDAO` (`mix_hash`) value — NEVER silently substituted with
+    /// `header.block_hash` (`FC-08`).
+    pub prevrandao: B256,
     /// Base L1 data fee & operator fee source (ignored on Ethereum Mainnet).
     pub base_l1_fee_config: BaseL1FeeConfig,
     /// Governing operator [`RiskMandate`].
@@ -182,13 +271,12 @@ pub struct SimulationRequest<'a> {
     pub base_currency: AssetId,
     /// Optional approved [`ExecutionId`] to assert byte-identity (`FC-01`).
     pub expected_execution_id: Option<ExecutionId>,
-    /// Optional exact sealed top-level transaction calldata envelope from `hpm-lowering`
-    /// (`Caliber.json`, Safe module, Multicall3, or Weiroll). Executed verbatim and committed into
-    /// `approval_digest` (`FC-01`). Required for `MakinaCoreV2` and `MakinaX` payloads.
-    pub encoded_envelope: Option<bytes::Bytes>,
+    /// Policy governing mandatory terminal onchain post-condition guard verification (`FC-10`).
+    pub postcondition_enforcement: PostConditionEnforcement,
     /// Optional verified contract registry for rich ABI revert & event decoding.
     pub registry: Option<&'a ContractRegistry>,
-    /// Pre-state contract/proxy verification specs (`FC-02`, `E3031`..`E3034`).
+    /// Optional additional pre-state contract/proxy verification specs (`FC-02`, `E3031`..`E3034`).
+    /// Cannot weaken, suppress, or contradict `bundle.sealed_code_pins`!
     pub contract_checks: Vec<ContractVerificationSpec>,
     /// Tracked `(account, token)` ERC-20 pairs observed pre/post via `balanceOf`.
     pub tracked_balances: Vec<TrackedBalanceQuery>,
@@ -198,12 +286,24 @@ pub struct SimulationRequest<'a> {
     pub allowed_spenders: BTreeSet<Address>,
     /// Recipients allowed to receive positive token/ETH transfers.
     pub allowed_recipients: BTreeSet<Address>,
+    /// Additional managed custody accounts (beyond `bundle.sender` and `bundle.executor`) whose
+    /// native and ERC-20 balances are included in net base-value drain evaluation (`E5010`) and
+    /// pre-state EIP-7702 checks (`E3034`).
+    pub managed_accounts: BTreeSet<Address>,
+    /// Explicit allowlist of legacy void-returning ERC-20 token contracts permitted to return
+    /// empty bytes (`[]`) inside a `Multicall3` batch without failing boolean return verification.
+    pub void_return_erc20_allowlist: BTreeSet<Address>,
+    /// Optional expected Gnosis Safe module address for scoped Safe silent-failure attribution.
+    pub expected_safe_module: Option<Address>,
     /// Asset -> `base_currency` conversion prices for net base-value drain & gas valuation.
     pub asset_prices: BTreeMap<AssetId, AssetBasePrice>,
     /// Optional override for post-simulation realizable unwind value (for exit-trap detection).
     pub realizable_unwind_override_base: Option<u128>,
-    /// Optional post-simulation lending health readings.
+    /// Optional pre-supplied lending health readings.
     pub health_readings: Vec<HealthReading>,
+    /// Live post-simulation lending health probes executed directly against the REVM state
+    /// overlay (`FC-10`).
+    pub health_probes: Vec<ProtocolHealthProbe>,
     /// Optional expected output checks (slippage / post-condition deltas).
     pub expected_outputs: Vec<ExpectedOutputCheck>,
     /// Maximum call frames permitted before tripping [`SimError::ResourceBudgetExceeded`].
@@ -224,10 +324,11 @@ pub struct SimulationOutput {
     pub verification_receipts: Vec<LiveVerificationReceipt>,
 }
 
-/// Concrete transaction call derived directly from a [`LoweredPayload`] without re-lowering.
+/// Concrete transaction call derived verbatim from `LoweredBundle::transactions` (`FC-01`).
 struct ConcreteCall {
     to: Address,
     value: U256,
+    nonce: u64,
     data: AlloyBytes,
 }
 
@@ -236,12 +337,12 @@ struct ExecutedBundle {
     top_level_success: bool,
     reverted_target: Address,
     revert_bytes: AlloyBytes,
+    tx_return_bytes: Vec<AlloyBytes>,
     total_gas_used: u64,
     total_l1_data_fee: U256,
     total_operator_fee: U256,
     committed_logs: Vec<Log>,
     call_frames: Vec<CallFrame>,
-    safe_module_failures: Vec<SafeModuleFailure>,
     selfdestructs: Vec<SelfDestructRecord>,
     touched_accounts: BTreeSet<Address>,
     storage_writes: u32,
@@ -283,14 +384,16 @@ impl Simulator {
         bundle: &LoweredBundle,
         req: &SimulationRequest<'_>,
     ) -> Result<SimulationOutput, SimError> {
-        // Step 1: Context pinning, ExecutionId check (FC-01), Chain rules (FC-08), & Codehash/Proxy verification (FC-02).
-        validate_bundle_context(bundle, req)?;
+        // Step 1: Context pinning (including DB header binding), ExecutionId check (FC-01),
+        // Chain rules (FC-08), & Codehash/Proxy verification (FC-02).
+        validate_bundle_context(bundle, req, self.backend.pinned_header())?;
         let chain_sim = ChainSimulator::for_header(
             req.header,
             req.block_mode,
             req.beneficiary,
             req.base_l1_fee_config.clone(),
-        )?;
+        )?
+        .with_prevrandao(req.prevrandao);
 
         let mut overlay = self.backend.into_candidate_overlay();
         let verification_receipts = verify_pre_state_contracts(&chain_sim, &overlay, bundle, req)?;
@@ -300,9 +403,8 @@ impl Simulator {
         let pre = observe_state_snapshot(&chain_sim, &overlay, &tracked_accounts, req)?;
         let pre_overlay = overlay.clone();
 
-        // Step 3: Execute exact concrete lowered bytes with (HpmInspector, AccessListInspector).
-        let concrete_calls =
-            materialize_exact_lowered_calls(bundle, req.encoded_envelope.as_ref())?;
+        // Step 3: Execute exact immutable sealed transactions verbatim with (HpmInspector, AccessListInspector).
+        let concrete_calls = materialize_exact_lowered_calls(bundle)?;
         let executed = execute_calls_on_overlay(
             &chain_sim,
             &mut overlay,
@@ -369,6 +471,7 @@ fn build_revert_reason(
     bundle: &LoweredBundle,
     executed: &ExecutedBundle,
     safe_failures: &[SafeModuleFailure],
+    multicall3_failures: &[Multicall3SubcallFailure],
     registry: Option<&ContractRegistry>,
 ) -> Option<hpm_domain::DecodedRevert> {
     if effective_outcome == EffectiveOutcome::Succeeded {
@@ -382,6 +485,15 @@ fn build_revert_reason(
             bundle.chain.chain_id(),
             None,
         ));
+    }
+    if let Some(mc3_fail) = multicall3_failures.first() {
+        return Some(hpm_domain::DecodedRevert {
+            target: mc3_fail.target,
+            selector: mc3_fail.selector.map(|s| format!("0x{}", hex::encode(s))),
+            reason: mc3_fail.reason.clone(),
+            raw_data_hex: "0x".to_owned(),
+            source_span: None,
+        });
     }
     let first_safe = safe_failures
         .first()
@@ -399,21 +511,75 @@ fn build_revert_reason(
 fn merge_verified_codehashes(
     bundle: &LoweredBundle,
     verification_receipts: &[LiveVerificationReceipt],
-) -> BTreeMap<Address, B256> {
+) -> Result<BTreeMap<Address, B256>, SimError> {
     let mut verified = bundle.verified_codehashes.clone();
     for (&addr, &hash) in &bundle.verified_impl_codehashes {
+        if let Some(&prev) = verified.get(&addr)
+            && prev != hash
+        {
+            return Err(SimError::VerificationFailed {
+                code: DiagCode::E3031,
+                address: addr,
+                detail: format!("contradictory bundle codehash pins for {addr}: {prev} vs {hash}"),
+            });
+        }
         verified.insert(addr, hash);
     }
     for receipt in verification_receipts {
-        verified.insert(receipt.address, receipt.verified_codehash);
+        // FC-02: NEVER let a request-level receipt silently overwrite an already-sealed bundle pin!
+        if let Some(&pinned) = verified.get(&receipt.address) {
+            if pinned != receipt.verified_codehash {
+                return Err(SimError::VerificationFailed {
+                    code: DiagCode::E3032,
+                    address: receipt.address,
+                    detail: format!(
+                        "observed runtime codehash {} contradicts sealed bundle pin {pinned}",
+                        receipt.verified_codehash
+                    ),
+                });
+            }
+        } else {
+            verified.insert(receipt.address, receipt.verified_codehash);
+        }
         if let (Some(impl_addr), Some(impl_hash)) = (
             receipt.verified_implementation,
             receipt.verified_impl_codehash,
         ) {
-            verified.insert(impl_addr, impl_hash);
+            if let Some(&pinned_impl) = verified.get(&impl_addr) {
+                if pinned_impl != impl_hash {
+                    return Err(SimError::VerificationFailed {
+                        code: DiagCode::E3032,
+                        address: impl_addr,
+                        detail: format!(
+                            "observed proxy implementation codehash {impl_hash} contradicts sealed pin {pinned_impl}"
+                        ),
+                    });
+                }
+            } else {
+                verified.insert(impl_addr, impl_hash);
+            }
+        }
+        for receipt_facet in &receipt.verified_facets {
+            if let Some(&pinned_facet) = verified.get(&receipt_facet.expected_facet_address) {
+                if pinned_facet != receipt_facet.expected_facet_codehash {
+                    return Err(SimError::VerificationFailed {
+                        code: DiagCode::E3032,
+                        address: receipt_facet.expected_facet_address,
+                        detail: format!(
+                            "observed Diamond facet codehash {} contradicts sealed pin {pinned_facet}",
+                            receipt_facet.expected_facet_codehash
+                        ),
+                    });
+                }
+            } else {
+                verified.insert(
+                    receipt_facet.expected_facet_address,
+                    receipt_facet.expected_facet_codehash,
+                );
+            }
         }
     }
-    verified
+    Ok(verified)
 }
 
 struct EvaluatedEconomics {
@@ -425,18 +591,64 @@ struct EvaluatedEconomics {
 struct EconomicsInput<'a> {
     bundle: &'a LoweredBundle,
     req: &'a SimulationRequest<'a>,
+    chain_sim: &'a ChainSimulator,
+    post_overlay: &'a CacheDB<SimBackendDb>,
     observed: &'a ObservedStates,
     executed: &'a ExecutedBundle,
     safe_failures: &'a [SafeModuleFailure],
+    multicall3_failures: &'a [Multicall3SubcallFailure],
     gas_breakdown: &'a GasBreakdown,
     approval_deltas: &'a [ApprovalDeltaDto],
     verification_receipts: &'a [LiveVerificationReceipt],
 }
 
+struct CustodyValuationResult {
+    custody_accounts: BTreeSet<Address>,
+    pre_base_u128: u128,
+    post_base_u128: u128,
+    unpriced_custody_assets: Vec<AssetId>,
+}
+
+fn evaluate_custody_base_values(
+    bundle: &LoweredBundle,
+    req: &SimulationRequest<'_>,
+    observed: &ObservedStates,
+) -> Result<CustodyValuationResult, SimError> {
+    let custody_accounts = collect_managed_custody_accounts(bundle, req);
+    let mut unpriced_set = BTreeSet::new();
+    let pre_base_u128 = compute_portfolio_base_u128(
+        bundle.chain,
+        req.base_currency,
+        &custody_accounts,
+        &observed.pre.eth,
+        &observed.pre.erc20,
+        &req.asset_prices,
+        &mut unpriced_set,
+    )?;
+    let post_base_u128 = compute_portfolio_base_u128(
+        bundle.chain,
+        req.base_currency,
+        &custody_accounts,
+        &observed.post.eth,
+        &observed.post.erc20,
+        &req.asset_prices,
+        &mut unpriced_set,
+    )?;
+    Ok(CustodyValuationResult {
+        custody_accounts,
+        pre_base_u128,
+        post_base_u128,
+        unpriced_custody_assets: unpriced_set.into_iter().collect(),
+    })
+}
+
 fn evaluate_economics_and_guards(
     input: &EconomicsInput<'_>,
 ) -> Result<EvaluatedEconomics, SimError> {
-    let effective_outcome = if input.executed.top_level_success && input.safe_failures.is_empty() {
+    let effective_outcome = if input.executed.top_level_success
+        && input.safe_failures.is_empty()
+        && input.multicall3_failures.is_empty()
+    {
         EffectiveOutcome::Succeeded
     } else {
         EffectiveOutcome::Failed
@@ -448,34 +660,48 @@ fn evaluate_economics_and_guards(
         &input.observed.post.erc20,
         &erc20_transfers,
     );
-    let pre_base_u128 = compute_portfolio_base_u128(
-        input.bundle.chain,
-        input.bundle.sender,
-        &input.observed.pre.eth,
-        &input.observed.pre.erc20,
-        &input.req.asset_prices,
-    )?;
-    let post_base_u128 = compute_portfolio_base_u128(
-        input.bundle.chain,
-        input.bundle.sender,
-        &input.observed.post.eth,
-        &input.observed.post.erc20,
-        &input.req.asset_prices,
-    )?;
+    let custody_val = evaluate_custody_base_values(input.bundle, input.req, input.observed)?;
+
     let dual_valuation = build_sim_dual_valuation(
         input.req.base_currency,
-        post_base_u128,
+        custody_val.post_base_u128,
         input.req.realizable_unwind_override_base,
         input.gas_breakdown,
         effective_outcome,
         input.req.mandate.max_drain_bps.raw(),
     )?;
     let effective_verified_codehashes =
-        merge_verified_codehashes(input.bundle, input.verification_receipts);
+        merge_verified_codehashes(input.bundle, input.verification_receipts)?;
+    let reapproval_required_addresses: Vec<Address> = input
+        .verification_receipts
+        .iter()
+        .filter(|r| r.requires_reapproval)
+        .map(|r| r.address)
+        .collect();
+
+    let mut combined_health_readings = input.req.health_readings.clone();
+    let mut protocol_probe_failures = Vec::new();
+    if effective_outcome == EffectiveOutcome::Succeeded {
+        run_protocol_health_probes(
+            input.chain_sim,
+            input.post_overlay,
+            &input.req.health_probes,
+            &mut combined_health_readings,
+            &mut protocol_probe_failures,
+        );
+    }
+
+    let postcondition_failures = verify_mandatory_postcondition_guard(
+        input.bundle,
+        input.req.postcondition_enforcement,
+        input.executed,
+        effective_outcome,
+    );
+
     let guard_ctx = GuardEvalContext {
         mandate: &input.req.mandate,
-        pre_base_value: pre_base_u128,
-        post_base_value: post_base_u128,
+        pre_base_value: custody_val.pre_base_u128,
+        post_base_value: custody_val.post_base_u128,
         dual_valuation: &dual_valuation,
         approval_deltas: input.approval_deltas,
         allowed_spenders: &input.req.allowed_spenders,
@@ -483,14 +709,20 @@ fn evaluate_economics_and_guards(
         verified_codehashes: &effective_verified_codehashes,
         call_frames: &input.executed.call_frames,
         safe_module_failures: input.safe_failures,
+        multicall3_failures: input.multicall3_failures,
         selfdestructs: &input.executed.selfdestructs,
         erc20_transfers: &erc20_transfers,
         reconciliations: &reconciliations,
-        health_readings: &input.req.health_readings,
+        health_readings: &combined_health_readings,
         expected_outputs: &input.req.expected_outputs,
         chain: input.bundle.chain,
         sender: input.bundle.sender,
         executor: input.bundle.executor,
+        custody_accounts: &custody_val.custody_accounts,
+        unpriced_custody_assets: &custody_val.unpriced_custody_assets,
+        reapproval_required_addresses: &reapproval_required_addresses,
+        protocol_probe_failures: &protocol_probe_failures,
+        postcondition_failures: &postcondition_failures,
     };
     let risk_alerts = evaluate_all_guards(&guard_ctx)?;
     Ok(EvaluatedEconomics {
@@ -505,10 +737,24 @@ fn assemble_simulation_output(
     executed: ExecutedBundle,
     verification_receipts: Vec<LiveVerificationReceipt>,
 ) -> Result<SimulationOutput, SimError> {
-    let mut safe_failures = HpmInspector::detect_safe_failures_in_logs(&executed.committed_logs);
-    if safe_failures.is_empty() && !executed.safe_module_failures.is_empty() {
-        safe_failures.clone_from(&executed.safe_module_failures);
-    }
+    let mut verified_safes = collect_managed_custody_accounts(ctx.bundle, ctx.req);
+    verified_safes.insert(ctx.bundle.target_address);
+    let safe_failures = HpmInspector::detect_verified_safe_failures(
+        &executed.committed_logs,
+        &executed.call_frames,
+        &verified_safes,
+        ctx.req.expected_safe_module,
+    );
+    let multicall3_failures = if executed.top_level_success {
+        inspect_multicall3_returns(
+            ctx.bundle,
+            ctx.concrete_calls,
+            &executed.tx_return_bytes,
+            &ctx.req.void_return_erc20_allowlist,
+        )
+    } else {
+        Vec::new()
+    };
 
     let token_deltas = build_token_deltas(
         ctx.bundle.chain,
@@ -530,23 +776,62 @@ fn assemble_simulation_output(
     let econ = evaluate_economics_and_guards(&EconomicsInput {
         bundle: ctx.bundle,
         req: ctx.req,
+        chain_sim: ctx.chain_sim,
+        post_overlay: ctx.post_overlay,
         observed: ctx.observed,
         executed: &executed,
         safe_failures: &safe_failures,
+        multicall3_failures: &multicall3_failures,
         gas_breakdown: &gas_breakdown,
         approval_deltas: &approval_deltas,
         verification_receipts: &verification_receipts,
     })?;
-    let effective_outcome = econ.effective_outcome;
-    let effective_success = effective_outcome == EffectiveOutcome::Succeeded;
 
     let revert_reason = build_revert_reason(
-        effective_outcome,
+        econ.effective_outcome,
         ctx.bundle,
         &executed,
         &safe_failures,
+        &multicall3_failures,
         ctx.req.registry,
     );
+    let report = finalize_simulation_report(
+        ctx,
+        &executed,
+        &verification_receipts,
+        ReportPayloadParts {
+            econ,
+            revert_reason,
+            token_deltas,
+            approval_deltas,
+            gas_breakdown,
+        },
+    );
+
+    Ok(SimulationOutput {
+        report,
+        call_frames: executed.call_frames,
+        access_list: executed.access_list,
+        verification_receipts,
+    })
+}
+
+struct ReportPayloadParts {
+    econ: EvaluatedEconomics,
+    revert_reason: Option<hpm_domain::DecodedRevert>,
+    token_deltas: Vec<TokenDeltaDto>,
+    approval_deltas: Vec<ApprovalDeltaDto>,
+    gas_breakdown: GasBreakdown,
+}
+
+fn finalize_simulation_report(
+    ctx: AssembleContext<'_>,
+    executed: &ExecutedBundle,
+    verification_receipts: &[LiveVerificationReceipt],
+    parts: ReportPayloadParts,
+) -> SimulationReport {
+    let effective_outcome = parts.econ.effective_outcome;
+    let effective_success = effective_outcome == EffectiveOutcome::Succeeded;
     let decoded_events = executed
         .committed_logs
         .iter()
@@ -557,20 +842,21 @@ fn assemble_simulation_output(
         storage_writes: executed.storage_writes,
         emitted_logs: u32::try_from(executed.committed_logs.len()).unwrap_or(u32::MAX),
     };
-
     let execution_id = ctx.bundle.compute_execution_id();
     let approval_digest = compute_approval_digest(&ApprovalDigestInput {
         execution_id,
         bundle: ctx.bundle,
+        block_mode: ctx.req.block_mode,
+        prevrandao: ctx.req.prevrandao,
         concrete_calls: ctx.concrete_calls,
-        verification_receipts: &verification_receipts,
+        verification_receipts,
         outcome: effective_outcome,
-        tx_gas_used: gas_breakdown.tx_gas_used,
-        token_deltas: &token_deltas,
-        approval_deltas: &approval_deltas,
-        alerts: &econ.risk_alerts,
+        tx_gas_used: parts.gas_breakdown.tx_gas_used,
+        token_deltas: &parts.token_deltas,
+        approval_deltas: &parts.approval_deltas,
+        alerts: &parts.econ.risk_alerts,
     });
-    let has_blocking_alert = econ.risk_alerts.iter().any(|a| a.blocks_approval);
+    let has_blocking_alert = parts.econ.risk_alerts.iter().any(|a| a.blocks_approval);
     let certificate = (effective_success && !has_blocking_alert).then_some(SimulationCertificate {
         execution_id: execution_id.0,
         approval_digest,
@@ -579,49 +865,60 @@ fn assemble_simulation_output(
         expires_at_unix_secs: ctx.bundle.expires_at_unix_secs,
     });
 
-    let report = SimulationReport {
+    SimulationReport {
         schema_version: SCHEMA_VERSION.to_owned(),
         plan_id: ctx.req.plan_id,
         bundle_id: ctx.bundle.bundle_id,
         block_ref: ctx.bundle.block_ref,
         success: effective_success,
-        revert_reason,
-        token_deltas,
-        approval_deltas,
-        dual_valuation: econ.dual_valuation,
-        gas_breakdown,
+        revert_reason: parts.revert_reason,
+        token_deltas: parts.token_deltas,
+        approval_deltas: parts.approval_deltas,
+        dual_valuation: parts.econ.dual_valuation,
+        gas_breakdown: parts.gas_breakdown,
         decoded_events,
         state_diff_summary,
-        risk_alerts: econ.risk_alerts,
+        risk_alerts: parts.econ.risk_alerts,
         approval_digest,
         certificate,
-    };
-
-    Ok(SimulationOutput {
-        report,
-        call_frames: executed.call_frames,
-        access_list: executed.access_list,
-        verification_receipts,
-    })
+    }
 }
 
-/// Cryptographically verifies a [`SimulationCertificate`] against a candidate [`LoweredBundle`],
-/// wall-clock time, and [`ReceiptGate`] using `hpm-kernel::evaluate_approval_gate` (`FC-01`/`FC-07`).
+/// Cryptographically verifies a [`SimulationCertificate`] (`FC-01`/`FC-07`).
+///
+/// Checks `candidate_bundle`, the independently authenticated `expected_approval_digest`,
+/// wall-clock time, and [`ReceiptGate`] via `hpm-kernel::evaluate_approval_gate`.
+///
+/// Enforces:
+/// - `expected_approval_digest` MUST be non-zero AND match `cert.approval_digest` verbatim (NEVER
+///   accepting an arbitrary nonzero digest!).
+/// - `candidate_bundle.validate_sealed_invariants()` MUST pass.
+/// - `cert.{block_ref, mandate_hash, expires_at_unix_secs}` MUST match `candidate_bundle`.
+/// - Post-async bundles (`wave > 0` or non-empty `required_boundaries`) MUST NOT pass with
+///   [`ReceiptGate::NotRequired`] (`FC-07`).
+/// - `cert.execution_id` MUST equal `candidate_bundle.compute_execution_id()` (which commits the
+///   single immutable sealed `transactions` list verbatim!).
 #[must_use]
 pub fn verify_certificate_against_bundle(
     cert: &SimulationCertificate,
     candidate_bundle: &LoweredBundle,
+    expected_approval_digest: B256,
     now_unix_secs: u64,
     receipt_gate: ReceiptGate,
 ) -> ApprovalCheckResult {
-    // Reject zero approval_digest or certificate metadata tampering (spoofed expiry, block_ref,
-    // or mandate_hash) even if `cert.execution_id` itself was copied verbatim.
-    if cert.approval_digest == B256::ZERO
+    if expected_approval_digest.is_zero()
+        || cert.approval_digest != expected_approval_digest
+        || candidate_bundle.validate_sealed_invariants().is_err()
         || cert.block_ref != candidate_bundle.block_ref
         || cert.mandate_hash != candidate_bundle.mandate_hash
         || cert.expires_at_unix_secs != candidate_bundle.expires_at_unix_secs
     {
         return ApprovalCheckResult::DigestMismatch;
+    }
+    if (candidate_bundle.wave > 0 || !candidate_bundle.required_boundaries.is_empty())
+        && receipt_gate == ReceiptGate::NotRequired
+    {
+        return ApprovalCheckResult::PendingReceipt;
     }
     let candidate_exec_id = candidate_bundle.compute_execution_id();
     evaluate_approval_gate(
@@ -633,10 +930,161 @@ pub fn verify_certificate_against_bundle(
     )
 }
 
+fn verify_postcondition_terminal_index(
+    bundle: &LoweredBundle,
+    pc: &PostConditionCommitment,
+) -> Option<String> {
+    let guard_idx = usize::try_from(pc.mandatory_guard_call_index).unwrap_or(usize::MAX);
+    match &bundle.payload {
+        LoweredPayload::Multicall3 { calls } => {
+            let is_terminal = !calls.is_empty() && guard_idx.checked_add(1) == Some(calls.len());
+            let last_targets_guard = calls
+                .last()
+                .is_some_and(|c| c.target == pc.guard_address && !c.allow_failure);
+            if !is_terminal || !last_targets_guard {
+                return Some(format!(
+                    "FC-10: Multicall3 mandatory_guard_call_index {} must be the terminal non-allowFailure call targeting guard {} (calls.len() = {})",
+                    pc.mandatory_guard_call_index,
+                    pc.guard_address,
+                    calls.len()
+                ));
+            }
+        }
+        LoweredPayload::Weiroll { commands, .. } | LoweredPayload::Makina { commands, .. } => {
+            if commands.is_empty() || guard_idx.checked_add(1) != Some(commands.len()) {
+                return Some(format!(
+                    "FC-10: Weiroll/Makina mandatory_guard_call_index {} must be the terminal command (commands.len() = {})",
+                    pc.mandatory_guard_call_index,
+                    commands.len()
+                ));
+            }
+        }
+        LoweredPayload::RawCalldata { txs } => {
+            let is_terminal = txs.len() == 1
+                && guard_idx == 0
+                && txs.first().is_some_and(|tx| tx.to == pc.guard_address);
+            if !is_terminal {
+                return Some(format!(
+                    "FC-10: RawCalldata mandatory_guard_call_index {} must be a single terminal call targeting guard {} (txs.len() = {})",
+                    pc.mandatory_guard_call_index,
+                    pc.guard_address,
+                    txs.len()
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn verify_mandatory_postcondition_guard(
+    bundle: &LoweredBundle,
+    enforcement: PostConditionEnforcement,
+    executed: &ExecutedBundle,
+    outcome: EffectiveOutcome,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    let is_state_changing = executed.storage_writes > 0
+        || bundle.transactions.iter().any(|tx| !tx.value.is_zero())
+        || !executed.committed_logs.is_empty();
+
+    match &bundle.postcondition_commitment {
+        None => {
+            if enforcement == PostConditionEnforcement::MandatoryForStateChanging
+                && is_state_changing
+            {
+                failures.push(
+                    "FC-10: state-changing bundle lacks mandatory sealed postcondition_commitment (terminal reverting HpmPostConditionGuard required)"
+                        .to_owned(),
+                );
+            }
+        }
+        Some(pc) => {
+            if bundle.transactions.len() != 1 {
+                failures.push(format!(
+                    "FC-10: sealed postcondition_commitment requires a single atomic reverting transaction, found {} transactions",
+                    bundle.transactions.len()
+                ));
+            }
+            let total_checks = pc
+                .min_output_check_count
+                .saturating_add(pc.health_check_count)
+                .saturating_add(pc.codehash_pin_count);
+            if total_checks == 0 {
+                failures.push(
+                    "FC-10: sealed postcondition_commitment declares zero enforced checks (min_output/health/codehash)"
+                        .to_owned(),
+                );
+            }
+            let expected_guard_hash = bundle
+                .verified_codehashes
+                .get(&pc.guard_address)
+                .copied()
+                .or_else(|| {
+                    bundle
+                        .sealed_code_pins
+                        .iter()
+                        .find(|p| p.address == pc.guard_address)
+                        .map(|p| p.expected_runtime_codehash)
+                });
+            let guard_pin_valid = expected_guard_hash
+                .is_some_and(|h| !h.is_zero() && h != revm::primitives::KECCAK_EMPTY);
+            if !guard_pin_valid {
+                failures.push(format!(
+                    "FC-10: postcondition guard {} must be pinned with non-empty codehash in bundle.verified_codehashes or bundle.sealed_code_pins",
+                    pc.guard_address
+                ));
+            }
+            if let Some(idx_err) = verify_postcondition_terminal_index(bundle, pc) {
+                failures.push(idx_err);
+            }
+            if outcome == EffectiveOutcome::Succeeded {
+                let last_guard_pos = executed.call_frames.iter().rposition(|f| {
+                    f.committed
+                        && f.target == pc.guard_address
+                        && f.bytecode_address == pc.guard_address
+                        && !f.codehash.is_zero()
+                        && f.codehash != revm::primitives::KECCAK_EMPTY
+                        && expected_guard_hash.is_some_and(|exp| f.codehash == exp)
+                });
+                match last_guard_pos {
+                    None => {
+                        failures.push(format!(
+                            "FC-10: sealed postcondition guard {} did not execute committed non-empty verified bytecode inside the atomic transaction",
+                            pc.guard_address
+                        ));
+                    }
+                    Some(guard_pos) => {
+                        let post_guard_mut = executed
+                            .call_frames
+                            .get(guard_pos.saturating_add(1)..)
+                            .into_iter()
+                            .flatten()
+                            .find(|f| f.committed && !f.kind.is_read_only());
+                        if let Some(mut_frame) = post_guard_mut {
+                            failures.push(format!(
+                                "FC-10: committed non-read-only {} frame to {} started after terminal postcondition guard {}",
+                                mut_frame.kind.as_str(),
+                                mut_frame.target,
+                                pc.guard_address
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    failures
+}
+
 fn validate_bundle_context(
     bundle: &LoweredBundle,
     req: &SimulationRequest<'_>,
+    db_pinned_header: Option<&SnapshotHeader>,
 ) -> Result<(), SimError> {
+    // FC-01/FC-02/FC-07/FC-10: Validate all structural sealing invariants on the bundle FIRST!
+    bundle.validate_sealed_invariants()?;
+
     if bundle.chain != req.header.chain {
         return Err(SimError::ContextMismatch(format!(
             "bundle chain {} != header chain {}",
@@ -648,6 +1096,54 @@ fn validate_bundle_context(
             expected: bundle.block_ref.hash,
             observed: req.header.block_hash,
         });
+    }
+    let expected_block_ref = req.header.to_block_ref();
+    if bundle.block_ref != expected_block_ref {
+        return Err(SimError::ContextMismatch(format!(
+            "bundle block_ref ({:?}) != request header block_ref ({expected_block_ref:?})",
+            bundle.block_ref
+        )));
+    }
+    // FC-08: Bind the simulation state backend's pinned header strictly to `req.header` so a DB
+    // captured at block A can NEVER certify a bundle pinned to block B!
+    if let Some(db_hdr) = db_pinned_header {
+        if db_hdr.chain != req.header.chain {
+            return Err(SimError::ContextMismatch(format!(
+                "state DB chain {} != request header chain {}",
+                db_hdr.chain, req.header.chain
+            )));
+        }
+        if db_hdr.block_hash != req.header.block_hash {
+            return Err(SimError::ReorgDetected {
+                expected: req.header.block_hash,
+                observed: db_hdr.block_hash,
+            });
+        }
+        if db_hdr.block_number != req.header.block_number
+            || db_hdr.parent_hash != req.header.parent_hash
+            || db_hdr.state_root != req.header.state_root
+            || db_hdr.timestamp != req.header.timestamp
+        {
+            return Err(SimError::ContextMismatch(format!(
+                "state DB pinned header (block #{}, state_root {}) diverges from request header (block #{}, state_root {})",
+                db_hdr.block_number,
+                db_hdr.state_root,
+                req.header.block_number,
+                req.header.state_root
+            )));
+        }
+    }
+    if let SimulationBlockMode::HypotheticalChildBlock {
+        next_block_number,
+        next_timestamp,
+        ..
+    } = req.block_mode
+        && (next_block_number <= req.header.block_number || next_timestamp < req.header.timestamp)
+    {
+        return Err(SimError::ContextMismatch(format!(
+            "HypotheticalChildBlock ({next_block_number} @ {next_timestamp}) must advance past pinned header ({} @ {})",
+            req.header.block_number, req.header.timestamp
+        )));
     }
     let expected_mandate_hash = req.mandate.canonical_hash();
     if bundle.mandate_hash != expected_mandate_hash {
@@ -662,24 +1158,203 @@ fn validate_bundle_context(
     Ok(())
 }
 
-fn verify_pre_state_contracts(
+fn sealed_proxy_to_verification_mode(
+    overlay: &CacheDB<SimBackendDb>,
+    pin: &SealedCodePin,
+) -> Result<ProxyVerificationMode, SimError> {
+    match &pin.proxy {
+        SealedProxyExpectation::None => Ok(ProxyVerificationMode::None),
+        SealedProxyExpectation::Eip1967 {
+            expected_impl_codehash,
+            ..
+        } => Ok(ProxyVerificationMode::Eip1967 {
+            expected_impl_codehash: *expected_impl_codehash,
+        }),
+        SealedProxyExpectation::Eip1967Beacon {
+            expected_impl_codehash,
+            ..
+        } => Ok(ProxyVerificationMode::Eip1967Beacon {
+            expected_impl_codehash: *expected_impl_codehash,
+        }),
+        SealedProxyExpectation::Eip1167Clone {
+            expected_impl_codehash,
+            ..
+        } => Ok(ProxyVerificationMode::Eip1167Clone {
+            expected_impl_codehash: *expected_impl_codehash,
+        }),
+        SealedProxyExpectation::Eip2535Diamond { selector_facets } => {
+            for sel in &pin.invoked_selectors {
+                if !selector_facets.iter().any(|f| f.selector == *sel) {
+                    return Err(SimError::VerificationFailed {
+                        code: DiagCode::E3032,
+                        address: pin.address,
+                        detail: format!(
+                            "sealed Diamond pin missing facet expectation for invoked selector 0x{}",
+                            hex::encode(sel)
+                        ),
+                    });
+                }
+            }
+            Ok(ProxyVerificationMode::Eip2535Diamond {
+                selector_facets: selector_facets
+                    .iter()
+                    .map(|f| DiamondFacetPin {
+                        selector: f.selector,
+                        expected_facet_address: f.expected_facet_address,
+                        expected_facet_codehash: f.expected_facet_codehash,
+                    })
+                    .collect(),
+            })
+        }
+        SealedProxyExpectation::CompoundMTokenDelegator {
+            expected_impl_codehash,
+            ..
+        } => Ok(ProxyVerificationMode::CompoundMTokenDelegator {
+            expected_impl_codehash: *expected_impl_codehash,
+        }),
+        SealedProxyExpectation::CompoundUnitroller {
+            expected_impl_codehash,
+            ..
+        } => Ok(ProxyVerificationMode::CompoundUnitroller {
+            expected_impl_codehash: *expected_impl_codehash,
+        }),
+        SealedProxyExpectation::Eip7702DelegatedEoa {
+            expected_delegate_address,
+            expected_delegate_codehash,
+        } => {
+            let expected_designator_hash = eip7702_designator_codehash(*expected_delegate_address);
+            if pin.expected_runtime_codehash != expected_designator_hash {
+                return Err(SimError::VerificationFailed {
+                    code: DiagCode::E3034,
+                    address: pin.address,
+                    detail: format!(
+                        "sealed EIP-7702 expected_runtime_codehash {} != designator hash {expected_designator_hash} for delegate {expected_delegate_address}",
+                        pin.expected_runtime_codehash
+                    ),
+                });
+            }
+            let raw = read_account_bytecode(overlay, pin.address)?;
+            let _ = verify_eip7702_designator_bytes(pin.address, &raw, *expected_delegate_address)
+                .map_err(|e| SimError::VerificationFailed {
+                    code: DiagCode::E3034,
+                    address: pin.address,
+                    detail: e.to_string(),
+                })?;
+            Ok(ProxyVerificationMode::Eip7702DelegatedEoa {
+                expected_delegate_codehash: *expected_delegate_codehash,
+            })
+        }
+    }
+}
+
+const fn expected_sealed_impl_address(proxy: &SealedProxyExpectation) -> Option<Address> {
+    match proxy {
+        SealedProxyExpectation::Eip1967 {
+            expected_impl_address,
+            ..
+        }
+        | SealedProxyExpectation::Eip1967Beacon {
+            expected_impl_address,
+            ..
+        }
+        | SealedProxyExpectation::Eip1167Clone {
+            expected_impl_address,
+            ..
+        }
+        | SealedProxyExpectation::CompoundMTokenDelegator {
+            expected_impl_address,
+            ..
+        }
+        | SealedProxyExpectation::CompoundUnitroller {
+            expected_impl_address,
+            ..
+        } => *expected_impl_address,
+        SealedProxyExpectation::Eip7702DelegatedEoa {
+            expected_delegate_address,
+            ..
+        } => Some(*expected_delegate_address),
+        SealedProxyExpectation::None | SealedProxyExpectation::Eip2535Diamond { .. } => None,
+    }
+}
+
+fn verify_sealed_code_pin(
     chain_sim: &ChainSimulator,
+    overlay: &CacheDB<SimBackendDb>,
+    chain_id: hpm_domain::ChainId,
+    pin: &SealedCodePin,
+    req: &SimulationRequest<'_>,
+) -> Result<LiveVerificationReceipt, SimError> {
+    let mode = sealed_proxy_to_verification_mode(overlay, pin)?;
+    if let Some(registry) = req.registry {
+        registry
+            .validate_proxy_mode_for_address(chain_id, pin.address, &mode)
+            .map_err(|e| SimError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: pin.address,
+                detail: e.to_string(),
+            })?;
+    }
+
+    if let SealedProxyExpectation::Eip1967Beacon {
+        expected_beacon_address: Some(expected_beacon),
+        ..
+    } = &pin.proxy
+    {
+        let beacon_slot = U256::from_be_bytes(EIP1967_BEACON_SLOT.0);
+        let beacon_val = overlay.storage_ref(pin.address, beacon_slot)?;
+        let actual_beacon = Address::from_word(B256::from(beacon_val.to_be_bytes::<32>()));
+        if actual_beacon != *expected_beacon {
+            return Err(SimError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: pin.address,
+                detail: format!(
+                    "sealed EIP-1967 beacon address mismatch: expected {expected_beacon}, observed {actual_beacon}"
+                ),
+            });
+        }
+    }
+
+    let spec = ContractVerificationSpec {
+        address: pin.address,
+        expected_codehash: pin.expected_runtime_codehash,
+        mode,
+        proxy_policy: MutableProxyPolicy::PinImplementationStrict,
+    };
+    let receipt = run_single_contract_verification(chain_sim, overlay, &spec, req)?;
+
+    if let Some(exp_addr) = expected_sealed_impl_address(&pin.proxy)
+        && receipt.verified_implementation != Some(exp_addr)
+    {
+        return Err(SimError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: pin.address,
+            detail: format!(
+                "sealed proxy implementation address mismatch: expected {exp_addr}, observed {:?}",
+                receipt.verified_implementation
+            ),
+        });
+    }
+
+    Ok(receipt)
+}
+
+fn check_unexpected_eip7702_delegations(
     overlay: &CacheDB<SimBackendDb>,
     bundle: &LoweredBundle,
     req: &SimulationRequest<'_>,
-) -> Result<Vec<LiveVerificationReceipt>, SimError> {
-    // Guard against unexpected EIP-7702 delegation on sender, executor, target, and allowed
-    // recipients (`E3034`), reading bytecode via `read_account_bytecode` (including `code_by_hash`
-    // lookups) and propagating DB/missing-witness errors cleanly (fail closed).
-    let declared_7702: BTreeSet<Address> = req
-        .contract_checks
+) -> Result<(), SimError> {
+    let mut declared_7702: BTreeSet<Address> = bundle
+        .sealed_code_pins
         .iter()
-        .filter(|c| matches!(c.mode, ProxyVerificationMode::Eip7702DelegatedEoa { .. }))
-        .map(|c| c.address)
+        .filter(|p| matches!(p.proxy, SealedProxyExpectation::Eip7702DelegatedEoa { .. }))
+        .map(|p| p.address)
         .collect();
-    let mut eip7702_watch = BTreeSet::new();
-    eip7702_watch.insert(bundle.sender);
-    eip7702_watch.insert(bundle.executor);
+    for c in &req.contract_checks {
+        if matches!(c.mode, ProxyVerificationMode::Eip7702DelegatedEoa { .. }) {
+            declared_7702.insert(c.address);
+        }
+    }
+    let mut eip7702_watch = collect_managed_custody_accounts(bundle, req);
     eip7702_watch.insert(bundle.target_address);
     for &recip in &req.allowed_recipients {
         eip7702_watch.insert(recip);
@@ -697,24 +1372,134 @@ fn verify_pre_state_contracts(
             });
         }
     }
+    Ok(())
+}
+
+fn collect_bundle_code_pins(bundle: &LoweredBundle) -> Result<BTreeMap<Address, B256>, SimError> {
+    let mut bundle_pins = bundle.verified_codehashes.clone();
+    for (&addr, &hash) in &bundle.verified_impl_codehashes {
+        if let Some(&prev) = bundle_pins.get(&addr)
+            && prev != hash
+        {
+            return Err(SimError::VerificationFailed {
+                code: DiagCode::E3031,
+                address: addr,
+                detail: format!("contradictory bundle codehash pins for {addr}: {prev} vs {hash}"),
+            });
+        }
+        bundle_pins.insert(addr, hash);
+    }
+    for pin in &bundle.sealed_code_pins {
+        if let Some(&prev) = bundle_pins.get(&pin.address)
+            && prev != pin.expected_runtime_codehash
+        {
+            return Err(SimError::VerificationFailed {
+                code: DiagCode::E3031,
+                address: pin.address,
+                detail: format!(
+                    "sealed_code_pins runtime hash {} contradicts verified_codehashes pin {prev}",
+                    pin.expected_runtime_codehash
+                ),
+            });
+        }
+        bundle_pins.insert(pin.address, pin.expected_runtime_codehash);
+    }
+    Ok(bundle_pins)
+}
+
+fn verify_pre_state_contracts(
+    chain_sim: &ChainSimulator,
+    overlay: &CacheDB<SimBackendDb>,
+    bundle: &LoweredBundle,
+    req: &SimulationRequest<'_>,
+) -> Result<Vec<LiveVerificationReceipt>, SimError> {
+    check_unexpected_eip7702_delegations(overlay, bundle, req)?;
+    let bundle_pins = collect_bundle_code_pins(bundle)?;
 
     let mut receipts = Vec::new();
-    let mut explicitly_checked = BTreeSet::new();
+    let mut sealed_pin_addrs = BTreeSet::new();
 
-    for spec in &req.contract_checks {
-        explicitly_checked.insert(spec.address);
-        let receipt = run_single_contract_verification(chain_sim, overlay, spec, req)?;
+    // 1. Verify EVERY sealed `SealedCodePin` first with strict policy (cannot be suppressed,
+    //    and cannot downgrade manifest proxy constraints!).
+    for pin in &bundle.sealed_code_pins {
+        sealed_pin_addrs.insert(pin.address);
+        let receipt =
+            verify_sealed_code_pin(chain_sim, overlay, bundle.chain.chain_id(), pin, req)?;
         receipts.push(receipt);
     }
 
-    // Also verify all direct and implementation codehash pins recorded in `bundle`.
-    for (&addr, &expected_hash) in bundle
-        .verified_codehashes
-        .iter()
-        .chain(bundle.verified_impl_codehashes.iter())
-    {
-        if !explicitly_checked.insert(addr) {
+    // 2. Run every request-level verification spec, rejecting ANY contradiction against sealed
+    //    bundle pins or manifest proxy constraints (`FC-02`).
+    for spec in &req.contract_checks {
+        if let Some(&pinned_hash) = bundle_pins.get(&spec.address)
+            && spec.expected_codehash != pinned_hash
+        {
+            return Err(SimError::VerificationFailed {
+                code: DiagCode::E3031,
+                address: spec.address,
+                detail: format!(
+                    "request contract_check expected_codehash {} contradicts sealed bundle pin {pinned_hash}",
+                    spec.expected_codehash
+                ),
+            });
+        }
+        if sealed_pin_addrs.contains(&spec.address)
+            && spec.proxy_policy != MutableProxyPolicy::PinImplementationStrict
+        {
+            return Err(SimError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: spec.address,
+                detail:
+                    "request contract_check cannot weaken MutableProxyPolicy on a sealed_code_pin"
+                        .to_owned(),
+            });
+        }
+        if let Some(registry) = req.registry {
+            registry
+                .validate_proxy_mode_for_address(bundle.chain.chain_id(), spec.address, &spec.mode)
+                .map_err(|e| SimError::VerificationFailed {
+                    code: DiagCode::E3032,
+                    address: spec.address,
+                    detail: e.to_string(),
+                })?;
+        }
+        let receipt = run_single_contract_verification(chain_sim, overlay, spec, req)?;
+        if let (Some(impl_addr), Some(impl_hash)) = (
+            receipt.verified_implementation,
+            receipt.verified_impl_codehash,
+        ) && let Some(&pinned_impl) = bundle_pins.get(&impl_addr)
+            && impl_hash != pinned_impl
+        {
+            return Err(SimError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: impl_addr,
+                detail: format!(
+                    "resolved proxy implementation {impl_addr} codehash {impl_hash} contradicts sealed bundle pin {pinned_impl}"
+                ),
+            });
+        }
+        receipts.push(receipt);
+    }
+
+    // 3. INDEPENDENTLY verify remaining sealed bundle pins in `verified_codehashes` /
+    //    `verified_impl_codehashes` directly against pre-state bytecode AND manifest proxy rules!
+    let already_receipted: BTreeSet<Address> = receipts.iter().map(|r| r.address).collect();
+    for (&addr, &expected_hash) in &bundle_pins {
+        if sealed_pin_addrs.contains(&addr) || already_receipted.contains(&addr) {
             continue;
+        }
+        if let Some(registry) = req.registry {
+            registry
+                .validate_proxy_mode_for_address(
+                    bundle.chain.chain_id(),
+                    addr,
+                    &ProxyVerificationMode::None,
+                )
+                .map_err(|e| SimError::VerificationFailed {
+                    code: DiagCode::E3032,
+                    address: addr,
+                    detail: e.to_string(),
+                })?;
         }
         let spec = ContractVerificationSpec {
             address: addr,
@@ -883,6 +1668,39 @@ fn read_account_bytecode(
     Ok(code.original_byte_slice().to_vec())
 }
 
+/// Zero-clone read-only view wrapper borrowing `&CacheDB<SimBackendDb>` while supplying an
+/// ephemeral funded `view_caller` EOA for `eth_call` observations (eliminates cloning the entire
+/// overlay hash map on every `balanceOf` / `allowance` / proxy / health view!).
+#[derive(Debug)]
+struct ViewCallerOverlay<'a> {
+    inner: &'a CacheDB<SimBackendDb>,
+    caller: Address,
+    caller_info: AccountInfo,
+}
+
+impl Database for ViewCallerOverlay<'_> {
+    type Error = SimError;
+
+    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+        if address == self.caller {
+            return Ok(Some(self.caller_info.clone()));
+        }
+        self.inner.basic_ref(address)
+    }
+
+    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+        self.inner.code_by_hash_ref(code_hash)
+    }
+
+    fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
+        self.inner.storage_ref(address, index)
+    }
+
+    fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
+        self.inner.block_hash_ref(number)
+    }
+}
+
 fn static_view_call(
     chain_sim: &ChainSimulator,
     overlay: &CacheDB<SimBackendDb>,
@@ -890,12 +1708,11 @@ fn static_view_call(
     calldata: &[u8],
 ) -> Result<AlloyBytes, SimError> {
     let view_caller = Address::repeat_byte(0xFE);
-    let mut scratch = overlay.clone();
-    // Ensure scratch view caller has ample native ETH for view gas (never committed back!).
-    scratch.insert_account_info(
-        view_caller,
-        revm::state::AccountInfo::from_balance(U256::from(10_000_000_000_000_000_000u128)),
-    );
+    let view_db = ViewCallerOverlay {
+        inner: overlay,
+        caller: view_caller,
+        caller_info: AccountInfo::from_balance(U256::from(10_000_000_000_000_000_000u128)),
+    };
 
     let tx = TxEnv::builder()
         .caller(view_caller)
@@ -915,7 +1732,7 @@ fn static_view_call(
         ChainSimulator::EthereumMainnet(ctx) => {
             let mut env = ctx.build_evm_env();
             env.block_env.basefee = 0;
-            let mut evm = EthEvmFactory::default().create_evm(scratch, env);
+            let mut evm = EthEvmFactory::default().create_evm(view_db, env);
             let res = evm
                 .transact(tx)
                 .map_err(|e| SimError::EvmExecutionError(format!("view call failed: {e}")))?;
@@ -924,7 +1741,7 @@ fn static_view_call(
         ChainSimulator::BaseMainnet(ctx) => {
             let mut env = ctx.build_evm_env();
             env.block_env.basefee = 0;
-            let mut evm = BaseEvmFactory::default().create_evm(scratch, env);
+            let mut evm = BaseEvmFactory::default().create_evm(view_db, env);
             if let BaseL1FeeConfig::Explicit(ref l1_info) = ctx.l1_fee_config {
                 evm.ctx_mut().chain = l1_info.as_ref().clone();
             }
@@ -943,6 +1760,103 @@ fn static_view_call(
                 .transact(base_tx)
                 .map_err(|e| SimError::EvmExecutionError(format!("base view call failed: {e}")))?;
             extract_output_bytes(res.result)
+        }
+    }
+}
+
+fn run_protocol_health_probes(
+    chain_sim: &ChainSimulator,
+    post_overlay: &CacheDB<SimBackendDb>,
+    probes: &[ProtocolHealthProbe],
+    readings: &mut Vec<HealthReading>,
+    failures: &mut Vec<(String, String)>,
+) {
+    for probe in probes {
+        match probe {
+            ProtocolHealthProbe::AaveV3 {
+                protocol,
+                pool,
+                account,
+            } => {
+                let calldata = getUserAccountDataCall { user: *account }.abi_encode();
+                match static_view_call(chain_sim, post_overlay, *pool, &calldata).and_then(|raw| {
+                    getUserAccountDataCall::abi_decode_returns(&raw).map_err(|e| {
+                        SimError::EvmExecutionError(format!(
+                            "failed decoding Aave v3 getUserAccountData: {e}"
+                        ))
+                    })
+                }) {
+                    Ok(ret) => {
+                        let collat = u128::try_from(ret.totalCollateralBase).ok();
+                        let debt = u128::try_from(ret.totalDebtBase).ok();
+                        let lt_bps = u32::try_from(ret.currentLiquidationThreshold).ok();
+                        match (collat, debt, lt_bps) {
+                            (Some(c), Some(d), Some(lt)) if lt <= BPS_DENOMINATOR => {
+                                readings.push(HealthReading {
+                                    protocol: protocol.clone(),
+                                    collateral_base: c,
+                                    debt_base: d,
+                                    liquidation_threshold_bps: lt,
+                                    stage: HealthCheckStage::Final,
+                                });
+                            }
+                            _ => {
+                                failures.push((
+                                    protocol.clone(),
+                                    format!(
+                                        "Aave v3 getUserAccountData returned out-of-range values (collat={}, debt={}, lt={})",
+                                        ret.totalCollateralBase,
+                                        ret.totalDebtBase,
+                                        ret.currentLiquidationThreshold
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        failures.push((protocol.clone(), err.to_string()));
+                    }
+                }
+            }
+            ProtocolHealthProbe::CompoundV2 {
+                protocol,
+                comptroller,
+                account,
+            } => {
+                let calldata = getAccountLiquidityCall { account: *account }.abi_encode();
+                match static_view_call(chain_sim, post_overlay, *comptroller, &calldata).and_then(
+                    |raw| {
+                        getAccountLiquidityCall::abi_decode_returns(&raw).map_err(|e| {
+                            SimError::EvmExecutionError(format!(
+                                "failed decoding Compound v2 getAccountLiquidity: {e}"
+                            ))
+                        })
+                    },
+                ) {
+                    Ok(ret) => {
+                        if !ret.error.is_zero() {
+                            failures.push((
+                                protocol.clone(),
+                                format!(
+                                    "Comptroller.getAccountLiquidity({account}) returned error code {}",
+                                    ret.error
+                                ),
+                            ));
+                        } else if !ret.shortfall.is_zero() {
+                            failures.push((
+                                protocol.clone(),
+                                format!(
+                                    "Comptroller.getAccountLiquidity({account}) reported underwater shortfall={}",
+                                    ret.shortfall
+                                ),
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        failures.push((protocol.clone(), err.to_string()));
+                    }
+                }
+            }
         }
     }
 }
@@ -991,13 +1905,24 @@ fn static_view_u256(
     Ok(U256::from_be_slice(slice))
 }
 
-fn collect_tracked_accounts(
+fn collect_managed_custody_accounts(
     bundle: &LoweredBundle,
     req: &SimulationRequest<'_>,
 ) -> BTreeSet<Address> {
     let mut set = BTreeSet::new();
     set.insert(bundle.sender);
     set.insert(bundle.executor);
+    for &addr in &req.managed_accounts {
+        set.insert(addr);
+    }
+    set
+}
+
+fn collect_tracked_accounts(
+    bundle: &LoweredBundle,
+    req: &SimulationRequest<'_>,
+) -> BTreeSet<Address> {
+    let mut set = collect_managed_custody_accounts(bundle, req);
     set.insert(bundle.target_address);
     for &addr in &req.allowed_recipients {
         set.insert(addr);
@@ -1054,39 +1979,18 @@ fn observe_erc20_allowances(
     Ok(out)
 }
 
-fn materialize_exact_lowered_calls(
-    bundle: &LoweredBundle,
-    encoded_envelope: Option<&bytes::Bytes>,
-) -> Result<Vec<ConcreteCall>, SimError> {
-    if let Some(envelope) = encoded_envelope {
-        if matches!(&bundle.payload, LoweredPayload::RawCalldata { txs } if txs.len() > 1) {
-            return Err(SimError::InvalidTxEnv(
-                "encoded_envelope override cannot be combined with multi-tx RawCalldata bundle"
-                    .to_owned(),
-            ));
-        }
-        return Ok(vec![ConcreteCall {
-            to: bundle.target_address,
-            value: bundle.native_value,
-            data: AlloyBytes::copy_from_slice(envelope),
-        }]);
-    }
-
-    match &bundle.payload {
+fn materialize_exact_lowered_calls(bundle: &LoweredBundle) -> Result<Vec<ConcreteCall>, SimError> {
+    // FC-01: Execute the SINGLE immutable sealed `bundle.transactions` list verbatim (zero
+    // external envelope override!), while cross-checking deterministically encodable payload
+    // variants byte-for-byte against `bundle.transactions` so payload and envelope NEVER diverge!
+    let expected_single_calldata: Option<Vec<u8>> = match &bundle.payload {
         LoweredPayload::RawCalldata { txs } => {
             if txs.is_empty() {
                 return Err(SimError::InvalidTxEnv(
                     "RawCalldata bundle contains zero transactions".to_owned(),
                 ));
             }
-            Ok(txs
-                .iter()
-                .map(|tx| ConcreteCall {
-                    to: tx.to,
-                    value: tx.value,
-                    data: AlloyBytes::copy_from_slice(&tx.call_data),
-                })
-                .collect())
+            None
         }
         LoweredPayload::Multicall3 { calls } => {
             if calls.is_empty() {
@@ -1094,12 +1998,7 @@ fn materialize_exact_lowered_calls(
                     "Multicall3 bundle contains zero calls".to_owned(),
                 ));
             }
-            let encoded = encode_multicall3_calldata(calls);
-            Ok(vec![ConcreteCall {
-                to: bundle.target_address,
-                value: bundle.native_value,
-                data: encoded,
-            }])
+            Some(encode_multicall3_calldata(calls).to_vec())
         }
         LoweredPayload::Weiroll { commands, state } => {
             if commands.is_empty() {
@@ -1111,16 +2010,13 @@ fn materialize_exact_lowered_calls(
                 .iter()
                 .map(|b| AlloyBytes::copy_from_slice(b))
                 .collect();
-            let encoded = executeCall {
-                commands: commands.clone(),
-                state: state_alloy,
-            }
-            .abi_encode();
-            Ok(vec![ConcreteCall {
-                to: bundle.target_address,
-                value: bundle.native_value,
-                data: AlloyBytes::from(encoded),
-            }])
+            Some(
+                executeCall {
+                    commands: commands.clone(),
+                    state: state_alloy,
+                }
+                .abi_encode(),
+            )
         }
         LoweredPayload::Makina {
             dialect,
@@ -1135,45 +2031,72 @@ fn materialize_exact_lowered_calls(
                     "Makina bundle contains zero commands".to_owned(),
                 ));
             }
-            let encoded =
-                encode_makina_calldata(*dialect, commands, state, *checked_bitmap, merkle_proof)?;
-            Ok(vec![ConcreteCall {
-                to: bundle.target_address,
-                value: bundle.native_value,
-                data: AlloyBytes::from(encoded),
-            }])
+            match dialect {
+                hpm_domain::MakinaDialect::MediciV1 => Some(encode_makina_medici_v1(
+                    commands,
+                    state,
+                    *checked_bitmap,
+                    merkle_proof,
+                )),
+                hpm_domain::MakinaDialect::MakinaCoreV2 | hpm_domain::MakinaDialect::MakinaX => {
+                    // Sealed verbatim inside `bundle.transactions[0].data` by `hpm-lowering`!
+                    if let Some(first) = bundle.transactions.first()
+                        && first.data.len() < 4
+                    {
+                        return Err(SimError::InvalidTxEnv(
+                            "MakinaCoreV2/MakinaX sealed transaction calldata must contain at least a 4-byte selector"
+                                .to_owned(),
+                        ));
+                    }
+                    None
+                }
+            }
+        }
+    };
+
+    if let Some(expected_bytes) = expected_single_calldata {
+        let [single] = bundle.transactions.as_slice() else {
+            return Err(SimError::InvalidTxEnv(
+                "atomic lowered bundle must seal exactly one transaction".to_owned(),
+            ));
+        };
+        if single.data.as_ref() != expected_bytes.as_slice() {
+            return Err(SimError::InvalidTxEnv(
+                "sealed transaction calldata bytes diverge from canonical encoding of bundle.payload (FC-01)"
+                    .to_owned(),
+            ));
         }
     }
+
+    Ok(bundle
+        .transactions
+        .iter()
+        .map(|tx| ConcreteCall {
+            to: tx.to,
+            value: tx.value,
+            nonce: tx.nonce,
+            data: AlloyBytes::copy_from_slice(&tx.data),
+        })
+        .collect())
 }
 
-fn encode_makina_calldata(
-    dialect: hpm_domain::MakinaDialect,
+fn encode_makina_medici_v1(
     commands: &[B256],
     state: &[bytes::Bytes],
     checked_bitmap: u128,
     merkle_proof: &[B256],
-) -> Result<Vec<u8>, SimError> {
-    match dialect {
-        hpm_domain::MakinaDialect::MediciV1 => {
-            let state_alloy: Vec<AlloyBytes> = state
-                .iter()
-                .map(|b| AlloyBytes::copy_from_slice(b))
-                .collect();
-            Ok(executeAndReturnData11818653Call {
-                commands: commands.to_vec(),
-                state: state_alloy,
-                bitmap: checked_bitmap,
-                proof: merkle_proof.to_vec(),
-            }
-            .abi_encode())
-        }
-        hpm_domain::MakinaDialect::MakinaCoreV2 | hpm_domain::MakinaDialect::MakinaX => {
-            Err(SimError::InvalidTxEnv(
-                "MakinaCoreV2/MakinaX simulation requires exact sealed encoded_envelope bytes from hpm-lowering (Caliber.json / Safe-module calldata)"
-                    .to_owned(),
-            ))
-        }
+) -> Vec<u8> {
+    let state_alloy: Vec<AlloyBytes> = state
+        .iter()
+        .map(|b| AlloyBytes::copy_from_slice(b))
+        .collect();
+    executeAndReturnData11818653Call {
+        commands: commands.to_vec(),
+        state: state_alloy,
+        bitmap: checked_bitmap,
+        proof: merkle_proof.to_vec(),
     }
+    .abi_encode()
 }
 
 fn encode_multicall3_calldata(calls: &[Multicall3Call]) -> AlloyBytes {
@@ -1315,23 +2238,23 @@ fn execute_calls_on_overlay(
     let mut total_gas_used: u64 = 0;
     let mut total_l1_data_fee = U256::ZERO;
     let mut total_operator_fee = U256::ZERO;
+    let mut tx_return_bytes = Vec::with_capacity(calls.len());
     let mut committed_logs = Vec::new();
     let mut all_frames = Vec::new();
-    let mut all_safe_failures = Vec::new();
     let mut all_selfdestructs = Vec::new();
     let mut touched_accounts = BTreeSet::new();
     let mut storage_writes: u32 = 0;
     let mut merged_access_items = Vec::new();
 
-    for (idx, call) in calls.iter().enumerate() {
-        let tx_nonce = bundle
-            .nonce
-            .checked_add(u64::try_from(idx).unwrap_or(u64::MAX))
-            .ok_or_else(|| {
-                SimError::InvalidTxEnv("nonce overflow in sequential bundle".to_owned())
-            })?;
-
-        let exec = execute_single_tx(chain_sim, overlay, bundle, call, tx_nonce, max_call_frames)?;
+    for call in calls {
+        let exec = execute_single_tx(
+            chain_sim,
+            overlay,
+            bundle,
+            call,
+            call.nonce,
+            max_call_frames,
+        )?;
         if exec.hpm_insp.budget_exceeded() {
             return Err(SimError::ResourceBudgetExceeded);
         }
@@ -1345,9 +2268,9 @@ fn execute_calls_on_overlay(
         let mut al = exec.al_insp.into_access_list();
         merged_access_items.append(&mut al.0);
         all_frames.extend_from_slice(exec.hpm_insp.frames());
-        all_safe_failures.extend_from_slice(exec.hpm_insp.safe_module_failures());
         all_selfdestructs.extend_from_slice(exec.hpm_insp.selfdestructs());
         committed_logs.extend(exec.outcome.logs);
+        tx_return_bytes.push(exec.outcome.return_bytes);
 
         if !exec.outcome.succeeded {
             let reverted_target = exec
@@ -1358,12 +2281,12 @@ fn execute_calls_on_overlay(
                 top_level_success: false,
                 reverted_target,
                 revert_bytes: exec.outcome.revert_bytes,
+                tx_return_bytes,
                 total_gas_used,
                 total_l1_data_fee,
                 total_operator_fee,
                 committed_logs,
                 call_frames: all_frames,
-                safe_module_failures: all_safe_failures,
                 selfdestructs: all_selfdestructs,
                 touched_accounts,
                 storage_writes,
@@ -1376,12 +2299,12 @@ fn execute_calls_on_overlay(
         top_level_success: true,
         reverted_target: Address::ZERO,
         revert_bytes: AlloyBytes::new(),
+        tx_return_bytes,
         total_gas_used,
         total_l1_data_fee,
         total_operator_fee,
         committed_logs,
         call_frames: all_frames,
-        safe_module_failures: all_safe_failures,
         selfdestructs: all_selfdestructs,
         touched_accounts,
         storage_writes,
@@ -1407,28 +2330,34 @@ struct TxOutcome {
     succeeded: bool,
     gas_used: u64,
     logs: Vec<Log>,
+    return_bytes: AlloyBytes,
     revert_bytes: AlloyBytes,
 }
 
 fn classify_eth_result(res: ExecutionResult<revm::context::result::HaltReason>) -> TxOutcome {
     let gas_used = res.tx_gas_used();
     match res {
-        ExecutionResult::Success { logs, .. } => TxOutcome {
+        ExecutionResult::Success { logs, output, .. } => TxOutcome {
             succeeded: true,
             gas_used,
             logs,
+            return_bytes: match output {
+                Output::Call(b) | Output::Create(b, _) => b,
+            },
             revert_bytes: AlloyBytes::new(),
         },
         ExecutionResult::Revert { output, .. } => TxOutcome {
             succeeded: false,
             gas_used,
             logs: Vec::new(),
+            return_bytes: AlloyBytes::new(),
             revert_bytes: output,
         },
         ExecutionResult::Halt { reason, .. } => TxOutcome {
             succeeded: false,
             gas_used,
             logs: Vec::new(),
+            return_bytes: AlloyBytes::new(),
             revert_bytes: AlloyBytes::from(format!("HALT:{reason:?}").into_bytes()),
         },
     }
@@ -1437,25 +2366,202 @@ fn classify_eth_result(res: ExecutionResult<revm::context::result::HaltReason>) 
 fn classify_base_result(res: ExecutionResult<BaseHaltReason>) -> TxOutcome {
     let gas_used = res.tx_gas_used();
     match res {
-        ExecutionResult::Success { logs, .. } => TxOutcome {
+        ExecutionResult::Success { logs, output, .. } => TxOutcome {
             succeeded: true,
             gas_used,
             logs,
+            return_bytes: match output {
+                Output::Call(b) | Output::Create(b, _) => b,
+            },
             revert_bytes: AlloyBytes::new(),
         },
         ExecutionResult::Revert { output, .. } => TxOutcome {
             succeeded: false,
             gas_used,
             logs: Vec::new(),
+            return_bytes: AlloyBytes::new(),
             revert_bytes: output,
         },
         ExecutionResult::Halt { reason, .. } => TxOutcome {
             succeeded: false,
             gas_used,
             logs: Vec::new(),
+            return_bytes: AlloyBytes::new(),
             revert_bytes: AlloyBytes::from(format!("HALT:{reason:?}").into_bytes()),
         },
     }
+}
+
+/// 4-byte ERC-20 `transfer`, `transferFrom`, and `approve` selectors that may return `bool(false)`
+/// without reverting inside a `Multicall3` batch.
+const ERC20_TRANSFER_SEL: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb];
+const ERC20_TRANSFER_FROM_SEL: [u8; 4] = [0x23, 0xb8, 0x72, 0xdd];
+const ERC20_APPROVE_SEL: [u8; 4] = [0x09, 0x5e, 0xa7, 0xb3];
+
+struct ExpectedMc3Subcall {
+    target: Address,
+    selector: Option<[u8; 4]>,
+}
+
+fn decode_mc3_subcalls(
+    bundle: &LoweredBundle,
+    call: &ConcreteCall,
+) -> Option<Vec<ExpectedMc3Subcall>> {
+    let sel = extract_selector(call.data.as_ref())?;
+    if sel == aggregate3Call::SELECTOR {
+        if let Ok(decoded) = aggregate3Call::abi_decode(&call.data) {
+            return Some(
+                decoded
+                    .calls
+                    .into_iter()
+                    .map(|c| ExpectedMc3Subcall {
+                        target: c.target,
+                        selector: extract_selector(c.callData.as_ref()),
+                    })
+                    .collect(),
+            );
+        }
+    } else if sel == aggregate3ValueCall::SELECTOR
+        && let Ok(decoded) = aggregate3ValueCall::abi_decode(&call.data)
+    {
+        return Some(
+            decoded
+                .calls
+                .into_iter()
+                .map(|c| ExpectedMc3Subcall {
+                    target: c.target,
+                    selector: extract_selector(c.callData.as_ref()),
+                })
+                .collect(),
+        );
+    }
+
+    if let LoweredPayload::Multicall3 { calls } = &bundle.payload {
+        return Some(
+            calls
+                .iter()
+                .map(|c| ExpectedMc3Subcall {
+                    target: c.target,
+                    selector: extract_selector(&c.call_data),
+                })
+                .collect(),
+        );
+    }
+    None
+}
+
+fn extract_selector(data: &[u8]) -> Option<[u8; 4]> {
+    <[u8; 4]>::try_from(data.get(0..4)?).ok()
+}
+
+fn is_valid_erc20_bool_return(
+    token: Address,
+    return_data: &[u8],
+    void_return_allowlist: &BTreeSet<Address>,
+) -> bool {
+    if return_data.is_empty() {
+        // Empty return bytes are ONLY accepted for explicitly allowlisted legacy void-returning
+        // tokens (e.g., Mainnet USDT) — never for arbitrary ERC-20 contracts!
+        return void_return_allowlist.contains(&token);
+    }
+    if return_data.len() == 32 {
+        let prefix_zero = return_data
+            .get(0..31)
+            .is_some_and(|p| p.iter().all(|&b| b == 0));
+        let last_one = return_data.get(31).copied() == Some(1);
+        return prefix_zero && last_one;
+    }
+    false
+}
+
+/// Inspects `Multicall3` `aggregate3`/`aggregate3Value` return bytes on BOTH Mainnet and Base,
+/// rejecting any sub-call with `success == false` OR any ERC-20 `transfer`/`transferFrom`/`approve`
+/// sub-call that silently returns `false` (or empty bytes on a non-allowlisted token)!
+fn inspect_multicall3_returns(
+    bundle: &LoweredBundle,
+    concrete_calls: &[ConcreteCall],
+    tx_return_bytes: &[AlloyBytes],
+    void_return_allowlist: &BTreeSet<Address>,
+) -> Vec<Multicall3SubcallFailure> {
+    let mut failures = Vec::new();
+    for (call, ret) in concrete_calls.iter().zip(tx_return_bytes.iter()) {
+        let is_mc3_call = bundle.target == ExecutionTarget::Multicall3
+            || extract_selector(call.data.as_ref()).is_some_and(|s| {
+                s == aggregate3Call::SELECTOR || s == aggregate3ValueCall::SELECTOR
+            });
+        if !is_mc3_call {
+            continue;
+        }
+        let Some(subcalls) = decode_mc3_subcalls(bundle, call) else {
+            failures.push(Multicall3SubcallFailure {
+                call_index: 0,
+                target: call.to,
+                selector: extract_selector(call.data.as_ref()),
+                reason: "unable to decode Multicall3 sub-call list for return verification"
+                    .to_owned(),
+            });
+            continue;
+        };
+        let Ok(results) = aggregate3Call::abi_decode_returns(ret) else {
+            failures.push(Multicall3SubcallFailure {
+                call_index: 0,
+                target: call.to,
+                selector: extract_selector(call.data.as_ref()),
+                reason: "Multicall3 return payload failed Result[] ABI decoding".to_owned(),
+            });
+            continue;
+        };
+        if results.len() != subcalls.len() {
+            failures.push(Multicall3SubcallFailure {
+                call_index: 0,
+                target: call.to,
+                selector: extract_selector(call.data.as_ref()),
+                reason: format!(
+                    "Multicall3 returned {} results for {} sub-calls",
+                    results.len(),
+                    subcalls.len()
+                ),
+            });
+            continue;
+        }
+        for (idx, (sub, res)) in subcalls.iter().zip(results.iter()).enumerate() {
+            if !res.success {
+                failures.push(Multicall3SubcallFailure {
+                    call_index: idx,
+                    target: sub.target,
+                    selector: sub.selector,
+                    reason: format!(
+                        "Multicall3 sub-call #{idx} to {} returned success=false",
+                        sub.target
+                    ),
+                });
+                continue;
+            }
+            if let Some(sel) = sub.selector
+                && matches!(
+                    sel,
+                    ERC20_TRANSFER_SEL | ERC20_TRANSFER_FROM_SEL | ERC20_APPROVE_SEL
+                )
+                && !is_valid_erc20_bool_return(
+                    sub.target,
+                    res.returnData.as_ref(),
+                    void_return_allowlist,
+                )
+            {
+                failures.push(Multicall3SubcallFailure {
+                    call_index: idx,
+                    target: sub.target,
+                    selector: Some(sel),
+                    reason: format!(
+                        "Multicall3 ERC-20 sub-call #{idx} (0x{}) on {} silently returned false, non-allowlisted empty bytes, or malformed boolean",
+                        hex::encode(sel),
+                        sub.target
+                    ),
+                });
+            }
+        }
+    }
+    failures
 }
 
 fn accumulate_state_diff(
@@ -1660,29 +2766,53 @@ fn build_gas_breakdown(
 
 fn compute_portfolio_base_u128(
     chain: Chain,
-    sender: Address,
+    base_currency: AssetId,
+    custody_accounts: &BTreeSet<Address>,
     eth_bals: &BTreeMap<Address, U256>,
     erc20_bals: &BTreeMap<TrackedBalanceQuery, U256>,
     prices: &BTreeMap<AssetId, AssetBasePrice>,
+    unpriced_assets: &mut BTreeSet<AssetId>,
 ) -> Result<u128, SimError> {
     let mut total = U256::ZERO;
 
     let native_asset = AssetId::native(chain);
-    if let Some(price) = prices.get(&native_asset)
-        && let Some(&bal) = eth_bals.get(&sender)
-    {
-        let converted = price.convert(bal, Rounding::Down)?;
-        total = total.saturating_add(converted);
+    let native_price = if native_asset == base_currency {
+        Some(AssetBasePrice::one())
+    } else {
+        prices.get(&native_asset).copied()
+    };
+    for &acct in custody_accounts {
+        if let Some(&bal) = eth_bals.get(&acct)
+            && !bal.is_zero()
+        {
+            if let Some(price) = native_price {
+                let converted = price.convert(bal, Rounding::Down)?;
+                total = total
+                    .checked_add(converted)
+                    .ok_or(SimError::Math(hpm_kernel::KernelMathError::Overflow))?;
+            } else {
+                unpriced_assets.insert(native_asset);
+            }
+        }
     }
 
     for (&q, &bal) in erc20_bals {
-        if q.account != sender {
+        if !custody_accounts.contains(&q.account) || bal.is_zero() {
             continue;
         }
         let asset = AssetId::erc20(chain, q.token);
-        if let Some(price) = prices.get(&asset) {
+        let token_price = if asset == base_currency {
+            Some(AssetBasePrice::one())
+        } else {
+            prices.get(&asset).copied()
+        };
+        if let Some(price) = token_price {
             let converted = price.convert(bal, Rounding::Down)?;
-            total = total.saturating_add(converted);
+            total = total
+                .checked_add(converted)
+                .ok_or(SimError::Math(hpm_kernel::KernelMathError::Overflow))?;
+        } else {
+            unpriced_assets.insert(asset);
         }
     }
 
@@ -1764,6 +2894,8 @@ fn build_sim_dual_valuation(
 struct ApprovalDigestInput<'a> {
     execution_id: ExecutionId,
     bundle: &'a LoweredBundle,
+    block_mode: SimulationBlockMode,
+    prevrandao: B256,
     concrete_calls: &'a [ConcreteCall],
     verification_receipts: &'a [LiveVerificationReceipt],
     outcome: EffectiveOutcome,
@@ -1781,15 +2913,38 @@ fn compute_approval_digest(input: &ApprovalDigestInput<'_>) -> B256 {
         .write_b256(input.bundle.block_ref.hash)
         .write_b256(input.bundle.mandate_hash)
         .write_u64(input.bundle.expires_at_unix_secs)
+        .write_b256(input.prevrandao)
         .write_u8(u8::from(input.outcome == EffectiveOutcome::Succeeded))
         .write_u64(input.tx_gas_used);
 
-    // Commit the exact executed transaction envelopes verbatim (including any sealed
-    // `encoded_envelope` bytes) and all pre-state contract/proxy verification receipts (`FC-01`).
+    // Commit explicit execution mode (`FC-08`: separates hypothetical child-block simulation from
+    // exact historical replay certification!).
+    match input.block_mode {
+        SimulationBlockMode::HistoricalReplay => {
+            w.write_u8(0);
+        }
+        SimulationBlockMode::HypotheticalChildBlock {
+            next_block_number,
+            next_timestamp,
+            next_base_fee,
+        } => {
+            w.write_u8(1)
+                .write_u64(next_block_number)
+                .write_u64(next_timestamp)
+                .write_u8(u8::from(next_base_fee.is_some()));
+            if let Some(bf) = next_base_fee {
+                w.write_u64(bf);
+            }
+        }
+    }
+
+    // Commit the exact executed transaction envelopes verbatim (to, value, nonce, data) and all
+    // pre-state contract/proxy verification receipts (`FC-01`).
     w.write_u32(u32::try_from(input.concrete_calls.len()).unwrap_or(u32::MAX));
     for call in input.concrete_calls {
         w.write_address(call.to)
             .write_u256(call.value)
+            .write_u64(call.nonce)
             .write_bytes(call.data.as_ref());
     }
 
