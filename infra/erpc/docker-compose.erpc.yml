@@ -1,0 +1,40 @@
+# HCL Position Manager — Local eRPC Sidecar Stack
+# Usage:
+#   docker compose -f infra/erpc/docker-compose.erpc.yml up -d
+# Optional shared Redis cache:
+#   docker compose -f infra/erpc/docker-compose.erpc.yml --profile cache up -d
+
+services:
+  erpc:
+    image: ghcr.io/erpc/erpc:latest
+    container_name: hcl-pm-erpc
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4000:4000"
+      - "127.0.0.1:4001:4001"
+    volumes:
+      - ./erpc.yaml:/root/erpc.yaml:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - ERPC_LOG_LEVEL=${ERPC_LOG_LEVEL:-info}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4001/metrics"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  erpc-redis:
+    image: redis:7-alpine
+    container_name: hcl-pm-erpc-redis
+    profiles: ["cache"]
+    restart: unless-stopped
+    command: ["redis-server", "--maxmemory", "1gb", "--maxmemory-policy", "allkeys-lru", "--save", ""]
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
