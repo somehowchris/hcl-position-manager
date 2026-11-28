@@ -128,6 +128,19 @@ pub enum LoweringError {
         /// Recomputed candidate `ExecutionId`.
         candidate: ExecutionId,
     },
+    /// `FC-01` REVM `SimulationCertificate` failed authenticated binding against sealed execution
+    /// metadata (`ExecutionId`, `block_ref`, `mandate_hash`, `expires_at_unix_secs`, or outcome).
+    #[error(
+        "FC-01 invalid simulation certificate for {approved} (certificate execution_id={certificate_execution_id}): {detail}"
+    )]
+    SimulationCertificateInvalid {
+        /// Operator-approved `ExecutionId`.
+        approved: ExecutionId,
+        /// `execution_id` claimed by the presented certificate.
+        certificate_execution_id: B256,
+        /// Actionable verification failure reason.
+        detail: String,
+    },
     /// Approval expiration deadline passed (`now_secs > expires_at_secs`).
     #[error("approval expired at {expires_at_secs} (now: {now_secs})")]
     ApprovalExpired {

@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use alloy_primitives::B256;
 use hpm_domain::{
@@ -18,7 +19,8 @@ use sha2::{Digest, Sha256};
 
 use crate::ast::{AstArena, BlockId, BlockKind};
 use crate::eval::{
-    ConstValue, EvalEnv, MAX_EXPANDED_NODES, MAX_TEMPLATE_DEPTH, TypedValue, eval_expr,
+    ConstValue, EvalEnv, EvalPayload, EvalScope, MAX_EXPANDED_NODES, MAX_TEMPLATE_DEPTH,
+    TypedValue, eval_expr_in_scope,
 };
 use crate::parser::parse_source;
 use crate::schema::{parse_b256_literal, require_single_label};
@@ -32,9 +34,9 @@ pub(crate) struct ScheduledBlock {
     /// Block handle inside `arenas[arena_idx]`.
     pub block_id: BlockId,
     /// Optional instance prefix applied to nested labels during template/module expansion.
-    pub instance_prefix: Option<String>,
-    /// Parameter bindings active for this expanded block (`param.<name>` / `var.<name>`).
-    pub param_bindings: BTreeMap<String, TypedValue>,
+    pub instance_prefix: Option<Arc<str>>,
+    /// Shared parameter bindings active for this expanded block (`param.<name>` / `var.<name>`).
+    pub param_bindings: Option<Arc<BTreeMap<String, TypedValue>>>,
 }
 
 /// Output of Pass 3 template & module expansion.
@@ -99,19 +101,16 @@ pub(crate) fn expand_templates_and_modules(
         contracts_dir,
     };
 
-    let root_top_blocks: Vec<BlockId> = state
-        .arenas
-        .first()
-        .map_or_default(|a| a.top_blocks.clone());
+    let root_top_len = state.arenas.first().map_or(0, |a| a.top_blocks.len());
+    let root_scope = EvalScope::from_env(base_env);
 
     let mut call_stack: Vec<String> = Vec::new();
-    for bid in root_top_blocks {
-        let Some(kind) = state
-            .arenas
-            .first()
-            .and_then(|a| a.get_block(bid))
-            .map(|b| b.kind)
-        else {
+    for idx in 0..root_top_len {
+        let Some((bid, kind)) = state.arenas.first().and_then(|a| {
+            let bid = *a.top_blocks.get(idx)?;
+            let kind = a.get_block(bid)?.kind;
+            Some((bid, kind))
+        }) else {
             continue;
         };
         match kind {
@@ -119,17 +118,17 @@ pub(crate) fn expand_templates_and_modules(
                 // Templates are declarative blueprints; only expanded on `use`.
             }
             BlockKind::Use => {
-                state.expand_use_block(0, bid, None, base_env, &mut call_stack, diagnostics);
+                state.expand_use_block(0, bid, None, root_scope, &mut call_stack, diagnostics);
             }
             BlockKind::Module => {
-                state.expand_module_block(0, bid, base_env, diagnostics);
+                state.expand_module_block(0, bid, root_scope, diagnostics);
             }
             _ => {
                 state.blocks.push(ScheduledBlock {
                     arena_idx: 0,
                     block_id: bid,
                     instance_prefix: None,
-                    param_bindings: BTreeMap::new(),
+                    param_bindings: None,
                 });
             }
         }
@@ -167,11 +166,11 @@ impl ExpanderState<'_> {
         arena_idx: usize,
         use_block_id: BlockId,
         parent_prefix: Option<&str>,
-        env: &EvalEnv,
+        scope: EvalScope<'_>,
         call_stack: &mut Vec<String>,
         diagnostics: &mut DiagnosticEnvelope,
     ) {
-        let Some(inv) = self.prepare_use_invocation(arena_idx, use_block_id, env, diagnostics)
+        let Some(inv) = self.prepare_use_invocation(arena_idx, use_block_id, scope, diagnostics)
         else {
             return;
         };
@@ -189,45 +188,55 @@ impl ExpanderState<'_> {
             return;
         };
 
-        let full_prefix = parent_prefix.map_or_else(
-            || inv.inst_name.clone(),
-            |p| format!("{p}_{}", inv.inst_name),
+        let full_prefix: Arc<str> = parent_prefix.map_or_else(
+            || Arc::from(inv.inst_name.as_str()),
+            |p| Arc::from(format!("{p}_{}", inv.inst_name)),
         );
-        let child_ids: Vec<BlockId> = self
+        let child_len = self
             .arenas
             .get(tpl_arena_idx)
             .and_then(|a| {
                 a.get_block(tpl_block_id)
-                    .map(|b| a.child_blocks(b.blocks).to_vec())
+                    .map(|b| a.child_blocks(b.blocks).len())
             })
-            .unwrap_or_default();
-        let child_env = extend_eval_env(env, &inv.param_bindings);
+            .unwrap_or(0);
+        let shared_bindings = if inv.param_bindings.is_empty() {
+            None
+        } else {
+            Some(Arc::new(inv.param_bindings))
+        };
+        let child_scope = shared_bindings
+            .as_deref()
+            .map_or(scope, |bindings| scope.with_map(bindings));
 
         call_stack.push(inv.tpl_name);
-        for child_id in child_ids {
+        for child_idx in 0..child_len {
             if !self.bump_expanded_nodes(inv.use_span, "template", diagnostics) {
                 break;
             }
-            let child_kind = self
-                .arenas
-                .get(tpl_arena_idx)
-                .and_then(|a| a.get_block(child_id))
-                .map(|b| b.kind);
-            if child_kind == Some(BlockKind::Use) {
+            let Some((child_id, child_kind)) = self.arenas.get(tpl_arena_idx).and_then(|a| {
+                let tpl_block = a.get_block(tpl_block_id)?;
+                let child_id = *a.child_blocks(tpl_block.blocks).get(child_idx)?;
+                let child_kind = a.get_block(child_id)?.kind;
+                Some((child_id, child_kind))
+            }) else {
+                continue;
+            };
+            if child_kind == BlockKind::Use {
                 self.expand_use_block(
                     tpl_arena_idx,
                     child_id,
                     Some(&full_prefix),
-                    &child_env,
+                    child_scope,
                     call_stack,
                     diagnostics,
                 );
-            } else if child_kind != Some(BlockKind::Params) {
+            } else if child_kind != BlockKind::Params {
                 self.blocks.push(ScheduledBlock {
                     arena_idx: tpl_arena_idx,
                     block_id: child_id,
-                    instance_prefix: Some(full_prefix.clone()),
-                    param_bindings: inv.param_bindings.clone(),
+                    instance_prefix: Some(Arc::clone(&full_prefix)),
+                    param_bindings: shared_bindings.as_ref().map(Arc::clone),
                 });
             }
         }
@@ -238,7 +247,7 @@ impl ExpanderState<'_> {
         &self,
         arena_idx: usize,
         use_block_id: BlockId,
-        env: &EvalEnv,
+        scope: EvalScope<'_>,
         diagnostics: &mut DiagnosticEnvelope,
     ) -> Option<PreparedUseInvocation> {
         let arena = self.arenas.get(arena_idx)?;
@@ -254,23 +263,24 @@ impl ExpanderState<'_> {
             );
             return None;
         };
-        let tpl_val = eval_expr(arena, tpl_attr.value, env, diagnostics)?;
-        let Some(ConstValue::String(tpl_name)) = tpl_val.as_const() else {
+        let tpl_val = eval_expr_in_scope(arena, tpl_attr.value, scope, diagnostics)?;
+        let tpl_span = tpl_val.span;
+        let EvalPayload::Const(ConstValue::String(tpl_name)) = tpl_val.payload else {
             diagnostics.push(
                 Diagnostic::new(
                     DiagCode::E3004,
                     "`use.template` must evaluate to a template name string",
                 )
-                .with_span(tpl_val.span),
+                .with_span(tpl_span),
             );
             return None;
         };
         let param_bindings =
-            collect_param_bindings(arena, &use_block, &["template"], env, diagnostics);
+            collect_param_bindings(arena, &use_block, &["template"], scope, diagnostics);
         Some(PreparedUseInvocation {
             inst_name: inst_name.to_owned(),
-            tpl_name: tpl_name.clone(),
-            tpl_span: tpl_val.span,
+            tpl_name,
+            tpl_span,
             use_span: use_block.span,
             param_bindings,
         })
@@ -300,10 +310,10 @@ impl ExpanderState<'_> {
         &mut self,
         arena_idx: usize,
         mod_block_id: BlockId,
-        env: &EvalEnv,
+        scope: EvalScope<'_>,
         diagnostics: &mut DiagnosticEnvelope,
     ) {
-        let Some(hdr) = self.read_module_header(arena_idx, mod_block_id, env, diagnostics) else {
+        let Some(hdr) = self.read_module_header(arena_idx, mod_block_id, scope, diagnostics) else {
             return;
         };
         let module_text = if let Some(in_mem) = self.modules_map.get(&hdr.src_key) {
@@ -349,19 +359,33 @@ impl ExpanderState<'_> {
         }
 
         let new_arena_idx = self.arenas.len();
-        let top_blocks = parsed.arena.top_blocks.clone();
+        let top_len = parsed.arena.top_blocks.len();
         self.arenas.push(parsed.arena);
-        self.module_digests.insert(hdr.mod_name.clone(), actual_sha);
+        let shared_prefix: Arc<str> = Arc::from(hdr.mod_name.as_str());
+        let shared_bindings = if hdr.param_bindings.is_empty() {
+            None
+        } else {
+            Some(Arc::new(hdr.param_bindings))
+        };
+        self.module_digests.insert(hdr.mod_name, actual_sha);
 
-        for bid in top_blocks {
+        for idx in 0..top_len {
             if !self.bump_expanded_nodes(hdr.block_span, "module", diagnostics) {
                 break;
             }
+            let Some(bid) = self
+                .arenas
+                .get(new_arena_idx)
+                .and_then(|a| a.top_blocks.get(idx))
+                .copied()
+            else {
+                break;
+            };
             self.blocks.push(ScheduledBlock {
                 arena_idx: new_arena_idx,
                 block_id: bid,
-                instance_prefix: Some(hdr.mod_name.clone()),
-                param_bindings: hdr.param_bindings.clone(),
+                instance_prefix: Some(Arc::clone(&shared_prefix)),
+                param_bindings: shared_bindings.as_ref().map(Arc::clone),
             });
         }
     }
@@ -370,7 +394,7 @@ impl ExpanderState<'_> {
         &self,
         arena_idx: usize,
         mod_block_id: BlockId,
-        env: &EvalEnv,
+        scope: EvalScope<'_>,
         diagnostics: &mut DiagnosticEnvelope,
     ) -> Option<ModuleHeader> {
         let arena = self.arenas.get(arena_idx)?;
@@ -378,13 +402,14 @@ impl ExpanderState<'_> {
         let (mod_name, _) = require_single_label(arena, &mod_block, "module", diagnostics)?;
 
         let source_str = if let Some(a) = arena.find_attr(&mod_block, "source") {
-            eval_expr(arena, a.value, env, diagnostics).and_then(|v| {
-                if let Some(ConstValue::String(s)) = v.as_const() {
-                    Some((s.clone(), v.span))
+            eval_expr_in_scope(arena, a.value, scope, diagnostics).and_then(|v| {
+                let v_span = v.span;
+                if let EvalPayload::Const(ConstValue::String(s)) = v.payload {
+                    Some((s, v_span))
                 } else {
                     diagnostics.push(
                         Diagnostic::new(DiagCode::E3004, "`module.source` must be a string")
-                            .with_span(v.span),
+                            .with_span(v_span),
                     );
                     None
                 }
@@ -401,7 +426,7 @@ impl ExpanderState<'_> {
         };
 
         let expected_sha = if let Some(a) = arena.find_attr(&mod_block, "sha256") {
-            eval_expr(arena, a.value, env, diagnostics).and_then(|v| {
+            eval_expr_in_scope(arena, a.value, scope, diagnostics).and_then(|v| {
                 if let Some(ConstValue::String(s)) = v.as_const() {
                     parse_b256_literal(s, "sha256", v.span, diagnostics).map(|h| (h, v.span))
                 } else {
@@ -439,7 +464,7 @@ impl ExpanderState<'_> {
             arena,
             &mod_block,
             &["source", "version", "sha256"],
-            env,
+            scope,
             diagnostics,
         );
         Some(ModuleHeader {
@@ -514,7 +539,7 @@ fn collect_param_bindings(
     arena: &AstArena,
     block: &crate::ast::BlockNode,
     skip_keys: &[&str],
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> BTreeMap<String, TypedValue> {
     let mut param_bindings = BTreeMap::new();
@@ -524,28 +549,12 @@ fn collect_param_bindings(
             if skip_keys.contains(&key) {
                 continue;
             }
-            if let Some(val) = eval_expr(arena, attr.value, env, diagnostics) {
+            if let Some(val) = eval_expr_in_scope(arena, attr.value, scope, diagnostics) {
                 param_bindings.insert(key.to_owned(), val);
             }
         }
     }
     param_bindings
-}
-
-fn extend_eval_env(env: &EvalEnv, bindings: &BTreeMap<String, TypedValue>) -> EvalEnv {
-    let mut child_env = EvalEnv {
-        assets: env.assets.clone(),
-        inputs: env.inputs.clone(),
-        locals: env.locals.clone(),
-        positions: env.positions.clone(),
-        reads: env.reads.clone(),
-        action_outputs: env.action_outputs.clone(),
-        bindings: env.bindings.clone(),
-    };
-    for (k, v) in bindings {
-        child_env.bindings.insert(k.clone(), v.clone());
-    }
-    child_env
 }
 
 fn read_safe_module_file(

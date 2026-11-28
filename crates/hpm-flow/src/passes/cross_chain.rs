@@ -24,7 +24,8 @@ use alloy_primitives::{Address, B256};
 use hpm_domain::{
     AssetId, AsyncBoundary, AsyncBoundaryStatus, AsyncExecutionStrategy, AtomicBundle,
     Availability, BatchId, BoundaryId, CanonicalWriter, Chain, DependencyKind, DiagCode,
-    Diagnostic, ExecutionTarget, GraphIdx, NettedFlowRecord, NodeStateDto, PositionId, ProtocolId,
+    Diagnostic, ExecutionTarget, FlowNodeKind, GraphIdx, NettedFlowRecord, NodeStateDto,
+    PositionId, ProtocolId,
 };
 use hpm_execution_ir::{AccessMode, ResourceKey};
 use hpm_kernel::{
@@ -33,8 +34,9 @@ use hpm_kernel::{
 };
 
 use crate::dag::{
-    AmountResolution, CheckpointSensitivity, EntitlementClass, FlowDagArena, FlowNodePayload,
-    IntermediateYieldRequirement, MakinaLockStatus, PreAsyncSafetyFlags, ReachabilityScratch,
+    AmountResolution, CheckpointSensitivity, EntitlementClass, FlowDagArena, FlowDirection,
+    FlowNodePayload, IntermediateYieldRequirement, MakinaLockStatus, PreAsyncSafetyFlags,
+    ReachabilityScratch,
 };
 use crate::error::FlowGraphError;
 use crate::passes::{
@@ -77,6 +79,7 @@ fn eliminate_round_trip_bridges(
         .filter(|v| {
             v.is_active()
                 && v.makina_lock != MakinaLockStatus::LockedInApprovedLeaf
+                && v.entitlements.is_empty()
                 && matches!(
                     v.payload,
                     FlowNodePayload::BridgeLeg {
@@ -115,66 +118,52 @@ fn eliminate_round_trip_bridges(
             let Some(leg2) = extract_bridge_info(arena, b2) else {
                 continue;
             };
-            if leg1.amount == 0 || leg2.amount == 0 {
-                continue;
-            }
-            let is_round_trip =
-                leg1.source_chain == leg2.dest_chain && leg1.dest_chain == leg2.source_chain;
-            if leg1.custody_owner != leg2.custody_owner
-                || leg1.custody_scope != leg2.custody_scope
-                || leg1.asset_family != leg2.asset_family
-                || !is_round_trip
+            if !bridge_pair_is_cancellable(&leg1, &leg2)
                 || !scratch.has_path(&out_adj, b1_i, b2_i)
                 || scratch.has_intervening_write(arena, &out_adj, &in_adj, b1_i, b2_i)
             {
                 continue;
             }
 
-            let net_res = net_opposing_flows(leg1.amount, leg2.amount);
-            if net_res.netted == 0 {
-                continue;
-            }
-            verify_bridge_rewrite(
-                leg1.source_chain,
-                leg1.asset_in,
-                b1,
-                b2,
-                &leg1.position_id,
-                &leg2.position_id,
-                leg1.amount,
-                leg2.amount,
-                net_res.netted,
-                net_res.remaining_supply,
-                net_res.remaining_demand,
-                acc,
-            )?;
-
-            update_bridge_residual(arena, b1, leg1.amount, net_res.remaining_supply, acc)?;
-            update_bridge_residual(arena, b2, leg2.amount, net_res.remaining_demand, acc)?;
+            let _ = try_cancel_bridge_pair(arena, b1, b2, &leg1, &leg2, acc)?;
         }
     }
     Ok(())
 }
 
 /// 5A-2: Cancels concurrent opposing bidirectional bridges (`A -> B` and `B -> A`) within the same
-/// custody owner/scope and fungible asset family, strictly preserving `IntermediateYieldRequirement`
-/// and scaling destination minima proportionally.
+/// custody owner/scope, sender/executor, and exact reciprocal `(asset_in, asset_out)` pair,
+/// strictly requiring empty receipt entitlements, preserving `IntermediateYieldRequirement`, and
+/// verifying dual-chain conservation & destination minima proofs on BOTH chains (`M12`).
 fn cancel_bidirectional_bridges(
     arena: &mut FlowDagArena,
     acc: &mut OptimizationAccumulator,
 ) -> Result<(), FlowGraphError> {
-    type PairKey = (Address, String, String, Chain, Chain);
+    type PairKey = (
+        Address,
+        String,
+        Address,
+        Address,
+        Chain,
+        Chain,
+        AssetId,
+        AssetId,
+    );
     let mut forward: BTreeMap<PairKey, Vec<GraphIdx>> = BTreeMap::new();
     let mut reverse: BTreeMap<PairKey, Vec<GraphIdx>> = BTreeMap::new();
 
     for vertex in arena.vertices() {
-        if !vertex.is_active() || vertex.makina_lock == MakinaLockStatus::LockedInApprovedLeaf {
+        if !vertex.is_active()
+            || vertex.makina_lock == MakinaLockStatus::LockedInApprovedLeaf
+            || !vertex.entitlements.is_empty()
+        {
             continue;
         }
         if let FlowNodePayload::BridgeLeg {
             source_chain,
             dest_chain,
-            asset_family,
+            asset_in,
+            asset_out,
             amount,
             amount_resolution: AmountResolution::Resolved,
             intermediate_yield: IntermediateYieldRequirement::None,
@@ -185,17 +174,20 @@ fn cancel_bidirectional_bridges(
                 continue;
             }
             let custody = CustodyKey::from_vertex(vertex);
-            let (low, high, is_forward) = if source_chain < dest_chain {
-                (*source_chain, *dest_chain, true)
+            let (low, high, low_asset, high_asset, is_forward) = if source_chain < dest_chain {
+                (*source_chain, *dest_chain, *asset_in, *asset_out, true)
             } else {
-                (*dest_chain, *source_chain, false)
+                (*dest_chain, *source_chain, *asset_out, *asset_in, false)
             };
             let key = (
                 custody.owner,
                 custody.scope_tag,
-                asset_family.clone(),
+                vertex.sender,
+                vertex.executor,
                 low,
                 high,
+                low_asset,
+                high_asset,
             );
             if is_forward {
                 forward.entry(key).or_default().push(vertex.idx);
@@ -246,40 +238,20 @@ fn cancel_bidirectional_group(
             let Some(r_info) = extract_bridge_info(arena, r_idx) else {
                 continue;
             };
-            if f_info.amount == 0 || r_info.amount == 0 {
+            if !bridge_pair_is_cancellable(&f_info, &r_info) {
                 continue;
             }
-
-            let net_res = net_opposing_flows(f_info.amount, r_info.amount);
-            if net_res.netted == 0 {
-                continue;
+            if let Some(netted) =
+                try_cancel_bridge_pair(arena, f_idx, r_idx, &f_info, &r_info, acc)?
+            {
+                acc.netted_flows.push(NettedFlowRecord {
+                    chain: f_info.source_chain,
+                    asset: f_info.asset_in,
+                    netted_amount_raw: netted.to_string(),
+                    supplier_position: f_info.position_id,
+                    consumer_position: r_info.position_id,
+                });
             }
-
-            verify_bridge_rewrite(
-                f_info.source_chain,
-                f_info.asset_in,
-                f_idx,
-                r_idx,
-                &f_info.position_id,
-                &r_info.position_id,
-                f_info.amount,
-                r_info.amount,
-                net_res.netted,
-                net_res.remaining_supply,
-                net_res.remaining_demand,
-                acc,
-            )?;
-
-            update_bridge_residual(arena, f_idx, f_info.amount, net_res.remaining_supply, acc)?;
-            update_bridge_residual(arena, r_idx, r_info.amount, net_res.remaining_demand, acc)?;
-
-            acc.netted_flows.push(NettedFlowRecord {
-                chain: f_info.source_chain,
-                asset: f_info.asset_in,
-                netted_amount_raw: net_res.netted.to_string(),
-                supplier_position: f_info.position_id,
-                consumer_position: r_info.position_id,
-            });
         }
     }
     Ok(())
@@ -405,8 +377,20 @@ fn consolidate_bridge_group(
         *min_dest_amount = total_min_dest;
     }
 
+    let mut rep_boundary = arena.get(rep).and_then(|n| n.produced_boundary);
+    let mut remapped_boundaries: Vec<(BoundaryId, BoundaryId)> = Vec::new();
     let mut replacements = BTreeMap::new();
     for dup in merged {
+        let dup_boundary = arena.get(dup).and_then(|n| n.produced_boundary);
+        if let Some(dup_b) = dup_boundary {
+            if let Some(rep_b) = rep_boundary {
+                if dup_b != rep_b {
+                    remapped_boundaries.push((dup_b, rep_b));
+                }
+            } else {
+                rep_boundary = Some(dup_b);
+            }
+        }
         if let Some(node) = arena.get_mut(dup) {
             node.state = NodeStateDto::OptimizedAway;
         }
@@ -416,8 +400,52 @@ fn consolidate_bridge_group(
             .estimated_gas_saved_units
             .saturating_add(GAS_SAVED_PER_ELIMINATED_BRIDGE);
     }
+    if let Some(rep_b) = rep_boundary
+        && let Some(rep_node) = arena.get_mut(rep)
+    {
+        rep_node.produced_boundary = Some(rep_b);
+    }
+    for (old_b, new_b) in remapped_boundaries {
+        remap_or_clear_boundary(arena, old_b, Some(new_b));
+    }
     arena.redirect_edges_batch(&replacements);
     Ok(true)
+}
+
+/// Rewrites every vertex referencing `old_boundary` either to `Some(new_boundary)` (on Pass 5A-3
+/// bridge consolidation) or removes it (`None`, when a cancelled bridge is satisfied locally).
+fn remap_or_clear_boundary(
+    arena: &mut FlowDagArena,
+    old_boundary: BoundaryId,
+    replacement: Option<BoundaryId>,
+) {
+    for vertex in arena.vertices_mut() {
+        let mut touched = false;
+        for req in &mut vertex.required_boundaries {
+            if *req == old_boundary {
+                touched = true;
+                if let Some(new_b) = replacement {
+                    *req = new_b;
+                }
+            }
+        }
+        if replacement.is_none() {
+            vertex.required_boundaries.retain(|b| *b != old_boundary);
+        } else if touched {
+            vertex.required_boundaries.sort_unstable();
+            vertex.required_boundaries.dedup();
+        }
+        if vertex.availability == Availability::AfterReceipt(old_boundary) {
+            vertex.availability = match replacement {
+                Some(new_b) => Availability::AfterReceipt(new_b),
+                None => vertex
+                    .required_boundaries
+                    .first()
+                    .copied()
+                    .map_or(Availability::InTx(BatchId(0)), Availability::AfterReceipt),
+            };
+        }
+    }
 }
 
 /// 5B: Partitions vertices into execution waves under `ParallelPreAsync` (5-precondition gated)
@@ -482,6 +510,44 @@ struct BridgeDepthInfo {
     out_edges_by_node: Vec<Vec<(usize, DependencyKind)>>,
 }
 
+fn resolve_bridge_boundary_id(
+    existing: Option<BoundaryId>,
+    used_boundaries: &mut BTreeSet<u32>,
+    assigned_bridge_ids: &mut BTreeSet<u32>,
+) -> Result<BoundaryId, FlowGraphError> {
+    if let Some(bid) = existing
+        && assigned_bridge_ids.insert(bid.0)
+    {
+        used_boundaries.insert(bid.0);
+        return Ok(bid);
+    }
+    let mut candidate = 0u32;
+    while used_boundaries.contains(&candidate) || assigned_bridge_ids.contains(&candidate) {
+        candidate = candidate
+            .checked_add(1)
+            .ok_or(FlowGraphError::CapacityExceeded)?;
+    }
+    used_boundaries.insert(candidate);
+    assigned_bridge_ids.insert(candidate);
+    Ok(BoundaryId(candidate))
+}
+
+fn collect_used_boundary_ids(arena: &FlowDagArena) -> BTreeSet<u32> {
+    let mut used_boundaries: BTreeSet<u32> = BTreeSet::new();
+    for vertex in arena.vertices() {
+        if let Some(pb) = vertex.produced_boundary {
+            used_boundaries.insert(pb.0);
+        }
+        if let Availability::AfterReceipt(b) = vertex.availability {
+            used_boundaries.insert(b.0);
+        }
+        for &b in &vertex.required_boundaries {
+            used_boundaries.insert(b.0);
+        }
+    }
+    used_boundaries
+}
+
 fn collect_bridges_and_depths(
     arena: &mut FlowDagArena,
     config: &FlowPlannerConfig,
@@ -496,13 +562,16 @@ fn collect_bridges_and_depths(
     let mut source_chains: BTreeSet<Chain> = BTreeSet::new();
     let mut inbound_boundaries_by_chain: BTreeMap<Chain, Vec<BoundaryId>> = BTreeMap::new();
 
-    for vertex in arena.vertices() {
+    // Blocker #2 (FC-07): Pre-collect all compiler/IR-assigned boundary IDs so we NEVER renumber
+    // compiler bridge producer IDs or collide with explicit consumer boundary IDs.
+    let mut used_boundaries = collect_used_boundary_ids(arena);
+    let mut assigned_bridge_ids: BTreeSet<u32> = BTreeSet::new();
+
+    for vertex in arena.vertices_mut() {
         if let Ok(i) = usize::try_from(vertex.idx.0)
             && let Some(slot) = node_boundaries.get_mut(i)
         {
-            for &b in &vertex.required_boundaries {
-                slot.insert(b);
-            }
+            slot.extend(vertex.required_boundaries.iter().copied());
         }
         if vertex.is_active()
             && let FlowNodePayload::BridgeLeg {
@@ -518,20 +587,20 @@ fn collect_bridges_and_depths(
             && (*amount > 0 || *amount_resolution == AmountResolution::Unresolved)
         {
             if *amount_resolution == AmountResolution::Unresolved {
-                acc.diagnostics.push(
-                    Diagnostic::new(
-                        DiagCode::E4007,
-                        format!(
-                            "bridge `{}` ({source_chain} -> {dest_chain}) has unresolved SSA input amount; emitting AsyncBoundary and blocking approval until concrete amount is resolved",
-                            vertex.label
-                        ),
+                acc.diagnostics.push(Diagnostic::new(
+                    DiagCode::E4007,
+                    format!(
+                        "bridge `{}` ({source_chain} -> {dest_chain}) has unresolved SSA input amount; emitting AsyncBoundary and blocking approval until concrete amount is resolved",
+                        vertex.label
                     ),
-                );
+                ));
             }
-            let boundary_id = BoundaryId(
-                u32::try_from(active_bridges.len())
-                    .map_err(|_| FlowGraphError::CapacityExceeded)?,
-            );
+            let boundary_id = resolve_bridge_boundary_id(
+                vertex.produced_boundary,
+                &mut used_boundaries,
+                &mut assigned_bridge_ids,
+            )?;
+            vertex.produced_boundary = Some(boundary_id);
             active_bridges.push(BridgeSummary {
                 boundary_id,
                 node: vertex.idx,
@@ -635,15 +704,19 @@ fn propagate_bridge_depths(
     }
 }
 
-fn assign_execution_waves(
-    arena: &FlowDagArena,
-    config: &FlowPlannerConfig,
-    topo: &[GraphIdx],
-    info: &BridgeDepthInfo,
-    acc: &mut OptimizationAccumulator,
-) -> Vec<u16> {
+struct PreAsyncContext {
+    post_async_lane_locks: BTreeMap<Chain, BTreeSet<ResourceKey>>,
+    post_async_senders: BTreeMap<Chain, BTreeSet<Address>>,
+    post_async_lending: BTreeMap<Chain, BTreeSet<(Address, ProtocolId)>>,
+    cross_chain_coupled: Vec<bool>,
+}
+
+fn build_pre_async_context(arena: &FlowDagArena, info: &BridgeDepthInfo) -> PreAsyncContext {
     let n = arena.node_count();
     let mut post_async_lane_locks: BTreeMap<Chain, BTreeSet<ResourceKey>> = BTreeMap::new();
+    let mut post_async_senders: BTreeMap<Chain, BTreeSet<Address>> = BTreeMap::new();
+    let mut post_async_lending: BTreeMap<Chain, BTreeSet<(Address, ProtocolId)>> = BTreeMap::new();
+
     for vertex in arena.vertices() {
         if let Ok(i) = usize::try_from(vertex.idx.0)
             && vertex.is_active()
@@ -653,8 +726,57 @@ fn assign_execution_waves(
             for res in &vertex.resources {
                 set.insert(res.key);
             }
+            if vertex.is_onchain_write() {
+                post_async_senders
+                    .entry(vertex.chain)
+                    .or_default()
+                    .insert(vertex.sender);
+            }
+            if let FlowNodePayload::LendingAction { protocol, .. } = &vertex.payload {
+                let owner = vertex.custody.as_ref().map_or(vertex.sender, |c| c.owner);
+                post_async_lending
+                    .entry(vertex.chain)
+                    .or_default()
+                    .insert((owner, *protocol));
+            }
         }
     }
+
+    let mut cross_chain_coupled = vec![false; n];
+    for edge in arena.edges() {
+        if let (Some(u), Some(v)) = (arena.get(edge.from), arena.get(edge.to))
+            && u.chain != v.chain
+        {
+            if let Ok(ui) = usize::try_from(u.idx.0)
+                && let Some(slot) = cross_chain_coupled.get_mut(ui)
+            {
+                *slot = true;
+            }
+            if let Ok(vi) = usize::try_from(v.idx.0)
+                && let Some(slot) = cross_chain_coupled.get_mut(vi)
+            {
+                *slot = true;
+            }
+        }
+    }
+
+    PreAsyncContext {
+        post_async_lane_locks,
+        post_async_senders,
+        post_async_lending,
+        cross_chain_coupled,
+    }
+}
+
+fn assign_execution_waves(
+    arena: &FlowDagArena,
+    config: &FlowPlannerConfig,
+    topo: &[GraphIdx],
+    info: &BridgeDepthInfo,
+    acc: &mut OptimizationAccumulator,
+) -> Vec<u16> {
+    let n = arena.node_count();
+    let pre_ctx = build_pre_async_context(arena, info);
 
     let mut waves = vec![0u16; n];
     let has_cross_chain_bridges = !info.active_bridges.is_empty();
@@ -683,12 +805,7 @@ fn assign_execution_waves(
             && !info.primary_source_chains.contains(&vertex.chain);
 
         if is_inbound_dest_chain && vertex.is_active() {
-            let assigned = evaluate_dest_wave(
-                config,
-                vertex,
-                post_async_lane_locks.get(&vertex.chain),
-                acc,
-            );
+            let assigned = evaluate_dest_wave(config, vertex, &pre_ctx, acc);
             if let Some(w) = waves.get_mut(i) {
                 *w = assigned;
             }
@@ -721,7 +838,7 @@ fn assign_execution_waves(
 fn evaluate_dest_wave(
     config: &FlowPlannerConfig,
     vertex: &crate::dag::FlowVertex,
-    post_async_locks: Option<&BTreeSet<ResourceKey>>,
+    pre_ctx: &PreAsyncContext,
     acc: &mut OptimizationAccumulator,
 ) -> u16 {
     match config.async_strategy {
@@ -738,7 +855,7 @@ fn evaluate_dest_wave(
             1
         }
         AsyncExecutionStrategy::ParallelPreAsync => {
-            let effective = verify_pre_async_flags(vertex, config, post_async_locks);
+            let effective = verify_pre_async_flags(vertex, config, pre_ctx);
             if effective.all_satisfied() {
                 acc.pre_async_decisions.push(PreAsyncDecision {
                     node: vertex.idx,
@@ -1048,15 +1165,19 @@ fn verify_contracted_bundle_dag_acyclic(
     Ok(())
 }
 
-/// Structurally cross-checks declared [`PreAsyncSafetyFlags`] against actual Wave 1+ resource locks
-/// AND verified destination wallet inventory (`observed_balances`) on the same chain.
+/// Structurally cross-checks ALL 5 declared [`PreAsyncSafetyFlags`] against verified `config`
+/// state (`observed_balances`, `reserved_native_gas_wei`), graph topology, action kind, and Wave
+/// 1+ resource/sender/risk locks — NEVER trusting caller flags blindly (`M12`).
 fn verify_pre_async_flags(
     vertex: &crate::dag::FlowVertex,
     config: &FlowPlannerConfig,
-    post_async_locks: Option<&BTreeSet<ResourceKey>>,
+    pre_ctx: &PreAsyncContext,
 ) -> PreAsyncSafetyFlags {
     let mut bits = vertex.pre_async_safety.bits();
-    if let Some(locks) = post_async_locks {
+    let owner = vertex.custody.as_ref().map_or(vertex.sender, |c| c.owner);
+
+    // Preconditions 3 & 4: Disjoint nonce/allowance/cooldown and risk/pool locks vs Wave 1+.
+    if let Some(locks) = pre_ctx.post_async_lane_locks.get(&vertex.chain) {
         for res in &vertex.resources {
             if locks.contains(&res.key) {
                 match res.key {
@@ -1072,13 +1193,105 @@ fn verify_pre_async_flags(
             }
         }
     }
+    if vertex.is_onchain_write()
+        && pre_ctx
+            .post_async_senders
+            .get(&vertex.chain)
+            .is_some_and(|senders| senders.contains(&vertex.sender))
+    {
+        bits &= !PreAsyncSafetyFlags::DISJOINT_NONCE_ALLOWANCE_COOLDOWN;
+    }
+    if let FlowNodePayload::LendingAction { protocol, .. } = &vertex.payload
+        && pre_ctx
+            .post_async_lending
+            .get(&vertex.chain)
+            .is_some_and(|lends| lends.contains(&(owner, *protocol)))
+    {
+        bits &= !PreAsyncSafetyFlags::DISJOINT_RISK_AND_POOL_LIMITS;
+    }
 
-    // Cross-check pre-existing destination inventory against real observed balances if provided.
+    // Precondition 0: Pre-existing destination inventory verified against observed_balances.
+    if !has_verified_preexisting_inventory(vertex, owner, config) {
+        bits &= !PreAsyncSafetyFlags::HAS_PREEXISTING_INVENTORY;
+    }
+
+    // Precondition 1: Reserved destination native gas verified from config (never caller flag!).
+    let reserved_gas = config
+        .reserved_native_gas_wei
+        .get(&(vertex.chain, vertex.sender))
+        .copied()
+        .or_else(|| {
+            config
+                .observed_balances
+                .get(&(vertex.chain, vertex.sender, AssetId::native(vertex.chain)))
+                .copied()
+        })
+        .unwrap_or(0);
+    if reserved_gas == 0 || reserved_gas < config.min_pre_async_gas_reserve_wei {
+        bits &= !PreAsyncSafetyFlags::HAS_RESERVED_NATIVE_GAS;
+    }
+
+    // Precondition 2: Structural safety if source leg fails/refunds (forbid Borrow/Withdraw/Bridge,
+    // explicit AfterReceipt dependencies, or any cross-chain edge coupling!).
+    let is_cross_chain_coupled = usize::try_from(vertex.idx.0)
+        .ok()
+        .and_then(|i| pre_ctx.cross_chain_coupled.get(i).copied())
+        .unwrap_or(false);
+    if matches!(
+        vertex.kind,
+        FlowNodeKind::Borrow | FlowNodeKind::Withdraw | FlowNodeKind::Bridge
+    ) || matches!(vertex.availability, Availability::AfterReceipt(_))
+        || !vertex.required_boundaries.is_empty()
+        || is_cross_chain_coupled
+    {
+        bits &= !PreAsyncSafetyFlags::SAFE_IF_SOURCE_FAILS;
+    }
+
+    PreAsyncSafetyFlags::new(bits)
+}
+
+fn has_verified_preexisting_inventory(
+    vertex: &crate::dag::FlowVertex,
+    owner: Address,
+    config: &FlowPlannerConfig,
+) -> bool {
+    let payload_spend = match &vertex.payload {
+        FlowNodePayload::SwapLeg {
+            asset_in,
+            amount_in,
+            ..
+        } if *amount_in > 0 => Some((*asset_in, *amount_in)),
+        FlowNodePayload::LendingAction { asset, amount, .. }
+            if *amount > 0
+                && matches!(vertex.kind, FlowNodeKind::Deposit | FlowNodeKind::Repay) =>
+        {
+            Some((*asset, *amount))
+        }
+        FlowNodePayload::TokenObligation {
+            asset,
+            direction: FlowDirection::Demand,
+            amount,
+            ..
+        } if *amount > 0 => Some((*asset, *amount)),
+        _ => None,
+    };
+
+    if let Some((asset, required)) = payload_spend {
+        let observed = config
+            .observed_balances
+            .get(&(vertex.chain, owner, asset))
+            .copied()
+            .unwrap_or(0);
+        if observed < required {
+            return false;
+        }
+    }
+
     for res in &vertex.resources {
         if res.mode == AccessMode::Write
             && let ResourceKey::WalletBalance {
                 chain,
-                owner,
+                owner: lock_owner,
                 asset,
             } = res.key
         {
@@ -1091,17 +1304,17 @@ fn verify_pre_async_flags(
             if required > 0 {
                 let observed = config
                     .observed_balances
-                    .get(&(chain, owner, asset))
+                    .get(&(chain, lock_owner, asset))
                     .copied()
                     .unwrap_or(0);
                 if observed < required {
-                    bits &= !PreAsyncSafetyFlags::HAS_PREEXISTING_INVENTORY;
+                    return false;
                 }
             }
         }
     }
 
-    PreAsyncSafetyFlags::new(bits)
+    true
 }
 
 fn describe_missing_preconditions(missing: u8) -> String {
@@ -1228,11 +1441,15 @@ impl TargetSortKey {
 struct BridgeInfo {
     source_chain: Chain,
     dest_chain: Chain,
-    asset_family: String,
     asset_in: AssetId,
+    asset_out: AssetId,
     amount: u128,
+    min_dest_amount: u128,
     custody_owner: Address,
     custody_scope: String,
+    sender: Address,
+    executor: Address,
+    entitlement_count: usize,
     position_id: PositionId,
 }
 
@@ -1254,9 +1471,10 @@ fn extract_bridge_info(arena: &FlowDagArena, idx: GraphIdx) -> Option<BridgeInfo
     let FlowNodePayload::BridgeLeg {
         source_chain,
         dest_chain,
-        asset_family,
         asset_in,
+        asset_out,
         amount,
+        min_dest_amount,
         amount_resolution: AmountResolution::Resolved,
         ..
     } = &node.payload
@@ -1271,53 +1489,178 @@ fn extract_bridge_info(arena: &FlowDagArena, idx: GraphIdx) -> Option<BridgeInfo
     Some(BridgeInfo {
         source_chain: *source_chain,
         dest_chain: *dest_chain,
-        asset_family: asset_family.clone(),
         asset_in: *asset_in,
+        asset_out: *asset_out,
         amount: *amount,
+        min_dest_amount: *min_dest_amount,
         custody_owner: custody.owner,
         custody_scope: custody.scope_tag,
+        sender: node.sender,
+        executor: node.executor,
+        entitlement_count: node.entitlements.len(),
         position_id,
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper verifying and recording bridge cancellation witness"
-)]
-fn verify_bridge_rewrite(
+fn bridge_pair_is_cancellable(a: &BridgeInfo, b: &BridgeInfo) -> bool {
+    a.amount > 0
+        && b.amount > 0
+        && a.entitlement_count == 0
+        && b.entitlement_count == 0
+        && a.custody_owner == b.custody_owner
+        && a.custody_scope == b.custody_scope
+        && a.sender == b.sender
+        && a.executor == b.executor
+        && a.source_chain == b.dest_chain
+        && a.dest_chain == b.source_chain
+        && a.asset_in == b.asset_out
+        && a.asset_out == b.asset_in
+        && a.min_dest_amount <= a.amount
+        && b.min_dest_amount <= b.amount
+}
+
+fn scale_bridge_min_dest(
+    min_dest: u128,
+    old_amount: u128,
+    remaining: u128,
+) -> Result<u128, FlowGraphError> {
+    if remaining == 0 || min_dest == 0 || old_amount == 0 {
+        return Ok(0);
+    }
+    Ok(checked_mul_div_u128(
+        min_dest,
+        remaining,
+        old_amount,
+        Rounding::Up,
+    )?)
+}
+
+/// Verifies dual-chain conservation and destination-minimum preservation on BOTH chains (`M12`)
+/// via two independent `hpm_kernel::verify_netting_rewrite` proofs before mutating either leg.
+fn try_cancel_bridge_pair(
+    arena: &mut FlowDagArena,
+    idx_a: GraphIdx,
+    idx_b: GraphIdx,
+    leg_a: &BridgeInfo,
+    leg_b: &BridgeInfo,
+    acc: &mut OptimizationAccumulator,
+) -> Result<Option<u128>, FlowGraphError> {
+    let net_res = net_opposing_flows(leg_a.amount, leg_b.amount);
+    if net_res.netted == 0 {
+        return Ok(None);
+    }
+    let rem_a = net_res.remaining_supply;
+    let rem_b = net_res.remaining_demand;
+    let scaled_min_a = scale_bridge_min_dest(leg_a.min_dest_amount, leg_a.amount, rem_a)?;
+    let scaled_min_b = scale_bridge_min_dest(leg_b.min_dest_amount, leg_b.amount, rem_b)?;
+    if scaled_min_a > rem_a || scaled_min_b > rem_b {
+        return Ok(None);
+    }
+
+    // Realized delivery on Chain A (for leg_b's destination) and Chain B (for leg_a's destination).
+    let Some(delivered_on_a) = net_res.netted.checked_add(scaled_min_b) else {
+        return Err(FlowGraphError::CapacityExceeded);
+    };
+    let Some(delivered_on_b) = net_res.netted.checked_add(scaled_min_a) else {
+        return Err(FlowGraphError::CapacityExceeded);
+    };
+    if delivered_on_a < leg_b.min_dest_amount
+        || delivered_on_a > leg_b.amount
+        || delivered_on_b < leg_a.min_dest_amount
+        || delivered_on_b > leg_a.amount
+    {
+        return Ok(None);
+    }
+
+    // Proof 1: Chain A (leg_a.source_chain, leg_a.asset_in == leg_b.asset_out)
+    let witness_a = build_and_verify_bridge_chain_witness(&BridgeChainWitnessSpec {
+        chain: leg_a.source_chain,
+        asset: leg_a.asset_in,
+        supplier_node: idx_a,
+        consumer_node: idx_b,
+        supplier_position: &leg_a.position_id,
+        consumer_position: &leg_b.position_id,
+        supply_amt: leg_a.amount,
+        demand_amt: leg_b.amount,
+        netted: net_res.netted,
+        rem_supply: rem_a,
+        rem_demand: rem_b,
+        delivered_dest: delivered_on_a,
+        min_dest: leg_b.min_dest_amount,
+    })?;
+
+    // Proof 2: Chain B (leg_a.dest_chain, leg_a.asset_out == leg_b.asset_in)
+    let witness_b = build_and_verify_bridge_chain_witness(&BridgeChainWitnessSpec {
+        chain: leg_a.dest_chain,
+        asset: leg_a.asset_out,
+        supplier_node: idx_b,
+        consumer_node: idx_a,
+        supplier_position: &leg_b.position_id,
+        consumer_position: &leg_a.position_id,
+        supply_amt: leg_b.amount,
+        demand_amt: leg_a.amount,
+        netted: net_res.netted,
+        rem_supply: rem_b,
+        rem_demand: rem_a,
+        delivered_dest: delivered_on_b,
+        min_dest: leg_a.min_dest_amount,
+    })?;
+
+    acc.rewrite_witnesses.push(witness_a);
+    acc.rewrite_witnesses.push(witness_b);
+
+    update_bridge_residual(arena, idx_a, rem_a, scaled_min_a, acc);
+    update_bridge_residual(arena, idx_b, rem_b, scaled_min_b, acc);
+    Ok(Some(net_res.netted))
+}
+
+struct BridgeChainWitnessSpec<'a> {
     chain: Chain,
     asset: AssetId,
-    node_a: GraphIdx,
-    node_b: GraphIdx,
-    pos_a: &PositionId,
-    pos_b: &PositionId,
-    amt_a: u128,
-    amt_b: u128,
+    supplier_node: GraphIdx,
+    consumer_node: GraphIdx,
+    supplier_position: &'a PositionId,
+    consumer_position: &'a PositionId,
+    supply_amt: u128,
+    demand_amt: u128,
     netted: u128,
-    rem_a: u128,
-    rem_b: u128,
-    acc: &mut OptimizationAccumulator,
-) -> Result<(), FlowGraphError> {
-    let ext_in = if rem_b > 0 { vec![rem_b] } else { Vec::new() };
-    let ext_out = if rem_a > 0 { vec![rem_a] } else { Vec::new() };
+    rem_supply: u128,
+    rem_demand: u128,
+    delivered_dest: u128,
+    min_dest: u128,
+}
+
+fn build_and_verify_bridge_chain_witness(
+    spec: &BridgeChainWitnessSpec<'_>,
+) -> Result<RewriteWitness, FlowGraphError> {
+    let ext_in = if spec.rem_demand > 0 {
+        vec![spec.rem_demand]
+    } else {
+        Vec::new()
+    };
+    let ext_out = if spec.rem_supply > 0 {
+        vec![spec.rem_supply]
+    } else {
+        Vec::new()
+    };
     let mut witness = RewriteWitness {
-        chain,
-        asset,
-        supplier_node: node_a,
-        consumer_node: node_b,
-        supplier_position: pos_a.clone(),
-        consumer_position: pos_b.clone(),
-        before_supplier_amount: amt_a,
-        before_consumer_amount: amt_b,
-        after_supplier_amount: rem_a,
-        after_consumer_amount: rem_b,
-        netted_amount: netted,
+        chain: spec.chain,
+        asset: spec.asset,
+        supplier_node: spec.supplier_node,
+        consumer_node: spec.consumer_node,
+        supplier_position: spec.supplier_position.clone(),
+        consumer_position: spec.consumer_position.clone(),
+        before_supplier_amount: spec.supply_amt,
+        before_consumer_amount: spec.demand_amt,
+        after_supplier_amount: spec.rem_supply,
+        after_consumer_amount: spec.rem_demand,
+        netted_amount: spec.netted,
         external_in: ext_in,
         external_out: ext_out,
-        position_inflows: vec![amt_b],
-        position_outflows: vec![amt_a],
-        child_outputs: vec![amt_a, amt_b],
-        child_mins: vec![amt_a, amt_b],
+        position_inflows: vec![spec.demand_amt],
+        position_outflows: vec![spec.supply_amt],
+        child_outputs: vec![spec.supply_amt, spec.delivered_dest],
+        child_mins: vec![spec.supply_amt, spec.min_dest],
         remainder_allocated: 0,
         entitlement: EntitlementClass::FungibleWallet,
         checkpoint_status: CheckpointSensitivity::Insensitive,
@@ -1338,20 +1681,19 @@ fn verify_bridge_rewrite(
     };
     verify_netting_rewrite(&proof_input)?;
     witness.witness_digest = witness.compute_digest();
-    acc.rewrite_witnesses.push(witness);
-    Ok(())
+    Ok(witness)
 }
 
-/// Updates a bridge leg's remaining source amount and scales its `min_dest_amount` proportionally
-/// using exact ceiling math `ceil(old_min_dest * remaining / old_amount)` (never mixing source
-/// units directly with destination token units!).
+/// Applies the kernel-verified residual source amount and scaled `min_dest_amount` onto a bridge
+/// leg, marking fully cancelled legs `OptimizedAway`.
 fn update_bridge_residual(
     arena: &mut FlowDagArena,
     idx: GraphIdx,
-    old_amount: u128,
     remaining: u128,
+    scaled_min_dest: u128,
     acc: &mut OptimizationAccumulator,
-) -> Result<(), FlowGraphError> {
+) {
+    let mut cleared_boundary = None;
     if let Some(node) = arena.get_mut(idx) {
         if let FlowNodePayload::BridgeLeg {
             amount,
@@ -1360,20 +1702,18 @@ fn update_bridge_residual(
         } = &mut node.payload
         {
             *amount = remaining;
-            if remaining == 0 {
-                *min_dest_amount = 0;
-            } else if old_amount > 0 && *min_dest_amount > 0 {
-                *min_dest_amount =
-                    checked_mul_div_u128(*min_dest_amount, remaining, old_amount, Rounding::Up)?;
-            }
+            *min_dest_amount = scaled_min_dest;
         }
         if remaining == 0 {
             node.state = NodeStateDto::OptimizedAway;
+            cleared_boundary = node.produced_boundary;
             acc.eliminated_bridges_count = acc.eliminated_bridges_count.saturating_add(1);
             acc.estimated_gas_saved_units = acc
                 .estimated_gas_saved_units
                 .saturating_add(GAS_SAVED_PER_ELIMINATED_BRIDGE);
         }
     }
-    Ok(())
+    if let Some(old_b) = cleared_boundary {
+        remap_or_clear_boundary(arena, old_b, None);
+    }
 }

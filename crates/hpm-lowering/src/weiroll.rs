@@ -29,7 +29,7 @@ use smallvec::SmallVec;
 use crate::error::LoweringError;
 use crate::spec::{
     ArgMutability, CallArg, CallArgRole, CallKind, LoweringCall, LoweringPolicy, ReturnCaptureMode,
-    ReturnDataShape,
+    ReturnDataShape, UnpinnedSlotPolicy,
 };
 
 /// Maximum addressable Weiroll state slots (`0..=126`; `0x7F` and `0xFF` are reserved sentinels).
@@ -605,6 +605,19 @@ fn encode_weiroll_call_args(
                 )?;
                 arg_descriptors.push(slot_idx | WEIROLL_DYNAMIC_SLOT_BIT);
             }
+            CallArg::AbiEncodedDynamicTail {
+                data, mutability, ..
+            } => {
+                let slot_idx = push_state_slot(
+                    state,
+                    commitments,
+                    data.clone(),
+                    *mutability,
+                    effective_role,
+                    ReturnDataShape::DynamicBytes,
+                )?;
+                arg_descriptors.push(slot_idx | WEIROLL_DYNAMIC_SLOT_BIT);
+            }
             CallArg::RuntimeReturn {
                 from_call_index,
                 shape,
@@ -747,6 +760,24 @@ fn emit_weiroll_command_words(
     Ok(())
 }
 
+/// Returns `true` iff any call in `calls` introduces an unpinned `MutableBounded` literal or an
+/// unbounded numeric `RuntimeReturn` slot requiring an on-chain reverting `HpmPostConditionGuard`
+/// economic bound in the same atomic transaction (`M2` / `FC-03`).
+#[must_use]
+pub(crate) fn bundle_uses_unpinned_or_runtime_numeric_slots(calls: &[LoweringCall]) -> bool {
+    calls.iter().any(|call| {
+        call.args.iter().any(|arg| {
+            matches!(
+                arg,
+                CallArg::StaticWord {
+                    mutability: ArgMutability::MutableBounded { .. },
+                    ..
+                } | CallArg::RuntimeReturn { .. }
+            )
+        })
+    })
+}
+
 /// Enforces `FC-03` canonical ABI role derivation, pinned canonical address requirements,
 /// spender/recipient allowlists, and enforceable numeric `[min, max]` bounds on `MutableBounded`.
 ///
@@ -762,6 +793,7 @@ pub(crate) fn enforce_call_arg_fc03(
     let caller_role = match arg {
         CallArg::StaticWord { role, .. }
         | CallArg::DynamicBytes { role, .. }
+        | CallArg::AbiEncodedDynamicTail { role, .. }
         | CallArg::RuntimeReturn { role, .. } => *role,
         CallArg::AfterReceiptRef { .. } => CallArgRole::GenericStaticWord,
     };
@@ -803,6 +835,32 @@ pub(crate) fn enforce_call_arg_fc03(
                         "FC-03 violation: call #{call_idx} arg #{arg_idx} DynamicBytes cannot use MutableBounded"
                     ),
                 });
+            }
+        }
+        CallArg::AbiEncodedDynamicTail {
+            data, mutability, ..
+        } => {
+            if effective_role.is_address_role() {
+                return Err(LoweringError::PolicyViolation {
+                    code: DiagCode::E5005,
+                    detail: format!(
+                        "FC-03 violation: call #{call_idx} arg #{arg_idx} ({effective_role:?}) must be a pinned canonical address StaticWord, not AbiEncodedDynamicTail"
+                    ),
+                });
+            }
+            if !matches!(mutability, ArgMutability::Pinned) {
+                return Err(LoweringError::PolicyViolation {
+                    code: DiagCode::E5005,
+                    detail: format!(
+                        "FC-03 violation: call #{call_idx} arg #{arg_idx} AbiEncodedDynamicTail MUST be Pinned"
+                    ),
+                });
+            }
+            if data.is_empty() || !data.len().is_multiple_of(32) {
+                return Err(LoweringError::InvalidCallSpec(format!(
+                    "call #{call_idx} arg #{arg_idx} AbiEncodedDynamicTail must be non-empty and 32-byte aligned (len {})",
+                    data.len()
+                )));
             }
         }
         CallArg::RuntimeReturn { .. } => {
@@ -869,6 +927,14 @@ fn validate_static_word_fc03(
     }
 
     if let ArgMutability::MutableBounded { min, max } = mutability {
+        if policy.unpinned_slot_policy == UnpinnedSlotPolicy::PinAllSlotsInBitmap {
+            return Err(LoweringError::PolicyViolation {
+                code: DiagCode::E5005,
+                detail: format!(
+                    "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} requested MutableBounded under PinAllSlotsInBitmap policy; pin the slot in the Merkle bitmap"
+                ),
+            });
+        }
         if effective_role.must_be_pinned() || !effective_role.allows_bounded_numeric_mutability() {
             return Err(LoweringError::PolicyViolation {
                 code: DiagCode::E5005,

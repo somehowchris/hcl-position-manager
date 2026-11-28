@@ -26,6 +26,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+hpm-hcl.workspace = true
+hpm-registry.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
 

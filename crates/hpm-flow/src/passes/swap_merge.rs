@@ -13,7 +13,9 @@
 
 use std::collections::BTreeMap;
 
-use hpm_domain::{AssetId, Chain, FlowNodeKind, GraphIdx, NodeStateDto, TokenAmountDto};
+use hpm_domain::{
+    AssetId, Chain, DiagCode, Diagnostic, FlowNodeKind, GraphIdx, NodeStateDto, TokenAmountDto,
+};
 use hpm_kernel::{Rounding, checked_mul_div_u128, pro_rata_allocate_u128, verify_flow_rewrite};
 use smallvec::{SmallVec, smallvec};
 
@@ -21,7 +23,7 @@ use crate::dag::{FlowDagArena, FlowNodePayload, FlowVertex, MakinaLockStatus};
 use crate::error::FlowGraphError;
 use crate::passes::{
     AvailabilityKey, CustodyKey, FlowPlannerConfig, OptimizationAccumulator, SwapConsolidation,
-    SwapGroupQuote, SwapMergePolicy,
+    SwapGroupQuote, SwapMergePolicy, SwapQuoteProvenance,
 };
 
 /// Conservative per-extra-leg gas overhead saved by consolidating same-pair swaps in one route.
@@ -255,9 +257,8 @@ fn try_consolidate_group(
         return Ok(());
     }
 
-    // 1. Require pinned joint quote (never fabricate merged_expected_out = isolated_out_sum under
-    //    default ExplicitQuotes policy!).
-    let Some(quote) = resolve_swap_group_quote(
+    // 1. Require pinned joint quote (never silently execute isolated-sum estimates!).
+    let Some((quote, quote_provenance)) = resolve_swap_group_quote(
         config,
         chain,
         asset_in,
@@ -295,6 +296,7 @@ fn try_consolidate_group(
             max_slippage_bps,
             total_in,
             quote,
+            quote_provenance,
             sealed_aggregate_floor,
             allocations,
             remainder,
@@ -311,6 +313,7 @@ struct ConsolidatedSwapSpec<'a> {
     max_slippage_bps: u32,
     total_in: u128,
     quote: SwapGroupQuote,
+    quote_provenance: SwapQuoteProvenance,
     sealed_aggregate_floor: u128,
     allocations: Vec<u128>,
     remainder: u128,
@@ -318,19 +321,12 @@ struct ConsolidatedSwapSpec<'a> {
     members: &'a [GraphIdx],
 }
 
-fn materialize_consolidated_swap(
-    arena: &mut FlowDagArena,
-    acc: &mut OptimizationAccumulator,
-    spec: ConsolidatedSwapSpec<'_>,
-) -> Result<(), FlowGraphError> {
-    let Some(&rep_idx) = spec.members.first() else {
-        return Ok(());
-    };
-    let Some(rep_template) = arena.get(rep_idx).cloned() else {
-        return Ok(());
-    };
-    let group_num = acc.merged_swap_groups;
-
+fn build_consolidated_swap_vertex(
+    arena: &FlowDagArena,
+    rep_template: FlowVertex,
+    group_num: u32,
+    spec: &ConsolidatedSwapSpec<'_>,
+) -> FlowVertex {
     let mut consolidated_vertex = FlowVertex {
         idx: GraphIdx(0),
         label: format!("swap_consolidation_{group_num}"),
@@ -343,6 +339,7 @@ fn materialize_consolidated_swap(
         wave: rep_template.wave,
         batch_id: rep_template.batch_id,
         bundle_id: None,
+        produced_boundary: None,
         required_boundaries: rep_template.required_boundaries,
         stage: rep_template.stage,
         availability: rep_template.availability,
@@ -392,7 +389,22 @@ fn materialize_consolidated_swap(
             }
         }
     }
+    consolidated_vertex
+}
 
+fn materialize_consolidated_swap(
+    arena: &mut FlowDagArena,
+    acc: &mut OptimizationAccumulator,
+    spec: ConsolidatedSwapSpec<'_>,
+) -> Result<(), FlowGraphError> {
+    let Some(&rep_idx) = spec.members.first() else {
+        return Ok(());
+    };
+    let Some(rep_template) = arena.get(rep_idx).cloned() else {
+        return Ok(());
+    };
+    let group_num = acc.merged_swap_groups;
+    let consolidated_vertex = build_consolidated_swap_vertex(arena, rep_template, group_num, &spec);
     let consolidated_idx = arena.push_vertex(consolidated_vertex)?;
 
     let mut replacements: BTreeMap<GraphIdx, GraphIdx> = BTreeMap::new();
@@ -406,6 +418,16 @@ fn materialize_consolidated_swap(
 
     acc.merged_swap_groups = acc.merged_swap_groups.saturating_add(1);
     acc.estimated_gas_saved_units = acc.estimated_gas_saved_units.saturating_add(spec.gas_saved);
+    if spec.quote_provenance == SwapQuoteProvenance::DryRunIsolatedEstimateOnly {
+        acc.used_unquoted_swap_estimate = true;
+        acc.diagnostics.push(Diagnostic::new(
+            DiagCode::E6001,
+            format!(
+                "swap_consolidation_{group_num} ({} -> {} on {}) used non-executable isolated-sum estimate; supply a pinned joint quote via SwapMergePolicy::ExplicitQuotes before simulation or approval (M10)",
+                spec.asset_in, spec.asset_out, spec.chain
+            ),
+        ));
+    }
     acc.swap_consolidations.push(SwapConsolidation {
         consolidated_node: consolidated_idx,
         member_nodes: spec.members.to_vec(),
@@ -418,6 +440,7 @@ fn materialize_consolidated_swap(
         child_allocations: spec.allocations,
         rounding_remainder: spec.remainder,
         gas_saved_units: spec.gas_saved,
+        quote_provenance: spec.quote_provenance,
     });
 
     Ok(())
@@ -478,23 +501,27 @@ fn resolve_swap_group_quote(
     isolated_gas_sum: u64,
     max_single_gas: u64,
     member_count: usize,
-) -> Option<SwapGroupQuote> {
+) -> Option<(SwapGroupQuote, SwapQuoteProvenance)> {
     match &config.swap_merge_policy {
-        SwapMergePolicy::ExplicitQuotes(table) => {
-            table.get(&(chain, asset_in, asset_out, total_in)).copied()
-        }
+        SwapMergePolicy::ExplicitQuotes(table) => table
+            .get(&(chain, asset_in, asset_out, total_in))
+            .copied()
+            .map(|q| (q, SwapQuoteProvenance::PinnedJointQuote)),
         SwapMergePolicy::SimulatedConservativeEstimate => {
             let extra_legs = u64::try_from(member_count.saturating_sub(1)).unwrap_or(0);
             let saved_estimate = extra_legs.saturating_mul(CONSERVATIVE_PER_LEG_GAS_OVERHEAD);
             let merged_gas = isolated_gas_sum
                 .saturating_sub(saved_estimate)
                 .max(max_single_gas);
-            Some(SwapGroupQuote {
-                merged_expected_out: isolated_out_sum,
-                merged_gas_units: merged_gas,
-                gas_price_out_num: 0,
-                gas_price_out_den: 1,
-            })
+            Some((
+                SwapGroupQuote {
+                    merged_expected_out: isolated_out_sum,
+                    merged_gas_units: merged_gas,
+                    gas_price_out_num: 0,
+                    gas_price_out_den: 1,
+                },
+                SwapQuoteProvenance::DryRunIsolatedEstimateOnly,
+            ))
         }
     }
 }

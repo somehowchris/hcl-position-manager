@@ -9,17 +9,18 @@ use std::collections::BTreeMap;
 
 use alloy_primitives::B256;
 use hpm_domain::{
-    AssetId, CanonicalWriter, Chain, DependencyKind, DiagCode, Diagnostic, GraphIdx,
-    NettedFlowRecord, NodeStateDto, PositionId, Severity,
+    AssetId, Chain, DependencyKind, DiagCode, Diagnostic, GraphIdx, NettedFlowRecord, NodeStateDto,
+    PositionId, Severity,
 };
 use hpm_kernel::{
-    CheckpointAttestation, RewriteProofInput, Rounding, apply_bps_u128, net_opposing_flows,
-    verify_netting_rewrite,
+    CheckpointAttestation, RewriteProofInput, Rounding, apply_bps_u128, checked_mul_div_u128,
+    net_opposing_flows, verify_netting_rewrite,
 };
 
 use crate::dag::{
-    CheckpointSensitivity, EntitlementClass, FlowDagArena, FlowDirection, FlowGraphEdge,
-    FlowNodePayload, FlowVertex, MakinaLockStatus, ReachabilityScratch,
+    CheckpointInvarianceProof, CheckpointSensitivity, EntitlementClass, FlowDagArena,
+    FlowDirection, FlowGraphEdge, FlowNodePayload, FlowVertex, MakinaLockStatus,
+    ReachabilityScratch,
 };
 use crate::error::FlowGraphError;
 use crate::passes::{
@@ -47,9 +48,9 @@ pub fn validate_rewrite_witness(witness: &RewriteWitness) -> Result<(), FlowGrap
 
     let checkpoint = match witness.checkpoint_status {
         CheckpointSensitivity::Insensitive => CheckpointAttestation::NotSensitive,
-        CheckpointSensitivity::PreservedByWitness { proof_digest } => {
+        CheckpointSensitivity::PreservedByWitness { proof } => {
             CheckpointAttestation::PreservedWithCommitment {
-                proof_commitment: proof_digest.0,
+                proof_commitment: proof.canonical_digest().0,
             }
         }
         CheckpointSensitivity::RequiresOnchainCheckpoint { .. } => {
@@ -229,51 +230,149 @@ fn validate_witness_fc06_evidence(witness: &RewriteWitness) -> Result<(), FlowGr
 
     let s_min = witness.child_mins.first().copied().unwrap_or(0);
     let c_min = witness.child_mins.get(1).copied().unwrap_or(0);
+    let s_realized = witness.child_outputs.first().copied().unwrap_or(0);
+    let c_realized = witness.child_outputs.get(1).copied().unwrap_or(0);
 
-    if matches!(
-        witness.entitlement,
-        EntitlementClass::RewardCheckpointed { .. }
-    ) && (witness.supplier_checkpoint_evidence.is_zero()
-        || witness.consumer_checkpoint_evidence.is_zero())
-    {
-        return Err(FlowGraphError::RewriteWitnessRejected {
-            asset: witness.asset,
-            reason: "FC-06: RewardCheckpointed netting requires non-zero checkpoint evidence for BOTH children"
-                .to_owned(),
-        });
-    }
-
-    if matches!(witness.entitlement, EntitlementClass::VaultShare { .. })
-        && ((s_min > 0 && witness.supplier_checkpoint_evidence.is_zero())
-            || (c_min > 0 && witness.consumer_checkpoint_evidence.is_zero()))
-    {
-        return Err(FlowGraphError::RewriteWitnessRejected {
-            asset: witness.asset,
-            reason: "FC-06: VaultShare netting with non-zero child minimum requires non-zero per-child preserving witness evidence"
-                .to_owned(),
-        });
-    }
-
-    if let CheckpointSensitivity::PreservedByWitness { proof_digest } = witness.checkpoint_status {
-        if proof_digest.is_zero() {
-            return Err(FlowGraphError::RewriteWitnessRejected {
-                asset: witness.asset,
-                reason: "FC-06: PreservedByWitness proof_digest cannot be zero".to_owned(),
-            });
+    match witness.entitlement {
+        EntitlementClass::FungibleWallet | EntitlementClass::ProtocolClaim { .. } => {}
+        EntitlementClass::RewardCheckpointed {
+            gauge,
+            checkpoint_id,
+        } => {
+            let CheckpointSensitivity::PreservedByWitness {
+                proof:
+                    CheckpointInvarianceProof::ScheduledOnchainCheckpoint {
+                        gauge: pg,
+                        checkpoint_id: pcid,
+                        ..
+                    },
+            } = witness.checkpoint_status
+            else {
+                return Err(FlowGraphError::RewriteWitnessRejected {
+                    asset: witness.asset,
+                    reason: "FC-06: RewardCheckpointed netting requires a verified ScheduledOnchainCheckpoint proof"
+                        .to_owned(),
+                });
+            };
+            if pg != gauge || pcid != checkpoint_id {
+                return Err(FlowGraphError::RewriteWitnessRejected {
+                    asset: witness.asset,
+                    reason: "FC-06: ScheduledOnchainCheckpoint gauge/checkpoint_id mismatch"
+                        .to_owned(),
+                });
+            }
+            if witness.supplier_checkpoint_evidence.is_zero()
+                || witness.consumer_checkpoint_evidence.is_zero()
+            {
+                return Err(FlowGraphError::RewriteWitnessRejected {
+                    asset: witness.asset,
+                    reason: "FC-06: RewardCheckpointed netting requires verified checkpoint evidence for BOTH children"
+                        .to_owned(),
+                });
+            }
         }
-        let expected_combined = combine_evidence_digests(
-            witness.supplier_checkpoint_evidence,
-            witness.consumer_checkpoint_evidence,
-        );
-        if expected_combined.is_zero() || expected_combined != proof_digest {
+        EntitlementClass::VaultShare { vault } => {
+            if s_min > 0 || c_min > 0 {
+                let CheckpointSensitivity::PreservedByWitness { proof } = witness.checkpoint_status
+                else {
+                    return Err(FlowGraphError::RewriteWitnessRejected {
+                        asset: witness.asset,
+                        reason: "FC-06: VaultShare netting with non-zero share minimum requires a verified Erc4626ExactShareRate proof"
+                            .to_owned(),
+                    });
+                };
+                verify_erc4626_share_rate_proof(
+                    witness.asset,
+                    vault,
+                    proof,
+                    s_realized,
+                    s_min,
+                    c_realized,
+                    c_min,
+                )?;
+                if (s_min > 0 && witness.supplier_checkpoint_evidence.is_zero())
+                    || (c_min > 0 && witness.consumer_checkpoint_evidence.is_zero())
+                {
+                    return Err(FlowGraphError::RewriteWitnessRejected {
+                        asset: witness.asset,
+                        reason: "FC-06: VaultShare netting requires per-child share-rate evidence for every side with a non-zero minimum"
+                            .to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    if let CheckpointSensitivity::PreservedByWitness { proof } = witness.checkpoint_status {
+        let proof_digest = proof.canonical_digest();
+        let valid_match = witness.supplier_checkpoint_evidence == proof_digest
+            || witness.consumer_checkpoint_evidence == proof_digest;
+        if proof_digest.is_zero() || !valid_match {
             return Err(FlowGraphError::RewriteWitnessRejected {
                 asset: witness.asset,
-                reason: "FC-06: combined checkpoint_status digest does not match per-child checkpoint evidence"
+                reason: "FC-06: checkpoint_status proof digest does not match child evidence"
                     .to_owned(),
             });
         }
     }
 
+    Ok(())
+}
+
+fn verify_erc4626_share_rate_proof(
+    asset: AssetId,
+    expected_vault: alloy_primitives::Address,
+    proof: CheckpointInvarianceProof,
+    s_realized: u128,
+    s_min: u128,
+    c_realized: u128,
+    c_min: u128,
+) -> Result<(), FlowGraphError> {
+    let CheckpointInvarianceProof::Erc4626ExactShareRate {
+        vault,
+        snapshot_block_hash,
+        total_assets,
+        total_shares,
+    } = proof
+    else {
+        return Err(FlowGraphError::RewriteWitnessRejected {
+            asset,
+            reason: "FC-06: VaultShare requires Erc4626ExactShareRate invariance proof".to_owned(),
+        });
+    };
+    if vault != expected_vault
+        || snapshot_block_hash.is_zero()
+        || total_assets == 0
+        || total_shares == 0
+    {
+        return Err(FlowGraphError::RewriteWitnessRejected {
+            asset,
+            reason: "FC-06: Erc4626ExactShareRate has mismatched vault, zero block hash, or zero supply/assets"
+                .to_owned(),
+        });
+    }
+    if s_min > 0 {
+        let s_shares =
+            checked_mul_div_u128(s_realized, total_shares, total_assets, Rounding::Down)?;
+        if s_shares < s_min {
+            return Err(FlowGraphError::RewriteWitnessRejected {
+                asset,
+                reason: "FC-06: supplier realized vault shares fall below min_child_output"
+                    .to_owned(),
+            });
+        }
+    }
+    if c_min > 0 {
+        let c_shares =
+            checked_mul_div_u128(c_realized, total_shares, total_assets, Rounding::Down)?;
+        if c_shares < c_min {
+            return Err(FlowGraphError::RewriteWitnessRejected {
+                asset,
+                reason: "FC-06: consumer realized vault shares fall below min_child_output"
+                    .to_owned(),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -459,12 +558,14 @@ fn try_net_pair(
     }
 
     let Some(combined_chk) = check_fc06_compatibility(
-        ctx.asset,
-        ctx.entitlement,
-        s_min,
-        c_min,
-        s_chk,
-        c_chk,
+        arena,
+        out_adj,
+        scratch,
+        ctx,
+        s_idx,
+        c_idx,
+        (s_amt, s_min, s_chk),
+        (c_amt, c_min, c_chk),
         &s_pos,
         &c_pos,
         acc,
@@ -496,12 +597,11 @@ fn try_net_pair(
         combined_chk,
     );
 
-    if validate_rewrite_witness(&witness).is_err() {
+    // M9: Snapshot live pre-rewrite vertices, apply residuals, and authenticate the witness
+    // DIRECTLY against live pre- and post-mutation arena nodes (rolling back on any error!).
+    if !apply_and_verify_live_netting(arena, s_idx, c_idx, net_res, &witness) {
         return Ok(());
     }
-
-    apply_residual(arena, s_idx, net_res.remaining_supply, net_res.netted);
-    apply_residual(arena, c_idx, net_res.remaining_demand, net_res.netted);
 
     arena.push_edge(FlowGraphEdge {
         from: s_idx,
@@ -534,6 +634,44 @@ fn try_net_pair(
     )?;
     acc.estimated_slippage_saved_base = acc.estimated_slippage_saved_base.saturating_add(saved);
     Ok(())
+}
+
+fn apply_and_verify_live_netting(
+    arena: &mut FlowDagArena,
+    s_idx: GraphIdx,
+    c_idx: GraphIdx,
+    net_res: hpm_kernel::NettingResult,
+    witness: &RewriteWitness,
+) -> bool {
+    let (Some(before_supplier), Some(before_consumer)) =
+        (arena.get(s_idx).cloned(), arena.get(c_idx).cloned())
+    else {
+        return false;
+    };
+
+    apply_residual(arena, s_idx, net_res.remaining_supply, net_res.netted);
+    apply_residual(arena, c_idx, net_res.remaining_demand, net_res.netted);
+
+    let live_valid = match (arena.get(s_idx), arena.get(c_idx)) {
+        (Some(after_supplier), Some(after_consumer)) => validate_rewrite_witness_against_nodes(
+            &before_supplier,
+            &before_consumer,
+            after_supplier,
+            after_consumer,
+            witness,
+        )
+        .is_ok(),
+        _ => false,
+    };
+    if !live_valid {
+        if let Some(slot) = arena.get_mut(s_idx) {
+            *slot = before_supplier;
+        }
+        if let Some(slot) = arena.get_mut(c_idx) {
+            *slot = before_consumer;
+        }
+    }
+    live_valid
 }
 
 #[expect(
@@ -594,19 +732,24 @@ fn build_netting_witness(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal FC-06 checkpoint and vault-share compatibility guard"
+    reason = "internal FC-06 live-graph checkpoint and vault-share invariance guard"
 )]
 fn check_fc06_compatibility(
-    asset: AssetId,
-    entitlement: EntitlementClass,
-    s_min: u128,
-    c_min: u128,
-    s_chk: CheckpointSensitivity,
-    c_chk: CheckpointSensitivity,
+    arena: &FlowDagArena,
+    out_adj: &[smallvec::SmallVec<[usize; 4]>],
+    scratch: &mut ReachabilityScratch,
+    ctx: BucketContext,
+    s_idx: GraphIdx,
+    c_idx: GraphIdx,
+    supplier: (u128, u128, CheckpointSensitivity),
+    consumer: (u128, u128, CheckpointSensitivity),
     s_pos: &PositionId,
     c_pos: &PositionId,
     acc: &mut OptimizationAccumulator,
 ) -> Option<CheckpointSensitivity> {
+    let (s_amt, s_min, s_chk) = supplier;
+    let (c_amt, c_min, c_chk) = consumer;
+
     if matches!(
         s_chk,
         CheckpointSensitivity::RequiresOnchainCheckpoint { .. }
@@ -614,76 +757,187 @@ fn check_fc06_compatibility(
         c_chk,
         CheckpointSensitivity::RequiresOnchainCheckpoint { .. }
     ) {
-        let mut note = Diagnostic::new(
-            DiagCode::E4020,
+        push_fc06_note(
+            acc,
             format!(
-                "FC-06 guard preserved separate execution for {asset} between `{s_pos}` and `{c_pos}`: reward checkpoint sensitivity requires explicit preserving witness"
+                "FC-06 guard preserved separate execution for {} between `{s_pos}` and `{c_pos}`: reward checkpoint sensitivity requires verifiable invariance proof",
+                ctx.asset
             ),
         );
-        note.severity = Severity::Note;
-        acc.diagnostics.push(note);
         return None;
     }
 
-    let s_ev = extract_checkpoint_evidence(s_chk);
-    let c_ev = extract_checkpoint_evidence(c_chk);
-    let s_has_valid_witness = !s_ev.is_zero();
-    let c_has_valid_witness = !c_ev.is_zero();
-
-    if matches!(entitlement, EntitlementClass::RewardCheckpointed { .. })
-        && (!s_has_valid_witness || !c_has_valid_witness)
-    {
-        let mut note = Diagnostic::new(
-            DiagCode::E4020,
-            format!(
-                "FC-06 guard preserved separate checkpointed flows for {asset} between `{s_pos}` and `{c_pos}`: both children require non-zero preserving witness proofs"
-            ),
-        );
-        note.severity = Severity::Note;
-        acc.diagnostics.push(note);
-        return None;
+    match ctx.entitlement {
+        EntitlementClass::FungibleWallet | EntitlementClass::ProtocolClaim { .. } => {
+            Some(CheckpointSensitivity::Insensitive)
+        }
+        EntitlementClass::RewardCheckpointed {
+            gauge,
+            checkpoint_id,
+        } => {
+            let (
+                CheckpointSensitivity::PreservedByWitness { proof: p1 },
+                CheckpointSensitivity::PreservedByWitness { proof: p2 },
+            ) = (s_chk, c_chk)
+            else {
+                push_fc06_note(
+                    acc,
+                    format!(
+                        "FC-06 guard preserved separate checkpointed flows for {} between `{s_pos}` and `{c_pos}`: both children require live ScheduledOnchainCheckpoint proofs",
+                        ctx.asset
+                    ),
+                );
+                return None;
+            };
+            if p1 != p2
+                || !verify_live_scheduled_checkpoint(
+                    arena,
+                    out_adj,
+                    scratch,
+                    ctx.chain,
+                    gauge,
+                    checkpoint_id,
+                    s_idx,
+                    c_idx,
+                    p1,
+                )
+            {
+                push_fc06_note(
+                    acc,
+                    format!(
+                        "FC-06 guard preserved separate checkpointed flows for {} between `{s_pos}` and `{c_pos}`: scheduled on-chain checkpoint node could not be verified in live DAG",
+                        ctx.asset
+                    ),
+                );
+                return None;
+            }
+            Some(CheckpointSensitivity::PreservedByWitness { proof: p1 })
+        }
+        EntitlementClass::VaultShare { vault } => check_vault_share_fc06(
+            ctx,
+            vault,
+            (s_amt, s_min, s_chk),
+            (c_amt, c_min, c_chk),
+            s_pos,
+            c_pos,
+            acc,
+        ),
     }
-
-    // FC-06: For VaultShare flows, EVERY side carrying a non-zero share minimum MUST carry its own
-    // non-zero `PreservedByWitness`; a witness on one side may NEVER waive the opposing side's floor.
-    if matches!(entitlement, EntitlementClass::VaultShare { .. })
-        && ((s_min > 0 && !s_has_valid_witness) || (c_min > 0 && !c_has_valid_witness))
-    {
-        let mut note = Diagnostic::new(
-            DiagCode::E4020,
-            format!(
-                "FC-06 guard preserved separate vault-share flows for {asset} between `{s_pos}` and `{c_pos}`: every side with a non-zero share minimum requires a non-zero preserving witness"
-            ),
-        );
-        note.severity = Severity::Note;
-        acc.diagnostics.push(note);
-        return None;
-    }
-
-    Some(combine_checkpoint_status(s_chk, c_chk))
 }
 
-const fn extract_checkpoint_evidence(status: CheckpointSensitivity) -> B256 {
+fn check_vault_share_fc06(
+    ctx: BucketContext,
+    vault: alloy_primitives::Address,
+    supplier: (u128, u128, CheckpointSensitivity),
+    consumer: (u128, u128, CheckpointSensitivity),
+    s_pos: &PositionId,
+    c_pos: &PositionId,
+    acc: &mut OptimizationAccumulator,
+) -> Option<CheckpointSensitivity> {
+    let (s_amt, s_min, s_chk) = supplier;
+    let (c_amt, c_min, c_chk) = consumer;
+    if s_min == 0 && c_min == 0 {
+        return Some(CheckpointSensitivity::Insensitive);
+    }
+    let active_proof = match (s_chk, c_chk) {
+        (
+            CheckpointSensitivity::PreservedByWitness { proof: p1 },
+            CheckpointSensitivity::PreservedByWitness { proof: p2 },
+        ) if p1 == p2 => Some(p1),
+        (
+            CheckpointSensitivity::PreservedByWitness { proof },
+            CheckpointSensitivity::Insensitive,
+        ) if c_min == 0 => Some(proof),
+        (
+            CheckpointSensitivity::Insensitive,
+            CheckpointSensitivity::PreservedByWitness { proof },
+        ) if s_min == 0 => Some(proof),
+        _ => None,
+    };
+    let Some(proof) = active_proof else {
+        push_fc06_note(
+            acc,
+            format!(
+                "FC-06 guard preserved separate vault-share flows for {} between `{s_pos}` and `{c_pos}`: every side with a non-zero share minimum requires a matching Erc4626ExactShareRate proof",
+                ctx.asset
+            ),
+        );
+        return None;
+    };
+    if verify_erc4626_share_rate_proof(ctx.asset, vault, proof, s_amt, s_min, c_amt, c_min).is_err()
+    {
+        push_fc06_note(
+            acc,
+            format!(
+                "FC-06 guard preserved separate vault-share flows for {} between `{s_pos}` and `{c_pos}`: ERC-4626 exact share-rate floor failed verification",
+                ctx.asset
+            ),
+        );
+        return None;
+    }
+    Some(CheckpointSensitivity::PreservedByWitness { proof })
+}
+
+fn push_fc06_note(acc: &mut OptimizationAccumulator, msg: String) {
+    let mut note = Diagnostic::new(DiagCode::E4020, msg);
+    note.severity = Severity::Note;
+    acc.diagnostics.push(note);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies scheduled on-chain checkpoint node directly against live arena"
+)]
+fn verify_live_scheduled_checkpoint(
+    arena: &FlowDagArena,
+    out_adj: &[smallvec::SmallVec<[usize; 4]>],
+    scratch: &mut ReachabilityScratch,
+    chain: Chain,
+    expected_gauge: alloy_primitives::Address,
+    expected_checkpoint_id: u64,
+    s_idx: GraphIdx,
+    c_idx: GraphIdx,
+    proof: CheckpointInvarianceProof,
+) -> bool {
+    let CheckpointInvarianceProof::ScheduledOnchainCheckpoint {
+        gauge,
+        checkpoint_id,
+        checkpoint_node,
+    } = proof
+    else {
+        return false;
+    };
+    if gauge != expected_gauge || checkpoint_id != expected_checkpoint_id {
+        return false;
+    }
+    let Some(chk_v) = arena.get(checkpoint_node) else {
+        return false;
+    };
+    if !chk_v.is_active() || chk_v.chain != chain {
+        return false;
+    }
+    let matches_gauge = matches!(
+        chk_v.payload,
+        FlowNodePayload::GaugeClaim { gauge: g, .. } if g == expected_gauge
+    );
+    if !matches_gauge {
+        return false;
+    }
+    let (Ok(s_i), Ok(c_i), Ok(chk_i)) = (
+        usize::try_from(s_idx.0),
+        usize::try_from(c_idx.0),
+        usize::try_from(checkpoint_node.0),
+    ) else {
+        return false;
+    };
+    !scratch.has_path(out_adj, s_i, chk_i) && !scratch.has_path(out_adj, c_i, chk_i)
+}
+
+fn extract_checkpoint_evidence(status: CheckpointSensitivity) -> B256 {
     match status {
-        CheckpointSensitivity::PreservedByWitness { proof_digest } => proof_digest,
+        CheckpointSensitivity::PreservedByWitness { proof } => proof.canonical_digest(),
         CheckpointSensitivity::Insensitive
         | CheckpointSensitivity::RequiresOnchainCheckpoint { .. } => B256::ZERO,
-    }
-}
-
-fn combine_evidence_digests(d1: B256, d2: B256) -> B256 {
-    if !d1.is_zero() && !d2.is_zero() {
-        if d1 == d2 {
-            d1
-        } else {
-            let mut w = CanonicalWriter::new("hpm.dev/v1/fc06-combined-witness");
-            w.write_b256(d1).write_b256(d2);
-            w.finalize()
-        }
-    } else if !d1.is_zero() {
-        d1
-    } else {
-        d2
     }
 }
 
@@ -725,35 +979,6 @@ fn apply_residual(arena: &mut FlowDagArena, idx: GraphIdx, remaining: u128, nett
         }
         if remaining == 0 && matches!(node.kind, hpm_domain::FlowNodeKind::ConvexSwap) {
             node.state = NodeStateDto::OptimizedAway;
-        }
-    }
-}
-
-fn combine_checkpoint_status(
-    a: CheckpointSensitivity,
-    b: CheckpointSensitivity,
-) -> CheckpointSensitivity {
-    match (a, b) {
-        (
-            CheckpointSensitivity::PreservedByWitness { proof_digest: d1 },
-            CheckpointSensitivity::PreservedByWitness { proof_digest: d2 },
-        ) => CheckpointSensitivity::PreservedByWitness {
-            proof_digest: combine_evidence_digests(d1, d2),
-        },
-        (CheckpointSensitivity::RequiresOnchainCheckpoint { checkpoint_tag }, _)
-        | (_, CheckpointSensitivity::RequiresOnchainCheckpoint { checkpoint_tag }) => {
-            CheckpointSensitivity::RequiresOnchainCheckpoint { checkpoint_tag }
-        }
-        (
-            CheckpointSensitivity::PreservedByWitness { proof_digest },
-            CheckpointSensitivity::Insensitive,
-        )
-        | (
-            CheckpointSensitivity::Insensitive,
-            CheckpointSensitivity::PreservedByWitness { proof_digest },
-        ) => CheckpointSensitivity::PreservedByWitness { proof_digest },
-        (CheckpointSensitivity::Insensitive, CheckpointSensitivity::Insensitive) => {
-            CheckpointSensitivity::Insensitive
         }
     }
 }

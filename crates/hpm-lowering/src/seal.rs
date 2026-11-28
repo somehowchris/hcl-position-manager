@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use alloy_primitives::B256;
 use bytes::Bytes;
-use hpm_domain::{AtomicBundle, BoundaryId, CanonicalWriter, ExecutionId};
+use hpm_domain::{AtomicBundle, BoundaryId, CanonicalWriter, ExecutionId, SimulationCertificate};
 use hpm_execution_ir::{LoweredBundle, LoweredPayload};
 use serde::{Deserialize, Serialize};
 
@@ -96,11 +96,22 @@ pub fn compute_policy_proof_hash(
         w.write_address(addr).write_b256(hash);
     }
 
-    let mut pins = bundle.sealed_code_pins.clone();
-    pins.sort();
-    w.write_u32(u32::try_from(pins.len()).unwrap_or(u32::MAX));
-    for pin in &pins {
-        pin.write_canonical(&mut w);
+    let pins_sorted = bundle
+        .sealed_code_pins
+        .windows(2)
+        .all(|pair| matches!(pair, [a, b] if a <= b));
+    w.write_u32(u32::try_from(bundle.sealed_code_pins.len()).unwrap_or(u32::MAX));
+    if pins_sorted {
+        for pin in &bundle.sealed_code_pins {
+            pin.write_canonical(&mut w);
+        }
+    } else {
+        let mut pin_refs: Vec<&hpm_execution_ir::SealedCodePin> =
+            bundle.sealed_code_pins.iter().collect();
+        pin_refs.sort_unstable();
+        for pin in pin_refs {
+            pin.write_canonical(&mut w);
+        }
     }
 
     match &bundle.postcondition_commitment {
@@ -225,19 +236,27 @@ pub fn verify_execution_id_byte_identity(
 ///    independently approved `approved_digest` (never trusting only a self-stored digest inside
 ///    `sealed`), recomputing `calldata_hash`, `policy_proof_hash`, and `approval_digest` over
 ///    `sealed.encoded_envelope`;
-/// 2. Live unexpired deadline (`now_secs <= bundle.expires_at_unix_secs`);
-/// 3. **`FC-07`** receipt boundary gating: rejects `NotRequired` for any `wave >= 1` bundle or
+/// 2. **`FC-01` REVM attestation**: verifies the cryptographically authenticated
+///    [`SimulationCertificate`] against `(approved, expected_cert_digest, bundle.block_ref,
+///    bundle.mandate_hash, bundle.expires_at_unix_secs)` and a non-zero
+///    `simulation_outcome_digest` (proving BOTH operator approval AND authentic REVM simulation
+///    of the exact sealed bytes!);
+/// 3. Live unexpired deadline (`now_secs <= bundle.expires_at_unix_secs`);
+/// 4. **`FC-07`** receipt boundary gating: rejects `NotRequired` for any `wave >= 1` bundle or
 ///    bundle with `required_boundaries`, and verifies every required boundary holds a finalized
 ///    reservation in `BroadcastReceiptStatus::Settled`.
 ///
 /// # Errors
 ///
-/// Returns [`LoweringError::ExecutionIdMismatch`], [`LoweringError::ApprovalExpired`],
-/// [`LoweringError::ReceiptBoundaryPending`], or [`LoweringError::UnsettledReceiptBoundaries`].
+/// Returns [`LoweringError::ExecutionIdMismatch`], [`LoweringError::SimulationCertificateInvalid`],
+/// [`LoweringError::ApprovalExpired`], [`LoweringError::ReceiptBoundaryPending`], or
+/// [`LoweringError::UnsettledReceiptBoundaries`].
 pub fn verify_sealed_bundle_for_broadcast(
     sealed: &SealedBundle,
     approved: ExecutionId,
     approved_digest: B256,
+    certificate: &SimulationCertificate,
+    expected_cert_digest: B256,
     now_secs: u64,
     receipt_status: &BroadcastReceiptStatus,
 ) -> Result<(), LoweringError> {
@@ -251,13 +270,10 @@ pub fn verify_sealed_bundle_for_broadcast(
         });
     }
 
-    let mut norm_sealed_bounds = sealed.required_boundaries.clone();
-    norm_sealed_bounds.sort_unstable();
-    norm_sealed_bounds.dedup();
-    let mut norm_bundle_bounds = sealed.bundle.required_boundaries.clone();
-    norm_bundle_bounds.sort_unstable();
-    norm_bundle_bounds.dedup();
-    if norm_sealed_bounds != norm_bundle_bounds {
+    if !boundaries_equivalent(
+        &sealed.required_boundaries,
+        &sealed.bundle.required_boundaries,
+    ) {
         return Err(LoweringError::ExecutionIdMismatch {
             approved,
             candidate: sealed.bundle.compute_execution_id(),
@@ -308,6 +324,22 @@ pub fn verify_sealed_bundle_for_broadcast(
         });
     }
 
+    // Blocker #1 (FC-01): Authenticate REVM SimulationCertificate cryptographically against
+    // sealed ExecutionId, block_ref, mandate_hash, expiry, and non-zero outcome digest!
+    if !certificate.verify_against_metadata(
+        approved.0,
+        expected_cert_digest,
+        sealed.bundle.block_ref,
+        sealed.bundle.mandate_hash,
+        sealed.bundle.expires_at_unix_secs,
+    ) {
+        return Err(LoweringError::SimulationCertificateInvalid {
+            approved,
+            certificate_execution_id: certificate.execution_id,
+            detail: "REVM SimulationCertificate failed authenticated BLAKE3 binding against sealed ExecutionId, block_ref, mandate_hash, expiry, or simulation_outcome_digest".to_owned(),
+        });
+    }
+
     if now_secs > sealed.bundle.expires_at_unix_secs {
         return Err(LoweringError::ApprovalExpired {
             now_secs,
@@ -320,6 +352,21 @@ pub fn verify_sealed_bundle_for_broadcast(
         &sealed.required_boundaries,
         receipt_status,
     )
+}
+
+fn boundaries_equivalent(lhs: &[BoundaryId], rhs: &[BoundaryId]) -> bool {
+    let lhs_strict = lhs.windows(2).all(|p| matches!(p, [a, b] if a < b));
+    let rhs_strict = rhs.windows(2).all(|p| matches!(p, [a, b] if a < b));
+    if lhs_strict && rhs_strict {
+        return lhs == rhs;
+    }
+    let mut norm_lhs = lhs.to_vec();
+    norm_lhs.sort_unstable();
+    norm_lhs.dedup();
+    let mut norm_rhs = rhs.to_vec();
+    norm_rhs.sort_unstable();
+    norm_rhs.dedup();
+    norm_lhs == norm_rhs
 }
 
 fn verify_receipt_boundary_gate(

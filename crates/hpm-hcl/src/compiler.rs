@@ -5,7 +5,9 @@
 //! typed SSA lowering with canonical BLAKE3 `ProgramId` derivation.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use alloy_primitives::{Address, B256, U256};
 use hpm_domain::{
@@ -13,7 +15,7 @@ use hpm_domain::{
     BorrowAuthority, BoundaryId, Bps, CanonicalWriter, Chain, DependencyKind, DiagCode, Diagnostic,
     DiagnosticEnvelope, DiagnosticLabel, EffectSet, ExecutionTarget, HealthBand, MandateMode,
     MetamorphicPolicy, PositionId, ProgramId, ProtocolId, Quantity, RawCalldataPolicy,
-    ReceiptStandard, RiskMandate, SCHEMA_VERSION, SnapshotId, SourceFile, SourceSpan, Stage,
+    ReceiptStandard, RiskMandate, SCHEMA_VERSION, SnapshotId, SourceFile, SourceSpan, Stage, Sym,
 };
 use hpm_execution_ir::{
     AccessMode, ActionGraph, BackendCapFlags, CustodyDomain, DebtDirection, EntitlementEffect,
@@ -242,15 +244,14 @@ pub fn compile_source(
             && block.kind == BlockKind::Asset
             && (sb.arena_idx != 0 || sb.instance_prefix.is_some())
         {
-            let prev_bindings =
-                core::mem::replace(&mut state.env.bindings, sb.param_bindings.clone());
+            let prev_overlay = state.swap_overlay(sb.param_bindings.as_ref());
             state.compile_asset_block(
                 arena,
                 block,
                 sb.instance_prefix.as_deref(),
                 &mut diagnostics,
             );
-            state.env.bindings = prev_bindings;
+            state.env.active_overlay = prev_overlay;
         }
     }
 
@@ -319,14 +320,15 @@ struct CompilerState<'a> {
     contracts: BTreeMap<String, CompiledContract>,
     mandates: BTreeMap<String, RiskMandate>,
     mandate_spans: BTreeMap<String, SourceSpan>,
-    positions_by_name: BTreeMap<String, CompiledPosition>,
+    positions_by_name: BTreeMap<String, usize>,
     positions_ordered: Vec<CompiledPosition>,
     action_names_seen: BTreeMap<String, SourceSpan>,
     graph: ActionGraph,
     template_digests: BTreeMap<String, B256>,
-    batch_ids: BTreeMap<(Chain, String), BatchId>,
+    batch_ids: BTreeMap<Chain, BTreeMap<String, BatchId>>,
     next_batch_id: u32,
-    next_boundary_id: u32,
+    next_bridge_boundary_id: u32,
+    next_receipt_boundary_id: u32,
     node_batch_map: BTreeMap<NodeId, BatchId>,
     boundary_producer_batch: BTreeMap<BoundaryId, BatchId>,
     deferred_read_locals: Vec<DeferredLocal>,
@@ -334,11 +336,38 @@ struct CompilerState<'a> {
     borrow_cap_sym_totals: BTreeMap<(String, AssetId), ValueId>,
 }
 
+#[derive(Clone, Copy)]
+struct PositionView {
+    chain: Chain,
+    owner: Address,
+    protocol: Option<ProtocolId>,
+    base_currency: AssetId,
+    receipt_standard: ReceiptStandard,
+    receipt_asset: AssetId,
+    pool_address: Option<Address>,
+    custody_root: B256,
+}
+
+impl CompiledPosition {
+    const fn action_view(&self) -> PositionView {
+        PositionView {
+            chain: self.chain,
+            owner: self.owner,
+            protocol: self.protocol,
+            base_currency: self.base_currency,
+            receipt_standard: self.receipt_standard,
+            receipt_asset: self.receipt_asset,
+            pool_address: self.pool_address,
+            custody_root: self.custody_root,
+        }
+    }
+}
+
 struct DeferredLocal {
     name: String,
     arena_idx: usize,
     expr_id: ExprId,
-    param_bindings: BTreeMap<String, TypedValue>,
+    param_bindings: Option<Arc<BTreeMap<String, TypedValue>>>,
 }
 
 impl<'a> CompilerState<'a> {
@@ -358,7 +387,8 @@ impl<'a> CompilerState<'a> {
             template_digests: BTreeMap::new(),
             batch_ids: BTreeMap::new(),
             next_batch_id: 1,
-            next_boundary_id: 1,
+            next_bridge_boundary_id: 1,
+            next_receipt_boundary_id: 0x8000_0001,
             node_batch_map: BTreeMap::new(),
             boundary_producer_batch: BTreeMap::new(),
             deferred_read_locals: Vec::new(),
@@ -387,20 +417,43 @@ impl<'a> CompilerState<'a> {
         eval_expr_ssa(arena, expr_id, &self.env, &mut sink, diagnostics)
     }
 
+    fn swap_overlay(
+        &mut self,
+        next: Option<&Arc<BTreeMap<String, TypedValue>>>,
+    ) -> Option<Arc<BTreeMap<String, TypedValue>>> {
+        core::mem::replace(&mut self.env.active_overlay, next.map(Arc::clone))
+    }
+
     fn alloc_batch_id(&mut self, chain: Chain, batch_name: &str) -> BatchId {
-        let key = (chain, batch_name.to_owned());
-        if let Some(&id) = self.batch_ids.get(&key) {
+        if let Some(chain_batches) = self.batch_ids.get(&chain)
+            && let Some(&id) = chain_batches.get(batch_name)
+        {
             return id;
         }
         let id = BatchId(self.next_batch_id);
         self.next_batch_id = self.next_batch_id.saturating_add(1);
-        self.batch_ids.insert(key, id);
+        self.batch_ids
+            .entry(chain)
+            .or_default()
+            .insert(batch_name.to_owned(), id);
         id
     }
 
-    fn alloc_boundary_id(&mut self, producer_batch: BatchId) -> BoundaryId {
-        let id = BoundaryId(self.next_boundary_id);
-        self.next_boundary_id = self.next_boundary_id.saturating_add(1);
+    /// Allocates a canonical async bridge `BoundaryId` (`1, 2, ...`) strictly for real
+    /// cross-chain `IrOp::Bridge` nodes so compiler and Pass 5 share 1:1 producer/consumer IDs.
+    fn alloc_bridge_boundary_id(&mut self, producer_batch: BatchId) -> BoundaryId {
+        let id = BoundaryId(self.next_bridge_boundary_id);
+        self.next_bridge_boundary_id = self.next_bridge_boundary_id.saturating_add(1);
+        self.boundary_producer_batch.insert(id, producer_batch);
+        id
+    }
+
+    /// Allocates a non-bridge same-chain receipt-log barrier ID (disjoint namespace from bridge
+    /// `BoundaryId`s) for `AfterReceipt` event outputs so same-tx swaps/deposits never shift
+    /// bridge boundary numbering.
+    fn alloc_receipt_boundary_id(&mut self, producer_batch: BatchId) -> BoundaryId {
+        let id = BoundaryId(self.next_receipt_boundary_id);
+        self.next_receipt_boundary_id = self.next_receipt_boundary_id.saturating_add(1);
         self.boundary_producer_batch.insert(id, producer_batch);
         id
     }
@@ -771,7 +824,11 @@ impl<'a> CompilerState<'a> {
             return;
         }
 
-        if let Some(tpl_bound) = sb.param_bindings.get(raw_name) {
+        if let Some(tpl_bound) = sb
+            .param_bindings
+            .as_deref()
+            .and_then(|bindings| bindings.get(raw_name))
+        {
             if check_type_compat(
                 declared_ty,
                 tpl_bound.ty,
@@ -841,6 +898,7 @@ impl<'a> CompilerState<'a> {
             provenance: AvailabilityProvenance::const_empty(),
             execution_target: None,
             batch_id: None,
+            produced_boundary: None,
             effects: EffectSet::from_bits(EffectSet::PURE),
             custody: None,
             resources: SmallVec::new(),
@@ -860,6 +918,7 @@ impl<'a> CompilerState<'a> {
                         value_id: vid,
                     },
                     ty: declared_ty,
+                    abi_type: None,
                     stage: Stage::Const,
                     availability: Availability::Const,
                     provenance: AvailabilityProvenance::const_empty(),
@@ -877,34 +936,28 @@ impl<'a> CompilerState<'a> {
         diagnostics: &mut DiagnosticEnvelope,
     ) {
         let pending = collect_pending_locals(arenas, blocks, diagnostics);
-        let names: Vec<String> = pending.keys().cloned().collect();
-        let mut deps_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for name in &names {
-            if let Some(item) = pending.get(name)
-                && let Some(arena) = arenas.get(item.arena_idx)
-            {
-                let mut refs = Vec::new();
+        let mut deps_map: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (name, item) in &pending {
+            if let Some(arena) = arenas.get(item.arena_idx) {
+                let mut refs: Vec<&str> = Vec::new();
                 collect_local_refs(arena, item.expr_id, &mut refs);
-                refs.sort();
+                refs.sort_unstable();
                 refs.dedup();
-                deps_map.insert(name.clone(), refs);
+                deps_map.insert(name.as_str(), refs);
             }
         }
 
-        let mut visit: BTreeMap<String, LocalVisit> = BTreeMap::new();
-        let mut order: Vec<String> = Vec::new();
-        let mut stack: Vec<String> = Vec::new();
-        let span_map: BTreeMap<String, SourceSpan> = pending
-            .iter()
-            .map(|(k, v)| (k.clone(), v.key_span))
-            .collect();
+        let mut visit: BTreeMap<&str, LocalVisit> = BTreeMap::new();
+        let mut order: Vec<&str> = Vec::with_capacity(pending.len());
+        let mut stack: Vec<&str> = Vec::new();
 
-        for name in &names {
-            if !visit.contains_key(name) {
+        for name in pending.keys() {
+            let name_str = name.as_str();
+            if !visit.contains_key(name_str) {
                 dfs_locals(
-                    name,
+                    name_str,
                     &deps_map,
-                    &span_map,
+                    &pending,
                     &mut visit,
                     &mut stack,
                     &mut order,
@@ -914,33 +967,32 @@ impl<'a> CompilerState<'a> {
         }
 
         let default_chain = self.default_chain();
-        let mut deferred_names: BTreeSet<String> = BTreeSet::new();
+        let mut deferred_names: BTreeSet<&str> = BTreeSet::new();
         for name in order {
-            let Some(item) = pending.get(&name) else {
+            let Some(item) = pending.get(name) else {
                 continue;
             };
             let Some(arena) = arenas.get(item.arena_idx) else {
                 continue;
             };
             let depends_on_deferred = deps_map
-                .get(&name)
+                .get(name)
                 .is_some_and(|ds| ds.iter().any(|d| deferred_names.contains(d)));
             if expr_references_read(arena, item.expr_id) || depends_on_deferred {
-                deferred_names.insert(name.clone());
+                deferred_names.insert(name);
                 self.deferred_read_locals.push(DeferredLocal {
-                    name,
+                    name: name.to_owned(),
                     arena_idx: item.arena_idx,
                     expr_id: item.expr_id,
-                    param_bindings: item.param_bindings.clone(),
+                    param_bindings: item.param_bindings.as_ref().map(Arc::clone),
                 });
                 continue;
             }
-            let prev_bindings =
-                core::mem::replace(&mut self.env.bindings, item.param_bindings.clone());
+            let prev_overlay = self.swap_overlay(item.param_bindings.as_ref());
             if let Some(val) = self.eval_ssa(arena, item.expr_id, default_chain, diagnostics) {
-                self.env.locals.insert(name, val);
+                self.env.locals.insert(name.to_owned(), val);
             }
-            self.env.bindings = prev_bindings;
+            self.env.active_overlay = prev_overlay;
         }
     }
 
@@ -958,11 +1010,12 @@ impl<'a> CompilerState<'a> {
             let Some(arena) = arenas.get(item.arena_idx) else {
                 continue;
             };
-            let prev_bindings = core::mem::replace(&mut self.env.bindings, item.param_bindings);
+            let prev_overlay =
+                core::mem::replace(&mut self.env.active_overlay, item.param_bindings);
             if let Some(val) = self.eval_ssa(arena, item.expr_id, default_chain, diagnostics) {
                 self.env.locals.insert(item.name, val);
             }
-            self.env.bindings = prev_bindings;
+            self.env.active_overlay = prev_overlay;
         }
     }
 
@@ -988,10 +1041,9 @@ impl<'a> CompilerState<'a> {
             if block.kind != BlockKind::Contract {
                 continue;
             }
-            let prev_bindings =
-                core::mem::replace(&mut self.env.bindings, sb.param_bindings.clone());
+            let prev_overlay = self.swap_overlay(sb.param_bindings.as_ref());
             let compiled = compile_contract_block(arena, block, &self.env, &ctx, diagnostics);
-            self.env.bindings = prev_bindings;
+            self.env.active_overlay = prev_overlay;
 
             if let Some(mut c) = compiled {
                 c.alias = prefix_name(sb.instance_prefix.as_deref(), &c.alias);
@@ -1053,9 +1105,9 @@ impl<'a> CompilerState<'a> {
             return None;
         }
 
-        let prev_bindings = core::mem::replace(&mut self.env.bindings, sb.param_bindings.clone());
+        let prev_overlay = self.swap_overlay(sb.param_bindings.as_ref());
         let parsed = self.extract_position_fields(arena, block, &name, sb, diagnostics);
-        self.env.bindings = prev_bindings;
+        self.env.active_overlay = prev_overlay;
 
         let raw = parsed?;
         validate_position_chain_alignment(&raw, diagnostics);
@@ -1135,7 +1187,7 @@ impl<'a> CompilerState<'a> {
         let parent_name = arena
             .find_attr(block, "parent")
             .and_then(|a| extract_position_ref_name(arena, a.value, diagnostics))
-            .map(|(p, sp)| (prefix_name(sb.instance_prefix.as_deref(), &p), sp));
+            .map(|(p, sp)| (prefix_name(sb.instance_prefix.as_deref(), p), sp));
 
         let (Some(chain), Some(base_currency), Some((receipt_asset, _))) =
             (chain, base_currency, receipt_asset_res)
@@ -1164,17 +1216,17 @@ impl<'a> CompilerState<'a> {
         raw_positions: &[RawPosition],
         diagnostics: &mut DiagnosticEnvelope,
     ) {
-        let by_name: BTreeMap<String, usize> = raw_positions
+        let by_name: BTreeMap<&str, usize> = raw_positions
             .iter()
             .enumerate()
-            .map(|(i, p)| (p.name.clone(), i))
+            .map(|(i, p)| (p.name.as_str(), i))
             .collect();
 
         for pos in raw_positions {
             let depth = compute_position_depth(pos, raw_positions, &by_name, diagnostics);
 
             if let Some((ref parent_name, parent_ref_span)) = pos.parent_name
-                && let Some(&p_idx) = by_name.get(parent_name)
+                && let Some(&p_idx) = by_name.get(parent_name.as_str())
                 && let Some(parent_pos) = raw_positions.get(p_idx)
                 && let Some(child_proto) = pos.protocol
                 && protocol_requires_fungible_input(child_proto)
@@ -1216,8 +1268,8 @@ impl<'a> CompilerState<'a> {
                 custody_root,
                 span: pos.span,
             };
-            self.positions_by_name
-                .insert(pos.name.clone(), compiled.clone());
+            let pos_idx = self.positions_ordered.len();
+            self.positions_by_name.insert(pos.name.clone(), pos_idx);
             self.positions_ordered.push(compiled);
         }
     }
@@ -1238,8 +1290,7 @@ impl<'a> CompilerState<'a> {
             let Some(block) = arena.get_block(sb.block_id) else {
                 continue;
             };
-            let prev_bindings =
-                core::mem::replace(&mut self.env.bindings, sb.param_bindings.clone());
+            let prev_overlay = self.swap_overlay(sb.param_bindings.as_ref());
             match block.kind {
                 BlockKind::Read => {
                     self.compile_read_block(
@@ -1265,7 +1316,7 @@ impl<'a> CompilerState<'a> {
                 }
                 _ => {}
             }
-            self.env.bindings = prev_bindings;
+            self.env.active_overlay = prev_overlay;
         }
         self.flush_deferred_read_locals(arenas, diagnostics);
     }
@@ -1304,20 +1355,28 @@ impl<'a> CompilerState<'a> {
         let max_staleness = attr_u64(arena, block, "max_staleness_blocks", &self.env, diagnostics)
             .map_or(2, |(n, _)| n);
 
-        let Some((contract, method_name, name_span, args)) =
+        let Some((contract_sym, method_sym, name_span, args)) =
             self.parse_namespaced_call_attr(arena, block, "read", &name, diagnostics)
         else {
             return;
         };
+        let contract_alias = arena.resolve(contract_sym).unwrap_or("");
+        let method_name = arena.resolve(method_sym).unwrap_or("");
+        let Some((contract_chain, contract_address)) = self
+            .contracts
+            .get(contract_alias)
+            .map(|c| (c.chain, c.address))
+        else {
+            return;
+        };
 
-        let effective_chain = chain.unwrap_or(contract.chain);
-        if contract.chain != effective_chain {
+        let effective_chain = chain.unwrap_or(contract_chain);
+        if contract_chain != effective_chain {
             diagnostics.push(
                 Diagnostic::new(
                     DiagCode::E3020,
                     format!(
-                        "`read \"{name}\"` declares chain `{effective_chain}`, but contract `{}` lives on `{}`",
-                        contract.alias, contract.chain
+                        "`read \"{name}\"` declares chain `{effective_chain}`, but contract `{contract_alias}` lives on `{contract_chain}`"
                     ),
                 )
                 .with_span(block.span),
@@ -1330,9 +1389,12 @@ impl<'a> CompilerState<'a> {
             return;
         };
 
+        let Some(contract) = self.contracts.get(contract_alias) else {
+            return;
+        };
         let Some(resolved) = resolve_abi_call(
-            &contract,
-            &method_name,
+            contract,
+            method_name,
             &arg_vals,
             CallContext::ReadOnly,
             name_span,
@@ -1349,13 +1411,18 @@ impl<'a> CompilerState<'a> {
         }
 
         let out_ty = resolved.outputs.first().copied().unwrap_or(IrType::Uint256);
+        let out_abi_type = resolved
+            .output_sol_types
+            .first()
+            .map(|t| t.sol_type_name().into_owned());
         self.emit_read_node(EmitReadNodeArgs {
             name,
             chain: effective_chain,
-            target: contract.address,
+            target: contract_address,
             selector: resolved.selector,
             max_staleness,
             out_ty,
+            out_abi_type,
             input_vids,
             span: block.span,
         });
@@ -1385,9 +1452,11 @@ impl<'a> CompilerState<'a> {
     fn emit_read_node(&mut self, args: EmitReadNodeArgs) {
         let snapshot_id = compute_snapshot_id(&args.name, args.chain, args.target, args.selector);
         let mut prov = AvailabilityProvenance::snapshot(snapshot_id);
+        let mut edge_producers: SmallVec<[NodeId; 4]> = SmallVec::new();
         for &vid in &args.input_vids {
             if let Some(v) = self.graph.get_value(vid) {
                 let _ = prov.merge_from(&v.provenance);
+                edge_producers.push(v.producer);
             }
         }
         let avail = prov.primary_availability();
@@ -1400,13 +1469,14 @@ impl<'a> CompilerState<'a> {
                 selector: args.selector,
                 max_staleness_blocks: args.max_staleness,
             },
-            inputs: args.input_vids.clone(),
+            inputs: args.input_vids,
             outputs: SmallVec::new(),
             stage: Stage::Snapshot,
             availability: avail,
             provenance: prov.clone(),
             execution_target: None,
             batch_id: None,
+            produced_boundary: None,
             effects: EffectSet::from_bits(EffectSet::CHAIN_READ),
             custody: None,
             resources: SmallVec::new(),
@@ -1416,23 +1486,25 @@ impl<'a> CompilerState<'a> {
             return;
         };
 
-        for vid in args.input_vids {
-            if let Some(v) = self.graph.get_value(vid) {
-                let _ = self
-                    .graph
-                    .push_edge(v.producer, nid, DependencyKind::SnapshotGuard);
-            }
+        for producer in edge_producers {
+            let _ = self
+                .graph
+                .push_edge(producer, nid, DependencyKind::SnapshotGuard);
         }
 
         if let Ok(vid) =
             self.graph
                 .push_value_with_provenance(nid, args.out_ty, Stage::Snapshot, prov.clone())
         {
+            if let Some(ref abi_sig) = args.out_abi_type {
+                let _ = self.graph.set_value_abi_type(vid, abi_sig.as_str());
+            }
             self.env.reads.insert(
                 args.name,
                 ActionOutputSlot {
                     value_id: vid,
                     ty: args.out_ty,
+                    abi_type: args.out_abi_type,
                     stage: Stage::Snapshot,
                     availability: avail,
                     provenance: prov,
@@ -1450,7 +1522,7 @@ impl<'a> CompilerState<'a> {
         block_verb: &str,
         block_name: &str,
         diagnostics: &mut DiagnosticEnvelope,
-    ) -> Option<(CompiledContract, String, SourceSpan, crate::ast::RangeSlice)> {
+    ) -> Option<(Sym, Sym, SourceSpan, crate::ast::RangeSlice)> {
         let Some(call_attr) = arena.find_attr(block, "call") else {
             diagnostics.push(missing_attr_diag(
                 "call",
@@ -1483,8 +1555,7 @@ impl<'a> CompilerState<'a> {
         };
 
         let contract_alias = arena.resolve(ns_sym).unwrap_or("");
-        let method_name = arena.resolve(method_sym).unwrap_or("").to_owned();
-        let Some(contract) = self.contracts.get(contract_alias).cloned() else {
+        if !self.contracts.contains_key(contract_alias) {
             diagnostics.push(
                 Diagnostic::new(
                     DiagCode::E2002,
@@ -1495,8 +1566,8 @@ impl<'a> CompilerState<'a> {
                 .with_span(call_expr.span),
             );
             return None;
-        };
-        Some((contract, method_name, name_span, args))
+        }
+        Some((ns_sym, method_sym, name_span, args))
     }
 
     fn compile_action_block(
@@ -1641,6 +1712,7 @@ impl<'a> CompilerState<'a> {
                 chain,
                 backend: ctx.backend,
                 batch_id,
+                produced_boundary: None,
                 op: IrOp::Swap {
                     asset_in,
                     asset_out,
@@ -1729,7 +1801,7 @@ impl<'a> CompilerState<'a> {
             receipt_standard: None,
             producer_span: span,
         });
-        let boundary = self.alloc_boundary_id(batch_id);
+        let boundary = self.alloc_receipt_boundary_id(batch_id);
         let after_receipt = Availability::AfterReceipt(boundary);
         self.register_action_output(ActionOutputSpec {
             verb: "swap",
@@ -1825,12 +1897,14 @@ impl<'a> CompilerState<'a> {
             mode: AccessMode::Write,
         });
 
+        let bridge_boundary = self.alloc_bridge_boundary_id(batch_id);
         let Some(nid) = self.emit_action_node(
             EmitActionNodeArgs {
                 label: format!("bridge.{}", ctx.name),
                 chain: ep.src_chain,
                 backend: ctx.backend,
                 batch_id,
+                produced_boundary: Some(bridge_boundary),
                 op: IrOp::Bridge {
                     protocol,
                     dest_chain: ep.dst_chain,
@@ -1853,7 +1927,14 @@ impl<'a> CompilerState<'a> {
             return;
         };
 
-        self.register_bridge_outputs(ctx.name, nid, batch_id, ep.asset_out, block.span);
+        self.register_bridge_outputs(
+            ctx.name,
+            nid,
+            batch_id,
+            bridge_boundary,
+            ep.asset_out,
+            block.span,
+        );
     }
 
     fn register_bridge_outputs(
@@ -1861,10 +1942,10 @@ impl<'a> CompilerState<'a> {
         name: &str,
         nid: NodeId,
         batch_id: BatchId,
+        boundary: BoundaryId,
         asset_out: AssetId,
         span: SourceSpan,
     ) {
-        let boundary = self.alloc_boundary_id(batch_id);
         let after_receipt = Availability::AfterReceipt(boundary);
         let out_ty = IrType::Quantity { asset: asset_out };
         self.register_action_output(ActionOutputSpec {
@@ -1907,13 +1988,11 @@ impl<'a> CompilerState<'a> {
         diagnostics: &mut DiagnosticEnvelope,
     ) {
         let pos_opt = self.lookup_optional_position(arena, block, ctx, diagnostics);
-        let Some(chain) =
-            self.resolve_deposit_chain(arena, block, pos_opt.as_ref(), ctx, diagnostics)
+        let Some(chain) = self.resolve_deposit_chain(arena, block, pos_opt, ctx, diagnostics)
         else {
             return;
         };
         let protocol = pos_opt
-            .as_ref()
             .and_then(|p| p.protocol)
             .or_else(|| {
                 attr_string(arena, block, "protocol", &self.env, diagnostics)
@@ -1934,10 +2013,9 @@ impl<'a> CompilerState<'a> {
         ) {
             return;
         }
-        let target_addr = position_target_address(pos_opt.as_ref());
+        let target_addr = position_target_address(pos_opt);
         let batch_id = self.alloc_batch_id(chain, ctx.explicit_batch.unwrap_or("default"));
         let owner = pos_opt
-            .as_ref()
             .map(|p| p.owner)
             .or(self.workspace.default_owner)
             .unwrap_or(Address::ZERO);
@@ -1965,7 +2043,7 @@ impl<'a> CompilerState<'a> {
         }
 
         let (receipt_asset, receipt_std, entitlements) =
-            deposit_receipt_and_entitlements(pos_opt.as_ref(), ctx.name, chain, owner, protocol);
+            deposit_receipt_and_entitlements(pos_opt, ctx.name, chain, owner, protocol);
 
         let Some(nid) = self.emit_action_node(
             EmitActionNodeArgs {
@@ -1973,6 +2051,7 @@ impl<'a> CompilerState<'a> {
                 chain,
                 backend: ctx.backend,
                 batch_id,
+                produced_boundary: None,
                 op: IrOp::Deposit {
                     protocol,
                     target: target_addr,
@@ -2010,11 +2089,15 @@ impl<'a> CompilerState<'a> {
         block: &BlockNode,
         ctx: &ActionBuildCtx<'_>,
         diagnostics: &mut DiagnosticEnvelope,
-    ) -> Option<CompiledPosition> {
+    ) -> Option<PositionView> {
         let (p_name, sp) = arena
             .find_attr(block, "position")
             .and_then(|a| extract_position_ref_name(arena, a.value, diagnostics))?;
-        let Some(p) = self.positions_by_name.get(&p_name) else {
+        let Some(p) = self
+            .positions_by_name
+            .get(p_name)
+            .and_then(|&idx| self.positions_ordered.get(idx))
+        else {
             diagnostics.push(
                 Diagnostic::new(
                     DiagCode::E2002,
@@ -2027,14 +2110,14 @@ impl<'a> CompilerState<'a> {
             );
             return None;
         };
-        Some(p.clone())
+        Some(p.action_view())
     }
 
     fn resolve_deposit_chain(
         &self,
         arena: &AstArena,
         block: &BlockNode,
-        pos_opt: Option<&CompiledPosition>,
+        pos_opt: Option<PositionView>,
         ctx: &ActionBuildCtx<'_>,
         diagnostics: &mut DiagnosticEnvelope,
     ) -> Option<Chain> {
@@ -2238,7 +2321,7 @@ impl<'a> CompilerState<'a> {
             receipt_standard: Some(spec.receipt_std),
             producer_span: spec.span,
         });
-        let boundary = self.alloc_boundary_id(spec.batch_id);
+        let boundary = self.alloc_receipt_boundary_id(spec.batch_id);
         self.register_action_output(ActionOutputSpec {
             verb: "deposit",
             action_name: spec.name,
@@ -2294,6 +2377,7 @@ impl<'a> CompilerState<'a> {
                 chain: pos.chain,
                 backend: ctx.backend,
                 batch_id,
+                produced_boundary: None,
                 op: IrOp::Update { protocol, target },
                 inputs: SmallVec::new(),
                 effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
@@ -2387,6 +2471,7 @@ impl<'a> CompilerState<'a> {
                 chain: pos.chain,
                 backend: ctx.backend,
                 batch_id,
+                produced_boundary: None,
                 op: IrOp::Withdraw { protocol, target },
                 inputs,
                 effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
@@ -2440,10 +2525,14 @@ impl<'a> CompilerState<'a> {
         let pos_opt = arena
             .find_attr(block, "position")
             .and_then(|a| extract_position_ref_name(arena, a.value, diagnostics))
-            .and_then(|(p, _)| self.positions_by_name.get(&p).cloned());
+            .and_then(|(p, _)| {
+                self.positions_by_name
+                    .get(p)
+                    .and_then(|&idx| self.positions_ordered.get(idx))
+                    .map(CompiledPosition::action_view)
+            });
 
         let chain = pos_opt
-            .as_ref()
             .map(|p| p.chain)
             .or_else(|| {
                 attr_string(arena, block, "chain", &self.env, diagnostics)
@@ -2451,7 +2540,6 @@ impl<'a> CompilerState<'a> {
             })
             .unwrap_or(Chain::EthereumMainnet);
         let protocol = pos_opt
-            .as_ref()
             .and_then(|p| p.protocol)
             .or_else(|| {
                 attr_string(arena, block, "protocol", &self.env, diagnostics)
@@ -2480,7 +2568,6 @@ impl<'a> CompilerState<'a> {
 
         let batch_id = self.alloc_batch_id(chain, ctx.explicit_batch.unwrap_or("default"));
         let owner = pos_opt
-            .as_ref()
             .map(|p| p.owner)
             .or(self.workspace.default_owner)
             .unwrap_or(Address::ZERO);
@@ -2491,6 +2578,7 @@ impl<'a> CompilerState<'a> {
                 chain,
                 backend: ctx.backend,
                 batch_id,
+                produced_boundary: None,
                 op: IrOp::Claim { protocol, gauge },
                 inputs: SmallVec::new(),
                 effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
@@ -2872,15 +2960,26 @@ impl<'a> CompilerState<'a> {
         args: EmitCheckedMathBinaryArgs<'_>,
         diagnostics: &mut DiagnosticEnvelope,
     ) -> Option<ValueId> {
-        let lhs_val = self.graph.get_value(args.lhs)?.clone();
-        let rhs_val = self.graph.get_value(args.rhs)?.clone();
-        let stage = lhs_val.stage.join(rhs_val.stage);
-        let provenance = join_provenance(
-            &lhs_val.provenance,
-            &rhs_val.provenance,
-            args.span,
-            diagnostics,
-        )?;
+        let (stage, provenance, lhs_dep, rhs_dep) = {
+            let lhs_val = self.graph.get_value(args.lhs)?;
+            let rhs_val = self.graph.get_value(args.rhs)?;
+            let stage = lhs_val.stage.join(rhs_val.stage);
+            let provenance = join_provenance(
+                &lhs_val.provenance,
+                &rhs_val.provenance,
+                args.span,
+                diagnostics,
+            )?;
+            let lhs_dep = (
+                lhs_val.producer,
+                dep_kind_for_provenance(&lhs_val.provenance),
+            );
+            let rhs_dep = (
+                rhs_val.producer,
+                dep_kind_for_provenance(&rhs_val.provenance),
+            );
+            (stage, provenance, lhs_dep, rhs_dep)
+        };
         let availability = provenance.primary_availability();
         let mut inputs = SmallVec::new();
         inputs.push(args.lhs);
@@ -2899,6 +2998,7 @@ impl<'a> CompilerState<'a> {
             provenance: provenance.clone(),
             execution_target: None,
             batch_id: provenance.in_tx_batch,
+            produced_boundary: None,
             effects: EffectSet::from_bits(EffectSet::PURE),
             custody: None,
             resources: SmallVec::new(),
@@ -2911,9 +3011,8 @@ impl<'a> CompilerState<'a> {
             ));
             return None;
         };
-        for dep_val in [&lhs_val, &rhs_val] {
-            let dep_kind = dep_kind_for_provenance(&dep_val.provenance);
-            let _ = self.graph.push_edge(dep_val.producer, nid, dep_kind);
+        for (producer, dep_kind) in [lhs_dep, rhs_dep] {
+            let _ = self.graph.push_edge(producer, nid, dep_kind);
         }
         let Ok(out_vid) =
             self.graph
@@ -3049,6 +3148,7 @@ impl<'a> CompilerState<'a> {
                 chain: args.chain,
                 backend: args.backend,
                 batch_id: args.batch_id,
+                produced_boundary: None,
                 op,
                 inputs: args.inputs,
                 effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
@@ -3111,8 +3211,17 @@ impl<'a> CompilerState<'a> {
         ctx: &ActionBuildCtx<'_>,
         diagnostics: &mut DiagnosticEnvelope,
     ) {
-        let Some((contract, method_name, name_span, args)) =
+        let Some((contract_sym, method_sym, name_span, args)) =
             self.parse_namespaced_call_attr(arena, block, "call", ctx.name, diagnostics)
+        else {
+            return;
+        };
+        let contract_alias = arena.resolve(contract_sym).unwrap_or("");
+        let method_name = arena.resolve(method_sym).unwrap_or("");
+        let Some((contract_chain, contract_address)) = self
+            .contracts
+            .get(contract_alias)
+            .map(|c| (c.chain, c.address))
         else {
             return;
         };
@@ -3120,7 +3229,7 @@ impl<'a> CompilerState<'a> {
             self.enforce_action_mandate(
                 arena,
                 block,
-                ActionMandateCheck::new(ctx.verb, ctx.name, contract.chain),
+                ActionMandateCheck::new(ctx.verb, ctx.name, contract_chain),
                 diagnostics,
             ),
             MandateCheckOutcome::Denied
@@ -3128,11 +3237,11 @@ impl<'a> CompilerState<'a> {
             return;
         }
 
-        let batch_id = self.alloc_batch_id(contract.chain, ctx.explicit_batch.unwrap_or("default"));
+        let batch_id = self.alloc_batch_id(contract_chain, ctx.explicit_batch.unwrap_or("default"));
         let mut arg_vals: SmallVec<[TypedValue; 4]> = SmallVec::new();
 
         for &arg_id in arena.expr_list(args) {
-            let Some(val) = self.eval_ssa(arena, arg_id, contract.chain, diagnostics) else {
+            let Some(val) = self.eval_ssa(arena, arg_id, contract_chain, diagnostics) else {
                 return;
             };
             if !self.check_input_availability(&val, batch_id, ctx, diagnostics) {
@@ -3141,9 +3250,12 @@ impl<'a> CompilerState<'a> {
             arg_vals.push(val);
         }
 
+        let Some(contract) = self.contracts.get(contract_alias) else {
+            return;
+        };
         let Some(resolved) = resolve_abi_call(
-            &contract,
-            &method_name,
+            contract,
+            method_name,
             &arg_vals,
             CallContext::OnchainCall,
             name_span,
@@ -3154,7 +3266,7 @@ impl<'a> CompilerState<'a> {
 
         let mut inputs: SmallVec<[ValueId; 4]> = SmallVec::new();
         for val in &arg_vals {
-            if let Some(vid) = self.materialize_input_value(val, contract.chain, diagnostics) {
+            if let Some(vid) = self.materialize_input_value(val, contract_chain, diagnostics) {
                 inputs.push(vid);
             }
         }
@@ -3163,17 +3275,18 @@ impl<'a> CompilerState<'a> {
         let Some(nid) = self.emit_action_node(
             EmitActionNodeArgs {
                 label: format!("call.{}", ctx.name),
-                chain: contract.chain,
+                chain: contract_chain,
                 backend: ctx.backend,
                 batch_id,
+                produced_boundary: None,
                 op: IrOp::ContractCall {
-                    target: contract.address,
+                    target: contract_address,
                     selector: Some(resolved.selector),
                 },
                 inputs,
                 effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
                 custody: Some(CustodyDomain {
-                    chain: contract.chain,
+                    chain: contract_chain,
                     owner,
                     scope_tag: "eoa".to_owned(),
                 }),
@@ -3205,10 +3318,11 @@ impl<'a> CompilerState<'a> {
         span: SourceSpan,
         diagnostics: &mut DiagnosticEnvelope,
     ) {
-        for (idx, (&out_ty, out_name)) in resolved
+        for (idx, ((&out_ty, out_name), out_sol_ty)) in resolved
             .outputs
             .iter()
             .zip(resolved.output_names.iter())
+            .zip(resolved.output_sol_types.iter())
             .enumerate()
         {
             let Ok(slot_idx) = u16::try_from(idx) else {
@@ -3219,12 +3333,14 @@ impl<'a> CompilerState<'a> {
                 return;
             };
             let alias_opt = (!out_name.is_empty()).then_some(out_name.as_str());
+            let sol_sig = out_sol_ty.sol_type_name().into_owned();
             let prov = AvailabilityProvenance::in_tx(batch_id);
-            let Ok(vid) = self.graph.push_abi_output(
+            let Ok(vid) = self.graph.push_abi_output_typed(
                 nid,
                 slot_idx,
                 alias_opt,
                 out_ty,
+                Some(sol_sig.as_str()),
                 Stage::Transaction,
                 prov.clone(),
             ) else {
@@ -3237,6 +3353,7 @@ impl<'a> CompilerState<'a> {
             let slot = ActionOutputSlot {
                 value_id: vid,
                 ty: out_ty,
+                abi_type: Some(sol_sig),
                 stage: Stage::Transaction,
                 availability: Availability::InTx(batch_id),
                 provenance: prov,
@@ -3244,12 +3361,12 @@ impl<'a> CompilerState<'a> {
                 producer_span: span,
             };
             let idx_key = idx.to_string();
-            self.insert_action_output_slot("call", action_name, &idx_key, &slot);
             if let Some(name) = alias_opt
                 && name != idx_key
             {
-                self.insert_action_output_slot("call", action_name, name, &slot);
+                self.insert_action_output_slot("call", action_name, name, slot.clone());
             }
+            self.insert_action_output_slot("call", action_name, &idx_key, slot);
         }
     }
 
@@ -3279,7 +3396,7 @@ impl<'a> CompilerState<'a> {
             );
             return;
         }
-        let Some(contract) =
+        let Some((contract_chain, contract_address)) =
             self.resolve_raw_call_contract(arena, block, raw_attr.span, ctx.name, diagnostics)
         else {
             return;
@@ -3288,14 +3405,14 @@ impl<'a> CompilerState<'a> {
             self.enforce_action_mandate(
                 arena,
                 block,
-                ActionMandateCheck::new(ctx.verb, ctx.name, contract.chain),
+                ActionMandateCheck::new(ctx.verb, ctx.name, contract_chain),
                 diagnostics,
             ),
             MandateCheckOutcome::Denied
         ) {
             return;
         }
-        let Some(data_val) = self.eval_ssa(arena, raw_attr.value, contract.chain, diagnostics)
+        let Some(data_val) = self.eval_ssa(arena, raw_attr.value, contract_chain, diagnostics)
         else {
             return;
         };
@@ -3312,29 +3429,30 @@ impl<'a> CompilerState<'a> {
             );
             return;
         }
-        let batch_id = self.alloc_batch_id(contract.chain, ctx.explicit_batch.unwrap_or("default"));
+        let batch_id = self.alloc_batch_id(contract_chain, ctx.explicit_batch.unwrap_or("default"));
         if !self.check_input_availability(&data_val, batch_id, ctx, diagnostics) {
             return;
         }
         let mut inputs = SmallVec::new();
-        if let Some(vid) = self.materialize_input_value(&data_val, contract.chain, diagnostics) {
+        if let Some(vid) = self.materialize_input_value(&data_val, contract_chain, diagnostics) {
             inputs.push(vid);
         }
         let owner = self.workspace.default_owner.unwrap_or(Address::ZERO);
         let _ = self.emit_action_node(
             EmitActionNodeArgs {
                 label: format!("call.{}", ctx.name),
-                chain: contract.chain,
+                chain: contract_chain,
                 backend: ctx.backend,
                 batch_id,
+                produced_boundary: None,
                 op: IrOp::ContractCall {
-                    target: contract.address,
+                    target: contract_address,
                     selector: None,
                 },
                 inputs,
                 effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
                 custody: Some(CustodyDomain {
-                    chain: contract.chain,
+                    chain: contract_chain,
                     owner,
                     scope_tag: "eoa".to_owned(),
                 }),
@@ -3353,7 +3471,7 @@ impl<'a> CompilerState<'a> {
         raw_span: SourceSpan,
         action_name: &str,
         diagnostics: &mut DiagnosticEnvelope,
-    ) -> Option<CompiledContract> {
+    ) -> Option<(Chain, Address)> {
         let Some((c_alias, c_sp)) = attr_string(arena, block, "contract", &self.env, diagnostics)
         else {
             diagnostics.push(missing_attr_diag(
@@ -3363,7 +3481,7 @@ impl<'a> CompilerState<'a> {
             ));
             return None;
         };
-        let Some(contract) = self.contracts.get(&c_alias).cloned() else {
+        let Some(contract) = self.contracts.get(&c_alias) else {
             diagnostics.push(
                 Diagnostic::new(DiagCode::E2002, format!("unknown contract `{c_alias}`"))
                     .with_span(c_sp),
@@ -3387,7 +3505,7 @@ impl<'a> CompilerState<'a> {
             );
             return None;
         }
-        Some(contract)
+        Some((contract.chain, contract.address))
     }
 
     fn compile_output_block(
@@ -3526,15 +3644,17 @@ impl<'a> CompilerState<'a> {
         args: EmitActionNodeArgs,
         diagnostics: &mut DiagnosticEnvelope,
     ) -> Option<NodeId> {
-        let input_vids = args.inputs.clone();
         let mut node_prov = AvailabilityProvenance::in_tx(args.batch_id);
-        for &vid in &input_vids {
-            if let Some(v) = self.graph.get_value(vid)
-                && let Err(err) = node_prov.merge_from(&v.provenance)
-            {
-                diagnostics
-                    .push(Diagnostic::new(DiagCode::E4007, err.to_string()).with_span(args.span));
-                return None;
+        let mut edge_deps: SmallVec<[(NodeId, DependencyKind); 4]> = SmallVec::new();
+        for &vid in &args.inputs {
+            if let Some(v) = self.graph.get_value(vid) {
+                if let Err(err) = node_prov.merge_from(&v.provenance) {
+                    diagnostics.push(
+                        Diagnostic::new(DiagCode::E4007, err.to_string()).with_span(args.span),
+                    );
+                    return None;
+                }
+                edge_deps.push((v.producer, dep_kind_for_provenance(&v.provenance)));
             }
         }
 
@@ -3550,6 +3670,7 @@ impl<'a> CompilerState<'a> {
             provenance: node_prov,
             execution_target: Some(args.backend),
             batch_id: Some(args.batch_id),
+            produced_boundary: args.produced_boundary,
             effects: args.effects,
             custody: args.custody,
             resources: args.resources,
@@ -3565,11 +3686,8 @@ impl<'a> CompilerState<'a> {
 
         self.node_batch_map.insert(nid, args.batch_id);
 
-        for vid in input_vids {
-            if let Some(v) = self.graph.get_value(vid) {
-                let dep_kind = dep_kind_for_provenance(&v.provenance);
-                let _ = self.graph.push_edge(v.producer, nid, dep_kind);
-            }
+        for (producer, dep_kind) in edge_deps {
+            let _ = self.graph.push_edge(producer, nid, dep_kind);
         }
         Some(nid)
     }
@@ -3593,44 +3711,43 @@ impl<'a> CompilerState<'a> {
             let slot = ActionOutputSlot {
                 value_id: vid,
                 ty: spec.ty,
+                abi_type: None,
                 stage: spec.availability.stage(),
                 availability: spec.availability,
                 provenance: prov,
                 receipt_standard: spec.receipt_standard,
                 producer_span: spec.producer_span,
             };
-            self.insert_action_output_slot(spec.verb, spec.action_name, spec.output_name, &slot);
             for &alias in extra_aliases {
                 if !alias.is_empty() && alias != spec.output_name {
-                    self.insert_action_output_slot(spec.verb, spec.action_name, alias, &slot);
+                    self.insert_action_output_slot(
+                        spec.verb,
+                        spec.action_name,
+                        alias,
+                        slot.clone(),
+                    );
                 }
             }
+            self.insert_action_output_slot(spec.verb, spec.action_name, spec.output_name, slot);
         }
     }
 
     fn insert_action_output_slot(
         &mut self,
-        verb: &str,
+        verb: &'static str,
         action_name: &str,
         output_name: &str,
-        slot: &ActionOutputSlot,
+        slot: ActionOutputSlot,
     ) {
-        self.env.action_outputs.insert(
-            (
-                verb.to_owned(),
-                action_name.to_owned(),
-                output_name.to_owned(),
-            ),
-            slot.clone(),
-        );
-        self.env.action_outputs.insert(
-            (
-                "action".to_owned(),
-                action_name.to_owned(),
-                output_name.to_owned(),
-            ),
-            slot.clone(),
-        );
+        if let Some((_, outputs)) = self.env.action_output_index.get_mut(action_name) {
+            outputs.insert(output_name.to_owned(), slot);
+        } else {
+            let mut outputs = BTreeMap::new();
+            outputs.insert(output_name.to_owned(), slot);
+            self.env
+                .action_output_index
+                .insert(action_name.to_owned(), (verb, outputs));
+        }
     }
 
     fn resolve_required_position(
@@ -3639,7 +3756,7 @@ impl<'a> CompilerState<'a> {
         block: &BlockNode,
         ctx: &ActionBuildCtx<'_>,
         diagnostics: &mut DiagnosticEnvelope,
-    ) -> Option<CompiledPosition> {
+    ) -> Option<PositionView> {
         let Some(pos_attr) = arena.find_attr(block, "position") else {
             diagnostics.push(missing_attr_diag(
                 "position",
@@ -3649,7 +3766,11 @@ impl<'a> CompilerState<'a> {
             return None;
         };
         let (p_name, sp) = extract_position_ref_name(arena, pos_attr.value, diagnostics)?;
-        let Some(pos) = self.positions_by_name.get(&p_name) else {
+        let Some(pos) = self
+            .positions_by_name
+            .get(p_name)
+            .and_then(|&idx| self.positions_ordered.get(idx))
+        else {
             diagnostics.push(
                 Diagnostic::new(
                     DiagCode::E2002,
@@ -3662,7 +3783,7 @@ impl<'a> CompilerState<'a> {
             );
             return None;
         };
-        Some(pos.clone())
+        Some(pos.action_view())
     }
 
     fn resolve_governing_mandate(
@@ -3849,7 +3970,7 @@ struct PendingLocal {
     arena_idx: usize,
     expr_id: ExprId,
     key_span: SourceSpan,
-    param_bindings: BTreeMap<String, TypedValue>,
+    param_bindings: Option<Arc<BTreeMap<String, TypedValue>>>,
 }
 
 fn collect_pending_locals(
@@ -3889,7 +4010,7 @@ fn collect_pending_locals(
                     arena_idx: sb.arena_idx,
                     expr_id: attr.value,
                     key_span: attr.key_span,
-                    param_bindings: sb.param_bindings.clone(),
+                    param_bindings: sb.param_bindings.as_ref().map(Arc::clone),
                 },
             );
         }
@@ -3898,7 +4019,7 @@ fn collect_pending_locals(
 }
 
 fn deposit_receipt_and_entitlements(
-    pos_opt: Option<&CompiledPosition>,
+    pos_opt: Option<PositionView>,
     action_name: &str,
     chain: Chain,
     owner: Address,
@@ -4172,6 +4293,7 @@ struct EmitReadNodeArgs {
     selector: [u8; 4],
     max_staleness: u64,
     out_ty: IrType,
+    out_abi_type: Option<String>,
     input_vids: SmallVec<[ValueId; 4]>,
     span: SourceSpan,
 }
@@ -4213,6 +4335,7 @@ struct EmitActionNodeArgs {
     chain: Chain,
     backend: ExecutionTarget,
     batch_id: BatchId,
+    produced_boundary: Option<BoundaryId>,
     op: IrOp,
     inputs: SmallVec<[ValueId; 4]>,
     effects: EffectSet,
@@ -4222,7 +4345,7 @@ struct EmitActionNodeArgs {
     span: SourceSpan,
 }
 
-fn position_target_address(pos_opt: Option<&CompiledPosition>) -> Address {
+fn position_target_address(pos_opt: Option<PositionView>) -> Address {
     pos_opt
         .and_then(|p| {
             p.pool_address.or(match p.receipt_asset.kind {
@@ -4614,7 +4737,7 @@ fn validate_position_chain_alignment(pos: &RawPosition, diagnostics: &mut Diagno
 fn compute_position_depth(
     pos: &RawPosition,
     raw_positions: &[RawPosition],
-    by_name: &BTreeMap<String, usize>,
+    by_name: &BTreeMap<&str, usize>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> u8 {
     let mut depth = 0u8;
@@ -5026,17 +5149,18 @@ fn attr_string(
 ) -> Option<(String, SourceSpan)> {
     let attr = arena.find_attr(block, key)?;
     let val = eval_expr(arena, attr.value, env, diagnostics)?;
-    let Some(ConstValue::String(s)) = val.as_const() else {
+    let val_span = val.span;
+    let EvalPayload::Const(ConstValue::String(s)) = val.payload else {
         diagnostics.push(
             Diagnostic::new(
                 DiagCode::E3004,
                 format!("attribute `{key}` must evaluate to a string"),
             )
-            .with_span(val.span),
+            .with_span(val_span),
         );
         return None;
     };
-    Some((s.clone(), val.span))
+    Some((s, val_span))
 }
 
 fn attr_u64(
@@ -5191,15 +5315,15 @@ fn resolve_asset_map_key(
     match key {
         ObjectKeyKind::Expr(ke) => {
             let v = eval_expr(arena, ke, env, diagnostics)?;
-            match v.as_const() {
-                Some(ConstValue::AssetRef {
+            match v.payload {
+                EvalPayload::Const(ConstValue::AssetRef {
                     asset_id, standard, ..
-                }) => Some((*asset_id, *standard, None)),
-                Some(ConstValue::PositionRef {
+                }) => Some((asset_id, standard, None)),
+                EvalPayload::Const(ConstValue::PositionRef {
                     name,
                     receipt_asset,
                     receipt_standard,
-                }) => Some((*receipt_asset, *receipt_standard, Some(name.clone()))),
+                }) => Some((receipt_asset, receipt_standard, Some(name))),
                 _ => {
                     diagnostics.push(
                         Diagnostic::new(
@@ -5226,11 +5350,11 @@ fn resolve_asset_map_key(
     }
 }
 
-fn extract_position_ref_name(
-    arena: &AstArena,
+fn extract_position_ref_name<'a>(
+    arena: &'a AstArena,
     expr_id: ExprId,
     diagnostics: &mut DiagnosticEnvelope,
-) -> Option<(String, SourceSpan)> {
+) -> Option<(&'a str, SourceSpan)> {
     let expr = arena.get_expr(expr_id)?;
     if let ExprKind::Traversal { root, ops } = expr.kind
         && let Some(root_node) = arena.get_expr(root)
@@ -5240,12 +5364,12 @@ fn extract_position_ref_name(
         && let crate::ast::TraversalOpKind::GetAttr(p_sym) = first_op.kind
         && let Some(p_name) = arena.resolve(p_sym)
     {
-        return Some((p_name.to_owned(), expr.span));
+        return Some((p_name, expr.span));
     }
     if let ExprKind::String(s_sym) = expr.kind
         && let Some(s) = arena.resolve(s_sym)
     {
-        return Some((s.to_owned(), expr.span));
+        return Some((s, expr.span));
     }
     diagnostics.push(
         Diagnostic::new(
@@ -5579,7 +5703,7 @@ fn expr_references_read(arena: &AstArena, expr_id: ExprId) -> bool {
     }
 }
 
-fn collect_local_refs(arena: &AstArena, expr_id: ExprId, out: &mut Vec<String>) {
+fn collect_local_refs<'a>(arena: &'a AstArena, expr_id: ExprId, out: &mut Vec<&'a str>) {
     let Some(node) = arena.get_expr(expr_id) else {
         return;
     };
@@ -5592,7 +5716,7 @@ fn collect_local_refs(arena: &AstArena, expr_id: ExprId, out: &mut Vec<String>) 
                 && let crate::ast::TraversalOpKind::GetAttr(attr_sym) = first.kind
                 && let Some(name) = arena.resolve(attr_sym)
             {
-                out.push(name.to_owned());
+                out.push(name);
             }
             collect_local_refs(arena, root, out);
             for op in arena.traversal_ops(ops) {
@@ -5654,34 +5778,30 @@ enum LocalVisit {
     Done,
 }
 
-fn dfs_locals(
-    name: &str,
-    deps: &BTreeMap<String, Vec<String>>,
-    spans: &BTreeMap<String, SourceSpan>,
-    visit: &mut BTreeMap<String, LocalVisit>,
-    stack: &mut Vec<String>,
-    order: &mut Vec<String>,
+fn dfs_locals<'a>(
+    name: &'a str,
+    deps: &BTreeMap<&'a str, Vec<&'a str>>,
+    pending: &'a BTreeMap<String, PendingLocal>,
+    visit: &mut BTreeMap<&'a str, LocalVisit>,
+    stack: &mut Vec<&'a str>,
+    order: &mut Vec<&'a str>,
     diagnostics: &mut DiagnosticEnvelope,
 ) {
-    visit.insert(name.to_owned(), LocalVisit::Visiting);
-    stack.push(name.to_owned());
+    visit.insert(name, LocalVisit::Visiting);
+    stack.push(name);
 
     if let Some(children) = deps.get(name) {
-        for dep in children {
-            if !deps.contains_key(dep) {
+        for &dep in children {
+            let Some((dep_key, _)) = pending.get_key_value(dep) else {
                 continue;
-            }
-            match visit.get(dep).copied() {
+            };
+            let dep_key_str = dep_key.as_str();
+            match visit.get(dep_key_str).copied() {
                 Some(LocalVisit::Visiting) => {
-                    let start = stack.iter().position(|n| n == dep).unwrap_or(0);
-                    let mut path: Vec<&str> = stack
-                        .get(start..)
-                        .unwrap_or(&[])
-                        .iter()
-                        .map(String::as_str)
-                        .collect();
-                    path.push(dep);
-                    let span = spans.get(name).copied();
+                    let start = stack.iter().position(|&n| n == dep_key_str).unwrap_or(0);
+                    let mut path: Vec<&str> = stack.get(start..).unwrap_or(&[]).to_vec();
+                    path.push(dep_key_str);
+                    let span = pending.get(name).map(|p| p.key_span);
                     let mut diag = Diagnostic::new(
                         DiagCode::E2003,
                         format!("cyclic `locals` dependency detected: {}", path.join(" -> ")),
@@ -5693,23 +5813,61 @@ fn dfs_locals(
                 }
                 Some(LocalVisit::Done) => {}
                 None => {
-                    dfs_locals(dep, deps, spans, visit, stack, order, diagnostics);
+                    dfs_locals(dep_key_str, deps, pending, visit, stack, order, diagnostics);
                 }
             }
         }
     }
 
     stack.pop();
-    visit.insert(name.to_owned(), LocalVisit::Done);
-    order.push(name.to_owned());
+    visit.insert(name, LocalVisit::Done);
+    order.push(name);
+}
+
+struct StackStrBuf {
+    buf: [u8; 128],
+    len: usize,
+}
+
+impl StackStrBuf {
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; 128],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        self.buf
+            .get(..self.len)
+            .and_then(|s| core::str::from_utf8(s).ok())
+    }
+}
+
+impl core::fmt::Write for StackStrBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        let end = self.len.checked_add(bytes.len()).ok_or(core::fmt::Error)?;
+        let dst = self.buf.get_mut(self.len..end).ok_or(core::fmt::Error)?;
+        dst.copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
 }
 
 fn compute_custody_root(name: &str, chain: Chain, owner: Address, receipt_asset: AssetId) -> B256 {
     let mut w = CanonicalWriter::new("hpm.dev/v1/custody-root");
     w.write_str(name)
         .write_u64(chain.chain_id().0)
-        .write_address(owner)
-        .write_str(&receipt_asset.to_string());
+        .write_address(owner);
+    let mut asset_buf = StackStrBuf::new();
+    if write!(&mut asset_buf, "{receipt_asset}").is_ok()
+        && let Some(asset_str) = asset_buf.as_str()
+    {
+        w.write_str(asset_str);
+    } else {
+        w.write_str(&receipt_asset.to_string());
+    }
     w.finalize()
 }
 
