@@ -1,0 +1,56 @@
+//! Core domain ontology, closed availability/stage types, diagnostics, risk mandates, and
+//! canonical `schema_version = "1.0.0"` JSON DTOs for HCL Position Manager.
+//!
+//! Strictly obeys the Rust Engineering Constitution:
+//! - Zero first-party `dyn` trait objects
+//! - Zero panics, unwraps, expects, `as` casts, or unchecked slice indexing
+//! - Checked financial arithmetic (`#![deny(clippy::arithmetic_side_effects)]`)
+//! - Fixes all audited legacy defects: monotonic `Known::and_then`, UTF-8 safe
+//!   `SourceFile::line_col`, normalized `Ratio` (`Eq`/`Hash`/`Ord` parity + `den != 0` serde),
+//!   and duplicate-rejecting `RiskMandate` deserialization.
+
+#![deny(clippy::arithmetic_side_effects)]
+
+pub mod amount;
+pub mod canonical;
+pub mod chain;
+pub mod diag;
+pub mod dto;
+pub mod error;
+pub mod ids;
+pub mod policy;
+pub mod source;
+pub mod stage;
+
+pub use amount::{BaseValue, Bps, Debt, Health, Quantity, Ratio, Shares, Sign, SignedBaseValue};
+pub use canonical::CanonicalWriter;
+pub use chain::{BlockRef, Chain, ChainId, UnixMs};
+pub use diag::{
+    DiagCode, Diagnostic, DiagnosticEnvelope, DiagnosticLabel, FixApplicability, Remediation,
+    Severity, TextEdit,
+};
+pub use dto::{
+    AlertSeverity, AnomalyAlert, AnomalyKind, ApprovalDeltaDto, AsyncBoundary, AsyncBoundaryStatus,
+    AsyncExecutionStrategy, AtomicBundle, BundleSimulationRef, CostBasisMethod, DecodedEventDto,
+    DecodedRevert, DependencyKind, DualValuation, ExecutionDag, ExecutionTarget, FlowEdge,
+    FlowNode, FlowNodeKind, FrictionBreakdown, GasBreakdown, HistoricalAnalyticsExport,
+    HistoricalCheckpointRow, HistoricalPerformanceSummary, InefficiencyStatus, MakinaDialect,
+    NettedFlowRecord, NodeStateDto, OptimizationSummary, PlanResponse, PortfolioSnapshot,
+    PositionNode, ProblemDetails, SCHEMA_VERSION, SignedBaseAmountDto, SimulationCertificate,
+    SimulationReport, StateDiffSummary, TokenAmountDto, TokenDeltaDto, ValuationCompleteness,
+    ValuationOutcome, YieldBreakdownItem, YieldComponentKind,
+};
+pub use error::DomainError;
+pub use ids::{
+    AbiId, AssetId, AssetKind, BatchId, BoundaryId, ContractId, ExecutionId, GraphIdx, PlanId,
+    PositionId, ProgramId, ProtocolArchetype, ProtocolId, ReceiptStandard, SnapshotId, StringPool,
+    Sym, parse_eip55_address,
+};
+pub use policy::{
+    BorrowAuthority, HealthBand, MandateMode, MetamorphicPolicy, RawCalldataPolicy, RiskMandate,
+};
+pub use source::{FileId, LineCol, SourceFile, SourceSpan};
+pub use stage::{
+    AfterReceipt, Availability, Const, EffectSet, InTx, Known, RuntimeBinding, Snapshot, Stage,
+    StaleRejectError, UnavailableReason, UnknownReason, UnsupportedReason,
+};

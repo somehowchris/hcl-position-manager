@@ -1,0 +1,26 @@
+[package]
+name = "hpm-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+alloy-consensus.workspace = true
+alloy-dyn-abi.workspace = true
+alloy-eip7928.workspace = true
+alloy-evm.workspace = true
+alloy-hardforks.workspace = true
+alloy-rlp.workspace = true
+alloy-trie.workspace = true
+base-common-chains.workspace = true
+base-common-evm.workspace = true
+hpm-domain.workspace = true
+hpm-execution-ir.workspace = true
+hpm-rpc.workspace = true
+revm.workspace = true
+revm-inspectors.workspace = true
+
+[lints]
+workspace = true
