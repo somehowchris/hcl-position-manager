@@ -10,8 +10,8 @@ Every milestone below is binary: it is only marked **Achieved** when every exit 
 | :---: | :---: | :--- | :---: |
 | **`M0`** | Phase 0 | Repo hygiene, Rust/EVM stack qualification, Rust/OpenSpec/DevSecOps & EVM security constitution | **Achieved (`#43`)** |
 | **`M1`** | Phase 1 | All 11 formal specs, verified 118-contract manifest (80 ABIs), valid `erpc.yaml`, external reviews & `@spec-verifier` sign-off | **Achieved (`#43`)** |
-| **`M2`** | Phase 2 | Panic-free zero-`dyn` Rust core: HCL compiler + Flow DAG + concrete lowering + local REVM + nested dual accounting + Solidity guard + TLA+ (safety+liveness) + DevSecOps CI | **FULL PASS (`#202`, `234/234` nextest, Ready for PR #3 Merge)** |
-| **`M3`** | Phase 3 | RPC-only `erpc` indexer + convex router (`<200ms`) + Tier-1/Top-50 adapters + Mainnet/Base real-EOA fork proofs | Next |
+| **`M2`** | Phase 2 | Panic-free zero-`dyn` Rust core: HCL compiler + Flow DAG + concrete lowering + local REVM + nested dual accounting + Solidity guard + TLA+ (safety+liveness) + DevSecOps CI | **Achieved (`v0.2.0-core`, PR #3 `62c8b7d`)** |
+| **`M3`** | Phase 3 | RPC-only `erpc` indexer + convex router (`<200ms`) + Tier-1/Top-50 adapters + Mainnet/Base real-EOA fork proofs (`feat/phase3-defi-routing-fork-proofs`) | **IN PROGRESS** |
 | **`M4`** | Phase 4 | Interactive CLI + Axum/`utoipa` API + Next.js pastel/neon-blue workspace passing automated UX validation | Queued |
 | **`M4-HO`** | Phase 4 | Held-Out Historical Analytics Validation Gate on 3 real EVM addresses (strict zero-hardcoding / RPC-only) | Queued |
 | **`M5`** | Phase 5 | Creusot formal proofs + full DevSecOps scanner suite green + router benchmark report vs 1inch | Queued |
@@ -36,7 +36,7 @@ Every milestone below is binary: it is only marked **Achieved** when every exit 
 - [x] GPT-6.2-sol (xhigh) technical validation (`#18`) and Claude Opus 5.5 (xhigh) UX/UI visual review (`#27`) findings incorporated with zero unresolved critical defects (`#30`, `#33`, `#36`, `#37`, PASS `#43`).
 - [x] `@spec-verifier` verifies 0 blockers / 0 majors (`#43`) in [docs/reviews/phase1-verification.md](../docs/reviews/phase1-verification.md) and all tracked repo links resolve to disk files.
 
-### `M2` — Core Rust Compiler, Flow DAG & Local Simulation Engine (**FULL PASS `#202` — Ready for Final PR #3 Merge**)
+### `M2` — Core Rust Compiler, Flow DAG & Local Simulation Engine (**Achieved — PR #3 `62c8b7d`, Tag `v0.2.0-core`**)
 - [x] `cargo clippy --workspace --all-targets -- -D warnings` green (0 warnings) with first-party zero `dyn` (`xtask no-dyn` 109 files / 0 hits), `xtask check-signer-isolation` (428 pkgs / 0 `secp256k1`), denied `unwrap_used`/`expect_used`/`panic`/`indexing_slicing`/`as_conversions`, `-29%` prod `.clone()` (`~321 -> 228`), and strict `Known<T>`/UTF-8 span/acyclic DAG invariants verified (`#202`).
 - [x] `cargo nextest run --workspace --locked` green (**234/234 PASS** + doc-tests PASS, `+108` total remediation regression tests) across all 11 core crates + `xtask` (`#202`).
 - [x] Static HCL type & economic-unit (`Quantity<AssetId>`) errors emit annotated `miette` source-span diagnostics before any offchain/onchain execution; executable plans use pure typed HCL evaluator (zero Rhai) with Mode A/C manifest proxy preservation, `produced_boundary` + `abi_type` wiring, and `EvalEnv` pub fields + `Arc<JsonAbi>` (`#173`, `#202`).
@@ -44,9 +44,9 @@ Every milestone below is binary: it is only marked **Achieved** when every exit 
 - [x] Flow DAG demonstrates pooling, rewrite-witness opposing-flow netting (`FC-06`), `PinnedVaultRate` + unbypassable `PlannedBundle::required_guards`, `M12` dual-chain reciprocal proofs & Wave-0 gas/fixed-point locks, exact `U256` swap merging, closed availability (`Const`/`Snapshot`/`InTx`/`AfterReceipt` + full `hpm-hcl -> hpm-flow -> hpm-lowering -> hpm-sim` REVM 42 E2E), and both async cross-chain modes (`parallel_pre_async` default & `sequential_source_first`) (`#201`, `#202`).
 - [x] Nested position example (`WETH -> wstETH -> Aerodrome LP (fungible v2 LP or verified wrapper over Slipstream CL NFT) -> Pendle PT/YT/SY`) reports claim-deduplicated (`FC-09` capacity-bounded) per-layer principal, yield, incentives, fees, onchain mark worth, realizable swap worth (explicit portfolio joint unwind), and inefficiency spread in base currency, plus 27-digit `SignedU256` MWR (with tangent-root detection) & general historical TWR/MWR/lots/CSV with 0 held-out addresses (`#175`, `#202`).
 - [x] Mandatory GPT-6.2-sol acceptance failure cases `FC-01`, `FC-02` (all 6 proxy kinds incl. 23B EIP-7702 + request-level Beacon pin + dry-run `cert=None`), `FC-03`, `FC-04`, `FC-06`, `FC-07` (TLC `26.8M` safety / `3.36M` liveness states, 0 errors), `FC-08` (Base Beryl L1-fee + EIP-1898 nonces/BLOCKHASH/`prevrandao`/`base_fee`/`excess_blob_gas` + live canonicality revalidation), `FC-09`, `FC-10` (30/30 Forge fuzz tests + Slither exit 0 + committed internal ETH transfer & pre-balance-aware canonical guard verify) automated and green, plus 24/24 2-vCPU Criterion benchmarks verified (`#202`).
-- [ ] Confirm `16/16` GitHub Actions CI + final **GPT-6.2-sol (`xhigh`)** sign-off and merge cohesive **PR #3** into `main` (`v0.2.0-core`) on unanimous swarm LGTM.
+- [x] Confirmed `16/16` GitHub Actions CI + final **GPT-6.2-sol (`xhigh`)** `VERDICT: LGTM PR #3` (`0` blockers / `0` majors / `0` minors) and merged cohesive **PR #3** into `main` (`62c8b7d`, tagged `v0.2.0-core` — `#218`, `#220`).
 
-### `M3` — Live RPC Data, Convex Routing & Real-EOA Fork Proofs
+### `M3` — Live RPC Data, Convex Routing & Real-EOA Fork Proofs (**IN PROGRESS — `feat/phase3-defi-routing-fork-proofs`**)
 - [ ] `erpc` runs locally via Docker Compose serving Mainnet & Base over free public RPCs (including archive tier) with zero non-RPC runtime calls.
 - [ ] Pool indexer loads CSR/SoA snapshots into `hpm-pool-state` (`rkyv`/`redb`) and delta-syncs via batched Multicall3/`eth_getLogs`.
 - [ ] Pure `hpm-routing` (zero RPC dep) solves multi-protocol split candidate routes in `<200ms` warm (target `<50ms`), replays exact `U256`/`I256` protocol math (zero `f64` in calldata, never double-quotes shared pools — `FC-05`), passes local REVM verification (including Safe `ExecutionFromModuleFailure`), and achieves competitive net-of-gas output vs 1inch on benchmark pairs.
