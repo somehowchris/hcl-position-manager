@@ -45,5 +45,5 @@ pub use passes::{
 };
 pub use planner::{
     FlowPlanOutput, FlowPlanner, VerifiedBundleAttestation, compute_plan_id,
-    recompute_plan_approval_eligibility, recompute_plan_output_approval_eligibility,
+    recompute_plan_output_approval_eligibility,
 };

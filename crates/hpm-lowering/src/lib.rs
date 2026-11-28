@@ -379,7 +379,7 @@ enum DerivedCallTarget {
     Erc20Transfer {
         token: Address,
         recipient: Address,
-        spenders: [Address; 2],
+        spender: Address,
     },
     Erc20TransferFrom {
         token: Address,
@@ -389,7 +389,7 @@ enum DerivedCallTarget {
     Approve {
         token: Address,
         spender: Address,
-        owners: [Address; 2],
+        owner: Address,
     },
     Erc4626DepositOrMint {
         vault: Address,
@@ -403,13 +403,13 @@ enum DerivedCallTarget {
         pool: Address,
         asset: Address,
         on_behalf_of: Address,
-        spenders: [Address; 2],
+        spender: Address,
     },
     AaveWithdraw {
         pool: Address,
         asset: Address,
         recipient: Address,
-        accounts: [Address; 2],
+        account: Address,
     },
     AaveBorrow {
         pool: Address,
@@ -419,7 +419,7 @@ enum DerivedCallTarget {
         call_target: Address,
         tokens: Vec<Address>,
         recipients: Vec<Address>,
-        accounts: [Address; 2],
+        caller: Address,
     },
 }
 
@@ -436,19 +436,28 @@ const AAVE_BORROW_SELECTOR: [u8; 4] = [0xa4, 0x15, 0xbc, 0xad];
 /// Derives the authoritative economic target directly from `call` (`call.target`, canonical ABI
 /// selector, and pinned address arguments). Returns `None` when `call`'s economic target cannot be
 /// derived from `call` itself (forcing `M2` fail-closed rejection with `E5005`).
+///
+/// On batched/VM targets (`Weiroll`, `Makina`, `Multicall3`), `msg.sender` seen by invoked
+/// contracts (`ERC20.transfer`, `ERC20.approve`, `Permit2.approve`, Aave `supply`/`repay`/`withdraw`)
+/// is strictly `request.executor` (matching `request.sender` ONLY when `executor == sender`).
 fn derive_call_economic_target(
     request: &LoweringRequest,
     policy: &LoweringPolicy,
     call: &LoweringCall,
     arg_idx: usize,
 ) -> Option<DerivedCallTarget> {
-    let accounts = [request.executor, request.sender];
+    let effective_caller = match request.target {
+        ExecutionTarget::RawCalldata => request.sender,
+        ExecutionTarget::Weiroll | ExecutionTarget::Makina { .. } | ExecutionTarget::Multicall3 => {
+            request.executor
+        }
+    };
     let selector = call.selector?;
     match (selector, arg_idx) {
         (ERC20_TRANSFER_SELECTOR, 1) => Some(DerivedCallTarget::Erc20Transfer {
             token: call.target,
             recipient: extract_pinned_address_arg(call, 0)?,
-            spenders: accounts,
+            spender: effective_caller,
         }),
         (ERC20_TRANSFER_FROM_SELECTOR, 2) => Some(DerivedCallTarget::Erc20TransferFrom {
             token: call.target,
@@ -458,12 +467,12 @@ fn derive_call_economic_target(
         (ERC20_APPROVE_SELECTOR, 1) => Some(DerivedCallTarget::Approve {
             token: call.target,
             spender: extract_pinned_address_arg(call, 0)?,
-            owners: accounts,
+            owner: effective_caller,
         }),
         (PERMIT2_APPROVE_SELECTOR, 2) => Some(DerivedCallTarget::Approve {
             token: extract_pinned_address_arg(call, 0)?,
             spender: extract_pinned_address_arg(call, 1)?,
-            owners: accounts,
+            owner: effective_caller,
         }),
         (ERC4626_DEPOSIT_SELECTOR | ERC4626_MINT_SELECTOR, 0) => {
             Some(DerivedCallTarget::Erc4626DepositOrMint {
@@ -481,25 +490,25 @@ fn derive_call_economic_target(
             pool: call.target,
             asset: extract_pinned_address_arg(call, 0)?,
             on_behalf_of: extract_pinned_address_arg(call, 2)?,
-            spenders: accounts,
+            spender: effective_caller,
         }),
         (AAVE_REPAY_SELECTOR, 1) => Some(DerivedCallTarget::AaveSupplyOrRepay {
             pool: call.target,
             asset: extract_pinned_address_arg(call, 0)?,
             on_behalf_of: extract_pinned_address_arg(call, 3)?,
-            spenders: accounts,
+            spender: effective_caller,
         }),
         (AAVE_WITHDRAW_SELECTOR, 1) => Some(DerivedCallTarget::AaveWithdraw {
             pool: call.target,
             asset: extract_pinned_address_arg(call, 0)?,
             recipient: extract_pinned_address_arg(call, 2)?,
-            accounts,
+            account: effective_caller,
         }),
         (AAVE_BORROW_SELECTOR, 1) => Some(DerivedCallTarget::AaveBorrow {
             pool: call.target,
             on_behalf_of: extract_pinned_address_arg(call, 4)?,
         }),
-        _ => derive_pinned_arg_target(call, selector, policy, accounts),
+        _ => derive_pinned_arg_target(call, selector, policy, effective_caller),
     }
 }
 
@@ -507,7 +516,7 @@ fn derive_pinned_arg_target(
     call: &LoweringCall,
     selector: [u8; 4],
     policy: &LoweringPolicy,
-    accounts: [Address; 2],
+    caller: Address,
 ) -> Option<DerivedCallTarget> {
     let mut tokens = Vec::new();
     let mut recipients = Vec::new();
@@ -534,7 +543,7 @@ fn derive_pinned_arg_target(
         call_target: call.target,
         tokens,
         recipients,
-        accounts,
+        caller,
     })
 }
 
@@ -544,7 +553,7 @@ fn binding_matches_derived_call(derived: &DerivedCallTarget, target: GuardBoundT
             call_target,
             tokens,
             recipients,
-            accounts,
+            caller,
         } => match target {
             GuardBoundTarget::OutputFloorOrDelta {
                 token: t,
@@ -552,7 +561,7 @@ fn binding_matches_derived_call(derived: &DerivedCallTarget, target: GuardBoundT
                 ..
             } => {
                 tokens.contains(&t)
-                    && (recipients.contains(&a) || (recipients.is_empty() && accounts.contains(&a)))
+                    && (recipients.contains(&a) || (recipients.is_empty() && a == *caller))
             }
             GuardBoundTarget::MaxSpend {
                 token: t,
@@ -563,12 +572,12 @@ fn binding_matches_derived_call(derived: &DerivedCallTarget, target: GuardBoundT
                 debt_token: t,
                 account: a,
                 ..
-            } => tokens.contains(&t) && accounts.contains(&a),
+            } => tokens.contains(&t) && a == *caller,
             GuardBoundTarget::HealthTarget {
                 market: m,
                 account: a,
                 ..
-            } => m == *call_target && accounts.contains(&a),
+            } => m == *call_target && a == *caller,
         },
         _ => binding_matches_canonical_call(derived, target),
     }
@@ -578,24 +587,33 @@ fn binding_matches_canonical_call(derived: &DerivedCallTarget, target: GuardBoun
     match (derived, target) {
         (
             DerivedCallTarget::Erc20Transfer {
-                token, spenders, ..
+                token,
+                spender: actor,
+                ..
             }
             | DerivedCallTarget::Approve {
                 token,
-                owners: spenders,
+                owner: actor,
                 ..
             }
             | DerivedCallTarget::AaveSupplyOrRepay {
                 asset: token,
-                spenders,
+                spender: actor,
                 ..
+            }
+            | DerivedCallTarget::Erc20TransferFrom {
+                token, from: actor, ..
+            }
+            | DerivedCallTarget::Erc4626WithdrawOrRedeem {
+                vault: token,
+                owner: actor,
             },
             GuardBoundTarget::MaxSpend {
                 token: t,
                 account: a,
                 ..
             },
-        ) => t == *token && spenders.contains(&a),
+        ) => t == *token && a == *actor,
         (
             DerivedCallTarget::Erc20Transfer {
                 token, recipient, ..
@@ -619,38 +637,26 @@ fn binding_matches_canonical_call(derived: &DerivedCallTarget, target: GuardBoun
             },
         ) => t == *token && a == *recipient,
         (
-            DerivedCallTarget::Erc20TransferFrom {
-                token, from: owner, ..
-            }
-            | DerivedCallTarget::Erc4626WithdrawOrRedeem {
-                vault: token,
-                owner,
-            },
-            GuardBoundTarget::MaxSpend {
-                token: t,
-                account: a,
-                ..
-            },
-        ) => t == *token && a == *owner,
-        (
             DerivedCallTarget::AaveSupplyOrRepay {
-                pool, on_behalf_of, ..
+                pool,
+                on_behalf_of: acct,
+                ..
             }
-            | DerivedCallTarget::AaveBorrow { pool, on_behalf_of },
+            | DerivedCallTarget::AaveBorrow {
+                pool,
+                on_behalf_of: acct,
+            }
+            | DerivedCallTarget::AaveWithdraw {
+                pool,
+                account: acct,
+                ..
+            },
             GuardBoundTarget::HealthTarget {
                 market: m,
                 account: a,
                 ..
             },
-        ) => m == *pool && a == *on_behalf_of,
-        (
-            DerivedCallTarget::AaveWithdraw { pool, accounts, .. },
-            GuardBoundTarget::HealthTarget {
-                market: m,
-                account: a,
-                ..
-            },
-        ) => m == *pool && accounts.contains(&a),
+        ) => m == *pool && a == *acct,
         _ => false,
     }
 }
@@ -735,7 +741,7 @@ fn verify_mutable_slot_binding(
         if binding_matches_derived_call(&derived, binding.target)
             && bound_matches_interval
             && decoded.satisfies_bound_target(binding.target)
-            && verify_derived_transfer_floor(&derived, decoded, min)
+            && verify_derived_transfer_bounds(&derived, decoded, min, max)
         {
             return Ok(());
         }
@@ -809,25 +815,36 @@ fn verify_runtime_return_binding(
     })
 }
 
-fn verify_derived_transfer_floor(
+fn verify_derived_transfer_bounds(
     derived: &DerivedCallTarget,
     decoded: &DecodedGuardDetails,
     min: U256,
+    max: U256,
 ) -> bool {
-    if min.is_zero() {
-        return true;
-    }
     match derived {
         DerivedCallTarget::Erc20Transfer {
-            token, recipient, ..
+            token,
+            recipient,
+            spender,
         }
         | DerivedCallTarget::Erc20TransferFrom {
-            token, recipient, ..
-        } => decoded.satisfies_bound_target(GuardBoundTarget::OutputFloorOrDelta {
-            token: *token,
-            account: *recipient,
-            min_bound: min,
-        }),
+            token,
+            from: spender,
+            recipient,
+        } => {
+            let floor_ok = min.is_zero()
+                || decoded.satisfies_bound_target(GuardBoundTarget::OutputFloorOrDelta {
+                    token: *token,
+                    account: *recipient,
+                    min_bound: min,
+                });
+            let spend_ok = decoded.satisfies_bound_target(GuardBoundTarget::MaxSpend {
+                token: *token,
+                account: *spender,
+                max_bound: max,
+            });
+            floor_ok && spend_ok
+        }
         _ => true,
     }
 }
@@ -871,11 +888,8 @@ fn verify_derived_canonical_mutable(
         DerivedCallTarget::Erc20Transfer {
             token,
             recipient,
-            spenders,
-        } => {
-            spenders.iter().any(|&acct| check_spend(*token, acct))
-                && check_floor(*token, *recipient)
-        }
+            spender,
+        } => check_spend(*token, *spender) && check_floor(*token, *recipient),
         DerivedCallTarget::Erc20TransferFrom {
             token,
             from,
@@ -884,10 +898,11 @@ fn verify_derived_canonical_mutable(
         DerivedCallTarget::Approve {
             token,
             spender,
-            owners,
-        } => owners.iter().any(|&owner| {
-            check_spend(*token, owner) || decoded.has_zero_allowance_check(*token, owner, *spender)
-        }),
+            owner,
+        } => {
+            check_spend(*token, *owner)
+                || decoded.has_zero_allowance_check(*token, *owner, *spender)
+        }
         DerivedCallTarget::Erc4626DepositOrMint { vault, receiver } => decoded
             .satisfies_bound_target(GuardBoundTarget::OutputFloorOrDelta {
                 token: *vault,
@@ -899,9 +914,9 @@ fn verify_derived_canonical_mutable(
             pool,
             asset,
             on_behalf_of,
-            spenders,
+            spender,
         } => {
-            spenders.iter().any(|&acct| check_spend(*asset, acct))
+            check_spend(*asset, *spender)
                 || decoded.satisfies_bound_target(GuardBoundTarget::HealthTarget {
                     market: *pool,
                     account: *on_behalf_of,
@@ -912,18 +927,16 @@ fn verify_derived_canonical_mutable(
             pool,
             asset,
             recipient,
-            accounts,
+            account,
         } => {
             decoded.satisfies_bound_target(GuardBoundTarget::OutputFloorOrDelta {
                 token: *asset,
                 account: *recipient,
                 min_bound: min.max(U256::from(1u64)),
-            }) || accounts.iter().any(|&acct| {
-                decoded.satisfies_bound_target(GuardBoundTarget::HealthTarget {
-                    market: *pool,
-                    account: acct,
-                    min_health_or_liquidity: U256::from(1u64),
-                })
+            }) || decoded.satisfies_bound_target(GuardBoundTarget::HealthTarget {
+                market: *pool,
+                account: *account,
+                min_health_or_liquidity: U256::from(1u64),
             })
         }
         DerivedCallTarget::AaveBorrow { pool, on_behalf_of } => {
@@ -960,8 +973,8 @@ fn verify_derived_canonical_runtime(
         DerivedCallTarget::Erc20Transfer {
             token,
             recipient,
-            spenders,
-        } => any_floor(*token, *recipient) || spenders.iter().any(|&a| any_spend(*token, a)),
+            spender,
+        } => any_floor(*token, *recipient) || any_spend(*token, *spender),
         DerivedCallTarget::Erc20TransferFrom {
             token,
             from,
@@ -970,19 +983,19 @@ fn verify_derived_canonical_runtime(
         DerivedCallTarget::Approve {
             token,
             spender,
-            owners,
-        } => owners.iter().any(|&owner| {
-            any_spend(*token, owner) || decoded.has_zero_allowance_check(*token, owner, *spender)
-        }),
+            owner,
+        } => {
+            any_spend(*token, *owner) || decoded.has_zero_allowance_check(*token, *owner, *spender)
+        }
         DerivedCallTarget::Erc4626DepositOrMint { vault, receiver } => any_floor(*vault, *receiver),
         DerivedCallTarget::Erc4626WithdrawOrRedeem { vault, owner } => any_spend(*vault, *owner),
         DerivedCallTarget::AaveSupplyOrRepay {
             pool,
             asset,
             on_behalf_of,
-            spenders,
+            spender,
         } => {
-            spenders.iter().any(|&a| any_spend(*asset, a))
+            any_spend(*asset, *spender)
                 || decoded.satisfies_bound_target(GuardBoundTarget::HealthTarget {
                     market: *pool,
                     account: *on_behalf_of,
@@ -993,15 +1006,13 @@ fn verify_derived_canonical_runtime(
             pool,
             asset,
             recipient,
-            accounts,
+            account,
         } => {
             any_floor(*asset, *recipient)
-                || accounts.iter().any(|&acct| {
-                    decoded.satisfies_bound_target(GuardBoundTarget::HealthTarget {
-                        market: *pool,
-                        account: acct,
-                        min_health_or_liquidity: U256::from(1u64),
-                    })
+                || decoded.satisfies_bound_target(GuardBoundTarget::HealthTarget {
+                    market: *pool,
+                    account: *account,
+                    min_health_or_liquidity: U256::from(1u64),
                 })
         }
         DerivedCallTarget::AaveBorrow { pool, on_behalf_of } => {

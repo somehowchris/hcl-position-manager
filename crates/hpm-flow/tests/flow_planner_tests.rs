@@ -26,9 +26,8 @@ use hpm_flow::{
     ObservedPositionState, PinnedVaultRate, PositionChangeKind, PreAsyncSafetyFlags,
     SwapGroupQuote, SwapMergePolicy, SwapQuoteProvenance, VerifiedBundleAttestation,
     WaveAdmissionOutcome, compute_strongest_child_aggregate_floor,
-    mark_borrow_cap_enforced_by_guard, recompute_plan_approval_eligibility,
-    recompute_plan_output_approval_eligibility, reconcile_positions, validate_rewrite_witness,
-    validate_rewrite_witness_against_nodes,
+    mark_borrow_cap_enforced_by_guard, recompute_plan_output_approval_eligibility,
+    reconcile_positions, validate_rewrite_witness, validate_rewrite_witness_against_nodes,
 };
 use proptest::prelude::{ProptestConfig, any, proptest};
 use smallvec::{SmallVec, smallvec};
@@ -1195,26 +1194,10 @@ fn scale_250_positions_is_deterministic_and_json_roundtrips() {
     assert_eq!(out1.response.plan_id, out2.response.plan_id);
     assert!(out1.ready_for_simulation && !out1.response.can_approve);
 
-    // Lower & simulate EVERY planned bundle via real hpm-lowering + real REVM 42 (hpm-sim)!
+    // Lower & simulate EVERY planned bundle via real hpm-lowering + real compiled Multicall3 in REVM 42!
     let mut pre_lowering_clone = out1.clone();
-    let mut real_sims = Vec::with_capacity(out1.response.dag.atomic_bundles.len());
-    for bundle in &mut out1.response.dag.atomic_bundles {
-        let sim = common::lower_and_simulate_bundle_in_revm(bundle, None, None).unwrap();
-        out1.response.simulations.push(BundleSimulationRef {
-            bundle_id: bundle.bundle_id,
-            execution_id: sim.sealed.execution_id.0,
-            passed: true,
-        });
-        real_sims.push(sim);
-    }
-    let atts: Vec<VerifiedBundleAttestation<'_>> = real_sims
-        .iter()
-        .map(|s| VerifiedBundleAttestation {
-            lowered_bundle: &s.sealed.bundle,
-            expected_approval_digest: s.expected_approval_digest,
-            certificate: &s.certificate,
-        })
-        .collect();
+    let real_sims = common::lower_and_simulate_synthetic_plan_bundles(&mut out1).unwrap();
+    let atts = common::attestations_for(&real_sims);
     let now = real_sims.first().map_or(0, |s| s.valid_now_secs);
     // Unlowered planned response MUST fail closed even with real lowered attestations!
     assert!(!recompute_plan_output_approval_eligibility(
@@ -1222,9 +1205,8 @@ fn scale_250_positions_is_deterministic_and_json_roundtrips() {
         &atts,
         now
     ));
-    assert!(!recompute_plan_approval_eligibility(
-        &mut out1.response,
-        &out1.required_bundle_guards,
+    assert!(!recompute_plan_output_approval_eligibility(
+        &mut out1,
         &[],
         now
     ));
@@ -2727,7 +2709,7 @@ asset "usdc_base" {
 }
 contract "router_base" {
   chain            = "base"
-  address          = "0x1111111111111111111111111111111111111111"
+  address          = "0x6111111111111111111111111111111111111111"
   runtime_bytecode = "0x608060405200"
   signatures       = ["join(uint256 a, uint256 b)"]
 }
@@ -2756,29 +2738,26 @@ call "join_bridges" {
 }
 "#;
 
-#[test]
-fn blocker2_e2e_hcl_compiled_bridge_preserves_1_to_1_boundary_ids_and_certificate_gate() {
+const ROUTER_BASE_ADDR: Address = address!("6111111111111111111111111111111111111111");
+
+fn compile_and_plan_e2e_bridge()
+-> Result<(hpm_hcl::CompiledProgram, hpm_flow::FlowPlanOutput), String> {
     let compiled = hpm_hcl::compile_str(
         "e2e_bridge_parity.hcl",
         E2E_BRIDGE_HCL,
         None,
         &hpm_hcl::CompileOptions::default(),
     );
-    assert!(
-        compiled.program.is_some(),
-        "HCL compile failed: {:?}",
-        compiled.diagnostics
-    );
-    let prog = compiled.program.unwrap();
-
-    // Real full pipeline: hpm-hcl -> hpm-flow -> hpm-lowering -> hpm-sim (REVM 42) -> approval!
-    let arena = FlowDagArena::from_action_graph(
-        &prog.ir.graph,
+    let prog = compiled
+        .program
+        .ok_or_else(|| format!("HCL compile failed: {:?}", compiled.diagnostics))?;
+    let arena = FlowDagArena::from_program_ir(
+        &prog.ir,
         ExecutionTarget::Multicall3,
         OWNER,
         common::MC3_STUB_ADDR,
     )
-    .unwrap();
+    .map_err(|e| format!("from_program_ir failed: {e:?}"))?;
     let mut cfg = FlowPlannerConfig::new(base_usdc());
     cfg.observed_balances.insert(
         (Chain::EthereumMainnet, Address::ZERO, mainnet_weth()),
@@ -2788,7 +2767,16 @@ fn blocker2_e2e_hcl_compiled_bridge_preserves_1_to_1_boundary_ids_and_certificat
         (Chain::EthereumMainnet, Address::ZERO, eth_usdc()),
         10_000_000_000,
     );
-    let mut out = FlowPlanner::new(cfg).plan(arena, Vec::new()).unwrap();
+    let out = FlowPlanner::new(cfg)
+        .plan(arena, Vec::new())
+        .map_err(|e| format!("plan failed: {e:?}"))?;
+    Ok((prog, out))
+}
+
+#[test]
+fn blocker2_e2e_hcl_compiled_bridge_preserves_1_to_1_boundary_ids_and_certificate_gate() {
+    let (prog, mut out) = compile_and_plan_e2e_bridge().unwrap();
+    assert_eq!(out.program_id, prog.program_id);
     assert!(
         out.ready_for_simulation,
         "diags: {:?}",
@@ -2812,8 +2800,18 @@ fn blocker2_e2e_hcl_compiled_bridge_preserves_1_to_1_boundary_ids_and_certificat
     assert_eq!(dst.wave, 1);
     assert_eq!(dst.required_boundaries, vec![BoundaryId(1), BoundaryId(2)]);
 
+    // Real full pipeline: compiled HCL IR -> real Multicall3 aggregate3 -> real Solidity targets +
+    // HpmPostConditionGuard inside REVM 42 -> SimulationCertificate -> approval!
     let mut pre_lowering = out.clone();
-    let sims = common::lower_and_simulate_all_plan_bundles(&mut out.response).unwrap();
+    let sims = common::lower_and_simulate_program_bundles(&prog.ir, &mut out).unwrap();
+    assert!(sims.iter().any(|s| {
+        s.executed_targets.contains(&common::TEST_SWAP_ROUTER)
+            && s.executed_targets.contains(&common::TEST_BRIDGE_SPOKE)
+    }));
+    assert!(
+        sims.iter()
+            .any(|s| s.executed_targets.contains(&ROUTER_BASE_ADDR))
+    );
     let atts = common::attestations_for(&sims);
     let now = sims.iter().map(|s| s.valid_now_secs).min().unwrap();
     let expired = sims
@@ -2858,6 +2856,42 @@ fn blocker2_e2e_hcl_compiled_bridge_preserves_1_to_1_boundary_ids_and_certificat
         &mut out, &atts, now
     ));
     assert!(out.response.can_approve);
+}
+
+#[test]
+fn blocker2_approval_rejects_lowered_bundle_from_different_program_id() {
+    let (prog, mut out) = compile_and_plan_e2e_bridge().unwrap();
+    let wrong_program_id = hpm_domain::ProgramId(B256::repeat_byte(0xEE));
+    assert_ne!(out.program_id, wrong_program_id);
+
+    // Lower & simulate EVERY bundle cleanly in REVM 42, but stamped with a DIFFERENT ProgramId!
+    let mut wrong_sims = Vec::with_capacity(out.response.dag.atomic_bundles.len());
+    for bundle in &mut out.response.dag.atomic_bundles {
+        let (calls, targets) =
+            common::build_lowering_calls_from_program_ir(&prog.ir, bundle).unwrap();
+        let sim = common::lower_and_simulate_bundle_in_revm(
+            bundle,
+            wrong_program_id,
+            calls,
+            &targets,
+            None,
+            None,
+        )
+        .unwrap();
+        out.response.simulations.push(BundleSimulationRef {
+            bundle_id: bundle.bundle_id,
+            execution_id: sim.sealed.execution_id.0,
+            passed: true,
+        });
+        wrong_sims.push(sim);
+    }
+    let atts = common::attestations_for(&wrong_sims);
+    let now = wrong_sims.iter().map(|s| s.valid_now_secs).min().unwrap();
+    // Even with valid REVM 42 certificates & matching execution_ids, wrong ProgramId MUST fail closed!
+    assert!(!recompute_plan_output_approval_eligibility(
+        &mut out, &atts, now
+    ));
+    assert!(!out.response.can_approve);
 }
 
 #[test]
@@ -3121,7 +3155,7 @@ fn major_m7_enforced_borrow_cap_requires_matching_lowered_guard_digest_at_approv
 
     // M7 negative test: swapping lowered bundle to a DIFFERENT checks_digest keeps can_approve == false!
     let mut swapped_plan = unblocked.clone();
-    let swapped = common::lower_and_simulate_all_plan_bundles(&mut swapped_plan.response).unwrap();
+    let swapped = common::lower_and_simulate_synthetic_plan_bundles(&mut swapped_plan).unwrap();
     let swapped_sim = swapped.first().unwrap();
     assert!(!recompute_plan_output_approval_eligibility(
         &mut swapped_plan,
@@ -3134,9 +3168,13 @@ fn major_m7_enforced_borrow_cap_requires_matching_lowered_guard_digest_at_approv
     ));
 
     // Matching lowered bundle carrying exact verified `DebtTokenCapCheck` unlocks approval in REVM 42!
+    let (action_calls, action_targets) = common::default_action_calls();
     let matched_sim = common::lower_and_simulate_bundle_in_revm(
         unblocked.response.dag.atomic_bundles.first_mut().unwrap(),
-        Some((guard_spec, guard_cd)),
+        unblocked.program_id,
+        action_calls,
+        &action_targets,
+        Some(guard_spec),
         Some((debt_token_addr, OWNER, U256::from(25_000u64))),
     )
     .unwrap();
