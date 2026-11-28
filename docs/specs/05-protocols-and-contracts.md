@@ -1,0 +1,390 @@
+# SPEC-05: DeFi Protocols, Adapter Archetypes & Content-Addressed Contract Registry
+
+**Status:** Draft (Phase 1 — Architecture & Formal Specifications)  
+**Schema Version:** `1.0.0`  
+**Owned Crates:** `crates/hpm-registry`, `crates/hpm-protocols`  
+**Owned Artifacts:** [`contracts/manifest.toml`](../../contracts/manifest.toml), [`contracts/manifest.json`](../../contracts/manifest.json), [`contracts/abis/`](../../contracts/abis/), [`contracts/interfaces/IHpmCoreInterfaces.sol`](../../contracts/interfaces/IHpmCoreInterfaces.sol)  
+**Upstream Dependencies:** `crates/hpm-domain`, `crates/hpm-kernel`, `crates/hpm-pool-state` (with `crates/hpm-protocols` depending on `hpm-registry`, `hpm-pool-state`, `hpm-kernel`, `hpm-domain` per canonical crate DAG — zero dependency on `hpm-execution-ir` or `hpm-rpc`)  
+**Cross-Spec Interfaces:** `01-hcl-language.md`, `02-flow-graph-and-execution.md`, `03-revm-and-fork-verification.md`, `04-position-accounting.md`, `06-convex-routing-and-indexing.md`, `07-cross-chain-bridging.md`, `08-erpc-and-data-layer.md`
+
+---
+
+## 1. Architectural Guarantees & Design Invariants
+
+1. **Strictly RPC-Only Runtime Verification**: At runtime, `hpm-registry` and `hpm-protocols` NEVER call Etherscan, DefiLlama, Subgraph, Dune, CoinGecko, or proprietary vendor APIs. Contract code hashes, proxy implementation slots, token metadata, vault share rates, and protocol positions are verified exclusively via `hpm-rpc` routed through local `erpc`.
+2. **Separated Identity Fields (Zero Conflation)**: Every registered contract distinguishes four orthogonal identity commitments:
+   - `abi_sha256`: SHA-256 digest of the canonical JSON ABI artifact in `contracts/abis/`.
+   - `codehash`: `keccak256` of live onchain runtime bytecode at `address` (`eth_getCode`).
+   - `proxy_kind` & `implementation`: Resolved delegation target (`None`, `Eip1967`, `Eip1967Beacon`, `Eip1167Clone`, `Eip2535Diamond`, `CompoundUnitroller`, `CompoundMTokenDelegator`).
+   - `implementation_codehash`: `keccak256` of runtime bytecode at `implementation` (or facet map for EIP-2535 diamonds).
+   - **Fail-Closed Rule**: A raw bytecode hash pins deployment identity, NEVER ABI semantics; an ABI JSON pins wire signatures, NEVER live bytecode safety. All four fields are verified together before a contract may participate in lowering or execution.
+3. **Zero `dyn`, Zero Panics, Clean-Room Licensing**:
+   - First-party adapter dispatch uses a closed Rust `ProtocolAdapter` enum (zero `Box<dyn Trait>`, zero `Any`, avoiding dynamic-dispatch adapter tables and N+1 SQLite query anti-patterns).
+   - Every numeric conversion uses checked `U256`/`I256` and `hpm-kernel` verified `mul_div`.
+   - Makina interoperability follows `ADR-017`: zero BUSL-1.1 source code is vendored; only verified onchain ABIs, public selector/leaf specifications, and clean-room Rust encoders validated against live deployed contracts are used.
+4. **Economic Unit Type Safety (Failure Case #4)**: Every adapter binds `Quantity<AssetId>` semantics — never untyped `uint256`. Native ETH (`AssetId::Native`), Mainnet WETH, Base WETH, ERC-4626 vault shares, ERC-721 concentrated-liquidity NFTs (UniV3/Aerodrome Slipstream/Velodrome Slipstream), Pendle PT/YT/SY, and debt tokens are distinct types that cannot silently substitute across chains or standards.
+
+---
+
+## 2. Content-Addressed Contract Registry (`crates/hpm-registry`)
+
+### 2.1 Core Types & Resolution Contract
+
+```rust
+/// HCL contract reference variants (matching SPEC-01).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContractRef {
+    /// Named entry in `contracts/manifest.toml`, e.g. `aerodrome_cl_nfpm_base`.
+    Id(ContractId),
+    /// Inline ABI JSON bytes + explicit (chain_id, address) — requires live codehash pinning.
+    AbiJson { chain_id: ChainId, address: Address, abi_json: Bytes },
+    /// Raw runtime bytecode hash commitment paired with an explicit verified ABI ref.
+    BytecodeHash { chain_id: ChainId, address: Address, codehash: B256, abi_id: AbiId },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProxyKind {
+    None,
+    Eip1967,
+    Eip1967Beacon,
+    Eip1167Clone,
+    Eip2535Diamond,
+    CompoundUnitroller,
+    CompoundMTokenDelegator,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutableProxyPolicy {
+    /// Default for automated & institutional execution: halt if impl codehash changed
+    /// between manifest pin, quote snapshot, or pre-broadcast check (`E3032` / `E3031`).
+    PinImplementationStrict,
+    /// Explicit user opt-in per contract: allow upgrades if proxy address matches and
+    /// new implementation ABI selectors match required call set, with mandatory fresh REVM
+    /// simulation and re-approval of the new ExecutionId.
+    AllowUpgradedWithReapproval,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedContract {
+    pub id: ContractId,
+    pub protocol: ProtocolId,
+    pub version: SmallStr,
+    pub tier: u8,
+    pub archetype: ProtocolArchetype,
+    pub chain_id: ChainId,
+    pub address: Address,
+    pub abi_sha256: B256,
+    pub codehash: B256,
+    pub proxy_kind: ProxyKind,
+    pub implementation: Option<Address>,
+    pub implementation_codehash: Option<B256>,
+    pub verified_at_block: u64,
+    pub abi: alloy_json_abi::JsonAbi,
+}
+```
+
+### 2.2 Registry Verification Lifecycle
+
+1. **Development-Time Population (`contracts/`)**:
+   - Compiler-verified ABIs are acquired from Sourcify v2 (`exact_match` / `match` / assembled EIP-2535 facets) or canonical EIP standards (`ERC20`, `ERC4626`, `ERC721`, `Multicall3`, `WETH9`).
+   - Every deployment address is checksummed (EIP-55) and verified live via `cast codehash` over PublicNode RPCs, with proxy storage slots (`0x360894a1...`, `0xa3f0ad74...`, EIP-1167 bytecode extraction, `comptrollerImplementation()`, `implementation()`) resolved onchain.
+   - `contracts/manifest.toml` and `contracts/manifest.json` store identical entries (`schema_version = "1.0.0"`, `118` live-verified contracts across Chains `1`, `8453`, `10`, `42161` and `80` verified ABI JSON files with 100% SHA-256 parity).
+2. **Compile-Time Materialization (`hpm check`)**:
+   - Pure compiler loads ONLY local materialized `contracts/manifest.toml` + `contracts/abis/*` (zero network calls during pure compilation).
+   - Verifies SHA-256 of every referenced ABI file on disk before resolving function overloads, canonical signatures, tuple shapes, and return types.
+3. **Snapshot-Pinned Runtime Verification (`hpm plan` / `hpm simulate` / `hpm execute`)**:
+   - Against the pinned `SnapshotId` block hash (EIP-1898), `hpm-rpc` batches `eth_getCode` and proxy slot reads (`eth_getStorageAt` / `Multicall3`) for every target contract in the execution plan.
+   - Computes `keccak256(code)` and compares against `manifest.codehash` and `manifest.implementation_codehash`.
+   - **Proxy Upgrade Drift Guard (Failure Case #2)**: If an immutable proxy address silently changes its implementation slot between manifest lock, quote snapshot, and pre-submission verification, `hpm-registry` emits diagnostic `E3032` (proxy implementation codehash mismatch; `E3031` for direct runtime bytecode mismatch) and aborts signing unless explicitly re-verified and re-approved under `MutableProxyPolicy::AllowUpgradedWithReapproval`.
+
+---
+
+## 3. Protocol Archetypes & Static Enum Dispatch (`crates/hpm-protocols`)
+
+### 3.1 Adapter Archetype Taxonomy
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProtocolArchetype {
+    WrappedNative,          // WETH9 wrap/unwrap
+    Erc4626Vault,           // MetaMorpho, sUSDS, sUSDe, Yearn v3, Fluid fTokens, Spark sDAI
+    AutoCompounderVault,    // Beefy VaultV7 (getPricePerFullShare share accounting)
+    CowcentratedClmVault,   // BeefyCLM (dual-asset deposit -> fungible shares wrapping CLMM)
+    ConstantProductAmm,     // Uniswap v2, SushiSwap v2, PancakeSwap v2
+    SolidlyAmm,             // Aerodrome v2, Velodrome v2 (volatile xy=k + stable xy(x^2+y^2))
+    ClmmV3,                 // Uniswap v3, PancakeSwap v3, SushiSwap v3 (ERC-721 NFT positions)
+    ClmmSolidly,            // Aerodrome Slipstream, Velodrome Slipstream (NFT + Gauge staking)
+    SingletonHookAmm,       // Uniswap v4 (PoolManager flash-accounting + Hook policy)
+    StableSwapNg,           // Curve StableSwap-NG, Curve v1/v2 pools
+    CryptoSwapAmm,          // Curve TwoCrypto/TriCrypto-NG
+    WeightedVaultAmm,       // Balancer v2/v3 Vault (weighted, stable, gyro E-CLP)
+    LendingPool,            // Aave v2, Aave v3, SparkLend, Seamless (aToken + variableDebt)
+    LendingLiquidityHub,    // Aave v4 Liquidity Hub + Spoke + PositionManager
+    CompoundV2Lending,      // Moonwell Base (Comptroller + mTokens + MultiRewardDistributor)
+    CompoundV3Comet,        // Compound v3 Comet (single borrowable base + multi-collateral)
+    SingletonLending,       // Morpho Blue (isolated MarketParams + id)
+    VaultLending,           // Euler v2 (EVK ERC-4626 vaults + EVC batch controller), Silo, Fraxlend
+    YieldTokenization,      // Pendle v3/v4 (SY/PT/YT/Market logit AMM), Spectra v2 (IBT/PT/YT + Curve)
+    LiquidStakingRestaking, // Lido wstETH, RocketPool rETH, Coinbase cbETH, Ether.fi weETH, Renzo ezETH
+    MakinaVaultMachine,     // Makina Machine + Caliber (MakinaVM) + SecurityModule + Periphery
+    DexAggregator,          // 1inch v6 Classic Swap (optional CLI-only, always REVM-simulated)
+    CrossChainBridge,       // Across v3, CCTP v2, Stargate v2, CCIP, Everclear, Relay, Superchain
+    Ve33GaugeVoter,         // Aerodrome/Velodrome Voter, Gauges, Convex, Aura, Curve Gauges
+}
+```
+
+### 3.2 Closed Static `ProtocolAdapter` Enum (Zero `dyn`)
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProtocolAdapter {
+    // Tier 1 Mandatory Protocols
+    Weth,
+    AerodromeV2,
+    AerodromeSlipstream,
+    VelodromeV2,
+    VelodromeSlipstream,
+    AaveV2,
+    AaveV3,
+    AaveV4,
+    MoonwellCore,
+    MoonwellMetaMorpho,
+    BeefyV7,
+    BeefyClm,
+    PendleV4,
+    SpectraV2,
+    MakinaMachine,
+    UniswapV2,
+    UniswapV3,
+    UniswapV4,
+    // Tier 2 & 3 Archetype-Shared Production Adapters
+    GenericErc4626(ProtocolId),
+    MorphoBlue,
+    CurveStableSwapNg,
+    CurveCryptoSwap,
+    BalancerV2,
+    BalancerV3,
+    LidoStaking,
+    CompoundV3Comet,
+    FluidVault,
+    EulerV2Evk,
+    ConvexStaking,
+    AuraStaking,
+    SiloIsolated,
+    GearboxCreditAccount,
+    MaverickV2,
+}
+```
+
+Every `ProtocolAdapter` variant implements deterministic, zero-allocation methods returning `Result<_, ProtocolError>` (never panicking):
+- `build_action(&self, req: &ActionRequest, ctx: &AdapterContext) -> Result<ActionExpansion, ProtocolError>` — emits typed domain `ActionExpansion` templates (abstract call steps, allowance requirements, recipient pins, and slippage/deadline bounds) lowered into `hpm-execution-ir` / executable bytes by `hpm-flow` and `hpm-lowering`.
+- `decompose_position(&self, pos: &RawPositionState, snap: &SnapshotHeader) -> Result<PositionDecomposition, ProtocolError>` — decomposes onchain balances/NFTs/shares into `YieldComponentKind` buckets (`Principal`, `NativeYield`, `SwapFees`, `IncentiveEmissions`, `BorrowInterestPaid`, `ProtocolFeesPaid`, `GasFeesPaid`, `PriceMoveAndIl` — aligned 1:1 with `SPEC-04 §2.2`) and unique custody-root claims for `hpm-accounting` (preventing double-counting per Failure Case #9).
+- `discover_positions(&self, owner: Address, rpc: &BatchReadPlan) -> Result<DiscoveryProbeSpec, ProtocolError>` — emits batched `Multicall3` probes and bounded log topic filters to discover ANY arbitrary address's current or historical positions via eRPC (zero hardcoding!).
+
+---
+
+## 4. Deep Tier-1 Protocol Integration Specifications (All 11 Mandatory Protocols)
+
+All contract addresses below are **live-verified via `cast codehash`** in [`contracts/manifest.toml`](../../contracts/manifest.toml) (Ethereum block `26514793`, Base block `63456538`, Optimism block `160141453`, Arbitrum block `528320845`).
+
+### 4.1 WETH (Wrapped Ether — Mainnet & Base)
+- **Deployments**: Mainnet `0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2` (`abis/weth/WETH9.json`, 16 entries); Base `0x4200000000000000000000000000000000000006` (OP Stack predeploy).
+- **Actions**: `deposit()` payable (ETH -> WETH 1:1, exact zero slippage); `withdraw(uint256 wad)` (WETH -> ETH, requires recipient capable of receiving native ETH via `receive()`).
+- **Invariants**: `AssetId::Native(chain)` and `AssetId::Erc20(chain, WETH)` are strictly distinct types. Auto-wrapping occurs ONLY via an explicit flow-graph edge emitted by `hpm-flow` and charged gas (`~45k` gas). Native ETH gas reserve is ring-fenced before any `deposit()` amount is sized.
+
+### 4.2 Aerodrome (Base: v2 Volatile/Stable + Slipstream CL + Gauges/Voter)
+- **Deployments (Base `8453`)**:
+  - `FactoryRegistry`: `0x5C3F18F06CC09CA1910767A34a20F771039E37C0` (enumerates active v2 + Slipstream factories via `poolFactories()`).
+  - v2 `PoolFactory`: `0x420DD381b31aEf6683db6B902084cB0FFECe40Da` (pool impl `0xA4e46b4f...`); v2 `Router`: `0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43`; `Voter`: `0x16613524e02ad97eDfeF371bC883F2F5d6C480A5`.
+  - Slipstream `CLFactory` v1: `0x5e7BB104d84c7CB9B682AaC2F3d509f5F406809A` (pool impl `0xeC8E5342...`) & v2: `0xf8f2eB4940CFE7d13603DDDD87f123820Fc061Ef`; `CLNonfungiblePositionManager`: `0x827922686190790b37229fd06084350E74485b72`; `CLSwapRouter`: `0xBE6D8f0d05cC4be24d5167a3eF062215bE6D18a5`.
+- **v2 AMM Actions & Math**:
+  - Volatile pools satisfy $x \cdot y \ge k$; Stable pools satisfy $x^3 y + y^3 x \ge k$ in 18-decimal normalized units (using pool `decimals0`, `decimals1`).
+  - `deposit`: `approve` token0/token1 -> `Router.addLiquidity(tokenA, tokenB, stable, amountADesired, amountBDesired, amountAMin, amountBMin, to, deadline)` -> optional `Gauge.deposit(lpAmount)` (returns fungible ERC-20 LP token or staked gauge balance).
+  - `claim`: `Gauge.getReward(account)` -> yields `AERO` incentive emission (strictly tagged `YieldComponentKind::IncentiveEmissions`, never mixed with LP swap fees!).
+- **Slipstream CL Actions & Strict NFT Composability Guard**:
+  - `deposit`: `CLNonfungiblePositionManager.mint(MintParams { token0, token1, tickSpacing, tickLower, tickUpper, amount0Desired, amount1Desired, amount0Min, amount1Min, recipient, deadline, sqrtPriceX96 })` -> returns `tokenId: uint256` (ERC-721 NFT) -> optional `CLGauge.deposit(tokenId)`.
+  - `update` (tick range rebalance): `CLGauge.withdraw(tokenId)` (if staked) -> `decreaseLiquidity(liquidity)` -> `collect(MAX, MAX)` -> `burn(tokenId)` -> convex swap excess token0/token1 -> `mint(newTickLower, newTickUpper, ...)` -> `CLGauge.deposit(newTokenId)`.
+  - `withdraw`: `CLGauge.withdraw(tokenId)` -> `decreaseLiquidity` -> `collect`. Note: when staked in an Aerodrome CL Gauge, **100% of swap fees go to veAERO voters** and LPs receive **AERO emissions only**; when unstaked, LPs earn swap fees (`tokensOwed0/1`) and zero AERO. `decompose_position` models this toggle explicitly!
+  - **CRITICAL COMPOSABILITY RULE (GPT-6.2 Failure Case #4)**: An Aerodrome Slipstream CL position is a **non-fungible ERC-721 NFT (`PositionKind::ConcentratedNft`)** — it CANNOT be passed directly into a fungible ERC-20 wrapper or Pendle SY! Nested `WETH -> wstETH -> Aerodrome -> Pendle` flows MUST either (a) use an **Aerodrome v2 fungible LP token** (with a verified Pendle SY supporting that v2 LP), OR (b) wrap the Slipstream position through a verified **fungible ERC-20 vault wrapper** (e.g. **Beefy CLM `BeefyVaultConcLiq`**) whose share token is accepted by the target SY. Attempting to pass a raw `ConcentratedNft` into an `Erc20Fungible` slot fails statically at `hpm check` with `E3023` (`IncompatibleReceiptStandard`, alongside `E3020` `AssetMismatch` for cross-chain/wrong-asset substitutions per `SPEC-01`).
+
+### 4.3 Velodrome (Optimism / Superchain: v2 + Slipstream CL)
+- **Deployments (Optimism `10`)**: v2 `PoolFactory` `0xF1046053aa5682b4F9a81b5481394DA16BE5FF5a`, v2 `Router` `0xa062aE8A9c5e11aaA026fc2670B0D65cCc8B2858`, `Voter` `0x41C914ee0c7E1A5edCD0295623e6dC557B5aBf3C`, Slipstream `CLFactory` `0xCc0bDDB707055e04e497aB22a59c2aF4391cd12F`, `CLNonfungiblePositionManager` `0x416b433906b1B72FA758e166e239c43d68dC6F29`, `UniversalRouter` `0x01D40099fCD87C018969B0e8D4aB1633Fb34763C`.
+- **Implementation**: Shares the exact `SolidlyAmm` and `ClmmSolidly` mathematical & action-lowering kernels with Aerodrome, parameterized strictly by `(chain_id = 10, manifest_ids, reward_token = VELO)`. Applies the identical ERC-721 Slipstream NFT composability guard.
+
+### 4.4 Aave v2, Aave v3, and Aave v4 (Ethereum Mainnet & Base)
+- **Aave v2 (Mainnet `1` — Legacy Exit/Maintenance)**:
+  - `LendingPool`: `0x7d2768dE32b0b80b7a3454c06BdAc94A69DDc7A9` (EIP-1967 impl `0x02D84abD...`).
+  - Actions: `deposit(asset, amount, onBehalfOf, 0)`, `withdraw(asset, amount, to)`, `borrow(asset, amount, interestRateMode=2, 0, onBehalfOf)`, `repay(asset, amount, rateMode=2, onBehalfOf)`. Supports legacy migration out of v2 into v3/v4.
+- **Aave v3 (Mainnet `1` & Base `8453`)**:
+  - Mainnet: `Pool` `0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2` (impl `0x4295Fe69...`), `PoolAddressesProvider` `0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e`, `PoolDataProvider` `0x0a16f2FCC0D44FaE41cc54e079281D84A363bECD`, `AaveOracle` `0x54586bE62E3c3580375aE3723C145253060Ca0C2`.
+  - Base: `Pool` `0xA238Dd80C259a72e81d7e4664a9801593F98d1c5` (impl `0xf248Dd0A...`), `PoolAddressesProvider` `0xe20fCBdBfFC4Dd138cE8b2E6FBb6CB49777ad64D`, `PoolDataProvider` `0x0F43731EB8d45A581f4a36DD74F5f358bc90C73A`, `AaveOracle` `0x2Cc0Fc26eD4563A5ce5e8bdcfe1A2878676Ae156`.
+  - Actions: `supply`, `withdraw`, `borrow` (variable rate mode `2`), `repay`, `setUserUseReserveAsCollateral`, `setUserEMode(categoryId)`, `flashLoanSimple`.
+  - Risk & Accounting: Tracks scaled aToken balance (`scaledBalance * liquidityIndex / 1e27`) as `Principal + NativeYield`, variable debt (`scaledDebt * variableBorrowIndex / 1e27`) as negative liability, and enforces `post_tx_health_factor >= mandate.min_health_factor` both pre-trade (REVM) and via onchain guard where supported.
+- **Aave v4 (Ethereum Mainnet `1` — Hub & Spoke Architecture)**:
+  - **Live Verified Deployments**:
+    - Liquidity Hubs: `Core Hub` `0xCca852Bc40e560adC3b1Cc58CA5b55638ce826c9` (impl `0xfE89fd96...`, 118 ABI entries), `Plus Hub` `0x06002e9c4412CB7814a791eA3666D905871E536A` (impl `0x7914A247...`), `Prime Hub` `0x943827DCA022D0F354a8a8c332dA1e5Eb9f9F931` (impl `0xe1e61cC3...`).
+    - Spokes: `Bluechip Spoke` `0x973a023A77420ba610f06b3858aD991Df6d85A08` (impl `0x7a603B73...`, 123 ABI entries), `Ethena Correlated Spoke` `0x58131E79531caB1d52301228d1f7b842F26B9649` (impl `0x0dA22813...`).
+  - **Architecture Semantics**:
+    - Assets reside in unified **Liquidity Hubs** (`IHub`), which manage global `addedShares`, `drawnShares`, `drawnIndex`, `premiumShares`, and spoke credit lines (`SpokeData.drawCap`, `addCap`).
+    - Users interact ONLY through specialized **Spokes** (`ISpoke`) — or authorized **Position Managers** (`setUserPositionManager`) — via `supply(reserveId, amount, onBehalfOf)`, `withdraw(reserveId, amount, onBehalfOf)`, `borrow(reserveId, amount, onBehalfOf)`, `repay(reserveId, amount, onBehalfOf)`, `setUsingAsCollateral(reserveId, usingAsCollateral, onBehalfOf)`, and `updateUserDynamicConfig(onBehalfOf)`.
+    - **Dynamic Risk Premiums & Health Factor**: Aave v4 computes per-user collateral-weighted **risk premiums** (`userRiskPremium`) applied on top of Hub base borrow rate, and exposes `getUserAccountData(user)` directly on each `Spoke`. `hpm-protocols` models each `(hub, spoke, reserve_id)` triple distinctly and enforces `healthFactor >= min_hf` and `spoke_draw_cap` headroom before lowering!
+
+### 4.5 Moonwell (Base: Core Comptroller/mTokens + MultiRewardDistributor + MetaMorpho Vaults)
+- **Deployments (Base `8453`)**:
+  - `Comptroller` (Unitroller): `0xfBb21d0380beE3312B33c4353c8936a0F13EF26C` (impl `0x73D8A3bF...`, 76 ABI entries).
+  - Core mTokens (`MErc20Delegator`): `mWETH` `0x628ff693426583D9a7FB391E54366292F509D457` (impl `0x2dc66C40...`), `mUSDC` `0xEdc817A28E8B93B03976FBd4a3dDBc9f7D176c22`.
+  - `MultiRewardDistributor`: `0xe9005b078701e2A0948D2EaC43010D35870Ad9d2` (impl `0xdC649f4f...`, 50 ABI entries).
+  - Curated MetaMorpho ERC-4626 Vaults: `Flagship ETH (mwETH)` `0xa0E430870c4604CcfC7B38Ca7845B1FF653D0ff1` (159 ABI entries), `Flagship USDC (mwUSDC)` `0xc1256Ae5FF1cf2719D4937adb3bbCCab2E00A2Ca`.
+- **Actions**:
+  - Core markets: `approve` -> `mToken.mint(mintAmount)` (+ `Comptroller.enterMarkets([mToken])` if collateral), `mToken.borrow(borrowAmount)`, `mToken.repayBorrow(repayAmount)`, `mToken.redeem(redeemTokens)` / `redeemUnderlying(redeemAmount)`, `Comptroller.claimReward(holder)`. Note Compound v2 integer error codes (`uint256` return `0 == NO_ERROR` — adapter MUST check return code `== 0`, NEVER ignore non-reverting non-zero error codes!).
+  - MetaMorpho vaults: Standard ERC-4626 `deposit`/`withdraw`/`redeem` with `maxWithdraw`/`maxRedeem` liquidity cap checks (which reflect available unborrowed Morpho Blue market liquidity).
+
+### 4.6 Beefy (VaultV7 Auto-Compounders + BeefyCLM Cowcentrated Vaults)
+- **Deployments (Base `8453` reference instances)**:
+  - `BeefyVaultV7`: EIP-1167 clones of `0x9818dF1Bdce8D0E79B982e2C3a93ac821b3c17e0` (36 ABI entries; sample `0x0B0793fB...`).
+  - `BeefyVaultConcLiq` (CLM): EIP-1167 clones of `0x6F9989a4D84edb5068bD37Ee8c55C6E97d00c723` (42 ABI entries; sample `0x1C787705...`); `BeefyCLMStrategy` Beacon impl `0x0974AB97...` (113 ABI entries).
+- **Actions & Valuation**:
+  - **VaultV7**: `deposit(uint256 _amount)` / `depositAll()`, `withdraw(uint256 _shares)` / `withdrawAll()`. Underlying claim = `shares * getPricePerFullShare() / 1e18` (checked `mul_div`). Optional withdrawal fee read from `strategy().withdrawalFee()` (`MAX = 10_000`) is deducted in realizable unwind valuation!
+  - **BeefyCLM (Cowcentrated)**: Dual-asset deposit via `previewDeposit(amount0, amount1)` -> `deposit(amount0, amount1, minShares)` returning **fungible ERC-20 `mooCow` shares**; `withdraw(shares, minAmount0, minAmount1)` returning `(amount0, amount1)`. Crucially, BeefyCLM converts non-fungible Aerodrome/Uniswap CL positions into fungible ERC-20 shares (`PositionKind::VaultShare`), enabling safe downstream composition (e.g., Beefy VaultV7 reward pool staking or ERC-4626 wrappers).
+
+### 4.7 Pendle (Router v4 Diamond, Market v3/v6, SY, PT, YT, Oracle)
+- **Deployments (Mainnet `1` & Base `8453`)**:
+  - `PendleRouterV4` (EIP-2535 Diamond Proxy): `0x888888888889758F76e7103c6CbF23ABbF58F946` (same canonical address on Mainnet & Base; 86 combined ABI entries verified across 5 live facets: `ActionAddRemoveLiqV3`, `ActionSwapPTV3`, `ActionSwapYTV3`, `ActionMiscV3`, `ActionSimple`).
+  - `MarketFactory`: Mainnet v3 `0x1A6fCc85557BC4fB7B534ed835a03EF056552D52`, v6 `0x6d247b1c044fA1E22e6B04fA9F71Baf99EB29A9f`; Base v6 `0x81E80A50E56d10C501fF17B5Fe2F662bd9EA4590`.
+  - `PendlePYLpOracle`: `0x5542be50420E88dd7D5B4a3D488FA6ED82F6DAc2` (Mainnet & Base, impl `0x93e832Ee...`).
+  - Verified live instance ABIs: `PendleMarketV3.json` (53 entries), `PendleStandardizedYield.json` (63 entries), `PendlePrincipalToken.json` (23 entries), `PendleYieldToken.json` (50 entries).
+- **Actions & Maturity State Machine**:
+  - **Pre-Maturity (`block.timestamp < market.expiry()`)**:
+    - `swapExactTokenForPt` / `swapExactPtForToken` (using offchain-solved `ApproxParams` bracket bounds computed in `hpm-protocols` via logit AMM inversion — NEVER hardcoding unbounded `ApproxParams(0, MAX)` that wastes gas or reverts!).
+    - `addLiquidityDualSyAndPt` / `addLiquiditySingleToken` (with `LimitOrderData` empty unless explicit signed order provided), `removeLiquiditySingleToken` / `removeLiquidityDualSyAndPt`.
+    - `mintPyFromToken` / `redeemPyToToken` (1 SY <-> `pyIndex` PT + `pyIndex` YT).
+    - `claim`: `redeemDueInterestAndRewards(user, sys[], yts[], markets[])` — cleanly separates YT accrued interest (`NativeYield`) from PENDLE/protocol rewards (`IncentiveEmissions`).
+  - **Post-Maturity (`block.timestamp >= market.expiry()`)**:
+    - Market swaps halt (logit AMM frozen at expiry); adapter automatically switches `withdraw` on PT positions to `redeemPyToToken` (PT-only redemption at `1 PT -> 1/pyIndexStored SY -> underlying`) and LP positions to `removeLiquiditySingleToken` / `removeLiquidityDualSyAndPt` + PT redemption.
+
+### 4.8 Spectra (PrincipalToken, YieldToken, Curve Pool, Router, Registry)
+- **Deployments**:
+  - Mainnet `1`: `SpectraRouter` `0xC03309DE321A4D3df734F5609B80cC731ae28e6D` (11 entries), `SpectraRegistry` `0x4973b53b300d64ab72147EFF8C9d962f6b1dA02e` (impl `0x0B26d048...`, 53 entries).
+  - Base `8453`: `SpectraRouter` `0xC03309DE321A4D3df734F5609B80cC731ae28e6D`, `SpectraRegistry` `0x786Da12e9836a9ff9b7d92e8bac1C849e2ACe378`, `PrincipalToken` Beacon impl `0xcBE00E807E49df75aA4d4557eBA083a34cC149DE` (125 ABI entries).
+- **Architecture & Actions**:
+  - Spectra wraps any ERC-4626 interest-bearing token (`IBT`) into `PT` + `YT` via `PrincipalToken.depositIBT(ibts, ptReceiver, ytReceiver)` (or directly from underlying asset via `deposit(assets, ...)`), and trades `IBT <-> PT` inside dedicated **Curve CryptoSwap/NG pools** (`exchange(0, 1, dx, min_dy, use_eth, receiver)`).
+  - `SpectraRouter.execute(bytes commands, bytes[] inputs, uint256 deadline)` batches multi-step wrapping, Curve pool swapping, LP additions, and maturity redemptions atomically.
+  - Adapter enforces explicit pre- vs post-maturity transitions (`pt.maturity()`), accounts for Spectra's `getIBTRate()` yield index updates (`updateYield()`), and separates YT claimable yield (`claimYield`) from Curve LP fees.
+
+### 4.9 Makina (Machine, Caliber / MakinaVM, Depositor, Redeemer, SecurityModule & Pre-Makina Medici Interop)
+- **Deployments (Ethereum Mainnet `1` — Live Dialectic ETH Machine Reference + Global Registry)**:
+  - `HubPeripheryRegistry`: `0xc0109106a2E119087a5739c9532ec7e1B039EE05`.
+  - `Machine` (DETH): `0x0447D0aD7FD6a3409B48Ecbb9DDB075C1e11D735` (Beacon impl `0x6A759cae...`, 165 ABI entries).
+  - `Caliber` (MakinaVM Hub Engine): `0xD1A2d9DF5db842DA2Ee81075Fa441602B2352915` (Beacon impl `0xe5504cf0...`, 122 ABI entries).
+  - `Depositor`: `0x9662d85fdBc68F2218974aabdcdE5e61B59132B0` (impl `0xf3448437...`, 27 entries); `Redeemer`: `0xE44b62dD3F6379D6d14c38081fe1499D1a56250F` (impl `0x18A68A9E...`, 73 entries); `SecurityModule`: `0x3147675eF8cCA992184CaF2D6c6ecFBd81c39347` (impl `0x539FABBB...`, 69 entries).
+- **Dual Role in HCL Position Manager**:
+  1. **As a Target DeFi Protocol (Vault / Staking Position)**: Users deposit accounting assets (`WETH`/`WBTC`/`USDC`) via `Depositor` -> `Machine` shares, redeem via `Redeemer` (respecting epoch/async redemption queues), and optionally stake Machine shares into `SecurityModule` (explicitly modeling cooldown NFT `SMCooldownReceipt` lockups as `ValuationOutcome::Locked` during cooldown and slashing risk metadata!).
+  2. **As a Permissioned Execution Backend (`ExecutionTarget::Makina` / Legacy `Medici`)**:
+     - **Clean-Room Specification (`ADR-017`)**: Zero BUSL-1.1 code is copied from `MakinaHQ`. `hpm-lowering` emits Weiroll command words + state arrays + Merkle proofs verified against the exact deployed `Caliber` / `Executor` bytecode:
+       - **`MediciV1` Leaf Commitment** (aligned verbatim with `SPEC-02 §3.3`):
+         - `commands_hash = keccak256(abi.encodePacked(commands))`
+         - `state_hash = (bitmap == 0) ? B256::ZERO : keccak256(concat(state[i] for i where bitmap & (1u128 << (127 - i)) != 0))` (MSB-first `uint128` bitmap; explicit bounds check `state.len() <= 128` preventing shift underflow)
+         - `leaf = keccak256(commands_hash || state_hash || abi.encode(uint128(bitmap)))` (note: onchain `Executor.sol` hashes this preimage once more on OpenZeppelin `MerkleProof.verify` lookup, matching the tree builder's leaf-hashing stage).
+       - **`MakinaCoreV2` (`Caliber.sol`) / `MakinaX` Instruction Hashing**: Hashes commands, masked state, position & token metadata, and instruction type using the exact **double-hashed Merkle leaf** + MSB-first bitmap verified against deployed golden vectors (`E5015` if leaf proof does not match active onchain root fetched via eRPC).
+       - **Mandatory Encoding Invariants**: (i) NEVER match checked bits by byte-value equality — track bitmask strictly by SSA state-slot index; (ii) NEVER splice base-10 slot indices into hex strings; (iii) NEVER allow Enso Weiroll unchecked raw-data mode where command selector fails to constrain effective calldata selector (GPT-6.2 Failure Case #3!); (iv) NEVER hardcode positional state indices without verifying the bitmap slot is explicitly declared mutable and bounds-checked.
+
+### 4.10 Uniswap v2, v3, and v4 (Mainnet & Base)
+- **Uniswap v2**: Mainnet `Factory` `0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f`, `Router02` `0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D`; Base `Factory` `0x8909Dc15e40173Ff4699343b6eB8132c65e18eC6`, `Router02` `0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24`. Standard `x * y = k` (`0.30%` fee, exact integer `getAmountOut` rounding down).
+- **Uniswap v3**: Mainnet `Factory` `0x1F98431c8aD98523631AE4a59f267346ea31F984`, `SwapRouter02` `0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45`, `NFPM` `0xC36442b4a4522E871399CD717aBDD847Ab11FE88`, `QuoterV2` `0x61fFE014bA17989E743c5F6cB21bF9697530B21e`; Base `Factory` `0x33128a8fC17869897dcE68Ed026d694621f6FDfD`, `SwapRouter02` `0x2626664c2603336E57B271c5C0b26F421741e481`, `NFPM` `0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1`, `QuoterV2` `0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a`. Supports `deposit` (`mint` / `increaseLiquidity`), `update` (range rebalance), `withdraw` (`decreaseLiquidity` + `collect`), `claim` (`collect` fees only).
+- **Uniswap v4 (Singleton + Hooks + Flash Accounting)**:
+  - Mainnet `1`: `PoolManager` `0x000000000004444c5dc75cB358380D2e3dE08A90` (59 entries), `PositionManager` `0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e` (74 entries), `StateView` `0x7fFE42C4a5DEeA5b0feC41C94C136Cf115597227` (13 entries), `Quoter` `0x52F0E24D1c21C8A0cB1e5a5dD6198556BD9E1203` (17 entries), `UniversalRouter` `0x66a9893cC07D91D95644AEDD05D03f95e1dBA8Af` (45 entries), `Permit2` `0x000000000022D473030F116dDEE9F6B43aC78BA3`.
+  - Base `8453`: `PoolManager` `0x498581fF718922c3f8e6A244956aF099B2652b2b`, `PositionManager` `0x7C5f5A4bBd8fD63184577525326123B519429bDc`, `StateView` `0xA3c0c9b65baD0b08107Aa264b0f3dB444b867A71`, `Quoter` `0x0d5e0F971ED27FBfF6c2837bf31316121532048D`, `UniversalRouter` `0x6fF5693b99212Da76ad316178A184AB56D299b43`.
+  - **Keying & State Hydration**: Pools are keyed by full `PoolKey { currency0, currency1, fee, tickSpacing, hooks }` -> `PoolId = keccak256(abi.encode(PoolKey))`. State is hydrated via `StateView.getSlot0(poolId)`, `getLiquidity(poolId)`, `getTickBitmap(poolId, wordPos)`, and `getTickInfo(poolId, tick)` (reading `PoolManager` via `extsload` in batched `Multicall3` calls). Native ETH is represented natively as `Currency(address(0))`!
+  - **Hook Safety Policy (Mandatory per GPT-6.2 Advisory)**:
+    - Hook permissions are encoded in the lowest 14 bits of the `hooks` address (`BEFORE_SWAP_RETURNS_DELTA_FLAG`, `AFTER_SWAP_RETURNS_DELTA_FLAG`, etc.).
+    - Every v4 pool is classified into a closed `HookPolicy` enum:
+      1. `Hookless` (`hooks == address(0)` and `fee & DYNAMIC_FEE_FLAG == 0`): Fully modeled analytically by exact CLMM tick walk.
+      2. `AllowlistedDeterministicHook(HookId)`: Verified codehash + known mathematical fee/curve model (e.g., audited dynamic-fee oracle hook).
+      3. `SimulationBoundedHook`: Non-return-delta or bounded-delta hook; NEVER trusted from reserve math alone — candidate must pass local REVM simulation measuring exact recipient deltas and gas.
+      4. `DeniedHook`: Unverified bytecode or arbitrary `beforeSwapReturnDelta`/`afterSwapReturnDelta` hook not on allowlist -> excluded from convex router (`RoaringBitmap` hook-safe filter) unless explicitly pinned by user HCL with strict postcondition limits.
+
+---
+
+## 5. Comprehensive Top-50 DeFi Protocol Catalog
+
+| # | Protocol | Tier | Primary Chains | Archetype | Position Unit | Supported Verbs | Yield / Accounting Separation |
+|---:|---|---:|---|---|---|---|---|
+| 1 | **WETH9** | 1 | ETH, Base, OP, Arb | `WrappedNative` | ERC-20 | `deposit`, `withdraw` | 1:1 native ETH parity |
+| 2 | **Aerodrome v2** | 1 | Base | `SolidlyAmm` + `Ve33GaugeVoter` | ERC-20 LP / Gauge | `deposit`, `withdraw`, `swap`, `claim` | LP fees (unstaked) vs AERO emissions (staked) |
+| 3 | **Aerodrome Slipstream** | 1 | Base | `ClmmSolidly` | ERC-721 NFT | `deposit`, `update`, `withdraw`, `swap`, `claim` | Swap fees (unstaked) vs AERO (staked); wrapper req. for SY |
+| 4 | **Velodrome v2** | 1 | OP, Superchain | `SolidlyAmm` + `Ve33GaugeVoter` | ERC-20 LP / Gauge | `deposit`, `withdraw`, `swap`, `claim` | LP fees vs VELO emissions |
+| 5 | **Velodrome Slipstream** | 1 | OP, Superchain | `ClmmSolidly` | ERC-721 NFT | `deposit`, `update`, `withdraw`, `swap`, `claim` | Swap fees vs VELO emissions |
+| 6 | **Aave v2** | 1 | ETH | `LendingPool` | Rebasing aToken + Debt | `deposit`, `withdraw`, `borrow`, `repay` | Scaled index yield vs borrow cost |
+| 7 | **Aave v3** | 1 | ETH, Base, OP, Arb | `LendingPool` | Rebasing aToken + Debt | `deposit`, `withdraw`, `borrow`, `repay`, `claim` | Supply index, eMode, RewardsController |
+| 8 | **Aave v4** | 1 | ETH | `LendingLiquidityHub` | Hub/Spoke Shares + Debt | `deposit`, `withdraw`, `borrow`, `repay`, `update` | Drawn shares, dynamic risk premium, spoke caps |
+| 9 | **Moonwell Core** | 1 | Base, OP | `CompoundV2Lending` | cToken/mToken + Debt | `deposit`, `withdraw`, `borrow`, `repay`, `claim` | Exchange-rate accrual + WELL/OP distributor |
+| 10 | **Moonwell MetaMorpho** | 1 | Base | `Erc4626Vault` | ERC-4626 Shares | `deposit`, `withdraw`, `claim` | Vault PPS + Merkl/Morpho incentives |
+| 11 | **Beefy Vault v7** | 1 | Base, ETH, OP, Arb | `AutoCompounderVault` | ERC-20 `moo` Shares | `deposit`, `withdraw` | Auto-compounded PPS minus withdrawal fee |
+| 12 | **Beefy CLM** | 1 | Base, OP, Arb | `CowcentratedClmVault` | ERC-20 `mooCow` Shares | `deposit`, `withdraw`, `claim` | Fungible CLMM wrapper + reward pool |
+| 13 | **Pendle v3/v4** | 1 | ETH, Base, Arb | `YieldTokenization` | SY / PT / YT / LP | `deposit`, `withdraw`, `swap`, `claim` | Implied fixed yield, YT accrued interest, PENDLE |
+| 14 | **Spectra v2** | 1 | ETH, Base, Arb | `YieldTokenization` | IBT / PT / YT / Curve LP | `deposit`, `withdraw`, `swap`, `claim` | IBT rate accrual, YT claimable yield, Curve fees |
+| 15 | **Makina Finance** | 1 | ETH (Hub), Base/L2 (Spokes) | `MakinaVaultMachine` | Machine Shares / SM Stake | `deposit`, `withdraw`, `update` | Share price oracle + SM staking fee share / cooldown |
+| 16 | **Uniswap v2** | 1 | ETH, Base, OP, Arb | `ConstantProductAmm` | ERC-20 LP | `deposit`, `withdraw`, `swap` | 0.30% LP fee accrued in k |
+| 17 | **Uniswap v3** | 1 | ETH, Base, OP, Arb | `ClmmV3` | ERC-721 NFT | `deposit`, `update`, `withdraw`, `swap`, `claim` | Uncollected `tokensOwed0/1` swap fees |
+| 18 | **Uniswap v4** | 1 | ETH, Base, OP, Arb | `SingletonHookAmm` | ERC-721 NFT / ERC-6909 | `deposit`, `update`, `withdraw`, `swap`, `claim` | Hook-classified fees + PoolManager singleton |
+| 19 | **Morpho Blue** | 2 | ETH, Base | `SingletonLending` | Market Shares (Supply/Borrow) | `deposit`, `withdraw`, `borrow`, `repay` | Isolated LLTV markets, IRM rate, zero cross-collateral |
+| 20 | **MetaMorpho (Steakhouse/Gauntlet)** | 2 | ETH, Base | `Erc4626Vault` | ERC-4626 Shares | `deposit`, `withdraw`, `claim` | Multi-market allocated yield + MORPHO rewards |
+| 21 | **Curve StableSwap-NG** | 2 | ETH, Base, OP, Arb | `StableSwapNg` | ERC-20 LP / Gauge | `deposit`, `withdraw`, `swap`, `claim` | Virtual price appreciation + CRV gauge emissions |
+| 22 | **Curve CryptoSwap (Two/TriCrypto-NG)** | 2 | ETH, Base, Arb | `CryptoSwapAmm` | ERC-20 LP / Gauge | `deposit`, `withdraw`, `swap`, `claim` | Dynamic fee rebalance profit + CRV |
+| 23 | **Balancer v2** | 2 | ETH, Base, OP, Arb | `WeightedVaultAmm` | BPT ERC-20 | `deposit`, `withdraw`, `swap` | Swap fees + boosted rate providers |
+| 24 | **Balancer v3** | 2 | ETH, Base | `WeightedVaultAmm` | BPT ERC-20 (Transient Vault) | `deposit`, `withdraw`, `swap` | Singleton vault + ERC-4626 buffered pools + hooks |
+| 25 | **Lido (stETH / wstETH)** | 2 | ETH, Base, OP, Arb | `LiquidStakingRestaking` | Rebasing stETH / Non-rebasing wstETH | `deposit`, `withdraw`, `swap` | Beacon staking yield via `stEthPerToken()` |
+| 26 | **Spark (SparkLend & sUSDS/sDAI)** | 2 | ETH, Base | `LendingPool` + `Erc4626Vault` | spToken / ERC-4626 | `deposit`, `withdraw`, `borrow`, `repay` | SSR/DSR continuous accrual |
+| 27 | **Compound v3 (Comet)** | 2 | ETH, Base, OP, Arb | `CompoundV3Comet` | Principal Balance + Collateral | `deposit`, `withdraw`, `borrow`, `repay`, `claim` | Base rate index + COMP rewards |
+| 28 | **Fluid (Instadapp Lending & DEX)** | 2 | ETH, Base, Arb | `Erc4626Vault` + `LendingPool` | fToken / Vault NFT | `deposit`, `withdraw`, `borrow`, `repay`, `swap` | Smart collateral/debt trading fee offset |
+| 29 | **Euler v2 (EVK + EVC)** | 2 | ETH, Base | `VaultLending` | ERC-4626 eVault + Debt | `deposit`, `withdraw`, `borrow`, `repay` | EVC batch-deferred health checks |
+| 30 | **Sky / Maker (USDS / sUSDS)** | 2 | ETH, Base | `Erc4626Vault` | ERC-4626 sUSDS | `deposit`, `withdraw` | Sky Savings Rate (`chi` accumulator) |
+| 31 | **Ethena (USDe / sUSDe)** | 2 | ETH, Base (bridged) | `Erc4626Vault` | ERC-4626 sUSDe + Cooldown | `deposit`, `withdraw` | Staking yield; cooldown -> `ValuationOutcome::Locked` |
+| 32 | **Ether.fi (eETH / weETH)** | 2 | ETH, Base, Arb | `LiquidStakingRestaking` | Non-rebasing weETH | `deposit`, `withdraw`, `swap` | ETH staking + EigenLayer restaking yield |
+| 33 | **Rocket Pool (rETH)** | 2 | ETH, Base, OP, Arb | `LiquidStakingRestaking` | Non-rebasing rETH | `deposit`, `withdraw`, `swap` | `getExchangeRate()` staking appreciation |
+| 34 | **Coinbase Wrapped (cbETH / cbBTC)** | 2 | ETH, Base | `LiquidStakingRestaking` | ERC-20 | `swap` (cbETH rate oracle) | cbETH `exchangeRate()` vs spot swap spread |
+| 35 | **Usual (USD0 / USD0++)** | 2 | ETH | `Erc4626Vault` | Bond Token USD0++ | `deposit`, `withdraw`, `claim` | T-Bill yield + USUAL emissions; floor vs exit price |
+| 36 | **Lombard (LBTC)** | 2 | ETH, Base | `LiquidStakingRestaking` | ERC-20 LBTC | `deposit`, `swap` | Babylon BTC staking yield |
+| 37 | **Convex Finance** | 2 | ETH, Arb | `Ve33GaugeVoter` | Staked Curve LP | `deposit`, `withdraw`, `claim` | Boosted CRV + CVX + extra reward tokens |
+| 38 | **Aura Finance** | 2 | ETH, Base, OP, Arb | `Ve33GaugeVoter` | Staked BPT | `deposit`, `withdraw`, `claim` | Boosted BAL + AURA emissions |
+| 39 | **Yearn v3** | 2 | ETH, Base, Arb | `Erc4626Vault` | ERC-4626 yVault | `deposit`, `withdraw` | Multi-strategy allocator PPS |
+| 40 | **Frax (sfrxETH / Fraxlend / sFRAX)** | 2 | ETH, Arb | `Erc4626Vault` + `VaultLending` | ERC-4626 / Pair Shares | `deposit`, `withdraw`, `borrow`, `repay` | Isolated lending pairs + staking vaults |
+| 41 | **Silo Finance (v1/v2)** | 3 | ETH, Arb | `VaultLending` | Isolated Silo Shares | `deposit`, `withdraw`, `borrow`, `repay` | Isolated bridge-asset risk silos |
+| 42 | **Gearbox v3** | 3 | ETH, Arb | `VaultLending` | Diesel ERC-4626 + Credit Account | `deposit`, `withdraw`, `borrow`, `repay` | Passive pool yield + leveraged Credit Accounts |
+| 43 | **Maverick v2** | 3 | ETH, Base | `ClmmV3` | Bin Liquidity / Boosted Pos | `deposit`, `update`, `withdraw`, `swap` | Directional moving-bin liquidity |
+| 44 | **PancakeSwap v3** | 3 | ETH, Base, Arb | `ClmmV3` | ERC-721 NFT | `deposit`, `update`, `withdraw`, `swap`, `claim` | V3-compatible ticks + MasterChef v3 CAKE |
+| 45 | **SushiSwap (v2 / v3 / RouteProcessor)** | 3 | ETH, Base, OP, Arb | `ConstantProductAmm` + `ClmmV3` | LP / NFT | `deposit`, `withdraw`, `swap` | Swap fees |
+| 46 | **Seamless Protocol** | 3 | Base | `LendingPool` + `Erc4626Vault` | aToken / ILM Vault | `deposit`, `withdraw`, `borrow`, `repay`, `claim` | Aave v3 fork on Base + SEAM emissions + ILM |
+| 47 | **Extra Finance** | 3 | Base, OP | `VaultLending` | Lending Reserve + Lev Farm | `deposit`, `withdraw`, `claim` | Aerodrome/Velodrome leveraged yield lending |
+| 48 | **Curve LlamaLend (crvUSD)** | 3 | ETH, Arb | `VaultLending` | LLAMMA Collateral / Vault | `deposit`, `withdraw`, `borrow`, `repay` | Soft-liquidation band conversion accounting |
+| 49 | **Gyroscope (E-CLP on Balancer)** | 3 | ETH, Base, OP, Arb | `WeightedVaultAmm` | BPT ERC-20 | `deposit`, `withdraw`, `swap` | Asymmetric elliptic concentrated stable curve |
+| 50 | **Across v3 / CCTP v2 / Stargate v2 / CCIP** | 1 | ETH, Base, OP, Arb | `CrossChainBridge` | In-Flight Bridge Intent | `bridge` | Source lock/burn -> dest settlement saga (SPEC-07) |
+
+---
+
+## 6. Generalized RPC-Only Position Discovery (Supporting Arbitrary Wallets & Held-Out Analytics)
+
+To support both live portfolio snapshots (`hpm status`) and historical time-series analytics (`hpm analyze --address <addr> --from <ts> --to <ts>`) for **any arbitrary EVM address** — including the held-out benchmark addresses without any address-specific logic — `hpm-protocols` implements a 100% general, deterministic discovery pipeline over `erpc`:
+
+1. **Bounded Event Footprint Scan (`eth_getLogs` via `hpm-rpc`)**:
+   - Scans `Transfer(address indexed from, address indexed to, uint256 value/tokenId)` logs where `topic1 == owner || topic2 == owner` across chunked block ranges (`<= 1,000` blocks per public RPC chunk, permanently cached once finalized in `erpc` + `redb`), PLUS protocol-specific deposit/borrow/mint topics (`Aave Supply/Borrow`, `AaveV4 Supply/Borrow`, `Morpho Supply/Borrow`, `Moonwell Mint/Borrow`, `Aerodrome/Velodrome Gauge Deposit`, `Pendle/Spectra Mint/Swap`).
+   - Yields the complete set of touched `(chain_id, contract_address, token_id_or_market_id)` candidate positions for `owner` at any historical or latest block!
+2. **Contract Classification (`eth_getCode` + `Multicall3` Probing)**:
+   - Matches discovered contract addresses against `contracts/manifest.toml` first (exact O(1) lookup).
+   - For factory-deployed child contracts (UniV2/Aero pools, ERC-4626 vaults, Pendle markets/PT/YT, Spectra PTs, Beefy clones, Moonwell mTokens), verifies factory provenance via onchain view calls (`factory()`, `comptroller()`, `readTokens()`, `asset()`, `vault()`, `eip1167` clone impl hash) cached permanently by `(chain_id, address)`.
+3. **Historical Block State Reconstruction (`Multicall3` at Block `B`)**:
+   - Given checkpoint blocks `{B_0, B_1, ..., B_k}`, batches `balanceOf`, `positions(tokenId)`, `getUserAccountData`, `convertToAssets`, `getPricePerFullShare`, `exchangeRateStored`, `earned`, and `readState` calls via `Multicall3.aggregate3` at each historical block `B_i` routed automatically by `erpc` to verified archive upstreams.
+   - Emits normalized `PositionNode` snapshots and cash-flow lot events directly to `hpm-accounting` (`04-position-accounting.md`).
+
+---
+
+## 7. Acceptance & Security Verification Matrix
+
+| Gate ID | Failure Case / Invariant | Verification Method |
+|---|---|---|
+| `P05-01` | Manifest Integrity (`contracts/manifest.toml` & `.json`) | CI script (`cargo xtask verify-contracts`) verifies every ABI file parses as valid `alloy_json_abi::JsonAbi` and matches exact `abi_sha256`. |
+| `P05-02` | Live Onchain Bytecode & Proxy Pinning (GPT-6.2 #2) | Integration test mutates proxy impl slot in local Anvil fork -> `hpm-registry` MUST abort with `E3032` (`E3031` on direct runtime bytecode drift) before signing. |
+| `P05-03` | Economic Unit / Asset Kind Safety (GPT-6.2 #4) | Compile-time test passing Base WETH to Mainnet WETH slot (`E3020` `AssetMismatch`), or Aerodrome Slipstream ERC-721 NFT directly into Pendle SY (`E3023` `IncompatibleReceiptStandard`) -> MUST fail `hpm check`. |
+| `P05-04` | UniV4 Hook Safety Filtering | Test with unverified `BEFORE_SWAP_RETURNS_DELTA` hook -> MUST be classified `DeniedHook` and excluded from convex routing. |
+| `P05-05` | Clean-Room Makina / Medici Interop (`ADR-017`) | `cargo deny check` confirms zero BUSL-1.1 crates; golden vector tests verify MSB-first `uint128` bitmap + double-hashed leaf against live deployed `Executor`/`Caliber` bytecode in REVM. |
+| `P05-06` | Generalized Arbitrary-Address Discovery | Run discovery on fresh EOA fork + held-out benchmark addresses with static AST check confirming zero hardcoded target addresses in `crates/`. |
