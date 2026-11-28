@@ -1,0 +1,20 @@
+[package]
+name = "hpm-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "hpm"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+hpm-domain.workspace = true
+hpm-runtime.workspace = true
+miette.workspace = true
+
+[lints]
+workspace = true

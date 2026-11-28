@@ -1,0 +1,26 @@
+[package]
+name = "hpm-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hpm-accounting.workspace = true
+hpm-bridge.workspace = true
+hpm-domain.workspace = true
+hpm-exec.workspace = true
+hpm-execution-ir.workspace = true
+hpm-flow.workspace = true
+hpm-hcl.workspace = true
+hpm-indexer.workspace = true
+hpm-lowering.workspace = true
+hpm-registry.workspace = true
+hpm-routing.workspace = true
+hpm-rpc.workspace = true
+hpm-sim.workspace = true
+parking_lot.workspace = true
+
+[lints]
+workspace = true

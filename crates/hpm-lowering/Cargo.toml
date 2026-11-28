@@ -1,0 +1,15 @@
+[package]
+name = "hpm-lowering"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hpm-domain.workspace = true
+hpm-execution-ir.workspace = true
+hpm-registry.workspace = true
+
+[lints]
+workspace = true

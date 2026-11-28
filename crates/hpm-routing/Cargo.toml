@@ -1,0 +1,16 @@
+[package]
+name = "hpm-routing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hpm-domain.workspace = true
+hpm-kernel.workspace = true
+hpm-pool-state.workspace = true
+hpm-protocols.workspace = true
+
+[lints]
+workspace = true
