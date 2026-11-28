@@ -1,0 +1,220 @@
+name: EVM & DevSecOps Security Gates
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: "0 3 * * *"
+
+permissions:
+  contents: read
+  security-events: write
+
+concurrency:
+  group: evm-sec-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secrets-gitleaks:
+    name: Gitleaks Web3 & Infrastructure Secret Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Run Gitleaks with HPM Policy
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
+
+  sast-opengrep:
+    name: Opengrep v2.1.0 (SHA-256 + Cosign Verified) Multi-Lang SAST
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: sigstore/cosign-installer@v3.7.0
+      - name: Install Verified Opengrep v2.1.0 & Scan All Rulesets
+        env:
+          OPENGREP_VERSION: "v2.1.0"
+          OPENGREP_ASSET: "opengrep_linux_x86"
+          OPENGREP_SHA256: "d6a68a84c01a3d8ee933f60847decf1b4d0fd7791a26833b32b95922baf28974"
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "${TMPDIR}"' EXIT
+          BASE_URL="https://github.com/opengrep/opengrep/releases/download/${OPENGREP_VERSION}"
+          curl -fsSL "${BASE_URL}/${OPENGREP_ASSET}"      -o "${TMPDIR}/${OPENGREP_ASSET}"
+          curl -fsSL "${BASE_URL}/${OPENGREP_ASSET}.sig"  -o "${TMPDIR}/${OPENGREP_ASSET}.sig"
+          curl -fsSL "${BASE_URL}/${OPENGREP_ASSET}.cert" -o "${TMPDIR}/${OPENGREP_ASSET}.cert"
+          echo "${OPENGREP_SHA256}  ${TMPDIR}/${OPENGREP_ASSET}" | sha256sum --check --strict
+          cosign verify-blob \
+            --certificate "${TMPDIR}/${OPENGREP_ASSET}.cert" \
+            --signature "${TMPDIR}/${OPENGREP_ASSET}.sig" \
+            --certificate-identity-regexp '^https://github\.com/opengrep/opengrep/' \
+            --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+            "${TMPDIR}/${OPENGREP_ASSET}"
+          sudo install -m 0755 "${TMPDIR}/${OPENGREP_ASSET}" /usr/local/bin/opengrep
+          opengrep --version
+          : > "${TMPDIR}/empty.semgrepignore"
+          opengrep scan \
+            --semgrepignore-filename "${TMPDIR}/empty.semgrepignore" \
+            --exclude target \
+            --exclude node_modules \
+            --exclude contracts/out \
+            --exclude contracts/cache \
+            --exclude contracts/lib \
+            --config .opengrep/rules/hpm-rust-security.yaml \
+            --config .opengrep/rules/hpm-solidity-security.yaml \
+            --config .opengrep/rules/hpm-web-guards.yaml \
+            --sarif --output reports/opengrep.sarif \
+            --error .
+      - name: Upload Opengrep SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: reports/opengrep.sarif
+
+  solidity-slither-and-fuzz:
+    name: Slither SAST & Deep Foundry Fuzzing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: "1.10.0"
+      - uses: astral-sh/setup-uv@v5
+      - name: Compile Contracts & Run Deep Fuzzing
+        working-directory: contracts
+        env:
+          FOUNDRY_PROFILE: ci
+        run: |
+          set -euo pipefail
+          forge build --sizes
+          forge test -vvv
+      - name: Run Slither Static Analysis (Fail on Medium+)
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          uvx --from slither-analyzer==0.11.6 slither contracts \
+            --filter-paths "(lib/|node_modules/|test/)" \
+            --exclude-optimization \
+            --exclude naming-convention,solc-version \
+            --fail-on medium \
+            --sarif reports/slither.sarif
+      - name: Upload Slither SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: reports/slither.sarif
+
+  rust-cargo-audit:
+    name: RustSec cargo-audit & Supply-Chain Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run cargo-audit (RustSec CVEs)
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run cargo-deny check
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  trivy-sca-and-misconfig:
+    name: Trivy Filesystem, Secrets & IaC Misconfig Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Trivy FS & IaC Scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scanners: vuln,misconfig,secret
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          format: sarif
+          output: trivy-results.sarif
+      - name: Upload Trivy SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-results.sarif
+
+  iac-kubeconform-and-erpc:
+    name: Kubernetes Kubeconform & eRPC Quorum Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: yokawasa/action-setup-kubeconform@v3
+        with:
+          version: v0.8.0
+      - name: Validate eRPC Config (Strict YAML, Quorum & Signer Method Blocks)
+        run: |
+          uvx --with pyyaml python3 - <<'PY'
+          import pathlib, yaml
+
+          cfg = yaml.safe_load(pathlib.Path("infra/erpc/erpc.yaml").read_text())
+          assert isinstance(cfg, dict) and "projects" in cfg and cfg["projects"], "Invalid erpc.yaml root"
+          required_ignored = {"eth_sendTransaction", "eth_sign*", "personal_*"}
+          for proj in cfg["projects"]:
+              ignored = set(proj.get("upstreamDefaults", {}).get("ignoreMethods", []))
+              missing_ignored = required_ignored - ignored
+              assert not missing_ignored, f"TM-15 violation: missing blocked signer methods {missing_ignored} on project {proj.get('id')}"
+              networks = proj.get("networks", [])
+              assert networks, f"No networks configured on project {proj.get('id')}"
+              for net in networks:
+                  failsafes = net.get("failsafe", [])
+                  has_quorum = any(
+                      fs.get("consensus", {}).get("agreementThreshold", 0) >= 2
+                      and fs.get("consensus", {}).get("disputeBehavior") == "returnError"
+                      and fs.get("consensus", {}).get("lowParticipantsBehavior") == "returnError"
+                      for fs in failsafes
+                  )
+                  assert has_quorum, f"TM-20 violation: missing fail-closed >=2 quorum on network {net}"
+          print("OK: infra/erpc/erpc.yaml validated (fail-closed >=2 quorum + blocked signer methods)")
+          PY
+      - name: Validate Static Kubernetes Manifests via kubeconform
+        if: hashFiles('infra/k8s/**/*.yaml', 'infra/k8s/**/*.yml') != ''
+        run: |
+          set -euo pipefail
+          find infra/k8s -type f \( -name '*.yaml' -o -name '*.yml' \) -print0 \
+            | xargs -0 kubeconform -strict -summary -kubernetes-version 1.32.0 -ignore-missing-schemas
+      - name: Lint & Validate Rendered Helm Chart via kubeconform + Trivy
+        if: hashFiles('infra/helm/hpm-stack/Chart.yaml') != ''
+        run: |
+          set -euo pipefail
+          helm lint infra/helm/hpm-stack --strict
+          helm template hpm infra/helm/hpm-stack -f infra/helm/hpm-stack/values-minikube.yaml \
+            | kubeconform -strict -summary -kubernetes-version 1.32.0 -ignore-missing-schemas
+
+  tla-saga-formal-check:
+    name: TLA+ / TLC Formal Verification (CrossChainSaga FC-07)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Run TLC Exhaustive Model Check on CrossChainSaga.tla
+        env:
+          TLA_VERSION: "v1.7.4"
+          TLA_JAR_SHA256: "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+        run: |
+          set -euo pipefail
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "${TMPDIR}"' EXIT
+          curl -fsSL "https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar" \
+            -o "${TMPDIR}/tla2tools.jar"
+          echo "${TLA_JAR_SHA256}  ${TMPDIR}/tla2tools.jar" | sha256sum --check --strict
+          java -XX:+UseParallelGC -cp "${TMPDIR}/tla2tools.jar" tlc2.TLC \
+            -workers auto \
+            -deadlock \
+            -config verification/tla/CrossChainSaga.cfg \
+            verification/tla/CrossChainSaga.tla

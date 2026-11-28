@@ -1,0 +1,126 @@
+name: CI — Rust Core, Contracts & Quality Gates
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - "feat/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  rust-quality:
+    name: Rust Format, Clippy & Rustdoc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check Rust Formatting
+        run: cargo fmt --all -- --check
+      - name: Run Strict Clippy (Zero Warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build Rustdoc (Zero Warnings)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps --locked
+
+  rust-nextest:
+    name: Rust Unit & Property Tests (nextest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Run Workspace Tests
+        run: cargo nextest run --workspace --locked
+
+  workspace-invariants:
+    name: Xtask & Dependency Stack Invariants
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Enforce Zero First-Party dyn
+        run: cargo run --locked -p xtask -- no-dyn
+      - name: Enforce Signer Custody Isolation
+        run: cargo run --locked -p xtask -- check-signer-isolation
+      - name: Verify Content-Addressed Contract Registry
+        run: cargo run --locked -p xtask -- verify-contracts
+      - name: Assert Zero Duplicate EVM Crates & Zero secp256k1/op-revm
+        run: |
+          set -euo pipefail
+          if cargo tree -e all --locked --target all --prefix none --format '{p}' \
+            | grep -E '^(secp256k1|op-revm) '; then
+            echo "ERROR: Forbidden crate (secp256k1 or op-revm) found in dependency graph!" >&2
+            exit 1
+          fi
+          DUP_EVM="$(cargo tree -d -e normal --locked --depth 0 --prefix none --format '{p}' \
+            | sort -u | awk '{print $1}' | uniq -d \
+            | grep -E '^(alloy-primitives|ruint|revm[a-z-]*|alloy-evm)$' || true)"
+          if [ -n "${DUP_EVM}" ]; then
+            echo "ERROR: Duplicate EVM crate versions detected:" >&2
+            echo "${DUP_EVM}" >&2
+            exit 1
+          fi
+
+  cargo-deny:
+    name: Cargo Deny (Licenses, Advisories, Bans & Sources)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run cargo-deny check
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  solidity-foundry:
+    name: Solidity Guard Build & Fuzz Tests (Foundry)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: "1.10.0"
+      - name: Build Contracts & Check Sizes
+        working-directory: contracts
+        run: forge build --sizes
+      - name: Run Unit & Fuzz Tests (CI Profile)
+        working-directory: contracts
+        env:
+          FOUNDRY_PROFILE: ci
+        run: forge test -vvv
+
+  palette-and-web-guards:
+    name: Glacier Ledger Palette & Web Quality Guards
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Verify OKLCH/WCAG/CVD Palette Math
+        run: ./scripts/verify-palette.sh
+      - name: Web Lint & Typecheck (when apps/web exists)
+        if: hashFiles('apps/web/package.json') != ''
+        run: |
+          set -euo pipefail
+          npm --prefix apps/web ci
+          npx --prefix apps/web oxlint --deny-warnings apps/web/src
+          npm --prefix apps/web run typecheck
