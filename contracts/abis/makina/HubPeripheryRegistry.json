@@ -1,0 +1,77 @@
+[
+  {
+    "type": "function",
+    "name": "isRegisteredMachine",
+    "inputs": [
+      {
+        "name": "machine",
+        "type": "address"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "bool"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "getMachinePeriphery",
+    "inputs": [
+      {
+        "name": "machine",
+        "type": "address"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "depositor",
+        "type": "address"
+      },
+      {
+        "name": "redeemer",
+        "type": "address"
+      },
+      {
+        "name": "feeManager",
+        "type": "address"
+      },
+      {
+        "name": "securityModule",
+        "type": "address"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "machinesLength",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "machines",
+    "inputs": [
+      {
+        "name": "index",
+        "type": "uint256"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "address"
+      }
+    ],
+    "stateMutability": "view"
+  }
+]

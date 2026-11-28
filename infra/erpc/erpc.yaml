@@ -1,0 +1,532 @@
+# HCL Position Manager — eRPC Configuration
+# Strictly RPC-only data plane: all EVM state, pool reserves, ticks, logs,
+# storage slots, historical archive reconstruction, and bytecode verification
+# flow exclusively through this proxy.
+#
+# Verified against erpc/erpc schema (erpc.dist.yaml) and empirically probed
+# against live endpoints (both latest eth_call and historical archive eth_call).
+#
+# Exposed endpoints (Docker Compose & Minikube Service `erpc:4000`):
+#   - Ethereum Mainnet (1):     http://127.0.0.1:4000/main/evm/1
+#   - Base Mainnet (8453):      http://127.0.0.1:4000/main/evm/8453
+#   - Optimism Mainnet (10):    http://127.0.0.1:4000/main/evm/10
+#   - Arbitrum One (42161):     http://127.0.0.1:4000/main/evm/42161
+#   - Prometheus metrics:       http://127.0.0.1:4001/metrics
+#
+# Two-tier upstream routing (live tip vs archive historical state):
+#   - Recent-state fast public nodes (PublicNode, BloXroute) set
+#     `maxAvailableRecentBlocks: 128` so eRPC routes live tip traffic to them
+#     while NEVER sending deep historical eth_call queries that would 403.
+#   - Verified archive-capable free public nodes (dRPC, Pocket/Nodies,
+#     MEV Blocker, official Base/OP endpoints) omit `maxAvailableRecentBlocks`
+#     so eRPC automatically routes historical analytics queries to them AND
+#     caches finalized historical responses permanently (ttl: 0).
+#
+# Swapping to self-hosted Reth / Base-Reth nodes:
+#   Uncomment the `local-reth-*` upstream blocks below. eRPC's rolling latency
+#   and error scorer promotes local nodes automatically with public fallback.
+
+logLevel: ${ERPC_LOG_LEVEL:-info}
+
+server:
+  httpHostV4: 0.0.0.0
+  httpPortV4: 4000
+  maxTimeout: 50s
+
+metrics:
+  enabled: true
+  hostV4: 0.0.0.0
+  port: 4001
+
+# Finality-aware, reorg-safe multi-tier RPC caching.
+# Finalized historical state, eth_call at past blocks, immutable eth_getCode,
+# and finalized eth_getLogs chunks are cached permanently (ttl: 0).
+# In Minikube/production, enable the Redis or PostgreSQL connector below
+# so historical analytics checkpoints persist across pod restarts.
+database:
+  evmJsonRpcCache:
+    connectors:
+      - id: memory-cache
+        driver: memory
+        memory:
+          maxItems: 500000
+      # Shared Redis cache tier (Docker `--profile cache` or Minikube Redis Service):
+      # - id: redis-cache
+      #   driver: redis
+      #   redis:
+      #     addr: ${ERPC_REDIS_ADDR:-redis://erpc-redis:6379}
+      # Durable PostgreSQL cache tier for permanent finalized historical archive state:
+      # - id: postgres-cache
+      #   driver: postgresql
+      #   postgresql:
+      #     connectionUri: ${ERPC_POSTGRES_URI:-postgres://erpc:erpc@hpm-postgres:5432/erpc}
+    policies:
+      - network: "*"
+        method: "eth_getCode"
+        finality: realtime
+        empty: ignore
+        connector: memory-cache
+        ttl: 1s
+      - network: "*"
+        method: "eth_getCode"
+        finality: unfinalized
+        empty: ignore
+        connector: memory-cache
+        ttl: 1s
+      - network: "*"
+        method: "*"
+        finality: realtime
+        empty: ignore
+        connector: memory-cache
+        ttl: 1s
+      - network: "*"
+        method: "*"
+        finality: unfinalized
+        empty: ignore
+        connector: memory-cache
+        ttl: 6s
+      - network: "*"
+        method: "*"
+        finality: finalized
+        empty: allow
+        connector: memory-cache
+        ttl: 0
+
+# Conservative per-upstream rate-limit budgets for free public RPC tiers.
+rateLimiters:
+  budgets:
+    - id: project-main-budget
+      rules:
+        - method: "*"
+          maxCount: 250
+          period: 1s
+    - id: publicnode-budget
+      rules:
+        - method: "*"
+          maxCount: 35
+          period: 1s
+        - method: "eth_getLogs"
+          maxCount: 8
+          period: 1s
+    - id: drpc-archive-budget
+      rules:
+        - method: "*"
+          maxCount: 25
+          period: 1s
+        - method: "eth_getLogs"
+          maxCount: 6
+          period: 1s
+    - id: pokt-archive-budget
+      rules:
+        - method: "*"
+          maxCount: 25
+          period: 1s
+        - method: "eth_getLogs"
+          maxCount: 6
+          period: 1s
+    - id: sequencer-archive-budget
+      rules:
+        - method: "*"
+          maxCount: 30
+          period: 1s
+        - method: "eth_getLogs"
+          maxCount: 6
+          period: 1s
+    - id: fallback-public-budget
+      rules:
+        - method: "*"
+          maxCount: 15
+          period: 1s
+        - method: "eth_getLogs"
+          maxCount: 4
+          period: 1s
+    - id: self-hosted-reth-budget
+      rules:
+        - method: "*"
+          maxCount: 10000
+          period: 1s
+
+projects:
+  - id: main
+    rateLimitBudget: project-main-budget
+    scoreMetricsWindowSize: 10s
+    upstreamDefaults:
+      allowMethods:
+        - "eth_*"
+        - "net_version"
+        - "web3_clientVersion"
+      ignoreMethods:
+        - "eth_sendTransaction"
+        - "eth_sign*"
+        - "personal_*"
+      evm:
+        statePollerInterval: 2s
+
+    networks:
+      # ------------------------------------------------------------------
+      # Ethereum Mainnet (Chain ID: 1) — 12s blocks
+      # Tier 1: Fail-closed 2-of-3 consensus quorum for security-critical
+      #         identity, proxy slot, receipt, block-hash, and nonce reads.
+      # Tier 2: Retry + hedge for high-throughput eth_call / eth_getLogs.
+      # ------------------------------------------------------------------
+      - architecture: evm
+        evm:
+          chainId: 1
+        failsafe:
+          - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount"
+            matchFinality: ["realtime", "unfinalized", "finalized"]
+            timeout:
+              duration: 20s
+            consensus:
+              maxParticipants: 3
+              agreementThreshold: 2
+              disputeBehavior: "returnError"
+              lowParticipantsBehavior: "returnError"
+              punishMisbehavior:
+                disputeThreshold: 5
+                disputeWindow: "10m"
+                sitOutPenalty: "30m"
+          - matchMethod: "*"
+            timeout:
+              duration: 25s
+            retry:
+              maxAttempts: 4
+              delay: 250ms
+              backoffMaxDelay: 4s
+              backoffFactor: 1.5
+              jitter: 150ms
+            hedge:
+              delay: 700ms
+              maxCount: 1
+
+      # ------------------------------------------------------------------
+      # Base Mainnet (Chain ID: 8453) — 2s blocks
+      # ------------------------------------------------------------------
+      - architecture: evm
+        evm:
+          chainId: 8453
+        failsafe:
+          - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount"
+            matchFinality: ["realtime", "unfinalized", "finalized"]
+            timeout:
+              duration: 18s
+            consensus:
+              maxParticipants: 3
+              agreementThreshold: 2
+              disputeBehavior: "returnError"
+              lowParticipantsBehavior: "returnError"
+              punishMisbehavior:
+                disputeThreshold: 5
+                disputeWindow: "10m"
+                sitOutPenalty: "30m"
+          - matchMethod: "*"
+            timeout:
+              duration: 20s
+            retry:
+              maxAttempts: 4
+              delay: 200ms
+              backoffMaxDelay: 3s
+              backoffFactor: 1.5
+              jitter: 100ms
+            hedge:
+              delay: 500ms
+              maxCount: 1
+
+      # ------------------------------------------------------------------
+      # Optimism Mainnet (Chain ID: 10) — Velodrome & Superchain bridges
+      # ------------------------------------------------------------------
+      - architecture: evm
+        evm:
+          chainId: 10
+        failsafe:
+          - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount"
+            matchFinality: ["realtime", "unfinalized", "finalized"]
+            timeout:
+              duration: 18s
+            consensus:
+              maxParticipants: 3
+              agreementThreshold: 2
+              disputeBehavior: "returnError"
+              lowParticipantsBehavior: "returnError"
+              punishMisbehavior:
+                disputeThreshold: 5
+                disputeWindow: "10m"
+                sitOutPenalty: "30m"
+          - matchMethod: "*"
+            timeout:
+              duration: 20s
+            retry:
+              maxAttempts: 3
+              delay: 200ms
+              backoffMaxDelay: 3s
+              backoffFactor: 1.5
+              jitter: 100ms
+            hedge:
+              delay: 550ms
+              maxCount: 1
+
+      # ------------------------------------------------------------------
+      # Arbitrum One (Chain ID: 42161) — Cross-chain liquidity & bridges
+      # ------------------------------------------------------------------
+      - architecture: evm
+        evm:
+          chainId: 42161
+        failsafe:
+          - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount"
+            matchFinality: ["realtime", "unfinalized", "finalized"]
+            timeout:
+              duration: 18s
+            consensus:
+              maxParticipants: 3
+              agreementThreshold: 2
+              disputeBehavior: "returnError"
+              lowParticipantsBehavior: "returnError"
+              punishMisbehavior:
+                disputeThreshold: 5
+                disputeWindow: "10m"
+                sitOutPenalty: "30m"
+          - matchMethod: "*"
+            timeout:
+              duration: 20s
+            retry:
+              maxAttempts: 3
+              delay: 200ms
+              backoffMaxDelay: 3s
+              backoffFactor: 1.5
+              jitter: 100ms
+            hedge:
+              delay: 550ms
+              maxCount: 1
+
+    upstreams:
+      # ==================================================================
+      # OPTIONAL SELF-HOSTED RETH / BASE-RETH ARCHIVE NODES (Drop-in Swap)
+      # Uncomment when running local Reth nodes (Docker host or K8s Service).
+      # ==================================================================
+      # - id: local-reth-mainnet
+      #   type: evm
+      #   endpoint: ${RETH_MAINNET_RPC:-http://host.docker.internal:8545}
+      #   rateLimitBudget: self-hosted-reth-budget
+      #   evm:
+      #     chainId: 1
+      #     getLogsMaxAllowedRange: 10000
+      #   failsafe:
+      #     timeout:
+      #       duration: 15s
+      #
+      # - id: local-reth-base
+      #   type: evm
+      #   endpoint: ${RETH_BASE_RPC:-http://host.docker.internal:9545}
+      #   rateLimitBudget: self-hosted-reth-budget
+      #   evm:
+      #     chainId: 8453
+      #     getLogsMaxAllowedRange: 10000
+      #   failsafe:
+      #     timeout:
+      #       duration: 10s
+
+      # ==================================================================
+      # ETHEREUM MAINNET (Chain ID: 1)
+      # Tier A: Verified Archive-Capable Free Public RPCs (eth_call @ historic blocks)
+      # Tier B: Fast Recent-State Free Public RPCs (maxAvailableRecentBlocks: 128)
+      # ==================================================================
+      - id: drpc-eth-archive-1
+        type: evm
+        endpoint: https://eth.drpc.org
+        rateLimitBudget: drpc-archive-budget
+        evm:
+          chainId: 1
+          getLogsMaxAllowedRange: 1000
+        failsafe:
+          timeout:
+            duration: 15s
+          retry:
+            maxAttempts: 2
+            delay: 250ms
+
+      - id: pokt-nodies-eth-archive-1
+        type: evm
+        endpoint: https://eth-pokt.nodies.app
+        rateLimitBudget: pokt-archive-budget
+        evm:
+          chainId: 1
+          getLogsMaxAllowedRange: 1000
+        failsafe:
+          timeout:
+            duration: 15s
+          retry:
+            maxAttempts: 2
+            delay: 250ms
+
+      - id: mevblocker-eth-archive-1
+        type: evm
+        endpoint: https://rpc.mevblocker.io
+        rateLimitBudget: fallback-public-budget
+        evm:
+          chainId: 1
+          getLogsMaxAllowedRange: 500
+        failsafe:
+          timeout:
+            duration: 15s
+
+      - id: publicnode-eth-recent-1
+        type: evm
+        endpoint: https://ethereum-rpc.publicnode.com
+        rateLimitBudget: publicnode-budget
+        evm:
+          chainId: 1
+          maxAvailableRecentBlocks: 128
+          getLogsMaxAllowedRange: 1000
+        failsafe:
+          timeout:
+            duration: 12s
+          retry:
+            maxAttempts: 2
+            delay: 250ms
+
+      - id: bloxroute-eth-recent-1
+        type: evm
+        endpoint: https://eth.rpc.blxrbdn.com
+        rateLimitBudget: fallback-public-budget
+        evm:
+          chainId: 1
+          maxAvailableRecentBlocks: 128
+          getLogsMaxAllowedRange: 500
+        failsafe:
+          timeout:
+            duration: 12s
+
+      # ==================================================================
+      # BASE MAINNET (Chain ID: 8453)
+      # Tier A: Verified Archive-Capable Free Public RPCs
+      # Tier B: Fast Recent-State Free Public RPCs
+      # ==================================================================
+      - id: official-base-archive-8453
+        type: evm
+        endpoint: https://mainnet.base.org
+        rateLimitBudget: sequencer-archive-budget
+        evm:
+          chainId: 8453
+          getLogsMaxAllowedRange: 1000
+        failsafe:
+          timeout:
+            duration: 12s
+          retry:
+            maxAttempts: 2
+            delay: 200ms
+
+      - id: drpc-base-archive-8453
+        type: evm
+        endpoint: https://base.drpc.org
+        rateLimitBudget: drpc-archive-budget
+        evm:
+          chainId: 8453
+          getLogsMaxAllowedRange: 1000
+        failsafe:
+          timeout:
+            duration: 12s
+          retry:
+            maxAttempts: 2
+            delay: 200ms
+
+      - id: pokt-nodies-base-archive-8453
+        type: evm
+        endpoint: https://base-pokt.nodies.app
+        rateLimitBudget: pokt-archive-budget
+        evm:
+          chainId: 8453
+          getLogsMaxAllowedRange: 1000
+        failsafe:
+          timeout:
+            duration: 12s
+
+      - id: publicnode-base-recent-8453
+        type: evm
+        endpoint: https://base-rpc.publicnode.com
+        rateLimitBudget: publicnode-budget
+        evm:
+          chainId: 8453
+          maxAvailableRecentBlocks: 128
+          getLogsMaxAllowedRange: 1000
+        failsafe:
+          timeout:
+            duration: 10s
+          retry:
+            maxAttempts: 2
+            delay: 200ms
+
+      # ==================================================================
+      # OPTIMISM MAINNET (Chain ID: 10)
+      # ==================================================================
+      - id: official-op-archive-10
+        type: evm
+        endpoint: https://mainnet.optimism.io
+        rateLimitBudget: sequencer-archive-budget
+        evm:
+          chainId: 10
+          getLogsMaxAllowedRange: 1000
+        failsafe:
+          timeout:
+            duration: 12s
+
+      - id: drpc-op-archive-10
+        type: evm
+        endpoint: https://optimism.drpc.org
+        rateLimitBudget: drpc-archive-budget
+        evm:
+          chainId: 10
+          getLogsMaxAllowedRange: 1000
+        failsafe:
+          timeout:
+            duration: 12s
+
+      - id: publicnode-op-recent-10
+        type: evm
+        endpoint: https://optimism-rpc.publicnode.com
+        rateLimitBudget: publicnode-budget
+        evm:
+          chainId: 10
+          maxAvailableRecentBlocks: 128
+          getLogsMaxAllowedRange: 1000
+        failsafe:
+          timeout:
+            duration: 10s
+
+      # ==================================================================
+      # ARBITRUM ONE (Chain ID: 42161)
+      # ==================================================================
+      - id: official-arb-recent-42161
+        type: evm
+        endpoint: https://arb1.arbitrum.io/rpc
+        rateLimitBudget: sequencer-archive-budget
+        evm:
+          chainId: 42161
+          maxAvailableRecentBlocks: 128
+          getLogsMaxAllowedRange: 1000
+        failsafe:
+          timeout:
+            duration: 12s
+
+      - id: publicnode-arb-recent-42161
+        type: evm
+        endpoint: https://arbitrum-one-rpc.publicnode.com
+        rateLimitBudget: publicnode-budget
+        evm:
+          chainId: 42161
+          maxAvailableRecentBlocks: 128
+          getLogsMaxAllowedRange: 1000
+        failsafe:
+          timeout:
+            duration: 10s
+
+      - id: drpc-arb-recent-42161
+        type: evm
+        endpoint: https://arbitrum.drpc.org
+        rateLimitBudget: drpc-archive-budget
+        evm:
+          chainId: 42161
+          maxAvailableRecentBlocks: 128
+          getLogsMaxAllowedRange: 1000
+        failsafe:
+          timeout:
+            duration: 12s
