@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_eips::eip2930::AccessList;
 use alloy_evm::{EthEvmFactory, Evm, EvmFactory};
-use alloy_primitives::{Address, B256, Bytes as AlloyBytes, Log, TxKind, U256, keccak256};
+use alloy_primitives::{Address, B256, Bytes as AlloyBytes, Log, TxKind, U256, b256, keccak256};
 use alloy_sol_types::{SolCall, sol};
 use base_common_evm::{BaseEvmFactory, BaseHaltReason};
 use hpm_domain::{
@@ -256,6 +256,15 @@ pub enum ProtocolHealthProbe {
     },
 }
 
+/// Canonical runtime bytecode `keccak256` of the compiled `contracts/src/HpmPostConditionGuard.sol`
+/// contract (`FC-10` / `B3`).
+///
+/// Used as the default trusted guard bytecode pin whenever `req.registry` does not contain an
+/// explicit verified `HpmPostConditionGuard` manifest entry for `pc.guard_address`, preventing
+/// arbitrary bundle-supplied dummy contracts from spoofing post-condition verification.
+pub const CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH: B256 =
+    b256!("079b99a814f974a7934fa48e21628c9e3cb60534ebe22b2609d9b96530042296");
+
 /// Pre-state contract/proxy verification descriptor executed in Step 1 (`FC-02`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContractVerificationSpec {
@@ -267,6 +276,12 @@ pub struct ContractVerificationSpec {
     pub mode: ProxyVerificationMode,
     /// Mutable proxy drift policy (`PinImplementationStrict` by default).
     pub proxy_policy: MutableProxyPolicy,
+    /// Expected intermediate EIP-1967 Beacon address (REQUIRED when `mode` is
+    /// [`ProxyVerificationMode::Eip1967Beacon`] unless supplied by `req.registry`).
+    pub expected_beacon_address: Option<Address>,
+    /// Expected `keccak256` of runtime bytecode at `expected_beacon_address` (REQUIRED when `mode`
+    /// is [`ProxyVerificationMode::Eip1967Beacon`] unless supplied by `req.registry`).
+    pub expected_beacon_codehash: Option<B256>,
 }
 
 /// Tracked `(account, token)` pair observed before and after REVM execution via `balanceOf`.
@@ -536,7 +551,7 @@ impl Simulator {
         let mut post = observe_state_snapshot(&chain_sim, &overlay, &tracked_accounts, req)?;
         let custody_accounts = collect_managed_custody_accounts(bundle, req);
         let committed_transfers = extract_erc20_transfers(&executed.committed_logs);
-        discover_custody_erc20_balances(
+        let balance_of_failures = discover_custody_erc20_balances(
             &chain_sim,
             &pre_overlay,
             &overlay,
@@ -554,6 +569,7 @@ impl Simulator {
                 post_overlay: &overlay,
                 concrete_calls: &concrete_calls,
                 observed: &ObservedStates { pre, post },
+                balance_of_failures: &balance_of_failures,
                 witness_pinning,
             },
             executed,
@@ -578,6 +594,7 @@ struct AssembleContext<'a> {
     post_overlay: &'a CacheDB<SimBackendDb>,
     concrete_calls: &'a [ConcreteCall],
     observed: &'a ObservedStates,
+    balance_of_failures: &'a [(Address, Address, String)],
     witness_pinning: WitnessPinningStatus,
 }
 
@@ -589,9 +606,7 @@ fn discover_custody_erc20_balances(
     committed_transfers: &[crate::decode::DecodedErc20Transfer],
     pre_erc20: &mut BTreeMap<TrackedBalanceQuery, U256>,
     post_erc20: &mut BTreeMap<TrackedBalanceQuery, U256>,
-) {
-    let mut logged_out: BTreeMap<TrackedBalanceQuery, U256> = BTreeMap::new();
-    let mut logged_in: BTreeMap<TrackedBalanceQuery, U256> = BTreeMap::new();
+) -> Vec<(Address, Address, String)> {
     let mut discovered: BTreeSet<TrackedBalanceQuery> = BTreeSet::new();
 
     for xfer in committed_transfers {
@@ -603,8 +618,6 @@ fn discover_custody_erc20_balances(
                 account: xfer.from,
                 token: xfer.token,
             };
-            let entry = logged_out.entry(q).or_insert(U256::ZERO);
-            *entry = entry.saturating_add(xfer.amount);
             if !pre_erc20.contains_key(&q) {
                 discovered.insert(q);
             }
@@ -614,28 +627,34 @@ fn discover_custody_erc20_balances(
                 account: xfer.to,
                 token: xfer.token,
             };
-            let entry = logged_in.entry(q).or_insert(U256::ZERO);
-            *entry = entry.saturating_add(xfer.amount);
             if !pre_erc20.contains_key(&q) {
                 discovered.insert(q);
             }
         }
     }
 
+    // M14: NEVER substitute `Transfer` log totals when `balanceOf` fails! Record a blocking
+    // `E5010-BALANCEOF-FAILED` failure whenever pre- or post-state `balanceOf` reverts or returns
+    // invalid data on any custody `(account, token)` touched by a committed `Transfer` log.
+    let mut failures = Vec::new();
     for q in discovered {
         let calldata = balanceOfCall { account: q.account }.abi_encode();
         let pre_q = static_view_u256(chain_sim, pre_overlay, q.token, &calldata);
         let post_q = static_view_u256(chain_sim, post_overlay, q.token, &calldata);
-        let (pre_val, post_val) = match (pre_q, post_q) {
-            (Ok(pre_v), Ok(post_v)) => (pre_v, post_v),
-            _ => (
-                logged_out.get(&q).copied().unwrap_or(U256::ZERO),
-                logged_in.get(&q).copied().unwrap_or(U256::ZERO),
-            ),
-        };
-        pre_erc20.insert(q, pre_val);
-        post_erc20.insert(q, post_val);
+        match (pre_q, post_q) {
+            (Ok(pre_v), Ok(post_v)) => {
+                pre_erc20.insert(q, pre_v);
+                post_erc20.insert(q, post_v);
+            }
+            (Err(pre_err), _) => {
+                failures.push((q.account, q.token, format!("pre-state: {pre_err}")));
+            }
+            (_, Err(post_err)) => {
+                failures.push((q.account, q.token, format!("post-state: {post_err}")));
+            }
+        }
     }
+    failures
 }
 
 struct ObservedState {
@@ -788,6 +807,7 @@ struct EconomicsInput<'a> {
     bundle: &'a LoweredBundle,
     req: &'a SimulationRequest<'a>,
     chain_sim: &'a ChainSimulator,
+    pre_overlay: &'a CacheDB<SimBackendDb>,
     post_overlay: &'a CacheDB<SimBackendDb>,
     observed: &'a ObservedStates,
     executed: &'a ExecutedBundle,
@@ -796,6 +816,7 @@ struct EconomicsInput<'a> {
     gas_breakdown: &'a GasBreakdown,
     approval_deltas: &'a [ApprovalDeltaDto],
     verification_receipts: &'a [LiveVerificationReceipt],
+    balance_of_failures: &'a [(Address, Address, String)],
     witness_pinning: WitnessPinningStatus,
 }
 
@@ -901,12 +922,7 @@ fn evaluate_economics_and_guards(
         );
     }
 
-    let postcondition_failures = verify_mandatory_postcondition_guard(
-        input.bundle,
-        input.req,
-        input.executed,
-        effective_outcome,
-    );
+    let postcondition_failures = verify_mandatory_postcondition_guard(input, effective_outcome);
 
     let guard_ctx = GuardEvalContext {
         mandate: &input.req.mandate,
@@ -933,6 +949,7 @@ fn evaluate_economics_and_guards(
         reapproval_required_addresses: &reapproval_required_addresses,
         protocol_probe_failures: &protocol_probe_failures,
         postcondition_failures: &postcondition_failures,
+        balance_of_failures: input.balance_of_failures,
         witness_pinning: input.witness_pinning,
     };
     let risk_alerts = evaluate_all_guards(&guard_ctx)?;
@@ -988,6 +1005,7 @@ fn assemble_simulation_output(
         bundle: ctx.bundle,
         req: ctx.req,
         chain_sim: ctx.chain_sim,
+        pre_overlay: ctx.pre_overlay,
         post_overlay: ctx.post_overlay,
         observed: ctx.observed,
         executed: &executed,
@@ -996,6 +1014,7 @@ fn assemble_simulation_output(
         gas_breakdown: &gas_breakdown,
         approval_deltas: &approval_deltas,
         verification_receipts: &verification_receipts,
+        balance_of_failures: ctx.balance_of_failures,
         witness_pinning: ctx.witness_pinning,
     })?;
 
@@ -1076,7 +1095,12 @@ fn finalize_simulation_report(
         simulation_outcome_digest,
     );
     let has_blocking_alert = parts.econ.risk_alerts.iter().any(|a| a.blocks_approval);
-    let certificate = (effective_success && !has_blocking_alert).then(|| {
+    // FC-02: Unregistered dry-run simulations (`AllowUnregisteredDryRun` or `registry == None`)
+    // NEVER issue a `SimulationCertificate`!
+    let registry_certified = ctx.req.registry_enforcement
+        == RegistryEnforcement::RequireManifestForCertification
+        && ctx.req.registry.is_some();
+    let certificate = (effective_success && !has_blocking_alert && registry_certified).then(|| {
         SimulationCertificate::new_authenticated(
             execution_id.0,
             ctx.bundle.block_ref,
@@ -1159,7 +1183,10 @@ struct DecodedGuardCall {
     health_check_count: u32,
     codehash_pin_count: u32,
     deadline: Option<U256>,
-    output_floors: Vec<(Address, Address, U256)>,
+    /// `(token, account, min_post_bal)` from `BalanceFloorCheck` entries.
+    balance_floors: Vec<(Address, Address, U256)>,
+    /// `(token, account, pre_balance, min_increase, max_decrease)` from `BalanceDeltaCheck` entries.
+    balance_deltas: Vec<(Address, Address, U256, U256, U256)>,
     aave_checks: Vec<(Address, Address, U256)>,
     compound_checks: Vec<(Address, Address, U256)>,
 }
@@ -1172,14 +1199,24 @@ fn decode_assert_postconditions_bundle(calldata: &[u8]) -> Result<DecodedGuardCa
     let call = guard_abi::assertPostConditionsCall::abi_decode(calldata)
         .map_err(|e| format!("FC-10: failed to ABI-decode assertPostConditions: {e}"))?;
     let b = call.bundle;
-    let mut output_floors =
-        Vec::with_capacity(b.balanceFloors.len().saturating_add(b.balanceDeltas.len()));
-    for c in &b.balanceFloors {
-        output_floors.push((c.token, c.account, c.minPostBal));
-    }
-    for c in &b.balanceDeltas {
-        output_floors.push((c.token, c.account, c.minIncrease));
-    }
+    let balance_floors = b
+        .balanceFloors
+        .iter()
+        .map(|c| (c.token, c.account, c.minPostBal))
+        .collect();
+    let balance_deltas = b
+        .balanceDeltas
+        .iter()
+        .map(|c| {
+            (
+                c.token,
+                c.account,
+                c.preBalance,
+                c.minIncrease,
+                c.maxDecrease,
+            )
+        })
+        .collect();
     let aave_checks = b
         .aaveHealthChecks
         .iter()
@@ -1201,7 +1238,8 @@ fn decode_assert_postconditions_bundle(calldata: &[u8]) -> Result<DecodedGuardCa
             .saturating_add(len_u32(b.beaconChecks.len()))
             .saturating_add(len_u32(b.diamondChecks.len())),
         deadline: Some(b.deadline),
-        output_floors,
+        balance_floors,
+        balance_deltas,
         aave_checks,
         compound_checks,
     })
@@ -1218,7 +1256,8 @@ fn decode_guard_calldata(calldata: &[u8]) -> Result<DecodedGuardCall, String> {
         health_check_count: 0,
         codehash_pin_count: 0,
         deadline: None,
-        output_floors: Vec::new(),
+        balance_floors: Vec::new(),
+        balance_deltas: Vec::new(),
         aave_checks: Vec::new(),
         compound_checks: Vec::new(),
     };
@@ -1228,7 +1267,7 @@ fn decode_guard_calldata(calldata: &[u8]) -> Result<DecodedGuardCall, String> {
         decoded.min_output_check_count = len_u32(call.checks.len());
         for c in &call.checks {
             decoded
-                .output_floors
+                .balance_floors
                 .push((c.token, c.account, c.minPostBal));
         }
         return Ok(decoded);
@@ -1244,9 +1283,13 @@ fn decode_guard_calldata(calldata: &[u8]) -> Result<DecodedGuardCall, String> {
             .map_err(|e| format!("FC-10: failed to ABI-decode assertBalanceDeltas: {e}"))?;
         decoded.min_output_check_count = len_u32(call.checks.len());
         for c in &call.checks {
-            decoded
-                .output_floors
-                .push((c.token, c.account, c.minIncrease));
+            decoded.balance_deltas.push((
+                c.token,
+                c.account,
+                c.preBalance,
+                c.minIncrease,
+                c.maxDecrease,
+            ));
         }
         return Ok(decoded);
     }
@@ -1303,11 +1346,12 @@ const fn asset_to_guard_token_address(asset: AssetId) -> Address {
 
 fn verify_guard_frame_calldata(
     guard_frame: &CallFrame,
-    bundle: &LoweredBundle,
-    req: &SimulationRequest<'_>,
+    input: &EconomicsInput<'_>,
     pc: &PostConditionCommitment,
     failures: &mut Vec<String>,
 ) {
+    let bundle = input.bundle;
+    let req = input.req;
     // 1. Cryptographically verify executed guard calldata matches `pc.checks_digest` using the
     //    canonical `PostConditionCommitment::compute_checks_digest` shared with `hpm-lowering`.
     let observed_digest =
@@ -1362,32 +1406,110 @@ fn verify_guard_frame_calldata(
         ));
     }
 
-    // 4. Reconcile executed guard assertions against required expected outputs & live lending probes.
-    verify_guard_coverage(&decoded, req, failures);
+    // 4. Reconcile executed guard assertions against required expected outputs (using actual
+    //    pre-state balances!) & live lending probes (`FC-10` / `B3`).
+    verify_guard_coverage(
+        &decoded,
+        req,
+        input.chain_sim,
+        input.pre_overlay,
+        input.observed,
+        failures,
+    );
+}
+
+fn lookup_pre_execution_balance(
+    chain_sim: &ChainSimulator,
+    pre_overlay: &CacheDB<SimBackendDb>,
+    observed: &ObservedStates,
+    account: Address,
+    asset: AssetId,
+) -> Result<U256, String> {
+    match asset.kind {
+        hpm_domain::AssetKind::Native => {
+            if let Some(&bal) = observed.pre.eth.get(&account) {
+                return Ok(bal);
+            }
+            pre_overlay
+                .basic_ref(account)
+                .map(|opt| opt.map_or(U256::ZERO, |info| info.balance))
+                .map_err(|e| format!("pre-state native balance lookup failed for {account}: {e}"))
+        }
+        hpm_domain::AssetKind::Erc20(token) => {
+            let query = TrackedBalanceQuery { account, token };
+            if let Some(&bal) = observed.pre.erc20.get(&query) {
+                return Ok(bal);
+            }
+            let calldata = balanceOfCall { account }.abi_encode();
+            static_view_u256(chain_sim, pre_overlay, token, &calldata).map_err(|e| {
+                format!("pre-state ERC-20 balanceOf failed for ({account}, {token}): {e}")
+            })
+        }
+    }
 }
 
 fn verify_guard_coverage(
     decoded: &DecodedGuardCall,
     req: &SimulationRequest<'_>,
+    chain_sim: &ChainSimulator,
+    pre_overlay: &CacheDB<SimBackendDb>,
+    observed: &ObservedStates,
     failures: &mut Vec<String>,
 ) {
     let slip_num = U256::from(BPS_DENOMINATOR.saturating_sub(req.mandate.max_slippage_bps.raw()));
     let bps_den = U256::from(BPS_DENOMINATOR);
     for exp in &req.expected_outputs {
         let token_addr = asset_to_guard_token_address(exp.asset);
-        let min_required_output = checked_mul_div_u256(
+        let min_gain = checked_mul_div_u256(
             *U256::from(exp.expected_output).as_limbs(),
             *slip_num.as_limbs(),
             *bps_den.as_limbs(),
             Rounding::Down,
         )
         .map_or(U256::MAX, U256::from_limbs);
-        let covered = decoded.output_floors.iter().any(|&(tok, acct, floor)| {
-            tok == token_addr && acct == exp.recipient && floor >= min_required_output
-        });
-        if !covered {
+        let pre_balance = match lookup_pre_execution_balance(
+            chain_sim,
+            pre_overlay,
+            observed,
+            exp.recipient,
+            exp.asset,
+        ) {
+            Ok(bal) => bal,
+            Err(err) => {
+                failures.push(format!("FC-10: {err}"));
+                continue;
+            }
+        };
+        let Some(required_post) = pre_balance.checked_add(min_gain) else {
             failures.push(format!(
-                "FC-10: executed guard does not enforce expected output floor >= {min_required_output} for asset {} on recipient {}",
+                "FC-10: pre_balance + min_gain overflows U256 for asset {} on recipient {}",
+                exp.asset, exp.recipient
+            ));
+            continue;
+        };
+        let floor_covers = decoded.balance_floors.iter().any(|&(tok, acct, min_bal)| {
+            tok == token_addr
+                && acct == exp.recipient
+                && !min_bal.is_zero()
+                && min_bal >= required_post
+        });
+        let delta_covers =
+            decoded
+                .balance_deltas
+                .iter()
+                .any(|&(tok, acct, baseline, min_inc, max_dec)| {
+                    tok == token_addr
+                        && acct == exp.recipient
+                        && max_dec.is_zero()
+                        && !min_inc.is_zero()
+                        && baseline >= pre_balance
+                        && baseline
+                            .checked_add(min_inc)
+                            .is_some_and(|bound| bound >= required_post)
+                });
+        if !floor_covers && !delta_covers {
+            failures.push(format!(
+                "FC-10: executed guard does not enforce non-vacuous post-balance >= {required_post} (pre={pre_balance}, min_gain={min_gain}) for asset {} on recipient {}",
                 exp.asset, exp.recipient
             ));
         }
@@ -1501,114 +1623,171 @@ fn verify_postcondition_terminal_index(
     None
 }
 
-fn verify_mandatory_postcondition_guard(
-    bundle: &LoweredBundle,
+/// Resolves the canonical trusted `HpmPostConditionGuard` runtime codehash (`FC-10` / `B3`).
+///
+/// Prefers an explicit verified non-proxy `HpmPostConditionGuard` entry in `req.registry` at
+/// `(chain_id, guard_address)`, falling back to [`CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH`].
+/// Never trusts an arbitrary bundle-supplied dummy bytecode hash!
+fn resolve_trusted_guard_codehash(
     req: &SimulationRequest<'_>,
-    executed: &ExecutedBundle,
+    chain_id: hpm_domain::ChainId,
+    guard_address: Address,
+) -> B256 {
+    if let Some(registry) = req.registry
+        && let Some(entry) = registry.get_by_address(chain_id, guard_address)
+        && entry.proxy_kind == hpm_registry::ProxyKind::None
+        && !entry.codehash.is_zero()
+        && entry.codehash != revm::primitives::KECCAK_EMPTY
+    {
+        let lower = entry.id.as_str().to_ascii_lowercase();
+        if lower.contains("post_condition_guard") || lower.contains("postconditionguard") {
+            return entry.codehash;
+        }
+    }
+    CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH
+}
+
+fn verify_mandatory_postcondition_guard(
+    input: &EconomicsInput<'_>,
     outcome: EffectiveOutcome,
 ) -> Vec<String> {
+    let bundle = input.bundle;
+    let req = input.req;
+    let executed = input.executed;
     let mut failures = Vec::new();
     let is_state_changing = executed.storage_writes > 0
         || bundle.transactions.iter().any(|tx| !tx.value.is_zero())
         || !executed.committed_logs.is_empty();
 
-    match &bundle.postcondition_commitment {
-        None => {
-            if req.postcondition_enforcement == PostConditionEnforcement::MandatoryForStateChanging
-                && is_state_changing
-            {
-                failures.push(
-                    "FC-10: state-changing bundle lacks mandatory sealed postcondition_commitment (terminal reverting HpmPostConditionGuard required)"
-                        .to_owned(),
-                );
-            }
+    let Some(pc) = &bundle.postcondition_commitment else {
+        if req.postcondition_enforcement == PostConditionEnforcement::MandatoryForStateChanging
+            && is_state_changing
+        {
+            failures.push(
+                "FC-10: state-changing bundle lacks mandatory sealed postcondition_commitment (terminal reverting HpmPostConditionGuard required)"
+                    .to_owned(),
+            );
         }
-        Some(pc) => {
-            if bundle.transactions.len() != 1 {
+        return failures;
+    };
+
+    if bundle.transactions.len() != 1 {
+        failures.push(format!(
+            "FC-10: sealed postcondition_commitment requires a single atomic reverting transaction, found {} transactions",
+            bundle.transactions.len()
+        ));
+    }
+    let total_checks = pc
+        .min_output_check_count
+        .saturating_add(pc.health_check_count)
+        .saturating_add(pc.codehash_pin_count);
+    if total_checks == 0 {
+        failures.push(
+            "FC-10: sealed postcondition_commitment declares zero enforced checks (min_output/health/codehash)"
+                .to_owned(),
+        );
+    }
+    let trusted_guard_hash =
+        resolve_trusted_guard_codehash(req, bundle.chain.chain_id(), pc.guard_address);
+    let expected_guard_hash = bundle
+        .verified_codehashes
+        .get(&pc.guard_address)
+        .copied()
+        .or_else(|| {
+            bundle
+                .sealed_code_pins
+                .iter()
+                .find(|p| p.address == pc.guard_address)
+                .map(|p| p.expected_runtime_codehash)
+        });
+    if expected_guard_hash != Some(trusted_guard_hash) {
+        failures.push(format!(
+            "FC-10: postcondition guard {} pin {:?} must match trusted canonical HpmPostConditionGuard runtime codehash {trusted_guard_hash}",
+            pc.guard_address, expected_guard_hash
+        ));
+    }
+    if let Some(idx_err) = verify_postcondition_terminal_index(bundle, pc) {
+        failures.push(idx_err);
+    }
+    if outcome == EffectiveOutcome::Succeeded {
+        let last_guard_pos = executed.call_frames.iter().rposition(|f| {
+            f.committed
+                && f.target == pc.guard_address
+                && f.bytecode_address == pc.guard_address
+                && f.codehash == trusted_guard_hash
+                && expected_guard_hash == Some(trusted_guard_hash)
+        });
+        match last_guard_pos {
+            None => {
                 failures.push(format!(
-                    "FC-10: sealed postcondition_commitment requires a single atomic reverting transaction, found {} transactions",
-                    bundle.transactions.len()
-                ));
-            }
-            let total_checks = pc
-                .min_output_check_count
-                .saturating_add(pc.health_check_count)
-                .saturating_add(pc.codehash_pin_count);
-            if total_checks == 0 {
-                failures.push(
-                    "FC-10: sealed postcondition_commitment declares zero enforced checks (min_output/health/codehash)"
-                        .to_owned(),
-                );
-            }
-            let expected_guard_hash = bundle
-                .verified_codehashes
-                .get(&pc.guard_address)
-                .copied()
-                .or_else(|| {
-                    bundle
-                        .sealed_code_pins
-                        .iter()
-                        .find(|p| p.address == pc.guard_address)
-                        .map(|p| p.expected_runtime_codehash)
-                });
-            let guard_pin_valid = expected_guard_hash
-                .is_some_and(|h| !h.is_zero() && h != revm::primitives::KECCAK_EMPTY);
-            if !guard_pin_valid {
-                failures.push(format!(
-                    "FC-10: postcondition guard {} must be pinned with non-empty codehash in bundle.verified_codehashes or bundle.sealed_code_pins",
+                    "FC-10: sealed postcondition guard {} did not execute committed canonical HpmPostConditionGuard bytecode ({trusted_guard_hash}) inside the atomic transaction",
                     pc.guard_address
                 ));
             }
-            if let Some(idx_err) = verify_postcondition_terminal_index(bundle, pc) {
-                failures.push(idx_err);
-            }
-            if outcome == EffectiveOutcome::Succeeded {
-                let last_guard_pos = executed.call_frames.iter().rposition(|f| {
-                    f.committed
-                        && f.target == pc.guard_address
-                        && f.bytecode_address == pc.guard_address
-                        && !f.codehash.is_zero()
-                        && f.codehash != revm::primitives::KECCAK_EMPTY
-                        && expected_guard_hash.is_some_and(|exp| f.codehash == exp)
-                });
-                match last_guard_pos {
-                    None => {
-                        failures.push(format!(
-                            "FC-10: sealed postcondition guard {} did not execute committed non-empty verified bytecode inside the atomic transaction",
-                            pc.guard_address
-                        ));
-                    }
-                    Some(guard_pos) => {
-                        if let Some(guard_frame) = executed.call_frames.get(guard_pos) {
-                            verify_guard_frame_calldata(
-                                guard_frame,
-                                bundle,
-                                req,
-                                pc,
-                                &mut failures,
-                            );
-                        }
-                        let post_guard_mut = executed
-                            .call_frames
-                            .get(guard_pos.saturating_add(1)..)
-                            .into_iter()
-                            .flatten()
-                            .find(|f| f.committed && !f.kind.is_read_only());
-                        if let Some(mut_frame) = post_guard_mut {
-                            failures.push(format!(
-                                "FC-10: committed non-read-only {} frame to {} started after terminal postcondition guard {}",
-                                mut_frame.kind.as_str(),
-                                mut_frame.target,
-                                pc.guard_address
-                            ));
-                        }
-                    }
+            Some(guard_pos) => {
+                if let Some(guard_frame) = executed.call_frames.get(guard_pos) {
+                    verify_guard_frame_calldata(guard_frame, input, pc, &mut failures);
+                }
+                let post_guard_mut = executed
+                    .call_frames
+                    .get(guard_pos.saturating_add(1)..)
+                    .into_iter()
+                    .flatten()
+                    .find(|f| f.committed && !f.kind.is_read_only());
+                if let Some(mut_frame) = post_guard_mut {
+                    failures.push(format!(
+                        "FC-10: committed non-read-only {} frame to {} started after terminal postcondition guard {}",
+                        mut_frame.kind.as_str(),
+                        mut_frame.target,
+                        pc.guard_address
+                    ));
                 }
             }
         }
     }
 
     failures
+}
+
+fn validate_db_pinned_header(
+    db_hdr: SnapshotHeader,
+    req_hdr: SnapshotHeader,
+) -> Result<(), SimError> {
+    if db_hdr.chain != req_hdr.chain {
+        return Err(SimError::ContextMismatch(format!(
+            "state DB chain {} != request header chain {}",
+            db_hdr.chain, req_hdr.chain
+        )));
+    }
+    if db_hdr.block_hash != req_hdr.block_hash {
+        return Err(SimError::ReorgDetected {
+            expected: req_hdr.block_hash,
+            observed: db_hdr.block_hash,
+        });
+    }
+    if db_hdr.block_number != req_hdr.block_number
+        || db_hdr.parent_hash != req_hdr.parent_hash
+        || db_hdr.state_root != req_hdr.state_root
+        || db_hdr.timestamp != req_hdr.timestamp
+        || db_hdr.base_fee_per_gas != req_hdr.base_fee_per_gas
+        || db_hdr.excess_blob_gas != req_hdr.excess_blob_gas
+        || db_hdr.prevrandao != req_hdr.prevrandao
+    {
+        return Err(SimError::ContextMismatch(format!(
+            "E5010-FC08-HEADER: state DB pinned header (block #{}, state_root {}, base_fee {}, excess_blob_gas {:?}, prevrandao {:?}) diverges from request header (block #{}, state_root {}, base_fee {}, excess_blob_gas {:?}, prevrandao {:?})",
+            db_hdr.block_number,
+            db_hdr.state_root,
+            db_hdr.base_fee_per_gas,
+            db_hdr.excess_blob_gas,
+            db_hdr.prevrandao,
+            req_hdr.block_number,
+            req_hdr.state_root,
+            req_hdr.base_fee_per_gas,
+            req_hdr.excess_blob_gas,
+            req_hdr.prevrandao
+        )));
+    }
+    Ok(())
 }
 
 fn validate_bundle_context(
@@ -1624,8 +1803,6 @@ fn validate_bundle_context(
             "FC-08: caller known_nonces override is forbidden on live ErpcForkDb; nonces must be fetched via EIP-1898 pinned eth_getTransactionCount".to_owned(),
         ));
     }
-    let db_pinned_header = backend.pinned_header();
-
     if bundle.chain != req.header.chain {
         return Err(SimError::ContextMismatch(format!(
             "bundle chain {} != header chain {}",
@@ -1647,35 +1824,8 @@ fn validate_bundle_context(
     }
     // FC-08: Bind the simulation state backend's pinned header strictly to `req.header` so a DB
     // captured at block A can NEVER certify a bundle pinned to block B!
-    if let Some(db_hdr) = db_pinned_header {
-        if db_hdr.chain != req.header.chain {
-            return Err(SimError::ContextMismatch(format!(
-                "state DB chain {} != request header chain {}",
-                db_hdr.chain, req.header.chain
-            )));
-        }
-        if db_hdr.block_hash != req.header.block_hash {
-            return Err(SimError::ReorgDetected {
-                expected: req.header.block_hash,
-                observed: db_hdr.block_hash,
-            });
-        }
-        if db_hdr.block_number != req.header.block_number
-            || db_hdr.parent_hash != req.header.parent_hash
-            || db_hdr.state_root != req.header.state_root
-            || db_hdr.timestamp != req.header.timestamp
-            || db_hdr.prevrandao != req.header.prevrandao
-        {
-            return Err(SimError::ContextMismatch(format!(
-                "state DB pinned header (block #{}, state_root {}, prevrandao {:?}) diverges from request header (block #{}, state_root {}, prevrandao {:?})",
-                db_hdr.block_number,
-                db_hdr.state_root,
-                db_hdr.prevrandao,
-                req.header.block_number,
-                req.header.state_root,
-                req.header.prevrandao
-            )));
-        }
+    if let Some(db_hdr) = backend.pinned_header() {
+        validate_db_pinned_header(*db_hdr, req.header)?;
     }
     match req.block_mode {
         SimulationBlockMode::HistoricalReplay => {
@@ -1838,6 +1988,64 @@ const fn expected_sealed_impl_address(proxy: &SealedProxyExpectation) -> Option<
     }
 }
 
+/// Verifies intermediate EIP-1967 Beacon address and runtime bytecode for BOTH sealed pins and
+/// request-level [`ContractVerificationSpec`] entries (`FC-02`).
+fn verify_eip1967_beacon_contract(
+    overlay: &CacheDB<SimBackendDb>,
+    chain_id: hpm_domain::ChainId,
+    proxy_address: Address,
+    expected_beacon_address: Option<Address>,
+    expected_beacon_codehash: Option<B256>,
+    req: &SimulationRequest<'_>,
+) -> Result<(), SimError> {
+    let manifest_contract = req
+        .registry
+        .and_then(|r| r.get_by_address(chain_id, proxy_address))
+        .filter(|c| c.proxy_kind == hpm_registry::ProxyKind::Eip1967Beacon);
+
+    let resolved_beacon_addr =
+        expected_beacon_address.or_else(|| manifest_contract.and_then(|c| c.beacon_address));
+    let resolved_beacon_hash =
+        expected_beacon_codehash.or_else(|| manifest_contract.and_then(|c| c.beacon_codehash));
+
+    let (Some(exp_beacon), Some(exp_beacon_hash)) = (resolved_beacon_addr, resolved_beacon_hash)
+    else {
+        return Err(SimError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: proxy_address,
+            detail: "FC-02: Eip1967Beacon verification MUST specify both expected_beacon_address and expected_beacon_codehash".to_owned(),
+        });
+    };
+
+    if let Some(mc) = manifest_contract {
+        mc.validate_beacon_pin(Some(exp_beacon), Some(exp_beacon_hash))
+            .map_err(|e| SimError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: proxy_address,
+                detail: e.to_string(),
+            })?;
+    }
+
+    let beacon_slot = U256::from_be_bytes(EIP1967_BEACON_SLOT.0);
+    let beacon_val = overlay.storage_ref(proxy_address, beacon_slot)?;
+    let actual_beacon = Address::from_word(B256::from(beacon_val.to_be_bytes::<32>()));
+    let beacon_runtime = read_account_bytecode(overlay, actual_beacon)?;
+    let _ = hpm_registry::verify_beacon_runtime_bytecode(
+        proxy_address,
+        actual_beacon,
+        exp_beacon,
+        exp_beacon_hash,
+        &beacon_runtime,
+        req.mandate.metamorphic,
+    )
+    .map_err(|e| SimError::VerificationFailed {
+        code: DiagCode::E3032,
+        address: proxy_address,
+        detail: e.to_string(),
+    })?;
+    Ok(())
+}
+
 fn verify_sealed_code_pin(
     chain_sim: &ChainSimulator,
     overlay: &CacheDB<SimBackendDb>,
@@ -1856,57 +2064,33 @@ fn verify_sealed_code_pin(
             })?;
     }
 
-    if let SealedProxyExpectation::Eip1967Beacon {
-        expected_beacon_address,
-        expected_beacon_codehash,
-        ..
-    } = &pin.proxy
-    {
-        let (Some(exp_beacon), Some(exp_beacon_hash)) =
-            (*expected_beacon_address, *expected_beacon_codehash)
-        else {
-            return Err(SimError::VerificationFailed {
-                code: DiagCode::E3032,
-                address: pin.address,
-                detail: "FC-02: sealed Eip1967Beacon pin MUST specify both expected_beacon_address and expected_beacon_codehash".to_owned(),
-            });
-        };
-        if let Some(registry) = req.registry
-            && let Some(manifest_contract) = registry.get_by_address(chain_id, pin.address)
-            && manifest_contract.proxy_kind == hpm_registry::ProxyKind::Eip1967Beacon
+    let (expected_beacon_address, expected_beacon_codehash) =
+        if let SealedProxyExpectation::Eip1967Beacon {
+            expected_beacon_address,
+            expected_beacon_codehash,
+            ..
+        } = &pin.proxy
         {
-            manifest_contract
-                .validate_beacon_pin(Some(exp_beacon), Some(exp_beacon_hash))
-                .map_err(|e| SimError::VerificationFailed {
-                    code: DiagCode::E3032,
-                    address: pin.address,
-                    detail: e.to_string(),
-                })?;
-        }
-        let beacon_slot = U256::from_be_bytes(EIP1967_BEACON_SLOT.0);
-        let beacon_val = overlay.storage_ref(pin.address, beacon_slot)?;
-        let actual_beacon = Address::from_word(B256::from(beacon_val.to_be_bytes::<32>()));
-        let beacon_runtime = read_account_bytecode(overlay, actual_beacon)?;
-        let _ = hpm_registry::verify_beacon_runtime_bytecode(
-            pin.address,
-            actual_beacon,
-            exp_beacon,
-            exp_beacon_hash,
-            &beacon_runtime,
-            req.mandate.metamorphic,
-        )
-        .map_err(|e| SimError::VerificationFailed {
-            code: DiagCode::E3032,
-            address: pin.address,
-            detail: e.to_string(),
-        })?;
-    }
+            verify_eip1967_beacon_contract(
+                overlay,
+                chain_id,
+                pin.address,
+                *expected_beacon_address,
+                *expected_beacon_codehash,
+                req,
+            )?;
+            (*expected_beacon_address, *expected_beacon_codehash)
+        } else {
+            (None, None)
+        };
 
     let spec = ContractVerificationSpec {
         address: pin.address,
         expected_codehash: pin.expected_runtime_codehash,
         mode,
         proxy_policy: MutableProxyPolicy::PinImplementationStrict,
+        expected_beacon_address,
+        expected_beacon_codehash,
     };
     let receipt = run_single_contract_verification(chain_sim, overlay, &spec, req)?;
 
@@ -2060,6 +2244,16 @@ fn verify_pre_state_contracts(
                     detail: e.to_string(),
                 })?;
         }
+        if matches!(spec.mode, ProxyVerificationMode::Eip1967Beacon { .. }) {
+            verify_eip1967_beacon_contract(
+                overlay,
+                bundle.chain.chain_id(),
+                spec.address,
+                spec.expected_beacon_address,
+                spec.expected_beacon_codehash,
+                req,
+            )?;
+        }
         let receipt = run_single_contract_verification(chain_sim, overlay, spec, req)?;
         if let (Some(impl_addr), Some(impl_hash)) = (
             receipt.verified_implementation,
@@ -2080,18 +2274,36 @@ fn verify_pre_state_contracts(
 
     // 3. INDEPENDENTLY verify remaining sealed bundle pins in `verified_codehashes` /
     //    `verified_impl_codehashes` directly against pre-state bytecode AND manifest proxy rules!
+    verify_remaining_bundle_pins(
+        chain_sim,
+        overlay,
+        bundle.chain.chain_id(),
+        &bundle_pins,
+        &sealed_pin_addrs,
+        req,
+        &mut receipts,
+    )?;
+
+    Ok(receipts)
+}
+
+fn verify_remaining_bundle_pins(
+    chain_sim: &ChainSimulator,
+    overlay: &CacheDB<SimBackendDb>,
+    chain_id: hpm_domain::ChainId,
+    bundle_pins: &BTreeMap<Address, B256>,
+    sealed_pin_addrs: &BTreeSet<Address>,
+    req: &SimulationRequest<'_>,
+    receipts: &mut Vec<LiveVerificationReceipt>,
+) -> Result<(), SimError> {
     let already_receipted: BTreeSet<Address> = receipts.iter().map(|r| r.address).collect();
-    for (&addr, &expected_hash) in &bundle_pins {
+    for (&addr, &expected_hash) in bundle_pins {
         if sealed_pin_addrs.contains(&addr) || already_receipted.contains(&addr) {
             continue;
         }
         if let Some(registry) = req.registry {
             registry
-                .validate_proxy_mode_for_address(
-                    bundle.chain.chain_id(),
-                    addr,
-                    &ProxyVerificationMode::None,
-                )
+                .validate_proxy_mode_for_address(chain_id, addr, &ProxyVerificationMode::None)
                 .map_err(|e| SimError::VerificationFailed {
                     code: DiagCode::E3032,
                     address: addr,
@@ -2103,12 +2315,13 @@ fn verify_pre_state_contracts(
             expected_codehash: expected_hash,
             mode: ProxyVerificationMode::None,
             proxy_policy: MutableProxyPolicy::PinImplementationStrict,
+            expected_beacon_address: None,
+            expected_beacon_codehash: None,
         };
         let receipt = run_single_contract_verification(chain_sim, overlay, &spec, req)?;
         receipts.push(receipt);
     }
-
-    Ok(receipts)
+    Ok(())
 }
 
 struct ProxyProbeResult {

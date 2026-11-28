@@ -24,11 +24,20 @@ use crate::signed_math::{SignedU256, checked_mul_div_u256_val};
 /// Fixed-point scaling factor for Time-Weighted Return compounding (`10^18`).
 const TWR_SCALE: u128 = 1_000_000_000_000_000_000;
 
-/// Fixed-point scaling factor for deterministic `i128` MWR / XIRR `ln`/`exp` bisection (`10^12`).
-const FP_SCALE: i128 = 1_000_000_000_000;
+/// Fixed-point scaling factor for deterministic 27-digit MWR / XIRR `ln`/`exp` root isolation (`10^27`).
+const FP_SCALE: u128 = 1_000_000_000_000_000_000_000_000_000;
 
-/// `ln(2) * 10^12` = `693_147_180_560` (accurate to 12 decimal digits).
-const LN2_SCALED: i128 = 693_147_180_560;
+/// Signed `FP_SCALE` (`10^27`).
+const FP_SCALE_I128: i128 = 1_000_000_000_000_000_000_000_000_000;
+
+/// `ln(2) * 10^27` = `693_147_180_559_945_309_417_232_121` (27 decimal digits).
+const LN2_SCALED: i128 = 693_147_180_559_945_309_417_232_121;
+
+/// `sqrt(2) * 10^27` for symmetric natural-log range reduction `m in [sqrt(1/2), sqrt(2)]`.
+const SQRT2_SCALED: u128 = 1_414_213_562_373_095_048_801_688_724;
+
+/// `sqrt(1/2) * 10^27` for symmetric natural-log range reduction `m in [sqrt(1/2), sqrt(2)]`.
+const INV_SQRT2_SCALED: u128 = 707_106_781_186_547_524_400_844_362;
 
 /// Lower MWR bisection bound: `-99.99%` = `-9_999` bps.
 const MWR_MIN_BPS: i64 = -9_999;
@@ -567,21 +576,13 @@ pub fn compute_mwr_outcome_wide(flows: &[WideTimedCashFlow], horizon: MwrHorizon
         return MwrOutcome::InsufficientData;
     }
 
-    let Some(t_min) = flows.iter().map(|f| f.timestamp_unix_secs).min() else {
-        return MwrOutcome::InsufficientData;
-    };
-    let Some(t_max) = flows.iter().map(|f| f.timestamp_unix_secs).max() else {
-        return MwrOutcome::InsufficientData;
-    };
-    if t_max <= t_min {
-        return MwrOutcome::InsufficientData;
-    }
-
-    let terms = match merge_and_sort_dirichlet_terms(flows, t_min) {
-        Ok(t) => t,
+    // Strip ALL zero cash flows (and zero-net same-timestamp flows) BEFORE computing time span,
+    // horizon, Descartes sign changes, and Dirichlet exponents (`M18`).
+    let (t_min, t_max, terms) = match merge_and_sort_dirichlet_terms(flows) {
+        Ok(parsed) => parsed,
         Err(outcome) => return outcome,
     };
-    if terms.len() < 2 {
+    if terms.len() < 2 || t_max <= t_min {
         return MwrOutcome::InsufficientData;
     }
     let has_pos = terms
@@ -589,16 +590,6 @@ pub fn compute_mwr_outcome_wide(flows: &[WideTimedCashFlow], horizon: MwrHorizon
         .any(|t| !t.coeff.is_zero() && !t.coeff.is_negative());
     let has_neg = terms.iter().any(|t| t.coeff.is_negative());
     if !has_pos || !has_neg {
-        return MwrOutcome::InsufficientData;
-    }
-
-    let Some(t_last_dt) = terms.last().map(|t| t.dt) else {
-        return MwrOutcome::InsufficientData;
-    };
-    let Some(t_first_dt) = terms.first().map(|t| t.dt) else {
-        return MwrOutcome::InsufficientData;
-    };
-    if t_last_dt <= t_first_dt {
         return MwrOutcome::InsufficientData;
     }
 
@@ -642,8 +633,7 @@ struct DirichletTerm {
 
 fn merge_and_sort_dirichlet_terms(
     flows: &[WideTimedCashFlow],
-    t_min: u64,
-) -> Result<Vec<DirichletTerm>, MwrOutcome> {
+) -> Result<(u64, u64, Vec<DirichletTerm>), MwrOutcome> {
     let mut by_ts: BTreeMap<u64, SignedU256> = BTreeMap::new();
     for f in flows {
         if f.amount_base.is_zero() {
@@ -657,16 +647,21 @@ fn merge_and_sort_dirichlet_terms(
             by_ts.insert(f.timestamp_unix_secs, f.amount_base);
         }
     }
+    by_ts.retain(|_, coeff| !coeff.is_zero());
+    let Some((&t_min, _)) = by_ts.first_key_value() else {
+        return Err(MwrOutcome::InsufficientData);
+    };
+    let Some((&t_max, _)) = by_ts.last_key_value() else {
+        return Err(MwrOutcome::InsufficientData);
+    };
     let mut terms = Vec::with_capacity(by_ts.len());
     for (ts, coeff) in by_ts {
-        if !coeff.is_zero() {
-            terms.push(DirichletTerm {
-                dt: i128::from(ts.saturating_sub(t_min)),
-                coeff,
-            });
-        }
+        terms.push(DirichletTerm {
+            dt: i128::from(ts.saturating_sub(t_min)),
+            coeff,
+        });
     }
-    Ok(terms)
+    Ok((t_min, t_max, terms))
 }
 
 fn count_sign_changes(terms: &[DirichletTerm]) -> usize {
@@ -687,7 +682,9 @@ fn count_sign_changes(terms: &[DirichletTerm]) -> usize {
     changes
 }
 
-fn normalize_dirichlet_terms(terms: &[DirichletTerm]) -> Result<Vec<(i128, i128)>, MwrOutcome> {
+fn normalize_dirichlet_terms(
+    terms: &[DirichletTerm],
+) -> Result<Vec<(i128, SignedU256)>, MwrOutcome> {
     let max_bit_len = terms
         .iter()
         .map(|t| t.coeff.magnitude().bit_len())
@@ -696,11 +693,11 @@ fn normalize_dirichlet_terms(terms: &[DirichletTerm]) -> Result<Vec<(i128, i128)
     if max_bit_len == 0 {
         return Err(MwrOutcome::InsufficientData);
     }
-    // Scale ALL non-zero terms uniformly into `<= 54` bits (`~1.8 * 10^16`), leaving > 30 bits of
-    // accumulation headroom above `FP_SCALE = 10^12` inside `i128`. If shared shifting would round
-    // ANY non-zero cashflow down to zero, fail closed with `NumericOverflow` rather than silently
-    // dropping the flow!
-    let shift = max_bit_len.saturating_sub(54);
+    // Scale ALL non-zero terms uniformly into `<= 120` bits so multiplying by `FP_SCALE = 10^27`
+    // (~90 bits) stays `<= 210` bits inside `SignedU256`, leaving > 45 bits of accumulation
+    // headroom. If shared right-shifting would round ANY non-zero flow to zero, fail closed with
+    // `NumericOverflow` rather than silently dropping the cash flow!
+    let shift = max_bit_len.saturating_sub(120);
 
     let mut norm = Vec::with_capacity(terms.len());
     for t in terms {
@@ -713,14 +710,10 @@ fn normalize_dirichlet_terms(terms: &[DirichletTerm]) -> Result<Vec<(i128, i128)
         if !orig_mag.is_zero() && shifted_mag.is_zero() {
             return Err(MwrOutcome::NumericOverflow);
         }
-        let unsigned_mag = u128::try_from(shifted_mag).map_err(|_| MwrOutcome::NumericOverflow)?;
-        let positive_amt = i128::try_from(unsigned_mag).map_err(|_| MwrOutcome::NumericOverflow)?;
         let signed = if t.coeff.is_negative() {
-            positive_amt
-                .checked_neg()
-                .ok_or(MwrOutcome::NumericOverflow)?
+            SignedU256::negative(shifted_mag)
         } else {
-            positive_amt
+            SignedU256::positive(shifted_mag)
         };
         norm.push((t.dt, signed));
     }
@@ -738,11 +731,20 @@ fn checked_mul_signed_u256(a: SignedU256, b: SignedU256) -> Option<SignedU256> {
     }
 }
 
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let rem = a.checked_rem(b).unwrap_or(0);
+        a = b;
+        b = rem;
+    }
+    a
+}
+
 /// Applies Laguerre's sign-reducing derivative to `f(u) = sum c_j * exp(-tau_j * u)`:
 /// multiplying by `exp(tau_p * u)` where `p` is the last index of the first sign-constant block
-/// and differentiating gives `D(u) = sum_{j != p} (c_j * (dt_p - dt_j)) * exp(-tau_j * u)` whose
-/// roots are identical to `(exp(tau_p * u) * f(u))'` and whose sign-change count is strictly
-/// `<= V(f) - 1`.
+/// and differentiating gives `D(u) = sum_{j != p} (c_j * (dt_p - dt_j) / g) * exp(-tau_j * u)`
+/// (with `g = gcd(|dt_p - dt_j|)`) whose roots are identical to `(exp(tau_p * u) * f(u))'` and
+/// whose sign-change count is strictly `<= V(f) - 1`.
 fn differentiate_dirichlet(terms: &[DirichletTerm]) -> Result<Vec<DirichletTerm>, MwrOutcome> {
     let first_neg = terms
         .first()
@@ -758,6 +760,19 @@ fn differentiate_dirichlet(terms: &[DirichletTerm]) -> Result<Vec<DirichletTerm>
         }
     }
     let pivot_dt = terms.get(pivot).ok_or(MwrOutcome::InsufficientData)?.dt;
+    let mut dt_gcd: u128 = 0;
+    for (idx, term) in terms.iter().enumerate() {
+        if idx == pivot {
+            continue;
+        }
+        let delta_abs = pivot_dt
+            .checked_sub(term.dt)
+            .ok_or(MwrOutcome::NumericOverflow)?
+            .unsigned_abs();
+        dt_gcd = gcd_u128(dt_gcd, delta_abs);
+    }
+    let divisor = i128::try_from(dt_gcd.max(1)).map_err(|_| MwrOutcome::NumericOverflow)?;
+
     let mut deriv = Vec::with_capacity(terms.len().saturating_sub(1));
     for (idx, term) in terms.iter().enumerate() {
         if idx == pivot {
@@ -765,6 +780,8 @@ fn differentiate_dirichlet(terms: &[DirichletTerm]) -> Result<Vec<DirichletTerm>
         }
         let delta_dt = pivot_dt
             .checked_sub(term.dt)
+            .ok_or(MwrOutcome::NumericOverflow)?
+            .checked_div(divisor)
             .ok_or(MwrOutcome::NumericOverflow)?;
         let scaled = checked_mul_signed_u256(term.coeff, SignedU256::from_i128(delta_dt))
             .ok_or(MwrOutcome::NumericOverflow)?;
@@ -779,43 +796,59 @@ fn differentiate_dirichlet(terms: &[DirichletTerm]) -> Result<Vec<DirichletTerm>
 }
 
 fn compute_mwr_u_bounds() -> Option<(i128, i128)> {
-    let unit_bps_scale = FP_SCALE.checked_div(i128::from(BPS_DENOMINATOR))?;
-    let min_x = i128::from(BPS_DENOMINATOR)
-        .checked_add(i128::from(MWR_MIN_BPS))?
+    let unit_bps_scale = FP_SCALE.checked_div(u128::from(BPS_DENOMINATOR))?; // 10^23
+    let min_bps_sum = i128::from(BPS_DENOMINATOR).checked_add(i128::from(MWR_MIN_BPS))?;
+    let max_bps_sum = i128::from(BPS_DENOMINATOR).checked_add(i128::from(MWR_MAX_BPS))?;
+    let min_x = u128::try_from(min_bps_sum)
+        .ok()?
         .checked_mul(unit_bps_scale)?;
-    let max_x = i128::from(BPS_DENOMINATOR)
-        .checked_add(i128::from(MWR_MAX_BPS))?
+    let max_x = u128::try_from(max_bps_sum)
+        .ok()?
         .checked_mul(unit_bps_scale)?;
     Some((fp_ln(min_x)?, fp_ln(max_x)?))
 }
 
 fn u_scaled_to_bps(u_scaled: i128) -> Option<i64> {
     let exp_u = fp_exp(u_scaled)?;
-    let diff = exp_u.checked_sub(FP_SCALE)?;
-    let unit = FP_SCALE.checked_div(i128::from(BPS_DENOMINATOR))?; // 10^8
+    let unit = FP_SCALE.checked_div(u128::from(BPS_DENOMINATOR))?; // 10^23
     let half = unit.checked_div(2)?;
-    let rounded = if diff >= 0 {
-        diff.checked_add(half)?.checked_div(unit)?
+    let rounded: i128 = if exp_u >= FP_SCALE {
+        let diff = exp_u.checked_sub(FP_SCALE)?;
+        let q = diff.checked_add(half)?.checked_div(unit)?;
+        i128::try_from(q).ok()?
     } else {
-        diff.checked_neg()?
-            .checked_add(half)?
-            .checked_div(unit)?
-            .checked_neg()?
+        let diff = FP_SCALE.checked_sub(exp_u)?;
+        let q = diff.checked_add(half)?.checked_div(unit)?;
+        i128::try_from(q).ok()?.checked_neg()?
     };
     let bps = i64::try_from(rounded).ok()?;
     Some(bps.clamp(MWR_MIN_BPS, MWR_MAX_BPS))
 }
 
 fn push_distinct_u_root(roots: &mut Vec<i128>, candidate: i128) {
-    // Deduplicate only identical / sub-0.1-bps duplicates (`10^7` in `u_scaled` ~ `0.1 bps`),
-    // preserving arbitrarily close distinct roots (e.g. `30 & 70 bps`, `10.1% & 10.2%`).
-    const U_DEDUP_TOL: i128 = 10_000_000;
+    // Deduplicate only sub-10^-11 duplicates in `u` (`~10^-5 bps` even at `r = 1_000_000 bps`),
+    // cleanly preserving distinct roots separated by even `0.1 bps` at the upper bound (`M18`).
+    const U_DEDUP_TOL: i128 = 10_000_000_000_000_000;
     if roots
         .last()
         .is_none_or(|&prev| candidate.saturating_sub(prev) > U_DEDUP_TOL)
     {
         roots.push(candidate);
     }
+}
+
+/// Checks whether a Dirichlet evaluation `(val, abs_sum)` is zero within a `10^-20` relative
+/// residual bound (`|f(u)| / sum |c_j * factor_j| <= 10^-20`), catching exact and even-multiplicity
+/// tangent roots at critical points and endpoints while staying `>= 10^8x` tighter than close
+/// distinct roots (e.g., `999_980` vs `999_986 bps` has turning-point residual `~2.2 * 10^-12`).
+fn is_approx_zero(val: SignedU256, abs_sum: U256) -> bool {
+    const ROOT_TOL_INV: u128 = 100_000_000_000_000_000_000; // 10^20
+    if val.is_zero() {
+        return true;
+    }
+    val.magnitude()
+        .checked_mul(U256::from(ROOT_TOL_INV))
+        .is_some_and(|lhs| lhs <= abs_sum)
 }
 
 fn isolate_dirichlet_roots(
@@ -860,48 +893,53 @@ fn isolate_dirichlet_roots(
     }
 
     // By Rolle's theorem, `f(u)` is strictly monotonic on every interval `[partitions[i], partitions[i+1]]`.
+    // Inspect EVERY endpoint and derivative critical point for exact / even-multiplicity tangent
+    // roots (`|f(c)| / abs_sum <= 10^-20`) in addition to strict sign-change intervals (`M18`).
     let mut roots: Vec<i128> = Vec::new();
-    let mut prev_pt: Option<(i128, i128)> = None;
+    let mut prev_pt: Option<(i128, SignedU256)> = None;
     for pt in partitions {
-        let val = evaluate_dirichlet_u(&norm, t_span, period_secs, pt)
+        let (val, abs_sum) = evaluate_dirichlet_u(&norm, t_span, period_secs, pt)
             .ok_or(MwrOutcome::NumericOverflow)?;
-        if val == 0 {
+        if is_approx_zero(val, abs_sum) {
             push_distinct_u_root(&mut roots, pt);
-        } else if let Some((prev_u, prev_val)) = prev_pt
-            && prev_val != 0
-            && (prev_val > 0) != (val > 0)
-        {
-            let root_u = bisect_dirichlet_u(&norm, t_span, period_secs, prev_u, pt, prev_val)
-                .ok_or(MwrOutcome::NumericOverflow)?;
-            push_distinct_u_root(&mut roots, root_u);
+            prev_pt = Some((pt, SignedU256::ZERO));
+        } else {
+            if let Some((prev_u, prev_val)) = prev_pt
+                && !prev_val.is_zero()
+                && prev_val.is_negative() != val.is_negative()
+            {
+                let root_u = bisect_dirichlet_u(&norm, t_span, period_secs, prev_u, pt, prev_val)
+                    .ok_or(MwrOutcome::NumericOverflow)?;
+                push_distinct_u_root(&mut roots, root_u);
+            }
+            prev_pt = Some((pt, val));
         }
-        prev_pt = Some((pt, val));
     }
 
     Ok(roots)
 }
 
 fn bisect_dirichlet_u(
-    norm: &[(i128, i128)],
+    norm: &[(i128, SignedU256)],
     t_span: i128,
     period_secs: i128,
     mut lo: i128,
     mut hi: i128,
-    lo_val: i128,
+    lo_val: SignedU256,
 ) -> Option<i128> {
-    // Stop once bracket width <= 10^3 (`10^-9` in `u`, i.e., `10^-5 bps` accuracy).
-    const U_BISECT_TOL: i128 = 1_000;
-    let lo_positive = lo_val > 0;
+    // Stop once bracket width <= 10^12 (`10^-15` in `u`, i.e., `10^-9 bps` even at `r = 100`).
+    const U_BISECT_TOL: i128 = 1_000_000_000_000;
+    let lo_neg = lo_val.is_negative();
     let mut iter: u32 = 0;
-    while hi.saturating_sub(lo) > U_BISECT_TOL && iter < 64 {
+    while hi.saturating_sub(lo) > U_BISECT_TOL && iter < 80 {
         let diff = hi.checked_sub(lo)?;
         let half = diff.checked_div(2)?;
         let mid = lo.checked_add(half)?;
-        let val_mid = evaluate_dirichlet_u(norm, t_span, period_secs, mid)?;
-        if val_mid == 0 {
+        let (val_mid, abs_mid) = evaluate_dirichlet_u(norm, t_span, period_secs, mid)?;
+        if is_approx_zero(val_mid, abs_mid) {
             return Some(mid);
         }
-        if (val_mid > 0) == lo_positive {
+        if val_mid.is_negative() == lo_neg {
             lo = mid;
         } else {
             hi = mid;
@@ -909,136 +947,184 @@ fn bisect_dirichlet_u(
         iter = iter.saturating_add(1);
     }
 
-    let final_lo = evaluate_dirichlet_u(norm, t_span, period_secs, lo)?;
-    let final_hi = evaluate_dirichlet_u(norm, t_span, period_secs, hi)?;
-    if final_lo.unsigned_abs() <= final_hi.unsigned_abs() {
+    let (final_lo, _) = evaluate_dirichlet_u(norm, t_span, period_secs, lo)?;
+    let (final_hi, _) = evaluate_dirichlet_u(norm, t_span, period_secs, hi)?;
+    if final_lo.magnitude() <= final_hi.magnitude() {
         Some(lo)
     } else {
         Some(hi)
     }
 }
 
-/// Evaluates a strictly sign-preserving fixed-point Dirichlet objective directly in `u = ln(1 + r)`
-/// (`SCALE = 10^12`):
+/// Evaluates a strictly sign-preserving 27-digit fixed-point Dirichlet objective directly in
+/// `u = ln(1 + r)` (`FP_SCALE = 10^27`), returning `(signed_sum, abs_l1_sum)` in exact 256-bit
+/// arithmetic:
 /// - For `u >= 0`: `NPV(u) = sum_j CF_j * exp(-(dt_j / period) * u)`
 /// - For `u < 0`: `FV(u) = exp((t_span / period) * u) * NPV(u) = sum_j CF_j * exp(((t_span - dt_j) / period) * u)`
 ///
 /// In BOTH regimes every exponential argument is strictly `<= 0` so every factor lies in `[0, 1]`,
 /// eliminating positive-exponent overflow completely even across multi-decade horizons!
 fn evaluate_dirichlet_u(
-    norm: &[(i128, i128)],
+    norm: &[(i128, SignedU256)],
     t_span: i128,
     period_secs: i128,
     u_scaled: i128,
-) -> Option<i128> {
+) -> Option<(SignedU256, U256)> {
     if period_secs <= 0 {
         return None;
     }
-    let mut total: i128 = 0;
+    let mut total = SignedU256::ZERO;
+    let mut abs_sum = U256::ZERO;
     for &(dt, amt) in norm {
-        if amt == 0 {
+        if amt.is_zero() {
             continue;
         }
-        let term = if u_scaled >= 0 {
+        let factor: u128 = if u_scaled >= 0 {
             if dt == 0 {
-                amt.checked_mul(FP_SCALE)?
+                FP_SCALE
             } else {
                 let exp_arg = fp_mul_div(dt, u_scaled, period_secs)?.checked_neg()?;
-                let discount = fp_exp(exp_arg)?;
-                amt.checked_mul(discount)?
+                fp_exp(exp_arg)?
             }
         } else {
             let rem = t_span.checked_sub(dt)?;
             if rem == 0 {
-                amt.checked_mul(FP_SCALE)?
+                FP_SCALE
             } else {
-                // rem > 0 and u_scaled < 0 => exp_arg <= 0 always!
                 let exp_arg = fp_mul_div(rem, u_scaled, period_secs)?;
-                let factor = fp_exp(exp_arg)?;
-                amt.checked_mul(factor)?
+                fp_exp(exp_arg)?
             }
         };
-        total = total.checked_add(term)?;
+        let term_mag = amt.magnitude().checked_mul(U256::from(factor))?;
+        let term = if amt.is_negative() {
+            SignedU256::negative(term_mag)
+        } else {
+            SignedU256::positive(term_mag)
+        };
+        total = total.checked_add(term).ok()?;
+        abs_sum = abs_sum.checked_add(term_mag)?;
     }
-    Some(total)
+    Some((total, abs_sum))
 }
 
-/// Deterministic checked fixed-point natural logarithm `ln(x / FP_SCALE) * FP_SCALE` for `x > 0`.
-fn fp_ln(mut x: i128) -> Option<i128> {
-    if x <= 0 {
+/// Deterministic checked 27-digit fixed-point natural logarithm `ln(x / FP_SCALE) * FP_SCALE` for
+/// `x > 0` (zero floats, single-step power-of-two reduction, symmetric `[sqrt(1/2), sqrt(2)]` range).
+fn fp_ln(x: u128) -> Option<i128> {
+    if x == 0 {
         return None;
     }
-    let two_scale = FP_SCALE.checked_mul(2)?;
     let mut k: i128 = 0;
-    while x >= two_scale {
-        x = x.checked_div(2)?;
-        k = k.checked_add(1)?;
-    }
-    while x < FP_SCALE {
-        x = x.checked_mul(2)?;
-        k = k.checked_sub(1)?;
-    }
-    // Now x in [FP_SCALE, 2 * FP_SCALE). Compute t = (x - 1) / (x + 1) scaled by FP_SCALE.
-    let num = x.checked_sub(FP_SCALE)?;
-    let den = x.checked_add(FP_SCALE)?;
-    let t = fp_mul_div(num, FP_SCALE, den)?;
-    let t2 = fp_mul_div(t, t, FP_SCALE)?;
+    let m: u128 = if x >= SQRT2_SCALED {
+        let mut shift: u32 = 0;
+        let mut probe = x;
+        while probe >= SQRT2_SCALED {
+            probe = probe.checked_shr(1)?;
+            shift = shift.checked_add(1)?;
+        }
+        k = i128::from(shift);
+        let half = 1u128.checked_shl(shift.saturating_sub(1))?;
+        x.checked_add(half)?.checked_shr(shift)?
+    } else if x < INV_SQRT2_SCALED {
+        let mut shift: u32 = 0;
+        let mut probe = x;
+        while probe < INV_SQRT2_SCALED {
+            probe = probe.checked_shl(1)?;
+            shift = shift.checked_add(1)?;
+        }
+        k = i128::from(shift).checked_neg()?;
+        probe
+    } else {
+        x
+    };
 
-    // Series: ln(m) = 2 * (t + t^3/3 + t^5/5 + ... + t^19/19) — 12-digit accuracy.
-    let mut sum = t;
-    let mut term = t;
-    let mut n: i128 = 3;
-    while n <= 19 {
-        term = fp_mul_div(term, t2, FP_SCALE)?;
+    // Now m in [sqrt(1/2), sqrt(2)], so |t| = |(m - 1) / (m + 1)| <= 0.17158.
+    let t_neg = m < FP_SCALE;
+    let num = m.abs_diff(FP_SCALE);
+    let den = m.checked_add(FP_SCALE)?;
+    let t_mag = hpm_kernel::checked_mul_div_u128(num, FP_SCALE, den, Rounding::Down).ok()?;
+    let t2 = hpm_kernel::checked_mul_div_u128(t_mag, t_mag, FP_SCALE, Rounding::Down).ok()?;
+
+    // Series: ln(m) = +-2 * (t + t^3/3 + t^5/5 + ... + t^35/35) — full 27-digit accuracy.
+    let mut sum = t_mag;
+    let mut term = t_mag;
+    let mut n: u128 = 3;
+    while n <= 35 {
+        term = hpm_kernel::checked_mul_div_u128(term, t2, FP_SCALE, Rounding::Down).ok()?;
         let slice = term.checked_div(n)?;
+        if slice == 0 {
+            break;
+        }
         sum = sum.checked_add(slice)?;
         n = n.checked_add(2)?;
     }
-    let ln_m = sum.checked_mul(2)?;
+    let ln_m_mag = i128::try_from(sum.checked_mul(2)?).ok()?;
+    let ln_m = if t_neg {
+        ln_m_mag.checked_neg()?
+    } else {
+        ln_m_mag
+    };
     let k_ln2 = k.checked_mul(LN2_SCALED)?;
     k_ln2.checked_add(ln_m)
 }
 
-/// Deterministic checked fixed-point exponential `exp(y / FP_SCALE) * FP_SCALE`.
+/// Deterministic checked 27-digit fixed-point exponential `exp(y / FP_SCALE) * FP_SCALE`.
 ///
-/// Saturates cleanly toward `0` for strongly negative exponents (`y < -25 * FP_SCALE`) and caps
-/// strongly positive exponents (`y > 20 * FP_SCALE`) to avoid overflow during extreme bisection
-/// endpoints.
-fn fp_exp(y: i128) -> Option<i128> {
-    let min_y = FP_SCALE.checked_mul(-25)?;
+/// Saturates cleanly to `0` for strongly negative exponents (`y <= -65 * FP_SCALE`) and reduces
+/// around the nearest multiple of `ln(2)` so `|r| <= ln(2)/2 ~ 0.3466`.
+fn fp_exp(y: i128) -> Option<u128> {
+    let min_y = FP_SCALE_I128.checked_mul(-65)?;
     if y <= min_y {
         return Some(0);
     }
-    let max_y = FP_SCALE.checked_mul(20)?;
+    let max_y = FP_SCALE_I128.checked_mul(20)?;
     let clamped_y = y.min(max_y);
 
-    // Range reduce: clamped_y = k * LN2 + r with |r| <= LN2.
-    let k = clamped_y.checked_div(LN2_SCALED)?;
+    // Nearest-integer range reduction: clamped_y = k * LN2 + r with |r| <= LN2 / 2.
+    let half_ln2 = LN2_SCALED.checked_div(2)?;
+    let k = if clamped_y >= 0 {
+        clamped_y.checked_add(half_ln2)?.checked_div(LN2_SCALED)?
+    } else {
+        clamped_y
+            .checked_neg()?
+            .checked_add(half_ln2)?
+            .checked_div(LN2_SCALED)?
+            .checked_neg()?
+    };
     let r = clamped_y.checked_sub(k.checked_mul(LN2_SCALED)?)?;
+    let r_abs = r.unsigned_abs();
+    let r_neg = r < 0;
 
-    // Taylor series: exp(r) = sum_{n=0}^{16} r^n / n! — full 12-digit accuracy.
-    let mut sum = FP_SCALE;
-    let mut term = FP_SCALE;
-    let mut n: i128 = 1;
-    while n <= 16 {
-        term = fp_mul_div(term, r, FP_SCALE)?;
-        term = term.checked_div(n)?;
-        sum = sum.checked_add(term)?;
+    // Taylor series: exp(r) = sum_{n=0}^{26} r^n / n! — full 27-digit accuracy.
+    let mut sum: i128 = FP_SCALE_I128;
+    let mut term_mag: u128 = FP_SCALE;
+    let mut n: u128 = 1;
+    while n <= 26 {
+        term_mag =
+            hpm_kernel::checked_mul_div_u128(term_mag, r_abs, FP_SCALE, Rounding::Down).ok()?;
+        term_mag = term_mag.checked_div(n)?;
+        if term_mag == 0 {
+            break;
+        }
+        let term_i128 = i128::try_from(term_mag).ok()?;
+        if r_neg && n.checked_rem(2) == Some(1) {
+            sum = sum.checked_sub(term_i128)?;
+        } else {
+            sum = sum.checked_add(term_i128)?;
+        }
         n = n.checked_add(1)?;
     }
 
-    // Apply 2^k cleanly.
+    let sum_u128 = u128::try_from(sum).ok()?;
     if k >= 0 {
         let shift = u32::try_from(k).ok()?;
-        let factor = 1i128.checked_shl(shift)?;
-        sum.checked_mul(factor)
+        sum_u128.checked_shl(shift)
     } else {
-        let neg_k = k.checked_neg()?;
-        let shift = u32::try_from(neg_k).ok()?;
-        if shift >= 127 {
+        let neg_k = u32::try_from(k.checked_neg()?).ok()?;
+        if neg_k >= 128 {
             Some(0)
         } else {
-            sum.checked_shr(shift)
+            let half = 1u128.checked_shl(neg_k.saturating_sub(1))?;
+            sum_u128.checked_add(half)?.checked_shr(neg_k)
         }
     }
 }
