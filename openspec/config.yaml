@@ -15,9 +15,11 @@ context: |
   Non-Negotiable Engineering Constraints:
   1. Strict Idiomatic Rust: First-party ZERO `dyn` trait objects across all `hpm-*` crates & public
      interfaces (enforced via Clippy + `xtask no-dyn`; internal `dyn` in third-party deps like
-     `miette::Report` never leaked), minimal `Box`, minimal `clone`/`Copy`/`to_owned`, ZERO
-     panics/unwraps/expects/unchecked indexing. Executable plans MUST use the pure typed HCL
-     evaluator (NEVER Rhai, which boxes `dyn Variant`).
+     `miette::Report` never leaked), minimal `Box`, Allocation & Clone-Budget Discipline (`#148`:
+     `&'static str`/`Cow<'static, str>` error & DTO statics, `Arc<JsonAbi>`, `Arc<str>`/`SmolStr`
+     repeated IDs, borrowed scope layers, zero-alloc `.windows(2)` checks, `xtask alloc-budget`
+     telemetry), ZERO panics/unwraps/expects/unchecked indexing. Executable plans MUST use the pure
+     typed HCL evaluator (NEVER Rhai, which boxes `dyn Variant`).
   2. Execution Contract Invariant: Concrete backend lowering (`hpm-lowering`) MUST occur BEFORE
      local REVM simulation and BEFORE user approval. `hpm-exec` MUST verify byte-identity against
      the approved `ExecutionId` before signing.
