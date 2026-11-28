@@ -5,16 +5,17 @@ use std::collections::BTreeSet;
 
 use alloy_primitives::B256;
 use hpm_domain::{
-    AsyncExecutionStrategy, BlockRef, CanonicalWriter, DependencyKind, DiagCode, Diagnostic,
-    DiagnosticEnvelope, ExecutionDag, ExecutionId, FlowEdge, FlowNode, FlowNodeKind, GraphIdx,
-    NodeStateDto, PlanId, PlanResponse, SCHEMA_VERSION, SimulationCertificate,
+    AsyncExecutionStrategy, BoundaryId, CanonicalWriter, DependencyKind, DiagCode, Diagnostic,
+    DiagnosticEnvelope, ExecutionDag, FlowEdge, FlowNode, FlowNodeKind, GraphIdx, NodeStateDto,
+    PlanId, PlanResponse, SCHEMA_VERSION, SimulationCertificate,
 };
+use hpm_execution_ir::LoweredBundle;
 
 use crate::dag::{AmountResolution, BorrowCapEnforcement, FlowDagArena, FlowNodePayload};
 use crate::error::FlowGraphError;
 use crate::passes::{
-    FlowPlannerConfig, OptimizationAccumulator, PreAsyncDecision, RewriteWitness,
-    SwapConsolidation,
+    BundleGuardRequirement, FlowPlannerConfig, OptimizationAccumulator, PlannedBundle,
+    PreAsyncDecision, RewriteWitness, SwapConsolidation,
     cross_chain::{compute_pre_lowering_bundle_digest, run_pass5_cross_chain},
     netting::run_pass2_netting,
     pooling::run_pass1_pooling,
@@ -39,6 +40,10 @@ pub struct FlowPlanOutput {
     pub arena: FlowDagArena,
     /// Verified canonical topological ordering across all arena vertices.
     pub topo_order: Vec<GraphIdx>,
+    /// Planned bundles carrying propagated `M7` required guard constraints alongside `FC-07` boundaries.
+    pub planned_bundles: Vec<PlannedBundle>,
+    /// Flattened `M7` required guard constraints across all planned bundles.
+    pub required_bundle_guards: Vec<BundleGuardRequirement>,
     /// All kernel-verified Pass 2 & Pass 5 rewrite witnesses (`FLOW-002` / `FC-06`).
     pub rewrite_witnesses: Vec<RewriteWitness>,
     /// All Pass 3 swap consolidation attribution records.
@@ -175,6 +180,8 @@ impl FlowPlanner {
             ready_for_simulation,
             arena,
             topo_order,
+            planned_bundles: acc.planned_bundles,
+            required_bundle_guards: acc.required_bundle_guards,
             rewrite_witnesses: acc.rewrite_witnesses,
             swap_consolidations: acc.swap_consolidations,
             pre_async_decisions: acc.pre_async_decisions,
@@ -265,54 +272,174 @@ fn build_plan_diagnostics(
     (diag_envelope, ready_for_simulation)
 }
 
-/// Externally authenticated lowered-bundle and REVM simulation binding required before a planned
-/// [`hpm_domain::AtomicBundle`] may transition `PlanResponse::can_approve` to `true` (`FC-01`/`FC-07`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifiedBundleAttestation {
-    /// Planned bundle identifier in `PlanResponse::dag.atomic_bundles`.
-    pub bundle_id: u32,
-    /// Concrete post-lowering [`ExecutionId`] sealed by `hpm-lowering` (NEVER a pre-lowering digest).
-    pub lowered_execution_id: ExecutionId,
-    /// Concrete non-zero post-lowering `calldata_hash` sealed by `hpm-lowering`.
-    pub lowered_calldata_hash: B256,
-    /// Externally supplied expected REVM simulation certificate approval digest (NEVER sourced
-    /// self-referentially from `certificate.approval_digest`).
+/// Externally authenticated concrete [`LoweredBundle`] + local REVM [`SimulationCertificate`]
+/// attestation required before `PlanResponse::can_approve` may become `true` (`B2`/`FC-01`/`FC-07`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedBundleAttestation<'a> {
+    /// Actual concrete lowered execution bundle sealed by `hpm-lowering` and simulated by `hpm-sim`.
+    ///
+    /// [`recompute_plan_approval_eligibility`] recomputes `compute_execution_id()`,
+    /// `calldata_hash()`, and `validate_sealed_invariants()` directly from `lowered_bundle` —
+    /// NEVER trusting caller-supplied digest fields!
+    pub lowered_bundle: &'a LoweredBundle,
+    /// Externally supplied expected REVM simulation certificate approval digest (held or computed
+    /// outside `certificate`, NEVER sourced self-referentially from `certificate.approval_digest`).
     pub expected_approval_digest: B256,
-    /// Pinned snapshot block reference against which REVM simulation ran.
-    pub block_ref: BlockRef,
-    /// Canonical hash of the governing `RiskMandate`.
-    pub mandate_hash: B256,
-    /// Expiration timestamp in Unix seconds committed in both lowered bundle and certificate.
-    pub expires_at_unix_secs: u64,
-    /// Cryptographically bound REVM simulation certificate for `lowered_execution_id`.
-    pub certificate: SimulationCertificate,
+    /// Cryptographically bound REVM simulation certificate issued for `lowered_bundle`.
+    pub certificate: &'a SimulationCertificate,
 }
 
-/// Recomputes `response.can_approve` fail-closed after concrete lowering and local REVM simulation.
-///
-/// Sets `can_approve = true` ONLY when:
-/// 1. Zero error diagnostics exist and zero nodes are `Failed` or `Blocked`;
-/// 2. Every `wave >= 1` bundle has explicit `required_boundaries` present in `async_boundaries`;
-/// 3. Every active [`hpm_domain::AtomicBundle`] has been concretely lowered (non-zero
-///    `calldata_hash` and `execution_id` strictly distinct from the pre-lowering planned digest);
-/// 4. Every active bundle has a matching `passed == true` [`hpm_domain::BundleSimulationRef`] AND
-///    a matching [`VerifiedBundleAttestation`] whose `certificate` passes
-///    `verify_against_metadata` against the externally supplied `lowered_execution_id`,
-///    `expected_approval_digest`, `block_ref`, `mandate_hash`, and unexpired `expires_at_unix_secs`.
-pub fn recompute_plan_approval_eligibility(
-    response: &mut PlanResponse,
-    attestations: &[VerifiedBundleAttestation],
+fn boundaries_match(lhs: &[BoundaryId], rhs: &[BoundaryId]) -> bool {
+    let mut a: Vec<BoundaryId> = lhs.to_vec();
+    a.sort_unstable();
+    a.dedup();
+    let mut b: Vec<BoundaryId> = rhs.to_vec();
+    b.sort_unstable();
+    b.dedup();
+    a == b
+}
+
+fn verify_single_bundle_attestation(
+    bundle: &hpm_domain::AtomicBundle,
+    known_boundaries: &BTreeSet<u32>,
+    required_guards: &[BundleGuardRequirement],
+    simulations: &[hpm_domain::BundleSimulationRef],
+    attestations: &[VerifiedBundleAttestation<'_>],
     now_secs: u64,
 ) -> bool {
-    if response.diagnostics.has_errors() {
+    let pre_lowering_digest = compute_pre_lowering_bundle_digest(
+        bundle.bundle_id,
+        bundle.wave,
+        bundle.chain,
+        bundle.target,
+        bundle.sender,
+        bundle.executor,
+        &bundle.node_indices,
+        &bundle.required_boundaries,
+    );
+    if bundle.execution_id.is_zero()
+        || bundle.calldata_hash.is_zero()
+        || bundle.execution_id == pre_lowering_digest
+    {
+        return false;
+    }
+    if bundle.wave >= 1
+        && (bundle.required_boundaries.is_empty()
+            || bundle
+                .required_boundaries
+                .iter()
+                .any(|req| !known_boundaries.contains(&req.0)))
+    {
+        return false;
+    }
+
+    let mut matched_att: Option<&VerifiedBundleAttestation<'_>> = None;
+    for att in attestations {
+        if att.lowered_bundle.bundle_id == bundle.bundle_id {
+            if matched_att.is_some() {
+                return false;
+            }
+            matched_att = Some(att);
+        }
+    }
+    let Some(att) = matched_att else {
+        return false;
+    };
+    let lb = att.lowered_bundle;
+    if lb.validate_sealed_invariants().is_err() {
+        return false;
+    }
+    let exec_id = lb.compute_execution_id();
+    let calldata_hash = lb.calldata_hash();
+    if exec_id.0.is_zero()
+        || calldata_hash.is_zero()
+        || exec_id.0 == pre_lowering_digest
+        || bundle.execution_id != exec_id.0
+        || bundle.calldata_hash != calldata_hash
+    {
+        return false;
+    }
+    if lb.wave != bundle.wave
+        || lb.chain != bundle.chain
+        || lb.target != bundle.target
+        || lb.sender != bundle.sender
+        || lb.executor != bundle.executor
+        || lb.block_ref.chain != bundle.chain
+        || lb.mandate_hash.is_zero()
+        || now_secs > lb.expires_at_unix_secs
+        || !boundaries_match(&bundle.required_boundaries, &lb.required_boundaries)
+    {
+        return false;
+    }
+
+    // M7: Every verified borrow-cap guard requirement propagated onto this bundle MUST match the
+    // actual executing `lowered_bundle.postcondition_commitment` `(guard_address, checks_digest)`!
+    for req_guard in required_guards
+        .iter()
+        .filter(|g| g.bundle_id == bundle.bundle_id)
+    {
+        let Some(pc) = &lb.postcondition_commitment else {
+            return false;
+        };
+        if pc.guard_address != req_guard.guard_address
+            || pc.checks_digest != req_guard.checks_digest
+            || pc.health_check_count == 0
+        {
+            return false;
+        }
+    }
+
+    let expected_exec_id = exec_id.0;
+    let has_passing_sim = simulations.iter().any(|sim| {
+        sim.bundle_id == bundle.bundle_id && sim.execution_id == expected_exec_id && sim.passed
+    });
+    if !has_passing_sim || att.expected_approval_digest.is_zero() {
+        return false;
+    }
+
+    att.certificate.verify_against_metadata(
+        exec_id.0,
+        att.expected_approval_digest,
+        lb.block_ref,
+        lb.mandate_hash,
+        lb.expires_at_unix_secs,
+    )
+}
+
+/// Recomputes `response.can_approve` fail-closed after concrete lowering (`hpm-lowering`) and local
+/// REVM simulation (`hpm-sim`) (`B2` / `M7` / `FC-01` / `FC-07`).
+///
+/// Sets `can_approve = true` ONLY when every active planned bundle has a matching concrete
+/// [`LoweredBundle`] passing `validate_sealed_invariants()`, exact `compute_execution_id()` &
+/// `calldata_hash()` & `required_boundaries` parity, matching `M7` `required_guards` commitment
+/// `(guard_address, checks_digest)` on `lowered_bundle.postcondition_commitment`, a passing
+/// `BundleSimulationRef`, and an unexpired [`SimulationCertificate`] verified via
+/// `verify_against_metadata` against the externally supplied `expected_approval_digest`.
+pub fn recompute_plan_approval_eligibility(
+    response: &mut PlanResponse,
+    required_guards: &[BundleGuardRequirement],
+    attestations: &[VerifiedBundleAttestation<'_>],
+    now_secs: u64,
+) -> bool {
+    if response.diagnostics.has_errors()
+        || response
+            .dag
+            .nodes
+            .iter()
+            .any(|n| matches!(n.state, NodeStateDto::Failed | NodeStateDto::Blocked))
+    {
         response.can_approve = false;
         return false;
     }
-    if response
+    let known_bundles: BTreeSet<u32> = response
         .dag
-        .nodes
+        .atomic_bundles
         .iter()
-        .any(|n| matches!(n.state, NodeStateDto::Failed | NodeStateDto::Blocked))
+        .map(|b| b.bundle_id)
+        .collect();
+    if required_guards
+        .iter()
+        .any(|g| !known_bundles.contains(&g.bundle_id))
     {
         response.can_approve = false;
         return false;
@@ -324,68 +451,78 @@ pub fn recompute_plan_approval_eligibility(
         .map(|b| b.boundary_id)
         .collect();
     for bundle in &response.dag.atomic_bundles {
-        let pre_lowering_digest = compute_pre_lowering_bundle_digest(
-            bundle.bundle_id,
-            bundle.wave,
-            bundle.chain,
-            bundle.target,
-            bundle.sender,
-            bundle.executor,
-            &bundle.node_indices,
-            &bundle.required_boundaries,
-        );
-        if bundle.execution_id.is_zero()
-            || bundle.calldata_hash.is_zero()
-            || bundle.execution_id == pre_lowering_digest
-        {
-            response.can_approve = false;
-            return false;
-        }
-        if bundle.wave >= 1
-            && (bundle.required_boundaries.is_empty()
-                || bundle
-                    .required_boundaries
-                    .iter()
-                    .any(|req| !known_boundaries.contains(&req.0)))
-        {
-            response.can_approve = false;
-            return false;
-        }
-        let has_passing_sim = response.simulations.iter().any(|sim| {
-            sim.bundle_id == bundle.bundle_id
-                && sim.execution_id == bundle.execution_id
-                && sim.passed
-        });
-        if !has_passing_sim {
-            response.can_approve = false;
-            return false;
-        }
-        let has_valid_attestation = attestations.iter().any(|att| {
-            att.bundle_id == bundle.bundle_id
-                && !att.lowered_execution_id.0.is_zero()
-                && att.lowered_execution_id.0 == bundle.execution_id
-                && att.lowered_execution_id.0 != pre_lowering_digest
-                && !att.lowered_calldata_hash.is_zero()
-                && att.lowered_calldata_hash == bundle.calldata_hash
-                && !att.expected_approval_digest.is_zero()
-                && att.block_ref.chain == bundle.chain
-                && !att.mandate_hash.is_zero()
-                && now_secs <= att.expires_at_unix_secs
-                && att.certificate.verify_against_metadata(
-                    att.lowered_execution_id.0,
-                    att.expected_approval_digest,
-                    att.block_ref,
-                    att.mandate_hash,
-                    att.expires_at_unix_secs,
-                )
-        });
-        if !has_valid_attestation {
+        if !verify_single_bundle_attestation(
+            bundle,
+            &known_boundaries,
+            required_guards,
+            &response.simulations,
+            attestations,
+            now_secs,
+        ) {
             response.can_approve = false;
             return false;
         }
     }
     response.can_approve = true;
     true
+}
+
+/// Recomputes `output.response.can_approve` directly over a [`FlowPlanOutput`], verifying BOTH
+/// live `output.arena` borrow-cap assertions (`M7`) AND concrete [`VerifiedBundleAttestation`]
+/// bindings (`B2`).
+pub fn recompute_plan_output_approval_eligibility(
+    output: &mut FlowPlanOutput,
+    attestations: &[VerifiedBundleAttestation<'_>],
+    now_secs: u64,
+) -> bool {
+    let mut merged_guards: BTreeSet<BundleGuardRequirement> =
+        output.required_bundle_guards.iter().copied().collect();
+    for pb in &output.planned_bundles {
+        for &g in &pb.required_guards {
+            merged_guards.insert(g);
+        }
+    }
+    for v in output.arena.vertices() {
+        if !v.is_active() {
+            continue;
+        }
+        match v.payload {
+            FlowNodePayload::BorrowCapAssertion {
+                enforcement: BorrowCapEnforcement::PendingOnchainGuard,
+                ..
+            } => {
+                output.response.can_approve = false;
+                return false;
+            }
+            FlowNodePayload::BorrowCapAssertion {
+                enforcement:
+                    BorrowCapEnforcement::EnforcedByGuard {
+                        guard_address,
+                        checks_digest,
+                        debt_token,
+                        account,
+                        max_debt_raw,
+                    },
+                ..
+            } => {
+                let Some(bundle_id) = v.bundle_id else {
+                    output.response.can_approve = false;
+                    return false;
+                };
+                merged_guards.insert(BundleGuardRequirement {
+                    bundle_id,
+                    guard_address,
+                    checks_digest,
+                    debt_token,
+                    account,
+                    max_debt_raw,
+                });
+            }
+            _ => {}
+        }
+    }
+    let guards: Vec<BundleGuardRequirement> = merged_guards.into_iter().collect();
+    recompute_plan_approval_eligibility(&mut output.response, &guards, attestations, now_secs)
 }
 
 /// Computes a deterministic, content-addressed BLAKE3 [`PlanId`] excluding cosmetic source spans.

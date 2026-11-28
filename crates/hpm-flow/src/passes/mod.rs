@@ -10,8 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, B256, address};
 use hpm_domain::{
-    AssetId, AsyncBoundary, AsyncExecutionStrategy, AtomicBundle, Availability, CanonicalWriter,
-    Chain, Diagnostic, GraphIdx, NettedFlowRecord, OptimizationSummary, PositionId,
+    AssetId, AsyncBoundary, AsyncExecutionStrategy, AtomicBundle, Availability, BoundaryId,
+    CanonicalWriter, Chain, Diagnostic, ExecutionTarget, GraphIdx, NettedFlowRecord,
+    OptimizationSummary, PositionId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -281,6 +282,52 @@ pub struct PreAsyncDecision {
 /// `ParallelPreAsync` Wave 0 admission (`M12`).
 pub const DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI: u128 = 1_000_000_000_000_000;
 
+/// Conservative default Wave 0 per-executable-node tx gas fee reserve (`0.0005 ETH`) (`M12`).
+///
+/// Deducted from destination native balance alongside `pre_async_native_spend` so Wave 0 execution
+/// fees can NEVER erode `reserved_native_gas_wei`.
+pub const DEFAULT_WAVE0_TX_GAS_FEE_PER_NODE_WEI: u128 = 500_000_000_000_000;
+
+/// Required on-chain `HpmPostConditionGuard` commitment propagated from a verified
+/// `BorrowCapAssertion` vertex onto a planned `AtomicBundle` (`M7`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct BundleGuardRequirement {
+    /// Owning planned `AtomicBundle::bundle_id`.
+    pub bundle_id: u32,
+    /// Required `PostConditionCommitment::guard_address`.
+    pub guard_address: Address,
+    /// Required `PostConditionCommitment::checks_digest`.
+    pub checks_digest: B256,
+    /// Verified debt token contract enforced by `DebtTokenCapCheck`.
+    pub debt_token: Address,
+    /// Verified borrower account enforced by `DebtTokenCapCheck`.
+    pub account: Address,
+    /// Verified non-vacuous `maxDebtBalance` bound (`<= cap_bound`).
+    pub max_debt_raw: u128,
+}
+
+/// Planned atomic bundle metadata carrying explicit `M7` required guard constraints alongside
+/// `AtomicBundle` routing & `FC-07` boundary fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedBundle {
+    /// Bundle identifier matching `AtomicBundle::bundle_id`.
+    pub bundle_id: u32,
+    /// Execution wave (`0` = pre-async, `1+` = post-async).
+    pub wave: u16,
+    /// Target EVM chain.
+    pub chain: Chain,
+    /// Concrete lowering backend target.
+    pub target: ExecutionTarget,
+    /// Originating transaction sender EOA.
+    pub sender: Address,
+    /// On-chain executor/VM contract address.
+    pub executor: Address,
+    /// Required upstream async boundaries (`FC-07`).
+    pub required_boundaries: Vec<BoundaryId>,
+    /// Required on-chain `HpmPostConditionGuard` commitments for borrow-cap assertions (`M7`).
+    pub required_guards: Vec<BundleGuardRequirement>,
+}
+
 /// Verified on-chain ERC-4626 vault exchange-rate snapshot observed at a pinned block (`M9`/`FC-06`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PinnedVaultRate {
@@ -310,6 +357,12 @@ pub struct FlowPlannerConfig {
     /// Optional per-sender Wave 1+ gas requirement `(Chain, Sender) -> wei` (falls back to
     /// `min_pre_async_gas_reserve_wei` when omitted).
     pub required_wave1_plus_gas_wei: BTreeMap<(Chain, Address), u128>,
+    /// Optional explicit Wave 0 execution gas fee budget `(Chain, Sender) -> wei` (Pass 5 enforces
+    /// `max(explicit, wave0_executable_nodes * min_wave0_tx_gas_fee_per_node_wei)` > 0 per `M12`).
+    pub estimated_wave0_gas_fee_wei: BTreeMap<(Chain, Address), u128>,
+    /// Conservative minimum Wave 0 tx gas fee per executable Wave 0 node in wei (must be `> 0`;
+    /// defaults to [`DEFAULT_WAVE0_TX_GAS_FEE_PER_NODE_WEI`]).
+    pub min_wave0_tx_gas_fee_per_node_wei: u128,
     /// Minimum required reserved destination native gas in wei for Wave 0 admission.
     pub min_pre_async_gas_reserve_wei: u128,
     /// Pinned on-chain ERC-4626 vault snapshot rates `(Chain, VaultAddress) -> PinnedVaultRate`
@@ -337,6 +390,8 @@ impl FlowPlannerConfig {
             observed_balances: BTreeMap::new(),
             reserved_native_gas_wei: BTreeMap::new(),
             required_wave1_plus_gas_wei: BTreeMap::new(),
+            estimated_wave0_gas_fee_wei: BTreeMap::new(),
+            min_wave0_tx_gas_fee_per_node_wei: DEFAULT_WAVE0_TX_GAS_FEE_PER_NODE_WEI,
             min_pre_async_gas_reserve_wei: DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI,
             pinned_vault_rates: BTreeMap::new(),
             assumed_netting_fee_bps: 30,
@@ -380,6 +435,10 @@ pub struct OptimizationAccumulator {
     pub pre_async_decisions: Vec<PreAsyncDecision>,
     /// Partitioned atomic bundles produced by Pass 5.
     pub atomic_bundles: Vec<AtomicBundle>,
+    /// Planned bundles carrying propagated `M7` required guard constraints.
+    pub planned_bundles: Vec<PlannedBundle>,
+    /// Flattened `M7` required guard constraints across all planned bundles.
+    pub required_bundle_guards: Vec<BundleGuardRequirement>,
     /// Cross-chain async boundaries produced by Pass 5.
     pub async_boundaries: Vec<AsyncBoundary>,
 }

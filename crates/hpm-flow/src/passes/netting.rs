@@ -975,7 +975,15 @@ fn verify_live_scheduled_checkpoint(
     let Some(chk_v) = arena.get(checkpoint_node) else {
         return false;
     };
-    if !chk_v.is_active() || chk_v.chain != chain {
+    // M9: ScheduledOnchainCheckpoint MUST be an active, executable on-chain Transaction action
+    // (strictly rejecting GaugeClaim payloads attached to OffchainRead, CompilePure, ExternalQuote,
+    // Assert, or non-Transaction vertices that will never execute on-chain!).
+    if !chk_v.is_active()
+        || !chk_v.is_executable_onchain_action()
+        || !chk_v.is_onchain_write()
+        || chk_v.stage != hpm_domain::Stage::Transaction
+        || chk_v.chain != chain
+    {
         return false;
     }
     let matches_gauge = matches!(

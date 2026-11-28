@@ -1,17 +1,18 @@
 //! Comprehensive unit, security (`FC-06`, `FLOW-001`, `FLOW-002`), dual-async-strategy,
 //! 250-position scale, and property tests for `hpm-flow`.
 
+mod common;
+
 use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, B256, U256, address};
 use alloy_sol_types::{SolCall, sol};
 use bytes::Bytes;
 use hpm_domain::{
-    AssetId, AsyncExecutionStrategy, Availability, AvailabilityProvenance, BatchId, BlockRef,
-    BoundaryId, BundleSimulationRef, Chain, DependencyKind, DiagCode, EffectSet, ExecutionId,
-    ExecutionTarget, FlowNodeKind, GraphIdx, Known, NodeStateDto, PositionId, ProtocolId,
-    ReceiptStandard, SCHEMA_VERSION, Severity, SimulationCertificate, SnapshotId, Stage,
-    TokenAmountDto, UnavailableReason, UnixMs,
+    AssetId, AsyncExecutionStrategy, Availability, AvailabilityProvenance, BatchId, BoundaryId,
+    BundleSimulationRef, Chain, DependencyKind, DiagCode, EffectSet, ExecutionTarget, FlowNodeKind,
+    GraphIdx, Known, NodeStateDto, PositionId, ProtocolId, ReceiptStandard, SCHEMA_VERSION,
+    Severity, SnapshotId, Stage, TokenAmountDto, UnavailableReason, UnixMs,
 };
 use hpm_execution_ir::{
     AccessMode, ActionGraph, CustodyDomain, EntitlementEffect, IrNode, IrOp, IrType, NodeId,
@@ -25,8 +26,9 @@ use hpm_flow::{
     ObservedPositionState, PinnedVaultRate, PositionChangeKind, PreAsyncSafetyFlags,
     SwapGroupQuote, SwapMergePolicy, SwapQuoteProvenance, VerifiedBundleAttestation,
     WaveAdmissionOutcome, compute_strongest_child_aggregate_floor,
-    mark_borrow_cap_enforced_by_guard, recompute_plan_approval_eligibility, reconcile_positions,
-    validate_rewrite_witness, validate_rewrite_witness_against_nodes,
+    mark_borrow_cap_enforced_by_guard, recompute_plan_approval_eligibility,
+    recompute_plan_output_approval_eligibility, reconcile_positions, validate_rewrite_witness,
+    validate_rewrite_witness_against_nodes,
 };
 use proptest::prelude::{ProptestConfig, any, proptest};
 use smallvec::{SmallVec, smallvec};
@@ -61,101 +63,6 @@ mod test_guard_abi {
     }
 }
 
-fn build_synthetic_pre_lowering_attestations(
-    response: &hpm_domain::PlanResponse,
-    expires_at_unix_secs: u64,
-) -> Vec<VerifiedBundleAttestation> {
-    response
-        .dag
-        .atomic_bundles
-        .iter()
-        .map(|bundle| {
-            let block_ref = BlockRef {
-                chain: bundle.chain,
-                number: 100,
-                hash: B256::repeat_byte(0x01),
-                parent_hash: B256::repeat_byte(0x02),
-                state_root: B256::repeat_byte(0x03),
-                timestamp: 1_795_000_000,
-            };
-            let mandate_hash = B256::repeat_byte(0xAA);
-            let cert = SimulationCertificate::new_authenticated(
-                bundle.execution_id,
-                block_ref,
-                mandate_hash,
-                expires_at_unix_secs,
-                B256::repeat_byte(0xBB),
-            );
-            VerifiedBundleAttestation {
-                bundle_id: bundle.bundle_id,
-                lowered_execution_id: ExecutionId(bundle.execution_id),
-                lowered_calldata_hash: bundle.calldata_hash,
-                expected_approval_digest: cert.approval_digest,
-                block_ref,
-                mandate_hash,
-                expires_at_unix_secs,
-                certificate: cert,
-            }
-        })
-        .collect()
-}
-
-fn attach_concrete_lowered_attestations(
-    response: &mut hpm_domain::PlanResponse,
-    seed_byte: u8,
-    expires_at_unix_secs: u64,
-) -> Vec<VerifiedBundleAttestation> {
-    response.simulations.clear();
-    let mut attestations = Vec::with_capacity(response.dag.atomic_bundles.len());
-    for bundle in &mut response.dag.atomic_bundles {
-        let mut eid_bytes = [seed_byte; 32];
-        if let Some(prefix) = eid_bytes.get_mut(0..4) {
-            prefix.copy_from_slice(&bundle.bundle_id.to_be_bytes());
-        }
-        let mut cd_bytes = [seed_byte.wrapping_add(1); 32];
-        if let Some(prefix) = cd_bytes.get_mut(0..4) {
-            prefix.copy_from_slice(&bundle.bundle_id.to_be_bytes());
-        }
-        let lowered_execution_id = ExecutionId(B256::from(eid_bytes));
-        let lowered_calldata_hash = B256::from(cd_bytes);
-        bundle.execution_id = lowered_execution_id.0;
-        bundle.calldata_hash = lowered_calldata_hash;
-        response.simulations.push(BundleSimulationRef {
-            bundle_id: bundle.bundle_id,
-            execution_id: lowered_execution_id.0,
-            passed: true,
-        });
-        let block_ref = BlockRef {
-            chain: bundle.chain,
-            number: 100,
-            hash: B256::repeat_byte(0x01),
-            parent_hash: B256::repeat_byte(0x02),
-            state_root: B256::repeat_byte(0x03),
-            timestamp: 1_795_000_000,
-        };
-        let mandate_hash = B256::repeat_byte(0xAA);
-        let certificate = SimulationCertificate::new_authenticated(
-            lowered_execution_id.0,
-            block_ref,
-            mandate_hash,
-            expires_at_unix_secs,
-            B256::repeat_byte(0xBB),
-        );
-        let expected_approval_digest = certificate.approval_digest;
-        attestations.push(VerifiedBundleAttestation {
-            bundle_id: bundle.bundle_id,
-            lowered_execution_id,
-            lowered_calldata_hash,
-            expected_approval_digest,
-            block_ref,
-            mandate_hash,
-            expires_at_unix_secs,
-            certificate,
-        });
-    }
-    attestations
-}
-
 fn encode_debt_cap_guard(
     debt_token: Address,
     account: Address,
@@ -172,7 +79,7 @@ fn encode_debt_cap_guard(
     }
     .abi_encode();
     let commitment = PostConditionCommitment {
-        guard_address: address!("9999999999999999999999999999999999999999"),
+        guard_address: common::GUARD_ADDR,
         mandatory_guard_call_index: 0,
         checks_digest: PostConditionCommitment::compute_checks_digest(&calldata),
         min_output_check_count: 0,
@@ -1262,6 +1169,14 @@ fn scale_250_positions_is_deterministic_and_json_roundtrips() {
     for idx in 0u32..250 {
         push_scale_position_slice(&mut arena, idx, usdc, weth).unwrap();
     }
+    for i in 0..arena.node_count() {
+        if let Ok(idx) = u32::try_from(i)
+            && let Some(v) = arena.get_mut(GraphIdx(idx))
+        {
+            v.target = ExecutionTarget::Multicall3;
+            v.executor = common::MC3_STUB_ADDR;
+        }
+    }
 
     let mut cfg = FlowPlannerConfig::new(usdc);
     cfg.swap_merge_policy = SwapMergePolicy::ExplicitQuotes(BTreeMap::from([(
@@ -1278,45 +1193,43 @@ fn scale_250_positions_is_deterministic_and_json_roundtrips() {
     let out2 = planner.plan(arena, Vec::new()).unwrap();
     assert_eq!(out1.response.schema_version, SCHEMA_VERSION);
     assert_eq!(out1.response.plan_id, out2.response.plan_id);
-    assert!(out1.ready_for_simulation);
-    // Blocker B2: can_approve MUST stay false on pre-lowering bundles EVEN with synthetic attestations!
-    assert!(!out1.response.can_approve);
-    let pre_lowering_atts =
-        build_synthetic_pre_lowering_attestations(&out1.response, 1_795_000_300);
-    for bundle in &out1.response.dag.atomic_bundles {
+    assert!(out1.ready_for_simulation && !out1.response.can_approve);
+
+    // Lower & simulate EVERY planned bundle via real hpm-lowering + real REVM 42 (hpm-sim)!
+    let mut pre_lowering_clone = out1.clone();
+    let mut real_sims = Vec::with_capacity(out1.response.dag.atomic_bundles.len());
+    for bundle in &mut out1.response.dag.atomic_bundles {
+        let sim = common::lower_and_simulate_bundle_in_revm(bundle, None, None).unwrap();
         out1.response.simulations.push(BundleSimulationRef {
             bundle_id: bundle.bundle_id,
-            execution_id: bundle.execution_id,
+            execution_id: sim.sealed.execution_id.0,
             passed: true,
         });
+        real_sims.push(sim);
     }
-    assert!(!recompute_plan_approval_eligibility(
-        &mut out1.response,
-        &pre_lowering_atts,
-        1_795_000_100
-    ));
-    assert!(!out1.response.can_approve);
-
-    // Concrete post-lowering ExecutionId + non-zero calldata_hash + external approval digest unlocks approval!
-    let atts = attach_concrete_lowered_attestations(&mut out1.response, 0x41, 1_795_000_300);
-    assert!(!recompute_plan_approval_eligibility(
-        &mut out1.response,
-        &[],
-        1_795_000_100
-    ));
-    let mut bad_digest_atts = atts.clone();
-    if let Some(first) = bad_digest_atts.first_mut() {
-        first.expected_approval_digest = B256::repeat_byte(0xFF);
-    }
-    assert!(!recompute_plan_approval_eligibility(
-        &mut out1.response,
-        &bad_digest_atts,
-        1_795_000_100
-    ));
-    assert!(recompute_plan_approval_eligibility(
-        &mut out1.response,
+    let atts: Vec<VerifiedBundleAttestation<'_>> = real_sims
+        .iter()
+        .map(|s| VerifiedBundleAttestation {
+            lowered_bundle: &s.sealed.bundle,
+            expected_approval_digest: s.expected_approval_digest,
+            certificate: &s.certificate,
+        })
+        .collect();
+    let now = real_sims.first().map_or(0, |s| s.valid_now_secs);
+    // Unlowered planned response MUST fail closed even with real lowered attestations!
+    assert!(!recompute_plan_output_approval_eligibility(
+        &mut pre_lowering_clone,
         &atts,
-        1_795_000_100
+        now
+    ));
+    assert!(!recompute_plan_approval_eligibility(
+        &mut out1.response,
+        &out1.required_bundle_guards,
+        &[],
+        now
+    ));
+    assert!(recompute_plan_output_approval_eligibility(
+        &mut out1, &atts, now
     ));
     assert!(out1.response.can_approve);
     assert_eq!(out1.response.optimization_summary.pooled_reads_count, 249);
@@ -2789,6 +2702,9 @@ fn blocker2_unresolved_param_hole_bridge_still_emits_boundary_and_blocks_approva
 }
 
 const E2E_BRIDGE_HCL: &str = r#"
+workspace "e2e" {
+  default_backend = "multicall3"
+}
 asset "weth_mainnet" {
   chain    = "mainnet"
   address  = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
@@ -2855,9 +2771,14 @@ fn blocker2_e2e_hcl_compiled_bridge_preserves_1_to_1_boundary_ids_and_certificat
     );
     let prog = compiled.program.unwrap();
 
-    let arena =
-        FlowDagArena::from_action_graph(&prog.ir.graph, ExecutionTarget::Weiroll, OWNER, EXECUTOR)
-            .unwrap();
+    // Real full pipeline: hpm-hcl -> hpm-flow -> hpm-lowering -> hpm-sim (REVM 42) -> approval!
+    let arena = FlowDagArena::from_action_graph(
+        &prog.ir.graph,
+        ExecutionTarget::Multicall3,
+        OWNER,
+        common::MC3_STUB_ADDR,
+    )
+    .unwrap();
     let mut cfg = FlowPlannerConfig::new(base_usdc());
     cfg.observed_balances.insert(
         (Chain::EthereumMainnet, Address::ZERO, mainnet_weth()),
@@ -2868,11 +2789,9 @@ fn blocker2_e2e_hcl_compiled_bridge_preserves_1_to_1_boundary_ids_and_certificat
         10_000_000_000,
     );
     let mut out = FlowPlanner::new(cfg).plan(arena, Vec::new()).unwrap();
-
-    // Pass 5 reuses compiler-assigned BoundaryIds (1, 2) 1:1 — zero renumbering from 0!
     assert!(
         out.ready_for_simulation,
-        "unexpected diagnostics: {:?}",
+        "diags: {:?}",
         out.response.diagnostics
     );
     let boundary_ids: Vec<u32> = out
@@ -2883,60 +2802,62 @@ fn blocker2_e2e_hcl_compiled_bridge_preserves_1_to_1_boundary_ids_and_certificat
         .map(|b| b.boundary_id)
         .collect();
     assert_eq!(boundary_ids, vec![1, 2]);
-    let dst_bundle = out
+    let dst = out
         .response
         .dag
         .atomic_bundles
         .iter()
         .find(|b| b.chain == Chain::Base)
         .unwrap();
-    assert_eq!(dst_bundle.wave, 1);
-    assert_eq!(
-        dst_bundle.required_boundaries,
-        vec![BoundaryId(1), BoundaryId(2)]
-    );
+    assert_eq!(dst.wave, 1);
+    assert_eq!(dst.required_boundaries, vec![BoundaryId(1), BoundaryId(2)]);
 
-    // Blocker B2: pre-lowering bundles MUST stay unapprovable even with synthetic attestations!
-    let pre_atts = build_synthetic_pre_lowering_attestations(&out.response, 1_795_000_300);
-    for b in &out.response.dag.atomic_bundles {
-        out.response.simulations.push(BundleSimulationRef {
-            bundle_id: b.bundle_id,
-            execution_id: b.execution_id,
-            passed: true,
-        });
+    let mut pre_lowering = out.clone();
+    let sims = common::lower_and_simulate_all_plan_bundles(&mut out.response).unwrap();
+    let atts = common::attestations_for(&sims);
+    let now = sims.iter().map(|s| s.valid_now_secs).min().unwrap();
+    let expired = sims
+        .iter()
+        .map(|s| s.expires_at_unix_secs)
+        .max()
+        .unwrap()
+        .saturating_add(1);
+
+    // 1. Pre-lowering plan fails closed even with real lowered attestations.
+    assert!(!recompute_plan_output_approval_eligibility(
+        &mut pre_lowering,
+        &atts,
+        now
+    ));
+    // 2. Mutating 1 bit of LoweredBundle tx calldata keeps can_approve == false (FC-01/B2)!
+    let tampered_bundle = common::clone_with_flipped_tx_byte(&sims.first().unwrap().sealed.bundle);
+    let mut mutated_atts = atts.clone();
+    if let Some(first) = mutated_atts.first_mut() {
+        first.lowered_bundle = &tampered_bundle;
     }
-    assert!(!recompute_plan_approval_eligibility(
-        &mut out.response,
-        &pre_atts,
-        1_795_000_100
+    assert!(!recompute_plan_output_approval_eligibility(
+        &mut out,
+        &mutated_atts,
+        now
     ));
-
-    // Concrete post-lowering bundles + external approval digest + unexpired timestamp pass!
-    let atts = attach_concrete_lowered_attestations(&mut out.response, 0x71, 1_795_000_300);
-    assert!(!recompute_plan_approval_eligibility(
-        &mut out.response,
-        &[],
-        1_795_000_100
-    ));
-    let mut wrong_external_digest = atts.clone();
-    if let Some(first) = wrong_external_digest.first_mut() {
+    // 3. Wrong external expected_approval_digest and expired timestamp both keep can_approve == false!
+    let mut bad_digest = atts.clone();
+    if let Some(first) = bad_digest.first_mut() {
         first.expected_approval_digest = B256::repeat_byte(0xFE);
     }
-    assert!(!recompute_plan_approval_eligibility(
-        &mut out.response,
-        &wrong_external_digest,
-        1_795_000_100
+    assert!(!recompute_plan_output_approval_eligibility(
+        &mut out,
+        &bad_digest,
+        now
     ));
-    assert!(!recompute_plan_approval_eligibility(
-        &mut out.response,
-        &atts,
-        1_795_000_301
+    assert!(!recompute_plan_output_approval_eligibility(
+        &mut out, &atts, expired
     ));
-    assert!(recompute_plan_approval_eligibility(
-        &mut out.response,
-        &atts,
-        1_795_000_100
+    // 4. Real unmutated LoweredBundles + real REVM 42 certificates unlock approval!
+    assert!(recompute_plan_output_approval_eligibility(
+        &mut out, &atts, now
     ));
+    assert!(out.response.can_approve);
 }
 
 #[test]
@@ -3064,32 +2985,28 @@ fn build_symbolic_borrow_cap_arena(
             smallvec![cap_val],
             Stage::Transaction,
             AvailabilityProvenance::in_tx(BatchId(1)),
-            Some(ExecutionTarget::Weiroll),
+            Some(ExecutionTarget::Multicall3),
             Some(BatchId(1)),
         ))
         .map_err(|err| format!("{err:?}"))?;
-    let arena = FlowDagArena::from_action_graph(&graph, ExecutionTarget::Weiroll, OWNER, EXECUTOR)
-        .map_err(|err| format!("{err:?}"))?;
+    let arena = FlowDagArena::from_action_graph(
+        &graph,
+        ExecutionTarget::Multicall3,
+        OWNER,
+        common::MC3_STUB_ADDR,
+    )
+    .map_err(|err| format!("{err:?}"))?;
     Ok((arena, GraphIdx(assert_id.0)))
 }
 
 #[test]
-fn major_m7_symbolic_borrow_cap_lifts_to_assert_and_blocks_until_onchain_guard_enforced() {
+fn major_m7_symbolic_borrow_cap_lifts_to_assert_and_rejects_invalid_guard_proofs() {
     let usdc = base_usdc();
     let (mut arena, assert_idx) = build_symbolic_borrow_cap_arena(usdc, 50_000).unwrap();
     assert_eq!(
         arena.get(assert_idx).map(|v| v.kind),
         Some(FlowNodeKind::Assert)
     );
-    assert!(matches!(
-        arena.get(assert_idx).map(|v| &v.payload),
-        Some(FlowNodePayload::BorrowCapAssertion {
-            asset: Some(a),
-            cap_bound: Some(50_000),
-            enforcement: BorrowCapEnforcement::PendingOnchainGuard,
-        }) if *a == usdc
-    ));
-
     let blocked = FlowPlanner::new(FlowPlannerConfig::new(usdc))
         .plan(arena.clone(), Vec::new())
         .unwrap();
@@ -3113,7 +3030,7 @@ fn major_m7_symbolic_borrow_cap_lifts_to_assert_and_blocks_until_onchain_guard_e
     .abi_encode();
     let wrong_sel_commit = PostConditionCommitment {
         checks_digest: PostConditionCommitment::compute_checks_digest(&wrong_sel_cd),
-        ..valid_commit.clone()
+        ..valid_commit
     };
     let (wrong_tok_cd, wrong_tok_commit) =
         encode_debt_cap_guard(ROUTER, OWNER, U256::from(50_000u64));
@@ -3136,28 +3053,107 @@ fn major_m7_symbolic_borrow_cap_lifts_to_assert_and_blocks_until_onchain_guard_e
             Err(FlowGraphError::BorrowCapGuardVerificationFailed { .. })
         ));
     }
+}
 
+#[test]
+fn major_m7_enforced_borrow_cap_requires_matching_lowered_guard_digest_at_approval() {
+    let debt_token_addr = address!("4000000000000000000000000000000000000004");
+    let debt_asset = AssetId::erc20(Chain::Base, debt_token_addr);
+    let (mut arena, assert_idx) = build_symbolic_borrow_cap_arena(debt_asset, 50_000).unwrap();
+
+    let hdr = common::snapshot_header_for(Chain::Base);
+    let pc_bundle = hpm_lowering::PostConditionBundle {
+        deadline: U256::from(hdr.timestamp.saturating_add(60)),
+        debtTokenCaps: vec![hpm_lowering::DebtTokenCapCheck {
+            debtToken: debt_token_addr,
+            account: OWNER,
+            maxDebtBalance: U256::from(50_000u64),
+        }],
+        ..hpm_lowering::PostConditionBundle::default()
+    };
+    let guard_spec = hpm_lowering::build_post_condition_guard_spec(common::GUARD_ADDR, &pc_bundle);
+    let guard_cd = hpm_lowering::assertPostConditionsCall { bundle: pc_bundle }.abi_encode();
+    let pc_commit = PostConditionCommitment {
+        guard_address: common::GUARD_ADDR,
+        mandatory_guard_call_index: 0,
+        checks_digest: PostConditionCommitment::compute_checks_digest(&guard_cd),
+        min_output_check_count: 0,
+        codehash_pin_count: 0,
+        health_check_count: 1,
+    };
     mark_borrow_cap_enforced_by_guard(
         &mut arena,
         assert_idx,
-        usdc_addr,
+        debt_token_addr,
         OWNER,
-        &valid_commit,
-        &valid_cd,
+        &pc_commit,
+        &guard_cd,
     )
     .unwrap();
-    let unblocked = FlowPlanner::new(FlowPlannerConfig::new(usdc))
+    assert!(matches!(
+        arena.get(assert_idx).map(|v| &v.payload),
+        Some(FlowNodePayload::BorrowCapAssertion {
+            enforcement: BorrowCapEnforcement::EnforcedByGuard {
+                guard_address,
+                checks_digest,
+                debt_token,
+                account,
+                max_debt_raw: 50_000,
+            },
+            ..
+        }) if *guard_address == common::GUARD_ADDR
+            && *checks_digest == pc_commit.checks_digest
+            && *debt_token == debt_token_addr
+            && *account == OWNER
+    ));
+
+    let mut unblocked = FlowPlanner::new(FlowPlannerConfig::new(base_usdc()))
         .plan(arena, Vec::new())
         .unwrap();
-    assert!(unblocked.ready_for_simulation);
-    assert!(
-        !unblocked
-            .response
-            .diagnostics
-            .diagnostics
-            .iter()
-            .any(|d| d.code == DiagCode::E5002)
+    assert!(unblocked.ready_for_simulation && unblocked.required_bundle_guards.len() == 1);
+    assert_eq!(
+        unblocked
+            .planned_bundles
+            .first()
+            .map(|p| p.required_guards.len()),
+        Some(1)
     );
+
+    // M7 negative test: swapping lowered bundle to a DIFFERENT checks_digest keeps can_approve == false!
+    let mut swapped_plan = unblocked.clone();
+    let swapped = common::lower_and_simulate_all_plan_bundles(&mut swapped_plan.response).unwrap();
+    let swapped_sim = swapped.first().unwrap();
+    assert!(!recompute_plan_output_approval_eligibility(
+        &mut swapped_plan,
+        &[VerifiedBundleAttestation {
+            lowered_bundle: &swapped_sim.sealed.bundle,
+            expected_approval_digest: swapped_sim.expected_approval_digest,
+            certificate: &swapped_sim.certificate,
+        }],
+        swapped_sim.valid_now_secs,
+    ));
+
+    // Matching lowered bundle carrying exact verified `DebtTokenCapCheck` unlocks approval in REVM 42!
+    let matched_sim = common::lower_and_simulate_bundle_in_revm(
+        unblocked.response.dag.atomic_bundles.first_mut().unwrap(),
+        Some((guard_spec, guard_cd)),
+        Some((debt_token_addr, OWNER, U256::from(25_000u64))),
+    )
+    .unwrap();
+    unblocked.response.simulations.push(BundleSimulationRef {
+        bundle_id: 0,
+        execution_id: matched_sim.sealed.execution_id.0,
+        passed: true,
+    });
+    assert!(recompute_plan_output_approval_eligibility(
+        &mut unblocked,
+        &[VerifiedBundleAttestation {
+            lowered_bundle: &matched_sim.sealed.bundle,
+            expected_approval_digest: matched_sim.expected_approval_digest,
+            certificate: &matched_sim.certificate,
+        }],
+        matched_sim.valid_now_secs,
+    ));
 }
 
 #[test]
@@ -3340,13 +3336,13 @@ fn major_m9_rejects_unpinned_mismatched_or_drifting_erc4626_vault_rate() {
 }
 
 #[test]
-fn major_m9_rejects_parallel_downstream_or_wrong_account_checkpoint_claim() {
+fn major_m9_rejects_parallel_downstream_wrong_account_or_non_executable_checkpoint_claim() {
     let usdc = base_usdc();
-    let run_case = |claim_owner: Address, edge_mode: u8| -> usize {
+    let run_case = |claim_kind: FlowNodeKind, claim_owner: Address, edge_mode: u8| -> usize {
         let mut arena = FlowDagArena::new();
         let mut claim = make_vertex(
             "chk_claim",
-            FlowNodeKind::Claim,
+            claim_kind,
             Chain::Base,
             Some("chk"),
             FlowNodePayload::GaugeClaim {
@@ -3355,6 +3351,7 @@ fn major_m9_rejects_parallel_downstream_or_wrong_account_checkpoint_claim() {
                 reward_asset: usdc,
             },
         );
+        claim.stage = Stage::Transaction;
         claim.sender = claim_owner;
         claim.custody = Some(CustodyDomain {
             chain: Chain::Base,
@@ -3394,24 +3391,16 @@ fn major_m9_rejects_parallel_downstream_or_wrong_account_checkpoint_claim() {
             ob_nodes.push(idx);
         }
         for idx in ob_nodes {
-            if edge_mode == 1 {
-                // Downstream claim (obligation -> claim) MUST be rejected!
+            let edge = match edge_mode {
+                1 => Some((idx, claim_idx)),
+                2 => Some((claim_idx, idx)),
+                _ => None,
+            };
+            if let Some((from, to)) = edge {
                 arena
                     .push_edge(FlowGraphEdge {
-                        from: idx,
-                        to: claim_idx,
-                        kind: DependencyKind::ResourceOrder,
-                        asset: None,
-                        amount_raw: None,
-                        base_value_raw: None,
-                    })
-                    .unwrap();
-            } else if edge_mode == 2 {
-                // Upstream claim (claim -> obligation)
-                arena
-                    .push_edge(FlowGraphEdge {
-                        from: claim_idx,
-                        to: idx,
+                        from,
+                        to,
                         kind: DependencyKind::ResourceOrder,
                         asset: None,
                         amount_raw: None,
@@ -3429,12 +3418,15 @@ fn major_m9_rejects_parallel_downstream_or_wrong_account_checkpoint_claim() {
             .len()
     };
 
-    // 1. Parallel/unordered claim (no edge to obligations) -> rejected!
-    assert_eq!(run_case(OWNER, 0), 0);
-    // 2. Downstream claim (obligations -> claim) -> rejected!
-    assert_eq!(run_case(OWNER, 1), 0);
-    // 3. Upstream claim under a different custody account -> rejected!
-    assert_eq!(run_case(OTHER_OWNER, 2), 0);
+    // 1. Parallel/unordered claim -> rejected!
+    assert_eq!(run_case(FlowNodeKind::Claim, OWNER, 0), 0);
+    // 2. Downstream claim -> rejected!
+    assert_eq!(run_case(FlowNodeKind::Claim, OWNER, 1), 0);
+    // 3. Upstream claim under different custody account -> rejected!
+    assert_eq!(run_case(FlowNodeKind::Claim, OTHER_OWNER, 2), 0);
+    // 4. Non-executable OffchainRead or Assert carrying GaugeClaim payload -> rejected (M9)!
+    assert_eq!(run_case(FlowNodeKind::OffchainRead, OWNER, 2), 0);
+    assert_eq!(run_case(FlowNodeKind::Assert, OWNER, 2), 0);
 }
 
 #[test]
@@ -3708,6 +3700,83 @@ fn major_m12_enforces_explicit_gas_reservation_balance_cover_and_fixed_point_con
                 & PreAsyncSafetyFlags::DISJOINT_NONCE_ALLOWANCE_COOLDOWN)
                 != 0
     }));
+}
+
+#[test]
+fn major_m12_defers_wave0_when_observed_native_leaves_zero_for_wave0_tx_gas_fees() {
+    let usdc_eth = eth_usdc();
+    let usdc_base = base_usdc();
+    let base_native = AssetId::native(Chain::Base);
+    let zero_fee_sender = address!("8888888888888888888888888888888888888888");
+    let spend_wei = 2_000_000_000_000_000u128;
+
+    let mut arena = FlowDagArena::new();
+    let _ = arena
+        .push_vertex(make_bridge_leg(
+            "br",
+            Some("p_br"),
+            Chain::EthereumMainnet,
+            Chain::Base,
+            usdc_eth,
+            usdc_base,
+            5_000,
+            4_950,
+            IntermediateYieldRequirement::None,
+        ))
+        .unwrap();
+    let mut node = make_vertex(
+        "zero_wave0_fee_headroom",
+        FlowNodeKind::Deposit,
+        Chain::Base,
+        Some("p_zerofee"),
+        FlowNodePayload::LendingAction {
+            protocol: ProtocolId::AaveV3,
+            market: B256::repeat_byte(0x09),
+            asset: base_native,
+            amount: spend_wei,
+        },
+    );
+    node.sender = zero_fee_sender;
+    node.custody = Some(CustodyDomain {
+        chain: Chain::Base,
+        owner: zero_fee_sender,
+        scope_tag: "treasury".to_owned(),
+    });
+    node.pre_async_safety = PreAsyncSafetyFlags::new(PreAsyncSafetyFlags::ALL_FIVE_PRECONDITIONS);
+    let idx = arena.push_vertex(node).unwrap();
+
+    // Case 1: observed == pre_async_native_spend + reserved_native_gas_wei (0 wei left for Wave 0
+    // tx gas fees!) -> MUST defer to Wave 1 with HAS_RESERVED_NATIVE_GAS missing!
+    let mut exact_cfg = FlowPlannerConfig::new(usdc_base);
+    exact_cfg.reserved_native_gas_wei.insert(
+        (Chain::Base, zero_fee_sender),
+        DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI,
+    );
+    exact_cfg.observed_balances.insert(
+        (Chain::Base, zero_fee_sender, base_native),
+        spend_wei.saturating_add(DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI),
+    );
+    let deferred = FlowPlanner::new(exact_cfg.clone())
+        .plan(arena.clone(), Vec::new())
+        .unwrap();
+    assert_eq!(deferred.arena.get(idx).map(|v| v.wave), Some(1));
+    assert!(deferred.pre_async_decisions.iter().any(|d| {
+        d.node == idx
+            && (d.missing_preconditions_mask & PreAsyncSafetyFlags::HAS_RESERVED_NATIVE_GAS) != 0
+    }));
+
+    // Case 2: observed covers spend + wave0_tx_gas_fee_wei + reserved_native_gas_wei -> Wave 0!
+    let mut sufficient_cfg = exact_cfg;
+    sufficient_cfg.observed_balances.insert(
+        (Chain::Base, zero_fee_sender, base_native),
+        spend_wei
+            .saturating_add(hpm_flow::DEFAULT_WAVE0_TX_GAS_FEE_PER_NODE_WEI)
+            .saturating_add(DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI),
+    );
+    let admitted = FlowPlanner::new(sufficient_cfg)
+        .plan(arena, Vec::new())
+        .unwrap();
+    assert_eq!(admitted.arena.get(idx).map(|v| v.wave), Some(0));
 }
 
 proptest! {
