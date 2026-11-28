@@ -1,0 +1,207 @@
+[workspace]
+resolver = "3"
+members = [
+    # Foundation crates (Wave 2A)
+    "crates/hpm-kernel",
+    "crates/hpm-domain",
+    "crates/hpm-registry",
+    "crates/hpm-execution-ir",
+    "crates/hpm-pool-state",
+    "crates/hpm-rpc",
+    # Core engines (Wave 2B / 3 / 4 — pre-declared so parallel workers never touch root Cargo.toml)
+    "crates/hpm-hcl",
+    "crates/hpm-flow",
+    "crates/hpm-protocols",
+    "crates/hpm-indexer",
+    "crates/hpm-routing",
+    "crates/hpm-lowering",
+    "crates/hpm-sim",
+    "crates/hpm-accounting",
+    "crates/hpm-bridge",
+    "crates/hpm-exec",
+    "crates/hpm-runtime",
+    "crates/hpm-api",
+    "crates/hpm-fork-proofs",
+    # CLI & automation
+    "bins/hpm-cli",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# === Internal First-Party Crates ===
+hpm-kernel = { path = "crates/hpm-kernel" }
+hpm-domain = { path = "crates/hpm-domain" }
+hpm-registry = { path = "crates/hpm-registry" }
+hpm-execution-ir = { path = "crates/hpm-execution-ir" }
+hpm-pool-state = { path = "crates/hpm-pool-state" }
+hpm-rpc = { path = "crates/hpm-rpc" }
+hpm-hcl = { path = "crates/hpm-hcl" }
+hpm-flow = { path = "crates/hpm-flow" }
+hpm-protocols = { path = "crates/hpm-protocols" }
+hpm-indexer = { path = "crates/hpm-indexer" }
+hpm-routing = { path = "crates/hpm-routing" }
+hpm-lowering = { path = "crates/hpm-lowering" }
+hpm-sim = { path = "crates/hpm-sim" }
+hpm-accounting = { path = "crates/hpm-accounting" }
+hpm-bridge = { path = "crates/hpm-bridge" }
+hpm-exec = { path = "crates/hpm-exec" }
+hpm-runtime = { path = "crates/hpm-runtime" }
+
+# === Qualified EVM / REVM / Alloy / Base Stack (Single Family, Zero secp256k1) ===
+revm = { version = "=42.0.1", default-features = false, features = ["std", "c-kzg", "blst", "portable", "memory_limit"] }
+revm-inspectors = { version = "0.42.2", default-features = false, features = ["std"] }
+alloy-evm = { version = "=0.38.0", default-features = false, features = ["std"] }
+base-common-evm = { git = "https://github.com/base/base", rev = "5034ef80bc90261ff6c4841fdf4baed34283abad", default-features = false }
+base-common-chains = { git = "https://github.com/base/base", rev = "5034ef80bc90261ff6c4841fdf4baed34283abad", default-features = false }
+
+alloy-primitives = { version = "1.7.3", default-features = false, features = ["std", "serde"] }
+alloy-json-abi = { version = "1.7.3", default-features = false, features = ["std", "serde_json"] }
+alloy-dyn-abi = { version = "1.7.3", default-features = false, features = ["std"] }
+alloy-sol-types = { version = "1.7.3", default-features = false, features = ["std"] }
+
+alloy-consensus = { version = "=2.5.0", default-features = false, features = ["std"] }
+alloy-eip7928 = { version = "=0.4.11", default-features = false }
+alloy-eips = { version = "=2.5.0", default-features = false, features = ["std"] }
+alloy-rpc-client = { version = "=2.5.0", default-features = false, features = ["reqwest"] }
+alloy-transport-http = { version = "=2.5.0", default-features = false }
+alloy-rpc-types-eth = { version = "=2.5.0", default-features = false, features = ["std", "serde"] }
+alloy-json-rpc = { version = "=2.5.0", default-features = false }
+alloy-rlp = { version = "0.3.16", default-features = false, features = ["std"] }
+alloy-trie = { version = "0.9.8", default-features = false, features = ["std"] }
+alloy-hardforks = { version = "0.4.9", default-features = false }
+
+# Signer crate: strictly isolated to crates/hpm-exec (and dev-deps of hpm-fork-proofs)
+alloy-signer-local = { version = "=2.5.0", default-features = false, features = ["keystore"] }
+
+# === Core Infrastructure & Language ===
+hcl-edit = "0.9.7"
+blake3 = "1.8"
+sha2 = "0.10.9"
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.1"
+thiserror = "2.0"
+bytes = { version = "1.10", features = ["serde"] }
+smallvec = { version = "1.15", features = ["serde"] }
+url = { version = "2.5", features = ["serde"] }
+tracing = "0.1"
+parking_lot = "0.12"
+hashbrown = { version = "0.15", default-features = false, features = ["default-hasher", "inline-more"] }
+
+# === High-Perf Pool State, Indexing & Async ===
+roaring = { version = "0.12.0", features = ["serde"] }
+rkyv = { version = "0.8.18", features = ["bytecheck"] }
+redb = "5.0.0"
+scc = "3.9.3"
+tokio = { version = "1.48", default-features = false, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "net", "io-util"] }
+
+# === CLI, API & Tooling ===
+clap = { version = "4.5", features = ["derive"] }
+miette = { version = "7.6", features = ["fancy"] }
+proc-macro2 = "1.0"
+syn = { version = "2.0", features = ["full", "visit"] }
+
+# === Testing & Benchmarks ===
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+proptest = "1.11"
+tempfile = "3.20"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+unused_must_use = "deny"
+unused_qualifications = "warn"
+elided_lifetimes_in_paths = "warn"
+
+[workspace.lints.clippy]
+# Groups at priority -1 so explicit overrides below take precedence
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+
+# === ZERO PANICS / ZERO UNWRAPS / ZERO UNCHECKED INDEXING ===
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+panic_in_result_fn = "deny"
+unwrap_in_result = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+unimplemented = "deny"
+todo = "deny"
+exit = "deny"
+missing_assert_message = "warn"
+
+# === NUMERIC SAFETY & CAST DISCIPLINE ===
+as_conversions = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_precision_loss = "warn"
+cast_sign_loss = "deny"
+cast_lossless = "deny"
+float_cmp = "deny"
+lossy_float_literal = "deny"
+
+# === ALLOCATION, CLONE & OWNERSHIP DISCIPLINE ===
+clone_on_ref_ptr = "deny"
+redundant_clone = "deny"
+implicit_clone = "deny"
+cloned_instead_of_copied = "deny"
+unnecessary_to_owned = "deny"
+inefficient_to_string = "deny"
+rc_buffer = "deny"
+rc_mutex = "deny"
+large_enum_variant = "warn"
+large_futures = "warn"
+large_stack_arrays = "warn"
+
+# === SUPPRESSION & HYGIENE DISCIPLINE ===
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+disallowed_types = "deny"
+disallowed_methods = "deny"
+disallowed_macros = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+wildcard_imports = "deny"
+string_add = "warn"
+string_add_assign = "warn"
+
+# === API QUALITY & CORRECTNESS ===
+fn_params_excessive_bools = "deny"
+struct_excessive_bools = "deny"
+exhaustive_enums = "warn"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+future_not_send = "warn"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+mutex_atomic = "warn"
+
+# === SELECTIVE PEDANTIC/NURSERY ALLOWS (LOW-SIGNAL NOISE) ===
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+significant_drop_tightening = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.bench]
+debug = true

@@ -1,0 +1,148 @@
+//! Canonical `Multicall3` (`0xcA11bde05977b3631167028862bE2a173976CA11`) `aggregate3` encoder,
+//! decoder, and size-bounded batch partitioner (`SPEC-08 §3.1`).
+
+use alloy_primitives::{Address, address};
+use alloy_sol_types::{SolCall, sol};
+use bytes::Bytes;
+
+use crate::types::RpcError;
+
+/// Canonical `Multicall3` deployment address across Mainnet, Base, Optimism, and Arbitrum.
+pub const MULTICALL3_ADDRESS: Address = address!("cA11bde05977b3631167028862bE2a173976CA11");
+
+/// Maximum calls packed into a single `Multicall3.aggregate3` RPC request (`SPEC-08 §3.1`).
+pub const MAX_MULTICALL_BATCH_SIZE: usize = 250;
+
+/// Maximum aggregate calldata bytes packed into a single `Multicall3.aggregate3` RPC request.
+pub const MAX_MULTICALL_CALLDATA_BYTES: usize = 128 * 1024;
+
+sol! {
+    /// Canonical `Multicall3.Call3` tuple.
+    struct Call3 {
+        address target;
+        bool allowFailure;
+        bytes callData;
+    }
+
+    /// Canonical `Multicall3.Result` tuple.
+    struct Result3 {
+        bool success;
+        bytes returnData;
+    }
+
+    /// Canonical `Multicall3.aggregate3` call interface.
+    function aggregate3(Call3[] calldata calls) external payable returns (Result3[] memory returnData);
+}
+
+/// Per-call failure policy inside a `Multicall3` batch (enum, zero bool parameters).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed Multicall3 per-subcall failure policy"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MulticallFailurePolicy {
+    /// Sub-call revert aborts the batch (`allowFailure = false`).
+    RevertOnFailure,
+    /// Sub-call revert returns `succeeded = false` without reverting sibling calls.
+    AllowIndividualFailure,
+}
+
+/// Single read call scheduled inside a `Multicall3.aggregate3` batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MulticallRequest {
+    /// Target contract address.
+    pub target: Address,
+    /// ABI-encoded view call bytes.
+    pub call_data: Bytes,
+    /// Individual failure policy.
+    pub failure_policy: MulticallFailurePolicy,
+}
+
+/// Decoded per-call outcome from `Multicall3.aggregate3`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MulticallResult {
+    /// `true` iff the individual sub-call succeeded.
+    pub succeeded: bool,
+    /// Raw ABI return data (or revert payload if `!succeeded`).
+    pub return_data: Bytes,
+}
+
+/// Partitions `calls` into sub-batches respecting both [`MAX_MULTICALL_BATCH_SIZE`] (`250`) and
+/// [`MAX_MULTICALL_CALLDATA_BYTES`] (`128 KiB`) without cloning any calldata buffers.
+#[must_use]
+pub fn partition_multicall_batches(calls: &[MulticallRequest]) -> Vec<&[MulticallRequest]> {
+    let mut batches = Vec::new();
+    let mut start: usize = 0;
+
+    while start < calls.len() {
+        let mut end = start;
+        let mut bytes_acc: usize = 0;
+
+        while end < calls.len() {
+            let count = end.saturating_sub(start);
+            if count >= MAX_MULTICALL_BATCH_SIZE {
+                break;
+            }
+            let call_len = calls.get(end).map_or(0, |c| c.call_data.len());
+            // Always admit at least 1 call even if a single call exceeds the soft byte cap.
+            if count > 0 && bytes_acc.saturating_add(call_len) > MAX_MULTICALL_CALLDATA_BYTES {
+                break;
+            }
+            bytes_acc = bytes_acc.saturating_add(call_len);
+            end = end.saturating_add(1);
+        }
+
+        if let Some(slice) = calls.get(start..end) {
+            batches.push(slice);
+        }
+        start = end;
+    }
+
+    batches
+}
+
+/// ABI-encodes a slice of [`MulticallRequest`]s into `Multicall3.aggregate3` calldata.
+#[must_use]
+pub fn encode_aggregate3_call(calls: &[MulticallRequest]) -> Bytes {
+    let encoded_calls: Vec<Call3> = calls
+        .iter()
+        .map(|req| Call3 {
+            target: req.target,
+            allowFailure: req.failure_policy == MulticallFailurePolicy::AllowIndividualFailure,
+            callData: req.call_data.clone().into(),
+        })
+        .collect();
+    Bytes::from(
+        aggregate3Call {
+            calls: encoded_calls,
+        }
+        .abi_encode(),
+    )
+}
+
+/// ABI-decodes raw `eth_call` return bytes from `Multicall3.aggregate3`.
+///
+/// # Errors
+///
+/// Returns [`RpcError::MulticallDecode`] if ABI decoding fails or output count mismatches
+/// `expected_len`.
+pub fn decode_aggregate3_output(
+    raw_output: &[u8],
+    expected_len: usize,
+) -> Result<Vec<MulticallResult>, RpcError> {
+    let decoded = aggregate3Call::abi_decode_returns(raw_output)
+        .map_err(|e| RpcError::MulticallDecode(e.to_string()))?;
+    if decoded.len() != expected_len {
+        return Err(RpcError::MulticallDecode(format!(
+            "expected {expected_len} Multicall3 results, decoded {}",
+            decoded.len()
+        )));
+    }
+    Ok(decoded
+        .into_iter()
+        .map(|r| MulticallResult {
+            succeeded: r.success,
+            return_data: Bytes::from(r.returnData.to_vec()),
+        })
+        .collect())
+}

@@ -1,0 +1,60 @@
+//! Workspace policy automation (`cargo xtask <cmd>`):
+//! - `no-dyn`: AST (`syn`) + macro token-stream scan ensuring zero `dyn Trait`, `Any`,
+//!   downcasting, `#[path]`, or `include!` across first-party `crates/hpm-*` and `bins/hpm-cli`.
+//! - `check-signer-isolation`: inspects `cargo metadata` ensuring signing primitives appear ONLY
+//!   in `crates/hpm-exec` (and test-only `hpm-fork-proofs`), zero `secp256k1` / hardware-wallet
+//!   SDKs anywhere, and canonical crate DAG invariants (`hpm-kernel -> ∅`, `hpm-routing` RPC-free).
+//! - `verify-contracts`: verifies 118/118 TOML/JSON manifest parity, EIP-55 addresses, and 80/80
+//!   ABI SHA-256 hashes + `JsonAbi` parsing on disk.
+
+mod no_dyn;
+mod signer_isolation;
+mod verify_contracts;
+
+use std::env;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+fn workspace_root() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .map_or_else(|| manifest_dir.clone(), PathBuf::from)
+}
+
+#[expect(clippy::print_stdout, reason = "xtask CLI reporting output")]
+#[expect(clippy::print_stderr, reason = "xtask CLI error reporting output")]
+fn main() -> ExitCode {
+    let mut args = env::args().skip(1);
+    let Some(cmd) = args.next() else {
+        eprintln!("usage: cargo run -p xtask -- <no-dyn|check-signer-isolation|verify-contracts>");
+        return ExitCode::FAILURE;
+    };
+
+    let root = workspace_root();
+    let result = match cmd.as_str() {
+        "no-dyn" => no_dyn::run(&root).map(|summary| {
+            println!("{summary}");
+        }),
+        "check-signer-isolation" => signer_isolation::run(&root).map(|summary| {
+            println!("{summary}");
+        }),
+        "verify-contracts" => verify_contracts::run(&root).map(|summary| {
+            println!("{summary}");
+        }),
+        other => {
+            eprintln!(
+                "unknown xtask command '{other}'; expected one of: no-dyn, check-signer-isolation, verify-contracts"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("xtask {cmd} FAILED:\n{err}");
+            ExitCode::FAILURE
+        }
+    }
+}
