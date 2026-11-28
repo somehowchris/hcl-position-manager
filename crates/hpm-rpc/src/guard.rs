@@ -4,10 +4,27 @@
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
+use alloy_transport_http::reqwest;
 use hpm_domain::Chain;
 use url::Url;
 
 use crate::types::RpcError;
+
+/// Builds a hardened `reqwest::Client` for `erpc` transports (`Policy::none()`, `.no_proxy()`).
+///
+/// Disables HTTP redirects and implicit system environment proxies so an allowed gateway can never
+/// redirect traffic to an unapproved/banned origin or leak RPC calls via ambient proxy variables.
+///
+/// # Errors
+///
+/// Returns [`RpcError::TransportBuild`] if TLS or HTTP client initialization fails.
+pub fn build_strict_erpc_http_client() -> Result<reqwest::Client, RpcError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .map_err(|e| RpcError::TransportBuild(e.to_string()))
+}
 
 /// Default local `erpc` base URL (`http://127.0.0.1:4000`).
 pub const DEFAULT_ERPC_BASE_URL: &str = "http://127.0.0.1:4000";

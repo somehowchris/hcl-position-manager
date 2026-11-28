@@ -5,10 +5,10 @@ use alloy_primitives::{Address, B256, U256, address};
 use hpm_domain::{BlockRef, Chain};
 use hpm_pool_state::{
     AddressBytes, B256Bytes, BlockHeaderRecord, ClmmDelta, CustodyKind, HookPolicy, PoolBitmaps,
-    PoolFlags, PoolGraphCsr, PoolId, PoolKindTag, PoolLocator, PoolSnapshot, PoolSnapshotHeader,
-    PoolStateError, RangeU32, RedbJournal, ReversibleBlockDelta, SolidlyCurveKind,
-    SubgraphFilterFlags, TokenFlags, TokenId, TokenMeta, U256Bytes, UniV2Delta, UniV4PoolKey,
-    VaultPauseState, apply_reverse_deltas,
+    PoolFlags, PoolGraphCsr, PoolId, PoolKindTag, PoolLocator, PoolSnapshot, PoolSnapshotArchive,
+    PoolSnapshotHeader, PoolStateError, RangeU32, RedbJournal, ReversibleBlockDelta,
+    SolidlyCurveKind, SubgraphFilterFlags, TokenFlags, TokenId, TokenMeta, U256Bytes, UniV2Delta,
+    UniV4PoolKey, apply_forward_delta, apply_reverse_deltas,
 };
 use tempfile::tempdir;
 
@@ -168,7 +168,6 @@ fn populate_sample_tables(snap: &mut PoolSnapshot, weth: Address, usdc: Address)
         .dec1_scale
         .push(U256Bytes::from(U256::from(10u128.pow(6))));
     snap.aero_v2.fee_ppm.push(400);
-    snap.erc4626.pause_state.push(VaultPauseState::Active);
 }
 
 fn header_rec(
@@ -308,12 +307,10 @@ fn redb_acid_journal_reorg_detection_and_reversible_rollback() {
             &delta_101,
         )
         .unwrap();
-    if let Some(slot) = snap.uni_v2.reserve0.first_mut() {
-        *slot = orig_r0 + 500;
-    }
-    if let Some(slot) = snap.aero_cl.tick.first_mut() {
-        *slot = 5;
-    }
+    apply_forward_delta(&mut snap, &delta_101).unwrap();
+    snap.header.block_number = 101;
+    snap.header.block_hash = h101;
+    snap.header.parent_hash = h100;
 
     // Incoming block 102 with mismatched parent hash MUST fail with ParentHashMismatch!
     let bad_parent = B256Bytes::from(B256::repeat_byte(0xFF));
@@ -337,12 +334,29 @@ fn redb_acid_journal_reorg_detection_and_reversible_rollback() {
         Some(101)
     );
 
-    // Roll back to common ancestor 100 and restore snapshot state identically!
-    let popped = journal.rollback_to_block(Chain::Base, 100).unwrap();
+    // Roll back atomically under a single recoverable generation with snapshot file publication!
+    let (generation, popped) = journal
+        .rollback_snapshot_to_block(Chain::Base, &mut snap, 100, h100, Some(dir.path()))
+        .unwrap();
+    assert_eq!(generation.generation, 1);
+    assert_eq!(generation.tip_block_number, 100);
+    assert_eq!(generation.tip_block_hash, h100);
+    assert_ne!(generation.snapshot_file, "");
     assert_eq!(popped.len(), 1);
-    apply_reverse_deltas(&mut snap, &popped).unwrap();
     assert_eq!(snap.uni_v2.reserve0.first().copied(), Some(orig_r0));
     assert_eq!(snap.aero_cl.tick.first().copied(), Some(orig_tick));
+    assert_eq!(snap.header.block_number, 100);
+    assert_eq!(snap.header.block_hash, h100);
+    assert_eq!(
+        journal.current_generation(Chain::Base).unwrap(),
+        Some(generation.clone())
+    );
+
+    // Published generation snapshot file is durably readable and passes full validation!
+    let pub_aligned =
+        PoolSnapshot::read_aligned_file(&dir.path().join(&generation.snapshot_file)).unwrap();
+    let pub_snap = PoolSnapshot::from_rkyv_bytes(pub_aligned.as_slice()).unwrap();
+    assert_eq!(pub_snap.header.block_number, 100);
     assert_eq!(
         journal
             .latest_block(Chain::Base)
@@ -350,4 +364,161 @@ fn redb_acid_journal_reorg_detection_and_reversible_rollback() {
             .map(|h| h.block_number),
         Some(100)
     );
+}
+
+#[test]
+fn journal_rejects_mismatched_tuples_and_stages_rollback_without_partial_mutation() {
+    let dir = tempdir().unwrap();
+    let journal = RedbJournal::open(&dir.path().join("staged.redb")).unwrap();
+    let mut snap = sample_snapshot().unwrap();
+
+    let h099 = B256Bytes::from(B256::repeat_byte(0x09));
+    let h100 = B256Bytes::from(B256::repeat_byte(0x10));
+    let h101 = B256Bytes::from(B256::repeat_byte(0x11));
+    let orig_r0 = snap.uni_v2.reserve0.first().copied().unwrap();
+    let orig_r1 = snap.uni_v2.reserve1.first().copied().unwrap();
+
+    // 1. append_block_delta rejects header/delta height or hash disagreement!
+    let mismatched_height = journal
+        .append_block_delta(
+            Chain::Base,
+            header_rec(100, h100, h099, 1_795_000_100),
+            &empty_delta(999, h100, h099),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        mismatched_height,
+        PoolStateError::JournalIntegrity(_)
+    ));
+
+    let mismatched_hash = journal
+        .append_block_delta(
+            Chain::Base,
+            header_rec(100, h100, h099, 1_795_000_100),
+            &empty_delta(100, h101, h099),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        mismatched_hash,
+        PoolStateError::JournalIntegrity(_)
+    ));
+
+    // Seed valid blocks 100 and 101 where block 101 has a bad second delta row (row 99 OOB).
+    journal
+        .append_block_delta(
+            Chain::Base,
+            header_rec(100, h100, h099, 1_795_000_100),
+            &empty_delta(100, h100, h099),
+        )
+        .unwrap();
+    let bad_row_delta = ReversibleBlockDelta {
+        block_number: 101,
+        block_hash: h101,
+        parent_hash: h100,
+        uni_v2_deltas: vec![
+            UniV2Delta {
+                row_index: 99, // invalid OOB row!
+                prev_reserve0: 1,
+                prev_reserve1: 2,
+                next_reserve0: 3,
+                next_reserve1: 4,
+            },
+            UniV2Delta {
+                row_index: 0, // valid row processed FIRST in reverse iteration!
+                prev_reserve0: orig_r0.saturating_sub(10),
+                prev_reserve1: orig_r1,
+                next_reserve0: orig_r0,
+                next_reserve1: orig_r1,
+            },
+        ],
+        clmm_deltas: Vec::new(),
+    };
+    journal
+        .append_block_delta(
+            Chain::Base,
+            header_rec(101, h101, h100, 1_795_000_102),
+            &bad_row_delta,
+        )
+        .unwrap();
+    snap.header.block_number = 101;
+    snap.header.block_hash = h101;
+    snap.header.parent_hash = h100;
+
+    // 2. Staged rollback MUST fail on row 99 with ZERO mutation to row 0 AND ZERO journal deletion!
+    let err = journal
+        .rollback_snapshot_to_block(Chain::Base, &mut snap, 100, h100, None)
+        .unwrap_err();
+    assert!(matches!(err, PoolStateError::InvalidReference(_)));
+    assert_eq!(snap.uni_v2.reserve0.first().copied(), Some(orig_r0));
+    assert_eq!(snap.header.block_number, 101);
+    assert_eq!(
+        journal
+            .latest_block(Chain::Base)
+            .unwrap()
+            .map(|h| h.block_number),
+        Some(101)
+    );
+
+    // 3. Expected post-value mismatch in apply_reverse_deltas leaves snapshot untouched!
+    let wrong_post_delta = ReversibleBlockDelta {
+        block_number: 101,
+        block_hash: h101,
+        parent_hash: h100,
+        uni_v2_deltas: vec![UniV2Delta {
+            row_index: 0,
+            prev_reserve0: 123,
+            prev_reserve1: orig_r1,
+            next_reserve0: orig_r0 + 999, // does NOT match current snapshot reserve0!
+            next_reserve1: orig_r1,
+        }],
+        clmm_deltas: Vec::new(),
+    };
+    let post_err = apply_reverse_deltas(&mut snap, &[wrong_post_delta]).unwrap_err();
+    assert!(matches!(post_err, PoolStateError::JournalIntegrity(_)));
+    assert_eq!(snap.uni_v2.reserve0.first().copied(), Some(orig_r0));
+}
+
+#[test]
+fn snapshot_validation_rejects_corrupt_csr_locators_soa_and_bitmaps() {
+    let snap = sample_snapshot().unwrap();
+    let valid_bytes = snap.to_rkyv_bytes().unwrap();
+    let base_archive: PoolSnapshotArchive =
+        rkyv::from_bytes::<PoolSnapshotArchive, rkyv::rancor::Error>(valid_bytes.as_slice())
+            .unwrap();
+
+    // 1. Non-monotonic CSR offsets rejected by BOTH access_archived and from_rkyv_bytes!
+    let mut bad_csr = base_archive.clone();
+    bad_csr.csr.token_offsets = vec![0, 5, 4, 9];
+    let bad_csr_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_csr).unwrap();
+    assert!(PoolSnapshot::access_archived(bad_csr_bytes.as_slice()).is_err());
+    assert!(PoolSnapshot::from_rkyv_bytes(bad_csr_bytes.as_slice()).is_err());
+
+    // 2. Locator pointing to wrong SoA row / out-of-bounds row rejected!
+    let mut bad_loc = base_archive.clone();
+    if let Some(loc) = bad_loc.csr.pool_locator.first_mut() {
+        loc.row_index = 99;
+    }
+    let bad_loc_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_loc).unwrap();
+    assert!(PoolSnapshot::access_archived(bad_loc_bytes.as_slice()).is_err());
+    assert!(PoolSnapshot::from_rkyv_bytes(bad_loc_bytes.as_slice()).is_err());
+
+    // 3. Mismatched SoA pool_id (locator points to a row belonging to a different PoolId) rejected!
+    let mut bad_pid = base_archive.clone();
+    if let Some(pid) = bad_pid.uni_v2.pool_ids.first_mut() {
+        *pid = PoolId(3);
+    }
+    let bad_pid_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_pid).unwrap();
+    assert!(PoolSnapshot::access_archived(bad_pid_bytes.as_slice()).is_err());
+
+    // 4. Out-of-bounds Roaring bitmap entry (>= num_pools) rejected!
+    let mut bad_bm = base_archive;
+    let mut bm = roaring::RoaringBitmap::new();
+    bm.insert(0);
+    bm.insert(99);
+    let mut raw_bm = Vec::new();
+    bm.serialize_into(&mut raw_bm).unwrap();
+    bad_bm.active_pools_bytes = raw_bm;
+    let bad_bm_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_bm).unwrap();
+    assert!(PoolSnapshot::access_archived(bad_bm_bytes.as_slice()).is_err());
+    assert!(PoolSnapshot::from_rkyv_bytes(bad_bm_bytes.as_slice()).is_err());
 }

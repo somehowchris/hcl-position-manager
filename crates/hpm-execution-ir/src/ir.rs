@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, B256, U256};
 use hpm_domain::{
-    AssetId, Availability, CanonicalWriter, Chain, EffectSet, ProgramId, ProtocolId,
-    ReceiptStandard, SCHEMA_VERSION, SourceSpan, Stage,
+    AssetId, Availability, AvailabilityProvenance, BatchId, CanonicalWriter, Chain, EffectSet,
+    ExecutionTarget, ProgramId, ProtocolId, ReceiptStandard, SCHEMA_VERSION, SourceSpan, Stage,
 };
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -65,7 +65,7 @@ pub enum IrType {
 }
 
 /// Typed SSA value produced by an [`IrNode`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct IrValue {
     /// Dense value handle in `ActionGraph::values`.
     pub id: ValueId,
@@ -73,11 +73,14 @@ pub struct IrValue {
     pub ty: IrType,
     /// Coarse execution stage.
     pub stage: Stage,
-    /// Exact closed availability epoch (`Const | Snapshot | InTx | AfterReceipt`).
+    /// Primary availability epoch (`Const | Snapshot | InTx | AfterReceipt`).
     pub availability: Availability,
+    /// Full order-independent union of required `SnapshotId`s, `BatchId`, and `BoundaryId`s.
+    #[serde(default)]
+    pub provenance: AvailabilityProvenance,
     /// Producing IR node handle.
     pub producer: NodeId,
-    /// Zero-based output slot on `producer`.
+    /// Zero-based ABI/SSA output slot on `producer`.
     pub output_index: u16,
 }
 
@@ -344,8 +347,17 @@ pub struct IrNode {
     pub outputs: SmallVec<[ValueId; 2]>,
     /// Coarse stage.
     pub stage: Stage,
-    /// Closed availability epoch.
+    /// Primary closed availability epoch.
     pub availability: Availability,
+    /// Full order-independent union of required `SnapshotId`s, `BatchId`, and `BoundaryId`s.
+    #[serde(default)]
+    pub provenance: AvailabilityProvenance,
+    /// Per-action execution backend target (committed into [`ProgramId`]).
+    #[serde(default)]
+    pub execution_target: Option<ExecutionTarget>,
+    /// Explicit compiler-assigned atomic batch identifier (committed into [`ProgramId`]).
+    #[serde(default)]
+    pub batch_id: Option<BatchId>,
     /// Closed 8-bit effect bitset.
     pub effects: EffectSet,
     /// Optional beneficial custody domain.

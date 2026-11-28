@@ -193,9 +193,18 @@ fn adaptive_cursor_halves_cleanly_without_gaps_or_thrash() {
     assert_eq!(cur.next_window(), None);
 }
 
+fn has_eip1898_canonical_pin(params: &[Value]) -> bool {
+    let pin = params.get(1);
+    pin.and_then(|v| v.get("blockHash")).is_some()
+        && pin
+            .and_then(|v| v.get("requireCanonical"))
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
 fn build_mock_rpc_response(id: &Value, method: &str, params: &[Value]) -> Value {
     match method {
-        "eth_getBlockByNumber" => json!({
+        "eth_getBlockByNumber" | "eth_getBlockByHash" => json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {
@@ -220,14 +229,15 @@ fn build_mock_rpc_response(id: &Value, method: &str, params: &[Value]) -> Value 
                 "uncles": []
             }
         }),
+        "eth_getTransactionCount" => {
+            if has_eip1898_canonical_pin(params) {
+                json!({"jsonrpc": "2.0", "id": id, "result": "0x7"})
+            } else {
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "missing EIP-1898 blockHash pin"}})
+            }
+        }
         "eth_getCode" => {
-            let pin = params.get(1);
-            let has_eip1898 = pin.and_then(|v| v.get("blockHash")).is_some()
-                && pin
-                    .and_then(|v| v.get("requireCanonical"))
-                    .and_then(Value::as_bool)
-                    == Some(true);
-            if has_eip1898 {
+            if has_eip1898_canonical_pin(params) {
                 json!({"jsonrpc": "2.0", "id": id, "result": "0x6080604052"})
             } else {
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "missing EIP-1898 blockHash pin"}})
@@ -354,10 +364,29 @@ async fn mock_erpc_verifies_eip1898_pinning_archive_calls_and_adaptive_logs() {
     assert_eq!(hdr.block_number, 21_000_000);
     assert_eq!(hdr.block_hash, B256::repeat_byte(0x11));
 
-    // 2. EIP-1898 pinned eth_getCode & eth_call succeed.
+    // 2. EIP-1898 pinned eth_getCode, eth_getTransactionCount, eth_getBlockByHash & eth_call succeed.
     let weth = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
     let code = client.get_code_pinned(&hdr, weth).await.unwrap();
     assert_eq!(code, Bytes::from_static(&[0x60, 0x80, 0x60, 0x40, 0x52]));
+
+    let nonce = client
+        .get_transaction_count_pinned(&hdr, weth)
+        .await
+        .unwrap();
+    assert_eq!(nonce, 7);
+
+    let by_hash = client
+        .fetch_block_by_hash(Chain::EthereumMainnet, hdr.block_hash)
+        .await
+        .unwrap();
+    assert_eq!(by_hash, hdr);
+
+    // Mismatched hash from upstream MUST fail closed with ReorgDetected!
+    let mismatch_err = client
+        .fetch_block_by_hash(Chain::EthereumMainnet, B256::repeat_byte(0xEE))
+        .await
+        .unwrap_err();
+    assert!(matches!(mismatch_err, RpcError::ReorgDetected { .. }));
 
     let pinned_ret = client
         .eth_call_pinned(&hdr, weth, Bytes::from_static(&[0x18, 0x16, 0x0d, 0xdd]))
@@ -391,4 +420,158 @@ async fn mock_erpc_verifies_eip1898_pinning_archive_calls_and_adaptive_logs() {
         .await
         .unwrap_err();
     assert!(matches!(ts_err, RpcError::BlockNotFound { .. }));
+}
+
+#[tokio::test]
+async fn erpc_client_refuses_http_redirects_to_unapproved_origins() {
+    // Spawn a forbidden target server that MUST NEVER receive any request.
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_hits_clone = Arc::clone(&target_hits);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = target_listener.accept().await {
+            target_hits_clone.fetch_add(1, Ordering::SeqCst);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await;
+        }
+    });
+
+    // Spawn an allowlisted loopback eRPC gateway returning HTTP 302 redirect to target_port.
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_port = gw_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = gw_listener.accept().await {
+            let mut buf = vec![0u8; 4_096];
+            let _ = stream.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/hijacked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let gw_url = Url::parse(&format!("http://127.0.0.1:{gw_port}/main/evm/1")).unwrap();
+    let mut endpoints = BTreeMap::new();
+    endpoints.insert(Chain::EthereumMainnet, gw_url);
+    let config = ErpcConfig::from_endpoints(
+        endpoints,
+        ErpcEndpointPolicy::LoopbackOrClusterInternal,
+        PathValidationMode::RequireErpcChainPath,
+    )
+    .unwrap();
+    let client = ErpcClient::new(config).unwrap();
+
+    let err = client
+        .fetch_snapshot_header(Chain::EthereumMainnet, BlockNumberOrTag::Latest)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RpcError::RpcCallFailed { .. }));
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "redirect target MUST NOT receive any HTTP traffic"
+    );
+}
+
+#[tokio::test]
+async fn cached_get_code_pinned_revalidates_canonicality_and_detects_reorg() {
+    use std::sync::atomic::AtomicBool;
+
+    let reorged = Arc::new(AtomicBool::new(false));
+    let get_code_hits = Arc::new(AtomicUsize::new(0));
+    let reorged_srv = Arc::clone(&reorged);
+    let code_hits_srv = Arc::clone(&get_code_hits);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let r = Arc::clone(&reorged_srv);
+            let hits = Arc::clone(&code_hits_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16_384];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let raw_req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                let body = raw_req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let req_json: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+                let id = req_json.get("id").cloned().unwrap_or_else(|| json!(1));
+                let method = req_json.get("method").and_then(Value::as_str).unwrap_or("");
+                let params = req_json
+                    .get("params")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+
+                let resp = if method == "eth_getBlockByNumber" && r.load(Ordering::SeqCst) {
+                    // Simulate canonical chain reorg replacing block hash 0x11..11 -> 0x99..99!
+                    let mut v = build_mock_rpc_response(&id, method, &params);
+                    if let Some(res) = v.get_mut("result").and_then(Value::as_object_mut) {
+                        res.insert(
+                            "hash".to_owned(),
+                            json!(
+                                "0x9999999999999999999999999999999999999999999999999999999999999999"
+                            ),
+                        );
+                    }
+                    v
+                } else {
+                    if method == "eth_getCode" {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                    }
+                    build_mock_rpc_response(&id, method, &params)
+                };
+                let resp_body = resp.to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/main/evm/1")).unwrap();
+    let mut endpoints = BTreeMap::new();
+    endpoints.insert(Chain::EthereumMainnet, url);
+    let config = ErpcConfig::from_endpoints(
+        endpoints,
+        ErpcEndpointPolicy::LoopbackOrClusterInternal,
+        PathValidationMode::RequireErpcChainPath,
+    )
+    .unwrap();
+    let client = ErpcClient::new(config).unwrap();
+
+    let hdr = client
+        .fetch_snapshot_header(Chain::EthereumMainnet, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+    let weth = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+
+    // 1. First read populates cache (1 upstream eth_getCode call).
+    let code1 = client.get_code_pinned(&hdr, weth).await.unwrap();
+    assert_eq!(code1, Bytes::from_static(&[0x60, 0x80, 0x60, 0x40, 0x52]));
+    assert_eq!(get_code_hits.load(Ordering::SeqCst), 1);
+
+    // 2. While still canonical, cached read revalidates header and avoids re-fetching bytecode.
+    let code2 = client.get_code_pinned(&hdr, weth).await.unwrap();
+    assert_eq!(code2, code1);
+    assert_eq!(get_code_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Uncached approval-critical read ALWAYS hits upstream eth_getCode directly.
+    let code_uncached = client.get_code_pinned_uncached(&hdr, weth).await.unwrap();
+    assert_eq!(code_uncached, code1);
+    assert_eq!(get_code_hits.load(Ordering::SeqCst), 2);
+
+    // 4. After chain reorg, cached get_code_pinned MUST fail closed with ReorgDetected!
+    reorged.store(true, Ordering::SeqCst);
+    let err = client.get_code_pinned(&hdr, weth).await.unwrap_err();
+    assert!(matches!(err, RpcError::ReorgDetected { .. }));
 }

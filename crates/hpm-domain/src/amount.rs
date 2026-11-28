@@ -1,11 +1,11 @@
 //! Typed economic units (`Quantity<AssetId>`, `Shares`, `Debt`, `BaseValue`), normalized
 //! `Ratio`, and `Health` without implicit zero fallbacks or unchecked operator overloading.
 //!
-//! Fixes audited legacy defects:
-//! - `Ratio` normalizes `(num, den)` by `gcd_u256` on construction so `Eq`, `Hash`,
-//!   and `Ord` agree mathematically (`1/2 == 2/4`, identical hash, `Ordering::Equal`).
-//! - `Ratio` and `Health` deserialize strictly through `#[serde(deny_unknown_fields)]`
-//!   wire structs rejecting `den == 0`.
+//! First-principles algebraic and deserialization invariants:
+//! - `Ratio` normalizes `(num, den)` by `gcd_u256` on construction so `Eq`, `Hash`, and `Ord`
+//!   agree mathematically (`1/2 == 2/4`, identical hash, `Ordering::Equal`).
+//! - `Ratio` and `Health` deserialize strictly through `#[serde(deny_unknown_fields)]` wire
+//!   structs rejecting `den == 0`.
 
 use core::cmp::Ordering;
 use core::fmt;

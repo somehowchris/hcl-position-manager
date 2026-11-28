@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::chain::{BlockRef, Chain};
 use crate::diag::{DiagCode, Diagnostic, DiagnosticEnvelope};
-use crate::ids::{AssetId, GraphIdx, PlanId, PositionId};
+use crate::ids::{AssetId, BoundaryId, GraphIdx, PlanId, PositionId};
 use crate::source::SourceSpan;
 use crate::stage::Stage;
 
@@ -914,6 +914,9 @@ pub struct AtomicBundle {
     pub executor: Address,
     /// Ordered member DAG node indices.
     pub node_indices: Vec<GraphIdx>,
+    /// Explicit upstream async/receipt boundaries required before this bundle may execute (`FC-07`).
+    #[serde(default)]
+    pub required_boundaries: Vec<BoundaryId>,
     /// BLAKE3 hash of exact lowered calldata bytes.
     pub calldata_hash: B256,
     /// Approval digest presented to the user.

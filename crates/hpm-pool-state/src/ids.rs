@@ -484,6 +484,9 @@ pub enum PoolStateError {
     /// Embedded `redb` ACID database failure.
     #[error("redb journal error: {0}")]
     Journal(String),
+    /// Journal integrity violation (mismatched header/delta tuple, missing delta, or state mismatch).
+    #[error("journal integrity violation: {0}")]
+    JournalIntegrity(String),
     /// Block parent hash did not match local journal tip (chain reorg detected!).
     #[error(
         "reorg detected at block {block_number}: expected parent {expected_parent}, observed {observed_parent}"

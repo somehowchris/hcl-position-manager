@@ -3,14 +3,14 @@
 
 use std::path::PathBuf;
 
-use alloy_primitives::{Address, B256, address, keccak256};
+use alloy_primitives::{Address, B256, KECCAK256_EMPTY, address, keccak256};
 use bytes::Bytes;
 use hpm_domain::{AbiId, ChainId, ContractId, DiagCode, MetamorphicPolicy};
 use hpm_registry::{
     ContractRef, ContractRegistry, DiamondFacetPin, LiveContractObservation, MutableProxyPolicy,
     ObservedDiamondFacet, ProxyKind, ProxyVerificationMode, RegistryError,
-    extract_eip1167_clone_target, extract_eip7702_delegate, scan_evm_bytecode_for_selfdestruct,
-    verify_live_contract,
+    eip7702_designator_bytes, eip7702_designator_codehash, extract_eip1167_clone_target,
+    extract_eip7702_delegate, scan_evm_bytecode_for_selfdestruct, verify_live_contract,
 };
 
 fn repo_contracts_dir() -> PathBuf {
@@ -406,4 +406,143 @@ fn verifies_eip2535_diamond_facets_and_drift_e3032() {
             ..
         }
     ));
+}
+
+#[test]
+fn fc02_enforces_eip7702_designator_pin_and_manifest_proxy_preservation() {
+    let eoa = address!("1000000000000000000000000000000000000001");
+    let expected_delegate = address!("2000000000000000000000000000000000000002");
+    let rogue_delegate = address!("3000000000000000000000000000000000000003");
+    let delegate_code = [0x60u8, 0x01, 0x60, 0x02, 0x01, 0x00];
+    let delegate_hash = keccak256(delegate_code);
+
+    let expected_designator_hash = eip7702_designator_codehash(expected_delegate);
+    let rogue_designator = eip7702_designator_bytes(rogue_delegate);
+
+    // 1. Even if rogue_delegate has the SAME bytecode hash, swapped EIP-7702 designator MUST fail!
+    let err = verify_live_contract(
+        &ProxyVerificationMode::Eip7702DelegatedEoa {
+            expected_delegate_codehash: delegate_hash,
+        },
+        &LiveContractObservation {
+            address: eoa,
+            expected_codehash: expected_designator_hash,
+            runtime_bytecode: &rogue_designator,
+            observed_implementation: Some(rogue_delegate),
+            implementation_runtime_bytecode: Some(&delegate_code),
+            unitroller_slot2_address: None,
+            diamond_facets: &[],
+        },
+        MetamorphicPolicy::RejectSelfDestruct,
+        MutableProxyPolicy::PinImplementationStrict,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        RegistryError::VerificationFailed {
+            code: DiagCode::E3034,
+            ..
+        }
+    ));
+
+    // 2. Contradictory observed_implementation vs designator address MUST fail closed!
+    let expected_designator = eip7702_designator_bytes(expected_delegate);
+    let contradiction = verify_live_contract(
+        &ProxyVerificationMode::Eip7702DelegatedEoa {
+            expected_delegate_codehash: delegate_hash,
+        },
+        &LiveContractObservation {
+            address: eoa,
+            expected_codehash: expected_designator_hash,
+            runtime_bytecode: &expected_designator,
+            observed_implementation: Some(rogue_delegate),
+            implementation_runtime_bytecode: Some(&delegate_code),
+            unitroller_slot2_address: None,
+            diamond_facets: &[],
+        },
+        MetamorphicPolicy::RejectSelfDestruct,
+        MutableProxyPolicy::PinImplementationStrict,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        contradiction,
+        RegistryError::VerificationFailed {
+            code: DiagCode::E3034,
+            ..
+        }
+    ));
+
+    // 3. Reject keccak256("") empty codehash pins fail-closed!
+    let empty_hash_err = verify_live_contract(
+        &ProxyVerificationMode::None,
+        &LiveContractObservation {
+            address: eoa,
+            expected_codehash: KECCAK256_EMPTY,
+            runtime_bytecode: &delegate_code,
+            observed_implementation: None,
+            implementation_runtime_bytecode: None,
+            unitroller_slot2_address: None,
+            diamond_facets: &[],
+        },
+        MetamorphicPolicy::RejectSelfDestruct,
+        MutableProxyPolicy::PinImplementationStrict,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        empty_hash_err,
+        RegistryError::VerificationFailed {
+            code: DiagCode::E3031,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn fc02_registry_preserves_manifest_proxy_constraints_fail_closed() {
+    // ContractRegistry preserves manifest proxy constraints even through Mode B/C refs
+    // and rejects downgrading a manifest proxy to ProxyVerificationMode::None!
+    let registry = ContractRegistry::load_from_dir(&repo_contracts_dir()).unwrap();
+    let moonwell = registry
+        .get_by_id(&ContractId::new("moonwell_comptroller_base").unwrap())
+        .unwrap();
+    assert_eq!(moonwell.proxy_kind, ProxyKind::CompoundUnitroller);
+
+    let resolved_mode_c = registry
+        .resolve(&ContractRef::BytecodeHash {
+            chain_id: moonwell.chain_id,
+            address: moonwell.address,
+            codehash: moonwell.codehash,
+            abi_id: AbiId::new("erc20").unwrap(),
+        })
+        .unwrap();
+    assert_eq!(resolved_mode_c.proxy_kind, ProxyKind::CompoundUnitroller);
+    assert_eq!(resolved_mode_c.implementation, moonwell.implementation);
+    assert_eq!(
+        resolved_mode_c.implementation_codehash,
+        moonwell.implementation_codehash
+    );
+
+    // Redeclaring a manifest proxy as ProxyVerificationMode::None MUST fail with E3032!
+    let downgrade_err = registry
+        .validate_proxy_mode_for_address(
+            moonwell.chain_id,
+            moonwell.address,
+            &ProxyVerificationMode::None,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        downgrade_err,
+        RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            ..
+        }
+    ));
+
+    // Matching proxy mode derived from manifest succeeds cleanly.
+    let valid_mode = moonwell
+        .default_proxy_verification_mode(Vec::new())
+        .unwrap();
+    registry
+        .validate_proxy_mode_for_address(moonwell.chain_id, moonwell.address, &valid_mode)
+        .unwrap();
 }

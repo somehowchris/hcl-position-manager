@@ -14,7 +14,7 @@ use hpm_domain::{
 use sha2::{Digest, Sha256};
 
 use crate::manifest::{ContractEntry, ManifestFile};
-use crate::verify::ProxyKind;
+use crate::verify::{DiamondFacetPin, ProxyKind, ProxyVerificationMode, is_empty_or_zero_codehash};
 
 /// Typed error returned by [`ContractRegistry`] loading and verification operations.
 #[derive(Debug, thiserror::Error)]
@@ -152,6 +152,177 @@ pub struct VerifiedContract {
     pub verified_at_block: u64,
     /// Parsed `alloy_json_abi::JsonAbi`.
     pub abi: JsonAbi,
+}
+
+impl VerifiedContract {
+    /// Derives the mandatory fail-closed [`ProxyVerificationMode`] required by this manifest
+    /// contract record (never silently substituting `B256::ZERO` for missing implementation hashes).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError::VerificationFailed`] with [`DiagCode::E3032`] if a proxy entry
+    /// lacks its pinned implementation codehash or if a Diamond contract has empty `selector_facets`.
+    pub fn default_proxy_verification_mode(
+        &self,
+        selector_facets: Vec<DiamondFacetPin>,
+    ) -> Result<ProxyVerificationMode, RegistryError> {
+        let require_impl_hash = || -> Result<B256, RegistryError> {
+            let hash =
+                self.implementation_codehash
+                    .ok_or_else(|| RegistryError::VerificationFailed {
+                        code: DiagCode::E3032,
+                        address: self.address,
+                        detail: format!(
+                            "manifest proxy {} ({:?}) is missing pinned implementation_codehash",
+                            self.id, self.proxy_kind
+                        ),
+                    })?;
+            if is_empty_or_zero_codehash(hash) {
+                return Err(RegistryError::VerificationFailed {
+                    code: DiagCode::E3032,
+                    address: self.address,
+                    detail: format!(
+                        "manifest proxy {} has zero or empty implementation_codehash",
+                        self.id
+                    ),
+                });
+            }
+            Ok(hash)
+        };
+
+        match self.proxy_kind {
+            ProxyKind::None => Ok(ProxyVerificationMode::None),
+            ProxyKind::Eip1967 => Ok(ProxyVerificationMode::Eip1967 {
+                expected_impl_codehash: require_impl_hash()?,
+            }),
+            ProxyKind::Eip1967Beacon => Ok(ProxyVerificationMode::Eip1967Beacon {
+                expected_impl_codehash: require_impl_hash()?,
+            }),
+            ProxyKind::Eip1167Clone => Ok(ProxyVerificationMode::Eip1167Clone {
+                expected_impl_codehash: require_impl_hash()?,
+            }),
+            ProxyKind::CompoundMTokenDelegator => {
+                Ok(ProxyVerificationMode::CompoundMTokenDelegator {
+                    expected_impl_codehash: require_impl_hash()?,
+                })
+            }
+            ProxyKind::CompoundUnitroller => Ok(ProxyVerificationMode::CompoundUnitroller {
+                expected_impl_codehash: require_impl_hash()?,
+            }),
+            ProxyKind::Eip2535Diamond => {
+                if selector_facets.is_empty() {
+                    return Err(RegistryError::VerificationFailed {
+                        code: DiagCode::E3032,
+                        address: self.address,
+                        detail: format!(
+                            "manifest EIP-2535 Diamond {} requires explicit pinned selector_facets",
+                            self.id
+                        ),
+                    });
+                }
+                Ok(ProxyVerificationMode::Eip2535Diamond { selector_facets })
+            }
+        }
+    }
+
+    /// Validates that a caller-supplied [`ProxyVerificationMode`] strictly preserves this
+    /// manifest contract's proxy architecture and pinned implementation codehash (`FC-02`).
+    ///
+    /// Prevents downgrading a manifest proxy to [`ProxyVerificationMode::None`] or overriding it
+    /// with a contradictory proxy architecture or mismatched implementation hash.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError::VerificationFailed`] with [`DiagCode::E3032`] on any downgrade or
+    /// contradiction against the manifest entry.
+    pub fn validate_proxy_mode(
+        &self,
+        requested: &ProxyVerificationMode,
+    ) -> Result<(), RegistryError> {
+        let check_impl = |requested_hash: B256| -> Result<(), RegistryError> {
+            if is_empty_or_zero_codehash(requested_hash) {
+                return Err(RegistryError::VerificationFailed {
+                    code: DiagCode::E3032,
+                    address: self.address,
+                    detail: format!(
+                        "proxy mode for {} specifies zero or empty implementation codehash",
+                        self.id
+                    ),
+                });
+            }
+            if let Some(manifest_hash) = self.implementation_codehash
+                && requested_hash != manifest_hash
+            {
+                return Err(RegistryError::VerificationFailed {
+                    code: DiagCode::E3032,
+                    address: self.address,
+                    detail: format!(
+                        "proxy mode for {} disagrees with manifest implementation_codehash: manifest={manifest_hash}, requested={requested_hash}",
+                        self.id
+                    ),
+                });
+            }
+            Ok(())
+        };
+
+        match (self.proxy_kind, requested) {
+            (ProxyKind::None, _) => Ok(()),
+            (
+                ProxyKind::Eip1967,
+                ProxyVerificationMode::Eip1967 {
+                    expected_impl_codehash,
+                },
+            )
+            | (
+                ProxyKind::Eip1967Beacon,
+                ProxyVerificationMode::Eip1967Beacon {
+                    expected_impl_codehash,
+                },
+            )
+            | (
+                ProxyKind::Eip1167Clone,
+                ProxyVerificationMode::Eip1167Clone {
+                    expected_impl_codehash,
+                },
+            )
+            | (
+                ProxyKind::CompoundMTokenDelegator,
+                ProxyVerificationMode::CompoundMTokenDelegator {
+                    expected_impl_codehash,
+                },
+            )
+            | (
+                ProxyKind::CompoundUnitroller,
+                ProxyVerificationMode::CompoundUnitroller {
+                    expected_impl_codehash,
+                },
+            ) => check_impl(*expected_impl_codehash),
+            (
+                ProxyKind::Eip2535Diamond,
+                ProxyVerificationMode::Eip2535Diamond { selector_facets },
+            ) => {
+                if selector_facets.is_empty() {
+                    return Err(RegistryError::VerificationFailed {
+                        code: DiagCode::E3032,
+                        address: self.address,
+                        detail: format!(
+                            "manifest EIP-2535 Diamond {} requires at least one pinned selector facet",
+                            self.id
+                        ),
+                    });
+                }
+                Ok(())
+            }
+            (manifest_kind, other) => Err(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: self.address,
+                detail: format!(
+                    "cannot override manifest proxy {} ({manifest_kind:?}) with incompatible proxy mode {other:?}",
+                    self.id
+                ),
+            }),
+        }
+    }
 }
 
 /// In-memory content-addressed contract & ABI registry loaded from `contracts/manifest.toml`.
@@ -296,12 +467,38 @@ impl ContractRegistry {
         self.contracts_by_id.values()
     }
 
-    /// Resolves any [`ContractRef`] (`Id`, `AbiJson`, or `BytecodeHash`) into a [`VerifiedContract`].
+    /// Validates that `requested` preserves manifest proxy constraints whenever `(chain_id, address)`
+    /// is a manifest-registered contract (`FC-02`).
     ///
     /// # Errors
     ///
-    /// Returns [`RegistryError::NotFound`] if an ID/ABI is missing, or
-    /// [`RegistryError::JsonParse`] if inline ABI JSON fails to parse.
+    /// Returns [`RegistryError::VerificationFailed`] with [`DiagCode::E3032`] if a manifest proxy
+    /// is downgraded to `None` or overridden with a contradictory proxy mode / implementation hash.
+    pub fn validate_proxy_mode_for_address(
+        &self,
+        chain_id: ChainId,
+        address: Address,
+        requested: &ProxyVerificationMode,
+    ) -> Result<(), RegistryError> {
+        if let Some(entry) = self.get_by_address(chain_id, address) {
+            entry.validate_proxy_mode(requested)?;
+        }
+        Ok(())
+    }
+
+    /// Resolves any [`ContractRef`] (`Id`, `AbiJson`, or `BytecodeHash`) into a [`VerifiedContract`].
+    ///
+    /// When `AbiJson` or `BytecodeHash` targets a `(chain_id, address)` that is already pinned in
+    /// the manifest, manifest proxy constraints (`proxy_kind`, `implementation`,
+    /// `implementation_codehash`) are strictly preserved fail-closed and contradictory codehashes
+    /// are rejected (`FC-02`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError::NotFound`] if an ID/ABI is missing,
+    /// [`RegistryError::JsonParse`] if inline ABI JSON fails to parse, or
+    /// [`RegistryError::VerificationFailed`] if a `BytecodeHash` ref is zero/empty or contradicts
+    /// the manifest codehash for `(chain_id, address)`.
     pub fn resolve(&self, reference: &ContractRef) -> Result<VerifiedContract, RegistryError> {
         match reference {
             ContractRef::Id(id) => self
@@ -322,21 +519,24 @@ impl ContractRegistry {
                     chain_id.0,
                     hex::encode(address.as_slice())
                 ))?;
+                let manifest_entry = self.get_by_address(*chain_id, *address);
                 Ok(VerifiedContract {
                     id: synthetic_id,
-                    protocol: "custom".to_owned(),
+                    protocol: manifest_entry
+                        .map_or_else(|| "custom".to_owned(), |m| m.protocol.clone()),
                     version: "inline".to_owned(),
-                    tier: 3,
-                    archetype: ProtocolArchetype::ExecutionBatcher,
+                    tier: manifest_entry.map_or(3, |m| m.tier),
+                    archetype: manifest_entry
+                        .map_or(ProtocolArchetype::ExecutionBatcher, |m| m.archetype),
                     chain_id: *chain_id,
                     address: *address,
                     abi_path: String::new(),
                     abi_sha256: sha,
-                    codehash: B256::ZERO,
-                    proxy_kind: ProxyKind::None,
-                    implementation: None,
-                    implementation_codehash: None,
-                    verified_at_block: 0,
+                    codehash: manifest_entry.map_or(B256::ZERO, |m| m.codehash),
+                    proxy_kind: manifest_entry.map_or(ProxyKind::None, |m| m.proxy_kind),
+                    implementation: manifest_entry.and_then(|m| m.implementation),
+                    implementation_codehash: manifest_entry.and_then(|m| m.implementation_codehash),
+                    verified_at_block: manifest_entry.map_or(0, |m| m.verified_at_block),
                     abi,
                 })
             }
@@ -347,6 +547,28 @@ impl ContractRegistry {
                 abi_id,
             } => {
                 let _chain = Chain::from_chain_id(chain_id.0)?;
+                if is_empty_or_zero_codehash(*codehash) {
+                    return Err(RegistryError::VerificationFailed {
+                        code: DiagCode::E3031,
+                        address: *address,
+                        detail: format!(
+                            "ContractRef::BytecodeHash codehash {codehash} is zero or empty-bytecode hash"
+                        ),
+                    });
+                }
+                let manifest_entry = self.get_by_address(*chain_id, *address);
+                if let Some(m) = manifest_entry
+                    && *codehash != m.codehash
+                {
+                    return Err(RegistryError::VerificationFailed {
+                        code: DiagCode::E3031,
+                        address: *address,
+                        detail: format!(
+                            "ContractRef::BytecodeHash codehash {codehash} disagrees with manifest {} codehash {}",
+                            m.id, m.codehash
+                        ),
+                    });
+                }
                 let (sha, abi) = self
                     .abis_by_id
                     .get(abi_id.as_str())
@@ -358,19 +580,21 @@ impl ContractRegistry {
                 ))?;
                 Ok(VerifiedContract {
                     id: synthetic_id,
-                    protocol: "custom".to_owned(),
+                    protocol: manifest_entry
+                        .map_or_else(|| "custom".to_owned(), |m| m.protocol.clone()),
                     version: "bytecode".to_owned(),
-                    tier: 3,
-                    archetype: ProtocolArchetype::ExecutionBatcher,
+                    tier: manifest_entry.map_or(3, |m| m.tier),
+                    archetype: manifest_entry
+                        .map_or(ProtocolArchetype::ExecutionBatcher, |m| m.archetype),
                     chain_id: *chain_id,
                     address: *address,
                     abi_path: abi_id.as_str().to_owned(),
                     abi_sha256: *sha,
                     codehash: *codehash,
-                    proxy_kind: ProxyKind::None,
-                    implementation: None,
-                    implementation_codehash: None,
-                    verified_at_block: 0,
+                    proxy_kind: manifest_entry.map_or(ProxyKind::None, |m| m.proxy_kind),
+                    implementation: manifest_entry.and_then(|m| m.implementation),
+                    implementation_codehash: manifest_entry.and_then(|m| m.implementation_codehash),
+                    verified_at_block: manifest_entry.map_or(0, |m| m.verified_at_block),
                     abi: abi.clone(),
                 })
             }
@@ -387,6 +611,16 @@ fn verify_contract_entry(
     let id = ContractId::new(entry.id.as_str())?;
     let address = parse_eip55_address(&entry.address)?;
     let codehash = parse_b256_hex("codehash", &entry.codehash)?;
+    if is_empty_or_zero_codehash(codehash) {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3031,
+            address,
+            detail: format!(
+                "manifest contract {} has zero or empty runtime codehash",
+                entry.id
+            ),
+        });
+    }
     let archetype = parse_archetype(&entry.archetype)?;
 
     let implementation = match &entry.implementation {
@@ -397,6 +631,56 @@ fn verify_contract_entry(
         Some(raw) => Some(parse_b256_hex("implementation_codehash", raw)?),
         None => None,
     };
+
+    if matches!(
+        entry.proxy_kind,
+        ProxyKind::Eip1967
+            | ProxyKind::Eip1967Beacon
+            | ProxyKind::Eip1167Clone
+            | ProxyKind::CompoundUnitroller
+            | ProxyKind::CompoundMTokenDelegator
+    ) {
+        let Some(impl_addr) = implementation else {
+            return Err(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address,
+                detail: format!(
+                    "manifest proxy {} ({:?}) missing implementation address",
+                    entry.id, entry.proxy_kind
+                ),
+            });
+        };
+        if impl_addr.is_zero() {
+            return Err(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address,
+                detail: format!(
+                    "manifest proxy {} ({:?}) has zero implementation address",
+                    entry.id, entry.proxy_kind
+                ),
+            });
+        }
+        let Some(impl_hash) = implementation_codehash else {
+            return Err(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address,
+                detail: format!(
+                    "manifest proxy {} ({:?}) missing implementation_codehash",
+                    entry.id, entry.proxy_kind
+                ),
+            });
+        };
+        if is_empty_or_zero_codehash(impl_hash) {
+            return Err(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address,
+                detail: format!(
+                    "manifest proxy {} ({:?}) has zero or empty implementation_codehash",
+                    entry.id, entry.proxy_kind
+                ),
+            });
+        }
+    }
 
     let (abi_sha256, abi, _count) = load_and_verify_abi(
         contracts_dir,

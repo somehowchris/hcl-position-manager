@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use alloy_eips::{BlockId, BlockNumberOrTag};
-use alloy_primitives::{Address, B256, Bytes as AlloyBytes, U256};
+use alloy_primitives::{Address, B256, Bytes as AlloyBytes, U64, U256};
 use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_eth::{
     Block, Filter, FilterBlockOption, Log, TransactionInput, TransactionRequest,
@@ -17,7 +17,7 @@ use bytes::Bytes;
 use hpm_domain::Chain;
 use tokio::sync::OnceCell;
 
-use crate::guard::ErpcConfig;
+use crate::guard::{ErpcConfig, build_strict_erpc_http_client};
 use crate::logs::{AdaptiveRangeCursor, LogScanRequest, is_log_limit_error};
 use crate::multicall::{
     MULTICALL3_ADDRESS, MulticallRequest, MulticallResult, decode_aggregate3_output,
@@ -82,11 +82,14 @@ impl fmt::Debug for ErpcClient {
 }
 
 impl ErpcClient {
-    /// Constructs a validated [`ErpcClient`] targeting ONLY endpoints validated by `config`.
+    /// Constructs a validated [`ErpcClient`] targeting ONLY endpoints validated by `config`,
+    /// backed by a hardened HTTP transport with redirects disabled (`Policy::none()`) and
+    /// implicit system proxies disabled (`.no_proxy()`).
     ///
     /// # Errors
     ///
-    /// Returns [`RpcError::DisallowedEndpoint`] if `config` contains no valid endpoints.
+    /// Returns [`RpcError::DisallowedEndpoint`] if `config` contains no valid endpoints, or
+    /// [`RpcError::TransportBuild`] if constructing the hardened HTTP transport fails.
     pub fn new(config: ErpcConfig) -> Result<Self, RpcError> {
         if config.endpoints().is_empty() {
             return Err(RpcError::DisallowedEndpoint {
@@ -94,9 +97,10 @@ impl ErpcClient {
                 reason: "at least one chain endpoint must be configured".to_owned(),
             });
         }
+        let http_client = build_strict_erpc_http_client()?;
         let mut clients = BTreeMap::new();
         for (&chain, url) in config.endpoints() {
-            let client = RpcClient::new_http(url.clone());
+            let client = RpcClient::new_http_with_client(http_client.clone(), url.clone());
             clients.insert(chain, client);
         }
         Ok(Self {
@@ -155,12 +159,127 @@ impl ErpcClient {
         })
     }
 
-    /// Fetches runtime bytecode at `address` strictly pinned to `header`'s EIP-1898 `block_hash`
-    /// (`requireCanonical: true`), caching per `(chain, block_hash, address)`.
+    /// Fetches a specific block header by exact `block_hash` via `eth_getBlockByHash(hash, false)`
+    /// (supporting parent-hash-chained `BLOCKHASH` ancestry resolution for `FC-08`).
+    ///
+    /// Fails closed with [`RpcError::ReorgDetected`] if the returned header hash disagrees with
+    /// the requested `block_hash`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::UnconfiguredChain`], [`RpcError::RpcCallFailed`],
+    /// [`RpcError::BlockNotFound`], or [`RpcError::ReorgDetected`].
+    pub async fn fetch_block_by_hash(
+        &self,
+        chain: Chain,
+        block_hash: B256,
+    ) -> Result<SnapshotHeader, RpcError> {
+        let client = self.client_for(chain)?;
+        let maybe_block: Option<Block> = client
+            .request("eth_getBlockByHash", (block_hash, false))
+            .await
+            .map_err(|e| RpcError::RpcCallFailed {
+                chain,
+                method: "eth_getBlockByHash",
+                detail: e.to_string(),
+            })?;
+        let blk = maybe_block.ok_or_else(|| RpcError::BlockNotFound {
+            chain,
+            selector: format!("{block_hash}"),
+        })?;
+        if blk.header.hash != block_hash {
+            return Err(RpcError::ReorgDetected {
+                chain,
+                expected: block_hash,
+                observed: blk.header.hash,
+            });
+        }
+        Ok(SnapshotHeader {
+            chain,
+            block_number: blk.header.number,
+            block_hash: blk.header.hash,
+            parent_hash: blk.header.parent_hash,
+            state_root: blk.header.state_root,
+            timestamp: blk.header.timestamp,
+            base_fee_per_gas: u128::from(blk.header.base_fee_per_gas.unwrap_or(0)),
+            excess_blob_gas: blk.header.excess_blob_gas,
+        })
+    }
+
+    /// Revalidates that `header` is STILL the canonical block at `header.block_number` on
+    /// `header.chain` by querying `eth_getBlockByNumber(header.block_number, false)`.
+    ///
+    /// If the canonical block hash, parent hash, or state root no longer matches `header`, every
+    /// cached bytecode entry for `(header.chain, header.block_hash)` is immediately purged and
+    /// [`RpcError::ReorgDetected`] is returned fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::ReorgDetected`] if `header` was reorged off the canonical chain,
+    /// [`RpcError::BlockNotFound`] if the block height is absent, or [`RpcError::RpcCallFailed`]
+    /// on transport failure.
+    pub async fn verify_header_canonical(&self, header: &SnapshotHeader) -> Result<(), RpcError> {
+        let live = self
+            .fetch_snapshot_header(header.chain, BlockNumberOrTag::Number(header.block_number))
+            .await?;
+        if live.block_hash != header.block_hash
+            || live.parent_hash != header.parent_hash
+            || live.state_root != header.state_root
+        {
+            self.invalidate_block_cache(header.chain, header.block_hash)
+                .await;
+            return Err(RpcError::ReorgDetected {
+                chain: header.chain,
+                expected: header.block_hash,
+                observed: live.block_hash,
+            });
+        }
+        Ok(())
+    }
+
+    /// Evicts all cached bytecode entries pinned to `(chain, block_hash)`.
+    pub async fn invalidate_block_cache(&self, chain: Chain, block_hash: B256) {
+        self.code_cache
+            .retain_async(|k, _| !(k.chain == chain && k.block_hash == block_hash))
+            .await;
+    }
+
+    /// Fetches runtime bytecode at `address` directly from upstream `eth_getCode` pinned to
+    /// `header`'s EIP-1898 `block_hash` (`requireCanonical: true`) WITHOUT reading from cache.
+    ///
+    /// Use this non-cached path for approval-critical evidence where upstream canonicality must be
+    /// proven live on every single read.
     ///
     /// # Errors
     ///
     /// Returns [`RpcError::RpcCallFailed`] if `eth_getCode` fails or the block is non-canonical.
+    pub async fn get_code_pinned_uncached(
+        &self,
+        header: &SnapshotHeader,
+        address: Address,
+    ) -> Result<Bytes, RpcError> {
+        let client = self.client_for(header.chain)?;
+        let raw: AlloyBytes = client
+            .request("eth_getCode", (address, header.eip1898_block_id()))
+            .await
+            .map_err(|e| RpcError::RpcCallFailed {
+                chain: header.chain,
+                method: "eth_getCode",
+                detail: e.to_string(),
+            })?;
+        Ok(Bytes::from(raw.to_vec()))
+    }
+
+    /// Fetches runtime bytecode at `address` strictly pinned to `header`'s EIP-1898 `block_hash`
+    /// (`requireCanonical: true`), caching per `(chain, block_hash, address)`.
+    ///
+    /// Before serving ANY cached hit, revalidates that `header` is still canonical via
+    /// [`Self::verify_header_canonical`] so a reorged block can NEVER be served from stale cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::ReorgDetected`] if a cached block is no longer canonical, or
+    /// [`RpcError::RpcCallFailed`] if `eth_getCode` fails or the block is non-canonical.
     pub async fn get_code_pinned(
         &self,
         header: &SnapshotHeader,
@@ -172,19 +291,11 @@ impl ErpcClient {
             address,
         };
         if let Some(entry) = self.code_cache.read_async(&key, |_, v| v.clone()).await {
+            self.verify_header_canonical(header).await?;
             return Ok(entry);
         }
 
-        let client = self.client_for(header.chain)?;
-        let raw: AlloyBytes = client
-            .request("eth_getCode", (address, header.eip1898_block_id()))
-            .await
-            .map_err(|e| RpcError::RpcCallFailed {
-                chain: header.chain,
-                method: "eth_getCode",
-                detail: e.to_string(),
-            })?;
-        let bytes = Bytes::from(raw.to_vec());
+        let bytes = self.get_code_pinned_uncached(header, address).await?;
         if self.code_cache.len() >= MAX_CODE_CACHE_ENTRIES {
             self.code_cache.clear_async().await;
         }
@@ -236,6 +347,32 @@ impl ErpcClient {
                 method: "eth_getBalance",
                 detail: e.to_string(),
             })
+    }
+
+    /// Reads the account transaction count (nonce) of `address` strictly pinned to `header`'s
+    /// EIP-1898 `block_hash` (`requireCanonical: true`) via `eth_getTransactionCount` (`FC-08`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::RpcCallFailed`] on transport or canonicality failure.
+    pub async fn get_transaction_count_pinned(
+        &self,
+        header: &SnapshotHeader,
+        address: Address,
+    ) -> Result<u64, RpcError> {
+        let client = self.client_for(header.chain)?;
+        let count: U64 = client
+            .request(
+                "eth_getTransactionCount",
+                (address, header.eip1898_block_id()),
+            )
+            .await
+            .map_err(|e| RpcError::RpcCallFailed {
+                chain: header.chain,
+                method: "eth_getTransactionCount",
+                detail: e.to_string(),
+            })?;
+        Ok(count.to::<u64>())
     }
 
     /// Executes an EIP-1898 block-hash-pinned `eth_call` with async-safe `scc::HashMap` in-flight

@@ -1,7 +1,7 @@
 //! UTF-8 safe source files, byte spans, and line/column resolution.
 //!
-//! Guarantees panic-free line/column resolution even when `offset` lands inside a
-//! multibyte UTF-8 character or past end-of-file.
+//! Guarantees panic-free line/column resolution even when a byte offset lands inside a multibyte
+//! UTF-8 character or past end-of-file.
 
 use serde::{Deserialize, Serialize};
 

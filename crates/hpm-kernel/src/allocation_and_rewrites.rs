@@ -137,18 +137,71 @@ pub const fn net_opposing_flows(supply: u128, demand: u128) -> NettingResult {
     }
 }
 
+/// Closed reward-checkpoint attestation verified by [`verify_netting_rewrite`] (`FC-06`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed FC-06 reward-checkpoint verification ontology"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CheckpointAttestation {
+    /// Affected positions have zero onchain reward-checkpoint sensitivity.
+    NotSensitive,
+    /// Affected positions have checkpoint sensitivity AND carry a non-zero 32-byte cryptographic
+    /// commitment proving each affected child's checkpoint is preserved.
+    PreservedWithCommitment {
+        /// Non-zero 32-byte commitment binding checkpoint preservation evidence for all affected
+        /// children.
+        proof_commitment: [u8; 32],
+    },
+    /// At least one affected position requires an onchain checkpoint without preservation evidence.
+    Unpreserved,
+}
+
+/// Authenticated before/after ledger input validated by [`verify_netting_rewrite`] (`FC-06`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RewriteProofInput<'a> {
+    /// Claimed internally netted quantity (must be `> 0` and equal exact pre-to-post reductions).
+    pub netted_amount: u128,
+    /// Pre-rewrite gross supply obligations extracted from authenticated graph nodes.
+    pub pre_supply: &'a [u128],
+    /// Pre-rewrite gross demand obligations extracted from authenticated graph nodes.
+    pub pre_demand: &'a [u128],
+    /// Post-rewrite residual external supply obligations remaining after netting.
+    pub post_external_out: &'a [u128],
+    /// Post-rewrite residual external demand obligations remaining after netting.
+    pub post_external_in: &'a [u128],
+    /// Realized output allocated to each participating child after the rewrite.
+    pub child_outputs: &'a [u128],
+    /// Individual guaranteed minimum output for each participating child.
+    pub child_mins: &'a [u128],
+    /// Non-zero 32-byte commitment binding the shared custody domain and entitlement class.
+    pub entitlement_commitment: [u8; 32],
+    /// Verified reward-checkpoint attestation across all affected children.
+    pub checkpoint: CheckpointAttestation,
+}
+
+fn checked_sum_u128(values: &[u128]) -> Result<u128, KernelMathError> {
+    let mut total: u128 = 0;
+    for &v in values {
+        total = total.checked_add(v).ok_or(KernelMathError::Overflow)?;
+    }
+    Ok(total)
+}
+
 /// Validates a multi-position flow-graph rewrite witness (`SPEC-02 §2.2`, `FLOW-002`):
-/// 1. Signed raw-unit conservation:
+/// 1. Non-degenerate ledger: rejects empty ledgers, zero total flow, and empty child lists.
+/// 2. Signed raw-unit conservation:
 ///    `sum(external_in) + sum(position_outflows) == sum(external_out) + sum(position_inflows)`
 ///    (rearranged purely over unsigned `u128` to prevent negative wrap!).
-/// 2. Individual child fairness: every child's allocated output satisfies
+/// 3. Individual child fairness: every child's allocated output satisfies
 ///    `child_outputs[i] >= child_mins[i]` (never just the aggregate sum!).
 ///
 /// # Errors
 ///
-/// Returns [`KernelMathError::InvalidInput`] if `child_outputs.len() != child_mins.len()`, if
-/// conservation fails, or if any child receives less than its guaranteed minimum; returns
-/// [`KernelMathError::Overflow`] if any sum overflows `u128`.
+/// Returns [`KernelMathError::InvalidInput`] if ledgers are empty or zero-flow, if
+/// `child_outputs.is_empty()`, if `child_outputs.len() != child_mins.len()`, or if conservation
+/// fails; returns [`KernelMathError::Underflow`] if any child receives less than its guaranteed
+/// minimum; returns [`KernelMathError::Overflow`] if any sum overflows `u128`.
 pub fn verify_flow_rewrite(
     external_in: &[u128],
     external_out: &[u128],
@@ -157,27 +210,26 @@ pub fn verify_flow_rewrite(
     child_outputs: &[u128],
     child_mins: &[u128],
 ) -> Result<(), KernelMathError> {
-    if child_outputs.len() != child_mins.len() {
+    if child_outputs.is_empty()
+        || child_outputs.len() != child_mins.len()
+        || (position_inflows.is_empty() && position_outflows.is_empty())
+    {
         return Err(KernelMathError::InvalidInput);
     }
 
-    let mut lhs: u128 = 0;
-    for &v in external_in {
-        lhs = lhs.checked_add(v).ok_or(KernelMathError::Overflow)?;
-    }
-    for &v in position_outflows {
-        lhs = lhs.checked_add(v).ok_or(KernelMathError::Overflow)?;
-    }
+    let ext_in_sum = checked_sum_u128(external_in)?;
+    let pos_out_sum = checked_sum_u128(position_outflows)?;
+    let lhs = ext_in_sum
+        .checked_add(pos_out_sum)
+        .ok_or(KernelMathError::Overflow)?;
 
-    let mut rhs: u128 = 0;
-    for &v in external_out {
-        rhs = rhs.checked_add(v).ok_or(KernelMathError::Overflow)?;
-    }
-    for &v in position_inflows {
-        rhs = rhs.checked_add(v).ok_or(KernelMathError::Overflow)?;
-    }
+    let ext_out_sum = checked_sum_u128(external_out)?;
+    let pos_in_sum = checked_sum_u128(position_inflows)?;
+    let rhs = ext_out_sum
+        .checked_add(pos_in_sum)
+        .ok_or(KernelMathError::Overflow)?;
 
-    if lhs != rhs {
+    if lhs == 0 || lhs != rhs {
         return Err(KernelMathError::InvalidInput);
     }
 
@@ -190,13 +242,97 @@ pub fn verify_flow_rewrite(
     Ok(())
 }
 
+/// Validates a complete `FC-06` opposing-flow netting witness against authenticated ledgers.
+///
+/// Enforces:
+/// 1. Rejects zero `netted_amount`, empty before ledgers, or empty/mismatched child arrays.
+/// 2. Rejects zero/unbound `entitlement_commitment` and unpreserved or zero-commitment
+///    [`CheckpointAttestation`].
+/// 3. Verifies exact pre-to-post balance reductions:
+///    - `sum(pre_supply) - sum(post_external_out) == netted_amount`
+///    - `sum(pre_demand) - sum(post_external_in) == netted_amount`
+/// 4. Verifies raw-unit conservation via [`verify_flow_rewrite`] and validates that realized
+///    `child_outputs` are non-zero, do not exceed total pre-rewrite obligations, and satisfy every
+///    child's individual minimum (`child_outputs[i] >= child_mins[i]`).
+///
+/// # Errors
+///
+/// Returns [`KernelMathError::InvalidInput`] on degenerate ledgers, mismatched reductions, unbound
+/// entitlement/checkpoint commitments, or over-allocated outputs; [`KernelMathError::Underflow`]
+/// if any child output falls below its minimum or post exceeds pre; [`KernelMathError::Overflow`]
+/// if any sum overflows `u128`.
+pub fn verify_netting_rewrite(input: &RewriteProofInput<'_>) -> Result<(), KernelMathError> {
+    if input.netted_amount == 0
+        || input.pre_supply.is_empty()
+        || input.pre_demand.is_empty()
+        || input.child_outputs.is_empty()
+        || input.child_outputs.len() != input.child_mins.len()
+    {
+        return Err(KernelMathError::InvalidInput);
+    }
+
+    if input.entitlement_commitment == [0u8; 32] {
+        return Err(KernelMathError::InvalidInput);
+    }
+
+    match input.checkpoint {
+        CheckpointAttestation::NotSensitive => {}
+        CheckpointAttestation::PreservedWithCommitment { proof_commitment } => {
+            if proof_commitment == [0u8; 32] {
+                return Err(KernelMathError::InvalidInput);
+            }
+        }
+        CheckpointAttestation::Unpreserved => {
+            return Err(KernelMathError::InvalidInput);
+        }
+    }
+
+    let total_pre_supply = checked_sum_u128(input.pre_supply)?;
+    let total_pre_demand = checked_sum_u128(input.pre_demand)?;
+    let total_post_out = checked_sum_u128(input.post_external_out)?;
+    let total_post_in = checked_sum_u128(input.post_external_in)?;
+
+    if total_pre_supply == 0 || total_pre_demand == 0 {
+        return Err(KernelMathError::InvalidInput);
+    }
+
+    let supply_reduction = total_pre_supply
+        .checked_sub(total_post_out)
+        .ok_or(KernelMathError::Underflow)?;
+    let demand_reduction = total_pre_demand
+        .checked_sub(total_post_in)
+        .ok_or(KernelMathError::Underflow)?;
+
+    if supply_reduction != input.netted_amount || demand_reduction != input.netted_amount {
+        return Err(KernelMathError::InvalidInput);
+    }
+
+    let total_child_outputs = checked_sum_u128(input.child_outputs)?;
+    let total_pre_obligations = total_pre_supply
+        .checked_add(total_pre_demand)
+        .ok_or(KernelMathError::Overflow)?;
+    if total_child_outputs == 0 || total_child_outputs > total_pre_obligations {
+        return Err(KernelMathError::InvalidInput);
+    }
+
+    verify_flow_rewrite(
+        input.post_external_in,
+        input.post_external_out,
+        input.pre_demand,
+        input.pre_supply,
+        input.child_outputs,
+        input.child_mins,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::{ProptestConfig, any, proptest};
 
     use super::{
-        CustodyNodeMode, FlatTreeNode, KernelMathError, aggregate_tree_nav, net_opposing_flows,
-        pro_rata_allocate_u128, verify_claim_attribution, verify_flow_rewrite,
+        CheckpointAttestation, CustodyNodeMode, FlatTreeNode, KernelMathError, RewriteProofInput,
+        aggregate_tree_nav, net_opposing_flows, pro_rata_allocate_u128, verify_claim_attribution,
+        verify_flow_rewrite, verify_netting_rewrite,
     };
 
     #[test]
@@ -273,6 +409,105 @@ mod tests {
         // Conservation violation.
         assert_eq!(
             verify_flow_rewrite(&[], &[14_999], &[35_000], &[50_000], &[35_000], &[35_000]),
+            Err(KernelMathError::InvalidInput)
+        );
+        // Degenerate empty ledgers MUST fail closed!
+        assert_eq!(
+            verify_flow_rewrite(&[], &[], &[], &[], &[], &[]),
+            Err(KernelMathError::InvalidInput)
+        );
+        assert_eq!(
+            verify_flow_rewrite(&[], &[], &[0], &[0], &[0], &[0]),
+            Err(KernelMathError::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn fc06_netting_rewrite_rejects_degenerate_and_unbound_witnesses() {
+        let ent_commit = [0xABu8; 32];
+        let chk_commit = [0xCDu8; 32];
+
+        // Valid authenticated netting: supply 50_000, demand 35_000 -> netted 35_000,
+        // remaining external_out 15_000, remaining external_in 0.
+        let valid = RewriteProofInput {
+            netted_amount: 35_000,
+            pre_supply: &[50_000],
+            pre_demand: &[35_000],
+            post_external_out: &[15_000],
+            post_external_in: &[],
+            child_outputs: &[50_000, 35_000],
+            child_mins: &[49_500, 35_000],
+            entitlement_commitment: ent_commit,
+            checkpoint: CheckpointAttestation::PreservedWithCommitment {
+                proof_commitment: chk_commit,
+            },
+        };
+        assert_eq!(verify_netting_rewrite(&valid), Ok(()));
+
+        // 1. Degenerate witness with empty before/after ledgers claiming netted_amount > 0 MUST fail!
+        let empty_ledgers = RewriteProofInput {
+            netted_amount: 35_000,
+            pre_supply: &[],
+            pre_demand: &[],
+            post_external_out: &[],
+            post_external_in: &[],
+            child_outputs: &[35_000],
+            child_mins: &[35_000],
+            entitlement_commitment: ent_commit,
+            checkpoint: CheckpointAttestation::NotSensitive,
+        };
+        assert_eq!(
+            verify_netting_rewrite(&empty_ledgers),
+            Err(KernelMathError::InvalidInput)
+        );
+
+        // 2. Claimed netted_amount disagrees with actual pre-to-post reduction -> REJECT!
+        let wrong_netted = RewriteProofInput {
+            netted_amount: 34_000,
+            ..valid
+        };
+        assert_eq!(
+            verify_netting_rewrite(&wrong_netted),
+            Err(KernelMathError::InvalidInput)
+        );
+
+        // 3. Unbound zero entitlement commitment -> REJECT!
+        let zero_ent = RewriteProofInput {
+            entitlement_commitment: [0u8; 32],
+            ..valid
+        };
+        assert_eq!(
+            verify_netting_rewrite(&zero_ent),
+            Err(KernelMathError::InvalidInput)
+        );
+
+        // 4. Unpreserved or zero-commitment checkpoint tag -> REJECT!
+        let unpreserved_chk = RewriteProofInput {
+            checkpoint: CheckpointAttestation::Unpreserved,
+            ..valid
+        };
+        assert_eq!(
+            verify_netting_rewrite(&unpreserved_chk),
+            Err(KernelMathError::InvalidInput)
+        );
+        let zero_chk = RewriteProofInput {
+            checkpoint: CheckpointAttestation::PreservedWithCommitment {
+                proof_commitment: [0u8; 32],
+            },
+            ..valid
+        };
+        assert_eq!(
+            verify_netting_rewrite(&zero_chk),
+            Err(KernelMathError::InvalidInput)
+        );
+
+        // 5. Over-allocated child outputs exceeding total pre obligations -> REJECT!
+        let inflated_children = RewriteProofInput {
+            child_outputs: &[50_000, 35_001],
+            ..valid
+        };
+        assert_eq!(
+            verify_netting_rewrite(&inflated_children),
             Err(KernelMathError::InvalidInput)
         );
     }

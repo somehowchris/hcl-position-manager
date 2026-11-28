@@ -18,8 +18,10 @@ pub use manifest::{ContractEntry, ManifestFile, StandardEntry};
 pub use registry::{ContractRef, ContractRegistry, RegistryError, VerifiedContract};
 pub use verify::{
     COMPOUND_UNITROLLER_IMPL_SLOT, COMPTROLLER_IMPL_SELECTOR, DiamondFacetPin, EIP1967_BEACON_SLOT,
-    EIP1967_IMPLEMENTATION_SLOT, FACET_ADDRESS_SELECTOR, IMPLEMENTATION_SELECTOR,
-    LiveContractObservation, LiveVerificationReceipt, MutableProxyPolicy, ObservedDiamondFacet,
-    ProxyKind, ProxyVerificationMode, extract_eip1167_clone_target, extract_eip7702_delegate,
-    scan_evm_bytecode_for_selfdestruct, verify_live_contract,
+    EIP1967_IMPLEMENTATION_SLOT, EIP7702_DESIGNATOR_PREFIX, FACET_ADDRESS_SELECTOR,
+    IMPLEMENTATION_SELECTOR, LiveContractObservation, LiveVerificationReceipt, MutableProxyPolicy,
+    ObservedDiamondFacet, ProxyKind, ProxyVerificationMode, eip7702_designator_bytes,
+    eip7702_designator_codehash, extract_eip1167_clone_target, extract_eip7702_delegate,
+    is_empty_or_zero_codehash, scan_evm_bytecode_for_selfdestruct, verify_eip7702_designator_bytes,
+    verify_live_contract,
 };

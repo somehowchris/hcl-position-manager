@@ -25,8 +25,9 @@ pub mod risk_guards;
 pub mod schedule_and_approval;
 
 pub use allocation_and_rewrites::{
-    CustodyNodeMode, FlatTreeNode, NettingResult, aggregate_tree_nav, net_opposing_flows,
-    pro_rata_allocate_u128, verify_claim_attribution, verify_flow_rewrite,
+    CheckpointAttestation, CustodyNodeMode, FlatTreeNode, NettingResult, RewriteProofInput,
+    aggregate_tree_nav, net_opposing_flows, pro_rata_allocate_u128, verify_claim_attribution,
+    verify_flow_rewrite, verify_netting_rewrite,
 };
 pub use fixed_point::{
     BPS_DENOMINATOR, KernelMathError, Rounding, U256Limbs, apply_bps_u64, apply_bps_u128,

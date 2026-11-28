@@ -6,13 +6,15 @@ use std::collections::BTreeMap;
 use alloy_primitives::{B256, U256, address};
 use bytes::Bytes;
 use hpm_domain::{
-    AssetId, Availability, BatchId, BlockRef, Chain, DependencyKind, EffectSet, ExecutionTarget,
-    FileId, MakinaDialect, ProtocolId, ReceiptStandard, SourceSpan, Stage,
+    AssetId, Availability, AvailabilityProvenance, BatchId, BlockRef, BoundaryId, Chain,
+    DependencyKind, EffectSet, ExecutionTarget, FileId, MakinaDialect, ProtocolId, ReceiptStandard,
+    SnapshotId, SourceSpan, Stage,
 };
 use hpm_execution_ir::{
     AccessMode, ActionGraph, BackendCapFlags, CustodyDomain, EntitlementEffect, IrError, IrNode,
-    IrOp, IrType, LoweredBundle, LoweredPayload, Multicall3Call, NodeId, ProgramIr, ResourceAccess,
-    ResourceKey, backend_capabilities,
+    IrOp, IrType, LoweredBundle, LoweredPayload, Multicall3Call, NodeId, PostConditionCommitment,
+    ProgramIr, ResourceAccess, ResourceKey, SealedCodePin, SealedDiamondFacetPin,
+    SealedProxyExpectation, SealedTxEnvelope, backend_capabilities,
 };
 use smallvec::smallvec;
 
@@ -87,6 +89,9 @@ fn action_graph_topo_order_and_cycle_rejection() {
             outputs: smallvec![],
             stage: Stage::Transaction,
             availability: Availability::InTx(BatchId(0)),
+            provenance: AvailabilityProvenance::in_tx(BatchId(0)),
+            execution_target: Some(ExecutionTarget::Weiroll),
+            batch_id: Some(BatchId(0)),
             effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
             custody: Some(CustodyDomain {
                 chain: Chain::Base,
@@ -132,6 +137,9 @@ fn action_graph_topo_order_and_cycle_rejection() {
             outputs: smallvec![],
             stage: Stage::Transaction,
             availability: Availability::InTx(BatchId(0)),
+            provenance: AvailabilityProvenance::in_tx(BatchId(0)),
+            execution_target: Some(ExecutionTarget::Weiroll),
+            batch_id: Some(BatchId(0)),
             effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
             custody: None,
             resources: smallvec![],
@@ -166,6 +174,9 @@ fn action_graph_topo_order_breaks_ties_by_smallest_node_id() {
         outputs: smallvec![],
         stage: Stage::Transaction,
         availability: Availability::InTx(BatchId(0)),
+        provenance: AvailabilityProvenance::in_tx(BatchId(0)),
+        execution_target: Some(ExecutionTarget::Weiroll),
+        batch_id: Some(BatchId(0)),
         effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
         custody: None,
         resources: smallvec![],
@@ -182,43 +193,10 @@ fn action_graph_topo_order_breaks_ties_by_smallest_node_id() {
     assert_eq!(graph.topo_order().unwrap(), vec![n0, n1, n2]);
 }
 
-#[test]
-fn program_id_ignores_spans_and_execution_id_catches_single_byte_tampering() {
-    let mut g1 = ActionGraph::new();
-    let base_node = IrNode {
-        id: NodeId(0),
-        label: "wrap_weth".to_owned(),
-        chain: Chain::EthereumMainnet,
-        op: IrOp::Deposit {
-            protocol: ProtocolId::Weth,
-            target: address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
-        },
-        inputs: smallvec![],
-        outputs: smallvec![],
-        stage: Stage::Transaction,
-        availability: Availability::InTx(BatchId(0)),
-        effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
-        custody: None,
-        resources: smallvec![],
-        entitlements: smallvec![],
-        source_span: Some(SourceSpan::new(FileId(0), 0, 25)),
-    };
-    g1.push_node(base_node.clone()).unwrap();
-
-    let mut g2 = ActionGraph::new();
-    let mut moved_span_node = base_node;
-    moved_span_node.source_span = Some(SourceSpan::new(FileId(9), 500, 900));
-    g2.push_node(moved_span_node).unwrap();
-
-    let p1 = ProgramIr::new(g1, B256::repeat_byte(0xAA));
-    let p2 = ProgramIr::new(g2, B256::repeat_byte(0xAA));
-    let pid1 = p1.compute_program_id();
-    let pid2 = p2.compute_program_id();
-    assert_eq!(pid1, pid2);
-
-    let bundle = LoweredBundle {
+fn sample_sealed_bundle(program_id: hpm_domain::ProgramId) -> LoweredBundle {
+    LoweredBundle {
         bundle_id: 1,
-        program_id: pid1,
+        program_id,
         wave: 0,
         chain: Chain::EthereumMainnet,
         target: ExecutionTarget::Multicall3,
@@ -242,20 +220,138 @@ fn program_id_ignores_spans_and_execution_id_catches_single_byte_tampering() {
         verified_impl_codehashes: BTreeMap::new(),
         mandate_hash: B256::repeat_byte(0xAA),
         expires_at_unix_secs: 1_795_000_600,
+        transactions: vec![SealedTxEnvelope {
+            to: address!("cA11bde05977b3631167028862bE2a173976CA11"),
+            value: U256::from(1_000_000_000_000_000_000u128),
+            nonce: 7,
+            data: Bytes::from_static(&[0x17, 0x4d, 0xea, 0x71, 0xaa]),
+        }],
+        required_boundaries: Vec::new(),
+        sealed_code_pins: vec![SealedCodePin {
+            address: address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
+            expected_runtime_codehash: B256::repeat_byte(0x44),
+            invoked_selectors: vec![[0xd0, 0xe3, 0x0d, 0xb0]],
+            proxy: SealedProxyExpectation::None,
+        }],
+        postcondition_commitment: Some(PostConditionCommitment {
+            guard_address: address!("9999999999999999999999999999999999999999"),
+            mandatory_guard_call_index: 1,
+            checks_digest: B256::repeat_byte(0x55),
+            min_output_check_count: 1,
+            health_check_count: 0,
+            codehash_pin_count: 1,
+        }),
         payload: LoweredPayload::Multicall3 {
-            calls: vec![Multicall3Call {
-                target: address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
-                allow_failure: false,
-                value: U256::from(1_000_000_000_000_000_000u128),
-                call_data: Bytes::from_static(&[0xd0, 0xe3, 0x0d, 0xb0]),
-            }],
+            calls: vec![
+                Multicall3Call {
+                    target: address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
+                    allow_failure: false,
+                    value: U256::from(1_000_000_000_000_000_000u128),
+                    call_data: Bytes::from_static(&[0xd0, 0xe3, 0x0d, 0xb0]),
+                },
+                Multicall3Call {
+                    target: address!("9999999999999999999999999999999999999999"),
+                    allow_failure: false,
+                    value: U256::ZERO,
+                    call_data: Bytes::from_static(&[0x12, 0x34, 0x56, 0x78]),
+                },
+            ],
         },
-    };
+    }
+}
 
+#[test]
+fn program_id_ignores_spans_and_execution_id_catches_single_byte_tampering() {
+    let mut g1 = ActionGraph::new();
+    let base_node = IrNode {
+        id: NodeId(0),
+        label: "wrap_weth".to_owned(),
+        chain: Chain::EthereumMainnet,
+        op: IrOp::Deposit {
+            protocol: ProtocolId::Weth,
+            target: address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
+        },
+        inputs: smallvec![],
+        outputs: smallvec![],
+        stage: Stage::Transaction,
+        availability: Availability::InTx(BatchId(0)),
+        provenance: AvailabilityProvenance::in_tx(BatchId(0)),
+        execution_target: Some(ExecutionTarget::Weiroll),
+        batch_id: Some(BatchId(0)),
+        effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
+        custody: None,
+        resources: smallvec![],
+        entitlements: smallvec![],
+        source_span: Some(SourceSpan::new(FileId(0), 0, 25)),
+    };
+    g1.push_node(base_node.clone()).unwrap();
+
+    let mut g2 = ActionGraph::new();
+    let mut moved_span_node = base_node;
+    moved_span_node.source_span = Some(SourceSpan::new(FileId(9), 500, 900));
+    g2.push_node(moved_span_node).unwrap();
+
+    let p1 = ProgramIr::new(g1, B256::repeat_byte(0xAA));
+    let p2 = ProgramIr::new(g2, B256::repeat_byte(0xAA));
+    let pid1 = p1.compute_program_id();
+    let pid2 = p2.compute_program_id();
+    assert_eq!(pid1, pid2);
+
+    let bundle = sample_sealed_bundle(pid1);
+
+    assert!(bundle.validate_sealed_invariants().is_ok());
     let approved = bundle.compute_execution_id();
     // ProgramId and ExecutionId MUST be distinct cryptographic commitments!
     assert_ne!(approved.0, pid1.0);
     assert!(bundle.verify_byte_identity(approved).is_ok());
+
+    // FC-01: Mutating a SINGLE byte of SealedTxEnvelope.data MUST produce a different ExecutionId!
+    let mut tampered_tx = bundle.clone();
+    if let Some(first_tx) = tampered_tx.transactions.first_mut() {
+        first_tx.data = Bytes::from_static(&[0x17, 0x4d, 0xea, 0x71, 0xab]);
+    }
+    assert_ne!(tampered_tx.compute_execution_id(), approved);
+    assert!(matches!(
+        tampered_tx.verify_byte_identity(approved),
+        Err(IrError::ExecutionIdMismatch { .. })
+    ));
+
+    // Mutating required_boundaries, sealed_code_pins, or postcondition_commitment alters ExecutionId!
+    let mut tampered_boundary = bundle.clone();
+    tampered_boundary.required_boundaries.push(BoundaryId(42));
+    assert_ne!(tampered_boundary.compute_execution_id(), approved);
+
+    let mut tampered_pin = bundle.clone();
+    if let Some(pin) = tampered_pin.sealed_code_pins.first_mut() {
+        pin.proxy = SealedProxyExpectation::Eip2535Diamond {
+            selector_facets: vec![SealedDiamondFacetPin {
+                selector: [0xd0, 0xe3, 0x0d, 0xb0],
+                expected_facet_address: address!("7777777777777777777777777777777777777777"),
+                expected_facet_codehash: B256::repeat_byte(0x77),
+            }],
+        };
+    }
+    assert_ne!(tampered_pin.compute_execution_id(), approved);
+
+    let mut tampered_guard = bundle.clone();
+    tampered_guard.postcondition_commitment = None;
+    assert_ne!(tampered_guard.compute_execution_id(), approved);
+
+    // Wave > 0 without required_boundaries MUST fail validate_sealed_invariants!
+    let mut wave1_no_boundary = bundle.clone();
+    wave1_no_boundary.wave = 1;
+    assert!(matches!(
+        wave1_no_boundary.validate_sealed_invariants(),
+        Err(IrError::InvalidSealedBundle(_))
+    ));
+
+    // Empty sealed transactions MUST fail validate_sealed_invariants!
+    let mut empty_txs = bundle.clone();
+    empty_txs.transactions.clear();
+    assert_eq!(
+        empty_txs.validate_sealed_invariants(),
+        Err(IrError::EmptySealedTransactions)
+    );
 
     // Any late mutation (e.g. changing native_value by 1 wei or changing nonce) MUST fail!
     let mut tampered = bundle.clone();
@@ -281,5 +377,139 @@ fn program_id_ignores_spans_and_execution_id_catches_single_byte_tampering() {
     assert!(matches!(
         tampered_block_chain.verify_byte_identity(approved),
         Err(IrError::ExecutionIdMismatch { .. })
+    ));
+}
+
+#[test]
+fn program_id_commits_execution_target_batch_id_and_order_independent_provenance() {
+    let make_program =
+        |target: ExecutionTarget, batch: BatchId, prov: AvailabilityProvenance| -> ProgramIr {
+            let mut g = ActionGraph::new();
+            let nid = g
+                .push_node(IrNode {
+                    id: NodeId(0),
+                    label: "action".to_owned(),
+                    chain: Chain::Base,
+                    op: IrOp::Deposit {
+                        protocol: ProtocolId::Weth,
+                        target: address!("4200000000000000000000000000000000000006"),
+                    },
+                    inputs: smallvec![],
+                    outputs: smallvec![],
+                    stage: Stage::Transaction,
+                    availability: prov.primary_availability(),
+                    provenance: prov.clone(),
+                    execution_target: Some(target),
+                    batch_id: Some(batch),
+                    effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
+                    custody: None,
+                    resources: smallvec![],
+                    entitlements: smallvec![],
+                    source_span: None,
+                })
+                .unwrap();
+            let _ = g
+                .push_value_with_provenance(nid, IrType::Uint256, Stage::Transaction, prov)
+                .unwrap();
+            ProgramIr::new(g, B256::repeat_byte(0xCC))
+        };
+
+    let p_a = Availability::AfterReceipt(BoundaryId(2))
+        .join_provenance(Availability::AfterReceipt(BoundaryId(5)))
+        .unwrap()
+        .with_snapshot(SnapshotId(B256::repeat_byte(0x33)));
+    let p_b = Availability::AfterReceipt(BoundaryId(5))
+        .join_provenance(Availability::AfterReceipt(BoundaryId(2)))
+        .unwrap()
+        .with_snapshot(SnapshotId(B256::repeat_byte(0x33)));
+
+    // Opposite join order produces IDENTICAL ProgramId!
+    let weiroll_a = make_program(ExecutionTarget::Weiroll, BatchId(0), p_a.clone());
+    let weiroll_b = make_program(ExecutionTarget::Weiroll, BatchId(0), p_b);
+    assert_eq!(
+        weiroll_a.compute_program_id(),
+        weiroll_b.compute_program_id()
+    );
+
+    // Changing Weiroll -> Multicall3 ALWAYS changes ProgramId!
+    let mc3 = make_program(ExecutionTarget::Multicall3, BatchId(0), p_a.clone());
+    assert_ne!(weiroll_a.compute_program_id(), mc3.compute_program_id());
+
+    // Changing explicit batch_id ALWAYS changes ProgramId!
+    let other_batch = make_program(ExecutionTarget::Weiroll, BatchId(1), p_a);
+    assert_ne!(
+        weiroll_a.compute_program_id(),
+        other_batch.compute_program_id()
+    );
+}
+
+#[test]
+fn action_graph_multi_return_abi_allocates_one_value_id_per_slot_with_aliases() {
+    let mut graph = ActionGraph::new();
+    let nid = graph
+        .push_node(IrNode {
+            id: NodeId(0),
+            label: "call_get_reserves".to_owned(),
+            chain: Chain::EthereumMainnet,
+            op: IrOp::ContractCall {
+                target: address!("1111111111111111111111111111111111111111"),
+                selector: Some([0x09, 0x02, 0xf1, 0xac]),
+            },
+            inputs: smallvec![],
+            outputs: smallvec![],
+            stage: Stage::Transaction,
+            availability: Availability::InTx(BatchId(0)),
+            provenance: AvailabilityProvenance::in_tx(BatchId(0)),
+            execution_target: Some(ExecutionTarget::Weiroll),
+            batch_id: Some(BatchId(0)),
+            effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
+            custody: None,
+            resources: smallvec![],
+            entitlements: smallvec![],
+            source_span: None,
+        })
+        .unwrap();
+
+    let prov = AvailabilityProvenance::in_tx(BatchId(0));
+    // returns (uint256 x, uint256 y) -> MUST allocate EXACTLY 2 ValueIds (slots 0 and 1)!
+    let vx = graph
+        .push_abi_output(
+            nid,
+            0,
+            Some("x"),
+            IrType::Uint256,
+            Stage::Transaction,
+            prov.clone(),
+        )
+        .unwrap();
+    // Repeated registration of slot 0 for numeric/named handle reuses the SAME ValueId!
+    let vx_again = graph
+        .push_abi_output(
+            nid,
+            0,
+            None,
+            IrType::Uint256,
+            Stage::Transaction,
+            prov.clone(),
+        )
+        .unwrap();
+    let vy = graph
+        .push_abi_output(nid, 1, Some("y"), IrType::Uint256, Stage::Transaction, prov)
+        .unwrap();
+
+    assert_eq!(vx, vx_again);
+    assert_eq!(graph.value_count(), 2);
+    assert_eq!(graph.get_node(nid).unwrap().outputs.as_slice(), &[vx, vy]);
+    assert_eq!(graph.get_value(vx).unwrap().output_index, 0);
+    assert_eq!(graph.get_value(vy).unwrap().output_index, 1);
+    assert_eq!(graph.resolve_output_alias(nid, "0"), Some(vx));
+    assert_eq!(graph.resolve_output_alias(nid, "x"), Some(vx));
+    assert_eq!(graph.resolve_output_alias(nid, "1"), Some(vy));
+    assert_eq!(graph.resolve_output_alias(nid, "y"), Some(vy));
+
+    // Conflicting alias binding to a different ValueId MUST fail closed!
+    assert!(matches!(
+        graph.alias_output(nid, "x", vy),
+        Err(IrError::ConflictingOutputAlias { .. })
     ));
 }

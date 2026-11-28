@@ -13,7 +13,7 @@ pub mod types;
 pub use client::ErpcClient;
 pub use guard::{
     DEFAULT_ERPC_BASE_URL, ErpcConfig, ErpcEndpointPolicy, PathValidationMode,
-    redact_url_for_debug, validate_erpc_url,
+    build_strict_erpc_http_client, redact_url_for_debug, validate_erpc_url,
 };
 pub use logs::{
     AdaptiveRangeCursor, DEFAULT_LOCAL_RETH_LOG_CHUNK_BLOCKS, DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS,

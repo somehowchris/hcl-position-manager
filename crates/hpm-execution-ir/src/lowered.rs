@@ -4,14 +4,277 @@
 
 use std::collections::BTreeMap;
 
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 use bytes::Bytes;
 use hpm_domain::{
-    BlockRef, CanonicalWriter, Chain, ExecutionId, ExecutionTarget, MakinaDialect, ProgramId,
+    BlockRef, BoundaryId, CanonicalWriter, Chain, ExecutionId, ExecutionTarget, MakinaDialect,
+    ProgramId,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::graph::IrError;
+
+/// Single immutable concrete EVM transaction sealed inside a [`LoweredBundle`] (`FC-01`).
+///
+/// Represents the exact `(to, value, nonce, data)` bytes executed in local REVM simulation
+/// (`hpm-sim`), displayed for operator approval, and signed for broadcast (`hpm-exec`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SealedTxEnvelope {
+    /// Concrete transaction destination (`to`) contract or recipient address.
+    pub to: Address,
+    /// Native ETH value forwarded in wei.
+    pub value: U256,
+    /// Exact sender transaction nonce for this transaction.
+    pub nonce: u64,
+    /// Exact concrete ABI-encoded EVM calldata bytes executed and broadcast onchain.
+    pub data: Bytes,
+}
+
+impl SealedTxEnvelope {
+    /// Writes the canonical byte commitment of this concrete transaction envelope into `w`.
+    pub fn write_canonical(&self, w: &mut CanonicalWriter) {
+        w.write_address(self.to)
+            .write_u256(self.value)
+            .write_u64(self.nonce)
+            .write_bytes(&self.data);
+    }
+
+    /// Computes a domain-separated BLAKE3 digest for this single transaction envelope bound to
+    /// `(chain, sender)`.
+    #[must_use]
+    pub fn tx_digest(&self, chain: Chain, sender: Address) -> B256 {
+        let mut w = CanonicalWriter::new("hpm.dev/v1/sealed-tx-envelope");
+        w.write_u64(chain.chain_id().0).write_address(sender);
+        self.write_canonical(&mut w);
+        w.finalize()
+    }
+}
+
+/// Sealed EIP-2535 Diamond selector -> `(facet_address, facet_codehash)` expectation (`FC-02`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SealedDiamondFacetPin {
+    /// Invoked 4-byte function selector.
+    pub selector: [u8; 4],
+    /// Expected facet contract address returned by `facetAddress(bytes4)`.
+    pub expected_facet_address: Address,
+    /// Expected non-empty `keccak256` runtime bytecode hash of the facet.
+    pub expected_facet_codehash: B256,
+}
+
+/// Closed sealed proxy expectation ontology committed inside [`LoweredBundle`] (`FC-02`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed sealed proxy expectation ontology covering all 6 proxy kinds plus EIP-7702"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "proxy_kind", rename_all = "snake_case")]
+pub enum SealedProxyExpectation {
+    /// Non-proxy contract verified directly by runtime codehash.
+    None,
+    /// EIP-1967 transparent / UUPS proxy.
+    Eip1967 {
+        /// Optional pinned implementation address (`Some` when manifest-pinned).
+        expected_impl_address: Option<Address>,
+        /// Pinned non-empty runtime codehash of the implementation contract.
+        expected_impl_codehash: B256,
+    },
+    /// EIP-1967 beacon proxy.
+    Eip1967Beacon {
+        /// Optional pinned beacon address.
+        expected_beacon_address: Option<Address>,
+        /// Optional pinned active implementation address.
+        expected_impl_address: Option<Address>,
+        /// Pinned non-empty runtime codehash of the active implementation.
+        expected_impl_codehash: B256,
+    },
+    /// EIP-1167 minimal clone proxy.
+    Eip1167Clone {
+        /// Optional pinned clone target address embedded in 45-byte clone bytecode.
+        expected_impl_address: Option<Address>,
+        /// Pinned non-empty runtime codehash of the clone target.
+        expected_impl_codehash: B256,
+    },
+    /// EIP-2535 Diamond proxy with per-selector facet expectations.
+    Eip2535Diamond {
+        /// Pinned `(selector, facet_address, facet_codehash)` expectations.
+        selector_facets: Vec<SealedDiamondFacetPin>,
+    },
+    /// Compound / Moonwell `MErc20Delegator`.
+    CompoundMTokenDelegator {
+        /// Optional pinned delegate implementation address.
+        expected_impl_address: Option<Address>,
+        /// Pinned non-empty runtime codehash of the delegate implementation.
+        expected_impl_codehash: B256,
+    },
+    /// Compound / Moonwell `Unitroller` (`comptrollerImplementation()` + slot 2 cross-check).
+    CompoundUnitroller {
+        /// Optional pinned Comptroller implementation address.
+        expected_impl_address: Option<Address>,
+        /// Pinned non-empty runtime codehash of the Comptroller implementation.
+        expected_impl_codehash: B256,
+    },
+    /// Explicitly authorized EIP-7702 delegated EOA (`0xef0100 || 20-byte delegate`).
+    Eip7702DelegatedEoa {
+        /// Pinned non-zero 20-byte delegate address embedded in the `0xef0100` designator.
+        expected_delegate_address: Address,
+        /// Pinned non-empty runtime codehash of the delegate contract.
+        expected_delegate_codehash: B256,
+    },
+}
+
+impl SealedProxyExpectation {
+    /// Writes canonical proxy expectation bytes into `w`.
+    pub fn write_canonical(&self, w: &mut CanonicalWriter) {
+        match self {
+            Self::None => {
+                w.write_u8(0);
+            }
+            Self::Eip1967 {
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                w.write_u8(1);
+                write_opt_address(w, *expected_impl_address);
+                w.write_b256(*expected_impl_codehash);
+            }
+            Self::Eip1967Beacon {
+                expected_beacon_address,
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                w.write_u8(2);
+                write_opt_address(w, *expected_beacon_address);
+                write_opt_address(w, *expected_impl_address);
+                w.write_b256(*expected_impl_codehash);
+            }
+            Self::Eip1167Clone {
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                w.write_u8(3);
+                write_opt_address(w, *expected_impl_address);
+                w.write_b256(*expected_impl_codehash);
+            }
+            Self::Eip2535Diamond { selector_facets } => {
+                let mut sorted = selector_facets.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                w.write_u8(4)
+                    .write_u32(u32::try_from(sorted.len()).unwrap_or(u32::MAX));
+                for pin in &sorted {
+                    w.write_bytes(&pin.selector)
+                        .write_address(pin.expected_facet_address)
+                        .write_b256(pin.expected_facet_codehash);
+                }
+            }
+            Self::CompoundMTokenDelegator {
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                w.write_u8(5);
+                write_opt_address(w, *expected_impl_address);
+                w.write_b256(*expected_impl_codehash);
+            }
+            Self::CompoundUnitroller {
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                w.write_u8(6);
+                write_opt_address(w, *expected_impl_address);
+                w.write_b256(*expected_impl_codehash);
+            }
+            Self::Eip7702DelegatedEoa {
+                expected_delegate_address,
+                expected_delegate_codehash,
+            } => {
+                w.write_u8(7)
+                    .write_address(*expected_delegate_address)
+                    .write_b256(*expected_delegate_codehash);
+            }
+        }
+    }
+}
+
+/// Complete immutable code-identity pin sealed inside [`LoweredBundle`] (`FC-02` / Blocker #3).
+///
+/// Binds `address`, invoked 4-byte `invoked_selectors`, `expected_runtime_codehash` (for EIP-7702
+/// EOAs, the `keccak256` of the exact 23-byte `0xef0100 || delegate` designator), and the full
+/// [`SealedProxyExpectation`] (implementation, beacon, delegate, or Diamond facet pins).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SealedCodePin {
+    /// Target contract or EIP-7702 EOA address.
+    pub address: Address,
+    /// Expected non-empty runtime bytecode `keccak256` at `address`.
+    pub expected_runtime_codehash: B256,
+    /// Invoked 4-byte selectors pinned on this contract (sorted & deduplicated canonically).
+    #[serde(default)]
+    pub invoked_selectors: Vec<[u8; 4]>,
+    /// Sealed proxy / EIP-7702 expectation preserving manifest constraints fail-closed.
+    pub proxy: SealedProxyExpectation,
+}
+
+impl SealedCodePin {
+    /// Writes canonical sorted commitment bytes of this code pin into `w`.
+    pub fn write_canonical(&self, w: &mut CanonicalWriter) {
+        w.write_address(self.address)
+            .write_b256(self.expected_runtime_codehash);
+        let mut selectors = self.invoked_selectors.clone();
+        selectors.sort_unstable();
+        selectors.dedup();
+        w.write_u32(u32::try_from(selectors.len()).unwrap_or(u32::MAX));
+        for sel in &selectors {
+            w.write_bytes(sel);
+        }
+        self.proxy.write_canonical(w);
+    }
+}
+
+/// Sealed commitment to a mandatory terminal onchain post-condition guard call inside the same
+/// atomic reverting transaction (`FC-10` / Blocker #4).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PostConditionCommitment {
+    /// Onchain `HpmPostConditionGuard` (or equivalent reverting guard) contract address.
+    pub guard_address: Address,
+    /// Zero-based index of the mandatory terminal guard call inside the atomic bundle
+    /// (`calls` index for `Multicall3`, `commands` index for `Weiroll`/`Makina`).
+    pub mandatory_guard_call_index: u32,
+    /// Canonical BLAKE3 digest committing the exact guard assertion parameters (minimum outputs,
+    /// final health-factor band checkpoints, codehash pins, and deadline).
+    pub checks_digest: B256,
+    /// Count of enforced minimum output/balance assertions committed in `checks_digest`.
+    pub min_output_check_count: u32,
+    /// Count of enforced lending health-factor band assertions committed in `checks_digest`.
+    pub health_check_count: u32,
+    /// Count of enforced inclusion-time codehash pin checks committed in `checks_digest`.
+    pub codehash_pin_count: u32,
+}
+
+impl PostConditionCommitment {
+    /// Writes canonical post-condition guard commitment bytes into `w`.
+    pub fn write_canonical(&self, w: &mut CanonicalWriter) {
+        w.write_address(self.guard_address)
+            .write_u32(self.mandatory_guard_call_index)
+            .write_b256(self.checks_digest)
+            .write_u32(self.min_output_check_count)
+            .write_u32(self.health_check_count)
+            .write_u32(self.codehash_pin_count);
+    }
+}
+
+fn write_opt_address(w: &mut CanonicalWriter, addr: Option<Address>) {
+    match addr {
+        None => {
+            w.write_u8(0);
+        }
+        Some(a) => {
+            w.write_u8(1).write_address(a);
+        }
+    }
+}
+
+fn is_empty_or_zero_hash(hash: B256) -> bool {
+    hash.is_zero() || hash == KECCAK256_EMPTY
+}
 
 /// Single concrete call inside a `Multicall3.aggregate3Value` batch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,9 +420,14 @@ fn write_weiroll_body(w: &mut CanonicalWriter, commands: &[B256], state: &[Bytes
 
 /// Complete lowered execution artifact bound to a unique [`ExecutionId`] (`SPEC-01 §8.4`).
 ///
-/// Any post-lowering mutation to calldata, target, sender, executor, native value, nonce, fee
-/// caps, pinned block, verified proxy implementation codehash, mandate hash, or expiry alters
-/// [`Self::compute_execution_id`] and halts broadcast in `hpm-exec`.
+/// Seals the immutable ordered list of concrete EVM transactions ([`Self::transactions`]),
+/// required upstream receipt boundaries ([`Self::required_boundaries`]), complete proxy/code
+/// identity pins ([`Self::sealed_code_pins`]), and mandatory terminal post-condition guard
+/// commitment ([`Self::postcondition_commitment`]) directly inside [`Self::compute_execution_id`].
+///
+/// Any post-lowering mutation to ANY executable transaction byte, target, sender, executor, native
+/// value, nonce, fee cap, pinned block, code pin, required boundary, post-condition guard, mandate
+/// hash, or expiry alters [`Self::compute_execution_id`] and halts broadcast (`FC-01`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoweredBundle {
     /// Bundle ID within the owning plan.
@@ -180,7 +448,7 @@ pub struct LoweredBundle {
     pub target_address: Address,
     /// Top-level native ETH value forwarded in wei.
     pub native_value: U256,
-    /// Bound sender transaction nonce.
+    /// Bound starting sender transaction nonce.
     pub nonce: u64,
     /// EIP-1559 `maxFeePerGas` in wei.
     pub max_fee_per_gas: u128,
@@ -198,19 +466,63 @@ pub struct LoweredBundle {
     pub mandate_hash: B256,
     /// Approval expiration Unix timestamp in seconds.
     pub expires_at_unix_secs: u64,
-    /// Concrete executable payload bytes.
+    /// Immutable ordered concrete EVM transaction envelopes (`to`, `value`, `nonce`, `data`)
+    /// executed by local REVM simulation, operator-approved, and signed for broadcast (`FC-01`).
+    #[serde(default)]
+    pub transactions: Vec<SealedTxEnvelope>,
+    /// Explicit upstream async/receipt boundaries that MUST be finalized and reserved before
+    /// approval or broadcast (`FC-07` / Blocker #2).
+    #[serde(default)]
+    pub required_boundaries: Vec<BoundaryId>,
+    /// Complete sealed proxy mode, address, selector, runtime, implementation, and Diamond facet
+    /// expectations (`FC-02` / Blocker #3).
+    #[serde(default)]
+    pub sealed_code_pins: Vec<SealedCodePin>,
+    /// Mandatory terminal onchain post-condition guard commitment sealed inside the same atomic
+    /// reverting transaction (`FC-10` / Blocker #4).
+    #[serde(default)]
+    pub postcondition_commitment: Option<PostConditionCommitment>,
+    /// Concrete structured lowered payload corresponding to [`Self::transactions`].
     pub payload: LoweredPayload,
 }
 
 impl LoweredBundle {
-    /// Returns the BLAKE3 digest of the concrete lowered payload bytes.
+    /// Returns the BLAKE3 digest of the structured lowered payload.
     #[must_use]
     pub fn calldata_hash(&self) -> B256 {
         self.payload.calldata_hash()
     }
 
+    /// Computes a domain-separated BLAKE3 digest over `(chain, sender)` and the exact ordered
+    /// [`Self::transactions`] envelope list (`FC-01`).
+    #[must_use]
+    pub fn transactions_digest(&self) -> B256 {
+        let mut w = CanonicalWriter::new("hpm.dev/v1/sealed-tx-envelopes");
+        w.write_u64(self.chain.chain_id().0)
+            .write_address(self.sender)
+            .write_u32(u32::try_from(self.transactions.len()).unwrap_or(u32::MAX));
+        for tx in &self.transactions {
+            tx.write_canonical(&mut w);
+        }
+        w.finalize()
+    }
+
+    /// Returns the mandatory terminal guard call index if a [`PostConditionCommitment`] is sealed.
+    #[must_use]
+    pub fn mandatory_guard_call_index(&self) -> Option<u32> {
+        self.postcondition_commitment
+            .as_ref()
+            .map(|c| c.mandatory_guard_call_index)
+    }
+
     /// Computes the canonical [`ExecutionId`] (`context = "hpm.dev/v1/execution-artifact"`),
     /// strictly distinct from [`ProgramId`].
+    ///
+    /// Commits EVERY concrete [`SealedTxEnvelope`] (`chain`, `sender`, `to`, `value`, `nonce`,
+    /// `data`), sorted/deduplicated [`Self::required_boundaries`], canonically ordered
+    /// [`Self::sealed_code_pins`], [`Self::postcondition_commitment`], verified codehashes,
+    /// policy/mandate hash, expiration, and structured [`Self::payload`]. Two bundles with
+    /// different executable transaction bytes can NEVER share an [`ExecutionId`] (`FC-01`).
     #[must_use]
     pub fn compute_execution_id(&self) -> ExecutionId {
         let mut w = CanonicalWriter::new("hpm.dev/v1/execution-artifact");
@@ -265,8 +577,156 @@ impl LoweredBundle {
             w.write_address(addr).write_b256(hash);
         }
 
+        // Commit exact immutable ordered executable EVM transaction list (FC-01).
+        w.write_u32(u32::try_from(self.transactions.len()).unwrap_or(u32::MAX));
+        for tx in &self.transactions {
+            tx.write_canonical(&mut w);
+        }
+
+        // Commit sorted & deduplicated required upstream receipt boundaries (FC-07).
+        let mut boundaries = self.required_boundaries.clone();
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        w.write_u32(u32::try_from(boundaries.len()).unwrap_or(u32::MAX));
+        for &bid in &boundaries {
+            w.write_u32(bid.0);
+        }
+
+        // Commit canonically ordered sealed code/proxy/selector/facet pins (FC-02).
+        let mut pins = self.sealed_code_pins.clone();
+        pins.sort();
+        w.write_u32(u32::try_from(pins.len()).unwrap_or(u32::MAX));
+        for pin in &pins {
+            pin.write_canonical(&mut w);
+        }
+
+        // Commit mandatory onchain post-condition guard commitment (FC-10).
+        match &self.postcondition_commitment {
+            None => {
+                w.write_u8(0);
+            }
+            Some(pc) => {
+                w.write_u8(1);
+                pc.write_canonical(&mut w);
+            }
+        }
+
         self.payload.write_canonical(&mut w);
         ExecutionId(w.finalize())
+    }
+
+    /// Validates structural and cryptographic sealing invariants across [`Self::transactions`],
+    /// [`Self::required_boundaries`], [`Self::sealed_code_pins`], and
+    /// [`Self::postcondition_commitment`] fail-closed (`FC-01`/`FC-02`/`FC-07`/`FC-10`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IrError::EmptySealedTransactions`] or [`IrError::InvalidSealedBundle`] on any
+    /// invariant violation.
+    pub fn validate_sealed_invariants(&self) -> Result<(), IrError> {
+        if self.transactions.is_empty() {
+            return Err(IrError::EmptySealedTransactions);
+        }
+
+        if self.wave > 0 && self.required_boundaries.is_empty() {
+            return Err(IrError::InvalidSealedBundle(format!(
+                "post-async wave {} bundle {} must declare at least one required_boundary",
+                self.wave, self.bundle_id
+            )));
+        }
+
+        // Verify strictly sequential nonces and exact native ETH value conservation.
+        let mut total_value = U256::ZERO;
+        for (idx, tx) in self.transactions.iter().enumerate() {
+            let offset = u64::try_from(idx).map_err(|_| IrError::CapacityExceeded)?;
+            let expected_nonce = self.nonce.checked_add(offset).ok_or_else(|| {
+                IrError::InvalidSealedBundle("sealed transaction nonce overflow".to_owned())
+            })?;
+            if tx.nonce != expected_nonce {
+                return Err(IrError::InvalidSealedBundle(format!(
+                    "sealed tx #{idx} nonce {} != expected sequential nonce {expected_nonce}",
+                    tx.nonce
+                )));
+            }
+            total_value = total_value.checked_add(tx.value).ok_or_else(|| {
+                IrError::InvalidSealedBundle("sealed transaction value sum overflow".to_owned())
+            })?;
+        }
+        if total_value != self.native_value {
+            return Err(IrError::InvalidSealedBundle(format!(
+                "sealed tx value sum {total_value} != bundle.native_value {}",
+                self.native_value
+            )));
+        }
+
+        // Verify backend-specific envelope consistency.
+        self.validate_payload_tx_consistency()?;
+
+        // Validate sealed code pins: non-zero/non-empty hashes & no contradictory duplicates.
+        validate_sealed_code_pins(&self.sealed_code_pins)?;
+
+        // Validate post-condition commitment structural bounds if present.
+        if let Some(ref pc) = self.postcondition_commitment {
+            validate_postcondition_commitment(pc, &self.payload)?;
+        }
+
+        Ok(())
+    }
+
+    fn validate_payload_tx_consistency(&self) -> Result<(), IrError> {
+        match (&self.target, &self.payload) {
+            (ExecutionTarget::Weiroll, LoweredPayload::Weiroll { .. })
+            | (ExecutionTarget::Makina { .. }, LoweredPayload::Makina { .. })
+            | (ExecutionTarget::Multicall3, LoweredPayload::Multicall3 { .. }) => {
+                if self.transactions.len() != 1 {
+                    return Err(IrError::InvalidSealedBundle(format!(
+                        "atomic backend {:?} must seal exactly 1 transaction, found {}",
+                        self.target,
+                        self.transactions.len()
+                    )));
+                }
+                if let Some(tx) = self.transactions.first() {
+                    if tx.to != self.target_address {
+                        return Err(IrError::InvalidSealedBundle(format!(
+                            "sealed tx.to {} != bundle.target_address {}",
+                            tx.to, self.target_address
+                        )));
+                    }
+                    if tx.data.is_empty() {
+                        return Err(IrError::InvalidSealedBundle(
+                            "atomic backend sealed transaction has empty calldata".to_owned(),
+                        ));
+                    }
+                }
+            }
+            (ExecutionTarget::RawCalldata, LoweredPayload::RawCalldata { txs }) => {
+                if self.transactions.len() != txs.len() {
+                    return Err(IrError::InvalidSealedBundle(format!(
+                        "RawCalldata sealed tx count {} != payload tx count {}",
+                        self.transactions.len(),
+                        txs.len()
+                    )));
+                }
+                for (idx, (sealed_tx, raw_tx)) in
+                    self.transactions.iter().zip(txs.iter()).enumerate()
+                {
+                    let sealed_tuple = (sealed_tx.to, sealed_tx.value, sealed_tx.data.as_ref());
+                    let raw_tuple = (raw_tx.to, raw_tx.value, raw_tx.call_data.as_ref());
+                    if sealed_tuple != raw_tuple {
+                        return Err(IrError::InvalidSealedBundle(format!(
+                            "RawCalldata sealed tx #{idx} disagrees with LoweredPayload::RawCalldata"
+                        )));
+                    }
+                }
+            }
+            _ => {
+                return Err(IrError::InvalidSealedBundle(format!(
+                    "bundle target {:?} does not match payload variant",
+                    self.target
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Enforces byte-identity against an operator-approved [`ExecutionId`] (`FC-01`).
@@ -284,4 +744,148 @@ impl LoweredBundle {
         }
         Ok(())
     }
+}
+
+fn validate_sealed_code_pins(pins: &[SealedCodePin]) -> Result<(), IrError> {
+    let mut seen_pins: BTreeMap<Address, &SealedCodePin> = BTreeMap::new();
+    for pin in pins {
+        if is_empty_or_zero_hash(pin.expected_runtime_codehash) {
+            return Err(IrError::InvalidSealedBundle(format!(
+                "sealed code pin for {} has zero or empty runtime codehash",
+                pin.address
+            )));
+        }
+        validate_sealed_proxy_expectation(pin.address, &pin.proxy)?;
+        if let Some(prev) = seen_pins.insert(pin.address, pin)
+            && *prev != *pin
+        {
+            return Err(IrError::InvalidSealedBundle(format!(
+                "contradictory duplicate sealed_code_pins for {}",
+                pin.address
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_sealed_proxy_expectation(
+    address: Address,
+    proxy: &SealedProxyExpectation,
+) -> Result<(), IrError> {
+    match proxy {
+        SealedProxyExpectation::None => Ok(()),
+        SealedProxyExpectation::Eip1967 {
+            expected_impl_codehash,
+            ..
+        }
+        | SealedProxyExpectation::Eip1967Beacon {
+            expected_impl_codehash,
+            ..
+        }
+        | SealedProxyExpectation::Eip1167Clone {
+            expected_impl_codehash,
+            ..
+        }
+        | SealedProxyExpectation::CompoundMTokenDelegator {
+            expected_impl_codehash,
+            ..
+        }
+        | SealedProxyExpectation::CompoundUnitroller {
+            expected_impl_codehash,
+            ..
+        } => {
+            if is_empty_or_zero_hash(*expected_impl_codehash) {
+                return Err(IrError::InvalidSealedBundle(format!(
+                    "sealed proxy pin for {address} has zero or empty implementation codehash"
+                )));
+            }
+            Ok(())
+        }
+        SealedProxyExpectation::Eip2535Diamond { selector_facets } => {
+            if selector_facets.is_empty() {
+                return Err(IrError::InvalidSealedBundle(format!(
+                    "sealed Diamond pin for {address} requires at least one selector facet"
+                )));
+            }
+            for facet in selector_facets {
+                if facet.expected_facet_address.is_zero()
+                    || is_empty_or_zero_hash(facet.expected_facet_codehash)
+                {
+                    return Err(IrError::InvalidSealedBundle(format!(
+                        "sealed Diamond pin for {address} has invalid facet address or codehash"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        SealedProxyExpectation::Eip7702DelegatedEoa {
+            expected_delegate_address,
+            expected_delegate_codehash,
+        } => {
+            if expected_delegate_address.is_zero()
+                || is_empty_or_zero_hash(*expected_delegate_codehash)
+            {
+                return Err(IrError::InvalidSealedBundle(format!(
+                    "sealed EIP-7702 pin for {address} has zero delegate or empty delegate codehash"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_postcondition_commitment(
+    pc: &PostConditionCommitment,
+    payload: &LoweredPayload,
+) -> Result<(), IrError> {
+    if pc.guard_address.is_zero() {
+        return Err(IrError::InvalidSealedBundle(
+            "postcondition_commitment guard_address must be non-zero".to_owned(),
+        ));
+    }
+    if pc.checks_digest.is_zero() {
+        return Err(IrError::InvalidSealedBundle(
+            "postcondition_commitment checks_digest must be non-zero".to_owned(),
+        ));
+    }
+    let idx =
+        usize::try_from(pc.mandatory_guard_call_index).map_err(|_| IrError::CapacityExceeded)?;
+    match payload {
+        LoweredPayload::Weiroll { commands, .. } | LoweredPayload::Makina { commands, .. } => {
+            if idx >= commands.len() {
+                return Err(IrError::InvalidSealedBundle(format!(
+                    "mandatory_guard_call_index {idx} out of bounds for {} Weiroll/Makina commands",
+                    commands.len()
+                )));
+            }
+        }
+        LoweredPayload::Multicall3 { calls } => {
+            let Some(call) = calls.get(idx) else {
+                return Err(IrError::InvalidSealedBundle(format!(
+                    "mandatory_guard_call_index {idx} out of bounds for {} Multicall3 calls",
+                    calls.len()
+                )));
+            };
+            if call.target != pc.guard_address {
+                return Err(IrError::InvalidSealedBundle(format!(
+                    "Multicall3 guard call #{idx} targets {} != guard_address {}",
+                    call.target, pc.guard_address
+                )));
+            }
+            if call.allow_failure {
+                return Err(IrError::InvalidSealedBundle(format!(
+                    "Multicall3 mandatory guard call #{idx} must have allow_failure = false"
+                )));
+            }
+        }
+        LoweredPayload::RawCalldata { txs } => {
+            if txs.len() != 1 || idx != 0 {
+                return Err(IrError::InvalidSealedBundle(
+                    "RawCalldata cannot enforce an atomic same-tx postcondition guard across multiple transactions"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }

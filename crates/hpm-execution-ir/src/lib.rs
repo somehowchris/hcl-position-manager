@@ -15,4 +15,7 @@ pub use ir::{
     AccessMode, CustodyDomain, DebtDirection, EntitlementEffect, IrNode, IrOp, IrType, IrValue,
     ProgramIr, ResourceAccess, ResourceKey,
 };
-pub use lowered::{LoweredBundle, LoweredPayload, Multicall3Call, RawCallTx};
+pub use lowered::{
+    LoweredBundle, LoweredPayload, Multicall3Call, PostConditionCommitment, RawCallTx,
+    SealedCodePin, SealedDiamondFacetPin, SealedProxyExpectation, SealedTxEnvelope,
+};

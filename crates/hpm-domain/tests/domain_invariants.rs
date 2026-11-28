@@ -1,16 +1,15 @@
-//! Comprehensive unit and property tests enforcing all `hpm-domain` invariants and verifying
-//! permanent elimination of all audited legacy defects.
+//! Comprehensive unit and property tests enforcing all `hpm-domain` invariants.
 
 use std::collections::{BTreeSet, HashSet};
 
 use alloy_primitives::{Address, B256, U256, address};
 use hpm_domain::{
-    AfterReceipt, AssetId, AssetKind, Availability, BatchId, BorrowAuthority, BoundaryId, Bps,
-    Chain, DiagCode, Diagnostic, DiagnosticEnvelope, DomainError, EffectSet, FileId, Health,
-    HealthBand, InTx, Known, LineCol, MandateMode, MetamorphicPolicy, ProtocolId, Quantity, Ratio,
-    RawCalldataPolicy, RiskMandate, RuntimeBinding, SCHEMA_VERSION, SnapshotId, SourceFile,
-    SourceSpan, Stage, StaleRejectError, StringPool, UnavailableReason, UnixMs, UnknownReason,
-    UnsupportedReason, parse_eip55_address,
+    AfterReceipt, AssetId, AssetKind, Availability, AvailabilityJoinError, AvailabilityProvenance,
+    BatchId, BorrowAuthority, BoundaryId, Bps, CanonicalWriter, Chain, DiagCode, Diagnostic,
+    DiagnosticEnvelope, DomainError, EffectSet, FileId, Health, HealthBand, InTx, Known, LineCol,
+    MandateMode, MetamorphicPolicy, ProtocolId, Quantity, Ratio, RawCalldataPolicy, RiskMandate,
+    RuntimeBinding, SCHEMA_VERSION, SnapshotId, SourceFile, SourceSpan, Stage, StaleRejectError,
+    StringPool, UnavailableReason, UnixMs, UnknownReason, UnsupportedReason, parse_eip55_address,
 };
 use hpm_kernel::Rounding;
 
@@ -22,7 +21,7 @@ fn known_and_then_monotonically_preserves_stale() {
         older_than_blocks: 3,
     };
 
-    // Returning Known::Known from callback MUST remain Stale.
+    // Returning Known::Known from callback MUST monotonically preserve Stale.
     let chained = stale_a.and_then(|v| Known::Known(v + 50));
     assert_eq!(
         chained,
@@ -307,5 +306,67 @@ fn availability_symbolic_handles_string_pool_and_diagnostics() {
     assert_eq!(
         env.diagnostics.first().map(|d| d.code),
         Some(DiagCode::E0102)
+    );
+}
+
+#[test]
+fn availability_provenance_join_is_commutative_and_retains_full_union() {
+    let s1 = SnapshotId(B256::repeat_byte(0x11));
+    let s2 = SnapshotId(B256::repeat_byte(0x22));
+    let b1 = BoundaryId(1);
+    let b2 = BoundaryId(7);
+
+    // Combining two distinct receipt boundaries retains BOTH in canonical sorted order.
+    let lr = Availability::AfterReceipt(b1)
+        .join_provenance(Availability::AfterReceipt(b2))
+        .unwrap();
+    let rl = Availability::AfterReceipt(b2)
+        .join_provenance(Availability::AfterReceipt(b1))
+        .unwrap();
+    assert_eq!(lr, rl);
+    assert_eq!(lr.required_boundaries(), &[b1, b2]);
+    assert_eq!(lr.primary_availability(), rl.primary_availability());
+    assert_eq!(lr.stage(), Stage::Transaction);
+
+    // Combining two snapshots with two boundaries retains full sorted union regardless of order.
+    let left = Availability::Snapshot(s2)
+        .join_provenance(Availability::AfterReceipt(b2))
+        .unwrap();
+    let right = Availability::Snapshot(s1)
+        .join_provenance(Availability::AfterReceipt(b1))
+        .unwrap();
+    let j_ab = left.join(&right).unwrap();
+    let j_ba = right.join(&left).unwrap();
+    assert_eq!(j_ab, j_ba);
+    assert_eq!(j_ab.required_snapshots(), &[s1, s2]);
+    assert_eq!(j_ab.required_boundaries(), &[b1, b2]);
+
+    // Canonical writer hashes identical bytes regardless of insertion order or duplicates.
+    let unnormalized = AvailabilityProvenance {
+        snapshot_ids: vec![s2, s1, s2],
+        in_tx_batch: Some(BatchId(3)),
+        boundary_ids: vec![b2, b1, b1],
+    };
+    let normalized = unnormalized.normalized();
+    let mut w1 = CanonicalWriter::new("test.avail");
+    unnormalized.write_canonical(&mut w1);
+    let mut w2 = CanonicalWriter::new("test.avail");
+    normalized.write_canonical(&mut w2);
+    assert_eq!(w1.finalize(), w2.finalize());
+
+    // Conflicting InTx batches fail closed with canonical ordering in error.
+    let err_ab = Availability::InTx(BatchId(4))
+        .join_provenance(Availability::InTx(BatchId(1)))
+        .unwrap_err();
+    let err_ba = Availability::InTx(BatchId(1))
+        .join_provenance(Availability::InTx(BatchId(4)))
+        .unwrap_err();
+    assert_eq!(err_ab, err_ba);
+    assert_eq!(
+        err_ab,
+        AvailabilityJoinError::ConflictingInTxBatches {
+            first: BatchId(1),
+            second: BatchId(4),
+        }
     );
 }
