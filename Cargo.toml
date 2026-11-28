@@ -77,7 +77,9 @@ alloy-rlp = { version = "0.3.16", default-features = false, features = ["std"] }
 alloy-trie = { version = "0.9.8", default-features = false, features = ["std"] }
 alloy-hardforks = { version = "0.4.9", default-features = false }
 
-# Signer crate: strictly isolated to crates/hpm-exec (and dev-deps of hpm-fork-proofs)
+# Signer & network crates: alloy-signer-local strictly isolated to crates/hpm-exec (and dev-deps of hpm-fork-proofs)
+alloy-network = { version = "=2.5.0", default-features = false }
+alloy-signer = { version = "=2.6.1", default-features = false }
 alloy-signer-local = { version = "=2.5.0", default-features = false, features = ["keystore"] }
 
 # === Core Infrastructure & Language ===
@@ -95,12 +97,16 @@ url = { version = "2.5", features = ["serde"] }
 tracing = "0.1"
 parking_lot = "0.12"
 hashbrown = { version = "0.15", default-features = false, features = ["default-hasher", "inline-more"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+bumpalo = { version = "3.20.4", default-features = false, features = ["collections"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
 
-# === High-Perf Pool State, Indexing & Async ===
+# === High-Perf Pool State, Indexing, Convex Routing & Async ===
 roaring = { version = "0.12.0", features = ["serde"] }
 rkyv = { version = "0.8.18", features = ["bytecheck"] }
 redb = "5.0.0"
 scc = "3.9.3"
+clarabel = { version = "0.11.1", default-features = false }
 tokio = { version = "1.48", default-features = false, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "net", "io-util"] }
 
 # === CLI, API & Tooling ===
