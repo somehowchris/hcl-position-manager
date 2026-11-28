@@ -10,7 +10,7 @@ Every milestone below is binary: it is only marked **Achieved** when every exit 
 | :---: | :---: | :--- | :---: |
 | **`M0`** | Phase 0 | Repo hygiene, Rust/EVM stack qualification, Rust/OpenSpec/DevSecOps & EVM security constitution | **Achieved (`#43`)** |
 | **`M1`** | Phase 1 | All 11 formal specs, verified 118-contract manifest (80 ABIs), valid `erpc.yaml`, external reviews & `@spec-verifier` sign-off | **Achieved (`#43`)** |
-| **`M2`** | Phase 2 | Panic-free zero-`dyn` Rust core: HCL compiler + Flow DAG + local REVM + nested dual accounting | Next |
+| **`M2`** | Phase 2 | Panic-free zero-`dyn` Rust core: HCL compiler + Flow DAG + local REVM + nested dual accounting | **In Progress (Wave 2A)** |
 | **`M3`** | Phase 3 | RPC-only `erpc` indexer + convex router (`<200ms`) + Tier-1/Top-50 adapters + Mainnet/Base real-EOA fork proofs | Queued |
 | **`M4`** | Phase 4 | Interactive CLI + Axum/`utoipa` API + Next.js pastel/neon-blue workspace passing automated UX validation | Queued |
 | **`M4-HO`** | Phase 4 | Held-Out Historical Analytics Validation Gate on 3 real EVM addresses (strict zero-hardcoding / RPC-only) | Queued |
@@ -70,7 +70,7 @@ Every milestone below is binary: it is only marked **Achieved** when every exit 
 - [ ] Isolated `verification/` Creusot workspace (`creusot.rs`) proves all 3 production proof kernels against the exact `crates/hpm-kernel` sources: (1) checked `mul_div` & slippage bounds, (2) allocation & flow rewrite validation, (3) schedule & approval validators; plus TLA+/TLC safety proofs for cross-chain settlement saga (`FC-07`).
 - [ ] All 10 mandatory GPT-6.2-sol failure cases (`FC-01`..`FC-10`, see [PLAN.md](../PLAN.md)) automated and green across unit, simulation, TLA+, and real-EOA fork suites.
 - [ ] All DevSecOps scanners pass cleanly in CI (`opengrep`, `gitleaks`, `semgrep`, `trivy`, `oxlint`, `cargo-deny`, `cargo-audit`, `terraform`, `kubeconform`, `codecov`).
-- [ ] Reproducible Criterion benchmark suite (1-vCPU cgroup-pinned container envelope) comparing convex router vs 1inch published with latency, gas, and net-output metrics.
+- [ ] Reproducible Criterion benchmark suite (**2 vCPU-pinned** `./bench/run-2vcpu.sh` via `docker --cpus=2` / `taskset -c 0,1`) comparing kernel/engine hot paths & convex router vs 1inch published with latency, gas, and net-output metrics.
 
 ### `M5-K8S` — Local Minikube Full-Stack Deployment Test Gate
 - [ ] All Kubernetes, Helm, and Terraform manifests (`infra/k8s/`, `infra/helm/`, `infra/terraform/`) pass `kubeconform` schema validation and `trivy config` security scanning cleanly.
