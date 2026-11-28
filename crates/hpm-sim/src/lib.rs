@@ -1,20 +1,71 @@
-//! 100% local REVM (=42.0.1) + Alloy EVM (=0.38.0) + Base EVM (1.4.2) transaction simulator.
+//! 100% Local REVM (`=42.0.1`) + Alloy EVM (`=0.38.0`) + Base EVM (`1.4.2`) Simulation Engine.
 //!
-//! Full implementation lands in Phase 2 Wave 2B.
+//! Zero external simulation APIs, zero first-party `dyn` trait objects, zero `unsafe`, and zero
+//! silent empty-account or chain-rule fallbacks (`SPEC-03`):
+//!
+//! - [`db`]: Static-dispatch [`SimBackendDb`] uniting deterministic [`OfflineWitnessDb`] and
+//!   EIP-1898 block-hash-pinned [`ErpcForkDb`] with per-candidate [`revm::database::CacheDB`]
+//!   overlays.
+//! - [`chain_rules`]: Explicit closed-enum [`ChainSimulator`] for Ethereum Mainnet (Osaka/BPO2)
+//!   and Base Mainnet (Jovian/Azul/Beryl/Cobalt + Fjord L1 DA fee + Jovian operator fee), failing
+//!   closed with [`SimError::UnsupportedFork`] on unknown chain rules (`FC-08`).
+//! - [`inspector`]: Static-dispatch [`HpmInspector`] recording call trees, emitted logs, Gnosis
+//!   Safe `ExecutionFromModuleFailure` silent module failures, and `SELFDESTRUCT` traces.
+//! - [`decode`]: Standard `Error(string)`, `Panic(uint256)`, `HpmPostConditionGuard` custom error,
+//!   and verified `ContractRegistry` ABI revert & event decoders.
+//! - [`guards`]: All 7 `AnomalyKind` scam/drain & safety invariant evaluators backed by
+//!   `hpm-kernel` exact cross-multiplied arithmetic (`E5010`).
+//! - [`pipeline`]: Complete 7-step simulation pipeline executing exact concrete
+//!   [`hpm_execution_ir::LoweredBundle`] bytes and issuing cryptographically bound
+//!   [`hpm_domain::SimulationCertificate`]s (`FC-01`, `FC-02`, `FC-10`).
 
-use alloy_consensus as _;
-use alloy_dyn_abi as _;
 use alloy_eip7928 as _;
-use alloy_evm as _;
-use alloy_hardforks as _;
 use alloy_rlp as _;
 use alloy_trie as _;
-use base_common_chains as _;
-use base_common_evm as _;
-use hpm_execution_ir as _;
-use hpm_rpc as _;
-use revm as _;
-use revm_inspectors as _;
+use blake3 as _;
+use bytes as _;
+use hashbrown as _;
+use serde as _;
+use serde_json as _;
+use smallvec as _;
+use tracing as _;
+
+pub mod chain_rules;
+pub mod db;
+pub mod decode;
+pub mod error;
+pub mod guards;
+pub mod inspector;
+pub mod pipeline;
+
+pub use chain_rules::{
+    BASE_AZUL_TIMESTAMP, BASE_BERYL_TIMESTAMP, BASE_COBALT_TIMESTAMP, BASE_FEE_VAULT,
+    BASE_JOVIAN_TIMESTAMP, BASE_L1_BLOCK_PREDEPLOY, BASE_L1_FEE_VAULT, BASE_OPERATOR_FEE_VAULT,
+    BaseL1FeeConfig, BaseSimContext, ChainSimulator, EnvelopeFeeInput, MAINNET_BPO1_TIMESTAMP,
+    MAINNET_BPO2_TIMESTAMP, MAINNET_OSAKA_TIMESTAMP, MainnetSimContext, SimulationBlockMode,
+    compute_base_operator_fee, encode_placeholder_eip1559_envelope, mainnet_blob_params_at,
+};
+pub use db::{
+    ErpcForkDb, OfflineWitnessDb, OfflineWitnessSnapshot, SimBackendDb, WitnessMissPolicy,
+};
+pub use decode::{
+    DecodedErc20Approval, DecodedErc20Transfer, decode_log_event, decode_revert_data,
+    erc20_approval_topic, erc20_transfer_topic, extract_erc20_approvals, extract_erc20_transfers,
+};
+pub use error::SimError;
+pub use guards::{
+    BalanceReconciliationEntry, ExpectedOutputCheck, GuardEvalContext, HealthReading,
+    evaluate_all_guards,
+};
+pub use inspector::{
+    CallFrame, CallFrameKind, HpmInspector, SafeModuleFailure, SelfDestructRecord,
+    safe_module_failure_topic, safe_module_success_topic,
+};
+pub use pipeline::{
+    AssetBasePrice, ContractVerificationSpec, SimulationOutput, SimulationRequest, Simulator,
+    TrackedAllowanceQuery, TrackedBalanceQuery, runtime_codehash,
+    verify_certificate_against_bundle,
+};
 
 /// Canonical schema version for simulation reports.
 pub const SIM_SCHEMA_VERSION: &str = hpm_domain::SCHEMA_VERSION;
