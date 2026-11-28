@@ -1,0 +1,20 @@
+# cargo-audit configuration for HCL Position Manager.
+# Run: cargo audit --file Cargo.lock --deny yanked
+#
+# Policy: ONLY documented upstream-blocked advisories may be listed in `ignore`.
+# Every other vulnerability and any yanked crate MUST fail CI.
+
+[advisories]
+ignore = [
+  # crypto-bigint 0.5.5 transitively pinned by elliptic-curve 0.13.8 (^0.5)
+  # via revm-precompile 42.0.1 and alloy-signer 2.6.1; upstream cannot upgrade
+  # to crypto-bigint >= 0.7.6 until Alloy/REVM move to elliptic-curve 0.14.
+  # revm-precompile operates on public EVM inputs only, and production signing
+  # uses out-of-process HSM/KMS/WalletConnect/EIP-1193/EIP-712 QR per
+  # docs/research/evm-devsecops/OFFCHAIN_EVM_DEVSECOPS.md.
+  "RUSTSEC-2026-0387",
+]
+informational_warnings = ["unmaintained", "unsound", "notice"]
+
+[yanked]
+enabled = true

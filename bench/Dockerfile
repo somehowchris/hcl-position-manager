@@ -20,10 +20,14 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}" \
- && rustc --version && cargo --version
+ && rustc --version && cargo --version \
+ && mkdir -p /work \
+ && chown -R ubuntu:ubuntu /work /usr/local/rustup /usr/local/cargo
 
 WORKDIR /work
-COPY . .
+COPY --chown=ubuntu:ubuntu . .
+
+USER ubuntu
 
 # Pre-compile release workspace and all Criterion benchmark binaries outside the timed envelope.
 RUN cargo bench --workspace --no-run --locked
