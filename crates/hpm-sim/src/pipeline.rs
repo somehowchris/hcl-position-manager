@@ -1657,7 +1657,11 @@ fn verify_mandatory_postcondition_guard(
     let mut failures = Vec::new();
     let is_state_changing = executed.storage_writes > 0
         || bundle.transactions.iter().any(|tx| !tx.value.is_zero())
-        || !executed.committed_logs.is_empty();
+        || !executed.committed_logs.is_empty()
+        || HpmInspector::has_committed_state_changing_frames(
+            &executed.call_frames,
+            &executed.selfdestructs,
+        );
 
     let Some(pc) = &bundle.postcondition_commitment else {
         if req.postcondition_enforcement == PostConditionEnforcement::MandatoryForStateChanging

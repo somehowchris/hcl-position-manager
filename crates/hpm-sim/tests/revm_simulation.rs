@@ -4347,3 +4347,95 @@ fn m14_failing_balance_of_on_custody_transfer_emits_blocking_anomaly_without_log
         out.report.risk_alerts
     );
 }
+
+#[test]
+fn b3_committed_internal_eth_transfer_with_zero_tx_value_requires_terminal_guard() {
+    let hdr = mainnet_header();
+    let mandate = default_mandate(500);
+
+    // Vault contract at PROXY_ADDR holding 1 ETH executes a committed internal CALL sending 500 wei
+    // to RECEIVER with ZERO storage writes and ZERO emitted logs, invoked with top-level value = 0!
+    let mut vault_code = vec![
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x61, 0x01, 0xF4, 0x73,
+    ];
+    vault_code.extend_from_slice(RECEIVER.as_slice());
+    vault_code.extend_from_slice(&[0x5A, 0xF1, 0x50, 0x00]);
+
+    let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+    snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+    snap.insert_empty_account(RECEIVER);
+    snap.insert_empty_account(COINBASE);
+    snap.insert_contract(
+        PROXY_ADDR,
+        &vault_code,
+        U256::from(1_000_000_000_000_000_000u128),
+        1,
+    );
+    let sim = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        snap,
+        WitnessMissPolicy::FailClosed,
+    )));
+    let bundle = build_raw_bundle(
+        &hdr,
+        &mandate,
+        vec![RawCallTx {
+            to: PROXY_ADDR,
+            value: U256::ZERO,
+            call_data: Bytes::new(),
+        }],
+        100_000,
+        5_000_000_000,
+        1_000_000_000,
+    );
+    let mut req = default_sim_request(0xB4, hdr, mandate, AssetId::native(Chain::EthereumMainnet));
+    req.postcondition_enforcement = PostConditionEnforcement::MandatoryForStateChanging;
+    req.allowed_recipients.insert(RECEIVER);
+
+    let out = sim
+        .simulate_bundle(&bundle, &req)
+        .expect("internal ETH transfer executes");
+    assert!(out.report.success);
+    assert_eq!(out.report.state_diff_summary.storage_writes, 0);
+    assert_eq!(out.report.state_diff_summary.emitted_logs, 0);
+    assert!(
+        out.report.certificate.is_none(),
+        "B3: unguarded committed internal ETH transfer with tx.value == 0 MUST NOT certify"
+    );
+    assert!(
+        out.report
+            .risk_alerts
+            .iter()
+            .any(|a| a.alert_id.starts_with("E5010-FC10-GUARD") && a.blocks_approval),
+        "B3: expected blocking E5010-FC10-GUARD alert for internal ETH transfer, got {:?}",
+        out.report.risk_alerts
+    );
+
+    // Control: a REVERTED internal ETH transfer swallowed by parent (0 storage writes, 0 logs,
+    // 0 committed value) must NOT falsely trigger `E5010-FC10-GUARD`.
+    let revert_receiver = vec![0x60, 0x00, 0x60, 0x00, 0xFD];
+    let mut snap_rev = OfflineWitnessSnapshot::pinned_to(hdr);
+    snap_rev.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+    snap_rev.insert_contract(RECEIVER, &revert_receiver, U256::ZERO, 1);
+    snap_rev.insert_empty_account(COINBASE);
+    snap_rev.insert_contract(
+        PROXY_ADDR,
+        &vault_code,
+        U256::from(1_000_000_000_000_000_000u128),
+        1,
+    );
+    let out_rev = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        snap_rev,
+        WitnessMissPolicy::FailClosed,
+    )))
+    .simulate_bundle(&bundle, &req)
+    .expect("swallowed reverting internal ETH transfer executes");
+    assert!(
+        !out_rev
+            .report
+            .risk_alerts
+            .iter()
+            .any(|a| a.alert_id.starts_with("E5010-FC10-GUARD")),
+        "reverted internal ETH transfer must NOT falsely trigger E5010-FC10-GUARD, alerts={:?}",
+        out_rev.report.risk_alerts
+    );
+}

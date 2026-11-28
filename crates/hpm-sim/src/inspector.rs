@@ -204,6 +204,21 @@ impl HpmInspector {
             .max_by_key(|f| f.depth)
     }
 
+    /// Returns `true` if any committed call frame transfers native ETH (`value > 0`), deploys a
+    /// contract (`CREATE` / `CREATE2`), or if any committed `SELFDESTRUCT` occurred (`FC-10` / `B3`).
+    #[must_use]
+    pub fn has_committed_state_changing_frames(
+        frames: &[CallFrame],
+        selfdestructs: &[SelfDestructRecord],
+    ) -> bool {
+        !selfdestructs.is_empty()
+            || frames.iter().any(|f| {
+                f.committed
+                    && (!f.value.is_zero()
+                        || matches!(f.kind, CallFrameKind::Create | CallFrameKind::Create2))
+            })
+    }
+
     /// Scans a committed transaction's final log slice for Gnosis Safe
     /// `ExecutionFromModuleFailure(address)` events.
     #[must_use]
