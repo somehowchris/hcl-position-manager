@@ -2562,10 +2562,20 @@ dependencies = [
 name = "hpm-accounting"
 version = "0.1.0"
 dependencies = [
+ "alloy-primitives",
+ "blake3",
+ "criterion",
+ "hashbrown 0.15.5",
  "hpm-domain",
  "hpm-execution-ir",
  "hpm-kernel",
  "hpm-protocols",
+ "proptest",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -2636,9 +2646,18 @@ dependencies = [
 name = "hpm-flow"
 version = "0.1.0"
 dependencies = [
+ "alloy-primitives",
+ "bytes",
+ "criterion",
  "hpm-domain",
  "hpm-execution-ir",
  "hpm-kernel",
+ "proptest",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -2654,10 +2673,25 @@ name = "hpm-hcl"
 version = "0.1.0"
 dependencies = [
  "alloy-dyn-abi",
+ "alloy-json-abi",
+ "alloy-primitives",
+ "blake3",
+ "bytes",
+ "criterion",
  "hcl-edit",
+ "hex",
  "hpm-domain",
  "hpm-execution-ir",
+ "hpm-kernel",
  "hpm-registry",
+ "miette",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "smallvec",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2682,9 +2716,20 @@ dependencies = [
 name = "hpm-lowering"
 version = "0.1.0"
 dependencies = [
+ "alloy-primitives",
+ "alloy-sol-types",
+ "bytes",
+ "criterion",
+ "hex",
  "hpm-domain",
  "hpm-execution-ir",
  "hpm-registry",
+ "proptest",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -2788,17 +2833,37 @@ dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
  "alloy-eip7928",
+ "alloy-eips",
  "alloy-evm",
  "alloy-hardforks",
+ "alloy-json-abi",
+ "alloy-primitives",
  "alloy-rlp",
+ "alloy-rpc-types-eth",
+ "alloy-sol-types",
  "alloy-trie",
  "base-common-chains",
  "base-common-evm",
+ "blake3",
+ "bytes",
+ "criterion",
+ "hashbrown 0.15.5",
+ "hex",
  "hpm-domain",
  "hpm-execution-ir",
+ "hpm-kernel",
+ "hpm-registry",
  "hpm-rpc",
+ "parking_lot",
+ "proptest",
  "revm",
  "revm-inspectors",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
