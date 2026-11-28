@@ -10,7 +10,8 @@ use hpm_registry::{
     ContractRef, ContractRegistry, DiamondFacetPin, LiveContractObservation, MutableProxyPolicy,
     ObservedDiamondFacet, ProxyKind, ProxyVerificationMode, RegistryError,
     eip7702_designator_bytes, eip7702_designator_codehash, extract_eip1167_clone_target,
-    extract_eip7702_delegate, scan_evm_bytecode_for_selfdestruct, verify_live_contract,
+    extract_eip7702_delegate, scan_evm_bytecode_for_selfdestruct, verify_beacon_runtime_bytecode,
+    verify_live_contract,
 };
 
 fn repo_contracts_dir() -> PathBuf {
@@ -545,4 +546,129 @@ fn fc02_registry_preserves_manifest_proxy_constraints_fail_closed() {
     registry
         .validate_proxy_mode_for_address(moonwell.chain_id, moonwell.address, &valid_mode)
         .unwrap();
+}
+
+#[test]
+fn fc02_verifies_beacon_runtime_bytecode_and_manifest_beacon_pins() {
+    let proxy = address!("1000000000000000000000000000000000000001");
+    let beacon = address!("2000000000000000000000000000000000000002");
+    let rogue_beacon = address!("3000000000000000000000000000000000000003");
+    let beacon_code = [0x60u8, 0x80, 0x60, 0x40, 0x52, 0x00];
+    let beacon_hash = keccak256(beacon_code);
+
+    assert_eq!(
+        verify_beacon_runtime_bytecode(
+            proxy,
+            beacon,
+            beacon,
+            beacon_hash,
+            &beacon_code,
+            MetamorphicPolicy::RejectSelfDestruct,
+        )
+        .unwrap(),
+        beacon_hash
+    );
+
+    // Wrong beacon address, wrong codehash, empty code, and SELFDESTRUCT all fail closed!
+    assert!(matches!(
+        verify_beacon_runtime_bytecode(
+            proxy,
+            rogue_beacon,
+            beacon,
+            beacon_hash,
+            &beacon_code,
+            MetamorphicPolicy::RejectSelfDestruct,
+        ),
+        Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            ..
+        })
+    ));
+    assert!(matches!(
+        verify_beacon_runtime_bytecode(
+            proxy,
+            beacon,
+            beacon,
+            B256::repeat_byte(0xAA),
+            &beacon_code,
+            MetamorphicPolicy::RejectSelfDestruct,
+        ),
+        Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            ..
+        })
+    ));
+    assert!(matches!(
+        verify_beacon_runtime_bytecode(
+            proxy,
+            beacon,
+            beacon,
+            KECCAK256_EMPTY,
+            &[],
+            MetamorphicPolicy::RejectSelfDestruct,
+        ),
+        Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            ..
+        })
+    ));
+    let metamorphic = [0x60u8, 0x00, 0xFF];
+    assert!(matches!(
+        verify_beacon_runtime_bytecode(
+            proxy,
+            beacon,
+            beacon,
+            keccak256(metamorphic),
+            &metamorphic,
+            MetamorphicPolicy::RejectSelfDestruct,
+        ),
+        Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3033,
+            ..
+        })
+    ));
+
+    // Manifest Beacon proxy rejects missing beacon_address or beacon_codehash via validate_beacon_pin!
+    let registry = ContractRegistry::load_from_dir(&repo_contracts_dir()).unwrap();
+    let beacon_contract = registry
+        .iter_contracts()
+        .find(|c| c.proxy_kind == ProxyKind::Eip1967Beacon)
+        .unwrap();
+    assert!(matches!(
+        beacon_contract.validate_beacon_pin(None, Some(beacon_hash)),
+        Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            ..
+        })
+    ));
+    assert!(matches!(
+        beacon_contract.validate_beacon_pin(Some(beacon), None),
+        Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            ..
+        })
+    ));
+    beacon_contract
+        .validate_beacon_pin(Some(beacon), Some(beacon_hash))
+        .unwrap();
+}
+
+#[test]
+fn registry_shares_arc_abis_and_exposes_zero_clone_abi_ref() {
+    let registry = ContractRegistry::load_from_dir(&repo_contracts_dir()).unwrap();
+    let weth_id = ContractId::new("weth_eth").unwrap();
+    let weth = registry.get_by_id(&weth_id).unwrap();
+    assert!(weth.abi_ref().function("deposit").is_some());
+
+    let (sha_std, arc_std) = registry.abi_arc("erc20").unwrap();
+    let (sha_path, abi_ref_path) = registry.abi_ref("abis/standards/ERC20.json").unwrap();
+    assert_eq!(sha_std, sha_path);
+    assert_eq!(arc_std.as_ref(), abi_ref_path);
+
+    let (_, arc_path) = registry.abi_arc("abis/standards/ERC20.json").unwrap();
+    assert!(std::sync::Arc::ptr_eq(&arc_std, &arc_path));
+
+    let weth_arc = registry.contract_abi_arc(&weth_id).unwrap();
+    let (_, weth_by_path) = registry.abi_arc(&weth.abi_path).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&weth_arc, &weth_by_path));
 }

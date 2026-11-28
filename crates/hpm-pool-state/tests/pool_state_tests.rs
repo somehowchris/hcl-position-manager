@@ -255,30 +255,13 @@ fn csr_roaring_and_rkyv_zero_copy_roundtrip() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
-#[test]
-fn redb_acid_journal_reorg_detection_and_reversible_rollback() {
-    let dir = tempdir().unwrap();
-    let journal = RedbJournal::open(&dir.path().join("index.redb")).unwrap();
-    let mut snap = sample_snapshot().unwrap();
-
-    let h099 = B256Bytes::from(B256::repeat_byte(0x09));
-    let h100 = B256Bytes::from(B256::repeat_byte(0x10));
-    let h101 = B256Bytes::from(B256::repeat_byte(0x11));
-    let h102 = B256Bytes::from(B256::repeat_byte(0x12));
-    let orig_r0 = snap.uni_v2.reserve0.first().copied().unwrap();
-    let orig_tick = snap.aero_cl.tick.first().copied().unwrap();
-
-    // Append block 100 (baseline).
-    journal
-        .append_block_delta(
-            Chain::Base,
-            header_rec(100, h100, h099, 1_795_000_100),
-            &empty_delta(100, h100, h099),
-        )
-        .unwrap();
-
-    // Append block 101 mutating UniV2 & AeroCL.
-    let delta_101 = ReversibleBlockDelta {
+fn sample_block_101_delta(
+    h100: B256Bytes,
+    h101: B256Bytes,
+    orig_r0: u128,
+    orig_tick: i32,
+) -> ReversibleBlockDelta {
+    ReversibleBlockDelta {
         block_number: 101,
         block_hash: h101,
         parent_hash: h100,
@@ -299,7 +282,31 @@ fn redb_acid_journal_reorg_detection_and_reversible_rollback() {
             next_tick: 5,
             next_liquidity: 1_200_000,
         }],
-    };
+    }
+}
+
+#[test]
+fn redb_acid_journal_reorg_detection_and_reversible_rollback() {
+    let dir = tempdir().unwrap();
+    let journal = RedbJournal::open(&dir.path().join("index.redb")).unwrap();
+    let mut snap = sample_snapshot().unwrap();
+
+    let h099 = B256Bytes::from(B256::repeat_byte(0x09));
+    let h100 = B256Bytes::from(B256::repeat_byte(0x10));
+    let h101 = B256Bytes::from(B256::repeat_byte(0x11));
+    let h102 = B256Bytes::from(B256::repeat_byte(0x12));
+    let orig_r0 = snap.uni_v2.reserve0.first().copied().unwrap();
+    let orig_tick = snap.aero_cl.tick.first().copied().unwrap();
+
+    // Append block 100 (baseline) and block 101 mutating UniV2 & AeroCL.
+    journal
+        .append_block_delta(
+            Chain::Base,
+            header_rec(100, h100, h099, 1_795_000_100),
+            &empty_delta(100, h100, h099),
+        )
+        .unwrap();
+    let delta_101 = sample_block_101_delta(h100, h101, orig_r0, orig_tick);
     journal
         .append_block_delta(
             Chain::Base,
@@ -334,9 +341,22 @@ fn redb_acid_journal_reorg_detection_and_reversible_rollback() {
         Some(101)
     );
 
+    // Read-only plan_rollback_to_block MUST NOT truncate the journal!
+    let preview = journal
+        .plan_rollback_to_block(Chain::Base, 100, h100)
+        .unwrap();
+    assert_eq!(preview.len(), 1);
+    assert_eq!(
+        journal
+            .latest_block(Chain::Base)
+            .unwrap()
+            .map(|h| h.block_number),
+        Some(101)
+    );
+
     // Roll back atomically under a single recoverable generation with snapshot file publication!
     let (generation, popped) = journal
-        .rollback_snapshot_to_block(Chain::Base, &mut snap, 100, h100, Some(dir.path()))
+        .rollback_snapshot_to_block(Chain::Base, &mut snap, 100, h100, dir.path())
         .unwrap();
     assert_eq!(generation.generation, 1);
     assert_eq!(generation.tip_block_number, 100);
@@ -446,7 +466,7 @@ fn journal_rejects_mismatched_tuples_and_stages_rollback_without_partial_mutatio
 
     // 2. Staged rollback MUST fail on row 99 with ZERO mutation to row 0 AND ZERO journal deletion!
     let err = journal
-        .rollback_snapshot_to_block(Chain::Base, &mut snap, 100, h100, None)
+        .rollback_snapshot_to_block(Chain::Base, &mut snap, 100, h100, dir.path())
         .unwrap_err();
     assert!(matches!(err, PoolStateError::InvalidReference(_)));
     assert_eq!(snap.uni_v2.reserve0.first().copied(), Some(orig_r0));
@@ -458,8 +478,52 @@ fn journal_rejects_mismatched_tuples_and_stages_rollback_without_partial_mutatio
             .map(|h| h.block_number),
         Some(101)
     );
+}
 
-    // 3. Expected post-value mismatch in apply_reverse_deltas leaves snapshot untouched!
+#[test]
+fn journal_rejects_empty_publish_dir_and_post_value_mismatch() {
+    let dir = tempdir().unwrap();
+    let journal = RedbJournal::open(&dir.path().join("publish_guard.redb")).unwrap();
+    let mut snap = sample_snapshot().unwrap();
+
+    let h099 = B256Bytes::from(B256::repeat_byte(0x09));
+    let h100 = B256Bytes::from(B256::repeat_byte(0x10));
+    let h101 = B256Bytes::from(B256::repeat_byte(0x11));
+    let orig_r0 = snap.uni_v2.reserve0.first().copied().unwrap();
+    let orig_r1 = snap.uni_v2.reserve1.first().copied().unwrap();
+
+    journal
+        .append_block_delta(
+            Chain::Base,
+            header_rec(100, h100, h099, 1_795_000_100),
+            &empty_delta(100, h100, h099),
+        )
+        .unwrap();
+    journal
+        .append_block_delta(
+            Chain::Base,
+            header_rec(101, h101, h100, 1_795_000_102),
+            &empty_delta(101, h101, h100),
+        )
+        .unwrap();
+    snap.header.block_number = 101;
+    snap.header.block_hash = h101;
+    snap.header.parent_hash = h100;
+
+    // 1. Missing/empty snapshot_publish_dir MUST fail closed (no empty snapshot_file durability gap)!
+    let bad_dir_err = journal
+        .rollback_snapshot_to_block(Chain::Base, &mut snap, 100, h100, std::path::Path::new(""))
+        .unwrap_err();
+    assert!(matches!(bad_dir_err, PoolStateError::JournalIntegrity(_)));
+    assert_eq!(
+        journal
+            .latest_block(Chain::Base)
+            .unwrap()
+            .map(|h| h.block_number),
+        Some(101)
+    );
+
+    // 2. Expected post-value mismatch in apply_reverse_deltas leaves snapshot untouched!
     let wrong_post_delta = ReversibleBlockDelta {
         block_number: 101,
         block_hash: h101,

@@ -339,65 +339,82 @@ impl RedbJournal {
         Ok(())
     }
 
-    /// Validates and atomically unwinds all journaled blocks strictly greater than
-    /// `common_ancestor_block`, returning their [`ReversibleBlockDelta`]s in **reverse block
-    /// order** (highest block first).
+    /// Non-destructive read-only rollback preview validating ancestor hash continuity, contiguous
+    /// block heights, and header/delta tuple integrity WITHOUT mutating or deleting any journal
+    /// rows.
     ///
-    /// Fails closed WITHOUT deleting any journal rows if the ancestor block is missing, any block
-    /// lacks its matching delta, any header/delta tuple disagrees, or parent-hash continuity is
-    /// broken. For full staged snapshot+journal atomic publication under a single recoverable
-    /// generation, prefer [`Self::rollback_snapshot_to_block`].
+    /// To actually execute and persist a reorg rollback, call [`Self::rollback_snapshot_to_block`]
+    /// so snapshot publication and journal truncation commit atomically under one recoverable
+    /// [`JournalGeneration`] (eliminating split-state rollback).
     ///
     /// # Errors
     ///
     /// Returns [`PoolStateError::JournalIntegrity`], [`PoolStateError::ParentHashMismatch`],
-    /// [`PoolStateError::Journal`], or [`PoolStateError::Archive`] on failure.
-    pub fn rollback_to_block(
+    /// [`PoolStateError::Journal`], or [`PoolStateError::Archive`] on validation failure.
+    pub fn plan_rollback_to_block(
         &self,
         chain: Chain,
         common_ancestor_block: u64,
+        expected_ancestor_hash: B256Bytes,
     ) -> Result<Vec<ReversibleBlockDelta>, PoolStateError> {
         let cid = chain.chain_id().0;
-        let write_txn = self
+        let read_txn = self
             .db
-            .begin_write()
+            .begin_read()
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        let blocks = read_txn
+            .open_table(BLOCKS_TABLE)
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        let deltas = read_txn
+            .open_table(DELTAS_TABLE)
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
 
-        let plan = load_and_validate_unwind_plan(&write_txn, cid, common_ancestor_block, None)?;
-        delete_unwound_rows(&write_txn, cid, common_ancestor_block, &plan)?;
-        write_txn
-            .commit()
-            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        let plan = load_and_validate_unwind_plan_tables(
+            &blocks,
+            &deltas,
+            cid,
+            common_ancestor_block,
+            Some(expected_ancestor_hash),
+        )?;
         Ok(plan.reverse_deltas)
     }
 
     /// Fully staged, crash-atomic reorg rollback coordinating BOTH `snapshot` AND `redb` journal
     /// under a single recoverable [`JournalGeneration`].
     ///
-    /// 1. Validates the ancestor block exists and matches `expected_ancestor_hash`, every unwound
+    /// 1. Validates `snapshot_publish_dir` is a non-empty existing directory so a durable journal
+    ///    truncation can NEVER commit with an empty snapshot filename (`M16`).
+    /// 2. Validates the ancestor block exists and matches `expected_ancestor_hash`, every unwound
     ///    block has a matching delta with identical `(block_number, block_hash, parent_hash)`,
     ///    and parent-hash continuity holds up to `snapshot.header`.
-    /// 2. Stages the complete reverse-delta application on a clone of `snapshot`, verifying EVERY
+    /// 3. Stages the complete reverse-delta application on a clone of `snapshot`, verifying EVERY
     ///    row bound, EVERY expected post-value (`next_*`), and all routing invariants BEFORE
     ///    mutating `snapshot` or deleting any journal row.
-    /// 3. If `snapshot_publish_dir` is `Some(dir)`, durably writes the new generation snapshot
-    ///    file (`fsync` file + atomic `rename` + `fsync` directory) BEFORE committing the journal.
-    /// 4. Deletes unwound journal rows and updates `GENERATION_TABLE` in ONE ACID `redb` commit,
+    /// 4. Durably writes the new generation snapshot file (`fsync` file + atomic `rename` +
+    ///    `fsync` directory) BEFORE committing the journal.
+    /// 5. Deletes unwound journal rows and updates `GENERATION_TABLE` in ONE ACID `redb` commit,
     ///    then swaps the staged snapshot into `snapshot`.
     ///
     /// # Errors
     ///
     /// Returns [`PoolStateError`] on any validation, hash mismatch, post-value mismatch, snapshot
-    /// invariant error, disk I/O error, or journal error — leaving BOTH `snapshot` and `redb`
-    /// completely unchanged on failure.
+    /// invariant error, invalid publish directory, disk I/O error, or journal error — leaving BOTH
+    /// `snapshot` and `redb` completely unchanged on failure.
     pub fn rollback_snapshot_to_block(
         &self,
         chain: Chain,
         snapshot: &mut PoolSnapshot,
         common_ancestor_block: u64,
         expected_ancestor_hash: B256Bytes,
-        snapshot_publish_dir: Option<&Path>,
+        snapshot_publish_dir: &Path,
     ) -> Result<(JournalGeneration, Vec<ReversibleBlockDelta>), PoolStateError> {
+        if snapshot_publish_dir.as_os_str().is_empty() || !snapshot_publish_dir.is_dir() {
+            return Err(PoolStateError::JournalIntegrity(format!(
+                "snapshot_publish_dir '{}' must be a non-empty existing directory for durable rollback",
+                snapshot_publish_dir.display()
+            )));
+        }
+
         let cid = chain.chain_id().0;
         if snapshot.header.chain_id != cid {
             return Err(PoolStateError::JournalIntegrity(format!(
@@ -477,13 +494,8 @@ impl RedbJournal {
         };
 
         // Phase 3: durably publish staged snapshot file BEFORE committing journal tip truncation.
-        let snapshot_file = if let Some(dir) = snapshot_publish_dir {
-            let file_name = format!("snapshot-chain-{cid}-gen-{next_gen_num}.rkyv");
-            staged_snapshot.write_rkyv_file(&dir.join(&file_name))?;
-            file_name
-        } else {
-            String::new()
-        };
+        let snapshot_file = format!("snapshot-chain-{cid}-gen-{next_gen_num}.rkyv");
+        staged_snapshot.write_rkyv_file(&snapshot_publish_dir.join(&snapshot_file))?;
 
         let generation = JournalGeneration {
             generation: next_gen_num,
@@ -593,12 +605,15 @@ fn validate_header_delta_tuple(
     Ok(())
 }
 
-fn load_ancestor_header(
-    blocks: &redb::Table<'_, (u64, u64), &'static [u8]>,
+fn load_ancestor_header<B>(
+    blocks: &B,
     cid: u64,
     common_ancestor_block: u64,
     expected_ancestor_hash: Option<B256Bytes>,
-) -> Result<Option<BlockHeaderRecord>, PoolStateError> {
+) -> Result<Option<BlockHeaderRecord>, PoolStateError>
+where
+    B: ReadableTable<(u64, u64), &'static [u8]>,
+{
     let ancestor_header = match blocks
         .get((cid, common_ancestor_block))
         .map_err(|e| PoolStateError::Journal(e.to_string()))?
@@ -645,9 +660,28 @@ fn load_and_validate_unwind_plan(
     let deltas = write_txn
         .open_table(DELTAS_TABLE)
         .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+    load_and_validate_unwind_plan_tables(
+        &blocks,
+        &deltas,
+        cid,
+        common_ancestor_block,
+        expected_ancestor_hash,
+    )
+}
 
+fn load_and_validate_unwind_plan_tables<B, D>(
+    blocks: &B,
+    deltas: &D,
+    cid: u64,
+    common_ancestor_block: u64,
+    expected_ancestor_hash: Option<B256Bytes>,
+) -> Result<ValidatedUnwindPlan, PoolStateError>
+where
+    B: ReadableTable<(u64, u64), &'static [u8]>,
+    D: ReadableTable<(u64, u64), &'static [u8]>,
+{
     let ancestor_header =
-        load_ancestor_header(&blocks, cid, common_ancestor_block, expected_ancestor_hash)?;
+        load_ancestor_header(blocks, cid, common_ancestor_block, expected_ancestor_hash)?;
 
     let Some(start_block) = common_ancestor_block.checked_add(1) else {
         return Ok(ValidatedUnwindPlan {
@@ -779,8 +813,15 @@ fn decode_delta(raw: &[u8]) -> Result<ReversibleBlockDelta, PoolStateError> {
 fn decode_generation(raw: &[u8]) -> Result<JournalGeneration, PoolStateError> {
     let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
     aligned.extend_from_slice(raw);
-    rkyv::from_bytes::<JournalGeneration, RkyvError>(aligned.as_slice())
-        .map_err(|e| PoolStateError::Archive(e.to_string()))
+    let generation = rkyv::from_bytes::<JournalGeneration, RkyvError>(aligned.as_slice())
+        .map_err(|e| PoolStateError::Archive(e.to_string()))?;
+    if generation.snapshot_file.is_empty() {
+        return Err(PoolStateError::JournalIntegrity(format!(
+            "generation {} has empty snapshot_file",
+            generation.generation
+        )));
+    }
+    Ok(generation)
 }
 
 /// Applies a single [`ReversibleBlockDelta`] forward onto `snapshot` using full staging:

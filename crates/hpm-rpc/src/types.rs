@@ -23,6 +23,8 @@ pub struct SnapshotHeader {
     pub base_fee_per_gas: u128,
     /// Optional EIP-4844 excess blob gas.
     pub excess_blob_gas: Option<u64>,
+    /// Optional verified block `mixHash` / EIP-4399 `PREVRANDAO` value (`FC-08`).
+    pub prevrandao: Option<B256>,
 }
 
 impl SnapshotHeader {

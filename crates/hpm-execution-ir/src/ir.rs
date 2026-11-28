@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, B256, U256};
 use hpm_domain::{
-    AssetId, Availability, AvailabilityProvenance, BatchId, CanonicalWriter, Chain, EffectSet,
-    ExecutionTarget, ProgramId, ProtocolId, ReceiptStandard, SCHEMA_VERSION, SourceSpan, Stage,
+    AssetId, Availability, AvailabilityProvenance, BatchId, BoundaryId, CanonicalWriter, Chain,
+    EffectSet, ExecutionTarget, ProgramId, ProtocolId, ReceiptStandard, SCHEMA_VERSION, SourceSpan,
+    Stage,
 };
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -71,6 +72,10 @@ pub struct IrValue {
     pub id: ValueId,
     /// Semantic type.
     pub ty: IrType,
+    /// Optional canonical Solidity ABI type signature (e.g. `"uint8"`, `"uint256[2]"`,
+    /// `"(address,uint96)"`) preserving exact width & aggregate shape across SSA wiring.
+    #[serde(default)]
+    pub abi_type: Option<String>,
     /// Coarse execution stage.
     pub stage: Stage,
     /// Primary availability epoch (`Const | Snapshot | InTx | AfterReceipt`).
@@ -358,6 +363,10 @@ pub struct IrNode {
     /// Explicit compiler-assigned atomic batch identifier (committed into [`ProgramId`]).
     #[serde(default)]
     pub batch_id: Option<BatchId>,
+    /// Explicit async/receipt boundary ID produced by this node (e.g. `IrOp::Bridge`) so compiler
+    /// and Pass 5 share 1:1 producer/consumer boundary identity (`FC-07`, committed into `ProgramId`).
+    #[serde(default)]
+    pub produced_boundary: Option<BoundaryId>,
     /// Closed 8-bit effect bitset.
     pub effects: EffectSet,
     /// Optional beneficial custody domain.

@@ -218,7 +218,7 @@ fn build_mock_rpc_response(id: &Value, method: &str, params: &[Value]) -> Value 
                 "stateRoot": "0x3333333333333333333333333333333333333333333333333333333333333333",
                 "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
                 "miner": "0x0000000000000000000000000000000000000000",
-                "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                "mixHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
                 "difficulty": "0x0",
                 "extraData": "0x",
                 "gasLimit": "0x1c9c380",
@@ -363,6 +363,7 @@ async fn mock_erpc_verifies_eip1898_pinning_archive_calls_and_adaptive_logs() {
         .unwrap();
     assert_eq!(hdr.block_number, 21_000_000);
     assert_eq!(hdr.block_hash, B256::repeat_byte(0x11));
+    assert_eq!(hdr.prevrandao, Some(B256::repeat_byte(0x44)));
 
     // 2. EIP-1898 pinned eth_getCode, eth_getTransactionCount, eth_getBlockByHash & eth_call succeed.
     let weth = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
