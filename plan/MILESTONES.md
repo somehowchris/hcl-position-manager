@@ -1,0 +1,83 @@
+# HCL Position Manager — Milestones & Exit Gates
+
+> **Master Plan:** [PLAN.md](../PLAN.md) | **Roadmap:** [ROADMAP.md](ROADMAP.md) | **Live State:** [STATE.md](../STATE.md)
+
+Every milestone below is binary: it is only marked **Achieved** when every exit gate passes with verifiable proof recorded in [STATE.md](../STATE.md) or `docs/reviews/`.
+
+---
+
+| Milestone | Target Phase | Objective | Status |
+| :---: | :---: | :--- | :---: |
+| **`M0`** | Phase 0 | Repo hygiene, legacy archive audits, Rust/OpenSpec/DevSecOps & EVM security constitution | **Achieved (`#43`)** |
+| **`M1`** | Phase 1 | All 11 formal specs, verified 118-contract manifest (80 ABIs), valid `erpc.yaml`, external reviews & `@spec-verifier` sign-off | **Achieved (`#43`)** |
+| **`M2`** | Phase 2 | Panic-free zero-`dyn` Rust core: HCL compiler + Flow DAG + local REVM + nested dual accounting | Next |
+| **`M3`** | Phase 3 | RPC-only `erpc` indexer + convex router (`<200ms`) + Tier-1/Top-50 adapters + Mainnet/Base real-EOA fork proofs | Queued |
+| **`M4`** | Phase 4 | Interactive CLI + Axum/`utoipa` API + Next.js pastel/neon-blue workspace passing automated UX validation | Queued |
+| **`M4-HO`** | Phase 4 | Held-Out Historical Analytics Validation Gate on 3 real EVM addresses (strict zero-hardcoding / RPC-only) | Queued |
+| **`M5`** | Phase 5 | Creusot formal proofs + full DevSecOps scanner suite green + router benchmark report vs 1inch | Queued |
+| **`M5-K8S`** | Phase 5 | Local Minikube Full-Stack Deployment Test Gate (`kubeconform` + `trivy config` + E2E live Minikube stack) | Queued |
+| **`M6`** | Phase 5 | Release candidate tagged (`v0.1.0`), end-to-end audit signed off, operational runbooks complete | Queued |
+
+---
+
+## Detailed Exit Gates
+
+### `M0` — Audit & Standards Foundation (**Achieved — `#43`**)
+- [x] `.gitignore` excludes `.reference/`, build outputs, and secrets (`git status` verified clean — `#43`).
+- [x] Indexed `PLAN.md`, `STATE.md`, `docs/INDEX.md`, `plan/*`, and `openspec/*` live with 0 broken links & 0 unindexed files (`#43`).
+- [x] All 5 legacy archives unpacked into `.reference/` and audited in `docs/research/legacy-audit/` with adopt/adapt/reject matrix and exact Rust/Alloy/REVM/Reth version findings (`#17`, PASS `#43`).
+- [x] All 5 research docs published in `docs/research/skills-and-prior-art/` (exact Cargo Clippy lint table, license firewall, reproducible DevSecOps/Minikube CI) & 4 Solidity/EVM DevSecOps reports in `docs/research/evm-devsecops/` (`#21`/`#26`/`#32`/`#40`/`#41`, PASS `#43`).
+
+### `M1` — Verified Architecture & Specification Lock (**Achieved — `#43`**)
+- [x] All 11 formal specs (`docs/specs/01`–`11`) complete and cross-consistent on crate boundaries, Rust types, JSON schemas, error models, and invariants (0 blockers / 0 majors — `#43`).
+- [x] Tier-1 mandatory protocols (WETH, Aerodrome, Velodrome, Aave v2/v3/v4, Moonwell, Beefy, Pendle, Spectra, Makina, Uniswap v2/v3/v4) have 80/80 valid JSON ABIs in `contracts/abis/` and 118/118 matching SHA-256 + live RPC-verified `cast codehash` entries in `contracts/manifest.{toml,json}` (`#31`, `#35`, `#43`).
+- [x] Top-50 DeFi protocol catalog documented with adapter archetypes (`05-protocols-and-contracts.md`, PASS `#43`).
+- [x] `infra/erpc/erpc.yaml` syntactically valid YAML, configured for ETH (`1`), Base (`8453`), OP (`10`), Arb (`42161`) with 15 live RPCs + 2-of-3 quorum, strictly adhering to RPC-only policy (`#37`, PASS `#43`).
+- [x] GPT-6.2-sol (xhigh) technical validation (`#18`) and Claude Opus 5.5 (xhigh) UX/UI visual review (`#27`) findings incorporated with zero unresolved critical defects (`#30`, `#33`, `#36`, `#37`, PASS `#43`).
+- [x] `@spec-verifier` verifies 0 blockers / 0 majors (`#43`) in [docs/reviews/phase1-verification.md](../docs/reviews/phase1-verification.md) and 393/393 repo links resolve to disk files.
+
+### `M2` — Core Rust Compiler, Flow DAG & Local Simulation Engine
+- [ ] `cargo clippy --workspace --all-targets -- -D warnings` green with first-party zero `dyn` (`xtask no-dyn`), `xtask check-signer-isolation`, denied `unwrap_used`/`expect_used`/`panic`/`indexing_slicing`, and all 3 legacy `hcl-parser-inline/crates/domain` bugs (`#17`) absent.
+- [ ] `cargo nextest run --workspace` green across compiler, DAG planner, lowering, REVM simulator, and claim-graph nested accounting suites.
+- [ ] Static HCL type & economic-unit (`Quantity<AssetId>`) errors emit annotated `miette` source-span diagnostics before any offchain/onchain execution; executable plans use pure typed HCL evaluator (zero Rhai).
+- [ ] Lower-Before-REVM-Before-Approval invariant (`ADR-016`) enforced: exact lowered payload simulated in REVM is byte-identical to user-approved `ExecutionId` and `hpm-exec` submission (`FC-01`, `FC-03`).
+- [ ] Flow DAG demonstrates pooling, rewrite-witness opposing-flow netting (`FC-06`), swap merging, closed availability (`Const`/`Snapshot`/`InTx`/`AfterReceipt`), and both async cross-chain modes (`parallel_pre_async` default & `sequential_source_first`).
+- [ ] Nested position example (`WETH -> wstETH -> Aerodrome LP (fungible v2 LP or verified wrapper over Slipstream CL NFT) -> Pendle PT/YT/SY`) reports claim-deduplicated (`FC-09`) per-layer principal, yield, incentives, fees, onchain mark worth, realizable swap worth (`Locked`/`Unpriced`/`NoExecutableRoute` handled), and inefficiency spread in base currency.
+- [ ] Mandatory GPT-6.2-sol acceptance failure cases `FC-01`, `FC-02`, `FC-03`, `FC-04`, `FC-06`, `FC-09` automated and green.
+
+### `M3` — Live RPC Data, Convex Routing & Real-EOA Fork Proofs
+- [ ] `erpc` runs locally via Docker Compose serving Mainnet & Base over free public RPCs (including archive tier) with zero non-RPC runtime calls.
+- [ ] Pool indexer loads CSR/SoA snapshots into `hpm-pool-state` (`rkyv`/`redb`) and delta-syncs via batched Multicall3/`eth_getLogs`.
+- [ ] Pure `hpm-routing` (zero RPC dep) solves multi-protocol split candidate routes in `<200ms` warm (target `<50ms`), replays exact `U256`/`I256` protocol math (zero `f64` in calldata, never double-quotes shared pools — `FC-05`), passes local REVM verification (including Safe `ExecutionFromModuleFailure`), and achieves competitive net-of-gas output vs 1inch on benchmark pairs.
+- [ ] Ephemeral Foundry forks of **Ethereum Mainnet** and **Base** prove real end-to-end signed settlement from a funded local EOA via signed transfers/wraps/swaps/Lido stake -> `eth_sendRawTransaction` through `hpm-exec` (zero `vm.prank`, zero storage-slot cheating) with explicit Base fee/precompile parity (`FC-08`) and onchain guard revert tests (`FC-10`).
+- [ ] Durable cross-chain bridge saga proves at-most-once settlement reservation under duplicate events, reorgs, and crashes (`FC-07`, TLA+/TLC verified).
+
+### `M4` — Interactive CLI, API & Next.js Visual Workspace
+- [ ] Interactive CLI executes full `init -> check -> index -> plan -> simulate -> diff -> execute -> status -> analyze` workflow (including `hpm analyze --address <addr> --from <ts/block> --to <ts/block>` with CSV/JSON reconciliation export) with pre-execution safety screen and async confirmation gates.
+- [ ] Axum + `utoipa` serves OpenAPI 3.1 schema, SSE/WS live streams, and generates strict TypeScript client types.
+- [ ] Next.js app implements full OKLCH pastel + neon-light-blue token set (light, dark, high-contrast, Deuteranopia, Protanopia, Tritanopia), ICU i18n, interactive Flow DAG, Sankey dual-valuation comparator, nested tree, 100s-position virtualized fleet view, Historical Analytics Dashboard (base-currency equity curve, historical dual-valuation spread, stacked yield/incentive/fee attribution, nested timeline drilldown), and inline `miette` HCL editor.
+- [ ] Automated UX validation framework passes: `lintapple`, `oxlint`, `tsc --noEmit`, [docs/reviews/palette-validator.py](../docs/reviews/palette-validator.py) (sRGB/Display-P3 + WCAG 2.2 + APCA + Machado 2009 CVD), `axe-core`, Chrome DevTools MCP + Playwright/CUA multi-viewport audit (`CLS=0`, zero console errors).
+
+### `M4-HO` — Held-Out Historical Analytics Validation Gate (Strict Anti-Overfitting)
+- [ ] Zero hardcoding, zero address special-casing, and zero pre-baked static answers verified by code audit across all `hpm-*` crates and UI code.
+- [ ] 100% general RPC-only (`erpc` archive tier + chunked `eth_getLogs` + `redb`/`rkyv` immutable checkpoints) historical reconstruction succeeds cleanly on all three held-out real onchain benchmark addresses:
+  - `0x28e05904f9508eada06207dab8841420e6aa6e45`
+  - `0xa7c03283e48e1bcd70f7c648ea8781fe0f343ae4`
+  - `0x583fd6d3006cb29031b728c7737eefd7d1cde2e9`
+- [ ] Historical TWR/MWR/cost-basis PnL, per-layer yield/incentive/fee breakdown in base currency, and historical Dual Valuation (onchain mark vs realizable swap unwind) export cleanly to CSV/JSON for direct accuracy & latency reconciliation against external analytics tooling.
+
+### `M5` — Formal Proofs, DevSecOps Hardening & Benchmarks
+- [ ] Isolated `verification/` Creusot workspace (`creusot.rs`) proves all 3 production proof kernels against the exact `crates/hpm-kernel` sources: (1) checked `mul_div` & slippage bounds, (2) allocation & flow rewrite validation, (3) schedule & approval validators; plus TLA+/TLC safety proofs for cross-chain settlement saga (`FC-07`).
+- [ ] All 10 mandatory GPT-6.2-sol failure cases (`FC-01`..`FC-10`, see [PLAN.md](../PLAN.md)) automated and green across unit, simulation, TLA+, and real-EOA fork suites.
+- [ ] All DevSecOps scanners pass cleanly in CI (`opengrep`, `gitleaks`, `semgrep`, `trivy`, `oxlint`, `cargo-deny`, `cargo-audit`, `terraform`, `kubeconform`, `codecov`).
+- [ ] Reproducible Criterion benchmark suite (1-vCPU cgroup-pinned container envelope) comparing convex router vs 1inch published with latency, gas, and net-output metrics.
+
+### `M5-K8S` — Local Minikube Full-Stack Deployment Test Gate
+- [ ] All Kubernetes, Helm, and Terraform manifests (`infra/k8s/`, `infra/helm/`, `infra/terraform/`) pass `kubeconform` schema validation and `trivy config` security scanning cleanly.
+- [ ] Full stack deploys locally to host Minikube (`v1.37.0`) via Helm (`v3.19.4`): `erpc` (ConfigMap-swappable RPCs), DBs & persistent PVCs (`redb`/`rkyv` snapshots + shared cache/DB), OpenTelemetry collector, `hpm-api` (`/healthz`, `/readyz`, `/metrics`), background indexer/router workers, Next.js Web UI (runtime API URL / Ingress), and ephemeral Anvil fork sidecar/smoke job.
+- [ ] End-to-end automated smoke suite verifies health/readiness probes, live `erpc` -> indexer -> router -> `hpm-api` -> Next.js UI flows, OTEL trace/metric ingestion, and real-EOA fork smoke checks cleanly on Minikube.
+
+### `M6` — Release Readiness (`v0.1.0`)
+- [ ] End-to-end release checklist verified across clean checkout (without `.reference/`).
+- [ ] Final Opus 5.5 UX/UI sign-off and security review completed.
+- [ ] All documentation, `PLAN.md`, `STATE.md`, and OpenSpec capability specs synchronized.
