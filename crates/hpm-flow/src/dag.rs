@@ -304,14 +304,27 @@ pub enum EntitlementClass {
     reason = "closed symbolic borrow-cap on-chain enforcement state"
 )]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum BorrowCapEnforcement {
     /// Unresolved symbolic borrow cap NOT yet bound to an on-chain reverting `DebtTokenCapCheck`
     /// (MUST block simulation readiness & operator approval with `E5002`).
     #[default]
     PendingOnchainGuard,
-    /// Verified as lowered into a concrete on-chain `HpmPostConditionGuard` `DebtTokenCapCheck`.
-    VerifiedDebtTokenCapGuard,
+    /// Verified as lowered into a concrete on-chain `HpmPostConditionGuard` `DebtTokenCapCheck`,
+    /// preserving the exact `(guard_address, checks_digest, debt_token, account, max_debt_raw)`
+    /// constraint enforced against the executing `LoweredBundle` at approval time (`M7`).
+    EnforcedByGuard {
+        /// Verified deployed `HpmPostConditionGuard` contract address.
+        guard_address: Address,
+        /// Canonical BLAKE3 `PostConditionCommitment::checks_digest` over the verified guard calldata.
+        checks_digest: B256,
+        /// Verified debt token contract checked by `DebtTokenCapCheck`.
+        debt_token: Address,
+        /// Verified borrower account checked by `DebtTokenCapCheck`.
+        account: Address,
+        /// Verified non-vacuous `maxDebtBalance` bound (`<= cap_bound`).
+        max_debt_raw: u128,
+    },
 }
 
 /// Verifiable protocol-specific invariance proof establishing that Pass 2 netting preserves
@@ -673,12 +686,29 @@ pub struct FlowVertex {
 }
 
 impl FlowVertex {
-    /// Returns `true` if this node performs an onchain state write.
+    /// Returns `true` if this node performs an onchain state write or onchain assertion bundle entry.
     #[must_use]
     pub const fn is_onchain_write(&self) -> bool {
         !matches!(
             self.kind,
             FlowNodeKind::CompilePure | FlowNodeKind::OffchainRead
+        )
+    }
+
+    /// Returns `true` iff this vertex is an executable on-chain state-mutating action (strictly
+    /// excluding `CompilePure`, `OffchainRead`, `ExternalQuote`, and `Assert`) (`M9`).
+    #[must_use]
+    pub const fn is_executable_onchain_action(&self) -> bool {
+        matches!(
+            self.kind,
+            FlowNodeKind::ConvexSwap
+                | FlowNodeKind::Deposit
+                | FlowNodeKind::Update
+                | FlowNodeKind::Withdraw
+                | FlowNodeKind::Claim
+                | FlowNodeKind::Borrow
+                | FlowNodeKind::Repay
+                | FlowNodeKind::Bridge
         )
     }
 
@@ -1777,25 +1807,34 @@ pub fn mark_borrow_cap_enforced_by_guard(
 
     let debt_caps = decode_guard_debt_token_caps(idx, guard_calldata)?;
     let cap_u256 = U256::from(cap);
-    let has_matching_cap = debt_caps.iter().any(|c| {
-        c.debtToken == expected_debt_token
-            && c.account == expected_account
-            && c.maxDebtBalance < U256::MAX
-            && c.maxDebtBalance <= cap_u256
-    });
-    if !has_matching_cap {
+    let matched_max_debt = debt_caps
+        .iter()
+        .find(|c| {
+            c.debtToken == expected_debt_token
+                && c.account == expected_account
+                && c.maxDebtBalance < U256::MAX
+                && c.maxDebtBalance <= cap_u256
+        })
+        .and_then(|c| u128::try_from(c.maxDebtBalance).ok());
+    let Some(max_debt_raw) = matched_max_debt else {
         return Err(FlowGraphError::BorrowCapGuardVerificationFailed {
             node: idx,
             detail: format!(
                 "guard calldata lacks a non-vacuous DebtTokenCapCheck for (debt_token={expected_debt_token}, account={expected_account}, maxDebtBalance<={cap})"
             ),
         });
-    }
+    };
 
     if let Some(v_mut) = arena.get_mut(idx)
         && let FlowNodePayload::BorrowCapAssertion { enforcement, .. } = &mut v_mut.payload
     {
-        *enforcement = BorrowCapEnforcement::VerifiedDebtTokenCapGuard;
+        *enforcement = BorrowCapEnforcement::EnforcedByGuard {
+            guard_address: commitment.guard_address,
+            checks_digest: commitment.checks_digest,
+            debt_token: expected_debt_token,
+            account: expected_account,
+            max_debt_raw,
+        };
     }
     Ok(())
 }

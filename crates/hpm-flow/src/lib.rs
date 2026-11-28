@@ -38,11 +38,12 @@ pub use error::FlowGraphError;
 pub use passes::netting::{validate_rewrite_witness, validate_rewrite_witness_against_nodes};
 pub use passes::swap_merge::compute_strongest_child_aggregate_floor;
 pub use passes::{
-    DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI, FlowPlannerConfig, MAINNET_USDT_ADDRESS,
-    OptimizationAccumulator, PinnedVaultRate, PreAsyncDecision, RewriteWitness, SwapConsolidation,
-    SwapGroupQuote, SwapMergePolicy, SwapQuoteProvenance, WaveAdmissionOutcome,
+    BundleGuardRequirement, DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI,
+    DEFAULT_WAVE0_TX_GAS_FEE_PER_NODE_WEI, FlowPlannerConfig, MAINNET_USDT_ADDRESS,
+    OptimizationAccumulator, PinnedVaultRate, PlannedBundle, PreAsyncDecision, RewriteWitness,
+    SwapConsolidation, SwapGroupQuote, SwapMergePolicy, SwapQuoteProvenance, WaveAdmissionOutcome,
 };
 pub use planner::{
     FlowPlanOutput, FlowPlanner, VerifiedBundleAttestation, compute_plan_id,
-    recompute_plan_approval_eligibility,
+    recompute_plan_approval_eligibility, recompute_plan_output_approval_eligibility,
 };

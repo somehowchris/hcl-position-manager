@@ -195,7 +195,7 @@ fn build_weiroll_extended_guard() -> PostConditionGuardSpec {
             ..PostConditionBundle::default()
         },
     );
-    for arg_index in 0usize..8 {
+    for arg_index in 1usize..8 {
         guard.slot_bindings.push(MutableSlotGuardBinding {
             call_index: 0,
             arg_index,
@@ -206,7 +206,7 @@ fn build_weiroll_extended_guard() -> PostConditionGuardSpec {
             },
         });
     }
-    for arg_index in [0usize, 2usize] {
+    for arg_index in [1usize, 3usize] {
         guard.slot_bindings.push(MutableSlotGuardBinding {
             call_index: 1,
             arg_index,
@@ -239,15 +239,14 @@ fn weiroll_golden_word_layout_runtime_wiring_extended_command_and_terminal_guard
     assert_eq!(decoded.output_slot, 0x0a);
     assert_eq!(decoded.target, TARGET_A);
 
-    let args0: Vec<CallArg> = (1u64..=8)
-        .map(|i| {
-            CallArg::u256(
-                U256::from(i),
-                CallArgRole::BoundedAmount,
-                ArgMutability::bounded_up_to(U256::from(100u64)),
-            )
-        })
-        .collect();
+    let mut args0 = vec![CallArg::pinned_address(WETH_ETH, CallArgRole::TokenAddress)];
+    args0.extend((1u64..=7).map(|i| {
+        CallArg::u256(
+            U256::from(i),
+            CallArgRole::BoundedAmount,
+            ArgMutability::bounded_up_to(U256::from(100u64)),
+        )
+    }));
     let calls = vec![
         LoweringCall {
             target: TARGET_A,
@@ -267,6 +266,7 @@ fn weiroll_golden_word_layout_runtime_wiring_extended_command_and_terminal_guard
             call_kind: CallKind::Call,
             native_value: U256::ZERO,
             args: vec![
+                CallArg::pinned_address(WETH_ETH, CallArgRole::TokenAddress),
                 CallArg::RuntimeReturn {
                     from_call_index: 0,
                     role: CallArgRole::BoundedAmount,
@@ -297,7 +297,7 @@ fn weiroll_golden_word_layout_runtime_wiring_extended_command_and_terminal_guard
     };
     // 2 extended words for call 0 + 1 word for call 1 + 1 terminal STATICCALL guard word = 4.
     assert_eq!(commands.len(), 4);
-    assert_eq!(state.len(), 13);
+    assert_eq!(state.len(), 14);
 
     let cmd0 = decode_weiroll_command_word(*commands.first().unwrap());
     assert!(cmd0.is_extended());
@@ -1950,6 +1950,137 @@ fn major_m2_rejects_unrelated_token_account_or_weakened_slot_binding() {
             })
         ));
     }
+}
+
+#[test]
+fn major_m2_rejects_caller_binding_token_b_or_account_b() {
+    let policy = LoweringPolicy::default();
+    let bounded = ArgMutability::bounded(U256::from(100u64), U256::from(1_000u64));
+    let transfer_a = sample_transfer_call(500, bounded);
+
+    // 1. Call operates on Token A (WETH_ETH) / RECIPIENT; caller binds Token B / ATTACKER -> E5005!
+    let mut wrong_token_req = base_request(ExecutionTarget::Weiroll, vec![transfer_a.clone()]);
+    let mut guard_b = build_post_condition_guard_spec(
+        GUARD_ADDR,
+        &PostConditionBundle {
+            deadline: U256::from(1_795_000_300u64),
+            balanceFloors: vec![BalanceFloorCheck {
+                token: MAINNET_USDT_ADDRESS,
+                account: ATTACKER,
+                minPostBal: U256::from(100u64),
+            }],
+            maxSpends: vec![MaxSpendCheck {
+                token: MAINNET_USDT_ADDRESS,
+                account: ATTACKER,
+                preBalance: U256::from(10_000u64),
+                maxSpend: U256::from(1_000u64),
+            }],
+            ..PostConditionBundle::default()
+        },
+    );
+    guard_b.slot_bindings.push(MutableSlotGuardBinding {
+        call_index: 0,
+        arg_index: 1,
+        target: GuardBoundTarget::MaxSpend {
+            token: MAINNET_USDT_ADDRESS,
+            account: ATTACKER,
+            max_bound: U256::from(1_000u64),
+        },
+    });
+    wrong_token_req.post_condition_guard = Some(guard_b);
+    assert!(matches!(
+        lower_bundle(&wrong_token_req, &policy),
+        Err(LoweringError::PolicyViolation {
+            code: DiagCode::E5005,
+            ..
+        })
+    ));
+
+    // 2. Same Token A (WETH_ETH); caller binds Account B (ATTACKER != RECIPIENT) -> E5005!
+    let mut wrong_acct_req = base_request(ExecutionTarget::Weiroll, vec![transfer_a]);
+    let mut guard_wrong_acct = build_post_condition_guard_spec(
+        GUARD_ADDR,
+        &PostConditionBundle {
+            deadline: U256::from(1_795_000_300u64),
+            balanceFloors: vec![BalanceFloorCheck {
+                token: WETH_ETH,
+                account: ATTACKER,
+                minPostBal: U256::from(100u64),
+            }],
+            ..PostConditionBundle::default()
+        },
+    );
+    guard_wrong_acct
+        .slot_bindings
+        .push(MutableSlotGuardBinding {
+            call_index: 0,
+            arg_index: 1,
+            target: GuardBoundTarget::OutputFloorOrDelta {
+                token: WETH_ETH,
+                account: ATTACKER,
+                min_bound: U256::from(100u64),
+            },
+        });
+    wrong_acct_req.post_condition_guard = Some(guard_wrong_acct);
+    assert!(matches!(
+        lower_bundle(&wrong_acct_req, &policy),
+        Err(LoweringError::PolicyViolation {
+            code: DiagCode::E5005,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn major_m2_rejects_underivable_opaque_call_even_with_explicit_slot_binding() {
+    let policy = LoweringPolicy::default();
+    let bounded = ArgMutability::bounded(U256::from(100u64), U256::from(1_000u64));
+    let opaque_call = LoweringCall {
+        target: TARGET_A,
+        selector: Some([0xde, 0xad, 0xbe, 0xef]),
+        raw_calldata_override: None,
+        call_kind: CallKind::Call,
+        native_value: U256::ZERO,
+        args: vec![CallArg::u256(
+            U256::from(500u64),
+            CallArgRole::BoundedAmount,
+            bounded,
+        )],
+        return_mode: ReturnCaptureMode::Discard,
+        caller_context: CallerContextRequirement::ContextAgnostic,
+        failure_mode: CallFailureMode::MustSucceed,
+    };
+    let mut opaque_req = base_request(ExecutionTarget::Weiroll, vec![opaque_call]);
+    let mut opaque_guard = build_post_condition_guard_spec(
+        GUARD_ADDR,
+        &PostConditionBundle {
+            deadline: U256::from(1_795_000_300u64),
+            maxSpends: vec![MaxSpendCheck {
+                token: WETH_ETH,
+                account: EXECUTOR,
+                preBalance: U256::from(10_000u64),
+                maxSpend: U256::from(1_000u64),
+            }],
+            ..PostConditionBundle::default()
+        },
+    );
+    opaque_guard.slot_bindings.push(MutableSlotGuardBinding {
+        call_index: 0,
+        arg_index: 0,
+        target: GuardBoundTarget::MaxSpend {
+            token: WETH_ETH,
+            account: EXECUTOR,
+            max_bound: U256::from(1_000u64),
+        },
+    });
+    opaque_req.post_condition_guard = Some(opaque_guard);
+    assert!(matches!(
+        lower_bundle(&opaque_req, &policy),
+        Err(LoweringError::PolicyViolation {
+            code: DiagCode::E5005,
+            ..
+        })
+    ));
 }
 
 #[test]

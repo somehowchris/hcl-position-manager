@@ -349,7 +349,7 @@ fn prepare_calls_with_mandatory_guard<'a>(
                     .to_owned(),
             });
         }
-        verify_mutable_and_runtime_slot_bindings(request, guard, &decoded_details)?;
+        verify_mutable_and_runtime_slot_bindings(request, policy, guard, &decoded_details)?;
     }
 
     // Avoid cloning when the caller already appended the exact identical terminal guard call
@@ -372,11 +372,295 @@ fn prepare_calls_with_mandatory_guard<'a>(
     ))
 }
 
-/// Enforces `M2` per-slot bound matching: EVERY unpinned `MutableBounded` or numeric
-/// `RuntimeReturn` argument MUST be explicitly bound to a matching non-vacuous decoded
-/// `HpmPostConditionGuard` check on the same `(account, token)` / debt-cap / health target.
+/// Concrete economic target derived directly from a [`LoweringCall`] (its target contract,
+/// canonical ABI selector, and pinned address arguments) — NEVER trusted from arbitrary
+/// caller-declared `slot_bindings` alone (`M2` / `FC-03`).
+enum DerivedCallTarget {
+    Erc20Transfer {
+        token: Address,
+        recipient: Address,
+        spenders: [Address; 2],
+    },
+    Erc20TransferFrom {
+        token: Address,
+        from: Address,
+        recipient: Address,
+    },
+    Approve {
+        token: Address,
+        spender: Address,
+        owners: [Address; 2],
+    },
+    Erc4626DepositOrMint {
+        vault: Address,
+        receiver: Address,
+    },
+    Erc4626WithdrawOrRedeem {
+        vault: Address,
+        owner: Address,
+    },
+    AaveSupplyOrRepay {
+        pool: Address,
+        asset: Address,
+        on_behalf_of: Address,
+        spenders: [Address; 2],
+    },
+    AaveWithdraw {
+        pool: Address,
+        asset: Address,
+        recipient: Address,
+        accounts: [Address; 2],
+    },
+    AaveBorrow {
+        pool: Address,
+        on_behalf_of: Address,
+    },
+    PinnedArgDerived {
+        call_target: Address,
+        tokens: Vec<Address>,
+        recipients: Vec<Address>,
+        accounts: [Address; 2],
+    },
+}
+
+const PERMIT2_APPROVE_SELECTOR: [u8; 4] = [0x87, 0x51, 0x7c, 0x45];
+const ERC4626_DEPOSIT_SELECTOR: [u8; 4] = [0x6e, 0x55, 0x3f, 0x65];
+const ERC4626_MINT_SELECTOR: [u8; 4] = [0x94, 0xbf, 0x80, 0x4d];
+const ERC4626_WITHDRAW_SELECTOR: [u8; 4] = [0xb4, 0x60, 0xaf, 0x94];
+const ERC4626_REDEEM_SELECTOR: [u8; 4] = [0xba, 0x08, 0x76, 0x52];
+const AAVE_SUPPLY_SELECTOR: [u8; 4] = [0x61, 0x7b, 0xa0, 0x37];
+const AAVE_WITHDRAW_SELECTOR: [u8; 4] = [0x69, 0x32, 0x8d, 0xec];
+const AAVE_REPAY_SELECTOR: [u8; 4] = [0x57, 0x3a, 0xde, 0x81];
+const AAVE_BORROW_SELECTOR: [u8; 4] = [0xa4, 0x15, 0xbc, 0xad];
+
+/// Derives the authoritative economic target directly from `call` (`call.target`, canonical ABI
+/// selector, and pinned address arguments). Returns `None` when `call`'s economic target cannot be
+/// derived from `call` itself (forcing `M2` fail-closed rejection with `E5005`).
+fn derive_call_economic_target(
+    request: &LoweringRequest,
+    policy: &LoweringPolicy,
+    call: &LoweringCall,
+    arg_idx: usize,
+) -> Option<DerivedCallTarget> {
+    let accounts = [request.executor, request.sender];
+    let selector = call.selector?;
+    match (selector, arg_idx) {
+        (ERC20_TRANSFER_SELECTOR, 1) => Some(DerivedCallTarget::Erc20Transfer {
+            token: call.target,
+            recipient: extract_pinned_address_arg(call, 0)?,
+            spenders: accounts,
+        }),
+        (ERC20_TRANSFER_FROM_SELECTOR, 2) => Some(DerivedCallTarget::Erc20TransferFrom {
+            token: call.target,
+            from: extract_pinned_address_arg(call, 0)?,
+            recipient: extract_pinned_address_arg(call, 1)?,
+        }),
+        (ERC20_APPROVE_SELECTOR, 1) => Some(DerivedCallTarget::Approve {
+            token: call.target,
+            spender: extract_pinned_address_arg(call, 0)?,
+            owners: accounts,
+        }),
+        (PERMIT2_APPROVE_SELECTOR, 2) => Some(DerivedCallTarget::Approve {
+            token: extract_pinned_address_arg(call, 0)?,
+            spender: extract_pinned_address_arg(call, 1)?,
+            owners: accounts,
+        }),
+        (ERC4626_DEPOSIT_SELECTOR | ERC4626_MINT_SELECTOR, 0) => {
+            Some(DerivedCallTarget::Erc4626DepositOrMint {
+                vault: call.target,
+                receiver: extract_pinned_address_arg(call, 1)?,
+            })
+        }
+        (ERC4626_WITHDRAW_SELECTOR | ERC4626_REDEEM_SELECTOR, 0) => {
+            Some(DerivedCallTarget::Erc4626WithdrawOrRedeem {
+                vault: call.target,
+                owner: extract_pinned_address_arg(call, 2)?,
+            })
+        }
+        (AAVE_SUPPLY_SELECTOR, 1) => Some(DerivedCallTarget::AaveSupplyOrRepay {
+            pool: call.target,
+            asset: extract_pinned_address_arg(call, 0)?,
+            on_behalf_of: extract_pinned_address_arg(call, 2)?,
+            spenders: accounts,
+        }),
+        (AAVE_REPAY_SELECTOR, 1) => Some(DerivedCallTarget::AaveSupplyOrRepay {
+            pool: call.target,
+            asset: extract_pinned_address_arg(call, 0)?,
+            on_behalf_of: extract_pinned_address_arg(call, 3)?,
+            spenders: accounts,
+        }),
+        (AAVE_WITHDRAW_SELECTOR, 1) => Some(DerivedCallTarget::AaveWithdraw {
+            pool: call.target,
+            asset: extract_pinned_address_arg(call, 0)?,
+            recipient: extract_pinned_address_arg(call, 2)?,
+            accounts,
+        }),
+        (AAVE_BORROW_SELECTOR, 1) => Some(DerivedCallTarget::AaveBorrow {
+            pool: call.target,
+            on_behalf_of: extract_pinned_address_arg(call, 4)?,
+        }),
+        _ => derive_pinned_arg_target(call, selector, policy, accounts),
+    }
+}
+
+fn derive_pinned_arg_target(
+    call: &LoweringCall,
+    selector: [u8; 4],
+    policy: &LoweringPolicy,
+    accounts: [Address; 2],
+) -> Option<DerivedCallTarget> {
+    let mut tokens = Vec::new();
+    let mut recipients = Vec::new();
+    for (i, arg) in call.args.iter().enumerate() {
+        let Some(addr) = extract_pinned_address_arg(call, i) else {
+            continue;
+        };
+        let declared_role = match arg {
+            CallArg::StaticWord { role, .. } => *role,
+            _ => continue,
+        };
+        let effective_role =
+            derive_canonical_arg_role(call.target, selector, i, policy).unwrap_or(declared_role);
+        match effective_role {
+            CallArgRole::TokenAddress => tokens.push(addr),
+            CallArgRole::Recipient => recipients.push(addr),
+            _ => {}
+        }
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    Some(DerivedCallTarget::PinnedArgDerived {
+        call_target: call.target,
+        tokens,
+        recipients,
+        accounts,
+    })
+}
+
+fn binding_matches_derived_call(derived: &DerivedCallTarget, target: GuardBoundTarget) -> bool {
+    match derived {
+        DerivedCallTarget::PinnedArgDerived {
+            call_target,
+            tokens,
+            recipients,
+            accounts,
+        } => match target {
+            GuardBoundTarget::OutputFloorOrDelta {
+                token: t,
+                account: a,
+                ..
+            } => {
+                tokens.contains(&t)
+                    && (recipients.contains(&a) || (recipients.is_empty() && accounts.contains(&a)))
+            }
+            GuardBoundTarget::MaxSpend {
+                token: t,
+                account: a,
+                ..
+            }
+            | GuardBoundTarget::DebtCap {
+                debt_token: t,
+                account: a,
+                ..
+            } => tokens.contains(&t) && accounts.contains(&a),
+            GuardBoundTarget::HealthTarget {
+                market: m,
+                account: a,
+                ..
+            } => m == *call_target && accounts.contains(&a),
+        },
+        _ => binding_matches_canonical_call(derived, target),
+    }
+}
+
+fn binding_matches_canonical_call(derived: &DerivedCallTarget, target: GuardBoundTarget) -> bool {
+    match (derived, target) {
+        (
+            DerivedCallTarget::Erc20Transfer {
+                token, spenders, ..
+            }
+            | DerivedCallTarget::Approve {
+                token,
+                owners: spenders,
+                ..
+            }
+            | DerivedCallTarget::AaveSupplyOrRepay {
+                asset: token,
+                spenders,
+                ..
+            },
+            GuardBoundTarget::MaxSpend {
+                token: t,
+                account: a,
+                ..
+            },
+        ) => t == *token && spenders.contains(&a),
+        (
+            DerivedCallTarget::Erc20Transfer {
+                token, recipient, ..
+            }
+            | DerivedCallTarget::Erc20TransferFrom {
+                token, recipient, ..
+            }
+            | DerivedCallTarget::Erc4626DepositOrMint {
+                vault: token,
+                receiver: recipient,
+            }
+            | DerivedCallTarget::AaveWithdraw {
+                asset: token,
+                recipient,
+                ..
+            },
+            GuardBoundTarget::OutputFloorOrDelta {
+                token: t,
+                account: a,
+                ..
+            },
+        ) => t == *token && a == *recipient,
+        (
+            DerivedCallTarget::Erc20TransferFrom {
+                token, from: owner, ..
+            }
+            | DerivedCallTarget::Erc4626WithdrawOrRedeem {
+                vault: token,
+                owner,
+            },
+            GuardBoundTarget::MaxSpend {
+                token: t,
+                account: a,
+                ..
+            },
+        ) => t == *token && a == *owner,
+        (
+            DerivedCallTarget::AaveSupplyOrRepay {
+                pool, on_behalf_of, ..
+            }
+            | DerivedCallTarget::AaveBorrow { pool, on_behalf_of },
+            GuardBoundTarget::HealthTarget {
+                market: m,
+                account: a,
+                ..
+            },
+        ) => m == *pool && a == *on_behalf_of,
+        (
+            DerivedCallTarget::AaveWithdraw { pool, accounts, .. },
+            GuardBoundTarget::HealthTarget {
+                market: m,
+                account: a,
+                ..
+            },
+        ) => m == *pool && accounts.contains(&a),
+        _ => false,
+    }
+}
+
+/// Enforces `M2` call-derived per-slot bound matching: EVERY unpinned `MutableBounded` or numeric
+/// `RuntimeReturn` argument MUST match an economic target derived directly from `call` itself AND
+/// be enforced by a matching non-vacuous decoded `HpmPostConditionGuard` check.
 fn verify_mutable_and_runtime_slot_bindings(
     request: &LoweringRequest,
+    policy: &LoweringPolicy,
     guard: &PostConditionGuardSpec,
     decoded: &DecodedGuardDetails,
 ) -> Result<(), LoweringError> {
@@ -390,11 +674,11 @@ fn verify_mutable_and_runtime_slot_bindings(
                     mutability: ArgMutability::MutableBounded { min, max },
                     ..
                 } => verify_mutable_slot_binding(
-                    request, guard, decoded, call_idx, arg_idx, call, *min, *max,
+                    request, policy, guard, decoded, call_idx, arg_idx, call, *min, *max,
                 )?,
                 CallArg::RuntimeReturn { .. } => {
                     verify_runtime_return_binding(
-                        request, guard, decoded, call_idx, arg_idx, call,
+                        request, policy, guard, decoded, call_idx, arg_idx, call,
                     )?;
                 }
                 _ => {}
@@ -406,10 +690,11 @@ fn verify_mutable_and_runtime_slot_bindings(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal M2 per-slot bound verification avoids extra wrapper struct allocation"
+    reason = "internal M2 call-derived per-slot bound verification avoids wrapper allocation"
 )]
 fn verify_mutable_slot_binding(
     request: &LoweringRequest,
+    policy: &LoweringPolicy,
     guard: &PostConditionGuardSpec,
     decoded: &DecodedGuardDetails,
     call_idx: usize,
@@ -418,6 +703,15 @@ fn verify_mutable_slot_binding(
     min: U256,
     max: U256,
 ) -> Result<(), LoweringError> {
+    let Some(derived) = derive_call_economic_target(request, policy, call, arg_idx) else {
+        return Err(LoweringError::PolicyViolation {
+            code: DiagCode::E5005,
+            detail: format!(
+                "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} MutableBounded[{min}, {max}] economic target cannot be derived from call target & pinned ABI args"
+            ),
+        });
+    };
+
     if let Some(binding) = guard
         .slot_bindings
         .iter()
@@ -438,65 +732,104 @@ fn verify_mutable_slot_binding(
                 ..
             } => !min_health_or_liquidity.is_zero(),
         };
-        if bound_matches_interval && decoded.satisfies_bound_target(binding.target) {
+        if binding_matches_derived_call(&derived, binding.target)
+            && bound_matches_interval
+            && decoded.satisfies_bound_target(binding.target)
+            && verify_derived_transfer_floor(&derived, decoded, min)
+        {
             return Ok(());
         }
         return Err(LoweringError::PolicyViolation {
             code: DiagCode::E5005,
             detail: format!(
-                "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} MutableBounded[{min}, {max}] binding {:?} is not enforced by a matching non-vacuous HpmPostConditionGuard check",
+                "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} MutableBounded[{min}, {max}] binding {:?} does not match the call-derived economic target or lacks a non-vacuous HpmPostConditionGuard check",
                 binding.target
             ),
         });
     }
 
-    if verify_canonical_erc20_mutable_binding(request, decoded, call, arg_idx, min, max) {
+    if verify_derived_canonical_mutable(&derived, decoded, min, max) {
         return Ok(());
     }
 
     Err(LoweringError::PolicyViolation {
         code: DiagCode::E5005,
         detail: format!(
-            "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} MutableBounded[{min}, {max}] lacks an explicit non-vacuous HpmPostConditionGuard binding covering the same token/account target"
+            "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} MutableBounded[{min}, {max}] lacks a matching non-vacuous HpmPostConditionGuard check covering the call-derived target"
         ),
     })
 }
 
 fn verify_runtime_return_binding(
     request: &LoweringRequest,
+    policy: &LoweringPolicy,
     guard: &PostConditionGuardSpec,
     decoded: &DecodedGuardDetails,
     call_idx: usize,
     arg_idx: usize,
     call: &LoweringCall,
 ) -> Result<(), LoweringError> {
+    let Some(derived) = derive_call_economic_target(request, policy, call, arg_idx) else {
+        return Err(LoweringError::PolicyViolation {
+            code: DiagCode::E5005,
+            detail: format!(
+                "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} RuntimeReturn economic target cannot be derived from call target & pinned ABI args"
+            ),
+        });
+    };
+
     if let Some(binding) = guard
         .slot_bindings
         .iter()
         .find(|b| b.call_index == call_idx && b.arg_index == arg_idx)
     {
-        if decoded.satisfies_bound_target(binding.target) {
+        if binding_matches_derived_call(&derived, binding.target)
+            && decoded.satisfies_bound_target(binding.target)
+        {
             return Ok(());
         }
         return Err(LoweringError::PolicyViolation {
             code: DiagCode::E5005,
             detail: format!(
-                "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} RuntimeReturn binding {:?} is not enforced by a matching non-vacuous HpmPostConditionGuard check",
+                "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} RuntimeReturn binding {:?} does not match the call-derived economic target or lacks a non-vacuous HpmPostConditionGuard check",
                 binding.target
             ),
         });
     }
 
-    if verify_canonical_erc20_runtime_binding(request, decoded, call, arg_idx) {
+    if verify_derived_canonical_runtime(&derived, decoded) {
         return Ok(());
     }
 
     Err(LoweringError::PolicyViolation {
         code: DiagCode::E5005,
         detail: format!(
-            "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} RuntimeReturn lacks an explicit non-vacuous HpmPostConditionGuard binding covering the same token/account target"
+            "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} RuntimeReturn lacks a matching non-vacuous HpmPostConditionGuard check covering the call-derived target"
         ),
     })
+}
+
+fn verify_derived_transfer_floor(
+    derived: &DerivedCallTarget,
+    decoded: &DecodedGuardDetails,
+    min: U256,
+) -> bool {
+    if min.is_zero() {
+        return true;
+    }
+    match derived {
+        DerivedCallTarget::Erc20Transfer {
+            token, recipient, ..
+        }
+        | DerivedCallTarget::Erc20TransferFrom {
+            token, recipient, ..
+        } => decoded.satisfies_bound_target(GuardBoundTarget::OutputFloorOrDelta {
+            token: *token,
+            account: *recipient,
+            min_bound: min,
+        }),
+        _ => true,
+    }
 }
 
 fn extract_pinned_address_arg(call: &LoweringCall, idx: usize) -> Option<Address> {
@@ -513,23 +846,20 @@ fn extract_pinned_address_arg(call: &LoweringCall, idx: usize) -> Option<Address
     }
 }
 
-fn verify_canonical_erc20_mutable_binding(
-    request: &LoweringRequest,
+fn verify_derived_canonical_mutable(
+    derived: &DerivedCallTarget,
     decoded: &DecodedGuardDetails,
-    call: &LoweringCall,
-    arg_idx: usize,
     min: U256,
     max: U256,
 ) -> bool {
-    let token = call.target;
-    let check_spend = |account: Address| -> bool {
+    let check_spend = |token: Address, account: Address| -> bool {
         decoded.satisfies_bound_target(GuardBoundTarget::MaxSpend {
             token,
             account,
             max_bound: max,
         })
     };
-    let check_floor = |account: Address| -> bool {
+    let check_floor = |token: Address, account: Address| -> bool {
         min.is_zero()
             || decoded.satisfies_bound_target(GuardBoundTarget::OutputFloorOrDelta {
                 token,
@@ -537,84 +867,151 @@ fn verify_canonical_erc20_mutable_binding(
                 min_bound: min,
             })
     };
-
-    match (call.selector, arg_idx) {
-        (Some(ERC20_TRANSFER_SELECTOR), 1) => {
-            let Some(recipient) = extract_pinned_address_arg(call, 0) else {
-                return false;
-            };
-            (check_spend(request.executor) || check_spend(request.sender)) && check_floor(recipient)
+    match derived {
+        DerivedCallTarget::Erc20Transfer {
+            token,
+            recipient,
+            spenders,
+        } => {
+            spenders.iter().any(|&acct| check_spend(*token, acct))
+                && check_floor(*token, *recipient)
         }
-        (Some(ERC20_TRANSFER_FROM_SELECTOR), 2) => {
-            let Some(from) = extract_pinned_address_arg(call, 0) else {
-                return false;
-            };
-            let Some(recipient) = extract_pinned_address_arg(call, 1) else {
-                return false;
-            };
-            check_spend(from) && check_floor(recipient)
+        DerivedCallTarget::Erc20TransferFrom {
+            token,
+            from,
+            recipient,
+        } => check_spend(*token, *from) && check_floor(*token, *recipient),
+        DerivedCallTarget::Approve {
+            token,
+            spender,
+            owners,
+        } => owners.iter().any(|&owner| {
+            check_spend(*token, owner) || decoded.has_zero_allowance_check(*token, owner, *spender)
+        }),
+        DerivedCallTarget::Erc4626DepositOrMint { vault, receiver } => decoded
+            .satisfies_bound_target(GuardBoundTarget::OutputFloorOrDelta {
+                token: *vault,
+                account: *receiver,
+                min_bound: min.max(U256::from(1u64)),
+            }),
+        DerivedCallTarget::Erc4626WithdrawOrRedeem { vault, owner } => check_spend(*vault, *owner),
+        DerivedCallTarget::AaveSupplyOrRepay {
+            pool,
+            asset,
+            on_behalf_of,
+            spenders,
+        } => {
+            spenders.iter().any(|&acct| check_spend(*asset, acct))
+                || decoded.satisfies_bound_target(GuardBoundTarget::HealthTarget {
+                    market: *pool,
+                    account: *on_behalf_of,
+                    min_health_or_liquidity: U256::from(1u64),
+                })
         }
-        (Some(ERC20_APPROVE_SELECTOR), 1) => {
-            let Some(spender) = extract_pinned_address_arg(call, 0) else {
-                return false;
-            };
-            check_spend(request.executor)
-                || check_spend(request.sender)
-                || decoded.has_zero_allowance_check(token, request.executor, spender)
-                || decoded.has_zero_allowance_check(token, request.sender, spender)
+        DerivedCallTarget::AaveWithdraw {
+            pool,
+            asset,
+            recipient,
+            accounts,
+        } => {
+            decoded.satisfies_bound_target(GuardBoundTarget::OutputFloorOrDelta {
+                token: *asset,
+                account: *recipient,
+                min_bound: min.max(U256::from(1u64)),
+            }) || accounts.iter().any(|&acct| {
+                decoded.satisfies_bound_target(GuardBoundTarget::HealthTarget {
+                    market: *pool,
+                    account: acct,
+                    min_health_or_liquidity: U256::from(1u64),
+                })
+            })
         }
-        _ => false,
+        DerivedCallTarget::AaveBorrow { pool, on_behalf_of } => {
+            decoded.satisfies_bound_target(GuardBoundTarget::HealthTarget {
+                market: *pool,
+                account: *on_behalf_of,
+                min_health_or_liquidity: U256::from(1u64),
+            })
+        }
+        DerivedCallTarget::PinnedArgDerived { .. } => false,
     }
 }
 
-fn verify_canonical_erc20_runtime_binding(
-    request: &LoweringRequest,
+fn verify_derived_canonical_runtime(
+    derived: &DerivedCallTarget,
     decoded: &DecodedGuardDetails,
-    call: &LoweringCall,
-    arg_idx: usize,
 ) -> bool {
-    let token = call.target;
     let max_non_vacuous = U256::MAX.saturating_sub(U256::from(1u64));
-    let any_spend = |account: Address| -> bool {
+    let any_spend = |token: Address, account: Address| -> bool {
         decoded.satisfies_bound_target(GuardBoundTarget::MaxSpend {
             token,
             account,
             max_bound: max_non_vacuous,
         })
     };
-    let any_floor = |account: Address| -> bool {
+    let any_floor = |token: Address, account: Address| -> bool {
         decoded.satisfies_bound_target(GuardBoundTarget::OutputFloorOrDelta {
             token,
             account,
             min_bound: U256::from(1u64),
         })
     };
-    match (call.selector, arg_idx) {
-        (Some(ERC20_TRANSFER_SELECTOR), 1) => {
-            let Some(recipient) = extract_pinned_address_arg(call, 0) else {
-                return false;
-            };
-            any_floor(recipient) || any_spend(request.executor) || any_spend(request.sender)
+    match derived {
+        DerivedCallTarget::Erc20Transfer {
+            token,
+            recipient,
+            spenders,
+        } => any_floor(*token, *recipient) || spenders.iter().any(|&a| any_spend(*token, a)),
+        DerivedCallTarget::Erc20TransferFrom {
+            token,
+            from,
+            recipient,
+        } => any_floor(*token, *recipient) || any_spend(*token, *from),
+        DerivedCallTarget::Approve {
+            token,
+            spender,
+            owners,
+        } => owners.iter().any(|&owner| {
+            any_spend(*token, owner) || decoded.has_zero_allowance_check(*token, owner, *spender)
+        }),
+        DerivedCallTarget::Erc4626DepositOrMint { vault, receiver } => any_floor(*vault, *receiver),
+        DerivedCallTarget::Erc4626WithdrawOrRedeem { vault, owner } => any_spend(*vault, *owner),
+        DerivedCallTarget::AaveSupplyOrRepay {
+            pool,
+            asset,
+            on_behalf_of,
+            spenders,
+        } => {
+            spenders.iter().any(|&a| any_spend(*asset, a))
+                || decoded.satisfies_bound_target(GuardBoundTarget::HealthTarget {
+                    market: *pool,
+                    account: *on_behalf_of,
+                    min_health_or_liquidity: U256::from(1u64),
+                })
         }
-        (Some(ERC20_TRANSFER_FROM_SELECTOR), 2) => {
-            let Some(from) = extract_pinned_address_arg(call, 0) else {
-                return false;
-            };
-            let Some(recipient) = extract_pinned_address_arg(call, 1) else {
-                return false;
-            };
-            any_floor(recipient) || any_spend(from)
+        DerivedCallTarget::AaveWithdraw {
+            pool,
+            asset,
+            recipient,
+            accounts,
+        } => {
+            any_floor(*asset, *recipient)
+                || accounts.iter().any(|&acct| {
+                    decoded.satisfies_bound_target(GuardBoundTarget::HealthTarget {
+                        market: *pool,
+                        account: acct,
+                        min_health_or_liquidity: U256::from(1u64),
+                    })
+                })
         }
-        (Some(ERC20_APPROVE_SELECTOR), 1) => {
-            let Some(spender) = extract_pinned_address_arg(call, 0) else {
-                return false;
-            };
-            any_spend(request.executor)
-                || any_spend(request.sender)
-                || decoded.has_zero_allowance_check(token, request.executor, spender)
-                || decoded.has_zero_allowance_check(token, request.sender, spender)
+        DerivedCallTarget::AaveBorrow { pool, on_behalf_of } => {
+            decoded.satisfies_bound_target(GuardBoundTarget::HealthTarget {
+                market: *pool,
+                account: *on_behalf_of,
+                min_health_or_liquidity: U256::from(1u64),
+            })
         }
-        _ => false,
+        DerivedCallTarget::PinnedArgDerived { .. } => false,
     }
 }
 

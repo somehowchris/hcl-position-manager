@@ -34,14 +34,14 @@ use hpm_kernel::{
 };
 
 use crate::dag::{
-    AmountResolution, CheckpointSensitivity, EntitlementClass, FlowDagArena, FlowDirection,
-    FlowNodePayload, IntermediateYieldRequirement, MakinaLockStatus, PreAsyncSafetyFlags,
-    ReachabilityScratch,
+    AmountResolution, BorrowCapEnforcement, CheckpointSensitivity, EntitlementClass, FlowDagArena,
+    FlowDirection, FlowNodePayload, IntermediateYieldRequirement, MakinaLockStatus,
+    PreAsyncSafetyFlags, ReachabilityScratch,
 };
 use crate::error::FlowGraphError;
 use crate::passes::{
-    CustodyKey, FlowPlannerConfig, OptimizationAccumulator, PreAsyncDecision, RewriteWitness,
-    WaveAdmissionOutcome,
+    BundleGuardRequirement, CustodyKey, FlowPlannerConfig, OptimizationAccumulator, PlannedBundle,
+    PreAsyncDecision, RewriteWitness, WaveAdmissionOutcome,
 };
 
 /// Estimated EVM + bridge relayer gas overhead saved per eliminated bridge leg.
@@ -709,6 +709,7 @@ struct PreAsyncContext {
     post_async_senders: BTreeMap<Chain, BTreeSet<Address>>,
     post_async_lending: BTreeMap<Chain, BTreeSet<(Address, ProtocolId)>>,
     wave0_native_spend: BTreeMap<(Chain, Address), u128>,
+    wave0_tx_gas_fee_wei: BTreeMap<(Chain, Address), u128>,
     cross_chain_coupled: Vec<bool>,
 }
 
@@ -759,6 +760,7 @@ fn build_cross_chain_coupled_flags(arena: &FlowDagArena) -> Vec<bool> {
 
 fn build_pre_async_context(
     arena: &FlowDagArena,
+    config: &FlowPlannerConfig,
     waves: &[u16],
     cross_chain_coupled: Vec<bool>,
 ) -> PreAsyncContext {
@@ -766,6 +768,7 @@ fn build_pre_async_context(
     let mut post_async_senders: BTreeMap<Chain, BTreeSet<Address>> = BTreeMap::new();
     let mut post_async_lending: BTreeMap<Chain, BTreeSet<(Address, ProtocolId)>> = BTreeMap::new();
     let mut wave0_native_spend: BTreeMap<(Chain, Address), u128> = BTreeMap::new();
+    let mut wave0_tx_gas_fee_wei: BTreeMap<(Chain, Address), u128> = BTreeMap::new();
 
     for vertex in arena.vertices() {
         let Ok(i) = usize::try_from(vertex.idx.0) else {
@@ -801,6 +804,20 @@ fn build_pre_async_context(
                     .or_insert(0);
                 *entry = entry.saturating_add(spend);
             }
+            if vertex.is_onchain_write() {
+                let fee_entry = wave0_tx_gas_fee_wei
+                    .entry((vertex.chain, vertex.sender))
+                    .or_insert(0);
+                *fee_entry = fee_entry.saturating_add(config.min_wave0_tx_gas_fee_per_node_wei);
+            }
+        }
+    }
+
+    for (key, computed_fee) in &mut wave0_tx_gas_fee_wei {
+        if let Some(&explicit) = config.estimated_wave0_gas_fee_wei.get(key)
+            && explicit > *computed_fee
+        {
+            *computed_fee = explicit;
         }
     }
 
@@ -809,6 +826,7 @@ fn build_pre_async_context(
         post_async_senders,
         post_async_lending,
         wave0_native_spend,
+        wave0_tx_gas_fee_wei,
         cross_chain_coupled,
     }
 }
@@ -835,7 +853,7 @@ fn assign_execution_waves(
 
     // Monotonic fixed-point loop: waves only increase (0 -> 1+); guaranteed to terminate in <= n+1 rounds.
     let mut final_ctx = loop {
-        let pre_ctx = build_pre_async_context(arena, &waves, cross_chain_coupled.clone());
+        let pre_ctx = build_pre_async_context(arena, config, &waves, cross_chain_coupled.clone());
         let mut changed = false;
 
         for &idx in topo {
@@ -854,7 +872,7 @@ fn assign_execution_waves(
             let should_defer = match config.async_strategy {
                 AsyncExecutionStrategy::SequentialSourceFirst => true,
                 AsyncExecutionStrategy::ParallelPreAsync => {
-                    !verify_pre_async_flags(vertex, config, &pre_ctx).all_satisfied()
+                    !verify_pre_async_flags(vertex, 0, config, &pre_ctx).all_satisfied()
                 }
             };
             if should_defer && let Some(w) = waves.get_mut(i) {
@@ -942,7 +960,7 @@ fn record_final_dest_decision(
                     reason: String::new(),
                 });
             } else {
-                let effective = verify_pre_async_flags(vertex, config, pre_ctx);
+                let effective = verify_pre_async_flags(vertex, assigned_wave, config, pre_ctx);
                 let missing = effective.missing_mask();
                 let reason = if missing == 0 {
                     "deferred due to upstream dependency on a Wave 1+ vertex".to_owned()
@@ -962,6 +980,113 @@ fn record_final_dest_decision(
     }
 }
 
+fn collect_member_boundaries_and_guards(
+    arena: &mut FlowDagArena,
+    bundle_id: u32,
+    members: &[GraphIdx],
+) -> (Vec<BoundaryId>, Vec<BundleGuardRequirement>) {
+    let mut req_bounds: BTreeSet<BoundaryId> = BTreeSet::new();
+    let mut req_guards: BTreeSet<BundleGuardRequirement> = BTreeSet::new();
+    for &m in members {
+        if let Some(v) = arena.get_mut(m) {
+            v.bundle_id = Some(bundle_id);
+            for &b_id in &v.required_boundaries {
+                req_bounds.insert(b_id);
+            }
+            if let FlowNodePayload::BorrowCapAssertion {
+                enforcement:
+                    BorrowCapEnforcement::EnforcedByGuard {
+                        guard_address,
+                        checks_digest,
+                        debt_token,
+                        account,
+                        max_debt_raw,
+                    },
+                ..
+            } = v.payload
+            {
+                req_guards.insert(BundleGuardRequirement {
+                    bundle_id,
+                    guard_address,
+                    checks_digest,
+                    debt_token,
+                    account,
+                    max_debt_raw,
+                });
+            }
+        }
+    }
+    (
+        req_bounds.into_iter().collect(),
+        req_guards.into_iter().collect(),
+    )
+}
+
+type BundleKey = (u16, Chain, TargetSortKey, Address, Address, Option<BatchId>);
+
+struct MaterializedBundles {
+    bundles: Vec<AtomicBundle>,
+    planned_bundles: Vec<PlannedBundle>,
+    required_bundle_guards: Vec<BundleGuardRequirement>,
+}
+
+fn build_bundle_outputs(
+    arena: &mut FlowDagArena,
+    bundle_members: Vec<(BundleKey, Vec<GraphIdx>)>,
+) -> Result<MaterializedBundles, FlowGraphError> {
+    let mut bundles: Vec<AtomicBundle> = Vec::with_capacity(bundle_members.len());
+    let mut planned_bundles: Vec<PlannedBundle> = Vec::with_capacity(bundle_members.len());
+    let mut required_bundle_guards: Vec<BundleGuardRequirement> = Vec::new();
+    for (b_idx, ((wave, chain, target_key, sender, executor, _batch), members)) in
+        bundle_members.into_iter().enumerate()
+    {
+        let bundle_id = u32::try_from(b_idx).map_err(|_| FlowGraphError::CapacityExceeded)?;
+        let target = target_key.into_target();
+        let (required_boundaries, bundle_guards) =
+            collect_member_boundaries_and_guards(arena, bundle_id, &members);
+        required_bundle_guards.extend(bundle_guards.iter().copied());
+        let plan_bundle_digest = compute_pre_lowering_bundle_digest(
+            bundle_id,
+            wave,
+            chain,
+            target,
+            sender,
+            executor,
+            &members,
+            &required_boundaries,
+        );
+        planned_bundles.push(PlannedBundle {
+            bundle_id,
+            wave,
+            chain,
+            target,
+            sender,
+            executor,
+            required_boundaries: required_boundaries.clone(),
+            required_guards: bundle_guards,
+        });
+        bundles.push(AtomicBundle {
+            bundle_id,
+            execution_id: plan_bundle_digest,
+            wave,
+            chain,
+            target,
+            sender,
+            executor,
+            node_indices: members,
+            required_boundaries,
+            calldata_hash: B256::ZERO,
+            approval_digest: plan_bundle_digest,
+            simulation: None,
+        });
+    }
+    Ok(MaterializedBundles {
+        bundles,
+        planned_bundles,
+        required_bundle_guards,
+    })
+}
+
 /// Materializes convex, acyclic [`AtomicBundle`]s respecting explicit `batch_id`s and splitting any
 /// group where an external bundle sits on a directed path `A1 -> B1 -> A2`, then verifies the
 /// contracted bundle graph via `hpm_kernel::verify_topo_order` and populates explicit
@@ -972,8 +1097,6 @@ fn materialize_bundles_and_boundaries(
     active_bridges: &[BridgeSummary],
     acc: &mut OptimizationAccumulator,
 ) -> Result<(), FlowGraphError> {
-    type BundleKey = (u16, Chain, TargetSortKey, Address, Address, Option<BatchId>);
-
     let in_adj = arena.build_in_adjacency();
     let mut node_to_bundle: BTreeMap<GraphIdx, u32> = BTreeMap::new();
     let mut open_bundle_for_key: BTreeMap<BundleKey, u32> = BTreeMap::new();
@@ -1030,52 +1153,12 @@ fn materialize_bundles_and_boundaries(
 
     verify_contracted_bundle_dag_acyclic(&bundle_out_adj)?;
 
-    let mut bundles: Vec<AtomicBundle> = Vec::with_capacity(bundle_members.len());
-    for (b_idx, ((wave, chain, target_key, sender, executor, _batch), members)) in
-        bundle_members.into_iter().enumerate()
-    {
-        let bundle_id = u32::try_from(b_idx).map_err(|_| FlowGraphError::CapacityExceeded)?;
-        let target = target_key.into_target();
-        let mut req_bounds: BTreeSet<BoundaryId> = BTreeSet::new();
-        for &m in &members {
-            if let Some(v) = arena.get_mut(m) {
-                v.bundle_id = Some(bundle_id);
-                for &b_id in &v.required_boundaries {
-                    req_bounds.insert(b_id);
-                }
-            }
-        }
-        let required_boundaries: Vec<BoundaryId> = req_bounds.into_iter().collect();
-        let plan_bundle_digest = compute_pre_lowering_bundle_digest(
-            bundle_id,
-            wave,
-            chain,
-            target,
-            sender,
-            executor,
-            &members,
-            &required_boundaries,
-        );
+    let mat = build_bundle_outputs(arena, bundle_members)?;
+    let boundaries = emit_async_boundaries(arena, active_bridges, &node_to_bundle, &mat.bundles);
 
-        bundles.push(AtomicBundle {
-            bundle_id,
-            execution_id: plan_bundle_digest,
-            wave,
-            chain,
-            target,
-            sender,
-            executor,
-            node_indices: members,
-            required_boundaries,
-            calldata_hash: B256::ZERO,
-            approval_digest: plan_bundle_digest,
-            simulation: None,
-        });
-    }
-
-    let boundaries = emit_async_boundaries(arena, active_bridges, &node_to_bundle, &bundles);
-
-    acc.atomic_bundles = bundles;
+    acc.atomic_bundles = mat.bundles;
+    acc.planned_bundles = mat.planned_bundles;
+    acc.required_bundle_guards = mat.required_bundle_guards;
     acc.async_boundaries = boundaries;
     Ok(())
 }
@@ -1250,6 +1333,7 @@ fn verify_contracted_bundle_dag_acyclic(
 /// 1+ resource/sender/risk locks — NEVER trusting caller flags blindly (`M12`).
 fn verify_pre_async_flags(
     vertex: &crate::dag::FlowVertex,
+    assigned_wave: u16,
     config: &FlowPlannerConfig,
     pre_ctx: &PreAsyncContext,
 ) -> PreAsyncSafetyFlags {
@@ -1295,36 +1379,12 @@ fn verify_pre_async_flags(
         bits &= !PreAsyncSafetyFlags::HAS_PREEXISTING_INVENTORY;
     }
 
-    // Precondition 1 (M12): Explicitly verify BOTH:
-    //   (a) reserved_native_gas_wei >= required_wave1_plus_gas_wei (> 0) — NEVER falling back to
-    //       raw observed native balance as if it were already reserved; AND
-    //   (b) observed_native_balance >= pre_async_native_spend + reserved_native_gas_wei!
-    let reserved_gas = config
-        .reserved_native_gas_wei
-        .get(&(vertex.chain, vertex.sender))
-        .copied()
-        .unwrap_or(0);
-    let required_wave1_gas = config
-        .required_wave1_plus_gas_wei
-        .get(&(vertex.chain, vertex.sender))
-        .copied()
-        .unwrap_or(config.min_pre_async_gas_reserve_wei);
-    let observed_native = config
-        .observed_balances
-        .get(&(vertex.chain, vertex.sender, AssetId::native(vertex.chain)))
-        .copied()
-        .unwrap_or(0);
-    let pre_async_native_spend = pre_ctx
-        .wave0_native_spend
-        .get(&(vertex.chain, vertex.sender))
-        .copied()
-        .unwrap_or(0);
-    let reserve_sufficient =
-        reserved_gas > 0 && required_wave1_gas > 0 && reserved_gas >= required_wave1_gas;
-    let balance_covers_spend_plus_reserve = pre_async_native_spend
-        .checked_add(reserved_gas)
-        .is_some_and(|needed| observed_native >= needed);
-    if !reserve_sufficient || !balance_covers_spend_plus_reserve {
+    // Precondition 1 (M12): Explicitly verify ALL three invariants:
+    //   (a) reserved_native_gas_wei >= required_wave1_plus_gas_wei (> 0);
+    //   (b) non-zero Wave 0 execution tx gas fee accounting (wave0_tx_gas_fee_wei > 0 per
+    //       executable Wave 0 node); AND
+    //   (c) observed_native_balance >= pre_async_native_spend + wave0_tx_gas_fee_wei + reserved_native_gas_wei!
+    if !has_verified_wave0_gas_and_reserve(vertex, assigned_wave, config, pre_ctx) {
         bits &= !PreAsyncSafetyFlags::HAS_RESERVED_NATIVE_GAS;
     }
 
@@ -1345,6 +1405,64 @@ fn verify_pre_async_flags(
     }
 
     PreAsyncSafetyFlags::new(bits)
+}
+
+fn has_verified_wave0_gas_and_reserve(
+    vertex: &crate::dag::FlowVertex,
+    assigned_wave: u16,
+    config: &FlowPlannerConfig,
+    pre_ctx: &PreAsyncContext,
+) -> bool {
+    let key = (vertex.chain, vertex.sender);
+    let reserved_gas = config
+        .reserved_native_gas_wei
+        .get(&key)
+        .copied()
+        .unwrap_or(0);
+    let required_wave1_gas = config
+        .required_wave1_plus_gas_wei
+        .get(&key)
+        .copied()
+        .unwrap_or(config.min_pre_async_gas_reserve_wei);
+    if reserved_gas == 0 || required_wave1_gas == 0 || reserved_gas < required_wave1_gas {
+        return false;
+    }
+    let observed_native = config
+        .observed_balances
+        .get(&(vertex.chain, vertex.sender, AssetId::native(vertex.chain)))
+        .copied()
+        .unwrap_or(0);
+    let base_spend = pre_ctx.wave0_native_spend.get(&key).copied().unwrap_or(0);
+    let base_gas_fee = pre_ctx.wave0_tx_gas_fee_wei.get(&key).copied().unwrap_or(0);
+    let (Some(pre_async_native_spend), Some(raw_wave0_fee)) = (
+        if assigned_wave >= 1 {
+            base_spend.checked_add(vertex_native_spend_wei(vertex))
+        } else {
+            Some(base_spend)
+        },
+        if assigned_wave >= 1 && vertex.is_onchain_write() {
+            base_gas_fee.checked_add(config.min_wave0_tx_gas_fee_per_node_wei)
+        } else {
+            Some(base_gas_fee)
+        },
+    ) else {
+        return false;
+    };
+    let explicit_fee = config
+        .estimated_wave0_gas_fee_wei
+        .get(&key)
+        .copied()
+        .unwrap_or(0);
+    let wave0_tx_gas_fee = raw_wave0_fee.max(explicit_fee);
+    if vertex.is_onchain_write()
+        && (config.min_wave0_tx_gas_fee_per_node_wei == 0 || wave0_tx_gas_fee == 0)
+    {
+        return false;
+    }
+    pre_async_native_spend
+        .checked_add(wave0_tx_gas_fee)
+        .and_then(|s| s.checked_add(reserved_gas))
+        .is_some_and(|needed| observed_native >= needed)
 }
 
 fn has_verified_preexisting_inventory(
