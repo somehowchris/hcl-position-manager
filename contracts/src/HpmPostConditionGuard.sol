@@ -12,6 +12,11 @@ interface IBeaconView {
     function implementation() external view returns (address);
 }
 
+/// @notice Minimal Beacon proxy lookup interface for proxies exposing an on-chain beacon getter.
+interface IBeaconProxyView {
+    function beacon() external view returns (address);
+}
+
 /// @notice Minimal EIP-2535 Diamond Loupe view interface (PendleRouterV4 facet pinning).
 interface IDiamondLoupeView {
     function facetAddress(bytes4 functionSelector) external view returns (address);
@@ -47,13 +52,28 @@ interface IComptrollerView {
 ///      Safe to invoke via STATICCALL as the final command in Weiroll, Makina, or Multicall3 bundles.
 contract HpmPostConditionGuard {
     // -------------------------------------------------------------------------
+    // Constants
+    // -------------------------------------------------------------------------
+
+    /// @notice Keccak-256 of empty bytecode (`keccak256("")`), returned by `EXTCODEHASH` for
+    ///         existing EOAs and contracts with zero runtime code.
+    bytes32 public constant EMPTY_CODEHASH =
+        0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470;
+
+    /// @notice Standard `beacon()` selector (`0x59659e90`) for beacon proxies exposing a getter.
+    bytes4 public constant STANDARD_BEACON_SELECTOR = IBeaconProxyView.beacon.selector;
+
+    // -------------------------------------------------------------------------
     // Custom Errors
     // -------------------------------------------------------------------------
 
     error DeadlineExpired(uint256 nowTs, uint256 deadline);
     error ZeroAddressNotAllowed();
     error InvalidExpectedCodehash(address target);
+    error EmptyContractCode(address target);
     error CodehashMismatch(address target, bytes32 expected, bytes32 actual);
+    error BeaconProxyBindingUnverifiable(address proxy, bytes4 selector);
+    error BeaconProxyMismatch(address proxy, address expectedBeacon, address actualBeacon);
     error BeaconImplementationCodehashMismatch(
         address beacon, address implementation, bytes32 expected, bytes32 actual
     );
@@ -96,9 +116,18 @@ contract HpmPostConditionGuard {
         bytes32 expectedHash;
     }
 
-    /// @notice EIP-1967 Beacon runtime implementation extcodehash pin (FC-02).
+    /// @notice Explicit inclusion-time EIP-1967 Beacon proxy -> beacon -> implementation pin (FC-02).
+    /// @dev Verifies non-empty pinned bytecode for `proxy`, calls `proxy` via `STATICCALL` with
+    ///      `beaconLookupSelector` to confirm `proxy` still resolves to `expectedBeacon`, verifies
+    ///      non-empty pinned bytecode for `expectedBeacon`, and pins `implementation().codehash`.
+    ///      Deployments whose proxy does not expose a trustworthy on-chain beacon getter revert
+    ///      fail-closed with `BeaconProxyBindingUnverifiable` rather than trusting an unlinked beacon.
     struct BeaconCodehashCheck {
-        address beacon;
+        address proxy;
+        bytes32 expectedProxyHash;
+        bytes4 beaconLookupSelector;
+        address expectedBeacon;
+        bytes32 expectedBeaconHash;
         bytes32 expectedImplHash;
     }
 
@@ -273,13 +302,8 @@ contract HpmPostConditionGuard {
             if (chk.target == address(0)) {
                 revert ZeroAddressNotAllowed();
             }
-            if (chk.expectedHash == bytes32(0)) {
-                revert InvalidExpectedCodehash(chk.target);
-            }
-            bytes32 actual = chk.target.codehash;
-            if (actual != chk.expectedHash) {
-                revert CodehashMismatch(chk.target, chk.expectedHash, actual);
-            }
+            _validateExpectedCodehash(chk.target, chk.expectedHash);
+            _assertNonEmptyCodehash(chk.target, chk.expectedHash);
             unchecked {
                 ++i;
             }
@@ -290,17 +314,38 @@ contract HpmPostConditionGuard {
         uint256 len = checks.length;
         for (uint256 i = 0; i < len;) {
             BeaconCodehashCheck calldata chk = checks[i];
-            if (chk.beacon == address(0)) {
+            if (chk.proxy == address(0) || chk.expectedBeacon == address(0)) {
                 revert ZeroAddressNotAllowed();
             }
-            if (chk.expectedImplHash == bytes32(0)) {
-                revert InvalidExpectedCodehash(chk.beacon);
+            _validateExpectedCodehash(chk.proxy, chk.expectedProxyHash);
+            _validateExpectedCodehash(chk.expectedBeacon, chk.expectedBeaconHash);
+            _validateExpectedCodehash(chk.expectedBeacon, chk.expectedImplHash);
+
+            if (chk.beaconLookupSelector == bytes4(0)) {
+                revert BeaconProxyBindingUnverifiable(chk.proxy, chk.beaconLookupSelector);
             }
-            address impl = IBeaconView(chk.beacon).implementation();
-            bytes32 actual = impl.codehash;
-            if (actual != chk.expectedImplHash) {
+
+            // 1. Pin the proxy's own runtime bytecode so the beacon lookup cannot be spoofed.
+            _assertNonEmptyCodehash(chk.proxy, chk.expectedProxyHash);
+
+            // 2. Verify at inclusion time that the proxy still points to `expectedBeacon`.
+            address actualBeacon = _resolveProxyBeacon(chk.proxy, chk.beaconLookupSelector);
+            if (actualBeacon != chk.expectedBeacon) {
+                revert BeaconProxyMismatch(chk.proxy, chk.expectedBeacon, actualBeacon);
+            }
+
+            // 3. Pin the beacon's own runtime bytecode before querying `implementation()`.
+            _assertNonEmptyCodehash(chk.expectedBeacon, chk.expectedBeaconHash);
+
+            // 4. Pin the non-empty runtime bytecode of the resolved implementation.
+            address impl = IBeaconView(chk.expectedBeacon).implementation();
+            if (impl.code.length == 0) {
+                revert EmptyContractCode(impl);
+            }
+            bytes32 actualImplHash = impl.codehash;
+            if (actualImplHash != chk.expectedImplHash) {
                 revert BeaconImplementationCodehashMismatch(
-                    chk.beacon, impl, chk.expectedImplHash, actual
+                    chk.expectedBeacon, impl, chk.expectedImplHash, actualImplHash
                 );
             }
             unchecked {
@@ -316,10 +361,14 @@ contract HpmPostConditionGuard {
             if (chk.diamond == address(0)) {
                 revert ZeroAddressNotAllowed();
             }
-            if (chk.expectedFacetHash == bytes32(0)) {
-                revert InvalidExpectedCodehash(chk.diamond);
+            _validateExpectedCodehash(chk.diamond, chk.expectedFacetHash);
+            if (chk.diamond.code.length == 0) {
+                revert EmptyContractCode(chk.diamond);
             }
             address facet = IDiamondLoupeView(chk.diamond).facetAddress(chk.selector);
+            if (facet.code.length == 0) {
+                revert EmptyContractCode(facet);
+            }
             bytes32 actual = facet.codehash;
             if (actual != chk.expectedFacetHash) {
                 revert DiamondFacetCodehashMismatch(
@@ -330,6 +379,36 @@ contract HpmPostConditionGuard {
                 ++i;
             }
         }
+    }
+
+    function _validateExpectedCodehash(address subject, bytes32 expectedHash) internal pure {
+        if (expectedHash == bytes32(0) || expectedHash == EMPTY_CODEHASH) {
+            revert InvalidExpectedCodehash(subject);
+        }
+    }
+
+    function _assertNonEmptyCodehash(address target, bytes32 expectedHash) internal view {
+        if (target.code.length == 0) {
+            revert EmptyContractCode(target);
+        }
+        bytes32 actual = target.codehash;
+        if (actual != expectedHash) {
+            revert CodehashMismatch(target, expectedHash, actual);
+        }
+    }
+
+    function _resolveProxyBeacon(address proxy, bytes4 selector) internal view returns (address) {
+        (bool ok, bytes memory ret) = proxy.staticcall(abi.encodeWithSelector(selector));
+        if (!ok || ret.length != 32) {
+            revert BeaconProxyBindingUnverifiable(proxy, selector);
+        }
+        uint256 rawWord = abi.decode(ret, (uint256));
+        if (rawWord == 0 || (rawWord >> 160) != 0) {
+            revert BeaconProxyBindingUnverifiable(proxy, selector);
+        }
+        // casting to 'uint160' is safe because we verified `(rawWord >> 160) == 0` above
+        // forge-lint: disable-next-line(unsafe-typecast)
+        return address(uint160(rawWord));
     }
 
     function _checkBalanceFloors(BalanceFloorCheck[] calldata checks) internal view {
@@ -417,6 +496,7 @@ contract HpmPostConditionGuard {
             if (chk.pool == address(0) || chk.account == address(0)) {
                 revert ZeroAddressNotAllowed();
             }
+            // slither-disable-next-line unused-return
             (, uint256 totalDebtBase,,,, uint256 healthFactor) =
                 IAavePoolView(chk.pool).getUserAccountData(chk.account);
             if (healthFactor < chk.minHealthFactor) {
