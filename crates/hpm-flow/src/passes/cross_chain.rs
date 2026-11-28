@@ -708,20 +708,74 @@ struct PreAsyncContext {
     post_async_lane_locks: BTreeMap<Chain, BTreeSet<ResourceKey>>,
     post_async_senders: BTreeMap<Chain, BTreeSet<Address>>,
     post_async_lending: BTreeMap<Chain, BTreeSet<(Address, ProtocolId)>>,
+    wave0_native_spend: BTreeMap<(Chain, Address), u128>,
     cross_chain_coupled: Vec<bool>,
 }
 
-fn build_pre_async_context(arena: &FlowDagArena, info: &BridgeDepthInfo) -> PreAsyncContext {
-    let n = arena.node_count();
+fn vertex_native_spend_wei(vertex: &crate::dag::FlowVertex) -> u128 {
+    let native = AssetId::native(vertex.chain);
+    match &vertex.payload {
+        FlowNodePayload::SwapLeg {
+            asset_in,
+            amount_in,
+            ..
+        } if *asset_in == native => *amount_in,
+        FlowNodePayload::LendingAction { asset, amount, .. }
+            if *asset == native
+                && matches!(vertex.kind, FlowNodeKind::Deposit | FlowNodeKind::Repay) =>
+        {
+            *amount
+        }
+        FlowNodePayload::TokenObligation {
+            asset,
+            direction: FlowDirection::Demand,
+            amount,
+            ..
+        } if *asset == native => *amount,
+        _ => 0,
+    }
+}
+
+fn build_cross_chain_coupled_flags(arena: &FlowDagArena) -> Vec<bool> {
+    let mut cross_chain_coupled = vec![false; arena.node_count()];
+    for edge in arena.edges() {
+        if let (Some(u), Some(v)) = (arena.get(edge.from), arena.get(edge.to))
+            && u.chain != v.chain
+        {
+            if let Ok(ui) = usize::try_from(u.idx.0)
+                && let Some(slot) = cross_chain_coupled.get_mut(ui)
+            {
+                *slot = true;
+            }
+            if let Ok(vi) = usize::try_from(v.idx.0)
+                && let Some(slot) = cross_chain_coupled.get_mut(vi)
+            {
+                *slot = true;
+            }
+        }
+    }
+    cross_chain_coupled
+}
+
+fn build_pre_async_context(
+    arena: &FlowDagArena,
+    waves: &[u16],
+    cross_chain_coupled: Vec<bool>,
+) -> PreAsyncContext {
     let mut post_async_lane_locks: BTreeMap<Chain, BTreeSet<ResourceKey>> = BTreeMap::new();
     let mut post_async_senders: BTreeMap<Chain, BTreeSet<Address>> = BTreeMap::new();
     let mut post_async_lending: BTreeMap<Chain, BTreeSet<(Address, ProtocolId)>> = BTreeMap::new();
+    let mut wave0_native_spend: BTreeMap<(Chain, Address), u128> = BTreeMap::new();
 
     for vertex in arena.vertices() {
-        if let Ok(i) = usize::try_from(vertex.idx.0)
-            && vertex.is_active()
-            && info.bridge_depth.get(i).copied().unwrap_or(0) >= 1
-        {
+        let Ok(i) = usize::try_from(vertex.idx.0) else {
+            continue;
+        };
+        if !vertex.is_active() {
+            continue;
+        }
+        let w = waves.get(i).copied().unwrap_or(0);
+        if w >= 1 {
             let set = post_async_lane_locks.entry(vertex.chain).or_default();
             for res in &vertex.resources {
                 set.insert(res.key);
@@ -739,23 +793,13 @@ fn build_pre_async_context(arena: &FlowDagArena, info: &BridgeDepthInfo) -> PreA
                     .or_default()
                     .insert((owner, *protocol));
             }
-        }
-    }
-
-    let mut cross_chain_coupled = vec![false; n];
-    for edge in arena.edges() {
-        if let (Some(u), Some(v)) = (arena.get(edge.from), arena.get(edge.to))
-            && u.chain != v.chain
-        {
-            if let Ok(ui) = usize::try_from(u.idx.0)
-                && let Some(slot) = cross_chain_coupled.get_mut(ui)
-            {
-                *slot = true;
-            }
-            if let Ok(vi) = usize::try_from(v.idx.0)
-                && let Some(slot) = cross_chain_coupled.get_mut(vi)
-            {
-                *slot = true;
+        } else {
+            let spend = vertex_native_spend_wei(vertex);
+            if spend > 0 {
+                let entry = wave0_native_spend
+                    .entry((vertex.chain, vertex.sender))
+                    .or_insert(0);
+                *entry = entry.saturating_add(spend);
             }
         }
     }
@@ -764,10 +808,14 @@ fn build_pre_async_context(arena: &FlowDagArena, info: &BridgeDepthInfo) -> PreA
         post_async_lane_locks,
         post_async_senders,
         post_async_lending,
+        wave0_native_spend,
         cross_chain_coupled,
     }
 }
 
+/// Runs `ParallelPreAsync` deferral and Wave 1+ conflict lock construction to a fixed point (`M12`),
+/// ensuring Wave 1+ locks include ALL deferred independent nodes and demoting any conflicting Wave
+/// 0 candidate cleanly until convergence.
 fn assign_execution_waves(
     arena: &FlowDagArena,
     config: &FlowPlannerConfig,
@@ -775,88 +823,116 @@ fn assign_execution_waves(
     info: &BridgeDepthInfo,
     acc: &mut OptimizationAccumulator,
 ) -> Vec<u16> {
-    let n = arena.node_count();
-    let pre_ctx = build_pre_async_context(arena, info);
-
-    let mut waves = vec![0u16; n];
+    let mut waves = info.bridge_depth.clone();
     let has_cross_chain_bridges = !info.active_bridges.is_empty();
+    let cross_chain_coupled = build_cross_chain_coupled_flags(arena);
 
+    let is_inbound_dest = |chain: Chain| -> bool {
+        has_cross_chain_bridges
+            && info.dest_chains.contains(&chain)
+            && !info.primary_source_chains.contains(&chain)
+    };
+
+    // Monotonic fixed-point loop: waves only increase (0 -> 1+); guaranteed to terminate in <= n+1 rounds.
+    let mut final_ctx = loop {
+        let pre_ctx = build_pre_async_context(arena, &waves, cross_chain_coupled.clone());
+        let mut changed = false;
+
+        for &idx in topo {
+            let Ok(i) = usize::try_from(idx.0) else {
+                continue;
+            };
+            if waves.get(i).copied().unwrap_or(0) >= 1 {
+                continue;
+            }
+            let Some(vertex) = arena.get(idx) else {
+                continue;
+            };
+            if !vertex.is_active() || !is_inbound_dest(vertex.chain) {
+                continue;
+            }
+            let should_defer = match config.async_strategy {
+                AsyncExecutionStrategy::SequentialSourceFirst => true,
+                AsyncExecutionStrategy::ParallelPreAsync => {
+                    !verify_pre_async_flags(vertex, config, &pre_ctx).all_satisfied()
+                }
+            };
+            if should_defer && let Some(w) = waves.get_mut(i) {
+                *w = 1;
+                changed = true;
+            }
+        }
+
+        // Enforce wave monotonicity across ALL edges (including ResourceOrder).
+        for &u in topo {
+            let Ok(u_i) = usize::try_from(u.0) else {
+                continue;
+            };
+            let u_wave = waves.get(u_i).copied().unwrap_or(0);
+            if let Some(edges) = info.out_edges_by_node.get(u_i) {
+                for &(v_idx, kind) in edges {
+                    let min_v = if kind == DependencyKind::AsyncBridgeArrival {
+                        u_wave.saturating_add(1)
+                    } else {
+                        u_wave
+                    };
+                    if let Some(slot) = waves.get_mut(v_idx)
+                        && min_v > *slot
+                    {
+                        *slot = min_v;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if !changed {
+            break pre_ctx;
+        }
+    };
+
+    // Emit final converged audit decisions once per independent inbound destination node.
     for &idx in topo {
         let Ok(i) = usize::try_from(idx.0) else {
             continue;
         };
-        let depth = info.bridge_depth.get(i).copied().unwrap_or(0);
+        if info.bridge_depth.get(i).copied().unwrap_or(0) >= 1 {
+            continue;
+        }
         let Some(vertex) = arena.get(idx) else {
             continue;
         };
-
-        if depth >= 1 {
-            if let Some(w) = waves.get_mut(i) {
-                *w = depth;
-            }
-            continue;
-        }
-
-        // Evaluate EVERY active node on an inbound destination chain (including multi-hop relay
-        // chains like Base in `Mainnet -> Base -> Arbitrum` that are BOTH destination and source!),
-        // excluding only pure primary-source chains!
-        let is_inbound_dest_chain = has_cross_chain_bridges
-            && info.dest_chains.contains(&vertex.chain)
-            && !info.primary_source_chains.contains(&vertex.chain);
-
-        if is_inbound_dest_chain && vertex.is_active() {
-            let assigned = evaluate_dest_wave(config, vertex, &pre_ctx, acc);
-            if let Some(w) = waves.get_mut(i) {
-                *w = assigned;
-            }
+        if vertex.is_active() && is_inbound_dest(vertex.chain) {
+            let assigned = waves.get(i).copied().unwrap_or(0);
+            record_final_dest_decision(config, vertex, assigned, &final_ctx, acc);
         }
     }
-
-    // Enforce wave monotonicity across ALL edges (including ResourceOrder).
-    for &u in topo {
-        let Ok(u_i) = usize::try_from(u.0) else {
-            continue;
-        };
-        let u_wave = waves.get(u_i).copied().unwrap_or(0);
-        if let Some(edges) = info.out_edges_by_node.get(u_i) {
-            for &(v_idx, kind) in edges {
-                let min_v = if kind == DependencyKind::AsyncBridgeArrival {
-                    u_wave.saturating_add(1)
-                } else {
-                    u_wave
-                };
-                if let Some(slot) = waves.get_mut(v_idx) {
-                    *slot = (*slot).max(min_v);
-                }
-            }
-        }
-    }
+    let _ = &mut final_ctx;
 
     waves
 }
 
-fn evaluate_dest_wave(
+fn record_final_dest_decision(
     config: &FlowPlannerConfig,
     vertex: &crate::dag::FlowVertex,
+    assigned_wave: u16,
     pre_ctx: &PreAsyncContext,
     acc: &mut OptimizationAccumulator,
-) -> u16 {
+) {
     match config.async_strategy {
         AsyncExecutionStrategy::SequentialSourceFirst => {
             acc.pre_async_decisions.push(PreAsyncDecision {
                 node: vertex.idx,
                 chain: vertex.chain,
                 outcome: WaveAdmissionOutcome::DeferredPostAsync,
-                assigned_wave: 1,
+                assigned_wave,
                 missing_preconditions_mask: 0,
                 reason: "sequential_source_first defers all destination-chain atomics past AsyncBoundary"
                     .to_owned(),
             });
-            1
         }
         AsyncExecutionStrategy::ParallelPreAsync => {
-            let effective = verify_pre_async_flags(vertex, config, pre_ctx);
-            if effective.all_satisfied() {
+            if assigned_wave == 0 {
                 acc.pre_async_decisions.push(PreAsyncDecision {
                     node: vertex.idx,
                     chain: vertex.chain,
@@ -865,18 +941,22 @@ fn evaluate_dest_wave(
                     missing_preconditions_mask: 0,
                     reason: String::new(),
                 });
-                0
             } else {
+                let effective = verify_pre_async_flags(vertex, config, pre_ctx);
                 let missing = effective.missing_mask();
+                let reason = if missing == 0 {
+                    "deferred due to upstream dependency on a Wave 1+ vertex".to_owned()
+                } else {
+                    describe_missing_preconditions(missing)
+                };
                 acc.pre_async_decisions.push(PreAsyncDecision {
                     node: vertex.idx,
                     chain: vertex.chain,
                     outcome: WaveAdmissionOutcome::DeferredPostAsync,
-                    assigned_wave: 1,
+                    assigned_wave,
                     missing_preconditions_mask: missing,
-                    reason: describe_missing_preconditions(missing),
+                    reason,
                 });
-                1
             }
         }
     }
@@ -1215,19 +1295,36 @@ fn verify_pre_async_flags(
         bits &= !PreAsyncSafetyFlags::HAS_PREEXISTING_INVENTORY;
     }
 
-    // Precondition 1: Reserved destination native gas verified from config (never caller flag!).
+    // Precondition 1 (M12): Explicitly verify BOTH:
+    //   (a) reserved_native_gas_wei >= required_wave1_plus_gas_wei (> 0) — NEVER falling back to
+    //       raw observed native balance as if it were already reserved; AND
+    //   (b) observed_native_balance >= pre_async_native_spend + reserved_native_gas_wei!
     let reserved_gas = config
         .reserved_native_gas_wei
         .get(&(vertex.chain, vertex.sender))
         .copied()
-        .or_else(|| {
-            config
-                .observed_balances
-                .get(&(vertex.chain, vertex.sender, AssetId::native(vertex.chain)))
-                .copied()
-        })
         .unwrap_or(0);
-    if reserved_gas == 0 || reserved_gas < config.min_pre_async_gas_reserve_wei {
+    let required_wave1_gas = config
+        .required_wave1_plus_gas_wei
+        .get(&(vertex.chain, vertex.sender))
+        .copied()
+        .unwrap_or(config.min_pre_async_gas_reserve_wei);
+    let observed_native = config
+        .observed_balances
+        .get(&(vertex.chain, vertex.sender, AssetId::native(vertex.chain)))
+        .copied()
+        .unwrap_or(0);
+    let pre_async_native_spend = pre_ctx
+        .wave0_native_spend
+        .get(&(vertex.chain, vertex.sender))
+        .copied()
+        .unwrap_or(0);
+    let reserve_sufficient =
+        reserved_gas > 0 && required_wave1_gas > 0 && reserved_gas >= required_wave1_gas;
+    let balance_covers_spend_plus_reserve = pre_async_native_spend
+        .checked_add(reserved_gas)
+        .is_some_and(|needed| observed_native >= needed);
+    if !reserve_sufficient || !balance_covers_spend_plus_reserve {
         bits &= !PreAsyncSafetyFlags::HAS_RESERVED_NATIVE_GAS;
     }
 
@@ -1356,7 +1453,7 @@ fn index_edges_by_from(arena: &FlowDagArena) -> Vec<Vec<(usize, DependencyKind)>
     clippy::too_many_arguments,
     reason = "internal helper hashing bundle identity fields cleanly"
 )]
-fn compute_pre_lowering_bundle_digest(
+pub(crate) fn compute_pre_lowering_bundle_digest(
     bundle_id: u32,
     wave: u16,
     chain: Chain,

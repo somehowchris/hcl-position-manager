@@ -39,9 +39,10 @@ pub use passes::netting::{validate_rewrite_witness, validate_rewrite_witness_aga
 pub use passes::swap_merge::compute_strongest_child_aggregate_floor;
 pub use passes::{
     DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI, FlowPlannerConfig, MAINNET_USDT_ADDRESS,
-    OptimizationAccumulator, PreAsyncDecision, RewriteWitness, SwapConsolidation, SwapGroupQuote,
-    SwapMergePolicy, SwapQuoteProvenance, WaveAdmissionOutcome,
+    OptimizationAccumulator, PinnedVaultRate, PreAsyncDecision, RewriteWitness, SwapConsolidation,
+    SwapGroupQuote, SwapMergePolicy, SwapQuoteProvenance, WaveAdmissionOutcome,
 };
 pub use planner::{
-    FlowPlanOutput, FlowPlanner, compute_plan_id, recompute_plan_approval_eligibility,
+    FlowPlanOutput, FlowPlanner, VerifiedBundleAttestation, compute_plan_id,
+    recompute_plan_approval_eligibility,
 };

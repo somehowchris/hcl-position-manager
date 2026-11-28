@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use smallvec::SmallVec;
 
 use crate::ast::{AstArena, BlockKind, BlockNode};
-use crate::eval::{ConstValue, EvalEnv, EvalPayload, TypedValue, eval_expr};
+use crate::eval::{ConstValue, EvalPayload, EvalScope, TypedValue, eval_expr_in_scope};
 use crate::schema::{
     allowed_attrs_for_block, check_allowed_attributes, parse_b256_literal, parse_chain_slug,
     parse_checked_address, parse_selector_literal, require_single_label,
@@ -139,7 +139,7 @@ pub(crate) struct ContractResolveCtx<'a> {
 pub(crate) fn compile_contract_block(
     arena: &AstArena,
     block: &BlockNode,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     ctx: &ContractResolveCtx<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<CompiledContract> {
@@ -152,9 +152,9 @@ pub(crate) fn compile_contract_block(
         diagnostics,
     );
 
-    let chain = parse_required_string_attr(arena, block, "chain", alias, env, diagnostics)
+    let chain = parse_required_string_attr(arena, block, "chain", alias, scope, diagnostics)
         .and_then(|(s, sp)| parse_chain_slug(&s, sp, diagnostics));
-    let address = parse_required_address_attr(arena, block, "address", alias, env, diagnostics);
+    let address = parse_required_address_attr(arena, block, "address", alias, scope, diagnostics);
 
     // Detect which of the 3 mutually exclusive modes are present.
     let has_mode_a = arena.find_attr(block, "abi_json").is_some()
@@ -191,11 +191,11 @@ pub(crate) fn compile_contract_block(
     let (chain, address) = (chain?, address?);
 
     let (source, abi, proxy_mode) = if has_mode_a {
-        resolve_mode_a(arena, block, alias, chain, address, env, ctx, diagnostics)?
+        resolve_mode_a(arena, block, alias, chain, address, scope, ctx, diagnostics)?
     } else if has_mode_b {
-        resolve_mode_b(arena, block, alias, env, ctx, diagnostics)?
+        resolve_mode_b(arena, block, alias, scope, ctx, diagnostics)?
     } else {
-        resolve_mode_c(arena, block, alias, chain, address, env, ctx, diagnostics)?
+        resolve_mode_c(arena, block, alias, chain, address, scope, ctx, diagnostics)?
     };
 
     let commitment_digest = compute_contract_commitment(alias, chain, address, &source);
@@ -222,12 +222,12 @@ fn resolve_mode_a(
     alias: &str,
     chain: Chain,
     address: Address,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     ctx: &ContractResolveCtx<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<(ContractSource, Arc<JsonAbi>, ProxyVerificationMode)> {
     let raw_bytes = if let Some(attr) = arena.find_attr(block, "abi_json") {
-        let val = eval_expr(arena, attr.value, env, diagnostics)?;
+        let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
         let EvalPayload::Const(ConstValue::String(s)) = val.payload else {
             diagnostics.push(
                 Diagnostic::new(DiagCode::E3001, "`abi_json` must evaluate to a JSON string")
@@ -238,7 +238,7 @@ fn resolve_mode_a(
         s.into_bytes()
     } else {
         let attr = arena.find_attr(block, "abi_file")?;
-        let val = eval_expr(arena, attr.value, env, diagnostics)?;
+        let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
         let Some(ConstValue::String(rel)) = val.as_const() else {
             diagnostics.push(
                 Diagnostic::new(
@@ -254,7 +254,7 @@ fn resolve_mode_a(
 
     let actual_sha = B256::from_slice(&Sha256::digest(&raw_bytes));
     if let Some(sha_attr) = arena.find_attr(block, "abi_sha256") {
-        let val = eval_expr(arena, sha_attr.value, env, diagnostics)?;
+        let val = eval_expr_in_scope(arena, sha_attr.value, scope, diagnostics)?;
         let Some(ConstValue::String(raw_sha)) = val.as_const() else {
             diagnostics.push(
                 Diagnostic::new(
@@ -300,13 +300,13 @@ fn resolve_mode_a(
     };
 
     let expected_codehash =
-        match parse_optional_nonempty_codehash(arena, block, alias, env, diagnostics) {
+        match parse_optional_nonempty_codehash(arena, block, alias, scope, diagnostics) {
             OptionalHashParse::Absent => None,
             OptionalHashParse::Valid(h) => Some(h),
             OptionalHashParse::Invalid => return None,
         };
 
-    let proxy_mode = parse_proxy_mode(arena, block, env, None, diagnostics)?;
+    let proxy_mode = parse_proxy_mode(arena, block, scope, None, diagnostics)?;
     if let Some(reg) = ctx.registry
         && let Err(err) =
             reg.validate_proxy_mode_for_address(chain.chain_id(), address, &proxy_mode)
@@ -338,13 +338,13 @@ fn parse_optional_nonempty_codehash(
     arena: &AstArena,
     block: &BlockNode,
     alias: &str,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> OptionalHashParse {
     let Some(ch_attr) = arena.find_attr(block, "codehash") else {
         return OptionalHashParse::Absent;
     };
-    let Some(val) = eval_expr(arena, ch_attr.value, env, diagnostics) else {
+    let Some(val) = eval_expr_in_scope(arena, ch_attr.value, scope, diagnostics) else {
         return OptionalHashParse::Invalid;
     };
     let Some(ConstValue::String(s)) = val.as_const() else {
@@ -376,12 +376,12 @@ fn load_mode_b_bytecode(
     arena: &AstArena,
     block: &BlockNode,
     alias: &str,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     ctx: &ContractResolveCtx<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<(Vec<u8>, SourceSpan)> {
     let (bytecode_hex, bc_span) = if let Some(attr) = arena.find_attr(block, "runtime_bytecode") {
-        let val = eval_expr(arena, attr.value, env, diagnostics)?;
+        let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
         let EvalPayload::Const(ConstValue::String(s)) = val.payload else {
             diagnostics.push(
                 Diagnostic::new(
@@ -395,7 +395,7 @@ fn load_mode_b_bytecode(
         (s, val.span)
     } else {
         let attr = arena.find_attr(block, "runtime_bytecode_file")?;
-        let val = eval_expr(arena, attr.value, env, diagnostics)?;
+        let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
         let Some(ConstValue::String(rel)) = val.as_const() else {
             diagnostics.push(
                 Diagnostic::new(
@@ -450,14 +450,14 @@ fn load_mode_b_bytecode(
 fn parse_mode_b_signatures(
     arena: &AstArena,
     block: &BlockNode,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<JsonAbi> {
     let mut abi = JsonAbi::new();
     let Some(sigs_attr) = arena.find_attr(block, "signatures") else {
         return Some(abi);
     };
-    let val = eval_expr(arena, sigs_attr.value, env, diagnostics)?;
+    let val = eval_expr_in_scope(arena, sigs_attr.value, scope, diagnostics)?;
     let Some(ConstValue::List(items)) = val.as_const() else {
         diagnostics.push(
             Diagnostic::new(
@@ -510,12 +510,12 @@ fn resolve_mode_b(
     arena: &AstArena,
     block: &BlockNode,
     alias: &str,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     ctx: &ContractResolveCtx<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<(ContractSource, Arc<JsonAbi>, ProxyVerificationMode)> {
-    let (raw_code, bc_span) = load_mode_b_bytecode(arena, block, alias, env, ctx, diagnostics)?;
-    let proxy_mode = parse_proxy_mode(arena, block, env, None, diagnostics)?;
+    let (raw_code, bc_span) = load_mode_b_bytecode(arena, block, alias, scope, ctx, diagnostics)?;
+    let proxy_mode = parse_proxy_mode(arena, block, scope, None, diagnostics)?;
 
     // Static EIP-7702 delegation check (`E3034`).
     if let Some(delegate) = extract_eip7702_delegate(&raw_code)
@@ -559,10 +559,10 @@ fn resolve_mode_b(
     }
 
     let bytecode_keccak256 = keccak256(&raw_code);
-    let abi = parse_mode_b_signatures(arena, block, env, diagnostics)?;
+    let abi = parse_mode_b_signatures(arena, block, scope, diagnostics)?;
 
     let allow_raw_calldata = if let Some(raw_attr) = arena.find_attr(block, "allow_raw_calldata") {
-        let val = eval_expr(arena, raw_attr.value, env, diagnostics)?;
+        let val = eval_expr_in_scope(arena, raw_attr.value, scope, diagnostics)?;
         let Some(ConstValue::Bool(b)) = val.as_const() else {
             diagnostics.push(
                 Diagnostic::new(DiagCode::E3004, "`allow_raw_calldata` must be a boolean")
@@ -586,7 +586,7 @@ fn lookup_manifest_contract<'r>(
     arena: &AstArena,
     block: &BlockNode,
     alias: &str,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     registry: Option<&'r ContractRegistry>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<(ContractId, &'r hpm_registry::VerifiedContract, Arc<JsonAbi>)> {
@@ -603,7 +603,7 @@ fn lookup_manifest_contract<'r>(
         );
         return None;
     };
-    let reg_val = eval_expr(arena, reg_attr.value, env, diagnostics)?;
+    let reg_val = eval_expr_in_scope(arena, reg_attr.value, scope, diagnostics)?;
     let Some(ConstValue::String(ref_id_str)) = reg_val.as_const() else {
         diagnostics.push(
             Diagnostic::new(DiagCode::E3004, "`registry_ref` must evaluate to a string")
@@ -665,12 +665,12 @@ fn resolve_mode_c(
     alias: &str,
     chain: Chain,
     address: Address,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     ctx: &ContractResolveCtx<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<(ContractSource, Arc<JsonAbi>, ProxyVerificationMode)> {
     let (contract_id, verified, abi_arc) =
-        lookup_manifest_contract(arena, block, alias, env, ctx.registry, diagnostics)?;
+        lookup_manifest_contract(arena, block, alias, scope, ctx.registry, diagnostics)?;
     let ref_id_str = contract_id.as_str();
 
     if verified.chain_id != chain.chain_id() {
@@ -703,7 +703,7 @@ fn resolve_mode_c(
     }
 
     let expected_codehash = if let Some(vh_attr) = arena.find_attr(block, "verified_hash") {
-        let vh_val = eval_expr(arena, vh_attr.value, env, diagnostics)?;
+        let vh_val = eval_expr_in_scope(arena, vh_attr.value, scope, diagnostics)?;
         let Some(ConstValue::String(vh_str)) = vh_val.as_const() else {
             diagnostics.push(
                 Diagnostic::new(DiagCode::E3004, "`verified_hash` must evaluate to a string")
@@ -742,7 +742,7 @@ fn resolve_mode_c(
         ref_id_str,
         verified.proxy_kind,
         verified.implementation_codehash,
-        env,
+        scope,
         diagnostics,
     )?;
 
@@ -765,7 +765,7 @@ fn resolve_mode_c_proxy(
     ref_id_str: &str,
     manifest_kind: ProxyKind,
     manifest_impl_hash: Option<B256>,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<ProxyVerificationMode> {
     let manifest_hash = manifest_impl_hash.filter(|h| !h.is_zero());
@@ -773,7 +773,7 @@ fn resolve_mode_c_proxy(
         || arena.find_attr(block, "proxy_kind").is_some();
 
     if has_explicit_mode {
-        let parsed = parse_proxy_mode(arena, block, env, manifest_hash, diagnostics)?;
+        let parsed = parse_proxy_mode(arena, block, scope, manifest_hash, diagnostics)?;
         enforce_manifest_proxy_constraints(
             alias,
             ref_id_str,
@@ -806,7 +806,7 @@ fn resolve_mode_c_proxy(
     }
 
     if manifest_kind == ProxyKind::Eip2535Diamond {
-        let facets = collect_diamond_facets(arena, block, env, diagnostics)?;
+        let facets = collect_diamond_facets(arena, block, scope, diagnostics)?;
         return Some(ProxyVerificationMode::Eip2535Diamond {
             selector_facets: facets,
         });
@@ -817,7 +817,7 @@ fn resolve_mode_c_proxy(
         block,
         "expected_impl_codehash",
         manifest_hash,
-        env,
+        scope,
         diagnostics,
     )?;
     if let Some(mh) = manifest_hash
@@ -946,11 +946,11 @@ fn resolve_required_impl_hash(
     block: &BlockNode,
     attr_name: &str,
     default_impl_hash: Option<B256>,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<B256> {
     if let Some(a) = arena.find_attr(block, attr_name) {
-        let v = eval_expr(arena, a.value, env, diagnostics)?;
+        let v = eval_expr_in_scope(arena, a.value, scope, diagnostics)?;
         let Some(ConstValue::String(s)) = v.as_const() else {
             diagnostics.push(
                 Diagnostic::new(
@@ -997,7 +997,7 @@ fn resolve_required_impl_hash(
 fn parse_proxy_mode(
     arena: &AstArena,
     block: &BlockNode,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     default_impl_hash: Option<B256>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<ProxyVerificationMode> {
@@ -1008,7 +1008,7 @@ fn parse_proxy_mode(
         return Some(ProxyVerificationMode::None);
     };
 
-    let val = eval_expr(arena, mode_attr.value, env, diagnostics)?;
+    let val = eval_expr_in_scope(arena, mode_attr.value, scope, diagnostics)?;
     let Some(ConstValue::String(kind_str)) = val.as_const() else {
         diagnostics.push(
             Diagnostic::new(DiagCode::E3004, "`proxy_mode` must evaluate to a string")
@@ -1025,7 +1025,7 @@ fn parse_proxy_mode(
         "compound_mtoken_delegator" => Some(ProxyKind::CompoundMTokenDelegator),
         "compound_unitroller" => Some(ProxyKind::CompoundUnitroller),
         "eip2535_diamond" => {
-            let facets = collect_diamond_facets(arena, block, env, diagnostics)?;
+            let facets = collect_diamond_facets(arena, block, scope, diagnostics)?;
             return Some(ProxyVerificationMode::Eip2535Diamond {
                 selector_facets: facets,
             });
@@ -1044,7 +1044,7 @@ fn parse_proxy_mode(
                 block,
                 attr_name,
                 default_impl_hash,
-                env,
+                scope,
                 diagnostics,
             )?;
             return Some(ProxyVerificationMode::Eip7702DelegatedEoa {
@@ -1070,7 +1070,7 @@ fn parse_proxy_mode(
         block,
         "expected_impl_codehash",
         default_impl_hash,
-        env,
+        scope,
         diagnostics,
     )?;
     Some(proxy_mode_for_kind(kind, impl_hash))
@@ -1079,7 +1079,7 @@ fn parse_proxy_mode(
 fn collect_diamond_facets(
     arena: &AstArena,
     block: &BlockNode,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<Vec<DiamondFacetPin>> {
     let mut facets = Vec::new();
@@ -1098,12 +1098,12 @@ fn collect_diamond_facets(
             diagnostics,
         );
         let (sel_s, sel_sp) =
-            parse_required_string_attr(arena, child, "selector", "facet", env, diagnostics)?;
+            parse_required_string_attr(arena, child, "selector", "facet", scope, diagnostics)?;
         let selector = parse_selector_literal(&sel_s, sel_sp, diagnostics)?;
         let expected_facet_address =
-            parse_required_address_attr(arena, child, "address", "facet", env, diagnostics)?;
+            parse_required_address_attr(arena, child, "address", "facet", scope, diagnostics)?;
         let (ch_s, ch_sp) =
-            parse_required_string_attr(arena, child, "codehash", "facet", env, diagnostics)?;
+            parse_required_string_attr(arena, child, "codehash", "facet", scope, diagnostics)?;
         let expected_facet_codehash = parse_b256_literal(&ch_s, "codehash", ch_sp, diagnostics)?;
         if is_empty_or_zero_codehash(expected_facet_codehash) {
             diagnostics.push(
@@ -1661,7 +1661,7 @@ fn parse_required_string_attr(
     block: &BlockNode,
     attr_name: &str,
     owner: &str,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<(String, SourceSpan)> {
     let Some(attr) = arena.find_attr(block, attr_name) else {
@@ -1674,7 +1674,7 @@ fn parse_required_string_attr(
         );
         return None;
     };
-    let val = eval_expr(arena, attr.value, env, diagnostics)?;
+    let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
     let EvalPayload::Const(ConstValue::String(s)) = val.payload else {
         diagnostics.push(
             Diagnostic::new(
@@ -1693,7 +1693,7 @@ fn parse_required_address_attr(
     block: &BlockNode,
     attr_name: &str,
     owner: &str,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<Address> {
     let Some(attr) = arena.find_attr(block, attr_name) else {
@@ -1706,7 +1706,7 @@ fn parse_required_address_attr(
         );
         return None;
     };
-    let val = eval_expr(arena, attr.value, env, diagnostics)?;
+    let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
     match val.as_const() {
         Some(ConstValue::Address(addr)) => Some(*addr),
         Some(ConstValue::String(s)) => parse_checked_address(s, val.span, diagnostics),

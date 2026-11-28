@@ -4,31 +4,183 @@
 use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, B256, U256, address};
+use alloy_sol_types::{SolCall, sol};
 use bytes::Bytes;
 use hpm_domain::{
     AssetId, AsyncExecutionStrategy, Availability, AvailabilityProvenance, BatchId, BlockRef,
-    BoundaryId, BundleSimulationRef, Chain, DependencyKind, DiagCode, EffectSet, ExecutionTarget,
-    FlowNodeKind, GraphIdx, Known, NodeStateDto, PositionId, ProtocolId, ReceiptStandard,
-    SCHEMA_VERSION, Severity, SimulationCertificate, SnapshotId, Stage, TokenAmountDto,
-    UnavailableReason, UnixMs,
+    BoundaryId, BundleSimulationRef, Chain, DependencyKind, DiagCode, EffectSet, ExecutionId,
+    ExecutionTarget, FlowNodeKind, GraphIdx, Known, NodeStateDto, PositionId, ProtocolId,
+    ReceiptStandard, SCHEMA_VERSION, Severity, SimulationCertificate, SnapshotId, Stage,
+    TokenAmountDto, UnavailableReason, UnixMs,
 };
 use hpm_execution_ir::{
     AccessMode, ActionGraph, CustodyDomain, EntitlementEffect, IrNode, IrOp, IrType, NodeId,
-    ResourceAccess, ResourceKey,
+    PostConditionCommitment, ResourceAccess, ResourceKey,
 };
 use hpm_flow::{
     AmountResolution, BorrowCapEnforcement, CheckpointInvarianceProof, CheckpointSensitivity,
     DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI, DesiredPositionSpec, EntitlementClass, FlowDagArena,
     FlowDirection, FlowGraphEdge, FlowGraphError, FlowNodePayload, FlowPlanner, FlowPlannerConfig,
     FlowVertex, IntermediateYieldRequirement, MAINNET_USDT_ADDRESS, MakinaLockStatus,
-    ObservedPositionState, PositionChangeKind, PreAsyncSafetyFlags, SwapGroupQuote,
-    SwapMergePolicy, SwapQuoteProvenance, WaveAdmissionOutcome,
-    compute_strongest_child_aggregate_floor, mark_borrow_cap_enforced_by_guard,
-    recompute_plan_approval_eligibility, reconcile_positions, validate_rewrite_witness,
-    validate_rewrite_witness_against_nodes,
+    ObservedPositionState, PinnedVaultRate, PositionChangeKind, PreAsyncSafetyFlags,
+    SwapGroupQuote, SwapMergePolicy, SwapQuoteProvenance, VerifiedBundleAttestation,
+    WaveAdmissionOutcome, compute_strongest_child_aggregate_floor,
+    mark_borrow_cap_enforced_by_guard, recompute_plan_approval_eligibility, reconcile_positions,
+    validate_rewrite_witness, validate_rewrite_witness_against_nodes,
 };
 use proptest::prelude::{ProptestConfig, any, proptest};
 use smallvec::{SmallVec, smallvec};
+
+mod test_guard_abi {
+    use super::sol;
+
+    sol! {
+        struct AaveHealthCheck {
+            address pool;
+            address account;
+            uint256 minHealthFactor;
+            uint256 maxTotalDebtBase;
+        }
+        struct CompoundLiquidityCheck {
+            address comptroller;
+            address account;
+            uint256 minLiquidity;
+            uint256 maxShortfall;
+        }
+        struct DebtTokenCapCheck {
+            address debtToken;
+            address account;
+            uint256 maxDebtBalance;
+        }
+        function assertLendingInvariants(
+            AaveHealthCheck[] aaveChecks,
+            CompoundLiquidityCheck[] compoundChecks,
+            DebtTokenCapCheck[] debtCaps
+        ) external view;
+        function assertDeadline(uint256 deadline) external view;
+    }
+}
+
+fn build_synthetic_pre_lowering_attestations(
+    response: &hpm_domain::PlanResponse,
+    expires_at_unix_secs: u64,
+) -> Vec<VerifiedBundleAttestation> {
+    response
+        .dag
+        .atomic_bundles
+        .iter()
+        .map(|bundle| {
+            let block_ref = BlockRef {
+                chain: bundle.chain,
+                number: 100,
+                hash: B256::repeat_byte(0x01),
+                parent_hash: B256::repeat_byte(0x02),
+                state_root: B256::repeat_byte(0x03),
+                timestamp: 1_795_000_000,
+            };
+            let mandate_hash = B256::repeat_byte(0xAA);
+            let cert = SimulationCertificate::new_authenticated(
+                bundle.execution_id,
+                block_ref,
+                mandate_hash,
+                expires_at_unix_secs,
+                B256::repeat_byte(0xBB),
+            );
+            VerifiedBundleAttestation {
+                bundle_id: bundle.bundle_id,
+                lowered_execution_id: ExecutionId(bundle.execution_id),
+                lowered_calldata_hash: bundle.calldata_hash,
+                expected_approval_digest: cert.approval_digest,
+                block_ref,
+                mandate_hash,
+                expires_at_unix_secs,
+                certificate: cert,
+            }
+        })
+        .collect()
+}
+
+fn attach_concrete_lowered_attestations(
+    response: &mut hpm_domain::PlanResponse,
+    seed_byte: u8,
+    expires_at_unix_secs: u64,
+) -> Vec<VerifiedBundleAttestation> {
+    response.simulations.clear();
+    let mut attestations = Vec::with_capacity(response.dag.atomic_bundles.len());
+    for bundle in &mut response.dag.atomic_bundles {
+        let mut eid_bytes = [seed_byte; 32];
+        if let Some(prefix) = eid_bytes.get_mut(0..4) {
+            prefix.copy_from_slice(&bundle.bundle_id.to_be_bytes());
+        }
+        let mut cd_bytes = [seed_byte.wrapping_add(1); 32];
+        if let Some(prefix) = cd_bytes.get_mut(0..4) {
+            prefix.copy_from_slice(&bundle.bundle_id.to_be_bytes());
+        }
+        let lowered_execution_id = ExecutionId(B256::from(eid_bytes));
+        let lowered_calldata_hash = B256::from(cd_bytes);
+        bundle.execution_id = lowered_execution_id.0;
+        bundle.calldata_hash = lowered_calldata_hash;
+        response.simulations.push(BundleSimulationRef {
+            bundle_id: bundle.bundle_id,
+            execution_id: lowered_execution_id.0,
+            passed: true,
+        });
+        let block_ref = BlockRef {
+            chain: bundle.chain,
+            number: 100,
+            hash: B256::repeat_byte(0x01),
+            parent_hash: B256::repeat_byte(0x02),
+            state_root: B256::repeat_byte(0x03),
+            timestamp: 1_795_000_000,
+        };
+        let mandate_hash = B256::repeat_byte(0xAA);
+        let certificate = SimulationCertificate::new_authenticated(
+            lowered_execution_id.0,
+            block_ref,
+            mandate_hash,
+            expires_at_unix_secs,
+            B256::repeat_byte(0xBB),
+        );
+        let expected_approval_digest = certificate.approval_digest;
+        attestations.push(VerifiedBundleAttestation {
+            bundle_id: bundle.bundle_id,
+            lowered_execution_id,
+            lowered_calldata_hash,
+            expected_approval_digest,
+            block_ref,
+            mandate_hash,
+            expires_at_unix_secs,
+            certificate,
+        });
+    }
+    attestations
+}
+
+fn encode_debt_cap_guard(
+    debt_token: Address,
+    account: Address,
+    max_debt: U256,
+) -> (Vec<u8>, PostConditionCommitment) {
+    let calldata = test_guard_abi::assertLendingInvariantsCall {
+        aaveChecks: Vec::new(),
+        compoundChecks: Vec::new(),
+        debtCaps: vec![test_guard_abi::DebtTokenCapCheck {
+            debtToken: debt_token,
+            account,
+            maxDebtBalance: max_debt,
+        }],
+    }
+    .abi_encode();
+    let commitment = PostConditionCommitment {
+        guard_address: address!("9999999999999999999999999999999999999999"),
+        mandatory_guard_call_index: 0,
+        checks_digest: PostConditionCommitment::compute_checks_digest(&calldata),
+        min_output_check_count: 0,
+        codehash_pin_count: 0,
+        health_check_count: 1,
+    };
+    (calldata, commitment)
+}
 
 const OWNER: Address = address!("1111111111111111111111111111111111111111");
 const OTHER_OWNER: Address = address!("2222222222222222222222222222222222222222");
@@ -564,7 +716,7 @@ fn pass2_netting_allows_checkpointed_flows_with_explicit_preserving_witness() {
         ("chk_sup", FlowNodeKind::Withdraw, FlowDirection::Supply),
         ("chk_dem", FlowNodeKind::Deposit, FlowDirection::Demand),
     ] {
-        let _ = arena
+        let idx = arena
             .push_vertex(make_vertex(
                 name,
                 kind,
@@ -582,6 +734,17 @@ fn pass2_netting_allows_checkpointed_flows_with_explicit_preserving_witness() {
                     checkpoint: CheckpointSensitivity::PreservedByWitness { proof },
                 },
             ))
+            .unwrap();
+        // M9: ScheduledOnchainCheckpoint requires strict directed causal precedence (claim -> obligation).
+        arena
+            .push_edge(FlowGraphEdge {
+                from: claim_idx,
+                to: idx,
+                kind: DependencyKind::ResourceOrder,
+                asset: None,
+                amount_raw: None,
+                base_value_raw: None,
+            })
             .unwrap();
     }
 
@@ -906,7 +1069,7 @@ fn build_cross_chain_fixture() -> Result<CrossChainFixture, FlowGraphError> {
         Some("safe"),
         FlowNodePayload::Generic,
     );
-    pre_safe.sender = OTHER_OWNER;
+    pre_safe.sender = ROUTER;
     pre_safe.pre_async_safety =
         PreAsyncSafetyFlags::new(PreAsyncSafetyFlags::ALL_FIVE_PRECONDITIONS);
     let safe_idx = arena.push_vertex(pre_safe)?;
@@ -955,9 +1118,11 @@ fn pass5_parallel_pre_async_cancels_bridges_and_enforces_5_preconditions() {
     let fx = build_cross_chain_fixture().unwrap();
     let mut cfg = FlowPlannerConfig::new(base_usdc());
     assert_eq!(cfg.async_strategy, AsyncExecutionStrategy::ParallelPreAsync);
-    cfg.reserved_native_gas_wei.insert(
-        (Chain::Base, OTHER_OWNER),
-        DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI,
+    cfg.reserved_native_gas_wei
+        .insert((Chain::Base, ROUTER), DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI);
+    cfg.observed_balances.insert(
+        (Chain::Base, ROUTER, AssetId::native(Chain::Base)),
+        DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI.saturating_mul(2),
     );
     let out = FlowPlanner::new(cfg).plan(fx.arena, Vec::new()).unwrap();
 
@@ -1114,41 +1279,43 @@ fn scale_250_positions_is_deterministic_and_json_roundtrips() {
     assert_eq!(out1.response.schema_version, SCHEMA_VERSION);
     assert_eq!(out1.response.plan_id, out2.response.plan_id);
     assert!(out1.ready_for_simulation);
-    // Blocker #2: can_approve MUST stay false until authenticated SimulationCertificates cover every bundle!
+    // Blocker B2: can_approve MUST stay false on pre-lowering bundles EVEN with synthetic attestations!
     assert!(!out1.response.can_approve);
-    let mut certs = Vec::new();
+    let pre_lowering_atts =
+        build_synthetic_pre_lowering_attestations(&out1.response, 1_795_000_300);
     for bundle in &out1.response.dag.atomic_bundles {
         out1.response.simulations.push(BundleSimulationRef {
             bundle_id: bundle.bundle_id,
             execution_id: bundle.execution_id,
             passed: true,
         });
-        certs.push(SimulationCertificate::new_authenticated(
-            bundle.execution_id,
-            BlockRef {
-                chain: bundle.chain,
-                number: 100,
-                hash: B256::repeat_byte(0x01),
-                parent_hash: B256::repeat_byte(0x02),
-                state_root: B256::repeat_byte(0x03),
-                timestamp: 1_795_000_000,
-            },
-            B256::repeat_byte(0xAA),
-            1_795_000_300,
-            B256::repeat_byte(0xBB),
-        ));
     }
-    // Bare `passed: true` without certificates MUST fail closed!
+    assert!(!recompute_plan_approval_eligibility(
+        &mut out1.response,
+        &pre_lowering_atts,
+        1_795_000_100
+    ));
+    assert!(!out1.response.can_approve);
+
+    // Concrete post-lowering ExecutionId + non-zero calldata_hash + external approval digest unlocks approval!
+    let atts = attach_concrete_lowered_attestations(&mut out1.response, 0x41, 1_795_000_300);
     assert!(!recompute_plan_approval_eligibility(
         &mut out1.response,
         &[],
         1_795_000_100
     ));
-    assert!(!out1.response.can_approve);
-    // Authenticated unexpired certificates unlock approval!
+    let mut bad_digest_atts = atts.clone();
+    if let Some(first) = bad_digest_atts.first_mut() {
+        first.expected_approval_digest = B256::repeat_byte(0xFF);
+    }
+    assert!(!recompute_plan_approval_eligibility(
+        &mut out1.response,
+        &bad_digest_atts,
+        1_795_000_100
+    ));
     assert!(recompute_plan_approval_eligibility(
         &mut out1.response,
-        &certs,
+        &atts,
         1_795_000_100
     ));
     assert!(out1.response.can_approve);
@@ -1310,7 +1477,16 @@ fn pass2_fc06_rejects_single_sided_vault_share_witness_and_verifies_erc4626_math
             },
         ))
         .unwrap();
-    let single_out = FlowPlanner::new(FlowPlannerConfig::new(usdc))
+    let mut cfg = FlowPlannerConfig::new(usdc);
+    cfg.pinned_vault_rates.insert(
+        (Chain::Base, VAULT),
+        PinnedVaultRate {
+            snapshot_block_hash: B256::repeat_byte(0x11),
+            total_assets: 1_000_000,
+            total_shares: 1_000_000,
+        },
+    );
+    let single_out = FlowPlanner::new(cfg.clone())
         .plan(single_arena, Vec::new())
         .unwrap();
     assert_eq!(
@@ -1318,7 +1494,7 @@ fn pass2_fc06_rejects_single_sided_vault_share_witness_and_verifies_erc4626_math
         0
     );
 
-    // Dual-sided matching exact ERC-4626 share-rate proof satisfies both floors and nets cleanly!
+    // Dual-sided matching pinned exact ERC-4626 share-rate proof satisfies both floors and nets cleanly!
     let mut dual_arena = FlowDagArena::new();
     for (name, kind, dir) in [
         ("v_s", FlowNodeKind::Withdraw, FlowDirection::Supply),
@@ -1341,9 +1517,7 @@ fn pass2_fc06_rejects_single_sided_vault_share_witness_and_verifies_erc4626_math
             ))
             .unwrap();
     }
-    let dual_out = FlowPlanner::new(FlowPlannerConfig::new(usdc))
-        .plan(dual_arena, Vec::new())
-        .unwrap();
+    let dual_out = FlowPlanner::new(cfg).plan(dual_arena, Vec::new()).unwrap();
     assert_eq!(dual_out.response.optimization_summary.netted_flows.len(), 1);
     let witness = dual_out.rewrite_witnesses.first().unwrap();
     assert_eq!(
@@ -1854,9 +2028,16 @@ fn pass2_fc06_rejects_degenerate_witness_tampered_entitlement_and_node_mismatch(
     let mut arena = FlowDagArena::new();
     let s_idx = arena.push_vertex(sup_node.clone()).unwrap();
     let c_idx = arena.push_vertex(dem_node.clone()).unwrap();
-    let out = FlowPlanner::new(FlowPlannerConfig::new(usdc))
-        .plan(arena, Vec::new())
-        .unwrap();
+    let mut cfg = FlowPlannerConfig::new(usdc);
+    cfg.pinned_vault_rates.insert(
+        (Chain::Base, vault),
+        PinnedVaultRate {
+            snapshot_block_hash: B256::repeat_byte(0xAA),
+            total_assets: 1_000_000,
+            total_shares: 1_000_000,
+        },
+    );
+    let out = FlowPlanner::new(cfg).plan(arena, Vec::new()).unwrap();
     let valid_w = out.rewrite_witnesses.first().unwrap().clone();
     assert!(validate_rewrite_witness(&valid_w).is_ok());
 
@@ -2715,42 +2896,45 @@ fn blocker2_e2e_hcl_compiled_bridge_preserves_1_to_1_boundary_ids_and_certificat
         vec![BoundaryId(1), BoundaryId(2)]
     );
 
-    // Certificate gate rejects bare `passed: true` summaries AND tampered/expired certificates!
-    let mut certs = Vec::new();
+    // Blocker B2: pre-lowering bundles MUST stay unapprovable even with synthetic attestations!
+    let pre_atts = build_synthetic_pre_lowering_attestations(&out.response, 1_795_000_300);
     for b in &out.response.dag.atomic_bundles {
         out.response.simulations.push(BundleSimulationRef {
             bundle_id: b.bundle_id,
             execution_id: b.execution_id,
             passed: true,
         });
-        certs.push(SimulationCertificate::new_authenticated(
-            b.execution_id,
-            BlockRef {
-                chain: b.chain,
-                number: 1,
-                hash: B256::repeat_byte(0x01),
-                parent_hash: B256::repeat_byte(0x02),
-                state_root: B256::repeat_byte(0x03),
-                timestamp: 1_795_000_000,
-            },
-            B256::repeat_byte(0xCC),
-            1_795_000_300,
-            B256::repeat_byte(0xDD),
-        ));
     }
+    assert!(!recompute_plan_approval_eligibility(
+        &mut out.response,
+        &pre_atts,
+        1_795_000_100
+    ));
+
+    // Concrete post-lowering bundles + external approval digest + unexpired timestamp pass!
+    let atts = attach_concrete_lowered_attestations(&mut out.response, 0x71, 1_795_000_300);
     assert!(!recompute_plan_approval_eligibility(
         &mut out.response,
         &[],
         1_795_000_100
     ));
+    let mut wrong_external_digest = atts.clone();
+    if let Some(first) = wrong_external_digest.first_mut() {
+        first.expected_approval_digest = B256::repeat_byte(0xFE);
+    }
     assert!(!recompute_plan_approval_eligibility(
         &mut out.response,
-        &certs,
+        &wrong_external_digest,
+        1_795_000_100
+    ));
+    assert!(!recompute_plan_approval_eligibility(
+        &mut out.response,
+        &atts,
         1_795_000_301
     ));
     assert!(recompute_plan_approval_eligibility(
         &mut out.response,
-        &certs,
+        &atts,
         1_795_000_100
     ));
 }
@@ -2841,12 +3025,13 @@ fn blocker2_pass5_bridge_consolidation_remaps_consumer_boundary_ids_without_orph
     assert_eq!(dst_bundle.required_boundaries, vec![BoundaryId(1)]);
 }
 
-#[test]
-fn major_m7_symbolic_borrow_cap_lifts_to_assert_and_blocks_until_onchain_guard_enforced() {
-    let usdc = base_usdc();
+fn build_symbolic_borrow_cap_arena(
+    usdc: AssetId,
+    cap: u64,
+) -> Result<(FlowDagArena, GraphIdx), String> {
     let mut graph = ActionGraph::new();
     let mut cap_bytes = vec![2u8];
-    cap_bytes.extend_from_slice(&U256::from(50_000u64).to_be_bytes::<32>());
+    cap_bytes.extend_from_slice(&U256::from(cap).to_be_bytes::<32>());
     let cap_lit = graph
         .push_node(make_ir_node(
             "cap_const",
@@ -2860,7 +3045,7 @@ fn major_m7_symbolic_borrow_cap_lifts_to_assert_and_blocks_until_onchain_guard_e
             None,
             None,
         ))
-        .unwrap();
+        .map_err(|err| format!("{err:?}"))?;
     let cap_val = graph
         .push_value(
             cap_lit,
@@ -2868,7 +3053,7 @@ fn major_m7_symbolic_borrow_cap_lifts_to_assert_and_blocks_until_onchain_guard_e
             Stage::Const,
             Availability::Const,
         )
-        .unwrap();
+        .map_err(|err| format!("{err:?}"))?;
     let assert_id = graph
         .push_node(make_ir_node(
             "assert_borrow_cap_usdc",
@@ -2882,11 +3067,16 @@ fn major_m7_symbolic_borrow_cap_lifts_to_assert_and_blocks_until_onchain_guard_e
             Some(ExecutionTarget::Weiroll),
             Some(BatchId(1)),
         ))
-        .unwrap();
+        .map_err(|err| format!("{err:?}"))?;
+    let arena = FlowDagArena::from_action_graph(&graph, ExecutionTarget::Weiroll, OWNER, EXECUTOR)
+        .map_err(|err| format!("{err:?}"))?;
+    Ok((arena, GraphIdx(assert_id.0)))
+}
 
-    let mut arena =
-        FlowDagArena::from_action_graph(&graph, ExecutionTarget::Weiroll, OWNER, EXECUTOR).unwrap();
-    let assert_idx = GraphIdx(assert_id.0);
+#[test]
+fn major_m7_symbolic_borrow_cap_lifts_to_assert_and_blocks_until_onchain_guard_enforced() {
+    let usdc = base_usdc();
+    let (mut arena, assert_idx) = build_symbolic_borrow_cap_arena(usdc, 50_000).unwrap();
     assert_eq!(
         arena.get(assert_idx).map(|v| v.kind),
         Some(FlowNodeKind::Assert)
@@ -2903,8 +3093,7 @@ fn major_m7_symbolic_borrow_cap_lifts_to_assert_and_blocks_until_onchain_guard_e
     let blocked = FlowPlanner::new(FlowPlannerConfig::new(usdc))
         .plan(arena.clone(), Vec::new())
         .unwrap();
-    assert!(!blocked.ready_for_simulation);
-    assert!(!blocked.response.can_approve);
+    assert!(!blocked.ready_for_simulation && !blocked.response.can_approve);
     assert!(
         blocked
             .response
@@ -2914,7 +3103,49 @@ fn major_m7_symbolic_borrow_cap_lifts_to_assert_and_blocks_until_onchain_guard_e
             .any(|d| d.code == DiagCode::E5002)
     );
 
-    mark_borrow_cap_enforced_by_guard(&mut arena, assert_idx).unwrap();
+    let usdc_addr = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let (valid_cd, valid_commit) = encode_debt_cap_guard(usdc_addr, OWNER, U256::from(50_000u64));
+    let mut bad_digest_commit = valid_commit.clone();
+    bad_digest_commit.checks_digest = B256::repeat_byte(0xEE);
+    let wrong_sel_cd = test_guard_abi::assertDeadlineCall {
+        deadline: U256::from(1_795_000_300u64),
+    }
+    .abi_encode();
+    let wrong_sel_commit = PostConditionCommitment {
+        checks_digest: PostConditionCommitment::compute_checks_digest(&wrong_sel_cd),
+        ..valid_commit.clone()
+    };
+    let (wrong_tok_cd, wrong_tok_commit) =
+        encode_debt_cap_guard(ROUTER, OWNER, U256::from(50_000u64));
+    let (wrong_acct_cd, wrong_acct_commit) =
+        encode_debt_cap_guard(usdc_addr, OTHER_OWNER, U256::from(50_000u64));
+    let (vacuous_cd, vacuous_commit) = encode_debt_cap_guard(usdc_addr, OWNER, U256::MAX);
+    let (over_cap_cd, over_cap_commit) =
+        encode_debt_cap_guard(usdc_addr, OWNER, U256::from(50_001u64));
+
+    for (cd, commit) in [
+        (&valid_cd, &bad_digest_commit),
+        (&wrong_sel_cd, &wrong_sel_commit),
+        (&wrong_tok_cd, &wrong_tok_commit),
+        (&wrong_acct_cd, &wrong_acct_commit),
+        (&vacuous_cd, &vacuous_commit),
+        (&over_cap_cd, &over_cap_commit),
+    ] {
+        assert!(matches!(
+            mark_borrow_cap_enforced_by_guard(&mut arena, assert_idx, usdc_addr, OWNER, commit, cd),
+            Err(FlowGraphError::BorrowCapGuardVerificationFailed { .. })
+        ));
+    }
+
+    mark_borrow_cap_enforced_by_guard(
+        &mut arena,
+        assert_idx,
+        usdc_addr,
+        OWNER,
+        &valid_commit,
+        &valid_cd,
+    )
+    .unwrap();
     let unblocked = FlowPlanner::new(FlowPlannerConfig::new(usdc))
         .plan(arena, Vec::new())
         .unwrap();
@@ -2998,10 +3229,212 @@ fn major_m9_fc06_rejects_unverified_checkpoint_node_and_insufficient_erc4626_rat
             ))
             .unwrap();
     }
-    let out_rate = FlowPlanner::new(FlowPlannerConfig::new(usdc))
+    let mut weak_cfg = FlowPlannerConfig::new(usdc);
+    weak_cfg.pinned_vault_rates.insert(
+        (Chain::Base, VAULT),
+        PinnedVaultRate {
+            snapshot_block_hash: B256::repeat_byte(0x22),
+            total_assets: 2_000_000,
+            total_shares: 1_000_000,
+        },
+    );
+    let out_rate = FlowPlanner::new(weak_cfg)
         .plan(bad_rate, Vec::new())
         .unwrap();
     assert_eq!(out_rate.response.optimization_summary.netted_flows.len(), 0);
+}
+
+#[test]
+fn major_m9_rejects_unpinned_mismatched_or_drifting_erc4626_vault_rate() {
+    let usdc = base_usdc();
+    let build_vault_arena = |proof: CheckpointInvarianceProof, amount: u128, min_out: u128| {
+        let mut arena = FlowDagArena::new();
+        for (name, kind, dir) in [
+            ("v_s", FlowNodeKind::Withdraw, FlowDirection::Supply),
+            ("v_d", FlowNodeKind::Deposit, FlowDirection::Demand),
+        ] {
+            let _ = arena
+                .push_vertex(make_vertex(
+                    name,
+                    kind,
+                    Chain::Base,
+                    Some(name),
+                    FlowNodePayload::TokenObligation {
+                        asset: usdc,
+                        direction: dir,
+                        amount,
+                        min_child_output: min_out,
+                        entitlement: EntitlementClass::VaultShare { vault: VAULT },
+                        checkpoint: CheckpointSensitivity::PreservedByWitness { proof },
+                    },
+                ))
+                .unwrap();
+        }
+        arena
+    };
+
+    let exact_proof = CheckpointInvarianceProof::Erc4626ExactShareRate {
+        vault: VAULT,
+        snapshot_block_hash: B256::repeat_byte(0x55),
+        total_assets: 1_000_000,
+        total_shares: 1_000_000,
+    };
+    // 1. Unpinned VaultShare rate (not present in FlowPlannerConfig::pinned_vault_rates) -> rejected!
+    let unpinned_out = FlowPlanner::new(FlowPlannerConfig::new(usdc))
+        .plan(build_vault_arena(exact_proof, 10_000, 9_900), Vec::new())
+        .unwrap();
+    assert_eq!(
+        unpinned_out
+            .response
+            .optimization_summary
+            .netted_flows
+            .len(),
+        0
+    );
+
+    // 2. Snapshot mismatch against pinned rate -> rejected!
+    let mut mismatch_cfg = FlowPlannerConfig::new(usdc);
+    mismatch_cfg.pinned_vault_rates.insert(
+        (Chain::Base, VAULT),
+        PinnedVaultRate {
+            snapshot_block_hash: B256::repeat_byte(0x99),
+            total_assets: 1_000_000,
+            total_shares: 1_000_000,
+        },
+    );
+    let mismatch_out = FlowPlanner::new(mismatch_cfg)
+        .plan(build_vault_arena(exact_proof, 10_000, 9_900), Vec::new())
+        .unwrap();
+    assert_eq!(
+        mismatch_out
+            .response
+            .optimization_summary
+            .netted_flows
+            .len(),
+        0
+    );
+
+    // 3. Pinned non-integral share ratio with rounding drift (10*2/3 => floor 6 != ceil 7) -> rejected!
+    let drift_proof = CheckpointInvarianceProof::Erc4626ExactShareRate {
+        vault: VAULT,
+        snapshot_block_hash: B256::repeat_byte(0x66),
+        total_assets: 3,
+        total_shares: 2,
+    };
+    let mut drift_cfg = FlowPlannerConfig::new(usdc);
+    drift_cfg.pinned_vault_rates.insert(
+        (Chain::Base, VAULT),
+        PinnedVaultRate {
+            snapshot_block_hash: B256::repeat_byte(0x66),
+            total_assets: 3,
+            total_shares: 2,
+        },
+    );
+    let drift_out = FlowPlanner::new(drift_cfg)
+        .plan(build_vault_arena(drift_proof, 10, 5), Vec::new())
+        .unwrap();
+    assert_eq!(
+        drift_out.response.optimization_summary.netted_flows.len(),
+        0
+    );
+}
+
+#[test]
+fn major_m9_rejects_parallel_downstream_or_wrong_account_checkpoint_claim() {
+    let usdc = base_usdc();
+    let run_case = |claim_owner: Address, edge_mode: u8| -> usize {
+        let mut arena = FlowDagArena::new();
+        let mut claim = make_vertex(
+            "chk_claim",
+            FlowNodeKind::Claim,
+            Chain::Base,
+            Some("chk"),
+            FlowNodePayload::GaugeClaim {
+                protocol: ProtocolId::AerodromeV2,
+                gauge: GAUGE,
+                reward_asset: usdc,
+            },
+        );
+        claim.sender = claim_owner;
+        claim.custody = Some(CustodyDomain {
+            chain: Chain::Base,
+            owner: claim_owner,
+            scope_tag: "treasury".to_owned(),
+        });
+        let claim_idx = arena.push_vertex(claim).unwrap();
+        let proof = CheckpointInvarianceProof::ScheduledOnchainCheckpoint {
+            gauge: GAUGE,
+            checkpoint_id: 7,
+            checkpoint_node: claim_idx,
+        };
+        let mut ob_nodes = Vec::new();
+        for (name, kind, dir) in [
+            ("s", FlowNodeKind::Withdraw, FlowDirection::Supply),
+            ("d", FlowNodeKind::Deposit, FlowDirection::Demand),
+        ] {
+            let idx = arena
+                .push_vertex(make_vertex(
+                    name,
+                    kind,
+                    Chain::Base,
+                    Some(name),
+                    FlowNodePayload::TokenObligation {
+                        asset: usdc,
+                        direction: dir,
+                        amount: 10_000,
+                        min_child_output: 10_000,
+                        entitlement: EntitlementClass::RewardCheckpointed {
+                            gauge: GAUGE,
+                            checkpoint_id: 7,
+                        },
+                        checkpoint: CheckpointSensitivity::PreservedByWitness { proof },
+                    },
+                ))
+                .unwrap();
+            ob_nodes.push(idx);
+        }
+        for idx in ob_nodes {
+            if edge_mode == 1 {
+                // Downstream claim (obligation -> claim) MUST be rejected!
+                arena
+                    .push_edge(FlowGraphEdge {
+                        from: idx,
+                        to: claim_idx,
+                        kind: DependencyKind::ResourceOrder,
+                        asset: None,
+                        amount_raw: None,
+                        base_value_raw: None,
+                    })
+                    .unwrap();
+            } else if edge_mode == 2 {
+                // Upstream claim (claim -> obligation)
+                arena
+                    .push_edge(FlowGraphEdge {
+                        from: claim_idx,
+                        to: idx,
+                        kind: DependencyKind::ResourceOrder,
+                        asset: None,
+                        amount_raw: None,
+                        base_value_raw: None,
+                    })
+                    .unwrap();
+            }
+        }
+        FlowPlanner::new(FlowPlannerConfig::new(usdc))
+            .plan(arena, Vec::new())
+            .unwrap()
+            .response
+            .optimization_summary
+            .netted_flows
+            .len()
+    };
+
+    // 1. Parallel/unordered claim (no edge to obligations) -> rejected!
+    assert_eq!(run_case(OWNER, 0), 0);
+    // 2. Downstream claim (obligations -> claim) -> rejected!
+    assert_eq!(run_case(OWNER, 1), 0);
+    // 3. Upstream claim under a different custody account -> rejected!
+    assert_eq!(run_case(OTHER_OWNER, 2), 0);
 }
 
 #[test]
@@ -3137,6 +3570,10 @@ fn major_m12_bridge_cancellation_blocks_entitlements_and_admission_verifies_gas_
     let mut cfg = FlowPlannerConfig::new(usdc_base);
     cfg.reserved_native_gas_wei
         .insert((Chain::Base, ROUTER), DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI);
+    cfg.observed_balances.insert(
+        (Chain::Base, ROUTER, AssetId::native(Chain::Base)),
+        DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI.saturating_mul(2),
+    );
     let adm_out = FlowPlanner::new(cfg).plan(adm, Vec::new()).unwrap();
     assert_eq!(adm_out.arena.get(no_gas_idx).map(|v| v.wave), Some(1));
     assert!(adm_out.pre_async_decisions.iter().any(|d| {
@@ -3147,6 +3584,129 @@ fn major_m12_bridge_cancellation_blocks_entitlements_and_admission_verifies_gas_
     assert!(adm_out.pre_async_decisions.iter().any(|d| {
         d.node == borrow_idx
             && (d.missing_preconditions_mask & PreAsyncSafetyFlags::SAFE_IF_SOURCE_FAILS) != 0
+    }));
+}
+
+fn push_pre_async_candidate(
+    arena: &mut FlowDagArena,
+    label: &str,
+    kind: FlowNodeKind,
+    sender: Address,
+    risk_lock: Option<ResourceKey>,
+) -> Result<GraphIdx, FlowGraphError> {
+    let mut v = make_vertex(
+        label,
+        kind,
+        Chain::Base,
+        Some(label),
+        FlowNodePayload::Generic,
+    );
+    v.sender = sender;
+    v.pre_async_safety = PreAsyncSafetyFlags::new(PreAsyncSafetyFlags::ALL_FIVE_PRECONDITIONS);
+    if let Some(key) = risk_lock {
+        v.resources.push(ResourceAccess {
+            key,
+            mode: AccessMode::Write,
+        });
+    }
+    arena.push_vertex(v)
+}
+
+#[test]
+fn major_m12_enforces_explicit_gas_reservation_balance_cover_and_fixed_point_conflicts() {
+    let usdc_eth = eth_usdc();
+    let usdc_base = base_usdc();
+    let base_native = AssetId::native(Chain::Base);
+    let shared_risk = ResourceKey::ProtocolRiskAccount {
+        chain: Chain::Base,
+        owner: OWNER,
+        protocol: ProtocolId::AaveV3,
+        market: B256::repeat_byte(0x07),
+    };
+
+    let mut arena = FlowDagArena::new();
+    let _ = arena
+        .push_vertex(make_bridge_leg(
+            "br",
+            Some("p_br"),
+            Chain::EthereumMainnet,
+            Chain::Base,
+            usdc_eth,
+            usdc_base,
+            5_000,
+            4_950,
+            IntermediateYieldRequirement::None,
+        ))
+        .unwrap();
+
+    let low_sender = address!("7777777777777777777777777777777777777777");
+    let mut gas_fail_nodes = Vec::new();
+    for (lbl, sender) in [
+        ("raw_bal_only", OTHER_OWNER),
+        ("uncovered_reserve", GAUGE),
+        ("below_floor", low_sender),
+    ] {
+        gas_fail_nodes.push(
+            push_pre_async_candidate(&mut arena, lbl, FlowNodeKind::Deposit, sender, None).unwrap(),
+        );
+    }
+    let bad_idx = push_pre_async_candidate(
+        &mut arena,
+        "indep_deferred_borrow",
+        FlowNodeKind::Borrow,
+        VAULT,
+        Some(shared_risk),
+    )
+    .unwrap();
+    let good_idx = push_pre_async_candidate(
+        &mut arena,
+        "indep_conflicting_deposit",
+        FlowNodeKind::Deposit,
+        ROUTER,
+        Some(shared_risk),
+    )
+    .unwrap();
+
+    let mut cfg = FlowPlannerConfig::new(usdc_base);
+    cfg.observed_balances.insert(
+        (Chain::Base, OTHER_OWNER, base_native),
+        DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI.saturating_mul(10),
+    );
+    cfg.reserved_native_gas_wei
+        .insert((Chain::Base, GAUGE), DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI);
+    cfg.reserved_native_gas_wei.insert(
+        (Chain::Base, low_sender),
+        DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI.saturating_sub(1),
+    );
+    cfg.observed_balances.insert(
+        (Chain::Base, low_sender, base_native),
+        DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI.saturating_mul(5),
+    );
+    for sender in [VAULT, ROUTER] {
+        cfg.reserved_native_gas_wei
+            .insert((Chain::Base, sender), DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI);
+        cfg.observed_balances.insert(
+            (Chain::Base, sender, base_native),
+            DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI.saturating_mul(5),
+        );
+    }
+
+    let out = FlowPlanner::new(cfg).plan(arena, Vec::new()).unwrap();
+    for idx in gas_fail_nodes {
+        assert_eq!(out.arena.get(idx).map(|v| v.wave), Some(1));
+        assert!(out.pre_async_decisions.iter().any(|d| {
+            d.node == idx
+                && (d.missing_preconditions_mask & PreAsyncSafetyFlags::HAS_RESERVED_NATIVE_GAS)
+                    != 0
+        }));
+    }
+    assert_eq!(out.arena.get(bad_idx).map(|v| v.wave), Some(1));
+    assert_eq!(out.arena.get(good_idx).map(|v| v.wave), Some(1));
+    assert!(out.pre_async_decisions.iter().any(|d| {
+        d.node == good_idx
+            && (d.missing_preconditions_mask
+                & PreAsyncSafetyFlags::DISJOINT_NONCE_ALLOWANCE_COOLDOWN)
+                != 0
     }));
 }
 

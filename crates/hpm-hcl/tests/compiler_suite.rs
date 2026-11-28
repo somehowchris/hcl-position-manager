@@ -3487,6 +3487,40 @@ call "cons" {{
     Ok(())
 }
 
+#[test]
+fn eval_env_supports_public_struct_literal_construction_and_abi_ref() -> TestResult {
+    // Regression proof that `EvalEnv` exposes only its 7 documented public fields (no `pub(crate)`
+    // fields breaking external struct literals) while `CompiledContract::abi_ref()` borrows `&JsonAbi`.
+    let env = hpm_hcl::EvalEnv {
+        assets: BTreeMap::new(),
+        inputs: BTreeMap::new(),
+        locals: BTreeMap::new(),
+        positions: BTreeMap::new(),
+        reads: BTreeMap::new(),
+        action_outputs: BTreeMap::new(),
+        bindings: BTreeMap::new(),
+    };
+    ensure!(
+        env.assets.is_empty() && env.action_outputs.is_empty(),
+        "empty EvalEnv literal must have empty maps"
+    );
+
+    let hcl = symbolic_abi_contract_decl();
+    let out = compile_str("abi_ref_check.hcl", hcl, None, &CompileOptions::default());
+    let prog = out
+        .program
+        .ok_or_else(|| format!("expected valid contract compile: {:?}", out.diagnostics))?;
+    let contract = prog
+        .contracts
+        .get("abi_wire")
+        .ok_or("expected compiled contract `abi_wire`")?;
+    ensure!(
+        contract.abi_ref().function("getByte").is_some(),
+        "CompiledContract::abi_ref() must borrow parsed JsonAbi without cloning"
+    );
+    Ok(())
+}
+
 // ============================================================================
 // 9. Total Panic-Free Parsing & Rendering Fuzz Proof (`proptest`)
 // ============================================================================
