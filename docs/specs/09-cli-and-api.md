@@ -171,26 +171,27 @@ Supports BOTH **current fleet inspection** across hundreds of nested positions A
 
 ### 3.3 Pre-Execution Safety Screen & CLI/TUI Visual Parity (Mandatory Gate)
 
-Every value-moving execution MUST render this exact 6-section layout matching the **Glacier Ledger** visual grammar (`10-ui-ux-design-system.md`):
-- **Shared Glyph Grammar**: `●` succeeded/sealed, `○` not started, `◌` queued, `◉` live, `⏸` awaiting approval, `◐` incomplete/unpriced, `⊘` skipped, `▲` caution, `■` reverted/failed, `⬣` critical anomaly (`DO NOT SIGN`), `◆`/`◇` cross-chain bridge checkpoints, `⟦ ⟧` atomic bundle lock-brackets, `┊` ordering-only edge, `═` atomic boundary rails.
-- **Terminal Color Parity**: 24-bit Truecolor maps directly to Basalt Dark OKLCH tokens; 16-color ANSI maps `signal -> bright cyan (96)`, `gain -> cyan`, `loss -> yellow`, `critical -> reverse-video bold red + ⬣ + "DO NOT SIGN"`. Under `NO_COLOR=1`, glyphs and box-drawing rails carry 100% of state without color. Adaptive column layouts support both `80`-col and `120`-col terminals.
+Every value-moving execution MUST render this exact 6-section layout matching the **Glacier Ledger** visual grammar ([10-ui-ux-design-system.md](10-ui-ux-design-system.md)):
+- **Shared Glyph Grammar (CLI/TUI Terminal Equivalents of Web SVG `<StatusGlyph>`)**: `●` succeeded/sealed, `○` not started, `◌` queued, `◉` live, `⏸` awaiting approval, `◐` incomplete/unpriced, `⊘` skipped, `▲` caution, `■` reverted/failed, `⬣` hazard glyph / critical anomaly (`DO NOT SIGN`), `◆`/`◇` cross-chain bridge checkpoints, `⟦ ⟧` atomic bundle lock-brackets, `┊` ordering-only edge, `═` atomic boundary rails. *(On the web, `10-ui-ux-design-system.md` §4.2 renders custom inline SVG `<StatusGlyph>` icons rather than Unicode pictographs; these Unicode glyphs are strictly for the CLI/TUI.)*
+- **Terminal Color Parity**: 24-bit Truecolor maps directly to Basalt Dark OKLCH tokens; **16-color ANSI** maps `signal -> bright cyan (96)`, **`gain -> default foreground (uncolored; glyph + '+' carries polarity, avoiding 16-color cyan/bright-cyan collision with signal)`**, `loss -> yellow`, `critical -> reverse-video bold red + ⬣ + "DO NOT SIGN"`. Under `NO_COLOR=1`, glyphs and box-drawing rails carry 100% of state without color. Adaptive column layouts support both `80`-col and `120`-col terminals.
+- **Strict Denomination & Minus Parity**: Every base-currency figure explicitly states the active `base_currency` (e.g., `USDC` — NEVER mixed `$` symbols alongside `USDC`) and uses explicit `+` or true Unicode minus `−` (`U+2212`).
 
 ```text
 ╭─ HPM PRE-EXECUTION SAFETY GATE ─────────────────────────────────────────── [SIMULATED: LOCAL REVM] ─╮
 │ Plan: pln_9f3a...c81e  │ Backend: Weiroll + Makina Policy  │ Async Mode: parallel_pre_async (DEFAULT)│
 │ Pins: Mainnet #21,402,881 · Base #24,891,104               │ Base Currency: USDC (6 dec)             │
 ├─ 1. NET ASSET FLOWS (IN / OUT) ─────────────────────────────────────────────────────────────────────┤
-│ DIR        CHAIN     ASSET         FORMATTED (RAW)             ONCHAIN MARK      REALIZABLE UNWIND  │
-│ [-] OUT    Mainnet   WETH          -12.500000 WETH             -$42,660.56       -$42,660.56        │
-│ [+] IN     Base      PT-wstETH     +11.428100 PT-aBasWstETH    +$42,589.12       +$42,418.40        │
-│ [+] IN     Base      AERO (inc)    +148.200000 AERO            +$214.89          +$212.10           │
+│ DIR        CHAIN     ASSET         FORMATTED (RAW)             ONCHAIN MARK         REALIZABLE UNWIND│
+│ [−] OUT    Mainnet   WETH          −12.500000 WETH             −42,660.56 USDC      −42,660.56 USDC  │
+│ [+] IN     Base      PT-wstETH     +11.428100 PT-aBasWstETH    +42,589.12 USDC      +42,418.40 USDC  │
+│ [+] IN     Base      AERO (inc)    +148.200000 AERO            +214.89 USDC         +212.10 USDC     │
 ├─ 2. DUAL VALUATION & EXECUTION FRICTION (BASE: USDC) ───────────────────────────────────────────────┤
-│ Onchain Accounting Mark Delta    :  +$143.45  (+33.6 bps vs input)                                  │
-│ Realizable Swap Unwind Delta     :  -$30.06   (-7.0 bps net after exit slippage & gas)              │
-│ ▸ Market Inefficiency / Spread   :  $173.51   (40.7 bps)  [████████░░░░░░░░]  NORMAL (< 100 bps)    │
-│ ▸ Gas Cost (L1 + Base L2)        :  $4.82     (184,220 gas @ 12.4 gwei + 0.008 gwei)                │
-│ ▸ Bridge Fee (Across v3)         :  $6.40     (est. arrival: 18s p50 / 65s p95)                     │
-│ ▸ DAG Optimization Savings       :  +$41.20   (3 swaps merged; $18,400 netted at 0 bps)             │
+│ Onchain Accounting Mark Delta    :  +143.45 USDC  (+33.6 bps vs input)                              │
+│ Realizable Swap Unwind Delta     :  −30.06 USDC   (−7.0 bps net after exit slippage & gas)          │
+│ ▸ Market Inefficiency / Spread   :  173.51 USDC   (40.7 bps)  [████████░░░░░░░░]  NORMAL (< 100 bps)│
+│ ▸ Gas Cost (L1 + Base L2)        :  4.82 USDC     (184,220 gas @ 12.4 gwei + 0.008 gwei)            │
+│ ▸ Bridge Fee (Across v3)         :  6.40 USDC     (est. arrival: 18s p50 / 65s p95)                 │
+│ ▸ DAG Optimization Savings       :  +41.20 USDC   (3 swaps merged; 18,400.00 USDC netted at 0 bps)  │
 ├─ 3. SCAM / DRAIN & INVARIANT GUARD ─────────────────────────────────────────────────────────────────┤
 │ [✓ PASS] Contract Codehash Integrity : 7/7 targets match contracts/manifest.toml onchain codehashes │
 │ [✓ PASS] Drain Protection Guard      : Worst-case loss 7.0 bps <= policy cap 250.0 bps              │
@@ -422,7 +423,10 @@ pub enum InefficiencyStatus {
 pub struct SignedBaseAmountDto {
     pub denom: String,
     /// Signed exact smallest base-unit integer string (zero floats).
+    /// Canonical input for Web UI formatting via `Intl.NumberFormat` v3 string input (`SPEC-10` §4.3).
     pub raw_signed: String,
+    /// Preformatted display string reserved strictly for CLI output and CSV/JSON exports
+    /// (Web UI formats client/SSR from `raw_signed` + cookie locale to prevent hydration mismatch).
     pub display: String,
 }
 
@@ -501,12 +505,14 @@ pub struct PositionNode {
 ### 4.5 Real-Time Streaming (SSE Primary + WebSocket Editor Channel)
 
 1. **SSE (`GET /api/v1/events/stream`)**:
-   - Resumable via `Last-Event-ID`, query scoped (`?run_id=...&plan_id=...&address=...`), bounded `1024`-event ring buffer (`stream.resync_required` emitted on lag).
-   - Typed events: `indexer.progress`, `history.backfill_progress` (`address`, `completed_checkpoints`, `total_checkpoints`, `current_block`, `eta_sec`), `simulation.progress`, `simulation.completed`, `execution.bundle_status`, `bridge.arrival_poll`, `boundary.resim_ready`, `portfolio.updated`, `heartbeat` (15s).
+   - **Wire & Proxy Contract**: Emits monotonic numeric `id:` sequence numbers for resumable `Last-Event-ID` reconnects, query-scoped (`?run_id=...&plan_id=...&address=...`), backed by a bounded `1024`-event ring buffer (`stream.resync_required` emitted on lag). Both `hpm-api` and Next.js proxy `/api/hpm/[...path]` MUST disable response buffering (`Cache-Control: no-cache`, `X-Accel-Buffering: no`) and emit `15s` `heartbeat` frames.
+   - **Web UI Store Contract (`apps/web/src/live/sse-store.ts`)**: Single shared `EventSource` per browser tab; incoming frames are merged per topic with `requestAnimationFrame` coalescing and exposed via fine-grained `useSyncExternalStore` selectors (preventing whole-tree React re-renders). Receipt of `stream.resync_required` invalidates the affected TanStack Query cache keys cleanly.
+   - **Typed Events**: `indexer.progress`, `history.backfill_progress` (`address`, `completed_checkpoints`, `total_checkpoints`, `current_block`, `eta_sec` — drives the determinate Fraction Progress Header and progressive curve rendering on `/analytics/history`), `simulation.progress`, `simulation.completed`, `execution.bundle_status`, `bridge.arrival_poll`, `boundary.resim_ready`, `portfolio.updated`, `heartbeat` (15s).
+   - **Historical Checkpoint Pin Contract**: `GET /api/v1/portfolio/snapshot?at_timestamp=<unix_secs>` resolves a pinned historical timestamp into per-chain `{chain_id -> {block_number, block_hash}}` `block_refs` so the `/analytics/history` Strata drilldown loads an exact multi-chain snapshot only on explicit Pin (never on hover).
 2. **WebSocket (`GET /api/v1/ws`)**:
    - Dedicated low-latency HCL Editor live check (`<30ms` Stage 1 `DiagnosticEnvelope` updates), quick-fix preview, and ABI signature hover. Capped at `1 MiB` frame size + per-connection rate limiter.
 
-### 4.6 Zero-Drift OpenAPI -> TypeScript Codegen Pipeline
+### 4.6 Zero-Drift OpenAPI -> TypeScript Codegen & Golden UI Fixture Pipeline
 
 ```text
 crates/hpm-domain + crates/hpm-api (#[derive(ToSchema)] & #[utoipa::path])
@@ -519,6 +525,23 @@ packages/api-client/src/schema.d.ts + openapi-fetch + TanStack Query v5 hooks
   ▼
 apps/web (Next.js App Router — zero hand-written DTOs, zero `any`, zero drift)
 ```
+
+#### 4.6.1 Deterministic UI Fixture Catalog (`cargo xtask emit-ui-fixtures`)
+
+To prove 1:1 Rust -> Web DTO parity and eliminate test scaffolding from `apps/web/src/`, `cargo xtask emit-ui-fixtures` executes real Rust serialization paths (`hpm-domain`, `hpm-flow`, `hpm-sim`, `hpm-accounting`) to emit deterministic golden JSON files into `apps/web/tests/fixtures/*.json`, validated against `packages/api-client/openapi.json` and served at the network layer (`page.route('/api/hpm/**')` / MSW) in Playwright `ux:render`, `ux:visual`, and `ux:evidence`:
+
+| Fixture File | Domain Scenario Covered |
+|---|---|
+| `plan-clean.json` & `plan-cautions.json` | Tier 1 clean Ready-to-Sign (`armed-sign` glow + Seal) vs. Tier 2 warning/high-value (6-char digest suffix) |
+| `plan-critical-unlimited-approval.json` | `blocks_approval: true` unlimited ERC-20 approval -> page-level Garnet Hazard Slab |
+| `plan-critical-unexpected-outflow.json` | `blocks_approval: true` unexpected recipient outflow -> page-level Garnet Hazard Slab |
+| `plan-expired-certificate.json` | Expired `SimulationCertificate` -> Sign disabled, `Re-simulate` primary |
+| `plan-incomplete-exits.json` | `ValuationOutcome::{Unpriced, Locked, NoExecutableRoute}` -> `—` + `unpriced` / `"exit unavailable"`, `≥` totals |
+| `plan-async-parallel.json` & `plan-async-sequential.json` | Cross-chain `ParallelPreAsync` (default) vs `SequentialSourceFirst` with `AsyncBoundary` checkpoints |
+| `strata-4layer-lookthrough.json` | 4-layer nested `WETH -> wstETH -> Aerodrome/Beefy -> Pendle` with `is_look_through_only = true` anti-double-count proof |
+| `dag-10.json`, `dag-50.json`, `dag-200.json` | Rail Map layout stability, crossings regression, and zoom-tier legibility benchmarks |
+| `portfolio-1000-fleet.json` | Virtualized 1,000-position Ledger Wall (`INP < 200ms`, `p95 < 16.7ms`) |
+| `history-90d-multichain.json` | 90-day multi-chain history with deposits/withdrawals (Net Contributions), `Unpriced` gaps (no interpolation), Exit Gap strip, and Reconciliation CSV/JSON parity |
 
 ### 4.7 OpenTelemetry Distributed Tracing & Metrics
 
