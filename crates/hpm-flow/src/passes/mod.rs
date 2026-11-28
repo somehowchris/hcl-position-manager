@@ -161,10 +161,26 @@ fn write_checkpoint(w: &mut CanonicalWriter, status: CheckpointSensitivity) {
         CheckpointSensitivity::RequiresOnchainCheckpoint { checkpoint_tag } => {
             w.write_u8(1).write_b256(checkpoint_tag);
         }
-        CheckpointSensitivity::PreservedByWitness { proof_digest } => {
-            w.write_u8(2).write_b256(proof_digest);
+        CheckpointSensitivity::PreservedByWitness { proof } => {
+            w.write_u8(2).write_b256(proof.canonical_digest());
         }
     }
+}
+
+/// Whether a Pass 3 swap consolidation was justified by a real pinned joint quote vs a
+/// non-executable dry-run isolated-sum estimate (`M10`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed Pass 3 quote provenance distinguishing executable quotes from dry-run estimates"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwapQuoteProvenance {
+    /// Backed by an explicit pinned joint swap quote (`SwapMergePolicy::ExplicitQuotes`).
+    PinnedJointQuote,
+    /// Produced by `SimulatedConservativeEstimate` (strictly dry-run / non-executable; blocks
+    /// simulation readiness and operator approval with `E6001`).
+    DryRunIsolatedEstimateOnly,
 }
 
 /// Audit record for a Pass 3 consolidated multi-position swap node.
@@ -192,6 +208,8 @@ pub struct SwapConsolidation {
     pub rounding_remainder: u128,
     /// Gas units saved relative to isolated swap execution.
     pub gas_saved_units: u64,
+    /// Quote provenance (`DryRunIsolatedEstimateOnly` keeps plan strictly non-approvable).
+    pub quote_provenance: SwapQuoteProvenance,
 }
 
 /// Quote input used by Pass 3 to evaluate joint vs. isolated swap optimality (`SPEC-02 §2.3`).
@@ -259,6 +277,10 @@ pub struct PreAsyncDecision {
     pub reason: String,
 }
 
+/// Default minimum verified destination native gas reserve (`0.001 ETH` in wei) required for
+/// `ParallelPreAsync` Wave 0 admission (`M12`).
+pub const DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI: u128 = 1_000_000_000_000_000;
+
 /// Configuration parameters governing the 5-pass Flow DAG optimizer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowPlannerConfig {
@@ -271,6 +293,11 @@ pub struct FlowPlannerConfig {
     /// Observed wallet balances `(Chain, Owner, AssetId) -> balance` for Pass 4 `E6005` & Pass 5
     /// pre-existing destination inventory verification.
     pub observed_balances: BTreeMap<(Chain, Address, AssetId), u128>,
+    /// Explicitly reserved destination native gas balances `(Chain, Sender) -> wei` verified by
+    /// Pass 5 `ParallelPreAsync` admission (`M12` — never trusting bare caller flags!).
+    pub reserved_native_gas_wei: BTreeMap<(Chain, Address), u128>,
+    /// Minimum required reserved destination native gas in wei for Wave 0 admission.
+    pub min_pre_async_gas_reserve_wei: u128,
     /// Conservative assumed DEX fee/impact saved (in bps) on Pass 2 netted volume.
     pub assumed_netting_fee_bps: u32,
     /// Pass 3 swap merge quote evaluation policy (defaults to fail-closed `ExplicitQuotes`).
@@ -291,6 +318,8 @@ impl FlowPlannerConfig {
             base_currency,
             zero_reset_tokens,
             observed_balances: BTreeMap::new(),
+            reserved_native_gas_wei: BTreeMap::new(),
+            min_pre_async_gas_reserve_wei: DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI,
             assumed_netting_fee_bps: 30,
             swap_merge_policy: SwapMergePolicy::default(),
             primary_source_chain: None,
@@ -317,6 +346,9 @@ pub struct OptimizationAccumulator {
     pub merged_swap_groups: u32,
     /// Detailed records of Pass 3 swap consolidations.
     pub swap_consolidations: Vec<SwapConsolidation>,
+    /// Set `true` iff any Pass 3 consolidation used `SimulatedConservativeEstimate` (dry-run only;
+    /// forces `ready_for_simulation = false` and `can_approve = false` per `M10`).
+    pub used_unquoted_swap_estimate: bool,
     /// Count of eliminated bidirectional/consolidated/round-trip bridges (Pass 5).
     pub eliminated_bridges_count: u32,
     /// Estimated total EVM gas units saved across all passes.

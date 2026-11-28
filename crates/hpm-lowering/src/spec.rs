@@ -231,6 +231,16 @@ pub enum CallArg {
         /// Pinning policy for Makina bitmap construction (must be `Pinned`).
         mutability: ArgMutability,
     },
+    /// Already-ABI-encoded dynamic tuple/array tail bytes (32-byte word aligned, excluding the
+    /// outer head offset pointer) for typed Solidity structs/arrays such as `PostConditionBundle`.
+    AbiEncodedDynamicTail {
+        /// Canonical ABI-encoded dynamic tuple or array body (`len % 32 == 0`).
+        data: Bytes,
+        /// Security role.
+        role: CallArgRole,
+        /// Pinning policy (MUST be `ArgMutability::Pinned`).
+        mutability: ArgMutability,
+    },
     /// Runtime `InTx` return value wired from an earlier call inside the same atomic bundle.
     RuntimeReturn {
         /// Zero-based index of the earlier call in `LoweringRequest::calls`.
@@ -349,6 +359,25 @@ pub enum SafeErc20ReturnPolicy {
     /// Explicitly opt-in: record every direct ERC-20 sub-call in warnings/manifest so simulation
     /// and post-call verification strictly decode `Result[]` and reject `false`/unexpected-empty returns.
     RecordManifestForPostVerification,
+}
+
+/// Policy governing unpinned `MutableBounded` slots and numeric `RuntimeReturn` values (`M2` / `FC-03`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed policy controlling on-chain bound enforcement for mutable/runtime slots"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnpinnedSlotPolicy {
+    /// Default fail-closed (`M2`): unpinned `MutableBounded` slots and numeric `RuntimeReturn`
+    /// arguments are ONLY permitted when the same atomic bundle seals a 100%-pinned terminal
+    /// `HpmPostConditionGuard` enforcing at least one decoded economic bound (`balanceFloors`,
+    /// `maxSpends`, `balanceDeltas`, `aaveHealthChecks`, `compoundLiquidityChecks`, or `debtTokenCaps`).
+    #[default]
+    RequirePinnedOnchainGuardBound,
+    /// Strictest mode: reject ALL unpinned `MutableBounded` slots (every slot MUST be `Pinned` in
+    /// the Makina Merkle bitmap!).
+    PinAllSlotsInBitmap,
 }
 
 /// Policy governing mandatory terminal `HpmPostConditionGuard` inclusion (`FC-10`).
@@ -689,6 +718,8 @@ pub struct LoweringPolicy {
     pub erc20_return_policy: SafeErc20ReturnPolicy,
     /// Policy requiring a terminal atomic `HpmPostConditionGuard` call on state-changing bundles.
     pub post_condition_guard_policy: PostConditionGuardPolicy,
+    /// Policy governing unpinned `MutableBounded` slots and numeric `RuntimeReturn` enforcement (`M2`).
+    pub unpinned_slot_policy: UnpinnedSlotPolicy,
     /// Non-standard tokens requiring zero-first `approve(spender, 0)` reset.
     pub zero_reset_tokens: BTreeSet<(Chain, Address)>,
     /// Known non-standard void-returning ERC-20 tokens (e.g. Mainnet USDT) for which empty
@@ -712,6 +743,7 @@ impl Default for LoweringPolicy {
             optional_claim_policy: OptionalClaimPolicy::RejectAllAllowFailure,
             erc20_return_policy: SafeErc20ReturnPolicy::RequireWrapperOrExplicitCheck,
             post_condition_guard_policy: PostConditionGuardPolicy::MandatoryForStateChanges,
+            unpinned_slot_policy: UnpinnedSlotPolicy::RequirePinnedOnchainGuardBound,
             zero_reset_tokens,
             void_return_erc20s,
         }

@@ -3,8 +3,10 @@
 //! Supports all 3 mutually exclusive HCL contract modes (`JsonAbi`, `RawBytecode`, `VerifiedHash`)
 //! and all 6 live `ProxyVerificationMode` architectures plus EIP-7702 delegated EOAs.
 
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use alloy_dyn_abi::{DynSolType, DynSolValue};
 use alloy_json_abi::{Function, JsonAbi, StateMutability};
@@ -23,7 +25,7 @@ use sha2::{Digest, Sha256};
 use smallvec::SmallVec;
 
 use crate::ast::{AstArena, BlockKind, BlockNode};
-use crate::eval::{ConstValue, EvalEnv, TypedValue, eval_expr};
+use crate::eval::{ConstValue, EvalEnv, EvalPayload, TypedValue, eval_expr};
 use crate::schema::{
     allowed_attrs_for_block, check_allowed_attributes, parse_b256_literal, parse_chain_slug,
     parse_checked_address, parse_selector_literal, require_single_label,
@@ -75,14 +77,25 @@ pub struct CompiledContract {
     pub address: Address,
     /// Mutually exclusive contract source mode (`JsonAbi` | `RawBytecode` | `VerifiedHash`).
     pub source: ContractSource,
-    /// Parsed `JsonAbi` (may be empty for Mode B `allow_raw_calldata = true` without signatures).
-    pub abi: JsonAbi,
+    /// Shared parsed `JsonAbi` (empty for Mode B `allow_raw_calldata = true` without signatures).
+    ///
+    /// Stored behind `Arc` so Mode C manifest resolution reuses `ContractRegistry`'s cached ABI
+    /// in `O(1)` without deep-cloning the ABI tree.
+    pub abi: Arc<JsonAbi>,
     /// Bound proxy verification policy.
     pub proxy_mode: ProxyVerificationMode,
     /// Canonical domain-separated commitment digest recorded in `ProgramIr::contract_digests`.
     pub commitment_digest: B256,
     /// Declaration source span.
     pub span: SourceSpan,
+}
+
+impl CompiledContract {
+    /// Borrows the underlying [`JsonAbi`] without cloning.
+    #[must_use]
+    pub fn abi_ref(&self) -> &JsonAbi {
+        &self.abi
+    }
 }
 
 /// Context distinguishing read-only `read` blocks (`E3006` gate) from state-mutating `call` blocks.
@@ -212,17 +225,17 @@ fn resolve_mode_a(
     env: &EvalEnv,
     ctx: &ContractResolveCtx<'_>,
     diagnostics: &mut DiagnosticEnvelope,
-) -> Option<(ContractSource, JsonAbi, ProxyVerificationMode)> {
+) -> Option<(ContractSource, Arc<JsonAbi>, ProxyVerificationMode)> {
     let raw_bytes = if let Some(attr) = arena.find_attr(block, "abi_json") {
         let val = eval_expr(arena, attr.value, env, diagnostics)?;
-        let Some(ConstValue::String(s)) = val.as_const() else {
+        let EvalPayload::Const(ConstValue::String(s)) = val.payload else {
             diagnostics.push(
                 Diagnostic::new(DiagCode::E3001, "`abi_json` must evaluate to a JSON string")
                     .with_span(val.span),
             );
             return None;
         };
-        s.as_bytes().to_vec()
+        s.into_bytes()
     } else {
         let attr = arena.find_attr(block, "abi_file")?;
         let val = eval_expr(arena, attr.value, env, diagnostics)?;
@@ -312,7 +325,7 @@ fn resolve_mode_a(
         expected_codehash,
         proxy_mode: proxy_mode.clone(),
     };
-    Some((source, abi, proxy_mode))
+    Some((source, Arc::new(abi), proxy_mode))
 }
 
 enum OptionalHashParse {
@@ -369,7 +382,7 @@ fn load_mode_b_bytecode(
 ) -> Option<(Vec<u8>, SourceSpan)> {
     let (bytecode_hex, bc_span) = if let Some(attr) = arena.find_attr(block, "runtime_bytecode") {
         let val = eval_expr(arena, attr.value, env, diagnostics)?;
-        let Some(ConstValue::String(s)) = val.as_const() else {
+        let EvalPayload::Const(ConstValue::String(s)) = val.payload else {
             diagnostics.push(
                 Diagnostic::new(
                     DiagCode::E3004,
@@ -379,7 +392,7 @@ fn load_mode_b_bytecode(
             );
             return None;
         };
-        (s.clone(), val.span)
+        (s, val.span)
     } else {
         let attr = arena.find_attr(block, "runtime_bytecode_file")?;
         let val = eval_expr(arena, attr.value, env, diagnostics)?;
@@ -467,9 +480,9 @@ fn parse_mode_b_signatures(
             return None;
         };
         let normalized = if sig.trim_start().starts_with("function ") {
-            sig.clone()
+            Cow::Borrowed(sig.as_str())
         } else {
-            format!("function {sig}")
+            Cow::Owned(format!("function {sig}"))
         };
         match Function::parse(&normalized) {
             Ok(func) => {
@@ -500,7 +513,7 @@ fn resolve_mode_b(
     env: &EvalEnv,
     ctx: &ContractResolveCtx<'_>,
     diagnostics: &mut DiagnosticEnvelope,
-) -> Option<(ContractSource, JsonAbi, ProxyVerificationMode)> {
+) -> Option<(ContractSource, Arc<JsonAbi>, ProxyVerificationMode)> {
     let (raw_code, bc_span) = load_mode_b_bytecode(arena, block, alias, env, ctx, diagnostics)?;
     let proxy_mode = parse_proxy_mode(arena, block, env, None, diagnostics)?;
 
@@ -566,7 +579,7 @@ fn resolve_mode_b(
         bytecode_keccak256,
         allow_raw_calldata,
     };
-    Some((source, abi, proxy_mode))
+    Some((source, Arc::new(abi), proxy_mode))
 }
 
 fn lookup_manifest_contract<'r>(
@@ -576,7 +589,7 @@ fn lookup_manifest_contract<'r>(
     env: &EvalEnv,
     registry: Option<&'r ContractRegistry>,
     diagnostics: &mut DiagnosticEnvelope,
-) -> Option<(ContractId, &'r hpm_registry::VerifiedContract)> {
+) -> Option<(ContractId, &'r hpm_registry::VerifiedContract, Arc<JsonAbi>)> {
     let reg_attr = arena
         .find_attr(block, "registry_ref")
         .or_else(|| arena.find_attr(block, "registry_id"));
@@ -629,7 +642,17 @@ fn lookup_manifest_contract<'r>(
         );
         return None;
     };
-    Some((contract_id, verified))
+    let Some(abi_arc) = registry.contract_abi_arc(&contract_id) else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3001,
+                format!("contract registry ID `{ref_id_str}` is missing a cached ABI"),
+            )
+            .with_span(reg_val.span),
+        );
+        return None;
+    };
+    Some((contract_id, verified, abi_arc))
 }
 
 #[expect(
@@ -645,8 +668,8 @@ fn resolve_mode_c(
     env: &EvalEnv,
     ctx: &ContractResolveCtx<'_>,
     diagnostics: &mut DiagnosticEnvelope,
-) -> Option<(ContractSource, JsonAbi, ProxyVerificationMode)> {
-    let (contract_id, verified) =
+) -> Option<(ContractSource, Arc<JsonAbi>, ProxyVerificationMode)> {
+    let (contract_id, verified, abi_arc) =
         lookup_manifest_contract(arena, block, alias, env, ctx.registry, diagnostics)?;
     let ref_id_str = contract_id.as_str();
 
@@ -728,7 +751,7 @@ fn resolve_mode_c(
         expected_codehash,
         proxy_mode: proxy_mode.clone(),
     };
-    Some((source, verified.abi.clone(), proxy_mode))
+    Some((source, abi_arc, proxy_mode))
 }
 
 #[expect(
@@ -1113,7 +1136,7 @@ fn collect_diamond_facets(
 
 struct OverloadMatch<'a> {
     matching: SmallVec<[&'a Function; 2]>,
-    first_mismatch: Option<(usize, String, String)>,
+    first_mismatch: Option<(usize, String, Cow<'static, str>)>,
 }
 
 fn match_abi_overloads<'a>(
@@ -1121,7 +1144,7 @@ fn match_abi_overloads<'a>(
     arg_vals: &[TypedValue],
 ) -> OverloadMatch<'a> {
     let mut matching: SmallVec<[&Function; 2]> = SmallVec::new();
-    let mut first_mismatch: Option<(usize, String, String)> = None;
+    let mut first_mismatch: Option<(usize, String, Cow<'static, str>)> = None;
 
     for func in overloads {
         if func.inputs.len() != arg_vals.len() {
@@ -1154,15 +1177,18 @@ fn match_abi_overloads<'a>(
     }
 }
 
-fn describe_typed_value(val: &TypedValue) -> String {
+fn describe_typed_value(val: &TypedValue) -> Cow<'static, str> {
     match val.as_const() {
-        Some(ConstValue::Uint256(u)) => format!("Uint256({u})"),
-        Some(ConstValue::Int256(i)) => format!("Int256({i})"),
-        Some(ConstValue::Bytes(b)) => format!("Bytes(len={})", b.len()),
-        Some(ConstValue::String(_)) => "String".to_owned(),
-        Some(ConstValue::List(items)) => format!("List(len={})", items.len()),
-        Some(ConstValue::Map(_)) => "Map".to_owned(),
-        _ => format!("{:?}", val.ty),
+        Some(ConstValue::Uint256(u)) => Cow::Owned(format!("Uint256({u})")),
+        Some(ConstValue::Int256(i)) => Cow::Owned(format!("Int256({i})")),
+        Some(ConstValue::Bytes(b)) => Cow::Owned(format!("Bytes(len={})", b.len())),
+        Some(ConstValue::String(_)) => Cow::Borrowed("String"),
+        Some(ConstValue::List(items)) => Cow::Owned(format!("List(len={})", items.len())),
+        Some(ConstValue::Map(_)) => Cow::Borrowed("Map"),
+        _ => val.abi_type.as_deref().map_or_else(
+            || Cow::Owned(format!("{:?}", val.ty)),
+            |sig| Cow::Owned(format!("abi({sig})")),
+        ),
     }
 }
 
@@ -1171,7 +1197,7 @@ fn report_no_matching_overload(
     method_name: &str,
     overloads: &[Function],
     arg_vals: &[TypedValue],
-    first_mismatch: Option<(usize, String, String)>,
+    first_mismatch: Option<(usize, String, Cow<'static, str>)>,
     call_span: SourceSpan,
     diagnostics: &mut DiagnosticEnvelope,
 ) {
@@ -1468,13 +1494,35 @@ pub fn const_value_to_dyn_sol_value(val: &ConstValue, sol: &DynSolType) -> Optio
 
 /// Checks compatibility between a typed HCL argument and a Solidity [`DynSolType`].
 ///
-/// Validates exact integer bit widths, fixed byte lengths, and recursive array/tuple shapes.
+/// Validates exact integer bit widths, fixed byte lengths, recursive array/tuple shapes, and
+/// exact symbolic ABI output types (`TypedValue::abi_type`) across SSA wiring.
 #[must_use]
 pub fn typed_value_matches_sol_type(val: &TypedValue, sol: &DynSolType) -> bool {
     if let Some(cv) = val.as_const() {
         return const_value_to_dyn_sol_value(cv, sol).is_some();
     }
+    if let Some(actual_sig) = val.abi_type.as_deref() {
+        return DynSolType::parse(actual_sig)
+            .is_ok_and(|actual| sol_type_assignable_to(&actual, sol));
+    }
     ir_type_matches_parsed_sol_type(val.ty, sol)
+}
+
+fn sol_type_assignable_to(actual: &DynSolType, expected: &DynSolType) -> bool {
+    match (actual, expected) {
+        (DynSolType::Address, DynSolType::Address)
+        | (DynSolType::Bool, DynSolType::Bool)
+        | (DynSolType::Bytes, DynSolType::Bytes)
+        | (DynSolType::String, DynSolType::String) => true,
+        (DynSolType::Uint(a), DynSolType::Uint(e)) | (DynSolType::Int(a), DynSolType::Int(e)) => {
+            a <= e
+        }
+        (DynSolType::FixedBytes(a), DynSolType::FixedBytes(e)) => a == e,
+        (DynSolType::Array(a), DynSolType::Array(e)) => a == e,
+        (DynSolType::FixedArray(a, la), DynSolType::FixedArray(e, le)) => la == le && a == e,
+        (DynSolType::Tuple(a), DynSolType::Tuple(e)) => a == e,
+        _ => false,
+    }
 }
 
 const fn ir_type_matches_parsed_sol_type(ir_ty: IrType, parsed: &DynSolType) -> bool {
@@ -1627,7 +1675,7 @@ fn parse_required_string_attr(
         return None;
     };
     let val = eval_expr(arena, attr.value, env, diagnostics)?;
-    let Some(ConstValue::String(s)) = val.as_const() else {
+    let EvalPayload::Const(ConstValue::String(s)) = val.payload else {
         diagnostics.push(
             Diagnostic::new(
                 DiagCode::E3004,
@@ -1637,7 +1685,7 @@ fn parse_required_string_attr(
         );
         return None;
     };
-    Some((s.clone(), val.span))
+    Some((s, val.span))
 }
 
 fn parse_required_address_attr(

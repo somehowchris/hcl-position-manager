@@ -4,6 +4,8 @@
 //! bounded comprehensions & template expansion limits.
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::sync::Arc;
 
 use alloy_primitives::{Address, B256, I256, U256};
 use bytes::Bytes;
@@ -295,6 +297,9 @@ pub struct TypedValue {
     pub payload: EvalPayload,
     /// Semantic SSA type.
     pub ty: IrType,
+    /// Optional canonical Solidity ABI type signature (e.g. `"uint8"`, `"uint256[2]"`,
+    /// `"(address,uint8)"`) preserved across symbolic ABI outputs and SSA wiring.
+    pub abi_type: Option<String>,
     /// Coarse stage (`Const < Snapshot < Transaction`).
     pub stage: Stage,
     /// Primary closed availability epoch (`Const | Snapshot | InTx | AfterReceipt`).
@@ -314,6 +319,7 @@ impl TypedValue {
         Self {
             payload: EvalPayload::Const(value),
             ty,
+            abi_type: None,
             stage: Stage::Const,
             availability: Availability::Const,
             provenance: AvailabilityProvenance::const_empty(),
@@ -351,6 +357,8 @@ pub struct ActionOutputSlot {
     pub value_id: ValueId,
     /// Semantic type.
     pub ty: IrType,
+    /// Optional canonical Solidity ABI type signature retained from ABI resolution.
+    pub abi_type: Option<String>,
     /// Coarse stage.
     pub stage: Stage,
     /// Primary closed availability (`InTx(BatchId)` for direct returns, `AfterReceipt(BoundaryId)`
@@ -382,6 +390,117 @@ pub struct EvalEnv {
     pub action_outputs: BTreeMap<(String, String, String), ActionOutputSlot>,
     /// Lexically scoped loop / template bindings (shadowing only within comprehension/template).
     pub bindings: BTreeMap<String, TypedValue>,
+    /// Internal zero-allocation lookup index keyed by `action_name -> (verb, output_name -> slot)`.
+    pub(crate) action_output_index:
+        BTreeMap<String, (&'static str, BTreeMap<String, ActionOutputSlot>)>,
+    /// Internal `O(1)` shared template/module parameter overlay swapped without cloning `BTreeMap`s.
+    pub(crate) active_overlay: Option<Arc<BTreeMap<String, TypedValue>>>,
+}
+
+/// Borrowed lexical binding overlay stacked on top of [`EvalEnv`] with zero heap allocations.
+#[derive(Clone, Copy)]
+enum ScopeOverlay<'a> {
+    None,
+    Map {
+        bindings: &'a BTreeMap<String, TypedValue>,
+        parent: &'a Self,
+    },
+    Loop {
+        val_var: &'a str,
+        val: &'a TypedValue,
+        key_var: Option<&'a str>,
+        key: Option<&'a TypedValue>,
+        parent: &'a Self,
+    },
+}
+
+/// Stack-allocated evaluation scope borrowing an [`EvalEnv`] plus optional lexical overlays.
+#[derive(Clone, Copy)]
+pub(crate) struct EvalScope<'a> {
+    env: &'a EvalEnv,
+    overlay: ScopeOverlay<'a>,
+}
+
+impl<'a> EvalScope<'a> {
+    /// Creates a root scope borrowing `env` with no extra lexical overlays.
+    #[must_use]
+    pub(crate) const fn from_env(env: &'a EvalEnv) -> Self {
+        Self {
+            env,
+            overlay: ScopeOverlay::None,
+        }
+    }
+
+    /// Pushes a borrowed parameter binding map onto this scope without cloning [`EvalEnv`].
+    #[must_use]
+    pub(crate) const fn with_map(&'a self, bindings: &'a BTreeMap<String, TypedValue>) -> Self {
+        Self {
+            env: self.env,
+            overlay: ScopeOverlay::Map {
+                bindings,
+                parent: &self.overlay,
+            },
+        }
+    }
+
+    /// Pushes a borrowed `for`-comprehension iteration binding onto this scope.
+    #[must_use]
+    const fn with_loop(
+        &'a self,
+        val_var: &'a str,
+        val: &'a TypedValue,
+        key_var: Option<&'a str>,
+        key: Option<&'a TypedValue>,
+    ) -> Self {
+        Self {
+            env: self.env,
+            overlay: ScopeOverlay::Loop {
+                val_var,
+                val,
+                key_var,
+                key,
+                parent: &self.overlay,
+            },
+        }
+    }
+
+    fn lookup_binding(&self, name: &str) -> Option<&TypedValue> {
+        let mut cur = &self.overlay;
+        loop {
+            match cur {
+                ScopeOverlay::None => break,
+                ScopeOverlay::Map { bindings, parent } => {
+                    if let Some(v) = bindings.get(name) {
+                        return Some(v);
+                    }
+                    cur = parent;
+                }
+                ScopeOverlay::Loop {
+                    val_var,
+                    val,
+                    key_var,
+                    key,
+                    parent,
+                } => {
+                    if *key_var == Some(name)
+                        && let Some(kv) = key
+                    {
+                        return Some(kv);
+                    }
+                    if *val_var == name {
+                        return Some(val);
+                    }
+                    cur = parent;
+                }
+            }
+        }
+        if let Some(ref active) = self.env.active_overlay
+            && let Some(v) = active.get(name)
+        {
+            return Some(v);
+        }
+        self.env.bindings.get(name)
+    }
 }
 
 /// Optional SSA IR lowering sink used when evaluating expressions that may contain symbolic
@@ -399,7 +518,17 @@ pub(crate) fn eval_expr(
     env: &EvalEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    eval_expr_inner(arena, expr_id, env, None, diagnostics)
+    eval_expr_inner(arena, expr_id, EvalScope::from_env(env), None, diagnostics)
+}
+
+/// Evaluates an AST expression node in Stage-0-only context against a borrowed [`EvalScope`].
+pub(crate) fn eval_expr_in_scope(
+    arena: &AstArena,
+    expr_id: ExprId,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    eval_expr_inner(arena, expr_id, scope, None, diagnostics)
 }
 
 /// Evaluates an AST expression node with an active SSA sink so symbolic `Stage::Const`/`Snapshot`
@@ -411,13 +540,19 @@ pub(crate) fn eval_expr_ssa(
     sink: &mut SsaEvalSink<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    eval_expr_inner(arena, expr_id, env, Some(sink), diagnostics)
+    eval_expr_inner(
+        arena,
+        expr_id,
+        EvalScope::from_env(env),
+        Some(sink),
+        diagnostics,
+    )
 }
 
 fn eval_expr_inner(
     arena: &AstArena,
     expr_id: ExprId,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     sink: Option<&mut SsaEvalSink<'_>>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
@@ -445,11 +580,11 @@ fn eval_expr_inner(
                 span,
             ))
         }
-        ExprKind::Var(sym) => eval_var(arena, sym, span, env, diagnostics),
-        ExprKind::Array(range) => eval_array(arena, range, span, env, sink, diagnostics),
-        ExprKind::Object(range) => eval_object(arena, range, span, env, sink, diagnostics),
+        ExprKind::Var(sym) => eval_var(arena, sym, span, scope, diagnostics),
+        ExprKind::Array(range) => eval_array(arena, range, span, scope, sink, diagnostics),
+        ExprKind::Object(range) => eval_object(arena, range, span, scope, sink, diagnostics),
         ExprKind::Traversal { root, ops } => {
-            eval_traversal(arena, root, ops, span, env, diagnostics)
+            eval_traversal(arena, root, ops, span, scope, diagnostics)
         }
         ExprKind::FuncCall {
             ns,
@@ -465,7 +600,7 @@ fn eval_expr_inner(
                 args_range: args,
                 span,
             },
-            env,
+            scope,
             sink,
             diagnostics,
         ),
@@ -481,11 +616,11 @@ fn eval_expr_inner(
                 else_id: else_expr,
                 span,
             },
-            env,
+            scope,
             sink,
             diagnostics,
         ),
-        ExprKind::Unary { op, expr } => eval_unary(arena, op, expr, span, env, sink, diagnostics),
+        ExprKind::Unary { op, expr } => eval_unary(arena, op, expr, span, scope, sink, diagnostics),
         ExprKind::Binary { op, lhs, rhs } => eval_binary(
             arena,
             &BinExprArgs {
@@ -494,7 +629,7 @@ fn eval_expr_inner(
                 rhs_id: rhs,
                 span,
             },
-            env,
+            scope,
             sink,
             diagnostics,
         ),
@@ -516,7 +651,7 @@ fn eval_expr_inner(
                 cond,
                 span,
             },
-            env,
+            scope,
             diagnostics,
         ),
     }
@@ -575,11 +710,11 @@ fn eval_var(
     arena: &AstArena,
     sym: Sym,
     span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     let name = arena.resolve(sym)?;
-    if let Some(bound) = env.bindings.get(name) {
+    if let Some(bound) = scope.lookup_binding(name) {
         let mut out = bound.clone();
         out.span = span;
         return Some(out);
@@ -604,26 +739,28 @@ fn eval_array(
     arena: &AstArena,
     range: crate::ast::RangeSlice,
     span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     mut sink: Option<&mut SsaEvalSink<'_>>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    let mut items = Vec::new();
+    let exprs = arena.expr_list(range);
+    let mut items = Vec::with_capacity(exprs.len());
     let mut stage = Stage::Const;
     let mut effects = EffectSet::from_bits(EffectSet::PURE);
-    for &id in arena.expr_list(range) {
-        let val = eval_expr_inner(arena, id, env, sink.as_deref_mut(), diagnostics)?;
+    for &id in exprs {
+        let val = eval_expr_inner(arena, id, scope, sink.as_deref_mut(), diagnostics)?;
         stage = stage.join(val.stage);
         effects = effects.union(val.effects);
-        if let Some(c) = val.as_const() {
-            items.push(c.clone());
+        let val_span = val.span;
+        if let EvalPayload::Const(c) = val.payload {
+            items.push(c);
         } else {
             diagnostics.push(
                 Diagnostic::new(
                     DiagCode::E4002,
                     "list elements must be compile-time constants in pure expressions",
                 )
-                .with_span(val.span),
+                .with_span(val_span),
             );
             return None;
         }
@@ -631,6 +768,7 @@ fn eval_array(
     Some(TypedValue {
         payload: EvalPayload::Const(ConstValue::List(items)),
         ty: IrType::Bytes,
+        abi_type: None,
         stage,
         availability: Availability::Const,
         provenance: AvailabilityProvenance::const_empty(),
@@ -643,38 +781,39 @@ fn eval_object(
     arena: &AstArena,
     range: crate::ast::RangeSlice,
     span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     mut sink: Option<&mut SsaEvalSink<'_>>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    let mut out_entries = Vec::new();
+    let entries = arena.object_entries(range);
+    let mut out_entries = Vec::with_capacity(entries.len());
     let mut stage = Stage::Const;
     let mut effects = EffectSet::from_bits(EffectSet::PURE);
 
-    for entry in arena.object_entries(range) {
+    for entry in entries {
         let key = match entry.key {
             ObjectKeyKind::Ident(sym) => {
                 ConstMapKey::String(arena.resolve(sym).unwrap_or("").to_owned())
             }
             ObjectKeyKind::Expr(ke) => {
-                let k_val = eval_expr_inner(arena, ke, env, sink.as_deref_mut(), diagnostics)?;
-                match k_val.as_const() {
-                    Some(ConstValue::String(s)) => ConstMapKey::String(s.clone()),
-                    Some(ConstValue::AssetRef {
+                let k_val = eval_expr_inner(arena, ke, scope, sink.as_deref_mut(), diagnostics)?;
+                match k_val.payload {
+                    EvalPayload::Const(ConstValue::String(s)) => ConstMapKey::String(s),
+                    EvalPayload::Const(ConstValue::AssetRef {
                         asset_id, standard, ..
                     }) => ConstMapKey::Asset {
-                        asset_id: *asset_id,
-                        standard: *standard,
+                        asset_id,
+                        standard,
                         source_position: None,
                     },
-                    Some(ConstValue::PositionRef {
+                    EvalPayload::Const(ConstValue::PositionRef {
                         name,
                         receipt_asset,
                         receipt_standard,
                     }) => ConstMapKey::Asset {
-                        asset_id: *receipt_asset,
-                        standard: *receipt_standard,
-                        source_position: Some(name.clone()),
+                        asset_id: receipt_asset,
+                        standard: receipt_standard,
+                        source_position: Some(name),
                     },
                     _ => {
                         diagnostics.push(
@@ -689,25 +828,27 @@ fn eval_object(
                 }
             }
         };
-        let val = eval_expr_inner(arena, entry.value, env, sink.as_deref_mut(), diagnostics)?;
+        let val = eval_expr_inner(arena, entry.value, scope, sink.as_deref_mut(), diagnostics)?;
         stage = stage.join(val.stage);
         effects = effects.union(val.effects);
-        let Some(c) = val.as_const() else {
+        let val_span = val.span;
+        let EvalPayload::Const(c) = val.payload else {
             diagnostics.push(
                 Diagnostic::new(
                     DiagCode::E4002,
                     "object literal values must be compile-time constants in pure expressions",
                 )
-                .with_span(val.span),
+                .with_span(val_span),
             );
             return None;
         };
-        out_entries.push((key, c.clone()));
+        out_entries.push((key, c));
     }
 
     Some(TypedValue {
         payload: EvalPayload::Const(ConstValue::Map(out_entries)),
         ty: IrType::Bytes,
+        abi_type: None,
         stage,
         availability: Availability::Const,
         provenance: AvailabilityProvenance::const_empty(),
@@ -721,7 +862,7 @@ fn eval_traversal(
     root: ExprId,
     ops_range: crate::ast::RangeSlice,
     span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     let root_node = arena.get_expr(root)?;
@@ -759,7 +900,7 @@ fn eval_traversal(
                 }
             }
         }
-        return resolve_dotted_reference(root_name, &attr_names, span, env, diagnostics);
+        return resolve_dotted_reference(root_name, &attr_names, span, scope, diagnostics);
     }
 
     diagnostics.push(
@@ -776,14 +917,27 @@ fn resolve_action_output_ref(
     env: &EvalEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    let key = (verb.to_owned(), action_name.to_owned(), out_name.to_owned());
-    let slot = env.action_outputs.get(&key).or_else(|| {
-        env.action_outputs.get(&(
-            "action".to_owned(),
-            action_name.to_owned(),
-            out_name.to_owned(),
-        ))
-    });
+    let slot = env
+        .action_output_index
+        .get(action_name)
+        .and_then(|(recorded_verb, outputs)| {
+            (verb == "action" || *recorded_verb == verb)
+                .then(|| outputs.get(out_name))
+                .flatten()
+        })
+        .or_else(|| {
+            if env.action_outputs.is_empty() {
+                return None;
+            }
+            let key = (verb.to_owned(), action_name.to_owned(), out_name.to_owned());
+            env.action_outputs.get(&key).or_else(|| {
+                env.action_outputs.get(&(
+                    "action".to_owned(),
+                    action_name.to_owned(),
+                    out_name.to_owned(),
+                ))
+            })
+        });
     let Some(slot) = slot else {
         diagnostics.push(unresolved_diag(
             verb,
@@ -799,6 +953,7 @@ fn resolve_action_output_ref(
             producer_span: Some(slot.producer_span),
         },
         ty: slot.ty,
+        abi_type: slot.abi_type.clone(),
         stage: slot.stage,
         availability: slot.availability,
         provenance: slot.provenance.clone(),
@@ -855,9 +1010,10 @@ fn resolve_dotted_reference(
     root: &str,
     parts: &[&str],
     span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
+    let env = scope.env;
     match (root, parts) {
         ("asset", [name]) => {
             let Some(def) = env.assets.get(*name) else {
@@ -877,7 +1033,7 @@ fn resolve_dotted_reference(
             ))
         }
         ("input" | "var" | "param", [name]) => {
-            if let Some(bound) = env.bindings.get(*name) {
+            if let Some(bound) = scope.lookup_binding(name) {
                 let mut out = bound.clone();
                 out.span = span;
                 return Some(out);
@@ -917,6 +1073,7 @@ fn resolve_dotted_reference(
                     producer_span: Some(slot.producer_span),
                 },
                 ty: slot.ty,
+                abi_type: slot.abi_type.clone(),
                 stage: slot.stage,
                 availability: slot.availability,
                 provenance: slot.provenance.clone(),
@@ -959,30 +1116,39 @@ fn unresolved_diag(kind: &str, name: &str, span: SourceSpan) -> Diagnostic {
         })
 }
 
+fn reject_namespaced_pure_call(
+    arena: &AstArena,
+    ns_sym: Sym,
+    fc: &FuncCallArgs,
+    diagnostics: &mut DiagnosticEnvelope,
+) {
+    let ns_str = arena.resolve(ns_sym).unwrap_or("");
+    let fn_str = arena.resolve(fc.name_sym).unwrap_or("");
+    diagnostics.push(
+        Diagnostic::new(
+            DiagCode::E3004,
+            format!("namespaced contract call `{ns_str}::{fn_str}(...)` is only valid inside `read.call` or `call.call`"),
+        )
+        .with_span(fc.span)
+        .with_label(DiagnosticLabel {
+            span: fc.name_span,
+            message: "contract calls cannot appear inside pure expressions".to_owned(),
+            is_primary: true,
+        }),
+    );
+}
+
 fn eval_func_call(
     arena: &AstArena,
     fc: &FuncCallArgs,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     sink: Option<&mut SsaEvalSink<'_>>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     let span = fc.span;
     let name_span = fc.name_span;
     if let Some(ns_sym) = fc.ns {
-        let ns_str = arena.resolve(ns_sym).unwrap_or("");
-        let fn_str = arena.resolve(fc.name_sym).unwrap_or("");
-        diagnostics.push(
-            Diagnostic::new(
-                DiagCode::E3004,
-                format!("namespaced contract call `{ns_str}::{fn_str}(...)` is only valid inside `read.call` or `call.call`"),
-            )
-            .with_span(span)
-            .with_label(DiagnosticLabel {
-                span: name_span,
-                message: "contract calls cannot appear inside pure expressions".to_owned(),
-                is_primary: true,
-            }),
-        );
+        reject_namespaced_pure_call(arena, ns_sym, fc, diagnostics);
         return None;
     }
 
@@ -990,29 +1156,73 @@ fn eval_func_call(
     let arg_ids = arena.expr_list(fc.args_range);
 
     match name {
-        "units" => eval_builtin_units(arena, arg_ids, span, env, diagnostics),
-        "raw" => eval_builtin_raw(arena, arg_ids, span, env, sink, diagnostics),
-        "bps" => eval_builtin_bps(arena, arg_ids, span, env, diagnostics),
-        "add" => eval_builtin_add_sub(arena, arg_ids, span, env, sink, diagnostics, AddSubOp::Add),
-        "sub" => eval_builtin_add_sub(arena, arg_ids, span, env, sink, diagnostics, AddSubOp::Sub),
-        "mul_div_down" => {
-            eval_builtin_mul_div(arena, arg_ids, span, env, sink, diagnostics, Rounding::Down)
-        }
+        "units" => eval_builtin_units(arena, arg_ids, span, scope, diagnostics),
+        "raw" => eval_builtin_raw(arena, arg_ids, span, scope, sink, diagnostics),
+        "bps" => eval_builtin_bps(arena, arg_ids, span, scope, diagnostics),
+        "add" => eval_builtin_add_sub(
+            arena,
+            arg_ids,
+            span,
+            scope,
+            sink,
+            diagnostics,
+            AddSubOp::Add,
+        ),
+        "sub" => eval_builtin_add_sub(
+            arena,
+            arg_ids,
+            span,
+            scope,
+            sink,
+            diagnostics,
+            AddSubOp::Sub,
+        ),
+        "mul_div_down" => eval_builtin_mul_div(
+            arena,
+            arg_ids,
+            span,
+            scope,
+            sink,
+            diagnostics,
+            Rounding::Down,
+        ),
         "mul_div_up" => {
-            eval_builtin_mul_div(arena, arg_ids, span, env, sink, diagnostics, Rounding::Up)
+            eval_builtin_mul_div(arena, arg_ids, span, scope, sink, diagnostics, Rounding::Up)
         }
-        "apply_bps_down" => {
-            eval_builtin_apply_bps(arena, arg_ids, span, env, sink, diagnostics, Rounding::Down)
-        }
+        "apply_bps_down" => eval_builtin_apply_bps(
+            arena,
+            arg_ids,
+            span,
+            scope,
+            sink,
+            diagnostics,
+            Rounding::Down,
+        ),
         "apply_bps_up" => {
-            eval_builtin_apply_bps(arena, arg_ids, span, env, sink, diagnostics, Rounding::Up)
+            eval_builtin_apply_bps(arena, arg_ids, span, scope, sink, diagnostics, Rounding::Up)
         }
-        "min" => eval_builtin_min_max(arena, arg_ids, span, env, sink, diagnostics, MinMaxOp::Min),
-        "max" => eval_builtin_min_max(arena, arg_ids, span, env, sink, diagnostics, MinMaxOp::Max),
-        "address" => eval_builtin_address(arena, arg_ids, span, env, diagnostics),
-        "bytes" => eval_builtin_bytes(arena, arg_ids, span, env, diagnostics),
-        "bytes32" => eval_builtin_bytes32(arena, arg_ids, span, env, diagnostics),
-        "tick" => eval_builtin_tick(arena, arg_ids, span, env, diagnostics),
+        "min" => eval_builtin_min_max(
+            arena,
+            arg_ids,
+            span,
+            scope,
+            sink,
+            diagnostics,
+            MinMaxOp::Min,
+        ),
+        "max" => eval_builtin_min_max(
+            arena,
+            arg_ids,
+            span,
+            scope,
+            sink,
+            diagnostics,
+            MinMaxOp::Max,
+        ),
+        "address" => eval_builtin_address(arena, arg_ids, span, scope, diagnostics),
+        "bytes" => eval_builtin_bytes(arena, arg_ids, span, scope, diagnostics),
+        "bytes32" => eval_builtin_bytes32(arena, arg_ids, span, scope, diagnostics),
+        "tick" => eval_builtin_tick(arena, arg_ids, span, scope, diagnostics),
         other => {
             diagnostics.push(
                 Diagnostic::new(
@@ -1068,14 +1278,14 @@ fn eval_builtin_units(
     arena: &AstArena,
     arg_ids: &[ExprId],
     span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     if !require_arity("units", 2, arg_ids.len(), span, diagnostics) {
         return None;
     }
-    let a0 = eval_expr(arena, *arg_ids.first()?, env, diagnostics)?;
-    let a1 = eval_expr(arena, *arg_ids.get(1)?, env, diagnostics)?;
+    let a0 = eval_expr_in_scope(arena, *arg_ids.first()?, scope, diagnostics)?;
+    let a1 = eval_expr_in_scope(arena, *arg_ids.get(1)?, scope, diagnostics)?;
 
     let Some(ConstValue::String(decimal_str)) = a0.as_const() else {
         diagnostics.push(
@@ -1129,7 +1339,7 @@ fn eval_builtin_raw(
     arena: &AstArena,
     arg_ids: &[ExprId],
     span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     mut sink: Option<&mut SsaEvalSink<'_>>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
@@ -1139,14 +1349,14 @@ fn eval_builtin_raw(
     let a0 = eval_expr_inner(
         arena,
         *arg_ids.first()?,
-        env,
+        scope,
         sink.as_deref_mut(),
         diagnostics,
     )?;
     let a1 = eval_expr_inner(
         arena,
         *arg_ids.get(1)?,
-        env,
+        scope,
         sink.as_deref_mut(),
         diagnostics,
     )?;
@@ -1224,13 +1434,13 @@ fn eval_builtin_bps(
     arena: &AstArena,
     arg_ids: &[ExprId],
     span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     if !require_arity("bps", 1, arg_ids.len(), span, diagnostics) {
         return None;
     }
-    let a0 = eval_expr(arena, *arg_ids.first()?, env, diagnostics)?;
+    let a0 = eval_expr_in_scope(arena, *arg_ids.first()?, scope, diagnostics)?;
     let Some(ConstValue::Uint256(v)) = a0.as_const() else {
         diagnostics.push(
             Diagnostic::new(
@@ -1355,6 +1565,7 @@ pub(crate) fn materialize_value_in_graph(
         provenance: AvailabilityProvenance::const_empty(),
         execution_target: None,
         batch_id: None,
+        produced_boundary: None,
         effects: EffectSet::from_bits(EffectSet::PURE),
         custody: None,
         resources: SmallVec::new(),
@@ -1410,8 +1621,12 @@ fn emit_checked_math_ssa(
     };
 
     let mut inputs: SmallVec<[ValueId; 4]> = SmallVec::new();
+    let mut edge_deps: SmallVec<[(NodeId, DependencyKind); 4]> = SmallVec::new();
     for op_val in operands {
         let vid = materialize_value_in_graph(sink.graph, op_val, sink.default_chain, diagnostics)?;
+        if let Some(v) = sink.graph.get_value(vid) {
+            edge_deps.push((v.producer, dep_kind_for_provenance(&v.provenance)));
+        }
         inputs.push(vid);
     }
 
@@ -1426,13 +1641,14 @@ fn emit_checked_math_ssa(
         op: IrOp::CheckedMath {
             builtin: op_name.to_owned(),
         },
-        inputs: inputs.clone(),
+        inputs,
         outputs: SmallVec::new(),
         stage: joined_stage,
         availability: joined_avail,
         provenance: joined_prov.clone(),
         execution_target: None,
         batch_id: joined_prov.in_tx_batch,
+        produced_boundary: None,
         effects: joined_effects,
         custody: None,
         resources: SmallVec::new(),
@@ -1446,11 +1662,8 @@ fn emit_checked_math_ssa(
         return None;
     };
 
-    for vid in inputs {
-        if let Some(v) = sink.graph.get_value(vid) {
-            let dep_kind = dep_kind_for_provenance(&v.provenance);
-            let _ = sink.graph.push_edge(v.producer, nid, dep_kind);
-        }
+    for (producer, dep_kind) in edge_deps {
+        let _ = sink.graph.push_edge(producer, nid, dep_kind);
     }
 
     let Ok(out_vid) =
@@ -1464,6 +1677,18 @@ fn emit_checked_math_ssa(
         return None;
     };
 
+    let preserved_abi_type = if op_name == "select"
+        && let (Some(then_op), Some(else_op)) = (operands.get(1), operands.get(2))
+        && then_op.abi_type == else_op.abi_type
+    {
+        then_op.abi_type.clone()
+    } else {
+        None
+    };
+    if let Some(ref sig) = preserved_abi_type {
+        let _ = sink.graph.set_value_abi_type(out_vid, sig.as_str());
+    }
+
     Some(TypedValue {
         payload: EvalPayload::Symbolic {
             value_id: out_vid,
@@ -1471,6 +1696,7 @@ fn emit_checked_math_ssa(
             producer_span: Some(span),
         },
         ty: out_ty,
+        abi_type: preserved_abi_type,
         stage: joined_stage,
         availability: joined_avail,
         provenance: joined_prov,
@@ -1516,7 +1742,7 @@ fn eval_builtin_add_sub(
     arena: &AstArena,
     arg_ids: &[ExprId],
     span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     mut sink: Option<&mut SsaEvalSink<'_>>,
     diagnostics: &mut DiagnosticEnvelope,
     op: AddSubOp,
@@ -1531,14 +1757,14 @@ fn eval_builtin_add_sub(
     let lhs = eval_expr_inner(
         arena,
         *arg_ids.first()?,
-        env,
+        scope,
         sink.as_deref_mut(),
         diagnostics,
     )?;
     let rhs = eval_expr_inner(
         arena,
         *arg_ids.get(1)?,
-        env,
+        scope,
         sink.as_deref_mut(),
         diagnostics,
     )?;
@@ -1713,7 +1939,7 @@ fn eval_builtin_mul_div(
     arena: &AstArena,
     arg_ids: &[ExprId],
     span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     mut sink: Option<&mut SsaEvalSink<'_>>,
     diagnostics: &mut DiagnosticEnvelope,
     rounding: Rounding,
@@ -1728,21 +1954,21 @@ fn eval_builtin_mul_div(
     let a = eval_expr_inner(
         arena,
         *arg_ids.first()?,
-        env,
+        scope,
         sink.as_deref_mut(),
         diagnostics,
     )?;
     let num = eval_expr_inner(
         arena,
         *arg_ids.get(1)?,
-        env,
+        scope,
         sink.as_deref_mut(),
         diagnostics,
     )?;
     let den = eval_expr_inner(
         arena,
         *arg_ids.get(2)?,
-        env,
+        scope,
         sink.as_deref_mut(),
         diagnostics,
     )?;
@@ -1802,7 +2028,7 @@ fn eval_builtin_apply_bps(
     arena: &AstArena,
     arg_ids: &[ExprId],
     span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     mut sink: Option<&mut SsaEvalSink<'_>>,
     diagnostics: &mut DiagnosticEnvelope,
     rounding: Rounding,
@@ -1817,14 +2043,14 @@ fn eval_builtin_apply_bps(
     let amount = eval_expr_inner(
         arena,
         *arg_ids.first()?,
-        env,
+        scope,
         sink.as_deref_mut(),
         diagnostics,
     )?;
     let bps_val = eval_expr_inner(
         arena,
         *arg_ids.get(1)?,
-        env,
+        scope,
         sink.as_deref_mut(),
         diagnostics,
     )?;
@@ -1908,7 +2134,7 @@ fn eval_builtin_min_max(
     arena: &AstArena,
     arg_ids: &[ExprId],
     span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     mut sink: Option<&mut SsaEvalSink<'_>>,
     diagnostics: &mut DiagnosticEnvelope,
     op: MinMaxOp,
@@ -1923,14 +2149,14 @@ fn eval_builtin_min_max(
     let lhs = eval_expr_inner(
         arena,
         *arg_ids.first()?,
-        env,
+        scope,
         sink.as_deref_mut(),
         diagnostics,
     )?;
     let rhs = eval_expr_inner(
         arena,
         *arg_ids.get(1)?,
-        env,
+        scope,
         sink.as_deref_mut(),
         diagnostics,
     )?;
@@ -1996,13 +2222,13 @@ fn eval_builtin_address(
     arena: &AstArena,
     arg_ids: &[ExprId],
     span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     if !require_arity("address", 1, arg_ids.len(), span, diagnostics) {
         return None;
     }
-    let a0 = eval_expr(arena, *arg_ids.first()?, env, diagnostics)?;
+    let a0 = eval_expr_in_scope(arena, *arg_ids.first()?, scope, diagnostics)?;
     let Some(ConstValue::String(s)) = a0.as_const() else {
         diagnostics.push(
             Diagnostic::new(
@@ -2025,13 +2251,13 @@ fn eval_builtin_bytes(
     arena: &AstArena,
     arg_ids: &[ExprId],
     span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     if !require_arity("bytes", 1, arg_ids.len(), span, diagnostics) {
         return None;
     }
-    let a0 = eval_expr(arena, *arg_ids.first()?, env, diagnostics)?;
+    let a0 = eval_expr_in_scope(arena, *arg_ids.first()?, scope, diagnostics)?;
     let Some(ConstValue::String(s)) = a0.as_const() else {
         diagnostics.push(
             Diagnostic::new(
@@ -2061,13 +2287,13 @@ fn eval_builtin_bytes32(
     arena: &AstArena,
     arg_ids: &[ExprId],
     span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     if !require_arity("bytes32", 1, arg_ids.len(), span, diagnostics) {
         return None;
     }
-    let a0 = eval_expr(arena, *arg_ids.first()?, env, diagnostics)?;
+    let a0 = eval_expr_in_scope(arena, *arg_ids.first()?, scope, diagnostics)?;
     let Some(ConstValue::String(s)) = a0.as_const() else {
         diagnostics.push(
             Diagnostic::new(
@@ -2101,13 +2327,13 @@ fn eval_builtin_tick(
     arena: &AstArena,
     arg_ids: &[ExprId],
     span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     if !require_arity("tick", 1, arg_ids.len(), span, diagnostics) {
         return None;
     }
-    let a0 = eval_expr(arena, *arg_ids.first()?, env, diagnostics)?;
+    let a0 = eval_expr_in_scope(arena, *arg_ids.first()?, scope, diagnostics)?;
     let tick_i64 = match a0.as_const() {
         Some(ConstValue::Uint256(u)) => i64::try_from(*u).ok(),
         Some(ConstValue::Int256(i)) => i64::try_from(*i).ok(),
@@ -2144,14 +2370,14 @@ fn eval_builtin_tick(
 fn eval_conditional(
     arena: &AstArena,
     args: &CondExprArgs,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     mut sink: Option<&mut SsaEvalSink<'_>>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     let span = args.span;
-    let cond_v = eval_expr_inner(arena, args.cond_id, env, sink.as_deref_mut(), diagnostics)?;
-    let then_v = eval_expr_inner(arena, args.then_id, env, sink.as_deref_mut(), diagnostics)?;
-    let else_v = eval_expr_inner(arena, args.else_id, env, sink.as_deref_mut(), diagnostics)?;
+    let cond_v = eval_expr_inner(arena, args.cond_id, scope, sink.as_deref_mut(), diagnostics)?;
+    let then_v = eval_expr_inner(arena, args.then_id, scope, sink.as_deref_mut(), diagnostics)?;
+    let else_v = eval_expr_inner(arena, args.else_id, scope, sink.as_deref_mut(), diagnostics)?;
 
     if cond_v.ty != IrType::Bool {
         diagnostics.push(
@@ -2219,11 +2445,11 @@ fn eval_unary(
     op: UnaryOpKind,
     inner_id: ExprId,
     span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     mut sink: Option<&mut SsaEvalSink<'_>>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    let val = eval_expr_inner(arena, inner_id, env, sink.as_deref_mut(), diagnostics)?;
+    let val = eval_expr_inner(arena, inner_id, scope, sink.as_deref_mut(), diagnostics)?;
     match (op, val.as_const()) {
         (UnaryOpKind::Not, Some(ConstValue::Bool(b))) => Some(TypedValue::constant(
             ConstValue::Bool(!b),
@@ -2277,13 +2503,13 @@ fn eval_unary(
 fn eval_binary(
     arena: &AstArena,
     args: &BinExprArgs,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     mut sink: Option<&mut SsaEvalSink<'_>>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     let span = args.span;
-    let lhs = eval_expr_inner(arena, args.lhs_id, env, sink.as_deref_mut(), diagnostics)?;
-    let rhs = eval_expr_inner(arena, args.rhs_id, env, sink.as_deref_mut(), diagnostics)?;
+    let lhs = eval_expr_inner(arena, args.lhs_id, scope, sink.as_deref_mut(), diagnostics)?;
+    let rhs = eval_expr_inner(arena, args.rhs_id, scope, sink.as_deref_mut(), diagnostics)?;
     if !check_host_math_stage("binary_op", &lhs, span, diagnostics)
         || !check_host_math_stage("binary_op", &rhs, span, diagnostics)
     {
@@ -2618,17 +2844,18 @@ fn eval_binary_cmp(
 fn eval_for_map_key(
     arena: &AstArena,
     ke: ExprId,
-    local_env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<ConstMapKey> {
-    let k_val = eval_expr(arena, ke, local_env, diagnostics)?;
-    match k_val.as_const() {
-        Some(ConstValue::String(s)) => Some(ConstMapKey::String(s.clone())),
-        Some(ConstValue::AssetRef {
+    let k_val = eval_expr_in_scope(arena, ke, scope, diagnostics)?;
+    let k_span = k_val.span;
+    match k_val.payload {
+        EvalPayload::Const(ConstValue::String(s)) => Some(ConstMapKey::String(s)),
+        EvalPayload::Const(ConstValue::AssetRef {
             asset_id, standard, ..
         }) => Some(ConstMapKey::Asset {
-            asset_id: *asset_id,
-            standard: *standard,
+            asset_id,
+            standard,
             source_position: None,
         }),
         _ => {
@@ -2637,7 +2864,7 @@ fn eval_for_map_key(
                     DiagCode::E3004,
                     "object `for` comprehension key must be a string or asset reference",
                 )
-                .with_span(k_val.span),
+                .with_span(k_span),
             );
             None
         }
@@ -2647,17 +2874,18 @@ fn eval_for_map_key(
 fn eval_for_expr(
     arena: &AstArena,
     args: &ForExprArgs,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    let coll_val = eval_expr(arena, args.collection, env, diagnostics)?;
-    let Some(ConstValue::List(items)) = coll_val.as_const() else {
+    let coll_val = eval_expr_in_scope(arena, args.collection, scope, diagnostics)?;
+    let coll_span = coll_val.span;
+    let EvalPayload::Const(ConstValue::List(items)) = coll_val.payload else {
         diagnostics.push(
             Diagnostic::new(
                 DiagCode::E3004,
                 "`for` comprehension collection must evaluate to a compile-time list",
             )
-            .with_span(coll_val.span),
+            .with_span(coll_span),
         );
         return None;
     };
@@ -2673,7 +2901,7 @@ fn eval_for_expr(
             )
             .with_span(args.span)
             .with_label(DiagnosticLabel {
-                span: coll_val.span,
+                span: coll_span,
                 message: format!("collection length {} > {MAX_COMPREHENSION_ITEMS}", items.len()),
                 is_primary: true,
             }),
@@ -2681,64 +2909,56 @@ fn eval_for_expr(
         return None;
     }
 
-    let val_var = arena.resolve(args.value_var)?.to_owned();
-    let key_var = args
-        .key_var
-        .and_then(|s| arena.resolve(s))
-        .map(str::to_owned);
+    let val_var = arena.resolve(args.value_var)?;
+    let key_var = args.key_var.and_then(|s| arena.resolve(s));
 
-    let mut local_env = EvalEnv {
-        assets: env.assets.clone(),
-        inputs: env.inputs.clone(),
-        locals: env.locals.clone(),
-        positions: env.positions.clone(),
-        reads: env.reads.clone(),
-        action_outputs: env.action_outputs.clone(),
-        bindings: env.bindings.clone(),
+    let mut out_list = if args.key_expr.is_none() {
+        Vec::with_capacity(items.len())
+    } else {
+        Vec::new()
+    };
+    let mut out_map = if args.key_expr.is_some() {
+        Vec::with_capacity(items.len())
+    } else {
+        Vec::new()
     };
 
-    let mut out_list = Vec::with_capacity(items.len());
-    let mut out_map = Vec::new();
-
-    for (idx, item) in items.iter().enumerate() {
-        let item_ty = infer_const_type(item);
-        local_env.bindings.insert(
-            val_var.clone(),
-            TypedValue::constant(item.clone(), item_ty, args.span),
-        );
-        if let Some(ref kv) = key_var {
+    for (idx, item) in items.into_iter().enumerate() {
+        let item_ty = infer_const_type(&item);
+        let item_tv = TypedValue::constant(item, item_ty, args.span);
+        let key_tv = key_var.map(|_| {
             let idx_u64 = u64::try_from(idx).unwrap_or(u64::MAX);
-            local_env.bindings.insert(
-                kv.clone(),
-                TypedValue::constant(
-                    ConstValue::Uint256(U256::from(idx_u64)),
-                    IrType::Uint256,
-                    args.span,
-                ),
-            );
-        }
+            TypedValue::constant(
+                ConstValue::Uint256(U256::from(idx_u64)),
+                IrType::Uint256,
+                args.span,
+            )
+        });
+        let iter_scope = scope.with_loop(val_var, &item_tv, key_var, key_tv.as_ref());
+
         if let Some(cond_expr) = args.cond {
-            let pred = eval_expr(arena, cond_expr, &local_env, diagnostics)?;
+            let pred = eval_expr_in_scope(arena, cond_expr, iter_scope, diagnostics)?;
             if !matches!(pred.as_const(), Some(ConstValue::Bool(true))) {
                 continue;
             }
         }
-        let projected = eval_expr(arena, args.value_expr, &local_env, diagnostics)?;
-        let Some(proj_const) = projected.as_const() else {
+        let projected = eval_expr_in_scope(arena, args.value_expr, iter_scope, diagnostics)?;
+        let proj_span = projected.span;
+        let EvalPayload::Const(proj_const) = projected.payload else {
             diagnostics.push(
                 Diagnostic::new(
                     DiagCode::E4002,
                     "`for` comprehension body must produce compile-time constants",
                 )
-                .with_span(projected.span),
+                .with_span(proj_span),
             );
             return None;
         };
         if let Some(ke) = args.key_expr {
-            let map_key = eval_for_map_key(arena, ke, &local_env, diagnostics)?;
-            out_map.push((map_key, proj_const.clone()));
+            let map_key = eval_for_map_key(arena, ke, iter_scope, diagnostics)?;
+            out_map.push((map_key, proj_const));
         } else {
-            out_list.push(proj_const.clone());
+            out_list.push(proj_const);
         }
     }
 
@@ -2826,7 +3046,12 @@ pub(crate) fn asset_mismatch_diag(
 /// Encodes a [`ConstValue`] into canonical bytes for `IrOp::ConstLiteral`.
 #[must_use]
 pub(crate) fn encode_const_canonical(val: &ConstValue) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(64);
+    encode_const_canonical_into(val, &mut out);
+    out
+}
+
+fn encode_const_canonical_into(val: &ConstValue, out: &mut Vec<u8>) {
     match val {
         ConstValue::Null => out.push(0),
         ConstValue::Bool(b) => {
@@ -2867,11 +3092,11 @@ pub(crate) fn encode_const_canonical(val: &ConstValue) -> Vec<u8> {
         }
         ConstValue::AssetRef { asset_id, .. } => {
             out.push(10);
-            out.extend_from_slice(asset_id.to_string().as_bytes());
+            let _ = write!(out, "{asset_id}");
         }
         ConstValue::Quantity(q) => {
             out.push(11);
-            out.extend_from_slice(q.asset().to_string().as_bytes());
+            let _ = write!(out, "{}", q.asset());
             out.push(b':');
             out.extend_from_slice(&q.raw().to_be_bytes::<32>());
         }
@@ -2883,15 +3108,19 @@ pub(crate) fn encode_const_canonical(val: &ConstValue) -> Vec<u8> {
             out.push(12);
             out.extend_from_slice(name.as_bytes());
             out.push(b':');
-            out.extend_from_slice(receipt_asset.to_string().as_bytes());
+            let _ = write!(out, "{receipt_asset}");
         }
         ConstValue::List(items) => {
             out.push(13);
             for item in items {
-                let enc = encode_const_canonical(item);
-                let len = u32::try_from(enc.len()).unwrap_or(u32::MAX);
-                out.extend_from_slice(&len.to_le_bytes());
-                out.extend_from_slice(&enc);
+                let len_pos = out.len();
+                out.extend_from_slice(&[0u8; 4]);
+                let start = out.len();
+                encode_const_canonical_into(item, out);
+                let len = u32::try_from(out.len().saturating_sub(start)).unwrap_or(u32::MAX);
+                if let Some(slot) = out.get_mut(len_pos..start) {
+                    slot.copy_from_slice(&len.to_le_bytes());
+                }
             }
         }
         ConstValue::Map(entries) => {
@@ -2900,13 +3129,12 @@ pub(crate) fn encode_const_canonical(val: &ConstValue) -> Vec<u8> {
                 match k {
                     ConstMapKey::String(s) => out.extend_from_slice(s.as_bytes()),
                     ConstMapKey::Asset { asset_id, .. } => {
-                        out.extend_from_slice(asset_id.to_string().as_bytes());
+                        let _ = write!(out, "{asset_id}");
                     }
                 }
                 out.push(b'=');
-                out.extend_from_slice(&encode_const_canonical(v));
+                encode_const_canonical_into(v, out);
             }
         }
     }
-    out
 }

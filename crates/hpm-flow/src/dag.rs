@@ -295,6 +295,93 @@ pub enum EntitlementClass {
     },
 }
 
+/// Whether a symbolic `assert_borrow_cap` assertion has been lowered into a verified on-chain
+/// `HpmPostConditionGuard.assertLendingInvariants` (`DebtTokenCapCheck`) (`M7`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed symbolic borrow-cap on-chain enforcement state"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BorrowCapEnforcement {
+    /// Unresolved symbolic borrow cap NOT yet bound to an on-chain reverting `DebtTokenCapCheck`
+    /// (MUST block simulation readiness & operator approval with `E5002`).
+    #[default]
+    PendingOnchainGuard,
+    /// Verified as lowered into a concrete on-chain `HpmPostConditionGuard` `DebtTokenCapCheck`.
+    VerifiedDebtTokenCapGuard,
+}
+
+/// Verifiable protocol-specific invariance proof establishing that Pass 2 netting preserves
+/// vault-share floors or on-chain reward checkpoints (`FC-06` / `M9`).
+///
+/// Replaces arbitrary caller-supplied digests so unverified placeholder hashes can NEVER authorize
+/// netting of `VaultShare` or `RewardCheckpointed` flows.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed protocol-verified checkpoint invariance proof ontology"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "proof_kind", rename_all = "snake_case")]
+pub enum CheckpointInvarianceProof {
+    /// Pinned-snapshot ERC-4626 exact share-exchange-rate proof verifying
+    /// `floor(realized_amount * total_shares / total_assets) >= min_child_output` with zero
+    /// reward-checkpoint side effects.
+    Erc4626ExactShareRate {
+        /// Target ERC-4626 vault address (MUST match `EntitlementClass::VaultShare { vault }`).
+        vault: Address,
+        /// Non-zero pinned snapshot block hash where `(total_assets, total_shares)` was observed.
+        snapshot_block_hash: B256,
+        /// Observed positive `totalAssets()` at `snapshot_block_hash`.
+        total_assets: u128,
+        /// Observed positive `totalSupply()` at `snapshot_block_hash`.
+        total_shares: u128,
+    },
+    /// Live scheduled on-chain checkpoint/claim vertex inside the SAME execution DAG targeting
+    /// `gauge` (verified directly against active vertices in [`FlowDagArena`]).
+    ScheduledOnchainCheckpoint {
+        /// Target gauge/distributor address (MUST match `EntitlementClass::RewardCheckpointed`).
+        gauge: Address,
+        /// Target checkpoint/epoch ID (MUST match `EntitlementClass::RewardCheckpointed`).
+        checkpoint_id: u64,
+        /// Dense index of the active on-chain checkpoint/claim vertex inside the live DAG.
+        checkpoint_node: GraphIdx,
+    },
+}
+
+impl CheckpointInvarianceProof {
+    /// Computes the canonical domain-separated BLAKE3 digest committing all proof parameters.
+    #[must_use]
+    pub fn canonical_digest(self) -> B256 {
+        let mut w = hpm_domain::CanonicalWriter::new("hpm.dev/v1/fc06-checkpoint-invariance-proof");
+        match self {
+            Self::Erc4626ExactShareRate {
+                vault,
+                snapshot_block_hash,
+                total_assets,
+                total_shares,
+            } => {
+                w.write_u8(1)
+                    .write_address(vault)
+                    .write_b256(snapshot_block_hash)
+                    .write_u128(total_assets)
+                    .write_u128(total_shares);
+            }
+            Self::ScheduledOnchainCheckpoint {
+                gauge,
+                checkpoint_id,
+                checkpoint_node,
+            } => {
+                w.write_u8(2)
+                    .write_address(gauge)
+                    .write_u64(checkpoint_id)
+                    .write_u32(checkpoint_node.0);
+            }
+        }
+        w.finalize()
+    }
+}
+
 /// Whether netting an opposing flow would disrupt an onchain reward checkpoint or share-mint
 /// invariant (`FC-06`).
 #[expect(
@@ -308,15 +395,16 @@ pub enum CheckpointSensitivity {
     #[default]
     Insensitive,
     /// Mutates a reward checkpoint or vault share ratio; netting is FORBIDDEN unless an explicit
-    /// preserving witness is attached.
+    /// verifiable protocol invariance proof is attached.
     RequiresOnchainCheckpoint {
         /// Canonical tag identifying the checkpointed contract/epoch.
         checkpoint_tag: B256,
     },
-    /// Carries an explicitly verified checkpoint-preserving proof allowing netting.
+    /// Carries an explicit verifiable protocol invariance proof checked directly against vault
+    /// exchange-rate math or live DAG checkpoint vertices (`M9`).
     PreservedByWitness {
-        /// Cryptographic digest of the checkpoint-preservation proof.
-        proof_digest: B256,
+        /// Verifiable protocol invariance proof (NEVER an arbitrary opaque placeholder hash!).
+        proof: CheckpointInvarianceProof,
     },
 }
 
@@ -503,6 +591,17 @@ pub enum FlowNodePayload {
         /// Action amount in smallest units.
         amount: u128,
     },
+    /// Explicit symbolic borrow-cap assertion lowered from `IrOp::CheckedMath("assert_borrow_cap")`
+    /// (`M7` — NEVER treated as a no-op compile node; blocks approval until lowered into an
+    /// on-chain `HpmPostConditionGuard.assertLendingInvariants` `DebtTokenCapCheck`!).
+    BorrowCapAssertion {
+        /// Borrowed debt asset bounded by the mandate cap (if typed on SSA inputs).
+        asset: Option<AssetId>,
+        /// Static upper cap bound if resolved from SSA inputs.
+        cap_bound: Option<u128>,
+        /// On-chain enforcement status (`PendingOnchainGuard` blocks approval fail-closed).
+        enforcement: BorrowCapEnforcement,
+    },
 }
 
 /// Direction of a token obligation in Pass 2 netting.
@@ -541,6 +640,8 @@ pub struct FlowVertex {
     pub batch_id: Option<BatchId>,
     /// Assigned atomic bundle ID (populated in Pass 5).
     pub bundle_id: Option<u32>,
+    /// Optional compiler-assigned async boundary ID produced by this vertex (`FC-07` / Blocker #2).
+    pub produced_boundary: Option<BoundaryId>,
     /// Explicit upstream receipt/bridge boundaries required before this vertex executes (`FC-07`).
     pub required_boundaries: SmallVec<[BoundaryId; 2]>,
     /// Coarse compiler stage.
@@ -785,6 +886,7 @@ impl FlowDagArena {
         let mut arena = Self::with_capacity(graph.node_count(), graph.edges().len());
         for ir_node in graph.nodes() {
             let vertex = lift_ir_node(
+                graph,
                 ir_node,
                 &const_amounts,
                 default_target,
@@ -1460,14 +1562,57 @@ fn resolve_ir_input_amount(
         .find_map(|val_id| const_amounts.get(val_id).copied())
 }
 
+/// Marks a `BorrowCapAssertion` vertex as enforced by a concrete lowered on-chain
+/// `HpmPostConditionGuard.assertLendingInvariants` (`DebtTokenCapCheck`) (`M7`).
+///
+/// # Errors
+///
+/// Returns [`FlowGraphError::InvalidNode`] if `idx` does not exist or is not a `BorrowCapAssertion`.
+pub fn mark_borrow_cap_enforced_by_guard(
+    arena: &mut FlowDagArena,
+    idx: GraphIdx,
+) -> Result<(), FlowGraphError> {
+    let len = arena.node_count();
+    let vertex = arena
+        .get_mut(idx)
+        .ok_or(FlowGraphError::InvalidNode(idx, len))?;
+    if let FlowNodePayload::BorrowCapAssertion { enforcement, .. } = &mut vertex.payload {
+        *enforcement = BorrowCapEnforcement::VerifiedDebtTokenCapGuard;
+        Ok(())
+    } else {
+        Err(FlowGraphError::InvalidNode(idx, len))
+    }
+}
+
+/// Resolves an input SSA value's typed [`AssetId`] from `graph.values()`, if present.
+fn resolve_ir_input_asset(graph: &ActionGraph, ir: &IrNode) -> Option<AssetId> {
+    ir.inputs.iter().find_map(|&val_id| {
+        let val = graph.get_value(val_id)?;
+        match val.ty {
+            hpm_execution_ir::IrType::Quantity { asset }
+            | hpm_execution_ir::IrType::Debt { asset } => Some(asset),
+            _ => None,
+        }
+    })
+}
+
 /// Maps an `IrOp` into its corresponding `(FlowNodeKind, FlowNodePayload)`.
 fn map_ir_op(
+    graph: &ActionGraph,
     ir: &IrNode,
     const_amounts: &BTreeMap<hpm_execution_ir::ValueId, u128>,
 ) -> (FlowNodeKind, FlowNodePayload) {
     let native = AssetId::native(ir.chain);
     let resolved_amt = resolve_ir_input_amount(ir, const_amounts);
     match &ir.op {
+        IrOp::CheckedMath { builtin } if builtin == "assert_borrow_cap" => (
+            FlowNodeKind::Assert,
+            FlowNodePayload::BorrowCapAssertion {
+                asset: resolve_ir_input_asset(graph, ir),
+                cap_bound: resolved_amt,
+                enforcement: BorrowCapEnforcement::PendingOnchainGuard,
+            },
+        ),
         IrOp::ConstLiteral { .. } | IrOp::ParamHole { .. } | IrOp::CheckedMath { .. } => {
             (FlowNodeKind::CompilePure, FlowNodePayload::Generic)
         }
@@ -1591,6 +1736,7 @@ fn map_bridge_op(
 /// `execution_target`, compiler-assigned `batch_id`, and the full order-independent
 /// [`hpm_domain::AvailabilityProvenance`] boundary union (`FC-07` / Blocker #2).
 fn lift_ir_node(
+    graph: &ActionGraph,
     ir: &IrNode,
     const_amounts: &BTreeMap<hpm_execution_ir::ValueId, u128>,
     default_target: ExecutionTarget,
@@ -1598,7 +1744,7 @@ fn lift_ir_node(
     executor: Address,
 ) -> FlowVertex {
     let target = ir.execution_target.unwrap_or(default_target);
-    let (kind, payload) = map_ir_op(ir, const_amounts);
+    let (kind, payload) = map_ir_op(graph, ir, const_amounts);
     let makina_lock = match target {
         ExecutionTarget::Makina { .. } => MakinaLockStatus::LockedInApprovedLeaf,
         _ => MakinaLockStatus::Unlocked,
@@ -1621,6 +1767,19 @@ fn lift_ir_node(
     }
     required_boundaries.sort_unstable();
 
+    let produced_boundary = ir.produced_boundary.or_else(|| {
+        if matches!(ir.op, IrOp::Bridge { .. }) {
+            ir.outputs
+                .iter()
+                .find_map(|&val_id| match graph.get_value(val_id)?.availability {
+                    Availability::AfterReceipt(bid) => Some(bid),
+                    _ => None,
+                })
+        } else {
+            None
+        }
+    });
+
     FlowVertex {
         idx: GraphIdx(ir.id.0),
         label: ir.label.clone(),
@@ -1633,6 +1792,7 @@ fn lift_ir_node(
         wave: 0,
         batch_id,
         bundle_id: None,
+        produced_boundary,
         required_boundaries,
         stage: ir.stage,
         availability: ir.availability,

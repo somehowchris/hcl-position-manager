@@ -10,12 +10,13 @@ use alloy_primitives::{Address, B256, U256, address, keccak256};
 use criterion::{Criterion, criterion_group, criterion_main};
 use hpm_domain::{BlockRef, Chain, ExecutionTarget, MakinaDialect, ProgramId};
 use hpm_lowering::{
-    ArgMutability, AtomicityRequirement, CallArg, CallArgRole, CallFailureMode, CallKind,
-    CallerContextRequirement, DebtPositionKind, ERC20_APPROVE_SELECTOR, ERC20_TRANSFER_SELECTOR,
-    LoweringCall, LoweringPolicy, LoweringRequest, MULTICALL3_ADDRESS, MakinaContext,
-    MakinaDispatchSpec, MakinaInstructionMetadata, MakinaInstructionType, MakinaMerkleTree,
-    MerkleOddPadding, PostConditionGuardSpec, ReturnCaptureMode, ReturnDataShape,
-    SafeErc20ReturnPolicy, WeirollDialect, compile_weiroll_program_for_dialect,
+    ArgMutability, AtomicityRequirement, BalanceFloorCheck, CallArg, CallArgRole, CallFailureMode,
+    CallKind, CallerContextRequirement, CodehashCheck, DebtPositionKind, ERC20_APPROVE_SELECTOR,
+    ERC20_TRANSFER_SELECTOR, LoweringCall, LoweringPolicy, LoweringRequest, MULTICALL3_ADDRESS,
+    MakinaContext, MakinaDispatchSpec, MakinaInstructionMetadata, MakinaInstructionType,
+    MakinaMerkleTree, MerkleOddPadding, PostConditionBundle, PostConditionGuardSpec,
+    ReturnCaptureMode, ReturnDataShape, SafeErc20ReturnPolicy, WeirollDialect,
+    build_post_condition_guard_spec, compile_weiroll_program_for_dialect,
     compute_makina_core_v2_leaf, compute_slot_index_bitmap, lower_bundle,
     verify_execution_id_byte_identity,
 };
@@ -40,27 +41,22 @@ const fn bench_block_ref() -> BlockRef {
 }
 
 fn bench_guard_spec() -> PostConditionGuardSpec {
-    PostConditionGuardSpec {
-        guard_address: GUARD_ADDR,
-        guard_call: LoweringCall {
-            target: GUARD_ADDR,
-            selector: Some([0x99, 0x88, 0x77, 0x66]),
-            raw_calldata_override: None,
-            call_kind: CallKind::StaticCall,
-            native_value: U256::ZERO,
-            args: vec![CallArg::u256(
-                U256::from(1_795_000_300u64),
-                CallArgRole::Deadline,
-                ArgMutability::Pinned,
-            )],
-            return_mode: ReturnCaptureMode::Discard,
-            caller_context: CallerContextRequirement::ContextAgnostic,
-            failure_mode: CallFailureMode::MustSucceed,
+    build_post_condition_guard_spec(
+        GUARD_ADDR,
+        &PostConditionBundle {
+            deadline: U256::from(1_795_000_300u64),
+            codeChecks: vec![CodehashCheck {
+                target: WETH_ETH,
+                expectedHash: B256::repeat_byte(0xAA),
+            }],
+            balanceFloors: vec![BalanceFloorCheck {
+                token: WETH_ETH,
+                account: RECIPIENT,
+                minPostBal: U256::from(1u64),
+            }],
+            ..PostConditionBundle::default()
         },
-        min_output_check_count: 1,
-        health_check_count: 0,
-        codehash_pin_count: 1,
-    }
+    )
 }
 
 fn build_weiroll_calls() -> Vec<LoweringCall> {

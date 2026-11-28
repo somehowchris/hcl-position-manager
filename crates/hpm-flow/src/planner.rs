@@ -6,10 +6,10 @@ use std::collections::BTreeSet;
 use hpm_domain::{
     AsyncExecutionStrategy, CanonicalWriter, DependencyKind, DiagCode, Diagnostic,
     DiagnosticEnvelope, ExecutionDag, FlowEdge, FlowNode, FlowNodeKind, GraphIdx, NodeStateDto,
-    PlanId, PlanResponse, SCHEMA_VERSION,
+    PlanId, PlanResponse, SCHEMA_VERSION, SimulationCertificate,
 };
 
-use crate::dag::{AmountResolution, FlowDagArena, FlowNodePayload};
+use crate::dag::{AmountResolution, BorrowCapEnforcement, FlowDagArena, FlowNodePayload};
 use crate::error::FlowGraphError;
 use crate::passes::{
     FlowPlannerConfig, OptimizationAccumulator, PreAsyncDecision, RewriteWitness,
@@ -203,6 +203,31 @@ fn build_plan_diagnostics(
     for d in acc.diagnostics.iter().cloned() {
         diag_envelope.push(d);
     }
+
+    // M7: Any unresolved symbolic `assert_borrow_cap` node MUST block simulation & approval
+    // until lowered into an on-chain HpmPostConditionGuard `DebtTokenCapCheck`!
+    let mut any_unenforced_borrow_cap = false;
+    for vertex in arena.vertices() {
+        if vertex.is_active()
+            && matches!(
+                vertex.payload,
+                FlowNodePayload::BorrowCapAssertion {
+                    enforcement: BorrowCapEnforcement::PendingOnchainGuard,
+                    ..
+                }
+            )
+        {
+            any_unenforced_borrow_cap = true;
+            diag_envelope.push(Diagnostic::new(
+                DiagCode::E5002,
+                format!(
+                    "symbolic borrow-cap assertion `{}` must be lowered into an on-chain HpmPostConditionGuard DebtTokenCapCheck before simulation or approval (M7)",
+                    vertex.label
+                ),
+            ));
+        }
+    }
+
     if any_failed_or_blocked && !diag_envelope.has_errors() {
         diag_envelope.push(Diagnostic::new(
             DiagCode::E6001,
@@ -230,19 +255,31 @@ fn build_plan_diagnostics(
     let ready_for_simulation = !diag_envelope.has_errors()
         && !any_failed_or_blocked
         && !any_unresolved_bridge
+        && !any_unenforced_borrow_cap
+        && !acc.used_unquoted_swap_estimate
         && !missing_boundary_for_post_async;
     (diag_envelope, ready_for_simulation)
 }
 
-/// Recomputes `response.can_approve` fail-closed after attaching local REVM simulation references.
+/// Recomputes `response.can_approve` fail-closed after attaching local REVM simulation references
+/// and cryptographically authenticated [`SimulationCertificate`]s (`FC-01` / `FC-07` / Blocker #2).
 ///
 /// Sets `can_approve = true` ONLY when:
 /// 1. Zero error diagnostics exist;
 /// 2. Zero nodes are `Failed` or `Blocked`;
 /// 3. Every `wave >= 1` bundle has explicit `required_boundaries` present in `async_boundaries`;
-/// 4. Every active [`hpm_domain::AtomicBundle`] has a matching `passed == true`
-///    [`hpm_domain::BundleSimulationRef`] with matching `execution_id` in `response.simulations`.
-pub fn recompute_plan_approval_eligibility(response: &mut PlanResponse) -> bool {
+/// 4. Every active [`hpm_domain::AtomicBundle`] has:
+///    - a matching `passed == true` [`hpm_domain::BundleSimulationRef`] with matching
+///      `execution_id` in `response.simulations`, AND
+///    - a cryptographically valid, unexpired [`SimulationCertificate`] in `certificates` whose
+///      recomputed authenticated BLAKE3 digest commits to `bundle.execution_id`, `bundle.chain`,
+///      a non-zero `mandate_hash`, and a non-zero `simulation_outcome_digest` (NEVER trusting a
+///      bare `passed == true` summary without certificate verification!).
+pub fn recompute_plan_approval_eligibility(
+    response: &mut PlanResponse,
+    certificates: &[SimulationCertificate],
+    now_secs: u64,
+) -> bool {
     if response.diagnostics.has_errors() {
         response.can_approve = false;
         return false;
@@ -263,6 +300,10 @@ pub fn recompute_plan_approval_eligibility(response: &mut PlanResponse) -> bool 
         .map(|b| b.boundary_id)
         .collect();
     for bundle in &response.dag.atomic_bundles {
+        if bundle.execution_id.is_zero() {
+            response.can_approve = false;
+            return false;
+        }
         if bundle.wave >= 1
             && (bundle.required_boundaries.is_empty()
                 || bundle
@@ -279,6 +320,16 @@ pub fn recompute_plan_approval_eligibility(response: &mut PlanResponse) -> bool 
                 && sim.passed
         });
         if !has_passing_sim {
+            response.can_approve = false;
+            return false;
+        }
+        let has_valid_certificate = certificates.iter().any(|cert| {
+            cert.block_ref.chain == bundle.chain
+                && !cert.mandate_hash.is_zero()
+                && now_secs <= cert.expires_at_unix_secs
+                && cert.verify_authenticated_binding(bundle.execution_id, cert.approval_digest)
+        });
+        if !has_valid_certificate {
             response.can_approve = false;
             return false;
         }

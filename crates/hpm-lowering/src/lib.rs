@@ -10,6 +10,7 @@
 //! `unsafe`, zero floating-point types, and zero panics/`unwrap`/`expect`/`as` casts.
 
 pub mod error;
+pub mod guard;
 pub mod makina;
 pub mod multicall3;
 pub mod raw;
@@ -17,12 +18,13 @@ pub mod seal;
 pub mod spec;
 pub mod weiroll;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::{SolCall, sol};
 use bytes::Bytes;
-use hpm_domain::{CanonicalWriter, DiagCode, ExecutionTarget};
+use hpm_domain::{DiagCode, ExecutionTarget};
 use hpm_execution_ir::{
     BackendCapFlags, IrError, LoweredBundle, LoweredPayload, PostConditionCommitment,
     SealedCodePin, SealedDiamondFacetPin, SealedProxyExpectation, SealedTxEnvelope,
@@ -31,27 +33,42 @@ use hpm_execution_ir::{
 use hpm_registry::ProxyKind;
 
 use crate::makina::lower_makina;
-use crate::multicall3::lower_multicall3;
+use crate::multicall3::{encode_static_calldata, lower_multicall3};
 use crate::raw::lower_raw_calldata;
 
 /// Canonical schema version for lowered execution envelopes (`"1.0.0"`).
 pub const LOWERING_SCHEMA_VERSION: &str = hpm_domain::SCHEMA_VERSION;
 
 pub use error::{LoweringError, LoweringWarning};
+pub use guard::{
+    ALLOWLISTED_GUARD_SELECTORS, AaveHealthCheck, BalanceDeltaCheck, BalanceFloorCheck,
+    BeaconCodehashCheck, CodehashCheck, CompoundLiquidityCheck, DebtTokenCapCheck,
+    DecodedGuardChecks, DiamondFacetCheck, MaxSpendCheck, PostConditionBundle, ZeroAllowanceCheck,
+    assertBalanceDeltasCall, assertBalanceFloorsCall, assertCodehashesCall, assertDeadlineCall,
+    assertLendingInvariantsCall, assertMaxSpendsCall, assertPostConditionsCall,
+    assertZeroAllowancesCall, build_assert_deadline_guard_spec,
+    build_assert_lending_invariants_call, build_assert_post_conditions_call,
+    build_post_condition_guard_spec, decode_and_verify_guard_calldata,
+    is_allowlisted_guard_selector,
+};
 pub use makina::{
     CaliberInstruction, CaliberSwapOrder, DebtPositionKind, MEDICI_V1_ODD_SENTINEL,
     MakinaMerkleTree, MerkleOddPadding, compute_caliber_masked_state_hash, compute_commands_hash,
     compute_makina_core_v2_leaf, compute_makina_leaf, compute_makina_x_leaf,
     compute_masked_state_hash, compute_medici_v1_leaf, compute_merkle_root_from_proof,
     compute_packed_address_array_hash, compute_slot_index_bitmap,
+    decode_caliber_account_for_position_return, decode_makina_x_account_for_position_return,
     encode_caliber_account_for_position_calldata, encode_caliber_harvest_calldata,
     encode_caliber_manage_flash_loan_calldata, encode_caliber_manage_position_calldata,
-    encode_medici_v1_calldata, hash_sorted_pair, verify_merkle_proof,
+    encode_makina_x_account_for_position_calldata, encode_medici_v1_calldata, hash_sorted_pair,
+    verify_merkle_proof,
 };
 pub use multicall3::{
     ERC20_APPROVE_SELECTOR, ERC20_TRANSFER_FROM_SELECTOR, ERC20_TRANSFER_SELECTOR,
-    MULTICALL3_ADDRESS, encode_multicall3_envelope, is_erc20_bool_return_selector,
-    verify_multicall3_erc20_return_data, verify_multicall3_erc20_return_data_with_allowlist,
+    MULTICALL3_ADDRESS, Multicall3CallManifestEntry, encode_multicall3_envelope,
+    extract_multicall3_call_manifest, is_erc20_bool_return_selector,
+    verify_multicall3_batch_results_with_allowlist, verify_multicall3_erc20_return_data,
+    verify_multicall3_erc20_return_data_with_allowlist,
 };
 pub use seal::{
     BroadcastReceiptStatus, SealedBundle, attach_sealed_to_atomic_bundle, compute_approval_digest,
@@ -64,6 +81,7 @@ pub use spec::{
     MakinaContext, MakinaDispatchSpec, MakinaInstructionMetadata, MakinaInstructionType,
     MakinaPairedAccounting, MakinaSwapOrderSpec, OptionalClaimPolicy, PostConditionGuardPolicy,
     PostConditionGuardSpec, ReturnCaptureMode, ReturnDataShape, SafeErc20ReturnPolicy,
+    UnpinnedSlotPolicy,
 };
 pub use weiroll::{
     DecodedWeirollCommand, SlotCommitment, WEIROLL_ALLOWED_FLAGS_MASK, WEIROLL_CALLTYPE_MASK,
@@ -134,14 +152,8 @@ pub fn lower_bundle(
     sealed_code_pins.dedup();
 
     let postcondition_commitment = active_guard
-        .map(|guard| {
-            build_postcondition_commitment(
-                guard,
-                &payload,
-                &sealed_code_pins,
-                request.expires_at_unix_secs,
-            )
-        })
+        .as_ref()
+        .map(|verified| build_postcondition_commitment(verified, &payload))
         .transpose()?;
 
     let bundle = LoweredBundle {
@@ -215,15 +227,19 @@ fn build_sealed_tx_envelopes(
     }
 }
 
+struct VerifiedGuardContext<'a> {
+    spec: &'a PostConditionGuardSpec,
+    decoded: DecodedGuardChecks,
+    encoded_calldata: Bytes,
+}
+
 fn build_postcondition_commitment(
-    guard: &PostConditionGuardSpec,
+    verified: &VerifiedGuardContext<'_>,
     payload: &LoweredPayload,
-    sealed_code_pins: &[SealedCodePin],
-    expires_at_unix_secs: u64,
 ) -> Result<PostConditionCommitment, LoweringError> {
     let guard_idx_usize = match payload {
         LoweredPayload::Weiroll { commands, .. } | LoweredPayload::Makina { commands, .. } => {
-            let words_used = if guard.guard_call.args.len() > 6 {
+            let words_used = if verified.spec.guard_call.args.len() > 6 {
                 2usize
             } else {
                 1usize
@@ -255,90 +271,41 @@ fn build_postcondition_commitment(
 
     let mandatory_guard_call_index =
         u32::try_from(guard_idx_usize).map_err(|_| IrError::CapacityExceeded)?;
-    let codehash_pin_count = if guard.codehash_pin_count > 0 {
-        guard.codehash_pin_count
-    } else {
-        u32::try_from(sealed_code_pins.len()).unwrap_or(u32::MAX)
-    };
-    let checks_digest = compute_guard_checks_digest(
-        guard,
-        sealed_code_pins,
-        expires_at_unix_secs,
-        codehash_pin_count,
-    );
+    let checks_digest = PostConditionCommitment::compute_checks_digest(&verified.encoded_calldata);
 
     Ok(PostConditionCommitment {
-        guard_address: guard.guard_address,
+        guard_address: verified.spec.guard_address,
         mandatory_guard_call_index,
         checks_digest,
-        min_output_check_count: guard.min_output_check_count,
-        health_check_count: guard.health_check_count,
-        codehash_pin_count,
+        min_output_check_count: verified.decoded.min_output_checks,
+        health_check_count: verified.decoded.health_checks,
+        codehash_pin_count: verified.decoded.codehash_pins,
     })
 }
 
-fn compute_guard_checks_digest(
-    guard: &PostConditionGuardSpec,
-    sealed_code_pins: &[SealedCodePin],
-    expires_at_unix_secs: u64,
-    codehash_pin_count: u32,
-) -> B256 {
-    let mut w = CanonicalWriter::new("hpm.dev/v1/postcondition-guard-checks");
-    w.write_address(guard.guard_address)
-        .write_address(guard.guard_call.target)
-        .write_u64(expires_at_unix_secs)
-        .write_u32(guard.min_output_check_count)
-        .write_u32(guard.health_check_count)
-        .write_u32(codehash_pin_count);
-    if let Some(sel) = guard.guard_call.selector {
-        w.write_bytes(&sel);
-    }
-    w.write_u32(u32::try_from(guard.guard_call.args.len()).unwrap_or(u32::MAX));
-    for arg in &guard.guard_call.args {
-        match arg {
-            CallArg::StaticWord { word, .. } => {
-                w.write_u8(0).write_b256(*word);
-            }
-            CallArg::DynamicBytes { data, .. } => {
-                w.write_u8(1).write_bytes(data);
-            }
-            CallArg::RuntimeReturn {
-                from_call_index, ..
-            } => {
-                w.write_u8(2)
-                    .write_u64(u64::try_from(*from_call_index).unwrap_or(u64::MAX));
-            }
-            CallArg::AfterReceiptRef { boundary_id } => {
-                w.write_u8(3).write_u32(boundary_id.0);
-            }
-        }
-    }
-    w.write_u32(u32::try_from(sealed_code_pins.len()).unwrap_or(u32::MAX));
-    for pin in sealed_code_pins {
-        pin.write_canonical(&mut w);
-    }
-    w.finalize()
-}
-
 /// Validates and appends the mandatory terminal `HpmPostConditionGuard` `STATICCALL` for any
-/// state-changing bundle (`FC-10`), returning the effective call list and active guard spec.
+/// state-changing bundle (`FC-10`) and enforces `M2` on-chain economic bounds for any unpinned
+/// `MutableBounded` or numeric `RuntimeReturn` slot.
 fn prepare_calls_with_mandatory_guard<'a>(
     request: &'a LoweringRequest,
     policy: &LoweringPolicy,
-) -> Result<(Vec<LoweringCall>, Option<&'a PostConditionGuardSpec>), LoweringError> {
+) -> Result<(Cow<'a, [LoweringCall]>, Option<VerifiedGuardContext<'a>>), LoweringError> {
     let has_state_change = request
         .calls
         .iter()
         .any(|c| c.call_kind != CallKind::StaticCall);
+    let uses_unpinned_or_runtime =
+        weiroll::bundle_uses_unpinned_or_runtime_numeric_slots(&request.calls);
 
-    if !has_state_change {
-        return Ok((request.calls.clone(), None));
+    if !has_state_change && !uses_unpinned_or_runtime {
+        return Ok((Cow::Borrowed(&request.calls), None));
     }
 
     if policy.post_condition_guard_policy == PostConditionGuardPolicy::AllowUnguardedSequential
         && request.post_condition_guard.is_none()
+        && !uses_unpinned_or_runtime
     {
-        return Ok((request.calls.clone(), None));
+        return Ok((Cow::Borrowed(&request.calls), None));
     }
 
     // State-changing bundle under MandatoryForStateChanges (default): require atomic guard!
@@ -355,24 +322,56 @@ fn prepare_calls_with_mandatory_guard<'a>(
     let Some(guard) = &request.post_condition_guard else {
         return Err(LoweringError::MissingMandatoryPostConditionGuard {
             code: DiagCode::E5001,
-            detail: "state-changing execution bundle MUST include a terminal HpmPostConditionGuard STATICCALL (FC-10)"
+            detail: "state-changing or unpinned/runtime-wired execution bundle MUST include a terminal HpmPostConditionGuard STATICCALL (FC-10 / M2)"
                 .to_owned(),
         });
     };
 
-    validate_post_condition_guard_spec(guard)?;
-
-    let mut effective = request.calls.clone();
-    // Avoid duplicating if the caller already appended the exact identical terminal guard call
-    // (common for pre-signed Makina Merkle leaves whose leaf commits the terminal guard!).
-    let already_present = effective.last() == Some(&guard.guard_call);
-    if !already_present {
-        effective.push(guard.guard_call.clone());
+    let (decoded, encoded_calldata) = validate_post_condition_guard_spec(guard)?;
+    if has_state_change && !decoded.has_non_deadline_check() {
+        return Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: "state-changing HpmPostConditionGuard call cannot be deadline-only; include at least one balance, spend, lending, allowance, or codehash check (FC-10)"
+                .to_owned(),
+        });
     }
-    Ok((effective, Some(guard)))
+    if uses_unpinned_or_runtime
+        && matches!(
+            request.target,
+            ExecutionTarget::Weiroll | ExecutionTarget::Makina { .. }
+        )
+        && !decoded.has_economic_bound()
+    {
+        return Err(LoweringError::PolicyViolation {
+            code: DiagCode::E5005,
+            detail: "FC-03 / M2 violation: unpinned MutableBounded slot or numeric RuntimeReturn requires a pinned terminal HpmPostConditionGuard with at least one balance/spend/delta/health/debt bound"
+                .to_owned(),
+        });
+    }
+
+    // Avoid cloning when the caller already appended the exact identical terminal guard call
+    // (common for pre-signed Makina Merkle leaves whose leaf commits the terminal guard!).
+    let effective = if request.calls.last() == Some(&guard.guard_call) {
+        Cow::Borrowed(request.calls.as_slice())
+    } else {
+        let mut owned = Vec::with_capacity(request.calls.len().saturating_add(1));
+        owned.extend_from_slice(&request.calls);
+        owned.push(guard.guard_call.clone());
+        Cow::Owned(owned)
+    };
+    Ok((
+        effective,
+        Some(VerifiedGuardContext {
+            spec: guard,
+            decoded,
+            encoded_calldata,
+        }),
+    ))
 }
 
-fn validate_post_condition_guard_spec(guard: &PostConditionGuardSpec) -> Result<(), LoweringError> {
+fn validate_post_condition_guard_spec(
+    guard: &PostConditionGuardSpec,
+) -> Result<(DecodedGuardChecks, Bytes), LoweringError> {
     if guard.guard_address.is_zero() || guard.guard_call.target != guard.guard_address {
         return Err(LoweringError::MissingMandatoryPostConditionGuard {
             code: DiagCode::E5001,
@@ -400,14 +399,76 @@ fn validate_post_condition_guard_spec(guard: &PostConditionGuardSpec) -> Result<
                 .to_owned(),
         });
     }
-    if guard.guard_call.selector.is_none() || guard.guard_call.selector == Some([0u8; 4]) {
+    let selector = guard.guard_call.selector.ok_or_else(|| {
+        LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: "terminal HpmPostConditionGuard call requires a pinned allowlisted selector"
+                .to_owned(),
+        }
+    })?;
+    if !is_allowlisted_guard_selector(selector) {
         return Err(LoweringError::MissingMandatoryPostConditionGuard {
             code: DiagCode::E5001,
-            detail: "terminal HpmPostConditionGuard call requires a pinned non-zero view selector"
-                .to_owned(),
+            detail: format!(
+                "terminal guard selector 0x{} is not an allowlisted HpmPostConditionGuard entrypoint (FC-10)",
+                hex::encode(selector)
+            ),
         });
     }
-    Ok(())
+
+    // Every argument of HpmPostConditionGuard MUST be Pinned so relayers can never weaken guard
+    // thresholds in Makina's unchecked slots (M2 / FC-10).
+    for (idx, arg) in guard.guard_call.args.iter().enumerate() {
+        let pinned_static = matches!(
+            arg,
+            CallArg::StaticWord {
+                mutability: ArgMutability::Pinned,
+                ..
+            } | CallArg::DynamicBytes {
+                mutability: ArgMutability::Pinned,
+                ..
+            } | CallArg::AbiEncodedDynamicTail {
+                mutability: ArgMutability::Pinned,
+                ..
+            }
+        );
+        if !pinned_static {
+            return Err(LoweringError::MissingMandatoryPostConditionGuard {
+                code: DiagCode::E5001,
+                detail: format!(
+                    "HpmPostConditionGuard arg #{idx} MUST be Pinned static/ABI-encoded data (no MutableBounded or RuntimeReturn)"
+                ),
+            });
+        }
+    }
+
+    let (encoded_calldata, _) = encode_static_calldata(
+        0,
+        &guard.guard_call,
+        ExecutionTarget::Multicall3,
+        &LoweringPolicy::default(),
+    )?;
+    let decoded = decode_and_verify_guard_calldata(&encoded_calldata)?;
+
+    if guard.min_output_check_count != decoded.min_output_checks
+        || guard.health_check_count != decoded.health_checks
+        || guard.codehash_pin_count != decoded.codehash_pins
+    {
+        return Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: format!(
+                "declared PostConditionGuardSpec counts ({}, {}, {}) disagree with ABI-decoded guard calldata counts ({}, {}, {})",
+                guard.min_output_check_count,
+                guard.health_check_count,
+                guard.codehash_pin_count,
+                decoded.min_output_checks,
+                decoded.health_checks,
+                decoded.codehash_pins,
+            ),
+        });
+    }
+
+    Ok((decoded, encoded_calldata))
 }
 
 fn lower_weiroll_target(
@@ -451,8 +512,7 @@ fn lower_weiroll_target(
             state: encoded
                 .state
                 .iter()
-                .cloned()
-                .map(alloy_primitives::Bytes::from)
+                .map(|s| alloy_primitives::Bytes::from(s.slice(..)))
                 .collect(),
         }
         .abi_encode(),
@@ -547,38 +607,60 @@ fn pin_registry_codehashes_inner(
     addrs.sort_unstable();
     addrs.dedup();
 
-    let mut bound = 0usize;
+    let mut staged_codehashes: Vec<(Address, B256)> = Vec::new();
+    let mut staged_impl_hashes: Vec<(Address, B256)> = Vec::new();
+    let mut staged_pins: Vec<SealedCodePin> = Vec::new();
+
     for addr in addrs {
         let Some(verified) = registry.get_by_address(chain_id, addr) else {
             continue;
         };
-        if request
-            .verified_codehashes
-            .insert(addr, verified.codehash)
-            .is_none()
-        {
-            bound = bound.saturating_add(1);
-        }
-        if let Some(impl_hash) = verified.implementation_codehash {
-            let impl_key = verified.implementation.unwrap_or(addr);
-            let _ = request.verified_impl_codehashes.insert(impl_key, impl_hash);
-        }
         let mut invoked = selectors_by_addr.remove(&addr).unwrap_or_default();
         invoked.sort_unstable();
         invoked.dedup();
 
-        if !hpm_registry::is_empty_or_zero_codehash(verified.codehash)
-            && let Some(proxy) =
-                build_sealed_proxy_expectation(verified, diamond_facets.get(&addr), mode)?
-        {
-            request.sealed_code_pins.retain(|p| p.address != addr);
-            request.sealed_code_pins.push(SealedCodePin {
-                address: addr,
-                expected_runtime_codehash: verified.codehash,
-                invoked_selectors: invoked,
-                proxy,
-            });
+        let pin = if hpm_registry::is_empty_or_zero_codehash(verified.codehash) {
+            None
+        } else {
+            build_sealed_proxy_expectation(verified, diamond_facets.get(&addr), mode)?.map(
+                |proxy| SealedCodePin {
+                    address: addr,
+                    expected_runtime_codehash: verified.codehash,
+                    invoked_selectors: invoked,
+                    proxy,
+                },
+            )
+        };
+
+        staged_codehashes.push((addr, verified.codehash));
+        if let Some(impl_hash) = verified.implementation_codehash {
+            let impl_key = verified.implementation.unwrap_or(addr);
+            staged_impl_hashes.push((impl_key, impl_hash));
         }
+        if let (Some(beacon_addr), Some(beacon_hash)) =
+            (verified.beacon_address, verified.beacon_codehash)
+        {
+            staged_impl_hashes.push((beacon_addr, beacon_hash));
+        }
+        if let Some(code_pin) = pin {
+            staged_pins.push(code_pin);
+        }
+    }
+
+    let mut bound = 0usize;
+    for (addr, hash) in staged_codehashes {
+        if request.verified_codehashes.insert(addr, hash).is_none() {
+            bound = bound.saturating_add(1);
+        }
+    }
+    for (key, hash) in staged_impl_hashes {
+        let _ = request.verified_impl_codehashes.insert(key, hash);
+    }
+    for code_pin in staged_pins {
+        request
+            .sealed_code_pins
+            .retain(|p| p.address != code_pin.address);
+        request.sealed_code_pins.push(code_pin);
     }
     Ok(bound)
 }
@@ -609,13 +691,27 @@ fn build_sealed_proxy_expectation(
             expected_impl_codehash: hash,
         })),
         ProxyKind::Eip1967Beacon => {
-            Ok(
-                require_impl()?.map(|hash| SealedProxyExpectation::Eip1967Beacon {
-                    expected_beacon_address: None,
+            let Some(impl_hash) = require_impl()? else {
+                return Ok(None);
+            };
+            match verified.validate_beacon_pin(verified.beacon_address, verified.beacon_codehash) {
+                Ok(()) => Ok(Some(SealedProxyExpectation::Eip1967Beacon {
+                    expected_beacon_address: verified.beacon_address,
+                    expected_beacon_codehash: verified.beacon_codehash,
                     expected_impl_address: verified.implementation,
-                    expected_impl_codehash: hash,
-                }),
-            )
+                    expected_impl_codehash: impl_hash,
+                })),
+                Err(err) if mode == PinDiamondMode::FailClosed => {
+                    Err(LoweringError::PolicyViolation {
+                        code: DiagCode::E5005,
+                        detail: format!(
+                            "FC-02 Beacon proxy {} requires pinned non-zero beacon_address and non-empty beacon_codehash: {err}",
+                            verified.address
+                        ),
+                    })
+                }
+                Err(_) => Ok(None),
+            }
         }
         ProxyKind::Eip1167Clone => {
             Ok(

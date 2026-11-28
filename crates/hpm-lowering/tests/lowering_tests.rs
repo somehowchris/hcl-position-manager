@@ -5,32 +5,39 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use alloy_primitives::{Address, B256, U256, address, b256, keccak256};
+use alloy_primitives::{Address, B256, I256, U256, address, b256, keccak256};
+use alloy_sol_types::SolCall;
 use bytes::Bytes;
 use hpm_domain::{
     BlockRef, BoundaryId, Chain, DiagCode, ExecutionTarget, MakinaDialect, ProgramId,
-    RawCalldataPolicy,
+    RawCalldataPolicy, SimulationCertificate,
 };
-use hpm_execution_ir::LoweredPayload;
+use hpm_execution_ir::{LoweredPayload, PostConditionCommitment, SealedProxyExpectation};
 use hpm_lowering::{
-    ArgMutability, AtomicityRequirement, BroadcastReceiptStatus, CallArg, CallArgRole,
-    CallFailureMode, CallKind, CallerContextRequirement, DebtPositionKind, ERC20_APPROVE_SELECTOR,
-    ERC20_TRANSFER_SELECTOR, LoweringCall, LoweringError, LoweringPolicy, LoweringRequest,
-    LoweringWarning, MAINNET_USDT_ADDRESS, MEDICI_V1_ODD_SENTINEL, MULTICALL3_ADDRESS,
-    MakinaContext, MakinaDispatchSpec, MakinaInstructionMetadata, MakinaInstructionType,
-    MakinaMerkleTree, MakinaPairedAccounting, MakinaSwapOrderSpec, MerkleOddPadding,
-    OptionalClaimPolicy, PostConditionGuardPolicy, PostConditionGuardSpec, ReturnCaptureMode,
-    ReturnDataShape, SafeErc20ReturnPolicy, SlotCommitment, WEIROLL_ALLOWED_FLAGS_MASK,
-    WEIROLL_END_OF_ARGS, WEIROLL_FLAG_EXTENDED_COMMAND, WEIROLL_FORBIDDEN_UNPINNED_BITS_MASK,
-    WEIROLL_NO_OUTPUT, WeirollDialect, compile_weiroll_program_for_dialect,
-    compute_caliber_masked_state_hash, compute_commands_hash, compute_makina_core_v2_leaf,
-    compute_makina_x_leaf, compute_masked_state_hash, compute_medici_v1_leaf,
-    compute_packed_address_array_hash, compute_slot_index_bitmap, decode_weiroll_command_word,
-    encode_caliber_account_for_position_calldata, encode_caliber_harvest_calldata,
-    encode_caliber_manage_flash_loan_calldata, encode_caliber_manage_position_calldata,
-    encode_medici_v1_calldata, encode_weiroll_command_word, encode_weiroll_program, lower_bundle,
-    pin_registry_codehashes, validate_weiroll_command_word, verify_execution_id_byte_identity,
-    verify_merkle_proof, verify_multicall3_erc20_return_data, verify_sealed_bundle_for_broadcast,
+    ArgMutability, AtomicityRequirement, BalanceFloorCheck, BroadcastReceiptStatus, CallArg,
+    CallArgRole, CallFailureMode, CallKind, CallerContextRequirement, CodehashCheck,
+    DebtPositionKind, ERC20_APPROVE_SELECTOR, ERC20_TRANSFER_SELECTOR, LoweringCall, LoweringError,
+    LoweringPolicy, LoweringRequest, LoweringWarning, MAINNET_USDT_ADDRESS, MEDICI_V1_ODD_SENTINEL,
+    MULTICALL3_ADDRESS, MakinaContext, MakinaDispatchSpec, MakinaInstructionMetadata,
+    MakinaInstructionType, MakinaMerkleTree, MakinaPairedAccounting, MakinaSwapOrderSpec,
+    MerkleOddPadding, OptionalClaimPolicy, PostConditionBundle, PostConditionGuardPolicy,
+    PostConditionGuardSpec, ReturnCaptureMode, ReturnDataShape, SafeErc20ReturnPolicy,
+    SlotCommitment, UnpinnedSlotPolicy, WEIROLL_ALLOWED_FLAGS_MASK, WEIROLL_END_OF_ARGS,
+    WEIROLL_FLAG_EXTENDED_COMMAND, WEIROLL_FORBIDDEN_UNPINNED_BITS_MASK, WEIROLL_NO_OUTPUT,
+    WeirollDialect, assertCodehashesCall, assertPostConditionsCall,
+    build_assert_deadline_guard_spec, build_post_condition_guard_spec,
+    compile_weiroll_program_for_dialect, compute_caliber_masked_state_hash, compute_commands_hash,
+    compute_makina_core_v2_leaf, compute_makina_x_leaf, compute_masked_state_hash,
+    compute_medici_v1_leaf, compute_packed_address_array_hash, compute_slot_index_bitmap,
+    decode_caliber_account_for_position_return, decode_makina_x_account_for_position_return,
+    decode_weiroll_command_word, encode_caliber_account_for_position_calldata,
+    encode_caliber_harvest_calldata, encode_caliber_manage_flash_loan_calldata,
+    encode_caliber_manage_position_calldata, encode_makina_x_account_for_position_calldata,
+    encode_medici_v1_calldata, encode_weiroll_command_word, encode_weiroll_program,
+    extract_multicall3_call_manifest, lower_bundle, pin_registry_codehashes,
+    validate_weiroll_command_word, verify_execution_id_byte_identity, verify_merkle_proof,
+    verify_multicall3_batch_results_with_allowlist, verify_multicall3_erc20_return_data,
+    verify_sealed_bundle_for_broadcast,
 };
 use proptest::prelude::{ProptestConfig, any, proptest};
 
@@ -57,28 +64,24 @@ const fn sample_block_ref(chain: Chain) -> BlockRef {
     }
 }
 
-fn sample_guard_spec() -> PostConditionGuardSpec {
-    PostConditionGuardSpec {
-        guard_address: GUARD_ADDR,
-        guard_call: LoweringCall {
-            target: GUARD_ADDR,
-            selector: Some([0x99, 0x88, 0x77, 0x66]),
-            raw_calldata_override: None,
-            call_kind: CallKind::StaticCall,
-            native_value: U256::ZERO,
-            args: vec![CallArg::u256(
-                U256::from(1_795_000_300u64),
-                CallArgRole::Deadline,
-                ArgMutability::Pinned,
-            )],
-            return_mode: ReturnCaptureMode::Discard,
-            caller_context: CallerContextRequirement::ContextAgnostic,
-            failure_mode: CallFailureMode::MustSucceed,
-        },
-        min_output_check_count: 1,
-        health_check_count: 0,
-        codehash_pin_count: 1,
+fn sample_guard_bundle() -> PostConditionBundle {
+    PostConditionBundle {
+        deadline: U256::from(1_795_000_300u64),
+        codeChecks: vec![CodehashCheck {
+            target: WETH_ETH,
+            expectedHash: B256::repeat_byte(0xAA),
+        }],
+        balanceFloors: vec![BalanceFloorCheck {
+            token: WETH_ETH,
+            account: RECIPIENT,
+            minPostBal: U256::from(1u64),
+        }],
+        ..PostConditionBundle::default()
     }
+}
+
+fn sample_guard_spec() -> PostConditionGuardSpec {
+    build_post_condition_guard_spec(GUARD_ADDR, &sample_guard_bundle())
 }
 
 fn base_request(target: ExecutionTarget, calls: Vec<LoweringCall>) -> LoweringRequest {
@@ -1183,6 +1186,14 @@ fn fc01_and_fc07_broadcast_gate_catches_envelope_tamper_and_wave1_unsettled_boun
     let sealed = lower_bundle(&req, &policy).unwrap();
     let approved = sealed.execution_id;
     let approved_digest = sealed.approval_digest;
+    let cert = SimulationCertificate::new_authenticated(
+        approved.0,
+        sealed.bundle.block_ref,
+        sealed.bundle.mandate_hash,
+        sealed.bundle.expires_at_unix_secs,
+        B256::repeat_byte(0x77),
+    );
+    let cert_digest = cert.approval_digest;
 
     // FC-07: Wave-1 bundle MUST reject NotRequired and Missing boundary IDs!
     assert!(matches!(
@@ -1190,6 +1201,8 @@ fn fc01_and_fc07_broadcast_gate_catches_envelope_tamper_and_wave1_unsettled_boun
             &sealed,
             approved,
             approved_digest,
+            &cert,
+            cert_digest,
             1_795_000_100,
             &BroadcastReceiptStatus::NotRequired
         ),
@@ -1200,6 +1213,8 @@ fn fc01_and_fc07_broadcast_gate_catches_envelope_tamper_and_wave1_unsettled_boun
             &sealed,
             approved,
             approved_digest,
+            &cert,
+            cert_digest,
             1_795_000_100,
             &BroadcastReceiptStatus::settled_for([BoundaryId(9)])
         ),
@@ -1210,6 +1225,8 @@ fn fc01_and_fc07_broadcast_gate_catches_envelope_tamper_and_wave1_unsettled_boun
             &sealed,
             approved,
             approved_digest,
+            &cert,
+            cert_digest,
             1_795_000_100,
             &BroadcastReceiptStatus::settled_for([BoundaryId(3)])
         )
@@ -1223,8 +1240,6 @@ fn fc01_and_fc07_broadcast_gate_catches_envelope_tamper_and_wave1_unsettled_boun
         *last ^= 0x01;
     }
     env_tampered.encoded_envelope = Bytes::from(raw_env);
-    // Even if attacker recomputes the self-stored digest inside `env_tampered`, checking against
-    // the independently approved `approved_digest` STILL catches it!
     env_tampered.approval_digest = hpm_lowering::compute_approval_digest(
         approved,
         env_tampered.calldata_hash,
@@ -1238,6 +1253,8 @@ fn fc01_and_fc07_broadcast_gate_catches_envelope_tamper_and_wave1_unsettled_boun
             &env_tampered,
             approved,
             approved_digest,
+            &cert,
+            cert_digest,
             1_795_000_100,
             &BroadcastReceiptStatus::settled_for([BoundaryId(3)])
         ),
@@ -1250,6 +1267,8 @@ fn fc01_and_fc07_broadcast_gate_catches_envelope_tamper_and_wave1_unsettled_boun
             &sealed,
             approved,
             approved_digest,
+            &cert,
+            cert_digest,
             1_795_000_301,
             &BroadcastReceiptStatus::settled_for([BoundaryId(3)])
         ),
@@ -1260,6 +1279,73 @@ fn fc01_and_fc07_broadcast_gate_catches_envelope_tamper_and_wave1_unsettled_boun
     assert!(matches!(
         verify_execution_id_byte_identity(&mutated_bundle, approved),
         Err(LoweringError::ExecutionIdMismatch { .. })
+    ));
+}
+
+#[test]
+fn blocker1_fc01_broadcast_gate_rejects_tampered_or_zero_outcome_certificate() {
+    let policy = LoweringPolicy::default();
+    let req = base_request(
+        ExecutionTarget::Weiroll,
+        vec![sample_transfer_call(5_000, ArgMutability::Pinned)],
+    );
+    let sealed = lower_bundle(&req, &policy).unwrap();
+    let approved = sealed.execution_id;
+    let cert = SimulationCertificate::new_authenticated(
+        approved.0,
+        sealed.bundle.block_ref,
+        sealed.bundle.mandate_hash,
+        sealed.bundle.expires_at_unix_secs,
+        B256::repeat_byte(0x77),
+    );
+    assert!(
+        verify_sealed_bundle_for_broadcast(
+            &sealed,
+            approved,
+            sealed.approval_digest,
+            &cert,
+            cert.approval_digest,
+            1_795_000_100,
+            &BroadcastReceiptStatus::NotRequired
+        )
+        .is_ok()
+    );
+
+    // Swapping execution_id across serialization boundary breaks authenticated BLAKE3 binding!
+    let mut swapped_cert = cert.clone();
+    swapped_cert.execution_id = B256::repeat_byte(0xFE);
+    assert!(matches!(
+        verify_sealed_bundle_for_broadcast(
+            &sealed,
+            approved,
+            sealed.approval_digest,
+            &swapped_cert,
+            cert.approval_digest,
+            1_795_000_100,
+            &BroadcastReceiptStatus::NotRequired
+        ),
+        Err(LoweringError::SimulationCertificateInvalid { .. })
+    ));
+
+    // Zero simulation_outcome_digest MUST fail closed even with matching approval_digest!
+    let zero_outcome = SimulationCertificate::new_authenticated(
+        approved.0,
+        sealed.bundle.block_ref,
+        sealed.bundle.mandate_hash,
+        sealed.bundle.expires_at_unix_secs,
+        B256::ZERO,
+    );
+    assert!(matches!(
+        verify_sealed_bundle_for_broadcast(
+            &sealed,
+            approved,
+            sealed.approval_digest,
+            &zero_outcome,
+            zero_outcome.approval_digest,
+            1_795_000_100,
+            &BroadcastReceiptStatus::NotRequired
+        ),
+        Err(LoweringError::SimulationCertificateInvalid { .. })
     ));
 }
 
@@ -1284,7 +1370,14 @@ fn blocker1_blocker4_seals_tx_envelope_and_postcondition_commitment() {
     let pc = sealed.bundle.postcondition_commitment.as_ref().unwrap();
     assert_eq!(pc.guard_address, GUARD_ADDR);
     assert_eq!(pc.mandatory_guard_call_index, 1);
-    assert!(!pc.checks_digest.is_zero());
+    let expected_guard_cd = assertPostConditionsCall {
+        bundle: sample_guard_bundle(),
+    }
+    .abi_encode();
+    assert_eq!(
+        pc.checks_digest,
+        PostConditionCommitment::compute_checks_digest(&expected_guard_cd)
+    );
 
     let mut tx_tampered = sealed.bundle;
     if let Some(tx0) = tx_tampered.transactions.first_mut() {
@@ -1334,6 +1427,419 @@ fn blocker3_registry_pinning_seals_proxy_expectations_and_invoked_selectors() {
     assert!(matches!(
         verify_execution_id_byte_identity(&tampered, sealed.execution_id),
         Err(LoweringError::ExecutionIdMismatch { .. })
+    ));
+}
+
+#[test]
+fn blocker3_fc10_guard_allowlist_counts_and_deadline_only_rejection() {
+    let policy = LoweringPolicy::default();
+    let call = sample_transfer_call(1_000, ArgMutability::Pinned);
+
+    // 1. Arbitrary non-allowlisted guard selector MUST fail closed!
+    let mut bad_sel_req = base_request(ExecutionTarget::Weiroll, vec![call.clone()]);
+    bad_sel_req.post_condition_guard = Some(PostConditionGuardSpec {
+        guard_address: GUARD_ADDR,
+        guard_call: LoweringCall {
+            target: GUARD_ADDR,
+            selector: Some([0x99, 0x88, 0x77, 0x66]),
+            raw_calldata_override: None,
+            call_kind: CallKind::StaticCall,
+            native_value: U256::ZERO,
+            args: vec![CallArg::u256(
+                U256::from(1_795_000_300u64),
+                CallArgRole::Deadline,
+                ArgMutability::Pinned,
+            )],
+            return_mode: ReturnCaptureMode::Discard,
+            caller_context: CallerContextRequirement::ContextAgnostic,
+            failure_mode: CallFailureMode::MustSucceed,
+        },
+        min_output_check_count: 1,
+        health_check_count: 0,
+        codehash_pin_count: 1,
+    });
+    assert!(matches!(
+        lower_bundle(&bad_sel_req, &policy),
+        Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            ..
+        })
+    ));
+
+    // 2. Real assertDeadline-only guard on a state-changing bundle MUST fail closed!
+    let mut deadline_only_req = base_request(ExecutionTarget::Weiroll, vec![call.clone()]);
+    deadline_only_req.post_condition_guard = Some(build_assert_deadline_guard_spec(
+        GUARD_ADDR,
+        U256::from(1_795_000_300u64),
+    ));
+    assert!(matches!(
+        lower_bundle(&deadline_only_req, &policy),
+        Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            ..
+        })
+    ));
+
+    // 3. Declared vs ABI-decoded count mismatch MUST fail closed!
+    let mut count_mismatch = base_request(ExecutionTarget::Weiroll, vec![call]);
+    let mut mismatch_guard = sample_guard_spec();
+    mismatch_guard.min_output_check_count = 9;
+    count_mismatch.post_condition_guard = Some(mismatch_guard);
+    assert!(matches!(
+        lower_bundle(&count_mismatch, &policy),
+        Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn major_fc02_beacon_proxy_pin_fails_closed_without_beacon_metadata_and_seals_with_it() {
+    let contracts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+    let raw_toml = std::fs::read_to_string(contracts_dir.join("manifest.toml")).unwrap();
+    let mut manifest = hpm_registry::ManifestFile::from_toml_str(&raw_toml).unwrap();
+    let template = manifest
+        .contracts
+        .iter()
+        .find(|c| c.id == "weth_eth")
+        .unwrap()
+        .clone();
+
+    let beacon_proxy_addr = address!("9999999999999999999999999999999999999991");
+    let beacon_addr = address!("9999999999999999999999999999999999999992");
+    let impl_addr = address!("9999999999999999999999999999999999999993");
+    let impl_hash = B256::repeat_byte(0x44);
+    let beacon_hash = B256::repeat_byte(0x55);
+
+    let mut unpinned_entry = template;
+    unpinned_entry.id = "test_beacon_unpinned".to_owned();
+    unpinned_entry.address = beacon_proxy_addr.to_checksum(None);
+    unpinned_entry.proxy_kind = hpm_registry::ProxyKind::Eip1967Beacon;
+    unpinned_entry.implementation = Some(impl_addr.to_checksum(None));
+    unpinned_entry.implementation_codehash = Some(format!("{impl_hash:#x}"));
+    unpinned_entry.beacon_address = None;
+    unpinned_entry.beacon_codehash = None;
+    manifest.contracts.push(unpinned_entry);
+
+    let reg_unpinned =
+        hpm_registry::ContractRegistry::from_manifest(&contracts_dir, &manifest).unwrap();
+    let mut req = base_request(
+        ExecutionTarget::Weiroll,
+        vec![LoweringCall {
+            target: beacon_proxy_addr,
+            ..sample_transfer_call(100, ArgMutability::Pinned)
+        }],
+    );
+    assert!(matches!(
+        hpm_lowering::pin_registry_codehashes_strict(&mut req, &reg_unpinned, &BTreeMap::new()),
+        Err(LoweringError::PolicyViolation {
+            code: DiagCode::E5005,
+            ..
+        })
+    ));
+
+    if let Some(last) = manifest.contracts.last_mut() {
+        last.beacon_address = Some(beacon_addr.to_checksum(None));
+        last.beacon_codehash = Some(format!("{beacon_hash:#x}"));
+    }
+    let reg_pinned =
+        hpm_registry::ContractRegistry::from_manifest(&contracts_dir, &manifest).unwrap();
+    let bound =
+        hpm_lowering::pin_registry_codehashes_strict(&mut req, &reg_pinned, &BTreeMap::new())
+            .unwrap();
+    assert!(bound >= 1);
+    assert!(req.sealed_code_pins.iter().any(|p| {
+        p.address == beacon_proxy_addr
+            && p.proxy
+                == SealedProxyExpectation::Eip1967Beacon {
+                    expected_beacon_address: Some(beacon_addr),
+                    expected_beacon_codehash: Some(beacon_hash),
+                    expected_impl_address: Some(impl_addr),
+                    expected_impl_codehash: impl_hash,
+                }
+    }));
+    let sealed = lower_bundle(&req, &LoweringPolicy::default()).unwrap();
+    assert!(sealed.bundle.validate_sealed_invariants().is_ok());
+}
+
+#[test]
+fn major_m1_makina_rejects_standalone_flash_loan_and_decodes_makinax_single_word() {
+    let policy = LoweringPolicy::default();
+    let guard = sample_guard_spec();
+    let calls = vec![
+        sample_transfer_call(1_000, ArgMutability::Pinned),
+        guard.guard_call,
+    ];
+    let encoded = encode_weiroll_program(&calls, &policy).unwrap();
+    let bitmap = compute_slot_index_bitmap(&encoded.commitments, encoded.state.len()).unwrap();
+    let fl_leaf = compute_makina_core_v2_leaf(
+        U256::from(7u64),
+        DebtPositionKind::Asset,
+        U256::ZERO,
+        MakinaInstructionType::FlashLoanManagement,
+        &[WETH_ETH],
+        &[WETH_ETH],
+        &encoded.commands,
+        &encoded.state,
+        bitmap,
+    )
+    .unwrap();
+    let acct_leaf = compute_makina_x_leaf(
+        U256::from(7u64),
+        DebtPositionKind::Asset,
+        U256::from(1u64),
+        MakinaInstructionType::Accounting,
+        &[WETH_ETH],
+        &[WETH_ETH],
+        &encoded.commands,
+        &encoded.state,
+        bitmap,
+    )
+    .unwrap();
+    let tree =
+        MakinaMerkleTree::build(&[fl_leaf, acct_leaf], MerkleOddPadding::PromoteOdd).unwrap();
+
+    // 1. Standalone top-level ManageFlashLoan MUST fail closed!
+    let mut fl_req = base_request(
+        ExecutionTarget::Makina {
+            dialect: MakinaDialect::MakinaCoreV2,
+        },
+        calls.clone(),
+    );
+    fl_req.makina = Some(MakinaContext {
+        metadata: MakinaInstructionMetadata::MakinaCoreV2 {
+            position_id: U256::from(7u64),
+            is_debt: false,
+            group_id: U256::ZERO,
+            instruction_type: MakinaInstructionType::FlashLoanManagement,
+            affected_tokens: vec![WETH_ETH],
+            position_tokens: vec![WETH_ETH],
+            dispatch: MakinaDispatchSpec::ManageFlashLoan {
+                token: WETH_ETH,
+                amount: U256::from(5_000u64),
+            },
+        },
+        merkle_proof: tree.proof(0).unwrap(),
+        expected_root: tree.root(),
+    });
+    assert!(matches!(
+        lower_bundle(&fl_req, &policy),
+        Err(LoweringError::InvalidCallSpec(_))
+    ));
+
+    // 2. MakinaX accountForPosition encodes and decodes single 32-byte uint256 word (distinct from Caliber 64B).
+    let mut mx_req = base_request(
+        ExecutionTarget::Makina {
+            dialect: MakinaDialect::MakinaX,
+        },
+        calls,
+    );
+    mx_req.makina = Some(MakinaContext {
+        metadata: MakinaInstructionMetadata::MakinaX {
+            safe_account: SENDER,
+            module_address: EXECUTOR,
+            position_id: U256::from(7u64),
+            is_debt: false,
+            group_id: U256::from(1u64),
+            instruction_type: MakinaInstructionType::Accounting,
+            affected_tokens: vec![WETH_ETH],
+            position_tokens: vec![WETH_ETH],
+            dispatch: MakinaDispatchSpec::AccountForPosition,
+        },
+        merkle_proof: tree.proof(1).unwrap(),
+        expected_root: tree.root(),
+    });
+    let mx_sealed = lower_bundle(&mx_req, &policy).unwrap();
+    let instr = hpm_lowering::CaliberInstruction::default();
+    assert_eq!(
+        mx_sealed.encoded_envelope.get(0..4),
+        encode_makina_x_account_for_position_calldata(instr).get(0..4)
+    );
+
+    let one_word = U256::from(42_000u64).to_be_bytes::<32>();
+    assert_eq!(
+        decode_makina_x_account_for_position_return(&one_word).unwrap(),
+        U256::from(42_000u64)
+    );
+    let mut two_words = Vec::with_capacity(64);
+    two_words.extend_from_slice(&U256::from(99u64).to_be_bytes::<32>());
+    two_words.extend_from_slice(&I256::try_from(-5i64).unwrap().to_be_bytes::<32>());
+    assert!(decode_makina_x_account_for_position_return(&two_words).is_err());
+    assert_eq!(
+        decode_caliber_account_for_position_return(&two_words).unwrap(),
+        (U256::from(99u64), I256::try_from(-5i64).unwrap())
+    );
+}
+
+#[test]
+fn major_m2_unpinned_slots_require_economic_guard_and_pin_all_slots_policy_pins_bitmap() {
+    let policy = LoweringPolicy::default();
+    let bounded = ArgMutability::bounded_up_to(U256::from(10_000u64));
+    let codehash_only_guard = PostConditionGuardSpec {
+        guard_address: GUARD_ADDR,
+        guard_call: LoweringCall {
+            target: GUARD_ADDR,
+            selector: Some(assertCodehashesCall::SELECTOR),
+            raw_calldata_override: None,
+            call_kind: CallKind::StaticCall,
+            native_value: U256::ZERO,
+            args: vec![
+                CallArg::AbiEncodedDynamicTail {
+                    data: Bytes::from(
+                        alloy_sol_types::SolValue::abi_encode(&vec![CodehashCheck {
+                            target: WETH_ETH,
+                            expectedHash: B256::repeat_byte(0xAA),
+                        }])
+                        .get(32..)
+                        .unwrap()
+                        .to_vec(),
+                    ),
+                    role: CallArgRole::GenericStaticWord,
+                    mutability: ArgMutability::Pinned,
+                },
+                CallArg::AbiEncodedDynamicTail {
+                    data: Bytes::from_static(&[0u8; 32]),
+                    role: CallArgRole::GenericStaticWord,
+                    mutability: ArgMutability::Pinned,
+                },
+                CallArg::AbiEncodedDynamicTail {
+                    data: Bytes::from_static(&[0u8; 32]),
+                    role: CallArgRole::GenericStaticWord,
+                    mutability: ArgMutability::Pinned,
+                },
+            ],
+            return_mode: ReturnCaptureMode::Discard,
+            caller_context: CallerContextRequirement::ContextAgnostic,
+            failure_mode: CallFailureMode::MustSucceed,
+        },
+        min_output_check_count: 0,
+        health_check_count: 0,
+        codehash_pin_count: 1,
+    };
+
+    // 1. MutableBounded slot with codehash-only guard (0 economic bounds) MUST fail closed!
+    let mut req = base_request(
+        ExecutionTarget::Weiroll,
+        vec![sample_transfer_call(500, bounded)],
+    );
+    req.post_condition_guard = Some(codehash_only_guard);
+    assert!(matches!(
+        lower_bundle(&req, &policy),
+        Err(LoweringError::PolicyViolation {
+            code: DiagCode::E5005,
+            ..
+        })
+    ));
+
+    // 2. PinAllSlotsInBitmap rejects MutableBounded outright and pins every slot when Pinned!
+    let pin_all_policy = LoweringPolicy {
+        unpinned_slot_policy: UnpinnedSlotPolicy::PinAllSlotsInBitmap,
+        ..LoweringPolicy::default()
+    };
+    assert!(matches!(
+        encode_weiroll_program(&[sample_transfer_call(500, bounded)], &pin_all_policy),
+        Err(LoweringError::PolicyViolation {
+            code: DiagCode::E5005,
+            ..
+        })
+    ));
+    let enc = encode_weiroll_program(
+        &[sample_transfer_call(500, ArgMutability::Pinned)],
+        &pin_all_policy,
+    )
+    .unwrap();
+    let bm = compute_slot_index_bitmap(&enc.commitments, enc.state.len()).unwrap();
+    assert_eq!(bm, (1u128 << 127) | (1u128 << 126));
+}
+
+#[test]
+fn minor_multicall3_manifest_retains_allow_failure_and_blocks_mandatory_and_erc20_false() {
+    let permit_opt = LoweringPolicy {
+        optional_claim_policy: OptionalClaimPolicy::PermitExplicitOptionalClaims,
+        erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
+        ..LoweringPolicy::default()
+    };
+    let mandatory_transfer = sample_transfer_call(500, ArgMutability::Pinned);
+    let optional_claim = LoweringCall {
+        target: TARGET_A,
+        selector: Some([0x12, 0x34, 0x56, 0x78]),
+        raw_calldata_override: None,
+        call_kind: CallKind::Call,
+        native_value: U256::ZERO,
+        args: vec![],
+        return_mode: ReturnCaptureMode::Discard,
+        caller_context: CallerContextRequirement::ContextAgnostic,
+        failure_mode: CallFailureMode::OptionalClaimAllowFailure,
+    };
+    let req = base_request(
+        ExecutionTarget::Multicall3,
+        vec![mandatory_transfer, optional_claim],
+    );
+    let sealed = lower_bundle(&req, &permit_opt).unwrap();
+    let LoweredPayload::Multicall3 { calls } = &sealed.bundle.payload else {
+        assert!(matches!(
+            sealed.bundle.payload,
+            LoweredPayload::Multicall3 { .. }
+        ));
+        return;
+    };
+
+    let manifest = extract_multicall3_call_manifest(calls);
+    assert_eq!(manifest.len(), 3);
+    assert_eq!(
+        manifest.iter().map(|m| m.allow_failure).collect::<Vec<_>>(),
+        vec![false, true, false]
+    );
+
+    let mut true_word = [0u8; 32];
+    if let Some(last) = true_word.get_mut(31) {
+        *last = 1;
+    }
+    let encode_results = |entries: &[(bool, &[u8])]| -> Vec<u8> {
+        let tuples: Vec<(bool, alloy_primitives::Bytes)> = entries
+            .iter()
+            .map(|&(ok, data)| (ok, alloy_primitives::Bytes::copy_from_slice(data)))
+            .collect();
+        alloy_sol_types::SolValue::abi_encode(&tuples)
+    };
+
+    let empty_void = BTreeSet::new();
+    // Optional call #1 fails -> allowed and reported!
+    let ok_with_opt_fail = encode_results(&[(true, &true_word), (false, &[]), (true, &[])]);
+    assert_eq!(
+        verify_multicall3_batch_results_with_allowlist(
+            Chain::EthereumMainnet,
+            calls,
+            &ok_with_opt_fail,
+            &empty_void
+        )
+        .unwrap(),
+        vec![1usize]
+    );
+
+    // Mandatory call #0 returns ERC-20 `false` -> blocked!
+    let erc20_false = encode_results(&[(true, &[0u8; 32]), (true, &[]), (true, &[])]);
+    assert!(matches!(
+        verify_multicall3_batch_results_with_allowlist(
+            Chain::EthereumMainnet,
+            calls,
+            &erc20_false,
+            &empty_void
+        ),
+        Err(LoweringError::Erc20FalseReturn { call_index: 0, .. })
+    ));
+
+    // Mandatory guard call #2 reverts (`success = false`) -> blocked!
+    let guard_failed = encode_results(&[(true, &true_word), (true, &[]), (false, &[])]);
+    assert!(matches!(
+        verify_multicall3_batch_results_with_allowlist(
+            Chain::EthereumMainnet,
+            calls,
+            &guard_failed,
+            &empty_void
+        ),
+        Err(LoweringError::InvalidCallSpec(_))
     ));
 }
 

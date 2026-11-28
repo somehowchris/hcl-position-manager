@@ -147,6 +147,111 @@ pub fn verify_multicall3_erc20_return_data(
     )
 }
 
+/// Per-subcall manifest entry retaining `allow_failure` and ERC-20 return flags.
+///
+/// Downstream simulation (`hpm-sim`) uses this manifest to respect explicitly enabled optional
+/// claims while rejecting mandatory failures and silent ERC-20 `false` returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Multicall3CallManifestEntry {
+    /// Zero-based sub-call index inside `Multicall3` `calls`.
+    pub call_index: usize,
+    /// Target contract address.
+    pub target: Address,
+    /// 4-byte function selector if calldata length >= 4.
+    pub selector: Option<[u8; 4]>,
+    /// Explicit per-call `allowFailure` flag preserved from `Multicall3Call`.
+    pub allow_failure: bool,
+    /// Whether this call invokes a non-reverting ERC-20 bool-return method.
+    pub requires_erc20_bool_check: bool,
+}
+
+/// Extracts the canonical per-call manifest (preserving `allow_failure`) from lowered
+/// [`Multicall3Call`] entries.
+#[must_use]
+pub fn extract_multicall3_call_manifest(
+    calls: &[Multicall3Call],
+) -> Vec<Multicall3CallManifestEntry> {
+    calls
+        .iter()
+        .enumerate()
+        .map(|(call_index, call)| {
+            let selector = call.call_data.get(0..4).map(|s| {
+                [
+                    s.first().copied().unwrap_or(0),
+                    s.get(1).copied().unwrap_or(0),
+                    s.get(2).copied().unwrap_or(0),
+                    s.get(3).copied().unwrap_or(0),
+                ]
+            });
+            let requires_erc20_bool_check = selector.is_some_and(is_erc20_bool_return_selector);
+            Multicall3CallManifestEntry {
+                call_index,
+                target: call.target,
+                selector,
+                allow_failure: call.allow_failure,
+                requires_erc20_bool_check,
+            }
+        })
+        .collect()
+}
+
+/// Verifies top-level ABI-encoded `Multicall3.Result[]` return bytes against the per-call manifest.
+///
+/// Respects `allow_failure = true` for explicitly optional claims while rejecting mandatory
+/// failures and silent ERC-20 `false` or unallowlisted-empty returns.
+///
+/// Returns the sorted indices of optional calls that returned `success = false`.
+///
+/// # Errors
+///
+/// Returns [`LoweringError::InvalidCallSpec`] if decoding fails, result count mismatches, or a
+/// mandatory call (`allow_failure = false`) failed; returns [`LoweringError::Erc20FalseReturn`] if
+/// a succeeding ERC-20 call returned `false` or unallowlisted empty bytes.
+pub fn verify_multicall3_batch_results_with_allowlist(
+    chain: Chain,
+    calls: &[Multicall3Call],
+    batch_return_data: &[u8],
+    void_return_erc20s: &BTreeSet<(Chain, Address)>,
+) -> Result<Vec<usize>, LoweringError> {
+    let decoded = aggregate3Call::abi_decode_returns(batch_return_data).map_err(|err| {
+        LoweringError::InvalidCallSpec(format!("invalid Multicall3 Result[] return data: {err}"))
+    })?;
+    if decoded.len() != calls.len() {
+        return Err(LoweringError::InvalidCallSpec(format!(
+            "Multicall3 Result[] count {} != call count {}",
+            decoded.len(),
+            calls.len()
+        )));
+    }
+    let manifest = extract_multicall3_call_manifest(calls);
+    let mut optional_failed = Vec::new();
+    for (entry, res) in manifest.iter().zip(decoded.iter()) {
+        if !res.success {
+            if entry.allow_failure {
+                optional_failed.push(entry.call_index);
+                continue;
+            }
+            return Err(LoweringError::InvalidCallSpec(format!(
+                "mandatory Multicall3 call #{} to {} returned success=false",
+                entry.call_index, entry.target
+            )));
+        }
+        if entry.requires_erc20_bool_check
+            && let Some(sel) = entry.selector
+        {
+            verify_multicall3_erc20_return_data_with_allowlist(
+                chain,
+                entry.target,
+                entry.call_index,
+                sel,
+                res.returnData.as_ref(),
+                void_return_erc20s,
+            )?;
+        }
+    }
+    Ok(optional_failed)
+}
+
 /// Encodes concrete `Multicall3Call` entries into exact `aggregate3` (when all `value == 0`) or
 /// `aggregate3Value` (when any `value > 0`) ABI calldata.
 #[must_use]
@@ -159,7 +264,7 @@ pub fn encode_multicall3_envelope(calls: &[Multicall3Call]) -> Bytes {
                 target: c.target,
                 allowFailure: c.allow_failure,
                 value: c.value,
-                callData: alloy_primitives::Bytes::from(c.call_data.clone()),
+                callData: alloy_primitives::Bytes::from(c.call_data.slice(..)),
             })
             .collect();
         Bytes::from(
@@ -174,7 +279,7 @@ pub fn encode_multicall3_envelope(calls: &[Multicall3Call]) -> Bytes {
             .map(|c| Call3 {
                 target: c.target,
                 allowFailure: c.allow_failure,
-                callData: alloy_primitives::Bytes::from(c.call_data.clone()),
+                callData: alloy_primitives::Bytes::from(c.call_data.slice(..)),
             })
             .collect();
         Bytes::from(
@@ -256,6 +361,11 @@ pub(crate) fn encode_static_calldata(
                     let pad = 32usize.saturating_sub(rem);
                     tail.resize(tail.len().saturating_add(pad), 0u8);
                 }
+            }
+            CallArg::AbiEncodedDynamicTail { data, .. } => {
+                let offset = head_bytes.saturating_add(tail.len());
+                head.extend_from_slice(&U256::from(offset).to_be_bytes::<32>());
+                tail.extend_from_slice(data);
             }
             CallArg::RuntimeReturn { .. } => {
                 return Err(LoweringError::UnsupportedCapability {

@@ -15,8 +15,8 @@ use std::path::PathBuf;
 
 use alloy_primitives::U256;
 use hpm_domain::{
-    ContractId, DependencyKind, DiagCode, ExecutionTarget, FileId, ReceiptStandard, Severity,
-    SourceFile,
+    BoundaryId, ContractId, DependencyKind, DiagCode, ExecutionTarget, FileId, ReceiptStandard,
+    Severity, SourceFile,
 };
 use hpm_execution_ir::{DebtDirection, EntitlementEffect, IrOp, IrType};
 use hpm_hcl::{
@@ -3219,6 +3219,271 @@ call "join_bridges" {{
         call_ba.provenance,
         "boundary provenance union must be strictly order-independent regardless of operand order"
     );
+    Ok(())
+}
+
+fn find_node<'a>(
+    prog: &'a hpm_hcl::CompiledProgram,
+    label: &str,
+) -> Result<&'a hpm_execution_ir::IrNode, String> {
+    prog.ir
+        .graph
+        .nodes()
+        .iter()
+        .find(|n| n.label == label)
+        .ok_or_else(|| format!("missing node {label}"))
+}
+
+#[test]
+fn bridge_produced_boundary_matches_consumer_and_ignores_swaps() -> TestResult {
+    let hcl = format!(
+        r#"
+asset "weth_mainnet" {{
+  chain    = "mainnet"
+  address  = "{WETH_MAINNET}"
+  decimals = 18
+}}
+asset "wsteth_mainnet" {{
+  chain    = "mainnet"
+  address  = "{WSTETH_MAINNET}"
+  decimals = 18
+}}
+asset "weth_base" {{
+  chain    = "base"
+  address  = "{WETH_BASE}"
+  decimals = 18
+}}
+asset "wsteth_base" {{
+  chain    = "base"
+  address  = "{WSTETH_BASE}"
+  decimals = 18
+}}
+contract "router_base" {{
+  chain            = "base"
+  address          = "{BEEFY_CLM_TOKEN}"
+  runtime_bytecode = "0x608060405200"
+  signatures       = ["join(uint256 a, uint256 b)"]
+}}
+swap "s1" {{
+  chain     = "mainnet"
+  asset_in  = asset.weth_mainnet
+  asset_out = asset.wsteth_mainnet
+  amount_in = units("1.0", asset.weth_mainnet)
+}}
+bridge "b1" {{
+  source_chain = "mainnet"
+  dest_chain   = "base"
+  asset_in     = asset.wsteth_mainnet
+  asset_out    = asset.wsteth_base
+  amount       = swap.s1.outputs.amount_out
+}}
+bridge "b2" {{
+  source_chain = "mainnet"
+  dest_chain   = "base"
+  asset_in     = asset.weth_mainnet
+  asset_out    = asset.weth_base
+  amount       = units("2.0", asset.weth_mainnet)
+}}
+call "join_bridges" {{
+  call = router_base::join(bridge.b1.outputs.dest_amount, bridge.b2.outputs.dest_amount)
+}}
+"#
+    );
+    let out = compile_str("bridge_parity.hcl", hcl, None, &CompileOptions::default());
+    let prog = out
+        .program
+        .ok_or_else(|| format!("bridge parity compile failed: {:?}", out.diagnostics))?;
+
+    ensure!(
+        find_node(&prog, "swap.s1")?.produced_boundary.is_none(),
+        "same-tx swap must not set produced_boundary"
+    );
+    ensure_eq!(
+        find_node(&prog, "bridge.b1")?.produced_boundary,
+        Some(BoundaryId(1)),
+        "first bridge must receive BoundaryId(1) without swap shifting"
+    );
+    ensure_eq!(
+        find_node(&prog, "bridge.b2")?.produced_boundary,
+        Some(BoundaryId(2)),
+        "second bridge must receive BoundaryId(2)"
+    );
+    ensure_eq!(
+        find_node(&prog, "call.join_bridges")?
+            .provenance
+            .boundary_ids,
+        vec![BoundaryId(1), BoundaryId(2)],
+        "consumer required boundary_ids must match bridge produced_boundary 1:1"
+    );
+    Ok(())
+}
+
+fn symbolic_abi_contract_decl() -> String {
+    format!(
+        r#"
+contract "abi_wire" {{
+  chain            = "mainnet"
+  address          = "{WETH_MAINNET}"
+  runtime_bytecode = "0x608060405200"
+  signatures = [
+    "getByte() view returns (uint8)",
+    "getU16() returns (uint16)",
+    "getPair() returns (uint256[2])",
+    "getTuple() returns ((address,uint8))",
+    "getWideTuple() returns ((address,uint256))",
+    "getTag() returns (bytes4)",
+    "getShortTag() returns (bytes2)",
+    "getRaw() returns (bytes)",
+    "getText() returns (string)",
+    "setByte(uint8 x)",
+    "setU16(uint16 x)",
+    "setPair(uint256[2] xs)",
+    "setTriple(uint256[3] xs)",
+    "setTuple((address,uint8) t)",
+    "setTag(bytes4 tag)",
+    "setRaw(bytes b)",
+  ]
+}}
+"#
+    )
+}
+
+#[test]
+fn symbolic_abi_wiring_preserves_exact_width_and_aggregate_shape() -> TestResult {
+    let decl = symbolic_abi_contract_decl();
+    let hcl = format!(
+        r#"
+{decl}
+read "r_u8" {{
+  chain = "mainnet"
+  call  = abi_wire::getByte()
+}}
+call "c_pair" {{
+  call = abi_wire::getPair()
+}}
+call "c_tuple" {{
+  call = abi_wire::getTuple()
+}}
+call "c_tag" {{
+  call = abi_wire::getTag()
+}}
+call "use_u8_exact" {{
+  call = abi_wire::setByte(read.r_u8.value)
+}}
+call "use_u8_widen" {{
+  call = abi_wire::setU16(read.r_u8.value)
+}}
+call "use_pair" {{
+  call = abi_wire::setPair(call.c_pair.outputs.0)
+}}
+call "use_tuple" {{
+  call = abi_wire::setTuple(call.c_tuple.outputs.0)
+}}
+call "use_tag" {{
+  call = abi_wire::setTag(call.c_tag.outputs.0)
+}}
+"#
+    );
+    let out = compile_str("abi_sym_ok.hcl", hcl, None, &CompileOptions::default());
+    let prog = out
+        .program
+        .ok_or_else(|| format!("valid symbolic ABI wiring failed: {:?}", out.diagnostics))?;
+
+    for (label, expected_sig) in [
+        ("read.r_u8", "uint8"),
+        ("call.c_pair", "uint256[2]"),
+        ("call.c_tuple", "(address,uint8)"),
+        ("call.c_tag", "bytes4"),
+    ] {
+        let node = prog
+            .ir
+            .graph
+            .nodes()
+            .iter()
+            .find(|n| n.label == label)
+            .ok_or_else(|| format!("missing node {label}"))?;
+        let vid = *node
+            .outputs
+            .first()
+            .ok_or_else(|| format!("missing output on {label}"))?;
+        let val = prog
+            .ir
+            .graph
+            .get_value(vid)
+            .ok_or_else(|| format!("missing IrValue for {label}"))?;
+        ensure_eq!(
+            val.abi_type.as_deref(),
+            Some(expected_sig),
+            "IrValue.abi_type on {label} must preserve exact Solidity signature"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn symbolic_abi_wiring_rejects_narrowing_and_shape_mismatches() -> TestResult {
+    let decl = symbolic_abi_contract_decl();
+    let bad_cases = [
+        (
+            "narrow_u16_to_u8",
+            "getU16()",
+            "setByte(call.prod.outputs.0)",
+        ),
+        (
+            "pair_to_triple",
+            "getPair()",
+            "setTriple(call.prod.outputs.0)",
+        ),
+        (
+            "wide_tuple_to_u8_tuple",
+            "getWideTuple()",
+            "setTuple(call.prod.outputs.0)",
+        ),
+        (
+            "raw_bytes_to_pair",
+            "getRaw()",
+            "setPair(call.prod.outputs.0)",
+        ),
+        (
+            "bytes2_to_bytes4",
+            "getShortTag()",
+            "setTag(call.prod.outputs.0)",
+        ),
+        (
+            "string_to_bytes",
+            "getText()",
+            "setRaw(call.prod.outputs.0)",
+        ),
+    ];
+    for (case_name, prod_call, cons_call) in bad_cases {
+        let hcl = format!(
+            r#"
+{decl}
+call "prod" {{
+  call = abi_wire::{prod_call}
+}}
+call "cons" {{
+  call = abi_wire::{cons_call}
+}}
+"#
+        );
+        let out = compile_str(
+            format!("abi_sym_bad_{case_name}.hcl"),
+            hcl,
+            None,
+            &CompileOptions::default(),
+        );
+        ensure!(
+            out.program.is_none()
+                && out
+                    .diagnostics
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == DiagCode::E3004),
+            "symbolic ABI mismatch `{case_name}` must fail with E3004, got {:?}",
+            out.diagnostics.diagnostics
+        );
+    }
     Ok(())
 }
 

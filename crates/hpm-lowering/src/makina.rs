@@ -12,7 +12,7 @@
 //!   and `MakinaXModule.sol` matching the exact same `IWeirollComponent.Instruction` verifier
 //!   preimage and module entrypoints.
 
-use alloy_primitives::{Address, B256, U256, keccak256};
+use alloy_primitives::{Address, B256, I256, U256, keccak256};
 use alloy_sol_types::{SolCall, SolValue, sol};
 use bytes::Bytes;
 use hpm_domain::{DiagCode, MakinaDialect};
@@ -84,7 +84,7 @@ sol! {
         uint256 minOutputAmount;
     }
 
-    /// `Caliber.accountForPosition(ICaliber.Instruction)` / `MakinaXModule.accountForPosition`.
+    /// `Caliber.accountForPosition(ICaliber.Instruction)` (returns 2 words: `(uint256, int256)`).
     function accountForPosition(CaliberInstruction instruction) external returns (uint256, int256);
 
     /// `Caliber.managePosition(ICaliber.Instruction, ICaliber.Instruction)` / `MakinaXModule.managePosition`.
@@ -99,7 +99,8 @@ sol! {
         CaliberSwapOrder[] swapOrders
     ) external;
 
-    /// `Caliber.manageFlashLoan(ICaliber.Instruction, address, uint256)` / `MakinaXModule.manageFlashLoan`.
+    /// `Caliber.manageFlashLoan(ICaliber.Instruction, address, uint256)` — callback-only entrypoint
+    /// invoked inside an active flash-loan callback initiated by `managePosition` (NEVER standalone!).
     function manageFlashLoan(
         CaliberInstruction instruction,
         address token,
@@ -119,6 +120,31 @@ sol! {
         bytes32 affectedTokensHash;
         bytes32 positionTokensHash;
         uint8 instructionType;
+    }
+}
+
+/// Separate ABI namespace for `MakinaXModule.accountForPosition`, which returns a single `uint256`
+/// word rather than `Caliber.sol`'s `(uint256, int256)` pair (`M1`).
+mod makina_x_abi {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// Exact `IWeirollComponent.Instruction` tuple for `MakinaXModule`.
+        struct MakinaXInstruction {
+            uint256 positionId;
+            bool isDebt;
+            uint256 groupId;
+            uint8 instructionType;
+            address[] affectedTokens;
+            address[] positionTokens;
+            bytes32[] commands;
+            bytes[] state;
+            uint128 stateBitmap;
+            bytes32[] merkleProof;
+        }
+
+        /// `MakinaXModule.accountForPosition(Instruction)` returns exactly 1 `uint256` word.
+        function accountForPosition(MakinaXInstruction instruction) external returns (uint256);
     }
 }
 
@@ -575,11 +601,11 @@ impl MakinaMerkleTree {
             ));
         }
 
-        let mut levels: Vec<Vec<B256>> = Vec::new();
-        let mut current = leaves.to_vec();
-        levels.push(current.clone());
+        let mut levels: Vec<Vec<B256>> = vec![leaves.to_vec()];
 
-        while current.len() > 1 {
+        while let Some(current) = levels.last()
+            && current.len() > 1
+        {
             let mut next_level = Vec::with_capacity(current.len().div_ceil(2));
             let mut idx = 0usize;
             while idx < current.len() {
@@ -596,8 +622,7 @@ impl MakinaMerkleTree {
                 }
                 idx = idx.saturating_add(2);
             }
-            levels.push(next_level.clone());
-            current = next_level;
+            levels.push(next_level);
         }
 
         Ok(Self { levels, padding })
@@ -659,8 +684,7 @@ pub fn encode_medici_v1_calldata(
         commands: commands.to_vec(),
         state: state
             .iter()
-            .cloned()
-            .map(alloy_primitives::Bytes::from)
+            .map(|s| alloy_primitives::Bytes::from(s.slice(..)))
             .collect(),
         bitmap: checked_bitmap,
         proof: merkle_proof.to_vec(),
@@ -698,7 +722,7 @@ pub fn encode_caliber_harvest_calldata(
         .iter()
         .map(|o| CaliberSwapOrder {
             swapperId: o.swapper_id,
-            data: alloy_primitives::Bytes::from(o.data.clone()),
+            data: alloy_primitives::Bytes::from(o.data.slice(..)),
             inputToken: o.input_token,
             outputToken: o.output_token,
             inputAmount: o.input_amount,
@@ -790,11 +814,67 @@ fn validate_makina_capabilities_and_value(
     Ok(())
 }
 
+/// Encodes `MakinaXModule.accountForPosition(instruction)` calldata (1-word `uint256` return).
+#[must_use]
+pub fn encode_makina_x_account_for_position_calldata(instruction: CaliberInstruction) -> Bytes {
+    let instruction = makina_x_abi::MakinaXInstruction {
+        positionId: instruction.positionId,
+        isDebt: instruction.isDebt,
+        groupId: instruction.groupId,
+        instructionType: instruction.instructionType,
+        affectedTokens: instruction.affectedTokens,
+        positionTokens: instruction.positionTokens,
+        commands: instruction.commands,
+        state: instruction.state,
+        stateBitmap: instruction.stateBitmap,
+        merkleProof: instruction.merkleProof,
+    };
+    Bytes::from(makina_x_abi::accountForPositionCall { instruction }.abi_encode())
+}
+
+/// Decodes the 2-word `(uint256, int256)` return data of `Caliber.accountForPosition`.
+///
+/// # Errors
+///
+/// Returns [`LoweringError::InvalidCallSpec`] if `return_data` is not a valid 2-word ABI tuple.
+pub fn decode_caliber_account_for_position_return(
+    return_data: &[u8],
+) -> Result<(U256, I256), LoweringError> {
+    let decoded = accountForPositionCall::abi_decode_returns(return_data).map_err(|err| {
+        LoweringError::InvalidCallSpec(format!(
+            "invalid Caliber accountForPosition 2-word return data: {err}"
+        ))
+    })?;
+    Ok((decoded._0, decoded._1))
+}
+
+/// Decodes the 1-word `uint256` return data of `MakinaXModule.accountForPosition` (`M1`).
+///
+/// # Errors
+///
+/// Returns [`LoweringError::InvalidCallSpec`] if `return_data` is not a valid single `uint256` word.
+pub fn decode_makina_x_account_for_position_return(
+    return_data: &[u8],
+) -> Result<U256, LoweringError> {
+    if return_data.len() != 32 {
+        return Err(LoweringError::InvalidCallSpec(format!(
+            "MakinaX accountForPosition expects 32-byte single uint256 return, got {} bytes",
+            return_data.len()
+        )));
+    }
+    makina_x_abi::accountForPositionCall::abi_decode_returns(return_data).map_err(|err| {
+        LoweringError::InvalidCallSpec(format!(
+            "invalid MakinaX accountForPosition return data: {err}"
+        ))
+    })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "dispatches verified Caliber/MakinaX instruction into its exact Solidity entrypoint"
 )]
 fn encode_caliber_or_makinax_envelope(
+    dialect: MakinaDialect,
     position_id: U256,
     debt_kind: DebtPositionKind,
     group_id: U256,
@@ -825,17 +905,19 @@ fn encode_caliber_or_makinax_envelope(
         commands: commands.to_vec(),
         state: state
             .iter()
-            .cloned()
-            .map(alloy_primitives::Bytes::from)
+            .map(|s| alloy_primitives::Bytes::from(s.slice(..)))
             .collect(),
         stateBitmap: checked_bitmap,
         merkleProof: merkle_proof.to_vec(),
     };
 
     match dispatch {
-        MakinaDispatchSpec::AccountForPosition => {
-            Ok(encode_caliber_account_for_position_calldata(primary))
-        }
+        MakinaDispatchSpec::AccountForPosition => match dialect {
+            MakinaDialect::MakinaX => Ok(encode_makina_x_account_for_position_calldata(primary)),
+            MakinaDialect::MakinaCoreV2 | MakinaDialect::MediciV1 => {
+                Ok(encode_caliber_account_for_position_calldata(primary))
+            }
+        },
         MakinaDispatchSpec::ManagePosition { paired_accounting } => {
             let acct = if let Some(paired) = paired_accounting {
                 build_verified_paired_accounting(position_id, debt_kind, paired, expected_root)?
@@ -847,9 +929,10 @@ fn encode_caliber_or_makinax_envelope(
         MakinaDispatchSpec::Harvest { swap_orders } => {
             Ok(encode_caliber_harvest_calldata(primary, swap_orders))
         }
-        MakinaDispatchSpec::ManageFlashLoan { token, amount } => Ok(
-            encode_caliber_manage_flash_loan_calldata(primary, *token, *amount),
-        ),
+        MakinaDispatchSpec::ManageFlashLoan { .. } => Err(LoweringError::InvalidCallSpec(
+            "manageFlashLoan cannot be dispatched as a standalone top-level transaction; invoke it inside an active flash-loan callback initiated by managePosition (M1)"
+                .to_owned(),
+        )),
     }
 }
 
@@ -889,8 +972,7 @@ fn build_verified_paired_accounting(
         state: paired
             .state
             .iter()
-            .cloned()
-            .map(alloy_primitives::Bytes::from)
+            .map(|s| alloy_primitives::Bytes::from(s.slice(..)))
             .collect(),
         stateBitmap: paired.state_bitmap,
         merkleProof: paired.merkle_proof.clone(),
@@ -977,6 +1059,7 @@ pub(crate) fn lower_makina(
             dispatch,
             ..
         } => encode_caliber_or_makinax_envelope(
+            dialect,
             *position_id,
             if *is_debt {
                 DebtPositionKind::Debt

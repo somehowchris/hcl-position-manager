@@ -49,6 +49,7 @@ fn make_bench_vertex(
         wave: 0,
         batch_id: None,
         bundle_id: None,
+        produced_boundary: None,
         required_boundaries: smallvec![],
         stage: if is_read {
             Stage::Snapshot
@@ -323,6 +324,13 @@ fn bench_flow_plan_250_positions(c: &mut Criterion) {
     let mut group = c.benchmark_group("hpm_flow/250_positions");
     let mut cfg_par = FlowPlannerConfig::new(base_usdc);
     cfg_par.swap_merge_policy = SwapMergePolicy::SimulatedConservativeEstimate;
+    cfg_par.reserved_native_gas_wei.insert(
+        (Chain::Base, ALT_OWNER),
+        hpm_flow::DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI,
+    );
+    cfg_par
+        .observed_balances
+        .insert((Chain::Base, OWNER, base_usdc), 1_000_000_000);
     let planner_par = FlowPlanner::new(cfg_par);
     group.bench_function("parallel_pre_async_5_passes", |b| {
         b.iter(|| planner_par.plan(black_box(template.clone()), Vec::new()));
