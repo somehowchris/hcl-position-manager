@@ -17,8 +17,8 @@ pub use ids::{
     PoolStateError, RangeU32, TokenFlags, TokenId, TokenMeta, U256Bytes,
 };
 pub use journal::{
-    BlockHeaderRecord, ClmmDelta, RedbJournal, ReversibleBlockDelta, UniV2Delta,
-    apply_reverse_deltas,
+    BlockHeaderRecord, ClmmDelta, JournalGeneration, RedbJournal, ReversibleBlockDelta, UniV2Delta,
+    apply_forward_delta, apply_reverse_deltas,
 };
 pub use snapshot::{
     ArchivedPoolSnapshotArchive, PoolBitmaps, PoolSnapshot, PoolSnapshotArchive,

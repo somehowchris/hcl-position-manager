@@ -2,9 +2,12 @@
 //! and canonical serialization into [`CanonicalWriter`].
 
 use core::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 
-use hpm_domain::{Availability, CanonicalWriter, DependencyKind, DomainError, Stage, StringPool};
+use hpm_domain::{
+    Availability, AvailabilityJoinError, AvailabilityProvenance, CanonicalWriter, DependencyKind,
+    DomainError, ExecutionTarget, MakinaDialect, Stage, StringPool,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::ir::{
@@ -56,18 +59,44 @@ pub enum IrError {
         /// Computed candidate `ExecutionId`.
         candidate: hpm_domain::ExecutionId,
     },
+    /// Conflicting `InTx` availability batch bindings on an IR node or value.
+    #[error("availability provenance conflict: {0}")]
+    AvailabilityConflict(#[from] AvailabilityJoinError),
+    /// Conflicting type, stage, or provenance for an existing ABI output slot.
+    #[error("conflicting ABI output slot {output_index} on node {producer:?}")]
+    ConflictingOutputSlot {
+        /// Producing node handle.
+        producer: NodeId,
+        /// Zero-based ABI output slot index.
+        output_index: u16,
+    },
+    /// Conflicting alias binding on a node's output handle.
+    #[error("conflicting output alias '{alias}' on node {producer:?}")]
+    ConflictingOutputAlias {
+        /// Producing node handle.
+        producer: NodeId,
+        /// Conflicting alias name.
+        alias: String,
+    },
+    /// Sealed bundle contains no concrete executable transactions (`FC-01`).
+    #[error("lowered bundle must seal at least one concrete transaction envelope")]
+    EmptySealedTransactions,
+    /// Sealed bundle failed structural/security invariant validation (`FC-01`/`FC-02`/`FC-07`/`FC-10`).
+    #[error("invalid sealed bundle invariant: {0}")]
+    InvalidSealedBundle(String),
     /// Underlying domain error.
     #[error("domain error: {0}")]
     Domain(#[from] DomainError),
 }
 
-/// Flat contiguous arena storing all SSA nodes, typed values, edges, and interned symbols
-/// (zero `Box` per node, zero unchecked indexing, zero `.clone()` in traversal).
+/// Flat contiguous arena storing all SSA nodes, typed values, edges, ABI output aliases, and
+/// interned symbols (zero `Box` per node, zero unchecked indexing, zero `.clone()` in traversal).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ActionGraph {
     nodes: Vec<IrNode>,
     values: Vec<IrValue>,
     edges: Vec<IrEdge>,
+    output_aliases: BTreeMap<(NodeId, String), ValueId>,
     strings: StringPool,
 }
 
@@ -86,6 +115,7 @@ impl Clone for ActionGraph {
             nodes: self.nodes.clone(),
             values: self.values.clone(),
             edges: self.edges.clone(),
+            output_aliases: self.output_aliases.clone(),
             strings,
         }
     }
@@ -128,6 +158,35 @@ impl ActionGraph {
         &self.edges
     }
 
+    /// Borrows the `(producer, alias) -> ValueId` ABI output alias table.
+    #[must_use]
+    pub const fn output_aliases(&self) -> &BTreeMap<(NodeId, String), ValueId> {
+        &self.output_aliases
+    }
+
+    /// Resolves a numeric (`"0"`, `"1"`) or named (`"x"`, `"y"`) ABI output handle on `producer`
+    /// to its single canonical [`ValueId`].
+    #[must_use]
+    pub fn resolve_output_alias(&self, producer: NodeId, alias: &str) -> Option<ValueId> {
+        self.output_aliases
+            .get(&(producer, alias.to_owned()))
+            .copied()
+    }
+
+    /// Looks up the single [`ValueId`] assigned to ABI output slot `abi_slot` on `producer`.
+    #[must_use]
+    pub fn output_at_slot(&self, producer: NodeId, abi_slot: u16) -> Option<ValueId> {
+        let node = self.get_node(producer)?;
+        for &vid in &node.outputs {
+            if let Some(val) = self.get_value(vid)
+                && val.output_index == abi_slot
+            {
+                return Some(vid);
+            }
+        }
+        None
+    }
+
     /// Mutable access to the embedded [`StringPool`].
     pub const fn strings_mut(&mut self) -> &mut StringPool {
         &mut self.strings
@@ -153,32 +212,41 @@ impl ActionGraph {
         self.values.get(idx)
     }
 
-    /// Appends a new [`IrNode`], assigning its dense [`NodeId`].
+    /// Appends a new [`IrNode`], assigning its dense [`NodeId`] and normalizing its
+    /// [`AvailabilityProvenance`] (merging `node.availability` fail-closed).
     ///
     /// # Errors
     ///
-    /// Returns [`IrError::CapacityExceeded`] if the arena already contains `u32::MAX` nodes.
+    /// Returns [`IrError::CapacityExceeded`] if the arena already contains `u32::MAX` nodes, or
+    /// [`IrError::AvailabilityConflict`] if `node.availability` and `node.provenance` carry
+    /// conflicting `InTx` batches.
     pub fn push_node(&mut self, mut node: IrNode) -> Result<NodeId, IrError> {
         let idx = u32::try_from(self.nodes.len()).map_err(|_| IrError::CapacityExceeded)?;
+        let avail_prov = AvailabilityProvenance::from_availability(node.availability);
+        node.provenance.merge_from(&avail_prov)?;
+        node.provenance.normalize();
         let id = NodeId(idx);
         node.id = id;
         self.nodes.push(node);
         Ok(id)
     }
 
-    /// Appends a new [`IrValue`] produced by `producer` and registers it in `producer.outputs`.
+    /// Appends a new [`IrValue`] produced by `producer` with full order-independent
+    /// [`AvailabilityProvenance`] and registers it in `producer.outputs` (plus its numeric alias).
     ///
     /// # Errors
     ///
     /// Returns [`IrError::InvalidNode`] if `producer` does not exist, or
-    /// [`IrError::CapacityExceeded`] if value count exceeds `u32::MAX`.
-    pub fn push_value(
+    /// [`IrError::CapacityExceeded`] if value or output count exceeds bounds.
+    pub fn push_value_with_provenance(
         &mut self,
         producer: NodeId,
         ty: IrType,
         stage: Stage,
-        availability: Availability,
+        mut provenance: AvailabilityProvenance,
     ) -> Result<ValueId, IrError> {
+        provenance.normalize();
+        let availability = provenance.primary_availability();
         let nodes_len = self.nodes.len();
         let prod_idx =
             usize::try_from(producer.0).map_err(|_| IrError::InvalidNode(producer, nodes_len))?;
@@ -196,10 +264,145 @@ impl ActionGraph {
             ty,
             stage,
             availability,
+            provenance,
             producer,
             output_index,
         });
+        self.output_aliases
+            .insert((producer, output_index.to_string()), id);
         Ok(id)
+    }
+
+    /// Appends a new [`IrValue`] produced by `producer` and registers it in `producer.outputs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IrError::InvalidNode`] if `producer` does not exist, or
+    /// [`IrError::CapacityExceeded`] if value count exceeds `u32::MAX`.
+    pub fn push_value(
+        &mut self,
+        producer: NodeId,
+        ty: IrType,
+        stage: Stage,
+        availability: Availability,
+    ) -> Result<ValueId, IrError> {
+        self.push_value_with_provenance(
+            producer,
+            ty,
+            stage,
+            AvailabilityProvenance::from_availability(availability),
+        )
+    }
+
+    /// Allocates AT MOST ONE [`ValueId`] for ABI output slot `abi_slot` on `producer` and binds
+    /// BOTH the numeric handle (`abi_slot.to_string()`) AND optional named handle (`alias`) to
+    /// that exact same [`ValueId`].
+    ///
+    /// Calling this repeatedly for the same `(producer, abi_slot)` with matching `(ty, stage,
+    /// provenance)` reuses the existing [`ValueId`] instead of allocating duplicate SSA values
+    /// (fixing multi-return `returns (uint256 x, uint256 y)` output-slot inflation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IrError::InvalidNode`] if `producer` does not exist,
+    /// [`IrError::ConflictingOutputSlot`] if `abi_slot` already exists with a different type,
+    /// stage, or provenance, [`IrError::ConflictingOutputAlias`] if `alias` is already bound to a
+    /// different [`ValueId`], or [`IrError::CapacityExceeded`] if arena capacity is exceeded.
+    pub fn push_abi_output(
+        &mut self,
+        producer: NodeId,
+        abi_slot: u16,
+        alias: Option<&str>,
+        ty: IrType,
+        stage: Stage,
+        mut provenance: AvailabilityProvenance,
+    ) -> Result<ValueId, IrError> {
+        provenance.normalize();
+        let nodes_len = self.nodes.len();
+        if self.get_node(producer).is_none() {
+            return Err(IrError::InvalidNode(producer, nodes_len));
+        }
+
+        let value_id = if let Some(existing_id) = self.output_at_slot(producer, abi_slot) {
+            let Some(existing) = self.get_value(existing_id) else {
+                return Err(IrError::InvalidValue(existing_id, self.values.len()));
+            };
+            if existing.ty != ty || existing.stage != stage || existing.provenance != provenance {
+                return Err(IrError::ConflictingOutputSlot {
+                    producer,
+                    output_index: abi_slot,
+                });
+            }
+            existing_id
+        } else {
+            let availability = provenance.primary_availability();
+            let val_idx =
+                u32::try_from(self.values.len()).map_err(|_| IrError::CapacityExceeded)?;
+            let id = ValueId(val_idx);
+            let prod_idx = usize::try_from(producer.0)
+                .map_err(|_| IrError::InvalidNode(producer, nodes_len))?;
+            let node = self
+                .nodes
+                .get_mut(prod_idx)
+                .ok_or(IrError::InvalidNode(producer, nodes_len))?;
+            node.outputs.push(id);
+            self.values.push(IrValue {
+                id,
+                ty,
+                stage,
+                availability,
+                provenance,
+                producer,
+                output_index: abi_slot,
+            });
+            id
+        };
+
+        self.alias_output(producer, abi_slot.to_string(), value_id)?;
+        if let Some(name) = alias
+            && !name.is_empty()
+        {
+            self.alias_output(producer, name, value_id)?;
+        }
+        Ok(value_id)
+    }
+
+    /// Registers a named or numeric alias pointing to an existing [`ValueId`] produced by
+    /// `producer` without allocating a new SSA value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IrError::InvalidNode`], [`IrError::InvalidValue`], or
+    /// [`IrError::ConflictingOutputAlias`] if `alias` already points to a different [`ValueId`].
+    pub fn alias_output(
+        &mut self,
+        producer: NodeId,
+        alias: impl Into<String>,
+        value_id: ValueId,
+    ) -> Result<(), IrError> {
+        let nodes_len = self.nodes.len();
+        if self.get_node(producer).is_none() {
+            return Err(IrError::InvalidNode(producer, nodes_len));
+        }
+        let values_len = self.values.len();
+        let Some(val) = self.get_value(value_id) else {
+            return Err(IrError::InvalidValue(value_id, values_len));
+        };
+        if val.producer != producer {
+            return Err(IrError::InvalidValue(value_id, values_len));
+        }
+        let alias_str = alias.into();
+        let key = (producer, alias_str);
+        if let Some(&existing) = self.output_aliases.get(&key)
+            && existing != value_id
+        {
+            return Err(IrError::ConflictingOutputAlias {
+                producer,
+                alias: key.1,
+            });
+        }
+        self.output_aliases.insert(key, value_id);
+        Ok(())
     }
 
     /// Adds a validated directed edge between two existing nodes.
@@ -294,6 +497,16 @@ impl ActionGraph {
                 .write_u8(stage_tag(node.stage))
                 .write_u8(node.effects.bits());
             write_availability(w, node.availability);
+            node.provenance.write_canonical(w);
+            write_opt_execution_target(w, node.execution_target);
+            match node.batch_id {
+                None => {
+                    w.write_u8(0);
+                }
+                Some(batch) => {
+                    w.write_u8(1).write_u32(batch.0);
+                }
+            }
             write_op(w, &node.op);
 
             w.write_u32(u32::try_from(node.inputs.len()).unwrap_or(u32::MAX));
@@ -339,6 +552,7 @@ impl ActionGraph {
                 .write_u16(val.output_index)
                 .write_u8(stage_tag(val.stage));
             write_availability(w, val.availability);
+            val.provenance.write_canonical(w);
             write_ir_type(w, val.ty);
         }
 
@@ -366,6 +580,35 @@ const fn dep_kind_tag(k: DependencyKind) -> u8 {
         DependencyKind::ResourceOrder => 2,
         DependencyKind::AsyncBridgeArrival => 3,
         DependencyKind::SnapshotGuard => 4,
+    }
+}
+
+fn write_opt_execution_target(w: &mut CanonicalWriter, target: Option<ExecutionTarget>) {
+    match target {
+        None => {
+            w.write_u8(0);
+        }
+        Some(t) => {
+            w.write_u8(1);
+            match t {
+                ExecutionTarget::Weiroll => {
+                    w.write_u8(0);
+                }
+                ExecutionTarget::Makina { dialect } => {
+                    w.write_u8(1).write_u8(match dialect {
+                        MakinaDialect::MediciV1 => 0,
+                        MakinaDialect::MakinaCoreV2 => 1,
+                        MakinaDialect::MakinaX => 2,
+                    });
+                }
+                ExecutionTarget::Multicall3 => {
+                    w.write_u8(2);
+                }
+                ExecutionTarget::RawCalldata => {
+                    w.write_u8(3);
+                }
+            }
+        }
     }
 }
 

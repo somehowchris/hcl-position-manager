@@ -1,8 +1,8 @@
 //! Risk mandates, borrow authority, health bands, and deterministic canonical mandate hashing.
 //!
-//! Enforces strict defensive serde invariants:
+//! Enforces strict fail-closed deserialization invariants:
 //! - `BorrowAuthorityWire::Forbidden {}` rejects extra keys on unit-like tagged variants even
-//!   under serde's internally tagged quirk.
+//!   under serde's internally tagged representation.
 //! - Duplicate entries in `chains` / `protocols` JSON arrays are rejected rather than silently
 //!   deduplicated.
 //! - `RiskMandate::canonical_hash` writes sorted stable tags (`chain_id`, `protocol.tag()`) via

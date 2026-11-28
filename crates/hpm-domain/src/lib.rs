@@ -5,9 +5,10 @@
 //! - Zero first-party `dyn` trait objects
 //! - Zero panics, unwraps, expects, `as` casts, or unchecked slice indexing
 //! - Checked financial arithmetic (`#![deny(clippy::arithmetic_side_effects)]`)
-//! - Fixes all audited legacy defects: monotonic `Known::and_then`, UTF-8 safe
+//! - Enforces first-principles domain invariants: monotonic `Known::and_then`, UTF-8 safe
 //!   `SourceFile::line_col`, normalized `Ratio` (`Eq`/`Hash`/`Ord` parity + `den != 0` serde),
-//!   and duplicate-rejecting `RiskMandate` deserialization.
+//!   order-independent `AvailabilityProvenance` joins, and duplicate-rejecting `RiskMandate`
+//!   deserialization.
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -51,6 +52,7 @@ pub use policy::{
 };
 pub use source::{FileId, LineCol, SourceFile, SourceSpan};
 pub use stage::{
-    AfterReceipt, Availability, Const, EffectSet, InTx, Known, RuntimeBinding, Snapshot, Stage,
-    StaleRejectError, UnavailableReason, UnknownReason, UnsupportedReason,
+    AfterReceipt, Availability, AvailabilityJoinError, AvailabilityProvenance, Const, EffectSet,
+    InTx, Known, RuntimeBinding, Snapshot, Stage, StaleRejectError, UnavailableReason,
+    UnknownReason, UnsupportedReason,
 };

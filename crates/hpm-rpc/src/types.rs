@@ -107,6 +107,9 @@ pub enum RpcError {
         /// Upstream error detail.
         detail: String,
     },
+    /// Failed to build hardened HTTP transport (`no-redirect`, `no-proxy`).
+    #[error("failed to construct hardened eRPC HTTP client: {0}")]
+    TransportBuild(String),
 }
 
 impl RpcError {

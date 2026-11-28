@@ -1,11 +1,80 @@
 //! Live bytecode verification, 6-kind proxy resolution, CREATE2 `SELFDESTRUCT` scanner (`E3033`),
 //! and EIP-7702 delegated EOA detector (`E3034`).
 
-use alloy_primitives::{Address, B256, b256, keccak256};
+use alloy_primitives::{Address, B256, KECCAK256_EMPTY, b256, keccak256};
 use hpm_domain::{DiagCode, MetamorphicPolicy};
 use serde::{Deserialize, Serialize};
 
 use crate::registry::RegistryError;
+
+/// Canonical 3-byte EIP-7702 delegation designator prefix (`0xef0100`).
+pub const EIP7702_DESIGNATOR_PREFIX: [u8; 3] = [0xef, 0x01, 0x00];
+
+/// Returns `true` iff `hash` is either `B256::ZERO` or `keccak256("")` (empty account codehash).
+#[must_use]
+pub fn is_empty_or_zero_codehash(hash: B256) -> bool {
+    hash.is_zero() || hash == KECCAK256_EMPTY
+}
+
+/// Builds the canonical 23-byte EIP-7702 delegation designator (`0xef0100 || delegate`).
+#[must_use]
+pub fn eip7702_designator_bytes(delegate: Address) -> [u8; 23] {
+    let mut out = [0u8; 23];
+    out[0] = EIP7702_DESIGNATOR_PREFIX[0];
+    out[1] = EIP7702_DESIGNATOR_PREFIX[1];
+    out[2] = EIP7702_DESIGNATOR_PREFIX[2];
+    let addr_bytes = delegate.into_array();
+    let mut i: usize = 0;
+    while i < 20 {
+        if let Some(dst) = out.get_mut(i.saturating_add(3))
+            && let Some(&src) = addr_bytes.get(i)
+        {
+            *dst = src;
+        }
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+/// Computes `keccak256(0xef0100 || delegate)` for pinning an EIP-7702 designator (`FC-02`).
+#[must_use]
+pub fn eip7702_designator_codehash(delegate: Address) -> B256 {
+    keccak256(eip7702_designator_bytes(delegate))
+}
+
+/// Verifies that `runtime_bytecode` is the exact 23-byte EIP-7702 designator
+/// (`0xef0100 || expected_delegate`) for a non-zero `expected_delegate` and returns its
+/// `keccak256` hash.
+///
+/// # Errors
+///
+/// Returns [`RegistryError::VerificationFailed`] with [`DiagCode::E3034`] if `expected_delegate`
+/// is zero, `runtime_bytecode` is not a valid 23-byte EIP-7702 designator, or the embedded
+/// delegate address differs from `expected_delegate`.
+pub fn verify_eip7702_designator_bytes(
+    address: Address,
+    runtime_bytecode: &[u8],
+    expected_delegate: Address,
+) -> Result<B256, RegistryError> {
+    if expected_delegate.is_zero() {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3034,
+            address,
+            detail: "expected EIP-7702 delegate address must be non-zero".to_owned(),
+        });
+    }
+    let expected_bytes = eip7702_designator_bytes(expected_delegate);
+    if runtime_bytecode != expected_bytes.as_slice() {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3034,
+            address,
+            detail: format!(
+                "EIP-7702 designator bytes mismatch for expected delegate {expected_delegate}"
+            ),
+        });
+    }
+    Ok(keccak256(runtime_bytecode))
+}
 
 /// EIP-1967 implementation storage slot: `bytes32(uint256(keccak256('eip1967.proxy.implementation')) - 1)`.
 pub const EIP1967_IMPLEMENTATION_SLOT: B256 =
@@ -158,12 +227,14 @@ pub struct LiveContractObservation<'a> {
 pub struct LiveVerificationReceipt {
     /// Target contract address.
     pub address: Address,
-    /// Verified runtime codehash at `address`.
+    /// Verified runtime codehash at `address` (for EIP-7702, `keccak256(0xef0100 || delegate)`).
     pub verified_codehash: B256,
     /// Verified implementation address (if proxy or EIP-7702 delegate).
     pub verified_implementation: Option<Address>,
     /// Verified implementation codehash (if single-implementation proxy or EIP-7702 delegate).
     pub verified_impl_codehash: Option<B256>,
+    /// Verified EIP-2535 Diamond selector -> `(facet_address, facet_codehash)` entries.
+    pub verified_facets: Vec<DiamondFacetPin>,
     /// Whether proxy implementation drifted under `AllowUpgradedWithReapproval` (requires re-sim!).
     pub requires_reapproval: bool,
 }
@@ -249,6 +320,16 @@ pub fn verify_live_contract(
             detail: "contract runtime bytecode is empty".to_owned(),
         });
     }
+    if is_empty_or_zero_codehash(obs.expected_codehash) {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3031,
+            address: obs.address,
+            detail: format!(
+                "expected runtime codehash {} is zero or empty-bytecode hash",
+                obs.expected_codehash
+            ),
+        });
+    }
 
     // Guard 1 (E3034): Unexpected EIP-7702 delegated EOA detection.
     if let Some(delegate) = extract_eip7702_delegate(obs.runtime_bytecode) {
@@ -285,6 +366,7 @@ pub fn verify_live_contract(
             verified_codehash: actual_codehash,
             verified_implementation: None,
             verified_impl_codehash: None,
+            verified_facets: Vec::new(),
             requires_reapproval: false,
         }),
         ProxyVerificationMode::Eip1967 {
@@ -351,6 +433,13 @@ fn verify_compound_unitroller(
                 address: obs.address,
                 detail: "missing Unitroller slot-2 implementation observation".to_owned(),
             })?;
+    if slot2_impl.is_zero() {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: obs.address,
+            detail: "Unitroller slot-2 implementation resolved to address(0)".to_owned(),
+        });
+    }
     if let Some(call_impl) = obs.observed_implementation
         && call_impl != slot2_impl
     {
@@ -387,6 +476,39 @@ fn verify_eip7702(
             detail: format!("unexpected EIP-7702 delegation to {delegate} on non-EIP7702 target"),
         });
     };
+
+    // Enforce exact non-zero EIP-7702 designator bytes (`0xef0100 || delegate`) AND pin check!
+    if delegate.is_zero() {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3034,
+            address: obs.address,
+            detail: "EIP-7702 designator delegates to address(0)".to_owned(),
+        });
+    }
+    let designator_hash =
+        verify_eip7702_designator_bytes(obs.address, obs.runtime_bytecode, delegate)?;
+    if designator_hash != obs.expected_codehash {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3034,
+            address: obs.address,
+            detail: format!(
+                "EIP-7702 designator codehash mismatch for delegate {delegate}: expected {}, observed {designator_hash}",
+                obs.expected_codehash
+            ),
+        });
+    }
+    if let Some(obs_impl) = obs.observed_implementation
+        && obs_impl != delegate
+    {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3034,
+            address: obs.address,
+            detail: format!(
+                "contradictory EIP-7702 delegate observation: designator={delegate}, observed={obs_impl}"
+            ),
+        });
+    }
+
     let impl_bytes =
         obs.implementation_runtime_bytecode
             .ok_or_else(|| RegistryError::VerificationFailed {
@@ -399,6 +521,24 @@ fn verify_eip7702(
             code: DiagCode::E3031,
             address: delegate,
             detail: "EIP-7702 delegate has empty runtime bytecode".to_owned(),
+        });
+    }
+    if is_empty_or_zero_codehash(*expected_delegate_codehash) {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3034,
+            address: obs.address,
+            detail: format!(
+                "expected EIP-7702 delegate codehash {expected_delegate_codehash} is zero or empty-bytecode hash"
+            ),
+        });
+    }
+    if let Some(nested_delegate) = extract_eip7702_delegate(impl_bytes) {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3034,
+            address: delegate,
+            detail: format!(
+                "EIP-7702 delegate {delegate} is itself an EIP-7702 designator pointing to {nested_delegate}"
+            ),
         });
     }
     check_metamorphic(delegate, impl_bytes, metamorphic_policy)?;
@@ -414,9 +554,10 @@ fn verify_eip7702(
     }
     Ok(LiveVerificationReceipt {
         address: obs.address,
-        verified_codehash: keccak256(obs.runtime_bytecode),
+        verified_codehash: designator_hash,
         verified_implementation: Some(delegate),
         verified_impl_codehash: Some(actual_hash),
+        verified_facets: Vec::new(),
         requires_reapproval: false,
     })
 }
@@ -428,6 +569,15 @@ fn verify_eip1167_clone(
     metamorphic_policy: MetamorphicPolicy,
     proxy_policy: MutableProxyPolicy,
 ) -> Result<LiveVerificationReceipt, RegistryError> {
+    if is_empty_or_zero_codehash(expected_impl_codehash) {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: obs.address,
+            detail: format!(
+                "expected EIP-1167 implementation codehash {expected_impl_codehash} is zero or empty-bytecode hash"
+            ),
+        });
+    }
     let parsed_target = extract_eip1167_clone_target(obs.runtime_bytecode).ok_or_else(|| {
         RegistryError::VerificationFailed {
             code: DiagCode::E3032,
@@ -435,6 +585,13 @@ fn verify_eip1167_clone(
             detail: "bytecode is not a valid 45-byte EIP-1167 minimal clone".to_owned(),
         }
     })?;
+    if parsed_target.is_zero() {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: obs.address,
+            detail: "EIP-1167 clone target is address(0)".to_owned(),
+        });
+    }
     if let Some(obs_impl) = obs.observed_implementation
         && obs_impl != parsed_target
     {
@@ -453,6 +610,13 @@ fn verify_eip1167_clone(
                 address: obs.address,
                 detail: "missing EIP-1167 clone target runtime bytecode".to_owned(),
             })?;
+    if impl_bytes.is_empty() {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: obs.address,
+            detail: format!("EIP-1167 clone target {parsed_target} has empty runtime bytecode"),
+        });
+    }
     check_metamorphic(parsed_target, impl_bytes, metamorphic_policy)?;
     let impl_hash = keccak256(impl_bytes);
     let drifted = impl_hash != expected_impl_codehash;
@@ -470,8 +634,34 @@ fn verify_eip1167_clone(
         verified_codehash: actual_codehash,
         verified_implementation: Some(parsed_target),
         verified_impl_codehash: Some(impl_hash),
+        verified_facets: Vec::new(),
         requires_reapproval: drifted,
     })
+}
+
+fn reject_contradictory_diamond_facets(
+    obs: &LiveContractObservation<'_>,
+) -> Result<(), RegistryError> {
+    for (idx, first) in obs.diamond_facets.iter().enumerate() {
+        if let Some(rest) = obs.diamond_facets.get(idx.saturating_add(1)..) {
+            for other in rest {
+                if first.selector == other.selector
+                    && (first.facet_address != other.facet_address
+                        || first.facet_runtime_bytecode != other.facet_runtime_bytecode)
+                {
+                    return Err(RegistryError::VerificationFailed {
+                        code: DiagCode::E3032,
+                        address: obs.address,
+                        detail: format!(
+                            "contradictory observed Diamond facets for selector 0x{}",
+                            hex::encode(first.selector)
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn verify_diamond_facets(
@@ -489,8 +679,23 @@ fn verify_diamond_facets(
                 .to_owned(),
         });
     }
+    reject_contradictory_diamond_facets(obs)?;
+
     let mut any_drifted = false;
+    let mut verified_facets = Vec::with_capacity(selector_facets.len());
     for pin in selector_facets {
+        if pin.expected_facet_address.is_zero()
+            || is_empty_or_zero_codehash(pin.expected_facet_codehash)
+        {
+            return Err(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: obs.address,
+                detail: format!(
+                    "invalid Diamond facet pin for selector 0x{}: zero address or empty/zero codehash",
+                    hex::encode(pin.selector)
+                ),
+            });
+        }
         let observed = obs
             .diamond_facets
             .iter()
@@ -503,6 +708,16 @@ fn verify_diamond_facets(
                     hex::encode(pin.selector)
                 ),
             })?;
+        if observed.facet_address.is_zero() {
+            return Err(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: obs.address,
+                detail: format!(
+                    "Diamond facet for selector 0x{} resolved to address(0)",
+                    hex::encode(pin.selector)
+                ),
+            });
+        }
         if observed.facet_runtime_bytecode.is_empty() {
             return Err(RegistryError::VerificationFailed {
                 code: DiagCode::E3032,
@@ -538,12 +753,18 @@ fn verify_diamond_facets(
             }
             any_drifted = true;
         }
+        verified_facets.push(DiamondFacetPin {
+            selector: pin.selector,
+            expected_facet_address: observed.facet_address,
+            expected_facet_codehash: observed_hash,
+        });
     }
     Ok(LiveVerificationReceipt {
         address: obs.address,
         verified_codehash: actual_codehash,
         verified_implementation: None,
         verified_impl_codehash: None,
+        verified_facets,
         requires_reapproval: any_drifted,
     })
 }
@@ -573,6 +794,15 @@ fn verify_single_impl(
     metamorphic_policy: MetamorphicPolicy,
     proxy_policy: MutableProxyPolicy,
 ) -> Result<LiveVerificationReceipt, RegistryError> {
+    if is_empty_or_zero_codehash(expected_impl_codehash) {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: obs.address,
+            detail: format!(
+                "expected proxy implementation codehash {expected_impl_codehash} is zero or empty-bytecode hash"
+            ),
+        });
+    }
     let impl_addr =
         obs.observed_implementation
             .ok_or_else(|| RegistryError::VerificationFailed {
@@ -618,6 +848,7 @@ fn verify_single_impl(
         verified_codehash: actual_codehash,
         verified_implementation: Some(impl_addr),
         verified_impl_codehash: Some(actual_impl_hash),
+        verified_facets: Vec::new(),
         requires_reapproval: drifted,
     })
 }
