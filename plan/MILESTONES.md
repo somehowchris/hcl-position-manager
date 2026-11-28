@@ -10,8 +10,8 @@ Every milestone below is binary: it is only marked **Achieved** when every exit 
 | :---: | :---: | :--- | :---: |
 | **`M0`** | Phase 0 | Repo hygiene, Rust/EVM stack qualification, Rust/OpenSpec/DevSecOps & EVM security constitution | **Achieved (`#43`)** |
 | **`M1`** | Phase 1 | All 11 formal specs, verified 118-contract manifest (80 ABIs), valid `erpc.yaml`, external reviews & `@spec-verifier` sign-off | **Achieved (`#43`)** |
-| **`M2`** | Phase 2 | Panic-free zero-`dyn` Rust core: HCL compiler + Flow DAG + local REVM + nested dual accounting | **In Progress (Wave 2A)** |
-| **`M3`** | Phase 3 | RPC-only `erpc` indexer + convex router (`<200ms`) + Tier-1/Top-50 adapters + Mainnet/Base real-EOA fork proofs | Queued |
+| **`M2`** | Phase 2 | Panic-free zero-`dyn` Rust core: HCL compiler + Flow DAG + concrete lowering + local REVM + nested dual accounting + Solidity guard + TLA+ + DevSecOps CI | **QA PASS (Pending PR #2 GPT-6.2-sol Review & Merge)** |
+| **`M3`** | Phase 3 | RPC-only `erpc` indexer + convex router (`<200ms`) + Tier-1/Top-50 adapters + Mainnet/Base real-EOA fork proofs | Next |
 | **`M4`** | Phase 4 | Interactive CLI + Axum/`utoipa` API + Next.js pastel/neon-blue workspace passing automated UX validation | Queued |
 | **`M4-HO`** | Phase 4 | Held-Out Historical Analytics Validation Gate on 3 real EVM addresses (strict zero-hardcoding / RPC-only) | Queued |
 | **`M5`** | Phase 5 | Creusot formal proofs + full DevSecOps scanner suite green + router benchmark report vs 1inch | Queued |
@@ -36,14 +36,15 @@ Every milestone below is binary: it is only marked **Achieved** when every exit 
 - [x] GPT-6.2-sol (xhigh) technical validation (`#18`) and Claude Opus 5.5 (xhigh) UX/UI visual review (`#27`) findings incorporated with zero unresolved critical defects (`#30`, `#33`, `#36`, `#37`, PASS `#43`).
 - [x] `@spec-verifier` verifies 0 blockers / 0 majors (`#43`) in [docs/reviews/phase1-verification.md](../docs/reviews/phase1-verification.md) and 393/393 repo links resolve to disk files.
 
-### `M2` — Core Rust Compiler, Flow DAG & Local Simulation Engine
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` green with first-party zero `dyn` (`xtask no-dyn`), `xtask check-signer-isolation`, denied `unwrap_used`/`expect_used`/`panic`/`indexing_slicing`, and strict `Known<T>`/UTF-8 span/acyclic DAG invariants verified.
-- [ ] `cargo nextest run --workspace` green across compiler, DAG planner, lowering, REVM simulator, and claim-graph nested accounting suites.
-- [ ] Static HCL type & economic-unit (`Quantity<AssetId>`) errors emit annotated `miette` source-span diagnostics before any offchain/onchain execution; executable plans use pure typed HCL evaluator (zero Rhai).
-- [ ] Lower-Before-REVM-Before-Approval invariant (`ADR-016`) enforced: exact lowered payload simulated in REVM is byte-identical to user-approved `ExecutionId` and `hpm-exec` submission (`FC-01`, `FC-03`).
-- [ ] Flow DAG demonstrates pooling, rewrite-witness opposing-flow netting (`FC-06`), swap merging, closed availability (`Const`/`Snapshot`/`InTx`/`AfterReceipt`), and both async cross-chain modes (`parallel_pre_async` default & `sequential_source_first`).
-- [ ] Nested position example (`WETH -> wstETH -> Aerodrome LP (fungible v2 LP or verified wrapper over Slipstream CL NFT) -> Pendle PT/YT/SY`) reports claim-deduplicated (`FC-09`) per-layer principal, yield, incentives, fees, onchain mark worth, realizable swap worth (`Locked`/`Unpriced`/`NoExecutableRoute` handled), and inefficiency spread in base currency.
-- [ ] Mandatory GPT-6.2-sol acceptance failure cases `FC-01`, `FC-02`, `FC-03`, `FC-04`, `FC-06`, `FC-09` automated and green.
+### `M2` — Core Rust Compiler, Flow DAG & Local Simulation Engine (**QA PASS — Pending PR #2 GPT-6.2-sol Review & Merge**)
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` green (0 warnings) with first-party zero `dyn` (`xtask no-dyn` 107 files / 0 hits), `xtask check-signer-isolation` (428 pkgs / 0 `secp256k1`), denied `unwrap_used`/`expect_used`/`panic`/`indexing_slicing`/`as_conversions`, and strict `Known<T>`/UTF-8 span/acyclic DAG invariants verified (`#96`).
+- [x] `cargo nextest run --workspace --locked` green (**126/126 PASS** + doc-tests PASS) across kernel, domain, registry, execution-ir, pool-state, rpc, HCL compiler, DAG planner, lowering, REVM simulator, and claim-graph nested accounting suites (`#96`).
+- [x] Static HCL type & economic-unit (`Quantity<AssetId>`) errors emit annotated `miette` source-span diagnostics before any offchain/onchain execution; executable plans use pure typed HCL evaluator (zero Rhai) (`#93`, `#96`).
+- [x] Lower-Before-REVM-Before-Approval invariant (`ADR-016`) enforced: exact lowered payload simulated in REVM is byte-identical to user-approved `ExecutionId` and `hpm-exec` submission (`FC-01`, `FC-03` — `#87`, `#96`).
+- [x] Flow DAG demonstrates pooling, rewrite-witness opposing-flow netting (`FC-06`), swap merging, closed availability (`Const`/`Snapshot`/`InTx`/`AfterReceipt`), and both async cross-chain modes (`parallel_pre_async` default & `sequential_source_first`) (`#87`, `#96`).
+- [x] Nested position example (`WETH -> wstETH -> Aerodrome LP (fungible v2 LP or verified wrapper over Slipstream CL NFT) -> Pendle PT/YT/SY`) reports claim-deduplicated (`FC-09`) per-layer principal, yield, incentives, fees, onchain mark worth, realizable swap worth (`Locked`/`Unpriced`/`NoExecutableRoute` handled), and inefficiency spread in base currency, plus general historical TWR/MWR/lots/CSV with 0 held-out addresses (`#95`, `#96`).
+- [x] Mandatory GPT-6.2-sol acceptance failure cases `FC-01`, `FC-02`, `FC-03`, `FC-04`, `FC-06`, `FC-07` (TLC 726,388 states), `FC-08` (Base Beryl L1-fee), `FC-09`, `FC-10` (23/23 Forge fuzz tests + REVM) automated and green, plus 24/24 2-vCPU Criterion benchmarks verified (`#96`).
+- [ ] GPT-6.2-sol (`xhigh`) Phase 2 code red-team (`#97`) & cohesive **PR #2** unanimous swarm LGTM merge into `main`.
 
 ### `M3` — Live RPC Data, Convex Routing & Real-EOA Fork Proofs
 - [ ] `erpc` runs locally via Docker Compose serving Mainnet & Base over free public RPCs (including archive tier) with zero non-RPC runtime calls.
