@@ -6,20 +6,26 @@ use std::collections::BTreeMap;
 use alloy_primitives::{Address, B256, U256, address};
 use bytes::Bytes;
 use hpm_domain::{
-    AssetId, AsyncExecutionStrategy, Availability, BatchId, Chain, DependencyKind, DiagCode,
-    ExecutionTarget, FlowNodeKind, GraphIdx, Known, NodeStateDto, PositionId, ProtocolId,
-    SCHEMA_VERSION, SnapshotId, Stage, TokenAmountDto, UnavailableReason, UnixMs,
+    AssetId, AsyncExecutionStrategy, Availability, AvailabilityProvenance, BatchId, BoundaryId,
+    BundleSimulationRef, Chain, DependencyKind, DiagCode, EffectSet, ExecutionTarget, FlowNodeKind,
+    GraphIdx, Known, NodeStateDto, PositionId, ProtocolId, SCHEMA_VERSION, Severity, SnapshotId,
+    Stage, TokenAmountDto, UnavailableReason, UnixMs,
 };
-use hpm_execution_ir::{AccessMode, CustodyDomain, ResourceAccess, ResourceKey};
+use hpm_execution_ir::{
+    AccessMode, ActionGraph, CustodyDomain, IrNode, IrOp, IrType, NodeId, ResourceAccess,
+    ResourceKey,
+};
 use hpm_flow::{
-    CheckpointSensitivity, DesiredPositionSpec, EntitlementClass, FlowDagArena, FlowDirection,
-    FlowGraphEdge, FlowGraphError, FlowNodePayload, FlowPlanner, FlowPlannerConfig, FlowVertex,
-    IntermediateYieldRequirement, MAINNET_USDT_ADDRESS, MakinaLockStatus, ObservedPositionState,
-    PositionChangeKind, PreAsyncSafetyFlags, SwapGroupQuote, SwapMergePolicy, WaveAdmissionOutcome,
-    reconcile_positions, validate_rewrite_witness,
+    AmountResolution, CheckpointSensitivity, DesiredPositionSpec, EntitlementClass, FlowDagArena,
+    FlowDirection, FlowGraphEdge, FlowGraphError, FlowNodePayload, FlowPlanner, FlowPlannerConfig,
+    FlowVertex, IntermediateYieldRequirement, MAINNET_USDT_ADDRESS, MakinaLockStatus,
+    ObservedPositionState, PositionChangeKind, PreAsyncSafetyFlags, SwapGroupQuote,
+    SwapMergePolicy, WaveAdmissionOutcome, compute_strongest_child_aggregate_floor,
+    recompute_plan_approval_eligibility, reconcile_positions, validate_rewrite_witness,
+    validate_rewrite_witness_against_nodes,
 };
 use proptest::prelude::{ProptestConfig, any, proptest};
-use smallvec::smallvec;
+use smallvec::{SmallVec, smallvec};
 
 const OWNER: Address = address!("1111111111111111111111111111111111111111");
 const OTHER_OWNER: Address = address!("2222222222222222222222222222222222222222");
@@ -49,6 +55,13 @@ const fn mainnet_weth() -> AssetId {
     )
 }
 
+const fn eth_usdc() -> AssetId {
+    AssetId::erc20(
+        Chain::EthereumMainnet,
+        address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+    )
+}
+
 fn make_vertex(
     label: &str,
     kind: FlowNodeKind,
@@ -67,7 +80,9 @@ fn make_vertex(
         sender: OWNER,
         executor: EXECUTOR,
         wave: 0,
+        batch_id: None,
         bundle_id: None,
+        required_boundaries: smallvec![],
         stage: if is_read {
             Stage::Snapshot
         } else {
@@ -806,6 +821,7 @@ fn push_cross_chain_bridges(
             asset_in: mainnet_weth(),
             asset_out: base_weth(),
             amount: 20_000,
+            amount_resolution: AmountResolution::Resolved,
             min_dest_amount: 19_900,
             expected_p50_secs: 30,
             expected_p95_secs: 120,
@@ -825,6 +841,7 @@ fn push_cross_chain_bridges(
             asset_in: base_weth(),
             asset_out: mainnet_weth(),
             amount: 12_000,
+            amount_resolution: AmountResolution::Resolved,
             min_dest_amount: 11_900,
             expected_p50_secs: 30,
             expected_p95_secs: 120,
@@ -1055,11 +1072,24 @@ fn scale_250_positions_is_deterministic_and_json_roundtrips() {
         push_scale_position_slice(&mut arena, idx, usdc, weth).unwrap();
     }
 
-    let planner = FlowPlanner::new(FlowPlannerConfig::new(usdc));
-    let out1 = planner.plan(arena.clone(), Vec::new()).unwrap();
+    let mut cfg = FlowPlannerConfig::new(usdc);
+    cfg.swap_merge_policy = SwapMergePolicy::SimulatedConservativeEstimate;
+    let planner = FlowPlanner::new(cfg);
+    let mut out1 = planner.plan(arena.clone(), Vec::new()).unwrap();
     let out2 = planner.plan(arena, Vec::new()).unwrap();
     assert_eq!(out1.response.schema_version, SCHEMA_VERSION);
     assert_eq!(out1.response.plan_id, out2.response.plan_id);
+    assert!(out1.ready_for_simulation);
+    // Blocker #2: can_approve MUST stay false until simulation certificates cover every bundle!
+    assert!(!out1.response.can_approve);
+    for bundle in &out1.response.dag.atomic_bundles {
+        out1.response.simulations.push(BundleSimulationRef {
+            bundle_id: bundle.bundle_id,
+            execution_id: bundle.execution_id,
+            passed: true,
+        });
+    }
+    assert!(recompute_plan_approval_eligibility(&mut out1.response));
     assert!(out1.response.can_approve);
     assert_eq!(out1.response.optimization_summary.pooled_reads_count, 249);
     assert_eq!(
@@ -1280,6 +1310,7 @@ fn pass5_round_trip_preserves_intervening_write_and_collapses_idle_round_trip() 
                 asset_in: mainnet_weth(),
                 asset_out: base_weth(),
                 amount: 10_000,
+                amount_resolution: AmountResolution::Resolved,
                 min_dest_amount: 9_950,
                 expected_p50_secs: 30,
                 expected_p95_secs: 120,
@@ -1310,6 +1341,7 @@ fn pass5_round_trip_preserves_intervening_write_and_collapses_idle_round_trip() 
                 asset_in: base_weth(),
                 asset_out: mainnet_weth(),
                 amount: 10_000,
+                amount_resolution: AmountResolution::Resolved,
                 min_dest_amount: 9_950,
                 expected_p50_secs: 30,
                 expected_p95_secs: 120,
@@ -1367,6 +1399,7 @@ fn pass5_round_trip_collapses_idle_bridge_pair() {
                 asset_in: mainnet_weth(),
                 asset_out: base_weth(),
                 amount: 10_000,
+                amount_resolution: AmountResolution::Resolved,
                 min_dest_amount: 9_950,
                 expected_p50_secs: 30,
                 expected_p95_secs: 120,
@@ -1388,6 +1421,7 @@ fn pass5_round_trip_collapses_idle_bridge_pair() {
                 asset_in: base_weth(),
                 asset_out: mainnet_weth(),
                 amount: 10_000,
+                amount_resolution: AmountResolution::Resolved,
                 min_dest_amount: 9_950,
                 expected_p50_secs: 30,
                 expected_p95_secs: 120,
@@ -1442,6 +1476,7 @@ fn pass5_keeps_same_source_chain_outgoing_edges_in_wave_0() {
             asset_in: mainnet_weth(),
             asset_out: base_weth(),
             amount: 5_000,
+            amount_resolution: AmountResolution::Resolved,
             min_dest_amount: 4_950,
             expected_p50_secs: 30,
             expected_p95_secs: 120,
@@ -1498,7 +1533,7 @@ fn pass5_keeps_same_source_chain_outgoing_edges_in_wave_0() {
     assert_eq!(out.arena.get(dest_idx).map(|n| n.wave), Some(1));
     assert_eq!(
         out.arena.get(dest_idx).map(|n| n.availability),
-        Some(Availability::AfterReceipt(hpm_domain::BoundaryId(0)))
+        Some(Availability::AfterReceipt(BoundaryId(0)))
     );
 }
 
@@ -1579,6 +1614,926 @@ fn plan_id_commits_node_kind_node_state_and_edge_kind() {
             &out.response.optimization_summary
         ),
         base_id
+    );
+}
+
+#[test]
+fn pass1_prevents_cycle_on_pure_intermediate() {
+    let usdc = base_usdc();
+    let snap = B256::repeat_byte(0x77);
+    let read_a = FlowNodePayload::OffchainRead {
+        snapshot_id: snap,
+        target: ROUTER,
+        selector: [0x11, 0x22, 0x33, 0x44],
+        encoded_args: Bytes::from_static(&[1]),
+    };
+
+    // Case 1: R1 -> pure_math -> R2 MUST NOT contract R1 and R2 (would form R1 -> pure -> R1!).
+    let mut arena = FlowDagArena::new();
+    let r1 = arena
+        .push_vertex(make_vertex(
+            "r1",
+            FlowNodeKind::OffchainRead,
+            Chain::Base,
+            None,
+            read_a.clone(),
+        ))
+        .unwrap();
+    let pure_mid = arena
+        .push_vertex(make_vertex(
+            "pure_mid",
+            FlowNodeKind::CompilePure,
+            Chain::Base,
+            None,
+            FlowNodePayload::Generic,
+        ))
+        .unwrap();
+    let r2 = arena
+        .push_vertex(make_vertex(
+            "r2",
+            FlowNodeKind::OffchainRead,
+            Chain::Base,
+            None,
+            read_a,
+        ))
+        .unwrap();
+    for (u, v) in [(r1, pure_mid), (pure_mid, r2)] {
+        arena
+            .push_edge(FlowGraphEdge {
+                from: u,
+                to: v,
+                kind: DependencyKind::RuntimeBinding,
+                asset: None,
+                amount_raw: None,
+                base_value_raw: None,
+            })
+            .unwrap();
+    }
+    let out1 = FlowPlanner::new(FlowPlannerConfig::new(usdc))
+        .plan(arena, Vec::new())
+        .unwrap();
+    assert_eq!(out1.response.optimization_summary.pooled_reads_count, 0);
+}
+
+#[test]
+fn pass1_prevents_cross_group_contraction_cycle() {
+    let usdc = base_usdc();
+    let snap = B256::repeat_byte(0x77);
+    let read_a = FlowNodePayload::OffchainRead {
+        snapshot_id: snap,
+        target: ROUTER,
+        selector: [0x11, 0x22, 0x33, 0x44],
+        encoded_args: Bytes::from_static(&[1]),
+    };
+    let read_b = FlowNodePayload::OffchainRead {
+        snapshot_id: snap,
+        target: ROUTER,
+        selector: [0x55, 0x66, 0x77, 0x88],
+        encoded_args: Bytes::from_static(&[2]),
+    };
+
+    // Cross-group cycle hazard A1 -> B1 and B2 -> A2: contracting BOTH would form A <-> B!
+    let mut cross = FlowDagArena::new();
+    let a1 = cross
+        .push_vertex(make_vertex(
+            "a1",
+            FlowNodeKind::OffchainRead,
+            Chain::Base,
+            None,
+            read_a.clone(),
+        ))
+        .unwrap();
+    let b1 = cross
+        .push_vertex(make_vertex(
+            "b1",
+            FlowNodeKind::OffchainRead,
+            Chain::Base,
+            None,
+            read_b.clone(),
+        ))
+        .unwrap();
+    let b2 = cross
+        .push_vertex(make_vertex(
+            "b2",
+            FlowNodeKind::OffchainRead,
+            Chain::Base,
+            None,
+            read_b,
+        ))
+        .unwrap();
+    let a2 = cross
+        .push_vertex(make_vertex(
+            "a2",
+            FlowNodeKind::OffchainRead,
+            Chain::Base,
+            None,
+            read_a,
+        ))
+        .unwrap();
+    for (u, v) in [(a1, b1), (b2, a2)] {
+        cross
+            .push_edge(FlowGraphEdge {
+                from: u,
+                to: v,
+                kind: DependencyKind::SnapshotGuard,
+                asset: None,
+                amount_raw: None,
+                base_value_raw: None,
+            })
+            .unwrap();
+    }
+    let out2 = FlowPlanner::new(FlowPlannerConfig::new(usdc))
+        .plan(cross, Vec::new())
+        .unwrap();
+    assert!(out2.arena.topo_order_verified().is_ok());
+    assert!(out2.response.optimization_summary.pooled_reads_count <= 1);
+}
+
+#[test]
+fn pass2_fc06_rejects_degenerate_witness_tampered_entitlement_and_node_mismatch() {
+    let usdc = base_usdc();
+    let proof_a = B256::repeat_byte(0xAA);
+    let proof_b = B256::repeat_byte(0xBB);
+    let vault = address!("8888888888888888888888888888888888888888");
+
+    let sup_node = make_vertex(
+        "vs_sup",
+        FlowNodeKind::Withdraw,
+        Chain::Base,
+        Some("p_sup"),
+        FlowNodePayload::TokenObligation {
+            asset: usdc,
+            direction: FlowDirection::Supply,
+            amount: 500,
+            min_child_output: 490,
+            entitlement: EntitlementClass::VaultShare { vault },
+            checkpoint: CheckpointSensitivity::PreservedByWitness {
+                proof_digest: proof_a,
+            },
+        },
+    );
+    let dem_node = make_vertex(
+        "vs_dem",
+        FlowNodeKind::Deposit,
+        Chain::Base,
+        Some("p_dem"),
+        FlowNodePayload::TokenObligation {
+            asset: usdc,
+            direction: FlowDirection::Demand,
+            amount: 400,
+            min_child_output: 395,
+            entitlement: EntitlementClass::VaultShare { vault },
+            checkpoint: CheckpointSensitivity::PreservedByWitness {
+                proof_digest: proof_b,
+            },
+        },
+    );
+
+    let mut arena = FlowDagArena::new();
+    let s_idx = arena.push_vertex(sup_node.clone()).unwrap();
+    let c_idx = arena.push_vertex(dem_node.clone()).unwrap();
+    let out = FlowPlanner::new(FlowPlannerConfig::new(usdc))
+        .plan(arena, Vec::new())
+        .unwrap();
+    let valid_w = out.rewrite_witnesses.first().unwrap().clone();
+    assert!(validate_rewrite_witness(&valid_w).is_ok());
+
+    let after_s = out.arena.get(s_idx).unwrap();
+    let after_c = out.arena.get(c_idx).unwrap();
+    assert!(
+        validate_rewrite_witness_against_nodes(&sup_node, &dem_node, after_s, after_c, &valid_w)
+            .is_ok()
+    );
+
+    // 1. Degenerate empty-ledger witness MUST be rejected!
+    let mut empty_w = valid_w.clone();
+    empty_w.position_inflows.clear();
+    empty_w.position_outflows.clear();
+    empty_w.witness_digest = empty_w.compute_digest();
+    assert!(validate_rewrite_witness(&empty_w).is_err());
+
+    // 2. Tampering entitlement without recomputing digest MUST fail!
+    let mut ent_tampered = valid_w.clone();
+    ent_tampered.entitlement = EntitlementClass::FungibleWallet;
+    assert!(validate_rewrite_witness(&ent_tampered).is_err());
+
+    // 3. VaultShare with zero consumer checkpoint evidence MUST fail even with recomputed digest!
+    let mut zero_ev = valid_w.clone();
+    zero_ev.consumer_checkpoint_evidence = B256::ZERO;
+    zero_ev.witness_digest = zero_ev.compute_digest();
+    assert!(validate_rewrite_witness(&zero_ev).is_err());
+
+    // 4. Node authentication rejects fabricated before balances!
+    let mut wrong_before = sup_node;
+    if let FlowNodePayload::TokenObligation { amount, .. } = &mut wrong_before.payload {
+        *amount = 999;
+    }
+    assert!(
+        validate_rewrite_witness_against_nodes(
+            &wrong_before,
+            &dem_node,
+            after_s,
+            after_c,
+            &valid_w
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn pass3_requires_pinned_quote_and_seals_strongest_child_floor_9_to_1() {
+    let usdc = base_usdc();
+    let weth = base_weth();
+    assert_eq!(
+        compute_strongest_child_aggregate_floor(&[9, 1], &[80, 10], 10).unwrap(),
+        100
+    );
+
+    let build_arena = || {
+        let mut arena = FlowDagArena::new();
+        for (lbl, pos, amt_in, exp_out, min_out) in
+            [("s1", "p1", 9, 85, 80), ("s2", "p2", 1, 10, 10)]
+        {
+            arena
+                .push_vertex(make_vertex(
+                    lbl,
+                    FlowNodeKind::ConvexSwap,
+                    Chain::Base,
+                    Some(pos),
+                    FlowNodePayload::SwapLeg {
+                        asset_in: usdc,
+                        asset_out: weth,
+                        amount_in: amt_in,
+                        expected_out: exp_out,
+                        min_amount_out: min_out,
+                        max_slippage_bps: 100,
+                        isolated_gas_units: 140_000,
+                    },
+                ))
+                .unwrap();
+        }
+        arena
+    };
+
+    // 1. Default fail-closed ExplicitQuotes with no pinned quote MUST NOT merge!
+    let unquoted = FlowPlanner::new(FlowPlannerConfig::new(usdc))
+        .plan(build_arena(), Vec::new())
+        .unwrap();
+    assert_eq!(unquoted.response.optimization_summary.merged_swap_groups, 0);
+
+    // 2. Pinned quote Q = 95 satisfies sum(m_i) = 90 but violates Child 2 pro-rata floor!
+    let mut cfg_low = FlowPlannerConfig::new(usdc);
+    cfg_low.swap_merge_policy = SwapMergePolicy::ExplicitQuotes(BTreeMap::from([(
+        (Chain::Base, usdc, weth, 10u128),
+        SwapGroupQuote {
+            merged_expected_out: 95,
+            merged_gas_units: 160_000,
+            gas_price_out_num: 0,
+            gas_price_out_den: 1,
+        },
+    )]));
+    let low_out = FlowPlanner::new(cfg_low)
+        .plan(build_arena(), Vec::new())
+        .unwrap();
+    assert_eq!(low_out.response.optimization_summary.merged_swap_groups, 0);
+
+    // 3. Pinned quote Q = 100 merges AND seals aggregate floor = 100 (NOT 90)!
+    let mut cfg_ok = FlowPlannerConfig::new(usdc);
+    cfg_ok.swap_merge_policy = SwapMergePolicy::ExplicitQuotes(BTreeMap::from([(
+        (Chain::Base, usdc, weth, 10u128),
+        SwapGroupQuote {
+            merged_expected_out: 100,
+            merged_gas_units: 160_000,
+            gas_price_out_num: 0,
+            gas_price_out_den: 1,
+        },
+    )]));
+    let ok_out = FlowPlanner::new(cfg_ok)
+        .plan(build_arena(), Vec::new())
+        .unwrap();
+    assert_eq!(ok_out.response.optimization_summary.merged_swap_groups, 1);
+    let cons = ok_out.swap_consolidations.first().unwrap();
+    assert_eq!(cons.sealed_aggregate_floor, 100);
+    assert!(matches!(
+        ok_out.arena.get(cons.consolidated_node).map(|v| &v.payload),
+        Some(FlowNodePayload::SwapLeg {
+            min_amount_out: 100,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn pass4_chains_exclusive_writers_and_flags_cross_margin_inversion() {
+    let usdc = base_usdc();
+    let weth = base_weth();
+
+    // 1. Incomparable exclusive writers B -> A and B -> C on NonceDomain MUST be totally ordered.
+    let mut arena = FlowDagArena::new();
+    let nonce_lock = ResourceAccess {
+        key: ResourceKey::NonceDomain {
+            chain: Chain::Base,
+            sender: OWNER,
+        },
+        mode: AccessMode::Write,
+    };
+    let mut ids = Vec::new();
+    for lbl in ["b", "a", "c"] {
+        let mut v = make_vertex(
+            lbl,
+            FlowNodeKind::Deposit,
+            Chain::Base,
+            None,
+            FlowNodePayload::Generic,
+        );
+        v.resources.push(nonce_lock);
+        ids.push(arena.push_vertex(v).unwrap());
+    }
+    let (ib, ia, ic) = (
+        *ids.first().unwrap(),
+        *ids.get(1).unwrap(),
+        *ids.get(2).unwrap(),
+    );
+    for to in [ia, ic] {
+        arena
+            .push_edge(FlowGraphEdge {
+                from: ib,
+                to,
+                kind: DependencyKind::TokenFlow,
+                asset: None,
+                amount_raw: None,
+                base_value_raw: None,
+            })
+            .unwrap();
+    }
+    let out = FlowPlanner::new(FlowPlannerConfig::new(usdc))
+        .plan(arena, Vec::new())
+        .unwrap();
+    assert!(out.arena.has_path(ia, ic) || out.arena.has_path(ic, ia));
+
+    // 2. Cross-margin AaveV3 Withdraw -> Repay MUST emit Severity::Error (E5001) even with distinct markets!
+    let mut lend = FlowDagArena::new();
+    let w = lend
+        .push_vertex(make_vertex(
+            "w_aave",
+            FlowNodeKind::Withdraw,
+            Chain::Base,
+            None,
+            FlowNodePayload::LendingAction {
+                protocol: ProtocolId::AaveV3,
+                market: B256::repeat_byte(0x01),
+                asset: weth,
+                amount: 100,
+            },
+        ))
+        .unwrap();
+    let r = lend
+        .push_vertex(make_vertex(
+            "r_aave",
+            FlowNodeKind::Repay,
+            Chain::Base,
+            None,
+            FlowNodePayload::LendingAction {
+                protocol: ProtocolId::AaveV3,
+                market: B256::repeat_byte(0x02),
+                asset: usdc,
+                amount: 100,
+            },
+        ))
+        .unwrap();
+    lend.push_edge(FlowGraphEdge {
+        from: w,
+        to: r,
+        kind: DependencyKind::TokenFlow,
+        asset: None,
+        amount_raw: None,
+        base_value_raw: None,
+    })
+    .unwrap();
+    let lend_out = FlowPlanner::new(FlowPlannerConfig::new(usdc))
+        .plan(lend, Vec::new())
+        .unwrap();
+    assert!(
+        lend_out
+            .response
+            .diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E5001 && d.severity == Severity::Error)
+    );
+}
+
+#[test]
+fn pass4_rejects_wallet_balance_reservation_u128_overflow() {
+    let usdc = base_usdc();
+    let mut ovf = FlowDagArena::new();
+    for lbl in ["o1", "o2"] {
+        let mut v = make_vertex(
+            lbl,
+            FlowNodeKind::Deposit,
+            Chain::Base,
+            None,
+            FlowNodePayload::LendingAction {
+                protocol: ProtocolId::AaveV3,
+                market: B256::ZERO,
+                asset: usdc,
+                amount: u128::MAX,
+            },
+        );
+        v.resources.push(ResourceAccess {
+            key: ResourceKey::WalletBalance {
+                chain: Chain::Base,
+                owner: OWNER,
+                asset: usdc,
+            },
+            mode: AccessMode::Write,
+        });
+        let _ = ovf.push_vertex(v).unwrap();
+    }
+    let mut cfg = FlowPlannerConfig::new(usdc);
+    cfg.observed_balances
+        .insert((Chain::Base, OWNER, usdc), u128::MAX);
+    assert!(matches!(
+        FlowPlanner::new(cfg).plan(ovf, Vec::new()),
+        Err(FlowGraphError::CapacityExceeded)
+    ));
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "concise test builder avoiding duplicated BridgeLeg literals"
+)]
+fn make_bridge_leg(
+    label: &str,
+    pos: Option<&str>,
+    source_chain: Chain,
+    dest_chain: Chain,
+    asset_in: AssetId,
+    asset_out: AssetId,
+    amount: u128,
+    min_dest_amount: u128,
+    intermediate_yield: IntermediateYieldRequirement,
+) -> FlowVertex {
+    make_vertex(
+        label,
+        FlowNodeKind::Bridge,
+        source_chain,
+        pos,
+        FlowNodePayload::BridgeLeg {
+            protocol: ProtocolId::AcrossV3,
+            source_chain,
+            dest_chain,
+            asset_family: "USDC".to_owned(),
+            asset_in,
+            asset_out,
+            amount,
+            amount_resolution: AmountResolution::Resolved,
+            min_dest_amount,
+            expected_p50_secs: 40,
+            expected_p95_secs: 120,
+            intermediate_yield,
+        },
+    )
+}
+
+#[test]
+fn pass5_preserves_yield_hop_and_scales_proportional_dest_minima() {
+    let usdc_eth = eth_usdc();
+    let usdc_base = base_usdc();
+
+    // 1. Bidirectional bridge with IntermediateYieldRequirement::Required MUST NOT cancel!
+    let mut arena = FlowDagArena::new();
+    arena
+        .push_vertex(make_bridge_leg(
+            "b_fwd",
+            Some("p1"),
+            Chain::EthereumMainnet,
+            Chain::Base,
+            usdc_eth,
+            usdc_base,
+            1_000,
+            990,
+            IntermediateYieldRequirement::Required,
+        ))
+        .unwrap();
+    arena
+        .push_vertex(make_bridge_leg(
+            "b_rev",
+            Some("p2"),
+            Chain::Base,
+            Chain::EthereumMainnet,
+            usdc_base,
+            usdc_eth,
+            400,
+            396,
+            IntermediateYieldRequirement::None,
+        ))
+        .unwrap();
+    let y_out = FlowPlanner::new(FlowPlannerConfig::new(usdc_base))
+        .plan(arena, Vec::new())
+        .unwrap();
+    assert_eq!(
+        y_out.response.optimization_summary.eliminated_bridges_count,
+        0
+    );
+
+    // 2. Proportional min_dest_amount scaling on partial cancellation (ceil(995*600/1000) == 597!).
+    let mut prop_arena = FlowDagArena::new();
+    let f = prop_arena
+        .push_vertex(make_bridge_leg(
+            "p_fwd",
+            Some("pf"),
+            Chain::EthereumMainnet,
+            Chain::Base,
+            usdc_eth,
+            usdc_base,
+            1_000,
+            995,
+            IntermediateYieldRequirement::None,
+        ))
+        .unwrap();
+    prop_arena
+        .push_vertex(make_bridge_leg(
+            "p_rev",
+            Some("pr"),
+            Chain::Base,
+            Chain::EthereumMainnet,
+            usdc_base,
+            usdc_eth,
+            400,
+            398,
+            IntermediateYieldRequirement::None,
+        ))
+        .unwrap();
+    let p_out = FlowPlanner::new(FlowPlannerConfig::new(usdc_base))
+        .plan(prop_arena, Vec::new())
+        .unwrap();
+    assert!(matches!(
+        p_out.arena.get(f).map(|v| &v.payload),
+        Some(FlowNodePayload::BridgeLeg {
+            amount: 600,
+            min_dest_amount: 597,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn pass5_enforces_multihop_destination_admission_on_relay_chain() {
+    let usdc_eth = eth_usdc();
+    let usdc_base = base_usdc();
+    let usdc_arb = AssetId::erc20(
+        Chain::ArbitrumOne,
+        address!("af88d065e77c8cC2239327C5EDb3A432268e5831"),
+    );
+    let mut mh = FlowDagArena::new();
+    let leg1 = mh
+        .push_vertex(make_bridge_leg(
+            "eth_to_base",
+            None,
+            Chain::EthereumMainnet,
+            Chain::Base,
+            usdc_eth,
+            usdc_base,
+            500,
+            495,
+            IntermediateYieldRequirement::None,
+        ))
+        .unwrap();
+    let leg2 = mh
+        .push_vertex(make_bridge_leg(
+            "base_to_arb",
+            None,
+            Chain::Base,
+            Chain::ArbitrumOne,
+            usdc_base,
+            usdc_arb,
+            200,
+            198,
+            IntermediateYieldRequirement::None,
+        ))
+        .unwrap();
+    let base_indep = mh
+        .push_vertex(make_vertex(
+            "base_unverified_pre",
+            FlowNodeKind::Deposit,
+            Chain::Base,
+            None,
+            FlowNodePayload::Generic,
+        ))
+        .unwrap();
+    mh.push_edge(FlowGraphEdge {
+        from: leg1,
+        to: leg2,
+        kind: DependencyKind::TokenFlow,
+        asset: Some(usdc_base),
+        amount_raw: Some(200),
+        base_value_raw: None,
+    })
+    .unwrap();
+    let mh_out = FlowPlanner::new(FlowPlannerConfig::new(usdc_base))
+        .plan(mh, Vec::new())
+        .unwrap();
+    assert_eq!(mh_out.arena.get(base_indep).map(|v| v.wave), Some(1));
+}
+
+#[test]
+fn pass5_splits_cyclic_bundle_contraction_a1_b1_a2_and_honors_batch_id() {
+    let usdc = base_usdc();
+    let mut arena = FlowDagArena::new();
+
+    let mut a1 = make_vertex(
+        "a1",
+        FlowNodeKind::Deposit,
+        Chain::Base,
+        None,
+        FlowNodePayload::Generic,
+    );
+    a1.target = ExecutionTarget::Weiroll;
+    let mut b1 = make_vertex(
+        "b1",
+        FlowNodeKind::Deposit,
+        Chain::Base,
+        None,
+        FlowNodePayload::Generic,
+    );
+    b1.target = ExecutionTarget::Multicall3;
+    let mut a2 = make_vertex(
+        "a2",
+        FlowNodeKind::Deposit,
+        Chain::Base,
+        None,
+        FlowNodePayload::Generic,
+    );
+    a2.target = ExecutionTarget::Weiroll;
+
+    let mut k1 = make_vertex(
+        "k1",
+        FlowNodeKind::Deposit,
+        Chain::Base,
+        None,
+        FlowNodePayload::Generic,
+    );
+    k1.batch_id = Some(BatchId(10));
+    let mut k2 = make_vertex(
+        "k2",
+        FlowNodeKind::Deposit,
+        Chain::Base,
+        None,
+        FlowNodePayload::Generic,
+    );
+    k2.batch_id = Some(BatchId(11));
+
+    let ia1 = arena.push_vertex(a1).unwrap();
+    let ib1 = arena.push_vertex(b1).unwrap();
+    let ia2 = arena.push_vertex(a2).unwrap();
+    let ik1 = arena.push_vertex(k1).unwrap();
+    let ik2 = arena.push_vertex(k2).unwrap();
+    for (u, v) in [(ia1, ib1), (ib1, ia2)] {
+        arena
+            .push_edge(FlowGraphEdge {
+                from: u,
+                to: v,
+                kind: DependencyKind::TokenFlow,
+                asset: None,
+                amount_raw: None,
+                base_value_raw: None,
+            })
+            .unwrap();
+    }
+
+    let out = FlowPlanner::new(FlowPlannerConfig::new(usdc))
+        .plan(arena, Vec::new())
+        .unwrap();
+    let ba1 = out.arena.get(ia1).and_then(|v| v.bundle_id).unwrap();
+    let bb1 = out.arena.get(ib1).and_then(|v| v.bundle_id).unwrap();
+    let ba2 = out.arena.get(ia2).and_then(|v| v.bundle_id).unwrap();
+    assert_ne!(ba1, ba2);
+    assert_ne!(ba1, bb1);
+    assert_ne!(bb1, ba2);
+
+    let bk1 = out.arena.get(ik1).and_then(|v| v.bundle_id).unwrap();
+    let bk2 = out.arena.get(ik2).and_then(|v| v.bundle_id).unwrap();
+    assert_ne!(bk1, bk2);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "concise test builder for synthetic ActionGraph IrNodes"
+)]
+fn make_ir_node(
+    label: &str,
+    chain: Chain,
+    op: IrOp,
+    inputs: SmallVec<[hpm_execution_ir::ValueId; 4]>,
+    stage: Stage,
+    provenance: AvailabilityProvenance,
+    execution_target: Option<ExecutionTarget>,
+    batch_id: Option<BatchId>,
+) -> IrNode {
+    let availability = provenance.primary_availability();
+    let effects = if stage == Stage::Const {
+        EffectSet::from_bits(EffectSet::PURE)
+    } else {
+        EffectSet::from_bits(EffectSet::ONCHAIN_WRITE)
+    };
+    IrNode {
+        id: NodeId(0),
+        label: label.to_owned(),
+        chain,
+        op,
+        inputs,
+        outputs: SmallVec::new(),
+        stage,
+        availability,
+        provenance,
+        execution_target,
+        batch_id,
+        effects,
+        custody: None,
+        resources: SmallVec::new(),
+        entitlements: SmallVec::new(),
+        source_span: None,
+    }
+}
+
+#[test]
+fn blocker2_from_action_graph_resolves_bridge_ssa_preserves_target_and_emits_boundary() {
+    let weth_eth = mainnet_weth();
+    let weth_base = base_weth();
+    let usdc_base = base_usdc();
+
+    let mut graph = ActionGraph::new();
+    let mut lit_bytes = vec![2u8];
+    lit_bytes.extend_from_slice(&U256::from(1_000_000_000_000_000_000u128).to_be_bytes::<32>());
+    let c_id = graph
+        .push_node(make_ir_node(
+            "amt_1_weth",
+            Chain::EthereumMainnet,
+            IrOp::ConstLiteral {
+                canonical_bytes: lit_bytes,
+            },
+            SmallVec::new(),
+            Stage::Const,
+            AvailabilityProvenance::const_empty(),
+            None,
+            None,
+        ))
+        .unwrap();
+    let amt_val = graph
+        .push_value(
+            c_id,
+            IrType::Quantity { asset: weth_eth },
+            Stage::Const,
+            Availability::Const,
+        )
+        .unwrap();
+    let b_id = graph
+        .push_node(make_ir_node(
+            "bridge_eth_base",
+            Chain::EthereumMainnet,
+            IrOp::Bridge {
+                protocol: ProtocolId::AcrossV3,
+                dest_chain: Chain::Base,
+                asset_in: weth_eth,
+                asset_out: weth_base,
+            },
+            smallvec![amt_val],
+            Stage::Transaction,
+            AvailabilityProvenance::in_tx(BatchId(7)),
+            Some(ExecutionTarget::Multicall3),
+            Some(BatchId(7)),
+        ))
+        .unwrap();
+    let dest_prov =
+        AvailabilityProvenance::after_receipt(BoundaryId(0)).with_boundary(BoundaryId(5));
+    let s_id = graph
+        .push_node(make_ir_node(
+            "swap_on_base",
+            Chain::Base,
+            IrOp::Swap {
+                asset_in: weth_base,
+                asset_out: usdc_base,
+                max_slippage_bps: 50,
+            },
+            SmallVec::new(),
+            Stage::Transaction,
+            dest_prov,
+            Some(ExecutionTarget::Weiroll),
+            Some(BatchId(8)),
+        ))
+        .unwrap();
+    graph
+        .push_edge(b_id, s_id, DependencyKind::TokenFlow)
+        .unwrap();
+
+    let arena =
+        FlowDagArena::from_action_graph(&graph, ExecutionTarget::Weiroll, OWNER, EXECUTOR).unwrap();
+    let out = FlowPlanner::new(FlowPlannerConfig::new(usdc_base))
+        .plan(arena, Vec::new())
+        .unwrap();
+    assert_eq!(out.response.dag.async_boundaries.len(), 1);
+    assert!(!out.response.can_approve);
+    let src_bundle = out
+        .response
+        .dag
+        .atomic_bundles
+        .iter()
+        .find(|b| b.chain == Chain::EthereumMainnet)
+        .unwrap();
+    assert_eq!(src_bundle.target, ExecutionTarget::Multicall3);
+    let dst_bundle = out
+        .response
+        .dag
+        .atomic_bundles
+        .iter()
+        .find(|b| b.chain == Chain::Base)
+        .unwrap();
+    assert_eq!(dst_bundle.wave, 1);
+    assert!(dst_bundle.required_boundaries.contains(&BoundaryId(0)));
+    assert!(dst_bundle.required_boundaries.contains(&BoundaryId(5)));
+}
+
+#[test]
+fn blocker2_unresolved_param_hole_bridge_still_emits_boundary_and_blocks_approval() {
+    let weth_eth = mainnet_weth();
+    let weth_base = base_weth();
+    let usdc_base = base_usdc();
+
+    let mut graph = ActionGraph::new();
+    let p_id = graph
+        .push_node(make_ir_node(
+            "param_amount",
+            Chain::EthereumMainnet,
+            IrOp::ParamHole {
+                name: "bridge_amt".to_owned(),
+            },
+            SmallVec::new(),
+            Stage::Const,
+            AvailabilityProvenance::const_empty(),
+            None,
+            None,
+        ))
+        .unwrap();
+    let p_val = graph
+        .push_value(
+            p_id,
+            IrType::Quantity { asset: weth_eth },
+            Stage::Const,
+            Availability::Const,
+        )
+        .unwrap();
+    let b_id = graph
+        .push_node(make_ir_node(
+            "unresolved_bridge",
+            Chain::EthereumMainnet,
+            IrOp::Bridge {
+                protocol: ProtocolId::AcrossV3,
+                dest_chain: Chain::Base,
+                asset_in: weth_eth,
+                asset_out: weth_base,
+            },
+            smallvec![p_val],
+            Stage::Transaction,
+            AvailabilityProvenance::const_empty(),
+            Some(ExecutionTarget::Weiroll),
+            None,
+        ))
+        .unwrap();
+    let d_id = graph
+        .push_node(make_ir_node(
+            "dest_swap",
+            Chain::Base,
+            IrOp::Swap {
+                asset_in: weth_base,
+                asset_out: usdc_base,
+                max_slippage_bps: 50,
+            },
+            SmallVec::new(),
+            Stage::Transaction,
+            AvailabilityProvenance::const_empty(),
+            Some(ExecutionTarget::Weiroll),
+            None,
+        ))
+        .unwrap();
+    graph
+        .push_edge(b_id, d_id, DependencyKind::TokenFlow)
+        .unwrap();
+
+    let arena =
+        FlowDagArena::from_action_graph(&graph, ExecutionTarget::Weiroll, OWNER, EXECUTOR).unwrap();
+    let out = FlowPlanner::new(FlowPlannerConfig::new(usdc_base))
+        .plan(arena, Vec::new())
+        .unwrap();
+    assert_eq!(out.response.dag.async_boundaries.len(), 1);
+    assert!(!out.ready_for_simulation);
+    assert!(!out.response.can_approve);
+    assert!(
+        out.response
+            .diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E4007)
     );
 }
 

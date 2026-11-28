@@ -68,16 +68,35 @@ pub fn parse_source(source: &SourceFile) -> ParseOutput {
     let mut diagnostics = DiagnosticEnvelope::new();
 
     let text = source.text();
-    let chunks = split_top_level_chunks(text);
-
-    for chunk in chunks {
-        let Some(slice) = text.get(chunk.start..chunk.end) else {
-            continue;
-        };
-        if slice.trim().is_empty() {
-            continue;
+    match hcl_edit::parser::parse_body(text) {
+        Ok(body) => {
+            lower_top_body(source, &body, 0, &mut arena, &mut diagnostics);
         }
-        parse_chunk_with_recovery(source, chunk, &mut arena, &mut diagnostics);
+        Err(full_err) => {
+            let full_err_offset = full_err.location().offset();
+            let full_diag = make_syntax_error_diag(source, 0, &full_err);
+            let chunks = split_top_level_chunks(text);
+            let mut full_err_covered = false;
+
+            for chunk in chunks {
+                let Some(slice) = text.get(chunk.start..chunk.end) else {
+                    continue;
+                };
+                if slice.trim().is_empty() {
+                    continue;
+                }
+                let before = diagnostics.diagnostics.len();
+                parse_chunk_with_recovery(source, chunk, &mut arena, &mut diagnostics);
+                let emitted = diagnostics.diagnostics.len() > before;
+                if emitted && chunk.start <= full_err_offset && full_err_offset <= chunk.end {
+                    full_err_covered = true;
+                }
+            }
+
+            if !full_err_covered {
+                diagnostics.push(full_diag);
+            }
+        }
     }
 
     diagnostics.sort_canonical();
@@ -392,32 +411,39 @@ fn parse_chunk_with_recovery(
             }
 
             // Otherwise emit exact E0001 syntax error span mapped into `SourceFile`.
-            let rel_offset = err.location().offset();
-            let abs_start = chunk.start.saturating_add(rel_offset).min(text.len());
-            let safe_start = text.floor_char_boundary(abs_start);
-            let safe_end = next_char_boundary(text, safe_start);
-            let span = make_span(source.id(), safe_start, safe_end);
-            let lc = source.line_col(span.start);
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E0001,
-                    format!(
-                        "HCL syntax error at line {}, column {}: {}",
-                        lc.line,
-                        lc.col,
-                        err.message()
-                    ),
-                )
-                .with_span(span)
-                .with_label(DiagnosticLabel {
-                    span,
-                    message: err.message().to_owned(),
-                    is_primary: true,
-                })
-                .with_help("check block braces, attribute `=` assignments, and expression syntax"),
-            );
+            diagnostics.push(make_syntax_error_diag(source, chunk.start, &err));
         }
     }
+}
+
+fn make_syntax_error_diag(
+    source: &SourceFile,
+    base_offset: usize,
+    err: &hcl_edit::parser::Error,
+) -> Diagnostic {
+    let text = source.text();
+    let rel_offset = err.location().offset();
+    let abs_start = base_offset.saturating_add(rel_offset).min(text.len());
+    let safe_start = text.floor_char_boundary(abs_start);
+    let safe_end = next_char_boundary(text, safe_start);
+    let span = make_span(source.id(), safe_start, safe_end);
+    let lc = source.line_col(span.start);
+    Diagnostic::new(
+        DiagCode::E0001,
+        format!(
+            "HCL syntax error at line {}, column {}: {}",
+            lc.line,
+            lc.col,
+            err.message()
+        ),
+    )
+    .with_span(span)
+    .with_label(DiagnosticLabel {
+        span,
+        message: err.message().to_owned(),
+        is_primary: true,
+    })
+    .with_help("check block braces, attribute `=` assignments, and expression syntax")
 }
 
 /// Splits a chunk that had an unclosed `{` along column-0 top-level block headers so subsequent
@@ -822,16 +848,35 @@ fn lower_number_expr(
         arena.intern(&num.value().to_string()).ok()?
     };
 
-    let int_val = num
-        .value()
-        .as_u64()
-        .or_else(|| num.value().as_i64().and_then(|i| u64::try_from(i).ok()));
-    Some(
-        int_val.map_or(ExprKind::Float { raw: raw_sym }, |value| ExprKind::Int {
+    if let Some(value) = num.value().as_u64() {
+        return Some(ExprKind::Int {
             value,
             raw: raw_sym,
-        }),
-    )
+        });
+    }
+    if let Some(signed) = num.value().as_i64() {
+        if let Ok(value) = u64::try_from(signed) {
+            return Some(ExprKind::Int {
+                value,
+                raw: raw_sym,
+            });
+        }
+        let mag = signed.unsigned_abs();
+        let inner = arena
+            .push_expr(ExprNode {
+                kind: ExprKind::Int {
+                    value: mag,
+                    raw: raw_sym,
+                },
+                span,
+            })
+            .ok()?;
+        return Some(ExprKind::Unary {
+            op: UnaryOpKind::Neg,
+            expr: inner,
+        });
+    }
+    Some(ExprKind::Float { raw: raw_sym })
 }
 
 fn lower_func_call(

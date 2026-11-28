@@ -1,12 +1,14 @@
-//! Canonical BLAKE3 [`ExecutionId`] sealing, approval-digest derivation, and **`FC-01`**
-//! byte-identity verification (`ADR-016`).
+//! Canonical BLAKE3 [`ExecutionId`] sealing, approval-digest derivation, **`FC-01`**
+//! byte-identity verification, and **`FC-07`** post-async receipt boundary gating (`ADR-016`).
 //!
 //! Ensures the exact concrete lowered bytes executed in local REVM (`hpm-sim`), displayed for
 //! operator confirmation, and signed for broadcast (`hpm-exec`) are cryptographically byte-identical.
 
+use std::collections::BTreeSet;
+
 use alloy_primitives::B256;
 use bytes::Bytes;
-use hpm_domain::{AtomicBundle, CanonicalWriter, ExecutionId};
+use hpm_domain::{AtomicBundle, BoundaryId, CanonicalWriter, ExecutionId};
 use hpm_execution_ir::{LoweredBundle, LoweredPayload};
 use serde::{Deserialize, Serialize};
 
@@ -17,15 +19,28 @@ use crate::error::{LoweringError, LoweringWarning};
     clippy::exhaustive_enums,
     reason = "closed broadcast receipt-gate ontology matching hpm_kernel::ReceiptGate"
 )]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum BroadcastReceiptStatus {
-    /// Wave 0 bundle with no upstream `AfterReceipt` dependency.
+    /// Wave 0 bundle with zero upstream `AfterReceipt` dependencies (REJECTED for `wave >= 1`!).
     NotRequired,
     /// Post-async wave whose upstream bridge/receipt has NOT settled yet (MUST block).
     Pending,
-    /// Upstream bridge/receipt is RPC-verified and reserved atomically at most once.
-    Settled,
+    /// Upstream bridge/receipt boundaries are RPC-verified and reserved atomically at most once.
+    Settled {
+        /// Exact upstream boundary IDs with verified finalized arrival reservations.
+        verified_boundaries: BTreeSet<BoundaryId>,
+    },
+}
+
+impl BroadcastReceiptStatus {
+    /// Convenience constructor for a settled broadcast gate covering `boundaries`.
+    #[must_use]
+    pub fn settled_for(boundaries: impl IntoIterator<Item = BoundaryId>) -> Self {
+        Self::Settled {
+            verified_boundaries: boundaries.into_iter().collect(),
+        }
+    }
 }
 
 /// Immutable sealed lowering output ready for local REVM simulation (`hpm-sim`) and operator
@@ -35,12 +50,14 @@ pub struct SealedBundle {
     /// Complete concrete lowered bundle covering calldata, target, value, sender, chain, backend,
     /// verified codehashes, policy mandate, deadline, and nonce.
     pub bundle: LoweredBundle,
+    /// Explicit upstream async boundary IDs that MUST hold finalized reservations before broadcast.
+    pub required_boundaries: Vec<BoundaryId>,
     /// Canonical BLAKE3 `ExecutionId` committing every field of `bundle`.
     pub execution_id: ExecutionId,
     /// Canonical BLAKE3 digest of `bundle.payload`.
     pub calldata_hash: B256,
     /// Canonical BLAKE3 commitment over policy proof material (Makina proof/root + verified
-    /// contract/proxy codehashes + mandate hash).
+    /// contract/proxy codehashes + mandate hash + required boundaries).
     pub policy_proof_hash: B256,
     /// Approval digest presented to the human operator for explicit signing/confirmation.
     pub approval_digest: B256,
@@ -52,12 +69,22 @@ pub struct SealedBundle {
 }
 
 /// Computes the canonical BLAKE3 policy-proof commitment covering `mandate_hash`, all verified
-/// runtime & proxy implementation codehashes, and Makina Merkle leaf/proof/root if present.
+/// runtime & proxy implementation codehashes, required receipt boundaries, and Makina Merkle proof.
 #[must_use]
-pub fn compute_policy_proof_hash(bundle: &LoweredBundle) -> B256 {
+pub fn compute_policy_proof_hash(
+    bundle: &LoweredBundle,
+    required_boundaries: &[BoundaryId],
+) -> B256 {
     let mut w = CanonicalWriter::new("hpm.dev/v1/lowering-policy-proof");
     w.write_b256(bundle.mandate_hash)
         .write_u64(bundle.expires_at_unix_secs);
+
+    w.write_u32(u32::try_from(required_boundaries.len()).unwrap_or(u32::MAX));
+    for boundary in required_boundaries {
+        w.write_u32(boundary.0);
+    }
+
+    w.write_b256(bundle.transactions_digest());
 
     w.write_u32(u32::try_from(bundle.verified_codehashes.len()).unwrap_or(u32::MAX));
     for (&addr, &hash) in &bundle.verified_codehashes {
@@ -67,6 +94,23 @@ pub fn compute_policy_proof_hash(bundle: &LoweredBundle) -> B256 {
     w.write_u32(u32::try_from(bundle.verified_impl_codehashes.len()).unwrap_or(u32::MAX));
     for (&addr, &hash) in &bundle.verified_impl_codehashes {
         w.write_address(addr).write_b256(hash);
+    }
+
+    let mut pins = bundle.sealed_code_pins.clone();
+    pins.sort();
+    w.write_u32(u32::try_from(pins.len()).unwrap_or(u32::MAX));
+    for pin in &pins {
+        pin.write_canonical(&mut w);
+    }
+
+    match &bundle.postcondition_commitment {
+        None => {
+            w.write_u8(0);
+        }
+        Some(pc) => {
+            w.write_u8(1);
+            pc.write_canonical(&mut w);
+        }
     }
 
     if let LoweredPayload::Makina {
@@ -115,16 +159,22 @@ pub fn compute_approval_digest(
 }
 
 /// Seals a concrete [`LoweredBundle`] with its canonical BLAKE3 [`ExecutionId`], `calldata_hash`,
-/// `policy_proof_hash`, and `approval_digest` (committing `encoded_envelope` bytes).
+/// `policy_proof_hash`, and `approval_digest` (committing `encoded_envelope` bytes and required
+/// receipt boundaries).
 #[must_use]
 pub fn seal_lowered_bundle(
-    bundle: LoweredBundle,
+    mut bundle: LoweredBundle,
+    mut required_boundaries: Vec<BoundaryId>,
     encoded_envelope: Bytes,
     warnings: Vec<LoweringWarning>,
 ) -> SealedBundle {
+    required_boundaries.extend(bundle.required_boundaries.iter().copied());
+    required_boundaries.sort_unstable();
+    required_boundaries.dedup();
+    bundle.required_boundaries.clone_from(&required_boundaries);
     let execution_id = bundle.compute_execution_id();
     let calldata_hash = bundle.calldata_hash();
-    let policy_proof_hash = compute_policy_proof_hash(&bundle);
+    let policy_proof_hash = compute_policy_proof_hash(&bundle, &required_boundaries);
     let approval_digest = compute_approval_digest(
         execution_id,
         calldata_hash,
@@ -136,6 +186,7 @@ pub fn seal_lowered_bundle(
 
     SealedBundle {
         bundle,
+        required_boundaries,
         execution_id,
         calldata_hash,
         policy_proof_hash,
@@ -170,27 +221,59 @@ pub fn verify_execution_id_byte_identity(
 }
 
 /// Full pre-broadcast authorization check enforcing:
-/// 1. **`FC-01`** exact byte-identity (`verify_execution_id_byte_identity`) AND internal consistency
-///    of `sealed.execution_id`, `sealed.calldata_hash`, and `sealed.approval_digest`;
+/// 1. **`FC-01`** exact byte-identity against BOTH independently approved `ExecutionId` AND
+///    independently approved `approved_digest` (never trusting only a self-stored digest inside
+///    `sealed`), recomputing `calldata_hash`, `policy_proof_hash`, and `approval_digest` over
+///    `sealed.encoded_envelope`;
 /// 2. Live unexpired deadline (`now_secs <= bundle.expires_at_unix_secs`);
-/// 3. Settled upstream receipt boundary (`receipt_status != BroadcastReceiptStatus::Pending`).
+/// 3. **`FC-07`** receipt boundary gating: rejects `NotRequired` for any `wave >= 1` bundle or
+///    bundle with `required_boundaries`, and verifies every required boundary holds a finalized
+///    reservation in `BroadcastReceiptStatus::Settled`.
 ///
 /// # Errors
 ///
-/// Returns [`LoweringError::ExecutionIdMismatch`], [`LoweringError::ApprovalExpired`], or
-/// [`LoweringError::ReceiptBoundaryPending`].
+/// Returns [`LoweringError::ExecutionIdMismatch`], [`LoweringError::ApprovalExpired`],
+/// [`LoweringError::ReceiptBoundaryPending`], or [`LoweringError::UnsettledReceiptBoundaries`].
 pub fn verify_sealed_bundle_for_broadcast(
     sealed: &SealedBundle,
     approved: ExecutionId,
+    approved_digest: B256,
     now_secs: u64,
-    receipt_status: BroadcastReceiptStatus,
+    receipt_status: &BroadcastReceiptStatus,
 ) -> Result<(), LoweringError> {
+    sealed.bundle.validate_sealed_invariants()?;
     verify_execution_id_byte_identity(&sealed.bundle, approved)?;
 
     if sealed.execution_id != approved {
         return Err(LoweringError::ExecutionIdMismatch {
             approved,
             candidate: sealed.execution_id,
+        });
+    }
+
+    let mut norm_sealed_bounds = sealed.required_boundaries.clone();
+    norm_sealed_bounds.sort_unstable();
+    norm_sealed_bounds.dedup();
+    let mut norm_bundle_bounds = sealed.bundle.required_boundaries.clone();
+    norm_bundle_bounds.sort_unstable();
+    norm_bundle_bounds.dedup();
+    if norm_sealed_bounds != norm_bundle_bounds {
+        return Err(LoweringError::ExecutionIdMismatch {
+            approved,
+            candidate: sealed.bundle.compute_execution_id(),
+        });
+    }
+
+    // Verify top-level encoded_envelope bytes agree verbatim with the sealed transaction envelope.
+    if sealed
+        .bundle
+        .transactions
+        .first()
+        .is_none_or(|tx| tx.data != sealed.encoded_envelope)
+    {
+        return Err(LoweringError::ExecutionIdMismatch {
+            approved,
+            candidate: sealed.bundle.compute_execution_id(),
         });
     }
 
@@ -202,7 +285,7 @@ pub fn verify_sealed_bundle_for_broadcast(
         });
     }
 
-    let recomputed_policy = compute_policy_proof_hash(&sealed.bundle);
+    let recomputed_policy = compute_policy_proof_hash(&sealed.bundle, &sealed.required_boundaries);
     if recomputed_policy != sealed.policy_proof_hash {
         return Err(LoweringError::ExecutionIdMismatch {
             approved,
@@ -218,7 +301,7 @@ pub fn verify_sealed_bundle_for_broadcast(
         sealed.bundle.mandate_hash,
         sealed.bundle.expires_at_unix_secs,
     );
-    if recomputed_approval != sealed.approval_digest {
+    if recomputed_approval != sealed.approval_digest || recomputed_approval != approved_digest {
         return Err(LoweringError::ExecutionIdMismatch {
             approved,
             candidate: sealed.bundle.compute_execution_id(),
@@ -232,11 +315,45 @@ pub fn verify_sealed_bundle_for_broadcast(
         });
     }
 
-    if receipt_status == BroadcastReceiptStatus::Pending {
-        return Err(LoweringError::ReceiptBoundaryPending);
-    }
+    verify_receipt_boundary_gate(
+        sealed.bundle.wave,
+        &sealed.required_boundaries,
+        receipt_status,
+    )
+}
 
-    Ok(())
+fn verify_receipt_boundary_gate(
+    wave: u16,
+    required_boundaries: &[BoundaryId],
+    receipt_status: &BroadcastReceiptStatus,
+) -> Result<(), LoweringError> {
+    let requires_receipt = wave >= 1 || !required_boundaries.is_empty();
+    match receipt_status {
+        BroadcastReceiptStatus::Pending => Err(LoweringError::ReceiptBoundaryPending),
+        BroadcastReceiptStatus::NotRequired => {
+            if requires_receipt {
+                Err(LoweringError::ReceiptBoundaryPending)
+            } else {
+                Ok(())
+            }
+        }
+        BroadcastReceiptStatus::Settled {
+            verified_boundaries,
+        } => {
+            if wave >= 1 && required_boundaries.is_empty() && verified_boundaries.is_empty() {
+                return Err(LoweringError::ReceiptBoundaryPending);
+            }
+            let missing: Vec<BoundaryId> = required_boundaries
+                .iter()
+                .copied()
+                .filter(|b| !verified_boundaries.contains(b))
+                .collect();
+            if !missing.is_empty() {
+                return Err(LoweringError::UnsettledReceiptBoundaries { missing });
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Binds a sealed bundle's exact lowered digests (`execution_id`, `calldata_hash`,

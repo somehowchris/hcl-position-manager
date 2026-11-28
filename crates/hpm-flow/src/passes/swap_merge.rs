@@ -2,10 +2,14 @@
 //!
 //! Merges compatible same-pair/same-epoch swaps into a single consolidated swap node ONLY when:
 //! 1. Merged execution is cycle-free;
-//! 2. Net-of-gas merged output beats or equals isolated execution; AND
-//! 3. Deterministic pro-rata attribution (`hpm_kernel::pro_rata_allocate_u128` + remainder)
-//!    satisfies EVERY individual child's `min_amount_out` (verified via
-//!    `hpm_kernel::verify_flow_rewrite`).
+//! 2. A pinned joint quote is available (or opt-in offline conservative estimate is selected) AND
+//!    net-of-gas merged output beats or equals isolated execution;
+//! 3. The exact strongest-child aggregate floor under pro-rata floor rounding
+//!    (`R_min = max(sum(m_i), max_i ceil(m_i * W / w_i))`) satisfies `R_min <= merged_expected_out`
+//!    AND every individual child's `min_amount_out` holds even at worst-case `R = R_min` (never
+//!    sealing a weaker naive `sum(m_i)` floor that could yield `81:9` on `[80, 10]`); AND
+//! 4. Deterministic pro-rata attribution (`hpm_kernel::pro_rata_allocate_u128`) passes
+//!    `hpm_kernel::verify_flow_rewrite`.
 
 use std::collections::BTreeMap;
 
@@ -95,6 +99,107 @@ pub fn run_pass3_swap_merge(
     Ok(())
 }
 
+/// Computes the exact strongest-child aggregate floor `R_min` under pro-rata floor allocation.
+///
+/// Guarantees that for `alloc_i(R) = floor(R * w_i / W)`, EVERY child `i` receives at least
+/// `child_mins[i]` via `R_min = max(sum(m_i), max_i ceil(m_i * W / w_i))`.
+///
+/// # Errors
+///
+/// Returns [`FlowGraphError::CapacityExceeded`] or kernel math overflow if intermediate arithmetic
+/// overflows `u128`.
+pub fn compute_strongest_child_aggregate_floor(
+    weights: &[u128],
+    child_mins: &[u128],
+    total_weight: u128,
+) -> Result<u128, FlowGraphError> {
+    if weights.len() != child_mins.len() || total_weight == 0 {
+        return Err(FlowGraphError::CapacityExceeded);
+    }
+    let mut sum_mins: u128 = 0;
+    let mut strongest_req: u128 = 0;
+
+    for (&w_i, &m_i) in weights.iter().zip(child_mins.iter()) {
+        sum_mins = sum_mins
+            .checked_add(m_i)
+            .ok_or(FlowGraphError::CapacityExceeded)?;
+        if m_i > 0 {
+            if w_i == 0 {
+                return Err(FlowGraphError::CapacityExceeded);
+            }
+            // Exact integer equivalence: floor(R * w_i / W) >= m_i  <=>  R >= ceil(m_i * W / w_i).
+            let req_i = checked_mul_div_u128(m_i, total_weight, w_i, Rounding::Up)?;
+            strongest_req = strongest_req.max(req_i);
+        }
+    }
+
+    Ok(sum_mins.max(strongest_req))
+}
+
+fn evaluate_quote_optimality_and_floor(
+    quote: SwapGroupQuote,
+    isolated_out_sum: u128,
+    isolated_gas_sum: u64,
+    weights: &[u128],
+    child_mins: &[u128],
+    total_in: u128,
+) -> Result<Option<(u128, Vec<u128>, u128)>, FlowGraphError> {
+    let isolated_gas_cost = checked_mul_div_u128(
+        u128::from(isolated_gas_sum),
+        quote.gas_price_out_num,
+        quote.gas_price_out_den.max(1),
+        Rounding::Up,
+    )?;
+    let merged_gas_cost = checked_mul_div_u128(
+        u128::from(quote.merged_gas_units),
+        quote.gas_price_out_num,
+        quote.gas_price_out_den.max(1),
+        Rounding::Up,
+    )?;
+    let isolated_net = isolated_out_sum.saturating_sub(isolated_gas_cost);
+    let merged_net = quote.merged_expected_out.saturating_sub(merged_gas_cost);
+    if merged_net < isolated_net {
+        return Ok(None);
+    }
+
+    let Ok(sealed_aggregate_floor) =
+        compute_strongest_child_aggregate_floor(weights, child_mins, total_in)
+    else {
+        return Ok(None);
+    };
+    if sealed_aggregate_floor > quote.merged_expected_out {
+        return Ok(None);
+    }
+    let mut floor_allocs = vec![0u128; weights.len()];
+    let _ = pro_rata_allocate_u128(sealed_aggregate_floor, weights, &mut floor_allocs)?;
+    if floor_allocs
+        .iter()
+        .zip(child_mins.iter())
+        .any(|(&alloc, &min_req)| alloc < min_req)
+    {
+        return Ok(None);
+    }
+
+    let mut allocations = vec![0u128; weights.len()];
+    let remainder = pro_rata_allocate_u128(quote.merged_expected_out, weights, &mut allocations)?;
+    distribute_remainder_deterministically(&mut allocations, child_mins, remainder);
+
+    if verify_flow_rewrite(
+        &[quote.merged_expected_out],
+        &[],
+        &allocations,
+        &[],
+        &allocations,
+        child_mins,
+    )
+    .is_err()
+    {
+        return Ok(None);
+    }
+
+    Ok(Some((sealed_aggregate_floor, allocations, remainder)))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper passing swap group parameters without extra wrapper allocation"
@@ -109,8 +214,6 @@ fn try_consolidate_group(
     max_slippage_bps: u32,
     members: &[GraphIdx],
 ) -> Result<(), FlowGraphError> {
-    // 1. Cycle-freedom guard: never merge two swaps if an intermediate non-member path connects
-    //    one member to another (merging would collapse an external dependency into a cycle).
     if !is_group_merge_cycle_safe(arena, members) {
         return Ok(());
     }
@@ -152,7 +255,9 @@ fn try_consolidate_group(
         return Ok(());
     }
 
-    let quote = resolve_swap_group_quote(
+    // 1. Require pinned joint quote (never fabricate merged_expected_out = isolated_out_sum under
+    //    default ExplicitQuotes policy!).
+    let Some(quote) = resolve_swap_group_quote(
         config,
         chain,
         asset_in,
@@ -162,47 +267,23 @@ fn try_consolidate_group(
         isolated_gas_sum,
         max_single_gas,
         weights.len(),
-    );
-
-    // 2. Joint vs. Isolated Net-of-Gas Optimality Gate (exact integer math).
-    let isolated_gas_cost = checked_mul_div_u128(
-        u128::from(isolated_gas_sum),
-        quote.gas_price_out_num,
-        quote.gas_price_out_den.max(1),
-        Rounding::Up,
-    )?;
-    let merged_gas_cost = checked_mul_div_u128(
-        u128::from(quote.merged_gas_units),
-        quote.gas_price_out_num,
-        quote.gas_price_out_den.max(1),
-        Rounding::Up,
-    )?;
-    let isolated_net = isolated_out_sum.saturating_sub(isolated_gas_cost);
-    let merged_net = quote.merged_expected_out.saturating_sub(merged_gas_cost);
-    if merged_net < isolated_net {
+    ) else {
         return Ok(());
-    }
+    };
 
-    // 3. Deterministic pro-rata attribution + child-minimum fairness verification.
-    let mut allocations = vec![0u128; weights.len()];
-    let remainder = pro_rata_allocate_u128(quote.merged_expected_out, &weights, &mut allocations)?;
-    distribute_remainder_deterministically(&mut allocations, &child_mins, remainder);
-
-    if verify_flow_rewrite(
-        &[quote.merged_expected_out],
-        &[],
-        &allocations,
-        &[],
-        &allocations,
-        &child_mins,
-    )
-    .is_err()
-    {
-        // At least one individual child fell short of its guaranteed min_amount_out -> reject merge.
+    let Some((sealed_aggregate_floor, allocations, remainder)) =
+        evaluate_quote_optimality_and_floor(
+            quote,
+            isolated_out_sum,
+            isolated_gas_sum,
+            &weights,
+            &child_mins,
+            total_in,
+        )?
+    else {
         return Ok(());
-    }
+    };
 
-    // 4. Materialize consolidated swap vertex and redirect member edges.
     let gas_saved = isolated_gas_sum.saturating_sub(quote.merged_gas_units);
     materialize_consolidated_swap(
         arena,
@@ -214,7 +295,7 @@ fn try_consolidate_group(
             max_slippage_bps,
             total_in,
             quote,
-            child_mins: &child_mins,
+            sealed_aggregate_floor,
             allocations,
             remainder,
             gas_saved,
@@ -230,7 +311,7 @@ struct ConsolidatedSwapSpec<'a> {
     max_slippage_bps: u32,
     total_in: u128,
     quote: SwapGroupQuote,
-    child_mins: &'a [u128],
+    sealed_aggregate_floor: u128,
     allocations: Vec<u128>,
     remainder: u128,
     gas_saved: u64,
@@ -248,11 +329,6 @@ fn materialize_consolidated_swap(
     let Some(rep_template) = arena.get(rep_idx).cloned() else {
         return Ok(());
     };
-    let merged_min_sum: u128 = spec
-        .child_mins
-        .iter()
-        .copied()
-        .fold(0u128, u128::saturating_add);
     let group_num = acc.merged_swap_groups;
 
     let mut consolidated_vertex = FlowVertex {
@@ -265,7 +341,9 @@ fn materialize_consolidated_swap(
         sender: rep_template.sender,
         executor: rep_template.executor,
         wave: rep_template.wave,
+        batch_id: rep_template.batch_id,
         bundle_id: None,
+        required_boundaries: rep_template.required_boundaries,
         stage: rep_template.stage,
         availability: rep_template.availability,
         state: NodeStateDto::Ready,
@@ -289,7 +367,7 @@ fn materialize_consolidated_swap(
             asset_out: spec.asset_out,
             amount_in: spec.total_in,
             expected_out: spec.quote.merged_expected_out,
-            min_amount_out: merged_min_sum,
+            min_amount_out: spec.sealed_aggregate_floor,
             max_slippage_bps: spec.max_slippage_bps,
             isolated_gas_units: spec.quote.merged_gas_units,
         },
@@ -305,6 +383,11 @@ fn materialize_consolidated_swap(
             for &res in &m.resources {
                 if !consolidated_vertex.resources.contains(&res) {
                     consolidated_vertex.resources.push(res);
+                }
+            }
+            for &b in &m.required_boundaries {
+                if !consolidated_vertex.required_boundaries.contains(&b) {
+                    consolidated_vertex.required_boundaries.push(b);
                 }
             }
         }
@@ -331,6 +414,7 @@ fn materialize_consolidated_swap(
         asset_out: spec.asset_out,
         total_amount_in: spec.total_in,
         merged_expected_out: spec.quote.merged_expected_out,
+        sealed_aggregate_floor: spec.sealed_aggregate_floor,
         child_allocations: spec.allocations,
         rounding_remainder: spec.remainder,
         gas_saved_units: spec.gas_saved,
@@ -382,7 +466,7 @@ fn is_group_merge_cycle_safe(arena: &FlowDagArena, members: &[GraphIdx]) -> bool
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "pure helper selecting default vs explicit swap group quote"
+    reason = "pure helper selecting pinned joint quote vs opt-in offline estimate"
 )]
 fn resolve_swap_group_quote(
     config: &FlowPlannerConfig,
@@ -394,29 +478,30 @@ fn resolve_swap_group_quote(
     isolated_gas_sum: u64,
     max_single_gas: u64,
     member_count: usize,
-) -> SwapGroupQuote {
-    if let SwapMergePolicy::ExplicitQuotes(table) = &config.swap_merge_policy
-        && let Some(&quote) = table.get(&(chain, asset_in, asset_out, total_in))
-    {
-        return quote;
-    }
-
-    let extra_legs = u64::try_from(member_count.saturating_sub(1)).unwrap_or(0);
-    let saved_estimate = extra_legs.saturating_mul(CONSERVATIVE_PER_LEG_GAS_OVERHEAD);
-    let merged_gas = isolated_gas_sum
-        .saturating_sub(saved_estimate)
-        .max(max_single_gas);
-    SwapGroupQuote {
-        merged_expected_out: isolated_out_sum,
-        merged_gas_units: merged_gas,
-        gas_price_out_num: 0,
-        gas_price_out_den: 1,
+) -> Option<SwapGroupQuote> {
+    match &config.swap_merge_policy {
+        SwapMergePolicy::ExplicitQuotes(table) => {
+            table.get(&(chain, asset_in, asset_out, total_in)).copied()
+        }
+        SwapMergePolicy::SimulatedConservativeEstimate => {
+            let extra_legs = u64::try_from(member_count.saturating_sub(1)).unwrap_or(0);
+            let saved_estimate = extra_legs.saturating_mul(CONSERVATIVE_PER_LEG_GAS_OVERHEAD);
+            let merged_gas = isolated_gas_sum
+                .saturating_sub(saved_estimate)
+                .max(max_single_gas);
+            Some(SwapGroupQuote {
+                merged_expected_out: isolated_out_sum,
+                merged_gas_units: merged_gas,
+                gas_price_out_num: 0,
+                gas_price_out_den: 1,
+            })
+        }
     }
 }
 
 /// Distributes exact integer rounding remainder `rem` deterministically without favoring any
-/// later arbitrary ordering: first lifts any child strictly 1 unit below its `min_amount_out`,
-/// then assigns remaining dust 1 unit each in ascending canonical index order.
+/// later arbitrary ordering: first lifts any child strictly below its `min_amount_out`, then
+/// assigns remaining dust 1 unit each in ascending canonical index order.
 fn distribute_remainder_deterministically(
     allocations: &mut [u128],
     child_mins: &[u128],

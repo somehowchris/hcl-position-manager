@@ -13,9 +13,9 @@ use hpm_domain::{
 };
 use hpm_execution_ir::{AccessMode, CustodyDomain, ResourceAccess, ResourceKey};
 use hpm_flow::{
-    CheckpointSensitivity, EntitlementClass, FlowDagArena, FlowDirection, FlowGraphEdge,
-    FlowNodePayload, FlowPlanner, FlowPlannerConfig, FlowVertex, IntermediateYieldRequirement,
-    MakinaLockStatus, PreAsyncSafetyFlags,
+    AmountResolution, CheckpointSensitivity, EntitlementClass, FlowDagArena, FlowDirection,
+    FlowGraphEdge, FlowNodePayload, FlowPlanner, FlowPlannerConfig, FlowVertex,
+    IntermediateYieldRequirement, MakinaLockStatus, PreAsyncSafetyFlags, SwapMergePolicy,
 };
 use smallvec::smallvec;
 
@@ -47,7 +47,9 @@ fn make_bench_vertex(
         sender,
         executor: EXECUTOR,
         wave: 0,
+        batch_id: None,
         bundle_id: None,
+        required_boundaries: smallvec![],
         stage: if is_read {
             Stage::Snapshot
         } else {
@@ -95,6 +97,7 @@ fn push_bench_bridges(
             asset_in: mainnet_weth,
             asset_out: base_weth,
             amount: 50_000,
+            amount_resolution: AmountResolution::Resolved,
             min_dest_amount: 49_800,
             expected_p50_secs: 30,
             expected_p95_secs: 120,
@@ -116,6 +119,7 @@ fn push_bench_bridges(
             asset_in: base_weth,
             asset_out: mainnet_weth,
             amount: 20_000,
+            amount_resolution: AmountResolution::Resolved,
             min_dest_amount: 19_900,
             expected_p50_secs: 30,
             expected_p95_secs: 120,
@@ -317,13 +321,16 @@ fn bench_flow_plan_250_positions(c: &mut Criterion) {
     let template = build_250_position_multichain_dag();
 
     let mut group = c.benchmark_group("hpm_flow/250_positions");
-    let planner_par = FlowPlanner::new(FlowPlannerConfig::new(base_usdc));
+    let mut cfg_par = FlowPlannerConfig::new(base_usdc);
+    cfg_par.swap_merge_policy = SwapMergePolicy::SimulatedConservativeEstimate;
+    let planner_par = FlowPlanner::new(cfg_par);
     group.bench_function("parallel_pre_async_5_passes", |b| {
         b.iter(|| planner_par.plan(black_box(template.clone()), Vec::new()));
     });
 
     let mut cfg_seq = FlowPlannerConfig::new(base_usdc);
     cfg_seq.async_strategy = AsyncExecutionStrategy::SequentialSourceFirst;
+    cfg_seq.swap_merge_policy = SwapMergePolicy::SimulatedConservativeEstimate;
     let planner_seq = FlowPlanner::new(cfg_seq);
     group.bench_function("sequential_source_first_5_passes", |b| {
         b.iter(|| planner_seq.plan(black_box(template.clone()), Vec::new()));

@@ -1,7 +1,7 @@
 //! Concrete error and warning taxonomy for `hpm-lowering` (zero `dyn`, zero panics).
 
 use alloy_primitives::{Address, B256, U256};
-use hpm_domain::{DiagCode, DomainError, ExecutionId, ExecutionTarget};
+use hpm_domain::{BoundaryId, DiagCode, DomainError, ExecutionId, ExecutionTarget};
 use hpm_execution_ir::IrError;
 use serde::{Deserialize, Serialize};
 
@@ -139,6 +139,20 @@ pub enum LoweringError {
     /// Upstream `AfterReceipt` async bridge or receipt boundary is still pending (`FC-07`).
     #[error("cannot broadcast post-async bundle while upstream receipt boundary is pending")]
     ReceiptBoundaryPending,
+    /// Post-async bundle requires specific finalized receipt boundaries that are missing (`FC-07`).
+    #[error("cannot broadcast post-async bundle: missing settled receipt boundaries {missing:?}")]
+    UnsettledReceiptBoundaries {
+        /// Required upstream boundary IDs lacking verified finalized reservations.
+        missing: Vec<BoundaryId>,
+    },
+    /// State-changing execution bundle lacks a mandatory atomic `HpmPostConditionGuard` check (`FC-10`).
+    #[error("[{code}] missing mandatory terminal post-condition guard (FC-10): {detail}")]
+    MissingMandatoryPostConditionGuard {
+        /// Canonical HPM diagnostic code (`E5001`).
+        code: DiagCode,
+        /// Actionable explanation.
+        detail: String,
+    },
     /// Non-reverting ERC-20 call inside a Multicall3 batch returned `false` or malformed boolean.
     #[error("ERC-20 call #{call_index} to {target} (selector 0x{}) returned false or invalid boolean", hex::encode(.selector))]
     Erc20FalseReturn {

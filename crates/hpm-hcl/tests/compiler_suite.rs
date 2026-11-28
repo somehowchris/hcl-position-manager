@@ -15,9 +15,10 @@ use std::path::PathBuf;
 
 use alloy_primitives::U256;
 use hpm_domain::{
-    ContractId, DependencyKind, DiagCode, FileId, ReceiptStandard, Severity, SourceFile,
+    ContractId, DependencyKind, DiagCode, ExecutionTarget, FileId, ReceiptStandard, Severity,
+    SourceFile,
 };
-use hpm_execution_ir::{DebtDirection, EntitlementEffect, IrOp};
+use hpm_execution_ir::{DebtDirection, EntitlementEffect, IrOp, IrType};
 use hpm_hcl::{
     CompileMode, CompileOptions, ContractSource, DecimalParseError, ExternalQuotePolicy,
     RenderTheme, compile_bytes, compile_source, compile_str, parse_decimal_to_u256, parse_raw_u256,
@@ -2131,7 +2132,1098 @@ contract "bad_utf8_bc" {{
 }
 
 // ============================================================================
-// 8. Total Panic-Free Parsing & Rendering Fuzz Proof (`proptest`)
+// 8. GPT-6.2-sol Red-Team Remediation Regressions (Part A + Part B)
+// ============================================================================
+
+#[test]
+fn mode_c_verified_hash_rejects_proxy_downgrade_and_conflicts() -> TestResult {
+    let registry = load_real_registry()?;
+    let aero_id = ContractId::new("aerodrome_v2_pool_impl_base").map_err(|e| e.to_string())?;
+    let aero = registry
+        .get_by_id(&aero_id)
+        .ok_or_else(|| "aerodrome_v2_pool_impl_base missing".to_owned())?;
+    let expected_impl = aero
+        .implementation_codehash
+        .ok_or_else(|| "manifest aero clone missing implementation_codehash".to_owned())?;
+    let addr = aero.address.to_checksum(None);
+    let ch = aero.codehash.to_string();
+
+    let bad_hcl = format!(
+        r#"
+contract "aero_bad_none" {{
+  chain         = "base"
+  address       = "{addr}"
+  verified_hash = "keccak256:{ch}"
+  registry_ref  = "aerodrome_v2_pool_impl_base"
+  proxy_mode    = "none"
+}}
+contract "aero_wrong_kind" {{
+  chain                  = "base"
+  address                = "{addr}"
+  verified_hash          = "keccak256:{ch}"
+  registry_ref           = "aerodrome_v2_pool_impl_base"
+  proxy_mode             = "eip1967"
+  expected_impl_codehash = "{expected_impl}"
+}}
+contract "aero_wrong_hash" {{
+  chain                  = "base"
+  address                = "{addr}"
+  verified_hash          = "keccak256:{ch}"
+  registry_ref           = "aerodrome_v2_pool_impl_base"
+  proxy_mode             = "eip1167_clone"
+  expected_impl_codehash = "0x1111111111111111111111111111111111111111111111111111111111111111"
+}}
+contract "aero_zero_hash" {{
+  chain                  = "base"
+  address                = "{addr}"
+  verified_hash          = "keccak256:{ch}"
+  registry_ref           = "aerodrome_v2_pool_impl_base"
+  proxy_mode             = "eip1167_clone"
+  expected_impl_codehash = "0x0000000000000000000000000000000000000000000000000000000000000000"
+}}
+contract "mode_a_empty_codehash" {{
+  chain                  = "base"
+  address                = "{WETH_BASE}"
+  abi_json               = "[]"
+  proxy_mode             = "eip1967"
+  expected_impl_codehash = "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+}}
+contract "mode_a_missing_hash" {{
+  chain      = "base"
+  address    = "{WETH_BASE}"
+  abi_json   = "[]"
+  proxy_mode = "eip1967"
+}}
+"#
+    );
+    let out = compile_str(
+        "proxy_conflicts.hcl",
+        bad_hcl,
+        Some(&registry),
+        &CompileOptions::default(),
+    );
+    ensure!(out.program.is_none(), "proxy conflicts must fail closed");
+    let e3031_count = out
+        .diagnostics
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == DiagCode::E3031)
+        .count();
+    ensure!(
+        e3031_count >= 5,
+        "expected >=5 E3031 diagnostics (none/wrong kind/wrong hash/zero/empty hash), got {:?}",
+        out.diagnostics.diagnostics
+    );
+    ensure!(
+        out.diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E1003),
+        "Mode A proxy without expected_impl_codehash must emit E1003"
+    );
+    Ok(())
+}
+
+#[test]
+fn mode_c_verified_hash_inherits_manifest_impl_codehash() -> TestResult {
+    let registry = load_real_registry()?;
+    let aero_id = ContractId::new("aerodrome_v2_pool_impl_base").map_err(|e| e.to_string())?;
+    let aero = registry
+        .get_by_id(&aero_id)
+        .ok_or_else(|| "aerodrome_v2_pool_impl_base missing".to_owned())?;
+    let expected_impl = aero
+        .implementation_codehash
+        .ok_or_else(|| "manifest aero clone missing implementation_codehash".to_owned())?;
+    let hcl = format!(
+        r#"
+contract "aero_inherit" {{
+  chain         = "base"
+  address       = "{}"
+  verified_hash = "keccak256:{}"
+  registry_ref  = "aerodrome_v2_pool_impl_base"
+  proxy_mode    = "eip1167_clone"
+}}
+"#,
+        aero.address.to_checksum(None),
+        aero.codehash
+    );
+    let out = compile_str(
+        "proxy_inherit.hcl",
+        hcl,
+        Some(&registry),
+        &CompileOptions::default(),
+    );
+    let prog = out
+        .program
+        .ok_or_else(|| format!("inherit proxy failed: {:?}", out.diagnostics))?;
+    ensure_eq!(
+        prog.contracts.get("aero_inherit").map(|c| &c.proxy_mode),
+        Some(&ProxyVerificationMode::Eip1167Clone {
+            expected_impl_codehash: expected_impl,
+        }),
+        "omitting expected_impl_codehash on Mode C must inherit manifest implementation_codehash"
+    );
+    Ok(())
+}
+
+fn typed_abi_contract_decl() -> String {
+    format!(
+        r#"
+contract "typed_abi" {{
+  chain            = "mainnet"
+  address          = "{WETH_MAINNET}"
+  runtime_bytecode = "0x608060405200"
+  signatures = [
+    "setByte(uint8 x)",
+    "setSigned(int8 x)",
+    "setTag(bytes4 tag)",
+    "setPair(uint256[2] xs)",
+    "setTuple((address,uint8) t)",
+    "setRaw(bytes data)",
+    "setText(string text)",
+  ]
+}}
+"#
+    )
+}
+
+#[test]
+fn abi_resolution_accepts_exact_widths_fixed_bytes_and_structured_shapes() -> TestResult {
+    let decl = typed_abi_contract_decl();
+    let valid_hcl = format!(
+        r#"
+{decl}
+call "ok_u8" {{
+  call = typed_abi::setByte(255)
+}}
+call "ok_i8_pos" {{
+  call = typed_abi::setSigned(127)
+}}
+call "ok_i8_neg" {{
+  call = typed_abi::setSigned(-128)
+}}
+call "ok_b4" {{
+  call = typed_abi::setTag(bytes("0x12345678"))
+}}
+call "ok_pair" {{
+  call = typed_abi::setPair([1, 2])
+}}
+call "ok_tuple" {{
+  call = typed_abi::setTuple([address("{OWNER_EOA}"), 255])
+}}
+call "ok_raw" {{
+  call = typed_abi::setRaw(bytes("0xabcd"))
+}}
+call "ok_text" {{
+  call = typed_abi::setText("hello")
+}}
+"#
+    );
+    let ok_out = compile_str("abi_valid.hcl", valid_hcl, None, &CompileOptions::default());
+    ensure!(
+        ok_out.program.is_some(),
+        "valid typed ABI calls must compile, got {:?}",
+        ok_out.diagnostics.diagnostics
+    );
+    Ok(())
+}
+
+#[test]
+fn abi_resolution_rejects_width_overflows_and_opaque_bytes_for_aggregates() -> TestResult {
+    let decl = typed_abi_contract_decl();
+    let tuple_overflow = format!("typed_abi::setTuple([address(\"{OWNER_EOA}\"), 256])");
+    let invalid_cases = [
+        ("u8_overflow", "typed_abi::setByte(256)"),
+        ("u8_symbolic", "typed_abi::setByte(input.dyn_u)"),
+        ("i8_pos_overflow", "typed_abi::setSigned(128)"),
+        ("i8_neg_overflow", "typed_abi::setSigned(-129)"),
+        ("bytes4_short", "typed_abi::setTag(bytes(\"0x1234\"))"),
+        ("pair_opaque_bytes", "typed_abi::setPair(bytes(\"0x1234\"))"),
+        ("pair_wrong_len", "typed_abi::setPair([1, 2, 3])"),
+        (
+            "tuple_opaque_bytes",
+            "typed_abi::setTuple(bytes(\"0x1234\"))",
+        ),
+        ("tuple_elem_overflow", tuple_overflow.as_str()),
+        ("bytes_got_string", "typed_abi::setRaw(\"not_bytes\")"),
+        ("string_got_bytes", "typed_abi::setText(bytes(\"0x1234\"))"),
+    ];
+
+    for (case_name, call_expr) in invalid_cases {
+        let hcl = format!(
+            r#"
+{decl}
+input "dyn_u" {{
+  type = "uint256"
+}}
+call "bad_{case_name}" {{
+  call = {call_expr}
+}}
+"#
+        );
+        let out = compile_str(
+            format!("abi_bad_{case_name}.hcl"),
+            hcl,
+            None,
+            &CompileOptions::default(),
+        );
+        ensure!(
+            out.program.is_none()
+                && out
+                    .diagnostics
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == DiagCode::E3004),
+            "ABI case `{case_name}` must fail with E3004, got {:?}",
+            out.diagnostics.diagnostics
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn multi_return_abi_call_allocates_one_ssa_value_per_output_slot() -> TestResult {
+    let hcl = format!(
+        r#"
+contract "pair" {{
+  chain            = "mainnet"
+  address          = "{WETH_MAINNET}"
+  runtime_bytecode = "0x608060405200"
+  signatures = [
+    "getReserves() returns (uint256 x, uint256 y)",
+    "consume(uint256 a, uint256 b)",
+  ]
+}}
+call "res" {{
+  call = pair::getReserves()
+}}
+call "by_index" {{
+  call = pair::consume(call.res.outputs.0, call.res.outputs.1)
+}}
+call "by_name" {{
+  call = pair::consume(call.res.outputs.x, call.res.outputs.y)
+}}
+"#
+    );
+    let out = compile_str("multi_ret.hcl", hcl, None, &CompileOptions::default());
+    let prog = out
+        .program
+        .ok_or_else(|| format!("multi-return compile failed: {:?}", out.diagnostics))?;
+
+    let res_node = prog
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .find(|n| n.label == "call.res")
+        .ok_or_else(|| "missing call.res node".to_owned())?;
+    ensure_eq!(
+        res_node.outputs.len(),
+        2,
+        "returns (uint256 x, uint256 y) must allocate EXACTLY 2 SSA ValueIds"
+    );
+    let out0 = prog
+        .ir
+        .graph
+        .get_value(*res_node.outputs.first().ok_or("missing output 0")?)
+        .ok_or("missing IrValue 0")?;
+    let out1 = prog
+        .ir
+        .graph
+        .get_value(*res_node.outputs.get(1).ok_or("missing output 1")?)
+        .ok_or("missing IrValue 1")?;
+    ensure_eq!(
+        out0.output_index,
+        0,
+        "first return must have output_index 0"
+    );
+    ensure_eq!(
+        out1.output_index,
+        1,
+        "second return must have output_index 1"
+    );
+
+    let by_index = prog
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .find(|n| n.label == "call.by_index")
+        .ok_or_else(|| "missing call.by_index".to_owned())?;
+    let by_name = prog
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .find(|n| n.label == "call.by_name")
+        .ok_or_else(|| "missing call.by_name".to_owned())?;
+    ensure_eq!(
+        by_index.inputs,
+        by_name.inputs,
+        "indexed (0, 1) and named (x, y) aliases must resolve to the exact same ValueIds"
+    );
+    ensure_eq!(
+        prog.ir.graph.resolve_output_alias(res_node.id, "0"),
+        prog.ir.graph.resolve_output_alias(res_node.id, "x"),
+        "ActionGraph::output_aliases must bind `0` and `x` to the same ValueId"
+    );
+    ensure_eq!(
+        prog.ir.graph.resolve_output_alias(res_node.id, "1"),
+        prog.ir.graph.resolve_output_alias(res_node.id, "y"),
+        "ActionGraph::output_aliases must bind `1` and `y` to the same ValueId"
+    );
+    Ok(())
+}
+
+fn claim_test_base_decls() -> String {
+    const AERO_BASE: &str = "0x940181a94A35A4569E4529A3CDfB74e38FD98631";
+    format!(
+        r#"
+asset "weth_mainnet" {{
+  chain    = "mainnet"
+  address  = "{WETH_MAINNET}"
+  decimals = 18
+}}
+asset "weth_base" {{
+  chain    = "base"
+  address  = "{WETH_BASE}"
+  decimals = 18
+}}
+asset "aero_base" {{
+  chain    = "base"
+  address  = "{AERO_BASE}"
+  decimals = 18
+}}
+asset "beefy_clm_share" {{
+  chain    = "base"
+  address  = "{BEEFY_CLM_TOKEN}"
+  decimals = 18
+}}
+position "lp_base" {{
+  chain            = "base"
+  owner            = "{OWNER_EOA}"
+  protocol         = "aerodrome_v2"
+  base_currency    = asset.weth_base
+  receipt_standard = "erc20"
+  receipt_asset    = asset.beefy_clm_share
+}}
+"#
+    )
+}
+
+#[test]
+fn claim_output_never_fabricates_base_currency() -> TestResult {
+    let base_decls = claim_test_base_decls();
+    let untyped_out = compile_str(
+        "claim_untyped.hcl",
+        format!(
+            r#"
+{base_decls}
+claim "harvest_unknown" {{
+  position = position.lp_base
+}}
+swap "bad_assume_weth" {{
+  chain     = "base"
+  asset_in  = asset.weth_base
+  asset_out = asset.aero_base
+  amount_in = claim.harvest_unknown.outputs.claimed_amount
+}}
+"#
+        ),
+        None,
+        &CompileOptions::default(),
+    );
+    ensure!(
+        untyped_out.program.is_none()
+            && untyped_out
+                .diagnostics
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E3004),
+        "unspecified claim.claimed_amount must be Uint256 and fail WETH Quantity slot with E3004"
+    );
+
+    let bad_chain_out = compile_str(
+        "claim_wrong_chain.hcl",
+        format!(
+            r#"
+{base_decls}
+claim "harvest_wrong_chain" {{
+  position     = position.lp_base
+  reward_asset = asset.weth_mainnet
+}}
+"#
+        ),
+        None,
+        &CompileOptions::default(),
+    );
+    ensure!(
+        bad_chain_out.program.is_none()
+            && bad_chain_out
+                .diagnostics
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E3020),
+        "cross-chain reward_asset on claim must emit E3020"
+    );
+    Ok(())
+}
+
+#[test]
+fn claim_output_honors_explicit_reward_asset_and_defaults_to_uint256() -> TestResult {
+    let base_decls = claim_test_base_decls();
+    let typed_out = compile_str(
+        "claim_typed.hcl",
+        format!(
+            r#"
+{base_decls}
+claim "harvest_aero" {{
+  position     = position.lp_base
+  reward_asset = asset.aero_base
+}}
+claim "harvest_list" {{
+  position      = position.lp_base
+  reward_assets = [asset.aero_base]
+}}
+claim "harvest_raw" {{
+  position = position.lp_base
+}}
+swap "sell_aero_1" {{
+  chain     = "base"
+  asset_in  = asset.aero_base
+  asset_out = asset.weth_base
+  amount_in = claim.harvest_aero.outputs.claimed_amount
+}}
+swap "sell_aero_2" {{
+  chain     = "base"
+  asset_in  = asset.aero_base
+  asset_out = asset.weth_base
+  amount_in = claim.harvest_list.outputs.claimed_amount
+}}
+"#
+        ),
+        None,
+        &CompileOptions::default(),
+    );
+    let prog = typed_out
+        .program
+        .ok_or_else(|| format!("typed claim compile failed: {:?}", typed_out.diagnostics))?;
+    let raw_node = prog
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .find(|n| n.label == "claim.harvest_raw")
+        .ok_or("missing claim.harvest_raw")?;
+    let raw_val = prog
+        .ir
+        .graph
+        .get_value(*raw_node.outputs.first().ok_or("missing claim output")?)
+        .ok_or("missing claim IrValue")?;
+    ensure_eq!(
+        raw_val.ty,
+        IrType::Uint256,
+        "unspecified claim output must be IrType::Uint256"
+    );
+    Ok(())
+}
+
+fn borrow_cap_mandate_header() -> String {
+    format!(
+        r#"
+asset "usdc" {{
+  chain    = "mainnet"
+  address  = "{USDC_MAINNET}"
+  decimals = 6
+}}
+asset "weth" {{
+  chain    = "mainnet"
+  address  = "{WETH_MAINNET}"
+  decimals = 18
+}}
+risk_mandate "capped" {{
+  chains           = ["mainnet"]
+  protocols        = ["aave_v3"]
+  max_slippage_bps = bps(30)
+  max_drain_bps    = bps(50)
+  health {{
+    target_bps             = 15000
+    tolerance_bps          = 1000
+    intermediate_floor_bps = 12500
+    borrow                 = "permitted"
+    borrow_cap             = units("100.0", asset.usdc)
+  }}
+}}
+"#
+    )
+}
+
+#[test]
+fn borrow_cap_enforces_single_cumulative_and_asset_match() -> TestResult {
+    let header = borrow_cap_mandate_header();
+    let over_cases = [
+        (
+            "over_single",
+            r#"
+borrow "b1" {
+  protocol = "aave_v3"
+  chain    = "mainnet"
+  asset    = asset.usdc
+  amount   = units("101.0", asset.usdc)
+}
+"#,
+        ),
+        (
+            "over_cum",
+            r#"
+borrow "b1" {
+  protocol = "aave_v3"
+  chain    = "mainnet"
+  asset    = asset.usdc
+  amount   = units("60.0", asset.usdc)
+}
+borrow "b2" {
+  protocol = "aave_v3"
+  chain    = "mainnet"
+  asset    = asset.usdc
+  amount   = units("60.0", asset.usdc)
+}
+"#,
+        ),
+        (
+            "wrong_asset",
+            r#"
+borrow "b_weth" {
+  protocol = "aave_v3"
+  chain    = "mainnet"
+  asset    = asset.weth
+  amount   = units("1.0", asset.weth)
+}
+"#,
+        ),
+    ];
+
+    for (name, body) in over_cases {
+        let out = compile_str(
+            format!("borrow_{name}.hcl"),
+            format!("{header}{body}"),
+            None,
+            &CompileOptions::default(),
+        );
+        ensure!(
+            out.program.is_none()
+                && out
+                    .diagnostics
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == DiagCode::E5002),
+            "borrow cap case `{name}` must emit E5002, got {:?}",
+            out.diagnostics.diagnostics
+        );
+    }
+
+    let ok_cum = compile_str(
+        "borrow_ok_cum.hcl",
+        format!(
+            r#"{header}
+borrow "b1" {{
+  protocol = "aave_v3"
+  chain    = "mainnet"
+  asset    = asset.usdc
+  amount   = units("60.0", asset.usdc)
+}}
+borrow "b2" {{
+  protocol = "aave_v3"
+  chain    = "mainnet"
+  asset    = asset.usdc
+  amount   = units("40.0", asset.usdc)
+}}
+"#
+        ),
+        None,
+        &CompileOptions::default(),
+    );
+    ensure!(
+        ok_cum.program.is_some(),
+        "cumulative borrows within cap must compile, got {:?}",
+        ok_cum.diagnostics.diagnostics
+    );
+    Ok(())
+}
+
+#[test]
+fn borrow_cap_emits_executable_ssa_assertion_for_symbolic_amounts() -> TestResult {
+    let header = borrow_cap_mandate_header();
+    let sym_borrow = compile_str(
+        "borrow_sym_cap.hcl",
+        format!(
+            r#"{header}
+input "dyn_usdc" {{
+  type = "quantity<asset.usdc>"
+}}
+borrow "b_const" {{
+  protocol = "aave_v3"
+  chain    = "mainnet"
+  asset    = asset.usdc
+  amount   = units("40.0", asset.usdc)
+}}
+borrow "b_sym" {{
+  protocol = "aave_v3"
+  chain    = "mainnet"
+  asset    = asset.usdc
+  amount   = input.dyn_usdc
+}}
+"#
+        ),
+        None,
+        &CompileOptions::default(),
+    );
+    let sym_prog = sym_borrow.program.ok_or_else(|| {
+        format!(
+            "symbolic capped borrow failed: {:?}",
+            sym_borrow.diagnostics
+        )
+    })?;
+    let assert_node = sym_prog
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .find(|n| matches!(&n.op, IrOp::CheckedMath { builtin } if builtin == "assert_borrow_cap"))
+        .ok_or("expected CheckedMath(assert_borrow_cap) node for symbolic borrow")?;
+    let assert_vid = *assert_node
+        .outputs
+        .first()
+        .ok_or("assert_borrow_cap missing output ValueId")?;
+    let borrow_node = sym_prog
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .find(|n| n.label == "borrow.b_sym")
+        .ok_or("missing borrow.b_sym node")?;
+    ensure!(
+        borrow_node.inputs.contains(&assert_vid),
+        "Borrow node must consume assert_borrow_cap guard ValueId"
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_borrow_cap_syntax_and_ambiguous_mandates_fail_closed() -> TestResult {
+    let bad_cap_syntax = compile_str(
+        "bad_cap_syntax.hcl",
+        format!(
+            r#"
+asset "usdc" {{
+  chain    = "mainnet"
+  address  = "{USDC_MAINNET}"
+  decimals = 6
+}}
+risk_mandate "bad_unit" {{
+  chains           = ["mainnet"]
+  max_slippage_bps = bps(30)
+  max_drain_bps    = bps(50)
+  health {{
+    borrow     = "permitted"
+    borrow_cap = 100
+  }}
+}}
+risk_mandate "cap_on_forbidden" {{
+  chains           = ["mainnet"]
+  max_slippage_bps = bps(30)
+  max_drain_bps    = bps(50)
+  health {{
+    borrow     = "forbidden"
+    borrow_cap = units("100.0", asset.usdc)
+  }}
+}}
+"#
+        ),
+        None,
+        &CompileOptions::default(),
+    );
+    let cap_codes: Vec<DiagCode> = bad_cap_syntax
+        .diagnostics
+        .diagnostics
+        .iter()
+        .map(|d| d.code)
+        .collect();
+    ensure!(
+        bad_cap_syntax.program.is_none()
+            && cap_codes.contains(&DiagCode::E3004)
+            && cap_codes.contains(&DiagCode::E1004),
+        "invalid borrow_cap must emit E3004 and forbidden+cap must emit E1004, got {cap_codes:?}"
+    );
+
+    let ambig_out = compile_str(
+        "ambig_mandate.hcl",
+        format!(
+            r#"
+asset "weth" {{
+  chain    = "mainnet"
+  address  = "{WETH_MAINNET}"
+  decimals = 18
+}}
+asset "usdc" {{
+  chain    = "mainnet"
+  address  = "{USDC_MAINNET}"
+  decimals = 6
+}}
+risk_mandate "m1" {{
+  chains           = ["mainnet"]
+  max_slippage_bps = bps(30)
+  max_drain_bps    = bps(50)
+}}
+risk_mandate "m2" {{
+  chains           = ["mainnet"]
+  max_slippage_bps = bps(10)
+  max_drain_bps    = bps(25)
+}}
+swap "ambiguous_swap" {{
+  chain     = "mainnet"
+  asset_in  = asset.weth
+  asset_out = asset.usdc
+  amount_in = units("1.0", asset.weth)
+}}
+"#
+        ),
+        None,
+        &CompileOptions::default(),
+    );
+    ensure!(
+        ambig_out.program.is_none()
+            && ambig_out
+                .diagnostics
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E5002),
+        "omitting mandate when multiple risk_mandates exist must emit E5002"
+    );
+    Ok(())
+}
+
+#[test]
+fn parser_retains_full_body_syntax_error_for_same_line_blocks() -> TestResult {
+    let same_line = r#"workspace "p" {} locals {}"#;
+    let out = compile_str("same_line.hcl", same_line, None, &CompileOptions::default());
+    ensure!(
+        out.program.is_none()
+            && out
+                .diagnostics
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E0001),
+        "two blocks on same line must fail with E0001, got {:?}",
+        out.diagnostics.diagnostics
+    );
+
+    let combined = "workspace \"p\" {} locals {}\nasset \"bad\" {\n  chain =\n}\n";
+    let src = make_source("same_line_plus_bad.hcl", combined.to_owned())?;
+    let parsed = parse_source(&src);
+    let e0001_count = parsed
+        .diagnostics
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == DiagCode::E0001)
+        .count();
+    ensure!(
+        e0001_count >= 2,
+        "must retain full-body E0001 AND recover subsequent block E0001, got {:?}",
+        parsed.diagnostics.diagnostics
+    );
+    Ok(())
+}
+
+fn backend_batch_hcl(backend: &str, second_batch: &str) -> String {
+    format!(
+        r#"
+asset "weth" {{
+  chain    = "mainnet"
+  address  = "{WETH_MAINNET}"
+  decimals = 18
+}}
+asset "usdc" {{
+  chain    = "mainnet"
+  address  = "{USDC_MAINNET}"
+  decimals = 6
+}}
+swap "s1" {{
+  chain        = "mainnet"
+  asset_in     = asset.weth
+  asset_out    = asset.usdc
+  amount_in    = units("1.0", asset.weth)
+  backend      = "{backend}"
+  atomic_batch = "wave_a"
+}}
+swap "s2" {{
+  chain        = "mainnet"
+  asset_in     = asset.weth
+  asset_out    = asset.usdc
+  amount_in    = units("2.0", asset.weth)
+  backend      = "{backend}"
+  atomic_batch = "{second_batch}"
+}}
+"#
+    )
+}
+
+#[test]
+fn per_action_backend_and_explicit_batch_id_commit_into_ir_and_program_id() -> TestResult {
+    let weiroll_prog = compile_str(
+        "backend_weiroll.hcl",
+        backend_batch_hcl("weiroll", "wave_b"),
+        None,
+        &CompileOptions::default(),
+    )
+    .program
+    .ok_or("weiroll backend compile failed")?;
+    let mc3_prog = compile_str(
+        "backend_mc3.hcl",
+        backend_batch_hcl("multicall3", "wave_b"),
+        None,
+        &CompileOptions::default(),
+    )
+    .program
+    .ok_or("multicall3 backend compile failed")?;
+    let same_batch_prog = compile_str(
+        "backend_same_batch.hcl",
+        backend_batch_hcl("weiroll", "wave_a"),
+        None,
+        &CompileOptions::default(),
+    )
+    .program
+    .ok_or("same-batch compile failed")?;
+
+    ensure_ne!(
+        weiroll_prog.program_id,
+        mc3_prog.program_id,
+        "changing per-action backend weiroll -> multicall3 MUST change ProgramId"
+    );
+    ensure_ne!(
+        weiroll_prog.program_id,
+        same_batch_prog.program_id,
+        "changing explicit atomic_batch MUST change ProgramId"
+    );
+
+    let s1_w = weiroll_prog
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .find(|n| n.label == "swap.s1")
+        .ok_or("missing swap.s1")?;
+    let s2_w = weiroll_prog
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .find(|n| n.label == "swap.s2")
+        .ok_or("missing swap.s2")?;
+    let s1_m = mc3_prog
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .find(|n| n.label == "swap.s1")
+        .ok_or("missing mc3 swap.s1")?;
+
+    ensure_eq!(
+        s1_w.execution_target,
+        Some(ExecutionTarget::Weiroll),
+        "IrNode must retain Weiroll execution_target"
+    );
+    ensure_eq!(
+        s1_m.execution_target,
+        Some(ExecutionTarget::Multicall3),
+        "IrNode must retain Multicall3 execution_target"
+    );
+    ensure!(
+        s1_w.batch_id.is_some() && s2_w.batch_id.is_some() && s1_w.batch_id != s2_w.batch_id,
+        "distinct explicit atomic_batch labels must produce distinct non-None IrNode.batch_id"
+    );
+    Ok(())
+}
+
+#[test]
+fn snapshot_provenance_union_is_order_independent() -> TestResult {
+    let build_snapshot_hcl = |expr: &str| {
+        format!(
+            r#"
+contract "erc20" {{
+  chain            = "mainnet"
+  address          = "{WETH_MAINNET}"
+  runtime_bytecode = "0x608060405200"
+  signatures = [
+    "balanceOf(address owner) view returns (uint256)",
+    "consume(uint256 total)",
+  ]
+}}
+read "r_a" {{
+  chain = "mainnet"
+  call  = erc20::balanceOf(address("{OWNER_EOA}"))
+}}
+read "r_b" {{
+  chain = "mainnet"
+  call  = erc20::balanceOf(address("{WETH_MAINNET}"))
+}}
+locals {{
+  combined = {expr}
+}}
+call "use_sum" {{
+  call = erc20::consume(local.combined)
+}}
+"#
+        )
+    };
+
+    let snap_ab = compile_str(
+        "snap_ab.hcl",
+        build_snapshot_hcl("add(read.r_a.value, read.r_b.value)"),
+        None,
+        &CompileOptions::default(),
+    )
+    .program
+    .ok_or("snap_ab failed")?;
+    let snap_ba = compile_str(
+        "snap_ba.hcl",
+        build_snapshot_hcl("add(read.r_b.value, read.r_a.value)"),
+        None,
+        &CompileOptions::default(),
+    )
+    .program
+    .ok_or("snap_ba failed")?;
+
+    let add_ab = snap_ab
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .find(|n| matches!(&n.op, IrOp::CheckedMath { builtin } if builtin == "add"))
+        .ok_or("missing add_ab")?;
+    let add_ba = snap_ba
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .find(|n| matches!(&n.op, IrOp::CheckedMath { builtin } if builtin == "add"))
+        .ok_or("missing add_ba")?;
+    ensure_eq!(
+        add_ab.provenance.snapshot_ids.len(),
+        2,
+        "combining two snapshots must preserve BOTH SnapshotIds"
+    );
+    ensure_eq!(
+        add_ab.provenance,
+        add_ba.provenance,
+        "snapshot provenance join must be strictly order-independent (A+B == B+A)"
+    );
+    ensure_eq!(
+        add_ab.availability,
+        add_ba.availability,
+        "primary availability projection must be order-independent"
+    );
+    Ok(())
+}
+
+#[test]
+fn receipt_boundary_provenance_union_is_order_independent() -> TestResult {
+    let build_boundary_hcl = |args_expr: &str| {
+        format!(
+            r#"
+asset "weth_mainnet" {{
+  chain    = "mainnet"
+  address  = "{WETH_MAINNET}"
+  decimals = 18
+}}
+asset "wsteth_mainnet" {{
+  chain    = "mainnet"
+  address  = "{WSTETH_MAINNET}"
+  decimals = 18
+}}
+asset "weth_base" {{
+  chain    = "base"
+  address  = "{WETH_BASE}"
+  decimals = 18
+}}
+asset "wsteth_base" {{
+  chain    = "base"
+  address  = "{WSTETH_BASE}"
+  decimals = 18
+}}
+contract "router_base" {{
+  chain            = "base"
+  address          = "{BEEFY_CLM_TOKEN}"
+  runtime_bytecode = "0x608060405200"
+  signatures       = ["join(uint256 a, uint256 b)"]
+}}
+bridge "b1" {{
+  source_chain = "mainnet"
+  dest_chain   = "base"
+  asset_in     = asset.weth_mainnet
+  asset_out    = asset.weth_base
+  amount       = units("1.0", asset.weth_mainnet)
+}}
+bridge "b2" {{
+  source_chain = "mainnet"
+  dest_chain   = "base"
+  asset_in     = asset.wsteth_mainnet
+  asset_out    = asset.wsteth_base
+  amount       = units("1.0", asset.wsteth_mainnet)
+}}
+call "join_bridges" {{
+  call = router_base::join({args_expr})
+}}
+"#
+        )
+    };
+
+    let b_ab = compile_str(
+        "boundary_ab.hcl",
+        build_boundary_hcl("bridge.b1.outputs.dest_amount, bridge.b2.outputs.dest_amount"),
+        None,
+        &CompileOptions::default(),
+    )
+    .program
+    .ok_or("boundary_ab failed")?;
+    let b_ba = compile_str(
+        "boundary_ba.hcl",
+        build_boundary_hcl("bridge.b2.outputs.dest_amount, bridge.b1.outputs.dest_amount"),
+        None,
+        &CompileOptions::default(),
+    )
+    .program
+    .ok_or("boundary_ba failed")?;
+
+    let call_ab = b_ab
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .find(|n| n.label == "call.join_bridges")
+        .ok_or("missing call_ab")?;
+    let call_ba = b_ba
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .find(|n| n.label == "call.join_bridges")
+        .ok_or("missing call_ba")?;
+    ensure_eq!(
+        call_ab.provenance.boundary_ids.len(),
+        2,
+        "consuming two AfterReceipt bridges must preserve BOTH BoundaryIds"
+    );
+    ensure_eq!(
+        call_ab.provenance,
+        call_ba.provenance,
+        "boundary provenance union must be strictly order-independent regardless of operand order"
+    );
+    Ok(())
+}
+
+// ============================================================================
+// 9. Total Panic-Free Parsing & Rendering Fuzz Proof (`proptest`)
 // ============================================================================
 
 proptest! {

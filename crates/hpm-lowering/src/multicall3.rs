@@ -1,20 +1,24 @@
 //! Canonical Multicall3 (`0xcA11bde05977b3631167028862bE2a173976CA11`) backend emitter.
 //!
 //! Encodes `aggregate3` / `aggregate3Value`, enforces caller-context `BackendCapFlags` guards,
-//! and verifies non-reverting ERC-20 `false` returns (`SPEC-02 §3.2`).
+//! forbids native ETH value on optional `allowFailure = true` calls, requires reverting wrappers
+//! for mandatory direct ERC-20 calls by default, and strictly verifies non-reverting ERC-20
+//! `false` / unexpected-empty returns (`SPEC-02 §3.2`).
+
+use std::collections::BTreeSet;
 
 use alloy_primitives::{Address, U256, address};
 use alloy_sol_types::{SolCall, sol};
 use bytes::Bytes;
-use hpm_domain::{DiagCode, ExecutionTarget};
+use hpm_domain::{Chain, DiagCode, ExecutionTarget};
 use hpm_execution_ir::{BackendCapFlags, LoweredPayload, Multicall3Call, backend_capabilities};
 
 use crate::error::{LoweringError, LoweringWarning};
 use crate::spec::{
     CallArg, CallFailureMode, CallKind, CallerContextRequirement, LoweringCall, LoweringPolicy,
-    LoweringRequest, OptionalClaimPolicy, SafeErc20ReturnPolicy,
+    LoweringRequest, MAINNET_USDT_ADDRESS, OptionalClaimPolicy, SafeErc20ReturnPolicy,
 };
-use crate::weiroll::enforce_arg_policy;
+use crate::weiroll::enforce_call_arg_fc03;
 
 /// Canonical deployed Multicall3 address verified in `contracts/manifest.toml` across all chains.
 pub const MULTICALL3_ADDRESS: Address = address!("cA11bde05977b3631167028862bE2a173976CA11");
@@ -68,31 +72,40 @@ pub const fn is_erc20_bool_return_selector(selector: [u8; 4]) -> bool {
     )
 }
 
-/// Verifies the raw return bytes of an ERC-20 `transfer`/`transferFrom`/`approve` sub-call inside
-/// a `Multicall3` batch, catching silent `false` returns (`SPEC-02 §3.2`).
+/// Verifies ERC-20 `transfer`/`transferFrom`/`approve` return bytes inside `Multicall3` (`SPEC-02 §3.2`).
+///
+/// Catches silent `false` returns and rejects empty return bytes for any token outside the
+/// explicit known-void-returning allowlist.
 ///
 /// Accepts:
-/// - Empty return bytes `[]` (legacy non-standard void-returning tokens such as Mainnet USDT);
-/// - Exact 32-byte ABI-encoded `bool(true)` (`0x0000...0001`).
-///
-/// Rejects `bool(false)` (`0x0000...0000`) or any non-canonical / truncated return data.
+/// - Exact 32-byte ABI-encoded `bool(true)` (`0x0000...0001`);
+/// - Empty return bytes `[]` ONLY when `(chain, target)` is present in `void_return_erc20s`
+///   (e.g., Mainnet USDT).
 ///
 /// # Errors
 ///
-/// Returns [`LoweringError::Erc20FalseReturn`] if the ERC-20 call returned `false` or malformed
-/// boolean bytes.
-pub fn verify_multicall3_erc20_return_data(
+/// Returns [`LoweringError::Erc20FalseReturn`] if the ERC-20 call returned `false`, empty bytes
+/// for an unallowlisted token, or malformed boolean bytes.
+pub fn verify_multicall3_erc20_return_data_with_allowlist(
+    chain: Chain,
     target: Address,
     call_index: usize,
     selector: [u8; 4],
     return_data: &[u8],
+    void_return_erc20s: &BTreeSet<(Chain, Address)>,
 ) -> Result<(), LoweringError> {
     if !is_erc20_bool_return_selector(selector) {
         return Ok(());
     }
     if return_data.is_empty() {
-        // Non-standard void-returning ERC-20 (e.g. USDT) succeeded without reverting.
-        return Ok(());
+        if void_return_erc20s.contains(&(chain, target)) {
+            return Ok(());
+        }
+        return Err(LoweringError::Erc20FalseReturn {
+            target,
+            call_index,
+            selector,
+        });
     }
     if return_data.len() == 32 {
         let leading_zero = return_data
@@ -108,6 +121,30 @@ pub fn verify_multicall3_erc20_return_data(
         call_index,
         selector,
     })
+}
+
+/// Verifies ERC-20 return bytes using the built-in void-return allowlist (Ethereum Mainnet USDT).
+///
+/// # Errors
+///
+/// Returns [`LoweringError::Erc20FalseReturn`] on `false`, empty return bytes for standard ERC-20s,
+/// or malformed boolean words.
+pub fn verify_multicall3_erc20_return_data(
+    target: Address,
+    call_index: usize,
+    selector: [u8; 4],
+    return_data: &[u8],
+) -> Result<(), LoweringError> {
+    let mut default_void = BTreeSet::new();
+    default_void.insert((Chain::EthereumMainnet, MAINNET_USDT_ADDRESS));
+    verify_multicall3_erc20_return_data_with_allowlist(
+        Chain::EthereumMainnet,
+        target,
+        call_index,
+        selector,
+        return_data,
+        &default_void,
+    )
 }
 
 /// Encodes concrete `Multicall3Call` entries into exact `aggregate3` (when all `value == 0`) or
@@ -150,13 +187,13 @@ pub fn encode_multicall3_envelope(calls: &[Multicall3Call]) -> Bytes {
 }
 
 /// Encodes a single static-argument call into exact Solidity ABI calldata
-/// (`selector (4B) || head || tail`) with zero runtime return wiring.
+/// (`selector (4B) || head || tail`) with zero runtime return wiring and full `FC-03` validation.
 ///
 /// # Errors
 ///
 /// Returns [`LoweringError::UnsupportedCapability`] (`E4005`) if any argument is `RuntimeReturn`,
 /// [`LoweringError::InvalidAvailability`] (`E4007`) on `AfterReceiptRef`, or
-/// [`LoweringError::PolicyViolation`] on recipient/spender/selector allowlist rejection.
+/// [`LoweringError::PolicyViolation`] on recipient/spender/selector/numeric-bound rejection.
 pub(crate) fn encode_static_calldata(
     call_idx: usize,
     call: &LoweringCall,
@@ -198,13 +235,13 @@ pub(crate) fn encode_static_calldata(
         });
     }
 
-    // Standard ABI head/tail layout for fixed 32B words and dynamic bytes arguments.
     let head_bytes = call.args.len().saturating_mul(32);
     let mut head: Vec<u8> = Vec::with_capacity(head_bytes);
     let mut tail: Vec<u8> = Vec::new();
 
-    for arg in &call.args {
-        enforce_arg_policy(arg, policy)?;
+    for (arg_idx, arg) in call.args.iter().enumerate() {
+        let _effective_role =
+            enforce_call_arg_fc03(call_idx, arg_idx, call.target, selector, arg, policy)?;
         match arg {
             CallArg::StaticWord { word, .. } => {
                 head.extend_from_slice(word.as_slice());
@@ -249,19 +286,12 @@ pub(crate) fn encode_static_calldata(
 }
 
 /// Lowers a [`LoweringRequest`] targeting `ExecutionTarget::Multicall3`.
-///
-/// Enforces:
-/// 1. `BackendCapFlags::PRESERVES_ORIGIN_MSG_SENDER` caller-context check (`E4005` on EOA-bound calls);
-/// 2. Zero `DELEGATECALL` support (`E4005`);
-/// 3. Zero `RUNTIME_RETURN_WIRING` support (`E4005`);
-/// 4. `allowFailure = false` on all mandatory calls (with explicit policy gate + warning on optional claims);
-/// 5. Exact `native_value == sum(call.native_value)` conservation;
-/// 6. Direct ERC-20 `false`-return check guard & USDT zero-reset warning.
 pub(crate) fn lower_multicall3(
     request: &LoweringRequest,
+    calls: &[LoweringCall],
     policy: &LoweringPolicy,
 ) -> Result<(LoweredPayload, Bytes, Vec<LoweringWarning>), LoweringError> {
-    if request.calls.is_empty() {
+    if calls.is_empty() {
         return Err(LoweringError::InvalidCallSpec(
             "cannot lower empty Multicall3 batch".to_owned(),
         ));
@@ -276,11 +306,11 @@ pub(crate) fn lower_multicall3(
     if !preserves_sender {
         warnings.push(LoweringWarning::Multicall3CallerContext {
             multicall3: MULTICALL3_ADDRESS,
-            call_count: request.calls.len(),
+            call_count: calls.len(),
         });
     }
 
-    let mut mc_calls = Vec::with_capacity(request.calls.len());
+    let mut mc_calls = Vec::with_capacity(calls.len());
     let mut sum_value = U256::ZERO;
     let sender_ctx = if preserves_sender {
         SenderPreservation::Preserved
@@ -288,7 +318,7 @@ pub(crate) fn lower_multicall3(
         SenderPreservation::IntermediaryMulticall3
     };
 
-    for (idx, call) in request.calls.iter().enumerate() {
+    for (idx, call) in calls.iter().enumerate() {
         let entry = lower_single_multicall3_entry(
             idx,
             call,
@@ -324,7 +354,7 @@ enum SenderPreservation {
 fn lower_single_multicall3_entry(
     idx: usize,
     call: &LoweringCall,
-    chain: hpm_domain::Chain,
+    chain: Chain,
     policy: &LoweringPolicy,
     sender_ctx: SenderPreservation,
     warnings: &mut Vec<LoweringWarning>,
@@ -360,23 +390,34 @@ fn lower_single_multicall3_entry(
 
     let allow_failure = match call.failure_mode {
         CallFailureMode::MustSucceed => false,
-        CallFailureMode::OptionalClaimAllowFailure => match policy.optional_claim_policy {
-            OptionalClaimPolicy::RejectAllAllowFailure => {
+        CallFailureMode::OptionalClaimAllowFailure => {
+            if !call.native_value.is_zero() {
                 return Err(LoweringError::PolicyViolation {
                     code: DiagCode::E5005,
                     detail: format!(
-                        "call #{idx} requested allowFailure=true on Multicall3, forbidden under RejectAllAllowFailure policy"
+                        "call #{idx} requested allowFailure=true with non-zero native ETH value {}; Multicall3 retains stranded ETH on optional failure",
+                        call.native_value
                     ),
                 });
             }
-            OptionalClaimPolicy::PermitExplicitOptionalClaims => {
-                warnings.push(LoweringWarning::Multicall3OptionalAllowFailure {
-                    call_index: idx,
-                    target: call.target,
-                });
-                true
+            match policy.optional_claim_policy {
+                OptionalClaimPolicy::RejectAllAllowFailure => {
+                    return Err(LoweringError::PolicyViolation {
+                        code: DiagCode::E5005,
+                        detail: format!(
+                            "call #{idx} requested allowFailure=true on Multicall3, forbidden under RejectAllAllowFailure policy"
+                        ),
+                    });
+                }
+                OptionalClaimPolicy::PermitExplicitOptionalClaims => {
+                    warnings.push(LoweringWarning::Multicall3OptionalAllowFailure {
+                        call_index: idx,
+                        target: call.target,
+                    });
+                    true
+                }
             }
-        },
+        }
     };
 
     let (call_data, sel_opt) =
@@ -390,7 +431,7 @@ fn lower_single_multicall3_entry(
                 return Err(LoweringError::PolicyViolation {
                     code: DiagCode::E5005,
                     detail: format!(
-                        "direct ERC-20 call #{idx} (0x{}) inside Multicall3 can return false without reverting; route through SafeERC20 wrapper or set RecordManifestForPostVerification",
+                        "direct ERC-20 call #{idx} (0x{}) inside Multicall3 can return false without reverting; route through a reverting SafeERC20 wrapper or set RecordManifestForPostVerification",
                         hex::encode(sel)
                     ),
                 });

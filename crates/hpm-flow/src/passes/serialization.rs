@@ -1,12 +1,17 @@
 //! Pass 4 — Intra-Batch Race Condition & Health-Factor Serialization (`SPEC-02 §2.4`).
 //!
 //! Enforces:
-//! 1. No double-spend wallet balance reservations (`E6005`);
-//! 2. Lending health-factor safety ordering (`Repay` / collateral `Deposit` BEFORE `Borrow` /
-//!    `Withdraw` on shared `ProtocolRiskAccount`s);
+//! 1. Checked wallet balance reservations (`E6005` on overspend, `CapacityExceeded` on overflow,
+//!    and `E6001` blocking approval when a spend declares a `WalletBalance` write without an
+//!    observed balance entry);
+//! 2. Protocol risk-account lending safety ordering (`Repay` / collateral `Deposit` BEFORE
+//!    `Borrow` / `Withdraw` grouped at the real protocol risk-account granularity — cross-collateral
+//!    pools for Aave v3 / Moonwell vs isolated markets for Morpho Blue — emitting `Severity::Error`
+//!    requiring intermediate health evidence when a dependency forces a reducer first);
 //! 3. Producer-before-consumer `Approve` -> spender-call ordering;
-//! 4. Deterministic serialization of conflicting writes to `Allowance`, `NonceDomain`, and
-//!    `ClmmTokenId`;
+//! 4. **Total ordering** of exclusive writers (`Allowance`, `NonceDomain`, `ClmmTokenId`,
+//!    `WalletBalance`) by verified topological rank, eliminating incomparable-writer races such as
+//!    `B -> A, B -> C`;
 //! 5. Verified acyclicity through [`hpm_kernel::verify_topo_order`].
 
 use std::collections::BTreeMap;
@@ -27,34 +32,35 @@ use crate::passes::{FlowPlannerConfig, OptimizationAccumulator};
 ///
 /// # Errors
 ///
-/// Returns [`FlowGraphError`] on cycle detection or kernel topological verification failure.
+/// Returns [`FlowGraphError`] on cycle detection, arithmetic overflow, or kernel topological
+/// verification failure.
 pub fn run_pass4_serialization(
     arena: &mut FlowDagArena,
     config: &FlowPlannerConfig,
     acc: &mut OptimizationAccumulator,
 ) -> Result<Vec<GraphIdx>, FlowGraphError> {
-    enforce_wallet_balance_reservations(arena, config, acc);
+    enforce_wallet_balance_reservations(arena, config, acc)?;
     let mut out_adj = arena.build_out_adjacency();
     let mut scratch = ReachabilityScratch::with_nodes(arena.node_count());
     serialize_lending_health_order(arena, &mut out_adj, &mut scratch, acc)?;
     serialize_approvals_before_consumers(arena, &mut out_adj, &mut scratch)?;
-    serialize_conflicting_resource_writes(arena, &mut out_adj, &mut scratch)?;
+    // Recompute verified topological ranks AFTER lending & approval edges, then chain EVERY
+    // exclusive write lane in topological-rank order so no two exclusive writers stay incomparable!
+    let topo = arena.topo_order_verified()?;
+    serialize_conflicting_resource_writes(arena, &topo, &mut out_adj, &mut scratch)?;
     arena.deduplicate_edges();
     arena.topo_order_verified()
 }
 
-/// 4A. Ensures total reserved parallel spends for `(chain, owner, asset)` do not exceed observed
+/// 4A. Ensures total reserved parallel spends for `(chain, owner, asset)` do not overflow `u128`
+/// (`CapacityExceeded`), do not lack balance observations (`E6001`), and do not exceed observed
 /// wallet balance (`E6005`). Over-budget nodes fail and propagate `Blocked` ONLY to descendants.
 fn enforce_wallet_balance_reservations(
     arena: &mut FlowDagArena,
     config: &FlowPlannerConfig,
     acc: &mut OptimizationAccumulator,
-) {
+) -> Result<(), FlowGraphError> {
     type BalKey = (u16, Chain, Address, AssetId);
-    if config.observed_balances.is_empty() {
-        return;
-    }
-
     let mut spends: BTreeMap<BalKey, Vec<(GraphIdx, u128)>> = BTreeMap::new();
 
     for vertex in arena.vertices() {
@@ -85,13 +91,27 @@ fn enforce_wallet_balance_reservations(
 
     let mut failed_any = false;
     for ((_wave, chain, owner, asset), mut claims) in spends {
+        claims.sort_unstable_by_key(|&(idx, _)| idx);
         let Some(&available) = config.observed_balances.get(&(chain, owner, asset)) else {
+            acc.diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E6001,
+                    format!(
+                        "missing observed wallet balance on {chain} for {owner} ({asset}): cannot certify spend reservation without pinned balance snapshot"
+                    ),
+                )
+                .with_help(
+                    "Fetch Stage-2 eRPC balance observations for all spending custody accounts before approving.",
+                ),
+            );
             continue;
         };
-        claims.sort_unstable_by_key(|&(idx, _)| idx);
+
         let mut running_reserved: u128 = 0;
         for (idx, amount) in claims {
-            let next_total = running_reserved.saturating_add(amount);
+            let next_total = running_reserved
+                .checked_add(amount)
+                .ok_or(FlowGraphError::CapacityExceeded)?;
             if next_total > available {
                 if let Some(node) = arena.get_mut(idx) {
                     node.state = NodeStateDto::Failed;
@@ -117,33 +137,49 @@ fn enforce_wallet_balance_reservations(
     if failed_any {
         let _ = arena.propagate_branch_failures();
     }
+    Ok(())
 }
 
-/// 4B. Within every shared `ProtocolRiskAccount`, orders health-improving actions (`Repay`,
+/// Normalizes a lending risk-account market identifier to the actual onchain risk boundary:
+/// cross-collateral protocols (`AaveV3`, `MoonwellCore`) share one risk account per
+/// `(chain, owner, protocol)` (`B256::ZERO`), while isolated lending protocols (`MorphoBlue`)
+/// maintain distinct risk accounts per `market`.
+const fn canonical_risk_market(protocol: ProtocolId, market: B256) -> B256 {
+    match protocol {
+        ProtocolId::AaveV3 | ProtocolId::MoonwellCore => B256::ZERO,
+        _ => market,
+    }
+}
+
+/// 4B. Within every shared protocol risk account, orders health-improving actions (`Repay`,
 /// collateral `Deposit`) strictly BEFORE health-reducing actions (`Borrow`, collateral `Withdraw`).
-fn serialize_lending_health_order(
-    arena: &mut FlowDagArena,
-    out_adj: &mut [smallvec::SmallVec<[usize; 4]>],
-    scratch: &mut ReachabilityScratch,
-    acc: &mut OptimizationAccumulator,
-) -> Result<(), FlowGraphError> {
-    type RiskKey = (u16, Chain, Address, ProtocolId, B256);
-    let mut improvers: BTreeMap<RiskKey, Vec<GraphIdx>> = BTreeMap::new();
-    let mut reducers: BTreeMap<RiskKey, Vec<GraphIdx>> = BTreeMap::new();
+///
+/// Emits a blocking `Severity::Error` (`E5001`) requiring intermediate health-factor verification
+/// whenever an explicit dependency forces a health-reducing node before an improving node.
+type LendingRiskKey = (u16, Chain, Address, ProtocolId, B256);
+
+fn collect_lending_risk_buckets(
+    arena: &FlowDagArena,
+) -> (
+    BTreeMap<LendingRiskKey, Vec<GraphIdx>>,
+    BTreeMap<LendingRiskKey, Vec<GraphIdx>>,
+) {
+    let mut improvers: BTreeMap<LendingRiskKey, Vec<GraphIdx>> = BTreeMap::new();
+    let mut reducers: BTreeMap<LendingRiskKey, Vec<GraphIdx>> = BTreeMap::new();
 
     for vertex in arena.vertices() {
         if !vertex.is_active() {
             continue;
         }
-        let bucket_kind = match vertex.kind {
+        let Some(role) = (match vertex.kind {
             FlowNodeKind::Repay | FlowNodeKind::Deposit => Some(LendingRole::Improver),
             FlowNodeKind::Borrow | FlowNodeKind::Withdraw => Some(LendingRole::Reducer),
             _ => None,
-        };
-        let Some(role) = bucket_kind else {
+        }) else {
             continue;
         };
 
+        let mut added_explicit = false;
         for res in &vertex.resources {
             if let ResourceKey::ProtocolRiskAccount {
                 chain,
@@ -152,21 +188,59 @@ fn serialize_lending_health_order(
                 market,
             } = res.key
             {
-                let key = (vertex.wave, chain, owner, protocol, market);
+                let key = (
+                    vertex.wave,
+                    chain,
+                    owner,
+                    protocol,
+                    canonical_risk_market(protocol, market),
+                );
                 match role {
                     LendingRole::Improver => improvers.entry(key).or_default().push(vertex.idx),
                     LendingRole::Reducer => reducers.entry(key).or_default().push(vertex.idx),
                 }
+                added_explicit = true;
+            }
+        }
+
+        if !added_explicit
+            && let FlowNodePayload::LendingAction {
+                protocol, market, ..
+            } = vertex.payload
+        {
+            let owner = vertex.custody.as_ref().map_or(vertex.sender, |c| c.owner);
+            let key = (
+                vertex.wave,
+                vertex.chain,
+                owner,
+                protocol,
+                canonical_risk_market(protocol, market),
+            );
+            match role {
+                LendingRole::Improver => improvers.entry(key).or_default().push(vertex.idx),
+                LendingRole::Reducer => reducers.entry(key).or_default().push(vertex.idx),
             }
         }
     }
+    (improvers, reducers)
+}
+
+fn serialize_lending_health_order(
+    arena: &mut FlowDagArena,
+    out_adj: &mut [smallvec::SmallVec<[usize; 4]>],
+    scratch: &mut ReachabilityScratch,
+    acc: &mut OptimizationAccumulator,
+) -> Result<(), FlowGraphError> {
+    let (improvers, mut reducers) = collect_lending_risk_buckets(arena);
 
     for (key, mut imp_nodes) in improvers {
         let Some(mut red_nodes) = reducers.remove(&key) else {
             continue;
         };
         imp_nodes.sort_unstable();
+        imp_nodes.dedup();
         red_nodes.sort_unstable();
+        red_nodes.dedup();
         for &imp in &imp_nodes {
             for &red in &red_nodes {
                 if imp == red {
@@ -177,15 +251,15 @@ fn serialize_lending_health_order(
                     continue;
                 };
                 if scratch.has_path(out_adj, red_i, imp_i) {
-                    let mut warn = Diagnostic::new(
+                    let mut err_diag = Diagnostic::new(
                         DiagCode::E5001,
                         format!(
-                            "explicit dependency orders health-reducing node {:?} before health-improving node {:?} on shared risk account ({:?}); verify intermediate health floor in REVM",
+                            "explicit dependency orders health-reducing node {:?} before health-improving node {:?} on shared risk account ({:?}); intermediate health-factor proof required before approval",
                             red, imp, key.3
                         ),
                     );
-                    warn.severity = Severity::Warning;
-                    acc.diagnostics.push(warn);
+                    err_diag.severity = Severity::Error;
+                    acc.diagnostics.push(err_diag);
                     continue;
                 }
                 if !scratch.has_path(out_adj, imp_i, red_i) {
@@ -279,13 +353,26 @@ fn serialize_approvals_before_consumers(
     Ok(())
 }
 
-/// 4D. Serializes conflicting exclusive writers on the same `Allowance`, `NonceDomain`, or
-/// `ClmmTokenId` deterministically by ascending `GraphIdx` when not already ordered.
+/// 4D. Totally orders every exclusive write lane (`Allowance`, `NonceDomain`, `ClmmTokenId`,
+/// `WalletBalance`) by ascending verified topological rank `(topo_rank[idx], idx)` and adds a
+/// cycle-free chain of `ResourceOrder` edges across all consecutive writers.
+///
+/// Eliminates incomparable-writer bugs such as `B -> A, B -> C` leaving `A` and `C` unordered.
 fn serialize_conflicting_resource_writes(
     arena: &mut FlowDagArena,
+    topo: &[GraphIdx],
     out_adj: &mut [smallvec::SmallVec<[usize; 4]>],
     scratch: &mut ReachabilityScratch,
 ) -> Result<(), FlowGraphError> {
+    let mut topo_rank = vec![usize::MAX; arena.node_count()];
+    for (rank, &idx) in topo.iter().enumerate() {
+        if let Ok(i) = usize::try_from(idx.0)
+            && let Some(slot) = topo_rank.get_mut(i)
+        {
+            *slot = rank;
+        }
+    }
+
     let mut writers: BTreeMap<(u16, ResourceKey), Vec<GraphIdx>> = BTreeMap::new();
 
     for vertex in arena.vertices() {
@@ -299,6 +386,7 @@ fn serialize_conflicting_resource_writes(
                     ResourceKey::Allowance { .. }
                         | ResourceKey::NonceDomain { .. }
                         | ResourceKey::ClmmTokenId { .. }
+                        | ResourceKey::WalletBalance { .. }
                 )
             {
                 writers
@@ -315,6 +403,13 @@ fn serialize_conflicting_resource_writes(
         }
         list.sort_unstable();
         list.dedup();
+        list.sort_by_key(|idx| {
+            let r = usize::try_from(idx.0)
+                .ok()
+                .and_then(|i| topo_rank.get(i).copied())
+                .unwrap_or(usize::MAX);
+            (r, *idx)
+        });
         for pair in list.windows(2) {
             if let [prev, next] = *pair
                 && let (Ok(prev_i), Ok(next_i)) = (usize::try_from(prev.0), usize::try_from(next.0))

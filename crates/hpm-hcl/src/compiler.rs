@@ -9,11 +9,11 @@ use std::path::PathBuf;
 
 use alloy_primitives::{Address, B256, U256};
 use hpm_domain::{
-    AssetId, AssetKind, AsyncExecutionStrategy, Availability, BatchId, BorrowAuthority, BoundaryId,
-    Bps, CanonicalWriter, Chain, DependencyKind, DiagCode, Diagnostic, DiagnosticEnvelope,
-    DiagnosticLabel, EffectSet, ExecutionTarget, HealthBand, MandateMode, MetamorphicPolicy,
-    PositionId, ProgramId, ProtocolId, Quantity, RawCalldataPolicy, ReceiptStandard, RiskMandate,
-    SCHEMA_VERSION, SnapshotId, SourceFile, SourceSpan, Stage,
+    AssetId, AssetKind, AsyncExecutionStrategy, Availability, AvailabilityProvenance, BatchId,
+    BorrowAuthority, BoundaryId, Bps, CanonicalWriter, Chain, DependencyKind, DiagCode, Diagnostic,
+    DiagnosticEnvelope, DiagnosticLabel, EffectSet, ExecutionTarget, HealthBand, MandateMode,
+    MetamorphicPolicy, PositionId, ProgramId, ProtocolId, Quantity, RawCalldataPolicy,
+    ReceiptStandard, RiskMandate, SCHEMA_VERSION, SnapshotId, SourceFile, SourceSpan, Stage,
 };
 use hpm_execution_ir::{
     AccessMode, ActionGraph, BackendCapFlags, CustodyDomain, DebtDirection, EntitlementEffect,
@@ -30,8 +30,8 @@ use crate::contracts::{
 };
 use crate::eval::{
     ActionOutputSlot, AssetDef, ConstValue, EvalEnv, EvalPayload, SsaEvalSink, TypedValue,
-    asset_mismatch_diag, eval_expr, eval_expr_ssa, materialize_value_in_graph,
-    parse_decimal_to_u256, parse_raw_u256,
+    asset_mismatch_diag, dep_kind_for_provenance, eval_expr, eval_expr_ssa, join_provenance,
+    materialize_value_in_graph, parse_decimal_to_u256, parse_raw_u256,
 };
 use crate::parser::parse_source;
 use crate::schema::{
@@ -330,6 +330,8 @@ struct CompilerState<'a> {
     node_batch_map: BTreeMap<NodeId, BatchId>,
     boundary_producer_batch: BTreeMap<BoundaryId, BatchId>,
     deferred_read_locals: Vec<DeferredLocal>,
+    borrow_cap_const_totals: BTreeMap<(String, AssetId), U256>,
+    borrow_cap_sym_totals: BTreeMap<(String, AssetId), ValueId>,
 }
 
 struct DeferredLocal {
@@ -360,6 +362,8 @@ impl<'a> CompilerState<'a> {
             node_batch_map: BTreeMap::new(),
             boundary_producer_batch: BTreeMap::new(),
             deferred_read_locals: Vec::new(),
+            borrow_cap_const_totals: BTreeMap::new(),
+            borrow_cap_sym_totals: BTreeMap::new(),
         }
     }
 
@@ -834,15 +838,20 @@ impl<'a> CompilerState<'a> {
             outputs: SmallVec::new(),
             stage: Stage::Const,
             availability: Availability::Const,
+            provenance: AvailabilityProvenance::const_empty(),
+            execution_target: None,
+            batch_id: None,
             effects: EffectSet::from_bits(EffectSet::PURE),
             custody: None,
             resources: SmallVec::new(),
             entitlements: SmallVec::new(),
             source_span: Some(block_span),
-        }) && let Ok(vid) =
-            self.graph
-                .push_value(nid, declared_ty, Stage::Const, Availability::Const)
-        {
+        }) && let Ok(vid) = self.graph.push_value_with_provenance(
+            nid,
+            declared_ty,
+            Stage::Const,
+            AvailabilityProvenance::const_empty(),
+        ) {
             self.env.inputs.insert(
                 name.clone(),
                 TypedValue {
@@ -853,6 +862,7 @@ impl<'a> CompilerState<'a> {
                     ty: declared_ty,
                     stage: Stage::Const,
                     availability: Availability::Const,
+                    provenance: AvailabilityProvenance::const_empty(),
                     effects: EffectSet::from_bits(EffectSet::PURE),
                     span: label_span,
                 },
@@ -1315,7 +1325,7 @@ impl<'a> CompilerState<'a> {
             return;
         }
 
-        let Some(eval_args) = self.eval_read_args(arena, args, &name, effective_chain, diagnostics)
+        let Some(arg_vals) = self.eval_read_args(arena, args, &name, effective_chain, diagnostics)
         else {
             return;
         };
@@ -1323,14 +1333,20 @@ impl<'a> CompilerState<'a> {
         let Some(resolved) = resolve_abi_call(
             &contract,
             &method_name,
-            &eval_args.arg_types,
-            &eval_args.arg_spans,
+            &arg_vals,
             CallContext::ReadOnly,
             name_span,
             diagnostics,
         ) else {
             return;
         };
+
+        let mut input_vids: SmallVec<[ValueId; 4]> = SmallVec::new();
+        for val in &arg_vals {
+            if let Some(vid) = self.materialize_input_value(val, effective_chain, diagnostics) {
+                input_vids.push(vid);
+            }
+        }
 
         let out_ty = resolved.outputs.first().copied().unwrap_or(IrType::Uint256);
         self.emit_read_node(EmitReadNodeArgs {
@@ -1340,7 +1356,7 @@ impl<'a> CompilerState<'a> {
             selector: resolved.selector,
             max_staleness,
             out_ty,
-            input_vids: eval_args.input_vids,
+            input_vids,
             span: block.span,
         });
     }
@@ -1352,10 +1368,8 @@ impl<'a> CompilerState<'a> {
         read_name: &str,
         chain: Chain,
         diagnostics: &mut DiagnosticEnvelope,
-    ) -> Option<EvalReadArgs> {
-        let mut arg_types: SmallVec<[IrType; 4]> = SmallVec::new();
-        let mut arg_spans: SmallVec<[SourceSpan; 4]> = SmallVec::new();
-        let mut input_vids: SmallVec<[ValueId; 4]> = SmallVec::new();
+    ) -> Option<SmallVec<[TypedValue; 4]>> {
+        let mut arg_vals: SmallVec<[TypedValue; 4]> = SmallVec::new();
 
         for &arg_id in arena.expr_list(args) {
             let val = self.eval_ssa(arena, arg_id, chain, diagnostics)?;
@@ -1363,22 +1377,20 @@ impl<'a> CompilerState<'a> {
                 diagnostics.push(read_on_tx_diag(read_name, &val));
                 return None;
             }
-            arg_types.push(val.ty);
-            arg_spans.push(val.span);
-            if let Some(vid) = self.materialize_input_value(&val, chain, diagnostics) {
-                input_vids.push(vid);
-            }
+            arg_vals.push(val);
         }
-        Some(EvalReadArgs {
-            arg_types,
-            arg_spans,
-            input_vids,
-        })
+        Some(arg_vals)
     }
 
     fn emit_read_node(&mut self, args: EmitReadNodeArgs) {
         let snapshot_id = compute_snapshot_id(&args.name, args.chain, args.target, args.selector);
-        let avail = Availability::Snapshot(snapshot_id);
+        let mut prov = AvailabilityProvenance::snapshot(snapshot_id);
+        for &vid in &args.input_vids {
+            if let Some(v) = self.graph.get_value(vid) {
+                let _ = prov.merge_from(&v.provenance);
+            }
+        }
+        let avail = prov.primary_availability();
         let Ok(nid) = self.graph.push_node(IrNode {
             id: NodeId(0),
             label: format!("read.{}", args.name),
@@ -1392,6 +1404,9 @@ impl<'a> CompilerState<'a> {
             outputs: SmallVec::new(),
             stage: Stage::Snapshot,
             availability: avail,
+            provenance: prov.clone(),
+            execution_target: None,
+            batch_id: None,
             effects: EffectSet::from_bits(EffectSet::CHAIN_READ),
             custody: None,
             resources: SmallVec::new(),
@@ -1409,9 +1424,9 @@ impl<'a> CompilerState<'a> {
             }
         }
 
-        if let Ok(vid) = self
-            .graph
-            .push_value(nid, args.out_ty, Stage::Snapshot, avail)
+        if let Ok(vid) =
+            self.graph
+                .push_value_with_provenance(nid, args.out_ty, Stage::Snapshot, prov.clone())
         {
             self.env.reads.insert(
                 args.name,
@@ -1420,6 +1435,7 @@ impl<'a> CompilerState<'a> {
                     ty: args.out_ty,
                     stage: Stage::Snapshot,
                     availability: avail,
+                    provenance: prov,
                     receipt_standard: None,
                     producer_span: args.span,
                 },
@@ -1623,6 +1639,7 @@ impl<'a> CompilerState<'a> {
             EmitActionNodeArgs {
                 label: format!("swap.{}", ctx.name),
                 chain,
+                backend: ctx.backend,
                 batch_id,
                 op: IrOp::Swap {
                     asset_in,
@@ -1812,6 +1829,7 @@ impl<'a> CompilerState<'a> {
             EmitActionNodeArgs {
                 label: format!("bridge.{}", ctx.name),
                 chain: ep.src_chain,
+                backend: ctx.backend,
                 batch_id,
                 op: IrOp::Bridge {
                     protocol,
@@ -1953,6 +1971,7 @@ impl<'a> CompilerState<'a> {
             EmitActionNodeArgs {
                 label: format!("deposit.{}", ctx.name),
                 chain,
+                backend: ctx.backend,
                 batch_id,
                 op: IrOp::Deposit {
                     protocol,
@@ -2273,6 +2292,7 @@ impl<'a> CompilerState<'a> {
             EmitActionNodeArgs {
                 label: format!("update.{}", ctx.name),
                 chain: pos.chain,
+                backend: ctx.backend,
                 batch_id,
                 op: IrOp::Update { protocol, target },
                 inputs: SmallVec::new(),
@@ -2365,6 +2385,7 @@ impl<'a> CompilerState<'a> {
             EmitActionNodeArgs {
                 label: format!("withdraw.{}", ctx.name),
                 chain: pos.chain,
+                backend: ctx.backend,
                 batch_id,
                 op: IrOp::Withdraw { protocol, target },
                 inputs,
@@ -2451,6 +2472,12 @@ impl<'a> CompilerState<'a> {
             return;
         }
 
+        let Some(claimed_ty) =
+            resolve_claim_output_type(arena, block, chain, ctx.name, &self.env, diagnostics)
+        else {
+            return;
+        };
+
         let batch_id = self.alloc_batch_id(chain, ctx.explicit_batch.unwrap_or("default"));
         let owner = pos_opt
             .as_ref()
@@ -2462,6 +2489,7 @@ impl<'a> CompilerState<'a> {
             EmitActionNodeArgs {
                 label: format!("claim.{}", ctx.name),
                 chain,
+                backend: ctx.backend,
                 batch_id,
                 op: IrOp::Claim { protocol, gauge },
                 inputs: SmallVec::new(),
@@ -2480,17 +2508,12 @@ impl<'a> CompilerState<'a> {
             return;
         };
 
-        let reward_asset = pos_opt
-            .as_ref()
-            .map_or_else(|| AssetId::native(chain), |p| p.base_currency);
         self.register_action_output(ActionOutputSpec {
             verb: "claim",
             action_name: ctx.name,
             output_name: "claimed_amount",
             producer: nid,
-            ty: IrType::Quantity {
-                asset: reward_asset,
-            },
+            ty: claimed_ty,
             availability: Availability::InTx(batch_id),
             receipt_standard: None,
             producer_span: block.span,
@@ -2504,9 +2527,10 @@ impl<'a> CompilerState<'a> {
         ctx: &ActionBuildCtx<'_>,
         diagnostics: &mut DiagnosticEnvelope,
     ) {
-        if !self.enforce_borrow_mandate(arena, block, ctx.name, diagnostics) {
+        let Some(active_mandate) = self.enforce_borrow_mandate(arena, block, ctx.name, diagnostics)
+        else {
             return;
-        }
+        };
         let Some((protocol, chain, asset, market)) =
             parse_debt_action_target(arena, block, ctx, &self.env, diagnostics)
         else {
@@ -2542,9 +2566,26 @@ impl<'a> CompilerState<'a> {
         if !self.check_input_availability(&amount_val, batch_id, ctx, diagnostics) {
             return;
         }
+        let Some(amount_vid) = self.materialize_input_value(&amount_val, chain, diagnostics) else {
+            return;
+        };
         let mut inputs = SmallVec::new();
-        if let Some(vid) = self.materialize_input_value(&amount_val, chain, diagnostics) {
-            inputs.push(vid);
+        inputs.push(amount_vid);
+        match self.enforce_borrow_cap(
+            &BorrowCapCheckCtx {
+                mandate: &active_mandate,
+                action_name: ctx.name,
+                chain,
+                asset,
+                amount_val: &amount_val,
+                amount_vid,
+                action_span: block.ident_span,
+            },
+            diagnostics,
+        ) {
+            BorrowCapOutcome::Violated => return,
+            BorrowCapOutcome::Unconstrained => {}
+            BorrowCapOutcome::Guarded(guard_vid) => inputs.push(guard_vid),
         }
 
         let owner = self.workspace.default_owner.unwrap_or(Address::ZERO);
@@ -2553,6 +2594,7 @@ impl<'a> CompilerState<'a> {
                 verb: "borrow",
                 name: ctx.name,
                 chain,
+                backend: ctx.backend,
                 batch_id,
                 owner,
                 protocol,
@@ -2595,10 +2637,10 @@ impl<'a> CompilerState<'a> {
         block: &BlockNode,
         action_name: &str,
         diagnostics: &mut DiagnosticEnvelope,
-    ) -> bool {
+    ) -> Option<ActiveBorrowMandate> {
         let (mandate, m_span) = match self.resolve_governing_mandate(arena, block, diagnostics) {
             MandateLookup::Found(m, sp) => (m, sp),
-            MandateLookup::UnknownExplicit => return false,
+            MandateLookup::UnknownExplicit | MandateLookup::Ambiguous => return None,
             MandateLookup::NotDeclared => {
                 diagnostics.push(
                     Diagnostic::new(
@@ -2609,36 +2651,281 @@ impl<'a> CompilerState<'a> {
                     )
                     .with_span(block.ident_span),
                 );
-                return false;
+                return None;
             }
         };
-        if mandate.health.borrow() == BorrowAuthority::Forbidden {
-            diagnostics.push(
-                Diagnostic::new(
+        match mandate.health.borrow() {
+            BorrowAuthority::Forbidden => {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E5002,
+                        format!(
+                            "borrow \"{action_name}\" is forbidden by risk_mandate \"{}\"",
+                            mandate.name
+                        ),
+                    )
+                    .with_span(block.ident_span)
+                    .with_label(DiagnosticLabel {
+                        span: block.ident_span,
+                        message: "borrow action disallowed under active mandate".to_owned(),
+                        is_primary: true,
+                    })
+                    .with_label(DiagnosticLabel {
+                        span: m_span,
+                        message: format!(
+                            "mandate \"{}\" sets borrow = \"forbidden\"",
+                            mandate.name
+                        ),
+                        is_primary: false,
+                    })
+                    .with_help(
+                        "explicitly permit borrowing in `risk_mandate { health { borrow = \"permitted\" } }`",
+                    ),
+                );
+                None
+            }
+            BorrowAuthority::Permitted { cap } => Some(ActiveBorrowMandate {
+                name: mandate.name.clone(),
+                span: m_span,
+                cap,
+            }),
+        }
+    }
+
+    fn enforce_borrow_cap(
+        &mut self,
+        ctx: &BorrowCapCheckCtx<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> BorrowCapOutcome {
+        let Some(cap_qty) = ctx.mandate.cap else {
+            return BorrowCapOutcome::Unconstrained;
+        };
+        if ctx.asset != cap_qty.asset() {
+            diagnostics.push(mandate_violation_diag(
+                DiagCode::E5002,
+                format!(
+                    "borrow \"{}\" asset `{}` does not match risk_mandate \"{}\" borrow_cap asset `{}`",
+                    ctx.action_name,
+                    ctx.asset,
+                    ctx.mandate.name,
+                    cap_qty.asset()
+                ),
+                ctx.action_span,
+                format!(
+                    "borrowed asset `{}` differs from borrow_cap asset `{}`",
+                    ctx.asset,
+                    cap_qty.asset()
+                ),
+                ctx.mandate.span,
+                &ctx.mandate.name,
+            ));
+            return BorrowCapOutcome::Violated;
+        }
+
+        let cap_key = (ctx.mandate.name.clone(), ctx.asset);
+        let prev_const = self
+            .borrow_cap_const_totals
+            .get(&cap_key)
+            .copied()
+            .unwrap_or(U256::ZERO);
+        let has_prior_sym = self.borrow_cap_sym_totals.contains_key(&cap_key);
+
+        if let Some(ConstValue::Quantity(borrow_qty)) = ctx.amount_val.as_const() {
+            if borrow_qty.raw() > cap_qty.raw() {
+                diagnostics.push(mandate_violation_diag(
                     DiagCode::E5002,
                     format!(
-                        "borrow \"{action_name}\" is forbidden by risk_mandate \"{}\"",
-                        mandate.name
+                        "borrow \"{}\" amount {} exceeds risk_mandate \"{}\" borrow_cap {}",
+                        ctx.action_name,
+                        borrow_qty.raw(),
+                        ctx.mandate.name,
+                        cap_qty.raw()
                     ),
-                )
-                .with_span(block.ident_span)
-                .with_label(DiagnosticLabel {
-                    span: block.ident_span,
-                    message: "borrow action disallowed under active mandate".to_owned(),
-                    is_primary: true,
-                })
-                .with_label(DiagnosticLabel {
-                    span: m_span,
-                    message: format!("mandate \"{}\" sets borrow = \"forbidden\"", mandate.name),
-                    is_primary: false,
-                })
-                .with_help(
-                    "explicitly permit borrowing in `risk_mandate { health { borrow = \"permitted\" } }`",
-                ),
-            );
-            return false;
+                    ctx.amount_val.span,
+                    format!("{} exceeds borrow_cap {}", borrow_qty.raw(), cap_qty.raw()),
+                    ctx.mandate.span,
+                    &ctx.mandate.name,
+                ));
+                return BorrowCapOutcome::Violated;
+            }
+            let Some(new_const) = prev_const.checked_add(borrow_qty.raw()) else {
+                diagnostics.push(mandate_violation_diag(
+                    DiagCode::E5002,
+                    format!(
+                        "cumulative borrow under risk_mandate \"{}\" overflows U256 against borrow_cap {}",
+                        ctx.mandate.name,
+                        cap_qty.raw()
+                    ),
+                    ctx.amount_val.span,
+                    "cumulative borrow overflows U256".to_owned(),
+                    ctx.mandate.span,
+                    &ctx.mandate.name,
+                ));
+                return BorrowCapOutcome::Violated;
+            };
+            if new_const > cap_qty.raw() {
+                diagnostics.push(mandate_violation_diag(
+                    DiagCode::E5002,
+                    format!(
+                        "cumulative borrow amount {new_const} under risk_mandate \"{}\" exceeds borrow_cap {} (prior {prev_const}, this borrow {})",
+                        ctx.mandate.name,
+                        cap_qty.raw(),
+                        borrow_qty.raw()
+                    ),
+                    ctx.amount_val.span,
+                    format!(
+                        "cumulative total {new_const} exceeds borrow_cap {}",
+                        cap_qty.raw()
+                    ),
+                    ctx.mandate.span,
+                    &ctx.mandate.name,
+                ));
+                return BorrowCapOutcome::Violated;
+            }
+            self.borrow_cap_const_totals
+                .insert(cap_key.clone(), new_const);
+            if !has_prior_sym {
+                return BorrowCapOutcome::Unconstrained;
+            }
         }
-        true
+
+        let Some(guard_vid) =
+            self.emit_borrow_cap_assertion(ctx, &cap_key, prev_const, cap_qty, diagnostics)
+        else {
+            return BorrowCapOutcome::Violated;
+        };
+        BorrowCapOutcome::Guarded(guard_vid)
+    }
+
+    fn emit_borrow_cap_assertion(
+        &mut self,
+        ctx: &BorrowCapCheckCtx<'_>,
+        cap_key: &(String, AssetId),
+        prev_const: U256,
+        cap_qty: Quantity<AssetId>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<ValueId> {
+        let running_total_vid = if let Some(&prev_sym_vid) = self.borrow_cap_sym_totals.get(cap_key)
+        {
+            self.emit_checked_math_binary_node(
+                EmitCheckedMathBinaryArgs {
+                    label: format!("borrow_cap_sum.{}.{}", ctx.mandate.name, ctx.action_name),
+                    builtin: "add",
+                    lhs: prev_sym_vid,
+                    rhs: ctx.amount_vid,
+                    chain: ctx.chain,
+                    out_ty: IrType::Quantity { asset: ctx.asset },
+                    span: ctx.amount_val.span,
+                },
+                diagnostics,
+            )?
+        } else if prev_const > U256::ZERO && ctx.amount_val.as_const().is_none() {
+            let prev_tv = TypedValue::constant(
+                ConstValue::Quantity(Quantity::new(ctx.asset, prev_const)),
+                IrType::Quantity { asset: ctx.asset },
+                ctx.mandate.span,
+            );
+            let prev_vid = self.materialize_input_value(&prev_tv, ctx.chain, diagnostics)?;
+            self.emit_checked_math_binary_node(
+                EmitCheckedMathBinaryArgs {
+                    label: format!("borrow_cap_sum.{}.{}", ctx.mandate.name, ctx.action_name),
+                    builtin: "add",
+                    lhs: prev_vid,
+                    rhs: ctx.amount_vid,
+                    chain: ctx.chain,
+                    out_ty: IrType::Quantity { asset: ctx.asset },
+                    span: ctx.amount_val.span,
+                },
+                diagnostics,
+            )?
+        } else {
+            ctx.amount_vid
+        };
+
+        let cap_tv = TypedValue::constant(
+            ConstValue::Quantity(cap_qty),
+            IrType::Quantity {
+                asset: cap_qty.asset(),
+            },
+            ctx.mandate.span,
+        );
+        let cap_vid = self.materialize_input_value(&cap_tv, ctx.chain, diagnostics)?;
+        let assert_vid = self.emit_checked_math_binary_node(
+            EmitCheckedMathBinaryArgs {
+                label: format!("assert_borrow_cap.{}.{}", ctx.mandate.name, ctx.action_name),
+                builtin: "assert_borrow_cap",
+                lhs: running_total_vid,
+                rhs: cap_vid,
+                chain: ctx.chain,
+                out_ty: IrType::Quantity { asset: ctx.asset },
+                span: ctx.amount_val.span,
+            },
+            diagnostics,
+        )?;
+        self.borrow_cap_sym_totals
+            .insert(cap_key.clone(), running_total_vid);
+        Some(assert_vid)
+    }
+
+    fn emit_checked_math_binary_node(
+        &mut self,
+        args: EmitCheckedMathBinaryArgs<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<ValueId> {
+        let lhs_val = self.graph.get_value(args.lhs)?.clone();
+        let rhs_val = self.graph.get_value(args.rhs)?.clone();
+        let stage = lhs_val.stage.join(rhs_val.stage);
+        let provenance = join_provenance(
+            &lhs_val.provenance,
+            &rhs_val.provenance,
+            args.span,
+            diagnostics,
+        )?;
+        let availability = provenance.primary_availability();
+        let mut inputs = SmallVec::new();
+        inputs.push(args.lhs);
+        inputs.push(args.rhs);
+        let Ok(nid) = self.graph.push_node(IrNode {
+            id: NodeId(0),
+            label: args.label,
+            chain: args.chain,
+            op: IrOp::CheckedMath {
+                builtin: args.builtin.to_owned(),
+            },
+            inputs,
+            outputs: SmallVec::new(),
+            stage,
+            availability,
+            provenance: provenance.clone(),
+            execution_target: None,
+            batch_id: provenance.in_tx_batch,
+            effects: EffectSet::from_bits(EffectSet::PURE),
+            custody: None,
+            resources: SmallVec::new(),
+            entitlements: SmallVec::new(),
+            source_span: Some(args.span),
+        }) else {
+            diagnostics.push(Diagnostic::new(
+                DiagCode::E0001,
+                "IR arena capacity exceeded",
+            ));
+            return None;
+        };
+        for dep_val in [&lhs_val, &rhs_val] {
+            let dep_kind = dep_kind_for_provenance(&dep_val.provenance);
+            let _ = self.graph.push_edge(dep_val.producer, nid, dep_kind);
+        }
+        let Ok(out_vid) =
+            self.graph
+                .push_value_with_provenance(nid, args.out_ty, stage, provenance)
+        else {
+            diagnostics.push(Diagnostic::new(
+                DiagCode::E0001,
+                "IR arena capacity exceeded",
+            ));
+            return None;
+        };
+        Some(out_vid)
     }
 
     fn lower_repay(
@@ -2686,6 +2973,7 @@ impl<'a> CompilerState<'a> {
                 verb: "repay",
                 name: ctx.name,
                 chain,
+                backend: ctx.backend,
                 batch_id,
                 owner,
                 protocol,
@@ -2759,6 +3047,7 @@ impl<'a> CompilerState<'a> {
             EmitActionNodeArgs {
                 label: format!("{}.{}", args.verb, args.name),
                 chain: args.chain,
+                backend: args.backend,
                 batch_id: args.batch_id,
                 op,
                 inputs: args.inputs,
@@ -2840,9 +3129,7 @@ impl<'a> CompilerState<'a> {
         }
 
         let batch_id = self.alloc_batch_id(contract.chain, ctx.explicit_batch.unwrap_or("default"));
-        let mut arg_types: SmallVec<[IrType; 4]> = SmallVec::new();
-        let mut arg_spans: SmallVec<[SourceSpan; 4]> = SmallVec::new();
-        let mut inputs: SmallVec<[ValueId; 4]> = SmallVec::new();
+        let mut arg_vals: SmallVec<[TypedValue; 4]> = SmallVec::new();
 
         for &arg_id in arena.expr_list(args) {
             let Some(val) = self.eval_ssa(arena, arg_id, contract.chain, diagnostics) else {
@@ -2851,18 +3138,13 @@ impl<'a> CompilerState<'a> {
             if !self.check_input_availability(&val, batch_id, ctx, diagnostics) {
                 return;
             }
-            arg_types.push(val.ty);
-            arg_spans.push(val.span);
-            if let Some(vid) = self.materialize_input_value(&val, contract.chain, diagnostics) {
-                inputs.push(vid);
-            }
+            arg_vals.push(val);
         }
 
         let Some(resolved) = resolve_abi_call(
             &contract,
             &method_name,
-            &arg_types,
-            &arg_spans,
+            &arg_vals,
             CallContext::OnchainCall,
             name_span,
             diagnostics,
@@ -2870,11 +3152,19 @@ impl<'a> CompilerState<'a> {
             return;
         };
 
+        let mut inputs: SmallVec<[ValueId; 4]> = SmallVec::new();
+        for val in &arg_vals {
+            if let Some(vid) = self.materialize_input_value(val, contract.chain, diagnostics) {
+                inputs.push(vid);
+            }
+        }
+
         let owner = self.workspace.default_owner.unwrap_or(Address::ZERO);
         let Some(nid) = self.emit_action_node(
             EmitActionNodeArgs {
                 label: format!("call.{}", ctx.name),
                 chain: contract.chain,
+                backend: ctx.backend,
                 batch_id,
                 op: IrOp::ContractCall {
                     target: contract.address,
@@ -2896,34 +3186,69 @@ impl<'a> CompilerState<'a> {
             return;
         };
 
+        self.register_typed_abi_call_outputs(
+            ctx.name,
+            nid,
+            batch_id,
+            &resolved,
+            block.span,
+            diagnostics,
+        );
+    }
+
+    fn register_typed_abi_call_outputs(
+        &mut self,
+        action_name: &str,
+        nid: NodeId,
+        batch_id: BatchId,
+        resolved: &crate::contracts::ResolvedAbiCall,
+        span: SourceSpan,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
         for (idx, (&out_ty, out_name)) in resolved
             .outputs
             .iter()
             .zip(resolved.output_names.iter())
             .enumerate()
         {
-            let idx_key = idx.to_string();
-            self.register_action_output(ActionOutputSpec {
-                verb: "call",
-                action_name: ctx.name,
-                output_name: &idx_key,
-                producer: nid,
+            let Ok(slot_idx) = u16::try_from(idx) else {
+                diagnostics.push(Diagnostic::new(
+                    DiagCode::E0001,
+                    "ABI output count exceeds u16::MAX",
+                ));
+                return;
+            };
+            let alias_opt = (!out_name.is_empty()).then_some(out_name.as_str());
+            let prov = AvailabilityProvenance::in_tx(batch_id);
+            let Ok(vid) = self.graph.push_abi_output(
+                nid,
+                slot_idx,
+                alias_opt,
+                out_ty,
+                Stage::Transaction,
+                prov.clone(),
+            ) else {
+                diagnostics.push(Diagnostic::new(
+                    DiagCode::E0001,
+                    "IR arena capacity exceeded while registering ABI output slot",
+                ));
+                return;
+            };
+            let slot = ActionOutputSlot {
+                value_id: vid,
                 ty: out_ty,
+                stage: Stage::Transaction,
                 availability: Availability::InTx(batch_id),
+                provenance: prov,
                 receipt_standard: None,
-                producer_span: block.span,
-            });
-            if !out_name.is_empty() {
-                self.register_action_output(ActionOutputSpec {
-                    verb: "call",
-                    action_name: ctx.name,
-                    output_name: out_name,
-                    producer: nid,
-                    ty: out_ty,
-                    availability: Availability::InTx(batch_id),
-                    receipt_standard: None,
-                    producer_span: block.span,
-                });
+                producer_span: span,
+            };
+            let idx_key = idx.to_string();
+            self.insert_action_output_slot("call", action_name, &idx_key, &slot);
+            if let Some(name) = alias_opt
+                && name != idx_key
+            {
+                self.insert_action_output_slot("call", action_name, name, &slot);
             }
         }
     }
@@ -2938,7 +3263,7 @@ impl<'a> CompilerState<'a> {
     ) {
         let allowed_by_mandate = match self.resolve_governing_mandate(arena, block, diagnostics) {
             MandateLookup::Found(m, _) => m.raw_calldata == RawCalldataPolicy::Allowed,
-            MandateLookup::UnknownExplicit => return,
+            MandateLookup::UnknownExplicit | MandateLookup::Ambiguous => return,
             MandateLookup::NotDeclared => false,
         };
         if !allowed_by_mandate {
@@ -3000,6 +3325,7 @@ impl<'a> CompilerState<'a> {
             EmitActionNodeArgs {
                 label: format!("call.{}", ctx.name),
                 chain: contract.chain,
+                backend: ctx.backend,
                 batch_id,
                 op: IrOp::ContractCall {
                     target: contract.address,
@@ -3103,83 +3429,87 @@ impl<'a> CompilerState<'a> {
         ctx: &ActionBuildCtx<'_>,
         diagnostics: &mut DiagnosticEnvelope,
     ) -> bool {
-        match val.availability {
-            Availability::Const | Availability::Snapshot(_) => true,
-            Availability::InTx(src_batch) => {
-                if src_batch != consumer_batch {
-                    diagnostics.push(
-                        Diagnostic::new(
-                            DiagCode::E4007,
-                            format!(
-                                "{} \"{}\" (batch {:?}) cannot consume InTx return value from distinct batch {:?}",
-                                ctx.verb, ctx.name, consumer_batch, src_batch
-                            ),
-                        )
-                        .with_span(val.span)
-                        .with_label(DiagnosticLabel {
-                            span: val.span,
-                            message: "InTx return values are only consumable inside the same atomic batch".to_owned(),
-                            is_primary: true,
-                        })
-                        .with_help("place both actions in the same atomic batch or separate them across a receipt boundary"),
-                    );
-                    return false;
-                }
-                let caps = backend_capabilities(ctx.backend);
-                if !caps.flags.contains(BackendCapFlags::RUNTIME_RETURN_WIRING) {
-                    diagnostics.push(
-                        Diagnostic::new(
-                            DiagCode::E4005,
-                            format!(
-                                "backend `{:?}` on {} \"{}\" does not support InTx runtime return-value wiring",
-                                ctx.backend, ctx.verb, ctx.name
-                            ),
-                        )
-                        .with_span(val.span)
-                        .with_help("switch backend to `weiroll` or `makina`, or separate across a receipt barrier"),
-                    );
-                    return false;
-                }
-                true
-            }
-            Availability::AfterReceipt(boundary) => {
-                // Consuming an `AfterReceipt` value (event log, balance delta, or bridge delivery)
-                // inside the SAME atomic batch is strictly illegal because EVM has no in-tx
-                // receipt/log-read opcode; consuming it in a subsequent batch (post-receipt wave)
-                // is legal.
-                let producer_batch = self.boundary_producer_batch.get(&boundary).copied();
-                if producer_batch == Some(consumer_batch) {
-                    let mut diag = Diagnostic::new(
+        if let Some(src_batch) = val.provenance.in_tx_batch {
+            if src_batch != consumer_batch {
+                diagnostics.push(
+                    Diagnostic::new(
                         DiagCode::E4007,
                         format!(
-                            "{} \"{}\" cannot consume `AfterReceipt` value inside an atomic in-tx batch",
-                            ctx.verb, ctx.name
+                            "{} \"{}\" (batch {:?}) cannot consume InTx return value from distinct batch {:?}",
+                            ctx.verb, ctx.name, consumer_batch, src_batch
                         ),
                     )
                     .with_span(val.span)
                     .with_label(DiagnosticLabel {
                         span: val.span,
-                        message: "AfterReceipt value (event log / balance delta / bridge delivery) is unavailable in-tx".to_owned(),
+                        message: "InTx return values are only consumable inside the same atomic batch"
+                            .to_owned(),
                         is_primary: true,
                     })
-                    .with_help("consume direct `InTx` call return outputs inside an atomic batch, or split the consumer into a post-receipt wave");
-                    if let EvalPayload::Symbolic {
-                        producer_span: Some(ps),
-                        ..
-                    } = val.payload
-                    {
-                        diag = diag.with_label(DiagnosticLabel {
-                            span: ps,
-                            message: "AfterReceipt boundary produced here".to_owned(),
-                            is_primary: false,
-                        });
-                    }
-                    diagnostics.push(diag);
-                    return false;
-                }
-                true
+                    .with_help(
+                        "place both actions in the same atomic batch or separate them across a receipt boundary",
+                    ),
+                );
+                return false;
+            }
+            let caps = backend_capabilities(ctx.backend);
+            if !caps.flags.contains(BackendCapFlags::RUNTIME_RETURN_WIRING) {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E4005,
+                        format!(
+                            "backend `{:?}` on {} \"{}\" does not support InTx runtime return-value wiring",
+                            ctx.backend, ctx.verb, ctx.name
+                        ),
+                    )
+                    .with_span(val.span)
+                    .with_help(
+                        "switch backend to `weiroll` or `makina`, or separate across a receipt barrier",
+                    ),
+                );
+                return false;
             }
         }
+
+        // Check EVERY required receipt/async boundary in the full provenance union so operand
+        // ordering can never hide a same-batch AfterReceipt violation.
+        for &boundary in val.provenance.required_boundaries() {
+            let producer_batch = self.boundary_producer_batch.get(&boundary).copied();
+            if producer_batch == Some(consumer_batch) {
+                let mut diag = Diagnostic::new(
+                    DiagCode::E4007,
+                    format!(
+                        "{} \"{}\" cannot consume `AfterReceipt` value inside an atomic in-tx batch",
+                        ctx.verb, ctx.name
+                    ),
+                )
+                .with_span(val.span)
+                .with_label(DiagnosticLabel {
+                    span: val.span,
+                    message: "AfterReceipt value (event log / balance delta / bridge delivery) is unavailable in-tx"
+                        .to_owned(),
+                    is_primary: true,
+                })
+                .with_help(
+                    "consume direct `InTx` call return outputs inside an atomic batch, or split the consumer into a post-receipt wave",
+                );
+                if let EvalPayload::Symbolic {
+                    producer_span: Some(ps),
+                    ..
+                } = val.payload
+                {
+                    diag = diag.with_label(DiagnosticLabel {
+                        span: ps,
+                        message: "AfterReceipt boundary produced here".to_owned(),
+                        is_primary: false,
+                    });
+                }
+                diagnostics.push(diag);
+                return false;
+            }
+        }
+
+        true
     }
 
     fn materialize_input_value(
@@ -3197,6 +3527,17 @@ impl<'a> CompilerState<'a> {
         diagnostics: &mut DiagnosticEnvelope,
     ) -> Option<NodeId> {
         let input_vids = args.inputs.clone();
+        let mut node_prov = AvailabilityProvenance::in_tx(args.batch_id);
+        for &vid in &input_vids {
+            if let Some(v) = self.graph.get_value(vid)
+                && let Err(err) = node_prov.merge_from(&v.provenance)
+            {
+                diagnostics
+                    .push(Diagnostic::new(DiagCode::E4007, err.to_string()).with_span(args.span));
+                return None;
+            }
+        }
+
         let Ok(nid) = self.graph.push_node(IrNode {
             id: NodeId(0),
             label: args.label,
@@ -3206,6 +3547,9 @@ impl<'a> CompilerState<'a> {
             outputs: SmallVec::new(),
             stage: Stage::Transaction,
             availability: Availability::InTx(args.batch_id),
+            provenance: node_prov,
+            execution_target: Some(args.backend),
+            batch_id: Some(args.batch_id),
             effects: args.effects,
             custody: args.custody,
             resources: args.resources,
@@ -3223,12 +3567,7 @@ impl<'a> CompilerState<'a> {
 
         for vid in input_vids {
             if let Some(v) = self.graph.get_value(vid) {
-                let dep_kind = match v.availability {
-                    Availability::Const => DependencyKind::TokenFlow,
-                    Availability::Snapshot(_) => DependencyKind::SnapshotGuard,
-                    Availability::InTx(_) => DependencyKind::RuntimeBinding,
-                    Availability::AfterReceipt(_) => DependencyKind::AsyncBridgeArrival,
-                };
+                let dep_kind = dep_kind_for_provenance(&v.provenance);
                 let _ = self.graph.push_edge(v.producer, nid, dep_kind);
             }
         }
@@ -3236,37 +3575,62 @@ impl<'a> CompilerState<'a> {
     }
 
     fn register_action_output(&mut self, spec: ActionOutputSpec<'_>) {
-        if let Ok(vid) = self.graph.push_value(
+        self.register_action_output_aliases(spec, &[]);
+    }
+
+    fn register_action_output_aliases(
+        &mut self,
+        spec: ActionOutputSpec<'_>,
+        extra_aliases: &[&str],
+    ) {
+        let prov = AvailabilityProvenance::from_availability(spec.availability);
+        if let Ok(vid) = self.graph.push_value_with_provenance(
             spec.producer,
             spec.ty,
             spec.availability.stage(),
-            spec.availability,
+            prov.clone(),
         ) {
             let slot = ActionOutputSlot {
                 value_id: vid,
                 ty: spec.ty,
                 stage: spec.availability.stage(),
                 availability: spec.availability,
+                provenance: prov,
                 receipt_standard: spec.receipt_standard,
                 producer_span: spec.producer_span,
             };
-            self.env.action_outputs.insert(
-                (
-                    spec.verb.to_owned(),
-                    spec.action_name.to_owned(),
-                    spec.output_name.to_owned(),
-                ),
-                slot.clone(),
-            );
-            self.env.action_outputs.insert(
-                (
-                    "action".to_owned(),
-                    spec.action_name.to_owned(),
-                    spec.output_name.to_owned(),
-                ),
-                slot,
-            );
+            self.insert_action_output_slot(spec.verb, spec.action_name, spec.output_name, &slot);
+            for &alias in extra_aliases {
+                if !alias.is_empty() && alias != spec.output_name {
+                    self.insert_action_output_slot(spec.verb, spec.action_name, alias, &slot);
+                }
+            }
         }
+    }
+
+    fn insert_action_output_slot(
+        &mut self,
+        verb: &str,
+        action_name: &str,
+        output_name: &str,
+        slot: &ActionOutputSlot,
+    ) {
+        self.env.action_outputs.insert(
+            (
+                verb.to_owned(),
+                action_name.to_owned(),
+                output_name.to_owned(),
+            ),
+            slot.clone(),
+        );
+        self.env.action_outputs.insert(
+            (
+                "action".to_owned(),
+                action_name.to_owned(),
+                output_name.to_owned(),
+            ),
+            slot.clone(),
+        );
     }
 
     fn resolve_required_position(
@@ -3307,7 +3671,11 @@ impl<'a> CompilerState<'a> {
         block: &BlockNode,
         diagnostics: &mut DiagnosticEnvelope,
     ) -> MandateLookup<'_> {
-        if let Some((m_name, sp)) = attr_string(arena, block, "mandate", &self.env, diagnostics) {
+        if arena.find_attr(block, "mandate").is_some() {
+            let Some((m_name, sp)) = attr_string(arena, block, "mandate", &self.env, diagnostics)
+            else {
+                return MandateLookup::UnknownExplicit;
+            };
             let Some(m) = self.mandates.get(&m_name) else {
                 diagnostics.push(
                     Diagnostic::new(
@@ -3321,6 +3689,9 @@ impl<'a> CompilerState<'a> {
             let m_sp = self.mandate_spans.get(&m_name).copied().unwrap_or(sp);
             return MandateLookup::Found(m, m_sp);
         }
+        if self.mandates.is_empty() {
+            return MandateLookup::NotDeclared;
+        }
         // If exactly one risk_mandate is declared in the document, it governs all actions.
         if self.mandates.len() == 1
             && let Some((name, mandate)) = self.mandates.iter().next()
@@ -3332,7 +3703,24 @@ impl<'a> CompilerState<'a> {
                 .unwrap_or(block.ident_span);
             return MandateLookup::Found(mandate, m_sp);
         }
-        MandateLookup::NotDeclared
+        let names = self
+            .mandates
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E5002,
+                format!(
+                    "ambiguous governing `risk_mandate`: {} mandates are declared ({names}); specify `mandate = \"<name>\"` explicitly",
+                    self.mandates.len()
+                ),
+            )
+            .with_span(block.ident_span)
+            .with_help("add `mandate = \"<mandate_name>\"` to this action block"),
+        );
+        MandateLookup::Ambiguous
     }
 
     /// Enforces governing [`RiskMandate`] chain allowlist (`E5002`), protocol allowlist (`E5002`),
@@ -3351,7 +3739,9 @@ impl<'a> CompilerState<'a> {
                     max_slippage_bps: None,
                 };
             }
-            MandateLookup::UnknownExplicit => return MandateCheckOutcome::Denied,
+            MandateLookup::UnknownExplicit | MandateLookup::Ambiguous => {
+                return MandateCheckOutcome::Denied;
+            }
         };
 
         let chain_ok = if !mandate.chains.is_empty() && !mandate.chains.contains(&check.chain) {
@@ -3536,6 +3926,45 @@ enum MandateLookup<'m> {
     Found(&'m RiskMandate, SourceSpan),
     NotDeclared,
     UnknownExplicit,
+    Ambiguous,
+}
+
+struct ActiveBorrowMandate {
+    name: String,
+    span: SourceSpan,
+    cap: Option<Quantity<AssetId>>,
+}
+
+struct BorrowCapCheckCtx<'a> {
+    mandate: &'a ActiveBorrowMandate,
+    action_name: &'a str,
+    chain: Chain,
+    asset: AssetId,
+    amount_val: &'a TypedValue,
+    amount_vid: ValueId,
+    action_span: SourceSpan,
+}
+
+enum BorrowCapOutcome {
+    Unconstrained,
+    Guarded(ValueId),
+    Violated,
+}
+
+enum BorrowCapParse {
+    Absent,
+    Valid(Quantity<AssetId>, SourceSpan),
+    Invalid,
+}
+
+struct EmitCheckedMathBinaryArgs<'a> {
+    label: String,
+    builtin: &'a str,
+    lhs: ValueId,
+    rhs: ValueId,
+    chain: Chain,
+    out_ty: IrType,
+    span: SourceSpan,
 }
 
 #[derive(Clone, Copy)]
@@ -3604,10 +4033,109 @@ struct DepositOutputsSpec<'a> {
     span: SourceSpan,
 }
 
-struct EvalReadArgs {
-    arg_types: SmallVec<[IrType; 4]>,
-    arg_spans: SmallVec<[SourceSpan; 4]>,
-    input_vids: SmallVec<[ValueId; 4]>,
+fn resolve_claim_output_type(
+    arena: &AstArena,
+    block: &BlockNode,
+    chain: Chain,
+    action_name: &str,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<IrType> {
+    let has_reward_asset = arena.find_attr(block, "reward_asset").is_some();
+    let has_asset = arena.find_attr(block, "asset").is_some();
+    let has_reward_assets = arena.find_attr(block, "reward_assets").is_some();
+    let count = u8::from(has_reward_asset) + u8::from(has_asset) + u8::from(has_reward_assets);
+    if count > 1 {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E1004,
+                format!(
+                    "claim \"{action_name}\" cannot specify more than one of `reward_asset`, `asset`, and `reward_assets`"
+                ),
+            )
+            .with_span(block.ident_span),
+        );
+        return None;
+    }
+
+    if let Some(key) = if has_reward_asset {
+        Some("reward_asset")
+    } else if has_asset {
+        Some("asset")
+    } else {
+        None
+    } {
+        let (asset_id, _) = resolve_asset_attr(arena, block, key, env, diagnostics)?;
+        if asset_id.chain != chain {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3020,
+                    format!(
+                        "claim \"{action_name}\" is on chain `{chain}`, but `{key}` `{asset_id}` lives on `{}`",
+                        asset_id.chain
+                    ),
+                )
+                .with_span(block.span),
+            );
+            return None;
+        }
+        return Some(IrType::Quantity { asset: asset_id });
+    }
+
+    if let Some(list_attr) = arena.find_attr(block, "reward_assets") {
+        let val = eval_expr(arena, list_attr.value, env, diagnostics)?;
+        let Some(ConstValue::List(items)) = val.as_const() else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!(
+                        "`reward_assets` on claim \"{action_name}\" must be a list of `asset.<name>` references"
+                    ),
+                )
+                .with_span(val.span),
+            );
+            return None;
+        };
+        let mut resolved_assets: SmallVec<[AssetId; 2]> = SmallVec::new();
+        for item in items {
+            let asset_id = match item {
+                ConstValue::AssetRef { asset_id, .. } => *asset_id,
+                ConstValue::PositionRef { receipt_asset, .. } => *receipt_asset,
+                _ => {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            DiagCode::E3004,
+                            format!(
+                                "each entry of `reward_assets` on claim \"{action_name}\" must be an `asset.<name>` reference"
+                            ),
+                        )
+                        .with_span(val.span),
+                    );
+                    return None;
+                }
+            };
+            if asset_id.chain != chain {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E3020,
+                        format!(
+                            "claim \"{action_name}\" is on chain `{chain}`, but reward asset `{asset_id}` lives on `{}`",
+                            asset_id.chain
+                        ),
+                    )
+                    .with_span(val.span),
+                );
+                return None;
+            }
+            resolved_assets.push(asset_id);
+        }
+        if let [single] = resolved_assets.as_slice() {
+            return Some(IrType::Quantity { asset: *single });
+        }
+        return Some(IrType::Uint256);
+    }
+
+    Some(IrType::Uint256)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3669,6 +4197,7 @@ struct EmitDebtNodeArgs<'a> {
     verb: &'static str,
     name: &'a str,
     chain: Chain,
+    backend: ExecutionTarget,
     batch_id: BatchId,
     owner: Address,
     protocol: ProtocolId,
@@ -3682,6 +4211,7 @@ struct EmitDebtNodeArgs<'a> {
 struct EmitActionNodeArgs {
     label: String,
     chain: Chain,
+    backend: ExecutionTarget,
     batch_id: BatchId,
     op: IrOp,
     inputs: SmallVec<[ValueId; 4]>,
@@ -3905,10 +4435,12 @@ fn parse_mandate_health(
     env: &EvalEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<HealthBand> {
-    let mut borrow_auth = attr_string(arena, block, "borrow", env, diagnostics)
-        .map_or(BorrowAuthority::Forbidden, |(s, sp)| {
-            parse_borrow_authority(&s, None, sp, diagnostics)
-        });
+    let mut borrow_auth =
+        if let Some((s, sp)) = attr_string(arena, block, "borrow", env, diagnostics) {
+            parse_borrow_authority(&s, None, sp, diagnostics)?
+        } else {
+            BorrowAuthority::Forbidden
+        };
     let mut target_bps = 15_000u32;
     let mut tolerance_bps = 1_000u32;
     let mut floor_bps = 12_500u32;
@@ -3936,15 +4468,47 @@ fn parse_mandate_health(
             {
                 floor_bps = u32::try_from(v).unwrap_or(u32::MAX);
             }
-            let cap = arena
-                .find_attr(child, "borrow_cap")
-                .and_then(|a| eval_expr(arena, a.value, env, diagnostics))
-                .and_then(|v| match v.as_const() {
-                    Some(ConstValue::Quantity(q)) => Some(*q),
-                    _ => None,
-                });
+            let cap_with_span =
+                match parse_mandate_borrow_cap(arena, child, mandate_name, env, diagnostics) {
+                    BorrowCapParse::Absent => None,
+                    BorrowCapParse::Valid(q, sp) => Some((q, sp)),
+                    BorrowCapParse::Invalid => return None,
+                };
+            let cap = cap_with_span.map(|(q, _)| q);
             if let Some((s, sp)) = attr_string(arena, child, "borrow", env, diagnostics) {
-                borrow_auth = parse_borrow_authority(&s, cap, sp, diagnostics);
+                if s == "forbidden"
+                    && let Some((_, cap_sp)) = cap_with_span
+                {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            DiagCode::E1004,
+                            format!(
+                                "`health.borrow_cap` on risk_mandate \"{mandate_name}\" cannot be specified when `borrow = \"forbidden\"`"
+                            ),
+                        )
+                        .with_span(cap_sp),
+                    );
+                    return None;
+                }
+                borrow_auth = parse_borrow_authority(&s, cap, sp, diagnostics)?;
+            } else if let Some((cap_qty, cap_sp)) = cap_with_span {
+                match borrow_auth {
+                    BorrowAuthority::Forbidden => {
+                        diagnostics.push(
+                            Diagnostic::new(
+                                DiagCode::E1004,
+                                format!(
+                                    "`health.borrow_cap` on risk_mandate \"{mandate_name}\" requires `borrow = \"permitted\"`"
+                                ),
+                            )
+                            .with_span(cap_sp),
+                        );
+                        return None;
+                    }
+                    BorrowAuthority::Permitted { .. } => {
+                        borrow_auth = BorrowAuthority::Permitted { cap: Some(cap_qty) };
+                    }
+                }
             }
         }
     }
@@ -3966,6 +4530,36 @@ fn parse_mandate_health(
             );
             None
         }
+    }
+}
+
+fn parse_mandate_borrow_cap(
+    arena: &AstArena,
+    health_block: &BlockNode,
+    mandate_name: &str,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> BorrowCapParse {
+    let Some(cap_attr) = arena.find_attr(health_block, "borrow_cap") else {
+        return BorrowCapParse::Absent;
+    };
+    let Some(val) = eval_expr(arena, cap_attr.value, env, diagnostics) else {
+        return BorrowCapParse::Invalid;
+    };
+    if let Some(ConstValue::Quantity(q)) = val.as_const() {
+        BorrowCapParse::Valid(*q, val.span)
+    } else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!(
+                    "`health.borrow_cap` on risk_mandate \"{mandate_name}\" must evaluate to a constant `Quantity<Asset>` (e.g. `units(\"100\", asset.usdc)`), got `{:?}`",
+                    val.ty
+                ),
+            )
+            .with_span(val.span),
+        );
+        BorrowCapParse::Invalid
     }
 }
 
@@ -4668,10 +5262,10 @@ fn parse_borrow_authority(
     cap: Option<Quantity<AssetId>>,
     span: SourceSpan,
     diagnostics: &mut DiagnosticEnvelope,
-) -> BorrowAuthority {
+) -> Option<BorrowAuthority> {
     match raw {
-        "forbidden" => BorrowAuthority::Forbidden,
-        "permitted" => BorrowAuthority::Permitted { cap },
+        "forbidden" => Some(BorrowAuthority::Forbidden),
+        "permitted" => Some(BorrowAuthority::Permitted { cap }),
         other => {
             diagnostics.push(
                 Diagnostic::new(
@@ -4682,7 +5276,7 @@ fn parse_borrow_authority(
                 )
                 .with_span(span),
             );
-            BorrowAuthority::Forbidden
+            None
         }
     }
 }

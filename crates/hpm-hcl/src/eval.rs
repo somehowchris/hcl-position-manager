@@ -8,8 +8,9 @@ use std::collections::BTreeMap;
 use alloy_primitives::{Address, B256, I256, U256};
 use bytes::Bytes;
 use hpm_domain::{
-    AssetId, Availability, Bps, Chain, DependencyKind, DiagCode, Diagnostic, DiagnosticEnvelope,
-    DiagnosticLabel, EffectSet, Quantity, ReceiptStandard, SourceSpan, Stage, Sym,
+    AssetId, Availability, AvailabilityProvenance, Bps, Chain, DependencyKind, DiagCode,
+    Diagnostic, DiagnosticEnvelope, DiagnosticLabel, EffectSet, Quantity, ReceiptStandard,
+    SourceSpan, Stage, Sym,
 };
 use hpm_execution_ir::{ActionGraph, IrNode, IrOp, IrType, NodeId, ValueId};
 use hpm_kernel::{Rounding, apply_bps_u256, checked_mul_div_u256};
@@ -296,8 +297,10 @@ pub struct TypedValue {
     pub ty: IrType,
     /// Coarse stage (`Const < Snapshot < Transaction`).
     pub stage: Stage,
-    /// Closed availability epoch (`Const | Snapshot | InTx | AfterReceipt`).
+    /// Primary closed availability epoch (`Const | Snapshot | InTx | AfterReceipt`).
     pub availability: Availability,
+    /// Full order-independent union of required `SnapshotId`s, `BatchId`, and `BoundaryId`s.
+    pub provenance: AvailabilityProvenance,
     /// Accumulated pure/read/write effect bitset.
     pub effects: EffectSet,
     /// Expression source span.
@@ -313,6 +316,7 @@ impl TypedValue {
             ty,
             stage: Stage::Const,
             availability: Availability::Const,
+            provenance: AvailabilityProvenance::const_empty(),
             effects: EffectSet::from_bits(EffectSet::PURE),
             span,
         }
@@ -349,9 +353,11 @@ pub struct ActionOutputSlot {
     pub ty: IrType,
     /// Coarse stage.
     pub stage: Stage,
-    /// Closed availability (`InTx(BatchId)` for direct returns, `AfterReceipt(BoundaryId)` for
-    /// event logs, balance deltas, and bridge deliveries).
+    /// Primary closed availability (`InTx(BatchId)` for direct returns, `AfterReceipt(BoundaryId)`
+    /// for event logs, balance deltas, and bridge deliveries).
     pub availability: Availability,
+    /// Full order-independent union of required `SnapshotId`s, `BatchId`, and `BoundaryId`s.
+    pub provenance: AvailabilityProvenance,
     /// Optional receipt standard (distinguishing `Erc721Nft` from `Erc20Fungible`).
     pub receipt_standard: Option<ReceiptStandard>,
     /// Producer declaration span for multi-label diagnostics.
@@ -627,6 +633,7 @@ fn eval_array(
         ty: IrType::Bytes,
         stage,
         availability: Availability::Const,
+        provenance: AvailabilityProvenance::const_empty(),
         effects,
         span,
     })
@@ -703,6 +710,7 @@ fn eval_object(
         ty: IrType::Bytes,
         stage,
         availability: Availability::Const,
+        provenance: AvailabilityProvenance::const_empty(),
         effects,
         span,
     })
@@ -793,6 +801,7 @@ fn resolve_action_output_ref(
         ty: slot.ty,
         stage: slot.stage,
         availability: slot.availability,
+        provenance: slot.provenance.clone(),
         effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
         span,
     })
@@ -910,6 +919,7 @@ fn resolve_dotted_reference(
                 ty: slot.ty,
                 stage: slot.stage,
                 availability: slot.availability,
+                provenance: slot.provenance.clone(),
                 effects: EffectSet::from_bits(EffectSet::CHAIN_READ),
                 span,
             })
@@ -1284,37 +1294,30 @@ fn check_host_math_stage(
     true
 }
 
-const fn availability_rank(avail: Availability) -> u8 {
-    match avail {
-        Availability::Const => 0,
-        Availability::Snapshot(_) => 1,
-        Availability::InTx(_) => 2,
-        Availability::AfterReceipt(_) => 3,
+pub(crate) fn join_provenance(
+    a: &AvailabilityProvenance,
+    b: &AvailabilityProvenance,
+    span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<AvailabilityProvenance> {
+    match a.join(b) {
+        Ok(joined) => Some(joined),
+        Err(err) => {
+            diagnostics.push(Diagnostic::new(DiagCode::E4007, err.to_string()).with_span(span));
+            None
+        }
     }
 }
 
-fn join_availability(
-    a: Availability,
-    b: Availability,
-    span: SourceSpan,
-    diagnostics: &mut DiagnosticEnvelope,
-) -> Option<Availability> {
-    if let (Availability::InTx(b1), Availability::InTx(b2)) = (a, b)
-        && b1 != b2
-    {
-        diagnostics.push(
-            Diagnostic::new(
-                DiagCode::E4007,
-                format!("cannot combine InTx values from distinct batches {b1:?} and {b2:?}"),
-            )
-            .with_span(span),
-        );
-        return None;
-    }
-    if availability_rank(b) > availability_rank(a) {
-        Some(b)
+pub(crate) const fn dep_kind_for_provenance(prov: &AvailabilityProvenance) -> DependencyKind {
+    if prov.has_boundaries() {
+        DependencyKind::AsyncBridgeArrival
+    } else if prov.in_tx_batch.is_some() {
+        DependencyKind::RuntimeBinding
+    } else if prov.has_snapshots() {
+        DependencyKind::SnapshotGuard
     } else {
-        Some(a)
+        DependencyKind::TokenFlow
     }
 }
 
@@ -1349,6 +1352,9 @@ pub(crate) fn materialize_value_in_graph(
         outputs: SmallVec::new(),
         stage: Stage::Const,
         availability: Availability::Const,
+        provenance: AvailabilityProvenance::const_empty(),
+        execution_target: None,
+        batch_id: None,
         effects: EffectSet::from_bits(EffectSet::PURE),
         custody: None,
         resources: SmallVec::new(),
@@ -1362,7 +1368,12 @@ pub(crate) fn materialize_value_in_graph(
         return None;
     };
     graph
-        .push_value(nid, val.ty, Stage::Const, Availability::Const)
+        .push_value_with_provenance(
+            nid,
+            val.ty,
+            Stage::Const,
+            AvailabilityProvenance::const_empty(),
+        )
         .ok()
 }
 
@@ -1375,16 +1386,17 @@ fn emit_checked_math_ssa(
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     let mut joined_stage = Stage::Const;
-    let mut joined_avail = Availability::Const;
+    let mut joined_prov = AvailabilityProvenance::const_empty();
     let mut joined_effects = EffectSet::from_bits(EffectSet::PURE);
     for op_val in operands {
         if !check_host_math_stage(op_name, op_val, span, diagnostics) {
             return None;
         }
         joined_stage = joined_stage.join(op_val.stage);
-        joined_avail = join_availability(joined_avail, op_val.availability, span, diagnostics)?;
+        joined_prov = join_provenance(&joined_prov, &op_val.provenance, span, diagnostics)?;
         joined_effects = joined_effects.union(op_val.effects);
     }
+    let joined_avail = joined_prov.primary_availability();
 
     let Some(sink) = sink else {
         diagnostics.push(
@@ -1418,6 +1430,9 @@ fn emit_checked_math_ssa(
         outputs: SmallVec::new(),
         stage: joined_stage,
         availability: joined_avail,
+        provenance: joined_prov.clone(),
+        execution_target: None,
+        batch_id: joined_prov.in_tx_batch,
         effects: joined_effects,
         custody: None,
         resources: SmallVec::new(),
@@ -1433,19 +1448,14 @@ fn emit_checked_math_ssa(
 
     for vid in inputs {
         if let Some(v) = sink.graph.get_value(vid) {
-            let dep_kind = match v.availability {
-                Availability::Const => DependencyKind::TokenFlow,
-                Availability::Snapshot(_) => DependencyKind::SnapshotGuard,
-                Availability::InTx(_) => DependencyKind::RuntimeBinding,
-                Availability::AfterReceipt(_) => DependencyKind::AsyncBridgeArrival,
-            };
+            let dep_kind = dep_kind_for_provenance(&v.provenance);
             let _ = sink.graph.push_edge(v.producer, nid, dep_kind);
         }
     }
 
-    let Ok(out_vid) = sink
-        .graph
-        .push_value(nid, out_ty, joined_stage, joined_avail)
+    let Ok(out_vid) =
+        sink.graph
+            .push_value_with_provenance(nid, out_ty, joined_stage, joined_prov.clone())
     else {
         diagnostics.push(Diagnostic::new(
             DiagCode::E0001,
@@ -1463,6 +1473,7 @@ fn emit_checked_math_ssa(
         ty: out_ty,
         stage: joined_stage,
         availability: joined_avail,
+        provenance: joined_prov,
         effects: joined_effects,
         span,
     })
@@ -2185,8 +2196,9 @@ fn eval_conditional(
     if let Some(ConstValue::Bool(b)) = cond_v.as_const() {
         let mut chosen = if *b { then_v } else { else_v };
         chosen.stage = cond_v.stage.join(chosen.stage);
-        chosen.availability =
-            join_availability(cond_v.availability, chosen.availability, span, diagnostics)?;
+        chosen.provenance =
+            join_provenance(&cond_v.provenance, &chosen.provenance, span, diagnostics)?;
+        chosen.availability = chosen.provenance.primary_availability();
         chosen.effects = cond_v.effects.union(chosen.effects);
         chosen.span = span;
         return Some(chosen);

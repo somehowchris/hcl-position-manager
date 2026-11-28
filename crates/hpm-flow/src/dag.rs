@@ -7,9 +7,9 @@ use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use alloy_primitives::{Address, B256, U256};
 use bytes::Bytes;
 use hpm_domain::{
-    AssetId, Availability, Chain, DependencyKind, DiagCode, Diagnostic, ExecutionTarget, FlowEdge,
-    FlowNode, FlowNodeKind, GraphIdx, Known, NodeStateDto, PositionId, ProtocolId, SourceSpan,
-    Stage, TokenAmountDto,
+    AssetId, Availability, BatchId, BoundaryId, Chain, DependencyKind, DiagCode, Diagnostic,
+    ExecutionTarget, FlowEdge, FlowNode, FlowNodeKind, GraphIdx, Known, NodeStateDto, PositionId,
+    ProtocolId, SourceSpan, Stage, TokenAmountDto,
 };
 use hpm_execution_ir::{
     ActionGraph, CustodyDomain, EntitlementEffect, IrNode, IrOp, ResourceAccess,
@@ -19,6 +19,22 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 use crate::error::FlowGraphError;
+
+/// Whether an action's numeric input amount is statically resolved vs still unresolved SSA.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed static vs unresolved SSA amount status ontology"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AmountResolution {
+    /// Concrete amount is resolved and available for optimization/lowering.
+    #[default]
+    Resolved,
+    /// Amount comes from an unresolved SSA / runtime producer (`can_approve` MUST remain false
+    /// and cross-chain boundaries MUST still be emitted).
+    Unresolved,
+}
 
 // ============================================================================
 // Terraform-Style Declarative Diff Reconciliation (SPEC-02 §1.1)
@@ -463,8 +479,10 @@ pub enum FlowNodePayload {
         asset_in: AssetId,
         /// Destination-chain asset.
         asset_out: AssetId,
-        /// Bridge amount in smallest units.
+        /// Bridge amount in smallest units (`0` only when `amount_resolution == Unresolved` or cancelled).
         amount: u128,
+        /// Whether `amount` was concretely resolved from SSA vs unresolved runtime value (`FC-07`).
+        amount_resolution: AmountResolution,
         /// Minimum delivered amount on destination.
         min_dest_amount: u128,
         /// Expected p50 settlement time in seconds.
@@ -519,8 +537,12 @@ pub struct FlowVertex {
     pub executor: Address,
     /// Assigned wave (`0` = pre-async, `1+` = post-async).
     pub wave: u16,
+    /// Optional explicit compiler batch ID respected during bundle materialization.
+    pub batch_id: Option<BatchId>,
     /// Assigned atomic bundle ID (populated in Pass 5).
     pub bundle_id: Option<u32>,
+    /// Explicit upstream receipt/bridge boundaries required before this vertex executes (`FC-07`).
+    pub required_boundaries: SmallVec<[BoundaryId; 2]>,
     /// Coarse compiler stage.
     pub stage: Stage,
     /// Closed availability epoch.
@@ -737,7 +759,9 @@ impl FlowDagArena {
         });
     }
 
-    /// Lifts a compiled `hpm_execution_ir::ActionGraph` into a [`FlowDagArena`].
+    /// Lifts a compiled `hpm_execution_ir::ActionGraph` into a [`FlowDagArena`], resolving SSA
+    /// constant amounts for bridges, swaps, and lending actions while marking dynamic/unresolved
+    /// amounts explicitly so `AsyncBoundary` records are never dropped (`FC-07`).
     ///
     /// # Errors
     ///
@@ -748,9 +772,25 @@ impl FlowDagArena {
         default_sender: Address,
         default_executor: Address,
     ) -> Result<Self, FlowGraphError> {
+        let mut const_amounts: BTreeMap<hpm_execution_ir::ValueId, u128> = BTreeMap::new();
+        for ir_node in graph.nodes() {
+            if let IrOp::ConstLiteral { canonical_bytes } = &ir_node.op
+                && let Some(parsed) = decode_const_literal_u128(canonical_bytes)
+                && let Some(&out_val) = ir_node.outputs.first()
+            {
+                const_amounts.insert(out_val, parsed);
+            }
+        }
+
         let mut arena = Self::with_capacity(graph.node_count(), graph.edges().len());
         for ir_node in graph.nodes() {
-            let vertex = lift_ir_node(ir_node, default_target, default_sender, default_executor);
+            let vertex = lift_ir_node(
+                ir_node,
+                &const_amounts,
+                default_target,
+                default_sender,
+                default_executor,
+            );
             let _ = arena.push_vertex(vertex)?;
         }
         for edge in graph.edges() {
@@ -1043,6 +1083,8 @@ const fn dep_kind_rank(kind: DependencyKind) -> u8 {
 pub(crate) struct ReachabilityScratch {
     stamps: Vec<u32>,
     epoch: u32,
+    aux_stamps: Vec<u32>,
+    aux_epoch: u32,
     queue: VecDeque<usize>,
 }
 
@@ -1051,6 +1093,8 @@ impl ReachabilityScratch {
         Self {
             stamps: vec![0u32; n],
             epoch: 0,
+            aux_stamps: vec![0u32; n],
+            aux_epoch: 0,
             queue: VecDeque::new(),
         }
     }
@@ -1067,9 +1111,7 @@ impl ReachabilityScratch {
         if src >= adj.len() || dst >= adj.len() {
             return false;
         }
-        if self.stamps.len() < adj.len() {
-            self.stamps.resize(adj.len(), 0);
-        }
+        self.ensure_capacity(adj.len());
         self.next_epoch();
         self.queue.clear();
         if let Some(s) = self.stamps.get_mut(src) {
@@ -1095,11 +1137,154 @@ impl ReachabilityScratch {
         false
     }
 
+    /// Returns `true` iff there exists a directed path `src -> x -> ... -> dst` of length `>= 2`
+    /// (passing through at least one distinct intermediate vertex `x != src, x != dst`).
+    ///
+    /// Contracting `{u, v}` in a DAG introduces a cycle if and only if `has_path_len_ge_2(u, v)`
+    /// or `has_path_len_ge_2(v, u)`.
+    pub(crate) fn has_path_len_ge_2(
+        &mut self,
+        adj: &[SmallVec<[usize; 4]>],
+        src: usize,
+        dst: usize,
+    ) -> bool {
+        if src == dst || src >= adj.len() || dst >= adj.len() {
+            return false;
+        }
+        self.ensure_capacity(adj.len());
+        self.next_epoch();
+        self.queue.clear();
+        if let Some(s) = self.stamps.get_mut(src) {
+            *s = self.epoch;
+        }
+        if let Some(first_hop) = adj.get(src) {
+            for &mid in first_hop {
+                if mid == dst {
+                    // Direct length-1 edge src -> dst becomes a self-loop on contraction, not a cycle.
+                    continue;
+                }
+                if let Some(stamp) = self.stamps.get_mut(mid)
+                    && *stamp != self.epoch
+                {
+                    *stamp = self.epoch;
+                    self.queue.push_back(mid);
+                }
+            }
+        }
+
+        while let Some(u) = self.queue.pop_front() {
+            if let Some(neighbors) = adj.get(u) {
+                for &next in neighbors {
+                    if next == dst {
+                        return true;
+                    }
+                    if let Some(stamp) = self.stamps.get_mut(next)
+                        && *stamp != self.epoch
+                    {
+                        *stamp = self.epoch;
+                        self.queue.push_back(next);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Zero-allocation check whether ANY active `OnchainWrite` vertex lies strictly on a directed
+    /// path between `start` and `end`.
+    pub(crate) fn has_intervening_write(
+        &mut self,
+        arena: &FlowDagArena,
+        out_adj: &[SmallVec<[usize; 4]>],
+        in_adj: &[SmallVec<[usize; 4]>],
+        start: usize,
+        end: usize,
+    ) -> bool {
+        let n = arena.node_count();
+        if start == end || start >= n || end >= n {
+            return false;
+        }
+        if out_adj.get(start).is_none_or(SmallVec::is_empty)
+            || in_adj.get(end).is_none_or(SmallVec::is_empty)
+        {
+            return false;
+        }
+        self.ensure_capacity(n);
+        self.next_epoch();
+        self.queue.clear();
+        if let Some(s) = self.stamps.get_mut(start) {
+            *s = self.epoch;
+        }
+        self.queue.push_back(start);
+        while let Some(u) = self.queue.pop_front() {
+            if let Some(nbrs) = out_adj.get(u) {
+                for &v in nbrs {
+                    if let Some(stamp) = self.stamps.get_mut(v)
+                        && *stamp != self.epoch
+                    {
+                        *stamp = self.epoch;
+                        self.queue.push_back(v);
+                    }
+                }
+            }
+        }
+        if self.stamps.get(end).copied() != Some(self.epoch) {
+            return false;
+        }
+
+        self.next_aux_epoch();
+        self.queue.clear();
+        if let Some(s) = self.aux_stamps.get_mut(end) {
+            *s = self.aux_epoch;
+        }
+        self.queue.push_back(end);
+        while let Some(u) = self.queue.pop_front() {
+            if let Some(preds) = in_adj.get(u) {
+                for &p in preds {
+                    if let Some(stamp) = self.aux_stamps.get_mut(p)
+                        && *stamp != self.aux_epoch
+                    {
+                        *stamp = self.aux_epoch;
+                        if p != start
+                            && p != end
+                            && self.stamps.get(p).copied() == Some(self.epoch)
+                            && arena
+                                .vertices
+                                .get(p)
+                                .is_some_and(|v| v.is_active() && v.is_onchain_write())
+                        {
+                            return true;
+                        }
+                        self.queue.push_back(p);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn ensure_capacity(&mut self, n: usize) {
+        if self.stamps.len() < n {
+            self.stamps.resize(n, 0);
+        }
+        if self.aux_stamps.len() < n {
+            self.aux_stamps.resize(n, 0);
+        }
+    }
+
     fn next_epoch(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.stamps.fill(0);
             self.epoch = 1;
+        }
+    }
+
+    fn next_aux_epoch(&mut self) {
+        self.aux_epoch = self.aux_epoch.wrapping_add(1);
+        if self.aux_epoch == 0 {
+            self.aux_stamps.fill(0);
+            self.aux_epoch = 1;
         }
     }
 }
@@ -1226,18 +1411,62 @@ fn extract_minimal_cycle(adj: &[SmallVec<[u32; 4]>]) -> Vec<GraphIdx> {
         .collect()
 }
 
-const fn lending_payload(protocol: ProtocolId, asset: AssetId) -> FlowNodePayload {
+const fn lending_payload(protocol: ProtocolId, asset: AssetId, amount: u128) -> FlowNodePayload {
     FlowNodePayload::LendingAction {
         protocol,
         market: B256::ZERO,
         asset,
-        amount: 0,
+        amount,
     }
 }
 
+/// Decodes a numeric `u128` amount from `IrOp::ConstLiteral::canonical_bytes`.
+///
+/// Matches `hpm-hcl`'s canonical encoding verbatim:
+/// - `Uint256`: tag `2` + 32-byte big-endian `U256` (33 bytes);
+/// - `Quantity`: tag `11` + UTF-8 `AssetId` + `:` + 32-byte big-endian `U256`;
+/// - Fallback: pure ASCII decimal string for synthetic direct-IR tests.
+fn decode_const_literal_u128(canonical_bytes: &[u8]) -> Option<u128> {
+    if canonical_bytes.first() == Some(&2)
+        && canonical_bytes.len() == 33
+        && let Some(slice) = canonical_bytes.get(1..33)
+    {
+        return u128::try_from(U256::from_be_slice(slice)).ok();
+    }
+    if canonical_bytes.first() == Some(&11)
+        && canonical_bytes.len() >= 34
+        && let Some(colon_idx) = canonical_bytes.len().checked_sub(33)
+        && canonical_bytes.get(colon_idx) == Some(&b':')
+        && let Some(slice) = canonical_bytes.get(colon_idx.saturating_add(1)..)
+        && slice.len() == 32
+    {
+        return u128::try_from(U256::from_be_slice(slice)).ok();
+    }
+    if !canonical_bytes.is_empty() && canonical_bytes.iter().all(u8::is_ascii_digit) {
+        return core::str::from_utf8(canonical_bytes)
+            .ok()
+            .and_then(|s| s.parse::<u128>().ok());
+    }
+    None
+}
+
+/// Resolves the primary numeric input amount for an `IrNode` from constant SSA literals.
+fn resolve_ir_input_amount(
+    ir: &IrNode,
+    const_amounts: &BTreeMap<hpm_execution_ir::ValueId, u128>,
+) -> Option<u128> {
+    ir.inputs
+        .iter()
+        .find_map(|val_id| const_amounts.get(val_id).copied())
+}
+
 /// Maps an `IrOp` into its corresponding `(FlowNodeKind, FlowNodePayload)`.
-fn map_ir_op(ir: &IrNode) -> (FlowNodeKind, FlowNodePayload) {
+fn map_ir_op(
+    ir: &IrNode,
+    const_amounts: &BTreeMap<hpm_execution_ir::ValueId, u128>,
+) -> (FlowNodeKind, FlowNodePayload) {
     let native = AssetId::native(ir.chain);
+    let resolved_amt = resolve_ir_input_amount(ir, const_amounts);
     match &ir.op {
         IrOp::ConstLiteral { .. } | IrOp::ParamHole { .. } | IrOp::CheckedMath { .. } => {
             (FlowNodeKind::CompilePure, FlowNodePayload::Generic)
@@ -1247,7 +1476,11 @@ fn map_ir_op(ir: &IrNode) -> (FlowNodeKind, FlowNodePayload) {
         } => {
             let snapshot_id = match ir.availability {
                 Availability::Snapshot(id) => id.0,
-                _ => B256::ZERO,
+                _ => ir
+                    .provenance
+                    .required_snapshots()
+                    .first()
+                    .map_or(B256::ZERO, |sid| sid.0),
             };
             (
                 FlowNodeKind::OffchainRead,
@@ -1259,15 +1492,17 @@ fn map_ir_op(ir: &IrNode) -> (FlowNodeKind, FlowNodePayload) {
                 },
             )
         }
-        IrOp::Deposit { protocol, .. } => {
-            (FlowNodeKind::Deposit, lending_payload(*protocol, native))
-        }
+        IrOp::Deposit { protocol, .. } => (
+            FlowNodeKind::Deposit,
+            lending_payload(*protocol, native, resolved_amt.unwrap_or(0)),
+        ),
         IrOp::Update { .. } | IrOp::ContractCall { .. } => {
             (FlowNodeKind::Update, FlowNodePayload::Generic)
         }
-        IrOp::Withdraw { protocol, .. } => {
-            (FlowNodeKind::Withdraw, lending_payload(*protocol, native))
-        }
+        IrOp::Withdraw { protocol, .. } => (
+            FlowNodeKind::Withdraw,
+            lending_payload(*protocol, native, resolved_amt.unwrap_or(0)),
+        ),
         IrOp::Swap {
             asset_in,
             asset_out,
@@ -1277,7 +1512,7 @@ fn map_ir_op(ir: &IrNode) -> (FlowNodeKind, FlowNodePayload) {
             FlowNodePayload::SwapLeg {
                 asset_in: *asset_in,
                 asset_out: *asset_out,
-                amount_in: 0,
+                amount_in: resolved_amt.unwrap_or(0),
                 expected_out: 0,
                 min_amount_out: 0,
                 max_slippage_bps: *max_slippage_bps,
@@ -1294,47 +1529,97 @@ fn map_ir_op(ir: &IrNode) -> (FlowNodeKind, FlowNodePayload) {
         ),
         IrOp::Borrow {
             protocol, asset, ..
-        } => (FlowNodeKind::Borrow, lending_payload(*protocol, *asset)),
+        } => (
+            FlowNodeKind::Borrow,
+            lending_payload(*protocol, *asset, resolved_amt.unwrap_or(0)),
+        ),
         IrOp::Repay {
             protocol, asset, ..
-        } => (FlowNodeKind::Repay, lending_payload(*protocol, *asset)),
+        } => (
+            FlowNodeKind::Repay,
+            lending_payload(*protocol, *asset, resolved_amt.unwrap_or(0)),
+        ),
         IrOp::Bridge {
             protocol,
             dest_chain,
             asset_in,
             asset_out,
-        } => (
-            FlowNodeKind::Bridge,
-            FlowNodePayload::BridgeLeg {
-                protocol: *protocol,
-                source_chain: ir.chain,
-                dest_chain: *dest_chain,
-                asset_family: format!("{asset_in}->{asset_out}"),
-                asset_in: *asset_in,
-                asset_out: *asset_out,
-                amount: 0,
-                min_dest_amount: 0,
-                expected_p50_secs: 45,
-                expected_p95_secs: 180,
-                intermediate_yield: IntermediateYieldRequirement::None,
-            },
+        } => map_bridge_op(
+            ir.chain,
+            *protocol,
+            *dest_chain,
+            *asset_in,
+            *asset_out,
+            resolved_amt,
         ),
         IrOp::Assert { .. } => (FlowNodeKind::Assert, FlowNodePayload::Generic),
     }
 }
 
-/// Maps an `hpm_execution_ir::IrNode` into an arena [`FlowVertex`].
+fn map_bridge_op(
+    source_chain: Chain,
+    protocol: ProtocolId,
+    dest_chain: Chain,
+    asset_in: AssetId,
+    asset_out: AssetId,
+    resolved_amt: Option<u128>,
+) -> (FlowNodeKind, FlowNodePayload) {
+    let (amount, amount_resolution) = match resolved_amt {
+        Some(a) if a > 0 => (a, AmountResolution::Resolved),
+        _ => (0, AmountResolution::Unresolved),
+    };
+    (
+        FlowNodeKind::Bridge,
+        FlowNodePayload::BridgeLeg {
+            protocol,
+            source_chain,
+            dest_chain,
+            asset_family: format!("{asset_in}->{asset_out}"),
+            asset_in,
+            asset_out,
+            amount,
+            amount_resolution,
+            min_dest_amount: 0,
+            expected_p50_secs: 45,
+            expected_p95_secs: 180,
+            intermediate_yield: IntermediateYieldRequirement::None,
+        },
+    )
+}
+
+/// Maps an `hpm_execution_ir::IrNode` into an arena [`FlowVertex`], preserving per-action
+/// `execution_target`, compiler-assigned `batch_id`, and the full order-independent
+/// [`hpm_domain::AvailabilityProvenance`] boundary union (`FC-07` / Blocker #2).
 fn lift_ir_node(
     ir: &IrNode,
-    target: ExecutionTarget,
+    const_amounts: &BTreeMap<hpm_execution_ir::ValueId, u128>,
+    default_target: ExecutionTarget,
     sender: Address,
     executor: Address,
 ) -> FlowVertex {
-    let (kind, payload) = map_ir_op(ir);
+    let target = ir.execution_target.unwrap_or(default_target);
+    let (kind, payload) = map_ir_op(ir, const_amounts);
     let makina_lock = match target {
         ExecutionTarget::Makina { .. } => MakinaLockStatus::LockedInApprovedLeaf,
         _ => MakinaLockStatus::Unlocked,
     };
+    let in_tx_avail = match ir.availability {
+        Availability::InTx(b) => Some(b),
+        _ => None,
+    };
+    let batch_id = ir.batch_id.or(ir.provenance.in_tx_batch).or(in_tx_avail);
+    let mut required_boundaries: SmallVec<[BoundaryId; 2]> = SmallVec::new();
+    for &boundary_id in ir.provenance.required_boundaries() {
+        if !required_boundaries.contains(&boundary_id) {
+            required_boundaries.push(boundary_id);
+        }
+    }
+    if let Availability::AfterReceipt(boundary_id) = ir.availability
+        && !required_boundaries.contains(&boundary_id)
+    {
+        required_boundaries.push(boundary_id);
+    }
+    required_boundaries.sort_unstable();
 
     FlowVertex {
         idx: GraphIdx(ir.id.0),
@@ -1346,7 +1631,9 @@ fn lift_ir_node(
         sender,
         executor,
         wave: 0,
+        batch_id,
         bundle_id: None,
+        required_boundaries,
         stage: ir.stage,
         availability: ir.availability,
         state: NodeStateDto::Ready,
