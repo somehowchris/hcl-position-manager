@@ -1,0 +1,77 @@
+title = "HCL Position Manager — Web3, RPC & Infrastructure Secret Policy"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "hpm-evm-private-key-assignment"
+description = "Raw 32-byte Ethereum private key assigned in source, config, or env file"
+regex = '''(?i)(private[_-]?key|signer[_-]?key|wallet[_-]?key|eth[_-]?key|deployer[_-]?key|anvil[_-]?key)\s*[:=]\s*["']?(0x)?[0-9a-fA-F]{64}["']?'''
+tags = ["secret", "evm", "private-key", "critical"]
+
+[[rules]]
+id = "hpm-cli-private-key-flag"
+description = "Raw private key passed directly on command line or script invocation"
+regex = '''(?i)--private[-_]key[\s=]+["']?(0x)?[0-9a-fA-F]{64}["']?'''
+tags = ["secret", "evm", "private-key", "critical"]
+
+[[rules]]
+id = "hpm-bip39-mnemonic"
+description = "BIP-39 12 to 24 word mnemonic seed phrase literal"
+regex = '''(?i)(mnemonic|seed[_-]?phrase|recovery[_-]?phrase|wallet[_-]?seed)\s*[:=]\s*["'][a-z]+(\s+[a-z]+){11,23}["']'''
+tags = ["secret", "evm", "mnemonic", "critical"]
+
+[[rules]]
+id = "hpm-alchemy-api-key"
+description = "Alchemy authenticated RPC URL or API key"
+regex = '''https?://[a-z0-9.-]*alchemy\.com/v2/[A-Za-z0-9_-]{16,}'''
+tags = ["secret", "rpc", "alchemy", "high"]
+
+[[rules]]
+id = "hpm-infura-api-key"
+description = "Infura authenticated RPC URL or project secret"
+regex = '''https?://[a-z0-9.-]*infura\.io/v3/[0-9a-fA-F]{32}'''
+tags = ["secret", "rpc", "infura", "high"]
+
+[[rules]]
+id = "hpm-tenderly-gateway-or-token"
+description = "Tenderly gateway URL token or access key"
+regex = '''(?i)(https?://[a-z0-9.-]*gateway\.tenderly\.co/(public/)?[a-z0-9-]+/[A-Za-z0-9_-]{16,}|tenderly[_-]?(access[_-]?)?(key|token)\s*[:=]\s*["'][A-Za-z0-9_-]{16,}["'])'''
+tags = ["secret", "rpc", "tenderly", "high"]
+
+[[rules]]
+id = "hpm-quicknode-drpc-url"
+description = "Authenticated QuickNode or dRPC provider URL with embedded key"
+regex = '''https?://[a-z0-9.-]*(quiknode\.pro/[0-9a-fA-F]{32,}|drpc\.org/ogrpc\?dkey=[A-Za-z0-9_-]{16,})'''
+tags = ["secret", "rpc", "high"]
+
+[[rules]]
+id = "hpm-zerox-api-key"
+description = "0x Swap API key literal"
+regex = '''(?i)(0x[-_]?api[-_]?key|zerox[-_]?api[-_]?key)\s*[:=]\s*["'][A-Za-z0-9_-]{16,}["']'''
+tags = ["secret", "defi-api", "0x", "high"]
+
+[[rules]]
+id = "hpm-coingecko-api-key"
+description = "CoinGecko Pro or Demo API key literal"
+regex = '''(?i)((x[-_]cg[-_](pro|demo)[-_]api[-_]key|coingecko[-_]?api[-_]?key)\s*[:=]\s*["'][A-Za-z0-9_-]{16,}["']|(?-i:CG-[A-Za-z0-9]{20,}))'''
+tags = ["secret", "defi-api", "coingecko", "high"]
+
+[[rules]]
+id = "hpm-etherscan-basescan-api-key"
+description = "Etherscan / Basescan / explorer API key literal"
+regex = '''(?i)(etherscan|basescan|arbiscan|optimistic_etherscan|explorer)[-_]?api[-_]?key\s*[:=]\s*["'][A-Z0-9]{24,40}["']'''
+tags = ["secret", "explorer", "etherscan", "high"]
+
+[[rules]]
+id = "hpm-github-pat"
+description = "GitHub Personal Access Token (classic or fine-grained)"
+regex = '''\b(ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59}|gho_[A-Za-z0-9]{36}|ghu_[A-Za-z0-9]{36}|ghs_[A-Za-z0-9]{36}|ghr_[A-Za-z0-9]{36})\b'''
+tags = ["secret", "github", "pat", "critical"]
+
+[allowlist]
+description = "Exclude content-addressed contract codehash manifests and redacted legacy audit documentation"
+paths = [
+  '''^contracts/manifest\.(toml|json)$''',
+  '''^docs/research/legacy-audit/.*\.md$''',
+]

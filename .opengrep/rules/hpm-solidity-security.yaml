@@ -1,0 +1,145 @@
+rules:
+  - id: hpm-sol-no-vm-prank-in-tests
+    languages: [solidity]
+    severity: ERROR
+    message: >-
+      ADR-003 / SPEC-03 violation: Foundry and E2E Solidity tests MUST NOT use
+      vm.prank, vm.startPrank, HEVM.prank, or impersonateAccount; sign real
+      transactions or test via genuine callers.
+    metadata:
+      category: security
+      hpm_spec: "ADR-003 / SPEC-03"
+    pattern-regex: '(?i)(\b(vm|hevm)\.(start)?prank\b|impersonateAccount)'
+    paths:
+      include:
+        - "contracts/test/**/*.sol"
+        - "crates/hpm-fork-proofs/**/*.sol"
+
+  - id: hpm-sol-no-weiroll-raw-data-flag
+    languages: [solidity]
+    severity: ERROR
+    message: >-
+      FC-03 violation: Enso Weiroll unchecked raw-data mode (FLAG_RAW_DATA /
+      CALLTYPE_RAW / raw-data bypass) is strictly prohibited; pin effective
+      selectors in the command word.
+    metadata:
+      category: security
+      hpm_spec: "FC-03 / ONCHAIN_SOL_EVM_SECURITY"
+    pattern-regex: '(FLAG_RAW_DATA|RAW_DATA_FLAG|CALLTYPE_RAW|rawDataMode)'
+    paths:
+      include:
+        - "contracts/src/**/*.sol"
+
+  - id: hpm-sol-no-unchecked-delegatecall
+    languages: [solidity]
+    severity: ERROR
+    message: >-
+      TM-03 violation: unconstrained delegatecall detected; target MUST be
+      immutable or checked against an allowlisted codehash/address.
+    metadata:
+      category: security
+      hpm_spec: "TM-03"
+    patterns:
+      - pattern: $TARGET.delegatecall($DATA)
+      - pattern-not-inside: |
+          require($ALLOWLIST[$TARGET], ...);
+          ...
+      - pattern-not-inside: |
+          if (!$ALLOWLIST[$TARGET]) {
+            ...
+          }
+          ...
+    paths:
+      include:
+        - "contracts/src/**/*.sol"
+
+  - id: hpm-sol-no-multicall-msg-value-loop
+    languages: [solidity]
+    severity: ERROR
+    message: >-
+      TM-14 violation: msg.value referenced inside a loop or payable multicall
+      delegatecall risks msg.value double-counting exploits.
+    metadata:
+      category: security
+      hpm_spec: "TM-14"
+    pattern-either:
+      - pattern-regex: '(?s)\bfor\s*\([^;]*;[^;]*;[^)]*\)\s*\{[^}]*\bmsg\.value\b'
+      - pattern-regex: '(?s)function\s+multicall\b[^{]*\bpayable\b[^{]*\{[^}]*\.delegatecall\s*\('
+    paths:
+      include:
+        - "contracts/src/**/*.sol"
+
+  - id: hpm-sol-no-unchecked-chainlink-oracle
+    languages: [solidity]
+    severity: ERROR
+    message: >-
+      TM-17 violation: Chainlink latestRoundData() ignores updatedAt/answeredInRound
+      or fails to check answer > 0 and heartbeat staleness.
+    metadata:
+      category: security
+      hpm_spec: "TM-17"
+    patterns:
+      - pattern: (, int256 $PRICE, , , ) = $FEED.latestRoundData();
+    paths:
+      include:
+        - "contracts/src/**/*.sol"
+
+  - id: hpm-sol-no-erc20-unchecked-return
+    languages: [solidity]
+    severity: ERROR
+    message: >-
+      TM-14 violation: raw ERC-20 transfer/transferFrom/approve without SafeERC20
+      silently fails on USDT and non-standard tokens.
+    metadata:
+      category: security
+      hpm_spec: "TM-14"
+    patterns:
+      - pattern-either:
+          - pattern: $TOKEN.transfer($TO, $AMT);
+          - pattern: $TOKEN.transferFrom($FROM, $TO, $AMT);
+          - pattern: $TOKEN.approve($SPENDER, $AMT);
+      - pattern-not: SafeERC20.safeTransfer(...)
+      - pattern-not: SafeERC20.safeTransferFrom(...)
+      - pattern-not: SafeERC20.forceApprove(...)
+    paths:
+      include:
+        - "contracts/src/**/*.sol"
+
+  - id: hpm-sol-no-tx-origin
+    languages: [solidity]
+    severity: ERROR
+    message: "Phishing / authorization bypass: tx.origin is strictly forbidden in HPM contracts."
+    metadata:
+      category: security
+      hpm_spec: "ONCHAIN_SOL_EVM_SECURITY"
+    pattern: tx.origin
+    paths:
+      include:
+        - "contracts/src/**/*.sol"
+
+  - id: hpm-sol-no-selfdestruct
+    languages: [solidity]
+    severity: ERROR
+    message: "E3033 metamorphic risk: selfdestruct is strictly forbidden in HPM contracts."
+    metadata:
+      category: security
+      hpm_spec: "E3033 / FC-02"
+    pattern: selfdestruct($TARGET)
+    paths:
+      include:
+        - "contracts/src/**/*.sol"
+
+  - id: hpm-sol-erc4626-require-virtual-offset
+    languages: [solidity]
+    severity: WARNING
+    message: >-
+      TM-12 warning: ERC-4626 convertToShares without OpenZeppelin _decimalsOffset()
+      or explicit rounding — audit for first-depositor inflation attacks.
+    metadata:
+      category: security
+      hpm_spec: "TM-12"
+    patterns:
+      - pattern: $ASSETS * totalSupply() / totalAssets()
+    paths:
+      include:
+        - "contracts/src/**/*.sol"
