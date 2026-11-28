@@ -1,0 +1,335 @@
+//! Concrete static-dispatch REVM inspector (`HpmInspector`) capturing call frames, emitted logs,
+//! Safe `ExecutionFromModuleFailure` events, `DELEGATECALL` codehashes, and `SELFDESTRUCT` traces.
+
+use alloy_primitives::{Address, B256, Bytes as AlloyBytes, Log, U256, keccak256};
+use revm::Inspector;
+use revm::context_interface::ContextTr;
+use revm::interpreter::{
+    CallInputs, CallOutcome, CallScheme, CreateInputs, CreateOutcome, CreateScheme,
+};
+
+/// Canonical event topic0 for Gnosis Safe `ExecutionFromModuleFailure(address)`.
+#[must_use]
+pub fn safe_module_failure_topic() -> B256 {
+    keccak256(b"ExecutionFromModuleFailure(address)")
+}
+
+/// Canonical event topic0 for Gnosis Safe `ExecutionFromModuleSuccess(address)`.
+#[must_use]
+pub fn safe_module_success_topic() -> B256 {
+    keccak256(b"ExecutionFromModuleSuccess(address)")
+}
+
+/// Closed call-frame opcode classification.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed EVM call/create frame opcode ontology"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CallFrameKind {
+    /// Standard `CALL`.
+    Call,
+    /// Read-only `STATICCALL`.
+    StaticCall,
+    /// Storage-sharing `DELEGATECALL`.
+    DelegateCall,
+    /// Legacy `CALLCODE`.
+    CallCode,
+    /// `CREATE` contract deployment.
+    Create,
+    /// `CREATE2` deterministic contract deployment.
+    Create2,
+}
+
+impl CallFrameKind {
+    /// Canonical uppercase EVM opcode name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Call => "CALL",
+            Self::StaticCall => "STATICCALL",
+            Self::DelegateCall => "DELEGATECALL",
+            Self::CallCode => "CALLCODE",
+            Self::Create => "CREATE",
+            Self::Create2 => "CREATE2",
+        }
+    }
+}
+
+/// Captured internal call frame recorded during local REVM execution (`SPEC-03 §3.1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallFrame {
+    /// Zero-based call stack depth (`0` = top-level transaction frame).
+    pub depth: u32,
+    /// Call or creation opcode kind.
+    pub kind: CallFrameKind,
+    /// Immediate caller address.
+    pub caller: Address,
+    /// Storage-context target address.
+    pub target: Address,
+    /// Address from which runtime bytecode was loaded (differs from `target` on `DELEGATECALL`).
+    pub bytecode_address: Address,
+    /// Observed runtime codehash of `bytecode_address`.
+    pub codehash: B256,
+    /// Native ETH value transferred in wei.
+    pub value: U256,
+    /// Gas limit forwarded to this frame.
+    pub gas_limit: u64,
+    /// Gas spent inside this frame.
+    pub gas_used: u64,
+    /// Call input bytes (or initcode for CREATE).
+    pub input: AlloyBytes,
+    /// Return or revert bytes.
+    pub output: AlloyBytes,
+    /// `true` iff this frame returned cleanly without revert or halt.
+    pub succeeded: bool,
+}
+
+/// Recorded Gnosis Safe `ExecutionFromModuleFailure(address)` event proving a silent inner module
+/// failure even when the outer transaction returned `success = true` (`SPEC-03 §3.1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SafeModuleFailure {
+    /// Safe proxy address that emitted `ExecutionFromModuleFailure`.
+    pub safe_address: Address,
+    /// Failing module address extracted from topic1 or log data.
+    pub module_address: Address,
+}
+
+/// Recorded `SELFDESTRUCT` execution observed inside REVM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SelfDestructRecord {
+    /// Contract executing `SELFDESTRUCT`.
+    pub contract: Address,
+    /// Beneficiary receiving remaining native balance.
+    pub beneficiary: Address,
+    /// Transferred native value in wei.
+    pub value: U256,
+}
+
+/// Static-dispatch REVM inspector recording the complete call tree, emitted logs, Safe silent
+/// module failures, and resource-budget enforcement (ZERO `dyn`).
+#[derive(Clone, Debug)]
+pub struct HpmInspector {
+    /// Maximum allowed call/create frames before flagging resource exhaustion.
+    max_frames: usize,
+    /// Completed or active frames in call-start order.
+    frames: Vec<CallFrame>,
+    /// Stack of open frame indices into `frames`.
+    active_stack: Vec<usize>,
+    /// All logs emitted during execution (including logs from inner calls before potential reverts
+    /// — reconciled against final `ExecutionResult::logs()`).
+    observed_logs: Vec<Log>,
+    /// Detected Gnosis Safe `ExecutionFromModuleFailure` logs.
+    safe_module_failures: Vec<SafeModuleFailure>,
+    /// Detected runtime `SELFDESTRUCT` executions.
+    selfdestructs: Vec<SelfDestructRecord>,
+    /// Set if the frame budget was exceeded.
+    budget_exceeded: bool,
+    /// Precomputed topic0 for `ExecutionFromModuleFailure(address)`.
+    safe_failure_topic: B256,
+}
+
+impl Default for HpmInspector {
+    fn default() -> Self {
+        Self::new(4_096)
+    }
+}
+
+impl HpmInspector {
+    /// Creates a new [`HpmInspector`] with an explicit call-frame cap.
+    #[must_use]
+    pub fn new(max_frames: usize) -> Self {
+        Self {
+            max_frames,
+            frames: Vec::new(),
+            active_stack: Vec::new(),
+            observed_logs: Vec::new(),
+            safe_module_failures: Vec::new(),
+            selfdestructs: Vec::new(),
+            budget_exceeded: false,
+            safe_failure_topic: safe_module_failure_topic(),
+        }
+    }
+
+    /// Recorded call frames in execution order.
+    #[must_use]
+    pub fn frames(&self) -> &[CallFrame] {
+        &self.frames
+    }
+
+    /// All logs observed by the inspector.
+    #[must_use]
+    pub fn observed_logs(&self) -> &[Log] {
+        &self.observed_logs
+    }
+
+    /// Detected Gnosis Safe silent module failures.
+    #[must_use]
+    pub fn safe_module_failures(&self) -> &[SafeModuleFailure] {
+        &self.safe_module_failures
+    }
+
+    /// Detected runtime `SELFDESTRUCT` records.
+    #[must_use]
+    pub fn selfdestructs(&self) -> &[SelfDestructRecord] {
+        &self.selfdestructs
+    }
+
+    /// Returns `true` if execution exceeded the configured `max_frames` resource budget.
+    #[must_use]
+    pub const fn budget_exceeded(&self) -> bool {
+        self.budget_exceeded
+    }
+
+    /// Returns the deepest failed call frame (if any) for accurate revert attribution.
+    #[must_use]
+    pub fn deepest_failed_frame(&self) -> Option<&CallFrame> {
+        self.frames
+            .iter()
+            .filter(|f| !f.succeeded)
+            .max_by_key(|f| f.depth)
+    }
+
+    /// Scans a committed transaction's final log slice for Gnosis Safe
+    /// `ExecutionFromModuleFailure(address)` events (handles cases where a reverted sub-frame
+    /// emitted a log vs. committed logs).
+    #[must_use]
+    pub fn detect_safe_failures_in_logs(logs: &[Log]) -> Vec<SafeModuleFailure> {
+        let failure_topic = safe_module_failure_topic();
+        let mut out = Vec::new();
+        for log in logs {
+            if log.topics().first().copied() == Some(failure_topic) {
+                let module_addr = extract_safe_module_address(log);
+                out.push(SafeModuleFailure {
+                    safe_address: log.address,
+                    module_address: module_addr,
+                });
+            }
+        }
+        out
+    }
+}
+
+fn extract_safe_module_address(log: &Log) -> Address {
+    // Indexed variant: ExecutionFromModuleFailure(address indexed module) -> topic[1]
+    if let Some(topic1) = log.topics().get(1) {
+        return Address::from_word(*topic1);
+    }
+    // Unindexed variant: ExecutionFromModuleFailure(address module) -> data[12..32]
+    if let Some(slice) = log.data.data.get(12..32) {
+        return Address::from_slice(slice);
+    }
+    Address::ZERO
+}
+
+impl<CTX: ContextTr> Inspector<CTX> for HpmInspector {
+    fn log(&mut self, _context: &mut CTX, log: Log) {
+        if log.topics().first().copied() == Some(self.safe_failure_topic) {
+            let module_address = extract_safe_module_address(&log);
+            self.safe_module_failures.push(SafeModuleFailure {
+                safe_address: log.address,
+                module_address,
+            });
+        }
+        self.observed_logs.push(log);
+    }
+
+    fn call(&mut self, context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
+        if self.frames.len() >= self.max_frames {
+            self.budget_exceeded = true;
+            return None;
+        }
+        let kind = match inputs.scheme {
+            CallScheme::Call => CallFrameKind::Call,
+            CallScheme::StaticCall => CallFrameKind::StaticCall,
+            CallScheme::DelegateCall => CallFrameKind::DelegateCall,
+            CallScheme::CallCode => CallFrameKind::CallCode,
+        };
+        let depth = u32::try_from(self.active_stack.len()).unwrap_or(u32::MAX);
+        let value = inputs.transfer_value().unwrap_or(U256::ZERO);
+        let input_bytes = inputs.input.bytes(context);
+        let frame_idx = self.frames.len();
+        self.frames.push(CallFrame {
+            depth,
+            kind,
+            caller: inputs.caller,
+            target: inputs.target_address,
+            bytecode_address: inputs.bytecode_address,
+            codehash: inputs.known_bytecode.0,
+            value,
+            gas_limit: inputs.gas_limit,
+            gas_used: 0,
+            input: input_bytes,
+            output: AlloyBytes::new(),
+            succeeded: false,
+        });
+        self.active_stack.push(frame_idx);
+        None
+    }
+
+    fn call_end(&mut self, _context: &mut CTX, _inputs: &CallInputs, outcome: &mut CallOutcome) {
+        if let Some(frame_idx) = self.active_stack.pop()
+            && let Some(frame) = self.frames.get_mut(frame_idx)
+        {
+            frame.gas_used = outcome.result.gas.total_gas_spent();
+            frame.output = outcome.result.output.clone();
+            frame.succeeded = outcome.result.result.is_ok();
+        }
+    }
+
+    fn create(&mut self, _context: &mut CTX, inputs: &mut CreateInputs) -> Option<CreateOutcome> {
+        if self.frames.len() >= self.max_frames {
+            self.budget_exceeded = true;
+            return None;
+        }
+        let kind = match inputs.scheme() {
+            CreateScheme::Create => CallFrameKind::Create,
+            CreateScheme::Create2 { .. } | CreateScheme::Custom { .. } => CallFrameKind::Create2,
+        };
+        let depth = u32::try_from(self.active_stack.len()).unwrap_or(u32::MAX);
+        let frame_idx = self.frames.len();
+        self.frames.push(CallFrame {
+            depth,
+            kind,
+            caller: inputs.caller(),
+            target: Address::ZERO,
+            bytecode_address: Address::ZERO,
+            codehash: B256::ZERO,
+            value: inputs.value(),
+            gas_limit: inputs.gas_limit(),
+            gas_used: 0,
+            input: inputs.init_code().clone(),
+            output: AlloyBytes::new(),
+            succeeded: false,
+        });
+        self.active_stack.push(frame_idx);
+        None
+    }
+
+    fn create_end(
+        &mut self,
+        _context: &mut CTX,
+        _inputs: &CreateInputs,
+        outcome: &mut CreateOutcome,
+    ) {
+        if let Some(frame_idx) = self.active_stack.pop()
+            && let Some(frame) = self.frames.get_mut(frame_idx)
+        {
+            if let Some(deployed) = outcome.address {
+                frame.target = deployed;
+                frame.bytecode_address = deployed;
+            }
+            frame.gas_used = outcome.result.gas.total_gas_spent();
+            frame.output = outcome.result.output.clone();
+            frame.succeeded = outcome.result.result.is_ok();
+        }
+    }
+
+    fn selfdestruct(&mut self, contract: Address, target: Address, value: U256) {
+        self.selfdestructs.push(SelfDestructRecord {
+            contract,
+            beneficiary: target,
+            value,
+        });
+    }
+}
