@@ -1,11 +1,91 @@
-//! Stage 1 HCL2 compiler, static typechecker, and typed SSA IR emitter.
+//! Stage 1 HCL2 language frontend, pure typed Stage-0 evaluator, 3-mode contract/ABI resolver,
+//! economic-unit & closed-availability typechecker, zero-`dyn` `miette` renderer, and
+//! deterministic typed SSA IR emitter (`SPEC-01`).
 //!
-//! Full implementation lands in Phase 2 Wave 2B.
+//! Strictly obeys the Rust Engineering Constitution (`docs/research/skills-and-prior-art/RUST_STANDARDS.md`):
+//! - ZERO first-party `dyn` trait objects
+//! - Arena-backed flat AST (`AstArena` + `u32` handles + single-buffer `StringPool`)
+//! - ZERO `rhai`, ZERO floating-point amounts, ZERO panics / `unwrap` / `expect` / `as` casts
+//! - Checked 256-bit math backed by `hpm-kernel`
 
-use alloy_dyn_abi as _;
-use hcl_edit as _;
-use hpm_execution_ir as _;
-use hpm_registry as _;
+pub mod ast;
+pub mod compiler;
+pub mod contracts;
+pub mod eval;
+pub mod parser;
+pub mod render;
+pub mod schema;
+pub mod template;
+
+use hpm_domain::{DiagnosticEnvelope, FileId, SourceFile};
+use hpm_registry::ContractRegistry;
+
+pub use ast::{
+    ActionKind, AstArena, AttrId, AttrNode, BinaryOpKind, BlockId, BlockKind, BlockNode, ExprId,
+    ExprKind, ExprNode, LabelKind, LabelNode, ObjectEntry, ObjectKeyKind, RangeSlice,
+    TraversalOpKind, TraversalOpNode, UnaryOpKind,
+};
+pub use compiler::{
+    CompileMode, CompileOptions, CompileOutcome, CompiledPosition, CompiledProgram,
+    ExternalQuotePolicy, WorkspaceMetadata, compile_source,
+};
+pub use contracts::{
+    CallContext, CompiledContract, ContractSource, ResolvedAbiCall, ir_type_matches_sol_type,
+    sol_type_to_ir_type,
+};
+pub use eval::{
+    ActionOutputSlot, AssetDef, ConstMapKey, ConstValue, DecimalParseError, EvalEnv, EvalPayload,
+    MAX_COMPREHENSION_ITEMS, MAX_EXPANDED_NODES, MAX_TEMPLATE_DEPTH, TypedValue,
+    parse_decimal_to_u256, parse_raw_u256,
+};
+pub use parser::{ParseOutput, parse_source, source_file_from_bytes};
+pub use render::{RenderTheme, diagnostic_to_miette_report, render_diagnostic, render_envelope};
 
 /// Canonical schema version supported by the HCL compiler frontend.
 pub const COMPILER_SCHEMA_VERSION: &str = hpm_domain::SCHEMA_VERSION;
+
+/// Convenience entrypoint compiling an in-memory UTF-8 HCL string.
+#[must_use]
+pub fn compile_str(
+    path: impl Into<String>,
+    text: impl Into<String>,
+    registry: Option<&ContractRegistry>,
+    options: &CompileOptions,
+) -> CompileOutcome {
+    match SourceFile::new(FileId(0), path, text) {
+        Ok(source) => compile_source(&source, registry, options),
+        Err(err) => {
+            let mut env = DiagnosticEnvelope::new();
+            env.push(hpm_domain::Diagnostic::new(
+                hpm_domain::DiagCode::E8003,
+                err.to_string(),
+            ));
+            CompileOutcome {
+                program: None,
+                diagnostics: env,
+            }
+        }
+    }
+}
+
+/// Convenience entrypoint validating raw bytes as UTF-8 (`E8003` on invalid UTF-8) before
+/// compiling.
+#[must_use]
+pub fn compile_bytes(
+    path: impl Into<String>,
+    bytes: &[u8],
+    registry: Option<&ContractRegistry>,
+    options: &CompileOptions,
+) -> CompileOutcome {
+    match source_file_from_bytes(FileId(0), path, bytes) {
+        Ok(source) => compile_source(&source, registry, options),
+        Err(diag) => {
+            let mut env = DiagnosticEnvelope::new();
+            env.push(diag);
+            CompileOutcome {
+                program: None,
+                diagnostics: env,
+            }
+        }
+    }
+}

@@ -1,0 +1,5129 @@
+//! Multi-pass Stage-1 HCL compiler lowering validated HCL2 files to `hpm-execution-ir`.
+//!
+//! Performs semantic checking, economic-unit `Quantity<AssetId>` & receipt-standard (`FC-04`)
+//! validation, closed availability lattice enforcement, risk-mandate gating, and deterministic
+//! typed SSA lowering with canonical BLAKE3 `ProgramId` derivation.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use alloy_primitives::{Address, B256, U256};
+use hpm_domain::{
+    AssetId, AssetKind, AsyncExecutionStrategy, Availability, BatchId, BorrowAuthority, BoundaryId,
+    Bps, CanonicalWriter, Chain, DependencyKind, DiagCode, Diagnostic, DiagnosticEnvelope,
+    DiagnosticLabel, EffectSet, ExecutionTarget, HealthBand, MandateMode, MetamorphicPolicy,
+    PositionId, ProgramId, ProtocolId, Quantity, RawCalldataPolicy, ReceiptStandard, RiskMandate,
+    SCHEMA_VERSION, SnapshotId, SourceFile, SourceSpan, Stage,
+};
+use hpm_execution_ir::{
+    AccessMode, ActionGraph, BackendCapFlags, CustodyDomain, DebtDirection, EntitlementEffect,
+    IrNode, IrOp, IrType, NodeId, ProgramIr, ResourceAccess, ResourceKey, ValueId,
+    backend_capabilities,
+};
+use hpm_registry::ContractRegistry;
+use smallvec::SmallVec;
+
+use crate::ast::{ActionKind, AstArena, BlockKind, BlockNode, ExprId, ExprKind, ObjectKeyKind};
+use crate::contracts::{
+    CallContext, CompiledContract, ContractResolveCtx, ContractSource, compile_contract_block,
+    resolve_abi_call,
+};
+use crate::eval::{
+    ActionOutputSlot, AssetDef, ConstValue, EvalEnv, EvalPayload, SsaEvalSink, TypedValue,
+    asset_mismatch_diag, eval_expr, eval_expr_ssa, materialize_value_in_graph,
+    parse_decimal_to_u256, parse_raw_u256,
+};
+use crate::parser::parse_source;
+use crate::schema::{
+    allowed_attrs_for_block, check_allowed_attributes, check_legacy_string_call,
+    default_receipt_standard_for_protocol, parse_chain_slug, parse_checked_address,
+    parse_execution_target, parse_protocol_slug, parse_receipt_standard,
+    protocol_requires_fungible_input, require_single_label,
+};
+use crate::template::{ScheduledBlock, expand_templates_and_modules};
+
+/// Compilation mode determining whether unbound `input`/`var` parameters emit warning `W2005`
+/// (`Check`) or hard error `E2006` (`Plan`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 2-mode compiler diagnostic policy replacing a boolean flag"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CompileMode {
+    /// Offline static check (`hpm check`): unbound inputs produce `W2005` + `ParamHole`.
+    #[default]
+    Check,
+    /// Plan compilation (`hpm plan`): unbound inputs fail closed with `E2006`.
+    Plan,
+}
+
+/// Opt-in policy for external offchain swap quote providers (e.g., `1inch` v6; `SPEC-01 §5.2`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed external-quote opt-in switch replacing a boolean flag"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ExternalQuotePolicy {
+    /// Default fail-closed: `router = "one_inch_v6"` emits `E4021`.
+    #[default]
+    Disallowed,
+    /// Explicitly enabled (`--allow-external-quote`): allowed in Stage 2 + mandatory REVM sim.
+    Allowed,
+}
+
+/// Compiler options for Stage-1 compilation (zero `bool` fields).
+#[derive(Clone, Debug, Default)]
+pub struct CompileOptions {
+    /// `Check` (`W2005` for unbound inputs) vs. `Plan` (`E2006` for unbound inputs).
+    pub mode: CompileMode,
+    /// Whether external swap quote providers (`one_inch_v6`) are permitted.
+    pub external_quotes: ExternalQuotePolicy,
+    /// CLI/API input parameter bindings (`input.<name>` / `var.<name>`).
+    pub input_bindings: BTreeMap<String, String>,
+    /// Optional base directory for resolving `abi_file` / `runtime_bytecode_file` / `module` paths.
+    pub contracts_dir: Option<PathBuf>,
+    /// Optional in-memory `module.source` -> HCL text registry for deterministic tests & API calls.
+    pub modules: BTreeMap<String, String>,
+}
+
+/// Parsed top-level `workspace` / `portfolio` configuration metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceMetadata {
+    /// Workspace or portfolio name.
+    pub name: String,
+    /// Schema version string (`"1.0.0"`).
+    pub schema_version: String,
+    /// Default onchain execution backend (`Weiroll`, `Makina`, `Multicall3`, `RawCalldata`).
+    pub default_backend: ExecutionTarget,
+    /// Cross-chain async orchestration strategy.
+    pub async_strategy: AsyncExecutionStrategy,
+    /// Optional default portfolio base currency.
+    pub base_currency: Option<AssetId>,
+    /// Optional default beneficial owner address.
+    pub default_owner: Option<Address>,
+}
+
+impl Default for WorkspaceMetadata {
+    fn default() -> Self {
+        Self {
+            name: "default".to_owned(),
+            schema_version: SCHEMA_VERSION.to_owned(),
+            default_backend: ExecutionTarget::Weiroll,
+            async_strategy: AsyncExecutionStrategy::ParallelPreAsync,
+            base_currency: None,
+            default_owner: None,
+        }
+    }
+}
+
+/// Compiled position metadata in the explicit recursive composition forest (`SPEC-01 §7`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledPosition {
+    /// Validated logical position identifier.
+    pub id: PositionId,
+    /// Optional parent position identifier (`None` for root funding layer).
+    pub parent: Option<PositionId>,
+    /// Zero-based nesting depth (`0` = root).
+    pub layer_depth: u8,
+    /// Chain on which this position lives.
+    pub chain: Chain,
+    /// Beneficial owner address (`Address::ZERO` if bound via symbolic input param).
+    pub owner: Address,
+    /// Protocol identifier (if protocol-managed layer).
+    pub protocol: Option<ProtocolId>,
+    /// Optional underlying protocol wrapped by a vault wrapper (e.g., `beefy_clm` over `aerodrome_slipstream`).
+    pub underlying_protocol: Option<ProtocolId>,
+    /// Explicit base denominator currency.
+    pub base_currency: AssetId,
+    /// Semantic layer classification (`"base_asset"`, `"lst_lrt"`, `"clmm_vault_wrapper"`, etc.).
+    pub layer_kind: String,
+    /// Receipt standard (`Erc20Fungible`, `Erc4626Share`, `Erc721Nft`, etc.).
+    pub receipt_standard: ReceiptStandard,
+    /// Receipt asset identifier.
+    pub receipt_asset: AssetId,
+    /// Optional pool/vault contract address.
+    pub pool_address: Option<Address>,
+    /// Deterministic unique custody root hash for claim-graph anti-double-counting (`FC-09`).
+    pub custody_root: B256,
+    /// Source declaration span.
+    pub span: SourceSpan,
+}
+
+/// Complete Stage-1 compilation artifact (`SPEC-01 §8.1`).
+#[derive(Clone, Debug)]
+pub struct CompiledProgram {
+    /// Canonical domain-separated BLAKE3 program identity (`context = "hpm.dev/v1/compiled-program"`).
+    pub program_id: ProgramId,
+    /// Typed SSA execution IR (`hpm-execution-ir::ProgramIr`).
+    pub ir: ProgramIr,
+    /// Workspace / portfolio metadata.
+    pub workspace: WorkspaceMetadata,
+    /// Compiled declared assets keyed by HCL identifier.
+    pub assets: BTreeMap<String, AssetDef>,
+    /// Compiled contracts keyed by HCL alias.
+    pub contracts: BTreeMap<String, CompiledContract>,
+    /// Compiled positions in declaration order.
+    pub positions: Vec<CompiledPosition>,
+    /// Compiled risk mandates keyed by HCL label.
+    pub mandates: BTreeMap<String, RiskMandate>,
+    /// Non-blocking warnings/notes (empty or warnings only when compilation succeeds).
+    pub diagnostics: DiagnosticEnvelope,
+}
+
+/// Result of compiling an HCL source file: always returns accumulated canonical diagnostics, plus
+/// `Some(CompiledProgram)` iff zero `Severity::Error` diagnostics occurred.
+#[derive(Clone, Debug)]
+pub struct CompileOutcome {
+    /// Compiled program when zero error diagnostics were emitted.
+    pub program: Option<CompiledProgram>,
+    /// Complete canonically sorted diagnostics (errors, warnings, and notes).
+    pub diagnostics: DiagnosticEnvelope,
+}
+
+impl CompileOutcome {
+    /// Converts into `Result<CompiledProgram, DiagnosticEnvelope>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the canonically sorted [`DiagnosticEnvelope`] if any error occurred.
+    pub fn into_result(self) -> Result<CompiledProgram, DiagnosticEnvelope> {
+        match self.program {
+            Some(p) => Ok(p),
+            None => Err(self.diagnostics),
+        }
+    }
+}
+
+/// Runs the full 6-pass Stage-1 HCL compiler over `source`.
+#[must_use]
+pub fn compile_source(
+    source: &SourceFile,
+    registry: Option<&ContractRegistry>,
+    options: &CompileOptions,
+) -> CompileOutcome {
+    // Pass 1 & 2: Span-preserving parse with multi-block recovery -> flat-arena AST.
+    let parsed = parse_source(source);
+    let mut diagnostics = parsed.diagnostics;
+
+    // Report any stray top-level attributes cleanly as schema errors (`E1001`).
+    for &attr_id in &parsed.arena.top_attrs {
+        if let Some(attr) = parsed.arena.get_attr(attr_id) {
+            let key = parsed.arena.resolve(attr.key).unwrap_or("");
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E1001,
+                    format!(
+                        "unexpected top-level attribute `{key}`; wrap attributes inside a block"
+                    ),
+                )
+                .with_span(attr.span),
+            );
+        }
+    }
+
+    // Pre-pass: gather assets from root so `use`/`module` parameter expressions can reference `asset.*`.
+    let mut state = CompilerState::new(registry, options);
+    state.collect_assets_in_arena(&parsed.arena, &mut diagnostics);
+
+    // Pass 3a: Template & content-addressed module expansion.
+    let expansion = expand_templates_and_modules(
+        parsed.arena,
+        &options.modules,
+        options.contracts_dir.as_deref(),
+        &state.env,
+        &mut diagnostics,
+    );
+    state.template_digests = expansion.module_digests;
+
+    // Collect any additional assets introduced by expanded modules OR root-file templates.
+    for sb in &expansion.blocks {
+        if let Some(arena) = expansion.arenas.get(sb.arena_idx)
+            && let Some(block) = arena.get_block(sb.block_id)
+            && block.kind == BlockKind::Asset
+            && (sb.arena_idx != 0 || sb.instance_prefix.is_some())
+        {
+            let prev_bindings =
+                core::mem::replace(&mut state.env.bindings, sb.param_bindings.clone());
+            state.compile_asset_block(
+                arena,
+                block,
+                sb.instance_prefix.as_deref(),
+                &mut diagnostics,
+            );
+            state.env.bindings = prev_bindings;
+        }
+    }
+
+    // Pass 3b: Workspace/Portfolio, Risk Mandates, Inputs/Vars, and Locals (topological + cycle check).
+    state.compile_workspace_and_mandates(&expansion.arenas, &expansion.blocks, &mut diagnostics);
+    state.compile_inputs(&expansion.arenas, &expansion.blocks, &mut diagnostics);
+    state.compile_locals(&expansion.arenas, &expansion.blocks, &mut diagnostics);
+
+    // Pass 4: Contracts (Modes A/B/C + 6-kind ProxyVerificationMode + SELFDESTRUCT/EIP-7702 checks).
+    state.compile_contracts(&expansion.arenas, &expansion.blocks, &mut diagnostics);
+
+    // Pass 5a: Nested position forest validation (cycle check + FC-04 ERC-721/ERC-20 standard check).
+    state.compile_positions(&expansion.arenas, &expansion.blocks, &mut diagnostics);
+
+    // Pass 5b: Stage-2 `read` blocks + Stage-3 action blocks + `output` blocks -> SSA IR.
+    state.compile_reads_actions_and_outputs(&expansion.arenas, &expansion.blocks, &mut diagnostics);
+
+    // Pass 6: Verify DAG acyclicity (`topo_order`) & compute deterministic BLAKE3 `ProgramId`.
+    if let Err(err) = state.graph.topo_order() {
+        diagnostics.push(Diagnostic::new(
+            DiagCode::E2003,
+            format!("compiled SSA action graph contains a cycle: {err}"),
+        ));
+    }
+
+    diagnostics.sort_canonical();
+
+    if diagnostics.has_errors() {
+        return CompileOutcome {
+            program: None,
+            diagnostics,
+        };
+    }
+
+    let mandate_hash = state.compute_combined_mandate_hash();
+    let mut ir = ProgramIr::new(state.graph, mandate_hash);
+    for (alias, contract) in &state.contracts {
+        ir.contract_digests
+            .insert(alias.clone(), contract.commitment_digest);
+    }
+    ir.template_digests = state.template_digests;
+    let program_id = ir.compute_program_id();
+
+    let compiled = CompiledProgram {
+        program_id,
+        ir,
+        workspace: state.workspace,
+        assets: state.env.assets,
+        contracts: state.contracts,
+        positions: state.positions_ordered,
+        mandates: state.mandates,
+        diagnostics: diagnostics.clone(),
+    };
+
+    CompileOutcome {
+        program: Some(compiled),
+        diagnostics,
+    }
+}
+
+struct CompilerState<'a> {
+    registry: Option<&'a ContractRegistry>,
+    options: &'a CompileOptions,
+    workspace: WorkspaceMetadata,
+    env: EvalEnv,
+    contracts: BTreeMap<String, CompiledContract>,
+    mandates: BTreeMap<String, RiskMandate>,
+    mandate_spans: BTreeMap<String, SourceSpan>,
+    positions_by_name: BTreeMap<String, CompiledPosition>,
+    positions_ordered: Vec<CompiledPosition>,
+    action_names_seen: BTreeMap<String, SourceSpan>,
+    graph: ActionGraph,
+    template_digests: BTreeMap<String, B256>,
+    batch_ids: BTreeMap<(Chain, String), BatchId>,
+    next_batch_id: u32,
+    next_boundary_id: u32,
+    node_batch_map: BTreeMap<NodeId, BatchId>,
+    boundary_producer_batch: BTreeMap<BoundaryId, BatchId>,
+    deferred_read_locals: Vec<DeferredLocal>,
+}
+
+struct DeferredLocal {
+    name: String,
+    arena_idx: usize,
+    expr_id: ExprId,
+    param_bindings: BTreeMap<String, TypedValue>,
+}
+
+impl<'a> CompilerState<'a> {
+    fn new(registry: Option<&'a ContractRegistry>, options: &'a CompileOptions) -> Self {
+        Self {
+            registry,
+            options,
+            workspace: WorkspaceMetadata::default(),
+            env: EvalEnv::default(),
+            contracts: BTreeMap::new(),
+            mandates: BTreeMap::new(),
+            mandate_spans: BTreeMap::new(),
+            positions_by_name: BTreeMap::new(),
+            positions_ordered: Vec::new(),
+            action_names_seen: BTreeMap::new(),
+            graph: ActionGraph::new(),
+            template_digests: BTreeMap::new(),
+            batch_ids: BTreeMap::new(),
+            next_batch_id: 1,
+            next_boundary_id: 1,
+            node_batch_map: BTreeMap::new(),
+            boundary_producer_batch: BTreeMap::new(),
+            deferred_read_locals: Vec::new(),
+        }
+    }
+
+    fn default_chain(&self) -> Chain {
+        self.workspace
+            .base_currency
+            .map_or(Chain::EthereumMainnet, |a| a.chain)
+    }
+
+    fn eval_ssa(
+        &mut self,
+        arena: &AstArena,
+        expr_id: ExprId,
+        default_chain: Chain,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<TypedValue> {
+        let mut sink = SsaEvalSink {
+            graph: &mut self.graph,
+            default_chain,
+        };
+        eval_expr_ssa(arena, expr_id, &self.env, &mut sink, diagnostics)
+    }
+
+    fn alloc_batch_id(&mut self, chain: Chain, batch_name: &str) -> BatchId {
+        let key = (chain, batch_name.to_owned());
+        if let Some(&id) = self.batch_ids.get(&key) {
+            return id;
+        }
+        let id = BatchId(self.next_batch_id);
+        self.next_batch_id = self.next_batch_id.saturating_add(1);
+        self.batch_ids.insert(key, id);
+        id
+    }
+
+    fn alloc_boundary_id(&mut self, producer_batch: BatchId) -> BoundaryId {
+        let id = BoundaryId(self.next_boundary_id);
+        self.next_boundary_id = self.next_boundary_id.saturating_add(1);
+        self.boundary_producer_batch.insert(id, producer_batch);
+        id
+    }
+
+    fn default_metamorphic_policy(&self) -> MetamorphicPolicy {
+        if self
+            .mandates
+            .values()
+            .any(|m| m.metamorphic == MetamorphicPolicy::AllowExplicitlyWaived)
+        {
+            MetamorphicPolicy::AllowExplicitlyWaived
+        } else {
+            MetamorphicPolicy::RejectSelfDestruct
+        }
+    }
+
+    fn compute_combined_mandate_hash(&self) -> B256 {
+        let mut w = CanonicalWriter::new("hpm.dev/v1/program-mandates");
+        w.write_u32(u32::try_from(self.mandates.len()).unwrap_or(u32::MAX));
+        for (name, mandate) in &self.mandates {
+            w.write_str(name).write_b256(mandate.canonical_hash());
+        }
+        w.finalize()
+    }
+
+    fn collect_assets_in_arena(&mut self, arena: &AstArena, diagnostics: &mut DiagnosticEnvelope) {
+        for &bid in &arena.top_blocks {
+            if let Some(block) = arena.get_block(bid)
+                && block.kind == BlockKind::Asset
+            {
+                self.compile_asset_block(arena, block, None, diagnostics);
+            }
+        }
+    }
+
+    fn compile_asset_block(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        prefix: Option<&str>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let Some((raw_name, label_span)) = require_single_label(arena, block, "asset", diagnostics)
+        else {
+            return;
+        };
+        let name = prefix_name(prefix, raw_name);
+        check_allowed_attributes(
+            arena,
+            block,
+            &format!("asset \"{name}\""),
+            allowed_attrs_for_block(BlockKind::Asset),
+            diagnostics,
+        );
+        if let Some(prev) = self.env.assets.get(&name) {
+            diagnostics.push(duplicate_decl_diag("asset", &name, label_span, prev.span));
+            return;
+        }
+
+        let chain = attr_string(arena, block, "chain", &self.env, diagnostics)
+            .and_then(|(s, sp)| parse_chain_slug(&s, sp, diagnostics));
+        let decimals = parse_asset_decimals(arena, block, &name, &self.env, diagnostics);
+        let asset_mode = if arena
+            .find_attr(block, "native")
+            .and_then(|a| eval_expr(arena, a.value, &self.env, diagnostics))
+            .is_some_and(|v| matches!(v.as_const(), Some(ConstValue::Bool(true))))
+        {
+            AssetDeclMode::Native
+        } else {
+            AssetDeclMode::Token
+        };
+        let addr_opt = parse_asset_address(arena, block, &self.env, diagnostics);
+
+        if !validate_asset_required_attrs(arena, block, &name, asset_mode, diagnostics) {
+            return;
+        }
+
+        let (Some(chain), Some(decimals)) = (chain, decimals) else {
+            return;
+        };
+        let asset_id = match asset_mode {
+            AssetDeclMode::Native => AssetId::native(chain),
+            AssetDeclMode::Token => {
+                let Some(addr) = addr_opt else {
+                    return;
+                };
+                AssetId::erc20(chain, addr)
+            }
+        };
+
+        let symbol = attr_string(arena, block, "symbol", &self.env, diagnostics).map(|(s, _)| s);
+        let receipt_standard = if let Some((std_str, std_sp)) =
+            attr_string(arena, block, "receipt_standard", &self.env, diagnostics)
+        {
+            parse_receipt_standard(&std_str, std_sp, diagnostics)
+                .unwrap_or(ReceiptStandard::Erc20Fungible)
+        } else if asset_mode == AssetDeclMode::Native {
+            ReceiptStandard::Native
+        } else {
+            ReceiptStandard::Erc20Fungible
+        };
+
+        self.env.assets.insert(
+            name.clone(),
+            AssetDef {
+                name,
+                asset_id,
+                decimals,
+                symbol,
+                receipt_standard,
+                span: block.span,
+            },
+        );
+    }
+
+    fn compile_workspace_and_mandates(
+        &mut self,
+        arenas: &[AstArena],
+        blocks: &[ScheduledBlock],
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let mut workspace_state = WorkspacePresence::Unseen;
+        for sb in blocks {
+            let Some(arena) = arenas.get(sb.arena_idx) else {
+                continue;
+            };
+            let Some(block) = arena.get_block(sb.block_id) else {
+                continue;
+            };
+            match block.kind {
+                BlockKind::Workspace | BlockKind::Portfolio => {
+                    self.compile_workspace_block(arena, block, &mut workspace_state, diagnostics);
+                }
+                BlockKind::RiskMandate => {
+                    self.compile_risk_mandate_block(arena, block, diagnostics);
+                }
+                BlockKind::Unknown(sym) => {
+                    let bad_kw = arena.resolve(sym).unwrap_or("<unknown>");
+                    diagnostics.push(
+                        Diagnostic::new(
+                            DiagCode::E1001,
+                            format!("unknown top-level block `{bad_kw}`"),
+                        )
+                        .with_span(block.ident_span)
+                        .with_label(DiagnosticLabel {
+                            span: block.ident_span,
+                            message: format!("`{bad_kw}` is not a valid HPM block keyword"),
+                            is_primary: true,
+                        }),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn compile_workspace_block(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        workspace_state: &mut WorkspacePresence,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let kw = arena.resolve(block.ident).unwrap_or("workspace");
+        let Some((name, label_span)) = require_single_label(arena, block, kw, diagnostics) else {
+            return;
+        };
+        check_allowed_attributes(
+            arena,
+            block,
+            &format!("{kw} \"{name}\""),
+            allowed_attrs_for_block(block.kind),
+            diagnostics,
+        );
+        if *workspace_state == WorkspacePresence::Seen {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E2001,
+                    format!("duplicate `{kw}` / `workspace` block `{name}`"),
+                )
+                .with_span(label_span),
+            );
+            return;
+        }
+        *workspace_state = WorkspacePresence::Seen;
+        self.workspace.name = name.to_owned();
+        if let Some((ver, _)) = attr_string(arena, block, "schema_version", &self.env, diagnostics)
+        {
+            self.workspace.schema_version = ver;
+        }
+        if let Some((backend_s, sp)) =
+            attr_string(arena, block, "default_backend", &self.env, diagnostics)
+            && let Some(target) = parse_execution_target(&backend_s, sp, diagnostics)
+        {
+            self.workspace.default_backend = target;
+        }
+        if let Some((strat_s, sp)) =
+            attr_string(arena, block, "async_strategy", &self.env, diagnostics)
+        {
+            match strat_s.as_str() {
+                "parallel_pre_async" => {
+                    self.workspace.async_strategy = AsyncExecutionStrategy::ParallelPreAsync;
+                }
+                "sequential_source_first" => {
+                    self.workspace.async_strategy = AsyncExecutionStrategy::SequentialSourceFirst;
+                }
+                other => {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            DiagCode::E3004,
+                            format!("unknown `async_strategy` `{other}`"),
+                        )
+                        .with_span(sp),
+                    );
+                }
+            }
+        }
+        if let Some(bc_attr) = arena.find_attr(block, "base_currency")
+            && let Some(val) = eval_expr(arena, bc_attr.value, &self.env, diagnostics)
+        {
+            if let Some(ConstValue::AssetRef { asset_id, .. }) = val.as_const() {
+                self.workspace.base_currency = Some(*asset_id);
+            } else {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E3004,
+                        "`base_currency` must evaluate to a declared `asset.<name>` reference",
+                    )
+                    .with_span(val.span),
+                );
+            }
+        }
+        if let Some(addr) =
+            parse_optional_address_attr(arena, block, "owner", &self.env, diagnostics)
+        {
+            self.workspace.default_owner = Some(addr);
+        }
+    }
+
+    fn compile_risk_mandate_block(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let Some((name, label_span)) =
+            require_single_label(arena, block, "risk_mandate", diagnostics)
+        else {
+            return;
+        };
+        check_allowed_attributes(
+            arena,
+            block,
+            &format!("risk_mandate \"{name}\""),
+            allowed_attrs_for_block(BlockKind::RiskMandate),
+            diagnostics,
+        );
+        if let Some(&prev) = self.mandate_spans.get(name) {
+            diagnostics.push(duplicate_decl_diag("risk_mandate", name, label_span, prev));
+            return;
+        }
+
+        let chains = parse_mandate_chains(arena, block, &self.env, diagnostics);
+        let protocols = parse_mandate_protocols(arena, block, &self.env, diagnostics);
+        let max_slippage_bps = attr_bps(arena, block, "max_slippage_bps", &self.env, diagnostics)
+            .unwrap_or_else(|| Bps::new(50).unwrap_or(Bps::ZERO));
+        let max_drain_bps = attr_bps(arena, block, "max_drain_bps", &self.env, diagnostics)
+            .unwrap_or_else(|| Bps::new(100).unwrap_or(Bps::ZERO));
+        let mode = parse_mandate_mode(arena, block, &self.env, diagnostics);
+        let raw_calldata = if attr_bool(arena, block, "allow_raw_calldata", &self.env, diagnostics)
+            == Some(true)
+        {
+            RawCalldataPolicy::Allowed
+        } else {
+            RawCalldataPolicy::Disallowed
+        };
+        let metamorphic =
+            if attr_bool(arena, block, "allow_metamorphic", &self.env, diagnostics) == Some(true) {
+                MetamorphicPolicy::AllowExplicitlyWaived
+            } else {
+                MetamorphicPolicy::RejectSelfDestruct
+            };
+
+        let Some(health) = parse_mandate_health(arena, block, name, &self.env, diagnostics) else {
+            return;
+        };
+
+        self.mandate_spans.insert(name.to_owned(), block.span);
+        self.mandates.insert(
+            name.to_owned(),
+            RiskMandate {
+                name: name.to_owned(),
+                chains,
+                protocols,
+                max_slippage_bps,
+                max_drain_bps,
+                health,
+                mode,
+                raw_calldata,
+                metamorphic,
+            },
+        );
+    }
+
+    fn compile_inputs(
+        &mut self,
+        arenas: &[AstArena],
+        blocks: &[ScheduledBlock],
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        for sb in blocks {
+            let Some(arena) = arenas.get(sb.arena_idx) else {
+                continue;
+            };
+            let Some(block) = arena.get_block(sb.block_id) else {
+                continue;
+            };
+            if !matches!(block.kind, BlockKind::Input | BlockKind::Var) {
+                continue;
+            }
+            self.compile_single_input(arena, block, sb, diagnostics);
+        }
+    }
+
+    fn compile_single_input(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        sb: &ScheduledBlock,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let kw = arena.resolve(block.ident).unwrap_or("input");
+        let Some((raw_name, label_span)) = require_single_label(arena, block, kw, diagnostics)
+        else {
+            return;
+        };
+        let name = prefix_name(sb.instance_prefix.as_deref(), raw_name);
+        check_allowed_attributes(
+            arena,
+            block,
+            &format!("{kw} \"{name}\""),
+            allowed_attrs_for_block(block.kind),
+            diagnostics,
+        );
+        if let Some(prev) = self.env.inputs.get(&name) {
+            diagnostics.push(duplicate_decl_diag(kw, &name, label_span, prev.span));
+            return;
+        }
+
+        let Some((type_str, sp)) = attr_string(arena, block, "type", &self.env, diagnostics) else {
+            diagnostics.push(missing_attr_diag(
+                "type",
+                &format!("{kw} \"{name}\""),
+                block.ident_span,
+            ));
+            return;
+        };
+        let Some(declared_ty) = parse_input_type_expr(&type_str, sp, &self.env, diagnostics) else {
+            return;
+        };
+
+        if let Some(bound_raw) = self.options.input_bindings.get(&name) {
+            if let Some(val) =
+                parse_bound_input_value(bound_raw, declared_ty, label_span, &self.env, diagnostics)
+            {
+                self.env.inputs.insert(name, val);
+            }
+            return;
+        }
+
+        if let Some(tpl_bound) = sb.param_bindings.get(raw_name) {
+            if check_type_compat(
+                declared_ty,
+                tpl_bound.ty,
+                label_span,
+                tpl_bound.span,
+                diagnostics,
+            ) {
+                self.env.inputs.insert(name, tpl_bound.clone());
+            }
+            return;
+        }
+
+        if let Some(def_attr) = arena.find_attr(block, "default") {
+            if let Some(val) = eval_expr(arena, def_attr.value, &self.env, diagnostics)
+                && check_type_compat(declared_ty, val.ty, label_span, val.span, diagnostics)
+            {
+                self.env.inputs.insert(name, val);
+            }
+            return;
+        }
+
+        self.emit_unbound_input_param(kw, name, declared_ty, label_span, block.span, diagnostics);
+    }
+
+    fn emit_unbound_input_param(
+        &mut self,
+        kw: &str,
+        name: String,
+        declared_ty: IrType,
+        label_span: SourceSpan,
+        block_span: SourceSpan,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let diag_code = match self.options.mode {
+            CompileMode::Check => DiagCode::W2005,
+            CompileMode::Plan => DiagCode::E2006,
+        };
+        diagnostics.push(
+            Diagnostic::new(
+                diag_code,
+                format!("unbound {kw} parameter `{name}` (no default and no CLI binding)"),
+            )
+            .with_span(label_span)
+            .with_label(DiagnosticLabel {
+                span: label_span,
+                message: "parameter remains symbolic ParamHole until bound".to_owned(),
+                is_primary: true,
+            })
+            .with_help(format!(
+                "supply `--var {name}=<value>` or add a `default` attribute"
+            )),
+        );
+
+        let chain = self
+            .workspace
+            .base_currency
+            .map_or(Chain::EthereumMainnet, |a| a.chain);
+        if let Ok(nid) = self.graph.push_node(IrNode {
+            id: NodeId(0),
+            label: format!("param.{name}"),
+            chain,
+            op: IrOp::ParamHole { name: name.clone() },
+            inputs: SmallVec::new(),
+            outputs: SmallVec::new(),
+            stage: Stage::Const,
+            availability: Availability::Const,
+            effects: EffectSet::from_bits(EffectSet::PURE),
+            custody: None,
+            resources: SmallVec::new(),
+            entitlements: SmallVec::new(),
+            source_span: Some(block_span),
+        }) && let Ok(vid) =
+            self.graph
+                .push_value(nid, declared_ty, Stage::Const, Availability::Const)
+        {
+            self.env.inputs.insert(
+                name.clone(),
+                TypedValue {
+                    payload: EvalPayload::ParamHole {
+                        name,
+                        value_id: vid,
+                    },
+                    ty: declared_ty,
+                    stage: Stage::Const,
+                    availability: Availability::Const,
+                    effects: EffectSet::from_bits(EffectSet::PURE),
+                    span: label_span,
+                },
+            );
+        }
+    }
+
+    fn compile_locals(
+        &mut self,
+        arenas: &[AstArena],
+        blocks: &[ScheduledBlock],
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let pending = collect_pending_locals(arenas, blocks, diagnostics);
+        let names: Vec<String> = pending.keys().cloned().collect();
+        let mut deps_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for name in &names {
+            if let Some(item) = pending.get(name)
+                && let Some(arena) = arenas.get(item.arena_idx)
+            {
+                let mut refs = Vec::new();
+                collect_local_refs(arena, item.expr_id, &mut refs);
+                refs.sort();
+                refs.dedup();
+                deps_map.insert(name.clone(), refs);
+            }
+        }
+
+        let mut visit: BTreeMap<String, LocalVisit> = BTreeMap::new();
+        let mut order: Vec<String> = Vec::new();
+        let mut stack: Vec<String> = Vec::new();
+        let span_map: BTreeMap<String, SourceSpan> = pending
+            .iter()
+            .map(|(k, v)| (k.clone(), v.key_span))
+            .collect();
+
+        for name in &names {
+            if !visit.contains_key(name) {
+                dfs_locals(
+                    name,
+                    &deps_map,
+                    &span_map,
+                    &mut visit,
+                    &mut stack,
+                    &mut order,
+                    diagnostics,
+                );
+            }
+        }
+
+        let default_chain = self.default_chain();
+        let mut deferred_names: BTreeSet<String> = BTreeSet::new();
+        for name in order {
+            let Some(item) = pending.get(&name) else {
+                continue;
+            };
+            let Some(arena) = arenas.get(item.arena_idx) else {
+                continue;
+            };
+            let depends_on_deferred = deps_map
+                .get(&name)
+                .is_some_and(|ds| ds.iter().any(|d| deferred_names.contains(d)));
+            if expr_references_read(arena, item.expr_id) || depends_on_deferred {
+                deferred_names.insert(name.clone());
+                self.deferred_read_locals.push(DeferredLocal {
+                    name,
+                    arena_idx: item.arena_idx,
+                    expr_id: item.expr_id,
+                    param_bindings: item.param_bindings.clone(),
+                });
+                continue;
+            }
+            let prev_bindings =
+                core::mem::replace(&mut self.env.bindings, item.param_bindings.clone());
+            if let Some(val) = self.eval_ssa(arena, item.expr_id, default_chain, diagnostics) {
+                self.env.locals.insert(name, val);
+            }
+            self.env.bindings = prev_bindings;
+        }
+    }
+
+    fn flush_deferred_read_locals(
+        &mut self,
+        arenas: &[AstArena],
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        if self.deferred_read_locals.is_empty() {
+            return;
+        }
+        let deferred = core::mem::take(&mut self.deferred_read_locals);
+        let default_chain = self.default_chain();
+        for item in deferred {
+            let Some(arena) = arenas.get(item.arena_idx) else {
+                continue;
+            };
+            let prev_bindings = core::mem::replace(&mut self.env.bindings, item.param_bindings);
+            if let Some(val) = self.eval_ssa(arena, item.expr_id, default_chain, diagnostics) {
+                self.env.locals.insert(item.name, val);
+            }
+            self.env.bindings = prev_bindings;
+        }
+    }
+
+    fn compile_contracts(
+        &mut self,
+        arenas: &[AstArena],
+        blocks: &[ScheduledBlock],
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let ctx = ContractResolveCtx {
+            registry: self.registry,
+            contracts_dir: self.options.contracts_dir.as_deref(),
+            metamorphic_policy: self.default_metamorphic_policy(),
+        };
+
+        for sb in blocks {
+            let Some(arena) = arenas.get(sb.arena_idx) else {
+                continue;
+            };
+            let Some(block) = arena.get_block(sb.block_id) else {
+                continue;
+            };
+            if block.kind != BlockKind::Contract {
+                continue;
+            }
+            let prev_bindings =
+                core::mem::replace(&mut self.env.bindings, sb.param_bindings.clone());
+            let compiled = compile_contract_block(arena, block, &self.env, &ctx, diagnostics);
+            self.env.bindings = prev_bindings;
+
+            if let Some(mut c) = compiled {
+                c.alias = prefix_name(sb.instance_prefix.as_deref(), &c.alias);
+                if let Some(prev) = self.contracts.get(&c.alias) {
+                    diagnostics.push(duplicate_decl_diag("contract", &c.alias, c.span, prev.span));
+                } else {
+                    self.contracts.insert(c.alias.clone(), c);
+                }
+            }
+        }
+    }
+
+    fn compile_positions(
+        &mut self,
+        arenas: &[AstArena],
+        blocks: &[ScheduledBlock],
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let mut raw_positions: Vec<RawPosition> = Vec::new();
+        let mut seen: BTreeMap<String, SourceSpan> = BTreeMap::new();
+
+        for sb in blocks {
+            let Some(arena) = arenas.get(sb.arena_idx) else {
+                continue;
+            };
+            let Some(block) = arena.get_block(sb.block_id) else {
+                continue;
+            };
+            if block.kind != BlockKind::Position {
+                continue;
+            }
+            if let Some(raw) = self.parse_position_block(arena, block, sb, &mut seen, diagnostics) {
+                raw_positions.push(raw);
+            }
+        }
+
+        self.validate_position_forest(&raw_positions, diagnostics);
+    }
+
+    fn parse_position_block(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        sb: &ScheduledBlock,
+        seen: &mut BTreeMap<String, SourceSpan>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<RawPosition> {
+        let (raw_name, label_span) = require_single_label(arena, block, "position", diagnostics)?;
+        let name = prefix_name(sb.instance_prefix.as_deref(), raw_name);
+        check_allowed_attributes(
+            arena,
+            block,
+            &format!("position \"{name}\""),
+            allowed_attrs_for_block(BlockKind::Position),
+            diagnostics,
+        );
+        if let Some(&prev) = seen.get(&name) {
+            diagnostics.push(duplicate_decl_diag("position", &name, label_span, prev));
+            return None;
+        }
+
+        let prev_bindings = core::mem::replace(&mut self.env.bindings, sb.param_bindings.clone());
+        let parsed = self.extract_position_fields(arena, block, &name, sb, diagnostics);
+        self.env.bindings = prev_bindings;
+
+        let raw = parsed?;
+        validate_position_chain_alignment(&raw, diagnostics);
+        seen.insert(raw.name.clone(), label_span);
+        self.env.positions.insert(
+            raw.name.clone(),
+            (raw.receipt_asset, raw.receipt_standard, block.span),
+        );
+        Some(raw)
+    }
+
+    fn extract_position_fields(
+        &self,
+        arena: &AstArena,
+        block: &BlockNode,
+        name: &str,
+        sb: &ScheduledBlock,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<RawPosition> {
+        let chain = attr_string(arena, block, "chain", &self.env, diagnostics)
+            .and_then(|(s, sp)| parse_chain_slug(&s, sp, diagnostics));
+        if arena.find_attr(block, "chain").is_none() {
+            diagnostics.push(missing_attr_diag(
+                "chain",
+                &format!("position \"{name}\""),
+                block.ident_span,
+            ));
+        }
+
+        let owner = resolve_owner_attr(
+            arena,
+            block,
+            &self.env,
+            self.workspace.default_owner,
+            diagnostics,
+        );
+        let protocol = attr_string(arena, block, "protocol", &self.env, diagnostics)
+            .and_then(|(s, sp)| parse_protocol_slug(&s, sp, diagnostics));
+        let underlying_protocol =
+            attr_string(arena, block, "underlying_proto", &self.env, diagnostics)
+                .and_then(|(s, sp)| parse_protocol_slug(&s, sp, diagnostics));
+
+        let base_currency =
+            resolve_asset_attr(arena, block, "base_currency", &self.env, diagnostics)
+                .map(|(a, _)| a)
+                .or(self.workspace.base_currency);
+        if base_currency.is_none() {
+            diagnostics.push(missing_attr_diag(
+                "base_currency",
+                &format!("position \"{name}\""),
+                block.ident_span,
+            ));
+        }
+
+        let receipt_asset_res =
+            resolve_asset_attr(arena, block, "receipt_asset", &self.env, diagnostics);
+        if arena.find_attr(block, "receipt_asset").is_none() {
+            diagnostics.push(missing_attr_diag(
+                "receipt_asset",
+                &format!("position \"{name}\""),
+                block.ident_span,
+            ));
+        }
+
+        let layer_kind = attr_string(arena, block, "layer_kind", &self.env, diagnostics)
+            .map_or_else(|| "position".to_owned(), |(s, _)| s);
+        let receipt_standard = resolve_position_receipt_standard(
+            arena,
+            block,
+            protocol,
+            receipt_asset_res,
+            &self.env,
+            diagnostics,
+        );
+        let pool_address =
+            parse_optional_address_attr(arena, block, "pool_address", &self.env, diagnostics);
+        let parent_name = arena
+            .find_attr(block, "parent")
+            .and_then(|a| extract_position_ref_name(arena, a.value, diagnostics))
+            .map(|(p, sp)| (prefix_name(sb.instance_prefix.as_deref(), &p), sp));
+
+        let (Some(chain), Some(base_currency), Some((receipt_asset, _))) =
+            (chain, base_currency, receipt_asset_res)
+        else {
+            return None;
+        };
+
+        Some(RawPosition {
+            name: name.to_owned(),
+            parent_name,
+            chain,
+            owner,
+            protocol,
+            underlying_protocol,
+            base_currency,
+            layer_kind,
+            receipt_standard,
+            receipt_asset,
+            pool_address,
+            span: block.span,
+        })
+    }
+
+    fn validate_position_forest(
+        &mut self,
+        raw_positions: &[RawPosition],
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let by_name: BTreeMap<String, usize> = raw_positions
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.name.clone(), i))
+            .collect();
+
+        for pos in raw_positions {
+            let depth = compute_position_depth(pos, raw_positions, &by_name, diagnostics);
+
+            if let Some((ref parent_name, parent_ref_span)) = pos.parent_name
+                && let Some(&p_idx) = by_name.get(parent_name)
+                && let Some(parent_pos) = raw_positions.get(p_idx)
+                && let Some(child_proto) = pos.protocol
+                && protocol_requires_fungible_input(child_proto)
+                && parent_pos.receipt_standard == ReceiptStandard::Erc721Nft
+            {
+                diagnostics.push(incompatible_receipt_standard_diag(
+                    &pos.name,
+                    child_proto,
+                    &parent_pos.name,
+                    parent_pos.receipt_standard,
+                    parent_ref_span,
+                    parent_pos.span,
+                ));
+            }
+
+            let Ok(id) = PositionId::new(pos.name.as_str()) else {
+                continue;
+            };
+            let parent = pos
+                .parent_name
+                .as_ref()
+                .and_then(|(n, _)| PositionId::new(n.as_str()).ok());
+            let custody_root =
+                compute_custody_root(&pos.name, pos.chain, pos.owner, pos.receipt_asset);
+
+            let compiled = CompiledPosition {
+                id,
+                parent,
+                layer_depth: depth,
+                chain: pos.chain,
+                owner: pos.owner,
+                protocol: pos.protocol,
+                underlying_protocol: pos.underlying_protocol,
+                base_currency: pos.base_currency,
+                layer_kind: pos.layer_kind.clone(),
+                receipt_standard: pos.receipt_standard,
+                receipt_asset: pos.receipt_asset,
+                pool_address: pos.pool_address,
+                custody_root,
+                span: pos.span,
+            };
+            self.positions_by_name
+                .insert(pos.name.clone(), compiled.clone());
+            self.positions_ordered.push(compiled);
+        }
+    }
+
+    fn compile_reads_actions_and_outputs(
+        &mut self,
+        arenas: &[AstArena],
+        blocks: &[ScheduledBlock],
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        // Compile all `read` blocks first (Stage 2), then actions (Stage 3), then `output`s.
+        // Wait: preserve source order for actions AND allow reads that wrongly reference a prior
+        // action to trigger `E4003` cleanly!
+        for sb in blocks {
+            let Some(arena) = arenas.get(sb.arena_idx) else {
+                continue;
+            };
+            let Some(block) = arena.get_block(sb.block_id) else {
+                continue;
+            };
+            let prev_bindings =
+                core::mem::replace(&mut self.env.bindings, sb.param_bindings.clone());
+            match block.kind {
+                BlockKind::Read => {
+                    self.compile_read_block(
+                        arena,
+                        block,
+                        sb.instance_prefix.as_deref(),
+                        diagnostics,
+                    );
+                }
+                BlockKind::Action(kind) => {
+                    self.flush_deferred_read_locals(arenas, diagnostics);
+                    self.compile_action_block(
+                        arena,
+                        block,
+                        kind,
+                        sb.instance_prefix.as_deref(),
+                        diagnostics,
+                    );
+                }
+                BlockKind::Output => {
+                    self.flush_deferred_read_locals(arenas, diagnostics);
+                    self.compile_output_block(arena, block, diagnostics);
+                }
+                _ => {}
+            }
+            self.env.bindings = prev_bindings;
+        }
+        self.flush_deferred_read_locals(arenas, diagnostics);
+    }
+
+    fn compile_read_block(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        prefix: Option<&str>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let Some((raw_name, label_span)) = require_single_label(arena, block, "read", diagnostics)
+        else {
+            return;
+        };
+        let name = prefix_name(prefix, raw_name);
+        check_allowed_attributes(
+            arena,
+            block,
+            &format!("read \"{name}\""),
+            allowed_attrs_for_block(BlockKind::Read),
+            diagnostics,
+        );
+        if let Some(prev) = self.env.reads.get(&name) {
+            diagnostics.push(duplicate_decl_diag(
+                "read",
+                &name,
+                label_span,
+                prev.producer_span,
+            ));
+            return;
+        }
+
+        let chain = attr_string(arena, block, "chain", &self.env, diagnostics)
+            .and_then(|(s, sp)| parse_chain_slug(&s, sp, diagnostics));
+        let max_staleness = attr_u64(arena, block, "max_staleness_blocks", &self.env, diagnostics)
+            .map_or(2, |(n, _)| n);
+
+        let Some((contract, method_name, name_span, args)) =
+            self.parse_namespaced_call_attr(arena, block, "read", &name, diagnostics)
+        else {
+            return;
+        };
+
+        let effective_chain = chain.unwrap_or(contract.chain);
+        if contract.chain != effective_chain {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3020,
+                    format!(
+                        "`read \"{name}\"` declares chain `{effective_chain}`, but contract `{}` lives on `{}`",
+                        contract.alias, contract.chain
+                    ),
+                )
+                .with_span(block.span),
+            );
+            return;
+        }
+
+        let Some(eval_args) = self.eval_read_args(arena, args, &name, effective_chain, diagnostics)
+        else {
+            return;
+        };
+
+        let Some(resolved) = resolve_abi_call(
+            &contract,
+            &method_name,
+            &eval_args.arg_types,
+            &eval_args.arg_spans,
+            CallContext::ReadOnly,
+            name_span,
+            diagnostics,
+        ) else {
+            return;
+        };
+
+        let out_ty = resolved.outputs.first().copied().unwrap_or(IrType::Uint256);
+        self.emit_read_node(EmitReadNodeArgs {
+            name,
+            chain: effective_chain,
+            target: contract.address,
+            selector: resolved.selector,
+            max_staleness,
+            out_ty,
+            input_vids: eval_args.input_vids,
+            span: block.span,
+        });
+    }
+
+    fn eval_read_args(
+        &mut self,
+        arena: &AstArena,
+        args: crate::ast::RangeSlice,
+        read_name: &str,
+        chain: Chain,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<EvalReadArgs> {
+        let mut arg_types: SmallVec<[IrType; 4]> = SmallVec::new();
+        let mut arg_spans: SmallVec<[SourceSpan; 4]> = SmallVec::new();
+        let mut input_vids: SmallVec<[ValueId; 4]> = SmallVec::new();
+
+        for &arg_id in arena.expr_list(args) {
+            let val = self.eval_ssa(arena, arg_id, chain, diagnostics)?;
+            if val.stage == Stage::Transaction {
+                diagnostics.push(read_on_tx_diag(read_name, &val));
+                return None;
+            }
+            arg_types.push(val.ty);
+            arg_spans.push(val.span);
+            if let Some(vid) = self.materialize_input_value(&val, chain, diagnostics) {
+                input_vids.push(vid);
+            }
+        }
+        Some(EvalReadArgs {
+            arg_types,
+            arg_spans,
+            input_vids,
+        })
+    }
+
+    fn emit_read_node(&mut self, args: EmitReadNodeArgs) {
+        let snapshot_id = compute_snapshot_id(&args.name, args.chain, args.target, args.selector);
+        let avail = Availability::Snapshot(snapshot_id);
+        let Ok(nid) = self.graph.push_node(IrNode {
+            id: NodeId(0),
+            label: format!("read.{}", args.name),
+            chain: args.chain,
+            op: IrOp::OffchainRead {
+                target: args.target,
+                selector: args.selector,
+                max_staleness_blocks: args.max_staleness,
+            },
+            inputs: args.input_vids.clone(),
+            outputs: SmallVec::new(),
+            stage: Stage::Snapshot,
+            availability: avail,
+            effects: EffectSet::from_bits(EffectSet::CHAIN_READ),
+            custody: None,
+            resources: SmallVec::new(),
+            entitlements: SmallVec::new(),
+            source_span: Some(args.span),
+        }) else {
+            return;
+        };
+
+        for vid in args.input_vids {
+            if let Some(v) = self.graph.get_value(vid) {
+                let _ = self
+                    .graph
+                    .push_edge(v.producer, nid, DependencyKind::SnapshotGuard);
+            }
+        }
+
+        if let Ok(vid) = self
+            .graph
+            .push_value(nid, args.out_ty, Stage::Snapshot, avail)
+        {
+            self.env.reads.insert(
+                args.name,
+                ActionOutputSlot {
+                    value_id: vid,
+                    ty: args.out_ty,
+                    stage: Stage::Snapshot,
+                    availability: avail,
+                    receipt_standard: None,
+                    producer_span: args.span,
+                },
+            );
+        }
+    }
+
+    fn parse_namespaced_call_attr(
+        &self,
+        arena: &AstArena,
+        block: &BlockNode,
+        block_verb: &str,
+        block_name: &str,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<(CompiledContract, String, SourceSpan, crate::ast::RangeSlice)> {
+        let Some(call_attr) = arena.find_attr(block, "call") else {
+            diagnostics.push(missing_attr_diag(
+                "call",
+                &format!("{block_verb} \"{block_name}\""),
+                block.ident_span,
+            ));
+            return None;
+        };
+        if check_legacy_string_call(arena, call_attr.value, diagnostics) {
+            return None;
+        }
+        let call_expr = arena.get_expr(call_attr.value)?;
+        let ExprKind::FuncCall {
+            ns: Some(ns_sym),
+            name: method_sym,
+            name_span,
+            args,
+        } = call_expr.kind
+        else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E1105,
+                    format!(
+                        "`{block_verb} \"{block_name}\".call` must use namespaced syntax `contract::method(...)`"
+                    ),
+                )
+                .with_span(call_expr.span),
+            );
+            return None;
+        };
+
+        let contract_alias = arena.resolve(ns_sym).unwrap_or("");
+        let method_name = arena.resolve(method_sym).unwrap_or("").to_owned();
+        let Some(contract) = self.contracts.get(contract_alias).cloned() else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E2002,
+                    format!(
+                        "`{block_verb} \"{block_name}\"` references unknown contract `{contract_alias}`"
+                    ),
+                )
+                .with_span(call_expr.span),
+            );
+            return None;
+        };
+        Some((contract, method_name, name_span, args))
+    }
+
+    fn compile_action_block(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        kind: ActionKind,
+        prefix: Option<&str>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let verb = kind.keyword();
+        let Some((raw_name, label_span)) = require_single_label(arena, block, verb, diagnostics)
+        else {
+            return;
+        };
+        let name = prefix_name(prefix, raw_name);
+        check_allowed_attributes(
+            arena,
+            block,
+            &format!("{verb} \"{name}\""),
+            allowed_attrs_for_block(BlockKind::Action(kind)),
+            diagnostics,
+        );
+        if let Some(&prev) = self.action_names_seen.get(&name) {
+            diagnostics.push(duplicate_decl_diag(verb, &name, label_span, prev));
+            return;
+        }
+        self.action_names_seen.insert(name.clone(), label_span);
+
+        let backend = attr_string(arena, block, "backend", &self.env, diagnostics)
+            .and_then(|(s, sp)| parse_execution_target(&s, sp, diagnostics))
+            .unwrap_or(self.workspace.default_backend);
+        let explicit_batch = attr_string(arena, block, "atomic_batch", &self.env, diagnostics)
+            .or_else(|| attr_string(arena, block, "batch", &self.env, diagnostics))
+            .map(|(s, _)| s);
+
+        let ctx = ActionBuildCtx {
+            verb,
+            name: &name,
+            backend,
+            explicit_batch: explicit_batch.as_deref(),
+        };
+
+        match kind {
+            ActionKind::Swap => self.lower_swap(arena, block, &ctx, diagnostics),
+            ActionKind::Bridge => self.lower_bridge(arena, block, &ctx, diagnostics),
+            ActionKind::Deposit => self.lower_deposit(arena, block, &ctx, diagnostics),
+            ActionKind::Update => self.lower_update(arena, block, &ctx, diagnostics),
+            ActionKind::Withdraw => self.lower_withdraw(arena, block, &ctx, diagnostics),
+            ActionKind::Claim => self.lower_claim(arena, block, &ctx, diagnostics),
+            ActionKind::Borrow => self.lower_borrow(arena, block, &ctx, diagnostics),
+            ActionKind::Repay => self.lower_repay(arena, block, &ctx, diagnostics),
+            ActionKind::Call => self.lower_call(arena, block, &ctx, diagnostics),
+        }
+    }
+
+    fn lower_swap(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        ctx: &ActionBuildCtx<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let Some((chain, asset_in, asset_out)) =
+            parse_swap_assets(arena, block, ctx.name, &self.env, diagnostics)
+        else {
+            return;
+        };
+
+        let Some(amount_val) = self.eval_swap_amount(
+            arena,
+            block,
+            ctx.name,
+            chain,
+            asset_in,
+            asset_out,
+            diagnostics,
+        ) else {
+            return;
+        };
+
+        let Some(effects) = resolve_swap_router_effects(
+            arena,
+            block,
+            ctx.name,
+            self.options.external_quotes,
+            &self.env,
+            diagnostics,
+        ) else {
+            return;
+        };
+
+        let explicit_slip =
+            attr_bps_with_span(arena, block, "max_slippage_bps", &self.env, diagnostics).or_else(
+                || attr_bps_with_span(arena, block, "slippage_bps", &self.env, diagnostics),
+            );
+        let MandateCheckOutcome::Allowed {
+            max_slippage_bps: mandate_cap,
+        } = self.enforce_action_mandate(
+            arena,
+            block,
+            ActionMandateCheck::new(ctx.verb, ctx.name, chain).with_slippage(explicit_slip),
+            diagnostics,
+        )
+        else {
+            return;
+        };
+        let max_slippage_bps =
+            explicit_slip.map_or_else(|| mandate_cap.unwrap_or(50), |(b, _)| b.raw());
+
+        let batch_id = self.alloc_batch_id(chain, ctx.explicit_batch.unwrap_or("default"));
+        if !self.check_input_availability(&amount_val, batch_id, ctx, diagnostics) {
+            return;
+        }
+
+        let mut inputs = SmallVec::new();
+        if let Some(vid) = self.materialize_input_value(&amount_val, chain, diagnostics) {
+            inputs.push(vid);
+        }
+
+        let owner = self.workspace.default_owner.unwrap_or(Address::ZERO);
+        let mut resources = SmallVec::new();
+        resources.push(ResourceAccess {
+            key: ResourceKey::WalletBalance {
+                chain,
+                owner,
+                asset: asset_in,
+            },
+            mode: AccessMode::Write,
+        });
+        resources.push(ResourceAccess {
+            key: ResourceKey::NonceDomain {
+                chain,
+                sender: owner,
+            },
+            mode: AccessMode::Write,
+        });
+
+        let Some(nid) = self.emit_action_node(
+            EmitActionNodeArgs {
+                label: format!("swap.{}", ctx.name),
+                chain,
+                batch_id,
+                op: IrOp::Swap {
+                    asset_in,
+                    asset_out,
+                    max_slippage_bps,
+                },
+                inputs,
+                effects,
+                custody: Some(CustodyDomain {
+                    chain,
+                    owner,
+                    scope_tag: "eoa".to_owned(),
+                }),
+                resources,
+                entitlements: SmallVec::new(),
+                span: block.span,
+            },
+            diagnostics,
+        ) else {
+            return;
+        };
+
+        self.register_swap_outputs(ctx.name, nid, batch_id, asset_out, block.span);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "evaluates mutually exclusive swap amount_in/amount_out and validates economic unit"
+    )]
+    fn eval_swap_amount(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        name: &str,
+        chain: Chain,
+        asset_in: AssetId,
+        asset_out: AssetId,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<TypedValue> {
+        let in_attr = arena.find_attr(block, "amount_in");
+        let out_attr = arena.find_attr(block, "amount_out");
+        let (amount_attr, expected_asset) = match (in_attr, out_attr) {
+            (Some(_), Some(out_a)) => {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E1004,
+                        format!("swap \"{name}\" cannot specify both `amount_in` and `amount_out`"),
+                    )
+                    .with_span(out_a.span),
+                );
+                return None;
+            }
+            (Some(a), None) => (a, asset_in),
+            (None, Some(a)) => (a, asset_out),
+            (None, None) => {
+                diagnostics.push(missing_attr_diag(
+                    "amount_in` or `amount_out",
+                    &format!("swap \"{name}\""),
+                    block.ident_span,
+                ));
+                return None;
+            }
+        };
+        let amount_val = self.eval_ssa(arena, amount_attr.value, chain, diagnostics)?;
+        if !check_quantity_asset(&amount_val, expected_asset, block.ident_span, diagnostics) {
+            return None;
+        }
+        Some(amount_val)
+    }
+
+    fn register_swap_outputs(
+        &mut self,
+        name: &str,
+        nid: NodeId,
+        batch_id: BatchId,
+        asset_out: AssetId,
+        span: SourceSpan,
+    ) {
+        let out_ty = IrType::Quantity { asset: asset_out };
+        self.register_action_output(ActionOutputSpec {
+            verb: "swap",
+            action_name: name,
+            output_name: "amount_out",
+            producer: nid,
+            ty: out_ty,
+            availability: Availability::InTx(batch_id),
+            receipt_standard: None,
+            producer_span: span,
+        });
+        let boundary = self.alloc_boundary_id(batch_id);
+        let after_receipt = Availability::AfterReceipt(boundary);
+        self.register_action_output(ActionOutputSpec {
+            verb: "swap",
+            action_name: name,
+            output_name: "event_amount_out",
+            producer: nid,
+            ty: out_ty,
+            availability: after_receipt,
+            receipt_standard: None,
+            producer_span: span,
+        });
+        self.register_action_output(ActionOutputSpec {
+            verb: "swap",
+            action_name: name,
+            output_name: "balance_delta",
+            producer: nid,
+            ty: out_ty,
+            availability: after_receipt,
+            receipt_standard: None,
+            producer_span: span,
+        });
+    }
+
+    fn lower_bridge(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        ctx: &ActionBuildCtx<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let Some(ep) = parse_bridge_endpoints(arena, block, ctx.name, &self.env, diagnostics)
+        else {
+            return;
+        };
+        let Some(amount_attr) = arena.find_attr(block, "amount") else {
+            diagnostics.push(missing_attr_diag(
+                "amount",
+                &format!("bridge \"{}\"", ctx.name),
+                block.ident_span,
+            ));
+            return;
+        };
+        let Some(amount_val) = self.eval_ssa(arena, amount_attr.value, ep.src_chain, diagnostics)
+        else {
+            return;
+        };
+        if !check_quantity_asset(&amount_val, ep.asset_in, block.ident_span, diagnostics) {
+            return;
+        }
+
+        let protocol = attr_string(arena, block, "protocol", &self.env, diagnostics)
+            .and_then(|(s, sp)| parse_protocol_slug(&s, sp, diagnostics))
+            .unwrap_or(ProtocolId::AcrossV3);
+
+        if matches!(
+            self.enforce_action_mandate(
+                arena,
+                block,
+                ActionMandateCheck::new(ctx.verb, ctx.name, ep.src_chain).with_protocol(protocol),
+                diagnostics,
+            ),
+            MandateCheckOutcome::Denied
+        ) || matches!(
+            self.enforce_action_mandate(
+                arena,
+                block,
+                ActionMandateCheck::new(ctx.verb, ctx.name, ep.dst_chain).with_protocol(protocol),
+                diagnostics,
+            ),
+            MandateCheckOutcome::Denied
+        ) {
+            return;
+        }
+
+        let batch_id = self.alloc_batch_id(ep.src_chain, ctx.explicit_batch.unwrap_or("default"));
+        if !self.check_input_availability(&amount_val, batch_id, ctx, diagnostics) {
+            return;
+        }
+
+        let mut inputs = SmallVec::new();
+        if let Some(vid) = self.materialize_input_value(&amount_val, ep.src_chain, diagnostics) {
+            inputs.push(vid);
+        }
+
+        let owner = self.workspace.default_owner.unwrap_or(Address::ZERO);
+        let mut resources = SmallVec::new();
+        resources.push(ResourceAccess {
+            key: ResourceKey::WalletBalance {
+                chain: ep.src_chain,
+                owner,
+                asset: ep.asset_in,
+            },
+            mode: AccessMode::Write,
+        });
+
+        let Some(nid) = self.emit_action_node(
+            EmitActionNodeArgs {
+                label: format!("bridge.{}", ctx.name),
+                chain: ep.src_chain,
+                batch_id,
+                op: IrOp::Bridge {
+                    protocol,
+                    dest_chain: ep.dst_chain,
+                    asset_in: ep.asset_in,
+                    asset_out: ep.asset_out,
+                },
+                inputs,
+                effects: EffectSet::from_bits(EffectSet::BRIDGE_QUOTE | EffectSet::ONCHAIN_WRITE),
+                custody: Some(CustodyDomain {
+                    chain: ep.src_chain,
+                    owner,
+                    scope_tag: "eoa".to_owned(),
+                }),
+                resources,
+                entitlements: SmallVec::new(),
+                span: block.span,
+            },
+            diagnostics,
+        ) else {
+            return;
+        };
+
+        self.register_bridge_outputs(ctx.name, nid, batch_id, ep.asset_out, block.span);
+    }
+
+    fn register_bridge_outputs(
+        &mut self,
+        name: &str,
+        nid: NodeId,
+        batch_id: BatchId,
+        asset_out: AssetId,
+        span: SourceSpan,
+    ) {
+        let boundary = self.alloc_boundary_id(batch_id);
+        let after_receipt = Availability::AfterReceipt(boundary);
+        let out_ty = IrType::Quantity { asset: asset_out };
+        self.register_action_output(ActionOutputSpec {
+            verb: "bridge",
+            action_name: name,
+            output_name: "dest_amount",
+            producer: nid,
+            ty: out_ty,
+            availability: after_receipt,
+            receipt_standard: None,
+            producer_span: span,
+        });
+        self.register_action_output(ActionOutputSpec {
+            verb: "bridge",
+            action_name: name,
+            output_name: "expected_dest_amount",
+            producer: nid,
+            ty: out_ty,
+            availability: after_receipt,
+            receipt_standard: None,
+            producer_span: span,
+        });
+        self.register_action_output(ActionOutputSpec {
+            verb: "bridge",
+            action_name: name,
+            output_name: "bridge_tx_id",
+            producer: nid,
+            ty: IrType::Bytes32,
+            availability: Availability::InTx(batch_id),
+            receipt_standard: None,
+            producer_span: span,
+        });
+    }
+
+    fn lower_deposit(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        ctx: &ActionBuildCtx<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let pos_opt = self.lookup_optional_position(arena, block, ctx, diagnostics);
+        let Some(chain) =
+            self.resolve_deposit_chain(arena, block, pos_opt.as_ref(), ctx, diagnostics)
+        else {
+            return;
+        };
+        let protocol = pos_opt
+            .as_ref()
+            .and_then(|p| p.protocol)
+            .or_else(|| {
+                attr_string(arena, block, "protocol", &self.env, diagnostics)
+                    .and_then(|(s, sp)| parse_protocol_slug(&s, sp, diagnostics))
+            })
+            .unwrap_or(ProtocolId::Weth);
+        let slip = attr_bps_with_span(arena, block, "slippage_bps", &self.env, diagnostics);
+        if matches!(
+            self.enforce_action_mandate(
+                arena,
+                block,
+                ActionMandateCheck::new(ctx.verb, ctx.name, chain)
+                    .with_protocol(protocol)
+                    .with_slippage(slip),
+                diagnostics,
+            ),
+            MandateCheckOutcome::Denied
+        ) {
+            return;
+        }
+        let target_addr = position_target_address(pos_opt.as_ref());
+        let batch_id = self.alloc_batch_id(chain, ctx.explicit_batch.unwrap_or("default"));
+        let owner = pos_opt
+            .as_ref()
+            .map(|p| p.owner)
+            .or(self.workspace.default_owner)
+            .unwrap_or(Address::ZERO);
+
+        let mut inputs: SmallVec<[ValueId; 4]> = SmallVec::new();
+        let mut resources: SmallVec<[ResourceAccess; 4]> = SmallVec::new();
+        let dep_ctx = DepositInputCtx {
+            chain,
+            protocol,
+            owner,
+            target_addr,
+            batch_id,
+            action: ctx,
+            ident_span: block.ident_span,
+        };
+        if !self.collect_deposit_inputs(
+            arena,
+            block,
+            &dep_ctx,
+            &mut inputs,
+            &mut resources,
+            diagnostics,
+        ) {
+            return;
+        }
+
+        let (receipt_asset, receipt_std, entitlements) =
+            deposit_receipt_and_entitlements(pos_opt.as_ref(), ctx.name, chain, owner, protocol);
+
+        let Some(nid) = self.emit_action_node(
+            EmitActionNodeArgs {
+                label: format!("deposit.{}", ctx.name),
+                chain,
+                batch_id,
+                op: IrOp::Deposit {
+                    protocol,
+                    target: target_addr,
+                },
+                inputs,
+                effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
+                custody: Some(CustodyDomain {
+                    chain,
+                    owner,
+                    scope_tag: "eoa".to_owned(),
+                }),
+                resources,
+                entitlements,
+                span: block.span,
+            },
+            diagnostics,
+        ) else {
+            return;
+        };
+
+        self.register_deposit_outputs(DepositOutputsSpec {
+            name: ctx.name,
+            nid,
+            chain,
+            batch_id,
+            receipt_asset,
+            receipt_std,
+            span: block.span,
+        });
+    }
+
+    fn lookup_optional_position(
+        &self,
+        arena: &AstArena,
+        block: &BlockNode,
+        ctx: &ActionBuildCtx<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<CompiledPosition> {
+        let (p_name, sp) = arena
+            .find_attr(block, "position")
+            .and_then(|a| extract_position_ref_name(arena, a.value, diagnostics))?;
+        let Some(p) = self.positions_by_name.get(&p_name) else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E2002,
+                    format!(
+                        "{} \"{}\" references unknown position `{p_name}`",
+                        ctx.verb, ctx.name
+                    ),
+                )
+                .with_span(sp),
+            );
+            return None;
+        };
+        Some(p.clone())
+    }
+
+    fn resolve_deposit_chain(
+        &self,
+        arena: &AstArena,
+        block: &BlockNode,
+        pos_opt: Option<&CompiledPosition>,
+        ctx: &ActionBuildCtx<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<Chain> {
+        if let Some(pos) = pos_opt {
+            return Some(pos.chain);
+        }
+        if let Some((s, sp)) = attr_string(arena, block, "chain", &self.env, diagnostics) {
+            return parse_chain_slug(&s, sp, diagnostics);
+        }
+        diagnostics.push(missing_attr_diag(
+            "position` or `chain",
+            &format!("deposit \"{}\"", ctx.name),
+            block.ident_span,
+        ));
+        None
+    }
+
+    fn collect_deposit_inputs(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        dep: &DepositInputCtx<'_>,
+        inputs: &mut SmallVec<[ValueId; 4]>,
+        resources: &mut SmallVec<[ResourceAccess; 4]>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> bool {
+        if let Some(assets_attr) = arena.find_attr(block, "assets") {
+            return self.collect_deposit_assets_map(
+                arena,
+                assets_attr.value,
+                dep,
+                inputs,
+                resources,
+                diagnostics,
+            );
+        }
+        if let Some(amount_attr) = arena.find_attr(block, "amount") {
+            let Some(val) = self.eval_ssa(arena, amount_attr.value, dep.chain, diagnostics) else {
+                return false;
+            };
+            if let Some((expected_asset, expected_std)) =
+                resolve_asset_attr(arena, block, "asset", &self.env, diagnostics)
+            {
+                if expected_asset.chain != dep.chain {
+                    diagnostics.push(asset_mismatch_diag(
+                        AssetId::native(dep.chain),
+                        expected_asset,
+                        block.ident_span,
+                        amount_attr.span,
+                    ));
+                    return false;
+                }
+                if !check_quantity_or_share_asset(
+                    &val,
+                    expected_asset,
+                    block.ident_span,
+                    diagnostics,
+                ) {
+                    return false;
+                }
+                if !check_deposit_receipt_standard(
+                    dep.action.name,
+                    dep.protocol,
+                    expected_asset,
+                    expected_std,
+                    None,
+                    &val,
+                    block.ident_span,
+                    diagnostics,
+                ) {
+                    return false;
+                }
+                push_deposit_asset_resources(dep, expected_asset, resources);
+            } else if protocol_requires_fungible_input(dep.protocol)
+                && matches!(val.ty, IrType::ReceiptNft { .. })
+            {
+                diagnostics.push(incompatible_receipt_standard_diag(
+                    dep.action.name,
+                    dep.protocol,
+                    "amount",
+                    ReceiptStandard::Erc721Nft,
+                    val.span,
+                    block.ident_span,
+                ));
+                return false;
+            }
+            if !self.check_input_availability(&val, dep.batch_id, dep.action, diagnostics) {
+                return false;
+            }
+            if let Some(vid) = self.materialize_input_value(&val, dep.chain, diagnostics) {
+                inputs.push(vid);
+            }
+            return true;
+        }
+        diagnostics.push(missing_attr_diag(
+            "assets",
+            &format!("deposit \"{}\"", dep.action.name),
+            block.ident_span,
+        ));
+        false
+    }
+
+    fn collect_deposit_assets_map(
+        &mut self,
+        arena: &AstArena,
+        assets_expr_id: ExprId,
+        dep: &DepositInputCtx<'_>,
+        inputs: &mut SmallVec<[ValueId; 4]>,
+        resources: &mut SmallVec<[ResourceAccess; 4]>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> bool {
+        let Some(assets_expr) = arena.get_expr(assets_expr_id) else {
+            return false;
+        };
+        let ExprKind::Object(entries_range) = assets_expr.kind else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    "`deposit.assets` must be an object map `{ (asset.<name>) = <amount>, ... }`",
+                )
+                .with_span(assets_expr.span),
+            );
+            return false;
+        };
+        for entry in arena.object_entries(entries_range) {
+            let Some((key_asset, key_std, key_pos_name)) =
+                resolve_asset_map_key(arena, entry.key, entry.key_span, &self.env, diagnostics)
+            else {
+                return false;
+            };
+            let Some(val) = self.eval_ssa(arena, entry.value, dep.chain, diagnostics) else {
+                return false;
+            };
+            if key_asset.chain != dep.chain {
+                diagnostics.push(asset_mismatch_diag(
+                    AssetId::native(dep.chain),
+                    key_asset,
+                    dep.ident_span,
+                    entry.key_span,
+                ));
+                return false;
+            }
+            if !check_quantity_or_share_asset(&val, key_asset, entry.key_span, diagnostics) {
+                return false;
+            }
+            if !check_deposit_receipt_standard(
+                dep.action.name,
+                dep.protocol,
+                key_asset,
+                key_std,
+                key_pos_name.as_deref(),
+                &val,
+                entry.key_span,
+                diagnostics,
+            ) {
+                return false;
+            }
+            if !self.check_input_availability(&val, dep.batch_id, dep.action, diagnostics) {
+                return false;
+            }
+            if let Some(vid) = self.materialize_input_value(&val, dep.chain, diagnostics) {
+                inputs.push(vid);
+            }
+            push_deposit_asset_resources(dep, key_asset, resources);
+        }
+        true
+    }
+
+    fn register_deposit_outputs(&mut self, spec: DepositOutputsSpec<'_>) {
+        let receipt_ty = if spec.receipt_std == ReceiptStandard::Erc721Nft {
+            match spec.receipt_asset.kind {
+                AssetKind::Erc20(collection) => IrType::ReceiptNft {
+                    chain: spec.chain,
+                    collection,
+                },
+                AssetKind::Native => IrType::Uint256,
+            }
+        } else {
+            IrType::Shares {
+                vault: spec.receipt_asset,
+            }
+        };
+
+        self.register_action_output(ActionOutputSpec {
+            verb: "deposit",
+            action_name: spec.name,
+            output_name: "receipt_shares",
+            producer: spec.nid,
+            ty: receipt_ty,
+            availability: Availability::InTx(spec.batch_id),
+            receipt_standard: Some(spec.receipt_std),
+            producer_span: spec.span,
+        });
+        self.register_action_output(ActionOutputSpec {
+            verb: "deposit",
+            action_name: spec.name,
+            output_name: "position_token_id",
+            producer: spec.nid,
+            ty: receipt_ty,
+            availability: Availability::InTx(spec.batch_id),
+            receipt_standard: Some(spec.receipt_std),
+            producer_span: spec.span,
+        });
+        let boundary = self.alloc_boundary_id(spec.batch_id);
+        self.register_action_output(ActionOutputSpec {
+            verb: "deposit",
+            action_name: spec.name,
+            output_name: "event_shares",
+            producer: spec.nid,
+            ty: receipt_ty,
+            availability: Availability::AfterReceipt(boundary),
+            receipt_standard: Some(spec.receipt_std),
+            producer_span: spec.span,
+        });
+    }
+
+    fn lower_update(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        ctx: &ActionBuildCtx<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let Some(pos) = self.resolve_required_position(arena, block, ctx, diagnostics) else {
+            return;
+        };
+        let protocol = pos.protocol.unwrap_or(ProtocolId::AerodromeSlipstream);
+        if matches!(
+            self.enforce_action_mandate(
+                arena,
+                block,
+                ActionMandateCheck::new(ctx.verb, ctx.name, pos.chain).with_protocol(protocol),
+                diagnostics,
+            ),
+            MandateCheckOutcome::Denied
+        ) {
+            return;
+        }
+        let target = pos.pool_address.unwrap_or(Address::ZERO);
+        let batch_id = self.alloc_batch_id(pos.chain, ctx.explicit_batch.unwrap_or("default"));
+
+        let mut resources = SmallVec::new();
+        if pos.receipt_standard == ReceiptStandard::Erc721Nft {
+            resources.push(ResourceAccess {
+                key: ResourceKey::ClmmTokenId {
+                    chain: pos.chain,
+                    nft_manager: target,
+                    token_id: U256::ZERO,
+                },
+                mode: AccessMode::Write,
+            });
+        }
+
+        let Some(nid) = self.emit_action_node(
+            EmitActionNodeArgs {
+                label: format!("update.{}", ctx.name),
+                chain: pos.chain,
+                batch_id,
+                op: IrOp::Update { protocol, target },
+                inputs: SmallVec::new(),
+                effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
+                custody: Some(CustodyDomain {
+                    chain: pos.chain,
+                    owner: pos.owner,
+                    scope_tag: "eoa".to_owned(),
+                }),
+                resources,
+                entitlements: SmallVec::new(),
+                span: block.span,
+            },
+            diagnostics,
+        ) else {
+            return;
+        };
+
+        self.register_action_output(ActionOutputSpec {
+            verb: "update",
+            action_name: ctx.name,
+            output_name: "updated_liquidity",
+            producer: nid,
+            ty: IrType::Uint256,
+            availability: Availability::InTx(batch_id),
+            receipt_standard: Some(pos.receipt_standard),
+            producer_span: block.span,
+        });
+        self.register_action_output(ActionOutputSpec {
+            verb: "update",
+            action_name: ctx.name,
+            output_name: "new_token_id",
+            producer: nid,
+            ty: IrType::Uint256,
+            availability: Availability::InTx(batch_id),
+            receipt_standard: Some(pos.receipt_standard),
+            producer_span: block.span,
+        });
+    }
+
+    fn lower_withdraw(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        ctx: &ActionBuildCtx<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let Some(pos) = self.resolve_required_position(arena, block, ctx, diagnostics) else {
+            return;
+        };
+        let protocol = pos.protocol.unwrap_or(ProtocolId::Weth);
+        let slip = attr_bps_with_span(arena, block, "slippage_bps", &self.env, diagnostics);
+        if matches!(
+            self.enforce_action_mandate(
+                arena,
+                block,
+                ActionMandateCheck::new(ctx.verb, ctx.name, pos.chain)
+                    .with_protocol(protocol)
+                    .with_slippage(slip),
+                diagnostics,
+            ),
+            MandateCheckOutcome::Denied
+        ) {
+            return;
+        }
+        let target = pos.pool_address.unwrap_or(Address::ZERO);
+        let batch_id = self.alloc_batch_id(pos.chain, ctx.explicit_batch.unwrap_or("default"));
+
+        let mut inputs = SmallVec::new();
+        if let Some(a) = arena
+            .find_attr(block, "amount")
+            .or_else(|| arena.find_attr(block, "shares"))
+            && let Some(val) = self.eval_ssa(arena, a.value, pos.chain, diagnostics)
+        {
+            if !self.check_input_availability(&val, batch_id, ctx, diagnostics) {
+                return;
+            }
+            if let Some(vid) = self.materialize_input_value(&val, pos.chain, diagnostics) {
+                inputs.push(vid);
+            }
+        }
+
+        let mut entitlements = SmallVec::new();
+        entitlements.push(EntitlementEffect::Dispose {
+            custody_root: pos.custody_root,
+            asset: pos.receipt_asset,
+        });
+
+        let Some(nid) = self.emit_action_node(
+            EmitActionNodeArgs {
+                label: format!("withdraw.{}", ctx.name),
+                chain: pos.chain,
+                batch_id,
+                op: IrOp::Withdraw { protocol, target },
+                inputs,
+                effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
+                custody: Some(CustodyDomain {
+                    chain: pos.chain,
+                    owner: pos.owner,
+                    scope_tag: "eoa".to_owned(),
+                }),
+                resources: SmallVec::new(),
+                entitlements,
+                span: block.span,
+            },
+            diagnostics,
+        ) else {
+            return;
+        };
+
+        self.register_action_output(ActionOutputSpec {
+            verb: "withdraw",
+            action_name: ctx.name,
+            output_name: "received_amount",
+            producer: nid,
+            ty: IrType::Quantity {
+                asset: pos.base_currency,
+            },
+            availability: Availability::InTx(batch_id),
+            receipt_standard: None,
+            producer_span: block.span,
+        });
+        self.register_action_output(ActionOutputSpec {
+            verb: "withdraw",
+            action_name: ctx.name,
+            output_name: "remaining_shares",
+            producer: nid,
+            ty: IrType::Shares {
+                vault: pos.receipt_asset,
+            },
+            availability: Availability::InTx(batch_id),
+            receipt_standard: Some(pos.receipt_standard),
+            producer_span: block.span,
+        });
+    }
+
+    fn lower_claim(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        ctx: &ActionBuildCtx<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let pos_opt = arena
+            .find_attr(block, "position")
+            .and_then(|a| extract_position_ref_name(arena, a.value, diagnostics))
+            .and_then(|(p, _)| self.positions_by_name.get(&p).cloned());
+
+        let chain = pos_opt
+            .as_ref()
+            .map(|p| p.chain)
+            .or_else(|| {
+                attr_string(arena, block, "chain", &self.env, diagnostics)
+                    .and_then(|(s, sp)| parse_chain_slug(&s, sp, diagnostics))
+            })
+            .unwrap_or(Chain::EthereumMainnet);
+        let protocol = pos_opt
+            .as_ref()
+            .and_then(|p| p.protocol)
+            .or_else(|| {
+                attr_string(arena, block, "protocol", &self.env, diagnostics)
+                    .and_then(|(s, sp)| parse_protocol_slug(&s, sp, diagnostics))
+            })
+            .unwrap_or(ProtocolId::AerodromeV2);
+        let gauge = parse_optional_address_attr(arena, block, "gauge", &self.env, diagnostics)
+            .unwrap_or(Address::ZERO);
+        if matches!(
+            self.enforce_action_mandate(
+                arena,
+                block,
+                ActionMandateCheck::new(ctx.verb, ctx.name, chain).with_protocol(protocol),
+                diagnostics,
+            ),
+            MandateCheckOutcome::Denied
+        ) {
+            return;
+        }
+
+        let batch_id = self.alloc_batch_id(chain, ctx.explicit_batch.unwrap_or("default"));
+        let owner = pos_opt
+            .as_ref()
+            .map(|p| p.owner)
+            .or(self.workspace.default_owner)
+            .unwrap_or(Address::ZERO);
+
+        let Some(nid) = self.emit_action_node(
+            EmitActionNodeArgs {
+                label: format!("claim.{}", ctx.name),
+                chain,
+                batch_id,
+                op: IrOp::Claim { protocol, gauge },
+                inputs: SmallVec::new(),
+                effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
+                custody: Some(CustodyDomain {
+                    chain,
+                    owner,
+                    scope_tag: "eoa".to_owned(),
+                }),
+                resources: SmallVec::new(),
+                entitlements: SmallVec::new(),
+                span: block.span,
+            },
+            diagnostics,
+        ) else {
+            return;
+        };
+
+        let reward_asset = pos_opt
+            .as_ref()
+            .map_or_else(|| AssetId::native(chain), |p| p.base_currency);
+        self.register_action_output(ActionOutputSpec {
+            verb: "claim",
+            action_name: ctx.name,
+            output_name: "claimed_amount",
+            producer: nid,
+            ty: IrType::Quantity {
+                asset: reward_asset,
+            },
+            availability: Availability::InTx(batch_id),
+            receipt_standard: None,
+            producer_span: block.span,
+        });
+    }
+
+    fn lower_borrow(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        ctx: &ActionBuildCtx<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        if !self.enforce_borrow_mandate(arena, block, ctx.name, diagnostics) {
+            return;
+        }
+        let Some((protocol, chain, asset, market)) =
+            parse_debt_action_target(arena, block, ctx, &self.env, diagnostics)
+        else {
+            return;
+        };
+        if matches!(
+            self.enforce_action_mandate(
+                arena,
+                block,
+                ActionMandateCheck::new(ctx.verb, ctx.name, chain).with_protocol(protocol),
+                diagnostics,
+            ),
+            MandateCheckOutcome::Denied
+        ) {
+            return;
+        }
+        let Some(amount_attr) = arena.find_attr(block, "amount") else {
+            diagnostics.push(missing_attr_diag(
+                "amount",
+                &format!("borrow \"{}\"", ctx.name),
+                block.ident_span,
+            ));
+            return;
+        };
+        let Some(amount_val) = self.eval_ssa(arena, amount_attr.value, chain, diagnostics) else {
+            return;
+        };
+        if !check_quantity_asset(&amount_val, asset, block.ident_span, diagnostics) {
+            return;
+        }
+
+        let batch_id = self.alloc_batch_id(chain, ctx.explicit_batch.unwrap_or("default"));
+        if !self.check_input_availability(&amount_val, batch_id, ctx, diagnostics) {
+            return;
+        }
+        let mut inputs = SmallVec::new();
+        if let Some(vid) = self.materialize_input_value(&amount_val, chain, diagnostics) {
+            inputs.push(vid);
+        }
+
+        let owner = self.workspace.default_owner.unwrap_or(Address::ZERO);
+        let Some(nid) = self.emit_debt_node(
+            EmitDebtNodeArgs {
+                verb: "borrow",
+                name: ctx.name,
+                chain,
+                batch_id,
+                owner,
+                protocol,
+                market,
+                asset,
+                direction: DebtDirection::Increase,
+                inputs,
+                span: block.span,
+            },
+            diagnostics,
+        ) else {
+            return;
+        };
+
+        self.register_action_output(ActionOutputSpec {
+            verb: "borrow",
+            action_name: ctx.name,
+            output_name: "borrowed",
+            producer: nid,
+            ty: IrType::Quantity { asset },
+            availability: Availability::InTx(batch_id),
+            receipt_standard: None,
+            producer_span: block.span,
+        });
+        self.register_action_output(ActionOutputSpec {
+            verb: "borrow",
+            action_name: ctx.name,
+            output_name: "debt_delta",
+            producer: nid,
+            ty: IrType::Debt { asset },
+            availability: Availability::InTx(batch_id),
+            receipt_standard: None,
+            producer_span: block.span,
+        });
+    }
+
+    fn enforce_borrow_mandate(
+        &self,
+        arena: &AstArena,
+        block: &BlockNode,
+        action_name: &str,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> bool {
+        let (mandate, m_span) = match self.resolve_governing_mandate(arena, block, diagnostics) {
+            MandateLookup::Found(m, sp) => (m, sp),
+            MandateLookup::UnknownExplicit => return false,
+            MandateLookup::NotDeclared => {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E5002,
+                        format!(
+                            "borrow \"{action_name}\" requires an explicit `risk_mandate` permitting borrowing"
+                        ),
+                    )
+                    .with_span(block.ident_span),
+                );
+                return false;
+            }
+        };
+        if mandate.health.borrow() == BorrowAuthority::Forbidden {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E5002,
+                    format!(
+                        "borrow \"{action_name}\" is forbidden by risk_mandate \"{}\"",
+                        mandate.name
+                    ),
+                )
+                .with_span(block.ident_span)
+                .with_label(DiagnosticLabel {
+                    span: block.ident_span,
+                    message: "borrow action disallowed under active mandate".to_owned(),
+                    is_primary: true,
+                })
+                .with_label(DiagnosticLabel {
+                    span: m_span,
+                    message: format!("mandate \"{}\" sets borrow = \"forbidden\"", mandate.name),
+                    is_primary: false,
+                })
+                .with_help(
+                    "explicitly permit borrowing in `risk_mandate { health { borrow = \"permitted\" } }`",
+                ),
+            );
+            return false;
+        }
+        true
+    }
+
+    fn lower_repay(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        ctx: &ActionBuildCtx<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let Some((protocol, chain, asset, market)) =
+            parse_debt_action_target(arena, block, ctx, &self.env, diagnostics)
+        else {
+            return;
+        };
+        if matches!(
+            self.enforce_action_mandate(
+                arena,
+                block,
+                ActionMandateCheck::new(ctx.verb, ctx.name, chain).with_protocol(protocol),
+                diagnostics,
+            ),
+            MandateCheckOutcome::Denied
+        ) {
+            return;
+        }
+        let batch_id = self.alloc_batch_id(chain, ctx.explicit_batch.unwrap_or("default"));
+        let mut inputs = SmallVec::new();
+        if let Some(amount_attr) = arena.find_attr(block, "amount")
+            && let Some(val) = self.eval_ssa(arena, amount_attr.value, chain, diagnostics)
+        {
+            if !check_quantity_asset(&val, asset, block.ident_span, diagnostics) {
+                return;
+            }
+            if !self.check_input_availability(&val, batch_id, ctx, diagnostics) {
+                return;
+            }
+            if let Some(vid) = self.materialize_input_value(&val, chain, diagnostics) {
+                inputs.push(vid);
+            }
+        }
+
+        let owner = self.workspace.default_owner.unwrap_or(Address::ZERO);
+        let Some(nid) = self.emit_debt_node(
+            EmitDebtNodeArgs {
+                verb: "repay",
+                name: ctx.name,
+                chain,
+                batch_id,
+                owner,
+                protocol,
+                market,
+                asset,
+                direction: DebtDirection::Decrease,
+                inputs,
+                span: block.span,
+            },
+            diagnostics,
+        ) else {
+            return;
+        };
+
+        self.register_action_output(ActionOutputSpec {
+            verb: "repay",
+            action_name: ctx.name,
+            output_name: "repaid",
+            producer: nid,
+            ty: IrType::Quantity { asset },
+            availability: Availability::InTx(batch_id),
+            receipt_standard: None,
+            producer_span: block.span,
+        });
+        self.register_action_output(ActionOutputSpec {
+            verb: "repay",
+            action_name: ctx.name,
+            output_name: "remaining_debt",
+            producer: nid,
+            ty: IrType::Debt { asset },
+            availability: Availability::InTx(batch_id),
+            receipt_standard: None,
+            producer_span: block.span,
+        });
+    }
+
+    fn emit_debt_node(
+        &mut self,
+        args: EmitDebtNodeArgs<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<NodeId> {
+        let mut resources = SmallVec::new();
+        resources.push(ResourceAccess {
+            key: ResourceKey::ProtocolRiskAccount {
+                chain: args.chain,
+                owner: args.owner,
+                protocol: args.protocol,
+                market: B256::left_padding_from(args.market.as_slice()),
+            },
+            mode: AccessMode::Write,
+        });
+        let mut entitlements = SmallVec::new();
+        entitlements.push(EntitlementEffect::DebtDelta {
+            protocol: args.protocol,
+            asset: args.asset,
+            direction: args.direction,
+        });
+        let op = match args.direction {
+            DebtDirection::Increase => IrOp::Borrow {
+                protocol: args.protocol,
+                market: args.market,
+                asset: args.asset,
+            },
+            DebtDirection::Decrease => IrOp::Repay {
+                protocol: args.protocol,
+                market: args.market,
+                asset: args.asset,
+            },
+        };
+        self.emit_action_node(
+            EmitActionNodeArgs {
+                label: format!("{}.{}", args.verb, args.name),
+                chain: args.chain,
+                batch_id: args.batch_id,
+                op,
+                inputs: args.inputs,
+                effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
+                custody: Some(CustodyDomain {
+                    chain: args.chain,
+                    owner: args.owner,
+                    scope_tag: "eoa".to_owned(),
+                }),
+                resources,
+                entitlements,
+                span: args.span,
+            },
+            diagnostics,
+        )
+    }
+
+    fn lower_call(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        ctx: &ActionBuildCtx<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let has_call = arena.find_attr(block, "call").is_some();
+        let raw_attr = arena
+            .find_attr(block, "raw_data")
+            .or_else(|| arena.find_attr(block, "data"));
+        if has_call && let Some(raw) = raw_attr {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E1004,
+                    format!(
+                        "`call \"{}\"` cannot specify both `call` and `raw_data`/`data`",
+                        ctx.name
+                    ),
+                )
+                .with_span(raw.span),
+            );
+            return;
+        }
+        if has_call {
+            self.lower_typed_abi_call(arena, block, ctx, diagnostics);
+            return;
+        }
+        if let Some(raw_attr) = raw_attr {
+            self.lower_raw_data_call(arena, block, raw_attr, ctx, diagnostics);
+            return;
+        }
+        diagnostics.push(missing_attr_diag(
+            "call` or `raw_data",
+            &format!("call \"{}\"", ctx.name),
+            block.ident_span,
+        ));
+    }
+
+    fn lower_typed_abi_call(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        ctx: &ActionBuildCtx<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let Some((contract, method_name, name_span, args)) =
+            self.parse_namespaced_call_attr(arena, block, "call", ctx.name, diagnostics)
+        else {
+            return;
+        };
+        if matches!(
+            self.enforce_action_mandate(
+                arena,
+                block,
+                ActionMandateCheck::new(ctx.verb, ctx.name, contract.chain),
+                diagnostics,
+            ),
+            MandateCheckOutcome::Denied
+        ) {
+            return;
+        }
+
+        let batch_id = self.alloc_batch_id(contract.chain, ctx.explicit_batch.unwrap_or("default"));
+        let mut arg_types: SmallVec<[IrType; 4]> = SmallVec::new();
+        let mut arg_spans: SmallVec<[SourceSpan; 4]> = SmallVec::new();
+        let mut inputs: SmallVec<[ValueId; 4]> = SmallVec::new();
+
+        for &arg_id in arena.expr_list(args) {
+            let Some(val) = self.eval_ssa(arena, arg_id, contract.chain, diagnostics) else {
+                return;
+            };
+            if !self.check_input_availability(&val, batch_id, ctx, diagnostics) {
+                return;
+            }
+            arg_types.push(val.ty);
+            arg_spans.push(val.span);
+            if let Some(vid) = self.materialize_input_value(&val, contract.chain, diagnostics) {
+                inputs.push(vid);
+            }
+        }
+
+        let Some(resolved) = resolve_abi_call(
+            &contract,
+            &method_name,
+            &arg_types,
+            &arg_spans,
+            CallContext::OnchainCall,
+            name_span,
+            diagnostics,
+        ) else {
+            return;
+        };
+
+        let owner = self.workspace.default_owner.unwrap_or(Address::ZERO);
+        let Some(nid) = self.emit_action_node(
+            EmitActionNodeArgs {
+                label: format!("call.{}", ctx.name),
+                chain: contract.chain,
+                batch_id,
+                op: IrOp::ContractCall {
+                    target: contract.address,
+                    selector: Some(resolved.selector),
+                },
+                inputs,
+                effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
+                custody: Some(CustodyDomain {
+                    chain: contract.chain,
+                    owner,
+                    scope_tag: "eoa".to_owned(),
+                }),
+                resources: SmallVec::new(),
+                entitlements: SmallVec::new(),
+                span: block.span,
+            },
+            diagnostics,
+        ) else {
+            return;
+        };
+
+        for (idx, (&out_ty, out_name)) in resolved
+            .outputs
+            .iter()
+            .zip(resolved.output_names.iter())
+            .enumerate()
+        {
+            let idx_key = idx.to_string();
+            self.register_action_output(ActionOutputSpec {
+                verb: "call",
+                action_name: ctx.name,
+                output_name: &idx_key,
+                producer: nid,
+                ty: out_ty,
+                availability: Availability::InTx(batch_id),
+                receipt_standard: None,
+                producer_span: block.span,
+            });
+            if !out_name.is_empty() {
+                self.register_action_output(ActionOutputSpec {
+                    verb: "call",
+                    action_name: ctx.name,
+                    output_name: out_name,
+                    producer: nid,
+                    ty: out_ty,
+                    availability: Availability::InTx(batch_id),
+                    receipt_standard: None,
+                    producer_span: block.span,
+                });
+            }
+        }
+    }
+
+    fn lower_raw_data_call(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        raw_attr: &crate::ast::AttrNode,
+        ctx: &ActionBuildCtx<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let allowed_by_mandate = match self.resolve_governing_mandate(arena, block, diagnostics) {
+            MandateLookup::Found(m, _) => m.raw_calldata == RawCalldataPolicy::Allowed,
+            MandateLookup::UnknownExplicit => return,
+            MandateLookup::NotDeclared => false,
+        };
+        if !allowed_by_mandate {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E5005,
+                    format!(
+                        "raw calldata on `call \"{}\"` is disallowed by RiskMandate (set `allow_raw_calldata = true`)",
+                        ctx.name
+                    ),
+                )
+                .with_span(raw_attr.span),
+            );
+            return;
+        }
+        let Some(contract) =
+            self.resolve_raw_call_contract(arena, block, raw_attr.span, ctx.name, diagnostics)
+        else {
+            return;
+        };
+        if matches!(
+            self.enforce_action_mandate(
+                arena,
+                block,
+                ActionMandateCheck::new(ctx.verb, ctx.name, contract.chain),
+                diagnostics,
+            ),
+            MandateCheckOutcome::Denied
+        ) {
+            return;
+        }
+        let Some(data_val) = self.eval_ssa(arena, raw_attr.value, contract.chain, diagnostics)
+        else {
+            return;
+        };
+        if data_val.ty != IrType::Bytes {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!(
+                        "`raw_data` on `call \"{}\"` must evaluate to `bytes(...)` (`IrType::Bytes`), got `{:?}`",
+                        ctx.name, data_val.ty
+                    ),
+                )
+                .with_span(data_val.span),
+            );
+            return;
+        }
+        let batch_id = self.alloc_batch_id(contract.chain, ctx.explicit_batch.unwrap_or("default"));
+        if !self.check_input_availability(&data_val, batch_id, ctx, diagnostics) {
+            return;
+        }
+        let mut inputs = SmallVec::new();
+        if let Some(vid) = self.materialize_input_value(&data_val, contract.chain, diagnostics) {
+            inputs.push(vid);
+        }
+        let owner = self.workspace.default_owner.unwrap_or(Address::ZERO);
+        let _ = self.emit_action_node(
+            EmitActionNodeArgs {
+                label: format!("call.{}", ctx.name),
+                chain: contract.chain,
+                batch_id,
+                op: IrOp::ContractCall {
+                    target: contract.address,
+                    selector: None,
+                },
+                inputs,
+                effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
+                custody: Some(CustodyDomain {
+                    chain: contract.chain,
+                    owner,
+                    scope_tag: "eoa".to_owned(),
+                }),
+                resources: SmallVec::new(),
+                entitlements: SmallVec::new(),
+                span: block.span,
+            },
+            diagnostics,
+        );
+    }
+
+    fn resolve_raw_call_contract(
+        &self,
+        arena: &AstArena,
+        block: &BlockNode,
+        raw_span: SourceSpan,
+        action_name: &str,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<CompiledContract> {
+        let Some((c_alias, c_sp)) = attr_string(arena, block, "contract", &self.env, diagnostics)
+        else {
+            diagnostics.push(missing_attr_diag(
+                "contract",
+                &format!("call \"{action_name}\""),
+                block.ident_span,
+            ));
+            return None;
+        };
+        let Some(contract) = self.contracts.get(&c_alias).cloned() else {
+            diagnostics.push(
+                Diagnostic::new(DiagCode::E2002, format!("unknown contract `{c_alias}`"))
+                    .with_span(c_sp),
+            );
+            return None;
+        };
+        let contract_allows_raw = matches!(
+            contract.source,
+            ContractSource::RawBytecode {
+                allow_raw_calldata: true,
+                ..
+            }
+        );
+        if !contract_allows_raw {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E5005,
+                    format!("contract `{c_alias}` does not enable `allow_raw_calldata = true`"),
+                )
+                .with_span(raw_span),
+            );
+            return None;
+        }
+        Some(contract)
+    }
+
+    fn compile_output_block(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let Some((name, _)) = require_single_label(arena, block, "output", diagnostics) else {
+            return;
+        };
+        check_allowed_attributes(
+            arena,
+            block,
+            &format!("output \"{name}\""),
+            allowed_attrs_for_block(BlockKind::Output),
+            diagnostics,
+        );
+        if let Some(val_attr) = arena.find_attr(block, "value") {
+            let default_chain = self.default_chain();
+            let _ = self.eval_ssa(arena, val_attr.value, default_chain, diagnostics);
+        } else {
+            diagnostics.push(missing_attr_diag(
+                "value",
+                &format!("output \"{name}\""),
+                block.ident_span,
+            ));
+        }
+    }
+
+    /// Enforces the closed availability lattice (`Const`, `Snapshot`, `InTx`, `AfterReceipt`):
+    /// - Rejects `AfterReceipt` values consumed inside an atomic in-tx batch (`E4007`)!
+    /// - Rejects `InTx(batch_a)` consumed inside a different `batch_b` or different chain (`E4007`)!
+    /// - Rejects `InTx` runtime wiring when selected backend lacks `RUNTIME_RETURN_WIRING` (`E4005`)!
+    fn check_input_availability(
+        &self,
+        val: &TypedValue,
+        consumer_batch: BatchId,
+        ctx: &ActionBuildCtx<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> bool {
+        match val.availability {
+            Availability::Const | Availability::Snapshot(_) => true,
+            Availability::InTx(src_batch) => {
+                if src_batch != consumer_batch {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            DiagCode::E4007,
+                            format!(
+                                "{} \"{}\" (batch {:?}) cannot consume InTx return value from distinct batch {:?}",
+                                ctx.verb, ctx.name, consumer_batch, src_batch
+                            ),
+                        )
+                        .with_span(val.span)
+                        .with_label(DiagnosticLabel {
+                            span: val.span,
+                            message: "InTx return values are only consumable inside the same atomic batch".to_owned(),
+                            is_primary: true,
+                        })
+                        .with_help("place both actions in the same atomic batch or separate them across a receipt boundary"),
+                    );
+                    return false;
+                }
+                let caps = backend_capabilities(ctx.backend);
+                if !caps.flags.contains(BackendCapFlags::RUNTIME_RETURN_WIRING) {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            DiagCode::E4005,
+                            format!(
+                                "backend `{:?}` on {} \"{}\" does not support InTx runtime return-value wiring",
+                                ctx.backend, ctx.verb, ctx.name
+                            ),
+                        )
+                        .with_span(val.span)
+                        .with_help("switch backend to `weiroll` or `makina`, or separate across a receipt barrier"),
+                    );
+                    return false;
+                }
+                true
+            }
+            Availability::AfterReceipt(boundary) => {
+                // Consuming an `AfterReceipt` value (event log, balance delta, or bridge delivery)
+                // inside the SAME atomic batch is strictly illegal because EVM has no in-tx
+                // receipt/log-read opcode; consuming it in a subsequent batch (post-receipt wave)
+                // is legal.
+                let producer_batch = self.boundary_producer_batch.get(&boundary).copied();
+                if producer_batch == Some(consumer_batch) {
+                    let mut diag = Diagnostic::new(
+                        DiagCode::E4007,
+                        format!(
+                            "{} \"{}\" cannot consume `AfterReceipt` value inside an atomic in-tx batch",
+                            ctx.verb, ctx.name
+                        ),
+                    )
+                    .with_span(val.span)
+                    .with_label(DiagnosticLabel {
+                        span: val.span,
+                        message: "AfterReceipt value (event log / balance delta / bridge delivery) is unavailable in-tx".to_owned(),
+                        is_primary: true,
+                    })
+                    .with_help("consume direct `InTx` call return outputs inside an atomic batch, or split the consumer into a post-receipt wave");
+                    if let EvalPayload::Symbolic {
+                        producer_span: Some(ps),
+                        ..
+                    } = val.payload
+                    {
+                        diag = diag.with_label(DiagnosticLabel {
+                            span: ps,
+                            message: "AfterReceipt boundary produced here".to_owned(),
+                            is_primary: false,
+                        });
+                    }
+                    diagnostics.push(diag);
+                    return false;
+                }
+                true
+            }
+        }
+    }
+
+    fn materialize_input_value(
+        &mut self,
+        val: &TypedValue,
+        chain: Chain,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<ValueId> {
+        materialize_value_in_graph(&mut self.graph, val, chain, diagnostics)
+    }
+
+    fn emit_action_node(
+        &mut self,
+        args: EmitActionNodeArgs,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<NodeId> {
+        let input_vids = args.inputs.clone();
+        let Ok(nid) = self.graph.push_node(IrNode {
+            id: NodeId(0),
+            label: args.label,
+            chain: args.chain,
+            op: args.op,
+            inputs: args.inputs,
+            outputs: SmallVec::new(),
+            stage: Stage::Transaction,
+            availability: Availability::InTx(args.batch_id),
+            effects: args.effects,
+            custody: args.custody,
+            resources: args.resources,
+            entitlements: args.entitlements,
+            source_span: Some(args.span),
+        }) else {
+            diagnostics.push(Diagnostic::new(
+                DiagCode::E0001,
+                "IR arena capacity exceeded",
+            ));
+            return None;
+        };
+
+        self.node_batch_map.insert(nid, args.batch_id);
+
+        for vid in input_vids {
+            if let Some(v) = self.graph.get_value(vid) {
+                let dep_kind = match v.availability {
+                    Availability::Const => DependencyKind::TokenFlow,
+                    Availability::Snapshot(_) => DependencyKind::SnapshotGuard,
+                    Availability::InTx(_) => DependencyKind::RuntimeBinding,
+                    Availability::AfterReceipt(_) => DependencyKind::AsyncBridgeArrival,
+                };
+                let _ = self.graph.push_edge(v.producer, nid, dep_kind);
+            }
+        }
+        Some(nid)
+    }
+
+    fn register_action_output(&mut self, spec: ActionOutputSpec<'_>) {
+        if let Ok(vid) = self.graph.push_value(
+            spec.producer,
+            spec.ty,
+            spec.availability.stage(),
+            spec.availability,
+        ) {
+            let slot = ActionOutputSlot {
+                value_id: vid,
+                ty: spec.ty,
+                stage: spec.availability.stage(),
+                availability: spec.availability,
+                receipt_standard: spec.receipt_standard,
+                producer_span: spec.producer_span,
+            };
+            self.env.action_outputs.insert(
+                (
+                    spec.verb.to_owned(),
+                    spec.action_name.to_owned(),
+                    spec.output_name.to_owned(),
+                ),
+                slot.clone(),
+            );
+            self.env.action_outputs.insert(
+                (
+                    "action".to_owned(),
+                    spec.action_name.to_owned(),
+                    spec.output_name.to_owned(),
+                ),
+                slot,
+            );
+        }
+    }
+
+    fn resolve_required_position(
+        &self,
+        arena: &AstArena,
+        block: &BlockNode,
+        ctx: &ActionBuildCtx<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<CompiledPosition> {
+        let Some(pos_attr) = arena.find_attr(block, "position") else {
+            diagnostics.push(missing_attr_diag(
+                "position",
+                &format!("{} \"{}\"", ctx.verb, ctx.name),
+                block.ident_span,
+            ));
+            return None;
+        };
+        let (p_name, sp) = extract_position_ref_name(arena, pos_attr.value, diagnostics)?;
+        let Some(pos) = self.positions_by_name.get(&p_name) else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E2002,
+                    format!(
+                        "{} \"{}\" references unknown position `{p_name}`",
+                        ctx.verb, ctx.name
+                    ),
+                )
+                .with_span(sp),
+            );
+            return None;
+        };
+        Some(pos.clone())
+    }
+
+    fn resolve_governing_mandate(
+        &self,
+        arena: &AstArena,
+        block: &BlockNode,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> MandateLookup<'_> {
+        if let Some((m_name, sp)) = attr_string(arena, block, "mandate", &self.env, diagnostics) {
+            let Some(m) = self.mandates.get(&m_name) else {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E2002,
+                        format!("unknown `risk_mandate` reference `{m_name}`"),
+                    )
+                    .with_span(sp),
+                );
+                return MandateLookup::UnknownExplicit;
+            };
+            let m_sp = self.mandate_spans.get(&m_name).copied().unwrap_or(sp);
+            return MandateLookup::Found(m, m_sp);
+        }
+        // If exactly one risk_mandate is declared in the document, it governs all actions.
+        if self.mandates.len() == 1
+            && let Some((name, mandate)) = self.mandates.iter().next()
+        {
+            let m_sp = self
+                .mandate_spans
+                .get(name)
+                .copied()
+                .unwrap_or(block.ident_span);
+            return MandateLookup::Found(mandate, m_sp);
+        }
+        MandateLookup::NotDeclared
+    }
+
+    /// Enforces governing [`RiskMandate`] chain allowlist (`E5002`), protocol allowlist (`E5002`),
+    /// and maximum slippage cap (`E5001`) on an action block.
+    fn enforce_action_mandate(
+        &self,
+        arena: &AstArena,
+        block: &BlockNode,
+        check: ActionMandateCheck<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> MandateCheckOutcome {
+        let (mandate, m_span) = match self.resolve_governing_mandate(arena, block, diagnostics) {
+            MandateLookup::Found(m, sp) => (m, sp),
+            MandateLookup::NotDeclared => {
+                return MandateCheckOutcome::Allowed {
+                    max_slippage_bps: None,
+                };
+            }
+            MandateLookup::UnknownExplicit => return MandateCheckOutcome::Denied,
+        };
+
+        let chain_ok = if !mandate.chains.is_empty() && !mandate.chains.contains(&check.chain) {
+            diagnostics.push(mandate_violation_diag(
+                DiagCode::E5002,
+                format!(
+                    "{} \"{}\" targets chain `{}`, which is outside risk_mandate \"{}\" chain allowlist",
+                    check.verb, check.name, check.chain, mandate.name
+                ),
+                block.ident_span,
+                format!("chain `{}` disallowed by mandate", check.chain),
+                m_span,
+                &mandate.name,
+            ));
+            false
+        } else {
+            true
+        };
+
+        let proto_ok = if let Some(proto) = check.protocol
+            && !mandate.protocols.is_empty()
+            && !mandate.protocols.contains(&proto)
+        {
+            diagnostics.push(mandate_violation_diag(
+                DiagCode::E5002,
+                format!(
+                    "{} \"{}\" uses protocol `{}`, which is outside risk_mandate \"{}\" protocol allowlist",
+                    check.verb, check.name, proto, mandate.name
+                ),
+                block.ident_span,
+                format!("protocol `{proto}` disallowed by mandate"),
+                m_span,
+                &mandate.name,
+            ));
+            false
+        } else {
+            true
+        };
+
+        let slip_ok = if let Some(slip) = check.slippage_bps
+            && slip > mandate.max_slippage_bps.raw()
+        {
+            let slip_sp = check.slippage_span.unwrap_or(block.ident_span);
+            diagnostics.push(mandate_violation_diag(
+                DiagCode::E5001,
+                format!(
+                    "{} \"{}\" slippage {slip} bps exceeds risk_mandate \"{}\" max_slippage_bps ({} bps)",
+                    check.verb,
+                    check.name,
+                    mandate.name,
+                    mandate.max_slippage_bps.raw()
+                ),
+                slip_sp,
+                format!(
+                    "{slip} bps exceeds mandate ceiling {}",
+                    mandate.max_slippage_bps.raw()
+                ),
+                m_span,
+                &mandate.name,
+            ));
+            false
+        } else {
+            true
+        };
+
+        if chain_ok && proto_ok && slip_ok {
+            MandateCheckOutcome::Allowed {
+                max_slippage_bps: Some(mandate.max_slippage_bps.raw()),
+            }
+        } else {
+            MandateCheckOutcome::Denied
+        }
+    }
+}
+
+fn mandate_violation_diag(
+    code: DiagCode,
+    message: String,
+    primary_span: SourceSpan,
+    primary_label: String,
+    mandate_span: SourceSpan,
+    mandate_name: &str,
+) -> Diagnostic {
+    Diagnostic::new(code, message)
+        .with_span(primary_span)
+        .with_label(DiagnosticLabel {
+            span: primary_span,
+            message: primary_label,
+            is_primary: true,
+        })
+        .with_label(DiagnosticLabel {
+            span: mandate_span,
+            message: format!("risk_mandate \"{mandate_name}\" declared here"),
+            is_primary: false,
+        })
+}
+
+#[derive(Clone, Copy)]
+enum MandateCheckOutcome {
+    Allowed { max_slippage_bps: Option<u32> },
+    Denied,
+}
+
+struct PendingLocal {
+    arena_idx: usize,
+    expr_id: ExprId,
+    key_span: SourceSpan,
+    param_bindings: BTreeMap<String, TypedValue>,
+}
+
+fn collect_pending_locals(
+    arenas: &[AstArena],
+    blocks: &[ScheduledBlock],
+    diagnostics: &mut DiagnosticEnvelope,
+) -> BTreeMap<String, PendingLocal> {
+    let mut pending: BTreeMap<String, PendingLocal> = BTreeMap::new();
+    for sb in blocks {
+        let Some(arena) = arenas.get(sb.arena_idx) else {
+            continue;
+        };
+        let Some(block) = arena.get_block(sb.block_id) else {
+            continue;
+        };
+        if block.kind != BlockKind::Locals {
+            continue;
+        }
+        for &attr_id in arena.child_attrs(block.attrs) {
+            let Some(attr) = arena.get_attr(attr_id) else {
+                continue;
+            };
+            let raw_key = arena.resolve(attr.key).unwrap_or("");
+            let name = prefix_name(sb.instance_prefix.as_deref(), raw_key);
+            if let Some(prev) = pending.get(&name) {
+                diagnostics.push(duplicate_decl_diag(
+                    "local",
+                    &name,
+                    attr.key_span,
+                    prev.key_span,
+                ));
+                continue;
+            }
+            pending.insert(
+                name,
+                PendingLocal {
+                    arena_idx: sb.arena_idx,
+                    expr_id: attr.value,
+                    key_span: attr.key_span,
+                    param_bindings: sb.param_bindings.clone(),
+                },
+            );
+        }
+    }
+    pending
+}
+
+fn deposit_receipt_and_entitlements(
+    pos_opt: Option<&CompiledPosition>,
+    action_name: &str,
+    chain: Chain,
+    owner: Address,
+    protocol: ProtocolId,
+) -> (AssetId, ReceiptStandard, SmallVec<[EntitlementEffect; 2]>) {
+    let receipt_asset = pos_opt.map_or_else(|| AssetId::native(chain), |p| p.receipt_asset);
+    let receipt_std = pos_opt.map_or_else(
+        || default_receipt_standard_for_protocol(protocol),
+        |p| p.receipt_standard,
+    );
+    let custody_root = pos_opt.map_or_else(
+        || compute_custody_root(action_name, chain, owner, receipt_asset),
+        |p| p.custody_root,
+    );
+    let mut entitlements = SmallVec::new();
+    entitlements.push(EntitlementEffect::Acquire {
+        custody_root,
+        asset: receipt_asset,
+        standard: receipt_std,
+    });
+    (receipt_asset, receipt_std, entitlements)
+}
+
+enum MandateLookup<'m> {
+    Found(&'m RiskMandate, SourceSpan),
+    NotDeclared,
+    UnknownExplicit,
+}
+
+#[derive(Clone, Copy)]
+struct ActionMandateCheck<'a> {
+    verb: &'static str,
+    name: &'a str,
+    chain: Chain,
+    protocol: Option<ProtocolId>,
+    slippage_bps: Option<u32>,
+    slippage_span: Option<SourceSpan>,
+}
+
+impl<'a> ActionMandateCheck<'a> {
+    const fn new(verb: &'static str, name: &'a str, chain: Chain) -> Self {
+        Self {
+            verb,
+            name,
+            chain,
+            protocol: None,
+            slippage_bps: None,
+            slippage_span: None,
+        }
+    }
+
+    const fn with_protocol(mut self, protocol: ProtocolId) -> Self {
+        self.protocol = Some(protocol);
+        self
+    }
+
+    const fn with_slippage(mut self, slip: Option<(Bps, SourceSpan)>) -> Self {
+        if let Some((b, sp)) = slip {
+            self.slippage_bps = Some(b.raw());
+            self.slippage_span = Some(sp);
+        }
+        self
+    }
+}
+
+struct ActionBuildCtx<'a> {
+    verb: &'static str,
+    name: &'a str,
+    backend: ExecutionTarget,
+    explicit_batch: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+struct ActionOutputSpec<'a> {
+    verb: &'static str,
+    action_name: &'a str,
+    output_name: &'a str,
+    producer: NodeId,
+    ty: IrType,
+    availability: Availability,
+    receipt_standard: Option<ReceiptStandard>,
+    producer_span: SourceSpan,
+}
+
+#[derive(Clone, Copy)]
+struct DepositOutputsSpec<'a> {
+    name: &'a str,
+    nid: NodeId,
+    chain: Chain,
+    batch_id: BatchId,
+    receipt_asset: AssetId,
+    receipt_std: ReceiptStandard,
+    span: SourceSpan,
+}
+
+struct EvalReadArgs {
+    arg_types: SmallVec<[IrType; 4]>,
+    arg_spans: SmallVec<[SourceSpan; 4]>,
+    input_vids: SmallVec<[ValueId; 4]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AssetDeclMode {
+    Native,
+    Token,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkspacePresence {
+    Unseen,
+    Seen,
+}
+
+struct RawPosition {
+    name: String,
+    parent_name: Option<(String, SourceSpan)>,
+    chain: Chain,
+    owner: Address,
+    protocol: Option<ProtocolId>,
+    underlying_protocol: Option<ProtocolId>,
+    base_currency: AssetId,
+    layer_kind: String,
+    receipt_standard: ReceiptStandard,
+    receipt_asset: AssetId,
+    pool_address: Option<Address>,
+    span: SourceSpan,
+}
+
+struct EmitReadNodeArgs {
+    name: String,
+    chain: Chain,
+    target: Address,
+    selector: [u8; 4],
+    max_staleness: u64,
+    out_ty: IrType,
+    input_vids: SmallVec<[ValueId; 4]>,
+    span: SourceSpan,
+}
+
+struct BridgeEndpoints {
+    src_chain: Chain,
+    dst_chain: Chain,
+    asset_in: AssetId,
+    asset_out: AssetId,
+}
+
+struct DepositInputCtx<'a> {
+    chain: Chain,
+    protocol: ProtocolId,
+    owner: Address,
+    target_addr: Address,
+    batch_id: BatchId,
+    action: &'a ActionBuildCtx<'a>,
+    ident_span: SourceSpan,
+}
+
+struct EmitDebtNodeArgs<'a> {
+    verb: &'static str,
+    name: &'a str,
+    chain: Chain,
+    batch_id: BatchId,
+    owner: Address,
+    protocol: ProtocolId,
+    market: Address,
+    asset: AssetId,
+    direction: DebtDirection,
+    inputs: SmallVec<[ValueId; 4]>,
+    span: SourceSpan,
+}
+
+struct EmitActionNodeArgs {
+    label: String,
+    chain: Chain,
+    batch_id: BatchId,
+    op: IrOp,
+    inputs: SmallVec<[ValueId; 4]>,
+    effects: EffectSet,
+    custody: Option<CustodyDomain>,
+    resources: SmallVec<[ResourceAccess; 4]>,
+    entitlements: SmallVec<[EntitlementEffect; 2]>,
+    span: SourceSpan,
+}
+
+fn position_target_address(pos_opt: Option<&CompiledPosition>) -> Address {
+    pos_opt
+        .and_then(|p| {
+            p.pool_address.or(match p.receipt_asset.kind {
+                AssetKind::Erc20(a) => Some(a),
+                AssetKind::Native => None,
+            })
+        })
+        .unwrap_or(Address::ZERO)
+}
+
+fn prefix_name(prefix: Option<&str>, raw: &str) -> String {
+    prefix.map_or_else(|| raw.to_owned(), |p| format!("{p}_{raw}"))
+}
+
+fn parse_asset_decimals(
+    arena: &AstArena,
+    block: &BlockNode,
+    name: &str,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<u8> {
+    attr_u64(arena, block, "decimals", env, diagnostics).and_then(|(n, sp)| {
+        if n <= 77 {
+            u8::try_from(n).ok()
+        } else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!("asset \"{name}\" decimals `{n}` exceeds safe U256 range 0..=77"),
+                )
+                .with_span(sp),
+            );
+            None
+        }
+    })
+}
+
+fn parse_asset_address(
+    arena: &AstArena,
+    block: &BlockNode,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<Address> {
+    let a = arena.find_attr(block, "address")?;
+    let v = eval_expr(arena, a.value, env, diagnostics)?;
+    match v.as_const() {
+        Some(ConstValue::Address(addr)) => Some(*addr),
+        Some(ConstValue::String(s)) => parse_checked_address(s, v.span, diagnostics),
+        _ => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    "`asset.address` must be an EIP-55 address string",
+                )
+                .with_span(v.span),
+            );
+            None
+        }
+    }
+}
+
+fn validate_asset_required_attrs(
+    arena: &AstArena,
+    block: &BlockNode,
+    name: &str,
+    mode: AssetDeclMode,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> bool {
+    let has_addr = arena.find_attr(block, "address").is_some();
+    if mode == AssetDeclMode::Native && has_addr {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E1004,
+                format!("asset \"{name}\" cannot specify both `native = true` and `address`"),
+            )
+            .with_span(block.span),
+        );
+        return false;
+    }
+    if mode == AssetDeclMode::Token && !has_addr {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E1003,
+                format!(
+                    "asset \"{name}\" requires either `native = true` or `address = \"0x...\"`"
+                ),
+            )
+            .with_span(block.ident_span),
+        );
+        return false;
+    }
+    if arena.find_attr(block, "chain").is_none() {
+        diagnostics.push(missing_attr_diag(
+            "chain",
+            &format!("asset \"{name}\""),
+            block.ident_span,
+        ));
+    }
+    if arena.find_attr(block, "decimals").is_none() {
+        diagnostics.push(missing_attr_diag(
+            "decimals",
+            &format!("asset \"{name}\""),
+            block.ident_span,
+        ));
+    }
+    true
+}
+
+fn parse_optional_address_attr(
+    arena: &AstArena,
+    block: &BlockNode,
+    key: &str,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<Address> {
+    let attr = arena.find_attr(block, key)?;
+    let val = eval_expr(arena, attr.value, env, diagnostics)?;
+    match val.as_const() {
+        Some(ConstValue::Address(a)) => Some(*a),
+        Some(ConstValue::String(s)) => parse_checked_address(s, val.span, diagnostics),
+        None if val.ty == IrType::Address => None,
+        _ => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!("attribute `{key}` must evaluate to an EIP-55 EVM address"),
+                )
+                .with_span(val.span),
+            );
+            None
+        }
+    }
+}
+
+fn parse_mandate_chains(
+    arena: &AstArena,
+    block: &BlockNode,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> BTreeSet<Chain> {
+    let mut chains = BTreeSet::new();
+    if let Some(ch_attr) = arena.find_attr(block, "chains")
+        && let Some(val) = eval_expr(arena, ch_attr.value, env, diagnostics)
+        && let Some(ConstValue::List(items)) = val.as_const()
+    {
+        for item in items {
+            if let ConstValue::String(s) = item
+                && let Some(c) = parse_chain_slug(s, val.span, diagnostics)
+            {
+                chains.insert(c);
+            }
+        }
+    }
+    chains
+}
+
+fn parse_mandate_protocols(
+    arena: &AstArena,
+    block: &BlockNode,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> BTreeSet<ProtocolId> {
+    let mut protocols = BTreeSet::new();
+    if let Some(p_attr) = arena.find_attr(block, "protocols")
+        && let Some(val) = eval_expr(arena, p_attr.value, env, diagnostics)
+        && let Some(ConstValue::List(items)) = val.as_const()
+    {
+        for item in items {
+            if let ConstValue::String(s) = item
+                && let Some(p) = parse_protocol_slug(s, val.span, diagnostics)
+            {
+                protocols.insert(p);
+            }
+        }
+    }
+    protocols
+}
+
+fn parse_mandate_mode(
+    arena: &AstArena,
+    block: &BlockNode,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> MandateMode {
+    let Some((s, sp)) = attr_string(arena, block, "mode", env, diagnostics) else {
+        return MandateMode::Passive;
+    };
+    match s.as_str() {
+        "passive" => MandateMode::Passive,
+        "authorised" | "authorized" => MandateMode::Authorised,
+        other => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!(
+                        "invalid risk_mandate mode `{other}` (expected `passive` or `authorised`)"
+                    ),
+                )
+                .with_span(sp),
+            );
+            MandateMode::Passive
+        }
+    }
+}
+
+fn parse_mandate_health(
+    arena: &AstArena,
+    block: &BlockNode,
+    mandate_name: &str,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<HealthBand> {
+    let mut borrow_auth = attr_string(arena, block, "borrow", env, diagnostics)
+        .map_or(BorrowAuthority::Forbidden, |(s, sp)| {
+            parse_borrow_authority(&s, None, sp, diagnostics)
+        });
+    let mut target_bps = 15_000u32;
+    let mut tolerance_bps = 1_000u32;
+    let mut floor_bps = 12_500u32;
+    let mut health_span = block.span;
+
+    for &child_id in arena.child_blocks(block.blocks) {
+        if let Some(child) = arena.get_block(child_id)
+            && child.kind == BlockKind::Health
+        {
+            health_span = child.span;
+            check_allowed_attributes(
+                arena,
+                child,
+                "health block",
+                allowed_attrs_for_block(BlockKind::Health),
+                diagnostics,
+            );
+            if let Some((v, _)) = attr_u64(arena, child, "target_bps", env, diagnostics) {
+                target_bps = u32::try_from(v).unwrap_or(u32::MAX);
+            }
+            if let Some((v, _)) = attr_u64(arena, child, "tolerance_bps", env, diagnostics) {
+                tolerance_bps = u32::try_from(v).unwrap_or(u32::MAX);
+            }
+            if let Some((v, _)) = attr_u64(arena, child, "intermediate_floor_bps", env, diagnostics)
+            {
+                floor_bps = u32::try_from(v).unwrap_or(u32::MAX);
+            }
+            let cap = arena
+                .find_attr(child, "borrow_cap")
+                .and_then(|a| eval_expr(arena, a.value, env, diagnostics))
+                .and_then(|v| match v.as_const() {
+                    Some(ConstValue::Quantity(q)) => Some(*q),
+                    _ => None,
+                });
+            if let Some((s, sp)) = attr_string(arena, child, "borrow", env, diagnostics) {
+                borrow_auth = parse_borrow_authority(&s, cap, sp, diagnostics);
+            }
+        }
+    }
+
+    match HealthBand::new(target_bps, tolerance_bps, floor_bps, borrow_auth) {
+        Ok(h) => Some(h),
+        Err(err) => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E5001,
+                    format!("invalid health band on risk_mandate \"{mandate_name}\": {err}"),
+                )
+                .with_span(health_span)
+                .with_label(DiagnosticLabel {
+                    span: health_span,
+                    message: err.to_string(),
+                    is_primary: true,
+                }),
+            );
+            None
+        }
+    }
+}
+
+fn resolve_position_receipt_standard(
+    arena: &AstArena,
+    block: &BlockNode,
+    protocol: Option<ProtocolId>,
+    receipt_asset_res: Option<(AssetId, ReceiptStandard)>,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> ReceiptStandard {
+    if let Some((s, sp)) = attr_string(arena, block, "receipt_standard", env, diagnostics) {
+        parse_receipt_standard(&s, sp, diagnostics).unwrap_or(ReceiptStandard::Erc20Fungible)
+    } else if let Some(proto) = protocol {
+        default_receipt_standard_for_protocol(proto)
+    } else if let Some((_, std)) = receipt_asset_res {
+        std
+    } else {
+        ReceiptStandard::Erc20Fungible
+    }
+}
+
+fn validate_position_chain_alignment(pos: &RawPosition, diagnostics: &mut DiagnosticEnvelope) {
+    if pos.receipt_asset.chain != pos.chain {
+        let expected = AssetId::native(pos.chain);
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3020,
+                format!(
+                    "position \"{}\" is on chain `{}`, but `receipt_asset` `{}` lives on chain `{}`",
+                    pos.name, pos.chain, pos.receipt_asset, pos.receipt_asset.chain
+                ),
+            )
+            .with_span(pos.span)
+            .with_help(format!("declare a `{}` asset (like `{expected}`)", pos.chain)),
+        );
+    }
+    if pos.base_currency.chain != pos.chain {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3020,
+                format!(
+                    "position \"{}\" is on chain `{}`, but `base_currency` `{}` lives on chain `{}`",
+                    pos.name, pos.chain, pos.base_currency, pos.base_currency.chain
+                ),
+            )
+            .with_span(pos.span),
+        );
+    }
+}
+
+fn compute_position_depth(
+    pos: &RawPosition,
+    raw_positions: &[RawPosition],
+    by_name: &BTreeMap<String, usize>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> u8 {
+    let mut depth = 0u8;
+    let mut cursor = pos.parent_name.as_ref().map(|(n, _)| n.as_str());
+    let mut visited: Vec<&str> = vec![pos.name.as_str()];
+
+    while let Some(p_name) = cursor {
+        if let Some(cycle_idx) = visited.iter().position(|&v| v == p_name) {
+            let mut cycle_path: Vec<&str> = visited.get(cycle_idx..).unwrap_or(&[]).to_vec();
+            cycle_path.push(p_name);
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E2003,
+                    format!(
+                        "position parent cycle detected: {}",
+                        cycle_path.join(" -> ")
+                    ),
+                )
+                .with_span(pos.span),
+            );
+            break;
+        }
+        let Some(&p_idx) = by_name.get(p_name) else {
+            let p_span = pos.parent_name.as_ref().map_or(pos.span, |(_, sp)| *sp);
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E2002,
+                    format!(
+                        "position \"{}\" references unknown parent position `{p_name}`",
+                        pos.name
+                    ),
+                )
+                .with_span(p_span),
+            );
+            break;
+        };
+        visited.push(p_name);
+        depth = depth.saturating_add(1);
+        cursor = raw_positions
+            .get(p_idx)
+            .and_then(|p| p.parent_name.as_ref().map(|(n, _)| n.as_str()));
+    }
+    depth
+}
+
+fn read_on_tx_diag(read_name: &str, val: &TypedValue) -> Diagnostic {
+    let mut diag = Diagnostic::new(
+        DiagCode::E4003,
+        format!("`read \"{read_name}\"` (Stage::Snapshot) cannot consume Stage::Transaction value"),
+    )
+    .with_span(val.span)
+    .with_label(DiagnosticLabel {
+        span: val.span,
+        message: "onchain Transaction-stage value passed into offchain read".to_owned(),
+        is_primary: true,
+    })
+    .with_help(
+        "offchain RPC reads execute BEFORE transactions; split across an explicit receipt boundary or use Stage::Const/Snapshot arguments",
+    );
+    if let EvalPayload::Symbolic {
+        producer_span: Some(ps),
+        ..
+    } = val.payload
+    {
+        diag = diag.with_label(DiagnosticLabel {
+            span: ps,
+            message: "Transaction-stage value produced here".to_owned(),
+            is_primary: false,
+        });
+    }
+    diag
+}
+
+fn parse_swap_assets(
+    arena: &AstArena,
+    block: &BlockNode,
+    name: &str,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<(Chain, AssetId, AssetId)> {
+    let Some((chain_s, chain_sp)) = attr_string(arena, block, "chain", env, diagnostics) else {
+        diagnostics.push(missing_attr_diag(
+            "chain",
+            &format!("swap \"{name}\""),
+            block.ident_span,
+        ));
+        return None;
+    };
+    let chain = parse_chain_slug(&chain_s, chain_sp, diagnostics)?;
+    let Some((asset_in, _)) = resolve_asset_attr(arena, block, "asset_in", env, diagnostics) else {
+        diagnostics.push(missing_attr_diag(
+            "asset_in",
+            &format!("swap \"{name}\""),
+            block.ident_span,
+        ));
+        return None;
+    };
+    let Some((asset_out, _)) = resolve_asset_attr(arena, block, "asset_out", env, diagnostics)
+    else {
+        diagnostics.push(missing_attr_diag(
+            "asset_out",
+            &format!("swap \"{name}\""),
+            block.ident_span,
+        ));
+        return None;
+    };
+    if asset_in.chain != chain {
+        diagnostics.push(asset_mismatch_diag(
+            AssetId::native(chain),
+            asset_in,
+            chain_sp,
+            block.span,
+        ));
+        return None;
+    }
+    if asset_out.chain != chain {
+        diagnostics.push(asset_mismatch_diag(
+            AssetId::native(chain),
+            asset_out,
+            chain_sp,
+            block.span,
+        ));
+        return None;
+    }
+    Some((chain, asset_in, asset_out))
+}
+
+fn resolve_swap_router_effects(
+    arena: &AstArena,
+    block: &BlockNode,
+    name: &str,
+    external_quotes: ExternalQuotePolicy,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<EffectSet> {
+    let mut effects = EffectSet::from_bits(EffectSet::ONCHAIN_WRITE);
+    if let Some((r, r_sp)) = attr_string(arena, block, "router", env, diagnostics)
+        && r == "one_inch_v6"
+    {
+        if external_quotes == ExternalQuotePolicy::Disallowed {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E4021,
+                    format!(
+                        "swap \"{name}\" uses external quote provider `one_inch_v6` without explicit opt-in"
+                    ),
+                )
+                .with_span(r_sp)
+                .with_help("pass `--allow-external-quote` or switch to `router = \"convex\"`"),
+            );
+            return None;
+        }
+        effects = effects.union(EffectSet::from_bits(EffectSet::EXTERNAL_QUOTE));
+    } else {
+        effects = effects.union(EffectSet::from_bits(EffectSet::CONVEX_ROUTE_SOLVE));
+    }
+    Some(effects)
+}
+
+fn parse_bridge_endpoints(
+    arena: &AstArena,
+    block: &BlockNode,
+    name: &str,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<BridgeEndpoints> {
+    let Some((src_s, src_sp)) = attr_string(arena, block, "source_chain", env, diagnostics) else {
+        diagnostics.push(missing_attr_diag(
+            "source_chain",
+            &format!("bridge \"{name}\""),
+            block.ident_span,
+        ));
+        return None;
+    };
+    let Some((dst_s, dst_sp)) = attr_string(arena, block, "dest_chain", env, diagnostics) else {
+        diagnostics.push(missing_attr_diag(
+            "dest_chain",
+            &format!("bridge \"{name}\""),
+            block.ident_span,
+        ));
+        return None;
+    };
+    let src_chain = parse_chain_slug(&src_s, src_sp, diagnostics)?;
+    let dst_chain = parse_chain_slug(&dst_s, dst_sp, diagnostics)?;
+
+    let Some((asset_in, _)) = resolve_asset_attr(arena, block, "asset_in", env, diagnostics) else {
+        diagnostics.push(missing_attr_diag(
+            "asset_in",
+            &format!("bridge \"{name}\""),
+            block.ident_span,
+        ));
+        return None;
+    };
+    let Some((asset_out, _)) = resolve_asset_attr(arena, block, "asset_out", env, diagnostics)
+    else {
+        diagnostics.push(missing_attr_diag(
+            "asset_out",
+            &format!("bridge \"{name}\""),
+            block.ident_span,
+        ));
+        return None;
+    };
+    if asset_in.chain != src_chain {
+        diagnostics.push(asset_mismatch_diag(
+            AssetId::native(src_chain),
+            asset_in,
+            src_sp,
+            block.span,
+        ));
+        return None;
+    }
+    if asset_out.chain != dst_chain {
+        diagnostics.push(asset_mismatch_diag(
+            AssetId::native(dst_chain),
+            asset_out,
+            dst_sp,
+            block.span,
+        ));
+        return None;
+    }
+    Some(BridgeEndpoints {
+        src_chain,
+        dst_chain,
+        asset_in,
+        asset_out,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies FC-04 ERC-721 vs ERC-20 receipt standard with exact producer and consumer source spans"
+)]
+fn check_deposit_receipt_standard(
+    action_name: &str,
+    protocol: ProtocolId,
+    key_asset: AssetId,
+    key_std: ReceiptStandard,
+    key_pos_name: Option<&str>,
+    val: &TypedValue,
+    key_span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> bool {
+    let val_std = match val.payload {
+        EvalPayload::Symbolic {
+            receipt_standard, ..
+        } => receipt_standard,
+        EvalPayload::Const(ConstValue::PositionRef {
+            receipt_standard, ..
+        }) => Some(receipt_standard),
+        _ => None,
+    };
+    let effective_std = val_std.unwrap_or(key_std);
+    if protocol_requires_fungible_input(protocol)
+        && (effective_std == ReceiptStandard::Erc721Nft
+            || matches!(val.ty, IrType::ReceiptNft { .. }))
+    {
+        let src_label = key_pos_name.map_or_else(|| key_asset.to_string(), str::to_owned);
+        let prod_span = match val.payload {
+            EvalPayload::Symbolic {
+                producer_span: Some(ps),
+                ..
+            } => ps,
+            _ => key_span,
+        };
+        diagnostics.push(incompatible_receipt_standard_diag(
+            action_name,
+            protocol,
+            &src_label,
+            ReceiptStandard::Erc721Nft,
+            val.span,
+            prod_span,
+        ));
+        return false;
+    }
+    true
+}
+
+fn push_deposit_asset_resources(
+    dep: &DepositInputCtx<'_>,
+    key_asset: AssetId,
+    resources: &mut SmallVec<[ResourceAccess; 4]>,
+) {
+    resources.push(ResourceAccess {
+        key: ResourceKey::WalletBalance {
+            chain: dep.chain,
+            owner: dep.owner,
+            asset: key_asset,
+        },
+        mode: AccessMode::Write,
+    });
+    if let AssetKind::Erc20(token) = key_asset.kind {
+        resources.push(ResourceAccess {
+            key: ResourceKey::Allowance {
+                chain: dep.chain,
+                owner: dep.owner,
+                token,
+                spender: dep.target_addr,
+            },
+            mode: AccessMode::Write,
+        });
+    }
+}
+
+fn parse_debt_action_target(
+    arena: &AstArena,
+    block: &BlockNode,
+    ctx: &ActionBuildCtx<'_>,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<(ProtocolId, Chain, AssetId, Address)> {
+    let protocol = attr_string(arena, block, "protocol", env, diagnostics)
+        .and_then(|(s, sp)| parse_protocol_slug(&s, sp, diagnostics))
+        .unwrap_or(ProtocolId::AaveV3);
+    let Some((asset, _)) = resolve_asset_attr(arena, block, "asset", env, diagnostics) else {
+        diagnostics.push(missing_attr_diag(
+            "asset",
+            &format!("{} \"{}\"", ctx.verb, ctx.name),
+            block.ident_span,
+        ));
+        return None;
+    };
+    let chain = attr_string(arena, block, "chain", env, diagnostics)
+        .and_then(|(s, sp)| parse_chain_slug(&s, sp, diagnostics))
+        .unwrap_or(asset.chain);
+    if asset.chain != chain {
+        diagnostics.push(asset_mismatch_diag(
+            AssetId::native(chain),
+            asset,
+            block.ident_span,
+            block.span,
+        ));
+        return None;
+    }
+    let market = parse_optional_address_attr(arena, block, "market", env, diagnostics)
+        .unwrap_or(Address::ZERO);
+    Some((protocol, chain, asset, market))
+}
+
+fn missing_attr_diag(attr: &str, block_label: &str, span: SourceSpan) -> Diagnostic {
+    Diagnostic::new(
+        DiagCode::E1003,
+        format!("missing required attribute `{attr}` on {block_label}"),
+    )
+    .with_span(span)
+    .with_label(DiagnosticLabel {
+        span,
+        message: format!("attribute `{attr}` is required"),
+        is_primary: true,
+    })
+}
+
+fn duplicate_decl_diag(
+    kind: &str,
+    name: &str,
+    dup_span: SourceSpan,
+    prev_span: SourceSpan,
+) -> Diagnostic {
+    Diagnostic::new(
+        DiagCode::E2001,
+        format!("duplicate {kind} declaration `{name}`"),
+    )
+    .with_span(dup_span)
+    .with_label(DiagnosticLabel {
+        span: dup_span,
+        message: "redeclared here".to_owned(),
+        is_primary: true,
+    })
+    .with_label(DiagnosticLabel {
+        span: prev_span,
+        message: "first declared here".to_owned(),
+        is_primary: false,
+    })
+}
+
+fn incompatible_receipt_standard_diag(
+    consumer_label: &str,
+    protocol: ProtocolId,
+    producer_label: &str,
+    actual_std: ReceiptStandard,
+    consumer_span: SourceSpan,
+    producer_span: SourceSpan,
+) -> Diagnostic {
+    Diagnostic::new(
+        DiagCode::E3023,
+        format!(
+            "incompatible receipt standard for `{consumer_label}` ({protocol}): requires fungible ERC-20/ERC-4626 share, but `{producer_label}` produces `{actual_std:?}`"
+        ),
+    )
+    .with_span(consumer_span)
+    .with_label(DiagnosticLabel {
+        span: consumer_span,
+        message: format!("{protocol} requires fungible ERC-20 shares (cannot accept {actual_std:?})"),
+        is_primary: true,
+    })
+    .with_label(DiagnosticLabel {
+        span: producer_span,
+        message: format!("non-fungible `{actual_std:?}` receipt declared here"),
+        is_primary: false,
+    })
+    .with_help("wrap concentrated-liquidity ERC-721 positions through a verified fungible ERC-20 wrapper (e.g., `beefy_clm`) or use an ERC-20 AMM LP (e.g., `aerodrome_v2`) before entering Pendle SY")
+}
+
+fn attr_string(
+    arena: &AstArena,
+    block: &BlockNode,
+    key: &str,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<(String, SourceSpan)> {
+    let attr = arena.find_attr(block, key)?;
+    let val = eval_expr(arena, attr.value, env, diagnostics)?;
+    let Some(ConstValue::String(s)) = val.as_const() else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!("attribute `{key}` must evaluate to a string"),
+            )
+            .with_span(val.span),
+        );
+        return None;
+    };
+    Some((s.clone(), val.span))
+}
+
+fn attr_u64(
+    arena: &AstArena,
+    block: &BlockNode,
+    key: &str,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<(u64, SourceSpan)> {
+    let attr = arena.find_attr(block, key)?;
+    let val = eval_expr(arena, attr.value, env, diagnostics)?;
+    let Some(ConstValue::Uint256(u)) = val.as_const() else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!("attribute `{key}` must evaluate to an integer"),
+            )
+            .with_span(val.span),
+        );
+        return None;
+    };
+    u64::try_from(*u).ok().map(|n| (n, val.span))
+}
+
+fn attr_bool(
+    arena: &AstArena,
+    block: &BlockNode,
+    key: &str,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<bool> {
+    let attr = arena.find_attr(block, key)?;
+    let val = eval_expr(arena, attr.value, env, diagnostics)?;
+    let Some(ConstValue::Bool(b)) = val.as_const() else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!("attribute `{key}` must evaluate to a bool"),
+            )
+            .with_span(val.span),
+        );
+        return None;
+    };
+    Some(*b)
+}
+
+fn attr_bps(
+    arena: &AstArena,
+    block: &BlockNode,
+    key: &str,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<Bps> {
+    attr_bps_with_span(arena, block, key, env, diagnostics).map(|(b, _)| b)
+}
+
+fn attr_bps_with_span(
+    arena: &AstArena,
+    block: &BlockNode,
+    key: &str,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<(Bps, SourceSpan)> {
+    let attr = arena.find_attr(block, key)?;
+    let val = eval_expr(arena, attr.value, env, diagnostics)?;
+    match val.as_const() {
+        Some(ConstValue::Bps(b)) => Some((*b, val.span)),
+        Some(ConstValue::Uint256(u)) => u32::try_from(*u)
+            .ok()
+            .and_then(|n| Bps::new(n).ok())
+            .map(|b| (b, val.span)),
+        _ => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!("attribute `{key}` must be a `bps(...)` value"),
+                )
+                .with_span(val.span),
+            );
+            None
+        }
+    }
+}
+
+fn resolve_owner_attr(
+    arena: &AstArena,
+    block: &BlockNode,
+    env: &EvalEnv,
+    default_owner: Option<Address>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Address {
+    let Some(attr) = arena.find_attr(block, "owner") else {
+        return default_owner.unwrap_or(Address::ZERO);
+    };
+    let Some(val) = eval_expr(arena, attr.value, env, diagnostics) else {
+        return default_owner.unwrap_or(Address::ZERO);
+    };
+    match val.as_const() {
+        Some(ConstValue::Address(a)) => *a,
+        Some(ConstValue::String(s)) => {
+            parse_checked_address(s, val.span, diagnostics).unwrap_or(Address::ZERO)
+        }
+        None if val.ty == IrType::Address => Address::ZERO,
+        _ => {
+            diagnostics.push(
+                Diagnostic::new(DiagCode::E3004, "`owner` must evaluate to an EVM address")
+                    .with_span(val.span),
+            );
+            Address::ZERO
+        }
+    }
+}
+
+fn resolve_asset_attr(
+    arena: &AstArena,
+    block: &BlockNode,
+    key: &str,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<(AssetId, ReceiptStandard)> {
+    let attr = arena.find_attr(block, key)?;
+    let val = eval_expr(arena, attr.value, env, diagnostics)?;
+    match val.as_const() {
+        Some(ConstValue::AssetRef {
+            asset_id, standard, ..
+        }) => Some((*asset_id, *standard)),
+        Some(ConstValue::PositionRef {
+            receipt_asset,
+            receipt_standard,
+            ..
+        }) => Some((*receipt_asset, *receipt_standard)),
+        _ => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!("attribute `{key}` must evaluate to an `asset.<name>` reference"),
+                )
+                .with_span(val.span),
+            );
+            None
+        }
+    }
+}
+
+fn resolve_asset_map_key(
+    arena: &AstArena,
+    key: ObjectKeyKind,
+    key_span: SourceSpan,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<(AssetId, ReceiptStandard, Option<String>)> {
+    match key {
+        ObjectKeyKind::Expr(ke) => {
+            let v = eval_expr(arena, ke, env, diagnostics)?;
+            match v.as_const() {
+                Some(ConstValue::AssetRef {
+                    asset_id, standard, ..
+                }) => Some((*asset_id, *standard, None)),
+                Some(ConstValue::PositionRef {
+                    name,
+                    receipt_asset,
+                    receipt_standard,
+                }) => Some((*receipt_asset, *receipt_standard, Some(name.clone()))),
+                _ => {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            DiagCode::E3004,
+                            "deposit `assets` map key must be `(asset.<name>)` or `(position.<name>.receipt)`",
+                        )
+                        .with_span(key_span),
+                    );
+                    None
+                }
+            }
+        }
+        ObjectKeyKind::Ident(sym) => {
+            let name = arena.resolve(sym)?;
+            let Some(def) = env.assets.get(name) else {
+                diagnostics.push(
+                    Diagnostic::new(DiagCode::E2002, format!("unknown asset key `{name}`"))
+                        .with_span(key_span),
+                );
+                return None;
+            };
+            Some((def.asset_id, def.receipt_standard, None))
+        }
+    }
+}
+
+fn extract_position_ref_name(
+    arena: &AstArena,
+    expr_id: ExprId,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<(String, SourceSpan)> {
+    let expr = arena.get_expr(expr_id)?;
+    if let ExprKind::Traversal { root, ops } = expr.kind
+        && let Some(root_node) = arena.get_expr(root)
+        && let ExprKind::Var(r_sym) = root_node.kind
+        && arena.resolve(r_sym) == Some("position")
+        && let Some(first_op) = arena.traversal_ops(ops).first()
+        && let crate::ast::TraversalOpKind::GetAttr(p_sym) = first_op.kind
+        && let Some(p_name) = arena.resolve(p_sym)
+    {
+        return Some((p_name.to_owned(), expr.span));
+    }
+    if let ExprKind::String(s_sym) = expr.kind
+        && let Some(s) = arena.resolve(s_sym)
+    {
+        return Some((s.to_owned(), expr.span));
+    }
+    diagnostics.push(
+        Diagnostic::new(
+            DiagCode::E3004,
+            "expected a position reference `position.<name>`",
+        )
+        .with_span(expr.span),
+    );
+    None
+}
+
+fn parse_borrow_authority(
+    raw: &str,
+    cap: Option<Quantity<AssetId>>,
+    span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> BorrowAuthority {
+    match raw {
+        "forbidden" => BorrowAuthority::Forbidden,
+        "permitted" => BorrowAuthority::Permitted { cap },
+        other => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!(
+                        "invalid `borrow` policy `{other}` (expected `forbidden` or `permitted`)"
+                    ),
+                )
+                .with_span(span),
+            );
+            BorrowAuthority::Forbidden
+        }
+    }
+}
+
+fn parse_input_type_expr(
+    raw: &str,
+    span: SourceSpan,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<IrType> {
+    let trimmed = raw.trim();
+    match trimmed {
+        "address" => Some(IrType::Address),
+        "uint256" => Some(IrType::Uint256),
+        "int256" => Some(IrType::Int256),
+        "bool" => Some(IrType::Bool),
+        "bps" => Some(IrType::Bps),
+        "tick" => Some(IrType::Tick),
+        "bytes" | "string" => Some(IrType::Bytes),
+        "bytes32" => Some(IrType::Bytes32),
+        _ => {
+            if let Some(inner) = trimmed
+                .strip_prefix("quantity<")
+                .and_then(|s| s.strip_suffix('>'))
+            {
+                let asset_name = inner.strip_prefix("asset.").unwrap_or(inner);
+                let Some(def) = env.assets.get(asset_name) else {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            DiagCode::E2002,
+                            format!(
+                                "input type `{trimmed}` references unknown asset `{asset_name}`"
+                            ),
+                        )
+                        .with_span(span),
+                    );
+                    return None;
+                };
+                return Some(IrType::Quantity {
+                    asset: def.asset_id,
+                });
+            }
+            if let Some(inner) = trimmed
+                .strip_prefix("shares<")
+                .and_then(|s| s.strip_suffix('>'))
+            {
+                let asset_name = inner.strip_prefix("asset.").unwrap_or(inner);
+                let Some(def) = env.assets.get(asset_name) else {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            DiagCode::E2002,
+                            format!(
+                                "input type `{trimmed}` references unknown asset `{asset_name}`"
+                            ),
+                        )
+                        .with_span(span),
+                    );
+                    return None;
+                };
+                return Some(IrType::Shares {
+                    vault: def.asset_id,
+                });
+            }
+            diagnostics.push(
+                Diagnostic::new(DiagCode::E3004, format!("unknown input type `{trimmed}`"))
+                    .with_span(span),
+            );
+            None
+        }
+    }
+}
+
+fn parse_bound_input_value(
+    raw: &str,
+    expected_ty: IrType,
+    span: SourceSpan,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    match expected_ty {
+        IrType::Address => {
+            let addr = parse_checked_address(raw, span, diagnostics)?;
+            Some(TypedValue::constant(
+                ConstValue::Address(addr),
+                IrType::Address,
+                span,
+            ))
+        }
+        IrType::Uint256 => match parse_raw_u256(raw) {
+            Ok(u) => Some(TypedValue::constant(
+                ConstValue::Uint256(u),
+                IrType::Uint256,
+                span,
+            )),
+            Err(err) => {
+                diagnostics.push(Diagnostic::new(DiagCode::E0103, err.to_string()).with_span(span));
+                None
+            }
+        },
+        IrType::Quantity { asset } | IrType::Shares { vault: asset } => {
+            let decimals = env
+                .assets
+                .values()
+                .find(|a| a.asset_id == asset)
+                .map_or(18, |a| a.decimals);
+            let parsed = raw
+                .strip_prefix("raw:")
+                .map_or_else(|| parse_decimal_to_u256(raw, decimals), parse_raw_u256);
+            match parsed {
+                Ok(u) => Some(TypedValue::constant(
+                    ConstValue::Quantity(Quantity::new(asset, u)),
+                    expected_ty,
+                    span,
+                )),
+                Err(err) => {
+                    diagnostics
+                        .push(Diagnostic::new(DiagCode::E0103, err.to_string()).with_span(span));
+                    None
+                }
+            }
+        }
+        IrType::Bps => {
+            let Some(b) = raw.parse::<u32>().ok().and_then(|n| Bps::new(n).ok()) else {
+                diagnostics.push(
+                    Diagnostic::new(DiagCode::E3004, format!("invalid bps binding `{raw}`"))
+                        .with_span(span),
+                );
+                return None;
+            };
+            Some(TypedValue::constant(ConstValue::Bps(b), IrType::Bps, span))
+        }
+        IrType::Bool => match raw {
+            "true" => Some(TypedValue::constant(
+                ConstValue::Bool(true),
+                IrType::Bool,
+                span,
+            )),
+            "false" => Some(TypedValue::constant(
+                ConstValue::Bool(false),
+                IrType::Bool,
+                span,
+            )),
+            _ => {
+                diagnostics.push(
+                    Diagnostic::new(DiagCode::E3004, format!("invalid bool binding `{raw}`"))
+                        .with_span(span),
+                );
+                None
+            }
+        },
+        _ => Some(TypedValue::constant(
+            ConstValue::String(raw.to_owned()),
+            expected_ty,
+            span,
+        )),
+    }
+}
+
+fn check_type_compat(
+    expected: IrType,
+    actual: IrType,
+    expected_span: SourceSpan,
+    actual_span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> bool {
+    if expected == actual {
+        return true;
+    }
+    if let (IrType::Quantity { asset: exp }, IrType::Quantity { asset: act }) = (expected, actual) {
+        diagnostics.push(asset_mismatch_diag(exp, act, expected_span, actual_span));
+        return false;
+    }
+    diagnostics.push(
+        Diagnostic::new(
+            DiagCode::E3004,
+            format!("type mismatch: expected `{expected:?}`, got `{actual:?}`"),
+        )
+        .with_span(actual_span)
+        .with_label(DiagnosticLabel {
+            span: actual_span,
+            message: format!("found `{actual:?}`"),
+            is_primary: true,
+        })
+        .with_label(DiagnosticLabel {
+            span: expected_span,
+            message: format!("expected `{expected:?}` here"),
+            is_primary: false,
+        }),
+    );
+    false
+}
+
+fn check_quantity_asset(
+    val: &TypedValue,
+    expected: AssetId,
+    expected_span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> bool {
+    match val.ty {
+        IrType::Quantity { asset } if asset == expected => true,
+        IrType::Quantity { asset } => {
+            diagnostics.push(asset_mismatch_diag(
+                expected,
+                asset,
+                expected_span,
+                val.span,
+            ));
+            false
+        }
+        IrType::Shares { vault } if vault == expected => true,
+        IrType::Shares { vault } => {
+            diagnostics.push(asset_mismatch_diag(
+                expected,
+                vault,
+                expected_span,
+                val.span,
+            ));
+            false
+        }
+        other => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!("expected `Quantity<{expected}>`, got `{other:?}`"),
+                )
+                .with_span(val.span),
+            );
+            false
+        }
+    }
+}
+
+fn check_quantity_or_share_asset(
+    val: &TypedValue,
+    expected: AssetId,
+    expected_span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> bool {
+    match val.ty {
+        IrType::ReceiptNft { .. } => {
+            // Let receipt-standard check emit `E3023` when targeting fungible protocols.
+            true
+        }
+        _ => check_quantity_asset(val, expected, expected_span, diagnostics),
+    }
+}
+
+fn expr_references_read(arena: &AstArena, expr_id: ExprId) -> bool {
+    let Some(node) = arena.get_expr(expr_id) else {
+        return false;
+    };
+    match node.kind {
+        ExprKind::Traversal { root, ops } => {
+            if let Some(root_node) = arena.get_expr(root)
+                && let ExprKind::Var(r_sym) = root_node.kind
+                && arena.resolve(r_sym) == Some("read")
+            {
+                return true;
+            }
+            expr_references_read(arena, root)
+                || arena.traversal_ops(ops).iter().any(|op| {
+                    matches!(op.kind, crate::ast::TraversalOpKind::Index(idx) if expr_references_read(arena, idx))
+                })
+        }
+        ExprKind::Array(r) | ExprKind::FuncCall { args: r, .. } => arena
+            .expr_list(r)
+            .iter()
+            .any(|&child| expr_references_read(arena, child)),
+        ExprKind::Object(r) => arena.object_entries(r).iter().any(|entry| {
+            let key_hit =
+                matches!(entry.key, ObjectKeyKind::Expr(ke) if expr_references_read(arena, ke));
+            key_hit || expr_references_read(arena, entry.value)
+        }),
+        ExprKind::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_references_read(arena, cond)
+                || expr_references_read(arena, then_expr)
+                || expr_references_read(arena, else_expr)
+        }
+        ExprKind::Unary { expr, .. } => expr_references_read(arena, expr),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            expr_references_read(arena, lhs) || expr_references_read(arena, rhs)
+        }
+        ExprKind::ForExpr {
+            collection,
+            key_expr,
+            value_expr,
+            cond,
+            ..
+        } => {
+            expr_references_read(arena, collection)
+                || key_expr.is_some_and(|k| expr_references_read(arena, k))
+                || expr_references_read(arena, value_expr)
+                || cond.is_some_and(|c| expr_references_read(arena, c))
+        }
+        _ => false,
+    }
+}
+
+fn collect_local_refs(arena: &AstArena, expr_id: ExprId, out: &mut Vec<String>) {
+    let Some(node) = arena.get_expr(expr_id) else {
+        return;
+    };
+    match node.kind {
+        ExprKind::Traversal { root, ops } => {
+            if let Some(root_node) = arena.get_expr(root)
+                && let ExprKind::Var(r_sym) = root_node.kind
+                && matches!(arena.resolve(r_sym), Some("local" | "locals"))
+                && let Some(first) = arena.traversal_ops(ops).first()
+                && let crate::ast::TraversalOpKind::GetAttr(attr_sym) = first.kind
+                && let Some(name) = arena.resolve(attr_sym)
+            {
+                out.push(name.to_owned());
+            }
+            collect_local_refs(arena, root, out);
+            for op in arena.traversal_ops(ops) {
+                if let crate::ast::TraversalOpKind::Index(idx) = op.kind {
+                    collect_local_refs(arena, idx, out);
+                }
+            }
+        }
+        ExprKind::Array(r) | ExprKind::FuncCall { args: r, .. } => {
+            for &child in arena.expr_list(r) {
+                collect_local_refs(arena, child, out);
+            }
+        }
+        ExprKind::Object(r) => {
+            for entry in arena.object_entries(r) {
+                if let ObjectKeyKind::Expr(ke) = entry.key {
+                    collect_local_refs(arena, ke, out);
+                }
+                collect_local_refs(arena, entry.value, out);
+            }
+        }
+        ExprKind::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_local_refs(arena, cond, out);
+            collect_local_refs(arena, then_expr, out);
+            collect_local_refs(arena, else_expr, out);
+        }
+        ExprKind::Unary { expr, .. } => collect_local_refs(arena, expr, out),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_local_refs(arena, lhs, out);
+            collect_local_refs(arena, rhs, out);
+        }
+        ExprKind::ForExpr {
+            collection,
+            key_expr,
+            value_expr,
+            cond,
+            ..
+        } => {
+            collect_local_refs(arena, collection, out);
+            if let Some(k) = key_expr {
+                collect_local_refs(arena, k, out);
+            }
+            collect_local_refs(arena, value_expr, out);
+            if let Some(c) = cond {
+                collect_local_refs(arena, c, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalVisit {
+    Visiting,
+    Done,
+}
+
+fn dfs_locals(
+    name: &str,
+    deps: &BTreeMap<String, Vec<String>>,
+    spans: &BTreeMap<String, SourceSpan>,
+    visit: &mut BTreeMap<String, LocalVisit>,
+    stack: &mut Vec<String>,
+    order: &mut Vec<String>,
+    diagnostics: &mut DiagnosticEnvelope,
+) {
+    visit.insert(name.to_owned(), LocalVisit::Visiting);
+    stack.push(name.to_owned());
+
+    if let Some(children) = deps.get(name) {
+        for dep in children {
+            if !deps.contains_key(dep) {
+                continue;
+            }
+            match visit.get(dep).copied() {
+                Some(LocalVisit::Visiting) => {
+                    let start = stack.iter().position(|n| n == dep).unwrap_or(0);
+                    let mut path: Vec<&str> = stack
+                        .get(start..)
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    path.push(dep);
+                    let span = spans.get(name).copied();
+                    let mut diag = Diagnostic::new(
+                        DiagCode::E2003,
+                        format!("cyclic `locals` dependency detected: {}", path.join(" -> ")),
+                    );
+                    if let Some(sp) = span {
+                        diag = diag.with_span(sp);
+                    }
+                    diagnostics.push(diag);
+                }
+                Some(LocalVisit::Done) => {}
+                None => {
+                    dfs_locals(dep, deps, spans, visit, stack, order, diagnostics);
+                }
+            }
+        }
+    }
+
+    stack.pop();
+    visit.insert(name.to_owned(), LocalVisit::Done);
+    order.push(name.to_owned());
+}
+
+fn compute_custody_root(name: &str, chain: Chain, owner: Address, receipt_asset: AssetId) -> B256 {
+    let mut w = CanonicalWriter::new("hpm.dev/v1/custody-root");
+    w.write_str(name)
+        .write_u64(chain.chain_id().0)
+        .write_address(owner)
+        .write_str(&receipt_asset.to_string());
+    w.finalize()
+}
+
+fn compute_snapshot_id(name: &str, chain: Chain, target: Address, selector: [u8; 4]) -> SnapshotId {
+    let mut w = CanonicalWriter::new("hpm.dev/v1/snapshot-slot");
+    w.write_str(name)
+        .write_u64(chain.chain_id().0)
+        .write_address(target)
+        .write_bytes(&selector);
+    SnapshotId(w.finalize())
+}
