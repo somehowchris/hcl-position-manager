@@ -1,0 +1,1212 @@
+[
+  {
+    "type": "constructor",
+    "inputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "name": "DisbursedBorrowerRewards",
+    "type": "event",
+    "inputs": [
+      {
+        "name": "mToken",
+        "type": "address",
+        "indexed": true,
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "borrower",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "emissionToken",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "totalAccrued",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "name": "DisbursedSupplierRewards",
+    "type": "event",
+    "inputs": [
+      {
+        "name": "mToken",
+        "type": "address",
+        "indexed": true,
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "supplier",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "emissionToken",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "totalAccrued",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "name": "FundsRescued",
+    "type": "event",
+    "inputs": [
+      {
+        "name": "token",
+        "type": "address",
+        "indexed": false,
+        "internalType": "address"
+      },
+      {
+        "name": "amount",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "name": "GlobalBorrowIndexUpdated",
+    "type": "event",
+    "inputs": [
+      {
+        "name": "mToken",
+        "type": "address",
+        "indexed": false,
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "emissionToken",
+        "type": "address",
+        "indexed": false,
+        "internalType": "address"
+      },
+      {
+        "name": "newIndex",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      },
+      {
+        "name": "newTimestamp",
+        "type": "uint32",
+        "indexed": false,
+        "internalType": "uint32"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "name": "GlobalSupplyIndexUpdated",
+    "type": "event",
+    "inputs": [
+      {
+        "name": "mToken",
+        "type": "address",
+        "indexed": false,
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "emissionToken",
+        "type": "address",
+        "indexed": false,
+        "internalType": "address"
+      },
+      {
+        "name": "newSupplyIndex",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      },
+      {
+        "name": "newSupplyGlobalTimestamp",
+        "type": "uint32",
+        "indexed": false,
+        "internalType": "uint32"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "name": "Initialized",
+    "type": "event",
+    "inputs": [
+      {
+        "name": "version",
+        "type": "uint8",
+        "indexed": false,
+        "internalType": "uint8"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "name": "InsufficientTokensToEmit",
+    "type": "event",
+    "inputs": [
+      {
+        "name": "user",
+        "type": "address",
+        "indexed": false,
+        "internalType": "address payable"
+      },
+      {
+        "name": "rewardToken",
+        "type": "address",
+        "indexed": false,
+        "internalType": "address"
+      },
+      {
+        "name": "amount",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "name": "NewBorrowRewardSpeed",
+    "type": "event",
+    "inputs": [
+      {
+        "name": "mToken",
+        "type": "address",
+        "indexed": true,
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "emissionToken",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "oldRewardSpeed",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      },
+      {
+        "name": "newRewardSpeed",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "name": "NewConfigCreated",
+    "type": "event",
+    "inputs": [
+      {
+        "name": "mToken",
+        "type": "address",
+        "indexed": true,
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "owner",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "emissionToken",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "supplySpeed",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      },
+      {
+        "name": "borrowSpeed",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      },
+      {
+        "name": "endTime",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "name": "NewEmissionCap",
+    "type": "event",
+    "inputs": [
+      {
+        "name": "oldEmissionCap",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      },
+      {
+        "name": "newEmissionCap",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "name": "NewEmissionConfigOwner",
+    "type": "event",
+    "inputs": [
+      {
+        "name": "mToken",
+        "type": "address",
+        "indexed": true,
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "emissionToken",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "currentOwner",
+        "type": "address",
+        "indexed": false,
+        "internalType": "address"
+      },
+      {
+        "name": "newOwner",
+        "type": "address",
+        "indexed": false,
+        "internalType": "address"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "name": "NewPauseGuardian",
+    "type": "event",
+    "inputs": [
+      {
+        "name": "oldPauseGuardian",
+        "type": "address",
+        "indexed": false,
+        "internalType": "address"
+      },
+      {
+        "name": "newPauseGuardian",
+        "type": "address",
+        "indexed": false,
+        "internalType": "address"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "name": "NewRewardEndTime",
+    "type": "event",
+    "inputs": [
+      {
+        "name": "mToken",
+        "type": "address",
+        "indexed": true,
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "emissionToken",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "currentEndTime",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      },
+      {
+        "name": "newEndTime",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "name": "NewSupplyRewardSpeed",
+    "type": "event",
+    "inputs": [
+      {
+        "name": "mToken",
+        "type": "address",
+        "indexed": true,
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "emissionToken",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "oldRewardSpeed",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      },
+      {
+        "name": "newRewardSpeed",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "name": "Paused",
+    "type": "event",
+    "inputs": [
+      {
+        "name": "account",
+        "type": "address",
+        "indexed": false,
+        "internalType": "address"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "name": "RewardsPaused",
+    "type": "event",
+    "inputs": [],
+    "anonymous": false
+  },
+  {
+    "name": "RewardsUnpaused",
+    "type": "event",
+    "inputs": [],
+    "anonymous": false
+  },
+  {
+    "name": "Unpaused",
+    "type": "event",
+    "inputs": [
+      {
+        "name": "account",
+        "type": "address",
+        "indexed": false,
+        "internalType": "address"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "name": "_addEmissionConfig",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "_mToken",
+        "type": "address",
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "_owner",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "_emissionToken",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "_supplyEmissionPerSec",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "_borrowEmissionsPerSec",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "_endTime",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "name": "_pauseRewards",
+    "type": "function",
+    "inputs": [],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "name": "_rescueFunds",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "_tokenAddress",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "_amount",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "name": "_setEmissionCap",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "_newEmissionCap",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "name": "_setPauseGuardian",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "_newPauseGuardian",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "name": "_unpauseRewards",
+    "type": "function",
+    "inputs": [],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "name": "_updateBorrowSpeed",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "_mToken",
+        "type": "address",
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "_emissionToken",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "_newBorrowSpeed",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "name": "_updateEndTime",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "_mToken",
+        "type": "address",
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "_emissionToken",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "_newEndTime",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "name": "_updateOwner",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "_mToken",
+        "type": "address",
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "_emissionToken",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "_newOwner",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "name": "_updateSupplySpeed",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "_mToken",
+        "type": "address",
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "_emissionToken",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "_newSupplySpeed",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "name": "comptroller",
+    "type": "function",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "address",
+        "internalType": "contract Comptroller"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "name": "disburseBorrowerRewards",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "_mToken",
+        "type": "address",
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "_borrower",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "_sendTokens",
+        "type": "bool",
+        "internalType": "bool"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "name": "disburseSupplierRewards",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "_mToken",
+        "type": "address",
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "_supplier",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "_sendTokens",
+        "type": "bool",
+        "internalType": "bool"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "name": "emissionCap",
+    "type": "function",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "name": "getAllMarketConfigs",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "_mToken",
+        "type": "address",
+        "internalType": "contract MToken"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "tuple[]",
+        "components": [
+          {
+            "name": "owner",
+            "type": "address",
+            "internalType": "address"
+          },
+          {
+            "name": "emissionToken",
+            "type": "address",
+            "internalType": "address"
+          },
+          {
+            "name": "endTime",
+            "type": "uint256",
+            "internalType": "uint256"
+          },
+          {
+            "name": "supplyGlobalIndex",
+            "type": "uint224",
+            "internalType": "uint224"
+          },
+          {
+            "name": "supplyGlobalTimestamp",
+            "type": "uint32",
+            "internalType": "uint32"
+          },
+          {
+            "name": "borrowGlobalIndex",
+            "type": "uint224",
+            "internalType": "uint224"
+          },
+          {
+            "name": "borrowGlobalTimestamp",
+            "type": "uint32",
+            "internalType": "uint32"
+          },
+          {
+            "name": "supplyEmissionsPerSec",
+            "type": "uint256",
+            "internalType": "uint256"
+          },
+          {
+            "name": "borrowEmissionsPerSec",
+            "type": "uint256",
+            "internalType": "uint256"
+          }
+        ],
+        "internalType": "struct MultiRewardDistributorCommon.MarketConfig[]"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "name": "getConfigForMarket",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "_mToken",
+        "type": "address",
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "_emissionToken",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "tuple",
+        "components": [
+          {
+            "name": "owner",
+            "type": "address",
+            "internalType": "address"
+          },
+          {
+            "name": "emissionToken",
+            "type": "address",
+            "internalType": "address"
+          },
+          {
+            "name": "endTime",
+            "type": "uint256",
+            "internalType": "uint256"
+          },
+          {
+            "name": "supplyGlobalIndex",
+            "type": "uint224",
+            "internalType": "uint224"
+          },
+          {
+            "name": "supplyGlobalTimestamp",
+            "type": "uint32",
+            "internalType": "uint32"
+          },
+          {
+            "name": "borrowGlobalIndex",
+            "type": "uint224",
+            "internalType": "uint224"
+          },
+          {
+            "name": "borrowGlobalTimestamp",
+            "type": "uint32",
+            "internalType": "uint32"
+          },
+          {
+            "name": "supplyEmissionsPerSec",
+            "type": "uint256",
+            "internalType": "uint256"
+          },
+          {
+            "name": "borrowEmissionsPerSec",
+            "type": "uint256",
+            "internalType": "uint256"
+          }
+        ],
+        "internalType": "struct MultiRewardDistributorCommon.MarketConfig"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "name": "getCurrentEmissionCap",
+    "type": "function",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "name": "getCurrentOwner",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "_mToken",
+        "type": "address",
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "_emissionToken",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "name": "getGlobalBorrowIndex",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "mToken",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "index",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "name": "getGlobalSupplyIndex",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "mToken",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "index",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "name": "getOutstandingRewardsForUser",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "_mToken",
+        "type": "address",
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "_user",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "tuple[]",
+        "components": [
+          {
+            "name": "emissionToken",
+            "type": "address",
+            "internalType": "address"
+          },
+          {
+            "name": "totalAmount",
+            "type": "uint256",
+            "internalType": "uint256"
+          },
+          {
+            "name": "supplySide",
+            "type": "uint256",
+            "internalType": "uint256"
+          },
+          {
+            "name": "borrowSide",
+            "type": "uint256",
+            "internalType": "uint256"
+          }
+        ],
+        "internalType": "struct MultiRewardDistributorCommon.RewardInfo[]"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "name": "getOutstandingRewardsForUser",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "_user",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "tuple[]",
+        "components": [
+          {
+            "name": "mToken",
+            "type": "address",
+            "internalType": "address"
+          },
+          {
+            "name": "rewards",
+            "type": "tuple[]",
+            "components": [
+              {
+                "name": "emissionToken",
+                "type": "address",
+                "internalType": "address"
+              },
+              {
+                "name": "totalAmount",
+                "type": "uint256",
+                "internalType": "uint256"
+              },
+              {
+                "name": "supplySide",
+                "type": "uint256",
+                "internalType": "uint256"
+              },
+              {
+                "name": "borrowSide",
+                "type": "uint256",
+                "internalType": "uint256"
+              }
+            ],
+            "internalType": "struct MultiRewardDistributorCommon.RewardInfo[]"
+          }
+        ],
+        "internalType": "struct MultiRewardDistributorCommon.RewardWithMToken[]"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "name": "initialIndexConstant",
+    "type": "function",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint224",
+        "internalType": "uint224"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "name": "initialize",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "_comptroller",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "_pauseGuardian",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "name": "marketConfigs",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "config",
+        "type": "tuple",
+        "components": [
+          {
+            "name": "owner",
+            "type": "address",
+            "internalType": "address"
+          },
+          {
+            "name": "emissionToken",
+            "type": "address",
+            "internalType": "address"
+          },
+          {
+            "name": "endTime",
+            "type": "uint256",
+            "internalType": "uint256"
+          },
+          {
+            "name": "supplyGlobalIndex",
+            "type": "uint224",
+            "internalType": "uint224"
+          },
+          {
+            "name": "supplyGlobalTimestamp",
+            "type": "uint32",
+            "internalType": "uint32"
+          },
+          {
+            "name": "borrowGlobalIndex",
+            "type": "uint224",
+            "internalType": "uint224"
+          },
+          {
+            "name": "borrowGlobalTimestamp",
+            "type": "uint32",
+            "internalType": "uint32"
+          },
+          {
+            "name": "supplyEmissionsPerSec",
+            "type": "uint256",
+            "internalType": "uint256"
+          },
+          {
+            "name": "borrowEmissionsPerSec",
+            "type": "uint256",
+            "internalType": "uint256"
+          }
+        ],
+        "internalType": "struct MultiRewardDistributorCommon.MarketConfig"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "name": "pauseGuardian",
+    "type": "function",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "name": "paused",
+    "type": "function",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "bool",
+        "internalType": "bool"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "name": "updateMarketBorrowIndex",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "_mToken",
+        "type": "address",
+        "internalType": "contract MToken"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "name": "updateMarketBorrowIndexAndDisburseBorrowerRewards",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "_mToken",
+        "type": "address",
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "_borrower",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "_sendTokens",
+        "type": "bool",
+        "internalType": "bool"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "name": "updateMarketSupplyIndex",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "_mToken",
+        "type": "address",
+        "internalType": "contract MToken"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "name": "updateMarketSupplyIndexAndDisburseSupplierRewards",
+    "type": "function",
+    "inputs": [
+      {
+        "name": "_mToken",
+        "type": "address",
+        "internalType": "contract MToken"
+      },
+      {
+        "name": "_supplier",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "_sendTokens",
+        "type": "bool",
+        "internalType": "bool"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  }
+]
