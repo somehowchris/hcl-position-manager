@@ -7,7 +7,7 @@ use alloy_primitives::B256;
 use hpm_domain::{
     AsyncExecutionStrategy, BoundaryId, CanonicalWriter, DependencyKind, DiagCode, Diagnostic,
     DiagnosticEnvelope, ExecutionDag, FlowEdge, FlowNode, FlowNodeKind, GraphIdx, NodeStateDto,
-    PlanId, PlanResponse, SCHEMA_VERSION, SimulationCertificate,
+    PlanId, PlanResponse, ProgramId, SCHEMA_VERSION, SimulationCertificate,
 };
 use hpm_execution_ir::LoweredBundle;
 
@@ -33,6 +33,10 @@ pub struct FlowPlanOutput {
     /// `AtomicBundle` lacks a passing simulation certificate in `response.simulations`, any bridge
     /// amount is unresolved, or any `wave >= 1` bundle lacks a matching `AsyncBoundary` record!
     pub response: PlanResponse,
+    /// Canonical [`ProgramId`] binding this planned DAG to its source `ProgramIr` (propagated from
+    /// [`FlowDagArena::from_program_ir`] or deterministically hashed from the input arena when
+    /// constructed synthetically, enforced fail-closed against every [`LoweredBundle::program_id`]).
+    pub program_id: ProgramId,
     /// `true` iff planning succeeded with zero error diagnostics, zero unresolved bridge amounts,
     /// and complete `AsyncBoundary` coverage, making the plan ready for lowering & REVM simulation.
     pub ready_for_simulation: bool,
@@ -105,8 +109,12 @@ impl FlowPlanner {
         )
         .entered();
 
-        // Step 0: Deduplicate edges, verify input acyclicity, and isolate any pre-failed branches.
+        // Step 0: Deduplicate edges, bind source ProgramId before passes mutate the arena,
+        // verify input acyclicity, and isolate any pre-failed branches.
         arena.deduplicate_edges();
+        let program_id = arena
+            .program_id()
+            .unwrap_or_else(|| compute_arena_program_id(&arena));
         let _ = arena.topo_order_verified()?;
         let _blocked = arena.propagate_branch_failures();
 
@@ -177,6 +185,7 @@ impl FlowPlanner {
 
         Ok(FlowPlanOutput {
             response,
+            program_id,
             ready_for_simulation,
             arena,
             topo_order,
@@ -278,9 +287,10 @@ fn build_plan_diagnostics(
 pub struct VerifiedBundleAttestation<'a> {
     /// Actual concrete lowered execution bundle sealed by `hpm-lowering` and simulated by `hpm-sim`.
     ///
-    /// [`recompute_plan_approval_eligibility`] recomputes `compute_execution_id()`,
-    /// `calldata_hash()`, and `validate_sealed_invariants()` directly from `lowered_bundle` —
-    /// NEVER trusting caller-supplied digest fields!
+    /// [`recompute_plan_output_approval_eligibility`] recomputes `compute_execution_id()`,
+    /// `calldata_hash()`, and `validate_sealed_invariants()` directly from `lowered_bundle`, and
+    /// verifies `lowered_bundle.program_id == output.program_id` — NEVER trusting caller-supplied
+    /// digest fields!
     pub lowered_bundle: &'a LoweredBundle,
     /// Externally supplied expected REVM simulation certificate approval digest (held or computed
     /// outside `certificate`, NEVER sourced self-referentially from `certificate.approval_digest`).
@@ -301,6 +311,7 @@ fn boundaries_match(lhs: &[BoundaryId], rhs: &[BoundaryId]) -> bool {
 
 fn verify_single_bundle_attestation(
     bundle: &hpm_domain::AtomicBundle,
+    expected_program_id: ProgramId,
     known_boundaries: &BTreeSet<u32>,
     required_guards: &[BundleGuardRequirement],
     simulations: &[hpm_domain::BundleSimulationRef],
@@ -317,7 +328,8 @@ fn verify_single_bundle_attestation(
         &bundle.node_indices,
         &bundle.required_boundaries,
     );
-    if bundle.execution_id.is_zero()
+    if expected_program_id.0.is_zero()
+        || bundle.execution_id.is_zero()
         || bundle.calldata_hash.is_zero()
         || bundle.execution_id == pre_lowering_digest
     {
@@ -346,7 +358,7 @@ fn verify_single_bundle_attestation(
         return false;
     };
     let lb = att.lowered_bundle;
-    if lb.validate_sealed_invariants().is_err() {
+    if lb.program_id != expected_program_id || lb.validate_sealed_invariants().is_err() {
         return false;
     }
     let exec_id = lb.compute_execution_id();
@@ -406,22 +418,20 @@ fn verify_single_bundle_attestation(
     )
 }
 
-/// Recomputes `response.can_approve` fail-closed after concrete lowering (`hpm-lowering`) and local
-/// REVM simulation (`hpm-sim`) (`B2` / `M7` / `FC-01` / `FC-07`).
+/// Internal fail-closed approval recomputation helper invoked exclusively by
+/// [`recompute_plan_output_approval_eligibility`] (`B2` / `M7` / `FC-01` / `FC-07`).
 ///
-/// Sets `can_approve = true` ONLY when every active planned bundle has a matching concrete
-/// [`LoweredBundle`] passing `validate_sealed_invariants()`, exact `compute_execution_id()` &
-/// `calldata_hash()` & `required_boundaries` parity, matching `M7` `required_guards` commitment
-/// `(guard_address, checks_digest)` on `lowered_bundle.postcondition_commitment`, a passing
-/// `BundleSimulationRef`, and an unexpired [`SimulationCertificate`] verified via
-/// `verify_against_metadata` against the externally supplied `expected_approval_digest`.
-pub fn recompute_plan_approval_eligibility(
+/// Kept `pub(crate)` so external callers can NEVER bypass `output.required_bundle_guards`,
+/// `output.arena` borrow-cap assertions, or `output.program_id` binding by passing empty slices.
+pub(crate) fn recompute_plan_approval_eligibility(
     response: &mut PlanResponse,
+    expected_program_id: ProgramId,
     required_guards: &[BundleGuardRequirement],
     attestations: &[VerifiedBundleAttestation<'_>],
     now_secs: u64,
 ) -> bool {
-    if response.diagnostics.has_errors()
+    if expected_program_id.0.is_zero()
+        || response.diagnostics.has_errors()
         || response
             .dag
             .nodes
@@ -453,6 +463,7 @@ pub fn recompute_plan_approval_eligibility(
     for bundle in &response.dag.atomic_bundles {
         if !verify_single_bundle_attestation(
             bundle,
+            expected_program_id,
             &known_boundaries,
             required_guards,
             &response.simulations,
@@ -467,9 +478,10 @@ pub fn recompute_plan_approval_eligibility(
     true
 }
 
-/// Recomputes `output.response.can_approve` directly over a [`FlowPlanOutput`], verifying BOTH
-/// live `output.arena` borrow-cap assertions (`M7`) AND concrete [`VerifiedBundleAttestation`]
-/// bindings (`B2`).
+/// Recomputes `output.response.can_approve` fail-closed directly over a [`FlowPlanOutput`].
+///
+/// Enforces live `output.arena` borrow-cap assertions (`M7`), `output.program_id` parity against
+/// every [`LoweredBundle::program_id`], and concrete [`VerifiedBundleAttestation`] bindings (`B2`).
 pub fn recompute_plan_output_approval_eligibility(
     output: &mut FlowPlanOutput,
     attestations: &[VerifiedBundleAttestation<'_>],
@@ -522,7 +534,33 @@ pub fn recompute_plan_output_approval_eligibility(
         }
     }
     let guards: Vec<BundleGuardRequirement> = merged_guards.into_iter().collect();
-    recompute_plan_approval_eligibility(&mut output.response, &guards, attestations, now_secs)
+    recompute_plan_approval_eligibility(
+        &mut output.response,
+        output.program_id,
+        &guards,
+        attestations,
+        now_secs,
+    )
+}
+
+fn compute_arena_program_id(arena: &FlowDagArena) -> ProgramId {
+    let mut w = CanonicalWriter::new("hpm.dev/v1/flow-arena-program");
+    w.write_u32(u32::try_from(arena.node_count()).unwrap_or(u32::MAX));
+    for v in arena.vertices() {
+        w.write_u32(v.idx.0)
+            .write_str(&v.label)
+            .write_u8(flow_node_kind_tag(v.kind))
+            .write_u64(v.chain.chain_id().0)
+            .write_bytes(v.sender.as_slice())
+            .write_bytes(v.executor.as_slice());
+    }
+    w.write_u32(u32::try_from(arena.edge_count()).unwrap_or(u32::MAX));
+    for e in arena.edges() {
+        w.write_u32(e.from.0)
+            .write_u32(e.to.0)
+            .write_u8(dep_kind_tag(e.kind));
+    }
+    ProgramId(w.finalize())
 }
 
 /// Computes a deterministic, content-addressed BLAKE3 [`PlanId`] excluding cosmetic source spans.

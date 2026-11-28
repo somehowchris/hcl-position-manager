@@ -2084,6 +2084,84 @@ fn major_m2_rejects_underivable_opaque_call_even_with_explicit_slot_binding() {
 }
 
 #[test]
+fn major_m2_rejects_weiroll_erc20_transfer_max_spend_on_sender_when_executor_differs() {
+    let policy = LoweringPolicy::default();
+    let transfer_call = sample_transfer_call(
+        500,
+        ArgMutability::bounded(U256::from(100u64), U256::from(1_000u64)),
+    );
+    let make_guard = |spend_acct: Option<Address>| {
+        build_post_condition_guard_spec(
+            GUARD_ADDR,
+            &PostConditionBundle {
+                deadline: U256::from(1_795_000_300u64),
+                balanceFloors: vec![BalanceFloorCheck {
+                    token: WETH_ETH,
+                    account: RECIPIENT,
+                    minPostBal: U256::from(100u64),
+                }],
+                maxSpends: spend_acct
+                    .map(|account| MaxSpendCheck {
+                        token: WETH_ETH,
+                        account,
+                        preBalance: U256::from(10_000u64),
+                        maxSpend: U256::from(1_000u64),
+                    })
+                    .into_iter()
+                    .collect(),
+                ..PostConditionBundle::default()
+            },
+        )
+    };
+
+    // 1. Weiroll executes ERC20.transfer as `EXECUTOR`, NOT `SENDER`: MaxSpend on SENDER MUST fail
+    // closed with E5005 both implicitly AND with explicit slot_bindings (and floor-only too)!
+    let mut explicit_sender = make_guard(Some(SENDER));
+    explicit_sender.slot_bindings.push(MutableSlotGuardBinding {
+        call_index: 0,
+        arg_index: 1,
+        target: GuardBoundTarget::MaxSpend {
+            token: WETH_ETH,
+            account: SENDER,
+            max_bound: U256::from(1_000u64),
+        },
+    });
+    let mut floor_only = make_guard(None);
+    floor_only.slot_bindings.push(MutableSlotGuardBinding {
+        call_index: 0,
+        arg_index: 1,
+        target: GuardBoundTarget::OutputFloorOrDelta {
+            token: WETH_ETH,
+            account: RECIPIENT,
+            min_bound: U256::from(100u64),
+        },
+    });
+    for bad_guard in [make_guard(Some(SENDER)), explicit_sender, floor_only] {
+        let mut req = base_request(ExecutionTarget::Weiroll, vec![transfer_call.clone()]);
+        req.post_condition_guard = Some(bad_guard);
+        assert!(matches!(
+            lower_bundle(&req, &policy),
+            Err(LoweringError::PolicyViolation {
+                code: DiagCode::E5005,
+                ..
+            })
+        ));
+    }
+
+    // 2. MaxSpend on EXECUTOR (actual ERC20.transfer msg.sender) succeeds!
+    let mut ok_req = base_request(ExecutionTarget::Weiroll, vec![transfer_call.clone()]);
+    ok_req.post_condition_guard = Some(make_guard(Some(EXECUTOR)));
+    assert!(lower_bundle(&ok_req, &policy).is_ok());
+
+    // 3. When executor == sender, MaxSpend on SENDER matches the actual executor and succeeds!
+    let mut same_acct_req = base_request(ExecutionTarget::Weiroll, vec![transfer_call]);
+    same_acct_req.executor = SENDER;
+    same_acct_req.target_address = SENDER;
+    same_acct_req.post_condition_guard = Some(make_guard(Some(SENDER)));
+    assert!(lower_bundle(&same_acct_req, &policy).is_ok());
+}
+
+#[test]
 fn minor_multicall3_manifest_retains_allow_failure_and_blocks_mandatory_and_erc20_false() {
     let permit_opt = LoweringPolicy {
         optional_claim_policy: OptionalClaimPolicy::PermitExplicitOptionalClaims,

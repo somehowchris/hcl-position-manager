@@ -10,11 +10,11 @@ use bytes::Bytes;
 use hpm_domain::{
     AssetId, AssetKind, Availability, BatchId, BoundaryId, Chain, DependencyKind, DiagCode,
     Diagnostic, ExecutionTarget, FlowEdge, FlowNode, FlowNodeKind, GraphIdx, Known, NodeStateDto,
-    PositionId, ProtocolId, SourceSpan, Stage, TokenAmountDto,
+    PositionId, ProgramId, ProtocolId, SourceSpan, Stage, TokenAmountDto,
 };
 use hpm_execution_ir::{
     ActionGraph, CustodyDomain, EntitlementEffect, IrNode, IrOp, PostConditionCommitment,
-    ResourceAccess,
+    ProgramIr, ResourceAccess,
 };
 use hpm_kernel::verify_topo_order;
 use serde::{Deserialize, Serialize};
@@ -780,6 +780,7 @@ impl FlowGraphEdge {
 pub struct FlowDagArena {
     vertices: Vec<FlowVertex>,
     edges: Vec<FlowGraphEdge>,
+    program_id: Option<ProgramId>,
 }
 
 impl FlowDagArena {
@@ -795,7 +796,22 @@ impl FlowDagArena {
         Self {
             vertices: Vec::with_capacity(node_cap),
             edges: Vec::with_capacity(edge_cap),
+            program_id: None,
         }
+    }
+
+    /// Optional source [`ProgramId`] attached when lifted from a compiled [`ProgramIr`].
+    #[must_use]
+    pub const fn program_id(&self) -> Option<ProgramId> {
+        self.program_id
+    }
+
+    /// Attaches the authoritative source [`ProgramId`] to this arena so [`crate::FlowPlanner`]
+    /// binds approval eligibility strictly to [`hpm_execution_ir::LoweredBundle::program_id`].
+    #[must_use]
+    pub const fn with_program_id(mut self, program_id: ProgramId) -> Self {
+        self.program_id = Some(program_id);
+        self
     }
 
     /// Number of vertices in the arena.
@@ -890,6 +906,24 @@ impl FlowDagArena {
             );
             seen.insert(key)
         });
+    }
+
+    /// Lifts a complete compiled [`ProgramIr`] into a [`FlowDagArena`], propagating its canonical
+    /// [`ProgramId`] so downstream lowering and approval verification strictly bind every
+    /// [`hpm_execution_ir::LoweredBundle`] to the exact compiled program (`B2`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FlowGraphError`] on arena capacity overflow or invalid edge references.
+    pub fn from_program_ir(
+        ir: &ProgramIr,
+        default_target: ExecutionTarget,
+        default_sender: Address,
+        default_executor: Address,
+    ) -> Result<Self, FlowGraphError> {
+        let arena =
+            Self::from_action_graph(&ir.graph, default_target, default_sender, default_executor)?;
+        Ok(arena.with_program_id(ir.compute_program_id()))
     }
 
     /// Lifts a compiled `hpm_execution_ir::ActionGraph` into a [`FlowDagArena`], resolving SSA
