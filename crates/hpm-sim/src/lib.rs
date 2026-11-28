@@ -55,7 +55,7 @@ pub use decode::{
 pub use error::SimError;
 pub use guards::{
     BalanceReconciliationEntry, ExpectedOutputCheck, GuardEvalContext, HealthCheckStage,
-    HealthReading, Multicall3SubcallFailure, evaluate_all_guards,
+    HealthReading, Multicall3SubcallFailure, WitnessPinningStatus, evaluate_all_guards,
 };
 pub use inspector::{
     CallFrame, CallFrameKind, HpmInspector, SafeModuleFailure, SelfDestructRecord,
@@ -63,9 +63,9 @@ pub use inspector::{
 };
 pub use pipeline::{
     AssetBasePrice, ContractVerificationSpec, MAINNET_USDT_ADDRESS, PostConditionEnforcement,
-    ProtocolHealthProbe, SimulationOutput, SimulationRequest, Simulator, TrackedAllowanceQuery,
-    TrackedBalanceQuery, default_void_return_erc20_allowlist, runtime_codehash,
-    verify_certificate_against_bundle,
+    ProtocolHealthProbe, RegistryEnforcement, SimulationOutput, SimulationRequest, Simulator,
+    TrackedAllowanceQuery, TrackedBalanceQuery, default_void_return_erc20_allowlist,
+    runtime_codehash, verify_certificate_against_bundle,
 };
 
 /// Canonical schema version for simulation reports.

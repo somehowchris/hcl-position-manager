@@ -97,6 +97,20 @@ pub struct Multicall3SubcallFailure {
     pub reason: String,
 }
 
+/// Whether the simulation state backend carries an explicitly pinned [`hpm_rpc::SnapshotHeader`]
+/// (`FC-08` / `M13`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed witness pinning status ontology for FC-08 certification gating"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WitnessPinningStatus {
+    /// State backend is pinned to a verified header matching `req.header` & `bundle.block_ref`.
+    Pinned,
+    /// Offline witness snapshot was constructed without a pinned header — certification is denied!
+    Unpinned,
+}
+
 /// All inputs required to run the 7 mandatory scam/drain & invariant guards (`SPEC-03 §3.2`).
 #[derive(Clone, Debug)]
 pub struct GuardEvalContext<'a> {
@@ -153,6 +167,8 @@ pub struct GuardEvalContext<'a> {
     pub protocol_probe_failures: &'a [(String, String)],
     /// Mandatory onchain post-condition guard enforcement failures (`FC-10` / Blocker #4).
     pub postcondition_failures: &'a [String],
+    /// Whether the simulation state DB carries an explicit pinned header (`FC-08` / `M13`).
+    pub witness_pinning: WitnessPinningStatus,
 }
 
 /// Evaluates all 7 `AnomalyKind` scam/drain guards plus slippage and Safe silent-failure checks.
@@ -164,6 +180,7 @@ pub fn evaluate_all_guards(ctx: &GuardEvalContext<'_>) -> Result<Vec<AnomalyAler
     let mut alerts = Vec::new();
     let mut alert_seq: u32 = 1;
 
+    check_witness_pinning(ctx, &mut alerts, &mut alert_seq);
     check_net_base_drain(ctx, &mut alerts, &mut alert_seq)?;
     check_unpriced_custody_assets(ctx, &mut alerts, &mut alert_seq);
     check_postcondition_enforcement(ctx, &mut alerts, &mut alert_seq);
@@ -176,6 +193,26 @@ pub fn evaluate_all_guards(ctx: &GuardEvalContext<'_>) -> Result<Vec<AnomalyAler
     check_expected_output_slippage(ctx, &mut alerts, &mut alert_seq)?;
 
     Ok(alerts)
+}
+
+fn check_witness_pinning(
+    ctx: &GuardEvalContext<'_>,
+    alerts: &mut Vec<AnomalyAlert>,
+    seq: &mut u32,
+) {
+    if ctx.witness_pinning == WitnessPinningStatus::Unpinned {
+        alerts.push(AnomalyAlert {
+            alert_id: next_id("E5010-FC08-UNPINNED", seq),
+            severity: AlertSeverity::Critical,
+            kind: AnomalyKind::UntrustedCodeExecution {
+                target: ctx.executor,
+                call_type: "UNPINNED_OFFLINE_WITNESS".to_owned(),
+                observed_codehash: B256::ZERO,
+            },
+            summary: "FC-08: unpinned OfflineWitnessSnapshot cannot certify a bundle; pin snapshot with OfflineWitnessSnapshot::pinned_to(header)".to_owned(),
+            blocks_approval: true,
+        });
+    }
 }
 
 fn check_postcondition_enforcement(

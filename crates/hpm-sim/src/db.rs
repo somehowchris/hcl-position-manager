@@ -294,7 +294,6 @@ struct ForkStateCache {
 enum BridgeRequest {
     Basic {
         address: Address,
-        known_nonce: Option<u64>,
         reply: mpsc::SyncSender<Result<Option<AccountInfo>, SimError>>,
     },
     Storage {
@@ -305,6 +304,9 @@ enum BridgeRequest {
     BlockHash {
         number: u64,
         reply: mpsc::SyncSender<Result<Vec<(u64, B256)>, SimError>>,
+    },
+    VerifyHeaderCanonical {
+        reply: mpsc::SyncSender<Result<(), SimError>>,
     },
 }
 
@@ -333,17 +335,8 @@ impl ErpcDbBridge {
                 };
                 while let Ok(req) = rx.recv() {
                     match req {
-                        BridgeRequest::Basic {
-                            address,
-                            known_nonce,
-                            reply,
-                        } => {
-                            let res = rt.block_on(fetch_basic_pinned(
-                                &client,
-                                &header,
-                                address,
-                                known_nonce,
-                            ));
+                        BridgeRequest::Basic { address, reply } => {
+                            let res = rt.block_on(fetch_basic_pinned(&client, &header, address));
                             let _ = reply.send(res);
                         }
                         BridgeRequest::Storage {
@@ -360,6 +353,10 @@ impl ErpcDbBridge {
                                 rt.block_on(fetch_ancestor_block_hashes(&client, &header, number));
                             let _ = reply.send(res);
                         }
+                        BridgeRequest::VerifyHeaderCanonical { reply } => {
+                            let res = rt.block_on(verify_header_canonical_pinned(&client, &header));
+                            let _ = reply.send(res);
+                        }
                     }
                 }
             })
@@ -370,11 +367,29 @@ impl ErpcDbBridge {
     }
 }
 
+async fn verify_header_canonical_pinned(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+) -> Result<(), SimError> {
+    client
+        .verify_header_canonical(header)
+        .await
+        .map_err(|e| match e {
+            hpm_rpc::RpcError::ReorgDetected {
+                expected, observed, ..
+            } => SimError::ReorgDetected { expected, observed },
+            other => SimError::RpcUnavailable {
+                chain: header.chain,
+                block_hash: header.block_hash,
+                reason: other.to_string(),
+            },
+        })
+}
+
 async fn fetch_basic_pinned(
     client: &ErpcClient,
     header: &SnapshotHeader,
     address: Address,
-    known_nonce: Option<u64>,
 ) -> Result<Option<AccountInfo>, SimError> {
     let balance = client
         .get_balance_pinned(header, address)
@@ -393,19 +408,16 @@ async fn fetch_basic_pinned(
                 block_hash: header.block_hash,
                 reason: e.to_string(),
             })?;
-    // FC-08: Fetch exact EIP-1898 block-hash-pinned `eth_getTransactionCount` rather than
-    // guessing or synthesizing nonces!
-    let nonce = match known_nonce {
-        Some(n) => n,
-        None => client
-            .get_transaction_count_pinned(header, address)
-            .await
-            .map_err(|e| SimError::RpcUnavailable {
-                chain: header.chain,
-                block_hash: header.block_hash,
-                reason: e.to_string(),
-            })?,
-    };
+    // FC-08 (M13): ALWAYS fetch exact EIP-1898 block-hash-pinned `eth_getTransactionCount` rather
+    // than accepting caller-supplied nonce overrides!
+    let nonce = client
+        .get_transaction_count_pinned(header, address)
+        .await
+        .map_err(|e| SimError::RpcUnavailable {
+            chain: header.chain,
+            block_hash: header.block_hash,
+            reason: e.to_string(),
+        })?;
     let is_contract = !code_bytes.is_empty();
     if is_contract {
         let code_hash = keccak256(&code_bytes);
@@ -547,6 +559,39 @@ impl ErpcForkDb {
         &self.inner.header
     }
 
+    /// Returns `true` if caller supplied non-empty `known_nonces` overrides (forbidden for strict
+    /// live-fork certification per `FC-08` / `M13`).
+    #[must_use]
+    pub fn has_nonce_overrides(&self) -> bool {
+        !self.inner.known_nonces.is_empty()
+    }
+
+    /// Live-revalidates via `ErpcClient::verify_header_canonical` that this fork DB's pinned block
+    /// header is STILL canonical on upstream RPC (`M15`), preventing stale 100%-cached fork runs
+    /// from issuing a [`hpm_domain::SimulationCertificate`] after a chain reorg!
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError::ReorgDetected`] if the pinned block was reorged out, or
+    /// [`SimError::RpcUnavailable`] on transport/channel failure.
+    pub fn verify_header_canonical(&self) -> Result<(), SimError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.inner
+            .bridge
+            .tx
+            .send(BridgeRequest::VerifyHeaderCanonical { reply: reply_tx })
+            .map_err(|e| SimError::RpcUnavailable {
+                chain: self.inner.header.chain,
+                block_hash: self.inner.header.block_hash,
+                reason: format!("eRPC bridge channel closed: {e}"),
+            })?;
+        reply_rx.recv().map_err(|e| SimError::RpcUnavailable {
+            chain: self.inner.header.chain,
+            block_hash: self.inner.header.block_hash,
+            reason: format!("eRPC bridge reply dropped: {e}"),
+        })?
+    }
+
     /// Pre-warms the snapshot cache with a known account state (e.g., prefetched via `Multicall3`).
     pub fn seed_account(&self, address: Address, info: AccountInfo) {
         let mut guard = self.inner.cache.write();
@@ -573,13 +618,11 @@ impl DatabaseRef for ErpcForkDb {
         }
 
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let known_nonce = self.inner.known_nonces.get(&address).copied();
         self.inner
             .bridge
             .tx
             .send(BridgeRequest::Basic {
                 address,
-                known_nonce,
                 reply: reply_tx,
             })
             .map_err(|e| SimError::RpcUnavailable {
@@ -736,6 +779,30 @@ impl SimBackendDb {
         match self {
             Self::OfflineWitness(db) => db.snapshot().pinned_header.as_ref(),
             Self::ErpcFork(db) => Some(db.header()),
+        }
+    }
+
+    /// Returns `true` if a live fork DB was constructed with non-empty caller `known_nonces`
+    /// overrides (`FC-08` / `M13`).
+    #[must_use]
+    pub fn has_nonce_overrides(&self) -> bool {
+        match self {
+            Self::OfflineWitness(_) => false,
+            Self::ErpcFork(db) => db.has_nonce_overrides(),
+        }
+    }
+
+    /// Revalidates live canonicality before issuing a [`hpm_domain::SimulationCertificate`]
+    /// (`M15`): no-op for air-gapped offline witnesses, live `eth_getBlockByNumber` canonicality
+    /// check for [`Self::ErpcFork`] even on 100% cache hits!
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError::ReorgDetected`] or [`SimError::RpcUnavailable`] on canonicality failure.
+    pub fn verify_canonical_before_certification(&self) -> Result<(), SimError> {
+        match self {
+            Self::OfflineWitness(_) => Ok(()),
+            Self::ErpcFork(db) => db.verify_header_canonical(),
         }
     }
 

@@ -48,9 +48,105 @@ use crate::decode::{
 use crate::error::SimError;
 use crate::guards::{
     BalanceReconciliationEntry, ExpectedOutputCheck, GuardEvalContext, HealthCheckStage,
-    HealthReading, Multicall3SubcallFailure, evaluate_all_guards,
+    HealthReading, Multicall3SubcallFailure, WitnessPinningStatus, evaluate_all_guards,
 };
 use crate::inspector::{CallFrame, HpmInspector, SafeModuleFailure, SelfDestructRecord};
+
+/// Exact canonical Solidity ABI definitions for `contracts/src/HpmPostConditionGuard.sol:114-286`
+/// used to verify actual executed guard calldata against `PostConditionCommitment` (`FC-10`).
+mod guard_abi {
+    use alloy_sol_types::sol;
+
+    sol! {
+        struct CodehashCheck {
+            address target;
+            bytes32 expectedHash;
+        }
+        struct BeaconCodehashCheck {
+            address proxy;
+            bytes32 expectedProxyHash;
+            bytes4 beaconLookupSelector;
+            address expectedBeacon;
+            bytes32 expectedBeaconHash;
+            bytes32 expectedImplHash;
+        }
+        struct DiamondFacetCheck {
+            address diamond;
+            bytes4 selector;
+            bytes32 expectedFacetHash;
+        }
+        struct BalanceFloorCheck {
+            address token;
+            address account;
+            uint256 minPostBal;
+        }
+        struct MaxSpendCheck {
+            address token;
+            address account;
+            uint256 preBalance;
+            uint256 maxSpend;
+        }
+        struct BalanceDeltaCheck {
+            address token;
+            address account;
+            uint256 preBalance;
+            uint256 minIncrease;
+            uint256 maxDecrease;
+        }
+        struct ZeroAllowanceCheck {
+            address token;
+            address owner;
+            address spender;
+        }
+        struct AaveHealthCheck {
+            address pool;
+            address account;
+            uint256 minHealthFactor;
+            uint256 maxTotalDebtBase;
+        }
+        struct CompoundLiquidityCheck {
+            address comptroller;
+            address account;
+            uint256 minLiquidity;
+            uint256 maxShortfall;
+        }
+        struct DebtTokenCapCheck {
+            address debtToken;
+            address account;
+            uint256 maxDebtBalance;
+        }
+        struct PostConditionBundle {
+            uint256 deadline;
+            CodehashCheck[] codeChecks;
+            BeaconCodehashCheck[] beaconChecks;
+            DiamondFacetCheck[] diamondChecks;
+            BalanceFloorCheck[] balanceFloors;
+            MaxSpendCheck[] maxSpends;
+            BalanceDeltaCheck[] balanceDeltas;
+            ZeroAllowanceCheck[] zeroAllowances;
+            AaveHealthCheck[] aaveHealthChecks;
+            CompoundLiquidityCheck[] compoundLiquidityChecks;
+            DebtTokenCapCheck[] debtTokenCaps;
+        }
+
+        function assertDeadline(uint256 deadline) external view;
+        function assertCodehashes(
+            CodehashCheck[] calldata codeChecks,
+            BeaconCodehashCheck[] calldata beaconChecks,
+            DiamondFacetCheck[] calldata diamondChecks
+        ) external view;
+        function assertBalanceFloors(BalanceFloorCheck[] calldata checks) external view;
+        function assertMaxSpends(MaxSpendCheck[] calldata checks) external view;
+        function assertBalanceDeltas(BalanceDeltaCheck[] calldata checks) external view;
+        function assertZeroAllowances(ZeroAllowanceCheck[] calldata checks) external view;
+        function assertLendingInvariants(
+            AaveHealthCheck[] calldata aaveChecks,
+            CompoundLiquidityCheck[] calldata compoundChecks,
+            DebtTokenCapCheck[] calldata debtCaps
+        ) external view;
+        function assertPostConditions(PostConditionBundle calldata bundle) external view;
+    }
+}
 
 /// Canonical Ethereum Mainnet USDT address (known legacy void-return ERC-20 token).
 pub const MAINNET_USDT_ADDRESS: Address =
@@ -248,6 +344,20 @@ pub enum PostConditionEnforcement {
     AllowUnguardedDryRun,
 }
 
+/// Policy for enforcing manifest proxy validation via [`ContractRegistry`] (`FC-02`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed manifest registry enforcement policy ontology for FC-02 certification"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RegistryEnforcement {
+    /// Strict certification default (`FC-02`): `req.registry` MUST be `Some(...)` so every pinned
+    /// contract/proxy is validated against manifest proxy constraints before certification.
+    RequireManifestForCertification,
+    /// Permits dry-run simulation/testing without a loaded [`ContractRegistry`].
+    AllowUnregisteredDryRun,
+}
+
 /// Complete configuration for running the 7-step local REVM simulation pipeline on a
 /// [`LoweredBundle`].
 #[derive(Clone, Debug)]
@@ -273,7 +383,9 @@ pub struct SimulationRequest<'a> {
     pub expected_execution_id: Option<ExecutionId>,
     /// Policy governing mandatory terminal onchain post-condition guard verification (`FC-10`).
     pub postcondition_enforcement: PostConditionEnforcement,
-    /// Optional verified contract registry for rich ABI revert & event decoding.
+    /// Policy governing mandatory [`ContractRegistry`] manifest proxy validation (`FC-02`).
+    pub registry_enforcement: RegistryEnforcement,
+    /// Optional verified contract registry for manifest proxy enforcement & rich ABI decoding.
     pub registry: Option<&'a ContractRegistry>,
     /// Optional additional pre-state contract/proxy verification specs (`FC-02`, `E3031`..`E3034`).
     /// Cannot weaken, suppress, or contradict `bundle.sealed_code_pins`!
@@ -384,9 +496,14 @@ impl Simulator {
         bundle: &LoweredBundle,
         req: &SimulationRequest<'_>,
     ) -> Result<SimulationOutput, SimError> {
-        // Step 1: Context pinning (including DB header binding), ExecutionId check (FC-01),
-        // Chain rules (FC-08), & Codehash/Proxy verification (FC-02).
-        validate_bundle_context(bundle, req, self.backend.pinned_header())?;
+        // Step 1: Context pinning (including DB header binding & rejecting caller nonce overrides),
+        // ExecutionId check (FC-01), Chain rules (FC-08), & Codehash/Proxy verification (FC-02).
+        validate_bundle_context(bundle, req, &self.backend)?;
+        let witness_pinning = if self.backend.pinned_header().is_some() {
+            WitnessPinningStatus::Pinned
+        } else {
+            WitnessPinningStatus::Unpinned
+        };
         let chain_sim = ChainSimulator::for_header(
             req.header,
             req.block_mode,
@@ -400,7 +517,7 @@ impl Simulator {
 
         // Step 2: Pre-state observation (native ETH, ERC-20 balanceOf & allowance via REVM eth_call).
         let tracked_accounts = collect_tracked_accounts(bundle, req);
-        let pre = observe_state_snapshot(&chain_sim, &overlay, &tracked_accounts, req)?;
+        let mut pre = observe_state_snapshot(&chain_sim, &overlay, &tracked_accounts, req)?;
         let pre_overlay = overlay.clone();
 
         // Step 3: Execute exact immutable sealed transactions verbatim with (HpmInspector, AccessListInspector).
@@ -413,9 +530,22 @@ impl Simulator {
             req.max_call_frames,
         )?;
 
-        // Step 4-7: Post-state diffing, revert/event decoding, scam/drain guards, & cryptographic certificate.
-        let post = observe_state_snapshot(&chain_sim, &overlay, &tracked_accounts, req)?;
-        assemble_simulation_output(
+        // Step 4-7: Post-state diffing (including auto-discovery of EVERY custody ERC-20 token
+        // touched by committed Transfer logs — M14!), revert/event decoding, scam/drain guards, &
+        // cryptographic certificate.
+        let mut post = observe_state_snapshot(&chain_sim, &overlay, &tracked_accounts, req)?;
+        let custody_accounts = collect_managed_custody_accounts(bundle, req);
+        let committed_transfers = extract_erc20_transfers(&executed.committed_logs);
+        discover_custody_erc20_balances(
+            &chain_sim,
+            &pre_overlay,
+            &overlay,
+            &custody_accounts,
+            &committed_transfers,
+            &mut pre.erc20,
+            &mut post.erc20,
+        );
+        let output = assemble_simulation_output(
             AssembleContext {
                 bundle,
                 req,
@@ -424,10 +554,18 @@ impl Simulator {
                 post_overlay: &overlay,
                 concrete_calls: &concrete_calls,
                 observed: &ObservedStates { pre, post },
+                witness_pinning,
             },
             executed,
             verification_receipts,
-        )
+        )?;
+
+        // M15: Before issuing ANY live `ErpcForkDb` SimulationCertificate, live-revalidate that the
+        // pinned block header is STILL canonical on upstream RPC (even on 100% cache hits!).
+        if output.report.certificate.is_some() {
+            self.backend.verify_canonical_before_certification()?;
+        }
+        Ok(output)
     }
 }
 
@@ -440,6 +578,64 @@ struct AssembleContext<'a> {
     post_overlay: &'a CacheDB<SimBackendDb>,
     concrete_calls: &'a [ConcreteCall],
     observed: &'a ObservedStates,
+    witness_pinning: WitnessPinningStatus,
+}
+
+fn discover_custody_erc20_balances(
+    chain_sim: &ChainSimulator,
+    pre_overlay: &CacheDB<SimBackendDb>,
+    post_overlay: &CacheDB<SimBackendDb>,
+    custody_accounts: &BTreeSet<Address>,
+    committed_transfers: &[crate::decode::DecodedErc20Transfer],
+    pre_erc20: &mut BTreeMap<TrackedBalanceQuery, U256>,
+    post_erc20: &mut BTreeMap<TrackedBalanceQuery, U256>,
+) {
+    let mut logged_out: BTreeMap<TrackedBalanceQuery, U256> = BTreeMap::new();
+    let mut logged_in: BTreeMap<TrackedBalanceQuery, U256> = BTreeMap::new();
+    let mut discovered: BTreeSet<TrackedBalanceQuery> = BTreeSet::new();
+
+    for xfer in committed_transfers {
+        if xfer.amount.is_zero() {
+            continue;
+        }
+        if custody_accounts.contains(&xfer.from) {
+            let q = TrackedBalanceQuery {
+                account: xfer.from,
+                token: xfer.token,
+            };
+            let entry = logged_out.entry(q).or_insert(U256::ZERO);
+            *entry = entry.saturating_add(xfer.amount);
+            if !pre_erc20.contains_key(&q) {
+                discovered.insert(q);
+            }
+        }
+        if custody_accounts.contains(&xfer.to) {
+            let q = TrackedBalanceQuery {
+                account: xfer.to,
+                token: xfer.token,
+            };
+            let entry = logged_in.entry(q).or_insert(U256::ZERO);
+            *entry = entry.saturating_add(xfer.amount);
+            if !pre_erc20.contains_key(&q) {
+                discovered.insert(q);
+            }
+        }
+    }
+
+    for q in discovered {
+        let calldata = balanceOfCall { account: q.account }.abi_encode();
+        let pre_q = static_view_u256(chain_sim, pre_overlay, q.token, &calldata);
+        let post_q = static_view_u256(chain_sim, post_overlay, q.token, &calldata);
+        let (pre_val, post_val) = match (pre_q, post_q) {
+            (Ok(pre_v), Ok(post_v)) => (pre_v, post_v),
+            _ => (
+                logged_out.get(&q).copied().unwrap_or(U256::ZERO),
+                logged_in.get(&q).copied().unwrap_or(U256::ZERO),
+            ),
+        };
+        pre_erc20.insert(q, pre_val);
+        post_erc20.insert(q, post_val);
+    }
 }
 
 struct ObservedState {
@@ -600,6 +796,7 @@ struct EconomicsInput<'a> {
     gas_breakdown: &'a GasBreakdown,
     approval_deltas: &'a [ApprovalDeltaDto],
     verification_receipts: &'a [LiveVerificationReceipt],
+    witness_pinning: WitnessPinningStatus,
 }
 
 struct CustodyValuationResult {
@@ -613,6 +810,7 @@ fn evaluate_custody_base_values(
     bundle: &LoweredBundle,
     req: &SimulationRequest<'_>,
     observed: &ObservedStates,
+    erc20_transfers: &[crate::decode::DecodedErc20Transfer],
 ) -> Result<CustodyValuationResult, SimError> {
     let custody_accounts = collect_managed_custody_accounts(bundle, req);
     let mut unpriced_set = BTreeSet::new();
@@ -634,6 +832,17 @@ fn evaluate_custody_base_values(
         &req.asset_prices,
         &mut unpriced_set,
     )?;
+    // M14 defense-in-depth: ANY non-zero outbound ERC-20 transfer from a managed custody account
+    // whose token lacks a price MUST also trigger `E5010-UNPRICED`, even on non-standard tokens
+    // whose `balanceOf` returns 0.
+    for xfer in erc20_transfers {
+        if !xfer.amount.is_zero() && custody_accounts.contains(&xfer.from) {
+            let asset = AssetId::erc20(bundle.chain, xfer.token);
+            if asset != req.base_currency && !req.asset_prices.contains_key(&asset) {
+                unpriced_set.insert(asset);
+            }
+        }
+    }
     Ok(CustodyValuationResult {
         custody_accounts,
         pre_base_u128,
@@ -660,7 +869,8 @@ fn evaluate_economics_and_guards(
         &input.observed.post.erc20,
         &erc20_transfers,
     );
-    let custody_val = evaluate_custody_base_values(input.bundle, input.req, input.observed)?;
+    let custody_val =
+        evaluate_custody_base_values(input.bundle, input.req, input.observed, &erc20_transfers)?;
 
     let dual_valuation = build_sim_dual_valuation(
         input.req.base_currency,
@@ -693,7 +903,7 @@ fn evaluate_economics_and_guards(
 
     let postcondition_failures = verify_mandatory_postcondition_guard(
         input.bundle,
-        input.req.postcondition_enforcement,
+        input.req,
         input.executed,
         effective_outcome,
     );
@@ -723,6 +933,7 @@ fn evaluate_economics_and_guards(
         reapproval_required_addresses: &reapproval_required_addresses,
         protocol_probe_failures: &protocol_probe_failures,
         postcondition_failures: &postcondition_failures,
+        witness_pinning: input.witness_pinning,
     };
     let risk_alerts = evaluate_all_guards(&guard_ctx)?;
     Ok(EvaluatedEconomics {
@@ -785,6 +996,7 @@ fn assemble_simulation_output(
         gas_breakdown: &gas_breakdown,
         approval_deltas: &approval_deltas,
         verification_receipts: &verification_receipts,
+        witness_pinning: ctx.witness_pinning,
     })?;
 
     let revert_reason = build_revert_reason(
@@ -843,7 +1055,7 @@ fn finalize_simulation_report(
         emitted_logs: u32::try_from(executed.committed_logs.len()).unwrap_or(u32::MAX),
     };
     let execution_id = ctx.bundle.compute_execution_id();
-    let approval_digest = compute_approval_digest(&ApprovalDigestInput {
+    let simulation_outcome_digest = compute_simulation_outcome_digest(&ApprovalDigestInput {
         execution_id,
         bundle: ctx.bundle,
         block_mode: ctx.req.block_mode,
@@ -856,13 +1068,22 @@ fn finalize_simulation_report(
         approval_deltas: &parts.approval_deltas,
         alerts: &parts.econ.risk_alerts,
     });
+    let approval_digest = SimulationCertificate::compute_authenticated_digest_parts(
+        execution_id.0,
+        &ctx.bundle.block_ref,
+        ctx.bundle.mandate_hash,
+        ctx.bundle.expires_at_unix_secs,
+        simulation_outcome_digest,
+    );
     let has_blocking_alert = parts.econ.risk_alerts.iter().any(|a| a.blocks_approval);
-    let certificate = (effective_success && !has_blocking_alert).then_some(SimulationCertificate {
-        execution_id: execution_id.0,
-        approval_digest,
-        block_ref: ctx.bundle.block_ref,
-        mandate_hash: ctx.bundle.mandate_hash,
-        expires_at_unix_secs: ctx.bundle.expires_at_unix_secs,
+    let certificate = (effective_success && !has_blocking_alert).then(|| {
+        SimulationCertificate::new_authenticated(
+            execution_id.0,
+            ctx.bundle.block_ref,
+            ctx.bundle.mandate_hash,
+            ctx.bundle.expires_at_unix_secs,
+            simulation_outcome_digest,
+        )
     });
 
     SimulationReport {
@@ -890,14 +1111,14 @@ fn finalize_simulation_report(
 /// wall-clock time, and [`ReceiptGate`] via `hpm-kernel::evaluate_approval_gate`.
 ///
 /// Enforces:
-/// - `expected_approval_digest` MUST be non-zero AND match `cert.approval_digest` verbatim (NEVER
-///   accepting an arbitrary nonzero digest!).
 /// - `candidate_bundle.validate_sealed_invariants()` MUST pass.
-/// - `cert.{block_ref, mandate_hash, expires_at_unix_secs}` MUST match `candidate_bundle`.
+/// - `cert.verify_against_metadata(...)` cryptographically recomputes the authenticated BLAKE3
+///   certificate digest over `(candidate_exec_id, block_ref, mandate_hash, expires_at_unix_secs,
+///   cert.simulation_outcome_digest)` and verifies it equals `expected_approval_digest` AND
+///   `cert.approval_digest` (impossible to decouple `approval_digest` from `execution_id` across
+///   serialization boundaries!).
 /// - Post-async bundles (`wave > 0` or non-empty `required_boundaries`) MUST NOT pass with
 ///   [`ReceiptGate::NotRequired`] (`FC-07`).
-/// - `cert.execution_id` MUST equal `candidate_bundle.compute_execution_id()` (which commits the
-///   single immutable sealed `transactions` list verbatim!).
 #[must_use]
 pub fn verify_certificate_against_bundle(
     cert: &SimulationCertificate,
@@ -906,13 +1127,17 @@ pub fn verify_certificate_against_bundle(
     now_unix_secs: u64,
     receipt_gate: ReceiptGate,
 ) -> ApprovalCheckResult {
-    if expected_approval_digest.is_zero()
-        || cert.approval_digest != expected_approval_digest
-        || candidate_bundle.validate_sealed_invariants().is_err()
-        || cert.block_ref != candidate_bundle.block_ref
-        || cert.mandate_hash != candidate_bundle.mandate_hash
-        || cert.expires_at_unix_secs != candidate_bundle.expires_at_unix_secs
-    {
+    if candidate_bundle.validate_sealed_invariants().is_err() {
+        return ApprovalCheckResult::DigestMismatch;
+    }
+    let candidate_exec_id = candidate_bundle.compute_execution_id();
+    if !cert.verify_against_metadata(
+        candidate_exec_id.0,
+        expected_approval_digest,
+        candidate_bundle.block_ref,
+        candidate_bundle.mandate_hash,
+        candidate_bundle.expires_at_unix_secs,
+    ) {
         return ApprovalCheckResult::DigestMismatch;
     }
     if (candidate_bundle.wave > 0 || !candidate_bundle.required_boundaries.is_empty())
@@ -920,7 +1145,6 @@ pub fn verify_certificate_against_bundle(
     {
         return ApprovalCheckResult::PendingReceipt;
     }
-    let candidate_exec_id = candidate_bundle.compute_execution_id();
     evaluate_approval_gate(
         candidate_exec_id.0.0,
         cert.execution_id.0,
@@ -930,10 +1154,291 @@ pub fn verify_certificate_against_bundle(
     )
 }
 
+struct DecodedGuardCall {
+    min_output_check_count: u32,
+    health_check_count: u32,
+    codehash_pin_count: u32,
+    deadline: Option<U256>,
+    output_floors: Vec<(Address, Address, U256)>,
+    aave_checks: Vec<(Address, Address, U256)>,
+    compound_checks: Vec<(Address, Address, U256)>,
+}
+
+fn len_u32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+fn decode_assert_postconditions_bundle(calldata: &[u8]) -> Result<DecodedGuardCall, String> {
+    let call = guard_abi::assertPostConditionsCall::abi_decode(calldata)
+        .map_err(|e| format!("FC-10: failed to ABI-decode assertPostConditions: {e}"))?;
+    let b = call.bundle;
+    let mut output_floors =
+        Vec::with_capacity(b.balanceFloors.len().saturating_add(b.balanceDeltas.len()));
+    for c in &b.balanceFloors {
+        output_floors.push((c.token, c.account, c.minPostBal));
+    }
+    for c in &b.balanceDeltas {
+        output_floors.push((c.token, c.account, c.minIncrease));
+    }
+    let aave_checks = b
+        .aaveHealthChecks
+        .iter()
+        .map(|c| (c.pool, c.account, c.minHealthFactor))
+        .collect();
+    let compound_checks = b
+        .compoundLiquidityChecks
+        .iter()
+        .map(|c| (c.comptroller, c.account, c.maxShortfall))
+        .collect();
+    Ok(DecodedGuardCall {
+        min_output_check_count: len_u32(b.balanceFloors.len())
+            .saturating_add(len_u32(b.maxSpends.len()))
+            .saturating_add(len_u32(b.balanceDeltas.len())),
+        health_check_count: len_u32(b.aaveHealthChecks.len())
+            .saturating_add(len_u32(b.compoundLiquidityChecks.len()))
+            .saturating_add(len_u32(b.debtTokenCaps.len())),
+        codehash_pin_count: len_u32(b.codeChecks.len())
+            .saturating_add(len_u32(b.beaconChecks.len()))
+            .saturating_add(len_u32(b.diamondChecks.len())),
+        deadline: Some(b.deadline),
+        output_floors,
+        aave_checks,
+        compound_checks,
+    })
+}
+
+fn decode_guard_calldata(calldata: &[u8]) -> Result<DecodedGuardCall, String> {
+    let sel = extract_selector(calldata)
+        .ok_or_else(|| "FC-10: guard calldata shorter than 4-byte selector".to_owned())?;
+    if sel == guard_abi::assertPostConditionsCall::SELECTOR {
+        return decode_assert_postconditions_bundle(calldata);
+    }
+    let mut decoded = DecodedGuardCall {
+        min_output_check_count: 0,
+        health_check_count: 0,
+        codehash_pin_count: 0,
+        deadline: None,
+        output_floors: Vec::new(),
+        aave_checks: Vec::new(),
+        compound_checks: Vec::new(),
+    };
+    if sel == guard_abi::assertBalanceFloorsCall::SELECTOR {
+        let call = guard_abi::assertBalanceFloorsCall::abi_decode(calldata)
+            .map_err(|e| format!("FC-10: failed to ABI-decode assertBalanceFloors: {e}"))?;
+        decoded.min_output_check_count = len_u32(call.checks.len());
+        for c in &call.checks {
+            decoded
+                .output_floors
+                .push((c.token, c.account, c.minPostBal));
+        }
+        return Ok(decoded);
+    }
+    if sel == guard_abi::assertMaxSpendsCall::SELECTOR {
+        let call = guard_abi::assertMaxSpendsCall::abi_decode(calldata)
+            .map_err(|e| format!("FC-10: failed to ABI-decode assertMaxSpends: {e}"))?;
+        decoded.min_output_check_count = len_u32(call.checks.len());
+        return Ok(decoded);
+    }
+    if sel == guard_abi::assertBalanceDeltasCall::SELECTOR {
+        let call = guard_abi::assertBalanceDeltasCall::abi_decode(calldata)
+            .map_err(|e| format!("FC-10: failed to ABI-decode assertBalanceDeltas: {e}"))?;
+        decoded.min_output_check_count = len_u32(call.checks.len());
+        for c in &call.checks {
+            decoded
+                .output_floors
+                .push((c.token, c.account, c.minIncrease));
+        }
+        return Ok(decoded);
+    }
+    if sel == guard_abi::assertLendingInvariantsCall::SELECTOR {
+        let call = guard_abi::assertLendingInvariantsCall::abi_decode(calldata)
+            .map_err(|e| format!("FC-10: failed to ABI-decode assertLendingInvariants: {e}"))?;
+        decoded.health_check_count = len_u32(call.aaveChecks.len())
+            .saturating_add(len_u32(call.compoundChecks.len()))
+            .saturating_add(len_u32(call.debtCaps.len()));
+        for c in &call.aaveChecks {
+            decoded
+                .aave_checks
+                .push((c.pool, c.account, c.minHealthFactor));
+        }
+        for c in &call.compoundChecks {
+            decoded
+                .compound_checks
+                .push((c.comptroller, c.account, c.maxShortfall));
+        }
+        return Ok(decoded);
+    }
+    if sel == guard_abi::assertCodehashesCall::SELECTOR {
+        let call = guard_abi::assertCodehashesCall::abi_decode(calldata)
+            .map_err(|e| format!("FC-10: failed to ABI-decode assertCodehashes: {e}"))?;
+        decoded.codehash_pin_count = len_u32(call.codeChecks.len())
+            .saturating_add(len_u32(call.beaconChecks.len()))
+            .saturating_add(len_u32(call.diamondChecks.len()));
+        return Ok(decoded);
+    }
+    if sel == guard_abi::assertDeadlineCall::SELECTOR {
+        let call = guard_abi::assertDeadlineCall::abi_decode(calldata)
+            .map_err(|e| format!("FC-10: failed to ABI-decode assertDeadline: {e}"))?;
+        decoded.deadline = Some(call.deadline);
+        return Ok(decoded);
+    }
+    if sel == guard_abi::assertZeroAllowancesCall::SELECTOR {
+        let _call = guard_abi::assertZeroAllowancesCall::abi_decode(calldata)
+            .map_err(|e| format!("FC-10: failed to ABI-decode assertZeroAllowances: {e}"))?;
+        return Ok(decoded);
+    }
+
+    Err(format!(
+        "FC-10: executed guard selector 0x{} is not an allowlisted HpmPostConditionGuard entrypoint",
+        hex::encode(sel)
+    ))
+}
+
+const fn asset_to_guard_token_address(asset: AssetId) -> Address {
+    match asset.kind {
+        hpm_domain::AssetKind::Native => Address::ZERO,
+        hpm_domain::AssetKind::Erc20(address) => address,
+    }
+}
+
+fn verify_guard_frame_calldata(
+    guard_frame: &CallFrame,
+    bundle: &LoweredBundle,
+    req: &SimulationRequest<'_>,
+    pc: &PostConditionCommitment,
+    failures: &mut Vec<String>,
+) {
+    // 1. Cryptographically verify executed guard calldata matches `pc.checks_digest` using the
+    //    canonical `PostConditionCommitment::compute_checks_digest` shared with `hpm-lowering`.
+    let observed_digest =
+        PostConditionCommitment::compute_checks_digest(guard_frame.input.as_ref());
+    if observed_digest != pc.checks_digest {
+        failures.push(format!(
+            "FC-10: executed guard calldata digest {observed_digest} != sealed checks_digest {}",
+            pc.checks_digest
+        ));
+    }
+
+    // 2. For Multicall3 payloads, confirm the executed guard frame bytes equal the sealed terminal call.
+    if let LoweredPayload::Multicall3 { calls } = &bundle.payload
+        && calls
+            .last()
+            .is_none_or(|c| c.call_data.as_ref() != guard_frame.input.as_ref())
+    {
+        failures.push(
+            "FC-10: executed guard frame calldata diverges from sealed Multicall3 terminal call_data"
+                .to_owned(),
+        );
+    }
+
+    // 3. Decode actual HpmPostConditionGuard selector & arguments and reconcile exact check counts.
+    let decoded = match decode_guard_calldata(guard_frame.input.as_ref()) {
+        Ok(d) => d,
+        Err(msg) => {
+            failures.push(msg);
+            return;
+        }
+    };
+    let counts_match = decoded.min_output_check_count == pc.min_output_check_count
+        && decoded.health_check_count == pc.health_check_count
+        && decoded.codehash_pin_count == pc.codehash_pin_count;
+    if !counts_match {
+        failures.push(format!(
+            "FC-10: executed guard check counts (output={}, health={}, codehash={}) != sealed commitment ({}, {}, {})",
+            decoded.min_output_check_count,
+            decoded.health_check_count,
+            decoded.codehash_pin_count,
+            pc.min_output_check_count,
+            pc.health_check_count,
+            pc.codehash_pin_count
+        ));
+    }
+    if let Some(dl) = decoded.deadline
+        && dl > U256::from(bundle.expires_at_unix_secs)
+    {
+        failures.push(format!(
+            "FC-10: executed guard deadline {dl} exceeds bundle expiry {}",
+            bundle.expires_at_unix_secs
+        ));
+    }
+
+    // 4. Reconcile executed guard assertions against required expected outputs & live lending probes.
+    verify_guard_coverage(&decoded, req, failures);
+}
+
+fn verify_guard_coverage(
+    decoded: &DecodedGuardCall,
+    req: &SimulationRequest<'_>,
+    failures: &mut Vec<String>,
+) {
+    let slip_num = U256::from(BPS_DENOMINATOR.saturating_sub(req.mandate.max_slippage_bps.raw()));
+    let bps_den = U256::from(BPS_DENOMINATOR);
+    for exp in &req.expected_outputs {
+        let token_addr = asset_to_guard_token_address(exp.asset);
+        let min_required_output = checked_mul_div_u256(
+            *U256::from(exp.expected_output).as_limbs(),
+            *slip_num.as_limbs(),
+            *bps_den.as_limbs(),
+            Rounding::Down,
+        )
+        .map_or(U256::MAX, U256::from_limbs);
+        let covered = decoded.output_floors.iter().any(|&(tok, acct, floor)| {
+            tok == token_addr && acct == exp.recipient && floor >= min_required_output
+        });
+        if !covered {
+            failures.push(format!(
+                "FC-10: executed guard does not enforce expected output floor >= {min_required_output} for asset {} on recipient {}",
+                exp.asset, exp.recipient
+            ));
+        }
+    }
+    let final_floor_bps = req
+        .mandate
+        .health
+        .target_bps()
+        .saturating_sub(req.mandate.health.tolerance_bps())
+        .max(req.mandate.health.intermediate_floor_bps());
+    let required_hf_wad =
+        U256::from(final_floor_bps).saturating_mul(U256::from(100_000_000_000_000u64));
+    for probe in &req.health_probes {
+        match probe {
+            ProtocolHealthProbe::AaveV3 { pool, account, .. } => {
+                let covered = decoded.aave_checks.iter().any(|&(p, a, min_hf)| {
+                    p == *pool && a == *account && min_hf >= required_hf_wad
+                });
+                if !covered {
+                    failures.push(format!(
+                        "FC-10: executed guard lacks AaveHealthCheck for pool {pool} account {account} with minHealthFactor >= {required_hf_wad} ({final_floor_bps} bps)"
+                    ));
+                }
+            }
+            ProtocolHealthProbe::CompoundV2 {
+                comptroller,
+                account,
+                ..
+            } => {
+                let covered = decoded
+                    .compound_checks
+                    .iter()
+                    .any(|&(c, a, max_sf)| c == *comptroller && a == *account && max_sf.is_zero());
+                if !covered {
+                    failures.push(format!(
+                        "FC-10: executed guard lacks CompoundLiquidityCheck (maxShortfall == 0) for comptroller {comptroller} account {account}"
+                    ));
+                }
+            }
+        }
+    }
+}
+
 fn verify_postcondition_terminal_index(
     bundle: &LoweredBundle,
     pc: &PostConditionCommitment,
 ) -> Option<String> {
+    const WEIROLL_EXTENDED_FLAG: u8 = 0x40;
+    const WEIROLL_CALLTYPE_MASK: u8 = 0x03;
+    const WEIROLL_STATICCALL_FLAG: u8 = 0x02;
+
     let guard_idx = usize::try_from(pc.mandatory_guard_call_index).unwrap_or(usize::MAX);
     match &bundle.payload {
         LoweredPayload::Multicall3 { calls } => {
@@ -951,10 +1456,30 @@ fn verify_postcondition_terminal_index(
             }
         }
         LoweredPayload::Weiroll { commands, .. } | LoweredPayload::Makina { commands, .. } => {
-            if commands.is_empty() || guard_idx.checked_add(1) != Some(commands.len()) {
+            let Some(cmd) = commands.get(guard_idx) else {
                 return Some(format!(
-                    "FC-10: Weiroll/Makina mandatory_guard_call_index {} must be the terminal command (commands.len() = {})",
+                    "FC-10: Weiroll/Makina mandatory_guard_call_index {} out of bounds (commands.len() = {})",
                     pc.mandatory_guard_call_index,
+                    commands.len()
+                ));
+            };
+            let flags = cmd.as_slice().get(4).copied().unwrap_or(0);
+            let is_extended = (flags & WEIROLL_EXTENDED_FLAG) != 0;
+            let expected_len = if is_extended {
+                guard_idx.checked_add(2)
+            } else {
+                guard_idx.checked_add(1)
+            };
+            let call_type = flags & WEIROLL_CALLTYPE_MASK;
+            let target_addr = cmd.as_slice().get(12..32).map(Address::from_slice);
+            if expected_len != Some(commands.len())
+                || call_type != WEIROLL_STATICCALL_FLAG
+                || target_addr != Some(pc.guard_address)
+            {
+                return Some(format!(
+                    "FC-10: Weiroll/Makina mandatory_guard_call_index {} must be a terminal STATICCALL command targeting guard {} (extended={is_extended}, call_type={call_type}, target={target_addr:?}, commands.len()={})",
+                    pc.mandatory_guard_call_index,
+                    pc.guard_address,
                     commands.len()
                 ));
             }
@@ -978,7 +1503,7 @@ fn verify_postcondition_terminal_index(
 
 fn verify_mandatory_postcondition_guard(
     bundle: &LoweredBundle,
-    enforcement: PostConditionEnforcement,
+    req: &SimulationRequest<'_>,
     executed: &ExecutedBundle,
     outcome: EffectiveOutcome,
 ) -> Vec<String> {
@@ -989,7 +1514,7 @@ fn verify_mandatory_postcondition_guard(
 
     match &bundle.postcondition_commitment {
         None => {
-            if enforcement == PostConditionEnforcement::MandatoryForStateChanging
+            if req.postcondition_enforcement == PostConditionEnforcement::MandatoryForStateChanging
                 && is_state_changing
             {
                 failures.push(
@@ -1054,6 +1579,15 @@ fn verify_mandatory_postcondition_guard(
                         ));
                     }
                     Some(guard_pos) => {
+                        if let Some(guard_frame) = executed.call_frames.get(guard_pos) {
+                            verify_guard_frame_calldata(
+                                guard_frame,
+                                bundle,
+                                req,
+                                pc,
+                                &mut failures,
+                            );
+                        }
                         let post_guard_mut = executed
                             .call_frames
                             .get(guard_pos.saturating_add(1)..)
@@ -1080,10 +1614,17 @@ fn verify_mandatory_postcondition_guard(
 fn validate_bundle_context(
     bundle: &LoweredBundle,
     req: &SimulationRequest<'_>,
-    db_pinned_header: Option<&SnapshotHeader>,
+    backend: &SimBackendDb,
 ) -> Result<(), SimError> {
     // FC-01/FC-02/FC-07/FC-10: Validate all structural sealing invariants on the bundle FIRST!
     bundle.validate_sealed_invariants()?;
+
+    if backend.has_nonce_overrides() {
+        return Err(SimError::ContextMismatch(
+            "FC-08: caller known_nonces override is forbidden on live ErpcForkDb; nonces must be fetched via EIP-1898 pinned eth_getTransactionCount".to_owned(),
+        ));
+    }
+    let db_pinned_header = backend.pinned_header();
 
     if bundle.chain != req.header.chain {
         return Err(SimError::ContextMismatch(format!(
@@ -1123,27 +1664,47 @@ fn validate_bundle_context(
             || db_hdr.parent_hash != req.header.parent_hash
             || db_hdr.state_root != req.header.state_root
             || db_hdr.timestamp != req.header.timestamp
+            || db_hdr.prevrandao != req.header.prevrandao
         {
             return Err(SimError::ContextMismatch(format!(
-                "state DB pinned header (block #{}, state_root {}) diverges from request header (block #{}, state_root {})",
+                "state DB pinned header (block #{}, state_root {}, prevrandao {:?}) diverges from request header (block #{}, state_root {}, prevrandao {:?})",
                 db_hdr.block_number,
                 db_hdr.state_root,
+                db_hdr.prevrandao,
                 req.header.block_number,
-                req.header.state_root
+                req.header.state_root,
+                req.header.prevrandao
             )));
         }
     }
-    if let SimulationBlockMode::HypotheticalChildBlock {
-        next_block_number,
-        next_timestamp,
-        ..
-    } = req.block_mode
-        && (next_block_number <= req.header.block_number || next_timestamp < req.header.timestamp)
-    {
-        return Err(SimError::ContextMismatch(format!(
-            "HypotheticalChildBlock ({next_block_number} @ {next_timestamp}) must advance past pinned header ({} @ {})",
-            req.header.block_number, req.header.timestamp
-        )));
+    match req.block_mode {
+        SimulationBlockMode::HistoricalReplay => {
+            let Some(header_randao) = req.header.prevrandao else {
+                return Err(SimError::ContextMismatch(
+                    "FC-08: HistoricalReplay requires pinned SnapshotHeader.prevrandao (mix_hash)"
+                        .to_owned(),
+                ));
+            };
+            if req.prevrandao != header_randao {
+                return Err(SimError::ContextMismatch(format!(
+                    "FC-08: request prevrandao {} diverges from pinned SnapshotHeader.prevrandao {header_randao}",
+                    req.prevrandao
+                )));
+            }
+        }
+        SimulationBlockMode::HypotheticalChildBlock {
+            next_block_number,
+            next_timestamp,
+            ..
+        } => {
+            if next_block_number <= req.header.block_number || next_timestamp < req.header.timestamp
+            {
+                return Err(SimError::ContextMismatch(format!(
+                    "HypotheticalChildBlock ({next_block_number} @ {next_timestamp}) must advance past pinned header ({} @ {})",
+                    req.header.block_number, req.header.timestamp
+                )));
+            }
+        }
     }
     let expected_mandate_hash = req.mandate.canonical_hash();
     if bundle.mandate_hash != expected_mandate_hash {
@@ -1296,22 +1857,49 @@ fn verify_sealed_code_pin(
     }
 
     if let SealedProxyExpectation::Eip1967Beacon {
-        expected_beacon_address: Some(expected_beacon),
+        expected_beacon_address,
+        expected_beacon_codehash,
         ..
     } = &pin.proxy
     {
-        let beacon_slot = U256::from_be_bytes(EIP1967_BEACON_SLOT.0);
-        let beacon_val = overlay.storage_ref(pin.address, beacon_slot)?;
-        let actual_beacon = Address::from_word(B256::from(beacon_val.to_be_bytes::<32>()));
-        if actual_beacon != *expected_beacon {
+        let (Some(exp_beacon), Some(exp_beacon_hash)) =
+            (*expected_beacon_address, *expected_beacon_codehash)
+        else {
             return Err(SimError::VerificationFailed {
                 code: DiagCode::E3032,
                 address: pin.address,
-                detail: format!(
-                    "sealed EIP-1967 beacon address mismatch: expected {expected_beacon}, observed {actual_beacon}"
-                ),
+                detail: "FC-02: sealed Eip1967Beacon pin MUST specify both expected_beacon_address and expected_beacon_codehash".to_owned(),
             });
+        };
+        if let Some(registry) = req.registry
+            && let Some(manifest_contract) = registry.get_by_address(chain_id, pin.address)
+            && manifest_contract.proxy_kind == hpm_registry::ProxyKind::Eip1967Beacon
+        {
+            manifest_contract
+                .validate_beacon_pin(Some(exp_beacon), Some(exp_beacon_hash))
+                .map_err(|e| SimError::VerificationFailed {
+                    code: DiagCode::E3032,
+                    address: pin.address,
+                    detail: e.to_string(),
+                })?;
         }
+        let beacon_slot = U256::from_be_bytes(EIP1967_BEACON_SLOT.0);
+        let beacon_val = overlay.storage_ref(pin.address, beacon_slot)?;
+        let actual_beacon = Address::from_word(B256::from(beacon_val.to_be_bytes::<32>()));
+        let beacon_runtime = read_account_bytecode(overlay, actual_beacon)?;
+        let _ = hpm_registry::verify_beacon_runtime_bytecode(
+            pin.address,
+            actual_beacon,
+            exp_beacon,
+            exp_beacon_hash,
+            &beacon_runtime,
+            req.mandate.metamorphic,
+        )
+        .map_err(|e| SimError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: pin.address,
+            detail: e.to_string(),
+        })?;
     }
 
     let spec = ContractVerificationSpec {
@@ -1413,6 +2001,15 @@ fn verify_pre_state_contracts(
     bundle: &LoweredBundle,
     req: &SimulationRequest<'_>,
 ) -> Result<Vec<LiveVerificationReceipt>, SimError> {
+    if req.registry_enforcement == RegistryEnforcement::RequireManifestForCertification
+        && req.registry.is_none()
+    {
+        return Err(SimError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: bundle.target_address,
+            detail: "FC-02: strict certification requires a loaded ContractRegistry (req.registry == None); set RegistryEnforcement::AllowUnregisteredDryRun for unregistered dry-runs".to_owned(),
+        });
+    }
     check_unexpected_eip7702_delegations(overlay, bundle, req)?;
     let bundle_pins = collect_bundle_code_pins(bundle)?;
 
@@ -2400,6 +2997,7 @@ const ERC20_APPROVE_SEL: [u8; 4] = [0x09, 0x5e, 0xa7, 0xb3];
 
 struct ExpectedMc3Subcall {
     target: Address,
+    allow_failure: bool,
     selector: Option<[u8; 4]>,
 }
 
@@ -2416,6 +3014,7 @@ fn decode_mc3_subcalls(
                     .into_iter()
                     .map(|c| ExpectedMc3Subcall {
                         target: c.target,
+                        allow_failure: c.allowFailure,
                         selector: extract_selector(c.callData.as_ref()),
                     })
                     .collect(),
@@ -2430,6 +3029,7 @@ fn decode_mc3_subcalls(
                 .into_iter()
                 .map(|c| ExpectedMc3Subcall {
                     target: c.target,
+                    allow_failure: c.allowFailure,
                     selector: extract_selector(c.callData.as_ref()),
                 })
                 .collect(),
@@ -2442,6 +3042,7 @@ fn decode_mc3_subcalls(
                 .iter()
                 .map(|c| ExpectedMc3Subcall {
                     target: c.target,
+                    allow_failure: c.allow_failure,
                     selector: extract_selector(&c.call_data),
                 })
                 .collect(),
@@ -2526,15 +3127,19 @@ fn inspect_multicall3_returns(
         }
         for (idx, (sub, res)) in subcalls.iter().zip(results.iter()).enumerate() {
             if !res.success {
-                failures.push(Multicall3SubcallFailure {
-                    call_index: idx,
-                    target: sub.target,
-                    selector: sub.selector,
-                    reason: format!(
-                        "Multicall3 sub-call #{idx} to {} returned success=false",
-                        sub.target
-                    ),
-                });
+                // Respect explicitly optional sub-calls (e.g., optional reward claims with
+                // `allow_failure: true`) while still blocking every mandatory sub-call failure!
+                if !sub.allow_failure {
+                    failures.push(Multicall3SubcallFailure {
+                        call_index: idx,
+                        target: sub.target,
+                        selector: sub.selector,
+                        reason: format!(
+                            "Multicall3 mandatory sub-call #{idx} to {} returned success=false",
+                            sub.target
+                        ),
+                    });
+                }
                 continue;
             }
             if let Some(sel) = sub.selector
@@ -2877,7 +3482,7 @@ fn build_sim_dual_valuation(
         unwind_outcome: ValuationOutcome::Valued,
         onchain_mark_base: Some(post_mark_base.to_string()),
         swap_realizable_base: Some(realizable.to_string()),
-        joint_realizable_base: Some(realizable.to_string()),
+        joint_realizable_base: realizable_override.map(|r| r.to_string()),
         inefficiency_gap_base: Some(gap_signed),
         inefficiency_gap_bps: Some(gap_bps),
         friction_breakdown: FrictionBreakdown {
@@ -2905,8 +3510,8 @@ struct ApprovalDigestInput<'a> {
     alerts: &'a [AnomalyAlert],
 }
 
-fn compute_approval_digest(input: &ApprovalDigestInput<'_>) -> B256 {
-    let mut w = CanonicalWriter::new("hpm.dev/v1/approval-digest");
+fn compute_simulation_outcome_digest(input: &ApprovalDigestInput<'_>) -> B256 {
+    let mut w = CanonicalWriter::new("hpm.dev/v1/simulation-outcome-digest");
     w.write_b256(input.execution_id.0)
         .write_u64(input.bundle.block_ref.chain.chain_id().0)
         .write_u64(input.bundle.block_ref.number)

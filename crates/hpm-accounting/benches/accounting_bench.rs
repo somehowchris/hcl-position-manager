@@ -164,6 +164,7 @@ fn build_500_nested_positions(policy: DualValuationPolicy) -> PortfolioBuildInpu
         observed_unix_ms: 1_782_414_000_000,
         position_trees: trees,
         liabilities: Vec::new(),
+        portfolio_joint_unwind_base: None,
         policy,
     }
 }

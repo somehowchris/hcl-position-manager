@@ -15,7 +15,7 @@ use hpm_kernel::{BPS_DENOMINATOR, CustodyNodeMode, KernelMathError, Rounding};
 
 use crate::claim_graph::{ClaimGraph, LiabilityClaim, OwnershipClaim};
 use crate::dual_valuation::{
-    DualValuationPolicy, aggregate_held_dual_valuations, parse_u256,
+    DualValuationPolicy, aggregate_held_dual_valuations_with_portfolio_joint, parse_u256,
     reconcile_dual_valuation_with_capacity_bound,
 };
 use crate::error::AccountingError;
@@ -157,6 +157,11 @@ pub struct PortfolioBuildInput {
     pub position_trees: Vec<PositionLayerSpec>,
     /// Portfolio-level liabilities reconciled across lending protocols.
     pub liabilities: Vec<LiabilityClaim>,
+    /// Optional explicit portfolio-wide joint unwind proceeds quote in `base_currency` (gross of
+    /// `liabilities`) computed by a joint multi-position router/REVM unwind (`FC-09` / `M17`).
+    /// When `None`, `PortfolioSnapshot.total_dual_valuation.joint_realizable_base` is strictly
+    /// omitted rather than summing per-position quotes.
+    pub portfolio_joint_unwind_base: Option<U256>,
     /// Dual valuation policy thresholds.
     pub policy: DualValuationPolicy,
 }
@@ -216,10 +221,11 @@ pub fn build_portfolio_snapshot(
         .iter()
         .map(|(dv, mode)| (dv, *mode))
         .collect();
-    let total_dual_valuation = aggregate_held_dual_valuations(
+    let total_dual_valuation = aggregate_held_dual_valuations_with_portfolio_joint(
         input.denom.base_currency,
         &held_refs,
         nav_summary.deducted_liabilities_base,
+        input.portfolio_joint_unwind_base,
         input.policy,
     )?;
 

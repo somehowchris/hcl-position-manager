@@ -8,6 +8,7 @@
 //!   `< 1 bps` accuracy) execute purely in checked deterministic integer arithmetic!
 
 use core::fmt::Write as _;
+use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, U256};
 use hpm_domain::{
@@ -408,9 +409,14 @@ pub fn build_historical_analytics_export(
 
     let first_nav_opt = first.onchain_mark_base.or(first.swap_realizable_base);
     let last_nav_opt = last.onchain_mark_base.or(last.swap_realizable_base);
-    let start_nav = first_nav_opt.unwrap_or(U256::ZERO);
-    let end_nav = last_nav_opt.unwrap_or(U256::ZERO);
-    let total_pnl = SignedU256::from_diff(end_nav, start_nav).checked_sub(acc.net_external_cf)?;
+    // Preserve missing opening/closing endpoint NAVs as `None` instead of substituting `0` and
+    // fabricating fake gain/loss P&L (`SPEC-04 §4.4` / Codex P2 #2).
+    let total_pnl_opt = match (first_nav_opt, last_nav_opt) {
+        (Some(start_nav), Some(end_nav)) => {
+            Some(SignedU256::from_diff(end_nav, start_nav).checked_sub(acc.net_external_cf)?)
+        }
+        _ => None,
+    };
 
     let window_twr_bps = match acc.twr_state {
         TwrState::Active => Some(wealth_index_to_return_bps(acc.twr_wealth)?),
@@ -448,10 +454,10 @@ pub fn build_historical_analytics_export(
     }
 
     let summary = HistoricalPerformanceSummary {
-        start_nav_base_raw: start_nav.to_string(),
-        end_nav_base_raw: end_nav.to_string(),
+        start_nav_base_raw: first_nav_opt.map(|v| v.to_string()),
+        end_nav_base_raw: last_nav_opt.map(|v| v.to_string()),
         net_external_cashflow_base_raw: acc.net_external_cf.to_raw_signed_string(),
-        total_pnl_base_raw: total_pnl.to_raw_signed_string(),
+        total_pnl_base_raw: total_pnl_opt.map(SignedU256::to_raw_signed_string),
         cumulative_twr_bps: window_twr_bps,
         cumulative_mwr_bps: window_money_weighted_bps,
         max_drawdown_bps: acc.max_drawdown_bps,
@@ -548,20 +554,16 @@ pub fn compute_mwr_outcome(flows: &[TimedCashFlow], horizon: MwrHorizon) -> MwrO
 /// Computes cashflow-adjusted Money-Weighted Return (MWR / XIRR) over full 256-bit signed cash
 /// flows using pure deterministic checked `i128` fixed-point math (`SCALE = 10^12`, zero floats).
 ///
-/// Scans an ascending grid over `[-9_999 bps, +1_000_000 bps]` and bisects every sign-change
-/// bracket to `<= 1 bps` accuracy so non-monotonic cash-flow series with multiple IRRs (e.g.,
-/// `[-100, +230, -132]`) return [`MwrOutcome::AmbiguousMultipleRoots`] instead of returning an
-/// arbitrary root or falsely reporting no root.
+/// Uses Descartes' generalized rule of signs for Dirichlet exponential polynomials
+/// `f(u) = sum_j c_j * exp(-tau_j * u)` (`u = ln(1 + r)`) combined with Rolle's theorem recursive
+/// critical-point isolation (`f'(u)` strictly reduces sign-change count `V -> V - 1` at each
+/// level!). Guarantees isolation of EVERY root in `[-9_999 bps, +1_000_000 bps]` — including
+/// closely spaced roots inside a single percentage point (e.g. `30 & 70 bps`, `10.1% & 10.2%`) —
+/// returning [`MwrOutcome::AmbiguousMultipleRoots`] whenever 2+ distinct roots exist, and
+/// [`MwrOutcome::NumericOverflow`] if shared normalization would round any non-zero flow to zero.
 #[must_use]
 pub fn compute_mwr_outcome_wide(flows: &[WideTimedCashFlow], horizon: MwrHorizon) -> MwrOutcome {
     if flows.len() < 2 {
-        return MwrOutcome::InsufficientData;
-    }
-    let has_pos = flows
-        .iter()
-        .any(|f| !f.amount_base.is_zero() && !f.amount_base.is_negative());
-    let has_neg = flows.iter().any(|f| f.amount_base.is_negative());
-    if !has_pos || !has_neg {
         return MwrOutcome::InsufficientData;
     }
 
@@ -574,140 +576,328 @@ pub fn compute_mwr_outcome_wide(flows: &[WideTimedCashFlow], horizon: MwrHorizon
     if t_max <= t_min {
         return MwrOutcome::InsufficientData;
     }
+
+    let terms = match merge_and_sort_dirichlet_terms(flows, t_min) {
+        Ok(t) => t,
+        Err(outcome) => return outcome,
+    };
+    if terms.len() < 2 {
+        return MwrOutcome::InsufficientData;
+    }
+    let has_pos = terms
+        .iter()
+        .any(|t| !t.coeff.is_zero() && !t.coeff.is_negative());
+    let has_neg = terms.iter().any(|t| t.coeff.is_negative());
+    if !has_pos || !has_neg {
+        return MwrOutcome::InsufficientData;
+    }
+
+    let Some(t_last_dt) = terms.last().map(|t| t.dt) else {
+        return MwrOutcome::InsufficientData;
+    };
+    let Some(t_first_dt) = terms.first().map(|t| t.dt) else {
+        return MwrOutcome::InsufficientData;
+    };
+    if t_last_dt <= t_first_dt {
+        return MwrOutcome::InsufficientData;
+    }
+
     let t_span = i128::from(t_max.saturating_sub(t_min));
     let period_secs: i128 = match horizon {
         MwrHorizon::CumulativeWindow => t_span,
         MwrHorizon::Annualized365Days => 31_536_000, // 365 * 86_400
     };
 
-    let norm_flows = match normalize_wide_flows(flows, t_min) {
-        Ok(v) => v,
+    let Some((u_min, u_max)) = compute_mwr_u_bounds() else {
+        return MwrOutcome::NumericOverflow;
+    };
+
+    let roots_u = match isolate_dirichlet_roots(&terms, t_span, period_secs, u_min, u_max, 0) {
+        Ok(r) => r,
         Err(outcome) => return outcome,
     };
 
-    scan_mwr_roots(&norm_flows, t_span, period_secs)
+    let mut roots_bps = Vec::with_capacity(roots_u.len());
+    for u_val in roots_u {
+        let Some(r_bps) = u_scaled_to_bps(u_val) else {
+            return MwrOutcome::NumericOverflow;
+        };
+        roots_bps.push(r_bps);
+    }
+
+    match roots_bps.as_slice() {
+        [] => MwrOutcome::NoRootInRange,
+        [only] => MwrOutcome::Solved(*only),
+        _ => MwrOutcome::AmbiguousMultipleRoots { roots_bps },
+    }
 }
 
-fn normalize_wide_flows(
+/// Exact single term `coeff * exp(-(dt / period) * u)` in a strictly ascending-time Dirichlet
+/// exponential polynomial.
+#[derive(Clone, Copy, Debug)]
+struct DirichletTerm {
+    dt: i128,
+    coeff: SignedU256,
+}
+
+fn merge_and_sort_dirichlet_terms(
     flows: &[WideTimedCashFlow],
     t_min: u64,
-) -> Result<Vec<(i128, i128)>, MwrOutcome> {
-    let max_bit_len = flows
+) -> Result<Vec<DirichletTerm>, MwrOutcome> {
+    let mut by_ts: BTreeMap<u64, SignedU256> = BTreeMap::new();
+    for f in flows {
+        if f.amount_base.is_zero() {
+            continue;
+        }
+        if let Some(existing) = by_ts.get_mut(&f.timestamp_unix_secs) {
+            *existing = existing
+                .checked_add(f.amount_base)
+                .map_err(|_| MwrOutcome::NumericOverflow)?;
+        } else {
+            by_ts.insert(f.timestamp_unix_secs, f.amount_base);
+        }
+    }
+    let mut terms = Vec::with_capacity(by_ts.len());
+    for (ts, coeff) in by_ts {
+        if !coeff.is_zero() {
+            terms.push(DirichletTerm {
+                dt: i128::from(ts.saturating_sub(t_min)),
+                coeff,
+            });
+        }
+    }
+    Ok(terms)
+}
+
+fn count_sign_changes(terms: &[DirichletTerm]) -> usize {
+    let mut changes: usize = 0;
+    let mut prev_neg: Option<bool> = None;
+    for term in terms {
+        if term.coeff.is_zero() {
+            continue;
+        }
+        let neg = term.coeff.is_negative();
+        if let Some(p) = prev_neg
+            && p != neg
+        {
+            changes = changes.saturating_add(1);
+        }
+        prev_neg = Some(neg);
+    }
+    changes
+}
+
+fn normalize_dirichlet_terms(terms: &[DirichletTerm]) -> Result<Vec<(i128, i128)>, MwrOutcome> {
+    let max_bit_len = terms
         .iter()
-        .map(|f| f.amount_base.magnitude().bit_len())
+        .map(|t| t.coeff.magnitude().bit_len())
         .max()
         .unwrap_or(0);
     if max_bit_len == 0 {
         return Err(MwrOutcome::InsufficientData);
     }
-    // Scale ALL flows uniformly by a shared power-of-two shift so the largest magnitude fits in
-    // `<= 40` bits (`~10^12`), leaving `> 86` bits of headroom inside `i128` during NPV evaluation
-    // without dropping wide `U256` flows exceeding `i128::MAX`!
-    let shift = max_bit_len.saturating_sub(40);
+    // Scale ALL non-zero terms uniformly into `<= 54` bits (`~1.8 * 10^16`), leaving > 30 bits of
+    // accumulation headroom above `FP_SCALE = 10^12` inside `i128`. If shared shifting would round
+    // ANY non-zero cashflow down to zero, fail closed with `NumericOverflow` rather than silently
+    // dropping the flow!
+    let shift = max_bit_len.saturating_sub(54);
 
-    let mut norm = Vec::with_capacity(flows.len());
-    for f in flows {
-        let dt = i128::from(f.timestamp_unix_secs.saturating_sub(t_min));
+    let mut norm = Vec::with_capacity(terms.len());
+    for t in terms {
+        let orig_mag = t.coeff.magnitude();
         let shifted_mag = if shift >= 256 {
             U256::ZERO
         } else {
-            f.amount_base.magnitude().wrapping_shr(shift)
+            orig_mag.wrapping_shr(shift)
         };
+        if !orig_mag.is_zero() && shifted_mag.is_zero() {
+            return Err(MwrOutcome::NumericOverflow);
+        }
         let unsigned_mag = u128::try_from(shifted_mag).map_err(|_| MwrOutcome::NumericOverflow)?;
         let positive_amt = i128::try_from(unsigned_mag).map_err(|_| MwrOutcome::NumericOverflow)?;
-        let signed = if f.amount_base.is_negative() {
+        let signed = if t.coeff.is_negative() {
             positive_amt
                 .checked_neg()
                 .ok_or(MwrOutcome::NumericOverflow)?
         } else {
             positive_amt
         };
-        norm.push((dt, signed));
+        norm.push((t.dt, signed));
     }
     Ok(norm)
 }
 
-fn build_mwr_scan_grid() -> Vec<i64> {
-    let mut grid = Vec::with_capacity(200);
-    let segments: [(i64, i64, i64); 6] = [
-        (MWR_MIN_BPS, -9_000, 250),
-        (-9_000, -2_000, 250),
-        (-2_000, 5_000, 100),
-        (5_000, 20_000, 500),
-        (20_000, 100_000, 2_500),
-        (100_000, MWR_MAX_BPS, 50_000),
-    ];
-    for (start, end, step) in segments {
-        let mut r = start;
-        while r < end {
-            if grid.last().copied() != Some(r) {
-                grid.push(r);
-            }
-            r = r.saturating_add(step);
-        }
-    }
-    if grid.last().copied() != Some(MWR_MAX_BPS) {
-        grid.push(MWR_MAX_BPS);
-    }
-    grid
-}
-
-fn scan_mwr_roots(norm_flows: &[(i128, i128)], t_span: i128, period_secs: i128) -> MwrOutcome {
-    let grid = build_mwr_scan_grid();
-    let mut roots: Vec<i64> = Vec::new();
-    let mut prev_sample: Option<(i64, i128)> = None;
-
-    for r_bps in grid {
-        let Some(val) = evaluate_objective(norm_flows, t_span, period_secs, r_bps) else {
-            return MwrOutcome::NumericOverflow;
-        };
-        if val == 0 {
-            push_distinct_root(&mut roots, r_bps);
-        } else if let Some((prev_r, prev_val)) = prev_sample
-            && prev_val != 0
-            && (prev_val > 0) != (val > 0)
-        {
-            let Some(root) =
-                bisect_root_bracket(norm_flows, t_span, period_secs, prev_r, r_bps, prev_val)
-            else {
-                return MwrOutcome::NumericOverflow;
-            };
-            push_distinct_root(&mut roots, root);
-        }
-        prev_sample = Some((r_bps, val));
-    }
-
-    match roots.as_slice() {
-        [] => MwrOutcome::NoRootInRange,
-        [only] => MwrOutcome::Solved(*only),
-        _ => MwrOutcome::AmbiguousMultipleRoots { roots_bps: roots },
+fn checked_mul_signed_u256(a: SignedU256, b: SignedU256) -> Option<SignedU256> {
+    let mag = a.magnitude().checked_mul(b.magnitude())?;
+    if mag.is_zero() {
+        Some(SignedU256::ZERO)
+    } else if a.is_negative() ^ b.is_negative() {
+        Some(SignedU256::negative(mag))
+    } else {
+        Some(SignedU256::positive(mag))
     }
 }
 
-fn push_distinct_root(roots: &mut Vec<i64>, candidate: i64) {
+/// Applies Laguerre's sign-reducing derivative to `f(u) = sum c_j * exp(-tau_j * u)`:
+/// multiplying by `exp(tau_p * u)` where `p` is the last index of the first sign-constant block
+/// and differentiating gives `D(u) = sum_{j != p} (c_j * (dt_p - dt_j)) * exp(-tau_j * u)` whose
+/// roots are identical to `(exp(tau_p * u) * f(u))'` and whose sign-change count is strictly
+/// `<= V(f) - 1`.
+fn differentiate_dirichlet(terms: &[DirichletTerm]) -> Result<Vec<DirichletTerm>, MwrOutcome> {
+    let first_neg = terms
+        .first()
+        .ok_or(MwrOutcome::InsufficientData)?
+        .coeff
+        .is_negative();
+    let mut pivot: usize = 0;
+    while let Some(next) = terms.get(pivot.saturating_add(1)) {
+        if next.coeff.is_negative() == first_neg {
+            pivot = pivot.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    let pivot_dt = terms.get(pivot).ok_or(MwrOutcome::InsufficientData)?.dt;
+    let mut deriv = Vec::with_capacity(terms.len().saturating_sub(1));
+    for (idx, term) in terms.iter().enumerate() {
+        if idx == pivot {
+            continue;
+        }
+        let delta_dt = pivot_dt
+            .checked_sub(term.dt)
+            .ok_or(MwrOutcome::NumericOverflow)?;
+        let scaled = checked_mul_signed_u256(term.coeff, SignedU256::from_i128(delta_dt))
+            .ok_or(MwrOutcome::NumericOverflow)?;
+        if !scaled.is_zero() {
+            deriv.push(DirichletTerm {
+                dt: term.dt,
+                coeff: scaled,
+            });
+        }
+    }
+    Ok(deriv)
+}
+
+fn compute_mwr_u_bounds() -> Option<(i128, i128)> {
+    let unit_bps_scale = FP_SCALE.checked_div(i128::from(BPS_DENOMINATOR))?;
+    let min_x = i128::from(BPS_DENOMINATOR)
+        .checked_add(i128::from(MWR_MIN_BPS))?
+        .checked_mul(unit_bps_scale)?;
+    let max_x = i128::from(BPS_DENOMINATOR)
+        .checked_add(i128::from(MWR_MAX_BPS))?
+        .checked_mul(unit_bps_scale)?;
+    Some((fp_ln(min_x)?, fp_ln(max_x)?))
+}
+
+fn u_scaled_to_bps(u_scaled: i128) -> Option<i64> {
+    let exp_u = fp_exp(u_scaled)?;
+    let diff = exp_u.checked_sub(FP_SCALE)?;
+    let unit = FP_SCALE.checked_div(i128::from(BPS_DENOMINATOR))?; // 10^8
+    let half = unit.checked_div(2)?;
+    let rounded = if diff >= 0 {
+        diff.checked_add(half)?.checked_div(unit)?
+    } else {
+        diff.checked_neg()?
+            .checked_add(half)?
+            .checked_div(unit)?
+            .checked_neg()?
+    };
+    let bps = i64::try_from(rounded).ok()?;
+    Some(bps.clamp(MWR_MIN_BPS, MWR_MAX_BPS))
+}
+
+fn push_distinct_u_root(roots: &mut Vec<i128>, candidate: i128) {
+    // Deduplicate only identical / sub-0.1-bps duplicates (`10^7` in `u_scaled` ~ `0.1 bps`),
+    // preserving arbitrarily close distinct roots (e.g. `30 & 70 bps`, `10.1% & 10.2%`).
+    const U_DEDUP_TOL: i128 = 10_000_000;
     if roots
         .last()
-        .is_none_or(|&prev| candidate.saturating_sub(prev) > 2)
+        .is_none_or(|&prev| candidate.saturating_sub(prev) > U_DEDUP_TOL)
     {
         roots.push(candidate);
     }
 }
 
-fn bisect_root_bracket(
-    norm_flows: &[(i128, i128)],
+fn isolate_dirichlet_roots(
+    terms: &[DirichletTerm],
     t_span: i128,
     period_secs: i128,
-    mut lo: i64,
-    mut hi: i64,
+    u_min: i128,
+    u_max: i128,
+    depth: usize,
+) -> Result<Vec<i128>, MwrOutcome> {
+    const MAX_ROLLE_DEPTH: usize = 16;
+
+    let sign_changes = count_sign_changes(terms);
+    if sign_changes == 0 {
+        return Ok(Vec::new());
+    }
+    let norm = normalize_dirichlet_terms(terms)?;
+
+    let mut partitions: Vec<i128> = Vec::with_capacity(sign_changes.saturating_add(2));
+    partitions.push(u_min);
+    if sign_changes >= 2 {
+        if depth >= MAX_ROLLE_DEPTH {
+            return Err(MwrOutcome::NumericOverflow);
+        }
+        let deriv = differentiate_dirichlet(terms)?;
+        let critical_points = isolate_dirichlet_roots(
+            &deriv,
+            t_span,
+            period_secs,
+            u_min,
+            u_max,
+            depth.saturating_add(1),
+        )?;
+        for cp in critical_points {
+            if cp > u_min && cp < u_max && partitions.last().copied() != Some(cp) {
+                partitions.push(cp);
+            }
+        }
+    }
+    if partitions.last().copied() != Some(u_max) {
+        partitions.push(u_max);
+    }
+
+    // By Rolle's theorem, `f(u)` is strictly monotonic on every interval `[partitions[i], partitions[i+1]]`.
+    let mut roots: Vec<i128> = Vec::new();
+    let mut prev_pt: Option<(i128, i128)> = None;
+    for pt in partitions {
+        let val = evaluate_dirichlet_u(&norm, t_span, period_secs, pt)
+            .ok_or(MwrOutcome::NumericOverflow)?;
+        if val == 0 {
+            push_distinct_u_root(&mut roots, pt);
+        } else if let Some((prev_u, prev_val)) = prev_pt
+            && prev_val != 0
+            && (prev_val > 0) != (val > 0)
+        {
+            let root_u = bisect_dirichlet_u(&norm, t_span, period_secs, prev_u, pt, prev_val)
+                .ok_or(MwrOutcome::NumericOverflow)?;
+            push_distinct_u_root(&mut roots, root_u);
+        }
+        prev_pt = Some((pt, val));
+    }
+
+    Ok(roots)
+}
+
+fn bisect_dirichlet_u(
+    norm: &[(i128, i128)],
+    t_span: i128,
+    period_secs: i128,
+    mut lo: i128,
+    mut hi: i128,
     lo_val: i128,
-) -> Option<i64> {
+) -> Option<i128> {
+    // Stop once bracket width <= 10^3 (`10^-9` in `u`, i.e., `10^-5 bps` accuracy).
+    const U_BISECT_TOL: i128 = 1_000;
     let lo_positive = lo_val > 0;
     let mut iter: u32 = 0;
-    while hi.saturating_sub(lo) > 1 && iter < 48 {
+    while hi.saturating_sub(lo) > U_BISECT_TOL && iter < 64 {
         let diff = hi.checked_sub(lo)?;
         let half = diff.checked_div(2)?;
         let mid = lo.checked_add(half)?;
-        let val_mid = evaluate_objective(norm_flows, t_span, period_secs, mid)?;
+        let val_mid = evaluate_dirichlet_u(norm, t_span, period_secs, mid)?;
         if val_mid == 0 {
             return Some(mid);
         }
@@ -719,8 +909,8 @@ fn bisect_root_bracket(
         iter = iter.saturating_add(1);
     }
 
-    let final_lo = evaluate_objective(norm_flows, t_span, period_secs, lo)?;
-    let final_hi = evaluate_objective(norm_flows, t_span, period_secs, hi)?;
+    let final_lo = evaluate_dirichlet_u(norm, t_span, period_secs, lo)?;
+    let final_hi = evaluate_dirichlet_u(norm, t_span, period_secs, hi)?;
     if final_lo.unsigned_abs() <= final_hi.unsigned_abs() {
         Some(lo)
     } else {
@@ -728,37 +918,32 @@ fn bisect_root_bracket(
     }
 }
 
-/// Evaluates a strictly sign-preserving fixed-point NPV objective (`SCALE = 10^12`):
-/// - For `r_bps >= 0`: `NPV(r) = sum_j CF_j * exp(-(dt_j / period) * ln(1 + r))`
-/// - For `r_bps < 0`: `FV(r) = (1 + r)^(t_span / period) * NPV(r) = sum_j CF_j * exp(((t_span - dt_j) / period) * ln(1 + r))`
+/// Evaluates a strictly sign-preserving fixed-point Dirichlet objective directly in `u = ln(1 + r)`
+/// (`SCALE = 10^12`):
+/// - For `u >= 0`: `NPV(u) = sum_j CF_j * exp(-(dt_j / period) * u)`
+/// - For `u < 0`: `FV(u) = exp((t_span / period) * u) * NPV(u) = sum_j CF_j * exp(((t_span - dt_j) / period) * u)`
 ///
 /// In BOTH regimes every exponential argument is strictly `<= 0` so every factor lies in `[0, 1]`,
 /// eliminating positive-exponent overflow completely even across multi-decade horizons!
-fn evaluate_objective(
-    norm_flows: &[(i128, i128)],
+fn evaluate_dirichlet_u(
+    norm: &[(i128, i128)],
     t_span: i128,
     period_secs: i128,
-    r_bps: i64,
+    u_scaled: i128,
 ) -> Option<i128> {
-    let bps_plus = i128::from(BPS_DENOMINATOR).checked_add(i128::from(r_bps))?;
-    if bps_plus <= 0 || period_secs <= 0 {
+    if period_secs <= 0 {
         return None;
     }
-    let unit_bps_scale = FP_SCALE.checked_div(i128::from(BPS_DENOMINATOR))?; // 10^8
-    let x_scaled = bps_plus.checked_mul(unit_bps_scale)?;
-    let ln_one_plus_r = fp_ln(x_scaled)?;
-
     let mut total: i128 = 0;
-    for &(dt, amt) in norm_flows {
+    for &(dt, amt) in norm {
         if amt == 0 {
             continue;
         }
-        let term = if r_bps >= 0 {
+        let term = if u_scaled >= 0 {
             if dt == 0 {
                 amt.checked_mul(FP_SCALE)?
             } else {
-                let prod = dt.checked_mul(ln_one_plus_r)?;
-                let exp_arg = prod.checked_div(period_secs)?.checked_neg()?;
+                let exp_arg = fp_mul_div(dt, u_scaled, period_secs)?.checked_neg()?;
                 let discount = fp_exp(exp_arg)?;
                 amt.checked_mul(discount)?
             }
@@ -767,9 +952,8 @@ fn evaluate_objective(
             if rem == 0 {
                 amt.checked_mul(FP_SCALE)?
             } else {
-                // rem > 0 and ln_one_plus_r < 0 => exp_arg <= 0 always!
-                let prod = rem.checked_mul(ln_one_plus_r)?;
-                let exp_arg = prod.checked_div(period_secs)?;
+                // rem > 0 and u_scaled < 0 => exp_arg <= 0 always!
+                let exp_arg = fp_mul_div(rem, u_scaled, period_secs)?;
                 let factor = fp_exp(exp_arg)?;
                 amt.checked_mul(factor)?
             }
@@ -800,11 +984,11 @@ fn fp_ln(mut x: i128) -> Option<i128> {
     let t = fp_mul_div(num, FP_SCALE, den)?;
     let t2 = fp_mul_div(t, t, FP_SCALE)?;
 
-    // Series: ln(m) = 2 * (t + t^3/3 + t^5/5 + ... + t^15/15)
+    // Series: ln(m) = 2 * (t + t^3/3 + t^5/5 + ... + t^19/19) — 12-digit accuracy.
     let mut sum = t;
     let mut term = t;
     let mut n: i128 = 3;
-    while n <= 15 {
+    while n <= 19 {
         term = fp_mul_div(term, t2, FP_SCALE)?;
         let slice = term.checked_div(n)?;
         sum = sum.checked_add(slice)?;
@@ -832,11 +1016,11 @@ fn fp_exp(y: i128) -> Option<i128> {
     let k = clamped_y.checked_div(LN2_SCALED)?;
     let r = clamped_y.checked_sub(k.checked_mul(LN2_SCALED)?)?;
 
-    // Taylor series: exp(r) = sum_{n=0}^{14} r^n / n!
+    // Taylor series: exp(r) = sum_{n=0}^{16} r^n / n! — full 12-digit accuracy.
     let mut sum = FP_SCALE;
     let mut term = FP_SCALE;
     let mut n: i128 = 1;
-    while n <= 14 {
+    while n <= 16 {
         term = fp_mul_div(term, r, FP_SCALE)?;
         term = term.checked_div(n)?;
         sum = sum.checked_add(term)?;

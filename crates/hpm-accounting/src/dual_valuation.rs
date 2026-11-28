@@ -317,7 +317,6 @@ fn reverted_dual_valuation(
 struct HeldValuationAcc {
     sum_mark: U256,
     sum_realizable: U256,
-    sum_joint: U256,
     sum_slip: U256,
     sum_exit_fees: U256,
     sum_gas: U256,
@@ -325,7 +324,6 @@ struct HeldValuationAcc {
     held_count: usize,
     mark_valued_count: usize,
     unwind_valued_count: usize,
-    joint_valued_count: usize,
     flags: u8,
 }
 
@@ -367,14 +365,6 @@ impl HeldValuationAcc {
                 .checked_add(parsed)
                 .ok_or(KernelMathError::Overflow)?;
             self.unwind_valued_count = self.unwind_valued_count.saturating_add(1);
-            if let Some(ref jraw) = val.joint_realizable_base {
-                let joint_val = parse_u256(jraw)?;
-                self.sum_joint = self
-                    .sum_joint
-                    .checked_add(joint_val)
-                    .ok_or(KernelMathError::Overflow)?;
-                self.joint_valued_count = self.joint_valued_count.saturating_add(1);
-            }
         }
         self.sum_slip = self
             .sum_slip
@@ -400,6 +390,12 @@ impl HeldValuationAcc {
 /// entries (NEVER double-counting `LookThroughOnly` inner layers!), deducting un-repaid liabilities
 /// at most once.
 ///
+/// Per `FC-09` (`M17`), this function NEVER sums per-position `joint_realizable_base` quotes into
+/// a portfolio-level joint realizable figure (which would overstate proceeds when multiple
+/// positions share venue liquidity); `joint_realizable_base` is always `None` here. Call
+/// [`aggregate_held_dual_valuations_with_portfolio_joint`] when a single portfolio-wide joint
+/// unwind quote has been computed.
+///
 /// # Errors
 ///
 /// Returns [`AccountingError::DenominationMismatch`] if any held item has a different
@@ -408,6 +404,32 @@ pub fn aggregate_held_dual_valuations(
     base_currency: AssetId,
     items: &[(&DualValuation, CustodyNodeMode)],
     unrepaid_liabilities_base: U256,
+    policy: DualValuationPolicy,
+) -> Result<DualValuation, AccountingError> {
+    aggregate_held_dual_valuations_with_portfolio_joint(
+        base_currency,
+        items,
+        unrepaid_liabilities_base,
+        None,
+        policy,
+    )
+}
+
+/// Aggregates held [`DualValuation`] entries with an optional explicit portfolio-wide joint unwind
+/// quote (`portfolio_joint_unwind_base`, gross of `unrepaid_liabilities_base`).
+///
+/// NEVER sums per-position `joint_realizable_base` values into portfolio `joint_realizable_base`:
+/// if `portfolio_joint_unwind_base` is `None`, portfolio `joint_realizable_base` is strictly `None`.
+///
+/// # Errors
+///
+/// Returns [`AccountingError::DenominationMismatch`] if any held item has a different
+/// `base_currency`, or [`AccountingError::Math`] on 256-bit overflow.
+pub fn aggregate_held_dual_valuations_with_portfolio_joint(
+    base_currency: AssetId,
+    items: &[(&DualValuation, CustodyNodeMode)],
+    unrepaid_liabilities_base: U256,
+    portfolio_joint_unwind_base: Option<U256>,
     policy: DualValuationPolicy,
 ) -> Result<DualValuation, AccountingError> {
     let mut acc = HeldValuationAcc::default();
@@ -423,18 +445,24 @@ pub fn aggregate_held_dual_valuations(
         }
         acc.fold_held(val)?;
     }
-    finalize_held_aggregation(base_currency, &acc, unrepaid_liabilities_base, policy)
+    finalize_held_aggregation(
+        base_currency,
+        &acc,
+        unrepaid_liabilities_base,
+        portfolio_joint_unwind_base,
+        policy,
+    )
 }
 
 fn finalize_held_aggregation(
     base_currency: AssetId,
     acc: &HeldValuationAcc,
     unrepaid_liabilities_base: U256,
+    portfolio_joint_unwind_base: Option<U256>,
     policy: DualValuationPolicy,
 ) -> Result<DualValuation, AccountingError> {
     let net_mark = acc.sum_mark.saturating_sub(unrepaid_liabilities_base);
     let net_realizable = acc.sum_realizable.saturating_sub(unrepaid_liabilities_base);
-    let net_joint = acc.sum_joint.saturating_sub(unrepaid_liabilities_base);
 
     let mark_outcome = if acc.held_count == 0 || acc.mark_valued_count == acc.held_count {
         ValuationOutcome::Valued
@@ -488,9 +516,15 @@ fn finalize_held_aggregation(
         mark_outcome == ValuationOutcome::Valued || mark_outcome == ValuationOutcome::Incomplete;
     let has_unwind = unwind_outcome == ValuationOutcome::Valued
         || unwind_outcome == ValuationOutcome::Incomplete;
-    let all_have_joint = acc.held_count > 0
-        && unwind_outcome == ValuationOutcome::Valued
-        && acc.joint_valued_count == acc.held_count;
+    // FC-09 (M17): Publish portfolio `joint_realizable_base` ONLY from an explicit portfolio-wide
+    // joint unwind quote — NEVER from summing per-position joint estimates!
+    let joint_realizable_base = if acc.held_count > 0 && unwind_outcome == ValuationOutcome::Valued
+    {
+        portfolio_joint_unwind_base
+            .map(|gross| gross.saturating_sub(unrepaid_liabilities_base).to_string())
+    } else {
+        None
+    };
 
     Ok(DualValuation {
         base_currency,
@@ -498,7 +532,7 @@ fn finalize_held_aggregation(
         unwind_outcome,
         onchain_mark_base: has_mark.then(|| net_mark.to_string()),
         swap_realizable_base: has_unwind.then(|| net_realizable.to_string()),
-        joint_realizable_base: all_have_joint.then(|| net_joint.to_string()),
+        joint_realizable_base,
         inefficiency_gap_base: gap_base,
         inefficiency_gap_bps: gap_bps,
         friction_breakdown: FrictionBreakdown {
