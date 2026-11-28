@@ -1,0 +1,1363 @@
+//! Zero-panic flat-arena execution DAG, Terraform-style position reconciliation, Kahn topological
+//! sorting, Tarjan SCC cycle extraction, and zero-clone branch failure propagation (`FLOW-001`).
+
+use core::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+
+use alloy_primitives::{Address, B256, U256};
+use bytes::Bytes;
+use hpm_domain::{
+    AssetId, Availability, Chain, DependencyKind, DiagCode, Diagnostic, ExecutionTarget, FlowEdge,
+    FlowNode, FlowNodeKind, GraphIdx, Known, NodeStateDto, PositionId, ProtocolId, SourceSpan,
+    Stage, TokenAmountDto,
+};
+use hpm_execution_ir::{
+    ActionGraph, CustodyDomain, EntitlementEffect, IrNode, IrOp, ResourceAccess,
+};
+use hpm_kernel::verify_topo_order;
+use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
+
+use crate::error::FlowGraphError;
+
+// ============================================================================
+// Terraform-Style Declarative Diff Reconciliation (SPEC-02 §1.1)
+// ============================================================================
+
+/// Declarative classification of how a desired HCL position differs from observed onchain state.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed Terraform-style position reconciliation ontology matching SPEC-02 §1.1"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PositionChangeKind {
+    /// Deploy a brand-new position (`observed == 0 && desired > 0`).
+    Create,
+    /// Increase an existing position size (`desired > observed + hysteresis`).
+    Increase,
+    /// Partially reduce an existing position size (`0 < desired < observed - hysteresis`).
+    Decrease,
+    /// Modify protocol parameters in place (e.g., CLMM tick range rebalance) at unchanged size.
+    UpdateInPlace,
+    /// Full exit (`desired == 0 && observed > 0`).
+    Destroy,
+    /// Observed state already matches desired state within hysteresis tolerance.
+    NoOp,
+}
+
+/// Desired declarative target specification for one logical position.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesiredPositionSpec {
+    /// Logical position identifier.
+    pub position_id: PositionId,
+    /// Target chain.
+    pub chain: Chain,
+    /// Target protocol.
+    pub protocol: ProtocolId,
+    /// Primary funding/receipt asset.
+    pub asset: AssetId,
+    /// Desired target amount in smallest units.
+    pub target_amount: U256,
+    /// Hysteresis band in smallest units below which changes are classified as `NoOp`.
+    pub hysteresis_amount: U256,
+    /// Canonical hash of protocol-specific non-amount parameters (e.g., CLMM ticks, eMode).
+    pub params_hash: B256,
+}
+
+/// Observed onchain snapshot state for a logical position.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedPositionState {
+    /// Logical position identifier.
+    pub position_id: PositionId,
+    /// Observed onchain amount wrapped in [`Known`] (NEVER silently zero on `Unavailable`!).
+    pub observed_amount: Known<U256>,
+    /// Observed protocol parameter commitment hash.
+    pub params_hash: B256,
+}
+
+/// Reconciled diff entry produced by [`reconcile_positions`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PositionDiff {
+    /// Logical position identifier.
+    pub position_id: PositionId,
+    /// Target chain.
+    pub chain: Chain,
+    /// Target protocol.
+    pub protocol: ProtocolId,
+    /// Classified change action.
+    pub change: PositionChangeKind,
+    /// Observed amount (or `None` when observation blocked).
+    pub observed_amount: Option<U256>,
+    /// Desired target amount.
+    pub target_amount: U256,
+    /// Unsigned delta magnitude `|target - observed|`.
+    pub delta_amount: U256,
+}
+
+/// Output of Terraform-style reconciliation across a multi-position portfolio.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReconciliationReport {
+    /// Per-position classified diffs for positions with valid observations.
+    pub diffs: Vec<PositionDiff>,
+    /// Blocking diagnostics (e.g., `E6001` for `Known::Unavailable` / `Unknown` / `Stale`).
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Reconciles desired HCL positions against observed onchain [`ObservedPositionState`] snapshots.
+///
+/// Enforces the zero-fallback rule: missing/unavailable/stale observations emit `E6001` diagnostics
+/// and never default to zero.
+#[must_use]
+pub fn reconcile_positions(
+    desired: &[DesiredPositionSpec],
+    observed: &[ObservedPositionState],
+    max_stale_blocks: u64,
+) -> ReconciliationReport {
+    let mut obs_by_id: BTreeMap<&str, &ObservedPositionState> = BTreeMap::new();
+    for entry in observed {
+        obs_by_id.insert(entry.position_id.as_str(), entry);
+    }
+
+    let mut diffs = Vec::with_capacity(desired.len());
+    let mut diagnostics = Vec::new();
+
+    for spec in desired {
+        let Some(obs) = obs_by_id.get(spec.position_id.as_str()) else {
+            // No prior onchain position entry exists: classify Create vs NoOp.
+            let change = if spec.target_amount.is_zero() {
+                PositionChangeKind::NoOp
+            } else {
+                PositionChangeKind::Create
+            };
+            diffs.push(PositionDiff {
+                position_id: spec.position_id.clone(),
+                chain: spec.chain,
+                protocol: spec.protocol,
+                change,
+                observed_amount: Some(U256::ZERO),
+                target_amount: spec.target_amount,
+                delta_amount: spec.target_amount,
+            });
+            continue;
+        };
+
+        let current = match obs.observed_amount.clone().accept_stale(max_stale_blocks) {
+            Ok(val) => val,
+            Err(err) => {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E6001,
+                        format!(
+                            "position `{}` blocked: required observation unusable ({err})",
+                            spec.position_id
+                        ),
+                    )
+                    .with_help(
+                        "Verify eRPC upstream availability or refresh pinned snapshot before planning.",
+                    ),
+                );
+                continue;
+            }
+        };
+
+        let params_delta = if obs.params_hash == spec.params_hash {
+            ParamsDelta::Unchanged
+        } else {
+            ParamsDelta::Changed
+        };
+        let (change, delta) = classify_delta(
+            current,
+            spec.target_amount,
+            spec.hysteresis_amount,
+            params_delta,
+        );
+
+        diffs.push(PositionDiff {
+            position_id: spec.position_id.clone(),
+            chain: spec.chain,
+            protocol: spec.protocol,
+            change,
+            observed_amount: Some(current),
+            target_amount: spec.target_amount,
+            delta_amount: delta,
+        });
+    }
+
+    ReconciliationReport { diffs, diagnostics }
+}
+
+/// Explicit two-variant enum replacing a boolean parameter in [`classify_delta`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParamsDelta {
+    Unchanged,
+    Changed,
+}
+
+/// Pure classifier mapping `(observed, target, hysteresis, params_delta)` to a
+/// [`PositionChangeKind`].
+fn classify_delta(
+    observed: U256,
+    target: U256,
+    hysteresis: U256,
+    params_delta: ParamsDelta,
+) -> (PositionChangeKind, U256) {
+    if observed.is_zero() && !target.is_zero() {
+        return (PositionChangeKind::Create, target);
+    }
+    if !observed.is_zero() && target.is_zero() {
+        return (PositionChangeKind::Destroy, observed);
+    }
+    if target > observed {
+        let diff = target.saturating_sub(observed);
+        if diff > hysteresis {
+            return (PositionChangeKind::Increase, diff);
+        }
+    } else if observed > target {
+        let diff = observed.saturating_sub(target);
+        if diff > hysteresis {
+            return (PositionChangeKind::Decrease, diff);
+        }
+    }
+    if params_delta == ParamsDelta::Changed && !target.is_zero() {
+        (PositionChangeKind::UpdateInPlace, U256::ZERO)
+    } else {
+        (PositionChangeKind::NoOp, U256::ZERO)
+    }
+}
+
+// ============================================================================
+// Rich Flow Vertex Metadata for Optimization Passes
+// ============================================================================
+
+/// Whether a DAG vertex is locked inside an immutable Makina Merkle leaf.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed Makina immutability lock status"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MakinaLockStatus {
+    /// Normal mutable flow node eligible for optimization passes.
+    #[default]
+    Unlocked,
+    /// Opaque verified Makina Merkle leaf: optimizer passes MUST NOT merge, reorder, or mutate.
+    LockedInApprovedLeaf,
+}
+
+/// Economic entitlement class governing whether opposing token flows are truly fungible (`FC-06`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed entitlement equivalence taxonomy enforcing FC-06"
+)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(tag = "entitlement", rename_all = "snake_case")]
+pub enum EntitlementClass {
+    /// Plain fungible ERC-20 or native balance held in wallet custody.
+    #[default]
+    FungibleWallet,
+    /// Protocol vault / ERC-4626 share entitlement where share exchange rate & min-shares matter.
+    VaultShare {
+        /// Vault contract address.
+        vault: Address,
+    },
+    /// Staked gauge / reward-checkpointed balance where withdraw+deposit alters reward accrual.
+    RewardCheckpointed {
+        /// Gauge or distributor contract address.
+        gauge: Address,
+        /// Epoch or checkpoint identifier.
+        checkpoint_id: u64,
+    },
+    /// Protocol-specific non-interchangeable claim (e.g., PT/YT, isolated lending market).
+    ProtocolClaim {
+        /// Protocol identifier.
+        protocol: ProtocolId,
+        /// Market / pool discriminator hash.
+        market_tag: B256,
+    },
+}
+
+/// Whether netting an opposing flow would disrupt an onchain reward checkpoint or share-mint
+/// invariant (`FC-06`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed FC-06 reward-checkpoint sensitivity classification"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "sensitivity", rename_all = "snake_case")]
+pub enum CheckpointSensitivity {
+    /// Safe to net purely by signed raw-unit conservation + per-child minimums.
+    #[default]
+    Insensitive,
+    /// Mutates a reward checkpoint or vault share ratio; netting is FORBIDDEN unless an explicit
+    /// preserving witness is attached.
+    RequiresOnchainCheckpoint {
+        /// Canonical tag identifying the checkpointed contract/epoch.
+        checkpoint_tag: B256,
+    },
+    /// Carries an explicitly verified checkpoint-preserving proof allowing netting.
+    PreservedByWitness {
+        /// Cryptographic digest of the checkpoint-preservation proof.
+        proof_digest: B256,
+    },
+}
+
+/// Whether a cross-chain flow explicitly requires intermediate destination yield (preventing
+/// Pass 5 round-trip collapse).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed round-trip yield requirement switch"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntermediateYieldRequirement {
+    /// Pure fungible transport without intermediate yield dependency.
+    #[default]
+    None,
+    /// Must touch destination chain for an intermediate yield/protocol operation.
+    Required,
+}
+
+/// Bitset capturing all 5 `ParallelPreAsync` safety preconditions (`SPEC-02 §4.2`, zero excessive
+/// bool fields).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PreAsyncSafetyFlags(u8);
+
+impl PreAsyncSafetyFlags {
+    /// Bit 0: executes strictly using pre-existing destination inventory.
+    pub const HAS_PREEXISTING_INVENTORY: u8 = 1 << 0;
+    /// Bit 1: destination native gas is explicitly reserved.
+    pub const HAS_RESERVED_NATIVE_GAS: u8 = 1 << 1;
+    /// Bit 2: remains economically safe & policy-compliant if source leg/bridge fails or refunds.
+    pub const SAFE_IF_SOURCE_FAILS: u8 = 1 << 2;
+    /// Bit 3: shares no conflicting locks on allowances, nonce lanes, or policy cooldowns with Wave 1+.
+    pub const DISJOINT_NONCE_ALLOWANCE_COOLDOWN: u8 = 1 << 3;
+    /// Bit 4: shares no conflicting risk accounts, pool state, or portfolio health limits with Wave 1+.
+    pub const DISJOINT_RISK_AND_POOL_LIMITS: u8 = 1 << 4;
+
+    /// Mask requiring ALL 5 safety preconditions to hold.
+    pub const ALL_FIVE_PRECONDITIONS: u8 = Self::HAS_PREEXISTING_INVENTORY
+        | Self::HAS_RESERVED_NATIVE_GAS
+        | Self::SAFE_IF_SOURCE_FAILS
+        | Self::DISJOINT_NONCE_ALLOWANCE_COOLDOWN
+        | Self::DISJOINT_RISK_AND_POOL_LIMITS;
+
+    /// Constructs flags from raw bits.
+    #[must_use]
+    pub const fn new(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    /// Returns raw bits.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Returns `true` iff every bit in `mask` is set.
+    #[must_use]
+    pub const fn contains(self, mask: u8) -> bool {
+        (self.0 & mask) == mask
+    }
+
+    /// Returns `true` iff all 5 `ParallelPreAsync` safety preconditions are satisfied.
+    #[must_use]
+    pub const fn all_satisfied(self) -> bool {
+        self.contains(Self::ALL_FIVE_PRECONDITIONS)
+    }
+
+    /// Returns bits that are missing relative to [`Self::ALL_FIVE_PRECONDITIONS`].
+    #[must_use]
+    pub const fn missing_mask(self) -> u8 {
+        Self::ALL_FIVE_PRECONDITIONS & !self.0
+    }
+}
+
+/// Optional specialized metadata carried by a [`FlowVertex`] to drive the 5 optimization passes.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed flow-vertex pass payload ontology"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "detail", rename_all = "snake_case")]
+pub enum FlowNodePayload {
+    /// No extra pass-specific metadata.
+    Generic,
+    /// Offchain pinned read eligible for Pass 1 deduplication.
+    OffchainRead {
+        /// Pinned snapshot identifier.
+        snapshot_id: B256,
+        /// Target contract address.
+        target: Address,
+        /// 4-byte function selector.
+        selector: [u8; 4],
+        /// Canonical ABI-encoded arguments.
+        encoded_args: Bytes,
+    },
+    /// ERC-20 `approve(spender, amount)` eligible for Pass 1 exact-sum coalescing.
+    Approval {
+        /// ERC-20 token address.
+        token: Address,
+        /// Approved spender address.
+        spender: Address,
+        /// Exact required allowance amount.
+        amount: u128,
+        /// Whether token requires zero-first reset (e.g., Mainnet USDT).
+        requires_zero_reset: bool,
+    },
+    /// Shared protocol gauge/reward claim eligible for Pass 1 claim pooling.
+    GaugeClaim {
+        /// Target protocol.
+        protocol: ProtocolId,
+        /// Gauge or distributor contract address.
+        gauge: Address,
+        /// Reward token expected.
+        reward_asset: AssetId,
+    },
+    /// Token flow obligation (supply or demand) eligible for Pass 2 netting (`FC-06` guarded).
+    TokenObligation {
+        /// Asset supplied or demanded.
+        asset: AssetId,
+        /// Direction: supply (`Supply`) vs demand (`Demand`).
+        direction: FlowDirection,
+        /// Raw token amount in smallest units.
+        amount: u128,
+        /// Individual child position's guaranteed minimum output/shares (NEVER violated!).
+        min_child_output: u128,
+        /// Entitlement equivalence class (`FC-06`).
+        entitlement: EntitlementClass,
+        /// Reward-checkpoint sensitivity (`FC-06`).
+        checkpoint: CheckpointSensitivity,
+    },
+    /// Swap leg eligible for Pass 3 unified swap consolidation.
+    SwapLeg {
+        /// Input asset.
+        asset_in: AssetId,
+        /// Output asset.
+        asset_out: AssetId,
+        /// Exact input amount in smallest units.
+        amount_in: u128,
+        /// Expected output amount (isolated quote) in smallest units.
+        expected_out: u128,
+        /// Individual child minimum acceptable output in smallest units.
+        min_amount_out: u128,
+        /// Slippage policy cap in bps.
+        max_slippage_bps: u32,
+        /// Estimated isolated gas units.
+        isolated_gas_units: u64,
+    },
+    /// Cross-chain bridge leg eligible for Pass 5 cancellation/consolidation & async splitting.
+    BridgeLeg {
+        /// Bridge protocol.
+        protocol: ProtocolId,
+        /// Source chain.
+        source_chain: Chain,
+        /// Destination chain.
+        dest_chain: Chain,
+        /// Fungible cross-chain asset family key (e.g., `"WETH"`, `"USDC"`).
+        asset_family: String,
+        /// Source-chain asset.
+        asset_in: AssetId,
+        /// Destination-chain asset.
+        asset_out: AssetId,
+        /// Bridge amount in smallest units.
+        amount: u128,
+        /// Minimum delivered amount on destination.
+        min_dest_amount: u128,
+        /// Expected p50 settlement time in seconds.
+        expected_p50_secs: u64,
+        /// Expected p95 settlement time in seconds.
+        expected_p95_secs: u64,
+        /// Whether intermediate destination yield is explicitly required.
+        intermediate_yield: IntermediateYieldRequirement,
+    },
+    /// Lending action metadata for Pass 4 health-factor serialization.
+    LendingAction {
+        /// Protocol identifier.
+        protocol: ProtocolId,
+        /// Lending market identifier.
+        market: B256,
+        /// Asset lent/borrowed/repaid/withdrawn.
+        asset: AssetId,
+        /// Action amount in smallest units.
+        amount: u128,
+    },
+}
+
+/// Direction of a token obligation in Pass 2 netting.
+#[expect(clippy::exhaustive_enums, reason = "closed token flow direction")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowDirection {
+    /// Position supplies / frees tokens (`+Q`).
+    Supply,
+    /// Position requires / consumes tokens (`-Q`).
+    Demand,
+}
+
+/// Single vertex stored contiguously inside [`FlowDagArena`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowVertex {
+    /// Dense 4-byte arena index.
+    pub idx: GraphIdx,
+    /// Human-readable semantic label.
+    pub label: String,
+    /// Node category aligned 1:1 with `SPEC-02`.
+    pub kind: FlowNodeKind,
+    /// Execution chain.
+    pub chain: Chain,
+    /// Optional owning logical position ID.
+    pub position_id: Option<PositionId>,
+    /// Execution target backend for lowering.
+    pub target: ExecutionTarget,
+    /// Originating sender EOA.
+    pub sender: Address,
+    /// Executor contract or EOA address.
+    pub executor: Address,
+    /// Assigned wave (`0` = pre-async, `1+` = post-async).
+    pub wave: u16,
+    /// Assigned atomic bundle ID (populated in Pass 5).
+    pub bundle_id: Option<u32>,
+    /// Coarse compiler stage.
+    pub stage: Stage,
+    /// Closed availability epoch.
+    pub availability: Availability,
+    /// Current evaluation/optimization state.
+    pub state: NodeStateDto,
+    /// Optional beneficial custody scope.
+    pub custody: Option<CustodyDomain>,
+    /// Declared resource read/write locks.
+    pub resources: SmallVec<[ResourceAccess; 4]>,
+    /// Declared ownership/liability entitlements.
+    pub entitlements: SmallVec<[EntitlementEffect; 2]>,
+    /// Input token quantities for display/accounting.
+    pub token_in: SmallVec<[TokenAmountDto; 2]>,
+    /// Output token quantities for display/accounting.
+    pub token_out: SmallVec<[TokenAmountDto; 2]>,
+    /// Makina immutability lock status.
+    pub makina_lock: MakinaLockStatus,
+    /// Safety precondition bitset for `ParallelPreAsync` destination admission.
+    pub pre_async_safety: PreAsyncSafetyFlags,
+    /// Specialized optimization payload.
+    pub payload: FlowNodePayload,
+    /// Optional originating HCL source span.
+    pub source_span: Option<SourceSpan>,
+}
+
+impl FlowVertex {
+    /// Returns `true` if this node performs an onchain state write.
+    #[must_use]
+    pub const fn is_onchain_write(&self) -> bool {
+        !matches!(
+            self.kind,
+            FlowNodeKind::CompilePure | FlowNodeKind::OffchainRead
+        )
+    }
+
+    /// Returns `true` if this node is still active (not optimized away, failed, or blocked).
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        matches!(self.state, NodeStateDto::Ready)
+    }
+
+    /// Projects this internal arena vertex into the canonical `hpm_domain::FlowNode` DTO.
+    #[must_use]
+    pub fn to_dto(&self) -> FlowNode {
+        FlowNode {
+            idx: self.idx,
+            label: self.label.clone(),
+            kind: self.kind,
+            chain: self.chain,
+            position_id: self.position_id.clone(),
+            wave: self.wave,
+            bundle_id: self.bundle_id,
+            stage: self.stage,
+            state: self.state,
+            token_in: self.token_in.iter().cloned().collect(),
+            token_out: self.token_out.iter().cloned().collect(),
+            source_span: self.source_span,
+        }
+    }
+}
+
+/// Directed edge stored contiguously inside [`FlowDagArena`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowGraphEdge {
+    /// Producer or prerequisite vertex index.
+    pub from: GraphIdx,
+    /// Consumer or dependent vertex index.
+    pub to: GraphIdx,
+    /// Dependency semantics.
+    pub kind: DependencyKind,
+    /// Optional transferred asset.
+    pub asset: Option<AssetId>,
+    /// Optional exact raw transfer amount.
+    pub amount_raw: Option<u128>,
+    /// Optional base-currency valuation amount.
+    pub base_value_raw: Option<u128>,
+}
+
+impl FlowGraphEdge {
+    /// Projects this edge into the canonical `hpm_domain::FlowEdge` DTO.
+    #[must_use]
+    pub fn to_dto(&self) -> FlowEdge {
+        FlowEdge {
+            from: self.from,
+            to: self.to,
+            kind: self.kind,
+            asset: self.asset,
+            amount_raw: self.amount_raw.map(|v| v.to_string()),
+            base_value_raw: self.base_value_raw.map(|v| v.to_string()),
+        }
+    }
+}
+
+// ============================================================================
+// Flat Contiguous Arena ExecutionDag (Zero Panics, Zero Clones in Traversal)
+// ============================================================================
+
+/// Contiguous, flat-arena execution DAG with zero panics, zero
+/// unchecked indexing, zero `dyn`, and zero vector cloning during graph traversals.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlowDagArena {
+    vertices: Vec<FlowVertex>,
+    edges: Vec<FlowGraphEdge>,
+}
+
+impl FlowDagArena {
+    /// Creates an empty [`FlowDagArena`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pre-allocates arena capacity for `node_cap` vertices and `edge_cap` edges.
+    #[must_use]
+    pub fn with_capacity(node_cap: usize, edge_cap: usize) -> Self {
+        Self {
+            vertices: Vec::with_capacity(node_cap),
+            edges: Vec::with_capacity(edge_cap),
+        }
+    }
+
+    /// Number of vertices in the arena.
+    #[must_use]
+    pub const fn node_count(&self) -> usize {
+        self.vertices.len()
+    }
+
+    /// Number of directed edges in the arena.
+    #[must_use]
+    pub const fn edge_count(&self) -> usize {
+        self.edges.len()
+    }
+
+    /// Borrows all vertices as a contiguous slice.
+    #[must_use]
+    pub fn vertices(&self) -> &[FlowVertex] {
+        &self.vertices
+    }
+
+    /// Mutable access to all vertices.
+    pub fn vertices_mut(&mut self) -> &mut [FlowVertex] {
+        &mut self.vertices
+    }
+
+    /// Borrows all directed edges as a contiguous slice.
+    #[must_use]
+    pub fn edges(&self) -> &[FlowGraphEdge] {
+        &self.edges
+    }
+
+    /// Mutable access to the edge list.
+    pub const fn edges_mut(&mut self) -> &mut Vec<FlowGraphEdge> {
+        &mut self.edges
+    }
+
+    /// Checked O(1) vertex lookup.
+    #[must_use]
+    pub fn get(&self, idx: GraphIdx) -> Option<&FlowVertex> {
+        let i = usize::try_from(idx.0).ok()?;
+        self.vertices.get(i)
+    }
+
+    /// Checked O(1) mutable vertex lookup.
+    #[must_use]
+    pub fn get_mut(&mut self, idx: GraphIdx) -> Option<&mut FlowVertex> {
+        let i = usize::try_from(idx.0).ok()?;
+        self.vertices.get_mut(i)
+    }
+
+    /// Appends a new vertex, assigning its dense [`GraphIdx`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FlowGraphError::CapacityExceeded`] if the arena already has `u32::MAX` nodes.
+    pub fn push_vertex(&mut self, mut vertex: FlowVertex) -> Result<GraphIdx, FlowGraphError> {
+        let idx =
+            u32::try_from(self.vertices.len()).map_err(|_| FlowGraphError::CapacityExceeded)?;
+        let handle = GraphIdx(idx);
+        vertex.idx = handle;
+        self.vertices.push(vertex);
+        Ok(handle)
+    }
+
+    /// Appends a validated directed edge between existing vertices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FlowGraphError::InvalidNode`] if either endpoint does not exist.
+    pub fn push_edge(&mut self, edge: FlowGraphEdge) -> Result<(), FlowGraphError> {
+        let len = self.vertices.len();
+        if self.get(edge.from).is_none() {
+            return Err(FlowGraphError::InvalidNode(edge.from, len));
+        }
+        if self.get(edge.to).is_none() {
+            return Err(FlowGraphError::InvalidNode(edge.to, len));
+        }
+        self.edges.push(edge);
+        Ok(())
+    }
+
+    /// Deduplicates identical directed edges in `O(E log E)` preserving canonical first-seen order.
+    pub fn deduplicate_edges(&mut self) {
+        let mut seen = std::collections::BTreeSet::new();
+        self.edges.retain(|e| {
+            let key = (
+                e.from.0,
+                e.to.0,
+                dep_kind_rank(e.kind),
+                e.asset,
+                e.amount_raw,
+            );
+            seen.insert(key)
+        });
+    }
+
+    /// Lifts a compiled `hpm_execution_ir::ActionGraph` into a [`FlowDagArena`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FlowGraphError`] on arena capacity overflow or invalid edge references.
+    pub fn from_action_graph(
+        graph: &ActionGraph,
+        default_target: ExecutionTarget,
+        default_sender: Address,
+        default_executor: Address,
+    ) -> Result<Self, FlowGraphError> {
+        let mut arena = Self::with_capacity(graph.node_count(), graph.edges().len());
+        for ir_node in graph.nodes() {
+            let vertex = lift_ir_node(ir_node, default_target, default_sender, default_executor);
+            let _ = arena.push_vertex(vertex)?;
+        }
+        for edge in graph.edges() {
+            arena.push_edge(FlowGraphEdge {
+                from: GraphIdx(edge.from.0),
+                to: GraphIdx(edge.to.0),
+                kind: edge.kind,
+                asset: None,
+                amount_raw: None,
+                base_value_raw: None,
+            })?;
+        }
+        Ok(arena)
+    }
+
+    /// Computes a deterministic canonical topological ordering via Kahn's algorithm (smallest
+    /// `GraphIdx` tie-breaking), validates the rank certificate via [`hpm_kernel::verify_topo_order`],
+    /// and extracts the minimal canonical cycle via Tarjan's SCC algorithm if a cycle exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FlowGraphError::CycleDetected`] with the minimal canonical cycle path on any
+    /// cycle, [`FlowGraphError::InvalidNode`] on corrupted edge handles, or
+    /// [`FlowGraphError::TopoVerificationFailed`] if kernel rank validation fails.
+    pub fn topo_order_verified(&self) -> Result<Vec<GraphIdx>, FlowGraphError> {
+        let n = self.vertices.len();
+        let mut indegree = vec![0u32; n];
+        let mut adj: Vec<SmallVec<[u32; 4]>> = vec![SmallVec::new(); n];
+        let mut edge_pairs: Vec<(u32, u32)> = Vec::with_capacity(self.edges.len());
+
+        for edge in &self.edges {
+            let from_u = usize::try_from(edge.from.0)
+                .map_err(|_| FlowGraphError::InvalidNode(edge.from, n))?;
+            let to_u =
+                usize::try_from(edge.to.0).map_err(|_| FlowGraphError::InvalidNode(edge.to, n))?;
+            let neighbors = adj
+                .get_mut(from_u)
+                .ok_or(FlowGraphError::InvalidNode(edge.from, n))?;
+            neighbors.push(edge.to.0);
+            let deg = indegree
+                .get_mut(to_u)
+                .ok_or(FlowGraphError::InvalidNode(edge.to, n))?;
+            *deg = deg.checked_add(1).ok_or(FlowGraphError::CapacityExceeded)?;
+            edge_pairs.push((edge.from.0, edge.to.0));
+        }
+
+        for neighbors in &mut adj {
+            neighbors.sort_unstable();
+        }
+
+        let mut ready: BinaryHeap<Reverse<u32>> = BinaryHeap::new();
+        for (idx, &deg) in indegree.iter().enumerate() {
+            if deg == 0 {
+                let id = u32::try_from(idx).map_err(|_| FlowGraphError::CapacityExceeded)?;
+                ready.push(Reverse(id));
+            }
+        }
+
+        let mut order = Vec::with_capacity(n);
+        let mut ranks = vec![0u32; n];
+        while let Some(Reverse(u)) = ready.pop() {
+            let rank = u32::try_from(order.len()).map_err(|_| FlowGraphError::CapacityExceeded)?;
+            let u_idx = usize::try_from(u).map_err(|_| FlowGraphError::CapacityExceeded)?;
+            if let Some(slot) = ranks.get_mut(u_idx) {
+                *slot = rank;
+            }
+            order.push(GraphIdx(u));
+            if let Some(neighbors) = adj.get(u_idx) {
+                for &v in neighbors {
+                    let v_idx = usize::try_from(v).map_err(|_| FlowGraphError::CapacityExceeded)?;
+                    if let Some(deg) = indegree.get_mut(v_idx) {
+                        *deg = deg.saturating_sub(1);
+                        if *deg == 0 {
+                            ready.push(Reverse(v));
+                        }
+                    }
+                }
+            }
+        }
+
+        if order.len() != n {
+            let cycle_path = extract_minimal_cycle(&adj);
+            return Err(FlowGraphError::CycleDetected {
+                node_count: n.saturating_sub(order.len()),
+                cycle_path,
+            });
+        }
+
+        if !verify_topo_order(&edge_pairs, &ranks) {
+            return Err(FlowGraphError::TopoVerificationFailed);
+        }
+
+        Ok(order)
+    }
+
+    /// Checks whether a directed path exists from `src` to `dst` using zero-clone iterative BFS.
+    #[must_use]
+    pub fn has_path(&self, src: GraphIdx, dst: GraphIdx) -> bool {
+        if src == dst {
+            return true;
+        }
+        let n = self.vertices.len();
+        let Ok(src_i) = usize::try_from(src.0) else {
+            return false;
+        };
+        let Ok(dst_i) = usize::try_from(dst.0) else {
+            return false;
+        };
+        if src_i >= n || dst_i >= n {
+            return false;
+        }
+
+        let adj = self.build_out_adjacency();
+        let mut visited = vec![false; n];
+        let mut queue = VecDeque::new();
+        if let Some(v) = visited.get_mut(src_i) {
+            *v = true;
+        }
+        queue.push_back(src_i);
+
+        while let Some(u) = queue.pop_front() {
+            if let Some(neighbors) = adj.get(u) {
+                for &next in neighbors {
+                    if next == dst_i {
+                        return true;
+                    }
+                    if let Some(vis) = visited.get_mut(next)
+                        && !*vis
+                    {
+                        *vis = true;
+                        queue.push_back(next);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Checks whether ANY active `OnchainWrite` vertex lies strictly on a directed path between
+    /// `first` and `second` (used by Pass 1 snapshot read deduplication).
+    #[must_use]
+    pub fn has_intervening_write(&self, first: GraphIdx, second: GraphIdx) -> bool {
+        let n = self.vertices.len();
+        let (Ok(start), Ok(end)) = (usize::try_from(first.0), usize::try_from(second.0)) else {
+            return true;
+        };
+        if start >= n || end >= n {
+            return true;
+        }
+        let out_adj = self.build_out_adjacency();
+        let in_adj = self.build_in_adjacency();
+
+        let fwd = reachable_mask(&out_adj, start);
+        let bwd = reachable_mask(&in_adj, end);
+
+        for (i, vertex) in self.vertices.iter().enumerate() {
+            if i == start || i == end {
+                continue;
+            }
+            let from_start = fwd.get(i).copied().unwrap_or(false);
+            let to_end = bwd.get(i).copied().unwrap_or(false);
+            if from_start && to_end && vertex.is_active() && vertex.is_onchain_write() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Propagates [`NodeStateDto::Failed`] from every directly failed vertex to ONLY its
+    /// transitive descendants as [`NodeStateDto::Blocked`] via zero-clone iterative BFS.
+    ///
+    /// Independent sibling branches remain [`NodeStateDto::Ready`] (`FLOW-001` scenario).
+    /// Returns the number of newly blocked descendant vertices.
+    pub fn propagate_branch_failures(&mut self) -> usize {
+        let n = self.vertices.len();
+        let out_adj = self.build_out_adjacency();
+        let mut queue = VecDeque::new();
+        let mut visited = vec![false; n];
+
+        for (idx, vertex) in self.vertices.iter().enumerate() {
+            if vertex.state == NodeStateDto::Failed {
+                if let Some(vis) = visited.get_mut(idx) {
+                    *vis = true;
+                }
+                queue.push_back(idx);
+            }
+        }
+
+        let mut newly_blocked: usize = 0;
+        while let Some(u) = queue.pop_front() {
+            if let Some(neighbors) = out_adj.get(u) {
+                for &v in neighbors {
+                    if let Some(vis) = visited.get_mut(v)
+                        && !*vis
+                    {
+                        *vis = true;
+                        if let Some(node) = self.vertices.get_mut(v)
+                            && node.state == NodeStateDto::Ready
+                        {
+                            node.state = NodeStateDto::Blocked;
+                            newly_blocked = newly_blocked.saturating_add(1);
+                        }
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+        newly_blocked
+    }
+
+    /// Builds dense forward adjacency lists (indices only, zero node clones).
+    #[must_use]
+    pub fn build_out_adjacency(&self) -> Vec<SmallVec<[usize; 4]>> {
+        let n = self.vertices.len();
+        let mut adj: Vec<SmallVec<[usize; 4]>> = vec![SmallVec::new(); n];
+        for edge in &self.edges {
+            if let (Ok(from), Ok(to)) = (usize::try_from(edge.from.0), usize::try_from(edge.to.0))
+                && to < n
+                && let Some(list) = adj.get_mut(from)
+            {
+                list.push(to);
+            }
+        }
+        adj
+    }
+
+    /// Builds dense reverse adjacency lists (indices only, zero node clones).
+    #[must_use]
+    pub fn build_in_adjacency(&self) -> Vec<SmallVec<[usize; 4]>> {
+        let n = self.vertices.len();
+        let mut adj: Vec<SmallVec<[usize; 4]>> = vec![SmallVec::new(); n];
+        for edge in &self.edges {
+            if let (Ok(from), Ok(to)) = (usize::try_from(edge.from.0), usize::try_from(edge.to.0))
+                && from < n
+                && let Some(list) = adj.get_mut(to)
+            {
+                list.push(from);
+            }
+        }
+        adj
+    }
+
+    /// Redirects all edges incident to `replaced` onto `representative`, removing self-loops and
+    /// deduplicating in `O(E log E)`.
+    pub fn redirect_edges(&mut self, replaced: GraphIdx, representative: GraphIdx) {
+        for edge in &mut self.edges {
+            if edge.from == replaced {
+                edge.from = representative;
+            }
+            if edge.to == replaced {
+                edge.to = representative;
+            }
+        }
+        self.edges.retain(|e| e.from != e.to);
+        self.deduplicate_edges();
+    }
+
+    /// Batch-redirects a set of `replaced -> representative` node mappings in a single `O(E log E)`
+    /// sweep (avoids quadratic edge scans when pooling hundreds of redundant nodes).
+    pub fn redirect_edges_batch(&mut self, replacements: &BTreeMap<GraphIdx, GraphIdx>) {
+        if replacements.is_empty() {
+            return;
+        }
+        for edge in &mut self.edges {
+            if let Some(&rep) = replacements.get(&edge.from) {
+                edge.from = rep;
+            }
+            if let Some(&rep) = replacements.get(&edge.to) {
+                edge.to = rep;
+            }
+        }
+        self.edges.retain(|e| e.from != e.to);
+        self.deduplicate_edges();
+    }
+}
+
+const fn dep_kind_rank(kind: DependencyKind) -> u8 {
+    match kind {
+        DependencyKind::TokenFlow => 0,
+        DependencyKind::RuntimeBinding => 1,
+        DependencyKind::ResourceOrder => 2,
+        DependencyKind::AsyncBridgeArrival => 3,
+        DependencyKind::SnapshotGuard => 4,
+    }
+}
+
+/// Reusable zero-allocation BFS reachability scratchpad (`O(visited)` per query with epoch
+/// timestamps, zero per-query `Vec` allocations).
+#[derive(Debug, Default)]
+pub(crate) struct ReachabilityScratch {
+    stamps: Vec<u32>,
+    epoch: u32,
+    queue: VecDeque<usize>,
+}
+
+impl ReachabilityScratch {
+    pub(crate) fn with_nodes(n: usize) -> Self {
+        Self {
+            stamps: vec![0u32; n],
+            epoch: 0,
+            queue: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn has_path(
+        &mut self,
+        adj: &[SmallVec<[usize; 4]>],
+        src: usize,
+        dst: usize,
+    ) -> bool {
+        if src == dst {
+            return true;
+        }
+        if src >= adj.len() || dst >= adj.len() {
+            return false;
+        }
+        if self.stamps.len() < adj.len() {
+            self.stamps.resize(adj.len(), 0);
+        }
+        self.next_epoch();
+        self.queue.clear();
+        if let Some(s) = self.stamps.get_mut(src) {
+            *s = self.epoch;
+        }
+        self.queue.push_back(src);
+
+        while let Some(u) = self.queue.pop_front() {
+            if let Some(neighbors) = adj.get(u) {
+                for &next in neighbors {
+                    if next == dst {
+                        return true;
+                    }
+                    if let Some(stamp) = self.stamps.get_mut(next)
+                        && *stamp != self.epoch
+                    {
+                        *stamp = self.epoch;
+                        self.queue.push_back(next);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn next_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamps.fill(0);
+            self.epoch = 1;
+        }
+    }
+}
+
+/// Zero-clone BFS reachability mask from `start`.
+fn reachable_mask(adj: &[SmallVec<[usize; 4]>], start: usize) -> Vec<bool> {
+    let n = adj.len();
+    let mut visited = vec![false; n];
+    if let Some(v) = visited.get_mut(start) {
+        *v = true;
+    } else {
+        return visited;
+    }
+    let mut queue = VecDeque::new();
+    queue.push_back(start);
+    while let Some(u) = queue.pop_front() {
+        if let Some(neighbors) = adj.get(u) {
+            for &next in neighbors {
+                if let Some(vis) = visited.get_mut(next)
+                    && !*vis
+                {
+                    *vis = true;
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    visited
+}
+
+/// Iterative Tarjan SCC cycle extraction returning the minimal canonical cycle path (zero recursion
+/// stack overflow on 5,000+ node graphs!).
+fn extract_minimal_cycle(adj: &[SmallVec<[u32; 4]>]) -> Vec<GraphIdx> {
+    let n = adj.len();
+    let mut index_counter: u32 = 0;
+    let mut disc = vec![None::<u32>; n];
+    let mut low = vec![0u32; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut sccs: Vec<Vec<u32>> = Vec::new();
+
+    for start in 0..n {
+        if disc.get(start).copied().flatten().is_some() {
+            continue;
+        }
+        // Iterative DFS frame: (node_idx, next_neighbor_pos)
+        let mut call_stack: Vec<(usize, usize)> = vec![(start, 0)];
+        while let Some((u, next_pos)) = call_stack.last_mut() {
+            let u_val = *u;
+            if *next_pos == 0 && disc.get(u_val).copied().flatten().is_none() {
+                if let Some(d) = disc.get_mut(u_val) {
+                    *d = Some(index_counter);
+                }
+                if let Some(l) = low.get_mut(u_val) {
+                    *l = index_counter;
+                }
+                index_counter = index_counter.saturating_add(1);
+                tarjan_stack.push(u_val);
+                if let Some(flag) = on_stack.get_mut(u_val) {
+                    *flag = true;
+                }
+            }
+
+            let neighbor_opt = adj.get(u_val).and_then(|list| list.get(*next_pos).copied());
+
+            if let Some(v_u32) = neighbor_opt {
+                *next_pos = next_pos.saturating_add(1);
+                let Ok(v) = usize::try_from(v_u32) else {
+                    continue;
+                };
+                if disc.get(v).copied().flatten().is_none() {
+                    call_stack.push((v, 0));
+                } else if on_stack.get(v).copied().unwrap_or(false)
+                    && let Some(v_disc) = disc.get(v).copied().flatten()
+                    && let Some(u_low) = low.get_mut(u_val)
+                {
+                    *u_low = (*u_low).min(v_disc);
+                }
+            } else {
+                // Finished all neighbors of u_val.
+                let u_low_val = low.get(u_val).copied().unwrap_or(0);
+                let u_disc_val = disc.get(u_val).copied().flatten().unwrap_or(0);
+                if u_low_val == u_disc_val {
+                    let mut comp = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        if let Some(flag) = on_stack.get_mut(w) {
+                            *flag = false;
+                        }
+                        if let Ok(w_u32) = u32::try_from(w) {
+                            comp.push(w_u32);
+                        }
+                        if w == u_val {
+                            break;
+                        }
+                    }
+                    let has_self_loop = comp.len() == 1
+                        && comp.first().is_some_and(|&only| {
+                            usize::try_from(only)
+                                .ok()
+                                .and_then(|idx| adj.get(idx))
+                                .is_some_and(|nbrs| nbrs.contains(&only))
+                        });
+                    if comp.len() > 1 || has_self_loop {
+                        comp.sort_unstable();
+                        sccs.push(comp);
+                    }
+                }
+                let _ = call_stack.pop();
+                if let Some((parent, _)) = call_stack.last()
+                    && let Some(p_low) = low.get_mut(*parent)
+                {
+                    *p_low = (*p_low).min(u_low_val);
+                }
+            }
+        }
+    }
+
+    sccs.sort();
+    sccs.into_iter()
+        .next()
+        .unwrap_or_default()
+        .into_iter()
+        .map(GraphIdx)
+        .collect()
+}
+
+const fn lending_payload(protocol: ProtocolId, asset: AssetId) -> FlowNodePayload {
+    FlowNodePayload::LendingAction {
+        protocol,
+        market: B256::ZERO,
+        asset,
+        amount: 0,
+    }
+}
+
+/// Maps an `IrOp` into its corresponding `(FlowNodeKind, FlowNodePayload)`.
+fn map_ir_op(ir: &IrNode) -> (FlowNodeKind, FlowNodePayload) {
+    let native = AssetId::native(ir.chain);
+    match &ir.op {
+        IrOp::ConstLiteral { .. } | IrOp::ParamHole { .. } | IrOp::CheckedMath { .. } => {
+            (FlowNodeKind::CompilePure, FlowNodePayload::Generic)
+        }
+        IrOp::OffchainRead {
+            target, selector, ..
+        } => {
+            let snapshot_id = match ir.availability {
+                Availability::Snapshot(id) => id.0,
+                _ => B256::ZERO,
+            };
+            (
+                FlowNodeKind::OffchainRead,
+                FlowNodePayload::OffchainRead {
+                    snapshot_id,
+                    target: *target,
+                    selector: *selector,
+                    encoded_args: Bytes::new(),
+                },
+            )
+        }
+        IrOp::Deposit { protocol, .. } => {
+            (FlowNodeKind::Deposit, lending_payload(*protocol, native))
+        }
+        IrOp::Update { .. } | IrOp::ContractCall { .. } => {
+            (FlowNodeKind::Update, FlowNodePayload::Generic)
+        }
+        IrOp::Withdraw { protocol, .. } => {
+            (FlowNodeKind::Withdraw, lending_payload(*protocol, native))
+        }
+        IrOp::Swap {
+            asset_in,
+            asset_out,
+            max_slippage_bps,
+        } => (
+            FlowNodeKind::ConvexSwap,
+            FlowNodePayload::SwapLeg {
+                asset_in: *asset_in,
+                asset_out: *asset_out,
+                amount_in: 0,
+                expected_out: 0,
+                min_amount_out: 0,
+                max_slippage_bps: *max_slippage_bps,
+                isolated_gas_units: 140_000,
+            },
+        ),
+        IrOp::Claim { protocol, gauge } => (
+            FlowNodeKind::Claim,
+            FlowNodePayload::GaugeClaim {
+                protocol: *protocol,
+                gauge: *gauge,
+                reward_asset: native,
+            },
+        ),
+        IrOp::Borrow {
+            protocol, asset, ..
+        } => (FlowNodeKind::Borrow, lending_payload(*protocol, *asset)),
+        IrOp::Repay {
+            protocol, asset, ..
+        } => (FlowNodeKind::Repay, lending_payload(*protocol, *asset)),
+        IrOp::Bridge {
+            protocol,
+            dest_chain,
+            asset_in,
+            asset_out,
+        } => (
+            FlowNodeKind::Bridge,
+            FlowNodePayload::BridgeLeg {
+                protocol: *protocol,
+                source_chain: ir.chain,
+                dest_chain: *dest_chain,
+                asset_family: format!("{asset_in}->{asset_out}"),
+                asset_in: *asset_in,
+                asset_out: *asset_out,
+                amount: 0,
+                min_dest_amount: 0,
+                expected_p50_secs: 45,
+                expected_p95_secs: 180,
+                intermediate_yield: IntermediateYieldRequirement::None,
+            },
+        ),
+        IrOp::Assert { .. } => (FlowNodeKind::Assert, FlowNodePayload::Generic),
+    }
+}
+
+/// Maps an `hpm_execution_ir::IrNode` into an arena [`FlowVertex`].
+fn lift_ir_node(
+    ir: &IrNode,
+    target: ExecutionTarget,
+    sender: Address,
+    executor: Address,
+) -> FlowVertex {
+    let (kind, payload) = map_ir_op(ir);
+    let makina_lock = match target {
+        ExecutionTarget::Makina { .. } => MakinaLockStatus::LockedInApprovedLeaf,
+        _ => MakinaLockStatus::Unlocked,
+    };
+
+    FlowVertex {
+        idx: GraphIdx(ir.id.0),
+        label: ir.label.clone(),
+        kind,
+        chain: ir.chain,
+        position_id: None,
+        target,
+        sender,
+        executor,
+        wave: 0,
+        bundle_id: None,
+        stage: ir.stage,
+        availability: ir.availability,
+        state: NodeStateDto::Ready,
+        custody: ir.custody.clone(),
+        resources: ir.resources.clone(),
+        entitlements: ir.entitlements.clone(),
+        token_in: SmallVec::new(),
+        token_out: SmallVec::new(),
+        makina_lock,
+        pre_async_safety: PreAsyncSafetyFlags::default(),
+        payload,
+        source_span: ir.source_span,
+    }
+}
