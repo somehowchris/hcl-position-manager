@@ -23,7 +23,7 @@ jobs:
     name: Rust Format, Clippy & Rustdoc
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: rustfmt, clippy
@@ -41,7 +41,7 @@ jobs:
     name: Rust Unit & Property Tests (nextest)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
@@ -54,7 +54,7 @@ jobs:
     name: Xtask & Dependency Stack Invariants
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - name: Enforce Zero First-Party dyn
@@ -84,7 +84,7 @@ jobs:
     name: Cargo Deny (Licenses, Advisories, Bans & Sources)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Run cargo-deny check
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
@@ -94,7 +94,7 @@ jobs:
     name: Solidity Guard Build & Fuzz Tests (Foundry)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: foundry-rs/foundry-toolchain@v1
         with:
           version: "1.10.0"
@@ -111,8 +111,8 @@ jobs:
     name: Glacier Ledger Palette & Web Quality Guards
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
       - name: Verify OKLCH/WCAG/CVD Palette Math
