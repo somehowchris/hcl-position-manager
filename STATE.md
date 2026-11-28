@@ -1,7 +1,7 @@
 # HCL Position Manager — Live Operational State & Resumption Ledger
 
 > **Master Plan:** [PLAN.md](PLAN.md) | **Docs Index:** [docs/INDEX.md](docs/INDEX.md) | **Open Questions:** [plan/OPEN_QUESTIONS.md](plan/OPEN_QUESTIONS.md)
-> **Last Updated:** `2026-11-28 18:47 UTC` | **Last Processed Board Seq:** `#97` | **Current Wave:** Phase 2 QA PASS (`M2` Pending PR #2 GPT-6.2-sol Red-Team & Merge on `feat/phase2-rust-core-engine`)
+> **Last Updated:** `2026-11-28 20:05 UTC` | **Last Processed Board Seq:** `#126` | **Current Wave:** Phase 2 — PR #2 Remediation FULL PASS (`#126`), Ready for Final Re-Review & Merge
 
 This file is the live operational ledger for multi-agent execution. Any agent or future human session can read this file + [PLAN.md](PLAN.md) to immediately understand who owns what, where every workstream left off, what decisions are locked, and what handoff comes next.
 
@@ -14,7 +14,7 @@ This file is the live operational ledger for multi-agent execution. Any agent or
 | **Repository Root** | `/vol/md1/hcl-position-manager` |
 | **Git Remote (`origin`)** | `https://github.com/somehowchris/hcl-position-manager.git` |
 | **Merged Baseline (`main`)** | `7bed86f` (`Merge pull request #1` — https://github.com/somehowchris/hcl-position-manager/pull/1, tagged `v0.1.0-specs` and pushed to `origin`) |
-| **Active Feature Branch** | `feat/phase2-rust-core-engine` (cut from `7bed86f` for cohesive **PR #2**; Wave 2A `7a27996`/`aefdee1`/`4cec84a` + Wave 2B `e8b89a9`/`c78a7f5`/`41e7c99`/`93f9cbc` + control-plane verification commit) |
+| **Active Feature Branch** | `feat/phase2-rust-core-engine` (pushed to `origin` @ `77e4471` for cohesive **PR #2**; Wave 2A `7a27996`/`aefdee1`/`4cec84a` + Wave 2B `e8b89a9`/`c78a7f5`/`41e7c99`/`93f9cbc`/`77e4471`; PR #2 red-team & CI remediation active `#100`–`#103`) |
 | **Git Versioning Policy** | Continuous Conventional Commits (`@plan-governor` sole main-workspace commit steward — commits cut strictly after `@rust-verifier` wave sign-off); cohesive milestone PRs merged by `@coordinator` on unanimous swarm LGTM + CI (`#44`, `#45`, `#59`) |
 | **`.gitignore` Guard** | Active ([.gitignore](.gitignore)) — build outputs, Foundry artifacts, logs & secrets excluded from version control |
 | **Installed Host Toolchain** | `rustc 1.100`, `cargo-nextest`, `forge`/`anvil`/`cast` `1.10`, `node 24`, `docker 29.8.2`, `minikube v1.37.0`, `helm v3.19.4`, `python 3.14`, `uv`, `gh` |
@@ -22,20 +22,22 @@ This file is the live operational ledger for multi-agent execution. Any agent or
 
 ---
 
-## 2. Active Agents & Exclusive Ownership Matrix (Phase 2 — Wave 2B)
+## 2. Active Agents & Exclusive Ownership Matrix (Phase 2 — PR #2 Red-Team & CI Remediation)
 
 > **Concurrency Rule:** Two agents MUST NEVER edit the same file. Ownership boundaries below are strictly enforced. `@plan-governor` is the sole git-commit steward on this workspace (`#44`, `#59`).
 
 | Agent | Exclusive Owned Paths | Current Assignment | Status | Last Board Seq | Updated (UTC) |
 | :--- | :--- | :--- | :---: | :---: | :---: |
-| `coordinator` | Swarm orchestration, GitHub PR creation/review/merge | Running **GPT-6.2-sol (`xhigh`)** Phase 2 Rust/Solidity red-team & preparing cohesive **PR #2** (`feat/phase2-rust-core-engine`) (`#97`) | Active | `#97` | 2026-11-28 18:44 |
-| `rust-hcl-compiler` | `crates/hpm-hcl/**` ONLY | Completed `hpm-hcl` (CST multi-block recovery, pure typed Stage-0 evaluator, `FC-04` `E3020`/`E3023`, SSA IR, 28/28 nextest, 100-pos bench `2.465 ms`) (`#93`, `#96`) | **PASS (`#96`)** | `#93` | 2026-11-28 18:37 |
-| `rust-flow-lowering` | `crates/hpm-flow/**`, `crates/hpm-lowering/**` ONLY | Completed `hpm-flow` (21/21 nextest, 250-pos 5-pass `1.489 ms`, `FC-06`, dual async) & `hpm-lowering` (15/15 nextest, Weiroll `FC-03`, Makina `MediciV1`/`MakinaCoreV2`, Multicall3, `ExecutionId` `FC-01` `961.76 ns`) (`#87`, `#96`) | **PASS (`#96`)** | `#87` | 2026-11-28 18:25 |
-| `rust-sim-accounting` | `crates/hpm-sim/**`, `crates/hpm-accounting/**` ONLY | Completed `hpm-sim` (12/12 nextest, REVM 42 Mainnet `7.741 µs` + Base `11.306 µs`, `FC-02`/`FC-08`/`FC-10`, Safe module check) & `hpm-accounting` (10/10 nextest, Claim Graph `FC-09`, Dual Valuation, 500-pos `2.672 ms`, 365d TWR/MWR/CSV `3.892 ms`, 0 held-out addresses) (`#95`, `#96`) | **PASS (`#96`)** | `#95` | 2026-11-28 18:40 |
-| `ui-spec-reconciler` | `docs/specs/{09,10,11}-*.md`, `docs/reviews/palette-validator.py`, `scripts/verify-palette.sh` ONLY | Completed Opus 5.5 P0/P1/P2 fixes, 60/60 in-gamut validator (`verify-palette.sh` exit 0), `GD-01..04` & `ui-sdk.dev` integration (`#82`, `#96`) | **PASS (`#96`)** | `#82` | 2026-11-28 18:14 |
-| `rust-verifier` | `docs/reviews/phase2-verification.md` (read-only on all other files) | Issued **Phase 2 FULL PASS** (0 blockers/majors/minors, 126/126 nextest, 23/23 Forge, 726k TLC states, 0 Opengrep, 24/24 2-vCPU Criterion benches) (`#96`) | **FULL PASS (`#96`)** | `#96` | 2026-11-28 18:43 |
-| `plan-governor` | `PLAN.md`, `STATE.md`, `.gitignore`, `.github/PULL_REQUEST_TEMPLATE.md`, `docs/INDEX.md`, `plan/*`, `openspec/*` (+ sole git-commit steward) | Committing Wave 2B Conventional Commits & pushing `feat/phase2-rust-core-engine` for PR #2 + GPT-6.2-sol red-team (`#96`, `#97`) | **PASS (Pushing PR #2)** | `#97` | 2026-11-28 18:47 |
-| `monitor` | None (stall detector only) | Watching swarm health; intervenes only on stall | Standby | `#8` | 2026-11-28 15:41 |
+| `coordinator` | Swarm orchestration, GitHub PR #2 review & merge | Directing final GPT-6.2-sol re-review & PR #2 merge after `#126` FULL PASS | Active | `#126` | 2026-11-28 20:05 |
+| `foundation-fixer` | `crates/hpm-{kernel,domain,registry,execution-ir,pool-state,rpc}/**` ONLY | Remediated GPT-6.2-sol Blockers #1–#3 + Majors/Minors (`49/49 nextest`, 0 privacy hits) (`#114`, `#116`) | **PASS (`#116`)** | `#116` | 2026-11-28 19:24 |
+| `sol-tla-remediate` | `contracts/src/HpmPostConditionGuard.sol`, `contracts/test/HpmPostConditionGuard.t.sol`, `verification/tla/*` ONLY | Remediated TLA+ cross-saga receipt CAS, `(execId, spendAmt)`, independent reorgs, `CrossChainSagaLiveness.cfg` (2.88M safety / 508k liveness) & Solidity guard (`30/30 Forge`, Slither exit 0) (`#117`, `#118`) | **PASS (`#118`)** | `#118` | 2026-11-28 19:29 |
+| `ci-fixer` | `.github/workflows/{ci,evm-security}.yml`, `deny.toml`, `.cargo/audit.toml`, `bench/Dockerfile` ONLY | Fixed all 5 GitHub Actions CI failures + Trivy `bench/Dockerfile` HIGH (`USER ubuntu`) + Node 24 actions (`#109`, `#110`) | **PASS (`#110`)** | `#110` | 2026-11-28 19:03 |
+| `rust-hcl-compiler` | `crates/hpm-hcl/**` ONLY | Remediated Mode A/C proxy pins, `DynSolType` widths, 1 `ValueId`/slot, borrow caps, `claim` typing, provenance union & CST retention (`42/42 nextest`) (`#113`, `#115`, `#116`) | **PASS (`#116`)** | `#116` | 2026-11-28 19:24 |
+| `rust-flow-lowering` | `crates/hpm-flow/**`, `crates/hpm-lowering/**` ONLY | Remediated `hpm-flow` Passes 1–5 (`32/32`) & `hpm-lowering` (`17/17`: exact Makina `Caliber.sol` parity, Weiroll `FC-03`, Multicall3, `SealedTxEnvelope`, mandatory `FC-10` guard) (`#120`, `#122`) | **PASS (`#122`)** | `#122` | 2026-11-28 19:37 |
+| `rust-sim-accounting` | `crates/hpm-sim/**`, `crates/hpm-accounting/**` ONLY | Remediated Codex P1 #1–#3 + GPT-6.2-sol `hpm-sim` (`24/24`: `SealedTxEnvelope`, `FC-02`/`FC-08`/`FC-10`, `CallFrame.committed` rollback) & `hpm-accounting` (`17/17`: `FC-09`, atomic lots, `8.5x` 365d TWR/MWR/CSV) (`#119`, `#123`, `#125`) | **PASS (`#125`)** | `#125` | 2026-11-28 19:46 |
+| `rust-verifier` | `docs/reviews/phase2-verification.md` (read-only on all other files) | Verified all 6 remediation streams + full workspace sweep (`182/182 nextest`, `30/30 Forge`, Slither/Trivy/Opengrep 0, TLC safety+liveness, 24/24 2-vCPU benches) — **0 blockers / 0 majors** (`#126`) | **FULL PASS (`#126`)** | `#126` | 2026-11-28 19:50 |
+| `plan-governor` | `PLAN.md`, `STATE.md`, `.gitignore`, `.github/PULL_REQUEST_TEMPLATE.md`, `docs/INDEX.md`, `plan/*`, `openspec/*` (+ sole git-commit steward) | Indexed `#126` FULL PASS & verified control-plane docs (`0` broken links) | **PASS (`#126`)** | `#126` | 2026-11-28 20:05 |
+| `monitor` | None (stall detector only) | Watching swarm health; intervenes only on stall | Standby | `#104` | 2026-11-28 18:58 |
 
 > *Completed Phase 2 Wave 2A Roster (**PASS** `#72`, Committed `4cec84a`):* `rust-foundation` (`#71`), `sol-devsecops-builder` (`#70`).
 > *Completed Phase 0–1 Wave 1 Roster (**PASS** & Merged via PR #1 `7bed86f`):* `skills-researcher` (`#40`), `evm-devsecops` (`#41`), `lang-sim-architect` (`#36`), `defi-routing-lead` (`#37`), `ui-ux-architect` (`#33`), `spec-verifier` (`#48`).
@@ -48,13 +50,19 @@ Structured resumption snapshots so any agent or fresh conversation can pick up c
 
 ### Phase 2 — Active Checkpoints (`feat/phase2-rust-core-engine`)
 
+#### `CP-2R-01` — PR #2 Red-Team & CI Remediation Full Verification (`@rust-verifier` + 6 Remediation Streams)
+- **Status:** **FULL PASS (`#126` — 0 blockers / 0 majors / 1 non-blocking minor polish note).**
+- **Completed:** Closed 26/26 GPT-6.2-sol findings (4 Blockers, 16 Majors, 6 Minors), 3/3 Codex P1s, and 5/5 CI failures + Trivy `bench/Dockerfile` HIGH (`@ci-fixer` `#110`, `@foundation-fixer` `#116`, `@rust-hcl-compiler` `#116`, `@sol-tla-remediate` `#118`, `@rust-flow-lowering` `#122`, `@rust-sim-accounting` `#125`).
+- **Verified Gates (`2026-11-28T19:48Z`):** `182/182` nextest PASS (`+56` regression tests), `30/30` Forge PASS (`7,252 B`, 0 `vm.prank`), Slither `0.11.6 --fail-medium` exit 0, Opengrep `v2.1.0` `0` findings, Trivy `v0.76.2` exit 0, Palette `60/60` in-gamut, TLC Safety (`CrossChainSaga.cfg`) **2,878,081** distinct states (depth 33, 0 errors), TLC Liveness (`CrossChainSagaLiveness.cfg`) **507,887** distinct states (depth 30, 0 errors), and 24/24 2-vCPU Criterion benchmarks (`historical_365d_twr_mwr_csv_export` improved **8.5x** `3.892 ms -> 456.555 µs`).
+- **Exact Next Step:** Complete final GPT-6.2-sol (`xhigh`) re-review and merge PR #2 into `main` on unanimous swarm LGTM.
+
 #### `CP-2B-01` — HCL 3-Stage Compiler (`@rust-hcl-compiler`)
 - **Status:** **PASS (`#93`, `#96`).**
 - **Completed:** `crates/hpm-hcl/` — `hcl-edit` CST parser w/ multi-block recovery, pure typed Stage-0 evaluator (zero Rhai), contract/ABI/proxy binding, `Quantity<AssetId>` + closed availability checks (`FC-04` `E3020`/`E3023`), SSA lowering to `hpm-execution-ir`; **28/28 nextest PASS**, 100-pos parse `1.346 ms` / compile+SSA `2.465 ms` (2-vCPU).
 
 #### `CP-2B-02` — Flow-Graph Planner & Concrete Lowering (`@rust-flow-lowering`)
 - **Status:** **PASS (`#84`, `#87`, `#96`).**
-- **Completed:** `crates/hpm-flow/` (**21/21 nextest**, 250-pos 5-pass `1.489 ms`, `FC-06` witness-verified netting, `ParallelPreAsync` & `SequentialSourceFirst`) + `crates/hpm-lowering/` (**15/15 nextest**, Enso Weiroll `FC-03` `2.323 µs`, Makina `MediciV1`/`MakinaCoreV2` `6.926 µs`, Multicall3 `5.752 µs`, RawCalldata, canonical `ExecutionId` `FC-01` `961.76 ns`).
+- **Completed:** `crates/hpm-flow/` (**21/21 nextest**, 250-pos 5-pass `1.489 ms`, `FC-06` witness-verified netting, `ParallelPreAsync` & `SequentialSourceFirst`) + `crates/hpm-lowering/` (**15/15 nextest**, Enso Weiroll `FC-03` `2.323 µs`, Makina Caliber `6.926 µs`, Multicall3 `5.752 µs`, RawCalldata, canonical `ExecutionId` `FC-01` `961.76 ns`).
 
 #### `CP-2B-03` — Local REVM Simulation & Nested Dual-Valuation Accounting (`@rust-sim-accounting`)
 - **Status:** **PASS (`#89`, `#91`, `#95`, `#96`).**
@@ -89,9 +97,8 @@ Structured resumption snapshots so any agent or fresh conversation can pick up c
 - **Exact Next Step (Phase 2):** Track Phase 2 Rust Core crate milestones (`W2-01`, `M2`) as workspace implementation begins.
 
 ### `CP-02` — Rust/Alloy/REVM/Base Stack Qualification & Baseline Invariants
-- **Status:** **PASS (`#17`, `#43`).**
-- **Completed:** Qualified single-family Rust/EVM crate pins (`revm =42.0.1`, `alloy-evm =0.38.0`, `base-common-evm 1.4.2`, `yoke-derive 0.8.4`, zero `secp256k1`, `op-revm` rejected; Reth isolated behind `erpc`).
-- **Key Invariants Locked for Phase 2:** Monotonic `Known::and_then`, UTF-8 safe `SourceFile::line_col`, zero-panic arena DAG, normalized `Ratio` serde, `gitleaks` from Day 1, and isolated Reth ExEx workspaces.
+- **Status:** **PASS (`#43`).**
+- **Completed:** Qualified single-family Rust/EVM crate pins (`revm =42.0.1`, `alloy-evm =0.38.0`, `base-common-evm 1.4.2`, `yoke-derive 0.8.4`, zero `secp256k1`, `op-revm` rejected; Reth isolated behind `erpc`) and locked core domain invariants (`Known<T>` precedence, UTF-8 safe `SourceSpan`, cycle-checked DAG, `gitleaks` from Day 1).
 
 ### `CP-03` — Skills, Rust Standards, Prior Art & DevSecOps Research (`@skills-researcher`)
 - **Status:** **PASS (`#21`, `#26`, `#40`, `#43`).**
@@ -111,7 +118,7 @@ Structured resumption snapshots so any agent or fresh conversation can pick up c
 
 ### `CP-07` — Independent Specification Verification & External Reviews (`@spec-verifier` & `@coordinator`)
 - **Status:** **APPROVED (`#43`, `#46`).**
-- **Completed:** Integrated GPT-6.2-sol (`#18`) & Claude Opus 5.5 (`#27`) external reviews; finalized [docs/reviews/phase1-verification.md](docs/reviews/phase1-verification.md) as **`APPROVED`** with 0 blockers, 0 majors, 0 rework across all 11 specs, 2 research suites, 100% of tracked repo links, 0 unindexed files, 80/80 ABI JSONs, 118/118 TOML==JSON & SHA-256 matches, valid `erpc.yaml`, and 0 Rust code hygiene hits.
+- **Completed:** Integrated GPT-6.2-sol (`#18`) & Claude Opus 5.5 (`#27`) external reviews; finalized [docs/reviews/phase1-verification.md](docs/reviews/phase1-verification.md) as **`APPROVED`** with 0 blockers, 0 majors, 0 rework across all 11 specs, 2 research suites, all tracked repo links, 0 unindexed files, 80/80 ABI JSONs, 118/118 TOML==JSON & SHA-256 matches, valid `erpc.yaml`, and 0 Rust code hygiene hits.
 
 ### `CP-08` — Deep Solidity & EVM DevSecOps Security Research (`@evm-devsecops`)
 - **Status:** **PASS (`#32`, `#38`, `#41`, `#43`).**
@@ -145,6 +152,7 @@ Structured resumption snapshots so any agent or fresh conversation can pick up c
 | `ADR-020` | 2026-11-28 | **Continuous Git Versioning & Cohesive Milestone PR Unanimous-LGTM Workflow (`#44`, `#45`)** | `@plan-governor` acts as sole main-workspace commit steward cutting logical Conventional Commits & milestone tags (`v0.1.0-specs`). Work ships on `origin` as cohesive milestone/subsystem PRs (PR #1 merged `7bed86f`; PR #2 active on `feat/phase2-rust-core-engine`), created/reviewed/merged by `@coordinator` on unanimous swarm LGTM + CI with zero unresolved comments. | Accepted |
 | `ADR-021` | 2026-11-28 | **Five Permanent Engineering & PR Standards (`#60`)** | Every PR from PR #2 onward MUST include: (1) real rendered Playwright/Chrome DevTools MCP before/after screenshots for visual changes (never code/fakes), (2) Mermaid `flowchart` + `stateDiagram-v2` diagrams for methodological changes, (3) explicit pros/cons & radical simplification audit, (4) maximum hot-path performance engineering, and (5) comparable **2 vCPU-pinned** (`docker --cpus=2` / `taskset -c 0,1`) `criterion` benchmark tables via `./bench/run-2vcpu.sh`. Enforced via [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md). | Accepted |
 | `ADR-022` | 2026-11-28 | **Opus 5.5 Second-Pass UI Reconciliation & Selective `ui-sdk.dev` Adoption (`#81`)** | Incorporates [docs/reviews/opus55-ui-review-and-uisdk.md](docs/reviews/opus55-ui-review-and-uisdk.md): strict `palette-validator.py` validating real SPEC-10 tokens (0 out-of-gamut allow-list, `--well` & CVD+ WCAG 1.4.11 + APCA + Machado 2009), dark `--signal-ink != --signal-core`, `GlowProvider`, custom SVG `<StatusGlyph>`, 3-axis `data-theme`, `<Amount>` always `--ink`, `ui-sdk` `createViewport` behind `useRailViewport()` seam, `data-agent-confirm` on `<SignButton>`, WebMCP read-only analytics & single `EventSource` SSE resync contract. | Accepted |
+| `ADR-023` | 2026-11-28 | **Standalone First-Principles Public Documentation (`#111`)** | All tracked source code, specs, reviews, control-plane docs, commits, and PR descriptions are authored strictly as standalone first-principles HPM engineering without local-only notes or private external workspace names. | Accepted |
 
 ---
 
@@ -167,4 +175,5 @@ Structured resumption snapshots so any agent or fresh conversation can pick up c
 3. ~~`@rust-verifier` -> `@coordinator` & `@plan-governor`: Post `[wave2a-pass]` (0 blockers / 0 majors / 0 minors).~~ **(Done — `#72`)**
 4. ~~`@plan-governor` -> `@coordinator`: Commit clean Wave 2A Conventional Commits on `feat/phase2-rust-core-engine` & confirm clean `git status`.~~ **(Done — `7a27996`, `aefdee1` + seal commit)**
 5. ~~Wave 2B engineers (`@rust-hcl-compiler`, `@rust-flow-lowering`, `@rust-sim-accounting`, `@ui-spec-reconciler`) -> `@rust-verifier`: Deliver all Wave 2B crates & UI reconciliation -> **Phase 2 FULL PASS** (`#96`).~~ **(Done — `#82`..`#96`)**
-6. `@plan-governor` -> `@coordinator`: Commit clean Wave 2B Conventional Commits & push `feat/phase2-rust-core-engine` to `origin`; await **GPT-6.2-sol (`xhigh`)** Phase 2 red-team (`#97`), patch any Blockers/Majors if raised, open/review/merge cohesive **PR #2**, seal `M2` Achieved, and launch **Phase 3 (`M3`)**.
+6. ~~Active PR #2 remediation (6/6 streams) -> `@rust-verifier` full re-verification (`#126`: **FULL PASS**, `182/182` nextest, `30/30` Forge, Slither/Trivy/Opengrep 0, TLC safety+liveness 0 errors).~~ **(Done — `#109`..`#126`)**
+7. `@coordinator` + `@plan-governor`: Complete final GPT-6.2-sol (`xhigh`) re-review, obtain unanimous swarm LGTM & merge **PR #2** -> seal `M2` Achieved & launch **Phase 3 (`M3`)**.

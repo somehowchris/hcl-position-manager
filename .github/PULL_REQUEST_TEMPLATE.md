@@ -1,6 +1,6 @@
 ## 1. Summary & Milestone Scope
 - **Milestone / Wave:** <!-- e.g. Phase 2 — Wave 2A/2B (`M2`) -->
-- **Related Specs / Control Plane:** [PLAN.md](PLAN.md) | [STATE.md](STATE.md) | `docs/specs/...`
+- **Related Specs / Control Plane:** [PLAN.md](../PLAN.md) | [STATE.md](../STATE.md) | `docs/specs/...`
 - **What Changed:**
   - <!-- Concise bullet list of cohesive subsystem changes -->
 
