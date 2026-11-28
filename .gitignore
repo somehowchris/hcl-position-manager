@@ -18,10 +18,13 @@ dist/
 build/
 .pnpm-store/
 
-# Foundry / Solidity build artifacts
+# Foundry / Solidity build artifacts (root and contracts/ subproject)
 /out/
 /cache/
 /broadcast/
+contracts/out/
+contracts/cache/
+contracts/broadcast/
 lcov.info
 
 # Environment & secrets

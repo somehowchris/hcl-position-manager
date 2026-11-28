@@ -1,7 +1,7 @@
 # HCL Position Manager — Master Plan & Indexed Control Plane
 
-> **Version:** `0.1.0-phase1-approved` | **Active Phase:** Phase 0–1 Complete (`M0` & `M1` Achieved — Ready for Phase 2 Rust Core Kickoff) | **Last Updated:** `2026-11-28 16:19 UTC`
-> **Live Operational State & Resumption Ledger:** [STATE.md](STATE.md) | **Documentation Directory:** [docs/INDEX.md](docs/INDEX.md)
+> **Version:** `0.2.0-phase2-wave2a` | **Active Phase:** Phase 2: Wave 2A PASS -> Ready for Wave 2B (`feat/phase2-rust-core-engine`) | **Last Updated:** `2026-11-28 17:31 UTC`
+> **Live Operational State & Resumption Ledger:** [STATE.md](STATE.md) | **Documentation Directory:** [docs/INDEX.md](docs/INDEX.md) | **Merged Baseline:** PR #1 (`073bdda`, `v0.1.0-specs`)
 
 HCL Position Manager is a declarative, formally grounded DeFi portfolio and position management engine written in strict, panic-free, first-party zero-`dyn` Rust. Users declare composable nested positions (e.g. `WETH -> wstETH -> Aerodrome LP (fungible v2 LP or verified wrapper over Slipstream CL NFT) -> Pendle PT/YT/SY`) in human-readable HCL with 3-stage execution & closed-availability guarantees (`Const`, `Snapshot`, `InTx`, `AfterReceipt`; compile-time ABI/type checks via `miette`, offchain RPC/convex-routing + concrete lowering BEFORE local REVM simulation and byte-identical `ExecutionId` approval), verified locally with REVM and real-EOA signed ephemeral Foundry forks, routed via a local convex multi-hop optimizer over RPC-only `erpc` data, and operated via an interactive CLI and Next.js Swiss-abstract pastel + neon-light-blue workspace.
 
@@ -21,7 +21,8 @@ HCL Position Manager is a declarative, formally grounded DeFi portfolio and posi
 | [plan/ARCHITECTURE_OVERVIEW.md](plan/ARCHITECTURE_OVERVIEW.md) | System architecture diagram, Rust crate topology, cross-cutting contracts | Live |
 | [plan/BACKLOG.md](plan/BACKLOG.md) | Prioritized P0–P3 engineering backlog with IDs and acceptance criteria | Live |
 | [plan/OPEN_QUESTIONS.md](plan/OPEN_QUESTIONS.md) | Architectural and protocol decision register (`OQ-001`..`OQ-009`; `OQ-001`..`OQ-008` resolved) | Live |
-| [.gitignore](.gitignore) | Repo hygiene guard (strictly excludes `.reference/`, build outputs, secrets) | Live |
+| [.gitignore](.gitignore) | Repo hygiene guard (strictly excludes `.reference/`, build outputs, `contracts/{out,cache,broadcast}/`, secrets) | Live |
+| [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md) | Mandatory PR template enforcing screenshots, Mermaid diagrams, pros/cons simplification, and 2-vCPU benchmarks (`#60`) | Live |
 
 ### OpenSpec Governance
 | Document | Purpose | Status |
@@ -54,7 +55,7 @@ Full detail in [plan/ROADMAP.md](plan/ROADMAP.md) and exit criteria in [plan/MIL
 | :--- | :--- | :--- | :--- |
 | **Phase 0** | Legacy Audit & Standards Research | Unpack 5 archives into gitignored `.reference/`; ruthless adopt/adapt/reject audits; Beautiful Rust, OpenSpec, Creusot, Prior Art, Solidity/EVM DevSecOps & tooling blueprints | **PASS (`M0` Achieved)** |
 | **Phase 1** | Formal Specs, Registry, eRPC & Verification | 11 OpenSpec-grade technical specs (`01`–`11`), 118 live-verified contracts + 80 ABIs in `contracts/`, validated `infra/erpc/erpc.yaml` (2-of-3 quorum), GPT-6.2-sol + Opus 5.5 external reviews, `@spec-verifier` zero-defect sign-off | **PASS (`M1` Achieved)** |
-| **Phase 2** | Rust Core Workspace, HCL Compiler, Flow DAG & REVM Simulator | Cargo workspace with strict zero-`dyn`/zero-panic clippy lints; HCL parser/typechecker with `miette` diagnostics; Terraform-like DAG planner (pooling/netting/async boundaries); local REVM simulator + recursive nested dual-valuation accounting engine | **Next (Ready to Kick Off)** |
+| **Phase 2** | Rust Core Workspace, HCL Compiler, Flow DAG & REVM Simulator | Cargo workspace (`hpm-*`, ed. 2024) with strict first-party zero-`dyn`/zero-panic clippy lints & `xtask`; `hpm-kernel`/`hpm-domain`/`hpm-registry`/`hpm-execution-ir`/`hpm-pool-state`/`hpm-rpc`; `HpmPostConditionGuard.sol`, TLA+ saga & DevSecOps CI (**Wave 2A PASS**); HCL compiler (`miette`), Flow DAG, concrete lowering, local REVM & nested dual-valuation accounting (Wave 2B Next) | **In Progress (Wave 2A PASS -> Wave 2B)** |
 | **Phase 3** | eRPC Runtime, Pool Indexer, Convex Router, Top-50 Adapters & Fork Proofs | `erpc` local deployment; CSR/SoA/`rkyv`/`redb` RPC-only pool indexer; Angeris CFMM gas-aware convex multi-hop router; Tier-1 mandatory + Top-50 protocol adapters; cross-chain bridges; Foundry Mainnet & Base real-EOA fork proofs (zero `vm.prank`) | Queued |
 | **Phase 4** | Interactive CLI, Axum/Utoipa API & Next.js UI | Interactive `clap` CLI with pre-execution safety screen & ASCII DAG; Axum + `utoipa` OpenAPI 3.1 SSE/WS backend; Next.js Swiss-abstract pastel + neon-light-blue UI (flow DAG, Sankey dual-valuation, nested tree, 100s-position fleet view, i18n, WCAG 2.2 AA/AAA, CVD themes) | Queued |
 | **Phase 5** | Creusot Proofs, DevSecOps Hardening, Benchmarks & Release | Creusot formal proofs on pure math/accounting/DAG kernels; full DevSecOps scanner CI (`opengrep`, `gitleaks`, `semgrep`, `trivy`, `oxlint`, `cargo-deny`, `cargo-audit`, `terraform`, `kubeconform`); router benchmarks vs 1inch; UX validation framework pass (`lintapple`, axe-core, Chrome DevTools MCP/CUA); release candidate | Queued |
@@ -77,7 +78,10 @@ Live agent checkpoints and resumption instructions are tracked in [STATE.md](STA
 | `W1-08` | Independent verification matrix, cross-spec QA & artifact checks | P1 | `@spec-verifier` | **PASS** | [docs/reviews/phase1-verification.md](docs/reviews/phase1-verification.md) | 0 blockers, 0 majors, 0 rework across all 11 specs, 3 research suites, registry, infra & 393 links (`#43`) |
 | `W1-09` | Third-party external reviews (GPT-6.2-sol xhigh technical + Opus 5.5 xhigh UX/UI) | P1 | `@coordinator` | **PASS** | [gpt62-technical-advisory.md](docs/reviews/gpt62-technical-advisory.md), [opus55-ux-personality-brief.md](docs/reviews/opus55-ux-personality-brief.md), [palette-validator.py](docs/reviews/palette-validator.py) | All findings integrated & verified (`#18`, `#27`, `#33`, `#43`) |
 | `W1-10` | Deep Solidity & EVM DevSecOps (on-chain SAST/fuzz/formal + off-chain signer/RPC/Minikube STRIDE) | P0–P1 | `@evm-devsecops` | **PASS** | [docs/research/evm-devsecops/INDEX.md](docs/research/evm-devsecops/INDEX.md) | `TM-01`–`TM-23` -> `FC-01`–`FC-10`, compiled `HpmPostConditionGuard.sol`, `DEF-ED-01..02` verified (`#32`, `#41`, `#43`) |
-| `W2-01` | Phase 2 Rust Core Implementation (after Phase 1 exit gate `M1`) | P2 | *TBD (Phase 2)* | **Ready** | [plan/ROADMAP.md](plan/ROADMAP.md) | `cargo clippy --deny warnings`, `cargo nextest`, zero panics |
+| `W2A-01` | Rust Workspace + `xtask` + `hpm-{kernel,domain,registry,execution-ir,pool-state,rpc}` + member stubs + `criterion` benches | P2 | `@rust-foundation` | **PASS (`#72`)** | [Cargo.toml](Cargo.toml), [xtask/Cargo.toml](xtask/Cargo.toml), `crates/hpm-*` | 40/40 nextest, 0 clippy/doc warnings, 3/3 xtask guards, 0 EVM dups, 11/11 benches |
+| `W2A-02` | `HpmPostConditionGuard.sol` + fuzz tests, CI workflows, `.gitleaks.toml`, `.opengrep/rules/`, TLA+ `CrossChainSaga.tla`, `verify-palette.sh`, `bench/run-2vcpu.sh` + `bench/Dockerfile` | P2 | `@sol-devsecops-builder` | **PASS (`#72`)** | [HpmPostConditionGuard.sol](contracts/src/HpmPostConditionGuard.sol), [CrossChainSaga.tla](verification/tla/CrossChainSaga.tla), [ci.yml](.github/workflows/ci.yml), [run-2vcpu.sh](bench/run-2vcpu.sh) | 23/23 Forge tests (0 `vm.prank`), TLC 726,388 states 0 errors, Opengrep 0 findings, palette PASS |
+| `W2A-03` | Independent Phase 2 Rust, Solidity, TLA+, simplification, 2-vCPU benchmark & DevSecOps verification gate | P2 | `@rust-verifier` | **Wave 2A PASS (`#72`)** | [docs/reviews/phase2-verification.md](docs/reviews/phase2-verification.md) | 0 blockers / 0 majors / 0 minors + verified 2-vCPU baseline -> Wave 2B ready |
+| `W2B-01` | Wave 2B: `hpm-hcl` (parser/typechecker/`miette`), `hpm-flow` + `hpm-lowering`, `hpm-sim` + `hpm-accounting` | P2 | `@rust-hcl-compiler`, `@rust-flow-lowering`, `@rust-sim-accounting` | **Next (Launching)** | [plan/ROADMAP.md](plan/ROADMAP.md) | Full `M2` exit gates & `FC-01..04`, `FC-06`, `FC-09`, `FC-10` |
 
 ---
 
@@ -104,7 +108,11 @@ Live agent checkpoints and resumption instructions are tracked in [STATE.md](STA
 6. **[x]** Complete all 11 formal specs (`docs/specs/01`–`11`), Tier-1 verified ABIs + 118-contract manifest ([contracts/manifest.toml](contracts/manifest.toml)), and RPC-only [infra/erpc/erpc.yaml](infra/erpc/erpc.yaml) (`#23`, `#25`, `#30`, `#31`, `#33`, `#36`, `#37`). (`@lang-sim-architect`, `@defi-routing-lead`, `@ui-ux-architect`)
 7. **[x]** Update `PLAN.md`, `STATE.md`, `docs/INDEX.md`, `plan/*`, and `openspec/*` with verified relative links to every landed file (393/393 repo links & 0 unindexed files verified; `M0`/`M1` sealed — `#43`). (`@plan-governor`)
 8. **[x]** Run GPT-6.2-sol (xhigh) technical validation (`#18`) & Claude Opus 5.5 (xhigh) UX/UI review (`#27`), resolve every critical defect, and obtain `@spec-verifier` zero-defect **`APPROVED`** sign-off (`#43`, `#46`) in [docs/reviews/phase1-verification.md](docs/reviews/phase1-verification.md). (`@coordinator`, `@spec-verifier`, spec owners)
-9. **[ ]** Open, review (unanimous swarm LGTM), and merge cohesive PR #1 (`feat/phase1-specs-and-contracts` -> `main`) and transition to Phase 2 Rust Core workspace scaffolding. (`@coordinator`)
+9. **[x]** Open, review (unanimous swarm LGTM), and merge cohesive PR #1 (`https://github.com/somehowchris/hcl-position-manager/pull/1`, `073bdda`, tagged `v0.1.0-specs`) into `main`, and cut Phase 2 branch `feat/phase2-rust-core-engine`. (`@coordinator` — `#59`)
+10. **[x]** Complete Phase 2 Wave 2A Rust foundation ([Cargo.toml](Cargo.toml), `xtask`, `hpm-{kernel,domain,registry,execution-ir,pool-state,rpc}`, stubs, 11 Criterion benches) passing `clippy`, `nextest` (40/40), `xtask` guards & `cargo tree -d`. (`@rust-foundation` — `#71`, `#72`)
+11. **[x]** Complete Phase 2 Wave 2A Solidity guard ([HpmPostConditionGuard.sol](contracts/src/HpmPostConditionGuard.sol), 23/23 Forge fuzz tests zero `vm.prank`), DevSecOps CI/rules (Opengrep 0 findings), TLA+ [CrossChainSaga.tla](verification/tla/CrossChainSaga.tla) (TLC 726,388 distinct states, 0 errors), [verify-palette.sh](scripts/verify-palette.sh), and [bench/run-2vcpu.sh](bench/run-2vcpu.sh). (`@sol-devsecops-builder` — `#70`, `#72`)
+12. **[x]** Obtain `@rust-verifier` Wave 2A sign-off (`[wave2a-pass]` in [docs/reviews/phase2-verification.md](docs/reviews/phase2-verification.md) — `#72`), index Wave 2A artifacts, and cut clean Wave 2A Conventional Commits on `feat/phase2-rust-core-engine`. (`@rust-verifier`, `@plan-governor`)
+13. **[ ]** Launch & verify Phase 2 Wave 2B (`hpm-hcl`, `hpm-flow`/`hpm-lowering`, `hpm-sim`/`hpm-accounting`), seal `M2`, push `feat/phase2-rust-core-engine`, and open/review/merge cohesive PR #2. (`@coordinator`, Wave 2B engineers, `@rust-verifier`, `@plan-governor`)
 
 ---
 
@@ -202,12 +210,20 @@ Adopted verbatim from Section 6 of [docs/reviews/gpt62-technical-advisory.md](do
 
 ---
 
-## 11. Continuous Git Versioning & Cohesive GitHub PR Workflow
+## 11. Continuous Git Versioning & Cohesive GitHub PR Standard
 
-Authorized on `origin` (`https://github.com/somehowchris/hcl-position-manager.git`) per `#44` and `#45`:
+Authorized on `origin` (`https://github.com/somehowchris/hcl-position-manager.git`) per `#44`, `#45`, and `#60` (enforced by [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md)):
 
-- **Sole Main-Workspace Commit Steward:** `@plan-governor` owns commits on the main workspace to eliminate `.git/index.lock` races. Future parallel coding workers in `workspace:"share"` commit cleanly on feature branches and merge into `main`.
+### Git & Merge Discipline
+- **Sole Main-Workspace Commit Steward:** `@plan-governor` owns commits on the main workspace to eliminate `.git/index.lock` races, cutting commits strictly after independent verifier wave sign-off. Future parallel coding workers in `workspace:"share"` commit cleanly on feature branches and merge into `main`.
 - **Pre-Commit Hygiene Gate:** Before EVERY commit, verify `git status --ignored=matching` shows `.reference/` strictly ignored, zero `.env`/keys/secrets staged, and 0 broken links across control-plane docs.
-- **Logical Conventional Commits:** Commit cohesive milestone slices (`chore(repo):`, `docs(research):`, `feat(contracts,infra):`, `docs(specs,reviews):`, `docs(plan):`, `feat(<crate>):`, etc.) and tag milestone seals (e.g., `v0.1.0-specs`).
-- **Cohesive Milestone PRs (No Micro-PR Sprawl):** Bundle work into one cohesive PR per major milestone or vertical subsystem (e.g., PR #1 `feat/phase1-specs-and-contracts` -> `main` for Phase 0–1).
-- **Swarm Review & Unanimous-LGTM Merge:** `@coordinator` creates, links, and merges PRs. Every PR receives swarm peer review (and CI checks once workflows land); merge to `main` proceeds once there are zero unresolved comments/blockers and unanimous **LGTM** from all participating reviewers. Latest branch, commit SHAs, and tags are recorded in [STATE.md](STATE.md).
+- **Logical Conventional Commits:** Commit cohesive milestone slices (`chore(repo):`, `docs(research):`, `feat(contracts,infra):`, `docs(specs,reviews):`, `docs(plan):`, `feat(<crate>):`, etc.) and tag milestone seals (`v0.1.0-specs`, etc.).
+- **Cohesive Milestone PRs (No Micro-PR Sprawl):** Bundle work into one cohesive PR per major milestone or vertical subsystem (PR #1 `073bdda` merged; PR #2 on `feat/phase2-rust-core-engine` active).
+- **Swarm Review & Unanimous-LGTM Merge:** `@coordinator` creates, links, and merges PRs. Every PR receives swarm peer review (and CI checks); merge to `main` proceeds once there are zero unresolved comments/blockers and unanimous **LGTM** from all participating reviewers.
+
+### Five Permanent Engineering & PR Body Standards (Mandatory from PR #2 Onward — `#60`)
+1. **Real Before & After Pictures for Visual Changes:** Present real rendered before/after screenshots directly in the PR body captured via Playwright / Chrome DevTools MCP against the live UI — NEVER pasted code, NEVER faked, NEVER polluting production source code.
+2. **Flow Diagrams & State Machine Presentations for Methodological Changes:** Include clear Mermaid flowcharts (`flowchart`) and state machines (`stateDiagram-v2`) documenting control flow, data flow, and edge/error transitions directly in the PR body.
+3. **Transparent Pros & Cons + Radical Simplification:** Explicitly reason pros & cons for architectural/methodological choices, and aggressively simplify everything that can be simplified (cut gratuitous indirection, traits, allocations, and ceremony).
+4. **Maximum Performance:** Engineer hot paths for peak throughput & minimal latency/allocations (static enum dispatch, SoA/CSR/arena layouts, stack buffers, borrowed slices, zero unnecessary clones/locks).
+5. **Comparable 2 vCPU Spec Benchmarks for Critical Business Logic Changes:** Run reproducible **2 vCPU-pinned** (`./bench/run-2vcpu.sh` via `docker --cpus=2` / `taskset -c 0,1`) `criterion` benchmarks for all critical business logic (kernel math/rewrites, HCL compile, DAG optimization, lowering, pool state/indexing, convex routing, REVM simulation, accounting) and include comparable before/after Markdown tables in the PR body.

@@ -46,6 +46,11 @@ context: |
   10. Local Minikube Full-Stack Deployment Gate: Final E2E deployment tests MUST run on local
       Minikube hosting `erpc`, DBs/PVCs, OTEL collector, `hpm-api`, background indexer/router,
       Next.js UI, and ephemeral Anvil fork smoke job, with manifests passing `kubeconform` + `trivy config`.
+  11. Permanent PR & Engineering Standards (`#60`, `.github/PULL_REQUEST_TEMPLATE.md`): Every PR from
+      PR #2 onward MUST include real Playwright/Chrome DevTools MCP before/after screenshots (visual
+      changes), Mermaid `flowchart` + `stateDiagram-v2` diagrams (methodological changes), transparent
+      pros/cons + radical simplification audit, peak hot-path performance engineering, and comparable
+      2 vCPU-pinned (`./bench/run-2vcpu.sh`) Criterion benchmark tables for critical business logic.
 
 rules:
   proposal:
