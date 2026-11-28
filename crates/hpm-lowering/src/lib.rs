@@ -1,9 +1,10 @@
-//! Concrete backend lowering (`Weiroll`, `Makina`, `Multicall3`, `RawCalldata`) and canonical
-//! BLAKE3 `ExecutionId` sealing (`ADR-016`, `SPEC-02 §3`, `FC-01`, `FC-03`).
+//! Concrete backend lowering (`Weiroll`, `Makina`, `Multicall3`, `RawCalldata`), mandatory
+//! terminal `HpmPostConditionGuard` sealing (`FC-10`), and canonical BLAKE3 `ExecutionId` sealing
+//! (`ADR-016`, `SPEC-02 §3`, `FC-01`, `FC-03`, `FC-07`).
 //!
 //! Executes strictly **BEFORE** local REVM simulation (`hpm-sim`) and operator approval so that
-//! the simulated bytes, operator-approved `ExecutionId`, and broadcast transaction payload are
-//! cryptographically byte-identical.
+//! the simulated bytes, operator-approved `ExecutionId`/`approval_digest`, and broadcast
+//! transaction payload are cryptographically byte-identical.
 //!
 //! Zero first-party `dyn` trait objects (closed enum dispatch over [`ExecutionTarget`]), zero
 //! `unsafe`, zero floating-point types, and zero panics/`unwrap`/`expect`/`as` casts.
@@ -16,33 +17,41 @@ pub mod seal;
 pub mod spec;
 pub mod weiroll;
 
-use alloy_primitives::U256;
+use std::collections::BTreeMap;
+
+use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::{SolCall, sol};
 use bytes::Bytes;
-use hpm_domain::{DiagCode, ExecutionTarget};
-use hpm_execution_ir::{BackendCapFlags, LoweredBundle, LoweredPayload, backend_capabilities};
+use hpm_domain::{CanonicalWriter, DiagCode, ExecutionTarget};
+use hpm_execution_ir::{
+    BackendCapFlags, IrError, LoweredBundle, LoweredPayload, PostConditionCommitment,
+    SealedCodePin, SealedDiamondFacetPin, SealedProxyExpectation, SealedTxEnvelope,
+    backend_capabilities,
+};
+use hpm_registry::ProxyKind;
 
 use crate::makina::lower_makina;
 use crate::multicall3::lower_multicall3;
 use crate::raw::lower_raw_calldata;
-use crate::weiroll::compile_weiroll_program;
 
 /// Canonical schema version for lowered execution envelopes (`"1.0.0"`).
 pub const LOWERING_SCHEMA_VERSION: &str = hpm_domain::SCHEMA_VERSION;
 
 pub use error::{LoweringError, LoweringWarning};
 pub use makina::{
-    CaliberInstruction, DebtPositionKind, MEDICI_V1_ODD_SENTINEL, MakinaMerkleTree,
-    MerkleOddPadding, compute_commands_hash, compute_makina_core_v2_leaf, compute_makina_leaf,
-    compute_makina_x_leaf, compute_masked_state_hash, compute_medici_v1_leaf,
-    compute_merkle_root_from_proof, compute_slot_index_bitmap,
-    encode_caliber_account_for_position_calldata, encode_caliber_manage_position_calldata,
+    CaliberInstruction, CaliberSwapOrder, DebtPositionKind, MEDICI_V1_ODD_SENTINEL,
+    MakinaMerkleTree, MerkleOddPadding, compute_caliber_masked_state_hash, compute_commands_hash,
+    compute_makina_core_v2_leaf, compute_makina_leaf, compute_makina_x_leaf,
+    compute_masked_state_hash, compute_medici_v1_leaf, compute_merkle_root_from_proof,
+    compute_packed_address_array_hash, compute_slot_index_bitmap,
+    encode_caliber_account_for_position_calldata, encode_caliber_harvest_calldata,
+    encode_caliber_manage_flash_loan_calldata, encode_caliber_manage_position_calldata,
     encode_medici_v1_calldata, hash_sorted_pair, verify_merkle_proof,
 };
 pub use multicall3::{
     ERC20_APPROVE_SELECTOR, ERC20_TRANSFER_FROM_SELECTOR, ERC20_TRANSFER_SELECTOR,
     MULTICALL3_ADDRESS, encode_multicall3_envelope, is_erc20_bool_return_selector,
-    verify_multicall3_erc20_return_data,
+    verify_multicall3_erc20_return_data, verify_multicall3_erc20_return_data_with_allowlist,
 };
 pub use seal::{
     BroadcastReceiptStatus, SealedBundle, attach_sealed_to_atomic_bundle, compute_approval_digest,
@@ -52,17 +61,20 @@ pub use seal::{
 pub use spec::{
     ArgMutability, AtomicityRequirement, CallArg, CallArgRole, CallFailureMode, CallKind,
     CallerContextRequirement, LoweringCall, LoweringPolicy, LoweringRequest, MAINNET_USDT_ADDRESS,
-    MakinaContext, MakinaInstructionMetadata, OptionalClaimPolicy, ReturnCaptureMode,
-    ReturnDataShape, SafeErc20ReturnPolicy,
+    MakinaContext, MakinaDispatchSpec, MakinaInstructionMetadata, MakinaInstructionType,
+    MakinaPairedAccounting, MakinaSwapOrderSpec, OptionalClaimPolicy, PostConditionGuardPolicy,
+    PostConditionGuardSpec, ReturnCaptureMode, ReturnDataShape, SafeErc20ReturnPolicy,
 };
 pub use weiroll::{
     DecodedWeirollCommand, SlotCommitment, WEIROLL_ALLOWED_FLAGS_MASK, WEIROLL_CALLTYPE_MASK,
     WEIROLL_DYNAMIC_SLOT_BIT, WEIROLL_END_OF_ARGS, WEIROLL_FLAG_EXTENDED_COMMAND,
     WEIROLL_FLAG_TUPLE_RETURN, WEIROLL_FORBIDDEN_UNPINNED_BITS_MASK, WEIROLL_MAX_STATE_SLOTS,
-    WEIROLL_NO_OUTPUT, WEIROLL_RESERVED_SLOT, WeirollEncodedProgram,
+    WEIROLL_NO_OUTPUT, WEIROLL_RESERVED_SLOT, WeirollDialect, WeirollEncodedProgram,
     abi_encode_weiroll_dynamic_bytes, compile_weiroll_program as encode_weiroll_program,
-    decode_weiroll_command_word, encode_weiroll_command_word, validate_weiroll_command_word,
-    validate_weiroll_program,
+    compile_weiroll_program_for_dialect, decode_weiroll_command_word, derive_canonical_arg_role,
+    encode_weiroll_command_word, validate_weiroll_command_word,
+    validate_weiroll_command_word_for_dialect, validate_weiroll_program,
+    validate_weiroll_program_for_dialect,
 };
 
 sol! {
@@ -74,17 +86,21 @@ sol! {
 /// dispatch over [`ExecutionTarget`] (zero `dyn`).
 ///
 /// Enforces:
+/// - `FC-10` mandatory terminal `HpmPostConditionGuard` `STATICCALL` inside the same reverting
+///   atomic transaction for all state-changing bundles (rejecting `RawCalldata` when required);
 /// - `BackendCapFlags` capability matrix checks (`E4005`);
-/// - `FC-03` selector/flag/spender/recipient/`DELEGATECALL` pinning (`E5005`);
+/// - `FC-03` canonical ABI role derivation, flag/selector/spender/recipient/numeric-bound pinning
+///   (`E5005`), and Enso `DELEGATECALL` rejection (`E4005`);
 /// - Makina slot-index MSB-first bitmap & pre-sim active Merkle root verification (`E5015`);
-/// - Multicall3 `allowFailure = false`, caller-context, and ERC-20 return guards;
+/// - Multicall3 `allowFailure = false`, caller-context, zero-value optional claims, and ERC-20
+///   wrapper/return guards;
 /// - Exact native ETH conservation;
-/// - Canonical BLAKE3 [`hpm_domain::ExecutionId`] sealing (`FC-01`).
+/// - Canonical BLAKE3 [`hpm_domain::ExecutionId`] & `approval_digest` sealing (`FC-01`).
 ///
 /// # Errors
 ///
-/// Returns [`LoweringError`] on any capability, availability, capacity, policy, or Merkle root
-/// check failure.
+/// Returns [`LoweringError`] on any guard, capability, availability, capacity, policy, or Merkle
+/// root check failure.
 pub fn lower_bundle(
     request: &LoweringRequest,
     policy: &LoweringPolicy,
@@ -98,12 +114,35 @@ pub fn lower_bundle(
     )
     .entered();
 
+    let (effective_calls, active_guard) = prepare_calls_with_mandatory_guard(request, policy)?;
+
     let (payload, encoded_envelope, warnings) = match request.target {
-        ExecutionTarget::Weiroll => lower_weiroll_target(request, policy)?,
-        ExecutionTarget::Makina { dialect } => lower_makina(request, dialect, policy)?,
-        ExecutionTarget::Multicall3 => lower_multicall3(request, policy)?,
+        ExecutionTarget::Weiroll => lower_weiroll_target(request, &effective_calls, policy)?,
+        ExecutionTarget::Makina { dialect } => {
+            lower_makina(request, &effective_calls, dialect, policy)?
+        }
+        ExecutionTarget::Multicall3 => lower_multicall3(request, &effective_calls, policy)?,
         ExecutionTarget::RawCalldata => lower_raw_calldata(request, policy)?,
     };
+
+    let transactions = build_sealed_tx_envelopes(request, &payload, &encoded_envelope)?;
+    let mut required_boundaries = request.required_boundaries.clone();
+    required_boundaries.sort_unstable();
+    required_boundaries.dedup();
+    let mut sealed_code_pins = request.sealed_code_pins.clone();
+    sealed_code_pins.sort();
+    sealed_code_pins.dedup();
+
+    let postcondition_commitment = active_guard
+        .map(|guard| {
+            build_postcondition_commitment(
+                guard,
+                &payload,
+                &sealed_code_pins,
+                request.expires_at_unix_secs,
+            )
+        })
+        .transpose()?;
 
     let bundle = LoweredBundle {
         bundle_id: request.bundle_id,
@@ -124,19 +163,261 @@ pub fn lower_bundle(
         verified_impl_codehashes: request.verified_impl_codehashes.clone(),
         mandate_hash: request.mandate_hash,
         expires_at_unix_secs: request.expires_at_unix_secs,
+        transactions,
+        required_boundaries: required_boundaries.clone(),
+        sealed_code_pins,
+        postcondition_commitment,
         payload,
     };
 
-    Ok(seal_lowered_bundle(bundle, encoded_envelope, warnings))
+    bundle.validate_sealed_invariants()?;
+
+    Ok(seal_lowered_bundle(
+        bundle,
+        required_boundaries,
+        encoded_envelope,
+        warnings,
+    ))
+}
+
+fn build_sealed_tx_envelopes(
+    request: &LoweringRequest,
+    payload: &LoweredPayload,
+    encoded_envelope: &Bytes,
+) -> Result<Vec<SealedTxEnvelope>, LoweringError> {
+    match payload {
+        LoweredPayload::RawCalldata { txs } => {
+            let mut out = Vec::with_capacity(txs.len());
+            for (idx, tx) in txs.iter().enumerate() {
+                let offset = u64::try_from(idx).map_err(|_| IrError::CapacityExceeded)?;
+                let nonce = request.nonce.checked_add(offset).ok_or_else(|| {
+                    LoweringError::InvalidCallSpec(
+                        "RawCalldata sequential nonce overflow".to_owned(),
+                    )
+                })?;
+                out.push(SealedTxEnvelope {
+                    to: tx.to,
+                    value: tx.value,
+                    nonce,
+                    data: tx.call_data.clone(),
+                });
+            }
+            Ok(out)
+        }
+        LoweredPayload::Weiroll { .. }
+        | LoweredPayload::Makina { .. }
+        | LoweredPayload::Multicall3 { .. } => Ok(vec![SealedTxEnvelope {
+            to: request.target_address,
+            value: request.native_value,
+            nonce: request.nonce,
+            data: encoded_envelope.clone(),
+        }]),
+    }
+}
+
+fn build_postcondition_commitment(
+    guard: &PostConditionGuardSpec,
+    payload: &LoweredPayload,
+    sealed_code_pins: &[SealedCodePin],
+    expires_at_unix_secs: u64,
+) -> Result<PostConditionCommitment, LoweringError> {
+    let guard_idx_usize = match payload {
+        LoweredPayload::Weiroll { commands, .. } | LoweredPayload::Makina { commands, .. } => {
+            let words_used = if guard.guard_call.args.len() > 6 {
+                2usize
+            } else {
+                1usize
+            };
+            commands.len().checked_sub(words_used).ok_or_else(|| {
+                LoweringError::MissingMandatoryPostConditionGuard {
+                    code: DiagCode::E5001,
+                    detail: "empty Weiroll/Makina command list cannot seal terminal guard"
+                        .to_owned(),
+                }
+            })?
+        }
+        LoweredPayload::Multicall3 { calls } => calls.len().checked_sub(1).ok_or_else(|| {
+            LoweringError::MissingMandatoryPostConditionGuard {
+                code: DiagCode::E5001,
+                detail: "empty Multicall3 call list cannot seal terminal guard".to_owned(),
+            }
+        })?,
+        LoweredPayload::RawCalldata { .. } => {
+            return Err(LoweringError::UnsupportedCapability {
+                code: DiagCode::E4005,
+                target: ExecutionTarget::RawCalldata,
+                capability: "ATOMIC_POSTCONDITION_GUARD",
+                detail: "RawCalldata cannot commit an atomic terminal postcondition guard"
+                    .to_owned(),
+            });
+        }
+    };
+
+    let mandatory_guard_call_index =
+        u32::try_from(guard_idx_usize).map_err(|_| IrError::CapacityExceeded)?;
+    let codehash_pin_count = if guard.codehash_pin_count > 0 {
+        guard.codehash_pin_count
+    } else {
+        u32::try_from(sealed_code_pins.len()).unwrap_or(u32::MAX)
+    };
+    let checks_digest = compute_guard_checks_digest(
+        guard,
+        sealed_code_pins,
+        expires_at_unix_secs,
+        codehash_pin_count,
+    );
+
+    Ok(PostConditionCommitment {
+        guard_address: guard.guard_address,
+        mandatory_guard_call_index,
+        checks_digest,
+        min_output_check_count: guard.min_output_check_count,
+        health_check_count: guard.health_check_count,
+        codehash_pin_count,
+    })
+}
+
+fn compute_guard_checks_digest(
+    guard: &PostConditionGuardSpec,
+    sealed_code_pins: &[SealedCodePin],
+    expires_at_unix_secs: u64,
+    codehash_pin_count: u32,
+) -> B256 {
+    let mut w = CanonicalWriter::new("hpm.dev/v1/postcondition-guard-checks");
+    w.write_address(guard.guard_address)
+        .write_address(guard.guard_call.target)
+        .write_u64(expires_at_unix_secs)
+        .write_u32(guard.min_output_check_count)
+        .write_u32(guard.health_check_count)
+        .write_u32(codehash_pin_count);
+    if let Some(sel) = guard.guard_call.selector {
+        w.write_bytes(&sel);
+    }
+    w.write_u32(u32::try_from(guard.guard_call.args.len()).unwrap_or(u32::MAX));
+    for arg in &guard.guard_call.args {
+        match arg {
+            CallArg::StaticWord { word, .. } => {
+                w.write_u8(0).write_b256(*word);
+            }
+            CallArg::DynamicBytes { data, .. } => {
+                w.write_u8(1).write_bytes(data);
+            }
+            CallArg::RuntimeReturn {
+                from_call_index, ..
+            } => {
+                w.write_u8(2)
+                    .write_u64(u64::try_from(*from_call_index).unwrap_or(u64::MAX));
+            }
+            CallArg::AfterReceiptRef { boundary_id } => {
+                w.write_u8(3).write_u32(boundary_id.0);
+            }
+        }
+    }
+    w.write_u32(u32::try_from(sealed_code_pins.len()).unwrap_or(u32::MAX));
+    for pin in sealed_code_pins {
+        pin.write_canonical(&mut w);
+    }
+    w.finalize()
+}
+
+/// Validates and appends the mandatory terminal `HpmPostConditionGuard` `STATICCALL` for any
+/// state-changing bundle (`FC-10`), returning the effective call list and active guard spec.
+fn prepare_calls_with_mandatory_guard<'a>(
+    request: &'a LoweringRequest,
+    policy: &LoweringPolicy,
+) -> Result<(Vec<LoweringCall>, Option<&'a PostConditionGuardSpec>), LoweringError> {
+    let has_state_change = request
+        .calls
+        .iter()
+        .any(|c| c.call_kind != CallKind::StaticCall);
+
+    if !has_state_change {
+        return Ok((request.calls.clone(), None));
+    }
+
+    if policy.post_condition_guard_policy == PostConditionGuardPolicy::AllowUnguardedSequential
+        && request.post_condition_guard.is_none()
+    {
+        return Ok((request.calls.clone(), None));
+    }
+
+    // State-changing bundle under MandatoryForStateChanges (default): require atomic guard!
+    if request.target == ExecutionTarget::RawCalldata {
+        return Err(LoweringError::UnsupportedCapability {
+            code: DiagCode::E4005,
+            target: ExecutionTarget::RawCalldata,
+            capability: "ATOMIC_POSTCONDITION_GUARD",
+            detail: "RawCalldata cannot atomically revert earlier state-changing transactions on terminal HpmPostConditionGuard failure; use Weiroll, Makina, or Multicall3"
+                .to_owned(),
+        });
+    }
+
+    let Some(guard) = &request.post_condition_guard else {
+        return Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: "state-changing execution bundle MUST include a terminal HpmPostConditionGuard STATICCALL (FC-10)"
+                .to_owned(),
+        });
+    };
+
+    validate_post_condition_guard_spec(guard)?;
+
+    let mut effective = request.calls.clone();
+    // Avoid duplicating if the caller already appended the exact identical terminal guard call
+    // (common for pre-signed Makina Merkle leaves whose leaf commits the terminal guard!).
+    let already_present = effective.last() == Some(&guard.guard_call);
+    if !already_present {
+        effective.push(guard.guard_call.clone());
+    }
+    Ok((effective, Some(guard)))
+}
+
+fn validate_post_condition_guard_spec(guard: &PostConditionGuardSpec) -> Result<(), LoweringError> {
+    if guard.guard_address.is_zero() || guard.guard_call.target != guard.guard_address {
+        return Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: "HpmPostConditionGuard address must be non-zero and match guard_call.target"
+                .to_owned(),
+        });
+    }
+    if guard.guard_call.call_kind != CallKind::StaticCall {
+        return Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: "terminal HpmPostConditionGuard call MUST use CallKind::StaticCall".to_owned(),
+        });
+    }
+    if guard.guard_call.failure_mode != CallFailureMode::MustSucceed {
+        return Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: "terminal HpmPostConditionGuard call MUST enforce CallFailureMode::MustSucceed"
+                .to_owned(),
+        });
+    }
+    if !guard.guard_call.native_value.is_zero() {
+        return Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: "terminal HpmPostConditionGuard STATICCALL cannot forward native ETH value"
+                .to_owned(),
+        });
+    }
+    if guard.guard_call.selector.is_none() || guard.guard_call.selector == Some([0u8; 4]) {
+        return Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: "terminal HpmPostConditionGuard call requires a pinned non-zero view selector"
+                .to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn lower_weiroll_target(
     request: &LoweringRequest,
+    calls: &[LoweringCall],
     policy: &LoweringPolicy,
 ) -> Result<(LoweredPayload, Bytes, Vec<LoweringWarning>), LoweringError> {
     let caps = backend_capabilities(ExecutionTarget::Weiroll);
     let mut sum_value = U256::ZERO;
-    for (idx, call) in request.calls.iter().enumerate() {
+    for (idx, call) in calls.iter().enumerate() {
         if call.caller_context == CallerContextRequirement::RequiresOriginMsgSender
             && !caps
                 .flags
@@ -163,7 +444,7 @@ fn lower_weiroll_target(
         });
     }
 
-    let encoded = compile_weiroll_program(&request.calls, policy)?;
+    let encoded = compile_weiroll_program_for_dialect(calls, WeirollDialect::EnsoPinnedVm, policy)?;
     let envelope = Bytes::from(
         executeCall {
             commands: encoded.commands.clone(),
@@ -183,38 +464,197 @@ fn lower_weiroll_target(
     Ok((payload, envelope, Vec::new()))
 }
 
-/// Populates pinned contract & proxy implementation codehashes from `registry` (`FC-02`).
+/// Populates pinned contract, proxy implementation, and complete [`SealedCodePin`] expectations
+/// from `registry` (`FC-02` / Blocker #3).
 ///
-/// Binds every touched call target, executor, and primary target address onto `request` so
-/// `ExecutionId` cryptographically commits deployed runtime & implementation identities.
-/// Returns the number of manifest entries bound.
+/// Binds every touched call target, guard address, executor, and primary target address onto
+/// `request` so `ExecutionId` cryptographically commits deployed runtime, proxy architecture,
+/// invoked selectors, and implementation identities. Returns the number of manifest entries bound.
 pub fn pin_registry_codehashes(
     request: &mut LoweringRequest,
     registry: &hpm_registry::ContractRegistry,
 ) -> usize {
+    let empty_facets: BTreeMap<Address, Vec<SealedDiamondFacetPin>> = BTreeMap::new();
+    pin_registry_codehashes_inner(
+        request,
+        registry,
+        &empty_facets,
+        PinDiamondMode::SkipMissing,
+    )
+    .unwrap_or(0)
+}
+
+/// Fail-closed variant of [`pin_registry_codehashes`] enforcing complete proxy and Diamond pins (`FC-02`).
+///
+/// Requires explicit pinned EIP-2535 Diamond facet expectations in `diamond_facets` and non-empty
+/// implementation hashes for every manifest proxy.
+///
+/// # Errors
+///
+/// Returns [`LoweringError::PolicyViolation`] with [`DiagCode::E5005`] if any touched manifest
+/// proxy lacks a pinned implementation codehash or any touched EIP-2535 Diamond lacks pinned
+/// selector facets.
+pub fn pin_registry_codehashes_strict(
+    request: &mut LoweringRequest,
+    registry: &hpm_registry::ContractRegistry,
+    diamond_facets: &BTreeMap<Address, Vec<SealedDiamondFacetPin>>,
+) -> Result<usize, LoweringError> {
+    pin_registry_codehashes_inner(
+        request,
+        registry,
+        diamond_facets,
+        PinDiamondMode::FailClosed,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PinDiamondMode {
+    SkipMissing,
+    FailClosed,
+}
+
+fn pin_registry_codehashes_inner(
+    request: &mut LoweringRequest,
+    registry: &hpm_registry::ContractRegistry,
+    diamond_facets: &BTreeMap<Address, Vec<SealedDiamondFacetPin>>,
+    mode: PinDiamondMode,
+) -> Result<usize, LoweringError> {
     let chain_id = request.chain.chain_id();
-    let mut bound = 0usize;
-    let mut addrs = Vec::with_capacity(request.calls.len().saturating_add(2));
+    let mut selectors_by_addr: BTreeMap<Address, Vec<[u8; 4]>> = BTreeMap::new();
+    for call in &request.calls {
+        if let Some(sel) = call.selector {
+            selectors_by_addr.entry(call.target).or_default().push(sel);
+        }
+    }
+    if let Some(guard) = &request.post_condition_guard
+        && let Some(sel) = guard.guard_call.selector
+    {
+        selectors_by_addr
+            .entry(guard.guard_address)
+            .or_default()
+            .push(sel);
+    }
+
+    let mut addrs = Vec::with_capacity(request.calls.len().saturating_add(3));
     addrs.push(request.executor);
     addrs.push(request.target_address);
+    if let Some(guard) = &request.post_condition_guard {
+        addrs.push(guard.guard_address);
+    }
     for call in &request.calls {
         addrs.push(call.target);
     }
+    addrs.sort_unstable();
+    addrs.dedup();
 
+    let mut bound = 0usize;
     for addr in addrs {
-        if let Some(verified) = registry.get_by_address(chain_id, addr) {
-            if request
-                .verified_codehashes
-                .insert(addr, verified.codehash)
-                .is_none()
-            {
-                bound = bound.saturating_add(1);
-            }
-            if let Some(impl_hash) = verified.implementation_codehash {
-                let impl_key = verified.implementation.unwrap_or(addr);
-                let _ = request.verified_impl_codehashes.insert(impl_key, impl_hash);
-            }
+        let Some(verified) = registry.get_by_address(chain_id, addr) else {
+            continue;
+        };
+        if request
+            .verified_codehashes
+            .insert(addr, verified.codehash)
+            .is_none()
+        {
+            bound = bound.saturating_add(1);
+        }
+        if let Some(impl_hash) = verified.implementation_codehash {
+            let impl_key = verified.implementation.unwrap_or(addr);
+            let _ = request.verified_impl_codehashes.insert(impl_key, impl_hash);
+        }
+        let mut invoked = selectors_by_addr.remove(&addr).unwrap_or_default();
+        invoked.sort_unstable();
+        invoked.dedup();
+
+        if !hpm_registry::is_empty_or_zero_codehash(verified.codehash)
+            && let Some(proxy) =
+                build_sealed_proxy_expectation(verified, diamond_facets.get(&addr), mode)?
+        {
+            request.sealed_code_pins.retain(|p| p.address != addr);
+            request.sealed_code_pins.push(SealedCodePin {
+                address: addr,
+                expected_runtime_codehash: verified.codehash,
+                invoked_selectors: invoked,
+                proxy,
+            });
         }
     }
-    bound
+    Ok(bound)
+}
+
+fn build_sealed_proxy_expectation(
+    verified: &hpm_registry::VerifiedContract,
+    diamond_facets: Option<&Vec<SealedDiamondFacetPin>>,
+    mode: PinDiamondMode,
+) -> Result<Option<SealedProxyExpectation>, LoweringError> {
+    let require_impl = || -> Result<Option<B256>, LoweringError> {
+        match verified.implementation_codehash {
+            Some(hash) if !hpm_registry::is_empty_or_zero_codehash(hash) => Ok(Some(hash)),
+            _ if mode == PinDiamondMode::FailClosed => Err(LoweringError::PolicyViolation {
+                code: DiagCode::E5005,
+                detail: format!(
+                    "manifest proxy {} ({:?}) missing non-empty implementation_codehash",
+                    verified.address, verified.proxy_kind
+                ),
+            }),
+            _ => Ok(None),
+        }
+    };
+
+    match verified.proxy_kind {
+        ProxyKind::None => Ok(Some(SealedProxyExpectation::None)),
+        ProxyKind::Eip1967 => Ok(require_impl()?.map(|hash| SealedProxyExpectation::Eip1967 {
+            expected_impl_address: verified.implementation,
+            expected_impl_codehash: hash,
+        })),
+        ProxyKind::Eip1967Beacon => {
+            Ok(
+                require_impl()?.map(|hash| SealedProxyExpectation::Eip1967Beacon {
+                    expected_beacon_address: None,
+                    expected_impl_address: verified.implementation,
+                    expected_impl_codehash: hash,
+                }),
+            )
+        }
+        ProxyKind::Eip1167Clone => {
+            Ok(
+                require_impl()?.map(|hash| SealedProxyExpectation::Eip1167Clone {
+                    expected_impl_address: verified.implementation,
+                    expected_impl_codehash: hash,
+                }),
+            )
+        }
+        ProxyKind::CompoundMTokenDelegator => {
+            Ok(
+                require_impl()?.map(|hash| SealedProxyExpectation::CompoundMTokenDelegator {
+                    expected_impl_address: verified.implementation,
+                    expected_impl_codehash: hash,
+                }),
+            )
+        }
+        ProxyKind::CompoundUnitroller => {
+            Ok(
+                require_impl()?.map(|hash| SealedProxyExpectation::CompoundUnitroller {
+                    expected_impl_address: verified.implementation,
+                    expected_impl_codehash: hash,
+                }),
+            )
+        }
+        ProxyKind::Eip2535Diamond => match diamond_facets {
+            Some(facets) if !facets.is_empty() => {
+                Ok(Some(SealedProxyExpectation::Eip2535Diamond {
+                    selector_facets: facets.clone(),
+                }))
+            }
+            _ if mode == PinDiamondMode::FailClosed => Err(LoweringError::PolicyViolation {
+                code: DiagCode::E5005,
+                detail: format!(
+                    "EIP-2535 Diamond {} requires explicit pinned selector_facets (FC-02)",
+                    verified.address
+                ),
+            }),
+            _ => Ok(None),
+        },
+    }
 }

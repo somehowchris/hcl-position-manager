@@ -30,8 +30,8 @@ pub use compiler::{
     ExternalQuotePolicy, WorkspaceMetadata, compile_source,
 };
 pub use contracts::{
-    CallContext, CompiledContract, ContractSource, ResolvedAbiCall, ir_type_matches_sol_type,
-    sol_type_to_ir_type,
+    CallContext, CompiledContract, ContractSource, ResolvedAbiCall, const_value_to_dyn_sol_value,
+    ir_type_matches_sol_type, sol_type_to_ir_type, typed_value_matches_sol_type,
 };
 pub use eval::{
     ActionOutputSlot, AssetDef, ConstMapKey, ConstValue, DecimalParseError, EvalEnv, EvalPayload,

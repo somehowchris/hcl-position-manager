@@ -20,8 +20,10 @@ use crate::dag::{CheckpointSensitivity, EntitlementClass};
 /// Ethereum Mainnet USDT address requiring zero-first ERC-20 `approve(spender, 0)` reset.
 pub const MAINNET_USDT_ADDRESS: Address = address!("dAC17F958D2ee523a2206206994597C13D831ec7");
 
-/// Audited rewrite witness validating every Pass 2 netting and Pass 5 cancellation transformation
-/// via [`hpm_kernel::verify_flow_rewrite`] (`FLOW-002` / `FC-06`).
+/// Audited rewrite witness validating Pass 2 netting and Pass 5 cancellation (`FLOW-002` / `FC-06`).
+///
+/// Verified via [`hpm_kernel::verify_netting_rewrite`] alongside authenticated pre/post balances
+/// and per-child checkpoint evidence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RewriteWitness {
     /// Chain where the rewrite applies.
@@ -36,7 +38,15 @@ pub struct RewriteWitness {
     pub supplier_position: PositionId,
     /// Consuming logical position ID.
     pub consumer_position: PositionId,
-    /// Amount cancelled internally (`min(supply, demand)`).
+    /// Authenticated supplier obligation amount BEFORE rewrite.
+    pub before_supplier_amount: u128,
+    /// Authenticated consumer obligation amount BEFORE rewrite.
+    pub before_consumer_amount: u128,
+    /// Authenticated supplier residual amount AFTER rewrite.
+    pub after_supplier_amount: u128,
+    /// Authenticated consumer residual amount AFTER rewrite.
+    pub after_consumer_amount: u128,
+    /// Amount cancelled internally (`min(before_supplier, before_consumer)`).
     pub netted_amount: u128,
     /// External market inflows required after rewrite.
     pub external_in: Vec<u128>,
@@ -56,12 +66,19 @@ pub struct RewriteWitness {
     pub entitlement: EntitlementClass,
     /// Verified checkpoint preservation status (`FC-06`).
     pub checkpoint_status: CheckpointSensitivity,
-    /// Domain-separated BLAKE3 commitment over all witness fields.
+    /// Authenticated checkpoint-preservation proof digest bound to the supplier child (`B256::ZERO`
+    /// only when entitlement/checkpoint is insensitive).
+    pub supplier_checkpoint_evidence: B256,
+    /// Authenticated checkpoint-preservation proof digest bound to the consumer child (`B256::ZERO`
+    /// only when entitlement/checkpoint is insensitive).
+    pub consumer_checkpoint_evidence: B256,
+    /// Domain-separated BLAKE3 commitment over ALL witness fields including entitlement & checkpoint.
     pub witness_digest: B256,
 }
 
 impl RewriteWitness {
-    /// Computes the canonical BLAKE3 digest for a rewrite witness.
+    /// Computes the canonical BLAKE3 digest committing every field of a rewrite witness, including
+    /// pre/post balances, `entitlement`, `checkpoint_status`, and per-child checkpoint evidence.
     #[must_use]
     pub fn compute_digest(&self) -> B256 {
         let mut w = CanonicalWriter::new("hpm.dev/v1/flow-rewrite-witness");
@@ -71,6 +88,10 @@ impl RewriteWitness {
             .write_u32(self.consumer_node.0)
             .write_str(self.supplier_position.as_str())
             .write_str(self.consumer_position.as_str())
+            .write_u128(self.before_supplier_amount)
+            .write_u128(self.before_consumer_amount)
+            .write_u128(self.after_supplier_amount)
+            .write_u128(self.after_consumer_amount)
             .write_u128(self.netted_amount)
             .write_u128(self.remainder_allocated);
 
@@ -80,7 +101,23 @@ impl RewriteWitness {
         write_u128_slice(&mut w, &self.position_outflows);
         write_u128_slice(&mut w, &self.child_outputs);
         write_u128_slice(&mut w, &self.child_mins);
+
+        write_entitlement(&mut w, self.entitlement);
+        write_checkpoint(&mut w, self.checkpoint_status);
+        w.write_b256(self.supplier_checkpoint_evidence)
+            .write_b256(self.consumer_checkpoint_evidence);
+
         w.finalize()
+    }
+    /// Computes a non-zero 32-byte domain-separated commitment binding `(chain, asset, entitlement)`
+    /// for [`hpm_kernel::verify_netting_rewrite`] (`FC-06`).
+    #[must_use]
+    pub fn entitlement_commitment(&self) -> [u8; 32] {
+        let mut w = CanonicalWriter::new("hpm.dev/v1/fc06-entitlement-commitment");
+        w.write_u64(self.chain.chain_id().0)
+            .write_str(&self.asset.to_string());
+        write_entitlement(&mut w, self.entitlement);
+        w.finalize().0
     }
 }
 
@@ -88,6 +125,45 @@ fn write_u128_slice(w: &mut CanonicalWriter, items: &[u128]) {
     w.write_u32(u32::try_from(items.len()).unwrap_or(u32::MAX));
     for &item in items {
         w.write_u128(item);
+    }
+}
+
+fn write_entitlement(w: &mut CanonicalWriter, entitlement: EntitlementClass) {
+    match entitlement {
+        EntitlementClass::FungibleWallet => {
+            w.write_u8(0);
+        }
+        EntitlementClass::VaultShare { vault } => {
+            w.write_u8(1).write_address(vault);
+        }
+        EntitlementClass::RewardCheckpointed {
+            gauge,
+            checkpoint_id,
+        } => {
+            w.write_u8(2).write_address(gauge).write_u64(checkpoint_id);
+        }
+        EntitlementClass::ProtocolClaim {
+            protocol,
+            market_tag,
+        } => {
+            w.write_u8(3)
+                .write_str(protocol.tag())
+                .write_b256(market_tag);
+        }
+    }
+}
+
+fn write_checkpoint(w: &mut CanonicalWriter, status: CheckpointSensitivity) {
+    match status {
+        CheckpointSensitivity::Insensitive => {
+            w.write_u8(0);
+        }
+        CheckpointSensitivity::RequiresOnchainCheckpoint { checkpoint_tag } => {
+            w.write_u8(1).write_b256(checkpoint_tag);
+        }
+        CheckpointSensitivity::PreservedByWitness { proof_digest } => {
+            w.write_u8(2).write_b256(proof_digest);
+        }
     }
 }
 
@@ -108,6 +184,8 @@ pub struct SwapConsolidation {
     pub total_amount_in: u128,
     /// Expected merged output amount.
     pub merged_expected_out: u128,
+    /// Exact strongest-child aggregate floor sealed onto the consolidated swap (`min_amount_out`).
+    pub sealed_aggregate_floor: u128,
     /// Per-member pro-rata allocated output amounts (summing exactly to `merged_expected_out`).
     pub child_allocations: Vec<u128>,
     /// Exact integer rounding remainder distributed deterministically.
@@ -134,14 +212,20 @@ pub struct SwapGroupQuote {
     clippy::exhaustive_enums,
     reason = "closed Pass 3 swap quote evaluation policy"
 )]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SwapMergePolicy {
-    /// Conservative default: assumes merged execution preserves isolated gross output while saving
-    /// per-transaction base router overhead (`65_000` gas per merged extra leg).
-    #[default]
-    ConservativeDefault,
-    /// Caller-supplied deterministic quote table keyed by `(chain, asset_in, asset_out, total_in)`.
+    /// Default fail-closed: requires an explicit pinned joint quote keyed by
+    /// `(chain, asset_in, asset_out, total_in)`; skips consolidation whenever no pinned quote exists.
     ExplicitQuotes(BTreeMap<(Chain, AssetId, AssetId, u128), SwapGroupQuote>),
+    /// Opt-in offline estimation mode (ONLY for synthetic benchmarks/offline previews) assuming
+    /// merged execution preserves isolated gross output while saving per-leg base router overhead.
+    SimulatedConservativeEstimate,
+}
+
+impl Default for SwapMergePolicy {
+    fn default() -> Self {
+        Self::ExplicitQuotes(BTreeMap::new())
+    }
 }
 
 /// Outcome of evaluating a destination-chain node for `ParallelPreAsync` Wave 0 admission.
@@ -184,19 +268,20 @@ pub struct FlowPlannerConfig {
     pub base_currency: AssetId,
     /// Set of `(Chain, TokenAddress)` pairs requiring zero-first ERC-20 `approve(spender, 0)`.
     pub zero_reset_tokens: BTreeSet<(Chain, Address)>,
-    /// Optional observed wallet balances `(Chain, Owner, AssetId) -> balance` for Pass 4 `E6005`.
+    /// Observed wallet balances `(Chain, Owner, AssetId) -> balance` for Pass 4 `E6005` & Pass 5
+    /// pre-existing destination inventory verification.
     pub observed_balances: BTreeMap<(Chain, Address, AssetId), u128>,
     /// Conservative assumed DEX fee/impact saved (in bps) on Pass 2 netted volume.
     pub assumed_netting_fee_bps: u32,
-    /// Pass 3 swap merge quote evaluation policy.
+    /// Pass 3 swap merge quote evaluation policy (defaults to fail-closed `ExplicitQuotes`).
     pub swap_merge_policy: SwapMergePolicy,
-    /// Optional explicit primary source chain for `SequentialSourceFirst`.
+    /// Optional explicit primary source chain for `SequentialSourceFirst` & multi-hop bridges.
     pub primary_source_chain: Option<Chain>,
 }
 
 impl FlowPlannerConfig {
-    /// Creates a default [`FlowPlannerConfig`] using `ParallelPreAsync` (default) and pre-populating
-    /// Ethereum Mainnet USDT in `zero_reset_tokens`.
+    /// Creates a default [`FlowPlannerConfig`] using `ParallelPreAsync` (default), fail-closed
+    /// `ExplicitQuotes` swap policy, and Ethereum Mainnet USDT in `zero_reset_tokens`.
     #[must_use]
     pub fn new(base_currency: AssetId) -> Self {
         let mut zero_reset_tokens = BTreeSet::new();
@@ -207,7 +292,7 @@ impl FlowPlannerConfig {
             zero_reset_tokens,
             observed_balances: BTreeMap::new(),
             assumed_netting_fee_bps: 30,
-            swap_merge_policy: SwapMergePolicy::ConservativeDefault,
+            swap_merge_policy: SwapMergePolicy::default(),
             primary_source_chain: None,
         }
     }
@@ -238,7 +323,7 @@ pub struct OptimizationAccumulator {
     pub estimated_gas_saved_units: u64,
     /// Estimated slippage/fee saved in smallest units of `base_currency`.
     pub estimated_slippage_saved_base: u128,
-    /// Diagnostics emitted during optimization (e.g., `E6005`, `E5001`, `FC-06` notes).
+    /// Diagnostics emitted during optimization (e.g., `E6005`, `E5001`, `E4007`, `FC-06` notes).
     pub diagnostics: Vec<Diagnostic>,
     /// Wave placement audit records from Pass 5.
     pub pre_async_decisions: Vec<PreAsyncDecision>,
@@ -249,7 +334,7 @@ pub struct OptimizationAccumulator {
 }
 
 impl OptimizationAccumulator {
-    /// Converts accumulated telemetry into the canonical `hpm_domain::OptimizationSummary` DTO.
+    /// Projects the accumulator into the canonical `hpm_domain::OptimizationSummary` DTO.
     #[must_use]
     pub fn to_summary(&self) -> OptimizationSummary {
         OptimizationSummary {
@@ -264,11 +349,33 @@ impl OptimizationAccumulator {
     }
 }
 
-/// Canonical sortable availability epoch key used for pass grouping.
+/// Ordered custody-domain key used across Passes 1, 2, 3, and 5 (`BTreeMap` friendly).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct CustodyKey {
+    pub owner: Address,
+    pub scope_tag: String,
+}
+
+impl CustodyKey {
+    pub(crate) fn from_vertex(v: &crate::dag::FlowVertex) -> Self {
+        v.custody.as_ref().map_or_else(
+            || Self {
+                owner: v.sender,
+                scope_tag: String::new(),
+            },
+            |c| Self {
+                owner: c.owner,
+                scope_tag: c.scope_tag.clone(),
+            },
+        )
+    }
+}
+
+/// Ordered projection of closed `Availability` for deterministic `BTreeMap` bucket keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum AvailabilityKey {
     Const,
-    Snapshot([u8; 32]),
+    Snapshot(B256),
     InTx(u32),
     AfterReceipt(u32),
 }
@@ -277,34 +384,9 @@ impl From<Availability> for AvailabilityKey {
     fn from(value: Availability) -> Self {
         match value {
             Availability::Const => Self::Const,
-            Availability::Snapshot(id) => Self::Snapshot(id.0.0),
+            Availability::Snapshot(id) => Self::Snapshot(id.0),
             Availability::InTx(batch) => Self::InTx(batch.0),
             Availability::AfterReceipt(boundary) => Self::AfterReceipt(boundary.0),
         }
-    }
-}
-
-/// Canonical sortable custody domain key `(chain, owner, scope_tag)`.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct CustodyKey {
-    pub chain: Chain,
-    pub owner: Address,
-    pub scope_tag: String,
-}
-
-impl CustodyKey {
-    pub(crate) fn from_vertex(vertex: &crate::dag::FlowVertex) -> Self {
-        vertex.custody.as_ref().map_or_else(
-            || Self {
-                chain: vertex.chain,
-                owner: vertex.sender,
-                scope_tag: "default".to_owned(),
-            },
-            |c| Self {
-                chain: c.chain,
-                owner: c.owner,
-                scope_tag: c.scope_tag.clone(),
-            },
-        )
     }
 }

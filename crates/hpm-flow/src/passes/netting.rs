@@ -1,8 +1,9 @@
 //! Pass 2 — Intra-Portfolio Opposing-Flow Netting (`SPEC-02 §2.2`, `FLOW-002`, `FC-06`).
 //!
 //! Every single netting rewrite is validated through [`hpm_kernel::verify_flow_rewrite`] via an
-//! explicit [`RewriteWitness`]. Opposing flows with distinct share minima, incompatible
-//! entitlements, or unverified reward checkpoints are NEVER blindly netted (`FC-06`).
+//! authenticated [`RewriteWitness`] binding actual before/after obligation balances, entitlement,
+//! and non-zero per-child checkpoint preservation proofs. Opposing flows with distinct share
+//! minima, incompatible entitlements, or unverified reward checkpoints are NEVER blindly netted.
 
 use std::collections::BTreeMap;
 
@@ -11,11 +12,14 @@ use hpm_domain::{
     AssetId, CanonicalWriter, Chain, DependencyKind, DiagCode, Diagnostic, GraphIdx,
     NettedFlowRecord, NodeStateDto, PositionId, Severity,
 };
-use hpm_kernel::{Rounding, apply_bps_u128, net_opposing_flows, verify_flow_rewrite};
+use hpm_kernel::{
+    CheckpointAttestation, RewriteProofInput, Rounding, apply_bps_u128, net_opposing_flows,
+    verify_netting_rewrite,
+};
 
 use crate::dag::{
     CheckpointSensitivity, EntitlementClass, FlowDagArena, FlowDirection, FlowGraphEdge,
-    FlowNodePayload, MakinaLockStatus, ReachabilityScratch,
+    FlowNodePayload, FlowVertex, MakinaLockStatus, ReachabilityScratch,
 };
 use crate::error::FlowGraphError;
 use crate::passes::{
@@ -25,35 +29,47 @@ use crate::passes::{
 /// Estimated EVM gas units saved per netted opposing flow pair (avoids one external DEX swap).
 const GAS_SAVED_PER_NETTED_PAIR: u64 = 95_000;
 
-/// Validates an already-constructed [`RewriteWitness`] against both `hpm_kernel::verify_flow_rewrite`
-/// AND the `FC-06` checkpoint-preservation rule.
+/// Validates an already-constructed [`RewriteWitness`] against:
+/// 1. Strict non-degeneracy (`netted_amount > 0`, non-empty before ledgers, exact pre/post balance
+///    conservation matching `before - netted == after` and `external_in/out`);
+/// 2. `hpm_kernel::verify_flow_rewrite` conservation & child-minimum floors;
+/// 3. `FC-06` checkpoint-preservation rules requiring non-zero per-child proof evidence whenever
+///    `RewardCheckpointed` or non-zero `VaultShare` minima apply;
+/// 4. Exact canonical BLAKE3 `witness_digest` match over ALL fields.
 ///
 /// # Errors
 ///
-/// Returns [`FlowGraphError::RewriteWitnessRejected`] if conservation fails, any child output
-/// falls below its guaranteed minimum, or an unverified reward checkpoint would be disrupted.
+/// Returns [`FlowGraphError::RewriteWitnessRejected`] on any conservation, floor, non-degeneracy,
+/// checkpoint-evidence, or digest failure.
 pub fn validate_rewrite_witness(witness: &RewriteWitness) -> Result<(), FlowGraphError> {
-    if matches!(
-        witness.checkpoint_status,
-        CheckpointSensitivity::RequiresOnchainCheckpoint { .. }
-    ) {
-        return Err(FlowGraphError::RewriteWitnessRejected {
-            asset: witness.asset,
-            reason: "FC-06: opposing flow requires an onchain reward checkpoint without a preserving witness".to_owned(),
-        });
-    }
+    validate_witness_non_degeneracy(witness)?;
+    validate_witness_fc06_evidence(witness)?;
 
-    verify_flow_rewrite(
-        &witness.external_in,
-        &witness.external_out,
-        &witness.position_inflows,
-        &witness.position_outflows,
-        &witness.child_outputs,
-        &witness.child_mins,
-    )
-    .map_err(|err| FlowGraphError::RewriteWitnessRejected {
+    let checkpoint = match witness.checkpoint_status {
+        CheckpointSensitivity::Insensitive => CheckpointAttestation::NotSensitive,
+        CheckpointSensitivity::PreservedByWitness { proof_digest } => {
+            CheckpointAttestation::PreservedWithCommitment {
+                proof_commitment: proof_digest.0,
+            }
+        }
+        CheckpointSensitivity::RequiresOnchainCheckpoint { .. } => {
+            CheckpointAttestation::Unpreserved
+        }
+    };
+    let proof_input = RewriteProofInput {
+        netted_amount: witness.netted_amount,
+        pre_supply: &witness.position_outflows,
+        pre_demand: &witness.position_inflows,
+        post_external_out: &witness.external_out,
+        post_external_in: &witness.external_in,
+        child_outputs: &witness.child_outputs,
+        child_mins: &witness.child_mins,
+        entitlement_commitment: witness.entitlement_commitment(),
+        checkpoint,
+    };
+    verify_netting_rewrite(&proof_input).map_err(|err| FlowGraphError::RewriteWitnessRejected {
         asset: witness.asset,
-        reason: format!("kernel verify_flow_rewrite failed: {err}"),
+        reason: format!("kernel verify_netting_rewrite failed: {err}"),
     })?;
 
     let expected_digest = witness.compute_digest();
@@ -65,6 +81,239 @@ pub fn validate_rewrite_witness(witness: &RewriteWitness) -> Result<(), FlowGrap
     }
 
     Ok(())
+}
+
+/// Authenticates a [`RewriteWitness`] directly against actual before/after [`FlowVertex`] graph
+/// nodes, preventing witnesses fabricated from unchecked self-claims (`FC-06`).
+///
+/// # Errors
+///
+/// Returns [`FlowGraphError::RewriteWitnessRejected`] if node amounts, positions, assets, or
+/// entitlements diverge from `witness`.
+pub fn validate_rewrite_witness_against_nodes(
+    before_supplier: &FlowVertex,
+    before_consumer: &FlowVertex,
+    after_supplier: &FlowVertex,
+    after_consumer: &FlowVertex,
+    witness: &RewriteWitness,
+) -> Result<(), FlowGraphError> {
+    let (s_before, s_min, s_ent, s_chk) = extract_node_obligation(before_supplier, witness.asset)?;
+    let (c_before, c_min, c_ent, c_chk) = extract_node_obligation(before_consumer, witness.asset)?;
+    let (s_after, _, _, _) = extract_node_obligation(after_supplier, witness.asset)?;
+    let (c_after, _, _, _) = extract_node_obligation(after_consumer, witness.asset)?;
+
+    if s_ent != witness.entitlement || c_ent != witness.entitlement {
+        return Err(FlowGraphError::RewriteWitnessRejected {
+            asset: witness.asset,
+            reason: "node entitlement does not match witness entitlement".to_owned(),
+        });
+    }
+    if s_before != witness.before_supplier_amount
+        || c_before != witness.before_consumer_amount
+        || s_after != witness.after_supplier_amount
+        || c_after != witness.after_consumer_amount
+    {
+        return Err(FlowGraphError::RewriteWitnessRejected {
+            asset: witness.asset,
+            reason: "witness before/after balances do not match authenticated graph nodes"
+                .to_owned(),
+        });
+    }
+    if witness.child_mins != vec![s_min, c_min] {
+        return Err(FlowGraphError::RewriteWitnessRejected {
+            asset: witness.asset,
+            reason: "witness child_mins do not match authenticated graph nodes".to_owned(),
+        });
+    }
+    if extract_checkpoint_evidence(s_chk) != witness.supplier_checkpoint_evidence
+        || extract_checkpoint_evidence(c_chk) != witness.consumer_checkpoint_evidence
+    {
+        return Err(FlowGraphError::RewriteWitnessRejected {
+            asset: witness.asset,
+            reason: "witness checkpoint evidence does not match authenticated graph nodes"
+                .to_owned(),
+        });
+    }
+
+    validate_rewrite_witness(witness)
+}
+
+fn validate_witness_non_degeneracy(witness: &RewriteWitness) -> Result<(), FlowGraphError> {
+    if witness.netted_amount == 0 {
+        return Err(FlowGraphError::RewriteWitnessRejected {
+            asset: witness.asset,
+            reason: "degenerate witness: netted_amount must be > 0".to_owned(),
+        });
+    }
+    if witness.position_inflows.is_empty() || witness.position_outflows.is_empty() {
+        return Err(FlowGraphError::RewriteWitnessRejected {
+            asset: witness.asset,
+            reason: "degenerate witness: position inflows/outflows cannot be empty when netted_amount > 0"
+                .to_owned(),
+        });
+    }
+    let expected_after_s = witness
+        .before_supplier_amount
+        .checked_sub(witness.netted_amount)
+        .ok_or_else(|| FlowGraphError::RewriteWitnessRejected {
+            asset: witness.asset,
+            reason: "netted_amount exceeds before_supplier_amount".to_owned(),
+        })?;
+    let expected_after_c = witness
+        .before_consumer_amount
+        .checked_sub(witness.netted_amount)
+        .ok_or_else(|| FlowGraphError::RewriteWitnessRejected {
+            asset: witness.asset,
+            reason: "netted_amount exceeds before_consumer_amount".to_owned(),
+        })?;
+    if expected_after_s != witness.after_supplier_amount
+        || expected_after_c != witness.after_consumer_amount
+    {
+        return Err(FlowGraphError::RewriteWitnessRejected {
+            asset: witness.asset,
+            reason: "after balances do not equal before balances minus netted_amount".to_owned(),
+        });
+    }
+    let ext_out_sum = sum_checked(&witness.external_out, witness.asset)?;
+    let ext_in_sum = sum_checked(&witness.external_in, witness.asset)?;
+    let pos_out_sum = sum_checked(&witness.position_outflows, witness.asset)?;
+    let pos_in_sum = sum_checked(&witness.position_inflows, witness.asset)?;
+    if ext_out_sum != witness.after_supplier_amount
+        || ext_in_sum != witness.after_consumer_amount
+        || pos_out_sum != witness.before_supplier_amount
+        || pos_in_sum != witness.before_consumer_amount
+    {
+        return Err(FlowGraphError::RewriteWitnessRejected {
+            asset: witness.asset,
+            reason: "external/position ledger vectors disagree with authenticated pre/post amounts"
+                .to_owned(),
+        });
+    }
+    let realized_supplier = witness
+        .after_supplier_amount
+        .checked_add(witness.netted_amount)
+        .ok_or_else(|| FlowGraphError::RewriteWitnessRejected {
+            asset: witness.asset,
+            reason: "supplier realized output overflow".to_owned(),
+        })?;
+    let realized_consumer = witness
+        .after_consumer_amount
+        .checked_add(witness.netted_amount)
+        .ok_or_else(|| FlowGraphError::RewriteWitnessRejected {
+            asset: witness.asset,
+            reason: "consumer realized output overflow".to_owned(),
+        })?;
+    if witness.child_outputs.len() != 2
+        || witness.child_outputs.first().copied() != Some(realized_supplier)
+        || witness.child_outputs.get(1).copied() != Some(realized_consumer)
+    {
+        return Err(FlowGraphError::RewriteWitnessRejected {
+            asset: witness.asset,
+            reason: "child_outputs must equal actual realized post-rewrite allocations".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_witness_fc06_evidence(witness: &RewriteWitness) -> Result<(), FlowGraphError> {
+    if matches!(
+        witness.checkpoint_status,
+        CheckpointSensitivity::RequiresOnchainCheckpoint { .. }
+    ) {
+        return Err(FlowGraphError::RewriteWitnessRejected {
+            asset: witness.asset,
+            reason: "FC-06: opposing flow requires an onchain reward checkpoint without a preserving witness"
+                .to_owned(),
+        });
+    }
+
+    let s_min = witness.child_mins.first().copied().unwrap_or(0);
+    let c_min = witness.child_mins.get(1).copied().unwrap_or(0);
+
+    if matches!(
+        witness.entitlement,
+        EntitlementClass::RewardCheckpointed { .. }
+    ) && (witness.supplier_checkpoint_evidence.is_zero()
+        || witness.consumer_checkpoint_evidence.is_zero())
+    {
+        return Err(FlowGraphError::RewriteWitnessRejected {
+            asset: witness.asset,
+            reason: "FC-06: RewardCheckpointed netting requires non-zero checkpoint evidence for BOTH children"
+                .to_owned(),
+        });
+    }
+
+    if matches!(witness.entitlement, EntitlementClass::VaultShare { .. })
+        && ((s_min > 0 && witness.supplier_checkpoint_evidence.is_zero())
+            || (c_min > 0 && witness.consumer_checkpoint_evidence.is_zero()))
+    {
+        return Err(FlowGraphError::RewriteWitnessRejected {
+            asset: witness.asset,
+            reason: "FC-06: VaultShare netting with non-zero child minimum requires non-zero per-child preserving witness evidence"
+                .to_owned(),
+        });
+    }
+
+    if let CheckpointSensitivity::PreservedByWitness { proof_digest } = witness.checkpoint_status {
+        if proof_digest.is_zero() {
+            return Err(FlowGraphError::RewriteWitnessRejected {
+                asset: witness.asset,
+                reason: "FC-06: PreservedByWitness proof_digest cannot be zero".to_owned(),
+            });
+        }
+        let expected_combined = combine_evidence_digests(
+            witness.supplier_checkpoint_evidence,
+            witness.consumer_checkpoint_evidence,
+        );
+        if expected_combined.is_zero() || expected_combined != proof_digest {
+            return Err(FlowGraphError::RewriteWitnessRejected {
+                asset: witness.asset,
+                reason: "FC-06: combined checkpoint_status digest does not match per-child checkpoint evidence"
+                    .to_owned(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn sum_checked(values: &[u128], asset: AssetId) -> Result<u128, FlowGraphError> {
+    let mut total: u128 = 0;
+    for &v in values {
+        total = total
+            .checked_add(v)
+            .ok_or_else(|| FlowGraphError::RewriteWitnessRejected {
+                asset,
+                reason: "witness ledger sum overflow".to_owned(),
+            })?;
+    }
+    Ok(total)
+}
+
+fn extract_node_obligation(
+    vertex: &FlowVertex,
+    expected_asset: AssetId,
+) -> Result<(u128, u128, EntitlementClass, CheckpointSensitivity), FlowGraphError> {
+    if let FlowNodePayload::TokenObligation {
+        asset,
+        amount,
+        min_child_output,
+        entitlement,
+        checkpoint,
+        ..
+    } = vertex.payload
+        && asset == expected_asset
+    {
+        Ok((amount, min_child_output, entitlement, checkpoint))
+    } else {
+        Err(FlowGraphError::RewriteWitnessRejected {
+            asset: expected_asset,
+            reason: format!(
+                "vertex {:?} does not carry a matching TokenObligation for {expected_asset}",
+                vertex.idx
+            ),
+        })
+    }
 }
 
 /// Runs Pass 2 (Intra-Portfolio Opposing-Flow Netting) over `arena`.
@@ -235,34 +484,17 @@ fn try_net_pair(
         return Ok(());
     }
 
-    let mut witness = RewriteWitness {
-        chain: ctx.chain,
-        asset: ctx.asset,
-        supplier_node: s_idx,
-        consumer_node: c_idx,
-        supplier_position: s_pos.clone(),
-        consumer_position: c_pos.clone(),
-        netted_amount: net_res.netted,
-        external_in: if net_res.remaining_demand > 0 {
-            vec![net_res.remaining_demand]
-        } else {
-            Vec::new()
-        },
-        external_out: if net_res.remaining_supply > 0 {
-            vec![net_res.remaining_supply]
-        } else {
-            Vec::new()
-        },
-        position_inflows: vec![c_amt],
-        position_outflows: vec![s_amt],
-        child_outputs: vec![s_amt, c_amt],
-        child_mins: vec![s_min, c_min],
-        remainder_allocated: 0,
-        entitlement: ctx.entitlement,
-        checkpoint_status: combined_chk,
-        witness_digest: B256::ZERO,
-    };
-    witness.witness_digest = witness.compute_digest();
+    let witness = build_netting_witness(
+        ctx,
+        s_idx,
+        c_idx,
+        &s_pos,
+        &c_pos,
+        (s_amt, s_min, s_chk),
+        (c_amt, c_min, c_chk),
+        net_res,
+        combined_chk,
+    );
 
     if validate_rewrite_witness(&witness).is_err() {
         return Ok(());
@@ -306,6 +538,62 @@ fn try_net_pair(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "internal constructor assembling RewriteWitness without extra wrapper allocation"
+)]
+fn build_netting_witness(
+    ctx: BucketContext,
+    s_idx: GraphIdx,
+    c_idx: GraphIdx,
+    s_pos: &PositionId,
+    c_pos: &PositionId,
+    supplier: (u128, u128, CheckpointSensitivity),
+    consumer: (u128, u128, CheckpointSensitivity),
+    net_res: hpm_kernel::NettingResult,
+    combined_chk: CheckpointSensitivity,
+) -> RewriteWitness {
+    let (s_amt, s_min, s_chk) = supplier;
+    let (c_amt, c_min, c_chk) = consumer;
+    let realized_supplier = net_res.remaining_supply.saturating_add(net_res.netted);
+    let realized_consumer = net_res.remaining_demand.saturating_add(net_res.netted);
+    let mut witness = RewriteWitness {
+        chain: ctx.chain,
+        asset: ctx.asset,
+        supplier_node: s_idx,
+        consumer_node: c_idx,
+        supplier_position: s_pos.clone(),
+        consumer_position: c_pos.clone(),
+        before_supplier_amount: s_amt,
+        before_consumer_amount: c_amt,
+        after_supplier_amount: net_res.remaining_supply,
+        after_consumer_amount: net_res.remaining_demand,
+        netted_amount: net_res.netted,
+        external_in: if net_res.remaining_demand > 0 {
+            vec![net_res.remaining_demand]
+        } else {
+            Vec::new()
+        },
+        external_out: if net_res.remaining_supply > 0 {
+            vec![net_res.remaining_supply]
+        } else {
+            Vec::new()
+        },
+        position_inflows: vec![c_amt],
+        position_outflows: vec![s_amt],
+        child_outputs: vec![realized_supplier, realized_consumer],
+        child_mins: vec![s_min, c_min],
+        remainder_allocated: 0,
+        entitlement: ctx.entitlement,
+        checkpoint_status: combined_chk,
+        supplier_checkpoint_evidence: extract_checkpoint_evidence(s_chk),
+        consumer_checkpoint_evidence: extract_checkpoint_evidence(c_chk),
+        witness_digest: B256::ZERO,
+    };
+    witness.witness_digest = witness.compute_digest();
+    witness
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "internal FC-06 checkpoint and vault-share compatibility guard"
 )]
 fn check_fc06_compatibility(
@@ -337,17 +625,34 @@ fn check_fc06_compatibility(
         return None;
     }
 
-    // FC-06: For VaultShare flows, EVERY side carrying a non-zero share minimum MUST carry its own
-    // `PreservedByWitness`; a witness on one side may NEVER waive the opposing side's share minimum.
-    let s_has_witness = matches!(s_chk, CheckpointSensitivity::PreservedByWitness { .. });
-    let c_has_witness = matches!(c_chk, CheckpointSensitivity::PreservedByWitness { .. });
-    if matches!(entitlement, EntitlementClass::VaultShare { .. })
-        && ((s_min > 0 && !s_has_witness) || (c_min > 0 && !c_has_witness))
+    let s_ev = extract_checkpoint_evidence(s_chk);
+    let c_ev = extract_checkpoint_evidence(c_chk);
+    let s_has_valid_witness = !s_ev.is_zero();
+    let c_has_valid_witness = !c_ev.is_zero();
+
+    if matches!(entitlement, EntitlementClass::RewardCheckpointed { .. })
+        && (!s_has_valid_witness || !c_has_valid_witness)
     {
         let mut note = Diagnostic::new(
             DiagCode::E4020,
             format!(
-                "FC-06 guard preserved separate vault-share flows for {asset} between `{s_pos}` and `{c_pos}`: every side with a non-zero share minimum requires a verified preserving witness"
+                "FC-06 guard preserved separate checkpointed flows for {asset} between `{s_pos}` and `{c_pos}`: both children require non-zero preserving witness proofs"
+            ),
+        );
+        note.severity = Severity::Note;
+        acc.diagnostics.push(note);
+        return None;
+    }
+
+    // FC-06: For VaultShare flows, EVERY side carrying a non-zero share minimum MUST carry its own
+    // non-zero `PreservedByWitness`; a witness on one side may NEVER waive the opposing side's floor.
+    if matches!(entitlement, EntitlementClass::VaultShare { .. })
+        && ((s_min > 0 && !s_has_valid_witness) || (c_min > 0 && !c_has_valid_witness))
+    {
+        let mut note = Diagnostic::new(
+            DiagCode::E4020,
+            format!(
+                "FC-06 guard preserved separate vault-share flows for {asset} between `{s_pos}` and `{c_pos}`: every side with a non-zero share minimum requires a non-zero preserving witness"
             ),
         );
         note.severity = Severity::Note;
@@ -356,6 +661,30 @@ fn check_fc06_compatibility(
     }
 
     Some(combine_checkpoint_status(s_chk, c_chk))
+}
+
+const fn extract_checkpoint_evidence(status: CheckpointSensitivity) -> B256 {
+    match status {
+        CheckpointSensitivity::PreservedByWitness { proof_digest } => proof_digest,
+        CheckpointSensitivity::Insensitive
+        | CheckpointSensitivity::RequiresOnchainCheckpoint { .. } => B256::ZERO,
+    }
+}
+
+fn combine_evidence_digests(d1: B256, d2: B256) -> B256 {
+    if !d1.is_zero() && !d2.is_zero() {
+        if d1 == d2 {
+            d1
+        } else {
+            let mut w = CanonicalWriter::new("hpm.dev/v1/fc06-combined-witness");
+            w.write_b256(d1).write_b256(d2);
+            w.finalize()
+        }
+    } else if !d1.is_zero() {
+        d1
+    } else {
+        d2
+    }
 }
 
 fn extract_obligation(
@@ -408,17 +737,9 @@ fn combine_checkpoint_status(
         (
             CheckpointSensitivity::PreservedByWitness { proof_digest: d1 },
             CheckpointSensitivity::PreservedByWitness { proof_digest: d2 },
-        ) => {
-            if d1 == d2 {
-                CheckpointSensitivity::PreservedByWitness { proof_digest: d1 }
-            } else {
-                let mut w = CanonicalWriter::new("hpm.dev/v1/fc06-combined-witness");
-                w.write_b256(d1).write_b256(d2);
-                CheckpointSensitivity::PreservedByWitness {
-                    proof_digest: w.finalize(),
-                }
-            }
-        }
+        ) => CheckpointSensitivity::PreservedByWitness {
+            proof_digest: combine_evidence_digests(d1, d2),
+        },
         (CheckpointSensitivity::RequiresOnchainCheckpoint { checkpoint_tag }, _)
         | (_, CheckpointSensitivity::RequiresOnchainCheckpoint { checkpoint_tag }) => {
             CheckpointSensitivity::RequiresOnchainCheckpoint { checkpoint_tag }

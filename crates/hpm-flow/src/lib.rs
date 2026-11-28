@@ -28,15 +28,18 @@ pub mod planner;
 pub const FLOW_SCHEMA_VERSION: &str = hpm_domain::SCHEMA_VERSION;
 
 pub use dag::{
-    CheckpointSensitivity, DesiredPositionSpec, EntitlementClass, FlowDagArena, FlowDirection,
-    FlowGraphEdge, FlowNodePayload, FlowVertex, IntermediateYieldRequirement, MakinaLockStatus,
-    ObservedPositionState, PositionChangeKind, PositionDiff, PreAsyncSafetyFlags,
+    AmountResolution, CheckpointSensitivity, DesiredPositionSpec, EntitlementClass, FlowDagArena,
+    FlowDirection, FlowGraphEdge, FlowNodePayload, FlowVertex, IntermediateYieldRequirement,
+    MakinaLockStatus, ObservedPositionState, PositionChangeKind, PositionDiff, PreAsyncSafetyFlags,
     ReconciliationReport, reconcile_positions,
 };
 pub use error::FlowGraphError;
-pub use passes::netting::validate_rewrite_witness;
+pub use passes::netting::{validate_rewrite_witness, validate_rewrite_witness_against_nodes};
+pub use passes::swap_merge::compute_strongest_child_aggregate_floor;
 pub use passes::{
     FlowPlannerConfig, MAINNET_USDT_ADDRESS, OptimizationAccumulator, PreAsyncDecision,
     RewriteWitness, SwapConsolidation, SwapGroupQuote, SwapMergePolicy, WaveAdmissionOutcome,
 };
-pub use planner::{FlowPlanOutput, FlowPlanner, compute_plan_id};
+pub use planner::{
+    FlowPlanOutput, FlowPlanner, compute_plan_id, recompute_plan_approval_eligibility,
+};

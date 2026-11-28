@@ -1,5 +1,5 @@
 //! Typed backend-agnostic lowering requests, call specifications, and security policy gates
-//! (`SPEC-02 §3`, `FC-01`, `FC-03`).
+//! (`SPEC-02 §3`, `FC-01`, `FC-03`, `FC-10`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,9 +8,10 @@ use bytes::Bytes;
 use hpm_domain::{
     BlockRef, BoundaryId, Chain, ExecutionTarget, MakinaDialect, ProgramId, RawCalldataPolicy,
 };
+use hpm_execution_ir::SealedCodePin;
 use serde::{Deserialize, Serialize};
 
-/// Ethereum Mainnet USDT address flagged for zero-first approval reset verification.
+/// Ethereum Mainnet USDT address flagged for zero-first approval reset & void-return ERC-20 handling.
 pub const MAINNET_USDT_ADDRESS: Address = address!("dAC17F958D2ee523a2206206994597C13D831ec7");
 
 /// Concrete EVM call opcode type encoded in Weiroll `flags[0..=1]` and checked across backends.
@@ -21,7 +22,7 @@ pub const MAINNET_USDT_ADDRESS: Address = address!("dAC17F958D2ee523a22062069945
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallKind {
-    /// `0x00` — `DELEGATECALL` (strictly gated by `LoweringPolicy::delegatecall_allowlist`).
+    /// `0x00` — `DELEGATECALL` (FORBIDDEN on pinned Enso VM; allowlist-gated on Makina VM).
     DelegateCall,
     /// `0x01` — standard `CALL`.
     #[default]
@@ -90,20 +91,44 @@ pub enum ReturnCaptureMode {
     RawTuple,
 }
 
-/// Whether a state slot is cryptographically pinned in Makina's `uint128` MSB-first bitmap.
+/// Whether a state slot is cryptographically pinned in Makina's `uint128` MSB-first bitmap, or
+/// mutable strictly within an enforceable numeric `[min, max]` interval (`FC-03`).
 #[expect(
     clippy::exhaustive_enums,
     reason = "closed slot commitment mutability policy"
 )]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ArgMutability {
     /// Cryptographically pinned in the Makina Merkle leaf (`bitmap` bit = 1).
     #[default]
     Pinned,
-    /// Mutable runtime parameter (`bitmap` bit = 0) — permitted ONLY for bounded numeric/scratch
-    /// roles, NEVER for recipients, spenders, targets, tokens, selectors, or raw calldata!
-    MutableBounded,
+    /// Mutable runtime numeric parameter (`bitmap` bit = 0) — permitted ONLY for bounded numeric
+    /// or scratch roles with an explicit enforceable `[min, max]` interval (`min <= value <= max`),
+    /// NEVER for recipients, spenders, targets, tokens, selectors, or raw calldata!
+    MutableBounded {
+        /// Inclusive lower numeric bound enforced during lowering (`min <= max`).
+        min: U256,
+        /// Inclusive upper numeric bound enforced during lowering (`value <= max`).
+        max: U256,
+    },
+}
+
+impl ArgMutability {
+    /// Constructs a bounded-mutable numeric slot policy `[min, max]`.
+    #[must_use]
+    pub const fn bounded(min: U256, max: U256) -> Self {
+        Self::MutableBounded { min, max }
+    }
+
+    /// Constructs a bounded-mutable numeric slot policy `[0, max]`.
+    #[must_use]
+    pub const fn bounded_up_to(max: U256) -> Self {
+        Self::MutableBounded {
+            min: U256::ZERO,
+            max,
+        }
+    }
 }
 
 /// Semantic security role of a call argument (`FC-03` checked-slot enforcement).
@@ -114,21 +139,21 @@ pub enum ArgMutability {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallArgRole {
-    /// Fund/output recipient address (MUST be pinned!).
+    /// Fund/output recipient address (MUST be pinned canonical address!).
     Recipient,
-    /// ERC-20 approved spender address (MUST be pinned!).
+    /// ERC-20 approved spender address (MUST be pinned canonical address!).
     Spender,
-    /// External target/router/pool address (MUST be pinned!).
+    /// External target/router/pool address (MUST be pinned canonical address!).
     TargetAddress,
-    /// Token contract address (MUST be pinned!).
+    /// Token contract address (MUST be pinned canonical address!).
     TokenAddress,
     /// 4-byte selector argument (MUST be pinned!).
     Selector,
     /// Arbitrary nested calldata payload (MUST be pinned!).
     RawBytesPayload,
-    /// Bounded numeric input/swap/deposit amount (may be `MutableBounded` with onchain limits).
+    /// Bounded numeric input/swap/deposit amount (may be `MutableBounded` with `[min, max]`).
     BoundedAmount,
-    /// Minimum acceptable output / slippage bound (may be `MutableBounded`).
+    /// Minimum acceptable output / slippage bound (may be `MutableBounded` with `[min, max]`).
     MinOutput,
     /// CLMM tick, fee tier, or bounded protocol numeric parameter (may be `MutableBounded`).
     TickOrParam,
@@ -136,13 +161,13 @@ pub enum CallArgRole {
     Deadline,
     /// Scratch slot overwritten by an earlier command's return value (may be `MutableBounded`).
     RuntimeReturnScratch,
-    /// Generic static 32-byte constant word (pinned by default).
+    /// Generic static 32-byte constant word (pinned by default; never silently unchecked).
     #[default]
     GenericStaticWord,
 }
 
 impl CallArgRole {
-    /// Returns `true` iff `FC-03` forbids leaving this slot unchecked in a Makina Merkle bitmap.
+    /// Returns `true` iff `FC-03` forbids leaving this slot unchecked or dynamically sourced.
     #[must_use]
     pub const fn must_be_pinned(self) -> bool {
         matches!(
@@ -153,6 +178,29 @@ impl CallArgRole {
                 | Self::TokenAddress
                 | Self::Selector
                 | Self::RawBytesPayload
+        )
+    }
+
+    /// Returns `true` iff this role represents an EVM 20-byte address that must occupy a canonical
+    /// left-zero-padded 32-byte `StaticWord`.
+    #[must_use]
+    pub const fn is_address_role(self) -> bool {
+        matches!(
+            self,
+            Self::Recipient | Self::Spender | Self::TargetAddress | Self::TokenAddress
+        )
+    }
+
+    /// Returns `true` iff this role may legally carry `ArgMutability::MutableBounded { min, max }`.
+    #[must_use]
+    pub const fn allows_bounded_numeric_mutability(self) -> bool {
+        matches!(
+            self,
+            Self::BoundedAmount
+                | Self::MinOutput
+                | Self::TickOrParam
+                | Self::Deadline
+                | Self::RuntimeReturnScratch
         )
     }
 }
@@ -169,9 +217,9 @@ pub enum CallArg {
     StaticWord {
         /// Exact 32-byte big-endian ABI word.
         word: B256,
-        /// Security role.
+        /// Caller-supplied security role (overridden by canonical ABI selector derivation when stricter).
         role: CallArgRole,
-        /// Pinning policy for Makina bitmap construction.
+        /// Pinning policy for Makina bitmap & `FC-03` numeric bound enforcement.
         mutability: ArgMutability,
     },
     /// Dynamic `bytes` payload (raw bytes before ABI length-prefixing).
@@ -180,14 +228,14 @@ pub enum CallArg {
         data: Bytes,
         /// Security role.
         role: CallArgRole,
-        /// Pinning policy for Makina bitmap construction.
+        /// Pinning policy for Makina bitmap construction (must be `Pinned`).
         mutability: ArgMutability,
     },
     /// Runtime `InTx` return value wired from an earlier call inside the same atomic bundle.
     RuntimeReturn {
         /// Zero-based index of the earlier call in `LoweringRequest::calls`.
         from_call_index: usize,
-        /// Security role of the consumed value.
+        /// Security role of the consumed value (NEVER allowed for sensitive address positions!).
         role: CallArgRole,
         /// Fixed vs dynamic return shape.
         shape: ReturnDataShape,
@@ -234,7 +282,7 @@ pub enum CallerContextRequirement {
     /// Target works regardless of intermediary executor `msg.sender`.
     #[default]
     ContextAgnostic,
-    /// Target inspects `msg.sender == originating_eoa` (incompatible with `Multicall3`!).
+    /// Target inspects `msg.sender == originating_eoa` (incompatible with `Multicall3`/`Weiroll`/`Makina`!).
     RequiresOriginMsgSender,
 }
 
@@ -264,7 +312,8 @@ pub enum CallFailureMode {
     /// Mandatory call: revert entire atomic bundle on failure (`allowFailure = false`).
     #[default]
     MustSucceed,
-    /// Explicitly optional non-economic reward claim (`allowFailure = true` if policy permits).
+    /// Explicitly optional non-economic reward claim (`allowFailure = true` if policy permits;
+    /// MUST have `native_value == 0` so ETH can never be stranded inside Multicall3).
     OptionalClaimAllowFailure,
 }
 
@@ -279,8 +328,8 @@ pub enum OptionalClaimPolicy {
     /// Default fail-closed: EVERY Multicall3 call MUST have `allowFailure = false`.
     #[default]
     RejectAllAllowFailure,
-    /// Allow `allowFailure = true` ONLY on calls explicitly tagged `OptionalClaimAllowFailure`,
-    /// emitting a structured warning on every such call.
+    /// Allow `allowFailure = true` ONLY on zero-value calls explicitly tagged
+    /// `OptionalClaimAllowFailure`, emitting a structured warning on every such call.
     PermitExplicitOptionalClaims,
 }
 
@@ -293,13 +342,49 @@ pub enum OptionalClaimPolicy {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SafeErc20ReturnPolicy {
-    /// Record every direct ERC-20 sub-call in warnings/manifest so post-call verification checks
-    /// return bytes against `false`.
+    /// Default fail-closed: reject direct unguarded ERC-20 `transfer`/`transferFrom`/`approve`
+    /// inside `Multicall3`, requiring a reverting `SafeERC20` wrapper or Weiroll/`RawCalldata`.
     #[default]
-    RecordManifestForPostVerification,
-    /// Reject direct unguarded ERC-20 `transfer`/`transferFrom`/`approve` inside `Multicall3`,
-    /// requiring a `SafeERC20` wrapper or Weiroll/`RawCalldata` target.
     RequireWrapperOrExplicitCheck,
+    /// Explicitly opt-in: record every direct ERC-20 sub-call in warnings/manifest so simulation
+    /// and post-call verification strictly decode `Result[]` and reject `false`/unexpected-empty returns.
+    RecordManifestForPostVerification,
+}
+
+/// Policy governing mandatory terminal `HpmPostConditionGuard` inclusion (`FC-10`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed FC-10 terminal post-condition guard requirement policy"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostConditionGuardPolicy {
+    /// Default fail-closed (`FC-10`): every state-changing bundle MUST seal a terminal `STATICCALL`
+    /// to `HpmPostConditionGuard` in the SAME reverting transaction (rejecting `RawCalldata`).
+    #[default]
+    MandatoryForStateChanges,
+    /// Read-only / explicitly unguarded sequential EOA transfers (e.g., plain native ETH transfer
+    /// or offchain inspection where no atomic guard is possible and operator explicitly waived it).
+    AllowUnguardedSequential,
+}
+
+/// Mandatory terminal `HpmPostConditionGuard` call sealed into the same reverting transaction (`FC-10`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostConditionGuardSpec {
+    /// Deployed immutable `HpmPostConditionGuard` contract address (must be non-zero).
+    pub guard_address: Address,
+    /// Terminal `STATICCALL` invoking `HpmPostConditionGuard.assertPostConditions(...)` (or a
+    /// modular `assert*` view function) with `failure_mode = MustSucceed` and `native_value = 0`.
+    pub guard_call: LoweringCall,
+    /// Count of enforced minimum output/balance assertions committed by `guard_call`.
+    #[serde(default)]
+    pub min_output_check_count: u32,
+    /// Count of enforced lending health-factor band assertions committed by `guard_call`.
+    #[serde(default)]
+    pub health_check_count: u32,
+    /// Count of enforced inclusion-time codehash pin checks committed by `guard_call`.
+    #[serde(default)]
+    pub codehash_pin_count: u32,
 }
 
 /// Single concrete onchain call inside a [`LoweringRequest`].
@@ -325,7 +410,131 @@ pub struct LoweringCall {
     pub failure_mode: CallFailureMode,
 }
 
-/// Dialect-specific Makina instruction metadata committed into the Merkle leaf.
+/// Closed Makina `ICaliber.InstructionType` / `IWeirollComponent.InstructionType` enum (`0..=3`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed MakinaCore Caliber & MakinaX WeirollComponent InstructionType enum"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MakinaInstructionType {
+    /// `0` — `MANAGEMENT` (`managePosition(mgmtInstruction, acctInstruction)`).
+    Management,
+    /// `1` — `ACCOUNTING` (`accountForPosition(instruction)`).
+    Accounting,
+    /// `2` — `HARVEST` (`harvest(instruction, swapOrders)`).
+    Harvest,
+    /// `3` — `FLASHLOAN_MANAGEMENT` (`manageFlashLoan(instruction, token, amount)`).
+    FlashLoanManagement,
+}
+
+impl MakinaInstructionType {
+    /// Returns the exact Solidity `uint8` enum discriminant matching `ICaliber.InstructionType`
+    /// and `IWeirollComponent.InstructionType`.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Management => 0,
+            Self::Accounting => 1,
+            Self::Harvest => 2,
+            Self::FlashLoanManagement => 3,
+        }
+    }
+
+    /// Parses a Solidity `uint8` discriminant into [`MakinaInstructionType`].
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Management),
+            1 => Some(Self::Accounting),
+            2 => Some(Self::Harvest),
+            3 => Some(Self::FlashLoanManagement),
+            _ => None,
+        }
+    }
+}
+
+/// Swap order struct matching `ISwapModule.SwapOrder` (`Caliber.json`) and
+/// `ISwapComponent.SwapOrder` (`MakinaX`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MakinaSwapOrderSpec {
+    /// External swapper protocol identifier (`uint16`).
+    pub swapper_id: u16,
+    /// Encoded swapper calldata (`bytes`).
+    pub data: Bytes,
+    /// Input token address (`address`).
+    pub input_token: Address,
+    /// Output token address (`address`).
+    pub output_token: Address,
+    /// Exact input amount (`uint256`).
+    pub input_amount: U256,
+    /// Minimum acceptable output amount (`uint256`).
+    pub min_output_amount: U256,
+}
+
+/// Paired accounting instruction supplied alongside `MANAGEMENT` in `managePosition(mgmt, acct)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MakinaPairedAccounting {
+    /// Accounting group identifier (`uint256`).
+    pub group_id: U256,
+    /// Tokens accounted for (`address[]`).
+    pub affected_tokens: Vec<Address>,
+    /// Position tokens tracked (`address[]`).
+    pub position_tokens: Vec<Address>,
+    /// Weiroll commands for the accounting instruction.
+    pub commands: Vec<B256>,
+    /// Weiroll initial state array for the accounting instruction.
+    pub state: Vec<Bytes>,
+    /// Exact MSB-first checked state bitmap (`uint128`).
+    pub state_bitmap: u128,
+    /// Merkle proof verifying the accounting leaf against the same `expected_root`.
+    pub merkle_proof: Vec<B256>,
+}
+
+/// Entrypoint dispatch specification matching `Caliber.sol` and `MakinaXModule.sol` 1:1.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed MakinaCoreV2 & MakinaX external entrypoint dispatch ontology"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "entrypoint", rename_all = "snake_case")]
+pub enum MakinaDispatchSpec {
+    /// Dispatches to `managePosition(mgmtInstruction, acctInstruction)` (`InstructionType::Management`).
+    ManagePosition {
+        /// Optional paired accounting instruction (when `Some`, its leaf + proof are also verified
+        /// against `expected_root`; when `None`, an empty `Instruction` struct is encoded).
+        paired_accounting: Option<MakinaPairedAccounting>,
+    },
+    /// Dispatches to `accountForPosition(instruction)` (`InstructionType::Accounting`).
+    AccountForPosition,
+    /// Dispatches to `harvest(instruction, swapOrders)` (`InstructionType::Harvest`).
+    Harvest {
+        /// Swapper orders executed alongside the harvest instruction.
+        swap_orders: Vec<MakinaSwapOrderSpec>,
+    },
+    /// Dispatches to `manageFlashLoan(instruction, token, amount)` (`InstructionType::FlashLoanManagement`).
+    ManageFlashLoan {
+        /// Flash-loaned ERC-20 token address.
+        token: Address,
+        /// Flash-loaned token amount.
+        amount: U256,
+    },
+}
+
+impl MakinaDispatchSpec {
+    /// Returns the required [`MakinaInstructionType`] corresponding to this entrypoint.
+    #[must_use]
+    pub const fn expected_instruction_type(&self) -> MakinaInstructionType {
+        match self {
+            Self::ManagePosition { .. } => MakinaInstructionType::Management,
+            Self::AccountForPosition => MakinaInstructionType::Accounting,
+            Self::Harvest { .. } => MakinaInstructionType::Harvest,
+            Self::ManageFlashLoan { .. } => MakinaInstructionType::FlashLoanManagement,
+        }
+    }
+}
+
+/// Dialect-specific Makina instruction metadata committed into the Merkle leaf and ABI dispatch.
 #[expect(
     clippy::exhaustive_enums,
     reason = "closed Makina dialect instruction-metadata ontology"
@@ -335,7 +544,8 @@ pub struct LoweringCall {
 pub enum MakinaInstructionMetadata {
     /// Legacy Medici v1 (`keccak256(commandsHash || stateHash || abi.encode(uint128))`).
     MediciV1,
-    /// `MakinaCore` v2 `Caliber.sol` (`ICaliber.Instruction` double-hashed `OpenZeppelin` leaf).
+    /// `MakinaCore` v2 `Caliber.sol` (`ICaliber.Instruction` double-hashed `OpenZeppelin` leaf
+    /// with per-slot hashed `_getStateHash` and packed token-array hashes).
     MakinaCoreV2 {
         /// Caliber position identifier (`uint256`).
         position_id: U256,
@@ -343,23 +553,36 @@ pub enum MakinaInstructionMetadata {
         is_debt: bool,
         /// Accounting group identifier (`uint256`).
         group_id: U256,
-        /// Instruction type discriminant (`uint8`: e.g. `0 = Accounting`, `1 = Management`, `2 = Harvest`, `3 = FlashLoan`).
-        instruction_type: u8,
+        /// Instruction type discriminant (`0=Management, 1=Accounting, 2=Harvest, 3=FlashLoanManagement`).
+        instruction_type: MakinaInstructionType,
         /// Tokens whose balances are affected (`address[]`).
         affected_tokens: Vec<Address>,
         /// Tokens belonging to the managed position (`address[]`).
         position_tokens: Vec<Address>,
+        /// Target Caliber entrypoint dispatch (`managePosition` / `accountForPosition` / `harvest` / `manageFlashLoan`).
+        dispatch: MakinaDispatchSpec,
     },
-    /// `MakinaX` Safe-module executor (distinct double-hashed Safe-scoped leaf).
+    /// `MakinaX` Safe-module executor (`WeirollComponent.sol` + `MakinaXModule.sol`) using the
+    /// exact pinned `IWeirollComponent.Instruction` double-hashed leaf and module entrypoints.
     MakinaX {
-        /// Safe multisig account address.
+        /// Safe multisig account address controlled by the module.
         safe_account: Address,
-        /// `MakinaX` Safe module address.
+        /// Deployed `MakinaXModule` contract address.
         module_address: Address,
-        /// Safe operation code (`0 = Call`, `1 = DelegateCall`).
-        operation: u8,
-        /// Instruction type discriminant (`uint8`).
-        instruction_type: u8,
+        /// Position identifier (`uint256`).
+        position_id: U256,
+        /// Whether this instruction manages a debt position (`bool`).
+        is_debt: bool,
+        /// Accounting group identifier (`uint256`).
+        group_id: U256,
+        /// Instruction type discriminant (`0=Management, 1=Accounting, 2=Harvest, 3=FlashLoanManagement`).
+        instruction_type: MakinaInstructionType,
+        /// Tokens whose balances are affected (`address[]`).
+        affected_tokens: Vec<Address>,
+        /// Tokens belonging to the managed position (`address[]`).
+        position_tokens: Vec<Address>,
+        /// Target `MakinaXModule` entrypoint dispatch.
+        dispatch: MakinaDispatchSpec,
     },
 }
 
@@ -396,6 +619,8 @@ pub struct LoweringRequest {
     pub program_id: ProgramId,
     /// Execution wave (`0` = pre-async, `1+` = post-async).
     pub wave: u16,
+    /// Explicit upstream async boundary IDs required to settle before broadcasting (`FC-07`).
+    pub required_boundaries: Vec<BoundaryId>,
     /// Target EVM chain.
     pub chain: Chain,
     /// Selected execution backend target.
@@ -422,6 +647,10 @@ pub struct LoweringRequest {
     pub verified_codehashes: BTreeMap<Address, B256>,
     /// Verified proxy implementation / Diamond facet codehashes.
     pub verified_impl_codehashes: BTreeMap<Address, B256>,
+    /// Complete sealed proxy mode, address, selector, runtime, implementation, and Diamond facet
+    /// expectations committed into `LoweredBundle::sealed_code_pins` (`FC-02` / Blocker #3).
+    #[serde(default)]
+    pub sealed_code_pins: Vec<SealedCodePin>,
     /// Canonical hash of the governing `RiskMandate`.
     pub mandate_hash: B256,
     /// Approval expiration Unix timestamp in seconds.
@@ -430,16 +659,19 @@ pub struct LoweringRequest {
     pub atomicity: AtomicityRequirement,
     /// Ordered concrete calls to lower into executable bytes.
     pub calls: Vec<LoweringCall>,
+    /// Mandatory terminal `HpmPostConditionGuard` check sealed into the same reverting tx (`FC-10`).
+    pub post_condition_guard: Option<PostConditionGuardSpec>,
     /// Required Makina Merkle proof & dialect metadata when `target` is `ExecutionTarget::Makina`.
     pub makina: Option<MakinaContext>,
 }
 
-/// Security policy enforced fail-closed during concrete lowering (`FC-03` & `RiskMandate`).
+/// Security policy enforced fail-closed during concrete lowering (`FC-03`, `FC-10`, & `RiskMandate`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoweringPolicy {
     /// Raw calldata policy (`Disallowed` by default -> `E5005`).
     pub raw_calldata: RawCalldataPolicy,
-    /// Explicit allowlist of immutable, stateless library addresses permitted for `DELEGATECALL`.
+    /// Explicit allowlist of immutable, stateless library addresses permitted for `DELEGATECALL`
+    /// on dialects whose VM supports `DELEGATECALL` (pinned Enso Weiroll ALWAYS forbids it!).
     pub delegatecall_allowlist: BTreeSet<Address>,
     /// Optional allowlist of permitted fund recipient addresses (`CallArgRole::Recipient`).
     pub allowed_recipients: Option<BTreeSet<Address>>,
@@ -447,27 +679,41 @@ pub struct LoweringPolicy {
     pub allowed_spenders: Option<BTreeSet<Address>>,
     /// Optional allowlist of permitted 4-byte function selectors.
     pub allowed_selectors: Option<BTreeSet<[u8; 4]>>,
+    /// Verified target/selector canonical ABI argument role table used by `FC-03` to derive
+    /// authoritative sensitive positions without trusting caller-supplied role labels.
+    pub verified_selector_roles: BTreeMap<(Address, [u8; 4]), Vec<CallArgRole>>,
     /// Policy for optional `Multicall3` `allowFailure = true` claims.
     pub optional_claim_policy: OptionalClaimPolicy,
-    /// Policy for direct ERC-20 `transfer`/`transferFrom`/`approve` inside `Multicall3`.
+    /// Policy for direct ERC-20 `transfer`/`transferFrom`/`approve` inside `Multicall3`
+    /// (defaults to `RequireWrapperOrExplicitCheck`, fail-closed).
     pub erc20_return_policy: SafeErc20ReturnPolicy,
+    /// Policy requiring a terminal atomic `HpmPostConditionGuard` call on state-changing bundles.
+    pub post_condition_guard_policy: PostConditionGuardPolicy,
     /// Non-standard tokens requiring zero-first `approve(spender, 0)` reset.
     pub zero_reset_tokens: BTreeSet<(Chain, Address)>,
+    /// Known non-standard void-returning ERC-20 tokens (e.g. Mainnet USDT) for which empty
+    /// return bytes `[]` indicate success in Multicall3 post-verification.
+    pub void_return_erc20s: BTreeSet<(Chain, Address)>,
 }
 
 impl Default for LoweringPolicy {
     fn default() -> Self {
         let mut zero_reset_tokens = BTreeSet::new();
         zero_reset_tokens.insert((Chain::EthereumMainnet, MAINNET_USDT_ADDRESS));
+        let mut void_return_erc20s = BTreeSet::new();
+        void_return_erc20s.insert((Chain::EthereumMainnet, MAINNET_USDT_ADDRESS));
         Self {
             raw_calldata: RawCalldataPolicy::Disallowed,
             delegatecall_allowlist: BTreeSet::new(),
             allowed_recipients: None,
             allowed_spenders: None,
             allowed_selectors: None,
+            verified_selector_roles: BTreeMap::new(),
             optional_claim_policy: OptionalClaimPolicy::RejectAllAllowFailure,
-            erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
+            erc20_return_policy: SafeErc20ReturnPolicy::RequireWrapperOrExplicitCheck,
+            post_condition_guard_policy: PostConditionGuardPolicy::MandatoryForStateChanges,
             zero_reset_tokens,
+            void_return_erc20s,
         }
     }
 }

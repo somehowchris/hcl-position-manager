@@ -1,19 +1,16 @@
 //! Clean-room Makina Merkle-guarded Weiroll encoder, MSB-first slot-index `uint128` bitmap
-//! builder, and Merkle proof engine (`SPEC-02 §3.3`, `Caliber.json`).
+//! builder, and exact pinned onchain verifier adapters (`SPEC-02 §3.3`, `Caliber.json`).
 //!
-//! Supports all three deployed Makina verifier dialects:
+//! Matches all three deployed Makina verifier contracts byte-for-byte:
 //! - [`MakinaDialect::MediciV1`]: v1 single-hashed leaf
-//!   `keccak256(commandsHash || stateHash || abi.encode(uint128(bitmap)))`.
-//! - [`MakinaDialect::MakinaCoreV2`]: `Caliber.sol` `OpenZeppelin` double-hashed leaf committing
-//!   `ICaliber.Instruction` metadata + `commandsHash` + masked `stateHash` + MSB-first `uint128`
-//!   `stateBitmap`.
-//! - [`MakinaDialect::MakinaX`]: Safe-module double-hashed leaf committing Safe account, module
-//!   address, operation mode, instruction type, commands, masked state, and bitmap.
-//!
-//! **Slot-Index Bitmap Invariant:** Bitmap bits are computed strictly from
-//! [`SlotCommitment::slot_index`] (MSB-first `1u128 << (127 - slot_index)`), NEVER by byte-value
-//! equality, preventing duplicate literals (like `0` or repeated addresses) from accidentally
-//! locking or unlocking unrelated slots.
+//!   `keccak256(commandsHash || keccak256(concat_checked_raw_slots) || abi.encode(uint128(bitmap)))`.
+//! - [`MakinaDialect::MakinaCoreV2`]: pinned `MakinaHQ/makina-core` `Caliber.sol` (`L878-922`):
+//!   per-slot hashed `_getStateHash`, `keccak256(abi.encodePacked(address[]))` token-array hashes,
+//!   exact 9-field inner `abi.encode`, `OpenZeppelin` double-hash, and ABI dispatch across
+//!   `managePosition`, `accountForPosition`, `harvest`, and `manageFlashLoan`.
+//! - [`MakinaDialect::MakinaX`]: pinned `MakinaHQ/makina-x` `WeirollComponent.sol` (`L260-309`)
+//!   and `MakinaXModule.sol` matching the exact same `IWeirollComponent.Instruction` verifier
+//!   preimage and module entrypoints.
 
 use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_sol_types::{SolCall, SolValue, sol};
@@ -24,9 +21,12 @@ use hpm_execution_ir::{BackendCapFlags, LoweredPayload, backend_capabilities};
 use crate::error::{LoweringError, LoweringWarning};
 use crate::spec::{
     ArgMutability, CallerContextRequirement, LoweringPolicy, LoweringRequest, MakinaContext,
-    MakinaInstructionMetadata,
+    MakinaDispatchSpec, MakinaInstructionMetadata, MakinaInstructionType, MakinaPairedAccounting,
+    MakinaSwapOrderSpec,
 };
-use crate::weiroll::{SlotCommitment, WEIROLL_MAX_STATE_SLOTS, compile_weiroll_program};
+use crate::weiroll::{
+    SlotCommitment, WEIROLL_MAX_STATE_SLOTS, WeirollDialect, compile_weiroll_program_for_dialect,
+};
 
 /// Odd-layer padding sentinel for legacy `MediciV1` Merkle trees (`0xFFFF...FFFF`).
 pub const MEDICI_V1_ODD_SENTINEL: B256 = B256::repeat_byte(0xFF);
@@ -45,7 +45,7 @@ pub enum MerkleOddPadding {
 }
 
 // ============================================================================
-// Solidity ABI Encodings Matching `contracts/abis/makina/Caliber.json` 1:1
+// Solidity ABI Encodings Matching `Caliber.json` & `MakinaXModule.sol` 1:1
 // ============================================================================
 
 sol! {
@@ -57,8 +57,9 @@ sol! {
         bytes32[] proof
     ) external returns (bool, bytes);
 
-    /// Live `ICaliber.Instruction` struct verified verbatim against `contracts/abis/makina/Caliber.json`.
-    #[derive(Debug, PartialEq, Eq)]
+    /// Live `ICaliber.Instruction` / `IWeirollComponent.Instruction` struct verified verbatim
+    /// against `contracts/abis/makina/Caliber.json` and `MakinaHQ/makina-x`.
+    #[derive(Debug, Default, PartialEq, Eq)]
     struct CaliberInstruction {
         uint256 positionId;
         bool isDebt;
@@ -72,47 +73,52 @@ sol! {
         bytes32[] merkleProof;
     }
 
-    /// `Caliber.accountForPosition(ICaliber.Instruction)` (`Caliber.json`).
+    /// Live `ISwapModule.SwapOrder` / `ISwapComponent.SwapOrder` tuple.
+    #[derive(Debug, PartialEq, Eq)]
+    struct CaliberSwapOrder {
+        uint16 swapperId;
+        bytes data;
+        address inputToken;
+        address outputToken;
+        uint256 inputAmount;
+        uint256 minOutputAmount;
+    }
+
+    /// `Caliber.accountForPosition(ICaliber.Instruction)` / `MakinaXModule.accountForPosition`.
     function accountForPosition(CaliberInstruction instruction) external returns (uint256, int256);
 
-    /// `Caliber.managePosition(ICaliber.Instruction, ICaliber.Instruction)` (`Caliber.json`).
+    /// `Caliber.managePosition(ICaliber.Instruction, ICaliber.Instruction)` / `MakinaXModule.managePosition`.
     function managePosition(
         CaliberInstruction mgmtInstruction,
         CaliberInstruction acctInstruction
     ) external returns (uint256, int256);
 
-    /// `Caliber.manageFlashLoan(ICaliber.Instruction, address, uint256)` (`Caliber.json`).
+    /// `Caliber.harvest(ICaliber.Instruction, ISwapModule.SwapOrder[])` / `MakinaXModule.harvest`.
+    function harvest(
+        CaliberInstruction instruction,
+        CaliberSwapOrder[] swapOrders
+    ) external;
+
+    /// `Caliber.manageFlashLoan(ICaliber.Instruction, address, uint256)` / `MakinaXModule.manageFlashLoan`.
     function manageFlashLoan(
         CaliberInstruction instruction,
         address token,
         uint256 amount
     ) external;
 
-    /// Canonical ABI tuple layout for `MakinaCoreV2` (`Caliber.sol`) inner leaf hash.
+    /// Exact 9-field inner `abi.encode(...)` tuple matching BOTH `Caliber.sol:878-895` AND
+    /// `MakinaX` `WeirollComponent.sol:260-285` byte-for-byte.
     #[derive(Debug, PartialEq, Eq)]
     struct CaliberLeafPreimage {
+        bytes32 commandsHash;
+        bytes32 stateHash;
+        uint128 stateBitmap;
         uint256 positionId;
         bool isDebt;
         uint256 groupId;
+        bytes32 affectedTokensHash;
+        bytes32 positionTokensHash;
         uint8 instructionType;
-        address[] affectedTokens;
-        address[] positionTokens;
-        bytes32 commandsHash;
-        bytes32 stateHash;
-        uint128 stateBitmap;
-    }
-
-    /// Canonical ABI tuple layout for `MakinaX` Safe-module inner leaf hash.
-    #[derive(Debug, PartialEq, Eq)]
-    struct MakinaXLeafPreimage {
-        bytes32 domainTag;
-        address safeAccount;
-        address moduleAddress;
-        uint8 operation;
-        uint8 instructionType;
-        bytes32 commandsHash;
-        bytes32 stateHash;
-        uint128 stateBitmap;
     }
 }
 
@@ -131,7 +137,8 @@ sol! {
 ///
 /// Returns [`LoweringError::StateCapacityExceeded`] (`E4008`) if `state_len > 127`,
 /// [`LoweringError::InvalidCallSpec`] if `commitments` does not align 1:1 with `0..state_len`, or
-/// [`LoweringError::PolicyViolation`] (`E5005`) if any security-critical role is unchecked.
+/// [`LoweringError::PolicyViolation`] (`E5005`) if any security-critical role is unchecked or has
+/// inverted numeric bounds.
 pub fn compute_slot_index_bitmap(
     commitments: &[SlotCommitment],
     state_len: usize,
@@ -171,13 +178,24 @@ pub fn compute_slot_index_bitmap(
                     })?;
                 bitmap |= 1u128 << shift;
             }
-            ArgMutability::MutableBounded => {
-                if commitment.role.must_be_pinned() {
+            ArgMutability::MutableBounded { min, max } => {
+                if commitment.role.must_be_pinned()
+                    || !commitment.role.allows_bounded_numeric_mutability()
+                {
                     return Err(LoweringError::PolicyViolation {
                         code: DiagCode::E5005,
                         detail: format!(
                             "FC-03 violation: state slot {} with security role {:?} MUST be pinned in Makina bitmap",
                             commitment.slot_index, commitment.role
+                        ),
+                    });
+                }
+                if min > max {
+                    return Err(LoweringError::PolicyViolation {
+                        code: DiagCode::E5005,
+                        detail: format!(
+                            "FC-03 violation: state slot {} has inverted numeric bounds [{min}, {max}]",
+                            commitment.slot_index
                         ),
                     });
                 }
@@ -188,7 +206,7 @@ pub fn compute_slot_index_bitmap(
     Ok(bitmap)
 }
 
-/// Computes `commands_hash = keccak256(commands[0] || ... || commands[m-1])`.
+/// Computes `commands_hash = keccak256(abi.encodePacked(commands))` (32 bytes per `bytes32`).
 #[must_use]
 pub fn compute_commands_hash(commands: &[B256]) -> B256 {
     let mut buf = Vec::with_capacity(commands.len().saturating_mul(32));
@@ -198,8 +216,22 @@ pub fn compute_commands_hash(commands: &[B256]) -> B256 {
     keccak256(&buf)
 }
 
-/// Computes the masked state hash committing ONLY slots whose MSB-first bit `(127 - i)` is set in
-/// `checked_bitmap`. Returns `B256::ZERO` when `checked_bitmap == 0`.
+/// Computes Solidity `keccak256(abi.encodePacked(address[]))`.
+///
+/// Per Solidity's Non-Standard Packed Mode ABI specification, elements of an array in
+/// `abi.encodePacked(address[])` are padded to 32 bytes each (12 leading zero bytes + 20-byte address).
+#[must_use]
+pub fn compute_packed_address_array_hash(tokens: &[Address]) -> B256 {
+    let mut buf = Vec::with_capacity(tokens.len().saturating_mul(32));
+    for token in tokens {
+        buf.extend_from_slice(&[0u8; 12]);
+        buf.extend_from_slice(token.as_slice());
+    }
+    keccak256(&buf)
+}
+
+/// Computes the legacy **`MediciV1`** masked state hash concatenating raw checked slot bytes:
+/// `keccak256(bytes.concat(state[i] for checked i))`, returning `B256::ZERO` when `bitmap == 0`.
 ///
 /// # Errors
 ///
@@ -240,6 +272,52 @@ pub fn compute_masked_state_hash(
     Ok(keccak256(&checked_bytes))
 }
 
+/// Computes the exact pinned **`MakinaCoreV2` (`Caliber.sol:906-922`)** and **`MakinaX`
+/// (`WeirollComponent.sol:293-309`)** `_getStateHash(bytes[] state, uint128 bitmap)`.
+///
+/// Each checked slot is hashed with `keccak256(state[i])` FIRST (32 bytes per checked slot), then
+/// concatenated and hashed with a final outer `keccak256`. Returns `B256::ZERO` when `bitmap == 0`.
+///
+/// # Errors
+///
+/// Returns [`LoweringError::StateCapacityExceeded`] (`E4008`) if `state.len() > 127`.
+pub fn compute_caliber_masked_state_hash(
+    state: &[Bytes],
+    checked_bitmap: u128,
+) -> Result<B256, LoweringError> {
+    if state.len() > WEIROLL_MAX_STATE_SLOTS {
+        return Err(LoweringError::StateCapacityExceeded {
+            code: DiagCode::E4008,
+            requested: state.len(),
+            max_slots: WEIROLL_MAX_STATE_SLOTS,
+        });
+    }
+    if checked_bitmap == 0 {
+        return Ok(B256::ZERO);
+    }
+
+    let mut hash_input = Vec::new();
+    for (idx, slot) in state.iter().enumerate() {
+        let idx_u32 = u32::try_from(idx).map_err(|_| LoweringError::StateCapacityExceeded {
+            code: DiagCode::E4008,
+            requested: state.len(),
+            max_slots: WEIROLL_MAX_STATE_SLOTS,
+        })?;
+        let shift = 127u32
+            .checked_sub(idx_u32)
+            .ok_or(LoweringError::StateCapacityExceeded {
+                code: DiagCode::E4008,
+                requested: state.len(),
+                max_slots: WEIROLL_MAX_STATE_SLOTS,
+            })?;
+        if (checked_bitmap & (1u128 << shift)) != 0 {
+            let slot_hash = keccak256(slot);
+            hash_input.extend_from_slice(slot_hash.as_slice());
+        }
+    }
+    Ok(keccak256(&hash_input))
+}
+
 // ============================================================================
 // Dialect Leaf Builders (`MediciV1`, `MakinaCoreV2`, `MakinaX`)
 // ============================================================================
@@ -266,50 +344,6 @@ pub fn compute_medici_v1_leaf(
     Ok(keccak256(preimage))
 }
 
-/// Computes the **`MakinaCoreV2`** (`Caliber.sol`) `OpenZeppelin` double-hashed Merkle leaf.
-///
-/// Layout: `keccak256(abi.encode(keccak256(abi.encode(positionId, isDebt, groupId, instructionType, affectedTokens, positionTokens, commandsHash, stateHash, stateBitmap))))`.
-///
-/// # Errors
-///
-/// Returns [`LoweringError::StateCapacityExceeded`] if `state.len() > 127`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors all fields of ICaliber.Instruction cleanly"
-)]
-pub fn compute_makina_core_v2_leaf(
-    position_id: U256,
-    is_debt_mode: DebtPositionKind,
-    group_id: U256,
-    instruction_type: u8,
-    affected_tokens: &[Address],
-    position_tokens: &[Address],
-    commands: &[B256],
-    state: &[Bytes],
-    checked_bitmap: u128,
-) -> Result<B256, LoweringError> {
-    let commands_hash = compute_commands_hash(commands);
-    let state_hash = compute_masked_state_hash(state, checked_bitmap)?;
-    let is_debt_flag = matches!(is_debt_mode, DebtPositionKind::Debt);
-
-    let inner_encoded = CaliberLeafPreimage {
-        positionId: position_id,
-        isDebt: is_debt_flag,
-        groupId: group_id,
-        instructionType: instruction_type,
-        affectedTokens: affected_tokens.to_vec(),
-        positionTokens: position_tokens.to_vec(),
-        commandsHash: commands_hash,
-        stateHash: state_hash,
-        stateBitmap: checked_bitmap,
-    }
-    .abi_encode_params();
-    let inner_hash = keccak256(&inner_encoded);
-    // OpenZeppelin StandardMerkleTree double-hash preventing 64-byte leaf/node second-preimage:
-    // keccak256(abi.encode(inner_hash)) == keccak256(bytes.concat(inner_hash))
-    Ok(keccak256(inner_hash.abi_encode()))
-}
-
 /// Explicit two-variant enum replacing a boolean parameter for `Caliber.Instruction.isDebt`.
 #[expect(
     clippy::exhaustive_enums,
@@ -323,38 +357,97 @@ pub enum DebtPositionKind {
     Debt,
 }
 
-/// Computes the **`MakinaX`** Safe-module double-hashed Merkle leaf committing Safe account,
-/// module address, Safe operation mode, instruction type, commands, masked state, and bitmap.
+/// Computes the exact **`MakinaCoreV2` (`Caliber.sol:878-895`)** `OpenZeppelin` double-hashed
+/// Merkle leaf matching the pinned `MakinaHQ/makina-core` deployment verbatim:
+///
+/// ```text
+/// keccak256(abi.encode(keccak256(abi.encode(
+///     keccak256(abi.encodePacked(commands)),
+///     _getStateHash(state, stateBitmap),
+///     stateBitmap,
+///     positionId,
+///     isDebt,
+///     groupId,
+///     keccak256(abi.encodePacked(affectedTokens)),
+///     keccak256(abi.encodePacked(positionTokens)),
+///     instructionType
+/// ))))
+/// ```
 ///
 /// # Errors
 ///
 /// Returns [`LoweringError::StateCapacityExceeded`] if `state.len() > 127`.
-pub fn compute_makina_x_leaf(
-    safe_account: Address,
-    module_address: Address,
-    operation: u8,
-    instruction_type: u8,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors all fields of ICaliber.Instruction cleanly"
+)]
+pub fn compute_makina_core_v2_leaf(
+    position_id: U256,
+    is_debt_mode: DebtPositionKind,
+    group_id: U256,
+    instruction_type: MakinaInstructionType,
+    affected_tokens: &[Address],
+    position_tokens: &[Address],
     commands: &[B256],
     state: &[Bytes],
     checked_bitmap: u128,
 ) -> Result<B256, LoweringError> {
     let commands_hash = compute_commands_hash(commands);
-    let state_hash = compute_masked_state_hash(state, checked_bitmap)?;
-    let domain_tag = keccak256(b"hpm.makina.x.safe-module.v1");
+    let state_hash = compute_caliber_masked_state_hash(state, checked_bitmap)?;
+    let affected_tokens_hash = compute_packed_address_array_hash(affected_tokens);
+    let position_tokens_hash = compute_packed_address_array_hash(position_tokens);
+    let is_debt_flag = matches!(is_debt_mode, DebtPositionKind::Debt);
 
-    let inner_encoded = MakinaXLeafPreimage {
-        domainTag: domain_tag,
-        safeAccount: safe_account,
-        moduleAddress: module_address,
-        operation,
-        instructionType: instruction_type,
+    let inner_encoded = CaliberLeafPreimage {
         commandsHash: commands_hash,
         stateHash: state_hash,
         stateBitmap: checked_bitmap,
+        positionId: position_id,
+        isDebt: is_debt_flag,
+        groupId: group_id,
+        affectedTokensHash: affected_tokens_hash,
+        positionTokensHash: position_tokens_hash,
+        instructionType: instruction_type.as_u8(),
     }
     .abi_encode_params();
     let inner_hash = keccak256(&inner_encoded);
     Ok(keccak256(inner_hash.abi_encode()))
+}
+
+/// Computes the exact **`MakinaX`** (`WeirollComponent.sol:260-285`) `OpenZeppelin` double-hashed
+/// Merkle leaf matching the pinned `MakinaHQ/makina-x` verifier verbatim.
+///
+/// # Errors
+///
+/// Returns [`LoweringError::StateCapacityExceeded`] if `state.len() > 127`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors all fields of IWeirollComponent.Instruction cleanly"
+)]
+pub fn compute_makina_x_leaf(
+    position_id: U256,
+    is_debt_mode: DebtPositionKind,
+    group_id: U256,
+    instruction_type: MakinaInstructionType,
+    affected_tokens: &[Address],
+    position_tokens: &[Address],
+    commands: &[B256],
+    state: &[Bytes],
+    checked_bitmap: u128,
+) -> Result<B256, LoweringError> {
+    // Verified byte-identical between `MakinaHQ/makina-core` `Caliber.sol:878-895` and
+    // `MakinaHQ/makina-x` `WeirollComponent.sol:260-285`.
+    compute_makina_core_v2_leaf(
+        position_id,
+        is_debt_mode,
+        group_id,
+        instruction_type,
+        affected_tokens,
+        position_tokens,
+        commands,
+        state,
+        checked_bitmap,
+    )
 }
 
 /// Dispatches leaf computation across all three [`MakinaInstructionMetadata`] dialects.
@@ -379,6 +472,7 @@ pub fn compute_makina_leaf(
             instruction_type,
             affected_tokens,
             position_tokens,
+            ..
         } => {
             let debt_kind = if *is_debt {
                 DebtPositionKind::Debt
@@ -398,19 +492,31 @@ pub fn compute_makina_leaf(
             )
         }
         MakinaInstructionMetadata::MakinaX {
-            safe_account,
-            module_address,
-            operation,
+            position_id,
+            is_debt,
+            group_id,
             instruction_type,
-        } => compute_makina_x_leaf(
-            *safe_account,
-            *module_address,
-            *operation,
-            *instruction_type,
-            commands,
-            state,
-            checked_bitmap,
-        ),
+            affected_tokens,
+            position_tokens,
+            ..
+        } => {
+            let debt_kind = if *is_debt {
+                DebtPositionKind::Debt
+            } else {
+                DebtPositionKind::Asset
+            };
+            compute_makina_x_leaf(
+                *position_id,
+                debt_kind,
+                *group_id,
+                *instruction_type,
+                affected_tokens,
+                position_tokens,
+                commands,
+                state,
+                checked_bitmap,
+            )
+        }
     }
 }
 
@@ -562,16 +668,14 @@ pub fn encode_medici_v1_calldata(
     Bytes::from(call.abi_encode())
 }
 
-/// Encodes `Caliber.accountForPosition(ICaliber.Instruction)` calldata verified against
-/// `contracts/abis/makina/Caliber.json`.
+/// Encodes `Caliber.accountForPosition(ICaliber.Instruction)` / `MakinaXModule.accountForPosition`.
 #[must_use]
 pub fn encode_caliber_account_for_position_calldata(instruction: CaliberInstruction) -> Bytes {
     let call = accountForPositionCall { instruction };
     Bytes::from(call.abi_encode())
 }
 
-/// Encodes `Caliber.managePosition(mgmtInstruction, acctInstruction)` calldata verified against
-/// `contracts/abis/makina/Caliber.json`.
+/// Encodes `Caliber.managePosition(mgmtInstruction, acctInstruction)` / `MakinaXModule.managePosition`.
 #[must_use]
 pub fn encode_caliber_manage_position_calldata(
     mgmt_instruction: CaliberInstruction,
@@ -584,14 +688,54 @@ pub fn encode_caliber_manage_position_calldata(
     Bytes::from(call.abi_encode())
 }
 
+/// Encodes `Caliber.harvest(instruction, swapOrders)` / `MakinaXModule.harvest`.
+#[must_use]
+pub fn encode_caliber_harvest_calldata(
+    instruction: CaliberInstruction,
+    swap_orders: &[MakinaSwapOrderSpec],
+) -> Bytes {
+    let encoded_orders: Vec<CaliberSwapOrder> = swap_orders
+        .iter()
+        .map(|o| CaliberSwapOrder {
+            swapperId: o.swapper_id,
+            data: alloy_primitives::Bytes::from(o.data.clone()),
+            inputToken: o.input_token,
+            outputToken: o.output_token,
+            inputAmount: o.input_amount,
+            minOutputAmount: o.min_output_amount,
+        })
+        .collect();
+    let call = harvestCall {
+        instruction,
+        swapOrders: encoded_orders,
+    };
+    Bytes::from(call.abi_encode())
+}
+
+/// Encodes `Caliber.manageFlashLoan(instruction, token, amount)` / `MakinaXModule.manageFlashLoan`.
+#[must_use]
+pub fn encode_caliber_manage_flash_loan_calldata(
+    instruction: CaliberInstruction,
+    token: Address,
+    amount: U256,
+) -> Bytes {
+    let call = manageFlashLoanCall {
+        instruction,
+        token,
+        amount,
+    };
+    Bytes::from(call.abi_encode())
+}
+
 fn validate_makina_capabilities_and_value(
     request: &LoweringRequest,
+    calls: &[crate::spec::LoweringCall],
     dialect: MakinaDialect,
 ) -> Result<(), LoweringError> {
     let caps = backend_capabilities(request.target);
     let mut sum_value = U256::ZERO;
 
-    for (idx, call) in request.calls.iter().enumerate() {
+    for (idx, call) in calls.iter().enumerate() {
         if call.caller_context == CallerContextRequirement::RequiresOriginMsgSender
             && !caps
                 .flags
@@ -646,13 +790,122 @@ fn validate_makina_capabilities_and_value(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches verified Caliber/MakinaX instruction into its exact Solidity entrypoint"
+)]
+fn encode_caliber_or_makinax_envelope(
+    position_id: U256,
+    debt_kind: DebtPositionKind,
+    group_id: U256,
+    instruction_type: MakinaInstructionType,
+    affected_tokens: &[Address],
+    position_tokens: &[Address],
+    dispatch: &MakinaDispatchSpec,
+    commands: &[B256],
+    state: &[Bytes],
+    checked_bitmap: u128,
+    merkle_proof: &[B256],
+    expected_root: B256,
+) -> Result<Bytes, LoweringError> {
+    if dispatch.expected_instruction_type() != instruction_type {
+        return Err(LoweringError::InvalidCallSpec(format!(
+            "Makina instruction_type {instruction_type:?} does not match dispatch {:?}",
+            dispatch.expected_instruction_type()
+        )));
+    }
+
+    let primary = CaliberInstruction {
+        positionId: position_id,
+        isDebt: matches!(debt_kind, DebtPositionKind::Debt),
+        groupId: group_id,
+        instructionType: instruction_type.as_u8(),
+        affectedTokens: affected_tokens.to_vec(),
+        positionTokens: position_tokens.to_vec(),
+        commands: commands.to_vec(),
+        state: state
+            .iter()
+            .cloned()
+            .map(alloy_primitives::Bytes::from)
+            .collect(),
+        stateBitmap: checked_bitmap,
+        merkleProof: merkle_proof.to_vec(),
+    };
+
+    match dispatch {
+        MakinaDispatchSpec::AccountForPosition => {
+            Ok(encode_caliber_account_for_position_calldata(primary))
+        }
+        MakinaDispatchSpec::ManagePosition { paired_accounting } => {
+            let acct = if let Some(paired) = paired_accounting {
+                build_verified_paired_accounting(position_id, debt_kind, paired, expected_root)?
+            } else {
+                CaliberInstruction::default()
+            };
+            Ok(encode_caliber_manage_position_calldata(primary, acct))
+        }
+        MakinaDispatchSpec::Harvest { swap_orders } => {
+            Ok(encode_caliber_harvest_calldata(primary, swap_orders))
+        }
+        MakinaDispatchSpec::ManageFlashLoan { token, amount } => Ok(
+            encode_caliber_manage_flash_loan_calldata(primary, *token, *amount),
+        ),
+    }
+}
+
+fn build_verified_paired_accounting(
+    position_id: U256,
+    debt_kind: DebtPositionKind,
+    paired: &MakinaPairedAccounting,
+    expected_root: B256,
+) -> Result<CaliberInstruction, LoweringError> {
+    let acct_leaf = compute_makina_core_v2_leaf(
+        position_id,
+        debt_kind,
+        paired.group_id,
+        MakinaInstructionType::Accounting,
+        &paired.affected_tokens,
+        &paired.position_tokens,
+        &paired.commands,
+        &paired.state,
+        paired.state_bitmap,
+    )?;
+    let computed_root = compute_merkle_root_from_proof(acct_leaf, &paired.merkle_proof);
+    if computed_root != expected_root {
+        return Err(LoweringError::MerkleRootMismatch {
+            code: DiagCode::E5015,
+            expected_root,
+            computed_root,
+        });
+    }
+    Ok(CaliberInstruction {
+        positionId: position_id,
+        isDebt: matches!(debt_kind, DebtPositionKind::Debt),
+        groupId: paired.group_id,
+        instructionType: MakinaInstructionType::Accounting.as_u8(),
+        affectedTokens: paired.affected_tokens.clone(),
+        positionTokens: paired.position_tokens.clone(),
+        commands: paired.commands.clone(),
+        state: paired
+            .state
+            .iter()
+            .cloned()
+            .map(alloy_primitives::Bytes::from)
+            .collect(),
+        stateBitmap: paired.state_bitmap,
+        merkleProof: paired.merkle_proof.clone(),
+    })
+}
+
 /// Lowers a [`LoweringRequest`] targeting `ExecutionTarget::Makina { dialect }`, verifying:
 /// 1. `BackendCapFlags` caller-context (`PRESERVES_ORIGIN_MSG_SENDER`) & exact native ETH value
 ///    conservation across all dialects;
-/// 2. Full Weiroll `FC-03` selector/flag/delegatecall/recipient/spender pinning;
+/// 2. Full Weiroll `FC-03` selector/flag/delegatecall/recipient/spender/numeric-bound pinning;
 /// 3. Slot-index MSB-first `uint128` bitmap with strict checked-slot policy;
-/// 4. Dialect-specific Merkle leaf computation;
-/// 5. Pre-simulation active onchain Merkle root verification (`E5015` on mismatch!).
+/// 4. Exact pinned verifier Merkle leaf computation (`MediciV1` vs `Caliber.sol` / `WeirollComponent.sol`);
+/// 5. Pre-simulation active onchain Merkle root verification (`E5015` on mismatch!), including
+///    paired accounting instruction verification for `managePosition`;
+/// 6. Exact ABI dispatch by `InstructionType`.
 ///
 /// # Errors
 ///
@@ -660,6 +913,7 @@ fn validate_makina_capabilities_and_value(
 /// mismatch, `FC-03` violation, `E4008` state overflow, or `E5015` Merkle root mismatch.
 pub(crate) fn lower_makina(
     request: &LoweringRequest,
+    calls: &[crate::spec::LoweringCall],
     dialect: MakinaDialect,
     policy: &LoweringPolicy,
 ) -> Result<(LoweredPayload, Bytes, Vec<LoweringWarning>), LoweringError> {
@@ -676,15 +930,11 @@ pub(crate) fn lower_makina(
         )));
     }
 
-    validate_makina_capabilities_and_value(request, dialect)?;
+    validate_makina_capabilities_and_value(request, calls, dialect)?;
 
-    // Compile Weiroll program enforcing FC-03 selector pinning & 127-slot bounds.
-    let encoded = compile_weiroll_program(&request.calls, policy)?;
-
-    // Build exact slot-index MSB-first bitmap enforcing checked security-critical roles.
+    let encoded =
+        compile_weiroll_program_for_dialect(calls, WeirollDialect::MakinaVerifiedVm, policy)?;
     let checked_bitmap = compute_slot_index_bitmap(&encoded.commitments, encoded.state.len())?;
-
-    // Compute dialect-specific leaf (single-hash MediciV1 vs double-hash MakinaCoreV2/MakinaX).
     let merkle_leaf = compute_makina_leaf(
         &ctx.metadata,
         &encoded.commands,
@@ -692,7 +942,6 @@ pub(crate) fn lower_makina(
         checked_bitmap,
     )?;
 
-    // Verify leaf + proof against active onchain Merkle root BEFORE simulation (E5015!).
     let computed_root = compute_merkle_root_from_proof(merkle_leaf, &ctx.merkle_proof);
     if computed_root != ctx.expected_root {
         return Err(LoweringError::MerkleRootMismatch {
@@ -716,35 +965,35 @@ pub(crate) fn lower_makina(
             instruction_type,
             affected_tokens,
             position_tokens,
-        } => {
-            let instr = CaliberInstruction {
-                positionId: *position_id,
-                isDebt: *is_debt,
-                groupId: *group_id,
-                instructionType: *instruction_type,
-                affectedTokens: affected_tokens.clone(),
-                positionTokens: position_tokens.clone(),
-                commands: encoded.commands.clone(),
-                state: encoded
-                    .state
-                    .iter()
-                    .cloned()
-                    .map(alloy_primitives::Bytes::from)
-                    .collect(),
-                stateBitmap: checked_bitmap,
-                merkleProof: ctx.merkle_proof.clone(),
-            };
-            encode_caliber_account_for_position_calldata(instr)
+            dispatch,
         }
-        MakinaInstructionMetadata::MakinaX { .. } => {
-            // MakinaX Safe-module envelope packs executeAndReturnData-equivalent Weiroll payload.
-            encode_medici_v1_calldata(
-                &encoded.commands,
-                &encoded.state,
-                checked_bitmap,
-                &ctx.merkle_proof,
-            )
-        }
+        | MakinaInstructionMetadata::MakinaX {
+            position_id,
+            is_debt,
+            group_id,
+            instruction_type,
+            affected_tokens,
+            position_tokens,
+            dispatch,
+            ..
+        } => encode_caliber_or_makinax_envelope(
+            *position_id,
+            if *is_debt {
+                DebtPositionKind::Debt
+            } else {
+                DebtPositionKind::Asset
+            },
+            *group_id,
+            *instruction_type,
+            affected_tokens,
+            position_tokens,
+            dispatch,
+            &encoded.commands,
+            &encoded.state,
+            checked_bitmap,
+            &ctx.merkle_proof,
+            ctx.expected_root,
+        )?,
     };
 
     let payload = LoweredPayload::Makina {

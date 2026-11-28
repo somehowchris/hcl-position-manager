@@ -238,6 +238,8 @@ const CLAIM_ATTRS: &[&str] = &[
     "protocol",
     "gauge",
     "chain",
+    "asset",
+    "reward_asset",
     "reward_assets",
     "recipient",
     "auto_swap_to_base",
