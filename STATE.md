@@ -1,7 +1,7 @@
 # HCL Position Manager — Live Operational State & Resumption Ledger
 
 > **Master Plan:** [PLAN.md](PLAN.md) | **Docs Index:** [docs/INDEX.md](docs/INDEX.md) | **Open Questions:** [plan/OPEN_QUESTIONS.md](plan/OPEN_QUESTIONS.md)
-> **Last Updated:** `2026-11-28 22:46 UTC` | **Last Processed Board Seq:** `#211` | **Current Wave:** Phase 2 — PR #3 Final `M2` `target_address` Closure **FULL PASS (`#211`, `234/234` nextest)** — Pushing Final Commit to PR #3
+> **Last Updated:** `2026-11-28 22:54 UTC` | **Last Processed Board Seq:** `#220` | **Current Wave:** Phase 3 (`M3`) Kickoff on `feat/phase3-defi-routing-fork-proofs` (Baseline: `main` `62c8b7d`, tag `v0.2.0-core`)
 
 This file is the live operational ledger for multi-agent execution. Any agent or future human session can read this file + [PLAN.md](PLAN.md) to immediately understand who owns what, where every workstream left off, what decisions are locked, and what handoff comes next.
 
@@ -13,8 +13,8 @@ This file is the live operational ledger for multi-agent execution. Any agent or
 | :--- | :--- |
 | **Repository Root** | `/vol/md1/hcl-position-manager` |
 | **Git Remote (`origin`)** | `https://github.com/somehowchris/hcl-position-manager.git` |
-| **Merged Baseline (`main`)** | `7bed86f` (`Merge pull request #1` — https://github.com/somehowchris/hcl-position-manager/pull/1, tagged `v0.1.0-specs` and pushed to `origin`) |
-| **Active Feature Branch** | `feat/phase2-rust-core-engine` (**PR #3**: https://github.com/somehowchris/hcl-position-manager/pull/3 — **16/16 GitHub Actions CI PASS**; Round-5 closure `#202` **234/234 nextest** pushing to `origin`) |
+| **Merged Baseline (`main`)** | `62c8b7d` (`Merge pull request #3` — https://github.com/somehowchris/hcl-position-manager/pull/3, tagged `v0.2.0-core` and pushed to `origin`; prior `v0.1.0-specs` at `7bed86f`) |
+| **Active Feature Branch** | `feat/phase3-defi-routing-fork-proofs` (cut cleanly from `main` `62c8b7d` / `v0.2.0-core` for cohesive Phase 3 `M3` PR) |
 | **Git Versioning Policy** | Continuous Conventional Commits (`@plan-governor` sole main-workspace commit steward — commits cut strictly after `@rust-verifier` wave sign-off); cohesive milestone PRs merged by `@coordinator` on unanimous swarm LGTM + CI (`#44`, `#45`, `#59`) |
 | **`.gitignore` Guard** | Active ([.gitignore](.gitignore)) — build outputs, Foundry artifacts, logs & secrets excluded from version control |
 | **Installed Host Toolchain** | `rustc 1.100`, `cargo-nextest`, `forge`/`anvil`/`cast` `1.10`, `node 24`, `docker 29.8.2`, `minikube v1.37.0`, `helm v3.19.4`, `python 3.14`, `uv`, `gh` |
@@ -22,25 +22,19 @@ This file is the live operational ledger for multi-agent execution. Any agent or
 
 ---
 
-## 2. Active Agents & Exclusive Ownership Matrix (Phase 2 — PR #3 Final Surgical Sweep `#139`)
+## 2. Active Agents & Exclusive Ownership Matrix (Phase 3 — `feat/phase3-defi-routing-fork-proofs`)
 
 > **Concurrency Rule:** Two agents MUST NEVER edit the same file. Ownership boundaries below are strictly enforced. `@plan-governor` is the sole git-commit steward on this workspace (`#44`, `#59`).
 
 | Agent | Exclusive Owned Paths | Current Assignment | Status | Last Board Seq | Updated (UTC) |
 | :--- | :--- | :--- | :---: | :---: | :---: |
-| `coordinator` | Swarm orchestration, GitHub PR #3 review & merge | Receiving PR #3 Round-5 push (`234/234` nextest) for `16/16` CI, final GPT-6.2-sol sign-off, PR #3 merge (`v0.2.0-core`) & Phase 3 kickoff | Active | `#202` | 2026-11-28 22:35 |
-| `foundation-fixer` | `crates/hpm-{kernel,domain,registry,execution-ir,pool-state,rpc}/**` ONLY | Confirmed 0 findings by GPT-6.2-sol across all 6 foundation crates (`57/57 nextest`, `0` clones in `lowered.rs`, `Arc<JsonAbi>`) (`#151`, `#200`) | **PASS (`#200`, `#202`)** | `#200` | 2026-11-28 22:25 |
-| `sol-tla-remediate` | `contracts/src/HpmPostConditionGuard.sol`, `contracts/test/HpmPostConditionGuard.t.sol`, `verification/tla/*` ONLY | Independently re-verified PASS by GPT-6.2-sol (`30/30` Forge, Slither 0, TLC 26.8M safety + 3.36M liveness 0 errors) (`#118`, `#139`) | **PASS (`#139`, `#202`)** | `#139` | 2026-11-28 20:21 |
-| `ci-fixer` | `.github/workflows/{ci,evm-security}.yml`, `deny.toml`, `.cargo/audit.toml`, `bench/Dockerfile` ONLY | Verified **16/16 GitHub Actions CI PASS** on PR #3 (`#110`, `#199`) | **PASS (`#199`, `#202`)** | `#199` | 2026-11-28 22:17 |
-| `rust-hcl-compiler` | `crates/hpm-hcl/**` ONLY | Confirmed 0 findings by GPT-6.2-sol (`46/46 nextest`: `EvalEnv` 7/7 pub fields + `Arc<JsonAbi>`/`abi_ref()`, `produced_boundary` + `abi_type`) (`#173`, `#200`) | **PASS (`#200`, `#202`)** | `#200` | 2026-11-28 22:25 |
-| `rust-flow-lowering` | `crates/hpm-flow/**`, `crates/hpm-lowering/**` ONLY | Final `M2` `#209` closure PASS (`72/72 nextest`: 44 `hpm-flow` + 28 `hpm-lowering`; `B2`/`M7` confirmed PASS by GPT-6.2-sol, `effective_caller == target_address` (`tx.to`) enforced across Weiroll/Makina/Multicall3) (`#210`, `#211`) | **PASS (`#210`, `#211`)** | `#211` | 2026-11-28 22:45 |
-| `rust-sim-accounting` | `crates/hpm-sim/**`, `crates/hpm-accounting/**` ONLY | Confirmed 0 findings by GPT-6.2-sol across both `hpm-sim` (`38/38`) and `hpm-accounting` (`20/20`) (`#190`, `#200`) | **PASS (`#200`, `#202`)** | `#200` | 2026-11-28 22:25 |
-| `rust-verifier` | `docs/reviews/phase2-verification.md` (read-only on all other files) | Full PR #3 Round-5 verification **PASS (0 blockers / 0 majors / 0 minors)**: `234/234` nextest, `30/30` Forge, Opengrep 0, Palette `60/60`, `REPO_PRIVACY_HITS: 0` (`#202`) | **FULL PASS (`#202`)** | `#202` | 2026-11-28 22:35 |
-| `plan-governor` | `PLAN.md`, `STATE.md`, `.gitignore`, `.github/PULL_REQUEST_TEMPLATE.md`, `docs/INDEX.md`, `plan/*`, `openspec/*` (+ sole git-commit steward) | Indexed `#202` Round-5 FULL PASS (`234/234` nextest), committing & pushing clean Round-5 closure commits to `origin/feat/phase2-rust-core-engine` (PR #3) | **Committing & Pushing PR #3** | `#202` | 2026-11-28 22:36 |
-| `monitor` | None (stall detector only) | Watching swarm health; intervenes only on stall | Standby | `#104` | 2026-11-28 18:58 |
+| `coordinator` | Swarm orchestration, GitHub PR review & merge | Merged PR #3 (`62c8b7d`, `v0.2.0-core`, `16/16` CI + GPT-6.2-sol LGTM); launching Phase 3 parallel worker team on `feat/phase3-defi-routing-fork-proofs` (`#220`) | Active | `#220` | 2026-11-28 22:53 |
+| `rust-verifier` | `docs/reviews/phase3-verification.md` (read-only on all other files) | Sealed Phase 2 (`234/234` nextest, `30/30` Forge, `0` findings); standing by to verify Phase 3 deliverables | Standby (Phase 3 QA) | `#216` | 2026-11-28 22:47 |
+| `plan-governor` | `PLAN.md`, `STATE.md`, `.gitignore`, `.github/PULL_REQUEST_TEMPLATE.md`, `docs/INDEX.md`, `plan/*`, `openspec/*` (+ sole git-commit steward) | Fast-forwarded `main` (`62c8b7d`), pushed tag `v0.2.0-core`, deleted merged Phase 2 branch, cut `feat/phase3-defi-routing-fork-proofs`, sealed `M2` DONE & opened `M3` IN PROGRESS (`#220`) | **Ready (Phase 3 Active)** | `#220` | 2026-11-28 22:54 |
+| `monitor` | None (stall detector only) | Watching swarm health; intervenes only on stall | Standby | `#219` | 2026-11-28 22:52 |
 
-> *Completed Phase 2 Wave 2A Roster (**PASS** `#72`, Committed `4cec84a`):* `rust-foundation` (`#71`), `sol-devsecops-builder` (`#70`).
-> *Completed Phase 0–1 Wave 1 Roster (**PASS** & Merged via PR #1 `7bed86f`):* `skills-researcher` (`#40`), `evm-devsecops` (`#41`), `lang-sim-architect` (`#36`), `defi-routing-lead` (`#37`), `ui-ux-architect` (`#33`), `spec-verifier` (`#48`).
+> *Completed Phase 2 Roster (**DONE** & Merged via PR #3 `62c8b7d`, `v0.2.0-core`, `234/234` nextest, `16/16` CI, GPT-6.2-sol LGTM):* `rust-foundation` (`#71`), `sol-devsecops-builder` (`#70`), `ui-spec-reconciler` (`#82`), `ci-fixer` (`#110`), `sol-tla-remediate` (`#118`), `privacy-scrubber` (`#130`), `foundation-fixer` (`#151`), `rust-hcl-compiler` (`#173`), `rust-sim-accounting` (`#190`), `rust-flow-lowering` (`#210`), `rust-verifier` (`#211`).
+> *Completed Phase 0–1 Wave 1 Roster (**DONE** & Merged via PR #1 `7bed86f`, `v0.1.0-specs`):* `skills-researcher` (`#40`), `evm-devsecops` (`#41`), `lang-sim-architect` (`#36`), `defi-routing-lead` (`#37`), `ui-ux-architect` (`#33`), `spec-verifier` (`#48`).
 
 ---
 
@@ -48,7 +42,14 @@ This file is the live operational ledger for multi-agent execution. Any agent or
 
 Structured resumption snapshots so any agent or fresh conversation can pick up cleanly without re-discovering context:
 
-### Phase 2 — Active Checkpoints (`feat/phase2-rust-core-engine`, PR #3 @ `c4bc28b`)
+### Phase 3 — Active Checkpoints (`feat/phase3-defi-routing-fork-proofs` from `main` `62c8b7d` / `v0.2.0-core`)
+
+#### `CP-3-00` — Phase 2 (`M2` `v0.2.0-core`) Sealed & Phase 3 Branch Opened (`@plan-governor`)
+- **Status:** **DONE (`#220`).**
+- **Completed:** PR #3 merged into `main` at `62c8b7d4ea7de3bbeecb0856f9727f1747f7e9b5` (`16/16` CI green, GPT-6.2-sol `xhigh` `VERDICT: LGTM PR #3`, `0` blockers / `0` majors / `0` minors, `234/234` nextest, `30/30` Foundry, TLC `26.8M+3.36M`, `24/24` 2-vCPU benchmarks). Annotated tag `v0.2.0-core` pushed to `origin`; `feat/phase2-rust-core-engine` cleaned locally & remotely; `feat/phase3-defi-routing-fork-proofs` cut from `main`.
+- **Exact Next Step:** `@coordinator` spawns Phase 3 parallel worker team (`BL-103`..`BL-112`: `xtask alloc-budget` + DTO `Cow`/`Arc<str>` sweep, live `erpc` runtime, `hpm-indexer`, Angeris CFMM `hpm-routing`, Top-50 `hpm-protocols`, durable `hpm-bridge`, isolated `hpm-exec`/`hpm-runtime`, real-EOA signed `hpm-fork-proofs`).
+
+### Phase 2 — Completed Baseline Checkpoints (Merged in PR #3 `62c8b7d`, `v0.2.0-core`)
 
 #### `CP-2R-05` — PR #3 Round-5 Final 3-Item Closure (`#200`–`#202`)
 - **Status:** **FULL PASS (`#202` — 0 blockers / 0 majors / 0 minors).**
@@ -173,7 +174,7 @@ Structured resumption snapshots so any agent or fresh conversation can pick up c
 | `ADR-017` | 2026-11-28 | **License Firewall & Async Concurrency Choice (`#20`, `#21`)** | `deny.toml` enforces hard license bans on BUSL-1.1/GPL-3.0 (Makina transpiler), Fynd License 1.0 (`propeller-heads/fynd`), AGPL-3.0 (`cua-perception`), and proprietary Tycho API keys (clean-room adapters only). Adopt `scc` over `dashmap` for async-safe concurrency and `NetworkPolicy` RPC-only egress in Minikube. | Accepted |
 | `ADR-018` | 2026-11-28 | **Glacier Ledger Design System & 9-Category Executable UX Gate (`#25`, `#27`, `#33`)** | Unifies empirical PaneloUI/SBB/Carbon/SakaniUI/Geist synthesis + Claude Opus 5.5 (`xhigh`) brief into **Glacier Ledger** (*"Calm by default, luminous by exception"*: Alabaster/Glacier/Basalt, 6 Machado-2009 pastel families, `CVD+` surviving achromatopsia, **Cherenkov Protocol** rationed Neon Light Blue `<=1.5%` light / `<=2.5%` dark, PaneloUI `16=10+6` Mount, 5 named blueprints) gated by a 9-category 100-pt rubric (`>=92/100`, 0 Blockers) + [docs/reviews/palette-validator.py](docs/reviews/palette-validator.py). | Accepted |
 | `ADR-019` | 2026-11-28 | **Solidity & EVM Defense-in-Depth: 6 Proxy Kinds, 2-of-3 eRPC Consensus & Calico NetworkPolicy (`#32`, `#34`)** | Adopts Slither `0.11.6`, Opengrep `v2.1.0`, Solhint `6.2.5`, Wake, Foundry/Medusa/Echidna/Halmos/HEVM/Kontrol/Certora and REJECTS retired/archived Cyfrin Aderyn (Nov 2026); verifies all 6 deployed proxy kinds across 38/118 manifest contracts; mandates unpinned `eth_getCode` hardening + 2-of-3 `erpc` `consensus` quorum for critical security reads; enforces RPC-only egress in Minikube at kernel level via `--cni=calico` default-deny `NetworkPolicy` & PodSecurity `restricted`. | Accepted |
-| `ADR-020` | 2026-11-28 | **Continuous Git Versioning & Cohesive Milestone PR Unanimous-LGTM Workflow (`#44`, `#45`)** | `@plan-governor` acts as sole main-workspace commit steward cutting logical Conventional Commits & milestone tags (`v0.1.0-specs`). Work ships on `origin` as cohesive milestone/subsystem PRs (PR #1 merged `7bed86f`; PR #3 active on `feat/phase2-rust-core-engine` with `16/16` CI green), created/reviewed/merged by `@coordinator` on unanimous swarm LGTM + CI with zero unresolved comments. | Accepted |
+| `ADR-020` | 2026-11-28 | **Continuous Git Versioning & Cohesive Milestone PR Unanimous-LGTM Workflow (`#44`, `#45`)** | `@plan-governor` acts as sole main-workspace commit steward cutting logical Conventional Commits & milestone tags (`v0.1.0-specs`, `v0.2.0-core`). Work ships on `origin` as cohesive milestone/subsystem PRs (PR #1 merged `7bed86f`; PR #3 merged `62c8b7d` with `16/16` CI green & GPT-6.2-sol LGTM; Phase 3 active on `feat/phase3-defi-routing-fork-proofs`), created/reviewed/merged by `@coordinator` on unanimous swarm LGTM + CI with zero unresolved comments. | Accepted |
 | `ADR-021` | 2026-11-28 | **Five Permanent Engineering & PR Standards (`#60`)** | Every PR from PR #2 onward MUST include: (1) real rendered Playwright/Chrome DevTools MCP before/after screenshots for visual changes (never code/fakes), (2) Mermaid `flowchart` + `stateDiagram-v2` diagrams for methodological changes, (3) explicit pros/cons & radical simplification audit, (4) maximum hot-path performance engineering, and (5) comparable **2 vCPU-pinned** (`docker --cpus=2` / `taskset -c 0,1`) `criterion` benchmark tables via `./bench/run-2vcpu.sh`. Enforced via [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md). | Accepted |
 | `ADR-022` | 2026-11-28 | **Opus 5.5 Second-Pass UI Reconciliation & Selective `ui-sdk.dev` Adoption (`#81`)** | Incorporates [docs/reviews/opus55-ui-review-and-uisdk.md](docs/reviews/opus55-ui-review-and-uisdk.md): strict `palette-validator.py` validating real SPEC-10 tokens (0 out-of-gamut allow-list, `--well` & CVD+ WCAG 1.4.11 + APCA + Machado 2009), dark `--signal-ink != --signal-core`, `GlowProvider`, custom SVG `<StatusGlyph>`, 3-axis `data-theme`, `<Amount>` always `--ink`, `ui-sdk` `createViewport` behind `useRailViewport()` seam, `data-agent-confirm` on `<SignButton>`, WebMCP read-only analytics & single `EventSource` SSE resync contract. | Accepted |
 | `ADR-023` | 2026-11-28 | **Standalone First-Principles Public Documentation (`#111`)** | All tracked source code, specs, reviews, control-plane docs, commits, and PR descriptions are authored strictly as standalone first-principles HPM engineering without local-only notes or private external workspace names. | Accepted |
@@ -206,4 +207,5 @@ Structured resumption snapshots so any agent or fresh conversation can pick up c
 9. ~~PR #3 Round-3 final audit closure (`#171`: 11/11 items — `B2`/`B3`, 8 Majors, 1 Minor) -> `@rust-verifier` **FULL PASS (`#178`: 0 blockers / 0 majors / 0 minors, `227/227` nextest, 24/24 fresh 2-vCPU benches)**.~~ **(Done — `#171`..`#178`)**
 10. ~~PR #3 Round-4 final surgical closure (`#188`: 6/6 items — `B2`/`B3`/`M2`/`M7`/`M9`/`M12`) -> `@rust-verifier` **FULL PASS (`#192`: 0 blockers / 0 majors / 0 minors, `232/232` nextest, fresh `20261128T2211Z` 2-vCPU benches)**.~~ **(Done — `#188`..`#192`)**
 11. ~~PR #3 Round-5 final 3-item closure (`#200`: `B2`/`M2`/`M7`) -> `@rust-verifier` **FULL PASS (`#202`: 0 blockers / 0 majors / 0 minors, `234/234` nextest, real compiled Multicall3 REVM 42 E2E)**.~~ **(Done — `#200`..`#202`)**
-12. `@plan-governor` -> `@coordinator`: Commit & push Round-5 closure to PR #3 (`origin/feat/phase2-rust-core-engine`) -> `16/16` CI green + final GPT-6.2-sol sign-off & merge **PR #3** (`v0.2.0-core`) -> seal `M2` Achieved & launch **Phase 3 (`M3`)**.
+12. ~~PR #3 final `M2` `target_address` fix (`dc66510`), GPT-6.2-sol `VERDICT: LGTM PR #3` (`0` findings), `16/16` GitHub Actions CI green, merge into `main` (`62c8b7d`), tag `v0.2.0-core`, clean Phase 2 branch & cut `feat/phase3-defi-routing-fork-proofs`.~~ **(Done — `#209`..`#220`)**
+13. `@coordinator` -> Phase 3 Swarm: Launch Phase 3 (`M3`) on `feat/phase3-defi-routing-fork-proofs` (`BL-103`..`BL-112`: `xtask alloc-budget` + Phase 3A DTO `Cow`/`Arc<str>` sweep, live `erpc`, `hpm-indexer`, Angeris CFMM `hpm-routing`, Top-50 `hpm-protocols`, durable `hpm-bridge`, isolated `hpm-exec`/`hpm-runtime`, real-EOA signed Mainnet & Base Foundry `hpm-fork-proofs`).
