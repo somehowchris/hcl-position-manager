@@ -1,0 +1,1820 @@
+//! Contract definition resolution, static ABI overload checking, and proxy binding (`SPEC-01 §3`).
+//!
+//! Supports all 3 mutually exclusive HCL contract modes (`JsonAbi`, `RawBytecode`, `VerifiedHash`)
+//! and all 6 live `ProxyVerificationMode` architectures plus EIP-7702 delegated EOAs.
+
+use std::borrow::Cow;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use alloy_dyn_abi::{DynSolType, DynSolValue};
+use alloy_json_abi::{Function, JsonAbi, StateMutability};
+use alloy_primitives::{Address, B256, I256, U256, keccak256};
+use hpm_domain::{
+    CanonicalWriter, Chain, ContractId, DiagCode, Diagnostic, DiagnosticEnvelope, DiagnosticLabel,
+    MetamorphicPolicy, SourceSpan,
+};
+use hpm_execution_ir::IrType;
+use hpm_registry::{
+    ContractRegistry, DiamondFacetPin, ProxyKind, ProxyVerificationMode, extract_eip7702_delegate,
+    is_empty_or_zero_codehash, scan_evm_bytecode_for_selfdestruct,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use smallvec::SmallVec;
+
+use crate::ast::{AstArena, BlockKind, BlockNode};
+use crate::eval::{ConstValue, EvalPayload, EvalScope, TypedValue, eval_expr_in_scope};
+use crate::schema::{
+    allowed_attrs_for_block, check_allowed_attributes, parse_b256_literal, parse_chain_slug,
+    parse_checked_address, parse_selector_literal, require_single_label,
+};
+
+/// Closed enum for contract interface & verification source (`SPEC-01 §3.4`, zero `dyn`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 3-mode contract verification source ontology matching SPEC-01 §3.4"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ContractSource {
+    /// Mode A: Pinned JSON ABI file or inline JSON ABI with SHA-256 content integrity.
+    JsonAbi {
+        /// SHA-256 digest of the canonical JSON ABI bytes.
+        abi_sha256: B256,
+        /// Optional pinned runtime bytecode `keccak256`.
+        expected_codehash: Option<B256>,
+        /// Bound proxy verification mode.
+        proxy_mode: ProxyVerificationMode,
+    },
+    /// Mode B: Raw runtime bytecode pinned directly with optional Solidity signature table.
+    RawBytecode {
+        /// `keccak256` hash of the pinned runtime bytecode.
+        bytecode_keccak256: B256,
+        /// Whether policy-gated raw calldata calls (`call { raw_data = ... }`) are allowed.
+        allow_raw_calldata: bool,
+    },
+    /// Mode C: On-demand resolution from `contracts/manifest.toml` + pinned runtime codehash.
+    VerifiedHash {
+        /// Manifest contract identifier (e.g., `"weth_eth"`).
+        contract_id: ContractId,
+        /// Pinned runtime bytecode `keccak256`.
+        expected_codehash: B256,
+        /// Bound proxy verification mode.
+        proxy_mode: ProxyVerificationMode,
+    },
+}
+
+/// Resolved contract declaration ready for static ABI checking and canonical `ProgramId` hashing.
+#[derive(Clone, Debug)]
+pub struct CompiledContract {
+    /// HCL block label alias (e.g. `"weth9_mainnet"`).
+    pub alias: String,
+    /// Target EVM chain.
+    pub chain: Chain,
+    /// Strictly EIP-55 validated address.
+    pub address: Address,
+    /// Mutually exclusive contract source mode (`JsonAbi` | `RawBytecode` | `VerifiedHash`).
+    pub source: ContractSource,
+    /// Shared parsed `JsonAbi` (empty for Mode B `allow_raw_calldata = true` without signatures).
+    ///
+    /// Stored behind `Arc` so Mode C manifest resolution reuses `ContractRegistry`'s cached ABI
+    /// in `O(1)` without deep-cloning the ABI tree.
+    pub abi: Arc<JsonAbi>,
+    /// Bound proxy verification policy.
+    pub proxy_mode: ProxyVerificationMode,
+    /// Canonical domain-separated commitment digest recorded in `ProgramIr::contract_digests`.
+    pub commitment_digest: B256,
+    /// Declaration source span.
+    pub span: SourceSpan,
+}
+
+impl CompiledContract {
+    /// Borrows the underlying [`JsonAbi`] without cloning.
+    #[must_use]
+    pub fn abi_ref(&self) -> &JsonAbi {
+        &self.abi
+    }
+}
+
+/// Context distinguishing read-only `read` blocks (`E3006` gate) from state-mutating `call` blocks.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed ABI call mutability context replacing a boolean flag"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CallContext {
+    /// Stage-2 offchain `read` block: requires `view` or `pure` state mutability (`E3006`).
+    ReadOnly,
+    /// Stage-3 onchain `call` action: any ABI mutability permitted.
+    OnchainCall,
+}
+
+/// Result of statically resolving `contract::method(args...)` against a [`CompiledContract`]'s ABI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedAbiCall {
+    /// Canonical 4-byte Solidity function selector.
+    pub selector: [u8; 4],
+    /// Exact Solidity ABI parameter types retained through resolution (`alloy_dyn_abi`).
+    pub param_sol_types: SmallVec<[DynSolType; 4]>,
+    /// Exact Solidity ABI output types retained through resolution (`alloy_dyn_abi`).
+    pub output_sol_types: SmallVec<[DynSolType; 4]>,
+    /// Mapped semantic SSA output types.
+    pub outputs: SmallVec<[IrType; 4]>,
+    /// Output parameter names (empty string when unnamed in ABI).
+    pub output_names: SmallVec<[String; 4]>,
+    /// State mutability of the resolved overload.
+    pub mutability: StateMutability,
+}
+
+/// Context passed into contract block compilation.
+pub(crate) struct ContractResolveCtx<'a> {
+    pub registry: Option<&'a ContractRegistry>,
+    pub contracts_dir: Option<&'a Path>,
+    pub metamorphic_policy: MetamorphicPolicy,
+}
+
+/// Resolves a `contract "<alias>" { ... }` block across all 3 mutually exclusive modes.
+pub(crate) fn compile_contract_block(
+    arena: &AstArena,
+    block: &BlockNode,
+    scope: EvalScope<'_>,
+    ctx: &ContractResolveCtx<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<CompiledContract> {
+    let (alias, _label_span) = require_single_label(arena, block, "contract", diagnostics)?;
+    check_allowed_attributes(
+        arena,
+        block,
+        &format!("contract \"{alias}\""),
+        allowed_attrs_for_block(BlockKind::Contract),
+        diagnostics,
+    );
+
+    let chain = parse_required_string_attr(arena, block, "chain", alias, scope, diagnostics)
+        .and_then(|(s, sp)| parse_chain_slug(&s, sp, diagnostics));
+    let address = parse_required_address_attr(arena, block, "address", alias, scope, diagnostics);
+
+    // Detect which of the 3 mutually exclusive modes are present.
+    let has_mode_a = arena.find_attr(block, "abi_json").is_some()
+        || arena.find_attr(block, "abi_file").is_some();
+    let has_mode_b = arena.find_attr(block, "runtime_bytecode").is_some()
+        || arena.find_attr(block, "runtime_bytecode_file").is_some();
+    let has_mode_c = arena.find_attr(block, "verified_hash").is_some()
+        || arena.find_attr(block, "registry_ref").is_some()
+        || arena.find_attr(block, "registry_id").is_some();
+
+    let mode_count = u8::from(has_mode_a) + u8::from(has_mode_b) + u8::from(has_mode_c);
+    if mode_count != 1 {
+        let msg = if mode_count == 0 {
+            format!(
+                "contract \"{alias}\" must declare exactly one interface mode: Mode A (`abi_json`/`abi_file`), Mode B (`runtime_bytecode`), or Mode C (`verified_hash` + `registry_ref`)"
+            )
+        } else {
+            format!(
+                "contract \"{alias}\" declares {mode_count} conflicting interface modes; declare exactly one of Mode A (`abi_json`/`abi_file`), Mode B (`runtime_bytecode`), or Mode C (`verified_hash`)"
+            )
+        };
+        diagnostics.push(
+            Diagnostic::new(DiagCode::E1004, msg)
+                .with_span(block.span)
+                .with_label(DiagnosticLabel {
+                    span: block.ident_span,
+                    message: "mutually exclusive contract verification mode violated".to_owned(),
+                    is_primary: true,
+                }),
+        );
+        return None;
+    }
+
+    let (chain, address) = (chain?, address?);
+
+    let (source, abi, proxy_mode) = if has_mode_a {
+        resolve_mode_a(arena, block, alias, chain, address, scope, ctx, diagnostics)?
+    } else if has_mode_b {
+        resolve_mode_b(arena, block, alias, scope, ctx, diagnostics)?
+    } else {
+        resolve_mode_c(arena, block, alias, chain, address, scope, ctx, diagnostics)?
+    };
+
+    let commitment_digest = compute_contract_commitment(alias, chain, address, &source);
+
+    Some(CompiledContract {
+        alias: alias.to_owned(),
+        chain,
+        address,
+        source,
+        abi,
+        proxy_mode,
+        commitment_digest,
+        span: block.span,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Mode A contract resolver verifies ABI integrity, codehash, and manifest proxy constraints for (chain, address)"
+)]
+fn resolve_mode_a(
+    arena: &AstArena,
+    block: &BlockNode,
+    alias: &str,
+    chain: Chain,
+    address: Address,
+    scope: EvalScope<'_>,
+    ctx: &ContractResolveCtx<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<(ContractSource, Arc<JsonAbi>, ProxyVerificationMode)> {
+    let raw_bytes = if let Some(attr) = arena.find_attr(block, "abi_json") {
+        let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
+        let EvalPayload::Const(ConstValue::String(s)) = val.payload else {
+            diagnostics.push(
+                Diagnostic::new(DiagCode::E3001, "`abi_json` must evaluate to a JSON string")
+                    .with_span(val.span),
+            );
+            return None;
+        };
+        s.into_bytes()
+    } else {
+        let attr = arena.find_attr(block, "abi_file")?;
+        let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
+        let Some(ConstValue::String(rel)) = val.as_const() else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3001,
+                    "`abi_file` must evaluate to a relative path string",
+                )
+                .with_span(val.span),
+            );
+            return None;
+        };
+        read_safe_abi_file(rel, val.span, ctx.contracts_dir, diagnostics)?
+    };
+
+    let actual_sha = B256::from_slice(&Sha256::digest(&raw_bytes));
+    if let Some(sha_attr) = arena.find_attr(block, "abi_sha256") {
+        let val = eval_expr_in_scope(arena, sha_attr.value, scope, diagnostics)?;
+        let Some(ConstValue::String(raw_sha)) = val.as_const() else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3001,
+                    "`abi_sha256` must evaluate to a 32-byte hex string",
+                )
+                .with_span(val.span),
+            );
+            return None;
+        };
+        let expected_sha = parse_b256_literal(raw_sha, "abi_sha256", val.span, diagnostics)?;
+        if expected_sha != actual_sha {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3001,
+                    format!(
+                        "ABI SHA-256 mismatch on contract \"{alias}\": expected {expected_sha}, actual {actual_sha}"
+                    ),
+                )
+                .with_span(val.span)
+                .with_label(DiagnosticLabel {
+                    span: val.span,
+                    message: format!("actual file SHA-256 is {actual_sha}"),
+                    is_primary: true,
+                }),
+            );
+            return None;
+        }
+    }
+
+    let abi: JsonAbi = match serde_json::from_slice(&raw_bytes) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3001,
+                    format!("invalid JSON ABI on contract \"{alias}\": {err}"),
+                )
+                .with_span(block.span),
+            );
+            return None;
+        }
+    };
+
+    let expected_codehash =
+        match parse_optional_nonempty_codehash(arena, block, alias, scope, diagnostics) {
+            OptionalHashParse::Absent => None,
+            OptionalHashParse::Valid(h) => Some(h),
+            OptionalHashParse::Invalid => return None,
+        };
+
+    let proxy_mode = parse_proxy_mode(arena, block, scope, None, diagnostics)?;
+    if let Some(reg) = ctx.registry
+        && let Err(err) =
+            reg.validate_proxy_mode_for_address(chain.chain_id(), address, &proxy_mode)
+    {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3031,
+                format!("contract \"{alias}\" proxy_mode violates manifest constraint: {err}"),
+            )
+            .with_span(block.span),
+        );
+        return None;
+    }
+    let source = ContractSource::JsonAbi {
+        abi_sha256: actual_sha,
+        expected_codehash,
+        proxy_mode: proxy_mode.clone(),
+    };
+    Some((source, Arc::new(abi), proxy_mode))
+}
+
+enum OptionalHashParse {
+    Absent,
+    Valid(B256),
+    Invalid,
+}
+
+fn parse_optional_nonempty_codehash(
+    arena: &AstArena,
+    block: &BlockNode,
+    alias: &str,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> OptionalHashParse {
+    let Some(ch_attr) = arena.find_attr(block, "codehash") else {
+        return OptionalHashParse::Absent;
+    };
+    let Some(val) = eval_expr_in_scope(arena, ch_attr.value, scope, diagnostics) else {
+        return OptionalHashParse::Invalid;
+    };
+    let Some(ConstValue::String(s)) = val.as_const() else {
+        diagnostics.push(
+            Diagnostic::new(DiagCode::E3004, "`codehash` must be a 32-byte hex string")
+                .with_span(val.span),
+        );
+        return OptionalHashParse::Invalid;
+    };
+    let Some(parsed_hash) = parse_b256_literal(s, "codehash", val.span, diagnostics) else {
+        return OptionalHashParse::Invalid;
+    };
+    if is_empty_or_zero_codehash(parsed_hash) {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3031,
+                format!(
+                    "contract \"{alias}\" `codehash` cannot be zero or empty runtime keccak256(\"\")"
+                ),
+            )
+            .with_span(val.span),
+        );
+        return OptionalHashParse::Invalid;
+    }
+    OptionalHashParse::Valid(parsed_hash)
+}
+
+fn load_mode_b_bytecode(
+    arena: &AstArena,
+    block: &BlockNode,
+    alias: &str,
+    scope: EvalScope<'_>,
+    ctx: &ContractResolveCtx<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<(Vec<u8>, SourceSpan)> {
+    let (bytecode_hex, bc_span) = if let Some(attr) = arena.find_attr(block, "runtime_bytecode") {
+        let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
+        let EvalPayload::Const(ConstValue::String(s)) = val.payload else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    "`runtime_bytecode` must evaluate to a `0x`-prefixed hex string",
+                )
+                .with_span(val.span),
+            );
+            return None;
+        };
+        (s, val.span)
+    } else {
+        let attr = arena.find_attr(block, "runtime_bytecode_file")?;
+        let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
+        let Some(ConstValue::String(rel)) = val.as_const() else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    "`runtime_bytecode_file` must evaluate to a relative file path string",
+                )
+                .with_span(val.span),
+            );
+            return None;
+        };
+        let bytes = read_safe_abi_file(rel, val.span, ctx.contracts_dir, diagnostics)?;
+        let txt = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(err) => {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E8003,
+                        format!("`runtime_bytecode_file` `{rel}` is not valid UTF-8: {err}"),
+                    )
+                    .with_span(val.span),
+                );
+                return None;
+            }
+        };
+        (txt.trim().to_owned(), val.span)
+    };
+
+    let stripped = bytecode_hex.strip_prefix("0x").unwrap_or(&bytecode_hex);
+    let Ok(raw_code) = hex::decode(stripped) else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!("invalid hex in `runtime_bytecode` on contract \"{alias}\""),
+            )
+            .with_span(bc_span),
+        );
+        return None;
+    };
+    if raw_code.is_empty() {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3031,
+                format!("`runtime_bytecode` on contract \"{alias}\" cannot be empty"),
+            )
+            .with_span(bc_span),
+        );
+        return None;
+    }
+    Some((raw_code, bc_span))
+}
+
+fn parse_mode_b_signatures(
+    arena: &AstArena,
+    block: &BlockNode,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<JsonAbi> {
+    let mut abi = JsonAbi::new();
+    let Some(sigs_attr) = arena.find_attr(block, "signatures") else {
+        return Some(abi);
+    };
+    let val = eval_expr_in_scope(arena, sigs_attr.value, scope, diagnostics)?;
+    let Some(ConstValue::List(items)) = val.as_const() else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3001,
+                "`signatures` must be a list of Solidity function signature strings",
+            )
+            .with_span(val.span),
+        );
+        return None;
+    };
+    for item in items {
+        let ConstValue::String(sig) = item else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3001,
+                    "each entry in `signatures` must be a Solidity function signature string",
+                )
+                .with_span(val.span),
+            );
+            return None;
+        };
+        let normalized = if sig.trim_start().starts_with("function ") {
+            Cow::Borrowed(sig.as_str())
+        } else {
+            Cow::Owned(format!("function {sig}"))
+        };
+        match Function::parse(&normalized) {
+            Ok(func) => {
+                abi.functions
+                    .entry(func.name.clone())
+                    .or_default()
+                    .push(func);
+            }
+            Err(err) => {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E3001,
+                        format!("failed parsing Solidity signature `{sig}`: {err}"),
+                    )
+                    .with_span(val.span),
+                );
+                return None;
+            }
+        }
+    }
+    Some(abi)
+}
+
+fn resolve_mode_b(
+    arena: &AstArena,
+    block: &BlockNode,
+    alias: &str,
+    scope: EvalScope<'_>,
+    ctx: &ContractResolveCtx<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<(ContractSource, Arc<JsonAbi>, ProxyVerificationMode)> {
+    let (raw_code, bc_span) = load_mode_b_bytecode(arena, block, alias, scope, ctx, diagnostics)?;
+    let proxy_mode = parse_proxy_mode(arena, block, scope, None, diagnostics)?;
+
+    // Static EIP-7702 delegation check (`E3034`).
+    if let Some(delegate) = extract_eip7702_delegate(&raw_code)
+        && !matches!(
+            proxy_mode,
+            ProxyVerificationMode::Eip7702DelegatedEoa { .. }
+        )
+    {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3034,
+                format!(
+                    "contract \"{alias}\" runtime_bytecode is an EIP-7702 delegation to {delegate}, but `proxy_mode` is not `eip7702_delegated_eoa`"
+                ),
+            )
+            .with_span(bc_span),
+        );
+        return None;
+    }
+
+    // Static CREATE2 metamorphic SELFDESTRUCT check (`E3033`).
+    if ctx.metamorphic_policy == MetamorphicPolicy::RejectSelfDestruct
+        && scan_evm_bytecode_for_selfdestruct(&raw_code)
+    {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3033,
+                format!(
+                    "contract \"{alias}\" runtime_bytecode contains executable `SELFDESTRUCT` (0xFF) metamorphic risk"
+                ),
+            )
+            .with_span(bc_span)
+            .with_label(DiagnosticLabel {
+                span: bc_span,
+                message: "SELFDESTRUCT (0xFF) detected during static disassembly".to_owned(),
+                is_primary: true,
+            })
+            .with_help("remove SELFDESTRUCT or explicitly waive via `risk_mandate { allow_metamorphic = true }`"),
+        );
+        return None;
+    }
+
+    let bytecode_keccak256 = keccak256(&raw_code);
+    let abi = parse_mode_b_signatures(arena, block, scope, diagnostics)?;
+
+    let allow_raw_calldata = if let Some(raw_attr) = arena.find_attr(block, "allow_raw_calldata") {
+        let val = eval_expr_in_scope(arena, raw_attr.value, scope, diagnostics)?;
+        let Some(ConstValue::Bool(b)) = val.as_const() else {
+            diagnostics.push(
+                Diagnostic::new(DiagCode::E3004, "`allow_raw_calldata` must be a boolean")
+                    .with_span(val.span),
+            );
+            return None;
+        };
+        *b
+    } else {
+        false
+    };
+
+    let source = ContractSource::RawBytecode {
+        bytecode_keccak256,
+        allow_raw_calldata,
+    };
+    Some((source, Arc::new(abi), proxy_mode))
+}
+
+fn lookup_manifest_contract<'r>(
+    arena: &AstArena,
+    block: &BlockNode,
+    alias: &str,
+    scope: EvalScope<'_>,
+    registry: Option<&'r ContractRegistry>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<(ContractId, &'r hpm_registry::VerifiedContract, Arc<JsonAbi>)> {
+    let reg_attr = arena
+        .find_attr(block, "registry_ref")
+        .or_else(|| arena.find_attr(block, "registry_id"));
+    let Some(reg_attr) = reg_attr else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E1003,
+                format!("contract \"{alias}\" using `verified_hash` requires `registry_ref` (or `registry_id`)"),
+            )
+            .with_span(block.span),
+        );
+        return None;
+    };
+    let reg_val = eval_expr_in_scope(arena, reg_attr.value, scope, diagnostics)?;
+    let Some(ConstValue::String(ref_id_str)) = reg_val.as_const() else {
+        diagnostics.push(
+            Diagnostic::new(DiagCode::E3004, "`registry_ref` must evaluate to a string")
+                .with_span(reg_val.span),
+        );
+        return None;
+    };
+    let Some(registry) = registry else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E8001,
+                format!("cannot resolve `registry_ref = \"{ref_id_str}\"` without a loaded ContractRegistry"),
+            )
+            .with_span(reg_val.span)
+            .with_help("load `contracts/manifest.toml` via `ContractRegistry::load_from_dir`"),
+        );
+        return None;
+    };
+    let Ok(contract_id) = ContractId::new(ref_id_str.as_str()) else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E2002,
+                format!("invalid contract registry ID `{ref_id_str}`"),
+            )
+            .with_span(reg_val.span),
+        );
+        return None;
+    };
+    let Some(verified) = registry.get_by_id(&contract_id) else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E2002,
+                format!("contract registry ID `{ref_id_str}` not found in contracts/manifest.toml"),
+            )
+            .with_span(reg_val.span),
+        );
+        return None;
+    };
+    let Some(abi_arc) = registry.contract_abi_arc(&contract_id) else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3001,
+                format!("contract registry ID `{ref_id_str}` is missing a cached ABI"),
+            )
+            .with_span(reg_val.span),
+        );
+        return None;
+    };
+    Some((contract_id, verified, abi_arc))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Mode-C manifest cross-verification binds chain, address, env, and registry context cleanly"
+)]
+fn resolve_mode_c(
+    arena: &AstArena,
+    block: &BlockNode,
+    alias: &str,
+    chain: Chain,
+    address: Address,
+    scope: EvalScope<'_>,
+    ctx: &ContractResolveCtx<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<(ContractSource, Arc<JsonAbi>, ProxyVerificationMode)> {
+    let (contract_id, verified, abi_arc) =
+        lookup_manifest_contract(arena, block, alias, scope, ctx.registry, diagnostics)?;
+    let ref_id_str = contract_id.as_str();
+
+    if verified.chain_id != chain.chain_id() {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3020,
+                format!(
+                    "contract \"{alias}\" declares chain `{chain}` ({}), but manifest `{ref_id_str}` is on chain_id {}",
+                    chain.chain_id(),
+                    verified.chain_id
+                ),
+            )
+            .with_span(block.span),
+        );
+        return None;
+    }
+    if verified.address != address {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3031,
+                format!(
+                    "contract \"{alias}\" address {} does not match manifest `{ref_id_str}` address {}",
+                    address.to_checksum(None),
+                    verified.address.to_checksum(None)
+                ),
+            )
+            .with_span(block.span),
+        );
+        return None;
+    }
+
+    let expected_codehash = if let Some(vh_attr) = arena.find_attr(block, "verified_hash") {
+        let vh_val = eval_expr_in_scope(arena, vh_attr.value, scope, diagnostics)?;
+        let Some(ConstValue::String(vh_str)) = vh_val.as_const() else {
+            diagnostics.push(
+                Diagnostic::new(DiagCode::E3004, "`verified_hash` must evaluate to a string")
+                    .with_span(vh_val.span),
+            );
+            return None;
+        };
+        let pinned = parse_b256_literal(vh_str, "verified_hash", vh_val.span, diagnostics)?;
+        if pinned != verified.codehash {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3031,
+                    format!(
+                        "contract \"{alias}\" `verified_hash` {pinned} disagrees with manifest `{ref_id_str}` codehash {}",
+                        verified.codehash
+                    ),
+                )
+                .with_span(vh_val.span)
+                .with_label(DiagnosticLabel {
+                    span: vh_val.span,
+                    message: format!("manifest records codehash {}", verified.codehash),
+                    is_primary: true,
+                }),
+            );
+            return None;
+        }
+        pinned
+    } else {
+        verified.codehash
+    };
+
+    let proxy_mode = resolve_mode_c_proxy(
+        arena,
+        block,
+        alias,
+        ref_id_str,
+        verified.proxy_kind,
+        verified.implementation_codehash,
+        scope,
+        diagnostics,
+    )?;
+
+    let source = ContractSource::VerifiedHash {
+        contract_id,
+        expected_codehash,
+        proxy_mode: proxy_mode.clone(),
+    };
+    Some((source, abi_arc, proxy_mode))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Mode C manifest proxy constraint verifier requires alias, manifest id, proxy kind, impl hash, AST context, and diagnostics"
+)]
+fn resolve_mode_c_proxy(
+    arena: &AstArena,
+    block: &BlockNode,
+    alias: &str,
+    ref_id_str: &str,
+    manifest_kind: ProxyKind,
+    manifest_impl_hash: Option<B256>,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<ProxyVerificationMode> {
+    let manifest_hash = manifest_impl_hash.filter(|h| !h.is_zero());
+    let has_explicit_mode = arena.find_attr(block, "proxy_mode").is_some()
+        || arena.find_attr(block, "proxy_kind").is_some();
+
+    if has_explicit_mode {
+        let parsed = parse_proxy_mode(arena, block, scope, manifest_hash, diagnostics)?;
+        enforce_manifest_proxy_constraints(
+            alias,
+            ref_id_str,
+            manifest_kind,
+            manifest_hash,
+            &parsed,
+            block.span,
+            diagnostics,
+        )?;
+        return Some(parsed);
+    }
+
+    if manifest_kind == ProxyKind::None {
+        if let Some(attr) = arena
+            .find_attr(block, "expected_impl_codehash")
+            .or_else(|| arena.find_attr(block, "expected_delegate_codehash"))
+        {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E1004,
+                    format!(
+                        "contract \"{alias}\" sets proxy codehash without declaring a `proxy_mode` and manifest `{ref_id_str}` is not a proxy"
+                    ),
+                )
+                .with_span(attr.span),
+            );
+            return None;
+        }
+        return Some(ProxyVerificationMode::None);
+    }
+
+    if manifest_kind == ProxyKind::Eip2535Diamond {
+        let facets = collect_diamond_facets(arena, block, scope, diagnostics)?;
+        return Some(ProxyVerificationMode::Eip2535Diamond {
+            selector_facets: facets,
+        });
+    }
+
+    let impl_hash = resolve_required_impl_hash(
+        arena,
+        block,
+        "expected_impl_codehash",
+        manifest_hash,
+        scope,
+        diagnostics,
+    )?;
+    if let Some(mh) = manifest_hash
+        && impl_hash != mh
+    {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3031,
+                format!(
+                    "contract \"{alias}\" `expected_impl_codehash` {impl_hash} disagrees with manifest `{ref_id_str}` implementation_codehash {mh}"
+                ),
+            )
+            .with_span(block.span),
+        );
+        return None;
+    }
+
+    Some(proxy_mode_for_kind(manifest_kind, impl_hash))
+}
+
+const fn proxy_mode_for_kind(kind: ProxyKind, impl_hash: B256) -> ProxyVerificationMode {
+    match kind {
+        ProxyKind::None => ProxyVerificationMode::None,
+        ProxyKind::Eip1967 => ProxyVerificationMode::Eip1967 {
+            expected_impl_codehash: impl_hash,
+        },
+        ProxyKind::Eip1967Beacon => ProxyVerificationMode::Eip1967Beacon {
+            expected_impl_codehash: impl_hash,
+        },
+        ProxyKind::Eip1167Clone => ProxyVerificationMode::Eip1167Clone {
+            expected_impl_codehash: impl_hash,
+        },
+        ProxyKind::CompoundMTokenDelegator => ProxyVerificationMode::CompoundMTokenDelegator {
+            expected_impl_codehash: impl_hash,
+        },
+        ProxyKind::CompoundUnitroller => ProxyVerificationMode::CompoundUnitroller {
+            expected_impl_codehash: impl_hash,
+        },
+        ProxyKind::Eip2535Diamond => ProxyVerificationMode::Eip2535Diamond {
+            selector_facets: Vec::new(),
+        },
+    }
+}
+
+const fn proxy_mode_kind_and_hash(
+    mode: &ProxyVerificationMode,
+) -> (Option<ProxyKind>, Option<B256>) {
+    match mode {
+        ProxyVerificationMode::None => (Some(ProxyKind::None), None),
+        ProxyVerificationMode::Eip1967 {
+            expected_impl_codehash,
+        } => (Some(ProxyKind::Eip1967), Some(*expected_impl_codehash)),
+        ProxyVerificationMode::Eip1967Beacon {
+            expected_impl_codehash,
+        } => (
+            Some(ProxyKind::Eip1967Beacon),
+            Some(*expected_impl_codehash),
+        ),
+        ProxyVerificationMode::Eip1167Clone {
+            expected_impl_codehash,
+        } => (Some(ProxyKind::Eip1167Clone), Some(*expected_impl_codehash)),
+        ProxyVerificationMode::CompoundMTokenDelegator {
+            expected_impl_codehash,
+        } => (
+            Some(ProxyKind::CompoundMTokenDelegator),
+            Some(*expected_impl_codehash),
+        ),
+        ProxyVerificationMode::CompoundUnitroller {
+            expected_impl_codehash,
+        } => (
+            Some(ProxyKind::CompoundUnitroller),
+            Some(*expected_impl_codehash),
+        ),
+        ProxyVerificationMode::Eip2535Diamond { .. } => (Some(ProxyKind::Eip2535Diamond), None),
+        ProxyVerificationMode::Eip7702DelegatedEoa {
+            expected_delegate_codehash,
+        } => (None, Some(*expected_delegate_codehash)),
+    }
+}
+
+fn enforce_manifest_proxy_constraints(
+    alias: &str,
+    ref_id_str: &str,
+    manifest_kind: ProxyKind,
+    manifest_hash: Option<B256>,
+    parsed: &ProxyVerificationMode,
+    span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<()> {
+    if manifest_kind == ProxyKind::None {
+        return Some(());
+    }
+    let (parsed_kind, parsed_hash) = proxy_mode_kind_and_hash(parsed);
+    if parsed_kind != Some(manifest_kind) {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3031,
+                format!(
+                    "contract \"{alias}\" declares proxy mode `{parsed:?}` which conflicts with manifest `{ref_id_str}` proxy_kind `{manifest_kind:?}`"
+                ),
+            )
+            .with_span(span)
+            .with_help("preserve the manifest proxy kind or omit `proxy_mode` to inherit it"),
+        );
+        return None;
+    }
+    if let (Some(mh), Some(ph)) = (manifest_hash, parsed_hash)
+        && ph != mh
+    {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3031,
+                format!(
+                    "contract \"{alias}\" `expected_impl_codehash` {ph} conflicts with manifest `{ref_id_str}` implementation_codehash {mh}"
+                ),
+            )
+            .with_span(span),
+        );
+        return None;
+    }
+    Some(())
+}
+
+fn resolve_required_impl_hash(
+    arena: &AstArena,
+    block: &BlockNode,
+    attr_name: &str,
+    default_impl_hash: Option<B256>,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<B256> {
+    if let Some(a) = arena.find_attr(block, attr_name) {
+        let v = eval_expr_in_scope(arena, a.value, scope, diagnostics)?;
+        let Some(ConstValue::String(s)) = v.as_const() else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!("`{attr_name}` must evaluate to a 32-byte hex string"),
+                )
+                .with_span(v.span),
+            );
+            return None;
+        };
+        let hash = parse_b256_literal(s, attr_name, v.span, diagnostics)?;
+        if is_empty_or_zero_codehash(hash) {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3031,
+                    format!(
+                        "`{attr_name}` cannot be the zero hash (`B256::ZERO`) or empty runtime keccak256(\"\")"
+                    ),
+                )
+                .with_span(v.span),
+            );
+            return None;
+        }
+        return Some(hash);
+    }
+
+    if let Some(inherited) = default_impl_hash.filter(|h| !is_empty_or_zero_codehash(*h)) {
+        return Some(inherited);
+    }
+
+    diagnostics.push(
+        Diagnostic::new(
+            DiagCode::E1003,
+            format!("proxy contract requires non-zero `{attr_name}`"),
+        )
+        .with_span(block.ident_span)
+        .with_help(format!(
+            "pin `{attr_name} = \"0x...\"` to the verified implementation runtime codehash"
+        )),
+    );
+    None
+}
+
+fn parse_proxy_mode(
+    arena: &AstArena,
+    block: &BlockNode,
+    scope: EvalScope<'_>,
+    default_impl_hash: Option<B256>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<ProxyVerificationMode> {
+    let mode_attr = arena
+        .find_attr(block, "proxy_mode")
+        .or_else(|| arena.find_attr(block, "proxy_kind"));
+    let Some(mode_attr) = mode_attr else {
+        return Some(ProxyVerificationMode::None);
+    };
+
+    let val = eval_expr_in_scope(arena, mode_attr.value, scope, diagnostics)?;
+    let Some(ConstValue::String(kind_str)) = val.as_const() else {
+        diagnostics.push(
+            Diagnostic::new(DiagCode::E3004, "`proxy_mode` must evaluate to a string")
+                .with_span(val.span),
+        );
+        return None;
+    };
+
+    let proxy_kind = match kind_str.as_str() {
+        "none" => return Some(ProxyVerificationMode::None),
+        "eip1967" => Some(ProxyKind::Eip1967),
+        "eip1967_beacon" => Some(ProxyKind::Eip1967Beacon),
+        "eip1167_clone" => Some(ProxyKind::Eip1167Clone),
+        "compound_mtoken_delegator" => Some(ProxyKind::CompoundMTokenDelegator),
+        "compound_unitroller" => Some(ProxyKind::CompoundUnitroller),
+        "eip2535_diamond" => {
+            let facets = collect_diamond_facets(arena, block, scope, diagnostics)?;
+            return Some(ProxyVerificationMode::Eip2535Diamond {
+                selector_facets: facets,
+            });
+        }
+        "eip7702_delegated_eoa" => {
+            let attr_name = if arena
+                .find_attr(block, "expected_delegate_codehash")
+                .is_some()
+            {
+                "expected_delegate_codehash"
+            } else {
+                "expected_impl_codehash"
+            };
+            let hash = resolve_required_impl_hash(
+                arena,
+                block,
+                attr_name,
+                default_impl_hash,
+                scope,
+                diagnostics,
+            )?;
+            return Some(ProxyVerificationMode::Eip7702DelegatedEoa {
+                expected_delegate_codehash: hash,
+            });
+        }
+        other => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!("unknown `proxy_mode` `{other}`"),
+                )
+                .with_span(val.span)
+                .with_help("expected one of: none, eip1967, eip1967_beacon, eip1167_clone, eip2535_diamond, compound_mtoken_delegator, compound_unitroller, eip7702_delegated_eoa"),
+            );
+            return None;
+        }
+    };
+
+    let kind = proxy_kind?;
+    let impl_hash = resolve_required_impl_hash(
+        arena,
+        block,
+        "expected_impl_codehash",
+        default_impl_hash,
+        scope,
+        diagnostics,
+    )?;
+    Some(proxy_mode_for_kind(kind, impl_hash))
+}
+
+fn collect_diamond_facets(
+    arena: &AstArena,
+    block: &BlockNode,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<Vec<DiamondFacetPin>> {
+    let mut facets = Vec::new();
+    for &child_id in arena.child_blocks(block.blocks) {
+        let Some(child) = arena.get_block(child_id) else {
+            continue;
+        };
+        if child.kind != BlockKind::Facet {
+            continue;
+        }
+        check_allowed_attributes(
+            arena,
+            child,
+            "facet block",
+            allowed_attrs_for_block(BlockKind::Facet),
+            diagnostics,
+        );
+        let (sel_s, sel_sp) =
+            parse_required_string_attr(arena, child, "selector", "facet", scope, diagnostics)?;
+        let selector = parse_selector_literal(&sel_s, sel_sp, diagnostics)?;
+        let expected_facet_address =
+            parse_required_address_attr(arena, child, "address", "facet", scope, diagnostics)?;
+        let (ch_s, ch_sp) =
+            parse_required_string_attr(arena, child, "codehash", "facet", scope, diagnostics)?;
+        let expected_facet_codehash = parse_b256_literal(&ch_s, "codehash", ch_sp, diagnostics)?;
+        if is_empty_or_zero_codehash(expected_facet_codehash) {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3031,
+                    "diamond `facet.codehash` cannot be zero or empty runtime keccak256(\"\")",
+                )
+                .with_span(ch_sp),
+            );
+            return None;
+        }
+        facets.push(DiamondFacetPin {
+            selector,
+            expected_facet_address,
+            expected_facet_codehash,
+        });
+    }
+    if facets.is_empty() {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E1003,
+                "`eip2535_diamond` proxy requires at least one `facet { selector, address, codehash }` block",
+            )
+            .with_span(block.ident_span),
+        );
+        return None;
+    }
+    Some(facets)
+}
+
+struct OverloadMatch<'a> {
+    matching: SmallVec<[&'a Function; 2]>,
+    first_mismatch: Option<(usize, String, Cow<'static, str>)>,
+}
+
+fn match_abi_overloads<'a>(
+    overloads: &'a [Function],
+    arg_vals: &[TypedValue],
+) -> OverloadMatch<'a> {
+    let mut matching: SmallVec<[&Function; 2]> = SmallVec::new();
+    let mut first_mismatch: Option<(usize, String, Cow<'static, str>)> = None;
+
+    for func in overloads {
+        if func.inputs.len() != arg_vals.len() {
+            continue;
+        }
+        let mut all_ok = true;
+        for (idx, (param, arg_val)) in func.inputs.iter().zip(arg_vals.iter()).enumerate() {
+            let sol_type_str = param.selector_type();
+            let parsed_ok = DynSolType::parse(sol_type_str.as_ref())
+                .is_ok_and(|sol| typed_value_matches_sol_type(arg_val, &sol));
+            if !parsed_ok {
+                if first_mismatch.is_none() {
+                    first_mismatch = Some((
+                        idx,
+                        sol_type_str.into_owned(),
+                        describe_typed_value(arg_val),
+                    ));
+                }
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            matching.push(func);
+        }
+    }
+    OverloadMatch {
+        matching,
+        first_mismatch,
+    }
+}
+
+fn describe_typed_value(val: &TypedValue) -> Cow<'static, str> {
+    match val.as_const() {
+        Some(ConstValue::Uint256(u)) => Cow::Owned(format!("Uint256({u})")),
+        Some(ConstValue::Int256(i)) => Cow::Owned(format!("Int256({i})")),
+        Some(ConstValue::Bytes(b)) => Cow::Owned(format!("Bytes(len={})", b.len())),
+        Some(ConstValue::String(_)) => Cow::Borrowed("String"),
+        Some(ConstValue::List(items)) => Cow::Owned(format!("List(len={})", items.len())),
+        Some(ConstValue::Map(_)) => Cow::Borrowed("Map"),
+        _ => val.abi_type.as_deref().map_or_else(
+            || Cow::Owned(format!("{:?}", val.ty)),
+            |sig| Cow::Owned(format!("abi({sig})")),
+        ),
+    }
+}
+
+fn report_no_matching_overload(
+    contract_alias: &str,
+    method_name: &str,
+    overloads: &[Function],
+    arg_vals: &[TypedValue],
+    first_mismatch: Option<(usize, String, Cow<'static, str>)>,
+    call_span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) {
+    if let Some((idx, expected_sol, actual_desc)) = first_mismatch {
+        let bad_span = arg_vals.get(idx).map_or(call_span, |v| v.span);
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!(
+                    "ABI parameter type mismatch on `{contract_alias}::{method_name}` argument #{idx}: expected Solidity `{expected_sol}`, got `{actual_desc}`"
+                ),
+            )
+            .with_span(bad_span)
+            .with_label(DiagnosticLabel {
+                span: bad_span,
+                message: format!("expected `{expected_sol}`, found `{actual_desc}`"),
+                is_primary: true,
+            }),
+        );
+        return;
+    }
+    let arities: Vec<String> = overloads
+        .iter()
+        .map(|f| f.inputs.len().to_string())
+        .collect();
+    diagnostics.push(
+        Diagnostic::new(
+            DiagCode::E3004,
+            format!(
+                "no overload of `{contract_alias}::{method_name}` accepts {} argument(s) (available arities: {})",
+                arg_vals.len(),
+                arities.join(", ")
+            ),
+        )
+        .with_span(call_span),
+    );
+}
+
+/// Statically resolves `contract::method(args...)`, selecting the unique matching ABI overload,
+/// checking every argument type/width/shape via `DynSolType`, computing the 4-byte selector, and
+/// enforcing `E3006` for `read`.
+pub(crate) fn resolve_abi_call(
+    contract: &CompiledContract,
+    method_name: &str,
+    arg_vals: &[TypedValue],
+    context: CallContext,
+    call_span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<ResolvedAbiCall> {
+    let Some(overloads) = contract.abi.function(method_name) else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3002,
+                format!(
+                    "function `{method_name}` not found on contract `{}` ABI",
+                    contract.alias
+                ),
+            )
+            .with_span(call_span)
+            .with_label(DiagnosticLabel {
+                span: call_span,
+                message: format!("no ABI entry named `{method_name}`"),
+                is_primary: true,
+            }),
+        );
+        return None;
+    };
+
+    let matched = match_abi_overloads(overloads, arg_vals);
+
+    if matched.matching.is_empty() {
+        report_no_matching_overload(
+            &contract.alias,
+            method_name,
+            overloads,
+            arg_vals,
+            matched.first_mismatch,
+            call_span,
+            diagnostics,
+        );
+        return None;
+    }
+
+    if matched.matching.len() > 1 {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!(
+                    "ambiguous ABI overload for `{}::{method_name}`: {} overloads match the supplied argument types",
+                    contract.alias,
+                    matched.matching.len()
+                ),
+            )
+            .with_span(call_span),
+        );
+        return None;
+    }
+
+    let selected = *matched.matching.first()?;
+    if context == CallContext::ReadOnly
+        && !matches!(
+            selected.state_mutability,
+            StateMutability::Pure | StateMutability::View
+        )
+    {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3006,
+                format!(
+                    "non-view function `{}::{method_name}` ({:?}) cannot be invoked inside a `read` block",
+                    contract.alias, selected.state_mutability
+                ),
+            )
+            .with_span(call_span)
+            .with_label(DiagnosticLabel {
+                span: call_span,
+                message: "only `view` or `pure` ABI functions are permitted in `read` blocks"
+                    .to_owned(),
+                is_primary: true,
+            })
+            .with_help("use a `call` action block for state-mutating EVM invocations"),
+        );
+        return None;
+    }
+
+    build_resolved_abi_call(
+        &contract.alias,
+        method_name,
+        selected,
+        call_span,
+        diagnostics,
+    )
+}
+
+fn build_resolved_abi_call(
+    contract_alias: &str,
+    method_name: &str,
+    selected: &Function,
+    call_span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<ResolvedAbiCall> {
+    let mut param_sol_types = SmallVec::new();
+    for param in &selected.inputs {
+        let sol_str = param.selector_type();
+        let Ok(parsed) = DynSolType::parse(sol_str.as_ref()) else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3001,
+                    format!(
+                        "unsupported Solidity ABI input type `{sol_str}` on `{contract_alias}::{method_name}`"
+                    ),
+                )
+                .with_span(call_span),
+            );
+            return None;
+        };
+        param_sol_types.push(parsed);
+    }
+
+    let mut output_sol_types = SmallVec::new();
+    let mut outputs = SmallVec::new();
+    let mut output_names = SmallVec::new();
+    for out in &selected.outputs {
+        let sol_str = out.selector_type();
+        let Ok(parsed) = DynSolType::parse(sol_str.as_ref()) else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3001,
+                    format!(
+                        "unsupported Solidity ABI output type `{sol_str}` on `{contract_alias}::{method_name}`"
+                    ),
+                )
+                .with_span(call_span),
+            );
+            return None;
+        };
+        outputs.push(parsed_sol_type_to_ir_type(&parsed));
+        output_sol_types.push(parsed);
+        output_names.push(out.name.clone());
+    }
+
+    Some(ResolvedAbiCall {
+        selector: selected.selector().0,
+        param_sol_types,
+        output_sol_types,
+        outputs,
+        output_names,
+        mutability: selected.state_mutability,
+    })
+}
+
+const fn fits_unsigned_bits(u: U256, bits: usize) -> bool {
+    bits >= 8 && bits <= 256 && bits.is_multiple_of(8) && u.bit_len() <= bits
+}
+
+fn fits_signed_bits(i: I256, bits: usize) -> bool {
+    if !(8..=256).contains(&bits) || !bits.is_multiple_of(8) {
+        return false;
+    }
+    if bits == 256 {
+        return true;
+    }
+    let shift = bits.saturating_sub(1);
+    let half = U256::from(1u64) << shift;
+    if i.is_negative() {
+        i.unsigned_abs() <= half
+    } else {
+        i.into_raw() < half
+    }
+}
+
+/// Converts a Stage-0 [`ConstValue`] into a typed [`DynSolValue`] matching `sol`, checking exact
+/// integer bit widths, fixed byte lengths, and recursive array/tuple shapes.
+#[must_use]
+pub fn const_value_to_dyn_sol_value(val: &ConstValue, sol: &DynSolType) -> Option<DynSolValue> {
+    match sol {
+        DynSolType::Address => match val {
+            ConstValue::Address(addr) => Some(DynSolValue::Address(*addr)),
+            _ => None,
+        },
+        DynSolType::Bool => match val {
+            ConstValue::Bool(b) => Some(DynSolValue::Bool(*b)),
+            _ => None,
+        },
+        DynSolType::Uint(bits) => {
+            let u = match val {
+                ConstValue::Uint256(u) => *u,
+                ConstValue::Quantity(q) => q.raw(),
+                ConstValue::Bps(b) => U256::from(b.raw()),
+                _ => return None,
+            };
+            fits_unsigned_bits(u, *bits).then_some(DynSolValue::Uint(u, *bits))
+        }
+        DynSolType::Int(bits) => {
+            let i = match val {
+                ConstValue::Int256(i) => *i,
+                ConstValue::Tick(t) => I256::try_from(*t).ok()?,
+                ConstValue::Uint256(u) => I256::try_from(*u).ok()?,
+                _ => return None,
+            };
+            fits_signed_bits(i, *bits).then_some(DynSolValue::Int(i, *bits))
+        }
+        DynSolType::FixedBytes(n) => match val {
+            ConstValue::Bytes32(word) if *n == 32 => Some(DynSolValue::FixedBytes(*word, 32)),
+            ConstValue::Bytes(raw) if raw.len() == *n && *n <= 32 => {
+                let mut padded = [0u8; 32];
+                padded.get_mut(..*n)?.copy_from_slice(raw);
+                Some(DynSolValue::FixedBytes(B256::from(padded), *n))
+            }
+            _ => None,
+        },
+        DynSolType::Bytes => match val {
+            ConstValue::Bytes(raw) => Some(DynSolValue::Bytes(raw.to_vec())),
+            ConstValue::Bytes32(word) => Some(DynSolValue::Bytes(word.as_slice().to_vec())),
+            _ => None,
+        },
+        DynSolType::String => match val {
+            ConstValue::String(s) => Some(DynSolValue::String(s.clone())),
+            _ => None,
+        },
+        DynSolType::Array(inner) => match val {
+            ConstValue::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(const_value_to_dyn_sol_value(item, inner)?);
+                }
+                Some(DynSolValue::Array(out))
+            }
+            _ => None,
+        },
+        DynSolType::FixedArray(inner, len) => match val {
+            ConstValue::List(items) if items.len() == *len => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(const_value_to_dyn_sol_value(item, inner)?);
+                }
+                Some(DynSolValue::FixedArray(out))
+            }
+            _ => None,
+        },
+        DynSolType::Tuple(elems) => match val {
+            ConstValue::List(items) if items.len() == elems.len() => {
+                let mut out = Vec::with_capacity(items.len());
+                for (item, ty) in items.iter().zip(elems.iter()) {
+                    out.push(const_value_to_dyn_sol_value(item, ty)?);
+                }
+                Some(DynSolValue::Tuple(out))
+            }
+            _ => None,
+        },
+        DynSolType::Function => None,
+    }
+}
+
+/// Checks compatibility between a typed HCL argument and a Solidity [`DynSolType`].
+///
+/// Validates exact integer bit widths, fixed byte lengths, recursive array/tuple shapes, and
+/// exact symbolic ABI output types (`TypedValue::abi_type`) across SSA wiring.
+#[must_use]
+pub fn typed_value_matches_sol_type(val: &TypedValue, sol: &DynSolType) -> bool {
+    if let Some(cv) = val.as_const() {
+        return const_value_to_dyn_sol_value(cv, sol).is_some();
+    }
+    if let Some(actual_sig) = val.abi_type.as_deref() {
+        return DynSolType::parse(actual_sig)
+            .is_ok_and(|actual| sol_type_assignable_to(&actual, sol));
+    }
+    ir_type_matches_parsed_sol_type(val.ty, sol)
+}
+
+fn sol_type_assignable_to(actual: &DynSolType, expected: &DynSolType) -> bool {
+    match (actual, expected) {
+        (DynSolType::Address, DynSolType::Address)
+        | (DynSolType::Bool, DynSolType::Bool)
+        | (DynSolType::Bytes, DynSolType::Bytes)
+        | (DynSolType::String, DynSolType::String) => true,
+        (DynSolType::Uint(a), DynSolType::Uint(e)) | (DynSolType::Int(a), DynSolType::Int(e)) => {
+            a <= e
+        }
+        (DynSolType::FixedBytes(a), DynSolType::FixedBytes(e)) => a == e,
+        (DynSolType::Array(a), DynSolType::Array(e)) => a == e,
+        (DynSolType::FixedArray(a, la), DynSolType::FixedArray(e, le)) => la == le && a == e,
+        (DynSolType::Tuple(a), DynSolType::Tuple(e)) => a == e,
+        _ => false,
+    }
+}
+
+const fn ir_type_matches_parsed_sol_type(ir_ty: IrType, parsed: &DynSolType) -> bool {
+    match parsed {
+        DynSolType::Address => matches!(ir_ty, IrType::Address),
+        DynSolType::Bool => matches!(ir_ty, IrType::Bool),
+        DynSolType::Uint(bits) => match ir_ty {
+            IrType::Uint256
+            | IrType::Quantity { .. }
+            | IrType::Shares { .. }
+            | IrType::Debt { .. }
+            | IrType::BaseValue { .. }
+            | IrType::ReceiptNft { .. } => *bits == 256,
+            IrType::SqrtPriceX96 => *bits >= 160 && *bits <= 256,
+            IrType::Bps => *bits >= 16 && *bits <= 256,
+            _ => false,
+        },
+        DynSolType::Int(bits) => match ir_ty {
+            IrType::Int256 => *bits == 256,
+            IrType::Tick => *bits >= 24 && *bits <= 256,
+            _ => false,
+        },
+        DynSolType::FixedBytes(32) => matches!(ir_ty, IrType::Bytes32),
+        DynSolType::Bytes => matches!(ir_ty, IrType::Bytes | IrType::Bytes32),
+        DynSolType::String => matches!(ir_ty, IrType::Bytes),
+        DynSolType::FixedBytes(_)
+        | DynSolType::Array(_)
+        | DynSolType::FixedArray(_, _)
+        | DynSolType::Tuple(_)
+        | DynSolType::Function => false,
+    }
+}
+
+/// Checks compatibility between a symbolic HPM semantic [`IrType`] and a Solidity ABI parameter
+/// type string parsed via `alloy_dyn_abi::DynSolType`.
+#[must_use]
+pub fn ir_type_matches_sol_type(ir_ty: IrType, sol_type: &str) -> bool {
+    DynSolType::parse(sol_type).is_ok_and(|parsed| ir_type_matches_parsed_sol_type(ir_ty, &parsed))
+}
+
+const fn parsed_sol_type_to_ir_type(parsed: &DynSolType) -> IrType {
+    match parsed {
+        DynSolType::Address => IrType::Address,
+        DynSolType::Bool => IrType::Bool,
+        DynSolType::Uint(160) => IrType::SqrtPriceX96,
+        DynSolType::Uint(_) => IrType::Uint256,
+        DynSolType::Int(24) => IrType::Tick,
+        DynSolType::Int(_) => IrType::Int256,
+        DynSolType::FixedBytes(32) => IrType::Bytes32,
+        _ => IrType::Bytes,
+    }
+}
+
+/// Maps a Solidity ABI output type string into a semantic [`IrType`].
+#[must_use]
+pub fn sol_type_to_ir_type(sol_type: &str) -> IrType {
+    DynSolType::parse(sol_type).map_or(IrType::Bytes, |parsed| parsed_sol_type_to_ir_type(&parsed))
+}
+
+fn read_safe_abi_file(
+    rel: &str,
+    span: SourceSpan,
+    contracts_dir: Option<&Path>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<Vec<u8>> {
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute()
+        || rel_path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E8001,
+                format!("unsafe or absolute ABI file path `{rel}` rejected"),
+            )
+            .with_span(span),
+        );
+        return None;
+    }
+
+    let candidate: PathBuf = contracts_dir.map_or_else(
+        || PathBuf::from(rel),
+        |base| {
+            let stripped = rel.strip_prefix("contracts/").unwrap_or(rel);
+            let direct = base.join(stripped);
+            if direct.exists() {
+                direct
+            } else {
+                base.join(rel_path)
+            }
+        },
+    );
+
+    match fs::symlink_metadata(&candidate) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E8001,
+                    format!("symlink ABI file path `{rel}` rejected"),
+                )
+                .with_span(span),
+            );
+            return None;
+        }
+        Ok(_) => {}
+        Err(err) => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E8001,
+                    format!("ABI file `{rel}` not found: {err}"),
+                )
+                .with_span(span),
+            );
+            return None;
+        }
+    }
+
+    match fs::read(&candidate) {
+        Ok(bytes) => Some(bytes),
+        Err(err) => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E8001,
+                    format!("failed reading ABI file `{rel}`: {err}"),
+                )
+                .with_span(span),
+            );
+            None
+        }
+    }
+}
+
+fn parse_required_string_attr(
+    arena: &AstArena,
+    block: &BlockNode,
+    attr_name: &str,
+    owner: &str,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<(String, SourceSpan)> {
+    let Some(attr) = arena.find_attr(block, attr_name) else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E1003,
+                format!("missing required attribute `{attr_name}` on `{owner}`"),
+            )
+            .with_span(block.ident_span),
+        );
+        return None;
+    };
+    let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
+    let EvalPayload::Const(ConstValue::String(s)) = val.payload else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!("attribute `{attr_name}` on `{owner}` must evaluate to a string"),
+            )
+            .with_span(val.span),
+        );
+        return None;
+    };
+    Some((s, val.span))
+}
+
+fn parse_required_address_attr(
+    arena: &AstArena,
+    block: &BlockNode,
+    attr_name: &str,
+    owner: &str,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<Address> {
+    let Some(attr) = arena.find_attr(block, attr_name) else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E1003,
+                format!("missing required attribute `{attr_name}` on `{owner}`"),
+            )
+            .with_span(block.ident_span),
+        );
+        return None;
+    };
+    let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
+    match val.as_const() {
+        Some(ConstValue::Address(addr)) => Some(*addr),
+        Some(ConstValue::String(s)) => parse_checked_address(s, val.span, diagnostics),
+        _ => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!("attribute `{attr_name}` on `{owner}` must be an EIP-55 address"),
+                )
+                .with_span(val.span),
+            );
+            None
+        }
+    }
+}
+
+fn compute_contract_commitment(
+    alias: &str,
+    chain: Chain,
+    address: Address,
+    source: &ContractSource,
+) -> B256 {
+    let mut w = CanonicalWriter::new("hpm.dev/v1/contract-commitment");
+    w.write_str(alias)
+        .write_u64(chain.chain_id().0)
+        .write_address(address);
+    match source {
+        ContractSource::JsonAbi {
+            abi_sha256,
+            expected_codehash,
+            proxy_mode,
+        } => {
+            w.write_u8(0).write_b256(*abi_sha256);
+            match expected_codehash {
+                Some(ch) => {
+                    w.write_u8(1).write_b256(*ch);
+                }
+                None => {
+                    w.write_u8(0);
+                }
+            }
+            write_proxy_canonical(&mut w, proxy_mode);
+        }
+        ContractSource::RawBytecode {
+            bytecode_keccak256,
+            allow_raw_calldata,
+        } => {
+            w.write_u8(1)
+                .write_b256(*bytecode_keccak256)
+                .write_u8(u8::from(*allow_raw_calldata));
+        }
+        ContractSource::VerifiedHash {
+            contract_id,
+            expected_codehash,
+            proxy_mode,
+        } => {
+            w.write_u8(2)
+                .write_str(contract_id.as_str())
+                .write_b256(*expected_codehash);
+            write_proxy_canonical(&mut w, proxy_mode);
+        }
+    }
+    w.finalize()
+}
+
+fn write_proxy_canonical(w: &mut CanonicalWriter, mode: &ProxyVerificationMode) {
+    match mode {
+        ProxyVerificationMode::None => {
+            w.write_u8(0);
+        }
+        ProxyVerificationMode::Eip1967 {
+            expected_impl_codehash,
+        } => {
+            w.write_u8(1).write_b256(*expected_impl_codehash);
+        }
+        ProxyVerificationMode::Eip1967Beacon {
+            expected_impl_codehash,
+        } => {
+            w.write_u8(2).write_b256(*expected_impl_codehash);
+        }
+        ProxyVerificationMode::Eip1167Clone {
+            expected_impl_codehash,
+        } => {
+            w.write_u8(3).write_b256(*expected_impl_codehash);
+        }
+        ProxyVerificationMode::Eip2535Diamond { selector_facets } => {
+            w.write_u8(4)
+                .write_u32(u32::try_from(selector_facets.len()).unwrap_or(u32::MAX));
+            for pin in selector_facets {
+                w.write_bytes(&pin.selector)
+                    .write_address(pin.expected_facet_address)
+                    .write_b256(pin.expected_facet_codehash);
+            }
+        }
+        ProxyVerificationMode::CompoundMTokenDelegator {
+            expected_impl_codehash,
+        } => {
+            w.write_u8(5).write_b256(*expected_impl_codehash);
+        }
+        ProxyVerificationMode::CompoundUnitroller {
+            expected_impl_codehash,
+        } => {
+            w.write_u8(6).write_b256(*expected_impl_codehash);
+        }
+        ProxyVerificationMode::Eip7702DelegatedEoa {
+            expected_delegate_codehash,
+        } => {
+            w.write_u8(7).write_b256(*expected_delegate_codehash);
+        }
+    }
+}

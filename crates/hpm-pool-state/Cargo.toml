@@ -1,0 +1,31 @@
+[package]
+name = "hpm-pool-state"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[[bench]]
+name = "pool_state_bench"
+harness = false
+
+[dependencies]
+alloy-primitives.workspace = true
+hashbrown.workspace = true
+hpm-domain.workspace = true
+redb.workspace = true
+rkyv.workspace = true
+roaring.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

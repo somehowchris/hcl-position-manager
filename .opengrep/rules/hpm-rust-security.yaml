@@ -1,0 +1,159 @@
+rules:
+  - id: hpm-rust-no-vm-prank-or-impersonate
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      ADR-003 / SPEC-03 violation: fork proofs and E2E tests MUST NOT impersonate
+      accounts via vm.prank, vm.startPrank, anvil_impersonateAccount, or
+      --auto-impersonate; fund and sign real EOA transactions instead.
+    metadata:
+      category: security
+      hpm_spec: "ADR-003 / SPEC-03"
+    patterns:
+      - pattern-regex: '^[^\n]*(vm\.prank|vm\.startPrank|anvil_impersonateAccount|hardhat_impersonateAccount|--auto-impersonate)[^\n]*'
+      - pattern-not-regex: '^\s*(//|/\*|\*)'
+    paths:
+      include:
+        - "crates/hpm-fork-proofs/**"
+        - "tests/e2e/**"
+
+  - id: hpm-rust-no-weiroll-raw-data-mode
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      FC-03 security violation: Enso Weiroll unchecked raw-data mode bypasses
+      command-word selector pinning and is strictly forbidden in HPM lowering.
+    metadata:
+      category: security
+      hpm_spec: "FC-03 / SPEC-02"
+    patterns:
+      - pattern-regex: '^[^\n]*(FLAG_RAW_DATA|RAW_DATA_FLAG|CALLTYPE_RAW|WeirollFlag::RawData|raw_data_mode)[^\n]*'
+      - pattern-not-regex: '^\s*(//|/\*|\*)'
+    paths:
+      include:
+        - "crates/hpm-lowering/**"
+        - "crates/hpm-execution-ir/**"
+        - "crates/hpm-flow/**"
+
+  - id: hpm-rust-no-heldout-benchmark-addresses
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      ADR-010 anti-overfitting guard: held-out historical analytics benchmark
+      addresses MUST NOT be hardcoded or special-cased in crates/** or bins/**.
+    metadata:
+      category: security
+      hpm_spec: "ADR-010"
+    pattern-regex: '(?i)(0x)?(28e05904f9508eada06207dab8841420e6aa6e45|a7c03283e48e1bcd70f7c648ea8781fe0f343ae4|583fd6d3006cb29031b728c7737eefd7d1cde2e9)'
+    paths:
+      include:
+        - "crates/**"
+        - "bins/**"
+
+  - id: hpm-rust-no-private-key-cli-flag
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Custody violation (TM-18): never accept raw private keys or mnemonics via
+      CLI argv flags (exposed in process table and shell history).
+    metadata:
+      category: security
+      hpm_spec: "TM-18 / OFFCHAIN_EVM_DEVSECOPS"
+    pattern-regex: '(#\[arg\(.*(private_key|mnemonic|seed_phrase).*\]|long\s*=\s*"(private-key|mnemonic|seed-phrase)")'
+    paths:
+      include:
+        - "crates/**"
+        - "bins/**"
+
+  - id: hpm-rust-no-global-revm-check-disabling
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Simulation integrity violation (TM-22): disabling EIP-3607, base-fee,
+      balance, or block gas-limit checks invalidates REVM fidelity.
+    metadata:
+      category: security
+      hpm_spec: "SPEC-03 / TM-22"
+    pattern-regex: '(disable_eip3607|disable_base_fee|disable_balance_check|disable_block_gas_limit)\s*=\s*true'
+    paths:
+      include:
+        - "crates/hpm-sim/**"
+        - "crates/hpm-runtime/**"
+
+  - id: hpm-rust-no-broadcast-channel-for-execution
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Reliability violation: tokio::sync::broadcast silently drops lagged
+      events; use bounded mpsc channels or a durable redb write-ahead outbox.
+    metadata:
+      category: reliability
+      hpm_spec: "OFFCHAIN_EVM_DEVSECOPS"
+    pattern-regex: 'tokio::sync::broadcast::channel'
+    paths:
+      include:
+        - "crates/hpm-exec/**"
+        - "crates/hpm-bridge/**"
+        - "crates/hpm-runtime/**"
+
+  - id: hpm-rust-no-float-in-accounting-or-execution
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Financial precision violation (FC-05 / TM-05): floating-point types (f32/f64)
+      are forbidden in kernel, domain, accounting, lowering, and execution crates.
+    metadata:
+      category: correctness
+      hpm_spec: "FC-05 / SPEC-04"
+    patterns:
+      - pattern-regex: '^[^\n]*\b(f32|f64)\b[^\n]*'
+      - pattern-not-regex: '^\s*(//|/\*|\*)'
+    paths:
+      include:
+        - "crates/hpm-kernel/**"
+        - "crates/hpm-domain/**"
+        - "crates/hpm-accounting/**"
+        - "crates/hpm-lowering/**"
+        - "crates/hpm-exec/**"
+      exclude:
+        - "**/tests/**"
+        - "**/benches/**"
+
+  - id: hpm-rust-rpc-only-no-third-party-indexers
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      ADR-001 RPC-only guard violated: runtime data MUST flow through local eRPC,
+      never third-party indexers (DefiLlama, TheGraph, Dune, Etherscan, Tenderly).
+    metadata:
+      category: security
+      hpm_spec: "ADR-001"
+    pattern-regex: '(api\.llama\.fi|coins\.llama\.fi|api\.thegraph\.com|gateway\.thegraph\.com|api\.dune\.com|api\.etherscan\.io|api\.tenderly\.co|alchemy\.com/nft|api\.tycho\.propellerheads)'
+    paths:
+      include:
+        - "crates/**"
+        - "bins/**"
+      exclude:
+        - "crates/hpm-rpc/tests/**"
+
+  - id: hpm-rust-no-first-party-dyn
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Zero first-party dyn law violated: replace `dyn` trait objects with closed
+      enum dispatch or static generics.
+    metadata:
+      category: architecture
+      hpm_spec: "RUST_STANDARDS"
+    patterns:
+      - pattern-regex: '^[^\n]*\bdyn\s+[A-Za-z_][A-Za-z0-9_:]*[^\n]*'
+      - pattern-not-regex: '^\s*(//|/\*|\*)'
+    paths:
+      include:
+        - "crates/**/*.rs"
+        - "bins/**/*.rs"
+      exclude:
+        - "**/tests/**"
+        - "**/benches/**"
+        - "bins/hpm-cli/src/miette_bridge.rs"
+        - "crates/hpm-api/src/miette_bridge.rs"
