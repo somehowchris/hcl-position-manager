@@ -1,6 +1,6 @@
 # Documentation & Knowledge Index
 
-> **Control Plane:** [PLAN.md](../PLAN.md) | **Live State:** [STATE.md](../STATE.md) | **Last Updated:** `2026-11-28 17:31 UTC`
+> **Control Plane:** [PLAN.md](../PLAN.md) | **Live State:** [STATE.md](../STATE.md) | **Last Updated:** `2026-11-28 18:45 UTC`
 
 This index catalogs every architectural, research, planning, specification, verification, contract, and infrastructure document in the HCL Position Manager repository.
 
@@ -85,10 +85,11 @@ This index catalogs every architectural, research, planning, specification, veri
 | Canonical Path | Scope | Owner | Status |
 | :--- | :--- | :--- | :---: |
 | [docs/reviews/phase1-verification.md](reviews/phase1-verification.md) | Full requirement traceability matrix, cross-spec consistency audit, link/ABI/hash/YAML verification, 10 GPT-6.2 failure cases & Opus 5.5 defect tracking | `@spec-verifier` | **PASS (`#43` — APPROVED)** |
-| [docs/reviews/phase2-verification.md](reviews/phase2-verification.md) | Phase 2 independent Rust, Solidity, TLA+, DevSecOps & 2-vCPU Criterion benchmark verification report (Wave 2A PASS: 0 blockers/majors/minors) | `@rust-verifier` | **Wave 2A PASS (`#72`)** |
+| [docs/reviews/phase2-verification.md](reviews/phase2-verification.md) | Phase 2 independent Rust, Solidity, TLA+, DevSecOps, UI palette & 24-benchmark 2-vCPU Criterion verification report (**0 blockers/majors/minors**) | `@rust-verifier` | **FULL PASS (`#96`)** |
 | [docs/reviews/gpt62-technical-advisory.md](reviews/gpt62-technical-advisory.md) | Independent third-party technical architecture review by GPT-6.2-sol (`xhigh`): execution contract invariant, crate DAG, routing/saga/REVM/Creusot review & 10 mandatory failure cases | `@coordinator` (GPT-6.2-sol xhigh) | **Integrated & PASS (`#43`)** |
 | [docs/reviews/opus55-ux-personality-brief.md](reviews/opus55-ux-personality-brief.md) | Independent third-party visual personality & empirical Playwright/Chromium PaneloUI/SBB/Bencho/AffectUI design brief by Claude Opus 5.5 (`xhigh`): Mount geometry, Live-Wire neon blue, Ghost & Solid, Strata & CVD tokens | `@coordinator` (Claude Opus 5.5 xhigh) | **Integrated & PASS (`#43`)** |
-| [docs/reviews/palette-validator.py](reviews/palette-validator.py) | Automated numerical sRGB/Display-P3 + WCAG 2 + APCA Lc + Machado 2009 full-severity protanopia/deuteranopia/tritanopia palette validator | `@coordinator` (Claude Opus 5.5 xhigh) | **Integrated & PASS (`#43`)** |
+| [docs/reviews/opus55-ui-review-and-uisdk.md](reviews/opus55-ui-review-and-uisdk.md) | Second-pass Claude Opus 5.5 (`xhigh`) audit of UI specs `09`–`11` + `palette-validator.py` & live `ui-sdk.dev` Adopt/Adapt/Reject integration review | `@coordinator` (Claude Opus 5.5 xhigh) | **Reconciled & PASS (`#96`)** |
+| [docs/reviews/palette-validator.py](reviews/palette-validator.py) | Automated numerical sRGB/Display-P3 + WCAG 2 + APCA Lc + Machado 2009 palette validator (`--from-spec` / `tokens.css`, 60/60 in-gamut, 0 allow-lists) | `@ui-spec-reconciler` (`#82`) | **PASS (`#96`)** |
 
 ---
 
@@ -106,21 +107,26 @@ This index catalogs every architectural, research, planning, specification, veri
 
 ---
 
-## 8. Phase 2 Codebase, Solidity Guards, Formal Models, DevSecOps CI & Benchmarks (Wave 2A — **PASS `#72`**)
+## 8. Phase 2 Codebase, Solidity Guards, Formal Models, DevSecOps CI & Benchmarks (**FULL PASS `#96`**)
 
 | Canonical Path | Scope | Owner | Status |
 | :--- | :--- | :--- | :---: |
 | [Cargo.toml](../Cargo.toml), [clippy.toml](../clippy.toml), [rustfmt.toml](../rustfmt.toml), [deny.toml](../deny.toml), [.cargo/config.toml](../.cargo/config.toml) | Rust Edition 2024 / Resolver 3 workspace config, zero-`dyn`/zero-panic lints & license/custody firewall | `@rust-foundation` | **PASS (`#72`)** |
 | [xtask/Cargo.toml](../xtask/Cargo.toml) | Workspace guard CLI (`no-dyn`, `check-signer-isolation`, `verify-contracts`) | `@rust-foundation` | **PASS (`#72`)** |
-| [crates/hpm-kernel/Cargo.toml](../crates/hpm-kernel/Cargo.toml) | Pure `#![no_std]` Creusot-ready checked math, drain guard, flow-rewrite & schedule validators + Criterion bench | `@rust-foundation` | **PASS (`#72`)** |
-| [crates/hpm-domain/Cargo.toml](../crates/hpm-domain/Cargo.toml) | Closed enums (`Chain`, `AssetId`, `ProtocolId`, `Availability`), fixed `Known<T>`, UTF-8 safe `SourceSpan`, `DiagCode`, `RiskMandate`, JSON DTOs | `@rust-foundation` | **PASS (`#72`)** |
-| [crates/hpm-registry/Cargo.toml](../crates/hpm-registry/Cargo.toml) | Content-addressed `ContractRegistry` verifying 118 manifest contracts, 80 ABI SHA-256s & all 6 live proxy kinds + `E3033`/`E3034` | `@rust-foundation` | **PASS (`#72`)** |
-| [crates/hpm-execution-ir/Cargo.toml](../crates/hpm-execution-ir/Cargo.toml) | Typed SSA IR, deterministic `ActionGraph`, `BackendCapFlags`, `ProgramId` vs `ExecutionId` BLAKE3 canonicalization | `@rust-foundation` | **PASS (`#72`)** |
-| [crates/hpm-pool-state/Cargo.toml](../crates/hpm-pool-state/Cargo.toml) | RPC-free CSR hypergraph, SoA pool buffers, sparse tick pages, Roaring bitmaps, `rkyv` snapshots & crash-atomic `redb` journal + Criterion bench | `@rust-foundation` | **PASS (`#72`)** |
-| [crates/hpm-rpc/Cargo.toml](../crates/hpm-rpc/Cargo.toml) | Strict RPC-only `ErpcClient` (cluster/loopback allowlist + banned API host guard), EIP-1898 pinning, Multicall3 & AIMD `eth_getLogs` | `@rust-foundation` | **PASS (`#72`)** |
+| [crates/hpm-kernel/Cargo.toml](../crates/hpm-kernel/Cargo.toml) | Pure `#![no_std]` Creusot-ready checked math, drain guard, flow-rewrite & schedule validators + Criterion bench (16 tests) | `@rust-foundation` | **PASS (`#72`)** |
+| [crates/hpm-domain/Cargo.toml](../crates/hpm-domain/Cargo.toml) | Closed enums (`Chain`, `AssetId`, `ProtocolId`, `Availability`), fixed `Known<T>`, UTF-8 safe `SourceSpan`, `DiagCode`, `RiskMandate`, JSON DTOs (7 tests) | `@rust-foundation` | **PASS (`#72`)** |
+| [crates/hpm-registry/Cargo.toml](../crates/hpm-registry/Cargo.toml) | Content-addressed `ContractRegistry` verifying 118 manifest contracts, 80 ABI SHA-256s & all 6 live proxy kinds + `E3033`/`E3034` (6 tests) | `@rust-foundation` | **PASS (`#72`)** |
+| [crates/hpm-execution-ir/Cargo.toml](../crates/hpm-execution-ir/Cargo.toml) | Typed SSA IR, deterministic `ActionGraph`, `BackendCapFlags`, `ProgramId` vs `ExecutionId` BLAKE3 canonicalization (4 tests) | `@rust-foundation` | **PASS (`#72`)** |
+| [crates/hpm-pool-state/Cargo.toml](../crates/hpm-pool-state/Cargo.toml) | RPC-free CSR hypergraph, SoA pool buffers, sparse tick pages, Roaring bitmaps, `rkyv` snapshots & crash-atomic `redb` journal + Criterion bench (2 tests) | `@rust-foundation` | **PASS (`#72`)** |
+| [crates/hpm-rpc/Cargo.toml](../crates/hpm-rpc/Cargo.toml) | Strict RPC-only `ErpcClient` (cluster/loopback allowlist + banned API host guard), EIP-1898 pinning, Multicall3 & AIMD `eth_getLogs` (4 tests) | `@rust-foundation` | **PASS (`#72`)** |
+| [crates/hpm-hcl/Cargo.toml](../crates/hpm-hcl/Cargo.toml) | `hcl-edit` CST parser w/ multi-block recovery, pure typed Stage-0 evaluator (zero Rhai), `FC-04` (`E3020`/`E3023`), SSA lowering & 100-pos Criterion bench (28 tests) | `@rust-hcl-compiler` | **PASS (`#96`)** |
+| [crates/hpm-flow/Cargo.toml](../crates/hpm-flow/Cargo.toml) | 250+ pos Terraform-style DAG, 5 optimization passes (`FC-06` witness netting, swap merge, dual async modes) & Criterion bench (21 tests) | `@rust-flow-lowering` | **PASS (`#96`)** |
+| [crates/hpm-lowering/Cargo.toml](../crates/hpm-lowering/Cargo.toml) | Pre-REVM concrete emitters (Weiroll `FC-03`, Makina `MediciV1`/`MakinaCoreV2`, Multicall3, RawCalldata), `ExecutionId` sealing (`FC-01`) & Criterion bench (15 tests) | `@rust-flow-lowering` | **PASS (`#96`)** |
+| [crates/hpm-sim/Cargo.toml](../crates/hpm-sim/Cargo.toml) | 100% local `revm =42.0.1` + `base-common-evm 1.4.2` Mainnet+Base (`FC-08`), `OfflineWitnessDb`/`ErpcForkDb`, Safe `MODULE_FAILURE_SIG`, 7 guards (`FC-02`/`FC-10`) & bench (12 tests) | `@rust-sim-accounting` | **PASS (`#96`)** |
+| [crates/hpm-accounting/Cargo.toml](../crates/hpm-accounting/Cargo.toml) | Unique custody-root Claim Graph (`FC-09`), recursive `PortfolioSnapshot`, Dual Valuation, general historical TWR/MWR/lots/CSV (0 held-out addresses) & 500-pos/365d bench (10 tests) | `@rust-sim-accounting` | **PASS (`#96`)** |
 | [contracts/foundry.toml](../contracts/foundry.toml), [HpmPostConditionGuard.sol](../contracts/src/HpmPostConditionGuard.sol), [HpmPostConditionGuard.t.sol](../contracts/test/HpmPostConditionGuard.t.sol) | Stateless on-chain post-condition guard (`6,030 B`) + 23 Foundry unit/fuzz tests (0 `vm.prank`, `FC-02`/`FC-10`/`TM-15`) | `@sol-devsecops-builder` | **PASS (`#72`)** |
 | [verification/tla/CrossChainSaga.tla](../verification/tla/CrossChainSaga.tla), [CrossChainSaga.cfg](../verification/tla/CrossChainSaga.cfg), [README.md](../verification/tla/README.md) | Formal TLA+ durable cross-chain settlement saga (`FC-07`, TLC `v1.7.4`: 726,388 distinct states, 0 errors across 8 safety invariants) | `@sol-devsecops-builder` | **PASS (`#72`)** |
 | [.github/workflows/ci.yml](../.github/workflows/ci.yml), [evm-security.yml](../.github/workflows/evm-security.yml), [.gitleaks.toml](../.gitleaks.toml) | Production CI (6 jobs) & EVM DevSecOps security pipeline (7 jobs: Gitleaks, SHA-256/Cosign Opengrep `v2.1.0`, Slither, audit/deny, Trivy, kubeconform, TLC) | `@sol-devsecops-builder` | **PASS (`#72`)** |
-| [hpm-rust-security.yaml](../.opengrep/rules/hpm-rust-security.yaml), [hpm-solidity-security.yaml](../.opengrep/rules/hpm-solidity-security.yaml), [hpm-web-guards.yaml](../.opengrep/rules/hpm-web-guards.yaml) | 23 validated Opengrep SAST rules (0 findings across repo; bans `vm.prank` in fork proofs, Weiroll raw-data, hardcoded held-out addresses, etc.) | `@sol-devsecops-builder` | **PASS (`#72`)** |
-| [scripts/verify-palette.sh](../scripts/verify-palette.sh) | Executable fail-closed **Glacier Ledger** WCAG/APCA/Machado-2009 palette verification script | `@sol-devsecops-builder` | **PASS (`#72`)** |
-| [bench/Dockerfile](../bench/Dockerfile), [bench/run-2vcpu.sh](../bench/run-2vcpu.sh) | Reproducible 2-vCPU pinned Criterion benchmark harness (`docker --cpus=2` / `taskset -c 0,1`) emitting JSON + PR Markdown tables | `@sol-devsecops-builder` | **PASS (`#72`)** |
+| [hpm-rust-security.yaml](../.opengrep/rules/hpm-rust-security.yaml), [hpm-solidity-security.yaml](../.opengrep/rules/hpm-solidity-security.yaml), [hpm-web-guards.yaml](../.opengrep/rules/hpm-web-guards.yaml) | 23 validated Opengrep SAST rules (0 findings across 114 repo files; bans `vm.prank` in fork proofs, Weiroll raw-data, hardcoded held-out addresses, etc.) | `@sol-devsecops-builder` | **PASS (`#96`)** |
+| [scripts/verify-palette.sh](../scripts/verify-palette.sh) | Executable fail-closed **Glacier Ledger** WCAG/APCA/Machado-2009 palette verification script (60/60 sRGB in-gamut, 0 violations) | `@ui-spec-reconciler` | **PASS (`#96`)** |
+| [bench/Dockerfile](../bench/Dockerfile), [bench/run-2vcpu.sh](../bench/run-2vcpu.sh) | Reproducible 2-vCPU pinned Criterion benchmark harness (`docker --cpus=2` / `taskset -c 0,1`) — 24/24 Phase 2 benchmarks verified | `@sol-devsecops-builder` | **PASS (`#96`)** |
