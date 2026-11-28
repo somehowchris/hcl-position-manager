@@ -1,113 +1,46 @@
 #!/usr/bin/env bash
-# Fail-closed verification gate for the Glacier Ledger OKLCH/WCAG/CVD color system.
-# Invokes docs/reviews/palette-validator.py and enforces minimum contrast & CVD thresholds.
+# Fail-closed verification gate for the Glacier Ledger OKLCH/WCAG/APCA/CVD color system.
+# Zero out-of-gamut allow-lists. Validates SPEC-10's embedded tokens.css (and apps/web/src/styles/tokens.css
+# automatically once Phase 4 lands), plus structured --json output parity.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 VALIDATOR="${REPO_ROOT}/docs/reviews/palette-validator.py"
+SPEC10="${REPO_ROOT}/docs/specs/10-ui-ux-design-system.md"
+WEB_TOKENS="${REPO_ROOT}/apps/web/src/styles/tokens.css"
 
 if [[ ! -f "${VALIDATOR}" ]]; then
   echo "ERROR: Missing palette validator at ${VALIDATOR}" >&2
   exit 1
 fi
 
-OUTPUT="$(python3 "${VALIDATOR}")"
-printf '%s\n' "${OUTPUT}"
+if [[ ! -f "${SPEC10}" ]]; then
+  echo "ERROR: Missing SPEC-10 at ${SPEC10}" >&2
+  exit 1
+fi
 
-# Fail-closed quantitative assertions over palette-validator.py output.
-python3 - "${OUTPUT}" <<'PY'
-import re
-import sys
+# 1. Validate canonical tokens extracted directly from SPEC-10 §3.5 tokens.css (with parity check)
+python3 "${VALIDATOR}" --check --check-parity --from-spec "${SPEC10}"
 
-output = sys.argv[1]
-errors: list[str] = []
+# 2. Verify structured --json output parses cleanly with zero violations
+python3 "${VALIDATOR}" --check --check-parity --json --from-spec "${SPEC10}" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+status = data["status"]
+violations = data["violations"]
+assert status == "pass", f"Expected status=pass, got {status}"
+assert violations == [], f"Unexpected violations: {violations}"
+for scheme in ("light", "dark"):
+    tokens = data["themes"][scheme]["tokens"]
+    assert len(tokens) == 30, f"Expected 30 tokens in {scheme}, got {len(tokens)}"
+    assert all(t["in_gamut"] for t in tokens.values()), f"Out-of-gamut token found in {scheme}"
+print("OK: Structured --json output verified (60/60 sRGB in-gamut tokens, 0 violations).")
+'
 
-sections = re.split(r"^=== (light|dark) ===$", output, flags=re.MULTILINE)
-if len(sections) < 5:
-    errors.append("Expected both '=== light ===' and '=== dark ===' sections in palette output")
-
-theme_blocks: dict[str, str] = {}
-for idx in range(1, len(sections) - 1, 2):
-    theme_blocks[sections[idx]] = sections[idx + 1]
-
-for theme in ("light", "dark"):
-    if theme not in theme_blocks:
-        errors.append(f"Missing theme section: {theme}")
-        continue
-    block = theme_blocks[theme]
-
-    # 1. Gamut check: allow only the single documented research-baseline token
-    #    light.signal-ink (C=0.130) that SPEC-10 §3.1 clamped to C=0.125 in tokens.css.
-    for line in block.splitlines():
-        if "OUT-OF-GAMUT" in line:
-            tok = line.split()[0]
-            if not (theme == "light" and tok == "signal-ink"):
-                errors.append(f"[{theme}] Unexpected OUT-OF-GAMUT token: {line.strip()}")
-
-    # 2. Text contrast check: every text token MUST be >= 4.50:1 on canvas, surface, well, and own wash.
-    in_text = False
-    in_marks = False
-    in_key_cvd = False
-    text_checks = 0
-    mark_checks = 0
-    cvd_checks = 0
-
-    for line in block.splitlines():
-        s = line.strip()
-        if s.startswith("-- text contrast"):
-            in_text, in_marks, in_key_cvd = True, False, False
-            continue
-        if s.startswith("-- non-text marks"):
-            in_text, in_marks, in_key_cvd = False, True, False
-            continue
-        if s.startswith("-- CVD pairwise"):
-            in_text, in_marks, in_key_cvd = False, False, False
-            continue
-        if s.startswith("-- key pairs under CVD"):
-            in_text, in_marks, in_key_cvd = False, False, True
-            continue
-
-        if in_text and s:
-            tok = s.split()[0]
-            for bg, val_str in re.findall(r"([a-z0-9-]+):\s*([0-9]+\.[0-9]+)", s):
-                val = float(val_str)
-                text_checks += 1
-                if val < 4.50:
-                    errors.append(f"[{theme}] Text contrast FAIL: {tok} on {bg} = {val:.2f} (< 4.50)")
-
-        elif in_marks and s:
-            tok = s.split()[0]
-            # Per SPEC-10 §3.1/§3.3 & SPEC-11 B3, hairline is decorative and light
-            # signal-core / saffron-mark require mandatory ink-grade outlines.
-            if tok == "hairline" or (theme == "light" and tok in ("signal-core", "saffron-mark")):
-                continue
-            for bg, val_str in re.findall(r"([a-z0-9-]+):\s*([0-9]+\.[0-9]+)", s):
-                val = float(val_str)
-                mark_checks += 1
-                if val < 3.00:
-                    errors.append(f"[{theme}] Non-text mark contrast FAIL: {tok} on {bg} = {val:.2f} (< 3.00)")
-
-        elif in_key_cvd and s:
-            pair = " ".join(s.split()[:3])
-            for mode, val_str in re.findall(r"(normal|protan|deutan|tritan):\s*([0-9]+\.[0-9]+)", s):
-                val = float(val_str)
-                cvd_checks += 1
-                if val < 0.090:
-                    errors.append(f"[{theme}] Key CVD separation FAIL: {pair} ({mode}) = {val:.3f} (< 0.090)")
-
-    if text_checks < 24:
-        errors.append(f"[{theme}] Insufficient text contrast checks parsed ({text_checks})")
-    if mark_checks < 10:
-        errors.append(f"[{theme}] Insufficient non-text mark checks parsed ({mark_checks})")
-    if cvd_checks < 20:
-        errors.append(f"[{theme}] Insufficient key CVD checks parsed ({cvd_checks})")
-
-if errors:
-    print("\nPALETTE VERIFICATION FAILED:", file=sys.stderr)
-    for err in errors:
-        print(f"  - {err}", file=sys.stderr)
-    sys.exit(1)
-
-print("\nOK: Glacier Ledger palette passed all WCAG AA (>=4.5:1), non-text (>=3.0:1), and Machado-2009 CVD (>=0.090) checks.")
-PY
+# 3. Once Phase 4 creates apps/web/src/styles/tokens.css, validate the live CSS file directly too
+if [[ -f "${WEB_TOKENS}" ]]; then
+  echo ""
+  echo "Validating live Phase 4 tokens.css at ${WEB_TOKENS}..."
+  python3 "${VALIDATOR}" --check "${WEB_TOKENS}"
+fi
