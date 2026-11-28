@@ -58,6 +58,12 @@ pub struct ContractEntry {
     /// Optional `0x`-prefixed `keccak256` hash of runtime bytecode at `implementation`.
     #[serde(default)]
     pub implementation_codehash: Option<String>,
+    /// Optional EIP-55 checksummed EIP-1967 beacon contract address (when `proxy_kind == Eip1967Beacon`).
+    #[serde(default)]
+    pub beacon_address: Option<String>,
+    /// Optional `0x`-prefixed `keccak256` hash of runtime bytecode at `beacon_address`.
+    #[serde(default)]
+    pub beacon_codehash: Option<String>,
     /// Block number at which bytecode and proxy slots were live-verified.
     pub verified_at_block: u64,
     /// RPC endpoint used during development-time manifest verification.

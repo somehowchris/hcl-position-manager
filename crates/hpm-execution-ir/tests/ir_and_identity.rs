@@ -92,6 +92,7 @@ fn action_graph_topo_order_and_cycle_rejection() {
             provenance: AvailabilityProvenance::in_tx(BatchId(0)),
             execution_target: Some(ExecutionTarget::Weiroll),
             batch_id: Some(BatchId(0)),
+            produced_boundary: None,
             effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
             custody: Some(CustodyDomain {
                 chain: Chain::Base,
@@ -140,6 +141,7 @@ fn action_graph_topo_order_and_cycle_rejection() {
             provenance: AvailabilityProvenance::in_tx(BatchId(0)),
             execution_target: Some(ExecutionTarget::Weiroll),
             batch_id: Some(BatchId(0)),
+            produced_boundary: None,
             effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
             custody: None,
             resources: smallvec![],
@@ -177,6 +179,7 @@ fn action_graph_topo_order_breaks_ties_by_smallest_node_id() {
         provenance: AvailabilityProvenance::in_tx(BatchId(0)),
         execution_target: Some(ExecutionTarget::Weiroll),
         batch_id: Some(BatchId(0)),
+        produced_boundary: None,
         effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
         custody: None,
         resources: smallvec![],
@@ -278,6 +281,7 @@ fn program_id_ignores_spans_and_execution_id_catches_single_byte_tampering() {
         provenance: AvailabilityProvenance::in_tx(BatchId(0)),
         execution_target: Some(ExecutionTarget::Weiroll),
         batch_id: Some(BatchId(0)),
+        produced_boundary: None,
         effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
         custody: None,
         resources: smallvec![],
@@ -401,6 +405,7 @@ fn program_id_commits_execution_target_batch_id_and_order_independent_provenance
                     provenance: prov.clone(),
                     execution_target: Some(target),
                     batch_id: Some(batch),
+                    produced_boundary: None,
                     effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
                     custody: None,
                     resources: smallvec![],
@@ -462,6 +467,7 @@ fn action_graph_multi_return_abi_allocates_one_value_id_per_slot_with_aliases() 
             provenance: AvailabilityProvenance::in_tx(BatchId(0)),
             execution_target: Some(ExecutionTarget::Weiroll),
             batch_id: Some(BatchId(0)),
+            produced_boundary: None,
             effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
             custody: None,
             resources: smallvec![],
@@ -512,4 +518,223 @@ fn action_graph_multi_return_abi_allocates_one_value_id_per_slot_with_aliases() 
         graph.alias_output(nid, "x", vy),
         Err(IrError::ConflictingOutputAlias { .. })
     ));
+}
+
+#[test]
+fn produced_boundary_and_abi_type_commit_into_program_id() {
+    let make_bridge_prog = |produced: Option<BoundaryId>, abi_ty: Option<&str>| -> ProgramIr {
+        let mut g = ActionGraph::new();
+        let nid = g
+            .push_node(IrNode {
+                id: NodeId(0),
+                label: "bridge_weth".to_owned(),
+                chain: Chain::EthereumMainnet,
+                op: IrOp::ContractCall {
+                    target: address!("1111111111111111111111111111111111111111"),
+                    selector: Some([0xaa, 0xbb, 0xcc, 0xdd]),
+                },
+                inputs: smallvec![],
+                outputs: smallvec![],
+                stage: Stage::Transaction,
+                availability: Availability::InTx(BatchId(0)),
+                provenance: AvailabilityProvenance::in_tx(BatchId(0)),
+                execution_target: Some(ExecutionTarget::Weiroll),
+                batch_id: Some(BatchId(0)),
+                produced_boundary: produced,
+                effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
+                custody: None,
+                resources: smallvec![],
+                entitlements: smallvec![],
+                source_span: None,
+            })
+            .unwrap();
+        let vid = g
+            .push_abi_output_typed(
+                nid,
+                0,
+                Some("small"),
+                IrType::Uint256,
+                abi_ty,
+                Stage::Transaction,
+                AvailabilityProvenance::in_tx(BatchId(0)),
+            )
+            .unwrap();
+        assert_eq!(g.get_value(vid).unwrap().abi_type.as_deref(), abi_ty);
+        ProgramIr::new(g, B256::repeat_byte(0xAA))
+    };
+
+    let p_none = make_bridge_prog(None, Some("uint8"));
+    let p_b1 = make_bridge_prog(Some(BoundaryId(1)), Some("uint8"));
+    let p_tuple = make_bridge_prog(Some(BoundaryId(1)), Some("(address,uint96)"));
+    assert_ne!(p_none.compute_program_id(), p_b1.compute_program_id());
+    assert_ne!(p_b1.compute_program_id(), p_tuple.compute_program_id());
+}
+
+#[test]
+fn beacon_pins_and_checks_digest_commit_into_execution_id() {
+    // 1. PostConditionCommitment::compute_checks_digest is deterministic and tamper-evident.
+    let d1 = PostConditionCommitment::compute_checks_digest(&[0x01, 0x02, 0x03, 0x04]);
+    let d2 = PostConditionCommitment::compute_checks_digest(&[0x01, 0x02, 0x03, 0x05]);
+    assert_ne!(d1, B256::ZERO);
+    assert_ne!(d1, d2);
+
+    // 2. SealedProxyExpectation::Eip1967Beacon MUST pin BOTH beacon address and beacon codehash!
+    let mut bundle = sample_sealed_bundle(hpm_domain::ProgramId(B256::repeat_byte(0x11)));
+    bundle.sealed_code_pins = vec![SealedCodePin {
+        address: address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
+        expected_runtime_codehash: B256::repeat_byte(0x44),
+        invoked_selectors: vec![],
+        proxy: SealedProxyExpectation::Eip1967Beacon {
+            expected_beacon_address: None,
+            expected_beacon_codehash: Some(B256::repeat_byte(0x66)),
+            expected_impl_address: Some(address!("3333333333333333333333333333333333333333")),
+            expected_impl_codehash: B256::repeat_byte(0x55),
+        },
+    }];
+    assert!(matches!(
+        bundle.validate_sealed_invariants(),
+        Err(IrError::InvalidSealedBundle(_))
+    ));
+
+    bundle.sealed_code_pins = vec![SealedCodePin {
+        address: address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
+        expected_runtime_codehash: B256::repeat_byte(0x44),
+        invoked_selectors: vec![],
+        proxy: SealedProxyExpectation::Eip1967Beacon {
+            expected_beacon_address: Some(address!("2222222222222222222222222222222222222222")),
+            expected_beacon_codehash: None,
+            expected_impl_address: Some(address!("3333333333333333333333333333333333333333")),
+            expected_impl_codehash: B256::repeat_byte(0x55),
+        },
+    }];
+    assert!(matches!(
+        bundle.validate_sealed_invariants(),
+        Err(IrError::InvalidSealedBundle(_))
+    ));
+
+    bundle.sealed_code_pins = vec![SealedCodePin {
+        address: address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
+        expected_runtime_codehash: B256::repeat_byte(0x44),
+        invoked_selectors: vec![],
+        proxy: SealedProxyExpectation::Eip1967Beacon {
+            expected_beacon_address: Some(address!("2222222222222222222222222222222222222222")),
+            expected_beacon_codehash: Some(B256::repeat_byte(0x66)),
+            expected_impl_address: Some(address!("3333333333333333333333333333333333333333")),
+            expected_impl_codehash: B256::repeat_byte(0x55),
+        },
+    }];
+    assert!(bundle.validate_sealed_invariants().is_ok());
+    let exec_1 = bundle.compute_execution_id();
+    if let Some(pin) = bundle.sealed_code_pins.first_mut() {
+        pin.proxy = SealedProxyExpectation::Eip1967Beacon {
+            expected_beacon_address: Some(address!("2222222222222222222222222222222222222222")),
+            expected_beacon_codehash: Some(B256::repeat_byte(0x67)),
+            expected_impl_address: Some(address!("3333333333333333333333333333333333333333")),
+            expected_impl_codehash: B256::repeat_byte(0x55),
+        };
+    }
+    assert_ne!(exec_1, bundle.compute_execution_id());
+}
+
+#[test]
+fn zero_alloc_alias_lookup_handles_bounds_and_multiple_producers() {
+    let mut g = ActionGraph::new();
+    let make_node = |label: &str| IrNode {
+        id: NodeId(0),
+        label: label.to_owned(),
+        chain: Chain::Base,
+        op: IrOp::ConstLiteral {
+            canonical_bytes: vec![1],
+        },
+        inputs: smallvec![],
+        outputs: smallvec![],
+        stage: Stage::Const,
+        availability: Availability::Const,
+        provenance: AvailabilityProvenance::const_empty(),
+        execution_target: None,
+        batch_id: None,
+        produced_boundary: None,
+        effects: EffectSet::from_bits(EffectSet::PURE),
+        custody: None,
+        resources: smallvec![],
+        entitlements: smallvec![],
+        source_span: None,
+    };
+    let n0 = g.push_node(make_node("a")).unwrap();
+    let n1 = g.push_node(make_node("b")).unwrap();
+    let v0 = g
+        .push_abi_output(
+            n0,
+            0,
+            Some("mid"),
+            IrType::Uint256,
+            Stage::Const,
+            AvailabilityProvenance::const_empty(),
+        )
+        .unwrap();
+    let v1 = g
+        .push_abi_output(
+            n1,
+            0,
+            Some("mid"),
+            IrType::Uint256,
+            Stage::Const,
+            AvailabilityProvenance::const_empty(),
+        )
+        .unwrap();
+    assert_eq!(g.resolve_output_alias(n0, "0"), Some(v0));
+    assert_eq!(g.resolve_output_alias(n0, "mid"), Some(v0));
+    assert_eq!(g.resolve_output_alias(n0, "aaa"), None);
+    assert_eq!(g.resolve_output_alias(n0, "zzz"), None);
+    assert_eq!(g.resolve_output_alias(n1, "mid"), Some(v1));
+    assert_eq!(g.resolve_output_alias(NodeId(99), "mid"), None);
+}
+
+#[test]
+fn sorted_fast_path_matches_unsorted_canonical_execution_id() {
+    let mut sorted = sample_sealed_bundle(hpm_domain::ProgramId(B256::repeat_byte(0x22)));
+    let f1 = SealedDiamondFacetPin {
+        selector: [0x11, 0x11, 0x11, 0x11],
+        expected_facet_address: address!("1000000000000000000000000000000000000001"),
+        expected_facet_codehash: B256::repeat_byte(0x31),
+    };
+    let f2 = SealedDiamondFacetPin {
+        selector: [0x22, 0x22, 0x22, 0x22],
+        expected_facet_address: address!("2000000000000000000000000000000000000002"),
+        expected_facet_codehash: B256::repeat_byte(0x32),
+    };
+    let pin_a = SealedCodePin {
+        address: address!("1000000000000000000000000000000000000001"),
+        expected_runtime_codehash: B256::repeat_byte(0x41),
+        invoked_selectors: vec![[0x11, 0x11, 0x11, 0x11], [0x22, 0x22, 0x22, 0x22]],
+        proxy: SealedProxyExpectation::Eip2535Diamond {
+            selector_facets: vec![f1, f2],
+        },
+    };
+    let pin_b = SealedCodePin {
+        address: address!("2000000000000000000000000000000000000002"),
+        expected_runtime_codehash: B256::repeat_byte(0x42),
+        invoked_selectors: vec![[0x33, 0x33, 0x33, 0x33]],
+        proxy: SealedProxyExpectation::None,
+    };
+    sorted.required_boundaries = vec![BoundaryId(1), BoundaryId(3)];
+    sorted.sealed_code_pins = vec![pin_a.clone(), pin_b.clone()];
+
+    let mut unsorted = sorted.clone();
+    unsorted.required_boundaries = vec![BoundaryId(3), BoundaryId(1), BoundaryId(3)];
+    let mut pin_a_unsorted = pin_a;
+    pin_a_unsorted.invoked_selectors = vec![
+        [0x22, 0x22, 0x22, 0x22],
+        [0x11, 0x11, 0x11, 0x11],
+        [0x22, 0x22, 0x22, 0x22],
+    ];
+    pin_a_unsorted.proxy = SealedProxyExpectation::Eip2535Diamond {
+        selector_facets: vec![f2, f1, f2],
+    };
+    unsorted.sealed_code_pins = vec![pin_b, pin_a_unsorted];
+
+    assert_eq!(
+        sorted.compute_execution_id(),
+        unsorted.compute_execution_id()
+    );
 }

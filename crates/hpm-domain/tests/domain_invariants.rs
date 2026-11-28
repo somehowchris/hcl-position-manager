@@ -5,11 +5,12 @@ use std::collections::{BTreeSet, HashSet};
 use alloy_primitives::{Address, B256, U256, address};
 use hpm_domain::{
     AfterReceipt, AssetId, AssetKind, Availability, AvailabilityJoinError, AvailabilityProvenance,
-    BatchId, BorrowAuthority, BoundaryId, Bps, CanonicalWriter, Chain, DiagCode, Diagnostic,
-    DiagnosticEnvelope, DomainError, EffectSet, FileId, Health, HealthBand, InTx, Known, LineCol,
-    MandateMode, MetamorphicPolicy, ProtocolId, Quantity, Ratio, RawCalldataPolicy, RiskMandate,
-    RuntimeBinding, SCHEMA_VERSION, SnapshotId, SourceFile, SourceSpan, Stage, StaleRejectError,
-    StringPool, UnavailableReason, UnixMs, UnknownReason, UnsupportedReason, parse_eip55_address,
+    BatchId, BlockRef, BorrowAuthority, BoundaryId, Bps, CanonicalWriter, Chain, DiagCode,
+    Diagnostic, DiagnosticEnvelope, DomainError, EffectSet, FileId, Health, HealthBand, InTx,
+    Known, LineCol, MandateMode, MetamorphicPolicy, ProtocolId, Quantity, Ratio, RawCalldataPolicy,
+    RiskMandate, RuntimeBinding, SCHEMA_VERSION, SimulationCertificate, SnapshotId, SourceFile,
+    SourceSpan, Stage, StaleRejectError, StringPool, UnavailableReason, UnixMs, UnknownReason,
+    UnsupportedReason, parse_eip55_address,
 };
 use hpm_kernel::Rounding;
 
@@ -369,4 +370,47 @@ fn availability_provenance_join_is_commutative_and_retains_full_union() {
             second: BatchId(4),
         }
     );
+}
+
+#[test]
+fn simulation_certificate_cryptographically_binds_execution_id_and_approval_digest() {
+    let block_ref = BlockRef {
+        chain: Chain::EthereumMainnet,
+        number: 22_000_000,
+        hash: B256::repeat_byte(0x11),
+        parent_hash: B256::repeat_byte(0x10),
+        state_root: B256::repeat_byte(0x22),
+        timestamp: 1_795_000_000,
+    };
+    let exec_a = B256::repeat_byte(0xAA);
+    let exec_b = B256::repeat_byte(0xBB);
+    let mandate = B256::repeat_byte(0xCC);
+    let evidence = B256::repeat_byte(0xDD);
+    let expiry = 1_795_000_600;
+
+    let cert =
+        SimulationCertificate::new_authenticated(exec_a, block_ref, mandate, expiry, evidence);
+    let trusted_digest = cert.approval_digest;
+    assert_eq!(cert.compute_authenticated_digest(), trusted_digest);
+    assert!(cert.verify_authenticated_binding(exec_a, trusted_digest));
+    assert!(cert.verify_against_metadata(exec_a, trusted_digest, block_ref, mandate, expiry));
+
+    // Serde round-trip preserves binding verbatim.
+    let json = serde_json::to_string(&cert).unwrap();
+    let decoded: SimulationCertificate = serde_json::from_str(&json).unwrap();
+    assert!(decoded.verify_authenticated_binding(exec_a, trusted_digest));
+
+    // FC-01 forgery: swapping execution_id while keeping trusted approval_digest MUST FAIL!
+    let mut forged = decoded.clone();
+    forged.execution_id = exec_b;
+    assert!(!forged.verify_authenticated_binding(exec_b, trusted_digest));
+
+    // Tampering block_ref, mandate_hash, expiry, or zeroing simulation_outcome_digest MUST FAIL!
+    let mut bad_expiry = decoded.clone();
+    bad_expiry.expires_at_unix_secs = expiry + 1;
+    assert!(!bad_expiry.verify_authenticated_binding(exec_a, trusted_digest));
+
+    let mut zero_evidence = decoded;
+    zero_evidence.simulation_outcome_digest = B256::ZERO;
+    assert!(!zero_evidence.verify_authenticated_binding(exec_a, trusted_digest));
 }

@@ -300,6 +300,83 @@ pub fn scan_evm_bytecode_for_selfdestruct(runtime_bytecode: &[u8]) -> bool {
     false
 }
 
+/// Verifies the live intermediate EIP-1967 Beacon contract's runtime bytecode against its pinned
+/// `(expected_beacon_address, expected_beacon_codehash)` (`FC-02`).
+///
+/// Enforces non-zero beacon address, non-empty expected codehash, non-empty runtime bytecode,
+/// non-EIP-7702 delegation, CREATE2 `SELFDESTRUCT` scan (`E3033`), and exact `keccak256` match
+/// (`E3032`).
+///
+/// # Errors
+///
+/// Returns [`RegistryError::VerificationFailed`] (`E3032`, `E3033`, or `E3034`) on any mismatch.
+pub fn verify_beacon_runtime_bytecode(
+    proxy_address: Address,
+    observed_beacon_address: Address,
+    expected_beacon_address: Address,
+    expected_beacon_codehash: B256,
+    beacon_runtime_bytecode: &[u8],
+    metamorphic_policy: MetamorphicPolicy,
+) -> Result<B256, RegistryError> {
+    if expected_beacon_address.is_zero() || observed_beacon_address.is_zero() {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: proxy_address,
+            detail: "EIP-1967 Beacon address must be non-zero".to_owned(),
+        });
+    }
+    if observed_beacon_address != expected_beacon_address {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: proxy_address,
+            detail: format!(
+                "EIP-1967 Beacon address mismatch: expected {expected_beacon_address}, observed {observed_beacon_address}"
+            ),
+        });
+    }
+    if is_empty_or_zero_codehash(expected_beacon_codehash) {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: proxy_address,
+            detail: format!(
+                "expected EIP-1967 Beacon codehash {expected_beacon_codehash} is zero or empty-bytecode hash"
+            ),
+        });
+    }
+    if beacon_runtime_bytecode.is_empty() {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: observed_beacon_address,
+            detail: format!("EIP-1967 Beacon {observed_beacon_address} has empty runtime bytecode"),
+        });
+    }
+    if let Some(delegate) = extract_eip7702_delegate(beacon_runtime_bytecode) {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3034,
+            address: observed_beacon_address,
+            detail: format!(
+                "EIP-1967 Beacon {observed_beacon_address} has unexpected EIP-7702 delegation to {delegate}"
+            ),
+        });
+    }
+    check_metamorphic(
+        observed_beacon_address,
+        beacon_runtime_bytecode,
+        metamorphic_policy,
+    )?;
+    let actual_hash = keccak256(beacon_runtime_bytecode);
+    if actual_hash != expected_beacon_codehash {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: proxy_address,
+            detail: format!(
+                "EIP-1967 Beacon {observed_beacon_address} codehash mismatch: expected {expected_beacon_codehash}, observed {actual_hash}"
+            ),
+        });
+    }
+    Ok(actual_hash)
+}
+
 /// Verifies live runtime bytecode, CREATE2 `SELFDESTRUCT` guard (`E3033`), unexpected EIP-7702
 /// delegation guard (`E3034`), and all 6 live proxy verification modes (`E3031`/`E3032`).
 ///

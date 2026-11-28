@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use alloy_json_abi::JsonAbi;
 use alloy_primitives::{Address, B256};
@@ -11,6 +12,8 @@ use hpm_domain::{
     AbiId, Chain, ChainId, ContractId, DiagCode, DomainError, ProtocolArchetype,
     parse_eip55_address,
 };
+use serde::Deserialize;
+use serde::de::{IgnoredAny, IntoDeserializer};
 use sha2::{Digest, Sha256};
 
 use crate::manifest::{ContractEntry, ManifestFile};
@@ -148,6 +151,10 @@ pub struct VerifiedContract {
     pub implementation: Option<Address>,
     /// Pinned `keccak256` of runtime bytecode at `implementation` (if single-impl proxy).
     pub implementation_codehash: Option<B256>,
+    /// Optional EIP-1967 beacon contract address (when `proxy_kind == ProxyKind::Eip1967Beacon`).
+    pub beacon_address: Option<Address>,
+    /// Optional pinned `keccak256` of runtime bytecode at `beacon_address`.
+    pub beacon_codehash: Option<B256>,
     /// Block height at which the manifest entry was verified (`0` for ad-hoc refs).
     pub verified_at_block: u64,
     /// Parsed `alloy_json_abi::JsonAbi`.
@@ -155,6 +162,12 @@ pub struct VerifiedContract {
 }
 
 impl VerifiedContract {
+    /// Zero-clone reference to the parsed [`JsonAbi`].
+    #[must_use]
+    pub const fn abi_ref(&self) -> &JsonAbi {
+        &self.abi
+    }
+
     /// Derives the mandatory fail-closed [`ProxyVerificationMode`] required by this manifest
     /// contract record (never silently substituting `B256::ZERO` for missing implementation hashes).
     ///
@@ -323,6 +336,85 @@ impl VerifiedContract {
             }),
         }
     }
+
+    /// Validates intermediate EIP-1967 Beacon identity pins against this manifest record (`FC-02`).
+    ///
+    /// For [`ProxyKind::Eip1967Beacon`], requires BOTH non-zero `expected_beacon_address` and
+    /// non-empty `expected_beacon_codehash`, and verifies they agree with `self.beacon_address` /
+    /// `self.beacon_codehash` whenever pinned in the manifest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError::VerificationFailed`] with [`DiagCode::E3032`] if required beacon
+    /// pins are missing, zero/empty, or contradict manifest metadata.
+    pub fn validate_beacon_pin(
+        &self,
+        expected_beacon_address: Option<Address>,
+        expected_beacon_codehash: Option<B256>,
+    ) -> Result<(), RegistryError> {
+        if self.proxy_kind != ProxyKind::Eip1967Beacon {
+            return Ok(());
+        }
+        let Some(beacon_addr) = expected_beacon_address else {
+            return Err(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: self.address,
+                detail: format!(
+                    "Beacon proxy {} requires pinned beacon_address (FC-02)",
+                    self.id
+                ),
+            });
+        };
+        if beacon_addr.is_zero() {
+            return Err(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: self.address,
+                detail: format!("Beacon proxy {} has zero beacon_address", self.id),
+            });
+        }
+        let Some(beacon_hash) = expected_beacon_codehash else {
+            return Err(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: self.address,
+                detail: format!(
+                    "Beacon proxy {} requires pinned beacon_codehash (FC-02)",
+                    self.id
+                ),
+            });
+        };
+        if is_empty_or_zero_codehash(beacon_hash) {
+            return Err(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: self.address,
+                detail: format!("Beacon proxy {} has zero or empty beacon_codehash", self.id),
+            });
+        }
+        if let Some(manifest_beacon) = self.beacon_address
+            && beacon_addr != manifest_beacon
+        {
+            return Err(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: self.address,
+                detail: format!(
+                    "Beacon proxy {} beacon_address {beacon_addr} != manifest {manifest_beacon}",
+                    self.id
+                ),
+            });
+        }
+        if let Some(manifest_hash) = self.beacon_codehash
+            && beacon_hash != manifest_hash
+        {
+            return Err(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: self.address,
+                detail: format!(
+                    "Beacon proxy {} beacon_codehash {beacon_hash} != manifest {manifest_hash}",
+                    self.id
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// In-memory content-addressed contract & ABI registry loaded from `contracts/manifest.toml`.
@@ -332,7 +424,7 @@ pub struct ContractRegistry {
     verified_blocks: BTreeMap<ChainId, u64>,
     contracts_by_id: BTreeMap<ContractId, VerifiedContract>,
     contracts_by_addr: BTreeMap<(ChainId, Address), ContractId>,
-    abis_by_id: BTreeMap<String, (B256, JsonAbi)>,
+    abis_by_id: BTreeMap<String, (B256, Arc<JsonAbi>)>,
 }
 
 impl ContractRegistry {
@@ -376,8 +468,8 @@ impl ContractRegistry {
             verified_blocks.insert(ChainId(id), block_num);
         }
 
-        let mut abis_by_id: BTreeMap<String, (B256, JsonAbi)> = BTreeMap::new();
-        let mut abi_cache_by_path: BTreeMap<String, (B256, JsonAbi, usize)> = BTreeMap::new();
+        let mut abis_by_id: BTreeMap<String, (B256, Arc<JsonAbi>)> = BTreeMap::new();
+        let mut abi_cache_by_path: BTreeMap<String, (B256, Arc<JsonAbi>, usize)> = BTreeMap::new();
 
         for std_entry in &manifest.standards {
             let (sha, abi, count) = load_and_verify_abi(
@@ -388,7 +480,7 @@ impl ContractRegistry {
                 &mut abi_cache_by_path,
             )?;
             let _ = count;
-            abis_by_id.insert(std_entry.id.clone(), (sha, abi.clone()));
+            abis_by_id.insert(std_entry.id.clone(), (sha, Arc::clone(&abi)));
             abis_by_id.insert(std_entry.abi_path.clone(), (sha, abi));
         }
 
@@ -396,10 +488,11 @@ impl ContractRegistry {
         let mut contracts_by_addr = BTreeMap::new();
 
         for entry in &manifest.contracts {
-            let verified = verify_contract_entry(contracts_dir, entry, &mut abi_cache_by_path)?;
-            abis_by_id
-                .entry(entry.abi_path.clone())
-                .or_insert_with(|| (verified.abi_sha256, verified.abi.clone()));
+            let (verified, abi_arc) =
+                verify_contract_entry(contracts_dir, entry, &mut abi_cache_by_path)?;
+            if !abis_by_id.contains_key(&entry.abi_path) {
+                abis_by_id.insert(entry.abi_path.clone(), (verified.abi_sha256, abi_arc));
+            }
 
             let key = (verified.chain_id, verified.address);
             if contracts_by_addr.insert(key, verified.id.clone()).is_some() {
@@ -462,6 +555,33 @@ impl ContractRegistry {
         self.contracts_by_id.get(id)
     }
 
+    /// Borrows a cached verified [`JsonAbi`] by standard ID or relative ABI path without cloning.
+    #[must_use]
+    pub fn abi_ref(&self, abi_id: &str) -> Option<(B256, &JsonAbi)> {
+        self.abis_by_id
+            .get(abi_id)
+            .map(|(sha, abi)| (*sha, abi.as_ref()))
+    }
+
+    /// Returns a shared `Arc<JsonAbi>` handle by standard ID or relative ABI path (O(1) refcount
+    /// bump, zero deep ABI clone).
+    #[must_use]
+    pub fn abi_arc(&self, abi_id: &str) -> Option<(B256, Arc<JsonAbi>)> {
+        self.abis_by_id
+            .get(abi_id)
+            .map(|(sha, abi)| (*sha, Arc::clone(abi)))
+    }
+
+    /// Returns a shared `Arc<JsonAbi>` handle for a manifest-registered contract by [`ContractId`]
+    /// (O(1) refcount bump, zero deep ABI clone).
+    #[must_use]
+    pub fn contract_abi_arc(&self, id: &ContractId) -> Option<Arc<JsonAbi>> {
+        let contract = self.contracts_by_id.get(id)?;
+        self.abis_by_id
+            .get(&contract.abi_path)
+            .map(|(_, abi)| Arc::clone(abi))
+    }
+
     /// Iterates over all loaded verified contracts in deterministic `ContractId` order.
     pub fn iter_contracts(&self) -> impl Iterator<Item = &VerifiedContract> {
         self.contracts_by_id.values()
@@ -520,25 +640,17 @@ impl ContractRegistry {
                     hex::encode(address.as_slice())
                 ))?;
                 let manifest_entry = self.get_by_address(*chain_id, *address);
-                Ok(VerifiedContract {
-                    id: synthetic_id,
-                    protocol: manifest_entry
-                        .map_or_else(|| "custom".to_owned(), |m| m.protocol.clone()),
-                    version: "inline".to_owned(),
-                    tier: manifest_entry.map_or(3, |m| m.tier),
-                    archetype: manifest_entry
-                        .map_or(ProtocolArchetype::ExecutionBatcher, |m| m.archetype),
-                    chain_id: *chain_id,
-                    address: *address,
-                    abi_path: String::new(),
-                    abi_sha256: sha,
-                    codehash: manifest_entry.map_or(B256::ZERO, |m| m.codehash),
-                    proxy_kind: manifest_entry.map_or(ProxyKind::None, |m| m.proxy_kind),
-                    implementation: manifest_entry.and_then(|m| m.implementation),
-                    implementation_codehash: manifest_entry.and_then(|m| m.implementation_codehash),
-                    verified_at_block: manifest_entry.map_or(0, |m| m.verified_at_block),
+                Ok(build_synthetic_verified(
+                    synthetic_id,
+                    "inline",
+                    *chain_id,
+                    *address,
+                    String::new(),
+                    sha,
+                    manifest_entry.map_or(B256::ZERO, |m| m.codehash),
                     abi,
-                })
+                    manifest_entry,
+                ))
             }
             ContractRef::BytecodeHash {
                 chain_id,
@@ -578,35 +690,193 @@ impl ContractRegistry {
                     chain_id.0,
                     hex::encode(address.as_slice())
                 ))?;
-                Ok(VerifiedContract {
-                    id: synthetic_id,
-                    protocol: manifest_entry
-                        .map_or_else(|| "custom".to_owned(), |m| m.protocol.clone()),
-                    version: "bytecode".to_owned(),
-                    tier: manifest_entry.map_or(3, |m| m.tier),
-                    archetype: manifest_entry
-                        .map_or(ProtocolArchetype::ExecutionBatcher, |m| m.archetype),
-                    chain_id: *chain_id,
-                    address: *address,
-                    abi_path: abi_id.as_str().to_owned(),
-                    abi_sha256: *sha,
-                    codehash: *codehash,
-                    proxy_kind: manifest_entry.map_or(ProxyKind::None, |m| m.proxy_kind),
-                    implementation: manifest_entry.and_then(|m| m.implementation),
-                    implementation_codehash: manifest_entry.and_then(|m| m.implementation_codehash),
-                    verified_at_block: manifest_entry.map_or(0, |m| m.verified_at_block),
-                    abi: abi.clone(),
-                })
+                Ok(build_synthetic_verified(
+                    synthetic_id,
+                    "bytecode",
+                    *chain_id,
+                    *address,
+                    abi_id.as_str().to_owned(),
+                    *sha,
+                    *codehash,
+                    abi.as_ref().clone(),
+                    manifest_entry,
+                ))
             }
         }
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal constructor deduplicating inline/bytecode contract synthesis while preserving manifest proxy constraints"
+)]
+fn build_synthetic_verified(
+    id: ContractId,
+    version: &str,
+    chain_id: ChainId,
+    address: Address,
+    abi_path: String,
+    abi_sha256: B256,
+    codehash: B256,
+    abi: JsonAbi,
+    manifest_entry: Option<&VerifiedContract>,
+) -> VerifiedContract {
+    VerifiedContract {
+        id,
+        protocol: manifest_entry.map_or_else(|| "custom".to_owned(), |m| m.protocol.clone()),
+        version: version.to_owned(),
+        tier: manifest_entry.map_or(3, |m| m.tier),
+        archetype: manifest_entry.map_or(ProtocolArchetype::ExecutionBatcher, |m| m.archetype),
+        chain_id,
+        address,
+        abi_path,
+        abi_sha256,
+        codehash,
+        proxy_kind: manifest_entry.map_or(ProxyKind::None, |m| m.proxy_kind),
+        implementation: manifest_entry.and_then(|m| m.implementation),
+        implementation_codehash: manifest_entry.and_then(|m| m.implementation_codehash),
+        beacon_address: manifest_entry.and_then(|m| m.beacon_address),
+        beacon_codehash: manifest_entry.and_then(|m| m.beacon_codehash),
+        verified_at_block: manifest_entry.map_or(0, |m| m.verified_at_block),
+        abi,
+    }
+}
+
+struct ParsedManifestProxyPins {
+    implementation: Option<Address>,
+    implementation_codehash: Option<B256>,
+    beacon_address: Option<Address>,
+    beacon_codehash: Option<B256>,
+}
+
+fn validate_single_impl_manifest_proxy(
+    entry: &ContractEntry,
+    address: Address,
+    implementation: Option<Address>,
+    implementation_codehash: Option<B256>,
+) -> Result<(), RegistryError> {
+    if !matches!(
+        entry.proxy_kind,
+        ProxyKind::Eip1967
+            | ProxyKind::Eip1967Beacon
+            | ProxyKind::Eip1167Clone
+            | ProxyKind::CompoundUnitroller
+            | ProxyKind::CompoundMTokenDelegator
+    ) {
+        return Ok(());
+    }
+    let Some(impl_addr) = implementation else {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            address,
+            detail: format!(
+                "manifest proxy {} ({:?}) missing implementation address",
+                entry.id, entry.proxy_kind
+            ),
+        });
+    };
+    if impl_addr.is_zero() {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            address,
+            detail: format!(
+                "manifest proxy {} ({:?}) has zero implementation address",
+                entry.id, entry.proxy_kind
+            ),
+        });
+    }
+    let Some(impl_hash) = implementation_codehash else {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            address,
+            detail: format!(
+                "manifest proxy {} ({:?}) missing implementation_codehash",
+                entry.id, entry.proxy_kind
+            ),
+        });
+    };
+    if is_empty_or_zero_codehash(impl_hash) {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            address,
+            detail: format!(
+                "manifest proxy {} ({:?}) has zero or empty implementation_codehash",
+                entry.id, entry.proxy_kind
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn parse_manifest_proxy_pins(
+    entry: &ContractEntry,
+    address: Address,
+) -> Result<ParsedManifestProxyPins, RegistryError> {
+    let implementation = match &entry.implementation {
+        Some(raw) => Some(parse_eip55_address(raw)?),
+        None => None,
+    };
+    let implementation_codehash = match &entry.implementation_codehash {
+        Some(raw) => Some(parse_b256_hex("implementation_codehash", raw)?),
+        None => None,
+    };
+    let beacon_address = match &entry.beacon_address {
+        Some(raw) => {
+            let parsed = parse_eip55_address(raw)?;
+            if parsed.is_zero() {
+                return Err(RegistryError::VerificationFailed {
+                    code: DiagCode::E3032,
+                    address,
+                    detail: format!("manifest contract {} has zero beacon_address", entry.id),
+                });
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    let beacon_codehash = match &entry.beacon_codehash {
+        Some(raw) => {
+            let parsed = parse_b256_hex("beacon_codehash", raw)?;
+            if is_empty_or_zero_codehash(parsed) {
+                return Err(RegistryError::VerificationFailed {
+                    code: DiagCode::E3032,
+                    address,
+                    detail: format!(
+                        "manifest contract {} has zero or empty beacon_codehash",
+                        entry.id
+                    ),
+                });
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    if beacon_address.is_some() != beacon_codehash.is_some() {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            address,
+            detail: format!(
+                "manifest contract {} must specify BOTH beacon_address and beacon_codehash together",
+                entry.id
+            ),
+        });
+    }
+
+    validate_single_impl_manifest_proxy(entry, address, implementation, implementation_codehash)?;
+
+    Ok(ParsedManifestProxyPins {
+        implementation,
+        implementation_codehash,
+        beacon_address,
+        beacon_codehash,
+    })
+}
+
 fn verify_contract_entry(
     contracts_dir: &Path,
     entry: &ContractEntry,
-    abi_cache: &mut BTreeMap<String, (B256, JsonAbi, usize)>,
-) -> Result<VerifiedContract, RegistryError> {
+    abi_cache: &mut BTreeMap<String, (B256, Arc<JsonAbi>, usize)>,
+) -> Result<(VerifiedContract, Arc<JsonAbi>), RegistryError> {
     let _chain = Chain::from_chain_id(entry.chain_id)?;
     let id = ContractId::new(entry.id.as_str())?;
     let address = parse_eip55_address(&entry.address)?;
@@ -622,67 +892,9 @@ fn verify_contract_entry(
         });
     }
     let archetype = parse_archetype(&entry.archetype)?;
+    let pins = parse_manifest_proxy_pins(entry, address)?;
 
-    let implementation = match &entry.implementation {
-        Some(raw) => Some(parse_eip55_address(raw)?),
-        None => None,
-    };
-    let implementation_codehash = match &entry.implementation_codehash {
-        Some(raw) => Some(parse_b256_hex("implementation_codehash", raw)?),
-        None => None,
-    };
-
-    if matches!(
-        entry.proxy_kind,
-        ProxyKind::Eip1967
-            | ProxyKind::Eip1967Beacon
-            | ProxyKind::Eip1167Clone
-            | ProxyKind::CompoundUnitroller
-            | ProxyKind::CompoundMTokenDelegator
-    ) {
-        let Some(impl_addr) = implementation else {
-            return Err(RegistryError::VerificationFailed {
-                code: DiagCode::E3032,
-                address,
-                detail: format!(
-                    "manifest proxy {} ({:?}) missing implementation address",
-                    entry.id, entry.proxy_kind
-                ),
-            });
-        };
-        if impl_addr.is_zero() {
-            return Err(RegistryError::VerificationFailed {
-                code: DiagCode::E3032,
-                address,
-                detail: format!(
-                    "manifest proxy {} ({:?}) has zero implementation address",
-                    entry.id, entry.proxy_kind
-                ),
-            });
-        }
-        let Some(impl_hash) = implementation_codehash else {
-            return Err(RegistryError::VerificationFailed {
-                code: DiagCode::E3032,
-                address,
-                detail: format!(
-                    "manifest proxy {} ({:?}) missing implementation_codehash",
-                    entry.id, entry.proxy_kind
-                ),
-            });
-        };
-        if is_empty_or_zero_codehash(impl_hash) {
-            return Err(RegistryError::VerificationFailed {
-                code: DiagCode::E3032,
-                address,
-                detail: format!(
-                    "manifest proxy {} ({:?}) has zero or empty implementation_codehash",
-                    entry.id, entry.proxy_kind
-                ),
-            });
-        }
-    }
-
-    let (abi_sha256, abi, _count) = load_and_verify_abi(
+    let (abi_sha256, abi_arc, _count) = load_and_verify_abi(
         contracts_dir,
         &entry.abi_path,
         &entry.abi_sha256,
@@ -690,7 +902,7 @@ fn verify_contract_entry(
         abi_cache,
     )?;
 
-    Ok(VerifiedContract {
+    let verified = VerifiedContract {
         id,
         protocol: entry.protocol.clone(),
         version: entry.version.clone(),
@@ -702,11 +914,14 @@ fn verify_contract_entry(
         abi_sha256,
         codehash,
         proxy_kind: entry.proxy_kind,
-        implementation,
-        implementation_codehash,
+        implementation: pins.implementation,
+        implementation_codehash: pins.implementation_codehash,
+        beacon_address: pins.beacon_address,
+        beacon_codehash: pins.beacon_codehash,
         verified_at_block: entry.verified_at_block,
-        abi,
-    })
+        abi: abi_arc.as_ref().clone(),
+    };
+    Ok((verified, abi_arc))
 }
 
 fn load_and_verify_abi(
@@ -714,8 +929,8 @@ fn load_and_verify_abi(
     rel_path: &str,
     expected_sha256_hex: &str,
     expected_entries: usize,
-    cache: &mut BTreeMap<String, (B256, JsonAbi, usize)>,
-) -> Result<(B256, JsonAbi, usize), RegistryError> {
+    cache: &mut BTreeMap<String, (B256, Arc<JsonAbi>, usize)>,
+) -> Result<(B256, Arc<JsonAbi>, usize), RegistryError> {
     let expected_sha = parse_b256_hex("abi_sha256", expected_sha256_hex)?;
 
     if let Some((cached_sha, cached_abi, cached_count)) = cache.get(rel_path) {
@@ -733,7 +948,7 @@ fn load_and_verify_abi(
                 actual: *cached_count,
             });
         }
-        return Ok((*cached_sha, cached_abi.clone(), *cached_count));
+        return Ok((*cached_sha, Arc::clone(cached_abi), *cached_count));
     }
 
     let safe_path = safe_join_relative(contracts_dir, rel_path)?;
@@ -757,7 +972,9 @@ fn load_and_verify_abi(
         });
     }
 
-    let raw_json_arr: Vec<serde_json::Value> = serde_json::from_slice(&raw_bytes)?;
+    // Count top-level JSON ABI entries without materializing an intermediate `serde_json::Value`
+    // DOM tree (`IgnoredAny` is zero-sized).
+    let raw_json_arr: Vec<IgnoredAny> = serde_json::from_slice(&raw_bytes)?;
     let actual_count = raw_json_arr.len();
     if actual_count != expected_entries {
         return Err(RegistryError::AbiEntryCountMismatch {
@@ -766,9 +983,12 @@ fn load_and_verify_abi(
             actual: actual_count,
         });
     }
-    let abi: JsonAbi = serde_json::from_slice(&raw_bytes)?;
+    let abi = Arc::new(serde_json::from_slice::<JsonAbi>(&raw_bytes)?);
 
-    cache.insert(rel_path.to_owned(), (actual_sha, abi.clone(), actual_count));
+    cache.insert(
+        rel_path.to_owned(),
+        (actual_sha, Arc::clone(&abi), actual_count),
+    );
     Ok((actual_sha, abi, actual_count))
 }
 
@@ -802,7 +1022,8 @@ fn parse_b256_hex(field: &'static str, raw: &str) -> Result<B256, RegistryError>
 }
 
 fn parse_archetype(raw: &str) -> Result<ProtocolArchetype, RegistryError> {
-    let quoted = format!("\"{raw}\"");
-    serde_json::from_str::<ProtocolArchetype>(&quoted)
+    let deserializer: serde::de::value::StrDeserializer<'_, serde::de::value::Error> =
+        raw.into_deserializer();
+    ProtocolArchetype::deserialize(deserializer)
         .map_err(|_| RegistryError::Domain(DomainError::UnknownArchetype(raw.to_owned())))
 }

@@ -80,8 +80,11 @@ pub enum SealedProxyExpectation {
     },
     /// EIP-1967 beacon proxy.
     Eip1967Beacon {
-        /// Optional pinned beacon address.
+        /// Pinned EIP-1967 beacon contract address (required for fail-closed sealing).
         expected_beacon_address: Option<Address>,
+        /// Pinned non-empty `keccak256` runtime bytecode hash of `expected_beacon_address`.
+        #[serde(default)]
+        expected_beacon_codehash: Option<B256>,
         /// Optional pinned active implementation address.
         expected_impl_address: Option<Address>,
         /// Pinned non-empty runtime codehash of the active implementation.
@@ -139,11 +142,13 @@ impl SealedProxyExpectation {
             }
             Self::Eip1967Beacon {
                 expected_beacon_address,
+                expected_beacon_codehash,
                 expected_impl_address,
                 expected_impl_codehash,
             } => {
                 w.write_u8(2);
                 write_opt_address(w, *expected_beacon_address);
+                write_opt_b256(w, *expected_beacon_codehash);
                 write_opt_address(w, *expected_impl_address);
                 w.write_b256(*expected_impl_codehash);
             }
@@ -156,15 +161,27 @@ impl SealedProxyExpectation {
                 w.write_b256(*expected_impl_codehash);
             }
             Self::Eip2535Diamond { selector_facets } => {
-                let mut sorted = selector_facets.clone();
-                sorted.sort_unstable();
-                sorted.dedup();
-                w.write_u8(4)
-                    .write_u32(u32::try_from(sorted.len()).unwrap_or(u32::MAX));
-                for pin in &sorted {
-                    w.write_bytes(&pin.selector)
-                        .write_address(pin.expected_facet_address)
-                        .write_b256(pin.expected_facet_codehash);
+                w.write_u8(4);
+                if selector_facets
+                    .windows(2)
+                    .all(|pair| matches!(pair, [a, b] if a < b))
+                {
+                    w.write_u32(u32::try_from(selector_facets.len()).unwrap_or(u32::MAX));
+                    for pin in selector_facets {
+                        w.write_bytes(&pin.selector)
+                            .write_address(pin.expected_facet_address)
+                            .write_b256(pin.expected_facet_codehash);
+                    }
+                } else {
+                    let mut sorted: Vec<&SealedDiamondFacetPin> = selector_facets.iter().collect();
+                    sorted.sort_unstable();
+                    sorted.dedup();
+                    w.write_u32(u32::try_from(sorted.len()).unwrap_or(u32::MAX));
+                    for pin in sorted {
+                        w.write_bytes(&pin.selector)
+                            .write_address(pin.expected_facet_address)
+                            .write_b256(pin.expected_facet_codehash);
+                    }
                 }
             }
             Self::CompoundMTokenDelegator {
@@ -218,12 +235,24 @@ impl SealedCodePin {
     pub fn write_canonical(&self, w: &mut CanonicalWriter) {
         w.write_address(self.address)
             .write_b256(self.expected_runtime_codehash);
-        let mut selectors = self.invoked_selectors.clone();
-        selectors.sort_unstable();
-        selectors.dedup();
-        w.write_u32(u32::try_from(selectors.len()).unwrap_or(u32::MAX));
-        for sel in &selectors {
-            w.write_bytes(sel);
+        if self
+            .invoked_selectors
+            .windows(2)
+            .all(|pair| matches!(pair, [a, b] if a < b))
+        {
+            w.write_u32(u32::try_from(self.invoked_selectors.len()).unwrap_or(u32::MAX));
+            for sel in &self.invoked_selectors {
+                w.write_bytes(sel);
+            }
+        } else {
+            let mut selectors = Vec::with_capacity(self.invoked_selectors.len());
+            selectors.extend_from_slice(&self.invoked_selectors);
+            selectors.sort_unstable();
+            selectors.dedup();
+            w.write_u32(u32::try_from(selectors.len()).unwrap_or(u32::MAX));
+            for sel in &selectors {
+                w.write_bytes(sel);
+            }
         }
         self.proxy.write_canonical(w);
     }
@@ -250,6 +279,18 @@ pub struct PostConditionCommitment {
 }
 
 impl PostConditionCommitment {
+    /// Computes the single canonical domain-separated BLAKE3 digest over the exact encoded
+    /// `HpmPostConditionGuard` calldata bytes (`FC-10` / Blocker #3).
+    ///
+    /// Shared by `hpm-lowering` (when sealing `PostConditionCommitment::checks_digest`) and
+    /// `hpm-sim` (when verifying the committed REVM guard call frame's executed calldata).
+    #[must_use]
+    pub fn compute_checks_digest(guard_calldata: &[u8]) -> B256 {
+        let mut w = CanonicalWriter::new("hpm.dev/v1/postcondition-checks");
+        w.write_bytes(guard_calldata);
+        w.finalize()
+    }
+
     /// Writes canonical post-condition guard commitment bytes into `w`.
     pub fn write_canonical(&self, w: &mut CanonicalWriter) {
         w.write_address(self.guard_address)
@@ -268,6 +309,17 @@ fn write_opt_address(w: &mut CanonicalWriter, addr: Option<Address>) {
         }
         Some(a) => {
             w.write_u8(1).write_address(a);
+        }
+    }
+}
+
+fn write_opt_b256(w: &mut CanonicalWriter, hash: Option<B256>) {
+    match hash {
+        None => {
+            w.write_u8(0);
+        }
+        Some(h) => {
+            w.write_u8(1).write_b256(h);
         }
     }
 }
@@ -584,20 +636,46 @@ impl LoweredBundle {
         }
 
         // Commit sorted & deduplicated required upstream receipt boundaries (FC-07).
-        let mut boundaries = self.required_boundaries.clone();
-        boundaries.sort_unstable();
-        boundaries.dedup();
-        w.write_u32(u32::try_from(boundaries.len()).unwrap_or(u32::MAX));
-        for &bid in &boundaries {
-            w.write_u32(bid.0);
+        // Zero-allocation fast path when already strictly ascending (no duplicates).
+        if self
+            .required_boundaries
+            .windows(2)
+            .all(|pair| matches!(pair, [a, b] if a < b))
+        {
+            w.write_u32(u32::try_from(self.required_boundaries.len()).unwrap_or(u32::MAX));
+            for &bid in &self.required_boundaries {
+                w.write_u32(bid.0);
+            }
+        } else {
+            let mut boundaries = Vec::with_capacity(self.required_boundaries.len());
+            boundaries.extend_from_slice(&self.required_boundaries);
+            boundaries.sort_unstable();
+            boundaries.dedup();
+            w.write_u32(u32::try_from(boundaries.len()).unwrap_or(u32::MAX));
+            for &bid in &boundaries {
+                w.write_u32(bid.0);
+            }
         }
 
         // Commit canonically ordered sealed code/proxy/selector/facet pins (FC-02).
-        let mut pins = self.sealed_code_pins.clone();
-        pins.sort();
-        w.write_u32(u32::try_from(pins.len()).unwrap_or(u32::MAX));
-        for pin in &pins {
-            pin.write_canonical(&mut w);
+        // Zero-allocation fast path when already sorted; fallback sorts borrowed refs without
+        // deep-cloning any `SealedCodePin`.
+        if self
+            .sealed_code_pins
+            .windows(2)
+            .all(|pair| matches!(pair, [a, b] if a <= b))
+        {
+            w.write_u32(u32::try_from(self.sealed_code_pins.len()).unwrap_or(u32::MAX));
+            for pin in &self.sealed_code_pins {
+                pin.write_canonical(&mut w);
+            }
+        } else {
+            let mut pin_refs: Vec<&SealedCodePin> = self.sealed_code_pins.iter().collect();
+            pin_refs.sort();
+            w.write_u32(u32::try_from(pin_refs.len()).unwrap_or(u32::MAX));
+            for pin in pin_refs {
+                pin.write_canonical(&mut w);
+            }
         }
 
         // Commit mandatory onchain post-condition guard commitment (FC-10).
@@ -774,11 +852,40 @@ fn validate_sealed_proxy_expectation(
 ) -> Result<(), IrError> {
     match proxy {
         SealedProxyExpectation::None => Ok(()),
-        SealedProxyExpectation::Eip1967 {
+        SealedProxyExpectation::Eip1967Beacon {
+            expected_beacon_address,
+            expected_beacon_codehash,
             expected_impl_codehash,
             ..
+        } => {
+            if is_empty_or_zero_hash(*expected_impl_codehash) {
+                return Err(IrError::InvalidSealedBundle(format!(
+                    "sealed Beacon proxy pin for {address} has zero or empty implementation codehash"
+                )));
+            }
+            let Some(beacon_addr) = expected_beacon_address else {
+                return Err(IrError::InvalidSealedBundle(format!(
+                    "sealed Beacon proxy pin for {address} missing expected_beacon_address (FC-02)"
+                )));
+            };
+            if beacon_addr.is_zero() {
+                return Err(IrError::InvalidSealedBundle(format!(
+                    "sealed Beacon proxy pin for {address} has zero expected_beacon_address"
+                )));
+            }
+            let Some(beacon_hash) = expected_beacon_codehash else {
+                return Err(IrError::InvalidSealedBundle(format!(
+                    "sealed Beacon proxy pin for {address} missing expected_beacon_codehash (FC-02)"
+                )));
+            };
+            if is_empty_or_zero_hash(*beacon_hash) {
+                return Err(IrError::InvalidSealedBundle(format!(
+                    "sealed Beacon proxy pin for {address} has zero or empty expected_beacon_codehash"
+                )));
+            }
+            Ok(())
         }
-        | SealedProxyExpectation::Eip1967Beacon {
+        SealedProxyExpectation::Eip1967 {
             expected_impl_codehash,
             ..
         }

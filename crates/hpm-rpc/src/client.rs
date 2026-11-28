@@ -156,6 +156,7 @@ impl ErpcClient {
             timestamp: blk.header.timestamp,
             base_fee_per_gas: u128::from(blk.header.base_fee_per_gas.unwrap_or(0)),
             excess_blob_gas: blk.header.excess_blob_gas,
+            prevrandao: Some(blk.header.mix_hash),
         })
     }
 
@@ -203,6 +204,7 @@ impl ErpcClient {
             timestamp: blk.header.timestamp,
             base_fee_per_gas: u128::from(blk.header.base_fee_per_gas.unwrap_or(0)),
             excess_blob_gas: blk.header.excess_blob_gas,
+            prevrandao: Some(blk.header.mix_hash),
         })
     }
 
@@ -225,6 +227,9 @@ impl ErpcClient {
         if live.block_hash != header.block_hash
             || live.parent_hash != header.parent_hash
             || live.state_root != header.state_root
+            || header
+                .prevrandao
+                .is_some_and(|expected| live.prevrandao != Some(expected))
         {
             self.invalidate_block_cache(header.chain, header.block_hash)
                 .await;

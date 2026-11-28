@@ -1,7 +1,9 @@
 //! Flat-arena [`ActionGraph`] with zero-panic lookups, zero-clone BFS/Kahn topological sort,
 //! and canonical serialization into [`CanonicalWriter`].
 
-use core::cmp::Reverse;
+use core::cmp::{Ordering, Reverse};
+use core::ops::Bound;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BinaryHeap};
 
 use hpm_domain::{
@@ -165,12 +167,25 @@ impl ActionGraph {
     }
 
     /// Resolves a numeric (`"0"`, `"1"`) or named (`"x"`, `"y"`) ABI output handle on `producer`
-    /// to its single canonical [`ValueId`].
+    /// to its single canonical [`ValueId`] with zero heap allocation.
     #[must_use]
     pub fn resolve_output_alias(&self, producer: NodeId, alias: &str) -> Option<ValueId> {
-        self.output_aliases
-            .get(&(producer, alias.to_owned()))
-            .copied()
+        // `String::new()` performs zero heap allocation; ranging from `(producer, "")` locates the
+        // first alias for `producer` in O(log N) and exits immediately past `producer` or `alias`.
+        for ((node_id, name), &value_id) in self
+            .output_aliases
+            .range((Bound::Included((producer, String::new())), Bound::Unbounded))
+        {
+            if *node_id != producer {
+                break;
+            }
+            match name.as_str().cmp(alias) {
+                Ordering::Less => {}
+                Ordering::Equal => return Some(value_id),
+                Ordering::Greater => break,
+            }
+        }
+        None
     }
 
     /// Looks up the single [`ValueId`] assigned to ABI output slot `abi_slot` on `producer`.
@@ -262,6 +277,7 @@ impl ActionGraph {
         self.values.push(IrValue {
             id,
             ty,
+            abi_type: None,
             stage,
             availability,
             provenance,
@@ -298,16 +314,10 @@ impl ActionGraph {
     /// BOTH the numeric handle (`abi_slot.to_string()`) AND optional named handle (`alias`) to
     /// that exact same [`ValueId`].
     ///
-    /// Calling this repeatedly for the same `(producer, abi_slot)` with matching `(ty, stage,
-    /// provenance)` reuses the existing [`ValueId`] instead of allocating duplicate SSA values
-    /// (fixing multi-return `returns (uint256 x, uint256 y)` output-slot inflation).
-    ///
     /// # Errors
     ///
-    /// Returns [`IrError::InvalidNode`] if `producer` does not exist,
-    /// [`IrError::ConflictingOutputSlot`] if `abi_slot` already exists with a different type,
-    /// stage, or provenance, [`IrError::ConflictingOutputAlias`] if `alias` is already bound to a
-    /// different [`ValueId`], or [`IrError::CapacityExceeded`] if arena capacity is exceeded.
+    /// Returns [`IrError::InvalidNode`], [`IrError::ConflictingOutputSlot`],
+    /// [`IrError::ConflictingOutputAlias`], or [`IrError::CapacityExceeded`].
     pub fn push_abi_output(
         &mut self,
         producer: NodeId,
@@ -315,9 +325,38 @@ impl ActionGraph {
         alias: Option<&str>,
         ty: IrType,
         stage: Stage,
+        provenance: AvailabilityProvenance,
+    ) -> Result<ValueId, IrError> {
+        self.push_abi_output_typed(producer, abi_slot, alias, ty, None, stage, provenance)
+    }
+
+    /// Allocates AT MOST ONE [`ValueId`] for ABI output slot `abi_slot` on `producer` while
+    /// retaining its canonical Solidity ABI type string (`abi_type`, e.g. `"uint8"` or
+    /// `"(address,uint96)"`) and binding both numeric and optional named handles to that same
+    /// [`ValueId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IrError::InvalidNode`] if `producer` does not exist,
+    /// [`IrError::ConflictingOutputSlot`] if `abi_slot` already exists with a different type,
+    /// ABI type, stage, or provenance, [`IrError::ConflictingOutputAlias`] if `alias` is already
+    /// bound to a different [`ValueId`], or [`IrError::CapacityExceeded`] on capacity overflow.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "flat typed ABI output constructor matching push_abi_output plus canonical abi_type"
+    )]
+    pub fn push_abi_output_typed(
+        &mut self,
+        producer: NodeId,
+        abi_slot: u16,
+        alias: Option<&str>,
+        ty: IrType,
+        abi_type: Option<&str>,
+        stage: Stage,
         mut provenance: AvailabilityProvenance,
     ) -> Result<ValueId, IrError> {
         provenance.normalize();
+        let abi_type_owned = abi_type.map(ToOwned::to_owned);
         let nodes_len = self.nodes.len();
         if self.get_node(producer).is_none() {
             return Err(IrError::InvalidNode(producer, nodes_len));
@@ -327,7 +366,11 @@ impl ActionGraph {
             let Some(existing) = self.get_value(existing_id) else {
                 return Err(IrError::InvalidValue(existing_id, self.values.len()));
             };
-            if existing.ty != ty || existing.stage != stage || existing.provenance != provenance {
+            if existing.ty != ty
+                || existing.abi_type != abi_type_owned
+                || existing.stage != stage
+                || existing.provenance != provenance
+            {
                 return Err(IrError::ConflictingOutputSlot {
                     producer,
                     output_index: abi_slot,
@@ -349,6 +392,7 @@ impl ActionGraph {
             self.values.push(IrValue {
                 id,
                 ty,
+                abi_type: abi_type_owned,
                 stage,
                 availability,
                 provenance,
@@ -365,6 +409,37 @@ impl ActionGraph {
             self.alias_output(producer, name, value_id)?;
         }
         Ok(value_id)
+    }
+
+    /// Attaches a canonical Solidity ABI type signature string (`abi_type`) onto an existing
+    /// [`IrValue`], failing closed if a different `abi_type` was already recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IrError::InvalidValue`] if `value_id` does not exist or
+    /// [`IrError::ConflictingOutputSlot`] if an incompatible `abi_type` is already attached.
+    pub fn set_value_abi_type(
+        &mut self,
+        value_id: ValueId,
+        abi_type: impl Into<String>,
+    ) -> Result<(), IrError> {
+        let len = self.values.len();
+        let idx = usize::try_from(value_id.0).map_err(|_| IrError::InvalidValue(value_id, len))?;
+        let val = self
+            .values
+            .get_mut(idx)
+            .ok_or(IrError::InvalidValue(value_id, len))?;
+        let incoming = abi_type.into();
+        if let Some(ref existing) = val.abi_type
+            && existing != &incoming
+        {
+            return Err(IrError::ConflictingOutputSlot {
+                producer: val.producer,
+                output_index: val.output_index,
+            });
+        }
+        val.abi_type = Some(incoming);
+        Ok(())
     }
 
     /// Registers a named or numeric alias pointing to an existing [`ValueId`] produced by
@@ -391,17 +466,20 @@ impl ActionGraph {
         if val.producer != producer {
             return Err(IrError::InvalidValue(value_id, values_len));
         }
-        let alias_str = alias.into();
-        let key = (producer, alias_str);
-        if let Some(&existing) = self.output_aliases.get(&key)
-            && existing != value_id
-        {
-            return Err(IrError::ConflictingOutputAlias {
-                producer,
-                alias: key.1,
-            });
+        let key = (producer, alias.into());
+        match self.output_aliases.entry(key) {
+            Entry::Occupied(existing) => {
+                if *existing.get() != value_id {
+                    return Err(IrError::ConflictingOutputAlias {
+                        producer,
+                        alias: existing.key().1.clone(),
+                    });
+                }
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(value_id);
+            }
         }
-        self.output_aliases.insert(key, value_id);
         Ok(())
     }
 
@@ -507,6 +585,14 @@ impl ActionGraph {
                     w.write_u8(1).write_u32(batch.0);
                 }
             }
+            match node.produced_boundary {
+                None => {
+                    w.write_u8(0);
+                }
+                Some(boundary) => {
+                    w.write_u8(1).write_u32(boundary.0);
+                }
+            }
             write_op(w, &node.op);
 
             w.write_u32(u32::try_from(node.inputs.len()).unwrap_or(u32::MAX));
@@ -554,6 +640,14 @@ impl ActionGraph {
             write_availability(w, val.availability);
             val.provenance.write_canonical(w);
             write_ir_type(w, val.ty);
+            match &val.abi_type {
+                None => {
+                    w.write_u8(0);
+                }
+                Some(sol_ty) => {
+                    w.write_u8(1).write_str(sol_ty);
+                }
+            }
         }
 
         w.write_u32(u32::try_from(self.edges.len()).unwrap_or(u32::MAX));

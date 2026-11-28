@@ -7,6 +7,7 @@
 use alloy_primitives::{Address, B256};
 use serde::{Deserialize, Serialize};
 
+use crate::canonical::CanonicalWriter;
 use crate::chain::{BlockRef, Chain};
 use crate::diag::{DiagCode, Diagnostic, DiagnosticEnvelope};
 use crate::ids::{AssetId, BoundaryId, GraphIdx, PlanId, PositionId};
@@ -319,15 +320,16 @@ pub enum CostBasisMethod {
 /// Summary metrics over a historical analytics window (`SPEC-04 §4.4`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoricalPerformanceSummary {
-    /// Starting portfolio NAV in smallest units of `base_currency`.
-    pub start_nav_base_raw: String,
-    /// Ending portfolio NAV in smallest units of `base_currency`.
-    pub end_nav_base_raw: String,
+    /// Starting portfolio NAV in smallest units of `base_currency` (`None` when unpriced).
+    pub start_nav_base_raw: Option<String>,
+    /// Ending portfolio NAV in smallest units of `base_currency` (`None` when unpriced).
+    pub end_nav_base_raw: Option<String>,
     /// Sum of external capital inflows minus outflows.
     pub net_external_cashflow_base_raw: String,
-    /// Total cashflow-adjusted `PnL` (`end_nav - start_nav - net_cf`).
-    pub total_pnl_base_raw: String,
-    /// Cumulative Time-Weighted Return in basis points (`None` if zero active capital).
+    /// Total cashflow-adjusted `PnL` (`end_nav - start_nav - net_cf`; `None` if an endpoint NAV is
+    /// unpriced).
+    pub total_pnl_base_raw: Option<String>,
+    /// Cumulative Time-Weighted Return in basis points (`None` if zero active capital or unpriced).
     pub cumulative_twr_bps: Option<i64>,
     /// Cumulative Money-Weighted Return / XIRR in basis points.
     pub cumulative_mwr_bps: Option<i64>,
@@ -614,12 +616,17 @@ pub struct StateDiffSummary {
     pub emitted_logs: u32,
 }
 
-/// Immutable simulation attestation binding lowered `ExecutionId` to pinned state & expiry.
+/// Immutable simulation attestation binding lowered `ExecutionId` to pinned state, expiry, and
+/// simulation outcome evidence (`FC-01`).
+///
+/// `approval_digest` is deterministically derived via [`Self::compute_authenticated_digest_parts`]
+/// over `(execution_id, block_ref, mandate_hash, expires_at_unix_secs, simulation_outcome_digest)`
+/// so a deserialized certificate can NEVER decouple `approval_digest` from `execution_id`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SimulationCertificate {
     /// Exact lowered `ExecutionId` verified by REVM.
     pub execution_id: B256,
-    /// Cryptographic approval digest presented to the human operator.
+    /// Cryptographic authenticated approval digest committing all certificate fields + outcome.
     pub approval_digest: B256,
     /// Pinned block reference against which simulation ran.
     pub block_ref: BlockRef,
@@ -627,6 +634,121 @@ pub struct SimulationCertificate {
     pub mandate_hash: B256,
     /// Expiration timestamp in Unix seconds.
     pub expires_at_unix_secs: u64,
+    /// Domain-separated BLAKE3 digest of the REVM execution outcome (deltas, receipts, gas,
+    /// execution mode, `prevrandao`, concrete calls, alerts).
+    #[serde(default)]
+    pub simulation_outcome_digest: B256,
+}
+
+impl SimulationCertificate {
+    /// Computes the canonical domain-separated BLAKE3 approval digest committing
+    /// `(execution_id, block_ref, mandate_hash, expires_at_unix_secs, simulation_outcome_digest)`.
+    #[must_use]
+    pub fn compute_authenticated_digest_parts(
+        execution_id: B256,
+        block_ref: &BlockRef,
+        mandate_hash: B256,
+        expires_at_unix_secs: u64,
+        simulation_outcome_digest: B256,
+    ) -> B256 {
+        let mut w = CanonicalWriter::new("hpm.dev/v1/simulation-certificate-digest");
+        w.write_b256(execution_id)
+            .write_u64(block_ref.chain.chain_id().0)
+            .write_u64(block_ref.number)
+            .write_b256(block_ref.hash)
+            .write_b256(block_ref.parent_hash)
+            .write_b256(block_ref.state_root)
+            .write_u64(block_ref.timestamp)
+            .write_b256(mandate_hash)
+            .write_u64(expires_at_unix_secs)
+            .write_b256(simulation_outcome_digest);
+        w.finalize()
+    }
+
+    /// Recomputes the authenticated certificate digest directly from `self`'s fields (`FC-01`).
+    #[must_use]
+    pub fn compute_authenticated_digest(&self) -> B256 {
+        Self::compute_authenticated_digest_parts(
+            self.execution_id,
+            &self.block_ref,
+            self.mandate_hash,
+            self.expires_at_unix_secs,
+            self.simulation_outcome_digest,
+        )
+    }
+
+    /// Constructs a cryptographically bound [`SimulationCertificate`] whose `approval_digest`
+    /// commits directly to `execution_id`, `block_ref`, `mandate_hash`, `expires_at_unix_secs`,
+    /// and `simulation_outcome_digest`.
+    #[must_use]
+    pub fn new_authenticated(
+        execution_id: B256,
+        block_ref: BlockRef,
+        mandate_hash: B256,
+        expires_at_unix_secs: u64,
+        simulation_outcome_digest: B256,
+    ) -> Self {
+        let approval_digest = Self::compute_authenticated_digest_parts(
+            execution_id,
+            &block_ref,
+            mandate_hash,
+            expires_at_unix_secs,
+            simulation_outcome_digest,
+        );
+        Self {
+            execution_id,
+            approval_digest,
+            block_ref,
+            mandate_hash,
+            expires_at_unix_secs,
+            simulation_outcome_digest,
+        }
+    }
+
+    /// Recomputes the authenticated certificate digest and returns `true` iff
+    /// `expected_approval_digest` cryptographically commits to `expected_execution_id`,
+    /// `self.block_ref`, `self.mandate_hash`, `self.expires_at_unix_secs`, and a non-zero
+    /// `self.simulation_outcome_digest` (`FC-01`).
+    #[must_use]
+    pub fn verify_authenticated_binding(
+        &self,
+        expected_execution_id: B256,
+        expected_approval_digest: B256,
+    ) -> bool {
+        if expected_execution_id.is_zero()
+            || expected_approval_digest.is_zero()
+            || self.simulation_outcome_digest.is_zero()
+            || self.execution_id != expected_execution_id
+            || self.approval_digest != expected_approval_digest
+        {
+            return false;
+        }
+        let recomputed = Self::compute_authenticated_digest_parts(
+            expected_execution_id,
+            &self.block_ref,
+            self.mandate_hash,
+            self.expires_at_unix_secs,
+            self.simulation_outcome_digest,
+        );
+        recomputed == expected_approval_digest
+    }
+
+    /// Full metadata + cryptographic binding check verifying `self` against an expected
+    /// `(execution_id, approval_digest, block_ref, mandate_hash, expires_at_unix_secs)` tuple.
+    #[must_use]
+    pub fn verify_against_metadata(
+        &self,
+        expected_execution_id: B256,
+        expected_approval_digest: B256,
+        expected_block_ref: BlockRef,
+        expected_mandate_hash: B256,
+        expected_expires_at_unix_secs: u64,
+    ) -> bool {
+        self.block_ref == expected_block_ref
+            && self.mandate_hash == expected_mandate_hash
+            && self.expires_at_unix_secs == expected_expires_at_unix_secs
+            && self.verify_authenticated_binding(expected_execution_id, expected_approval_digest)
+    }
 }
 
 /// Unified local REVM simulation report (`SPEC-03 §3.3`).

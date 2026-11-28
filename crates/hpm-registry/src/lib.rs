@@ -22,6 +22,6 @@ pub use verify::{
     IMPLEMENTATION_SELECTOR, LiveContractObservation, LiveVerificationReceipt, MutableProxyPolicy,
     ObservedDiamondFacet, ProxyKind, ProxyVerificationMode, eip7702_designator_bytes,
     eip7702_designator_codehash, extract_eip1167_clone_target, extract_eip7702_delegate,
-    is_empty_or_zero_codehash, scan_evm_bytecode_for_selfdestruct, verify_eip7702_designator_bytes,
-    verify_live_contract,
+    is_empty_or_zero_codehash, scan_evm_bytecode_for_selfdestruct, verify_beacon_runtime_bytecode,
+    verify_eip7702_designator_bytes, verify_live_contract,
 };
