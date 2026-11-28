@@ -189,6 +189,12 @@ impl MainnetSimContext {
             });
         }
         let (block_number, timestamp, base_fee) = mode.resolve_block_fields(&header);
+        if mode == SimulationBlockMode::HistoricalReplay && header.excess_blob_gas.is_none() {
+            return Err(SimError::ContextMismatch(
+                "E5010-FC08-HEADER: Mainnet HistoricalReplay requires pinned SnapshotHeader.excess_blob_gas"
+                    .to_owned(),
+            ));
+        }
         if timestamp < MIN_MAINNET_TIMESTAMP {
             return Err(SimError::UnsupportedFork {
                 chain: Chain::EthereumMainnet,

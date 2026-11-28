@@ -62,10 +62,10 @@ pub use inspector::{
     safe_module_failure_topic, safe_module_success_topic,
 };
 pub use pipeline::{
-    AssetBasePrice, ContractVerificationSpec, MAINNET_USDT_ADDRESS, PostConditionEnforcement,
-    ProtocolHealthProbe, RegistryEnforcement, SimulationOutput, SimulationRequest, Simulator,
-    TrackedAllowanceQuery, TrackedBalanceQuery, default_void_return_erc20_allowlist,
-    runtime_codehash, verify_certificate_against_bundle,
+    AssetBasePrice, CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, ContractVerificationSpec,
+    MAINNET_USDT_ADDRESS, PostConditionEnforcement, ProtocolHealthProbe, RegistryEnforcement,
+    SimulationOutput, SimulationRequest, Simulator, TrackedAllowanceQuery, TrackedBalanceQuery,
+    default_void_return_erc20_allowlist, runtime_codehash, verify_certificate_against_bundle,
 };
 
 /// Canonical schema version for simulation reports.

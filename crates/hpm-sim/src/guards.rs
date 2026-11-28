@@ -167,6 +167,9 @@ pub struct GuardEvalContext<'a> {
     pub protocol_probe_failures: &'a [(String, String)],
     /// Mandatory onchain post-condition guard enforcement failures (`FC-10` / Blocker #4).
     pub postcondition_failures: &'a [String],
+    /// Custody ERC-20 `balanceOf` verification failures on tokens touched by committed `Transfer`
+    /// logs (`M14`: fail closed, never substitute log totals!).
+    pub balance_of_failures: &'a [(Address, Address, String)],
     /// Whether the simulation state DB carries an explicit pinned header (`FC-08` / `M13`).
     pub witness_pinning: WitnessPinningStatus,
 }
@@ -181,6 +184,7 @@ pub fn evaluate_all_guards(ctx: &GuardEvalContext<'_>) -> Result<Vec<AnomalyAler
     let mut alert_seq: u32 = 1;
 
     check_witness_pinning(ctx, &mut alerts, &mut alert_seq);
+    check_balance_of_failures(ctx, &mut alerts, &mut alert_seq);
     check_net_base_drain(ctx, &mut alerts, &mut alert_seq)?;
     check_unpriced_custody_assets(ctx, &mut alerts, &mut alert_seq);
     check_postcondition_enforcement(ctx, &mut alerts, &mut alert_seq);
@@ -193,6 +197,28 @@ pub fn evaluate_all_guards(ctx: &GuardEvalContext<'_>) -> Result<Vec<AnomalyAler
     check_expected_output_slippage(ctx, &mut alerts, &mut alert_seq)?;
 
     Ok(alerts)
+}
+
+fn check_balance_of_failures(
+    ctx: &GuardEvalContext<'_>,
+    alerts: &mut Vec<AnomalyAlert>,
+    seq: &mut u32,
+) {
+    for (account, token, detail) in ctx.balance_of_failures {
+        alerts.push(AnomalyAlert {
+            alert_id: next_id("E5010-BALANCEOF-FAILED", seq),
+            severity: AlertSeverity::Critical,
+            kind: AnomalyKind::UntrustedCodeExecution {
+                target: *token,
+                call_type: "ERC20_BALANCEOF_FAILED".to_owned(),
+                observed_codehash: B256::ZERO,
+            },
+            summary: format!(
+                "M14: ERC-20 balanceOf failed for custody account {account} on token {token} touched by committed Transfer log ({detail}); refusing Transfer-log fallback"
+            ),
+            blocks_approval: true,
+        });
+    }
 }
 
 fn check_witness_pinning(

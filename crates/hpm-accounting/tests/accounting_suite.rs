@@ -1611,6 +1611,106 @@ fn mwr_descartes_rolle_isolates_close_multi_roots_and_rejects_underflowing_shift
 }
 
 #[test]
+fn mwr_m18_zero_flow_stripping_double_tangent_root_and_high_rate_close_multi_roots() {
+    let t0 = 1_767_225_600u64;
+    let year = 31_536_000u64;
+
+    // 1. Appending a zero cash flow (or canceling +50/-50 flows) at a later date MUST NOT skew
+    //    t_span / horizon or distort an exact 0 bps series!
+    let with_trailing_zero = [
+        TimedCashFlow {
+            timestamp_unix_secs: t0,
+            amount_base: -100,
+        },
+        TimedCashFlow {
+            timestamp_unix_secs: t0 + year,
+            amount_base: 100,
+        },
+        TimedCashFlow {
+            timestamp_unix_secs: t0 + 10 * year,
+            amount_base: 0,
+        },
+    ];
+    assert_eq!(
+        compute_mwr_outcome(&with_trailing_zero, MwrHorizon::Annualized365Days),
+        MwrOutcome::Solved(0),
+        "M18 #1: trailing zero cashflow must be stripped before annualized horizon math"
+    );
+    assert_eq!(
+        compute_mwr_outcome(&with_trailing_zero, MwrHorizon::CumulativeWindow),
+        MwrOutcome::Solved(0),
+        "M18 #1: trailing zero cashflow must be stripped before cumulative horizon math"
+    );
+
+    // 2. Exact even-multiplicity tangent double root at 10% (`1000 bps`):
+    //    f(u) = -100 + 220 * e^{-u} - 121 * e^{-2u} = -(10 - 11 * e^{-u})^2 == 0 at r = 10%.
+    let double_root = [
+        TimedCashFlow {
+            timestamp_unix_secs: t0,
+            amount_base: -100,
+        },
+        TimedCashFlow {
+            timestamp_unix_secs: t0 + year,
+            amount_base: 220,
+        },
+        TimedCashFlow {
+            timestamp_unix_secs: t0 + 2 * year,
+            amount_base: -121,
+        },
+    ];
+    assert_eq!(
+        compute_mwr_outcome(&double_root, MwrHorizon::Annualized365Days),
+        MwrOutcome::Solved(1_000),
+        "M18 #2: exact tangent double root [-100, 220, -121] MUST return Solved(1000)"
+    );
+    // Strict near-miss with NO real root (`-(10 - 11x)^2 - 1e-5 < 0` everywhere) MUST remain NoRootInRange!
+    let near_miss = [
+        TimedCashFlow {
+            timestamp_unix_secs: t0,
+            amount_base: -100_000,
+        },
+        TimedCashFlow {
+            timestamp_unix_secs: t0 + year,
+            amount_base: 220_000,
+        },
+        TimedCashFlow {
+            timestamp_unix_secs: t0 + 2 * year,
+            amount_base: -121_001,
+        },
+    ];
+    assert_eq!(
+        compute_mwr_outcome(&near_miss, MwrHorizon::Annualized365Days),
+        MwrOutcome::NoRootInRange,
+        "M18 #2: strict near-miss with no real root must NOT trigger false tangent hit"
+    );
+
+    // 3. Two close roots near the upper rate bound (`999_980 bps` and `999_986 bps`):
+    //    (1 - 100.9980 x)(1 - 100.9986 x) * 10^7 = 10_000_000 - 2_019_966_000 x + 102_006_566_028 x^2.
+    let high_rate_close = [
+        TimedCashFlow {
+            timestamp_unix_secs: t0,
+            amount_base: -10_000_000,
+        },
+        TimedCashFlow {
+            timestamp_unix_secs: t0 + year,
+            amount_base: 2_019_966_000,
+        },
+        TimedCashFlow {
+            timestamp_unix_secs: t0 + 2 * year,
+            amount_base: -102_006_566_028,
+        },
+    ];
+    let high_out = compute_mwr_outcome(&high_rate_close, MwrHorizon::Annualized365Days);
+    assert_eq!(
+        high_out,
+        MwrOutcome::AmbiguousMultipleRoots {
+            roots_bps: vec![999_980, 999_986],
+        },
+        "M18 #3: must isolate exact high-rate multi-roots [999_980, 999_986] without precision collapse"
+    );
+}
+
+#[test]
 fn historical_export_preserves_missing_endpoint_nav_and_omits_fabricated_pnl() {
     let base_weth = AssetId::erc20(Chain::Base, WETH_BASE);
     let t0 = 1_767_225_600u64;
