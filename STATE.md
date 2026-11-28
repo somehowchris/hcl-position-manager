@@ -1,7 +1,7 @@
 # HCL Position Manager — Live Operational State & Resumption Ledger
 
 > **Master Plan:** [PLAN.md](PLAN.md) | **Docs Index:** [docs/INDEX.md](docs/INDEX.md) | **Open Questions:** [plan/OPEN_QUESTIONS.md](plan/OPEN_QUESTIONS.md)
-> **Last Updated:** `2026-11-28 22:14 UTC` | **Last Processed Board Seq:** `#192` | **Current Wave:** Phase 2 — PR #3 Round-4 Closure **FULL PASS (`#192`, `232/232` nextest)** — Pushing Final Commits to PR #3
+> **Last Updated:** `2026-11-28 22:36 UTC` | **Last Processed Board Seq:** `#202` | **Current Wave:** Phase 2 — PR #3 Round-5 Closure **FULL PASS (`#202`, `234/234` nextest)** — Pushing Final Commits to PR #3
 
 This file is the live operational ledger for multi-agent execution. Any agent or future human session can read this file + [PLAN.md](PLAN.md) to immediately understand who owns what, where every workstream left off, what decisions are locked, and what handoff comes next.
 
@@ -14,7 +14,7 @@ This file is the live operational ledger for multi-agent execution. Any agent or
 | **Repository Root** | `/vol/md1/hcl-position-manager` |
 | **Git Remote (`origin`)** | `https://github.com/somehowchris/hcl-position-manager.git` |
 | **Merged Baseline (`main`)** | `7bed86f` (`Merge pull request #1` — https://github.com/somehowchris/hcl-position-manager/pull/1, tagged `v0.1.0-specs` and pushed to `origin`) |
-| **Active Feature Branch** | `feat/phase2-rust-core-engine` (**PR #3**: https://github.com/somehowchris/hcl-position-manager/pull/3 — **16/16 GitHub Actions CI PASS**; Round-4 closure `#192` **232/232 nextest** pushing to `origin`) |
+| **Active Feature Branch** | `feat/phase2-rust-core-engine` (**PR #3**: https://github.com/somehowchris/hcl-position-manager/pull/3 — **16/16 GitHub Actions CI PASS**; Round-5 closure `#202` **234/234 nextest** pushing to `origin`) |
 | **Git Versioning Policy** | Continuous Conventional Commits (`@plan-governor` sole main-workspace commit steward — commits cut strictly after `@rust-verifier` wave sign-off); cohesive milestone PRs merged by `@coordinator` on unanimous swarm LGTM + CI (`#44`, `#45`, `#59`) |
 | **`.gitignore` Guard** | Active ([.gitignore](.gitignore)) — build outputs, Foundry artifacts, logs & secrets excluded from version control |
 | **Installed Host Toolchain** | `rustc 1.100`, `cargo-nextest`, `forge`/`anvil`/`cast` `1.10`, `node 24`, `docker 29.8.2`, `minikube v1.37.0`, `helm v3.19.4`, `python 3.14`, `uv`, `gh` |
@@ -28,15 +28,15 @@ This file is the live operational ledger for multi-agent execution. Any agent or
 
 | Agent | Exclusive Owned Paths | Current Assignment | Status | Last Board Seq | Updated (UTC) |
 | :--- | :--- | :--- | :---: | :---: | :---: |
-| `coordinator` | Swarm orchestration, GitHub PR #3 review & merge | Receiving PR #3 Round-4 push (`232/232` nextest) for `16/16` CI, final GPT-6.2-sol sign-off, PR #3 merge (`v0.2.0-core`) & Phase 3 kickoff | Active | `#192` | 2026-11-28 22:14 |
-| `foundation-fixer` | `crates/hpm-{kernel,domain,registry,execution-ir,pool-state,rpc}/**` ONLY | Confirmed 0 findings by GPT-6.2-sol across all 6 foundation crates (`57/57 nextest`, `0` clones in `lowered.rs`, `Arc<JsonAbi>`) (`#151`, `#188`) | **PASS (`#188`, `#192`)** | `#188` | 2026-11-28 21:55 |
-| `sol-tla-remediate` | `contracts/src/HpmPostConditionGuard.sol`, `contracts/test/HpmPostConditionGuard.t.sol`, `verification/tla/*` ONLY | Independently re-verified PASS by GPT-6.2-sol (`30/30` Forge, Slither 0, TLC 26.8M safety + 3.36M liveness 0 errors) (`#118`, `#139`) | **PASS (`#139`, `#192`)** | `#139` | 2026-11-28 20:21 |
-| `ci-fixer` | `.github/workflows/{ci,evm-security}.yml`, `deny.toml`, `.cargo/audit.toml`, `bench/Dockerfile` ONLY | Verified **16/16 GitHub Actions CI PASS** on PR #3 (`#110`, `#187`) | **PASS (`#187`, `#192`)** | `#187` | 2026-11-28 21:46 |
-| `rust-hcl-compiler` | `crates/hpm-hcl/**` ONLY | Confirmed 0 findings by GPT-6.2-sol (`46/46 nextest`: `EvalEnv` 7/7 pub fields + `Arc<JsonAbi>`/`abi_ref()`, `produced_boundary` + `abi_type`) (`#173`, `#188`) | **PASS (`#188`, `#192`)** | `#188` | 2026-11-28 21:55 |
-| `rust-flow-lowering` | `crates/hpm-flow/**`, `crates/hpm-lowering/**` ONLY | Round-4 `#188` PASS (`70/70 nextest`: 43 `hpm-flow` + 27 `hpm-lowering`; `B2` concrete `&LoweredBundle` + full REVM 42 E2E, `M2` call-derived bindings, `M7` `required_guards`, `M9` `Stage::Transaction`, `M12` Wave-0 gas fee) (`#191`, `#192`) | **PASS (`#191`, `#192`)** | `#192` | 2026-11-28 22:13 |
-| `rust-sim-accounting` | `crates/hpm-sim/**`, `crates/hpm-accounting/**` ONLY | Round-4 `#188` PASS (`58/58 nextest`: 38 `hpm-sim` + 20 `hpm-accounting`; `hpm-accounting` 0 findings; `B3` `has_committed_state_changing_frames` for committed internal ETH transfers) (`#189`, `#190`, `#192`) | **PASS (`#190`, `#192`)** | `#192` | 2026-11-28 22:13 |
-| `rust-verifier` | `docs/reviews/phase2-verification.md` (read-only on all other files) | Full PR #3 Round-4 verification **PASS (0 blockers / 0 majors / 0 minors)**: `232/232` nextest, `30/30` Forge, Opengrep 0, Palette `60/60`, fresh `20261128T2211Z` 2-vCPU benches (`#192`) | **FULL PASS (`#192`)** | `#192` | 2026-11-28 22:13 |
-| `plan-governor` | `PLAN.md`, `STATE.md`, `.gitignore`, `.github/PULL_REQUEST_TEMPLATE.md`, `docs/INDEX.md`, `plan/*`, `openspec/*` (+ sole git-commit steward) | Indexed `#192` Round-4 FULL PASS (`232/232` nextest), committing & pushing clean Round-4 closure commits to `origin/feat/phase2-rust-core-engine` (PR #3) | **Committing & Pushing PR #3** | `#192` | 2026-11-28 22:14 |
+| `coordinator` | Swarm orchestration, GitHub PR #3 review & merge | Receiving PR #3 Round-5 push (`234/234` nextest) for `16/16` CI, final GPT-6.2-sol sign-off, PR #3 merge (`v0.2.0-core`) & Phase 3 kickoff | Active | `#202` | 2026-11-28 22:35 |
+| `foundation-fixer` | `crates/hpm-{kernel,domain,registry,execution-ir,pool-state,rpc}/**` ONLY | Confirmed 0 findings by GPT-6.2-sol across all 6 foundation crates (`57/57 nextest`, `0` clones in `lowered.rs`, `Arc<JsonAbi>`) (`#151`, `#200`) | **PASS (`#200`, `#202`)** | `#200` | 2026-11-28 22:25 |
+| `sol-tla-remediate` | `contracts/src/HpmPostConditionGuard.sol`, `contracts/test/HpmPostConditionGuard.t.sol`, `verification/tla/*` ONLY | Independently re-verified PASS by GPT-6.2-sol (`30/30` Forge, Slither 0, TLC 26.8M safety + 3.36M liveness 0 errors) (`#118`, `#139`) | **PASS (`#139`, `#202`)** | `#139` | 2026-11-28 20:21 |
+| `ci-fixer` | `.github/workflows/{ci,evm-security}.yml`, `deny.toml`, `.cargo/audit.toml`, `bench/Dockerfile` ONLY | Verified **16/16 GitHub Actions CI PASS** on PR #3 (`#110`, `#199`) | **PASS (`#199`, `#202`)** | `#199` | 2026-11-28 22:17 |
+| `rust-hcl-compiler` | `crates/hpm-hcl/**` ONLY | Confirmed 0 findings by GPT-6.2-sol (`46/46 nextest`: `EvalEnv` 7/7 pub fields + `Arc<JsonAbi>`/`abi_ref()`, `produced_boundary` + `abi_type`) (`#173`, `#200`) | **PASS (`#200`, `#202`)** | `#200` | 2026-11-28 22:25 |
+| `rust-flow-lowering` | `crates/hpm-flow/**`, `crates/hpm-lowering/**` ONLY | Round-5 `#200` PASS (`72/72 nextest`: 44 `hpm-flow` + 28 `hpm-lowering`; `B2` `ProgramId` + real compiled Multicall3 REVM 42 E2E, `M2` `effective_caller == executor`, `M7` `pub(crate)` guard enforcement) (`#201`, `#202`) | **PASS (`#201`, `#202`)** | `#202` | 2026-11-28 22:35 |
+| `rust-sim-accounting` | `crates/hpm-sim/**`, `crates/hpm-accounting/**` ONLY | Confirmed 0 findings by GPT-6.2-sol across both `hpm-sim` (`38/38`) and `hpm-accounting` (`20/20`) (`#190`, `#200`) | **PASS (`#200`, `#202`)** | `#200` | 2026-11-28 22:25 |
+| `rust-verifier` | `docs/reviews/phase2-verification.md` (read-only on all other files) | Full PR #3 Round-5 verification **PASS (0 blockers / 0 majors / 0 minors)**: `234/234` nextest, `30/30` Forge, Opengrep 0, Palette `60/60`, `REPO_PRIVACY_HITS: 0` (`#202`) | **FULL PASS (`#202`)** | `#202` | 2026-11-28 22:35 |
+| `plan-governor` | `PLAN.md`, `STATE.md`, `.gitignore`, `.github/PULL_REQUEST_TEMPLATE.md`, `docs/INDEX.md`, `plan/*`, `openspec/*` (+ sole git-commit steward) | Indexed `#202` Round-5 FULL PASS (`234/234` nextest), committing & pushing clean Round-5 closure commits to `origin/feat/phase2-rust-core-engine` (PR #3) | **Committing & Pushing PR #3** | `#202` | 2026-11-28 22:36 |
 | `monitor` | None (stall detector only) | Watching swarm health; intervenes only on stall | Standby | `#104` | 2026-11-28 18:58 |
 
 > *Completed Phase 2 Wave 2A Roster (**PASS** `#72`, Committed `4cec84a`):* `rust-foundation` (`#71`), `sol-devsecops-builder` (`#70`).
@@ -50,7 +50,13 @@ Structured resumption snapshots so any agent or fresh conversation can pick up c
 
 ### Phase 2 — Active Checkpoints (`feat/phase2-rust-core-engine`, PR #3 @ `c4bc28b`)
 
-#### `CP-2R-04` — PR #3 Round-4 Final Surgical Closure (`#188`–`#192`)
+#### `CP-2R-05` — PR #3 Round-5 Final 3-Item Closure (`#200`–`#202`)
+- **Status:** **FULL PASS (`#202` — 0 blockers / 0 majors / 0 minors).**
+- **Completed:** Closed final 3/3 `#200` items (`B2` `ProgramId` enforcement + real compiled Solidity `0.8.28` `Multicall3` & `TestActionReceiver` executing real compiled HCL IR actions + `HpmPostConditionGuard` in REVM 42; `M2` `effective_caller == request.executor` on batched/VM `ERC20.transfer`; `M7` `pub(crate)` `recompute_plan_approval_eligibility` leaving only `recompute_plan_output_approval_eligibility` public).
+- **Verified Gates (`2026-11-28T22:35Z`):** `234/234` nextest PASS (`+2` Round-5 tests: `hpm-flow` 44, `hpm-lowering` 28), `30/30` Forge PASS (`0` `vm.prank`), Opengrep `v2.1.0` `0` findings, Palette `60/60`, `xtask` (`no-dyn` 109 files, `check-signer-isolation` 428 pkgs, `verify-contracts` 118/80), `REPO_PRIVACY_HITS: 0`.
+- **Exact Next Step:** Push clean Round-5 commits to PR #3 (`origin/feat/phase2-rust-core-engine`), confirm `16/16` CI green + final GPT-6.2-sol sign-off + unanimous LGTM, merge PR #3 (`v0.2.0-core`), seal `M2`, and kick off Phase 3.
+
+#### `CP-2R-04` — PR #3 Round-4 Surgical Closure (`#188`–`#192`)
 - **Status:** **FULL PASS (`#192` — 0 blockers / 0 majors / 0 minors).**
 - **Completed:** Closed 6/6 remaining `#188` items (`B3` internal ETH transfer state-change trigger in `hpm-sim`; `B2` concrete `&LoweredBundle` attestation + real full-pipeline `hpm-hcl -> hpm-flow -> hpm-lowering -> hpm-sim` REVM 42 E2E test, `M2` call-derived economic target bindings, `M7` `PlannedBundle::required_guards`, `M9` `Stage::Transaction` live checkpoint, `M12` Wave-0 tx gas fee reservation in `hpm-flow`/`hpm-lowering`).
 - **Verified Gates (`2026-11-28T22:13Z`):** `232/232` nextest PASS (`+5` Round-4 tests: `hpm-flow` 43, `hpm-lowering` 27, `hpm-sim` 38), `30/30` Forge PASS (`0` `vm.prank`), Opengrep `v2.1.0` `0` findings, Palette `60/60`, `xtask` (`no-dyn` 109 files, `check-signer-isolation` 428 pkgs, `verify-contracts` 118/80), `REPO_PRIVACY_HITS: 0`, and fresh `20261128T2211Z` 2-vCPU benchmarks (zero regression).
@@ -199,4 +205,5 @@ Structured resumption snapshots so any agent or fresh conversation can pick up c
 8. ~~PR #3 Round-2 surgical sweep (`#139`: 3/3 Blockers, 14/14 Majors + 2 Codex P2s, 3/3 Minors) + `#148` Allocation Hygiene (`-30%` prod clones) -> `@rust-verifier` **FULL PASS (`#161`: 0 blockers / 0 majors / 0 minors, `216/216` nextest, 24/24 benches)**.~~ **(Done — `#144`..`#161`)**
 9. ~~PR #3 Round-3 final audit closure (`#171`: 11/11 items — `B2`/`B3`, 8 Majors, 1 Minor) -> `@rust-verifier` **FULL PASS (`#178`: 0 blockers / 0 majors / 0 minors, `227/227` nextest, 24/24 fresh 2-vCPU benches)**.~~ **(Done — `#171`..`#178`)**
 10. ~~PR #3 Round-4 final surgical closure (`#188`: 6/6 items — `B2`/`B3`/`M2`/`M7`/`M9`/`M12`) -> `@rust-verifier` **FULL PASS (`#192`: 0 blockers / 0 majors / 0 minors, `232/232` nextest, fresh `20261128T2211Z` 2-vCPU benches)**.~~ **(Done — `#188`..`#192`)**
-11. `@plan-governor` -> `@coordinator`: Commit & push Round-4 closure to PR #3 (`origin/feat/phase2-rust-core-engine`) -> `16/16` CI green + final GPT-6.2-sol sign-off & merge **PR #3** (`v0.2.0-core`) -> seal `M2` Achieved & launch **Phase 3 (`M3`)**.
+11. ~~PR #3 Round-5 final 3-item closure (`#200`: `B2`/`M2`/`M7`) -> `@rust-verifier` **FULL PASS (`#202`: 0 blockers / 0 majors / 0 minors, `234/234` nextest, real compiled Multicall3 REVM 42 E2E)**.~~ **(Done — `#200`..`#202`)**
+12. `@plan-governor` -> `@coordinator`: Commit & push Round-5 closure to PR #3 (`origin/feat/phase2-rust-core-engine`) -> `16/16` CI green + final GPT-6.2-sol sign-off & merge **PR #3** (`v0.2.0-core`) -> seal `M2` Achieved & launch **Phase 3 (`M3`)**.
