@@ -256,9 +256,15 @@ impl HpmInspector {
 
         // Also check the actual return value of committed Safe module calls: if a verified Safe
         // committed at the EVM level (no enclosing ancestor reverted) but returned `bool(false)` in
-        // word 0, record a failure even if no log was emitted.
+        // word 0, record a failure attributed strictly to the actual `frame.caller` (filtering by
+        // `expected_module` when provided so a different caller is never misattributed!).
         for frame in frames {
             if !frame.committed || !verified_safes.contains(&frame.target) {
+                continue;
+            }
+            if let Some(exp_mod) = expected_module
+                && frame.caller != exp_mod
+            {
                 continue;
             }
             let Some(sel) = frame.input.get(0..4) else {
@@ -270,7 +276,7 @@ impl HpmInspector {
             if let Some(word0) = frame.output.get(0..32)
                 && word0.iter().all(|&b| b == 0)
             {
-                let module_addr = expected_module.unwrap_or(frame.caller);
+                let module_addr = frame.caller;
                 if seen.insert((frame.target, module_addr)) {
                     out.push(SafeModuleFailure {
                         safe_address: frame.target,

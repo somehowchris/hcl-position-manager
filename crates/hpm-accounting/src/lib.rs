@@ -30,7 +30,8 @@ pub use claim_graph::{
 };
 pub use dual_valuation::{
     DualValuationPolicy, PriceEvidence, UnwindValuationInput, aggregate_held_dual_valuations,
-    classify_spread_status, compute_dual_valuation, compute_gap_bps_u256,
+    aggregate_held_dual_valuations_with_portfolio_joint, classify_spread_status,
+    compute_dual_valuation, compute_gap_bps_u256,
 };
 pub use error::AccountingError;
 pub use ledger::{

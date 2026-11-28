@@ -16,8 +16,8 @@ use hpm_rpc::SnapshotHeader;
 use hpm_sim::{
     AssetBasePrice, BASE_BERYL_TIMESTAMP, BASE_FEE_VAULT, BASE_L1_FEE_VAULT,
     BASE_OPERATOR_FEE_VAULT, BaseL1FeeConfig, MAINNET_BPO2_TIMESTAMP, OfflineWitnessDb,
-    OfflineWitnessSnapshot, PostConditionEnforcement, SimBackendDb, SimulationBlockMode,
-    SimulationRequest, Simulator, WitnessMissPolicy,
+    OfflineWitnessSnapshot, PostConditionEnforcement, RegistryEnforcement, SimBackendDb,
+    SimulationBlockMode, SimulationRequest, Simulator, WitnessMissPolicy,
 };
 
 const SENDER: Address = address!("0x1000000000000000000000000000000000000001");
@@ -50,15 +50,6 @@ fn build_mainnet_fixture<'a>(
     mandate: RiskMandate,
     mandate_hash: B256,
 ) -> (Simulator, LoweredBundle, SimulationRequest<'a>) {
-    let mut eth_snap = OfflineWitnessSnapshot::new();
-    eth_snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
-    eth_snap.insert_eoa(RECEIVER, U256::from(100u64), 0);
-    eth_snap.insert_empty_account(COINBASE);
-    let eth_sim = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
-        eth_snap,
-        WitnessMissPolicy::FailClosed,
-    )));
-
     let eth_header = SnapshotHeader {
         chain: Chain::EthereumMainnet,
         block_number: 25_800_000,
@@ -68,7 +59,16 @@ fn build_mainnet_fixture<'a>(
         timestamp: MAINNET_BPO2_TIMESTAMP + 3_600,
         base_fee_per_gas: 1_000_000_000,
         excess_blob_gas: Some(50_000_000),
+        prevrandao: Some(B256::repeat_byte(0x77)),
     };
+    let mut eth_snap = OfflineWitnessSnapshot::pinned_to(eth_header);
+    eth_snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+    eth_snap.insert_eoa(RECEIVER, U256::from(100u64), 0);
+    eth_snap.insert_empty_account(COINBASE);
+    let eth_sim = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        eth_snap,
+        WitnessMissPolicy::FailClosed,
+    )));
     let eth_bundle = LoweredBundle {
         bundle_id: 1,
         program_id: ProgramId(B256::repeat_byte(0x11)),
@@ -117,12 +117,13 @@ fn build_mainnet_fixture<'a>(
         header: eth_header,
         block_mode: SimulationBlockMode::HistoricalReplay,
         beneficiary: COINBASE,
-        prevrandao: B256::ZERO,
+        prevrandao: B256::repeat_byte(0x77),
         base_l1_fee_config: BaseL1FeeConfig::LoadFromPredeploy,
         mandate,
         base_currency: AssetId::native(Chain::EthereumMainnet),
         expected_execution_id: None,
         postcondition_enforcement: PostConditionEnforcement::AllowUnguardedDryRun,
+        registry_enforcement: RegistryEnforcement::AllowUnregisteredDryRun,
         registry: None,
         contract_checks: Vec::new(),
         tracked_balances: Vec::new(),
@@ -146,7 +147,18 @@ fn build_base_fixture<'a>(
     mandate: RiskMandate,
     mandate_hash: B256,
 ) -> (Simulator, LoweredBundle, SimulationRequest<'a>) {
-    let mut base_snap = OfflineWitnessSnapshot::new();
+    let base_header = SnapshotHeader {
+        chain: Chain::Base,
+        block_number: 47_000_000,
+        block_hash: B256::repeat_byte(0xBB),
+        parent_hash: B256::repeat_byte(0xBA),
+        state_root: B256::repeat_byte(0xBC),
+        timestamp: BASE_BERYL_TIMESTAMP + 3_600,
+        base_fee_per_gas: 5_000_000,
+        excess_blob_gas: Some(0),
+        prevrandao: Some(B256::repeat_byte(0x88)),
+    };
+    let mut base_snap = OfflineWitnessSnapshot::pinned_to(base_header);
     base_snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
     base_snap.insert_eoa(RECEIVER, U256::from(100u64), 0);
     base_snap.insert_empty_account(COINBASE);
@@ -157,17 +169,6 @@ fn build_base_fixture<'a>(
         base_snap,
         WitnessMissPolicy::FailClosed,
     )));
-
-    let base_header = SnapshotHeader {
-        chain: Chain::Base,
-        block_number: 47_000_000,
-        block_hash: B256::repeat_byte(0xBB),
-        parent_hash: B256::repeat_byte(0xBA),
-        state_root: B256::repeat_byte(0xBC),
-        timestamp: BASE_BERYL_TIMESTAMP + 3_600,
-        base_fee_per_gas: 5_000_000,
-        excess_blob_gas: Some(0),
-    };
     let base_bundle = LoweredBundle {
         bundle_id: 2,
         program_id: ProgramId(B256::repeat_byte(0x33)),
@@ -213,7 +214,7 @@ fn build_base_fixture<'a>(
         header: base_header,
         block_mode: SimulationBlockMode::HistoricalReplay,
         beneficiary: COINBASE,
-        prevrandao: B256::ZERO,
+        prevrandao: B256::repeat_byte(0x88),
         base_l1_fee_config: BaseL1FeeConfig::realistic_offline_post_jovian(
             base_header.block_number,
         ),
@@ -221,6 +222,7 @@ fn build_base_fixture<'a>(
         base_currency: AssetId::native(Chain::Base),
         expected_execution_id: None,
         postcondition_enforcement: PostConditionEnforcement::AllowUnguardedDryRun,
+        registry_enforcement: RegistryEnforcement::AllowUnregisteredDryRun,
         registry: None,
         contract_checks: Vec::new(),
         tracked_balances: Vec::new(),

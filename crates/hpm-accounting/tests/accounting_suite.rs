@@ -443,6 +443,7 @@ fn acct001_four_layer_nested_stack_reports_all_8_yield_kinds_without_double_coun
         observed_unix_ms: 1_782_414_000_000,
         position_trees: vec![layer1, dust_node, aero_node],
         liabilities: Vec::new(),
+        portfolio_joint_unwind_base: None,
         policy,
     };
 
@@ -860,6 +861,7 @@ fn fc09_portfolio_snapshot_is_order_independent_and_deduplicates_duplicate_branc
         observed_unix_ms: 1_782_414_000_000,
         position_trees: trees,
         liabilities: Vec::new(),
+        portfolio_joint_unwind_base: None,
         policy,
     };
 
@@ -996,7 +998,7 @@ fn acct003_historical_twr_mwr_pnl_and_rfc4180_csv_json_export() {
             .expect("historical export succeeds");
 
     assert_eq!(export.summary.net_external_cashflow_base_raw, "-4000");
-    assert_eq!(export.summary.total_pnl_base_raw, "330");
+    assert_eq!(export.summary.total_pnl_base_raw.as_deref(), Some("330"));
     assert_eq!(
         export.summary.max_drawdown_bps, 0,
         "external withdrawal MUST NOT create a fake drawdown"
@@ -1099,6 +1101,7 @@ fn fc09_capacity_cap_bounds_published_portfolio_dual_valuation_and_rejects_confl
         observed_unix_ms: 1_782_414_000_000,
         position_trees: vec![node],
         liabilities: Vec::new(),
+        portfolio_joint_unwind_base: None,
         policy,
     };
     let (snapshot, graph) = build_portfolio_snapshot(&input).expect("snapshot builds");
@@ -1113,11 +1116,8 @@ fn fc09_capacity_cap_bounds_published_portfolio_dual_valuation_and_rejects_confl
         "FC-09: published portfolio realizable NAV MUST match capacity-bounded ClaimGraph NAV"
     );
     assert_eq!(
-        snapshot
-            .total_dual_valuation
-            .joint_realizable_base
-            .as_deref(),
-        Some("40")
+        snapshot.total_dual_valuation.joint_realizable_base, None,
+        "FC-09 (M17): portfolio joint_realizable_base MUST stay None without explicit portfolio-wide joint unwind quote"
     );
     assert_eq!(
         snapshot.total_dual_valuation.inefficiency_gap_bps,
@@ -1246,10 +1246,10 @@ fn fc09_claim_graph_rejects_conflicting_duplicate_valuations_dangling_pledges_an
 }
 
 #[test]
-fn dual_valuation_aggregate_omits_joint_realizable_unless_every_held_position_has_joint_quote() {
+fn dual_valuation_aggregate_never_sums_per_position_joint_and_requires_explicit_portfolio_joint() {
     let base_weth = AssetId::erc20(Chain::Base, WETH_BASE);
     let policy = DualValuationPolicy::standard(Bps::new(200).expect("bps"), 5);
-    let with_joint = compute_dual_valuation(
+    let pos_a = compute_dual_valuation(
         base_weth,
         Known::Known(U256::from(1_000u64)),
         &UnwindValuationInput::Executable {
@@ -1262,13 +1262,13 @@ fn dual_valuation_aggregate_omits_joint_realizable_unless_every_held_position_ha
         },
         policy,
     )
-    .expect("with_joint");
-    let without_joint = compute_dual_valuation(
+    .expect("pos_a");
+    let pos_b = compute_dual_valuation(
         base_weth,
         Known::Known(U256::from(2_000u64)),
         &UnwindValuationInput::Executable {
             net_realizable_base: U256::from(1_990u64),
-            joint_realizable_base: None,
+            joint_realizable_base: Some(U256::from(1_970u64)),
             exit_capacity_cap_base: None,
             slippage_base: U256::from(10u64),
             protocol_exit_fees_base: U256::ZERO,
@@ -1276,32 +1276,44 @@ fn dual_valuation_aggregate_omits_joint_realizable_unless_every_held_position_ha
         },
         policy,
     )
-    .expect("without_joint");
+    .expect("pos_b");
 
-    let mixed = aggregate_held_dual_valuations(
+    // Even when EVERY held position has a per-position joint quote, `aggregate_held_dual_valuations`
+    // MUST NOT sum them into portfolio `joint_realizable_base` (shared venue liquidity trap - M17)!
+    let summed = aggregate_held_dual_valuations(
         base_weth,
         &[
-            (&with_joint, CustodyNodeMode::Held),
-            (&without_joint, CustodyNodeMode::Held),
+            (&pos_a, CustodyNodeMode::Held),
+            (&pos_b, CustodyNodeMode::Held),
         ],
         U256::ZERO,
         policy,
     )
-    .expect("mixed aggregate");
-    assert_eq!(mixed.swap_realizable_base.as_deref(), Some("2980"));
+    .expect("summed aggregate");
+    assert_eq!(summed.swap_realizable_base.as_deref(), Some("2980"));
     assert_eq!(
-        mixed.joint_realizable_base, None,
-        "mixed held portfolio where one position lacks joint unwind MUST NOT fabricate joint_realizable_base"
+        summed.joint_realizable_base, None,
+        "FC-09 (M17): summing per-position joint quotes MUST NOT populate portfolio joint_realizable_base"
     );
 
-    let all_joint = aggregate_held_dual_valuations(
+    // Explicit portfolio-wide joint unwind quote (accounting for shared pool depth = 2_850, minus
+    // 50 liabilities = 2_800) IS published cleanly.
+    let explicit_joint = hpm_accounting::aggregate_held_dual_valuations_with_portfolio_joint(
         base_weth,
-        &[(&with_joint, CustodyNodeMode::Held)],
-        U256::ZERO,
+        &[
+            (&pos_a, CustodyNodeMode::Held),
+            (&pos_b, CustodyNodeMode::Held),
+        ],
+        U256::from(50u64),
+        Some(U256::from(2_850u64)),
         policy,
     )
-    .expect("all_joint aggregate");
-    assert_eq!(all_joint.joint_realizable_base.as_deref(), Some("980"));
+    .expect("explicit portfolio joint aggregate");
+    assert_eq!(explicit_joint.swap_realizable_base.as_deref(), Some("2930"));
+    assert_eq!(
+        explicit_joint.joint_realizable_base.as_deref(),
+        Some("2800")
+    );
 }
 
 #[test]
@@ -1490,6 +1502,208 @@ fn mwr_handles_wide_u256_flows_and_distinguishes_multiple_roots_no_root_and_insu
             MwrHorizon::Annualized365Days,
         ),
         MwrOutcome::InsufficientData
+    );
+}
+
+#[test]
+fn mwr_descartes_rolle_isolates_close_multi_roots_and_rejects_underflowing_shift() {
+    let t0 = 1_767_225_600u64;
+    let year = 365 * 86_400u64;
+
+    // 1. Exact roots at 30 bps and 70 bps: (1+r - 1.003)(1+r - 1.007) = 0
+    //    -> [-1_000_000, +2_010_000, -1_010_021] at t=0, 1yr, 2yr.
+    let close_30_70 = [
+        TimedCashFlow {
+            timestamp_unix_secs: t0,
+            amount_base: -1_000_000,
+        },
+        TimedCashFlow {
+            timestamp_unix_secs: t0 + year,
+            amount_base: 2_010_000,
+        },
+        TimedCashFlow {
+            timestamp_unix_secs: t0 + 2 * year,
+            amount_base: -1_010_021,
+        },
+    ];
+    let out_30_70 = compute_mwr_outcome(&close_30_70, MwrHorizon::Annualized365Days);
+    let MwrOutcome::AmbiguousMultipleRoots { roots_bps } = out_30_70 else {
+        assert!(
+            matches!(out_30_70, MwrOutcome::AmbiguousMultipleRoots { .. }),
+            "M18: 30 & 70 bps multi-root series MUST return AmbiguousMultipleRoots, got {out_30_70:?}"
+        );
+        return;
+    };
+    assert_eq!(roots_bps.len(), 2, "expected 2 roots, got {roots_bps:?}");
+    let r0 = *roots_bps.first().expect("r0");
+    let r1 = *roots_bps.get(1).expect("r1");
+    assert!((29..=31).contains(&r0), "expected ~30 bps, got {r0}");
+    assert!((69..=71).contains(&r1), "expected ~70 bps, got {r1}");
+
+    // 2. Even closer roots at 10.1% (1010 bps) and 10.2% (1020 bps):
+    //    (1+r - 1.101)(1+r - 1.102) = 0 -> [-1_000_000, +2_203_000, -1_213_302].
+    let close_1010_1020 = [
+        TimedCashFlow {
+            timestamp_unix_secs: t0,
+            amount_base: -1_000_000,
+        },
+        TimedCashFlow {
+            timestamp_unix_secs: t0 + year,
+            amount_base: 2_203_000,
+        },
+        TimedCashFlow {
+            timestamp_unix_secs: t0 + 2 * year,
+            amount_base: -1_213_302,
+        },
+    ];
+    let out_1010 = compute_mwr_outcome(&close_1010_1020, MwrHorizon::Annualized365Days);
+    let MwrOutcome::AmbiguousMultipleRoots {
+        roots_bps: roots_close,
+    } = out_1010
+    else {
+        assert!(
+            matches!(out_1010, MwrOutcome::AmbiguousMultipleRoots { .. }),
+            "M18: 10.1% & 10.2% multi-root series MUST return AmbiguousMultipleRoots, got {out_1010:?}"
+        );
+        return;
+    };
+    assert_eq!(
+        roots_close.len(),
+        2,
+        "expected 2 roots, got {roots_close:?}"
+    );
+    let c0 = *roots_close.first().expect("c0");
+    let c1 = *roots_close.get(1).expect("c1");
+    assert!(
+        (1_009..=1_011).contains(&c0),
+        "expected ~1010 bps, got {c0}"
+    );
+    assert!(
+        (1_019..=1_021).contains(&c1),
+        "expected ~1020 bps, got {c1}"
+    );
+
+    // 3. Shared right-shift rounding ANY non-zero cashflow to zero MUST return NumericOverflow!
+    let huge = U256::from(1u64) << 150usize;
+    let huge_plus_10pct = huge + (huge / U256::from(10u64));
+    let underflow_out = compute_mwr_outcome_wide(
+        &[
+            WideTimedCashFlow {
+                timestamp_unix_secs: t0,
+                amount_base: SignedU256::negative(huge),
+            },
+            WideTimedCashFlow {
+                timestamp_unix_secs: t0 + year / 2,
+                amount_base: SignedU256::positive(U256::from(1u64)),
+            },
+            WideTimedCashFlow {
+                timestamp_unix_secs: t0 + year,
+                amount_base: SignedU256::positive(huge_plus_10pct),
+            },
+        ],
+        MwrHorizon::Annualized365Days,
+    );
+    assert_eq!(
+        underflow_out,
+        MwrOutcome::NumericOverflow,
+        "shared right-shift rounding non-zero flow to 0 MUST fail closed with NumericOverflow"
+    );
+}
+
+#[test]
+fn historical_export_preserves_missing_endpoint_nav_and_omits_fabricated_pnl() {
+    let base_weth = AssetId::erc20(Chain::Base, WETH_BASE);
+    let t0 = 1_767_225_600u64;
+    let day = 86_400u64;
+
+    // Missing opening NAV -> start_nav_base_raw and total_pnl_base_raw MUST be None (never 0!).
+    let missing_open = vec![
+        HistoricalCheckpointInput {
+            block_ref: sample_block(Chain::Base, 1, t0),
+            onchain_mark_base: None,
+            swap_realizable_base: None,
+            external_cashflow_base: SignedU256::ZERO,
+            principal_base: SignedU256::ZERO,
+            native_yield_base: SignedU256::ZERO,
+            swap_fees_base: SignedU256::ZERO,
+            incentives_base: SignedU256::ZERO,
+            protocol_fees_base: SignedU256::ZERO,
+            gas_fees_base: SignedU256::ZERO,
+            realized_pnl_base: SignedU256::ZERO,
+            unrealized_pnl_base: SignedU256::ZERO,
+            completeness: ValuationCompleteness::Unavailable,
+            position_layers: Vec::new(),
+        },
+        HistoricalCheckpointInput {
+            block_ref: sample_block(Chain::Base, 2, t0 + day),
+            onchain_mark_base: Some(U256::from(500u64)),
+            swap_realizable_base: Some(U256::from(495u64)),
+            external_cashflow_base: SignedU256::ZERO,
+            principal_base: SignedU256::positive(U256::from(500u64)),
+            native_yield_base: SignedU256::ZERO,
+            swap_fees_base: SignedU256::ZERO,
+            incentives_base: SignedU256::ZERO,
+            protocol_fees_base: SignedU256::ZERO,
+            gas_fees_base: SignedU256::ZERO,
+            realized_pnl_base: SignedU256::ZERO,
+            unrealized_pnl_base: SignedU256::ZERO,
+            completeness: ValuationCompleteness::Complete,
+            position_layers: Vec::new(),
+        },
+    ];
+    let exp_open =
+        build_historical_analytics_export(OWNER, base_weth, CostBasisMethod::Fifo, &missing_open)
+            .expect("missing open builds");
+    assert_eq!(exp_open.summary.start_nav_base_raw, None);
+    assert_eq!(exp_open.summary.end_nav_base_raw.as_deref(), Some("500"));
+    assert_eq!(
+        exp_open.summary.total_pnl_base_raw, None,
+        "missing opening NAV MUST NOT fabricate +500 gain P&L"
+    );
+
+    // Missing closing NAV -> end_nav_base_raw and total_pnl_base_raw MUST be None (never -500!).
+    let missing_close = vec![
+        HistoricalCheckpointInput {
+            block_ref: sample_block(Chain::Base, 1, t0),
+            onchain_mark_base: Some(U256::from(500u64)),
+            swap_realizable_base: Some(U256::from(495u64)),
+            external_cashflow_base: SignedU256::ZERO,
+            principal_base: SignedU256::positive(U256::from(500u64)),
+            native_yield_base: SignedU256::ZERO,
+            swap_fees_base: SignedU256::ZERO,
+            incentives_base: SignedU256::ZERO,
+            protocol_fees_base: SignedU256::ZERO,
+            gas_fees_base: SignedU256::ZERO,
+            realized_pnl_base: SignedU256::ZERO,
+            unrealized_pnl_base: SignedU256::ZERO,
+            completeness: ValuationCompleteness::Complete,
+            position_layers: Vec::new(),
+        },
+        HistoricalCheckpointInput {
+            block_ref: sample_block(Chain::Base, 2, t0 + day),
+            onchain_mark_base: None,
+            swap_realizable_base: None,
+            external_cashflow_base: SignedU256::ZERO,
+            principal_base: SignedU256::positive(U256::from(500u64)),
+            native_yield_base: SignedU256::ZERO,
+            swap_fees_base: SignedU256::ZERO,
+            incentives_base: SignedU256::ZERO,
+            protocol_fees_base: SignedU256::ZERO,
+            gas_fees_base: SignedU256::ZERO,
+            realized_pnl_base: SignedU256::ZERO,
+            unrealized_pnl_base: SignedU256::ZERO,
+            completeness: ValuationCompleteness::Unavailable,
+            position_layers: Vec::new(),
+        },
+    ];
+    let exp_close =
+        build_historical_analytics_export(OWNER, base_weth, CostBasisMethod::Fifo, &missing_close)
+            .expect("missing close builds");
+    assert_eq!(exp_close.summary.start_nav_base_raw.as_deref(), Some("500"));
+    assert_eq!(exp_close.summary.end_nav_base_raw, None);
+    assert_eq!(
+        exp_close.summary.total_pnl_base_raw, None,
+        "missing closing NAV MUST NOT fabricate -500 loss P&L"
     );
 }
 
