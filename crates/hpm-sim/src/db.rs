@@ -1,0 +1,633 @@
+//! Static-dispatch local REVM state backends (zero `dyn`):
+//!
+//! 1. [`OfflineWitnessDb`]: deterministic, immutable-snapshot-backed in-memory state witness DB.
+//! 2. [`ErpcForkDb`]: EIP-1898 block-hash-pinned RPC-only DB wrapping [`hpm_rpc::ErpcClient`]
+//!    with snapshot-keyed caching and deadlock-free dedicated-thread async bridging.
+//! 3. [`SimBackendDb`]: closed enum uniting both backends behind [`revm::DatabaseRef`] and wrapped
+//!    in per-candidate [`revm::database::CacheDB`] write overlays.
+
+use core::fmt;
+use std::collections::BTreeMap;
+use std::sync::{Arc, mpsc};
+use std::thread;
+
+use alloy_primitives::{Address, B256, Bytes as AlloyBytes, U256, keccak256};
+use hpm_rpc::{ErpcClient, SnapshotHeader};
+use parking_lot::RwLock;
+use revm::DatabaseRef;
+use revm::database::CacheDB;
+use revm::state::{AccountInfo, Bytecode};
+
+use crate::error::SimError;
+
+/// Policy controlling how [`OfflineWitnessDb`] responds when REVM requests an account that was not
+/// explicitly registered in the witness snapshot.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed witness miss handling policy ontology"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WitnessMissPolicy {
+    /// Strict fail-closed (`SPEC-03 §1` default): any unwitnessed account, codehash, or block hash
+    /// returns `Err(SimError::MissingWitness)` — NEVER a silent empty account.
+    FailClosed,
+    /// Treats unwitnessed non-contract accounts (e.g., fresh recipient EOAs or block fee vaults in
+    /// unit tests) as empty accounts (`Ok(None)`), while still failing closed on missing codehashes.
+    AllowEmptyAccountLookup,
+}
+
+/// Immutable base state snapshot shared across concurrent candidate REVM simulations via `Arc`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OfflineWitnessSnapshot {
+    /// Pinned account states (`balance`, `nonce`, `code_hash`, optional inline `code`).
+    pub accounts: BTreeMap<Address, AccountInfo>,
+    /// Runtime bytecodes indexed by `keccak256(bytecode)`.
+    pub code_by_hash: BTreeMap<B256, Bytecode>,
+    /// Contract storage slots `(address, slot) -> value`.
+    pub storage: BTreeMap<(Address, U256), U256>,
+    /// Historical block hashes indexed by block number (for `BLOCKHASH` opcode).
+    pub block_hashes: BTreeMap<u64, B256>,
+}
+
+impl OfflineWitnessSnapshot {
+    /// Creates an empty witness snapshot.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers an EOA with `balance` and `nonce`.
+    pub fn insert_eoa(&mut self, address: Address, balance: U256, nonce: u64) -> &mut Self {
+        let info = AccountInfo {
+            balance,
+            nonce,
+            code_hash: revm::primitives::KECCAK_EMPTY,
+            code: None,
+            ..AccountInfo::default()
+        };
+        self.accounts.insert(address, info);
+        self
+    }
+
+    /// Registers an explicitly witnessed empty account (balance 0, nonce 0, empty code).
+    pub fn insert_empty_account(&mut self, address: Address) -> &mut Self {
+        self.insert_eoa(address, U256::ZERO, 0)
+    }
+
+    /// Registers a deployed contract with exact runtime bytecode, balance, and nonce.
+    ///
+    /// Automatically computes `keccak256(runtime_bytecode)` and indexes the bytecode in
+    /// `code_by_hash`.
+    pub fn insert_contract(
+        &mut self,
+        address: Address,
+        runtime_bytecode: &[u8],
+        balance: U256,
+        nonce: u64,
+    ) -> B256 {
+        let code_hash = keccak256(runtime_bytecode);
+        let bytecode = Bytecode::new_raw(AlloyBytes::copy_from_slice(runtime_bytecode));
+        self.code_by_hash.insert(code_hash, bytecode.clone());
+        let info = AccountInfo {
+            balance,
+            nonce,
+            code_hash,
+            code: Some(bytecode),
+            ..AccountInfo::default()
+        };
+        self.accounts.insert(address, info);
+        code_hash
+    }
+
+    /// Registers a raw storage slot value for `address`.
+    pub fn insert_storage(&mut self, address: Address, slot: U256, value: U256) -> &mut Self {
+        self.storage.insert((address, slot), value);
+        self
+    }
+
+    /// Registers a historical block hash for `BLOCKHASH(number)`.
+    pub fn insert_block_hash(&mut self, block_number: u64, hash: B256) -> &mut Self {
+        self.block_hashes.insert(block_number, hash);
+        self
+    }
+}
+
+/// Deterministic, air-gapped in-memory state database backed by an immutable
+/// `Arc<OfflineWitnessSnapshot>`.
+///
+/// Cloning is `O(1)` (`Arc::clone`), allowing parallel candidate simulations to share a single
+/// base snapshot while isolating mutations in per-candidate [`CacheDB`] overlays.
+#[derive(Clone, Debug)]
+pub struct OfflineWitnessDb {
+    snapshot: Arc<OfflineWitnessSnapshot>,
+    miss_policy: WitnessMissPolicy,
+}
+
+impl OfflineWitnessDb {
+    /// Creates an [`OfflineWitnessDb`] wrapping `snapshot` with explicit [`WitnessMissPolicy`].
+    #[must_use]
+    pub fn new(snapshot: OfflineWitnessSnapshot, miss_policy: WitnessMissPolicy) -> Self {
+        Self {
+            snapshot: Arc::new(snapshot),
+            miss_policy,
+        }
+    }
+
+    /// Creates an [`OfflineWitnessDb`] from a pre-shared `Arc<OfflineWitnessSnapshot>`.
+    #[must_use]
+    pub const fn from_shared(
+        snapshot: Arc<OfflineWitnessSnapshot>,
+        miss_policy: WitnessMissPolicy,
+    ) -> Self {
+        Self {
+            snapshot,
+            miss_policy,
+        }
+    }
+
+    /// Borrows the underlying immutable witness snapshot.
+    #[must_use]
+    pub fn snapshot(&self) -> &OfflineWitnessSnapshot {
+        &self.snapshot
+    }
+
+    /// Returns the configured miss policy.
+    #[must_use]
+    pub const fn miss_policy(&self) -> WitnessMissPolicy {
+        self.miss_policy
+    }
+}
+
+impl DatabaseRef for OfflineWitnessDb {
+    type Error = SimError;
+
+    fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+        if let Some(info) = self.snapshot.accounts.get(&address) {
+            return Ok(Some(info.clone()));
+        }
+        match self.miss_policy {
+            WitnessMissPolicy::FailClosed => Err(SimError::MissingWitness {
+                key: format!("account:{address}"),
+            }),
+            WitnessMissPolicy::AllowEmptyAccountLookup => Ok(None),
+        }
+    }
+
+    fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+        if code_hash == revm::primitives::KECCAK_EMPTY || code_hash == B256::ZERO {
+            return Ok(Bytecode::default());
+        }
+        self.snapshot
+            .code_by_hash
+            .get(&code_hash)
+            .cloned()
+            .ok_or_else(|| SimError::MissingWitness {
+                key: format!("code_hash:{code_hash}"),
+            })
+    }
+
+    fn storage_ref(&self, address: Address, index: U256) -> Result<U256, Self::Error> {
+        if let Some(&val) = self.snapshot.storage.get(&(address, index)) {
+            return Ok(val);
+        }
+        if self.snapshot.accounts.contains_key(&address)
+            || self.miss_policy == WitnessMissPolicy::AllowEmptyAccountLookup
+        {
+            return Ok(U256::ZERO);
+        }
+        Err(SimError::MissingWitness {
+            key: format!("storage:{address}:{index}"),
+        })
+    }
+
+    fn block_hash_ref(&self, number: u64) -> Result<B256, Self::Error> {
+        self.snapshot
+            .block_hashes
+            .get(&number)
+            .copied()
+            .ok_or_else(|| SimError::MissingWitness {
+                key: format!("block_hash:{number}"),
+            })
+    }
+}
+
+/// Snapshot-keyed shared cache for [`ErpcForkDb`].
+#[derive(Debug, Default)]
+struct ForkStateCache {
+    accounts: BTreeMap<Address, AccountInfo>,
+    code_by_hash: BTreeMap<B256, Bytecode>,
+    storage: BTreeMap<(Address, U256), U256>,
+    block_hashes: BTreeMap<u64, B256>,
+}
+
+/// Request sent to the dedicated OS-thread Tokio runtime bridging sync REVM DB reads to async
+/// [`ErpcClient`] calls without ever calling `block_on` on a caller's Tokio reactor worker.
+enum BridgeRequest {
+    Basic {
+        address: Address,
+        fallback_nonce: Option<u64>,
+        reply: mpsc::SyncSender<Result<Option<AccountInfo>, SimError>>,
+    },
+    Storage {
+        address: Address,
+        slot: U256,
+        reply: mpsc::SyncSender<Result<U256, SimError>>,
+    },
+    BlockHash {
+        number: u64,
+        reply: mpsc::SyncSender<Result<B256, SimError>>,
+    },
+}
+
+/// Dedicated background bridge runtime for deadlock-free sync-to-async RPC fetches (`SPEC-03 §2.2`).
+struct ErpcDbBridge {
+    tx: mpsc::Sender<BridgeRequest>,
+}
+
+impl fmt::Debug for ErpcDbBridge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ErpcDbBridge").finish_non_exhaustive()
+    }
+}
+
+impl ErpcDbBridge {
+    fn spawn(client: Arc<ErpcClient>, header: SnapshotHeader) -> Result<Self, SimError> {
+        let (tx, rx) = mpsc::channel::<BridgeRequest>();
+        thread::Builder::new()
+            .name(format!("hpm-erpc-db-{}", header.chain.chain_id().0))
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                while let Ok(req) = rx.recv() {
+                    match req {
+                        BridgeRequest::Basic {
+                            address,
+                            fallback_nonce,
+                            reply,
+                        } => {
+                            let res = rt.block_on(fetch_basic_pinned(
+                                &client,
+                                &header,
+                                address,
+                                fallback_nonce,
+                            ));
+                            let _ = reply.send(res);
+                        }
+                        BridgeRequest::Storage {
+                            address,
+                            slot,
+                            reply,
+                        } => {
+                            let res =
+                                rt.block_on(fetch_storage_pinned(&client, &header, address, slot));
+                            let _ = reply.send(res);
+                        }
+                        BridgeRequest::BlockHash { number, reply } => {
+                            let res = rt.block_on(fetch_block_hash(&client, &header, number));
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| {
+                SimError::EvmExecutionError(format!("failed spawning eRPC bridge: {e}"))
+            })?;
+        Ok(Self { tx })
+    }
+}
+
+async fn fetch_basic_pinned(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    address: Address,
+    fallback_nonce: Option<u64>,
+) -> Result<Option<AccountInfo>, SimError> {
+    let balance = client
+        .get_balance_pinned(header, address)
+        .await
+        .map_err(|e| SimError::RpcUnavailable {
+            chain: header.chain,
+            block_hash: header.block_hash,
+            reason: e.to_string(),
+        })?;
+    let code_bytes =
+        client
+            .get_code_pinned(header, address)
+            .await
+            .map_err(|e| SimError::RpcUnavailable {
+                chain: header.chain,
+                block_hash: header.block_hash,
+                reason: e.to_string(),
+            })?;
+    let is_contract = !code_bytes.is_empty();
+    let nonce = fallback_nonce.unwrap_or_else(|| u64::from(is_contract));
+    if is_contract {
+        let code_hash = keccak256(&code_bytes);
+        let bytecode = Bytecode::new_raw(AlloyBytes::copy_from_slice(&code_bytes));
+        Ok(Some(AccountInfo {
+            balance,
+            nonce,
+            code_hash,
+            code: Some(bytecode),
+            ..AccountInfo::default()
+        }))
+    } else if balance.is_zero() && nonce == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(AccountInfo {
+            balance,
+            nonce,
+            code_hash: revm::primitives::KECCAK_EMPTY,
+            code: None,
+            ..AccountInfo::default()
+        }))
+    }
+}
+
+async fn fetch_storage_pinned(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    address: Address,
+    slot: U256,
+) -> Result<U256, SimError> {
+    let word = client
+        .get_storage_at_pinned(header, address, slot)
+        .await
+        .map_err(|e| SimError::RpcUnavailable {
+            chain: header.chain,
+            block_hash: header.block_hash,
+            reason: e.to_string(),
+        })?;
+    Ok(U256::from_be_bytes(word.0))
+}
+
+async fn fetch_block_hash(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    number: u64,
+) -> Result<B256, SimError> {
+    let blk = client
+        .fetch_snapshot_header(header.chain, alloy_eips::BlockNumberOrTag::Number(number))
+        .await
+        .map_err(|e| SimError::RpcUnavailable {
+            chain: header.chain,
+            block_hash: header.block_hash,
+            reason: e.to_string(),
+        })?;
+    Ok(blk.block_hash)
+}
+
+#[derive(Debug)]
+struct ErpcForkInner {
+    header: SnapshotHeader,
+    bridge: ErpcDbBridge,
+    cache: RwLock<ForkStateCache>,
+    known_nonces: BTreeMap<Address, u64>,
+}
+
+/// EIP-1898 block-hash-pinned RPC-only REVM state database wrapping [`ErpcClient`].
+///
+/// Uses a single shared `Arc` over a snapshot-keyed `parking_lot::RwLock` cache and a dedicated
+/// OS-thread Tokio bridge so cloning is O(1) (8 bytes) and synchronous REVM callbacks NEVER call
+/// `block_on` on a Tokio reactor worker.
+#[derive(Clone, Debug)]
+pub struct ErpcForkDb {
+    inner: Arc<ErpcForkInner>,
+}
+
+impl ErpcForkDb {
+    /// Creates a new EIP-1898 block-hash-pinned [`ErpcForkDb`].
+    ///
+    /// `known_nonces` optionally seeds known EOA nonces (such as the bundle sender nonce) before
+    /// state execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError::EvmExecutionError`] if spawning the dedicated RPC bridge thread fails.
+    pub fn new(
+        client: Arc<ErpcClient>,
+        header: SnapshotHeader,
+        known_nonces: BTreeMap<Address, u64>,
+    ) -> Result<Self, SimError> {
+        let bridge = ErpcDbBridge::spawn(client, header)?;
+        Ok(Self {
+            inner: Arc::new(ErpcForkInner {
+                header,
+                bridge,
+                cache: RwLock::new(ForkStateCache::default()),
+                known_nonces,
+            }),
+        })
+    }
+
+    /// Returns the pinned [`SnapshotHeader`].
+    #[must_use]
+    pub fn header(&self) -> &SnapshotHeader {
+        &self.inner.header
+    }
+
+    /// Pre-warms the snapshot cache with a known account state (e.g., prefetched via `Multicall3`).
+    pub fn seed_account(&self, address: Address, info: AccountInfo) {
+        let mut guard = self.inner.cache.write();
+        if let Some(ref code) = info.code {
+            guard.code_by_hash.insert(info.code_hash, code.clone());
+        }
+        guard.accounts.insert(address, info);
+    }
+
+    /// Pre-warms a pinned storage slot into the snapshot cache.
+    pub fn seed_storage(&self, address: Address, slot: U256, value: U256) {
+        let mut guard = self.inner.cache.write();
+        guard.storage.insert((address, slot), value);
+    }
+}
+
+impl DatabaseRef for ErpcForkDb {
+    type Error = SimError;
+
+    fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+        let cached = self.inner.cache.read().accounts.get(&address).cloned();
+        if let Some(info) = cached {
+            return Ok(Some(info));
+        }
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let fallback_nonce = self.inner.known_nonces.get(&address).copied();
+        self.inner
+            .bridge
+            .tx
+            .send(BridgeRequest::Basic {
+                address,
+                fallback_nonce,
+                reply: reply_tx,
+            })
+            .map_err(|e| SimError::RpcUnavailable {
+                chain: self.inner.header.chain,
+                block_hash: self.inner.header.block_hash,
+                reason: format!("eRPC bridge channel closed: {e}"),
+            })?;
+
+        let fetched = reply_rx.recv().map_err(|e| SimError::RpcUnavailable {
+            chain: self.inner.header.chain,
+            block_hash: self.inner.header.block_hash,
+            reason: format!("eRPC bridge reply dropped: {e}"),
+        })??;
+
+        if let Some(ref info) = fetched {
+            let mut guard = self.inner.cache.write();
+            if let Some(ref code) = info.code {
+                guard.code_by_hash.insert(info.code_hash, code.clone());
+            }
+            guard.accounts.insert(address, info.clone());
+        }
+        Ok(fetched)
+    }
+
+    fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+        if code_hash == revm::primitives::KECCAK_EMPTY || code_hash == B256::ZERO {
+            return Ok(Bytecode::default());
+        }
+        let cached = self
+            .inner
+            .cache
+            .read()
+            .code_by_hash
+            .get(&code_hash)
+            .cloned();
+        cached.ok_or_else(|| SimError::MissingWitness {
+            key: format!("erpc_code_hash:{code_hash}"),
+        })
+    }
+
+    fn storage_ref(&self, address: Address, index: U256) -> Result<U256, Self::Error> {
+        let cached = self
+            .inner
+            .cache
+            .read()
+            .storage
+            .get(&(address, index))
+            .copied();
+        if let Some(val) = cached {
+            return Ok(val);
+        }
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.inner
+            .bridge
+            .tx
+            .send(BridgeRequest::Storage {
+                address,
+                slot: index,
+                reply: reply_tx,
+            })
+            .map_err(|e| SimError::RpcUnavailable {
+                chain: self.inner.header.chain,
+                block_hash: self.inner.header.block_hash,
+                reason: format!("eRPC bridge channel closed: {e}"),
+            })?;
+
+        let val = reply_rx.recv().map_err(|e| SimError::RpcUnavailable {
+            chain: self.inner.header.chain,
+            block_hash: self.inner.header.block_hash,
+            reason: format!("eRPC bridge reply dropped: {e}"),
+        })??;
+
+        self.inner
+            .cache
+            .write()
+            .storage
+            .insert((address, index), val);
+        Ok(val)
+    }
+
+    fn block_hash_ref(&self, number: u64) -> Result<B256, Self::Error> {
+        if number == self.inner.header.block_number {
+            return Ok(self.inner.header.block_hash);
+        }
+        let cached = self.inner.cache.read().block_hashes.get(&number).copied();
+        if let Some(hash) = cached {
+            return Ok(hash);
+        }
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.inner
+            .bridge
+            .tx
+            .send(BridgeRequest::BlockHash {
+                number,
+                reply: reply_tx,
+            })
+            .map_err(|e| SimError::RpcUnavailable {
+                chain: self.inner.header.chain,
+                block_hash: self.inner.header.block_hash,
+                reason: format!("eRPC bridge channel closed: {e}"),
+            })?;
+
+        let hash = reply_rx.recv().map_err(|e| SimError::RpcUnavailable {
+            chain: self.inner.header.chain,
+            block_hash: self.inner.header.block_hash,
+            reason: format!("eRPC bridge reply dropped: {e}"),
+        })??;
+
+        self.inner.cache.write().block_hashes.insert(number, hash);
+        Ok(hash)
+    }
+}
+
+/// Closed enum selecting the local REVM database backend (static enum dispatch, zero `dyn`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed dual simulation state-backend ontology per SPEC-03 §2.1"
+)]
+#[derive(Clone, Debug)]
+pub enum SimBackendDb {
+    /// 100% offline air-gapped witness database.
+    OfflineWitness(OfflineWitnessDb),
+    /// EIP-1898 block-hash-pinned RPC-only fork database backed strictly by `ErpcClient`.
+    ErpcFork(ErpcForkDb),
+}
+
+impl SimBackendDb {
+    /// Creates an isolated per-candidate [`CacheDB`] write overlay over this shared immutable
+    /// backend snapshot (`O(1)` clone of `Arc` internals).
+    #[must_use]
+    pub fn into_candidate_overlay(&self) -> CacheDB<Self> {
+        CacheDB::new(self.clone())
+    }
+}
+
+impl DatabaseRef for SimBackendDb {
+    type Error = SimError;
+
+    fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+        match self {
+            Self::OfflineWitness(db) => db.basic_ref(address),
+            Self::ErpcFork(db) => db.basic_ref(address),
+        }
+    }
+
+    fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+        match self {
+            Self::OfflineWitness(db) => db.code_by_hash_ref(code_hash),
+            Self::ErpcFork(db) => db.code_by_hash_ref(code_hash),
+        }
+    }
+
+    fn storage_ref(&self, address: Address, index: U256) -> Result<U256, Self::Error> {
+        match self {
+            Self::OfflineWitness(db) => db.storage_ref(address, index),
+            Self::ErpcFork(db) => db.storage_ref(address, index),
+        }
+    }
+
+    fn block_hash_ref(&self, number: u64) -> Result<B256, Self::Error> {
+        match self {
+            Self::OfflineWitness(db) => db.block_hash_ref(number),
+            Self::ErpcFork(db) => db.block_hash_ref(number),
+        }
+    }
+}

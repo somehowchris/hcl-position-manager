@@ -1,0 +1,1133 @@
+//! Comprehensive test & property-test suite for `hpm-accounting`:
+//! - `FC-09`: Unique Custody-Root Claim Graph deduplication + real exit capacity bound
+//! - `ACCT-001`: 4-layer nested `WETH -> wstETH -> Aerodrome/Beefy CLM -> Pendle` tree with all 8
+//!   `YieldComponentKind` components, risk-flag propagation, and zero double counting
+//! - `ACCT-002`: Dual Valuation Engine (`onchain_mark` vs `swap_realizable`, `Locked`/`Unpriced`/
+//!   `NoExecutableRoute`/reverted trap, `Known::Stale` preservation, zero debt double subtraction)
+//! - Cash-Flow & Cost-Basis Lot Ledger (`Fifo`, `WeightedAverage`, `SpecificId`) + `PnL` conservation
+//! - `ACCT-003`: 100% general historical TWR, fixed-point MWR/XIRR, max drawdown, RFC 4180 CSV,
+//!   and canonical JSON export (ZERO hardcoded addresses!).
+
+#![expect(
+    clippy::expect_used,
+    reason = "integration test fixture helpers assert setup invariants with expect"
+)]
+
+use alloy_primitives::{Address, B256, U256, address};
+use hpm_accounting::{
+    AcquisitionRequest, CashFlowKind, ClaimAttribution, ClaimGraph, CustodyRootKey,
+    DebtRepaymentMode, DenomDisplaySpec, DisposalRequest, DualValuationPolicy,
+    HISTORICAL_CSV_HEADER, HistoricalCheckpointInput, HistoricalPositionCheckpoint,
+    LayerAttribution, LiabilityClaim, LotLedger, MwrHorizon, OwnershipClaim, PortfolioBuildInput,
+    PositionLayerSpec, SignedU256, TimedCashFlow, UnwindValuationInput,
+    build_historical_analytics_export, build_portfolio_snapshot, compute_dual_valuation,
+    compute_mwr_bps, export_historical_csv, export_historical_json, format_unix_secs_utc,
+};
+use hpm_domain::{
+    AssetId, BlockRef, Bps, Chain, CostBasisMethod, Debt, Health, InefficiencyStatus, Known,
+    PositionId, ProtocolId, Ratio, ReceiptStandard, UnknownReason, ValuationCompleteness,
+    ValuationOutcome, YieldComponentKind,
+};
+use hpm_kernel::CustodyNodeMode;
+use proptest::prelude::{ProptestConfig, proptest};
+
+// Synthetic deterministic test addresses (100% general, zero real wallet addresses).
+const OWNER: Address = address!("0x1111111111111111111111111111111111111111");
+const WETH_BASE: Address = address!("0x4200000000000000000000000000000000000006");
+const WSTETH_BASE: Address = address!("0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452");
+const BEEFY_CLM_VAULT: Address = address!("0x2222222222222222222222222222222222222222");
+const PENDLE_LP_TOKEN: Address = address!("0x3333333333333333333333333333333333333333");
+const AERO_TOKEN: Address = address!("0x940181a94A35A4569E4529A3CDfB74e38FD98631");
+const USDC_MAINNET: Address = address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+const CBBTC_BASE: Address = address!("0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf");
+
+fn sample_block(chain: Chain, number: u64, timestamp: u64) -> BlockRef {
+    let tag = u8::try_from(number % 251).unwrap_or(1);
+    BlockRef {
+        chain,
+        number,
+        hash: B256::repeat_byte(tag),
+        parent_hash: B256::repeat_byte(tag.saturating_sub(1)),
+        state_root: B256::repeat_byte(tag.wrapping_add(7)),
+        timestamp,
+    }
+}
+
+fn register_fc09_attributions(
+    graph: &mut ClaimGraph,
+    outer_root: CustodyRootKey,
+    pledged_root: CustodyRootKey,
+) {
+    graph
+        .add_attribution(ClaimAttribution {
+            root: outer_root,
+            position_id: PositionId::new("strat_a").expect("id"),
+            branch_tag: "yield_tree".to_owned(),
+            quantity: U256::from(6_000u64),
+            branch_mode: CustodyNodeMode::Held,
+        })
+        .expect("attr 1");
+    graph
+        .add_attribution(ClaimAttribution {
+            root: outer_root,
+            position_id: PositionId::new("strat_b").expect("id"),
+            branch_tag: "yield_tree".to_owned(),
+            quantity: U256::from(3_999u64),
+            branch_mode: CustodyNodeMode::Held,
+        })
+        .expect("attr 2");
+    graph
+        .add_attribution(ClaimAttribution {
+            root: pledged_root,
+            position_id: PositionId::new("borrow_branch").expect("id"),
+            branch_tag: "lending_collateral".to_owned(),
+            quantity: U256::from(10_000u64),
+            branch_mode: CustodyNodeMode::LookThroughOnly,
+        })
+        .expect("look-through branch attr");
+}
+
+#[test]
+fn fc09_pledged_receipt_deduplicated_across_branches_and_bounded_by_exit_capacity() {
+    let base_weth = AssetId::erc20(Chain::Base, WETH_BASE);
+    let pledged_root = CustodyRootKey {
+        chain: Chain::Base,
+        owner: OWNER,
+        protocol: ProtocolId::BeefyClm,
+        receipt_asset: AssetId::erc20(Chain::Base, BEEFY_CLM_VAULT),
+        token_id: None,
+    };
+    let outer_root = CustodyRootKey {
+        chain: Chain::Base,
+        owner: OWNER,
+        protocol: ProtocolId::PendleV4,
+        receipt_asset: AssetId::erc20(Chain::Base, PENDLE_LP_TOKEN),
+        token_id: None,
+    };
+
+    let mut graph = ClaimGraph::new(base_weth);
+
+    // Register outer held Pendle LP: displayed mark = 10_000, observed_qty = 10_000,
+    // BUT real exit liquidity capacity is only 6_000 (60%!) -> realizable MUST be capped at 6_000!
+    graph
+        .upsert_claim(OwnershipClaim {
+            root: outer_root,
+            standard: ReceiptStandard::Erc20Fungible,
+            observed_quantity: U256::from(10_000u64),
+            exit_capacity_quantity: Some(U256::from(6_000u64)),
+            custody_mode: CustodyNodeMode::Held,
+            pledged_into: None,
+            mark_value_base: U256::from(10_000u64),
+            realizable_value_base: U256::from(10_000u64),
+        })
+        .expect("outer claim");
+
+    // Branch A (yield tree) observes the underlying Beefy CLM receipt pledged into Pendle LP
+    graph
+        .upsert_claim(OwnershipClaim {
+            root: pledged_root,
+            standard: ReceiptStandard::Erc20Fungible,
+            observed_quantity: U256::from(10_000u64),
+            exit_capacity_quantity: None,
+            custody_mode: CustodyNodeMode::LookThroughOnly,
+            pledged_into: Some(outer_root),
+            mark_value_base: U256::from(10_000u64),
+            realizable_value_base: U256::from(10_000u64),
+        })
+        .expect("pledged branch A");
+
+    // Branch B (collateralized borrowing view) ALSO references the EXACT same pledged receipt
+    // claiming CustodyNodeMode::Held — upsert_claim MUST preserve pledged/look-through status so
+    // it is NEVER counted twice!
+    graph
+        .upsert_claim(OwnershipClaim {
+            root: pledged_root,
+            standard: ReceiptStandard::Erc20Fungible,
+            observed_quantity: U256::from(10_000u64),
+            exit_capacity_quantity: None,
+            custody_mode: CustodyNodeMode::Held,
+            pledged_into: None,
+            mark_value_base: U256::from(10_000u64),
+            realizable_value_base: U256::from(10_000u64),
+        })
+        .expect("pledged branch B merged safely");
+
+    register_fc09_attributions(&mut graph, outer_root, pledged_root);
+
+    let summary = graph.compute_deduplicated_nav().expect("deduplicated nav");
+    assert_eq!(
+        summary.held_root_count, 1,
+        "only outer root counted as held"
+    );
+    assert_eq!(
+        summary.excluded_look_through_count, 1,
+        "pledged receipt excluded from NAV sum"
+    );
+    assert_eq!(
+        summary.net_mark_base,
+        U256::from(10_000u64),
+        "FC-09: mark NAV must NOT double count pledged receipt"
+    );
+    assert_eq!(
+        summary.net_realizable_base,
+        U256::from(6_000u64),
+        "FC-09: realizable NAV must be bounded by actual exit capacity (6_000)"
+    );
+    assert_eq!(summary.capacity_haircut_base, U256::from(4_000u64));
+    // Verify attribution residual conservation: 6_000 + 3_999 + 1 == 10_000
+    let outer_attr = summary
+        .verified_attributions
+        .iter()
+        .find(|v| v.root_hash == outer_root.canonical_hash())
+        .expect("outer attribution verified");
+    assert_eq!(outer_attr.total_attributed, U256::from(9_999u64));
+    assert_eq!(outer_attr.rounding_residual, U256::from(1u64));
+
+    // Attempting to attach a primary Held attribution to a pledged/look-through root MUST fail!
+    graph
+        .add_attribution(ClaimAttribution {
+            root: pledged_root,
+            position_id: PositionId::new("illegal_held_branch").expect("id"),
+            branch_tag: "double_count_attempt".to_owned(),
+            quantity: U256::from(1u64),
+            branch_mode: CustodyNodeMode::Held,
+        })
+        .expect("attribution inserted");
+    assert!(
+        graph.compute_deduplicated_nav().is_err(),
+        "FC-09: primary Held attribution on a pledged root MUST be rejected"
+    );
+}
+
+fn make_simple_dv(
+    base: AssetId,
+    mark: u128,
+    real: u128,
+    policy: DualValuationPolicy,
+) -> hpm_domain::DualValuation {
+    compute_dual_valuation(
+        base,
+        Known::Known(U256::from(mark)),
+        &UnwindValuationInput::Executable {
+            net_realizable_base: U256::from(real),
+            joint_realizable_base: Some(U256::from(real)),
+            exit_capacity_cap_base: None,
+            slippage_base: U256::from(mark.saturating_sub(real)),
+            protocol_exit_fees_base: U256::ZERO,
+            gas_cost_base: U256::ZERO,
+        },
+        policy,
+    )
+    .expect("dual val")
+}
+
+fn build_acct001_layer3(
+    base_weth: AssetId,
+    e18: u128,
+    policy: DualValuationPolicy,
+) -> (CustodyRootKey, PositionLayerSpec) {
+    let pendle_root = CustodyRootKey {
+        chain: Chain::Base,
+        owner: OWNER,
+        protocol: ProtocolId::PendleV4,
+        receipt_asset: AssetId::erc20(Chain::Base, PENDLE_LP_TOKEN),
+        token_id: None,
+    };
+    let layer3 = PositionLayerSpec {
+        position_id: PositionId::new("eth_stack.pendle_lp").expect("id"),
+        label: "Pendle v2 SY/PT/YT LP".to_owned(),
+        chain: Chain::Base,
+        protocol: ProtocolId::PendleV4,
+        layer_depth: 3,
+        layer_kind: "yield_tokenization".to_owned(),
+        claim: OwnershipClaim {
+            root: pendle_root,
+            standard: ReceiptStandard::Erc20Fungible,
+            observed_quantity: U256::from(985 * e18 / 100),
+            exit_capacity_quantity: None,
+            custody_mode: CustodyNodeMode::Held,
+            pledged_into: None,
+            mark_value_base: U256::from(985 * e18 / 100),
+            realizable_value_base: U256::from(980 * e18 / 100),
+        },
+        attribution: LayerAttribution {
+            principal: SignedU256::positive(U256::from(950 * e18 / 100)),
+            native_yield: SignedU256::positive(U256::from(20 * e18 / 100)),
+            swap_fees: SignedU256::positive(U256::from(5 * e18 / 100)),
+            incentive_emissions: SignedU256::positive(U256::from(10 * e18 / 100)),
+            borrow_interest_paid: SignedU256::ZERO,
+            protocol_fees_paid: SignedU256::positive(U256::from(e18 / 100)),
+            gas_fees_paid: SignedU256::positive(U256::from(e18 / 100)),
+            price_move_and_il: SignedU256::positive(U256::from(2 * e18 / 100)),
+            realized_pnl: SignedU256::ZERO,
+            unrealized_pnl: SignedU256::positive(U256::from(35 * e18 / 100)),
+        },
+        dual_valuation: make_simple_dv(base_weth, 985 * e18 / 100, 980 * e18 / 100, policy),
+        health: Some(Health::Ratio(
+            Ratio::new(U256::from(18_500u64), U256::from(10_000u64)).expect("ratio"),
+        )),
+        risk_flags: vec!["pendle_maturity_30d".to_owned()],
+        children: Vec::new(),
+    };
+    (pendle_root, layer3)
+}
+
+fn build_acct001_nested_eth_stack(
+    base_weth: AssetId,
+    e18: u128,
+    policy: DualValuationPolicy,
+) -> PositionLayerSpec {
+    let (pendle_root, layer3) = build_acct001_layer3(base_weth, e18, policy);
+
+    let beefy_root = CustodyRootKey {
+        chain: Chain::Base,
+        owner: OWNER,
+        protocol: ProtocolId::BeefyClm,
+        receipt_asset: AssetId::erc20(Chain::Base, BEEFY_CLM_VAULT),
+        token_id: None,
+    };
+    let layer2 = PositionLayerSpec {
+        position_id: PositionId::new("eth_stack.beefy_aero_clm").expect("id"),
+        label: "Beefy CLM over Aerodrome Slipstream".to_owned(),
+        chain: Chain::Base,
+        protocol: ProtocolId::BeefyClm,
+        layer_depth: 2,
+        layer_kind: "vault_wrapper".to_owned(),
+        claim: OwnershipClaim {
+            root: beefy_root,
+            standard: ReceiptStandard::Erc4626Share,
+            observed_quantity: U256::from(985 * e18 / 100),
+            exit_capacity_quantity: None,
+            custody_mode: CustodyNodeMode::LookThroughOnly,
+            pledged_into: Some(pendle_root),
+            mark_value_base: U256::from(985 * e18 / 100),
+            realizable_value_base: U256::from(980 * e18 / 100),
+        },
+        attribution: LayerAttribution {
+            swap_fees: SignedU256::positive(U256::from(8 * e18 / 100)),
+            incentive_emissions: SignedU256::positive(U256::from(12 * e18 / 100)),
+            ..LayerAttribution::default()
+        },
+        dual_valuation: make_simple_dv(base_weth, 985 * e18 / 100, 980 * e18 / 100, policy),
+        health: Some(Health::NoDebt),
+        risk_flags: vec!["narrow_tick_range".to_owned()],
+        children: vec![layer3],
+    };
+
+    let wsteth_root = CustodyRootKey {
+        chain: Chain::Base,
+        owner: OWNER,
+        protocol: ProtocolId::Lido,
+        receipt_asset: AssetId::erc20(Chain::Base, WSTETH_BASE),
+        token_id: None,
+    };
+    PositionLayerSpec {
+        position_id: PositionId::new("eth_stack.wsteth").expect("id"),
+        label: "Lido wstETH".to_owned(),
+        chain: Chain::Base,
+        protocol: ProtocolId::Lido,
+        layer_depth: 1,
+        layer_kind: "lst_lrt".to_owned(),
+        claim: OwnershipClaim {
+            root: wsteth_root,
+            standard: ReceiptStandard::Erc20Fungible,
+            observed_quantity: U256::from(900 * e18 / 100),
+            exit_capacity_quantity: None,
+            custody_mode: CustodyNodeMode::LookThroughOnly,
+            pledged_into: Some(beefy_root),
+            mark_value_base: U256::from(985 * e18 / 100),
+            realizable_value_base: U256::from(980 * e18 / 100),
+        },
+        attribution: LayerAttribution {
+            native_yield: SignedU256::positive(U256::from(15 * e18 / 100)),
+            ..LayerAttribution::default()
+        },
+        dual_valuation: make_simple_dv(base_weth, 985 * e18 / 100, 980 * e18 / 100, policy),
+        health: None,
+        risk_flags: Vec::new(),
+        children: vec![layer2],
+    }
+}
+
+fn build_acct001_side_positions(
+    base_weth: AssetId,
+    e18: u128,
+    policy: DualValuationPolicy,
+) -> (PositionLayerSpec, PositionLayerSpec) {
+    let dust_root = CustodyRootKey {
+        chain: Chain::Base,
+        owner: OWNER,
+        protocol: ProtocolId::Weth,
+        receipt_asset: base_weth,
+        token_id: None,
+    };
+    let dust_node = PositionLayerSpec {
+        position_id: PositionId::new("wallet_dust.weth").expect("id"),
+        label: "Unconsumed WETH Dust".to_owned(),
+        chain: Chain::Base,
+        protocol: ProtocolId::Weth,
+        layer_depth: 0,
+        layer_kind: "wallet_residual".to_owned(),
+        claim: OwnershipClaim {
+            root: dust_root,
+            standard: ReceiptStandard::Erc20Fungible,
+            observed_quantity: U256::from(5 * e18 / 100),
+            exit_capacity_quantity: None,
+            custody_mode: CustodyNodeMode::Held,
+            pledged_into: None,
+            mark_value_base: U256::from(5 * e18 / 100),
+            realizable_value_base: U256::from(5 * e18 / 100),
+        },
+        attribution: LayerAttribution {
+            principal: SignedU256::positive(U256::from(5 * e18 / 100)),
+            ..LayerAttribution::default()
+        },
+        dual_valuation: make_simple_dv(base_weth, 5 * e18 / 100, 5 * e18 / 100, policy),
+        health: None,
+        risk_flags: Vec::new(),
+        children: Vec::new(),
+    };
+
+    let aero_root = CustodyRootKey {
+        chain: Chain::Base,
+        owner: OWNER,
+        protocol: ProtocolId::AerodromeSlipstream,
+        receipt_asset: AssetId::erc20(Chain::Base, AERO_TOKEN),
+        token_id: None,
+    };
+    let aero_node = PositionLayerSpec {
+        position_id: PositionId::new("claimable.aero").expect("id"),
+        label: "Claimable AERO Rewards".to_owned(),
+        chain: Chain::Base,
+        protocol: ProtocolId::AerodromeSlipstream,
+        layer_depth: 0,
+        layer_kind: "claimable_reward".to_owned(),
+        claim: OwnershipClaim {
+            root: aero_root,
+            standard: ReceiptStandard::Erc20Fungible,
+            observed_quantity: U256::from(42 * e18),
+            exit_capacity_quantity: None,
+            custody_mode: CustodyNodeMode::Held,
+            pledged_into: None,
+            mark_value_base: U256::from(10 * e18 / 100),
+            realizable_value_base: U256::from(9 * e18 / 100),
+        },
+        attribution: LayerAttribution::default(),
+        dual_valuation: make_simple_dv(base_weth, 10 * e18 / 100, 9 * e18 / 100, policy),
+        health: None,
+        risk_flags: Vec::new(),
+        children: Vec::new(),
+    };
+    (dust_node, aero_node)
+}
+
+#[test]
+fn acct001_four_layer_nested_stack_reports_all_8_yield_kinds_without_double_counting() {
+    let base_weth = AssetId::erc20(Chain::Base, WETH_BASE);
+    let denom = DenomDisplaySpec {
+        base_currency: base_weth,
+        decimals: 18,
+        symbol: "WETH".to_owned(),
+    };
+    let policy = DualValuationPolicy::standard(Bps::new(200).expect("bps"), 5);
+    let e18 = 1_000_000_000_000_000_000u128;
+
+    let layer1 = build_acct001_nested_eth_stack(base_weth, e18, policy);
+    let (dust_node, aero_node) = build_acct001_side_positions(base_weth, e18, policy);
+    let input = PortfolioBuildInput {
+        owner: OWNER,
+        denom,
+        block_refs: vec![sample_block(Chain::Base, 47_000_000, 1_782_414_000)],
+        observed_unix_ms: 1_782_414_000_000,
+        position_trees: vec![layer1, dust_node, aero_node],
+        liabilities: Vec::new(),
+        policy,
+    };
+
+    let (snapshot, _graph) = build_portfolio_snapshot(&input).expect("snapshot builds");
+    // Total NAV MUST be 9.85 + 0.05 + 0.10 = 10.00 WETH (NOT 30 WETH!)
+    assert_eq!(
+        snapshot.total_dual_valuation.onchain_mark_base.as_deref(),
+        Some((10 * e18).to_string().as_str()),
+        "ACCT-001: total mark NAV must equal held Pendle LP + dust + claimable AERO only"
+    );
+    assert_eq!(
+        snapshot
+            .total_dual_valuation
+            .swap_realizable_base
+            .as_deref(),
+        Some((994 * e18 / 100).to_string().as_str())
+    );
+    // Parent node (layer1) MUST propagate child risk_flags AND child health_factor_bps!
+    let top_stack = snapshot.positions.first().expect("stack node");
+    assert!(top_stack.is_look_through_only);
+    assert!(
+        top_stack
+            .risk_flags
+            .contains(&"pendle_maturity_30d".to_owned())
+            && top_stack
+                .risk_flags
+                .contains(&"narrow_tick_range".to_owned()),
+        "collapsed parent MUST inherit all child risk_flags"
+    );
+    assert_eq!(
+        top_stack.health_factor_bps,
+        Some(18_500),
+        "collapsed parent MUST inherit child health factor"
+    );
+    // All 8 YieldComponentKind variants are emitted cleanly on every node
+    assert_eq!(top_stack.yield_breakdown.len(), 8);
+    assert_eq!(
+        top_stack.yield_breakdown.first().map(|i| i.kind),
+        Some(YieldComponentKind::Principal)
+    );
+    assert_eq!(
+        top_stack.yield_breakdown.last().map(|i| i.kind),
+        Some(YieldComponentKind::PriceMoveAndIl)
+    );
+}
+
+#[test]
+fn acct002_dual_valuation_detects_exit_trap_locked_unpriced_and_non_usd_denoms() {
+    let usdc = AssetId::erc20(Chain::EthereumMainnet, USDC_MAINNET);
+    let cbbtc = AssetId::erc20(Chain::Base, CBBTC_BASE);
+    let policy = DualValuationPolicy::standard(Bps::new(75).expect("bps"), 5);
+
+    // Scenario from SPEC-04 ACCT-002: 100,000 USDC mark vs 91,200 USDC unwind => 880 bps trap!
+    let trap = compute_dual_valuation(
+        usdc,
+        Known::Known(U256::from(100_000_000_000u64)),
+        &UnwindValuationInput::Executable {
+            net_realizable_base: U256::from(91_200_000_000u64),
+            joint_realizable_base: Some(U256::from(90_500_000_000u64)),
+            exit_capacity_cap_base: None,
+            slippage_base: U256::from(5_000_000_000u64),
+            protocol_exit_fees_base: U256::from(3_000_000_000u64),
+            gas_cost_base: U256::from(100_000_000u64),
+        },
+        policy,
+    )
+    .expect("trap dual val");
+    assert_eq!(trap.mark_outcome, ValuationOutcome::Valued);
+    assert_eq!(trap.unwind_outcome, ValuationOutcome::Valued);
+    assert_eq!(trap.onchain_mark_base.as_deref(), Some("100000000000"));
+    assert_eq!(trap.swap_realizable_base.as_deref(), Some("91200000000"));
+    assert_eq!(trap.inefficiency_gap_base.as_deref(), Some("8800000000"));
+    assert_eq!(trap.inefficiency_gap_bps, Some(880));
+    assert_eq!(trap.friction_breakdown.unexplained_leak_base, "700000000");
+    assert_eq!(trap.status, InefficiencyStatus::CriticalAnomalyOrTrap);
+
+    // Locked position (e.g., LBTC denominated in cbBTC on Base with unstaking queue)
+    let locked = compute_dual_valuation(
+        cbbtc,
+        Known::Known(U256::from(500_000_000u64)), // 5.0 cbBTC
+        &UnwindValuationInput::Locked {
+            unlock_unix_secs: Some(1_800_000_000),
+            reason: "unstaking queue 7d".to_owned(),
+        },
+        policy,
+    )
+    .expect("locked");
+    assert_eq!(locked.mark_outcome, ValuationOutcome::Valued);
+    assert_eq!(locked.unwind_outcome, ValuationOutcome::Locked);
+    assert_eq!(locked.swap_realizable_base, None);
+    assert_eq!(locked.status, InefficiencyStatus::Incomplete);
+    assert_eq!(locked.completeness, ValuationCompleteness::Partial);
+
+    // Unpriced stale/unknown oracle (NEVER silently returns zero!)
+    let unpriced = compute_dual_valuation(
+        cbbtc,
+        Known::Unknown(UnknownReason::MissingOraclePrice),
+        &UnwindValuationInput::Reverted {
+            reason: "vault withdraw paused".to_owned(),
+        },
+        policy,
+    )
+    .expect("unpriced + reverted");
+    assert_eq!(unpriced.mark_outcome, ValuationOutcome::Unpriced);
+    assert_eq!(unpriced.onchain_mark_base, None);
+    assert_eq!(unpriced.unwind_outcome, ValuationOutcome::NoExecutableRoute);
+    assert_eq!(unpriced.status, InefficiencyStatus::CriticalAnomalyOrTrap);
+
+    // Verify debt repaid inside unwind is NEVER subtracted twice in ClaimGraph!
+    let mut graph = ClaimGraph::new(usdc);
+    let root = CustodyRootKey {
+        chain: Chain::EthereumMainnet,
+        owner: OWNER,
+        protocol: ProtocolId::AaveV3,
+        receipt_asset: usdc,
+        token_id: None,
+    };
+    graph
+        .upsert_claim(OwnershipClaim {
+            root,
+            standard: ReceiptStandard::Erc20Fungible,
+            observed_quantity: U256::from(50_000u64),
+            exit_capacity_quantity: None,
+            custody_mode: CustodyNodeMode::Held,
+            pledged_into: None,
+            mark_value_base: U256::from(50_000u64),
+            realizable_value_base: U256::from(50_000u64),
+        })
+        .expect("claim");
+    graph.add_liability(LiabilityClaim {
+        chain: Chain::EthereumMainnet,
+        owner: OWNER,
+        protocol: ProtocolId::AaveV3,
+        risk_account: B256::ZERO,
+        debt: Debt {
+            asset: usdc,
+            raw: U256::from(20_000u64),
+        },
+        collateral_base: U256::from(70_000u64),
+        debt_base: U256::from(20_000u64),
+        health: Health::Ratio(Ratio::new(U256::from(35_000u64), U256::from(10_000u64)).expect("r")),
+        debt_repayment_mode: DebtRepaymentMode::RepaidInsideUnwind,
+    });
+    let nav = graph.compute_deduplicated_nav().expect("nav");
+    assert_eq!(nav.deducted_liabilities_base, U256::ZERO);
+    assert_eq!(nav.net_realizable_base, U256::from(50_000u64));
+}
+
+fn seed_two_sample_lots(
+    base_usdc: AssetId,
+    wsteth: AssetId,
+    pos: &PositionId,
+    method: CostBasisMethod,
+) -> LotLedger {
+    let mut ledger = LotLedger::new(base_usdc, method);
+    ledger
+        .record_acquisition(AcquisitionRequest {
+            lot_id: "lot-1".to_owned(),
+            position_id: pos.clone(),
+            asset: wsteth,
+            timestamp_unix_secs: 1_700_000_000,
+            quantity: U256::from(100u64),
+            cost_base: U256::from(1_000u64),
+            cash_flow_kind: CashFlowKind::ExternalDeposit,
+        })
+        .expect("acq 1");
+    ledger
+        .record_acquisition(AcquisitionRequest {
+            lot_id: "lot-2".to_owned(),
+            position_id: pos.clone(),
+            asset: wsteth,
+            timestamp_unix_secs: 1_700_086_400,
+            quantity: U256::from(100u64),
+            cost_base: U256::from(2_000u64),
+            cash_flow_kind: CashFlowKind::ExternalDeposit,
+        })
+        .expect("acq 2");
+    ledger
+}
+
+#[test]
+fn lot_ledger_fifo_weighted_avg_specific_id_and_pnl_conservation() {
+    let base_usdc = AssetId::erc20(Chain::EthereumMainnet, USDC_MAINNET);
+    let wsteth = AssetId::erc20(Chain::Base, WSTETH_BASE);
+    let pos = PositionId::new("vault_alpha").expect("id");
+
+    // 1. FIFO: buy 100 @ 1000 (10/unit), buy 100 @ 2000 (20/unit), sell 150 @ 3000 proceeds.
+    let mut fifo = seed_two_sample_lots(base_usdc, wsteth, &pos, CostBasisMethod::Fifo);
+    let disp = fifo
+        .record_disposal(&DisposalRequest {
+            position_id: pos.clone(),
+            asset: wsteth,
+            timestamp_unix_secs: 1_700_172_800,
+            quantity: U256::from(150u64),
+            proceeds_base: U256::from(3_000u64),
+            specific_lot_id: None,
+            cash_flow_kind: CashFlowKind::ExternalWithdrawal,
+        })
+        .expect("fifo disposal");
+    assert_eq!(disp.relieved_cost_base, U256::from(2_000u64));
+    assert_eq!(
+        disp.realized_pnl_base,
+        SignedU256::positive(U256::from(1_000u64))
+    );
+    assert_eq!(
+        fifo.total_remaining_cost_basis().expect("cost"),
+        U256::from(1_000u64)
+    );
+    assert!(
+        fifo.verify_pnl_conservation(U256::ZERO, U256::from(1_250u64))
+            .expect("conservation"),
+        "FIFO PnL conservation identity must hold exactly"
+    );
+
+    // 2. WeightedAverage: avg cost = 3000 / 200 = 15/unit -> 150 units = 2250 cost.
+    let mut wavg = seed_two_sample_lots(base_usdc, wsteth, &pos, CostBasisMethod::WeightedAverage);
+    let wdisp = wavg
+        .record_disposal(&DisposalRequest {
+            position_id: pos.clone(),
+            asset: wsteth,
+            timestamp_unix_secs: 1_700_172_800,
+            quantity: U256::from(150u64),
+            proceeds_base: U256::from(3_000u64),
+            specific_lot_id: None,
+            cash_flow_kind: CashFlowKind::ExternalWithdrawal,
+        })
+        .expect("wavg disposal");
+    assert_eq!(wdisp.relieved_cost_base, U256::from(2_250u64));
+    assert_eq!(
+        wdisp.realized_pnl_base,
+        SignedU256::positive(U256::from(750u64))
+    );
+    assert!(
+        wavg.verify_pnl_conservation(U256::ZERO, U256::from(1_250u64))
+            .expect("wavg conservation")
+    );
+
+    // 3. SpecificId: explicitly relieve lot-2 (cost 2000 for 100 units)
+    let mut spec = seed_two_sample_lots(base_usdc, wsteth, &pos, CostBasisMethod::SpecificId);
+    let sdisp = spec
+        .record_disposal(&DisposalRequest {
+            position_id: pos,
+            asset: wsteth,
+            timestamp_unix_secs: 1_700_172_800,
+            quantity: U256::from(100u64),
+            proceeds_base: U256::from(2_200u64),
+            specific_lot_id: Some("lot-2".to_owned()),
+            cash_flow_kind: CashFlowKind::ExternalWithdrawal,
+        })
+        .expect("spec disposal");
+    assert_eq!(sdisp.relieved_cost_base, U256::from(2_000u64));
+    assert_eq!(
+        sdisp.realized_pnl_base,
+        SignedU256::positive(U256::from(200u64))
+    );
+    assert_eq!(
+        spec.total_remaining_cost_basis().expect("cost"),
+        U256::from(1_000u64)
+    );
+}
+
+#[test]
+fn lot_ledger_rejects_duplicate_lot_id_for_same_position_and_asset() {
+    let base_usdc = AssetId::erc20(Chain::EthereumMainnet, USDC_MAINNET);
+    let wsteth = AssetId::erc20(Chain::Base, WSTETH_BASE);
+    let pos = PositionId::new("vault_dup_lot").expect("id");
+
+    let mut ledger = seed_two_sample_lots(base_usdc, wsteth, &pos, CostBasisMethod::Fifo);
+    let dup = ledger.record_acquisition(AcquisitionRequest {
+        lot_id: "lot-1".to_owned(),
+        position_id: pos,
+        asset: wsteth,
+        timestamp_unix_secs: 1_700_200_000,
+        quantity: U256::from(50u64),
+        cost_base: U256::from(500u64),
+        cash_flow_kind: CashFlowKind::ExternalDeposit,
+    });
+    assert!(
+        dup.is_err(),
+        "duplicate lot_id for the same (position_id, asset) must be rejected"
+    );
+}
+
+#[test]
+fn mwr_zero_duration_window_returns_none_instead_of_negative_9999_bps() {
+    let t0 = 1_767_225_600u64;
+    let same_ts_flows = [
+        TimedCashFlow {
+            timestamp_unix_secs: t0,
+            amount_base: -10_000,
+        },
+        TimedCashFlow {
+            timestamp_unix_secs: t0,
+            amount_base: 10_000,
+        },
+    ];
+    assert_eq!(
+        compute_mwr_bps(&same_ts_flows, MwrHorizon::CumulativeWindow),
+        None,
+        "zero-duration cumulative window must return None, never -9999 bps"
+    );
+    assert_eq!(
+        compute_mwr_bps(&same_ts_flows, MwrHorizon::Annualized365Days),
+        None,
+        "zero-duration annualized window must return None, never -9999 bps"
+    );
+}
+
+fn build_fc09_duplicate_branch_trees(
+    base_weth: AssetId,
+    policy: DualValuationPolicy,
+) -> (PositionLayerSpec, PositionLayerSpec) {
+    let outer_root = CustodyRootKey {
+        chain: Chain::Base,
+        owner: OWNER,
+        protocol: ProtocolId::PendleV4,
+        receipt_asset: AssetId::erc20(Chain::Base, PENDLE_LP_TOKEN),
+        token_id: None,
+    };
+    let pledged_root = CustodyRootKey {
+        chain: Chain::Base,
+        owner: OWNER,
+        protocol: ProtocolId::BeefyClm,
+        receipt_asset: AssetId::erc20(Chain::Base, BEEFY_CLM_VAULT),
+        token_id: None,
+    };
+
+    let collateral_view = PositionLayerSpec {
+        position_id: PositionId::new("collateral_view.beefy").expect("id"),
+        label: "Collateral View of Beefy CLM".to_owned(),
+        chain: Chain::Base,
+        protocol: ProtocolId::BeefyClm,
+        layer_depth: 0,
+        layer_kind: "collateral_view".to_owned(),
+        claim: OwnershipClaim {
+            root: pledged_root,
+            standard: ReceiptStandard::Erc4626Share,
+            observed_quantity: U256::from(10_000u64),
+            exit_capacity_quantity: None,
+            custody_mode: CustodyNodeMode::Held,
+            pledged_into: None,
+            mark_value_base: U256::from(10_000u64),
+            realizable_value_base: U256::from(9_950u64),
+        },
+        attribution: LayerAttribution {
+            principal: SignedU256::positive(U256::from(9_500u64)),
+            native_yield: SignedU256::positive(U256::from(300u64)),
+            incentive_emissions: SignedU256::positive(U256::from(100u64)),
+            protocol_fees_paid: SignedU256::positive(U256::from(20u64)),
+            realized_pnl: SignedU256::positive(U256::from(50u64)),
+            unrealized_pnl: SignedU256::positive(U256::from(500u64)),
+            ..LayerAttribution::default()
+        },
+        dual_valuation: make_simple_dv(base_weth, 10_000, 9_950, policy),
+        health: None,
+        risk_flags: Vec::new(),
+        children: Vec::new(),
+    };
+
+    let outer_held = PositionLayerSpec {
+        position_id: PositionId::new("yield_tree.pendle").expect("id"),
+        label: "Held Pendle LP".to_owned(),
+        chain: Chain::Base,
+        protocol: ProtocolId::PendleV4,
+        layer_depth: 1,
+        layer_kind: "yield_tokenization".to_owned(),
+        claim: OwnershipClaim {
+            root: outer_root,
+            standard: ReceiptStandard::Erc20Fungible,
+            observed_quantity: U256::from(10_000u64),
+            exit_capacity_quantity: None,
+            custody_mode: CustodyNodeMode::Held,
+            pledged_into: None,
+            mark_value_base: U256::from(10_000u64),
+            realizable_value_base: U256::from(9_950u64),
+        },
+        attribution: LayerAttribution {
+            principal: SignedU256::positive(U256::from(9_500u64)),
+            native_yield: SignedU256::positive(U256::from(150u64)),
+            unrealized_pnl: SignedU256::positive(U256::from(500u64)),
+            ..LayerAttribution::default()
+        },
+        dual_valuation: make_simple_dv(base_weth, 10_000, 9_950, policy),
+        health: None,
+        risk_flags: Vec::new(),
+        children: Vec::new(),
+    };
+    let yield_tree = PositionLayerSpec {
+        position_id: PositionId::new("yield_tree.beefy").expect("id"),
+        claim: OwnershipClaim {
+            custody_mode: CustodyNodeMode::LookThroughOnly,
+            pledged_into: Some(outer_root),
+            ..collateral_view.claim
+        },
+        children: vec![outer_held],
+        ..collateral_view.clone()
+    };
+    (collateral_view, yield_tree)
+}
+
+#[test]
+fn fc09_portfolio_snapshot_is_order_independent_and_deduplicates_duplicate_branch_yield() {
+    let base_weth = AssetId::erc20(Chain::Base, WETH_BASE);
+    let policy = DualValuationPolicy::standard(Bps::new(200).expect("bps"), 5);
+    let (collateral_view, yield_tree) = build_fc09_duplicate_branch_trees(base_weth, policy);
+
+    let make_input = |trees: Vec<PositionLayerSpec>| PortfolioBuildInput {
+        owner: OWNER,
+        denom: DenomDisplaySpec {
+            base_currency: base_weth,
+            decimals: 18,
+            symbol: "WETH".to_owned(),
+        },
+        block_refs: vec![sample_block(Chain::Base, 47_000_000, 1_782_414_000)],
+        observed_unix_ms: 1_782_414_000_000,
+        position_trees: trees,
+        liabilities: Vec::new(),
+        policy,
+    };
+
+    let (snap_ab, _) = build_portfolio_snapshot(&make_input(vec![
+        collateral_view.clone(),
+        yield_tree.clone(),
+    ]))
+    .expect("order [A, B] builds");
+    let (snap_ba, _) = build_portfolio_snapshot(&make_input(vec![yield_tree, collateral_view]))
+        .expect("order [B, A] builds");
+
+    assert_eq!(
+        snap_ab.total_dual_valuation.onchain_mark_base.as_deref(),
+        Some("10000"),
+        "FC-09: collateral-first ordering MUST NOT double-count pledged receipt"
+    );
+    assert_eq!(snap_ab.total_dual_valuation, snap_ba.total_dual_valuation);
+    assert_eq!(snap_ab.total_principal_base, snap_ba.total_principal_base);
+    assert_eq!(snap_ab.total_principal_base.raw_signed, "9500");
+    // Yield = 300 (pledged_root counted ONCE) + 150 (outer_root counted ONCE) = 450 (NOT 750!).
+    assert_eq!(snap_ab.total_accrued_yield_base.raw_signed, "450");
+    assert_eq!(
+        snap_ab.total_accrued_yield_base,
+        snap_ba.total_accrued_yield_base
+    );
+    assert_eq!(snap_ab.total_incentives_base.raw_signed, "100");
+    assert_eq!(snap_ab.total_fees_base.raw_signed, "20");
+    assert_eq!(snap_ab.total_realized_pnl_base.raw_signed, "50");
+    assert_eq!(snap_ab.total_unrealized_pnl_base.raw_signed, "500");
+    assert!(
+        snap_ab
+            .positions
+            .first()
+            .expect("collateral node")
+            .is_look_through_only,
+        "collateral view node referencing pledged root MUST have is_look_through_only == true"
+    );
+}
+
+fn build_acct003_checkpoints(t0: u64, day: u64) -> Vec<HistoricalCheckpointInput> {
+    vec![
+        HistoricalCheckpointInput {
+            block_ref: sample_block(Chain::Base, 40_000_000, t0),
+            onchain_mark_base: Some(U256::from(10_000u64)),
+            swap_realizable_base: Some(U256::from(9_980u64)),
+            external_cashflow_base: SignedU256::ZERO,
+            principal_base: SignedU256::positive(U256::from(10_000u64)),
+            native_yield_base: SignedU256::ZERO,
+            swap_fees_base: SignedU256::ZERO,
+            incentives_base: SignedU256::ZERO,
+            protocol_fees_base: SignedU256::ZERO,
+            gas_fees_base: SignedU256::ZERO,
+            realized_pnl_base: SignedU256::ZERO,
+            unrealized_pnl_base: SignedU256::ZERO,
+            completeness: ValuationCompleteness::Complete,
+            position_layers: vec![HistoricalPositionCheckpoint {
+                position_id: PositionId::new("weth_stack").expect("id"),
+                protocol: "pendle_v4".to_owned(),
+                layer_depth: 3,
+                onchain_mark_base: Some(U256::from(10_000u64)),
+                swap_realizable_base: Some(U256::from(9_980u64)),
+                external_cashflow_base: SignedU256::ZERO,
+                principal_base: SignedU256::positive(U256::from(10_000u64)),
+                native_yield_base: SignedU256::ZERO,
+                swap_fees_base: SignedU256::ZERO,
+                incentives_base: SignedU256::ZERO,
+                protocol_fees_base: SignedU256::ZERO,
+                gas_fees_base: SignedU256::ZERO,
+                realized_pnl_base: SignedU256::ZERO,
+                unrealized_pnl_base: SignedU256::ZERO,
+                completeness: ValuationCompleteness::Complete,
+            }],
+        },
+        HistoricalCheckpointInput {
+            block_ref: sample_block(Chain::Base, 41_296_000, t0 + 30 * day),
+            onchain_mark_base: Some(U256::from(10_250u64)),
+            swap_realizable_base: Some(U256::from(10_220u64)),
+            external_cashflow_base: SignedU256::ZERO,
+            principal_base: SignedU256::positive(U256::from(10_000u64)),
+            native_yield_base: SignedU256::positive(U256::from(250u64)),
+            swap_fees_base: SignedU256::ZERO,
+            incentives_base: SignedU256::ZERO,
+            protocol_fees_base: SignedU256::ZERO,
+            gas_fees_base: SignedU256::ZERO,
+            realized_pnl_base: SignedU256::ZERO,
+            unrealized_pnl_base: SignedU256::positive(U256::from(250u64)),
+            completeness: ValuationCompleteness::Complete,
+            position_layers: Vec::new(),
+        },
+        HistoricalCheckpointInput {
+            block_ref: sample_block(Chain::Base, 41_944_000, t0 + 45 * day),
+            onchain_mark_base: Some(U256::from(6_250u64)),
+            swap_realizable_base: Some(U256::from(6_230u64)),
+            external_cashflow_base: SignedU256::negative(U256::from(4_000u64)),
+            principal_base: SignedU256::positive(U256::from(6_000u64)),
+            native_yield_base: SignedU256::positive(U256::from(250u64)),
+            swap_fees_base: SignedU256::ZERO,
+            incentives_base: SignedU256::ZERO,
+            protocol_fees_base: SignedU256::ZERO,
+            gas_fees_base: SignedU256::ZERO,
+            realized_pnl_base: SignedU256::ZERO,
+            unrealized_pnl_base: SignedU256::positive(U256::from(250u64)),
+            completeness: ValuationCompleteness::Complete,
+            position_layers: Vec::new(),
+        },
+        HistoricalCheckpointInput {
+            block_ref: sample_block(Chain::Base, 43_888_000, t0 + 90 * day),
+            onchain_mark_base: Some(U256::from(6_330u64)),
+            swap_realizable_base: Some(U256::from(6_310u64)),
+            external_cashflow_base: SignedU256::ZERO,
+            principal_base: SignedU256::positive(U256::from(6_000u64)),
+            native_yield_base: SignedU256::positive(U256::from(250u64)),
+            swap_fees_base: SignedU256::ZERO,
+            incentives_base: SignedU256::positive(U256::from(100u64)),
+            protocol_fees_base: SignedU256::ZERO,
+            gas_fees_base: SignedU256::positive(U256::from(20u64)),
+            realized_pnl_base: SignedU256::positive(U256::from(80u64)),
+            unrealized_pnl_base: SignedU256::positive(U256::from(250u64)),
+            completeness: ValuationCompleteness::Complete,
+            position_layers: Vec::new(),
+        },
+    ]
+}
+
+#[test]
+fn acct003_historical_twr_mwr_pnl_and_rfc4180_csv_json_export() {
+    let base_weth = AssetId::erc20(Chain::Base, WETH_BASE);
+    let t0 = 1_767_225_600u64; // 2026-01-01T00:00:00Z
+    let day = 86_400u64;
+    let checkpoints = build_acct003_checkpoints(t0, day);
+
+    let export =
+        build_historical_analytics_export(OWNER, base_weth, CostBasisMethod::Fifo, &checkpoints)
+            .expect("historical export succeeds");
+
+    assert_eq!(export.summary.net_external_cashflow_base_raw, "-4000");
+    assert_eq!(export.summary.total_pnl_base_raw, "330");
+    assert_eq!(
+        export.summary.max_drawdown_bps, 0,
+        "external withdrawal MUST NOT create a fake drawdown"
+    );
+    // Exact TWR: (10250 / 10000) * (6250 / 6250) * (6330 / 6250) = 1.025 * 1.0128 = 1.03812 => +381 bps!
+    assert_eq!(export.summary.cumulative_twr_bps, Some(381));
+    let mwr = export.summary.cumulative_mwr_bps.expect("mwr solved");
+    assert!(
+        (400..=425).contains(&mwr),
+        "expected cumulative MWR in [400, 425] bps, got {mwr}"
+    );
+
+    // Verify closed-form annualized XIRR: -1000 at t=0, +1100 at t=365d => exactly +1000 bps (10.00%)!
+    let xirr = compute_mwr_bps(
+        &[
+            TimedCashFlow {
+                timestamp_unix_secs: t0,
+                amount_base: -1_000_000,
+            },
+            TimedCashFlow {
+                timestamp_unix_secs: t0 + 365 * day,
+                amount_base: 1_100_000,
+            },
+        ],
+        MwrHorizon::Annualized365Days,
+    )
+    .expect("exact 10% XIRR");
+    assert!(
+        (999..=1_001).contains(&xirr),
+        "expected 1000 bps (+/- 1 bps), got {xirr}"
+    );
+
+    // Verify RFC 4180 CSV export format, UTC ISO-8601 date, header, and canonical JSON round-trip!
+    assert_eq!(format_unix_secs_utc(t0), "2026-01-01T00:00:00Z");
+    let csv = export_historical_csv(&export);
+    let mut lines = csv.split("\r\n");
+    assert_eq!(lines.next(), Some(HISTORICAL_CSV_HEADER));
+    let first_data_row = lines.next().expect("first row");
+    assert!(
+        first_data_row.starts_with("2026-01-01T00:00:00Z,8453,40000000,"),
+        "unexpected first CSV row: {first_data_row}"
+    );
+    assert_eq!(
+        first_data_row.split(',').count(),
+        HISTORICAL_CSV_HEADER.split(',').count(),
+        "every CSV row must match exact column count"
+    );
+
+    let json = export_historical_json(&export).expect("json export");
+    let parsed: hpm_domain::HistoricalAnalyticsExport =
+        serde_json::from_str(&json).expect("json roundtrip");
+    assert_eq!(parsed, export);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn prop_signed_u256_add_sub_roundtrip(a in -1_000_000_000i128..1_000_000_000i128, b in -1_000_000_000i128..1_000_000_000i128) {
+        let sa = SignedU256::from_i128(a);
+        let sb = SignedU256::from_i128(b);
+        let sum = sa.checked_add(sb).expect("no overflow");
+        let back = sum.checked_sub(sb).expect("no overflow");
+        assert_eq!(back, sa);
+        assert_eq!(sum.to_i128(), a.checked_add(b));
+    }
+
+    #[test]
+    fn prop_fifo_cost_basis_conserved_across_partial_disposals(
+        qty1 in 1u64..100_000u64,
+        cost1 in 1u64..1_000_000u64,
+        qty2 in 1u64..100_000u64,
+        cost2 in 1u64..1_000_000u64,
+        sell_frac_bps in 1u64..=10_000u64,
+    ) {
+        let base_usdc = AssetId::erc20(Chain::EthereumMainnet, USDC_MAINNET);
+        let asset = AssetId::erc20(Chain::Base, WSTETH_BASE);
+        let pos = PositionId::new("prop_pos").expect("id");
+
+        let mut ledger = LotLedger::new(base_usdc, CostBasisMethod::Fifo);
+        ledger.record_acquisition(AcquisitionRequest {
+            lot_id: "l1".to_owned(),
+            position_id: pos.clone(),
+            asset,
+            timestamp_unix_secs: 1_700_000_000,
+            quantity: U256::from(qty1),
+            cost_base: U256::from(cost1),
+            cash_flow_kind: CashFlowKind::ExternalDeposit,
+        }).expect("acq1");
+        ledger.record_acquisition(AcquisitionRequest {
+            lot_id: "l2".to_owned(),
+            position_id: pos.clone(),
+            asset,
+            timestamp_unix_secs: 1_700_001_000,
+            quantity: U256::from(qty2),
+            cost_base: U256::from(cost2),
+            cash_flow_kind: CashFlowKind::ExternalDeposit,
+        }).expect("acq2");
+
+        let total_qty = u128::from(qty1) + u128::from(qty2);
+        let total_cost = u128::from(cost1) + u128::from(cost2);
+        let sell_qty = ((total_qty * u128::from(sell_frac_bps)) / 10_000).max(1);
+        let rem_qty = total_qty - sell_qty;
+
+        let d1 = ledger.record_disposal(&DisposalRequest {
+            position_id: pos.clone(),
+            asset,
+            timestamp_unix_secs: 1_700_002_000,
+            quantity: U256::from(sell_qty),
+            proceeds_base: U256::from(sell_qty * 2),
+            specific_lot_id: None,
+            cash_flow_kind: CashFlowKind::ExternalWithdrawal,
+        }).expect("disp1");
+
+        let rem_cost = ledger.total_remaining_cost_basis().expect("rem cost");
+        assert_eq!(d1.relieved_cost_base + rem_cost, U256::from(total_cost));
+
+        if rem_qty > 0 {
+            let d2 = ledger.record_disposal(&DisposalRequest {
+                position_id: pos,
+                asset,
+                timestamp_unix_secs: 1_700_003_000,
+                quantity: U256::from(rem_qty),
+                proceeds_base: U256::from(rem_qty * 2),
+                specific_lot_id: None,
+                cash_flow_kind: CashFlowKind::ExternalWithdrawal,
+            }).expect("disp2");
+            assert_eq!(
+                d1.relieved_cost_base + d2.relieved_cost_base,
+                U256::from(total_cost),
+                "full liquidation must relieve 100% of original cost basis with zero dust loss"
+            );
+            assert_eq!(ledger.total_remaining_cost_basis().expect("zero"), U256::ZERO);
+        }
+    }
+}
