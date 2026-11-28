@@ -281,6 +281,17 @@ pub struct PreAsyncDecision {
 /// `ParallelPreAsync` Wave 0 admission (`M12`).
 pub const DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI: u128 = 1_000_000_000_000_000;
 
+/// Verified on-chain ERC-4626 vault exchange-rate snapshot observed at a pinned block (`M9`/`FC-06`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PinnedVaultRate {
+    /// Canonical block hash at which `(total_assets, total_shares)` were observed.
+    pub snapshot_block_hash: B256,
+    /// Observed `IERC4626.totalAssets()` at `snapshot_block_hash` (must be `> 0`).
+    pub total_assets: u128,
+    /// Observed `IERC4626.totalSupply()` at `snapshot_block_hash` (must be `> 0`).
+    pub total_shares: u128,
+}
+
 /// Configuration parameters governing the 5-pass Flow DAG optimizer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowPlannerConfig {
@@ -291,13 +302,19 @@ pub struct FlowPlannerConfig {
     /// Set of `(Chain, TokenAddress)` pairs requiring zero-first ERC-20 `approve(spender, 0)`.
     pub zero_reset_tokens: BTreeSet<(Chain, Address)>,
     /// Observed wallet balances `(Chain, Owner, AssetId) -> balance` for Pass 4 `E6005` & Pass 5
-    /// pre-existing destination inventory verification.
+    /// pre-existing destination inventory & native gas cover verification.
     pub observed_balances: BTreeMap<(Chain, Address, AssetId), u128>,
     /// Explicitly reserved destination native gas balances `(Chain, Sender) -> wei` verified by
-    /// Pass 5 `ParallelPreAsync` admission (`M12` — never trusting bare caller flags!).
+    /// Pass 5 `ParallelPreAsync` admission (`M12` — NEVER inferred from raw observed balance!).
     pub reserved_native_gas_wei: BTreeMap<(Chain, Address), u128>,
+    /// Optional per-sender Wave 1+ gas requirement `(Chain, Sender) -> wei` (falls back to
+    /// `min_pre_async_gas_reserve_wei` when omitted).
+    pub required_wave1_plus_gas_wei: BTreeMap<(Chain, Address), u128>,
     /// Minimum required reserved destination native gas in wei for Wave 0 admission.
     pub min_pre_async_gas_reserve_wei: u128,
+    /// Pinned on-chain ERC-4626 vault snapshot rates `(Chain, VaultAddress) -> PinnedVaultRate`
+    /// required by Pass 2 `FC-06` `VaultShare` netting (`M9` — fail-closed if unpinned!).
+    pub pinned_vault_rates: BTreeMap<(Chain, Address), PinnedVaultRate>,
     /// Conservative assumed DEX fee/impact saved (in bps) on Pass 2 netted volume.
     pub assumed_netting_fee_bps: u32,
     /// Pass 3 swap merge quote evaluation policy (defaults to fail-closed `ExplicitQuotes`).
@@ -319,7 +336,9 @@ impl FlowPlannerConfig {
             zero_reset_tokens,
             observed_balances: BTreeMap::new(),
             reserved_native_gas_wei: BTreeMap::new(),
+            required_wave1_plus_gas_wei: BTreeMap::new(),
             min_pre_async_gas_reserve_wei: DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI,
+            pinned_vault_rates: BTreeMap::new(),
             assumed_netting_fee_bps: 30,
             swap_merge_policy: SwapMergePolicy::default(),
             primary_source_chain: None,

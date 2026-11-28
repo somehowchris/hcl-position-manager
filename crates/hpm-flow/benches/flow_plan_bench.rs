@@ -328,6 +328,10 @@ fn bench_flow_plan_250_positions(c: &mut Criterion) {
         (Chain::Base, ALT_OWNER),
         hpm_flow::DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI,
     );
+    cfg_par.observed_balances.insert(
+        (Chain::Base, ALT_OWNER, AssetId::native(Chain::Base)),
+        hpm_flow::DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI.saturating_mul(10),
+    );
     cfg_par
         .observed_balances
         .insert((Chain::Base, OWNER, base_usdc), 1_000_000_000);

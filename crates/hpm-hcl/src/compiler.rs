@@ -31,9 +31,10 @@ use crate::contracts::{
     resolve_abi_call,
 };
 use crate::eval::{
-    ActionOutputSlot, AssetDef, ConstValue, EvalEnv, EvalPayload, SsaEvalSink, TypedValue,
-    asset_mismatch_diag, dep_kind_for_provenance, eval_expr, eval_expr_ssa, join_provenance,
-    materialize_value_in_graph, parse_decimal_to_u256, parse_raw_u256,
+    ActionOutputIndex, ActionOutputSlot, AssetDef, ConstValue, EvalEnv, EvalPayload, EvalScope,
+    SsaEvalSink, TypedValue, asset_mismatch_diag, dep_kind_for_provenance, eval_expr_in_scope,
+    eval_expr_ssa_in_scope, join_provenance, materialize_value_in_graph, parse_decimal_to_u256,
+    parse_raw_u256,
 };
 use crate::parser::parse_source;
 use crate::schema::{
@@ -251,7 +252,7 @@ pub fn compile_source(
                 sb.instance_prefix.as_deref(),
                 &mut diagnostics,
             );
-            state.env.active_overlay = prev_overlay;
+            state.active_overlay = prev_overlay;
         }
     }
 
@@ -317,6 +318,8 @@ struct CompilerState<'a> {
     options: &'a CompileOptions,
     workspace: WorkspaceMetadata,
     env: EvalEnv,
+    action_output_index: ActionOutputIndex,
+    active_overlay: Option<Arc<BTreeMap<String, TypedValue>>>,
     contracts: BTreeMap<String, CompiledContract>,
     mandates: BTreeMap<String, RiskMandate>,
     mandate_spans: BTreeMap<String, SourceSpan>,
@@ -377,6 +380,8 @@ impl<'a> CompilerState<'a> {
             options,
             workspace: WorkspaceMetadata::default(),
             env: EvalEnv::default(),
+            action_output_index: BTreeMap::new(),
+            active_overlay: None,
             contracts: BTreeMap::new(),
             mandates: BTreeMap::new(),
             mandate_spans: BTreeMap::new(),
@@ -403,6 +408,14 @@ impl<'a> CompilerState<'a> {
             .map_or(Chain::EthereumMainnet, |a| a.chain)
     }
 
+    fn eval_scope(&self) -> EvalScope<'_> {
+        EvalScope::with_context(
+            &self.env,
+            &self.action_output_index,
+            self.active_overlay.as_deref(),
+        )
+    }
+
     fn eval_ssa(
         &mut self,
         arena: &AstArena,
@@ -410,18 +423,23 @@ impl<'a> CompilerState<'a> {
         default_chain: Chain,
         diagnostics: &mut DiagnosticEnvelope,
     ) -> Option<TypedValue> {
+        let scope = EvalScope::with_context(
+            &self.env,
+            &self.action_output_index,
+            self.active_overlay.as_deref(),
+        );
         let mut sink = SsaEvalSink {
             graph: &mut self.graph,
             default_chain,
         };
-        eval_expr_ssa(arena, expr_id, &self.env, &mut sink, diagnostics)
+        eval_expr_ssa_in_scope(arena, expr_id, scope, &mut sink, diagnostics)
     }
 
     fn swap_overlay(
         &mut self,
         next: Option<&Arc<BTreeMap<String, TypedValue>>>,
     ) -> Option<Arc<BTreeMap<String, TypedValue>>> {
-        core::mem::replace(&mut self.env.active_overlay, next.map(Arc::clone))
+        core::mem::replace(&mut self.active_overlay, next.map(Arc::clone))
     }
 
     fn alloc_batch_id(&mut self, chain: Chain, batch_name: &str) -> BatchId {
@@ -513,19 +531,20 @@ impl<'a> CompilerState<'a> {
             return;
         }
 
-        let chain = attr_string(arena, block, "chain", &self.env, diagnostics)
+        let scope = self.eval_scope();
+        let chain = attr_string(arena, block, "chain", scope, diagnostics)
             .and_then(|(s, sp)| parse_chain_slug(&s, sp, diagnostics));
-        let decimals = parse_asset_decimals(arena, block, &name, &self.env, diagnostics);
+        let decimals = parse_asset_decimals(arena, block, &name, scope, diagnostics);
         let asset_mode = if arena
             .find_attr(block, "native")
-            .and_then(|a| eval_expr(arena, a.value, &self.env, diagnostics))
+            .and_then(|a| eval_expr_in_scope(arena, a.value, scope, diagnostics))
             .is_some_and(|v| matches!(v.as_const(), Some(ConstValue::Bool(true))))
         {
             AssetDeclMode::Native
         } else {
             AssetDeclMode::Token
         };
-        let addr_opt = parse_asset_address(arena, block, &self.env, diagnostics);
+        let addr_opt = parse_asset_address(arena, block, scope, diagnostics);
 
         if !validate_asset_required_attrs(arena, block, &name, asset_mode, diagnostics) {
             return;
@@ -544,9 +563,9 @@ impl<'a> CompilerState<'a> {
             }
         };
 
-        let symbol = attr_string(arena, block, "symbol", &self.env, diagnostics).map(|(s, _)| s);
+        let symbol = attr_string(arena, block, "symbol", scope, diagnostics).map(|(s, _)| s);
         let receipt_standard = if let Some((std_str, std_sp)) =
-            attr_string(arena, block, "receipt_standard", &self.env, diagnostics)
+            attr_string(arena, block, "receipt_standard", scope, diagnostics)
         {
             parse_receipt_standard(&std_str, std_sp, diagnostics)
                 .unwrap_or(ReceiptStandard::Erc20Fungible)
@@ -640,19 +659,32 @@ impl<'a> CompilerState<'a> {
         }
         *workspace_state = WorkspacePresence::Seen;
         self.workspace.name = name.to_owned();
-        if let Some((ver, _)) = attr_string(arena, block, "schema_version", &self.env, diagnostics)
-        {
+        if let Some((ver, _)) = attr_string(
+            arena,
+            block,
+            "schema_version",
+            self.eval_scope(),
+            diagnostics,
+        ) {
             self.workspace.schema_version = ver;
         }
-        if let Some((backend_s, sp)) =
-            attr_string(arena, block, "default_backend", &self.env, diagnostics)
-            && let Some(target) = parse_execution_target(&backend_s, sp, diagnostics)
+        if let Some((backend_s, sp)) = attr_string(
+            arena,
+            block,
+            "default_backend",
+            self.eval_scope(),
+            diagnostics,
+        ) && let Some(target) = parse_execution_target(&backend_s, sp, diagnostics)
         {
             self.workspace.default_backend = target;
         }
-        if let Some((strat_s, sp)) =
-            attr_string(arena, block, "async_strategy", &self.env, diagnostics)
-        {
+        if let Some((strat_s, sp)) = attr_string(
+            arena,
+            block,
+            "async_strategy",
+            self.eval_scope(),
+            diagnostics,
+        ) {
             match strat_s.as_str() {
                 "parallel_pre_async" => {
                     self.workspace.async_strategy = AsyncExecutionStrategy::ParallelPreAsync;
@@ -672,7 +704,8 @@ impl<'a> CompilerState<'a> {
             }
         }
         if let Some(bc_attr) = arena.find_attr(block, "base_currency")
-            && let Some(val) = eval_expr(arena, bc_attr.value, &self.env, diagnostics)
+            && let Some(val) =
+                eval_expr_in_scope(arena, bc_attr.value, self.eval_scope(), diagnostics)
         {
             if let Some(ConstValue::AssetRef { asset_id, .. }) = val.as_const() {
                 self.workspace.base_currency = Some(*asset_id);
@@ -687,7 +720,7 @@ impl<'a> CompilerState<'a> {
             }
         }
         if let Some(addr) =
-            parse_optional_address_attr(arena, block, "owner", &self.env, diagnostics)
+            parse_optional_address_attr(arena, block, "owner", self.eval_scope(), diagnostics)
         {
             self.workspace.default_owner = Some(addr);
         }
@@ -716,28 +749,28 @@ impl<'a> CompilerState<'a> {
             return;
         }
 
-        let chains = parse_mandate_chains(arena, block, &self.env, diagnostics);
-        let protocols = parse_mandate_protocols(arena, block, &self.env, diagnostics);
-        let max_slippage_bps = attr_bps(arena, block, "max_slippage_bps", &self.env, diagnostics)
+        let scope = self.eval_scope();
+        let chains = parse_mandate_chains(arena, block, scope, diagnostics);
+        let protocols = parse_mandate_protocols(arena, block, scope, diagnostics);
+        let max_slippage_bps = attr_bps(arena, block, "max_slippage_bps", scope, diagnostics)
             .unwrap_or_else(|| Bps::new(50).unwrap_or(Bps::ZERO));
-        let max_drain_bps = attr_bps(arena, block, "max_drain_bps", &self.env, diagnostics)
+        let max_drain_bps = attr_bps(arena, block, "max_drain_bps", scope, diagnostics)
             .unwrap_or_else(|| Bps::new(100).unwrap_or(Bps::ZERO));
-        let mode = parse_mandate_mode(arena, block, &self.env, diagnostics);
-        let raw_calldata = if attr_bool(arena, block, "allow_raw_calldata", &self.env, diagnostics)
-            == Some(true)
-        {
-            RawCalldataPolicy::Allowed
-        } else {
-            RawCalldataPolicy::Disallowed
-        };
+        let mode = parse_mandate_mode(arena, block, scope, diagnostics);
+        let raw_calldata =
+            if attr_bool(arena, block, "allow_raw_calldata", scope, diagnostics) == Some(true) {
+                RawCalldataPolicy::Allowed
+            } else {
+                RawCalldataPolicy::Disallowed
+            };
         let metamorphic =
-            if attr_bool(arena, block, "allow_metamorphic", &self.env, diagnostics) == Some(true) {
+            if attr_bool(arena, block, "allow_metamorphic", scope, diagnostics) == Some(true) {
                 MetamorphicPolicy::AllowExplicitlyWaived
             } else {
                 MetamorphicPolicy::RejectSelfDestruct
             };
 
-        let Some(health) = parse_mandate_health(arena, block, name, &self.env, diagnostics) else {
+        let Some(health) = parse_mandate_health(arena, block, name, scope, diagnostics) else {
             return;
         };
 
@@ -803,7 +836,9 @@ impl<'a> CompilerState<'a> {
             return;
         }
 
-        let Some((type_str, sp)) = attr_string(arena, block, "type", &self.env, diagnostics) else {
+        let Some((type_str, sp)) =
+            attr_string(arena, block, "type", self.eval_scope(), diagnostics)
+        else {
             diagnostics.push(missing_attr_diag(
                 "type",
                 &format!("{kw} \"{name}\""),
@@ -842,7 +877,8 @@ impl<'a> CompilerState<'a> {
         }
 
         if let Some(def_attr) = arena.find_attr(block, "default") {
-            if let Some(val) = eval_expr(arena, def_attr.value, &self.env, diagnostics)
+            if let Some(val) =
+                eval_expr_in_scope(arena, def_attr.value, self.eval_scope(), diagnostics)
                 && check_type_compat(declared_ty, val.ty, label_span, val.span, diagnostics)
             {
                 self.env.inputs.insert(name, val);
@@ -992,7 +1028,7 @@ impl<'a> CompilerState<'a> {
             if let Some(val) = self.eval_ssa(arena, item.expr_id, default_chain, diagnostics) {
                 self.env.locals.insert(name.to_owned(), val);
             }
-            self.env.active_overlay = prev_overlay;
+            self.active_overlay = prev_overlay;
         }
     }
 
@@ -1010,12 +1046,11 @@ impl<'a> CompilerState<'a> {
             let Some(arena) = arenas.get(item.arena_idx) else {
                 continue;
             };
-            let prev_overlay =
-                core::mem::replace(&mut self.env.active_overlay, item.param_bindings);
+            let prev_overlay = core::mem::replace(&mut self.active_overlay, item.param_bindings);
             if let Some(val) = self.eval_ssa(arena, item.expr_id, default_chain, diagnostics) {
                 self.env.locals.insert(item.name, val);
             }
-            self.env.active_overlay = prev_overlay;
+            self.active_overlay = prev_overlay;
         }
     }
 
@@ -1042,8 +1077,9 @@ impl<'a> CompilerState<'a> {
                 continue;
             }
             let prev_overlay = self.swap_overlay(sb.param_bindings.as_ref());
-            let compiled = compile_contract_block(arena, block, &self.env, &ctx, diagnostics);
-            self.env.active_overlay = prev_overlay;
+            let compiled =
+                compile_contract_block(arena, block, self.eval_scope(), &ctx, diagnostics);
+            self.active_overlay = prev_overlay;
 
             if let Some(mut c) = compiled {
                 c.alias = prefix_name(sb.instance_prefix.as_deref(), &c.alias);
@@ -1107,7 +1143,7 @@ impl<'a> CompilerState<'a> {
 
         let prev_overlay = self.swap_overlay(sb.param_bindings.as_ref());
         let parsed = self.extract_position_fields(arena, block, &name, sb, diagnostics);
-        self.env.active_overlay = prev_overlay;
+        self.active_overlay = prev_overlay;
 
         let raw = parsed?;
         validate_position_chain_alignment(&raw, diagnostics);
@@ -1127,7 +1163,8 @@ impl<'a> CompilerState<'a> {
         sb: &ScheduledBlock,
         diagnostics: &mut DiagnosticEnvelope,
     ) -> Option<RawPosition> {
-        let chain = attr_string(arena, block, "chain", &self.env, diagnostics)
+        let scope = self.eval_scope();
+        let chain = attr_string(arena, block, "chain", scope, diagnostics)
             .and_then(|(s, sp)| parse_chain_slug(&s, sp, diagnostics));
         if arena.find_attr(block, "chain").is_none() {
             diagnostics.push(missing_attr_diag(
@@ -1140,20 +1177,18 @@ impl<'a> CompilerState<'a> {
         let owner = resolve_owner_attr(
             arena,
             block,
-            &self.env,
+            scope,
             self.workspace.default_owner,
             diagnostics,
         );
-        let protocol = attr_string(arena, block, "protocol", &self.env, diagnostics)
+        let protocol = attr_string(arena, block, "protocol", scope, diagnostics)
             .and_then(|(s, sp)| parse_protocol_slug(&s, sp, diagnostics));
-        let underlying_protocol =
-            attr_string(arena, block, "underlying_proto", &self.env, diagnostics)
-                .and_then(|(s, sp)| parse_protocol_slug(&s, sp, diagnostics));
+        let underlying_protocol = attr_string(arena, block, "underlying_proto", scope, diagnostics)
+            .and_then(|(s, sp)| parse_protocol_slug(&s, sp, diagnostics));
 
-        let base_currency =
-            resolve_asset_attr(arena, block, "base_currency", &self.env, diagnostics)
-                .map(|(a, _)| a)
-                .or(self.workspace.base_currency);
+        let base_currency = resolve_asset_attr(arena, block, "base_currency", scope, diagnostics)
+            .map(|(a, _)| a)
+            .or(self.workspace.base_currency);
         if base_currency.is_none() {
             diagnostics.push(missing_attr_diag(
                 "base_currency",
@@ -1163,7 +1198,7 @@ impl<'a> CompilerState<'a> {
         }
 
         let receipt_asset_res =
-            resolve_asset_attr(arena, block, "receipt_asset", &self.env, diagnostics);
+            resolve_asset_attr(arena, block, "receipt_asset", scope, diagnostics);
         if arena.find_attr(block, "receipt_asset").is_none() {
             diagnostics.push(missing_attr_diag(
                 "receipt_asset",
@@ -1172,18 +1207,18 @@ impl<'a> CompilerState<'a> {
             ));
         }
 
-        let layer_kind = attr_string(arena, block, "layer_kind", &self.env, diagnostics)
+        let layer_kind = attr_string(arena, block, "layer_kind", scope, diagnostics)
             .map_or_else(|| "position".to_owned(), |(s, _)| s);
         let receipt_standard = resolve_position_receipt_standard(
             arena,
             block,
             protocol,
             receipt_asset_res,
-            &self.env,
+            scope,
             diagnostics,
         );
         let pool_address =
-            parse_optional_address_attr(arena, block, "pool_address", &self.env, diagnostics);
+            parse_optional_address_attr(arena, block, "pool_address", scope, diagnostics);
         let parent_name = arena
             .find_attr(block, "parent")
             .and_then(|a| extract_position_ref_name(arena, a.value, diagnostics))
@@ -1316,7 +1351,7 @@ impl<'a> CompilerState<'a> {
                 }
                 _ => {}
             }
-            self.env.active_overlay = prev_overlay;
+            self.active_overlay = prev_overlay;
         }
         self.flush_deferred_read_locals(arenas, diagnostics);
     }
@@ -1350,9 +1385,10 @@ impl<'a> CompilerState<'a> {
             return;
         }
 
-        let chain = attr_string(arena, block, "chain", &self.env, diagnostics)
+        let scope = self.eval_scope();
+        let chain = attr_string(arena, block, "chain", scope, diagnostics)
             .and_then(|(s, sp)| parse_chain_slug(&s, sp, diagnostics));
-        let max_staleness = attr_u64(arena, block, "max_staleness_blocks", &self.env, diagnostics)
+        let max_staleness = attr_u64(arena, block, "max_staleness_blocks", scope, diagnostics)
             .map_or(2, |(n, _)| n);
 
         let Some((contract_sym, method_sym, name_span, args)) =
@@ -1597,11 +1633,12 @@ impl<'a> CompilerState<'a> {
         }
         self.action_names_seen.insert(name.clone(), label_span);
 
-        let backend = attr_string(arena, block, "backend", &self.env, diagnostics)
+        let scope = self.eval_scope();
+        let backend = attr_string(arena, block, "backend", scope, diagnostics)
             .and_then(|(s, sp)| parse_execution_target(&s, sp, diagnostics))
             .unwrap_or(self.workspace.default_backend);
-        let explicit_batch = attr_string(arena, block, "atomic_batch", &self.env, diagnostics)
-            .or_else(|| attr_string(arena, block, "batch", &self.env, diagnostics))
+        let explicit_batch = attr_string(arena, block, "atomic_batch", scope, diagnostics)
+            .or_else(|| attr_string(arena, block, "batch", scope, diagnostics))
             .map(|(s, _)| s);
 
         let ctx = ActionBuildCtx {
@@ -1632,7 +1669,7 @@ impl<'a> CompilerState<'a> {
         diagnostics: &mut DiagnosticEnvelope,
     ) {
         let Some((chain, asset_in, asset_out)) =
-            parse_swap_assets(arena, block, ctx.name, &self.env, diagnostics)
+            parse_swap_assets(arena, block, ctx.name, self.eval_scope(), diagnostics)
         else {
             return;
         };
@@ -1649,21 +1686,21 @@ impl<'a> CompilerState<'a> {
             return;
         };
 
+        let scope = self.eval_scope();
         let Some(effects) = resolve_swap_router_effects(
             arena,
             block,
             ctx.name,
             self.options.external_quotes,
-            &self.env,
+            scope,
             diagnostics,
         ) else {
             return;
         };
 
         let explicit_slip =
-            attr_bps_with_span(arena, block, "max_slippage_bps", &self.env, diagnostics).or_else(
-                || attr_bps_with_span(arena, block, "slippage_bps", &self.env, diagnostics),
-            );
+            attr_bps_with_span(arena, block, "max_slippage_bps", scope, diagnostics)
+                .or_else(|| attr_bps_with_span(arena, block, "slippage_bps", scope, diagnostics));
         let MandateCheckOutcome::Allowed {
             max_slippage_bps: mandate_cap,
         } = self.enforce_action_mandate(
@@ -1832,7 +1869,8 @@ impl<'a> CompilerState<'a> {
         ctx: &ActionBuildCtx<'_>,
         diagnostics: &mut DiagnosticEnvelope,
     ) {
-        let Some(ep) = parse_bridge_endpoints(arena, block, ctx.name, &self.env, diagnostics)
+        let Some(ep) =
+            parse_bridge_endpoints(arena, block, ctx.name, self.eval_scope(), diagnostics)
         else {
             return;
         };
@@ -1852,7 +1890,7 @@ impl<'a> CompilerState<'a> {
             return;
         }
 
-        let protocol = attr_string(arena, block, "protocol", &self.env, diagnostics)
+        let protocol = attr_string(arena, block, "protocol", self.eval_scope(), diagnostics)
             .and_then(|(s, sp)| parse_protocol_slug(&s, sp, diagnostics))
             .unwrap_or(ProtocolId::AcrossV3);
 
@@ -1992,14 +2030,15 @@ impl<'a> CompilerState<'a> {
         else {
             return;
         };
+        let scope = self.eval_scope();
         let protocol = pos_opt
             .and_then(|p| p.protocol)
             .or_else(|| {
-                attr_string(arena, block, "protocol", &self.env, diagnostics)
+                attr_string(arena, block, "protocol", scope, diagnostics)
                     .and_then(|(s, sp)| parse_protocol_slug(&s, sp, diagnostics))
             })
             .unwrap_or(ProtocolId::Weth);
-        let slip = attr_bps_with_span(arena, block, "slippage_bps", &self.env, diagnostics);
+        let slip = attr_bps_with_span(arena, block, "slippage_bps", scope, diagnostics);
         if matches!(
             self.enforce_action_mandate(
                 arena,
@@ -2124,7 +2163,7 @@ impl<'a> CompilerState<'a> {
         if let Some(pos) = pos_opt {
             return Some(pos.chain);
         }
-        if let Some((s, sp)) = attr_string(arena, block, "chain", &self.env, diagnostics) {
+        if let Some((s, sp)) = attr_string(arena, block, "chain", self.eval_scope(), diagnostics) {
             return parse_chain_slug(&s, sp, diagnostics);
         }
         diagnostics.push(missing_attr_diag(
@@ -2159,7 +2198,7 @@ impl<'a> CompilerState<'a> {
                 return false;
             };
             if let Some((expected_asset, expected_std)) =
-                resolve_asset_attr(arena, block, "asset", &self.env, diagnostics)
+                resolve_asset_attr(arena, block, "asset", self.eval_scope(), diagnostics)
             {
                 if expected_asset.chain != dep.chain {
                     diagnostics.push(asset_mismatch_diag(
@@ -2243,9 +2282,13 @@ impl<'a> CompilerState<'a> {
             return false;
         };
         for entry in arena.object_entries(entries_range) {
-            let Some((key_asset, key_std, key_pos_name)) =
-                resolve_asset_map_key(arena, entry.key, entry.key_span, &self.env, diagnostics)
-            else {
+            let Some((key_asset, key_std, key_pos_name)) = resolve_asset_map_key(
+                arena,
+                entry.key,
+                entry.key_span,
+                self.eval_scope(),
+                diagnostics,
+            ) else {
                 return false;
             };
             let Some(val) = self.eval_ssa(arena, entry.value, dep.chain, diagnostics) else {
@@ -2428,7 +2471,7 @@ impl<'a> CompilerState<'a> {
             return;
         };
         let protocol = pos.protocol.unwrap_or(ProtocolId::Weth);
-        let slip = attr_bps_with_span(arena, block, "slippage_bps", &self.env, diagnostics);
+        let slip = attr_bps_with_span(arena, block, "slippage_bps", self.eval_scope(), diagnostics);
         if matches!(
             self.enforce_action_mandate(
                 arena,
@@ -2532,21 +2575,22 @@ impl<'a> CompilerState<'a> {
                     .map(CompiledPosition::action_view)
             });
 
+        let scope = self.eval_scope();
         let chain = pos_opt
             .map(|p| p.chain)
             .or_else(|| {
-                attr_string(arena, block, "chain", &self.env, diagnostics)
+                attr_string(arena, block, "chain", scope, diagnostics)
                     .and_then(|(s, sp)| parse_chain_slug(&s, sp, diagnostics))
             })
             .unwrap_or(Chain::EthereumMainnet);
         let protocol = pos_opt
             .and_then(|p| p.protocol)
             .or_else(|| {
-                attr_string(arena, block, "protocol", &self.env, diagnostics)
+                attr_string(arena, block, "protocol", scope, diagnostics)
                     .and_then(|(s, sp)| parse_protocol_slug(&s, sp, diagnostics))
             })
             .unwrap_or(ProtocolId::AerodromeV2);
-        let gauge = parse_optional_address_attr(arena, block, "gauge", &self.env, diagnostics)
+        let gauge = parse_optional_address_attr(arena, block, "gauge", scope, diagnostics)
             .unwrap_or(Address::ZERO);
         if matches!(
             self.enforce_action_mandate(
@@ -2560,9 +2604,14 @@ impl<'a> CompilerState<'a> {
             return;
         }
 
-        let Some(claimed_ty) =
-            resolve_claim_output_type(arena, block, chain, ctx.name, &self.env, diagnostics)
-        else {
+        let Some(claimed_ty) = resolve_claim_output_type(
+            arena,
+            block,
+            chain,
+            ctx.name,
+            self.eval_scope(),
+            diagnostics,
+        ) else {
             return;
         };
 
@@ -2620,7 +2669,7 @@ impl<'a> CompilerState<'a> {
             return;
         };
         let Some((protocol, chain, asset, market)) =
-            parse_debt_action_target(arena, block, ctx, &self.env, diagnostics)
+            parse_debt_action_target(arena, block, ctx, self.eval_scope(), diagnostics)
         else {
             return;
         };
@@ -3035,7 +3084,7 @@ impl<'a> CompilerState<'a> {
         diagnostics: &mut DiagnosticEnvelope,
     ) {
         let Some((protocol, chain, asset, market)) =
-            parse_debt_action_target(arena, block, ctx, &self.env, diagnostics)
+            parse_debt_action_target(arena, block, ctx, self.eval_scope(), diagnostics)
         else {
             return;
         };
@@ -3472,7 +3521,8 @@ impl<'a> CompilerState<'a> {
         action_name: &str,
         diagnostics: &mut DiagnosticEnvelope,
     ) -> Option<(Chain, Address)> {
-        let Some((c_alias, c_sp)) = attr_string(arena, block, "contract", &self.env, diagnostics)
+        let Some((c_alias, c_sp)) =
+            attr_string(arena, block, "contract", self.eval_scope(), diagnostics)
         else {
             diagnostics.push(missing_attr_diag(
                 "contract",
@@ -3739,13 +3789,12 @@ impl<'a> CompilerState<'a> {
         output_name: &str,
         slot: ActionOutputSlot,
     ) {
-        if let Some((_, outputs)) = self.env.action_output_index.get_mut(action_name) {
+        if let Some((_, outputs)) = self.action_output_index.get_mut(action_name) {
             outputs.insert(output_name.to_owned(), slot);
         } else {
             let mut outputs = BTreeMap::new();
             outputs.insert(output_name.to_owned(), slot);
-            self.env
-                .action_output_index
+            self.action_output_index
                 .insert(action_name.to_owned(), (verb, outputs));
         }
     }
@@ -3793,7 +3842,8 @@ impl<'a> CompilerState<'a> {
         diagnostics: &mut DiagnosticEnvelope,
     ) -> MandateLookup<'_> {
         if arena.find_attr(block, "mandate").is_some() {
-            let Some((m_name, sp)) = attr_string(arena, block, "mandate", &self.env, diagnostics)
+            let Some((m_name, sp)) =
+                attr_string(arena, block, "mandate", self.eval_scope(), diagnostics)
             else {
                 return MandateLookup::UnknownExplicit;
             };
@@ -4159,7 +4209,7 @@ fn resolve_claim_output_type(
     block: &BlockNode,
     chain: Chain,
     action_name: &str,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<IrType> {
     let has_reward_asset = arena.find_attr(block, "reward_asset").is_some();
@@ -4186,7 +4236,7 @@ fn resolve_claim_output_type(
     } else {
         None
     } {
-        let (asset_id, _) = resolve_asset_attr(arena, block, key, env, diagnostics)?;
+        let (asset_id, _) = resolve_asset_attr(arena, block, key, scope, diagnostics)?;
         if asset_id.chain != chain {
             diagnostics.push(
                 Diagnostic::new(
@@ -4204,7 +4254,7 @@ fn resolve_claim_output_type(
     }
 
     if let Some(list_attr) = arena.find_attr(block, "reward_assets") {
-        let val = eval_expr(arena, list_attr.value, env, diagnostics)?;
+        let val = eval_expr_in_scope(arena, list_attr.value, scope, diagnostics)?;
         let Some(ConstValue::List(items)) = val.as_const() else {
             diagnostics.push(
                 Diagnostic::new(
@@ -4364,10 +4414,10 @@ fn parse_asset_decimals(
     arena: &AstArena,
     block: &BlockNode,
     name: &str,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<u8> {
-    attr_u64(arena, block, "decimals", env, diagnostics).and_then(|(n, sp)| {
+    attr_u64(arena, block, "decimals", scope, diagnostics).and_then(|(n, sp)| {
         if n <= 77 {
             u8::try_from(n).ok()
         } else {
@@ -4386,11 +4436,11 @@ fn parse_asset_decimals(
 fn parse_asset_address(
     arena: &AstArena,
     block: &BlockNode,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<Address> {
     let a = arena.find_attr(block, "address")?;
-    let v = eval_expr(arena, a.value, env, diagnostics)?;
+    let v = eval_expr_in_scope(arena, a.value, scope, diagnostics)?;
     match v.as_const() {
         Some(ConstValue::Address(addr)) => Some(*addr),
         Some(ConstValue::String(s)) => parse_checked_address(s, v.span, diagnostics),
@@ -4458,11 +4508,11 @@ fn parse_optional_address_attr(
     arena: &AstArena,
     block: &BlockNode,
     key: &str,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<Address> {
     let attr = arena.find_attr(block, key)?;
-    let val = eval_expr(arena, attr.value, env, diagnostics)?;
+    let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
     match val.as_const() {
         Some(ConstValue::Address(a)) => Some(*a),
         Some(ConstValue::String(s)) => parse_checked_address(s, val.span, diagnostics),
@@ -4483,12 +4533,12 @@ fn parse_optional_address_attr(
 fn parse_mandate_chains(
     arena: &AstArena,
     block: &BlockNode,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> BTreeSet<Chain> {
     let mut chains = BTreeSet::new();
     if let Some(ch_attr) = arena.find_attr(block, "chains")
-        && let Some(val) = eval_expr(arena, ch_attr.value, env, diagnostics)
+        && let Some(val) = eval_expr_in_scope(arena, ch_attr.value, scope, diagnostics)
         && let Some(ConstValue::List(items)) = val.as_const()
     {
         for item in items {
@@ -4505,12 +4555,12 @@ fn parse_mandate_chains(
 fn parse_mandate_protocols(
     arena: &AstArena,
     block: &BlockNode,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> BTreeSet<ProtocolId> {
     let mut protocols = BTreeSet::new();
     if let Some(p_attr) = arena.find_attr(block, "protocols")
-        && let Some(val) = eval_expr(arena, p_attr.value, env, diagnostics)
+        && let Some(val) = eval_expr_in_scope(arena, p_attr.value, scope, diagnostics)
         && let Some(ConstValue::List(items)) = val.as_const()
     {
         for item in items {
@@ -4527,10 +4577,10 @@ fn parse_mandate_protocols(
 fn parse_mandate_mode(
     arena: &AstArena,
     block: &BlockNode,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> MandateMode {
-    let Some((s, sp)) = attr_string(arena, block, "mode", env, diagnostics) else {
+    let Some((s, sp)) = attr_string(arena, block, "mode", scope, diagnostics) else {
         return MandateMode::Passive;
     };
     match s.as_str() {
@@ -4555,11 +4605,11 @@ fn parse_mandate_health(
     arena: &AstArena,
     block: &BlockNode,
     mandate_name: &str,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<HealthBand> {
     let mut borrow_auth =
-        if let Some((s, sp)) = attr_string(arena, block, "borrow", env, diagnostics) {
+        if let Some((s, sp)) = attr_string(arena, block, "borrow", scope, diagnostics) {
             parse_borrow_authority(&s, None, sp, diagnostics)?
         } else {
             BorrowAuthority::Forbidden
@@ -4581,24 +4631,25 @@ fn parse_mandate_health(
                 allowed_attrs_for_block(BlockKind::Health),
                 diagnostics,
             );
-            if let Some((v, _)) = attr_u64(arena, child, "target_bps", env, diagnostics) {
+            if let Some((v, _)) = attr_u64(arena, child, "target_bps", scope, diagnostics) {
                 target_bps = u32::try_from(v).unwrap_or(u32::MAX);
             }
-            if let Some((v, _)) = attr_u64(arena, child, "tolerance_bps", env, diagnostics) {
+            if let Some((v, _)) = attr_u64(arena, child, "tolerance_bps", scope, diagnostics) {
                 tolerance_bps = u32::try_from(v).unwrap_or(u32::MAX);
             }
-            if let Some((v, _)) = attr_u64(arena, child, "intermediate_floor_bps", env, diagnostics)
+            if let Some((v, _)) =
+                attr_u64(arena, child, "intermediate_floor_bps", scope, diagnostics)
             {
                 floor_bps = u32::try_from(v).unwrap_or(u32::MAX);
             }
             let cap_with_span =
-                match parse_mandate_borrow_cap(arena, child, mandate_name, env, diagnostics) {
+                match parse_mandate_borrow_cap(arena, child, mandate_name, scope, diagnostics) {
                     BorrowCapParse::Absent => None,
                     BorrowCapParse::Valid(q, sp) => Some((q, sp)),
                     BorrowCapParse::Invalid => return None,
                 };
             let cap = cap_with_span.map(|(q, _)| q);
-            if let Some((s, sp)) = attr_string(arena, child, "borrow", env, diagnostics) {
+            if let Some((s, sp)) = attr_string(arena, child, "borrow", scope, diagnostics) {
                 if s == "forbidden"
                     && let Some((_, cap_sp)) = cap_with_span
                 {
@@ -4660,13 +4711,13 @@ fn parse_mandate_borrow_cap(
     arena: &AstArena,
     health_block: &BlockNode,
     mandate_name: &str,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> BorrowCapParse {
     let Some(cap_attr) = arena.find_attr(health_block, "borrow_cap") else {
         return BorrowCapParse::Absent;
     };
-    let Some(val) = eval_expr(arena, cap_attr.value, env, diagnostics) else {
+    let Some(val) = eval_expr_in_scope(arena, cap_attr.value, scope, diagnostics) else {
         return BorrowCapParse::Invalid;
     };
     if let Some(ConstValue::Quantity(q)) = val.as_const() {
@@ -4691,10 +4742,10 @@ fn resolve_position_receipt_standard(
     block: &BlockNode,
     protocol: Option<ProtocolId>,
     receipt_asset_res: Option<(AssetId, ReceiptStandard)>,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> ReceiptStandard {
-    if let Some((s, sp)) = attr_string(arena, block, "receipt_standard", env, diagnostics) {
+    if let Some((s, sp)) = attr_string(arena, block, "receipt_standard", scope, diagnostics) {
         parse_receipt_standard(&s, sp, diagnostics).unwrap_or(ReceiptStandard::Erc20Fungible)
     } else if let Some(proto) = protocol {
         default_receipt_standard_for_protocol(proto)
@@ -4815,10 +4866,10 @@ fn parse_swap_assets(
     arena: &AstArena,
     block: &BlockNode,
     name: &str,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<(Chain, AssetId, AssetId)> {
-    let Some((chain_s, chain_sp)) = attr_string(arena, block, "chain", env, diagnostics) else {
+    let Some((chain_s, chain_sp)) = attr_string(arena, block, "chain", scope, diagnostics) else {
         diagnostics.push(missing_attr_diag(
             "chain",
             &format!("swap \"{name}\""),
@@ -4827,7 +4878,8 @@ fn parse_swap_assets(
         return None;
     };
     let chain = parse_chain_slug(&chain_s, chain_sp, diagnostics)?;
-    let Some((asset_in, _)) = resolve_asset_attr(arena, block, "asset_in", env, diagnostics) else {
+    let Some((asset_in, _)) = resolve_asset_attr(arena, block, "asset_in", scope, diagnostics)
+    else {
         diagnostics.push(missing_attr_diag(
             "asset_in",
             &format!("swap \"{name}\""),
@@ -4835,7 +4887,7 @@ fn parse_swap_assets(
         ));
         return None;
     };
-    let Some((asset_out, _)) = resolve_asset_attr(arena, block, "asset_out", env, diagnostics)
+    let Some((asset_out, _)) = resolve_asset_attr(arena, block, "asset_out", scope, diagnostics)
     else {
         diagnostics.push(missing_attr_diag(
             "asset_out",
@@ -4870,11 +4922,11 @@ fn resolve_swap_router_effects(
     block: &BlockNode,
     name: &str,
     external_quotes: ExternalQuotePolicy,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<EffectSet> {
     let mut effects = EffectSet::from_bits(EffectSet::ONCHAIN_WRITE);
-    if let Some((r, r_sp)) = attr_string(arena, block, "router", env, diagnostics)
+    if let Some((r, r_sp)) = attr_string(arena, block, "router", scope, diagnostics)
         && r == "one_inch_v6"
     {
         if external_quotes == ExternalQuotePolicy::Disallowed {
@@ -4901,10 +4953,11 @@ fn parse_bridge_endpoints(
     arena: &AstArena,
     block: &BlockNode,
     name: &str,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<BridgeEndpoints> {
-    let Some((src_s, src_sp)) = attr_string(arena, block, "source_chain", env, diagnostics) else {
+    let Some((src_s, src_sp)) = attr_string(arena, block, "source_chain", scope, diagnostics)
+    else {
         diagnostics.push(missing_attr_diag(
             "source_chain",
             &format!("bridge \"{name}\""),
@@ -4912,7 +4965,7 @@ fn parse_bridge_endpoints(
         ));
         return None;
     };
-    let Some((dst_s, dst_sp)) = attr_string(arena, block, "dest_chain", env, diagnostics) else {
+    let Some((dst_s, dst_sp)) = attr_string(arena, block, "dest_chain", scope, diagnostics) else {
         diagnostics.push(missing_attr_diag(
             "dest_chain",
             &format!("bridge \"{name}\""),
@@ -4923,7 +4976,8 @@ fn parse_bridge_endpoints(
     let src_chain = parse_chain_slug(&src_s, src_sp, diagnostics)?;
     let dst_chain = parse_chain_slug(&dst_s, dst_sp, diagnostics)?;
 
-    let Some((asset_in, _)) = resolve_asset_attr(arena, block, "asset_in", env, diagnostics) else {
+    let Some((asset_in, _)) = resolve_asset_attr(arena, block, "asset_in", scope, diagnostics)
+    else {
         diagnostics.push(missing_attr_diag(
             "asset_in",
             &format!("bridge \"{name}\""),
@@ -4931,7 +4985,7 @@ fn parse_bridge_endpoints(
         ));
         return None;
     };
-    let Some((asset_out, _)) = resolve_asset_attr(arena, block, "asset_out", env, diagnostics)
+    let Some((asset_out, _)) = resolve_asset_attr(arena, block, "asset_out", scope, diagnostics)
     else {
         diagnostics.push(missing_attr_diag(
             "asset_out",
@@ -5045,13 +5099,13 @@ fn parse_debt_action_target(
     arena: &AstArena,
     block: &BlockNode,
     ctx: &ActionBuildCtx<'_>,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<(ProtocolId, Chain, AssetId, Address)> {
-    let protocol = attr_string(arena, block, "protocol", env, diagnostics)
+    let protocol = attr_string(arena, block, "protocol", scope, diagnostics)
         .and_then(|(s, sp)| parse_protocol_slug(&s, sp, diagnostics))
         .unwrap_or(ProtocolId::AaveV3);
-    let Some((asset, _)) = resolve_asset_attr(arena, block, "asset", env, diagnostics) else {
+    let Some((asset, _)) = resolve_asset_attr(arena, block, "asset", scope, diagnostics) else {
         diagnostics.push(missing_attr_diag(
             "asset",
             &format!("{} \"{}\"", ctx.verb, ctx.name),
@@ -5059,7 +5113,7 @@ fn parse_debt_action_target(
         ));
         return None;
     };
-    let chain = attr_string(arena, block, "chain", env, diagnostics)
+    let chain = attr_string(arena, block, "chain", scope, diagnostics)
         .and_then(|(s, sp)| parse_chain_slug(&s, sp, diagnostics))
         .unwrap_or(asset.chain);
     if asset.chain != chain {
@@ -5071,7 +5125,7 @@ fn parse_debt_action_target(
         ));
         return None;
     }
-    let market = parse_optional_address_attr(arena, block, "market", env, diagnostics)
+    let market = parse_optional_address_attr(arena, block, "market", scope, diagnostics)
         .unwrap_or(Address::ZERO);
     Some((protocol, chain, asset, market))
 }
@@ -5144,11 +5198,11 @@ fn attr_string(
     arena: &AstArena,
     block: &BlockNode,
     key: &str,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<(String, SourceSpan)> {
     let attr = arena.find_attr(block, key)?;
-    let val = eval_expr(arena, attr.value, env, diagnostics)?;
+    let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
     let val_span = val.span;
     let EvalPayload::Const(ConstValue::String(s)) = val.payload else {
         diagnostics.push(
@@ -5167,11 +5221,11 @@ fn attr_u64(
     arena: &AstArena,
     block: &BlockNode,
     key: &str,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<(u64, SourceSpan)> {
     let attr = arena.find_attr(block, key)?;
-    let val = eval_expr(arena, attr.value, env, diagnostics)?;
+    let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
     let Some(ConstValue::Uint256(u)) = val.as_const() else {
         diagnostics.push(
             Diagnostic::new(
@@ -5189,11 +5243,11 @@ fn attr_bool(
     arena: &AstArena,
     block: &BlockNode,
     key: &str,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<bool> {
     let attr = arena.find_attr(block, key)?;
-    let val = eval_expr(arena, attr.value, env, diagnostics)?;
+    let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
     let Some(ConstValue::Bool(b)) = val.as_const() else {
         diagnostics.push(
             Diagnostic::new(
@@ -5211,21 +5265,21 @@ fn attr_bps(
     arena: &AstArena,
     block: &BlockNode,
     key: &str,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<Bps> {
-    attr_bps_with_span(arena, block, key, env, diagnostics).map(|(b, _)| b)
+    attr_bps_with_span(arena, block, key, scope, diagnostics).map(|(b, _)| b)
 }
 
 fn attr_bps_with_span(
     arena: &AstArena,
     block: &BlockNode,
     key: &str,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<(Bps, SourceSpan)> {
     let attr = arena.find_attr(block, key)?;
-    let val = eval_expr(arena, attr.value, env, diagnostics)?;
+    let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
     match val.as_const() {
         Some(ConstValue::Bps(b)) => Some((*b, val.span)),
         Some(ConstValue::Uint256(u)) => u32::try_from(*u)
@@ -5248,14 +5302,14 @@ fn attr_bps_with_span(
 fn resolve_owner_attr(
     arena: &AstArena,
     block: &BlockNode,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     default_owner: Option<Address>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Address {
     let Some(attr) = arena.find_attr(block, "owner") else {
         return default_owner.unwrap_or(Address::ZERO);
     };
-    let Some(val) = eval_expr(arena, attr.value, env, diagnostics) else {
+    let Some(val) = eval_expr_in_scope(arena, attr.value, scope, diagnostics) else {
         return default_owner.unwrap_or(Address::ZERO);
     };
     match val.as_const() {
@@ -5278,11 +5332,11 @@ fn resolve_asset_attr(
     arena: &AstArena,
     block: &BlockNode,
     key: &str,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<(AssetId, ReceiptStandard)> {
     let attr = arena.find_attr(block, key)?;
-    let val = eval_expr(arena, attr.value, env, diagnostics)?;
+    let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
     match val.as_const() {
         Some(ConstValue::AssetRef {
             asset_id, standard, ..
@@ -5309,12 +5363,12 @@ fn resolve_asset_map_key(
     arena: &AstArena,
     key: ObjectKeyKind,
     key_span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<(AssetId, ReceiptStandard, Option<String>)> {
     match key {
         ObjectKeyKind::Expr(ke) => {
-            let v = eval_expr(arena, ke, env, diagnostics)?;
+            let v = eval_expr_in_scope(arena, ke, scope, diagnostics)?;
             match v.payload {
                 EvalPayload::Const(ConstValue::AssetRef {
                     asset_id, standard, ..
@@ -5338,7 +5392,7 @@ fn resolve_asset_map_key(
         }
         ObjectKeyKind::Ident(sym) => {
             let name = arena.resolve(sym)?;
-            let Some(def) = env.assets.get(name) else {
+            let Some(def) = scope.env().assets.get(name) else {
                 diagnostics.push(
                     Diagnostic::new(DiagCode::E2002, format!("unknown asset key `{name}`"))
                         .with_span(key_span),

@@ -14,18 +14,19 @@ use hpm_domain::{
 };
 use hpm_execution_ir::{LoweredPayload, PostConditionCommitment, SealedProxyExpectation};
 use hpm_lowering::{
-    ArgMutability, AtomicityRequirement, BalanceFloorCheck, BroadcastReceiptStatus, CallArg,
-    CallArgRole, CallFailureMode, CallKind, CallerContextRequirement, CodehashCheck,
-    DebtPositionKind, ERC20_APPROVE_SELECTOR, ERC20_TRANSFER_SELECTOR, LoweringCall, LoweringError,
+    AaveHealthCheck, ArgMutability, AtomicityRequirement, BalanceDeltaCheck, BalanceFloorCheck,
+    BroadcastReceiptStatus, CallArg, CallArgRole, CallFailureMode, CallKind,
+    CallerContextRequirement, CodehashCheck, DebtPositionKind, DebtTokenCapCheck,
+    ERC20_APPROVE_SELECTOR, ERC20_TRANSFER_SELECTOR, GuardBoundTarget, LoweringCall, LoweringError,
     LoweringPolicy, LoweringRequest, LoweringWarning, MAINNET_USDT_ADDRESS, MEDICI_V1_ODD_SENTINEL,
     MULTICALL3_ADDRESS, MakinaContext, MakinaDispatchSpec, MakinaInstructionMetadata,
     MakinaInstructionType, MakinaMerkleTree, MakinaPairedAccounting, MakinaSwapOrderSpec,
-    MerkleOddPadding, OptionalClaimPolicy, PostConditionBundle, PostConditionGuardPolicy,
-    PostConditionGuardSpec, ReturnCaptureMode, ReturnDataShape, SafeErc20ReturnPolicy,
-    SlotCommitment, UnpinnedSlotPolicy, WEIROLL_ALLOWED_FLAGS_MASK, WEIROLL_END_OF_ARGS,
-    WEIROLL_FLAG_EXTENDED_COMMAND, WEIROLL_FORBIDDEN_UNPINNED_BITS_MASK, WEIROLL_NO_OUTPUT,
-    WeirollDialect, assertCodehashesCall, assertPostConditionsCall,
-    build_assert_deadline_guard_spec, build_post_condition_guard_spec,
+    MaxSpendCheck, MerkleOddPadding, MutableSlotGuardBinding, OptionalClaimPolicy,
+    PostConditionBundle, PostConditionGuardPolicy, PostConditionGuardSpec, ReturnCaptureMode,
+    ReturnDataShape, SafeErc20ReturnPolicy, SlotCommitment, UnpinnedSlotPolicy,
+    WEIROLL_ALLOWED_FLAGS_MASK, WEIROLL_END_OF_ARGS, WEIROLL_FLAG_EXTENDED_COMMAND,
+    WEIROLL_FORBIDDEN_UNPINNED_BITS_MASK, WEIROLL_NO_OUTPUT, WeirollDialect, assertCodehashesCall,
+    assertPostConditionsCall, build_assert_deadline_guard_spec, build_post_condition_guard_spec,
     compile_weiroll_program_for_dialect, compute_caliber_masked_state_hash, compute_commands_hash,
     compute_makina_core_v2_leaf, compute_makina_x_leaf, compute_masked_state_hash,
     compute_medici_v1_leaf, compute_packed_address_array_hash, compute_slot_index_bitmap,
@@ -76,6 +77,20 @@ fn sample_guard_bundle() -> PostConditionBundle {
             account: RECIPIENT,
             minPostBal: U256::from(1u64),
         }],
+        maxSpends: vec![
+            MaxSpendCheck {
+                token: WETH_ETH,
+                account: EXECUTOR,
+                preBalance: U256::from(100_000_000u64),
+                maxSpend: U256::from(10_000_000u64),
+            },
+            MaxSpendCheck {
+                token: WETH_ETH,
+                account: CALIBER,
+                preBalance: U256::from(100_000_000u64),
+                maxSpend: U256::from(10_000_000u64),
+            },
+        ],
         ..PostConditionBundle::default()
     }
 }
@@ -161,6 +176,50 @@ fn sample_usdt_approve_call() -> LoweringCall {
     }
 }
 
+fn build_weiroll_extended_guard() -> PostConditionGuardSpec {
+    let mut guard = build_post_condition_guard_spec(
+        GUARD_ADDR,
+        &PostConditionBundle {
+            deadline: U256::from(1_795_000_300u64),
+            balanceFloors: vec![BalanceFloorCheck {
+                token: WETH_ETH,
+                account: RECIPIENT,
+                minPostBal: U256::from(1u64),
+            }],
+            maxSpends: vec![MaxSpendCheck {
+                token: WETH_ETH,
+                account: EXECUTOR,
+                preBalance: U256::from(100_000u64),
+                maxSpend: U256::from(100u64),
+            }],
+            ..PostConditionBundle::default()
+        },
+    );
+    for arg_index in 0usize..8 {
+        guard.slot_bindings.push(MutableSlotGuardBinding {
+            call_index: 0,
+            arg_index,
+            target: GuardBoundTarget::MaxSpend {
+                token: WETH_ETH,
+                account: EXECUTOR,
+                max_bound: U256::from(100u64),
+            },
+        });
+    }
+    for arg_index in [0usize, 2usize] {
+        guard.slot_bindings.push(MutableSlotGuardBinding {
+            call_index: 1,
+            arg_index,
+            target: GuardBoundTarget::OutputFloorOrDelta {
+                token: WETH_ETH,
+                account: RECIPIENT,
+                min_bound: U256::from(1u64),
+            },
+        });
+    }
+    guard
+}
+
 #[test]
 fn weiroll_golden_word_layout_runtime_wiring_extended_command_and_terminal_guard() {
     let sel = [0xde, 0xad, 0xbe, 0xef];
@@ -226,7 +285,8 @@ fn weiroll_golden_word_layout_runtime_wiring_extended_command_and_terminal_guard
         },
     ];
 
-    let req = base_request(ExecutionTarget::Weiroll, calls);
+    let mut req = base_request(ExecutionTarget::Weiroll, calls);
+    req.post_condition_guard = Some(build_weiroll_extended_guard());
     let sealed = lower_bundle(&req, &LoweringPolicy::default()).unwrap();
     let LoweredPayload::Weiroll { commands, state } = &sealed.bundle.payload else {
         assert!(
@@ -520,7 +580,7 @@ fn fc03_weiroll_rejects_after_receipt_and_127_slot_overflow() {
 #[test]
 fn makina_slot_index_bitmap_regression_and_medici_v1_golden_vector() {
     let policy = LoweringPolicy::default();
-    let bounded = ArgMutability::bounded_up_to(U256::from(20_000_000u64));
+    let bounded = ArgMutability::bounded_up_to(U256::from(10_000_000u64));
     let commitments = vec![
         SlotCommitment {
             slot_index: 0,
@@ -1457,6 +1517,7 @@ fn blocker3_fc10_guard_allowlist_counts_and_deadline_only_rejection() {
         min_output_check_count: 1,
         health_check_count: 0,
         codehash_pin_count: 1,
+        slot_bindings: Vec::new(),
     });
     assert!(matches!(
         lower_bundle(&bad_sel_req, &policy),
@@ -1716,6 +1777,7 @@ fn major_m2_unpinned_slots_require_economic_guard_and_pin_all_slots_policy_pins_
         min_output_check_count: 0,
         health_check_count: 0,
         codehash_pin_count: 1,
+        slot_bindings: Vec::new(),
     };
 
     // 1. MutableBounded slot with codehash-only guard (0 economic bounds) MUST fail closed!
@@ -1751,6 +1813,143 @@ fn major_m2_unpinned_slots_require_economic_guard_and_pin_all_slots_policy_pins_
     .unwrap();
     let bm = compute_slot_index_bitmap(&enc.commitments, enc.state.len()).unwrap();
     assert_eq!(bm, (1u128 << 127) | (1u128 << 126));
+}
+
+#[test]
+fn major_m2_rejects_all_vacuous_guard_check_bounds() {
+    let policy = LoweringPolicy::default();
+    let bounded = ArgMutability::bounded(U256::from(100u64), U256::from(1_000u64));
+    let transfer_call = sample_transfer_call(500, bounded);
+
+    let vacuous_bundles = [
+        PostConditionBundle {
+            deadline: U256::from(1_795_000_300u64),
+            balanceFloors: vec![BalanceFloorCheck {
+                token: WETH_ETH,
+                account: RECIPIENT,
+                minPostBal: U256::ZERO,
+            }],
+            ..PostConditionBundle::default()
+        },
+        PostConditionBundle {
+            deadline: U256::from(1_795_000_300u64),
+            maxSpends: vec![MaxSpendCheck {
+                token: WETH_ETH,
+                account: EXECUTOR,
+                preBalance: U256::from(10_000u64),
+                maxSpend: U256::MAX,
+            }],
+            ..PostConditionBundle::default()
+        },
+        PostConditionBundle {
+            deadline: U256::from(1_795_000_300u64),
+            balanceDeltas: vec![BalanceDeltaCheck {
+                token: WETH_ETH,
+                account: RECIPIENT,
+                preBalance: U256::ZERO,
+                minIncrease: U256::ZERO,
+                maxDecrease: U256::MAX,
+            }],
+            ..PostConditionBundle::default()
+        },
+        PostConditionBundle {
+            deadline: U256::from(1_795_000_300u64),
+            aaveHealthChecks: vec![AaveHealthCheck {
+                pool: TARGET_A,
+                account: EXECUTOR,
+                minHealthFactor: U256::ZERO,
+                maxTotalDebtBase: U256::MAX,
+            }],
+            ..PostConditionBundle::default()
+        },
+        PostConditionBundle {
+            deadline: U256::from(1_795_000_300u64),
+            debtTokenCaps: vec![DebtTokenCapCheck {
+                debtToken: TARGET_A,
+                account: EXECUTOR,
+                maxDebtBalance: U256::MAX,
+            }],
+            ..PostConditionBundle::default()
+        },
+    ];
+    for vac in &vacuous_bundles {
+        let mut req = base_request(ExecutionTarget::Weiroll, vec![transfer_call.clone()]);
+        req.post_condition_guard = Some(build_post_condition_guard_spec(GUARD_ADDR, vac));
+        assert!(matches!(
+            lower_bundle(&req, &policy),
+            Err(LoweringError::MissingMandatoryPostConditionGuard {
+                code: DiagCode::E5001,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn major_m2_rejects_unrelated_token_account_or_weakened_slot_binding() {
+    let policy = LoweringPolicy::default();
+    let bounded = ArgMutability::bounded(U256::from(100u64), U256::from(1_000u64));
+    let transfer_call = sample_transfer_call(500, bounded);
+
+    // 1. Unrelated token, 2. Unrelated account, 3. Weakened MaxSpend (2_000 > max 1_000).
+    let invalid_bundles = [
+        PostConditionBundle {
+            deadline: U256::from(1_795_000_300u64),
+            balanceFloors: vec![BalanceFloorCheck {
+                token: MAINNET_USDT_ADDRESS,
+                account: RECIPIENT,
+                minPostBal: U256::from(100u64),
+            }],
+            maxSpends: vec![MaxSpendCheck {
+                token: MAINNET_USDT_ADDRESS,
+                account: EXECUTOR,
+                preBalance: U256::from(10_000u64),
+                maxSpend: U256::from(1_000u64),
+            }],
+            ..PostConditionBundle::default()
+        },
+        PostConditionBundle {
+            deadline: U256::from(1_795_000_300u64),
+            balanceFloors: vec![BalanceFloorCheck {
+                token: WETH_ETH,
+                account: ATTACKER,
+                minPostBal: U256::from(100u64),
+            }],
+            maxSpends: vec![MaxSpendCheck {
+                token: WETH_ETH,
+                account: ATTACKER,
+                preBalance: U256::from(10_000u64),
+                maxSpend: U256::from(1_000u64),
+            }],
+            ..PostConditionBundle::default()
+        },
+        PostConditionBundle {
+            deadline: U256::from(1_795_000_300u64),
+            balanceFloors: vec![BalanceFloorCheck {
+                token: WETH_ETH,
+                account: RECIPIENT,
+                minPostBal: U256::from(100u64),
+            }],
+            maxSpends: vec![MaxSpendCheck {
+                token: WETH_ETH,
+                account: EXECUTOR,
+                preBalance: U256::from(10_000u64),
+                maxSpend: U256::from(2_000u64),
+            }],
+            ..PostConditionBundle::default()
+        },
+    ];
+    for bad in &invalid_bundles {
+        let mut req = base_request(ExecutionTarget::Weiroll, vec![transfer_call.clone()]);
+        req.post_condition_guard = Some(build_post_condition_guard_spec(GUARD_ADDR, bad));
+        assert!(matches!(
+            lower_bundle(&req, &policy),
+            Err(LoweringError::PolicyViolation {
+                code: DiagCode::E5005,
+                ..
+            })
+        ));
+    }
 }
 
 #[test]

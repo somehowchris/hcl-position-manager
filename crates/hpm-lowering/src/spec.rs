@@ -397,6 +397,69 @@ pub enum PostConditionGuardPolicy {
     AllowUnguardedSequential,
 }
 
+/// Explicit on-chain `HpmPostConditionGuard` assertion target proving an unpinned
+/// `MutableBounded` or numeric `RuntimeReturn` slot is bounded in the VM (`M2` / `FC-03`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed on-chain post-condition target binding taxonomy for mutable/runtime slots"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "target_kind", rename_all = "snake_case")]
+pub enum GuardBoundTarget {
+    /// Enforced by a non-vacuous `BalanceFloorCheck` (`minPostBal >= min_bound`, `> 0`) or
+    /// `BalanceDeltaCheck` (`minIncrease >= min_bound`, `> 0`) on `(token, account)`.
+    OutputFloorOrDelta {
+        /// Token contract address (`Address::ZERO` for native ETH).
+        token: Address,
+        /// Beneficiary account address.
+        account: Address,
+        /// Minimum enforced post-execution balance or gain (`>= 1`).
+        min_bound: U256,
+    },
+    /// Enforced by a non-vacuous `MaxSpendCheck` (`maxSpend <= max_bound`, `< U256::MAX`) or
+    /// `BalanceDeltaCheck` (`maxDecrease <= max_bound`, `< U256::MAX`) on `(token, account)`.
+    MaxSpend {
+        /// Token contract address (`Address::ZERO` for native ETH).
+        token: Address,
+        /// Spending account address.
+        account: Address,
+        /// Maximum permitted spend (`< U256::MAX`).
+        max_bound: U256,
+    },
+    /// Enforced by a non-vacuous `DebtTokenCapCheck` (`maxDebtBalance <= max_debt_bound`,
+    /// `< U256::MAX`) on `(debt_token, account)`.
+    DebtCap {
+        /// Debt token contract address.
+        debt_token: Address,
+        /// Borrower account address.
+        account: Address,
+        /// Maximum permitted post-execution debt balance (`< U256::MAX`).
+        max_debt_bound: U256,
+    },
+    /// Enforced by a non-vacuous `AaveHealthCheck` (`minHealthFactor >= min_health_or_liquidity`)
+    /// or `CompoundLiquidityCheck` (`minLiquidity >= min_health_or_liquidity`) on `(market, account)`.
+    HealthTarget {
+        /// Lending pool (`Aave`) or comptroller (`Compound`/`Moonwell`) address.
+        market: Address,
+        /// Borrower account address.
+        account: Address,
+        /// Minimum enforced health factor (WAD) or liquidity floor (`>= 1`).
+        min_health_or_liquidity: U256,
+    },
+}
+
+/// Explicit per-slot binding matching `(call_index, arg_index)` of an unpinned `MutableBounded`
+/// or numeric `RuntimeReturn` argument to a concrete on-chain `HpmPostConditionGuard` check (`M2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MutableSlotGuardBinding {
+    /// Zero-based index of the call inside `LoweringRequest::calls`.
+    pub call_index: usize,
+    /// Zero-based index of the argument inside `call.args`.
+    pub arg_index: usize,
+    /// Concrete non-vacuous decoded guard check target required in the terminal guard calldata.
+    pub target: GuardBoundTarget,
+}
+
 /// Mandatory terminal `HpmPostConditionGuard` call sealed into the same reverting transaction (`FC-10`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostConditionGuardSpec {
@@ -414,6 +477,10 @@ pub struct PostConditionGuardSpec {
     /// Count of enforced inclusion-time codehash pin checks committed by `guard_call`.
     #[serde(default)]
     pub codehash_pin_count: u32,
+    /// Explicit bindings matching unpinned `MutableBounded` or numeric `RuntimeReturn` slots to
+    /// concrete non-vacuous checks encoded inside `guard_call` (`M2`).
+    #[serde(default)]
+    pub slot_bindings: Vec<MutableSlotGuardBinding>,
 }
 
 /// Single concrete onchain call inside a [`LoweringRequest`].

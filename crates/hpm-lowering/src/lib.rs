@@ -43,13 +43,13 @@ pub use error::{LoweringError, LoweringWarning};
 pub use guard::{
     ALLOWLISTED_GUARD_SELECTORS, AaveHealthCheck, BalanceDeltaCheck, BalanceFloorCheck,
     BeaconCodehashCheck, CodehashCheck, CompoundLiquidityCheck, DebtTokenCapCheck,
-    DecodedGuardChecks, DiamondFacetCheck, MaxSpendCheck, PostConditionBundle, ZeroAllowanceCheck,
-    assertBalanceDeltasCall, assertBalanceFloorsCall, assertCodehashesCall, assertDeadlineCall,
-    assertLendingInvariantsCall, assertMaxSpendsCall, assertPostConditionsCall,
+    DecodedGuardChecks, DecodedGuardDetails, DiamondFacetCheck, MaxSpendCheck, PostConditionBundle,
+    ZeroAllowanceCheck, assertBalanceDeltasCall, assertBalanceFloorsCall, assertCodehashesCall,
+    assertDeadlineCall, assertLendingInvariantsCall, assertMaxSpendsCall, assertPostConditionsCall,
     assertZeroAllowancesCall, build_assert_deadline_guard_spec,
     build_assert_lending_invariants_call, build_assert_post_conditions_call,
     build_post_condition_guard_spec, decode_and_verify_guard_calldata,
-    is_allowlisted_guard_selector,
+    decode_and_verify_guard_details, is_allowlisted_guard_selector,
 };
 pub use makina::{
     CaliberInstruction, CaliberSwapOrder, DebtPositionKind, MEDICI_V1_ODD_SENTINEL,
@@ -77,11 +77,11 @@ pub use seal::{
 };
 pub use spec::{
     ArgMutability, AtomicityRequirement, CallArg, CallArgRole, CallFailureMode, CallKind,
-    CallerContextRequirement, LoweringCall, LoweringPolicy, LoweringRequest, MAINNET_USDT_ADDRESS,
-    MakinaContext, MakinaDispatchSpec, MakinaInstructionMetadata, MakinaInstructionType,
-    MakinaPairedAccounting, MakinaSwapOrderSpec, OptionalClaimPolicy, PostConditionGuardPolicy,
-    PostConditionGuardSpec, ReturnCaptureMode, ReturnDataShape, SafeErc20ReturnPolicy,
-    UnpinnedSlotPolicy,
+    CallerContextRequirement, GuardBoundTarget, LoweringCall, LoweringPolicy, LoweringRequest,
+    MAINNET_USDT_ADDRESS, MakinaContext, MakinaDispatchSpec, MakinaInstructionMetadata,
+    MakinaInstructionType, MakinaPairedAccounting, MakinaSwapOrderSpec, MutableSlotGuardBinding,
+    OptionalClaimPolicy, PostConditionGuardPolicy, PostConditionGuardSpec, ReturnCaptureMode,
+    ReturnDataShape, SafeErc20ReturnPolicy, UnpinnedSlotPolicy,
 };
 pub use weiroll::{
     DecodedWeirollCommand, SlotCommitment, WEIROLL_ALLOWED_FLAGS_MASK, WEIROLL_CALLTYPE_MASK,
@@ -327,7 +327,8 @@ fn prepare_calls_with_mandatory_guard<'a>(
         });
     };
 
-    let (decoded, encoded_calldata) = validate_post_condition_guard_spec(guard)?;
+    let (decoded_details, encoded_calldata) = validate_post_condition_guard_spec(guard)?;
+    let decoded = decoded_details.summary;
     if has_state_change && !decoded.has_non_deadline_check() {
         return Err(LoweringError::MissingMandatoryPostConditionGuard {
             code: DiagCode::E5001,
@@ -340,13 +341,15 @@ fn prepare_calls_with_mandatory_guard<'a>(
             request.target,
             ExecutionTarget::Weiroll | ExecutionTarget::Makina { .. }
         )
-        && !decoded.has_economic_bound()
     {
-        return Err(LoweringError::PolicyViolation {
-            code: DiagCode::E5005,
-            detail: "FC-03 / M2 violation: unpinned MutableBounded slot or numeric RuntimeReturn requires a pinned terminal HpmPostConditionGuard with at least one balance/spend/delta/health/debt bound"
-                .to_owned(),
-        });
+        if !decoded.has_economic_bound() {
+            return Err(LoweringError::PolicyViolation {
+                code: DiagCode::E5005,
+                detail: "FC-03 / M2 violation: unpinned MutableBounded slot or numeric RuntimeReturn requires a pinned terminal HpmPostConditionGuard with non-vacuous economic bounds"
+                    .to_owned(),
+            });
+        }
+        verify_mutable_and_runtime_slot_bindings(request, guard, &decoded_details)?;
     }
 
     // Avoid cloning when the caller already appended the exact identical terminal guard call
@@ -369,9 +372,255 @@ fn prepare_calls_with_mandatory_guard<'a>(
     ))
 }
 
+/// Enforces `M2` per-slot bound matching: EVERY unpinned `MutableBounded` or numeric
+/// `RuntimeReturn` argument MUST be explicitly bound to a matching non-vacuous decoded
+/// `HpmPostConditionGuard` check on the same `(account, token)` / debt-cap / health target.
+fn verify_mutable_and_runtime_slot_bindings(
+    request: &LoweringRequest,
+    guard: &PostConditionGuardSpec,
+    decoded: &DecodedGuardDetails,
+) -> Result<(), LoweringError> {
+    for (call_idx, call) in request.calls.iter().enumerate() {
+        if call == &guard.guard_call {
+            continue;
+        }
+        for (arg_idx, arg) in call.args.iter().enumerate() {
+            match arg {
+                CallArg::StaticWord {
+                    mutability: ArgMutability::MutableBounded { min, max },
+                    ..
+                } => verify_mutable_slot_binding(
+                    request, guard, decoded, call_idx, arg_idx, call, *min, *max,
+                )?,
+                CallArg::RuntimeReturn { .. } => {
+                    verify_runtime_return_binding(
+                        request, guard, decoded, call_idx, arg_idx, call,
+                    )?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal M2 per-slot bound verification avoids extra wrapper struct allocation"
+)]
+fn verify_mutable_slot_binding(
+    request: &LoweringRequest,
+    guard: &PostConditionGuardSpec,
+    decoded: &DecodedGuardDetails,
+    call_idx: usize,
+    arg_idx: usize,
+    call: &LoweringCall,
+    min: U256,
+    max: U256,
+) -> Result<(), LoweringError> {
+    if let Some(binding) = guard
+        .slot_bindings
+        .iter()
+        .find(|b| b.call_index == call_idx && b.arg_index == arg_idx)
+    {
+        let bound_matches_interval = match binding.target {
+            GuardBoundTarget::OutputFloorOrDelta { min_bound, .. } => {
+                !min_bound.is_zero() && min_bound >= min
+            }
+            GuardBoundTarget::MaxSpend { max_bound, .. } => {
+                max_bound < U256::MAX && max_bound <= max
+            }
+            GuardBoundTarget::DebtCap { max_debt_bound, .. } => {
+                max_debt_bound < U256::MAX && max_debt_bound <= max
+            }
+            GuardBoundTarget::HealthTarget {
+                min_health_or_liquidity,
+                ..
+            } => !min_health_or_liquidity.is_zero(),
+        };
+        if bound_matches_interval && decoded.satisfies_bound_target(binding.target) {
+            return Ok(());
+        }
+        return Err(LoweringError::PolicyViolation {
+            code: DiagCode::E5005,
+            detail: format!(
+                "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} MutableBounded[{min}, {max}] binding {:?} is not enforced by a matching non-vacuous HpmPostConditionGuard check",
+                binding.target
+            ),
+        });
+    }
+
+    if verify_canonical_erc20_mutable_binding(request, decoded, call, arg_idx, min, max) {
+        return Ok(());
+    }
+
+    Err(LoweringError::PolicyViolation {
+        code: DiagCode::E5005,
+        detail: format!(
+            "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} MutableBounded[{min}, {max}] lacks an explicit non-vacuous HpmPostConditionGuard binding covering the same token/account target"
+        ),
+    })
+}
+
+fn verify_runtime_return_binding(
+    request: &LoweringRequest,
+    guard: &PostConditionGuardSpec,
+    decoded: &DecodedGuardDetails,
+    call_idx: usize,
+    arg_idx: usize,
+    call: &LoweringCall,
+) -> Result<(), LoweringError> {
+    if let Some(binding) = guard
+        .slot_bindings
+        .iter()
+        .find(|b| b.call_index == call_idx && b.arg_index == arg_idx)
+    {
+        if decoded.satisfies_bound_target(binding.target) {
+            return Ok(());
+        }
+        return Err(LoweringError::PolicyViolation {
+            code: DiagCode::E5005,
+            detail: format!(
+                "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} RuntimeReturn binding {:?} is not enforced by a matching non-vacuous HpmPostConditionGuard check",
+                binding.target
+            ),
+        });
+    }
+
+    if verify_canonical_erc20_runtime_binding(request, decoded, call, arg_idx) {
+        return Ok(());
+    }
+
+    Err(LoweringError::PolicyViolation {
+        code: DiagCode::E5005,
+        detail: format!(
+            "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} RuntimeReturn lacks an explicit non-vacuous HpmPostConditionGuard binding covering the same token/account target"
+        ),
+    })
+}
+
+fn extract_pinned_address_arg(call: &LoweringCall, idx: usize) -> Option<Address> {
+    match call.args.get(idx)? {
+        CallArg::StaticWord {
+            word,
+            mutability: ArgMutability::Pinned,
+            ..
+        } if word.0.get(0..12).is_some_and(|p| p.iter().all(|&b| b == 0)) => {
+            let addr = Address::from_slice(word.0.get(12..32)?);
+            (!addr.is_zero()).then_some(addr)
+        }
+        _ => None,
+    }
+}
+
+fn verify_canonical_erc20_mutable_binding(
+    request: &LoweringRequest,
+    decoded: &DecodedGuardDetails,
+    call: &LoweringCall,
+    arg_idx: usize,
+    min: U256,
+    max: U256,
+) -> bool {
+    let token = call.target;
+    let check_spend = |account: Address| -> bool {
+        decoded.satisfies_bound_target(GuardBoundTarget::MaxSpend {
+            token,
+            account,
+            max_bound: max,
+        })
+    };
+    let check_floor = |account: Address| -> bool {
+        min.is_zero()
+            || decoded.satisfies_bound_target(GuardBoundTarget::OutputFloorOrDelta {
+                token,
+                account,
+                min_bound: min,
+            })
+    };
+
+    match (call.selector, arg_idx) {
+        (Some(ERC20_TRANSFER_SELECTOR), 1) => {
+            let Some(recipient) = extract_pinned_address_arg(call, 0) else {
+                return false;
+            };
+            (check_spend(request.executor) || check_spend(request.sender)) && check_floor(recipient)
+        }
+        (Some(ERC20_TRANSFER_FROM_SELECTOR), 2) => {
+            let Some(from) = extract_pinned_address_arg(call, 0) else {
+                return false;
+            };
+            let Some(recipient) = extract_pinned_address_arg(call, 1) else {
+                return false;
+            };
+            check_spend(from) && check_floor(recipient)
+        }
+        (Some(ERC20_APPROVE_SELECTOR), 1) => {
+            let Some(spender) = extract_pinned_address_arg(call, 0) else {
+                return false;
+            };
+            check_spend(request.executor)
+                || check_spend(request.sender)
+                || decoded.has_zero_allowance_check(token, request.executor, spender)
+                || decoded.has_zero_allowance_check(token, request.sender, spender)
+        }
+        _ => false,
+    }
+}
+
+fn verify_canonical_erc20_runtime_binding(
+    request: &LoweringRequest,
+    decoded: &DecodedGuardDetails,
+    call: &LoweringCall,
+    arg_idx: usize,
+) -> bool {
+    let token = call.target;
+    let max_non_vacuous = U256::MAX.saturating_sub(U256::from(1u64));
+    let any_spend = |account: Address| -> bool {
+        decoded.satisfies_bound_target(GuardBoundTarget::MaxSpend {
+            token,
+            account,
+            max_bound: max_non_vacuous,
+        })
+    };
+    let any_floor = |account: Address| -> bool {
+        decoded.satisfies_bound_target(GuardBoundTarget::OutputFloorOrDelta {
+            token,
+            account,
+            min_bound: U256::from(1u64),
+        })
+    };
+    match (call.selector, arg_idx) {
+        (Some(ERC20_TRANSFER_SELECTOR), 1) => {
+            let Some(recipient) = extract_pinned_address_arg(call, 0) else {
+                return false;
+            };
+            any_floor(recipient) || any_spend(request.executor) || any_spend(request.sender)
+        }
+        (Some(ERC20_TRANSFER_FROM_SELECTOR), 2) => {
+            let Some(from) = extract_pinned_address_arg(call, 0) else {
+                return false;
+            };
+            let Some(recipient) = extract_pinned_address_arg(call, 1) else {
+                return false;
+            };
+            any_floor(recipient) || any_spend(from)
+        }
+        (Some(ERC20_APPROVE_SELECTOR), 1) => {
+            let Some(spender) = extract_pinned_address_arg(call, 0) else {
+                return false;
+            };
+            any_spend(request.executor)
+                || any_spend(request.sender)
+                || decoded.has_zero_allowance_check(token, request.executor, spender)
+                || decoded.has_zero_allowance_check(token, request.sender, spender)
+        }
+        _ => false,
+    }
+}
+
 fn validate_post_condition_guard_spec(
     guard: &PostConditionGuardSpec,
-) -> Result<(DecodedGuardChecks, Bytes), LoweringError> {
+) -> Result<(DecodedGuardDetails, Bytes), LoweringError> {
     if guard.guard_address.is_zero() || guard.guard_call.target != guard.guard_address {
         return Err(LoweringError::MissingMandatoryPostConditionGuard {
             code: DiagCode::E5001,
@@ -448,7 +697,8 @@ fn validate_post_condition_guard_spec(
         ExecutionTarget::Multicall3,
         &LoweringPolicy::default(),
     )?;
-    let decoded = decode_and_verify_guard_calldata(&encoded_calldata)?;
+    let decoded_details = decode_and_verify_guard_details(&encoded_calldata)?;
+    let decoded = decoded_details.summary;
 
     if guard.min_output_check_count != decoded.min_output_checks
         || guard.health_check_count != decoded.health_checks
@@ -468,7 +718,7 @@ fn validate_post_condition_guard_spec(
         });
     }
 
-    Ok((decoded, encoded_calldata))
+    Ok((decoded_details, encoded_calldata))
 }
 
 fn lower_weiroll_target(

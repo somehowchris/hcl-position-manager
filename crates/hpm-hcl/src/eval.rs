@@ -5,7 +5,6 @@
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
-use std::sync::Arc;
 
 use alloy_primitives::{Address, B256, I256, U256};
 use bytes::Bytes;
@@ -390,12 +389,11 @@ pub struct EvalEnv {
     pub action_outputs: BTreeMap<(String, String, String), ActionOutputSlot>,
     /// Lexically scoped loop / template bindings (shadowing only within comprehension/template).
     pub bindings: BTreeMap<String, TypedValue>,
-    /// Internal zero-allocation lookup index keyed by `action_name -> (verb, output_name -> slot)`.
-    pub(crate) action_output_index:
-        BTreeMap<String, (&'static str, BTreeMap<String, ActionOutputSlot>)>,
-    /// Internal `O(1)` shared template/module parameter overlay swapped without cloning `BTreeMap`s.
-    pub(crate) active_overlay: Option<Arc<BTreeMap<String, TypedValue>>>,
 }
+
+/// Compiler-owned zero-allocation action-output index keyed by `action_name -> (verb, output_name -> slot)`.
+pub(crate) type ActionOutputIndex =
+    BTreeMap<String, (&'static str, BTreeMap<String, ActionOutputSlot>)>;
 
 /// Borrowed lexical binding overlay stacked on top of [`EvalEnv`] with zero heap allocations.
 #[derive(Clone, Copy)]
@@ -414,10 +412,12 @@ enum ScopeOverlay<'a> {
     },
 }
 
-/// Stack-allocated evaluation scope borrowing an [`EvalEnv`] plus optional lexical overlays.
+/// Stack-allocated evaluation scope borrowing an [`EvalEnv`] plus optional compiler overlays.
 #[derive(Clone, Copy)]
 pub(crate) struct EvalScope<'a> {
     env: &'a EvalEnv,
+    action_output_index: Option<&'a ActionOutputIndex>,
+    base_overlay: Option<&'a BTreeMap<String, TypedValue>>,
     overlay: ScopeOverlay<'a>,
 }
 
@@ -427,8 +427,32 @@ impl<'a> EvalScope<'a> {
     pub(crate) const fn from_env(env: &'a EvalEnv) -> Self {
         Self {
             env,
+            action_output_index: None,
+            base_overlay: None,
             overlay: ScopeOverlay::None,
         }
+    }
+
+    /// Creates a scope borrowing `env`, the compiler's fast `action_output_index`, and the active
+    /// template/module parameter overlay without adding private fields to [`EvalEnv`].
+    #[must_use]
+    pub(crate) const fn with_context(
+        env: &'a EvalEnv,
+        action_output_index: &'a ActionOutputIndex,
+        base_overlay: Option<&'a BTreeMap<String, TypedValue>>,
+    ) -> Self {
+        Self {
+            env,
+            action_output_index: Some(action_output_index),
+            base_overlay,
+            overlay: ScopeOverlay::None,
+        }
+    }
+
+    /// Borrows the underlying [`EvalEnv`].
+    #[must_use]
+    pub(crate) const fn env(&self) -> &'a EvalEnv {
+        self.env
     }
 
     /// Pushes a borrowed parameter binding map onto this scope without cloning [`EvalEnv`].
@@ -436,6 +460,8 @@ impl<'a> EvalScope<'a> {
     pub(crate) const fn with_map(&'a self, bindings: &'a BTreeMap<String, TypedValue>) -> Self {
         Self {
             env: self.env,
+            action_output_index: self.action_output_index,
+            base_overlay: self.base_overlay,
             overlay: ScopeOverlay::Map {
                 bindings,
                 parent: &self.overlay,
@@ -454,6 +480,8 @@ impl<'a> EvalScope<'a> {
     ) -> Self {
         Self {
             env: self.env,
+            action_output_index: self.action_output_index,
+            base_overlay: self.base_overlay,
             overlay: ScopeOverlay::Loop {
                 val_var,
                 val,
@@ -494,7 +522,7 @@ impl<'a> EvalScope<'a> {
                 }
             }
         }
-        if let Some(ref active) = self.env.active_overlay
+        if let Some(active) = self.base_overlay
             && let Some(v) = active.get(name)
         {
             return Some(v);
@@ -511,16 +539,6 @@ pub(crate) struct SsaEvalSink<'g> {
     pub(crate) default_chain: Chain,
 }
 
-/// Evaluates an AST expression node in Stage-0-only context (no SSA sink).
-pub(crate) fn eval_expr(
-    arena: &AstArena,
-    expr_id: ExprId,
-    env: &EvalEnv,
-    diagnostics: &mut DiagnosticEnvelope,
-) -> Option<TypedValue> {
-    eval_expr_inner(arena, expr_id, EvalScope::from_env(env), None, diagnostics)
-}
-
 /// Evaluates an AST expression node in Stage-0-only context against a borrowed [`EvalScope`].
 pub(crate) fn eval_expr_in_scope(
     arena: &AstArena,
@@ -531,22 +549,17 @@ pub(crate) fn eval_expr_in_scope(
     eval_expr_inner(arena, expr_id, scope, None, diagnostics)
 }
 
-/// Evaluates an AST expression node with an active SSA sink so symbolic `Stage::Const`/`Snapshot`
-/// operations emit deterministic [`IrOp::CheckedMath`] nodes instead of erasing operations.
-pub(crate) fn eval_expr_ssa(
+/// Evaluates an AST expression node with an active SSA sink and borrowed [`EvalScope`] so symbolic
+/// `Stage::Const`/`Snapshot` operations emit deterministic [`IrOp::CheckedMath`] nodes instead of
+/// erasing operations.
+pub(crate) fn eval_expr_ssa_in_scope(
     arena: &AstArena,
     expr_id: ExprId,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     sink: &mut SsaEvalSink<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    eval_expr_inner(
-        arena,
-        expr_id,
-        EvalScope::from_env(env),
-        Some(sink),
-        diagnostics,
-    )
+    eval_expr_inner(arena, expr_id, scope, Some(sink), diagnostics)
 }
 
 fn eval_expr_inner(
@@ -914,12 +927,13 @@ fn resolve_action_output_ref(
     action_name: &str,
     out_name: &str,
     span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    let slot = env
+    let env = scope.env;
+    let slot = scope
         .action_output_index
-        .get(action_name)
+        .and_then(|index| index.get(action_name))
         .and_then(|(recorded_verb, outputs)| {
             (verb == "action" || *recorded_verb == verb)
                 .then(|| outputs.get(out_name))
@@ -1085,7 +1099,7 @@ fn resolve_dotted_reference(
             verb @ ("deposit" | "update" | "withdraw" | "swap" | "claim" | "borrow" | "repay"
             | "bridge" | "call" | "action"),
             [action_name, "outputs", out_name],
-        ) => resolve_action_output_ref(verb, action_name, out_name, span, env, diagnostics),
+        ) => resolve_action_output_ref(verb, action_name, out_name, span, scope, diagnostics),
         _ => {
             let full = if parts.is_empty() {
                 root.to_owned()

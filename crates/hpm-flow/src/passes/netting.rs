@@ -352,9 +352,16 @@ fn verify_erc4626_share_rate_proof(
         });
     }
     if s_min > 0 {
-        let s_shares =
-            checked_mul_div_u128(s_realized, total_shares, total_assets, Rounding::Down)?;
-        if s_shares < s_min {
+        let s_down = checked_mul_div_u128(s_realized, total_shares, total_assets, Rounding::Down)?;
+        let s_up = checked_mul_div_u128(s_realized, total_shares, total_assets, Rounding::Up)?;
+        if s_down != s_up {
+            return Err(FlowGraphError::RewriteWitnessRejected {
+                asset,
+                reason: "FC-06: supplier ERC-4626 conversion has non-zero rounding drift (M9)"
+                    .to_owned(),
+            });
+        }
+        if s_down < s_min {
             return Err(FlowGraphError::RewriteWitnessRejected {
                 asset,
                 reason: "FC-06: supplier realized vault shares fall below min_child_output"
@@ -363,15 +370,32 @@ fn verify_erc4626_share_rate_proof(
         }
     }
     if c_min > 0 {
-        let c_shares =
-            checked_mul_div_u128(c_realized, total_shares, total_assets, Rounding::Down)?;
-        if c_shares < c_min {
+        let c_down = checked_mul_div_u128(c_realized, total_shares, total_assets, Rounding::Down)?;
+        let c_up = checked_mul_div_u128(c_realized, total_shares, total_assets, Rounding::Up)?;
+        if c_down != c_up {
+            return Err(FlowGraphError::RewriteWitnessRejected {
+                asset,
+                reason: "FC-06: consumer ERC-4626 conversion has non-zero rounding drift (M9)"
+                    .to_owned(),
+            });
+        }
+        if c_down < c_min {
             return Err(FlowGraphError::RewriteWitnessRejected {
                 asset,
                 reason: "FC-06: consumer realized vault shares fall below min_child_output"
                     .to_owned(),
             });
         }
+    }
+    let netted = s_realized.min(c_realized);
+    let n_down = checked_mul_div_u128(netted, total_shares, total_assets, Rounding::Down)?;
+    let n_up = checked_mul_div_u128(netted, total_shares, total_assets, Rounding::Up)?;
+    if n_down != n_up {
+        return Err(FlowGraphError::RewriteWitnessRejected {
+            asset,
+            reason: "FC-06: netted ERC-4626 slice has non-zero share-rounding drift (M9)"
+                .to_owned(),
+        });
     }
     Ok(())
 }
@@ -561,6 +585,7 @@ fn try_net_pair(
         arena,
         out_adj,
         scratch,
+        config,
         ctx,
         s_idx,
         c_idx,
@@ -738,6 +763,7 @@ fn check_fc06_compatibility(
     arena: &FlowDagArena,
     out_adj: &[smallvec::SmallVec<[usize; 4]>],
     scratch: &mut ReachabilityScratch,
+    config: &FlowPlannerConfig,
     ctx: BucketContext,
     s_idx: GraphIdx,
     c_idx: GraphIdx,
@@ -805,7 +831,7 @@ fn check_fc06_compatibility(
                 push_fc06_note(
                     acc,
                     format!(
-                        "FC-06 guard preserved separate checkpointed flows for {} between `{s_pos}` and `{c_pos}`: scheduled on-chain checkpoint node could not be verified in live DAG",
+                        "FC-06 guard preserved separate checkpointed flows for {} between `{s_pos}` and `{c_pos}`: scheduled on-chain checkpoint node is not a verified causal ancestor for the same custody account",
                         ctx.asset
                     ),
                 );
@@ -814,6 +840,7 @@ fn check_fc06_compatibility(
             Some(CheckpointSensitivity::PreservedByWitness { proof: p1 })
         }
         EntitlementClass::VaultShare { vault } => check_vault_share_fc06(
+            config,
             ctx,
             vault,
             (s_amt, s_min, s_chk),
@@ -825,7 +852,12 @@ fn check_fc06_compatibility(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal FC-06 pinned ERC-4626 vault-rate verifier"
+)]
 fn check_vault_share_fc06(
+    config: &FlowPlannerConfig,
     ctx: BucketContext,
     vault: alloy_primitives::Address,
     supplier: (u128, u128, CheckpointSensitivity),
@@ -864,12 +896,42 @@ fn check_vault_share_fc06(
         );
         return None;
     };
-    if verify_erc4626_share_rate_proof(ctx.asset, vault, proof, s_amt, s_min, c_amt, c_min).is_err()
+
+    // M9: Never trust unverified caller-supplied rates in the proof — require a matching
+    // pinned on-chain snapshot rate in `config.pinned_vault_rates` AND zero rounding drift!
+    let Some(pinned) = config.pinned_vault_rates.get(&(ctx.chain, vault)) else {
+        push_fc06_note(
+            acc,
+            format!(
+                "FC-06 guard preserved separate vault-share flows for {} between `{s_pos}` and `{c_pos}`: vault {vault} lacks a pinned snapshot rate in config.pinned_vault_rates (M9)",
+                ctx.asset
+            ),
+        );
+        return None;
+    };
+    let proof_matches_pinned = matches!(
+        proof,
+        CheckpointInvarianceProof::Erc4626ExactShareRate {
+            vault: pv,
+            snapshot_block_hash,
+            total_assets,
+            total_shares,
+        } if pv == vault
+            && !snapshot_block_hash.is_zero()
+            && snapshot_block_hash == pinned.snapshot_block_hash
+            && total_assets > 0
+            && total_assets == pinned.total_assets
+            && total_shares > 0
+            && total_shares == pinned.total_shares
+    );
+    if !proof_matches_pinned
+        || verify_erc4626_share_rate_proof(ctx.asset, vault, proof, s_amt, s_min, c_amt, c_min)
+            .is_err()
     {
         push_fc06_note(
             acc,
             format!(
-                "FC-06 guard preserved separate vault-share flows for {} between `{s_pos}` and `{c_pos}`: ERC-4626 exact share-rate floor failed verification",
+                "FC-06 guard preserved separate vault-share flows for {} between `{s_pos}` and `{c_pos}`: ERC-4626 pinned share-rate or zero-drift floor failed verification (M9)",
                 ctx.asset
             ),
         );
@@ -923,6 +985,14 @@ fn verify_live_scheduled_checkpoint(
     if !matches_gauge {
         return false;
     }
+    // M9: Verify the GaugeClaim belongs to the SAME custody account as both netted legs!
+    let (Some(s_v), Some(c_v)) = (arena.get(s_idx), arena.get(c_idx)) else {
+        return false;
+    };
+    let chk_custody = CustodyKey::from_vertex(chk_v);
+    if chk_custody != CustodyKey::from_vertex(s_v) || chk_custody != CustodyKey::from_vertex(c_v) {
+        return false;
+    }
     let (Ok(s_i), Ok(c_i), Ok(chk_i)) = (
         usize::try_from(s_idx.0),
         usize::try_from(c_idx.0),
@@ -930,7 +1000,12 @@ fn verify_live_scheduled_checkpoint(
     ) else {
         return false;
     };
-    !scratch.has_path(out_adj, s_i, chk_i) && !scratch.has_path(out_adj, c_i, chk_i)
+    // M9: Require strict directed causal DAG reachability (GaugeClaim strictly precedes BOTH legs),
+    // rejecting unordered/parallel claims and downstream claims!
+    chk_i != s_i
+        && chk_i != c_i
+        && scratch.has_path(out_adj, chk_i, s_i)
+        && scratch.has_path(out_adj, chk_i, c_i)
 }
 
 fn extract_checkpoint_evidence(status: CheckpointSensitivity) -> B256 {

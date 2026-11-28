@@ -15,6 +15,7 @@ harness = false
 
 [dependencies]
 alloy-primitives.workspace = true
+alloy-sol-types.workspace = true
 bytes.workspace = true
 hpm-domain.workspace = true
 hpm-execution-ir.workspace = true

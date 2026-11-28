@@ -3,18 +3,22 @@
 
 use std::collections::BTreeSet;
 
+use alloy_primitives::B256;
 use hpm_domain::{
-    AsyncExecutionStrategy, CanonicalWriter, DependencyKind, DiagCode, Diagnostic,
-    DiagnosticEnvelope, ExecutionDag, FlowEdge, FlowNode, FlowNodeKind, GraphIdx, NodeStateDto,
-    PlanId, PlanResponse, SCHEMA_VERSION, SimulationCertificate,
+    AsyncExecutionStrategy, BlockRef, CanonicalWriter, DependencyKind, DiagCode, Diagnostic,
+    DiagnosticEnvelope, ExecutionDag, ExecutionId, FlowEdge, FlowNode, FlowNodeKind, GraphIdx,
+    NodeStateDto, PlanId, PlanResponse, SCHEMA_VERSION, SimulationCertificate,
 };
 
 use crate::dag::{AmountResolution, BorrowCapEnforcement, FlowDagArena, FlowNodePayload};
 use crate::error::FlowGraphError;
 use crate::passes::{
     FlowPlannerConfig, OptimizationAccumulator, PreAsyncDecision, RewriteWitness,
-    SwapConsolidation, cross_chain::run_pass5_cross_chain, netting::run_pass2_netting,
-    pooling::run_pass1_pooling, serialization::run_pass4_serialization,
+    SwapConsolidation,
+    cross_chain::{compute_pre_lowering_bundle_digest, run_pass5_cross_chain},
+    netting::run_pass2_netting,
+    pooling::run_pass1_pooling,
+    serialization::run_pass4_serialization,
     swap_merge::run_pass3_swap_merge,
 };
 
@@ -261,23 +265,43 @@ fn build_plan_diagnostics(
     (diag_envelope, ready_for_simulation)
 }
 
-/// Recomputes `response.can_approve` fail-closed after attaching local REVM simulation references
-/// and cryptographically authenticated [`SimulationCertificate`]s (`FC-01` / `FC-07` / Blocker #2).
+/// Externally authenticated lowered-bundle and REVM simulation binding required before a planned
+/// [`hpm_domain::AtomicBundle`] may transition `PlanResponse::can_approve` to `true` (`FC-01`/`FC-07`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedBundleAttestation {
+    /// Planned bundle identifier in `PlanResponse::dag.atomic_bundles`.
+    pub bundle_id: u32,
+    /// Concrete post-lowering [`ExecutionId`] sealed by `hpm-lowering` (NEVER a pre-lowering digest).
+    pub lowered_execution_id: ExecutionId,
+    /// Concrete non-zero post-lowering `calldata_hash` sealed by `hpm-lowering`.
+    pub lowered_calldata_hash: B256,
+    /// Externally supplied expected REVM simulation certificate approval digest (NEVER sourced
+    /// self-referentially from `certificate.approval_digest`).
+    pub expected_approval_digest: B256,
+    /// Pinned snapshot block reference against which REVM simulation ran.
+    pub block_ref: BlockRef,
+    /// Canonical hash of the governing `RiskMandate`.
+    pub mandate_hash: B256,
+    /// Expiration timestamp in Unix seconds committed in both lowered bundle and certificate.
+    pub expires_at_unix_secs: u64,
+    /// Cryptographically bound REVM simulation certificate for `lowered_execution_id`.
+    pub certificate: SimulationCertificate,
+}
+
+/// Recomputes `response.can_approve` fail-closed after concrete lowering and local REVM simulation.
 ///
 /// Sets `can_approve = true` ONLY when:
-/// 1. Zero error diagnostics exist;
-/// 2. Zero nodes are `Failed` or `Blocked`;
-/// 3. Every `wave >= 1` bundle has explicit `required_boundaries` present in `async_boundaries`;
-/// 4. Every active [`hpm_domain::AtomicBundle`] has:
-///    - a matching `passed == true` [`hpm_domain::BundleSimulationRef`] with matching
-///      `execution_id` in `response.simulations`, AND
-///    - a cryptographically valid, unexpired [`SimulationCertificate`] in `certificates` whose
-///      recomputed authenticated BLAKE3 digest commits to `bundle.execution_id`, `bundle.chain`,
-///      a non-zero `mandate_hash`, and a non-zero `simulation_outcome_digest` (NEVER trusting a
-///      bare `passed == true` summary without certificate verification!).
+/// 1. Zero error diagnostics exist and zero nodes are `Failed` or `Blocked`;
+/// 2. Every `wave >= 1` bundle has explicit `required_boundaries` present in `async_boundaries`;
+/// 3. Every active [`hpm_domain::AtomicBundle`] has been concretely lowered (non-zero
+///    `calldata_hash` and `execution_id` strictly distinct from the pre-lowering planned digest);
+/// 4. Every active bundle has a matching `passed == true` [`hpm_domain::BundleSimulationRef`] AND
+///    a matching [`VerifiedBundleAttestation`] whose `certificate` passes
+///    `verify_against_metadata` against the externally supplied `lowered_execution_id`,
+///    `expected_approval_digest`, `block_ref`, `mandate_hash`, and unexpired `expires_at_unix_secs`.
 pub fn recompute_plan_approval_eligibility(
     response: &mut PlanResponse,
-    certificates: &[SimulationCertificate],
+    attestations: &[VerifiedBundleAttestation],
     now_secs: u64,
 ) -> bool {
     if response.diagnostics.has_errors() {
@@ -300,7 +324,20 @@ pub fn recompute_plan_approval_eligibility(
         .map(|b| b.boundary_id)
         .collect();
     for bundle in &response.dag.atomic_bundles {
-        if bundle.execution_id.is_zero() {
+        let pre_lowering_digest = compute_pre_lowering_bundle_digest(
+            bundle.bundle_id,
+            bundle.wave,
+            bundle.chain,
+            bundle.target,
+            bundle.sender,
+            bundle.executor,
+            &bundle.node_indices,
+            &bundle.required_boundaries,
+        );
+        if bundle.execution_id.is_zero()
+            || bundle.calldata_hash.is_zero()
+            || bundle.execution_id == pre_lowering_digest
+        {
             response.can_approve = false;
             return false;
         }
@@ -323,13 +360,26 @@ pub fn recompute_plan_approval_eligibility(
             response.can_approve = false;
             return false;
         }
-        let has_valid_certificate = certificates.iter().any(|cert| {
-            cert.block_ref.chain == bundle.chain
-                && !cert.mandate_hash.is_zero()
-                && now_secs <= cert.expires_at_unix_secs
-                && cert.verify_authenticated_binding(bundle.execution_id, cert.approval_digest)
+        let has_valid_attestation = attestations.iter().any(|att| {
+            att.bundle_id == bundle.bundle_id
+                && !att.lowered_execution_id.0.is_zero()
+                && att.lowered_execution_id.0 == bundle.execution_id
+                && att.lowered_execution_id.0 != pre_lowering_digest
+                && !att.lowered_calldata_hash.is_zero()
+                && att.lowered_calldata_hash == bundle.calldata_hash
+                && !att.expected_approval_digest.is_zero()
+                && att.block_ref.chain == bundle.chain
+                && !att.mandate_hash.is_zero()
+                && now_secs <= att.expires_at_unix_secs
+                && att.certificate.verify_against_metadata(
+                    att.lowered_execution_id.0,
+                    att.expected_approval_digest,
+                    att.block_ref,
+                    att.mandate_hash,
+                    att.expires_at_unix_secs,
+                )
         });
-        if !has_valid_certificate {
+        if !has_valid_attestation {
             response.can_approve = false;
             return false;
         }

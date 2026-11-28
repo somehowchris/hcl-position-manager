@@ -66,6 +66,14 @@ pub enum FlowGraphError {
     /// Invalid planner input or malformed specification.
     #[error("invalid flow planner input: {0}")]
     InvalidInput(String),
+    /// Borrow-cap assertion failed lowered `HpmPostConditionGuard` verification (`M7`).
+    #[error("borrow-cap guard verification failed for node {node:?}: {detail}")]
+    BorrowCapGuardVerificationFailed {
+        /// Borrow-cap assertion vertex index.
+        node: GraphIdx,
+        /// Actionable verification failure detail.
+        detail: String,
+    },
     /// Checked kernel math error.
     #[error("kernel math error: {0}")]
     Kernel(KernelMathError),

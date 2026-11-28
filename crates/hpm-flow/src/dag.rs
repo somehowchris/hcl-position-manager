@@ -5,14 +5,16 @@ use core::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 
 use alloy_primitives::{Address, B256, U256};
+use alloy_sol_types::{SolCall, sol};
 use bytes::Bytes;
 use hpm_domain::{
-    AssetId, Availability, BatchId, BoundaryId, Chain, DependencyKind, DiagCode, Diagnostic,
-    ExecutionTarget, FlowEdge, FlowNode, FlowNodeKind, GraphIdx, Known, NodeStateDto, PositionId,
-    ProtocolId, SourceSpan, Stage, TokenAmountDto,
+    AssetId, AssetKind, Availability, BatchId, BoundaryId, Chain, DependencyKind, DiagCode,
+    Diagnostic, ExecutionTarget, FlowEdge, FlowNode, FlowNodeKind, GraphIdx, Known, NodeStateDto,
+    PositionId, ProtocolId, SourceSpan, Stage, TokenAmountDto,
 };
 use hpm_execution_ir::{
-    ActionGraph, CustodyDomain, EntitlementEffect, IrNode, IrOp, ResourceAccess,
+    ActionGraph, CustodyDomain, EntitlementEffect, IrNode, IrOp, PostConditionCommitment,
+    ResourceAccess,
 };
 use hpm_kernel::verify_topo_order;
 use serde::{Deserialize, Serialize};
@@ -1562,26 +1564,240 @@ fn resolve_ir_input_amount(
         .find_map(|val_id| const_amounts.get(val_id).copied())
 }
 
-/// Marks a `BorrowCapAssertion` vertex as enforced by a concrete lowered on-chain
-/// `HpmPostConditionGuard.assertLendingInvariants` (`DebtTokenCapCheck`) (`M7`).
+mod borrow_cap_guard_abi {
+    use super::sol;
+
+    sol! {
+        struct CodehashCheck {
+            address target;
+            bytes32 expectedHash;
+        }
+        struct BeaconCodehashCheck {
+            address proxy;
+            bytes32 expectedProxyHash;
+            bytes4 beaconLookupSelector;
+            address expectedBeacon;
+            bytes32 expectedBeaconHash;
+            bytes32 expectedImplHash;
+        }
+        struct DiamondFacetCheck {
+            address diamond;
+            bytes4 selector;
+            bytes32 expectedFacetHash;
+        }
+        struct BalanceFloorCheck {
+            address token;
+            address account;
+            uint256 minPostBal;
+        }
+        struct MaxSpendCheck {
+            address token;
+            address account;
+            uint256 preBalance;
+            uint256 maxSpend;
+        }
+        struct BalanceDeltaCheck {
+            address token;
+            address account;
+            uint256 preBalance;
+            uint256 minIncrease;
+            uint256 maxDecrease;
+        }
+        struct ZeroAllowanceCheck {
+            address token;
+            address owner;
+            address spender;
+        }
+        struct AaveHealthCheck {
+            address pool;
+            address account;
+            uint256 minHealthFactor;
+            uint256 maxTotalDebtBase;
+        }
+        struct CompoundLiquidityCheck {
+            address comptroller;
+            address account;
+            uint256 minLiquidity;
+            uint256 maxShortfall;
+        }
+        struct DebtTokenCapCheck {
+            address debtToken;
+            address account;
+            uint256 maxDebtBalance;
+        }
+        struct PostConditionBundle {
+            uint256 deadline;
+            CodehashCheck[] codeChecks;
+            BeaconCodehashCheck[] beaconChecks;
+            DiamondFacetCheck[] diamondChecks;
+            BalanceFloorCheck[] balanceFloors;
+            MaxSpendCheck[] maxSpends;
+            BalanceDeltaCheck[] balanceDeltas;
+            ZeroAllowanceCheck[] zeroAllowances;
+            AaveHealthCheck[] aaveHealthChecks;
+            CompoundLiquidityCheck[] compoundLiquidityChecks;
+            DebtTokenCapCheck[] debtTokenCaps;
+        }
+        function assertPostConditions(PostConditionBundle bundle) external view;
+        function assertLendingInvariants(
+            AaveHealthCheck[] aaveChecks,
+            CompoundLiquidityCheck[] compoundChecks,
+            DebtTokenCapCheck[] debtCaps
+        ) external view;
+    }
+}
+
+fn decode_guard_debt_token_caps(
+    idx: GraphIdx,
+    guard_calldata: &[u8],
+) -> Result<Vec<borrow_cap_guard_abi::DebtTokenCapCheck>, FlowGraphError> {
+    let prefix = guard_calldata.get(0..4).ok_or_else(|| {
+        FlowGraphError::BorrowCapGuardVerificationFailed {
+            node: idx,
+            detail: "guard calldata shorter than 4-byte selector".to_owned(),
+        }
+    })?;
+    let selector = [
+        prefix.first().copied().unwrap_or(0),
+        prefix.get(1).copied().unwrap_or(0),
+        prefix.get(2).copied().unwrap_or(0),
+        prefix.get(3).copied().unwrap_or(0),
+    ];
+    match selector {
+        borrow_cap_guard_abi::assertPostConditionsCall::SELECTOR => {
+            let decoded = borrow_cap_guard_abi::assertPostConditionsCall::abi_decode(guard_calldata)
+                .map_err(|err| FlowGraphError::BorrowCapGuardVerificationFailed {
+                    node: idx,
+                    detail: format!("invalid assertPostConditions ABI calldata: {err}"),
+                })?;
+            if decoded.bundle.deadline.is_zero() {
+                return Err(FlowGraphError::BorrowCapGuardVerificationFailed {
+                    node: idx,
+                    detail: "assertPostConditions bundle has zero deadline".to_owned(),
+                });
+            }
+            Ok(decoded.bundle.debtTokenCaps)
+        }
+        borrow_cap_guard_abi::assertLendingInvariantsCall::SELECTOR => {
+            let decoded =
+                borrow_cap_guard_abi::assertLendingInvariantsCall::abi_decode(guard_calldata)
+                    .map_err(|err| FlowGraphError::BorrowCapGuardVerificationFailed {
+                        node: idx,
+                        detail: format!("invalid assertLendingInvariants ABI calldata: {err}"),
+                    })?;
+            Ok(decoded.debtCaps)
+        }
+        _ => Err(FlowGraphError::BorrowCapGuardVerificationFailed {
+            node: idx,
+            detail: "guard calldata selector is neither assertPostConditions nor assertLendingInvariants"
+                .to_owned(),
+        }),
+    }
+}
+
+/// Verifies lowered `HpmPostConditionGuard` calldata against `commitment` before clearing
+/// `BorrowCapEnforcement::PendingOnchainGuard` (`M7`).
+///
+/// Recomputes `PostConditionCommitment::compute_checks_digest(guard_calldata)`, ABI-decodes
+/// `assertPostConditions` or `assertLendingInvariants`, and requires a non-vacuous matching
+/// `DebtTokenCapCheck` (`debtToken == expected_debt_token`, `account == expected_account`,
+/// `maxDebtBalance < U256::MAX`, and `maxDebtBalance <= cap_bound`).
 ///
 /// # Errors
 ///
-/// Returns [`FlowGraphError::InvalidNode`] if `idx` does not exist or is not a `BorrowCapAssertion`.
+/// Returns [`FlowGraphError::InvalidNode`] if `idx` does not exist or is not a
+/// `BorrowCapAssertion`, or [`FlowGraphError::BorrowCapGuardVerificationFailed`] on any
+/// commitment mismatch, ABI decode failure, unresolved cap/token, or missing matching debt cap.
 pub fn mark_borrow_cap_enforced_by_guard(
     arena: &mut FlowDagArena,
     idx: GraphIdx,
+    expected_debt_token: Address,
+    expected_account: Address,
+    commitment: &PostConditionCommitment,
+    guard_calldata: &[u8],
 ) -> Result<(), FlowGraphError> {
+    if expected_debt_token.is_zero()
+        || expected_account.is_zero()
+        || commitment.guard_address.is_zero()
+        || commitment.checks_digest.is_zero()
+        || commitment.health_check_count == 0
+    {
+        return Err(FlowGraphError::BorrowCapGuardVerificationFailed {
+            node: idx,
+            detail: "debt token, account, guard address, checks_digest, and health_check_count must be non-zero"
+                .to_owned(),
+        });
+    }
+    let computed_digest = PostConditionCommitment::compute_checks_digest(guard_calldata);
+    if computed_digest != commitment.checks_digest {
+        return Err(FlowGraphError::BorrowCapGuardVerificationFailed {
+            node: idx,
+            detail: format!(
+                "guard calldata digest {computed_digest} disagrees with PostConditionCommitment::checks_digest {}",
+                commitment.checks_digest
+            ),
+        });
+    }
+
     let len = arena.node_count();
     let vertex = arena
-        .get_mut(idx)
+        .get(idx)
         .ok_or(FlowGraphError::InvalidNode(idx, len))?;
-    if let FlowNodePayload::BorrowCapAssertion { enforcement, .. } = &mut vertex.payload {
-        *enforcement = BorrowCapEnforcement::VerifiedDebtTokenCapGuard;
-        Ok(())
-    } else {
-        Err(FlowGraphError::InvalidNode(idx, len))
+    let FlowNodePayload::BorrowCapAssertion {
+        asset, cap_bound, ..
+    } = vertex.payload
+    else {
+        return Err(FlowGraphError::InvalidNode(idx, len));
+    };
+
+    let cap = cap_bound.ok_or_else(|| FlowGraphError::BorrowCapGuardVerificationFailed {
+        node: idx,
+        detail: "symbolic borrow-cap assertion lacks a concrete resolved cap_bound".to_owned(),
+    })?;
+    let vertex_account = vertex.custody.as_ref().map_or(vertex.sender, |c| c.owner);
+    if !vertex_account.is_zero() && expected_account != vertex_account {
+        return Err(FlowGraphError::BorrowCapGuardVerificationFailed {
+            node: idx,
+            detail: format!(
+                "expected_account {expected_account} does not match vertex account {vertex_account}"
+            ),
+        });
     }
+    if let Some(a) = asset
+        && let AssetKind::Erc20(tok_addr) = a.kind
+        && expected_debt_token != tok_addr
+    {
+        return Err(FlowGraphError::BorrowCapGuardVerificationFailed {
+            node: idx,
+            detail: format!(
+                "expected_debt_token {expected_debt_token} disagrees with assertion debt asset {tok_addr}"
+            ),
+        });
+    }
+
+    let debt_caps = decode_guard_debt_token_caps(idx, guard_calldata)?;
+    let cap_u256 = U256::from(cap);
+    let has_matching_cap = debt_caps.iter().any(|c| {
+        c.debtToken == expected_debt_token
+            && c.account == expected_account
+            && c.maxDebtBalance < U256::MAX
+            && c.maxDebtBalance <= cap_u256
+    });
+    if !has_matching_cap {
+        return Err(FlowGraphError::BorrowCapGuardVerificationFailed {
+            node: idx,
+            detail: format!(
+                "guard calldata lacks a non-vacuous DebtTokenCapCheck for (debt_token={expected_debt_token}, account={expected_account}, maxDebtBalance<={cap})"
+            ),
+        });
+    }
+
+    if let Some(v_mut) = arena.get_mut(idx)
+        && let FlowNodePayload::BorrowCapAssertion { enforcement, .. } = &mut v_mut.payload
+    {
+        *enforcement = BorrowCapEnforcement::VerifiedDebtTokenCapGuard;
+    }
+    Ok(())
 }
 
 /// Resolves an input SSA value's typed [`AssetId`] from `graph.values()`, if present.

@@ -14,7 +14,7 @@ use hpm_lowering::{
     CallKind, CallerContextRequirement, CodehashCheck, DebtPositionKind, ERC20_APPROVE_SELECTOR,
     ERC20_TRANSFER_SELECTOR, LoweringCall, LoweringPolicy, LoweringRequest, MULTICALL3_ADDRESS,
     MakinaContext, MakinaDispatchSpec, MakinaInstructionMetadata, MakinaInstructionType,
-    MakinaMerkleTree, MerkleOddPadding, PostConditionBundle, PostConditionGuardSpec,
+    MakinaMerkleTree, MaxSpendCheck, MerkleOddPadding, PostConditionBundle, PostConditionGuardSpec,
     ReturnCaptureMode, ReturnDataShape, SafeErc20ReturnPolicy, WeirollDialect,
     build_post_condition_guard_spec, compile_weiroll_program_for_dialect,
     compute_makina_core_v2_leaf, compute_slot_index_bitmap, lower_bundle,
@@ -54,6 +54,20 @@ fn bench_guard_spec() -> PostConditionGuardSpec {
                 account: RECIPIENT,
                 minPostBal: U256::from(1u64),
             }],
+            maxSpends: vec![
+                MaxSpendCheck {
+                    token: WETH_ETH,
+                    account: EXECUTOR,
+                    preBalance: U256::from(100_000_000u64),
+                    maxSpend: U256::from(10_000_000u64),
+                },
+                MaxSpendCheck {
+                    token: WETH_ETH,
+                    account: CALIBER,
+                    preBalance: U256::from(100_000_000u64),
+                    maxSpend: U256::from(10_000_000u64),
+                },
+            ],
             ..PostConditionBundle::default()
         },
     )
