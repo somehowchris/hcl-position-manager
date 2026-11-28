@@ -2083,82 +2083,124 @@ fn major_m2_rejects_underivable_opaque_call_even_with_explicit_slot_binding() {
     ));
 }
 
-#[test]
-fn major_m2_rejects_weiroll_erc20_transfer_max_spend_on_sender_when_executor_differs() {
-    let policy = LoweringPolicy::default();
-    let transfer_call = sample_transfer_call(
-        500,
-        ArgMutability::bounded(U256::from(100u64), U256::from(1_000u64)),
-    );
-    let make_guard = |spend_acct: Option<Address>| {
-        build_post_condition_guard_spec(
-            GUARD_ADDR,
-            &PostConditionBundle {
-                deadline: U256::from(1_795_000_300u64),
-                balanceFloors: vec![BalanceFloorCheck {
+fn make_erc20_transfer_m2_guard(spend_acct: Option<Address>) -> PostConditionGuardSpec {
+    build_post_condition_guard_spec(
+        GUARD_ADDR,
+        &PostConditionBundle {
+            deadline: U256::from(1_795_000_300u64),
+            balanceFloors: vec![BalanceFloorCheck {
+                token: WETH_ETH,
+                account: RECIPIENT,
+                minPostBal: U256::from(100u64),
+            }],
+            maxSpends: spend_acct
+                .map(|account| MaxSpendCheck {
                     token: WETH_ETH,
-                    account: RECIPIENT,
-                    minPostBal: U256::from(100u64),
-                }],
-                maxSpends: spend_acct
-                    .map(|account| MaxSpendCheck {
-                        token: WETH_ETH,
-                        account,
-                        preBalance: U256::from(10_000u64),
-                        maxSpend: U256::from(1_000u64),
-                    })
-                    .into_iter()
-                    .collect(),
-                ..PostConditionBundle::default()
-            },
-        )
-    };
+                    account,
+                    preBalance: U256::from(10_000u64),
+                    maxSpend: U256::from(1_000u64),
+                })
+                .into_iter()
+                .collect(),
+            ..PostConditionBundle::default()
+        },
+    )
+}
 
-    // 1. Weiroll executes ERC20.transfer as `EXECUTOR`, NOT `SENDER`: MaxSpend on SENDER MUST fail
-    // closed with E5005 both implicitly AND with explicit slot_bindings (and floor-only too)!
-    let mut explicit_sender = make_guard(Some(SENDER));
-    explicit_sender.slot_bindings.push(MutableSlotGuardBinding {
+fn make_explicit_max_spend_guard(account: Address) -> PostConditionGuardSpec {
+    let mut g = make_erc20_transfer_m2_guard(Some(account));
+    g.slot_bindings.push(MutableSlotGuardBinding {
         call_index: 0,
         arg_index: 1,
         target: GuardBoundTarget::MaxSpend {
             token: WETH_ETH,
-            account: SENDER,
+            account,
             max_bound: U256::from(1_000u64),
         },
     });
-    let mut floor_only = make_guard(None);
-    floor_only.slot_bindings.push(MutableSlotGuardBinding {
-        call_index: 0,
-        arg_index: 1,
-        target: GuardBoundTarget::OutputFloorOrDelta {
-            token: WETH_ETH,
-            account: RECIPIENT,
-            min_bound: U256::from(100u64),
-        },
-    });
-    for bad_guard in [make_guard(Some(SENDER)), explicit_sender, floor_only] {
-        let mut req = base_request(ExecutionTarget::Weiroll, vec![transfer_call.clone()]);
-        req.post_condition_guard = Some(bad_guard);
+    g
+}
+
+#[test]
+fn major_m2_enforces_target_address_spender_across_weiroll_and_multicall3() {
+    let transfer_call = sample_transfer_call(
+        500,
+        ArgMutability::bounded(U256::from(100u64), U256::from(1_000u64)),
+    );
+    // Three distinct addresses: SENDER != EXECUTOR != TARGET_A (`tx.to`).
+    let vm_target = TARGET_A;
+    assert!(SENDER != EXECUTOR && EXECUTOR != vm_target && SENDER != vm_target);
+
+    let mc3_policy = LoweringPolicy {
+        erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
+        ..LoweringPolicy::default()
+    };
+    let targets_and_policies = [
+        (ExecutionTarget::Weiroll, LoweringPolicy::default()),
+        (ExecutionTarget::Multicall3, mc3_policy),
+    ];
+
+    for (target, policy) in targets_and_policies {
+        let mut floor_only = make_erc20_transfer_m2_guard(None);
+        floor_only.slot_bindings.push(MutableSlotGuardBinding {
+            call_index: 0,
+            arg_index: 1,
+            target: GuardBoundTarget::OutputFloorOrDelta {
+                token: WETH_ETH,
+                account: RECIPIENT,
+                min_bound: U256::from(100u64),
+            },
+        });
+
+        // 1. Both MaxSpend(SENDER) and MaxSpend(EXECUTOR) (implicit or explicit) and floor-only
+        // MUST fail closed with E5005 because actual tx.to == vm_target!
+        for bad_guard in [
+            make_erc20_transfer_m2_guard(Some(SENDER)),
+            make_explicit_max_spend_guard(SENDER),
+            make_erc20_transfer_m2_guard(Some(EXECUTOR)),
+            make_explicit_max_spend_guard(EXECUTOR),
+            floor_only,
+        ] {
+            let mut req = base_request(target, vec![transfer_call.clone()]);
+            req.sender = SENDER;
+            req.executor = EXECUTOR;
+            req.target_address = vm_target;
+            req.post_condition_guard = Some(bad_guard);
+            assert!(matches!(
+                lower_bundle(&req, &policy),
+                Err(LoweringError::PolicyViolation {
+                    code: DiagCode::E5005,
+                    ..
+                })
+            ));
+        }
+
+        // 2. Zero target_address MUST fail closed with E5005 even with an otherwise valid guard!
+        let mut zero_target_req = base_request(target, vec![transfer_call.clone()]);
+        zero_target_req.sender = SENDER;
+        zero_target_req.executor = EXECUTOR;
+        zero_target_req.target_address = Address::ZERO;
+        zero_target_req.post_condition_guard = Some(make_erc20_transfer_m2_guard(Some(vm_target)));
         assert!(matches!(
-            lower_bundle(&req, &policy),
+            lower_bundle(&zero_target_req, &policy),
             Err(LoweringError::PolicyViolation {
                 code: DiagCode::E5005,
                 ..
             })
         ));
+
+        // 3. ONLY MaxSpend(target_address) matching sealed `tx.to` passes!
+        let mut ok_req = base_request(target, vec![transfer_call.clone()]);
+        ok_req.sender = SENDER;
+        ok_req.executor = EXECUTOR;
+        ok_req.target_address = vm_target;
+        ok_req.post_condition_guard = Some(make_erc20_transfer_m2_guard(Some(vm_target)));
+        let sealed = lower_bundle(&ok_req, &policy).unwrap();
+        assert_eq!(
+            sealed.bundle.transactions.first().map(|tx| tx.to),
+            Some(vm_target)
+        );
     }
-
-    // 2. MaxSpend on EXECUTOR (actual ERC20.transfer msg.sender) succeeds!
-    let mut ok_req = base_request(ExecutionTarget::Weiroll, vec![transfer_call.clone()]);
-    ok_req.post_condition_guard = Some(make_guard(Some(EXECUTOR)));
-    assert!(lower_bundle(&ok_req, &policy).is_ok());
-
-    // 3. When executor == sender, MaxSpend on SENDER matches the actual executor and succeeds!
-    let mut same_acct_req = base_request(ExecutionTarget::Weiroll, vec![transfer_call]);
-    same_acct_req.executor = SENDER;
-    same_acct_req.target_address = SENDER;
-    same_acct_req.post_condition_guard = Some(make_guard(Some(SENDER)));
-    assert!(lower_bundle(&same_acct_req, &policy).is_ok());
 }
 
 #[test]
