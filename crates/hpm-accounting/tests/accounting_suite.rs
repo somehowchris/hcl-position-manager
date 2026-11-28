@@ -15,13 +15,15 @@
 
 use alloy_primitives::{Address, B256, U256, address};
 use hpm_accounting::{
-    AcquisitionRequest, CashFlowKind, ClaimAttribution, ClaimGraph, CustodyRootKey,
-    DebtRepaymentMode, DenomDisplaySpec, DisposalRequest, DualValuationPolicy,
+    AccountingError, AcquisitionRequest, CashFlowKind, ClaimAttribution, ClaimGraph,
+    CustodyRootKey, DebtRepaymentMode, DenomDisplaySpec, DisposalRequest, DualValuationPolicy,
     HISTORICAL_CSV_HEADER, HistoricalCheckpointInput, HistoricalPositionCheckpoint,
-    LayerAttribution, LiabilityClaim, LotLedger, MwrHorizon, OwnershipClaim, PortfolioBuildInput,
-    PositionLayerSpec, SignedU256, TimedCashFlow, UnwindValuationInput,
-    build_historical_analytics_export, build_portfolio_snapshot, compute_dual_valuation,
-    compute_mwr_bps, export_historical_csv, export_historical_json, format_unix_secs_utc,
+    LayerAttribution, LiabilityClaim, LotLedger, MwrHorizon, MwrOutcome, OwnershipClaim,
+    PortfolioBuildInput, PositionLayerSpec, SignedU256, TimedCashFlow, UnwindValuationInput,
+    WideTimedCashFlow, aggregate_held_dual_valuations, build_historical_analytics_export,
+    build_portfolio_snapshot, compute_dual_valuation, compute_mwr_bps, compute_mwr_outcome,
+    compute_mwr_outcome_wide, compute_prefix_mwr_series, export_historical_csv,
+    export_historical_json, format_unix_secs_utc,
 };
 use hpm_domain::{
     AssetId, BlockRef, Bps, Chain, CostBasisMethod, Debt, Health, InefficiencyStatus, Known,
@@ -1047,6 +1049,570 @@ fn acct003_historical_twr_mwr_pnl_and_rfc4180_csv_json_export() {
     let parsed: hpm_domain::HistoricalAnalyticsExport =
         serde_json::from_str(&json).expect("json roundtrip");
     assert_eq!(parsed, export);
+}
+
+#[test]
+fn fc09_capacity_cap_bounds_published_portfolio_dual_valuation_and_rejects_conflicts() {
+    let base_weth = AssetId::erc20(Chain::Base, WETH_BASE);
+    let policy = DualValuationPolicy::standard(Bps::new(200).expect("bps"), 5);
+    let root = CustodyRootKey {
+        chain: Chain::Base,
+        owner: OWNER,
+        protocol: ProtocolId::PendleV4,
+        receipt_asset: AssetId::erc20(Chain::Base, PENDLE_LP_TOKEN),
+        token_id: None,
+    };
+
+    // Uncapped DualValuation says realizable = 100, while OwnershipClaim caps exit capacity to 40!
+    // Published PortfolioSnapshot AND PositionNode MUST both publish 40 (matching ClaimGraph!).
+    let node = PositionLayerSpec {
+        position_id: PositionId::new("capped_pendle").expect("id"),
+        label: "Capacity-Capped LP".to_owned(),
+        chain: Chain::Base,
+        protocol: ProtocolId::PendleV4,
+        layer_depth: 0,
+        layer_kind: "yield_tokenization".to_owned(),
+        claim: OwnershipClaim {
+            root,
+            standard: ReceiptStandard::Erc20Fungible,
+            observed_quantity: U256::from(100u64),
+            exit_capacity_quantity: Some(U256::from(40u64)),
+            custody_mode: CustodyNodeMode::Held,
+            pledged_into: None,
+            mark_value_base: U256::from(100u64),
+            realizable_value_base: U256::from(100u64),
+        },
+        attribution: LayerAttribution::default(),
+        dual_valuation: make_simple_dv(base_weth, 100, 100, policy),
+        health: None,
+        risk_flags: Vec::new(),
+        children: Vec::new(),
+    };
+    let input = PortfolioBuildInput {
+        owner: OWNER,
+        denom: DenomDisplaySpec {
+            base_currency: base_weth,
+            decimals: 18,
+            symbol: "WETH".to_owned(),
+        },
+        block_refs: vec![sample_block(Chain::Base, 47_000_000, 1_782_414_000)],
+        observed_unix_ms: 1_782_414_000_000,
+        position_trees: vec![node],
+        liabilities: Vec::new(),
+        policy,
+    };
+    let (snapshot, graph) = build_portfolio_snapshot(&input).expect("snapshot builds");
+    let nav = graph.compute_deduplicated_nav().expect("nav");
+    assert_eq!(nav.net_realizable_base, U256::from(40u64));
+    assert_eq!(
+        snapshot
+            .total_dual_valuation
+            .swap_realizable_base
+            .as_deref(),
+        Some("40"),
+        "FC-09: published portfolio realizable NAV MUST match capacity-bounded ClaimGraph NAV"
+    );
+    assert_eq!(
+        snapshot
+            .total_dual_valuation
+            .joint_realizable_base
+            .as_deref(),
+        Some("40")
+    );
+    assert_eq!(
+        snapshot.total_dual_valuation.inefficiency_gap_bps,
+        Some(6_000)
+    );
+    assert_eq!(
+        snapshot.total_dual_valuation.status,
+        InefficiencyStatus::CriticalAnomalyOrTrap
+    );
+    let published_node = snapshot.positions.first().expect("node");
+    assert_eq!(
+        published_node
+            .dual_valuation
+            .swap_realizable_base
+            .as_deref(),
+        Some("40"),
+        "FC-09: published node DualValuation MUST reflect exit-capacity cap"
+    );
+}
+
+#[test]
+fn fc09_claim_graph_rejects_conflicting_duplicate_valuations_dangling_pledges_and_cycles() {
+    let base_weth = AssetId::erc20(Chain::Base, WETH_BASE);
+    let root = CustodyRootKey {
+        chain: Chain::Base,
+        owner: OWNER,
+        protocol: ProtocolId::PendleV4,
+        receipt_asset: AssetId::erc20(Chain::Base, PENDLE_LP_TOKEN),
+        token_id: None,
+    };
+
+    // Equal-quantity duplicate claims with conflicting mark/realizable/standard MUST fail!
+    let mut conflict_graph = ClaimGraph::new(base_weth);
+    conflict_graph
+        .upsert_claim(OwnershipClaim {
+            root,
+            standard: ReceiptStandard::Erc20Fungible,
+            observed_quantity: U256::from(100u64),
+            exit_capacity_quantity: None,
+            custody_mode: CustodyNodeMode::Held,
+            pledged_into: None,
+            mark_value_base: U256::from(100u64),
+            realizable_value_base: U256::from(99u64),
+        })
+        .expect("first");
+    let conflict_err = conflict_graph.upsert_claim(OwnershipClaim {
+        root,
+        standard: ReceiptStandard::Erc20Fungible,
+        observed_quantity: U256::from(100u64),
+        exit_capacity_quantity: None,
+        custody_mode: CustodyNodeMode::Held,
+        pledged_into: None,
+        mark_value_base: U256::from(120u64),
+        realizable_value_base: U256::from(99u64),
+    });
+    assert!(
+        matches!(
+            conflict_err,
+            Err(AccountingError::DuplicateCustodyRoot { .. })
+        ),
+        "conflicting duplicate claim valuation must be rejected"
+    );
+
+    // Dangling `pledged_into` pointing to an unregistered outer custody root MUST be rejected!
+    let unregistered_outer = CustodyRootKey {
+        chain: Chain::Base,
+        owner: OWNER,
+        protocol: ProtocolId::BeefyClm,
+        receipt_asset: AssetId::erc20(Chain::Base, BEEFY_CLM_VAULT),
+        token_id: None,
+    };
+    let mut dangling_graph = ClaimGraph::new(base_weth);
+    dangling_graph
+        .upsert_claim(OwnershipClaim {
+            root,
+            standard: ReceiptStandard::Erc20Fungible,
+            observed_quantity: U256::from(100u64),
+            exit_capacity_quantity: None,
+            custody_mode: CustodyNodeMode::LookThroughOnly,
+            pledged_into: Some(unregistered_outer),
+            mark_value_base: U256::from(100u64),
+            realizable_value_base: U256::from(100u64),
+        })
+        .expect("insert");
+    assert!(
+        matches!(
+            dangling_graph.verify_acyclic_pledges(),
+            Err(AccountingError::InvalidInput(_))
+        ),
+        "dangling pledged_into target must be rejected"
+    );
+
+    // 2-node cycle A -> B -> A MUST be rejected by indexed 3-color DFS!
+    let mut cycle_graph = ClaimGraph::new(base_weth);
+    cycle_graph
+        .upsert_claim(OwnershipClaim {
+            root,
+            standard: ReceiptStandard::Erc20Fungible,
+            observed_quantity: U256::from(100u64),
+            exit_capacity_quantity: None,
+            custody_mode: CustodyNodeMode::LookThroughOnly,
+            pledged_into: Some(unregistered_outer),
+            mark_value_base: U256::from(100u64),
+            realizable_value_base: U256::from(100u64),
+        })
+        .expect("a");
+    cycle_graph
+        .upsert_claim(OwnershipClaim {
+            root: unregistered_outer,
+            standard: ReceiptStandard::Erc4626Share,
+            observed_quantity: U256::from(100u64),
+            exit_capacity_quantity: None,
+            custody_mode: CustodyNodeMode::LookThroughOnly,
+            pledged_into: Some(root),
+            mark_value_base: U256::from(100u64),
+            realizable_value_base: U256::from(100u64),
+        })
+        .expect("b");
+    assert!(
+        matches!(
+            cycle_graph.verify_acyclic_pledges(),
+            Err(AccountingError::CycleDetected { .. })
+        ),
+        "pledge cycle must be detected"
+    );
+}
+
+#[test]
+fn dual_valuation_aggregate_omits_joint_realizable_unless_every_held_position_has_joint_quote() {
+    let base_weth = AssetId::erc20(Chain::Base, WETH_BASE);
+    let policy = DualValuationPolicy::standard(Bps::new(200).expect("bps"), 5);
+    let with_joint = compute_dual_valuation(
+        base_weth,
+        Known::Known(U256::from(1_000u64)),
+        &UnwindValuationInput::Executable {
+            net_realizable_base: U256::from(990u64),
+            joint_realizable_base: Some(U256::from(980u64)),
+            exit_capacity_cap_base: None,
+            slippage_base: U256::from(10u64),
+            protocol_exit_fees_base: U256::ZERO,
+            gas_cost_base: U256::ZERO,
+        },
+        policy,
+    )
+    .expect("with_joint");
+    let without_joint = compute_dual_valuation(
+        base_weth,
+        Known::Known(U256::from(2_000u64)),
+        &UnwindValuationInput::Executable {
+            net_realizable_base: U256::from(1_990u64),
+            joint_realizable_base: None,
+            exit_capacity_cap_base: None,
+            slippage_base: U256::from(10u64),
+            protocol_exit_fees_base: U256::ZERO,
+            gas_cost_base: U256::ZERO,
+        },
+        policy,
+    )
+    .expect("without_joint");
+
+    let mixed = aggregate_held_dual_valuations(
+        base_weth,
+        &[
+            (&with_joint, CustodyNodeMode::Held),
+            (&without_joint, CustodyNodeMode::Held),
+        ],
+        U256::ZERO,
+        policy,
+    )
+    .expect("mixed aggregate");
+    assert_eq!(mixed.swap_realizable_base.as_deref(), Some("2980"));
+    assert_eq!(
+        mixed.joint_realizable_base, None,
+        "mixed held portfolio where one position lacks joint unwind MUST NOT fabricate joint_realizable_base"
+    );
+
+    let all_joint = aggregate_held_dual_valuations(
+        base_weth,
+        &[(&with_joint, CustodyNodeMode::Held)],
+        U256::ZERO,
+        policy,
+    )
+    .expect("all_joint aggregate");
+    assert_eq!(all_joint.joint_realizable_base.as_deref(), Some("980"));
+}
+
+#[test]
+fn twr_marks_incomplete_across_unpriced_external_cashflow() {
+    let base_weth = AssetId::erc20(Chain::Base, WETH_BASE);
+    let t0 = 1_767_225_600u64;
+    let day = 86_400u64;
+
+    // 1. TWR across unpriced deposit: 100 -> (None, +100 deposit) -> 200 MUST be None, NEVER +100%!
+    let cp_unpriced_flow = vec![
+        HistoricalCheckpointInput {
+            block_ref: sample_block(Chain::Base, 1, t0),
+            onchain_mark_base: Some(U256::from(100u64)),
+            swap_realizable_base: Some(U256::from(100u64)),
+            external_cashflow_base: SignedU256::ZERO,
+            principal_base: SignedU256::positive(U256::from(100u64)),
+            native_yield_base: SignedU256::ZERO,
+            swap_fees_base: SignedU256::ZERO,
+            incentives_base: SignedU256::ZERO,
+            protocol_fees_base: SignedU256::ZERO,
+            gas_fees_base: SignedU256::ZERO,
+            realized_pnl_base: SignedU256::ZERO,
+            unrealized_pnl_base: SignedU256::ZERO,
+            completeness: ValuationCompleteness::Complete,
+            position_layers: Vec::new(),
+        },
+        HistoricalCheckpointInput {
+            block_ref: sample_block(Chain::Base, 2, t0 + 10 * day),
+            onchain_mark_base: None,
+            swap_realizable_base: None,
+            external_cashflow_base: SignedU256::positive(U256::from(100u64)),
+            principal_base: SignedU256::positive(U256::from(200u64)),
+            native_yield_base: SignedU256::ZERO,
+            swap_fees_base: SignedU256::ZERO,
+            incentives_base: SignedU256::ZERO,
+            protocol_fees_base: SignedU256::ZERO,
+            gas_fees_base: SignedU256::ZERO,
+            realized_pnl_base: SignedU256::ZERO,
+            unrealized_pnl_base: SignedU256::ZERO,
+            completeness: ValuationCompleteness::Unavailable,
+            position_layers: Vec::new(),
+        },
+        HistoricalCheckpointInput {
+            block_ref: sample_block(Chain::Base, 3, t0 + 20 * day),
+            onchain_mark_base: Some(U256::from(200u64)),
+            swap_realizable_base: Some(U256::from(200u64)),
+            external_cashflow_base: SignedU256::ZERO,
+            principal_base: SignedU256::positive(U256::from(200u64)),
+            native_yield_base: SignedU256::ZERO,
+            swap_fees_base: SignedU256::ZERO,
+            incentives_base: SignedU256::ZERO,
+            protocol_fees_base: SignedU256::ZERO,
+            gas_fees_base: SignedU256::ZERO,
+            realized_pnl_base: SignedU256::ZERO,
+            unrealized_pnl_base: SignedU256::ZERO,
+            completeness: ValuationCompleteness::Complete,
+            position_layers: Vec::new(),
+        },
+    ];
+    let export = build_historical_analytics_export(
+        OWNER,
+        base_weth,
+        CostBasisMethod::Fifo,
+        &cp_unpriced_flow,
+    )
+    .expect("export succeeds");
+    assert_eq!(
+        export.summary.cumulative_twr_bps, None,
+        "TWR MUST be None across an unpriced cashflow boundary, NEVER bridging as +100% return"
+    );
+    assert!(
+        export.series.iter().all(|r| r.cumulative_twr_bps.is_none()),
+        "no checkpoint after unpriced cashflow may emit a bridged TWR"
+    );
+    // MWR for 100 + 100 deposit -> 200 ending NAV is exactly 0 bps!
+    assert_eq!(export.summary.cumulative_mwr_bps, Some(0));
+
+    let prefix = compute_prefix_mwr_series(&cp_unpriced_flow, MwrHorizon::CumulativeWindow);
+    assert_eq!(prefix.len(), 3);
+    assert_eq!(prefix.first(), Some(&MwrOutcome::InsufficientData));
+    assert_eq!(prefix.get(1), Some(&MwrOutcome::InsufficientData));
+    assert_eq!(prefix.get(2), Some(&MwrOutcome::Solved(0)));
+}
+
+#[test]
+fn mwr_handles_wide_u256_flows_and_distinguishes_multiple_roots_no_root_and_insufficient() {
+    let t0 = 1_767_225_600u64;
+    let year = 365 * 86_400u64;
+
+    // 1. Multi-root series [-100, +230, -132] at t=0, 1yr, 2yr has roots at +1000 bps AND +2000 bps!
+    let multi_root_flows = [
+        TimedCashFlow {
+            timestamp_unix_secs: t0,
+            amount_base: -100,
+        },
+        TimedCashFlow {
+            timestamp_unix_secs: t0 + year,
+            amount_base: 230,
+        },
+        TimedCashFlow {
+            timestamp_unix_secs: t0 + 2 * year,
+            amount_base: -132,
+        },
+    ];
+    let outcome = compute_mwr_outcome(&multi_root_flows, MwrHorizon::Annualized365Days);
+    let MwrOutcome::AmbiguousMultipleRoots { roots_bps } = outcome else {
+        assert!(
+            matches!(outcome, MwrOutcome::AmbiguousMultipleRoots { .. }),
+            "expected AmbiguousMultipleRoots for [-100, +230, -132], got {outcome:?}"
+        );
+        return;
+    };
+    assert_eq!(roots_bps.len(), 2, "expected 2 roots, got {roots_bps:?}");
+    let r0 = *roots_bps.first().expect("root 0");
+    let r1 = *roots_bps.get(1).expect("root 1");
+    assert!(
+        (998..=1_002).contains(&r0),
+        "first root ~1000 bps, got {r0}"
+    );
+    assert!(
+        (1_998..=2_002).contains(&r1),
+        "second root ~2000 bps, got {r1}"
+    );
+    assert_eq!(
+        compute_mwr_bps(&multi_root_flows, MwrHorizon::Annualized365Days),
+        None
+    );
+
+    // 2. Wide U256 cashflows (> i128::MAX) MUST NOT be silently dropped!
+    let huge = U256::from(1u64) << 150usize;
+    let huge_plus_10pct = huge + (huge / U256::from(10u64));
+    let wide_outcome = compute_mwr_outcome_wide(
+        &[
+            WideTimedCashFlow {
+                timestamp_unix_secs: t0,
+                amount_base: SignedU256::negative(huge),
+            },
+            WideTimedCashFlow {
+                timestamp_unix_secs: t0 + year,
+                amount_base: SignedU256::positive(huge_plus_10pct),
+            },
+        ],
+        MwrHorizon::Annualized365Days,
+    );
+    let MwrOutcome::Solved(bps) = wide_outcome else {
+        assert!(
+            matches!(wide_outcome, MwrOutcome::Solved(_)),
+            "expected Solved(~1000 bps) for 2^150 wide flows, got {wide_outcome:?}"
+        );
+        return;
+    };
+    assert!(
+        (999..=1_001).contains(&bps),
+        "expected ~1000 bps, got {bps}"
+    );
+
+    // 3. Out-of-range vs insufficient data distinction.
+    assert_eq!(
+        compute_mwr_outcome(
+            &[
+                TimedCashFlow {
+                    timestamp_unix_secs: t0,
+                    amount_base: -1,
+                },
+                TimedCashFlow {
+                    timestamp_unix_secs: t0 + year,
+                    amount_base: 1_000_000,
+                },
+            ],
+            MwrHorizon::Annualized365Days,
+        ),
+        MwrOutcome::NoRootInRange
+    );
+    assert_eq!(
+        compute_mwr_outcome(
+            &[
+                TimedCashFlow {
+                    timestamp_unix_secs: t0,
+                    amount_base: 100,
+                },
+                TimedCashFlow {
+                    timestamp_unix_secs: t0 + year,
+                    amount_base: 200,
+                },
+            ],
+            MwrHorizon::Annualized365Days,
+        ),
+        MwrOutcome::InsufficientData
+    );
+}
+
+#[test]
+fn lot_ledger_errors_are_atomic_and_never_corrupt_lots_or_counters() {
+    let base_usdc = AssetId::erc20(Chain::EthereumMainnet, USDC_MAINNET);
+    let wsteth = AssetId::erc20(Chain::Base, WSTETH_BASE);
+    let pos = PositionId::new("atomic_ledger").expect("id");
+
+    // 1. Acquisition overflow MUST leave `seen_lot_ids`, `lots`, and `journal` untouched!
+    let mut acq_ledger = LotLedger::new(base_usdc, CostBasisMethod::Fifo);
+    let near_max = U256::MAX - U256::from(10u64);
+    acq_ledger
+        .record_acquisition(AcquisitionRequest {
+            lot_id: "lot-huge".to_owned(),
+            position_id: pos.clone(),
+            asset: wsteth,
+            timestamp_unix_secs: 1_700_000_000,
+            quantity: U256::from(100u64),
+            cost_base: near_max,
+            cash_flow_kind: CashFlowKind::ExternalDeposit,
+        })
+        .expect("first huge acquisition");
+
+    let overflow_acq = acq_ledger.record_acquisition(AcquisitionRequest {
+        lot_id: "lot-retryable".to_owned(),
+        position_id: pos.clone(),
+        asset: wsteth,
+        timestamp_unix_secs: 1_700_000_100,
+        quantity: U256::from(50u64),
+        cost_base: U256::from(100u64),
+        cash_flow_kind: CashFlowKind::ExternalDeposit,
+    });
+    assert!(
+        overflow_acq.is_err(),
+        "overflowing external cashflow must fail"
+    );
+    assert_eq!(acq_ledger.journal().len(), 1);
+    assert_eq!(
+        acq_ledger.total_remaining_cost_basis().expect("cost"),
+        near_max
+    );
+    // Because the failed acquisition rolled back atomically, `lot-retryable` was NOT poisoned in
+    // `seen_lot_ids` and succeeds with a non-overflowing cost!
+    acq_ledger
+        .record_acquisition(AcquisitionRequest {
+            lot_id: "lot-retryable".to_owned(),
+            position_id: pos,
+            asset: wsteth,
+            timestamp_unix_secs: 1_700_000_200,
+            quantity: U256::from(50u64),
+            cost_base: U256::from(5u64),
+            cash_flow_kind: CashFlowKind::ExternalDeposit,
+        })
+        .expect("retrying same lot_id after failed acquisition must succeed");
+}
+
+#[test]
+fn lot_ledger_disposal_overflow_is_atomic_and_preserves_lots_and_counters() {
+    let base_usdc = AssetId::erc20(Chain::EthereumMainnet, USDC_MAINNET);
+    let wsteth = AssetId::erc20(Chain::Base, WSTETH_BASE);
+    let pos = PositionId::new("atomic_ledger_disp").expect("id");
+
+    let mut disp_ledger = LotLedger::new(base_usdc, CostBasisMethod::Fifo);
+    disp_ledger
+        .record_acquisition(AcquisitionRequest {
+            lot_id: "lot-a".to_owned(),
+            position_id: pos.clone(),
+            asset: wsteth,
+            timestamp_unix_secs: 1_700_000_000,
+            quantity: U256::from(10u64),
+            cost_base: U256::from(10u64),
+            cash_flow_kind: CashFlowKind::InternalRebalance,
+        })
+        .expect("lot-a");
+    disp_ledger
+        .record_acquisition(AcquisitionRequest {
+            lot_id: "lot-b".to_owned(),
+            position_id: pos.clone(),
+            asset: wsteth,
+            timestamp_unix_secs: 1_700_000_100,
+            quantity: U256::from(10u64),
+            cost_base: U256::from(10u64),
+            cash_flow_kind: CashFlowKind::InternalRebalance,
+        })
+        .expect("lot-b");
+    let huge_proceeds = U256::MAX - U256::from(5u64);
+    disp_ledger
+        .record_disposal(&DisposalRequest {
+            position_id: pos.clone(),
+            asset: wsteth,
+            timestamp_unix_secs: 1_700_000_200,
+            quantity: U256::from(10u64),
+            proceeds_base: huge_proceeds,
+            specific_lot_id: None,
+            cash_flow_kind: CashFlowKind::InternalRebalance,
+        })
+        .expect("first disposal realizes huge gain");
+
+    let cost_before = disp_ledger.total_remaining_cost_basis().expect("cost");
+    let pnl_before = disp_ledger.cumulative_realized_pnl();
+    let journal_before = disp_ledger.journal().len();
+
+    let overflow_disp = disp_ledger.record_disposal(&DisposalRequest {
+        position_id: pos,
+        asset: wsteth,
+        timestamp_unix_secs: 1_700_000_300,
+        quantity: U256::from(10u64),
+        proceeds_base: U256::from(1_000u64),
+        specific_lot_id: None,
+        cash_flow_kind: CashFlowKind::InternalRebalance,
+    });
+    assert!(
+        overflow_disp.is_err(),
+        "second disposal overflowing cumulative_realized_pnl must fail"
+    );
+    assert_eq!(
+        disp_ledger.total_remaining_cost_basis().expect("cost"),
+        cost_before,
+        "failed disposal MUST NOT consume or mutate remaining lots"
+    );
+    assert_eq!(disp_ledger.cumulative_realized_pnl(), pnl_before);
+    assert_eq!(disp_ledger.journal().len(), journal_before);
 }
 
 proptest! {

@@ -7,7 +7,7 @@
 //! attribution conservation via `hpm-kernel`, excludes `LookThroughOnly` / pledged layers via
 //! `hpm-kernel::aggregate_tree_nav`, and bounds realizable value by actual exit capacity.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, B256, U256};
 use hpm_domain::{
@@ -305,7 +305,11 @@ impl ClaimGraph {
                 .claims
                 .get_mut(idx)
                 .ok_or(AccountingError::Math(KernelMathError::InvalidInput))?;
-            if existing.observed_quantity != claim.observed_quantity {
+            if existing.observed_quantity != claim.observed_quantity
+                || existing.standard != claim.standard
+                || existing.mark_value_base != claim.mark_value_base
+                || existing.realizable_value_base != claim.realizable_value_base
+            {
                 return Err(AccountingError::DuplicateCustodyRoot {
                     root_hash: claim.root.canonical_hash(),
                 });
@@ -398,22 +402,68 @@ impl ClaimGraph {
         self.claims.get(idx)
     }
 
-    /// Verifies that the `pledged_into` graph is strictly acyclic.
+    /// Verifies that the `pledged_into` graph is strictly acyclic and has no dangling outer
+    /// custody root references using O(N) indexed 3-color DFS traversal.
     ///
     /// # Errors
     ///
-    /// Returns [`AccountingError::CycleDetected`] if any pledge chain cycles.
+    /// Returns [`AccountingError::CycleDetected`] if any pledge chain cycles, or
+    /// [`AccountingError::InvalidInput`] if `pledged_into` points to an unregistered custody root.
     pub fn verify_acyclic_pledges(&self) -> Result<(), AccountingError> {
-        for claim in &self.claims {
-            let mut visited = BTreeSet::new();
-            let mut cur = Some(claim.root);
-            while let Some(root) = cur {
-                if !visited.insert(root) {
-                    return Err(AccountingError::CycleDetected {
-                        label: root.canonical_hash().to_string(),
-                    });
+        const UNVISITED: u8 = 0;
+        const VISITING: u8 = 1;
+        const VISITED: u8 = 2;
+
+        let mut colors = vec![UNVISITED; self.claims.len()];
+        let mut path: Vec<usize> = Vec::new();
+
+        for start_idx in 0..self.claims.len() {
+            if colors.get(start_idx).copied() != Some(UNVISITED) {
+                continue;
+            }
+            path.clear();
+            let mut cur_idx = Some(start_idx);
+            while let Some(idx) = cur_idx {
+                match colors.get(idx).copied() {
+                    Some(VISITED) => break,
+                    Some(VISITING) => {
+                        let label = self
+                            .claims
+                            .get(idx)
+                            .map_or_else(String::new, |c| c.root.canonical_hash().to_string());
+                        return Err(AccountingError::CycleDetected { label });
+                    }
+                    Some(UNVISITED) => {
+                        if let Some(slot) = colors.get_mut(idx) {
+                            *slot = VISITING;
+                        }
+                        path.push(idx);
+                        let claim = self
+                            .claims
+                            .get(idx)
+                            .ok_or(AccountingError::Math(KernelMathError::InvalidInput))?;
+                        if let Some(outer_root) = claim.pledged_into {
+                            let Some(&outer_id) = self.root_index.get(&outer_root) else {
+                                return Err(AccountingError::InvalidInput(format!(
+                                    "custody root {} pledges into unregistered outer custody root {}",
+                                    claim.root.canonical_hash(),
+                                    outer_root.canonical_hash()
+                                )));
+                            };
+                            let next_idx = usize::try_from(outer_id.0)
+                                .map_err(|_| AccountingError::Math(KernelMathError::Overflow))?;
+                            cur_idx = Some(next_idx);
+                        } else {
+                            cur_idx = None;
+                        }
+                    }
+                    _ => return Err(AccountingError::Math(KernelMathError::InvalidInput)),
                 }
-                cur = self.get_claim(&root).and_then(|c| c.pledged_into);
+            }
+            for &visited_idx in &path {
+                if let Some(slot) = colors.get_mut(visited_idx) {
+                    *slot = VISITED;
+                }
             }
         }
         Ok(())
@@ -527,8 +577,9 @@ impl ClaimGraph {
             }
         }
 
-        // Cross-check held NAV sum directly against the Creusot-verified `hpm_kernel::aggregate_tree_nav`
-        // whenever all nodes fit in `u128`!
+        // Cross-check held NAV sum directly against `hpm_kernel::aggregate_tree_nav`
+        // (checked kernel arithmetic verified via property & differential testing) whenever all
+        // nodes fit in `u128`!
         if all_fit_u128 {
             let kernel_mark = aggregate_tree_nav(&flat_mark_nodes)?;
             let kernel_realizable = aggregate_tree_nav(&flat_realizable_nodes)?;

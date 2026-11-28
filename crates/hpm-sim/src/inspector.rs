@@ -1,6 +1,8 @@
 //! Concrete static-dispatch REVM inspector (`HpmInspector`) capturing call frames, emitted logs,
 //! Safe `ExecutionFromModuleFailure` events, `DELEGATECALL` codehashes, and `SELFDESTRUCT` traces.
 
+use std::collections::BTreeSet;
+
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes, Log, U256, keccak256};
 use revm::Inspector;
 use revm::context_interface::ContextTr;
@@ -54,6 +56,12 @@ impl CallFrameKind {
             Self::Create2 => "CREATE2",
         }
     }
+
+    /// Returns `true` iff this frame opcode is strictly read-only (`STATICCALL`).
+    #[must_use]
+    pub const fn is_read_only(self) -> bool {
+        matches!(self, Self::StaticCall)
+    }
 }
 
 /// Captured internal call frame recorded during local REVM execution (`SPEC-03 §3.1`).
@@ -81,8 +89,11 @@ pub struct CallFrame {
     pub input: AlloyBytes,
     /// Return or revert bytes.
     pub output: AlloyBytes,
-    /// `true` iff this frame returned cleanly without revert or halt.
+    /// `true` iff this frame itself returned cleanly without revert or halt.
     pub succeeded: bool,
+    /// `true` iff this frame AND every enclosing ancestor frame succeeded so its state effects
+    /// were committed rather than rolled back by an ancestor revert.
+    pub committed: bool,
 }
 
 /// Recorded Gnosis Safe `ExecutionFromModuleFailure(address)` event proving a silent inner module
@@ -116,12 +127,14 @@ pub struct HpmInspector {
     frames: Vec<CallFrame>,
     /// Stack of open frame indices into `frames`.
     active_stack: Vec<usize>,
-    /// All logs emitted during execution (including logs from inner calls before potential reverts
-    /// — reconciled against final `ExecutionResult::logs()`).
+    /// Per-frame `(observed_logs_len, safe_failures_len, selfdestructs_len)` checkpoints so any
+    /// reverted/halted call or create frame rolls back its speculative logs and selfdestructs!
+    frame_checkpoints: Vec<(usize, usize, usize)>,
+    /// Committed (non-reverted) logs observed during execution.
     observed_logs: Vec<Log>,
-    /// Detected Gnosis Safe `ExecutionFromModuleFailure` logs.
+    /// Detected Gnosis Safe `ExecutionFromModuleFailure` logs from non-reverted frames only.
     safe_module_failures: Vec<SafeModuleFailure>,
-    /// Detected runtime `SELFDESTRUCT` executions.
+    /// Detected runtime `SELFDESTRUCT` executions from non-reverted frames only.
     selfdestructs: Vec<SelfDestructRecord>,
     /// Set if the frame budget was exceeded.
     budget_exceeded: bool,
@@ -143,6 +156,7 @@ impl HpmInspector {
             max_frames,
             frames: Vec::new(),
             active_stack: Vec::new(),
+            frame_checkpoints: Vec::new(),
             observed_logs: Vec::new(),
             safe_module_failures: Vec::new(),
             selfdestructs: Vec::new(),
@@ -191,8 +205,7 @@ impl HpmInspector {
     }
 
     /// Scans a committed transaction's final log slice for Gnosis Safe
-    /// `ExecutionFromModuleFailure(address)` events (handles cases where a reverted sub-frame
-    /// emitted a log vs. committed logs).
+    /// `ExecutionFromModuleFailure(address)` events.
     #[must_use]
     pub fn detect_safe_failures_in_logs(logs: &[Log]) -> Vec<SafeModuleFailure> {
         let failure_topic = safe_module_failure_topic();
@@ -206,6 +219,67 @@ impl HpmInspector {
                 });
             }
         }
+        out
+    }
+
+    /// Scans committed logs for Gnosis Safe `ExecutionFromModuleFailure(address)` events emitted
+    /// specifically by verified Safe addresses (and optionally matching `expected_module`), plus
+    /// checks committed top-level/internal calls to verified Safes invoking
+    /// `execTransactionFromModule` (`0x468721a7`) or `execTransactionFromModuleReturnData`
+    /// (`0x5229073f`) that returned ABI `bool(false)` without reverting!
+    #[must_use]
+    pub fn detect_verified_safe_failures(
+        committed_logs: &[Log],
+        frames: &[CallFrame],
+        verified_safes: &BTreeSet<Address>,
+        expected_module: Option<Address>,
+    ) -> Vec<SafeModuleFailure> {
+        const EXEC_FROM_MODULE_SEL: [u8; 4] = [0x46, 0x87, 0x21, 0xa7];
+        const EXEC_FROM_MODULE_RET_SEL: [u8; 4] = [0x52, 0x29, 0x07, 0x3f];
+
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+
+        for failure in Self::detect_safe_failures_in_logs(committed_logs) {
+            if !verified_safes.contains(&failure.safe_address) {
+                continue;
+            }
+            if let Some(exp_mod) = expected_module
+                && failure.module_address != exp_mod
+            {
+                continue;
+            }
+            if seen.insert((failure.safe_address, failure.module_address)) {
+                out.push(failure);
+            }
+        }
+
+        // Also check the actual return value of committed Safe module calls: if a verified Safe
+        // committed at the EVM level (no enclosing ancestor reverted) but returned `bool(false)` in
+        // word 0, record a failure even if no log was emitted.
+        for frame in frames {
+            if !frame.committed || !verified_safes.contains(&frame.target) {
+                continue;
+            }
+            let Some(sel) = frame.input.get(0..4) else {
+                continue;
+            };
+            if sel != EXEC_FROM_MODULE_SEL && sel != EXEC_FROM_MODULE_RET_SEL {
+                continue;
+            }
+            if let Some(word0) = frame.output.get(0..32)
+                && word0.iter().all(|&b| b == 0)
+            {
+                let module_addr = expected_module.unwrap_or(frame.caller);
+                if seen.insert((frame.target, module_addr)) {
+                    out.push(SafeModuleFailure {
+                        safe_address: frame.target,
+                        module_address: module_addr,
+                    });
+                }
+            }
+        }
+
         out
     }
 }
@@ -262,18 +336,38 @@ impl<CTX: ContextTr> Inspector<CTX> for HpmInspector {
             input: input_bytes,
             output: AlloyBytes::new(),
             succeeded: false,
+            committed: false,
         });
         self.active_stack.push(frame_idx);
+        self.frame_checkpoints.push((
+            self.observed_logs.len(),
+            self.safe_module_failures.len(),
+            self.selfdestructs.len(),
+        ));
         None
     }
 
     fn call_end(&mut self, _context: &mut CTX, _inputs: &CallInputs, outcome: &mut CallOutcome) {
-        if let Some(frame_idx) = self.active_stack.pop()
-            && let Some(frame) = self.frames.get_mut(frame_idx)
+        let succeeded = outcome.result.result.is_ok();
+        if let Some((log_mark, safe_mark, sd_mark)) = self.frame_checkpoints.pop()
+            && !succeeded
         {
-            frame.gas_used = outcome.result.gas.total_gas_spent();
-            frame.output = outcome.result.output.clone();
-            frame.succeeded = outcome.result.result.is_ok();
+            self.observed_logs.truncate(log_mark);
+            self.safe_module_failures.truncate(safe_mark);
+            self.selfdestructs.truncate(sd_mark);
+        }
+        if let Some(frame_idx) = self.active_stack.pop() {
+            if let Some(frame) = self.frames.get_mut(frame_idx) {
+                frame.gas_used = outcome.result.gas.total_gas_spent();
+                frame.output = outcome.result.output.clone();
+                frame.succeeded = succeeded;
+                frame.committed = succeeded;
+            }
+            if !succeeded && let Some(descendants) = self.frames.get_mut(frame_idx..) {
+                for desc in descendants {
+                    desc.committed = false;
+                }
+            }
         }
     }
 
@@ -301,8 +395,14 @@ impl<CTX: ContextTr> Inspector<CTX> for HpmInspector {
             input: inputs.init_code().clone(),
             output: AlloyBytes::new(),
             succeeded: false,
+            committed: false,
         });
         self.active_stack.push(frame_idx);
+        self.frame_checkpoints.push((
+            self.observed_logs.len(),
+            self.safe_module_failures.len(),
+            self.selfdestructs.len(),
+        ));
         None
     }
 
@@ -312,16 +412,30 @@ impl<CTX: ContextTr> Inspector<CTX> for HpmInspector {
         _inputs: &CreateInputs,
         outcome: &mut CreateOutcome,
     ) {
-        if let Some(frame_idx) = self.active_stack.pop()
-            && let Some(frame) = self.frames.get_mut(frame_idx)
+        let succeeded = outcome.result.result.is_ok();
+        if let Some((log_mark, safe_mark, sd_mark)) = self.frame_checkpoints.pop()
+            && !succeeded
         {
-            if let Some(deployed) = outcome.address {
-                frame.target = deployed;
-                frame.bytecode_address = deployed;
+            self.observed_logs.truncate(log_mark);
+            self.safe_module_failures.truncate(safe_mark);
+            self.selfdestructs.truncate(sd_mark);
+        }
+        if let Some(frame_idx) = self.active_stack.pop() {
+            if let Some(frame) = self.frames.get_mut(frame_idx) {
+                if let Some(deployed) = outcome.address {
+                    frame.target = deployed;
+                    frame.bytecode_address = deployed;
+                }
+                frame.gas_used = outcome.result.gas.total_gas_spent();
+                frame.output = outcome.result.output.clone();
+                frame.succeeded = succeeded;
+                frame.committed = succeeded;
             }
-            frame.gas_used = outcome.result.gas.total_gas_spent();
-            frame.output = outcome.result.output.clone();
-            frame.succeeded = outcome.result.result.is_ok();
+            if !succeeded && let Some(descendants) = self.frames.get_mut(frame_idx..) {
+                for desc in descendants {
+                    desc.committed = false;
+                }
+            }
         }
     }
 

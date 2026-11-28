@@ -47,8 +47,9 @@ pub use signed_math::{
 };
 pub use timeseries::{
     HISTORICAL_CSV_HEADER, HistoricalCheckpointInput, HistoricalPositionCheckpoint, MwrHorizon,
-    TimedCashFlow, build_historical_analytics_export, compute_mwr_bps, export_historical_csv,
-    export_historical_json, format_unix_secs_utc,
+    MwrOutcome, TimedCashFlow, WideTimedCashFlow, build_historical_analytics_export,
+    compute_mwr_bps, compute_mwr_outcome, compute_mwr_outcome_wide, compute_prefix_mwr_series,
+    export_historical_csv, export_historical_json, format_unix_secs_utc,
 };
 
 /// Canonical schema version for portfolio snapshots and historical exports.

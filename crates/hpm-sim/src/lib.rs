@@ -54,16 +54,17 @@ pub use decode::{
 };
 pub use error::SimError;
 pub use guards::{
-    BalanceReconciliationEntry, ExpectedOutputCheck, GuardEvalContext, HealthReading,
-    evaluate_all_guards,
+    BalanceReconciliationEntry, ExpectedOutputCheck, GuardEvalContext, HealthCheckStage,
+    HealthReading, Multicall3SubcallFailure, evaluate_all_guards,
 };
 pub use inspector::{
     CallFrame, CallFrameKind, HpmInspector, SafeModuleFailure, SelfDestructRecord,
     safe_module_failure_topic, safe_module_success_topic,
 };
 pub use pipeline::{
-    AssetBasePrice, ContractVerificationSpec, SimulationOutput, SimulationRequest, Simulator,
-    TrackedAllowanceQuery, TrackedBalanceQuery, runtime_codehash,
+    AssetBasePrice, ContractVerificationSpec, MAINNET_USDT_ADDRESS, PostConditionEnforcement,
+    ProtocolHealthProbe, SimulationOutput, SimulationRequest, Simulator, TrackedAllowanceQuery,
+    TrackedBalanceQuery, default_void_return_erc20_allowlist, runtime_codehash,
     verify_certificate_against_bundle,
 };
 
