@@ -9,7 +9,7 @@ id = "archetype_erc20_wrap"
 kind = "archetype"
 path = "protocols/archetypes/erc20_wrap.hcl"
 version = "1.0.0"
-sha256 = "e76f6aedea9012d93f7e16a9150c9673581692025b1e4f3635c5b2cd953cd340"
+sha256 = "a3c6fb1b269062ba651d3d6c7f41be07eb94e141c685f2a8dfba30448fbde41a"
 depends_on = []
 protocols = []
 
@@ -126,7 +126,7 @@ id = "weth"
 kind = "protocol"
 path = "protocols/weth/protocol.hcl"
 version = "1.0.0"
-sha256 = "bb7c22e7a4cc8ce432dd2c05b2f8da4d1e482da4477c5d309dd7ef43a57cc3a9"
+sha256 = "4adc8b1dc866bd3ba27a47cfdecf69bae7124b86e2f578a0c90949c2a5c5e12b"
 depends_on = ["protocols/archetypes/erc20_wrap.hcl"]
 protocols = ["weth"]
 
@@ -135,7 +135,7 @@ id = "aerodrome_v2"
 kind = "protocol"
 path = "protocols/aerodrome_v2/protocol.hcl"
 version = "1.0.0"
-sha256 = "4ae51134c3e0e86a8f2f4f054b84c58f0c61f0d1557a54284a220af8e6271c9c"
+sha256 = "a4550cd7ea6e135c04e2ec529a9e1eed3995c27d69b291994f31ba6fec4c2eff"
 depends_on = ["protocols/archetypes/solidly_dex.hcl", "protocols/weth/protocol.hcl"]
 protocols = ["aerodrome_v2"]
 
@@ -144,7 +144,7 @@ id = "aerodrome_cl"
 kind = "protocol"
 path = "protocols/aerodrome_cl/protocol.hcl"
 version = "1.0.0"
-sha256 = "dbe9552713f9ea8fe199aaff702721e4df04cfe61b04ffaed79fcf34b0ef72a1"
+sha256 = "b006eb896d1aed7d0e834b4a9a1cabdd0563e7a08bc7f7eb71ff0a9c96f5067c"
 depends_on = ["protocols/archetypes/clmm_dex.hcl", "protocols/weth/protocol.hcl"]
 protocols = ["aerodrome_slipstream"]
 
@@ -171,7 +171,7 @@ id = "aave_v2"
 kind = "protocol"
 path = "protocols/aave_v2/protocol.hcl"
 version = "1.0.0"
-sha256 = "67d567a2eb4b8dbd0d926dd49da6b5416666346d9ad094c570c2ac9555bb5534"
+sha256 = "7c71be25ec184f78d36b93db0d8e7b436edca88724bdfb4900189138b438c1d3"
 depends_on = ["protocols/archetypes/lending_aave.hcl", "protocols/weth/protocol.hcl"]
 protocols = ["aave_v2"]
 
@@ -180,7 +180,7 @@ id = "aave_v3"
 kind = "protocol"
 path = "protocols/aave_v3/protocol.hcl"
 version = "1.0.0"
-sha256 = "7b4e3d1a22a31194f015db325a7172c7fe969e90be1511a54f0ade31a9e5f2af"
+sha256 = "55c839083f70354f35f9b9eaccbc2b40c23ff41a515f7403392e390d4d3d7032"
 depends_on = ["protocols/archetypes/lending_aave.hcl", "protocols/weth/protocol.hcl"]
 protocols = ["aave_v3"]
 
@@ -189,7 +189,7 @@ id = "aave_v4"
 kind = "protocol"
 path = "protocols/aave_v4/protocol.hcl"
 version = "1.0.0"
-sha256 = "1db4470ff911e3b9920b8b67811bada126d892c75e3ee47a8af151498076d7b8"
+sha256 = "7272d0de7c2914ae78867c792d56e0c492f678c3c1aab0ea0414cdd3fb51e936"
 depends_on = ["protocols/archetypes/lending_aave.hcl", "protocols/weth/protocol.hcl"]
 protocols = ["aave_v4"]
 
@@ -198,7 +198,7 @@ id = "moonwell"
 kind = "protocol"
 path = "protocols/moonwell/protocol.hcl"
 version = "1.0.0"
-sha256 = "8e72f464bfa82479753c99e67343cc5fc48ac9ec733e9285b747e5aaab21aaea"
+sha256 = "9d3ad3b8c89d13107d8f19415e1c36304279cbefb735feb8909a2bb3bf92b67a"
 depends_on = ["protocols/archetypes/lending_compound.hcl", "protocols/archetypes/erc4626_vault.hcl", "protocols/weth/protocol.hcl"]
 protocols = ["moonwell_core"]
 
@@ -207,7 +207,7 @@ id = "beefy_v7"
 kind = "protocol"
 path = "protocols/beefy_v7/protocol.hcl"
 version = "1.0.0"
-sha256 = "61cd4fd9b236c3b5299ce44e6455be014180af2d053dd2ab0fedd4eac57b58bf"
+sha256 = "77a8afefdf1e1db48607f455887c3723391902cfc01659b061d001e19febf863"
 depends_on = ["protocols/archetypes/erc4626_vault.hcl", "protocols/weth/protocol.hcl"]
 protocols = ["beefy_v7"]
 
@@ -216,7 +216,7 @@ id = "beefy_clm"
 kind = "protocol"
 path = "protocols/beefy_clm/protocol.hcl"
 version = "1.0.0"
-sha256 = "21bc401f5125eb1a4bd71207ad416263639bc5d026b1a210671ae814910718ab"
+sha256 = "6b0628140f7d51b070d277e48ddca2b423385387d5df9aa68e5ad684fdfaa9d9"
 depends_on = ["protocols/archetypes/clm_wrapper.hcl", "protocols/aerodrome_cl/protocol.hcl", "protocols/weth/protocol.hcl"]
 protocols = ["beefy_clm"]
 
@@ -225,7 +225,7 @@ id = "pendle_v4"
 kind = "protocol"
 path = "protocols/pendle_v4/protocol.hcl"
 version = "1.0.0"
-sha256 = "e8c50357fd393b53ebda7fcf634850a05a06e902e919fd9d1b555698498ca065"
+sha256 = "4727463060ca6d03debbaee629fb35dd240041b133a37f51fdb7864e5f083fe5"
 depends_on = ["protocols/archetypes/yield_pt_yt.hcl", "protocols/beefy_clm/protocol.hcl", "protocols/weth/protocol.hcl"]
 protocols = ["pendle_v4"]
 
@@ -243,7 +243,7 @@ id = "makina"
 kind = "protocol"
 path = "protocols/makina/protocol.hcl"
 version = "1.0.0"
-sha256 = "3abc1f1460e8302a6e612e009ed44f9cb05653fee1cd03a96432372e65e085f8"
+sha256 = "07588f019ba65d8e7e571f86f49251c38a5c7113b4d3f4eced3084746d831d51"
 depends_on = ["protocols/archetypes/makina_machine.hcl", "protocols/weth/protocol.hcl"]
 protocols = ["makina"]
 
@@ -252,7 +252,7 @@ id = "uniswap_v2"
 kind = "protocol"
 path = "protocols/uniswap_v2/protocol.hcl"
 version = "1.0.0"
-sha256 = "877238b04c1fa352b4ba309bab774899975ee173035ede246f913df1cc437f8d"
+sha256 = "36ef5408a211a2aa1b5df86c0a5517ae96815ee09bc3e9071b9ce87deed020e7"
 depends_on = ["protocols/archetypes/solidly_dex.hcl", "protocols/weth/protocol.hcl"]
 protocols = ["uniswap_v2"]
 
@@ -261,7 +261,7 @@ id = "uniswap_v3"
 kind = "protocol"
 path = "protocols/uniswap_v3/protocol.hcl"
 version = "1.0.0"
-sha256 = "99039791bda90431b400173dbed77887a2f5787da6550a182e53f6edede33a5b"
+sha256 = "933e97a575a6bed59df77c1696d0a2c18f4941d20da4cc68fad096c0da8e778b"
 depends_on = ["protocols/archetypes/clmm_dex.hcl", "protocols/weth/protocol.hcl"]
 protocols = ["uniswap_v3"]
 
@@ -270,7 +270,7 @@ id = "uniswap_v4"
 kind = "protocol"
 path = "protocols/uniswap_v4/protocol.hcl"
 version = "1.0.0"
-sha256 = "987e4c9d2eddecad4f536c78603784d1842d4528f1d3368b03104b181855af77"
+sha256 = "574dd5d3a7d8c8b143172314bce86aff0046171cd1a5213c65ac6fb06fd36dbe"
 depends_on = ["protocols/archetypes/uniswap_v4.hcl", "protocols/weth/protocol.hcl"]
 protocols = ["uniswap_v4"]
 
@@ -306,7 +306,7 @@ id = "lido"
 kind = "protocol"
 path = "protocols/lido/protocol.hcl"
 version = "1.0.0"
-sha256 = "3e99e9febaaba77e07a43f30d342a0900aed21400bc25d891c9a1518cf2cfd35"
+sha256 = "5d15329c8574137dfa2562ebeb664a3298b102ad42207d02bc5c13c0820c2e19"
 depends_on = ["protocols/archetypes/liquid_staking.hcl", "protocols/weth/protocol.hcl"]
 protocols = ["lido"]
 

@@ -10,9 +10,13 @@
 
 use std::path::PathBuf;
 
+use alloy_primitives::{Address, U256};
 use hpm_domain::{Chain, DiagCode, ProtocolId, ReceiptStandard};
 use hpm_execution_ir::IrOp;
-use hpm_hcl::{CompileMode, CompiledPosition, CompiledProgram};
+use hpm_hcl::{
+    CompileMode, CompileOptions, CompiledCallArgValue, CompiledPosition, CompiledProgram,
+    ModuleResolutionPolicy, compile_str,
+};
 use hpm_protocols::{
     ProtocolError, ProtocolModuleRegistry, derive_discovery_factories_from_compiled,
 };
@@ -204,9 +208,12 @@ use "weth_pos" {{
   }}
 }}
 
-# Real verified WETH9.deposit() call emitted directly from the HCL module!
+# Real verified payable WETH9.deposit() call emitted directly from the HCL module!
 use "wrap_eth" {{
   template = "weth.wrap_base"
+  params = {{
+    amount = 1000000000000000000
+  }}
 }}
 
 # Layer 2: Beefy CLM ERC-20 wrapper bridging Aerodrome Slipstream -> fungible shares
@@ -281,19 +288,27 @@ use "pt_enter" {{
         Some(ProtocolId::PendleV4)
     );
 
-    // SSA IR contains verified WETH9.deposit() call (0xd0e30db0) + CLM deposit + Pendle PT deposit!
-    let has_weth_deposit_selector = program.ir.graph.nodes().iter().any(|node| {
-        matches!(
-            &node.op,
-            IrOp::ContractCall {
-                selector: Some([0xd0, 0xe3, 0x0d, 0xb0]),
-                ..
-            }
-        )
-    });
-    assert!(
-        has_weth_deposit_selector,
-        "expected lowered SSA ProgramIr to contain WETH9.deposit() selector 0xd0e30db0"
+    // SSA IR AND `CompiledProgram::contract_calls` carry verified payable WETH9.deposit()
+    // (`0xd0e30db0`, value = 1 ETH) + CLM deposit + Pendle PT deposit!
+    let weth_call = program
+        .contract_calls
+        .iter()
+        .find(|c| c.selector == Some([0xd0, 0xe3, 0x0d, 0xb0]))
+        .expect("expected WETH9.deposit() call in CompiledProgram::contract_calls");
+    assert_eq!(weth_call.chain, Chain::Base);
+    assert_eq!(
+        weth_call.target,
+        "0x4200000000000000000000000000000000000006"
+            .parse::<Address>()
+            .unwrap()
+    );
+    assert_eq!(
+        weth_call.native_value,
+        U256::from(1_000_000_000_000_000_000u128)
+    );
+    assert_eq!(
+        weth_call.encoded_calldata.as_deref(),
+        Some(&[0xd0u8, 0xe3, 0x0d, 0xb0][..])
     );
     let deposit_op_count = program
         .ir
@@ -649,7 +664,7 @@ fn diamond_dependency_import_order_independence_and_tamper_or_cycle_rejection() 
     // then direct `weth` second!
     let strat_pendle_then_weth = format!(
         r#"
-workspace "diamond_order_a" {{
+workspace "diamond_order_invariant" {{
   schema_version  = "1.0.0"
   default_backend = "weiroll"
 }}
@@ -666,6 +681,9 @@ module "weth" {{
 
 use "wrap" {{
   template = "weth.wrap_base"
+  params = {{
+    amount = 1000000000000000000
+  }}
 }}
 
 use "exp" {{
@@ -674,15 +692,15 @@ use "exp" {{
 "#
     );
 
-    // Order B: `weth` first, then `pendle` second!
+    // Order B: `weth` first UNDER A DIFFERENT LOCAL ALIAS (`wrapped_eth`), then `pendle` second!
     let strat_weth_then_pendle = format!(
         r#"
-workspace "diamond_order_b" {{
+workspace "diamond_order_invariant" {{
   schema_version  = "1.0.0"
   default_backend = "weiroll"
 }}
 
-module "weth" {{
+module "wrapped_eth" {{
   source = "protocols/weth/protocol.hcl"
   sha256 = "{weth_sha}"
 }}
@@ -693,7 +711,10 @@ module "pendle" {{
 }}
 
 use "wrap" {{
-  template = "weth.wrap_base"
+  template = "wrapped_eth.wrap_base"
+  params = {{
+    amount = 1000000000000000000
+  }}
 }}
 
 use "exp" {{
@@ -726,11 +747,261 @@ use "exp" {{
         out_b.diagnostics.diagnostics
     );
 
-    // Both orders produce the exact same verified contract calls (`WETH9.deposit` + `expiry()`)!
+    // `R2-M8`: Both import orders AND different local aliases MUST compile to the EXACT same
+    // `program_id`, identical `contract_calls` (targets, selectors, native values, calldata),
+    // and identical `template_digests` keyed by canonical module source paths!
     let prog_a = out_a.program.unwrap();
     let prog_b = out_b.program.unwrap();
     assert_eq!(prog_a.ir.graph.nodes().len(), prog_b.ir.graph.nodes().len());
     assert_eq!(prog_a.protocols.len(), prog_b.protocols.len());
+    assert_eq!(
+        prog_a.contract_calls, prog_b.contract_calls,
+        "diamond import order & local alias must produce identical CompiledContractCall list"
+    );
+    assert_eq!(
+        prog_a.ir.template_digests, prog_b.ir.template_digests,
+        "template_digests must be identical and keyed by canonical module source path"
+    );
+    assert!(
+        prog_a
+            .ir
+            .template_digests
+            .contains_key("protocols/weth/protocol.hcl"),
+        "expected canonical source key in template_digests"
+    );
+    assert!(
+        !prog_a.ir.template_digests.contains_key("weth")
+            && !prog_b.ir.template_digests.contains_key("wrapped_eth"),
+        "unqualified local module aliases must NOT appear as keys in template_digests"
+    );
+    assert_eq!(
+        prog_a.program_id, prog_b.program_id,
+        "diamond import order & local alias MUST yield identical ProgramId"
+    );
+
+    // Conflicting parameter bindings on diamond re-import MUST emit `DiagCode::E2011`!
+    let leaf_param_src = r#"
+protocol "leaf_param_proto" {
+  display_name            = "Leaf Param Proto"
+  version                 = "1.0.0"
+  archetype               = "erc4626_vault"
+  chains                  = ["base"]
+  receipt_standard        = "erc20"
+  yield_kinds             = ["principal"]
+  depends_on              = []
+  requires_fungible_input = false
+}
+"#;
+    let leaf_param_sha = protocols
+        .register_custom_module("protocols/custom/leaf_param.hcl", leaf_param_src)
+        .unwrap();
+    let conflicting_params_strat = format!(
+        r#"
+workspace "diamond_conflicting_params" {{
+  schema_version  = "1.0.0"
+  default_backend = "weiroll"
+}}
+
+module "leaf_one" {{
+  source = "protocols/custom/leaf_param.hcl"
+  sha256 = "{leaf_param_sha}"
+  fee_bps = 10
+}}
+
+module "leaf_two" {{
+  source = "protocols/custom/leaf_param.hcl"
+  sha256 = "{leaf_param_sha}"
+  fee_bps = 25
+}}
+"#
+    );
+    let conflict_out = protocols.compile_strategy_hcl(
+        "conflicting_diamond_params.hcl",
+        &conflicting_params_strat,
+        &contracts,
+        CompileMode::Plan,
+    );
+    assert!(
+        conflict_out
+            .diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E2011),
+        "expected E2011 on conflicting diamond module parameter bindings, got: {:#?}",
+        conflict_out.diagnostics.diagnostics
+    );
+
+    // Cached deep subtree exceeding `MAX_TEMPLATE_DEPTH = 16` on a cache hit MUST STILL emit `E2012`!
+    // Build a 14-hop chain `d13 -> d12 -> ... -> d0` (subtree depth = 13), then import `d13`
+    // once at root (depth 1 + 13 = 14 <= 16, caches `d13`), and ALSO via a 4-hop wrapper
+    // `w3 -> w2 -> w1 -> w0 -> d13` (depth 5 + 13 = 18 > 16 on cache hit!).
+    let mut prev_path = String::from("protocols/custom/depth_0.hcl");
+    let mut prev_sha = protocols
+        .register_custom_module(&prev_path, "# leaf depth 0\n")
+        .unwrap();
+    for level in 1usize..=13 {
+        let next_path = format!("protocols/custom/depth_{level}.hcl");
+        let src = format!(
+            "module \"child\" {{\n  source = \"{prev_path}\"\n  sha256 = \"{prev_sha}\"\n}}\n"
+        );
+        prev_sha = protocols.register_custom_module(&next_path, &src).unwrap();
+        prev_path = next_path;
+    }
+    let deep_root_path = prev_path;
+    let deep_root_sha = prev_sha;
+    let mut wrap_path = deep_root_path.clone();
+    let mut wrap_sha = deep_root_sha.clone();
+    for w in 0usize..4 {
+        let next_w = format!("protocols/custom/depth_wrap_{w}.hcl");
+        let src = format!(
+            "module \"inner\" {{\n  source = \"{wrap_path}\"\n  sha256 = \"{wrap_sha}\"\n}}\n"
+        );
+        wrap_sha = protocols.register_custom_module(&next_w, &src).unwrap();
+        wrap_path = next_w;
+    }
+    let cached_depth_strat = format!(
+        r#"
+workspace "cached_depth_guard" {{
+  schema_version  = "1.0.0"
+  default_backend = "weiroll"
+}}
+
+module "cached_shallow" {{
+  source = "{deep_root_path}"
+  sha256 = "{deep_root_sha}"
+}}
+
+module "deep_cache_hit" {{
+  source = "{wrap_path}"
+  sha256 = "{wrap_sha}"
+}}
+"#
+    );
+    let cached_depth_out = protocols.compile_strategy_hcl(
+        "cached_depth_guard.hcl",
+        &cached_depth_strat,
+        &contracts,
+        CompileMode::Plan,
+    );
+    assert!(
+        cached_depth_out
+            .diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E2012),
+        "expected E2012 when cached diamond module subtree exceeds MAX_TEMPLATE_DEPTH, got: {:#?}",
+        cached_depth_out.diagnostics.diagnostics
+    );
+
+    // Resolved-identity template cycle check (`R2-M8`):
+    // (a) Two distinct modules both defining `template "step"` MUST NOT false-positive as a cycle!
+    let mod_leaf_step_src = r#"
+template "step" {
+  asset "leaf_tok" {
+    chain    = "base"
+    address  = "0x4200000000000000000000000000000000000006"
+    decimals = 18
+  }
+}
+"#;
+    let mod_leaf_step_sha = protocols
+        .register_custom_module("protocols/custom/step_leaf.hcl", mod_leaf_step_src)
+        .unwrap();
+    let mod_outer_step_src = format!(
+        r#"
+module "inner" {{
+  source = "protocols/custom/step_leaf.hcl"
+  sha256 = "{mod_leaf_step_sha}"
+}}
+
+template "step" {{
+  use "call_inner" {{
+    template = "inner.step"
+  }}
+}}
+"#
+    );
+    let mod_outer_step_sha = protocols
+        .register_custom_module("protocols/custom/step_outer.hcl", &mod_outer_step_src)
+        .unwrap();
+    let same_name_ok_strat = format!(
+        r#"
+workspace "distinct_same_name_templates" {{
+  schema_version  = "1.0.0"
+  default_backend = "weiroll"
+}}
+
+module "outer" {{
+  source = "protocols/custom/step_outer.hcl"
+  sha256 = "{mod_outer_step_sha}"
+}}
+
+use "run" {{
+  template = "outer.step"
+}}
+"#
+    );
+    let same_name_ok = protocols.compile_strategy_hcl(
+        "distinct_same_name.hcl",
+        &same_name_ok_strat,
+        &contracts,
+        CompileMode::Plan,
+    );
+    assert!(
+        !same_name_ok.diagnostics.has_errors(),
+        "distinct modules with same template name `step` must NOT trigger false E2003: {:#?}",
+        same_name_ok.diagnostics.diagnostics
+    );
+
+    // (b) True template cycle reached through two DIFFERENT local aliases (`alias_a.ping` ->
+    // `alias_b.ping` resolving to the exact same `(arena_idx, block_id)`) MUST emit `E2003`!
+    let alias_cycle_mod_src = r#"
+template "ping" {
+  use "again" {
+    template = "alias_b.ping"
+  }
+}
+"#;
+    let alias_cycle_sha = protocols
+        .register_custom_module("protocols/custom/alias_ping.hcl", alias_cycle_mod_src)
+        .unwrap();
+    let alias_cycle_strat = format!(
+        r#"
+workspace "alias_template_cycle" {{
+  schema_version  = "1.0.0"
+  default_backend = "weiroll"
+}}
+
+module "alias_a" {{
+  source = "protocols/custom/alias_ping.hcl"
+  sha256 = "{alias_cycle_sha}"
+}}
+
+module "alias_b" {{
+  source = "protocols/custom/alias_ping.hcl"
+  sha256 = "{alias_cycle_sha}"
+}}
+
+use "start" {{
+  template = "alias_a.ping"
+}}
+"#
+    );
+    let alias_cycle_out = protocols.compile_strategy_hcl(
+        "alias_template_cycle.hcl",
+        &alias_cycle_strat,
+        &contracts,
+        CompileMode::Plan,
+    );
+    assert!(
+        alias_cycle_out
+            .diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E2003),
+        "expected E2003 on aliased template cycle resolving to same (arena_idx, block_id), got: {:#?}",
+        alias_cycle_out.diagnostics.diagnostics
+    );
 
     // Tampered SHA-256 on a diamond re-import MUST STILL emit `DiagCode::E2011`!
     let tampered_diamond = format!(
@@ -973,6 +1244,10 @@ fn protocol_module_registry_rejects_traversal_and_missing_modules() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end R2-M8 manifest tamper, AST edge mismatch, cycle, and parent-dir symlink confinement test"
+)]
 fn manifest_loader_rejects_sha256_tampering_and_dependency_cycles() {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1009,22 +1284,80 @@ protocols = []
         Err(ProtocolError::ProtocolModuleHashMismatch { .. })
     ));
 
-    // 2. Valid SHA-256s with a 2-node dependency cycle (a <-> b) MUST fail with `ProtocolModuleCycle`.
-    let a_bytes = b"# a\n";
-    let b_bytes = b"# b\n";
-    fs::write(proto_dir.join("a.hcl"), a_bytes).unwrap();
-    fs::write(proto_dir.join("b.hcl"), b_bytes).unwrap();
-    // Compute exact sha256 digests directly via the manifest loader helper check:
-    // sha256("# a\n") and sha256("# b\n"):
+    // 2. AST `module { source = "..." }` import edge mismatch vs `manifest.toml` `depends_on`
+    // MUST fail closed with `ProtocolManifestParse` (`R2-M8`).
     let mut temp_reg = ProtocolModuleRegistry::load_from_workspace(&workspace_root()).unwrap();
+    let sha_empty_first = temp_reg
+        .register_custom_module("tmp/empty_a.hcl", "# a\n")
+        .unwrap()
+        .strip_prefix("sha256:")
+        .unwrap()
+        .to_owned();
+    let sha_empty_second = temp_reg
+        .register_custom_module("tmp/empty_b.hcl", "# b\n")
+        .unwrap()
+        .strip_prefix("sha256:")
+        .unwrap()
+        .to_owned();
+    fs::write(proto_dir.join("a.hcl"), "# a\n").unwrap();
+    fs::write(proto_dir.join("b.hcl"), "# b\n").unwrap();
+    fs::write(
+        proto_dir.join("manifest.toml"),
+        format!(
+            r#"
+schema_version = "1.0.0"
+hash_algorithm = "sha256"
+
+[[modules]]
+id = "mod_a"
+kind = "archetype"
+path = "protocols/a.hcl"
+version = "1.0.0"
+sha256 = "{sha_empty_first}"
+depends_on = ["protocols/b.hcl"]
+protocols = []
+
+[[modules]]
+id = "mod_b"
+kind = "archetype"
+path = "protocols/b.hcl"
+version = "1.0.0"
+sha256 = "{sha_empty_second}"
+depends_on = []
+protocols = []
+"#
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        ProtocolModuleRegistry::load_from_workspace(&base),
+        Err(ProtocolError::ProtocolManifestParse { .. })
+    ));
+
+    // 3. Valid SHA-256s AND matching AST import edges forming a 2-node dependency cycle (a <-> b)
+    // MUST fail with `ProtocolModuleCycle`.
+    let a_cycle_src = r#"
+module "b" {
+  source = "protocols/b.hcl"
+  sha256 = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+}
+"#;
+    let b_cycle_src = r#"
+module "a" {
+  source = "protocols/a.hcl"
+  sha256 = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+}
+"#;
+    fs::write(proto_dir.join("a.hcl"), a_cycle_src).unwrap();
+    fs::write(proto_dir.join("b.hcl"), b_cycle_src).unwrap();
     let sha_a = temp_reg
-        .register_custom_module("tmp/a.hcl", "# a\n")
+        .register_custom_module("tmp/cycle_a.hcl", a_cycle_src)
         .unwrap()
         .strip_prefix("sha256:")
         .unwrap()
         .to_owned();
     let sha_b = temp_reg
-        .register_custom_module("tmp/b.hcl", "# b\n")
+        .register_custom_module("tmp/cycle_b.hcl", b_cycle_src)
         .unwrap()
         .strip_prefix("sha256:")
         .unwrap()
@@ -1062,5 +1395,609 @@ protocols = []
         Err(ProtocolError::ProtocolModuleCycle { .. })
     ));
 
+    // 4. Component-by-component parent-directory symlink confinement (`R2-M8`):
+    // a symlinked intermediate directory `protocols/linked_dir -> outside_dir` MUST be rejected
+    // by BOTH `ProtocolModuleRegistry::load_from_workspace` AND `hpm_hcl::compile_str` (for both
+    // `module.source` and `contract.abi_file`), even when the leaf file itself is a regular file!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside_dir = std::env::temp_dir().join(format!("hpm_proto_outside_{nonce}"));
+        fs::create_dir_all(&outside_dir).unwrap();
+        let evil_hcl = "# outside regular file\n";
+        let evil_abi = r#"[{"type":"function","name":"deposit","inputs":[],"outputs":[],"stateMutability":"payable"}]"#;
+        fs::write(outside_dir.join("evil.hcl"), evil_hcl).unwrap();
+        fs::write(outside_dir.join("evil_abi.json"), evil_abi).unwrap();
+        symlink(&outside_dir, proto_dir.join("linked_dir")).unwrap();
+
+        let evil_sha = temp_reg
+            .register_custom_module("tmp/evil_outside.hcl", evil_hcl)
+            .unwrap()
+            .strip_prefix("sha256:")
+            .unwrap()
+            .to_owned();
+        fs::write(
+            proto_dir.join("manifest.toml"),
+            format!(
+                r#"
+schema_version = "1.0.0"
+hash_algorithm = "sha256"
+
+[[modules]]
+id = "mod_evil"
+kind = "archetype"
+path = "protocols/linked_dir/evil.hcl"
+version = "1.0.0"
+sha256 = "{evil_sha}"
+depends_on = []
+protocols = []
+"#
+            ),
+        )
+        .unwrap();
+        assert!(matches!(
+            ProtocolModuleRegistry::load_from_workspace(&base),
+            Err(ProtocolError::ProtocolModuleIo { .. })
+        ));
+
+        // Direct `hpm_hcl::compile_str` MUST also reject symlinked parent directories for
+        // `module.source` AND `contract.abi_file` with `DiagCode::E8001`.
+        let symlink_mod_strat = format!(
+            r#"
+module "escaped" {{
+  source = "protocols/linked_dir/evil.hcl"
+  sha256 = "sha256:{evil_sha}"
+}}
+"#
+        );
+        let mod_escape_out = compile_str(
+            "symlink_mod.hcl",
+            &symlink_mod_strat,
+            None,
+            &CompileOptions {
+                mode: CompileMode::Plan,
+                contracts_dir: Some(base.clone()),
+                module_resolution: ModuleResolutionPolicy::AllowFilesystemFallback,
+                ..CompileOptions::default()
+            },
+        );
+        assert!(
+            mod_escape_out
+                .diagnostics
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E8001),
+            "expected E8001 on symlinked parent dir in module.source, got: {:#?}",
+            mod_escape_out.diagnostics.diagnostics
+        );
+
+        let symlink_abi_strat = r#"
+contract "escaped_abi" {
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  abi_file = "protocols/linked_dir/evil_abi.json"
+}
+"#;
+        let abi_escape_out = compile_str(
+            "symlink_abi.hcl",
+            symlink_abi_strat,
+            None,
+            &CompileOptions {
+                mode: CompileMode::Plan,
+                contracts_dir: Some(base.clone()),
+                ..CompileOptions::default()
+            },
+        );
+        assert!(
+            abi_escape_out
+                .diagnostics
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E8001),
+            "expected E8001 on symlinked parent dir in contract.abi_file, got: {:#?}",
+            abi_escape_out.diagnostics.diagnostics
+        );
+
+        let _ = fs::remove_dir_all(&outside_dir);
+    }
+
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn registry_only_blocks_filesystem_fallback_for_unregistered_modules() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let (_root, contracts, protocols) = load_fixtures();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp = std::env::temp_dir().join(format!("hpm_reg_only_{nonce}"));
+    fs::create_dir_all(&tmp).unwrap();
+    let stray_src = "# unregistered file on disk\n";
+    fs::write(tmp.join("unregistered.hcl"), stray_src).unwrap();
+
+    // Compute exact sha256 of the stray file so hash validation alone wouldn't reject it!
+    let mut hasher_reg = ProtocolModuleRegistry::load_from_workspace(&workspace_root()).unwrap();
+    let stray_sha = hasher_reg
+        .register_custom_module("tmp/unregistered_hash.hcl", stray_src)
+        .unwrap();
+
+    // Even with a valid SHA-256 AND even if a file existed under contracts/workspace on disk,
+    // `ProtocolModuleRegistry::compile_strategy_hcl` uses `ModuleResolutionPolicy::RegistryOnly`
+    // and MUST reject any module not explicitly registered in the manifest/registry (`E8001`).
+    let strategy = format!(
+        r#"
+workspace "registry_only_check" {{
+  schema_version  = "1.0.0"
+  default_backend = "weiroll"
+}}
+
+module "stray" {{
+  source = "protocols/manifest.toml"
+  sha256 = "{stray_sha}"
+}}
+"#
+    );
+    let outcome = protocols.compile_strategy_hcl(
+        "strategies/registry_only_check.hcl",
+        &strategy,
+        &contracts,
+        CompileMode::Plan,
+    );
+    assert!(
+        outcome
+            .diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E8001),
+        "expected E8001 blocking filesystem fallback under RegistryOnly, got: {:#?}",
+        outcome.diagnostics.diagnostics
+    );
+
+    // Also prove direct `compile_str` with `ModuleResolutionPolicy::RegistryOnly` refuses to read
+    // an actual on-disk `.hcl` file under `contracts_dir`!
+    let direct_strat = format!(
+        r#"
+module "stray" {{
+  source = "unregistered.hcl"
+  sha256 = "{stray_sha}"
+}}
+"#
+    );
+    let direct_out = compile_str(
+        "direct_reg_only.hcl",
+        &direct_strat,
+        None,
+        &CompileOptions {
+            mode: CompileMode::Plan,
+            contracts_dir: Some(tmp.clone()),
+            module_resolution: ModuleResolutionPolicy::RegistryOnly,
+            ..CompileOptions::default()
+        },
+    );
+    assert!(
+        direct_out
+            .diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E8001),
+        "expected direct RegistryOnly compile to reject on-disk unregistered module with E8001, got: {:#?}",
+        direct_out.diagnostics.diagnostics
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end R2-M9 declarative custom protocol policy and payable WETH contract_calls parity test"
+)]
+fn declarative_custom_protocol_policy_and_payable_weth_contract_calls() {
+    let (_root, contracts, mut protocols) = load_fixtures();
+
+    let weth_sha = sha_pin(&protocols, "protocols/weth/protocol.hcl");
+    let custom_proto_hcl = r#"
+protocol "acme_delta_vault" {
+  display_name            = "Acme Delta Vault"
+  version                 = "1.0.0"
+  archetype               = "erc4626_vault"
+  chains                  = ["base"]
+  receipt_standard        = "erc4626"
+  yield_kinds             = ["native_yield"]
+  depends_on              = []
+  requires_fungible_input = true
+}
+"#;
+    let acme_sha = protocols
+        .register_custom_module("protocols/custom/acme_policy.hcl", custom_proto_hcl)
+        .unwrap();
+
+    // 1. `R2-M9`: Custom protocol targeting `deposit` under a risk_mandate that allows ONLY
+    // `["weth"]` MUST fail with `E5002` — NEVER silently defaulting to `ProtocolId::Weth`!
+    let disallowed_custom_strat = format!(
+        r#"
+workspace "custom_mandate_deny" {{
+  schema_version  = "1.0.0"
+  default_backend = "weiroll"
+  base_currency   = asset.usdc_base
+  owner           = "0x1111111111111111111111111111111111111111"
+}}
+
+module "acme" {{
+  source = "protocols/custom/acme_policy.hcl"
+  sha256 = "{acme_sha}"
+}}
+
+asset "usdc_base" {{
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}}
+
+asset "acme_share" {{
+  chain            = "base"
+  address          = "0x3333333333333333333333333333333333333333"
+  decimals         = 18
+  receipt_standard = "erc4626"
+}}
+
+position "usdc_root" {{
+  chain            = "base"
+  receipt_standard = "erc20"
+  receipt_asset    = asset.usdc_base
+  base_currency    = asset.usdc_base
+}}
+
+position "acme_pos" {{
+  parent           = position.usdc_root
+  chain            = "base"
+  protocol         = "acme_delta_vault"
+  receipt_standard = "erc4626"
+  receipt_asset    = asset.acme_share
+  base_currency    = asset.usdc_base
+}}
+
+risk_mandate "strict_weth_only" {{
+  chains    = ["base"]
+  protocols = ["weth"]
+}}
+
+deposit "sneaky_custom" {{
+  position = position.acme_pos
+  protocol = "acme_delta_vault"
+  chain    = "base"
+  asset    = asset.usdc_base
+  amount   = raw(1000000, asset.usdc_base)
+}}
+"#
+    );
+    let deny_out = protocols.compile_strategy_hcl(
+        "strategies/custom_mandate_deny.hcl",
+        &disallowed_custom_strat,
+        &contracts,
+        CompileMode::Plan,
+    );
+    assert!(
+        deny_out
+            .diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E5002),
+        "custom protocol NOT in mandate allowlist must fail with E5002 (never default to Weth), got: {:#?}",
+        deny_out.diagnostics.diagnostics
+    );
+
+    // 2. When `acme_delta_vault` IS allowlisted in `risk_mandate`, declarative `requires_fungible_input`
+    // rejects ERC-721 deposits with `E3023`, AND high-level `deposit` on custom protocols without
+    // a built-in Rust `ProtocolId` fails closed with `E3004` (guiding authors to typed ABI `call`).
+    let custom_nft_deposit = format!(
+        r#"
+workspace "custom_nft_deny" {{
+  schema_version  = "1.0.0"
+  default_backend = "weiroll"
+  base_currency   = asset.usdc_base
+  owner           = "0x1111111111111111111111111111111111111111"
+}}
+
+module "acme" {{
+  source = "protocols/custom/acme_policy.hcl"
+  sha256 = "{acme_sha}"
+}}
+
+asset "usdc_base" {{
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}}
+
+asset "nft_receipt" {{
+  chain            = "base"
+  address          = "0x827922686190790b37229fd06084350E74485b72"
+  decimals         = 0
+  receipt_standard = "erc721"
+}}
+
+asset "acme_share" {{
+  chain            = "base"
+  address          = "0x3333333333333333333333333333333333333333"
+  decimals         = 18
+  receipt_standard = "erc4626"
+}}
+
+position "usdc_root" {{
+  chain            = "base"
+  receipt_standard = "erc20"
+  receipt_asset    = asset.usdc_base
+  base_currency    = asset.usdc_base
+}}
+
+position "acme_pos" {{
+  parent           = position.usdc_root
+  chain            = "base"
+  protocol         = "acme_delta_vault"
+  receipt_standard = "erc4626"
+  receipt_asset    = asset.acme_share
+  base_currency    = asset.usdc_base
+}}
+
+risk_mandate "allow_acme" {{
+  chains    = ["base"]
+  protocols = ["acme_delta_vault"]
+}}
+
+deposit "bad_nft" {{
+  position = position.acme_pos
+  protocol = "acme_delta_vault"
+  chain    = "base"
+  asset    = asset.nft_receipt
+  amount   = raw(1, asset.nft_receipt)
+}}
+"#
+    );
+    let nft_out = protocols.compile_strategy_hcl(
+        "strategies/custom_nft_deny.hcl",
+        &custom_nft_deposit,
+        &contracts,
+        CompileMode::Plan,
+    );
+    assert!(
+        nft_out
+            .diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E3023),
+        "custom protocol with requires_fungible_input=true must reject ERC-721 deposit with E3023, got: {:#?}",
+        nft_out.diagnostics.diagnostics
+    );
+
+    // 2b. Even with a fungible ERC-20 asset and allowlisted custom protocol, high-level `deposit`
+    // MUST fail closed with `E3004` rather than silently falling back to `ProtocolId::Weth`!
+    let custom_high_level_deposit = format!(
+        r#"
+workspace "custom_no_weth_fallback" {{
+  schema_version  = "1.0.0"
+  default_backend = "weiroll"
+  base_currency   = asset.usdc_base
+  owner           = "0x1111111111111111111111111111111111111111"
+}}
+
+module "acme" {{
+  source = "protocols/custom/acme_policy.hcl"
+  sha256 = "{acme_sha}"
+}}
+
+asset "usdc_base" {{
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}}
+
+asset "acme_share" {{
+  chain            = "base"
+  address          = "0x3333333333333333333333333333333333333333"
+  decimals         = 18
+  receipt_standard = "erc4626"
+}}
+
+position "usdc_root" {{
+  chain            = "base"
+  receipt_standard = "erc20"
+  receipt_asset    = asset.usdc_base
+  base_currency    = asset.usdc_base
+}}
+
+position "acme_pos" {{
+  parent           = position.usdc_root
+  chain            = "base"
+  protocol         = "acme_delta_vault"
+  receipt_standard = "erc4626"
+  receipt_asset    = asset.acme_share
+  base_currency    = asset.usdc_base
+}}
+
+risk_mandate "allow_acme" {{
+  chains    = ["base"]
+  protocols = ["acme_delta_vault"]
+}}
+
+deposit "unsupported_high_level" {{
+  position = position.acme_pos
+  protocol = "acme_delta_vault"
+  chain    = "base"
+  asset    = asset.usdc_base
+  amount   = raw(1000000, asset.usdc_base)
+}}
+"#
+    );
+    let no_fallback_out = protocols.compile_strategy_hcl(
+        "strategies/custom_no_weth_fallback.hcl",
+        &custom_high_level_deposit,
+        &contracts,
+        CompileMode::Plan,
+    );
+    assert!(
+        no_fallback_out
+            .diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E3004),
+        "custom protocol high-level deposit must fail closed with E3004 instead of defaulting to Weth, got: {:#?}",
+        no_fallback_out.diagnostics.diagnostics
+    );
+
+    // 3. `R2-M9`: Real payable `weth.wrap_and_transfer_at` emits BOTH payable `deposit()` AND
+    // `transfer(recipient, amount)` with full target, selector, native_value, args, and encoded
+    // ABI calldata preserved in `CompiledProgram::contract_calls` AND committed in `ProgramId`!
+    let recipient: Address = "0x2222222222222222222222222222222222222222"
+        .parse()
+        .unwrap();
+    let weth_target: Address = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
+        .parse()
+        .unwrap();
+    let recipient_str = recipient.to_checksum(None);
+    let weth_target_str = weth_target.to_checksum(None);
+    let build_weth_strat = |amount_wei: u128| -> String {
+        format!(
+            r#"
+workspace "weth_wrap_transfer_e2e" {{
+  schema_version  = "1.0.0"
+  default_backend = "weiroll"
+  owner           = "0x1111111111111111111111111111111111111111"
+}}
+
+module "weth" {{
+  source = "protocols/weth/protocol.hcl"
+  sha256 = "{weth_sha}"
+}}
+
+use "wrap_and_send" {{
+  template = "weth.wrap_and_transfer_at"
+  params = {{
+    chain        = "mainnet"
+    weth_address = "{weth_target_str}"
+    amount       = {amount_wei}
+    recipient    = address("{recipient_str}")
+  }}
+}}
+"#
+        )
+    };
+    let one_eth: u128 = 1_000_000_000_000_000_000;
+    let two_eth: u128 = 2_000_000_000_000_000_000;
+    let out_one = protocols.compile_strategy_hcl(
+        "strategies/weth_1eth.hcl",
+        &build_weth_strat(one_eth),
+        &contracts,
+        CompileMode::Plan,
+    );
+    assert!(
+        !out_one.diagnostics.has_errors(),
+        "weth.wrap_and_transfer_at (1 ETH) failed: {:#?}",
+        out_one.diagnostics.diagnostics
+    );
+    let prog_one = out_one.program.unwrap();
+    assert_eq!(prog_one.contract_calls.len(), 2);
+
+    let dep_call = prog_one.contract_calls.first().unwrap();
+    assert_eq!(dep_call.chain, Chain::EthereumMainnet);
+    assert_eq!(dep_call.target, weth_target);
+    assert_eq!(dep_call.selector, Some([0xd0, 0xe3, 0x0d, 0xb0]));
+    assert_eq!(dep_call.native_value, U256::from(one_eth));
+    assert_eq!(dep_call.args.len(), 0);
+    assert_eq!(
+        dep_call.encoded_calldata.as_deref(),
+        Some(&[0xd0u8, 0xe3, 0x0d, 0xb0][..])
+    );
+
+    let xfer_call = prog_one.contract_calls.get(1).unwrap();
+    assert_eq!(xfer_call.chain, Chain::EthereumMainnet);
+    assert_eq!(xfer_call.target, weth_target);
+    assert_eq!(xfer_call.selector, Some([0xa9, 0x05, 0x9c, 0xbb]));
+    assert_eq!(xfer_call.native_value, U256::ZERO);
+    assert_eq!(xfer_call.args.len(), 2);
+    assert_eq!(
+        xfer_call.args.first().unwrap().value,
+        CompiledCallArgValue::Address(recipient)
+    );
+    assert_eq!(
+        xfer_call.args.get(1).unwrap().value,
+        CompiledCallArgValue::Uint256(U256::from(one_eth))
+    );
+    let xfer_data = xfer_call.encoded_calldata.as_ref().unwrap();
+    assert_eq!(xfer_data.len(), 68);
+    assert_eq!(xfer_data.get(0..4), Some(&[0xa9u8, 0x05, 0x9c, 0xbb][..]));
+    assert_eq!(xfer_data.get(16..36), Some(recipient.as_slice()));
+    assert_eq!(
+        xfer_data.get(36..68),
+        Some(U256::from(one_eth).to_be_bytes::<32>().as_slice())
+    );
+    assert_eq!(
+        prog_one.total_contract_call_native_value(),
+        Some(U256::from(one_eth))
+    );
+    assert_eq!(
+        prog_one.contract_call_for_node(dep_call.node_id),
+        Some(dep_call)
+    );
+
+    // Changing payable `amount` MUST change `ProgramId` (native value committed in IR)!
+    let out_two = protocols.compile_strategy_hcl(
+        "strategies/weth_2eth.hcl",
+        &build_weth_strat(two_eth),
+        &contracts,
+        CompileMode::Plan,
+    );
+    let prog_two = out_two.program.unwrap();
+    assert_ne!(
+        prog_one.program_id, prog_two.program_id,
+        "payable call native_value MUST be committed in ProgramId"
+    );
+
+    // 4. Attaching non-zero `value` to a NON-PAYABLE ABI function (`WETH9.transfer`) MUST fail
+    // closed with `DiagCode::E3004`!
+    let bad_payable_strat = format!(
+        r#"
+workspace "non_payable_value_reject" {{
+  schema_version  = "1.0.0"
+  default_backend = "weiroll"
+}}
+
+module "weth" {{
+  source = "protocols/weth/protocol.hcl"
+  sha256 = "{weth_sha}"
+}}
+
+contract "weth_local" {{
+  chain        = "mainnet"
+  address      = "{weth_target_str}"
+  registry_ref = "weth_eth"
+}}
+
+call "illegal_eth_transfer" {{
+  chain = "mainnet"
+  call  = weth_local::transfer(address("{recipient_str}"), 1000)
+  value = 1000
+}}
+"#
+    );
+    let bad_payable_out = protocols.compile_strategy_hcl(
+        "strategies/bad_payable.hcl",
+        &bad_payable_strat,
+        &contracts,
+        CompileMode::Plan,
+    );
+    assert!(
+        bad_payable_out
+            .diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E3004),
+        "expected E3004 when attaching non-zero native value to non-payable ABI function, got: {:#?}",
+        bad_payable_out.diagnostics.diagnostics
+    );
 }

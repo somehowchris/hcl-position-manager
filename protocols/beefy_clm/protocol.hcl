@@ -10,13 +10,13 @@ module "clm_wrapper" {
 module "aerodrome_cl" {
   source  = "protocols/aerodrome_cl/protocol.hcl"
   version = "1.0.0"
-  sha256  = "sha256:dbe9552713f9ea8fe199aaff702721e4df04cfe61b04ffaed79fcf34b0ef72a1"
+  sha256  = "sha256:b006eb896d1aed7d0e834b4a9a1cabdd0563e7a08bc7f7eb71ff0a9c96f5067c"
 }
 
 module "weth" {
   source  = "protocols/weth/protocol.hcl"
   version = "1.0.0"
-  sha256  = "sha256:bb7c22e7a4cc8ce432dd2c05b2f8da4d1e482da4477c5d309dd7ef43a57cc3a9"
+  sha256  = "sha256:4adc8b1dc866bd3ba27a47cfdecf69bae7124b86e2f578a0c90949c2a5c5e12b"
 }
 
 protocol "beefy_clm" {

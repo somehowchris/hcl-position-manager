@@ -8,7 +8,7 @@
 //! - Bounded nesting depth `MAX_TEMPLATE_DEPTH = 16` (`E2012`)
 //! - Bounded total expanded nodes `MAX_EXPANDED_NODES = 65_536` (`E2012`)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -21,6 +21,7 @@ use hpm_execution_ir::IrType;
 use sha2::{Digest, Sha256};
 
 use crate::ast::{AstArena, BlockId, BlockKind, ExprId, ExprKind, ObjectKeyKind, TraversalOpKind};
+use crate::compiler::ModuleResolutionPolicy;
 use crate::eval::{
     ConstValue, EvalEnv, EvalPayload, EvalScope, MAX_EXPANDED_NODES, MAX_TEMPLATE_DEPTH,
     TypedValue, eval_expr_in_scope,
@@ -61,15 +62,26 @@ pub(crate) struct ExpansionResult {
 struct TemplateEntry {
     arena_idx: usize,
     block_id: BlockId,
+    raw_name: String,
     span: SourceSpan,
     module_namespace: Option<Arc<str>>,
 }
 
-/// Cached unique loaded module for diamond-dependency deduplication.
-#[derive(Clone, Copy, Debug)]
+/// Cached unique loaded module for diamond-dependency deduplication (`R2-M8`).
+#[derive(Clone, Debug)]
 struct LoadedModule {
     arena_idx: usize,
     sha256: B256,
+    param_bindings: BTreeMap<String, TypedValue>,
+    max_subtree_depth: usize,
+}
+
+/// Resolved identity of an active template instantiation on the expansion call stack (`E2003`).
+#[derive(Clone, Debug)]
+struct ResolvedTemplateFrame {
+    arena_idx: usize,
+    block_id: BlockId,
+    canonical_label: String,
 }
 
 /// Pending top-level `use` block discovered inside an imported module.
@@ -85,11 +97,57 @@ struct PendingModuleUse {
 /// allowing the compiler to index module-exported `asset` blocks before evaluating `use` params.
 pub(crate) struct ModuleLoadState {
     pub arenas: Vec<AstArena>,
+    pub arena_identities: Vec<String>,
     pub module_singleton_blocks: Vec<ScheduledBlock>,
     pub module_digests: BTreeMap<String, B256>,
     arena_templates: BTreeMap<(usize, String), TemplateEntry>,
     pending_module_uses: Vec<PendingModuleUse>,
     expanded_nodes: usize,
+}
+
+/// Parses an HCL document and returns every static `module "<name>" { source = "..." }` import
+/// path declared at top level, enabling strict AST-vs-manifest dependency graph verification.
+///
+/// # Errors
+///
+/// Returns an error string if the source fails UTF-8 / size validation or parsing, or if any
+/// `module` block omits a static string literal `source`.
+pub fn extract_module_import_sources(path: &str, text: &str) -> Result<Vec<String>, String> {
+    let source = SourceFile::new(FileId(0), path, text)
+        .map_err(|err| format!("invalid HCL source: {err}"))?;
+    let parsed = parse_source(&source);
+    if parsed.diagnostics.has_errors() {
+        return Err(format!(
+            "HCL parse failed while inspecting module imports in `{path}`"
+        ));
+    }
+    let mut imports = Vec::new();
+    for &bid in &parsed.arena.top_blocks {
+        let Some(block) = parsed.arena.get_block(bid) else {
+            continue;
+        };
+        if block.kind != BlockKind::Module {
+            continue;
+        }
+        let Some(src_attr) = parsed.arena.find_attr(block, "source") else {
+            return Err(format!(
+                "module block in `{path}` is missing required `source` attribute"
+            ));
+        };
+        let Some(expr) = parsed.arena.get_expr(src_attr.value) else {
+            return Err(format!("invalid `module.source` expression in `{path}`"));
+        };
+        let ExprKind::String(sym) = expr.kind else {
+            return Err(format!(
+                "module `source` in `{path}` must be a static string literal"
+            ));
+        };
+        let Some(src_str) = parsed.arena.resolve(sym) else {
+            return Err(format!("unresolved string symbol in `{path}`"));
+        };
+        imports.push(String::from(src_str));
+    }
+    Ok(imports)
 }
 
 /// Phase A of Pass 3: registers root templates and recursively resolves all `module` imports
@@ -99,21 +157,23 @@ pub(crate) fn load_modules_pass(
     root_arena: AstArena,
     modules_map: &BTreeMap<String, String>,
     contracts_dir: Option<&Path>,
+    module_resolution: ModuleResolutionPolicy,
     base_env: &EvalEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> ModuleLoadState {
     let mut state = LoaderState {
         arenas: vec![root_arena],
+        arena_identities: vec![String::from("<root>")],
         module_singleton_blocks: Vec::new(),
         module_digests: BTreeMap::new(),
         arena_templates: BTreeMap::new(),
         loaded_modules: BTreeMap::new(),
-        used_namespaces: BTreeSet::new(),
         pending_module_uses: Vec::new(),
         expanded_nodes: 0,
         next_module_file_id: 1,
         modules_map,
         contracts_dir,
+        module_resolution,
     };
 
     state.register_local_templates(0, None, diagnostics);
@@ -131,12 +191,13 @@ pub(crate) fn load_modules_pass(
             continue;
         };
         if kind == BlockKind::Module {
-            state.expand_module_block(0, bid, root_scope, &mut module_stack, diagnostics);
+            let _ = state.expand_module_block(0, bid, root_scope, &mut module_stack, diagnostics);
         }
     }
 
     ModuleLoadState {
         arenas: state.arenas,
+        arena_identities: state.arena_identities,
         module_singleton_blocks: state.module_singleton_blocks,
         module_digests: state.module_digests,
         arena_templates: state.arena_templates,
@@ -154,13 +215,14 @@ pub(crate) fn expand_uses_pass(
 ) -> ExpansionResult {
     let mut state = UseExpanderState {
         arenas: loaded.arenas,
+        arena_identities: loaded.arena_identities,
         blocks: loaded.module_singleton_blocks,
         arena_templates: loaded.arena_templates,
         expanded_nodes: loaded.expanded_nodes,
     };
 
     let root_scope = EvalScope::from_env(base_env);
-    let mut call_stack: Vec<String> = Vec::new();
+    let mut call_stack: Vec<ResolvedTemplateFrame> = Vec::new();
 
     for pending in loaded.pending_module_uses {
         let mod_scope = pending
@@ -223,20 +285,22 @@ pub(crate) fn expand_uses_pass(
 
 struct LoaderState<'a> {
     arenas: Vec<AstArena>,
+    arena_identities: Vec<String>,
     module_singleton_blocks: Vec<ScheduledBlock>,
     module_digests: BTreeMap<String, B256>,
     arena_templates: BTreeMap<(usize, String), TemplateEntry>,
     loaded_modules: BTreeMap<String, LoadedModule>,
-    used_namespaces: BTreeSet<String>,
     pending_module_uses: Vec<PendingModuleUse>,
     expanded_nodes: usize,
     next_module_file_id: u32,
     modules_map: &'a BTreeMap<String, String>,
     contracts_dir: Option<&'a Path>,
+    module_resolution: ModuleResolutionPolicy,
 }
 
 struct UseExpanderState {
     arenas: Vec<AstArena>,
+    arena_identities: Vec<String>,
     blocks: Vec<ScheduledBlock>,
     arena_templates: BTreeMap<(usize, String), TemplateEntry>,
     expanded_nodes: usize,
@@ -301,11 +365,13 @@ impl LoaderState<'_> {
                     }),
                 );
             } else {
+                let raw_name = key.1.clone();
                 self.arena_templates.insert(
                     key,
                     TemplateEntry {
                         arena_idx,
                         block_id: bid,
+                        raw_name,
                         span,
                         module_namespace: module_ns.map(Arc::clone),
                     },
@@ -329,6 +395,7 @@ impl LoaderState<'_> {
                     TemplateEntry {
                         arena_idx: entry.arena_idx,
                         block_id: entry.block_id,
+                        raw_name: entry.raw_name.clone(),
                         span: entry.span,
                         module_namespace: entry.module_namespace.as_ref().map(Arc::clone),
                     },
@@ -339,16 +406,6 @@ impl LoaderState<'_> {
             self.arena_templates
                 .entry((parent_arena_idx, exported_name))
                 .or_insert(entry);
-        }
-    }
-
-    fn alloc_canonical_namespace(&mut self, requested: &str, arena_idx: usize) -> Arc<str> {
-        if self.used_namespaces.insert(String::from(requested)) {
-            Arc::from(requested)
-        } else {
-            let unique = format!("{requested}_m{arena_idx}");
-            self.used_namespaces.insert(String::from(unique.as_str()));
-            Arc::from(unique.as_str())
         }
     }
 
@@ -379,49 +436,35 @@ impl LoaderState<'_> {
         scope: EvalScope<'_>,
         module_stack: &mut Vec<String>,
         diagnostics: &mut DiagnosticEnvelope,
-    ) {
+    ) -> usize {
         let Some(hdr) = self.read_module_header(parent_arena_idx, mod_block_id, scope, diagnostics)
         else {
-            return;
+            return 0;
         };
 
         if !check_module_cycle_and_depth(&hdr.src_key, hdr.src_span, module_stack, diagnostics) {
-            return;
+            return 0;
         }
 
-        // Diamond-dependency fast path: verify SHA-256 pin against the cached digest, export
-        // templates into the caller arena, and DO NOT re-schedule singleton contracts/assets!
-        if let Some(existing) = self.loaded_modules.get(&hdr.src_key) {
-            let cached_arena_idx = existing.arena_idx;
-            let cached_sha = existing.sha256;
-            if cached_sha != hdr.pinned_sha {
-                emit_sha_mismatch(&hdr, cached_sha, diagnostics);
-                return;
-            }
-            self.module_digests
-                .entry(String::from(hdr.mod_name.as_str()))
-                .or_insert(cached_sha);
-            self.export_child_templates_to_parent(
-                parent_arena_idx,
-                cached_arena_idx,
-                &hdr.mod_name,
-            );
-            return;
+        if let Some(depth) =
+            self.try_reuse_cached_module(parent_arena_idx, &hdr, module_stack, diagnostics)
+        {
+            return depth;
         }
 
         let Some(module_text) = self.load_module_source(&hdr, diagnostics) else {
-            return;
+            return 0;
         };
         let actual_sha = B256::from_slice(&Sha256::digest(module_text.as_bytes()));
         if actual_sha != hdr.pinned_sha {
             emit_sha_mismatch(&hdr, actual_sha, diagnostics);
-            return;
+            return 0;
         }
 
         let file_id = FileId(self.next_module_file_id);
         self.next_module_file_id = self.next_module_file_id.saturating_add(1);
         let Ok(mod_source) = SourceFile::new(file_id, hdr.src_key.as_str(), module_text) else {
-            return;
+            return 0;
         };
         let parsed = parse_source(&mod_source);
         for d in parsed.diagnostics.diagnostics {
@@ -431,8 +474,11 @@ impl LoaderState<'_> {
         let new_arena_idx = self.arenas.len();
         let top_len = parsed.arena.top_blocks.len();
         self.arenas.push(parsed.arena);
+        self.arena_identities
+            .push(String::from(hdr.src_key.as_str()));
 
-        let canonical_ns = self.alloc_canonical_namespace(&hdr.mod_name, new_arena_idx);
+        let canonical_ns = canonical_module_namespace(&hdr.src_key);
+        let cached_bindings = hdr.param_bindings.clone();
         let shared_bindings = if hdr.param_bindings.is_empty() {
             None
         } else {
@@ -442,13 +488,17 @@ impl LoaderState<'_> {
             .as_deref()
             .map_or(scope, |bindings| scope.with_map(bindings));
 
+        // Commit digest under canonical module source identity (NEVER unqualified local alias)
+        // so diamond imports under arbitrary aliases remain 100% order- and alias-independent.
         self.module_digests
-            .insert(String::from(hdr.mod_name.as_str()), actual_sha);
+            .insert(String::from(hdr.src_key.as_str()), actual_sha);
         self.loaded_modules.insert(
             String::from(hdr.src_key.as_str()),
             LoadedModule {
                 arena_idx: new_arena_idx,
                 sha256: actual_sha,
+                param_bindings: cached_bindings,
+                max_subtree_depth: 0,
             },
         );
 
@@ -456,7 +506,9 @@ impl LoaderState<'_> {
 
         // Recursively expand transitive `module` dependencies BEFORE scheduling this module's own
         // declarations so contracts/protocols appear in dependency-first topological order.
+        let src_key_saved = hdr.src_key.clone();
         module_stack.push(hdr.src_key);
+        let mut max_child_depth = 0usize;
         for idx in 0..top_len {
             let Some((bid, kind)) = self.arenas.get(new_arena_idx).and_then(|a| {
                 let bid = *a.top_blocks.get(idx)?;
@@ -466,16 +518,24 @@ impl LoaderState<'_> {
                 continue;
             };
             if kind == BlockKind::Module {
-                self.expand_module_block(
+                let child_subtree = self.expand_module_block(
                     new_arena_idx,
                     bid,
                     child_scope,
                     module_stack,
                     diagnostics,
                 );
+                let edge_depth = child_subtree.saturating_add(1);
+                if edge_depth > max_child_depth {
+                    max_child_depth = edge_depth;
+                }
             }
         }
         module_stack.pop();
+
+        if let Some(entry) = self.loaded_modules.get_mut(&src_key_saved) {
+            entry.max_subtree_depth = max_child_depth;
+        }
 
         // Export direct + transitive templates from `new_arena_idx` to `parent_arena_idx`.
         self.export_child_templates_to_parent(parent_arena_idx, new_arena_idx, &hdr.mod_name);
@@ -488,6 +548,65 @@ impl LoaderState<'_> {
             shared_bindings.as_ref(),
             diagnostics,
         );
+        max_child_depth
+    }
+
+    /// Diamond-dependency fast path: verifies SHA-256 pin, rejects conflicting bindings, enforces
+    /// cached subtree depth limit (`E2012`), records digest under canonical `src_key`, and
+    /// exports templates without re-scheduling singleton blocks.
+    fn try_reuse_cached_module(
+        &mut self,
+        parent_arena_idx: usize,
+        hdr: &ModuleHeader,
+        module_stack: &[String],
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<usize> {
+        let existing = self.loaded_modules.get(&hdr.src_key)?;
+        let cached_arena_idx = existing.arena_idx;
+        let cached_sha = existing.sha256;
+        let cached_subtree_depth = existing.max_subtree_depth;
+        if cached_sha != hdr.pinned_sha {
+            emit_sha_mismatch(hdr, cached_sha, diagnostics);
+            return Some(cached_subtree_depth);
+        }
+        if !param_bindings_equal(&existing.param_bindings, &hdr.param_bindings) {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E2011,
+                    format!(
+                        "conflicting parameter bindings on diamond re-import of module `{}` (alias \"{}\")",
+                        hdr.src_key, hdr.mod_name
+                    ),
+                )
+                .with_span(hdr.block_span)
+                .with_help(
+                    "diamond imports of the same canonical module source must pass identical parameter bindings",
+                ),
+            );
+            return Some(cached_subtree_depth);
+        }
+        let effective_depth = module_stack
+            .len()
+            .saturating_add(1)
+            .saturating_add(cached_subtree_depth);
+        if effective_depth > MAX_TEMPLATE_DEPTH {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E2012,
+                    format!(
+                        "module dependency depth exceeded maximum ({MAX_TEMPLATE_DEPTH}) via cached subtree `{}` (effective depth {effective_depth})",
+                        hdr.src_key
+                    ),
+                )
+                .with_span(hdr.src_span),
+            );
+            return Some(cached_subtree_depth);
+        }
+        self.module_digests
+            .entry(String::from(hdr.src_key.as_str()))
+            .or_insert(cached_sha);
+        self.export_child_templates_to_parent(parent_arena_idx, cached_arena_idx, &hdr.mod_name);
+        Some(cached_subtree_depth)
     }
 
     fn schedule_module_blocks(
@@ -540,6 +659,22 @@ impl LoaderState<'_> {
     ) -> Option<String> {
         if let Some(in_mem) = self.modules_map.get(&hdr.src_key) {
             return Some(String::from(in_mem.as_str()));
+        }
+        if self.module_resolution == ModuleResolutionPolicy::RegistryOnly {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E8001,
+                    format!(
+                        "unregistered module source `{}` rejected under RegistryOnly policy",
+                        hdr.src_key
+                    ),
+                )
+                .with_span(hdr.src_span)
+                .with_help(
+                    "register the module in ProtocolModuleRegistry / CompileOptions.modules; filesystem fallback is disabled",
+                ),
+            );
+            return None;
         }
         read_safe_module_file(&hdr.src_key, hdr.src_span, self.contracts_dir, diagnostics)
     }
@@ -645,16 +780,13 @@ impl UseExpanderState {
         parent_prefix: Option<&str>,
         caller_module_ns: Option<&Arc<str>>,
         scope: EvalScope<'_>,
-        call_stack: &mut Vec<String>,
+        call_stack: &mut Vec<ResolvedTemplateFrame>,
         diagnostics: &mut DiagnosticEnvelope,
     ) {
         let Some(inv) = self.prepare_use_invocation(arena_idx, use_block_id, scope, diagnostics)
         else {
             return;
         };
-        if !check_template_cycle_and_depth(&inv.tpl_name, inv.tpl_span, call_stack, diagnostics) {
-            return;
-        }
         let lookup = self
             .arena_templates
             .get(&(arena_idx, String::from(inv.tpl_name.as_str())))
@@ -674,12 +806,26 @@ impl UseExpanderState {
         };
         let tpl_arena_idx = entry.arena_idx;
         let tpl_block_id = entry.block_id;
+        let owner_id = self
+            .arena_identities
+            .get(tpl_arena_idx)
+            .map_or("<root>", String::as_str);
+        let canonical_label = format!("{owner_id}::{}", entry.raw_name);
+        if !check_template_cycle_and_depth(
+            tpl_arena_idx,
+            tpl_block_id,
+            &canonical_label,
+            inv.tpl_span,
+            call_stack,
+            diagnostics,
+        ) {
+            return;
+        }
         let tpl_module_ns = entry
             .module_namespace
             .as_ref()
             .or(caller_module_ns)
             .map(Arc::clone);
-
         let full_prefix: Arc<str> = parent_prefix.map_or_else(
             || Arc::from(inv.inst_name.as_str()),
             |p| Arc::from(format!("{p}_{}", inv.inst_name)),
@@ -692,16 +838,17 @@ impl UseExpanderState {
                     .map(|b| a.child_blocks(b.blocks).len())
             })
             .unwrap_or(0);
-        let shared_bindings = if inv.param_bindings.is_empty() {
-            None
-        } else {
-            Some(Arc::new(inv.param_bindings))
-        };
+        let shared_bindings =
+            (!inv.param_bindings.is_empty()).then(|| Arc::new(inv.param_bindings));
         let child_scope = shared_bindings
             .as_deref()
             .map_or(scope, |bindings| scope.with_map(bindings));
 
-        call_stack.push(inv.tpl_name);
+        call_stack.push(ResolvedTemplateFrame {
+            arena_idx: tpl_arena_idx,
+            block_id: tpl_block_id,
+            canonical_label,
+        });
         for child_idx in 0..child_len {
             if !self.bump_expanded_nodes(inv.use_span, "template", diagnostics) {
                 break;
@@ -864,19 +1011,24 @@ fn check_module_cycle_and_depth(
 }
 
 fn check_template_cycle_and_depth(
-    tpl_name: &str,
+    arena_idx: usize,
+    block_id: BlockId,
+    canonical_label: &str,
     tpl_span: SourceSpan,
-    call_stack: &[String],
+    call_stack: &[ResolvedTemplateFrame],
     diagnostics: &mut DiagnosticEnvelope,
 ) -> bool {
-    if let Some(cycle_start) = call_stack.iter().position(|n| n == tpl_name) {
+    if let Some(cycle_start) = call_stack
+        .iter()
+        .position(|f| f.arena_idx == arena_idx && f.block_id == block_id)
+    {
         let mut path: Vec<&str> = call_stack
             .get(cycle_start..)
             .unwrap_or(&[])
             .iter()
-            .map(String::as_str)
+            .map(|f| f.canonical_label.as_str())
             .collect();
-        path.push(tpl_name);
+        path.push(canonical_label);
         diagnostics.push(
             Diagnostic::new(
                 DiagCode::E2003,
@@ -888,7 +1040,7 @@ fn check_template_cycle_and_depth(
             .with_span(tpl_span)
             .with_label(DiagnosticLabel {
                 span: tpl_span,
-                message: format!("template `{tpl_name}` recursively instantiates itself"),
+                message: format!("template `{canonical_label}` recursively instantiates itself"),
                 is_primary: true,
             }),
         );
@@ -899,7 +1051,7 @@ fn check_template_cycle_and_depth(
             Diagnostic::new(
                 DiagCode::E2012,
                 format!(
-                    "template expansion depth exceeded maximum ({MAX_TEMPLATE_DEPTH}) at `{tpl_name}`"
+                    "template expansion depth exceeded maximum ({MAX_TEMPLATE_DEPTH}) at `{canonical_label}`"
                 ),
             )
             .with_span(tpl_span),
@@ -907,6 +1059,41 @@ fn check_template_cycle_and_depth(
         return false;
     }
     true
+}
+
+/// Derives an order-independent, alias-independent, injective canonical namespace strictly from
+/// the module's canonical `source` path (`R2-M8`).
+fn canonical_module_namespace(src_key: &str) -> Arc<str> {
+    let mut slug = String::with_capacity(src_key.len().min(32));
+    for ch in src_key.chars() {
+        if slug.len() >= 28 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else {
+            slug.push('_');
+        }
+    }
+    let hash = blake3::hash(src_key.as_bytes());
+    let short_hex = hex::encode(hash.as_bytes().get(..4).unwrap_or(&[]));
+    Arc::from(format!("mod_{slug}_{short_hex}"))
+}
+
+/// Compares two module parameter binding maps strictly by semantic payload & type (ignoring
+/// cosmetic call-site `SourceSpan` differences so valid diamond re-imports succeed while
+/// conflicting values fail closed).
+fn param_bindings_equal(
+    lhs: &BTreeMap<String, TypedValue>,
+    rhs: &BTreeMap<String, TypedValue>,
+) -> bool {
+    if lhs.len() != rhs.len() {
+        return false;
+    }
+    lhs.iter().all(|(k, lv)| {
+        rhs.get(k)
+            .is_some_and(|rv| lv.ty == rv.ty && lv.payload == rv.payload)
+    })
 }
 
 /// Evaluates a single `use`/`module` parameter expression, gracefully deferring
@@ -1025,53 +1212,84 @@ fn collect_param_bindings(
     param_bindings
 }
 
+/// Resolves `rel` beneath `base_dir` (or current dir if `None`) by walking EVERY path component
+/// via `fs::symlink_metadata`, rejecting absolute paths, traversal (`..`), backslashes, symlinks
+/// in ANY intermediate directory or leaf file, and non-regular files (`R2-M8`).
+pub(crate) fn read_confined_regular_file_bytes(
+    base_dir: Option<&Path>,
+    rel: &str,
+) -> Result<Vec<u8>, String> {
+    if rel.is_empty() || rel.contains('\\') {
+        return Err(format!("unsafe or empty relative path `{rel}` rejected"));
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        return Err(format!("absolute path `{rel}` rejected"));
+    }
+    let mut components: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(seg) => components.push(seg),
+            _ => return Err(format!("path traversal component rejected in `{rel}`")),
+        }
+    }
+    if components.is_empty() {
+        return Err(format!("empty relative path `{rel}` rejected"));
+    }
+
+    let mut cur = base_dir.map_or_else(PathBuf::new, PathBuf::from);
+    if let Some(root) = base_dir {
+        let root_meta = fs::symlink_metadata(root)
+            .map_err(|err| format!("failed to stat base dir `{}`: {err}", root.display()))?;
+        if root_meta.file_type().is_symlink() {
+            return Err(format!(
+                "symlink base directory `{}` rejected",
+                root.display()
+            ));
+        }
+    }
+
+    for (idx, seg) in components.iter().enumerate() {
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur)
+            .map_err(|err| format!("path `{rel}` component not accessible: {err}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "symlink path component `{}` rejected while resolving `{rel}`",
+                cur.display()
+            ));
+        }
+        let is_last = idx.saturating_add(1) == components.len();
+        if is_last {
+            if !meta.file_type().is_file() {
+                return Err(format!("path `{rel}` is not a regular file"));
+            }
+        } else if !meta.file_type().is_dir() {
+            return Err(format!(
+                "intermediate component in `{rel}` is not a directory"
+            ));
+        }
+    }
+
+    fs::read(&cur).map_err(|err| format!("failed reading `{rel}`: {err}"))
+}
+
 fn read_safe_module_file(
     rel: &str,
     span: SourceSpan,
     base_dir: Option<&Path>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<String> {
-    let rel_path = Path::new(rel);
-    if rel_path.is_absolute()
-        || rel_path
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_)))
-    {
-        diagnostics.push(
-            Diagnostic::new(
-                DiagCode::E8001,
-                format!("unsafe or absolute module source path `{rel}` rejected"),
-            )
-            .with_span(span),
-        );
-        return None;
-    }
-
-    let path: PathBuf = base_dir.map_or_else(|| PathBuf::from(rel_path), |dir| dir.join(rel_path));
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
+    let bytes = match read_confined_regular_file_bytes(base_dir, rel) {
+        Ok(b) => b,
+        Err(msg) => {
             diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E8001,
-                    format!("symlink module path `{rel}` rejected"),
-                )
-                .with_span(span),
+                Diagnostic::new(DiagCode::E8001, format!("module `{rel}`: {msg}")).with_span(span),
             );
             return None;
         }
-        Ok(_) => {}
-        Err(err) => {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E8001,
-                    format!("module file `{rel}` not found: {err}"),
-                )
-                .with_span(span),
-            );
-            return None;
-        }
-    }
-    match fs::read_to_string(&path) {
+    };
+    match String::from_utf8(bytes) {
         Ok(txt) => Some(txt),
         Err(err) => {
             diagnostics.push(

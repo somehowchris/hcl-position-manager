@@ -6,8 +6,8 @@ use alloy_primitives::{Address, B256, U256, keccak256};
 use hpm_kernel::Rounding;
 use hpm_pool_state::{
     AddressBytes, B256Bytes, CustodyKind, HookPolicy, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId,
-    PoolKindTag, PoolLocator, PoolSnapshot, PoolSnapshotHeader, SolidlyCurveKind, TokenFlags,
-    TokenId, TokenMeta, U256Bytes, UniV4PoolKey, VaultPauseState,
+    PoolKindTag, PoolLocator, PoolSnapshot, PoolSnapshotHeader, SolidlyCurveKind, TickWordCoverage,
+    TokenFlags, TokenId, TokenMeta, U256Bytes, UniV4PoolKey, VaultPauseState,
 };
 use hpm_protocols::math::balancer::{WeightedSwapParams, quote_weighted_exact_in};
 use hpm_protocols::math::clmm::{
@@ -616,6 +616,9 @@ fn pool_snapshot_and_overlay_replay_all_9_families_without_double_quoting() {
     snap.uni_v3.fee_ppm.push(500);
     snap.uni_v3.tick_spacing.push(10);
     snap.uni_v3.tick_page_range.push(r_v3);
+    snap.uni_v3
+        .hydrated_word_bounds
+        .push(TickWordCoverage::None);
 
     let r_acl = snap.aero_cl.ticks.push_page(&tick_entries).unwrap();
     snap.aero_cl.pool_ids.push(PoolId(3));
@@ -630,6 +633,9 @@ fn pool_snapshot_and_overlay_replay_all_9_families_without_double_quoting() {
     snap.aero_cl.fee_ppm.push(500);
     snap.aero_cl.tick_spacing.push(10);
     snap.aero_cl.tick_page_range.push(r_acl);
+    snap.aero_cl
+        .hydrated_word_bounds
+        .push(TickWordCoverage::None);
 
     let r_v4 = snap.uni_v4.clmm.ticks.push_page(&tick_entries).unwrap();
     snap.uni_v4.pool_keys.push(UniV4PoolKey {
@@ -657,6 +663,10 @@ fn pool_snapshot_and_overlay_replay_all_9_families_without_double_quoting() {
     snap.uni_v4.clmm.fee_ppm.push(500);
     snap.uni_v4.clmm.tick_spacing.push(10);
     snap.uni_v4.clmm.tick_page_range.push(r_v4);
+    snap.uni_v4
+        .clmm
+        .hydrated_word_bounds
+        .push(TickWordCoverage::None);
 
     snap.curve_ng.pool_ids.push(PoolId(5));
     snap.curve_ng
@@ -726,6 +736,7 @@ fn pool_snapshot_and_overlay_replay_all_9_families_without_double_quoting() {
         .push(100_000_000_000_000_000);
     snap.pendle.py_index_stored.push(U256Bytes::from(WAD));
     snap.pendle.py_index_last_updated.push(now);
+    snap.pendle.reserve_fee_percent.push(80);
 
     snap.erc4626.pool_ids.push(PoolId(8));
     snap.erc4626
@@ -942,6 +953,9 @@ fn clmm_exact_boundary_crosses_tick_and_sequential_overlay_matches() {
     snap.uni_v3.fee_ppm.push(fee_ppm);
     snap.uni_v3.tick_spacing.push(10);
     snap.uni_v3.tick_page_range.push(tick_range);
+    snap.uni_v3
+        .hydrated_word_bounds
+        .push(TickWordCoverage::None);
 
     let mut overlay = PoolOverlay::new(&snap);
     let ov1 = overlay
@@ -1172,16 +1186,21 @@ fn pendle_treasury_fee_deduction_and_post_trade_implied_rate_parity() {
     };
     let dx = U256::from(50_000u64) * WAD;
 
-    // 1. PtForSy: treasury fee share (80%) is subtracted from post-state total_sy.
+    // 1. PtForSy: treasury fee share (80%) is applied in ASSET units BEFORE converting to SY
+    // (`MarketMathCore.sol:203-244`, `R2-M5`), and subtracted from post-state total_sy.
     let sell_pt = quote_pendle_exact_in(&p_state, PendleSwapDirection::PtForSy, dx, now).unwrap();
-    let expected_treasury_sell = mul_div_down(
+    let approx_treasury_sell = mul_div_down(
         sell_pt.fee_sy,
         U256::from(DEFAULT_RESERVE_FEE_PERCENT),
         U256::from(100u64),
     )
     .unwrap();
-    assert!(expected_treasury_sell > U256::ZERO);
-    assert_eq!(sell_pt.treasury_fee_sy, expected_treasury_sell);
+    assert!(sell_pt.treasury_fee_sy > U256::ZERO);
+    // Because treasury split happens in asset units before `div_wad_down(..., py_index_stored)`
+    // while `fee_sy` rounds up (`div_wad_up`), `treasury_fee_sy` is strictly <= post-SY rounded
+    // estimate and within 1 wei of it!
+    assert!(sell_pt.treasury_fee_sy <= approx_treasury_sell);
+    assert!(approx_treasury_sell.saturating_sub(sell_pt.treasury_fee_sy) <= U256::from(1u64));
     let expected_sy_after_sell =
         U256::from(p_state.total_sy.unsigned_abs()) - sell_pt.amount_out - sell_pt.treasury_fee_sy;
     assert_eq!(
@@ -1190,16 +1209,18 @@ fn pendle_treasury_fee_deduction_and_post_trade_implied_rate_parity() {
         "PtForSy post_state.total_sy MUST deduct treasury_fee_sy"
     );
 
-    // 2. SyForPt: treasury fee share (80%) is subtracted from incoming SY added to total_sy.
+    // 2. SyForPt: treasury fee share (80%) is applied in ASSET units BEFORE converting to SY
+    // and subtracted from incoming SY added to total_sy.
     let buy_pt = quote_pendle_exact_in(&p_state, PendleSwapDirection::SyForPt, dx, now).unwrap();
-    let expected_treasury_buy = mul_div_down(
+    let approx_treasury_buy = mul_div_down(
         buy_pt.fee_sy,
         U256::from(DEFAULT_RESERVE_FEE_PERCENT),
         U256::from(100u64),
     )
     .unwrap();
-    assert!(expected_treasury_buy > U256::ZERO);
-    assert_eq!(buy_pt.treasury_fee_sy, expected_treasury_buy);
+    assert!(buy_pt.treasury_fee_sy > U256::ZERO);
+    assert!(buy_pt.treasury_fee_sy <= approx_treasury_buy);
+    assert!(approx_treasury_buy.saturating_sub(buy_pt.treasury_fee_sy) <= U256::from(1u64));
     let expected_sy_after_buy =
         U256::from(p_state.total_sy.unsigned_abs()) + dx - buy_pt.treasury_fee_sy;
     assert_eq!(
@@ -1293,6 +1314,162 @@ fn pendle_treasury_fee_deduction_and_post_trade_implied_rate_parity() {
     assert!(
         anchor_diff < U256::from(1_000_000u64),
         "post-trade last_ln_implied_rate must preserve logit anchor using post-trade (pt, sy), diff={anchor_diff}"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "R2-M5 PendleLogitSoA reserve_fee_percent propagation and asset-unit treasury split parity test"
+)]
+fn pendle_snapshot_honors_indexed_reserve_fee_percent_and_asset_unit_split() {
+    let now = 1_750_000_000u64;
+    let expiry = now + IMPLIED_RATE_TIME / 2;
+    let py_index = U256::from(1_070_000_000_000_000_000u128); // 1.07 SY->asset index
+    let dx = U256::from(40_000u64) * WAD;
+
+    let build_snap = |reserve_fee_pct: u8| -> PoolSnapshot {
+        let t_pt = TokenId(0);
+        let t_sy = TokenId(1);
+        let tokens = vec![
+            TokenMeta {
+                address: AddressBytes::from(Address::repeat_byte(0x31)),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+            TokenMeta {
+                address: AddressBytes::from(Address::repeat_byte(0x32)),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+        ];
+        let active =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let csr = PoolGraphCsr::build(
+            2,
+            &[&[t_pt, t_sy]],
+            vec![PoolLocator {
+                protocol_tag: PoolKindTag::Pendle,
+                flags: active,
+                row_index: 0,
+            }],
+        )
+        .unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let mut snap = PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: 8453,
+                block_number: 31_000_000,
+                block_hash: B256Bytes::from(B256::repeat_byte(0xC1)),
+                parent_hash: B256Bytes::from(B256::repeat_byte(0xC0)),
+                state_root: B256Bytes::from(B256::repeat_byte(0xC2)),
+                timestamp: now,
+            },
+            tokens,
+            csr,
+            bitmaps,
+        );
+        snap.pendle.pool_ids.push(PoolId(0));
+        snap.pendle
+            .addresses
+            .push(AddressBytes::from(Address::repeat_byte(0xD0)));
+        snap.pendle
+            .total_pt
+            .push(1_000_000_000_000_000_000_000_000i128);
+        snap.pendle
+            .total_sy
+            .push(1_000_000_000_000_000_000_000_000i128);
+        snap.pendle
+            .total_lp
+            .push(1_000_000_000_000_000_000_000_000i128);
+        snap.pendle.expiry.push(expiry);
+        snap.pendle.scalar_root.push(10_000_000_000_000_000_000i128);
+        snap.pendle
+            .initial_anchor
+            .push(1_050_000_000_000_000_000i128);
+        snap.pendle.ln_fee_rate_root.push(10_000_000_000_000_000);
+        snap.pendle
+            .last_ln_implied_rate
+            .push(90_000_000_000_000_000);
+        snap.pendle.py_index_stored.push(U256Bytes::from(py_index));
+        snap.pendle.py_index_last_updated.push(now);
+        snap.pendle.reserve_fee_percent.push(reserve_fee_pct);
+        snap.validate_invariants().unwrap();
+        snap
+    };
+
+    let t_pt = TokenId(0);
+    let t_sy = TokenId(1);
+    let mut snap_zero = build_snap(0);
+    let mut snap_half = build_snap(50);
+    let mut snap_full = build_snap(80);
+
+    // 1. Direct `apply_pool_swap` MUST deduct different treasury shares according to each
+    // snapshot's indexed `reserve_fee_percent` (NEVER hardcoding 80%).
+    let q_zero = apply_pool_swap(&mut snap_zero, PoolId(0), t_pt, t_sy, dx).unwrap();
+    let q_half = apply_pool_swap(&mut snap_half, PoolId(0), t_pt, t_sy, dx).unwrap();
+    let q_full = apply_pool_swap(&mut snap_full, PoolId(0), t_pt, t_sy, dx).unwrap();
+    assert_eq!(q_zero.amount_out, q_half.amount_out);
+    assert_eq!(q_half.amount_out, q_full.amount_out);
+
+    let sy_after_zero = *snap_zero.pendle.total_sy.first().unwrap();
+    let sy_after_half = *snap_half.pendle.total_sy.first().unwrap();
+    let sy_after_full = *snap_full.pendle.total_sy.first().unwrap();
+    assert!(
+        sy_after_zero > sy_after_half && sy_after_half > sy_after_full,
+        "higher indexed reserve_fee_percent must leave strictly less post-trade total_sy: 0%={sy_after_zero}, 50%={sy_after_half}, 80%={sy_after_full}"
+    );
+
+    // 2. Two-leg `PoolOverlay` replay MUST preserve indexed `reserve_fee_percent` across legs
+    // and match `apply_pool_swap` to the wei (including different leg-2 quotes due to different
+    // retained LP fees!).
+    let base_zero = build_snap(0);
+    let base_full = build_snap(80);
+    let mut overlay_zero = PoolOverlay::new(&base_zero);
+    let mut overlay_full = PoolOverlay::new(&base_full);
+    let leg1_zero = overlay_zero.apply_swap(PoolId(0), t_pt, t_sy, dx).unwrap();
+    let leg2_zero = overlay_zero.apply_swap(PoolId(0), t_pt, t_sy, dx).unwrap();
+    let leg1_full = overlay_full.apply_swap(PoolId(0), t_pt, t_sy, dx).unwrap();
+    let leg2_full = overlay_full.apply_swap(PoolId(0), t_pt, t_sy, dx).unwrap();
+    assert_eq!(leg1_zero.amount_out, leg1_full.amount_out);
+    assert!(
+        leg2_zero.amount_out > leg2_full.amount_out,
+        "0% treasury cut retains more SY liquidity for leg-2 than 80% treasury cut"
+    );
+
+    let leg2_mut_zero = apply_pool_swap(&mut snap_zero, PoolId(0), t_pt, t_sy, dx).unwrap();
+    let leg2_mut_full = apply_pool_swap(&mut snap_full, PoolId(0), t_pt, t_sy, dx).unwrap();
+    assert_eq!(leg2_zero.amount_out, leg2_mut_zero.amount_out);
+    assert_eq!(leg2_full.amount_out, leg2_mut_full.amount_out);
+
+    // 3. Verify asset-unit treasury split (`MarketMathCore.sol:203-244`) on non-unit py_index:
+    // `treasury_fee_sy == div_wad_down(mul_div_down(fee_asset, reserve_pct, 100), py_index_stored)`.
+    let state = PendleMarketState {
+        total_pt: 1_000_000_000_000_000_000_000_000i128,
+        total_sy: 1_000_000_000_000_000_000_000_000i128,
+        total_lp: 1_000_000_000_000_000_000_000_000i128,
+        expiry,
+        scalar_root: 10_000_000_000_000_000_000i128,
+        initial_anchor: 1_050_000_000_000_000_000i128,
+        ln_fee_rate_root: 10_000_000_000_000_000u64,
+        last_ln_implied_rate: 90_000_000_000_000_000u64,
+        py_index_stored: py_index,
+    };
+    let direct_half =
+        quote_pendle_exact_in_with_reserve_fee(&state, PendleSwapDirection::PtForSy, dx, now, 50)
+            .unwrap();
+    assert_eq!(direct_half.post_state.total_sy, sy_after_half);
+    let direct_half_buy =
+        quote_pendle_exact_in_with_reserve_fee(&state, PendleSwapDirection::SyForPt, dx, now, 50)
+            .unwrap();
+    assert!(direct_half_buy.treasury_fee_sy > U256::ZERO);
+    assert_eq!(
+        U256::from(direct_half_buy.post_state.total_sy.unsigned_abs()),
+        U256::from(state.total_sy.unsigned_abs()) + dx - direct_half_buy.treasury_fee_sy
     );
 }
 

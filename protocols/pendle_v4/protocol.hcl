@@ -10,13 +10,13 @@ module "yield_pt_yt" {
 module "beefy_clm" {
   source  = "protocols/beefy_clm/protocol.hcl"
   version = "1.0.0"
-  sha256  = "sha256:21bc401f5125eb1a4bd71207ad416263639bc5d026b1a210671ae814910718ab"
+  sha256  = "sha256:6b0628140f7d51b070d277e48ddca2b423385387d5df9aa68e5ad684fdfaa9d9"
 }
 
 module "weth" {
   source  = "protocols/weth/protocol.hcl"
   version = "1.0.0"
-  sha256  = "sha256:bb7c22e7a4cc8ce432dd2c05b2f8da4d1e482da4477c5d309dd7ef43a57cc3a9"
+  sha256  = "sha256:4adc8b1dc866bd3ba27a47cfdecf69bae7124b86e2f578a0c90949c2a5c5e12b"
 }
 
 protocol "pendle_v4" {
