@@ -9180,6 +9180,8 @@ async fn r4_m3_dex_swap_resolves_concrete_tokens_and_recipient_preserving_same_a
     let h102 = *h_map.get(&102).unwrap();
     let h103 = *h_map.get(&103).unwrap();
     let h104 = *h_map.get(&104).unwrap();
+    let h105 = *h_map.get(&105).unwrap();
+    let h106 = *h_map.get(&106).unwrap();
     let h110 = *h_map.get(&110).unwrap();
 
     // Pinned pool token resolution at h110:
@@ -9435,6 +9437,94 @@ async fn r4_m3_dex_swap_resolves_concrete_tokens_and_recipient_preserving_same_a
         data: curve_ev.data.to_vec(),
     });
 
+    // Tx 5 (block 105 — `R5-M4`): Curve `TokenExchange(buyer=wallet)` where Curve sent swap output
+    // to a third-party `_receiver` (so NO `Transfer(curve_pool -> wallet)` exists!), while in the
+    // SAME tx `router` sends an unrelated same-amount `token_b` transfer (`router -> wallet, 601`)!
+    // Strict `in_cp == curve_pool` (`in_cp_alt == None`) MUST preserve BOTH wallet transfers!
+    let tx5 = B256::repeat_byte(0xF5);
+    mock.logs.push(MockLogEntry {
+        block_number: 105,
+        block_hash: h105,
+        tx_hash: tx5,
+        tx_index: 0,
+        log_index: 0,
+        address: token_a,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, wallet_t, curve_t],
+        data: U256::from(600u64).to_be_bytes::<32>().to_vec(),
+    });
+    mock.logs.push(MockLogEntry {
+        block_number: 105,
+        block_hash: h105,
+        tx_hash: tx5,
+        tx_index: 0,
+        log_index: 1,
+        address: token_b,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, router_t, wallet_t],
+        data: U256::from(601u64).to_be_bytes::<32>().to_vec(),
+    });
+    let curve_ev_third_party = tier2_abi::TokenExchange {
+        buyer: wallet,
+        sold_id: 0,
+        tokens_sold: U256::from(600u64),
+        bought_id: 1,
+        tokens_bought: U256::from(601u64),
+    }
+    .encode_log_data();
+    mock.logs.push(MockLogEntry {
+        block_number: 105,
+        block_hash: h105,
+        tx_hash: tx5,
+        tx_index: 0,
+        log_index: 2,
+        address: curve_pool,
+        topics: curve_ev_third_party.topics().to_vec(),
+        data: curve_ev_third_party.data.to_vec(),
+    });
+
+    // Tx 6 (block 106 — `R5-M4`): Curve `TokenExchange(buyer=router)` where Curve sent output to a
+    // third-party `_receiver` while `wallet` transfers `token_a -> router (700)` and receives an
+    // unrelated `router -> wallet (701 token_b)` in the same tx! Strict `buyer == owner` MUST
+    // emit NO `DexSwapEvidence` and preserve BOTH wallet transfers!
+    let tx6 = B256::repeat_byte(0xF6);
+    mock.logs.push(MockLogEntry {
+        block_number: 106,
+        block_hash: h106,
+        tx_hash: tx6,
+        tx_index: 0,
+        log_index: 0,
+        address: token_a,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, wallet_t, router_t],
+        data: U256::from(700u64).to_be_bytes::<32>().to_vec(),
+    });
+    mock.logs.push(MockLogEntry {
+        block_number: 106,
+        block_hash: h106,
+        tx_hash: tx6,
+        tx_index: 0,
+        log_index: 1,
+        address: token_b,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, router_t, wallet_t],
+        data: U256::from(701u64).to_be_bytes::<32>().to_vec(),
+    });
+    let curve_ev_router = tier2_abi::TokenExchange {
+        buyer: router,
+        sold_id: 0,
+        tokens_sold: U256::from(700u64),
+        bought_id: 1,
+        tokens_bought: U256::from(701u64),
+    }
+    .encode_log_data();
+    mock.logs.push(MockLogEntry {
+        block_number: 106,
+        block_hash: h106,
+        tx_hash: tx6,
+        tx_index: 0,
+        log_index: 2,
+        address: curve_pool,
+        topics: curve_ev_router.topics().to_vec(),
+        data: curve_ev_router.data.to_vec(),
+    });
+
     let bal_call = erc20_abi::balanceOfCall { account: wallet }.abi_encode();
     for bh in [h100, h110] {
         for tok in [token_a, token_b, token_c, token_d] {
@@ -9485,7 +9575,11 @@ async fn r4_m3_dex_swap_resolves_concrete_tokens_and_recipient_preserving_same_a
             (103, token_b, CashflowDirection::Inflow, U256::from(501u64)),
             (104, token_c, CashflowDirection::Outflow, U256::from(300u64)),
             (104, token_d, CashflowDirection::Inflow, U256::from(299u64)),
+            (105, token_a, CashflowDirection::Outflow, U256::from(600u64)),
+            (105, token_b, CashflowDirection::Inflow, U256::from(601u64)),
+            (106, token_a, CashflowDirection::Outflow, U256::from(700u64)),
+            (106, token_b, CashflowDirection::Inflow, U256::from(701u64)),
         ],
-        "R4-M3: must suppress ONLY concrete resolved (token_in, token_out) swaps with valid recipient and preserve all same-amount unrelated pairs, unresolved-pool transfers, and third-party-recipient transfers!"
+        "R4-M3 / R5-M4: must suppress ONLY concrete resolved (token_in, token_out) swaps with valid recipient and direct Curve pool counterparties!"
     );
 }
