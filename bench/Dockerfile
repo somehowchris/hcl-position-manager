@@ -2,7 +2,7 @@
 # Build once, run many times; compilation time is never part of benchmark timings.
 #   docker build -f bench/Dockerfile -t hpm-bench-2vcpu:local .
 #   ./bench/run-2vcpu.sh --mode docker
-FROM ubuntu:24.04
+FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
 
 ARG RUST_VERSION=1.100.0
 

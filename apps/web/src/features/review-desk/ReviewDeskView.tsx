@@ -60,7 +60,16 @@ import type {
   SafetyGuardCheck,
 } from "@/lib/api/types";
 import { deriveVerdict } from "@/lib/domain/deriveVerdict";
+import { RISK_THRESHOLDS, computeCeilBpsFromDecimals } from "@/lib/domain/riskThresholds";
 import type { StatusGlyphState } from "@/lib/domain/glyphForState";
+import {
+  computeMaxTotalFeeWei,
+  formatCalldataSummary,
+  formatChainLabelFromId,
+  formatWeiToEth,
+  formatWeiToGwei,
+  toChecksumAddress,
+} from "@/lib/evm/eip1559Hash";
 import {
   formatBlockPinList,
   formatBps,
@@ -86,6 +95,12 @@ export interface ReviewDeskViewProps {
 type ExportState =
   | { readonly kind: "idle" }
   | { readonly kind: "verifying"; readonly key: string }
+  | {
+      readonly kind: "clipboard_fallback";
+      readonly key: string;
+      readonly data: VerifiedUnsignedExecution;
+      readonly message: string;
+    }
   | { readonly kind: "sealed"; readonly key: string; readonly data: VerifiedUnsignedExecution }
   | { readonly kind: "error"; readonly key: string; readonly message: string };
 
@@ -138,7 +153,32 @@ function wrapAtBrackets(key: string): React.ReactNode {
   ));
 }
 
-const HIGH_VALUE_THRESHOLD_BASE = 100_000;
+/** Normalizes every full EVM address to canonical EIP-55 and aligns matching truncated forms. */
+function normalizeAddressesEip55(text: string, knownFullAddresses: readonly string[]): string {
+  const checksumMap = new Map<string, string>();
+  for (const addr of knownFullAddresses) {
+    if (/^0x[0-9a-fA-F]{40}$/.test(addr)) {
+      const c = toChecksumAddress(addr);
+      checksumMap.set(`${c.slice(0, 6).toLowerCase()}…${c.slice(-4).toLowerCase()}`, `${c.slice(0, 6)}…${c.slice(-4)}`);
+    }
+  }
+  const withFull = text.replace(/0x[0-9a-fA-F]{40}\b/g, (m) => toChecksumAddress(m));
+  return withFull.replace(/0x[0-9a-fA-F]{4}(?:…|\.\.\.)[0-9a-fA-F]{4}\b/g, (m) => {
+    const key = m.replace("...", "…").toLowerCase();
+    return checksumMap.get(key) ?? m.replace("...", "…");
+  });
+}
+
+function collectAlertAddresses(alert: RiskAlertItem): string[] {
+  const pool = [
+    alert.summary,
+    alert.counterfactual ?? "",
+    alert.decodedCall ?? "",
+    alert.stateDiff ?? "",
+    ...alert.evidence.map((e) => e.value),
+  ].join(" ");
+  return pool.match(/0x[0-9a-fA-F]{40}\b/g) ?? [];
+}
 
 interface LensGeometry {
   readonly useLens: boolean;
@@ -146,28 +186,47 @@ interface LensGeometry {
   readonly exitPct: number | null;
   readonly breakPct: number;
   readonly windowLo: number;
+  readonly cautionTickPct: number | null;
+  readonly capTickPct: number | null;
 }
 
 /**
  * Gap Lens geometry in ONE percentage coordinate system shared by the Firn bar, Ice bar, hatched
- * gap and <DimensionLine>. For spreads under 15% the axis is broken at the left and the visible
- * window is a share of the mark: a fixed 500 bps up to 400 bps, then `ceil(1.25 × spread)`. The
- * window is continuous at 400 bps and the drawn gap share (`spread / window`) never decreases as
- * the spread grows, so 41 / 139 / 312 / 401 bps render strictly proportional, monotonic gaps.
+ * gap, policy reference ticks (100 bps caution / 250 bps cap), and <DimensionLine>.
  */
-function computeLens(mark: number, exit: number | null): LensGeometry {
+function computeLens(mark: number, exit: number | null, capBps: number): LensGeometry {
   if (exit === null || !(mark > 0)) {
-    return { useLens: false, markPct: mark > 0 ? 100 : 0, exitPct: null, breakPct: 0, windowLo: 0 };
+    return {
+      useLens: false,
+      markPct: mark > 0 ? 100 : 0,
+      exitPct: null,
+      breakPct: 0,
+      windowLo: 0,
+      cautionTickPct: null,
+      capTickPct: null,
+    };
   }
   const gap = mark - exit;
   const ratio = gap / mark;
   if (gap > 0 && ratio < 0.15) {
     const spreadBps = ratio * 10_000;
-    const windowBps = spreadBps <= 400 ? 500 : Math.ceil(spreadBps * 1.25);
+    const windowBps = Math.max(capBps + 100, spreadBps <= 400 ? 500 : Math.ceil(spreadBps * 1.25));
     const lo = Math.max(0, mark * (1 - windowBps / 10_000));
     const breakPct = 6;
     const toPct = (v: number) => breakPct + ((v - lo) / (mark - lo)) * (100 - breakPct);
-    return { useLens: true, markPct: 100, exitPct: toPct(exit), breakPct, windowLo: lo };
+    const cautionVal = mark * (1 - RISK_THRESHOLDS.spreadCautionBps / 10_000);
+    const capVal = mark * (1 - capBps / 10_000);
+    const cautionTickPct = cautionVal > lo ? toPct(cautionVal) : null;
+    const capTickPct = capVal > lo ? toPct(capVal) : null;
+    return {
+      useLens: true,
+      markPct: 100,
+      exitPct: toPct(exit),
+      breakPct,
+      windowLo: lo,
+      cautionTickPct,
+      capTickPct,
+    };
   }
   const max = Math.max(mark, exit, 1);
   return {
@@ -176,6 +235,8 @@ function computeLens(mark: number, exit: number | null): LensGeometry {
     exitPct: (Math.max(0, exit) / max) * 100,
     breakPct: 0,
     windowLo: 0,
+    cautionTickPct: null,
+    capTickPct: null,
   };
 }
 
@@ -309,15 +370,20 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
         review
           ? {
               success: review.passed,
+              signable: review.signable,
+              isPreviewOnly,
+              simulationMode: review.simulationMode,
+              confirmationTier: review.verdictTier,
               riskAlerts: review.riskAlerts,
               unwindOutcome: review.unwindOutcome,
               markOutcome: review.markOutcome,
               certificateExpiresAtUnixSecs: review.certificateExpiresAtUnixSecs,
               absoluteValueBase: review.absoluteValueBase,
-              highValueThresholdBase: HIGH_VALUE_THRESHOLD_BASE,
+              highValueThresholdBase: RISK_THRESHOLDS.highValueBase,
             }
           : {
               success: false,
+              signable: false,
               riskAlerts: [],
               unwindOutcome: "unpriced",
               markOutcome: "unpriced",
@@ -325,7 +391,7 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
             },
         nowUnixSecs,
       ),
-    [review, nowUnixSecs],
+    [review, isPreviewOnly, nowUnixSecs],
   );
 
   const expiresAt = review?.certificateExpiresAtUnixSecs ?? null;
@@ -394,6 +460,15 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
       : null;
   const sealed = sealedForReview && exportGateOpen ? sealedForReview : null;
   const sealedButWithdrawn = sealedForReview !== null && sealed === null;
+  const clipboardFallbackForReview =
+    exportState.kind === "clipboard_fallback" &&
+    currentExportKey !== null &&
+    exportState.key === currentExportKey
+      ? exportState
+      : null;
+  const clipboardFallback =
+    clipboardFallbackForReview && exportGateOpen ? clipboardFallbackForReview : null;
+  const verifiedPayloadPanel = sealed ?? clipboardFallback;
   const exportError =
     exportState.kind === "error" && exportState.key === currentExportKey ? exportState : null;
 
@@ -440,7 +515,7 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
     }
     const key = currentExportKey;
     if (
-      exportState.kind === "sealed" &&
+      (exportState.kind === "sealed" || exportState.kind === "clipboard_fallback") &&
       exportState.key === key &&
       exportState.data.expiresAtUnixSecs === expectedExpiresAt
     ) {
@@ -480,13 +555,11 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
       });
       return null;
     }
-    // Verify echoed certificate expiry matches this review's certificate verbatim before sealing.
+    // Verify echoed certificate expiry matches this review's certificate verbatim before returning.
     if (res.data.expiresAtUnixSecs !== expectedExpiresAt) {
       setExportState({ kind: "error", key, message: t("review.export.invalid") });
       return null;
     }
-    setExportState({ kind: "sealed", key, data: res.data });
-    setJsonOpen(true);
     return res.data;
   }, [
     exportGateOpen,
@@ -507,6 +580,7 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
     const data = await obtainVerifiedPayload();
     if (
       !data ||
+      key === null ||
       expectedExpiresAt === null ||
       data.expiresAtUnixSecs !== expectedExpiresAt ||
       !gateStillOpenFor(key)
@@ -514,10 +588,22 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
       return;
     }
     try {
+      // Await clipboard write BEFORE sealing as "Exported. Sign on your device." (Astra hold #4).
       await navigator.clipboard.writeText(data.json);
+      if (!gateStillOpenFor(key)) return;
+      setExportState({ kind: "sealed", key, data });
+      setJsonOpen(true);
       setExportNotice(t("review.export.copied"));
     } catch {
-      setExportNotice(t("review.export.ready"));
+      if (!gateStillOpenFor(key)) return;
+      setExportState({
+        kind: "clipboard_fallback",
+        key,
+        data,
+        message: t("review.export.clipboardUnavailable"),
+      });
+      setJsonOpen(true);
+      setExportNotice(null);
     }
   }, [exportGateOpen, currentExportKey, review, obtainVerifiedPayload, gateStillOpenFor, t]);
 
@@ -528,6 +614,7 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
     const data = await obtainVerifiedPayload();
     if (
       !data ||
+      key === null ||
       expectedExpiresAt === null ||
       data.expiresAtUnixSecs !== expectedExpiresAt ||
       !gateStillOpenFor(key)
@@ -541,8 +628,36 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
     a.download = `${review.planId.slice(0, 14)}-unsigned-eip1559.json`;
     a.click();
     URL.revokeObjectURL(url);
+    setExportState({ kind: "sealed", key, data });
+    setJsonOpen(true);
     setExportNotice(t("review.export.downloaded"));
   }, [exportGateOpen, currentExportKey, review, obtainVerifiedPayload, gateStillOpenFor, t]);
+
+  const focusDigestConfirmation = useCallback(() => {
+    const el = document.getElementById("approval-digest-input");
+    if (!el) return;
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+    el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "center" });
+    el.focus({ preventScroll: true });
+  }, []);
+
+  const scrollToSealedReceipt = useCallback(() => {
+    const el = document.getElementById("sealed-confirmation");
+    if (!el) return;
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+    el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
+  }, []);
+
+  const [copiedHashKey, setCopiedHashKey] = useState<string | null>(null);
+  const handleCopyText = useCallback(async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedHashKey(key);
+      window.setTimeout(() => setCopiedHashKey((prev) => (prev === key ? null : prev)), 1600);
+    } catch {
+      setCopiedHashKey(null);
+    }
+  }, []);
 
   // Fail-Closed HTTP 503 Offline State
   if (!result.ok) {
@@ -559,13 +674,10 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
   }
 
   const lifecycleLabels: readonly { id: string; key: MessageKey }[] = [
-    { id: "s-compile", key: "step.compile" },
-    { id: "s-resolve", key: "step.resolve" },
-    { id: "s-lower", key: "step.lower" },
     { id: "s-sim", key: "step.simulate" },
-    { id: "s-cert", key: "step.certify" },
-    { id: "s-sign", key: "step.sign" },
-    { id: "s-final", key: "step.final" },
+    { id: "s-review", key: "step.review" },
+    { id: "s-export", key: "step.export" },
+    { id: "s-ext-sign", key: "step.signExternally" },
   ];
 
   // Honest Empty State before any simulation has run (ghosted lifecycle strip)
@@ -588,51 +700,95 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
   }
 
   const ccy = review.baseCurrency;
+  const hasJointQuote = review.hasJointQuote !== false && review.jointRealizableBase !== null;
+  const jointUnavailable = unwindMode === "joint" && !hasJointQuote;
   const activeRealizableBase =
-    unwindMode === "joint" ? review.jointRealizableBase : review.swapRealizableBase;
+    unwindMode === "joint" && hasJointQuote ? review.jointRealizableBase : review.swapRealizableBase;
+  const activeBasisLabel =
+    unwindMode === "joint" && hasJointQuote ? t("review.jointUnwind") : t("review.soloUnwind");
   const markNum = Number(review.onchainMarkBase ?? "0");
+  const soloExitNum = review.swapRealizableBase !== null ? Number(review.swapRealizableBase) : null;
   const exitNum = activeRealizableBase !== null ? Number(activeRealizableBase) : null;
-  const lens = computeLens(markNum, exitNum);
+  const jointDelta =
+    unwindMode === "joint" && hasJointQuote && exitNum !== null && soloExitNum !== null
+      ? exitNum - soloExitNum
+      : 0;
+  // Reconcile gap amount and bps to the active basis (Solo vs. Joint) everywhere on Review Desk.
+  // When computing bps client-side, use policy-boundary upward ceiling integer rounding matching
+  // `hpm-kernel/src/risk_guards.rs:105` so UI never understates spread (e.g. 138 vs 139 bps).
+  const activeGapBase: string | null =
+    exitNum !== null && review.onchainMarkBase !== null
+      ? (unwindMode === "solo" || jointUnavailable) && review.inefficiencyGapBase !== null
+        ? review.inefficiencyGapBase
+        : (exitNum - markNum).toFixed(2)
+      : null;
+  const activeGapBps: number | null =
+    exitNum !== null && markNum > 0
+      ? (unwindMode === "solo" || jointUnavailable) && review.inefficiencyGapBps !== null
+        ? review.inefficiencyGapBps
+        : computeCeilBpsFromDecimals(review.onchainMarkBase, activeRealizableBase)
+      : null;
+  const effectiveCapBps = review.mandateCapBps ?? RISK_THRESHOLDS.spreadCapBps;
+  const effectiveCapLabel =
+    review.mandateCapBps != null
+      ? `${formatInteger(effectiveCapBps, locale)} ${t("review.gapPolicyMandateCap")}`
+      : t("review.gapPolicyCap");
+  const lens = computeLens(markNum, exitNum, effectiveCapBps);
 
   const pinnedBlocksDisplay =
     review.pinnedBlocks.length > 0
       ? formatBlockPinList(review.pinnedBlocks, locale)
       : review.backendLabel;
 
-  // Lifecycle: exactly one current step; the sealed export advances Sign ✓ → Final.
-  const signState: StatusGlyphState = sealed
-    ? "final-sealed"
-    : verdict.isHazardSlab || isExpired || verdict.code === "simulation_reverted"
-      ? "failed"
-      : isPreviewOffline
-        ? "skipped"
-        : requiresDigestConfirmation && !digestMatched
-          ? "awaiting-approval"
-          : "live";
+  // Truthful 4-stage lifecycle: Simulate -> Review -> Export -> Sign externally.
+  // Local export completes Export and parks Sign externally at awaiting-approval (NEVER done!).
   const stepStates: Record<string, StatusGlyphState> = {
-    "s-cert": verdict.isHazardSlab
-      ? "critical"
-      : isExpired
-        ? "caution"
-        : verdict.code === "simulation_reverted"
-          ? "failed"
-          : isPreviewOffline
+    "s-sim":
+      verdict.code === "simulation_reverted"
+        ? "failed"
+        : isExpired
+          ? "caution"
+          : "final-sealed",
+    "s-review":
+      verdict.code === "simulation_reverted"
+        ? "not-started"
+        : verdict.isHazardSlab
+          ? "critical"
+          : isExpired
             ? "skipped"
-            : "final-sealed",
-    "s-sign": signState,
-    "s-final": sealed ? "awaiting-approval" : "not-started",
+            : isPreviewOnly || verdict.code === "not_signable"
+              ? "caution"
+              : requiresDigestConfirmation && !digestMatched && !sealed
+                ? "caution"
+                : "final-sealed",
+    "s-export": sealed
+      ? "final-sealed"
+      : verdict.code === "simulation_reverted"
+        ? "not-started"
+        : verdict.isHazardSlab || isExpired || verdict.code === "not_signable"
+          ? "failed"
+          : isPreviewOnly
+            ? "skipped"
+            : requiresDigestConfirmation && !digestMatched
+              ? "awaiting-approval"
+              : "live",
+    "s-ext-sign": sealed ? "awaiting-approval" : "not-started",
   };
   const stepItems: readonly StepItem[] = lifecycleLabels.map((s) => ({
     id: s.id,
     label: t(s.key),
-    state: stepStates[s.id] ?? "final-sealed",
+    state: stepStates[s.id] ?? "not-started",
   }));
 
   const verdictLead = (() => {
-    if (isPreviewOffline && !verdict.isHazardSlab) return t("review.verdict.previewOffline");
+    if (sealed) return t("review.verdict.exported");
     switch (verdict.code) {
       case "critical_blocked":
         return t("review.verdict.critical");
+      case "preview_only":
+        return t("review.verdict.previewOffline");
+      case "not_signable":
+        return t("review.verdict.notSignable");
       case "cautions_or_high_value":
         return t("review.verdict.cautions");
       case "exit_incomplete":
@@ -649,7 +805,9 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
   })();
 
   const verdictContext = (() => {
-    if (isPreviewOffline) return t("review.context.previewOffline");
+    if (sealed) return t("review.context.exported");
+    if (verdict.code === "preview_only") return t("review.context.previewOffline");
+    if (verdict.code === "not_signable") return t("review.context.notSignable");
     if (verdict.code === "certificate_expired") return t("review.context.expired");
     if (verdict.code === "simulation_reverted") return t("review.context.reverted");
     if (verdict.code === "exit_incomplete") {
@@ -658,12 +816,10 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
     }
     const exitText = formatDecimalString(activeRealizableBase ?? "0", { locale });
     const gasText = formatDecimalString(review.gasBreakdown.totalFeeBase, { locale });
-    // The backend reports whole basis points: never invent a decimal ("41 bps", not "41.0 bps").
+    // Whole basis points matching active Solo / Joint basis ("41 bps" / "26 bps").
     const gapText =
-      review.inefficiencyGapBps !== null
-        ? formatBps(review.inefficiencyGapBps, locale, { decimals: 0 })
-        : "—";
-    return `${t("review.context.net")} ${exitText} ${ccy} ${t("review.context.realizableAfter")} ${gasText} ${ccy} ${t("review.context.gas")}; ${gapText} ${t("review.context.spread")}.`;
+      activeGapBps !== null ? formatBps(activeGapBps, locale, { decimals: 0 }) : "—";
+    return `${t("review.context.net")} ${exitText} ${ccy} ${t("review.context.realizableAfter")} ${gasText} ${ccy} ${t("review.context.gas")}; ${gapText} ${t("review.context.spread")} (${activeBasisLabel}).`;
   })();
 
   const cautionReasons: string[] = [];
@@ -672,7 +828,7 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
       if (!alert.blocks_approval && alert.severity === "warning") cautionReasons.push(alert.summary);
     }
     if (verdict.code === "exit_incomplete") cautionReasons.push(t("review.caution.exitIncomplete"));
-    if (review.absoluteValueBase >= HIGH_VALUE_THRESHOLD_BASE) {
+    if (review.absoluteValueBase >= RISK_THRESHOLDS.highValueBase) {
       cautionReasons.push(
         `${t("review.caution.highValue")} (${formatDecimalString(review.absoluteValueBase.toFixed(2), { locale })} ${ccy})`,
       );
@@ -721,22 +877,57 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
       });
     }
   }
+  if (unwindMode === "joint" && Math.abs(jointDelta) >= 0.01) {
+    waterfallSteps.push({
+      id: "joint-netting",
+      label: t("review.bridge.jointNetting"),
+      note: `${t("review.bridge.jointNettingNote")} ${formatDecimalString(jointDelta.toFixed(2), { locale, signed: true })} ${ccy}`,
+      delta: jointDelta,
+      tone: jointDelta > 0 ? "gain" : "cost",
+      testId: "bridge-joint-netting-row",
+      value: <Amount value={jointDelta.toFixed(2)} signed className="type-body-sm" />,
+    });
+  }
+
+  // Reconcile Sankey values with active basis (Solo vs. Joint)
+  const activeFriction = exitNum !== null ? Math.max(0, markNum - exitNum) : 0;
+  const activeSankeyNodes = review.sankeyNodes.map((n) => {
+    if (n.kind === "leakage") {
+      return { ...n, markValue: activeFriction, exitValue: activeFriction };
+    }
+    if (n.kind === "intermediate" || n.kind === "output") {
+      return { ...n, exitValue: exitNum !== null ? Math.max(0, exitNum) : n.exitValue };
+    }
+    return n;
+  });
+  const activeSankeyLinks = review.sankeyLinks.map((link) => {
+    if (link.isLeakage) {
+      return { ...link, markValue: activeFriction, exitValue: activeFriction };
+    }
+    if (link.target === "sk-out") {
+      return { ...link, exitValue: exitNum !== null ? Math.max(0, exitNum) : link.exitValue };
+    }
+    return link;
+  });
 
   const blockingAlerts = review.riskAlerts.filter((a) => a.blocks_approval);
   const blockingAlert = blockingAlerts[0];
+  const blockingAlertAddrs = blockingAlert ? collectAlertAddresses(blockingAlert) : [];
   const consequenceSentence = `Exports unsigned ExecutionId ${truncateAddress(review.executionId)} for plan ${truncateAddress(review.planId)} (${activeRealizableBase ?? "exit unavailable"} ${ccy} realizable) after a verified POST /v1/execute.`;
 
-  const railStatus: { state: StatusGlyphState; key: MessageKey } = isPreviewOnly
-    ? { state: "skipped", key: "review.cert.preview" }
-    : verdict.isHazardSlab
-      ? { state: "critical", key: "review.cert.blocked" }
-      : isExpired
-        ? { state: "failed", key: "review.cert.expired" }
-        : verdict.code === "simulation_reverted" || !review.signable
-          ? { state: "failed", key: "review.cert.blocked" }
-          : requiresDigestConfirmation && !digestMatched
-            ? { state: "caution", key: "review.cert.caution" }
-            : { state: "final-sealed", key: "review.cert.certified" };
+  const railStatus: { state: StatusGlyphState; key: MessageKey } = sealed
+    ? { state: "final-sealed", key: "review.cert.exported" }
+    : isPreviewOnly
+      ? { state: "skipped", key: "review.cert.preview" }
+      : verdict.isHazardSlab
+        ? { state: "critical", key: "review.cert.blocked" }
+        : isExpired
+          ? { state: "failed", key: "review.cert.expired" }
+          : verdict.code === "simulation_reverted" || !review.signable
+            ? { state: "failed", key: "review.cert.blocked" }
+            : requiresDigestConfirmation && !digestMatched
+              ? { state: "caution", key: "review.cert.caution" }
+              : { state: "final-sealed", key: "review.cert.certified" };
 
   const ttlAnnouncement = verdict.isHazardSlab
     ? ""
@@ -794,25 +985,29 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
   const guardsPassed = review.guards.filter((g) => g.status === "pass").length;
 
   const unlimitedLabel = t("review.hazard.unlimited");
-  const evidenceValue = (raw: string): string => {
+  const evidenceValue = (raw: string, knownAddrs: readonly string[] = []): string => {
     if (isUint256Max(raw)) return unlimitedLabel;
     if (raw === "true") return t("review.hazard.yes");
     if (raw === "false") return t("review.hazard.no");
-    return humanizeUint256Max(raw, unlimitedLabel).replace(/\s->\s/g, " → ");
+    return normalizeAddressesEip55(
+      humanizeUint256Max(raw, unlimitedLabel).replace(/\s->\s/g, " → "),
+      knownAddrs,
+    );
   };
 
   const decodedCallRows = (alert: RiskAlertItem): HairlineRow[] => {
     if (!alert.decodedCall) return [];
+    const addrs = collectAlertAddresses(alert);
     const parts = splitDecodedCall(alert.decodedCall);
     if (!parts) {
-      return [{ id: "call", term: t("review.hazard.function"), detail: evidenceValue(alert.decodedCall), mono: true }];
+      return [{ id: "call", term: t("review.hazard.function"), detail: evidenceValue(alert.decodedCall, addrs), mono: true }];
     }
     return [
       { id: "fn", term: t("review.hazard.function"), detail: parts.fn, mono: true },
       ...parts.args.map((arg, idx) => ({
         id: `arg-${idx}`,
         term: arg.key ?? `${t("review.hazard.argument")} ${idx + 1}`,
-        detail: evidenceValue(arg.value),
+        detail: evidenceValue(arg.value, addrs),
         mono: !isUint256Max(arg.value),
         tone: isUint256Max(arg.value) ? ("garnet" as const) : ("default" as const),
       })),
@@ -821,13 +1016,15 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
 
   const stateDiffRows = (alert: RiskAlertItem): HairlineRow[] => {
     if (!alert.stateDiff) return [];
+    const addrs = collectAlertAddresses(alert);
     return alert.stateDiff
       .split(/\n|;\s*/)
       .map((line) => line.trim())
       .filter(Boolean)
       .map((line, idx) => {
         const sep = line.lastIndexOf("]: ") >= 0 ? line.lastIndexOf("]: ") + 1 : line.indexOf(": ");
-        const term = sep > 0 ? line.slice(0, sep) : `${t("review.hazard.stateDiff")} ${idx + 1}`;
+        const rawTerm = sep > 0 ? line.slice(0, sep) : `${t("review.hazard.stateDiff")} ${idx + 1}`;
+        const term = normalizeAddressesEip55(rawTerm, addrs);
         const detail = sep > 0 ? line.slice(sep + 1).replace(/^:\s*/, "") : line;
         return {
           id: `diff-${idx}`,
@@ -836,20 +1033,22 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
               {wrapAtBrackets(term)}
             </span>
           ),
-          detail: evidenceValue(detail),
+          detail: evidenceValue(detail, addrs),
           tone: "garnet" as const,
         };
       });
   };
 
-  const evidenceRows = (alert: RiskAlertItem): HairlineRow[] =>
-    alert.evidence.map((row) => ({
+  const evidenceRows = (alert: RiskAlertItem): HairlineRow[] => {
+    const addrs = collectAlertAddresses(alert);
+    return alert.evidence.map((row) => ({
       id: row.key,
       term: humanizeIdentifier(row.key),
-      detail: evidenceValue(row.value),
+      detail: evidenceValue(row.value, addrs),
       mono: !isUint256Max(row.value) && /^0x|^\d{6,}|:/.test(row.value),
       tone: isUint256Max(row.value) ? ("garnet" as const) : ("default" as const),
     }));
+  };
 
   const scoreStepHref = blockingAlert
     ? `/score?step=${encodeURIComponent(blockingAlert.stepRef)}`
@@ -865,11 +1064,12 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
       {verdict.isHazardSlab && blockingAlert ? (
         <HazardSlab
           title={t("review.verdict.critical")}
-          summary={blockingAlert.summary}
+          summary={normalizeAddressesEip55(blockingAlert.summary, blockingAlertAddrs)}
           counterfactualLabel={t("review.hazardCounterfactual")}
-          counterfactualDetail={
-            blockingAlert.counterfactual ?? t("review.hazard.fallbackCounterfactual")
-          }
+          counterfactualDetail={normalizeAddressesEip55(
+            blockingAlert.counterfactual ?? t("review.hazard.fallbackCounterfactual"),
+            blockingAlertAddrs,
+          )}
         >
           {(() => {
             const callRows = decodedCallRows(blockingAlert);
@@ -938,11 +1138,11 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
         </HazardSlab>
       ) : (
         <VerdictHeroBand
-          tone={verdict.code === "ready_to_sign" && !isPreviewOnly ? "glacier" : "caution"}
-          sealed={verdict.code === "ready_to_sign" && !isPreviewOnly}
-          sealKey={review.planId}
+          tone={(verdict.code === "ready_to_sign" || Boolean(sealed)) && !isPreviewOnly ? "glacier" : "caution"}
+          sealed={(verdict.code === "ready_to_sign" || Boolean(sealed)) && !isPreviewOnly}
+          sealKey={sealed ? `${review.planId}-sealed` : review.planId}
           glyph={
-            isExpired || verdict.code === "simulation_reverted"
+            isExpired || verdict.code === "simulation_reverted" || verdict.code === "not_signable"
               ? "failed"
               : isPreviewOnly
                 ? "skipped"
@@ -951,7 +1151,7 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
           headline={verdictLead}
           summary={verdictContext}
           reasonsSlot={
-            cautionReasons.length > 0 && !isExpired && !isPreviewOffline ? (
+            !sealed && cautionReasons.length > 0 && !isExpired && !isPreviewOnly ? (
               <div className="space-y-2 pt-1" data-testid="caution-reasons">
                 <p className="type-caption font-medium text-ink-2">
                   {t("review.caution.reasonsLabel")}
@@ -964,7 +1164,7 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
                     </li>
                   ))}
                 </ul>
-                {requiresDigestConfirmation && (
+                {requiresDigestConfirmation && !digestMatched && (
                   <p className="type-caption text-ink-2">{t("review.caution.digestHint")}</p>
                 )}
               </div>
@@ -974,7 +1174,7 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 type-caption">
               <span
                 className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 ${
-                  verdict.code === "ready_to_sign" && !isPreviewOnly
+                  (verdict.code === "ready_to_sign" || Boolean(sealed)) && !isPreviewOnly
                     ? "bg-on-glacier/15 text-on-glacier border border-on-glacier/25"
                     : "bg-well text-ink border border-rule"
                 }`}
@@ -985,14 +1185,15 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
               <span
                 data-testid="hero-block-anchor"
                 data-ui-number="true"
-                className={verdict.code === "ready_to_sign" && !isPreviewOnly ? "text-on-glacier/90" : "text-ink-2"}
+                className={(verdict.code === "ready_to_sign" || Boolean(sealed)) && !isPreviewOnly ? "text-on-glacier/90" : "text-ink-2"}
               >
-                {t("review.pinnedAt")}{" "}
+                {locale === "de-CH" ? `${t("review.pinnedAt")} · ` : `${t("review.pinnedAt")} `}
                 {review.pinnedBlocks.length > 0
                   ? review.pinnedBlocks.map((b, idx) => (
                       <React.Fragment key={`${b.chain}-${b.number}`}>
                         {idx > 0 && " · "}
-                        {b.chain} <span className="type-hash">#{formatInteger(b.number, locale)}</span>
+                        {locale === "de-CH" ? `${b.chain}-Block ` : `${b.chain} `}
+                        <span className="type-hash">#{formatInteger(b.number, locale)}</span>
                       </React.Fragment>
                     ))
                   : review.backendLabel}
@@ -1008,6 +1209,19 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
               >
                 {t("review.resimulate")}
               </Link>
+            ) : !sealed &&
+              requiresDigestConfirmation &&
+              !digestMatched &&
+              !isPreviewOnly &&
+              verdict.canSign ? (
+              <button
+                type="button"
+                data-testid="caution-confirm-digest-btn"
+                onClick={focusDigestConfirmation}
+                className="firn-pill-cta px-4 py-2 type-body-sm min-h-10"
+              >
+                {t("review.caution.reviewAndConfirm")}
+              </button>
             ) : undefined
           }
         />
@@ -1104,11 +1318,19 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
                       </div>
                     </div>
 
-                    {/* Ice row: realizable unwind + hatched exit gap (same coordinates) */}
+                    {/* Ice row: realizable unwind + hatched exit gap + policy reference ticks (same coordinates) */}
                     <div className="space-y-1.5" data-slot="dual-val-row">
-                      <div className="flex items-baseline justify-between gap-2">
-                        <span className="type-body-sm font-medium text-ink">
-                          {unwindMode === "joint" ? t("review.jointUnwind") : t("review.iceExitLabel")}
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <span className="inline-flex items-baseline gap-2">
+                          <span className="type-body-sm font-medium text-ink">
+                            {t("review.iceExitLabel")}
+                          </span>
+                          <span
+                            data-testid="active-basis-badge"
+                            className="rounded-full border border-rule bg-well px-2 py-0.5 type-caption text-ink-2"
+                          >
+                            {activeBasisLabel}
+                          </span>
                         </span>
                         <Amount
                           value={activeRealizableBase}
@@ -1127,7 +1349,7 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
                       <div
                         className="relative h-7"
                         role="img"
-                        aria-label={`${t("review.realizableExit")}: ${activeRealizableBase ?? t("fin.exitUnavailable")}`}
+                        aria-label={`${t("review.realizableExit")} (${activeBasisLabel}): ${activeRealizableBase ?? t("fin.exitUnavailable")}`}
                       >
                         {lens.exitPct !== null ? (
                           <>
@@ -1145,6 +1367,22 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
                                 }}
                               />
                             )}
+                            {lens.capTickPct !== null && (
+                              <span
+                                aria-hidden="true"
+                                title={effectiveCapLabel}
+                                className="absolute inset-y-0 w-px border-s border-dashed border-garnet-ink pointer-events-none"
+                                style={{ insetInlineStart: `${lens.capTickPct}%` }}
+                              />
+                            )}
+                            {lens.cautionTickPct !== null && (
+                              <span
+                                aria-hidden="true"
+                                title={t("review.gapPolicyCaution")}
+                                className="absolute inset-y-0 w-px border-s border-dashed border-saffron-ink pointer-events-none"
+                                style={{ insetInlineStart: `${lens.cautionTickPct}%` }}
+                              />
+                            )}
                             {lens.useLens && <AxisBreak atPct={lens.breakPct} />}
                           </>
                         ) : (
@@ -1155,27 +1393,56 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
                           </span>
                         )}
                       </div>
+                      {lens.useLens && (lens.cautionTickPct !== null || lens.capTickPct !== null) && (
+                        <div
+                          data-testid="gap-policy-ticks"
+                          className="relative h-4 w-full type-caption"
+                          aria-hidden="true"
+                        >
+                          {lens.capTickPct !== null && (
+                            <span
+                              className="absolute top-0 -translate-x-1/2 whitespace-nowrap text-garnet-ink"
+                              style={{ insetInlineStart: `${lens.capTickPct}%` }}
+                            >
+                              {effectiveCapLabel}
+                            </span>
+                          )}
+                          {lens.cautionTickPct !== null && (
+                            <span
+                              className="absolute top-0 -translate-x-1/2 whitespace-nowrap text-saffron-ink"
+                              style={{ insetInlineStart: `${lens.cautionTickPct}%` }}
+                            >
+                              {t("review.gapPolicyCaution")}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {jointUnavailable && (
+                        <p className="type-caption text-ink-2" data-testid="joint-unavailable-note">
+                          {t("review.jointUnavailableNote")}
+                        </p>
+                      )}
                     </div>
 
                     <DimensionLine
                       startPct={lens.exitPct ?? 0}
                       endPct={lens.markPct}
                       label={
-                        review.inefficiencyGapBase && review.inefficiencyGapBps !== null
-                          ? `${t("review.inefficiencyGap")}: ${formatDecimalString(review.inefficiencyGapBase, { locale, signed: true })} ${ccy} (${formatBps(review.inefficiencyGapBps, locale, { decimals: 0 })})`
+                        activeGapBase && activeGapBps !== null
+                          ? `${t("review.inefficiencyGap")} (${activeBasisLabel}): ${formatDecimalString(activeGapBase, { locale, signed: true })} ${ccy} (${formatBps(activeGapBps, locale, { decimals: 0 })})`
                           : `${t("review.inefficiencyGap")}: ${t("fin.exitUnavailable")}`
                       }
                     />
                   </div>
 
-                  {/* Proceeds Bridge: signed floating waterfall on hairline rows */}
+                  {/* Proceeds Bridge: signed floating waterfall on hairline rows, always closing to active exit */}
                   <section aria-labelledby="review-bridge" className="space-y-3">
                     <div className="flex items-baseline justify-between gap-2">
                       <h3 id="review-bridge" className="type-body-medium text-ink">
                         {t("review.proceedsBridge")}
                       </h3>
                       <span className="type-caption text-ink-3">
-                        {ccy} · {t("review.localRevm")}
+                        {ccy} · {activeBasisLabel} · {t("review.localRevm")}
                       </span>
                     </div>
                     <HairlineWaterfall
@@ -1190,12 +1457,13 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
                         />
                       }
                       steps={waterfallSteps}
-                      closeLabel={t("review.bridge.net")}
+                      closeLabel={`${t("review.bridge.net")} (${activeBasisLabel})`}
                       closeValue={
                         <Amount
-                          value={review.swapRealizableBase}
+                          value={activeRealizableBase}
                           denom={ccy}
                           outcome={review.unwindOutcome}
+                          data-testid="bridge-close-amount"
                           className="type-body-medium"
                         />
                       }
@@ -1223,12 +1491,12 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
                     {(() => {
                       const colX = { 0: 24, 1: 290, 2: 556 } as const;
                       const nodeRects = new Map<string, { x: number; y: number; w: number; h: number }>();
-                      const byCol: Record<0 | 1 | 2, (typeof review.sankeyNodes)[number][]> = {
+                      const byCol: Record<0 | 1 | 2, (typeof activeSankeyNodes)[number][]> = {
                         0: [],
                         1: [],
                         2: [],
                       };
-                      for (const n of review.sankeyNodes) byCol[n.column].push(n);
+                      for (const n of activeSankeyNodes) byCol[n.column].push(n);
                       ([0, 1, 2] as const).forEach((col) => {
                         let cursorY = 44;
                         byCol[col].forEach((n) => {
@@ -1248,7 +1516,7 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
                             : fallback;
                       return (
                         <>
-                          {review.sankeyLinks.map((link) => {
+                          {activeSankeyLinks.map((link) => {
                             const src = nodeRects.get(link.source);
                             const dst = nodeRects.get(link.target);
                             if (!src || !dst) return null;
@@ -1277,7 +1545,7 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
                               </g>
                             );
                           })}
-                          {review.sankeyNodes.map((n) => {
+                          {activeSankeyNodes.map((n) => {
                             const r = nodeRects.get(n.id);
                             if (!r) return null;
                             const isDimmed = hoveredSankeyNode !== null && hoveredSankeyNode !== n.id;
@@ -1322,7 +1590,11 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
               )}
             </EditorialSheet>
             <MuseumLabel
-              finding={comparatorTab === "sankey" ? t("review.sankeyCaptionLead") : t("review.firnCaptionLead")}
+              finding={
+                comparatorTab === "sankey"
+                  ? t("review.sankeyCaptionLead")
+                  : `${t("review.firnCaptionLead")} (${activeBasisLabel}${activeGapBase && activeGapBps !== null ? ` · ${formatDecimalString(activeGapBase, { locale, signed: true })} ${ccy} / ${formatBps(activeGapBps, locale, { decimals: 0 })}` : ""})`
+              }
               detail={comparatorTab === "sankey" ? t("review.sankeyCaptionBody") : t("review.firnCaptionBody")}
             />
           </figure>
@@ -1496,71 +1768,352 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
               </span>
             </div>
 
-            {/* Certificate: hairline row + proportional TTL bar (no nested box) */}
-            <div
-              data-testid="certificate-expiry-box"
-              className={`space-y-2 border-t pt-3.5 ${
-                isExpired && ttlVisible
-                  ? "border-garnet-ink"
-                  : isExpiringSoon
-                    ? "border-saffron-ink"
-                    : "border-rule"
-              }`}
-            >
-              <dl>
-                <div className="flex items-baseline justify-between gap-2">
-                  <dt className="type-body-sm text-ink-2">{t("review.certificate")}</dt>
-                  <dd>
-                    <time
-                      data-testid="certificate-countdown-time"
-                      dateTime={expiresAt && ttlVisible ? new Date(expiresAt * 1000).toISOString() : undefined}
-                      className={`type-body-sm tabular-nums font-medium ${
-                        isExpired && ttlVisible ? "text-garnet-ink" : isExpiringSoon ? "text-saffron-ink" : "text-ink-2"
-                      }`}
-                    >
-                      {countdownText}
-                    </time>
-                  </dd>
-                </div>
-              </dl>
-              {/* TTL meter: recessed well + hairline track, high-contrast fill; absent when no
-                  certificate applies (Hazard, preview, no expiry). */}
-              {ttlVisible && remainingSecs !== null && !isPreviewOnly && (
-                <div
-                  role="meter"
-                  data-testid="certificate-ttl-meter"
-                  aria-label={t("review.cert.ttlLabel")}
-                  aria-valuemin={0}
-                  aria-valuemax={totalTtlSecs}
-                  aria-valuenow={remainingSecs}
-                  aria-valuetext={countdownText}
-                  className="firn-ttl-track"
-                >
-                  <div
-                    className="firn-ttl-fill"
-                    data-tone={isExpired ? "expired" : isExpiringSoon ? "warn" : "rest"}
-                    style={{ width: `${Math.round(remainingRatio * 100)}%` }}
+            {/* Peak-end: once exported (or verified with clipboard fallback), promote the summary to the TOP of the Sign Rail! */}
+            {verifiedPayloadPanel && (
+              <section
+                id="sealed-confirmation"
+                data-testid={sealed ? "sealed-confirmation" : "clipboard-fallback-panel"}
+                aria-labelledby="sealed-title"
+                className="space-y-4 border-t border-rule pt-4"
+              >
+                <div className="flex items-center gap-2">
+                  <StatusGlyph
+                    state={sealed ? "final-sealed" : "caution"}
+                    size={16}
+                    decorative
                   />
+                  <h3 id="sealed-title" className="type-body-medium text-ink">
+                    {sealed ? t("review.sealed.title") : t("review.sealed.fallbackTitle")}
+                  </h3>
                 </div>
-              )}
-              {ttlVisible && expiresAt !== null && !isExpired && (
-                <p className={`type-caption ${isExpiringSoon ? "text-saffron-ink" : "text-ink-3"}`}>
-                  {isExpiringSoon
-                    ? t("review.expirySoonWarning")
-                    : `${t("review.expiresAt")} ${formatUtcTimeOnly(expiresAt)}`}
-                </p>
-              )}
-              <p className="sr-only" role="status" aria-live="polite" data-testid="ttl-live-region">
-                {ttlAnnouncement}
-              </p>
-            </div>
+                {clipboardFallback ? (
+                  <p
+                    role="alert"
+                    data-testid="clipboard-fallback-alert"
+                    className="rounded-lg border border-saffron-ink bg-saffron-wash px-3 py-2 type-caption font-medium text-saffron-ink"
+                  >
+                    {clipboardFallback.message}
+                  </p>
+                ) : (
+                  <p className="type-body-sm text-ink-2">{t("review.sealed.hwInstruction")}</p>
+                )}
 
-            {/* Decision-critical figures (all in --ink AAA) */}
-            <dl className="space-y-2.5 type-body-sm">
+                {/* Decoded per-transaction hardware verification summary FIRST (above raw JSON) */}
+                {verifiedPayloadPanel.data.txSummaries.map((tx, txIdx) => {
+                  const { prefix: hashPrefix, groups: hashGroups } = digestGroups(tx.signingHash);
+                  const tailStart = hashGroups.join("").length - 6;
+                  let cursor = 0;
+                  const chainLabel = formatChainLabelFromId(tx.chainId);
+                  const maxTotalFeeWei = computeMaxTotalFeeWei(tx.gasLimit, tx.maxFeePerGasWei);
+                  const renderGroupedAddress = (addr: string, testId?: string) => {
+                    const body = addr.startsWith("0x") ? addr.slice(2) : addr;
+                    const chunks = body.match(/.{1,4}/g) ?? [body];
+                    return (
+                      <dd
+                        className="flex flex-wrap gap-x-1.5 gap-y-0.5 type-hash text-ink-2"
+                        aria-label={addr}
+                        data-testid={testId}
+                      >
+                        {chunks.map((chunk, cIdx) => {
+                          const isEdge = cIdx === 0 || cIdx === chunks.length - 1;
+                          return (
+                            <span
+                              key={`${cIdx}-${chunk}`}
+                              className={`whitespace-nowrap ${isEdge ? "font-medium text-ink" : ""}`}
+                            >
+                              {cIdx === 0 && addr.startsWith("0x") ? "0x" : ""}
+                              {chunk}
+                            </span>
+                          );
+                        })}
+                      </dd>
+                    );
+                  };
+                  return (
+                    <div
+                      key={`${tx.txIndex}-${tx.signingHash}`}
+                      data-testid="sealed-tx-summary"
+                      className="space-y-2 border-t border-rule pt-3"
+                    >
+                      {verifiedPayloadPanel.data.txSummaries.length > 1 && (
+                        <div className="type-caption font-medium text-ink-2" data-ui-number="true">
+                          {t("review.sealed.txHeading")} #{txIdx + 1}
+                        </div>
+                      )}
+                      <dl className="divide-y divide-rule type-caption">
+                        <div className="flex items-baseline justify-between gap-3 py-1.5">
+                          <dt className="text-ink-2 shrink-0">{t("review.sealed.txChain")}</dt>
+                          <dd className="text-ink font-medium text-end" data-ui-number="true">
+                            {chainLabel}
+                          </dd>
+                        </div>
+                        {tx.from && (
+                          <div className="space-y-1 py-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <dt className="text-ink-2">{t("review.sealed.txFrom")}</dt>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyText(`from-${txIdx}`, tx.from ?? "")}
+                                className="type-caption text-ink-2 hover:text-ink"
+                              >
+                                {copiedHashKey === `from-${txIdx}` ? t("fin.copied") : t("fin.copy")}
+                              </button>
+                            </div>
+                            {renderGroupedAddress(tx.from, "sealed-tx-from")}
+                          </div>
+                        )}
+                        <div className="space-y-1 py-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <dt className="text-ink-2">{t("review.sealed.txTo")}</dt>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyText(`to-${txIdx}`, tx.to)}
+                              className="type-caption text-ink-2 hover:text-ink"
+                            >
+                              {copiedHashKey === `to-${txIdx}` ? t("fin.copied") : t("fin.copy")}
+                            </button>
+                          </div>
+                          {renderGroupedAddress(tx.to, "sealed-tx-to")}
+                        </div>
+                        <div className="flex items-baseline justify-between gap-3 py-1.5">
+                          <dt className="text-ink-2 shrink-0">{t("review.sealed.txNonce")}</dt>
+                          <dd className="type-hash text-ink" data-ui-number="true">
+                            {Number.isSafeInteger(Number(tx.nonce))
+                              ? formatInteger(Number(tx.nonce), locale)
+                              : tx.nonce}
+                          </dd>
+                        </div>
+                        <div className="flex items-baseline justify-between gap-3 py-1.5">
+                          <dt className="text-ink-2 shrink-0">{t("review.sealed.txValue")}</dt>
+                          <dd className="type-hash text-ink text-end" data-ui-number="true" data-testid="sealed-tx-value">
+                            {formatWeiToEth(tx.valueWei)}
+                          </dd>
+                        </div>
+                        <div className="space-y-0.5 py-1.5">
+                          <div className="flex items-baseline justify-between gap-3">
+                            <dt className="text-ink-2 shrink-0">{t("review.sealed.txMaxTotalFee")}</dt>
+                            <dd className="type-hash text-ink text-end" data-ui-number="true" data-testid="sealed-tx-max-total-fee">
+                              {formatWeiToEth(maxTotalFeeWei)}
+                            </dd>
+                          </div>
+                          <div className="type-micro text-ink-3 text-end" data-ui-number="true">
+                            ({formatWeiToGwei(tx.maxFeePerGasWei)} ×{" "}
+                            {Number.isSafeInteger(Number(tx.gasLimit))
+                              ? formatInteger(Number(tx.gasLimit), locale)
+                              : tx.gasLimit}{" "}
+                            gas)
+                          </div>
+                        </div>
+                        <div className="flex items-baseline justify-between gap-3 py-1.5">
+                          <dt className="text-ink-2 shrink-0">{t("review.sealed.txPriorityFee")}</dt>
+                          <dd className="type-hash text-ink text-end" data-ui-number="true" data-testid="sealed-tx-priority-fee">
+                            {formatWeiToGwei(tx.maxPriorityFeePerGasWei)}
+                          </dd>
+                        </div>
+                        <div className="flex items-baseline justify-between gap-3 py-1.5">
+                          <dt className="text-ink-2 shrink-0">{t("review.sealed.txCalldata")}</dt>
+                          <dd className="type-hash text-ink text-end" data-ui-number="true" data-testid="sealed-tx-calldata">
+                            {formatCalldataSummary(tx.dataHex)}
+                          </dd>
+                        </div>
+                        <div className="space-y-1.5 py-2" data-testid="sealed-eip1559-hash-row">
+                          <div className="flex items-center justify-between gap-2">
+                            <dt className="font-medium text-ink">{t("review.sealed.txSigningHash")}</dt>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyText(`hash-${txIdx}`, tx.signingHash)}
+                              className="type-caption text-ink-2 hover:text-ink"
+                            >
+                              {copiedHashKey === `hash-${txIdx}` ? t("fin.copied") : t("fin.copy")}
+                            </button>
+                          </div>
+                          <dd
+                            data-testid="sealed-eip1559-hash"
+                            aria-label={`${t("review.sealed.txSigningHash")}: ${tx.signingHash}`}
+                            className="flex flex-wrap gap-x-1.5 gap-y-0.5 type-hash text-ink-2"
+                          >
+                            {hashGroups.map((group, gIdx) => {
+                              const groupStart = cursor;
+                              cursor += group.length;
+                              return (
+                                <span key={`${gIdx}-${group}`} className="whitespace-nowrap">
+                                  {gIdx === 0 && hashPrefix}
+                                  {Array.from(group).map((ch, cIdx) =>
+                                    groupStart + cIdx >= tailStart ? (
+                                      <span key={cIdx} className="font-medium text-ink">
+                                        {ch}
+                                      </span>
+                                    ) : (
+                                      <React.Fragment key={cIdx}>{ch}</React.Fragment>
+                                    ),
+                                  )}
+                                </span>
+                              );
+                            })}
+                          </dd>
+                        </div>
+                      </dl>
+                    </div>
+                  );
+                })}
+
+                {/* BLAKE3 Certificate binding digest — shown ONCE in sealed rail, explicitly for hpm CLI */}
+                {(() => {
+                  const { prefix, groups } = digestGroups(verifiedPayloadPanel.data.approvalDigest);
+                  const tailStart = groups.join("").length - 6;
+                  let cursor = 0;
+                  return (
+                    <dl className="space-y-1 border-t border-rule pt-3" data-testid="sealed-digest-row">
+                      <dt className="type-caption text-ink-2">{t("review.sealed.digestLabel")}</dt>
+                      <dd
+                        className="flex flex-wrap gap-x-1.5 gap-y-0.5 type-hash text-ink-2"
+                        aria-label={`${t("review.sealed.digestLabel")}: ${verifiedPayloadPanel.data.approvalDigest.toLowerCase()}`}
+                      >
+                        {groups.map((group, gIdx) => {
+                          const groupStart = cursor;
+                          cursor += group.length;
+                          return (
+                            <span key={`${gIdx}-${group}`} className="whitespace-nowrap">
+                              {gIdx === 0 && prefix}
+                              {Array.from(group).map((ch, cIdx) =>
+                                groupStart + cIdx >= tailStart ? (
+                                  <span key={cIdx} className="font-medium text-ink">
+                                    {ch}
+                                  </span>
+                                ) : (
+                                  <React.Fragment key={cIdx}>{ch}</React.Fragment>
+                                ),
+                              )}
+                            </span>
+                          );
+                        })}
+                      </dd>
+                    </dl>
+                  );
+                })()}
+
+                {/* Raw unsigned EIP-1559 JSON with full column width, generous height & scroll cue */}
+                <div className="space-y-2 border-t border-rule pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="type-caption text-ink-2" data-ui-number="true">
+                      {t("review.sealed.payloadLabel")} ·{" "}
+                      {formatInteger(verifiedPayloadPanel.data.unsignedTransactions.length, locale)}{" "}
+                      {t("review.sealed.transactions")}
+                    </span>
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        data-testid="copy-unsigned-btn"
+                        onClick={handleCopyUnsigned}
+                        className="type-caption font-medium text-glacier hover:underline underline-offset-4"
+                      >
+                        {t("review.exportUnsigned")}
+                      </button>
+                      <button
+                        type="button"
+                        aria-expanded={jsonOpen}
+                        aria-controls="unsigned-json-block"
+                        onClick={() => setJsonOpen((prev) => !prev)}
+                        className="type-caption font-medium text-ink-2 hover:text-ink"
+                      >
+                        {jsonOpen ? t("review.sealed.hide") : t("review.sealed.show")}
+                      </button>
+                    </div>
+                  </div>
+                  {jsonOpen && (
+                    <div className="space-y-1">
+                      <pre
+                        id="unsigned-json-block"
+                        tabIndex={0}
+                        aria-label={t("review.sealed.payloadLabel")}
+                        data-testid="unsigned-eip1559-json"
+                        className="max-h-96 w-full overflow-auto whitespace-pre rounded-lg border border-rule bg-well px-3.5 py-3 type-hash text-ink"
+                      >
+                        {verifiedPayloadPanel.data.json}
+                      </pre>
+                      <p className="type-caption text-ink-3 text-end">
+                        {t("review.sealed.scrollCue")}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </section>
+            )}
+
+            {/* Certificate row: omitted on Hazard (no empty dash row!) */}
+            {!verdict.isHazardSlab && (
+              <div
+                data-testid="certificate-expiry-box"
+                className={`space-y-2 border-t pt-3.5 ${
+                  isExpired && ttlVisible
+                    ? "border-garnet-ink"
+                    : isExpiringSoon
+                      ? "border-saffron-ink"
+                      : "border-rule"
+                }`}
+              >
+                <dl>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <dt className="type-body-sm text-ink-2">{t("review.certificate")}</dt>
+                    <dd>
+                      <time
+                        data-testid="certificate-countdown-time"
+                        dateTime={expiresAt && ttlVisible ? new Date(expiresAt * 1000).toISOString() : undefined}
+                        className={`type-body-sm tabular-nums font-medium ${
+                          isExpired && ttlVisible ? "text-garnet-ink" : isExpiringSoon ? "text-saffron-ink" : "text-ink-2"
+                        }`}
+                      >
+                        {countdownText}
+                      </time>
+                    </dd>
+                  </div>
+                </dl>
+                {ttlVisible && remainingSecs !== null && !isPreviewOnly && (
+                  <div
+                    role="meter"
+                    data-testid="certificate-ttl-meter"
+                    aria-label={t("review.cert.ttlLabel")}
+                    aria-valuemin={0}
+                    aria-valuemax={totalTtlSecs}
+                    aria-valuenow={remainingSecs}
+                    aria-valuetext={countdownText}
+                    className="firn-ttl-track"
+                  >
+                    <div
+                      className="firn-ttl-fill"
+                      data-tone={isExpired ? "expired" : isExpiringSoon ? "warn" : "rest"}
+                      style={{ width: `${Math.round(remainingRatio * 100)}%` }}
+                    />
+                  </div>
+                )}
+                {ttlVisible && expiresAt !== null && !isExpired && (
+                  <p className={`type-caption ${isExpiringSoon ? "text-saffron-ink" : "text-ink-3"}`}>
+                    {isExpiringSoon
+                      ? t("review.expirySoonWarning")
+                      : `${t("review.expiresAt")} ${formatUtcTimeOnly(expiresAt)}`}
+                  </p>
+                )}
+                <p className="sr-only" role="status" aria-live="polite" data-testid="ttl-live-region">
+                  {ttlAnnouncement}
+                </p>
+              </div>
+            )}
+
+            {/* Decision-critical figures reconciled to active Solo/Joint basis (all in --ink AAA) */}
+            <dl className="space-y-2.5 border-t border-rule pt-3.5 type-body-sm">
               <div className="flex items-baseline justify-between gap-2">
-                <dt className="text-ink-2">{t("review.realizableExit")}</dt>
+                <dt className="text-ink-2">
+                  <span>{t("review.realizableExit")}</span>
+                  <span className="block type-caption text-ink-3">{activeBasisLabel}</span>
+                </dt>
                 <dd>
-                  <Amount value={activeRealizableBase} denom={ccy} outcome={review.unwindOutcome} className="type-title" />
+                  <Amount
+                    value={activeRealizableBase}
+                    denom={ccy}
+                    outcome={review.unwindOutcome}
+                    data-testid="rail-exit-figure"
+                    className="type-title"
+                  />
                 </dd>
               </div>
               <div className="flex items-baseline justify-between gap-2">
@@ -1571,266 +2124,287 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
               </div>
               <div className="flex items-baseline justify-between gap-2">
                 <dt className="text-ink-2">{t("review.inefficiencyGap")}</dt>
-                <dd>
+                <dd className="inline-flex items-baseline gap-1.5" data-testid="rail-gap-figure">
                   <Amount
-                    value={review.inefficiencyGapBase}
+                    value={activeGapBase}
                     denom={ccy}
                     signed
                     outcome={review.unwindOutcome}
                     className="type-body-sm"
                   />
+                  {activeGapBps !== null && (
+                    <span className="type-caption text-ink-2" data-ui-number="true">
+                      ({formatBps(activeGapBps, locale, { decimals: 0 })})
+                    </span>
+                  )}
                 </dd>
               </div>
             </dl>
 
-            {/* ExecutionId & approval digest (digest chip shows the full 6-hex tail) */}
-            <dl className="space-y-3 border-t border-rule pt-3.5">
-              <div className="space-y-1">
-                <dt className="type-caption text-ink-2">{t("review.executionId")}</dt>
-                <dd>
-                  <AddressChip address={review.executionId} />
-                </dd>
-              </div>
-              <div className="space-y-1">
-                <dt className="type-caption text-ink-2">{t("review.approvalDigest")}</dt>
-                <dd>
-                  <AddressChip address={review.approvalDigest} head={6} tail={6} data-testid="approval-digest-chip" />
-                </dd>
-              </div>
-            </dl>
-
-            {/* Tier-2 digest confirmation (paste allowed per WCAG 3.3.8; answer never printed here) */}
-            {requiresDigestConfirmation && !isExpired && !verdict.isHazardSlab && (
-              <div className="space-y-2 border-t-2 border-saffron-mark pt-3">
-                <label htmlFor="approval-digest-input" className="block type-body-sm font-medium text-ink">
-                  {t("review.verifyDigest")}
-                </label>
-                <input
-                  id="approval-digest-input"
-                  data-testid="approval-digest-input"
-                  type="text"
-                  autoComplete="off"
-                  autoCapitalize="off"
-                  spellCheck={false}
-                  value={digestInput}
-                  onChange={(ev) => setDigestInput(ev.target.value)}
-                  placeholder={t("review.digestPlaceholder")}
-                  aria-describedby="approval-digest-hint"
-                  aria-invalid={typedSuffix.length >= 6 && !digestMatched ? true : undefined}
-                  className={`w-full rounded-lg border bg-sheet px-3 py-2 type-hash text-ink min-h-10 ${
-                    digestMatched ? "border-lagoon-ink" : "border-line-control"
-                  }`}
-                />
-                <p id="approval-digest-hint" className="flex items-center gap-1.5 type-caption text-ink-2">
-                  {digestMatched && <StatusGlyph state="succeeded" size={14} decorative />}
-                  {digestMatched ? t("review.digestMatched") : t("review.digestMismatch")}
+            {/* On Hazard: terminate rail cleanly at blocking evidence + Open step in Score (no disabled export controls!) */}
+            {verdict.isHazardSlab ? (
+              <div className="space-y-3 border-t border-garnet-ink/30 pt-4" data-ui-actions="hazard-rail-actions">
+                <p id="export-lock-reason" data-testid="export-lock-reason" className="type-body-sm font-medium text-garnet-ink">
+                  {t("review.disabled.hazard")}
                 </p>
-              </div>
-            )}
-
-            {/* ONE primary Cobalt pill + quiet secondary actions, all behind `exportUnlocked` */}
-            <div className="space-y-2.5 pt-1" data-ui-actions="review-sign-rail">
-              {isExpired && (
+                {blockingAlert && (
+                  <p className="type-caption text-ink-2">
+                    {normalizeAddressesEip55(blockingAlert.summary, blockingAlertAddrs)}
+                  </p>
+                )}
                 <Link
-                  href="/score"
-                  data-testid="sign-resimulate-link"
+                  href={scoreStepHref}
+                  data-testid="rail-open-step-link"
                   className="firn-pill-cta w-full px-5 py-3 type-body-medium min-h-11"
                 >
-                  {t("review.resimulate")}
+                  {t("review.hazard.openStep")}
                 </Link>
-              )}
-
-              <button
-                type="button"
-                data-testid="sign-execute-btn"
-                data-variant="primary"
-                data-glow={isSignGlowing ? "true" : undefined}
-                data-agent-confirm={consequenceSentence}
-                disabled={!exportUnlocked || isVerifying}
-                aria-describedby={lockDescribedBy}
-                onClick={handleCopyUnsigned}
-                className="firn-pill-cta w-full px-5 py-3 type-body-medium min-h-11 whitespace-nowrap"
-              >
-                {isVerifying ? t("review.export.verifying") : t("review.signAction")}
-              </button>
-
-              {lockReasonKey && (
-                <p
-                  id="export-lock-reason"
-                  data-testid="export-lock-reason"
-                  className={`type-caption ${
-                    lockReasonKey === "review.disabled.digest" ? "text-ink-2" : "text-garnet-ink"
-                  }`}
-                >
-                  {t(lockReasonKey)}
-                </p>
-              )}
-
-              <div className="flex flex-col gap-1 pt-1">
-                <button
-                  type="button"
-                  data-testid="copy-unsigned-btn"
-                  disabled={!exportUnlocked || isVerifying}
-                  aria-describedby={lockDescribedBy}
-                  onClick={handleCopyUnsigned}
-                  className="firn-ghost-btn w-full type-caption min-h-9"
-                >
-                  {t("review.exportUnsigned")}
-                </button>
-                <button
-                  type="button"
-                  data-testid="download-unsigned-btn"
-                  disabled={!exportUnlocked || isVerifying}
-                  aria-describedby={lockDescribedBy}
-                  onClick={handleDownloadUnsigned}
-                  className="firn-ghost-btn w-full type-caption min-h-9"
-                >
-                  {t("review.downloadUnsigned")}
-                </button>
               </div>
-
-              <p role="status" className="type-caption text-ink-2">
-                {exportError ? (
-                  <span className="text-garnet-ink">{exportError.message}</span>
-                ) : sealedButWithdrawn ? (
-                  <span className="text-garnet-ink">{t("review.sealed.expired")}</span>
-                ) : (
-                  exportNotice
-                )}
-              </p>
-
-              {/* Peak-end: sealed confirmation as a hairline section INSIDE the one rail card (no
-                  nested card). Shown only while the gate is open for the exact verified tuple. */}
-              {sealed && (
-                <section
-                  data-testid="sealed-confirmation"
-                  aria-labelledby="sealed-title"
-                  className="space-y-3 border-t border-rule pt-4"
-                >
-                  <div className="flex items-center gap-2">
-                    <StatusGlyph state="final-sealed" size={16} decorative />
-                    <h3 id="sealed-title" className="type-body-medium text-ink">
-                      {t("review.sealed.title")}
-                    </h3>
+            ) : (
+              <>
+                {/* ExecutionId & Certificate binding digest (digest shown ONCE: omitted below when sealed panel already shows it!) */}
+                <dl className="space-y-3 border-t border-rule pt-3.5">
+                  <div className="space-y-1">
+                    <dt className="type-caption text-ink-2">{t("review.executionId")}</dt>
+                    <dd>
+                      <AddressChip address={review.executionId} />
+                    </dd>
                   </div>
-                  <p className="type-body-sm text-ink">
-                    {t("review.sealed.verifyLead")}{" "}
-                    <code className="type-hash font-medium text-ink">
-                      …{sealed.data.approvalDigest.slice(-6).toLowerCase()}
-                    </code>{" "}
-                    {t("review.sealed.verifyTail")}
-                  </p>
-                  {(() => {
-                    const { prefix, groups } = digestGroups(sealed.data.approvalDigest);
-                    const tailStart = groups.join("").length - 6;
-                    let cursor = 0;
-                    return (
-                      <dl className="space-y-1 border-t border-rule pt-3" data-testid="sealed-digest-row">
-                        <dt className="type-caption text-ink-2">{t("review.sealed.digestLabel")}</dt>
-                        <dd
-                          className="flex flex-wrap gap-x-1.5 gap-y-0.5 type-hash text-ink-2"
-                          aria-label={`${t("review.sealed.digestLabel")}: ${sealed.data.approvalDigest.toLowerCase()}`}
-                        >
-                          {groups.map((group, gIdx) => {
-                            const groupStart = cursor;
-                            cursor += group.length;
-                            return (
-                              <span key={`${gIdx}-${group}`} className="whitespace-nowrap">
-                                {gIdx === 0 && prefix}
-                                {Array.from(group).map((ch, cIdx) =>
-                                  groupStart + cIdx >= tailStart ? (
-                                    <span key={cIdx} className="font-medium text-ink">
-                                      {ch}
-                                    </span>
-                                  ) : (
-                                    <React.Fragment key={cIdx}>{ch}</React.Fragment>
-                                  ),
-                                )}
-                              </span>
-                            );
-                          })}
-                        </dd>
-                      </dl>
-                    );
-                  })()}
-                  <div className="flex items-center justify-between gap-2 border-t border-rule pt-3">
-                    <span className="type-caption text-ink-2" data-ui-number="true">
-                      {t("review.sealed.payloadLabel")} ·{" "}
-                      {formatInteger(sealed.data.unsignedTransactions.length, locale)} {t("review.sealed.transactions")}
-                    </span>
-                    <button
-                      type="button"
-                      aria-expanded={jsonOpen}
-                      aria-controls="unsigned-json-block"
-                      onClick={() => setJsonOpen((prev) => !prev)}
-                      className="type-caption font-medium text-ink-2 hover:text-ink"
-                    >
-                      {jsonOpen ? t("review.sealed.hide") : t("review.sealed.show")}
-                    </button>
-                  </div>
-                  {jsonOpen && (
-                    <pre
-                      id="unsigned-json-block"
-                      tabIndex={0}
-                      aria-label={t("review.sealed.payloadLabel")}
-                      data-testid="unsigned-eip1559-json"
-                      className="max-h-56 overflow-y-auto overflow-x-auto whitespace-pre rounded-lg bg-well px-3 py-2.5 type-hash text-ink"
-                    >
-                      {sealed.data.json}
-                    </pre>
+                  {!verifiedPayloadPanel && (
+                    <div className="space-y-1.5">
+                      <dt className="type-caption text-ink-2">{t("review.approvalDigest")}</dt>
+                      <dd className="space-y-1.5">
+                        <AddressChip address={review.approvalDigest} head={6} tail={6} data-testid="approval-digest-chip" />
+                        {/* Tier-2 Caution: expose the FULL 64-hex digest directly for hpm simulate CLI comparison (Fable N9) */}
+                        {requiresDigestConfirmation && !isExpired && (() => {
+                          const { prefix, groups } = digestGroups(review.approvalDigest);
+                          const tailStart = groups.join("").length - 6;
+                          let cursor = 0;
+                          return (
+                            <div
+                              data-testid="approval-digest-full"
+                              aria-label={`${t("review.approvalDigest")}: ${review.approvalDigest.toLowerCase()}`}
+                              className="flex flex-wrap gap-x-1.5 gap-y-0.5 rounded-lg border border-rule bg-well px-2.5 py-2 type-hash text-ink-2"
+                            >
+                              {groups.map((group, gIdx) => {
+                                const groupStart = cursor;
+                                cursor += group.length;
+                                return (
+                                  <span key={`${gIdx}-${group}`} className="whitespace-nowrap">
+                                    {gIdx === 0 && prefix}
+                                    {Array.from(group).map((ch, cIdx) =>
+                                      groupStart + cIdx >= tailStart ? (
+                                        <span key={cIdx} className="font-medium text-ink">
+                                          {ch}
+                                        </span>
+                                      ) : (
+                                        <React.Fragment key={cIdx}>{ch}</React.Fragment>
+                                      ),
+                                    )}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          );
+                        })()}
+                      </dd>
+                    </div>
                   )}
-                </section>
-              )}
-            </div>
+                </dl>
+
+                {/* Tier-2 digest confirmation (paste allowed per WCAG 3.3.8; answer never printed here) */}
+                {requiresDigestConfirmation && !isExpired && (
+                  <div className="space-y-2 border-t-2 firn-caution-border pt-3">
+                    <label htmlFor="approval-digest-input" className="block type-body-sm font-medium text-ink">
+                      {t("review.verifyDigest")}
+                    </label>
+                    <input
+                      id="approval-digest-input"
+                      data-testid="approval-digest-input"
+                      type="text"
+                      autoComplete="off"
+                      autoCapitalize="off"
+                      spellCheck={false}
+                      value={digestInput}
+                      onChange={(ev) => setDigestInput(ev.target.value)}
+                      placeholder={t("review.digestPlaceholder")}
+                      aria-describedby="approval-digest-hint"
+                      aria-invalid={typedSuffix.length >= 6 && !digestMatched ? true : undefined}
+                      className={`w-full rounded-lg border bg-sheet px-3 py-2 type-hash text-ink min-h-10 ${
+                        digestMatched ? "border-lagoon-ink" : "border-line-control"
+                      }`}
+                    />
+                    <p id="approval-digest-hint" className="flex items-center gap-1.5 type-caption text-ink-2">
+                      {digestMatched && <StatusGlyph state="succeeded" size={14} decorative />}
+                      {digestMatched ? t("review.digestMatched") : t("review.digestMismatch")}
+                    </p>
+                  </div>
+                )}
+
+                {/* ONE primary Cobalt pill ("Export unsigned payload") + Download JSON secondary (no duplicate Copy!) */}
+                <div className="space-y-2.5 pt-1" data-ui-actions="review-sign-rail">
+                  {unwindMode === "joint" && (
+                    <p className="type-caption text-ink-2" data-testid="certified-basis-note">
+                      {t("review.certifiedBasisNote")}
+                    </p>
+                  )}
+
+                  {isExpired && (
+                    <Link
+                      href="/score"
+                      data-testid="sign-resimulate-link"
+                      className="firn-pill-cta w-full px-5 py-3 type-body-medium min-h-11"
+                    >
+                      {t("review.resimulate")}
+                    </Link>
+                  )}
+
+                  <button
+                    type="button"
+                    data-testid="sign-execute-btn"
+                    data-variant="primary"
+                    data-glow={isSignGlowing ? "true" : undefined}
+                    data-agent-confirm={consequenceSentence}
+                    disabled={!exportUnlocked || isVerifying}
+                    aria-describedby={lockDescribedBy}
+                    onClick={handleCopyUnsigned}
+                    className="firn-pill-cta w-full px-5 py-3 type-body-medium min-h-11 whitespace-nowrap"
+                  >
+                    {isVerifying ? t("review.export.verifying") : t("review.signAction")}
+                  </button>
+
+                  {lockReasonKey && (
+                    <p
+                      id="export-lock-reason"
+                      data-testid="export-lock-reason"
+                      className={`type-caption ${
+                        lockReasonKey === "review.disabled.digest" ? "text-ink-2" : "text-garnet-ink"
+                      }`}
+                    >
+                      {t(lockReasonKey)}
+                    </p>
+                  )}
+
+                  <button
+                    type="button"
+                    data-testid="download-unsigned-btn"
+                    disabled={!exportUnlocked || isVerifying}
+                    aria-describedby={lockDescribedBy}
+                    onClick={handleDownloadUnsigned}
+                    className="firn-ghost-btn w-full type-caption min-h-9"
+                  >
+                    {t("review.downloadUnsigned")}
+                  </button>
+
+                  <p role="status" className="type-caption text-ink-2">
+                    {exportError ? (
+                      <span className="text-garnet-ink">{exportError.message}</span>
+                    ) : sealedButWithdrawn ? (
+                      <span className="text-garnet-ink">{t("review.sealed.expired")}</span>
+                    ) : (
+                      exportNotice
+                    )}
+                  </p>
+                </div>
+              </>
+            )}
           </EditorialSheet>
         </aside>
       </div>
 
-      {/* Mobile sticky export bar (< 1024px): plan · countdown · net exit · gated CTA */}
+      {/* Mobile sticky export bar (< 1024px): plan · countdown · net exit · lock reason · actionable CTA */}
       <div
         data-testid="mobile-sign-bar"
         className="lg:hidden fixed inset-x-0 bottom-0 z-20 border-t border-rule bg-sheet px-4 py-3"
       >
-        <div className="flex items-center justify-between gap-3">
-          <div className="min-w-0 space-y-0.5">
-            <div className="flex items-center gap-2 type-caption text-ink-2">
-              <span className="type-hash text-ink">{truncateAddress(review.planId, 4, 4)}</span>
-              {ttlVisible && remainingSecs !== null && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span
-                    className={
-                      isExpired
-                        ? "text-garnet-ink font-medium"
-                        : isExpiringSoon
-                          ? "text-saffron-ink font-medium tabular-nums"
-                          : "tabular-nums"
-                    }
-                  >
-                    {countdownText}
-                  </span>
-                </>
-              )}
-            </div>
-            <Amount value={activeRealizableBase} denom={ccy} outcome={review.unwindOutcome} className="type-body-medium" />
-          </div>
-          {isExpired ? (
-            <Link href="/score" className="firn-pill-cta px-4 py-2.5 type-body-sm min-h-11 shrink-0">
-              {t("review.resimulate")}
-            </Link>
-          ) : (
-            <button
-              type="button"
-              data-testid="mobile-export-btn"
-              disabled={!exportUnlocked || isVerifying}
-              aria-describedby={lockDescribedBy}
-              data-agent-confirm={consequenceSentence}
-              onClick={handleCopyUnsigned}
-              className="firn-pill-cta px-4 py-2.5 type-body-sm min-h-11 shrink-0 whitespace-nowrap"
+        <div className="space-y-1.5">
+          {lockReasonKey && !sealed && (
+            <p
+              data-testid="mobile-lock-reason"
+              className={`type-caption truncate ${
+                lockReasonKey === "review.disabled.digest" ? "text-ink-2" : "text-garnet-ink"
+              }`}
             >
-              {t("review.mobileExport")}
-            </button>
+              {t(lockReasonKey)}
+            </p>
           )}
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex items-center gap-2 type-caption text-ink-2">
+                <span className="type-hash text-ink">{truncateAddress(review.planId, 4, 4)}</span>
+                {ttlVisible && remainingSecs !== null && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span
+                      className={
+                        isExpired
+                          ? "text-garnet-ink font-medium"
+                          : isExpiringSoon
+                            ? "text-saffron-ink font-medium tabular-nums"
+                            : "tabular-nums"
+                      }
+                    >
+                      {countdownText}
+                    </span>
+                  </>
+                )}
+              </div>
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <Amount value={activeRealizableBase} denom={ccy} outcome={review.unwindOutcome} className="type-body-medium" />
+                {unwindMode === "joint" && (
+                  <span
+                    data-testid="mobile-joint-basis-cue"
+                    className="type-caption text-ink-2 whitespace-nowrap"
+                  >
+                    {jointUnavailable
+                      ? t("review.mobileJointUnavailable")
+                      : review.swapRealizableBase !== null
+                        ? `${t("review.mobileJointExportsSolo")} (${formatDecimalString(review.swapRealizableBase, { locale })})`
+                        : t("review.mobileJointExportsSolo")}
+                  </span>
+                )}
+              </div>
+            </div>
+            {verdict.isHazardSlab ? (
+              <Link href={scoreStepHref} className="firn-pill-cta px-4 py-2.5 type-body-sm min-h-11 shrink-0 whitespace-nowrap">
+                {t("review.hazard.openStep")}
+              </Link>
+            ) : isExpired ? (
+              <Link href="/score" className="firn-pill-cta px-4 py-2.5 type-body-sm min-h-11 shrink-0 whitespace-nowrap">
+                {t("review.resimulate")}
+              </Link>
+            ) : sealed ? (
+              <button
+                type="button"
+                data-testid="mobile-view-receipt-btn"
+                onClick={scrollToSealedReceipt}
+                className="firn-pill-cta px-4 py-2.5 type-body-sm min-h-11 shrink-0 whitespace-nowrap"
+              >
+                {t("review.mobileViewReceipt")}
+              </button>
+            ) : requiresDigestConfirmation && !digestMatched && !isPreviewOnly && verdict.canSign ? (
+              <button
+                type="button"
+                data-testid="mobile-confirm-digest-btn"
+                onClick={focusDigestConfirmation}
+                className="firn-pill-cta px-4 py-2.5 type-body-sm min-h-11 shrink-0 whitespace-nowrap"
+              >
+                {t("review.mobileConfirmDigest")}
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-testid="mobile-export-btn"
+                disabled={!exportUnlocked || isVerifying}
+                aria-describedby={lockDescribedBy}
+                data-agent-confirm={consequenceSentence}
+                onClick={handleCopyUnsigned}
+                className="firn-pill-cta px-4 py-2.5 type-body-sm min-h-11 shrink-0 whitespace-nowrap"
+              >
+                {t("review.mobileExport")}
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

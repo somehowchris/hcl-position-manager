@@ -22,7 +22,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { useRailViewport, type SemanticZoomTier } from "@/lib/rail-viewport/useRailViewport";
 import { useGlowClaim } from "@/components/glacier/GlowProvider";
-import { StatusGlyph } from "@/components/glacier/StatusGlyph";
+import { StatusBadge, StatusGlyph } from "@/components/glacier/StatusGlyph";
+import { STATUS_GLYPH_META, type StatusGlyphState } from "@/lib/domain/glyphForState";
 import {
   DemoModeBanner,
   EmptyStateCard,
@@ -37,12 +38,21 @@ import {
   type HairlineRow,
 } from "@/components/glacier/Surfaces";
 import { fetchLatestReview } from "@/lib/api/client";
-import { RAIL_LANE_HEIGHT, RAIL_NODE_H, RAIL_NODE_W } from "@/lib/api/adapters";
+import {
+  RAIL_LANE_HEIGHT,
+  RAIL_NODE_GAP_X,
+  RAIL_NODE_H,
+  RAIL_NODE_TOP,
+  RAIL_NODE_W,
+  RAIL_ORIGIN_X,
+} from "@/lib/api/adapters";
 import type {
   ApiResult,
   LatestReviewPayload,
   RailAsyncBoundaryData,
+  RailBundleData,
   RailDagData,
+  RailEdgeData,
   RailNodeData,
 } from "@/lib/api/types";
 import { formatDecimalString } from "@/lib/format/amount";
@@ -168,33 +178,193 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
 
   const isDemo = result.ok && result.source === "demo";
   const dag: RailDagData | null = result.ok ? result.data.railDag : null;
-  const strategy: AsyncStrategy = strategyOverride ?? dag?.asyncStrategy ?? "parallel_pre_async";
+  const certifiedStrategy: AsyncStrategy = dag?.asyncStrategy ?? "parallel_pre_async";
+  const strategy: AsyncStrategy = strategyOverride ?? certifiedStrategy;
+  const isStrategyPreview = dag !== null && strategy !== certifiedStrategy;
 
-  // Single Cherenkov glow claimed by the live executing node
-  const hasLiveNode = Boolean(dag?.nodes.some((n) => n.status === "live"));
-  const { isGlowing: isLiveNodeGlowing } = useGlowClaim("rail-live-node", "live-node", hasLiveNode);
+  // Derive ONE consistent graph (nodes, edges, bundles, boundaries, worldWidth) for the selected strategy.
+  const derivedGraph = useMemo(() => {
+    if (!dag) {
+      return {
+        nodes: [] as RailNodeData[],
+        edges: [] as RailEdgeData[],
+        bundles: [] as RailBundleData[],
+        boundaries: [] as RailAsyncBoundaryData[],
+        worldWidth: 640,
+      };
+    }
 
-  const activeNodes = useMemo<readonly RailNodeData[]>(() => {
-    if (!dag) return [];
-    if (strategy === "parallel_pre_async") return dag.nodes;
-    // Under sequential_source_first, destination-chain wave 0 nodes wait in wave 1 after bridge
+    if (strategy === certifiedStrategy) {
+      return {
+        nodes: dag.nodes,
+        edges: dag.edges,
+        bundles: dag.bundles,
+        boundaries: dag.boundaries,
+        worldWidth: dag.worldWidth,
+      };
+    }
+
     const firstChain = dag.chains[0];
-    return dag.nodes.map((n) =>
-      n.chain !== firstChain && n.wave === 0
-        ? {
-            ...n,
-            wave: 1,
-            status: "queued" as const,
-            dependsOn: n.dependsOn.length > 0 ? n.dependsOn : [t("rails.asyncBoundaryDep")],
-          }
-        : n,
-    );
-  }, [dag, strategy, t]);
+    const bridgeEdge = dag.edges.find((e) => e.kind === "async_bridge");
+    const bridgeNode =
+      dag.nodes.find((n) => n.id === bridgeEdge?.from) ??
+      dag.nodes.find((n) => n.kind === "bridge") ??
+      null;
+    const bridgeCol = bridgeNode
+      ? Math.round((bridgeNode.x - RAIL_ORIGIN_X) / (RAIL_NODE_W + RAIL_NODE_GAP_X))
+      : 2;
+
+    const shiftedIds = new Set<string>();
+    const updatedNodes: RailNodeData[] = dag.nodes.map((n) => {
+      if (strategy === "sequential_source_first" && n.chain !== firstChain && n.wave === 0) {
+        shiftedIds.add(n.id);
+        return {
+          ...n,
+          wave: 1,
+          dependsOn: n.dependsOn.length > 0 ? n.dependsOn : [t("rails.asyncBoundaryDep")],
+        };
+      }
+      if (
+        strategy === "parallel_pre_async" &&
+        n.chain !== firstChain &&
+        n.wave === 1 &&
+        n.dependsOn.length === 0
+      ) {
+        return { ...n, wave: 0 };
+      }
+      return n;
+    });
+
+    // Build consistent edges for the derived strategy (adding explicit ordering edge for shifted pre-async steps)
+    const derivedEdges: RailEdgeData[] = [...dag.edges];
+    if (strategy === "sequential_source_first" && bridgeNode) {
+      for (const shiftedId of shiftedIds) {
+        const hasIncoming = derivedEdges.some((e) => e.to === shiftedId);
+        if (!hasIncoming) {
+          derivedEdges.push({
+            id: `e-seq-${bridgeNode.id}-${shiftedId}`,
+            from: bridgeNode.id,
+            to: shiftedId,
+            kind: "order",
+            live: false,
+          });
+        }
+      }
+    }
+
+    // Recompute non-overlapping X coordinates per lane consistently from derived edges & waves
+    const laneCursors = new Map<string, number>();
+    const colById = new Map<string, number>();
+    const chainById = new Map<string, string>();
+    for (const n of updatedNodes) chainById.set(n.id, n.chain);
+
+    const laidOutNodes: RailNodeData[] = updatedNodes.map((n) => {
+      const laneIdx = Math.max(0, dag.chains.indexOf(n.chain));
+      let col = laneCursors.get(n.chain) ?? 0;
+      if (strategy === "sequential_source_first" && n.chain !== firstChain && n.wave >= 1) {
+        col = Math.max(col, bridgeCol);
+      }
+      for (const e of derivedEdges) {
+        if (e.to !== n.id) continue;
+        const srcCol = colById.get(e.from);
+        if (srcCol === undefined) continue;
+        const sameLane = chainById.get(e.from) === n.chain;
+        col = Math.max(col, sameLane ? srcCol + 1 : srcCol);
+      }
+      colById.set(n.id, col);
+      laneCursors.set(n.chain, col + 1);
+      return {
+        ...n,
+        x: RAIL_ORIGIN_X + col * (RAIL_NODE_W + RAIL_NODE_GAP_X),
+        y: RAIL_NODE_TOP + laneIdx * RAIL_LANE_HEIGHT,
+      };
+    });
+
+    const nodeLookup = new Map<string, RailNodeData>();
+    for (const n of laidOutNodes) nodeLookup.set(n.id, n);
+
+    // Recompute bundle brackets directly around the derived node coordinates & updated waves
+    const derivedBundles: RailBundleData[] = dag.bundles
+      .map((b) => {
+        const members = b.nodeIds
+          .map((id) => nodeLookup.get(id))
+          .filter((n): n is RailNodeData => n !== undefined);
+        if (members.length === 0) return null;
+        const minX = Math.min(...members.map((m) => m.x));
+        const maxX = Math.max(...members.map((m) => m.x + RAIL_NODE_W));
+        const minY = Math.min(...members.map((m) => m.y));
+        const wave = Math.max(...members.map((m) => m.wave));
+        return {
+          ...b,
+          wave,
+          x: minX - 16,
+          y: minY - 26,
+          width: maxX - minX + 32,
+          height: RAIL_NODE_H + 38,
+        };
+      })
+      .filter((b): b is RailBundleData => b !== null);
+
+    // Position every async boundary badge on its OWN bridge edge midpoint (supports multi-bridge plans cleanly!)
+    const asyncBridgeEdges = derivedEdges.filter((e) => e.kind === "async_bridge");
+    const usedEdgeIds = new Set<string>();
+    const derivedBoundaries: RailAsyncBoundaryData[] = dag.boundaries.map((ab, idx) => {
+      const [srcLabel = "", dstLabel = ""] = ab.label.split("→").map((s) => s.trim().toLowerCase());
+      const matchedEdge =
+        asyncBridgeEdges.find((e) => {
+          if (usedEdgeIds.has(e.id)) return false;
+          const s = nodeLookup.get(e.from);
+          const d = nodeLookup.get(e.to);
+          return (
+            s !== undefined &&
+            d !== undefined &&
+            s.chain.toLowerCase() === srcLabel &&
+            d.chain.toLowerCase() === dstLabel
+          );
+        }) ??
+        asyncBridgeEdges[idx] ??
+        null;
+      if (matchedEdge) usedEdgeIds.add(matchedEdge.id);
+      const srcNode = matchedEdge ? nodeLookup.get(matchedEdge.from) : null;
+      const dstNode = matchedEdge ? nodeLookup.get(matchedEdge.to) : null;
+      const midX =
+        srcNode && dstNode
+          ? (srcNode.x + dstNode.x) / 2 + RAIL_NODE_W / 2
+          : srcNode
+            ? srcNode.x + RAIL_NODE_W / 2
+            : ab.x;
+      const midY =
+        srcNode && dstNode
+          ? (srcNode.y + RAIL_NODE_H + dstNode.y) / 2
+          : RAIL_LANE_HEIGHT + 4;
+      return {
+        ...ab,
+        x: midX,
+        y: midY,
+      };
+    });
+
+    const maxNodeX = Math.max(...laidOutNodes.map((n) => n.x + RAIL_NODE_W));
+    return {
+      nodes: laidOutNodes,
+      edges: derivedEdges,
+      bundles: derivedBundles,
+      boundaries: derivedBoundaries,
+      worldWidth: maxNodeX + 40,
+    };
+  }, [dag, strategy, certifiedStrategy, t]);
+
+  const activeNodes = derivedGraph.nodes;
+
+  // Single Cherenkov glow claimed only by a genuinely live executing node (never pre-broadcast)
+  const hasLiveNode = Boolean(activeNodes.some((n) => n.status === "live"));
+  const { isGlowing: isLiveNodeGlowing } = useGlowClaim("rail-live-node", "live-node", hasLiveNode);
 
   const selectedNode = useMemo(
     () =>
       activeNodes.find((n) => n.id === selectedId) ??
       activeNodes.find((n) => n.status === "live") ??
+      activeNodes.find((n) => n.kind === "bridge") ??
       activeNodes[0] ??
       null,
     [activeNodes, selectedId],
@@ -209,40 +379,41 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   const connectedToHovered = useMemo(() => {
     if (!hoveredId || !dag) return null;
     const set = new Set<string>([hoveredId]);
-    for (const e of dag.edges) {
+    for (const e of derivedGraph.edges) {
       if (e.from === hoveredId || e.to === hoveredId) {
         set.add(e.from);
         set.add(e.to);
       }
     }
     return set;
-  }, [hoveredId, dag]);
+  }, [hoveredId, dag, derivedGraph.edges]);
 
-  // Content bounds: every lane plus the right edge of the furthest node.
+  // Content bounds: every lane plus the right edge of the furthest derived node.
   const contentBounds = useMemo(() => {
-    if (!dag || dag.nodes.length === 0) return null;
-    const maxX = Math.max(...dag.nodes.map((n) => n.x + RAIL_NODE_W)) + 24;
+    if (!dag || activeNodes.length === 0) return null;
+    const maxX = Math.max(...activeNodes.map((n) => n.x + RAIL_NODE_W)) + 24;
     return { minX: 0, minY: 0, maxX, maxY: dag.chains.length * RAIL_LANE_HEIGHT };
-  }, [dag]);
+  }, [dag, activeNodes]);
 
   const fitCanvas = useCallback(() => {
     if (contentBounds) fitBounds(contentBounds, FIT_PADDING);
   }, [contentBounds, fitBounds]);
 
-  // Auto-fit to content on first canvas paint of each plan (and when returning to the canvas).
+  // Auto-fit to content on first canvas paint of each plan and when switching strategies.
   const fittedKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (!dag || viewMode !== "canvas") {
       fittedKeyRef.current = null;
       return undefined;
     }
-    if (fittedKeyRef.current === dag.planId) return undefined;
+    const fitKey = `${dag.planId}:${strategy}`;
+    if (fittedKeyRef.current === fitKey) return undefined;
     const raf = window.requestAnimationFrame(() => {
       fitCanvas();
-      fittedKeyRef.current = dag.planId;
+      fittedKeyRef.current = fitKey;
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [dag, viewMode, fitCanvas]);
+  }, [dag, strategy, viewMode, fitCanvas]);
 
   if (!result.ok) {
     return (
@@ -282,6 +453,32 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
 
   const strategyLabel =
     strategy === "parallel_pre_async" ? t("rails.strategyParallel") : t("rails.strategySequential");
+  const certifiedStrategyShort =
+    certifiedStrategy === "parallel_pre_async"
+      ? t("rails.strategyParallel")
+      : t("rails.strategySequential");
+
+  const statusToneFor = (
+    status: StatusGlyphState,
+  ): "neutral" | "signal" | "lagoon" | "saffron" | "ember" | "garnet" => {
+    switch (status) {
+      case "succeeded":
+      case "final-sealed":
+        return "lagoon";
+      case "caution":
+        return "saffron";
+      case "failed":
+        return "ember";
+      case "critical":
+        return "garnet";
+      case "live":
+      case "simulated":
+      case "awaiting-approval":
+        return "signal";
+      default:
+        return "neutral";
+    }
+  };
 
   const formatValue = (node: RailNodeData): string =>
     node.valueBase !== null && node.valueBase !== undefined
@@ -415,14 +612,28 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         }
       />
 
-      {/* Hairline toolbar: semantic tier + drag-free viewport controls (WCAG 2.5.7) */}
+      {/* Hairline toolbar: semantic tier + scheduling preview notice + drag-free viewport controls */}
       <div
         data-testid="plan-toolbar"
         className="flex flex-wrap items-center justify-between gap-3 border-y border-rule py-2"
       >
-        <span className="type-caption text-ink-2">
-          {t("rails.tierLabel")}: <span className="font-medium text-ink">{t(tierKey(tier))}</span>
-        </span>
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="type-caption text-ink-2">
+            {t("rails.tierLabel")}: <span className="font-medium text-ink">{t(tierKey(tier))}</span>
+          </span>
+          {isStrategyPreview && (
+            <span
+              data-testid="rail-scheduling-preview"
+              role="status"
+              className="inline-flex items-center gap-1.5 rounded-full border border-saffron-ink bg-saffron-wash px-2.5 py-0.5 type-caption font-medium text-saffron-ink"
+            >
+              <StatusGlyph state="caution" size={12} decorative />
+              <span>
+                {t("rails.previewBadge")} ({t("rails.certifiedLabel")}: {certifiedStrategyShort})
+              </span>
+            </span>
+          )}
+        </div>
 
         {viewMode === "canvas" && (
           <div className="flex flex-wrap items-center gap-1">
@@ -503,9 +714,9 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               data-testid="rail-map-canvas"
               {...viewport.bindContainer}
               style={{
-                aspectRatio: `${dag.worldWidth} / ${dag.chains.length * RAIL_LANE_HEIGHT + FIT_PADDING * 2}`,
+                aspectRatio: `${derivedGraph.worldWidth} / ${dag.chains.length * RAIL_LANE_HEIGHT + FIT_PADDING * 2}`,
                 minHeight: "20rem",
-                maxHeight: "32rem",
+                maxHeight: "34rem",
               }}
               className={`firn-paper-dots relative w-full overflow-hidden rounded-xl border border-rule select-none ${
                 viewport.isDragging ? "cursor-grabbing" : "cursor-grab"
@@ -517,12 +728,12 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                 style={{
                   transform: viewport.transform,
                   transformOrigin: "0 0",
-                  width: `${dag.worldWidth}px`,
+                  width: `${derivedGraph.worldWidth}px`,
                   height: `${dag.chains.length * RAIL_LANE_HEIGHT}px`,
                 }}
                 className="relative"
               >
-                {/* Whisper-tinted horizontal chain swimlanes */}
+                {/* Whisper-tinted horizontal chain swimlanes — label always top-left */}
                 {dag.chains.map((chainName, laneIdx) => (
                   <div
                     key={chainName}
@@ -531,12 +742,9 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                       laneIdx % 2 === 0 ? "firn-lane-a" : "firn-lane-b"
                     }`}
                   >
-                    {/* Full tier: label top-left. Compact/metro: bottom-left, clear of bundle labels. */}
                     <span
-                      style={{ fontSize: `${labelPx}px`, lineHeight: 1.3 }}
-                      className={`absolute start-0 px-4 py-2 font-medium text-ink-2 ${
-                        tier === "full" ? "top-0" : "bottom-0"
-                      }`}
+                      style={{ fontSize: `${labelPx}px`, lineHeight: 1.25 }}
+                      className="absolute top-0 start-0 px-4 py-1.5 font-medium text-ink-2"
                     >
                       {chainName}
                     </span>
@@ -545,19 +753,18 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
 
                 {/* SVG layer: corner-tick atomic bundle brackets + 1px metro edges with port dots */}
                 <svg
-                  width={dag.worldWidth}
+                  width={derivedGraph.worldWidth}
                   height={dag.chains.length * RAIL_LANE_HEIGHT}
-                  viewBox={`0 0 ${dag.worldWidth} ${dag.chains.length * RAIL_LANE_HEIGHT}`}
+                  viewBox={`0 0 ${derivedGraph.worldWidth} ${dag.chains.length * RAIL_LANE_HEIGHT}`}
                   className="absolute inset-0 pointer-events-none overflow-visible"
                   aria-hidden="true"
                 >
-                  {dag.bundles.map((b) => {
+                  {derivedGraph.bundles.map((b) => {
                     const tick = 14;
                     const x1 = b.x;
                     const y1 = b.y;
                     const x2 = b.x + b.width;
-                    const y2 = b.y + nodeH + 40;
-                    const alignRight = b.wave >= 1;
+                    const y2 = b.y + nodeH + 38;
                     return (
                       <g key={b.id}>
                         <path
@@ -569,21 +776,11 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                           stroke="var(--line-control)"
                           strokeWidth="1.25"
                         />
-                        <text
-                          x={alignRight ? x2 - 20 : x1 + 20}
-                          y={y1 + labelPx * 0.35}
-                          textAnchor={alignRight ? "end" : "start"}
-                          fill="var(--ink-2)"
-                          fontSize={labelPx}
-                          fontWeight="500"
-                        >
-                          {`${t("rails.wave")} ${b.wave} · ${b.label}`}
-                        </text>
                       </g>
                     );
                   })}
 
-                  {dag.edges.map((edge) => {
+                  {derivedGraph.edges.map((edge) => {
                     const src = nodeMap.get(edge.from);
                     const dst = nodeMap.get(edge.to);
                     if (!src || !dst) return null;
@@ -601,7 +798,10 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                     let portStart = { x: x1, y: y1 };
                     let portEnd = { x: x2, y: y2 };
 
-                    if (edge.kind === "async_bridge" && Math.abs(src.y - dst.y) > 40) {
+                    if (
+                      (edge.kind === "async_bridge" || edge.kind === "order") &&
+                      Math.abs(src.y - dst.y) > 40
+                    ) {
                       const sx = src.x + nodeW / 2;
                       const sy = src.y + nodeH;
                       const dx = dst.x + nodeW / 2;
@@ -620,7 +820,8 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                       pathD = `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`;
                     }
 
-                    const strokeColor = edge.live
+                    const isAsyncOrOrder = edge.kind === "async_bridge" || edge.kind === "order";
+                    const strokeColor = isAsyncOrOrder
                       ? "var(--glacier)"
                       : edge.kind === "guard"
                         ? "var(--lagoon-ink)"
@@ -632,8 +833,8 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                           d={pathD}
                           fill="none"
                           stroke={strokeColor}
-                          strokeWidth={edge.live ? "1.75" : "1.25"}
-                          strokeDasharray={edge.kind === "order" ? "4 4" : undefined}
+                          strokeWidth={edge.kind === "async_bridge" ? "1.75" : edge.kind === "guard" ? "1.5" : "1.25"}
+                          strokeDasharray={isAsyncOrOrder ? "5 4" : undefined}
                           className={edge.live ? "glacier-edge-live" : undefined}
                         />
                         <circle
@@ -648,10 +849,46 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                       </g>
                     );
                   })}
+
+                  {/* Bundle header labels positioned clear of any vertical cross-chain drop line */}
+                  {derivedGraph.bundles.map((b) => {
+                    let labelX = b.x + 18;
+                    for (const edge of derivedGraph.edges) {
+                      const src = nodeMap.get(edge.from);
+                      const dst = nodeMap.get(edge.to);
+                      if (!src || !dst || Math.abs(src.y - dst.y) <= 40) continue;
+                      const dropX = dst.x + nodeW / 2;
+                      if (
+                        src.y < b.y &&
+                        dst.y >= b.y &&
+                        dropX >= labelX - 6 &&
+                        dropX <= labelX + 240
+                      ) {
+                        labelX = dropX + 14;
+                      }
+                    }
+                    return (
+                      <text
+                        key={`lbl-${b.id}`}
+                        x={labelX}
+                        y={b.y + labelPx * 0.35}
+                        textAnchor="start"
+                        fill="var(--ink-2)"
+                        stroke="var(--canvas)"
+                        strokeWidth="5"
+                        strokeLinejoin="round"
+                        paintOrder="stroke"
+                        fontSize={labelPx}
+                        fontWeight="500"
+                      >
+                        {`${t("rails.wave")} ${b.wave} · ${b.label}`}
+                      </text>
+                    );
+                  })}
                 </svg>
 
                 {/* Cross-chain async boundary checkpoints, centred on their bridge drop line */}
-                {dag.boundaries.map((ab) => (
+                {derivedGraph.boundaries.map((ab) => (
                   <div
                     key={ab.id}
                     title={boundaryText(ab)}
@@ -814,12 +1051,40 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               </div>
             </EditorialSheet>
           )}
+
+          {/* Legend explaining status glyphs, solid vs. dashed edges, and atomic bundle brackets */}
+          <ul
+            aria-label={t("rails.legend.aria")}
+            data-testid="rail-map-legend"
+            className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1.5 type-caption text-ink-2"
+          >
+            <li className="inline-flex items-center gap-1.5">
+              <StatusGlyph state="simulated" size={14} decorative />
+              <span>{t("rails.legend.simulated")}</span>
+            </li>
+            <li className="inline-flex items-center gap-1.5">
+              <span aria-hidden="true" className="inline-block w-5 border-t-2 border-line-control" />
+              <span>{t("rails.legend.solidEdge")}</span>
+            </li>
+            <li className="inline-flex items-center gap-1.5">
+              <span aria-hidden="true" className="inline-block w-5 border-t-2 border-lagoon-ink" />
+              <span>{t("rails.legend.guardEdge")}</span>
+            </li>
+            <li className="inline-flex items-center gap-1.5">
+              <span aria-hidden="true" className="inline-block w-5 border-t-2 border-dashed border-glacier" />
+              <span>{t("rails.legend.dashedEdge")}</span>
+            </li>
+            <li className="inline-flex items-center gap-1.5">
+              <StatusGlyph state="atomic-bundle" size={14} decorative />
+              <span>{t("rails.legend.bundle")}</span>
+            </li>
+          </ul>
         </div>
 
         {/* The ONE elevated card on this view: Step Inspector (details | lowered call) */}
         <aside aria-label={t("rails.inspectorTitle")}>
           <EditorialSheet elevated data-testid="rail-node-inspector" className="p-5 sm:p-6 space-y-4">
-            <div className="flex items-start justify-between gap-3 pb-3 border-b border-rule">
+            <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-rule">
               <div className="min-w-0 space-y-0.5">
                 <h2 className="type-title text-ink">{selectedNode.label}</h2>
                 <p className="type-caption text-ink-2">
@@ -828,7 +1093,11 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                   {selectedNode.bundleId ? ` · ${selectedNode.bundleId}` : ""}
                 </p>
               </div>
-              <StatusGlyph state={selectedNode.status} size={20} />
+              <StatusBadge
+                state={selectedNode.status}
+                label={t(STATUS_GLYPH_META[selectedNode.status].labelKey as MessageKey)}
+                tone={statusToneFor(selectedNode.status)}
+              />
             </div>
 
             <div className="grid grid-cols-1 gap-x-10 gap-y-4 lg:grid-cols-2">

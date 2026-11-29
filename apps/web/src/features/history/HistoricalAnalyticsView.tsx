@@ -47,6 +47,7 @@ import {
   formatInteger,
   formatPercentFromBps,
   truncateAddress,
+  UNICODE_MINUS,
 } from "@/lib/format/amount";
 import type { MessageKey } from "@/lib/i18n/messages";
 
@@ -153,6 +154,7 @@ export function HistoricalAnalyticsView() {
   const [addressTouched, setAddressTouched] = useState(false);
 
   const [submitted, setSubmitted] = useState<QueryParams | null>(null);
+  const [editingQuery, setEditingQuery] = useState(true);
   const [result, setResult] = useState<ApiResult<HistoricalAnalyticsPayload> | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -176,8 +178,11 @@ export function HistoricalAnalyticsView() {
     setSubmitted(params);
     const res = await analyzeWalletHistory(params);
     setResult(res);
-    if (res.ok && res.data.checkpoints.length > 0) {
-      setPinnedIdx(res.data.checkpoints.length - 1);
+    if (res.ok) {
+      setEditingQuery(false);
+      if (res.data.checkpoints.length > 0) {
+        setPinnedIdx(res.data.checkpoints.length - 1);
+      }
     }
     setLoading(false);
   }, []);
@@ -271,9 +276,25 @@ export function HistoricalAnalyticsView() {
         valuedNums.push(c.twrIndex);
       }
     }
-    const minVal = valuedNums.length > 0 ? Math.min(...valuedNums) * 0.985 : 0;
-    const maxVal = valuedNums.length > 0 ? Math.max(...valuedNums) * 1.015 : 100;
+    // Clean rounded Y ticks (e.g. 50k / 65k / 80k or 40k / 60k / 80k) that strictly bound the data.
+    const rawMin = valuedNums.length > 0 ? Math.min(...valuedNums) : 0;
+    const rawMax = valuedNums.length > 0 ? Math.max(...valuedNums) : 100;
+    let minVal = rawMin * 0.985;
+    let maxVal = rawMax * 1.015;
+    if (curveMode === "value" && valuedNums.length > 0) {
+      const unit = rawMax >= 10_000 ? 5_000 : rawMax >= 1_000 ? 500 : 50;
+      const snappedLo = Math.floor(rawMin / unit) * unit;
+      let snappedHi = Math.ceil(rawMax / unit) * unit;
+      if (snappedHi <= snappedLo) snappedHi = snappedLo + unit * 2;
+      // Ensure midpoint (snappedLo + snappedHi) / 2 lands cleanly on `unit` so all 3 ticks are exact integers.
+      if (((snappedHi - snappedLo) / unit) % 2 !== 0) {
+        snappedHi += unit;
+      }
+      minVal = snappedLo;
+      maxVal = snappedHi;
+    }
     const span = Math.max(1, maxVal - minVal);
+    const yTicks = [minVal, (minVal + maxVal) / 2, maxVal];
 
     // x is proportional to each checkpoint's real timestamp (never its array index), so uneven
     // checkpoint spacing and the unpriced gap land on their true dates.
@@ -296,9 +317,9 @@ export function HistoricalAnalyticsView() {
       const room = Math.min(prevGap, nextGap) - 1.5;
       return Math.max(2.5, Math.min(maxW, Number.isFinite(room) ? room : maxW));
     };
-    const yForVal = (v: number) => 172 - ((v - minVal) / span) * 144;
+    const yForVal = (v: number) => 168 - ((v - minVal) / span) * 136;
     const maxBps = Math.max(80, ...pts.map((c) => c.exitGapBps ?? 0));
-    const yForBps = (bps: number) => 68 - (Math.min(maxBps, bps) / maxBps) * 48;
+    const yForBps = (bps: number) => 64 - (Math.min(maxBps, bps) / maxBps) * 46;
 
     const buildSegments = (selector: (c: HistoricalCheckpoint) => number | null) => {
       const segs: string[] = [];
@@ -324,30 +345,54 @@ export function HistoricalAnalyticsView() {
         ? buildSegments((c) => c.swapRealizableBase)
         : buildSegments((c) => c.twrIndex);
 
+    // Widen unpriced-label collision guard (95 SVG units) so dated break labels NEVER overlap x-axis ticks.
+    const unpricedXs = pts.flatMap((c, i) => (c.completeness === "unpriced" ? [xFor(i)] : []));
     const xTicks: { idx: number; label: string }[] = [];
     if (pts.length === 1) {
       xTicks.push({ idx: 0, label: pts[0]!.dateLabel });
     } else if (pts.length > 1) {
       const midTs = firstTs + tsSpan / 2;
-      let mid = Math.floor((pts.length - 1) / 2);
+      let mid: number | null = null;
       if (tsSpan > 0) {
-        // Keep the mid tick clear of unpriced markers so their dated labels never collide.
-        const unpricedXs = pts.flatMap((c, i) => (c.completeness === "unpriced" ? [xFor(i)] : []));
         let best = Number.POSITIVE_INFINITY;
         pts.forEach((c, i) => {
+          if (i === 0 || i === pts.length - 1) return;
           const d = Math.abs(c.timestampUnixSecs - midTs);
-          const nearUnpriced = unpricedXs.some((ux) => Math.abs(ux - xFor(i)) < 40);
-          if (d < best && c.completeness !== "unpriced" && !nearUnpriced) {
+          const nearUnpriced = unpricedXs.some((ux) => Math.abs(ux - xFor(i)) < 95);
+          const nearEnds = Math.abs(xFor(i) - xFor(0)) < 75 || Math.abs(xFor(pts.length - 1) - xFor(i)) < 75;
+          if (d < best && c.completeness !== "unpriced" && !nearUnpriced && !nearEnds) {
             best = d;
             mid = i;
           }
         });
       }
-      const indices = Array.from(new Set([0, mid, pts.length - 1]));
+      const indices = Array.from(
+        new Set(mid !== null ? [0, mid, pts.length - 1] : [0, pts.length - 1]),
+      );
       for (const i of indices) {
         xTicks.push({ idx: i, label: pts[i]!.dateLabel });
       }
     }
+
+    // External deposit / withdrawal markers on the Value chart
+    const cashflowMarkers =
+      curveMode === "value"
+        ? pts.flatMap((c, idx) => {
+            if (Math.abs(c.externalCashflowBase) < 0.01) return [];
+            const val = c.swapRealizableBase ?? c.onchainMarkBase;
+            if (val === null) return [];
+            const cx = xFor(idx);
+            const cy = yForVal(val);
+            const isDeposit = c.externalCashflowBase > 0;
+            const absVal = Math.abs(c.externalCashflowBase);
+            const compactAmt =
+              absVal >= 1_000
+                ? `${Number.isInteger(absVal / 1_000) ? absVal / 1_000 : (absVal / 1_000).toFixed(1)}k`
+                : absVal.toFixed(0);
+            const label = `${isDeposit ? "+" : UNICODE_MINUS}${compactAmt}`;
+            return [{ idx, cx, cy, isDeposit, label, dateLabel: c.dateLabel }];
+          })
+        : [];
 
     // Checkpoints before the requested From date are shaded and labeled (never silently mixed in).
     const firstInWindow = submitted
@@ -362,6 +407,7 @@ export function HistoricalAnalyticsView() {
       padR,
       minVal,
       maxVal,
+      yTicks,
       maxBps,
       xFor,
       barWidthAt,
@@ -370,6 +416,7 @@ export function HistoricalAnalyticsView() {
       markSegments,
       exitSegments,
       xTicks,
+      cashflowMarkers,
       outsideUntilX,
     };
   }, [payload, curveMode, submitted]);
@@ -473,12 +520,40 @@ export function HistoricalAnalyticsView() {
   }, [externalCsvText, payload, toleranceBps]);
 
   const inBandCount = reconcile.rows.filter((r) => r.inBand).length;
+  const outBandCount = reconcile.rows.length - inBandCount;
+  const cursorIdx = hoveredIdx ?? pinnedIdx;
   const activeCheckpoint = payload
-    ? (payload.checkpoints[hoveredIdx ?? pinnedIdx] ?? payload.checkpoints[0] ?? null)
+    ? (payload.checkpoints[cursorIdx] ?? payload.checkpoints[0] ?? null)
     : null;
   const pinnedCheckpoint = payload
     ? (payload.checkpoints[pinnedIdx] ?? payload.checkpoints[payload.checkpoints.length - 1] ?? null)
     : null;
+
+  const handleScrubberKeyDown = useCallback(
+    (ev: React.KeyboardEvent<HTMLDivElement>) => {
+      if (!payload || payload.checkpoints.length === 0) return;
+      const last = payload.checkpoints.length - 1;
+      const cur = hoveredIdx ?? pinnedIdx;
+      if (ev.key === "ArrowLeft") {
+        ev.preventDefault();
+        setHoveredIdx(Math.max(0, cur - 1));
+      } else if (ev.key === "ArrowRight") {
+        ev.preventDefault();
+        setHoveredIdx(Math.min(last, cur + 1));
+      } else if (ev.key === "Home") {
+        ev.preventDefault();
+        setHoveredIdx(0);
+      } else if (ev.key === "End") {
+        ev.preventDefault();
+        setHoveredIdx(last);
+      } else if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        setPinnedIdx(cur);
+        setHoveredIdx(null);
+      }
+    },
+    [payload, hoveredIdx, pinnedIdx],
+  );
 
   const ccy = payload?.baseCurrency ?? "USDC";
   const money = (n: number, signed = false) =>
@@ -554,7 +629,7 @@ export function HistoricalAnalyticsView() {
     : [];
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-5">
       {isDemo && <DemoModeBanner />}
 
       <PageHeader
@@ -588,118 +663,159 @@ export function HistoricalAnalyticsView() {
         }
       />
 
-      {/* RPC-only query bar — wide full-address input (no last-character clipping) */}
-      <EditorialSheet as="section" aria-label={t("history.runAnalysis")}>
-        <form
-          onSubmit={handleRunAnalysis}
-          noValidate
-          data-testid="history-query-form"
-          className="grid grid-cols-1 gap-3.5 md:grid-cols-12 items-start"
+      {/* Compact editable query bar once loaded so the NAV chart fits in the first viewport */}
+      {payload && !editingQuery ? (
+        <div
+          data-testid="history-query-summary"
+          className="flex flex-wrap items-center justify-between gap-3 border-y border-rule py-2.5"
         >
-          <div className="md:col-span-5 space-y-1">
-            <label htmlFor="history-address" className="block type-caption font-medium text-ink-2">
-              {t("history.addressLabel")}
-            </label>
-            <input
-              id="history-address"
-              data-testid="history-address-input"
-              type="text"
-              inputMode="text"
-              autoComplete="off"
-              spellCheck={false}
-              aria-required="true"
-              aria-invalid={showAddressError}
-              aria-describedby={showAddressError ? addressErrorId : undefined}
-              value={address}
-              onChange={(ev) => setAddress(ev.target.value)}
-              onBlur={() => {
-                if (address.trim()) setAddressTouched(true);
-              }}
-              placeholder={t("history.addressPlaceholder")}
-              className={`${fieldClass} type-hash ${showAddressError ? "border-garnet-ink" : ""}`}
-            />
-            {showAddressError && (
-              <p id={addressErrorId} className="type-caption text-garnet-ink">
-                {t("history.addressRequired")}
-              </p>
-            )}
-          </div>
+          <p className="type-caption text-ink-2 min-w-0" data-ui-number="true">
+            <span className="font-medium text-ink">{t("history.loadedLabel")}</span>{" "}
+            <bdi dir="ltr" className="type-hash text-ink" title={payload.address}>
+              {payload.address ? truncateAddress(payload.address) : "—"}
+            </bdi>
+            {" · "}
+            {payload.chain} · <span className="type-hash">{payload.fromDate}</span> →{" "}
+            <span className="type-hash">{payload.toDate}</span> ·{" "}
+            {t(COST_BASIS_KEYS[payload.costBasisMethod])}
+          </p>
+          <button
+            type="button"
+            data-testid="history-edit-query-btn"
+            onClick={() => setEditingQuery(true)}
+            className="firn-ghost-btn type-caption min-h-8 text-glacier"
+          >
+            {t("history.editQuery")}
+          </button>
+        </div>
+      ) : (
+        <EditorialSheet as="section" aria-label={t("history.runAnalysis")} className="pt-4">
+          <form
+            onSubmit={handleRunAnalysis}
+            noValidate
+            data-testid="history-query-form"
+            className="grid grid-cols-1 gap-3 md:grid-cols-12 items-start"
+          >
+            <div className="md:col-span-5 space-y-1">
+              <label htmlFor="history-address" className="block type-caption font-medium text-ink-2">
+                {t("history.addressLabel")}
+              </label>
+              <input
+                id="history-address"
+                data-testid="history-address-input"
+                type="text"
+                inputMode="text"
+                autoComplete="off"
+                spellCheck={false}
+                aria-required="true"
+                aria-invalid={showAddressError}
+                aria-describedby={showAddressError ? addressErrorId : undefined}
+                value={address}
+                onChange={(ev) => setAddress(ev.target.value)}
+                onBlur={() => {
+                  if (address.trim()) setAddressTouched(true);
+                }}
+                placeholder={t("history.addressPlaceholder")}
+                className={`${fieldClass} type-hash ${showAddressError ? "border-garnet-ink" : ""}`}
+              />
+              {showAddressError && (
+                <p id={addressErrorId} className="type-caption text-garnet-ink">
+                  {t("history.addressRequired")}
+                </p>
+              )}
+            </div>
 
-          <div className="md:col-span-2 space-y-1">
-            <label htmlFor="history-chain" className="block type-caption font-medium text-ink-2">
-              {t("history.chainLabel")}
-            </label>
-            <select
-              id="history-chain"
-              value={chain}
-              onChange={(ev) => setChain(ev.target.value)}
-              className={`${fieldClass} type-caption font-medium`}
-            >
-              <option value="Base">Base</option>
-              <option value="Ethereum Mainnet">Ethereum Mainnet</option>
-              <option value="Optimism">Optimism</option>
-              <option value="Arbitrum One">Arbitrum One</option>
-            </select>
-          </div>
+            <div className="md:col-span-2 space-y-1">
+              <label htmlFor="history-chain" className="block type-caption font-medium text-ink-2">
+                {t("history.chainLabel")}
+              </label>
+              <select
+                id="history-chain"
+                value={chain}
+                onChange={(ev) => setChain(ev.target.value)}
+                className={`${fieldClass} type-caption font-medium`}
+              >
+                <option value="Base">Base</option>
+                <option value="Ethereum Mainnet">Ethereum Mainnet</option>
+                <option value="Optimism">Optimism</option>
+                <option value="Arbitrum One">Arbitrum One</option>
+              </select>
+            </div>
 
-          <div className="md:col-span-2 space-y-1">
-            <label htmlFor="history-from" className="block type-caption font-medium text-ink-2">
-              {t("history.fromLabel")}
-            </label>
-            <input
-              id="history-from"
-              type="date"
-              value={fromDate}
-              onChange={(ev) => setFromDate(ev.target.value)}
-              className={`${fieldClass} type-caption`}
-            />
-          </div>
+            <div className="md:col-span-2 space-y-1">
+              <label htmlFor="history-from" className="block type-caption font-medium text-ink-2">
+                {t("history.fromLabel")} (YYYY-MM-DD)
+              </label>
+              <input
+                id="history-from"
+                type="text"
+                inputMode="numeric"
+                pattern="\d{4}-\d{2}-\d{2}"
+                placeholder="YYYY-MM-DD"
+                value={fromDate}
+                onChange={(ev) => setFromDate(ev.target.value)}
+                className={`${fieldClass} type-hash`}
+              />
+            </div>
 
-          <div className="md:col-span-2 space-y-1">
-            <label htmlFor="history-to" className="block type-caption font-medium text-ink-2">
-              {t("history.toLabel")}
-            </label>
-            <input
-              id="history-to"
-              type="date"
-              value={toDate}
-              onChange={(ev) => setToDate(ev.target.value)}
-              className={`${fieldClass} type-caption`}
-            />
-          </div>
+            <div className="md:col-span-2 space-y-1">
+              <label htmlFor="history-to" className="block type-caption font-medium text-ink-2">
+                {t("history.toLabel")} (YYYY-MM-DD)
+              </label>
+              <input
+                id="history-to"
+                type="text"
+                inputMode="numeric"
+                pattern="\d{4}-\d{2}-\d{2}"
+                placeholder="YYYY-MM-DD"
+                value={toDate}
+                onChange={(ev) => setToDate(ev.target.value)}
+                className={`${fieldClass} type-hash`}
+              />
+            </div>
 
-          <div className="md:col-span-1 space-y-1">
-            <label htmlFor="history-cost-basis" className="block type-caption font-medium text-ink-2">
-              {t("history.costBasisLabel")}
-            </label>
-            <select
-              id="history-cost-basis"
-              data-testid="history-cost-basis-select"
-              value={costBasis}
-              onChange={(ev) => setCostBasis(ev.target.value as CostBasisMethod)}
-              className={`${fieldClass} px-2 type-caption font-medium`}
-            >
-              {COST_BASIS_OPTIONS.map((m) => (
-                <option key={m} value={m}>
-                  {t(COST_BASIS_KEYS[m])}
-                </option>
-              ))}
-            </select>
-          </div>
+            <div className="md:col-span-1 space-y-1">
+              <label htmlFor="history-cost-basis" className="block type-caption font-medium text-ink-2">
+                {t("history.costBasisLabel")}
+              </label>
+              <select
+                id="history-cost-basis"
+                data-testid="history-cost-basis-select"
+                value={costBasis}
+                onChange={(ev) => setCostBasis(ev.target.value as CostBasisMethod)}
+                className={`${fieldClass} px-2 type-caption font-medium`}
+              >
+                {COST_BASIS_OPTIONS.map((m) => (
+                  <option key={m} value={m}>
+                    {t(COST_BASIS_KEYS[m])}
+                  </option>
+                ))}
+              </select>
+            </div>
 
-          <div className="md:col-span-12 flex justify-end pt-1">
-            <button
-              type="submit"
-              data-testid="history-run-btn"
-              data-variant="primary"
-              disabled={loading}
-              className="firn-pill-cta px-6 py-2.5 type-body-sm min-h-10"
-            >
-              {loading ? t("history.reconstructing") : t("history.runAnalysis")}
-            </button>
-          </div>
-        </form>
-      </EditorialSheet>
+            <div className="md:col-span-12 flex items-center justify-end gap-2 pt-1">
+              {payload && !isStale && (
+                <button
+                  type="button"
+                  onClick={() => setEditingQuery(false)}
+                  className="firn-ghost-btn type-caption min-h-9"
+                >
+                  {t("history.collapseQuery")}
+                </button>
+              )}
+              <button
+                type="submit"
+                data-testid="history-run-btn"
+                data-variant="primary"
+                disabled={loading}
+                className="firn-pill-cta px-6 py-2.5 type-body-sm min-h-10"
+              >
+                {loading ? t("history.reconstructing") : t("history.runAnalysis")}
+              </button>
+            </div>
+          </form>
+        </EditorialSheet>
+      )}
 
       {/* Ready prompt before the first query (0 unprompted 503 console errors on live mount) */}
       {result === null && !loading && (
@@ -732,65 +848,69 @@ export function HistoricalAnalyticsView() {
 
       {payload && attribution && (
         <>
-          {/* Provenance + honesty notices */}
-          <div className="space-y-2" data-testid="history-provenance">
-            <p className="type-caption text-ink-2" data-ui-number="true">
-              <span className="font-medium text-ink">{t("history.loadedLabel")}</span>{" "}
-              <bdi dir="ltr" className="type-hash text-ink" title={payload.address}>
-                {payload.address ? truncateAddress(payload.address) : "—"}
-              </bdi>
-              {" · "}
-              {payload.chain} · {payload.fromDate} → {payload.toDate} ·{" "}
-              {t(COST_BASIS_KEYS[payload.costBasisMethod])}
-            </p>
+          {/* Honesty & drift notices (provenance already lives in the compact summary bar when collapsed) */}
+          {(editingQuery || isStale || addressMismatch || methodMismatch || windowStartsEarly) && (
+            <div className="space-y-2" data-testid="history-provenance">
+              {editingQuery && (
+                <p className="type-caption text-ink-2" data-ui-number="true">
+                  <span className="font-medium text-ink">{t("history.loadedLabel")}</span>{" "}
+                  <bdi dir="ltr" className="type-hash text-ink" title={payload.address}>
+                    {payload.address ? truncateAddress(payload.address) : "—"}
+                  </bdi>
+                  {" · "}
+                  {payload.chain} · {payload.fromDate} → {payload.toDate} ·{" "}
+                  {t(COST_BASIS_KEYS[payload.costBasisMethod])}
+                </p>
+              )}
 
-            {isStale && (
-              <p
-                id={staleNoticeId}
-                role="status"
-                data-testid="history-stale-notice"
-                className="flex flex-wrap items-center gap-2 rounded-lg border border-saffron-ink bg-saffron-wash px-3 py-2 type-caption text-ink"
-              >
-                <StatusGlyph state="caution" size={14} decorative />
-                <span className="font-medium">{t("history.staleNotice")}</span>
-                <span className="text-ink-2">{t("history.staleDownloads")}</span>
-              </p>
-            )}
+              {isStale && (
+                <p
+                  id={staleNoticeId}
+                  role="status"
+                  data-testid="history-stale-notice"
+                  className="flex flex-wrap items-center gap-2 rounded-lg border border-saffron-ink bg-saffron-wash px-3 py-2 type-caption text-ink"
+                >
+                  <StatusGlyph state="caution" size={14} decorative />
+                  <span className="font-medium">{t("history.staleNotice")}</span>
+                  <span className="text-ink-2">{t("history.staleDownloads")}</span>
+                </p>
+              )}
 
-            {(addressMismatch || methodMismatch || windowStartsEarly) && (
-              <ul className="space-y-1 type-caption text-saffron-ink" data-testid="history-response-mismatch">
-                {addressMismatch && submitted && (
-                  <li className="flex items-start gap-1.5">
-                    <StatusGlyph state="caution" size={14} decorative className="mt-0.5" />
-                    <span>
-                      {t("history.addressMismatchLead")}{" "}
-                      <bdi dir="ltr" className="type-hash">{truncateAddress(payload.address)}</bdi>,{" "}
-                      {t("history.addressMismatchTail")}{" "}
-                      <bdi dir="ltr" className="type-hash">{truncateAddress(submitted.address)}</bdi>.
-                    </span>
-                  </li>
-                )}
-                {methodMismatch && submitted && (
-                  <li className="flex items-start gap-1.5">
-                    <StatusGlyph state="caution" size={14} decorative className="mt-0.5" />
-                    <span>
-                      {t("history.methodMismatch")} {t(COST_BASIS_KEYS[payload.costBasisMethod])} ≠{" "}
-                      {t(COST_BASIS_KEYS[submitted.costBasisMethod])}
-                    </span>
-                  </li>
-                )}
-                {windowStartsEarly && submitted && (
-                  <li className="flex items-start gap-1.5">
-                    <StatusGlyph state="caution" size={14} decorative className="mt-0.5" />
-                    <span>
-                      {t("history.windowEarlyLead")} {payload.fromDate},{" "}
-                      {t("history.windowEarlyTail")} {submitted.fromDate}.
-                    </span>
-                  </li>
-                )}
-              </ul>
-            )}
-          </div>
+              {(addressMismatch || methodMismatch || windowStartsEarly) && (
+                <ul className="space-y-1 type-caption text-saffron-ink" data-testid="history-response-mismatch">
+                  {addressMismatch && submitted && (
+                    <li className="flex items-start gap-1.5">
+                      <StatusGlyph state="caution" size={14} decorative className="mt-0.5" />
+                      <span>
+                        {t("history.addressMismatchLead")}{" "}
+                        <bdi dir="ltr" className="type-hash">{truncateAddress(payload.address)}</bdi>,{" "}
+                        {t("history.addressMismatchTail")}{" "}
+                        <bdi dir="ltr" className="type-hash">{truncateAddress(submitted.address)}</bdi>.
+                      </span>
+                    </li>
+                  )}
+                  {methodMismatch && submitted && (
+                    <li className="flex items-start gap-1.5">
+                      <StatusGlyph state="caution" size={14} decorative className="mt-0.5" />
+                      <span>
+                        {t("history.methodMismatch")} {t(COST_BASIS_KEYS[payload.costBasisMethod])} ≠{" "}
+                        {t(COST_BASIS_KEYS[submitted.costBasisMethod])}
+                      </span>
+                    </li>
+                  )}
+                  {windowStartsEarly && submitted && (
+                    <li className="flex items-start gap-1.5">
+                      <StatusGlyph state="caution" size={14} decorative className="mt-0.5" />
+                      <span>
+                        {t("history.windowEarlyLead")} {payload.fromDate},{" "}
+                        {t("history.windowEarlyTail")} {submitted.fromDate}.
+                      </span>
+                    </li>
+                  )}
+                </ul>
+              )}
+            </div>
+          )}
 
           <FractionHeader
             completed={payload.backfillCompleted}
@@ -804,73 +924,83 @@ export function HistoricalAnalyticsView() {
             }
           />
 
-          <FigureStrip
-            ariaLabel={t("history.figuresLabel")}
-            items={[
-              {
-                id: "twr",
-                label: t("history.kpiTwr"),
-                value:
-                  payload.summary.windowTwrBps !== null
-                    ? formatPercentFromBps(payload.summary.windowTwrBps, locale)
-                    : "—",
-                detail: t("history.fig.twrDetail"),
-              },
-              {
-                id: "mwr",
-                label: t("history.kpiMwr"),
-                value:
-                  payload.summary.windowMwrBps !== null
-                    ? formatPercentFromBps(payload.summary.windowMwrBps, locale)
-                    : "—",
-                detail: t("history.fig.mwrDetail"),
-              },
-              {
-                id: "pnl",
-                label: t("history.fig.pnl"),
-                value:
-                  payload.summary.totalPnlBase !== null ? (
-                    <Amount
-                      value={payload.summary.totalPnlBase.toFixed(2)}
-                      denom={ccy}
-                      signed
-                      prefixAtLeast={payload.summary.hasIncompleteCheckpoints}
-                      className="type-figure"
-                    />
-                  ) : (
-                    "—"
-                  ),
-                detail: `${t("history.fig.pnlDetail")} ${
-                  payload.summary.netContributionsBase !== null
-                    ? `${money(payload.summary.netContributionsBase, true)} ${ccy}`
-                    : "—"
-                }`,
-              },
-              {
-                id: "gap",
-                label: t("history.kpiGap"),
-                value:
-                  payload.summary.currentGapBps !== null
-                    ? formatBps(payload.summary.currentGapBps, locale, { decimals: 0 })
-                    : "—",
-                detail: payload.summary.hasIncompleteCheckpoints
-                  ? t("history.fig.gapBreak")
-                  : t("history.fig.gapAllPriced"),
-              },
-            ]}
-          />
+          {(() => {
+            const firstCp = payload.checkpoints[0];
+            const lastCp = payload.checkpoints[payload.checkpoints.length - 1];
+            const endpointsPriced =
+              Boolean(firstCp && firstCp.swapRealizableBase !== null) &&
+              Boolean(lastCp && lastCp.swapRealizableBase !== null);
+            const pnlNeedsFloor = payload.summary.hasIncompleteCheckpoints && !endpointsPriced;
+            return (
+              <FigureStrip
+                ariaLabel={t("history.figuresLabel")}
+                items={[
+                  {
+                    id: "twr",
+                    label: t("history.kpiTwr"),
+                    value:
+                      payload.summary.windowTwrBps !== null
+                        ? formatPercentFromBps(payload.summary.windowTwrBps, locale)
+                        : "—",
+                    detail: payload.summary.hasIncompleteCheckpoints
+                      ? `${t("history.fig.twrDetail")} · ${t("history.fig.gapBreak")}`
+                      : t("history.fig.twrDetail"),
+                  },
+                  {
+                    id: "mwr",
+                    label: t("history.kpiMwr"),
+                    value:
+                      payload.summary.windowMwrBps !== null
+                        ? formatPercentFromBps(payload.summary.windowMwrBps, locale)
+                        : "—",
+                    detail: t("history.fig.mwrDetail"),
+                  },
+                  {
+                    id: "pnl",
+                    label: t("history.fig.pnl"),
+                    value:
+                      payload.summary.totalPnlBase !== null ? (
+                        <Amount
+                          value={payload.summary.totalPnlBase.toFixed(2)}
+                          denom={ccy}
+                          signed
+                          prefixAtLeast={pnlNeedsFloor}
+                          className="type-figure"
+                        />
+                      ) : (
+                        "—"
+                      ),
+                    detail: `${t("history.fig.pnlDetail")} ${
+                      payload.summary.netContributionsBase !== null
+                        ? `${money(payload.summary.netContributionsBase, true)} ${ccy}`
+                        : "—"
+                    }`,
+                  },
+                  {
+                    id: "gap",
+                    label: t("history.kpiGap"),
+                    value:
+                      payload.summary.currentGapBps !== null
+                        ? formatBps(payload.summary.currentGapBps, locale, { decimals: 0 })
+                        : "—",
+                    detail: t("history.fig.gapLatestPriced"),
+                  },
+                ]}
+              />
+            );
+          })()}
 
           {/* Equity curve + aligned exit gap strip + the single elevated Pinned Checkpoint card */}
           {payload.checkpoints.length > 0 && activeCheckpoint && pinnedCheckpoint && (
-            <div className="grid grid-cols-1 gap-x-10 gap-y-8 xl:grid-cols-12 items-start">
-              <EditorialSheet as="section" aria-labelledby="history-chart-title" className="xl:col-span-8">
-                <figure className="m-0 space-y-4">
+            <div className="grid grid-cols-1 gap-x-8 gap-y-6 xl:grid-cols-12 items-start">
+              <EditorialSheet as="section" aria-labelledby="history-chart-title" className="xl:col-span-8 pt-4">
+                <figure className="m-0 space-y-3">
                   <div className="flex flex-wrap items-end justify-between gap-3">
                     <div className="space-y-1">
                       <h2 id="history-chart-title" className="type-title text-ink">
                         {t("history.chartTitle")}
                       </h2>
-                      <div className="flex flex-wrap items-center gap-4 type-caption text-ink-2">
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 type-caption text-ink-2">
                         <span data-ui-number="true">
                           {activeCheckpoint.dateLabel} ·{" "}
                           {activeCheckpoint.swapRealizableBase !== null
@@ -885,6 +1015,14 @@ export function HistoricalAnalyticsView() {
                           <span aria-hidden="true" className="inline-block w-4 border-t-2 border-lagoon-ink" />
                           <span>{t("review.realizableExit")}</span>
                         </span>
+                        {curveMode === "value" && chartGeometry.cashflowMarkers.length > 0 && (
+                          <span className="inline-flex items-center gap-1.5">
+                            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                              <polygon points="5,1 9,8 1,8" fill="var(--glacier)" />
+                            </svg>
+                            <span>{t("history.cashflowLegend")}</span>
+                          </span>
+                        )}
                       </div>
                     </div>
 
@@ -900,8 +1038,9 @@ export function HistoricalAnalyticsView() {
                   </div>
 
                   <svg
-                    viewBox={`0 0 ${chartGeometry.width} 214`}
-                    className="w-full h-52 block"
+                    viewBox={`0 0 ${chartGeometry.width} 208`}
+                    className="w-full h-auto block"
+                    data-testid="history-nav-svg"
                     role="img"
                     aria-label={t("history.chartAria")}
                   >
@@ -910,15 +1049,15 @@ export function HistoricalAnalyticsView() {
                       <g aria-hidden="true">
                         <rect
                           x={chartGeometry.padL}
-                          y="20"
+                          y="18"
                           width={Math.max(0, chartGeometry.outsideUntilX - chartGeometry.padL)}
-                          height="152"
+                          height="150"
                           fill="var(--well)"
                           fillOpacity="0.8"
                         />
                         <text
                           x={chartGeometry.padL + 4}
-                          y="32"
+                          y="30"
                           fill="var(--ink-2)"
                           fontSize="11"
                         >
@@ -927,12 +1066,11 @@ export function HistoricalAnalyticsView() {
                       </g>
                     )}
 
-                    {[0, 0.5, 1].map((frac) => {
-                      const y = 172 - frac * 144;
-                      const val =
-                        chartGeometry.minVal + frac * (chartGeometry.maxVal - chartGeometry.minVal);
+                    {/* Clean rounded Y ticks */}
+                    {chartGeometry.yTicks.map((val, tIdx) => {
+                      const y = chartGeometry.yForVal(val);
                       return (
-                        <g key={frac}>
+                        <g key={`${tIdx}-${val}`}>
                           <line
                             x1={chartGeometry.padL}
                             y1={y}
@@ -964,7 +1102,7 @@ export function HistoricalAnalyticsView() {
                         <text
                           key={tick.idx}
                           x={tx}
-                          y="206"
+                          y="202"
                           textAnchor={
                             tick.idx === 0
                               ? "start"
@@ -978,6 +1116,54 @@ export function HistoricalAnalyticsView() {
                         >
                           {tick.label}
                         </text>
+                      );
+                    })}
+
+                    {/* External deposit / withdrawal event markers offset cleanly from vertical dashed guide lines */}
+                    {chartGeometry.cashflowMarkers.map((m) => {
+                      const labelY = m.isDeposit
+                        ? Math.max(14, m.cy - 10)
+                        : Math.min(160, m.cy + 16);
+                      const triY = m.isDeposit ? Math.max(20, m.cy - 6) : Math.min(152, m.cy + 8);
+                      const nearRightEdge = m.cx > chartGeometry.width - chartGeometry.padR - 54;
+                      const labelX = nearRightEdge ? m.cx - 8 : m.cx + 8;
+                      const labelAnchor = nearRightEdge ? "end" : "start";
+                      return (
+                        <g key={`cf-${m.idx}`} data-testid={`history-cashflow-marker-${m.idx}`}>
+                          <line
+                            x1={m.cx}
+                            y1="20"
+                            x2={m.cx}
+                            y2="168"
+                            stroke={m.isDeposit ? "var(--glacier)" : "var(--ember-ink)"}
+                            strokeWidth="1"
+                            strokeDasharray="2 3"
+                            strokeOpacity="0.65"
+                          />
+                          <polygon
+                            points={
+                              m.isDeposit
+                                ? `${m.cx},${triY - 4} ${m.cx + 4},${triY + 3} ${m.cx - 4},${triY + 3}`
+                                : `${m.cx},${triY + 4} ${m.cx + 4},${triY - 3} ${m.cx - 4},${triY - 3}`
+                            }
+                            fill={m.isDeposit ? "var(--glacier)" : "var(--ember-ink)"}
+                          />
+                          <text
+                            x={labelX}
+                            y={labelY}
+                            textAnchor={labelAnchor}
+                            fill={m.isDeposit ? "var(--glacier)" : "var(--ember-ink)"}
+                            stroke="var(--canvas)"
+                            strokeWidth="4"
+                            strokeLinejoin="round"
+                            paintOrder="stroke"
+                            fontSize="10.5"
+                            fontWeight="500"
+                            fontFamily="var(--font-mono)"
+                          >
+                            {m.label}
+                          </text>
+                        </g>
                       );
                     })}
 
@@ -1000,6 +1186,11 @@ export function HistoricalAnalyticsView() {
                       const cx = chartGeometry.xFor(idx);
                       const val = curveMode === "value" ? c.swapRealizableBase : c.twrIndex;
                       const isPinned = idx === pinnedIdx;
+                      const isCursor = idx === cursorIdx;
+                      const clampedLabelX = Math.max(
+                        chartGeometry.padL + 68,
+                        Math.min(chartGeometry.width - chartGeometry.padR - 68, cx),
+                      );
                       return (
                         <g
                           key={`${c.timestampUnixSecs}-${idx}`}
@@ -1008,26 +1199,34 @@ export function HistoricalAnalyticsView() {
                           onMouseLeave={() => setHoveredIdx(null)}
                           onClick={() => setPinnedIdx(idx)}
                         >
-                          <rect x={cx - 10} y="16" width="20" height="168" fill="transparent" />
+                          <rect x={cx - 10} y="16" width="20" height="164" fill="transparent" />
                           {val === null ? (
                             <g>
-                              <rect x={cx - 8} y="24" width="16" height="148" fill="var(--well)" fillOpacity="0.7" />
-                              <circle cx={cx} cy="172" r="4.5" fill="var(--sheet)" stroke="var(--ink-2)" strokeWidth="1.5" />
-                              <text x={cx} y="190" textAnchor="middle" fill="var(--ink-2)" fontSize="11">
+                              <rect x={cx - 8} y="22" width="16" height="146" fill="var(--well)" fillOpacity="0.7" />
+                              <circle cx={cx} cy="168" r="4.5" fill="var(--sheet)" stroke="var(--ink-2)" strokeWidth="1.5" />
+                              <text x={clampedLabelX} y="186" textAnchor="middle" fill="var(--ink-2)" fontSize="11">
                                 <tspan fontFamily="var(--font-mono)">{c.dateLabel}</tspan>
                                 {` · ${t("fin.unpriced")}`}
                               </text>
                             </g>
                           ) : (
                             <>
-                              {isPinned && (
-                                <line x1={cx} y1="24" x2={cx} y2="172" stroke="var(--glacier)" strokeWidth="1.25" />
+                              {(isPinned || isCursor) && (
+                                <line
+                                  x1={cx}
+                                  y1="22"
+                                  x2={cx}
+                                  y2="168"
+                                  stroke="var(--glacier)"
+                                  strokeWidth={isPinned ? "1.25" : "1"}
+                                  strokeDasharray={isPinned ? undefined : "3 3"}
+                                />
                               )}
                               <circle
                                 cx={cx}
                                 cy={chartGeometry.yForVal(val)}
-                                r={isPinned ? 4.5 : hoveredIdx === idx ? 3.5 : 2.25}
-                                fill={isPinned ? "var(--glacier)" : "var(--lagoon-ink)"}
+                                r={isPinned ? 4.5 : isCursor ? 3.5 : 2.25}
+                                fill={isPinned || isCursor ? "var(--glacier)" : "var(--lagoon-ink)"}
                                 stroke={isPinned ? "var(--sheet)" : "none"}
                                 strokeWidth={isPinned ? 1.5 : 0}
                               />
@@ -1038,37 +1237,94 @@ export function HistoricalAnalyticsView() {
                     })}
                   </svg>
 
+                  {/* Keyboard-focusable checkpoint selector (Left/Right arrows + Enter updates inspector) */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-rule pt-2">
+                    <div
+                      role="slider"
+                      tabIndex={0}
+                      data-testid="history-checkpoint-selector"
+                      aria-label={t("history.checkpointSelector")}
+                      aria-valuemin={1}
+                      aria-valuemax={payload.checkpoints.length}
+                      aria-valuenow={cursorIdx + 1}
+                      aria-valuetext={`${activeCheckpoint.dateLabel} — ${
+                        activeCheckpoint.swapRealizableBase !== null
+                          ? `${money(activeCheckpoint.swapRealizableBase)} ${ccy}`
+                          : t("fin.unpriced")
+                      }`}
+                      onKeyDown={handleScrubberKeyDown}
+                      className="inline-flex items-center gap-2 rounded-lg border border-rule bg-sheet px-2.5 py-1 type-caption text-ink"
+                    >
+                      <span className="type-hash font-medium" data-ui-number="true">
+                        {activeCheckpoint.dateLabel}
+                      </span>
+                      <span className="text-ink-3" data-ui-number="true">
+                        ({cursorIdx + 1}/{payload.checkpoints.length})
+                      </span>
+                      <span className="text-ink-2 hidden sm:inline">· {t("history.checkpointHint")}</span>
+                    </div>
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        data-testid="history-checkpoint-prev"
+                        aria-label={t("history.checkpointPrev")}
+                        disabled={pinnedIdx <= 0}
+                        onClick={() => {
+                          setHoveredIdx(null);
+                          setPinnedIdx((p) => Math.max(0, p - 1));
+                        }}
+                        className="firn-ghost-btn type-caption min-h-8 disabled:text-ink-3"
+                      >
+                        ←
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="history-checkpoint-next"
+                        aria-label={t("history.checkpointNext")}
+                        disabled={pinnedIdx >= payload.checkpoints.length - 1}
+                        onClick={() => {
+                          setHoveredIdx(null);
+                          setPinnedIdx((p) => Math.min(payload.checkpoints.length - 1, p + 1));
+                        }}
+                        className="firn-ghost-btn type-caption min-h-8 disabled:text-ink-3"
+                      >
+                        →
+                      </button>
+                    </div>
+                  </div>
+
                   {/* Aligned exit gap strip (bps) */}
-                  <div className="pt-3 border-t border-rule space-y-1.5">
+                  <div className="pt-2.5 border-t border-rule space-y-1">
                     <div className="flex items-center justify-between type-caption text-ink-2">
                       <span className="font-medium">{t("history.exitGapStrip")}</span>
                       <span className="text-ink-3">{t("history.sharedAxis")}</span>
                     </div>
                     <svg
-                      viewBox={`0 0 ${chartGeometry.width} 82`}
-                      className="w-full h-20 block"
+                      viewBox={`0 0 ${chartGeometry.width} 76`}
+                      className="w-full h-auto block"
+                      data-testid="history-gap-strip-svg"
                       role="img"
                       aria-label={t("history.gapStripAria")}
                     >
                       <SvgPatternsDefs idPrefix="eg" />
                       <line
                         x1={chartGeometry.padL}
-                        y1="68"
+                        y1="64"
                         x2={chartGeometry.width - chartGeometry.padR}
-                        y2="68"
+                        y2="64"
                         stroke="var(--line-control)"
                       />
-                      <text x={chartGeometry.padL - 8} y="71" textAnchor="end" fill="var(--ink-3)" fontSize="11" fontFamily="var(--font-mono)">
+                      <text x={chartGeometry.padL - 8} y="67" textAnchor="end" fill="var(--ink-3)" fontSize="11" fontFamily="var(--font-mono)">
                         0
                       </text>
-                      <text x={chartGeometry.padL - 8} y="24" textAnchor="end" fill="var(--ink-3)" fontSize="11" fontFamily="var(--font-mono)">
+                      <text x={chartGeometry.padL - 8} y="22" textAnchor="end" fill="var(--ink-3)" fontSize="11" fontFamily="var(--font-mono)">
                         {chartGeometry.maxBps} bps
                       </text>
                       {payload.checkpoints.map((c, idx) => {
                         const cx = chartGeometry.xFor(idx);
                         if (c.exitGapBps === null) return null;
                         const topY = chartGeometry.yForBps(c.exitGapBps);
-                        const h = Math.max(2, 68 - topY);
+                        const h = Math.max(2, 64 - topY);
                         const gapW = chartGeometry.barWidthAt(idx, 10);
                         return (
                           <rect
@@ -1093,7 +1349,7 @@ export function HistoricalAnalyticsView() {
               </EditorialSheet>
 
               {/* The view's ONLY elevated card: Pinned Checkpoint */}
-              <aside className="xl:col-span-4" aria-labelledby="history-pinned-title">
+              <aside className="xl:col-span-4" aria-labelledby="history-pinned-title" data-testid="history-pinned-card">
                 <EditorialSheet elevated className="p-5 space-y-3">
                   <div className="flex items-center justify-between gap-2 pb-2 border-b border-rule">
                     <h2 id="history-pinned-title" className="type-title text-ink">
@@ -1224,7 +1480,13 @@ export function HistoricalAnalyticsView() {
                         value={attribution.pnl.toFixed(2)}
                         denom={ccy}
                         signed
-                        prefixAtLeast={payload.summary.hasIncompleteCheckpoints}
+                        prefixAtLeast={
+                          payload.summary.hasIncompleteCheckpoints &&
+                          !(
+                            payload.checkpoints[0]?.swapRealizableBase !== null &&
+                            payload.checkpoints[payload.checkpoints.length - 1]?.swapRealizableBase !== null
+                          )
+                        }
                         className="type-body-medium"
                       />
                     ) : (
@@ -1473,9 +1735,16 @@ export function HistoricalAnalyticsView() {
                   </div>
 
                   <div className="md:col-span-7 space-y-2.5">
-                    <div className="type-body-sm font-medium text-ink" data-ui-number="true" role="status">
-                      {formatInteger(inBandCount, locale)} / {formatInteger(reconcile.rows.length, locale)}{" "}
-                      {t("history.reconcile.within")} ±{toleranceBps} bps
+                    <div
+                      data-testid="history-reconcile-summary"
+                      className="type-body-sm font-medium text-ink"
+                      data-ui-number="true"
+                      role="status"
+                    >
+                      {formatInteger(inBandCount, locale)} {t("history.reconcile.withinShort")} ·{" "}
+                      {formatInteger(outBandCount, locale)} {t("history.reconcile.outsideShort")} ·{" "}
+                      {formatInteger(reconcile.skipped.length, locale)}{" "}
+                      {t("history.reconcile.skippedShort")} (±{toleranceBps} bps)
                     </div>
                     {reconcile.skipped.length > 0 && (
                       <div

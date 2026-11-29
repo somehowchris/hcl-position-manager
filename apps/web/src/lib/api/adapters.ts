@@ -14,6 +14,7 @@ import {
   type ValuationOutcomeKind,
 } from "@/lib/format/amount";
 import type { StatusGlyphState } from "@/lib/domain/glyphForState";
+import { RISK_THRESHOLDS } from "@/lib/domain/riskThresholds";
 import type {
   CostBasisLotRow,
   CostBasisMethod,
@@ -205,12 +206,12 @@ export function formatModuleImportSnippet(mod: ProtocolModuleEntry): string {
 // ============================================================================
 
 /** Layout constants shared with the Rail Map view (world units, pre-zoom). */
-export const RAIL_LANE_HEIGHT = 212;
+export const RAIL_LANE_HEIGHT = 228;
 export const RAIL_NODE_W = 216;
 export const RAIL_NODE_H = 120;
-const RAIL_NODE_GAP_X = 36;
-const RAIL_NODE_TOP = 64;
-const RAIL_ORIGIN_X = 36;
+export const RAIL_NODE_GAP_X = 36;
+export const RAIL_NODE_TOP = 74;
+export const RAIL_ORIGIN_X = 36;
 
 function prettifyArrows(label: string): string {
   return label.replace(/\s*->\s*/g, " → ").replace(/\s*=>\s*/g, " ⇒ ");
@@ -394,19 +395,26 @@ export function normalizeRailDag(
             ? "RCPT"
             : "TX";
 
-    const rawState = strVal(rec.state, "ready").toLowerCase();
+    // Truthful pre-broadcast status (P0-3): NEVER infer "succeeded" for wave 0, "live" for bridges,
+    // or "final-sealed" for guards before broadcast. Map ONLY explicit backend-reported execution
+    // states; pre-broadcast planned/ready steps share one honest "simulated" status.
+    const rawState = strVal(rec.execution_status ?? rec.status ?? rec.state, "simulated").toLowerCase();
     const status: StatusGlyphState =
-      rawState === "failed"
+      rawState === "failed" || rawState === "reverted"
         ? "failed"
-        : rawState === "blocked"
-          ? "caution"
-          : kindStr === "bridge"
-            ? "live"
-            : kindStr === "assert"
-              ? "final-sealed"
-              : wave === 0
+        : rawState === "blocked" || rawState === "critical"
+          ? "critical"
+          : rawState === "caution" || rawState === "warning"
+            ? "caution"
+            : rawState === "live" || rawState === "broadcasting" || rawState === "executing"
+              ? "live"
+              : rawState === "succeeded" || rawState === "confirmed"
                 ? "succeeded"
-                : "queued";
+                : rawState === "final_sealed" || rawState === "finalized" || rawState === "settled"
+                  ? "final-sealed"
+                  : rawState === "skipped"
+                    ? "skipped"
+                    : "simulated";
 
     const incomingEdge = asRec(rawEdges.find((e) => numVal(asRec(e)?.to, -1) === idx));
     const outgoingEdge = asRec(rawEdges.find((e) => numVal(asRec(e)?.from, -1) === idx));
@@ -464,12 +472,13 @@ export function normalizeRailDag(
           : rawKind === "resource_order"
             ? "order"
             : "data";
+    const rawEdgeState = strVal(e.state ?? e.status, "").toLowerCase();
     edges.push({
       id: `e-${i}`,
       from: fromId,
       to: toId,
       kind,
-      live: kind === "async_bridge",
+      live: kind === "async_bridge" && (rawEdgeState === "in_flight" || rawEdgeState === "live"),
     });
   });
 
@@ -509,10 +518,12 @@ export function normalizeRailDag(
     const ab = asRec(rab);
     if (!ab) return;
     const rawStatus = strVal(ab.status, "pending").toLowerCase();
+    // Pre-broadcast plans never fabricate an attested/live bridge before broadcast unless
+    // the backend explicitly reports settled/approved/in_flight execution progress.
     const status: RailAsyncBoundaryData["status"] =
       rawStatus === "settled" || rawStatus === "approved"
         ? "bridge-finalized"
-        : rawStatus === "in_flight" || rawStatus === "awaiting_resimulation"
+        : rawStatus === "in_flight"
           ? "bridge-attested"
           : "bridge-pending";
     const p50 = nullableNum(ab.expected_arrival_p50_secs);
@@ -648,8 +659,13 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
   const baseCurrency = normalizeBaseSymbol(dv.base_currency ?? plan?.base_currency);
   const onchainMarkBase = normalizeBaseCurrencyDecimal(dv.onchain_mark_base);
   const swapRealizableBase = normalizeBaseCurrencyDecimal(dv.swap_realizable_base);
-  const jointRealizableBase =
-    normalizeBaseCurrencyDecimal(dv.joint_realizable_base) ?? swapRealizableBase;
+  const rawJointRealizable = normalizeBaseCurrencyDecimal(dv.joint_realizable_base);
+  const hasJointQuote = rawJointRealizable !== null;
+  const jointRealizableBase = rawJointRealizable ?? swapRealizableBase;
+  const rawMandateCap = nullableNum(
+    sim.mandate_cap_bps ?? report.mandate_cap_bps ?? dv.mandate_cap_bps,
+  );
+  const mandateCapBps = rawMandateCap !== null && rawMandateCap > 0 ? rawMandateCap : null;
 
   const markNum = Number(onchainMarkBase ?? "0");
   const exitNum = Number(swapRealizableBase ?? "0");
@@ -1099,6 +1115,8 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
     onchainMarkBase,
     swapRealizableBase,
     jointRealizableBase,
+    hasJointQuote,
+    mandateCapBps,
     inefficiencyGapBase,
     inefficiencyGapBps,
     absoluteValueBase: Math.max(markNum, exitNum),
@@ -1229,11 +1247,13 @@ function flattenStrataToFleet(nodes: readonly StrataNodeData[]): FleetPositionRo
         const hf = node.healthFactorBps;
         const hasRisk = node.riskFlags.length > 0;
         const riskBand: FleetPositionRow["riskBand"] =
-          gap >= 250 || (hf !== null && hf < 13000)
+          gap >= RISK_THRESHOLDS.spreadCapBps ||
+          (hf !== null && hf < RISK_THRESHOLDS.healthCriticalBps)
             ? "critical"
-            : gap >= 150 || (hf !== null && hf < 16000)
+            : gap >= RISK_THRESHOLDS.spreadElevatedBps ||
+                (hf !== null && hf < RISK_THRESHOLDS.healthCautionBps)
               ? "elevated"
-              : gap >= 75 || hasRisk
+              : gap >= RISK_THRESHOLDS.spreadCautionBps || hasRisk
                 ? "caution"
                 : "nominal";
         const status: StatusGlyphState =
@@ -1250,12 +1270,26 @@ function flattenStrataToFleet(nodes: readonly StrataNodeData[]): FleetPositionRo
         const accruedYieldBps =
           principal > 0 ? Math.round(((yieldVal + incentives) / principal) * 10000) : null;
 
-        // Raw machine reason codes (views translate to plain language; never shown verbatim).
-        const reasonCodes: string[] = [...node.riskFlags];
-        if (gap >= 150 && !reasonCodes.some((c) => c.includes("friction") || c.includes("spread"))) {
+        // Deduplicated machine reason codes (views translate to concise plain language).
+        const reasonCodes: string[] = [];
+        const hasFrictionCode = (list: readonly string[]) =>
+          list.some((c) => c.includes("friction") || c.includes("spread"));
+        const hasHealthCode = (list: readonly string[]) => list.some((c) => c.includes("health"));
+        for (const flag of node.riskFlags) {
+          if (flag.includes("friction") || flag.includes("spread")) {
+            if (!hasFrictionCode(reasonCodes)) reasonCodes.push(flag);
+          } else if (flag.includes("health")) {
+            if (!hasHealthCode(reasonCodes)) reasonCodes.push(flag);
+          } else if (!reasonCodes.includes(flag)) {
+            reasonCodes.push(flag);
+          }
+        }
+        if (gap >= RISK_THRESHOLDS.spreadCapBps && !hasFrictionCode(reasonCodes)) {
+          reasonCodes.push("high_exit_friction");
+        } else if (gap >= RISK_THRESHOLDS.spreadElevatedBps && !hasFrictionCode(reasonCodes)) {
           reasonCodes.push("exit_friction_band");
         }
-        if (hf !== null && hf < 16000 && !reasonCodes.some((c) => c.includes("health"))) {
+        if (hf !== null && hf < RISK_THRESHOLDS.healthCautionBps && !hasHealthCode(reasonCodes)) {
           reasonCodes.push("health_factor_low");
         }
         const isException = riskBand === "critical" || riskBand === "elevated" || hasRisk;

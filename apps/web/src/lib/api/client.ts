@@ -11,6 +11,12 @@ import {
   normalizeLatestReviewResponse,
   normalizePortfolioResponse,
 } from "@/lib/api/adapters";
+import {
+  MAX_UINT64,
+  MAX_UINT256,
+  computeEip1559SigningHash,
+  toChecksumAddress,
+} from "@/lib/evm/eip1559Hash";
 import type {
   ApiResult,
   CostBasisMethod,
@@ -173,12 +179,16 @@ interface RawDiagnosticDto {
   } | null;
 }
 
-export async function compileHclSource(hcl: string): Promise<ApiResult<CompileApiResult>> {
+export async function compileHclSource(
+  hcl: string,
+  signal?: AbortSignal,
+): Promise<ApiResult<CompileApiResult>> {
   try {
     const res = await fetch("/api/hpm/v1/compile", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ path: "strategy.hcl", source: hcl }),
+      signal,
     });
     if (!res.ok) return parseErrorResult(res);
     const data = (await res.json()) as {
@@ -243,12 +253,16 @@ export async function compileHclSource(hcl: string): Promise<ApiResult<CompileAp
   }
 }
 
-export async function planHclSource(hcl: string): Promise<ApiResult<PlanApiResult>> {
+export async function planHclSource(
+  hcl: string,
+  signal?: AbortSignal,
+): Promise<ApiResult<PlanApiResult>> {
   try {
     const res = await fetch("/api/hpm/v1/plan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ path: "strategy.hcl", source: hcl }),
+      signal,
     });
     if (!res.ok) return parseErrorResult(res);
     const data = (await res.json()) as {
@@ -279,12 +293,14 @@ export async function planHclSource(hcl: string): Promise<ApiResult<PlanApiResul
 export async function simulateHclSource(
   hcl: string,
   chain: "base" | "mainnet" = "base",
+  signal?: AbortSignal,
 ): Promise<ApiResult<SimulateApiResult>> {
   try {
     const res = await fetch("/api/hpm/v1/simulate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ path: "strategy.hcl", source: hcl, chain }),
+      signal,
     });
     if (!res.ok) return parseErrorResult(res);
     const data = (await res.json()) as {
@@ -329,9 +345,27 @@ export async function simulateHclSource(
   }
 }
 
+export interface VerifiedUnsignedTxSummary {
+  readonly txIndex: number;
+  readonly chainId: number;
+  readonly chain?: string;
+  readonly nonce: string;
+  readonly from?: string;
+  readonly to: string;
+  readonly valueWei: string;
+  readonly gasLimit: string;
+  readonly maxFeePerGasWei: string;
+  readonly maxPriorityFeePerGasWei: string;
+  readonly dataHex: string;
+  /** Canonical EIP-1559 signing hash: `keccak256(0x02 || rlp([...]))` for hardware verification. */
+  readonly signingHash: string;
+}
+
 export interface VerifiedUnsignedExecution {
   /** Allowlist-sanitized unsigned EIP-1559 transactions (zero unverified passthrough keys). */
   readonly unsignedTransactions: readonly Record<string, unknown>[];
+  /** Decoded per-transaction summaries with canonical EIP-1559 signing hashes for hardware check. */
+  readonly txSummaries: readonly VerifiedUnsignedTxSummary[];
   /** Pretty-printed JSON of the canonical reconstructed allowlist-only payload. */
   readonly json: string;
   /** `ExecutionId` the backend explicitly echoed and bound (verified equal to the requested one). */
@@ -345,7 +379,8 @@ export interface VerifiedUnsignedExecution {
 const HEX_32_BYTES = /^0x[0-9a-f]{64}$/;
 const EVM_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const HEX_BYTES = /^0x(?:[0-9a-fA-F]{2})*$/;
-const DECIMAL_UINT = /^\d+$/;
+/** Canonical decimal unsigned integer — rejects non-canonical leading zeros like `"001"`. */
+const DECIMAL_UINT = /^(0|[1-9][0-9]*)$/;
 const HEX_UINT = /^0x[0-9a-fA-F]+$/;
 /** Any of these keys present on the envelope, verification, or tx (regardless of value) fails closed. */
 const SIGNED_PAYLOAD_KEYS = [
@@ -476,7 +511,8 @@ function resolveConsistentHexBytes(candidates: readonly unknown[]): string | nul
  */
 function validateAndSanitizeUnsignedEip1559(
   tx: Record<string, unknown>,
-): Record<string, unknown> | null {
+  fallbackIndex: number,
+): { readonly sanitized: Record<string, unknown>; readonly summary: VerifiedUnsignedTxSummary } | null {
   if (hasForbiddenSignedKey(tx)) return null;
 
   if (typeof tx.to !== "string" || !EVM_ADDRESS.test(tx.to)) return null;
@@ -492,20 +528,28 @@ function validateAndSanitizeUnsignedEip1559(
     if (parsedType !== 2n) return null;
   }
 
+  // Fail-closed access list check: BOTH `access_list` and `accessList`, if present, MUST be `[]`.
+  for (const key of ["access_list", "accessList"] as const) {
+    if (hasOwnKey(tx, key)) {
+      const al = tx[key];
+      if (!Array.isArray(al) || al.length !== 0) return null;
+    }
+  }
+
   const dataHex = resolveConsistentHexBytes([tx.data_hex, tx.data, tx.input]);
   if (dataHex === null) return null;
 
   const chainId = resolveConsistentUint([tx.chain_id, tx.chainId]);
-  if (chainId === null || chainId <= 0n || chainId > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  if (chainId === null || chainId < 1n || chainId > BigInt(Number.MAX_SAFE_INTEGER)) return null;
 
   const nonce = resolveConsistentUint([tx.nonce]);
-  if (nonce === null || nonce > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  if (nonce === null || nonce < 0n || nonce > MAX_UINT64) return null;
 
   const valueWei = resolveConsistentUint([tx.value_wei, tx.value]);
-  if (valueWei === null) return null;
+  if (valueWei === null || valueWei < 0n || valueWei > MAX_UINT256) return null;
 
   const gasLimit = resolveConsistentUint([tx.gas_limit, tx.gasLimit, tx.gas]);
-  if (gasLimit === null || gasLimit <= 0n) return null;
+  if (gasLimit === null || gasLimit < 1n || gasLimit > MAX_UINT64) return null;
 
   const maxFee = resolveConsistentUint([
     tx.max_fee_per_gas_wei,
@@ -519,12 +563,47 @@ function validateAndSanitizeUnsignedEip1559(
     tx.max_priority_fee_per_gas,
     tx.maxPriorityFeePerGas,
   ]);
-  if (maxFee === null || maxPriority === null || maxPriority > maxFee) return null;
+  if (
+    maxFee === null ||
+    maxPriority === null ||
+    maxFee < 0n ||
+    maxFee > MAX_UINT256 ||
+    maxPriority < 0n ||
+    maxPriority > MAX_UINT256 ||
+    maxPriority > maxFee
+  ) {
+    return null;
+  }
+
+  let computedSigningHash: string;
+  try {
+    computedSigningHash = computeEip1559SigningHash({
+      chainId,
+      nonce,
+      maxPriorityFeePerGas: maxPriority,
+      maxFeePerGas: maxFee,
+      gasLimit,
+      to: tx.to,
+      value: valueWei,
+      dataHex,
+      accessList: [],
+    });
+  } catch {
+    return null;
+  }
+
+  // Fail closed if the backend supplied a `signing_hash` / `signingHash` that disagrees or is null/malformed.
+  let backendSigningHash: string | undefined;
+  if (hasOwnKey(tx, "signing_hash") || hasOwnKey(tx, "signingHash")) {
+    const declaredHash = resolveConsistentHex32([tx.signing_hash, tx.signingHash]);
+    if (declaredHash === null || declaredHash !== computedSigningHash) return null;
+    backendSigningHash = declaredHash;
+  }
 
   const sanitized: Record<string, unknown> = {
     type: 2,
     chain_id: Number(chainId),
-    nonce: Number(nonce),
+    nonce: nonce <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(nonce) : nonce.toString(10),
     to: tx.to,
     value_wei: valueWei.toString(10),
     data_hex: dataHex,
@@ -535,11 +614,14 @@ function validateAndSanitizeUnsignedEip1559(
   };
 
   if (verifiedFrom !== undefined) sanitized.from = verifiedFrom;
+  if (backendSigningHash !== undefined) sanitized.signing_hash = backendSigningHash;
 
+  let resolvedTxIndex = fallbackIndex;
   if (hasOwnKey(tx, "tx_index")) {
     const txIndex = parseFiniteSafeInt(tx.tx_index);
     if (txIndex === null || txIndex < 0) return null;
     sanitized.tx_index = txIndex;
+    resolvedTxIndex = txIndex;
   }
   if (hasOwnKey(tx, "bundle_id")) {
     const bInt = parseFiniteSafeInt(tx.bundle_id);
@@ -556,11 +638,13 @@ function validateAndSanitizeUnsignedEip1559(
     if (wave === null || wave < 0) return null;
     sanitized.wave = wave;
   }
+  let resolvedChain: string | undefined;
   if (hasOwnKey(tx, "chain")) {
     if (typeof tx.chain !== "string" || tx.chain.trim() === "" || tx.chain.trim().length > 64) {
       return null;
     }
     sanitized.chain = tx.chain.trim();
+    resolvedChain = tx.chain.trim();
   }
   if (hasOwnKey(tx, "calldata_blake3")) {
     if (typeof tx.calldata_blake3 !== "string") return null;
@@ -569,12 +653,31 @@ function validateAndSanitizeUnsignedEip1559(
     sanitized.calldata_blake3 = hash;
   }
 
-  return sanitized;
+  return {
+    sanitized,
+    summary: {
+      txIndex: resolvedTxIndex,
+      chainId: Number(chainId),
+      chain: resolvedChain,
+      nonce: nonce.toString(10),
+      ...(verifiedFrom !== undefined ? { from: toChecksumAddress(verifiedFrom) } : {}),
+      to: toChecksumAddress(tx.to),
+      valueWei: valueWei.toString(10),
+      gasLimit: gasLimit.toString(10),
+      maxFeePerGasWei: maxFee.toString(10),
+      maxPriorityFeePerGasWei: maxPriority.toString(10),
+      dataHex,
+      signingHash: computedSigningHash,
+    },
+  };
 }
 
 function extractSanitizedUnsignedTransactions(
   body: Record<string, unknown>,
-): Record<string, unknown>[] | null {
+): {
+  readonly sanitized: Record<string, unknown>[];
+  readonly summaries: VerifiedUnsignedTxSummary[];
+} | null {
   const hasTxList = hasOwnKey(body, "unsigned_transactions");
   const hasSingleTx = hasOwnKey(body, "unsigned_tx");
   // Fail closed on dual transaction keys (even when one is explicit JSON `null`!).
@@ -587,13 +690,16 @@ function extractSanitizedUnsignedTransactions(
   if (list.length === 0) return null;
 
   const sanitized: Record<string, unknown>[] = [];
-  for (const item of list) {
+  const summaries: VerifiedUnsignedTxSummary[] = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i];
     if (typeof item !== "object" || item === null || Array.isArray(item)) return null;
-    const clean = validateAndSanitizeUnsignedEip1559(item as Record<string, unknown>);
+    const clean = validateAndSanitizeUnsignedEip1559(item as Record<string, unknown>, i);
     if (!clean) return null;
-    sanitized.push(clean);
+    sanitized.push(clean.sanitized);
+    summaries.push(clean.summary);
   }
-  return sanitized;
+  return { sanitized, summaries };
 }
 
 function invalidExecuteResult(detail: string): ApiResult<never> {
@@ -745,12 +851,13 @@ export async function requestUnsignedExecution(params: {
     }
 
     // 4. Extract & sanitize strictly allowlisted unsigned EIP-1559 transactions (no dual tx keys!).
-    const sanitizedTxs = extractSanitizedUnsignedTransactions(body);
-    if (!sanitizedTxs) {
+    const extracted = extractSanitizedUnsignedTransactions(body);
+    if (!extracted) {
       return invalidExecuteResult(
         "The backend response did not contain a verified unsigned EIP-1559 transaction.",
       );
     }
+    const sanitizedTxs = extracted.sanitized;
 
     // 5. Reconstruct a canonical, allowlist-only JSON payload (NEVER re-export raw `body`!).
     let schemaVersion = "1.0.0";
@@ -808,6 +915,7 @@ export async function requestUnsignedExecution(params: {
       source,
       data: {
         unsignedTransactions: sanitizedTxs,
+        txSummaries: extracted.summaries,
         json: JSON.stringify(canonicalPayload, null, 2),
         executionId: boundExecutionId,
         approvalDigest: boundDigest,

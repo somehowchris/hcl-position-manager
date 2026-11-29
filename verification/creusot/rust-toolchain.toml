@@ -1,0 +1,5 @@
+# Pinned nightly toolchain matching Creusot (`cargo-creusot` / Why3 / SMT CI image).
+# Isolated strictly to `verification/creusot/` so the root workspace remains on stable Rust 1.100.0.
+[toolchain]
+channel = "nightly-2026-10-26"
+components = ["rustc-dev", "llvm-tools-preview", "rust-src"]

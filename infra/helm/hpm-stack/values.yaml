@@ -1,0 +1,249 @@
+# HCL Position Manager — Production Hardened Helm Values
+# Enforce PodSecurity `restricted`, UID 65532, read-only rootfs, zero-custody, and
+# kernel-enforced RPC-only NetworkPolicies (ADR-001).
+
+nameOverride: ""
+fullnameOverride: ""
+
+namespace:
+  # Set true when rendering standalone manifests or managing the namespace via Helm.
+  # When installing with `helm --namespace hpm --create-namespace` or Terraform, keep false
+  # and ensure the target namespace carries PodSecurity `restricted` labels.
+  create: false
+  name: hpm
+  podSecurityVersion: "v1.32"
+  # Optional isolated signer namespace (PLAN.md §9 / OFFCHAIN_EVM_DEVSECOPS.md)
+  createSignerNamespace: false
+  signerNamespaceName: hpm-signer
+
+networkPolicy:
+  enabled: true
+  dnsNamespace: kube-system
+  dnsPodLabelKey: k8s-app
+  dnsPodLabelValue: kube-dns
+  ingressControllerNamespace: ingress-nginx
+
+auth:
+  # Fail-closed default: do NOT render a Secret with any default or predictable credential.
+  # Pre-create `hpm-session` via ExternalSecrets / Vault / Terraform / kubectl, OR explicitly set
+  # `--set auth.createSecret=true --set auth.sessionToken=<csprng-hex-token>`.
+  createSecret: false
+  existingSecret: "hpm-session"
+  secretKey: HPM_SESSION_TOKEN
+  sessionToken: ""
+
+persistence:
+  enabled: true
+  size: 1Gi
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: ""
+
+erpc:
+  replicas: 1
+  # Strict default-deny egress: ZERO external TCP-443 egress by default (never 0.0.0.0/0!).
+  # Operators MUST supply explicit /32 or provider CIDRs for allowed RPC upstreams, e.g.
+  # `--set-json 'erpc.egressAllowedCidrs=["203.0.113.10/32"]'`.
+  egressAllowedCidrs: []
+  image:
+    repository: ghcr.io/erpc/erpc
+    tag: "0.5.0"
+    pullPolicy: IfNotPresent
+  logLevel: info
+  service:
+    port: 4000
+    metricsPort: 4001
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  # Swappable RPC upstream endpoints (override to point at self-hosted Reth / Base-Reth nodes)
+  upstreams:
+    mainnet:
+      - id: drpc-eth-archive-1
+        endpoint: https://eth.drpc.org
+        rateLimitBudget: drpc-archive-budget
+        getLogsMaxAllowedRange: 1000
+      - id: pokt-nodies-eth-archive-1
+        endpoint: https://eth-pokt.nodies.app
+        rateLimitBudget: pokt-archive-budget
+        getLogsMaxAllowedRange: 1000
+      - id: mevblocker-eth-archive-1
+        endpoint: https://rpc.mevblocker.io
+        rateLimitBudget: fallback-public-budget
+        getLogsMaxAllowedRange: 500
+      - id: publicnode-eth-recent-1
+        endpoint: https://ethereum-rpc.publicnode.com
+        rateLimitBudget: publicnode-budget
+        maxAvailableRecentBlocks: 128
+        getLogsMaxAllowedRange: 1000
+    base:
+      - id: official-base-archive-8453
+        endpoint: https://mainnet.base.org
+        rateLimitBudget: sequencer-archive-budget
+        getLogsMaxAllowedRange: 1000
+      - id: drpc-base-archive-8453
+        endpoint: https://base.drpc.org
+        rateLimitBudget: drpc-archive-budget
+        getLogsMaxAllowedRange: 1000
+      - id: pokt-nodies-base-archive-8453
+        endpoint: https://base-pokt.nodies.app
+        rateLimitBudget: pokt-archive-budget
+        getLogsMaxAllowedRange: 1000
+      - id: publicnode-base-recent-8453
+        endpoint: https://base-rpc.publicnode.com
+        rateLimitBudget: publicnode-budget
+        maxAvailableRecentBlocks: 128
+        getLogsMaxAllowedRange: 1000
+    optimism:
+      - id: official-op-archive-10
+        endpoint: https://mainnet.optimism.io
+        rateLimitBudget: sequencer-archive-budget
+        getLogsMaxAllowedRange: 1000
+      - id: drpc-op-archive-10
+        endpoint: https://optimism.drpc.org
+        rateLimitBudget: drpc-archive-budget
+        getLogsMaxAllowedRange: 1000
+      - id: publicnode-op-recent-10
+        endpoint: https://optimism-rpc.publicnode.com
+        rateLimitBudget: publicnode-budget
+        maxAvailableRecentBlocks: 128
+        getLogsMaxAllowedRange: 1000
+    arbitrum:
+      - id: official-arb-recent-42161
+        endpoint: https://arb1.arbitrum.io/rpc
+        rateLimitBudget: sequencer-archive-budget
+        maxAvailableRecentBlocks: 128
+        getLogsMaxAllowedRange: 1000
+      - id: publicnode-arb-recent-42161
+        endpoint: https://arbitrum-one-rpc.publicnode.com
+        rateLimitBudget: publicnode-budget
+        maxAvailableRecentBlocks: 128
+        getLogsMaxAllowedRange: 1000
+      - id: drpc-arb-recent-42161
+        endpoint: https://arbitrum.drpc.org
+        rateLimitBudget: drpc-archive-budget
+        maxAvailableRecentBlocks: 128
+        getLogsMaxAllowedRange: 1000
+
+otelCollector:
+  enabled: true
+  replicas: 1
+  image:
+    repository: otel/opentelemetry-collector-contrib
+    tag: "0.120.0"
+    pullPolicy: IfNotPresent
+  service:
+    grpcPort: 4317
+    httpPort: 4318
+    healthPort: 13133
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+
+api:
+  replicas: 1
+  image:
+    repository: ghcr.io/hcl-position-manager/hpm-api
+    tag: "1.0.0"
+    pullPolicy: IfNotPresent
+  service:
+    port: 8787
+  baseCurrency: USDC
+  rustLog: info
+  corsOrigins:
+    - http://hpm-web:3000
+    - http://hpm.local
+    - http://127.0.0.1:3000
+    - http://localhost:3000
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 1000m
+      memory: 512Mi
+
+worker:
+  enabled: true
+  replicas: 1
+  image:
+    repository: ghcr.io/hcl-position-manager/hpm-api
+    tag: "1.0.0"
+    pullPolicy: IfNotPresent
+  chain: base
+  syncIntervalSeconds: 60
+  rustLog: info
+  resources:
+    requests:
+      cpu: 50m
+      memory: 96Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+web:
+  replicas: 1
+  image:
+    repository: ghcr.io/hcl-position-manager/hpm-web
+    tag: "1.0.0"
+    pullPolicy: IfNotPresent
+  service:
+    port: 3000
+  allowedOrigins: "http://hpm-web:3000,http://hpm.local,http://127.0.0.1:3000,http://localhost:3000"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 192Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+ingress:
+  enabled: true
+  className: nginx
+  host: hpm.local
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+
+smoke:
+  enabled: false
+  anvil:
+    enabled: false
+    chainId: 31337
+    image:
+      repository: ghcr.io/foundry-rs/foundry
+      tag: "v1.10.0"
+      pullPolicy: IfNotPresent
+    service:
+      port: 8545
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+  job:
+    image:
+      repository: ghcr.io/hcl-position-manager/hpm-api
+      tag: "1.0.0"
+      pullPolicy: IfNotPresent
+    activeDeadlineSeconds: 180
+    ttlSecondsAfterFinished: 600
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 250m
+        memory: 256Mi
