@@ -85,94 +85,275 @@ pub(crate) fn require_single_label<'a>(
     Some((text, first.span))
 }
 
+const WORKSPACE_ATTRS: &[&str] = &[
+    "schema_version",
+    "default_backend",
+    "async_strategy",
+    "base_currency",
+    "owner",
+    "mandate",
+];
+const MODULE_ATTRS: &[&str] = &["source", "version", "sha256", "params"];
+const INPUT_ATTRS: &[&str] = &["type", "default", "description"];
+const ASSET_ATTRS: &[&str] = &[
+    "chain",
+    "native",
+    "address",
+    "decimals",
+    "symbol",
+    "receipt_standard",
+];
+const CONTRACT_ATTRS: &[&str] = &[
+    "chain",
+    "address",
+    "abi_json",
+    "abi_file",
+    "abi_sha256",
+    "codehash",
+    "proxy_mode",
+    "proxy_kind",
+    "expected_impl_codehash",
+    "expected_delegate_codehash",
+    "runtime_bytecode",
+    "runtime_bytecode_file",
+    "signatures",
+    "allow_raw_calldata",
+    "verified_hash",
+    "registry_ref",
+    "registry_id",
+];
+const PROTOCOL_ATTRS: &[&str] = &[
+    "archetype",
+    "chains",
+    "receipt_standard",
+    "yield_kinds",
+    "depends_on",
+    "requires_fungible_input",
+    "display_name",
+    "version",
+];
+const DISCOVERY_ATTRS: &[&str] = &["factories", "events", "probe_kind", "registry_refs"];
+const RISK_MANDATE_ATTRS: &[&str] = &[
+    "chains",
+    "protocols",
+    "max_slippage_bps",
+    "max_drain_bps",
+    "mode",
+    "borrow",
+    "allow_raw_calldata",
+    "allow_metamorphic",
+];
+const HEALTH_ATTRS: &[&str] = &[
+    "target_bps",
+    "tolerance_bps",
+    "intermediate_floor_bps",
+    "borrow",
+    "borrow_cap",
+];
+const READ_ATTRS: &[&str] = &["chain", "call", "max_staleness_blocks", "snapshot_id"];
+const POSITION_ATTRS: &[&str] = &[
+    "parent",
+    "chain",
+    "owner",
+    "protocol",
+    "underlying_proto",
+    "base_currency",
+    "layer_kind",
+    "receipt_standard",
+    "receipt_asset",
+    "pool_address",
+    "yield_sources",
+    "incentives",
+    "market",
+];
+const OUTPUT_ATTRS: &[&str] = &["value", "base_currency", "description"];
+const FACET_ATTRS: &[&str] = &["selector", "address", "codehash"];
+
+/// Machine-readable schema specification for a single HCL block kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockSchemaSpec {
+    /// Canonical HCL block keyword (e.g., `"contract"`, `"deposit"`).
+    pub kind: &'static str,
+    /// Schema grouping (`"top_level"`, `"nested"`, `"action"`).
+    pub category: &'static str,
+    /// Concise description of the block's role in an HPM strategy.
+    pub summary: &'static str,
+    /// Exhaustive list of allowed attribute names enforced by the compiler.
+    pub allowed_attrs: &'static [&'static str],
+}
+
+/// Canonical HCL block schema registry driving both compiler validation and generated docs/schemas.
+pub const BLOCK_SCHEMAS: &[BlockSchemaSpec] = &[
+    BlockSchemaSpec {
+        kind: "workspace",
+        category: "top_level",
+        summary: "Portfolio-wide execution defaults (alias: `portfolio`).",
+        allowed_attrs: WORKSPACE_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "module",
+        category: "top_level",
+        summary: "Content-addressed protocol or template module import verified by SHA-256.",
+        allowed_attrs: MODULE_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "input",
+        category: "top_level",
+        summary: "Typed strategy input parameter (alias: `var`).",
+        allowed_attrs: INPUT_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "locals",
+        category: "top_level",
+        summary: "Stage-0 pure constant bindings evaluated at compile time.",
+        allowed_attrs: &[],
+    },
+    BlockSchemaSpec {
+        kind: "asset",
+        category: "top_level",
+        summary: "Typed chain-qualified ERC-20 or native asset declaration.",
+        allowed_attrs: ASSET_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "contract",
+        category: "top_level",
+        summary: "Pinned onchain contract binding (Mode A JsonAbi, Mode B RawBytecode, or Mode C VerifiedHash).",
+        allowed_attrs: CONTRACT_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "facet",
+        category: "nested",
+        summary: "EIP-2535 Diamond facet selector and implementation codehash inside a `contract` block.",
+        allowed_attrs: FACET_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "protocol",
+        category: "top_level",
+        summary: "Declarative protocol archetype, supported chains, receipt standard, and yield classification.",
+        allowed_attrs: PROTOCOL_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "discovery",
+        category: "nested",
+        summary: "RPC-only pool/market discovery hints nested inside a `protocol` block.",
+        allowed_attrs: DISCOVERY_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "risk_mandate",
+        category: "top_level",
+        summary: "Fail-closed execution guardrail (allowlisted chains/protocols, slippage, drain cap, borrow authority).",
+        allowed_attrs: RISK_MANDATE_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "health",
+        category: "nested",
+        summary: "Lending health-factor band and borrow cap nested inside a `risk_mandate` or `position`.",
+        allowed_attrs: HEALTH_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "read",
+        category: "top_level",
+        summary: "Stage-1 offchain snapshot `view`/`pure` RPC read.",
+        allowed_attrs: READ_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "position",
+        category: "top_level",
+        summary: "Declarative DeFi position node supporting nested receipt-standard composition.",
+        allowed_attrs: POSITION_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "template",
+        category: "top_level",
+        summary: "Reusable bounded HCL strategy fragment instantiated via `use`.",
+        allowed_attrs: &[],
+    },
+    BlockSchemaSpec {
+        kind: "use",
+        category: "top_level",
+        summary: "Instantiates a declared `template` with explicit parameter bindings.",
+        allowed_attrs: &[],
+    },
+    BlockSchemaSpec {
+        kind: "output",
+        category: "top_level",
+        summary: "Named strategy output exported in plan/simulation reports.",
+        allowed_attrs: OUTPUT_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "deposit",
+        category: "action",
+        summary: "Supply liquidity or collateral into a target position.",
+        allowed_attrs: DEPOSIT_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "update",
+        category: "action",
+        summary: "Rebalance ticks, compound rewards, or update position parameters.",
+        allowed_attrs: UPDATE_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "withdraw",
+        category: "action",
+        summary: "Redeem shares or unwind a position back toward underlying/base assets.",
+        allowed_attrs: WITHDRAW_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "swap",
+        category: "action",
+        summary: "Swap between assets via HPM's local convex multi-hop router (or opt-in verified external quote).",
+        allowed_attrs: SWAP_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "claim",
+        category: "action",
+        summary: "Claim protocol incentives/gauge rewards with optional base-currency sweep.",
+        allowed_attrs: CLAIM_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "borrow",
+        category: "action",
+        summary: "Borrow debt asset subject to `RiskMandate` borrow authority and health band.",
+        allowed_attrs: BORROW_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "repay",
+        category: "action",
+        summary: "Repay active debt balance partially or in full.",
+        allowed_attrs: REPAY_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "bridge",
+        category: "action",
+        summary: "Cross-chain asset transfer introducing an explicit `AsyncBoundary` saga checkpoint.",
+        allowed_attrs: BRIDGE_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "call",
+        category: "action",
+        summary: "Explicit typed ABI contract call (`contract::fn(...)`) or policy-gated raw calldata call.",
+        allowed_attrs: CALL_ATTRS,
+    },
+];
+
 /// Returns the allowed attribute names for a top-level HCL block kind.
 #[must_use]
 pub(crate) const fn allowed_attrs_for_block(kind: BlockKind) -> &'static [&'static str] {
     match kind {
-        BlockKind::Workspace | BlockKind::Portfolio => &[
-            "schema_version",
-            "default_backend",
-            "async_strategy",
-            "base_currency",
-            "owner",
-            "mandate",
-        ],
-        BlockKind::Module => &["source", "version", "sha256", "params"],
-        BlockKind::Input | BlockKind::Var => &["type", "default", "description"],
-        BlockKind::Asset => &[
-            "chain",
-            "native",
-            "address",
-            "decimals",
-            "symbol",
-            "receipt_standard",
-        ],
-        BlockKind::Contract => &[
-            "chain",
-            "address",
-            "abi_json",
-            "abi_file",
-            "abi_sha256",
-            "codehash",
-            "proxy_mode",
-            "proxy_kind",
-            "expected_impl_codehash",
-            "expected_delegate_codehash",
-            "runtime_bytecode",
-            "runtime_bytecode_file",
-            "signatures",
-            "allow_raw_calldata",
-            "verified_hash",
-            "registry_ref",
-            "registry_id",
-        ],
-        BlockKind::Protocol => &[
-            "archetype",
-            "chains",
-            "receipt_standard",
-            "yield_kinds",
-            "depends_on",
-            "requires_fungible_input",
-            "display_name",
-            "version",
-        ],
-        BlockKind::Discovery => &["factories", "events", "probe_kind", "registry_refs"],
-        BlockKind::RiskMandate => &[
-            "chains",
-            "protocols",
-            "max_slippage_bps",
-            "max_drain_bps",
-            "mode",
-            "borrow",
-            "allow_raw_calldata",
-            "allow_metamorphic",
-        ],
-        BlockKind::Health => &[
-            "target_bps",
-            "tolerance_bps",
-            "intermediate_floor_bps",
-            "borrow",
-            "borrow_cap",
-        ],
-        BlockKind::Read => &["chain", "call", "max_staleness_blocks", "snapshot_id"],
-        BlockKind::Position => &[
-            "parent",
-            "chain",
-            "owner",
-            "protocol",
-            "underlying_proto",
-            "base_currency",
-            "layer_kind",
-            "receipt_standard",
-            "receipt_asset",
-            "pool_address",
-            "yield_sources",
-            "incentives",
-            "market",
-        ],
+        BlockKind::Workspace | BlockKind::Portfolio => WORKSPACE_ATTRS,
+        BlockKind::Module => MODULE_ATTRS,
+        BlockKind::Input | BlockKind::Var => INPUT_ATTRS,
+        BlockKind::Asset => ASSET_ATTRS,
+        BlockKind::Contract => CONTRACT_ATTRS,
+        BlockKind::Protocol => PROTOCOL_ATTRS,
+        BlockKind::Discovery => DISCOVERY_ATTRS,
+        BlockKind::RiskMandate => RISK_MANDATE_ATTRS,
+        BlockKind::Health => HEALTH_ATTRS,
+        BlockKind::Read => READ_ATTRS,
+        BlockKind::Position => POSITION_ATTRS,
         BlockKind::Action(action) => allowed_attrs_for_action(action),
-        BlockKind::Output => &["value", "base_currency", "description"],
-        BlockKind::Facet => &["selector", "address", "codehash"],
+        BlockKind::Output => OUTPUT_ATTRS,
+        BlockKind::Facet => FACET_ATTRS,
         BlockKind::Locals
         | BlockKind::Template
         | BlockKind::Use

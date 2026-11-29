@@ -1,0 +1,30 @@
+[package]
+name = "hpm-examples"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+alloy-primitives.workspace = true
+axum.workspace = true
+bytes.workspace = true
+hpm-accounting.workspace = true
+hpm-api.workspace = true
+hpm-domain.workspace = true
+hpm-exec.workspace = true
+hpm-execution-ir.workspace = true
+hpm-flow.workspace = true
+hpm-hcl.workspace = true
+hpm-kernel.workspace = true
+hpm-lowering.workspace = true
+hpm-pool-state.workspace = true
+hpm-protocols.workspace = true
+hpm-registry.workspace = true
+hpm-routing.workspace = true
+hpm-runtime.workspace = true
+hpm-sim.workspace = true
+
+[lints]
+workspace = true

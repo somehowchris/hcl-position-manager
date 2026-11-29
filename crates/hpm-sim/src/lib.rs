@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 //! 100% Local REVM (`=42.0.1`) + Alloy EVM (`=0.38.0`) + Base EVM (`1.4.2`) Simulation Engine.
 //!
 //! Zero external simulation APIs, zero first-party `dyn` trait objects, zero `unsafe`, and zero

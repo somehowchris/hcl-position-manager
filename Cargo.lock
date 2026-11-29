@@ -2950,6 +2950,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "hpm-examples"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "axum",
+ "bytes",
+ "hpm-accounting",
+ "hpm-api",
+ "hpm-domain",
+ "hpm-exec",
+ "hpm-execution-ir",
+ "hpm-flow",
+ "hpm-hcl",
+ "hpm-kernel",
+ "hpm-lowering",
+ "hpm-pool-state",
+ "hpm-protocols",
+ "hpm-registry",
+ "hpm-routing",
+ "hpm-runtime",
+ "hpm-sim",
+]
+
+[[package]]
 name = "hpm-exec"
 version = "0.1.0"
 dependencies = [
@@ -7053,10 +7077,13 @@ dependencies = [
  "alloy-json-abi",
  "alloy-primitives",
  "blake3",
+ "clap",
  "hex",
  "hpm-accounting",
  "hpm-api",
+ "hpm-cli",
  "hpm-domain",
+ "hpm-execution-ir",
  "hpm-flow",
  "hpm-hcl",
  "hpm-kernel",
@@ -7068,6 +7095,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "syn 2.0.119",
+ "toml",
 ]
 
 [[package]]

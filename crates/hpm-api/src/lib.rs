@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 //! Axum `0.8` + `utoipa 5` `OpenAPI` 3.1 HTTP/SSE/WebSocket backend API (`SPEC-09`).
 //!
 //! Strictly enforces:

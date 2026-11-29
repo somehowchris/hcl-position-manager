@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 //! Concrete backend lowering (`Weiroll`, `Makina`, `Multicall3`, `RawCalldata`), mandatory
 //! terminal `HpmPostConditionGuard` sealing (`FC-10`), and canonical BLAKE3 `ExecutionId` sealing
 //! (`ADR-016`, `SPEC-02 §3`, `FC-01`, `FC-03`, `FC-07`).

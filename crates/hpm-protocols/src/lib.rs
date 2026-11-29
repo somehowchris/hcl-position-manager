@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 //! Declarative `.hcl` protocol module registry, exact `U256` swap/lending/vault/yield math,
 //! closed-enum Top-50 `DeFi` metadata catalog, clean-room `alloy-sol-types` ABI bindings, and
 //! generalized RPC-only position discovery descriptors (`SPEC-05`).
