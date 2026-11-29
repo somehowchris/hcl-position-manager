@@ -53,6 +53,7 @@ hpm-accounting = { path = "crates/hpm-accounting" }
 hpm-bridge = { path = "crates/hpm-bridge" }
 hpm-exec = { path = "crates/hpm-exec" }
 hpm-runtime = { path = "crates/hpm-runtime" }
+hpm-api = { path = "crates/hpm-api" }
 
 # === Qualified EVM / REVM / Alloy / Base Stack (Single Family, Zero secp256k1) ===
 revm = { version = "=42.0.1", default-features = false, features = ["std", "c-kzg", "blst", "portable", "memory_limit"] }
@@ -105,13 +106,23 @@ rkyv = { version = "0.8.18", features = ["bytecheck"] }
 redb = "5.0.0"
 scc = "3.9.3"
 clarabel = { version = "0.11.1", default-features = false }
-tokio = { version = "1.48", default-features = false, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "net", "io-util"] }
+tokio = { version = "1.48", default-features = false, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "net", "io-util", "signal"] }
 
 # === CLI, API & Tooling ===
 clap = { version = "4.5", features = ["derive"] }
 miette = { version = "7.6", features = ["fancy"] }
 proc-macro2 = "1.0"
 syn = { version = "2.0", features = ["full", "visit"] }
+axum = { version = "0.8", features = ["ws", "macros", "json", "http1", "tokio"] }
+utoipa = { version = "5", features = ["axum_extras", "openapi_extensions"] }
+http = "1.5.0"
+tower = { version = "0.5.3", features = ["util", "timeout"] }
+tower-http = { version = "0.6.11", features = ["cors", "trace", "limit", "request-id"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "std", "termios"] }
 
 # === Testing & Benchmarks ===
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
