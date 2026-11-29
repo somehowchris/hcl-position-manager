@@ -18,14 +18,22 @@ use std::time::Duration;
 
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes, TxKind, U256};
 use alloy_sol_types::SolCall;
-use hpm_domain::{AssetId, Chain, ExecutionTarget, Known, PlanId, ProgramId, ProtocolId};
+use hpm_bridge::{
+    ApprovePostAsyncRequest, BridgeProtocol, CreateSagaRequest, CrossChainSagaStore,
+    ReservationCasOutcome, SagaState, SourceBridgeCorrelationId, SourceBroadcastRecord,
+    SourceConfirmationRecord, VerifiedArrival,
+};
+use hpm_domain::{
+    AssetId, AsyncExecutionStrategy, BoundaryId, Chain, ExecutionId, ExecutionTarget, Known,
+    PlanId, ProgramId, ProtocolId,
+};
 use hpm_exec::{ExecutionMode, ReconciliationOutcome};
-use hpm_execution_ir::{SealedCodePin, SealedProxyExpectation};
+use hpm_execution_ir::{IrOp, SealedCodePin, SealedProxyExpectation};
 use hpm_flow::{FlowPlannerConfig, VerifiedBundleAttestation};
 use hpm_fork_proofs::harness::{approveCall, deposit_0Call, deposit_1Call, transferCall};
 use hpm_fork_proofs::{
-    AnvilLaunchConfig, DeployedProofSuite, EphemeralAnvilHarness, run_live_rpc_fork_proof,
-    workspace_root_dir, zero_l1_fee_base_config,
+    AnvilLaunchConfig, DeployedProofSuite, EphemeralAnvilHarness, build_authorised_proof_mandate,
+    run_live_rpc_fork_proof, workspace_root_dir,
 };
 use hpm_hcl::{CompileMode, CompileOptions};
 use hpm_indexer::{
@@ -37,6 +45,7 @@ use hpm_lowering::{
     CallKind, CallerContextRequirement, CodehashCheck, LoweringCall, LoweringRequest,
     PostConditionBundle, ReturnCaptureMode, ZeroAllowanceCheck, build_post_condition_guard_spec,
 };
+use hpm_protocols::ProtocolModuleRegistry;
 use hpm_rpc::SnapshotHeader;
 use hpm_runtime::{
     AnalyzeWalletHistoryRequest, ApprovalGrant, ExecuteApprovedRequest, ExecutionSigningInput,
@@ -279,7 +288,7 @@ fn build_sim_context(
     user_eoa: Address,
     pre_header: SnapshotHeader,
     base_l1_fee_config: BaseL1FeeConfig,
-) -> SimulationContextInput {
+) -> Result<SimulationContextInput, hpm_fork_proofs::ForkProofError> {
     let base_currency = AssetId::native(chain);
     let mut asset_prices = BTreeMap::new();
     asset_prices.insert(base_currency, AssetBasePrice::one());
@@ -294,7 +303,7 @@ fn build_sim_context(
     allowed_recipients.insert(suite.vault);
     allowed_recipients.insert(user_eoa);
 
-    SimulationContextInput {
+    Ok(SimulationContextInput {
         plan_id,
         header: pre_header,
         block_mode: SimulationBlockMode::HypotheticalChildBlock {
@@ -308,7 +317,7 @@ fn build_sim_context(
             .filter(|p| !p.is_zero())
             .unwrap_or_else(|| B256::repeat_byte(0x42)),
         base_l1_fee_config,
-        mandate: None,
+        mandate: build_authorised_proof_mandate(chain)?,
         base_currency: Some(base_currency),
         postcondition_enforcement: Some(PostConditionEnforcement::MandatoryForStateChanging),
         registry_enforcement: Some(RegistryEnforcement::RequireManifestForCertification),
@@ -343,7 +352,7 @@ fn build_sim_context(
         health_probes: Vec::new(),
         expected_outputs: Vec::new(),
         max_call_frames: None,
-    }
+    })
 }
 
 fn apply_revm_signed_delta(
@@ -485,7 +494,8 @@ async fn e2e_mainnet_real_eoa_compile_lower_revm_broadcast_parity() {
         user_eoa,
         pre_header,
         BaseL1FeeConfig::LoadFromPredeploy,
-    );
+    )
+    .expect("build sim context");
 
     let sim_out = runtime
         .lower_and_simulate(LowerAndSimulateRequest {
@@ -539,7 +549,7 @@ async fn e2e_mainnet_real_eoa_compile_lower_revm_broadcast_parity() {
                 now_unix_secs: pre_header.timestamp + 2,
                 mode: ExecutionMode::LiveBroadcast,
             },
-            boundary_envelopes: &[],
+            simulation_report: Some(&sim_out.simulation.report),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await
@@ -733,7 +743,8 @@ async fn e2e_base_chain_real_eoa_guarded_execution() {
         user_eoa,
         pre_header,
         BaseL1FeeConfig::realistic_offline_post_jovian(pre_header.block_number + 1),
-    );
+    )
+    .expect("build fee check sim context");
     let fee_sim = runtime
         .lower_and_simulate(LowerAndSimulateRequest {
             lowering_request: &lowering_req,
@@ -753,7 +764,9 @@ async fn e2e_base_chain_real_eoa_guarded_execution() {
         "BaseSimContext Beryl must account non-zero Fjord L1 DA fee"
     );
 
-    // 2. Simulate under BaseSimContext Beryl matched to local Anvil fee schedule & broadcast!
+    // 2. Simulate under BaseSimContext Beryl loading live L1Block predeploy storage directly from
+    //    Anvil (matches BOTH official Foundry 1.10.0 Base genesis L1 fees AND non-Base Anvil 0-slot
+    //    storage to 0 wei!) & broadcast!
     let fork_db = runtime
         .build_live_fork_db(pre_header)
         .expect("Base ErpcForkDb");
@@ -763,8 +776,9 @@ async fn e2e_base_chain_real_eoa_guarded_execution() {
         suite,
         user_eoa,
         pre_header,
-        zero_l1_fee_base_config(pre_header.block_number + 1),
-    );
+        BaseL1FeeConfig::LoadFromPredeploy,
+    )
+    .expect("build sim context");
     let sim_out = runtime
         .lower_and_simulate(LowerAndSimulateRequest {
             lowering_request: &lowering_req,
@@ -812,7 +826,7 @@ async fn e2e_base_chain_real_eoa_guarded_execution() {
                 now_unix_secs: pre_header.timestamp + 2,
                 mode: ExecutionMode::LiveBroadcast,
             },
-            boundary_envelopes: &[],
+            simulation_report: Some(&sim_out.simulation.report),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await
@@ -933,7 +947,8 @@ async fn fc10_live_anvil_competing_tx_drift_reverts_guard_atomically() {
         user_eoa,
         pre_header,
         BaseL1FeeConfig::LoadFromPredeploy,
-    );
+    )
+    .expect("build sim context");
     let sim_out = runtime
         .lower_and_simulate(LowerAndSimulateRequest {
             lowering_request: &lowering_req,
@@ -1035,7 +1050,7 @@ async fn fc10_live_anvil_competing_tx_drift_reverts_guard_atomically() {
                 now_unix_secs: pre_header.timestamp + 10,
                 mode: ExecutionMode::LiveBroadcast,
             },
-            boundary_envelopes: &[],
+            simulation_report: Some(&sim_out.simulation.report),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await
@@ -1151,7 +1166,8 @@ async fn fc01_hpm_exec_blocks_tampered_bundle_and_expired_cert_before_anvil_broa
         user_eoa,
         pre_header,
         BaseL1FeeConfig::LoadFromPredeploy,
-    );
+    )
+    .expect("build sim context");
     let sim_out = runtime
         .lower_and_simulate(LowerAndSimulateRequest {
             lowering_request: &lowering_req,
@@ -1189,7 +1205,7 @@ async fn fc01_hpm_exec_blocks_tampered_bundle_and_expired_cert_before_anvil_broa
                 now_unix_secs: pre_header.timestamp + 2,
                 mode: ExecutionMode::LiveBroadcast,
             },
-            boundary_envelopes: &[],
+            simulation_report: Some(&sim_out.simulation.report),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await;
@@ -1209,7 +1225,7 @@ async fn fc01_hpm_exec_blocks_tampered_bundle_and_expired_cert_before_anvil_broa
                 now_unix_secs: expires_at,
                 mode: ExecutionMode::LiveBroadcast,
             },
-            boundary_envelopes: &[],
+            simulation_report: Some(&sim_out.simulation.report),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await;
@@ -1229,7 +1245,7 @@ async fn fc01_hpm_exec_blocks_tampered_bundle_and_expired_cert_before_anvil_broa
                 now_unix_secs: pre_header.timestamp + 2,
                 mode: ExecutionMode::LiveBroadcast,
             },
-            boundary_envelopes: &[],
+            simulation_report: Some(&sim_out.simulation.report),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await;
@@ -1249,7 +1265,7 @@ async fn fc01_hpm_exec_blocks_tampered_bundle_and_expired_cert_before_anvil_broa
                 now_unix_secs: pre_header.timestamp + 2,
                 mode: ExecutionMode::DryRunPreview,
             },
-            boundary_envelopes: &[],
+            simulation_report: Some(&sim_out.simulation.report),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await;
@@ -1395,6 +1411,747 @@ async fn e2e_wallet_history_analytics_arbitrary_fresh_eoa_on_anvil() {
 }
 
 #[tokio::test]
+async fn b1_m2_live_anvil_wave1_cross_chain_saga_live_store_and_verified_settlement() {
+    let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_base())
+        .await
+        .expect("spawn local Base anvil for B1/M2 live proof");
+    let ws_root = workspace_root_dir();
+    let tmp = TempDir::new().expect("tempdir");
+
+    let suite = harness
+        .deploy_proof_suite(&ws_root)
+        .await
+        .expect("deploy Solidity suite on Base anvil");
+    let user_signer = harness
+        .create_funded_eoa(FIVE_ETH)
+        .await
+        .expect("fund fresh Base EOA via signed EIP-1559 transfer");
+    let user_eoa = user_signer.address();
+
+    let saga_store =
+        Arc::new(CrossChainSagaStore::open(tmp.path().join("b1_m2_saga.redb")).expect("saga"));
+    let runtime = harness
+        .build_runtime(&ws_root, &tmp.path().join("b1_m2_exec.redb"))
+        .expect("build runtime")
+        .with_saga_store(Arc::clone(&saga_store));
+
+    let pre_header = harness.latest_header().await.expect("latest Base header");
+    let user_nonce = harness
+        .erpc()
+        .get_transaction_count_pinned(&pre_header, user_eoa)
+        .await
+        .expect("Base EOA nonce");
+    let boundary_id = BoundaryId(11);
+    let saga_id = B256::repeat_byte(0xB1);
+    let dst_asset = AssetId::native(Chain::Base);
+    let dst_emitter = suite.vault;
+    let source_bridge_id = SourceBridgeCorrelationId::AcrossDepositId(U256::from(777u64));
+
+    // Seed durable saga through finalized destination credit reservation (`CreditReserved`).
+    let _ = saga_store
+        .create_saga(CreateSagaRequest {
+            saga_id,
+            boundary_id,
+            protocol: BridgeProtocol::AcrossV3,
+            strategy: AsyncExecutionStrategy::ParallelPreAsync,
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            sender: user_eoa,
+            recipient: user_eoa,
+            expected_dst_asset: dst_asset,
+            expected_dst_emitter: dst_emitter,
+            expected_source_bridge_id: Some(source_bridge_id),
+            amount_in: ONE_ETH,
+            min_amount_out: ONE_ETH,
+            fill_deadline_unix_secs: pre_header.timestamp + 3_600,
+            sla_timeout_unix_secs: pre_header.timestamp + 7_200,
+            now_unix_secs: pre_header.timestamp,
+        })
+        .expect("create saga");
+    let _ = saga_store
+        .record_source_broadcasted(
+            saga_id,
+            SourceBroadcastRecord {
+                source_exec_id: ExecutionId(B256::repeat_byte(0x61)),
+                approval_expires_at_unix_secs: pre_header.timestamp + 600,
+                source_nonce_lease_digest: B256::repeat_byte(0x62),
+                source_tx_hash: B256::repeat_byte(0x63),
+                now_unix_secs: pre_header.timestamp + 1,
+            },
+        )
+        .expect("record source broadcast");
+    let _ = saga_store
+        .record_source_confirmed(
+            saga_id,
+            SourceConfirmationRecord {
+                source_block_hash: B256::repeat_byte(0x64),
+                source_block_number: 25_000_050,
+                source_bridge_id,
+                now_unix_secs: pre_header.timestamp + 2,
+            },
+        )
+        .expect("record source confirmed");
+    let receipt_key = source_bridge_id.canonical_receipt_key(Chain::EthereumMainnet, Chain::Base);
+    let cas = saga_store
+        .finalize_and_reserve_credit(
+            saga_id,
+            &VerifiedArrival {
+                protocol: BridgeProtocol::AcrossV3,
+                dst_chain: Chain::Base,
+                source_bridge_id,
+                dst_asset,
+                dst_emitter,
+                receipt_key,
+                dst_tx_hash: B256::repeat_byte(0x65),
+                dst_log_index: 0,
+                dst_block_hash: pre_header.block_hash,
+                dst_block_number: pre_header.block_number,
+                delivered_amount: ONE_ETH,
+                recipient: user_eoa,
+            },
+            pre_header.timestamp + 3,
+        )
+        .expect("reserve credit");
+    assert!(matches!(cas, ReservationCasOutcome::Reserved(_)));
+
+    // Build & simulate a Wave-1 Base destination bundle spending ONE_ETH of reserved native ETH!
+    let fixed_gas_price: u128 = 50_000_000;
+    let expires_at = pre_header.timestamp + 600;
+    let mut wave1_req = build_guarded_vault_deposit_request(
+        11,
+        ProgramId(B256::repeat_byte(0xB2)),
+        Chain::Base,
+        suite,
+        user_eoa,
+        user_nonce,
+        pre_header,
+        ONE_ETH,
+        ONE_ETH,
+        fixed_gas_price,
+        runtime.config().mandate.canonical_hash(),
+        expires_at,
+    );
+    wave1_req.wave = 1;
+    wave1_req.required_boundaries = vec![boundary_id];
+
+    let fork_db = runtime
+        .build_live_fork_db(pre_header)
+        .expect("Base fork DB");
+    let sim_ctx = build_sim_context(
+        PlanId(B256::repeat_byte(0xB3)),
+        Chain::Base,
+        suite,
+        user_eoa,
+        pre_header,
+        BaseL1FeeConfig::LoadFromPredeploy,
+    )
+    .expect("build sim context");
+    let sim_out = runtime
+        .lower_and_simulate(LowerAndSimulateRequest {
+            lowering_request: &wave1_req,
+            lowering_policy: None,
+            backend: fork_db,
+            sim_context: sim_ctx,
+            accounting: None,
+            plan_output: None,
+            expected_approval_digest: None,
+            now_unix_secs: pre_header.timestamp + 4,
+        })
+        .expect("simulate Wave-1 Base bundle");
+    let cert = sim_out
+        .simulation
+        .report
+        .certificate
+        .as_ref()
+        .expect("Wave-1 SimulationCertificate");
+    let wave1_exec_id = sim_out.sealed.execution_id;
+
+    // B1 Check 1: Saga is still CreditReserved (NOT PostAsyncApproved) -> MUST reject before broadcast!
+    let not_approved = runtime
+        .execute_approved(ExecuteApprovedRequest {
+            bundle: &sim_out.sealed.bundle,
+            certificate: Some(cert),
+            simulation_report: Some(&sim_out.simulation.report),
+            grant: ApprovalGrant {
+                execution_id: wave1_exec_id,
+                expected_approval_digest: sim_out.simulation.report.approval_digest,
+                now_unix_secs: pre_header.timestamp + 5,
+                mode: ExecutionMode::LiveBroadcast,
+            },
+            signing: ExecutionSigningInput::Signer(&user_signer),
+        })
+        .await;
+    assert!(
+        matches!(not_approved, Err(RuntimeError::ApprovalRejected { .. })),
+        "B1: Wave 1+ must fail closed when saga is not PostAsyncApproved, got {not_approved:?}"
+    );
+
+    // B1 Check 2: Approve only POINT_ONE_ETH while bundle actually debits ONE_ETH -> MUST reject!
+    let _ = saga_store
+        .approve_post_async(ApprovePostAsyncRequest {
+            saga_id,
+            post_exec_id: wave1_exec_id,
+            spend_amt: POINT_ONE_ETH,
+            expires_at_unix_secs: pre_header.timestamp + 300,
+            now_unix_secs: pre_header.timestamp + 5,
+        })
+        .expect("approve smaller spend");
+    let spend_mismatch = runtime
+        .execute_approved(ExecuteApprovedRequest {
+            bundle: &sim_out.sealed.bundle,
+            certificate: Some(cert),
+            simulation_report: Some(&sim_out.simulation.report),
+            grant: ApprovalGrant {
+                execution_id: wave1_exec_id,
+                expected_approval_digest: sim_out.simulation.report.approval_digest,
+                now_unix_secs: pre_header.timestamp + 6,
+                mode: ExecutionMode::LiveBroadcast,
+            },
+            signing: ExecutionSigningInput::Signer(&user_signer),
+        })
+        .await;
+    assert!(
+        spend_mismatch.is_err(),
+        "B1: bundle spending 1 ETH against 0.1 ETH saga approval MUST fail closed"
+    );
+
+    // Confirm zero txs reached Anvil during rejected attempts.
+    let mid_header = harness.latest_header().await.expect("mid header");
+    let mid_nonce = harness
+        .erpc()
+        .get_transaction_count_pinned(&mid_header, user_eoa)
+        .await
+        .expect("mid nonce");
+    assert_eq!(
+        mid_nonce, 0,
+        "rejected Wave-1 attempts must not consume EOA nonce"
+    );
+
+    // B1 Happy Path: Move to custody hold -> re-approve exact ONE_ETH spend -> live broadcast!
+    let _ = saga_store
+        .enter_recoverable_custody_hold(
+            saga_id,
+            "re-approving exact 1 ETH bundle spend",
+            pre_header.timestamp + 7,
+        )
+        .expect("enter custody hold");
+    let _ = saga_store
+        .approve_post_async(ApprovePostAsyncRequest {
+            saga_id,
+            post_exec_id: wave1_exec_id,
+            spend_amt: ONE_ETH,
+            expires_at_unix_secs: pre_header.timestamp + 600,
+            now_unix_secs: pre_header.timestamp + 8,
+        })
+        .expect("approve exact 1 ETH spend");
+
+    // B1 Check 3: Passing now_unix_secs >= saga approval expiry MUST fail closed!
+    let expired_saga_approval = runtime
+        .execute_approved(ExecuteApprovedRequest {
+            bundle: &sim_out.sealed.bundle,
+            certificate: Some(cert),
+            simulation_report: Some(&sim_out.simulation.report),
+            grant: ApprovalGrant {
+                execution_id: wave1_exec_id,
+                expected_approval_digest: sim_out.simulation.report.approval_digest,
+                now_unix_secs: pre_header.timestamp + 600,
+                mode: ExecutionMode::LiveBroadcast,
+            },
+            signing: ExecutionSigningInput::Signer(&user_signer),
+        })
+        .await;
+    assert!(
+        expired_saga_approval.is_err(),
+        "B1: expired live saga approval MUST fail closed before broadcast"
+    );
+
+    // Now broadcast with valid live PostAsyncApproved saga + exact 1 ETH spend!
+    let broadcast = runtime
+        .execute_approved(ExecuteApprovedRequest {
+            bundle: &sim_out.sealed.bundle,
+            certificate: Some(cert),
+            simulation_report: Some(&sim_out.simulation.report),
+            grant: ApprovalGrant {
+                execution_id: wave1_exec_id,
+                expected_approval_digest: sim_out.simulation.report.approval_digest,
+                now_unix_secs: pre_header.timestamp + 9,
+                mode: ExecutionMode::LiveBroadcast,
+            },
+            signing: ExecutionSigningInput::Signer(&user_signer),
+        })
+        .await
+        .expect("live Wave-1 broadcast succeeds against PostAsyncApproved saga");
+    let tx_hash = broadcast.transactions[0].tx_hash;
+    let receipt = harness
+        .wait_for_receipt(tx_hash, Duration::from_secs(15))
+        .await
+        .expect("Wave-1 receipt");
+    assert!(
+        receipt.status(),
+        "Wave-1 destination tx must succeed on Anvil"
+    );
+
+    // M2 Check 1: Unjournaled synthetic execution ID MUST fail closed!
+    let fake_settle = runtime
+        .commit_post_async_settlement(
+            saga_id,
+            ExecutionId(B256::repeat_byte(0xAA)),
+            0,
+            ONE_ETH,
+            pre_header.timestamp + 15,
+        )
+        .await;
+    assert!(
+        matches!(fake_settle, Err(RuntimeError::ApprovalRejected { .. })),
+        "M2: unjournaled execution MUST fail closed on settlement, got {fake_settle:?}"
+    );
+
+    // M2 Check 2: Verified settlement reconciles real journal + canonical Anvil receipt -> Settled!
+    let settled = runtime
+        .commit_post_async_settlement(
+            saga_id,
+            wave1_exec_id,
+            0,
+            ONE_ETH,
+            pre_header.timestamp + 15,
+        )
+        .await
+        .expect("verified M2 settlement succeeds against live Anvil receipt");
+    assert_eq!(settled.state, SagaState::Settled);
+    assert_eq!(settled.post_async_tx_hash, Some(tx_hash));
+    assert_eq!(settled.post_async_block_hash, receipt.block_hash);
+    assert_eq!(settled.post_async_block_number, receipt.block_number);
+}
+
+#[tokio::test]
+async fn hcl_protocol_module_dogfooding_live_anvil_weth_wrap_and_guard() {
+    let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_mainnet())
+        .await
+        .expect("spawn ephemeral Mainnet Anvil");
+    let ws_root = workspace_root_dir();
+    let tmp = TempDir::new().expect("tempdir");
+
+    let suite = harness
+        .deploy_proof_suite(&ws_root)
+        .await
+        .expect("deploy real ProofSuite via signed EIP-1559 txs");
+    let user_signer = harness
+        .create_funded_eoa(FIVE_ETH)
+        .await
+        .expect("fund fresh real EOA via signed EIP-1559 transfer");
+    let user_eoa = user_signer.address();
+
+    let runtime = harness
+        .build_runtime(&ws_root, &tmp.path().join("hcl_dogfood_journal.redb"))
+        .expect("build HpmRuntime");
+
+    // 1. Load workspace `protocols/` HCL modules and compile a strategy importing
+    //    `protocols/weth/protocol.hcl` pinned by its exact content-addressed SHA-256 digest.
+    let protocol_modules = ProtocolModuleRegistry::load_from_workspace(&ws_root)
+        .expect("load workspace protocols/ HCL modules");
+    let weth_sha = format!(
+        "sha256:{}",
+        protocol_modules
+            .module_sha256("protocols/weth/protocol.hcl")
+            .expect("weth protocol.hcl sha256 pin")
+    );
+    let strategy_hcl = format!(
+        r#"
+workspace "live_anvil_weth_dogfood" {{
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  base_currency   = asset.eth_mainnet
+  owner           = "{user_eoa}"
+}}
+
+module "weth" {{
+  source  = "protocols/weth/protocol.hcl"
+  version = "1.0.0"
+  sha256  = "{weth_sha}"
+}}
+
+asset "eth_mainnet" {{
+  chain    = "mainnet"
+  native   = true
+  decimals = 18
+}}
+
+asset "weth_mainnet" {{
+  chain    = "mainnet"
+  address  = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
+  decimals = 18
+}}
+
+position "eth_root" {{
+  chain            = "mainnet"
+  receipt_standard = "native"
+  receipt_asset    = asset.eth_mainnet
+  base_currency    = asset.eth_mainnet
+  layer_kind       = "funding_root"
+}}
+
+use "weth_pos" {{
+  template = "weth.position"
+  params = {{
+    parent        = position.eth_root
+    chain         = "mainnet"
+    wrapped_asset = asset.weth_mainnet
+    base_currency = asset.eth_mainnet
+  }}
+}}
+
+use "wrap_eth" {{
+  template = "weth.wrap_mainnet"
+}}
+"#
+    );
+
+    let compile_outcome = protocol_modules.compile_strategy_hcl(
+        "strategies/live_anvil_weth_dogfood.hcl",
+        &strategy_hcl,
+        runtime.registry(),
+        CompileMode::Plan,
+    );
+    assert!(
+        !compile_outcome.diagnostics.has_errors(),
+        "HCL protocol-module strategy failed to compile: {:#?}",
+        compile_outcome.diagnostics.diagnostics
+    );
+    let compiled = compile_outcome
+        .program
+        .expect("compiled HCL protocol-module strategy program");
+    assert!(
+        compiled.protocols.contains_key("weth"),
+        "compiled program must declare weth protocol from protocols/weth/protocol.hcl"
+    );
+    assert_eq!(compiled.positions.len(), 2);
+
+    // Extract the verified `WETH9.deposit()` selector (`0xd0e30db0`) emitted by `weth.wrap_mainnet`.
+    let compiled_deposit_selector = compiled
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .find_map(|node| match &node.op {
+            IrOp::ContractCall {
+                selector: Some(sel),
+                ..
+            } if *sel == deposit_0Call::SELECTOR => Some(*sel),
+            _ => None,
+        })
+        .expect("compiled weth.wrap_mainnet template must emit WETH9.deposit() 0xd0e30db0");
+    assert_eq!(compiled_deposit_selector, [0xd0, 0xe3, 0x0d, 0xb0]);
+
+    // 2. Pin live Anvil state and flow-plan the compiled HCL module DAG (`hpm-flow`).
+    let pre_header = harness.latest_header().await.expect("latest header");
+    let pre_native_eth = harness
+        .erpc()
+        .get_balance_pinned(&pre_header, user_eoa)
+        .await
+        .expect("pre ETH balance");
+    let pre_weth_bal = harness
+        .query_erc20_balance(&pre_header, suite.weth, user_eoa)
+        .await
+        .expect("pre WETH balance");
+    assert_eq!(pre_weth_bal, U256::ZERO);
+    let user_nonce = harness
+        .erpc()
+        .get_transaction_count_pinned(&pre_header, user_eoa)
+        .await
+        .expect("fetch EOA nonce");
+    assert_eq!(user_nonce, 0);
+
+    let base_currency = AssetId::native(Chain::EthereumMainnet);
+    let mut planner_cfg = FlowPlannerConfig::new(base_currency);
+    planner_cfg.observed_balances.insert(
+        (Chain::EthereumMainnet, user_eoa, base_currency),
+        u128::try_from(pre_native_eth).expect("pre_native_eth fits u128"),
+    );
+    let mut planned = runtime
+        .plan_and_route(PlanAndRouteRequest {
+            input: PlanInput::Compiled {
+                program: &compiled,
+                default_target: Some(ExecutionTarget::Multicall3),
+                default_sender: user_eoa,
+                default_executor: suite.multicall3,
+            },
+            planner_config: Some(planner_cfg),
+            initial_diagnostics: Vec::new(),
+            route_request: None,
+            pool_snapshot: None,
+        })
+        .expect("flow-plan HCL protocol-module DAG");
+    assert!(
+        !planned.plan.response.can_approve,
+        "plan must never self-approve prior to REVM certification"
+    );
+    let bundle_id = planned.plan.response.dag.atomic_bundles[0].bundle_id;
+
+    // 3. Lower the HCL-emitted `WETH9.deposit()` selector + transfer + mandatory terminal
+    //    `HpmPostConditionGuard`, and simulate in local REVM 42 over live `ErpcForkDb`.
+    let fixed_gas_price: u128 = 2_000_000_000;
+    let expires_at = pre_header.timestamp + 600;
+    let guard_bundle = PostConditionBundle {
+        deadline: U256::from(expires_at),
+        codeChecks: vec![CodehashCheck {
+            target: suite.weth,
+            expectedHash: suite.weth_codehash,
+        }],
+        balanceFloors: vec![BalanceFloorCheck {
+            token: suite.weth,
+            account: user_eoa,
+            minPostBal: ONE_ETH,
+        }],
+        ..PostConditionBundle::default()
+    };
+    let mut verified_codehashes = BTreeMap::new();
+    verified_codehashes.insert(suite.multicall3, suite.multicall3_codehash);
+    verified_codehashes.insert(suite.weth, suite.weth_codehash);
+    verified_codehashes.insert(suite.guard, suite.guard_codehash);
+
+    let lowering_req = LoweringRequest {
+        bundle_id,
+        program_id: planned.plan.program_id,
+        wave: 0,
+        required_boundaries: Vec::new(),
+        chain: Chain::EthereumMainnet,
+        target: ExecutionTarget::Multicall3,
+        sender: user_eoa,
+        executor: suite.multicall3,
+        target_address: suite.multicall3,
+        native_value: ONE_ETH,
+        nonce: user_nonce,
+        max_fee_per_gas: fixed_gas_price,
+        max_priority_fee_per_gas: fixed_gas_price,
+        gas_limit: 500_000,
+        block_ref: pre_header.to_block_ref(),
+        verified_codehashes,
+        verified_impl_codehashes: BTreeMap::new(),
+        sealed_code_pins: vec![
+            SealedCodePin {
+                address: suite.multicall3,
+                expected_runtime_codehash: suite.multicall3_codehash,
+                invoked_selectors: Vec::new(),
+                proxy: SealedProxyExpectation::None,
+            },
+            SealedCodePin {
+                address: suite.weth,
+                expected_runtime_codehash: suite.weth_codehash,
+                invoked_selectors: vec![compiled_deposit_selector, transferCall::SELECTOR],
+                proxy: SealedProxyExpectation::None,
+            },
+        ],
+        mandate_hash: runtime.config().mandate.canonical_hash(),
+        expires_at_unix_secs: expires_at,
+        atomicity: AtomicityRequirement::AtomicSingleTx,
+        calls: vec![
+            LoweringCall {
+                target: suite.weth,
+                selector: Some(compiled_deposit_selector),
+                raw_calldata_override: None,
+                call_kind: CallKind::CallWithValue,
+                native_value: ONE_ETH,
+                args: Vec::new(),
+                return_mode: ReturnCaptureMode::Discard,
+                caller_context: CallerContextRequirement::ContextAgnostic,
+                failure_mode: CallFailureMode::MustSucceed,
+            },
+            LoweringCall {
+                target: suite.weth,
+                selector: Some(transferCall::SELECTOR),
+                raw_calldata_override: None,
+                call_kind: CallKind::Call,
+                native_value: U256::ZERO,
+                args: vec![
+                    CallArg::pinned_address(user_eoa, CallArgRole::Recipient),
+                    CallArg::u256(ONE_ETH, CallArgRole::BoundedAmount, ArgMutability::Pinned),
+                ],
+                return_mode: ReturnCaptureMode::Discard,
+                caller_context: CallerContextRequirement::ContextAgnostic,
+                failure_mode: CallFailureMode::MustSucceed,
+            },
+        ],
+        post_condition_guard: Some(build_post_condition_guard_spec(suite.guard, &guard_bundle)),
+        makina: None,
+    };
+
+    let mut asset_prices = BTreeMap::new();
+    asset_prices.insert(base_currency, AssetBasePrice::one());
+    asset_prices.insert(
+        AssetId::erc20(Chain::EthereumMainnet, suite.weth),
+        AssetBasePrice::one(),
+    );
+    let mut allowed_recipients = BTreeSet::new();
+    allowed_recipients.insert(suite.weth);
+    allowed_recipients.insert(user_eoa);
+
+    let sim_ctx = SimulationContextInput {
+        plan_id: planned.plan.response.plan_id,
+        header: pre_header,
+        block_mode: SimulationBlockMode::HypotheticalChildBlock {
+            next_block_number: pre_header.block_number + 1,
+            next_timestamp: pre_header.timestamp + 1,
+            next_base_fee: None,
+        },
+        beneficiary: Address::ZERO,
+        prevrandao: pre_header
+            .prevrandao
+            .filter(|p| !p.is_zero())
+            .unwrap_or_else(|| B256::repeat_byte(0x42)),
+        base_l1_fee_config: BaseL1FeeConfig::LoadFromPredeploy,
+        mandate: build_authorised_proof_mandate(Chain::EthereumMainnet).expect("proof mandate"),
+        base_currency: Some(base_currency),
+        postcondition_enforcement: Some(PostConditionEnforcement::MandatoryForStateChanging),
+        registry_enforcement: Some(RegistryEnforcement::RequireManifestForCertification),
+        contract_checks: Vec::new(),
+        tracked_balances: vec![
+            TrackedBalanceQuery {
+                account: user_eoa,
+                token: suite.weth,
+            },
+            TrackedBalanceQuery {
+                account: suite.multicall3,
+                token: suite.weth,
+            },
+        ],
+        tracked_allowances: Vec::new(),
+        allowed_spenders: BTreeSet::new(),
+        allowed_recipients,
+        managed_accounts: BTreeSet::new(),
+        void_return_erc20_allowlist: BTreeSet::new(),
+        expected_safe_module: None,
+        asset_prices,
+        realizable_unwind_override_base: None,
+        health_readings: Vec::new(),
+        health_probes: Vec::new(),
+        expected_outputs: Vec::new(),
+        max_call_frames: None,
+    };
+
+    let fork_db = runtime
+        .build_live_fork_db(pre_header)
+        .expect("build ErpcForkDb");
+    let sim_out = runtime
+        .lower_and_simulate(LowerAndSimulateRequest {
+            lowering_request: &lowering_req,
+            lowering_policy: None,
+            backend: fork_db,
+            sim_context: sim_ctx,
+            accounting: None,
+            plan_output: Some(&mut planned.plan),
+            expected_approval_digest: None,
+            now_unix_secs: pre_header.timestamp + 1,
+        })
+        .expect("lower and simulate HCL protocol-module WETH wrap in REVM 42");
+    assert!(
+        sim_out.simulation.report.success,
+        "REVM simulation must certify guarded HCL module wrap; alerts={:?} revert={:?}",
+        sim_out.simulation.report.risk_alerts, sim_out.simulation.report.revert_reason
+    );
+    let cert = sim_out
+        .simulation
+        .report
+        .certificate
+        .as_ref()
+        .expect("certified REVM simulation must emit SimulationCertificate");
+    assert!(
+        !sim_out.approval_eligible && !planned.plan.response.can_approve,
+        "lower_and_simulate must never self-approve"
+    );
+
+    // 4. Explicit approval -> real EOA broadcast via `hpm-exec::Broadcaster` -> live Anvil receipt.
+    let operator_digest = sim_out.simulation.report.approval_digest;
+    let eligible = HpmRuntime::bind_plan_approval_eligibility(
+        &mut planned.plan,
+        &[VerifiedBundleAttestation {
+            lowered_bundle: &sim_out.sealed.bundle,
+            expected_approval_digest: operator_digest,
+            certificate: cert,
+        }],
+        pre_header.timestamp + 2,
+    );
+    assert!(eligible && planned.plan.response.can_approve);
+
+    let broadcast = runtime
+        .execute_approved(ExecuteApprovedRequest {
+            bundle: &sim_out.sealed.bundle,
+            certificate: Some(cert),
+            grant: ApprovalGrant {
+                execution_id: sim_out.sealed.execution_id,
+                expected_approval_digest: operator_digest,
+                now_unix_secs: pre_header.timestamp + 2,
+                mode: ExecutionMode::LiveBroadcast,
+            },
+            simulation_report: Some(&sim_out.simulation.report),
+            signing: ExecutionSigningInput::Signer(&user_signer),
+        })
+        .await
+        .expect("broadcast real signed HCL-module WETH wrap to live Anvil");
+    assert_eq!(broadcast.transactions.len(), 1);
+    let tx_hash = broadcast.transactions[0].tx_hash;
+
+    let receipt = harness
+        .wait_for_receipt(tx_hash, Duration::from_secs(15))
+        .await
+        .expect("wait for mined Anvil receipt");
+    assert!(
+        receipt.status(),
+        "real guarded HCL-module WETH wrap must succeed on Anvil (status == 1)"
+    );
+    let recon = runtime
+        .reconcile_execution(sim_out.sealed.execution_id, 0, pre_header.timestamp + 5)
+        .await
+        .expect("reconcile confirmed tx in redb journal");
+    assert!(
+        matches!(
+            recon,
+            ReconciliationOutcome::Confirmed {
+                evm_succeeded: true,
+                ..
+            }
+        ),
+        "journal reconciliation must confirm evm_succeeded=true, got {recon:?}"
+    );
+
+    // 5. SIM-002: Assert 0-wei ETH parity, 0-wei WETH parity, and 0-gas parity!
+    let post_header = harness.latest_header().await.expect("post header");
+    let anvil_native_post = harness
+        .erpc()
+        .get_balance_pinned(&post_header, user_eoa)
+        .await
+        .expect("post ETH balance");
+    let anvil_weth_post = harness
+        .query_erc20_balance(&post_header, suite.weth, user_eoa)
+        .await
+        .expect("post WETH balance");
+    let revm_native_post =
+        apply_revm_signed_delta(&sim_out, pre_native_eth, user_eoa, base_currency)
+            .expect("REVM predicted ETH delta");
+    let revm_weth_post = apply_revm_signed_delta(
+        &sim_out,
+        pre_weth_bal,
+        user_eoa,
+        AssetId::erc20(Chain::EthereumMainnet, suite.weth),
+    )
+    .expect("REVM predicted WETH delta");
+    let revm_gas = sim_out.simulation.report.gas_breakdown.tx_gas_used;
+
+    assert_eq!(
+        anvil_native_post, revm_native_post,
+        "HCL module dogfooding 0-wei ETH parity between REVM 42 and live Anvil"
+    );
+    assert_eq!(
+        anvil_weth_post, revm_weth_post,
+        "HCL module dogfooding 0-wei WETH parity between REVM 42 and live Anvil"
+    );
+    assert_eq!(anvil_weth_post, ONE_ETH);
+    assert_eq!(
+        revm_gas, receipt.gas_used,
+        "HCL module dogfooding 0-gas parity between REVM 42 and live Anvil"
+    );
+}
+
+#[tokio::test]
 #[ignore = "live network RPC fork"]
 async fn live_mainnet_rpc_fork_real_eoa_weth_wrap_and_guard() {
     let fork_url = std::env::var("HPM_MAINNET_FORK_URL")
@@ -1402,6 +2159,14 @@ async fn live_mainnet_rpc_fork_real_eoa_weth_wrap_and_guard() {
     let report = run_live_rpc_fork_proof(Chain::EthereumMainnet, fork_url, POINT_ONE_ETH)
         .await
         .expect("live Mainnet fork WETH9 wrap + HpmPostConditionGuard proof");
+    assert_eq!(
+        report.anvil_post_eth, report.revm_post_eth,
+        "live Mainnet fork 0-wei ETH parity"
+    );
+    assert_eq!(
+        report.post_weth_balance, report.revm_post_weth,
+        "live Mainnet fork 0-wei WETH REVM parity"
+    );
     assert_eq!(report.post_weth_balance, POINT_ONE_ETH);
     assert_eq!(report.revm_gas_used, report.anvil_gas_used);
 }
@@ -1414,6 +2179,14 @@ async fn live_base_rpc_fork_real_eoa_weth_wrap_and_guard() {
     let report = run_live_rpc_fork_proof(Chain::Base, fork_url, POINT_ONE_ETH)
         .await
         .expect("live Base fork WETH9 wrap + HpmPostConditionGuard proof");
+    assert_eq!(
+        report.anvil_post_eth, report.revm_post_eth,
+        "live Base fork 0-wei ETH parity (incl. live Fjord L1 DA + Jovian operator fees)"
+    );
+    assert_eq!(
+        report.post_weth_balance, report.revm_post_weth,
+        "live Base fork 0-wei WETH REVM parity"
+    );
     assert_eq!(report.post_weth_balance, POINT_ONE_ETH);
     assert_eq!(report.revm_gas_used, report.anvil_gas_used);
 }

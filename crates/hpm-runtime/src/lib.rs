@@ -19,10 +19,11 @@ pub use config::{DEFAULT_MAX_CALL_FRAMES, DEFAULT_MAX_STALE_BLOCKS, RuntimeConfi
 pub use error::RuntimeError;
 pub use runtime::{
     AccountingEvaluationInput, AdvanceSagaRequest, AnalyzeWalletHistoryRequest, ApprovalGrant,
-    ExecuteApprovedRequest, ExecutionSigningInput, HpmRuntime, LowerAndSimulateOutput,
-    LowerAndSimulateRequest, PlanAndRouteOutput, PlanAndRouteRequest, PlanInput,
-    PostAsyncReapproval, PostAsyncResimAndApproval, SagaAdvanceOutcome, SimulationContextInput,
-    WalletAnalyticsBundle, convert_boundary_envelopes,
+    ExecuteApprovedRequest, ExecutionSigningInput, ExternalQuoteCompareOutput,
+    ExternalQuoteCompareRequest, HpmRuntime, LowerAndSimulateOutput, LowerAndSimulateRequest,
+    PlanAndRouteOutput, PlanAndRouteRequest, PlanInput, PostAsyncReapproval,
+    PostAsyncResimAndApproval, SagaAdvanceOutcome, SimulationContextInput, WalletAnalyticsBundle,
+    convert_boundary_envelopes,
 };
 
 /// Canonical schema version exposed by the runtime orchestrator.
