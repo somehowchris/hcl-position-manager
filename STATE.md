@@ -1,7 +1,7 @@
 # HCL Position Manager — Live Operational State & Resumption Ledger
 
 > **Master Plan:** [PLAN.md](PLAN.md) | **Docs Index:** [docs/INDEX.md](docs/INDEX.md) | **Open Questions:** [plan/OPEN_QUESTIONS.md](plan/OPEN_QUESTIONS.md)
-> **Last Updated:** `2026-11-29 10:43 UTC` | **Last Processed Board Seq:** `#368` | **Current Wave:** PR #4 Round-6 Final 2 Items **FULL PASS (`#368`: `414/414` tests, `R6-M1`/`R6-M2` closed, `0` findings)** — Pushing PR #4 Final Update (`feat/phase3-defi-routing-fork-proofs`)
+> **Last Updated:** `2026-11-29 10:54 UTC` | **Last Processed Board Seq:** `#379` | **Current Wave:** PR #4 Final Mixed-State Atomic Recovery **FULL PASS (`#379`: `415/415` tests, `0` findings)** — Pushing PR #4 Final Update (`feat/phase3-defi-routing-fork-proofs`)
 
 This file is the live operational ledger for multi-agent execution. Any agent or future human session can read this file + [PLAN.md](PLAN.md) to immediately understand who owns what, where every workstream left off, what decisions are locked, and what handoff comes next.
 
@@ -14,7 +14,7 @@ This file is the live operational ledger for multi-agent execution. Any agent or
 | **Repository Root** | `/vol/md1/hcl-position-manager` |
 | **Git Remote (`origin`)** | `https://github.com/somehowchris/hcl-position-manager.git` |
 | **Merged Baseline (`main`)** | `62c8b7d` (`Merge pull request #3` — https://github.com/somehowchris/hcl-position-manager/pull/3, tagged `v0.2.0-core` and pushed to `origin`; prior `v0.1.0-specs` at `7bed86f`) |
-| **Active Feature Branch** | `feat/phase3-defi-routing-fork-proofs` (PR #4 Round-6 final update — **`#368` FULL PASS**: `412/412` default + `2/2` live public RPC Mainnet/Base forks = `414/414`, `R6-M1`/`R6-M2` closed, `git diff --check main` = `0` lines; pushing for `16/16` CI + GPT-6.2-sol LGTM) |
+| **Active Feature Branch** | `feat/phase3-defi-routing-fork-proofs` (PR #4 final update — **`#379` FULL PASS**: `413/413` default + `2/2` live public RPC Mainnet/Base forks = `415/415`, mixed-state atomic recovery closed, `git diff --check main` = `0` lines; pushing for `16/16` CI + GPT-6.2-sol LGTM) |
 | **Git Versioning Policy** | Continuous Conventional Commits (`@plan-governor` sole main-workspace commit steward — commits cut strictly after `@rust-verifier` wave sign-off); cohesive milestone PRs merged by `@coordinator` on unanimous swarm LGTM + CI (`#44`, `#45`, `#59`) |
 | **`.gitignore` Guard** | Active ([.gitignore](.gitignore)) — build outputs, Foundry artifacts, logs & secrets excluded from version control |
 | **Installed Host Toolchain** | `rustc 1.100`, `cargo-nextest`, `forge`/`anvil`/`cast` `1.10`, `node 24`, `docker 29.8.2`, `minikube v1.37.0`, `helm v3.19.4`, `python 3.14`, `uv`, `gh` |
@@ -49,11 +49,11 @@ Structured resumption snapshots so any agent or fresh conversation can pick up c
 
 ### Phase 3 — Active Checkpoints (`feat/phase3-defi-routing-fork-proofs` from `main` `62c8b7d` / `v0.2.0-core`)
 
-#### `CP-3-07` — PR #4 Round-6 Final 2 Items (`R6-M1`, `R6-M2`, `#366`–`#368`)
-- **Status:** **FULL PASS (`#368` — 0 blockers / 0 majors / 0 minors).**
-- **Completed:** Closed the final 2 Round-6 items (`R6-M1`: check receipt + pinned on-chain nonce across all pending bundle rows BEFORE binding unbound claims in `resume_pending_broadcast` so consumed nonces leave claims unbound & recoverable; `R6-M2`: single-`redb`-write-txn atomic multi-boundary batch binders on `CrossChainSagaStore` wired into all 3 multi-boundary bind sites with zero partial commits).
-- **Verified Gates (`#368`, `2026-11-29T10:41Z`, [docs/reviews/phase3-verification.md](docs/reviews/phase3-verification.md)):** `git diff --check main` `0` lines, `cargo fmt`/`clippy`/`doc` `0` warnings, `412/412` default nextest + `2/2` live Mainnet & Base RPC forks (**`414/414`** total, plus `5/5` `hpm-routing` + `2/2` `hpm-hcl` bench tests), all 5 `xtask` gates (`no-dyn` `176`, `check-signer-isolation` `437`, `verify-contracts` `118/80`, `verify-protocols` `35/35`, `alloc-budget` `145` files / `clones=303` / `total=891` / `0` regressions), Opengrep `159 files · 9 rules · 0 findings`, Forge `30/30`, Palette `60/60`, `0` `unsafe`, `#111` privacy & `ADR-010` held-out `0` hits.
-- **Exact Next Step:** Push cohesive PR #4 Round-6 commits -> confirm `16/16` GitHub Actions CI + GPT-6.2-sol LGTM + unanimous swarm LGTM -> merge **PR #4** (`v0.3.0-defi`), seal `M3` Achieved & launch **Phase 4 (`M4`)**.
+#### `CP-3-07` — PR #4 Round-6 Final Closure (`R6-M1`, `R6-M2` & Mixed-State Atomic Recovery, `#366`–`#379`)
+- **Status:** **FULL PASS (`#379` — 0 blockers / 0 majors / 0 minors).**
+- **Completed:** Closed `R6-M1` (pre-bind receipt + pinned on-chain nonce check across all pending bundle rows in `resume_pending_broadcast`), `R6-M2` (single-`redb`-write-txn atomic multi-boundary batch binders across all 3 multi-boundary bind sites), AND mixed-state recovery atomicity (`#377`–`#378`: pass ALL already-bound + unbound boundaries into `bind_persisted_claims_envelopes_for_recovery_atomic`, validating every already-bound claim's `envelopes_authenticated && bound_tx_hashes == authenticated_hashes` inside the single write txn BEFORE writing any unbound boundary).
+- **Verified Gates (`#379`, `2026-11-29T10:53Z`, [docs/reviews/phase3-verification.md](docs/reviews/phase3-verification.md)):** `git diff --check main` `0` lines, `cargo fmt`/`clippy`/`doc` `0` warnings, `413/413` default nextest + `2/2` live Mainnet & Base RPC forks (**`415/415`** total, plus `5/5` `hpm-routing` + `2/2` `hpm-hcl` bench tests), all 5 `xtask` gates (`no-dyn` `176`, `check-signer-isolation` `437`, `verify-contracts` `118/80`, `verify-protocols` `35/35`, `alloc-budget` `145` files / `clones=303` / `total=891` / `0` regressions), Opengrep `159 files · 9 rules · 0 findings`, Forge `30/30`, Palette `60/60`, `0` `unsafe`, `#111` privacy & `ADR-010` held-out `0` hits.
+- **Exact Next Step:** Push cohesive final PR #4 commits -> confirm `16/16` GitHub Actions CI + GPT-6.2-sol LGTM + unanimous swarm LGTM -> merge **PR #4** (`v0.3.0-defi`), seal `M3` Achieved & launch **Phase 4 (`M4`)**.
 
 #### `CP-3-06` — PR #4 Round-5 Final 7 Micro-Items (`gpt62-phase3-round5.md`, `#348`–`#357`) — **PUSHED `6b98688`**
 - **Status:** **FULL PASS (`#356` — 0 blockers / 0 majors / 0 minors).**

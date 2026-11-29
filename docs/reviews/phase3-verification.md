@@ -3,8 +3,8 @@
 - **Verifier:** `rust-verifier` (Independent Verification Gatekeeper)
 - **Repository:** `/vol/md1/hcl-position-manager`
 - **Active Branch:** `feat/phase3-defi-routing-fork-proofs` (PR #4 Post-Round-6 Final Verification Sweep)
-- **Status:** **PHASE 3 ROUND-6 FULL VERIFICATION PASS (`0` Blockers, `0` Majors, `0` Minors — Wave 3A + Wave 3B + Round-1 `24/24` + Round-2 `15/15` + Round-3 `12/12` + Round-4 `8/8` + Round-5 `7/7` + Round-6 `2/2` (`R6-M1`, `R6-M2`) Verified; `16/16` Linux CI green confirmed on `b05b3ed`, Round-6 PR #4 push CI run pending commit)**
-- **Last Verified:** `2026-11-29T10:41Z` · Base Commit `6b9868884217b6ba86edc2d2dae68119a11e0298` + verified Round-6 working tree · Toolchain `rustc 1.100.0 (0ef1bc386 2026-11-09)` · `forge 1.10.0` · `cargo-nextest 0.9.143` · `opengrep 2.1.0`
+- **Status:** **PHASE 3 FINAL FULL VERIFICATION PASS (`0` Blockers, `0` Majors, `0` Minors — Wave 3A + Wave 3B + Round-1 `24/24` + Round-2 `15/15` + Round-3 `12/12` + Round-4 `8/8` + Round-5 `7/7` + Round-6 `2/2` + `#377`/`#378` Mixed-State Atomic Recovery Verified; `16/16` Linux CI green confirmed on `b05b3ed`, final PR #4 push CI run pending commit)**
+- **Last Verified:** `2026-11-29T10:53Z` · Base Commit `0983a9d0404955a2b7cc666fde7a0c8bc4cf401d` + verified mixed-state atomic recovery working tree · Toolchain `rustc 1.100.0 (0ef1bc386 2026-11-09)` · `forge 1.10.0` · `cargo-nextest 0.9.143` · `opengrep 2.1.0`
 
 ---
 
@@ -16,8 +16,8 @@
 | Rust Formatting | `cargo fmt --all -- --check` | **PASS** | `0` diffs across all 20 crates + `bins/hpm-cli` + `xtask` |
 | Rust Lints | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** | `0` warnings across all 20 crates + `hpm-cli` + `xtask` + `0` Cargo manifest warnings |
 | Rustdoc | `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` | **PASS** | `0` broken intra-doc links, `0` missing-docs warnings |
-| Workspace Tests (Default) | `cargo nextest run --workspace` | **PASS** | **412/412 passed** (`0` failed; `+2` new Round-6 regression tests over `6b98688`, `+178` over Phase 2 baseline, `0` regressions) |
-| Live Public RPC Fork Proofs | `cargo nextest run -p hpm-fork-proofs --run-ignored ignored-only` | **PASS** | **2/2 passed** (`live_mainnet_rpc_fork_real_eoa_weth_wrap_and_guard` & `live_base_rpc_fork_real_eoa_weth_wrap_and_guard`; **0-wei ETH + 0-wei WETH + 0-gas parity**, **`414/414`** combined workspace tests; Linux CI Foundry `1.10.0` Base parity verified PASS on `b05b3ed`) |
+| Workspace Tests (Default) | `cargo nextest run --workspace` | **PASS** | **413/413 passed** (`0` failed; `+1` mixed-state atomic recovery regression test over `0983a9d`, `+179` over Phase 2 baseline, `0` regressions) |
+| Live Public RPC Fork Proofs | `cargo nextest run -p hpm-fork-proofs --run-ignored ignored-only` | **PASS** | **2/2 passed** (`live_mainnet_rpc_fork_real_eoa_weth_wrap_and_guard` & `live_base_rpc_fork_real_eoa_weth_wrap_and_guard`; **0-wei ETH + 0-wei WETH + 0-gas parity**, **`415/415`** combined workspace tests; Linux CI Foundry `1.10.0` Base parity verified PASS on `b05b3ed`) |
 | Benchmark Sanity Tests | `cargo test -p hpm-routing --benches -- --test` & `cargo test -p hpm-hcl --benches -- --test` | **PASS** | **5/5 `hpm-routing` + 2/2 `hpm-hcl` bench tests PASS** (latest 2-vCPU artifact `bench/results/bench-20261129T014859Z.{json,md}`: `e2e_warm_solve_10k_pools_split` = **`16.117 ms` median**, `35.5%` under `SPEC-06 §7` `< 25 ms` p50 SLO) |
 | Zero First-Party `dyn` | `cargo run -p xtask -- no-dyn` | **PASS** | **176** first-party `.rs` files scanned across `crates/hpm-*` & `bins/hpm-cli`: `0 dyn / 0 Any / 0 downcasts` |
 | Key-Custody & Boundary Isolation | `cargo run -p xtask -- check-signer-isolation` | **PASS** | **437** active packages (all targets, all dep kinds): `alloy-signer-local` isolated strictly to `hpm-exec`; `0 secp256k1`, `0 op-revm`, `0 dashmap`, `0` hardware-wallet SDKs; `hpm-kernel` zero-dep; `hpm-routing`/`hpm-pool-state` RPC-free |
@@ -33,24 +33,24 @@
 
 ---
 
-## 2. Per-Crate Test & Allocation Telemetry (`414/414` Tests, `145` Prod Files)
+## 2. Per-Crate Test & Allocation Telemetry (`415/415` Tests, `145` Prod Files)
 
-| Crate | Nextest Passing | Live / Ignored | Bench Tests | Prod `.rs` Files | Prod Clones | Prod Total (`clone`/`to_owned`/`to_string`) | Round-6 Status |
+| Crate | Nextest Passing | Live / Ignored | Bench Tests | Prod `.rs` Files | Prod Clones | Prod Total (`clone`/`to_owned`/`to_string`) | Final Status |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `hpm-protocols` | 45 | 0 | — | 21 | **0** | **0** | **PASS** (unchanged R6) |
-| `hpm-routing` | 19 | 0 | 5/5 | 12 | 22 | 40 | **PASS** (unchanged R6) |
-| `hpm-exec` | 27 | 0 | — | 6 | 6 | 14 | **PASS** (`#367`) |
-| `hpm-bridge` | 34 | 0 | — | 6 | 11 | 40 | **PASS** (`#367`) |
-| `hpm-indexer` | 28 | 0 | — | 8 | 20 | 20 | **PASS** (unchanged R6) |
-| `hpm-pool-state` | 7 | 0 | — | 6 | 20 | 106 | **PASS** (unchanged R6) |
-| `hpm-runtime` | 7 | 0 | — | 4 | **0** | **0** | **PASS** (unchanged R6) |
-| `hpm-fork-proofs` | 7 | 2/2 PASS | — | 4 | **0** | **0** | **PASS** (unchanged R6) |
-| `hpm-sim` | 42 | 0 | — | 9 | 48 | 145 | **PASS** (unchanged R6) |
-| `hpm-hcl` | 46 | 0 | 2/2 | 9 | 46 | 142 | **PASS** (unchanged R6) |
+| `hpm-protocols` | 45 | 0 | — | 21 | **0** | **0** | **PASS** |
+| `hpm-routing` | 19 | 0 | 5/5 | 12 | 22 | 40 | **PASS** |
+| `hpm-exec` | 28 | 0 | — | 6 | 6 | 14 | **PASS** (`#367`, `#378`) |
+| `hpm-bridge` | 34 | 0 | — | 6 | 11 | 40 | **PASS** (`#367`, `#378`) |
+| `hpm-indexer` | 28 | 0 | — | 8 | 20 | 20 | **PASS** |
+| `hpm-pool-state` | 7 | 0 | — | 6 | 20 | 106 | **PASS** |
+| `hpm-runtime` | 7 | 0 | — | 4 | **0** | **0** | **PASS** |
+| `hpm-fork-proofs` | 7 | 2/2 PASS | — | 4 | **0** | **0** | **PASS** |
+| `hpm-sim` | 42 | 0 | — | 9 | 48 | 145 | **PASS** |
+| `hpm-hcl` | 46 | 0 | 2/2 | 9 | 46 | 142 | **PASS** |
 | `xtask` | 6 | 0 | — | — | — | — | **PASS** |
 | *Unchanged Phase 2 Crates (8 crates)* | 144 | 0 | — | 58 | 130 | 384 | **PASS** (`0` regressions) |
 | `hpm-api` / `hpm-cli` (scaffolds) | 0 | 0 | — | 2 | 0 | 0 | **PASS** (Phase 4 scope) |
-| **Workspace Total** | **412** | **2/2** | **7/7** | **145** | **303** | **891** | **FULL PASS** |
+| **Workspace Total** | **413** | **2/2** | **7/7** | **145** | **303** | **891** | **FULL PASS** |
 
 *(Unchanged Phase 2 crate test breakdown: `hpm-kernel` 17, `hpm-domain` 9, `hpm-registry` 10, `hpm-execution-ir` 10, `hpm-rpc` 6, `hpm-flow` 44, `hpm-lowering` 28, `hpm-accounting` 20.)*
 
@@ -63,7 +63,7 @@ Both remaining surgical Majors identified at `6b98688` (`R5-B1`, `R5-M2`, `R5-M3
 | Finding | Owning Crate(s) | Independent Verification Evidence |
 | :--- | :--- | :--- |
 | **`R6-M1` (Check on-chain receipt & sender nonce BEFORE binding unbound recovery claims)** | `hpm-exec` | Moved `eth_getTransactionReceipt(entry.raw_tx_digest)` AND pinned `eth_getTransactionCount(&latest_header, entry.sender)` checks **BEFORE** `bind_unbound_claims_for_recovery` inside `Broadcaster::resume_pending_broadcast` (`broadcaster.rs:417-492`, using read-only `ClaimBindingCheck::AllowUnbound` pre-RPC). Also enforced `onchain_nonce <= row.nonce` across EVERY pending `0..total_bundle_txs` row inside `collect_recovery_bundle_raw_txs` (`broadcaster.rs:547`) so even out-of-order `tx_index = 1` recovery when `tx_index = 0`'s nonce was already consumed fails closed WITHOUT binding any unbound claim. Verified by `r6_m1_consumed_nonce_before_recovery_bind_leaves_claim_unbound_and_recoverable` proving consumed nonces reject with `0` RPC sends, leave `bound_tx_hashes` empty, and allow clean custody hold / post-expiry reacquisition with zero stranded credit. |
-| **`R6-M2` (Single-`redb`-txn atomic multi-boundary batch binders + pre-store full boundary validation)** | `hpm-bridge`, `hpm-exec` | Added single-`redb`-write-txn (`Durability::Immediate`) atomic multi-boundary batch binders on `CrossChainSagaStore`: `bind_submission_claims_envelopes_atomic` (`saga.rs:2004-2068`), `bind_persisted_claims_envelopes_for_recovery_atomic` (`saga.rs:2112-2188`), and `bind_or_reauthenticate_legacy_claims_atomic` (`saga.rs:2205-2295`). Each authenticates `(bundle, signed_raw_txs)` ONCE, rejects duplicate `saga_id`s, validates & stages EVERY saga/claim in the batch BEFORE inserting ANY row into `SUBMISSION_CLAIMS_TABLE`, and commits atomically (aborting with zero partial writes on any failure). Wired all 3 multi-boundary sites (`Broadcaster::verify_journal_and_submit_raw` at `broadcaster.rs:716`, `Broadcaster::bind_unbound_claims_for_recovery` at `broadcaster.rs:553`, and `ExecutionJournal::backfill_legacy_broadcast_metadata` at `journal.rs:1580-1630` after pre-validating ALL `bundle.required_boundaries` before touching `saga_store`). Verified by `r6_m2_multi_boundary_legacy_backfill_and_batch_bind_leave_zero_partial_commits`. |
+| **`R6-M2` (Single-`redb`-txn atomic multi-boundary batch binders + mixed-state already-bound validation)** | `hpm-bridge`, `hpm-exec` | Added single-`redb`-write-txn (`Durability::Immediate`) atomic multi-boundary batch binders on `CrossChainSagaStore`: `bind_submission_claims_envelopes_atomic` (`saga.rs:2004-2068`), `bind_persisted_claims_envelopes_for_recovery_atomic` (`saga.rs:2116-2199`), and `bind_or_reauthenticate_legacy_claims_atomic` (`saga.rs:2205-2295`). Each authenticates `(bundle, signed_raw_txs)` ONCE, rejects duplicate `saga_id`s, validates & stages EVERY saga/claim in the batch BEFORE inserting ANY row into `SUBMISSION_CLAIMS_TABLE`, and commits atomically (aborting with zero partial writes on any failure). **Mixed-state recovery hardening (`#377`/`#378`):** `collect_recovery_claim_batch` & `bind_unbound_claims_for_recovery` (`broadcaster.rs:531-573`, `1148-1205`) pass **ALL** `entry.required_boundaries` (both already-bound AND unbound) into `bind_persisted_claims_envelopes_for_recovery_atomic`, which enforces `stored.envelopes_authenticated && stored.bound_tx_hashes == auth.tx_hashes` on every already-bound boundary inside the SAME write txn BEFORE writing any unbound boundary. Wired across all 3 multi-boundary sites (`Broadcaster::verify_journal_and_submit_raw`, `Broadcaster::bind_unbound_claims_for_recovery`, and `ExecutionJournal::backfill_legacy_broadcast_metadata`). Verified by `r6_m2_multi_boundary_legacy_backfill_and_batch_bind_leave_zero_partial_commits` and `r6_m2_mixed_state_recovery_conflicting_bound_claim_aborts_and_leaves_unbound_recoverable`. |
 
 ---
 
