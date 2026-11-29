@@ -1579,9 +1579,20 @@ fn bind_legacy_broadcast_claims(
     };
     let mut by_boundary: BTreeMap<BoundaryId, &BoundarySubmissionClaim> = BTreeMap::new();
     for claim in req.boundary_claims {
-        let _ = by_boundary.insert(claim.boundary_id(), claim);
+        if let Some(prev) = by_boundary.insert(claim.boundary_id(), claim)
+            && *prev != *claim
+        {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id: claim.boundary_id(),
+                detail: Cow::Borrowed("conflicting duplicate BoundarySubmissionClaim entries"),
+            });
+        }
     }
+    // R6-M2: Validate ALL required boundaries BEFORE touching CrossChainSagaStore, then bind
+    // and/or reauthenticate ALL required boundaries in ONE single atomic redb write transaction!
     let mut min_exp: Option<u64> = None;
+    let mut ordered_claims: Vec<&BoundarySubmissionClaim> =
+        Vec::with_capacity(req.bundle.required_boundaries.len());
     let mut refs = Vec::with_capacity(req.bundle.required_boundaries.len());
     for &req_b in &req.bundle.required_boundaries {
         let Some(&claim) = by_boundary.get(&req_b) else {
@@ -1599,26 +1610,9 @@ fn bind_legacy_broadcast_claims(
                 ),
             });
         }
-        if store
-            .load_active_submission_claim(claim.saga_id())?
-            .is_some_and(|persisted| !persisted.bound_tx_hashes.is_empty())
-        {
-            store.reauthenticate_legacy_claim_envelopes(
-                claim.saga_id(),
-                claim.claim_id(),
-                req.bundle,
-                req.all_bundle_raw_eip2718,
-            )?;
-        } else {
-            store.bind_submission_claim_envelopes(
-                claim,
-                req.bundle,
-                req.all_bundle_raw_eip2718,
-                req.now_unix_secs,
-            )?;
-        }
         let exp = claim.approval_expires_at_unix_secs();
         min_exp = Some(min_exp.map_or(exp, |cur| cur.min(exp)));
+        ordered_claims.push(claim);
         refs.push(PersistedBoundaryClaimRef {
             boundary_id: req_b,
             saga_id: claim.saga_id(),
@@ -1627,6 +1621,12 @@ fn bind_legacy_broadcast_claims(
             approved_spend_amount: claim.approved_spend_amount(),
         });
     }
+    store.bind_or_reauthenticate_legacy_claims_atomic(
+        &ordered_claims,
+        req.bundle,
+        req.all_bundle_raw_eip2718,
+        req.now_unix_secs,
+    )?;
     Ok((min_exp, refs))
 }
 

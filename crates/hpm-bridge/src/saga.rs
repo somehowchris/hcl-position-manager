@@ -1980,12 +1980,46 @@ impl CrossChainSagaStore {
         signed_raw_txs: &[Vec<u8>],
         now_unix_secs: u64,
     ) -> Result<(), BridgeError> {
-        let saga_id = claim.saga_id();
-        let authenticated_hashes =
-            authenticate_signed_bundle_envelopes_for_record(&claim.inner, bundle, signed_raw_txs)?;
+        self.bind_submission_claims_envelopes_atomic(
+            &[claim],
+            bundle,
+            signed_raw_txs,
+            now_unix_secs,
+        )
+    }
+
+    /// Atomically authenticates and binds signed EIP-1559 destination envelopes onto ALL
+    /// `claims_to_bind` in a **single `redb` ACID write transaction** (`R6-M2`).
+    ///
+    /// Authenticates `(bundle, signed_raw_txs)` ONCE (sealed invariants, EIP-2718 decode, `k256`
+    /// ECDSA recovery, 1:1 field parity), validates EVERY saga/claim in `claims_to_bind` BEFORE
+    /// writing ANY row (aborting with ZERO partial mutations if any boundary fails), then persists
+    /// `bound_tx_hashes` and `envelopes_authenticated = true` for all boundaries atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] if `bundle`/envelopes fail cryptographic authentication, duplicate
+    /// `saga_id`s are supplied, or ANY claim/saga in the batch is absent, expired, mismatched,
+    /// non-`PostAsyncApproved`, or already bound to a different hash set.
+    pub fn bind_submission_claims_envelopes_atomic(
+        &self,
+        claims_to_bind: &[&BoundarySubmissionClaim],
+        bundle: &LoweredBundle,
+        signed_raw_txs: &[Vec<u8>],
+        now_unix_secs: u64,
+    ) -> Result<(), BridgeError> {
+        let Some(&first_claim) = claims_to_bind.first() else {
+            return Ok(());
+        };
+        let auth = authenticate_bundle_signed_envelopes_once(
+            first_claim.saga_id(),
+            bundle,
+            signed_raw_txs,
+        )?;
+        validate_unique_claim_batch_against_bundle(claims_to_bind, &auth)?;
 
         let write_txn = self.begin_immediate_write()?;
-        let should_commit = {
+        let pending_writes = {
             let sagas = write_txn
                 .open_table(BRIDGE_SAGAS_TABLE)
                 .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
@@ -1996,49 +2030,38 @@ impl CrossChainSagaStore {
                 .open_table(SUBMISSION_CLAIMS_TABLE)
                 .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
 
-            let saga = load_saga_from_table(&sagas, saga_id)?;
-            let Some(mut stored) = load_optional_submission_claim(&claims, saga_id)? else {
-                return Err(BridgeError::ApprovalInvalid {
-                    saga_id,
-                    detail: Cow::Borrowed("no active submission claim found in store to bind"),
-                });
-            };
-            validate_active_submission_claim(
-                &saga,
-                &receipt_res,
-                &stored,
-                claim.claim_id(),
-                claim.boundary_id(),
-                claim.reserved_for_execution_id(),
-                now_unix_secs,
-            )?;
-            if stored.bound_tx_hashes.is_empty() {
-                stored.bound_tx_hashes = authenticated_hashes;
-                stored.envelopes_authenticated = true;
-                let bytes = serialize_json(&stored)?;
-                claims.insert(&saga_id.0, bytes.as_slice()).map_err(|e| {
-                    BridgeError::Storage(format!("submission_claims bind insert failed: {e}"))
-                })?;
-                true
-            } else if stored.bound_tx_hashes != authenticated_hashes {
-                return Err(BridgeError::ApprovalInvalid {
-                    saga_id,
-                    detail: Cow::Borrowed(
-                        "submission claim already bound to a different transaction hash set",
-                    ),
-                });
-            } else if stored.envelopes_authenticated {
-                false
-            } else {
-                stored.envelopes_authenticated = true;
-                let bytes = serialize_json(&stored)?;
-                claims.insert(&saga_id.0, bytes.as_slice()).map_err(|e| {
-                    BridgeError::Storage(format!("submission_claims bind insert failed: {e}"))
-                })?;
-                true
+            let mut staged: Vec<(B256, Vec<u8>)> = Vec::with_capacity(claims_to_bind.len());
+            for &claim in claims_to_bind {
+                let saga_id = claim.saga_id();
+                let saga = load_saga_from_table(&sagas, saga_id)?;
+                let Some(mut stored) = load_optional_submission_claim(&claims, saga_id)? else {
+                    return Err(BridgeError::ApprovalInvalid {
+                        saga_id,
+                        detail: Cow::Borrowed("no active submission claim found in store to bind"),
+                    });
+                };
+                validate_active_submission_claim(
+                    &saga,
+                    &receipt_res,
+                    &stored,
+                    claim.claim_id(),
+                    claim.boundary_id(),
+                    claim.reserved_for_execution_id(),
+                    now_unix_secs,
+                )?;
+                validate_claim_record_matches_auth(&stored, &auth)?;
+                if let Some(bytes) = stage_bound_claim_update(&mut stored, &auth.tx_hashes)? {
+                    staged.push((saga_id, bytes));
+                }
             }
+            for (saga_id, bytes) in &staged {
+                claims.insert(&saga_id.0, bytes.as_slice()).map_err(|e| {
+                    BridgeError::Storage(format!("submission_claims bind insert failed: {e}"))
+                })?;
+            }
+            !staged.is_empty()
         };
-        if should_commit {
+        if pending_writes {
             commit_write(write_txn)?;
         }
         Ok(())
@@ -2048,12 +2071,8 @@ impl CrossChainSagaStore {
     ///
     /// Used when a process crashes AFTER committing `ExecutionJournal` pending rows and BEFORE
     /// binding the persisted `submission_claims` row, dropping the in-memory linear
-    /// [`BoundarySubmissionClaim`] handle. Authenticates `bundle` and `signed_raw_txs` directly
-    /// against the persisted live `submission_claims[saga_id]` row (`claim_id`, `PostAsyncApproved`,
-    /// no custody hold, `now_unix_secs < approval_expires_at_unix_secs`, `bound_tx_hashes.is_empty()`,
-    /// full sealed-invariant + `transactions_digest() == sealed_bundle_digest` + EIP-2718
-    /// `Signed<TxEip1559>` + `k256` ECDSA recovery + 1:1 field parity) before persisting
-    /// `bound_tx_hashes` and setting `envelopes_authenticated = true`.
+    /// [`BoundarySubmissionClaim`] handle. Delegates to
+    /// [`Self::bind_persisted_claims_envelopes_for_recovery_atomic`].
     ///
     /// # Errors
     ///
@@ -2068,6 +2087,50 @@ impl CrossChainSagaStore {
         signed_raw_txs: &[Vec<u8>],
         now_unix_secs: u64,
     ) -> Result<(), BridgeError> {
+        self.bind_persisted_claims_envelopes_for_recovery_atomic(
+            &[(saga_id, claim_id)],
+            bundle,
+            signed_raw_txs,
+            now_unix_secs,
+        )
+    }
+
+    /// Atomically authenticates and binds persisted unbound crash-recovery submission claims
+    /// (`(saga_id, claim_id)` pairs) across ALL required boundaries in **one single `redb` ACID
+    /// write transaction** (`R5-M1`, `R6-M2`).
+    ///
+    /// Validates `(bundle, signed_raw_txs)` ONCE, verifies EVERY `(saga_id, claim_id)` is live,
+    /// unexpired, `PostAsyncApproved`, unbound (`bound_tx_hashes.is_empty()`), and matches the
+    /// authenticated bundle BEFORE writing ANY row (so failure on boundary `#k` leaves boundaries
+    /// `0..k` 100% untouched!), then writes ALL rows and commits atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] if `bundle`/envelopes fail cryptographic authentication, duplicate
+    /// `saga_id`s are supplied, or ANY persisted claim is absent, expired, mismatched, already
+    /// bound, or no longer `PostAsyncApproved`.
+    pub fn bind_persisted_claims_envelopes_for_recovery_atomic(
+        &self,
+        refs: &[(B256, B256)],
+        bundle: &LoweredBundle,
+        signed_raw_txs: &[Vec<u8>],
+        now_unix_secs: u64,
+    ) -> Result<(), BridgeError> {
+        let Some(&(first_saga_id, _)) = refs.first() else {
+            return Ok(());
+        };
+        let mut seen: BTreeSet<B256> = BTreeSet::new();
+        for &(saga_id, _) in refs {
+            if !seen.insert(saga_id) {
+                return Err(BridgeError::ApprovalInvalid {
+                    saga_id,
+                    detail: Cow::Borrowed("duplicate saga_id in atomic recovery claim batch"),
+                });
+            }
+        }
+        let auth =
+            authenticate_bundle_signed_envelopes_once(first_saga_id, bundle, signed_raw_txs)?;
+
         let write_txn = self.begin_immediate_write()?;
         {
             let sagas = write_txn
@@ -2080,44 +2143,155 @@ impl CrossChainSagaStore {
                 .open_table(SUBMISSION_CLAIMS_TABLE)
                 .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
 
-            let saga = load_saga_from_table(&sagas, saga_id)?;
-            let Some(mut stored) = load_optional_submission_claim(&claims, saga_id)? else {
-                return Err(BridgeError::ApprovalInvalid {
-                    saga_id,
-                    detail: Cow::Borrowed(
-                        "no persisted submission claim found in store for crash recovery",
-                    ),
-                });
-            };
-            validate_active_submission_claim(
-                &saga,
-                &receipt_res,
-                &stored,
-                claim_id,
-                stored.boundary_id,
-                stored.exec_id,
-                now_unix_secs,
-            )?;
-            if !stored.bound_tx_hashes.is_empty() {
-                return Err(BridgeError::ApprovalInvalid {
-                    saga_id,
-                    detail: Cow::Borrowed(
-                        "recovery binding requires an unbound submission claim (bound_tx_hashes must be empty)",
-                    ),
-                });
+            let mut staged: Vec<(B256, Vec<u8>)> = Vec::with_capacity(refs.len());
+            for &(saga_id, claim_id) in refs {
+                let saga = load_saga_from_table(&sagas, saga_id)?;
+                let Some(mut stored) = load_optional_submission_claim(&claims, saga_id)? else {
+                    return Err(BridgeError::ApprovalInvalid {
+                        saga_id,
+                        detail: Cow::Borrowed(
+                            "no persisted submission claim found in store for crash recovery",
+                        ),
+                    });
+                };
+                validate_active_submission_claim(
+                    &saga,
+                    &receipt_res,
+                    &stored,
+                    claim_id,
+                    stored.boundary_id,
+                    stored.exec_id,
+                    now_unix_secs,
+                )?;
+                if !stored.bound_tx_hashes.is_empty() {
+                    return Err(BridgeError::ApprovalInvalid {
+                        saga_id,
+                        detail: Cow::Borrowed(
+                            "recovery binding requires an unbound submission claim (bound_tx_hashes must be empty)",
+                        ),
+                    });
+                }
+                validate_claim_record_matches_auth(&stored, &auth)?;
+                stored.bound_tx_hashes = Vec::from(auth.tx_hashes.as_slice());
+                stored.envelopes_authenticated = true;
+                staged.push((saga_id, serialize_json(&stored)?));
             }
-            let authenticated_hashes =
-                authenticate_signed_bundle_envelopes_for_record(&stored, bundle, signed_raw_txs)?;
-            stored.bound_tx_hashes = authenticated_hashes;
-            stored.envelopes_authenticated = true;
-            let bytes = serialize_json(&stored)?;
-            claims.insert(&saga_id.0, bytes.as_slice()).map_err(|e| {
-                BridgeError::Storage(format!(
-                    "submission_claims recovery bind insert failed: {e}"
-                ))
-            })?;
+            for (saga_id, bytes) in &staged {
+                claims.insert(&saga_id.0, bytes.as_slice()).map_err(|e| {
+                    BridgeError::Storage(format!(
+                        "submission_claims recovery bind insert failed: {e}"
+                    ))
+                })?;
+            }
         }
         commit_write(write_txn)
+    }
+
+    /// Atomically binds unbound claims and/or cryptographically reauthenticates legacy pre-`R4-M1`
+    /// already-bound claims across ALL required boundaries of a legacy broadcast backfill in **one
+    /// single `redb` ACID write transaction** (`R5-M2`, `R5-M5`, `R6-M2`).
+    ///
+    /// Unbound claims require live unexpired `PostAsyncApproved` authorization (`now_unix_secs <
+    /// approval_expires_at_unix_secs`); already-bound legacy claims permit post-expiry
+    /// reauthentication strictly when the authenticated envelope hashes match persisted
+    /// `bound_tx_hashes` byte-for-byte. If ANY boundary in `claims_to_bind` fails validation, the
+    /// single write transaction aborts with ZERO partial mutations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] if envelope authentication fails, duplicate `saga_id`s are
+    /// supplied, or ANY claim/saga in the batch fails live-binding or legacy-reauthentication
+    /// invariants.
+    pub fn bind_or_reauthenticate_legacy_claims_atomic(
+        &self,
+        claims_to_bind: &[&BoundarySubmissionClaim],
+        bundle: &LoweredBundle,
+        signed_raw_txs: &[Vec<u8>],
+        now_unix_secs: u64,
+    ) -> Result<(), BridgeError> {
+        let Some(&first_claim) = claims_to_bind.first() else {
+            return Ok(());
+        };
+        let auth = authenticate_bundle_signed_envelopes_once(
+            first_claim.saga_id(),
+            bundle,
+            signed_raw_txs,
+        )?;
+        validate_unique_claim_batch_against_bundle(claims_to_bind, &auth)?;
+
+        let write_txn = self.begin_immediate_write()?;
+        let pending_writes = {
+            let sagas = write_txn
+                .open_table(BRIDGE_SAGAS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+            let receipt_res = write_txn
+                .open_table(RECEIPT_RES_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open receipt_res failed: {e}")))?;
+            let mut claims = write_txn
+                .open_table(SUBMISSION_CLAIMS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
+
+            let mut staged: Vec<(B256, Vec<u8>)> = Vec::with_capacity(claims_to_bind.len());
+            for &claim in claims_to_bind {
+                let saga_id = claim.saga_id();
+                let saga = load_saga_from_table(&sagas, saga_id)?;
+                let Some(mut stored) = load_optional_submission_claim(&claims, saga_id)? else {
+                    return Err(BridgeError::ApprovalInvalid {
+                        saga_id,
+                        detail: Cow::Borrowed(
+                            "no active submission claim found in store for legacy backfill",
+                        ),
+                    });
+                };
+                if stored.bound_tx_hashes.is_empty() {
+                    validate_active_submission_claim(
+                        &saga,
+                        &receipt_res,
+                        &stored,
+                        claim.claim_id(),
+                        claim.boundary_id(),
+                        claim.reserved_for_execution_id(),
+                        now_unix_secs,
+                    )?;
+                    validate_claim_record_matches_auth(&stored, &auth)?;
+                    stored.bound_tx_hashes = Vec::from(auth.tx_hashes.as_slice());
+                    stored.envelopes_authenticated = true;
+                    staged.push((saga_id, serialize_json(&stored)?));
+                } else {
+                    let mut validated = validate_legacy_reauth_claim_record(
+                        &saga,
+                        &receipt_res,
+                        &claims,
+                        claim.claim_id(),
+                    )?;
+                    validate_claim_record_matches_auth(&validated, &auth)?;
+                    if validated.bound_tx_hashes != auth.tx_hashes {
+                        return Err(BridgeError::ApprovalInvalid {
+                            saga_id,
+                            detail: Cow::Borrowed(
+                                "authenticated signed envelopes disagree with persisted legacy bound_tx_hashes",
+                            ),
+                        });
+                    }
+                    if !validated.envelopes_authenticated {
+                        validated.envelopes_authenticated = true;
+                        staged.push((saga_id, serialize_json(&validated)?));
+                    }
+                }
+            }
+            for (saga_id, bytes) in &staged {
+                claims.insert(&saga_id.0, bytes.as_slice()).map_err(|e| {
+                    BridgeError::Storage(format!(
+                        "submission_claims legacy bind insert failed: {e}"
+                    ))
+                })?;
+            }
+            !staged.is_empty()
+        };
+        if pending_writes {
+            commit_write(write_txn)?;
+        }
+        Ok(())
     }
 
     /// Cryptographically reauthenticates a legacy pre-`R4-M1` (`fb7f43a`) bound
@@ -3381,42 +3555,127 @@ struct SettlementPrecheck {
     bound_tx_hashes: Vec<B256>,
 }
 
-fn authenticate_signed_bundle_envelopes_for_record(
-    claim: &ActiveSubmissionClaimRecord,
+struct AuthenticatedBundleEnvelopes {
+    exec_id: ExecutionId,
+    chain: Chain,
+    sender: Address,
+    sealed_bundle_digest: B256,
+    total_bundle_txs: u32,
+    tx_hashes: Vec<B256>,
+}
+
+fn authenticate_bundle_signed_envelopes_once(
+    context_saga_id: B256,
     bundle: &LoweredBundle,
     signed_raw_txs: &[Vec<u8>],
-) -> Result<Vec<B256>, BridgeError> {
-    let saga_id = claim.saga_id;
+) -> Result<AuthenticatedBundleEnvelopes, BridgeError> {
     bundle
         .validate_sealed_invariants()
         .map_err(|_| BridgeError::ApprovalInvalid {
-            saga_id,
+            saga_id: context_saga_id,
             detail: Cow::Borrowed("bundle failed sealed invariant validation during claim bind"),
         })?;
-    let expected_len = usize::try_from(claim.total_bundle_txs).unwrap_or(0);
-    if expected_len == 0
+    let total_bundle_txs = u32::try_from(bundle.transactions.len()).unwrap_or(0);
+    if total_bundle_txs == 0 || signed_raw_txs.len() != bundle.transactions.len() {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id: context_saga_id,
+            detail: Cow::Borrowed(
+                "signed_raw_txs length disagrees with LoweredBundle transaction count",
+            ),
+        });
+    }
+    let sealed_bundle_digest = bundle.transactions_digest();
+    if sealed_bundle_digest.is_zero() {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id: context_saga_id,
+            detail: Cow::Borrowed("sealed_bundle_digest cannot be zero"),
+        });
+    }
+    let mut tx_hashes = Vec::with_capacity(bundle.transactions.len());
+    for (sealed, raw) in bundle.transactions.iter().zip(signed_raw_txs.iter()) {
+        let tx_hash = authenticate_single_signed_envelope(context_saga_id, bundle, sealed, raw)?;
+        tx_hashes.push(tx_hash);
+    }
+    validate_bound_tx_hashes_slice(context_saga_id, total_bundle_txs, &tx_hashes)?;
+    Ok(AuthenticatedBundleEnvelopes {
+        exec_id: bundle.compute_execution_id(),
+        chain: bundle.chain,
+        sender: bundle.sender,
+        sealed_bundle_digest,
+        total_bundle_txs,
+        tx_hashes,
+    })
+}
+
+fn validate_claim_record_matches_auth(
+    claim: &ActiveSubmissionClaimRecord,
+    auth: &AuthenticatedBundleEnvelopes,
+) -> Result<(), BridgeError> {
+    if claim.total_bundle_txs != auth.total_bundle_txs
         || claim.sealed_bundle_digest.is_zero()
-        || bundle.transactions.len() != expected_len
-        || signed_raw_txs.len() != expected_len
-        || bundle.compute_execution_id() != claim.exec_id
-        || bundle.chain != claim.dst_asset.chain
-        || bundle.sender != claim.expected_sender
-        || bundle.transactions_digest() != claim.sealed_bundle_digest
+        || claim.exec_id != auth.exec_id
+        || claim.dst_asset.chain != auth.chain
+        || claim.expected_sender != auth.sender
+        || claim.sealed_bundle_digest != auth.sealed_bundle_digest
     {
         return Err(BridgeError::ApprovalInvalid {
-            saga_id,
+            saga_id: claim.saga_id,
             detail: Cow::Borrowed(
                 "LoweredBundle or signed_raw_txs disagrees with sealed submission claim",
             ),
         });
     }
-    let mut hashes = Vec::with_capacity(expected_len);
-    for (sealed, raw) in bundle.transactions.iter().zip(signed_raw_txs.iter()) {
-        let tx_hash = authenticate_single_signed_envelope(saga_id, bundle, sealed, raw)?;
-        hashes.push(tx_hash);
+    Ok(())
+}
+
+fn validate_unique_claim_batch_against_bundle(
+    claims_to_bind: &[&BoundarySubmissionClaim],
+    auth: &AuthenticatedBundleEnvelopes,
+) -> Result<(), BridgeError> {
+    let mut seen: BTreeSet<B256> = BTreeSet::new();
+    for &claim in claims_to_bind {
+        if !seen.insert(claim.saga_id()) {
+            return Err(BridgeError::ApprovalInvalid {
+                saga_id: claim.saga_id(),
+                detail: Cow::Borrowed("duplicate saga_id in atomic submission claim batch"),
+            });
+        }
+        validate_claim_record_matches_auth(&claim.inner, auth)?;
     }
-    validate_bound_tx_hashes_slice(saga_id, claim.total_bundle_txs, &hashes)?;
-    Ok(hashes)
+    Ok(())
+}
+
+fn stage_bound_claim_update(
+    stored: &mut ActiveSubmissionClaimRecord,
+    authenticated_hashes: &[B256],
+) -> Result<Option<Vec<u8>>, BridgeError> {
+    if stored.bound_tx_hashes.is_empty() {
+        stored.bound_tx_hashes = Vec::from(authenticated_hashes);
+        stored.envelopes_authenticated = true;
+        Ok(Some(serialize_json(stored)?))
+    } else if stored.bound_tx_hashes.as_slice() != authenticated_hashes {
+        Err(BridgeError::ApprovalInvalid {
+            saga_id: stored.saga_id,
+            detail: Cow::Borrowed(
+                "submission claim already bound to a different transaction hash set",
+            ),
+        })
+    } else if stored.envelopes_authenticated {
+        Ok(None)
+    } else {
+        stored.envelopes_authenticated = true;
+        Ok(Some(serialize_json(stored)?))
+    }
+}
+
+fn authenticate_signed_bundle_envelopes_for_record(
+    claim: &ActiveSubmissionClaimRecord,
+    bundle: &LoweredBundle,
+    signed_raw_txs: &[Vec<u8>],
+) -> Result<Vec<B256>, BridgeError> {
+    let auth = authenticate_bundle_signed_envelopes_once(claim.saga_id, bundle, signed_raw_txs)?;
+    validate_claim_record_matches_auth(claim, &auth)?;
+    Ok(auth.tx_hashes)
 }
 
 fn authenticate_single_signed_envelope(
