@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+#[cfg(not(unix))]
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -478,7 +479,76 @@ fn read_confined_regular_file_utf8(
     workspace_root: &Path,
     rel: &str,
 ) -> Result<String, ProtocolError> {
-    validate_rel_module_path(rel)?;
+    let segments = validate_canonical_rel_module_path(rel)?;
+    read_confined_segments_utf8(workspace_root, rel, &segments)
+}
+
+#[cfg(unix)]
+fn read_confined_segments_utf8(
+    workspace_root: &Path,
+    rel: &str,
+    segments: &[&str],
+) -> Result<String, ProtocolError> {
+    use std::fs::File;
+    use std::io::Read as _;
+
+    use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir_fd = openat(CWD, workspace_root, dir_flags, Mode::empty()).map_err(|err| {
+        ProtocolError::ProtocolModuleIo {
+            detail: format!(
+                "failed to open workspace root '{}' without following symlinks: {err}",
+                workspace_root.display()
+            ),
+        }
+    })?;
+
+    let Some((leaf, parents)) = segments.split_last() else {
+        return Err(ProtocolError::ProtocolModuleIo {
+            detail: format!("empty relative module path '{rel}'"),
+        });
+    };
+    for seg in parents {
+        dir_fd = openat(&dir_fd, *seg, dir_flags, Mode::empty()).map_err(|err| {
+            ProtocolError::ProtocolModuleIo {
+                detail: format!(
+                    "confined directory open rejected component '{seg}' while resolving '{rel}': {err}"
+                ),
+            }
+        })?;
+    }
+
+    let leaf_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let file_fd = openat(&dir_fd, *leaf, leaf_flags, Mode::empty()).map_err(|err| {
+        ProtocolError::ProtocolModuleIo {
+            detail: format!("confined file open rejected '{rel}': {err}"),
+        }
+    })?;
+    let stat = fstat(&file_fd).map_err(|err| ProtocolError::ProtocolModuleIo {
+        detail: format!("failed to fstat '{rel}': {err}"),
+    })?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(ProtocolError::ProtocolModuleIo {
+            detail: format!("protocol module path '{rel}' is not a regular file"),
+        });
+    }
+
+    let mut file = File::from(file_fd);
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|err| ProtocolError::ProtocolModuleIo {
+            detail: format!("failed to read '{rel}': {err}"),
+        })?;
+    Ok(text)
+}
+
+#[cfg(not(unix))]
+fn read_confined_segments_utf8(
+    workspace_root: &Path,
+    rel: &str,
+    segments: &[&str],
+) -> Result<String, ProtocolError> {
     let root_meta =
         fs::symlink_metadata(workspace_root).map_err(|err| ProtocolError::ProtocolModuleIo {
             detail: format!("failed to stat {}: {err}", workspace_root.display()),
@@ -492,15 +562,8 @@ fn read_confined_regular_file_utf8(
         });
     }
 
-    let components: Vec<&std::ffi::OsStr> = Path::new(rel)
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(seg) => Some(seg),
-            _ => None,
-        })
-        .collect();
     let mut cur = PathBuf::from(workspace_root);
-    for (idx, seg) in components.iter().enumerate() {
+    for (idx, seg) in segments.iter().enumerate() {
         cur.push(seg);
         let meta = fs::symlink_metadata(&cur).map_err(|err| ProtocolError::ProtocolModuleIo {
             detail: format!("failed to stat {}: {err}", cur.display()),
@@ -513,7 +576,7 @@ fn read_confined_regular_file_utf8(
                 ),
             });
         }
-        let is_last = idx.saturating_add(1) == components.len();
+        let is_last = idx.saturating_add(1) == segments.len();
         if is_last {
             if !meta.file_type().is_file() {
                 return Err(ProtocolError::ProtocolModuleIo {
@@ -564,19 +627,49 @@ fn validate_ast_import_edges_match_manifest(
     Ok(())
 }
 
-fn validate_rel_module_path(rel: &str) -> Result<(), ProtocolError> {
-    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') {
+fn validate_canonical_rel_module_path(rel: &str) -> Result<Vec<&str>, ProtocolError> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains('\\')
+        || rel.contains('\0')
+    {
         return Err(ProtocolError::ProtocolModuleIo {
-            detail: format!("invalid relative module path '{rel}'"),
+            detail: format!("non-canonical relative module path '{rel}'"),
         });
     }
-    for comp in Path::new(rel).components() {
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        return Err(ProtocolError::ProtocolModuleIo {
+            detail: format!("absolute module path '{rel}' rejected"),
+        });
+    }
+    for comp in rel_path.components() {
         if !matches!(comp, Component::Normal(_)) {
             return Err(ProtocolError::ProtocolModuleIo {
-                detail: format!("path traversal component rejected in module path '{rel}'"),
+                detail: format!("non-canonical component rejected in module path '{rel}'"),
             });
         }
     }
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(ProtocolError::ProtocolModuleIo {
+                detail: format!("non-canonical segment '{seg}' rejected in module path '{rel}'"),
+            });
+        }
+        segments.push(seg);
+    }
+    if segments.is_empty() {
+        return Err(ProtocolError::ProtocolModuleIo {
+            detail: format!("empty relative module path '{rel}'"),
+        });
+    }
+    Ok(segments)
+}
+
+fn validate_rel_module_path(rel: &str) -> Result<(), ProtocolError> {
+    let _ = validate_canonical_rel_module_path(rel)?;
     Ok(())
 }
 

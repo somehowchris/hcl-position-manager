@@ -9,8 +9,11 @@
 //! - Bounded total expanded nodes `MAX_EXPANDED_NODES = 65_536` (`E2012`)
 
 use std::collections::BTreeMap;
+#[cfg(not(unix))]
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+#[cfg(not(unix))]
+use std::path::PathBuf;
+use std::path::{Component, Path};
 use std::sync::Arc;
 
 use alloy_primitives::B256;
@@ -748,6 +751,13 @@ impl LoaderState<'_> {
         }
 
         let (src_key, src_span) = source_str?;
+        if let Err(msg) = validate_canonical_relative_path(&src_key) {
+            diagnostics.push(
+                Diagnostic::new(DiagCode::E8001, format!("module \"{mod_name}\": {msg}"))
+                    .with_span(src_span),
+            );
+            return None;
+        }
         let (pinned_sha, sha_span) = expected_sha?;
         let param_bindings = collect_param_bindings(
             arena,
@@ -1212,31 +1222,118 @@ fn collect_param_bindings(
     param_bindings
 }
 
-/// Resolves `rel` beneath `base_dir` (or current dir if `None`) by walking EVERY path component
-/// via `fs::symlink_metadata`, rejecting absolute paths, traversal (`..`), backslashes, symlinks
-/// in ANY intermediate directory or leaf file, and non-regular files (`R2-M8`).
-pub(crate) fn read_confined_regular_file_bytes(
-    base_dir: Option<&Path>,
-    rel: &str,
-) -> Result<Vec<u8>, String> {
-    if rel.is_empty() || rel.contains('\\') {
-        return Err(format!("unsafe or empty relative path `{rel}` rejected"));
+/// Strictly validates that `rel` is a canonical POSIX-style relative path with NO empty
+/// segments (`//`), NO leading or trailing `/`, NO `.` or `..` segments, NO backslashes (`\`),
+/// NO NUL bytes, and NO platform root/prefix components (`R3-M8`).
+///
+/// Enforcing a single canonical spelling before module caching, digest keying, and filesystem
+/// opens guarantees alternate spellings (e.g. `./a.hcl`, `a//b.hcl`, `a/./b.hcl`, `a/b.hcl/`)
+/// can never create distinct cache/digest keys for the same underlying file.
+pub(crate) fn validate_canonical_relative_path(rel: &str) -> Result<Vec<&str>, String> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains('\\')
+        || rel.contains('\0')
+    {
+        return Err(format!("non-canonical relative path `{rel}` rejected"));
     }
     let rel_path = Path::new(rel);
     if rel_path.is_absolute() {
         return Err(format!("absolute path `{rel}` rejected"));
     }
-    let mut components: Vec<&std::ffi::OsStr> = Vec::new();
     for comp in rel_path.components() {
-        match comp {
-            Component::Normal(seg) => components.push(seg),
-            _ => return Err(format!("path traversal component rejected in `{rel}`")),
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(format!("non-canonical path component rejected in `{rel}`"));
         }
     }
-    if components.is_empty() {
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!(
+                "non-canonical path segment `{seg}` rejected in `{rel}`"
+            ));
+        }
+        segments.push(seg);
+    }
+    if segments.is_empty() {
         return Err(format!("empty relative path `{rel}` rejected"));
     }
+    Ok(segments)
+}
 
+/// Resolves and reads `rel` beneath `base_dir` (or current working directory if `None`) using
+/// TOCTOU-free directory-relative `openat` + `O_NOFOLLOW` + `fstat` on Unix (`R3-M8`), rejecting
+/// non-canonical relative paths, symlinks in the base dir, ANY intermediate directory, or the
+/// leaf file, and non-regular files (directories, FIFOs, sockets, devices).
+pub(crate) fn read_confined_regular_file_bytes(
+    base_dir: Option<&Path>,
+    rel: &str,
+) -> Result<Vec<u8>, String> {
+    let segments = validate_canonical_relative_path(rel)?;
+    read_confined_segments_bytes(base_dir, rel, &segments)
+}
+
+#[cfg(unix)]
+fn read_confined_segments_bytes(
+    base_dir: Option<&Path>,
+    rel: &str,
+    segments: &[&str],
+) -> Result<Vec<u8>, String> {
+    use std::fs::File;
+    use std::io::Read as _;
+
+    use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir_fd = match base_dir {
+        Some(root) => openat(CWD, root, dir_flags, Mode::empty()).map_err(|err| {
+            format!(
+                "failed to open base directory `{}` without following symlinks: {err}",
+                root.display()
+            )
+        })?,
+        None => openat(
+            CWD,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| format!("failed to open working directory: {err}"))?,
+    };
+
+    let Some((leaf, parents)) = segments.split_last() else {
+        return Err(format!("empty relative path `{rel}` rejected"));
+    };
+    for seg in parents {
+        dir_fd = openat(&dir_fd, *seg, dir_flags, Mode::empty()).map_err(|err| {
+            format!(
+                "confined directory open rejected component `{seg}` while resolving `{rel}`: {err}"
+            )
+        })?;
+    }
+
+    let leaf_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let file_fd = openat(&dir_fd, *leaf, leaf_flags, Mode::empty())
+        .map_err(|err| format!("confined file open rejected `{rel}`: {err}"))?;
+    let stat = fstat(&file_fd).map_err(|err| format!("failed to fstat `{rel}`: {err}"))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(format!("path `{rel}` is not a regular file"));
+    }
+
+    let mut file = File::from(file_fd);
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)
+        .map_err(|err| format!("failed reading `{rel}`: {err}"))?;
+    Ok(buf)
+}
+
+#[cfg(not(unix))]
+fn read_confined_segments_bytes(
+    base_dir: Option<&Path>,
+    rel: &str,
+    segments: &[&str],
+) -> Result<Vec<u8>, String> {
     let mut cur = base_dir.map_or_else(PathBuf::new, PathBuf::from);
     if let Some(root) = base_dir {
         let root_meta = fs::symlink_metadata(root)
@@ -1249,7 +1346,7 @@ pub(crate) fn read_confined_regular_file_bytes(
         }
     }
 
-    for (idx, seg) in components.iter().enumerate() {
+    for (idx, seg) in segments.iter().enumerate() {
         cur.push(seg);
         let meta = fs::symlink_metadata(&cur)
             .map_err(|err| format!("path `{rel}` component not accessible: {err}"))?;
@@ -1259,7 +1356,7 @@ pub(crate) fn read_confined_regular_file_bytes(
                 cur.display()
             ));
         }
-        let is_last = idx.saturating_add(1) == components.len();
+        let is_last = idx.saturating_add(1) == segments.len();
         if is_last {
             if !meta.file_type().is_file() {
                 return Err(format!("path `{rel}` is not a regular file"));

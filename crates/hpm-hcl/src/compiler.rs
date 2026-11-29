@@ -729,26 +729,83 @@ impl<'a> CompilerState<'a> {
         ctx: &ActionBuildCtx<'_>,
         diagnostics: &mut DiagnosticEnvelope,
     ) -> Option<ResolvedActionProtocol> {
-        let mut builtin = pos_opt.and_then(|p| p.protocol);
-        let mut slug: Option<String> = pos_opt
-            .and_then(|p| self.position_protocol_slug(p))
-            .map(String::from);
+        let pos_builtin = pos_opt.and_then(|p| p.protocol);
+        let pos_slug: Option<&str> = pos_opt.and_then(|p| self.position_protocol_slug(p));
 
-        if let Some((raw_slug, slug_span)) =
+        if let Some(pos) = pos_opt
+            && let Some((raw_chain, chain_span)) =
+                attr_string(arena, block, "chain", self.eval_scope(), diagnostics)
+        {
+            let explicit_chain = parse_chain_slug(&raw_chain, chain_span, diagnostics)?;
+            if explicit_chain != pos.chain {
+                let pos_id = self
+                    .positions_ordered
+                    .get(pos.position_index)
+                    .map_or("<position>", |p| p.id.as_str());
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E3004,
+                        format!(
+                            "{} \"{}\" specifies `chain = \"{explicit_chain}\"`, which conflicts with position `{pos_id}` on chain `{}`",
+                            ctx.verb, ctx.name, pos.chain
+                        ),
+                    )
+                    .with_span(chain_span),
+                );
+                return None;
+            }
+        }
+
+        let (builtin, slug) = if let Some((raw_slug, slug_span)) =
             attr_string(arena, block, "protocol", self.eval_scope(), diagnostics)
         {
-            if let Some(declared) = self.protocols.get(raw_slug.as_str()) {
-                builtin = declared.builtin_id;
+            let explicit_builtin = if let Some(declared) = self.protocols.get(raw_slug.as_str()) {
+                declared.builtin_id
             } else {
-                let parsed = parse_protocol_slug(&raw_slug, slug_span, diagnostics)?;
-                builtin = Some(parsed);
+                Some(parse_protocol_slug(&raw_slug, slug_span, diagnostics)?)
+            };
+
+            if let Some(pos) = pos_opt
+                && (pos_builtin.is_some() || pos_slug.is_some())
+            {
+                let protocols_match = match (pos_builtin, explicit_builtin) {
+                    (Some(pb), Some(eb)) => {
+                        pb == eb
+                            && match (
+                                pos_slug.and_then(|s| self.protocols.get(s)),
+                                self.protocols.get(raw_slug.as_str()),
+                            ) {
+                                (Some(pd), Some(ed)) => pd.slug == ed.slug,
+                                _ => true,
+                            }
+                    }
+                    (None, None) => pos_slug == Some(raw_slug.as_str()),
+                    _ => false,
+                };
+                if !protocols_match {
+                    self.emit_action_protocol_conflict(
+                        pos,
+                        pos_builtin,
+                        pos_slug,
+                        &raw_slug,
+                        slug_span,
+                        ctx,
+                        diagnostics,
+                    );
+                    return None;
+                }
             }
-            slug = Some(raw_slug);
-        } else if slug.is_none()
-            && let Some(p) = builtin
-        {
-            slug = Some(format!("{p}"));
-        }
+
+            let canonical_slug = pos_slug
+                .filter(|ps| self.protocols.contains_key(*ps))
+                .map_or(raw_slug, String::from);
+            (explicit_builtin, Some(canonical_slug))
+        } else {
+            let resolved_slug = pos_slug
+                .map(String::from)
+                .or_else(|| pos_builtin.map(|p| format!("{p}")));
+            (pos_builtin, resolved_slug)
+        };
 
         let descriptor = slug.as_deref().and_then(|s| self.protocols.get(s));
         if let Some(desc) = descriptor
@@ -778,6 +835,53 @@ impl<'a> CompilerState<'a> {
             slug,
             requires_fungible_input,
         })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "diagnostic emitter formatting action-vs-position protocol conflict with dual spans"
+    )]
+    fn emit_action_protocol_conflict(
+        &self,
+        pos: PositionView,
+        pos_builtin: Option<ProtocolId>,
+        pos_slug: Option<&str>,
+        explicit_slug: &str,
+        slug_span: SourceSpan,
+        ctx: &ActionBuildCtx<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let pos_meta = self.positions_ordered.get(pos.position_index);
+        let pos_id = pos_meta.map_or("<position>", |p| p.id.as_str());
+        let pos_proto_display = pos_slug
+            .map(String::from)
+            .or_else(|| pos_builtin.map(|p| format!("{p}")))
+            .unwrap_or_else(|| String::from("<unknown>"));
+        let mut diag = Diagnostic::new(
+            DiagCode::E3004,
+            format!(
+                "{} \"{}\" specifies `protocol = \"{explicit_slug}\"`, which conflicts with position `{pos_id}` protocol `{pos_proto_display}`",
+                ctx.verb, ctx.name
+            ),
+        )
+        .with_span(slug_span)
+        .with_label(DiagnosticLabel {
+            span: slug_span,
+            message: format!(
+                "explicit action protocol `{explicit_slug}` conflicts with position `{pos_id}` (`{pos_proto_display}`)"
+            ),
+            is_primary: true,
+        });
+        if let Some(pm) = pos_meta {
+            diag = diag.with_label(DiagnosticLabel {
+                span: pm.span,
+                message: format!(
+                    "position `{pos_id}` declared with protocol `{pos_proto_display}` here"
+                ),
+                is_primary: false,
+            });
+        }
+        diagnostics.push(diag);
     }
 
     fn collect_scheduled_assets(
@@ -3140,10 +3244,10 @@ impl<'a> CompilerState<'a> {
         ctx: &ActionBuildCtx<'_>,
         diagnostics: &mut DiagnosticEnvelope,
     ) {
-        let pos_opt = arena
-            .find_attr(block, "position")
-            .and_then(|a| extract_position_ref_name(arena, a.value, self.eval_scope(), diagnostics))
-            .and_then(|(p, _)| self.resolve_position_view_scoped(&p));
+        let pos_opt = self.lookup_optional_position(arena, block, ctx, diagnostics);
+        if arena.find_attr(block, "position").is_some() && pos_opt.is_none() {
+            return;
+        }
 
         let scope = self.eval_scope();
         let chain = pos_opt
