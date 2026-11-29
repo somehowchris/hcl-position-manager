@@ -1,6 +1,6 @@
 # Documentation & Knowledge Index
 
-> **Control Plane:** [PLAN.md](../PLAN.md) | **Live State:** [STATE.md](../STATE.md) | **Last Updated:** `2026-11-28 22:54 UTC`
+> **Control Plane:** [PLAN.md](../PLAN.md) | **Live State:** [STATE.md](../STATE.md) | **Last Updated:** `2026-11-29 00:43 UTC`
 
 This index catalogs every architectural, research, planning, specification, verification, contract, and infrastructure document in the HCL Position Manager repository.
 
@@ -77,6 +77,7 @@ This index catalogs every architectural, research, planning, specification, veri
 | :--- | :--- | :--- | :---: |
 | [docs/reviews/phase1-verification.md](reviews/phase1-verification.md) | Full requirement traceability matrix, cross-spec consistency audit, link/ABI/hash/YAML verification, 10 GPT-6.2 failure cases & Opus 5.5 defect tracking | `@spec-verifier` | **PASS (`#43` — APPROVED)** |
 | [docs/reviews/phase2-verification.md](reviews/phase2-verification.md) | Phase 2 + PR #3 verification report (`234/234` nextest, `30/30` Forge, Slither/Opengrep 0, Palette `60/60`, TLC `26.8M`+`3.36M`, 24/24 benches, GPT-6.2-sol LGTM, **0 blockers / 0 majors / 0 minors**) | `@rust-verifier` | **MERGED (`v0.2.0-core`)** |
+| [docs/reviews/phase3-verification.md](reviews/phase3-verification.md) | Phase 3 independent 20-crate verification report (`335/335` nextest + `2/2` live public Mainnet & Base RPC fork proofs = `337/337`, `0-wei`/`0-gas` REVM parity, `5/5` 10k-pool bench-tests, `30/30` Forge, Opengrep 0, `alloc-budget` PASS, **0 blockers / 0 majors / 0 minors**) | `@rust-verifier` | **FULL PASS (`#256`)** |
 | [docs/reviews/gpt62-technical-advisory.md](reviews/gpt62-technical-advisory.md) | Independent third-party technical architecture review by GPT-6.2-sol (`xhigh`): execution contract invariant, crate DAG, routing/saga/REVM/Creusot review & 10 mandatory failure cases | `@coordinator` (GPT-6.2-sol xhigh) | **Integrated & PASS (`#43`)** |
 | [docs/reviews/gpt62-phase2-redteam.md](reviews/gpt62-phase2-redteam.md) | Adversarial GPT-6.2-sol (`xhigh`) Phase 2 code red-team on PR #2 (`77e4471`): 227,694-case `mul_div` differential pass + 4 Blockers / 16 Majors / 6 Minors (26/26 closed & verified `#126`) | `@coordinator` (GPT-6.2-sol xhigh) | **26/26 Remediated (`#126`)** |
 | [docs/reviews/gpt62-phase2-reverify.md](reviews/gpt62-phase2-reverify.md) | GPT-6.2-sol (`xhigh`) re-verification audit on PR #3 (`c4bc28b`, `16/16` CI PASS): 3/3 Blockers, 14/14 Majors (+ 2 Codex P2s), 3/3 Minors — 100% closed & verified `#161` | `@coordinator` (GPT-6.2-sol xhigh) | **100% Remediated (`#161`)** |
@@ -123,3 +124,18 @@ This index catalogs every architectural, research, planning, specification, veri
 | [hpm-rust-security.yaml](../.opengrep/rules/hpm-rust-security.yaml), [hpm-solidity-security.yaml](../.opengrep/rules/hpm-solidity-security.yaml), [hpm-web-guards.yaml](../.opengrep/rules/hpm-web-guards.yaml) | Validated Opengrep SAST rules (18 active rules across 114 repo files -> **0 findings**; bans `vm.prank` in fork proofs, Weiroll raw-data, hardcoded held-out addresses, etc.) | `@sol-devsecops-builder` | **PASS (`#126`)** |
 | [scripts/verify-palette.sh](../scripts/verify-palette.sh) | Executable fail-closed **Glacier Ledger** WCAG/APCA/Machado-2009 palette verification script (60/60 sRGB in-gamut, 0 violations) | `@ui-spec-reconciler` | **PASS (`#126`)** |
 | [bench/Dockerfile](../bench/Dockerfile), [bench/run-2vcpu.sh](../bench/run-2vcpu.sh) | Hardened non-root (`USER ubuntu`, Trivy exit 0) 2-vCPU pinned Criterion benchmark harness (`docker --cpus=2` / `taskset -c 0,1`) — 24/24 Phase 2 benchmarks verified | `@sol-devsecops-builder` / `@ci-fixer` | **PASS (`#110`, `#126`)** |
+
+---
+
+## 9. Phase 3 DeFi Protocols, Convex Router, Indexing, Execution, Bridges & Live Fork Proofs (**FULL PASS `#256`**)
+
+| Canonical Path | Scope | Owner | Status |
+| :--- | :--- | :--- | :---: |
+| [xtask/src/alloc_budget.rs](../xtask/src/alloc_budget.rs), [xtask/src/main.rs](../xtask/src/main.rs) | `xtask alloc-budget` (`BL-112`, `ADR-024`) scanning 143 prod files across 20 crates (`clones=300`, `total=897`, `--fail-on-regression` PASS, 4 tests) | `@rust-protocols` | **PASS (`#242`, `#256`)** |
+| [crates/hpm-protocols/Cargo.toml](../crates/hpm-protocols/Cargo.toml) | Top-50 closed-enum `ProtocolAdapter` (11 deep Tier-1 protocols + archetypes), zero-alloc exact `U256` swap math + `PoolOverlay`, generalized RPC-only discovery (`28` tests, **`0` clones / `0` total**) | `@rust-protocols` | **PASS (`#242`, `#256`)** |
+| [crates/hpm-routing/Cargo.toml](../crates/hpm-routing/Cargo.toml) | Pure RPC-free 5-stage Angeris CFMM convex optimizer (`clarabel 0.11.1`, `bumpalo`, CoW netting, discontinuous fixed-gas pruning, exact `U256` sequential replay & 10k-pool Criterion benches — `18` tests + `5/5` bench-tests) | `@rust-routing` | **PASS (`#244`, `#256`)** |
+| [crates/hpm-exec/Cargo.toml](../crates/hpm-exec/Cargo.toml) | Strictly isolated `ExecutionSigner` (`alloy-signer-local` wrapper, `ZeroizeOnDrop` + `b256.0.zeroize()`), `FC-01` pre-broadcast byte-identity gate, `redb` `NonceLease` & `ExecutionJournal` (`12` tests) | `@rust-exec-bridge` | **PASS (`#246`, `#256`)** |
+| [crates/hpm-bridge/Cargo.toml](../crates/hpm-bridge/Cargo.toml) | 9 production bridge adapters (incl. attestation-honest CCTP v2 `NeedsManualRelay`), 100% RPC-only `ArrivalVerifier` & `redb` `CrossChainSagaStore` atomic global `receipt_res` CAS (`FC-07`, `14` tests) | `@rust-exec-bridge` | **PASS (`#246`, `#256`)** |
+| [crates/hpm-indexer/Cargo.toml](../crates/hpm-indexer/Cargo.toml) | 100% RPC-only `Multicall3` live pool hydration, monotonic `DeltaSyncer` w/ reversible `ClmmTickNetAuxDelta` & reorg rollback, generalized arbitrary-wallet discovery & archive historical reconstruction (`16` tests, `0` hardcoded addresses) | `@rust-indexer` | **PASS (`#251`, `#256`)** |
+| [crates/hpm-runtime/Cargo.toml](../crates/hpm-runtime/Cargo.toml) | Top-level pipeline coordinator gluing compile -> index -> route -> lower -> simulate -> approve -> execute, `FC-07` post-async re-sim/re-approval & wallet history analytics (`5` tests, **`0` clones / `0` total**) | `@rust-runtime-proofs` | **PASS (`#255`, `#256`)** |
+| [crates/hpm-fork-proofs/Cargo.toml](../crates/hpm-fork-proofs/Cargo.toml) | Real-EOA signed ephemeral Anvil (`5/5`) + live public Mainnet & Base RPC (`2/2`) fork proof harness (`0-wei`/`0-gas` REVM 42 parity, `0` `vm.prank`/`anvil_impersonateAccount`, **`0` clones / `0` total**) | `@rust-runtime-proofs` | **PASS (`#254`, `#256`)** |

@@ -44,6 +44,9 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: "1.10.0"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -63,6 +66,8 @@ jobs:
         run: cargo run --locked -p xtask -- check-signer-isolation
       - name: Verify Content-Addressed Contract Registry
         run: cargo run --locked -p xtask -- verify-contracts
+      - name: Enforce Allocation & Clone Budget (BL-112 / ADR-024)
+        run: cargo run --locked -p xtask -- alloc-budget --fail-on-regression
       - name: Assert Zero Duplicate EVM Crates & Zero secp256k1/op-revm
         run: |
           set -euo pipefail
