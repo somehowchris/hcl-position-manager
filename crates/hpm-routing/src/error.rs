@@ -1,5 +1,6 @@
 //! Typed error taxonomy for pure deterministic convex routing (`SPEC-06`).
 
+use alloy_primitives::U256;
 use hpm_domain::DiagCode;
 use hpm_kernel::KernelMathError;
 use hpm_pool_state::{PoolId, PoolStateError};
@@ -12,6 +13,19 @@ pub enum RoutingError {
     /// No feasible executable route found across indexed eligible pools (`E6010`).
     #[error("convex router infeasible: {0}")]
     Infeasible(String),
+
+    /// Enforceable post-slippage leg floor fell below a position's required `min_amount_out` (`E6010`).
+    #[error(
+        "enforceable post-slippage output {enforceable_out} < required min_amount_out {min_required} for demand index {demand_index}"
+    )]
+    InsufficientOutput {
+        /// Zero-based index of the [`crate::TokenDemand`] whose minimum bound was violated.
+        demand_index: usize,
+        /// Sum of guaranteed `CoW` proceeds plus enforceable post-slippage external leg floors.
+        enforceable_out: U256,
+        /// Required minimum output specified by [`crate::TokenDemand::min_amount_out`].
+        min_required: U256,
+    },
 
     /// External quote provider (`1inch v6`) invoked without explicit CLI opt-in (`E4021`).
     #[error("external swap quote provider requires explicit --allow-external-quote opt-in (E4021)")]
@@ -158,6 +172,7 @@ impl RoutingError {
                 DiagCode::E3020
             }
             Self::Infeasible(_)
+            | Self::InsufficientOutput { .. }
             | Self::InvalidSnapshot(_)
             | Self::PoolState(_)
             | Self::TickWindowExhausted { .. }

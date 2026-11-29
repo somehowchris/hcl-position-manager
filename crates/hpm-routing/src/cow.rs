@@ -420,70 +420,49 @@ fn aggregate_residual_trades(
 
 /// Deterministically allocates exact `U256` external AMM proceeds back to contributing demands.
 ///
-/// Preserves exact conservation (`sum(allocated_ext) == total_ext_out`) and individual child
-/// fairness (`allocated_amount_out >= demand.min_amount_out`).
+/// Enforces every position's `min_amount_out` strictly against the **post-slippage enforceable
+/// leg floor** (`cow_received_out + floor(external_min_outputs * weight / total_in)`), while
+/// preserving exact conservation (`sum(allocated_ext) == total_ext_out`).
 ///
 /// # Errors
 ///
-/// Returns [`RoutingError::Infeasible`] if any demand's individual `min_amount_out` is not met,
-/// or [`RoutingError::MathOverflow`] on arithmetic overflow.
+/// Returns [`RoutingError::InsufficientOutput`] if any demand's enforceable post-slippage floor
+/// falls below `demand.min_amount_out`, [`RoutingError::InvalidRequest`] on mismatched slice
+/// lengths or `external_min_outputs[i] > external_outputs[i]`, or [`RoutingError::MathOverflow`]
+/// on arithmetic overflow.
 pub fn allocate_proceeds_to_demands(
     demands: &[TokenDemand],
     cow: &CowNettingOutcome,
     external_outputs: &[U256],
+    external_min_outputs: &[U256],
 ) -> Result<Vec<PositionAllocation>, RoutingError> {
-    if external_outputs.len() != cow.external_trades.len() {
+    if external_outputs.len() != cow.external_trades.len()
+        || external_min_outputs.len() != cow.external_trades.len()
+    {
         return Err(RoutingError::InvalidRequest(
-            "external outputs count must match external trades count",
+            "external outputs and min_outputs counts must match external trades count",
         ));
     }
 
     let n = demands.len();
     let mut ext_in_per_demand = vec![U256::ZERO; n];
     let mut ext_out_per_demand = vec![U256::ZERO; n];
+    let mut ext_min_out_per_demand = vec![U256::ZERO; n];
 
-    for (trade, &total_out) in cow.external_trades.iter().zip(external_outputs.iter()) {
-        if trade.amount_in.is_zero() || trade.contributors.is_empty() {
-            continue;
-        }
-        let mut allocated_sum = U256::ZERO;
-        let mut shares: SmallVec<[(usize, U256); 8]> =
-            SmallVec::with_capacity(trade.contributors.len());
-
-        for &(demand_idx, weight_in) in &trade.contributors {
-            let share = u256_mul_div_floor(total_out, weight_in, trade.amount_in)?;
-            allocated_sum = allocated_sum
-                .checked_add(share)
-                .ok_or(RoutingError::MathOverflow)?;
-            shares.push((demand_idx, share));
-            if let Some(slot) = ext_in_per_demand.get_mut(demand_idx) {
-                *slot = slot
-                    .checked_add(weight_in)
-                    .ok_or(RoutingError::MathOverflow)?;
-            }
-        }
-
-        // Exact integer remainder repair (0 <= rem < contributors.len()):
-        // Distribute 1 wei at a time in deterministic contributor order so ZERO wei is lost.
-        let mut remainder = total_out
-            .checked_sub(allocated_sum)
-            .ok_or(RoutingError::MathOverflow)?;
-        let one = U256::from(1u64);
-        for (_, share) in &mut shares {
-            if remainder.is_zero() {
-                break;
-            }
-            *share = share.checked_add(one).ok_or(RoutingError::MathOverflow)?;
-            remainder = remainder
-                .checked_sub(one)
-                .ok_or(RoutingError::MathOverflow)?;
-        }
-
-        for &(demand_idx, share) in &shares {
-            if let Some(slot) = ext_out_per_demand.get_mut(demand_idx) {
-                *slot = slot.checked_add(share).ok_or(RoutingError::MathOverflow)?;
-            }
-        }
+    for ((trade, &total_out), &total_min_out) in cow
+        .external_trades
+        .iter()
+        .zip(external_outputs.iter())
+        .zip(external_min_outputs.iter())
+    {
+        distribute_external_trade_proceeds(
+            trade,
+            total_out,
+            total_min_out,
+            &mut ext_in_per_demand,
+            &mut ext_out_per_demand,
+            &mut ext_min_out_per_demand,
+        )?;
     }
 
     let mut allocations = Vec::with_capacity(n);
@@ -492,6 +471,10 @@ pub fn allocate_proceeds_to_demands(
         let ext_in = ext_in_per_demand.get(idx).copied().unwrap_or(U256::ZERO);
         let cow_out = cow.cow_received_out.get(idx).copied().unwrap_or(U256::ZERO);
         let ext_out = ext_out_per_demand.get(idx).copied().unwrap_or(U256::ZERO);
+        let ext_min_out = ext_min_out_per_demand
+            .get(idx)
+            .copied()
+            .unwrap_or(U256::ZERO);
 
         let total_in = cow_in
             .checked_add(ext_in)
@@ -504,11 +487,15 @@ pub fn allocate_proceeds_to_demands(
         let total_out = cow_out
             .checked_add(ext_out)
             .ok_or(RoutingError::MathOverflow)?;
-        if total_out < demand.min_amount_out {
-            return Err(RoutingError::Infeasible(format!(
-                "demand index {idx} realized output {total_out} < min_amount_out {}",
-                demand.min_amount_out
-            )));
+        let enforceable_min_out = cow_out
+            .checked_add(ext_min_out)
+            .ok_or(RoutingError::MathOverflow)?;
+        if enforceable_min_out < demand.min_amount_out {
+            return Err(RoutingError::InsufficientOutput {
+                demand_index: idx,
+                enforceable_out: enforceable_min_out,
+                min_required: demand.min_amount_out,
+            });
         }
 
         allocations.push(PositionAllocation {
@@ -520,11 +507,78 @@ pub fn allocate_proceeds_to_demands(
             cow_netted_in: cow_in,
             external_routed_in: ext_in,
             allocated_amount_out: total_out,
+            enforceable_min_amount_out: enforceable_min_out,
             min_amount_out: demand.min_amount_out,
         });
     }
 
     Ok(allocations)
+}
+
+fn distribute_external_trade_proceeds(
+    trade: &NetExternalTrade,
+    total_out: U256,
+    total_min_out: U256,
+    ext_in_per_demand: &mut [U256],
+    ext_out_per_demand: &mut [U256],
+    ext_min_out_per_demand: &mut [U256],
+) -> Result<(), RoutingError> {
+    if total_min_out > total_out {
+        return Err(RoutingError::InvalidRequest(
+            "external_min_outputs cannot exceed external_outputs",
+        ));
+    }
+    if trade.amount_in.is_zero() || trade.contributors.is_empty() {
+        return Ok(());
+    }
+
+    let mut allocated_sum = U256::ZERO;
+    let mut shares: SmallVec<[(usize, U256); 8]> =
+        SmallVec::with_capacity(trade.contributors.len());
+
+    for &(demand_idx, weight_in) in &trade.contributors {
+        let share = u256_mul_div_floor(total_out, weight_in, trade.amount_in)?;
+        // Conservative guaranteed floor share of the enforceable post-slippage leg minimum:
+        // never assigns optimistic rounding wei to a position's safety floor!
+        let min_share = u256_mul_div_floor(total_min_out, weight_in, trade.amount_in)?;
+        allocated_sum = allocated_sum
+            .checked_add(share)
+            .ok_or(RoutingError::MathOverflow)?;
+        shares.push((demand_idx, share));
+        if let Some(slot) = ext_in_per_demand.get_mut(demand_idx) {
+            *slot = slot
+                .checked_add(weight_in)
+                .ok_or(RoutingError::MathOverflow)?;
+        }
+        if let Some(slot) = ext_min_out_per_demand.get_mut(demand_idx) {
+            *slot = slot
+                .checked_add(min_share)
+                .ok_or(RoutingError::MathOverflow)?;
+        }
+    }
+
+    // Exact integer remainder repair (0 <= rem < contributors.len()):
+    // Distribute 1 wei at a time in deterministic contributor order so ZERO wei is lost.
+    let mut remainder = total_out
+        .checked_sub(allocated_sum)
+        .ok_or(RoutingError::MathOverflow)?;
+    let one = U256::from(1u64);
+    for (_, share) in &mut shares {
+        if remainder.is_zero() {
+            break;
+        }
+        *share = share.checked_add(one).ok_or(RoutingError::MathOverflow)?;
+        remainder = remainder
+            .checked_sub(one)
+            .ok_or(RoutingError::MathOverflow)?;
+    }
+
+    for &(demand_idx, share) in &shares {
+        if let Some(slot) = ext_out_per_demand.get_mut(demand_idx) {
+            *slot = slot.checked_add(share).ok_or(RoutingError::MathOverflow)?;
+        }
+    }
+    Ok(())
 }
 
 fn checkpoint_is_nettable(checkpoint: CheckpointAttestation) -> bool {

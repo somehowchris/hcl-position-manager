@@ -260,6 +260,14 @@ pub(crate) struct NftTransferRecord {
     pub(crate) held_after: bool,
 }
 
+/// Counterparty addresses for an `ERC20.Transfer` log used to distinguish external cashflows
+/// from internal protocol mint/burn/wrap/deposit/withdraw legs (`M13`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TransferCounterpartyMeta {
+    pub(crate) from: Option<Address>,
+    pub(crate) to: Option<Address>,
+}
+
 /// Footprint extracted purely from adaptive chunked `eth_getLogs` for an arbitrary wallet.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WalletLogFootprint {
@@ -270,6 +278,8 @@ pub(crate) struct WalletLogFootprint {
     pub(crate) nft_holdings: BTreeMap<(Address, U256), (ProtocolId, bool, u64, u64)>,
     /// Chronological ERC-721 transfer ledger enabling causal point-in-time slicing at any block.
     pub(crate) nft_transfers: Vec<NftTransferRecord>,
+    /// Counterparty addresses keyed by `(block_number, tx_index, log_index)` for `ERC20.Transfer`.
+    pub(crate) erc20_transfer_meta: BTreeMap<(u64, u64, u64), TransferCounterpartyMeta>,
 }
 
 impl WalletLogFootprint {
@@ -311,6 +321,7 @@ impl WalletLogFootprint {
             touched_contracts,
             nft_holdings,
             nft_transfers: Vec::new(),
+            erc20_transfer_meta: BTreeMap::new(),
         }
     }
 }
@@ -524,6 +535,18 @@ pub(crate) async fn scan_wallet_log_footprint(
         let interaction = decode_wallet_interaction(
             spec.owner, blk, tx_idx, log_idx, emitter, protocol, event_name, &log,
         );
+
+        // Record ERC-20 transfer counterparties so history cashflow classification can filter
+        // internal protocol mint/burn/wrap legs accurately (`M13`).
+        if topic0 == erc20_abi::Transfer::SIGNATURE_HASH && log.topics().len() == 3 {
+            footprint.erc20_transfer_meta.insert(
+                (blk, tx_idx, log_idx),
+                TransferCounterpartyMeta {
+                    from: topic_to_address(log.topics().get(1).copied()),
+                    to: topic_to_address(log.topics().get(2).copied()),
+                },
+            );
+        }
 
         // Track NFT holdings if ERC-721 Transfer (4 topics: sig, from, to, tokenId).
         if topic0 == erc721_abi::Transfer::SIGNATURE_HASH
@@ -1201,6 +1224,18 @@ fn build_unavailable_positions(
 fn append_extra_wallet_log_filters(filters: &mut Vec<LogTopicFilterSpec>) {
     let extras = [
         LogTopicFilterSpec {
+            protocol: ProtocolId::MetaMorpho,
+            event_name: "ERC4626.Deposit",
+            topic0: erc4626_abi::Deposit::SIGNATURE_HASH,
+            owner_slot: OwnerTopicSlot::Topic2,
+        },
+        LogTopicFilterSpec {
+            protocol: ProtocolId::MetaMorpho,
+            event_name: "ERC4626.Withdraw",
+            topic0: erc4626_abi::Withdraw::SIGNATURE_HASH,
+            owner_slot: OwnerTopicSlot::Topic3,
+        },
+        LogTopicFilterSpec {
             protocol: ProtocolId::AerodromeV2,
             event_name: "SolidlyGauge.Withdraw",
             topic0: solidly_v2_abi::Withdraw::SIGNATURE_HASH,
@@ -1323,7 +1358,8 @@ fn decode_wallet_interaction(
         };
     }
 
-    // 2. ERC-4626 Deposit / Withdraw
+    // 2. ERC-4626 Deposit / Withdraw — internal protocol activity (NEVER external cashflow,
+    //    and `amount` is denominated in vault `shares`, NEVER `ev.assets` under `emitter`!) (`M13`).
     if topic0 == erc4626_abi::Deposit::SIGNATURE_HASH
         && let Ok(ev) = erc4626_abi::Deposit::decode_log_data(data)
     {
@@ -1335,9 +1371,9 @@ fn decode_wallet_interaction(
             emitter,
             protocol,
             event_name,
-            direction: InteractionDirection::Inflow,
+            direction: InteractionDirection::Neutral,
             asset: emitter,
-            amount: ev.assets,
+            amount: ev.shares,
             token_id: None,
         };
     }
@@ -1352,14 +1388,14 @@ fn decode_wallet_interaction(
             emitter,
             protocol,
             event_name,
-            direction: InteractionDirection::Outflow,
+            direction: InteractionDirection::Neutral,
             asset: emitter,
-            amount: ev.assets,
+            amount: ev.shares,
             token_id: None,
         };
     }
 
-    // 3. Aave v3 Supply / Withdraw / Borrow / Repay
+    // 3. Aave v3 Supply / Withdraw / Borrow / Repay — internal lending protocol lifecycle (`M13`).
     if topic0 == aave_v3_abi::Supply::SIGNATURE_HASH
         && let Ok(ev) = aave_v3_abi::Supply::decode_log_data(data)
     {
@@ -1372,7 +1408,7 @@ fn decode_wallet_interaction(
             emitter,
             protocol,
             event_name,
-            direction: InteractionDirection::Inflow,
+            direction: InteractionDirection::Neutral,
             asset: reserve,
             amount: ev.amount,
             token_id: None,
@@ -1390,7 +1426,7 @@ fn decode_wallet_interaction(
             emitter,
             protocol,
             event_name,
-            direction: InteractionDirection::Outflow,
+            direction: InteractionDirection::Neutral,
             asset: reserve,
             amount: ev.amount,
             token_id: None,
@@ -1408,7 +1444,7 @@ fn decode_wallet_interaction(
             emitter,
             protocol,
             event_name,
-            direction: InteractionDirection::Outflow,
+            direction: InteractionDirection::Neutral,
             asset: reserve,
             amount: ev.amount,
             token_id: None,
@@ -1426,14 +1462,14 @@ fn decode_wallet_interaction(
             emitter,
             protocol,
             event_name,
-            direction: InteractionDirection::Inflow,
+            direction: InteractionDirection::Neutral,
             asset: reserve,
             amount: ev.amount,
             token_id: None,
         };
     }
 
-    // 4. Solidly Gauge Deposit / Withdraw / ClaimRewards
+    // 4. Solidly Gauge Deposit / Withdraw / ClaimRewards — internal staking/yield lifecycle (`M13`).
     if topic0 == solidly_v2_abi::Deposit::SIGNATURE_HASH
         && let Ok(ev) = solidly_v2_abi::Deposit::decode_log_data(data)
     {
@@ -1445,7 +1481,7 @@ fn decode_wallet_interaction(
             emitter,
             protocol,
             event_name,
-            direction: InteractionDirection::Inflow,
+            direction: InteractionDirection::Neutral,
             asset: emitter,
             amount: ev.amount,
             token_id: None,
@@ -1462,7 +1498,7 @@ fn decode_wallet_interaction(
             emitter,
             protocol,
             event_name,
-            direction: InteractionDirection::Outflow,
+            direction: InteractionDirection::Neutral,
             asset: emitter,
             amount: ev.amount,
             token_id: None,
@@ -1479,7 +1515,7 @@ fn decode_wallet_interaction(
             emitter,
             protocol,
             event_name,
-            direction: InteractionDirection::Inflow,
+            direction: InteractionDirection::Neutral,
             asset: emitter,
             amount: ev.amount,
             token_id: None,

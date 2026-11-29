@@ -137,18 +137,57 @@ pub mod curve_ng_ext {
     }
 }
 
-/// Balancer v2 / v3 pool view interfaces for exact `BalancerSoA` hydration.
+/// Balancer v2 (`IVault`) & v3 (`IVaultExtension`) view interfaces for exact `BalancerSoA`
+/// hydration (`M16`).
 pub mod balancer_ext {
     use alloy_sol_types::sol;
 
     sol! {
-        /// `BalancerPool.getBalances()` (live scaled or raw token balances).
-        function getBalances() external view returns (uint256[] memory);
+        /// Balancer V2 `BasePool.getVault()`.
+        function getVault() external view returns (address);
+        /// Balancer V2 `BasePool.getPoolId()`.
+        function getPoolId() external view returns (bytes32);
+        /// Balancer V2 `IVault.getPoolTokens(bytes32)` (canonical V2 balance getter).
+        function getPoolTokens(bytes32 poolId)
+            external
+            view
+            returns (
+                address[] memory tokens,
+                uint256[] memory balances,
+                uint256 lastChangeBlock
+            );
+        /// Balancer V3 `IVaultExtension.TokenInfo` metadata struct.
+        #[derive(Debug, PartialEq, Eq)]
+        struct TokenInfo {
+            uint8 tokenType;
+            address rateProvider;
+            bool paysYieldFees;
+        }
+        /// Balancer V3 `IVaultExtension.getPoolTokenInfo(address)` (canonical V3 balance getter).
+        function getPoolTokenInfo(address pool)
+            external
+            view
+            returns (
+                address[] memory tokens,
+                TokenInfo[] memory tokenInfo,
+                uint256[] memory balancesRaw,
+                uint256[] memory lastBalancesLiveScaled18
+            );
+        /// Balancer V3 `IVaultExtension.getPoolTokenRates(address)`.
+        function getPoolTokenRates(address pool)
+            external
+            view
+            returns (
+                uint256[] memory decimalScalingFactors,
+                uint256[] memory tokenRates
+            );
+        /// Balancer V3 `IVaultExtension.getStaticSwapFeePercentage(address)`.
+        function getStaticSwapFeePercentage(address pool) external view returns (uint256);
         /// `WeightedPool.getNormalizedWeights()`.
         function getNormalizedWeights() external view returns (uint256[] memory);
-        /// `BalancerPool.getScalingFactors()`.
+        /// Balancer V2 `BalancerPool.getScalingFactors()`.
         function getScalingFactors() external view returns (uint256[] memory);
-        /// `BalancerPool.getSwapFeePercentage()`.
+        /// Balancer V2 `BalancerPool.getSwapFeePercentage()`.
         function getSwapFeePercentage() external view returns (uint256);
         /// `StablePool.getAmplificationParameter()`.
         function getAmplificationParameter() external view returns (uint256 value, bool isUpdating, uint256 precision);

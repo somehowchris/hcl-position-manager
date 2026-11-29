@@ -76,6 +76,30 @@ pub struct ActiveSetSearchOutput {
     pub replay_us: u64,
 }
 
+/// Converts REVM-observed total execution + L1 DA + operator fee in native wei into
+/// `output_token_id` smallest units (conservative ceiling) using the pinned [`PoolSnapshot`].
+///
+/// Reuses the exact fail-closed dimensional gas conversion rules of Stage 3 (never falling back to
+/// `$1/ETH`, `1 ETH == 1 token`, or raw wei for a non-native token). Intended for `hpm-runtime`
+/// when constructing a [`crate::VerifiedExternalQuoteReceipt`] from local REVM 42 execution fees.
+///
+/// # Errors
+///
+/// Returns [`RoutingError::InvalidSnapshot`] if the snapshot lacks verified native/target price
+/// hints and has no active direct native-to-target pool, or [`RoutingError::MathOverflow`] on
+/// arithmetic overflow.
+pub fn convert_wei_fee_to_token_units_ceil(
+    snapshot: &PoolSnapshot,
+    total_fee_wei: U256,
+    output_token_id: TokenId,
+) -> Result<U256, RoutingError> {
+    if total_fee_wei.is_zero() {
+        return Ok(U256::ZERO);
+    }
+    let native_info = resolve_native_token_and_hint(snapshot);
+    wei_to_token_units_ceil(snapshot, total_fee_wei, native_info, output_token_id)
+}
+
 /// Computes exact discontinuous gas + optional L1 DA cost in native wei, output token units,
 /// and `base_currency` units (conservative `Rounding::Up` so gas is NEVER underestimated!).
 ///

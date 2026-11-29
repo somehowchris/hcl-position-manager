@@ -16,14 +16,16 @@ use hpm_pool_state::{
 };
 use hpm_routing::num::{f64_fraction_to_weight, f64_to_u128_floor, u64_to_f64};
 use hpm_routing::{
-    CandidatePath, ConvexBackendUsed, ConvexRouter, ExternalQuoteOptIn, ExternalQuoteSubmission,
-    PathHop, PoolStateOverlay, ProtocolMask, RevmVerificationState, RouteRequest, RoutingError,
-    RoutingScratchpad, SwapDirection, SwapRouter, TokenDemand, aerov2_swap_exact_in,
-    balancer_swap_exact_in, clmm_sqrt_ratio_at_tick, clmm_swap_exact_in,
-    compare_local_vs_external_quote, curve_ng_swap_exact_in, erc4626_swap_exact_in,
-    extract_candidate_subgraph, filter_eligible_pools, net_same_token_flows, pendle_swap_exact_in,
-    quantize_split_amounts_u256, replay_split_sequential, rerank_candidates_with_revm,
-    solve_clarabel_conic, solve_dual_decomposition, univ2_swap_exact_in,
+    CandidatePath, ConvexBackendUsed, ConvexRouter, EMPTY_CALLDATA_KECCAK256, ExternalQuoteOptIn,
+    ExternalQuoteSubmission, PathHop, PoolStateOverlay, ProtocolMask, RevmVerificationState,
+    RouteRequest, RoutingError, RoutingScratchpad, SwapDirection, SwapRouter, TokenDemand,
+    VerifiedExternalQuoteReceipt, aerov2_swap_exact_in, balancer_swap_exact_in,
+    clmm_sqrt_ratio_at_tick, clmm_swap_exact_in, compare_local_vs_external_quote,
+    compute_external_calldata_hash, convert_wei_fee_to_token_units_ceil, curve_ng_swap_exact_in,
+    erc4626_swap_exact_in, extract_candidate_subgraph, filter_eligible_pools, net_same_token_flows,
+    pendle_swap_exact_in, quantize_split_amounts_u256, replay_split_sequential,
+    rerank_candidates_with_revm, solve_clarabel_conic, solve_dual_decomposition,
+    univ2_swap_exact_in,
 };
 use proptest::prelude::{ProptestConfig, proptest};
 use smallvec::SmallVec;
@@ -1140,62 +1142,140 @@ fn stage5_revm_rerank_and_external_1inch_comparison_gates() {
         }
     );
 
-    // 2. External 1inch comparison gates:
+    // 2. External 1inch comparison gates (`M18`: strictly bound `VerifiedExternalQuoteReceipt`):
+    let ext_target = synth_addr(0x1C);
+    let ext_calldata = [0x12u8, 0xaa, 0x3c, 0xaf, 0xde, 0xad, 0xbe, 0xef];
+    let ext_calldata_hash = compute_external_calldata_hash(&ext_calldata);
+    let ext_fee_wei = U256::from(240_000u64) * U256::from(50_000_000u64);
+    let ext_gas_cost_usdc = convert_wei_fee_to_token_units_ceil(&snap, ext_fee_wei, TokenId(1))
+        .expect("REVM wei fee conversion");
+    assert!(ext_gas_cost_usdc > U256::ZERO);
+
     let mut ext = ExternalQuoteSubmission {
         source: SwapRouter::ExternalOneInchV6,
         snapshot_block_hash: block.hash,
         token_in: weth,
         token_out: usdc,
         amount_in: trade_in,
-        quoted_gross_out: f1_better - U256::from(2_000_000u64),
-        gas_units: 240_000,
-        gas_cost_out_token: U256::from(500_000u64),
+        target: ext_target,
+        calldata_hash: ext_calldata_hash,
+        quoted_gross_out: f1_better * U256::from(10u64), // wildly inflated provider quote!
+        quoted_gas_units: 240_000,
         quote_latency_us: 180_000,
         block_delta: 0,
-        revm_verified: RevmVerificationState::PendingSimulation,
     };
+
+    let ext_worse_out = f1_better - U256::from(500_000_000u64); // $500 worse on ~$140k (~35 bps)
+    let mut receipt = VerifiedExternalQuoteReceipt {
+        target: ext_target,
+        calldata_hash: ext_calldata_hash,
+        snapshot_block_hash: block.hash,
+        simulation_outcome_digest: B256::repeat_byte(0x55),
+        revm_amount_out: ext_worse_out,
+        revm_gas_used: 240_000,
+        revm_gas_cost_out_token: ext_gas_cost_usdc,
+        revm_net_value_base: ext_worse_out.saturating_sub(ext_gas_cost_usdc),
+    };
+    assert!(!receipt.receipt_digest().is_zero());
 
     // Disabled opt-in -> E4021!
-    let err_disabled = compare_local_vs_external_quote(winner, &ext, ExternalQuoteOptIn::Disabled)
-        .expect_err("disabled external quote MUST fail with E4021");
+    let err_disabled =
+        compare_local_vs_external_quote(winner, &ext, Some(&receipt), ExternalQuoteOptIn::Disabled)
+            .expect_err("disabled external quote MUST fail with E4021");
     assert_eq!(err_disabled.diag_code(), DiagCode::E4021);
 
-    // Opt-in enabled, but REVM unverified -> E7004 fail-closed!
+    // Opt-in enabled, but NO bound REVM receipt (`None`) -> E7004 fail-closed!
     let err_unverified =
-        compare_local_vs_external_quote(winner, &ext, ExternalQuoteOptIn::AllowedOneInchV6)
-            .expect_err("unverified external quote MUST fail closed");
+        compare_local_vs_external_quote(winner, &ext, None, ExternalQuoteOptIn::AllowedOneInchV6)
+            .expect_err("missing REVM receipt MUST fail closed");
     assert_eq!(err_unverified.diag_code(), DiagCode::E7004);
 
-    // REVM verified, local beats external net of gas by ~35 bps -> LocalConvex wins with positive net_bps_delta!
-    let ext_worse_out = f1_better - U256::from(500_000_000u64); // $500 worse on ~$140k (~35 bps)
-    ext.quoted_gross_out = ext_worse_out;
-    ext.revm_verified = RevmVerificationState::Verified {
-        observed_net_out: ext_worse_out,
-        observed_gas_used: 240_000,
-        observed_net_value_base: ext_worse_out - U256::from(500_000u64),
-    };
-    let cmp_local_wins =
-        compare_local_vs_external_quote(winner, &ext, ExternalQuoteOptIn::AllowedOneInchV6)
-            .expect("verified comparison");
+    // Zero binding fields or zero gas or understated zero gas cost MUST fail closed (E7004)!
+    for bad_receipt in [
+        VerifiedExternalQuoteReceipt {
+            target: Address::ZERO,
+            ..receipt
+        },
+        VerifiedExternalQuoteReceipt {
+            calldata_hash: B256::ZERO,
+            ..receipt
+        },
+        VerifiedExternalQuoteReceipt {
+            calldata_hash: EMPTY_CALLDATA_KECCAK256,
+            ..receipt
+        },
+        VerifiedExternalQuoteReceipt {
+            snapshot_block_hash: B256::ZERO,
+            ..receipt
+        },
+        VerifiedExternalQuoteReceipt {
+            simulation_outcome_digest: B256::ZERO,
+            ..receipt
+        },
+        VerifiedExternalQuoteReceipt {
+            revm_gas_used: 0,
+            ..receipt
+        },
+        VerifiedExternalQuoteReceipt {
+            target: synth_addr(0xEE),
+            ..receipt
+        },
+        VerifiedExternalQuoteReceipt {
+            calldata_hash: B256::repeat_byte(0xCC),
+            ..receipt
+        },
+        VerifiedExternalQuoteReceipt {
+            snapshot_block_hash: B256::repeat_byte(0xDD),
+            ..receipt
+        },
+        VerifiedExternalQuoteReceipt {
+            revm_gas_cost_out_token: U256::ZERO,
+            ..receipt
+        },
+    ] {
+        let err_bad = compare_local_vs_external_quote(
+            winner,
+            &ext,
+            Some(&bad_receipt),
+            ExternalQuoteOptIn::AllowedOneInchV6,
+        )
+        .expect_err("unbound/zeroed/mismatched/understated REVM receipt MUST fail closed");
+        assert_eq!(err_bad.diag_code(), DiagCode::E7004);
+    }
+
+    // Even with a 10x inflated `ext.quoted_gross_out`, Stage 5 uses STRICTLY `receipt.revm_amount_out`:
+    // LocalConvex beats external net of gas by ~35 bps -> LocalConvex wins with positive net_bps_delta!
+    let cmp_local_wins = compare_local_vs_external_quote(
+        winner,
+        &ext,
+        Some(&receipt),
+        ExternalQuoteOptIn::AllowedOneInchV6,
+    )
+    .expect("verified comparison");
     assert_eq!(cmp_local_wins.selected_winner, SwapRouter::LocalConvex);
+    assert_eq!(cmp_local_wins.external_gross_out, ext_worse_out);
+    assert_eq!(cmp_local_wins.external_receipt, receipt);
     assert!(
         cmp_local_wins.net_bps_delta > 0,
         "expected positive bps advantage, got {}",
         cmp_local_wins.net_bps_delta
     );
 
-    // REVM verified external quote beating local by ~50 bps -> ExternalOneInchV6 wins with negative net_bps_delta!
+    // Bound REVM receipt beating local by ~50 bps -> ExternalOneInchV6 wins with negative net_bps_delta!
     let ext_better_out = f1_better + U256::from(800_000_000u64);
     ext.quoted_gross_out = ext_better_out;
-    ext.revm_verified = RevmVerificationState::Verified {
-        observed_net_out: ext_better_out,
-        observed_gas_used: 180_000,
-        observed_net_value_base: ext_better_out - U256::from(500_000u64),
-    };
-    let cmp_ext_wins =
-        compare_local_vs_external_quote(winner, &ext, ExternalQuoteOptIn::AllowedOneInchV6)
-            .expect("verified external winner");
+    receipt.revm_amount_out = ext_better_out;
+    receipt.revm_gas_used = 180_000;
+    receipt.revm_net_value_base = ext_better_out.saturating_sub(ext_gas_cost_usdc);
+    let cmp_ext_wins = compare_local_vs_external_quote(
+        winner,
+        &ext,
+        Some(&receipt),
+        ExternalQuoteOptIn::AllowedOneInchV6,
+    )
+    .expect("verified external winner");
     assert_eq!(cmp_ext_wins.selected_winner, SwapRouter::ExternalOneInchV6);
+    assert_eq!(cmp_ext_wins.external_receipt, receipt);
     assert!(
         cmp_ext_wins.net_bps_delta < 0,
         "expected negative bps delta when external wins, got {}",
@@ -1204,9 +1284,13 @@ fn stage5_revm_rerank_and_external_1inch_comparison_gates() {
 
     // Mismatched snapshot block hash MUST fail closed (preventing torn-read comparison!).
     ext.snapshot_block_hash = B256::repeat_byte(0xFF);
-    let err_pin =
-        compare_local_vs_external_quote(winner, &ext, ExternalQuoteOptIn::AllowedOneInchV6)
-            .expect_err("mismatched snapshot_block_hash must fail closed");
+    let err_pin = compare_local_vs_external_quote(
+        winner,
+        &ext,
+        Some(&receipt),
+        ExternalQuoteOptIn::AllowedOneInchV6,
+    )
+    .expect_err("mismatched snapshot_block_hash must fail closed");
     assert_eq!(err_pin.diag_code(), DiagCode::E3020);
 
     // Major 1 regression: mismatched token_in, token_out, or inflated amount_in MUST fail closed!
@@ -1214,7 +1298,12 @@ fn stage5_revm_rerank_and_external_1inch_comparison_gates() {
     ext.amount_in = trade_in + U256::from(1u64);
     assert!(
         matches!(
-            compare_local_vs_external_quote(winner, &ext, ExternalQuoteOptIn::AllowedOneInchV6),
+            compare_local_vs_external_quote(
+                winner,
+                &ext,
+                Some(&receipt),
+                ExternalQuoteOptIn::AllowedOneInchV6
+            ),
             Err(RoutingError::InvalidRequest(_))
         ),
         "mismatched external amount_in MUST fail closed"
@@ -1224,7 +1313,12 @@ fn stage5_revm_rerank_and_external_1inch_comparison_gates() {
     ext.token_out = AssetId::erc20(Chain::Base, synth_addr(0x77));
     assert!(
         matches!(
-            compare_local_vs_external_quote(winner, &ext, ExternalQuoteOptIn::AllowedOneInchV6),
+            compare_local_vs_external_quote(
+                winner,
+                &ext,
+                Some(&receipt),
+                ExternalQuoteOptIn::AllowedOneInchV6
+            ),
             Err(RoutingError::InvalidRequest(_))
         ),
         "mismatched external token_out MUST fail closed"
@@ -1234,7 +1328,12 @@ fn stage5_revm_rerank_and_external_1inch_comparison_gates() {
     ext.token_in = AssetId::erc20(Chain::Base, synth_addr(0x78));
     assert!(
         matches!(
-            compare_local_vs_external_quote(winner, &ext, ExternalQuoteOptIn::AllowedOneInchV6),
+            compare_local_vs_external_quote(
+                winner,
+                &ext,
+                Some(&receipt),
+                ExternalQuoteOptIn::AllowedOneInchV6
+            ),
             Err(RoutingError::InvalidRequest(_))
         ),
         "mismatched external token_in MUST fail closed"
@@ -1252,11 +1351,194 @@ fn stage5_revm_rerank_and_external_1inch_comparison_gates() {
             compare_local_vs_external_quote(
                 &multi_local,
                 &ext,
+                Some(&receipt),
                 ExternalQuoteOptIn::AllowedOneInchV6
             ),
             Err(RoutingError::InvalidRequest(_))
         ),
         "multi-pair local plan MUST fail closed against single-pair external quote"
+    );
+}
+
+#[test]
+fn m19_post_slippage_enforceable_leg_floor_enforces_position_min_amount_out() {
+    // 1:1 ERC-4626 vault gives exact quote == 100 for amount_in == 100:
+    // - min_amount_out == 100 with max_slippage_bps == 100 (1%) -> leg floor == 99 < 100
+    //   MUST reject with RoutingError::InsufficientOutput { demand_index: 0, enforceable_out: 99, min_required: 100 }!
+    // - min_amount_out == 99 with max_slippage_bps == 100 -> SUCCEEDS (floor == 99 >= 99)!
+    // - min_amount_out == 100 with max_slippage_bps == 0 -> SUCCEEDS (floor == 100 >= 100)!
+    let block = sample_block(Chain::Base);
+    let asset_addr = synth_addr(0x90);
+    let share_addr = synth_addr(0x91);
+    let vault_addr = synth_addr(0x92);
+    let asset = AssetId::erc20(Chain::Base, asset_addr);
+    let share = AssetId::erc20(Chain::Base, share_addr);
+    let tokens = vec![
+        make_token(asset_addr, 18, WAD, CustodyKind::FungibleErc20),
+        make_token(share_addr, 18, WAD, CustodyKind::VaultShare),
+        make_token(Address::ZERO, 18, 3_000 * WAD, CustodyKind::Native),
+    ];
+    let pair = [TokenId(0), TokenId(1)];
+    let csr = PoolGraphCsr::build(
+        3,
+        &[&pair],
+        vec![PoolLocator {
+            protocol_tag: PoolKindTag::Erc4626,
+            flags: default_pool_flags(),
+            row_index: 0,
+        }],
+    )
+    .expect("CSR");
+    let mut bitmaps = PoolBitmaps::from_csr(&csr);
+    bitmaps.liquid_tier_pools.insert(0);
+    let mut snap = PoolSnapshot::new(
+        PoolSnapshotHeader::from_block_ref(block),
+        tokens,
+        csr,
+        bitmaps,
+    );
+    snap.erc4626.pool_ids.push(PoolId(0));
+    snap.erc4626
+        .vault_addresses
+        .push(AddressBytes::from(vault_addr));
+    snap.erc4626.asset_token.push(TokenId(0));
+    snap.erc4626.share_token.push(TokenId(1));
+    snap.erc4626
+        .total_assets
+        .push(U256Bytes::from(U256::from(1_000_000u64)));
+    snap.erc4626
+        .total_supply
+        .push(U256Bytes::from(U256::from(1_000_000u64)));
+    snap.erc4626
+        .max_deposit
+        .push(U256Bytes::from(U256::from(1_000_000u64)));
+    snap.erc4626
+        .max_redeem
+        .push(U256Bytes::from(U256::from(1_000_000u64)));
+    snap.erc4626.entry_fee_bps.push(0);
+    snap.erc4626.exit_fee_bps.push(0);
+    snap.erc4626.pause_state.push(VaultPauseState::Active);
+
+    let mut router = ConvexRouter::new();
+
+    // Case 1: Exact M19 boundary (quote == 100, min == 100, slippage == 1% -> floor == 99 < 100).
+    let mut req_reject = RouteRequest::single_swap(
+        block,
+        TokenDemand::simple(asset, share, U256::from(100u64), U256::from(100u64)),
+        share,
+        0,
+    );
+    req_reject.max_slippage_bps = 100; // 1%
+    let err = router.route(&snap, &req_reject).expect_err(
+        "quote==100, min==100, slippage==1% (floor==99) MUST fail with InsufficientOutput",
+    );
+    assert!(
+        matches!(
+            err,
+            RoutingError::InsufficientOutput {
+                demand_index: 0,
+                enforceable_out,
+                min_required,
+            } if enforceable_out == U256::from(99u64) && min_required == U256::from(100u64)
+        ),
+        "expected InsufficientOutput(99 < 100), got {err:?}"
+    );
+    assert_eq!(err.diag_code(), DiagCode::E6010);
+
+    // Case 2: min_amount_out == 99 with 1% slippage -> SUCCEEDS and emitted leg floor == 99 >= 99!
+    let mut req_exact_floor = req_reject.clone();
+    if let Some(d0) = req_exact_floor.demands.first_mut() {
+        d0.min_amount_out = U256::from(99u64);
+    }
+    let ok_99 = router
+        .route(&snap, &req_exact_floor)
+        .expect("quote==100, min==99, slippage==1% (floor==99) MUST succeed");
+    let leg99 = ok_99.best.legs.first().expect("single leg");
+    assert_eq!(leg99.expected_amount_out, U256::from(100u64));
+    assert_eq!(leg99.min_amount_out, U256::from(99u64));
+    let alloc99 = ok_99.best.position_allocations.first().expect("alloc");
+    assert_eq!(alloc99.allocated_amount_out, U256::from(100u64));
+    assert_eq!(alloc99.enforceable_min_amount_out, U256::from(99u64));
+    assert!(alloc99.enforceable_min_amount_out >= alloc99.min_amount_out);
+
+    // Case 3: min_amount_out == 100 with 0 bps slippage -> SUCCEEDS (floor == 100 >= 100)!
+    let mut req_zero_slip = req_reject;
+    req_zero_slip.max_slippage_bps = 0;
+    let ok_100 = router
+        .route(&snap, &req_zero_slip)
+        .expect("quote==100, min==100, slippage==0% MUST succeed");
+    let leg100 = ok_100.best.legs.first().expect("single leg");
+    assert_eq!(leg100.min_amount_out, U256::from(100u64));
+    assert_eq!(
+        ok_100
+            .best
+            .position_allocations
+            .first()
+            .expect("alloc")
+            .enforceable_min_amount_out,
+        U256::from(100u64)
+    );
+
+    // Case 4: Batched same-direction multi-position (50 + 50 = 100 -> floor 99 -> conservative floor
+    // share is 49 each): demand_0 requires 50, demand_1 requires 48 -> MUST fail closed with
+    // InsufficientOutput because demand_0's enforceable floor share is 49 < 50!
+    let mut req_batch = RouteRequest::single_swap(
+        block,
+        TokenDemand::simple(asset, share, U256::from(50u64), U256::from(50u64)),
+        share,
+        0,
+    );
+    req_batch.demands.push(TokenDemand::simple(
+        asset,
+        share,
+        U256::from(50u64),
+        U256::from(48u64),
+    ));
+    req_batch.max_slippage_bps = 100;
+    let err_batch = router
+        .route(&snap, &req_batch)
+        .expect_err("batched position whose conservative floor share (49) < min (50) MUST fail");
+    assert!(
+        matches!(
+            err_batch,
+            RoutingError::InsufficientOutput {
+                demand_index: 0,
+                enforceable_out,
+                min_required,
+            } if enforceable_out == U256::from(49u64) && min_required == U256::from(50u64)
+        ),
+        "expected InsufficientOutput(49 < 50), got {err_batch:?}"
+    );
+
+    // Case 5: Multi-trade portfolio (`route_multi_net_trades`): Trade 0 (asset -> share, 100 -> min 90)
+    // passes, Trade 1 (share -> asset, 100 -> min 100 with 1% slippage -> floor 99 < 100) MUST fail
+    // with InsufficientOutput on demand_index 1 (zero CoW because custody_domain == [0; 32])!
+    let mut req_multi = RouteRequest::single_swap(
+        block,
+        TokenDemand::simple(asset, share, U256::from(100u64), U256::from(90u64)),
+        share,
+        0,
+    );
+    req_multi.demands.push(TokenDemand::simple(
+        share,
+        asset,
+        U256::from(100u64),
+        U256::from(100u64),
+    ));
+    req_multi.max_slippage_bps = 100;
+    let err_multi = router
+        .route(&snap, &req_multi)
+        .expect_err("multi-trade Trade 1 floor (99) < min (100) MUST fail with InsufficientOutput");
+    assert!(
+        matches!(
+            err_multi,
+            RoutingError::InsufficientOutput {
+                demand_index: 1,
+                enforceable_out,
+                min_required,
+            } if enforceable_out == U256::from(99u64) && min_required == U256::from(100u64)
+        ),
+        "expected multi-trade InsufficientOutput(99 < 100) on demand 1, got {err_multi:?}"
     );
 }
 

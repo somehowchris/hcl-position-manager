@@ -1,12 +1,27 @@
 //! Public routing request/response contracts, protocol bitmasks, telemetry, and external quote
 //! comparison types (`SPEC-06 §6`).
 
-use alloy_primitives::{Address, B256, U256};
-use hpm_domain::{AssetId, BlockRef, ChainId, DiagCode, PositionId, ProtocolId};
+use alloy_primitives::{Address, B256, U256, b256, keccak256};
+use hpm_domain::{AssetId, BlockRef, CanonicalWriter, ChainId, DiagCode, PositionId, ProtocolId};
 use hpm_kernel::CheckpointAttestation;
 use hpm_pool_state::{PoolId, PoolKindTag, SubgraphFilterFlags};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
+
+use crate::error::RoutingError;
+
+/// Canonical BLAKE3 domain separator committing a [`VerifiedExternalQuoteReceipt`].
+pub const EXTERNAL_QUOTE_RECEIPT_DOMAIN: &str = "hpm.dev/v1/external-quote-revm-receipt";
+
+/// `keccak256(&[])` — rejected as a degenerate empty calldata hash for external swap verification.
+pub const EMPTY_CALLDATA_KECCAK256: B256 =
+    b256!("c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470");
+
+/// Computes the canonical `keccak256` digest binding an external swap quote's exact calldata bytes.
+#[must_use]
+pub fn compute_external_calldata_hash(calldata: &[u8]) -> B256 {
+    keccak256(calldata)
+}
 
 /// Closed source router classification (`SPEC-06 §6`).
 #[expect(
@@ -268,8 +283,11 @@ pub struct PositionAllocation {
     pub cow_netted_in: U256,
     /// Portion of `total_amount_in` routed through external AMMs.
     pub external_routed_in: U256,
-    /// Exact integer output attributed to this demand (verified `>= min_amount_out`).
+    /// Exact integer output attributed to this demand (verified `>= enforceable_min_amount_out`).
     pub allocated_amount_out: U256,
+    /// Post-slippage enforceable output floor (`cow_received_out + external_leg_min_share`,
+    /// strictly verified `>= min_amount_out`).
+    pub enforceable_min_amount_out: U256,
     /// Demand's individual guaranteed minimum output.
     pub min_amount_out: U256,
 }
@@ -418,11 +436,17 @@ pub enum ExternalQuoteOptIn {
 
 /// Pure offline data record describing an externally fetched quote (e.g. 1inch v6) supplied by
 /// `hpm-runtime` / CLI for apples-to-apples Stage-5 comparison (ZERO HTTP inside `hpm-routing`).
+///
+/// Carries ONLY the external transaction identity (`target`, `calldata_hash`, `snapshot_block_hash`)
+/// and informational provider telemetry (`quoted_gross_out`, `quoted_gas_units`, `quote_latency_us`,
+/// `block_delta`). Stage-5 winner selection NEVER trusts provider-quoted outputs or gas costs; it
+/// strictly requires a bound [`VerifiedExternalQuoteReceipt`] produced by local REVM 42 execution
+/// over `(target, calldata)` on `snapshot_block_hash`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalQuoteSubmission {
     /// External provider provenance (must be [`SwapRouter::ExternalOneInchV6`]).
     pub source: SwapRouter,
-    /// Pinned snapshot block hash on which both quotes were evaluated.
+    /// Pinned snapshot block hash on which both quotes are evaluated (must be non-zero).
     pub snapshot_block_hash: B256,
     /// Input asset.
     pub token_in: AssetId,
@@ -430,18 +454,113 @@ pub struct ExternalQuoteSubmission {
     pub token_out: AssetId,
     /// Input quantity in smallest units of `token_in`.
     pub amount_in: U256,
-    /// Quoted gross output in smallest units of `token_out`.
+    /// External swap router target contract proposed by the provider (must be non-zero).
+    pub target: Address,
+    /// `keccak256` digest of the exact external swap calldata proposed by the provider
+    /// (must be non-zero and not `keccak256(&[])`).
+    pub calldata_hash: B256,
+    /// Provider-reported gross output in smallest units of `token_out` (informational only;
+    /// NEVER used for Stage-5 winner selection).
     pub quoted_gross_out: U256,
-    /// Estimated or observed gas units (including approval amortization if any).
-    pub gas_units: u64,
-    /// Gas + L1 DA cost expressed in smallest units of `token_out`.
-    pub gas_cost_out_token: U256,
+    /// Provider-estimated gas units (informational only; NEVER used for Stage-5 winner selection).
+    pub quoted_gas_units: u64,
     /// Wall-clock external quote HTTP latency in microseconds.
     pub quote_latency_us: u64,
     /// Block age (`quote_block - snapshot_block` saturation) recording quote staleness.
     pub block_delta: u32,
-    /// Mandatory local REVM verification result on the identical pinned snapshot block.
-    pub revm_verified: RevmVerificationState,
+}
+
+/// Cryptographically bound local REVM 42 verification receipt for an external swap quote
+/// (`SPEC-06 §5.5 & §7`).
+///
+/// Produced exclusively after simulating the external quote's concrete `(target, calldata)`
+/// against the pinned `snapshot_block_hash` in local REVM 42 (`hpm-sim` via `hpm-runtime`).
+/// Binds non-zero `(target, calldata_hash, snapshot_block_hash, simulation_outcome_digest)` to the
+/// REVM-observed `(revm_amount_out, revm_gas_used, revm_gas_cost_out_token)` so unverified,
+/// mismatched, or inflated caller quotes can NEVER win Stage 5.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VerifiedExternalQuoteReceipt {
+    /// External router target contract actually executed in local REVM 42 (must be non-zero).
+    pub target: Address,
+    /// `keccak256` digest of the exact calldata executed in local REVM 42
+    /// (must be non-zero and not `keccak256(&[])`).
+    pub calldata_hash: B256,
+    /// Pinned snapshot block hash against which local REVM 42 ran (must be non-zero).
+    pub snapshot_block_hash: B256,
+    /// Local REVM 42 simulation outcome digest (`SimulationCertificate::simulation_outcome_digest`,
+    /// must be non-zero).
+    pub simulation_outcome_digest: B256,
+    /// Actual recipient net `token_out` received in local REVM 42 state diff.
+    pub revm_amount_out: U256,
+    /// Actual EVM gas units consumed in local REVM 42 execution (must be `> 0`).
+    pub revm_gas_used: u64,
+    /// Actual execution + L1 DA + operator fee cost expressed in `token_out` smallest units
+    /// computed from local REVM 42 fees on the pinned snapshot.
+    pub revm_gas_cost_out_token: U256,
+    /// Observed net value in `base_currency` after REVM-observed fees.
+    pub revm_net_value_base: U256,
+}
+
+impl VerifiedExternalQuoteReceipt {
+    /// Validates all non-zero binding invariants on this local REVM receipt fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoutingError::ExternalQuoteUnverified`] (`E7004`) if any binding identity is zero,
+    /// `calldata_hash` is empty calldata `keccak256(&[])`, or `revm_gas_used == 0`.
+    pub fn validate(&self) -> Result<(), RoutingError> {
+        if self.target.is_zero() {
+            return Err(RoutingError::ExternalQuoteUnverified(
+                "external quote REVM receipt target must be non-zero",
+            ));
+        }
+        if self.calldata_hash.is_zero() || self.calldata_hash == EMPTY_CALLDATA_KECCAK256 {
+            return Err(RoutingError::ExternalQuoteUnverified(
+                "external quote REVM receipt calldata_hash must bind non-empty calldata",
+            ));
+        }
+        if self.snapshot_block_hash.is_zero() {
+            return Err(RoutingError::ExternalQuoteUnverified(
+                "external quote REVM receipt snapshot_block_hash must be non-zero",
+            ));
+        }
+        if self.simulation_outcome_digest.is_zero() {
+            return Err(RoutingError::ExternalQuoteUnverified(
+                "external quote REVM receipt simulation_outcome_digest must be non-zero",
+            ));
+        }
+        if self.revm_gas_used == 0 {
+            return Err(RoutingError::ExternalQuoteUnverified(
+                "external quote REVM receipt revm_gas_used must be > 0",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Computes the canonical domain-separated BLAKE3 digest committing all fields of this receipt.
+    #[must_use]
+    pub fn receipt_digest(&self) -> B256 {
+        let mut w = CanonicalWriter::new(EXTERNAL_QUOTE_RECEIPT_DOMAIN);
+        w.write_address(self.target)
+            .write_b256(self.calldata_hash)
+            .write_b256(self.snapshot_block_hash)
+            .write_b256(self.simulation_outcome_digest)
+            .write_u256(self.revm_amount_out)
+            .write_u64(self.revm_gas_used)
+            .write_u256(self.revm_gas_cost_out_token)
+            .write_u256(self.revm_net_value_base);
+        w.finalize()
+    }
+
+    /// Projects this bound REVM receipt into its corresponding [`RevmVerificationState::Verified`].
+    #[must_use]
+    pub const fn to_revm_verification_state(&self) -> RevmVerificationState {
+        RevmVerificationState::Verified {
+            observed_net_out: self.revm_amount_out,
+            observed_gas_used: self.revm_gas_used,
+            observed_net_value_base: self.revm_net_value_base,
+        }
+    }
 }
 
 /// Pure offline comparison record contrasting `hpm-routing` vs an opt-in 1inch v6 candidate
@@ -468,11 +587,11 @@ pub struct ExternalQuoteComparison {
     pub local_net_out: U256,
     /// Local convex pure solver latency in microseconds.
     pub local_solve_us: u64,
-    /// External gross output.
+    /// External REVM-observed gross output (NEVER unverified provider quote!).
     pub external_gross_out: U256,
-    /// External gas units.
+    /// External REVM-observed gas units.
     pub external_gas_units: u64,
-    /// External net-of-gas output.
+    /// External REVM-observed net-of-gas output (`revm_amount_out - revm_gas_cost_out_token`).
     pub external_net_out: U256,
     /// External HTTP quote latency in microseconds.
     pub external_quote_latency_us: u64,
@@ -481,7 +600,9 @@ pub struct ExternalQuoteComparison {
     /// Signed basis-point advantage `(local_net_out - external_net_out) * 10_000 / external_net_out`.
     /// Positive means `LocalConvex` beat the external aggregator net of gas!
     pub net_bps_delta: i64,
-    /// Mandatory REVM verification confirmation on the external candidate.
+    /// Bound local REVM 42 execution receipt authenticating the external candidate.
+    pub external_receipt: VerifiedExternalQuoteReceipt,
+    /// Mandatory REVM verification confirmation derived from `external_receipt`.
     pub revm_verified: RevmVerificationState,
 }
 

@@ -10,8 +10,8 @@ use alloy_primitives::U256;
 use crate::error::RoutingError;
 use crate::num::u256_mul_div_floor;
 use crate::types::{
-    ExternalQuoteComparison, ExternalQuoteOptIn, ExternalQuoteSubmission, RevmVerificationState,
-    RouteCandidate, SwapRouter,
+    EMPTY_CALLDATA_KECCAK256, ExternalQuoteComparison, ExternalQuoteOptIn, ExternalQuoteSubmission,
+    RevmVerificationState, RouteCandidate, SwapRouter, VerifiedExternalQuoteReceipt,
 };
 
 /// Re-ranks Stage-5 finalists strictly by local REVM-observed net-of-gas value in `base_currency`
@@ -74,10 +74,15 @@ pub fn rerank_candidates_with_revm(
 ///
 /// Enforces fail-closed security gates:
 /// 1. `opt_in == ExternalQuoteOptIn::Disabled` -> returns [`RoutingError::ExternalQuoteDisabled`] (`E4021`).
-/// 2. `external.snapshot_block_hash != local.plan.snapshot_block_hash` -> rejected (torn-read pin guard).
-/// 3. Both `local.revm_verified` and `external.revm_verified` MUST be
-///    [`RevmVerificationState::Verified`] — an unverified external quote can NEVER be selected!
-/// 4. Winner is `SwapRouter::ExternalOneInchV6` ONLY IF REVM-verified `external_net_out > local_net_out`.
+/// 2. `external` must bind non-zero `target`, non-empty `calldata_hash`, non-zero
+///    `snapshot_block_hash` matching `local.plan.snapshot_block_hash`, and exact single-pair
+///    `(token_in, token_out, amount_in)` parity.
+/// 3. `local.revm_verified` MUST be [`RevmVerificationState::Verified`] with `observed_gas_used > 0`.
+/// 4. `external_receipt` MUST be `Some(receipt)` passing [`VerifiedExternalQuoteReceipt::validate`]
+///    and matching `(external.target, external.calldata_hash, local.plan.snapshot_block_hash)` —
+///    provider-quoted outputs and unverified gas costs are NEVER trusted!
+/// 5. Winner is `SwapRouter::ExternalOneInchV6` ONLY IF REVM-observed
+///    `receipt.revm_amount_out - receipt.revm_gas_cost_out_token > local_net_out`.
 ///
 /// # Errors
 ///
@@ -86,14 +91,83 @@ pub fn rerank_candidates_with_revm(
 pub fn compare_local_vs_external_quote(
     local: &RouteCandidate,
     external: &ExternalQuoteSubmission,
+    external_receipt: Option<&VerifiedExternalQuoteReceipt>,
     opt_in: ExternalQuoteOptIn,
 ) -> Result<ExternalQuoteComparison, RoutingError> {
     if opt_in == ExternalQuoteOptIn::Disabled {
         return Err(RoutingError::ExternalQuoteDisabled);
     }
+    validate_external_submission_parity(local, external)?;
+
+    let (local_obs_out, local_obs_gas) = match local.revm_verified {
+        RevmVerificationState::Verified {
+            observed_net_out,
+            observed_gas_used,
+            ..
+        } if observed_gas_used > 0 => (observed_net_out, observed_gas_used),
+        RevmVerificationState::Verified { .. } => {
+            return Err(RoutingError::ExternalQuoteUnverified(
+                "local candidate REVM observed_gas_used must be > 0",
+            ));
+        }
+        RevmVerificationState::PendingSimulation | RevmVerificationState::Rejected { .. } => {
+            return Err(RoutingError::ExternalQuoteUnverified(
+                "local candidate must be REVM-verified before external quote comparison",
+            ));
+        }
+    };
+
+    let receipt = external_receipt.ok_or(RoutingError::ExternalQuoteUnverified(
+        "external 1inch quote requires a bound local REVM VerifiedExternalQuoteReceipt",
+    ))?;
+    validate_external_receipt_binding(local, external, receipt)?;
+
+    let local_net_out = local_obs_out.saturating_sub(local.plan.gas_cost_out_token);
+    let external_net_out = receipt
+        .revm_amount_out
+        .saturating_sub(receipt.revm_gas_cost_out_token);
+    let net_bps_delta = signed_bps_delta(local_net_out, external_net_out);
+
+    let selected_winner = if external_net_out > local_net_out {
+        SwapRouter::ExternalOneInchV6
+    } else {
+        SwapRouter::LocalConvex
+    };
+
+    Ok(ExternalQuoteComparison {
+        external_source: external.source,
+        selected_winner,
+        snapshot_block_hash: local.plan.snapshot_block_hash,
+        token_in: external.token_in,
+        token_out: external.token_out,
+        amount_in: external.amount_in,
+        local_gross_out: local_obs_out,
+        local_gas_units: local_obs_gas,
+        local_net_out,
+        local_solve_us: local.plan.telemetry.total_solve_us,
+        external_gross_out: receipt.revm_amount_out,
+        external_gas_units: receipt.revm_gas_used,
+        external_net_out,
+        external_quote_latency_us: external.quote_latency_us,
+        external_block_delta: external.block_delta,
+        net_bps_delta,
+        external_receipt: *receipt,
+        revm_verified: receipt.to_revm_verification_state(),
+    })
+}
+
+fn validate_external_submission_parity(
+    local: &RouteCandidate,
+    external: &ExternalQuoteSubmission,
+) -> Result<(), RoutingError> {
     if external.source != SwapRouter::ExternalOneInchV6 {
         return Err(RoutingError::InvalidRequest(
             "external quote submission must have source ExternalOneInchV6",
+        ));
+    }
+    if local.plan.snapshot_block_hash.is_zero() || external.snapshot_block_hash.is_zero() {
+        return Err(RoutingError::InvalidRequest(
+            "snapshot_block_hash must be non-zero for external quote comparison",
         ));
     }
     if external.snapshot_block_hash != local.plan.snapshot_block_hash {
@@ -101,9 +175,16 @@ pub fn compare_local_vs_external_quote(
             "external quote snapshot_block_hash does not match local pinned snapshot block",
         ));
     }
-
-    // Require exact single-pair (token_in, amount_in) and token_out parity so a mismatched
-    // external quote (wrong pair or inflated amount_in) can NEVER beat the local plan.
+    if external.target.is_zero() {
+        return Err(RoutingError::InvalidRequest(
+            "external quote submission target must be non-zero",
+        ));
+    }
+    if external.calldata_hash.is_zero() || external.calldata_hash == EMPTY_CALLDATA_KECCAK256 {
+        return Err(RoutingError::InvalidRequest(
+            "external quote submission calldata_hash must bind non-empty calldata",
+        ));
+    }
     if local.plan.net_in_by_token.len() != 1 || local.plan.net_out_by_token.len() != 1 {
         return Err(RoutingError::InvalidRequest(
             "local route plan must be a single-pair swap for external quote comparison",
@@ -135,67 +216,36 @@ pub fn compare_local_vs_external_quote(
             "external quote amount_in does not match local route plan",
         ));
     }
+    Ok(())
+}
 
-    let (local_obs_out, local_obs_gas) = match local.revm_verified {
-        RevmVerificationState::Verified {
-            observed_net_out,
-            observed_gas_used,
-            ..
-        } => (observed_net_out, observed_gas_used),
-        RevmVerificationState::PendingSimulation | RevmVerificationState::Rejected { .. } => {
-            return Err(RoutingError::ExternalQuoteUnverified(
-                "local candidate must be REVM-verified before external quote comparison",
-            ));
-        }
-    };
-
-    let (ext_obs_out, ext_obs_gas) = match external.revm_verified {
-        RevmVerificationState::Verified {
-            observed_net_out,
-            observed_gas_used,
-            ..
-        } => (observed_net_out, observed_gas_used),
-        RevmVerificationState::PendingSimulation => {
-            return Err(RoutingError::ExternalQuoteUnverified(
-                "external 1inch quote requires mandatory local REVM verification before selection",
-            ));
-        }
-        RevmVerificationState::Rejected { .. } => {
-            return Err(RoutingError::ExternalQuoteUnverified(
-                "external 1inch quote was rejected by local REVM simulation / drain guard",
-            ));
-        }
-    };
-
-    let local_net_out = local_obs_out.saturating_sub(local.plan.gas_cost_out_token);
-    let external_net_out = ext_obs_out.saturating_sub(external.gas_cost_out_token);
-    let net_bps_delta = signed_bps_delta(local_net_out, external_net_out);
-
-    let selected_winner = if external_net_out > local_net_out {
-        SwapRouter::ExternalOneInchV6
-    } else {
-        SwapRouter::LocalConvex
-    };
-
-    Ok(ExternalQuoteComparison {
-        external_source: external.source,
-        selected_winner,
-        snapshot_block_hash: local.plan.snapshot_block_hash,
-        token_in: external.token_in,
-        token_out: external.token_out,
-        amount_in: external.amount_in,
-        local_gross_out: local_obs_out,
-        local_gas_units: local_obs_gas,
-        local_net_out,
-        local_solve_us: local.plan.telemetry.total_solve_us,
-        external_gross_out: ext_obs_out,
-        external_gas_units: ext_obs_gas,
-        external_net_out,
-        external_quote_latency_us: external.quote_latency_us,
-        external_block_delta: external.block_delta,
-        net_bps_delta,
-        revm_verified: external.revm_verified,
-    })
+fn validate_external_receipt_binding(
+    local: &RouteCandidate,
+    external: &ExternalQuoteSubmission,
+    receipt: &VerifiedExternalQuoteReceipt,
+) -> Result<(), RoutingError> {
+    receipt.validate()?;
+    if receipt.target != external.target {
+        return Err(RoutingError::ExternalQuoteUnverified(
+            "external quote REVM receipt target does not match submission target",
+        ));
+    }
+    if receipt.calldata_hash != external.calldata_hash {
+        return Err(RoutingError::ExternalQuoteUnverified(
+            "external quote REVM receipt calldata_hash does not match submission calldata_hash",
+        ));
+    }
+    if receipt.snapshot_block_hash != local.plan.snapshot_block_hash {
+        return Err(RoutingError::ExternalQuoteUnverified(
+            "external quote REVM receipt snapshot_block_hash does not match local pinned snapshot",
+        ));
+    }
+    if !local.plan.gas_cost_out_token.is_zero() && receipt.revm_gas_cost_out_token.is_zero() {
+        return Err(RoutingError::ExternalQuoteUnverified(
+            "external quote REVM receipt understated revm_gas_cost_out_token as zero on a non-zero gas block",
+        ));
+    }
+    Ok(())
 }
 
 /// Computes signed integer basis-point advantage `(local - external) * 10_000 / external` (ZERO floats).
