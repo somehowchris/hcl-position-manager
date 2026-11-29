@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
+alloy-rpc-client.workspace = true
 alloy-rpc-types-eth.workspace = true
 alloy-sol-types.workspace = true
 bytes.workspace = true

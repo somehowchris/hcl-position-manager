@@ -16,6 +16,7 @@ alloy-signer.workspace = true
 alloy-signer-local = { workspace = true, features = ["zeroize"] }
 bytes.workspace = true
 hex.workspace = true
+hpm-bridge.workspace = true
 hpm-domain.workspace = true
 hpm-execution-ir.workspace = true
 hpm-kernel.workspace = true

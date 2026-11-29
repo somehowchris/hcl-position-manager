@@ -9,12 +9,62 @@ use std::borrow::Cow;
 use std::fmt;
 use std::path::Path;
 
-use alloy_primitives::{Address, B256};
-use hpm_domain::{Chain, ExecutionId};
+use alloy_primitives::{Address, B256, U256};
+use hpm_bridge::{BoundarySubmissionClaim, CrossChainSagaStore};
+use hpm_domain::{BoundaryId, Chain, ExecutionId, SimulationCertificate};
+use hpm_execution_ir::LoweredBundle;
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ExecError;
+use crate::gate::verify_pre_broadcast_gate;
+use crate::signer::{Eip1559FeeParams, verify_signed_tx_matches_sealed};
+
+/// Current durable schema version persisted in [`JournalEntry::schema_version`] (`R2-M10`).
+pub const CURRENT_JOURNAL_SCHEMA_VERSION: u32 = 2;
+
+/// Persisted store-backed boundary submission claim reference inside [`JournalEntry`] (`R2-B1`).
+///
+/// Enables crash-before-send recovery and multi-envelope settlement (`R2-M1`) to verify the exact
+/// live saga approval and deadlines durably recorded at reservation time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PersistedBoundaryClaimRef {
+    /// Required async boundary ID.
+    pub boundary_id: BoundaryId,
+    /// Owning saga ID in `CrossChainSagaStore`.
+    pub saga_id: B256,
+    /// Unique active `submission_claims` BLAKE3 claim ID.
+    pub claim_id: B256,
+    /// Governing post-async saga approval expiry Unix seconds.
+    pub approval_expires_at_unix_secs: u64,
+    /// Approved post-async spend amount bound to this saga.
+    pub approved_spend_amount: U256,
+}
+
+/// Authorized backfill request upgrading a pre-v2 pending [`JournalEntry`] whose `raw_eip2718`
+/// or persisted authorization deadlines were empty (`R2-M10`).
+#[derive(Clone, Debug)]
+pub struct BackfillPendingTxRequest<'a> {
+    /// Owning bundle [`ExecutionId`].
+    pub execution_id: ExecutionId,
+    /// Zero-based transaction index inside `bundle.transactions`.
+    pub tx_index: u32,
+    /// Signed EIP-2718 wire bytes whose `keccak256` MUST match the journaled `raw_tx_digest` AND
+    /// whose decoded/recovered fields MUST match `bundle.transactions[tx_index]`.
+    pub raw_eip2718: Vec<u8>,
+    /// Concrete lowered bundle matching `execution_id`.
+    pub bundle: &'a LoweredBundle,
+    /// Concrete REVM simulation certificate bound to `bundle`.
+    pub certificate: &'a SimulationCertificate,
+    /// Externally supplied operator-approved digest.
+    pub expected_approval_digest: B256,
+    /// Live `CrossChainSagaStore` (mandatory when `bundle.wave > 0 || !required_boundaries.is_empty()`).
+    pub saga_store: Option<&'a CrossChainSagaStore>,
+    /// Store-minted active submission claims for Wave 1+ bundles.
+    pub boundary_claims: &'a [BoundarySubmissionClaim],
+    /// Live current Unix timestamp in seconds.
+    pub now_unix_secs: u64,
+}
 
 /// `redb` table mapping `[execution_id(32) || tx_index_be(4)]` -> canonical JSON [`JournalEntry`].
 const EXECUTION_JOURNAL_TABLE: TableDefinition<'_, &[u8; 36], &[u8]> =
@@ -137,10 +187,17 @@ pub enum LeaseStatus {
 /// Durable transaction journal record persisted in `redb` BEFORE broadcast.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalEntry {
+    /// Durable record schema version (`CURRENT_JOURNAL_SCHEMA_VERSION == 2`; legacy v1 rows
+    /// deserialize as `0` and require authorized backfill before recovery, `R2-M10`).
+    #[serde(default)]
+    pub schema_version: u32,
     /// Owning bundle [`ExecutionId`].
     pub execution_id: ExecutionId,
     /// Zero-based transaction index inside `LoweredBundle::transactions`.
     pub tx_index: u32,
+    /// Total sealed transactions in the owning bundle (`R2-M1`: settlement verifies ALL envelopes!).
+    #[serde(default)]
+    pub total_bundle_txs: u32,
     /// Target chain.
     pub chain: Chain,
     /// Sender EOA address.
@@ -155,6 +212,21 @@ pub struct JournalEntry {
     /// recovery can resume the exact original transaction without stranding the nonce (`M3`).
     #[serde(default)]
     pub raw_eip2718: Vec<u8>,
+    /// Persisted bundle / certificate expiration Unix timestamp in seconds (`R2-B1`).
+    #[serde(default)]
+    pub bundle_expires_at_unix_secs: u64,
+    /// Persisted effective approval expiration Unix timestamp (`min(bundle, boundary)`, `R2-B1`).
+    #[serde(default)]
+    pub approval_expires_at_unix_secs: u64,
+    /// Execution wave (`0` = pre-async, `>= 1` = post-async, `R2-B1`).
+    #[serde(default)]
+    pub wave: u16,
+    /// Required upstream async boundary IDs (`R2-B1`).
+    #[serde(default)]
+    pub required_boundaries: Vec<BoundaryId>,
+    /// Store-backed boundary submission claim references verified before every send (`R2-B1`).
+    #[serde(default)]
+    pub boundary_claim_refs: Vec<PersistedBoundaryClaimRef>,
     /// EIP-1559 `maxFeePerGas` in wei.
     pub max_fee_per_gas: u128,
     /// EIP-1559 `maxPriorityFeePerGas` in wei.
@@ -215,6 +287,8 @@ pub struct ReserveTxRequest {
     pub execution_id: ExecutionId,
     /// Transaction index within the bundle.
     pub tx_index: u32,
+    /// Total sealed transactions in the owning bundle (`>= 1`, `tx_index < total_bundle_txs`).
+    pub total_bundle_txs: u32,
     /// Target chain.
     pub chain: Chain,
     /// Sender EOA address.
@@ -228,6 +302,16 @@ pub struct ReserveTxRequest {
     /// Exact signed EIP-2718 raw RLP bytes persisted atomically BEFORE `eth_sendRawTransaction`
     /// (`M3`: enables deterministic crash-before-send resumption without stranding the nonce).
     pub raw_eip2718: Vec<u8>,
+    /// Authenticated bundle / certificate expiration Unix timestamp in seconds (`R2-B1`).
+    pub bundle_expires_at_unix_secs: u64,
+    /// Authenticated effective approval expiration Unix timestamp (`<= bundle_expires_at`, `R2-B1`).
+    pub approval_expires_at_unix_secs: u64,
+    /// Bundle execution wave (`0` = pre-async, `>= 1` = post-async).
+    pub wave: u16,
+    /// Required upstream async boundary IDs.
+    pub required_boundaries: Vec<BoundaryId>,
+    /// Store-backed boundary submission claim references persisted for recovery & settlement.
+    pub boundary_claim_refs: Vec<PersistedBoundaryClaimRef>,
     /// EIP-1559 `maxFeePerGas` in wei.
     pub max_fee_per_gas: u128,
     /// EIP-1559 `maxPriorityFeePerGas` in wei.
@@ -293,13 +377,7 @@ impl ExecutionJournal {
         &self,
         req: ReserveTxRequest,
     ) -> Result<NonceLease, ExecError> {
-        if req.raw_eip2718.is_empty()
-            || alloy_primitives::keccak256(&req.raw_eip2718) != req.raw_tx_digest
-        {
-            return Err(ExecError::RlpDecodeError(Cow::Borrowed(
-                "raw_eip2718 must be non-empty and match keccak256 == raw_tx_digest",
-            )));
-        }
+        validate_reserve_tx_request(&req)?;
         let journal_key = encode_journal_key(req.execution_id, req.tx_index);
         let lease_key = encode_nonce_key(req.chain, req.sender, req.nonce);
         let lease_return = NonceLease {
@@ -623,6 +701,152 @@ impl ExecutionJournal {
         Ok(Some(rec))
     }
 
+    /// Loads ALL journal entries belonging to `execution_id`, sorted ascending by `tx_index`
+    /// (`R2-M1`: enables multi-envelope canonical settlement verification).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::JournalStorage`] on iteration or deserialization failure.
+    pub fn load_entries_for_execution(
+        &self,
+        execution_id: ExecutionId,
+    ) -> Result<Vec<JournalEntry>, ExecError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| ExecError::JournalStorage(format!("begin_read failed: {e}")))?;
+        let table = read_txn.open_table(EXECUTION_JOURNAL_TABLE).map_err(|e| {
+            ExecError::JournalStorage(format!("open execution_journal failed: {e}"))
+        })?;
+        let mut out = Vec::new();
+        for row in table
+            .iter()
+            .map_err(|e| ExecError::JournalStorage(format!("journal iter failed: {e}")))?
+        {
+            let (_k, v) = row.map_err(|e| {
+                ExecError::JournalStorage(format!("journal iter entry failed: {e}"))
+            })?;
+            let entry: JournalEntry = serde_json::from_slice(v.value())
+                .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?;
+            if entry.execution_id == execution_id {
+                out.push(entry);
+            }
+        }
+        out.sort_unstable_by_key(|e| e.tx_index);
+        Ok(out)
+    }
+
+    /// Explicitly upgrades a legacy pre-v2 `ReservedPendingBroadcast` journal row whose
+    /// `raw_eip2718` or persisted deadlines were empty (`R2-M10`), preventing stranded nonce leases
+    /// across upgrades without EVER relaxing cryptographic or live saga authorization.
+    ///
+    /// Strictly verifies:
+    /// - Full [`verify_pre_broadcast_gate`] on `(bundle, certificate, expected_approval_digest,
+    ///   saga_store, boundary_claims, now_unix_secs)`.
+    /// - `keccak256(req.raw_eip2718) == entry.raw_tx_digest`.
+    /// - Full decoded EIP-1559 wire-byte & `k256` signer recovery parity via
+    ///   [`verify_signed_tx_matches_sealed`] against `bundle.transactions[tx_index]` and the
+    ///   entry's `(chain, sender, nonce, tx_envelope_hash)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] if the entry is missing, not legacy `ReservedPendingBroadcast`,
+    /// unauthorized, expired, or fails digest/wire-byte parity.
+    pub fn backfill_legacy_pending_entry(
+        &self,
+        req: BackfillPendingTxRequest<'_>,
+    ) -> Result<JournalEntry, ExecError> {
+        let ticket = verify_pre_broadcast_gate(
+            req.bundle,
+            req.certificate,
+            req.expected_approval_digest,
+            req.now_unix_secs,
+            req.saga_store,
+            req.boundary_claims,
+        )?;
+        if ticket.execution_id() != req.execution_id {
+            return Err(ExecError::CertificateMismatch {
+                expected_execution_id: req.execution_id,
+                certificate_execution_id: ticket.execution_id().0,
+            });
+        }
+        let idx = usize::try_from(req.tx_index).map_err(|_| ExecError::JournalTransitionError {
+            execution_id: req.execution_id,
+            tx_index: req.tx_index,
+            detail: Cow::Borrowed("tx_index exceeds usize"),
+        })?;
+        let sealed = req
+            .bundle
+            .transactions
+            .get(idx)
+            .ok_or(ExecError::JournalTransitionError {
+                execution_id: req.execution_id,
+                tx_index: req.tx_index,
+                detail: Cow::Borrowed("tx_index out of bounds for bundle.transactions"),
+            })?;
+        let fees = Eip1559FeeParams {
+            max_fee_per_gas: req.bundle.max_fee_per_gas,
+            max_priority_fee_per_gas: req.bundle.max_priority_fee_per_gas,
+            gas_limit: req.bundle.gas_limit,
+        };
+        let verified_tx_hash = verify_signed_tx_matches_sealed(
+            &req.raw_eip2718,
+            req.tx_index,
+            ticket.chain(),
+            ticket.sender(),
+            sealed,
+            fees,
+        )?;
+        let expected_env_hash = sealed.tx_digest(ticket.chain(), ticket.sender());
+        let effective_approval_exp = ticket.effective_approval_expires_at();
+        let req_boundaries = req.bundle.required_boundaries.as_slice().to_vec();
+        let claim_refs = ticket.boundary_claim_refs().to_vec();
+        let raw_bytes = req.raw_eip2718;
+
+        self.update_entry_atomic(req.execution_id, req.tx_index, |entry, _lease| {
+            if entry.state != TxJournalState::ReservedPendingBroadcast {
+                return Err(ExecError::JournalTransitionError {
+                    execution_id: req.execution_id,
+                    tx_index: req.tx_index,
+                    detail: Cow::Borrowed("backfill requires ReservedPendingBroadcast state"),
+                });
+            }
+            if !entry.raw_eip2718.is_empty()
+                && entry.schema_version >= CURRENT_JOURNAL_SCHEMA_VERSION
+            {
+                return Err(ExecError::JournalTransitionError {
+                    execution_id: req.execution_id,
+                    tx_index: req.tx_index,
+                    detail: Cow::Borrowed("journal entry already populated under current schema"),
+                });
+            }
+            if entry.chain != ticket.chain()
+                || entry.sender != ticket.sender()
+                || entry.nonce != sealed.nonce
+                || entry.tx_envelope_hash != expected_env_hash
+                || entry.raw_tx_digest != verified_tx_hash
+            {
+                return Err(ExecError::JournalTransitionError {
+                    execution_id: req.execution_id,
+                    tx_index: req.tx_index,
+                    detail: Cow::Borrowed(
+                        "backfill payload disagrees with persisted journal identity or raw_tx_digest",
+                    ),
+                });
+            }
+            entry.schema_version = CURRENT_JOURNAL_SCHEMA_VERSION;
+            entry.total_bundle_txs = ticket.tx_count();
+            entry.raw_eip2718 = raw_bytes;
+            entry.bundle_expires_at_unix_secs = ticket.expires_at_unix_secs();
+            entry.approval_expires_at_unix_secs = effective_approval_exp;
+            entry.wave = ticket.wave();
+            entry.required_boundaries = req_boundaries;
+            entry.boundary_claim_refs = claim_refs;
+            entry.updated_at_unix_secs = req.now_unix_secs;
+            Ok(())
+        })
+    }
+
     /// Lists every journal entry currently pending crash-recovery reconciliation
     /// (`ReservedPendingBroadcast`, `Broadcasted`, or `Reorged`).
     ///
@@ -759,6 +983,48 @@ enum ReserveDecision {
     ResumeExistingPending,
 }
 
+fn validate_reserve_tx_request(req: &ReserveTxRequest) -> Result<(), ExecError> {
+    if req.raw_eip2718.is_empty()
+        || alloy_primitives::keccak256(&req.raw_eip2718) != req.raw_tx_digest
+    {
+        return Err(ExecError::RlpDecodeError(Cow::Borrowed(
+            "raw_eip2718 must be non-empty and match keccak256 == raw_tx_digest",
+        )));
+    }
+    if req.total_bundle_txs == 0 || req.tx_index >= req.total_bundle_txs {
+        return Err(ExecError::JournalTransitionError {
+            execution_id: req.execution_id,
+            tx_index: req.tx_index,
+            detail: Cow::Borrowed("total_bundle_txs must be >= 1 and strictly > tx_index"),
+        });
+    }
+    if req.bundle_expires_at_unix_secs == 0
+        || req.approval_expires_at_unix_secs == 0
+        || req.approval_expires_at_unix_secs > req.bundle_expires_at_unix_secs
+    {
+        return Err(ExecError::JournalTransitionError {
+            execution_id: req.execution_id,
+            tx_index: req.tx_index,
+            detail: Cow::Borrowed(
+                "persisted bundle and approval deadlines must be non-zero with approval <= bundle",
+            ),
+        });
+    }
+    if (req.wave > 0 || !req.required_boundaries.is_empty())
+        && (req.required_boundaries.is_empty()
+            || req.boundary_claim_refs.len() != req.required_boundaries.len())
+    {
+        return Err(ExecError::JournalTransitionError {
+            execution_id: req.execution_id,
+            tx_index: req.tx_index,
+            detail: Cow::Borrowed(
+                "Wave 1+ journal reservation must persist store-backed boundary_claim_refs",
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn serialize_initial_reserve_records(
     req: ReserveTxRequest,
 ) -> Result<(Vec<u8>, Vec<u8>), ExecError> {
@@ -776,14 +1042,21 @@ fn serialize_initial_reserve_records(
         .map_err(|e| ExecError::JournalStorage(format!("serialize nonce lease failed: {e}")))?;
 
     let entry = JournalEntry {
+        schema_version: CURRENT_JOURNAL_SCHEMA_VERSION,
         execution_id: req.execution_id,
         tx_index: req.tx_index,
+        total_bundle_txs: req.total_bundle_txs,
         chain: req.chain,
         sender: req.sender,
         nonce: req.nonce,
         tx_envelope_hash: req.tx_envelope_hash,
         raw_tx_digest: req.raw_tx_digest,
         raw_eip2718: req.raw_eip2718,
+        bundle_expires_at_unix_secs: req.bundle_expires_at_unix_secs,
+        approval_expires_at_unix_secs: req.approval_expires_at_unix_secs,
+        wave: req.wave,
+        required_boundaries: req.required_boundaries,
+        boundary_claim_refs: req.boundary_claim_refs,
         max_fee_per_gas: req.max_fee_per_gas,
         max_priority_fee_per_gas: req.max_priority_fee_per_gas,
         created_at_unix_secs: req.now_unix_secs,
@@ -861,12 +1134,16 @@ fn check_same_execution_resume(
     let existing_entry: JournalEntry = serde_json::from_slice(existing_entry_raw.value())
         .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?;
     let identical_pending = existing_entry.state == TxJournalState::ReservedPendingBroadcast
+        && existing_entry.schema_version >= CURRENT_JOURNAL_SCHEMA_VERSION
         && existing_entry.chain == req.chain
         && existing_entry.sender == req.sender
         && existing_entry.nonce == req.nonce
         && existing_entry.tx_envelope_hash == req.tx_envelope_hash
         && existing_entry.raw_tx_digest == req.raw_tx_digest
-        && existing_entry.raw_eip2718 == req.raw_eip2718;
+        && existing_entry.raw_eip2718 == req.raw_eip2718
+        && existing_entry.bundle_expires_at_unix_secs == req.bundle_expires_at_unix_secs
+        && existing_entry.approval_expires_at_unix_secs == req.approval_expires_at_unix_secs
+        && existing_entry.boundary_claim_refs == req.boundary_claim_refs;
     if identical_pending {
         return Ok(ReserveDecision::ResumeExistingPending);
     }

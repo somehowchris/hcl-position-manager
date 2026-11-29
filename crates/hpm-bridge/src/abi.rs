@@ -376,13 +376,208 @@ mod l2_to_l2_sol {
     }
 }
 
-/// Relay Router v3 `SolverCallExecuted(address, bytes32, uint256)` event (`Codex P1 #3`).
+/// Relay Router v3 `SolverCallExecuted(address, bytes32, uint256)` event (`R2-M2`).
 mod relay_v3_sol {
     alloy_sol_types::sol! {
         event SolverCallExecuted(
             address to,
             bytes32 dataHash,
             uint256 amount
+        );
+    }
+}
+
+/// Canonical source-chain bridge initiation events for `R2-B3` receipt-derived correlation IDs.
+mod source_sol {
+    alloy_sol_types::sol! {
+        // Across V3 SpokePool (`AcrossV3SpokePool.json`)
+        event FundsDeposited(
+            bytes32 inputToken,
+            bytes32 outputToken,
+            uint256 inputAmount,
+            uint256 outputAmount,
+            uint256 indexed destinationChainId,
+            uint256 indexed depositId,
+            uint32 quoteTimestamp,
+            uint32 fillDeadline,
+            uint32 exclusivityDeadline,
+            bytes32 indexed depositor,
+            bytes32 recipient,
+            bytes32 exclusiveRelayer,
+            bytes message
+        );
+
+        event V3FundsDeposited(
+            address inputToken,
+            address outputToken,
+            uint256 inputAmount,
+            uint256 outputAmount,
+            uint256 indexed destinationChainId,
+            uint32 indexed depositId,
+            uint32 quoteTimestamp,
+            uint32 fillDeadline,
+            uint32 exclusivityDeadline,
+            address indexed depositor,
+            address recipient,
+            address exclusiveRelayer,
+            bytes message
+        );
+
+        // Circle CCTP v2 (`CCTPV2MessageTransmitter.json` + `CCTPV2TokenMessenger.json`)
+        event MessageSent(bytes message);
+
+        event DepositForBurn(
+            address indexed burnToken,
+            uint256 amount,
+            address indexed depositor,
+            bytes32 mintRecipient,
+            uint32 destinationDomain,
+            bytes32 destinationTokenMessenger,
+            bytes32 destinationCaller,
+            uint256 maxFee,
+            uint32 indexed minFinalityThreshold,
+            bytes hookData
+        );
+
+        // Stargate v2 / LayerZero OFT (`StargateV2Pool.json`)
+        event OFTSent(
+            bytes32 indexed guid,
+            uint32 dstEid,
+            address indexed fromAddress,
+            uint256 amountSentLD,
+            uint256 amountReceivedLD
+        );
+
+        // Chainlink CCIP OnRamp v1.5 / v1.6+ source message structs
+        struct CcipTokenAmt {
+            address token;
+            uint256 amount;
+        }
+
+        struct CcipV15Evm2EvmMessage {
+            uint64 sourceChainSelector;
+            address sender;
+            address receiver;
+            uint64 sequenceNumber;
+            uint256 gasLimit;
+            bool strict;
+            uint64 nonce;
+            address feeToken;
+            uint256 feeTokenAmount;
+            bytes data;
+            CcipTokenAmt[] tokenAmounts;
+            bytes[] sourceTokenData;
+            bytes32 messageId;
+        }
+
+        event CCIPSendRequested(CcipV15Evm2EvmMessage message);
+
+        struct CcipV16RampMessageHeader {
+            bytes32 messageId;
+            uint64 sourceChainSelector;
+            uint64 destChainSelector;
+            uint64 sequenceNumber;
+            uint64 nonce;
+        }
+
+        struct CcipV16TokenAmt {
+            address sourcePoolAddress;
+            address destTokenAddress;
+            bytes extraData;
+            uint256 amount;
+            bytes destExecData;
+        }
+
+        struct CcipV16Evm2AnyRampMessage {
+            CcipV16RampMessageHeader header;
+            address sender;
+            bytes data;
+            bytes receiver;
+            bytes extraArgs;
+            address feeToken;
+            uint256 feeTokenAmount;
+            uint256 feeValueJuels;
+            CcipV16TokenAmt[] tokenAmounts;
+        }
+
+        event CCIPMessageSent(
+            uint64 indexed destChainSelector,
+            uint64 indexed sequenceNumber,
+            CcipV16Evm2AnyRampMessage message
+        );
+
+        // Everclear Spoke (`EverclearSpoke.json`)
+        struct EverclearSourceIntent {
+            bytes32 initiator;
+            bytes32 receiver;
+            bytes32 inputAsset;
+            bytes32 outputAsset;
+            uint32 origin;
+            uint64 nonce;
+            uint48 timestamp;
+            uint48 ttl;
+            uint256 amount;
+            uint256 amountOutMin;
+            uint32[] destinations;
+            bytes data;
+        }
+
+        event IntentAdded(
+            bytes32 indexed _intentId,
+            uint256 _queueIdx,
+            EverclearSourceIntent _intent
+        );
+
+        // Hyperlane Mailbox + Warp Route
+        event DispatchId(bytes32 indexed messageId);
+
+        event SentTransferRemote(
+            uint32 indexed destination,
+            bytes32 indexed recipient,
+            uint256 amount
+        );
+
+        // SuperchainERC20
+        event SendERC20(
+            address indexed token,
+            address indexed from,
+            address indexed to,
+            uint256 amount,
+            uint256 destination
+        );
+
+        // Native OP Stack CrossDomainMessenger
+        event SentMessage(
+            address indexed target,
+            address sender,
+            bytes message,
+            uint256 messageNonce,
+            uint256 gasLimit
+        );
+
+        event SentMessageExtension1(address indexed sender, uint256 value);
+
+        function relayMessage(
+            uint256 _nonce,
+            address _sender,
+            address _target,
+            uint256 _value,
+            uint256 _minGasLimit,
+            bytes calldata _message
+        ) external payable;
+    }
+}
+
+/// Separate inner module so `L2ToL2CrossDomainMessenger.SentMessage` keeps exact Solidity event
+/// name `SentMessage` for canonical `SIGNATURE_HASH` parity!
+mod l2_to_l2_sent_sol {
+    alloy_sol_types::sol! {
+        event SentMessage(
+            uint256 indexed destination,
+            address indexed target,
+            uint256 indexed messageNonce,
+            address sender,
+            bytes message
         );
     }
 }
@@ -1281,34 +1476,461 @@ pub const fn relay_solver_call_executed_topics() -> [B256; 2] {
     ]
 }
 
-/// Returns `true` iff a non-removed Relay router log cryptographically binds `request_id` via:
-/// - `SolverCallExecuted(address, bytes, uint256)` whose `data` carries `request_id` (`RelayRouter.json`),
-/// - `SolverCallExecuted(address, bytes32, uint256)` whose `dataHash == request_id` (Router v3), OR
-/// - an indexed `request_id` topic (`topics[1..]`).
+/// Strictly decoded Relay Router v2 ERC-20 `SolverCallExecuted` fulfillment (`R2-M2`).
+///
+/// Binds `(token, recipient, amount, request_id)` strictly from the canonical 100-byte
+/// `ERC20.transfer(address,uint256) || request_id` payload (NO arbitrary substring match!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedRelayErc20Fulfillment {
+    /// Destination ERC-20 token contract targeted by `SolverCallExecuted.to`.
+    pub token: Address,
+    /// Exact ABI-encoded recipient in `transfer(recipient, amount)`.
+    pub recipient: Address,
+    /// Exact ABI-encoded transfer amount in `transfer(recipient, amount)`.
+    pub amount: U256,
+    /// Exact trailing 32-byte Relay source-intent `request_id` (`bytes[68..100]`).
+    pub request_id: B256,
+}
+
+const ERC20_TRANSFER_SELECTOR_BYTES: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb];
+
+/// Strictly decodes a Relay Router v2 `SolverCallExecuted(address, bytes, uint256)` event whose
+/// calldata is the exact 100-byte Relay-tagged ERC-20 `transfer(recipient, amount) || request_id`
+/// payload (`R2-M2`).
 #[must_use]
-pub fn relay_log_matches_request_id(topics: &[B256], data: &[u8], request_id: B256) -> bool {
-    if request_id.is_zero() {
+pub fn decode_relay_erc20_solver_call_v2(
+    topics: &[B256],
+    data: &[u8],
+) -> Option<DecodedRelayErc20Fulfillment> {
+    if topics.first() != Some(&raw_sol::SolverCallExecuted::SIGNATURE_HASH) {
+        return None;
+    }
+    let ev = raw_sol::SolverCallExecuted::decode_raw_log(topics.iter().copied(), data).ok()?;
+    let call = ev.data.as_ref();
+    if call.len() != 100 || call.get(..4) != Some(ERC20_TRANSFER_SELECTOR_BYTES.as_slice()) {
+        return None;
+    }
+    let recipient_word = B256::from_slice(call.get(4..36)?);
+    let recipient = b256_to_address_strict(recipient_word)?;
+    let amount = U256::from_be_slice(call.get(36..68)?);
+    let request_id = B256::from_slice(call.get(68..100)?);
+    if request_id.is_zero() || amount.is_zero() {
+        return None;
+    }
+    Some(DecodedRelayErc20Fulfillment {
+        token: ev.to,
+        recipient,
+        amount,
+        request_id,
+    })
+}
+
+/// Computes the canonical Keccak-256 `dataHash` for Relay Router v3 ERC-20 fulfillment (`R2-M2`).
+///
+/// Matches `SolverCallExecuted(address to, bytes32 dataHash, uint256 amount)` over the exact
+/// 100-byte `transfer(recipient, amount) || request_id` payload.
+#[must_use]
+pub fn compute_relay_erc20_v3_data_hash(
+    recipient: Address,
+    amount: U256,
+    request_id: B256,
+) -> B256 {
+    let mut payload = [0u8; 100];
+    let transfer_bytes = encode_erc20_transfer(recipient, amount);
+    if transfer_bytes.len() == 68 {
+        let (head, tail) = payload.split_at_mut(68);
+        head.copy_from_slice(&transfer_bytes);
+        tail.copy_from_slice(request_id.as_slice());
+    }
+    alloy_primitives::keccak256(payload)
+}
+
+/// Strictly verifies a Relay Router v3 ERC-20 `SolverCallExecuted` event (`R2-M2`).
+///
+/// Binds `(expected_token, expected_recipient, expected_amount, expected_request_id)` via
+/// exact Keccak-256 `dataHash == keccak256(transfer(recipient, amount) || request_id)`.
+#[must_use]
+pub fn verify_relay_erc20_solver_call_v3(
+    topics: &[B256],
+    data: &[u8],
+    expected_token: Address,
+    expected_recipient: Address,
+    expected_amount: U256,
+    expected_request_id: B256,
+) -> bool {
+    if expected_request_id.is_zero() || expected_amount.is_zero() {
         return false;
     }
-    let Some(&sig_topic) = topics.first() else {
+    if topics.first() != Some(&relay_v3_sol::SolverCallExecuted::SIGNATURE_HASH) {
         return false;
-    };
+    }
+    relay_v3_sol::SolverCallExecuted::decode_raw_log(topics.iter().copied(), data).is_ok_and(|ev| {
+        ev.to == expected_token
+            && ev.dataHash
+                == compute_relay_erc20_v3_data_hash(
+                    expected_recipient,
+                    expected_amount,
+                    expected_request_id,
+                )
+    })
+}
+
+/// Strictly decodes a Relay native ETH `SolverCallExecuted` event (`R2-M2`).
+///
+/// Accepts v2 (`bytes data == request_id`) or v3 (`bytes32 dataHash == keccak256(request_id)`),
+/// returning `(recipient, delivered_eth_wei)` bound strictly to `expected_request_id`.
+#[must_use]
+pub fn decode_relay_native_solver_call(
+    topics: &[B256],
+    data: &[u8],
+    expected_request_id: B256,
+) -> Option<(Address, U256)> {
+    if expected_request_id.is_zero() {
+        return None;
+    }
+    let sig_topic = *topics.first()?;
     if sig_topic == raw_sol::SolverCallExecuted::SIGNATURE_HASH {
-        return raw_sol::SolverCallExecuted::decode_raw_log(topics.iter().copied(), data)
-            .is_ok_and(|ev| {
-                ev.data
-                    .as_ref()
-                    .windows(32)
-                    .any(|win| win == request_id.as_slice())
-            });
+        let ev = raw_sol::SolverCallExecuted::decode_raw_log(topics.iter().copied(), data).ok()?;
+        if ev.amount.is_zero() || ev.data.as_ref() != expected_request_id.as_slice() {
+            return None;
+        }
+        return Some((ev.to, ev.amount));
     }
     if sig_topic == relay_v3_sol::SolverCallExecuted::SIGNATURE_HASH {
-        return relay_v3_sol::SolverCallExecuted::decode_raw_log(topics.iter().copied(), data)
-            .is_ok_and(|ev| ev.dataHash == request_id);
+        let ev =
+            relay_v3_sol::SolverCallExecuted::decode_raw_log(topics.iter().copied(), data).ok()?;
+        let expected_hash = alloy_primitives::keccak256(expected_request_id.as_slice());
+        if ev.amount.is_zero() || ev.dataHash != expected_hash {
+            return None;
+        }
+        return Some((ev.to, ev.amount));
     }
-    topics
-        .get(1..)
-        .is_some_and(|indexed| indexed.contains(&request_id))
+    None
+}
+
+/// Strictly extracts a Relay source `request_id` from a source-chain `SolverCallExecuted` log (`R2-B3`).
+///
+/// Accepts either exact 100-byte ERC-20 `transfer(depository, amount) || request_id` or exact
+/// 32-byte native `data == request_id` emitted during `RelayRouter.multicall`.
+#[must_use]
+pub fn decode_relay_source_request_id(topics: &[B256], data: &[u8]) -> Option<B256> {
+    if let Some(erc20) = decode_relay_erc20_solver_call_v2(topics, data) {
+        return Some(erc20.request_id);
+    }
+    if topics.first() != Some(&raw_sol::SolverCallExecuted::SIGNATURE_HASH) {
+        return None;
+    }
+    let ev = raw_sol::SolverCallExecuted::decode_raw_log(topics.iter().copied(), data).ok()?;
+    if ev.data.len() == 32 && !ev.amount.is_zero() {
+        let req_id = B256::from_slice(ev.data.as_ref());
+        if !req_id.is_zero() {
+            return Some(req_id);
+        }
+    }
+    None
+}
+
+/// Decoded Across V3 source deposit (`FundsDeposited` or `V3FundsDeposited`, `R2-B3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedAcrossSourceDeposit {
+    /// Destination chain ID.
+    pub destination_chain_id: u64,
+    /// Canonical origin deposit ID.
+    pub deposit_id: U256,
+    /// Destination output token (WETH9 for native ETH).
+    pub output_token: Address,
+    /// Destination recipient.
+    pub recipient: Address,
+    /// Expected destination output amount.
+    pub output_amount: U256,
+}
+
+/// Decodes Across V3 source `FundsDeposited` or `V3FundsDeposited` (`R2-B3`).
+#[must_use]
+pub fn decode_across_source_deposit(
+    topics: &[B256],
+    data: &[u8],
+) -> Option<DecodedAcrossSourceDeposit> {
+    let sig = *topics.first()?;
+    if sig == source_sol::FundsDeposited::SIGNATURE_HASH {
+        let ev = source_sol::FundsDeposited::decode_raw_log(topics.iter().copied(), data).ok()?;
+        return Some(DecodedAcrossSourceDeposit {
+            destination_chain_id: u64::try_from(ev.destinationChainId).ok()?,
+            deposit_id: ev.depositId,
+            output_token: b256_to_address_strict(ev.outputToken)?,
+            recipient: b256_to_address_strict(ev.recipient)?,
+            output_amount: ev.outputAmount,
+        });
+    }
+    if sig == source_sol::V3FundsDeposited::SIGNATURE_HASH {
+        let ev = source_sol::V3FundsDeposited::decode_raw_log(topics.iter().copied(), data).ok()?;
+        return Some(DecodedAcrossSourceDeposit {
+            destination_chain_id: u64::try_from(ev.destinationChainId).ok()?,
+            deposit_id: U256::from(ev.depositId),
+            output_token: ev.outputToken,
+            recipient: ev.recipient,
+            output_amount: ev.outputAmount,
+        });
+    }
+    None
+}
+
+/// Decoded Circle CCTP v2 source `MessageSent(bytes)` binary header (`R2-B3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedCctpSourceMessage {
+    /// CCTP source domain ID (`bytes[4..8]`).
+    pub source_domain: u32,
+    /// CCTP destination domain ID (`bytes[8..12]`).
+    pub destination_domain: u32,
+    /// Raw canonical 32-byte CCTP v2 message nonce (`bytes[12..44]`).
+    pub nonce: B256,
+}
+
+/// Decodes Circle CCTP v2 `MessageSent(bytes message)` header (`R2-B3`).
+#[must_use]
+pub fn decode_cctp_source_message_sent(
+    topics: &[B256],
+    data: &[u8],
+) -> Option<DecodedCctpSourceMessage> {
+    if topics.first() != Some(&source_sol::MessageSent::SIGNATURE_HASH) {
+        return None;
+    }
+    let ev = source_sol::MessageSent::decode_raw_log(topics.iter().copied(), data).ok()?;
+    let msg = ev.message.as_ref();
+    let src_bytes: [u8; 4] = msg.get(4..8)?.try_into().ok()?;
+    let dst_bytes: [u8; 4] = msg.get(8..12)?.try_into().ok()?;
+    let nonce = B256::from_slice(msg.get(12..44)?);
+    if nonce.is_zero() {
+        return None;
+    }
+    Some(DecodedCctpSourceMessage {
+        source_domain: u32::from_be_bytes(src_bytes),
+        destination_domain: u32::from_be_bytes(dst_bytes),
+        nonce,
+    })
+}
+
+/// Decodes Circle CCTP v2 `DepositForBurn` returning `(destination_domain, mint_recipient, amount)`.
+#[must_use]
+pub fn decode_cctp_source_deposit_for_burn(
+    topics: &[B256],
+    data: &[u8],
+) -> Option<(u32, Address, U256)> {
+    if topics.first() != Some(&source_sol::DepositForBurn::SIGNATURE_HASH) {
+        return None;
+    }
+    let ev = source_sol::DepositForBurn::decode_raw_log(topics.iter().copied(), data).ok()?;
+    let recipient = b256_to_address_strict(ev.mintRecipient)?;
+    Some((ev.destinationDomain, recipient, ev.amount))
+}
+
+/// Decodes Stargate v2 `OFTSent`, returning `(guid, dst_eid, amount_received_ld)` (`R2-B3`).
+#[must_use]
+pub fn decode_stargate_oft_sent(topics: &[B256], data: &[u8]) -> Option<(B256, u32, U256)> {
+    if topics.first() != Some(&source_sol::OFTSent::SIGNATURE_HASH) {
+        return None;
+    }
+    let ev = source_sol::OFTSent::decode_raw_log(topics.iter().copied(), data).ok()?;
+    if ev.guid.is_zero() {
+        return None;
+    }
+    Some((ev.guid, ev.dstEid, ev.amountReceivedLD))
+}
+
+/// Decoded Chainlink CCIP source `OnRamp` event (`CCIPSendRequested` v1.5 or `CCIPMessageSent` v1.6+).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedCcipSourceSend {
+    /// Canonical CCIP `messageId`.
+    pub message_id: B256,
+    /// Destination chain selector when emitted (v1.6+ `CCIPMessageSent`).
+    pub dest_chain_selector: Option<u64>,
+    /// Source chain selector.
+    pub source_chain_selector: u64,
+}
+
+/// Decodes Chainlink CCIP source `CCIPSendRequested` (v1.5) or `CCIPMessageSent` (v1.6+, `R2-B3`).
+#[must_use]
+pub fn decode_ccip_source_send(topics: &[B256], data: &[u8]) -> Option<DecodedCcipSourceSend> {
+    let sig = *topics.first()?;
+    if sig == source_sol::CCIPMessageSent::SIGNATURE_HASH {
+        let ev = source_sol::CCIPMessageSent::decode_raw_log(topics.iter().copied(), data).ok()?;
+        let msg_id = ev.message.header.messageId;
+        if msg_id.is_zero() {
+            return None;
+        }
+        return Some(DecodedCcipSourceSend {
+            message_id: msg_id,
+            dest_chain_selector: Some(ev.destChainSelector),
+            source_chain_selector: ev.message.header.sourceChainSelector,
+        });
+    }
+    if sig == source_sol::CCIPSendRequested::SIGNATURE_HASH {
+        let ev =
+            source_sol::CCIPSendRequested::decode_raw_log(topics.iter().copied(), data).ok()?;
+        if ev.message.messageId.is_zero() {
+            return None;
+        }
+        return Some(DecodedCcipSourceSend {
+            message_id: ev.message.messageId,
+            dest_chain_selector: None,
+            source_chain_selector: ev.message.sourceChainSelector,
+        });
+    }
+    None
+}
+
+/// Decoded Everclear source `IntentAdded` event (`R2-B3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedEverclearSourceIntent {
+    /// Canonical `intentId`.
+    pub intent_id: B256,
+    /// Destination recipient.
+    pub receiver: Address,
+    /// Destination output asset (if non-zero EVM address).
+    pub output_asset: Option<Address>,
+    /// Allowed destination domain / chain IDs.
+    pub destinations: Vec<u32>,
+}
+
+/// Decodes Everclear `IntentAdded` (`R2-B3`).
+#[must_use]
+pub fn decode_everclear_source_intent(
+    topics: &[B256],
+    data: &[u8],
+) -> Option<DecodedEverclearSourceIntent> {
+    if topics.first() != Some(&source_sol::IntentAdded::SIGNATURE_HASH) {
+        return None;
+    }
+    let ev = source_sol::IntentAdded::decode_raw_log(topics.iter().copied(), data).ok()?;
+    if ev._intentId.is_zero() {
+        return None;
+    }
+    let receiver = b256_to_address_strict(ev._intent.receiver)?;
+    let output_asset = if ev._intent.outputAsset.is_zero() {
+        None
+    } else {
+        b256_to_address_strict(ev._intent.outputAsset)
+    };
+    Some(DecodedEverclearSourceIntent {
+        intent_id: ev._intentId,
+        receiver,
+        output_asset,
+        destinations: ev._intent.destinations,
+    })
+}
+
+/// Decodes Hyperlane source `Mailbox.DispatchId(bytes32 indexed messageId)` (`R2-B3`).
+#[must_use]
+pub fn decode_hyperlane_dispatch_id(topics: &[B256], data: &[u8]) -> Option<B256> {
+    if topics.first() != Some(&source_sol::DispatchId::SIGNATURE_HASH) {
+        return None;
+    }
+    let ev = source_sol::DispatchId::decode_raw_log(topics.iter().copied(), data).ok()?;
+    (!ev.messageId.is_zero()).then_some(ev.messageId)
+}
+
+/// Decodes Hyperlane source `SentTransferRemote(destination, recipient, amount)` (`R2-B3`).
+#[must_use]
+pub fn decode_hyperlane_sent_transfer(
+    topics: &[B256],
+    data: &[u8],
+) -> Option<(u32, Address, U256)> {
+    if topics.first() != Some(&source_sol::SentTransferRemote::SIGNATURE_HASH) {
+        return None;
+    }
+    let ev = source_sol::SentTransferRemote::decode_raw_log(topics.iter().copied(), data).ok()?;
+    let recipient = b256_to_address_strict(ev.recipient)?;
+    Some((ev.destination, recipient, ev.amount))
+}
+
+/// Decoded Superchain `L2ToL2CrossDomainMessenger.SentMessage` (`R2-B3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedSuperchainSentMessage {
+    /// Destination chain ID.
+    pub destination_chain_id: u64,
+    /// Cross-domain message nonce.
+    pub nonce: U256,
+    /// Canonical `L2ToL2CrossDomainMessenger` message hash (`keccak256(abi.encode(...))`).
+    pub message_hash: B256,
+}
+
+/// Decodes `L2ToL2CrossDomainMessenger.SentMessage` and computes canonical `messageHash` (`R2-B3`).
+#[must_use]
+pub fn decode_superchain_sent_message(
+    source_chain_id: u64,
+    topics: &[B256],
+    data: &[u8],
+) -> Option<DecodedSuperchainSentMessage> {
+    if topics.first() != Some(&l2_to_l2_sent_sol::SentMessage::SIGNATURE_HASH) {
+        return None;
+    }
+    let ev = l2_to_l2_sent_sol::SentMessage::decode_raw_log(topics.iter().copied(), data).ok()?;
+    let destination_chain_id = u64::try_from(ev.destination).ok()?;
+    let encoded = (
+        ev.destination,
+        U256::from(source_chain_id),
+        ev.messageNonce,
+        ev.sender,
+        ev.target,
+        ev.message,
+    )
+        .abi_encode();
+    let message_hash = alloy_primitives::keccak256(encoded);
+    Some(DecodedSuperchainSentMessage {
+        destination_chain_id,
+        nonce: ev.messageNonce,
+        message_hash,
+    })
+}
+
+/// Decodes `SuperchainTokenBridge.SendERC20(token, from, to, amount, destination)` (`R2-B3`).
+#[must_use]
+pub fn decode_superchain_send_erc20(
+    topics: &[B256],
+    data: &[u8],
+) -> Option<(Address, Address, U256, u64)> {
+    if topics.first() != Some(&source_sol::SendERC20::SIGNATURE_HASH) {
+        return None;
+    }
+    let ev = source_sol::SendERC20::decode_raw_log(topics.iter().copied(), data).ok()?;
+    let dest = u64::try_from(ev.destination).ok()?;
+    Some((ev.token, ev.to, ev.amount, dest))
+}
+
+/// Decodes OP Stack `CrossDomainMessenger.SentMessage` (+ optional `value` from
+/// `SentMessageExtension1`) and computes canonical V1 `msgHash` (`Hashing.hashCrossDomainMessageV1`,
+/// `R2-B3`).
+#[must_use]
+pub fn decode_op_sent_message_hash(
+    topics: &[B256],
+    data: &[u8],
+    extension_value: U256,
+) -> Option<B256> {
+    if topics.first() != Some(&source_sol::SentMessage::SIGNATURE_HASH) {
+        return None;
+    }
+    let ev = source_sol::SentMessage::decode_raw_log(topics.iter().copied(), data).ok()?;
+    let relay_calldata = source_sol::relayMessageCall {
+        _nonce: ev.messageNonce,
+        _sender: ev.sender,
+        _target: ev.target,
+        _value: extension_value,
+        _minGasLimit: ev.gasLimit,
+        _message: ev.message,
+    }
+    .abi_encode();
+    Some(alloy_primitives::keccak256(relay_calldata))
+}
+
+/// Decodes OP Stack `SentMessageExtension1(sender, value)`, returning `value` (`R2-B3`).
+#[must_use]
+pub fn decode_op_sent_message_extension(topics: &[B256], data: &[u8]) -> Option<U256> {
+    if topics.first() != Some(&source_sol::SentMessageExtension1::SIGNATURE_HASH) {
+        return None;
+    }
+    let ev =
+        source_sol::SentMessageExtension1::decode_raw_log(topics.iter().copied(), data).ok()?;
+    Some(ev.value)
 }
 
 /// Decodes ERC-20 `Transfer(from, to, value)`.

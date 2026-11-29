@@ -3,33 +3,37 @@
 //! `CrossChainSaga.tla`).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes, U256, address, b256, keccak256};
 use alloy_sol_types::{SolEvent, SolValue, sol};
 use bytes::Bytes;
 use hpm_bridge::{
-    ACROSS_V3_SPOKEPOOL_BASE, ACROSS_V3_SPOKEPOOL_ETH, ApprovePostAsyncRequest,
-    ArrivalCheckOutcome, ArrivalProtocolProbe, ArrivalScanWindow, ArrivalVerificationRequest,
-    ArrivalVerifier, BridgeAdapter, BridgeBuildParams, BridgeError, BridgeLatencyClass, BridgeMask,
-    BridgeProtocol, BridgeQuoteRequest, CCTP_V2_MESSAGE_TRANSMITTER, CCTP_V2_TOKEN_MESSENGER,
-    CanonicalVerificationStatus, CctpRelayMode, CctpTransferSpeed, ConfirmationPolicy,
-    ConfirmedDestExecutionProof, CreateSagaRequest, CrossChainSagaStore, DestReceiptStatus,
-    HyperlaneCorridorContracts, L2_TO_L2_CROSS_DOMAIN_MESSENGER_PREDEPLOY,
+    ACROSS_V3_SPOKEPOOL_BASE, ACROSS_V3_SPOKEPOOL_ETH, AcquireSubmissionClaimRequest,
+    ApprovePostAsyncRequest, ArrivalCheckOutcome, ArrivalProtocolProbe, ArrivalScanWindow,
+    ArrivalVerificationRequest, ArrivalVerifier, BridgeAdapter, BridgeBuildParams, BridgeError,
+    BridgeLatencyClass, BridgeMask, BridgeProtocol, BridgeQuoteRequest,
+    CCTP_V2_MESSAGE_TRANSMITTER, CCTP_V2_TOKEN_MESSENGER, CURRENT_SAGA_SCHEMA_VERSION,
+    CctpRelayMode, CctpTransferSpeed, ConfirmationPolicy, CreateSagaRequest, CrossChainSagaStore,
+    DestEnvelopeRef, HyperlaneCorridorContracts, L2_TO_L2_CROSS_DOMAIN_MESSENGER_PREDEPLOY,
     OP_L2_CROSS_DOMAIN_MESSENGER_PREDEPLOY, OP_L2_STANDARD_BRIDGE_PREDEPLOY,
     OP_STACK_SEVEN_DAY_CHALLENGE_SECS, ObservedDestFill, PreAsyncDecision,
     PreAsyncEligibilityChecks, PreconditionStatus, RELAY_ROUTER, RefundCheckOutcome,
     RefundSemantics, RefundVerificationRequest, ReservationCasOutcome, STARGATE_V2_USDC_BASE,
     SUPERCHAIN_TOKEN_BRIDGE_PREDEPLOY, SagaState, SourceBridgeCorrelationId, SourceBroadcastRecord,
-    SourceConfirmationRecord, StargateTransportMode, VerifiedArrival, ccip_chain_selector,
-    cctp_domain, encode_cctp_v2_receive_message, encode_cctp_v2_used_nonces,
+    StargateTransportMode, VerifiedArrival, VerifiedSourceConfirmation, canonical_wrapped_native,
+    ccip_chain_selector, cctp_domain, compute_relay_erc20_v3_data_hash,
+    encode_cctp_v2_receive_message, encode_cctp_v2_used_nonces, encode_erc20_transfer,
     evaluate_pre_async_admission, hyperlane_domain, layerzero_eid, net_chain_local_bridge_demand,
     select_best_bridge_quote, validate_arrival_request_against_saga,
 };
-use hpm_domain::{AssetId, AsyncExecutionStrategy, BoundaryId, Chain, DiagCode, ExecutionId};
+use hpm_domain::{
+    AssetId, AssetKind, AsyncExecutionStrategy, BoundaryId, Chain, DiagCode, ExecutionId,
+};
 use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, RpcError};
 use proptest::prelude::*;
+use redb::{Database as RedbDatabase, TableDefinition};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -129,6 +133,24 @@ sol! {
         uint256 amount,
         bytes extraData
     );
+
+    event V3FundsDeposited(
+        address inputToken,
+        address outputToken,
+        uint256 inputAmount,
+        uint256 outputAmount,
+        uint256 indexed destinationChainId,
+        uint32 indexed depositId,
+        uint32 quoteTimestamp,
+        uint32 fillDeadline,
+        uint32 exclusivityDeadline,
+        address indexed depositor,
+        address recipient,
+        address exclusiveRelayer,
+        bytes message
+    );
+
+    event MessageSent(bytes message);
 }
 
 mod ccip_v16_ev {
@@ -398,6 +420,7 @@ struct MockBridgeRpcState {
     block_hashes: BTreeMap<u64, B256>,
     logs: Vec<Value>,
     eth_call_responses: BTreeMap<(Address, String), String>,
+    receipts: BTreeMap<B256, Value>,
 }
 
 async fn spawn_bridge_mock_rpc(state: Arc<AsyncMutex<MockBridgeRpcState>>) -> Result<Url, String> {
@@ -473,6 +496,35 @@ fn mock_block_json(number: u64, hash: B256) -> Value {
     })
 }
 
+fn filter_mock_logs(logs: &[Value], params: &[Value]) -> Vec<Value> {
+    let filter = params.first().cloned().unwrap_or_else(|| json!({}));
+    let want_addr = filter.get("address").and_then(|v| {
+        v.as_str()
+            .map(|s| vec![s.to_ascii_lowercase()])
+            .or_else(|| {
+                v.as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_ascii_lowercase)
+                        .collect()
+                })
+            })
+    });
+    logs.iter()
+        .filter(|log| {
+            want_addr.as_ref().is_none_or(|addrs| {
+                let log_addr = log
+                    .get("address")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                addrs.contains(&log_addr)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 async fn handle_bridge_rpc_call(
     method: &str,
     params: &[Value],
@@ -509,34 +561,7 @@ async fn handle_bridge_rpc_call(
             )
         }
         "eth_getLogs" => {
-            let filter = params.first().cloned().unwrap_or_else(|| json!({}));
-            let want_addr = filter.get("address").and_then(|v| {
-                v.as_str()
-                    .map(|s| vec![s.to_ascii_lowercase()])
-                    .or_else(|| {
-                        v.as_array().map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_ascii_lowercase)
-                                .collect()
-                        })
-                    })
-            });
-            let filtered: Vec<Value> = st
-                .logs
-                .iter()
-                .filter(|log| {
-                    want_addr.as_ref().is_none_or(|addrs| {
-                        let log_addr = log
-                            .get("address")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
-                        addrs.contains(&log_addr)
-                    })
-                })
-                .cloned()
-                .collect();
+            let filtered = filter_mock_logs(&st.logs, params);
             json!({ "jsonrpc": "2.0", "id": id, "result": filtered })
         }
         "eth_call" => {
@@ -560,6 +585,18 @@ async fn handle_bridge_rpc_call(
                 .cloned()
                 .unwrap_or_else(|| format!("0x{}", "00".repeat(32)));
             json!({ "jsonrpc": "2.0", "id": id, "result": result_hex })
+        }
+        "eth_getBalance" => {
+            json!({ "jsonrpc": "2.0", "id": id, "result": "0x8ac7230489e80000" })
+        }
+        "eth_getTransactionReceipt" => {
+            let requested = params
+                .first()
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<B256>().ok())
+                .unwrap_or(B256::ZERO);
+            let res = st.receipts.get(&requested).cloned().unwrap_or(Value::Null);
+            json!({ "jsonrpc": "2.0", "id": id, "result": res })
         }
         _ => json!({
             "jsonrpc": "2.0",
@@ -594,6 +631,19 @@ fn make_rpc_log(
 fn build_bridge_erpc(chain: Chain, url: Url) -> Result<ErpcClient, RpcError> {
     let mut map = BTreeMap::new();
     map.insert(chain, url);
+    let cfg = ErpcConfig::from_endpoints(
+        map,
+        ErpcEndpointPolicy::LoopbackOrClusterInternal,
+        PathValidationMode::AllowLocalForkPath,
+    )?;
+    ErpcClient::new(cfg)
+}
+
+fn build_bridge_erpc_multi(chains: &[Chain], url: &Url) -> Result<ErpcClient, RpcError> {
+    let mut map = BTreeMap::new();
+    for &chain in chains {
+        map.insert(chain, url.clone());
+    }
     let cfg = ErpcConfig::from_endpoints(
         map,
         ErpcEndpointPolicy::LoopbackOrClusterInternal,
@@ -669,6 +719,7 @@ fn build_cctp_v2_mock_state(
             ),
         ],
         eth_call_responses: eth_calls,
+        receipts: BTreeMap::new(),
     }
 }
 
@@ -930,6 +981,7 @@ fn build_multi_bridge_fixture(finalized_offset_signed: i64) -> MultiBridgeFixtur
         block_hashes,
         logs: build_multi_bridge_logs(&ids),
         eth_call_responses: eth_calls,
+        receipts: BTreeMap::new(),
     }));
 
     MultiBridgeFixture {
@@ -1134,6 +1186,7 @@ fn finalized_mock_state(blk_num: u64, blk_hash: B256, balance: U256) -> MockBrid
         block_hashes,
         logs: Vec::new(),
         eth_call_responses,
+        receipts: BTreeMap::new(),
     }
 }
 
@@ -1287,7 +1340,13 @@ const fn relay_test_requests(
     )
 }
 
-fn relay_solver_v2_log(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test log fixture helper constructing strict Relay v2 SolverCallExecuted ERC-20 log"
+)]
+fn relay_solver_v2_erc20_log(
+    token: Address,
+    recipient: Address,
     request_id: B256,
     delivered: U256,
     blk_hash: B256,
@@ -1295,10 +1354,13 @@ fn relay_solver_v2_log(
     tx_hash: B256,
     log_idx: u64,
 ) -> Value {
+    let mut payload = Vec::with_capacity(100);
+    payload.extend_from_slice(encode_erc20_transfer(recipient, delivered).as_ref());
+    payload.extend_from_slice(request_id.as_slice());
     let solver = relay_v2_ev::SolverCallExecuted {
-        to: TEST_RECIPIENT,
-        data: AlloyBytes::copy_from_slice(request_id.as_slice()),
-        amount: delivered,
+        to: token,
+        data: AlloyBytes::from(payload),
+        amount: U256::ZERO,
     }
     .encode_log_data();
     make_rpc_log(
@@ -1310,6 +1372,86 @@ fn relay_solver_v2_log(
         tx_hash,
         log_idx,
     )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test log fixture helper constructing strict Relay v3 SolverCallExecuted ERC-20 log"
+)]
+fn relay_solver_v3_erc20_log(
+    token: Address,
+    recipient: Address,
+    request_id: B256,
+    delivered: U256,
+    blk_hash: B256,
+    blk_num: u64,
+    tx_hash: B256,
+    log_idx: u64,
+) -> Value {
+    let solver = relay_v3_ev::SolverCallExecuted {
+        to: token,
+        dataHash: compute_relay_erc20_v3_data_hash(recipient, delivered, request_id),
+        amount: U256::ZERO,
+    }
+    .encode_log_data();
+    make_rpc_log(
+        RELAY_ROUTER,
+        solver.topics(),
+        solver.data.as_ref(),
+        blk_hash,
+        blk_num,
+        tx_hash,
+        log_idx,
+    )
+}
+
+fn build_relay_router_fill_and_refund_logs(
+    request_id: B256,
+    delivered: U256,
+    blk_hash: B256,
+    blk_num: u64,
+    tx_router: B256,
+) -> [Value; 4] {
+    [
+        erc20_transfer_log(
+            RELAY_ROUTER,
+            TEST_RECIPIENT,
+            delivered,
+            blk_hash,
+            blk_num,
+            tx_router,
+            2,
+        ),
+        relay_solver_v2_erc20_log(
+            USDC_BASE,
+            TEST_RECIPIENT,
+            request_id,
+            delivered,
+            blk_hash,
+            blk_num,
+            tx_router,
+            3,
+        ),
+        erc20_transfer_log(
+            RELAY_ROUTER,
+            TEST_SENDER,
+            delivered,
+            blk_hash,
+            blk_num,
+            tx_router,
+            4,
+        ),
+        relay_solver_v2_erc20_log(
+            USDC_BASE,
+            TEST_SENDER,
+            B256::repeat_byte(0xF4),
+            delivered,
+            blk_hash,
+            blk_num,
+            tx_router,
+            5,
+        ),
+    ]
 }
 
 #[tokio::test]
@@ -1375,27 +1517,13 @@ async fn relay_fill_and_refund_reject_unrelated_erc20_transfers() {
         "unrelated ERC-20 transfer rejected for Relay refund"
     );
 
-    state.lock().await.logs.extend([
-        erc20_transfer_log(
-            RELAY_ROUTER,
-            TEST_RECIPIENT,
-            delivered,
-            blk_hash,
-            blk_num,
-            tx_router,
-            2,
-        ),
-        relay_solver_v2_log(request_id, delivered, blk_hash, blk_num, tx_router, 3),
-        erc20_transfer_log(
-            RELAY_ROUTER,
-            TEST_SENDER,
-            delivered,
-            blk_hash,
-            blk_num,
-            tx_router,
-            4,
-        ),
-    ]);
+    state
+        .lock()
+        .await
+        .logs
+        .extend(build_relay_router_fill_and_refund_logs(
+            request_id, delivered, blk_hash, blk_num, tx_router,
+        ));
     assert!(matches!(
         verifier
             .verify_arrival(&fill_req, &window)
@@ -1639,88 +1767,317 @@ fn default_corr_for(protocol: BridgeProtocol, tag: u8) -> SourceBridgeCorrelatio
     }
 }
 
-fn create_and_confirm_saga_with_corr(
-    store: &CrossChainSagaStore,
-    saga_byte: u8,
+#[derive(Clone, Copy)]
+enum ReceiptStatusHex {
+    Succeeded,
+    Reverted,
+}
+
+const fn default_src_emitter_for(protocol: BridgeProtocol) -> Address {
+    match protocol {
+        BridgeProtocol::CctpV2 => CCTP_V2_MESSAGE_TRANSMITTER,
+        _ => ACROSS_V3_SPOKEPOOL_ETH,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture builder encoding canonical source bridge receipts"
+)]
+fn encode_source_receipt_json(
     protocol: BridgeProtocol,
-    strategy: AsyncExecutionStrategy,
-    source_bridge_id: SourceBridgeCorrelationId,
-) -> Result<B256, BridgeError> {
-    let saga_id = B256::repeat_byte(saga_byte);
-    let _ = store.create_saga(CreateSagaRequest {
-        saga_id,
-        boundary_id: BoundaryId(u32::from(saga_byte)),
-        protocol,
-        strategy,
-        src_chain: Chain::EthereumMainnet,
-        dst_chain: Chain::Base,
-        sender: TEST_SENDER,
-        recipient: TEST_RECIPIENT,
-        expected_dst_asset: AssetId::erc20(Chain::Base, USDC_BASE),
-        expected_dst_emitter: default_emitter_for(protocol),
-        expected_source_bridge_id: None,
-        amount_in: U256::from(10_000_000u64),
-        min_amount_out: U256::from(9_900_000u64),
-        fill_deadline_unix_secs: 2_000,
-        sla_timeout_unix_secs: 1_500,
-        now_unix_secs: 1_000,
-    })?;
-    let _ = store.record_source_broadcasted(
-        saga_id,
-        SourceBroadcastRecord {
-            source_exec_id: ExecutionId(B256::repeat_byte(saga_byte.wrapping_add(100))),
-            approval_expires_at_unix_secs: 1_200,
-            source_nonce_lease_digest: B256::repeat_byte(saga_byte.wrapping_add(50)),
-            source_tx_hash: B256::repeat_byte(saga_byte.wrapping_add(75)),
-            now_unix_secs: 1_010,
-        },
-    )?;
-    let _ = store.record_source_confirmed(
-        saga_id,
-        SourceConfirmationRecord {
-            source_block_hash: B256::repeat_byte(saga_byte.wrapping_add(10)),
-            source_block_number: 26_514_900,
+    emitter: Address,
+    tx_hash: B256,
+    blk_hash: B256,
+    blk_num: u64,
+    corr: SourceBridgeCorrelationId,
+    dst_asset: AssetId,
+    recipient: Address,
+    status: ReceiptStatusHex,
+) -> Value {
+    let status_hex = match status {
+        ReceiptStatusHex::Succeeded => "0x1",
+        ReceiptStatusHex::Reverted => "0x0",
+    };
+    let raw_log = match (protocol, corr) {
+        (BridgeProtocol::AcrossV3, SourceBridgeCorrelationId::AcrossDepositId(dep_id)) => {
+            let out_tok = match dst_asset.kind {
+                AssetKind::Erc20(t) => t,
+                AssetKind::Native => canonical_wrapped_native(dst_asset.chain),
+            };
+            V3FundsDeposited {
+                inputToken: USDC_ETH,
+                outputToken: out_tok,
+                inputAmount: U256::from(10_000_000u64),
+                outputAmount: U256::from(9_950_000u64),
+                destinationChainId: U256::from(dst_asset.chain.chain_id().0),
+                depositId: u32::try_from(dep_id).unwrap_or(1),
+                quoteTimestamp: 1_764_370_000,
+                fillDeadline: 1_800_000_000,
+                exclusivityDeadline: 0,
+                depositor: TEST_SENDER,
+                recipient,
+                exclusiveRelayer: Address::ZERO,
+                message: AlloyBytes::new(),
+            }
+            .encode_log_data()
+        }
+        (BridgeProtocol::CctpV2, SourceBridgeCorrelationId::CctpMessageNonce(nonce)) => {
+            let mut msg = vec![0u8; 48];
+            if let Some(dst) = msg.get_mut(..4) {
+                dst.copy_from_slice(&1u32.to_be_bytes());
+            }
+            if let Some(dst) = msg.get_mut(4..8) {
+                dst.copy_from_slice(&cctp_domain(Chain::EthereumMainnet).to_be_bytes());
+            }
+            if let Some(dst) = msg.get_mut(8..12) {
+                dst.copy_from_slice(&cctp_domain(dst_asset.chain).to_be_bytes());
+            }
+            if let Some(dst) = msg.get_mut(12..44) {
+                dst.copy_from_slice(nonce.as_slice());
+            }
+            MessageSent {
+                message: AlloyBytes::from(msg),
+            }
+            .encode_log_data()
+        }
+        _ => MessageSent {
+            message: AlloyBytes::new(),
+        }
+        .encode_log_data(),
+    };
+    let log_json = make_rpc_log(
+        emitter,
+        raw_log.topics(),
+        raw_log.data.as_ref(),
+        blk_hash,
+        blk_num,
+        tx_hash,
+        0,
+    );
+    json!({
+        "transactionHash": format!("{tx_hash:#x}"),
+        "transactionIndex": "0x0",
+        "blockHash": format!("{blk_hash:#x}"),
+        "blockNumber": format!("0x{blk_num:x}"),
+        "from": format!("{TEST_SENDER:#x}"),
+        "to": format!("{emitter:#x}"),
+        "cumulativeGasUsed": "0x5208",
+        "gasUsed": "0x5208",
+        "effectiveGasPrice": "0x3b9aca00",
+        "contractAddress": Value::Null,
+        "logs": [log_json],
+        "logsBloom": format!("0x{}", "00".repeat(256)),
+        "type": "0x2",
+        "status": status_hex
+    })
+}
+
+fn encode_dest_exec_receipt_json(
+    tx_hash: B256,
+    blk_hash: B256,
+    blk_num: u64,
+    sender: Address,
+    status: ReceiptStatusHex,
+) -> Value {
+    let status_hex = match status {
+        ReceiptStatusHex::Succeeded => "0x1",
+        ReceiptStatusHex::Reverted => "0x0",
+    };
+    json!({
+        "transactionHash": format!("{tx_hash:#x}"),
+        "transactionIndex": "0x0",
+        "blockHash": format!("{blk_hash:#x}"),
+        "blockNumber": format!("0x{blk_num:x}"),
+        "from": format!("{sender:#x}"),
+        "to": format!("{TEST_RECIPIENT:#x}"),
+        "cumulativeGasUsed": "0x5208",
+        "gasUsed": "0x5208",
+        "effectiveGasPrice": "0x3b9aca00",
+        "contractAddress": Value::Null,
+        "logs": [],
+        "logsBloom": format!("0x{}", "00".repeat(256)),
+        "type": "0x2",
+        "status": status_hex
+    })
+}
+
+struct SagaTestRpc {
+    state: Arc<AsyncMutex<MockBridgeRpcState>>,
+    erpc: ErpcClient,
+}
+
+impl SagaTestRpc {
+    async fn spawn() -> Result<Self, String> {
+        let state = Arc::new(AsyncMutex::new(MockBridgeRpcState {
+            finalized_number: 70_000_000,
+            safe_number: 70_000_000,
+            block_hashes: BTreeMap::new(),
+            logs: Vec::new(),
+            eth_call_responses: BTreeMap::new(),
+            receipts: BTreeMap::new(),
+        }));
+        let url = spawn_bridge_mock_rpc(Arc::clone(&state)).await?;
+        let erpc = build_bridge_erpc_multi(&[Chain::EthereumMainnet, Chain::Base], &url)
+            .map_err(|e| e.to_string())?;
+        Ok(Self { state, erpc })
+    }
+
+    async fn register_dest_receipt(
+        &self,
+        tx_hash: B256,
+        blk_num: u64,
+        blk_hash: B256,
+        sender: Address,
+        status: ReceiptStatusHex,
+    ) {
+        let mut st = self.state.lock().await;
+        st.block_hashes.insert(blk_num, blk_hash);
+        st.receipts.insert(
+            tx_hash,
+            encode_dest_exec_receipt_json(tx_hash, blk_hash, blk_num, sender, status),
+        );
+    }
+
+    async fn confirm_existing_saga(
+        &self,
+        store: &CrossChainSagaStore,
+        saga_id: B256,
+        blk_num: u64,
+        blk_hash: B256,
+        corr: SourceBridgeCorrelationId,
+        now: u64,
+    ) -> Result<(), String> {
+        let saga = store
+            .load_saga(saga_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing saga".to_owned())?;
+        let src_tx = saga
+            .source_tx_hash
+            .ok_or_else(|| "missing source_tx_hash".to_owned())?;
+        let emitter = default_src_emitter_for(saga.protocol);
+        {
+            let mut st = self.state.lock().await;
+            st.block_hashes.insert(blk_num, blk_hash);
+            st.receipts.insert(
+                src_tx,
+                encode_source_receipt_json(
+                    saga.protocol,
+                    emitter,
+                    src_tx,
+                    blk_hash,
+                    blk_num,
+                    corr,
+                    saga.expected_dst_asset,
+                    saga.recipient,
+                    ReceiptStatusHex::Succeeded,
+                ),
+            );
+        }
+        let verifier = ArrivalVerifier::new(&self.erpc);
+        let conf = verifier
+            .verify_source_tx_confirmation(&saga, emitter, now)
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = store
+            .record_source_confirmed(&conf)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    async fn create_and_confirm_saga_with_corr(
+        &self,
+        store: &CrossChainSagaStore,
+        saga_byte: u8,
+        protocol: BridgeProtocol,
+        strategy: AsyncExecutionStrategy,
+        source_bridge_id: SourceBridgeCorrelationId,
+    ) -> Result<B256, String> {
+        let saga_id = B256::repeat_byte(saga_byte);
+        let _ = store
+            .create_saga(CreateSagaRequest {
+                saga_id,
+                boundary_id: BoundaryId(u32::from(saga_byte)),
+                protocol,
+                strategy,
+                src_chain: Chain::EthereumMainnet,
+                dst_chain: Chain::Base,
+                sender: TEST_SENDER,
+                recipient: TEST_RECIPIENT,
+                expected_dst_asset: AssetId::erc20(Chain::Base, USDC_BASE),
+                expected_dst_emitter: default_emitter_for(protocol),
+                expected_source_bridge_id: None,
+                amount_in: U256::from(10_000_000u64),
+                min_amount_out: U256::from(9_900_000u64),
+                fill_deadline_unix_secs: 2_000,
+                sla_timeout_unix_secs: 1_500,
+                now_unix_secs: 1_000,
+            })
+            .map_err(|e| e.to_string())?;
+        let _ = store
+            .record_source_broadcasted(
+                saga_id,
+                SourceBroadcastRecord {
+                    source_exec_id: ExecutionId(B256::repeat_byte(saga_byte.wrapping_add(100))),
+                    approval_expires_at_unix_secs: 1_200,
+                    source_nonce_lease_digest: B256::repeat_byte(saga_byte.wrapping_add(50)),
+                    source_tx_hash: B256::repeat_byte(saga_byte.wrapping_add(75)),
+                    now_unix_secs: 1_010,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        self.confirm_existing_saga(
+            store,
+            saga_id,
+            26_514_900u64.saturating_add(u64::from(saga_byte)),
+            B256::repeat_byte(saga_byte.wrapping_add(10)),
             source_bridge_id,
-            now_unix_secs: 1_020,
-        },
-    )?;
-    Ok(saga_id)
+            1_020,
+        )
+        .await?;
+        Ok(saga_id)
+    }
+
+    async fn create_and_confirm_saga(
+        &self,
+        store: &CrossChainSagaStore,
+        saga_byte: u8,
+        protocol: BridgeProtocol,
+        strategy: AsyncExecutionStrategy,
+    ) -> Result<B256, String> {
+        self.create_and_confirm_saga_with_corr(
+            store,
+            saga_byte,
+            protocol,
+            strategy,
+            default_corr_for(protocol, saga_byte),
+        )
+        .await
+    }
 }
 
-fn create_and_confirm_saga(
-    store: &CrossChainSagaStore,
-    saga_byte: u8,
-    protocol: BridgeProtocol,
-    strategy: AsyncExecutionStrategy,
-) -> Result<B256, BridgeError> {
-    create_and_confirm_saga_with_corr(
-        store,
-        saga_byte,
-        protocol,
-        strategy,
-        default_corr_for(protocol, saga_byte),
-    )
-}
-
-#[test]
-fn concurrent_multi_saga_global_receipt_res_cas_elects_exactly_one_winner() {
+#[tokio::test]
+async fn concurrent_multi_saga_global_receipt_res_cas_elects_exactly_one_winner() {
     let dir = TempDir::new().expect("create tempdir");
+    let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
     let store = Arc::new(
         CrossChainSagaStore::open(dir.path().join("cas_sagas.redb")).expect("open saga store"),
     );
     let contested_corr = SourceBridgeCorrelationId::AcrossDepositId(U256::from(999u64));
-    let saga_ids: Vec<B256> = (1u8..=8u8)
-        .map(|i| {
-            create_and_confirm_saga_with_corr(
+    let mut saga_ids = Vec::with_capacity(8);
+    for i in 1u8..=8u8 {
+        let sid = rpc
+            .create_and_confirm_saga_with_corr(
                 &store,
                 i,
                 BridgeProtocol::AcrossV3,
                 AsyncExecutionStrategy::ParallelPreAsync,
                 contested_corr,
             )
-            .expect("create & confirm saga")
-        })
-        .collect();
+            .await
+            .expect("create & confirm saga");
+        saga_ids.push(sid);
+    }
 
     let shared_receipt_key =
         contested_corr.canonical_receipt_key(Chain::EthereumMainnet, Chain::Base);
@@ -1806,18 +2163,21 @@ fn concurrent_multi_saga_global_receipt_res_cas_elects_exactly_one_winner() {
         .expect("all TLA+ invariants pass");
 }
 
-#[test]
-fn cctp_v2_stall_transitions_to_needs_manual_relay_and_forbids_refund() {
+#[tokio::test]
+async fn cctp_v2_stall_transitions_to_needs_manual_relay_and_forbids_refund() {
     let dir = TempDir::new().expect("create tempdir");
+    let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
     let store =
         CrossChainSagaStore::open(dir.path().join("cctp_saga.redb")).expect("open saga store");
-    let saga_id = create_and_confirm_saga(
-        &store,
-        15,
-        BridgeProtocol::CctpV2,
-        AsyncExecutionStrategy::SequentialSourceFirst,
-    )
-    .expect("create CCTP saga");
+    let saga_id = rpc
+        .create_and_confirm_saga(
+            &store,
+            15,
+            BridgeProtocol::CctpV2,
+            AsyncExecutionStrategy::SequentialSourceFirst,
+        )
+        .await
+        .expect("create CCTP saga");
 
     assert!(
         matches!(
@@ -1852,58 +2212,62 @@ fn cctp_v2_stall_transitions_to_needs_manual_relay_and_forbids_refund() {
         .expect("CCTP v2 invariants pass");
 }
 
-fn drive_reorgs_crash_and_reserve(
+async fn drive_reorgs_crash_and_reserve(
+    rpc: &SagaTestRpc,
     db_path: &std::path::Path,
-) -> Result<(CrossChainSagaStore, B256), BridgeError> {
-    let store = CrossChainSagaStore::open(db_path)?;
-    let saga_id = create_and_confirm_saga(
-        &store,
-        22,
-        BridgeProtocol::AcrossV3,
-        AsyncExecutionStrategy::ParallelPreAsync,
-    )?;
+) -> Result<(CrossChainSagaStore, B256), String> {
+    let store = CrossChainSagaStore::open(db_path).map_err(|e| e.to_string())?;
+    let saga_id = rpc
+        .create_and_confirm_saga(
+            &store,
+            22,
+            BridgeProtocol::AcrossV3,
+            AsyncExecutionStrategy::ParallelPreAsync,
+        )
+        .await?;
     // Mismatched evicted_source_block_hash MUST be rejected!
     if store
         .record_source_reorged(saga_id, B256::repeat_byte(0xFF), 1_029)
         .is_ok()
     {
-        return Err(BridgeError::IllegalSagaTransition {
-            saga_id,
-            from: SagaState::SourceConfirmed,
-            attempted: "record_source_reorged_wrong_hash",
-            detail: "expected wrong evicted_source_block_hash to fail".into(),
-        });
+        return Err("expected wrong evicted_source_block_hash to fail".to_owned());
     }
-    let _ = store.record_source_reorged(saga_id, B256::repeat_byte(32), 1_030)?;
+    let _ = store
+        .record_source_reorged(saga_id, B256::repeat_byte(32), 1_030)
+        .map_err(|e| e.to_string())?;
     let corr = default_corr_for(BridgeProtocol::AcrossV3, 22);
-    let _ = store.record_source_confirmed(
+    rpc.confirm_existing_saga(
+        &store,
         saga_id,
-        SourceConfirmationRecord {
-            source_block_hash: B256::repeat_byte(33),
-            source_block_number: 26_514_905,
-            source_bridge_id: corr,
-            now_unix_secs: 1_040,
-        },
-    )?;
+        26_514_905,
+        B256::repeat_byte(33),
+        corr,
+        1_040,
+    )
+    .await?;
 
     let receipt_key = corr.canonical_receipt_key(Chain::EthereumMainnet, Chain::Base);
     let unfin_blk = b256!("7777777777777777777777777777777777777777777777777777777777777777");
-    let _ = store.record_dest_fill_observed(
-        saga_id,
-        ObservedDestFill {
-            receipt_key,
-            source_bridge_id: corr,
-            dst_asset: AssetId::erc20(Chain::Base, USDC_BASE),
-            dst_emitter: ACROSS_V3_SPOKEPOOL_BASE,
-            dst_block_hash: unfin_blk,
-            dst_block_number: 63_457_010,
-            now_unix_secs: 1_050,
-        },
-    )?;
-    let _ = store.record_dest_reorged(saga_id, unfin_blk, 1_060)?;
+    let _ = store
+        .record_dest_fill_observed(
+            saga_id,
+            ObservedDestFill {
+                receipt_key,
+                source_bridge_id: corr,
+                dst_asset: AssetId::erc20(Chain::Base, USDC_BASE),
+                dst_emitter: ACROSS_V3_SPOKEPOOL_BASE,
+                dst_block_hash: unfin_blk,
+                dst_block_number: 63_457_010,
+                now_unix_secs: 1_050,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let _ = store
+        .record_dest_reorged(saga_id, unfin_blk, 1_060)
+        .map_err(|e| e.to_string())?;
     drop(store);
 
-    let recovered = CrossChainSagaStore::open(db_path)?;
+    let recovered = CrossChainSagaStore::open(db_path).map_err(|e| e.to_string())?;
     let arrival = VerifiedArrival {
         protocol: BridgeProtocol::AcrossV3,
         dst_chain: Chain::Base,
@@ -1918,16 +2282,20 @@ fn drive_reorgs_crash_and_reserve(
         delivered_amount: U256::from(9_950_000u64),
         recipient: TEST_RECIPIENT,
     };
-    let _ = recovered.finalize_and_reserve_credit(saga_id, &arrival, 1_100)?;
+    let _ = recovered
+        .finalize_and_reserve_credit(saga_id, &arrival, 1_100)
+        .map_err(|e| e.to_string())?;
     Ok((recovered, saga_id))
 }
 
-#[test]
-fn independent_reorgs_crash_recovery_hold_and_exact_exec_id_settlement() {
+#[tokio::test]
+async fn independent_reorgs_crash_recovery_hold_and_exact_exec_id_settlement() {
     let dir = TempDir::new().expect("create tempdir");
+    let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
     let db_path = dir.path().join("lifecycle.redb");
-    let (recovered, saga_id) =
-        drive_reorgs_crash_and_reserve(&db_path).expect("reorg + crash recovery + reservation");
+    let (recovered, saga_id) = drive_reorgs_crash_and_reserve(&rpc, &db_path)
+        .await
+        .expect("reorg + crash recovery + reservation");
 
     let active = recovered.list_active_sagas().expect("list active");
     assert_eq!(active.len(), 1, "one active saga survives restart");
@@ -1984,52 +2352,66 @@ fn independent_reorgs_crash_recovery_hold_and_exact_exec_id_settlement() {
             now_unix_secs: 1_250,
         })
         .expect("v2 approval");
+    let _claim = recovered
+        .acquire_submission_claim(AcquireSubmissionClaimRequest {
+            boundary_id: BoundaryId(22),
+            expected_exec_id: exec_v2,
+            expected_dst_chain: Chain::Base,
+            certified_debit_amount: U256::from(9_900_000u64),
+            simulation_outcome_digest: B256::repeat_byte(0xAA),
+            now_unix_secs: 1_255,
+        })
+        .expect("acquire claim");
 
-    let mk_proof = |exec: ExecutionId, amt: u64| {
-        ConfirmedDestExecutionProof::new_verified_succeeded(
-            exec,
-            U256::from(amt),
-            Chain::Base,
-            B256::repeat_byte(0xAB),
-            B256::repeat_byte(0xBC),
-            63_457_060,
-        )
-    };
+    let dest_tx = B256::repeat_byte(0xAB);
+    rpc.register_dest_receipt(
+        dest_tx,
+        63_457_060,
+        B256::repeat_byte(0xBC),
+        TEST_SENDER,
+        ReceiptStatusHex::Succeeded,
+    )
+    .await;
+    let env = [DestEnvelopeRef {
+        tx_index: 0,
+        tx_hash: dest_tx,
+        sender: TEST_SENDER,
+    }];
     assert!(
         matches!(
-            recovered.commit_post_async_settled(saga_id, &mk_proof(exec_v1, 9_900_000), 1_300),
+            recovered
+                .verify_and_commit_post_async_settled(saga_id, exec_v1, 1, &env, &rpc.erpc, 1_300)
+                .await,
             Err(BridgeError::ApprovalInvalid { .. })
         ),
         "stale exec_v1 rejected"
     );
-    assert!(
-        matches!(
-            recovered.commit_post_async_settled(saga_id, &mk_proof(exec_v2, 9_950_000), 1_300),
-            Err(BridgeError::ApprovalInvalid { .. })
-        ),
-        "mismatched spend_amt rejected"
-    );
 
     let settled = recovered
-        .commit_post_async_settled(saga_id, &mk_proof(exec_v2, 9_900_000), 1_300)
-        .expect("exact approved (exec_v2, 9_900_000) settles");
+        .verify_and_commit_post_async_settled(saga_id, exec_v2, 1, &env, &rpc.erpc, 1_300)
+        .await
+        .expect("exact approved exec_v2 settles deriving spend strictly from store");
     assert_eq!(settled.state, SagaState::Settled, "Settled");
+    assert_eq!(settled.post_async_spent, U256::from(9_900_000u64));
     recovered
         .verify_store_invariants()
         .expect("all TLA+ invariants pass");
 }
 
-#[test]
-fn b1_live_store_boundary_verification_rejects_held_expired_and_mismatched_spend() {
+#[tokio::test]
+async fn b1_live_store_boundary_verification_rejects_held_expired_and_mismatched_spend() {
     let dir = TempDir::new().expect("tempdir");
+    let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
     let store = CrossChainSagaStore::open(dir.path().join("b1.redb")).expect("open store");
-    let saga_id = create_and_confirm_saga(
-        &store,
-        31,
-        BridgeProtocol::AcrossV3,
-        AsyncExecutionStrategy::ParallelPreAsync,
-    )
-    .expect("create saga");
+    let saga_id = rpc
+        .create_and_confirm_saga(
+            &store,
+            31,
+            BridgeProtocol::AcrossV3,
+            AsyncExecutionStrategy::ParallelPreAsync,
+        )
+        .await
+        .expect("create saga");
     let corr = default_corr_for(BridgeProtocol::AcrossV3, 31);
     let arrival = VerifiedArrival {
         protocol: BridgeProtocol::AcrossV3,
@@ -2100,28 +2482,33 @@ fn b1_live_store_boundary_verification_rejects_held_expired_and_mismatched_spend
     ));
 }
 
-#[test]
-fn b2_two_legitimate_across_transfers_cannot_cross_credit_wrong_saga() {
+#[tokio::test]
+async fn b2_two_legitimate_across_transfers_cannot_cross_credit_wrong_saga() {
     let dir = TempDir::new().expect("tempdir");
+    let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
     let store = CrossChainSagaStore::open(dir.path().join("b2.redb")).expect("open store");
     let corr1 = SourceBridgeCorrelationId::AcrossDepositId(U256::from(1_001u64));
     let corr2 = SourceBridgeCorrelationId::AcrossDepositId(U256::from(1_002u64));
-    let saga1 = create_and_confirm_saga_with_corr(
-        &store,
-        41,
-        BridgeProtocol::AcrossV3,
-        AsyncExecutionStrategy::ParallelPreAsync,
-        corr1,
-    )
-    .expect("saga1");
-    let saga2 = create_and_confirm_saga_with_corr(
-        &store,
-        42,
-        BridgeProtocol::AcrossV3,
-        AsyncExecutionStrategy::ParallelPreAsync,
-        corr2,
-    )
-    .expect("saga2");
+    let saga1 = rpc
+        .create_and_confirm_saga_with_corr(
+            &store,
+            41,
+            BridgeProtocol::AcrossV3,
+            AsyncExecutionStrategy::ParallelPreAsync,
+            corr1,
+        )
+        .await
+        .expect("saga1");
+    let saga2 = rpc
+        .create_and_confirm_saga_with_corr(
+            &store,
+            42,
+            BridgeProtocol::AcrossV3,
+            AsyncExecutionStrategy::ParallelPreAsync,
+            corr2,
+        )
+        .await
+        .expect("saga2");
 
     // Probe for Transfer #1 fails validate_arrival_request_against_saga on Saga #2!
     let saga2_rec = store.load_saga(saga2).expect("load").expect("exists");
@@ -2189,19 +2576,22 @@ fn b2_two_legitimate_across_transfers_cannot_cross_credit_wrong_saga() {
     store.verify_store_invariants().expect("invariants pass");
 }
 
-#[test]
-fn m2_settlement_requires_succeeded_canonical_verified_proof() {
-    let dir = TempDir::new().expect("tempdir");
-    let store = CrossChainSagaStore::open(dir.path().join("m2.redb")).expect("open store");
-    let saga_id = create_and_confirm_saga(
-        &store,
-        51,
-        BridgeProtocol::AcrossV3,
-        AsyncExecutionStrategy::ParallelPreAsync,
-    )
-    .expect("create saga");
+async fn setup_m2_approved_saga(
+    rpc: &SagaTestRpc,
+    store: &CrossChainSagaStore,
+    arrival_block: u64,
+    exec_id: ExecutionId,
+    spend: U256,
+) -> Result<B256, String> {
+    let saga_id = rpc
+        .create_and_confirm_saga(
+            store,
+            51,
+            BridgeProtocol::AcrossV3,
+            AsyncExecutionStrategy::ParallelPreAsync,
+        )
+        .await?;
     let corr = default_corr_for(BridgeProtocol::AcrossV3, 51);
-    let arrival_block = 63_460_000u64;
     let arrival = VerifiedArrival {
         protocol: BridgeProtocol::AcrossV3,
         dst_chain: Chain::Base,
@@ -2218,9 +2608,7 @@ fn m2_settlement_requires_succeeded_canonical_verified_proof() {
     };
     let _ = store
         .finalize_and_reserve_credit(saga_id, &arrival, 1_100)
-        .expect("reserve");
-    let exec_id = ExecutionId(B256::repeat_byte(0xE3));
-    let spend = U256::from(9_900_000u64);
+        .map_err(|e| e.to_string())?;
     let _ = store
         .approve_post_async(ApprovePostAsyncRequest {
             saga_id,
@@ -2229,54 +2617,105 @@ fn m2_settlement_requires_succeeded_canonical_verified_proof() {
             expires_at_unix_secs: 1_500,
             now_unix_secs: 1_110,
         })
-        .expect("approve");
+        .map_err(|e| e.to_string())?;
+    Ok(saga_id)
+}
 
-    let base_ok = ConfirmedDestExecutionProof::new_verified_succeeded(
-        exec_id,
-        spend,
-        Chain::Base,
+#[tokio::test]
+async fn m2_settlement_requires_live_rpc_succeeded_canonical_envelopes_and_claim() {
+    let dir = TempDir::new().expect("tempdir");
+    let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
+    let store = CrossChainSagaStore::open(dir.path().join("m2.redb")).expect("open store");
+    let arrival_block = 63_460_000u64;
+    let exec_id = ExecutionId(B256::repeat_byte(0xE3));
+    let spend = U256::from(9_900_000u64);
+    let saga_id = setup_m2_approved_saga(&rpc, &store, arrival_block, exec_id, spend)
+        .await
+        .expect("setup approved saga");
+
+    let (tx_ok, tx_rev, tx_pre) = (
         B256::repeat_byte(0xC2),
-        B256::repeat_byte(0xD2),
-        arrival_block + 5,
+        B256::repeat_byte(0xC3),
+        B256::repeat_byte(0xC4),
     );
-    let reverted = ConfirmedDestExecutionProof {
-        receipt_status: DestReceiptStatus::Reverted,
-        ..base_ok
-    };
-    let unverified = ConfirmedDestExecutionProof {
-        canonical_status: CanonicalVerificationStatus::Unverified,
-        ..base_ok
-    };
-    let bad_digest = ConfirmedDestExecutionProof {
-        journal_confirmation_digest: B256::repeat_byte(0xFF),
-        ..base_ok
-    };
-    let wrong_chain = ConfirmedDestExecutionProof::new_verified_succeeded(
-        exec_id,
-        spend,
-        Chain::Optimism,
-        B256::repeat_byte(0xC2),
-        B256::repeat_byte(0xD2),
+    rpc.register_dest_receipt(
+        tx_ok,
         arrival_block + 5,
-    );
-    let pre_arrival = ConfirmedDestExecutionProof::new_verified_succeeded(
-        exec_id,
-        spend,
-        Chain::Base,
-        B256::repeat_byte(0xC2),
         B256::repeat_byte(0xD2),
+        TEST_SENDER,
+        ReceiptStatusHex::Succeeded,
+    )
+    .await;
+    rpc.register_dest_receipt(
+        tx_rev,
+        arrival_block + 6,
+        B256::repeat_byte(0xD3),
+        TEST_SENDER,
+        ReceiptStatusHex::Reverted,
+    )
+    .await;
+    rpc.register_dest_receipt(
+        tx_pre,
         arrival_block - 1,
+        B256::repeat_byte(0xD4),
+        TEST_SENDER,
+        ReceiptStatusHex::Succeeded,
+    )
+    .await;
+
+    let ok_env = [DestEnvelopeRef {
+        tx_index: 0,
+        tx_hash: tx_ok,
+        sender: TEST_SENDER,
+    }];
+    assert!(
+        store
+            .verify_and_commit_post_async_settled(saga_id, exec_id, 1, &ok_env, &rpc.erpc, 1_200)
+            .await
+            .is_err(),
+        "settlement without active submission claim rejected"
     );
-    for bad in [reverted, unverified, bad_digest, wrong_chain, pre_arrival] {
-        assert!(matches!(
-            store.commit_post_async_settled(saga_id, &bad, 1_200),
-            Err(BridgeError::ApprovalInvalid { .. })
-        ));
+    let _claim = store
+        .acquire_submission_claim(AcquireSubmissionClaimRequest {
+            boundary_id: BoundaryId(51),
+            expected_exec_id: exec_id,
+            expected_dst_chain: Chain::Base,
+            certified_debit_amount: spend,
+            simulation_outcome_digest: B256::repeat_byte(0x77),
+            now_unix_secs: 1_120,
+        })
+        .expect("acquire claim");
+
+    let mk_env = |tx_hash, sender| {
+        vec![DestEnvelopeRef {
+            tx_index: 0,
+            tx_hash,
+            sender,
+        }]
+    };
+    for (total, envs) in [
+        (1u32, mk_env(tx_rev, TEST_SENDER)),
+        (1u32, mk_env(tx_pre, TEST_SENDER)),
+        (1u32, mk_env(tx_ok, TEST_RECIPIENT)),
+        (2u32, ok_env.to_vec()),
+    ] {
+        assert!(
+            store
+                .verify_and_commit_post_async_settled(
+                    saga_id, exec_id, total, &envs, &rpc.erpc, 1_200,
+                )
+                .await
+                .is_err(),
+            "bad settlement envelope set must fail closed"
+        );
     }
+
     let settled = store
-        .commit_post_async_settled(saga_id, &base_ok, 1_200)
-        .expect("verified succeeded canonical proof settles");
+        .verify_and_commit_post_async_settled(saga_id, exec_id, 1, &ok_env, &rpc.erpc, 1_200)
+        .await
+        .expect("verified succeeded canonical receipt settles");
     assert_eq!(settled.state, SagaState::Settled);
+    assert_eq!(settled.post_async_spent, spend);
     assert_eq!(settled.post_async_block_number, Some(arrival_block + 5));
 }
 
@@ -2613,12 +3052,6 @@ async fn codex_p1_3_relay_concurrent_transfers_isolated_by_request_id() {
     let delivered = U256::from(1_500_000_000u64);
 
     let mut st = finalized_mock_state(blk_num, blk_hash, delivered);
-    let v2_call = relay_v2_ev::SolverCallExecuted {
-        to: TEST_RECIPIENT,
-        data: AlloyBytes::copy_from_slice(req_id_1.as_slice()),
-        amount: delivered,
-    }
-    .encode_log_data();
     st.logs.extend([
         erc20_transfer_log(
             RELAY_ROUTER,
@@ -2629,10 +3062,11 @@ async fn codex_p1_3_relay_concurrent_transfers_isolated_by_request_id() {
             tx1,
             0,
         ),
-        make_rpc_log(
-            RELAY_ROUTER,
-            v2_call.topics(),
-            v2_call.data.as_ref(),
+        relay_solver_v2_erc20_log(
+            USDC_BASE,
+            TEST_RECIPIENT,
+            req_id_1,
+            delivered,
             blk_hash,
             blk_num,
             tx1,
@@ -2667,13 +3101,7 @@ async fn codex_p1_3_relay_concurrent_transfers_isolated_by_request_id() {
         "concurrent Relay transfer 1 MUST NOT credit saga 2"
     );
 
-    // Once Transfer #2 lands with v3 SolverCallExecuted(dataHash == req_id_2), probe2 finalizes!
-    let v3_call = relay_v3_ev::SolverCallExecuted {
-        to: TEST_RECIPIENT,
-        dataHash: req_id_2,
-        amount: delivered,
-    }
-    .encode_log_data();
+    // Once Transfer #2 lands with v3 SolverCallExecuted(dataHash == keccak256(transfer || req_id_2)), probe2 finalizes!
     state.lock().await.logs.extend([
         erc20_transfer_log(
             RELAY_ROUTER,
@@ -2684,10 +3112,11 @@ async fn codex_p1_3_relay_concurrent_transfers_isolated_by_request_id() {
             tx2,
             2,
         ),
-        make_rpc_log(
-            RELAY_ROUTER,
-            v3_call.topics(),
-            v3_call.data.as_ref(),
+        relay_solver_v3_erc20_log(
+            USDC_BASE,
+            TEST_RECIPIENT,
+            req_id_2,
+            delivered,
             blk_hash,
             blk_num,
             tx2,
@@ -2700,26 +3129,742 @@ async fn codex_p1_3_relay_concurrent_transfers_isolated_by_request_id() {
     ));
 }
 
+async fn assert_across_native_enforces_canonical_weth9(
+    rpc: &SagaTestRpc,
+    verifier: &ArrivalVerifier<'_>,
+) -> Result<(), String> {
+    let (fill_blk, fill_hash, fill_tx) = (
+        63_700_000u64,
+        B256::repeat_byte(0x91),
+        B256::repeat_byte(0x92),
+    );
+    let delivered = U256::from(1_000_000_000_000_000_000u128);
+    let wrong_tok_fill = encode_across_filled_relay(U256::from(888u64), delivered);
+    {
+        let mut st = rpc.state.lock().await;
+        st.block_hashes.insert(fill_blk, fill_hash);
+        st.block_hashes.insert(70_000_000, B256::repeat_byte(0x99));
+        st.logs.push(make_rpc_log(
+            ACROSS_V3_SPOKEPOOL_BASE,
+            wrong_tok_fill.topics(),
+            wrong_tok_fill.data.as_ref(),
+            fill_hash,
+            fill_blk,
+            fill_tx,
+            0,
+        ));
+    }
+    let native_req = ArrivalVerificationRequest {
+        src_chain: Chain::EthereumMainnet,
+        dst_chain: Chain::Base,
+        dst_asset: AssetId::native(Chain::Base),
+        recipient: TEST_RECIPIENT,
+        min_amount_out: delivered,
+        probe: ArrivalProtocolProbe::AcrossV3 {
+            spoke_pool: ACROSS_V3_SPOKEPOOL_BASE,
+            deposit_id: U256::from(888u64),
+        },
+    };
+    let window = ArrivalScanWindow {
+        from_block: fill_blk,
+        to_block: fill_blk + 5,
+        policy: ConfirmationPolicy::Finalized,
+    };
+    let wrong_res = verifier.verify_arrival(&native_req, &window).await;
+    if !matches!(
+        wrong_res,
+        Err(BridgeError::ArrivalVerificationFailed {
+            protocol: BridgeProtocol::AcrossV3,
+            ..
+        })
+    ) {
+        return Err(format!(
+            "expected ArrivalVerificationFailed for USDC fill on native asset, got {wrong_res:?}"
+        ));
+    }
+
+    let weth_fill = FilledRelay {
+        inputToken: canonical_wrapped_native(Chain::EthereumMainnet).into_word(),
+        outputToken: canonical_wrapped_native(Chain::Base).into_word(),
+        inputAmount: delivered,
+        outputAmount: delivered,
+        repaymentChainId: U256::from(1u64),
+        originChainId: U256::from(1u64),
+        depositId: U256::from(888u64),
+        fillDeadline: 1_800_000_000,
+        exclusivityDeadline: 0,
+        exclusiveRelayer: B256::ZERO,
+        relayer: TEST_SENDER.into_word(),
+        depositor: TEST_SENDER.into_word(),
+        recipient: TEST_RECIPIENT.into_word(),
+        messageHash: B256::ZERO,
+        relayExecutionInfo: TestRelayExecInfo {
+            updatedRecipient: B256::ZERO,
+            updatedMessageHash: B256::ZERO,
+            updatedOutputAmount: U256::ZERO,
+            fillType: 0,
+        },
+    }
+    .encode_log_data();
+    {
+        let mut st = rpc.state.lock().await;
+        st.logs.clear();
+        st.logs.push(make_rpc_log(
+            ACROSS_V3_SPOKEPOOL_BASE,
+            weth_fill.topics(),
+            weth_fill.data.as_ref(),
+            fill_hash,
+            fill_blk,
+            B256::repeat_byte(0x93),
+            1,
+        ));
+    }
+    match verifier
+        .verify_arrival(&native_req, &window)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        ArrivalCheckOutcome::Finalized(_) => Ok(()),
+        other => Err(format!(
+            "expected Finalized for canonical WETH9 fill, got {other:?}"
+        )),
+    }
+}
+
+#[tokio::test]
+async fn r2_b3_source_confirmation_rejects_reverted_wrong_emitter_and_across_native_wrong_token() {
+    let dir = TempDir::new().expect("tempdir");
+    let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
+    let store = CrossChainSagaStore::open(dir.path().join("r2_b3.redb")).expect("open store");
+    let (saga_id, src_tx, blk_num, blk_hash) = (
+        B256::repeat_byte(0x88),
+        B256::repeat_byte(0x89),
+        26_600_000u64,
+        B256::repeat_byte(0x8A),
+    );
+    let corr = SourceBridgeCorrelationId::AcrossDepositId(U256::from(888u64));
+    let _ = store
+        .create_saga(CreateSagaRequest {
+            saga_id,
+            boundary_id: BoundaryId(88),
+            protocol: BridgeProtocol::AcrossV3,
+            strategy: AsyncExecutionStrategy::ParallelPreAsync,
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            sender: TEST_SENDER,
+            recipient: TEST_RECIPIENT,
+            expected_dst_asset: AssetId::erc20(Chain::Base, USDC_BASE),
+            expected_dst_emitter: ACROSS_V3_SPOKEPOOL_BASE,
+            expected_source_bridge_id: None,
+            amount_in: U256::from(10_000_000u64),
+            min_amount_out: U256::from(9_900_000u64),
+            fill_deadline_unix_secs: 2_000,
+            sla_timeout_unix_secs: 1_500,
+            now_unix_secs: 1_000,
+        })
+        .expect("create saga");
+    let saga = store
+        .record_source_broadcasted(
+            saga_id,
+            SourceBroadcastRecord {
+                source_exec_id: ExecutionId(B256::repeat_byte(0x8B)),
+                approval_expires_at_unix_secs: 1_200,
+                source_nonce_lease_digest: B256::repeat_byte(0x8C),
+                source_tx_hash: src_tx,
+                now_unix_secs: 1_010,
+            },
+        )
+        .expect("broadcast");
+    let verifier = ArrivalVerifier::new(&rpc.erpc);
+
+    {
+        let mut st = rpc.state.lock().await;
+        st.block_hashes.insert(blk_num, blk_hash);
+        st.receipts.insert(
+            src_tx,
+            encode_source_receipt_json(
+                BridgeProtocol::AcrossV3,
+                ACROSS_V3_SPOKEPOOL_ETH,
+                src_tx,
+                blk_hash,
+                blk_num,
+                corr,
+                AssetId::erc20(Chain::Base, USDC_BASE),
+                TEST_RECIPIENT,
+                ReceiptStatusHex::Reverted,
+            ),
+        );
+    }
+    assert!(
+        verifier
+            .verify_source_tx_confirmation(&saga, ACROSS_V3_SPOKEPOOL_ETH, 1_020)
+            .await
+            .is_err(),
+        "reverted source receipt MUST fail closed"
+    );
+
+    rpc.state.lock().await.receipts.insert(
+        src_tx,
+        encode_source_receipt_json(
+            BridgeProtocol::AcrossV3,
+            address!("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+            src_tx,
+            blk_hash,
+            blk_num,
+            corr,
+            AssetId::erc20(Chain::Base, USDC_BASE),
+            TEST_RECIPIENT,
+            ReceiptStatusHex::Succeeded,
+        ),
+    );
+    assert!(
+        verifier
+            .verify_source_tx_confirmation(&saga, ACROSS_V3_SPOKEPOOL_ETH, 1_020)
+            .await
+            .is_err(),
+        "wrong source emitter MUST fail closed"
+    );
+
+    assert_across_native_enforces_canonical_weth9(&rpc, &verifier)
+        .await
+        .expect("Across native WETH9 check");
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture builder assembling batched and arbitrary-byte Relay logs"
+)]
+fn build_r2_m2_relay_state(
+    blk_num: u64,
+    blk_hash: B256,
+    req_garbage: B256,
+    req_a: B256,
+    req_b: B256,
+    req_native: B256,
+    amt_a: U256,
+    amt_b: U256,
+    native_amt: U256,
+) -> MockBridgeRpcState {
+    let (tx_garbage, tx_batched, tx_native) = (
+        B256::repeat_byte(0xF1),
+        B256::repeat_byte(0xF2),
+        B256::repeat_byte(0xF3),
+    );
+    let mut st = finalized_mock_state(blk_num, blk_hash, amt_b);
+    let mut bogus_data = vec![0xde, 0xad, 0xbe, 0xef];
+    bogus_data.extend_from_slice(req_garbage.as_slice());
+    let bogus_solver = relay_v2_ev::SolverCallExecuted {
+        to: USDC_BASE,
+        data: AlloyBytes::from(bogus_data),
+        amount: U256::ZERO,
+    }
+    .encode_log_data();
+    let native_v3 = relay_v3_ev::SolverCallExecuted {
+        to: TEST_RECIPIENT,
+        dataHash: keccak256(req_native.as_slice()),
+        amount: native_amt,
+    }
+    .encode_log_data();
+    st.logs.extend([
+        erc20_transfer_log(
+            RELAY_ROUTER,
+            TEST_RECIPIENT,
+            amt_a,
+            blk_hash,
+            blk_num,
+            tx_garbage,
+            0,
+        ),
+        make_rpc_log(
+            RELAY_ROUTER,
+            bogus_solver.topics(),
+            bogus_solver.data.as_ref(),
+            blk_hash,
+            blk_num,
+            tx_garbage,
+            1,
+        ),
+        erc20_transfer_log(
+            RELAY_ROUTER,
+            TEST_RECIPIENT,
+            amt_a,
+            blk_hash,
+            blk_num,
+            tx_batched,
+            2,
+        ),
+        relay_solver_v2_erc20_log(
+            USDC_BASE,
+            TEST_RECIPIENT,
+            req_a,
+            amt_a,
+            blk_hash,
+            blk_num,
+            tx_batched,
+            3,
+        ),
+        erc20_transfer_log(
+            RELAY_ROUTER,
+            TEST_RECIPIENT,
+            amt_b,
+            blk_hash,
+            blk_num,
+            tx_batched,
+            4,
+        ),
+        relay_solver_v2_erc20_log(
+            USDC_BASE,
+            TEST_RECIPIENT,
+            req_b,
+            amt_b,
+            blk_hash,
+            blk_num,
+            tx_batched,
+            5,
+        ),
+        make_rpc_log(
+            RELAY_ROUTER,
+            native_v3.topics(),
+            native_v3.data.as_ref(),
+            blk_hash,
+            blk_num,
+            tx_native,
+            6,
+        ),
+    ]);
+    st
+}
+
+#[tokio::test]
+async fn r2_m2_relay_strict_decoding_isolates_same_tx_fills_and_rejects_arbitrary_bytes() {
+    let (blk_num, blk_hash) = (3_700u64, B256::repeat_byte(0xAF));
+    let (req_garbage, req_a, req_b, req_native) = (
+        B256::repeat_byte(0x41),
+        B256::repeat_byte(0x42),
+        B256::repeat_byte(0x43),
+        B256::repeat_byte(0x44),
+    );
+    let (amt_a, amt_b) = (U256::from(1_000_000u64), U256::from(2_500_000u64));
+    let native_amt = U256::from(500_000_000_000_000_000u64);
+    let st = build_r2_m2_relay_state(
+        blk_num,
+        blk_hash,
+        req_garbage,
+        req_a,
+        req_b,
+        req_native,
+        amt_a,
+        amt_b,
+        native_amt,
+    );
+
+    let url = spawn_bridge_mock_rpc(Arc::new(AsyncMutex::new(st)))
+        .await
+        .expect("spawn RPC");
+    let erpc = build_bridge_erpc(Chain::Base, url).expect("erpc");
+    let verifier = ArrivalVerifier::new(&erpc);
+    let window = ArrivalScanWindow {
+        from_block: blk_num,
+        to_block: blk_num + 5,
+        policy: ConfirmationPolicy::Finalized,
+    };
+
+    let (probe_garbage, _) = relay_test_requests(amt_a, req_garbage);
+    assert_eq!(
+        verifier
+            .verify_arrival(&probe_garbage, &window)
+            .await
+            .expect("garbage"),
+        ArrivalCheckOutcome::Pending,
+        "arbitrary 32-byte substring inside SolverCallExecuted MUST be rejected"
+    );
+
+    let (probe_a, _) = relay_test_requests(amt_a, req_a);
+    let (probe_b, _) = relay_test_requests(amt_b, req_b);
+    assert!(matches!(
+        verifier.verify_arrival(&probe_a, &window).await.expect("a"),
+        ArrivalCheckOutcome::Finalized(VerifiedArrival { delivered_amount, .. }) if delivered_amount == amt_a
+    ));
+    assert!(matches!(
+        verifier.verify_arrival(&probe_b, &window).await.expect("b"),
+        ArrivalCheckOutcome::Finalized(VerifiedArrival { delivered_amount, .. }) if delivered_amount == amt_b
+    ));
+
+    let native_probe = ArrivalVerificationRequest {
+        src_chain: Chain::EthereumMainnet,
+        dst_chain: Chain::Base,
+        dst_asset: AssetId::native(Chain::Base),
+        recipient: TEST_RECIPIENT,
+        min_amount_out: native_amt,
+        probe: ArrivalProtocolProbe::Relay {
+            dst_router: RELAY_ROUTER,
+            request_id: req_native,
+        },
+    };
+    assert!(matches!(
+        verifier
+            .verify_arrival(&native_probe, &window)
+            .await
+            .expect("native v3"),
+        ArrivalCheckOutcome::Finalized(VerifiedArrival { delivered_amount, .. }) if delivered_amount == native_amt
+    ));
+}
+
+fn inject_legacy_v1_saga_row(
+    db_path: &std::path::Path,
+    saga_id: B256,
+    src_tx: B256,
+    src_blk: B256,
+) -> Result<(), String> {
+    const SAGAS_TBL: TableDefinition<'_, &[u8; 32], &[u8]> = TableDefinition::new("bridge_sagas");
+    let legacy_json = json!({
+        "saga_id": saga_id,
+        "boundary_id": 77u32,
+        "protocol": "across_v3",
+        "strategy": "parallel_pre_async",
+        "src_chain": Chain::EthereumMainnet,
+        "dst_chain": Chain::Base,
+        "sender": TEST_SENDER,
+        "recipient": TEST_RECIPIENT,
+        "amount_in": "0x989680",
+        "min_amount_out": "0x970fe0",
+        "fill_deadline_unix_secs": 2_000u64,
+        "sla_timeout_unix_secs": 1_500u64,
+        "state": "source_confirmed",
+        "source_exec_id": B256::repeat_byte(0x71),
+        "source_approval_expires_at": 1_200u64,
+        "source_nonce_lease_digest": B256::repeat_byte(0x72),
+        "source_tx_hash": src_tx,
+        "source_block_hash": src_blk,
+        "source_block_number": 26_550_000u64,
+        "observed_receipt_key": Value::Null,
+        "observed_dst_block_hash": Value::Null,
+        "observed_dst_block_number": Value::Null,
+        "reserved_receipt_key": Value::Null,
+        "dst_tx_hash": Value::Null,
+        "dst_block_hash": Value::Null,
+        "dst_block_number": Value::Null,
+        "verified_delivered_amount": "0x0",
+        "reserve_count": 0u32,
+        "post_async_approval": Value::Null,
+        "post_async_approval_version": 0u64,
+        "post_async_spent": "0x0",
+        "post_async_tx_hash": Value::Null,
+        "refund_tx_hash": Value::Null,
+        "pre_async_executed": false,
+        "status_note": Value::Null,
+        "created_at_unix_secs": 1_000u64,
+        "updated_at_unix_secs": 1_020u64
+    });
+    let db = RedbDatabase::open(db_path).map_err(|e| e.to_string())?;
+    let wtxn = db.begin_write().map_err(|e| e.to_string())?;
+    {
+        let mut tbl = wtxn.open_table(SAGAS_TBL).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec(&legacy_json).map_err(|e| e.to_string())?;
+        let _ = tbl
+            .insert(&saga_id.0, bytes.as_slice())
+            .map_err(|e| e.to_string())?;
+    }
+    wtxn.commit().map_err(|e| e.to_string())
+}
+
+#[tokio::test]
+async fn r2_m10_legacy_v1_saga_row_never_bricks_scans_fails_closed_and_migrates_via_source_receipt()
+{
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("r2_m10_legacy_saga.redb");
+    let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
+    let (saga_id, src_tx, src_blk) = (
+        B256::repeat_byte(0x77),
+        B256::repeat_byte(0x78),
+        B256::repeat_byte(0x79),
+    );
+    let corr = SourceBridgeCorrelationId::AcrossDepositId(U256::from(777u64));
+    let dst_asset = AssetId::erc20(Chain::Base, USDC_BASE);
+
+    drop(CrossChainSagaStore::open(&db_path).expect("init tables"));
+    inject_legacy_v1_saga_row(&db_path, saga_id, src_tx, src_blk).expect("inject v1 row");
+
+    let store = CrossChainSagaStore::open(&db_path).expect("reopen with v1 row");
+    // 1. Table scans and load_saga NEVER brick on legacy v1 rows!
+    let active = store
+        .list_active_sagas()
+        .expect("list_active_sagas succeeds");
+    assert_eq!(active.len(), 1);
+    let legacy = store.load_saga(saga_id).expect("load").expect("exists");
+    assert_eq!(legacy.schema_version, 0);
+    assert!(legacy.needs_reverification());
+
+    // 2. Arrival credit reservation FAILS CLOSED with LegacySagaNeedsReverification!
+    let arrival = VerifiedArrival {
+        protocol: BridgeProtocol::AcrossV3,
+        dst_chain: Chain::Base,
+        dst_asset,
+        dst_emitter: ACROSS_V3_SPOKEPOOL_BASE,
+        source_bridge_id: corr,
+        receipt_key: corr.canonical_receipt_key(Chain::EthereumMainnet, Chain::Base),
+        dst_tx_hash: B256::repeat_byte(0x7A),
+        dst_log_index: 0,
+        dst_block_hash: B256::repeat_byte(0x7B),
+        dst_block_number: 63_800_000,
+        delivered_amount: U256::from(9_950_000u64),
+        recipient: TEST_RECIPIENT,
+    };
+    assert!(matches!(
+        store.finalize_and_reserve_credit(saga_id, &arrival, 1_100),
+        Err(BridgeError::LegacySagaNeedsReverification { saga_id: sid }) if sid == saga_id
+    ));
+
+    // 3. Re-verify legacy saga against canonical onchain source receipt -> upgrades cleanly to v2!
+    {
+        let mut st = rpc.state.lock().await;
+        st.block_hashes.insert(26_550_000, src_blk);
+        st.receipts.insert(
+            src_tx,
+            encode_source_receipt_json(
+                BridgeProtocol::AcrossV3,
+                ACROSS_V3_SPOKEPOOL_ETH,
+                src_tx,
+                src_blk,
+                26_550_000,
+                corr,
+                dst_asset,
+                TEST_RECIPIENT,
+                ReceiptStatusHex::Succeeded,
+            ),
+        );
+    }
+    let verifier = ArrivalVerifier::new(&rpc.erpc);
+    let verified_src = verifier
+        .verify_legacy_source_tx_confirmation(
+            &legacy,
+            ACROSS_V3_SPOKEPOOL_ETH,
+            dst_asset,
+            ACROSS_V3_SPOKEPOOL_BASE,
+            1_050,
+        )
+        .await
+        .expect("legacy source receipt verifies");
+    let migrated = store
+        .reverify_legacy_saga_from_source(&verified_src)
+        .expect("migrates cleanly to v2");
+    assert_eq!(migrated.schema_version, CURRENT_SAGA_SCHEMA_VERSION);
+    assert!(!migrated.needs_reverification());
+    assert!(matches!(
+        store
+            .finalize_and_reserve_credit(saga_id, &arrival, 1_110)
+            .expect("migrated saga reserves cleanly"),
+        ReservationCasOutcome::Reserved(_)
+    ));
+    store.verify_store_invariants().expect("invariants pass");
+}
+
+struct PropRpcCache {
+    rt: tokio::runtime::Runtime,
+    erpc: ErpcClient,
+    s1_initial: VerifiedSourceConfirmation,
+    s1_reorg: VerifiedSourceConfirmation,
+    s2_initial: VerifiedSourceConfirmation,
+    s2_reorg: VerifiedSourceConfirmation,
+}
+
+async fn mint_prop_source_pair(
+    rpc: &SagaTestRpc,
+    tmp: &CrossChainSagaStore,
+    tag: u8,
+    proto: BridgeProtocol,
+    strat: AsyncExecutionStrategy,
+) -> Result<(VerifiedSourceConfirmation, VerifiedSourceConfirmation), String> {
+    let sid = B256::repeat_byte(tag);
+    let corr = default_corr_for(proto, tag);
+    let src_tx = B256::repeat_byte(tag.wrapping_add(75));
+    let emitter = default_src_emitter_for(proto);
+    let _ = tmp
+        .create_saga(CreateSagaRequest {
+            saga_id: sid,
+            boundary_id: BoundaryId(u32::from(tag)),
+            protocol: proto,
+            strategy: strat,
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            sender: TEST_SENDER,
+            recipient: TEST_RECIPIENT,
+            expected_dst_asset: AssetId::erc20(Chain::Base, USDC_BASE),
+            expected_dst_emitter: default_emitter_for(proto),
+            expected_source_bridge_id: None,
+            amount_in: U256::from(10_000_000u64),
+            min_amount_out: U256::from(9_900_000u64),
+            fill_deadline_unix_secs: 2_000,
+            sla_timeout_unix_secs: 1_500,
+            now_unix_secs: 1_000,
+        })
+        .map_err(|e| e.to_string())?;
+    let saga = tmp
+        .record_source_broadcasted(
+            sid,
+            SourceBroadcastRecord {
+                source_exec_id: ExecutionId(B256::repeat_byte(tag.wrapping_add(100))),
+                approval_expires_at_unix_secs: 1_200,
+                source_nonce_lease_digest: B256::repeat_byte(tag.wrapping_add(50)),
+                source_tx_hash: src_tx,
+                now_unix_secs: 1_010,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let verifier = ArrivalVerifier::new(&rpc.erpc);
+    let mint_at = async |blk: u64, hash: B256, now: u64| {
+        {
+            let mut st = rpc.state.lock().await;
+            st.block_hashes.insert(blk, hash);
+            st.receipts.insert(
+                src_tx,
+                encode_source_receipt_json(
+                    proto,
+                    emitter,
+                    src_tx,
+                    hash,
+                    blk,
+                    corr,
+                    AssetId::erc20(Chain::Base, USDC_BASE),
+                    TEST_RECIPIENT,
+                    ReceiptStatusHex::Succeeded,
+                ),
+            );
+        }
+        verifier
+            .verify_source_tx_confirmation(&saga, emitter, now)
+            .await
+            .map_err(|e| e.to_string())
+    };
+    let init_c = mint_at(
+        26_514_900u64.saturating_add(u64::from(tag)),
+        B256::repeat_byte(tag.wrapping_add(10)),
+        1_020,
+    )
+    .await?;
+    let reorg_c = mint_at(
+        26_515_000u64.saturating_add(u64::from(tag)),
+        B256::repeat_byte(0x12u8.wrapping_add(tag)),
+        1_150,
+    )
+    .await?;
+    Ok((init_c, reorg_c))
+}
+
+fn init_prop_rpc_cache() -> Result<PropRpcCache, String> {
+    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let (erpc, s1_initial, s1_reorg, s2_initial, s2_reorg) = rt.block_on(async {
+        let rpc = SagaTestRpc::spawn().await?;
+        rpc.register_dest_receipt(
+            B256::repeat_byte(0x61),
+            63_458_010,
+            B256::repeat_byte(0x62),
+            TEST_SENDER,
+            ReceiptStatusHex::Succeeded,
+        )
+        .await;
+        let dir = TempDir::new().map_err(|e| e.to_string())?;
+        let tmp =
+            CrossChainSagaStore::open(dir.path().join("init.redb")).map_err(|e| e.to_string())?;
+        let (s1_i, s1_r) = mint_prop_source_pair(
+            &rpc,
+            &tmp,
+            1,
+            BridgeProtocol::AcrossV3,
+            AsyncExecutionStrategy::ParallelPreAsync,
+        )
+        .await?;
+        let (s2_i, s2_r) = mint_prop_source_pair(
+            &rpc,
+            &tmp,
+            2,
+            BridgeProtocol::CctpV2,
+            AsyncExecutionStrategy::SequentialSourceFirst,
+        )
+        .await?;
+        Ok::<_, String>((rpc.erpc, s1_i, s1_r, s2_i, s2_r))
+    })?;
+    Ok(PropRpcCache {
+        rt,
+        erpc,
+        s1_initial,
+        s1_reorg,
+        s2_initial,
+        s2_reorg,
+    })
+}
+
+fn prop_rpc_cache() -> Result<&'static PropRpcCache, &'static str> {
+    static CACHE: OnceLock<Result<PropRpcCache, String>> = OnceLock::new();
+    CACHE
+        .get_or_init(init_prop_rpc_cache)
+        .as_ref()
+        .map_err(String::as_str)
+}
+
+fn setup_prop_saga(
+    store: &CrossChainSagaStore,
+    tag: u8,
+    proto: BridgeProtocol,
+    strat: AsyncExecutionStrategy,
+    init_conf: &VerifiedSourceConfirmation,
+) -> Result<B256, BridgeError> {
+    let sid = B256::repeat_byte(tag);
+    let _ = store.create_saga(CreateSagaRequest {
+        saga_id: sid,
+        boundary_id: BoundaryId(u32::from(tag)),
+        protocol: proto,
+        strategy: strat,
+        src_chain: Chain::EthereumMainnet,
+        dst_chain: Chain::Base,
+        sender: TEST_SENDER,
+        recipient: TEST_RECIPIENT,
+        expected_dst_asset: AssetId::erc20(Chain::Base, USDC_BASE),
+        expected_dst_emitter: default_emitter_for(proto),
+        expected_source_bridge_id: None,
+        amount_in: U256::from(10_000_000u64),
+        min_amount_out: U256::from(9_900_000u64),
+        fill_deadline_unix_secs: 2_000,
+        sla_timeout_unix_secs: 1_500,
+        now_unix_secs: 1_000,
+    })?;
+    let _ = store.record_source_broadcasted(
+        sid,
+        SourceBroadcastRecord {
+            source_exec_id: ExecutionId(B256::repeat_byte(tag.wrapping_add(100))),
+            approval_expires_at_unix_secs: 1_200,
+            source_nonce_lease_digest: B256::repeat_byte(tag.wrapping_add(50)),
+            source_tx_hash: B256::repeat_byte(tag.wrapping_add(75)),
+            now_unix_secs: 1_010,
+        },
+    )?;
+    let _ = store.record_source_confirmed(init_conf)?;
+    Ok(sid)
+}
+
 proptest! {
     #[test]
     fn prop_random_interleaved_saga_transitions_preserve_all_tla_invariants(
-        ops in prop::collection::vec((0usize..2usize, 0u8..10u8), 1..40),
+        ops in prop::collection::vec((0usize..2usize, 0u8..11u8), 1..40),
         delivered_u64 in 9_900_000u64..10_000_000u64,
         spend_delta in 0u64..100_000u64,
     ) {
+        let cache = prop_rpc_cache().expect("prop rpc cache");
         let dir = TempDir::new().expect("tempdir");
         let store = CrossChainSagaStore::open(dir.path().join("prop.redb")).expect("open redb");
-        let s1 = create_and_confirm_saga(
+        let s1 = setup_prop_saga(
             &store,
             1,
             BridgeProtocol::AcrossV3,
             AsyncExecutionStrategy::ParallelPreAsync,
+            &cache.s1_initial,
         ).expect("create s1");
-        let s2 = create_and_confirm_saga(
+        let s2 = setup_prop_saga(
             &store,
             2,
             BridgeProtocol::CctpV2,
             AsyncExecutionStrategy::SequentialSourceFirst,
+            &cache.s2_initial,
         ).expect("create s2");
         let sagas = [s1, s2];
         let delivered = U256::from(delivered_u64);
@@ -2729,10 +3874,10 @@ proptest! {
         for (s_idx, op) in ops {
             clock = clock.saturating_add(50);
             let sid = *sagas.get(s_idx).unwrap_or(&s1);
-            let (proto, tag) = if s_idx == 0 {
-                (BridgeProtocol::AcrossV3, 1u8)
+            let (proto, tag, reorg_conf) = if s_idx == 0 {
+                (BridgeProtocol::AcrossV3, 1u8, &cache.s1_reorg)
             } else {
-                (BridgeProtocol::CctpV2, 2u8)
+                (BridgeProtocol::CctpV2, 2u8, &cache.s2_reorg)
             };
             let corr = default_corr_for(proto, tag);
             let receipt_key = corr.canonical_receipt_key(Chain::EthereumMainnet, Chain::Base);
@@ -2753,18 +3898,8 @@ proptest! {
                 recipient: TEST_RECIPIENT,
             };
             match op {
-                0 => { let _ = store.record_source_reorged(sid, B256::repeat_byte(0x11), clock); }
-                1 => {
-                    let _ = store.record_source_confirmed(
-                        sid,
-                        SourceConfirmationRecord {
-                            source_block_hash: B256::repeat_byte(0x12),
-                            source_block_number: 26_515_000,
-                            source_bridge_id: corr,
-                            now_unix_secs: clock,
-                        },
-                    );
-                }
+                0 => { let _ = store.record_source_reorged(sid, B256::repeat_byte(tag.wrapping_add(10)), clock); }
+                1 => { let _ = store.record_source_confirmed(reorg_conf); }
                 2 => {
                     let _ = store.record_dest_fill_observed(
                         sid,
@@ -2793,16 +3928,30 @@ proptest! {
                     });
                 }
                 8 => { let _ = store.enter_recoverable_custody_hold(sid, "hold", clock); }
+                9 => {
+                    let _ = store.acquire_submission_claim(AcquireSubmissionClaimRequest {
+                        boundary_id: BoundaryId(u32::from(tag)),
+                        expected_exec_id: ExecutionId(B256::repeat_byte(0x51)),
+                        expected_dst_chain: Chain::Base,
+                        certified_debit_amount: spend,
+                        simulation_outcome_digest: B256::repeat_byte(0x99),
+                        now_unix_secs: clock,
+                    });
+                }
                 _ => {
-                    let proof = ConfirmedDestExecutionProof::new_verified_succeeded(
+                    let env = [DestEnvelopeRef {
+                        tx_index: 0,
+                        tx_hash: B256::repeat_byte(0x61),
+                        sender: TEST_SENDER,
+                    }];
+                    let _ = cache.rt.block_on(store.verify_and_commit_post_async_settled(
+                        sid,
                         ExecutionId(B256::repeat_byte(0x51)),
-                        spend,
-                        Chain::Base,
-                        B256::repeat_byte(0x61),
-                        B256::repeat_byte(0x62),
-                        63_458_010,
-                    );
-                    let _ = store.commit_post_async_settled(sid, &proof, clock);
+                        1,
+                        &env,
+                        &cache.erpc,
+                        clock,
+                    ));
                 }
             }
             prop_assert!(
