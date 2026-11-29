@@ -69,8 +69,9 @@ pub use subgraph::{
 };
 pub use types::{
     ConvexBackendUsed, CowNettingRecord, EMPTY_CALLDATA_KECCAK256, EXTERNAL_QUOTE_RECEIPT_DOMAIN,
-    ExternalQuoteComparison, ExternalQuoteOptIn, ExternalQuoteSubmission, PositionAllocation,
-    ProtocolMask, RevmVerificationState, RouteCandidate, RoutePlan, RouteRequest, RoutingResult,
-    SolverTelemetry, SwapDirection, SwapLeg, SwapRouter, TokenDemand, VerifiedExternalQuoteReceipt,
-    compute_external_calldata_hash, default_protocol_id,
+    ExternalQuoteComparison, ExternalQuoteOptIn, ExternalQuoteSimulationEvidence,
+    ExternalQuoteSubmission, PositionAllocation, ProtocolMask, RevmVerificationState,
+    RouteCandidate, RoutePlan, RouteRequest, RoutingResult, SolverTelemetry, SwapDirection,
+    SwapLeg, SwapRouter, TokenDemand, VerifiedExternalQuoteReceipt, compute_external_calldata_hash,
+    default_protocol_id,
 };

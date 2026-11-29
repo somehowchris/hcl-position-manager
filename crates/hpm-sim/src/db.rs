@@ -435,7 +435,22 @@ async fn fetch_basic_pinned(
             ..AccountInfo::default()
         }))
     } else if balance.is_zero() && nonce == 0 {
-        Ok(None)
+        // On standalone Base nodes (such as official Foundry `anvil --chain-id 8453` built with
+        // `--features base`), `apply_base_genesis` seeds `Predeploys::L1_BLOCK_INFO`
+        // (`0x4200...0015`) with `AccountInfo::default()` (empty bytecode, zero balance, zero
+        // nonce) plus non-zero Fjord/Ecotone L1 fee storage slots (`1`, `3`, `7`). Returning
+        // `Ok(None)` causes `revm::database::CacheDB::storage` to mark the account `NotExisting`
+        // and short-circuit every `eth_getStorageAt` read to `0`, silently dropping Base L1 DA
+        // fees. Returning `Ok(Some(AccountInfo::default()))` preserves empty-account EVM semantics
+        // while ensuring `CacheDB::storage` always queries EIP-1898 `eth_getStorageAt` on
+        // `BASE_L1_BLOCK_PREDEPLOY`.
+        if header.chain == hpm_domain::Chain::Base
+            && address == crate::chain_rules::BASE_L1_BLOCK_PREDEPLOY
+        {
+            Ok(Some(AccountInfo::default()))
+        } else {
+            Ok(None)
+        }
     } else {
         Ok(Some(AccountInfo {
             balance,

@@ -78,11 +78,13 @@ pub fn rerank_candidates_with_revm(
 ///    `snapshot_block_hash` matching `local.plan.snapshot_block_hash`, and exact single-pair
 ///    `(token_in, token_out, amount_in)` parity.
 /// 3. `local.revm_verified` MUST be [`RevmVerificationState::Verified`] with `observed_gas_used > 0`.
-/// 4. `external_receipt` MUST be `Some(receipt)` passing [`VerifiedExternalQuoteReceipt::validate`]
-///    and matching `(external.target, external.calldata_hash, local.plan.snapshot_block_hash)` —
+/// 4. `external_receipt` MUST be `Some(receipt)` sealed by
+///    [`VerifiedExternalQuoteReceipt::from_verified_simulation`], passing
+///    [`VerifiedExternalQuoteReceipt::verify_integrity`], and matching
+///    `(external.target, external.calldata_hash, local.plan.snapshot_block_hash, external.token_in, external.token_out, external.amount_in)` —
 ///    provider-quoted outputs and unverified gas costs are NEVER trusted!
 /// 5. Winner is `SwapRouter::ExternalOneInchV6` ONLY IF REVM-observed
-///    `receipt.revm_amount_out - receipt.revm_gas_cost_out_token > local_net_out`.
+///    `receipt.output_amount_credited() - receipt.fee_in_output_units() > local_net_out`.
 ///
 /// # Errors
 ///
@@ -124,8 +126,8 @@ pub fn compare_local_vs_external_quote(
 
     let local_net_out = local_obs_out.saturating_sub(local.plan.gas_cost_out_token);
     let external_net_out = receipt
-        .revm_amount_out
-        .saturating_sub(receipt.revm_gas_cost_out_token);
+        .output_amount_credited()
+        .saturating_sub(receipt.fee_in_output_units());
     let net_bps_delta = signed_bps_delta(local_net_out, external_net_out);
 
     let selected_winner = if external_net_out > local_net_out {
@@ -145,8 +147,8 @@ pub fn compare_local_vs_external_quote(
         local_gas_units: local_obs_gas,
         local_net_out,
         local_solve_us: local.plan.telemetry.total_solve_us,
-        external_gross_out: receipt.revm_amount_out,
-        external_gas_units: receipt.revm_gas_used,
+        external_gross_out: receipt.output_amount_credited(),
+        external_gas_units: receipt.revm_gas_used(),
         external_net_out,
         external_quote_latency_us: external.quote_latency_us,
         external_block_delta: external.block_delta,
@@ -224,25 +226,38 @@ fn validate_external_receipt_binding(
     external: &ExternalQuoteSubmission,
     receipt: &VerifiedExternalQuoteReceipt,
 ) -> Result<(), RoutingError> {
-    receipt.validate()?;
-    if receipt.target != external.target {
+    receipt.verify_integrity()?;
+    if receipt.quoted_target() != external.target {
         return Err(RoutingError::ExternalQuoteUnverified(
             "external quote REVM receipt target does not match submission target",
         ));
     }
-    if receipt.calldata_hash != external.calldata_hash {
+    if receipt.quoted_calldata_hash() != external.calldata_hash {
         return Err(RoutingError::ExternalQuoteUnverified(
             "external quote REVM receipt calldata_hash does not match submission calldata_hash",
         ));
     }
-    if receipt.snapshot_block_hash != local.plan.snapshot_block_hash {
+    if receipt.snapshot_block_hash() != local.plan.snapshot_block_hash {
         return Err(RoutingError::ExternalQuoteUnverified(
             "external quote REVM receipt snapshot_block_hash does not match local pinned snapshot",
         ));
     }
-    if !local.plan.gas_cost_out_token.is_zero() && receipt.revm_gas_cost_out_token.is_zero() {
+    if receipt.input_token() != external.token_in || receipt.output_token() != external.token_out {
         return Err(RoutingError::ExternalQuoteUnverified(
-            "external quote REVM receipt understated revm_gas_cost_out_token as zero on a non-zero gas block",
+            "external quote REVM receipt token pair does not match submission pair",
+        ));
+    }
+    if receipt.input_amount_debited() != external.amount_in {
+        return Err(RoutingError::ExternalQuoteUnverified(
+            "external quote REVM receipt input_amount_debited does not match submission amount_in",
+        ));
+    }
+    if !local.plan.gas_cost_out_token.is_zero()
+        && (receipt.fee_in_output_units().is_zero()
+            || receipt.revm_total_native_fee_wei().is_zero())
+    {
+        return Err(RoutingError::ExternalQuoteUnverified(
+            "external quote REVM receipt understated fee_in_output_units as zero on a non-zero gas block",
         ));
     }
     Ok(())

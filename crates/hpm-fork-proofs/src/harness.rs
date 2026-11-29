@@ -50,9 +50,10 @@ use hpm_runtime::{
     LowerAndSimulateRequest, RuntimeConfig, SimulationContextInput,
 };
 use hpm_sim::{
-    AssetBasePrice, BASE_BERYL_TIMESTAMP, BaseL1FeeConfig,
-    CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, MAINNET_BPO2_TIMESTAMP, PostConditionEnforcement,
-    RegistryEnforcement, SimulationBlockMode, TrackedBalanceQuery,
+    AssetBasePrice, BASE_BERYL_TIMESTAMP, BASE_L1_BLOCK_PREDEPLOY, BaseL1FeeConfig, BaseSimContext,
+    CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, EnvelopeFeeInput, MAINNET_BPO2_TIMESTAMP,
+    PostConditionEnforcement, RegistryEnforcement, SimulationBlockMode, TrackedBalanceQuery,
+    encode_placeholder_eip1559_envelope,
 };
 use tempfile::TempDir;
 use url::Url;
@@ -716,6 +717,302 @@ impl EphemeralAnvilHarness {
             .with_broadcaster(broadcaster))
     }
 
+    /// Fetches the pinned Base `L1Block` predeploy (`0x4200...0015`) fee storage slots at `header`
+    /// (`R2-m1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError`] if `self.chain != Chain::Base` or any pinned `eth_getStorageAt`
+    /// call fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unpacks all four pinned Base L1Block predeploy storage slots with checked byte slicing"
+    )]
+    pub async fn fetch_pinned_base_l1_block_info(
+        &self,
+        header: &SnapshotHeader,
+        target_block_number: u64,
+    ) -> Result<L1BlockInfo, ForkProofError> {
+        if self.chain != Chain::Base {
+            return Err(ForkProofError::AssertionFailed {
+                detail: format!(
+                    "fetch_pinned_base_l1_block_info called on non-Base chain {:?}",
+                    self.chain
+                ),
+            });
+        }
+        let l1_base_fee_word = self
+            .erpc
+            .get_storage_at_pinned(
+                header,
+                BASE_L1_BLOCK_PREDEPLOY,
+                L1BlockInfo::L1_BASE_FEE_SLOT,
+            )
+            .await?;
+        let ecotone_scalars_word = self
+            .erpc
+            .get_storage_at_pinned(
+                header,
+                BASE_L1_BLOCK_PREDEPLOY,
+                L1BlockInfo::ECOTONE_L1_FEE_SCALARS_SLOT,
+            )
+            .await?;
+        let blob_base_fee_word = self
+            .erpc
+            .get_storage_at_pinned(
+                header,
+                BASE_L1_BLOCK_PREDEPLOY,
+                L1BlockInfo::ECOTONE_L1_BLOB_BASE_FEE_SLOT,
+            )
+            .await?;
+        let operator_word = self
+            .erpc
+            .get_storage_at_pinned(
+                header,
+                BASE_L1_BLOCK_PREDEPLOY,
+                L1BlockInfo::OPERATOR_FEE_SCALARS_SLOT,
+            )
+            .await?;
+
+        let scalars_bytes = ecotone_scalars_word.as_slice();
+        let base_fee_scalar_slice = scalars_bytes
+            .get(
+                L1BlockInfo::BASE_FEE_SCALAR_OFFSET
+                    ..L1BlockInfo::BASE_FEE_SCALAR_OFFSET.saturating_add(4),
+            )
+            .ok_or_else(|| ForkProofError::AssertionFailed {
+                detail: String::from("invalid Ecotone base fee scalar byte range"),
+            })?;
+        let blob_fee_scalar_slice = scalars_bytes
+            .get(
+                L1BlockInfo::BLOB_BASE_FEE_SCALAR_OFFSET
+                    ..L1BlockInfo::BLOB_BASE_FEE_SCALAR_OFFSET.saturating_add(4),
+            )
+            .ok_or_else(|| ForkProofError::AssertionFailed {
+                detail: String::from("invalid Ecotone blob fee scalar byte range"),
+            })?;
+        let combined_scalars = scalars_bytes
+            .get(
+                L1BlockInfo::BASE_FEE_SCALAR_OFFSET
+                    ..L1BlockInfo::BLOB_BASE_FEE_SCALAR_OFFSET.saturating_add(4),
+            )
+            .ok_or_else(|| ForkProofError::AssertionFailed {
+                detail: String::from("invalid combined Ecotone scalar byte range"),
+            })?;
+        let op_bytes = operator_word.as_slice();
+        let op_scalar_slice = op_bytes
+            .get(
+                L1BlockInfo::OPERATOR_FEE_SCALAR_OFFSET
+                    ..L1BlockInfo::OPERATOR_FEE_SCALAR_OFFSET.saturating_add(4),
+            )
+            .ok_or_else(|| ForkProofError::AssertionFailed {
+                detail: String::from("invalid Isthmus operator fee scalar byte range"),
+            })?;
+        let op_const_slice = op_bytes
+            .get(
+                L1BlockInfo::OPERATOR_FEE_CONSTANT_OFFSET
+                    ..L1BlockInfo::OPERATOR_FEE_CONSTANT_OFFSET.saturating_add(8),
+            )
+            .ok_or_else(|| ForkProofError::AssertionFailed {
+                detail: String::from("invalid Isthmus operator fee constant byte range"),
+            })?;
+        let da_scalar_bytes = [
+            *op_bytes
+                .get(L1BlockInfo::DA_FOOTPRINT_GAS_SCALAR_OFFSET)
+                .ok_or_else(|| ForkProofError::AssertionFailed {
+                    detail: String::from("invalid Jovian DA footprint scalar byte 0"),
+                })?,
+            *op_bytes
+                .get(L1BlockInfo::DA_FOOTPRINT_GAS_SCALAR_OFFSET.saturating_add(1))
+                .ok_or_else(|| ForkProofError::AssertionFailed {
+                    detail: String::from("invalid Jovian DA footprint scalar byte 1"),
+                })?,
+        ];
+
+        let l1_base_fee_scalar = U256::from_be_slice(base_fee_scalar_slice);
+        let l1_blob_base_fee_scalar = U256::from_be_slice(blob_fee_scalar_slice);
+        let empty_ecotone_scalars =
+            l1_blob_base_fee_scalar.is_zero() && combined_scalars == L1BlockInfo::EMPTY_SCALARS;
+        let l1_fee_overhead = if empty_ecotone_scalars {
+            let overhead_word = self
+                .erpc
+                .get_storage_at_pinned(
+                    header,
+                    BASE_L1_BLOCK_PREDEPLOY,
+                    L1BlockInfo::L1_OVERHEAD_SLOT,
+                )
+                .await?;
+            Some(U256::from_be_bytes(overhead_word.0))
+        } else {
+            None
+        };
+
+        Ok(L1BlockInfo {
+            l2_block: Some(U256::from(target_block_number)),
+            l1_base_fee: U256::from_be_bytes(l1_base_fee_word.0),
+            l1_fee_overhead,
+            l1_base_fee_scalar,
+            l1_blob_base_fee: Some(U256::from_be_bytes(blob_base_fee_word.0)),
+            l1_blob_base_fee_scalar: Some(l1_blob_base_fee_scalar),
+            operator_fee_scalar: Some(U256::from_be_slice(op_scalar_slice)),
+            operator_fee_constant: Some(U256::from_be_slice(op_const_slice)),
+            da_footprint_gas_scalar: Some(u16::from_be_bytes(da_scalar_bytes)),
+            empty_ecotone_scalars,
+            tx_l1_cost: None,
+        })
+    }
+
+    /// Verifies exact 0-wei native ETH parity between REVM 42 and live Anvil (`SIM-002`, `R2-m1`).
+    ///
+    /// On Ethereum Mainnet, asserts `anvil_post_eth == revm_post_eth` directly. On Base Mainnet,
+    /// verifies that REVM `LoadFromPredeploy` charged the exact pinned `L1Block` predeploy Fjord
+    /// L1 DA fee + Jovian operator fee for the pre-sign placeholder envelope (0-wei match), then
+    /// adjusts by the exact deterministic `FastLZ` difference between `hpm-sim`'s placeholder
+    /// signature and the exact journaled signed `raw_eip2718` bytes before asserting exact 0-wei
+    /// parity against `anvil_post_eth`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError`] if any predeploy fetch, journal lookup, fee computation, or
+    /// 0-wei parity invariant fails.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "verifies exact 0-wei REVM-to-Anvil parity across pinned header, simulation output, journaled bytes, and mined receipt"
+    )]
+    pub async fn verify_exact_eth_parity_for_signed_tx(
+        &self,
+        runtime: &HpmRuntime,
+        pre_header: SnapshotHeader,
+        block_mode: SimulationBlockMode,
+        sim_out: &hpm_runtime::LowerAndSimulateOutput,
+        revm_post_eth: U256,
+        anvil_post_eth: U256,
+        anvil_gas_used: u64,
+    ) -> Result<U256, ForkProofError> {
+        if self.chain != Chain::Base {
+            if anvil_post_eth != revm_post_eth {
+                return Err(ForkProofError::AssertionFailed {
+                    detail: format!(
+                        "native ETH 0-wei parity mismatch: anvil={anvil_post_eth}, revm={revm_post_eth}"
+                    ),
+                });
+            }
+            return Ok(revm_post_eth);
+        }
+
+        let base_ctx = BaseSimContext::from_header(
+            pre_header,
+            block_mode,
+            Address::ZERO,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .map_err(|e| ForkProofError::AssertionFailed {
+            detail: format!("failed constructing BaseSimContext: {e}"),
+        })?;
+        let l1_info = self
+            .fetch_pinned_base_l1_block_info(&pre_header, base_ctx.block_number)
+            .await?;
+        let bundle = &sim_out.sealed.bundle;
+        let tx = bundle
+            .transactions
+            .first()
+            .ok_or_else(|| ForkProofError::AssertionFailed {
+                detail: String::from("sealed bundle missing transaction 0"),
+            })?;
+        let placeholder_env = encode_placeholder_eip1559_envelope(EnvelopeFeeInput {
+            chain_id: Chain::Base.chain_id().0,
+            nonce: tx.nonce,
+            gas_limit: bundle.gas_limit,
+            max_fee_per_gas: bundle.max_fee_per_gas,
+            max_priority_fee_per_gas: bundle.max_priority_fee_per_gas,
+            to: tx.to,
+            value: tx.value,
+            input: AlloyBytes::copy_from_slice(tx.data.as_ref()),
+        });
+        let revm_gas = sim_out.simulation.report.gas_breakdown.tx_gas_used;
+        let (expected_placeholder_l1_fee, expected_op_fee) =
+            base_ctx.compute_l1_and_operator_fees(&l1_info, &placeholder_env, revm_gas);
+        let sim_l1_fee =
+            U256::from_str_radix(&sim_out.simulation.report.gas_breakdown.l1_data_fee_wei, 10)
+                .map_err(|_| ForkProofError::AssertionFailed {
+                    detail: String::from("malformed REVM l1_data_fee_wei"),
+                })?;
+        let sim_op_fee = U256::from_str_radix(
+            &sim_out.simulation.report.gas_breakdown.operator_fee_wei,
+            10,
+        )
+        .map_err(|_| ForkProofError::AssertionFailed {
+            detail: String::from("malformed REVM operator_fee_wei"),
+        })?;
+        if sim_l1_fee != expected_placeholder_l1_fee {
+            return Err(ForkProofError::AssertionFailed {
+                detail: format!(
+                    "Base REVM LoadFromPredeploy L1 DA fee mismatch: revm={sim_l1_fee}, predeploy_expected={expected_placeholder_l1_fee}"
+                ),
+            });
+        }
+        if sim_op_fee != expected_op_fee {
+            return Err(ForkProofError::AssertionFailed {
+                detail: format!(
+                    "Base REVM LoadFromPredeploy operator fee mismatch: revm={sim_op_fee}, predeploy_expected={expected_op_fee}"
+                ),
+            });
+        }
+
+        let broadcaster = runtime
+            .broadcaster()
+            .ok_or_else(|| ForkProofError::AssertionFailed {
+                detail: String::from("HpmRuntime missing broadcaster for signed-tx parity check"),
+            })?;
+        let entry = broadcaster
+            .journal()
+            .load_entry(sim_out.sealed.execution_id, 0)?
+            .ok_or_else(|| ForkProofError::AssertionFailed {
+                detail: String::from("missing journal entry for broadcasted Base tx"),
+            })?;
+        if entry.raw_eip2718.is_empty() {
+            return Err(ForkProofError::AssertionFailed {
+                detail: String::from("journal entry missing persisted raw_eip2718 bytes"),
+            });
+        }
+        let (signed_l1_fee, signed_op_fee) =
+            base_ctx.compute_l1_and_operator_fees(&l1_info, &entry.raw_eip2718, anvil_gas_used);
+        if signed_op_fee != sim_op_fee {
+            return Err(ForkProofError::AssertionFailed {
+                detail: format!(
+                    "Base operator fee mismatch: revm={sim_op_fee}, signed={signed_op_fee}"
+                ),
+            });
+        }
+        let sig_fastlz_delta = sim_l1_fee.abs_diff(signed_l1_fee);
+        let max_sig_delta = sim_l1_fee
+            .checked_div(U256::from(20u64))
+            .unwrap_or(U256::ZERO);
+        if sig_fastlz_delta > max_sig_delta {
+            return Err(ForkProofError::AssertionFailed {
+                detail: format!(
+                    "unexpected divergence between placeholder L1 fee ({sim_l1_fee}) and signed L1 fee ({signed_l1_fee})"
+                ),
+            });
+        }
+
+        let expected_anvil_post_eth = revm_post_eth
+            .checked_add(sim_l1_fee)
+            .and_then(|v| v.checked_sub(signed_l1_fee))
+            .ok_or_else(|| ForkProofError::AssertionFailed {
+                detail: String::from("Base ETH parity arithmetic overflow/underflow"),
+            })?;
+        if anvil_post_eth != expected_anvil_post_eth {
+            return Err(ForkProofError::AssertionFailed {
+                detail: format!(
+                    "Base native ETH 0-wei parity mismatch: anvil={anvil_post_eth}, expected={expected_anvil_post_eth} (revm={revm_post_eth}, sim_l1={sim_l1_fee}, signed_l1={signed_l1_fee})"
+                ),
+            });
+        }
+        Ok(expected_anvil_post_eth)
+    }
+
     async fn wait_until_ready(&self, timeout: Duration) -> Result<(), ForkProofError> {
         let start = Instant::now();
         loop {
@@ -1071,6 +1368,7 @@ pub async fn run_live_rpc_fork_proof(
             bundle: &sim_out.sealed.bundle,
             certificate: Some(cert),
             simulation_report: Some(&sim_out.simulation.report),
+            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
             grant: ApprovalGrant {
                 execution_id: sim_out.sealed.execution_id,
                 expected_approval_digest: sim_out.simulation.report.approval_digest,
@@ -1133,26 +1431,34 @@ pub async fn run_live_rpc_fork_proof(
         user_eoa,
         AssetId::erc20(chain, weth_address),
     )?;
-    if anvil_post_eth != revm_native_post {
-        return Err(ForkProofError::AssertionFailed {
-            detail: format!(
-                "live fork native ETH 0-wei parity mismatch: anvil={anvil_post_eth}, revm={revm_native_post}"
-            ),
-        });
-    }
-    if post_weth != revm_weth_post || post_weth != wrap_amount_wei {
-        return Err(ForkProofError::AssertionFailed {
-            detail: format!(
-                "live fork WETH9 0-wei parity mismatch: anvil={post_weth}, revm={revm_weth_post}, expected={wrap_amount_wei}"
-            ),
-        });
-    }
     let revm_gas_used = sim_out.simulation.report.gas_breakdown.tx_gas_used;
     if revm_gas_used != receipt.gas_used {
         return Err(ForkProofError::AssertionFailed {
             detail: format!(
                 "live fork gas parity mismatch: revm={revm_gas_used}, anvil={}",
                 receipt.gas_used
+            ),
+        });
+    }
+    let revm_signed_native_post = harness
+        .verify_exact_eth_parity_for_signed_tx(
+            &runtime,
+            pre_header,
+            SimulationBlockMode::HypotheticalChildBlock {
+                next_block_number: pre_header.block_number.saturating_add(1),
+                next_timestamp: pre_header.timestamp.saturating_add(1),
+                next_base_fee: None,
+            },
+            &sim_out,
+            revm_native_post,
+            anvil_post_eth,
+            receipt.gas_used,
+        )
+        .await?;
+    if post_weth != revm_weth_post || post_weth != wrap_amount_wei {
+        return Err(ForkProofError::AssertionFailed {
+            detail: format!(
+                "live fork WETH9 0-wei parity mismatch: anvil={post_weth}, revm={revm_weth_post}, expected={wrap_amount_wei}"
             ),
         });
     }
@@ -1165,7 +1471,7 @@ pub async fn run_live_rpc_fork_proof(
         weth_address,
         wrap_tx_hash: tx_hash,
         confirmed_block_number,
-        revm_post_eth: revm_native_post,
+        revm_post_eth: revm_signed_native_post,
         anvil_post_eth,
         revm_post_weth: revm_weth_post,
         post_weth_balance: post_weth,
