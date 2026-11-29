@@ -1,0 +1,4353 @@
+//! Comprehensive integration, crash-recovery, loopback JSON-RPC mock, and `proptest` suites
+//! for `hpm-exec` (`FC-01`, `FC-07`, `OFFCHAIN_EVM_DEVSECOPS`, `TM-19`).
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use alloy_primitives::{Address, B256, U256, address, b256, keccak256};
+use bytes::Bytes;
+use hpm_bridge::{
+    ACROSS_V3_SPOKEPOOL_BASE, ACROSS_V3_SPOKEPOOL_ETH, ApprovePostAsyncRequest,
+    ArrivalCheckOutcome, ArrivalProtocolProbe, ArrivalScanWindow, ArrivalVerificationRequest,
+    ArrivalVerifier, BoundarySubmissionClaim, BridgeError, BridgeProtocol, ConfirmationPolicy,
+    CreateSagaRequest, CrossChainSagaStore, SagaState, SourceBroadcastRecord,
+    canonical_wrapped_native,
+};
+use hpm_domain::{
+    AssetId, AssetKind, AsyncExecutionStrategy, BlockRef, BorrowAuthority, BoundaryId, Bps, Chain,
+    DiagCode, ExecutionId, ExecutionTarget, HealthBand, MandateMode, MetamorphicPolicy, PlanId,
+    ProgramId, ProtocolId, RawCalldataPolicy, RiskMandate, SimulationCertificate,
+};
+use hpm_exec::{
+    BackfillLegacyBroadcastRequest, BackfillPendingTxRequest, BroadcastAuthorization,
+    BroadcastClock, Broadcaster, CURRENT_JOURNAL_SCHEMA_VERSION, Eip1559FeeParams, ExecError,
+    ExecutionJournal, ExecutionMode, ExecutionSigner, ExternalWalletMode, KeystorePassphraseSource,
+    KeystoreSigner, LeaseStatus, LocalPrivateKeySigner, ReceiptExecutionStatus,
+    ReconciliationOutcome, SecretKeyMaterial, SecretPassphrase, TxConfirmation, TxJournalState,
+    assemble_externally_signed_eip1559_tx, decode_and_recover_eip1559_raw_rlp,
+    min_replacement_fee_bump, sign_eoa_tx_to_raw_rlp, sign_sealed_tx_to_raw_rlp,
+    verify_pre_broadcast_gate, verify_signed_tx_matches_sealed,
+};
+use hpm_execution_ir::{LoweredBundle, LoweredPayload, RawCallTx, SealedTxEnvelope};
+use hpm_registry::ContractRegistry;
+use hpm_rpc::{
+    ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, RpcError, SnapshotHeader,
+};
+use hpm_sim::{
+    AssetBasePrice, BaseL1FeeConfig, CertifiedWaveSpendAttestation, OfflineWitnessDb,
+    OfflineWitnessSnapshot, PostConditionEnforcement, RegistryEnforcement, SimBackendDb,
+    SimulationBlockMode, SimulationRequest, Simulator, TrackedBalanceQuery, WitnessMissPolicy,
+};
+use proptest::prelude::*;
+use redb::{Database as RedbDatabase, TableDefinition};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex as AsyncMutex;
+use url::Url;
+
+const TEST_KEYSTORE_ADDRESS: Address = address!("d41c057fd1c78805AAC12B0A94a405c0461A6FBb");
+const TEST_KEYSTORE_JSON: &str = r#"{"crypto":{"cipher":"aes-128-ctr","cipherparams":{"iv":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"},"ciphertext":"8c798ff9f419b84987cccaf29d495cd48e0c09dbebc3d2bf06d1bca070c8685f","kdf":"pbkdf2","kdfparams":{"c":1024,"dklen":32,"prf":"hmac-sha256","salt":"abababababababababababababababababababababababababababababababab"},"mac":"c42fd73bc0c5c4ef8a7bfac8bd4b99f30d9dd0c556cb1dc56e943f0527ee2a48"},"id":"3198bc9c-6672-5ab3-d995-4942343ae5b6","version":3}"#;
+const TEST_KEYSTORE_PASS: &str = "hpm-test-keystore-pass";
+
+fn deterministic_signer(seed_byte: u8) -> Result<ExecutionSigner, ExecError> {
+    let mut scalar = [0u8; 32];
+    if let Some(last) = scalar.last_mut() {
+        *last = seed_byte.max(1);
+    }
+    let local = LocalPrivateKeySigner::from_zeroized_bytes(&mut scalar)?;
+    if scalar != [0u8; 32] {
+        return Err(ExecError::SignerError(Cow::Borrowed(
+            "caller key buffer was not zeroized",
+        )));
+    }
+    Ok(ExecutionSigner::LocalPrivateKey(local))
+}
+
+const TEST_ERC20_MOCK_BYTECODE: [u8; 47] = [
+    0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0x70, 0xa0, 0x82, 0x31, 0x14, 0x60, 0x23, 0x57, 0x60,
+    0x24, 0x35, 0x60, 0x00, 0x54, 0x03, 0x60, 0x00, 0x55, 0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20,
+    0x60, 0x00, 0xf3, 0x5b, 0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+];
+
+fn test_sim_mandate() -> Result<RiskMandate, String> {
+    let mut chains = BTreeSet::new();
+    chains.insert(Chain::EthereumMainnet);
+    chains.insert(Chain::Base);
+    let mut protocols = BTreeSet::new();
+    protocols.insert(ProtocolId::Weth);
+    let health = HealthBand::new(15_000, 500, 12_000, BorrowAuthority::Forbidden)
+        .map_err(|e| format!("health band: {e}"))?;
+    Ok(RiskMandate {
+        name: "exec-test-mandate".to_owned(),
+        chains,
+        protocols,
+        max_slippage_bps: Bps::new(50).map_err(|e| format!("slippage bps: {e}"))?,
+        max_drain_bps: Bps::new(10_000).map_err(|e| format!("drain bps: {e}"))?,
+        health,
+        mode: MandateMode::Passive,
+        raw_calldata: RawCalldataPolicy::Allowed,
+        metamorphic: MetamorphicPolicy::RejectSelfDestruct,
+    })
+}
+
+const fn sample_block_ref(chain: Chain) -> BlockRef {
+    BlockRef {
+        chain,
+        number: 26_514_800,
+        hash: b256!("1111111111111111111111111111111111111111111111111111111111111111"),
+        parent_hash: b256!("2222222222222222222222222222222222222222222222222222222222222222"),
+        state_root: b256!("3333333333333333333333333333333333333333333333333333333333333333"),
+        timestamp: 1_764_370_000,
+    }
+}
+
+fn sample_raw_bundle(
+    chain: Chain,
+    sender: Address,
+    nonce: u64,
+    wave: u16,
+    boundaries: Vec<BoundaryId>,
+    expires_at: u64,
+) -> LoweredBundle {
+    let target = address!("000000000000000000000000000000000000dEaD");
+    let calldata = Bytes::from_static(&[0xa9, 0x05, 0x9c, 0xbb, 0x00, 0x00, 0x00, 0x2a]);
+    let value = U256::from(1_000_000_000_000_000u64);
+    LoweredBundle {
+        bundle_id: 7,
+        program_id: ProgramId(b256!(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        )),
+        wave,
+        chain,
+        target: ExecutionTarget::RawCalldata,
+        sender,
+        executor: sender,
+        target_address: target,
+        native_value: value,
+        nonce,
+        max_fee_per_gas: 20_000_000_000,
+        max_priority_fee_per_gas: 1_500_000_000,
+        gas_limit: 210_000,
+        block_ref: sample_block_ref(chain),
+        verified_codehashes: BTreeMap::new(),
+        verified_impl_codehashes: BTreeMap::new(),
+        mandate_hash: test_sim_mandate().map_or(B256::ZERO, |m| m.canonical_hash()),
+        expires_at_unix_secs: expires_at,
+        transactions: vec![SealedTxEnvelope {
+            to: target,
+            value,
+            nonce,
+            data: calldata.clone(),
+        }],
+        required_boundaries: boundaries,
+        sealed_code_pins: Vec::new(),
+        postcondition_commitment: None,
+        payload: LoweredPayload::RawCalldata {
+            txs: vec![RawCallTx {
+                to: target,
+                value,
+                call_data: calldata,
+            }],
+        },
+    }
+}
+
+fn test_registry() -> Result<&'static ContractRegistry, String> {
+    static REGISTRY: OnceLock<Result<ContractRegistry, String>> = OnceLock::new();
+    let res = REGISTRY.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+        ContractRegistry::load_from_dir(&dir).map_err(|e| format!("load registry: {e}"))
+    });
+    res.as_ref().map_err(Clone::clone)
+}
+
+fn simulate_and_certify_wave_bundle(
+    bundle: &LoweredBundle,
+    target_asset: AssetId,
+) -> Result<(SimulationCertificate, CertifiedWaveSpendAttestation), String> {
+    let mandate = test_sim_mandate()?;
+    let registry = test_registry()?;
+    let header = SnapshotHeader {
+        chain: bundle.chain,
+        block_number: bundle.block_ref.number,
+        block_hash: bundle.block_ref.hash,
+        parent_hash: bundle.block_ref.parent_hash,
+        state_root: bundle.block_ref.state_root,
+        timestamp: bundle.block_ref.timestamp,
+        base_fee_per_gas: 5_000_000,
+        excess_blob_gas: Some(0),
+        prevrandao: Some(B256::repeat_byte(0x77)),
+    };
+    let mut snap = OfflineWitnessSnapshot::pinned_to(header);
+    snap.insert_eoa(
+        bundle.sender,
+        U256::from(100_000_000_000_000_000_000u128),
+        bundle.nonce,
+    );
+    let mut tracked_balances = Vec::new();
+    let mut allowed_recipients = BTreeSet::new();
+    allowed_recipients.insert(address!("000000000000000000000000000000000000dEaD"));
+    for tx in &bundle.transactions {
+        allowed_recipients.insert(tx.to);
+    }
+    if let AssetKind::Erc20(token) = target_asset.kind {
+        let _ = snap
+            .try_insert_contract(token, &TEST_ERC20_MOCK_BYTECODE, U256::ZERO, 0)
+            .map_err(|e| format!("insert mock erc20: {e}"))?;
+        snap.insert_storage(token, U256::ZERO, U256::from(10_000_000_000_000u64));
+        tracked_balances.push(TrackedBalanceQuery {
+            account: bundle.sender,
+            token,
+        });
+    }
+    let mut asset_prices = BTreeMap::new();
+    asset_prices.insert(AssetId::native(bundle.chain), AssetBasePrice::one());
+    asset_prices.insert(target_asset, AssetBasePrice::one());
+    let req = SimulationRequest {
+        plan_id: PlanId(B256::repeat_byte(0x41)),
+        header,
+        block_mode: SimulationBlockMode::HistoricalReplay,
+        beneficiary: address!("000000000000000000000000000000000000c01b"),
+        prevrandao: B256::repeat_byte(0x77),
+        base_l1_fee_config: BaseL1FeeConfig::realistic_offline_post_jovian(header.block_number),
+        mandate,
+        base_currency: target_asset,
+        expected_execution_id: Some(bundle.compute_execution_id()),
+        postcondition_enforcement: PostConditionEnforcement::AllowUnguardedDryRun,
+        registry_enforcement: RegistryEnforcement::RequireManifestForCertification,
+        registry: Some(registry),
+        contract_checks: Vec::new(),
+        tracked_balances,
+        tracked_allowances: Vec::new(),
+        allowed_spenders: BTreeSet::new(),
+        allowed_recipients,
+        managed_accounts: BTreeSet::new(),
+        void_return_erc20_allowlist: BTreeSet::new(),
+        expected_safe_module: None,
+        asset_prices,
+        realizable_unwind_override_base: None,
+        health_readings: Vec::new(),
+        health_probes: Vec::new(),
+        expected_outputs: Vec::new(),
+        max_call_frames: 128,
+    };
+    let sim = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        snap,
+        WitnessMissPolicy::AllowEmptyAccountLookup,
+    )));
+    let out = sim
+        .simulate_bundle(bundle, &req)
+        .map_err(|e| format!("simulate_bundle failed: {e}"))?;
+    let cert = out
+        .report
+        .certificate
+        .clone()
+        .ok_or_else(|| "missing simulation certificate".to_owned())?;
+    let att = out
+        .certify_wave_spend_for_recipient(bundle, target_asset, bundle.sender)
+        .map_err(|e| format!("certify_wave_spend_for_recipient failed: {e}"))?;
+    Ok((cert, att))
+}
+
+fn issue_valid_certificate(bundle: &LoweredBundle) -> SimulationCertificate {
+    let exec_id = bundle.compute_execution_id();
+    let outcome_digest = b256!("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc");
+    SimulationCertificate::new_authenticated(
+        exec_id.0,
+        bundle.block_ref,
+        bundle.mandate_hash,
+        bundle.expires_at_unix_secs,
+        outcome_digest,
+    )
+}
+
+#[derive(Default)]
+struct MockRpcState {
+    submitted_raw_txs: AsyncMutex<Vec<String>>,
+    fail_send_raw_once: AtomicBool,
+    send_calls: AtomicUsize,
+    receipt_block_hash: AsyncMutex<Option<B256>>,
+    receipt_from: AsyncMutex<Option<Address>>,
+    receipt_tx_hash_override: AsyncMutex<Option<B256>>,
+    receipt_reverted: AtomicBool,
+    receipts_by_tx: AsyncMutex<BTreeMap<B256, Value>>,
+    logs: AsyncMutex<Vec<Value>>,
+    canonical_block_hash: AsyncMutex<B256>,
+    onchain_nonce: AsyncMutex<u64>,
+    advance_clock_on_send: AsyncMutex<Option<(Arc<AtomicU64>, u64)>>,
+}
+
+async fn spawn_mock_rpc_server(state: Arc<MockRpcState>) -> Result<Url, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind failed: {e}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("local_addr failed: {e}"))?;
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _peer)) = listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65_536];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req_str = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                let parsed: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+                let id = parsed.get("id").cloned().unwrap_or_else(|| json!(1));
+                let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                let params = parsed
+                    .get("params")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+
+                let resp_json = handle_mock_rpc_method(method, &params, &id, &st).await;
+                let payload = resp_json.to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = socket.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+
+    Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).map_err(|e| e.to_string())
+}
+
+fn mock_block_response(id: &Value, hash: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "number": "0x19496e0",
+            "hash": hash,
+            "parentHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+            "nonce": "0x0000000000000000",
+            "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+            "stateRoot": "0x3333333333333333333333333333333333333333333333333333333333333333",
+            "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+            "miner": "0x0000000000000000000000000000000000000000",
+            "difficulty": "0x0",
+            "extraData": "0x",
+            "size": "0x100",
+            "gasLimit": "0x1c9c380",
+            "gasUsed": "0x5208",
+            "timestamp": "0x692a0000",
+            "baseFeePerGas": "0x3b9aca00",
+            "mixHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+            "transactions": [],
+            "uncles": []
+        }
+    })
+}
+
+fn mock_receipt_response(
+    id: &Value,
+    tx_hash_hex: &str,
+    blk_hash: B256,
+    from: Address,
+    status_hex: &str,
+) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "transactionHash": tx_hash_hex,
+            "transactionIndex": "0x0",
+            "blockHash": format!("{blk_hash:#x}"),
+            "blockNumber": "0x19496e0",
+            "from": format!("{from:#x}"),
+            "to": "0x000000000000000000000000000000000000dEaD",
+            "cumulativeGasUsed": "0x5208",
+            "gasUsed": "0x5208",
+            "effectiveGasPrice": "0x3b9aca00",
+            "contractAddress": Value::Null,
+            "logs": [],
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "type": "0x2",
+            "status": status_hex
+        }
+    })
+}
+
+async fn handle_mock_rpc_method(
+    method: &str,
+    params: &[Value],
+    id: &Value,
+    state: &MockRpcState,
+) -> Value {
+    match method {
+        "eth_sendRawTransaction" => {
+            let _ = state.send_calls.fetch_add(1, Ordering::SeqCst);
+            let raw_hex = params
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            state.submitted_raw_txs.lock().await.push(raw_hex.clone());
+            if state.fail_send_raw_once.swap(false, Ordering::SeqCst) {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32000, "message": "ambiguous network timeout after broadcast" }
+                });
+            }
+            let raw_bytes = hex::decode(raw_hex.trim_start_matches("0x")).unwrap_or_default();
+            let tx_hash = keccak256(&raw_bytes);
+            if let Some((clock, new_ts)) = state.advance_clock_on_send.lock().await.as_ref() {
+                clock.store(*new_ts, Ordering::SeqCst);
+            }
+            json!({ "jsonrpc": "2.0", "id": id, "result": format!("{tx_hash:#x}") })
+        }
+        "eth_getTransactionReceipt" => {
+            let requested_tx_hex = params
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or("0x0000000000000000000000000000000000000000000000000000000000000000");
+            if let Ok(req_hash) = requested_tx_hex.parse::<B256>()
+                && let Some(custom) = state.receipts_by_tx.lock().await.get(&req_hash).cloned()
+            {
+                return json!({ "jsonrpc": "2.0", "id": id, "result": custom });
+            }
+            let tx_hash_hex = state
+                .receipt_tx_hash_override
+                .lock()
+                .await
+                .map_or_else(|| requested_tx_hex.to_owned(), |h| format!("{h:#x}"));
+            let from = state
+                .receipt_from
+                .lock()
+                .await
+                .unwrap_or(address!("0000000000000000000000000000000000000001"));
+            let status_hex = if state.receipt_reverted.load(Ordering::SeqCst) {
+                "0x0"
+            } else {
+                "0x1"
+            };
+            let maybe_blk = *state.receipt_block_hash.lock().await;
+            maybe_blk.map_or_else(
+                || json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null }),
+                |blk_hash| mock_receipt_response(id, &tx_hash_hex, blk_hash, from, status_hex),
+            )
+        }
+        "eth_getBlockByHash" | "eth_getBlockByNumber" => {
+            let hash = if method == "eth_getBlockByHash" {
+                params
+                    .first()
+                    .and_then(Value::as_str)
+                    .map_or_else(|| format!("{:#x}", B256::ZERO), ToOwned::to_owned)
+            } else {
+                let canonical = *state.canonical_block_hash.lock().await;
+                format!("{canonical:#x}")
+            };
+            mock_block_response(id, &hash)
+        }
+        "eth_getTransactionCount" => {
+            let n = *state.onchain_nonce.lock().await;
+            json!({ "jsonrpc": "2.0", "id": id, "result": format!("0x{n:x}") })
+        }
+        "eth_getLogs" => {
+            let logs = state.logs.lock().await.clone();
+            json!({ "jsonrpc": "2.0", "id": id, "result": logs })
+        }
+        "eth_call" => {
+            let bal_hex = format!(
+                "0x{}",
+                hex::encode(U256::from(10_000_000_000_000_000_000u128).to_be_bytes::<32>())
+            );
+            json!({ "jsonrpc": "2.0", "id": id, "result": bal_hex })
+        }
+        "eth_getBalance" => {
+            json!({ "jsonrpc": "2.0", "id": id, "result": "0x8ac7230489e80000" })
+        }
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("unsupported method {method}") }
+        }),
+    }
+}
+
+fn build_test_erpc_multi(endpoints: BTreeMap<Chain, Url>) -> Result<ErpcClient, RpcError> {
+    let cfg = ErpcConfig::from_endpoints(
+        endpoints,
+        ErpcEndpointPolicy::LoopbackOrClusterInternal,
+        PathValidationMode::AllowLocalForkPath,
+    )?;
+    ErpcClient::new(cfg)
+}
+
+fn build_test_erpc(chain: Chain, url: Url) -> Result<ErpcClient, RpcError> {
+    let mut endpoints = BTreeMap::new();
+    endpoints.insert(chain, url);
+    build_test_erpc_multi(endpoints)
+}
+
+#[test]
+fn secret_material_redacts_debug_display_and_zeroizes_caller_buffers() {
+    let mut raw_bytes = [0x3Au8; 32];
+    let secret = SecretKeyMaterial::take_and_zeroize(&mut raw_bytes);
+    assert_eq!(
+        raw_bytes, [0u8; 32],
+        "take_and_zeroize must wipe caller buffer"
+    );
+    assert_eq!(format!("{secret:?}"), "<REDACTED>", "Debug redacted");
+    assert_eq!(format!("{secret}"), "<REDACTED>", "Display redacted");
+
+    let pass = SecretPassphrase::from_string("super-secret-pass".to_owned());
+    let pass_dbg = format!("{pass:?}");
+    assert_eq!(pass_dbg, "<REDACTED>", "Passphrase Debug redacted");
+    assert!(
+        !pass_dbg.contains("super"),
+        "Passphrase Debug never leaks plaintext"
+    );
+
+    let mut hex_buf = format!("0x{}", "55".repeat(32));
+    let local = LocalPrivateKeySigner::from_hex_zeroizing(&mut hex_buf)
+        .expect("valid synthetic hex key parses");
+    assert!(
+        hex_buf.is_empty() || hex_buf.bytes().all(|b| b == 0),
+        "hex input string scrubbed after parsing"
+    );
+    let signer_dbg = format!("{local:?}");
+    assert!(
+        !signer_dbg.contains("55555555"),
+        "LocalPrivateKeySigner Debug never leaks key bytes"
+    );
+    assert!(
+        signer_dbg.contains("<REDACTED>"),
+        "LocalPrivateKeySigner Debug shows redaction marker"
+    );
+}
+
+#[test]
+fn keystore_file_decrypts_on_demand_signs_eip1559_and_rejects_wrong_passphrase() {
+    let dir = TempDir::new().expect("create temp dir");
+    let ks_path = dir.path().join("wallet.json");
+    fs::write(&ks_path, TEST_KEYSTORE_JSON).expect("write keystore fixture");
+
+    let pass_file = dir.path().join("pass.secret");
+    fs::write(&pass_file, format!("{TEST_KEYSTORE_PASS}\n")).expect("write pass file");
+
+    let signer_mem = ExecutionSigner::KeystoreFile(
+        KeystoreSigner::new(
+            ks_path.clone(),
+            TEST_KEYSTORE_ADDRESS,
+            KeystorePassphraseSource::InMemory(SecretPassphrase::from_string(
+                TEST_KEYSTORE_PASS.to_owned(),
+            )),
+        )
+        .expect("build in-memory keystore signer"),
+    );
+
+    let signer_file = ExecutionSigner::KeystoreFile(
+        KeystoreSigner::new(
+            ks_path.clone(),
+            TEST_KEYSTORE_ADDRESS,
+            KeystorePassphraseSource::SecretFile(pass_file),
+        )
+        .expect("build secret-file keystore signer"),
+    );
+
+    assert!(
+        !format!("{signer_mem:?}").contains(TEST_KEYSTORE_PASS),
+        "KeystoreSigner Debug never leaks passphrase"
+    );
+
+    let sealed = SealedTxEnvelope {
+        to: address!("000000000000000000000000000000000000bEEF"),
+        value: U256::from(42u64),
+        nonce: 9,
+        data: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+    };
+    let fees = Eip1559FeeParams {
+        max_fee_per_gas: 10_000_000_000,
+        max_priority_fee_per_gas: 1_000_000_000,
+        gas_limit: 100_000,
+    };
+
+    let tx_mem = sign_sealed_tx_to_raw_rlp(&signer_mem, Chain::Base, &sealed, fees)
+        .expect("keystore in-memory signing succeeds");
+    let tx_file = sign_sealed_tx_to_raw_rlp(&signer_file, Chain::Base, &sealed, fees)
+        .expect("keystore secret-file signing succeeds");
+
+    assert_eq!(
+        tx_mem.raw_eip2718, tx_file.raw_eip2718,
+        "deterministic RFC6979 k256 signing matches across passphrase sources"
+    );
+    let (_decoded, recovered, hash) =
+        decode_and_recover_eip1559_raw_rlp(&tx_mem.raw_eip2718).expect("decode signed RLP");
+    assert_eq!(
+        recovered, TEST_KEYSTORE_ADDRESS,
+        "recovered EOA matches keystore address"
+    );
+    assert_eq!(hash, tx_mem.tx_hash, "decoded tx hash matches");
+
+    let bad_signer = ExecutionSigner::KeystoreFile(
+        KeystoreSigner::new(
+            ks_path,
+            TEST_KEYSTORE_ADDRESS,
+            KeystorePassphraseSource::InMemory(SecretPassphrase::from_string(
+                "wrong-passphrase".to_owned(),
+            )),
+        )
+        .expect("construct wrong-pass keystore signer"),
+    );
+    let err = sign_sealed_tx_to_raw_rlp(&bad_signer, Chain::Base, &sealed, fees)
+        .expect_err("wrong passphrase must fail decryption");
+    assert!(
+        matches!(err, ExecError::KeystoreError(_)),
+        "expected KeystoreError, got {err:?}"
+    );
+}
+
+#[test]
+fn pre_broadcast_gate_rejects_expired_and_1byte_tampered_sealed_tx() {
+    let signer = deterministic_signer(3).expect("signer");
+    let now = 1_764_370_500;
+    let bundle = sample_raw_bundle(
+        Chain::EthereumMainnet,
+        signer.address(),
+        12,
+        0,
+        Vec::new(),
+        now + 60,
+    );
+    let cert = issue_valid_certificate(&bundle);
+
+    let ticket = verify_pre_broadcast_gate(&bundle, &cert, cert.approval_digest, now, None, &[])
+        .expect("valid wave-0 bundle passes pre-broadcast gate");
+    assert_eq!(
+        ticket.execution_id(),
+        bundle.compute_execution_id(),
+        "ticket execution_id matches bundle"
+    );
+
+    let err_at_boundary =
+        verify_pre_broadcast_gate(&bundle, &cert, cert.approval_digest, now + 60, None, &[])
+            .expect_err("now == expires_at must be rejected");
+    assert!(
+        matches!(err_at_boundary, ExecError::CertificateExpired { .. }),
+        "expected CertificateExpired, got {err_at_boundary:?}"
+    );
+    assert_eq!(
+        err_at_boundary.diag_code(),
+        DiagCode::E7003,
+        "expired cert maps to E7003"
+    );
+
+    // 1-byte tamper in SealedTxEnvelope calldata rejected fail-closed!
+    let mut tampered = bundle;
+    if let Some(first_tx) = tampered.transactions.first_mut() {
+        let mut mutated = first_tx.data.to_vec();
+        if let Some(last) = mutated.last_mut() {
+            *last ^= 0x01;
+        }
+        first_tx.data = Bytes::from(mutated.clone());
+        if let LoweredPayload::RawCalldata { ref mut txs } = tampered.payload
+            && let Some(raw_tx) = txs.first_mut()
+        {
+            raw_tx.call_data = Bytes::from(mutated);
+        }
+    }
+    let err_tamper =
+        verify_pre_broadcast_gate(&tampered, &cert, cert.approval_digest, now, None, &[])
+            .expect_err("1-byte calldata tamper must invalidate certificate");
+    assert!(
+        matches!(err_tamper, ExecError::CertificateMismatch { .. }),
+        "expected CertificateMismatch on 1-byte tamper, got {err_tamper:?}"
+    );
+}
+
+fn encode_across_v3_funds_deposited_receipt(
+    tx_hash: B256,
+    blk_hash: B256,
+    sender: Address,
+    dst_asset: AssetId,
+    deposit_id: u32,
+    amount: U256,
+) -> Value {
+    let dst_chain = dst_asset.chain;
+    let topic0 = keccak256(
+        b"V3FundsDeposited(address,address,uint256,uint256,uint256,uint32,uint32,uint32,uint32,address,address,address,bytes)",
+    );
+    let out_tok = match dst_asset.kind {
+        AssetKind::Erc20(t) => t,
+        AssetKind::Native => canonical_wrapped_native(dst_chain),
+    };
+    let mut data = Vec::with_capacity(352);
+    data.extend_from_slice(out_tok.into_word().as_slice());
+    data.extend_from_slice(out_tok.into_word().as_slice());
+    data.extend_from_slice(&amount.to_be_bytes::<32>());
+    data.extend_from_slice(&amount.to_be_bytes::<32>());
+    data.extend_from_slice(&U256::from(1_764_370_000u64).to_be_bytes::<32>());
+    data.extend_from_slice(&U256::from(1_800_000_000u64).to_be_bytes::<32>());
+    data.extend_from_slice(&U256::ZERO.to_be_bytes::<32>());
+    data.extend_from_slice(sender.into_word().as_slice());
+    data.extend_from_slice(&[0u8; 32]);
+    data.extend_from_slice(&U256::from(320u64).to_be_bytes::<32>());
+    data.extend_from_slice(&[0u8; 32]);
+    json!({
+        "transactionHash": format!("{tx_hash:#x}"),
+        "transactionIndex": "0x0",
+        "blockHash": format!("{blk_hash:#x}"),
+        "blockNumber": "0x19496e0",
+        "from": format!("{sender:#x}"),
+        "to": format!("{ACROSS_V3_SPOKEPOOL_ETH:#x}"),
+        "cumulativeGasUsed": "0x5208",
+        "gasUsed": "0x5208",
+        "effectiveGasPrice": "0x3b9aca00",
+        "contractAddress": Value::Null,
+        "logs": [{
+            "address": format!("{ACROSS_V3_SPOKEPOOL_ETH:#x}"),
+            "topics": [
+                format!("{topic0:#x}"),
+                format!("{:#x}", B256::from(U256::from(dst_chain.chain_id().0))),
+                format!("{:#x}", B256::from(U256::from(deposit_id))),
+                format!("{:#x}", sender.into_word()),
+            ],
+            "data": format!("0x{}", hex::encode(&data)),
+            "blockHash": format!("{blk_hash:#x}"),
+            "blockNumber": "0x19496e0",
+            "transactionHash": format!("{tx_hash:#x}"),
+            "transactionIndex": "0x0",
+            "logIndex": "0x0",
+            "removed": false
+        }],
+        "logsBloom": format!("0x{}", "00".repeat(256)),
+        "type": "0x2",
+        "status": "0x1"
+    })
+}
+
+fn encode_across_v3_filled_relay_log(
+    blk_hash: B256,
+    tx_hash: B256,
+    sender: Address,
+    dst_asset: AssetId,
+    deposit_id: u32,
+    amount: U256,
+) -> Value {
+    let topic0 = keccak256(
+        b"FilledRelay(bytes32,bytes32,uint256,uint256,uint256,uint256,uint256,uint32,uint32,bytes32,bytes32,bytes32,bytes32,bytes32,(bytes32,bytes32,uint256,uint8))",
+    );
+    let out_tok = match dst_asset.kind {
+        AssetKind::Erc20(t) => t,
+        AssetKind::Native => canonical_wrapped_native(dst_asset.chain),
+    };
+    let mut data = Vec::with_capacity(480);
+    data.extend_from_slice(out_tok.into_word().as_slice());
+    data.extend_from_slice(out_tok.into_word().as_slice());
+    data.extend_from_slice(&amount.to_be_bytes::<32>());
+    data.extend_from_slice(&amount.to_be_bytes::<32>());
+    data.extend_from_slice(&U256::from(Chain::EthereumMainnet.chain_id().0).to_be_bytes::<32>());
+    data.extend_from_slice(&U256::from(1_800_000_000u64).to_be_bytes::<32>());
+    data.extend_from_slice(&U256::ZERO.to_be_bytes::<32>());
+    data.extend_from_slice(&[0u8; 32]);
+    data.extend_from_slice(sender.into_word().as_slice());
+    data.extend_from_slice(sender.into_word().as_slice());
+    data.extend_from_slice(&[0u8; 32]);
+    data.extend_from_slice(sender.into_word().as_slice());
+    data.extend_from_slice(&[0u8; 32]);
+    data.extend_from_slice(&amount.to_be_bytes::<32>());
+    data.extend_from_slice(&U256::ZERO.to_be_bytes::<32>());
+    json!({
+        "address": format!("{ACROSS_V3_SPOKEPOOL_BASE:#x}"),
+        "topics": [
+            format!("{topic0:#x}"),
+            format!("{:#x}", B256::from(U256::from(Chain::EthereumMainnet.chain_id().0))),
+            format!("{:#x}", B256::from(U256::from(deposit_id))),
+            format!("{:#x}", B256::repeat_byte(0x99)),
+        ],
+        "data": format!("0x{}", hex::encode(&data)),
+        "blockHash": format!("{blk_hash:#x}"),
+        "blockNumber": "0x19496e0",
+        "transactionHash": format!("{tx_hash:#x}"),
+        "transactionIndex": "0x0",
+        "logIndex": "0x0",
+        "removed": false
+    })
+}
+
+struct Wave1Fixture {
+    store: CrossChainSagaStore,
+    saga_id: B256,
+    claim: BoundarySubmissionClaim,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper confirming Across source receipt and destination fill against loopback mock RPC"
+)]
+async fn confirm_across_wave1_source_and_dest(
+    store: &CrossChainSagaStore,
+    rpc_url: Url,
+    rpc_state: &MockRpcState,
+    saga_id: B256,
+    sender: Address,
+    dst_asset: AssetId,
+    delivered: u64,
+    now: u64,
+) -> Result<(), String> {
+    let src_tx_hash = b256!("4545454545454545454545454545454545454545454545454545454545454545");
+    let src_blk_hash = b256!("7777777777777777777777777777777777777777777777777777777777777777");
+    let deposit_id = 4242u32;
+    *rpc_state.canonical_block_hash.lock().await = src_blk_hash;
+    rpc_state.receipts_by_tx.lock().await.insert(
+        src_tx_hash,
+        encode_across_v3_funds_deposited_receipt(
+            src_tx_hash,
+            src_blk_hash,
+            sender,
+            dst_asset,
+            deposit_id,
+            U256::from(delivered),
+        ),
+    );
+    let _ = store
+        .record_source_broadcasted(
+            saga_id,
+            SourceBroadcastRecord {
+                source_exec_id: ExecutionId(B256::repeat_byte(0xAA)),
+                approval_expires_at_unix_secs: now + 300,
+                source_nonce_lease_digest: B256::repeat_byte(0xBB),
+                source_tx_hash: src_tx_hash,
+                now_unix_secs: now.saturating_sub(15),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let mut eps = BTreeMap::new();
+    eps.insert(Chain::EthereumMainnet, rpc_url.clone());
+    eps.insert(Chain::Base, rpc_url);
+    let erpc = build_test_erpc_multi(eps).map_err(|e| e.to_string())?;
+    let verifier = ArrivalVerifier::new(&erpc);
+    let src_conf = verifier
+        .verify_source_tx_confirmation(store, saga_id, now.saturating_sub(10))
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = store
+        .record_source_confirmed(&src_conf)
+        .map_err(|e| e.to_string())?;
+
+    let fill_log = encode_across_v3_filled_relay_log(
+        src_blk_hash,
+        B256::repeat_byte(0xC1),
+        sender,
+        dst_asset,
+        deposit_id,
+        U256::from(delivered),
+    );
+    *rpc_state.logs.lock().await = vec![fill_log];
+    let outcome = verifier
+        .verify_arrival(
+            &ArrivalVerificationRequest {
+                src_chain: Chain::EthereumMainnet,
+                dst_chain: Chain::Base,
+                dst_asset,
+                recipient: sender,
+                min_amount_out: U256::from(1u64),
+                probe: ArrivalProtocolProbe::AcrossV3 {
+                    spoke_pool: ACROSS_V3_SPOKEPOOL_BASE,
+                    deposit_id: U256::from(deposit_id),
+                },
+            },
+            &ArrivalScanWindow {
+                from_block: 26_515_160,
+                to_block: 26_515_168,
+                policy: ConfirmationPolicy::Finalized,
+            },
+        )
+        .await
+        .map_err(|e| format!("verify_arrival: {e}"))?;
+    let ArrivalCheckOutcome::Finalized(arrival) = outcome else {
+        return Err(format!("expected Finalized arrival, got {outcome:?}"));
+    };
+    let _ = store
+        .finalize_and_reserve_credit(saga_id, &arrival, now.saturating_sub(5))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture builder creating a PostAsyncApproved saga before submission claim acquisition"
+)]
+async fn setup_approved_wave1_saga(
+    db_path: &Path,
+    rpc_url: Url,
+    rpc_state: &MockRpcState,
+    sender: Address,
+    exec_id: ExecutionId,
+    dst_asset: AssetId,
+    delivered: u64,
+    approved_spend: u64,
+    now: u64,
+    approval_expires_at: u64,
+) -> Result<(CrossChainSagaStore, B256), String> {
+    let saga_id = b256!("1212121212121212121212121212121212121212121212121212121212121212");
+    let store = CrossChainSagaStore::open(db_path).map_err(|e| e.to_string())?;
+    let _ = store
+        .create_saga(CreateSagaRequest {
+            saga_id,
+            boundary_id: BoundaryId(42),
+            protocol: BridgeProtocol::AcrossV3,
+            strategy: AsyncExecutionStrategy::ParallelPreAsync,
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            sender,
+            recipient: sender,
+            expected_src_emitter: ACROSS_V3_SPOKEPOOL_ETH,
+            expected_dst_asset: dst_asset,
+            expected_dst_emitter: ACROSS_V3_SPOKEPOOL_BASE,
+            expected_source_bridge_id: None,
+            amount_in: U256::from(delivered),
+            min_amount_out: U256::from(approved_spend),
+            fill_deadline_unix_secs: now + 3_600,
+            sla_timeout_unix_secs: now + 1_800,
+            now_unix_secs: now.saturating_sub(20),
+        })
+        .map_err(|e| e.to_string())?;
+    confirm_across_wave1_source_and_dest(
+        &store, rpc_url, rpc_state, saga_id, sender, dst_asset, delivered, now,
+    )
+    .await?;
+    let _ = store
+        .approve_post_async(ApprovePostAsyncRequest {
+            saga_id,
+            post_exec_id: exec_id,
+            spend_amt: U256::from(approved_spend),
+            expires_at_unix_secs: approval_expires_at,
+            now_unix_secs: now.saturating_sub(2),
+        })
+        .map_err(|e| e.to_string())?;
+    Ok((store, saga_id))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture builder creating a verified live PostAsyncApproved saga and submission claim"
+)]
+async fn setup_live_wave1_claim(
+    db_path: &Path,
+    rpc_url: Url,
+    rpc_state: &MockRpcState,
+    sender: Address,
+    attestation: &CertifiedWaveSpendAttestation,
+    dst_asset: AssetId,
+    delivered: u64,
+    approved_spend: u64,
+    now: u64,
+    approval_expires_at: u64,
+) -> Result<Wave1Fixture, String> {
+    let (store, saga_id) = setup_approved_wave1_saga(
+        db_path,
+        rpc_url,
+        rpc_state,
+        sender,
+        attestation.execution_id(),
+        dst_asset,
+        delivered,
+        approved_spend,
+        now,
+        approval_expires_at,
+    )
+    .await?;
+    let claim = store
+        .acquire_submission_claim(BoundaryId(42), attestation, now.saturating_sub(1))
+        .map_err(|e| e.to_string())?;
+    Ok(Wave1Fixture {
+        store,
+        saga_id,
+        claim,
+    })
+}
+
+#[tokio::test]
+async fn pre_broadcast_gate_enforces_wave1_store_backed_submission_claims() {
+    let dir = TempDir::new().expect("create tempdir");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(4).expect("signer");
+    let now = 1_764_370_500;
+    let wave1_bundle = sample_raw_bundle(
+        Chain::Base,
+        signer.address(),
+        4,
+        1,
+        vec![BoundaryId(42)],
+        now + 60,
+    );
+    let base_native = AssetId::native(Chain::Base);
+    let (wave1_cert, wave1_att) =
+        simulate_and_certify_wave_bundle(&wave1_bundle, base_native).expect("simulate wave1");
+    let wave1_exec_id = wave1_bundle.compute_execution_id();
+    let d = 1_000_000_000_000_000u64;
+    assert_eq!(wave1_att.certified_debit_amount(), U256::from(d));
+
+    // 1. Missing store / missing claims MUST fail closed!
+    let err_missing = verify_pre_broadcast_gate(
+        &wave1_bundle,
+        &wave1_cert,
+        wave1_cert.approval_digest,
+        now,
+        None,
+        &[],
+    )
+    .expect_err("wave > 0 without store-backed claim must fail");
+    assert!(matches!(
+        err_missing,
+        ExecError::MissingBoundaryReservation {
+            boundary_id: BoundaryId(42)
+        }
+    ));
+
+    // 2. Approved spend below REVM-certified debit (d - 1 < d) MUST fail closed at claim acquisition!
+    let (under_store, _under_saga) = setup_approved_wave1_saga(
+        &dir.path().join("under.redb"),
+        url.clone(),
+        &state,
+        signer.address(),
+        wave1_exec_id,
+        base_native,
+        d * 2,
+        d - 1,
+        now,
+        now + 60,
+    )
+    .await
+    .expect("setup under");
+    assert!(matches!(
+        under_store.acquire_submission_claim(BoundaryId(42), &wave1_att, now.saturating_sub(1)),
+        Err(BridgeError::ApprovalInvalid { .. })
+    ));
+
+    // 3. Valid live store-backed claim passes at `now` and rejects once expired!
+    let ok_fx = setup_live_wave1_claim(
+        &dir.path().join("ok.redb"),
+        url,
+        &state,
+        signer.address(),
+        &wave1_att,
+        base_native,
+        d * 2,
+        d,
+        now,
+        now + 30,
+    )
+    .await
+    .expect("setup ok");
+    let ticket = verify_pre_broadcast_gate(
+        &wave1_bundle,
+        &wave1_cert,
+        wave1_cert.approval_digest,
+        now,
+        Some(&ok_fx.store),
+        std::slice::from_ref(&ok_fx.claim),
+    )
+    .expect("valid live store-backed wave-1 claim passes");
+    assert_eq!(ticket.execution_id(), wave1_exec_id, "ticket matches");
+    assert!(matches!(
+        verify_pre_broadcast_gate(
+            &wave1_bundle,
+            &wave1_cert,
+            wave1_cert.approval_digest,
+            now + 30,
+            Some(&ok_fx.store),
+            std::slice::from_ref(&ok_fx.claim),
+        ),
+        Err(ExecError::InvalidBoundaryReservation { .. })
+    ));
+}
+
+#[tokio::test]
+async fn b1_boundary_gate_rejects_erc20_calldata_debit_exceeding_approved_spend() {
+    let dir = TempDir::new().expect("create tempdir");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(6).expect("signer");
+    let now = 1_764_370_500;
+    let usdc_base = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let mut transfer_data = vec![0xa9, 0x05, 0x9c, 0xbb]; // ERC-20 transfer(address,uint256)
+    transfer_data.extend_from_slice(
+        address!("000000000000000000000000000000000000dEaD")
+            .into_word()
+            .as_slice(),
+    );
+    transfer_data.extend_from_slice(&U256::from(2_000u64).to_be_bytes::<32>());
+
+    let mut bundle = sample_raw_bundle(
+        Chain::Base,
+        signer.address(),
+        7,
+        1,
+        vec![BoundaryId(42)],
+        now + 60,
+    );
+    bundle.target_address = usdc_base;
+    bundle.native_value = U256::ZERO;
+    if let Some(tx0) = bundle.transactions.first_mut() {
+        tx0.to = usdc_base;
+        tx0.value = U256::ZERO;
+        tx0.data = Bytes::from(transfer_data.clone());
+    }
+    if let LoweredPayload::RawCalldata { ref mut txs } = bundle.payload
+        && let Some(raw0) = txs.first_mut()
+    {
+        raw0.to = usdc_base;
+        raw0.value = U256::ZERO;
+        raw0.call_data = Bytes::from(transfer_data);
+    }
+    let dst_asset = AssetId::erc20(Chain::Base, usdc_base);
+    let (cert, att) = simulate_and_certify_wave_bundle(&bundle, dst_asset).expect("simulate erc20");
+    let exec_id = bundle.compute_execution_id();
+    assert_eq!(att.certified_debit_amount(), U256::from(2_000u64));
+
+    let (small_store, _small_saga) = setup_approved_wave1_saga(
+        &dir.path().join("small.redb"),
+        url.clone(),
+        &state,
+        signer.address(),
+        exec_id,
+        dst_asset,
+        5_000,
+        1_999,
+        now,
+        now + 60,
+    )
+    .await
+    .expect("setup small");
+    assert!(matches!(
+        small_store.acquire_submission_claim(BoundaryId(42), &att, now.saturating_sub(1)),
+        Err(BridgeError::ApprovalInvalid { .. })
+    ));
+
+    let exact_fx = setup_live_wave1_claim(
+        &dir.path().join("exact.redb"),
+        url,
+        &state,
+        signer.address(),
+        &att,
+        dst_asset,
+        5_000,
+        2_000,
+        now,
+        now + 60,
+    )
+    .await
+    .expect("setup exact");
+    let ticket = verify_pre_broadcast_gate(
+        &bundle,
+        &cert,
+        cert.approval_digest,
+        now,
+        Some(&exact_fx.store),
+        &[exact_fx.claim],
+    )
+    .expect("exact ERC-20 debit passes");
+    assert_eq!(ticket.execution_id(), exec_id);
+}
+
+#[tokio::test]
+async fn broadcaster_rejects_dry_run_and_missing_cert_before_rpc() {
+    let dir = TempDir::new().expect("create tempdir");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn mock RPC");
+    let signer = deterministic_signer(8).expect("signer");
+    let now = 1_764_370_500;
+    let bundle = sample_raw_bundle(Chain::Base, signer.address(), 5, 0, Vec::new(), now + 120);
+    let cert = issue_valid_certificate(&bundle);
+    let journal = ExecutionJournal::open(dir.path().join("dry.redb")).expect("open journal");
+    let clock = BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now)));
+    let broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url).expect("erpc"),
+        journal,
+        clock,
+    )
+    .expect("broadcaster");
+
+    let dry_run_auth = BroadcastAuthorization {
+        bundle: &bundle,
+        certificate: Some(&cert),
+        expected_approval_digest: cert.approval_digest,
+        now_unix_secs: now,
+        saga_store: None,
+        boundary_claims: &[],
+        mode: ExecutionMode::DryRunPreview,
+    };
+    let err_dry = broadcaster
+        .broadcast_bundle(&dry_run_auth, &signer)
+        .await
+        .expect_err("dry-run must be rejected");
+    assert!(
+        matches!(err_dry, ExecError::MissingCertificate { .. }),
+        "expected MissingCertificate on dry-run, got {err_dry:?}"
+    );
+
+    let missing_cert_auth = BroadcastAuthorization {
+        bundle: &bundle,
+        certificate: None,
+        expected_approval_digest: cert.approval_digest,
+        now_unix_secs: now,
+        saga_store: None,
+        boundary_claims: &[],
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    let err_missing = broadcaster
+        .broadcast_bundle(&missing_cert_auth, &signer)
+        .await
+        .expect_err("missing cert must be rejected");
+    assert!(
+        matches!(err_missing, ExecError::MissingCertificate { .. }),
+        "expected MissingCertificate on None cert, got {err_missing:?}"
+    );
+    assert_eq!(
+        state.send_calls.load(Ordering::SeqCst),
+        0,
+        "zero RPC calls on dry-run or missing cert"
+    );
+}
+
+async fn submit_and_verify_ambiguous_send(
+    broadcaster: &Broadcaster,
+    state: &MockRpcState,
+    bundle: &LoweredBundle,
+    cert: &SimulationCertificate,
+    signer: &ExecutionSigner,
+    now: u64,
+) -> Result<B256, String> {
+    state.fail_send_raw_once.store(true, Ordering::SeqCst);
+    let live_auth = BroadcastAuthorization {
+        bundle,
+        certificate: Some(cert),
+        expected_approval_digest: cert.approval_digest,
+        now_unix_secs: now,
+        saga_store: None,
+        boundary_claims: &[],
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    let send_err = broadcaster
+        .broadcast_bundle(&live_auth, signer)
+        .await
+        .err()
+        .ok_or_else(|| "ambiguous RPC timeout must return BroadcastFailed".to_owned())?;
+    if !matches!(send_err, ExecError::BroadcastFailed { .. }) {
+        return Err(format!("expected BroadcastFailed, got {send_err:?}"));
+    }
+    let submitted_hex = state
+        .submitted_raw_txs
+        .lock()
+        .await
+        .first()
+        .cloned()
+        .ok_or_else(|| "submitted raw tx was not captured".to_owned())?;
+    let raw_bytes =
+        hex::decode(submitted_hex.trim_start_matches("0x")).map_err(|err| err.to_string())?;
+    let tx0 = bundle
+        .transactions
+        .first()
+        .ok_or_else(|| "missing tx 0".to_owned())?;
+    verify_signed_tx_matches_sealed(
+        &raw_bytes,
+        0,
+        Chain::Base,
+        signer.address(),
+        tx0,
+        Eip1559FeeParams {
+            max_fee_per_gas: bundle.max_fee_per_gas,
+            max_priority_fee_per_gas: bundle.max_priority_fee_per_gas,
+            gas_limit: bundle.gas_limit,
+        },
+    )
+    .map_err(|err| err.to_string())
+}
+
+#[tokio::test]
+async fn broadcaster_journals_before_send_blocks_duplicate_nonce_recovers_and_handles_reorg() {
+    let dir = TempDir::new().expect("create tempdir");
+    let db_path = dir.path().join("exec_journal.redb");
+    let state = Arc::new(MockRpcState::default());
+    let canonical_blk = b256!("7777777777777777777777777777777777777777777777777777777777777777");
+    *state.canonical_block_hash.lock().await = canonical_blk;
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn mock RPC");
+
+    let signer = deterministic_signer(9).expect("signer");
+    let now = 1_764_370_500;
+    let bundle = sample_raw_bundle(Chain::Base, signer.address(), 5, 0, Vec::new(), now + 120);
+    let cert = issue_valid_certificate(&bundle);
+    let clock = BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now)));
+    let broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url.clone()).expect("erpc"),
+        ExecutionJournal::open(&db_path).expect("open redb journal"),
+        clock.clone(),
+    )
+    .expect("broadcaster");
+
+    // 1. Ambiguous RPC timeout right after Journal-Before-Broadcast!
+    let verified_tx_hash =
+        submit_and_verify_ambiguous_send(&broadcaster, &state, &bundle, &cert, &signer, now)
+            .await
+            .expect("ambiguous broadcast verified");
+
+    // 2. Crash & restart: reopen redb from disk and assert duplicate nonce is blocked!
+    drop(broadcaster);
+    let recovered_journal = ExecutionJournal::open(&db_path).expect("reopen redb after crash");
+    let pending = recovered_journal
+        .list_pending_entries()
+        .expect("list pending");
+    assert_eq!(pending.len(), 1, "crashed entry survives restart");
+    assert_eq!(
+        pending.first().expect("entry").state,
+        TxJournalState::ReservedPendingBroadcast,
+        "state persists across crash"
+    );
+
+    let recovered = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url).expect("erpc"),
+        recovered_journal,
+        clock,
+    )
+    .expect("rebuild broadcaster");
+    let mut different_bundle = bundle.clone();
+    different_bundle.bundle_id = 99;
+    let different_cert = issue_valid_certificate(&different_bundle);
+    let dup_auth = BroadcastAuthorization {
+        bundle: &different_bundle,
+        certificate: Some(&different_cert),
+        expected_approval_digest: different_cert.approval_digest,
+        now_unix_secs: now + 1,
+        saga_store: None,
+        boundary_claims: &[],
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    let dup_err = recovered
+        .broadcast_bundle(&dup_auth, &signer)
+        .await
+        .expect_err("duplicate nonce after restart rejected");
+    assert!(matches!(
+        dup_err,
+        ExecError::NonceLeaseConflict {
+            requested_nonce: 5,
+            ..
+        }
+    ));
+    assert_eq!(state.send_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Reconcile Confirmed -> then simulate reorg evicting canonical_blk!
+    *state.receipt_block_hash.lock().await = Some(canonical_blk);
+    *state.receipt_from.lock().await = Some(signer.address());
+    let exec_id = bundle.compute_execution_id();
+    let confirmed = recovered
+        .reconcile_journal_entry(exec_id, 0, now + 15)
+        .await
+        .expect("reconcile confirmed");
+    assert_eq!(
+        confirmed,
+        ReconciliationOutcome::Confirmed {
+            tx_hash: verified_tx_hash,
+            block_hash: canonical_blk,
+            block_number: 26_515_168,
+            evm_succeeded: true,
+        }
+    );
+
+    *state.canonical_block_hash.lock().await =
+        b256!("9999999999999999999999999999999999999999999999999999999999999999");
+    let reorged = recovered
+        .reconcile_journal_entry(exec_id, 0, now + 30)
+        .await
+        .expect("reconcile reorg");
+    assert_eq!(
+        reorged,
+        ReconciliationOutcome::Reorged {
+            tx_hash: verified_tx_hash,
+            evicted_block_hash: canonical_blk,
+        }
+    );
+    let lease = recovered
+        .journal()
+        .load_nonce_lease(Chain::Base, signer.address(), 5)
+        .expect("load lease")
+        .expect("lease");
+    assert_eq!(lease.status, LeaseStatus::Active, "reorg re-locks lease");
+}
+
+#[tokio::test]
+async fn reconciliation_persists_reverted_status_and_rejects_mismatched_receipt_identity() {
+    let dir = TempDir::new().expect("create tempdir");
+    let db_path = dir.path().join("reconcile_revert.redb");
+    let state = Arc::new(MockRpcState::default());
+    let canonical_blk = b256!("7777777777777777777777777777777777777777777777777777777777777777");
+    *state.canonical_block_hash.lock().await = canonical_blk;
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn mock RPC");
+
+    let signer = deterministic_signer(13).expect("signer");
+    let now = 1_764_370_600;
+    let bundle = sample_raw_bundle(Chain::Base, signer.address(), 8, 0, Vec::new(), now + 120);
+    let cert = issue_valid_certificate(&bundle);
+    let clock = BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now)));
+    let broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url.clone()).expect("erpc"),
+        ExecutionJournal::open(&db_path).expect("open journal"),
+        clock.clone(),
+    )
+    .expect("broadcaster");
+    let auth = BroadcastAuthorization {
+        bundle: &bundle,
+        certificate: Some(&cert),
+        expected_approval_digest: cert.approval_digest,
+        now_unix_secs: now,
+        saga_store: None,
+        boundary_claims: &[],
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    let sent = broadcaster
+        .broadcast_bundle(&auth, &signer)
+        .await
+        .expect("broadcast succeeds");
+    let tx_hash = sent.transactions.first().expect("tx 0").tx_hash;
+    let exec_id = bundle.compute_execution_id();
+
+    // 1. Mismatched receipt.transaction_hash MUST fail closed without confirming.
+    *state.receipt_block_hash.lock().await = Some(canonical_blk);
+    *state.receipt_from.lock().await = Some(signer.address());
+    *state.receipt_tx_hash_override.lock().await = Some(B256::repeat_byte(0xFE));
+    let bad_hash = broadcaster
+        .reconcile_journal_entry(exec_id, 0, now + 5)
+        .await
+        .expect_err("mismatched receipt tx_hash rejected");
+    assert!(matches!(bad_hash, ExecError::BroadcastFailed { .. }));
+
+    // 2. Mismatched receipt.from MUST fail closed without confirming.
+    *state.receipt_tx_hash_override.lock().await = None;
+    *state.receipt_from.lock().await = Some(address!("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"));
+    let bad_from = broadcaster
+        .reconcile_journal_entry(exec_id, 0, now + 6)
+        .await
+        .expect_err("mismatched receipt from rejected");
+    assert!(matches!(bad_from, ExecError::SenderMismatch { .. }));
+
+    // 3. Reverted receipt (status=0x0) persists ReceiptExecutionStatus::Reverted across restarts!
+    *state.receipt_from.lock().await = Some(signer.address());
+    state.receipt_reverted.store(true, Ordering::SeqCst);
+    let first = broadcaster
+        .reconcile_journal_entry(exec_id, 0, now + 10)
+        .await
+        .expect("reconcile reverted");
+    assert_eq!(
+        first,
+        ReconciliationOutcome::Confirmed {
+            tx_hash,
+            block_hash: canonical_blk,
+            block_number: 26_515_168,
+            evm_succeeded: false,
+        }
+    );
+
+    drop(broadcaster);
+    let reopened = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url).expect("erpc"),
+        ExecutionJournal::open(&db_path).expect("reopen journal"),
+        clock,
+    )
+    .expect("rebuild");
+    let second = reopened
+        .reconcile_journal_entry(exec_id, 0, now + 20)
+        .await
+        .expect("re-reconcile after restart");
+    assert_eq!(
+        second,
+        ReconciliationOutcome::Confirmed {
+            tx_hash,
+            block_hash: canonical_blk,
+            block_number: 26_515_168,
+            evm_succeeded: false,
+        },
+        "reverted status must NEVER flip to evm_succeeded=true on subsequent reconciliation"
+    );
+}
+
+#[tokio::test]
+async fn superseded_journal_entry_cannot_clobber_newer_nonce_lease() {
+    let dir = TempDir::new().expect("create tempdir");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(15).expect("signer");
+    let now = 1_764_370_500;
+    let clock = BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now)));
+    let broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url).expect("erpc"),
+        ExecutionJournal::open(dir.path().join("lease_own.redb")).expect("open journal"),
+        clock,
+    )
+    .expect("broadcaster");
+
+    let mut bundle_a =
+        sample_raw_bundle(Chain::Base, signer.address(), 42, 0, Vec::new(), now + 120);
+    bundle_a.max_fee_per_gas = 80_000_000_000;
+    bundle_a.max_priority_fee_per_gas = 2_000_000_000;
+    let cert_a = issue_valid_certificate(&bundle_a);
+    let exec_a = bundle_a.compute_execution_id();
+
+    let mut bundle_b = bundle_a.clone();
+    bundle_b.bundle_id = 8;
+    bundle_b.max_fee_per_gas = 90_000_000_000;
+    bundle_b.max_priority_fee_per_gas = 3_000_000_000;
+    let cert_b = issue_valid_certificate(&bundle_b);
+    let exec_b = bundle_b.compute_execution_id();
+
+    let auth_a = BroadcastAuthorization {
+        bundle: &bundle_a,
+        certificate: Some(&cert_a),
+        expected_approval_digest: cert_a.approval_digest,
+        now_unix_secs: now,
+        saga_store: None,
+        boundary_claims: &[],
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    let receipt_a = broadcaster
+        .broadcast_bundle(&auth_a, &signer)
+        .await
+        .expect("broadcast exec_a");
+    let hash_a = receipt_a.transactions.first().expect("tx0").tx_hash;
+
+    let _ = broadcaster
+        .journal()
+        .mark_replaced(exec_a, 0, B256::repeat_byte(0xBB), 90_000_000_000, now + 5)
+        .expect("replace exec_a");
+
+    let auth_b = BroadcastAuthorization {
+        bundle: &bundle_b,
+        certificate: Some(&cert_b),
+        expected_approval_digest: cert_b.approval_digest,
+        now_unix_secs: now + 6,
+        saga_store: None,
+        boundary_claims: &[],
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    let _ = broadcaster
+        .broadcast_bundle(&auth_b, &signer)
+        .await
+        .expect("broadcast exec_b at same nonce 42");
+
+    // Mutating stale exec_a MUST be rejected and NEVER touch exec_b's active lease!
+    let stale_err = broadcaster
+        .journal()
+        .mark_confirmed(
+            exec_a,
+            0,
+            TxConfirmation {
+                tx_hash: hash_a,
+                block_hash: B256::repeat_byte(0x99),
+                block_number: 100,
+                execution_status: ReceiptExecutionStatus::Succeeded,
+                now_unix_secs: now + 10,
+            },
+        )
+        .expect_err("stale entry cannot mutate superseded lease");
+    assert!(
+        matches!(stale_err, ExecError::JournalTransitionError { .. }),
+        "expected JournalTransitionError, got {stale_err:?}"
+    );
+
+    let lease = broadcaster
+        .journal()
+        .load_nonce_lease(Chain::Base, signer.address(), 42)
+        .expect("load lease")
+        .expect("lease exists");
+    assert_eq!(lease.execution_id, exec_b, "lease remains owned by exec_b");
+    assert_eq!(lease.status, LeaseStatus::Active, "lease remains Active");
+}
+
+#[tokio::test]
+async fn external_unsigned_wallet_export_and_tampered_signed_tx_rejection() {
+    let dir = TempDir::new().expect("create tempdir");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn mock RPC");
+    let real_signer = deterministic_signer(11).expect("signer");
+    let external_signer = ExecutionSigner::UnsignedExternal {
+        sender: real_signer.address(),
+        mode: ExternalWalletMode::WalletConnect,
+    };
+    let now = 1_764_370_500;
+    let bundle = sample_raw_bundle(
+        Chain::EthereumMainnet,
+        real_signer.address(),
+        21,
+        0,
+        Vec::new(),
+        now + 120,
+    );
+    let cert = issue_valid_certificate(&bundle);
+    let auth = BroadcastAuthorization {
+        bundle: &bundle,
+        certificate: Some(&cert),
+        expected_approval_digest: cert.approval_digest,
+        now_unix_secs: now,
+        saga_store: None,
+        boundary_claims: &[],
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    let journal = ExecutionJournal::open(dir.path().join("ext.redb")).expect("open journal");
+    let clock = BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now)));
+    let broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::EthereumMainnet, url).expect("erpc"),
+        journal,
+        clock,
+    )
+    .expect("broadcaster");
+
+    assert!(
+        matches!(
+            broadcaster.broadcast_bundle(&auth, &external_signer).await,
+            Err(ExecError::ExternalSigningRequired { .. })
+        ),
+        "UnsignedExternal cannot sign locally"
+    );
+    let envelopes = broadcaster
+        .prepare_unsigned_bundle(
+            &auth,
+            real_signer.address(),
+            ExternalWalletMode::WalletConnect,
+        )
+        .expect("prepare unsigned bundle");
+    let first_env = envelopes.first().expect("1 unsigned envelope");
+
+    // Tampered externally signed tx (nonce 22 != 21) rejected BEFORE journal/RPC!
+    let mut tampered_sealed = bundle.transactions.first().expect("tx 0").clone();
+    tampered_sealed.nonce = 22;
+    let fees = Eip1559FeeParams {
+        max_fee_per_gas: bundle.max_fee_per_gas,
+        max_priority_fee_per_gas: bundle.max_priority_fee_per_gas,
+        gas_limit: bundle.gas_limit,
+    };
+    let tampered_signed =
+        sign_sealed_tx_to_raw_rlp(&real_signer, Chain::EthereumMainnet, &tampered_sealed, fees)
+            .expect("sign tampered");
+    assert!(
+        matches!(
+            broadcaster
+                .broadcast_externally_signed_bundle(&auth, &[tampered_signed.raw_eip2718])
+                .await,
+            Err(ExecError::EnvelopeTampered {
+                tx_index: 0,
+                field: "nonce"
+            })
+        ),
+        "tampered externally signed tx rejected"
+    );
+    assert_eq!(
+        state.send_calls.load(Ordering::SeqCst),
+        0,
+        "tampered tx makes zero RPC calls"
+    );
+
+    let sig = real_signer
+        .sign_prehash(&first_env.signature_hash)
+        .expect("external signs prehash");
+    let assembled = assemble_externally_signed_eip1559_tx(
+        Chain::EthereumMainnet,
+        real_signer.address(),
+        bundle.transactions.first().expect("tx 0"),
+        fees,
+        sig,
+    )
+    .expect("assemble valid signed tx");
+    let receipt = broadcaster
+        .broadcast_externally_signed_bundle(&auth, &[assembled.raw_eip2718])
+        .await
+        .expect("valid externally signed bundle broadcasts");
+    assert_eq!(
+        receipt.transactions.first().expect("tx 0").tx_hash,
+        assembled.tx_hash,
+        "receipt tx_hash matches"
+    );
+}
+
+#[tokio::test]
+async fn journal_replacement_enforces_minimum_12_5_percent_fee_bump() {
+    let dir = TempDir::new().expect("create tempdir");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(17).expect("signer");
+    let now = 1_764_370_500;
+    let clock = BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now)));
+    let broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::EthereumMainnet, url).expect("erpc"),
+        ExecutionJournal::open(dir.path().join("bump.redb")).expect("open journal"),
+        clock,
+    )
+    .expect("broadcaster");
+
+    let mut bundle = sample_raw_bundle(
+        Chain::EthereumMainnet,
+        signer.address(),
+        10,
+        0,
+        Vec::new(),
+        now + 120,
+    );
+    bundle.max_fee_per_gas = 80_000_000_000;
+    bundle.max_priority_fee_per_gas = 2_000_000_000;
+    let cert = issue_valid_certificate(&bundle);
+    let exec_id = bundle.compute_execution_id();
+    let repl_hash = b256!("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    let auth = BroadcastAuthorization {
+        bundle: &bundle,
+        certificate: Some(&cert),
+        expected_approval_digest: cert.approval_digest,
+        now_unix_secs: now,
+        saga_store: None,
+        boundary_claims: &[],
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    let receipt = broadcaster
+        .broadcast_bundle(&auth, &signer)
+        .await
+        .expect("broadcast orig");
+    let orig_hash = receipt.transactions.first().expect("tx0").tx_hash;
+
+    let err = broadcaster
+        .journal()
+        .mark_replaced(exec_id, 0, repl_hash, 89_999_999_999, now + 5)
+        .expect_err("sub-12.5% replacement rejected");
+    assert!(
+        matches!(
+            err,
+            ExecError::FeeBumpInsufficient {
+                min_required: 90_000_000_000,
+                ..
+            }
+        ),
+        "expected FeeBumpInsufficient(90 gwei), got {err:?}"
+    );
+
+    let updated = broadcaster
+        .journal()
+        .mark_replaced(exec_id, 0, repl_hash, 90_000_000_000, now + 6)
+        .expect("exact 12.5% replacement succeeds");
+    assert_eq!(
+        updated.state,
+        TxJournalState::Replaced {
+            original_tx_hash: orig_hash,
+            replacement_tx_hash: repl_hash,
+            replacement_max_fee_per_gas: 90_000_000_000,
+        },
+        "state transitioned to Replaced"
+    );
+}
+
+fn sample_two_tx_bundle(
+    chain: Chain,
+    sender: Address,
+    nonce: u64,
+    expires_at: u64,
+) -> LoweredBundle {
+    let target = address!("000000000000000000000000000000000000dEaD");
+    let data0 = Bytes::from_static(&[0xaa, 0xbb, 0xcc, 0xdd, 0x01]);
+    let data1 = Bytes::from_static(&[0xaa, 0xbb, 0xcc, 0xdd, 0x02]);
+    let value = U256::from(500_000_000_000_000u64);
+    let mut bundle = sample_raw_bundle(chain, sender, nonce, 0, Vec::new(), expires_at);
+    bundle.native_value = value.saturating_mul(U256::from(2u64));
+    bundle.transactions = vec![
+        SealedTxEnvelope {
+            to: target,
+            value,
+            nonce,
+            data: data0.clone(),
+        },
+        SealedTxEnvelope {
+            to: target,
+            value,
+            nonce: nonce.saturating_add(1),
+            data: data1.clone(),
+        },
+    ];
+    bundle.payload = LoweredPayload::RawCalldata {
+        txs: vec![
+            RawCallTx {
+                to: target,
+                value,
+                call_data: data0,
+            },
+            RawCallTx {
+                to: target,
+                value,
+                call_data: data1,
+            },
+        ],
+    };
+    bundle
+}
+
+#[tokio::test]
+async fn m1_broadcaster_enforces_system_wall_clock_and_mid_bundle_expiry() {
+    let dir = TempDir::new().expect("create tempdir");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn mock RPC");
+    let signer = deterministic_signer(21).expect("signer");
+
+    // 1. Default Broadcaster::new uses SystemWallClock and rejects past expiry even with backdated caller_now!
+    let past_bundle = sample_raw_bundle(
+        Chain::Base,
+        signer.address(),
+        1,
+        0,
+        Vec::new(),
+        1_700_000_000,
+    );
+    let past_cert = issue_valid_certificate(&past_bundle);
+    let wall_broadcaster = Broadcaster::new(
+        build_test_erpc(Chain::Base, url.clone()).expect("erpc"),
+        ExecutionJournal::open(dir.path().join("wall.redb")).expect("journal"),
+    )
+    .expect("wall broadcaster");
+    let backdated_auth = BroadcastAuthorization {
+        bundle: &past_bundle,
+        certificate: Some(&past_cert),
+        expected_approval_digest: past_cert.approval_digest,
+        now_unix_secs: 1_699_999_000,
+        saga_store: None,
+        boundary_claims: &[],
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    let wall_err = wall_broadcaster
+        .broadcast_bundle(&backdated_auth, &signer)
+        .await
+        .expect_err("SystemWallClock rejects backdated caller timestamp");
+    assert!(
+        matches!(wall_err, ExecError::CertificateExpired { .. }),
+        "expected CertificateExpired from live wall clock, got {wall_err:?}"
+    );
+    assert_eq!(state.send_calls.load(Ordering::SeqCst), 0, "zero RPC calls");
+
+    // 2. Mid-bundle expiry: clock rolls past expires_at right after tx #0 -> tx #1 rejected before send!
+    let now = 1_764_370_500;
+    let clock_atomic = Arc::new(AtomicU64::new(now));
+    *state.advance_clock_on_send.lock().await = Some((Arc::clone(&clock_atomic), now + 65));
+    let two_tx = sample_two_tx_bundle(Chain::Base, signer.address(), 10, now + 60);
+    let two_cert = issue_valid_certificate(&two_tx);
+    let det_broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url).expect("erpc"),
+        ExecutionJournal::open(dir.path().join("mid.redb")).expect("journal"),
+        BroadcastClock::Deterministic(clock_atomic),
+    )
+    .expect("det broadcaster");
+    let two_auth = BroadcastAuthorization {
+        bundle: &two_tx,
+        certificate: Some(&two_cert),
+        expected_approval_digest: two_cert.approval_digest,
+        now_unix_secs: now,
+        saga_store: None,
+        boundary_claims: &[],
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    let mid_err = det_broadcaster
+        .broadcast_bundle(&two_auth, &signer)
+        .await
+        .expect_err("tx #1 must abort when live clock crosses expires_at");
+    assert!(
+        matches!(mid_err, ExecError::CertificateExpired { .. }),
+        "expected CertificateExpired on tx #1, got {mid_err:?}"
+    );
+    assert_eq!(
+        state.send_calls.load(Ordering::SeqCst),
+        1,
+        "only tx #0 sent before deadline rollover"
+    );
+}
+
+#[tokio::test]
+async fn m3_crash_before_send_resumes_persisted_raw_tx_without_stranding_nonce() {
+    let dir = TempDir::new().expect("create tempdir");
+    let db_path = dir.path().join("m3_resume.redb");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn mock RPC");
+    let signer = deterministic_signer(23).expect("signer");
+    let now = 1_764_370_500;
+    let bundle = sample_raw_bundle(Chain::Base, signer.address(), 14, 0, Vec::new(), now + 120);
+    let cert = issue_valid_certificate(&bundle);
+    let exec_id = bundle.compute_execution_id();
+    let tx0 = bundle.transactions.first().expect("tx0");
+    let signed_tx = sign_sealed_tx_to_raw_rlp(
+        &signer,
+        Chain::Base,
+        tx0,
+        Eip1559FeeParams {
+            max_fee_per_gas: bundle.max_fee_per_gas,
+            max_priority_fee_per_gas: bundle.max_priority_fee_per_gas,
+            gas_limit: bundle.gas_limit,
+        },
+    )
+    .expect("sign tx0");
+
+    // 1. Simulate crash strictly AFTER durable redb reservation (ambiguous RPC send error)!
+    let init_auth = BroadcastAuthorization {
+        bundle: &bundle,
+        certificate: Some(&cert),
+        expected_approval_digest: cert.approval_digest,
+        now_unix_secs: now,
+        saga_store: None,
+        boundary_claims: &[],
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    {
+        state.fail_send_raw_once.store(true, Ordering::SeqCst);
+        let init_broadcaster = Broadcaster::with_clock(
+            build_test_erpc(Chain::Base, url.clone()).expect("erpc"),
+            ExecutionJournal::open(&db_path).expect("open journal"),
+            BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now))),
+        )
+        .expect("init broadcaster");
+        assert!(matches!(
+            init_broadcaster.broadcast_bundle(&init_auth, &signer).await,
+            Err(ExecError::BroadcastFailed { .. })
+        ));
+    }
+
+    // 2. Reopen after crash: exact raw_eip2718 survived and resume_pending_broadcast submits it!
+    let clock = BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now + 5)));
+    let broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url.clone()).expect("erpc"),
+        ExecutionJournal::open(&db_path).expect("reopen journal"),
+        clock.clone(),
+    )
+    .expect("broadcaster");
+    let persisted = broadcaster
+        .journal()
+        .load_entry(exec_id, 0)
+        .expect("load")
+        .expect("entry survived");
+    assert_eq!(
+        persisted.raw_eip2718.as_slice(),
+        signed_tx.raw_eip2718.as_ref(),
+        "exact raw_eip2718 persisted in redb"
+    );
+
+    let resumed = broadcaster
+        .resume_pending_broadcast(exec_id, 0, None, None, now + 5)
+        .await
+        .expect("resume submits persisted raw tx");
+    assert_eq!(resumed.tx_hash, signed_tx.tx_hash, "resumed exact tx hash");
+    assert_eq!(state.send_calls.load(Ordering::SeqCst), 2);
+
+    // 3. Also prove idempotent broadcast_bundle retry after crash-before-send succeeds!
+    let broadcaster2 = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url).expect("erpc"),
+        ExecutionJournal::open(dir.path().join("m3_idempotent.redb")).expect("open journal 2"),
+        clock,
+    )
+    .expect("broadcaster2");
+    state.fail_send_raw_once.store(true, Ordering::SeqCst);
+    let retry_auth = BroadcastAuthorization {
+        bundle: &bundle,
+        certificate: Some(&cert),
+        expected_approval_digest: cert.approval_digest,
+        now_unix_secs: now + 5,
+        saga_store: None,
+        boundary_claims: &[],
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    assert!(matches!(
+        broadcaster2.broadcast_bundle(&retry_auth, &signer).await,
+        Err(ExecError::BroadcastFailed { .. })
+    ));
+    let retry_receipt = broadcaster2
+        .broadcast_bundle(&retry_auth, &signer)
+        .await
+        .expect("same-bundle retry resumes cleanly without NonceLeaseConflict");
+    assert_eq!(
+        retry_receipt.transactions.first().expect("tx0").tx_hash,
+        signed_tx.tx_hash
+    );
+    assert_eq!(state.send_calls.load(Ordering::SeqCst), 4);
+}
+
+#[derive(Clone, Copy)]
+enum MockTxReceiptOutcome {
+    Succeeded,
+    Reverted,
+}
+
+fn mock_custom_receipt_value(
+    tx_hash: B256,
+    blk_hash: B256,
+    from: Address,
+    outcome: MockTxReceiptOutcome,
+) -> Value {
+    let status_hex = match outcome {
+        MockTxReceiptOutcome::Succeeded => "0x1",
+        MockTxReceiptOutcome::Reverted => "0x0",
+    };
+    json!({
+        "transactionHash": format!("{tx_hash:#x}"),
+        "transactionIndex": "0x0",
+        "blockHash": format!("{blk_hash:#x}"),
+        "blockNumber": "0x19496e0",
+        "from": format!("{from:#x}"),
+        "to": "0x000000000000000000000000000000000000dEaD",
+        "cumulativeGasUsed": "0x5208",
+        "gasUsed": "0x5208",
+        "effectiveGasPrice": "0x3b9aca00",
+        "contractAddress": Value::Null,
+        "logs": [],
+        "logsBloom": format!("0x{}", "00".repeat(256)),
+        "type": "0x2",
+        "status": status_hex
+    })
+}
+
+fn write_legacy_v1_pending_entry_to_redb(
+    db_path: &Path,
+    exec_id: ExecutionId,
+    bundle: &LoweredBundle,
+    sender: Address,
+    raw_tx_digest: B256,
+    now: u64,
+) -> Result<(), String> {
+    const JOURNAL_TBL: TableDefinition<'_, &[u8; 36], &[u8]> =
+        TableDefinition::new("execution_journal");
+    const LEASE_TBL: TableDefinition<'_, &[u8; 36], &[u8]> = TableDefinition::new("nonce_leases");
+    let tx0 = bundle
+        .transactions
+        .first()
+        .ok_or_else(|| "missing tx0".to_owned())?;
+    let tx_env_hash = tx0.tx_digest(bundle.chain, sender);
+    let legacy_entry_json = json!({
+        "execution_id": exec_id,
+        "tx_index": 0u32,
+        "chain": bundle.chain,
+        "sender": sender,
+        "nonce": tx0.nonce,
+        "tx_envelope_hash": tx_env_hash,
+        "raw_tx_digest": raw_tx_digest,
+        "max_fee_per_gas": bundle.max_fee_per_gas,
+        "max_priority_fee_per_gas": bundle.max_priority_fee_per_gas,
+        "created_at_unix_secs": now,
+        "updated_at_unix_secs": now,
+        "state": "reserved_pending_broadcast"
+    });
+    let lease_json = json!({
+        "chain": bundle.chain,
+        "sender": sender,
+        "nonce": tx0.nonce,
+        "execution_id": exec_id,
+        "tx_index": 0u32,
+        "tx_envelope_hash": tx_env_hash,
+        "status": "active",
+        "leased_at_unix_secs": now
+    });
+    let mut j_key = [0u8; 36];
+    if let Some(dst) = j_key.get_mut(..32) {
+        dst.copy_from_slice(exec_id.0.as_slice());
+    }
+    let mut l_key = [0u8; 36];
+    if let Some(dst) = l_key.get_mut(..8) {
+        dst.copy_from_slice(&bundle.chain.chain_id().0.to_be_bytes());
+    }
+    if let Some(dst) = l_key.get_mut(8..28) {
+        dst.copy_from_slice(sender.as_slice());
+    }
+    if let Some(dst) = l_key.get_mut(28..36) {
+        dst.copy_from_slice(&tx0.nonce.to_be_bytes());
+    }
+    let db = RedbDatabase::open(db_path).map_err(|e| e.to_string())?;
+    let write_txn = db.begin_write().map_err(|e| e.to_string())?;
+    {
+        let mut jt = write_txn
+            .open_table(JOURNAL_TBL)
+            .map_err(|e| e.to_string())?;
+        let mut lt = write_txn.open_table(LEASE_TBL).map_err(|e| e.to_string())?;
+        let jb = serde_json::to_vec(&legacy_entry_json).map_err(|e| e.to_string())?;
+        let lb = serde_json::to_vec(&lease_json).map_err(|e| e.to_string())?;
+        let _ = jt
+            .insert(&j_key, jb.as_slice())
+            .map_err(|e| e.to_string())?;
+        let _ = lt
+            .insert(&l_key, lb.as_slice())
+            .map_err(|e| e.to_string())?;
+    }
+    write_txn.commit().map_err(|e| e.to_string())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper exercising fresh Wave-1 crash recovery with live store-backed claim"
+)]
+async fn verify_fresh_wave1_resume_succeeds(
+    dir: &TempDir,
+    url: Url,
+    state: &MockRpcState,
+    signer: &ExecutionSigner,
+    bundle: &LoweredBundle,
+    cert: &SimulationCertificate,
+    att: &CertifiedWaveSpendAttestation,
+    now: u64,
+) -> Result<u64, String> {
+    let debit = 1_000_000_000_000_000u64;
+    let exec_id = bundle.compute_execution_id();
+    let fx2 = setup_live_wave1_claim(
+        &dir.path().join("r2_b1_saga2.redb"),
+        url.clone(),
+        state,
+        signer.address(),
+        att,
+        AssetId::native(Chain::Base),
+        debit * 2,
+        debit,
+        now,
+        now + 40,
+    )
+    .await?;
+    let b2 = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url).map_err(|e| e.to_string())?,
+        ExecutionJournal::open(dir.path().join("r2_b1_j2.redb")).map_err(|e| e.to_string())?,
+        BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now + 5))),
+    )
+    .map_err(|e| e.to_string())?;
+    state.fail_send_raw_once.store(true, Ordering::SeqCst);
+    let auth2 = BroadcastAuthorization {
+        bundle,
+        certificate: Some(cert),
+        expected_approval_digest: cert.approval_digest,
+        now_unix_secs: now,
+        saga_store: Some(&fx2.store),
+        boundary_claims: std::slice::from_ref(&fx2.claim),
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    let _ = b2.broadcast_bundle(&auth2, signer).await;
+    let resumed = b2
+        .resume_pending_broadcast(exec_id, 0, Some(&fx2.store), None, now + 5)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(resumed.nonce)
+}
+
+#[tokio::test]
+async fn r2_b1_recovery_enforces_persisted_deadlines_and_live_saga_claim() {
+    let dir = TempDir::new().expect("tempdir");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(31).expect("signer");
+    let now = 1_764_370_500;
+    let debit = 1_000_000_000_000_000u64;
+    let bundle = sample_raw_bundle(
+        Chain::Base,
+        signer.address(),
+        18,
+        1,
+        vec![BoundaryId(42)],
+        now + 120,
+    );
+    let (cert, att) =
+        simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+    let exec_id = bundle.compute_execution_id();
+    let fx = setup_live_wave1_claim(
+        &dir.path().join("r2_b1_saga.redb"),
+        url.clone(),
+        &state,
+        signer.address(),
+        &att,
+        AssetId::native(Chain::Base),
+        debit * 2,
+        debit,
+        now,
+        now + 40,
+    )
+    .await
+    .expect("wave1 fixture");
+
+    let clock_atomic = Arc::new(AtomicU64::new(now));
+    let broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url.clone()).expect("erpc"),
+        ExecutionJournal::open(dir.path().join("r2_b1_j.redb")).expect("journal"),
+        BroadcastClock::Deterministic(Arc::clone(&clock_atomic)),
+    )
+    .expect("broadcaster");
+    state.fail_send_raw_once.store(true, Ordering::SeqCst);
+    let auth = BroadcastAuthorization {
+        bundle: &bundle,
+        certificate: Some(&cert),
+        expected_approval_digest: cert.approval_digest,
+        now_unix_secs: now,
+        saga_store: Some(&fx.store),
+        boundary_claims: std::slice::from_ref(&fx.claim),
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    assert!(matches!(
+        broadcaster.broadcast_bundle(&auth, &signer).await,
+        Err(ExecError::BroadcastFailed { .. })
+    ));
+
+    // 1. Missing saga_store rejected on Wave-1 pending entry.
+    assert!(matches!(
+        broadcaster
+            .resume_pending_broadcast(exec_id, 0, None, None, now + 5)
+            .await,
+        Err(ExecError::MissingBoundaryReservation {
+            boundary_id: BoundaryId(42)
+        })
+    ));
+    // 2. Clock past persisted approval_expires_at (now+40 < bundle now+120) rejects even with backdated caller_now!
+    clock_atomic.store(now + 40, Ordering::SeqCst);
+    assert!(matches!(
+        broadcaster
+            .resume_pending_broadcast(exec_id, 0, Some(&fx.store), None, now + 1)
+            .await,
+        Err(ExecError::CertificateExpired { .. })
+    ));
+    // 3. Releasing a bound claim after Broadcaster bound tx hashes MUST fail closed (R3-B2),
+    //    and resuming against a store lacking the live claim MUST fail closed!
+    clock_atomic.store(now + 10, Ordering::SeqCst);
+    assert!(matches!(
+        fx.store.release_submission_claim(fx.claim),
+        Err(BridgeError::IllegalSagaTransition { .. })
+    ));
+    let empty_saga_store =
+        CrossChainSagaStore::open(dir.path().join("r2_b1_empty_saga.redb")).expect("empty store");
+    assert!(matches!(
+        broadcaster
+            .resume_pending_broadcast(exec_id, 0, Some(&empty_saga_store), None, now + 10)
+            .await,
+        Err(ExecError::InvalidBoundaryReservation { .. })
+    ));
+    assert_eq!(
+        state.send_calls.load(Ordering::SeqCst),
+        1,
+        "zero extra RPC sends"
+    );
+
+    // 4. Fresh Wave-1 crash with live unexpired claim resumes cleanly!
+    let nonce =
+        verify_fresh_wave1_resume_succeeds(&dir, url, &state, &signer, &bundle, &cert, &att, now)
+            .await
+            .expect("valid live claim before deadline resumes cleanly");
+    assert_eq!(nonce, 18);
+}
+
+#[tokio::test]
+async fn r2_b2_submission_claim_serialized_against_custody_hold_and_binds_outcome_digest() {
+    let dir = TempDir::new().expect("tempdir");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(33).expect("signer");
+    let now = 1_764_370_500;
+    let debit = 1_000_000_000_000_000u64;
+    let bundle = sample_raw_bundle(
+        Chain::Base,
+        signer.address(),
+        25,
+        1,
+        vec![BoundaryId(42)],
+        now + 90,
+    );
+    let (_cert, att) =
+        simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+    let exec_id = bundle.compute_execution_id();
+    let fx = setup_live_wave1_claim(
+        &dir.path().join("r2_b2.redb"),
+        url,
+        &state,
+        signer.address(),
+        &att,
+        AssetId::native(Chain::Base),
+        debit * 2,
+        debit,
+        now,
+        now + 60,
+    )
+    .await
+    .expect("wave1 fixture");
+
+    // 1. Active unexpired submission claim atomically blocks RecoverableCustodyHold AND re-approval!
+    assert!(matches!(
+        fx.store
+            .enter_recoverable_custody_hold(fx.saga_id, "attempted hold while active", now + 5),
+        Err(BridgeError::IllegalSagaTransition { .. })
+    ));
+    assert!(matches!(
+        fx.store.approve_post_async(ApprovePostAsyncRequest {
+            saga_id: fx.saga_id,
+            post_exec_id: ExecutionId(B256::repeat_byte(0xEE)),
+            spend_amt: U256::from(debit),
+            expires_at_unix_secs: now + 100,
+            now_unix_secs: now + 5,
+        }),
+        Err(BridgeError::IllegalSagaTransition { .. })
+    ));
+
+    // 2. Different certificate simulation_outcome_digest fails gate even with matching approval_digest!
+    let tampered_cert = SimulationCertificate::new_authenticated(
+        exec_id.0,
+        bundle.block_ref,
+        bundle.mandate_hash,
+        bundle.expires_at_unix_secs,
+        B256::repeat_byte(0x55),
+    );
+    assert!(matches!(
+        verify_pre_broadcast_gate(
+            &bundle,
+            &tampered_cert,
+            tampered_cert.approval_digest,
+            now + 5,
+            Some(&fx.store),
+            std::slice::from_ref(&fx.claim),
+        ),
+        Err(ExecError::InvalidBoundaryReservation { .. })
+    ));
+
+    // 3. Linear-handle release consumes unbound claim, invalidates its persisted claim_id, and unblocks hold!
+    let released_claim_id = fx.claim.claim_id();
+    fx.store
+        .release_submission_claim(fx.claim)
+        .expect("release unbound claim");
+    assert!(matches!(
+        fx.store.verify_active_submission_claim(
+            released_claim_id,
+            fx.saga_id,
+            BoundaryId(42),
+            exec_id,
+            now + 6,
+        ),
+        Err(BridgeError::ApprovalInvalid { .. })
+    ));
+    let held = fx
+        .store
+        .enter_recoverable_custody_hold(fx.saga_id, "safe hold after release", now + 7)
+        .expect("hold succeeds once claim released");
+    assert_eq!(held.state, SagaState::RecoverableCustodyHold);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper isolating reverted second-envelope settlement rejection"
+)]
+async fn assert_reverted_second_tx_blocks_settlement(
+    dir: &TempDir,
+    url: Url,
+    state: &MockRpcState,
+    signer: &ExecutionSigner,
+    bundle: &LoweredBundle,
+    cert: &SimulationCertificate,
+    att: &CertifiedWaveSpendAttestation,
+    tx1_hash: B256,
+    blk: B256,
+    now: u64,
+) -> Result<(), String> {
+    let total_debit = 1_000_000_000_000_000u64;
+    let exec_id = bundle.compute_execution_id();
+    let fx_rev = setup_live_wave1_claim(
+        &dir.path().join("r2_m1_rev.redb"),
+        url.clone(),
+        state,
+        signer.address(),
+        att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 90,
+    )
+    .await?;
+    let b_rev = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url).map_err(|e| e.to_string())?,
+        ExecutionJournal::open(dir.path().join("r2_m1_jrev.redb")).map_err(|e| e.to_string())?,
+        BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now))),
+    )
+    .map_err(|e| e.to_string())?;
+    let auth_rev = BroadcastAuthorization {
+        bundle,
+        certificate: Some(cert),
+        expected_approval_digest: cert.approval_digest,
+        now_unix_secs: now,
+        saga_store: Some(&fx_rev.store),
+        boundary_claims: std::slice::from_ref(&fx_rev.claim),
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    let _ = b_rev
+        .broadcast_bundle(&auth_rev, signer)
+        .await
+        .map_err(|e| e.to_string())?;
+    state.receipts_by_tx.lock().await.insert(
+        tx1_hash,
+        mock_custom_receipt_value(
+            tx1_hash,
+            blk,
+            signer.address(),
+            MockTxReceiptOutcome::Reverted,
+        ),
+    );
+    match b_rev
+        .verify_and_settle_post_async_saga(&fx_rev.store, fx_rev.saga_id, exec_id, now + 10)
+        .await
+    {
+        Err(ExecError::JournalTransitionError { tx_index: 1, .. }) => Ok(()),
+        other => Err(format!(
+            "expected JournalTransitionError(tx_index=1), got {other:?}"
+        )),
+    }
+}
+
+#[tokio::test]
+async fn r2_m1_multi_envelope_settlement_rejects_partial_or_reverted_bundle() {
+    let dir = TempDir::new().expect("tempdir");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(35).expect("signer");
+    let now = 1_764_370_500;
+    let total_debit = 1_000_000_000_000_000u64;
+    let mut bundle = sample_two_tx_bundle(Chain::Base, signer.address(), 40, now + 120);
+    bundle.wave = 1;
+    bundle.required_boundaries = vec![BoundaryId(42)];
+    let (cert, att) =
+        simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+    let exec_id = bundle.compute_execution_id();
+    let fx = setup_live_wave1_claim(
+        &dir.path().join("r2_m1_a.redb"),
+        url.clone(),
+        &state,
+        signer.address(),
+        &att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 90,
+    )
+    .await
+    .expect("wave1 fixture");
+    let blk = *state.canonical_block_hash.lock().await;
+    let broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url.clone()).expect("erpc"),
+        ExecutionJournal::open(dir.path().join("r2_m1_ja.redb")).expect("journal"),
+        BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now))),
+    )
+    .expect("broadcaster");
+    let auth = BroadcastAuthorization {
+        bundle: &bundle,
+        certificate: Some(&cert),
+        expected_approval_digest: cert.approval_digest,
+        now_unix_secs: now,
+        saga_store: Some(&fx.store),
+        boundary_claims: std::slice::from_ref(&fx.claim),
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    let receipt = broadcaster
+        .broadcast_bundle(&auth, &signer)
+        .await
+        .expect("broadcast 2-tx wave-1 bundle");
+    let tx0 = receipt.transactions.first().expect("tx0").tx_hash;
+    let tx1 = receipt.transactions.get(1).expect("tx1").tx_hash;
+
+    // 1. Only tx #0 confirmed (tx #1 still pending) MUST fail closed!
+    state.receipts_by_tx.lock().await.insert(
+        tx0,
+        mock_custom_receipt_value(tx0, blk, signer.address(), MockTxReceiptOutcome::Succeeded),
+    );
+    assert!(matches!(
+        broadcaster
+            .verify_and_settle_post_async_saga(&fx.store, fx.saga_id, exec_id, now + 10)
+            .await,
+        Err(ExecError::JournalTransitionError { tx_index: 1, .. })
+    ));
+
+    // 2. Separate 2-tx run where tx #1 REVERTS (status=0x0) MUST fail closed!
+    assert_reverted_second_tx_blocks_settlement(
+        &dir, url, &state, &signer, &bundle, &cert, &att, tx1, blk, now,
+    )
+    .await
+    .expect("reverted tx1 rejected");
+
+    // 3. Once BOTH tx #0 and tx #1 succeed canonically on bundle A, settlement succeeds!
+    state.receipts_by_tx.lock().await.insert(
+        tx1,
+        mock_custom_receipt_value(tx1, blk, signer.address(), MockTxReceiptOutcome::Succeeded),
+    );
+    let settled = broadcaster
+        .verify_and_settle_post_async_saga(&fx.store, fx.saga_id, exec_id, now + 15)
+        .await
+        .expect("both succeeded envelopes settle cleanly");
+    assert_eq!(settled.state, SagaState::Settled);
+    fx.store.verify_store_invariants().expect("invariants pass");
+}
+
+#[tokio::test]
+async fn r2_m10_legacy_pending_journal_entry_backfills_only_with_authorized_matching_bytes() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("r2_m10_legacy.redb");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(37).expect("signer");
+    let now = 1_764_370_500;
+    let bundle = sample_raw_bundle(Chain::Base, signer.address(), 55, 0, Vec::new(), now + 120);
+    let cert = issue_valid_certificate(&bundle);
+    let exec_id = bundle.compute_execution_id();
+    let tx0 = bundle.transactions.first().expect("tx0");
+    let signed_tx = sign_sealed_tx_to_raw_rlp(
+        &signer,
+        Chain::Base,
+        tx0,
+        Eip1559FeeParams {
+            max_fee_per_gas: bundle.max_fee_per_gas,
+            max_priority_fee_per_gas: bundle.max_priority_fee_per_gas,
+            gas_limit: bundle.gas_limit,
+        },
+    )
+    .expect("sign tx0");
+
+    // 1. Initialize tables then write a genuine pre-v2 JSON row (missing schema_version, raw_eip2718, deadlines).
+    drop(ExecutionJournal::open(&db_path).expect("init tables"));
+    write_legacy_v1_pending_entry_to_redb(
+        &db_path,
+        exec_id,
+        &bundle,
+        signer.address(),
+        signed_tx.tx_hash,
+        now,
+    )
+    .expect("inject legacy v1 row");
+
+    let journal = ExecutionJournal::open(&db_path).expect("reopen with legacy row");
+    let pending = journal
+        .list_pending_entries()
+        .expect("legacy scan succeeds");
+    assert_eq!(pending.len(), 1);
+    let legacy = pending.first().expect("legacy row");
+    assert_eq!(legacy.schema_version, 0, "legacy row defaults to schema 0");
+    assert!(
+        legacy.raw_eip2718.is_empty(),
+        "legacy row lacks raw_eip2718"
+    );
+
+    let broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url).expect("erpc"),
+        journal,
+        BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now + 5))),
+    )
+    .expect("broadcaster");
+    // 2. Direct resume before backfill fails closed with zero RPC sends!
+    assert!(matches!(
+        broadcaster
+            .resume_pending_broadcast(exec_id, 0, None, None, now + 5)
+            .await,
+        Err(ExecError::JournalTransitionError { .. })
+    ));
+    assert_eq!(state.send_calls.load(Ordering::SeqCst), 0);
+
+    // 3. Backfill with 1-bit tampered raw bytes fails closed!
+    let mut bad_raw = signed_tx.raw_eip2718.to_vec();
+    if let Some(b) = bad_raw.last_mut() {
+        *b ^= 0x01;
+    }
+    assert!(
+        broadcaster
+            .journal()
+            .backfill_legacy_pending_entry(BackfillPendingTxRequest {
+                execution_id: exec_id,
+                tx_index: 0,
+                raw_eip2718: bad_raw,
+                bundle: &bundle,
+                certificate: &cert,
+                expected_approval_digest: cert.approval_digest,
+                saga_store: None,
+                boundary_claims: &[],
+                now_unix_secs: now + 5,
+            })
+            .is_err(),
+        "tampered backfill bytes rejected"
+    );
+
+    // 4. Backfill with authorized matching signed bytes upgrades schema -> v2 and unblocks resume!
+    let upgraded = broadcaster
+        .journal()
+        .backfill_legacy_pending_entry(BackfillPendingTxRequest {
+            execution_id: exec_id,
+            tx_index: 0,
+            raw_eip2718: signed_tx.raw_eip2718.to_vec(),
+            bundle: &bundle,
+            certificate: &cert,
+            expected_approval_digest: cert.approval_digest,
+            saga_store: None,
+            boundary_claims: &[],
+            now_unix_secs: now + 5,
+        })
+        .expect("authorized backfill upgrades legacy row");
+    assert_eq!(upgraded.schema_version, CURRENT_JOURNAL_SCHEMA_VERSION);
+    let resumed = broadcaster
+        .resume_pending_broadcast(exec_id, 0, None, None, now + 5)
+        .await
+        .expect("resumes cleanly after authorized backfill");
+    assert_eq!(resumed.tx_hash, signed_tx.tx_hash);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper injecting genuine pre-v2 Broadcasted/Confirmed journal rows into redb"
+)]
+fn write_legacy_v1_broadcast_or_confirmed_entry_to_redb(
+    db_path: &Path,
+    exec_id: ExecutionId,
+    tx_index: u32,
+    bundle: &LoweredBundle,
+    sender: Address,
+    tx_hash: B256,
+    state_json: &Value,
+    lease_status: &str,
+    now: u64,
+) -> Result<(), String> {
+    const JOURNAL_TBL: TableDefinition<'_, &[u8; 36], &[u8]> =
+        TableDefinition::new("execution_journal");
+    const LEASE_TBL: TableDefinition<'_, &[u8; 36], &[u8]> = TableDefinition::new("nonce_leases");
+    let tx_idx_usize = usize::try_from(tx_index).map_err(|e| e.to_string())?;
+    let tx = bundle
+        .transactions
+        .get(tx_idx_usize)
+        .ok_or_else(|| format!("missing tx {tx_index}"))?;
+    let tx_env_hash = tx.tx_digest(bundle.chain, sender);
+    let legacy_entry_json = json!({
+        "execution_id": exec_id,
+        "tx_index": tx_index,
+        "chain": bundle.chain,
+        "sender": sender,
+        "nonce": tx.nonce,
+        "tx_envelope_hash": tx_env_hash,
+        "raw_tx_digest": tx_hash,
+        "max_fee_per_gas": bundle.max_fee_per_gas,
+        "max_priority_fee_per_gas": bundle.max_priority_fee_per_gas,
+        "created_at_unix_secs": now,
+        "updated_at_unix_secs": now,
+        "state": state_json
+    });
+    let lease_json = json!({
+        "chain": bundle.chain,
+        "sender": sender,
+        "nonce": tx.nonce,
+        "execution_id": exec_id,
+        "tx_index": tx_index,
+        "tx_envelope_hash": tx_env_hash,
+        "status": lease_status,
+        "leased_at_unix_secs": now
+    });
+    let mut j_key = [0u8; 36];
+    if let Some(dst) = j_key.get_mut(..32) {
+        dst.copy_from_slice(exec_id.0.as_slice());
+    }
+    if let Some(dst) = j_key.get_mut(32..36) {
+        dst.copy_from_slice(&tx_index.to_be_bytes());
+    }
+    let mut l_key = [0u8; 36];
+    if let Some(dst) = l_key.get_mut(..8) {
+        dst.copy_from_slice(&bundle.chain.chain_id().0.to_be_bytes());
+    }
+    if let Some(dst) = l_key.get_mut(8..28) {
+        dst.copy_from_slice(sender.as_slice());
+    }
+    if let Some(dst) = l_key.get_mut(28..36) {
+        dst.copy_from_slice(&tx.nonce.to_be_bytes());
+    }
+    let db = RedbDatabase::open(db_path).map_err(|e| e.to_string())?;
+    let write_txn = db.begin_write().map_err(|e| e.to_string())?;
+    {
+        let mut jt = write_txn
+            .open_table(JOURNAL_TBL)
+            .map_err(|e| e.to_string())?;
+        let mut lt = write_txn.open_table(LEASE_TBL).map_err(|e| e.to_string())?;
+        let jb = serde_json::to_vec(&legacy_entry_json).map_err(|e| e.to_string())?;
+        let lb = serde_json::to_vec(&lease_json).map_err(|e| e.to_string())?;
+        let _ = jt
+            .insert(&j_key, jb.as_slice())
+            .map_err(|e| e.to_string())?;
+        let _ = lt
+            .insert(&l_key, lb.as_slice())
+            .map_err(|e| e.to_string())?;
+    }
+    write_txn.commit().map_err(|e| e.to_string())
+}
+
+#[tokio::test]
+async fn r3_b2_bound_claim_refuses_release_and_rejects_concurrent_acquisition() {
+    let dir = TempDir::new().expect("tempdir");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(41).expect("signer");
+    let now = 1_764_370_500;
+    let debit = 1_000_000_000_000_000u64;
+    let bundle = sample_raw_bundle(
+        Chain::Base,
+        signer.address(),
+        60,
+        1,
+        vec![BoundaryId(42)],
+        now + 120,
+    );
+    let (cert, att) =
+        simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+    let fx = setup_live_wave1_claim(
+        &dir.path().join("r3_b2_saga.redb"),
+        url.clone(),
+        &state,
+        signer.address(),
+        &att,
+        AssetId::native(Chain::Base),
+        debit * 2,
+        debit,
+        now,
+        now + 90,
+    )
+    .await
+    .expect("wave1 fixture");
+
+    // 1. Exclusive single-owner acquisition: 2nd concurrent caller MUST fail closed!
+    let dup_claim = fx.store.acquire_submission_claim(BoundaryId(42), &att, now);
+    assert!(
+        matches!(dup_claim, Err(BridgeError::IllegalSagaTransition { .. })),
+        "concurrent unexpired submission claim acquisition must fail closed, got {dup_claim:?}"
+    );
+
+    // 2. Once Broadcaster binds tx hashes onto claim (even on ambiguous RPC failure),
+    //    release_submission_claim(claim) MUST fail closed!
+    let broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url).expect("erpc"),
+        ExecutionJournal::open(dir.path().join("r3_b2_j.redb")).expect("journal"),
+        BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now))),
+    )
+    .expect("broadcaster");
+    state.fail_send_raw_once.store(true, Ordering::SeqCst);
+    let auth = BroadcastAuthorization {
+        bundle: &bundle,
+        certificate: Some(&cert),
+        expected_approval_digest: cert.approval_digest,
+        now_unix_secs: now,
+        saga_store: Some(&fx.store),
+        boundary_claims: std::slice::from_ref(&fx.claim),
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    assert!(matches!(
+        broadcaster.broadcast_bundle(&auth, &signer).await,
+        Err(ExecError::BroadcastFailed { .. })
+    ));
+    let rel_err = fx
+        .store
+        .release_submission_claim(fx.claim)
+        .expect_err("bound claim must refuse release");
+    assert!(matches!(rel_err, BridgeError::IllegalSagaTransition { .. }));
+}
+
+fn seed_legacy_two_tx_wave1_rows(
+    db_path: &Path,
+    signer: &ExecutionSigner,
+    bundle: &LoweredBundle,
+    blk: B256,
+    now: u64,
+) -> Result<(B256, B256, Vec<Vec<u8>>), String> {
+    let exec_id = bundle.compute_execution_id();
+    let fees = Eip1559FeeParams {
+        max_fee_per_gas: bundle.max_fee_per_gas,
+        max_priority_fee_per_gas: bundle.max_priority_fee_per_gas,
+        gas_limit: bundle.gas_limit,
+    };
+    let s0 = sign_sealed_tx_to_raw_rlp(
+        signer,
+        Chain::Base,
+        bundle.transactions.first().ok_or("missing tx0")?,
+        fees,
+    )
+    .map_err(|e| e.to_string())?;
+    let s1 = sign_sealed_tx_to_raw_rlp(
+        signer,
+        Chain::Base,
+        bundle.transactions.get(1).ok_or("missing tx1")?,
+        fees,
+    )
+    .map_err(|e| e.to_string())?;
+    drop(ExecutionJournal::open(db_path).map_err(|e| e.to_string())?);
+    write_legacy_v1_broadcast_or_confirmed_entry_to_redb(
+        db_path,
+        exec_id,
+        0,
+        bundle,
+        signer.address(),
+        s0.tx_hash,
+        &json!({ "confirmed": { "tx_hash": s0.tx_hash, "block_hash": blk, "block_number": 26_515_168u64, "execution_status": "succeeded" } }),
+        "released_confirmed",
+        now,
+    )?;
+    write_legacy_v1_broadcast_or_confirmed_entry_to_redb(
+        db_path,
+        exec_id,
+        1,
+        bundle,
+        signer.address(),
+        s1.tx_hash,
+        &json!({ "broadcasted": { "tx_hash": s1.tx_hash } }),
+        "active",
+        now,
+    )?;
+    Ok((
+        s0.tx_hash,
+        s1.tx_hash,
+        vec![s0.raw_eip2718.to_vec(), s1.raw_eip2718.to_vec()],
+    ))
+}
+
+#[tokio::test]
+async fn r3_m10_legacy_broadcast_and_confirmed_wave1_backfill_settles_without_rebroadcast() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("r3_m10_j.redb");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(43).expect("signer");
+    let now = 1_764_370_500;
+    let total_debit = 1_000_000_000_000_000u64;
+    let mut bundle = sample_two_tx_bundle(Chain::Base, signer.address(), 70, now + 120);
+    bundle.wave = 1;
+    bundle.required_boundaries = vec![BoundaryId(42)];
+    let (cert, att) =
+        simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+    let exec_id = bundle.compute_execution_id();
+    let fx = setup_live_wave1_claim(
+        &dir.path().join("r3_m10_saga.redb"),
+        url.clone(),
+        &state,
+        signer.address(),
+        &att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 90,
+    )
+    .await
+    .expect("wave1 fixture");
+    let blk = *state.canonical_block_hash.lock().await;
+    let (tx0_hash, tx1_hash, all_raw) =
+        seed_legacy_two_tx_wave1_rows(&db_path, &signer, &bundle, blk, now).expect("seed legacy");
+    let broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url).expect("erpc"),
+        ExecutionJournal::open(&db_path).expect("reopen journal"),
+        BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now + 10))),
+    )
+    .expect("broadcaster");
+
+    assert!(
+        broadcaster
+            .verify_and_settle_post_async_saga(&fx.store, fx.saga_id, exec_id, now + 5)
+            .await
+            .is_err(),
+        "un-backfilled legacy rows must fail settlement"
+    );
+    let make_req = |tx_index, ts| BackfillLegacyBroadcastRequest {
+        execution_id: exec_id,
+        tx_index,
+        all_bundle_raw_eip2718: &all_raw,
+        bundle: &bundle,
+        certificate: &cert,
+        expected_approval_digest: cert.approval_digest,
+        saga_store: Some(&fx.store),
+        boundary_claims: std::slice::from_ref(&fx.claim),
+        now_unix_secs: ts,
+    };
+    for tx_index in [0u32, 1u32] {
+        let up = broadcaster
+            .journal()
+            .backfill_legacy_broadcast_metadata(make_req(tx_index, now + 6))
+            .expect("legacy broadcast/confirmed backfill succeeds");
+        assert_eq!(up.schema_version, CURRENT_JOURNAL_SCHEMA_VERSION);
+        assert_eq!(up.total_bundle_txs, 2);
+        assert_eq!(
+            up.boundary_claim_refs.first().map(|r| r.claim_id),
+            Some(fx.claim.claim_id())
+        );
+    }
+    assert!(
+        broadcaster
+            .journal()
+            .backfill_legacy_broadcast_metadata(make_req(0, now + 7))
+            .is_err(),
+        "v2 row must reject legacy backfill"
+    );
+    for tx_hash in [tx0_hash, tx1_hash] {
+        state.receipts_by_tx.lock().await.insert(
+            tx_hash,
+            mock_custom_receipt_value(
+                tx_hash,
+                blk,
+                signer.address(),
+                MockTxReceiptOutcome::Succeeded,
+            ),
+        );
+    }
+    let settled = broadcaster
+        .verify_and_settle_post_async_saga(&fx.store, fx.saga_id, exec_id, now + 10)
+        .await
+        .expect("backfilled legacy Wave-1 rows settle cleanly without rebroadcast");
+    assert_eq!(settled.state, SagaState::Settled);
+    assert_eq!(state.send_calls.load(Ordering::SeqCst), 0);
+}
+
+fn assert_unrelated_signed_tx_rejected_by_claim_bind(
+    fx: &Wave1Fixture,
+    signer: &ExecutionSigner,
+    bundle: &LoweredBundle,
+    now: u64,
+) -> Result<(), String> {
+    let fees = Eip1559FeeParams {
+        max_fee_per_gas: bundle.max_fee_per_gas,
+        max_priority_fee_per_gas: bundle.max_priority_fee_per_gas,
+        gas_limit: bundle.gas_limit,
+    };
+    let mut bogus_sealed = bundle
+        .transactions
+        .first()
+        .ok_or_else(|| "missing tx0".to_owned())?
+        .clone();
+    bogus_sealed.value = U256::from(123u64);
+    let bogus_signed = sign_sealed_tx_to_raw_rlp(signer, Chain::Base, &bogus_sealed, fees)
+        .map_err(|e| e.to_string())?;
+    let valid_tx1 = sign_sealed_tx_to_raw_rlp(
+        signer,
+        Chain::Base,
+        bundle
+            .transactions
+            .get(1)
+            .ok_or_else(|| "missing tx1".to_owned())?,
+        fees,
+    )
+    .map_err(|e| e.to_string())?;
+    if fx
+        .store
+        .bind_submission_claim_envelopes(
+            &fx.claim,
+            bundle,
+            &[
+                bogus_signed.raw_eip2718.to_vec(),
+                valid_tx1.raw_eip2718.to_vec(),
+            ],
+            now,
+        )
+        .is_ok()
+    {
+        return Err("unrelated signed tx must fail bind_submission_claim_envelopes".to_owned());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn r4_m1_journal_precedes_claim_binding_and_unbound_resume_fails_closed() {
+    let dir = TempDir::new().expect("tempdir");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(45).expect("signer");
+    let now = 1_764_370_500;
+    let total_debit = 1_000_000_000_000_000u64;
+    let mut bundle = sample_two_tx_bundle(Chain::Base, signer.address(), 80, now + 120);
+    bundle.wave = 1;
+    bundle.required_boundaries = vec![BoundaryId(42)];
+    let (cert, att) =
+        simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+    let exec_id = bundle.compute_execution_id();
+
+    let mk_fx = async |name: &str| {
+        let path = dir.path().join(name);
+        setup_live_wave1_claim(
+            &path,
+            url.clone(),
+            &state,
+            signer.address(),
+            &att,
+            AssetId::native(Chain::Base),
+            total_debit * 2,
+            total_debit,
+            now,
+            now + 90,
+        )
+        .await
+    };
+    let fx_bound = mk_fx("r4_m1_bound.redb").await.expect("bound fixture");
+    let fx_unbound = mk_fx("r4_m1_unbound.redb").await.expect("unbound fixture");
+    assert_eq!(fx_bound.claim.claim_id(), fx_unbound.claim.claim_id());
+    assert_unrelated_signed_tx_rejected_by_claim_bind(&fx_unbound, &signer, &bundle, now)
+        .expect("unrelated tx rejected");
+
+    let broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url).expect("erpc"),
+        ExecutionJournal::open(dir.path().join("r4_m1_j.redb")).expect("journal"),
+        BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now + 2))),
+    )
+    .expect("broadcaster");
+    state.fail_send_raw_once.store(true, Ordering::SeqCst);
+    let auth_bound = BroadcastAuthorization {
+        bundle: &bundle,
+        certificate: Some(&cert),
+        expected_approval_digest: cert.approval_digest,
+        now_unix_secs: now,
+        saga_store: Some(&fx_bound.store),
+        boundary_claims: std::slice::from_ref(&fx_bound.claim),
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    assert!(matches!(
+        broadcaster.broadcast_bundle(&auth_bound, &signer).await,
+        Err(ExecError::BroadcastFailed { .. })
+    ));
+    assert_eq!(
+        broadcaster
+            .journal()
+            .load_entries_for_execution(exec_id)
+            .expect("load entries")
+            .len(),
+        2,
+        "BOTH tx #0 and tx #1 durably journaled atomically before binding & send"
+    );
+    assert!(matches!(
+        broadcaster
+            .resume_pending_broadcast(exec_id, 0, Some(&fx_unbound.store), None, now + 2)
+            .await,
+        Err(ExecError::InvalidBoundaryReservation { .. })
+    ));
+    assert_eq!(state.send_calls.load(Ordering::SeqCst), 1);
+
+    let auth_unbound = BroadcastAuthorization {
+        saga_store: Some(&fx_unbound.store),
+        boundary_claims: std::slice::from_ref(&fx_unbound.claim),
+        ..auth_bound
+    };
+    let retry_ok = broadcaster
+        .broadcast_bundle(&auth_unbound, &signer)
+        .await
+        .expect("idempotent broadcast_bundle reuses journal rows, binds claim, and sends 0..2");
+    assert_eq!(retry_ok.transactions.len(), 2);
+    let live_bound = fx_unbound
+        .store
+        .verify_active_submission_claim(
+            fx_unbound.claim.claim_id(),
+            fx_unbound.saga_id,
+            BoundaryId(42),
+            exec_id,
+            now + 2,
+        )
+        .expect("live bound claim");
+    assert_eq!(live_bound.bound_tx_hashes.len(), 2);
+}
+
+#[tokio::test]
+async fn r4_m6_rejected_legacy_broadcast_backfill_leaves_saga_store_unmutated() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("r4_m6_j.redb");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(47).expect("signer");
+    let now = 1_764_370_500;
+    let total_debit = 1_000_000_000_000_000u64;
+    let mut bundle = sample_two_tx_bundle(Chain::Base, signer.address(), 85, now + 120);
+    bundle.wave = 1;
+    bundle.required_boundaries = vec![BoundaryId(42)];
+    let (cert, att) =
+        simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+    let exec_id = bundle.compute_execution_id();
+    let fx = setup_live_wave1_claim(
+        &dir.path().join("r4_m6_saga.redb"),
+        url,
+        &state,
+        signer.address(),
+        &att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 90,
+    )
+    .await
+    .expect("wave1 fixture");
+    let fees = Eip1559FeeParams {
+        max_fee_per_gas: bundle.max_fee_per_gas,
+        max_priority_fee_per_gas: bundle.max_priority_fee_per_gas,
+        gas_limit: bundle.gas_limit,
+    };
+    let s0 = sign_sealed_tx_to_raw_rlp(
+        &signer,
+        Chain::Base,
+        bundle.transactions.first().expect("tx0"),
+        fees,
+    )
+    .expect("sign tx0");
+    let s1 = sign_sealed_tx_to_raw_rlp(
+        &signer,
+        Chain::Base,
+        bundle.transactions.get(1).expect("tx1"),
+        fees,
+    )
+    .expect("sign tx1");
+    let all_raw = vec![s0.raw_eip2718.to_vec(), s1.raw_eip2718.to_vec()];
+
+    // Inject a legacy journal row in ReservedPendingBroadcast (rejected by backfill_legacy_broadcast_metadata!)
+    drop(ExecutionJournal::open(&db_path).expect("init tables"));
+    write_legacy_v1_pending_entry_to_redb(
+        &db_path,
+        exec_id,
+        &bundle,
+        signer.address(),
+        s0.tx_hash,
+        now,
+    )
+    .expect("write legacy pending row");
+    let journal = ExecutionJournal::open(&db_path).expect("reopen journal");
+
+    let err = journal
+        .backfill_legacy_broadcast_metadata(BackfillLegacyBroadcastRequest {
+            execution_id: exec_id,
+            tx_index: 0,
+            all_bundle_raw_eip2718: &all_raw,
+            bundle: &bundle,
+            certificate: &cert,
+            expected_approval_digest: cert.approval_digest,
+            saga_store: Some(&fx.store),
+            boundary_claims: std::slice::from_ref(&fx.claim),
+            now_unix_secs: now + 5,
+        })
+        .expect_err("ReservedPendingBroadcast row must be rejected by legacy broadcast backfill");
+    assert!(matches!(err, ExecError::JournalTransitionError { .. }));
+
+    // CrossChainSagaStore claim MUST remain completely unbound (zero partial mutation) and releasable!
+    let live = fx
+        .store
+        .verify_active_submission_claim(
+            fx.claim.claim_id(),
+            fx.saga_id,
+            BoundaryId(42),
+            exec_id,
+            now + 5,
+        )
+        .expect("claim still live");
+    assert!(
+        live.bound_tx_hashes.is_empty(),
+        "rejected backfill must leave CrossChainSagaStore submission_claims unbound"
+    );
+    fx.store
+        .release_submission_claim(fx.claim)
+        .expect("unmutated unbound claim remains cleanly releasable");
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture simulating true process crash between atomic journal commit and claim binding"
+)]
+async fn seed_crash_between_journal_and_bind(
+    journal_path: &Path,
+    bound_saga_path: &Path,
+    crash_saga_path: &Path,
+    url: &Url,
+    state: &Arc<MockRpcState>,
+    signer: &ExecutionSigner,
+    bundle: &LoweredBundle,
+    cert: &SimulationCertificate,
+    att: &CertifiedWaveSpendAttestation,
+    total_debit: u64,
+    now: u64,
+) -> Result<B256, String> {
+    let fx_bound = setup_live_wave1_claim(
+        bound_saga_path,
+        url.clone(),
+        state,
+        signer.address(),
+        att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 90,
+    )
+    .await?;
+    let fx_crash = setup_live_wave1_claim(
+        crash_saga_path,
+        url.clone(),
+        state,
+        signer.address(),
+        att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 90,
+    )
+    .await?;
+    if fx_bound.claim.claim_id() != fx_crash.claim.claim_id() {
+        return Err("bound and crash fixtures must derive identical claim_id".to_owned());
+    }
+    let broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url.clone()).map_err(|e| e.to_string())?,
+        ExecutionJournal::open(journal_path).map_err(|e| e.to_string())?,
+        BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now + 2))),
+    )
+    .map_err(|e| e.to_string())?;
+    state.fail_send_raw_once.store(true, Ordering::SeqCst);
+    let auth = BroadcastAuthorization {
+        bundle,
+        certificate: Some(cert),
+        expected_approval_digest: cert.approval_digest,
+        now_unix_secs: now,
+        saga_store: Some(&fx_bound.store),
+        boundary_claims: std::slice::from_ref(&fx_bound.claim),
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    if !matches!(
+        broadcaster.broadcast_bundle(&auth, signer).await,
+        Err(ExecError::BroadcastFailed { .. })
+    ) {
+        return Err("expected BroadcastFailed after atomic journal commit".to_owned());
+    }
+    let sid = fx_crash.saga_id;
+    // TRUE CRASH: drop in-memory BoundarySubmissionClaim handle, ExecutionJournal, and store!
+    drop(fx_crash);
+    drop(fx_bound);
+    drop(broadcaster);
+    Ok(sid)
+}
+
+#[tokio::test]
+async fn r5_m1_true_restart_drops_claim_handle_and_resumes_via_recovery_bundle() {
+    let dir = TempDir::new().expect("tempdir");
+    let journal_path = dir.path().join("r5_m1_journal.redb");
+    let bound_saga_path = dir.path().join("r5_m1_bound_saga.redb");
+    let crash_saga_path = dir.path().join("r5_m1_crash_saga.redb");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(49).expect("signer");
+    let now = 1_764_370_500;
+    let total_debit = 1_000_000_000_000_000u64;
+    let mut bundle = sample_two_tx_bundle(Chain::Base, signer.address(), 90, now + 120);
+    bundle.wave = 1;
+    bundle.required_boundaries = vec![BoundaryId(42)];
+    let (cert, att) =
+        simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+    let exec_id = bundle.compute_execution_id();
+
+    let saga_id = seed_crash_between_journal_and_bind(
+        &journal_path,
+        &bound_saga_path,
+        &crash_saga_path,
+        &url,
+        &state,
+        &signer,
+        &bundle,
+        &cert,
+        &att,
+        total_debit,
+        now,
+    )
+    .await
+    .expect("seed crash state");
+
+    // TRUE RESTART: reopen BOTH ExecutionJournal and CrossChainSagaStore from disk with ZERO claim handle!
+    let reopened_store =
+        CrossChainSagaStore::open(&crash_saga_path).expect("reopen unbound crash saga store");
+    assert!(
+        reopened_store
+            .acquire_submission_claim(BoundaryId(42), &att, now + 2)
+            .is_err(),
+        "unexpired persisted unbound claim blocks reacquisition on restart"
+    );
+    let reopened_broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url).expect("erpc"),
+        ExecutionJournal::open(&journal_path).expect("reopen journal"),
+        BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now + 2))),
+    )
+    .expect("reopen broadcaster");
+    let sends_before_resume = state.send_calls.load(Ordering::SeqCst);
+
+    // 1. Missing or tampered recovery_bundle fails closed with zero sends!
+    assert!(matches!(
+        reopened_broadcaster
+            .resume_pending_broadcast(exec_id, 0, Some(&reopened_store), None, now + 2)
+            .await,
+        Err(ExecError::InvalidBoundaryReservation { .. })
+    ));
+    let mut tampered = bundle.clone();
+    tampered.bundle_id = tampered.bundle_id.saturating_add(7);
+    assert!(matches!(
+        reopened_broadcaster
+            .resume_pending_broadcast(exec_id, 0, Some(&reopened_store), Some(&tampered), now + 2)
+            .await,
+        Err(ExecError::InvalidBoundaryReservation { .. })
+    ));
+    assert_eq!(state.send_calls.load(Ordering::SeqCst), sends_before_resume);
+
+    // 2. Genuine recovery_bundle authenticates & binds persisted claim and resumes BOTH tx #0 and tx #1!
+    let tx0 = reopened_broadcaster
+        .resume_pending_broadcast(exec_id, 0, Some(&reopened_store), Some(&bundle), now + 2)
+        .await
+        .expect("true restart resumes tx #0 via bind_persisted_claim_envelopes_for_recovery");
+    let tx1 = reopened_broadcaster
+        .resume_pending_broadcast(exec_id, 1, Some(&reopened_store), None, now + 3)
+        .await
+        .expect("tx #1 resumes cleanly now that persisted claim is bound and authenticated");
+    let persisted_claim = reopened_store
+        .load_active_submission_claim(saga_id)
+        .expect("load claim")
+        .expect("claim exists");
+    assert!(persisted_claim.envelopes_authenticated);
+    assert_eq!(
+        persisted_claim.bound_tx_hashes,
+        vec![tx0.tx_hash, tx1.tx_hash]
+    );
+
+    // 3. Both txs confirm onchain and saga settles cleanly!
+    let blk = *state.canonical_block_hash.lock().await;
+    for tx_hash in [tx0.tx_hash, tx1.tx_hash] {
+        state.receipts_by_tx.lock().await.insert(
+            tx_hash,
+            mock_custom_receipt_value(
+                tx_hash,
+                blk,
+                signer.address(),
+                MockTxReceiptOutcome::Succeeded,
+            ),
+        );
+    }
+    let settled = reopened_broadcaster
+        .verify_and_settle_post_async_saga(&reopened_store, saga_id, exec_id, now + 10)
+        .await
+        .expect("recovered crash-between-journal-and-bind bundle settles cleanly");
+    assert_eq!(settled.state, SagaState::Settled);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper exercising concurrent mark_replaced vs backfill_legacy_broadcast_metadata serialization"
+)]
+async fn assert_concurrent_replaced_backfill_race_is_atomic(
+    dir: &TempDir,
+    url: Url,
+    state: &Arc<MockRpcState>,
+    signer: &ExecutionSigner,
+    bundle: &LoweredBundle,
+    cert: &SimulationCertificate,
+    att: &CertifiedWaveSpendAttestation,
+    blk: B256,
+    total_debit: u64,
+    bumped: u128,
+    now: u64,
+) -> Result<(), String> {
+    let exec_id = bundle.compute_execution_id();
+    let race_db = dir.path().join("r5_m5_race_j.redb");
+    let fx_race = setup_live_wave1_claim(
+        &dir.path().join("r5_m5_race_saga.redb"),
+        url,
+        state,
+        signer.address(),
+        att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 90,
+    )
+    .await?;
+    let (_, _, race_raw) = seed_legacy_two_tx_wave1_rows(&race_db, signer, bundle, blk, now)?;
+    let race_journal = Arc::new(ExecutionJournal::open(&race_db).map_err(|e| e.to_string())?);
+    let j_repl = Arc::clone(&race_journal);
+    let repl_handle = std::thread::spawn(move || {
+        j_repl.mark_replaced(exec_id, 1, B256::repeat_byte(0xE6), bumped, now + 5)
+    });
+    let backfill_res =
+        race_journal.backfill_legacy_broadcast_metadata(BackfillLegacyBroadcastRequest {
+            execution_id: exec_id,
+            tx_index: 1,
+            all_bundle_raw_eip2718: &race_raw,
+            bundle,
+            certificate: cert,
+            expected_approval_digest: cert.approval_digest,
+            saga_store: Some(&fx_race.store),
+            boundary_claims: std::slice::from_ref(&fx_race.claim),
+            now_unix_secs: now + 5,
+        });
+    let _repl_res = repl_handle
+        .join()
+        .map_err(|_| "mark_replaced thread panicked".to_owned())?;
+    let final_row = race_journal
+        .load_entry(exec_id, 1)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "missing final row".to_owned())?;
+    let final_claim = fx_race
+        .store
+        .load_active_submission_claim(fx_race.saga_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "missing final claim".to_owned())?;
+    if let Ok(up) = backfill_res {
+        if up.schema_version != CURRENT_JOURNAL_SCHEMA_VERSION
+            || !final_claim.envelopes_authenticated
+            || final_claim.bound_tx_hashes.len() != 2
+        {
+            return Err(
+                "winning backfill must upgrade journal to v2 and bind authenticated claim"
+                    .to_owned(),
+            );
+        }
+    } else if !matches!(final_row.state, TxJournalState::Replaced { .. })
+        || !final_claim.bound_tx_hashes.is_empty()
+        || final_claim.envelopes_authenticated
+    {
+        return Err(
+            "losing backfill against mark_replaced must leave claim unbound and unauthenticated"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn r5_m5_replaced_legacy_row_rejected_atomically_with_zero_saga_mutation() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("r5_m5_replaced_j.redb");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(51).expect("signer");
+    let now = 1_764_370_500;
+    let total_debit = 1_000_000_000_000_000u64;
+    let mut bundle = sample_two_tx_bundle(Chain::Base, signer.address(), 95, now + 120);
+    bundle.wave = 1;
+    bundle.required_boundaries = vec![BoundaryId(42)];
+    let (cert, att) =
+        simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+    let exec_id = bundle.compute_execution_id();
+    let fx = setup_live_wave1_claim(
+        &dir.path().join("r5_m5_saga.redb"),
+        url.clone(),
+        &state,
+        signer.address(),
+        &att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 90,
+    )
+    .await
+    .expect("wave1 fixture");
+    let blk = *state.canonical_block_hash.lock().await;
+    let (_tx0_hash, _tx1_hash, all_raw) =
+        seed_legacy_two_tx_wave1_rows(&db_path, &signer, &bundle, blk, now).expect("seed legacy");
+    let journal = Arc::new(ExecutionJournal::open(&db_path).expect("reopen journal"));
+
+    // 1. Replace legacy tx #1 (Broadcasted -> Replaced) BEFORE backfill!
+    let bumped = min_replacement_fee_bump(bundle.max_fee_per_gas).expect("fee bump");
+    let replaced = journal
+        .mark_replaced(exec_id, 1, B256::repeat_byte(0xE5), bumped, now + 4)
+        .expect("mark_replaced transitions legacy Broadcasted row -> Replaced");
+    assert!(matches!(replaced.state, TxJournalState::Replaced { .. }));
+
+    // 2. Backfilling Replaced legacy row MUST fail closed inside redb begin_write() with ZERO saga mutation!
+    let err = journal
+        .backfill_legacy_broadcast_metadata(BackfillLegacyBroadcastRequest {
+            execution_id: exec_id,
+            tx_index: 1,
+            all_bundle_raw_eip2718: &all_raw,
+            bundle: &bundle,
+            certificate: &cert,
+            expected_approval_digest: cert.approval_digest,
+            saga_store: Some(&fx.store),
+            boundary_claims: std::slice::from_ref(&fx.claim),
+            now_unix_secs: now + 5,
+        })
+        .expect_err("Replaced legacy row must be rejected by backfill_legacy_broadcast_metadata");
+    assert!(matches!(err, ExecError::JournalTransitionError { .. }));
+    let live = fx
+        .store
+        .verify_active_submission_claim(
+            fx.claim.claim_id(),
+            fx.saga_id,
+            BoundaryId(42),
+            exec_id,
+            now + 5,
+        )
+        .expect("claim still live");
+    assert!(
+        live.bound_tx_hashes.is_empty() && !live.envelopes_authenticated,
+        "rejected Replaced backfill must leave CrossChainSagaStore completely unmutated"
+    );
+    fx.store
+        .release_submission_claim(fx.claim)
+        .expect("unmutated claim remains releasable");
+
+    // 3. Concurrent race between mark_replaced and backfill_legacy_broadcast_metadata serializes atomically!
+    assert_concurrent_replaced_backfill_race_is_atomic(
+        &dir,
+        url,
+        &state,
+        &signer,
+        &bundle,
+        &cert,
+        &att,
+        blk,
+        total_debit,
+        bumped,
+        now,
+    )
+    .await
+    .expect("concurrent race serialized atomically");
+}
+
+#[tokio::test]
+async fn r6_m1_consumed_nonce_before_recovery_bind_leaves_claim_unbound_and_recoverable() {
+    let dir = TempDir::new().expect("tempdir");
+    let journal_path = dir.path().join("r6_m1_journal.redb");
+    let bound_saga_path = dir.path().join("r6_m1_bound_saga.redb");
+    let crash_saga_path = dir.path().join("r6_m1_crash_saga.redb");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(53).expect("signer");
+    let now = 1_764_370_500;
+    let total_debit = 1_000_000_000_000_000u64;
+    let mut bundle = sample_two_tx_bundle(Chain::Base, signer.address(), 90, now + 120);
+    bundle.wave = 1;
+    bundle.required_boundaries = vec![BoundaryId(42)];
+    let (cert, att) =
+        simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+    let exec_id = bundle.compute_execution_id();
+
+    let saga_id = seed_crash_between_journal_and_bind(
+        &journal_path,
+        &bound_saga_path,
+        &crash_saga_path,
+        &url,
+        &state,
+        &signer,
+        &bundle,
+        &cert,
+        &att,
+        total_debit,
+        now,
+    )
+    .await
+    .expect("seed crash state");
+
+    // Another tx already consumed nonce 90 during the outage (`onchain_nonce = 91 > 90`, `receipt = None`)!
+    *state.onchain_nonce.lock().await = 91;
+    let sends_before = state.send_calls.load(Ordering::SeqCst);
+
+    let reopened_store =
+        CrossChainSagaStore::open(&crash_saga_path).expect("reopen unbound crash saga store");
+    let reopened_broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url).expect("erpc"),
+        ExecutionJournal::open(&journal_path).expect("reopen journal"),
+        BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now + 2))),
+    )
+    .expect("reopen broadcaster");
+
+    // 1. Resuming tx #0 (nonce 90 < 91) MUST fail closed BEFORE binding the unbound claim!
+    assert!(matches!(
+        reopened_broadcaster
+            .resume_pending_broadcast(exec_id, 0, Some(&reopened_store), Some(&bundle), now + 2)
+            .await,
+        Err(ExecError::JournalTransitionError { .. })
+    ));
+    // 2. Resuming tx #1 (nonce 91 == 91, but earlier pending tx #0 has nonce 90 < 91) MUST ALSO fail
+    //    closed WITHOUT binding the unbound claim!
+    assert!(matches!(
+        reopened_broadcaster
+            .resume_pending_broadcast(exec_id, 1, Some(&reopened_store), Some(&bundle), now + 2)
+            .await,
+        Err(ExecError::JournalTransitionError { .. })
+    ));
+    assert_eq!(
+        state.send_calls.load(Ordering::SeqCst),
+        sends_before,
+        "zero RPC sends when nonce already consumed"
+    );
+    let still_unbound = reopened_store
+        .load_active_submission_claim(saga_id)
+        .expect("load claim")
+        .expect("claim exists");
+    assert!(
+        still_unbound.bound_tx_hashes.is_empty() && !still_unbound.envelopes_authenticated,
+        "R6-M1: consumed nonce MUST leave previously unbound claim 100% unbound"
+    );
+
+    // 3. After expiry (now + 95 > now + 90), custody hold AND post-expiry re-approval/reacquisition
+    //    succeed cleanly with ZERO stranded credit!
+    let held = reopened_store
+        .enter_recoverable_custody_hold(saga_id, "nonce consumed during outage", now + 95)
+        .expect("expired unbound claim cleanly releases into RecoverableCustodyHold");
+    assert_eq!(held.state, SagaState::RecoverableCustodyHold);
+    assert!(
+        reopened_store
+            .load_active_submission_claim(saga_id)
+            .expect("load claim")
+            .is_none(),
+        "expired unbound claim cleared on custody hold"
+    );
+
+    let mut replacement = sample_two_tx_bundle(Chain::Base, signer.address(), 91, now + 300);
+    replacement.wave = 1;
+    replacement.required_boundaries = vec![BoundaryId(42)];
+    let (_repl_cert, repl_att) =
+        simulate_and_certify_wave_bundle(&replacement, AssetId::native(Chain::Base))
+            .expect("sim replacement");
+    let _ = reopened_store
+        .approve_post_async(ApprovePostAsyncRequest {
+            saga_id,
+            post_exec_id: repl_att.execution_id(),
+            spend_amt: U256::from(total_debit),
+            expires_at_unix_secs: now + 240,
+            now_unix_secs: now + 100,
+        })
+        .expect("re-approve replacement bundle from RecoverableCustodyHold");
+    let reacquired = reopened_store
+        .acquire_submission_claim(BoundaryId(42), &repl_att, now + 101)
+        .expect("reacquire fresh claim after nonce-consumed crash with zero stranded credit");
+    assert_eq!(
+        reacquired.reserved_for_execution_id(),
+        repl_att.execution_id()
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper confirming Across source receipt & destination arrival for a custom deposit_id"
+)]
+async fn confirm_custom_across_boundary(
+    store: &CrossChainSagaStore,
+    rpc_url: Url,
+    rpc_state: &MockRpcState,
+    saga_id: B256,
+    sender: Address,
+    deposit_id: u32,
+    dst_asset: AssetId,
+    delivered: u64,
+    now: u64,
+) -> Result<(), String> {
+    let src_tx_hash = B256::repeat_byte(0x46);
+    let src_blk_hash = *rpc_state.canonical_block_hash.lock().await;
+    rpc_state.receipts_by_tx.lock().await.insert(
+        src_tx_hash,
+        encode_across_v3_funds_deposited_receipt(
+            src_tx_hash,
+            src_blk_hash,
+            sender,
+            dst_asset,
+            deposit_id,
+            U256::from(delivered),
+        ),
+    );
+    let _ = store
+        .record_source_broadcasted(
+            saga_id,
+            SourceBroadcastRecord {
+                source_exec_id: ExecutionId(B256::repeat_byte(0xAC)),
+                approval_expires_at_unix_secs: now + 300,
+                source_nonce_lease_digest: B256::repeat_byte(0xBD),
+                source_tx_hash: src_tx_hash,
+                now_unix_secs: now.saturating_sub(15),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let mut eps = BTreeMap::new();
+    eps.insert(Chain::EthereumMainnet, rpc_url.clone());
+    eps.insert(Chain::Base, rpc_url);
+    let erpc = build_test_erpc_multi(eps).map_err(|e| e.to_string())?;
+    let verifier = ArrivalVerifier::new(&erpc);
+    let src_conf = verifier
+        .verify_source_tx_confirmation(store, saga_id, now.saturating_sub(10))
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = store
+        .record_source_confirmed(&src_conf)
+        .map_err(|e| e.to_string())?;
+    *rpc_state.logs.lock().await = vec![encode_across_v3_filled_relay_log(
+        src_blk_hash,
+        B256::repeat_byte(0xC2),
+        sender,
+        dst_asset,
+        deposit_id,
+        U256::from(delivered),
+    )];
+    let ArrivalCheckOutcome::Finalized(arrival) = verifier
+        .verify_arrival(
+            &ArrivalVerificationRequest {
+                src_chain: Chain::EthereumMainnet,
+                dst_chain: Chain::Base,
+                dst_asset,
+                recipient: sender,
+                min_amount_out: U256::from(1u64),
+                probe: ArrivalProtocolProbe::AcrossV3 {
+                    spoke_pool: ACROSS_V3_SPOKEPOOL_BASE,
+                    deposit_id: U256::from(deposit_id),
+                },
+            },
+            &ArrivalScanWindow {
+                from_block: 26_515_160,
+                to_block: 26_515_168,
+                policy: ConfirmationPolicy::Finalized,
+            },
+        )
+        .await
+        .map_err(|e| format!("verify_arrival: {e}"))?
+    else {
+        return Err("expected Finalized arrival".to_owned());
+    };
+    let _ = store
+        .finalize_and_reserve_credit(saga_id, &arrival, now.saturating_sub(5))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture adding a second independent boundary saga & claim into an existing CrossChainSagaStore"
+)]
+async fn add_second_boundary_claim_to_store(
+    store: &CrossChainSagaStore,
+    rpc_url: Url,
+    rpc_state: &MockRpcState,
+    sender: Address,
+    boundary_id: BoundaryId,
+    saga_id: B256,
+    deposit_id: u32,
+    attestation: &CertifiedWaveSpendAttestation,
+    dst_asset: AssetId,
+    delivered: u64,
+    approved_spend: u64,
+    now: u64,
+    approval_expires_at: u64,
+) -> Result<BoundarySubmissionClaim, String> {
+    let _ = store
+        .create_saga(CreateSagaRequest {
+            saga_id,
+            boundary_id,
+            protocol: BridgeProtocol::AcrossV3,
+            strategy: AsyncExecutionStrategy::ParallelPreAsync,
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            sender,
+            recipient: sender,
+            expected_src_emitter: ACROSS_V3_SPOKEPOOL_ETH,
+            expected_dst_asset: dst_asset,
+            expected_dst_emitter: ACROSS_V3_SPOKEPOOL_BASE,
+            expected_source_bridge_id: None,
+            amount_in: U256::from(delivered),
+            min_amount_out: U256::from(approved_spend),
+            fill_deadline_unix_secs: now + 3_600,
+            sla_timeout_unix_secs: now + 1_800,
+            now_unix_secs: now.saturating_sub(20),
+        })
+        .map_err(|e| e.to_string())?;
+    confirm_custom_across_boundary(
+        store, rpc_url, rpc_state, saga_id, sender, deposit_id, dst_asset, delivered, now,
+    )
+    .await?;
+    let _ = store
+        .approve_post_async(ApprovePostAsyncRequest {
+            saga_id,
+            post_exec_id: attestation.execution_id(),
+            spend_amt: U256::from(approved_spend),
+            expires_at_unix_secs: approval_expires_at,
+            now_unix_secs: now.saturating_sub(2),
+        })
+        .map_err(|e| e.to_string())?;
+    store
+        .acquire_submission_claim(boundary_id, attestation, now.saturating_sub(1))
+        .map_err(|e| e.to_string())
+}
+
+fn assert_atomic_batch_bind_aborts_cleanly_on_expired_second_boundary(
+    fx0: &Wave1Fixture,
+    saga1_id: B256,
+    claim1: &BoundarySubmissionClaim,
+    bundle: &LoweredBundle,
+    all_raw: &[Vec<u8>],
+    expired_now: u64,
+) -> Result<(), String> {
+    if fx0
+        .store
+        .bind_submission_claims_envelopes_atomic(
+            &[&fx0.claim, claim1],
+            bundle,
+            all_raw,
+            expired_now,
+        )
+        .is_ok()
+    {
+        return Err("expired boundary #1 must abort atomic batch bind".to_owned());
+    }
+    if fx0
+        .store
+        .bind_persisted_claims_envelopes_for_recovery_atomic(
+            &[
+                (fx0.saga_id, fx0.claim.claim_id()),
+                (saga1_id, claim1.claim_id()),
+            ],
+            bundle,
+            all_raw,
+            expired_now,
+        )
+        .is_ok()
+    {
+        return Err("expired boundary #1 must abort atomic recovery batch bind".to_owned());
+    }
+    let b0 = fx0
+        .store
+        .load_active_submission_claim(fx0.saga_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "missing boundary #0 claim".to_owned())?;
+    if !b0.bound_tx_hashes.is_empty() || b0.envelopes_authenticated {
+        return Err("R6-M2: atomic batch abort must leave boundary #0 100% unbound".to_owned());
+    }
+    Ok(())
+}
+
+fn assert_missing_second_boundary_backfill_leaves_b0_unbound(
+    journal: &ExecutionJournal,
+    fx0: &Wave1Fixture,
+    exec_id: ExecutionId,
+    all_raw: &[Vec<u8>],
+    bundle: &LoweredBundle,
+    cert: &SimulationCertificate,
+    now: u64,
+) -> Result<(), String> {
+    let err = journal
+        .backfill_legacy_broadcast_metadata(BackfillLegacyBroadcastRequest {
+            execution_id: exec_id,
+            tx_index: 1,
+            all_bundle_raw_eip2718: all_raw,
+            bundle,
+            certificate: cert,
+            expected_approval_digest: cert.approval_digest,
+            saga_store: Some(&fx0.store),
+            boundary_claims: std::slice::from_ref(&fx0.claim),
+            now_unix_secs: now + 5,
+        })
+        .err()
+        .ok_or_else(|| "missing second required boundary must fail closed".to_owned())?;
+    if !matches!(
+        err,
+        ExecError::MissingBoundaryReservation {
+            boundary_id: BoundaryId(43)
+        }
+    ) {
+        return Err(format!(
+            "expected MissingBoundaryReservation(43), got {err:?}"
+        ));
+    }
+    let b0 = fx0
+        .store
+        .load_active_submission_claim(fx0.saga_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "missing boundary #0 claim".to_owned())?;
+    if !b0.bound_tx_hashes.is_empty() || b0.envelopes_authenticated {
+        return Err(
+            "R6-M2: failed multi-boundary backfill must leave boundary #0 100% unbound".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn r6_m2_multi_boundary_legacy_backfill_and_batch_bind_leave_zero_partial_commits() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("r6_m2_journal.redb");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(55).expect("signer");
+    let now = 1_764_370_500;
+    let total_debit = 1_000_000_000_000_000u64;
+    let mut bundle = sample_two_tx_bundle(Chain::Base, signer.address(), 100, now + 120);
+    bundle.wave = 1;
+    bundle.required_boundaries = vec![BoundaryId(42), BoundaryId(43)];
+    let (cert, att) =
+        simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+    let exec_id = bundle.compute_execution_id();
+
+    let fx0 = setup_live_wave1_claim(
+        &dir.path().join("r6_m2_saga.redb"),
+        url.clone(),
+        &state,
+        signer.address(),
+        &att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 90,
+    )
+    .await
+    .expect("boundary 42 claim");
+    let blk = *state.canonical_block_hash.lock().await;
+    let (_, _, all_raw) =
+        seed_legacy_two_tx_wave1_rows(&db_path, &signer, &bundle, blk, now).expect("seed legacy");
+    let journal = ExecutionJournal::open(&db_path).expect("reopen journal");
+
+    // 1. Missing boundary #1 (BoundaryId(43)) fails closed leaving boundary #0 100% UNBOUND!
+    assert_missing_second_boundary_backfill_leaves_b0_unbound(
+        &journal, &fx0, exec_id, &all_raw, &bundle, &cert, now,
+    )
+    .expect("missing boundary #1 leaves boundary #0 unbound");
+
+    // 2. Boundary #1 expiring earlier (now + 10) aborts BOTH atomic batch binders at now + 15 with
+    //    ZERO partial commit to boundary #0!
+    let saga1_id = B256::repeat_byte(0x43);
+    let claim1 = add_second_boundary_claim_to_store(
+        &fx0.store,
+        url,
+        &state,
+        signer.address(),
+        BoundaryId(43),
+        saga1_id,
+        4343,
+        &att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 10,
+    )
+    .await
+    .expect("boundary 43 claim");
+    assert_atomic_batch_bind_aborts_cleanly_on_expired_second_boundary(
+        &fx0,
+        saga1_id,
+        &claim1,
+        &bundle,
+        &all_raw,
+        now + 15,
+    )
+    .expect("atomic batch aborts with zero partial commit");
+
+    // 3. When BOTH boundaries are live & valid (now + 5), multi-boundary backfill binds BOTH atomically!
+    let upgraded = journal
+        .backfill_legacy_broadcast_metadata(BackfillLegacyBroadcastRequest {
+            execution_id: exec_id,
+            tx_index: 1,
+            all_bundle_raw_eip2718: &all_raw,
+            bundle: &bundle,
+            certificate: &cert,
+            expected_approval_digest: cert.approval_digest,
+            saga_store: Some(&fx0.store),
+            boundary_claims: &[fx0.claim, claim1],
+            now_unix_secs: now + 5,
+        })
+        .expect("valid multi-boundary legacy backfill commits both claims atomically");
+    assert_eq!(upgraded.schema_version, CURRENT_JOURNAL_SCHEMA_VERSION);
+    for sid in [fx0.saga_id, saga1_id] {
+        let c = fx0
+            .store
+            .load_active_submission_claim(sid)
+            .expect("load bound")
+            .expect("exists");
+        assert!(c.envelopes_authenticated);
+        assert_eq!(c.bound_tx_hashes.len(), 2);
+    }
+}
+
+fn sign_sealed_with_unit_key_k1(
+    chain: Chain,
+    sender: Address,
+    sealed: &SealedTxEnvelope,
+    fees: Eip1559FeeParams,
+) -> Result<(Bytes, B256), String> {
+    // secp256k1 order n, half-n, and generator G.x (G.y is even -> y_parity = false).
+    // For private key d = 1 and ephemeral nonce k = 1: s = (z + G.x) mod n recovers to Q = 1*G!
+    let secp_n = U256::from_be_bytes(
+        b256!("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141").0,
+    );
+    let secp_half_n = U256::from_be_bytes(
+        b256!("7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0").0,
+    );
+    let gx = U256::from_be_bytes(
+        b256!("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798").0,
+    );
+    let unsigned = hpm_exec::build_unsigned_eip1559_envelope(
+        ExecutionId(B256::ZERO),
+        0,
+        chain,
+        sender,
+        sealed,
+        fees,
+        ExternalWalletMode::Eip1193,
+    );
+    let z = U256::from_be_bytes(unsigned.signature_hash.0);
+    let raw_s = z.add_mod(gx, secp_n);
+    let (s, v) = if raw_s > secp_half_n {
+        (secp_n.wrapping_sub(raw_s), true)
+    } else {
+        (raw_s, false)
+    };
+    let sig = alloy_primitives::Signature::new(gx, s, v);
+    let assembled = assemble_externally_signed_eip1559_tx(chain, sender, sealed, fees, sig)
+        .map_err(|e| format!("assemble k=1 tx: {e}"))?;
+    Ok((assembled.raw_eip2718, assembled.tx_hash))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper setting up two live unbound boundary claims (BoundaryId 42 and 43) in one CrossChainSagaStore"
+)]
+async fn setup_two_boundary_claims_in_store(
+    db_path: &Path,
+    url: &Url,
+    state: &Arc<MockRpcState>,
+    sender: Address,
+    saga_b: B256,
+    att: &CertifiedWaveSpendAttestation,
+    total_debit: u64,
+    now: u64,
+) -> Result<(Wave1Fixture, BoundarySubmissionClaim), String> {
+    let fx_a = setup_live_wave1_claim(
+        db_path,
+        url.clone(),
+        state,
+        sender,
+        att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 90,
+    )
+    .await?;
+    let claim_b = add_second_boundary_claim_to_store(
+        &fx_a.store,
+        url.clone(),
+        state,
+        sender,
+        BoundaryId(43),
+        saga_b,
+        4343,
+        att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 90,
+    )
+    .await?;
+    Ok((fx_a, claim_b))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture preparing mixed-state 2-boundary recovery DB (boundary A bound to sig set #1, boundary B unbound, journal holding sig set #2)"
+)]
+async fn seed_mixed_state_two_boundary_recovery(
+    dir: &TempDir,
+    url: &Url,
+    state: &Arc<MockRpcState>,
+    signer: &ExecutionSigner,
+    bundle: &LoweredBundle,
+    cert: &SimulationCertificate,
+    att: &CertifiedWaveSpendAttestation,
+    total_debit: u64,
+    now: u64,
+) -> Result<(B256, B256, Vec<B256>), String> {
+    let fees = Eip1559FeeParams {
+        max_fee_per_gas: bundle.max_fee_per_gas,
+        max_priority_fee_per_gas: bundle.max_priority_fee_per_gas,
+        gas_limit: bundle.gas_limit,
+    };
+    let tx0 = bundle.transactions.first().ok_or("missing tx0")?;
+    let tx1 = bundle.transactions.get(1).ok_or("missing tx1")?;
+    let s1_0 =
+        sign_sealed_tx_to_raw_rlp(signer, Chain::Base, tx0, fees).map_err(|e| e.to_string())?;
+    let s1_1 =
+        sign_sealed_tx_to_raw_rlp(signer, Chain::Base, tx1, fees).map_err(|e| e.to_string())?;
+    let (s2_0_raw, s2_0_hash) =
+        sign_sealed_with_unit_key_k1(Chain::Base, signer.address(), tx0, fees)?;
+    let (s2_1_raw, s2_1_hash) =
+        sign_sealed_with_unit_key_k1(Chain::Base, signer.address(), tx1, fees)?;
+    if s1_0.tx_hash == s2_0_hash || s1_1.tx_hash == s2_1_hash {
+        return Err("signature set #1 and #2 must have distinct tx hashes".to_owned());
+    }
+    let saga_b = B256::repeat_byte(0x43);
+    let (seed_fx_a, seed_claim_b) = setup_two_boundary_claims_in_store(
+        &dir.path().join("mixed_seed_saga.redb"),
+        url,
+        state,
+        signer.address(),
+        saga_b,
+        att,
+        total_debit,
+        now,
+    )
+    .await?;
+    let broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url.clone()).map_err(|e| e.to_string())?,
+        ExecutionJournal::open(dir.path().join("mixed_journal.redb")).map_err(|e| e.to_string())?,
+        BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now + 2))),
+    )
+    .map_err(|e| e.to_string())?;
+    state.fail_send_raw_once.store(true, Ordering::SeqCst);
+    let auth = BroadcastAuthorization {
+        bundle,
+        certificate: Some(cert),
+        expected_approval_digest: cert.approval_digest,
+        now_unix_secs: now,
+        saga_store: Some(&seed_fx_a.store),
+        boundary_claims: &[seed_fx_a.claim, seed_claim_b],
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    let _ = broadcaster
+        .broadcast_externally_signed_bundle(&auth, &[s2_0_raw, s2_1_raw])
+        .await;
+
+    // Crash store: boundary A ALREADY bound to sig set #1, boundary B 100% UNBOUND!
+    let (crash_fx_a, _crash_claim_b) = setup_two_boundary_claims_in_store(
+        &dir.path().join("mixed_crash_saga.redb"),
+        url,
+        state,
+        signer.address(),
+        saga_b,
+        att,
+        total_debit,
+        now,
+    )
+    .await?;
+    crash_fx_a
+        .store
+        .bind_submission_claim_envelopes(
+            &crash_fx_a.claim,
+            bundle,
+            &[s1_0.raw_eip2718.to_vec(), s1_1.raw_eip2718.to_vec()],
+            now,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok((crash_fx_a.saga_id, saga_b, vec![s1_0.tx_hash, s1_1.tx_hash]))
+}
+
+#[tokio::test]
+async fn r6_m2_mixed_state_recovery_conflicting_bound_claim_aborts_and_leaves_unbound_recoverable()
+{
+    let dir = TempDir::new().expect("tempdir");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let mut unit_key = [0u8; 32];
+    if let Some(last) = unit_key.last_mut() {
+        *last = 1;
+    }
+    let signer = ExecutionSigner::LocalPrivateKey(
+        LocalPrivateKeySigner::from_zeroized_bytes(&mut unit_key).expect("unit key signer"),
+    );
+    let now = 1_764_370_500;
+    let total_debit = 1_000_000_000_000_000u64;
+    let mut bundle = sample_two_tx_bundle(Chain::Base, signer.address(), 110, now + 120);
+    bundle.wave = 1;
+    bundle.required_boundaries = vec![BoundaryId(42), BoundaryId(43)];
+    let (cert, att) =
+        simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+    let exec_id = bundle.compute_execution_id();
+
+    let (saga_a, saga_b, sig1_hashes) = seed_mixed_state_two_boundary_recovery(
+        &dir,
+        &url,
+        &state,
+        &signer,
+        &bundle,
+        &cert,
+        &att,
+        total_debit,
+        now,
+    )
+    .await
+    .expect("seed mixed recovery state");
+
+    // Reopen stores after crash (zero in-memory claim handles!):
+    // journal holds sig set #2, boundary A is bound to sig set #1, boundary B is unbound!
+    let reopened_store =
+        CrossChainSagaStore::open(dir.path().join("mixed_crash_saga.redb")).expect("reopen saga");
+    let reopened_broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url).expect("erpc"),
+        ExecutionJournal::open(dir.path().join("mixed_journal.redb")).expect("reopen journal"),
+        BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now + 2))),
+    )
+    .expect("reopen broadcaster");
+    let sends_before = state.send_calls.load(Ordering::SeqCst);
+
+    // 1. Recovery MUST fail closed because boundary A is bound to sig set #1 != journal sig set #2!
+    assert!(matches!(
+        reopened_broadcaster
+            .resume_pending_broadcast(exec_id, 0, Some(&reopened_store), Some(&bundle), now + 2)
+            .await,
+        Err(ExecError::InvalidBoundaryReservation { .. })
+    ));
+    assert_eq!(state.send_calls.load(Ordering::SeqCst), sends_before);
+
+    // 2. Boundary A stays intact on sig set #1, AND boundary B MUST remain 100% UNBOUND!
+    let claim_a = reopened_store
+        .load_active_submission_claim(saga_a)
+        .expect("load a")
+        .expect("a exists");
+    assert!(claim_a.envelopes_authenticated);
+    assert_eq!(claim_a.bound_tx_hashes, sig1_hashes);
+    let claim_b = reopened_store
+        .load_active_submission_claim(saga_b)
+        .expect("load b")
+        .expect("b exists");
+    assert!(
+        claim_b.bound_tx_hashes.is_empty() && !claim_b.envelopes_authenticated,
+        "mixed-state recovery abort MUST leave boundary B 100% unbound"
+    );
+
+    // 3. Boundary B cleanly enters RecoverableCustodyHold after expiry and can reacquire!
+    let held_b = reopened_store
+        .enter_recoverable_custody_hold(saga_b, "conflicting boundary A", now + 95)
+        .expect("unbound boundary B releases cleanly into RecoverableCustodyHold");
+    assert_eq!(held_b.state, SagaState::RecoverableCustodyHold);
+    let mut repl_b = sample_two_tx_bundle(Chain::Base, signer.address(), 112, now + 300);
+    repl_b.wave = 1;
+    repl_b.required_boundaries = vec![BoundaryId(43)];
+    let (_, repl_att) =
+        simulate_and_certify_wave_bundle(&repl_b, AssetId::native(Chain::Base)).expect("sim repl");
+    let _ = reopened_store
+        .approve_post_async(ApprovePostAsyncRequest {
+            saga_id: saga_b,
+            post_exec_id: repl_att.execution_id(),
+            spend_amt: U256::from(total_debit),
+            expires_at_unix_secs: now + 240,
+            now_unix_secs: now + 100,
+        })
+        .expect("re-approve boundary B");
+    let reacquired_b = reopened_store
+        .acquire_submission_claim(BoundaryId(43), &repl_att, now + 101)
+        .expect("reacquire boundary B cleanly with zero stranded credit");
+    assert_eq!(
+        reacquired_b.reserved_for_execution_id(),
+        repl_att.execution_id()
+    );
+}
+
+proptest! {
+    #[test]
+    fn prop_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection(
+        seed in 1u8..=250u8,
+        chain_idx in 0usize..4usize,
+        nonce in 0u64..100_000u64,
+        value_lo in 0u64..1_000_000_000u64,
+        priority_fee in 0u64..10_000_000_000u64,
+        fee_delta in 0u64..50_000_000_000u64,
+        gas_limit in 21_000u64..5_000_000u64,
+        calldata in prop::collection::vec(any::<u8>(), 0..96),
+        flip_pos in 0usize..256usize,
+    ) {
+        let chain = Chain::ALL.get(chain_idx).copied().unwrap_or(Chain::Base);
+        let signer = deterministic_signer(seed).expect("signer");
+        let max_priority = u128::from(priority_fee);
+        let max_fee = max_priority.saturating_add(u128::from(fee_delta));
+        let fees = Eip1559FeeParams {
+            max_fee_per_gas: max_fee,
+            max_priority_fee_per_gas: max_priority,
+            gas_limit,
+        };
+        let sealed = SealedTxEnvelope {
+            to: address!("000000000000000000000000000000000000c0de"),
+            value: U256::from(value_lo),
+            nonce,
+            data: Bytes::from(calldata),
+        };
+
+        let signed = sign_sealed_tx_to_raw_rlp(&signer, chain, &sealed, fees)
+            .expect("valid EIP-1559 signing succeeds");
+        let signed_eoa = sign_eoa_tx_to_raw_rlp(&signer, &signed.tx)
+            .expect("direct EOA signing matches");
+        prop_assert_eq!(&signed.raw_eip2718, &signed_eoa.raw_eip2718);
+
+        let hash = verify_signed_tx_matches_sealed(
+            &signed.raw_eip2718,
+            0,
+            chain,
+            signer.address(),
+            &sealed,
+            fees,
+        ).expect("unmodified signed tx verifies cleanly");
+        prop_assert_eq!(hash, signed.tx_hash);
+
+        let mut mutated = signed.raw_eip2718.to_vec();
+        let idx = flip_pos % mutated.len();
+        if let Some(byte) = mutated.get_mut(idx) {
+            *byte ^= 0x01;
+        }
+        let tampered_res = verify_signed_tx_matches_sealed(
+            &mutated,
+            0,
+            chain,
+            signer.address(),
+            &sealed,
+            fees,
+        );
+        prop_assert!(
+            tampered_res.is_err(),
+            "single-bit flip at offset {idx} MUST be rejected fail-closed"
+        );
+    }
+
+    #[test]
+    fn prop_min_replacement_fee_bump_strictly_at_least_12_5_percent(
+        current in 0u128..1_000_000_000_000_000_000_000_000u128,
+    ) {
+        let bumped = min_replacement_fee_bump(current).expect("bounded fee bump never overflows");
+        prop_assert!(bumped > current, "replacement fee must strictly increase");
+        let lhs = bumped.checked_mul(8).expect("lhs fits u128");
+        let rhs = current.checked_mul(9).expect("rhs fits u128");
+        prop_assert!(lhs >= rhs, "bumped * 8 must be >= current * 9");
+    }
+}

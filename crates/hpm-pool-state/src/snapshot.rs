@@ -20,8 +20,8 @@ use crate::ids::{
     TokenId, TokenMeta,
 };
 use crate::soa::{
-    AeroV2SoA, ArchivedClmmSoA, BalancerSoA, ClmmSoA, CurveNgSoA, Erc4626EdgeSoA, PendleLogitSoA,
-    UniV2SoA, UniV4SoA,
+    AeroV2SoA, ArchivedClmmSoA, ArchivedTickWordCoverage, BalancerSoA, ClmmSoA, CurveNgSoA,
+    Erc4626EdgeSoA, PendleLogitSoA, TickWordCoverage, UniV2SoA, UniV4SoA,
 };
 
 /// Compact `rkyv`-archived block header metadata pinning a [`PoolSnapshot`].
@@ -254,7 +254,7 @@ pub struct PoolSnapshot {
 
 impl PoolSnapshot {
     /// Snapshot archive binary format version.
-    pub const FORMAT_VERSION: u32 = 1;
+    pub const FORMAT_VERSION: u32 = 2;
 
     /// Builds a [`PoolSnapshot`] and constructs its `Address -> TokenId` lookup table.
     #[must_use]
@@ -655,15 +655,34 @@ fn validate_clmm_soa(clmm: &ClmmSoA, name: &str) -> Result<(), PoolStateError> {
         || clmm.fee_ppm.len() != n
         || clmm.tick_spacing.len() != n
         || clmm.tick_page_range.len() != n
+        || clmm.hydrated_word_bounds.len() != n
     {
         return Err(PoolStateError::Archive(format!(
             "{name} SoA column length mismatch"
         )));
     }
-    if clmm.ticks.tick_idx.len() != clmm.ticks.liquidity_net.len() {
+    for &cov in &clmm.hydrated_word_bounds {
+        if let TickWordCoverage::InclusiveWords(min_word, max_word) = cov
+            && min_word > max_word
+        {
+            return Err(PoolStateError::Archive(format!(
+                "{name} hydrated_word_bounds invalid: min_word {min_word} > max_word {max_word}"
+            )));
+        }
+    }
+    if clmm.ticks.tick_idx.len() != clmm.ticks.liquidity_net.len()
+        || clmm.ticks.tick_idx.len() != clmm.ticks.liquidity_gross.len()
+    {
         return Err(PoolStateError::Archive(format!(
             "{name} TickPageStore length mismatch"
         )));
+    }
+    for &gross in &clmm.ticks.liquidity_gross {
+        if gross == 0 {
+            return Err(PoolStateError::Archive(format!(
+                "{name} TickPageStore contains uninitialized tick with liquidity_gross == 0"
+            )));
+        }
     }
     for &range in &clmm.tick_page_range {
         let (start, end) = validate_range(range, clmm.ticks.tick_idx.len(), name)?;
@@ -774,6 +793,7 @@ fn validate_owned_multi_coin_and_vault_tables(snap: &PoolSnapshot) -> Result<(),
         || pendle.scalar_root.len() != pendle_len
         || pendle.initial_anchor.len() != pendle_len
         || pendle.ln_fee_rate_root.len() != pendle_len
+        || pendle.reserve_fee_percent.len() != pendle_len
         || pendle.last_ln_implied_rate.len() != pendle_len
         || pendle.py_index_stored.len() != pendle_len
         || pendle.py_index_last_updated.len() != pendle_len
@@ -781,6 +801,13 @@ fn validate_owned_multi_coin_and_vault_tables(snap: &PoolSnapshot) -> Result<(),
         return Err(PoolStateError::Archive(
             "pendle SoA column length mismatch".to_owned(),
         ));
+    }
+    for &pct in &pendle.reserve_fee_percent {
+        if pct > 100 {
+            return Err(PoolStateError::Archive(format!(
+                "pendle reserve_fee_percent {pct} exceeds 100"
+            )));
+        }
     }
 
     let erc4626 = &snap.erc4626;
@@ -940,15 +967,36 @@ fn validate_archived_clmm(clmm: &ArchivedClmmSoA, name: &str) -> Result<(), Pool
         || clmm.fee_ppm.len() != n
         || clmm.tick_spacing.len() != n
         || clmm.tick_page_range.len() != n
+        || clmm.hydrated_word_bounds.len() != n
     {
         return Err(PoolStateError::Archive(format!(
             "archived {name} SoA column length mismatch"
         )));
     }
-    if clmm.ticks.tick_idx.len() != clmm.ticks.liquidity_net.len() {
+    for cov in clmm.hydrated_word_bounds.iter() {
+        if let ArchivedTickWordCoverage::InclusiveWords(min_word, max_word) = cov
+            && min_word.to_native() > max_word.to_native()
+        {
+            return Err(PoolStateError::Archive(format!(
+                "archived {name} hydrated_word_bounds invalid: {} > {}",
+                min_word.to_native(),
+                max_word.to_native()
+            )));
+        }
+    }
+    if clmm.ticks.tick_idx.len() != clmm.ticks.liquidity_net.len()
+        || clmm.ticks.tick_idx.len() != clmm.ticks.liquidity_gross.len()
+    {
         return Err(PoolStateError::Archive(format!(
             "archived {name} TickPageStore length mismatch"
         )));
+    }
+    for gross in clmm.ticks.liquidity_gross.iter() {
+        if gross.to_native() == 0 {
+            return Err(PoolStateError::Archive(format!(
+                "archived {name} TickPageStore contains uninitialized tick with liquidity_gross == 0"
+            )));
+        }
     }
     for range in clmm.tick_page_range.iter() {
         let (start, end) = validate_range(
@@ -1103,6 +1151,10 @@ fn validate_archived_soa_tables(
     validate_archived_multi_coin_and_vault_tables(archive)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates archived CurveNg, Balancer, Pendle, and ERC-4626 SoA column lengths, ranges, and value bounds"
+)]
 fn validate_archived_multi_coin_and_vault_tables(
     archive: &ArchivedPoolSnapshotArchive,
 ) -> Result<(), PoolStateError> {
@@ -1168,6 +1220,7 @@ fn validate_archived_multi_coin_and_vault_tables(
         || pendle.scalar_root.len() != pendle_len
         || pendle.initial_anchor.len() != pendle_len
         || pendle.ln_fee_rate_root.len() != pendle_len
+        || pendle.reserve_fee_percent.len() != pendle_len
         || pendle.last_ln_implied_rate.len() != pendle_len
         || pendle.py_index_stored.len() != pendle_len
         || pendle.py_index_last_updated.len() != pendle_len
@@ -1175,6 +1228,13 @@ fn validate_archived_multi_coin_and_vault_tables(
         return Err(PoolStateError::Archive(
             "archived pendle column length mismatch".to_owned(),
         ));
+    }
+    for &pct in pendle.reserve_fee_percent.iter() {
+        if pct > 100 {
+            return Err(PoolStateError::Archive(format!(
+                "archived pendle reserve_fee_percent {pct} exceeds 100"
+            )));
+        }
     }
 
     let erc4626 = &archive.erc4626;

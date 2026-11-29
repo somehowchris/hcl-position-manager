@@ -4439,3 +4439,864 @@ fn b3_committed_internal_eth_transfer_with_zero_tx_value_requires_terminal_guard
         out_rev.report.risk_alerts
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "inline loopback JSON-RPC server reproducing Foundry 1.10.0 Base L1Block predeploy layout"
+)]
+fn erpc_fork_db_loads_base_l1_block_storage_when_predeploy_has_empty_code() {
+    // Reproduces official Foundry 1.10.0 (`--features base`) standalone Base genesis layout:
+    // `Predeploys::L1_BLOCK_INFO` (`0x4200...0015`) has empty bytecode (`0x`), zero balance, and
+    // zero nonce, yet holds non-zero Fjord L1 fee slots (`slot 1 = 1 gwei`, `slot 3 = scalar
+    // 1_000_000`, `slot 7 = 1`). `ErpcForkDb` + `CacheDB` MUST still fetch `eth_getStorageAt`
+    // and charge the exact Fjord L1 DA fee to 0 wei!
+    let hdr = base_header();
+    let mandate = default_mandate(500);
+    let l1_base_fee: u64 = 1_000_000_000;
+    let l1_base_fee_scalar: u32 = 1_000_000;
+    let mut scalar_word = [0u8; 32];
+    scalar_word[base_common_evm::L1BlockInfo::BASE_FEE_SCALAR_OFFSET
+        ..base_common_evm::L1BlockInfo::BASE_FEE_SCALAR_OFFSET + 4]
+        .copy_from_slice(&l1_base_fee_scalar.to_be_bytes());
+    let scalar_word_hex = format!("{:#x}", B256::from(scalar_word));
+    let l1_base_fee_hex = format!("{:#x}", B256::from(U256::from(l1_base_fee)));
+    let blob_base_fee_hex = format!("{:#x}", B256::with_last_byte(1));
+    let zero_word_hex = format!("{:#x}", B256::ZERO);
+    let sender_hex = format!("{SENDER:#x}").to_lowercase();
+    let l1_block_hex = format!("{:#x}", hpm_sim::BASE_L1_BLOCK_PREDEPLOY).to_lowercase();
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock base rpc");
+    let port = listener.local_addr().expect("local addr").port();
+    let hdr_srv = hdr;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop_flag);
+    listener
+        .set_nonblocking(true)
+        .expect("set nonblocking mock rpc");
+
+    let server = thread::spawn(move || {
+        let mix = hdr_srv.prevrandao.unwrap_or(B256::ZERO);
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(std::time::Duration::from_millis(2));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut buf = [0u8; 8_192];
+            let Ok(n) = stream.read(&mut buf) else {
+                continue;
+            };
+            let raw = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+            let body = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
+            let req_v: serde_json::Value =
+                serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+            let id = req_v
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!(1));
+            let method = req_v
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let params = req_v
+                .get("params")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let addr_param = params
+                .first()
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_lowercase();
+
+            let result = match method {
+                "eth_getBlockByNumber" | "eth_getBlockByHash" => serde_json::json!({
+                    "number": format!("{:#x}", hdr_srv.block_number),
+                    "hash": format!("{:#x}", hdr_srv.block_hash),
+                    "parentHash": format!("{:#x}", hdr_srv.parent_hash),
+                    "nonce": "0x0000000000000000",
+                    "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                    "logsBloom": format!("0x{}", "00".repeat(256)),
+                    "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "stateRoot": format!("{:#x}", hdr_srv.state_root),
+                    "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "miner": "0x0000000000000000000000000000000000000000",
+                    "mixHash": format!("{mix:#x}"),
+                    "difficulty": "0x0",
+                    "extraData": "0x",
+                    "gasLimit": "0x8f0d180",
+                    "gasUsed": "0x0",
+                    "timestamp": format!("{:#x}", hdr_srv.timestamp),
+                    "baseFeePerGas": format!("{:#x}", hdr_srv.base_fee_per_gas),
+                    "transactions": [],
+                    "uncles": []
+                }),
+                "eth_getBalance" => {
+                    if addr_param == sender_hex {
+                        serde_json::json!("0x8ac7230489e80000") // 10 ETH
+                    } else {
+                        serde_json::json!("0x0")
+                    }
+                }
+                "eth_getCode" => serde_json::json!("0x"),
+                "eth_getTransactionCount" => serde_json::json!("0x0"),
+                "eth_getStorageAt" => {
+                    let slot_str = params
+                        .get(1)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("0x0");
+                    let slot_val = U256::from_str_radix(slot_str.trim_start_matches("0x"), 16)
+                        .unwrap_or(U256::ZERO);
+                    if addr_param == l1_block_hex {
+                        if slot_val == base_common_evm::L1BlockInfo::L1_BASE_FEE_SLOT {
+                            serde_json::json!(l1_base_fee_hex)
+                        } else if slot_val
+                            == base_common_evm::L1BlockInfo::ECOTONE_L1_FEE_SCALARS_SLOT
+                        {
+                            serde_json::json!(scalar_word_hex)
+                        } else if slot_val
+                            == base_common_evm::L1BlockInfo::ECOTONE_L1_BLOB_BASE_FEE_SLOT
+                        {
+                            serde_json::json!(blob_base_fee_hex)
+                        } else {
+                            serde_json::json!(zero_word_hex)
+                        }
+                    } else {
+                        serde_json::json!(zero_word_hex)
+                    }
+                }
+                _ => serde_json::json!(null),
+            };
+            let resp_body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            })
+            .to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(http.as_bytes());
+        }
+    });
+
+    let cfg = ErpcConfig::from_base_url(&format!("http://127.0.0.1:{port}"), &[Chain::Base])
+        .expect("base erpc config");
+    let client = Arc::new(ErpcClient::new(cfg).expect("base erpc client"));
+    let fork_db = ErpcForkDb::new(client, hdr, BTreeMap::new()).expect("base fork db");
+
+    let tx_value = U256::from(1_000_000u64);
+    let fixed_gas_price: u128 = 50_000_000;
+    let bundle = build_raw_bundle(
+        &hdr,
+        &mandate,
+        vec![RawCallTx {
+            to: RECEIVER,
+            value: tx_value,
+            call_data: Bytes::new(),
+        }],
+        50_000,
+        fixed_gas_price,
+        fixed_gas_price,
+    );
+    let mut req = default_sim_request(0xB9, hdr, mandate, AssetId::native(Chain::Base));
+    req.base_l1_fee_config = BaseL1FeeConfig::LoadFromPredeploy;
+    req.allowed_recipients.insert(RECEIVER);
+
+    let out = Simulator::new(SimBackendDb::ErpcFork(fork_db))
+        .simulate_bundle(&bundle, &req)
+        .expect("Base ErpcForkDb with empty-code L1Block predeploy simulates");
+    stop_flag.store(true, Ordering::SeqCst);
+    let _ = server.join();
+
+    assert!(out.report.success);
+    assert!(out.report.certificate.is_some());
+
+    // Verify exact 0-wei Fjord L1 fee parity against Foundry 1.10.0 `apply_base_genesis` slots!
+    let base_ctx = hpm_sim::BaseSimContext::from_header(
+        hdr,
+        req.block_mode,
+        req.beneficiary,
+        BaseL1FeeConfig::LoadFromPredeploy,
+    )
+    .expect("base sim ctx");
+    let expected_l1_info = base_common_evm::L1BlockInfo {
+        l2_block: Some(U256::from(base_ctx.block_number)),
+        l1_base_fee: U256::from(l1_base_fee),
+        l1_fee_overhead: None,
+        l1_base_fee_scalar: U256::from(l1_base_fee_scalar),
+        l1_blob_base_fee: Some(U256::from(1u64)),
+        l1_blob_base_fee_scalar: Some(U256::ZERO),
+        operator_fee_scalar: Some(U256::ZERO),
+        operator_fee_constant: Some(U256::ZERO),
+        da_footprint_gas_scalar: Some(0u16),
+        empty_ecotone_scalars: false,
+        tx_l1_cost: None,
+    };
+    let placeholder_env = hpm_sim::encode_placeholder_eip1559_envelope(hpm_sim::EnvelopeFeeInput {
+        chain_id: Chain::Base.chain_id().0,
+        nonce: 0,
+        gas_limit: bundle.gas_limit,
+        max_fee_per_gas: bundle.max_fee_per_gas,
+        max_priority_fee_per_gas: bundle.max_priority_fee_per_gas,
+        to: RECEIVER,
+        value: tx_value,
+        input: alloy_primitives::Bytes::new(),
+    });
+    let (expected_l1_fee, expected_op_fee) = base_ctx.compute_l1_and_operator_fees(
+        &expected_l1_info,
+        &placeholder_env,
+        out.report.gas_breakdown.tx_gas_used,
+    );
+    assert!(
+        expected_l1_fee > U256::ZERO,
+        "Foundry Base L1Block slots must yield positive Fjord L1 fee"
+    );
+    assert_eq!(expected_op_fee, U256::ZERO);
+    assert_eq!(
+        out.report.gas_breakdown.l1_data_fee_wei,
+        expected_l1_fee.to_string(),
+        "ErpcForkDb MUST load empty-code L1Block storage slots and compute exact Fjord L1 fee"
+    );
+}
+
+#[test]
+fn r2b2_verify_report_matches_certificate_rejects_delta_or_gas_tampering() {
+    let mandate = default_mandate(500);
+    let out = simulate_mainnet_transfer(mandate, U256::from(1_000_000u64));
+    let cert = out
+        .report
+        .certificate
+        .as_ref()
+        .expect("certified transfer emits certificate");
+
+    // 1. Authentic (report, cert, outcome_evidence) passes cryptographic verification!
+    hpm_sim::verify_report_matches_certificate(&out.report, cert, &out.outcome_evidence)
+        .expect("authentic simulation report must match certificate");
+
+    // 2. Tampering a single wei in `report.token_deltas` MUST fail closed!
+    let mut tampered_delta = out.report.clone();
+    tampered_delta
+        .token_deltas
+        .first_mut()
+        .expect("at least one token delta")
+        .delta_raw_signed = String::from("-1");
+    let err_delta =
+        hpm_sim::verify_report_matches_certificate(&tampered_delta, cert, &out.outcome_evidence)
+            .expect_err("1-wei token_deltas tampering MUST fail closed");
+    assert!(matches!(err_delta, SimError::ContextMismatch(_)));
+
+    // 3. Tampering `gas_breakdown.tx_gas_used` MUST fail closed!
+    let mut tampered_gas = out.report.clone();
+    tampered_gas.gas_breakdown.tx_gas_used =
+        tampered_gas.gas_breakdown.tx_gas_used.saturating_add(1);
+    let err_gas =
+        hpm_sim::verify_report_matches_certificate(&tampered_gas, cert, &out.outcome_evidence)
+            .expect_err("gas tampering MUST fail closed");
+    assert!(matches!(err_gas, SimError::ContextMismatch(_)));
+
+    // 4. Pairing a different simulation's `outcome_evidence` MUST fail closed!
+    let other_out = simulate_mainnet_transfer(default_mandate(500), U256::from(2_000_000u64));
+    let err_swap =
+        hpm_sim::verify_report_matches_certificate(&out.report, cert, &other_out.outcome_evidence)
+            .expect_err("swapped outcome_evidence MUST fail closed");
+    assert!(matches!(err_swap, SimError::ContextMismatch(_)));
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end R3-B2 / R4-B1 / R5-B1 wave spend attestation and unobserved-custody regression suite"
+)]
+fn r3b2_certify_wave_spend_attestation_authenticates_revm_debit_and_rejects_tampering() {
+    let mandate = default_mandate(500);
+    let hdr = mainnet_header();
+    let tx_val = U256::from(1_500_000u64);
+    let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+    snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+    snap.insert_empty_account(RECEIVER);
+    snap.insert_empty_account(COINBASE);
+    let bundle = build_raw_bundle(
+        &hdr,
+        &mandate,
+        vec![RawCallTx {
+            to: RECEIVER,
+            value: tx_val,
+            call_data: Bytes::new(),
+        }],
+        50_000,
+        5_000_000_000,
+        1_000_000_000,
+    );
+    let mut req = default_sim_request(0xC2, hdr, mandate, AssetId::native(Chain::EthereumMainnet));
+    req.allowed_recipients.insert(RECEIVER);
+    let out = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        snap,
+        WitnessMissPolicy::FailClosed,
+    )))
+    .simulate_bundle(&bundle, &req)
+    .expect("simulate certified bundle");
+
+    let att = out
+        .certify_wave_spend_for_recipient(&bundle, AssetId::native(Chain::EthereumMainnet), SENDER)
+        .expect("certify_wave_spend_for_recipient mints sealed attestation");
+    assert!(att.verify_integrity());
+    assert_eq!(att.execution_id(), bundle.compute_execution_id());
+    assert_eq!(att.chain(), Chain::EthereumMainnet);
+    assert_eq!(att.expected_sender(), SENDER);
+    assert_eq!(att.attested_custody_account(), SENDER);
+    assert_eq!(att.total_bundle_txs(), 1);
+    assert_eq!(att.certified_debit_amount(), tx_val);
+
+    // R4-B1: Zero custody account MUST fail closed!
+    let err_zero_custody = out
+        .certify_wave_spend_for_recipient(
+            &bundle,
+            AssetId::native(Chain::EthereumMainnet),
+            Address::ZERO,
+        )
+        .expect_err("zero custody_account MUST fail certify_wave_spend_for_recipient");
+    assert!(matches!(err_zero_custody, SimError::ContextMismatch(_)));
+
+    // Tampered SimulationReport delta MUST fail closed inside `certify_wave_spend_for_recipient`!
+    let mut tampered_out = out.clone();
+    tampered_out
+        .report
+        .token_deltas
+        .first_mut()
+        .expect("delta")
+        .delta_raw_signed = String::from("-1");
+    let err_tamper = tampered_out
+        .certify_wave_spend_for_recipient(&bundle, AssetId::native(Chain::EthereumMainnet), SENDER)
+        .expect_err("tampered report MUST fail certify_wave_spend_for_recipient");
+    assert!(matches!(err_tamper, SimError::ContextMismatch(_)));
+
+    // Mismatched target_asset chain MUST fail closed!
+    let err_chain = out
+        .certify_wave_spend_for_recipient(&bundle, AssetId::native(Chain::Base), SENDER)
+        .expect_err("wrong target_asset chain MUST fail certify_wave_spend_for_recipient");
+    assert!(matches!(err_chain, SimError::ContextMismatch(_)));
+
+    // R5-B1 (Native): Distinct custody_account (`SAFE_PROXY != SENDER`) NOT observed in REVM
+    // `token_deltas` MUST fail closed even though `SENDER` has a positive native debit!
+    let err_unobserved_native = out
+        .certify_wave_spend_for_recipient(
+            &bundle,
+            AssetId::native(Chain::EthereumMainnet),
+            SAFE_PROXY,
+        )
+        .expect_err("R5-B1: unobserved distinct custody_account MUST fail closed (native)");
+    assert!(
+        matches!(err_unobserved_native, SimError::ContextMismatch(ref msg) if msg.contains("R5-B1")),
+        "expected R5-B1 unobserved custody error, got {err_unobserved_native:?}"
+    );
+
+    // R5-B1 (ERC-20): Distinct custody_account omitted from `tracked_balances` MUST fail closed
+    // even when `SENDER` has a positive ERC-20 debit; once observed in `tracked_balances` (even
+    // with zero change on `SAFE_PROXY`), certification succeeds cleanly!
+    let erc20_code = common::decode_bytecode(common::MOCK_ERC20_HEX);
+    let token_asset = AssetId::erc20(Chain::EthereumMainnet, TOKEN);
+    let erc20_debit = U256::from(2_000u64);
+    let mut erc20_snap = OfflineWitnessSnapshot::pinned_to(hdr);
+    erc20_snap.insert_eoa(SENDER, U256::from(100_000_000_000_000_000_000u128), 0);
+    erc20_snap.insert_empty_account(SAFE_PROXY);
+    erc20_snap.insert_empty_account(RECEIVER);
+    erc20_snap.insert_empty_account(COINBASE);
+    erc20_snap.insert_contract(TOKEN, &erc20_code, U256::ZERO, 1);
+    erc20_snap.insert_storage(
+        TOKEN,
+        mapping_slot_address(SENDER, 0),
+        U256::from(10_000u64),
+    );
+    let erc20_bundle = build_raw_bundle(
+        &hdr,
+        &default_mandate(500),
+        vec![RawCallTx {
+            to: TOKEN,
+            value: U256::ZERO,
+            call_data: Bytes::from(
+                transferWithTaxCall {
+                    from: SENDER,
+                    to: RECEIVER,
+                    amount: erc20_debit,
+                    taxBps: U256::ZERO,
+                }
+                .abi_encode(),
+            ),
+        }],
+        150_000,
+        5_000_000_000,
+        1_000_000_000,
+    );
+    let build_erc20_req = |track_safe_proxy: bool| {
+        let mut r = default_sim_request(
+            0xC8,
+            hdr,
+            default_mandate(500),
+            AssetId::native(Chain::EthereumMainnet),
+        );
+        r.allowed_recipients.insert(RECEIVER);
+        r.allowed_recipients.insert(TOKEN);
+        r.tracked_balances.push(TrackedBalanceQuery {
+            account: SENDER,
+            token: TOKEN,
+        });
+        if track_safe_proxy {
+            r.tracked_balances.push(TrackedBalanceQuery {
+                account: SAFE_PROXY,
+                token: TOKEN,
+            });
+        }
+        r.asset_prices.insert(
+            AssetId::native(Chain::EthereumMainnet),
+            AssetBasePrice::one(),
+        );
+        r.asset_prices.insert(token_asset, AssetBasePrice::one());
+        r
+    };
+
+    let out_untracked_rcpt = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        erc20_snap.clone(),
+        WitnessMissPolicy::FailClosed,
+    )))
+    .simulate_bundle(&erc20_bundle, &build_erc20_req(false))
+    .expect("simulate ERC-20 without tracking SAFE_PROXY");
+    assert!(out_untracked_rcpt.report.certificate.is_some());
+    let err_unobserved_erc20 = out_untracked_rcpt
+        .certify_wave_spend_for_recipient(&erc20_bundle, token_asset, SAFE_PROXY)
+        .expect_err("R5-B1: unobserved distinct custody_account MUST fail closed (ERC-20)");
+    assert!(
+        matches!(err_unobserved_erc20, SimError::ContextMismatch(ref msg) if msg.contains("R5-B1")),
+        "expected R5-B1 unobserved ERC-20 custody error, got {err_unobserved_erc20:?}"
+    );
+
+    let out_tracked_rcpt = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        erc20_snap,
+        WitnessMissPolicy::FailClosed,
+    )))
+    .simulate_bundle(&erc20_bundle, &build_erc20_req(true))
+    .expect("simulate ERC-20 with SAFE_PROXY explicitly tracked");
+    let att_tracked = out_tracked_rcpt
+        .certify_wave_spend_for_recipient(&erc20_bundle, token_asset, SAFE_PROXY)
+        .expect("R5-B1: explicitly tracked zero-delta custody_account certifies cleanly");
+    assert_eq!(att_tracked.attested_custody_account(), SAFE_PROXY);
+    assert_eq!(att_tracked.certified_debit_amount(), erc20_debit);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end R3-M7 REVM external quote verification and comparison suite"
+)]
+fn r3m7_simulate_and_compare_verified_external_quote_revm_tests() {
+    use hpm_pool_state::{
+        AddressBytes, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag,
+        PoolLocator, PoolSnapshot, PoolSnapshotHeader, SubgraphFilterFlags, TokenFlags, TokenId,
+        TokenMeta, UniV2SoA,
+    };
+    use hpm_routing::{
+        ConvexRouter, ExternalQuoteOptIn, ExternalQuoteSubmission, ProtocolMask,
+        RevmVerificationState, RouteRequest, RoutingError, SwapRouter, TokenDemand,
+        compute_external_calldata_hash,
+    };
+
+    let mandate = default_mandate(500);
+    let hdr = mainnet_header();
+    let token_in = AssetId::native(Chain::EthereumMainnet);
+    let token_out = AssetId::erc20(Chain::EthereumMainnet, TOKEN);
+    let amount_in = U256::from(1_000_000_000_000_000_000u128);
+
+    // Build pinned PoolSnapshot (1 ETH = 1 TOKEN, 18 decimals).
+    let snap_header = PoolSnapshotHeader::from_block_ref(hdr.to_block_ref());
+    let tokens = vec![
+        TokenMeta {
+            address: AddressBytes::from(Address::ZERO),
+            decimals: 18,
+            flags: TokenFlags::new(0),
+            custody_kind: CustodyKind::Native,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+        },
+        TokenMeta {
+            address: AddressBytes::from(TOKEN),
+            decimals: 18,
+            flags: TokenFlags::new(0),
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+        },
+    ];
+    let locators = vec![PoolLocator {
+        protocol_tag: PoolKindTag::UniV2,
+        flags: PoolFlags::new(
+            PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE,
+        ),
+        row_index: 0,
+    }];
+    let pair_tokens: [&[TokenId]; 1] = [&[TokenId(0), TokenId(1)]];
+    let csr = PoolGraphCsr::build(2, &pair_tokens, locators).expect("build csr");
+    let mut bitmaps = PoolBitmaps::from_csr(&csr);
+    bitmaps.liquid_tier_pools.insert(0);
+    let mut pool_snap = PoolSnapshot::new(snap_header, tokens, csr, bitmaps);
+    pool_snap.uni_v2 = UniV2SoA {
+        pool_ids: vec![PoolId(0)],
+        addresses: vec![AddressBytes::from(PROXY_ADDR)],
+        reserve0: vec![100_000_000_000_000_000_000u128],
+        reserve1: vec![100_000_000_000_000_000_000u128],
+        fee_bps: vec![30],
+        gas_overhead: vec![110_000],
+    };
+
+    let route_req = RouteRequest {
+        chain_id: Chain::EthereumMainnet.chain_id(),
+        snapshot_block: hdr.to_block_ref(),
+        demands: smallvec::smallvec![TokenDemand::simple(
+            token_in,
+            token_out,
+            amount_in,
+            U256::from(900_000_000_000_000_000u128),
+        )],
+        base_currency: token_in,
+        max_hops: 2,
+        max_splits: 2,
+        max_slippage_bps: 100,
+        gas_price_wei: 1_000_000_000,
+        l1_base_fee_wei: None,
+        exclude_protocols: ProtocolMask::NONE,
+        solve_budget_ms: 500,
+        top_m_candidates: 2,
+        filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
+    };
+    let mut router = ConvexRouter::new();
+    let mut local_cand = router
+        .route(&pool_snap, &route_req)
+        .expect("local convex route")
+        .finalists
+        .into_iter()
+        .next()
+        .expect("at least 1 local finalist");
+    let local_gross = local_cand
+        .plan
+        .net_out_by_token
+        .iter()
+        .find_map(|(a, v)| (*a == token_out).then_some(*v))
+        .expect("local gross");
+    local_cand.revm_verified = RevmVerificationState::Verified {
+        observed_net_out: local_gross,
+        observed_gas_used: local_cand.plan.expected_gas_units,
+        observed_net_value_base: local_gross,
+    };
+
+    // Payable minimal ERC-20 mock: balanceOf(address) -> sload(acct), setBalance(address,uint256) -> sstore(acct, amt).
+    let payable_erc20_bytes: Vec<u8> = vec![
+        0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0x70, 0xa0, 0x82, 0x31, 0x14, 0x60, 0x17, 0x57,
+        0x60, 0x24, 0x35, 0x60, 0x04, 0x35, 0x55, 0x00, 0x5b, 0x60, 0x04, 0x35, 0x54, 0x60, 0x00,
+        0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+    ];
+    let set_bal_sel: [u8; 4] = [0xe3, 0x04, 0x43, 0xbc];
+
+    let build_quote_tx = |revm_mint_out: U256| {
+        let mut cd = Vec::with_capacity(68);
+        cd.extend_from_slice(&set_bal_sel);
+        cd.extend_from_slice(&[0u8; 12]);
+        cd.extend_from_slice(SENDER.as_slice());
+        cd.extend_from_slice(&revm_mint_out.to_be_bytes::<32>());
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+        snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+        snap.insert_empty_account(COINBASE);
+        snap.insert_contract(TOKEN, &payable_erc20_bytes, U256::ZERO, 1);
+
+        let bundle = build_raw_bundle(
+            &hdr,
+            &mandate,
+            vec![RawCallTx {
+                to: TOKEN,
+                value: amount_in,
+                call_data: Bytes::from(cd.clone()),
+            }],
+            200_000,
+            2_000_000_000,
+            1_000_000_000,
+        );
+        let mut sim_req = default_sim_request(0xC3, hdr, mandate.clone(), token_in);
+        sim_req.allowed_recipients.insert(SENDER);
+        sim_req.allowed_recipients.insert(TOKEN);
+        sim_req.tracked_balances.push(TrackedBalanceQuery {
+            account: SENDER,
+            token: TOKEN,
+        });
+        sim_req.asset_prices.insert(token_in, AssetBasePrice::one());
+        sim_req
+            .asset_prices
+            .insert(token_out, AssetBasePrice::one());
+        (
+            cd,
+            bundle,
+            sim_req,
+            SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+                snap,
+                WitnessMissPolicy::AllowEmptyAccountLookup,
+            )),
+        )
+    };
+
+    // 1. Low REVM output with 100x inflated provider quote -> LocalConvex MUST win!
+    let low_out = local_gross
+        .saturating_sub(local_cand.plan.gas_cost_out_token)
+        .saturating_sub(U256::from(50_000_000_000_000_000u128));
+    let (cd_low, bundle_low, sim_req_low, db_low) = build_quote_tx(low_out);
+    let low_verified =
+        hpm_sim::simulate_verified_external_quote(hpm_sim::VerifiedExternalQuoteRequest {
+            bundle: &bundle_low,
+            sim_request: &sim_req_low,
+            backend: db_low,
+            snapshot: &pool_snap,
+            quoted_target: TOKEN,
+            quoted_calldata: &cd_low,
+            recipient: SENDER,
+            input_token: token_in,
+            output_token: token_out,
+            expected_input_amount: amount_in,
+        })
+        .expect("simulate_verified_external_quote mints sealed receipt");
+    low_verified.receipt.verify_integrity().expect("integrity");
+    assert_eq!(low_verified.receipt.output_amount_credited(), low_out);
+    assert_eq!(low_verified.receipt.input_amount_debited(), amount_in);
+
+    let inflated_sub = ExternalQuoteSubmission {
+        source: SwapRouter::ExternalOneInchV6,
+        snapshot_block_hash: hdr.block_hash,
+        token_in,
+        token_out,
+        amount_in,
+        target: TOKEN,
+        calldata_hash: compute_external_calldata_hash(&cd_low),
+        quoted_gross_out: U256::from(100_000_000_000_000_000_000u128),
+        quoted_gas_units: 10_000,
+        quote_latency_us: 12_000,
+        block_delta: 0,
+    };
+
+    // Disabled opt-in MUST fail closed with E4021.
+    let err_disabled = hpm_sim::compare_local_vs_external_quote(
+        &local_cand,
+        &inflated_sub,
+        Some(&low_verified.receipt),
+        ExternalQuoteOptIn::Disabled,
+    );
+    assert!(matches!(
+        err_disabled,
+        Err(RoutingError::ExternalQuoteDisabled)
+    ));
+
+    // Missing sealed receipt MUST fail closed.
+    let err_missing = hpm_sim::compare_local_vs_external_quote(
+        &local_cand,
+        &inflated_sub,
+        None,
+        ExternalQuoteOptIn::AllowedOneInchV6,
+    );
+    assert!(matches!(
+        err_missing,
+        Err(RoutingError::ExternalQuoteUnverified(_))
+    ));
+
+    // Inflated provider quote loses to LocalConvex!
+    let cmp_low = hpm_sim::compare_local_vs_external_quote(
+        &local_cand,
+        &inflated_sub,
+        Some(&low_verified.receipt),
+        ExternalQuoteOptIn::AllowedOneInchV6,
+    )
+    .expect("comparison succeeds");
+    assert_eq!(cmp_low.selected_winner, SwapRouter::LocalConvex);
+    assert_eq!(
+        cmp_low.external_receipt_digest,
+        low_verified.receipt.receipt_digest()
+    );
+
+    // 2. Genuine superior REVM output wins apples-to-apples!
+    let high_out = U256::from(1_150_000_000_000_000_000u128);
+    let (cd_high, bundle_high, sim_req_high, db_high) = build_quote_tx(high_out);
+    let high_verified =
+        hpm_sim::simulate_verified_external_quote(hpm_sim::VerifiedExternalQuoteRequest {
+            bundle: &bundle_high,
+            sim_request: &sim_req_high,
+            backend: db_high,
+            snapshot: &pool_snap,
+            quoted_target: TOKEN,
+            quoted_calldata: &cd_high,
+            recipient: SENDER,
+            input_token: token_in,
+            output_token: token_out,
+            expected_input_amount: amount_in,
+        })
+        .expect("superior quote receipt");
+    let superior_sub = ExternalQuoteSubmission {
+        source: SwapRouter::ExternalOneInchV6,
+        snapshot_block_hash: hdr.block_hash,
+        token_in,
+        token_out,
+        amount_in,
+        target: TOKEN,
+        calldata_hash: compute_external_calldata_hash(&cd_high),
+        quoted_gross_out: high_out,
+        quoted_gas_units: 120_000,
+        quote_latency_us: 9_000,
+        block_delta: 0,
+    };
+    let cmp_high = hpm_sim::compare_local_vs_external_quote(
+        &local_cand,
+        &superior_sub,
+        Some(&high_verified.receipt),
+        ExternalQuoteOptIn::AllowedOneInchV6,
+    )
+    .expect("superior comparison");
+    assert_eq!(cmp_high.selected_winner, SwapRouter::ExternalOneInchV6);
+    assert_eq!(cmp_high.external_gross_out, high_out);
+    assert_eq!(
+        cmp_high.external_receipt_digest,
+        high_verified.receipt.receipt_digest()
+    );
+
+    // Mismatched receipt (low receipt paired with superior submission) MUST fail closed!
+    let err_mismatch = hpm_sim::compare_local_vs_external_quote(
+        &local_cand,
+        &superior_sub,
+        Some(&low_verified.receipt),
+        ExternalQuoteOptIn::AllowedOneInchV6,
+    );
+    assert!(matches!(
+        err_mismatch,
+        Err(RoutingError::ExternalQuoteUnverified(_))
+    ));
+
+    // Multi-tx bundle MUST fail closed inside `simulate_verified_external_quote`!
+    let (cd_m, mut bundle_m, sim_req_m, db_m) = build_quote_tx(high_out);
+    let tx0 = bundle_m.transactions.first().expect("tx0").clone();
+    bundle_m.transactions.push(tx0);
+    let err_multi =
+        hpm_sim::simulate_verified_external_quote(hpm_sim::VerifiedExternalQuoteRequest {
+            bundle: &bundle_m,
+            sim_request: &sim_req_m,
+            backend: db_m,
+            snapshot: &pool_snap,
+            quoted_target: TOKEN,
+            quoted_calldata: &cd_m,
+            recipient: SENDER,
+            input_token: token_in,
+            output_token: token_out,
+            expected_input_amount: amount_in,
+        });
+    assert!(matches!(err_multi, Err(SimError::ContextMismatch(_))));
+
+    // R4-M4 / R5-m1: Valid 2-call Multicall3 bundle passing `validate_sealed_invariants()` and
+    // executing BOTH the quoted swap AND a non-canonical "fake guard" contract inside REVM MUST
+    // fail closed directly inside `verify_single_quote_call_frames` (zero caller guard exemption!).
+    let mut fake_guard_cd = Vec::with_capacity(68);
+    fake_guard_cd.extend_from_slice(&set_bal_sel);
+    fake_guard_cd.extend_from_slice(&[0u8; 12]);
+    fake_guard_cd.extend_from_slice(SENDER.as_slice());
+    fake_guard_cd.extend_from_slice(&high_out.to_be_bytes::<32>());
+    let mc3_side_call_code =
+        build_mc3_forwarding_bytecode(TOKEN, &fake_guard_cd, Some(BEACON_ADDR), 2);
+    let noop_side_contract: Vec<u8> = vec![0x00]; // STOP (non-canonical guard codehash!)
+    let mut side_snap = OfflineWitnessSnapshot::pinned_to(hdr);
+    side_snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+    side_snap.insert_empty_account(COINBASE);
+    side_snap.insert_contract(PROXY_ADDR, &mc3_side_call_code, U256::ZERO, 1);
+    side_snap.insert_contract(TOKEN, &payable_erc20_bytes, U256::ZERO, 1);
+    side_snap.insert_contract(BEACON_ADDR, &noop_side_contract, U256::ZERO, 1);
+    let fake_guard_calldata = Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]);
+    let side_calls = vec![
+        Multicall3Call {
+            target: TOKEN,
+            allow_failure: false,
+            value: amount_in,
+            call_data: Bytes::from(fake_guard_cd.clone()),
+        },
+        Multicall3Call {
+            target: BEACON_ADDR,
+            allow_failure: false,
+            value: U256::ZERO,
+            call_data: fake_guard_calldata,
+        },
+    ];
+    let side_sealed_data = encode_mc3_calls_for_test(&side_calls);
+    let mut side_bundle =
+        build_multicall3_test_bundle(&hdr, &mandate, PROXY_ADDR, TOKEN, amount_in);
+    side_bundle.executor = PROXY_ADDR;
+    side_bundle.gas_limit = 300_000;
+    side_bundle.transactions = vec![SealedTxEnvelope {
+        to: PROXY_ADDR,
+        value: amount_in,
+        nonce: 0,
+        data: side_sealed_data,
+    }];
+    side_bundle.payload = LoweredPayload::Multicall3 { calls: side_calls };
+    side_bundle.postcondition_commitment = None;
+    side_bundle.validate_sealed_invariants().expect(
+        "R5-m1: 2-call Multicall3 bundle must pass sealed invariants so REVM executes both calls",
+    );
+    let mut side_sim_req = default_sim_request(0xC4, hdr, mandate, token_in);
+    side_sim_req.allowed_recipients.insert(SENDER);
+    side_sim_req.allowed_recipients.insert(TOKEN);
+    side_sim_req.allowed_recipients.insert(PROXY_ADDR);
+    side_sim_req.allowed_recipients.insert(BEACON_ADDR);
+    side_sim_req.tracked_balances.push(TrackedBalanceQuery {
+        account: SENDER,
+        token: TOKEN,
+    });
+    side_sim_req
+        .asset_prices
+        .insert(token_in, AssetBasePrice::one());
+    side_sim_req
+        .asset_prices
+        .insert(token_out, AssetBasePrice::one());
+
+    // First prove REVM itself executes BOTH depth-1 calls and issues a valid SimulationCertificate,
+    // guaranteeing that `simulate_verified_external_quote` reaches `verify_single_quote_call_frames`!
+    let raw_side_sim = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        side_snap.clone(),
+        WitnessMissPolicy::AllowEmptyAccountLookup,
+    )))
+    .simulate_bundle(&side_bundle, &side_sim_req)
+    .expect("raw 2-call Multicall3 simulation");
+    assert!(
+        raw_side_sim.report.certificate.is_some(),
+        "R5-m1: raw 2-call Multicall3 bundle must reach SimulationCertificate; alerts={:?} revert={:?}",
+        raw_side_sim.report.risk_alerts,
+        raw_side_sim.report.revert_reason
+    );
+    assert_eq!(
+        raw_side_sim
+            .call_frames
+            .iter()
+            .filter(|f| f.depth == 1)
+            .count(),
+        2,
+        "R5-m1: REVM must execute both depth-1 calls"
+    );
+
+    let err_side =
+        hpm_sim::simulate_verified_external_quote(hpm_sim::VerifiedExternalQuoteRequest {
+            bundle: &side_bundle,
+            sim_request: &side_sim_req,
+            backend: SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+                side_snap,
+                WitnessMissPolicy::AllowEmptyAccountLookup,
+            )),
+            snapshot: &pool_snap,
+            quoted_target: TOKEN,
+            quoted_calldata: &fake_guard_cd,
+            recipient: SENDER,
+            input_token: token_in,
+            output_token: token_out,
+            expected_input_amount: amount_in,
+        });
+    assert!(
+        matches!(err_side, Err(SimError::ContextMismatch(ref msg)) if msg.contains("unattributed side call")),
+        "R4-M4 / R5-m1: non-canonical side call executed in REVM MUST fail closed inside verify_single_quote_call_frames, got {err_side:?}"
+    );
+}

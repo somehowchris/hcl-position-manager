@@ -1,11 +1,11 @@
 # SPEC-05: DeFi Protocols, Adapter Archetypes & Content-Addressed Contract Registry
 
-**Status:** Draft (Phase 1 — Architecture & Formal Specifications)  
-**Schema Version:** `1.0.0`  
-**Owned Crates:** `crates/hpm-registry`, `crates/hpm-protocols`  
-**Owned Artifacts:** [`contracts/manifest.toml`](../../contracts/manifest.toml), [`contracts/manifest.json`](../../contracts/manifest.json), [`contracts/abis/`](../../contracts/abis/), [`contracts/interfaces/IHpmCoreInterfaces.sol`](../../contracts/interfaces/IHpmCoreInterfaces.sol)  
-**Upstream Dependencies:** `crates/hpm-domain`, `crates/hpm-kernel`, `crates/hpm-pool-state` (with `crates/hpm-protocols` depending on `hpm-registry`, `hpm-pool-state`, `hpm-kernel`, `hpm-domain` per canonical crate DAG — zero dependency on `hpm-execution-ir` or `hpm-rpc`)  
-**Cross-Spec Interfaces:** `01-hcl-language.md`, `02-flow-graph-and-execution.md`, `03-revm-and-fork-verification.md`, `04-position-accounting.md`, `06-convex-routing-and-indexing.md`, `07-cross-chain-bridging.md`, `08-erpc-and-data-layer.md`
+- **Status:** Implemented & Verified (`ADR-025` Declarative `.hcl` Protocol Modules)
+- **Schema Version:** `1.0.0`
+- **Owned Crates:** `crates/hpm-registry`, `crates/hpm-protocols`
+- **Owned Artifacts:** [`contracts/manifest.toml`](../../contracts/manifest.toml), [`contracts/manifest.json`](../../contracts/manifest.json), [`contracts/abis/`](../../contracts/abis/), [`contracts/interfaces/IHpmCoreInterfaces.sol`](../../contracts/interfaces/IHpmCoreInterfaces.sol), [`protocols/manifest.toml`](../../protocols/manifest.toml), [`protocols/catalog.hcl`](../../protocols/catalog.hcl), [`protocols/`](../../protocols/)
+- **Upstream Dependencies:** `crates/hpm-domain`, `crates/hpm-kernel`, `crates/hpm-pool-state`, `crates/hpm-hcl` (with `crates/hpm-protocols` depending on `hpm-hcl`, `hpm-registry`, `hpm-pool-state`, `hpm-kernel`, `hpm-domain` per canonical cycle-free crate DAG — zero dependency on `hpm-execution-ir` or `hpm-rpc`)
+- **Cross-Spec Interfaces:** `01-hcl-language.md`, `02-flow-graph-and-execution.md`, `03-revm-and-fork-verification.md`, `04-position-accounting.md`, `06-convex-routing-and-indexing.md`, `07-cross-chain-bridging.md`, `08-erpc-and-data-layer.md`
 
 ---
 
@@ -23,6 +23,7 @@
    - Every numeric conversion uses checked `U256`/`I256` and `hpm-kernel` verified `mul_div`.
    - Makina interoperability follows `ADR-017`: zero BUSL-1.1 source code is vendored; only verified onchain ABIs, public selector/leaf specifications, and clean-room Rust encoders validated against live deployed contracts are used.
 4. **Economic Unit Type Safety (Failure Case #4)**: Every adapter binds `Quantity<AssetId>` semantics — never untyped `uint256`. Native ETH (`AssetId::Native`), Mainnet WETH, Base WETH, ERC-4626 vault shares, ERC-721 concentrated-liquidity NFTs (UniV3/Aerodrome Slipstream/Velodrome Slipstream), Pendle PT/YT/SY, and debt tokens are distinct types that cannot silently substitute across chains or standards.
+5. **Declarative Terraform-Style `.hcl` Protocol Modules & Rust Primitive Boundary (`ADR-025`)**: Protocols MUST NOT require hardcoded per-protocol Rust action-builder boilerplate. Protocol metadata, contract bindings, discovery declarations, and reusable action templates live as content-addressed, loosely-coupled, dependency-based `.hcl` modules in [`protocols/`](../../protocols/) (`35` SHA-256-pinned `.hcl` modules covering `58` protocols & `130` verified contract bindings, gated by `cargo run --locked -p xtask -- verify-protocols`), dogfooding our pure typed `hpm-hcl` compiler (zero `rhai` in core) so ANY protocol or user strategy can depend on and `use` other protocol modules — and arbitrary custom protocols require zero Rust code. Rust inside `crates/hpm-protocols` is reserved strictly for genuinely Rust-dependent primitives: exact `U256` curve math kernels (`src/math/*`), Aave/Compound exact integer health-factor formulas, Makina MSB/Merkle preimage math, compiled ABI selectors for RPC decoding (`src/abi.rs`), generalized RPC discovery probes (`src/discovery.rs`), REVM simulation, and cryptography.
 
 ---
 
@@ -180,6 +181,16 @@ Every `ProtocolAdapter` variant implements deterministic, zero-allocation method
 - `build_action(&self, req: &ActionRequest, ctx: &AdapterContext) -> Result<ActionExpansion, ProtocolError>` — emits typed domain `ActionExpansion` templates (abstract call steps, allowance requirements, recipient pins, and slippage/deadline bounds) lowered into `hpm-execution-ir` / executable bytes by `hpm-flow` and `hpm-lowering`.
 - `decompose_position(&self, pos: &RawPositionState, snap: &SnapshotHeader) -> Result<PositionDecomposition, ProtocolError>` — decomposes onchain balances/NFTs/shares into `YieldComponentKind` buckets (`Principal`, `NativeYield`, `SwapFees`, `IncentiveEmissions`, `BorrowInterestPaid`, `ProtocolFeesPaid`, `GasFeesPaid`, `PriceMoveAndIl` — aligned 1:1 with `SPEC-04 §2.2`) and unique custody-root claims for `hpm-accounting` (preventing double-counting per Failure Case #9).
 - `discover_positions(&self, owner: Address, rpc: &BatchReadPlan) -> Result<DiscoveryProbeSpec, ProtocolError>` — emits batched `Multicall3` probes and bounded log topic filters to discover ANY arbitrary address's current or historical positions via eRPC (zero hardcoding!).
+
+### 3.3 Declarative Terraform-Style `.hcl` Protocol Modules & `ProtocolModuleRegistry` (`ADR-025`)
+
+All protocol definitions and reusable action templates live as first-class, content-addressed `.hcl` modules under [`protocols/`](../../protocols/), dogfooding `hpm-hcl` directly (zero `rhai`, zero dynamic dispatch):
+
+- **Content-Addressed Manifest ([`protocols/manifest.toml`](../../protocols/manifest.toml))**: Pins every `.hcl` file (`35` modules total: `13` reusable archetype modules in `protocols/archetypes/*.hcl`, `21` concrete protocol modules in `protocols/<slug>/protocol.hcl`, and [`protocols/catalog.hcl`](../../protocols/catalog.hcl) covering the full `58`-protocol catalog with `130` verified contract bindings referencing [`contracts/manifest.toml`](../../contracts/manifest.toml)) by `sha256` digest and explicit `depends_on` edges.
+- **Transitive Dependency Composition (`hpm-hcl`)**: Any `.hcl` protocol module or user strategy declares `module "<alias>" { source = "protocols/<slug>/protocol.hcl" sha256 = "sha256:..." }` and invokes exported templates via `use "<inst>" { template = "<alias>.<tpl>" params = { ... } }`. Multi-layer dependency chains (e.g. `strategy.hcl -> pendle_v4 -> beefy_clm -> aerodrome_cl -> weth`) support deterministic diamond-dependency deduplication, cycle detection (`E2003`), SHA-256 content-pin verification (`E2011`), and `MAX_TEMPLATE_DEPTH = 16` (`E2012`), plus declarative `protocol "<slug>" { ... }` metadata blocks surfaced in `CompiledProgram::protocols`.
+- **Zero-Rust Custom Protocols (`ProtocolModuleRegistry` in `crates/hpm-protocols/src/hcl_modules.rs`)**: Loads and SHA-256-verifies workspace modules plus arbitrary user-authored `.hcl` protocol modules without adding any Rust enum variant or hardcoded action builder. Static receipt-standard checks (`E3023` rejecting raw ERC-721 NFTs in fungible slots, `E3020` asset-unit checks) apply uniformly to built-in and custom `.hcl` protocols.
+- **Strict Pure-Rust Primitive Boundary**: Rust code inside `crates/hpm-protocols` stays strictly limited to zero-alloc pure-Rust computational primitives (`src/math/*` exact `U256` swap/CLMM/Solidly/Pendle/Balancer/Curve/ERC-4626 kernels & `PoolOverlay`, lending integer health-factor math, Makina MSB-bitmap/Merkle leaf math, `src/abi.rs` compiled ABI selectors, `src/discovery.rs` RPC probe specs, and `src/hcl_modules.rs`).
+- **Automated CI Gate (`xtask verify-protocols`)**: `cargo run --locked -p xtask -- verify-protocols` verifies 100% disk/manifest `.hcl` parity (zero unpinned files, zero symlinks), SHA-256 integrity, acyclic module DAG, contract binding parity against `contracts/manifest.toml`, and zero-error `hpm-hcl` compilation across all `35` modules.
 
 ---
 
@@ -388,3 +399,4 @@ To support both live portfolio snapshots (`hpm status`) and historical time-seri
 | `P05-04` | UniV4 Hook Safety Filtering | Test with unverified `BEFORE_SWAP_RETURNS_DELTA` hook -> MUST be classified `DeniedHook` and excluded from convex routing. |
 | `P05-05` | Clean-Room Makina / Medici Interop (`ADR-017`) | `cargo deny check` confirms zero BUSL-1.1 crates; golden vector tests verify MSB-first `uint128` bitmap + double-hashed leaf against live deployed `Executor`/`Caliber` bytecode in REVM. |
 | `P05-06` | Generalized Arbitrary-Address Discovery | Run discovery on fresh EOA fork + held-out benchmark addresses with static AST check confirming zero hardcoded target addresses in `crates/`. |
+| `P05-07` | Declarative `.hcl` Protocol Modules & Zero-Rust Custom Protocols (`ADR-025`) | CI runs `cargo run --locked -p xtask -- verify-protocols` verifying `35/35` `.hcl` modules (`58` protocols, `130` verified bindings), acyclic DAG, SHA-256 pin integrity (`E2011`), cycle rejection (`E2003`), diamond deduplication, custom zero-Rust `.hcl` protocol compilation (`E3023` enforcement), and real-EOA live-Anvil HCL module dogfooding parity. |

@@ -6,11 +6,32 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+bench = false
+
+[[bench]]
+name = "routing_bench"
+harness = false
+
 [dependencies]
+alloy-primitives.workspace = true
+bumpalo.workspace = true
+# `clarabel 0.11.1` has an un-cfg-gated `serde_json::Error` variant in `SolverError`; enabling
+# its default `serde` feature is required to compile when root `Cargo.toml` sets `default-features = false`.
+clarabel = { workspace = true, features = ["serde"] }
+hashbrown.workspace = true
 hpm-domain.workspace = true
 hpm-kernel.workspace = true
 hpm-pool-state.workspace = true
 hpm-protocols.workspace = true
+roaring.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true

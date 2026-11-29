@@ -1,0 +1,1368 @@
+//! `ExecutionId`-gated, journal-before-broadcast transaction broadcaster (`SPEC-02`, `FC-01`,
+//! `FC-07`, `OFFCHAIN_EVM_DEVSECOPS`).
+//!
+//! Routes 100% of `eth_sendRawTransaction` and `eth_getTransactionReceipt` calls exclusively
+//! through endpoints validated by [`hpm_rpc::ErpcClient`] and hardened with
+//! [`hpm_rpc::build_strict_erpc_http_client`] (no redirects, no ambient proxies).
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use alloy_eips::BlockNumberOrTag;
+use alloy_primitives::{Address, B256, Bytes as AlloyBytes};
+use alloy_rpc_client::RpcClient;
+use alloy_rpc_types_eth::TransactionReceipt;
+use bytes::Bytes;
+use hpm_bridge::{BoundarySubmissionClaim, CrossChainSagaStore, SagaRecord};
+use hpm_domain::{BoundaryId, Chain, ExecutionId};
+use hpm_execution_ir::LoweredBundle;
+use hpm_rpc::{ErpcClient, RpcError, build_strict_erpc_http_client};
+
+use crate::error::ExecError;
+use crate::gate::{
+    BroadcastAuthorization, ClaimBindingCheck, VerifiedExecutionTicket,
+    verify_broadcast_authorization_at, verify_persisted_claims_live,
+};
+use crate::journal::{
+    CURRENT_JOURNAL_SCHEMA_VERSION, ExecutionJournal, JournalEntry, ReceiptExecutionStatus,
+    SealedTxReservation, TxConfirmation, TxJournalState,
+};
+use crate::signer::{
+    Eip1559FeeParams, ExecutionSigner, ExternalWalletMode, SignedEip1559Tx,
+    UnsignedEip1559Envelope, build_unsigned_eip1559_envelope, sign_sealed_tx_to_raw_rlp,
+    verify_signed_tx_matches_sealed,
+};
+
+/// Single signed and broadcast transaction record returned inside [`BroadcastReceipt`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BroadcastedTx {
+    /// Zero-based transaction index in `LoweredBundle::transactions`.
+    pub tx_index: u32,
+    /// Leased sender nonce.
+    pub nonce: u64,
+    /// Verified EIP-2718 transaction hash (`keccak256(raw_eip2718)`).
+    pub tx_hash: B256,
+    /// `SealedTxEnvelope::tx_digest(chain, sender)`.
+    pub tx_envelope_hash: B256,
+    /// Exact EIP-2718 raw wire bytes submitted via `eth_sendRawTransaction`.
+    pub raw_eip2718: Bytes,
+}
+
+/// Complete receipt returned by [`Broadcaster::broadcast_bundle`].
+///
+/// Produced ONLY after every transaction in the bundle passed pre-broadcast gating, byte-identity
+/// verification, durable `redb` journaling, and `eth_sendRawTransaction` submission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BroadcastReceipt {
+    /// Verified canonical [`ExecutionId`].
+    pub execution_id: ExecutionId,
+    /// Verified operator `approval_digest`.
+    pub approval_digest: B256,
+    /// Target chain.
+    pub chain: Chain,
+    /// Verified sender EOA address.
+    pub sender: Address,
+    /// Ordered broadcast records matching `bundle.transactions` 1:1.
+    pub transactions: Vec<BroadcastedTx>,
+}
+
+/// Crash-recovery reconciliation result for a pending [`JournalEntry`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed crash-recovery reconciliation outcome ontology"
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReconciliationOutcome {
+    /// Transaction receipt was verified on a canonical block and journaled as `Confirmed`.
+    Confirmed {
+        /// Confirmed transaction hash.
+        tx_hash: B256,
+        /// Canonical block hash.
+        block_hash: B256,
+        /// Canonical block height.
+        block_number: u64,
+        /// EVM execution receipt status (`1` = success, `0` = reverted).
+        evm_succeeded: bool,
+    },
+    /// Previously confirmed block hash was evicted by a chain reorg; journal marked `Reorged`.
+    Reorged {
+        /// Affected transaction hash.
+        tx_hash: B256,
+        /// Evicted non-canonical block hash.
+        evicted_block_hash: B256,
+    },
+    /// Transaction receipt not yet present, and sender's onchain nonce has already advanced past
+    /// this leased nonce (another tx consumed it). NEVER auto-rebroadcast!
+    NonceConsumedByOtherTx {
+        /// Leased nonce that was consumed externally.
+        leased_nonce: u64,
+        /// Current canonical onchain nonce.
+        onchain_nonce: u64,
+    },
+    /// Transaction receipt not yet present and onchain nonce has not passed this leased nonce.
+    StillPending {
+        /// Leased nonce.
+        leased_nonce: u64,
+        /// Current canonical onchain nonce.
+        onchain_nonce: u64,
+    },
+    /// Entry was already terminal (`Replaced`).
+    AlreadyReplaced {
+        /// Replacement transaction hash.
+        replacement_tx_hash: B256,
+    },
+}
+
+/// Closed live-clock source used by [`Broadcaster`] to re-check `FC-01` certificate and `FC-07`
+/// boundary-approval expirations immediately before EVERY `eth_sendRawTransaction` call (`M1`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed static-dispatch broadcast clock ontology separating production wall-clock from deterministic tests"
+)]
+#[derive(Clone, Debug)]
+pub enum BroadcastClock {
+    /// Production wall-clock backed by [`SystemTime::now()`] (default for [`Broadcaster::new`]).
+    SystemWallClock,
+    /// Deterministic atomic Unix-seconds clock for unit/integration tests and mid-bundle expiry
+    /// simulations (never used in production unless explicitly injected via
+    /// [`Broadcaster::with_clock`]).
+    Deterministic(Arc<AtomicU64>),
+}
+
+impl BroadcastClock {
+    /// Reads the current Unix timestamp in seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::ClockError`] if [`SystemTime::now()`] precedes [`UNIX_EPOCH`].
+    pub fn now_unix_secs(&self) -> Result<u64, ExecError> {
+        match self {
+            Self::SystemWallClock => SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|dur| dur.as_secs())
+                .map_err(|_| {
+                    ExecError::ClockError(Cow::Borrowed("system wall-clock precedes UNIX_EPOCH"))
+                }),
+            Self::Deterministic(atom) => Ok(atom.load(Ordering::SeqCst)),
+        }
+    }
+}
+
+/// `ExecutionId`-gated broadcaster with durable `redb` journaling and live-clock expiry checks.
+///
+/// Unites [`verify_broadcast_authorization_at`], [`verify_signed_tx_matches_sealed`],
+/// [`ExecutionJournal`] (`redb` `Durability::Immediate`), live-clock per-tx expiry enforcement
+/// (`M1`), and hardened `hpm-rpc` JSON-RPC submission.
+pub struct Broadcaster {
+    erpc: ErpcClient,
+    tx_clients: BTreeMap<Chain, RpcClient>,
+    journal: ExecutionJournal,
+    clock: BroadcastClock,
+}
+
+impl fmt::Debug for Broadcaster {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Broadcaster")
+            .field("erpc", &self.erpc)
+            .field("journal", &self.journal)
+            .field("clock", &self.clock)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Broadcaster {
+    /// Constructs a [`Broadcaster`] backed exclusively by the validated endpoints inside `erpc`,
+    /// a durable [`ExecutionJournal`], and the live [`BroadcastClock::SystemWallClock`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::Rpc`] if constructing the hardened no-redirect/no-proxy HTTP client
+    /// fails.
+    pub fn new(erpc: ErpcClient, journal: ExecutionJournal) -> Result<Self, ExecError> {
+        Self::with_clock(erpc, journal, BroadcastClock::SystemWallClock)
+    }
+
+    /// Constructs a [`Broadcaster`] with an explicit [`BroadcastClock`] (useful for deterministic
+    /// tests simulating mid-bundle deadline rollover).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::Rpc`] if constructing the hardened no-redirect/no-proxy HTTP client
+    /// fails.
+    pub fn with_clock(
+        erpc: ErpcClient,
+        journal: ExecutionJournal,
+        clock: BroadcastClock,
+    ) -> Result<Self, ExecError> {
+        let http = build_strict_erpc_http_client()?;
+        let mut tx_clients = BTreeMap::new();
+        for (&chain, url) in erpc.config().endpoints() {
+            let client = RpcClient::new_http_with_client(http.clone(), url.clone());
+            tx_clients.insert(chain, client);
+        }
+        Ok(Self {
+            erpc,
+            tx_clients,
+            journal,
+            clock,
+        })
+    }
+
+    /// Borrows the underlying [`ErpcClient`].
+    #[must_use]
+    pub const fn erpc(&self) -> &ErpcClient {
+        &self.erpc
+    }
+
+    /// Borrows the underlying durable [`ExecutionJournal`].
+    #[must_use]
+    pub const fn journal(&self) -> &ExecutionJournal {
+        &self.journal
+    }
+
+    /// Returns the live effective Unix timestamp `max(clock_now, caller_now_unix_secs)` so neither
+    /// stale queued caller timestamps nor wall-clock rollover can bypass expiry enforcement (`M1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::ClockError`] if the underlying wall clock cannot be read.
+    pub fn effective_now_unix_secs(&self, caller_now_unix_secs: u64) -> Result<u64, ExecError> {
+        Ok(self.clock.now_unix_secs()?.max(caller_now_unix_secs))
+    }
+
+    /// Verifies the full pre-broadcast safety gate (`FC-01` + `FC-07`) and exports unsigned
+    /// EIP-1559 envelopes for out-of-process wallet signing (EIP-1193 / `WalletConnect` / QR).
+    ///
+    /// Never leases nonces or touches any private key material.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] if pre-broadcast authorization fails or `wallet_sender` disagrees
+    /// with `auth.bundle.sender`.
+    pub fn prepare_unsigned_bundle(
+        &self,
+        auth: &BroadcastAuthorization<'_>,
+        wallet_sender: Address,
+        wallet_mode: ExternalWalletMode,
+    ) -> Result<Vec<UnsignedEip1559Envelope>, ExecError> {
+        let now = self.effective_now_unix_secs(auth.now_unix_secs)?;
+        let ticket = verify_broadcast_authorization_at(auth, now)?;
+        if wallet_sender != ticket.sender() {
+            return Err(ExecError::SenderMismatch {
+                expected: ticket.sender(),
+                signer: wallet_sender,
+            });
+        }
+        let fees = Eip1559FeeParams {
+            max_fee_per_gas: auth.bundle.max_fee_per_gas,
+            max_priority_fee_per_gas: auth.bundle.max_priority_fee_per_gas,
+            gas_limit: auth.bundle.gas_limit,
+        };
+        let mut envelopes = Vec::with_capacity(auth.bundle.transactions.len());
+        for (idx, sealed) in auth.bundle.transactions.iter().enumerate() {
+            let tx_index = u32::try_from(idx).map_err(|_| {
+                ExecError::IrValidation(hpm_execution_ir::IrError::CapacityExceeded)
+            })?;
+            envelopes.push(build_unsigned_eip1559_envelope(
+                ticket.execution_id(),
+                tx_index,
+                ticket.chain(),
+                ticket.sender(),
+                sealed,
+                fees,
+                wallet_mode,
+            ));
+        }
+        Ok(envelopes)
+    }
+
+    /// Executes the full fail-closed broadcast pipeline for `auth.bundle`:
+    ///
+    /// 1. Pre-broadcast safety gate evaluated against the live [`BroadcastClock`] (`M1`).
+    /// 2. Sender address verification (`signer.address() == bundle.sender`).
+    /// 3. Per-transaction signing via `signer` -> full EIP-2718 decode + `k256` recovery +
+    ///    byte-identity check against [`hpm_execution_ir::SealedTxEnvelope`].
+    /// 4. Atomic `redb` `Durability::Immediate` Journal-Before-Broadcast persisting exact
+    ///    `raw_eip2718` bytes (`M3`) + [`crate::NonceLease`] (idempotently resumable for identical
+    ///    crash-before-send transactions).
+    /// 5. Immediate pre-send live-clock expiry re-check (`M1`) followed by RPC-only
+    ///    `eth_sendRawTransaction` via `hpm-rpc` validated endpoint, verifying returned tx hash
+    ///    matches `keccak256(raw_eip2718)` before updating the journal to `Broadcasted`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] on any safety gate, custody, byte-identity, nonce-lease, journal,
+    /// expiry, or RPC failure.
+    pub async fn broadcast_bundle(
+        &self,
+        auth: &BroadcastAuthorization<'_>,
+        signer: &ExecutionSigner,
+    ) -> Result<BroadcastReceipt, ExecError> {
+        let initial_now = self.effective_now_unix_secs(auth.now_unix_secs)?;
+        let ticket = verify_broadcast_authorization_at(auth, initial_now)?;
+        if signer.address() != ticket.sender() {
+            return Err(ExecError::SenderMismatch {
+                expected: ticket.sender(),
+                signer: signer.address(),
+            });
+        }
+        if signer.is_external() {
+            return Err(ExecError::ExternalSigningRequired {
+                sender: signer.address(),
+            });
+        }
+
+        let fees = Eip1559FeeParams {
+            max_fee_per_gas: auth.bundle.max_fee_per_gas,
+            max_priority_fee_per_gas: auth.bundle.max_priority_fee_per_gas,
+            gas_limit: auth.bundle.gas_limit,
+        };
+
+        let mut signed_txs: Vec<SignedEip1559Tx> =
+            Vec::with_capacity(auth.bundle.transactions.len());
+        for sealed in &auth.bundle.transactions {
+            let signed_tx = sign_sealed_tx_to_raw_rlp(signer, ticket.chain(), sealed, fees)?;
+            signed_txs.push(signed_tx);
+        }
+
+        let raw_envelopes: Vec<Bytes> = signed_txs
+            .into_iter()
+            .map(|item| item.raw_eip2718)
+            .collect();
+
+        self.verify_journal_and_submit_raw(auth, &ticket, &raw_envelopes)
+            .await
+    }
+
+    /// Broadcasts externally signed EIP-2718 raw RLP transactions (produced by EIP-1193,
+    /// `WalletConnect`, or air-gapped QR wallets) through the IDENTICAL pre-broadcast safety gate,
+    /// live-clock expiry enforcement (`M1`), byte-identity verification against
+    /// [`hpm_execution_ir::SealedTxEnvelope`], durable `redb` Journal-Before-Broadcast (`M3`), and
+    /// RPC-only `eth_sendRawTransaction` path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] if pre-broadcast authorization fails, transaction count differs, ANY
+    /// single signed field disagrees with `SealedTxEnvelope`, signer recovery disagrees with
+    /// `bundle.sender`, nonce leasing conflicts, approval expires mid-bundle, or RPC broadcast
+    /// fails.
+    pub async fn broadcast_externally_signed_bundle(
+        &self,
+        auth: &BroadcastAuthorization<'_>,
+        raw_eip2718_txs: &[Bytes],
+    ) -> Result<BroadcastReceipt, ExecError> {
+        let initial_now = self.effective_now_unix_secs(auth.now_unix_secs)?;
+        let ticket = verify_broadcast_authorization_at(auth, initial_now)?;
+        self.verify_journal_and_submit_raw(auth, &ticket, raw_eip2718_txs)
+            .await
+    }
+
+    /// Resumes an unsubmitted `ReservedPendingBroadcast` journal entry directly from its durable
+    /// `raw_eip2718` bytes persisted in `redb` (`R2-B1`, `M3`), recovering from a crash between
+    /// journal commit and `eth_sendRawTransaction` without stranding the leased nonce.
+    ///
+    /// Strictly enforces WITHOUT accepting any caller deadline override:
+    /// - Entry is `ReservedPendingBroadcast`, schema v2 (`>= CURRENT_JOURNAL_SCHEMA_VERSION`),
+    ///   non-empty `raw_eip2718` matching `keccak256(raw_eip2718) == raw_tx_digest`, and non-zero
+    ///   persisted `(bundle_expires_at_unix_secs, approval_expires_at_unix_secs)`.
+    /// - Live [`BroadcastClock`] is strictly `< bundle_expires_at_unix_secs` AND `<
+    ///   approval_expires_at_unix_secs` BEFORE receipt/nonce checks AND again IMMEDIATELY BEFORE
+    ///   `eth_sendRawTransaction`.
+    /// - For Wave 1+ / cross-chain entries (`entry.wave > 0 || !entry.required_boundaries.is_empty()`),
+    ///   requires `saga_store = Some(store)` and verifies EVERY persisted [`crate::PersistedBoundaryClaimRef`]
+    ///   LIVE against `CrossChainSagaStore` (`PostAsyncApproved`, unexpired, active claim,
+    ///   `envelopes_authenticated == true`, exact bound tx hash) BEFORE receipt/nonce checks AND
+    ///   again IMMEDIATELY BEFORE `eth_sendRawTransaction`!
+    /// - **Crash-Between-Journal-And-Bind Recovery (`R5-M1`, `R6-M1`, `R6-M2`)**: If a process
+    ///   crashed AFTER `reserve_bundle_nonces_and_journal_txs` committed and BEFORE
+    ///   `bind_submission_claims_envelopes_atomic` ran (dropping the in-memory
+    ///   `BoundarySubmissionClaim`), first checks `eth_getTransactionReceipt(entry.raw_tx_digest)`
+    ///   AND `eth_getTransactionCount(entry.sender)` BEFORE mutating any claim so a superseded
+    ///   nonce (`receipt.is_none() && onchain_nonce > entry.nonce`) fails closed WITHOUT binding
+    ///   the unbound claim (preventing stranded credit!). Only after confirming `receipt.is_none()`
+    ///   and `onchain_nonce <= entry.nonce` (and re-checking live expiry + no custody hold),
+    ///   passing `recovery_bundle = Some(&bundle)` loads all `0..total_bundle_txs` `raw_eip2718`
+    ///   rows from `ExecutionJournal`, atomically authenticates & binds ALL unbound persisted
+    ///   claims in ONE `redb` write transaction via
+    ///   [`CrossChainSagaStore::bind_persisted_claims_envelopes_for_recovery_atomic`], and submits
+    ///   cleanly (failing closed if `recovery_bundle` is `None` or fails authentication!).
+    /// - Onchain receipt is absent and `onchain_nonce <= entry.nonce`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] if the entry is missing, legacy/unbackfilled, not
+    /// `ReservedPendingBroadcast`, expired, held/revoked/unbound in `saga_store`, already
+    /// mined/consumed, or RPC submission fails.
+    pub async fn resume_pending_broadcast(
+        &self,
+        execution_id: ExecutionId,
+        tx_index: u32,
+        saga_store: Option<&CrossChainSagaStore>,
+        recovery_bundle: Option<&LoweredBundle>,
+        caller_now_unix_secs: u64,
+    ) -> Result<BroadcastedTx, ExecError> {
+        let Some(entry) = self.journal.load_entry(execution_id, tx_index)? else {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed("cannot resume missing journal entry"),
+            });
+        };
+        validate_resumable_entry(&entry)?;
+
+        // Read-only pre-RPC deadline & live-claim verification (ZERO CrossChainSagaStore writes!).
+        let pre_now = self.effective_now_unix_secs(caller_now_unix_secs)?;
+        verify_entry_deadlines(&entry, pre_now)?;
+        verify_persisted_claims_live(
+            execution_id,
+            entry.wave,
+            &entry.required_boundaries,
+            &entry.boundary_claim_refs,
+            saga_store,
+            pre_now,
+            ClaimBindingCheck::AllowUnbound,
+        )?;
+
+        // R6-M1: Check onchain receipt AND sender nonce BEFORE binding any unbound persisted claim
+        // so a nonce already consumed during the outage fails closed WITHOUT stranding credit!
+        let rpc_client = self.tx_client_for(entry.chain)?;
+        let maybe_receipt: Option<TransactionReceipt> = rpc_client
+            .request("eth_getTransactionReceipt", (entry.raw_tx_digest,))
+            .await
+            .map_err(|e| RpcError::RpcCallFailed {
+                chain: entry.chain,
+                method: "eth_getTransactionReceipt",
+                detail: e.to_string(),
+            })?;
+        if maybe_receipt.is_some() {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed(
+                    "transaction already has an onchain receipt; reconcile instead of resuming",
+                ),
+            });
+        }
+        let latest_header = self
+            .erpc
+            .fetch_snapshot_header(entry.chain, BlockNumberOrTag::Latest)
+            .await?;
+        let onchain_nonce = self
+            .erpc
+            .get_transaction_count_pinned(&latest_header, entry.sender)
+            .await?;
+        if onchain_nonce > entry.nonce {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed(
+                    "sender onchain nonce already surpassed leased nonce; reconcile instead of resuming",
+                ),
+            });
+        }
+
+        // Re-verify persisted deadlines, atomically bind any unbound recovery claims across ALL
+        // required boundaries (`R6-M1` / `R6-M2`), and confirm live bound claims IMMEDIATELY BEFORE send!
+        let send_now = self.effective_now_unix_secs(caller_now_unix_secs)?;
+        verify_entry_deadlines(&entry, send_now)?;
+        self.bind_unbound_claims_for_recovery(
+            execution_id,
+            &entry,
+            saga_store,
+            recovery_bundle,
+            onchain_nonce,
+            send_now,
+        )?;
+        let binding_check = ClaimBindingCheck::RequireBoundTx {
+            tx_index,
+            expected_tx_hash: entry.raw_tx_digest,
+        };
+        verify_persisted_claims_live(
+            execution_id,
+            entry.wave,
+            &entry.required_boundaries,
+            &entry.boundary_claim_refs,
+            saga_store,
+            send_now,
+            binding_check,
+        )?;
+
+        let raw_bytes = Bytes::from(entry.raw_eip2718);
+        let rpc_tx_hash = send_raw_tx_and_verify_hash(
+            rpc_client,
+            entry.chain,
+            tx_index,
+            &raw_bytes,
+            entry.raw_tx_digest,
+        )
+        .await?;
+        let _updated =
+            self.journal
+                .mark_broadcasted(execution_id, tx_index, rpc_tx_hash, send_now)?;
+
+        Ok(BroadcastedTx {
+            tx_index,
+            nonce: entry.nonce,
+            tx_hash: rpc_tx_hash,
+            tx_envelope_hash: entry.tx_envelope_hash,
+            raw_eip2718: raw_bytes,
+        })
+    }
+
+    fn bind_unbound_claims_for_recovery(
+        &self,
+        execution_id: ExecutionId,
+        entry: &JournalEntry,
+        saga_store: Option<&CrossChainSagaStore>,
+        recovery_bundle: Option<&LoweredBundle>,
+        onchain_nonce: u64,
+        now_unix_secs: u64,
+    ) -> Result<(), ExecError> {
+        if entry.wave == 0
+            && entry.required_boundaries.is_empty()
+            && entry.boundary_claim_refs.is_empty()
+        {
+            return Ok(());
+        }
+        let batch = collect_recovery_claim_batch(execution_id, entry, saga_store, now_unix_secs)?;
+        if !batch.has_unbound {
+            return Ok(());
+        }
+        let first_b = batch
+            .all_claims
+            .first()
+            .map_or(BoundaryId(0), |c| c.boundary);
+        let Some(bundle) = recovery_bundle else {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id: first_b,
+                detail: Cow::Borrowed(
+                    "Wave 1+ submission claim is unbound after crash; supply recovery_bundle to authenticate and bind persisted envelopes",
+                ),
+            });
+        };
+        let all_entries = self.journal.load_entries_for_execution(execution_id)?;
+        let all_raw_txs =
+            collect_recovery_bundle_raw_txs(execution_id, entry, onchain_nonce, all_entries)?;
+        // Pass ALL required boundaries (BOTH already-bound AND unbound!) into the single atomic
+        // redb write transaction so any already-bound claim mismatch aborts BEFORE any unbound
+        // boundary is mutated!
+        let batch_refs: Vec<(B256, B256)> = batch
+            .all_claims
+            .iter()
+            .map(|target| (target.saga, target.claim))
+            .collect();
+        batch
+            .store
+            .bind_persisted_claims_envelopes_for_recovery_atomic(
+                &batch_refs,
+                bundle,
+                &all_raw_txs,
+                now_unix_secs,
+            )
+            .map_err(|_| ExecError::InvalidBoundaryReservation {
+                boundary_id: first_b,
+                detail: Cow::Borrowed(
+                    "atomic recovery envelope authentication and binding failed against persisted submission claims",
+                ),
+            })?;
+        Ok(())
+    }
+
+    /// Journal-backed, multi-envelope destination settlement verifier (`R2-M1`, `M2`).
+    ///
+    /// Loads ALL journal entries for `execution_id` (`0..total_bundle_txs`), verifies EVERY
+    /// envelope was journaled under a persisted [`crate::PersistedBoundaryClaimRef`] for `saga_id`,
+    /// reconciles EVERY envelope canonically via [`Self::reconcile_journal_entry`] requiring
+    /// `ReconciliationOutcome::Confirmed { evm_succeeded: true, .. }`, and delegates to
+    /// [`CrossChainSagaStore::verify_and_commit_post_async_settled`] (which independently verifies
+    /// every canonical receipt via `self.erpc` and derives the settled spend strictly from the
+    /// store's active `PostAsyncApprovalRecord`, NEVER from a caller parameter!).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] if ANY envelope in the bundle is missing, pending, reverted, reorged,
+    /// unbound to `saga_id`, or rejected by `saga_store`.
+    pub async fn verify_and_settle_post_async_saga(
+        &self,
+        saga_store: &CrossChainSagaStore,
+        saga_id: B256,
+        execution_id: ExecutionId,
+        now_unix_secs: u64,
+    ) -> Result<SagaRecord, ExecError> {
+        let entries = self.journal.load_entries_for_execution(execution_id)?;
+        let Some(first) = entries.first() else {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index: 0,
+                detail: Cow::Borrowed("no journal entries found for destination execution_id"),
+            });
+        };
+        let total_txs = first.total_bundle_txs;
+        let expected_len = usize::try_from(total_txs).unwrap_or(0);
+        if total_txs == 0 || entries.len() != expected_len {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index: 0,
+                detail: Cow::Borrowed(
+                    "destination bundle incomplete in ExecutionJournal; all envelopes must be journaled and confirmed before settlement",
+                ),
+            });
+        }
+
+        let claim_id =
+            extract_consistent_saga_claim_id(execution_id, saga_id, total_txs, &entries)?;
+        for entry in &entries {
+            let recon = self
+                .reconcile_journal_entry(execution_id, entry.tx_index, now_unix_secs)
+                .await?;
+            match recon {
+                ReconciliationOutcome::Confirmed {
+                    tx_hash,
+                    evm_succeeded: true,
+                    ..
+                } if tx_hash == entry.raw_tx_digest => {}
+                ReconciliationOutcome::Confirmed {
+                    evm_succeeded: false,
+                    ..
+                } => {
+                    return Err(ExecError::JournalTransitionError {
+                        execution_id,
+                        tx_index: entry.tx_index,
+                        detail: Cow::Borrowed(
+                            "destination envelope reverted onchain (status == 0); cannot settle saga",
+                        ),
+                    });
+                }
+                _ => {
+                    return Err(ExecError::JournalTransitionError {
+                        execution_id,
+                        tx_index: entry.tx_index,
+                        detail: Cow::Borrowed(
+                            "destination envelope not canonically confirmed; cannot settle saga",
+                        ),
+                    });
+                }
+            }
+        }
+
+        let settled = saga_store
+            .verify_and_commit_post_async_settled(saga_id, claim_id, &self.erpc, now_unix_secs)
+            .await?;
+        Ok(settled)
+    }
+
+    async fn verify_journal_and_submit_raw(
+        &self,
+        auth: &BroadcastAuthorization<'_>,
+        ticket: &VerifiedExecutionTicket,
+        raw_eip2718_txs: &[Bytes],
+    ) -> Result<BroadcastReceipt, ExecError> {
+        let fees = Eip1559FeeParams {
+            max_fee_per_gas: auth.bundle.max_fee_per_gas,
+            max_priority_fee_per_gas: auth.bundle.max_priority_fee_per_gas,
+            gas_limit: auth.bundle.gas_limit,
+        };
+        let verified_hashes = verify_all_signed_envelopes(auth, ticket, raw_eip2718_txs, fees)?;
+
+        // Phase 1.5 (`R4-M1`): Atomically journal ALL `0..N` signed envelopes (`redb` Immediate
+        // durability) BEFORE binding any Wave 1+ submission claim and BEFORE sending tx #0 to RPC!
+        // Eliminates the crash window where a claim is bound in `CrossChainSagaStore` while
+        // `ExecutionJournal` has zero rows to resume.
+        let pre_journal_now = self.effective_now_unix_secs(auth.now_unix_secs)?;
+        ticket.verify_not_expired(pre_journal_now)?;
+        verify_persisted_claims_live(
+            ticket.execution_id(),
+            ticket.wave(),
+            &auth.bundle.required_boundaries,
+            ticket.boundary_claim_refs(),
+            auth.saga_store,
+            pre_journal_now,
+            ClaimBindingCheck::AllowUnbound,
+        )?;
+        let mut reservations = Vec::with_capacity(raw_eip2718_txs.len());
+        let mut raw_vecs = Vec::with_capacity(raw_eip2718_txs.len());
+        for (idx, ((sealed, raw_bytes), &expected_tx_hash)) in auth
+            .bundle
+            .transactions
+            .iter()
+            .zip(raw_eip2718_txs.iter())
+            .zip(verified_hashes.iter())
+            .enumerate()
+        {
+            let tx_index = u32::try_from(idx).map_err(|_| {
+                ExecError::IrValidation(hpm_execution_ir::IrError::CapacityExceeded)
+            })?;
+            let tx_envelope_hash = sealed.tx_digest(ticket.chain(), ticket.sender());
+            reservations.push(SealedTxReservation {
+                tx_index,
+                nonce: sealed.nonce,
+                tx_envelope_hash,
+                raw_tx_digest: expected_tx_hash,
+                raw_eip2718: raw_bytes.to_vec(),
+                fees,
+                now_unix_secs: pre_journal_now,
+            });
+            raw_vecs.push(raw_bytes.to_vec());
+        }
+        let _leases = self
+            .journal
+            .reserve_bundle_nonces_and_journal_txs(ticket, reservations)?;
+
+        // Phase 2 (`R4-M1`, `R6-M2`): Cryptographically authenticate & bind ALL `0..N` signed
+        // envelopes onto EVERY required Wave 1+ submission claim in ONE atomic `redb` write
+        // transaction AFTER all `0..N` journal rows are durably committed!
+        if let Some(saga_store) = auth.saga_store
+            && !auth.bundle.required_boundaries.is_empty()
+        {
+            let bind_now = self.effective_now_unix_secs(auth.now_unix_secs)?;
+            ticket.verify_not_expired(bind_now)?;
+            bind_required_claims_atomic(saga_store, auth, &raw_vecs, bind_now)?;
+        }
+
+        let rpc_client = self.tx_client_for(ticket.chain())?;
+
+        // Phase 3: Per-tx live-clock & live-bound-claim check -> eth_sendRawTransaction -> mark_broadcasted.
+        let mut broadcasted = Vec::with_capacity(raw_eip2718_txs.len());
+        for (idx, ((sealed, raw_bytes), &expected_tx_hash)) in auth
+            .bundle
+            .transactions
+            .iter()
+            .zip(raw_eip2718_txs.iter())
+            .zip(verified_hashes.iter())
+            .enumerate()
+        {
+            let tx_index = u32::try_from(idx).map_err(|_| {
+                ExecError::IrValidation(hpm_execution_ir::IrError::CapacityExceeded)
+            })?;
+            let submitted = self
+                .send_journaled_single_tx(
+                    rpc_client,
+                    auth,
+                    ticket,
+                    tx_index,
+                    sealed,
+                    raw_bytes,
+                    expected_tx_hash,
+                )
+                .await?;
+            broadcasted.push(submitted);
+        }
+
+        Ok(BroadcastReceipt {
+            execution_id: ticket.execution_id(),
+            approval_digest: ticket.approval_digest(),
+            chain: ticket.chain(),
+            sender: ticket.sender(),
+            transactions: broadcasted,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal single-tx send helper with explicit typed fields"
+    )]
+    async fn send_journaled_single_tx(
+        &self,
+        rpc_client: &RpcClient,
+        auth: &BroadcastAuthorization<'_>,
+        ticket: &VerifiedExecutionTicket,
+        tx_index: u32,
+        sealed: &hpm_execution_ir::SealedTxEnvelope,
+        raw_bytes: &Bytes,
+        expected_tx_hash: B256,
+    ) -> Result<BroadcastedTx, ExecError> {
+        let tx_envelope_hash = sealed.tx_digest(ticket.chain(), ticket.sender());
+
+        // Re-check live clock AND live bound CrossChainSagaStore claims IMMEDIATELY BEFORE send (`M1`, `R2-B2`, `R4-M1`).
+        let pre_send_now = self.effective_now_unix_secs(auth.now_unix_secs)?;
+        ticket.verify_not_expired(pre_send_now)?;
+        verify_persisted_claims_live(
+            ticket.execution_id(),
+            ticket.wave(),
+            &auth.bundle.required_boundaries,
+            ticket.boundary_claim_refs(),
+            auth.saga_store,
+            pre_send_now,
+            ClaimBindingCheck::RequireBoundTx {
+                tx_index,
+                expected_tx_hash,
+            },
+        )?;
+
+        tracing::info!(
+            execution_id = %ticket.execution_id(),
+            tx_index,
+            chain = %ticket.chain(),
+            sender = %ticket.sender(),
+            nonce = sealed.nonce,
+            tx_hash = %expected_tx_hash,
+            "journaled ReservedPendingBroadcast; submitting eth_sendRawTransaction"
+        );
+
+        let rpc_tx_hash = send_raw_tx_and_verify_hash(
+            rpc_client,
+            ticket.chain(),
+            tx_index,
+            raw_bytes,
+            expected_tx_hash,
+        )
+        .await?;
+
+        let _entry = self.journal.mark_broadcasted(
+            ticket.execution_id(),
+            tx_index,
+            rpc_tx_hash,
+            pre_send_now,
+        )?;
+
+        Ok(BroadcastedTx {
+            tx_index,
+            nonce: sealed.nonce,
+            tx_hash: rpc_tx_hash,
+            tx_envelope_hash,
+            raw_eip2718: raw_bytes.slice(..),
+        })
+    }
+
+    /// Reconciles a durable journal entry against live canonical chain state via `hpm-rpc`
+    /// (`eth_getTransactionReceipt`, `verify_header_canonical`, and `get_transaction_count_pinned`).
+    ///
+    /// Used after ambiguous RPC timeouts or process crash restarts — NEVER allocates a new nonce
+    /// or re-submits blindly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] if the journal entry does not exist or RPC queries fail.
+    pub async fn reconcile_journal_entry(
+        &self,
+        execution_id: ExecutionId,
+        tx_index: u32,
+        now_unix_secs: u64,
+    ) -> Result<ReconciliationOutcome, ExecError> {
+        let Some(entry) = self.journal.load_entry(execution_id, tx_index)? else {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed("cannot reconcile missing journal entry"),
+            });
+        };
+
+        if let TxJournalState::Replaced {
+            replacement_tx_hash,
+            ..
+        } = entry.state
+        {
+            return Ok(ReconciliationOutcome::AlreadyReplaced {
+                replacement_tx_hash,
+            });
+        }
+
+        // If previously Confirmed, check whether the confirmed block hash is still canonical!
+        if let TxJournalState::Confirmed {
+            tx_hash,
+            block_hash,
+            block_number,
+            execution_status,
+        } = entry.state
+        {
+            let live_header = self
+                .erpc
+                .fetch_snapshot_header(entry.chain, BlockNumberOrTag::Number(block_number))
+                .await?;
+            if live_header.block_hash != block_hash {
+                let _ =
+                    self.journal
+                        .mark_reorged(execution_id, tx_index, block_hash, now_unix_secs)?;
+                return Ok(ReconciliationOutcome::Reorged {
+                    tx_hash,
+                    evicted_block_hash: block_hash,
+                });
+            }
+            return Ok(ReconciliationOutcome::Confirmed {
+                tx_hash,
+                block_hash,
+                block_number,
+                evm_succeeded: execution_status.is_succeeded(),
+            });
+        }
+
+        self.reconcile_unconfirmed_entry(&entry, now_unix_secs)
+            .await
+    }
+
+    async fn reconcile_unconfirmed_entry(
+        &self,
+        entry: &JournalEntry,
+        now_unix_secs: u64,
+    ) -> Result<ReconciliationOutcome, ExecError> {
+        let rpc_client = self.tx_client_for(entry.chain)?;
+        let maybe_receipt: Option<TransactionReceipt> = rpc_client
+            .request("eth_getTransactionReceipt", (entry.raw_tx_digest,))
+            .await
+            .map_err(|e| RpcError::RpcCallFailed {
+                chain: entry.chain,
+                method: "eth_getTransactionReceipt",
+                detail: e.to_string(),
+            })?;
+
+        if let Some(receipt) = maybe_receipt {
+            let (block_hash, block_number) = validate_receipt_identity(&receipt, entry)?;
+
+            let header = self
+                .erpc
+                .fetch_block_by_hash(entry.chain, block_hash)
+                .await?;
+            if header.block_number != block_number {
+                return Err(ExecError::Rpc(RpcError::ReorgDetected {
+                    chain: entry.chain,
+                    expected: block_hash,
+                    observed: header.block_hash,
+                }));
+            }
+            self.erpc.verify_header_canonical(&header).await?;
+
+            let execution_status = if receipt.status() {
+                ReceiptExecutionStatus::Succeeded
+            } else {
+                ReceiptExecutionStatus::Reverted
+            };
+            let _ = self.journal.mark_confirmed(
+                entry.execution_id,
+                entry.tx_index,
+                TxConfirmation {
+                    tx_hash: entry.raw_tx_digest,
+                    block_hash,
+                    block_number,
+                    execution_status,
+                    now_unix_secs,
+                },
+            )?;
+
+            return Ok(ReconciliationOutcome::Confirmed {
+                tx_hash: entry.raw_tx_digest,
+                block_hash,
+                block_number,
+                evm_succeeded: execution_status.is_succeeded(),
+            });
+        }
+
+        // No receipt found — inspect canonical latest onchain nonce via EIP-1898-pinned header.
+        let latest_header = self
+            .erpc
+            .fetch_snapshot_header(entry.chain, BlockNumberOrTag::Latest)
+            .await?;
+        let onchain_nonce = self
+            .erpc
+            .get_transaction_count_pinned(&latest_header, entry.sender)
+            .await?;
+
+        if onchain_nonce > entry.nonce {
+            Ok(ReconciliationOutcome::NonceConsumedByOtherTx {
+                leased_nonce: entry.nonce,
+                onchain_nonce,
+            })
+        } else {
+            Ok(ReconciliationOutcome::StillPending {
+                leased_nonce: entry.nonce,
+                onchain_nonce,
+            })
+        }
+    }
+
+    fn tx_client_for(&self, chain: Chain) -> Result<&RpcClient, ExecError> {
+        self.tx_clients
+            .get(&chain)
+            .ok_or(ExecError::Rpc(RpcError::UnconfiguredChain(chain)))
+    }
+}
+
+async fn send_raw_tx_and_verify_hash(
+    rpc_client: &RpcClient,
+    chain: Chain,
+    tx_index: u32,
+    raw_bytes: &Bytes,
+    expected_tx_hash: B256,
+) -> Result<B256, ExecError> {
+    let raw_hex_param = AlloyBytes::from(raw_bytes.clone());
+    let rpc_tx_hash: B256 = rpc_client
+        .request("eth_sendRawTransaction", (raw_hex_param,))
+        .await
+        .map_err(|e| ExecError::BroadcastFailed {
+            chain,
+            tx_index,
+            detail: e.to_string(),
+        })?;
+    if rpc_tx_hash != expected_tx_hash {
+        return Err(ExecError::BroadcastFailed {
+            chain,
+            tx_index,
+            detail: format!(
+                "RPC returned mismatched tx_hash {rpc_tx_hash} != expected {expected_tx_hash}"
+            ),
+        });
+    }
+    Ok(rpc_tx_hash)
+}
+
+fn validate_receipt_identity(
+    receipt: &TransactionReceipt,
+    entry: &JournalEntry,
+) -> Result<(B256, u64), ExecError> {
+    if receipt.transaction_hash != entry.raw_tx_digest {
+        return Err(ExecError::BroadcastFailed {
+            chain: entry.chain,
+            tx_index: entry.tx_index,
+            detail: format!(
+                "receipt transaction_hash {} disagrees with journaled digest {}",
+                receipt.transaction_hash, entry.raw_tx_digest
+            ),
+        });
+    }
+    if receipt.from != entry.sender {
+        return Err(ExecError::SenderMismatch {
+            expected: entry.sender,
+            signer: receipt.from,
+        });
+    }
+    let block_hash = receipt
+        .block_hash
+        .ok_or_else(|| ExecError::BroadcastFailed {
+            chain: entry.chain,
+            tx_index: entry.tx_index,
+            detail: "receipt missing block_hash".to_owned(),
+        })?;
+    let block_number = receipt
+        .block_number
+        .ok_or_else(|| ExecError::BroadcastFailed {
+            chain: entry.chain,
+            tx_index: entry.tx_index,
+            detail: "receipt missing block_number".to_owned(),
+        })?;
+    Ok((block_hash, block_number))
+}
+
+fn validate_resumable_entry(entry: &JournalEntry) -> Result<(), ExecError> {
+    if entry.state != TxJournalState::ReservedPendingBroadcast {
+        return Err(ExecError::JournalTransitionError {
+            execution_id: entry.execution_id,
+            tx_index: entry.tx_index,
+            detail: Cow::Borrowed(
+                "resume_pending_broadcast requires ReservedPendingBroadcast state",
+            ),
+        });
+    }
+    if entry.schema_version < CURRENT_JOURNAL_SCHEMA_VERSION
+        || entry.bundle_expires_at_unix_secs == 0
+        || entry.approval_expires_at_unix_secs == 0
+    {
+        return Err(ExecError::JournalTransitionError {
+            execution_id: entry.execution_id,
+            tx_index: entry.tx_index,
+            detail: Cow::Borrowed(
+                "legacy journal entry lacks persisted deadlines/schema v2 metadata; run backfill_legacy_pending_entry first",
+            ),
+        });
+    }
+    if entry.raw_eip2718.is_empty()
+        || alloy_primitives::keccak256(&entry.raw_eip2718) != entry.raw_tx_digest
+    {
+        return Err(ExecError::RlpDecodeError(Cow::Borrowed(
+            "journaled raw_eip2718 missing or does not match raw_tx_digest",
+        )));
+    }
+    Ok(())
+}
+
+fn bind_required_claims_atomic(
+    saga_store: &CrossChainSagaStore,
+    auth: &BroadcastAuthorization<'_>,
+    raw_vecs: &[Vec<u8>],
+    bind_now: u64,
+) -> Result<(), ExecError> {
+    let mut required_claims: Vec<&BoundarySubmissionClaim> =
+        Vec::with_capacity(auth.bundle.required_boundaries.len());
+    for &req_b in &auth.bundle.required_boundaries {
+        let Some(claim) = auth
+            .boundary_claims
+            .iter()
+            .find(|c| c.boundary_id() == req_b)
+        else {
+            return Err(ExecError::MissingBoundaryReservation { boundary_id: req_b });
+        };
+        required_claims.push(claim);
+    }
+    saga_store.bind_submission_claims_envelopes_atomic(
+        &required_claims,
+        auth.bundle,
+        raw_vecs,
+        bind_now,
+    )?;
+    Ok(())
+}
+
+struct RecoveryClaimTarget {
+    boundary: BoundaryId,
+    saga: B256,
+    claim: B256,
+}
+
+struct RecoveryClaimBatch<'a> {
+    store: &'a CrossChainSagaStore,
+    all_claims: Vec<RecoveryClaimTarget>,
+    has_unbound: bool,
+}
+
+fn collect_recovery_claim_batch<'a>(
+    execution_id: ExecutionId,
+    entry: &JournalEntry,
+    saga_store: Option<&'a CrossChainSagaStore>,
+    now_unix_secs: u64,
+) -> Result<RecoveryClaimBatch<'a>, ExecError> {
+    if entry.required_boundaries.is_empty()
+        || entry.boundary_claim_refs.len() != entry.required_boundaries.len()
+    {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id: entry
+                .required_boundaries
+                .first()
+                .copied()
+                .unwrap_or(BoundaryId(0)),
+            detail: Cow::Borrowed(
+                "persisted boundary claim refs missing or disagree with required_boundaries",
+            ),
+        });
+    }
+    let Some(store) = saga_store else {
+        return Err(ExecError::MissingBoundaryReservation {
+            boundary_id: entry
+                .required_boundaries
+                .first()
+                .copied()
+                .unwrap_or(BoundaryId(0)),
+        });
+    };
+    let mut all_claims: Vec<RecoveryClaimTarget> =
+        Vec::with_capacity(entry.required_boundaries.len());
+    let mut has_unbound = false;
+    for &req_b in &entry.required_boundaries {
+        let Some(claim_ref) = entry
+            .boundary_claim_refs
+            .iter()
+            .find(|r| r.boundary_id == req_b)
+        else {
+            return Err(ExecError::MissingBoundaryReservation { boundary_id: req_b });
+        };
+        if now_unix_secs >= claim_ref.approval_expires_at_unix_secs {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id: req_b,
+                detail: Cow::Borrowed(
+                    "persisted boundary approval expired prior to recovery binding",
+                ),
+            });
+        }
+        let live = store
+            .verify_active_submission_claim(
+                claim_ref.claim_id,
+                claim_ref.saga_id,
+                req_b,
+                execution_id,
+                now_unix_secs,
+            )
+            .map_err(|_| ExecError::InvalidBoundaryReservation {
+                boundary_id: req_b,
+                detail: Cow::Borrowed(
+                    "live CrossChainSagaStore submission claim verification failed",
+                ),
+            })?;
+        if live.approved_spend_amount != claim_ref.approved_spend_amount
+            || live.approval_expires_at_unix_secs != claim_ref.approval_expires_at_unix_secs
+        {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id: req_b,
+                detail: Cow::Borrowed(
+                    "live CrossChainSagaStore claim disagrees with persisted journal metadata",
+                ),
+            });
+        }
+        if live.bound_tx_hashes.is_empty() {
+            has_unbound = true;
+        }
+        all_claims.push(RecoveryClaimTarget {
+            boundary: req_b,
+            saga: claim_ref.saga_id,
+            claim: claim_ref.claim_id,
+        });
+    }
+    Ok(RecoveryClaimBatch {
+        store,
+        all_claims,
+        has_unbound,
+    })
+}
+
+fn collect_recovery_bundle_raw_txs(
+    execution_id: ExecutionId,
+    anchor: &JournalEntry,
+    onchain_nonce: u64,
+    entries: Vec<JournalEntry>,
+) -> Result<Vec<Vec<u8>>, ExecError> {
+    let expected_len = usize::try_from(anchor.total_bundle_txs).unwrap_or(0);
+    if anchor.total_bundle_txs == 0 || entries.len() != expected_len {
+        return Err(ExecError::JournalTransitionError {
+            execution_id,
+            tx_index: anchor.tx_index,
+            detail: Cow::Borrowed(
+                "incomplete bundle journal entries for crash-recovery claim binding",
+            ),
+        });
+    }
+    let mut raw_txs = Vec::with_capacity(expected_len);
+    for (idx, row) in entries.into_iter().enumerate() {
+        let expected_idx = u32::try_from(idx).unwrap_or(u32::MAX);
+        if row.tx_index != expected_idx
+            || row.schema_version < CURRENT_JOURNAL_SCHEMA_VERSION
+            || row.total_bundle_txs != anchor.total_bundle_txs
+            || row.chain != anchor.chain
+            || row.sender != anchor.sender
+            || row.wave != anchor.wave
+            || row.required_boundaries != anchor.required_boundaries
+            || row.boundary_claim_refs != anchor.boundary_claim_refs
+            || row.state != TxJournalState::ReservedPendingBroadcast
+        {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index: row.tx_index,
+                detail: Cow::Borrowed(
+                    "bundle journal entries are non-contiguous, non-pending, or inconsistent for crash-recovery claim binding",
+                ),
+            });
+        }
+        if onchain_nonce > row.nonce {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index: row.tx_index,
+                detail: Cow::Borrowed(
+                    "earlier bundle transaction nonce already surpassed onchain; refusing to bind unbound recovery claim",
+                ),
+            });
+        }
+        if row.raw_eip2718.is_empty()
+            || alloy_primitives::keccak256(&row.raw_eip2718) != row.raw_tx_digest
+        {
+            return Err(ExecError::RlpDecodeError(Cow::Borrowed(
+                "journaled raw_eip2718 missing or does not match raw_tx_digest during recovery binding",
+            )));
+        }
+        raw_txs.push(row.raw_eip2718);
+    }
+    Ok(raw_txs)
+}
+
+fn extract_consistent_saga_claim_id(
+    execution_id: ExecutionId,
+    saga_id: B256,
+    total_txs: u32,
+    entries: &[JournalEntry],
+) -> Result<B256, ExecError> {
+    let mut bound_claim_id: Option<B256> = None;
+    for (idx, entry) in entries.iter().enumerate() {
+        let expected_idx = u32::try_from(idx).unwrap_or(u32::MAX);
+        if entry.tx_index != expected_idx || entry.total_bundle_txs != total_txs {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index: entry.tx_index,
+                detail: Cow::Borrowed(
+                    "non-contiguous tx_index or mismatched total_bundle_txs in ExecutionJournal",
+                ),
+            });
+        }
+        let Some(claim_ref) = entry
+            .boundary_claim_refs
+            .iter()
+            .find(|claim| claim.saga_id == saga_id)
+        else {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id: entry
+                    .required_boundaries
+                    .first()
+                    .copied()
+                    .unwrap_or(BoundaryId(0)),
+                detail: Cow::Borrowed(
+                    "journaled destination transaction does not reference this saga_id",
+                ),
+            });
+        };
+        if let Some(prev_cid) = bound_claim_id
+            && prev_cid != claim_ref.claim_id
+        {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id: claim_ref.boundary_id,
+                detail: Cow::Borrowed(
+                    "destination bundle envelopes disagree on persisted submission claim_id",
+                ),
+            });
+        }
+        bound_claim_id = Some(claim_ref.claim_id);
+    }
+    bound_claim_id.ok_or(ExecError::InvalidBoundaryReservation {
+        boundary_id: BoundaryId(0),
+        detail: Cow::Borrowed("missing persisted submission claim_id for saga settlement"),
+    })
+}
+
+const fn verify_entry_deadlines(entry: &JournalEntry, now_unix_secs: u64) -> Result<(), ExecError> {
+    if now_unix_secs >= entry.bundle_expires_at_unix_secs {
+        return Err(ExecError::CertificateExpired {
+            now_unix_secs,
+            expires_at_unix_secs: entry.bundle_expires_at_unix_secs,
+        });
+    }
+    if now_unix_secs >= entry.approval_expires_at_unix_secs {
+        return Err(ExecError::CertificateExpired {
+            now_unix_secs,
+            expires_at_unix_secs: entry.approval_expires_at_unix_secs,
+        });
+    }
+    Ok(())
+}
+
+fn verify_all_signed_envelopes(
+    auth: &BroadcastAuthorization<'_>,
+    ticket: &VerifiedExecutionTicket,
+    raw_eip2718_txs: &[Bytes],
+    fees: Eip1559FeeParams,
+) -> Result<Vec<B256>, ExecError> {
+    if raw_eip2718_txs.len() != auth.bundle.transactions.len() {
+        return Err(ExecError::RlpDecodeError(Cow::Owned(format!(
+            "signed tx count {} != sealed bundle tx count {}",
+            raw_eip2718_txs.len(),
+            auth.bundle.transactions.len()
+        ))));
+    }
+
+    let mut verified_hashes: Vec<B256> = Vec::with_capacity(raw_eip2718_txs.len());
+    for (idx, (sealed, raw_bytes)) in auth
+        .bundle
+        .transactions
+        .iter()
+        .zip(raw_eip2718_txs.iter())
+        .enumerate()
+    {
+        let tx_index = u32::try_from(idx)
+            .map_err(|_| ExecError::IrValidation(hpm_execution_ir::IrError::CapacityExceeded))?;
+        let tx_hash = verify_signed_tx_matches_sealed(
+            raw_bytes.as_ref(),
+            tx_index,
+            ticket.chain(),
+            ticket.sender(),
+            sealed,
+            fees,
+        )?;
+        verified_hashes.push(tx_hash);
+    }
+    Ok(verified_hashes)
+}

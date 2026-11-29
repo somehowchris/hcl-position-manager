@@ -418,6 +418,8 @@ pub(crate) struct EvalScope<'a> {
     env: &'a EvalEnv,
     action_output_index: Option<&'a ActionOutputIndex>,
     base_overlay: Option<&'a BTreeMap<String, TypedValue>>,
+    active_prefix: Option<&'a str>,
+    active_module_ns: Option<&'a str>,
     overlay: ScopeOverlay<'a>,
 }
 
@@ -429,6 +431,8 @@ impl<'a> EvalScope<'a> {
             env,
             action_output_index: None,
             base_overlay: None,
+            active_prefix: None,
+            active_module_ns: None,
             overlay: ScopeOverlay::None,
         }
     }
@@ -440,11 +444,15 @@ impl<'a> EvalScope<'a> {
         env: &'a EvalEnv,
         action_output_index: &'a ActionOutputIndex,
         base_overlay: Option<&'a BTreeMap<String, TypedValue>>,
+        active_prefix: Option<&'a str>,
+        active_module_ns: Option<&'a str>,
     ) -> Self {
         Self {
             env,
             action_output_index: Some(action_output_index),
             base_overlay,
+            active_prefix,
+            active_module_ns,
             overlay: ScopeOverlay::None,
         }
     }
@@ -462,6 +470,8 @@ impl<'a> EvalScope<'a> {
             env: self.env,
             action_output_index: self.action_output_index,
             base_overlay: self.base_overlay,
+            active_prefix: self.active_prefix,
+            active_module_ns: self.active_module_ns,
             overlay: ScopeOverlay::Map {
                 bindings,
                 parent: &self.overlay,
@@ -482,6 +492,8 @@ impl<'a> EvalScope<'a> {
             env: self.env,
             action_output_index: self.action_output_index,
             base_overlay: self.base_overlay,
+            active_prefix: self.active_prefix,
+            active_module_ns: self.active_module_ns,
             overlay: ScopeOverlay::Loop {
                 val_var,
                 val,
@@ -490,6 +502,26 @@ impl<'a> EvalScope<'a> {
                 parent: &self.overlay,
             },
         }
+    }
+
+    fn lookup_scoped<'m, V>(
+        &self,
+        map: &'m BTreeMap<String, V>,
+        raw: &str,
+    ) -> Option<(&'m str, &'m V)> {
+        if let Some(p) = self.active_prefix {
+            let key = format!("{p}_{raw}");
+            if let Some((k, v)) = map.get_key_value(&key) {
+                return Some((k.as_str(), v));
+            }
+        }
+        if let Some(ns) = self.active_module_ns {
+            let key = format!("{ns}_{raw}");
+            if let Some((k, v)) = map.get_key_value(&key) {
+                return Some((k.as_str(), v));
+            }
+        }
+        map.get_key_value(raw).map(|(k, v)| (k.as_str(), v))
     }
 
     fn lookup_binding(&self, name: &str) -> Option<&TypedValue> {
@@ -933,7 +965,7 @@ fn resolve_action_output_ref(
     let env = scope.env;
     let slot = scope
         .action_output_index
-        .and_then(|index| index.get(action_name))
+        .and_then(|index| scope.lookup_scoped(index, action_name).map(|(_, v)| v))
         .and_then(|(recorded_verb, outputs)| {
             (verb == "action" || *recorded_verb == verb)
                 .then(|| outputs.get(out_name))
@@ -986,10 +1018,12 @@ fn resolve_position_projection(
     name: &str,
     proj: PositionProjection,
     span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    let Some(&(receipt_asset, receipt_standard, _)) = env.positions.get(name) else {
+    let Some((resolved_name, &(receipt_asset, receipt_standard, _))) =
+        scope.lookup_scoped(&scope.env.positions, name)
+    else {
         diagnostics.push(unresolved_diag("position", name, span));
         return None;
     };
@@ -1011,7 +1045,7 @@ fn resolve_position_projection(
     };
     Some(TypedValue::constant(
         ConstValue::PositionRef {
-            name: name.to_owned(),
+            name: resolved_name.into(),
             receipt_asset,
             receipt_standard,
         },
@@ -1030,7 +1064,7 @@ fn resolve_dotted_reference(
     let env = scope.env;
     match (root, parts) {
         ("asset", [name]) => {
-            let Some(def) = env.assets.get(*name) else {
+            let Some((_, def)) = scope.lookup_scoped(&env.assets, name) else {
                 diagnostics.push(unresolved_diag("asset", name, span));
                 return None;
             };
@@ -1052,7 +1086,7 @@ fn resolve_dotted_reference(
                 out.span = span;
                 return Some(out);
             }
-            let Some(val) = env.inputs.get(*name) else {
+            let Some((_, val)) = scope.lookup_scoped(&env.inputs, name) else {
                 diagnostics.push(unresolved_diag(root, name, span));
                 return None;
             };
@@ -1061,7 +1095,7 @@ fn resolve_dotted_reference(
             Some(out)
         }
         ("local" | "locals", [name]) => {
-            let Some(val) = env.locals.get(*name) else {
+            let Some((_, val)) = scope.lookup_scoped(&env.locals, name) else {
                 diagnostics.push(unresolved_diag("local", name, span));
                 return None;
             };
@@ -1070,13 +1104,13 @@ fn resolve_dotted_reference(
             Some(out)
         }
         ("position", [name]) => {
-            resolve_position_projection(name, PositionProjection::Handle, span, env, diagnostics)
+            resolve_position_projection(name, PositionProjection::Handle, span, scope, diagnostics)
         }
         ("position", [name, "receipt"]) => {
-            resolve_position_projection(name, PositionProjection::Receipt, span, env, diagnostics)
+            resolve_position_projection(name, PositionProjection::Receipt, span, scope, diagnostics)
         }
         ("read", [name, "value"] | [name]) => {
-            let Some(slot) = env.reads.get(*name) else {
+            let Some((_, slot)) = scope.lookup_scoped(&env.reads, name) else {
                 diagnostics.push(unresolved_diag("read", name, span));
                 return None;
             };

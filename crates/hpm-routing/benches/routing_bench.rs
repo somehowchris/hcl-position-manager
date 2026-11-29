@@ -1,0 +1,437 @@
+//! Reproducible 2-vCPU Criterion benchmarks for `hpm-routing` over a realistic 10,000-pool
+//! synthetic CSR/SoA/Roaring snapshot (`SPEC-06 §7`, `ADR-021`).
+
+use std::hint::black_box;
+
+use alloy_primitives::{Address, B256, U256};
+use criterion::{Criterion, criterion_group, criterion_main};
+use hpm_domain::{AssetId, BlockRef, Chain};
+use hpm_pool_state::{
+    AddressBytes, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag,
+    PoolLocator, PoolSnapshot, PoolSnapshotHeader, RangeU32, SolidlyCurveKind, SubgraphFilterFlags,
+    TickWordCoverage, TokenFlags, TokenId, TokenMeta, U256Bytes,
+};
+use hpm_routing::{
+    ConvexRouter, GasContext, ProtocolMask, RouteRequest, RoutingScratchpad, TokenDemand,
+    clmm_sqrt_ratio_at_tick, extract_candidate_subgraph, filter_eligible_pools,
+    quantize_split_amounts_u256, replay_split_sequential, select_active_sets_with_fixed_gas,
+    solve_clarabel_conic, solve_fast_convex_split,
+};
+
+const fn synth_address(id: u32) -> Address {
+    let mut bytes = [0u8; 20];
+    let le = id.to_le_bytes();
+    bytes[0] = 0xAA;
+    bytes[16] = le[0];
+    bytes[17] = le[1];
+    bytes[18] = le[2];
+    bytes[19] = le[3];
+    Address::new(bytes)
+}
+
+/// Builds a realistic 10,000-pool synthetic CSR/SoA/Roaring snapshot with high-degree hub tokens
+/// (`WETH` / `USDC` touching > 2,000 indexed pools) and mixed `UniV2` / `AeroV2` / `UniV3` / Balancer
+/// liquidity on the primary benchmark pair `(TokenId(0) -> TokenId(1))`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "self-contained deterministic 10k-pool benchmark fixture setup"
+)]
+fn build_10k_pool_benchmark_snapshot() -> Option<(PoolSnapshot, BlockRef)> {
+    const NUM_TOKENS: u32 = 1_024;
+    const NUM_POOLS: u32 = 10_000;
+
+    let mut tokens = Vec::with_capacity(usize::try_from(NUM_TOKENS).ok()?);
+    for i in 0..NUM_TOKENS {
+        let (decimals, price_hint, custody) = match i {
+            0 => (
+                18u8,
+                3_000_000_000_000_000_000_000u128,
+                CustodyKind::FungibleErc20,
+            ), // synthetic WETH ($3k)
+            1 | 2 => (
+                6u8,
+                1_000_000_000_000_000_000u128,
+                CustodyKind::FungibleErc20,
+            ), // synthetic USDC / USDT ($1)
+            3 => (
+                8u8,
+                90_000_000_000_000_000_000_000u128,
+                CustodyKind::FungibleErc20,
+            ), // synthetic WBTC ($90k)
+            4 => (
+                18u8,
+                3_500_000_000_000_000_000_000u128,
+                CustodyKind::VaultShare,
+            ), // synthetic wstETH
+            5 => (
+                18u8,
+                1_000_000_000_000_000_000u128,
+                CustodyKind::FungibleErc20,
+            ), // synthetic DAI
+            6 => (18u8, 3_000_000_000_000_000_000_000u128, CustodyKind::Native), // native ETH
+            _ => (
+                18u8,
+                10_000_000_000_000_000_000u128,
+                CustodyKind::FungibleErc20,
+            ),
+        };
+        let addr = if i == 6 {
+            Address::ZERO
+        } else {
+            synth_address(i.saturating_add(1))
+        };
+        tokens.push(TokenMeta {
+            address: AddressBytes::from(addr),
+            decimals,
+            flags: TokenFlags::NONE,
+            custody_kind: custody,
+            base_price_hint_e18: price_hint,
+        });
+    }
+
+    let flags =
+        PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+    let mut pairs: Vec<[TokenId; 2]> = Vec::with_capacity(usize::try_from(NUM_POOLS).ok()?);
+    let mut locators: Vec<PoolLocator> = Vec::with_capacity(usize::try_from(NUM_POOLS).ok()?);
+
+    // Reserve first 6 pools for deep multi-protocol liquidity on WETH (0) <-> USDC (1) + hub (2) USDT:
+    // Pool 0: UniV2 WETH/USDC (500 WETH / 1.5M USDC, 30 bps)
+    // Pool 1: AeroV2 Volatile WETH/USDC (400 WETH / 1.2M USDC, 20 bps)
+    // Pool 2: Balancer Weighted 50/50 WETH/USDC (350 WETH / 1.05M USDC, 15 bps)
+    // Pool 3: UniV3 CLMM WETH/USDC (active hydrated ticks around 0)
+    // Pool 4: UniV2 WETH/USDT (600 WETH / 1.8M USDT, 25 bps)
+    // Pool 5: AeroV2 Stable USDT/USDC (5M USDT / 5M USDC, 4 bps)
+    pairs.push([TokenId(0), TokenId(1)]);
+    locators.push(PoolLocator {
+        protocol_tag: PoolKindTag::UniV2,
+        flags,
+        row_index: 0,
+    });
+    pairs.push([TokenId(0), TokenId(1)]);
+    locators.push(PoolLocator {
+        protocol_tag: PoolKindTag::AeroV2,
+        flags,
+        row_index: 0,
+    });
+    pairs.push([TokenId(0), TokenId(1)]);
+    locators.push(PoolLocator {
+        protocol_tag: PoolKindTag::Balancer,
+        flags,
+        row_index: 0,
+    });
+    pairs.push([TokenId(0), TokenId(1)]);
+    locators.push(PoolLocator {
+        protocol_tag: PoolKindTag::UniV3,
+        flags,
+        row_index: 0,
+    });
+    pairs.push([TokenId(0), TokenId(2)]);
+    locators.push(PoolLocator {
+        protocol_tag: PoolKindTag::UniV2,
+        flags,
+        row_index: 1,
+    });
+    pairs.push([TokenId(2), TokenId(1)]);
+    locators.push(PoolLocator {
+        protocol_tag: PoolKindTag::AeroV2,
+        flags,
+        row_index: 1,
+    });
+
+    let mut next_univ2_row: u32 = 2;
+    for p in 6..NUM_POOLS {
+        // High-degree hub distribution: tokens 0..=3 each touch > 2,000 pools!
+        let hub = TokenId(p % 4);
+        let tail = TokenId((p % (NUM_TOKENS.saturating_sub(7))).saturating_add(7));
+        pairs.push([hub, tail]);
+        locators.push(PoolLocator {
+            protocol_tag: PoolKindTag::UniV2,
+            flags,
+            row_index: next_univ2_row,
+        });
+        next_univ2_row = next_univ2_row.saturating_add(1);
+    }
+
+    let slices: Vec<&[TokenId]> = pairs.iter().map(<[TokenId; 2]>::as_slice).collect();
+    let csr = PoolGraphCsr::build(NUM_TOKENS, &slices, locators).ok()?;
+    let mut bitmaps = PoolBitmaps::from_csr(&csr);
+    bitmaps.liquid_tier_pools.insert_range(0..NUM_POOLS);
+    bitmaps.touching_hubs.insert_range(0..NUM_POOLS);
+
+    let block_ref = BlockRef {
+        chain: Chain::Base,
+        number: 63_500_000,
+        hash: B256::repeat_byte(0x42),
+        parent_hash: B256::repeat_byte(0x41),
+        state_root: B256::repeat_byte(0x40),
+        timestamp: 1_795_100_000,
+    };
+    let header = PoolSnapshotHeader::from_block_ref(block_ref);
+    let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+
+    // Populate UniV2 rows (row 0 = pool 0, row 1 = pool 4, rows 2.. = background pools).
+    let eth_1e18 = 1_000_000_000_000_000_000u128;
+    let usdc_1e6 = 1_000_000u128;
+    // Row 0: Pool 0 (WETH/USDC)
+    snap.uni_v2.pool_ids.push(PoolId(0));
+    snap.uni_v2
+        .addresses
+        .push(AddressBytes::from(synth_address(10_000)));
+    snap.uni_v2.reserve0.push(500u128.saturating_mul(eth_1e18));
+    snap.uni_v2
+        .reserve1
+        .push(1_500_000u128.saturating_mul(usdc_1e6));
+    snap.uni_v2.fee_bps.push(30);
+    snap.uni_v2.gas_overhead.push(95_000);
+
+    // Row 1: Pool 4 (WETH/USDT)
+    snap.uni_v2.pool_ids.push(PoolId(4));
+    snap.uni_v2
+        .addresses
+        .push(AddressBytes::from(synth_address(10_004)));
+    snap.uni_v2.reserve0.push(600u128.saturating_mul(eth_1e18));
+    snap.uni_v2
+        .reserve1
+        .push(1_800_000u128.saturating_mul(usdc_1e6));
+    snap.uni_v2.fee_bps.push(25);
+    snap.uni_v2.gas_overhead.push(95_000);
+
+    for p in 6..NUM_POOLS {
+        snap.uni_v2.pool_ids.push(PoolId(p));
+        snap.uni_v2.addresses.push(AddressBytes::from(synth_address(
+            10_000u32.saturating_add(p),
+        )));
+        snap.uni_v2.reserve0.push(100_000_000_000_000_000_000u128);
+        snap.uni_v2.reserve1.push(200_000_000_000_000_000_000u128);
+        snap.uni_v2.fee_bps.push(30);
+        snap.uni_v2.gas_overhead.push(95_000);
+    }
+
+    // Populate AeroV2 rows: Row 0 = Pool 1 (Volatile WETH/USDC), Row 1 = Pool 5 (Stable USDT/USDC).
+    snap.aero_v2.pool_ids.push(PoolId(1));
+    snap.aero_v2
+        .addresses
+        .push(AddressBytes::from(synth_address(10_001)));
+    snap.aero_v2.curve_kind.push(SolidlyCurveKind::Volatile);
+    snap.aero_v2.reserve0.push(U256Bytes::from(U256::from(
+        400u128.saturating_mul(eth_1e18),
+    )));
+    snap.aero_v2.reserve1.push(U256Bytes::from(U256::from(
+        1_200_000u128.saturating_mul(usdc_1e6),
+    )));
+    snap.aero_v2
+        .dec0_scale
+        .push(U256Bytes::from(U256::from(eth_1e18)));
+    snap.aero_v2
+        .dec1_scale
+        .push(U256Bytes::from(U256::from(usdc_1e6)));
+    snap.aero_v2.fee_ppm.push(2_000);
+
+    snap.aero_v2.pool_ids.push(PoolId(5));
+    snap.aero_v2
+        .addresses
+        .push(AddressBytes::from(synth_address(10_005)));
+    snap.aero_v2.curve_kind.push(SolidlyCurveKind::Stable);
+    snap.aero_v2.reserve0.push(U256Bytes::from(U256::from(
+        5_000_000u128.saturating_mul(usdc_1e6),
+    )));
+    snap.aero_v2.reserve1.push(U256Bytes::from(U256::from(
+        5_000_000u128.saturating_mul(usdc_1e6),
+    )));
+    snap.aero_v2
+        .dec0_scale
+        .push(U256Bytes::from(U256::from(usdc_1e6)));
+    snap.aero_v2
+        .dec1_scale
+        .push(U256Bytes::from(U256::from(usdc_1e6)));
+    snap.aero_v2.fee_ppm.push(400);
+
+    // Populate Balancer row 0: Pool 2 (50/50 Weighted WETH/USDC).
+    snap.balancer.pool_ids.push(PoolId(2));
+    snap.balancer
+        .addresses
+        .push(AddressBytes::from(synth_address(10_002)));
+    snap.balancer
+        .token_range
+        .push(RangeU32 { start: 0, len: 2 });
+    snap.balancer.balances.push(U256Bytes::from(U256::from(
+        350u128.saturating_mul(eth_1e18),
+    )));
+    snap.balancer.balances.push(U256Bytes::from(U256::from(
+        1_050_000u128.saturating_mul(usdc_1e6),
+    )));
+    snap.balancer
+        .weights_wad
+        .push(U256Bytes::from(U256::from(500_000_000_000_000_000u128)));
+    snap.balancer
+        .weights_wad
+        .push(U256Bytes::from(U256::from(500_000_000_000_000_000u128)));
+    snap.balancer
+        .scaling_factors
+        .push(U256Bytes::from(U256::from(eth_1e18)));
+    snap.balancer
+        .scaling_factors
+        .push(U256Bytes::from(U256::from(
+            1_000_000_000_000u128.saturating_mul(eth_1e18),
+        )));
+    snap.balancer.swap_fee_wad.push(1_500_000_000_000_000u64); // 0.15%
+    snap.balancer.amplification.push(0);
+
+    // Populate UniV3 row 0: Pool 3 (WETH/USDC CLMM around price 3000 USDC/WETH = 3000 * 10^-12).
+    // Tick for 3000e-12: ln(3e-9) / ln(1.0001) ≈ -196_255.
+    let active_tick = -196_255;
+    let sqrt_p = clmm_sqrt_ratio_at_tick(active_tick).ok()?;
+    let tick_entries = [
+        (-202_260, 40_000_000_000_000_000_000i128),
+        (-199_260, 20_000_000_000_000_000_000i128),
+        (-193_260, -20_000_000_000_000_000_000i128),
+        (-190_260, -40_000_000_000_000_000_000i128),
+    ];
+    let range = snap.uni_v3.ticks.push_page(&tick_entries)?;
+    snap.uni_v3.pool_ids.push(PoolId(3));
+    snap.uni_v3
+        .addresses
+        .push(AddressBytes::from(synth_address(10_003)));
+    snap.uni_v3.sqrt_price_x96.push(U256Bytes::from(sqrt_p));
+    snap.uni_v3.tick.push(active_tick);
+    snap.uni_v3.liquidity.push(60_000_000_000_000_000_000u128);
+    snap.uni_v3.fee_ppm.push(500);
+    snap.uni_v3.tick_spacing.push(10);
+    snap.uni_v3.tick_page_range.push(range);
+    snap.uni_v3
+        .hydrated_word_bounds
+        .push(TickWordCoverage::inclusive(-80, -73));
+
+    Some((snap, block_ref))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single Criterion benchmark group registering all 5 routing stages cleanly"
+)]
+fn bench_routing(c: &mut Criterion) {
+    let Some((snap, block_ref)) = build_10k_pool_benchmark_snapshot() else {
+        return;
+    };
+
+    let weth_asset = AssetId::erc20(Chain::Base, synth_address(1));
+    let usdc_asset = AssetId::erc20(Chain::Base, synth_address(2));
+    let trade_size = U256::from(150_000_000_000_000_000_000u128); // 150 WETH (~$450k deep trade)
+
+    let eligible = filter_eligible_pools(
+        &snap,
+        ProtocolMask::NONE,
+        SubgraphFilterFlags::DEFAULT_ROUTING,
+    );
+    let mut scratch = RoutingScratchpad::new();
+    let Ok(subgraph) =
+        extract_candidate_subgraph(&snap, &eligible, TokenId(0), TokenId(1), 3, &mut scratch)
+    else {
+        return;
+    };
+
+    let mut group = c.benchmark_group("hpm_routing_10k");
+
+    group.bench_function("stage1_roaring_and_csr_prune_10k_pools", |b| {
+        let mut local_scratch = RoutingScratchpad::new();
+        b.iter(|| {
+            let elig = filter_eligible_pools(
+                black_box(&snap),
+                black_box(ProtocolMask::NONE),
+                black_box(SubgraphFilterFlags::DEFAULT_ROUTING),
+            );
+            extract_candidate_subgraph(
+                black_box(&snap),
+                &elig,
+                black_box(TokenId(0)),
+                black_box(TokenId(1)),
+                3,
+                &mut local_scratch,
+            )
+            .ok()
+        });
+    });
+
+    group.bench_function("stage2_clarabel_conic_multi_pool_split", |b| {
+        let mut local_scratch = RoutingScratchpad::new();
+        b.iter(|| {
+            solve_clarabel_conic(
+                black_box(&snap),
+                black_box(&subgraph),
+                black_box(trade_size),
+                150,
+                &mut local_scratch,
+            )
+            .ok()
+        });
+    });
+
+    let Ok(conic_seed) = solve_clarabel_conic(&snap, &subgraph, trade_size, 150, &mut scratch)
+    else {
+        return;
+    };
+    let path_refs: Vec<_> = subgraph.paths.iter().collect();
+    let fast_seed = solve_fast_convex_split(&snap, &path_refs, trade_size).ok();
+    let mut seeds = vec![conic_seed.clone()];
+    if let Some(fs) = fast_seed {
+        seeds.push(fs);
+    }
+
+    let gas_ctx = GasContext {
+        gas_price_wei: 50_000_000, // 0.05 gwei Base L2
+        l1_base_fee_wei: Some(2_000_000_000),
+        base_currency: usdc_asset,
+        output_token_id: TokenId(1),
+    };
+
+    group.bench_function("stage3_fixed_gas_active_set_prune", |b| {
+        b.iter(|| {
+            select_active_sets_with_fixed_gas(
+                black_box(&snap),
+                Chain::Base,
+                black_box(&subgraph),
+                black_box(&seeds),
+                black_box(trade_size),
+                4,
+                50,
+                3,
+                gas_ctx,
+                None,
+            )
+            .ok()
+        });
+    });
+
+    let replay_paths: Vec<_> = conic_seed.paths.iter().collect();
+    let Ok(split_amts) = quantize_split_amounts_u256(trade_size, &conic_seed.weights, 0) else {
+        return;
+    };
+    group.bench_function("stage4_exact_u256_sequential_replay", |b| {
+        b.iter(|| {
+            replay_split_sequential(
+                black_box(&snap),
+                Chain::Base,
+                black_box(&replay_paths),
+                black_box(&split_amts),
+                50,
+            )
+            .ok()
+        });
+    });
+
+    let request = RouteRequest::single_swap(
+        block_ref,
+        TokenDemand::simple(weth_asset, usdc_asset, trade_size, U256::ZERO),
+        usdc_asset,
+        50_000_000,
+    );
+    group.bench_function("e2e_warm_solve_10k_pools_split", |b| {
+        let mut router = ConvexRouter::new();
+        b.iter(|| router.route(black_box(&snap), black_box(&request)).ok());
+    });
+
+    group.finish();
+}
+
+criterion_group!(benches, bench_routing);
+criterion_main!(benches);
