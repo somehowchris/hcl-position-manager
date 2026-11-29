@@ -7,10 +7,21 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+alloy-primitives.workspace = true
+alloy-sol-types.workspace = true
+bytes.workspace = true
 hpm-domain.workspace = true
 hpm-kernel.workspace = true
 hpm-pool-state.workspace = true
 hpm-registry.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+alloy-json-abi.workspace = true
+proptest.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true
