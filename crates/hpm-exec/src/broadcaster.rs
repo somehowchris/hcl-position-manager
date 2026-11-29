@@ -19,6 +19,7 @@ use alloy_rpc_types_eth::TransactionReceipt;
 use bytes::Bytes;
 use hpm_bridge::{CrossChainSagaStore, SagaRecord};
 use hpm_domain::{BoundaryId, Chain, ExecutionId};
+use hpm_execution_ir::LoweredBundle;
 use hpm_rpc::{ErpcClient, RpcError, build_strict_erpc_http_client};
 
 use crate::error::ExecError;
@@ -373,20 +374,29 @@ impl Broadcaster {
     ///   `eth_sendRawTransaction`.
     /// - For Wave 1+ / cross-chain entries (`entry.wave > 0 || !entry.required_boundaries.is_empty()`),
     ///   requires `saga_store = Some(store)` and verifies EVERY persisted [`crate::PersistedBoundaryClaimRef`]
-    ///   LIVE against `CrossChainSagaStore` (`PostAsyncApproved`, unexpired, active claim) BEFORE
-    ///   receipt/nonce checks AND again IMMEDIATELY BEFORE `eth_sendRawTransaction`!
+    ///   LIVE against `CrossChainSagaStore` (`PostAsyncApproved`, unexpired, active claim,
+    ///   `envelopes_authenticated == true`, exact bound tx hash) BEFORE receipt/nonce checks AND
+    ///   again IMMEDIATELY BEFORE `eth_sendRawTransaction`!
+    /// - **Crash-Between-Journal-And-Bind Recovery (`R5-M1`)**: If a process crashed AFTER
+    ///   `reserve_bundle_nonces_and_journal_txs` committed and BEFORE
+    ///   `bind_submission_claim_envelopes` ran (dropping the in-memory `BoundarySubmissionClaim`),
+    ///   passing `recovery_bundle = Some(&bundle)` loads all `0..total_bundle_txs` `raw_eip2718`
+    ///   rows from `ExecutionJournal`, authenticates & binds the persisted live claim via
+    ///   [`CrossChainSagaStore::bind_persisted_claim_envelopes_for_recovery`], and submits cleanly
+    ///   (failing closed if `recovery_bundle` is `None` or fails cryptographic authentication!).
     /// - Onchain receipt is absent and `onchain_nonce <= entry.nonce`.
     ///
     /// # Errors
     ///
     /// Returns [`ExecError`] if the entry is missing, legacy/unbackfilled, not
-    /// `ReservedPendingBroadcast`, expired, held/revoked in `saga_store`, already mined/consumed,
-    /// or RPC submission fails.
+    /// `ReservedPendingBroadcast`, expired, held/revoked/unbound in `saga_store`, already
+    /// mined/consumed, or RPC submission fails.
     pub async fn resume_pending_broadcast(
         &self,
         execution_id: ExecutionId,
         tx_index: u32,
         saga_store: Option<&CrossChainSagaStore>,
+        recovery_bundle: Option<&LoweredBundle>,
         caller_now_unix_secs: u64,
     ) -> Result<BroadcastedTx, ExecError> {
         let Some(entry) = self.journal.load_entry(execution_id, tx_index)? else {
@@ -400,6 +410,13 @@ impl Broadcaster {
 
         let pre_now = self.effective_now_unix_secs(caller_now_unix_secs)?;
         verify_entry_deadlines(&entry, pre_now)?;
+        self.bind_unbound_claims_for_recovery(
+            execution_id,
+            &entry,
+            saga_store,
+            recovery_bundle,
+            pre_now,
+        )?;
         let binding_check = ClaimBindingCheck::RequireBoundTx {
             tx_index,
             expected_tx_hash: entry.raw_tx_digest,
@@ -483,6 +500,55 @@ impl Broadcaster {
             tx_envelope_hash: entry.tx_envelope_hash,
             raw_eip2718: raw_bytes,
         })
+    }
+
+    fn bind_unbound_claims_for_recovery(
+        &self,
+        execution_id: ExecutionId,
+        entry: &JournalEntry,
+        saga_store: Option<&CrossChainSagaStore>,
+        recovery_bundle: Option<&LoweredBundle>,
+        now_unix_secs: u64,
+    ) -> Result<(), ExecError> {
+        if entry.wave == 0
+            && entry.required_boundaries.is_empty()
+            && entry.boundary_claim_refs.is_empty()
+        {
+            return Ok(());
+        }
+        let (store, unbound_claims) =
+            collect_unbound_recovery_claims(execution_id, entry, saga_store, now_unix_secs)?;
+        if unbound_claims.is_empty() {
+            return Ok(());
+        }
+        let Some(bundle) = recovery_bundle else {
+            let first_b = unbound_claims.first().map_or(BoundaryId(0), |c| c.boundary);
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id: first_b,
+                detail: Cow::Borrowed(
+                    "Wave 1+ submission claim is unbound after crash; supply recovery_bundle to authenticate and bind persisted envelopes",
+                ),
+            });
+        };
+        let all_entries = self.journal.load_entries_for_execution(execution_id)?;
+        let all_raw_txs = collect_recovery_bundle_raw_txs(execution_id, entry, all_entries)?;
+        for target in unbound_claims {
+            store
+                .bind_persisted_claim_envelopes_for_recovery(
+                    target.saga,
+                    target.claim,
+                    bundle,
+                    &all_raw_txs,
+                    now_unix_secs,
+                )
+                .map_err(|_| ExecError::InvalidBoundaryReservation {
+                    boundary_id: target.boundary,
+                    detail: Cow::Borrowed(
+                        "recovery envelope authentication and binding failed against persisted submission claim",
+                    ),
+                })?;
+        }
+        Ok(())
     }
 
     /// Journal-backed, multi-envelope destination settlement verifier (`R2-M1`, `M2`).
@@ -994,6 +1060,141 @@ fn validate_resumable_entry(entry: &JournalEntry) -> Result<(), ExecError> {
         )));
     }
     Ok(())
+}
+
+struct UnboundRecoveryClaim {
+    boundary: BoundaryId,
+    saga: B256,
+    claim: B256,
+}
+
+fn collect_unbound_recovery_claims<'a>(
+    execution_id: ExecutionId,
+    entry: &JournalEntry,
+    saga_store: Option<&'a CrossChainSagaStore>,
+    now_unix_secs: u64,
+) -> Result<(&'a CrossChainSagaStore, Vec<UnboundRecoveryClaim>), ExecError> {
+    if entry.required_boundaries.is_empty()
+        || entry.boundary_claim_refs.len() != entry.required_boundaries.len()
+    {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id: entry
+                .required_boundaries
+                .first()
+                .copied()
+                .unwrap_or(BoundaryId(0)),
+            detail: Cow::Borrowed(
+                "persisted boundary claim refs missing or disagree with required_boundaries",
+            ),
+        });
+    }
+    let Some(store) = saga_store else {
+        return Err(ExecError::MissingBoundaryReservation {
+            boundary_id: entry
+                .required_boundaries
+                .first()
+                .copied()
+                .unwrap_or(BoundaryId(0)),
+        });
+    };
+    let mut unbound_claims: Vec<UnboundRecoveryClaim> = Vec::new();
+    for &req_b in &entry.required_boundaries {
+        let Some(claim_ref) = entry
+            .boundary_claim_refs
+            .iter()
+            .find(|r| r.boundary_id == req_b)
+        else {
+            return Err(ExecError::MissingBoundaryReservation { boundary_id: req_b });
+        };
+        if now_unix_secs >= claim_ref.approval_expires_at_unix_secs {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id: req_b,
+                detail: Cow::Borrowed(
+                    "persisted boundary approval expired prior to recovery binding",
+                ),
+            });
+        }
+        let live = store
+            .verify_active_submission_claim(
+                claim_ref.claim_id,
+                claim_ref.saga_id,
+                req_b,
+                execution_id,
+                now_unix_secs,
+            )
+            .map_err(|_| ExecError::InvalidBoundaryReservation {
+                boundary_id: req_b,
+                detail: Cow::Borrowed(
+                    "live CrossChainSagaStore submission claim verification failed",
+                ),
+            })?;
+        if live.approved_spend_amount != claim_ref.approved_spend_amount
+            || live.approval_expires_at_unix_secs != claim_ref.approval_expires_at_unix_secs
+        {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id: req_b,
+                detail: Cow::Borrowed(
+                    "live CrossChainSagaStore claim disagrees with persisted journal metadata",
+                ),
+            });
+        }
+        if live.bound_tx_hashes.is_empty() {
+            unbound_claims.push(UnboundRecoveryClaim {
+                boundary: req_b,
+                saga: claim_ref.saga_id,
+                claim: claim_ref.claim_id,
+            });
+        }
+    }
+    Ok((store, unbound_claims))
+}
+
+fn collect_recovery_bundle_raw_txs(
+    execution_id: ExecutionId,
+    anchor: &JournalEntry,
+    entries: Vec<JournalEntry>,
+) -> Result<Vec<Vec<u8>>, ExecError> {
+    let expected_len = usize::try_from(anchor.total_bundle_txs).unwrap_or(0);
+    if anchor.total_bundle_txs == 0 || entries.len() != expected_len {
+        return Err(ExecError::JournalTransitionError {
+            execution_id,
+            tx_index: anchor.tx_index,
+            detail: Cow::Borrowed(
+                "incomplete bundle journal entries for crash-recovery claim binding",
+            ),
+        });
+    }
+    let mut raw_txs = Vec::with_capacity(expected_len);
+    for (idx, row) in entries.into_iter().enumerate() {
+        let expected_idx = u32::try_from(idx).unwrap_or(u32::MAX);
+        if row.tx_index != expected_idx
+            || row.schema_version < CURRENT_JOURNAL_SCHEMA_VERSION
+            || row.total_bundle_txs != anchor.total_bundle_txs
+            || row.chain != anchor.chain
+            || row.sender != anchor.sender
+            || row.wave != anchor.wave
+            || row.required_boundaries != anchor.required_boundaries
+            || row.boundary_claim_refs != anchor.boundary_claim_refs
+            || row.state != TxJournalState::ReservedPendingBroadcast
+        {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index: row.tx_index,
+                detail: Cow::Borrowed(
+                    "bundle journal entries are non-contiguous, non-pending, or inconsistent for crash-recovery claim binding",
+                ),
+            });
+        }
+        if row.raw_eip2718.is_empty()
+            || alloy_primitives::keccak256(&row.raw_eip2718) != row.raw_tx_digest
+        {
+            return Err(ExecError::RlpDecodeError(Cow::Borrowed(
+                "journaled raw_eip2718 missing or does not match raw_tx_digest during recovery binding",
+            )));
+        }
+        raw_txs.push(row.raw_eip2718);
+    }
+    Ok(raw_txs)
 }
 
 fn extract_consistent_saga_claim_id(

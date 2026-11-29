@@ -643,7 +643,7 @@ pub struct RefundVerificationRequest {
     pub src_asset: AssetId,
     /// Original depositor / refund recipient address.
     pub refund_recipient: Address,
-    /// Optional canonical intent ID (required for Everclear).
+    /// Canonical intent/request ID (mandatory non-zero `request_id` for Relay; required for Everclear).
     pub intent_id: Option<B256>,
     /// Minimum expected refund amount (`> 0`).
     pub min_refund_amount: U256,
@@ -864,6 +864,22 @@ impl<'a> ArrivalVerifier<'a> {
                 BridgeProtocol::CctpV2,
             ));
         }
+        // R5-M3: Relay source refunds MUST ALWAYS bind a non-zero `request_id` and match a
+        // same-(tx_hash, block_hash, block_number) `SolverCallExecuted` window; never accept a
+        // bare ERC-20 or native transfer with `intent_id: None` or zero!
+        let relay_request_id = if req.protocol == BridgeProtocol::Relay {
+            let Some(request_id) = req.intent_id.filter(|id| !id.is_zero()) else {
+                return Err(BridgeError::ArrivalVerificationFailed {
+                    protocol: BridgeProtocol::Relay,
+                    detail: Cow::Borrowed(
+                        "Relay source refund verification requires non-zero intent_id (request_id)",
+                    ),
+                });
+            };
+            Some(request_id)
+        } else {
+            None
+        };
         let Some(scan) = build_source_refund_scan(req, window) else {
             return Ok(RefundCheckOutcome::ManualRecoveryRequired {
                 protocol: req.protocol,
@@ -896,8 +912,7 @@ impl<'a> ArrivalVerifier<'a> {
             if refunded_amount < req.min_refund_amount {
                 continue;
             }
-            if req.protocol == BridgeProtocol::Relay
-                && let Some(request_id) = req.intent_id
+            if let Some(request_id) = relay_request_id
                 && !self
                     .tx_has_strict_relay_fulfillment(
                         req.src_chain,
@@ -1833,7 +1848,7 @@ impl<'a> ArrivalVerifier<'a> {
         amount: U256,
         request_id: B256,
     ) -> Result<bool, BridgeError> {
-        if block_hash.is_zero() {
+        if block_hash.is_zero() || tx_hash.is_zero() || request_id.is_zero() {
             return Ok(false);
         }
         let mut scan = LogScanRequest::new(chain, block_number, block_number);
@@ -2793,7 +2808,10 @@ fn decode_source_refund_amount(
             Ok((id_ok && asset_ok && recipient_ok).then_some(ev.amount))
         }
         BridgeProtocol::Relay => match req.src_asset.kind {
-            AssetKind::Erc20(_) => {
+            AssetKind::Erc20(expected_token) => {
+                if log.address() != expected_token {
+                    return Ok(None);
+                }
                 let (from, to, amt) = decode_erc20_transfer(
                     BridgeProtocol::Relay,
                     log.topics(),

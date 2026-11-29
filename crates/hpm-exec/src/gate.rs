@@ -424,11 +424,13 @@ pub(crate) fn verify_persisted_claims_live(
         } = binding_check
         {
             let idx = usize::try_from(tx_index).unwrap_or(usize::MAX);
-            if live.bound_tx_hashes.get(idx) != Some(&expected_tx_hash) {
+            if !live.envelopes_authenticated
+                || live.bound_tx_hashes.get(idx) != Some(&expected_tx_hash)
+            {
                 return Err(ExecError::InvalidBoundaryReservation {
                     boundary_id: req_b,
                     detail: Cow::Borrowed(
-                        "Wave 1+ submission claim is not bound to this exact signed envelope hash; bind envelopes before sending/resuming",
+                        "Wave 1+ submission claim is not cryptographically bound to this exact signed envelope hash; bind or reauthenticate envelopes before sending/resuming",
                     ),
                 });
             }
