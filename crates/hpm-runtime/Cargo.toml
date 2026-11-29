@@ -7,6 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+alloy-eips.workspace = true
+alloy-primitives.workspace = true
+bytes.workspace = true
 hpm-accounting.workspace = true
 hpm-bridge.workspace = true
 hpm-domain.workspace = true
@@ -16,11 +19,24 @@ hpm-flow.workspace = true
 hpm-hcl.workspace = true
 hpm-indexer.workspace = true
 hpm-lowering.workspace = true
+hpm-pool-state.workspace = true
 hpm-registry.workspace = true
 hpm-routing.workspace = true
 hpm-rpc.workspace = true
 hpm-sim.workspace = true
 parking_lot.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+alloy-sol-types.workspace = true
+hex.workspace = true
+hpm-kernel.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true

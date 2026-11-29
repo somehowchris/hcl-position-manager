@@ -1,20 +1,29 @@
-//! Top-level orchestration runtime gluing compile -> index -> route -> lower -> simulate -> execute.
+//! Top-level zero-`dyn` orchestration runtime gluing `compile -> plan & route -> lower & simulate
+//! -> approve -> execute -> cross-chain saga -> historical wallet analytics`
+//! (`SPEC-02`, `SPEC-03`, `SPEC-07`, `SPEC-08`).
 //!
-//! Full implementation lands in Phase 3.
+//! Strictly enforces:
+//! - Zero first-party `dyn`, zero `unsafe`, zero `f32`/`f64`, zero non-test `unwrap`/`expect`/
+//!   `panic!`/`as`-casts, and checked monetary arithmetic (`#![deny(clippy::arithmetic_side_effects)]`).
+//! - Zero `alloy-signer-local` imports (all transaction signing delegates strictly to `hpm-exec`).
+//! - Zero lossy broadcast channels, zero global REVM check disabling, zero third-party
+//!   indexer HTTP APIs, and zero hardcoded held-out benchmark wallet addresses (`ADR-010`).
 
-use hpm_accounting as _;
-use hpm_bridge as _;
-use hpm_exec as _;
-use hpm_execution_ir as _;
-use hpm_flow as _;
-use hpm_hcl as _;
-use hpm_indexer as _;
-use hpm_lowering as _;
-use hpm_registry as _;
-use hpm_routing as _;
-use hpm_rpc as _;
-use hpm_sim as _;
-use parking_lot as _;
+#![deny(clippy::arithmetic_side_effects)]
+
+pub mod config;
+pub mod error;
+pub mod runtime;
+
+pub use config::{DEFAULT_MAX_CALL_FRAMES, DEFAULT_MAX_STALE_BLOCKS, RuntimeConfig};
+pub use error::RuntimeError;
+pub use runtime::{
+    AccountingEvaluationInput, AdvanceSagaRequest, AnalyzeWalletHistoryRequest, ApprovalGrant,
+    ExecuteApprovedRequest, ExecutionSigningInput, HpmRuntime, LowerAndSimulateOutput,
+    LowerAndSimulateRequest, PlanAndRouteOutput, PlanAndRouteRequest, PlanInput,
+    PostAsyncReapproval, PostAsyncResimAndApproval, SagaAdvanceOutcome, SimulationContextInput,
+    WalletAnalyticsBundle, convert_boundary_envelopes,
+};
 
 /// Canonical schema version exposed by the runtime orchestrator.
 pub const RUNTIME_SCHEMA_VERSION: &str = hpm_domain::SCHEMA_VERSION;
