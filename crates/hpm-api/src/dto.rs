@@ -1,0 +1,2761 @@
+//! Canonical `OpenAPI 3.1` (`utoipa::ToSchema`) request and response DTOs aligned 1:1 with
+//! `hpm-domain` (`schema_version = "1.0.0"`), `SPEC-09`, `SPEC-10`, and `SPEC-11`.
+//!
+//! Every monetary quantity serializes as an exact base-10 integer string (zero IEEE-754 floats),
+//! and every struct enforces strict `INV-CLI-06` zero-custody isolation (zero private-key,
+//! mnemonic, or passphrase fields anywhere in the schema!).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use hpm_bridge::SagaRecord;
+use hpm_domain::{
+    AlertSeverity, AnomalyAlert, AnomalyKind, ApprovalDeltaDto, AsyncBoundary, AsyncBoundaryStatus,
+    AsyncExecutionStrategy, AtomicBundle, BlockRef, BundleSimulationRef, Chain, CostBasisMethod,
+    DecodedEventDto, DecodedRevert, DependencyKind, Diagnostic, DiagnosticEnvelope,
+    DiagnosticLabel, DualValuation, ExecutionDag, ExecutionTarget, FixApplicability, FlowEdge,
+    FlowNode, FlowNodeKind, FrictionBreakdown, GasBreakdown, HistoricalAnalyticsExport,
+    HistoricalCheckpointRow, HistoricalPerformanceSummary, InefficiencyStatus, MakinaDialect,
+    NettedFlowRecord, NodeStateDto, OptimizationSummary, PlanResponse, PortfolioSnapshot,
+    PositionNode, Remediation, SCHEMA_VERSION, Severity, SignedBaseAmountDto,
+    SimulationCertificate, SimulationReport, SourceSpan, StateDiffSummary, TextEdit,
+    TokenAmountDto, TokenDeltaDto, ValuationCompleteness, ValuationOutcome, YieldBreakdownItem,
+    YieldComponentKind,
+};
+use hpm_hcl::{CompiledContractCall, CompiledPosition, CompiledProgram, WorkspaceMetadata};
+use hpm_protocols::{ProtocolModuleEntry, ProtocolModuleKind};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+// ============================================================================
+// System Probes (/healthz, /readyz)
+// ============================================================================
+
+/// Liveness probe response (`GET /healthz`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct LivenessResponse {
+    /// Service health status (`"alive"`).
+    pub status: String,
+    /// Service name (`"hpm-api"`).
+    pub service: String,
+    /// Canonical API schema version (`"1.0.0"`).
+    pub schema_version: String,
+    /// Process uptime in whole seconds.
+    pub uptime_secs: u64,
+}
+
+/// Readiness state of an individual backend component.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ComponentReadiness {
+    /// Component name (`"contract_registry"`, `"protocol_modules"`, `"erpc"`, `"indexer_store"`, `"saga_store"`).
+    pub component: String,
+    /// Status (`"ready"`, `"degraded"`, `"unconfigured"`, `"unavailable"`).
+    pub status: String,
+    /// Human-readable operational detail.
+    pub detail: String,
+}
+
+/// Deep readiness probe response (`GET /readyz`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ReadinessResponse {
+    /// Canonical schema version (`"1.0.0"`).
+    pub schema_version: String,
+    /// Overall readiness (`"ready"`, `"degraded"`, `"not_ready"`).
+    pub status: String,
+    /// Per-component readiness diagnostics.
+    pub components: Vec<ComponentReadiness>,
+    /// Loaded verified contract count from `contracts/manifest.toml`.
+    pub verified_contracts: usize,
+    /// Loaded SHA-256 `.hcl` protocol module count from `protocols/manifest.toml`.
+    pub protocol_modules: usize,
+    /// Unix timestamp in seconds when readiness was evaluated.
+    pub checked_at_unix_secs: u64,
+}
+
+// ============================================================================
+// Structured Diagnostics (`miette`-compatible spans & quick fixes)
+// ============================================================================
+
+/// Byte span inside an HCL source file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SourceSpanDto {
+    /// Numeric file identifier.
+    pub file_id: u32,
+    /// Inclusive starting byte offset.
+    pub start: u32,
+    /// Exclusive ending byte offset.
+    pub end: u32,
+    /// Optional 1-based starting line computed from source text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u32>,
+    /// Optional 1-based starting column computed from source text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_col: Option<u32>,
+}
+
+impl SourceSpanDto {
+    /// Converts a domain [`SourceSpan`] without line/col resolution.
+    #[must_use]
+    pub const fn from_domain(span: SourceSpan) -> Self {
+        Self {
+            file_id: span.file_id.0,
+            start: span.start,
+            end: span.end,
+            start_line: None,
+            start_col: None,
+        }
+    }
+
+    /// Converts a domain [`SourceSpan`] and resolves 1-based `(line, col)` from `source`.
+    #[must_use]
+    pub fn from_domain_with_source(span: SourceSpan, source: &str) -> Self {
+        let (line, col) = byte_offset_to_line_col(source, usize::try_from(span.start).unwrap_or(0));
+        Self {
+            file_id: span.file_id.0,
+            start: span.start,
+            end: span.end,
+            start_line: Some(line),
+            start_col: Some(col),
+        }
+    }
+}
+
+/// Computes 1-based `(line, col)` safely on UTF-8 boundaries (zero panics, zero slicing panics).
+#[must_use]
+pub fn byte_offset_to_line_col(source: &str, offset: usize) -> (u32, u32) {
+    let clamped = offset.min(source.len());
+    let mut line: u32 = 1;
+    let mut col: u32 = 1;
+    for (idx, ch) in source.char_indices() {
+        if idx >= clamped {
+            break;
+        }
+        if ch == '\n' {
+            line = line.saturating_add(1);
+            col = 1;
+        } else {
+            col = col.saturating_add(1);
+        }
+    }
+    (line, col)
+}
+
+/// Labeled source range attached to a [`DiagnosticDto`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DiagnosticLabelDto {
+    /// Highlighted source span.
+    pub span: SourceSpanDto,
+    /// Human-readable label explanation.
+    pub message: String,
+    /// Whether this is the primary diagnostic locus.
+    pub is_primary: bool,
+}
+
+impl DiagnosticLabelDto {
+    /// Converts a domain [`DiagnosticLabel`].
+    #[must_use]
+    pub fn from_domain(label: &DiagnosticLabel, source: Option<&str>) -> Self {
+        let span = source.map_or_else(
+            || SourceSpanDto::from_domain(label.span),
+            |src| SourceSpanDto::from_domain_with_source(label.span, src),
+        );
+        Self {
+            span,
+            message: String::from(label.message.as_str()),
+            is_primary: label.is_primary,
+        }
+    }
+}
+
+/// Machine-applicable text replacement edit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TextEditDto {
+    /// Byte span to replace.
+    pub span: SourceSpanDto,
+    /// Replacement UTF-8 string.
+    pub replacement: String,
+}
+
+impl TextEditDto {
+    /// Converts a domain [`TextEdit`].
+    #[must_use]
+    pub fn from_domain(edit: &TextEdit, source: Option<&str>) -> Self {
+        let span = source.map_or_else(
+            || SourceSpanDto::from_domain(edit.span),
+            |src| SourceSpanDto::from_domain_with_source(edit.span, src),
+        );
+        Self {
+            span,
+            replacement: String::from(edit.replacement.as_str()),
+        }
+    }
+}
+
+/// Structured quick-fix remediation attached to a diagnostic.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RemediationDto {
+    /// Description of the fix.
+    pub message: String,
+    /// Non-overlapping text edits implementing the fix.
+    pub edits: Vec<TextEditDto>,
+    /// Applicability (`"machine_applicable"` or `"maybe_incorrect"`).
+    pub applicability: String,
+}
+
+impl RemediationDto {
+    /// Converts a domain [`Remediation`].
+    #[must_use]
+    pub fn from_domain(rem: &Remediation, source: Option<&str>) -> Self {
+        let applicability = match rem.applicability {
+            FixApplicability::MachineApplicable => "machine_applicable",
+            FixApplicability::MaybeIncorrect => "maybe_incorrect",
+        };
+        Self {
+            message: String::from(rem.message.as_str()),
+            edits: rem
+                .edits
+                .iter()
+                .map(|e| TextEditDto::from_domain(e, source))
+                .collect(),
+            applicability: String::from(applicability),
+        }
+    }
+}
+
+/// Concrete `miette`-compatible structured diagnostic DTO.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DiagnosticDto {
+    /// Stable diagnostic code (`E0xxx..E8xxx`, `W2xxx`, `W3xxx`).
+    pub code: String,
+    /// Prefixed HPM diagnostic code (`HPM-E0xxx..`).
+    pub hpm_code: String,
+    /// Severity (`"error"`, `"warning"`, `"note"`).
+    pub severity: String,
+    /// Primary error/warning summary.
+    pub message: String,
+    /// Optional primary source span.
+    pub primary_span: Option<SourceSpanDto>,
+    /// Contextual labeled source spans.
+    pub labels: Vec<DiagnosticLabelDto>,
+    /// Optional operator help text.
+    pub help: Option<String>,
+    /// Machine-applicable quick-fix remediations.
+    pub remediations: Vec<RemediationDto>,
+}
+
+impl DiagnosticDto {
+    /// Converts a domain [`Diagnostic`] without source line/col lookup.
+    #[must_use]
+    pub fn from_domain(diag: &Diagnostic) -> Self {
+        Self::from_domain_with_source(diag, None)
+    }
+
+    /// Converts a domain [`Diagnostic`] with optional source text for line/column numbers.
+    #[must_use]
+    pub fn from_domain_with_source(diag: &Diagnostic, source: Option<&str>) -> Self {
+        let code_str = diag.code.as_str();
+        let sev_str = match diag.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Note => "note",
+        };
+        let primary_span = diag.primary_span.map(|s| {
+            source.map_or_else(
+                || SourceSpanDto::from_domain(s),
+                |src| SourceSpanDto::from_domain_with_source(s, src),
+            )
+        });
+        crate::error::sanitize_diagnostic_dto(Self {
+            code: String::from(code_str),
+            hpm_code: format!("HPM-{code_str}"),
+            severity: String::from(sev_str),
+            message: String::from(diag.message.as_str()),
+            primary_span,
+            labels: diag
+                .labels
+                .iter()
+                .map(|l| DiagnosticLabelDto::from_domain(l, source))
+                .collect(),
+            help: diag.help.as_deref().map(String::from),
+            remediations: diag
+                .remediations
+                .iter()
+                .map(|r| RemediationDto::from_domain(r, source))
+                .collect(),
+        })
+    }
+}
+
+/// Canonical diagnostic collection envelope (`schema_version = "1.0.0"`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DiagnosticEnvelopeDto {
+    /// Canonical schema version (`"1.0.0"`).
+    pub schema_version: String,
+    /// Sorted diagnostics.
+    pub diagnostics: Vec<DiagnosticDto>,
+    /// Count of `error`-severity diagnostics.
+    pub error_count: usize,
+    /// Count of `warning`-severity diagnostics.
+    pub warning_count: usize,
+}
+
+impl DiagnosticEnvelopeDto {
+    /// Converts a domain [`DiagnosticEnvelope`].
+    #[must_use]
+    pub fn from_domain(env: &DiagnosticEnvelope, source: Option<&str>) -> Self {
+        let mut error_count = 0usize;
+        let mut warning_count = 0usize;
+        let mut diagnostics = Vec::with_capacity(env.diagnostics.len());
+        for d in &env.diagnostics {
+            match d.severity {
+                Severity::Error => error_count = error_count.saturating_add(1),
+                Severity::Warning => warning_count = warning_count.saturating_add(1),
+                Severity::Note => {}
+            }
+            diagnostics.push(DiagnosticDto::from_domain_with_source(d, source));
+        }
+        Self {
+            schema_version: String::from(env.schema_version.as_str()),
+            diagnostics,
+            error_count,
+            warning_count,
+        }
+    }
+}
+
+// ============================================================================
+// Dual Valuation, Claim Graph & Portfolio DTOs (SPEC-04 / SPEC-09 / SPEC-10)
+// ============================================================================
+
+/// Pinned block reference DTO (`EIP-1898`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct BlockRefDto {
+    /// Canonical chain slug (`"mainnet"`, `"base"`, `"optimism"`, `"arbitrum"`).
+    pub chain: String,
+    /// Numeric EVM chain ID.
+    pub chain_id: u64,
+    /// Block height.
+    pub number: u64,
+    /// Canonical 32-byte block hash (`0x`-prefixed hex).
+    pub hash: String,
+    /// Parent block hash (`0x`-prefixed hex).
+    pub parent_hash: String,
+    /// State root hash (`0x`-prefixed hex).
+    pub state_root: String,
+    /// Block Unix timestamp in seconds.
+    pub timestamp: u64,
+}
+
+impl BlockRefDto {
+    /// Converts a domain [`BlockRef`].
+    #[must_use]
+    pub fn from_domain(block: BlockRef) -> Self {
+        Self {
+            chain: String::from(block.chain.slug()),
+            chain_id: block.chain.chain_id().0,
+            number: block.number,
+            hash: format!("{:#x}", block.hash),
+            parent_hash: format!("{:#x}", block.parent_hash),
+            state_root: format!("{:#x}", block.state_root),
+            timestamp: block.timestamp,
+        }
+    }
+}
+
+/// Signed base-currency amount DTO (zero floats; `raw_signed` is exact base-10 integer string).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SignedBaseAmountWire {
+    /// Denominator asset identifier (`"<chain_id>:<EIP-55>"` or `"<chain_id>:native"`).
+    pub denom: String,
+    /// Signed exact smallest base-unit integer string (canonical input for `Intl.NumberFormat`).
+    pub raw_signed: String,
+    /// Preformatted display string reserved for CLI/CSV exports.
+    pub display: String,
+}
+
+impl SignedBaseAmountWire {
+    /// Converts a domain [`SignedBaseAmountDto`].
+    #[must_use]
+    pub fn from_domain(amt: &SignedBaseAmountDto) -> Self {
+        Self {
+            denom: format!("{}", amt.denom),
+            raw_signed: String::from(amt.raw_signed.as_str()),
+            display: String::from(amt.display.as_str()),
+        }
+    }
+}
+
+/// Exact decomposition of the dual-valuation spread (`onchain_mark - swap_realizable`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct FrictionBreakdownDto {
+    /// AMM price impact and slippage in smallest units of `base_currency`.
+    pub slippage_base: String,
+    /// Protocol entry/exit/withdrawal fees in smallest units of `base_currency`.
+    pub protocol_exit_fees_base: String,
+    /// L1/L2 execution gas + Base L1 DA + operator fees in smallest units of `base_currency`.
+    pub gas_cost_base: String,
+    /// Unexplained depeg, hidden transfer tax, or trap leak in smallest units of `base_currency`.
+    pub unexplained_leak_base: String,
+}
+
+impl FrictionBreakdownDto {
+    /// Converts a domain [`FrictionBreakdown`].
+    #[must_use]
+    pub fn from_domain(fb: &FrictionBreakdown) -> Self {
+        Self {
+            slippage_base: String::from(fb.slippage_base.as_str()),
+            protocol_exit_fees_base: String::from(fb.protocol_exit_fees_base.as_str()),
+            gas_cost_base: String::from(fb.gas_cost_base.as_str()),
+            unexplained_leak_base: String::from(fb.unexplained_leak_base.as_str()),
+        }
+    }
+}
+
+/// Canonical Dual Valuation DTO aligned 1:1 with `SPEC-03`, `SPEC-04`, `SPEC-09`, and `SPEC-10`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DualValuationDto {
+    /// Denominator currency asset identifier.
+    pub base_currency: String,
+    /// Mark-to-model valuation outcome (`"valued"`, `"locked"`, `"unpriced"`, `"no_executable_route"`, `"incomplete"`).
+    pub mark_outcome: String,
+    /// Realizable unwind valuation outcome.
+    pub unwind_outcome: String,
+    /// Mark-to-model / onchain accounting worth (exact integer string, or null if `unpriced`).
+    pub onchain_mark_base: Option<String>,
+    /// REVM-verified realizable full unwind worth net of friction (or null if locked/no route).
+    pub swap_realizable_base: Option<String>,
+    /// Joint portfolio unwind share capturing shared liquidity depth & netting.
+    pub joint_realizable_base: Option<String>,
+    /// Signed decimal string `onchain_mark_base - swap_realizable_base`.
+    pub inefficiency_gap_base: Option<String>,
+    /// Conservative ceiling-rounded spread in basis points.
+    pub inefficiency_gap_bps: Option<u32>,
+    /// Explicit decomposition of exit friction.
+    pub friction_breakdown: FrictionBreakdownDto,
+    /// Classification (`"nominal"`, `"elevated_friction"`, `"high_illiquidity"`, `"critical_anomaly_or_trap"`, `"incomplete"`).
+    pub status: String,
+    /// Completeness (`"complete"`, `"partial"`, `"unavailable"`).
+    pub completeness: String,
+}
+
+impl DualValuationDto {
+    /// Converts a domain [`DualValuation`].
+    #[must_use]
+    pub fn from_domain(dv: &DualValuation) -> Self {
+        Self {
+            base_currency: format!("{}", dv.base_currency),
+            mark_outcome: String::from(valuation_outcome_str(dv.mark_outcome)),
+            unwind_outcome: String::from(valuation_outcome_str(dv.unwind_outcome)),
+            onchain_mark_base: dv.onchain_mark_base.as_deref().map(String::from),
+            swap_realizable_base: dv.swap_realizable_base.as_deref().map(String::from),
+            joint_realizable_base: dv.joint_realizable_base.as_deref().map(String::from),
+            inefficiency_gap_base: dv.inefficiency_gap_base.as_deref().map(String::from),
+            inefficiency_gap_bps: dv.inefficiency_gap_bps,
+            friction_breakdown: FrictionBreakdownDto::from_domain(&dv.friction_breakdown),
+            status: String::from(inefficiency_status_str(dv.status)),
+            completeness: String::from(completeness_str(dv.completeness)),
+        }
+    }
+}
+
+/// Single yield/cost attribution item inside a position.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct YieldBreakdownItemDto {
+    /// Attribution category (`"principal"`, `"native_yield"`, `"swap_fees"`, `"incentive_emissions"`, `"borrow_interest_paid"`, `"protocol_fees_paid"`, `"gas_fees_paid"`, `"price_move_and_il"`).
+    pub kind: String,
+    /// Optional underlying token asset identifier.
+    pub source_asset: Option<String>,
+    /// Signed base-currency contribution.
+    pub amount_base: SignedBaseAmountWire,
+}
+
+impl YieldBreakdownItemDto {
+    /// Converts a domain [`YieldBreakdownItem`].
+    #[must_use]
+    pub fn from_domain(item: &YieldBreakdownItem) -> Self {
+        Self {
+            kind: String::from(yield_component_str(item.kind)),
+            source_asset: item.source_asset.map(|a| format!("{a}")),
+            amount_base: SignedBaseAmountWire::from_domain(&item.amount_base),
+        }
+    }
+}
+
+/// Recursive nested position tree node aligned 1:1 with `SPEC-04 §2.2` and `SPEC-09 §4.4`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PositionNodeDto {
+    /// Logical position identifier.
+    pub position_id: String,
+    /// Display label.
+    pub label: String,
+    /// Chain slug (`"mainnet"`, `"base"`, etc.).
+    pub chain: String,
+    /// Protocol slug.
+    pub protocol: String,
+    /// Zero-based nesting depth (`0` = root).
+    pub layer_depth: u8,
+    /// Semantic layer kind (`"funding_root"`, `"lst_lrt"`, `"clmm_vault_wrapper"`, `"yield_tokenization"`).
+    pub layer_kind: String,
+    /// `true` for look-through inner layers (NEVER double-counted in parent or portfolio NAV!).
+    pub is_look_through_only: bool,
+    /// Receipt asset identifier.
+    pub receipt_asset: String,
+    /// Exact unsigned integer string of receipt balance.
+    pub receipt_quantity_raw: String,
+    /// Base denominator currency.
+    pub base_currency: String,
+    /// Principal cost basis.
+    pub principal_base: SignedBaseAmountWire,
+    /// Accrued organic yield.
+    pub accrued_yield_base: SignedBaseAmountWire,
+    /// Protocol incentive emissions.
+    pub incentives_base: SignedBaseAmountWire,
+    /// Protocol and gas fees paid.
+    pub fees_base: SignedBaseAmountWire,
+    /// Realized `PnL`.
+    pub realized_pnl_base: SignedBaseAmountWire,
+    /// Unrealized `PnL`.
+    pub unrealized_pnl_base: SignedBaseAmountWire,
+    /// Granular component breakdown.
+    pub yield_breakdown: Vec<YieldBreakdownItemDto>,
+    /// Dual valuation (onchain mark vs. realizable unwind).
+    pub dual_valuation: DualValuationDto,
+    /// Optional lending health factor in bps (`None` when no debt).
+    pub health_factor_bps: Option<u32>,
+    /// Propagated risk warnings (preserved even when parent is collapsed in UI).
+    pub risk_flags: Vec<String>,
+    /// Nested child layers.
+    #[schema(no_recursion)]
+    pub children: Vec<Self>,
+}
+
+impl PositionNodeDto {
+    /// Converts a domain [`PositionNode`] recursively.
+    #[must_use]
+    pub fn from_domain(node: &PositionNode) -> Self {
+        Self {
+            position_id: String::from(node.position_id.as_str()),
+            label: String::from(node.label.as_str()),
+            chain: String::from(node.chain.slug()),
+            protocol: String::from(node.protocol.as_str()),
+            layer_depth: node.layer_depth,
+            layer_kind: String::from(node.layer_kind.as_str()),
+            is_look_through_only: node.is_look_through_only,
+            receipt_asset: format!("{}", node.receipt_asset),
+            receipt_quantity_raw: String::from(node.receipt_quantity_raw.as_str()),
+            base_currency: format!("{}", node.base_currency),
+            principal_base: SignedBaseAmountWire::from_domain(&node.principal_base),
+            accrued_yield_base: SignedBaseAmountWire::from_domain(&node.accrued_yield_base),
+            incentives_base: SignedBaseAmountWire::from_domain(&node.incentives_base),
+            fees_base: SignedBaseAmountWire::from_domain(&node.fees_base),
+            realized_pnl_base: SignedBaseAmountWire::from_domain(&node.realized_pnl_base),
+            unrealized_pnl_base: SignedBaseAmountWire::from_domain(&node.unrealized_pnl_base),
+            yield_breakdown: node
+                .yield_breakdown
+                .iter()
+                .map(YieldBreakdownItemDto::from_domain)
+                .collect(),
+            dual_valuation: DualValuationDto::from_domain(&node.dual_valuation),
+            health_factor_bps: node.health_factor_bps,
+            risk_flags: node
+                .risk_flags
+                .iter()
+                .map(|f| String::from(f.as_str()))
+                .collect(),
+            children: node.children.iter().map(Self::from_domain).collect(),
+        }
+    }
+}
+
+/// Deduplicated `FC-09` Claim Graph summary returned alongside positions & simulations.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ClaimGraphSummaryDto {
+    /// Base denominator currency.
+    pub base_currency: String,
+    /// Count of owned (`Held`) custody roots summed into portfolio NAV.
+    pub held_root_count: usize,
+    /// Count of look-through (`LookThroughOnly` / pledged) inner layers excluded from double-counting.
+    pub excluded_look_through_count: usize,
+    /// Gross mark NAV before liabilities (exact integer string).
+    pub gross_mark_base: String,
+    /// Gross realizable unwind NAV bounded by exit capacity (exact integer string).
+    pub gross_realizable_base: String,
+    /// Total debt liabilities in base units (exact integer string).
+    pub total_liabilities_base: String,
+    /// Net deduplicated mark NAV (exact integer string).
+    pub net_mark_base: String,
+    /// Net deduplicated realizable unwind NAV (exact integer string).
+    pub net_realizable_base: String,
+    /// Haircut applied by finite exit liquidity capacity (`FC-09`).
+    pub capacity_haircut_base: String,
+}
+
+impl ClaimGraphSummaryDto {
+    /// Converts a `hpm_accounting::DeduplicatedNavSummary`.
+    #[must_use]
+    pub fn from_accounting(
+        base_currency: hpm_domain::AssetId,
+        nav: &hpm_accounting::DeduplicatedNavSummary,
+    ) -> Self {
+        Self {
+            base_currency: format!("{base_currency}"),
+            held_root_count: nav.held_root_count,
+            excluded_look_through_count: nav.excluded_look_through_count,
+            gross_mark_base: format!("{}", nav.gross_mark_base),
+            gross_realizable_base: format!("{}", nav.gross_realizable_base),
+            total_liabilities_base: format!("{}", nav.deducted_liabilities_base),
+            net_mark_base: format!("{}", nav.net_mark_base),
+            net_realizable_base: format!("{}", nav.net_realizable_base),
+            capacity_haircut_base: format!("{}", nav.capacity_haircut_base),
+        }
+    }
+}
+
+/// Top-level portfolio snapshot response (`GET /v1/positions`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PortfolioSnapshotDto {
+    /// Canonical JSON schema version (`"1.0.0"`).
+    pub schema_version: String,
+    /// Portfolio owner EIP-55 EVM address.
+    pub owner: String,
+    /// Portfolio accounting denominator currency.
+    pub base_currency: String,
+    /// Pinned block references across all observed chains.
+    pub block_refs: Vec<BlockRefDto>,
+    /// Observation timestamp in Unix milliseconds.
+    pub observed_unix_ms: u64,
+    /// Deduplicated portfolio-level dual valuation.
+    pub total_dual_valuation: DualValuationDto,
+    /// Total principal cost basis.
+    pub total_principal_base: SignedBaseAmountWire,
+    /// Total accrued organic yield.
+    pub total_accrued_yield_base: SignedBaseAmountWire,
+    /// Total incentive emissions.
+    pub total_incentives_base: SignedBaseAmountWire,
+    /// Total protocol and gas fees paid.
+    pub total_fees_base: SignedBaseAmountWire,
+    /// Total realized `PnL`.
+    pub total_realized_pnl_base: SignedBaseAmountWire,
+    /// Total unrealized `PnL`.
+    pub total_unrealized_pnl_base: SignedBaseAmountWire,
+    /// Top-level recursive position trees.
+    pub positions: Vec<PositionNodeDto>,
+    /// Overall completeness status (`"complete"`, `"partial"`, `"unavailable"`).
+    pub completeness: String,
+    /// Optional deduplicated `FC-09` claim-graph summary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim_graph: Option<ClaimGraphSummaryDto>,
+}
+
+impl PortfolioSnapshotDto {
+    /// Converts a domain [`PortfolioSnapshot`].
+    #[must_use]
+    pub fn from_domain(
+        snapshot: &PortfolioSnapshot,
+        claim_graph: Option<ClaimGraphSummaryDto>,
+    ) -> Self {
+        Self {
+            schema_version: String::from(snapshot.schema_version.as_str()),
+            owner: snapshot.owner.to_checksum(None),
+            base_currency: format!("{}", snapshot.base_currency),
+            block_refs: snapshot
+                .block_refs
+                .iter()
+                .copied()
+                .map(BlockRefDto::from_domain)
+                .collect(),
+            observed_unix_ms: snapshot.observed_unix_ms,
+            total_dual_valuation: DualValuationDto::from_domain(&snapshot.total_dual_valuation),
+            total_principal_base: SignedBaseAmountWire::from_domain(&snapshot.total_principal_base),
+            total_accrued_yield_base: SignedBaseAmountWire::from_domain(
+                &snapshot.total_accrued_yield_base,
+            ),
+            total_incentives_base: SignedBaseAmountWire::from_domain(
+                &snapshot.total_incentives_base,
+            ),
+            total_fees_base: SignedBaseAmountWire::from_domain(&snapshot.total_fees_base),
+            total_realized_pnl_base: SignedBaseAmountWire::from_domain(
+                &snapshot.total_realized_pnl_base,
+            ),
+            total_unrealized_pnl_base: SignedBaseAmountWire::from_domain(
+                &snapshot.total_unrealized_pnl_base,
+            ),
+            positions: snapshot
+                .positions
+                .iter()
+                .map(PositionNodeDto::from_domain)
+                .collect(),
+            completeness: String::from(completeness_str(snapshot.completeness)),
+            claim_graph,
+        }
+    }
+}
+
+// ============================================================================
+// POST /v1/compile DTOs
+// ============================================================================
+
+/// Request payload for `POST /v1/compile`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompileRequest {
+    /// Logical HCL filename shown in diagnostics (defaults to `"strategy.hcl"`).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// UTF-8 strategy HCL source text.
+    pub source: String,
+    /// Compilation mode (`"check"` default, or `"plan"` failing closed on unbound vars).
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Optional input variable bindings (`input.<k>` / `var.<k>`).
+    #[serde(default)]
+    pub input_bindings: BTreeMap<String, String>,
+    /// Include plain-text `miette` formatted report in response.
+    #[serde(default)]
+    pub render_miette: bool,
+}
+
+/// Workspace metadata compiled from HCL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WorkspaceMetadataDto {
+    /// Workspace or portfolio name.
+    pub name: String,
+    /// Schema version (`"1.0.0"`).
+    pub schema_version: String,
+    /// Default onchain execution backend (`"weiroll"`, `"makina:..."`, `"multicall3"`, `"raw_calldata"`).
+    pub default_backend: String,
+    /// Default cross-chain async execution strategy (`"parallel_pre_async"` or `"sequential_source_first"`).
+    pub async_strategy: String,
+    /// Optional portfolio denominator currency.
+    pub base_currency: Option<String>,
+    /// Optional default beneficial owner EIP-55 address.
+    pub default_owner: Option<String>,
+}
+
+impl WorkspaceMetadataDto {
+    /// Converts `hpm_hcl::WorkspaceMetadata`.
+    #[must_use]
+    pub fn from_hcl(ws: &WorkspaceMetadata) -> Self {
+        Self {
+            name: String::from(ws.name.as_str()),
+            schema_version: String::from(ws.schema_version.as_str()),
+            default_backend: execution_target_label(ws.default_backend),
+            async_strategy: String::from(async_strategy_str(ws.async_strategy)),
+            base_currency: ws.base_currency.map(|a| format!("{a}")),
+            default_owner: ws.default_owner.map(|a| a.to_checksum(None)),
+        }
+    }
+}
+
+/// Compiled HCL position summary DTO.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CompiledPositionDto {
+    /// Logical position ID.
+    pub id: String,
+    /// Optional parent position ID.
+    pub parent: Option<String>,
+    /// Zero-based layer depth.
+    pub layer_depth: u8,
+    /// Chain slug.
+    pub chain: String,
+    /// Beneficial owner EIP-55 address.
+    pub owner: String,
+    /// Protocol slug (built-in or custom `.hcl`).
+    pub protocol: Option<String>,
+    /// Optional underlying protocol slug wrapped by a vault wrapper.
+    pub underlying_protocol: Option<String>,
+    /// Accounting denominator currency.
+    pub base_currency: String,
+    /// Layer kind label.
+    pub layer_kind: String,
+    /// Receipt standard (`"native"`, `"erc20"`, `"erc4626"`, `"erc721"`, etc.).
+    pub receipt_standard: String,
+    /// Receipt asset identifier.
+    pub receipt_asset: String,
+    /// Optional pool/vault contract EIP-55 address.
+    pub pool_address: Option<String>,
+    /// Unique custody root BLAKE3 commitment (`FC-09`).
+    pub custody_root: String,
+}
+
+impl CompiledPositionDto {
+    /// Converts a `hpm_hcl::CompiledPosition`.
+    #[must_use]
+    pub fn from_hcl(pos: &CompiledPosition) -> Self {
+        let protocol = pos
+            .protocol_slug
+            .as_deref()
+            .map(String::from)
+            .or_else(|| pos.protocol.map(|p| format!("{p}")));
+        Self {
+            id: String::from(pos.id.as_str()),
+            parent: pos.parent.as_ref().map(|p| String::from(p.as_str())),
+            layer_depth: pos.layer_depth,
+            chain: String::from(pos.chain.slug()),
+            owner: pos.owner.to_checksum(None),
+            protocol,
+            underlying_protocol: pos.underlying_protocol.map(|p| format!("{p}")),
+            base_currency: format!("{}", pos.base_currency),
+            layer_kind: String::from(pos.layer_kind.as_str()),
+            receipt_standard: format!("{:?}", pos.receipt_standard),
+            receipt_asset: format!("{}", pos.receipt_asset),
+            pool_address: pos.pool_address.map(|a| a.to_checksum(None)),
+            custody_root: format!("{:#x}", pos.custody_root),
+        }
+    }
+}
+
+/// Summary of a compiled typed SSA IR action node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CompiledActionDto {
+    /// Dense SSA node ID.
+    pub node_id: u32,
+    /// Semantic action label from HCL.
+    pub label: String,
+    /// Action operation label.
+    pub op: String,
+    /// Chain slug.
+    pub chain: String,
+    /// Execution stage (`"compile_pure"`, `"snapshot"`, `"transaction"`, `"post_receipt"`).
+    pub stage: String,
+}
+
+/// Executable onchain call extracted directly from Stage-1 HCL compilation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CompiledContractCallDto {
+    /// Corresponding SSA node ID.
+    pub node_id: u32,
+    /// Action label (`call.<name>`).
+    pub label: String,
+    /// Target EVM chain slug.
+    pub chain: String,
+    /// Verified target contract EIP-55 address.
+    pub target: String,
+    /// Scoped HCL contract alias.
+    pub contract_alias: String,
+    /// ABI function name (if typed ABI call).
+    pub method_name: Option<String>,
+    /// 4-byte Solidity function selector (`0x`-prefixed hex).
+    pub selector_hex: Option<String>,
+    /// Payable native ETH value in wei (exact decimal string).
+    pub native_value_wei: String,
+    /// Complete ABI-encoded static calldata (`0x`-prefixed hex) when all args are compile-time constants.
+    pub encoded_calldata_hex: Option<String>,
+    /// Number of ABI call arguments.
+    pub arg_count: usize,
+}
+
+impl CompiledContractCallDto {
+    /// Converts a `hpm_hcl::CompiledContractCall`.
+    #[must_use]
+    pub fn from_hcl(call: &CompiledContractCall) -> Self {
+        Self {
+            node_id: call.node_id.0,
+            label: String::from(call.label.as_str()),
+            chain: String::from(call.chain.slug()),
+            target: call.target.to_checksum(None),
+            contract_alias: String::from(call.contract_alias.as_str()),
+            method_name: call.method_name.as_deref().map(String::from),
+            selector_hex: call.selector.map(|s| format!("0x{}", hex::encode(s))),
+            native_value_wei: format!("{}", call.native_value),
+            encoded_calldata_hex: call
+                .encoded_calldata
+                .as_ref()
+                .map(|b| format!("0x{}", hex::encode(b))),
+            arg_count: call.args.len(),
+        }
+    }
+}
+
+/// Response payload for `POST /v1/compile`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CompileResponse {
+    /// Canonical JSON schema version (`"1.0.0"`).
+    pub schema_version: String,
+    /// `true` iff compilation succeeded with zero error diagnostics.
+    pub success: bool,
+    /// Canonical BLAKE3 `ProgramId` (`0x`-prefixed hex) when `success == true` (distinct from `ExecutionId`!).
+    pub program_id: Option<String>,
+    /// Structured `miette`-compatible diagnostics (errors, warnings, notes).
+    pub diagnostics: DiagnosticEnvelopeDto,
+    /// Optional rendered plain-text `miette` report when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rendered_diagnostics: Option<String>,
+    /// Compiled workspace metadata.
+    pub workspace: Option<WorkspaceMetadataDto>,
+    /// Compiled nested positions in declaration order.
+    pub positions: Vec<CompiledPositionDto>,
+    /// Compiled SSA IR action nodes.
+    pub actions: Vec<CompiledActionDto>,
+    /// Compiled concrete onchain contract calls.
+    pub contract_calls: Vec<CompiledContractCallDto>,
+    /// Protocol slugs declared or imported by the compiled strategy.
+    pub protocols_used: Vec<String>,
+}
+
+impl CompileResponse {
+    /// Builds a [`CompileResponse`] from a [`hpm_hcl::CompileOutcome`].
+    #[must_use]
+    pub fn from_outcome(
+        outcome: &hpm_hcl::CompileOutcome,
+        source: &str,
+        rendered_diagnostics: Option<String>,
+    ) -> Self {
+        let diagnostics = DiagnosticEnvelopeDto::from_domain(&outcome.diagnostics, Some(source));
+        let rendered_diagnostics =
+            rendered_diagnostics.map(|s| crate::error::redact_secrets(s.as_str()));
+        if let Some(program) = &outcome.program {
+            Self::from_program(program, diagnostics, rendered_diagnostics)
+        } else {
+            Self {
+                schema_version: String::from(SCHEMA_VERSION),
+                success: false,
+                program_id: None,
+                diagnostics,
+                rendered_diagnostics,
+                workspace: None,
+                positions: Vec::new(),
+                actions: Vec::new(),
+                contract_calls: Vec::new(),
+                protocols_used: Vec::new(),
+            }
+        }
+    }
+
+    /// Builds a successful [`CompileResponse`] from a [`CompiledProgram`].
+    #[must_use]
+    pub fn from_program(
+        program: &CompiledProgram,
+        diagnostics: DiagnosticEnvelopeDto,
+        rendered_diagnostics: Option<String>,
+    ) -> Self {
+        let rendered_diagnostics =
+            rendered_diagnostics.map(|s| crate::error::redact_secrets(s.as_str()));
+        let actions: Vec<CompiledActionDto> = program
+            .ir
+            .graph
+            .nodes()
+            .iter()
+            .map(|n| CompiledActionDto {
+                node_id: n.id.0,
+                label: String::from(n.label.as_str()),
+                op: format!("{:?}", n.op),
+                chain: String::from(n.chain.slug()),
+                stage: format!("{:?}", n.stage),
+            })
+            .collect();
+        let protocols_used: Vec<String> = program
+            .protocols
+            .keys()
+            .map(|k| String::from(k.as_str()))
+            .collect();
+        Self {
+            schema_version: String::from(SCHEMA_VERSION),
+            success: !diagnostics
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == "error"),
+            program_id: Some(format!("{:#x}", program.program_id.0)),
+            diagnostics,
+            rendered_diagnostics,
+            workspace: Some(WorkspaceMetadataDto::from_hcl(&program.workspace)),
+            positions: program
+                .positions
+                .iter()
+                .map(CompiledPositionDto::from_hcl)
+                .collect(),
+            actions,
+            contract_calls: program
+                .contract_calls
+                .iter()
+                .map(CompiledContractCallDto::from_hcl)
+                .collect(),
+            protocols_used,
+        }
+    }
+}
+
+// ============================================================================
+// Flow DAG, Plan & Simulation DTOs (POST /v1/plan, POST /v1/simulate)
+// ============================================================================
+
+/// Token quantity DTO inside Flow DAG nodes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TokenAmountWire {
+    /// Asset identifier.
+    pub asset: String,
+    /// Exact unsigned integer string in smallest units.
+    pub amount_raw: String,
+    /// Human-readable formatted string.
+    pub display: String,
+}
+
+impl TokenAmountWire {
+    /// Converts a domain [`TokenAmountDto`].
+    #[must_use]
+    pub fn from_domain(t: &TokenAmountDto) -> Self {
+        Self {
+            asset: format!("{}", t.asset),
+            amount_raw: String::from(t.amount_raw.as_str()),
+            display: String::from(t.display.as_str()),
+        }
+    }
+}
+
+/// Flow DAG vertex DTO (`SPEC-02 §5`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct FlowNodeDto {
+    /// Dense arena index.
+    pub idx: u32,
+    /// Display label.
+    pub label: String,
+    /// Node action kind (`"deposit"`, `"convex_swap"`, `"bridge"`, `"assert"`, etc.).
+    pub kind: String,
+    /// Execution chain slug.
+    pub chain: String,
+    /// Optional logical position ID.
+    pub position_id: Option<String>,
+    /// Execution wave (`0` = pre-async, `1+` = post-async).
+    pub wave: u16,
+    /// Optional owning atomic bundle ID.
+    pub bundle_id: Option<u32>,
+    /// Coarse stage.
+    pub stage: String,
+    /// Evaluation state (`"ready"`, `"optimized_away"`, `"blocked"`, `"failed"`).
+    pub state: String,
+    /// Input tokens.
+    pub token_in: Vec<TokenAmountWire>,
+    /// Output tokens.
+    pub token_out: Vec<TokenAmountWire>,
+    /// Optional HCL source span.
+    pub source_span: Option<SourceSpanDto>,
+    /// Optional lowered ABI call expression (e.g., `WETH9.deposit{value: 12.5 ETH}()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi_call: Option<String>,
+}
+
+impl FlowNodeDto {
+    /// Converts a domain [`FlowNode`].
+    #[must_use]
+    pub fn from_domain(node: &FlowNode) -> Self {
+        Self {
+            idx: node.idx.0,
+            label: String::from(node.label.as_str()),
+            kind: String::from(flow_node_kind_str(node.kind)),
+            chain: String::from(node.chain.slug()),
+            position_id: node.position_id.as_ref().map(|p| String::from(p.as_str())),
+            wave: node.wave,
+            bundle_id: node.bundle_id,
+            stage: format!("{:?}", node.stage),
+            state: String::from(node_state_str(node.state)),
+            token_in: node
+                .token_in
+                .iter()
+                .map(TokenAmountWire::from_domain)
+                .collect(),
+            token_out: node
+                .token_out
+                .iter()
+                .map(TokenAmountWire::from_domain)
+                .collect(),
+            source_span: node.source_span.map(SourceSpanDto::from_domain),
+            abi_call: None,
+        }
+    }
+}
+
+/// Flow DAG edge DTO (`SPEC-02 §5`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct FlowEdgeDto {
+    /// Source node index.
+    pub from: u32,
+    /// Destination node index.
+    pub to: u32,
+    /// Dependency kind (`"token_flow"`, `"runtime_binding"`, `"resource_order"`, `"async_bridge_arrival"`, `"snapshot_guard"`).
+    pub kind: String,
+    /// Optional transferred asset identifier.
+    pub asset: Option<String>,
+    /// Optional raw integer amount.
+    pub amount_raw: Option<String>,
+    /// Optional base-currency valuation raw string.
+    pub base_value_raw: Option<String>,
+}
+
+impl FlowEdgeDto {
+    /// Converts a domain [`FlowEdge`].
+    #[must_use]
+    pub fn from_domain(edge: &FlowEdge) -> Self {
+        Self {
+            from: edge.from.0,
+            to: edge.to.0,
+            kind: String::from(dependency_kind_str(edge.kind)),
+            asset: edge.asset.map(|a| format!("{a}")),
+            amount_raw: edge.amount_raw.as_deref().map(String::from),
+            base_value_raw: edge.base_value_raw.as_deref().map(String::from),
+        }
+    }
+}
+
+/// Cross-chain asynchronous settlement boundary DTO (`FC-07`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AsyncBoundaryDto {
+    /// Unique boundary ID.
+    pub boundary_id: u32,
+    /// Source execution wave.
+    pub from_wave: u16,
+    /// Destination execution wave.
+    pub to_wave: u16,
+    /// Source chain slug.
+    pub source_chain: String,
+    /// Destination chain slug.
+    pub dest_chain: String,
+    /// Selected bridge protocol tag.
+    pub bridge_protocol: String,
+    /// Source atomic bundle ID.
+    pub source_bundle_id: u32,
+    /// Dependent destination bundle IDs gated behind this boundary.
+    pub dependent_bundle_ids: Vec<u32>,
+    /// Median expected settlement latency in seconds.
+    pub expected_arrival_p50_secs: u64,
+    /// 95th-percentile expected settlement latency in seconds.
+    pub expected_arrival_p95_secs: u64,
+    /// Always `true`: fresh local REVM re-simulation is mandatory upon arrival.
+    pub requires_fresh_resimulation: bool,
+    /// Always `true`: explicit operator re-approval is mandatory upon arrival.
+    pub requires_explicit_approval: bool,
+    /// Lifecycle status (`"pending"`, `"in_flight"`, `"awaiting_resimulation"`, `"approved"`, `"settled"`, `"refund_recovery"`).
+    pub status: String,
+}
+
+impl AsyncBoundaryDto {
+    /// Converts a domain [`AsyncBoundary`].
+    #[must_use]
+    pub fn from_domain(b: &AsyncBoundary) -> Self {
+        Self {
+            boundary_id: b.boundary_id,
+            from_wave: b.from_wave,
+            to_wave: b.to_wave,
+            source_chain: String::from(b.source_chain.slug()),
+            dest_chain: String::from(b.dest_chain.slug()),
+            bridge_protocol: String::from(b.bridge_protocol.as_str()),
+            source_bundle_id: b.source_bundle_id,
+            dependent_bundle_ids: {
+                let mut ids = Vec::with_capacity(b.dependent_bundle_ids.len());
+                ids.extend_from_slice(&b.dependent_bundle_ids);
+                ids
+            },
+            expected_arrival_p50_secs: b.expected_arrival_p50_secs,
+            expected_arrival_p95_secs: b.expected_arrival_p95_secs,
+            requires_fresh_resimulation: b.requires_fresh_resimulation,
+            requires_explicit_approval: b.requires_explicit_approval,
+            status: String::from(async_boundary_status_str(b.status)),
+        }
+    }
+}
+
+/// Netted opposing token flow record DTO.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NettedFlowRecordDto {
+    /// Chain slug.
+    pub chain: String,
+    /// Netted asset identifier.
+    pub asset: String,
+    /// Raw amount cancelled internally at 0 bps DEX fee.
+    pub netted_amount_raw: String,
+    /// Supplying position ID.
+    pub supplier_position: String,
+    /// Demanding position ID.
+    pub consumer_position: String,
+}
+
+impl NettedFlowRecordDto {
+    /// Converts a domain [`NettedFlowRecord`].
+    #[must_use]
+    pub fn from_domain(rec: &NettedFlowRecord) -> Self {
+        Self {
+            chain: String::from(rec.chain.slug()),
+            asset: format!("{}", rec.asset),
+            netted_amount_raw: String::from(rec.netted_amount_raw.as_str()),
+            supplier_position: String::from(rec.supplier_position.as_str()),
+            consumer_position: String::from(rec.consumer_position.as_str()),
+        }
+    }
+}
+
+/// 5-pass DAG optimization summary DTO.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct OptimizationSummaryDto {
+    /// Count of deduplicated offchain RPC reads.
+    pub pooled_reads_count: u32,
+    /// Count of coalesced ERC-20 approvals.
+    pub coalesced_approvals_count: u32,
+    /// Internally netted opposing flows.
+    pub netted_flows: Vec<NettedFlowRecordDto>,
+    /// Count of merged multi-position swap groups.
+    pub merged_swap_groups: u32,
+    /// Count of eliminated bidirectional/round-trip bridges.
+    pub eliminated_bridges_count: u32,
+    /// Estimated EVM gas units saved.
+    pub estimated_gas_saved_units: u64,
+    /// Estimated slippage saved in smallest units of `base_currency`.
+    pub estimated_slippage_saved_base_raw: String,
+}
+
+impl OptimizationSummaryDto {
+    /// Converts a domain [`OptimizationSummary`].
+    #[must_use]
+    pub fn from_domain(opt: &OptimizationSummary) -> Self {
+        Self {
+            pooled_reads_count: opt.pooled_reads_count,
+            coalesced_approvals_count: opt.coalesced_approvals_count,
+            netted_flows: opt
+                .netted_flows
+                .iter()
+                .map(NettedFlowRecordDto::from_domain)
+                .collect(),
+            merged_swap_groups: opt.merged_swap_groups,
+            eliminated_bridges_count: opt.eliminated_bridges_count,
+            estimated_gas_saved_units: opt.estimated_gas_saved_units,
+            estimated_slippage_saved_base_raw: String::from(
+                opt.estimated_slippage_saved_base_raw.as_str(),
+            ),
+        }
+    }
+}
+
+/// Decoded EVM revert DTO.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DecodedRevertDto {
+    /// Reverting contract EIP-55 address.
+    pub target: String,
+    /// Optional 4-byte error selector.
+    pub selector: Option<String>,
+    /// Human-readable decoded revert reason.
+    pub reason: String,
+    /// Raw hex revert bytes.
+    pub raw_data_hex: String,
+    /// Optional originating HCL source span.
+    pub source_span: Option<SourceSpanDto>,
+}
+
+impl DecodedRevertDto {
+    /// Converts a domain [`DecodedRevert`].
+    #[must_use]
+    pub fn from_domain(rev: &DecodedRevert) -> Self {
+        Self {
+            target: rev.target.to_checksum(None),
+            selector: rev.selector.as_deref().map(String::from),
+            reason: String::from(rev.reason.as_str()),
+            raw_data_hex: String::from(rev.raw_data_hex.as_str()),
+            source_span: rev.source_span.map(SourceSpanDto::from_domain),
+        }
+    }
+}
+
+/// Simulated token balance delta DTO.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TokenDeltaWire {
+    /// Account EIP-55 address.
+    pub account: String,
+    /// Asset identifier.
+    pub asset: String,
+    /// Signed raw delta integer string.
+    pub delta_raw_signed: String,
+    /// Formatted display string.
+    pub display: String,
+}
+
+impl TokenDeltaWire {
+    /// Converts a domain [`TokenDeltaDto`].
+    #[must_use]
+    pub fn from_domain(td: &TokenDeltaDto) -> Self {
+        Self {
+            account: td.account.to_checksum(None),
+            asset: format!("{}", td.asset),
+            delta_raw_signed: String::from(td.delta_raw_signed.as_str()),
+            display: String::from(td.display.as_str()),
+        }
+    }
+}
+
+/// Simulated ERC-20 allowance mutation DTO.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ApprovalDeltaWire {
+    /// Token asset identifier.
+    pub token: String,
+    /// Owner EIP-55 address.
+    pub owner: String,
+    /// Spender EIP-55 address.
+    pub spender: String,
+    /// Previous allowance raw string.
+    pub previous_raw: String,
+    /// Post-simulation allowance raw string.
+    pub next_raw: String,
+}
+
+impl ApprovalDeltaWire {
+    /// Converts a domain [`ApprovalDeltaDto`].
+    #[must_use]
+    pub fn from_domain(ad: &ApprovalDeltaDto) -> Self {
+        Self {
+            token: format!("{}", ad.token),
+            owner: ad.owner.to_checksum(None),
+            spender: ad.spender.to_checksum(None),
+            previous_raw: String::from(ad.previous_raw.as_str()),
+            next_raw: String::from(ad.next_raw.as_str()),
+        }
+    }
+}
+
+/// Chain-accurate EIP-1559 + Base Fjord/Jovian gas breakdown DTO (`SPEC-03 §3.3`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GasBreakdownDto {
+    /// Network slug.
+    pub chain: String,
+    /// Exact `tx_gas_used()` from REVM 42.
+    pub tx_gas_used: u64,
+    /// Transaction gas limit.
+    pub gas_limit: u64,
+    /// Block base fee in wei.
+    pub base_fee_wei: String,
+    /// Effective priority fee in wei.
+    pub priority_fee_wei: String,
+    /// Effective gas price in wei.
+    pub effective_gas_price_wei: String,
+    /// L2/L1 execution fee in wei.
+    pub execution_fee_wei: String,
+    /// Base Fjord/Ecotone L1 data availability fee in wei (`"0"` on Mainnet).
+    pub l1_data_fee_wei: String,
+    /// Base Jovian operator fee in wei (`"0"` on Mainnet).
+    pub operator_fee_wei: String,
+    /// Total native fee in wei (`execution + l1_data + operator`).
+    pub total_native_fee_wei: String,
+    /// Total gas fee converted to smallest units of `base_currency`.
+    pub total_fee_base_raw: String,
+}
+
+impl GasBreakdownDto {
+    /// Converts a domain [`GasBreakdown`].
+    #[must_use]
+    pub fn from_domain(g: &GasBreakdown) -> Self {
+        Self {
+            chain: String::from(g.chain.slug()),
+            tx_gas_used: g.tx_gas_used,
+            gas_limit: g.gas_limit,
+            base_fee_wei: String::from(g.base_fee_wei.as_str()),
+            priority_fee_wei: String::from(g.priority_fee_wei.as_str()),
+            effective_gas_price_wei: String::from(g.effective_gas_price_wei.as_str()),
+            execution_fee_wei: String::from(g.execution_fee_wei.as_str()),
+            l1_data_fee_wei: String::from(g.l1_data_fee_wei.as_str()),
+            operator_fee_wei: String::from(g.operator_fee_wei.as_str()),
+            total_native_fee_wei: String::from(g.total_native_fee_wei.as_str()),
+            total_fee_base_raw: String::from(g.total_fee_base_raw.as_str()),
+        }
+    }
+}
+
+/// Decoded EVM log event DTO.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DecodedEventWire {
+    /// Emitting contract EIP-55 address.
+    pub emitter: String,
+    /// Event name or topic0 hex.
+    pub event_name: String,
+    /// Decoded parameter summary.
+    pub summary: String,
+}
+
+impl DecodedEventWire {
+    /// Converts a domain [`DecodedEventDto`].
+    #[must_use]
+    pub fn from_domain(ev: &DecodedEventDto) -> Self {
+        Self {
+            emitter: ev.emitter.to_checksum(None),
+            event_name: String::from(ev.event_name.as_str()),
+            summary: String::from(ev.summary.as_str()),
+        }
+    }
+}
+
+/// Compact touched-state summary DTO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct StateDiffSummaryDto {
+    /// Distinct touched account count.
+    pub touched_accounts: u32,
+    /// Mutated storage slot count.
+    pub storage_writes: u32,
+    /// Emitted log count.
+    pub emitted_logs: u32,
+}
+
+impl StateDiffSummaryDto {
+    /// Converts a domain [`StateDiffSummary`].
+    #[must_use]
+    pub const fn from_domain(s: &StateDiffSummary) -> Self {
+        Self {
+            touched_accounts: s.touched_accounts,
+            storage_writes: s.storage_writes,
+            emitted_logs: s.emitted_logs,
+        }
+    }
+}
+
+/// Scam/drain or invariant anomaly alert DTO (`SPEC-03 §3.2`, drives Glacier Hazard Slab!).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AnomalyAlertDto {
+    /// Stable unique alert ID.
+    pub alert_id: String,
+    /// Severity (`"info"`, `"warning"`, `"critical"`).
+    pub severity: String,
+    /// Structured anomaly variant kind tag (`"net_base_value_drain"`, `"unexpected_approval"`, etc.).
+    pub kind: String,
+    /// Structured anomaly fields matching `hpm_domain::AnomalyKind`.
+    pub details: serde_json::Value,
+    /// Human-readable alert explanation.
+    pub summary: String,
+    /// `true` iff this alert hard-blocks signing & triggers the Garnet Hazard Slab (`"Do not sign."`).
+    pub blocks_approval: bool,
+}
+
+impl AnomalyAlertDto {
+    /// Converts a domain [`AnomalyAlert`].
+    #[must_use]
+    pub fn from_domain(alert: &AnomalyAlert) -> Self {
+        let sev = match alert.severity {
+            AlertSeverity::Info => "info",
+            AlertSeverity::Warning => "warning",
+            AlertSeverity::Critical => "critical",
+        };
+        let kind = match &alert.kind {
+            AnomalyKind::NetBaseValueDrain { .. } => "net_base_value_drain",
+            AnomalyKind::ValuationSpreadAnomaly { .. } => "valuation_spread_anomaly",
+            AnomalyKind::UnexpectedApproval { .. } => "unexpected_approval",
+            AnomalyKind::UntrustedCodeExecution { .. } => "untrusted_code_execution",
+            AnomalyKind::RecipientMismatch { .. } => "recipient_mismatch",
+            AnomalyKind::HealthFactorViolation { .. } => "health_factor_violation",
+            AnomalyKind::HiddenTransferTax { .. } => "hidden_transfer_tax",
+            _ => "unknown_anomaly",
+        };
+        let details = serde_json::to_value(&alert.kind).unwrap_or(serde_json::Value::Null);
+        Self {
+            alert_id: String::from(alert.alert_id.as_str()),
+            severity: String::from(sev),
+            kind: String::from(kind),
+            details,
+            summary: String::from(alert.summary.as_str()),
+            blocks_approval: alert.blocks_approval,
+        }
+    }
+}
+
+/// Immutable cryptographically bound [`SimulationCertificate`] DTO (`FC-01`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SimulationCertificateDto {
+    /// Lowered canonical `ExecutionId` (`0x`-prefixed 32-byte hex).
+    pub execution_id: String,
+    /// Authenticated BLAKE3 `approval_digest` (`0x`-prefixed 32-byte hex).
+    pub approval_digest: String,
+    /// Pinned block reference against which REVM ran.
+    pub block_ref: BlockRefDto,
+    /// Canonical hash of the governing `RiskMandate`.
+    pub mandate_hash: String,
+    /// Certificate expiration Unix timestamp in seconds.
+    pub expires_at_unix_secs: u64,
+    /// Domain-separated BLAKE3 digest of the REVM execution outcome.
+    pub simulation_outcome_digest: String,
+}
+
+impl SimulationCertificateDto {
+    /// Converts a domain [`SimulationCertificate`].
+    #[must_use]
+    pub fn from_domain(cert: &SimulationCertificate) -> Self {
+        Self {
+            execution_id: format!("{:#x}", cert.execution_id),
+            approval_digest: format!("{:#x}", cert.approval_digest),
+            block_ref: BlockRefDto::from_domain(cert.block_ref),
+            mandate_hash: format!("{:#x}", cert.mandate_hash),
+            expires_at_unix_secs: cert.expires_at_unix_secs,
+            simulation_outcome_digest: format!("{:#x}", cert.simulation_outcome_digest),
+        }
+    }
+}
+
+/// Complete local REVM 42 [`SimulationReport`] DTO (`SPEC-03 §3.3`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SimulationReportDto {
+    /// Canonical JSON schema version (`"1.0.0"`).
+    pub schema_version: String,
+    /// Owning plan ID (`0x`-prefixed hex).
+    pub plan_id: String,
+    /// Simulated atomic bundle ID.
+    pub bundle_id: u32,
+    /// Pinned EIP-1898 block reference.
+    pub block_ref: BlockRefDto,
+    /// `true` iff top-level execution succeeded AND no Safe `ExecutionFromModuleFailure` fired.
+    pub success: bool,
+    /// Decoded revert reason when `success == false`.
+    pub revert_reason: Option<DecodedRevertDto>,
+    /// Observed account token balance deltas.
+    pub token_deltas: Vec<TokenDeltaWire>,
+    /// Observed ERC-20 allowance mutations.
+    pub approval_deltas: Vec<ApprovalDeltaWire>,
+    /// Post-simulation dual valuation (`onchain_mark` vs `swap_realizable`).
+    pub dual_valuation: DualValuationDto,
+    /// Exact gas and Base L1 DA / operator fee breakdown.
+    pub gas_breakdown: GasBreakdownDto,
+    /// Decoded emitted events.
+    pub decoded_events: Vec<DecodedEventWire>,
+    /// Touched state summary.
+    pub state_diff_summary: StateDiffSummaryDto,
+    /// Scam/drain and invariant anomaly alerts.
+    pub risk_alerts: Vec<AnomalyAlertDto>,
+    /// Approval digest bound to lowered executable bytes.
+    pub approval_digest: String,
+    /// Present ONLY when simulation succeeded with zero blocking alerts.
+    pub certificate: Option<SimulationCertificateDto>,
+}
+
+impl SimulationReportDto {
+    /// Converts a domain [`SimulationReport`].
+    #[must_use]
+    pub fn from_domain(rep: &SimulationReport) -> Self {
+        Self {
+            schema_version: String::from(rep.schema_version.as_str()),
+            plan_id: format!("{:#x}", rep.plan_id.0),
+            bundle_id: rep.bundle_id,
+            block_ref: BlockRefDto::from_domain(rep.block_ref),
+            success: rep.success,
+            revert_reason: rep
+                .revert_reason
+                .as_ref()
+                .map(DecodedRevertDto::from_domain),
+            token_deltas: rep
+                .token_deltas
+                .iter()
+                .map(TokenDeltaWire::from_domain)
+                .collect(),
+            approval_deltas: rep
+                .approval_deltas
+                .iter()
+                .map(ApprovalDeltaWire::from_domain)
+                .collect(),
+            dual_valuation: DualValuationDto::from_domain(&rep.dual_valuation),
+            gas_breakdown: GasBreakdownDto::from_domain(&rep.gas_breakdown),
+            decoded_events: rep
+                .decoded_events
+                .iter()
+                .map(DecodedEventWire::from_domain)
+                .collect(),
+            state_diff_summary: StateDiffSummaryDto::from_domain(&rep.state_diff_summary),
+            risk_alerts: rep
+                .risk_alerts
+                .iter()
+                .map(AnomalyAlertDto::from_domain)
+                .collect(),
+            approval_digest: format!("{:#x}", rep.approval_digest),
+            certificate: rep
+                .certificate
+                .as_ref()
+                .map(SimulationCertificateDto::from_domain),
+        }
+    }
+}
+
+/// Summary pointer linking an atomic bundle to its simulation status.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct BundleSimulationRefDto {
+    /// Bundle identifier.
+    pub bundle_id: u32,
+    /// Lowered `ExecutionId` digest (`0x`-prefixed hex).
+    pub execution_id: String,
+    /// `true` iff simulation succeeded with zero blocking alerts.
+    pub passed: bool,
+}
+
+impl BundleSimulationRefDto {
+    /// Converts a domain [`BundleSimulationRef`].
+    #[must_use]
+    pub fn from_domain(r: &BundleSimulationRef) -> Self {
+        Self {
+            bundle_id: r.bundle_id,
+            execution_id: format!("{:#x}", r.execution_id),
+            passed: r.passed,
+        }
+    }
+}
+
+/// Concrete atomic onchain bundle inside [`ExecutionDagDto`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AtomicBundleDto {
+    /// Bundle ID.
+    pub bundle_id: u32,
+    /// Immutable lowered `ExecutionId` (`0x`-prefixed hex).
+    pub execution_id: String,
+    /// Execution wave (`0` = pre-async, `1+` = post-async).
+    pub wave: u16,
+    /// Target chain slug.
+    pub chain: String,
+    /// Concrete lowering backend (`"weiroll"`, `"makina:..."`, `"multicall3"`, `"raw_calldata"`).
+    pub target: String,
+    /// Originating sender EIP-55 address.
+    pub sender: String,
+    /// Target executor contract (or EOA) EIP-55 address.
+    pub executor: String,
+    /// Ordered member DAG node indices.
+    pub node_indices: Vec<u32>,
+    /// Upstream async boundary IDs required before this bundle may execute (`FC-07`).
+    pub required_boundaries: Vec<u32>,
+    /// BLAKE3 hash of exact lowered calldata bytes (`0x`-prefixed hex).
+    pub calldata_hash: String,
+    /// Approval digest presented to operator (`0x`-prefixed hex).
+    pub approval_digest: String,
+    /// Attached local REVM simulation report (when simulated).
+    pub simulation: Option<SimulationReportDto>,
+}
+
+impl AtomicBundleDto {
+    /// Converts a domain [`AtomicBundle`].
+    #[must_use]
+    pub fn from_domain(b: &AtomicBundle) -> Self {
+        Self {
+            bundle_id: b.bundle_id,
+            execution_id: format!("{:#x}", b.execution_id),
+            wave: b.wave,
+            chain: String::from(b.chain.slug()),
+            target: execution_target_label(b.target),
+            sender: b.sender.to_checksum(None),
+            executor: b.executor.to_checksum(None),
+            node_indices: b.node_indices.iter().map(|i| i.0).collect(),
+            required_boundaries: b.required_boundaries.iter().map(|i| i.0).collect(),
+            calldata_hash: format!("{:#x}", b.calldata_hash),
+            approval_digest: format!("{:#x}", b.approval_digest),
+            simulation: b.simulation.as_ref().map(SimulationReportDto::from_domain),
+        }
+    }
+}
+
+/// Complete multi-position execution DAG DTO (`SPEC-02 §5`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ExecutionDagDto {
+    /// Ordered flow nodes.
+    pub nodes: Vec<FlowNodeDto>,
+    /// Dependency and token-flow edges.
+    pub edges: Vec<FlowEdgeDto>,
+    /// Atomic execution bundles grouped by wave & chain.
+    pub atomic_bundles: Vec<AtomicBundleDto>,
+    /// Cross-chain async settlement boundaries (`FC-07`).
+    pub async_boundaries: Vec<AsyncBoundaryDto>,
+}
+
+impl ExecutionDagDto {
+    /// Converts a domain [`ExecutionDag`].
+    #[must_use]
+    pub fn from_domain(dag: &ExecutionDag) -> Self {
+        Self {
+            nodes: dag.nodes.iter().map(FlowNodeDto::from_domain).collect(),
+            edges: dag.edges.iter().map(FlowEdgeDto::from_domain).collect(),
+            atomic_bundles: dag
+                .atomic_bundles
+                .iter()
+                .map(AtomicBundleDto::from_domain)
+                .collect(),
+            async_boundaries: dag
+                .async_boundaries
+                .iter()
+                .map(AsyncBoundaryDto::from_domain)
+                .collect(),
+        }
+    }
+}
+
+/// Request payload for `POST /v1/plan`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlanRequest {
+    /// Logical HCL filename (defaults to `"strategy.hcl"`).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// UTF-8 strategy HCL source text.
+    pub source: String,
+    /// Optional input variable bindings.
+    #[serde(default)]
+    pub input_bindings: BTreeMap<String, String>,
+    /// Optional execution backend override (`"weiroll"`, `"multicall3"`, `"raw_calldata"`, `"makina:core_v2"`).
+    #[serde(default)]
+    pub backend: Option<String>,
+    /// Optional cross-chain async execution strategy (`"parallel_pre_async"` default or `"sequential_source_first"`).
+    #[serde(default)]
+    pub async_strategy: Option<String>,
+    /// Optional originating sender EIP-55 address override.
+    #[serde(default)]
+    pub sender: Option<String>,
+    /// Optional target executor EIP-55 address override.
+    #[serde(default)]
+    pub executor: Option<String>,
+}
+
+/// Complete response payload for `POST /v1/plan`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PlanApiResponse {
+    /// Canonical JSON schema version (`"1.0.0"`).
+    pub schema_version: String,
+    /// Content-addressed `PlanId` (`0x`-prefixed hex).
+    pub plan_id: String,
+    /// Canonical Stage-1 `ProgramId` (`0x`-prefixed hex).
+    pub program_id: String,
+    /// Active cross-chain async execution strategy (`"parallel_pre_async"` or `"sequential_source_first"`).
+    pub async_strategy: String,
+    /// Portfolio accounting denominator currency.
+    pub base_currency: String,
+    /// Total execution waves (`1` for single-chain, `>= 2` for cross-chain `FC-07`).
+    pub wave_count: u16,
+    /// Multi-position execution DAG with atomic bundles & async boundaries.
+    pub dag: ExecutionDagDto,
+    /// 5-pass optimization telemetry summary.
+    pub optimization_summary: OptimizationSummaryDto,
+    /// Per-bundle simulation references.
+    pub simulations: Vec<BundleSimulationRefDto>,
+    /// Compiler & planner diagnostics.
+    pub diagnostics: DiagnosticEnvelopeDto,
+    /// Dual-valuation preview prior to local REVM certification.
+    pub dual_valuation_preview: DualValuationDto,
+    /// `false` until local REVM simulation certifies every bundle and explicit operator approval is bound.
+    pub can_approve: bool,
+}
+
+impl PlanApiResponse {
+    /// Converts a domain [`PlanResponse`] + `program_id` + preview dual valuation.
+    #[must_use]
+    pub fn from_domain(
+        plan: &PlanResponse,
+        program_id: hpm_domain::ProgramId,
+        dual_valuation_preview: DualValuationDto,
+        source: Option<&str>,
+    ) -> Self {
+        let max_wave = plan
+            .dag
+            .atomic_bundles
+            .iter()
+            .map(|b| b.wave)
+            .max()
+            .unwrap_or(0);
+        let wave_count = if plan.dag.atomic_bundles.is_empty() {
+            0
+        } else {
+            max_wave.saturating_add(1)
+        };
+        Self {
+            schema_version: String::from(plan.schema_version.as_str()),
+            plan_id: format!("{:#x}", plan.plan_id.0),
+            program_id: format!("{:#x}", program_id.0),
+            async_strategy: String::from(async_strategy_str(plan.async_strategy)),
+            base_currency: format!("{}", plan.base_currency),
+            wave_count,
+            dag: ExecutionDagDto::from_domain(&plan.dag),
+            optimization_summary: OptimizationSummaryDto::from_domain(&plan.optimization_summary),
+            simulations: plan
+                .simulations
+                .iter()
+                .map(BundleSimulationRefDto::from_domain)
+                .collect(),
+            diagnostics: DiagnosticEnvelopeDto::from_domain(&plan.diagnostics, source),
+            dual_valuation_preview,
+            can_approve: plan.can_approve,
+        }
+    }
+}
+
+/// Terminal `HpmPostConditionGuard` commitment & pin receipt (`FC-10`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GuardPinReceiptDto {
+    /// Guard contract EIP-55 address.
+    pub guard_address: String,
+    /// Terminal call index enforced inside the atomic bundle.
+    pub mandatory_guard_call_index: u32,
+    /// Canonical BLAKE3 digest over guard calldata checks.
+    pub checks_digest: String,
+    /// Number of minimum output / balance floor checks pinned.
+    pub min_output_check_count: u32,
+    /// Number of lending health-factor checks pinned.
+    pub health_check_count: u32,
+    /// Number of contract runtime codehash checks pinned.
+    pub codehash_pin_count: u32,
+    /// Guard enforcement status (`"enforced_verified"`, `"failed_revert"`, `"not_applicable_readonly"`).
+    pub status: String,
+}
+
+/// Request payload for `POST /v1/simulate`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SimulateRequest {
+    /// Optional cached `plan_id` from a prior `POST /v1/plan` call.
+    #[serde(default)]
+    pub plan_id: Option<String>,
+    /// Optional HCL strategy source text to compile, lower, and simulate directly.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Logical HCL path for diagnostics.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Optional HCL `input` variable bindings (`key -> value` string overrides).
+    ///
+    /// When simulating by `plan_id`, omitting `input_bindings` reuses the bindings cached
+    /// by `POST /v1/plan`; supplying conflicting bindings fails closed with `400 HPM-E1003`.
+    #[serde(default)]
+    pub input_bindings: BTreeMap<String, String>,
+    /// Target chain override (`"mainnet"` or `"base"`, defaults to `"base"`).
+    #[serde(default)]
+    pub chain: Option<String>,
+    /// Optional originating sender EIP-55 address.
+    #[serde(default)]
+    pub sender: Option<String>,
+    /// Optional sender nonce (defaults to `0`).
+    #[serde(default)]
+    pub nonce: Option<u64>,
+    /// Optional certificate validity window in seconds (defaults to `120`, max `600`).
+    #[serde(default)]
+    pub validity_secs: Option<u64>,
+    /// Optional max slippage cap in basis points (may tighten, never loosen, the governing
+    /// runtime and HCL `risk_mandate` limit).
+    #[serde(default)]
+    pub max_slippage_bps: Option<u16>,
+    /// Optional max drain loss block cap in basis points (may tighten, never loosen, the
+    /// governing runtime and HCL `risk_mandate` limit).
+    #[serde(default)]
+    pub max_drain_bps: Option<u16>,
+    /// Optional explicit lowering backend (`"multicall3"`; unsupported backends fail closed!).
+    #[serde(default)]
+    pub backend: Option<String>,
+    /// Optional explicit onchain `HpmPostConditionGuard` contract address (`0x...`) verified
+    /// against `CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH` on live fork simulations (`FC-10`).
+    #[serde(default)]
+    pub guard_address: Option<String>,
+    /// Optional loopback JSON-RPC URL override (strictly gated by `RpcOverridePolicy` + loopback-only SSRF check).
+    #[serde(default)]
+    pub rpc_url: Option<String>,
+}
+
+/// Complete response payload for `POST /v1/simulate`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "wire-schema DTO exposes explicit guard_verified_onchain, can_approve, and signable booleans per SPEC-09 & Blocker 1"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SimulateResponse {
+    /// Canonical JSON schema version (`"1.0.0"`).
+    pub schema_version: String,
+    /// Content-addressed `PlanId` (`0x`-prefixed hex).
+    pub plan_id: String,
+    /// Immutable lowered `ExecutionId` (`0x`-prefixed hex, distinct from `ProgramId`!).
+    pub execution_id: String,
+    /// Cryptographically bound `approval_digest` (`0x`-prefixed hex).
+    pub approval_digest: String,
+    /// Last 6 hex characters of `approval_digest` for Tier-2 confirmation verification (`SPEC-09 §3.3`).
+    pub approval_digest_suffix: String,
+    /// Confirmation tier (`"tier_1_clean"`, `"tier_2_caution_digest"`, `"blocked_hazard"`).
+    pub confirmation_tier: String,
+    /// Execution environment mode (`"live_fork"` or `"offline_witness"`).
+    pub simulation_mode: String,
+    /// `true` ONLY when `HpmPostConditionGuard` bytecode was verified onchain at the pinned live
+    /// fork block against `CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH` (`FC-10`).
+    pub guard_verified_onchain: bool,
+    /// `true` iff simulation succeeded with zero blocking alerts and a valid certificate was minted.
+    pub can_approve: bool,
+    /// Strictly fail-closed signing eligibility (`true` ONLY when `simulation_mode == "live_fork"`,
+    /// `guard_verified_onchain == true`, AND `can_approve == true`!).
+    pub signable: bool,
+    /// Full local REVM 42 simulation report.
+    pub report: SimulationReportDto,
+    /// Cryptographically bound simulation certificate (`None` if simulation reverted or blocked).
+    pub certificate: Option<SimulationCertificateDto>,
+    /// Authoritative dual valuation (`onchain_mark` vs `swap_realizable`).
+    pub dual_valuation: DualValuationDto,
+    /// Deduplicated `FC-09` Claim Graph NAV summary.
+    pub claim_graph: ClaimGraphSummaryDto,
+    /// Terminal `HpmPostConditionGuard` pin receipts (`FC-10`).
+    pub guard_pin_receipts: Vec<GuardPinReceiptDto>,
+    /// Unsigned EIP-1559 transaction preview bound to `execution_id`.
+    pub unsigned_tx_count: usize,
+}
+
+// ============================================================================
+// GET /v1/review/latest DTOs
+// ============================================================================
+
+/// Read-only live review snapshot returned by `GET /v1/review/latest`.
+///
+/// Scoped strictly to the authenticated `X-HPM-Session` slot (`Major 1`). Returns
+/// `{ "status": "empty", "passed": false, "signable": false, "plan": null, "simulation": null, ... }`
+/// with HTTP `200` when no strategy has been simulated yet in this session. Updated atomically
+/// whenever `POST /v1/simulate` finishes, strictly fail-closed:
+/// - Offline-witness simulations ALWAYS report `signable = false` and `guard_verified_onchain = false`.
+/// - Blocked or reverted simulations ALWAYS report `status = "blocked"`, `passed = false`,
+///   `signable = false`, and are NEVER cached as executable.
+/// - Expired `SimulationCertificate`s report `status = "expired"`, `signable = false` against the
+///   authoritative server clock (`server_unix_secs`).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "wire-schema DTO exposes explicit passed, signable, and guard_verified_onchain booleans per SPEC-09 & Blocker 1"
+)]
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LatestReviewResponse {
+    /// Canonical JSON schema version (`"1.0.0"`).
+    pub schema_version: String,
+    /// Review lifecycle status: `"empty"`, `"ready"`, `"preview_offline"`, `"blocked"`, or `"expired"`.
+    pub status: String,
+    /// Strictly fail-closed simulation pass flag (`true` ONLY when REVM succeeded with zero
+    /// blocking alerts and minted an authenticated `SimulationCertificate`).
+    pub passed: bool,
+    /// Strictly fail-closed signing eligibility (`true` ONLY when `passed == true`,
+    /// `simulation_mode == Some("live_fork")`, `guard_verified_onchain == true`, AND the
+    /// `SimulationCertificate` is unexpired against `server_unix_secs`).
+    pub signable: bool,
+    /// Execution environment mode (`Some("live_fork")` or `Some("offline_witness")`, `None` when empty).
+    pub simulation_mode: Option<String>,
+    /// `true` ONLY when `HpmPostConditionGuard` was verified onchain at the live fork block.
+    pub guard_verified_onchain: bool,
+    /// Authoritative server Unix timestamp (seconds) at read time for live certificate countdowns.
+    pub server_unix_secs: u64,
+    /// Latest simulated Flow DAG plan (`None` when `status == "empty"`).
+    #[schema(value_type = Option<PlanApiResponse>)]
+    pub plan: Option<Arc<PlanApiResponse>>,
+    /// Latest local REVM simulation result with `SimulationCertificate`, `DualValuation`,
+    /// `ClaimGraphSummaryDto`, `GuardPinReceiptDto`, and `simulation_mode` (`None` when
+    /// `status == "empty"`).
+    #[schema(value_type = Option<SimulateResponse>)]
+    pub simulation: Option<Arc<SimulateResponse>>,
+    /// Unix epoch milliseconds when this review snapshot was recorded (`None` when `"empty"`).
+    pub recorded_at_unix_ms: Option<u64>,
+}
+
+// ============================================================================
+// POST /v1/diff DTOs
+// ============================================================================
+
+/// Single observed onchain position supplied to `POST /v1/diff` (or loaded from live snapshot).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedPositionInput {
+    /// Logical position identifier.
+    pub position_id: String,
+    /// Chain slug.
+    pub chain: String,
+    /// Protocol slug.
+    pub protocol: String,
+    /// Receipt asset identifier (`"<chain_id>:<address>"` or `"<chain_id>:native"`).
+    pub receipt_asset: String,
+    /// Observed exact smallest-unit receipt balance string.
+    pub receipt_amount_raw: String,
+    /// Optional base-currency valuation raw integer string.
+    #[serde(default)]
+    pub base_value_raw: Option<String>,
+}
+
+/// Request payload for `POST /v1/diff`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DiffRequest {
+    /// Logical HCL filename.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Target desired-state HCL source.
+    pub source: String,
+    /// Optional input variable bindings.
+    #[serde(default)]
+    pub input_bindings: BTreeMap<String, String>,
+    /// Optional explicit observed live positions (defaults to server's active portfolio snapshot).
+    #[serde(default)]
+    pub observed_positions: Option<Vec<ObservedPositionInput>>,
+}
+
+/// Single Terraform-style position diff entry (`+ deposit`, `~ update`, `- withdraw`, `= unchanged`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PositionDiffEntryDto {
+    /// Logical position identifier.
+    pub position_id: String,
+    /// Change symbol (`"+"`, `"~"`, `"-"`, `"="`).
+    pub symbol: String,
+    /// Change classification (`"create"`, `"increase"`, `"decrease"`, `"destroy"`, `"unchanged"`).
+    pub change_kind: String,
+    /// Chain slug.
+    pub chain: String,
+    /// Protocol slug.
+    pub protocol: String,
+    /// Receipt asset identifier.
+    pub receipt_asset: String,
+    /// Observed onchain amount raw integer string.
+    pub observed_raw: String,
+    /// Target desired amount raw integer string.
+    pub desired_raw: String,
+    /// Signed delta raw integer string (`desired - observed`).
+    pub delta_raw_signed: String,
+}
+
+/// Response payload for `POST /v1/diff`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DiffResponse {
+    /// Canonical JSON schema version (`"1.0.0"`).
+    pub schema_version: String,
+    /// Compiled target `ProgramId` (`0x`-prefixed hex).
+    pub program_id: String,
+    /// Count of positions to create (`+`).
+    pub to_create: usize,
+    /// Count of positions to update (`~`).
+    pub to_update: usize,
+    /// Count of positions to destroy/withdraw (`-`).
+    pub to_destroy: usize,
+    /// Count of unchanged positions (`=`).
+    pub unchanged: usize,
+    /// Ordered Terraform-style position deltas.
+    pub entries: Vec<PositionDiffEntryDto>,
+    /// Compiler diagnostics.
+    pub diagnostics: DiagnosticEnvelopeDto,
+}
+
+// ============================================================================
+// POST /v1/execute DTOs (STRICT ZERO KEY CUSTODY — INV-CLI-06)
+// ============================================================================
+
+/// Strictly zero-custody execution payload assembly request (`POST /v1/execute`).
+///
+/// **INV-CLI-06:** This endpoint NEVER accepts private keys, mnemonics, seeds, or keystore
+/// passphrases. Any request containing secret material fields is rejected fail-closed with HTTP
+/// `400` (`HPM-E5005`). Returns strictly unsigned EIP-1559 transaction payloads for offline /
+/// hardware / EIP-1193 / CLI `hpm-exec` signing!
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExecuteRequest {
+    /// Lowered bundle `ExecutionId` (`0x`-prefixed 32-byte hex).
+    pub execution_id: String,
+    /// Operator-confirmed `approval_digest` (`0x`-prefixed 32-byte hex).
+    pub approval_digest: String,
+    /// Cryptographically bound, unexpired `SimulationCertificate` from `POST /v1/simulate`.
+    pub certificate: SimulationCertificateDto,
+    /// Mandatory 6-hex-character `approval_digest` suffix confirmation when the execution is
+    /// classified as `tier_2_caution_digest` (`N-B1` / `SPEC-09 §3.3`).
+    #[serde(default)]
+    pub digest_confirmation_suffix: Option<String>,
+}
+
+/// Unsigned EIP-1559 transaction payload ready for offline, hardware, EIP-1193, or CLI signing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct UnsignedEip1559TxDto {
+    /// Zero-based transaction index inside the atomic bundle.
+    pub tx_index: u32,
+    /// Numeric EVM chain ID (`1` = Mainnet, `8453` = Base, etc.).
+    pub chain_id: u64,
+    /// Canonical chain slug.
+    pub chain: String,
+    /// Originating sender EIP-55 address.
+    pub from: String,
+    /// Target contract/EOA EIP-55 address.
+    pub to: String,
+    /// Sender nonce.
+    pub nonce: u64,
+    /// Native ETH value in wei (base-10 string).
+    pub value_wei: String,
+    /// EIP-1559 max fee per gas in wei (base-10 string).
+    pub max_fee_per_gas_wei: String,
+    /// EIP-1559 max priority fee per gas in wei (base-10 string).
+    pub max_priority_fee_per_gas_wei: String,
+    /// Gas limit.
+    pub gas_limit: u64,
+    /// Exact lowered calldata bytes (`0x`-prefixed hex).
+    pub data_hex: String,
+    /// BLAKE3 hash of `data_hex` matching the simulated bundle (`FC-01`).
+    pub calldata_blake3: String,
+}
+
+/// Cryptographic binding verification metadata returned by `POST /v1/execute`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ApprovalVerificationMetadataDto {
+    /// Always `true` on `200 OK`: `SimulationCertificate::verify_authenticated_binding` passed.
+    pub verified_binding: bool,
+    /// Custody enforcement mode (`"unsigned_client_side_only"`).
+    pub custody_mode: String,
+    /// Verified `ExecutionId` (`0x`-prefixed hex).
+    pub execution_id: String,
+    /// Verified `approval_digest` (`0x`-prefixed hex).
+    pub approval_digest: String,
+    /// Certificate expiration Unix timestamp in seconds.
+    pub certificate_expires_at_unix_secs: u64,
+    /// Remaining validity window in seconds at verification time.
+    pub remaining_validity_secs: u64,
+    /// Pinned block height from the verified certificate.
+    pub pinned_block_number: u64,
+    /// Pinned block hash (`0x`-prefixed hex).
+    pub pinned_block_hash: String,
+}
+
+/// Strictly unsigned EIP-1559 payload response for `POST /v1/execute` (`INV-CLI-06`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ExecuteUnsignedResponse {
+    /// Canonical JSON schema version (`"1.0.0"`).
+    pub schema_version: String,
+    /// Approval & certificate verification proof metadata.
+    pub verification: ApprovalVerificationMetadataDto,
+    /// Ordered strictly unsigned EIP-1559 transaction payloads (NEVER signed server-side!).
+    pub unsigned_transactions: Vec<UnsignedEip1559TxDto>,
+    /// Operator signing guidance for hardware wallet / EIP-1193 / CLI `hpm execute`.
+    pub signing_instructions: String,
+}
+
+// ============================================================================
+// GET /v1/protocols DTOs (ADR-025 35-Module HCL Protocol Registry)
+// ============================================================================
+
+/// Single content-addressed `.hcl` module entry in `GET /v1/protocols` (`ADR-025`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ProtocolModuleDto {
+    /// Unique stable module identifier (e.g., `"protocol_pendle_v4"`).
+    pub id: String,
+    /// Module classification (`"archetype"`, `"protocol"`, `"catalog"`).
+    pub kind: String,
+    /// Canonical forward-slash workspace-relative path (e.g., `"protocols/pendle_v4/protocol.hcl"`).
+    pub path: String,
+    /// Semantic version string (`"1.0.0"`).
+    pub version: String,
+    /// Lowercase 64-hex SHA-256 content digest.
+    pub sha256: String,
+    /// Upstream module paths this module imports (`depends_on` DAG edges).
+    pub depends_on: Vec<String>,
+    /// Protocol slugs declared inside this module.
+    pub protocols: Vec<String>,
+    /// Copyable HCL `module "..." { ... }` import snippet pinned to exact `sha256`.
+    pub import_snippet: String,
+}
+
+impl ProtocolModuleDto {
+    /// Converts a `hpm_protocols::ProtocolModuleEntry`.
+    #[must_use]
+    pub fn from_entry(entry: &ProtocolModuleEntry) -> Self {
+        let kind_str = match entry.kind {
+            ProtocolModuleKind::Archetype => "archetype",
+            ProtocolModuleKind::Protocol => "protocol",
+            ProtocolModuleKind::Catalog => "catalog",
+        };
+        let label = entry
+            .protocols
+            .first()
+            .map_or(entry.id.as_str(), String::as_str);
+        let import_snippet = format!(
+            "module \"{label}\" {{\n  source  = \"{}\"\n  version = \"{}\"\n  sha256  = \"sha256:{}\"\n}}",
+            entry.path, entry.version, entry.sha256
+        );
+        Self {
+            id: String::from(entry.id.as_str()),
+            kind: String::from(kind_str),
+            path: String::from(entry.path.as_str()),
+            version: String::from(entry.version.as_str()),
+            sha256: String::from(entry.sha256.as_str()),
+            depends_on: entry
+                .depends_on
+                .iter()
+                .map(|d| String::from(d.as_str()))
+                .collect(),
+            protocols: entry
+                .protocols
+                .iter()
+                .map(|p| String::from(p.as_str()))
+                .collect(),
+            import_snippet,
+        }
+    }
+}
+
+/// Directed edge in the `ADR-025` module dependency DAG.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ModuleDagEdgeDto {
+    /// Dependent module path.
+    pub from_path: String,
+    /// Upstream dependency module path.
+    pub to_path: String,
+}
+
+/// Verified contract binding entry exposed in `GET /v1/protocols`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct VerifiedContractBindingDto {
+    /// Manifest contract ID (e.g., `"pendle_market_factory_v6_base"`).
+    pub id: String,
+    /// Protocol family slug.
+    pub protocol: String,
+    /// Protocol version.
+    pub version: String,
+    /// Integration tier (`1..=3`).
+    pub tier: u8,
+    /// Chain ID (`1`, `8453`, `10`, `42161`).
+    pub chain_id: u64,
+    /// EIP-55 checksummed contract address.
+    pub address: String,
+    /// Pinned runtime bytecode `keccak256` (`0x`-prefixed hex).
+    pub codehash: String,
+    /// Proxy delegation kind.
+    pub proxy_kind: String,
+    /// Relative verified JSON ABI path.
+    pub abi_path: String,
+}
+
+/// Complete `ADR-025` protocol catalog response (`GET /v1/protocols`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ProtocolCatalogResponse {
+    /// Canonical JSON schema version (`"1.0.0"`).
+    pub schema_version: String,
+    /// Total verified `.hcl` modules (`35`).
+    pub module_count: usize,
+    /// Archetype module count (`13`).
+    pub archetype_count: usize,
+    /// Concrete protocol module count (`21`).
+    pub protocol_module_count: usize,
+    /// Aggregate catalog module count (`1`).
+    pub catalog_module_count: usize,
+    /// Total distinct declared protocol slugs (`58+`).
+    pub protocol_count: usize,
+    /// Total verified contract bindings compiled across all `.hcl` modules (`130+`).
+    pub verified_contract_bindings_count: usize,
+    /// Manifest contract count loaded in `ContractRegistry` (`118`).
+    pub manifest_contracts_count: usize,
+    /// All content-addressed `.hcl` modules in deterministic path order.
+    pub modules: Vec<ProtocolModuleDto>,
+    /// Sorted list of all declared protocol slugs.
+    pub protocols: Vec<String>,
+    /// Acyclic `depends_on` module dependency DAG edges.
+    pub depends_on_dag: Vec<ModuleDagEdgeDto>,
+    /// Verified contract bindings loaded from `contracts/manifest.toml`.
+    pub contract_bindings: Vec<VerifiedContractBindingDto>,
+}
+
+// ============================================================================
+// GET /v1/sagas & GET /v1/sagas/{saga_id} DTOs (CrossChainSagaStore)
+// ============================================================================
+
+/// Cross-chain saga inspection record DTO (`CrossChainSagaStore`, `FC-07`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SagaRecordDto {
+    /// Durable record schema version.
+    pub schema_version: u32,
+    /// Unique 32-byte saga identifier (`0x`-prefixed hex).
+    pub saga_id: String,
+    /// Associated execution DAG async boundary ID.
+    pub boundary_id: u32,
+    /// Bridge protocol slug.
+    pub protocol: String,
+    /// Cross-chain async execution strategy (`"parallel_pre_async"` or `"sequential_source_first"`).
+    pub async_strategy: String,
+    /// Current durable saga state (`"created"`, `"source_confirmed"`, `"credit_reserved"`, `"post_async_approved"`, `"settled"`, etc.).
+    pub state: String,
+    /// Source chain slug.
+    pub src_chain: String,
+    /// Destination chain slug.
+    pub dst_chain: String,
+    /// Source sender EIP-55 address.
+    pub sender: String,
+    /// Destination recipient EIP-55 address.
+    pub recipient: String,
+    /// Expected destination asset identifier.
+    pub expected_dst_asset: String,
+    /// Input amount raw integer string.
+    pub amount_in_raw: String,
+    /// Minimum acceptable destination output raw integer string.
+    pub min_amount_out_raw: String,
+    /// Verified finalized delivered amount raw integer string (once reserved).
+    pub verified_delivered_amount_raw: Option<String>,
+    /// Source transaction hash (`0x`-prefixed hex) when broadcast.
+    pub source_tx_hash: Option<String>,
+    /// Finalized destination block number when credit reserved.
+    pub dst_block_number: Option<u64>,
+    /// Finalized destination block hash (`0x`-prefixed hex) when credit reserved.
+    pub dst_block_hash: Option<String>,
+    /// Fill deadline Unix timestamp in seconds.
+    pub fill_deadline_unix_secs: u64,
+    /// Relayer SLA timeout Unix timestamp in seconds.
+    pub sla_timeout_unix_secs: u64,
+    /// Active post-async approval version (`None` until `FC-07` fresh re-sim + approval).
+    pub post_async_approval_version: Option<u32>,
+    /// `true` iff saga is in a terminal or custody-safe state.
+    pub is_terminal_or_custody_safe: bool,
+}
+
+impl SagaRecordDto {
+    /// Converts a `hpm_bridge::SagaRecord`.
+    #[must_use]
+    pub fn from_bridge(rec: &SagaRecord) -> Self {
+        Self {
+            schema_version: rec.schema_version,
+            saga_id: format!("{:#x}", rec.saga_id),
+            boundary_id: rec.boundary_id.0,
+            protocol: format!("{:?}", rec.protocol),
+            async_strategy: String::from(async_strategy_str(rec.strategy)),
+            state: saga_state_snake(rec.state),
+            src_chain: String::from(rec.src_chain.slug()),
+            dst_chain: String::from(rec.dst_chain.slug()),
+            sender: rec.sender.to_checksum(None),
+            recipient: rec.recipient.to_checksum(None),
+            expected_dst_asset: format!("{}", rec.expected_dst_asset),
+            amount_in_raw: format!("{}", rec.amount_in),
+            min_amount_out_raw: format!("{}", rec.min_amount_out),
+            verified_delivered_amount_raw: (!rec.verified_delivered_amount.is_zero())
+                .then(|| format!("{}", rec.verified_delivered_amount)),
+            source_tx_hash: rec.source_tx_hash.map(|h| format!("{h:#x}")),
+            dst_block_number: rec.dst_block_number,
+            dst_block_hash: rec.dst_block_hash.map(|h| format!("{h:#x}")),
+            fill_deadline_unix_secs: rec.fill_deadline_unix_secs,
+            sla_timeout_unix_secs: rec.sla_timeout_unix_secs,
+            post_async_approval_version: rec.post_async_approval.map(|a| a.version),
+            is_terminal_or_custody_safe: rec.state.is_terminal_or_custody_safe(),
+        }
+    }
+}
+
+/// Response payload for `GET /v1/sagas`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SagaListResponse {
+    /// Canonical JSON schema version (`"1.0.0"`).
+    pub schema_version: String,
+    /// Whether a durable `redb` `CrossChainSagaStore` is attached.
+    pub store_configured: bool,
+    /// Active/recorded cross-chain sagas.
+    pub sagas: Vec<SagaRecordDto>,
+}
+
+// ============================================================================
+// POST /v1/analyze DTOs (100% General RPC-Only Historical Analytics, ADR-010)
+// ============================================================================
+
+/// Request payload for `POST /v1/analyze` (100% general for ANY arbitrary EVM address — ZERO
+/// hardcoded held-out addresses per `ADR-010`!).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AnalyzeRequest {
+    /// Arbitrary EVM wallet address (`0x`-prefixed EIP-55 or hex).
+    pub address: String,
+    /// Target EVM chain slug (`"mainnet"`, `"base"`, `"optimism"`, `"arbitrum"`).
+    pub chain: String,
+    /// Inclusive window start Unix timestamp in seconds.
+    pub from_unix_secs: u64,
+    /// Inclusive window end Unix timestamp in seconds.
+    pub to_unix_secs: u64,
+    /// Lower block bound for monotonic timestamp binary search.
+    #[serde(default)]
+    pub search_low_block: Option<u64>,
+    /// Upper block bound for monotonic timestamp binary search.
+    #[serde(default)]
+    pub search_high_block: Option<u64>,
+    /// Sampling cadence (`"hourly"`, `"daily"`, `"weekly"`, or `"interval:<secs>"`; default `"daily"`).
+    #[serde(default)]
+    pub interval: Option<String>,
+    /// Cost-basis lot relief method (`"fifo"`, `"weighted_average"`, `"specific_id"`; default `"fifo"`).
+    #[serde(default)]
+    pub cost_basis_method: Option<String>,
+    /// Optional base denominator asset (`"<chain_id>:<address>"` or `"USDC"` / `"ETH"`).
+    #[serde(default)]
+    pub base_currency: Option<String>,
+    /// Optional loopback-only RPC URL override when permitted by server `RpcOverridePolicy`.
+    #[serde(default)]
+    pub rpc_url: Option<String>,
+    /// Optional maximum staleness threshold in blocks (default `0`).
+    #[serde(default)]
+    pub max_stale_blocks: Option<u64>,
+}
+
+/// Summary metrics over a historical analytics window (`SPEC-04 §4.4`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct HistoricalPerformanceSummaryDto {
+    /// Starting portfolio NAV in smallest units of `base_currency` (`None` when unpriced).
+    pub start_nav_base_raw: Option<String>,
+    /// Ending portfolio NAV in smallest units of `base_currency` (`None` when unpriced).
+    pub end_nav_base_raw: Option<String>,
+    /// Sum of external capital inflows minus outflows.
+    pub net_external_cashflow_base_raw: String,
+    /// Cashflow-adjusted total `PnL` (`end_nav - start_nav - net_cf`).
+    pub total_pnl_base_raw: Option<String>,
+    /// Cumulative Time-Weighted Return in basis points.
+    pub cumulative_twr_bps: Option<i64>,
+    /// Cumulative Money-Weighted Return / XIRR in basis points.
+    pub cumulative_mwr_bps: Option<i64>,
+    /// Peak-to-trough max drawdown in basis points.
+    pub max_drawdown_bps: u32,
+}
+
+impl HistoricalPerformanceSummaryDto {
+    /// Converts a domain [`HistoricalPerformanceSummary`].
+    #[must_use]
+    pub fn from_domain(s: &HistoricalPerformanceSummary) -> Self {
+        Self {
+            start_nav_base_raw: s.start_nav_base_raw.as_deref().map(String::from),
+            end_nav_base_raw: s.end_nav_base_raw.as_deref().map(String::from),
+            net_external_cashflow_base_raw: String::from(s.net_external_cashflow_base_raw.as_str()),
+            total_pnl_base_raw: s.total_pnl_base_raw.as_deref().map(String::from),
+            cumulative_twr_bps: s.cumulative_twr_bps,
+            cumulative_mwr_bps: s.cumulative_mwr_bps,
+            max_drawdown_bps: s.max_drawdown_bps,
+        }
+    }
+}
+
+/// Single historical checkpoint row aligned 1:1 with `SPEC-04 §4.4` and RFC 4180 CSV export.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct HistoricalCheckpointRowDto {
+    /// Block Unix timestamp in seconds.
+    pub timestamp_unix_secs: u64,
+    /// Chain slug.
+    pub chain: String,
+    /// Block height.
+    pub block_number: u64,
+    /// Canonical block hash (`0x`-prefixed hex).
+    pub block_hash: String,
+    /// Optional logical position ID (`None` for portfolio aggregate row).
+    pub position_id: Option<String>,
+    /// Optional protocol slug.
+    pub protocol: Option<String>,
+    /// Optional nesting depth.
+    pub layer_depth: Option<u8>,
+    /// Onchain mark value raw integer string (`None` when unpriced — NEVER interpolated!).
+    pub onchain_mark_base_raw: Option<String>,
+    /// Realizable unwind value raw integer string.
+    pub swap_realizable_base_raw: Option<String>,
+    /// Exit friction spread in bps.
+    pub inefficiency_gap_bps: Option<u32>,
+    /// External cashflow occurring at this checkpoint.
+    pub external_cashflow_base_raw: String,
+    /// Principal cost basis.
+    pub principal_base_raw: String,
+    /// Native yield attribution.
+    pub native_yield_base_raw: String,
+    /// Swap fee attribution.
+    pub swap_fees_base_raw: String,
+    /// Incentive emissions attribution.
+    pub incentives_base_raw: String,
+    /// Protocol fee attribution.
+    pub protocol_fees_base_raw: String,
+    /// Gas fee attribution.
+    pub gas_fees_base_raw: String,
+    /// Realized `PnL`.
+    pub realized_pnl_base_raw: String,
+    /// Unrealized `PnL`.
+    pub unrealized_pnl_base_raw: String,
+    /// Cumulative TWR in bps.
+    pub cumulative_twr_bps: Option<i64>,
+    /// Cumulative MWR in bps.
+    pub cumulative_mwr_bps: Option<i64>,
+    /// Completeness (`"complete"`, `"partial"`, `"unavailable"`).
+    pub completeness: String,
+}
+
+impl HistoricalCheckpointRowDto {
+    /// Converts a domain [`HistoricalCheckpointRow`].
+    #[must_use]
+    pub fn from_domain(row: &HistoricalCheckpointRow) -> Self {
+        Self {
+            timestamp_unix_secs: row.timestamp_unix_secs,
+            chain: String::from(row.chain.slug()),
+            block_number: row.block_number,
+            block_hash: format!("{:#x}", row.block_hash),
+            position_id: row.position_id.as_ref().map(|p| String::from(p.as_str())),
+            protocol: row.protocol.as_deref().map(String::from),
+            layer_depth: row.layer_depth,
+            onchain_mark_base_raw: row.onchain_mark_base_raw.as_deref().map(String::from),
+            swap_realizable_base_raw: row.swap_realizable_base_raw.as_deref().map(String::from),
+            inefficiency_gap_bps: row.inefficiency_gap_bps,
+            external_cashflow_base_raw: String::from(row.external_cashflow_base_raw.as_str()),
+            principal_base_raw: String::from(row.principal_base_raw.as_str()),
+            native_yield_base_raw: String::from(row.native_yield_base_raw.as_str()),
+            swap_fees_base_raw: String::from(row.swap_fees_base_raw.as_str()),
+            incentives_base_raw: String::from(row.incentives_base_raw.as_str()),
+            protocol_fees_base_raw: String::from(row.protocol_fees_base_raw.as_str()),
+            gas_fees_base_raw: String::from(row.gas_fees_base_raw.as_str()),
+            realized_pnl_base_raw: String::from(row.realized_pnl_base_raw.as_str()),
+            unrealized_pnl_base_raw: String::from(row.unrealized_pnl_base_raw.as_str()),
+            cumulative_twr_bps: row.cumulative_twr_bps,
+            cumulative_mwr_bps: row.cumulative_mwr_bps,
+            completeness: String::from(completeness_str(row.completeness)),
+        }
+    }
+}
+
+/// Canonical `HistoricalAnalyticsExport` DTO (`SPEC-04 §4.4`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct HistoricalAnalyticsExportDto {
+    /// Canonical schema version (`"1.0.0"`).
+    pub schema_version: String,
+    /// Analyzed EIP-55 EVM wallet address.
+    pub address: String,
+    /// Base denominator currency.
+    pub base_currency: String,
+    /// Cost-basis method (`"fifo"`, `"weighted_average"`, `"specific_id"`).
+    pub cost_basis_method: String,
+    /// Inclusive window start Unix timestamp in seconds.
+    pub from_unix_secs: u64,
+    /// Inclusive window end Unix timestamp in seconds.
+    pub to_unix_secs: u64,
+    /// Window performance summary (TWR, MWR, max drawdown, cashflow-adjusted `PnL`).
+    pub summary: HistoricalPerformanceSummaryDto,
+    /// Ordered checkpoint series.
+    pub series: Vec<HistoricalCheckpointRowDto>,
+}
+
+impl HistoricalAnalyticsExportDto {
+    /// Converts a domain [`HistoricalAnalyticsExport`].
+    #[must_use]
+    pub fn from_domain(exp: &HistoricalAnalyticsExport) -> Self {
+        Self {
+            schema_version: String::from(exp.schema_version.as_str()),
+            address: exp.address.to_checksum(None),
+            base_currency: format!("{}", exp.base_currency),
+            cost_basis_method: String::from(cost_basis_str(exp.cost_basis_method)),
+            from_unix_secs: exp.from_unix_secs,
+            to_unix_secs: exp.to_unix_secs,
+            summary: HistoricalPerformanceSummaryDto::from_domain(&exp.summary),
+            series: exp
+                .series
+                .iter()
+                .map(HistoricalCheckpointRowDto::from_domain)
+                .collect(),
+        }
+    }
+}
+
+/// Tax-lot reconciliation row exposed in `POST /v1/analyze` and historical fixtures.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TaxLotDto {
+    /// Deterministic lot identifier.
+    pub lot_id: u64,
+    /// Asset identifier.
+    pub asset: String,
+    /// Acquisition Unix timestamp in seconds.
+    pub acquired_unix_secs: u64,
+    /// Original acquired quantity raw string.
+    pub original_quantity_raw: String,
+    /// Remaining open quantity raw string.
+    pub remaining_quantity_raw: String,
+    /// Cost basis in smallest units of `base_currency`.
+    pub cost_basis_base_raw: String,
+}
+
+/// Response payload for `POST /v1/analyze`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AnalyzeResponse {
+    /// Canonical JSON schema version (`"1.0.0"`).
+    pub schema_version: String,
+    /// Analyzed EIP-55 wallet address.
+    pub address: String,
+    /// Target chain slug.
+    pub chain: String,
+    /// Total active/historical positions discovered strictly via RPC.
+    pub discovered_positions_count: usize,
+    /// Total wallet interaction logs reconstructed strictly via RPC.
+    pub discovered_interactions_count: usize,
+    /// Canonical historical analytics export (TWR, MWR, max drawdown, series).
+    pub export: HistoricalAnalyticsExportDto,
+    /// Open/reconciled tax lots under the active cost-basis method.
+    pub lots: Vec<TaxLotDto>,
+    /// Honest incomplete cost-basis accounting warnings (unpriced holdings/cashflows or
+    /// insufficient inventory — NEVER silently swallowed!).
+    #[serde(default)]
+    pub lot_accounting_warnings: Vec<String>,
+    /// Deterministic RFC 4180 CSV reconciliation export string.
+    pub reconciliation_csv: String,
+    /// Canonical JSON reconciliation export string.
+    pub reconciliation_json: String,
+}
+
+// ============================================================================
+// Enum -> Canonical Snake-Case Helpers
+// ============================================================================
+
+/// Formats an [`ExecutionTarget`] as a canonical label.
+#[must_use]
+pub fn execution_target_label(target: ExecutionTarget) -> String {
+    match target {
+        ExecutionTarget::Weiroll => String::from("weiroll"),
+        ExecutionTarget::Makina { dialect } => match dialect {
+            MakinaDialect::MediciV1 => String::from("makina:medici_v1"),
+            MakinaDialect::MakinaCoreV2 => String::from("makina:makina_core_v2"),
+            MakinaDialect::MakinaX => String::from("makina:makina_x"),
+        },
+        ExecutionTarget::Multicall3 => String::from("multicall3"),
+        ExecutionTarget::RawCalldata => String::from("raw_calldata"),
+    }
+}
+
+/// Parses an [`ExecutionTarget`] label string.
+#[must_use]
+pub fn parse_execution_target_label(raw: &str) -> Option<ExecutionTarget> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "weiroll" => Some(ExecutionTarget::Weiroll),
+        "multicall3" => Some(ExecutionTarget::Multicall3),
+        "raw_calldata" | "raw" => Some(ExecutionTarget::RawCalldata),
+        "makina" | "makina:makina_core_v2" | "makina:core_v2" => Some(ExecutionTarget::Makina {
+            dialect: MakinaDialect::MakinaCoreV2,
+        }),
+        "makina:medici_v1" => Some(ExecutionTarget::Makina {
+            dialect: MakinaDialect::MediciV1,
+        }),
+        "makina:makina_x" => Some(ExecutionTarget::Makina {
+            dialect: MakinaDialect::MakinaX,
+        }),
+        _ => None,
+    }
+}
+
+/// Maps [`AsyncExecutionStrategy`] to canonical snake-case string.
+#[must_use]
+pub const fn async_strategy_str(s: AsyncExecutionStrategy) -> &'static str {
+    match s {
+        AsyncExecutionStrategy::ParallelPreAsync => "parallel_pre_async",
+        AsyncExecutionStrategy::SequentialSourceFirst => "sequential_source_first",
+    }
+}
+
+/// Maps [`ValuationOutcome`] to canonical snake-case string.
+#[must_use]
+pub const fn valuation_outcome_str(o: ValuationOutcome) -> &'static str {
+    match o {
+        ValuationOutcome::Valued => "valued",
+        ValuationOutcome::Locked => "locked",
+        ValuationOutcome::Unpriced => "unpriced",
+        ValuationOutcome::NoExecutableRoute => "no_executable_route",
+        ValuationOutcome::Incomplete => "incomplete",
+    }
+}
+
+/// Maps [`InefficiencyStatus`] to canonical snake-case string.
+#[must_use]
+pub const fn inefficiency_status_str(s: InefficiencyStatus) -> &'static str {
+    match s {
+        InefficiencyStatus::Nominal => "nominal",
+        InefficiencyStatus::ElevatedFriction => "elevated_friction",
+        InefficiencyStatus::HighIlliquidity => "high_illiquidity",
+        InefficiencyStatus::CriticalAnomalyOrTrap => "critical_anomaly_or_trap",
+        InefficiencyStatus::Incomplete => "incomplete",
+    }
+}
+
+/// Maps [`ValuationCompleteness`] to canonical snake-case string.
+#[must_use]
+pub const fn completeness_str(c: ValuationCompleteness) -> &'static str {
+    match c {
+        ValuationCompleteness::Complete => "complete",
+        ValuationCompleteness::Partial => "partial",
+        ValuationCompleteness::Unavailable => "unavailable",
+    }
+}
+
+/// Maps [`YieldComponentKind`] to canonical snake-case string.
+#[must_use]
+pub const fn yield_component_str(k: YieldComponentKind) -> &'static str {
+    match k {
+        YieldComponentKind::Principal => "principal",
+        YieldComponentKind::NativeYield => "native_yield",
+        YieldComponentKind::SwapFees => "swap_fees",
+        YieldComponentKind::IncentiveEmissions => "incentive_emissions",
+        YieldComponentKind::BorrowInterestPaid => "borrow_interest_paid",
+        YieldComponentKind::ProtocolFeesPaid => "protocol_fees_paid",
+        YieldComponentKind::GasFeesPaid => "gas_fees_paid",
+        YieldComponentKind::PriceMoveAndIl => "price_move_and_il",
+    }
+}
+
+/// Maps [`FlowNodeKind`] to canonical snake-case string.
+#[must_use]
+pub const fn flow_node_kind_str(k: FlowNodeKind) -> &'static str {
+    match k {
+        FlowNodeKind::CompilePure => "compile_pure",
+        FlowNodeKind::OffchainRead => "offchain_read",
+        FlowNodeKind::ConvexSwap => "convex_swap",
+        FlowNodeKind::ExternalQuote => "external_quote",
+        FlowNodeKind::Deposit => "deposit",
+        FlowNodeKind::Update => "update",
+        FlowNodeKind::Withdraw => "withdraw",
+        FlowNodeKind::Claim => "claim",
+        FlowNodeKind::Borrow => "borrow",
+        FlowNodeKind::Repay => "repay",
+        FlowNodeKind::Bridge => "bridge",
+        FlowNodeKind::Assert => "assert",
+    }
+}
+
+/// Maps [`DependencyKind`] to canonical snake-case string.
+#[must_use]
+pub const fn dependency_kind_str(k: DependencyKind) -> &'static str {
+    match k {
+        DependencyKind::TokenFlow => "token_flow",
+        DependencyKind::RuntimeBinding => "runtime_binding",
+        DependencyKind::ResourceOrder => "resource_order",
+        DependencyKind::AsyncBridgeArrival => "async_bridge_arrival",
+        DependencyKind::SnapshotGuard => "snapshot_guard",
+    }
+}
+
+/// Maps [`NodeStateDto`] to canonical snake-case string.
+#[must_use]
+pub const fn node_state_str(s: NodeStateDto) -> &'static str {
+    match s {
+        NodeStateDto::Ready => "ready",
+        NodeStateDto::OptimizedAway => "optimized_away",
+        NodeStateDto::Blocked => "blocked",
+        NodeStateDto::Failed => "failed",
+    }
+}
+
+/// Maps [`AsyncBoundaryStatus`] to canonical snake-case string.
+#[must_use]
+pub const fn async_boundary_status_str(s: AsyncBoundaryStatus) -> &'static str {
+    match s {
+        AsyncBoundaryStatus::Pending => "pending",
+        AsyncBoundaryStatus::InFlight => "in_flight",
+        AsyncBoundaryStatus::AwaitingResimulation => "awaiting_resimulation",
+        AsyncBoundaryStatus::Approved => "approved",
+        AsyncBoundaryStatus::Settled => "settled",
+        AsyncBoundaryStatus::RefundRecovery => "refund_recovery",
+    }
+}
+
+/// Maps [`CostBasisMethod`] to canonical snake-case string.
+#[must_use]
+pub const fn cost_basis_str(c: CostBasisMethod) -> &'static str {
+    match c {
+        CostBasisMethod::Fifo => "fifo",
+        CostBasisMethod::WeightedAverage => "weighted_average",
+        CostBasisMethod::SpecificId => "specific_id",
+    }
+}
+
+/// Maps [`hpm_bridge::SagaState`] to canonical snake-case string.
+#[must_use]
+pub fn saga_state_snake(s: hpm_bridge::SagaState) -> String {
+    use hpm_bridge::SagaState;
+    let label = match s {
+        SagaState::Created => "created",
+        SagaState::SourceBroadcasted => "source_broadcasted",
+        SagaState::SourceConfirmed => "source_confirmed",
+        SagaState::SourceReorged => "source_reorged",
+        SagaState::SourceFailed => "source_failed",
+        SagaState::TimeoutReconcile => "timeout_reconcile",
+        SagaState::DestFillObserved => "dest_fill_observed",
+        SagaState::DestReorged => "dest_reorged",
+        SagaState::CreditReserved => "credit_reserved",
+        SagaState::PostAsyncApproved => "post_async_approved",
+        SagaState::Settled => "settled",
+        SagaState::Refunded => "refunded",
+        SagaState::DuplicateSuperseded => "duplicate_superseded",
+        SagaState::NeedsManualRelay => "needs_manual_relay",
+        SagaState::RecoverableCustodyHold => "recoverable_custody_hold",
+    };
+    String::from(label)
+}
+
+/// Parses a chain slug or numeric chain ID string into a [`Chain`].
+#[must_use]
+pub fn parse_chain_param(raw: &str) -> Option<Chain> {
+    let trimmed = raw.trim();
+    if let Ok(id) = trimmed.parse::<u64>() {
+        return Chain::from_chain_id(id).ok();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "mainnet" | "ethereum" | "eth" => Some(Chain::EthereumMainnet),
+        "base" => Some(Chain::Base),
+        "optimism" | "op" => Some(Chain::Optimism),
+        "arbitrum" | "arb" => Some(Chain::ArbitrumOne),
+        _ => None,
+    }
+}

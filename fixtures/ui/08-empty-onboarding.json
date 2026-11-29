@@ -1,0 +1,91 @@
+{
+  "frozen_unix_secs": 1795876200,
+  "onboarding_steps": [
+    "Verify local eRPC gateway (http://127.0.0.1:4000) or enter an arbitrary EVM wallet on /analytics/history",
+    "Author or import an ADR-025 protocol module strategy on /score",
+    "Inspect multi-wave Flow DAG on /rails and verify Ghost-vs-Solid dual valuation on /"
+  ],
+  "portfolio": {
+    "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    "block_refs": [],
+    "completeness": "complete",
+    "observed_unix_ms": 1795876200000,
+    "owner": "0x0000000000000000000000000000000000000000",
+    "positions": [],
+    "schema_version": "1.0.0",
+    "total_accrued_yield_base": {
+      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "display": "0.00",
+      "raw_signed": "0"
+    },
+    "total_dual_valuation": {
+      "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "completeness": "complete",
+      "friction_breakdown": {
+        "gas_cost_base": "0",
+        "protocol_exit_fees_base": "0",
+        "slippage_base": "0",
+        "unexplained_leak_base": "0"
+      },
+      "inefficiency_gap_base": "0",
+      "inefficiency_gap_bps": 0,
+      "joint_realizable_base": "0",
+      "mark_outcome": "valued",
+      "onchain_mark_base": "0",
+      "status": "nominal",
+      "swap_realizable_base": "0",
+      "unwind_outcome": "valued"
+    },
+    "total_fees_base": {
+      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "display": "0.00",
+      "raw_signed": "0"
+    },
+    "total_incentives_base": {
+      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "display": "0.00",
+      "raw_signed": "0"
+    },
+    "total_principal_base": {
+      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "display": "0.00",
+      "raw_signed": "0"
+    },
+    "total_realized_pnl_base": {
+      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "display": "0.00",
+      "raw_signed": "0"
+    },
+    "total_unrealized_pnl_base": {
+      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "display": "0.00",
+      "raw_signed": "0"
+    }
+  },
+  "readiness": {
+    "checked_at_unix_secs": 1795876200,
+    "components": [
+      {
+        "component": "contract_registry",
+        "detail": "118 verified contracts loaded",
+        "status": "ready"
+      },
+      {
+        "component": "protocol_modules",
+        "detail": "35 SHA-256 verified .hcl modules loaded",
+        "status": "ready"
+      },
+      {
+        "component": "erpc",
+        "detail": "connect local eRPC at http://127.0.0.1:4000 for live state",
+        "status": "unconfigured"
+      }
+    ],
+    "protocol_modules": 35,
+    "schema_version": "1.0.0",
+    "status": "ready",
+    "verified_contracts": 118
+  },
+  "scenario": "empty_onboarding",
+  "schema_version": "1.0.0"
+}

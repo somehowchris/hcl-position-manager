@@ -1,0 +1,179 @@
+{
+  "events": [
+    {
+      "data": {
+        "block_number": 54218400,
+        "chain": "base",
+        "erpc_p50_ms": 14,
+        "indexed_pools": 1842,
+        "status": "synced"
+      },
+      "event": "indexer.progress",
+      "schema_version": "1.0.0",
+      "seq": 1,
+      "timestamp_unix_ms": 1795876200000
+    },
+    {
+      "data": {
+        "address": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+        "chain": "base",
+        "completed_checkpoints": 15,
+        "current_block": 52304550,
+        "eta_sec": 4,
+        "total_checkpoints": 31
+      },
+      "event": "history.backfill_progress",
+      "schema_version": "1.0.0",
+      "seq": 2,
+      "timestamp_unix_ms": 1795876201000
+    },
+    {
+      "data": {
+        "address": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+        "chain": "base",
+        "completed_checkpoints": 31,
+        "current_block": 54218400,
+        "eta_sec": 0,
+        "total_checkpoints": 31
+      },
+      "event": "history.backfill_progress",
+      "schema_version": "1.0.0",
+      "seq": 3,
+      "timestamp_unix_ms": 1795876202000
+    },
+    {
+      "data": {
+        "async_boundary_count": 1,
+        "atomic_bundle_count": 3,
+        "wave_count": 2
+      },
+      "event": "plan.created",
+      "plan_id": "0xbc457944de1566436925574588d280f9d5eb1d5e8951600a3ce402ba23a98465",
+      "schema_version": "1.0.0",
+      "seq": 4,
+      "timestamp_unix_ms": 1795876203000
+    },
+    {
+      "data": {
+        "bundle_id": 1,
+        "percent": 60,
+        "stage": "revm_42_execute_bundle"
+      },
+      "event": "simulation.progress",
+      "plan_id": "0xbc457944de1566436925574588d280f9d5eb1d5e8951600a3ce402ba23a98465",
+      "run_id": "0x1917025a220de90f538ec12d6e58ab49b1270fdb1505926e80c3c0fe5428fddc",
+      "schema_version": "1.0.0",
+      "seq": 5,
+      "timestamp_unix_ms": 1795876204000
+    },
+    {
+      "data": {
+        "can_approve": true,
+        "confirmation_tier": "tier_1_clean",
+        "execution_id": "0x1917025a220de90f538ec12d6e58ab49b1270fdb1505926e80c3c0fe5428fddc",
+        "inefficiency_gap_bps": 41
+      },
+      "event": "simulation.completed",
+      "plan_id": "0xbc457944de1566436925574588d280f9d5eb1d5e8951600a3ce402ba23a98465",
+      "run_id": "0x1917025a220de90f538ec12d6e58ab49b1270fdb1505926e80c3c0fe5428fddc",
+      "schema_version": "1.0.0",
+      "seq": 6,
+      "timestamp_unix_ms": 1795876205000
+    },
+    {
+      "data": {
+        "custody_mode": "unsigned_client_side_only",
+        "unsigned_tx_count": 1
+      },
+      "event": "execution.unsigned_ready",
+      "plan_id": "0xbc457944de1566436925574588d280f9d5eb1d5e8951600a3ce402ba23a98465",
+      "run_id": "0x1917025a220de90f538ec12d6e58ab49b1270fdb1505926e80c3c0fe5428fddc",
+      "schema_version": "1.0.0",
+      "seq": 7,
+      "timestamp_unix_ms": 1795876206000
+    },
+    {
+      "data": {
+        "boundary_id": 1,
+        "bridge_protocol": "across_v3",
+        "confirmations": 2,
+        "required_confirmations": 3,
+        "state": "dest_fill_observed"
+      },
+      "event": "bridge.arrival_poll",
+      "plan_id": "0xbc457944de1566436925574588d280f9d5eb1d5e8951600a3ce402ba23a98465",
+      "run_id": "0x1917025a220de90f538ec12d6e58ab49b1270fdb1505926e80c3c0fe5428fddc",
+      "schema_version": "1.0.0",
+      "seq": 8,
+      "timestamp_unix_ms": 1795876207000
+    },
+    {
+      "data": {
+        "boundary_id": 1,
+        "dst_block_number": 54218416,
+        "requires_explicit_approval": true,
+        "requires_fresh_resimulation": true
+      },
+      "event": "boundary.resim_ready",
+      "plan_id": "0xbc457944de1566436925574588d280f9d5eb1d5e8951600a3ce402ba23a98465",
+      "run_id": "0x1917025a220de90f538ec12d6e58ab49b1270fdb1505926e80c3c0fe5428fddc",
+      "schema_version": "1.0.0",
+      "seq": 9,
+      "timestamp_unix_ms": 1795876208000
+    },
+    {
+      "data": {
+        "owner": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+        "total_mark_usdc_raw": "73989120000",
+        "total_realizable_usdc_raw": "73708400000"
+      },
+      "event": "portfolio.updated",
+      "schema_version": "1.0.0",
+      "seq": 10,
+      "timestamp_unix_ms": 1795876209000
+    },
+    {
+      "data": {
+        "latest_seq": 10,
+        "status": "ok"
+      },
+      "event": "heartbeat",
+      "schema_version": "1.0.0",
+      "seq": 10,
+      "timestamp_unix_ms": 1795876215000
+    }
+  ],
+  "frozen_unix_secs": 1795876200,
+  "resync_required_sample": {
+    "data": {
+      "action": "invalidate_queries_and_resync",
+      "oldest_available_seq": 1,
+      "reason": "last_event_id_evicted_from_ring_buffer"
+    },
+    "event": "stream.resync_required",
+    "schema_version": "1.0.0",
+    "seq": 0,
+    "timestamp_unix_ms": 1795876216000
+  },
+  "scenario": "live_sse_transcript",
+  "schema_version": "1.0.0",
+  "sse_wire_sample": [
+    "id: 1\nevent: indexer.progress\ndata: {\"schema_version\":\"1.0.0\",\"seq\":1,\"event\":\"indexer.progress\",\"timestamp_unix_ms\":1795876200000,\"data\":{\"block_number\":54218400,\"chain\":\"base\",\"erpc_p50_ms\":14,\"indexed_pools\":1842,\"status\":\"synced\"}}\n\n",
+    "id: 2\nevent: history.backfill_progress\ndata: {\"schema_version\":\"1.0.0\",\"seq\":2,\"event\":\"history.backfill_progress\",\"timestamp_unix_ms\":1795876201000,\"data\":{\"address\":\"0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38\",\"chain\":\"base\",\"completed_checkpoints\":15,\"current_block\":52304550,\"eta_sec\":4,\"total_checkpoints\":31}}\n\n",
+    "id: 3\nevent: history.backfill_progress\ndata: {\"schema_version\":\"1.0.0\",\"seq\":3,\"event\":\"history.backfill_progress\",\"timestamp_unix_ms\":1795876202000,\"data\":{\"address\":\"0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38\",\"chain\":\"base\",\"completed_checkpoints\":31,\"current_block\":54218400,\"eta_sec\":0,\"total_checkpoints\":31}}\n\n"
+  ],
+  "ws_samples": {
+    "check_hcl_request": {
+      "op": "check_hcl",
+      "path": "editor.hcl",
+      "source": "workspace \"demo\" { schema_version = \"1.0.0\" }"
+    },
+    "ping_request": {
+      "op": "ping"
+    },
+    "pong_response": {
+      "timestamp_unix_ms": 1795876200000,
+      "type": "pong"
+    }
+  }
+}

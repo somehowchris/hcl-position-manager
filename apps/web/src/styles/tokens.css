@@ -1,0 +1,768 @@
+/* @glacier-ledger-tokens — Canonical "Firn & Ice" 66-Token OKLCH Design System (ADR-026 / SPEC-10) */
+@layer ui-sdk, theme, base, tokens, components, utilities;
+@import "tailwindcss";
+@custom-variant dark (&:where([data-scheme="dark"], [data-scheme="dark"] *));
+
+/* Self-hosted Instrument Serif editorial display face (zero external CDN requests, CLS = 0) */
+@font-face {
+  font-family: "Instrument Serif";
+  font-style: normal;
+  font-weight: 400;
+  font-display: optional;
+  src: url("/fonts/instrument-serif-400-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "Instrument Serif";
+  font-style: normal;
+  font-weight: 400;
+  font-display: optional;
+  src: url("/fonts/instrument-serif-400-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@layer tokens {
+  :root { color-scheme: light dark; }
+  [data-scheme="light"] { color-scheme: light; }
+  [data-scheme="dark"]  { color-scheme: dark; }
+
+  :root {
+    /* Surfaces: Warm Sunlit Bone Paper & Alpine Basalt Night */
+    --canvas:        light-dark(oklch(0.964 0.013 82),  oklch(0.158 0.024 262));
+    --surface:       light-dark(oklch(0.994 0.004 85),  oklch(0.200 0.026 262));
+    --raised:        light-dark(oklch(1.000 0.000 0),   oklch(0.240 0.026 262));
+    --well:          light-dark(oklch(0.940 0.016 82),  oklch(0.128 0.022 262));
+
+    /* Ink Ramp & Editorial Hairlines */
+    --ink:           light-dark(oklch(0.190 0.016 262), oklch(0.962 0.010 84));
+    --ink-2:         light-dark(oklch(0.415 0.016 262), oklch(0.790 0.014 255));
+    --ink-3:         light-dark(oklch(0.505 0.014 262), oklch(0.660 0.014 255));
+    --line-hair:     light-dark(oklch(0.865 0.014 82),  oklch(0.300 0.022 262));
+    --line-control:  light-dark(oklch(0.580 0.016 262), oklch(0.555 0.020 262));
+    --ring-hair:     light-dark(oklch(0.190 0.016 262 / 0.09), oklch(0.962 0.010 84 / 0.10));
+
+    /* Firn & Ice Brand Identity — Dune × Lonser Cobalt-Glacier */
+    --glacier:       light-dark(oklch(0.435 0.195 264), oklch(0.720 0.135 258));
+    --glacier-field: light-dark(oklch(0.420 0.190 264), oklch(0.325 0.135 264));
+    --on-glacier:    light-dark(oklch(0.985 0.006 85),  oklch(0.975 0.008 84));
+
+    /* Cherenkov Signal (rationed live wire: signal-ink != signal-core in BOTH schemes) */
+    --signal-core:   light-dark(oklch(0.800 0.135 222), oklch(0.840 0.115 218));
+    --signal-ink:    light-dark(oklch(0.475 0.125 248), oklch(0.730 0.092 242));
+    --signal-wash:   light-dark(oklch(0.945 0.028 228), oklch(0.265 0.055 242));
+    --on-signal:     light-dark(var(--ink), var(--well));
+
+    /* Six Machado-2009 Verified Semantic Families */
+    --lagoon-wash:   light-dark(oklch(0.945 0.028 178), oklch(0.265 0.040 185));
+    --lagoon-ink:    light-dark(oklch(0.455 0.080 180), oklch(0.770 0.110 174));
+    --lagoon-mark:   light-dark(oklch(0.595 0.105 178), oklch(0.720 0.110 178));
+
+    --ember-wash:    light-dark(oklch(0.948 0.024 44),  oklch(0.265 0.045 40));
+    --ember-ink:     light-dark(oklch(0.485 0.145 38),  oklch(0.800 0.110 45));
+    --ember-mark:    light-dark(oklch(0.610 0.155 40),  oklch(0.720 0.140 42));
+
+    --saffron-wash:  light-dark(oklch(0.955 0.042 86),  oklch(0.265 0.040 80));
+    --saffron-ink:   light-dark(oklch(0.465 0.095 74),  oklch(0.860 0.120 85));
+    --saffron-mark:  light-dark(oklch(0.785 0.142 82),  oklch(0.820 0.140 82));
+
+    --garnet-wash:   light-dark(oklch(0.940 0.028 12),  oklch(0.265 0.070 10));
+    --garnet-ink:    light-dark(oklch(0.440 0.172 10),  oklch(0.760 0.130 10));
+    --garnet-mark:   light-dark(oklch(0.485 0.192 10),  oklch(0.620 0.200 8));
+
+    --lilac-wash:    light-dark(oklch(0.948 0.024 300), oklch(0.265 0.050 300));
+    --lilac-ink:     light-dark(oklch(0.465 0.132 300), oklch(0.800 0.100 300));
+    --lilac-mark:    light-dark(oklch(0.615 0.122 300), oklch(0.720 0.120 300));
+
+    --slate-mark:    light-dark(oklch(0.530 0.032 262), oklch(0.620 0.030 255));
+
+    /* Per-Scheme CVD+ High-Lightness-Separation Marks */
+    --cvd-gain-mark: light-dark(oklch(0.385 0.064 215), oklch(0.600 0.095 200));
+    --cvd-loss-mark: light-dark(oklch(0.615 0.142 58),  oklch(0.860 0.115 75));
+
+    /* Semantic editorial aliases (ADR-026) */
+    --paper:         var(--canvas);
+    --sheet:         var(--surface);
+    --rule:          var(--line-hair);
+    --cta-bg:        var(--glacier);
+    --cta-fg:        var(--on-glacier);
+
+    /* Per-scheme Cherenkov glow primitives (rationed to <= 1 live/armed element) */
+    --glow-stroke:   0 0 0 1.5px var(--glacier);
+    --glow-halo:     0 4px 16px -4px oklch(0.435 0.195 264 / 0.45);
+    --glow-shadow:   var(--glow-stroke), var(--glow-halo);
+
+    /* Minimal hairline elevation (no heavy bevels — e3 popovers & single sticky card only) */
+    --shadow-card:   0 1px 2px oklch(0.190 0.016 262 / 0.04), 0 8px 24px -12px oklch(0.190 0.016 262 / 0.08);
+    --shadow-e3:     0 0 0 1px var(--ring-hair), 0 12px 32px -8px oklch(0.190 0.016 262 / 0.14);
+    --dot-grid-ink:  oklch(0.190 0.016 262 / 0.085);
+    --lane-tint-a:   oklch(0.435 0.195 264 / 0.035);
+    --lane-tint-b:   oklch(0.595 0.105 178 / 0.035);
+
+    /* shadcn / Base UI semantic bridge */
+    --background: var(--canvas);        --foreground: var(--ink);
+    --card: var(--surface);             --card-foreground: var(--ink);
+    --popover: var(--raised);           --popover-foreground: var(--ink);
+    --muted: var(--well);               --muted-foreground: var(--ink-2);
+    --border: var(--line-hair);         --input: var(--line-control);
+    --ring: var(--signal-ink);          --destructive: var(--ember-ink);
+    --primary: var(--glacier);          --primary-foreground: var(--on-glacier);
+    --accent: var(--signal-wash);       --accent-foreground: var(--ink);
+  }
+
+  [data-scheme="dark"] {
+    --cta-fg:        var(--canvas);
+    --glow-stroke:   0 0 0 1.5px var(--signal-core);
+    --glow-halo:     0 4px 18px -4px oklch(0.840 0.115 218 / 0.42);
+    --glow-shadow:   var(--glow-stroke), var(--glow-halo);
+    --shadow-card:   inset 0 1px 0 oklch(1 0 0 / 0.05), 0 12px 28px -12px oklch(0 0 0 / 0.45);
+    --shadow-e3:     0 0 0 1px var(--ring-hair), inset 0 1px 0 oklch(1 0 0 / 0.06), 0 16px 36px -8px oklch(0 0 0 / 0.55);
+    --dot-grid-ink:  oklch(0.962 0.010 84 / 0.075);
+    --lane-tint-a:   oklch(0.720 0.135 258 / 0.05);
+    --lane-tint-b:   oklch(0.720 0.110 178 / 0.045);
+  }
+
+  [data-contrast="more"] {
+    --ink-3: var(--ink-2);
+    --line-hair: var(--line-control);
+    --ring-hair: var(--line-control);
+  }
+
+  [data-cvd="plus"] {
+    --lagoon-mark: var(--cvd-gain-mark);
+    --ember-mark:  var(--cvd-loss-mark);
+    --ink-3:       var(--ink-2);
+    --line-hair:   var(--line-control);
+  }
+
+  @media (color-gamut: p3) {
+    :root { --signal-core: light-dark(oklch(0.80 0.145 222), oklch(0.84 0.125 218)); }
+  }
+
+  @media (forced-colors: active) {
+    :root,
+    [data-scheme="light"],
+    [data-scheme="dark"] {
+      --canvas: Canvas;
+      --surface: Canvas;
+      --raised: Canvas;
+      --well: Canvas;
+      --paper: Canvas;
+      --sheet: Canvas;
+      --ink: CanvasText;
+      --ink-2: CanvasText;
+      --ink-3: CanvasText;
+      --line-hair: ButtonBorder;
+      --line-control: ButtonBorder;
+      --ring-hair: ButtonBorder;
+      --rule: ButtonBorder;
+      --glacier: Highlight;
+      --glacier-field: Canvas;
+      --on-glacier: CanvasText;
+      --cta-bg: ButtonFace;
+      --cta-fg: ButtonText;
+      --signal-core: Highlight;
+      --signal-ink: LinkText;
+      --signal-wash: Canvas;
+      --on-signal: HighlightText;
+      --lagoon-wash: Canvas;
+      --lagoon-ink: CanvasText;
+      --lagoon-mark: Highlight;
+      --ember-wash: Canvas;
+      --ember-ink: CanvasText;
+      --ember-mark: CanvasText;
+      --saffron-wash: Canvas;
+      --saffron-ink: CanvasText;
+      --saffron-mark: CanvasText;
+      --garnet-wash: Canvas;
+      --garnet-ink: CanvasText;
+      --garnet-mark: CanvasText;
+      --lilac-wash: Canvas;
+      --lilac-ink: CanvasText;
+      --lilac-mark: CanvasText;
+      --slate-mark: CanvasText;
+      --cvd-gain-mark: Highlight;
+      --cvd-loss-mark: CanvasText;
+      --background: Canvas;
+      --foreground: CanvasText;
+      --card: Canvas;
+      --card-foreground: CanvasText;
+      --popover: Canvas;
+      --popover-foreground: CanvasText;
+      --muted: Canvas;
+      --muted-foreground: CanvasText;
+      --border: ButtonBorder;
+      --input: ButtonBorder;
+      --ring: Highlight;
+      --primary: ButtonFace;
+      --primary-foreground: ButtonText;
+    }
+  }
+}
+
+@layer base {
+  ::selection { background: var(--signal-wash); color: var(--ink); }
+  :root {
+    caret-color: var(--signal-ink);
+    accent-color: var(--glacier);
+    scrollbar-color: var(--line-control) transparent;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+  html {
+    background-color: var(--paper);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  body {
+    background-color: var(--paper);
+    color: var(--ink);
+    min-height: 100dvh;
+    overflow-x: clip;
+  }
+  h1, h2, h3 {
+    text-wrap: balance;
+  }
+  p {
+    text-wrap: pretty;
+  }
+  :focus-visible {
+    outline: 2px solid var(--signal-ink);
+    outline-offset: 3px;
+    scroll-margin-block: 5rem;
+  }
+  [data-ui-number] {
+    font-variant-numeric: tabular-nums lining-nums;
+  }
+}
+
+@theme {
+  --font-display: "Instrument Serif", Georgia, "Times New Roman", serif;
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, "SFMono-Regular", Menlo, monospace;
+  --spacing: 0.25rem;
+  --ease-enter: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-move:  cubic-bezier(0.65, 0, 0.35, 1);
+  --ease-exit:  cubic-bezier(0.55, 0, 1, 0.45);
+}
+
+@theme inline {
+  --color-canvas: var(--canvas);             --color-surface: var(--surface);
+  --color-raised: var(--raised);             --color-well: var(--well);
+  --color-paper: var(--paper);               --color-sheet: var(--sheet);
+  --color-rule: var(--rule);
+  --color-ink: var(--ink);                   --color-ink-2: var(--ink-2);
+  --color-ink-3: var(--ink-3);               --color-line-hair: var(--line-hair);
+  --color-line-control: var(--line-control);
+  --color-glacier: var(--glacier);           --color-glacier-field: var(--glacier-field);
+  --color-on-glacier: var(--on-glacier);
+  --color-cta-bg: var(--cta-bg);             --color-cta-fg: var(--cta-fg);
+  --color-signal-core: var(--signal-core);   --color-signal-ink: var(--signal-ink);
+  --color-signal-wash: var(--signal-wash);   --color-on-signal: var(--on-signal);
+  --color-lagoon-wash: var(--lagoon-wash);   --color-lagoon-ink: var(--lagoon-ink);   --color-lagoon-mark: var(--lagoon-mark);
+  --color-ember-wash: var(--ember-wash);     --color-ember-ink: var(--ember-ink);     --color-ember-mark: var(--ember-mark);
+  --color-saffron-wash: var(--saffron-wash); --color-saffron-ink: var(--saffron-ink); --color-saffron-mark: var(--saffron-mark);
+  --color-garnet-wash: var(--garnet-wash);   --color-garnet-ink: var(--garnet-ink);   --color-garnet-mark: var(--garnet-mark);
+  --color-lilac-wash: var(--lilac-wash);     --color-lilac-ink: var(--lilac-ink);     --color-lilac-mark: var(--lilac-mark);
+  --color-slate-mark: var(--slate-mark);
+}
+
+@layer components {
+  /* Three-Voice Editorial Typography Scale (ADR-026) */
+  .type-brand {
+    font-family: var(--font-display);
+    font-size: 1.5rem;
+    line-height: 1;
+    font-weight: 400;
+    letter-spacing: -0.02em;
+  }
+  .type-verdict {
+    font-family: var(--font-display);
+    font-size: 2.25rem;
+    line-height: 1.06;
+    font-weight: 400;
+    letter-spacing: -0.025em;
+  }
+  @media (min-width: 640px) {
+    .type-verdict {
+      font-size: 3.25rem;
+      line-height: 1.04;
+      letter-spacing: -0.03em;
+    }
+  }
+  .type-page-title {
+    font-family: var(--font-display);
+    font-size: 2rem;
+    line-height: 1.08;
+    font-weight: 400;
+    letter-spacing: -0.025em;
+  }
+  @media (min-width: 640px) {
+    .type-page-title {
+      font-size: 2.75rem;
+      line-height: 1.06;
+      letter-spacing: -0.03em;
+    }
+  }
+  .type-figure {
+    font-family: var(--font-sans);
+    font-size: 1.75rem;
+    line-height: 2.25rem;
+    font-weight: 500;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums lining-nums;
+  }
+  .type-title {
+    font-family: var(--font-sans);
+    font-size: 1.0625rem;
+    line-height: 1.5rem;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+  }
+  .type-body-lg {
+    font-family: var(--font-sans);
+    font-size: 1rem;
+    line-height: 1.5rem;
+    font-weight: 400;
+    max-width: 68ch;
+  }
+  .type-body {
+    font-family: var(--font-sans);
+    font-size: 0.875rem;
+    line-height: 1.375rem;
+    font-weight: 400;
+  }
+  .type-body-medium {
+    font-family: var(--font-sans);
+    font-size: 0.875rem;
+    line-height: 1.375rem;
+    font-weight: 500;
+  }
+  .type-body-sm {
+    font-family: var(--font-sans);
+    font-size: 0.8125rem;
+    line-height: 1.25rem;
+    font-weight: 400;
+  }
+  .type-caption {
+    font-family: var(--font-sans);
+    font-size: 0.75rem;
+    line-height: 1.125rem;
+    font-weight: 400;
+  }
+  .type-th {
+    font-family: var(--font-sans);
+    font-size: 0.75rem;
+    line-height: 1rem;
+    font-weight: 500;
+    color: var(--ink-2);
+  }
+  .type-code {
+    font-family: var(--font-mono);
+    font-size: 0.8125rem;
+    line-height: 1.35rem;
+    font-weight: 400;
+  }
+  .type-hash {
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    line-height: 1.125rem;
+    font-weight: 400;
+  }
+
+  /* Dune Sunlit Bone Micro-Dot Paper Field: an ultra-subtle 20px field that lives only in the top
+     margin and fades out within 11rem, so stipple NEVER sits behind figures, tables or controls
+     now that editorial sections are open paper (ADR-026 §3). */
+  .firn-paper-dots {
+    position: relative;
+    isolation: isolate;
+    background-color: var(--paper);
+  }
+  .firn-paper-dots::before {
+    content: "";
+    position: absolute;
+    inset-inline: 0;
+    top: 0;
+    height: 11rem;
+    z-index: -1;
+    pointer-events: none;
+    background-image: radial-gradient(circle, var(--dot-grid-ink) 1px, transparent 1px);
+    background-size: 20px 20px;
+    mask-image: linear-gradient(to bottom, black 0%, transparent 100%);
+  }
+
+  /* Open editorial section on paper: one crisp top hairline, no box, no radius (ADR-026 §2.1).
+     `.firn-rail-card` below is the ONLY elevated card permitted per view. */
+  .firn-sheet {
+    background-color: transparent;
+    border: 0;
+    border-block-start: 1px solid var(--rule);
+    border-radius: 0;
+    padding-block-start: 1.5rem;
+  }
+  .firn-rail-card {
+    background-color: var(--sheet);
+    border: 1px solid var(--rule);
+    border-radius: 1rem;
+    box-shadow: var(--shadow-card);
+  }
+  .firn-popover {
+    background-color: var(--raised);
+    border: 1px solid var(--line-control);
+    border-radius: 0.75rem;
+    box-shadow: var(--shadow-e3);
+  }
+
+  /* Dune Solid Cobalt Pill Primary CTA */
+  .firn-pill-cta {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    border-radius: 9999px;
+    background-color: var(--cta-bg);
+    color: var(--cta-fg);
+    font-weight: 500;
+    transition-property: opacity, background-color, box-shadow;
+    transition-duration: 120ms;
+    transition-timing-function: var(--ease-enter);
+  }
+  .firn-pill-cta:hover:not(:disabled) {
+    opacity: 0.92;
+  }
+  .firn-pill-cta:disabled {
+    background-color: var(--well);
+    color: var(--ink-3);
+    cursor: not-allowed;
+    box-shadow: none;
+  }
+
+  /* Quiet Borderless Secondary Action (zero Silverlight 1.5px dialog buttons) */
+  .firn-ghost-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    border-radius: 9999px;
+    padding-inline: 0.75rem;
+    padding-block: 0.375rem;
+    color: var(--ink-2);
+    font-weight: 500;
+    transition-property: color, background-color;
+    transition-duration: 120ms;
+    transition-timing-function: var(--ease-enter);
+  }
+  .firn-ghost-btn:hover:not(:disabled) {
+    background-color: var(--well);
+    color: var(--ink);
+  }
+
+  /* Underline Tabs (replacing pressed grey-well segmented pills) */
+  .firn-tab {
+    position: relative;
+    padding-inline: 0.25rem;
+    padding-block: 0.5rem;
+    border-bottom: 2px solid transparent;
+    color: var(--ink-2);
+    font-weight: 500;
+    transition-property: color, border-color;
+    transition-duration: 120ms;
+    transition-timing-function: var(--ease-enter);
+  }
+  .firn-tab:hover {
+    color: var(--ink);
+  }
+  .firn-tab[aria-selected="true"],
+  .firn-tab[aria-pressed="true"] {
+    color: var(--ink);
+    border-bottom-color: var(--glacier);
+  }
+
+  /* Quiet ink-weight choice toggle — separate from underline view tabs (never two underlines per row).
+     `data-text` reserves the medium-weight width so toggling never shifts the row. */
+  .firn-toggle {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    padding-inline: 0.125rem;
+    padding-block: 0.5rem;
+    color: var(--ink-3);
+    font-weight: 400;
+    transition-property: color;
+    transition-duration: 120ms;
+    transition-timing-function: var(--ease-enter);
+  }
+  .firn-toggle::after {
+    content: attr(data-text);
+    height: 0;
+    overflow: hidden;
+    visibility: hidden;
+    font-weight: 500;
+    user-select: none;
+    pointer-events: none;
+  }
+  .firn-toggle:hover {
+    color: var(--ink-2);
+  }
+  .firn-toggle[aria-pressed="true"] {
+    color: var(--ink);
+    font-weight: 500;
+  }
+
+  /* Editorial nav row: ink text + 1px Cobalt hairline under the active label (no pill, no wash). */
+  .firn-nav-link {
+    color: var(--ink-2);
+    transition-property: color;
+    transition-duration: 120ms;
+    transition-timing-function: var(--ease-enter);
+  }
+  .firn-nav-link:hover {
+    color: var(--ink);
+  }
+  .firn-nav-link[aria-current="page"] {
+    color: var(--ink);
+  }
+  .firn-nav-link[aria-current="page"] .firn-nav-icon {
+    color: var(--glacier);
+  }
+  /* The underline is a 1px block-end border INSIDE the label box (a text-decoration offset would be
+     clipped by the label's `truncate` overflow). Every label reserves the 1px so nothing shifts,
+     and a border survives forced-colors mode. */
+  .firn-nav-link .firn-nav-label {
+    border-block-end: 1px solid transparent;
+    padding-block-end: 1px;
+  }
+  .firn-nav-link[aria-current="page"] .firn-nav-label {
+    border-block-end-color: var(--glacier);
+  }
+
+  /* Certificate TTL meter: recessed well track with a crisp hairline, high-contrast fill.
+     Rest = Cobalt, <= 20s = Saffron rule, expired = Garnet; CVD+ uses ink for an unmistakable
+     fill-vs-track separation. */
+  .firn-ttl-track {
+    position: relative;
+    height: 0.375rem;
+    width: 100%;
+    overflow: hidden;
+    border-radius: 9999px;
+    background-color: var(--well);
+    border: 1px solid var(--line-hair);
+  }
+  .firn-ttl-fill {
+    height: 100%;
+    border-radius: 9999px;
+    background-color: var(--glacier);
+    transition-property: width;
+    transition-duration: 200ms;
+    transition-timing-function: var(--ease-enter);
+  }
+  .firn-ttl-fill[data-tone="warn"] {
+    background-color: var(--saffron-mark);
+  }
+  .firn-ttl-fill[data-tone="expired"] {
+    background-color: var(--garnet-mark);
+  }
+  [data-cvd="plus"] .firn-ttl-fill[data-tone="rest"],
+  [data-cvd="plus"] .firn-ttl-fill[data-tone="warn"] {
+    background-color: var(--ink);
+  }
+
+  /* HTML data fills sharing ONE percentage coordinate system with <DimensionLine> ticks.
+     Firn = stippled accounting mark, Ice = solid realizable exit, Gap = hatched friction. */
+  .firn-fill-firn {
+    background-color: var(--paper);
+    background-image:
+      radial-gradient(circle at 30% 30%, color-mix(in oklch, var(--ink-2) 45%, transparent) 1.05px, transparent 1.25px),
+      radial-gradient(circle at 80% 80%, color-mix(in oklch, var(--ink-3) 35%, transparent) 0.9px, transparent 1.1px);
+    background-size: 6px 6px;
+  }
+  .firn-fill-ice {
+    background-color: var(--lagoon-mark);
+  }
+  .firn-fill-gap {
+    background-color: var(--well);
+    background-image: repeating-linear-gradient(
+      135deg,
+      var(--ink-3) 0px,
+      var(--ink-3) 1.5px,
+      transparent 1.5px,
+      transparent 6px
+    );
+  }
+  .firn-fill-cost {
+    background-color: var(--ember-wash);
+    background-image: repeating-linear-gradient(
+      180deg,
+      var(--ember-mark) 0px,
+      var(--ember-mark) 2px,
+      transparent 2px,
+      transparent 5px
+    );
+  }
+  .firn-fill-gain {
+    background-color: var(--lagoon-mark);
+    background-image: radial-gradient(circle, color-mix(in oklch, var(--paper) 38%, transparent) 0.85px, transparent 1px);
+    background-size: 6px 6px;
+  }
+  .firn-fill-incentives {
+    background-color: var(--lilac-wash);
+    background-image: repeating-linear-gradient(
+      45deg,
+      var(--lilac-mark) 0px,
+      var(--lilac-mark) 2.2px,
+      transparent 2.2px,
+      transparent 6px
+    );
+  }
+  .firn-fill-principal {
+    background-color: var(--slate-mark);
+  }
+
+  /* Cherenkov Single-Glow Arbitration */
+  [data-glow="true"] {
+    box-shadow: var(--glow-shadow);
+  }
+
+  /* 6px Garnet 45-degree Hazard Band (HazardSlab ONLY) */
+  .glacier-hazard-band {
+    height: 6px;
+    background-image: repeating-linear-gradient(
+      45deg,
+      var(--garnet-mark) 0px,
+      var(--garnet-mark) 6px,
+      var(--garnet-wash) 6px,
+      var(--garnet-wash) 12px
+    );
+  }
+
+  /* The Seal — one authored moment: a 480ms clockwise ring draw along the band edge that then
+     settles away, so the resting hero never carries a second bezel (pathLength=1, zero stretch). */
+  @keyframes glacier-seal-draw {
+    from { stroke-dasharray: 0 1; }
+    to   { stroke-dasharray: 1 0; }
+  }
+  @keyframes glacier-seal-settle {
+    from { opacity: 1; }
+    to   { opacity: 0; }
+  }
+  .glacier-seal-ring {
+    stroke-dasharray: 0 1;
+    opacity: 1;
+    animation:
+      glacier-seal-draw 480ms var(--ease-enter) 1 forwards,
+      glacier-seal-settle 640ms var(--ease-exit) 1400ms 1 forwards;
+  }
+  /* Persistent variant for the peak-end Sealed confirmation (ring stays drawn). */
+  .glacier-seal-ring[data-persist="true"] {
+    animation: glacier-seal-draw 480ms var(--ease-enter) 1 forwards;
+  }
+
+  /* Live marching edge (1.2s cycle, paused under reduced motion) */
+  @keyframes glacier-march {
+    from { stroke-dashoffset: 24; }
+    to   { stroke-dashoffset: 0; }
+  }
+  .glacier-edge-live {
+    stroke-dasharray: 5 5;
+    animation: glacier-march 1200ms var(--ease-move) infinite;
+  }
+
+  /* Rail Map whisper-tinted chain swimlanes */
+  .firn-lane-a { background-color: var(--lane-tint-a); }
+  .firn-lane-b { background-color: var(--lane-tint-b); }
+
+  /* CodeMirror 6 Geist Mono + Monochrome-by-Weight Override (Fixes Major #9!) */
+  .glacier-cm-host .cm-editor {
+    background-color: var(--sheet);
+    color: var(--ink);
+    font-family: var(--font-mono) !important;
+    font-size: 0.8125rem;
+    line-height: 1.45;
+    height: 100%;
+    outline: none;
+  }
+  .glacier-cm-host .cm-scroller {
+    font-family: var(--font-mono) !important;
+    overflow: auto;
+  }
+  .glacier-cm-host .cm-lineWrapping {
+    overflow-wrap: anywhere;
+  }
+  .glacier-cm-host .cm-line.cm-focus-target {
+    background-color: var(--saffron-wash);
+  }
+  .glacier-cm-host .cm-gutters {
+    background-color: var(--paper);
+    color: var(--ink-3);
+    border-inline-end: 1px solid var(--rule);
+    font-family: var(--font-mono) !important;
+    font-variant-numeric: tabular-nums;
+  }
+  .glacier-cm-host .cm-activeLine {
+    background-color: var(--signal-wash) !important;
+  }
+  .glacier-cm-host .cm-activeLineGutter {
+    background-color: var(--signal-wash) !important;
+    color: var(--ink) !important;
+  }
+  .glacier-cm-host .cm-selectionBackground {
+    background-color: var(--signal-wash) !important;
+  }
+  .glacier-cm-host .cm-cursor {
+    border-left-color: var(--signal-ink);
+  }
+
+  /* Semantic timing utilities (zero arbitrary Tailwind bracket durations) */
+  .transition-quick {
+    transition-duration: 120ms;
+    transition-timing-function: var(--ease-enter);
+  }
+  .transition-base {
+    transition-duration: 200ms;
+    transition-timing-function: var(--ease-enter);
+  }
+
+  /* Strict prefers-reduced-motion compliance (SPEC-10 §4.6 / SPEC-11 G1) */
+  @media (prefers-reduced-motion: reduce) {
+    .glacier-seal-ring {
+      animation: none !important;
+      stroke-dasharray: none !important;
+      stroke-dashoffset: 0 !important;
+      opacity: 0;
+    }
+    .glacier-seal-ring[data-persist="true"] {
+      opacity: 1;
+    }
+    .glacier-edge-live {
+      animation: none !important;
+    }
+    *, *::before, *::after {
+      transition-duration: 0ms !important;
+      animation-duration: 0ms !important;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .firn-sheet {
+      border-block-start: 1px solid CanvasText;
+    }
+    .firn-rail-card,
+    .firn-popover {
+      border: 1px solid CanvasText;
+    }
+    .firn-fill-firn,
+    .firn-fill-ice,
+    .firn-fill-gap,
+    .firn-fill-cost,
+    .firn-fill-gain,
+    .firn-fill-incentives,
+    .firn-fill-principal {
+      forced-color-adjust: none;
+      border: 1px solid CanvasText;
+    }
+    :focus-visible {
+      outline: 2px solid Highlight;
+      outline-offset: 3px;
+    }
+  }
+}

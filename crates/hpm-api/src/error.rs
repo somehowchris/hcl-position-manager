@@ -1,0 +1,1658 @@
+//! Strict RFC 9457 `application/problem+json` error envelopes with canonical `HPM-*` error codes,
+//! zero-custody (`INV-CLI-06`) secret-field rejection, and telemetry secret redaction
+//! (`SPEC-09 §4.2`).
+
+use axum::Json;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use hpm_domain::{DiagCode, Diagnostic, SCHEMA_VERSION};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use utoipa::ToSchema;
+
+/// Canonical RFC 9457 media type for all 4xx/5xx API error responses.
+pub const PROBLEM_JSON_CONTENT_TYPE: &str = "application/problem+json";
+
+/// Forbidden secret-bearing field names strictly rejected on `POST /v1/execute` (`INV-CLI-06`).
+const FORBIDDEN_CUSTODY_FIELDS: [&str; 17] = [
+    "private_key",
+    "privatekey",
+    "priv_key",
+    "privkey",
+    "secret_key",
+    "secretkey",
+    "mnemonic",
+    "seed_phrase",
+    "seedphrase",
+    "seed",
+    "passphrase",
+    "password",
+    "keystore",
+    "keystore_json",
+    "raw_key",
+    "wallet_secret",
+    "signing_key",
+];
+
+/// Structured RFC 9457 `application/problem+json` error envelope (`SPEC-09 §4.2`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ProblemDetailsDto {
+    /// Canonical JSON schema version (`"1.0.0"`).
+    pub schema_version: String,
+    /// Problem type URI referencing the canonical `HPM-*` diagnostic code.
+    #[serde(rename = "type")]
+    pub problem_type: String,
+    /// Short human-readable summary of the problem type.
+    pub title: String,
+    /// HTTP status code.
+    pub status: u16,
+    /// Specific human-readable explanation (redacted of any secret-like hex strings).
+    pub detail: String,
+    /// Request URI path that produced this error.
+    pub instance: String,
+    /// Canonical `HPM-*` diagnostic/error code (e.g., `"HPM-E5010"`).
+    pub code: String,
+    /// Underlying `hpm_domain::DiagCode` string (e.g., `"E5010"`).
+    pub diag_code: String,
+    /// W3C trace ID propagated from `traceparent` or minted per request.
+    pub trace_id: String,
+    /// Structured compiler, planner, or risk-guard diagnostics associated with this error.
+    pub diagnostics: Vec<crate::dto::DiagnosticDto>,
+}
+
+/// Typed API error mapped deterministically to RFC 9457 `application/problem+json` responses.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ApiError {
+    /// Malformed request payload, missing field, or invalid parameter.
+    #[error("bad request [{diag_code}]: {detail}")]
+    BadRequest {
+        /// Canonical `DiagCode`.
+        diag_code: DiagCode,
+        /// Short title.
+        title: &'static str,
+        /// Sanitized detail message.
+        detail: String,
+        /// Request path.
+        instance: String,
+        /// Active trace ID.
+        trace_id: String,
+    },
+    /// Missing or invalid `X-HPM-Session` authentication header (`401 Unauthorized`).
+    #[error("unauthorized [{diag_code}]: {detail}")]
+    Unauthorized {
+        /// Canonical `DiagCode`.
+        diag_code: DiagCode,
+        /// Short title.
+        title: &'static str,
+        /// Sanitized detail message.
+        detail: String,
+        /// Request path.
+        instance: String,
+        /// Active trace ID.
+        trace_id: String,
+    },
+    /// Forbidden request rejected by origin or authorization policy (`403 Forbidden`).
+    #[error("forbidden [{diag_code}]: {detail}")]
+    Forbidden {
+        /// Canonical `DiagCode`.
+        diag_code: DiagCode,
+        /// Short title.
+        title: &'static str,
+        /// Sanitized detail message.
+        detail: String,
+        /// Request path.
+        instance: String,
+        /// Active trace ID.
+        trace_id: String,
+    },
+    /// Request body exceeded configured `max_body_bytes` cap (`413 Payload Too Large`).
+    #[error("payload too large (max {max_bytes} bytes)")]
+    PayloadTooLarge {
+        /// Maximum allowed bytes.
+        max_bytes: usize,
+        /// Request path.
+        instance: String,
+        /// Active trace ID.
+        trace_id: String,
+    },
+    /// Strict `INV-CLI-06` violation: caller submitted forbidden private key, mnemonic, or keystore
+    /// material over HTTP! Never logs or echoes raw secret field names or values.
+    #[error("zero-custody violation: HPM-CUSTODY-REJECTED")]
+    ZeroCustodyViolation {
+        /// Request path.
+        instance: String,
+        /// Active trace ID.
+        trace_id: String,
+    },
+    /// Unverified offline-witness or unverified-guard simulation rejected from `POST /v1/execute`
+    /// (`422 Unprocessable Entity`, `code: "HPM-SIM-UNVERIFIED"`).
+    #[error("simulation unverified: {detail}")]
+    SimulationUnverified {
+        /// Sanitized detail message.
+        detail: String,
+        /// Request path.
+        instance: String,
+        /// Active trace ID.
+        trace_id: String,
+    },
+    /// Requested resource (plan, simulation, saga, protocol) was not found.
+    #[error("not found: {detail}")]
+    NotFound {
+        /// Sanitized detail message.
+        detail: String,
+        /// Request path.
+        instance: String,
+        /// Active trace ID.
+        trace_id: String,
+    },
+    /// Domain, compilation, risk-mandate, or simulation validation failure (`422 Unprocessable Entity`).
+    #[error("unprocessable [{diag_code}]: {detail}")]
+    Unprocessable {
+        /// Canonical `DiagCode`.
+        diag_code: DiagCode,
+        /// Short title.
+        title: &'static str,
+        /// Sanitized detail message.
+        detail: String,
+        /// Request path.
+        instance: String,
+        /// Active trace ID.
+        trace_id: String,
+        /// Structured diagnostics.
+        diagnostics: Vec<Diagnostic>,
+    },
+    /// Approval digest, execution ID, or simulation certificate validation failed (`409 Conflict` / `422`).
+    #[error("approval gate rejected [{diag_code}]: {detail}")]
+    ApprovalRejected {
+        /// Canonical `DiagCode`.
+        diag_code: DiagCode,
+        /// Short title.
+        title: &'static str,
+        /// Sanitized detail message.
+        detail: String,
+        /// Request path.
+        instance: String,
+        /// Active trace ID.
+        trace_id: String,
+    },
+    /// Upstream `erpc` or required durable store unavailable (`503 Service Unavailable`).
+    #[error("service unavailable [{diag_code}]: {detail}")]
+    ServiceUnavailable {
+        /// Canonical `DiagCode`.
+        diag_code: DiagCode,
+        /// Short title.
+        title: &'static str,
+        /// Sanitized detail message.
+        detail: String,
+        /// Request path.
+        instance: String,
+        /// Active trace ID.
+        trace_id: String,
+    },
+    /// Request exceeded configured unary timeout (`504 Gateway Timeout`).
+    #[error("request timed out after {timeout_secs}s")]
+    RequestTimeout {
+        /// Configured timeout seconds.
+        timeout_secs: u64,
+        /// Request path.
+        instance: String,
+        /// Active trace ID.
+        trace_id: String,
+    },
+    /// Internal runtime or serialization error (`500 Internal Server Error`).
+    #[error("internal error [{diag_code}]: {detail}")]
+    Internal {
+        /// Canonical `DiagCode`.
+        diag_code: DiagCode,
+        /// Sanitized detail message.
+        detail: String,
+        /// Request path.
+        instance: String,
+        /// Active trace ID.
+        trace_id: String,
+    },
+}
+
+impl ApiError {
+    /// Converts this typed error into an HTTP status code and canonical [`ProblemDetailsDto`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive RFC 9457 ProblemDetails mapping across all closed ApiError variants"
+    )]
+    #[must_use]
+    pub fn into_status_and_problem(self) -> (StatusCode, ProblemDetailsDto) {
+        match self {
+            Self::BadRequest {
+                diag_code,
+                title,
+                detail,
+                instance,
+                trace_id,
+            } => (
+                StatusCode::BAD_REQUEST,
+                build_problem(
+                    StatusCode::BAD_REQUEST,
+                    diag_code,
+                    title,
+                    detail.as_str(),
+                    instance,
+                    trace_id,
+                    &[],
+                ),
+            ),
+            Self::Unauthorized {
+                diag_code,
+                title,
+                detail,
+                instance,
+                trace_id,
+            } => (
+                StatusCode::UNAUTHORIZED,
+                build_problem(
+                    StatusCode::UNAUTHORIZED,
+                    diag_code,
+                    title,
+                    detail.as_str(),
+                    instance,
+                    trace_id,
+                    &[],
+                ),
+            ),
+            Self::Forbidden {
+                diag_code,
+                title,
+                detail,
+                instance,
+                trace_id,
+            } => (
+                StatusCode::FORBIDDEN,
+                build_problem(
+                    StatusCode::FORBIDDEN,
+                    diag_code,
+                    title,
+                    detail.as_str(),
+                    instance,
+                    trace_id,
+                    &[],
+                ),
+            ),
+            Self::PayloadTooLarge {
+                max_bytes,
+                instance,
+                trace_id,
+            } => {
+                let msg =
+                    format!("request body exceeded maximum allowed size of {max_bytes} bytes");
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    build_problem(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        DiagCode::E1003,
+                        "Payload Too Large",
+                        msg.as_str(),
+                        instance,
+                        trace_id,
+                        &[],
+                    ),
+                )
+            }
+            Self::ZeroCustodyViolation { instance, trace_id } => {
+                let mut problem = build_problem(
+                    StatusCode::BAD_REQUEST,
+                    DiagCode::E5005,
+                    "Zero Key Custody Violation (INV-CLI-06)",
+                    "hpm-api strictly enforces zero key custody (HPM-CUSTODY-REJECTED) and NEVER accepts private keys, mnemonics, seeds, or keystore passphrases over HTTP. Sign unsigned EIP-1559 payloads offline, on hardware wallets, or via isolated CLI `hpm execute`.",
+                    instance,
+                    trace_id,
+                    &[],
+                );
+                problem.code = String::from("HPM-CUSTODY-REJECTED");
+                problem.problem_type =
+                    String::from("https://hpm.local/problems/HPM-CUSTODY-REJECTED");
+                (StatusCode::BAD_REQUEST, problem)
+            }
+            Self::SimulationUnverified {
+                detail,
+                instance,
+                trace_id,
+            } => {
+                let mut problem = build_problem(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    DiagCode::E8010,
+                    "Unverified Simulation Rejected (FC-01 / FC-10)",
+                    detail.as_str(),
+                    instance,
+                    trace_id,
+                    &[],
+                );
+                problem.code = String::from("HPM-SIM-UNVERIFIED");
+                problem.problem_type =
+                    String::from("https://hpm.local/problems/HPM-SIM-UNVERIFIED");
+                (StatusCode::UNPROCESSABLE_ENTITY, problem)
+            }
+            Self::NotFound {
+                detail,
+                instance,
+                trace_id,
+            } => (
+                StatusCode::NOT_FOUND,
+                build_problem(
+                    StatusCode::NOT_FOUND,
+                    DiagCode::E8001,
+                    "Resource Not Found",
+                    detail.as_str(),
+                    instance,
+                    trace_id,
+                    &[],
+                ),
+            ),
+            Self::Unprocessable {
+                diag_code,
+                title,
+                detail,
+                instance,
+                trace_id,
+                diagnostics,
+            } => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                build_problem(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    diag_code,
+                    title,
+                    detail.as_str(),
+                    instance,
+                    trace_id,
+                    &diagnostics,
+                ),
+            ),
+            Self::ApprovalRejected {
+                diag_code,
+                title,
+                detail,
+                instance,
+                trace_id,
+            } => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                build_problem(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    diag_code,
+                    title,
+                    detail.as_str(),
+                    instance,
+                    trace_id,
+                    &[],
+                ),
+            ),
+            Self::ServiceUnavailable {
+                diag_code,
+                title,
+                detail,
+                instance,
+                trace_id,
+            } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                build_problem(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    diag_code,
+                    title,
+                    detail.as_str(),
+                    instance,
+                    trace_id,
+                    &[],
+                ),
+            ),
+            Self::RequestTimeout {
+                timeout_secs,
+                instance,
+                trace_id,
+            } => {
+                let msg = format!("request exceeded configured timeout of {timeout_secs}s");
+                (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    build_problem(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        DiagCode::E6002,
+                        "Request Timed Out",
+                        msg.as_str(),
+                        instance,
+                        trace_id,
+                        &[],
+                    ),
+                )
+            }
+            Self::Internal {
+                diag_code,
+                detail,
+                instance,
+                trace_id,
+            } => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                build_problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    diag_code,
+                    "Internal Server Error",
+                    detail.as_str(),
+                    instance,
+                    trace_id,
+                    &[],
+                ),
+            ),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, problem) = self.into_status_and_problem();
+        let mut resp = (status, Json(problem)).into_response();
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(PROBLEM_JSON_CONTENT_TYPE),
+        );
+        resp
+    }
+}
+
+/// Builds a canonical RFC 9457 [`ProblemDetailsDto`] with an `HPM-*` code prefix.
+#[must_use]
+pub fn build_problem(
+    status: StatusCode,
+    diag_code: DiagCode,
+    title: &str,
+    detail: &str,
+    instance: String,
+    trace_id: String,
+    diagnostics: &[Diagnostic],
+) -> ProblemDetailsDto {
+    let raw_code = diag_code.as_str();
+    let hpm_code = format!("HPM-{raw_code}");
+    let sanitized_title = redact_secrets(title);
+    let sanitized_detail = redact_secrets(detail);
+    let sanitized_instance = {
+        let scrubbed = redact_secrets(instance.as_str());
+        if scrubbed == instance {
+            instance
+        } else {
+            scrubbed
+        }
+    };
+    let diag_dtos: Vec<crate::dto::DiagnosticDto> = diagnostics
+        .iter()
+        .map(|d| sanitize_diagnostic_dto(crate::dto::DiagnosticDto::from_domain(d)))
+        .collect();
+    ProblemDetailsDto {
+        schema_version: String::from(SCHEMA_VERSION),
+        problem_type: format!("https://hpm.local/problems/{hpm_code}"),
+        title: sanitized_title,
+        status: status.as_u16(),
+        detail: sanitized_detail,
+        instance: sanitized_instance,
+        code: hpm_code,
+        diag_code: String::from(raw_code),
+        trace_id,
+        diagnostics: diag_dtos,
+    }
+}
+
+/// Scrubs every nested string field inside a [`crate::dto::DiagnosticDto`] through
+/// [`redact_secrets`] before serialization (`M2`).
+#[must_use]
+pub fn sanitize_diagnostic_dto(mut dto: crate::dto::DiagnosticDto) -> crate::dto::DiagnosticDto {
+    dto.message = redact_secrets(dto.message.as_str());
+    dto.help = dto.help.as_deref().map(redact_secrets);
+    for label in &mut dto.labels {
+        label.message = redact_secrets(label.message.as_str());
+    }
+    for rem in &mut dto.remediations {
+        rem.message = redact_secrets(rem.message.as_str());
+        for edit in &mut rem.edits {
+            edit.replacement = redact_secrets(edit.replacement.as_str());
+        }
+    }
+    dto
+}
+
+/// Recursively inspects a raw JSON value and returns the first forbidden secret-material key name
+/// found anywhere in the payload (`INV-CLI-06`).
+#[must_use]
+pub fn find_forbidden_custody_field(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let normalized = k.to_ascii_lowercase();
+                if FORBIDDEN_CUSTODY_FIELDS
+                    .iter()
+                    .any(|forbidden| normalized == *forbidden || normalized.contains(forbidden))
+                {
+                    return Some(String::from(k.as_str()));
+                }
+                if let Some(nested) = find_forbidden_custody_field(v) {
+                    return Some(nested);
+                }
+            }
+            None
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Some(nested) = find_forbidden_custody_field(item) {
+                    return Some(nested);
+                }
+            }
+            None
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => None,
+    }
+}
+
+/// Redacts sensitive credentials and secrets from diagnostic/log strings (`SPEC-09 §4.7`, `M2`).
+///
+/// Scrubs BOTH whitespace-separated and compact non-whitespace forms of bearer/basic tokens,
+/// authorization headers (`Authorization:Bearer...`, `Bearer=...`), `X-HPM-Session:...`,
+/// `X-Api-Key:...`, API-key URL query/path segments (`/v2/<key>`), embedded URL credentials
+/// (`user:pass@`), JSON-quoted credentials, and secret-labeled key-value pairs.
+#[must_use]
+pub fn redact_secrets(input: &str) -> String {
+    let url_scrubbed = scrub_embedded_urls(input);
+    scrub_credential_patterns(url_scrubbed.as_str())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UrlQuoteDelimiter {
+    Unquoted,
+    SingleQuoted,
+}
+
+/// Maximum recursion depth for scrubbing embedded URLs inside non-sensitive query values (`#483`).
+const MAX_URL_SCRUB_DEPTH: u8 = 4;
+
+fn is_known_url_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http"
+            | "https"
+            | "ws"
+            | "wss"
+            | "postgres"
+            | "postgresql"
+            | "redis"
+            | "rediss"
+            | "amqp"
+            | "amqps"
+            | "ftp"
+            | "ftps"
+            | "grpc"
+            | "grpcs"
+            | "mongodb"
+            | "mysql"
+            | "sqlite"
+            | "rpc"
+    )
+}
+
+/// Locates the earliest byte offset BEFORE `?`/`#` in `tail` where another known-scheme
+/// `<scheme>://` URL begins immediately after a `,` or `;` list separator (e.g.
+/// `https://a.example/v1/mainnet,https://user:pw@b.example/v2/secret`), NEVER splitting inside
+/// query values or fragments (`#477`, `#483`).
+fn find_next_embedded_url_start(tail: &str) -> Option<usize> {
+    let prefix_limit = tail.find(['?', '#']).unwrap_or(tail.len());
+    let prefix = tail.get(..prefix_limit)?;
+    let bytes = prefix.as_bytes();
+    let mut search_pos = 0usize;
+    while let Some(slice) = prefix.get(search_pos..) {
+        let rel = slice.find("://")?;
+        let sep_pos = search_pos.saturating_add(rel);
+        let mut start = sep_pos;
+        while start > 0 {
+            let prev = bytes.get(start.saturating_sub(1)).copied().unwrap_or(0);
+            if prev.is_ascii_alphanumeric() || matches!(prev, b'+' | b'-' | b'.') {
+                start = start.saturating_sub(1);
+            } else {
+                break;
+            }
+        }
+        if start < sep_pos
+            && (start == 0 || matches!(bytes.get(start.saturating_sub(1)), Some(b',' | b';')))
+            && prefix.get(start..sep_pos).is_some_and(is_known_url_scheme)
+        {
+            return Some(start);
+        }
+        search_pos = sep_pos.saturating_add(3);
+    }
+    None
+}
+
+fn scrub_embedded_urls(input: &str) -> String {
+    scrub_embedded_urls_depth(input, 0)
+}
+
+fn scrub_embedded_urls_depth(input: &str, depth: u8) -> String {
+    if depth >= MAX_URL_SCRUB_DEPTH {
+        return String::from("[REDACTED_URL]");
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+
+    while let Some(rest) = input.get(cursor..) {
+        let Some(rel) = rest.find("://") else {
+            out.push_str(rest);
+            break;
+        };
+        let scheme_end = cursor.saturating_add(rel);
+        let mut scheme_start = scheme_end;
+        while scheme_start > cursor {
+            let prev = bytes
+                .get(scheme_start.saturating_sub(1))
+                .copied()
+                .unwrap_or(0);
+            if prev.is_ascii_alphanumeric() || matches!(prev, b'+' | b'-' | b'.') {
+                scheme_start = scheme_start.saturating_sub(1);
+            } else {
+                break;
+            }
+        }
+        if scheme_start == scheme_end
+            || !bytes.get(scheme_start).is_some_and(u8::is_ascii_alphabetic)
+        {
+            let next_pos = scheme_end.saturating_add(3);
+            if let Some(chunk) = input.get(cursor..next_pos) {
+                out.push_str(chunk);
+            }
+            cursor = next_pos;
+            continue;
+        }
+
+        let quote_delim =
+            if scheme_start > 0 && bytes.get(scheme_start.saturating_sub(1)) == Some(&b'\'') {
+                UrlQuoteDelimiter::SingleQuoted
+            } else {
+                UrlQuoteDelimiter::Unquoted
+            };
+        let after_sep = scheme_end.saturating_add(3);
+        let mut url_end = input.len();
+        if let Some(tail) = input.get(after_sep..) {
+            if let Some(next_url_rel) = find_next_embedded_url_start(tail) {
+                url_end = url_end.min(after_sep.saturating_add(next_url_rel));
+            }
+            let scan_limit = url_end.saturating_sub(after_sep);
+            if let Some(scan_tail) = tail.get(..scan_limit) {
+                let mut bracket_depth: usize = 0;
+                for (offset, ch) in scan_tail.char_indices() {
+                    if ch == '[' {
+                        bracket_depth = bracket_depth.saturating_add(1);
+                        continue;
+                    }
+                    if ch == ']' {
+                        if bracket_depth > 0 {
+                            bracket_depth = bracket_depth.saturating_sub(1);
+                            continue;
+                        }
+                        url_end = after_sep.saturating_add(offset);
+                        break;
+                    }
+                    if ch.is_whitespace()
+                        || ch.is_control()
+                        || (ch == '\'' && quote_delim == UrlQuoteDelimiter::SingleQuoted)
+                        || matches!(ch, '"' | '<' | '>' | '{' | '}' | '`' | '|' | '\\' | '^')
+                    {
+                        url_end = after_sep.saturating_add(offset);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(prefix) = input.get(cursor..scheme_start) {
+            out.push_str(prefix);
+        }
+        if let Some(raw_url) = input.get(scheme_start..url_end) {
+            out.push_str(&redact_url_token(raw_url, quote_delim, depth));
+        }
+        cursor = url_end;
+    }
+
+    out
+}
+
+fn is_key_boundary_before(bytes: &[u8], pos: usize) -> bool {
+    if pos == 0 {
+        return true;
+    }
+    let prev = bytes.get(pos.saturating_sub(1)).copied().unwrap_or(0);
+    !prev.is_ascii_alphanumeric() && prev != b'_' && prev != b'-'
+}
+
+const fn is_value_stop_char(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            ',' | ';' | '"' | '\'' | ')' | ']' | '}' | '&' | '<' | '>' | '`'
+        )
+}
+
+fn consume_value_end(input: &str, start: usize) -> usize {
+    let Some(tail) = input.get(start..) else {
+        return input.len();
+    };
+    let bytes = tail.as_bytes();
+    if let Some(&quote @ (b'"' | b'\'')) = bytes.first() {
+        let mut escaped = false;
+        for (offset, ch) in tail.char_indices().skip(1) {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if u8::try_from(u32::from(ch)).ok() == Some(quote) {
+                return start.saturating_add(offset).saturating_add(1);
+            }
+        }
+        return input.len();
+    }
+
+    let mut end = input.len();
+    for (offset, ch) in tail.char_indices() {
+        if is_value_stop_char(ch) {
+            end = start.saturating_add(offset);
+            break;
+        }
+    }
+    end
+}
+
+fn skip_ascii_hspace(bytes: &[u8], mut pos: usize) -> usize {
+    while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
+        pos = pos.saturating_add(1);
+    }
+    pos
+}
+
+fn try_match_secret_span(input: &str, lower: &str, pos: usize) -> Option<(usize, usize, bool)> {
+    const KV_OR_HEADER_KEYS: [&str; 17] = [
+        "x-hpm-session",
+        "authorization",
+        "access_token",
+        "refresh_token",
+        "session_token",
+        "private_key",
+        "secret_key",
+        "auth_token",
+        "passphrase",
+        "x-api-key",
+        "priv_key",
+        "mnemonic",
+        "password",
+        "api_key",
+        "apikey",
+        "secret",
+        "token",
+    ];
+    const SCHEME_KEYS: [&str; 2] = ["bearer", "basic"];
+
+    let bytes = input.as_bytes();
+    if !is_key_boundary_before(bytes, pos) {
+        return None;
+    }
+    let tail_lower = lower.get(pos..)?;
+
+    for key in SCHEME_KEYS {
+        if tail_lower.starts_with(key) {
+            let after_key = pos.saturating_add(key.len());
+            let next_byte = bytes.get(after_key).copied()?;
+            if matches!(next_byte, b':' | b'=') {
+                let val_start = skip_ascii_hspace(bytes, after_key.saturating_add(1));
+                let quoted = matches!(bytes.get(val_start), Some(b'"' | b'\''));
+                let val_end = consume_value_end(input, val_start);
+                if val_end > val_start {
+                    return Some((val_start, val_end, quoted));
+                }
+            } else if matches!(next_byte, b' ' | b'\t') {
+                let val_start = skip_ascii_hspace(bytes, after_key);
+                let quoted = matches!(bytes.get(val_start), Some(b'"' | b'\''));
+                let val_end = consume_value_end(input, val_start);
+                if val_end > val_start {
+                    return Some((val_start, val_end, quoted));
+                }
+            }
+        }
+    }
+
+    for key in KV_OR_HEADER_KEYS {
+        if tail_lower.starts_with(key) {
+            let mut sep_pos = pos.saturating_add(key.len());
+            // Allow JSON-quoted key `"Authorization": "Bearer ..."`
+            if matches!(bytes.get(sep_pos), Some(b'"' | b'\'')) {
+                sep_pos = sep_pos.saturating_add(1);
+            }
+            sep_pos = skip_ascii_hspace(bytes, sep_pos);
+            let Some(&sep_byte) = bytes.get(sep_pos) else {
+                continue;
+            };
+            if matches!(sep_byte, b':' | b'=') {
+                let val_start = skip_ascii_hspace(bytes, sep_pos.saturating_add(1));
+                let quoted = matches!(bytes.get(val_start), Some(b'"' | b'\''));
+                let mut val_end = consume_value_end(input, val_start);
+                // If an unquoted `Authorization:` value begins with `Bearer ` / `Basic ` / `Token `,
+                // consume the scheme keyword AND the following credential token together!
+                if !quoted
+                    && key == "authorization"
+                    && let Some(word) = lower.get(val_start..val_end)
+                    && matches!(word, "bearer" | "basic" | "token" | "apikey")
+                {
+                    let next_start = skip_ascii_hspace(bytes, val_end);
+                    if next_start > val_end {
+                        let next_end = consume_value_end(input, next_start);
+                        if next_end > next_start {
+                            val_end = next_end;
+                        }
+                    }
+                }
+                if val_end > val_start {
+                    return Some((val_start, val_end, quoted));
+                }
+            } else if key == "authorization"
+                && let Some(after_auth) = lower.get(sep_pos..)
+                && (after_auth.starts_with("bearer") || after_auth.starts_with("basic"))
+            {
+                let scheme_len = if after_auth.starts_with("bearer") {
+                    6usize
+                } else {
+                    5usize
+                };
+                let after_scheme = sep_pos.saturating_add(scheme_len);
+                let next_start = skip_ascii_hspace(bytes, after_scheme);
+                if next_start > after_scheme {
+                    let quoted = matches!(bytes.get(next_start), Some(b'"' | b'\''));
+                    let val_end = consume_value_end(input, next_start);
+                    if val_end > next_start {
+                        return Some((next_start, val_end, quoted));
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn scrub_credential_patterns(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+
+    while let Some(rest) = input.get(cursor..) {
+        if rest.is_empty() {
+            break;
+        }
+        if let Some((val_start, val_end, quoted)) =
+            try_match_secret_span(input, lower.as_str(), cursor)
+        {
+            if let Some(prefix) = input.get(cursor..val_start) {
+                out.push_str(prefix);
+            }
+            if quoted {
+                let q = input.as_bytes().get(val_start).copied().unwrap_or(b'"');
+                let q_char = char::from(q);
+                out.push(q_char);
+                out.push_str("[REDACTED]");
+                out.push(q_char);
+            } else {
+                out.push_str("[REDACTED]");
+            }
+            cursor = val_end;
+            continue;
+        }
+
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        cursor = cursor.saturating_add(ch.len_utf8());
+    }
+
+    out
+}
+
+/// Returns `true` iff `s` ends with `)` AND left-to-right parenthesis stack depth across the
+/// preceding prefix is `0`, so an earlier unmatched `)` inside a credential can NEVER detach a
+/// later matched `)` (`#477`).
+fn trailing_close_paren_is_unmatched(s: &str) -> bool {
+    let Some(prefix) = s.strip_suffix(')') else {
+        return false;
+    };
+    let mut depth: usize = 0;
+    for ch in prefix.chars() {
+        if ch == '(' {
+            depth = depth.saturating_add(1);
+        } else if ch == ')' {
+            depth = depth.saturating_sub(1);
+        }
+    }
+    depth == 0
+}
+
+/// Strips trailing prose punctuation ONLY from the end of a scanned URL token so internal `,`, `;`,
+/// unquoted `'`, and matched `(...)` inside paths, queries, or fragments stay inside the URL and
+/// get scrubbed completely, while preserving closing `]` on bracketed IPv6 host authorities
+/// (`#471`, `#477`).
+fn trim_trailing_url_prose_punctuation(
+    token: &str,
+    quote_delim: UrlQuoteDelimiter,
+) -> (&str, &str) {
+    let mut trimmed = token;
+    loop {
+        if let Some(stripped) = trimmed.strip_suffix([',', ';', '"']) {
+            trimmed = stripped;
+            continue;
+        }
+        if quote_delim == UrlQuoteDelimiter::SingleQuoted
+            && let Some(stripped) = trimmed.strip_suffix('\'')
+        {
+            trimmed = stripped;
+            continue;
+        }
+        if trailing_close_paren_is_unmatched(trimmed)
+            && let Some(stripped) = trimmed.strip_suffix(')')
+        {
+            trimmed = stripped;
+            continue;
+        }
+        break;
+    }
+    if url::Url::parse(trimmed).is_err() {
+        trimmed = trimmed.trim_end_matches(']');
+    }
+    let suffix = token.get(trimmed.len()..).unwrap_or("");
+    (trimmed, suffix)
+}
+
+fn redact_url_token(token: &str, quote_delim: UrlQuoteDelimiter, depth: u8) -> String {
+    let (trimmed, suffix) = trim_trailing_url_prose_punctuation(token, quote_delim);
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return String::from("[REDACTED_URL]");
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        let _ = parsed.set_username("redacted");
+        let _ = parsed.set_password(Some("redacted"));
+    }
+    // Recursively scrub any embedded URL inside the path FIRST (before `/v1/`..`/token/` segment
+    // rewriting can replace `https:` with `[REDACTED]` and hide `://` before `user:pass@`), then
+    // scrub API-key path segments immediately following `/v1/`, `/v2/`, `/v3/`, `/apikey/`, etc.
+    let (path_str, mut changed_path) = if parsed.path().contains("://") {
+        (
+            scrub_embedded_urls_depth(parsed.path(), depth.saturating_add(1)),
+            true,
+        )
+    } else {
+        (String::from(parsed.path()), false)
+    };
+    let segs: Vec<&str> = path_str.split('/').collect();
+    let mut rebuilt = String::with_capacity(path_str.len());
+    for (i, seg) in segs.iter().enumerate() {
+        if i > 0 {
+            rebuilt.push('/');
+        }
+        let prev_is_key_prefix = i > 0
+            && segs.get(i.saturating_sub(1)).is_some_and(|prev| {
+                matches!(
+                    prev.to_ascii_lowercase().as_str(),
+                    "v1" | "v2" | "v3" | "apikey" | "api-key" | "key" | "rpc" | "token"
+                )
+            });
+        let seg_lower = seg.to_ascii_lowercase();
+        let is_safe_route_keyword = matches!(
+            seg_lower.as_str(),
+            "mainnet"
+                | "base"
+                | "optimism"
+                | "arbitrum"
+                | "eth"
+                | "compile"
+                | "plan"
+                | "simulate"
+                | "execute"
+                | "analyze"
+                | "positions"
+                | "protocols"
+                | "sagas"
+                | "events"
+                | "ws"
+                | "diff"
+                | "review"
+                | "openapi.json"
+                | "healthz"
+                | "readyz"
+                | "metrics"
+        );
+        if prev_is_key_prefix && !seg.is_empty() && !is_safe_route_keyword {
+            rebuilt.push_str("[REDACTED]");
+            changed_path = true;
+        } else {
+            rebuilt.push_str(seg);
+        }
+    }
+    if changed_path {
+        parsed.set_path(rebuilt.as_str());
+    }
+    scrub_url_query_pairs(&mut parsed, depth);
+    if parsed.fragment().is_some() {
+        parsed.set_fragment(None);
+    }
+    format!("{parsed}{suffix}")
+}
+
+fn scrub_url_query_pairs(parsed: &mut url::Url, depth: u8) {
+    if parsed.query().is_none() {
+        return;
+    }
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| {
+            let kl = k.to_ascii_lowercase();
+            let sensitive = kl.contains("key")
+                || kl.contains("token")
+                || kl.contains("secret")
+                || kl.contains("pass")
+                || kl.contains("auth")
+                || kl.contains("session")
+                || kl.contains("bearer");
+            let scrubbed_k = if k.contains("://") {
+                scrub_embedded_urls_depth(k.as_ref(), depth.saturating_add(1))
+            } else {
+                String::from(k.as_ref())
+            };
+            let val = if sensitive {
+                String::from("[REDACTED]")
+            } else if v.contains("://") {
+                scrub_embedded_urls_depth(v.as_ref(), depth.saturating_add(1))
+            } else {
+                String::from(v.as_ref())
+            };
+            (scrubbed_k, val)
+        })
+        .collect();
+    parsed.query_pairs_mut().clear().extend_pairs(pairs);
+}
+
+/// Maps a [`hpm_runtime::RuntimeError`] into a canonical [`ApiError`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive mapping of all RuntimeError variants to canonical RFC 9457 HTTP statuses and HPM codes"
+)]
+#[must_use]
+pub fn map_runtime_error(
+    err: hpm_runtime::RuntimeError,
+    instance: String,
+    trace_id: String,
+) -> ApiError {
+    match err {
+        hpm_runtime::RuntimeError::HclCompile { diagnostics } => ApiError::Unprocessable {
+            diag_code: diagnostics
+                .diagnostics
+                .first()
+                .map_or(DiagCode::E0001, |d| d.code),
+            title: "HCL Compilation Failed",
+            detail: format!(
+                "HCL compilation failed with {} diagnostic(s)",
+                diagnostics.diagnostics.len()
+            ),
+            instance,
+            trace_id,
+            diagnostics: diagnostics.diagnostics,
+        },
+        hpm_runtime::RuntimeError::Flow(e) => ApiError::Unprocessable {
+            diag_code: DiagCode::E4005,
+            title: "Flow DAG Planning Failed",
+            detail: format!("{e}"),
+            instance,
+            trace_id,
+            diagnostics: Vec::new(),
+        },
+        hpm_runtime::RuntimeError::Routing(e) => ApiError::Unprocessable {
+            diag_code: DiagCode::E6010,
+            title: "Convex Routing Failed",
+            detail: format!("{e}"),
+            instance,
+            trace_id,
+            diagnostics: Vec::new(),
+        },
+        hpm_runtime::RuntimeError::Lowering(e) => ApiError::Unprocessable {
+            diag_code: DiagCode::E5005,
+            title: "Concrete Lowering Failed",
+            detail: format!("{e}"),
+            instance,
+            trace_id,
+            diagnostics: Vec::new(),
+        },
+        hpm_runtime::RuntimeError::Sim(e) => ApiError::Unprocessable {
+            diag_code: DiagCode::E7001,
+            title: "Local REVM Simulation Failed",
+            detail: format!("{e}"),
+            instance,
+            trace_id,
+            diagnostics: Vec::new(),
+        },
+        hpm_runtime::RuntimeError::Accounting(e) => ApiError::Unprocessable {
+            diag_code: DiagCode::E6001,
+            title: "Accounting Evaluation Failed",
+            detail: format!("{e}"),
+            instance,
+            trace_id,
+            diagnostics: Vec::new(),
+        },
+        hpm_runtime::RuntimeError::ApprovalRejected { detail } => ApiError::ApprovalRejected {
+            diag_code: DiagCode::E8010,
+            title: "Approval Verification Failed",
+            detail: String::from(detail.as_ref()),
+            instance,
+            trace_id,
+        },
+        hpm_runtime::RuntimeError::PostAsyncReapprovalRequired { saga_id, detail } => {
+            ApiError::ApprovalRejected {
+                diag_code: DiagCode::E8010,
+                title: "Post-Async Re-Simulation & Re-Approval Required (FC-07)",
+                detail: format!("saga {saga_id:#x}: {detail}"),
+                instance,
+                trace_id,
+            }
+        }
+        hpm_runtime::RuntimeError::MissingComponent(component) => ApiError::ServiceUnavailable {
+            diag_code: DiagCode::E6002,
+            title: "Required Runtime Subsystem Unavailable",
+            detail: format!(
+                "runtime subsystem `{component}` is not configured on this hpm-api instance"
+            ),
+            instance,
+            trace_id,
+        },
+        hpm_runtime::RuntimeError::Rpc(e) => ApiError::ServiceUnavailable {
+            diag_code: DiagCode::E6002,
+            title: "Upstream eRPC Error",
+            detail: format!("{e}"),
+            instance,
+            trace_id,
+        },
+        hpm_runtime::RuntimeError::Indexer(hpm_indexer::IndexerError::InvalidInput(msg)) => {
+            ApiError::BadRequest {
+                diag_code: DiagCode::E1003,
+                title: "Invalid Historical Analytics Request",
+                detail: String::from(msg.as_ref()),
+                instance,
+                trace_id,
+            }
+        }
+        hpm_runtime::RuntimeError::Indexer(e) => ApiError::ServiceUnavailable {
+            diag_code: DiagCode::E6002,
+            title: "RPC Indexer Error",
+            detail: format!("{e}"),
+            instance,
+            trace_id,
+        },
+        hpm_runtime::RuntimeError::InvalidRequest(msg) => ApiError::BadRequest {
+            diag_code: DiagCode::E1003,
+            title: "Invalid Runtime Request",
+            detail: String::from(msg.as_ref()),
+            instance,
+            trace_id,
+        },
+        hpm_runtime::RuntimeError::EmptyHistoryCheckpoints => ApiError::Unprocessable {
+            diag_code: DiagCode::E6001,
+            title: "No Historical Checkpoints Reconstructed",
+            detail: String::from(
+                "RPC-only archive reconstruction produced zero historical checkpoints for the requested window",
+            ),
+            instance,
+            trace_id,
+            diagnostics: Vec::new(),
+        },
+        other => ApiError::Internal {
+            diag_code: DiagCode::E8001,
+            detail: format!("{other}"),
+            instance,
+            trace_id,
+        },
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use axum::http::StatusCode;
+    use hpm_domain::{
+        DiagCode, Diagnostic, DiagnosticLabel, FileId, FixApplicability, Remediation, Severity,
+        SourceSpan, TextEdit,
+    };
+
+    use super::{build_problem, redact_secrets};
+
+    #[test]
+    fn redacts_bearer_basic_authorization_and_url_api_keys() {
+        let s1 = redact_secrets("upstream rejected Authorization: Bearer super_secret_jwt_12345");
+        assert!(!s1.contains("super_secret_jwt_12345"), "got: {s1}");
+
+        let s2 = redact_secrets("failed with Basic dXNlcjpwYXNz on endpoint");
+        assert!(!s2.contains("dXNlcjpwYXNz"), "got: {s2}");
+
+        let s3 = redact_secrets(
+            "RPC error at https://user:topsecret@rpc.example.com/v2/my_live_api_key_987654?api_key=leakme&chain=base",
+        );
+        assert!(!s3.contains("topsecret"), "got: {s3}");
+        assert!(!s3.contains("my_live_api_key_987654"), "got: {s3}");
+        assert!(!s3.contains("leakme"), "got: {s3}");
+        assert!(s3.contains("chain=base"), "got: {s3}");
+    }
+
+    #[test]
+    fn redacts_compact_non_whitespace_headers_kv_pairs_json_and_embedded_urls() {
+        let synthetic_hex = format!("0x{}", "0123456789abcdef".repeat(4));
+        let compact = format!(
+            concat!(
+                "err(Authorization:BearerCompactTok999,",
+                "Bearer=bare_secret_777;",
+                "X-HPM-Session:sess_root_secret:caller_0123456789abcdef,",
+                "token=tok_val_1,api_key=ak_val_2,apikey=ak_val_3,",
+                "secret=sec_val_4,passphrase=\"multi word pass 5\",",
+                "private_key={synthetic_hex},",
+                "url=\"https://alice:hunter2@eth.rpc.local/v2/alchemy_key_xyz987/ws?token=qtok888&chain=mainnet\")"
+            ),
+            synthetic_hex = synthetic_hex
+        );
+        let scrubbed = redact_secrets(compact.as_str());
+        for leaked in [
+            "BearerCompactTok999",
+            "bare_secret_777",
+            "sess_root_secret",
+            "caller_0123456789abcdef",
+            "tok_val_1",
+            "ak_val_2",
+            "ak_val_3",
+            "sec_val_4",
+            "multi word pass 5",
+            synthetic_hex.as_str(),
+            "hunter2",
+            "alchemy_key_xyz987",
+            "qtok888",
+        ] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "secret `{leaked}` leaked in compact scrubbed output: {scrubbed}"
+            );
+        }
+        assert!(scrubbed.contains("chain=mainnet"), "got: {scrubbed}");
+
+        let json_payload = r#"{"Authorization":"Bearer eyJsecret.jwt.payload","token_id":42,"secret":"top_sec_val"}"#;
+        let scrubbed_json = redact_secrets(json_payload);
+        assert!(
+            !scrubbed_json.contains("eyJsecret.jwt.payload"),
+            "got: {scrubbed_json}"
+        );
+        assert!(
+            !scrubbed_json.contains("top_sec_val"),
+            "got: {scrubbed_json}"
+        );
+        assert!(
+            scrubbed_json.contains("\"token_id\":42"),
+            "got: {scrubbed_json}"
+        );
+    }
+
+    #[test]
+    fn build_problem_sanitizes_all_nested_diagnostic_fields() {
+        let span = SourceSpan {
+            file_id: FileId(0),
+            start: 0,
+            end: 5,
+        };
+        let diag = Diagnostic {
+            code: DiagCode::E1003,
+            severity: Severity::Error,
+            message: String::from("bad header Authorization:BearerLeakMsg123"),
+            primary_span: Some(span),
+            labels: vec![DiagnosticLabel {
+                span,
+                message: String::from("token=label_secret_456"),
+                is_primary: true,
+            }],
+            help: Some(String::from(
+                "check https://u:pass_help_789@rpc.local/v2/help_api_key_000",
+            )),
+            remediations: vec![Remediation {
+                message: String::from("remove X-HPM-Session:rem_secret_111"),
+                edits: vec![TextEdit {
+                    span,
+                    replacement: String::from("api_key=edit_secret_222"),
+                }],
+                applicability: FixApplicability::MaybeIncorrect,
+            }],
+        };
+
+        let problem = build_problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            DiagCode::E1003,
+            "Failed with Bearer=title_secret_000",
+            "detail private_key=detail_secret_999",
+            String::from("/v1/compile?api_key=inst_secret_333"),
+            String::from("trace-123"),
+            &[diag],
+        );
+        let serialized = serde_json::to_string(&problem).expect("serialize problem");
+        for leaked in [
+            "title_secret_000",
+            "detail_secret_999",
+            "inst_secret_333",
+            "BearerLeakMsg123",
+            "label_secret_456",
+            "pass_help_789",
+            "help_api_key_000",
+            "rem_secret_111",
+            "edit_secret_222",
+        ] {
+            assert!(
+                !serialized.contains(leaked),
+                "nested ProblemDetailsDto leaked `{leaked}`: {serialized}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_secrets_scrubs_ipv6_url_path_keys_and_diagnostic_dtos() {
+        let ipv6_sample = "upstream failed [https://[2001:db8::1]:8545/v2/ipv6_secret_key_42?api_key=q_ipv6_99] and https://user:pw_ipv6@[::1]:8545/v3/infura_secret_77";
+        let scrubbed = redact_secrets(ipv6_sample);
+        for leaked in [
+            "ipv6_secret_key_42",
+            "q_ipv6_99",
+            "pw_ipv6",
+            "infura_secret_77",
+        ] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "IPv6 URL secret `{leaked}` leaked: {scrubbed}"
+            );
+        }
+        assert!(
+            scrubbed.contains("[2001:db8::1]:8545"),
+            "IPv6 host authority should remain intact: {scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("[::1]:8545"),
+            "IPv6 loopback authority should remain intact: {scrubbed}"
+        );
+
+        let span = SourceSpan {
+            file_id: FileId(0),
+            start: 0,
+            end: 4,
+        };
+        let mut env = hpm_domain::DiagnosticEnvelope::new();
+        env.push(Diagnostic {
+            code: DiagCode::E1003,
+            severity: Severity::Error,
+            message: String::from(
+                "rpc https://[2001:db8::1]:8545/v2/diag_dto_secret_1 failed Authorization:BearerDiagSecret2",
+            ),
+            primary_span: Some(span),
+            labels: vec![DiagnosticLabel {
+                span,
+                message: String::from("X-HPM-Session:diag_label_secret_3"),
+                is_primary: true,
+            }],
+            help: Some(String::from("remove token=diag_help_secret_4")),
+            remediations: vec![Remediation {
+                message: String::from("replace api_key=diag_rem_secret_5"),
+                edits: vec![TextEdit {
+                    span,
+                    replacement: String::from("secret=diag_edit_secret_6"),
+                }],
+                applicability: FixApplicability::MaybeIncorrect,
+            }],
+        });
+
+        // Shared DTO conversion boundary (`DiagnosticEnvelopeDto::from_domain` + `CompileResponse::from_outcome`)
+        // MUST redact secrets even when invoked directly without going through `ApiError`.
+        let dto_env = crate::dto::DiagnosticEnvelopeDto::from_domain(&env, Some("test"));
+        let compile_resp = crate::dto::CompileResponse::from_outcome(
+            &hpm_hcl::CompileOutcome {
+                program: None,
+                diagnostics: env,
+            },
+            "test",
+            Some(String::from(
+                "rendered snippet: https://[2001:db8::1]:8545/v2/rendered_secret_7 Bearer rendered_tok_8",
+            )),
+        );
+        let env_json = serde_json::to_string(&dto_env).expect("serialize DiagnosticEnvelopeDto");
+        let resp_json = serde_json::to_string(&compile_resp).expect("serialize CompileResponse");
+        for leaked in [
+            "diag_dto_secret_1",
+            "BearerDiagSecret2",
+            "diag_label_secret_3",
+            "diag_help_secret_4",
+            "diag_rem_secret_5",
+            "diag_edit_secret_6",
+        ] {
+            assert!(
+                !env_json.contains(leaked),
+                "DiagnosticEnvelopeDto leaked `{leaked}`: {env_json}"
+            );
+            assert!(
+                !resp_json.contains(leaked),
+                "CompileResponse diagnostics leaked `{leaked}`: {resp_json}"
+            );
+        }
+        for leaked in ["rendered_secret_7", "rendered_tok_8"] {
+            assert!(
+                !resp_json.contains(leaked),
+                "CompileResponse rendered_diagnostics leaked `{leaked}`: {resp_json}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_secrets_scrubs_short_path_keys_and_url_fragments_while_preserving_safe_routes() {
+        // `#465` M2: short (<8 char) path keys after key prefixes + URL fragments MUST be scrubbed.
+        assert_eq!(
+            redact_secrets("https://[2001:db8::1]:8545/v2/secret"),
+            "https://[2001:db8::1]:8545/v2/[REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets("https://rpc.example.com/v2/k"),
+            "https://rpc.example.com/v2/[REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets("https://rpc.example.com/apikey/ab#token=xyz_frag_secret"),
+            "https://rpc.example.com/apikey/[REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets("https://[2001:db8::1]:8545/rpc/abc#access_token=frag999"),
+            "https://[2001:db8::1]:8545/rpc/[REDACTED]"
+        );
+
+        // Safe API & chain route segments MUST remain intact.
+        for safe in [
+            "http://127.0.0.1:8787/v1/compile",
+            "http://127.0.0.1:8787/v1/analyze",
+            "http://127.0.0.1:8787/v1/plan",
+            "http://127.0.0.1:8787/v1/simulate",
+            "https://rpc.example.com/v1/mainnet",
+            "https://rpc.example.com/v1/base",
+        ] {
+            assert_eq!(
+                redact_secrets(safe),
+                safe,
+                "safe route `{safe}` was unexpectedly redacted"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_secrets_handles_rfc3986_delimiters_inside_urls_and_prose_punctuation() {
+        // `#471` M2: `;`, `,`, and balanced `(...)` inside URL path/query/fragment MUST NOT truncate
+        // the URL token mid-credential.
+        let tricky = "err https://rpc.example.com/v2/abc;def,ghi?api_key=x;y,z&chain=base#frag;s1,s2 and https://[2001:db8::1]:8545/v2/k(1)secret";
+        let scrubbed = redact_secrets(tricky);
+        for leaked in [
+            "abc", "def", "ghi", "x;y,z", "frag", "s1", "s2", "k(1)", "secret",
+        ] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "RFC 3986 URL credential `{leaked}` leaked: {scrubbed}"
+            );
+        }
+        assert!(scrubbed.contains("chain=base"), "got: {scrubbed}");
+
+        // Balanced parens inside outer prose parens trim only the outer unmatched `)`.
+        assert_eq!(
+            redact_secrets("(https://[2001:db8::1]:8545/v2/k(1))"),
+            "(https://[2001:db8::1]:8545/v2/[REDACTED])"
+        );
+
+        // Prose-separated URLs preserve outer `,`, `(...)`, and `;` while scrubbing both keys.
+        assert_eq!(
+            redact_secrets(
+                "first https://rpc.example.com/v2/s1, second (https://rpc.example.com/v2/s2); done"
+            ),
+            "first https://rpc.example.com/v2/[REDACTED], second (https://rpc.example.com/v2/[REDACTED]); done"
+        );
+    }
+
+    #[test]
+    fn redact_secrets_splits_concatenated_urls_preserves_unquoted_apostrophes_and_stack_parens() {
+        // `#477` M2: Comma- and semicolon-concatenated URLs without whitespace MUST be independently
+        // parsed and redacted so the second URL's userinfo/path secrets are never absorbed.
+        let comma_pair = "https://a.example/v1/mainnet,https://user:pw@b.example/v2/secret";
+        let scrubbed_comma = redact_secrets(comma_pair);
+        assert_eq!(
+            scrubbed_comma,
+            "https://a.example/v1/mainnet,https://redacted:redacted@b.example/v2/[REDACTED]"
+        );
+
+        let semi_pair = "https://a.example/v2/s1;https://user:pw@b.example/v2/s2";
+        let scrubbed_semi = redact_secrets(semi_pair);
+        assert_eq!(
+            scrubbed_semi,
+            "https://a.example/v2/[REDACTED];https://redacted:redacted@b.example/v2/[REDACTED]"
+        );
+
+        // Unquoted literal apostrophe inside RFC 3986 path stays inside the token and redacts cleanly;
+        // single-quoted URL preserves outer `'...'` quotes while redacting the inner key.
+        assert_eq!(
+            redact_secrets("https://a.example/v2/abc'def"),
+            "https://a.example/v2/[REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets("'https://a.example/v2/abc'"),
+            "'https://a.example/v2/[REDACTED]'"
+        );
+
+        // Exact stack-depth parenthesis trimming: an earlier unmatched `)` does NOT detach a later
+        // matched `)`, while outer enclosing `(...)` trims ONLY the outer unmatched `)`.
+        assert_eq!(
+            redact_secrets("https://a.example/v2/a)b(c)"),
+            "https://a.example/v2/[REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets("(https://a.example/v2/a)b(c))"),
+            "(https://a.example/v2/[REDACTED])"
+        );
+    }
+
+    #[test]
+    fn redact_secrets_preserves_query_and_fragment_boundaries_and_scrubs_nested_query_urls() {
+        // `#483` M2: URL-shaped sensitive query values & fragments MUST NOT split the outer URL.
+        for sample in [
+            "https://a.example/v1/mainnet?api_key=https://secret-host/secret_key",
+            "https://a.example/v1/mainnet?token=tok://secret_value",
+            "https://a.example/v1/mainnet#https://secret-host/frag_secret",
+            "https://a.example/v1/mainnet#tok://frag_secret",
+        ] {
+            let scrubbed = redact_secrets(sample);
+            for leaked in [
+                "secret-host",
+                "secret_key",
+                "secret_value",
+                "frag_secret",
+                "tok://",
+            ] {
+                assert!(
+                    !scrubbed.contains(leaked),
+                    "query/fragment URL secret `{leaked}` leaked in `{scrubbed}` (from `{sample}`)"
+                );
+            }
+        }
+
+        // Non-sensitive query params carrying embedded or comma-concatenated URLs MUST be
+        // recursively scrubbed (both raw and percent-encoded).
+        for sample in [
+            "https://a.example/v1/mainnet?next=https://user:pw_nested@b.example/v2/secret_nested",
+            "https://a.example/v1/mainnet?foo=bar,https://user:pw_nested@b.example/v2/secret_nested",
+            "https://a.example/v1/mainnet?next=https%3A%2F%2Fuser%3Apw_nested%40b.example%2Fv2%2Fsecret_nested",
+        ] {
+            let scrubbed = redact_secrets(sample);
+            for leaked in ["pw_nested", "secret_nested"] {
+                assert!(
+                    !scrubbed.contains(leaked),
+                    "nested query URL secret `{leaked}` leaked in `{scrubbed}` (from `{sample}`)"
+                );
+            }
+        }
+
+        // Malformed nested `https://http://...` fails closed to `[REDACTED_URL]`.
+        let malformed = redact_secrets("https://http://user:pw_mal@b.example/v2/secret_mal");
+        assert!(!malformed.contains("pw_mal"), "got: {malformed}");
+        assert!(!malformed.contains("secret_mal"), "got: {malformed}");
+    }
+
+    #[test]
+    fn redact_secrets_tracks_nested_ipv6_brackets_query_names_and_nested_paths() {
+        // `#489` M2: Raw nested IPv6 URL inside query (both bare and enclosed in outer prose `[...]`)
+        // MUST NOT terminate at the inner `]`.
+        for sample in [
+            "https://a.example/v1/mainnet?next=https://[2001:db8::1]:8545/v2/ipv6_nested_secret",
+            "[https://a.example/v1/mainnet?next=https://[2001:db8::1]:8545/v2/ipv6_nested_secret]",
+        ] {
+            let scrubbed = redact_secrets(sample);
+            assert!(
+                !scrubbed.contains("ipv6_nested_secret"),
+                "nested IPv6 URL secret leaked in `{scrubbed}` (from `{sample}`)"
+            );
+            if sample.starts_with('[') {
+                assert!(
+                    scrubbed.starts_with('[') && scrubbed.ends_with(']'),
+                    "outer prose brackets should be preserved: `{scrubbed}`"
+                );
+            }
+        }
+
+        // Embedded/comma-concatenated URLs inside query parameter NAMES (`k`) MUST be scrubbed.
+        for sample in [
+            "https://a.example/v1/mainnet?foo,https://user:pw_k@b.example/v2/k_secret=1",
+            "https://a.example/v1/mainnet?a=1&https://user:pw_k2@b.example/v2/k_secret2",
+        ] {
+            let scrubbed = redact_secrets(sample);
+            for leaked in ["pw_k", "k_secret", "pw_k2", "k_secret2"] {
+                assert!(
+                    !scrubbed.contains(leaked),
+                    "query-name URL secret `{leaked}` leaked in `{scrubbed}` (from `{sample}`)"
+                );
+            }
+        }
+
+        // Nested URL inside rebuilt path (`/proxy/https://...` AND `/v2/https://...`) MUST scrub
+        // userinfo & path key even when immediately preceded by a key-prefix segment (`/v2/`).
+        for sample in [
+            "https://a.example/proxy/https://user:pw_p@b.example/v2/p_secret",
+            "https://a.example/v2/https://user:pw_v2@b.example/v2/v2_secret",
+        ] {
+            let nested_path = redact_secrets(sample);
+            for leaked in ["pw_p", "p_secret", "pw_v2", "v2_secret"] {
+                assert!(
+                    !nested_path.contains(leaked),
+                    "nested path URL secret `{leaked}` leaked in `{nested_path}` (from `{sample}`)"
+                );
+            }
+        }
+    }
+}

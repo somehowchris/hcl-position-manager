@@ -1,0 +1,1549 @@
+"use client";
+
+/**
+ * Route 5 (`/analytics/history`): Historical Wallet Analytics (ADR-026 / SPEC-10 §6.4.2).
+ *
+ * - Strictly general RPC-only wallet reconstruction via `POST /api/hpm/v1/analyze`: the address
+ *   input starts EMPTY (zero default / held-out addresses per `ADR-010`).
+ * - Results carry an explicit provenance line; whenever the form drifts from the submitted query
+ *   a saffron notice appears and CSV/JSON downloads are disabled until re-run. Backend answers for
+ *   a different address, cost-basis method or earlier window are flagged, never silently shown.
+ * - Attribution reads the FINAL cumulative series values (never sums cumulative checkpoints) and
+ *   closes on a hairline waterfall with a residual price/market row and a NAV mismatch check.
+ * - Unknown lot PnL / borrow interest render "—" (never a fabricated 0.00).
+ * - Browser-local reconcile reports every skipped CSV row and why.
+ */
+
+import React, { useCallback, useId, useMemo, useState } from "react";
+import { usePreferences } from "@/components/providers/PreferencesProvider";
+import { StatusBadge, StatusGlyph } from "@/components/glacier/StatusGlyph";
+import {
+  AlpineHorizonVignette,
+  DemoModeBanner,
+  OfflineStateCard,
+} from "@/components/glacier/BrandArt";
+import {
+  EditorialSheet,
+  FigureStrip,
+  FractionHeader,
+  HairlineRows,
+  HairlineWaterfall,
+  MuseumLabel,
+  PageHeader,
+  QuietToggleGroup,
+  type WaterfallStep,
+} from "@/components/glacier/Surfaces";
+import { AddressChip, Amount, SvgPatternsDefs } from "@/components/glacier/FinancialPrimitives";
+import { analyzeWalletHistory } from "@/lib/api/client";
+import type {
+  ApiResult,
+  CostBasisMethod,
+  HistoricalAnalyticsPayload,
+  HistoricalCheckpoint,
+} from "@/lib/api/types";
+import {
+  formatBps,
+  formatDecimalString,
+  formatInteger,
+  formatPercentFromBps,
+  truncateAddress,
+} from "@/lib/format/amount";
+import type { MessageKey } from "@/lib/i18n/messages";
+
+const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+
+const COST_BASIS_OPTIONS: readonly CostBasisMethod[] = ["fifo", "weighted_average", "specific_id"];
+const COST_BASIS_KEYS: Record<CostBasisMethod, MessageKey> = {
+  fifo: "history.costBasis.fifo",
+  weighted_average: "history.costBasis.weighted_average",
+  specific_id: "history.costBasis.specific_id",
+};
+
+interface QueryParams {
+  readonly address: string;
+  readonly chain: string;
+  readonly fromDate: string;
+  readonly toDate: string;
+  readonly costBasisMethod: CostBasisMethod;
+}
+
+function buildCsv(payload: HistoricalAnalyticsPayload): string {
+  if (payload.reconciliationCsv) return payload.reconciliationCsv;
+  const header = [
+    "timestamp_utc",
+    "chain",
+    "block_number",
+    "block_hash",
+    "base_currency",
+    "onchain_mark_base",
+    "swap_realizable_base",
+    "spread_bps",
+    "external_cashflow_base",
+    "native_yield_base",
+    "swap_fees_base",
+    "incentives_base",
+    "protocol_fees_base",
+    "gas_fees_base",
+    "borrow_interest_base",
+    "twr_index",
+    "mwr_bps",
+    "completeness",
+  ].join(",");
+
+  const rows = payload.checkpoints.map((c) =>
+    [
+      new Date(c.timestampUnixSecs * 1000).toISOString(),
+      c.chain,
+      c.blockNumber,
+      c.blockHash,
+      payload.baseCurrency,
+      c.onchainMarkBase ?? "",
+      c.swapRealizableBase ?? "",
+      c.exitGapBps ?? "",
+      c.externalCashflowBase,
+      c.nativeYieldBase,
+      c.swapFeesBase,
+      c.incentivesBase,
+      c.protocolFeesBase,
+      c.gasFeesBase,
+      c.borrowInterestBase ?? "",
+      c.twrIndex ?? "",
+      c.mwrBps ?? "",
+      c.completeness,
+    ].join(","),
+  );
+  return [header, ...rows].join("\r\n");
+}
+
+interface ReconcileRow {
+  readonly dateLabel: string;
+  readonly hpmExit: number;
+  readonly externalVal: number;
+  readonly deltaBps: number;
+  readonly inBand: boolean;
+}
+
+interface SkippedRow {
+  readonly dateLabel: string;
+  readonly reason: "noCheckpoint" | "invalidValue";
+}
+
+/** Plain "—" for values the backend did not report (never an "unpriced" pill, never 0.00). */
+function NotReported() {
+  const { t } = usePreferences();
+  return (
+    <span className="type-body-sm text-ink-3">
+      <span aria-hidden="true">—</span>
+      <span className="sr-only">{t("history.lots.notReported")}</span>
+    </span>
+  );
+}
+
+export function HistoricalAnalyticsView() {
+  const { locale, t } = usePreferences();
+  const formId = useId();
+  const addressErrorId = `${formId}-address-error`;
+  const staleNoticeId = `${formId}-stale-notice`;
+
+  const [address, setAddress] = useState("");
+  const [chain, setChain] = useState("Base");
+  const [fromDate, setFromDate] = useState("2026-09-01");
+  const [toDate, setToDate] = useState("2026-11-28");
+  const [costBasis, setCostBasis] = useState<CostBasisMethod>("fifo");
+  const [addressTouched, setAddressTouched] = useState(false);
+
+  const [submitted, setSubmitted] = useState<QueryParams | null>(null);
+  const [result, setResult] = useState<ApiResult<HistoricalAnalyticsPayload> | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  const [curveMode, setCurveMode] = useState<"value" | "twr">("value");
+  const [attributionMode, setAttributionMode] = useState<"bridge" | "periods">("bridge");
+  const [bottomTab, setBottomTab] = useState<"lots" | "reconcile">("lots");
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const [pinnedIdx, setPinnedIdx] = useState<number>(0);
+
+  const [toleranceBps, setToleranceBps] = useState(25);
+  const [externalCsvText, setExternalCsvText] = useState("date,nav_usdc\n");
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
+
+  const trimmedAddress = address.trim();
+  const addressValid = ADDRESS_RE.test(trimmedAddress);
+  const showAddressError = addressTouched && !addressValid;
+
+  const runQuery = useCallback(async (params: QueryParams) => {
+    setLoading(true);
+    setExportNotice(null);
+    setSubmitted(params);
+    const res = await analyzeWalletHistory(params);
+    setResult(res);
+    if (res.ok && res.data.checkpoints.length > 0) {
+      setPinnedIdx(res.data.checkpoints.length - 1);
+    }
+    setLoading(false);
+  }, []);
+
+  // Query fires strictly on form submission so a live mount has 0 unprompted network errors.
+  const handleRunAnalysis = useCallback(
+    async (ev: React.FormEvent) => {
+      ev.preventDefault();
+      setAddressTouched(true);
+      if (!ADDRESS_RE.test(address.trim())) {
+        document.getElementById("history-address")?.focus();
+        return;
+      }
+      await runQuery({
+        address: address.trim(),
+        chain,
+        fromDate,
+        toDate,
+        costBasisMethod: costBasis,
+      });
+    },
+    [address, chain, fromDate, toDate, costBasis, runQuery],
+  );
+
+  const payload = result && result.ok ? result.data : null;
+  const isDemo = Boolean(result && result.ok && result.source === "demo");
+
+  // Form drift vs the query that produced the loaded results → stale, downloads locked.
+  const isStale = Boolean(
+    payload &&
+      submitted &&
+      (trimmedAddress.toLowerCase() !== submitted.address.toLowerCase() ||
+        chain !== submitted.chain ||
+        fromDate !== submitted.fromDate ||
+        toDate !== submitted.toDate ||
+        costBasis !== submitted.costBasisMethod),
+  );
+  const addressMismatch = Boolean(
+    payload &&
+      submitted &&
+      payload.address &&
+      payload.address.toLowerCase() !== submitted.address.toLowerCase(),
+  );
+  const methodMismatch = Boolean(
+    payload && submitted && payload.costBasisMethod !== submitted.costBasisMethod,
+  );
+  const windowStartsEarly = Boolean(
+    payload && submitted && payload.fromDate !== "—" && payload.fromDate < submitted.fromDate,
+  );
+
+  const handleDownloadCsv = useCallback(() => {
+    if (!payload || isStale) return;
+    const csv = buildCsv(payload);
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `hpm-reconcile-${(payload.address || "wallet").slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setExportNotice(t("history.exportedCsv"));
+  }, [payload, isStale, t]);
+
+  const handleDownloadJson = useCallback(() => {
+    if (!payload || isStale) return;
+    const json = payload.reconciliationJson ?? JSON.stringify(payload, null, 2);
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `hpm-reconcile-${(payload.address || "wallet").slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setExportNotice(t("history.exportedJson"));
+  }, [payload, isStale, t]);
+
+  // Segmented SVG paths that strictly break across unpriced checkpoints — ZERO interpolation.
+  const chartGeometry = useMemo(() => {
+    const pts = payload?.checkpoints ?? [];
+    const width = 720;
+    const padL = 56;
+    const padR = 20;
+    const plotW = width - padL - padR;
+
+    const valuedNums: number[] = [];
+    for (const c of pts) {
+      if (curveMode === "value") {
+        if (c.onchainMarkBase !== null) valuedNums.push(c.onchainMarkBase);
+        if (c.swapRealizableBase !== null) valuedNums.push(c.swapRealizableBase);
+      } else if (c.twrIndex !== null) {
+        valuedNums.push(c.twrIndex);
+      }
+    }
+    const minVal = valuedNums.length > 0 ? Math.min(...valuedNums) * 0.985 : 0;
+    const maxVal = valuedNums.length > 0 ? Math.max(...valuedNums) * 1.015 : 100;
+    const span = Math.max(1, maxVal - minVal);
+
+    // x is proportional to each checkpoint's real timestamp (never its array index), so uneven
+    // checkpoint spacing and the unpriced gap land on their true dates.
+    const firstTs = pts[0]?.timestampUnixSecs ?? 0;
+    const lastTs = pts[pts.length - 1]?.timestampUnixSecs ?? firstTs;
+    const tsSpan = lastTs - firstTs;
+    const xFor = (i: number) => {
+      if (pts.length <= 1) return padL + plotW / 2;
+      const ts = pts[i]?.timestampUnixSecs;
+      if (tsSpan > 0 && ts !== undefined && ts > 0) {
+        return padL + ((ts - firstTs) / tsSpan) * plotW;
+      }
+      return padL + (i / (pts.length - 1)) * plotW;
+    };
+    /** Bar width that never overlaps a neighbour on the timestamp axis (1.5 units of air). */
+    const barWidthAt = (i: number, maxW: number) => {
+      const x = xFor(i);
+      const prevGap = i > 0 ? x - xFor(i - 1) : Number.POSITIVE_INFINITY;
+      const nextGap = i < pts.length - 1 ? xFor(i + 1) - x : Number.POSITIVE_INFINITY;
+      const room = Math.min(prevGap, nextGap) - 1.5;
+      return Math.max(2.5, Math.min(maxW, Number.isFinite(room) ? room : maxW));
+    };
+    const yForVal = (v: number) => 172 - ((v - minVal) / span) * 144;
+    const maxBps = Math.max(80, ...pts.map((c) => c.exitGapBps ?? 0));
+    const yForBps = (bps: number) => 68 - (Math.min(maxBps, bps) / maxBps) * 48;
+
+    const buildSegments = (selector: (c: HistoricalCheckpoint) => number | null) => {
+      const segs: string[] = [];
+      let current: string[] = [];
+      pts.forEach((c, idx) => {
+        const val = selector(c);
+        if (val === null) {
+          if (current.length > 1) segs.push(current.join(" "));
+          current = [];
+        } else {
+          current.push(
+            `${current.length === 0 ? "M" : "L"} ${xFor(idx).toFixed(1)} ${yForVal(val).toFixed(1)}`,
+          );
+        }
+      });
+      if (current.length > 1) segs.push(current.join(" "));
+      return segs;
+    };
+
+    const markSegments = curveMode === "value" ? buildSegments((c) => c.onchainMarkBase) : [];
+    const exitSegments =
+      curveMode === "value"
+        ? buildSegments((c) => c.swapRealizableBase)
+        : buildSegments((c) => c.twrIndex);
+
+    const xTicks: { idx: number; label: string }[] = [];
+    if (pts.length === 1) {
+      xTicks.push({ idx: 0, label: pts[0]!.dateLabel });
+    } else if (pts.length > 1) {
+      const midTs = firstTs + tsSpan / 2;
+      let mid = Math.floor((pts.length - 1) / 2);
+      if (tsSpan > 0) {
+        // Keep the mid tick clear of unpriced markers so their dated labels never collide.
+        const unpricedXs = pts.flatMap((c, i) => (c.completeness === "unpriced" ? [xFor(i)] : []));
+        let best = Number.POSITIVE_INFINITY;
+        pts.forEach((c, i) => {
+          const d = Math.abs(c.timestampUnixSecs - midTs);
+          const nearUnpriced = unpricedXs.some((ux) => Math.abs(ux - xFor(i)) < 40);
+          if (d < best && c.completeness !== "unpriced" && !nearUnpriced) {
+            best = d;
+            mid = i;
+          }
+        });
+      }
+      const indices = Array.from(new Set([0, mid, pts.length - 1]));
+      for (const i of indices) {
+        xTicks.push({ idx: i, label: pts[i]!.dateLabel });
+      }
+    }
+
+    // Checkpoints before the requested From date are shaded and labeled (never silently mixed in).
+    const firstInWindow = submitted
+      ? pts.findIndex((c) => c.dateLabel >= submitted.fromDate)
+      : 0;
+    const outsideUntilX =
+      firstInWindow > 0 ? (xFor(firstInWindow - 1) + xFor(firstInWindow)) / 2 : null;
+
+    return {
+      width,
+      padL,
+      padR,
+      minVal,
+      maxVal,
+      maxBps,
+      xFor,
+      barWidthAt,
+      yForVal,
+      yForBps,
+      markSegments,
+      exitSegments,
+      xTicks,
+      outsideUntilX,
+    };
+  }, [payload, curveMode, submitted]);
+
+  // FINAL cumulative attribution (series fields are cumulative to each checkpoint — never summed).
+  const attribution = useMemo(() => {
+    if (!payload) return null;
+    const pts = payload.checkpoints;
+    const finalCp =
+      [...pts].reverse().find((c) => c.completeness !== "unpriced") ?? pts[pts.length - 1] ?? null;
+    const nativeYield = finalCp?.nativeYieldBase ?? 0;
+    const swapFees = finalCp?.swapFeesBase ?? 0;
+    const incentives = finalCp?.incentivesBase ?? 0;
+    const protocolFees = finalCp?.protocolFeesBase ?? 0;
+    const gasFees = finalCp?.gasFeesBase ?? 0;
+    const borrowInterest = finalCp?.borrowInterestBase ?? null;
+    const itemized =
+      nativeYield + swapFees + incentives + protocolFees + gasFees + (borrowInterest ?? 0);
+    // Unknown summary figures stay unknown: no residual or close check is fabricated from 0.
+    const { totalPnlBase: pnl, endNavBase, startNavBase, netContributionsBase } = payload.summary;
+    const residual = pnl !== null ? pnl - itemized : null;
+    const navMath =
+      endNavBase !== null && startNavBase !== null && netContributionsBase !== null
+        ? endNavBase - startNavBase - netContributionsBase
+        : null;
+    const closes = pnl !== null && navMath !== null && Math.abs(navMath - pnl) <= 0.01;
+    return {
+      asOf: finalCp?.dateLabel ?? "—",
+      nativeYield,
+      swapFees,
+      incentives,
+      protocolFees,
+      gasFees,
+      borrowInterest,
+      residual,
+      pnl,
+      navMath,
+      closes,
+    };
+  }, [payload]);
+
+  // Per-period increments derived from consecutive cumulative checkpoints.
+  const periodBars = useMemo(() => {
+    const pts = payload?.checkpoints ?? [];
+    const rows = pts.map((c, idx) => {
+      const prev = idx > 0 ? pts[idx - 1] : undefined;
+      if (!prev) return null;
+      const dYield = c.nativeYieldBase - prev.nativeYieldBase;
+      const dSwap = c.swapFeesBase - prev.swapFeesBase;
+      const dInc = c.incentivesBase - prev.incentivesBase;
+      const dCost =
+        c.protocolFeesBase -
+        prev.protocolFeesBase +
+        (c.gasFeesBase - prev.gasFeesBase) +
+        ((c.borrowInterestBase ?? 0) - (prev.borrowInterestBase ?? 0));
+      return { idx, unpriced: c.completeness === "unpriced", dYield, dSwap, dInc, dCost };
+    });
+    const valid = rows.filter((r): r is NonNullable<typeof r> => r !== null);
+    const scale = Math.max(
+      1,
+      ...valid.map((r) => Math.max(0, r.dYield) + Math.max(0, r.dSwap) + Math.max(0, r.dInc)),
+      ...valid.map((r) => Math.abs(Math.min(0, r.dCost))),
+    );
+    return { rows: valid, scale };
+  }, [payload]);
+
+  const reconcile = useMemo(() => {
+    const rows: ReconcileRow[] = [];
+    const skipped: SkippedRow[] = [];
+    if (!payload) return { rows, skipped };
+    const byDate = new Map<string, number>();
+    for (const c of payload.checkpoints) {
+      if (c.swapRealizableBase !== null) byDate.set(c.dateLabel, c.swapRealizableBase);
+    }
+    const lines = externalCsvText.trim().split(/\r?\n/).slice(1);
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const [rawDate = "", rawVal = ""] = line.split(",");
+      const dateLabel = rawDate.trim();
+      if (!dateLabel) continue;
+      const ext = Number(rawVal.trim());
+      if (!rawVal.trim() || !Number.isFinite(ext)) {
+        skipped.push({ dateLabel, reason: "invalidValue" });
+        continue;
+      }
+      const hpm = byDate.get(dateLabel);
+      if (hpm === undefined) {
+        skipped.push({ dateLabel, reason: "noCheckpoint" });
+        continue;
+      }
+      const deltaBps = Math.round(((hpm - ext) / Math.max(1, ext)) * 10000);
+      rows.push({
+        dateLabel,
+        hpmExit: hpm,
+        externalVal: ext,
+        deltaBps,
+        inBand: Math.abs(deltaBps) <= toleranceBps,
+      });
+    }
+    return { rows, skipped };
+  }, [externalCsvText, payload, toleranceBps]);
+
+  const inBandCount = reconcile.rows.filter((r) => r.inBand).length;
+  const activeCheckpoint = payload
+    ? (payload.checkpoints[hoveredIdx ?? pinnedIdx] ?? payload.checkpoints[0] ?? null)
+    : null;
+  const pinnedCheckpoint = payload
+    ? (payload.checkpoints[pinnedIdx] ?? payload.checkpoints[payload.checkpoints.length - 1] ?? null)
+    : null;
+
+  const ccy = payload?.baseCurrency ?? "USDC";
+  const money = (n: number, signed = false) =>
+    formatDecimalString(n.toFixed(2), { locale, signed });
+
+  const fieldClass =
+    "w-full rounded-xl border border-line-control bg-sheet px-3 py-2 text-ink min-h-10";
+
+  const attributionSteps: readonly WaterfallStep[] = attribution
+    ? [
+        {
+          id: "yield",
+          label: t("history.attr.yield"),
+          delta: attribution.nativeYield,
+          tone: "gain",
+          value: <Amount value={attribution.nativeYield.toFixed(2)} signed className="type-body-sm" />,
+        },
+        {
+          id: "swap-fees",
+          label: t("history.attr.swapFees"),
+          delta: attribution.swapFees,
+          tone: "gain",
+          value: <Amount value={attribution.swapFees.toFixed(2)} signed className="type-body-sm" />,
+        },
+        {
+          id: "incentives",
+          label: t("history.attr.incentives"),
+          delta: attribution.incentives,
+          tone: "incentives",
+          value: <Amount value={attribution.incentives.toFixed(2)} signed className="type-body-sm" />,
+        },
+        {
+          id: "protocol-fees",
+          label: t("history.attr.protocolFees"),
+          delta: attribution.protocolFees,
+          tone: "cost",
+          value: <Amount value={attribution.protocolFees.toFixed(2)} signed className="type-body-sm" />,
+        },
+        {
+          id: "gas",
+          label: t("history.attr.gas"),
+          delta: attribution.gasFees,
+          tone: "cost",
+          value: <Amount value={attribution.gasFees.toFixed(2)} signed className="type-body-sm" />,
+        },
+        {
+          id: "borrow",
+          label: t("history.attr.borrow"),
+          delta: attribution.borrowInterest ?? 0,
+          tone: "cost",
+          note: attribution.borrowInterest === null ? t("history.attr.notReported") : undefined,
+          value:
+            attribution.borrowInterest === null ? (
+              <NotReported />
+            ) : (
+              <Amount value={attribution.borrowInterest.toFixed(2)} signed className="type-body-sm" />
+            ),
+        },
+        ...(attribution.residual !== null
+          ? [
+              {
+                id: "residual",
+                label: t("history.attr.residual"),
+                delta: attribution.residual,
+                tone: "residual" as const,
+                note: t("history.attr.residualNote"),
+                testId: "history-attr-residual",
+                value: <Amount value={attribution.residual.toFixed(2)} signed className="type-body-sm" />,
+              },
+            ]
+          : []),
+      ]
+    : [];
+
+  return (
+    <div className="space-y-8">
+      {isDemo && <DemoModeBanner />}
+
+      <PageHeader
+        title={t("history.titleLead")}
+        subtitle={t("history.titleContext")}
+        rightSlot={
+          payload ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="history-export-csv"
+                onClick={handleDownloadCsv}
+                disabled={isStale}
+                aria-describedby={isStale ? staleNoticeId : undefined}
+                className="firn-ghost-btn type-caption min-h-9 disabled:cursor-not-allowed disabled:text-ink-3"
+              >
+                {t("history.exportCsv2")}
+              </button>
+              <button
+                type="button"
+                data-testid="history-export-json"
+                onClick={handleDownloadJson}
+                disabled={isStale}
+                aria-describedby={isStale ? staleNoticeId : undefined}
+                className="firn-ghost-btn type-caption min-h-9 disabled:cursor-not-allowed disabled:text-ink-3"
+              >
+                {t("history.exportJson")}
+              </button>
+            </div>
+          ) : undefined
+        }
+      />
+
+      {/* RPC-only query bar — wide full-address input (no last-character clipping) */}
+      <EditorialSheet as="section" aria-label={t("history.runAnalysis")}>
+        <form
+          onSubmit={handleRunAnalysis}
+          noValidate
+          data-testid="history-query-form"
+          className="grid grid-cols-1 gap-3.5 md:grid-cols-12 items-start"
+        >
+          <div className="md:col-span-5 space-y-1">
+            <label htmlFor="history-address" className="block type-caption font-medium text-ink-2">
+              {t("history.addressLabel")}
+            </label>
+            <input
+              id="history-address"
+              data-testid="history-address-input"
+              type="text"
+              inputMode="text"
+              autoComplete="off"
+              spellCheck={false}
+              aria-required="true"
+              aria-invalid={showAddressError}
+              aria-describedby={showAddressError ? addressErrorId : undefined}
+              value={address}
+              onChange={(ev) => setAddress(ev.target.value)}
+              onBlur={() => {
+                if (address.trim()) setAddressTouched(true);
+              }}
+              placeholder={t("history.addressPlaceholder")}
+              className={`${fieldClass} type-hash ${showAddressError ? "border-garnet-ink" : ""}`}
+            />
+            {showAddressError && (
+              <p id={addressErrorId} className="type-caption text-garnet-ink">
+                {t("history.addressRequired")}
+              </p>
+            )}
+          </div>
+
+          <div className="md:col-span-2 space-y-1">
+            <label htmlFor="history-chain" className="block type-caption font-medium text-ink-2">
+              {t("history.chainLabel")}
+            </label>
+            <select
+              id="history-chain"
+              value={chain}
+              onChange={(ev) => setChain(ev.target.value)}
+              className={`${fieldClass} type-caption font-medium`}
+            >
+              <option value="Base">Base</option>
+              <option value="Ethereum Mainnet">Ethereum Mainnet</option>
+              <option value="Optimism">Optimism</option>
+              <option value="Arbitrum One">Arbitrum One</option>
+            </select>
+          </div>
+
+          <div className="md:col-span-2 space-y-1">
+            <label htmlFor="history-from" className="block type-caption font-medium text-ink-2">
+              {t("history.fromLabel")}
+            </label>
+            <input
+              id="history-from"
+              type="date"
+              value={fromDate}
+              onChange={(ev) => setFromDate(ev.target.value)}
+              className={`${fieldClass} type-caption`}
+            />
+          </div>
+
+          <div className="md:col-span-2 space-y-1">
+            <label htmlFor="history-to" className="block type-caption font-medium text-ink-2">
+              {t("history.toLabel")}
+            </label>
+            <input
+              id="history-to"
+              type="date"
+              value={toDate}
+              onChange={(ev) => setToDate(ev.target.value)}
+              className={`${fieldClass} type-caption`}
+            />
+          </div>
+
+          <div className="md:col-span-1 space-y-1">
+            <label htmlFor="history-cost-basis" className="block type-caption font-medium text-ink-2">
+              {t("history.costBasisLabel")}
+            </label>
+            <select
+              id="history-cost-basis"
+              data-testid="history-cost-basis-select"
+              value={costBasis}
+              onChange={(ev) => setCostBasis(ev.target.value as CostBasisMethod)}
+              className={`${fieldClass} px-2 type-caption font-medium`}
+            >
+              {COST_BASIS_OPTIONS.map((m) => (
+                <option key={m} value={m}>
+                  {t(COST_BASIS_KEYS[m])}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="md:col-span-12 flex justify-end pt-1">
+            <button
+              type="submit"
+              data-testid="history-run-btn"
+              data-variant="primary"
+              disabled={loading}
+              className="firn-pill-cta px-6 py-2.5 type-body-sm min-h-10"
+            >
+              {loading ? t("history.reconstructing") : t("history.runAnalysis")}
+            </button>
+          </div>
+        </form>
+      </EditorialSheet>
+
+      {/* Ready prompt before the first query (0 unprompted 503 console errors on live mount) */}
+      {result === null && !loading && (
+        <EditorialSheet as="section" data-testid="history-ready-state">
+          <div className="grid grid-cols-1 gap-6 md:grid-cols-12 items-center">
+            <div className="md:col-span-7 space-y-2.5">
+              <h2 className="type-title text-ink">{t("history.readyTitle")}</h2>
+              <p className="type-body text-ink-2 max-w-prose">{t("history.readyBody")}</p>
+            </div>
+            <div className="md:col-span-5 flex justify-center md:justify-end">
+              <AlpineHorizonVignette variant="paper" className="w-full max-w-64 h-auto" />
+            </div>
+          </div>
+        </EditorialSheet>
+      )}
+
+      {/* Fail-closed HTTP 503 offline state */}
+      {result && !result.ok && (
+        <OfflineStateCard
+          onRetry={submitted ? () => void runQuery(submitted) : undefined}
+          detail={result.detail}
+        />
+      )}
+
+      {exportNotice && (
+        <p role="status" className="type-caption text-lagoon-ink">
+          {exportNotice}
+        </p>
+      )}
+
+      {payload && attribution && (
+        <>
+          {/* Provenance + honesty notices */}
+          <div className="space-y-2" data-testid="history-provenance">
+            <p className="type-caption text-ink-2" data-ui-number="true">
+              <span className="font-medium text-ink">{t("history.loadedLabel")}</span>{" "}
+              <bdi dir="ltr" className="type-hash text-ink" title={payload.address}>
+                {payload.address ? truncateAddress(payload.address) : "—"}
+              </bdi>
+              {" · "}
+              {payload.chain} · {payload.fromDate} → {payload.toDate} ·{" "}
+              {t(COST_BASIS_KEYS[payload.costBasisMethod])}
+            </p>
+
+            {isStale && (
+              <p
+                id={staleNoticeId}
+                role="status"
+                data-testid="history-stale-notice"
+                className="flex flex-wrap items-center gap-2 rounded-lg border border-saffron-ink bg-saffron-wash px-3 py-2 type-caption text-ink"
+              >
+                <StatusGlyph state="caution" size={14} decorative />
+                <span className="font-medium">{t("history.staleNotice")}</span>
+                <span className="text-ink-2">{t("history.staleDownloads")}</span>
+              </p>
+            )}
+
+            {(addressMismatch || methodMismatch || windowStartsEarly) && (
+              <ul className="space-y-1 type-caption text-saffron-ink" data-testid="history-response-mismatch">
+                {addressMismatch && submitted && (
+                  <li className="flex items-start gap-1.5">
+                    <StatusGlyph state="caution" size={14} decorative className="mt-0.5" />
+                    <span>
+                      {t("history.addressMismatchLead")}{" "}
+                      <bdi dir="ltr" className="type-hash">{truncateAddress(payload.address)}</bdi>,{" "}
+                      {t("history.addressMismatchTail")}{" "}
+                      <bdi dir="ltr" className="type-hash">{truncateAddress(submitted.address)}</bdi>.
+                    </span>
+                  </li>
+                )}
+                {methodMismatch && submitted && (
+                  <li className="flex items-start gap-1.5">
+                    <StatusGlyph state="caution" size={14} decorative className="mt-0.5" />
+                    <span>
+                      {t("history.methodMismatch")} {t(COST_BASIS_KEYS[payload.costBasisMethod])} ≠{" "}
+                      {t(COST_BASIS_KEYS[submitted.costBasisMethod])}
+                    </span>
+                  </li>
+                )}
+                {windowStartsEarly && submitted && (
+                  <li className="flex items-start gap-1.5">
+                    <StatusGlyph state="caution" size={14} decorative className="mt-0.5" />
+                    <span>
+                      {t("history.windowEarlyLead")} {payload.fromDate},{" "}
+                      {t("history.windowEarlyTail")} {submitted.fromDate}.
+                    </span>
+                  </li>
+                )}
+              </ul>
+            )}
+          </div>
+
+          <FractionHeader
+            completed={payload.backfillCompleted}
+            total={payload.backfillTotal}
+            label={t("history.checkpointsLabel")}
+            detail={
+              <>
+                <span className="type-hash">#{formatInteger(payload.latestBlock, locale)}</span> ·{" "}
+                {payload.fromDate} → {payload.toDate}
+              </>
+            }
+          />
+
+          <FigureStrip
+            ariaLabel={t("history.figuresLabel")}
+            items={[
+              {
+                id: "twr",
+                label: t("history.kpiTwr"),
+                value:
+                  payload.summary.windowTwrBps !== null
+                    ? formatPercentFromBps(payload.summary.windowTwrBps, locale)
+                    : "—",
+                detail: t("history.fig.twrDetail"),
+              },
+              {
+                id: "mwr",
+                label: t("history.kpiMwr"),
+                value:
+                  payload.summary.windowMwrBps !== null
+                    ? formatPercentFromBps(payload.summary.windowMwrBps, locale)
+                    : "—",
+                detail: t("history.fig.mwrDetail"),
+              },
+              {
+                id: "pnl",
+                label: t("history.fig.pnl"),
+                value:
+                  payload.summary.totalPnlBase !== null ? (
+                    <Amount
+                      value={payload.summary.totalPnlBase.toFixed(2)}
+                      denom={ccy}
+                      signed
+                      prefixAtLeast={payload.summary.hasIncompleteCheckpoints}
+                      className="type-figure"
+                    />
+                  ) : (
+                    "—"
+                  ),
+                detail: `${t("history.fig.pnlDetail")} ${
+                  payload.summary.netContributionsBase !== null
+                    ? `${money(payload.summary.netContributionsBase, true)} ${ccy}`
+                    : "—"
+                }`,
+              },
+              {
+                id: "gap",
+                label: t("history.kpiGap"),
+                value:
+                  payload.summary.currentGapBps !== null
+                    ? formatBps(payload.summary.currentGapBps, locale, { decimals: 0 })
+                    : "—",
+                detail: payload.summary.hasIncompleteCheckpoints
+                  ? t("history.fig.gapBreak")
+                  : t("history.fig.gapAllPriced"),
+              },
+            ]}
+          />
+
+          {/* Equity curve + aligned exit gap strip + the single elevated Pinned Checkpoint card */}
+          {payload.checkpoints.length > 0 && activeCheckpoint && pinnedCheckpoint && (
+            <div className="grid grid-cols-1 gap-x-10 gap-y-8 xl:grid-cols-12 items-start">
+              <EditorialSheet as="section" aria-labelledby="history-chart-title" className="xl:col-span-8">
+                <figure className="m-0 space-y-4">
+                  <div className="flex flex-wrap items-end justify-between gap-3">
+                    <div className="space-y-1">
+                      <h2 id="history-chart-title" className="type-title text-ink">
+                        {t("history.chartTitle")}
+                      </h2>
+                      <div className="flex flex-wrap items-center gap-4 type-caption text-ink-2">
+                        <span data-ui-number="true">
+                          {activeCheckpoint.dateLabel} ·{" "}
+                          {activeCheckpoint.swapRealizableBase !== null
+                            ? `${money(activeCheckpoint.swapRealizableBase)} ${ccy}`
+                            : t("fin.unpriced")}
+                        </span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span aria-hidden="true" className="inline-block w-4 border-t-2 border-dashed border-ink-2" />
+                          <span>{t("review.accountingMark")}</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span aria-hidden="true" className="inline-block w-4 border-t-2 border-lagoon-ink" />
+                          <span>{t("review.realizableExit")}</span>
+                        </span>
+                      </div>
+                    </div>
+
+                    <QuietToggleGroup
+                      label={t("history.chartModeLabel")}
+                      value={curveMode}
+                      onChange={setCurveMode}
+                      options={[
+                        { value: "value", label: t("history.modeValue"), testId: "history-mode-value" },
+                        { value: "twr", label: t("history.modeTwr"), testId: "history-mode-twr" },
+                      ]}
+                    />
+                  </div>
+
+                  <svg
+                    viewBox={`0 0 ${chartGeometry.width} 214`}
+                    className="w-full h-52 block"
+                    role="img"
+                    aria-label={t("history.chartAria")}
+                  >
+                    {/* Checkpoints before the requested window: shaded + labeled */}
+                    {chartGeometry.outsideUntilX !== null && (
+                      <g aria-hidden="true">
+                        <rect
+                          x={chartGeometry.padL}
+                          y="20"
+                          width={Math.max(0, chartGeometry.outsideUntilX - chartGeometry.padL)}
+                          height="152"
+                          fill="var(--well)"
+                          fillOpacity="0.8"
+                        />
+                        <text
+                          x={chartGeometry.padL + 4}
+                          y="32"
+                          fill="var(--ink-2)"
+                          fontSize="11"
+                        >
+                          {t("history.outsideWindow")}
+                        </text>
+                      </g>
+                    )}
+
+                    {[0, 0.5, 1].map((frac) => {
+                      const y = 172 - frac * 144;
+                      const val =
+                        chartGeometry.minVal + frac * (chartGeometry.maxVal - chartGeometry.minVal);
+                      return (
+                        <g key={frac}>
+                          <line
+                            x1={chartGeometry.padL}
+                            y1={y}
+                            x2={chartGeometry.width - chartGeometry.padR}
+                            y2={y}
+                            stroke="var(--rule)"
+                          />
+                          <text
+                            x={chartGeometry.padL - 8}
+                            y={y + 4}
+                            textAnchor="end"
+                            fill="var(--ink-3)"
+                            fontSize="11"
+                            fontFamily="var(--font-mono)"
+                          >
+                            {curveMode === "value"
+                              ? val >= 1000
+                                ? `${Math.round(val / 1000)}k`
+                                : val.toFixed(0)
+                              : val.toFixed(1)}
+                          </text>
+                        </g>
+                      );
+                    })}
+
+                    {chartGeometry.xTicks.map((tick) => {
+                      const tx = chartGeometry.xFor(tick.idx);
+                      return (
+                        <text
+                          key={tick.idx}
+                          x={tx}
+                          y="206"
+                          textAnchor={
+                            tick.idx === 0
+                              ? "start"
+                              : tick.idx === payload.checkpoints.length - 1
+                                ? "end"
+                                : "middle"
+                          }
+                          fill="var(--ink-3)"
+                          fontSize="11"
+                          fontFamily="var(--font-mono)"
+                        >
+                          {tick.label}
+                        </text>
+                      );
+                    })}
+
+                    {chartGeometry.markSegments.map((d, idx) => (
+                      <path
+                        key={`m-${idx}`}
+                        d={d}
+                        fill="none"
+                        stroke="var(--ink-2)"
+                        strokeWidth="1.5"
+                        strokeDasharray="4 4"
+                      />
+                    ))}
+
+                    {chartGeometry.exitSegments.map((d, idx) => (
+                      <path key={`e-${idx}`} d={d} fill="none" stroke="var(--lagoon-ink)" strokeWidth="2" />
+                    ))}
+
+                    {payload.checkpoints.map((c, idx) => {
+                      const cx = chartGeometry.xFor(idx);
+                      const val = curveMode === "value" ? c.swapRealizableBase : c.twrIndex;
+                      const isPinned = idx === pinnedIdx;
+                      return (
+                        <g
+                          key={`${c.timestampUnixSecs}-${idx}`}
+                          className="cursor-pointer"
+                          onMouseEnter={() => setHoveredIdx(idx)}
+                          onMouseLeave={() => setHoveredIdx(null)}
+                          onClick={() => setPinnedIdx(idx)}
+                        >
+                          <rect x={cx - 10} y="16" width="20" height="168" fill="transparent" />
+                          {val === null ? (
+                            <g>
+                              <rect x={cx - 8} y="24" width="16" height="148" fill="var(--well)" fillOpacity="0.7" />
+                              <circle cx={cx} cy="172" r="4.5" fill="var(--sheet)" stroke="var(--ink-2)" strokeWidth="1.5" />
+                              <text x={cx} y="190" textAnchor="middle" fill="var(--ink-2)" fontSize="11">
+                                <tspan fontFamily="var(--font-mono)">{c.dateLabel}</tspan>
+                                {` · ${t("fin.unpriced")}`}
+                              </text>
+                            </g>
+                          ) : (
+                            <>
+                              {isPinned && (
+                                <line x1={cx} y1="24" x2={cx} y2="172" stroke="var(--glacier)" strokeWidth="1.25" />
+                              )}
+                              <circle
+                                cx={cx}
+                                cy={chartGeometry.yForVal(val)}
+                                r={isPinned ? 4.5 : hoveredIdx === idx ? 3.5 : 2.25}
+                                fill={isPinned ? "var(--glacier)" : "var(--lagoon-ink)"}
+                                stroke={isPinned ? "var(--sheet)" : "none"}
+                                strokeWidth={isPinned ? 1.5 : 0}
+                              />
+                            </>
+                          )}
+                        </g>
+                      );
+                    })}
+                  </svg>
+
+                  {/* Aligned exit gap strip (bps) */}
+                  <div className="pt-3 border-t border-rule space-y-1.5">
+                    <div className="flex items-center justify-between type-caption text-ink-2">
+                      <span className="font-medium">{t("history.exitGapStrip")}</span>
+                      <span className="text-ink-3">{t("history.sharedAxis")}</span>
+                    </div>
+                    <svg
+                      viewBox={`0 0 ${chartGeometry.width} 82`}
+                      className="w-full h-20 block"
+                      role="img"
+                      aria-label={t("history.gapStripAria")}
+                    >
+                      <SvgPatternsDefs idPrefix="eg" />
+                      <line
+                        x1={chartGeometry.padL}
+                        y1="68"
+                        x2={chartGeometry.width - chartGeometry.padR}
+                        y2="68"
+                        stroke="var(--line-control)"
+                      />
+                      <text x={chartGeometry.padL - 8} y="71" textAnchor="end" fill="var(--ink-3)" fontSize="11" fontFamily="var(--font-mono)">
+                        0
+                      </text>
+                      <text x={chartGeometry.padL - 8} y="24" textAnchor="end" fill="var(--ink-3)" fontSize="11" fontFamily="var(--font-mono)">
+                        {chartGeometry.maxBps} bps
+                      </text>
+                      {payload.checkpoints.map((c, idx) => {
+                        const cx = chartGeometry.xFor(idx);
+                        if (c.exitGapBps === null) return null;
+                        const topY = chartGeometry.yForBps(c.exitGapBps);
+                        const h = Math.max(2, 68 - topY);
+                        const gapW = chartGeometry.barWidthAt(idx, 10);
+                        return (
+                          <rect
+                            key={`gap-${c.timestampUnixSecs}-${idx}`}
+                            x={cx - gapW / 2}
+                            y={topY}
+                            width={gapW}
+                            height={h}
+                            rx="1.5"
+                            fill={idx === pinnedIdx ? "var(--glacier)" : "url(#eg-gap)"}
+                            stroke="var(--ink-2)"
+                            strokeWidth="0.75"
+                            onClick={() => setPinnedIdx(idx)}
+                            className="cursor-pointer"
+                          />
+                        );
+                      })}
+                    </svg>
+                  </div>
+                  <MuseumLabel finding={t("history.zeroInterp")} detail={t("history.pinInstruction")} />
+                </figure>
+              </EditorialSheet>
+
+              {/* The view's ONLY elevated card: Pinned Checkpoint */}
+              <aside className="xl:col-span-4" aria-labelledby="history-pinned-title">
+                <EditorialSheet elevated className="p-5 space-y-3">
+                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-rule">
+                    <h2 id="history-pinned-title" className="type-title text-ink">
+                      {t("history.pinnedCheckpoint")}
+                    </h2>
+                    <StatusBadge
+                      state={pinnedCheckpoint.completeness === "unpriced" ? "incomplete" : "final-sealed"}
+                      label={pinnedCheckpoint.dateLabel}
+                      tone={pinnedCheckpoint.completeness === "unpriced" ? "neutral" : "lagoon"}
+                    />
+                  </div>
+                  <HairlineRows
+                    rows={[
+                      { id: "chain", term: t("history.chainLabel"), detail: pinnedCheckpoint.chain },
+                      {
+                        id: "block",
+                        term: t("history.pin.blockNumber"),
+                        detail: (
+                          <span className="type-hash" data-ui-number="true">
+                            #{formatInteger(pinnedCheckpoint.blockNumber, locale)}
+                          </span>
+                        ),
+                      },
+                      ...(pinnedCheckpoint.blockHash
+                        ? [
+                            {
+                              id: "hash",
+                              term: t("history.pin.blockHash"),
+                              detail: <AddressChip address={pinnedCheckpoint.blockHash} />,
+                            },
+                          ]
+                        : []),
+                      {
+                        id: "mark",
+                        term: t("review.accountingMark"),
+                        detail: (
+                          <Amount
+                            value={pinnedCheckpoint.onchainMarkBase?.toFixed(2) ?? null}
+                            denom={ccy}
+                            outcome={pinnedCheckpoint.completeness === "unpriced" ? "unpriced" : "valued"}
+                            className="type-body-sm"
+                          />
+                        ),
+                      },
+                      {
+                        id: "exit",
+                        term: t("review.realizableExit"),
+                        detail: (
+                          <Amount
+                            value={pinnedCheckpoint.swapRealizableBase?.toFixed(2) ?? null}
+                            denom={ccy}
+                            outcome={pinnedCheckpoint.completeness === "unpriced" ? "unpriced" : "valued"}
+                            className="type-body-medium"
+                          />
+                        ),
+                      },
+                      {
+                        id: "gap",
+                        term: t("review.inefficiencyGap"),
+                        detail:
+                          pinnedCheckpoint.exitGapBps !== null ? (
+                            <span data-ui-number="true">
+                              {formatBps(pinnedCheckpoint.exitGapBps, locale, { decimals: 0 })}
+                            </span>
+                          ) : (
+                            <NotReported />
+                          ),
+                      },
+                      {
+                        id: "cf",
+                        term: t("history.pin.externalCashflow"),
+                        detail: (
+                          <Amount
+                            value={pinnedCheckpoint.externalCashflowBase.toFixed(2)}
+                            denom={ccy}
+                            signed
+                            className="type-body-sm"
+                          />
+                        ),
+                      },
+                    ]}
+                  />
+                </EditorialSheet>
+              </aside>
+            </div>
+          )}
+
+          {/* PnL attribution: hairline waterfall from final cumulative values, closing to Window PnL */}
+          <EditorialSheet as="section" aria-labelledby="history-attr-title" className="space-y-4">
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <h2 id="history-attr-title" className="type-title text-ink">
+                {t("history.attrTitle")}
+              </h2>
+              <QuietToggleGroup
+                label={t("history.attrModeLabel")}
+                value={attributionMode}
+                onChange={setAttributionMode}
+                options={[
+                  { value: "bridge", label: t("history.attrBridge"), testId: "history-attr-bridge" },
+                  { value: "periods", label: t("history.attrPeriods"), testId: "history-attr-periods" },
+                ]}
+              />
+            </div>
+
+            {attributionMode === "bridge" ? (
+              <div className="space-y-2.5">
+                <HairlineWaterfall
+                  testId="history-attribution-waterfall"
+                  ariaLabel={t("history.attrTitle")}
+                  openLabel={t("history.attr.open")}
+                  openValue={
+                    payload.summary.netContributionsBase !== null ? (
+                      <Amount
+                        value={payload.summary.netContributionsBase.toFixed(2)}
+                        denom={ccy}
+                        signed
+                        className="type-body-sm"
+                      />
+                    ) : (
+                      <NotReported />
+                    )
+                  }
+                  steps={attributionSteps}
+                  closeLabel={t("history.attr.close")}
+                  closeValue={
+                    attribution.pnl !== null ? (
+                      <Amount
+                        value={attribution.pnl.toFixed(2)}
+                        denom={ccy}
+                        signed
+                        prefixAtLeast={payload.summary.hasIncompleteCheckpoints}
+                        className="type-body-medium"
+                      />
+                    ) : (
+                      <NotReported />
+                    )
+                  }
+                  closeSlot={
+                    attribution.pnl === null || attribution.navMath === null ? (
+                      <span className="type-caption text-ink-3">{t("history.attr.notReported")}</span>
+                    ) : attribution.closes ? (
+                      <span className="inline-flex items-center gap-1 type-caption text-lagoon-ink">
+                        <StatusGlyph state="succeeded" size={14} decorative />
+                        {t("history.attr.closes")}
+                      </span>
+                    ) : (
+                      <span
+                        data-testid="history-attr-mismatch"
+                        className="inline-flex items-center gap-1 type-caption font-medium text-garnet-ink"
+                      >
+                        <StatusGlyph state="failed" size={14} decorative />
+                        {t("history.attr.mismatch")} {money(attribution.navMath ?? 0, true)} {ccy}
+                      </span>
+                    )
+                  }
+                />
+                <p className="type-caption text-ink-3" data-ui-number="true">
+                  {t("history.attr.cumulativeNote")} {attribution.asOf} · {t("history.attr.formula")}
+                  {payload.summary.incentivesSharePct !== null &&
+                    ` · ${t("history.attr.incentivesShare")} ${formatInteger(payload.summary.incentivesSharePct, locale)}%`}
+                </p>
+              </div>
+            ) : (
+              <figure className="m-0 space-y-2">
+                <svg
+                  viewBox="0 0 720 172"
+                  className="w-full h-44 block"
+                  role="img"
+                  aria-label={t("history.periods.aria")}
+                >
+                  <SvgPatternsDefs idPrefix="pb" />
+                  <line
+                    x1={chartGeometry.padL}
+                    y1="100"
+                    x2={chartGeometry.width - chartGeometry.padR}
+                    y2="100"
+                    stroke="var(--line-control)"
+                  />
+                  <text x={chartGeometry.padL - 8} y="104" textAnchor="end" fill="var(--ink-3)" fontSize="11" fontFamily="var(--font-mono)">
+                    0
+                  </text>
+                  <text x={chartGeometry.padL - 8} y="40" textAnchor="end" fill="var(--ink-3)" fontSize="11" fontFamily="var(--font-mono)">
+                    {formatDecimalString(periodBars.scale.toFixed(0), { locale, compact: true })}
+                  </text>
+                  {periodBars.rows.map((r) => {
+                    const cx = chartGeometry.xFor(r.idx);
+                    const barW = chartGeometry.barWidthAt(r.idx, 14);
+                    const unit = 64 / periodBars.scale;
+                    const yH = Math.max(0, r.dYield) * unit;
+                    const sH = Math.max(0, r.dSwap) * unit;
+                    const iH = Math.max(0, r.dInc) * unit;
+                    const costH = Math.abs(Math.min(0, r.dCost)) * unit;
+                    if (r.unpriced) {
+                      return (
+                        <circle
+                          key={`pb-${r.idx}`}
+                          cx={cx}
+                          cy="100"
+                          r="3.5"
+                          fill="var(--sheet)"
+                          stroke="var(--ink-2)"
+                          strokeWidth="1.25"
+                        />
+                      );
+                    }
+                    return (
+                      <g key={`pb-${r.idx}`}>
+                        <rect x={cx - barW / 2} y={100 - yH} width={barW} height={yH} fill="url(#pb-yield)" />
+                        <rect x={cx - barW / 2} y={100 - yH - sH} width={barW} height={sH} fill="url(#pb-principal)" />
+                        <rect x={cx - barW / 2} y={100 - yH - sH - iH} width={barW} height={iH} fill="url(#pb-incentives)" />
+                        {costH > 0 && (
+                          <rect x={cx - barW / 2} y={101} width={barW} height={Math.max(1, costH)} fill="url(#pb-costs)" />
+                        )}
+                      </g>
+                    );
+                  })}
+                </svg>
+                <ul className="flex flex-wrap items-center gap-x-5 gap-y-1 type-caption text-ink-2">
+                  <li className="inline-flex items-center gap-1.5">
+                    <span aria-hidden="true" className="inline-block h-2.5 w-4 rounded-sm firn-fill-gain" />
+                    {t("history.attr.yield")}
+                  </li>
+                  <li className="inline-flex items-center gap-1.5">
+                    <span aria-hidden="true" className="inline-block h-2.5 w-4 rounded-sm firn-fill-principal" />
+                    {t("history.attr.swapFees")}
+                  </li>
+                  <li className="inline-flex items-center gap-1.5">
+                    <span aria-hidden="true" className="inline-block h-2.5 w-4 rounded-sm firn-fill-incentives" />
+                    {t("history.attr.incentives")}
+                  </li>
+                  <li className="inline-flex items-center gap-1.5">
+                    <span aria-hidden="true" className="inline-block h-2.5 w-4 rounded-sm firn-fill-cost" />
+                    {t("history.periods.costs")}
+                  </li>
+                  <li className="text-ink-3" data-ui-number="true">
+                    {formatDecimalString(periodBars.scale.toFixed(0), { locale, compact: true })} {ccy}{" "}
+                    {t("history.periods.scaleMax")}
+                  </li>
+                </ul>
+              </figure>
+            )}
+          </EditorialSheet>
+
+          {/* Bottom tabs: Lot ledger | browser-local CSV reconcile */}
+          <EditorialSheet as="section" aria-label={t("history.ledgerViews")} className="space-y-4">
+            <div
+              role="tablist"
+              aria-label={t("history.ledgerViews")}
+              className="flex gap-5 border-b border-rule w-full"
+            >
+              <button
+                type="button"
+                role="tab"
+                id="history-tab-lots"
+                aria-controls="history-panel-lots"
+                aria-selected={bottomTab === "lots"}
+                onClick={() => setBottomTab("lots")}
+                className="firn-tab type-body-sm"
+              >
+                {t("history.tabLots")} · {t(COST_BASIS_KEYS[payload.costBasisMethod])}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="history-tab-reconcile"
+                aria-controls="history-panel-reconcile"
+                data-testid="history-tab-reconcile"
+                aria-selected={bottomTab === "reconcile"}
+                onClick={() => setBottomTab("reconcile")}
+                className="firn-tab type-body-sm"
+              >
+                {t("history.tabReconcile")}
+              </button>
+            </div>
+
+            {bottomTab === "lots" ? (
+              <div
+                id="history-panel-lots"
+                role="tabpanel"
+                aria-labelledby="history-tab-lots"
+                tabIndex={0}
+                className="overflow-x-auto"
+              >
+                <table className="w-full border-collapse text-start min-w-160" aria-label={t("history.lots.aria")}>
+                  <thead>
+                    <tr className="border-b border-rule">
+                      <th className="py-2.5 pe-3 type-th text-start">{t("history.lots.col.lot")}</th>
+                      <th className="py-2.5 pe-3 type-th text-start">{t("history.lots.col.asset")}</th>
+                      <th className="py-2.5 pe-3 type-th text-start">{t("history.lots.col.acquired")}</th>
+                      <th className="py-2.5 pe-3 type-th text-end">{t("history.lots.col.qty")}</th>
+                      <th className="py-2.5 pe-3 type-th text-end">{t("history.lots.col.cost")}</th>
+                      <th className="py-2.5 pe-3 type-th text-end">{t("history.lots.col.realized")}</th>
+                      <th className="py-2.5 type-th text-end">{t("history.lots.col.unrealized")}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-rule">
+                    {payload.lots.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="py-6 text-center type-body-sm text-ink-2">
+                          {t("history.lots.empty")}
+                        </td>
+                      </tr>
+                    ) : (
+                      payload.lots.map((lot) => (
+                        <tr key={lot.lotId}>
+                          <td className="py-3 pe-3 type-hash text-ink">{lot.lotId}</td>
+                          <td className="py-3 pe-3 type-body-sm">
+                            <span className="font-medium text-ink">{lot.asset}</span>
+                            {lot.protocol && (
+                              <span className="type-caption text-ink-3"> · {lot.protocol}</span>
+                            )}
+                          </td>
+                          <td className="py-3 pe-3 type-caption text-ink-2" data-ui-number="true">
+                            {lot.acquiredUtc}
+                          </td>
+                          <td className="py-3 pe-3 text-end type-body-sm text-ink" data-ui-number="true">
+                            <bdi dir="ltr">{lot.qty}</bdi>
+                          </td>
+                          <td className="py-3 pe-3 text-end">
+                            <Amount value={lot.costBasisBase.toFixed(2)} denom={ccy} className="type-body-sm" />
+                          </td>
+                          <td className="py-3 pe-3 text-end">
+                            {lot.realizedPnlBase === null || lot.realizedPnlBase === undefined ? (
+                              <NotReported />
+                            ) : (
+                              <Amount value={lot.realizedPnlBase.toFixed(2)} signed className="type-body-sm" />
+                            )}
+                          </td>
+                          <td className="py-3 text-end">
+                            {lot.unrealizedPnlBase === null || lot.unrealizedPnlBase === undefined ? (
+                              <NotReported />
+                            ) : (
+                              <Amount value={lot.unrealizedPnlBase.toFixed(2)} signed className="type-body-sm" />
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div
+                id="history-panel-reconcile"
+                role="tabpanel"
+                aria-labelledby="history-tab-reconcile"
+                className="space-y-4"
+              >
+                <p className="type-body-sm text-ink-2 max-w-prose">{t("history.reconcileHint")}</p>
+                <div className="grid grid-cols-1 gap-x-8 gap-y-4 md:grid-cols-12">
+                  <div className="md:col-span-5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label htmlFor="reconcile-csv" className="type-caption font-medium text-ink">
+                        {t("history.reconcile.csvLabel")}
+                      </label>
+                      <label className="type-caption text-ink-2 flex items-center gap-1.5">
+                        <span>{t("history.reconcile.tolerance")}</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={500}
+                          value={toleranceBps}
+                          onChange={(ev) => setToleranceBps(Number(ev.target.value) || 25)}
+                          className="w-16 rounded-lg border border-line-control bg-sheet px-2 py-0.5 type-hash text-ink"
+                        />
+                        <span>bps</span>
+                      </label>
+                    </div>
+                    <textarea
+                      id="reconcile-csv"
+                      rows={6}
+                      value={externalCsvText}
+                      onChange={(ev) => setExternalCsvText(ev.target.value)}
+                      placeholder={"date,nav_usdc\n2026-11-28,69510.00"}
+                      className="w-full rounded-xl border border-line-control bg-sheet p-3 type-code text-ink"
+                    />
+                  </div>
+
+                  <div className="md:col-span-7 space-y-2.5">
+                    <div className="type-body-sm font-medium text-ink" data-ui-number="true" role="status">
+                      {formatInteger(inBandCount, locale)} / {formatInteger(reconcile.rows.length, locale)}{" "}
+                      {t("history.reconcile.within")} ±{toleranceBps} bps
+                    </div>
+                    {reconcile.skipped.length > 0 && (
+                      <div
+                        data-testid="history-reconcile-skipped"
+                        className="flex items-start gap-1.5 type-caption text-saffron-ink"
+                      >
+                        <StatusGlyph state="caution" size={14} decorative className="mt-0.5" />
+                        <div>
+                          <span className="font-medium">
+                            {t("history.reconcile.skipped")}: {formatInteger(reconcile.skipped.length, locale)}
+                          </span>
+                          <ul>
+                            {reconcile.skipped.map((s, idx) => (
+                              <li key={`${s.dateLabel}-${idx}`} data-ui-number="true">
+                                {s.dateLabel}{" "}
+                                {s.reason === "noCheckpoint"
+                                  ? t("history.reconcile.noCheckpoint")
+                                  : t("history.reconcile.invalidValue")}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      </div>
+                    )}
+                    <div tabIndex={0} role="region" aria-label={t("history.reconcile.aria")} className="overflow-x-auto">
+                      <table className="w-full border-collapse text-start">
+                        <thead>
+                          <tr className="border-b border-rule">
+                            <th className="py-2 pe-2 type-th text-start">{t("history.reconcile.col.date")}</th>
+                            <th className="py-2 pe-2 type-th text-end">{t("history.reconcile.col.hpm")}</th>
+                            <th className="py-2 pe-2 type-th text-end">{t("history.reconcile.col.external")}</th>
+                            <th className="py-2 pe-2 type-th text-end">{t("history.reconcile.col.delta")}</th>
+                            <th className="py-2 type-th text-end">{t("history.reconcile.col.band")}</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-rule">
+                          {reconcile.rows.map((r) => (
+                            <tr key={r.dateLabel}>
+                              <td className="py-2.5 pe-2 type-caption text-ink" data-ui-number="true">
+                                {r.dateLabel}
+                              </td>
+                              <td className="py-2.5 pe-2 text-end">
+                                <Amount value={r.hpmExit.toFixed(2)} className="type-caption" />
+                              </td>
+                              <td className="py-2.5 pe-2 text-end">
+                                <Amount value={r.externalVal.toFixed(2)} className="type-caption" />
+                              </td>
+                              <td className="py-2.5 pe-2 text-end type-caption text-ink" data-ui-number="true">
+                                {formatBps(r.deltaBps, locale, { signed: true, decimals: 0 })}
+                              </td>
+                              <td className="py-2.5 text-end">
+                                <StatusGlyph state={r.inBand ? "succeeded" : "caution"} decorative />
+                                <span className="sr-only">
+                                  {r.inBand ? t("history.reconcile.inBand") : t("history.reconcile.outBand")}
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </EditorialSheet>
+        </>
+      )}
+    </div>
+  );
+}

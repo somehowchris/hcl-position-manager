@@ -12,8 +12,11 @@
 //!   `.clone()`, `.cloned()`, `.clone_from(`, `.to_owned()`, and `.to_string()` across
 //!   `crates/*/src/**/*.rs` & `bins/*/src/**/*.rs` with `--max-clones <N>` and
 //!   `--fail-on-regression` enforcement.
+//! - `emit-ui-fixtures`: emits `fixtures/ui/openapi.json` and 10 deterministic golden JSON UI
+//!   scenario fixtures produced directly from real Rust DTOs (`SPEC-09 §4.6.1`, `SPEC-11 §1.3`).
 
 mod alloc_budget;
+mod emit_ui_fixtures;
 mod no_dyn;
 mod signer_isolation;
 mod verify_contracts;
@@ -36,7 +39,7 @@ fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let Some(cmd) = args.next() else {
         eprintln!(
-            "usage: cargo run -p xtask -- <no-dyn|check-signer-isolation|verify-contracts|verify-protocols|alloc-budget>"
+            "usage: cargo run -p xtask -- <no-dyn|check-signer-isolation|verify-contracts|verify-protocols|alloc-budget|emit-ui-fixtures>"
         );
         return ExitCode::FAILURE;
     };
@@ -59,9 +62,12 @@ fn main() -> ExitCode {
         "alloc-budget" => alloc_budget::run(&root, &rest).map(|summary| {
             println!("{summary}");
         }),
+        "emit-ui-fixtures" => emit_ui_fixtures::run(&root).map(|summary| {
+            println!("{summary}");
+        }),
         other => {
             eprintln!(
-                "unknown xtask command '{other}'; expected one of: no-dyn, check-signer-isolation, verify-contracts, verify-protocols, alloc-budget"
+                "unknown xtask command '{other}'; expected one of: no-dyn, check-signer-isolation, verify-contracts, verify-protocols, alloc-budget, emit-ui-fixtures"
             );
             return ExitCode::FAILURE;
         }

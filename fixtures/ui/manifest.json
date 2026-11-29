@@ -1,0 +1,74 @@
+{
+  "schema_version": "1.0.0",
+  "frozen_clock_unix_secs": 1795876200,
+  "frozen_clock_iso": "2026-11-28T14:30:00Z",
+  "fixture_count": 11,
+  "files": [
+    {
+      "file": "openapi.json",
+      "scenario": "OpenAPI 3.1.0 specification generated via utoipa 5",
+      "bytes": 165705,
+      "sha256": "3c20e942b5f01a8742ade1636d5277beef06605bfff62e58ac9e521f72c71e0f"
+    },
+    {
+      "file": "01-review-desk-dual-valuation.json",
+      "scenario": "Review Desk Ghost-vs-Solid dual-valuation gap (Tier 1 Clean & Tier 2 Caution)",
+      "bytes": 15849,
+      "sha256": "a949ffeee29df4c67c396a96be5b23172a8da82df2d881d91ab51aa65d8175ab"
+    },
+    {
+      "file": "02-rail-map-multiwave-fc07.json",
+      "scenario": "Rail Map multi-wave cross-chain FC-07 DAG (parallel_pre_async vs sequential_source_first)",
+      "bytes": 24533,
+      "sha256": "749546941dbfdb8e84772b5536df145e4e435aac9688a6b7ababe53f10017bdb"
+    },
+    {
+      "file": "03-strata-4layer-nested.json",
+      "scenario": "Strata 4-layer nested position (ETH -> WETH -> Beefy CLM -> Pendle v4 PT, FC-09 deduplicated)",
+      "bytes": 29992,
+      "sha256": "745a5fe794b47fcf6be0ebca87ca8cf285fa8bbce1d74ede283ca45bba47a6f3"
+    },
+    {
+      "file": "04-ledger-wall-fleet-500.json",
+      "scenario": "Ledger Wall 520-position multi-chain fleet",
+      "bytes": 1414389,
+      "sha256": "5f99db96fe5c539c0fdf2f4394c9aff8d8e778696464839db0eaf93cb6b5c336"
+    },
+    {
+      "file": "05-historical-analytics-reconcile.json",
+      "scenario": "Historical Analytics 90-day multi-chain TWR/MWR/lots + RFC 4180 CSV/JSON reconciliation",
+      "bytes": 72726,
+      "sha256": "47d3ab4ccc7ba8be7d4e36b52492e275a2eb3d0b8ce74b60e5d2ce0e56246566"
+    },
+    {
+      "file": "06-hazard-slab-guard-anomaly.json",
+      "scenario": "HpmPostConditionGuard critical anomaly & Garnet Hazard Slab (blocks_approval = true)",
+      "bytes": 7541,
+      "sha256": "e35499014dfd3cae2b81ca2794d03812f51c9d1f90457138f02ecce844749260"
+    },
+    {
+      "file": "07-score-editor-catalog.json",
+      "scenario": "Score Editor ADR-025 35-module protocol catalog, 58+ protocols, compiled 4-layer strategy & diagnostics",
+      "bytes": 92666,
+      "sha256": "bd7efdbdede80a538040803c82334bbf468730c30c33a7becc950d61c4af8973"
+    },
+    {
+      "file": "08-empty-onboarding.json",
+      "scenario": "Clean empty & onboarding state with verified starter HCL strategy",
+      "bytes": 2843,
+      "sha256": "6507478c2b8b9da3787a2740988ef5a87a0d24d33f05def34930c70f41b9e84b"
+    },
+    {
+      "file": "09-degraded-rpc-quorum.json",
+      "scenario": "Degraded RPC/quorum warning, Unpriced/Locked exits & expired SimulationCertificate",
+      "bytes": 5370,
+      "sha256": "601bfa157623a4c0a512da56663bd297368702cdfbb92ffa86897bfdb54bb971"
+    },
+    {
+      "file": "10-live-sse-transcript.json",
+      "scenario": "Live SSE event transcript with Last-Event-ID cursors, stream.resync_required & WS frames",
+      "bytes": 6131,
+      "sha256": "be9dda66eae09d5d327ee8678790983d382ad93663a6f7b9bd4bfc0327ee196c"
+    }
+  ]
+}

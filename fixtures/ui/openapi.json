@@ -1,0 +1,4997 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "HCL Position Manager API (hpm-api)",
+    "description": "Zero-custody, strictly RPC-only DeFi position compilation, 5-pass Flow DAG planning, local REVM 42 certification, ADR-025 protocol module catalog, cross-chain saga inspection, and historical wallet analytics API (SPEC-09).",
+    "license": {
+      "name": "MIT OR Apache-2.0",
+      "identifier": "MIT OR Apache-2.0"
+    },
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/healthz": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Process liveness probe (`GET /healthz`).",
+        "description": "Strictly checks process health ONLY — never fans out to `erpc` so transient upstream RPC lag\ncannot trigger Kubernetes liveness crash loops (`SPEC-09 §4.1`).",
+        "operationId": "healthz",
+        "responses": {
+          "200": {
+            "description": "Process is alive",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LivenessResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Zero-dependency atomic Prometheus metrics endpoint (`GET /metrics`).",
+        "operationId": "metrics",
+        "responses": {
+          "200": {
+            "description": "Prometheus text/plain; version=0.0.4 telemetry",
+            "content": {
+              "text/plain; version=0.0.4; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Complete machine-generated `OpenAPI` 3.1 JSON document (`GET /openapi.json`).",
+        "operationId": "openapi_json",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1.0 JSON specification",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Deep readiness probe (`GET /readyz`).",
+        "description": "Checks verified `ContractRegistry`, SHA-256 `ProtocolModuleRegistry`, optional `ErpcClient`\nreachability (`eth_chainId` / latest header), `IndexerStore`, and `CrossChainSagaStore`.",
+        "operationId": "readyz",
+        "responses": {
+          "200": {
+            "description": "Service is ready to accept traffic",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadinessResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Required dependency is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadinessResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        }
+      }
+    },
+    "/v1/analyze": {
+      "post": {
+        "tags": [
+          "analytics"
+        ],
+        "summary": "100% general RPC-only historical wallet reconstruction & CSV/JSON reconciliation export\n(`POST /v1/analyze`).",
+        "description": "Strictly enforces `ADR-010` (zero hardcoded or special-cased held-out wallet addresses) and\n`ADR-001` (strictly RPC-only via `ErpcClient`).\n\n# Errors\n\nReturns [`ApiError::BadRequest`] on invalid wallet/chain/window parameters,\n[`ApiError::ServiceUnavailable`] when `erpc` or `IndexerStore` is unconfigured/unreachable, or\n[`ApiError::Unprocessable`] if zero historical checkpoints were reconstructed.",
+        "operationId": "post_analyze",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnalyzeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Historical wallet analytics + CSV/JSON reconciliation export",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnalyzeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid wallet address, chain, or time window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "description": "Historical reconstruction produced no checkpoints",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "eRPC or IndexerStore unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        },
+        "security": [
+          {
+            "HpmSessionAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/compile": {
+      "post": {
+        "tags": [
+          "strategy"
+        ],
+        "summary": "Stage-1 HCL compilation endpoint (`POST /v1/compile`).",
+        "description": "Compiles strategy HCL via the verified `ADR-025` `ProtocolModuleRegistry` + `hpm-hcl`,\nreturning `ProgramId`, structured `miette`-compatible diagnostics with spans, positions,\nIR actions, and concrete `contract_calls`.\n\n# Errors\n\nReturns [`ApiError::BadRequest`] when `source` is empty or `mode` is invalid.",
+        "operationId": "post_compile",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompileRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Compilation outcome with ProgramId, diagnostics, positions, actions, and contract_calls",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompileResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid compilation request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        },
+        "security": [
+          {
+            "HpmSessionAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/diff": {
+      "post": {
+        "tags": [
+          "strategy"
+        ],
+        "summary": "Terraform-style live vs target state diff (`POST /v1/diff`).",
+        "description": "# Errors\n\nReturns [`ApiError::BadRequest`] when `source` is empty or [`ApiError::Unprocessable`] when HCL\ncompilation fails.",
+        "operationId": "post_diff",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiffRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Terraform-style position diff against live or observed state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiffResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid diff request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "description": "HCL compilation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        },
+        "security": [
+          {
+            "HpmSessionAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/events": {
+      "get": {
+        "tags": [
+          "streaming"
+        ],
+        "summary": "Server-Sent Events (SSE) telemetry stream (`GET /v1/events`).",
+        "description": "Supports resumable `Last-Event-ID` replay from the bounded 1024-event ring buffer, emitting\n`stream.resync_required` if the cursor fell behind evicted events, plus `15s` keepalives and\nproxy-safe unbuffered headers (`Cache-Control: no-cache`, `X-Accel-Buffering: no`).",
+        "operationId": "get_events_sse",
+        "parameters": [
+          {
+            "name": "topic",
+            "in": "query",
+            "description": "Optional topic filter (e.g., `\"simulation.completed\"`, `\"plan.created\"`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "plan_id",
+            "in": "query",
+            "description": "Optional `plan_id` scope filter.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "query",
+            "description": "Optional `run_id` / `execution_id` scope filter.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "last_event_id",
+            "in": "query",
+            "description": "Optional query fallback for `Last-Event-ID` when header cannot be set by browser `EventSource`.",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "max_events",
+            "in": "query",
+            "description": "Optional bounded event limit (useful for finite smoke tests; omit for continuous stream).",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "text/event-stream Server-Sent Events telemetry stream",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "security": [
+          {
+            "HpmSessionAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/execute": {
+      "post": {
+        "tags": [
+          "strategy"
+        ],
+        "summary": "Strictly zero-custody unsigned EIP-1559 transaction assembly endpoint (`POST /v1/execute`).",
+        "description": "**INV-CLI-06 HARD ENFORCEMENT:**\n- Inspects the raw JSON payload BEFORE deserialization and rejects ANY private key, mnemonic,\n  seed phrase, keystore, or passphrase field with HTTP `400` (`HPM-E5005`).\n- Cryptographically verifies `SimulationCertificate::verify_authenticated_binding(execution_id,\n  approval_digest)` (`FC-01`) and ensures the certificate is NOT expired (`HPM-E7003`).\n- Verifies byte-identity against the server-cached lowered bundle and returns strictly\n  **unsigned EIP-1559 transaction payloads** for offline, hardware wallet, EIP-1193, or CLI\n  `hpm execute` signing!\n\n# Errors\n\nReturns [`ApiError::ZeroCustodyViolation`] (`400`, `HPM-E5005`) if any secret-material key is\npresent, [`ApiError::BadRequest`] on malformed JSON, [`ApiError::NotFound`] if `execution_id`\nis unknown, or [`ApiError::ApprovalRejected`] (`422`, `HPM-E7003`/`HPM-E8010`) on expired or\ntampered certificates.",
+        "operationId": "post_execute",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExecuteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Verified strictly unsigned EIP-1559 transaction payloads (ZERO server-side signing)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecuteUnsignedResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Zero-custody secret violation (HPM-E5005) or malformed payload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "ExecutionId not found in verified simulation cache",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "description": "Invalid approval_digest binding or expired SimulationCertificate (HPM-E7003/E8010)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        },
+        "security": [
+          {
+            "HpmSessionAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/openapi.json": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Versioned alias serving the exact same machine-generated `OpenAPI` 3.1 JSON document\n(`GET /v1/openapi.json`).",
+        "operationId": "openapi_json_v1",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1.0 JSON specification (v1 alias)",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        }
+      }
+    },
+    "/v1/plan": {
+      "post": {
+        "tags": [
+          "strategy"
+        ],
+        "summary": "Flow DAG planning & convex routing endpoint (`POST /v1/plan`).",
+        "description": "Compiles strategy HCL + runs 5-pass `FlowPlanner` + optional `ConvexRouter` via\n`HpmRuntime::plan_and_route`, returning waves, atomic bundles, cross-chain async boundaries,\noptimization savings, and a dual-valuation preview (`can_approve: false` until REVM simulation!).\n\n# Errors\n\nReturns [`ApiError::BadRequest`] on invalid inputs or [`ApiError::Unprocessable`] when HCL\ncompilation or Flow DAG planning fails.",
+        "operationId": "post_plan",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Planned execution Flow DAG with waves, atomic bundles, and async boundaries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlanApiResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid planning request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "description": "HCL compilation or Flow DAG planning failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        },
+        "security": [
+          {
+            "HpmSessionAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/positions": {
+      "get": {
+        "tags": [
+          "portfolio"
+        ],
+        "summary": "Live & recursive nested claim-graph positions (`GET /v1/positions`).",
+        "description": "# Errors\n\nReturns [`ApiError::BadRequest`] if the optional `chain` query parameter is unrecognized.",
+        "operationId": "get_positions",
+        "parameters": [
+          {
+            "name": "chain",
+            "in": "query",
+            "description": "Optional chain filter (`\"mainnet\"`, `\"base\"`, `\"optimism\"`, `\"arbitrum\"`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "protocol",
+            "in": "query",
+            "description": "Optional protocol filter slug.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Live recursive claim-graph portfolio snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PortfolioSnapshotDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        }
+      }
+    },
+    "/v1/protocols": {
+      "get": {
+        "tags": [
+          "protocols"
+        ],
+        "summary": "Live `ADR-025` declarative `.hcl` protocol module registry (`GET /v1/protocols`).",
+        "description": "Exposes all 35 SHA-256 `.hcl` modules, 58+ declared protocols, 130+ verified contract bindings,\ncopyable `module \"...\"` import snippets, and the acyclic `depends_on` DAG.",
+        "operationId": "get_protocols",
+        "responses": {
+          "200": {
+            "description": "Verified ADR-025 protocol module catalog",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolCatalogResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        }
+      }
+    },
+    "/v1/review/latest": {
+      "get": {
+        "tags": [
+          "strategy"
+        ],
+        "summary": "Read-only live review snapshot endpoint (`GET /v1/review/latest`).",
+        "description": "Scoped strictly to the authenticated `X-HPM-Session` slot (`Major 1`). Returns\n`{ \"status\": \"empty\", \"passed\": false, \"signable\": false, \"plan\": null, \"simulation\": null, ... }`\nwith HTTP `200` when no plan has been simulated yet in this session. Strictly fail-closed:\noffline witness simulations ALWAYS report `signable = false` (`status = \"preview_offline\"`),\nblocked simulations report `status = \"blocked\", passed = false, signable = false`, and expired\ncertificates report `status = \"expired\", signable = false` against `server_unix_secs`.",
+        "operationId": "get_latest_review",
+        "responses": {
+          "200": {
+            "description": "Latest session-scoped simulated plan, certificate, and dual-valuation review snapshot (or empty state)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LatestReviewResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        },
+        "security": [
+          {
+            "HpmSessionAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/sagas": {
+      "get": {
+        "tags": [
+          "sagas"
+        ],
+        "summary": "List cross-chain sagas persisted in [`hpm_bridge::CrossChainSagaStore`] (`GET /v1/sagas`).",
+        "description": "# Errors\n\nReturns [`ApiError::Internal`] if the durable `redb` saga store cannot be read.",
+        "operationId": "list_sagas",
+        "responses": {
+          "200": {
+            "description": "Active cross-chain sagas",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SagaListResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Saga store read failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        }
+      }
+    },
+    "/v1/sagas/{saga_id}": {
+      "get": {
+        "tags": [
+          "sagas"
+        ],
+        "summary": "Inspect a single durable cross-chain saga by 32-byte hex `saga_id` (`GET /v1/sagas/{saga_id}`).",
+        "description": "# Errors\n\nReturns [`ApiError::BadRequest`] on invalid hex, [`ApiError::ServiceUnavailable`] when no saga\nstore is attached, [`ApiError::NotFound`] when absent, or [`ApiError::Internal`] on store I/O errors.",
+        "operationId": "get_saga_by_id",
+        "parameters": [
+          {
+            "name": "saga_id",
+            "in": "path",
+            "description": "0x-prefixed 32-byte saga identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cross-chain saga state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SagaRecordDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed saga_id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Saga not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Saga store not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        }
+      }
+    },
+    "/v1/simulate": {
+      "post": {
+        "tags": [
+          "strategy"
+        ],
+        "summary": "Concrete lowering & local REVM 42 certification endpoint (`POST /v1/simulate`).",
+        "description": "Lowers a strategy into concrete executable bytes with a mandatory terminal\n`HpmPostConditionGuard` (`FC-10`), executes 100% local REVM 42 via\n`HpmRuntime::lower_and_simulate`, computes `ClaimGraph` deduplicated NAV and `DualValuation`,\nand caches the sealed unsigned EIP-1559 payloads for `POST /v1/execute`.\n\n# Errors\n\nReturns [`ApiError::BadRequest`] on invalid parameters, [`ApiError::NotFound`] if `plan_id`\nis unknown, or [`ApiError::Unprocessable`] when compilation, lowering, or simulation fails.",
+        "operationId": "post_simulate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimulateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Local REVM 42 SimulationReport, SimulationCertificate, ClaimGraph, DualValuation, and guard pin receipts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SimulateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid simulation request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Referenced plan_id not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "description": "Compilation, lowering, or simulation failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        },
+        "security": [
+          {
+            "HpmSessionAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/ws": {
+      "get": {
+        "tags": [
+          "streaming"
+        ],
+        "summary": "WebSocket live telemetry & HCL editor check endpoint (`GET /v1/ws`).",
+        "description": "Strictly enforces Cross-Site WebSocket Hijacking (CSWSH) protection (`Minor 2`): an `Origin`\nheader is MANDATORY and MUST exactly match an entry in `ApiConfig::allowed_origins`, or the\nupgrade is rejected fail-closed with HTTP `403 Forbidden` RFC 9457 `application/problem+json`\n(`HPM-E5005`).\n\n# Errors\n\nReturns [`ApiError::Forbidden`] if the `Origin` header is missing, malformed, or not present\nin the server's configured `allowed_origins` allowlist.",
+        "operationId": "get_ws",
+        "responses": {
+          "101": {
+            "description": "Upgraded to WebSocket telemetry and live HCL editor channel"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Missing or disallowed Origin rejected for CSWSH protection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HpmSessionAuth": []
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AnalyzeRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/analyze` (100% general for ANY arbitrary EVM address — ZERO\nhardcoded held-out addresses per `ADR-010`!).",
+        "required": [
+          "address",
+          "chain",
+          "from_unix_secs",
+          "to_unix_secs"
+        ],
+        "properties": {
+          "address": {
+            "type": "string",
+            "description": "Arbitrary EVM wallet address (`0x`-prefixed EIP-55 or hex)."
+          },
+          "base_currency": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional base denominator asset (`\"<chain_id>:<address>\"` or `\"USDC\"` / `\"ETH\"`)."
+          },
+          "chain": {
+            "type": "string",
+            "description": "Target EVM chain slug (`\"mainnet\"`, `\"base\"`, `\"optimism\"`, `\"arbitrum\"`)."
+          },
+          "cost_basis_method": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cost-basis lot relief method (`\"fifo\"`, `\"weighted_average\"`, `\"specific_id\"`; default `\"fifo\"`)."
+          },
+          "from_unix_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Inclusive window start Unix timestamp in seconds.",
+            "minimum": 0
+          },
+          "interval": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Sampling cadence (`\"hourly\"`, `\"daily\"`, `\"weekly\"`, or `\"interval:<secs>\"`; default `\"daily\"`)."
+          },
+          "max_stale_blocks": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional maximum staleness threshold in blocks (default `0`).",
+            "minimum": 0
+          },
+          "rpc_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional loopback-only RPC URL override when permitted by server `RpcOverridePolicy`."
+          },
+          "search_high_block": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Upper block bound for monotonic timestamp binary search.",
+            "minimum": 0
+          },
+          "search_low_block": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Lower block bound for monotonic timestamp binary search.",
+            "minimum": 0
+          },
+          "to_unix_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Inclusive window end Unix timestamp in seconds.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "AnalyzeResponse": {
+        "type": "object",
+        "description": "Response payload for `POST /v1/analyze`.",
+        "required": [
+          "schema_version",
+          "address",
+          "chain",
+          "discovered_positions_count",
+          "discovered_interactions_count",
+          "export",
+          "lots",
+          "reconciliation_csv",
+          "reconciliation_json"
+        ],
+        "properties": {
+          "address": {
+            "type": "string",
+            "description": "Analyzed EIP-55 wallet address."
+          },
+          "chain": {
+            "type": "string",
+            "description": "Target chain slug."
+          },
+          "discovered_interactions_count": {
+            "type": "integer",
+            "description": "Total wallet interaction logs reconstructed strictly via RPC.",
+            "minimum": 0
+          },
+          "discovered_positions_count": {
+            "type": "integer",
+            "description": "Total active/historical positions discovered strictly via RPC.",
+            "minimum": 0
+          },
+          "export": {
+            "$ref": "#/components/schemas/HistoricalAnalyticsExportDto",
+            "description": "Canonical historical analytics export (TWR, MWR, max drawdown, series)."
+          },
+          "lot_accounting_warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Honest incomplete cost-basis accounting warnings (unpriced holdings/cashflows or\ninsufficient inventory — NEVER silently swallowed!)."
+          },
+          "lots": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TaxLotDto"
+            },
+            "description": "Open/reconciled tax lots under the active cost-basis method."
+          },
+          "reconciliation_csv": {
+            "type": "string",
+            "description": "Deterministic RFC 4180 CSV reconciliation export string."
+          },
+          "reconciliation_json": {
+            "type": "string",
+            "description": "Canonical JSON reconciliation export string."
+          },
+          "schema_version": {
+            "type": "string",
+            "description": "Canonical JSON schema version (`\"1.0.0\"`)."
+          }
+        }
+      },
+      "AnomalyAlertDto": {
+        "type": "object",
+        "description": "Scam/drain or invariant anomaly alert DTO (`SPEC-03 §3.2`, drives Glacier Hazard Slab!).",
+        "required": [
+          "alert_id",
+          "severity",
+          "kind",
+          "details",
+          "summary",
+          "blocks_approval"
+        ],
+        "properties": {
+          "alert_id": {
+            "type": "string",
+            "description": "Stable unique alert ID."
+          },
+          "blocks_approval": {
+            "type": "boolean",
+            "description": "`true` iff this alert hard-blocks signing & triggers the Garnet Hazard Slab (`\"Do not sign.\"`)."
+          },
+          "details": {
+            "description": "Structured anomaly fields matching `hpm_domain::AnomalyKind`."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Structured anomaly variant kind tag (`\"net_base_value_drain\"`, `\"unexpected_approval\"`, etc.)."
+          },
+          "severity": {
+            "type": "string",
+            "description": "Severity (`\"info\"`, `\"warning\"`, `\"critical\"`)."
+          },
+          "summary": {
+            "type": "string",
+            "description": "Human-readable alert explanation."
+          }
+        }
+      },
+      "ApprovalDeltaWire": {
+        "type": "object",
+        "description": "Simulated ERC-20 allowance mutation DTO.",
+        "required": [
+          "token",
+          "owner",
+          "spender",
+          "previous_raw",
+          "next_raw"
+        ],
+        "properties": {
+          "next_raw": {
+            "type": "string",
+            "description": "Post-simulation allowance raw string."
+          },
+          "owner": {
+            "type": "string",
+            "description": "Owner EIP-55 address."
+          },
+          "previous_raw": {
+            "type": "string",
+            "description": "Previous allowance raw string."
+          },
+          "spender": {
+            "type": "string",
+            "description": "Spender EIP-55 address."
+          },
+          "token": {
+            "type": "string",
+            "description": "Token asset identifier."
+          }
+        }
+      },
+      "ApprovalVerificationMetadataDto": {
+        "type": "object",
+        "description": "Cryptographic binding verification metadata returned by `POST /v1/execute`.",
+        "required": [
+          "verified_binding",
+          "custody_mode",
+          "execution_id",
+          "approval_digest",
+          "certificate_expires_at_unix_secs",
+          "remaining_validity_secs",
+          "pinned_block_number",
+          "pinned_block_hash"
+        ],
+        "properties": {
+          "approval_digest": {
+            "type": "string",
+            "description": "Verified `approval_digest` (`0x`-prefixed hex)."
+          },
+          "certificate_expires_at_unix_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Certificate expiration Unix timestamp in seconds.",
+            "minimum": 0
+          },
+          "custody_mode": {
+            "type": "string",
+            "description": "Custody enforcement mode (`\"unsigned_client_side_only\"`)."
+          },
+          "execution_id": {
+            "type": "string",
+            "description": "Verified `ExecutionId` (`0x`-prefixed hex)."
+          },
+          "pinned_block_hash": {
+            "type": "string",
+            "description": "Pinned block hash (`0x`-prefixed hex)."
+          },
+          "pinned_block_number": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Pinned block height from the verified certificate.",
+            "minimum": 0
+          },
+          "remaining_validity_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Remaining validity window in seconds at verification time.",
+            "minimum": 0
+          },
+          "verified_binding": {
+            "type": "boolean",
+            "description": "Always `true` on `200 OK`: `SimulationCertificate::verify_authenticated_binding` passed."
+          }
+        }
+      },
+      "AsyncBoundaryDto": {
+        "type": "object",
+        "description": "Cross-chain asynchronous settlement boundary DTO (`FC-07`).",
+        "required": [
+          "boundary_id",
+          "from_wave",
+          "to_wave",
+          "source_chain",
+          "dest_chain",
+          "bridge_protocol",
+          "source_bundle_id",
+          "dependent_bundle_ids",
+          "expected_arrival_p50_secs",
+          "expected_arrival_p95_secs",
+          "requires_fresh_resimulation",
+          "requires_explicit_approval",
+          "status"
+        ],
+        "properties": {
+          "boundary_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Unique boundary ID.",
+            "minimum": 0
+          },
+          "bridge_protocol": {
+            "type": "string",
+            "description": "Selected bridge protocol tag."
+          },
+          "dependent_bundle_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Dependent destination bundle IDs gated behind this boundary."
+          },
+          "dest_chain": {
+            "type": "string",
+            "description": "Destination chain slug."
+          },
+          "expected_arrival_p50_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Median expected settlement latency in seconds.",
+            "minimum": 0
+          },
+          "expected_arrival_p95_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "95th-percentile expected settlement latency in seconds.",
+            "minimum": 0
+          },
+          "from_wave": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Source execution wave.",
+            "minimum": 0
+          },
+          "requires_explicit_approval": {
+            "type": "boolean",
+            "description": "Always `true`: explicit operator re-approval is mandatory upon arrival."
+          },
+          "requires_fresh_resimulation": {
+            "type": "boolean",
+            "description": "Always `true`: fresh local REVM re-simulation is mandatory upon arrival."
+          },
+          "source_bundle_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Source atomic bundle ID.",
+            "minimum": 0
+          },
+          "source_chain": {
+            "type": "string",
+            "description": "Source chain slug."
+          },
+          "status": {
+            "type": "string",
+            "description": "Lifecycle status (`\"pending\"`, `\"in_flight\"`, `\"awaiting_resimulation\"`, `\"approved\"`, `\"settled\"`, `\"refund_recovery\"`)."
+          },
+          "to_wave": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination execution wave.",
+            "minimum": 0
+          }
+        }
+      },
+      "AtomicBundleDto": {
+        "type": "object",
+        "description": "Concrete atomic onchain bundle inside [`ExecutionDagDto`].",
+        "required": [
+          "bundle_id",
+          "execution_id",
+          "wave",
+          "chain",
+          "target",
+          "sender",
+          "executor",
+          "node_indices",
+          "required_boundaries",
+          "calldata_hash",
+          "approval_digest"
+        ],
+        "properties": {
+          "approval_digest": {
+            "type": "string",
+            "description": "Approval digest presented to operator (`0x`-prefixed hex)."
+          },
+          "bundle_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Bundle ID.",
+            "minimum": 0
+          },
+          "calldata_hash": {
+            "type": "string",
+            "description": "BLAKE3 hash of exact lowered calldata bytes (`0x`-prefixed hex)."
+          },
+          "chain": {
+            "type": "string",
+            "description": "Target chain slug."
+          },
+          "execution_id": {
+            "type": "string",
+            "description": "Immutable lowered `ExecutionId` (`0x`-prefixed hex)."
+          },
+          "executor": {
+            "type": "string",
+            "description": "Target executor contract (or EOA) EIP-55 address."
+          },
+          "node_indices": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Ordered member DAG node indices."
+          },
+          "required_boundaries": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Upstream async boundary IDs required before this bundle may execute (`FC-07`)."
+          },
+          "sender": {
+            "type": "string",
+            "description": "Originating sender EIP-55 address."
+          },
+          "simulation": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SimulationReportDto",
+                "description": "Attached local REVM simulation report (when simulated)."
+              }
+            ]
+          },
+          "target": {
+            "type": "string",
+            "description": "Concrete lowering backend (`\"weiroll\"`, `\"makina:...\"`, `\"multicall3\"`, `\"raw_calldata\"`)."
+          },
+          "wave": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Execution wave (`0` = pre-async, `1+` = post-async).",
+            "minimum": 0
+          }
+        }
+      },
+      "BlockRefDto": {
+        "type": "object",
+        "description": "Pinned block reference DTO (`EIP-1898`).",
+        "required": [
+          "chain",
+          "chain_id",
+          "number",
+          "hash",
+          "parent_hash",
+          "state_root",
+          "timestamp"
+        ],
+        "properties": {
+          "chain": {
+            "type": "string",
+            "description": "Canonical chain slug (`\"mainnet\"`, `\"base\"`, `\"optimism\"`, `\"arbitrum\"`)."
+          },
+          "chain_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Numeric EVM chain ID.",
+            "minimum": 0
+          },
+          "hash": {
+            "type": "string",
+            "description": "Canonical 32-byte block hash (`0x`-prefixed hex)."
+          },
+          "number": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Block height.",
+            "minimum": 0
+          },
+          "parent_hash": {
+            "type": "string",
+            "description": "Parent block hash (`0x`-prefixed hex)."
+          },
+          "state_root": {
+            "type": "string",
+            "description": "State root hash (`0x`-prefixed hex)."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Block Unix timestamp in seconds.",
+            "minimum": 0
+          }
+        }
+      },
+      "BundleSimulationRefDto": {
+        "type": "object",
+        "description": "Summary pointer linking an atomic bundle to its simulation status.",
+        "required": [
+          "bundle_id",
+          "execution_id",
+          "passed"
+        ],
+        "properties": {
+          "bundle_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Bundle identifier.",
+            "minimum": 0
+          },
+          "execution_id": {
+            "type": "string",
+            "description": "Lowered `ExecutionId` digest (`0x`-prefixed hex)."
+          },
+          "passed": {
+            "type": "boolean",
+            "description": "`true` iff simulation succeeded with zero blocking alerts."
+          }
+        }
+      },
+      "ClaimGraphSummaryDto": {
+        "type": "object",
+        "description": "Deduplicated `FC-09` Claim Graph summary returned alongside positions & simulations.",
+        "required": [
+          "base_currency",
+          "held_root_count",
+          "excluded_look_through_count",
+          "gross_mark_base",
+          "gross_realizable_base",
+          "total_liabilities_base",
+          "net_mark_base",
+          "net_realizable_base",
+          "capacity_haircut_base"
+        ],
+        "properties": {
+          "base_currency": {
+            "type": "string",
+            "description": "Base denominator currency."
+          },
+          "capacity_haircut_base": {
+            "type": "string",
+            "description": "Haircut applied by finite exit liquidity capacity (`FC-09`)."
+          },
+          "excluded_look_through_count": {
+            "type": "integer",
+            "description": "Count of look-through (`LookThroughOnly` / pledged) inner layers excluded from double-counting.",
+            "minimum": 0
+          },
+          "gross_mark_base": {
+            "type": "string",
+            "description": "Gross mark NAV before liabilities (exact integer string)."
+          },
+          "gross_realizable_base": {
+            "type": "string",
+            "description": "Gross realizable unwind NAV bounded by exit capacity (exact integer string)."
+          },
+          "held_root_count": {
+            "type": "integer",
+            "description": "Count of owned (`Held`) custody roots summed into portfolio NAV.",
+            "minimum": 0
+          },
+          "net_mark_base": {
+            "type": "string",
+            "description": "Net deduplicated mark NAV (exact integer string)."
+          },
+          "net_realizable_base": {
+            "type": "string",
+            "description": "Net deduplicated realizable unwind NAV (exact integer string)."
+          },
+          "total_liabilities_base": {
+            "type": "string",
+            "description": "Total debt liabilities in base units (exact integer string)."
+          }
+        }
+      },
+      "CompileRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/compile`.",
+        "required": [
+          "source"
+        ],
+        "properties": {
+          "input_bindings": {
+            "type": "object",
+            "description": "Optional input variable bindings (`input.<k>` / `var.<k>`).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Compilation mode (`\"check\"` default, or `\"plan\"` failing closed on unbound vars)."
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Logical HCL filename shown in diagnostics (defaults to `\"strategy.hcl\"`)."
+          },
+          "render_miette": {
+            "type": "boolean",
+            "description": "Include plain-text `miette` formatted report in response."
+          },
+          "source": {
+            "type": "string",
+            "description": "UTF-8 strategy HCL source text."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CompileResponse": {
+        "type": "object",
+        "description": "Response payload for `POST /v1/compile`.",
+        "required": [
+          "schema_version",
+          "success",
+          "diagnostics",
+          "positions",
+          "actions",
+          "contract_calls",
+          "protocols_used"
+        ],
+        "properties": {
+          "actions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CompiledActionDto"
+            },
+            "description": "Compiled SSA IR action nodes."
+          },
+          "contract_calls": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CompiledContractCallDto"
+            },
+            "description": "Compiled concrete onchain contract calls."
+          },
+          "diagnostics": {
+            "$ref": "#/components/schemas/DiagnosticEnvelopeDto",
+            "description": "Structured `miette`-compatible diagnostics (errors, warnings, notes)."
+          },
+          "positions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CompiledPositionDto"
+            },
+            "description": "Compiled nested positions in declaration order."
+          },
+          "program_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Canonical BLAKE3 `ProgramId` (`0x`-prefixed hex) when `success == true` (distinct from `ExecutionId`!)."
+          },
+          "protocols_used": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Protocol slugs declared or imported by the compiled strategy."
+          },
+          "rendered_diagnostics": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional rendered plain-text `miette` report when requested."
+          },
+          "schema_version": {
+            "type": "string",
+            "description": "Canonical JSON schema version (`\"1.0.0\"`)."
+          },
+          "success": {
+            "type": "boolean",
+            "description": "`true` iff compilation succeeded with zero error diagnostics."
+          },
+          "workspace": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WorkspaceMetadataDto",
+                "description": "Compiled workspace metadata."
+              }
+            ]
+          }
+        }
+      },
+      "CompiledActionDto": {
+        "type": "object",
+        "description": "Summary of a compiled typed SSA IR action node.",
+        "required": [
+          "node_id",
+          "label",
+          "op",
+          "chain",
+          "stage"
+        ],
+        "properties": {
+          "chain": {
+            "type": "string",
+            "description": "Chain slug."
+          },
+          "label": {
+            "type": "string",
+            "description": "Semantic action label from HCL."
+          },
+          "node_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Dense SSA node ID.",
+            "minimum": 0
+          },
+          "op": {
+            "type": "string",
+            "description": "Action operation label."
+          },
+          "stage": {
+            "type": "string",
+            "description": "Execution stage (`\"compile_pure\"`, `\"snapshot\"`, `\"transaction\"`, `\"post_receipt\"`)."
+          }
+        }
+      },
+      "CompiledContractCallDto": {
+        "type": "object",
+        "description": "Executable onchain call extracted directly from Stage-1 HCL compilation.",
+        "required": [
+          "node_id",
+          "label",
+          "chain",
+          "target",
+          "contract_alias",
+          "native_value_wei",
+          "arg_count"
+        ],
+        "properties": {
+          "arg_count": {
+            "type": "integer",
+            "description": "Number of ABI call arguments.",
+            "minimum": 0
+          },
+          "chain": {
+            "type": "string",
+            "description": "Target EVM chain slug."
+          },
+          "contract_alias": {
+            "type": "string",
+            "description": "Scoped HCL contract alias."
+          },
+          "encoded_calldata_hex": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Complete ABI-encoded static calldata (`0x`-prefixed hex) when all args are compile-time constants."
+          },
+          "label": {
+            "type": "string",
+            "description": "Action label (`call.<name>`)."
+          },
+          "method_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "ABI function name (if typed ABI call)."
+          },
+          "native_value_wei": {
+            "type": "string",
+            "description": "Payable native ETH value in wei (exact decimal string)."
+          },
+          "node_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Corresponding SSA node ID.",
+            "minimum": 0
+          },
+          "selector_hex": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "4-byte Solidity function selector (`0x`-prefixed hex)."
+          },
+          "target": {
+            "type": "string",
+            "description": "Verified target contract EIP-55 address."
+          }
+        }
+      },
+      "CompiledPositionDto": {
+        "type": "object",
+        "description": "Compiled HCL position summary DTO.",
+        "required": [
+          "id",
+          "layer_depth",
+          "chain",
+          "owner",
+          "base_currency",
+          "layer_kind",
+          "receipt_standard",
+          "receipt_asset",
+          "custody_root"
+        ],
+        "properties": {
+          "base_currency": {
+            "type": "string",
+            "description": "Accounting denominator currency."
+          },
+          "chain": {
+            "type": "string",
+            "description": "Chain slug."
+          },
+          "custody_root": {
+            "type": "string",
+            "description": "Unique custody root BLAKE3 commitment (`FC-09`)."
+          },
+          "id": {
+            "type": "string",
+            "description": "Logical position ID."
+          },
+          "layer_depth": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Zero-based layer depth.",
+            "minimum": 0
+          },
+          "layer_kind": {
+            "type": "string",
+            "description": "Layer kind label."
+          },
+          "owner": {
+            "type": "string",
+            "description": "Beneficial owner EIP-55 address."
+          },
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional parent position ID."
+          },
+          "pool_address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional pool/vault contract EIP-55 address."
+          },
+          "protocol": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Protocol slug (built-in or custom `.hcl`)."
+          },
+          "receipt_asset": {
+            "type": "string",
+            "description": "Receipt asset identifier."
+          },
+          "receipt_standard": {
+            "type": "string",
+            "description": "Receipt standard (`\"native\"`, `\"erc20\"`, `\"erc4626\"`, `\"erc721\"`, etc.)."
+          },
+          "underlying_protocol": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional underlying protocol slug wrapped by a vault wrapper."
+          }
+        }
+      },
+      "ComponentReadiness": {
+        "type": "object",
+        "description": "Readiness state of an individual backend component.",
+        "required": [
+          "component",
+          "status",
+          "detail"
+        ],
+        "properties": {
+          "component": {
+            "type": "string",
+            "description": "Component name (`\"contract_registry\"`, `\"protocol_modules\"`, `\"erpc\"`, `\"indexer_store\"`, `\"saga_store\"`)."
+          },
+          "detail": {
+            "type": "string",
+            "description": "Human-readable operational detail."
+          },
+          "status": {
+            "type": "string",
+            "description": "Status (`\"ready\"`, `\"degraded\"`, `\"unconfigured\"`, `\"unavailable\"`)."
+          }
+        }
+      },
+      "DecodedEventWire": {
+        "type": "object",
+        "description": "Decoded EVM log event DTO.",
+        "required": [
+          "emitter",
+          "event_name",
+          "summary"
+        ],
+        "properties": {
+          "emitter": {
+            "type": "string",
+            "description": "Emitting contract EIP-55 address."
+          },
+          "event_name": {
+            "type": "string",
+            "description": "Event name or topic0 hex."
+          },
+          "summary": {
+            "type": "string",
+            "description": "Decoded parameter summary."
+          }
+        }
+      },
+      "DecodedRevertDto": {
+        "type": "object",
+        "description": "Decoded EVM revert DTO.",
+        "required": [
+          "target",
+          "reason",
+          "raw_data_hex"
+        ],
+        "properties": {
+          "raw_data_hex": {
+            "type": "string",
+            "description": "Raw hex revert bytes."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Human-readable decoded revert reason."
+          },
+          "selector": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional 4-byte error selector."
+          },
+          "source_span": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SourceSpanDto",
+                "description": "Optional originating HCL source span."
+              }
+            ]
+          },
+          "target": {
+            "type": "string",
+            "description": "Reverting contract EIP-55 address."
+          }
+        }
+      },
+      "DiagnosticDto": {
+        "type": "object",
+        "description": "Concrete `miette`-compatible structured diagnostic DTO.",
+        "required": [
+          "code",
+          "hpm_code",
+          "severity",
+          "message",
+          "labels",
+          "remediations"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Stable diagnostic code (`E0xxx..E8xxx`, `W2xxx`, `W3xxx`)."
+          },
+          "help": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional operator help text."
+          },
+          "hpm_code": {
+            "type": "string",
+            "description": "Prefixed HPM diagnostic code (`HPM-E0xxx..`)."
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticLabelDto"
+            },
+            "description": "Contextual labeled source spans."
+          },
+          "message": {
+            "type": "string",
+            "description": "Primary error/warning summary."
+          },
+          "primary_span": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SourceSpanDto",
+                "description": "Optional primary source span."
+              }
+            ]
+          },
+          "remediations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RemediationDto"
+            },
+            "description": "Machine-applicable quick-fix remediations."
+          },
+          "severity": {
+            "type": "string",
+            "description": "Severity (`\"error\"`, `\"warning\"`, `\"note\"`)."
+          }
+        }
+      },
+      "DiagnosticEnvelopeDto": {
+        "type": "object",
+        "description": "Canonical diagnostic collection envelope (`schema_version = \"1.0.0\"`).",
+        "required": [
+          "schema_version",
+          "diagnostics",
+          "error_count",
+          "warning_count"
+        ],
+        "properties": {
+          "diagnostics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticDto"
+            },
+            "description": "Sorted diagnostics."
+          },
+          "error_count": {
+            "type": "integer",
+            "description": "Count of `error`-severity diagnostics.",
+            "minimum": 0
+          },
+          "schema_version": {
+            "type": "string",
+            "description": "Canonical schema version (`\"1.0.0\"`)."
+          },
+          "warning_count": {
+            "type": "integer",
+            "description": "Count of `warning`-severity diagnostics.",
+            "minimum": 0
+          }
+        }
+      },
+      "DiagnosticLabelDto": {
+        "type": "object",
+        "description": "Labeled source range attached to a [`DiagnosticDto`].",
+        "required": [
+          "span",
+          "message",
+          "is_primary"
+        ],
+        "properties": {
+          "is_primary": {
+            "type": "boolean",
+            "description": "Whether this is the primary diagnostic locus."
+          },
+          "message": {
+            "type": "string",
+            "description": "Human-readable label explanation."
+          },
+          "span": {
+            "$ref": "#/components/schemas/SourceSpanDto",
+            "description": "Highlighted source span."
+          }
+        }
+      },
+      "DiffRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/diff`.",
+        "required": [
+          "source"
+        ],
+        "properties": {
+          "input_bindings": {
+            "type": "object",
+            "description": "Optional input variable bindings.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "observed_positions": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ObservedPositionInput"
+            },
+            "description": "Optional explicit observed live positions (defaults to server's active portfolio snapshot)."
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Logical HCL filename."
+          },
+          "source": {
+            "type": "string",
+            "description": "Target desired-state HCL source."
+          }
+        },
+        "additionalProperties": false
+      },
+      "DiffResponse": {
+        "type": "object",
+        "description": "Response payload for `POST /v1/diff`.",
+        "required": [
+          "schema_version",
+          "program_id",
+          "to_create",
+          "to_update",
+          "to_destroy",
+          "unchanged",
+          "entries",
+          "diagnostics"
+        ],
+        "properties": {
+          "diagnostics": {
+            "$ref": "#/components/schemas/DiagnosticEnvelopeDto",
+            "description": "Compiler diagnostics."
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PositionDiffEntryDto"
+            },
+            "description": "Ordered Terraform-style position deltas."
+          },
+          "program_id": {
+            "type": "string",
+            "description": "Compiled target `ProgramId` (`0x`-prefixed hex)."
+          },
+          "schema_version": {
+            "type": "string",
+            "description": "Canonical JSON schema version (`\"1.0.0\"`)."
+          },
+          "to_create": {
+            "type": "integer",
+            "description": "Count of positions to create (`+`).",
+            "minimum": 0
+          },
+          "to_destroy": {
+            "type": "integer",
+            "description": "Count of positions to destroy/withdraw (`-`).",
+            "minimum": 0
+          },
+          "to_update": {
+            "type": "integer",
+            "description": "Count of positions to update (`~`).",
+            "minimum": 0
+          },
+          "unchanged": {
+            "type": "integer",
+            "description": "Count of unchanged positions (`=`).",
+            "minimum": 0
+          }
+        }
+      },
+      "DualValuationDto": {
+        "type": "object",
+        "description": "Canonical Dual Valuation DTO aligned 1:1 with `SPEC-03`, `SPEC-04`, `SPEC-09`, and `SPEC-10`.",
+        "required": [
+          "base_currency",
+          "mark_outcome",
+          "unwind_outcome",
+          "friction_breakdown",
+          "status",
+          "completeness"
+        ],
+        "properties": {
+          "base_currency": {
+            "type": "string",
+            "description": "Denominator currency asset identifier."
+          },
+          "completeness": {
+            "type": "string",
+            "description": "Completeness (`\"complete\"`, `\"partial\"`, `\"unavailable\"`)."
+          },
+          "friction_breakdown": {
+            "$ref": "#/components/schemas/FrictionBreakdownDto",
+            "description": "Explicit decomposition of exit friction."
+          },
+          "inefficiency_gap_base": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Signed decimal string `onchain_mark_base - swap_realizable_base`."
+          },
+          "inefficiency_gap_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Conservative ceiling-rounded spread in basis points.",
+            "minimum": 0
+          },
+          "joint_realizable_base": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Joint portfolio unwind share capturing shared liquidity depth & netting."
+          },
+          "mark_outcome": {
+            "type": "string",
+            "description": "Mark-to-model valuation outcome (`\"valued\"`, `\"locked\"`, `\"unpriced\"`, `\"no_executable_route\"`, `\"incomplete\"`)."
+          },
+          "onchain_mark_base": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Mark-to-model / onchain accounting worth (exact integer string, or null if `unpriced`)."
+          },
+          "status": {
+            "type": "string",
+            "description": "Classification (`\"nominal\"`, `\"elevated_friction\"`, `\"high_illiquidity\"`, `\"critical_anomaly_or_trap\"`, `\"incomplete\"`)."
+          },
+          "swap_realizable_base": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "REVM-verified realizable full unwind worth net of friction (or null if locked/no route)."
+          },
+          "unwind_outcome": {
+            "type": "string",
+            "description": "Realizable unwind valuation outcome."
+          }
+        }
+      },
+      "ExecuteRequest": {
+        "type": "object",
+        "description": "Strictly zero-custody execution payload assembly request (`POST /v1/execute`).\n\n**INV-CLI-06:** This endpoint NEVER accepts private keys, mnemonics, seeds, or keystore\npassphrases. Any request containing secret material fields is rejected fail-closed with HTTP\n`400` (`HPM-E5005`). Returns strictly unsigned EIP-1559 transaction payloads for offline /\nhardware / EIP-1193 / CLI `hpm-exec` signing!",
+        "required": [
+          "execution_id",
+          "approval_digest",
+          "certificate"
+        ],
+        "properties": {
+          "approval_digest": {
+            "type": "string",
+            "description": "Operator-confirmed `approval_digest` (`0x`-prefixed 32-byte hex)."
+          },
+          "certificate": {
+            "$ref": "#/components/schemas/SimulationCertificateDto",
+            "description": "Cryptographically bound, unexpired `SimulationCertificate` from `POST /v1/simulate`."
+          },
+          "digest_confirmation_suffix": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Mandatory 6-hex-character `approval_digest` suffix confirmation when the execution is\nclassified as `tier_2_caution_digest` (`N-B1` / `SPEC-09 §3.3`)."
+          },
+          "execution_id": {
+            "type": "string",
+            "description": "Lowered bundle `ExecutionId` (`0x`-prefixed 32-byte hex)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ExecuteUnsignedResponse": {
+        "type": "object",
+        "description": "Strictly unsigned EIP-1559 payload response for `POST /v1/execute` (`INV-CLI-06`).",
+        "required": [
+          "schema_version",
+          "verification",
+          "unsigned_transactions",
+          "signing_instructions"
+        ],
+        "properties": {
+          "schema_version": {
+            "type": "string",
+            "description": "Canonical JSON schema version (`\"1.0.0\"`)."
+          },
+          "signing_instructions": {
+            "type": "string",
+            "description": "Operator signing guidance for hardware wallet / EIP-1193 / CLI `hpm execute`."
+          },
+          "unsigned_transactions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UnsignedEip1559TxDto"
+            },
+            "description": "Ordered strictly unsigned EIP-1559 transaction payloads (NEVER signed server-side!)."
+          },
+          "verification": {
+            "$ref": "#/components/schemas/ApprovalVerificationMetadataDto",
+            "description": "Approval & certificate verification proof metadata."
+          }
+        }
+      },
+      "ExecutionDagDto": {
+        "type": "object",
+        "description": "Complete multi-position execution DAG DTO (`SPEC-02 §5`).",
+        "required": [
+          "nodes",
+          "edges",
+          "atomic_bundles",
+          "async_boundaries"
+        ],
+        "properties": {
+          "async_boundaries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AsyncBoundaryDto"
+            },
+            "description": "Cross-chain async settlement boundaries (`FC-07`)."
+          },
+          "atomic_bundles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AtomicBundleDto"
+            },
+            "description": "Atomic execution bundles grouped by wave & chain."
+          },
+          "edges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FlowEdgeDto"
+            },
+            "description": "Dependency and token-flow edges."
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FlowNodeDto"
+            },
+            "description": "Ordered flow nodes."
+          }
+        }
+      },
+      "FlowEdgeDto": {
+        "type": "object",
+        "description": "Flow DAG edge DTO (`SPEC-02 §5`).",
+        "required": [
+          "from",
+          "to",
+          "kind"
+        ],
+        "properties": {
+          "amount_raw": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional raw integer amount."
+          },
+          "asset": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional transferred asset identifier."
+          },
+          "base_value_raw": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional base-currency valuation raw string."
+          },
+          "from": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Source node index.",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "string",
+            "description": "Dependency kind (`\"token_flow\"`, `\"runtime_binding\"`, `\"resource_order\"`, `\"async_bridge_arrival\"`, `\"snapshot_guard\"`)."
+          },
+          "to": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination node index.",
+            "minimum": 0
+          }
+        }
+      },
+      "FlowNodeDto": {
+        "type": "object",
+        "description": "Flow DAG vertex DTO (`SPEC-02 §5`).",
+        "required": [
+          "idx",
+          "label",
+          "kind",
+          "chain",
+          "wave",
+          "stage",
+          "state",
+          "token_in",
+          "token_out"
+        ],
+        "properties": {
+          "abi_call": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional lowered ABI call expression (e.g., `WETH9.deposit{value: 12.5 ETH}()`)."
+          },
+          "bundle_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional owning atomic bundle ID.",
+            "minimum": 0
+          },
+          "chain": {
+            "type": "string",
+            "description": "Execution chain slug."
+          },
+          "idx": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Dense arena index.",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "string",
+            "description": "Node action kind (`\"deposit\"`, `\"convex_swap\"`, `\"bridge\"`, `\"assert\"`, etc.)."
+          },
+          "label": {
+            "type": "string",
+            "description": "Display label."
+          },
+          "position_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional logical position ID."
+          },
+          "source_span": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SourceSpanDto",
+                "description": "Optional HCL source span."
+              }
+            ]
+          },
+          "stage": {
+            "type": "string",
+            "description": "Coarse stage."
+          },
+          "state": {
+            "type": "string",
+            "description": "Evaluation state (`\"ready\"`, `\"optimized_away\"`, `\"blocked\"`, `\"failed\"`)."
+          },
+          "token_in": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TokenAmountWire"
+            },
+            "description": "Input tokens."
+          },
+          "token_out": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TokenAmountWire"
+            },
+            "description": "Output tokens."
+          },
+          "wave": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Execution wave (`0` = pre-async, `1+` = post-async).",
+            "minimum": 0
+          }
+        }
+      },
+      "FrictionBreakdownDto": {
+        "type": "object",
+        "description": "Exact decomposition of the dual-valuation spread (`onchain_mark - swap_realizable`).",
+        "required": [
+          "slippage_base",
+          "protocol_exit_fees_base",
+          "gas_cost_base",
+          "unexplained_leak_base"
+        ],
+        "properties": {
+          "gas_cost_base": {
+            "type": "string",
+            "description": "L1/L2 execution gas + Base L1 DA + operator fees in smallest units of `base_currency`."
+          },
+          "protocol_exit_fees_base": {
+            "type": "string",
+            "description": "Protocol entry/exit/withdrawal fees in smallest units of `base_currency`."
+          },
+          "slippage_base": {
+            "type": "string",
+            "description": "AMM price impact and slippage in smallest units of `base_currency`."
+          },
+          "unexplained_leak_base": {
+            "type": "string",
+            "description": "Unexplained depeg, hidden transfer tax, or trap leak in smallest units of `base_currency`."
+          }
+        }
+      },
+      "GasBreakdownDto": {
+        "type": "object",
+        "description": "Chain-accurate EIP-1559 + Base Fjord/Jovian gas breakdown DTO (`SPEC-03 §3.3`).",
+        "required": [
+          "chain",
+          "tx_gas_used",
+          "gas_limit",
+          "base_fee_wei",
+          "priority_fee_wei",
+          "effective_gas_price_wei",
+          "execution_fee_wei",
+          "l1_data_fee_wei",
+          "operator_fee_wei",
+          "total_native_fee_wei",
+          "total_fee_base_raw"
+        ],
+        "properties": {
+          "base_fee_wei": {
+            "type": "string",
+            "description": "Block base fee in wei."
+          },
+          "chain": {
+            "type": "string",
+            "description": "Network slug."
+          },
+          "effective_gas_price_wei": {
+            "type": "string",
+            "description": "Effective gas price in wei."
+          },
+          "execution_fee_wei": {
+            "type": "string",
+            "description": "L2/L1 execution fee in wei."
+          },
+          "gas_limit": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Transaction gas limit.",
+            "minimum": 0
+          },
+          "l1_data_fee_wei": {
+            "type": "string",
+            "description": "Base Fjord/Ecotone L1 data availability fee in wei (`\"0\"` on Mainnet)."
+          },
+          "operator_fee_wei": {
+            "type": "string",
+            "description": "Base Jovian operator fee in wei (`\"0\"` on Mainnet)."
+          },
+          "priority_fee_wei": {
+            "type": "string",
+            "description": "Effective priority fee in wei."
+          },
+          "total_fee_base_raw": {
+            "type": "string",
+            "description": "Total gas fee converted to smallest units of `base_currency`."
+          },
+          "total_native_fee_wei": {
+            "type": "string",
+            "description": "Total native fee in wei (`execution + l1_data + operator`)."
+          },
+          "tx_gas_used": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Exact `tx_gas_used()` from REVM 42.",
+            "minimum": 0
+          }
+        }
+      },
+      "GuardPinReceiptDto": {
+        "type": "object",
+        "description": "Terminal `HpmPostConditionGuard` commitment & pin receipt (`FC-10`).",
+        "required": [
+          "guard_address",
+          "mandatory_guard_call_index",
+          "checks_digest",
+          "min_output_check_count",
+          "health_check_count",
+          "codehash_pin_count",
+          "status"
+        ],
+        "properties": {
+          "checks_digest": {
+            "type": "string",
+            "description": "Canonical BLAKE3 digest over guard calldata checks."
+          },
+          "codehash_pin_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of contract runtime codehash checks pinned.",
+            "minimum": 0
+          },
+          "guard_address": {
+            "type": "string",
+            "description": "Guard contract EIP-55 address."
+          },
+          "health_check_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of lending health-factor checks pinned.",
+            "minimum": 0
+          },
+          "mandatory_guard_call_index": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Terminal call index enforced inside the atomic bundle.",
+            "minimum": 0
+          },
+          "min_output_check_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of minimum output / balance floor checks pinned.",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string",
+            "description": "Guard enforcement status (`\"enforced_verified\"`, `\"failed_revert\"`, `\"not_applicable_readonly\"`)."
+          }
+        }
+      },
+      "HistoricalAnalyticsExportDto": {
+        "type": "object",
+        "description": "Canonical `HistoricalAnalyticsExport` DTO (`SPEC-04 §4.4`).",
+        "required": [
+          "schema_version",
+          "address",
+          "base_currency",
+          "cost_basis_method",
+          "from_unix_secs",
+          "to_unix_secs",
+          "summary",
+          "series"
+        ],
+        "properties": {
+          "address": {
+            "type": "string",
+            "description": "Analyzed EIP-55 EVM wallet address."
+          },
+          "base_currency": {
+            "type": "string",
+            "description": "Base denominator currency."
+          },
+          "cost_basis_method": {
+            "type": "string",
+            "description": "Cost-basis method (`\"fifo\"`, `\"weighted_average\"`, `\"specific_id\"`)."
+          },
+          "from_unix_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Inclusive window start Unix timestamp in seconds.",
+            "minimum": 0
+          },
+          "schema_version": {
+            "type": "string",
+            "description": "Canonical schema version (`\"1.0.0\"`)."
+          },
+          "series": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HistoricalCheckpointRowDto"
+            },
+            "description": "Ordered checkpoint series."
+          },
+          "summary": {
+            "$ref": "#/components/schemas/HistoricalPerformanceSummaryDto",
+            "description": "Window performance summary (TWR, MWR, max drawdown, cashflow-adjusted `PnL`)."
+          },
+          "to_unix_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Inclusive window end Unix timestamp in seconds.",
+            "minimum": 0
+          }
+        }
+      },
+      "HistoricalCheckpointRowDto": {
+        "type": "object",
+        "description": "Single historical checkpoint row aligned 1:1 with `SPEC-04 §4.4` and RFC 4180 CSV export.",
+        "required": [
+          "timestamp_unix_secs",
+          "chain",
+          "block_number",
+          "block_hash",
+          "external_cashflow_base_raw",
+          "principal_base_raw",
+          "native_yield_base_raw",
+          "swap_fees_base_raw",
+          "incentives_base_raw",
+          "protocol_fees_base_raw",
+          "gas_fees_base_raw",
+          "realized_pnl_base_raw",
+          "unrealized_pnl_base_raw",
+          "completeness"
+        ],
+        "properties": {
+          "block_hash": {
+            "type": "string",
+            "description": "Canonical block hash (`0x`-prefixed hex)."
+          },
+          "block_number": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Block height.",
+            "minimum": 0
+          },
+          "chain": {
+            "type": "string",
+            "description": "Chain slug."
+          },
+          "completeness": {
+            "type": "string",
+            "description": "Completeness (`\"complete\"`, `\"partial\"`, `\"unavailable\"`)."
+          },
+          "cumulative_mwr_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Cumulative MWR in bps."
+          },
+          "cumulative_twr_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Cumulative TWR in bps."
+          },
+          "external_cashflow_base_raw": {
+            "type": "string",
+            "description": "External cashflow occurring at this checkpoint."
+          },
+          "gas_fees_base_raw": {
+            "type": "string",
+            "description": "Gas fee attribution."
+          },
+          "incentives_base_raw": {
+            "type": "string",
+            "description": "Incentive emissions attribution."
+          },
+          "inefficiency_gap_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Exit friction spread in bps.",
+            "minimum": 0
+          },
+          "layer_depth": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional nesting depth.",
+            "minimum": 0
+          },
+          "native_yield_base_raw": {
+            "type": "string",
+            "description": "Native yield attribution."
+          },
+          "onchain_mark_base_raw": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Onchain mark value raw integer string (`None` when unpriced — NEVER interpolated!)."
+          },
+          "position_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional logical position ID (`None` for portfolio aggregate row)."
+          },
+          "principal_base_raw": {
+            "type": "string",
+            "description": "Principal cost basis."
+          },
+          "protocol": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional protocol slug."
+          },
+          "protocol_fees_base_raw": {
+            "type": "string",
+            "description": "Protocol fee attribution."
+          },
+          "realized_pnl_base_raw": {
+            "type": "string",
+            "description": "Realized `PnL`."
+          },
+          "swap_fees_base_raw": {
+            "type": "string",
+            "description": "Swap fee attribution."
+          },
+          "swap_realizable_base_raw": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Realizable unwind value raw integer string."
+          },
+          "timestamp_unix_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Block Unix timestamp in seconds.",
+            "minimum": 0
+          },
+          "unrealized_pnl_base_raw": {
+            "type": "string",
+            "description": "Unrealized `PnL`."
+          }
+        }
+      },
+      "HistoricalPerformanceSummaryDto": {
+        "type": "object",
+        "description": "Summary metrics over a historical analytics window (`SPEC-04 §4.4`).",
+        "required": [
+          "net_external_cashflow_base_raw",
+          "max_drawdown_bps"
+        ],
+        "properties": {
+          "cumulative_mwr_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Cumulative Money-Weighted Return / XIRR in basis points."
+          },
+          "cumulative_twr_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Cumulative Time-Weighted Return in basis points."
+          },
+          "end_nav_base_raw": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Ending portfolio NAV in smallest units of `base_currency` (`None` when unpriced)."
+          },
+          "max_drawdown_bps": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Peak-to-trough max drawdown in basis points.",
+            "minimum": 0
+          },
+          "net_external_cashflow_base_raw": {
+            "type": "string",
+            "description": "Sum of external capital inflows minus outflows."
+          },
+          "start_nav_base_raw": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Starting portfolio NAV in smallest units of `base_currency` (`None` when unpriced)."
+          },
+          "total_pnl_base_raw": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cashflow-adjusted total `PnL` (`end_nav - start_nav - net_cf`)."
+          }
+        }
+      },
+      "LatestReviewResponse": {
+        "type": "object",
+        "description": "Read-only live review snapshot returned by `GET /v1/review/latest`.\n\nScoped strictly to the authenticated `X-HPM-Session` slot (`Major 1`). Returns\n`{ \"status\": \"empty\", \"passed\": false, \"signable\": false, \"plan\": null, \"simulation\": null, ... }`\nwith HTTP `200` when no strategy has been simulated yet in this session. Updated atomically\nwhenever `POST /v1/simulate` finishes, strictly fail-closed:\n- Offline-witness simulations ALWAYS report `signable = false` and `guard_verified_onchain = false`.\n- Blocked or reverted simulations ALWAYS report `status = \"blocked\"`, `passed = false`,\n  `signable = false`, and are NEVER cached as executable.\n- Expired `SimulationCertificate`s report `status = \"expired\"`, `signable = false` against the\n  authoritative server clock (`server_unix_secs`).",
+        "required": [
+          "schema_version",
+          "status",
+          "passed",
+          "signable",
+          "guard_verified_onchain",
+          "server_unix_secs"
+        ],
+        "properties": {
+          "guard_verified_onchain": {
+            "type": "boolean",
+            "description": "`true` ONLY when `HpmPostConditionGuard` was verified onchain at the live fork block."
+          },
+          "passed": {
+            "type": "boolean",
+            "description": "Strictly fail-closed simulation pass flag (`true` ONLY when REVM succeeded with zero\nblocking alerts and minted an authenticated `SimulationCertificate`)."
+          },
+          "plan": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PlanApiResponse",
+                "description": "Latest simulated Flow DAG plan (`None` when `status == \"empty\"`)."
+              }
+            ]
+          },
+          "recorded_at_unix_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix epoch milliseconds when this review snapshot was recorded (`None` when `\"empty\"`).",
+            "minimum": 0
+          },
+          "schema_version": {
+            "type": "string",
+            "description": "Canonical JSON schema version (`\"1.0.0\"`)."
+          },
+          "server_unix_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Authoritative server Unix timestamp (seconds) at read time for live certificate countdowns.",
+            "minimum": 0
+          },
+          "signable": {
+            "type": "boolean",
+            "description": "Strictly fail-closed signing eligibility (`true` ONLY when `passed == true`,\n`simulation_mode == Some(\"live_fork\")`, `guard_verified_onchain == true`, AND the\n`SimulationCertificate` is unexpired against `server_unix_secs`)."
+          },
+          "simulation": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SimulateResponse",
+                "description": "Latest local REVM simulation result with `SimulationCertificate`, `DualValuation`,\n`ClaimGraphSummaryDto`, `GuardPinReceiptDto`, and `simulation_mode` (`None` when\n`status == \"empty\"`)."
+              }
+            ]
+          },
+          "simulation_mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Execution environment mode (`Some(\"live_fork\")` or `Some(\"offline_witness\")`, `None` when empty)."
+          },
+          "status": {
+            "type": "string",
+            "description": "Review lifecycle status: `\"empty\"`, `\"ready\"`, `\"preview_offline\"`, `\"blocked\"`, or `\"expired\"`."
+          }
+        }
+      },
+      "LivenessResponse": {
+        "type": "object",
+        "description": "Liveness probe response (`GET /healthz`).",
+        "required": [
+          "status",
+          "service",
+          "schema_version",
+          "uptime_secs"
+        ],
+        "properties": {
+          "schema_version": {
+            "type": "string",
+            "description": "Canonical API schema version (`\"1.0.0\"`)."
+          },
+          "service": {
+            "type": "string",
+            "description": "Service name (`\"hpm-api\"`)."
+          },
+          "status": {
+            "type": "string",
+            "description": "Service health status (`\"alive\"`)."
+          },
+          "uptime_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Process uptime in whole seconds.",
+            "minimum": 0
+          }
+        }
+      },
+      "ModuleDagEdgeDto": {
+        "type": "object",
+        "description": "Directed edge in the `ADR-025` module dependency DAG.",
+        "required": [
+          "from_path",
+          "to_path"
+        ],
+        "properties": {
+          "from_path": {
+            "type": "string",
+            "description": "Dependent module path."
+          },
+          "to_path": {
+            "type": "string",
+            "description": "Upstream dependency module path."
+          }
+        }
+      },
+      "NettedFlowRecordDto": {
+        "type": "object",
+        "description": "Netted opposing token flow record DTO.",
+        "required": [
+          "chain",
+          "asset",
+          "netted_amount_raw",
+          "supplier_position",
+          "consumer_position"
+        ],
+        "properties": {
+          "asset": {
+            "type": "string",
+            "description": "Netted asset identifier."
+          },
+          "chain": {
+            "type": "string",
+            "description": "Chain slug."
+          },
+          "consumer_position": {
+            "type": "string",
+            "description": "Demanding position ID."
+          },
+          "netted_amount_raw": {
+            "type": "string",
+            "description": "Raw amount cancelled internally at 0 bps DEX fee."
+          },
+          "supplier_position": {
+            "type": "string",
+            "description": "Supplying position ID."
+          }
+        }
+      },
+      "ObservedPositionInput": {
+        "type": "object",
+        "description": "Single observed onchain position supplied to `POST /v1/diff` (or loaded from live snapshot).",
+        "required": [
+          "position_id",
+          "chain",
+          "protocol",
+          "receipt_asset",
+          "receipt_amount_raw"
+        ],
+        "properties": {
+          "base_value_raw": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional base-currency valuation raw integer string."
+          },
+          "chain": {
+            "type": "string",
+            "description": "Chain slug."
+          },
+          "position_id": {
+            "type": "string",
+            "description": "Logical position identifier."
+          },
+          "protocol": {
+            "type": "string",
+            "description": "Protocol slug."
+          },
+          "receipt_amount_raw": {
+            "type": "string",
+            "description": "Observed exact smallest-unit receipt balance string."
+          },
+          "receipt_asset": {
+            "type": "string",
+            "description": "Receipt asset identifier (`\"<chain_id>:<address>\"` or `\"<chain_id>:native\"`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "OptimizationSummaryDto": {
+        "type": "object",
+        "description": "5-pass DAG optimization summary DTO.",
+        "required": [
+          "pooled_reads_count",
+          "coalesced_approvals_count",
+          "netted_flows",
+          "merged_swap_groups",
+          "eliminated_bridges_count",
+          "estimated_gas_saved_units",
+          "estimated_slippage_saved_base_raw"
+        ],
+        "properties": {
+          "coalesced_approvals_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Count of coalesced ERC-20 approvals.",
+            "minimum": 0
+          },
+          "eliminated_bridges_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Count of eliminated bidirectional/round-trip bridges.",
+            "minimum": 0
+          },
+          "estimated_gas_saved_units": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Estimated EVM gas units saved.",
+            "minimum": 0
+          },
+          "estimated_slippage_saved_base_raw": {
+            "type": "string",
+            "description": "Estimated slippage saved in smallest units of `base_currency`."
+          },
+          "merged_swap_groups": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Count of merged multi-position swap groups.",
+            "minimum": 0
+          },
+          "netted_flows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NettedFlowRecordDto"
+            },
+            "description": "Internally netted opposing flows."
+          },
+          "pooled_reads_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Count of deduplicated offchain RPC reads.",
+            "minimum": 0
+          }
+        }
+      },
+      "PlanApiResponse": {
+        "type": "object",
+        "description": "Complete response payload for `POST /v1/plan`.",
+        "required": [
+          "schema_version",
+          "plan_id",
+          "program_id",
+          "async_strategy",
+          "base_currency",
+          "wave_count",
+          "dag",
+          "optimization_summary",
+          "simulations",
+          "diagnostics",
+          "dual_valuation_preview",
+          "can_approve"
+        ],
+        "properties": {
+          "async_strategy": {
+            "type": "string",
+            "description": "Active cross-chain async execution strategy (`\"parallel_pre_async\"` or `\"sequential_source_first\"`)."
+          },
+          "base_currency": {
+            "type": "string",
+            "description": "Portfolio accounting denominator currency."
+          },
+          "can_approve": {
+            "type": "boolean",
+            "description": "`false` until local REVM simulation certifies every bundle and explicit operator approval is bound."
+          },
+          "dag": {
+            "$ref": "#/components/schemas/ExecutionDagDto",
+            "description": "Multi-position execution DAG with atomic bundles & async boundaries."
+          },
+          "diagnostics": {
+            "$ref": "#/components/schemas/DiagnosticEnvelopeDto",
+            "description": "Compiler & planner diagnostics."
+          },
+          "dual_valuation_preview": {
+            "$ref": "#/components/schemas/DualValuationDto",
+            "description": "Dual-valuation preview prior to local REVM certification."
+          },
+          "optimization_summary": {
+            "$ref": "#/components/schemas/OptimizationSummaryDto",
+            "description": "5-pass optimization telemetry summary."
+          },
+          "plan_id": {
+            "type": "string",
+            "description": "Content-addressed `PlanId` (`0x`-prefixed hex)."
+          },
+          "program_id": {
+            "type": "string",
+            "description": "Canonical Stage-1 `ProgramId` (`0x`-prefixed hex)."
+          },
+          "schema_version": {
+            "type": "string",
+            "description": "Canonical JSON schema version (`\"1.0.0\"`)."
+          },
+          "simulations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BundleSimulationRefDto"
+            },
+            "description": "Per-bundle simulation references."
+          },
+          "wave_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Total execution waves (`1` for single-chain, `>= 2` for cross-chain `FC-07`).",
+            "minimum": 0
+          }
+        }
+      },
+      "PlanRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/plan`.",
+        "required": [
+          "source"
+        ],
+        "properties": {
+          "async_strategy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional cross-chain async execution strategy (`\"parallel_pre_async\"` default or `\"sequential_source_first\"`)."
+          },
+          "backend": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional execution backend override (`\"weiroll\"`, `\"multicall3\"`, `\"raw_calldata\"`, `\"makina:core_v2\"`)."
+          },
+          "executor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional target executor EIP-55 address override."
+          },
+          "input_bindings": {
+            "type": "object",
+            "description": "Optional input variable bindings.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Logical HCL filename (defaults to `\"strategy.hcl\"`)."
+          },
+          "sender": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional originating sender EIP-55 address override."
+          },
+          "source": {
+            "type": "string",
+            "description": "UTF-8 strategy HCL source text."
+          }
+        },
+        "additionalProperties": false
+      },
+      "PortfolioSnapshotDto": {
+        "type": "object",
+        "description": "Top-level portfolio snapshot response (`GET /v1/positions`).",
+        "required": [
+          "schema_version",
+          "owner",
+          "base_currency",
+          "block_refs",
+          "observed_unix_ms",
+          "total_dual_valuation",
+          "total_principal_base",
+          "total_accrued_yield_base",
+          "total_incentives_base",
+          "total_fees_base",
+          "total_realized_pnl_base",
+          "total_unrealized_pnl_base",
+          "positions",
+          "completeness"
+        ],
+        "properties": {
+          "base_currency": {
+            "type": "string",
+            "description": "Portfolio accounting denominator currency."
+          },
+          "block_refs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BlockRefDto"
+            },
+            "description": "Pinned block references across all observed chains."
+          },
+          "claim_graph": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ClaimGraphSummaryDto",
+                "description": "Optional deduplicated `FC-09` claim-graph summary."
+              }
+            ]
+          },
+          "completeness": {
+            "type": "string",
+            "description": "Overall completeness status (`\"complete\"`, `\"partial\"`, `\"unavailable\"`)."
+          },
+          "observed_unix_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Observation timestamp in Unix milliseconds.",
+            "minimum": 0
+          },
+          "owner": {
+            "type": "string",
+            "description": "Portfolio owner EIP-55 EVM address."
+          },
+          "positions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PositionNodeDto"
+            },
+            "description": "Top-level recursive position trees."
+          },
+          "schema_version": {
+            "type": "string",
+            "description": "Canonical JSON schema version (`\"1.0.0\"`)."
+          },
+          "total_accrued_yield_base": {
+            "$ref": "#/components/schemas/SignedBaseAmountWire",
+            "description": "Total accrued organic yield."
+          },
+          "total_dual_valuation": {
+            "$ref": "#/components/schemas/DualValuationDto",
+            "description": "Deduplicated portfolio-level dual valuation."
+          },
+          "total_fees_base": {
+            "$ref": "#/components/schemas/SignedBaseAmountWire",
+            "description": "Total protocol and gas fees paid."
+          },
+          "total_incentives_base": {
+            "$ref": "#/components/schemas/SignedBaseAmountWire",
+            "description": "Total incentive emissions."
+          },
+          "total_principal_base": {
+            "$ref": "#/components/schemas/SignedBaseAmountWire",
+            "description": "Total principal cost basis."
+          },
+          "total_realized_pnl_base": {
+            "$ref": "#/components/schemas/SignedBaseAmountWire",
+            "description": "Total realized `PnL`."
+          },
+          "total_unrealized_pnl_base": {
+            "$ref": "#/components/schemas/SignedBaseAmountWire",
+            "description": "Total unrealized `PnL`."
+          }
+        }
+      },
+      "PositionDiffEntryDto": {
+        "type": "object",
+        "description": "Single Terraform-style position diff entry (`+ deposit`, `~ update`, `- withdraw`, `= unchanged`).",
+        "required": [
+          "position_id",
+          "symbol",
+          "change_kind",
+          "chain",
+          "protocol",
+          "receipt_asset",
+          "observed_raw",
+          "desired_raw",
+          "delta_raw_signed"
+        ],
+        "properties": {
+          "chain": {
+            "type": "string",
+            "description": "Chain slug."
+          },
+          "change_kind": {
+            "type": "string",
+            "description": "Change classification (`\"create\"`, `\"increase\"`, `\"decrease\"`, `\"destroy\"`, `\"unchanged\"`)."
+          },
+          "delta_raw_signed": {
+            "type": "string",
+            "description": "Signed delta raw integer string (`desired - observed`)."
+          },
+          "desired_raw": {
+            "type": "string",
+            "description": "Target desired amount raw integer string."
+          },
+          "observed_raw": {
+            "type": "string",
+            "description": "Observed onchain amount raw integer string."
+          },
+          "position_id": {
+            "type": "string",
+            "description": "Logical position identifier."
+          },
+          "protocol": {
+            "type": "string",
+            "description": "Protocol slug."
+          },
+          "receipt_asset": {
+            "type": "string",
+            "description": "Receipt asset identifier."
+          },
+          "symbol": {
+            "type": "string",
+            "description": "Change symbol (`\"+\"`, `\"~\"`, `\"-\"`, `\"=\"`)."
+          }
+        }
+      },
+      "PositionNodeDto": {
+        "type": "object",
+        "description": "Recursive nested position tree node aligned 1:1 with `SPEC-04 §2.2` and `SPEC-09 §4.4`.",
+        "required": [
+          "position_id",
+          "label",
+          "chain",
+          "protocol",
+          "layer_depth",
+          "layer_kind",
+          "is_look_through_only",
+          "receipt_asset",
+          "receipt_quantity_raw",
+          "base_currency",
+          "principal_base",
+          "accrued_yield_base",
+          "incentives_base",
+          "fees_base",
+          "realized_pnl_base",
+          "unrealized_pnl_base",
+          "yield_breakdown",
+          "dual_valuation",
+          "risk_flags",
+          "children"
+        ],
+        "properties": {
+          "accrued_yield_base": {
+            "$ref": "#/components/schemas/SignedBaseAmountWire",
+            "description": "Accrued organic yield."
+          },
+          "base_currency": {
+            "type": "string",
+            "description": "Base denominator currency."
+          },
+          "chain": {
+            "type": "string",
+            "description": "Chain slug (`\"mainnet\"`, `\"base\"`, etc.)."
+          },
+          "children": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PositionNodeDto"
+            },
+            "description": "Nested child layers."
+          },
+          "dual_valuation": {
+            "$ref": "#/components/schemas/DualValuationDto",
+            "description": "Dual valuation (onchain mark vs. realizable unwind)."
+          },
+          "fees_base": {
+            "$ref": "#/components/schemas/SignedBaseAmountWire",
+            "description": "Protocol and gas fees paid."
+          },
+          "health_factor_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional lending health factor in bps (`None` when no debt).",
+            "minimum": 0
+          },
+          "incentives_base": {
+            "$ref": "#/components/schemas/SignedBaseAmountWire",
+            "description": "Protocol incentive emissions."
+          },
+          "is_look_through_only": {
+            "type": "boolean",
+            "description": "`true` for look-through inner layers (NEVER double-counted in parent or portfolio NAV!)."
+          },
+          "label": {
+            "type": "string",
+            "description": "Display label."
+          },
+          "layer_depth": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Zero-based nesting depth (`0` = root).",
+            "minimum": 0
+          },
+          "layer_kind": {
+            "type": "string",
+            "description": "Semantic layer kind (`\"funding_root\"`, `\"lst_lrt\"`, `\"clmm_vault_wrapper\"`, `\"yield_tokenization\"`)."
+          },
+          "position_id": {
+            "type": "string",
+            "description": "Logical position identifier."
+          },
+          "principal_base": {
+            "$ref": "#/components/schemas/SignedBaseAmountWire",
+            "description": "Principal cost basis."
+          },
+          "protocol": {
+            "type": "string",
+            "description": "Protocol slug."
+          },
+          "realized_pnl_base": {
+            "$ref": "#/components/schemas/SignedBaseAmountWire",
+            "description": "Realized `PnL`."
+          },
+          "receipt_asset": {
+            "type": "string",
+            "description": "Receipt asset identifier."
+          },
+          "receipt_quantity_raw": {
+            "type": "string",
+            "description": "Exact unsigned integer string of receipt balance."
+          },
+          "risk_flags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Propagated risk warnings (preserved even when parent is collapsed in UI)."
+          },
+          "unrealized_pnl_base": {
+            "$ref": "#/components/schemas/SignedBaseAmountWire",
+            "description": "Unrealized `PnL`."
+          },
+          "yield_breakdown": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/YieldBreakdownItemDto"
+            },
+            "description": "Granular component breakdown."
+          }
+        }
+      },
+      "ProblemDetailsDto": {
+        "type": "object",
+        "description": "Structured RFC 9457 `application/problem+json` error envelope (`SPEC-09 §4.2`).",
+        "required": [
+          "schema_version",
+          "type",
+          "title",
+          "status",
+          "detail",
+          "instance",
+          "code",
+          "diag_code",
+          "trace_id",
+          "diagnostics"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Canonical `HPM-*` diagnostic/error code (e.g., `\"HPM-E5010\"`)."
+          },
+          "detail": {
+            "type": "string",
+            "description": "Specific human-readable explanation (redacted of any secret-like hex strings)."
+          },
+          "diag_code": {
+            "type": "string",
+            "description": "Underlying `hpm_domain::DiagCode` string (e.g., `\"E5010\"`)."
+          },
+          "diagnostics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticDto"
+            },
+            "description": "Structured compiler, planner, or risk-guard diagnostics associated with this error."
+          },
+          "instance": {
+            "type": "string",
+            "description": "Request URI path that produced this error."
+          },
+          "schema_version": {
+            "type": "string",
+            "description": "Canonical JSON schema version (`\"1.0.0\"`)."
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "description": "HTTP status code.",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string",
+            "description": "Short human-readable summary of the problem type."
+          },
+          "trace_id": {
+            "type": "string",
+            "description": "W3C trace ID propagated from `traceparent` or minted per request."
+          },
+          "type": {
+            "type": "string",
+            "description": "Problem type URI referencing the canonical `HPM-*` diagnostic code."
+          }
+        }
+      },
+      "ProtocolCatalogResponse": {
+        "type": "object",
+        "description": "Complete `ADR-025` protocol catalog response (`GET /v1/protocols`).",
+        "required": [
+          "schema_version",
+          "module_count",
+          "archetype_count",
+          "protocol_module_count",
+          "catalog_module_count",
+          "protocol_count",
+          "verified_contract_bindings_count",
+          "manifest_contracts_count",
+          "modules",
+          "protocols",
+          "depends_on_dag",
+          "contract_bindings"
+        ],
+        "properties": {
+          "archetype_count": {
+            "type": "integer",
+            "description": "Archetype module count (`13`).",
+            "minimum": 0
+          },
+          "catalog_module_count": {
+            "type": "integer",
+            "description": "Aggregate catalog module count (`1`).",
+            "minimum": 0
+          },
+          "contract_bindings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VerifiedContractBindingDto"
+            },
+            "description": "Verified contract bindings loaded from `contracts/manifest.toml`."
+          },
+          "depends_on_dag": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModuleDagEdgeDto"
+            },
+            "description": "Acyclic `depends_on` module dependency DAG edges."
+          },
+          "manifest_contracts_count": {
+            "type": "integer",
+            "description": "Manifest contract count loaded in `ContractRegistry` (`118`).",
+            "minimum": 0
+          },
+          "module_count": {
+            "type": "integer",
+            "description": "Total verified `.hcl` modules (`35`).",
+            "minimum": 0
+          },
+          "modules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProtocolModuleDto"
+            },
+            "description": "All content-addressed `.hcl` modules in deterministic path order."
+          },
+          "protocol_count": {
+            "type": "integer",
+            "description": "Total distinct declared protocol slugs (`58+`).",
+            "minimum": 0
+          },
+          "protocol_module_count": {
+            "type": "integer",
+            "description": "Concrete protocol module count (`21`).",
+            "minimum": 0
+          },
+          "protocols": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Sorted list of all declared protocol slugs."
+          },
+          "schema_version": {
+            "type": "string",
+            "description": "Canonical JSON schema version (`\"1.0.0\"`)."
+          },
+          "verified_contract_bindings_count": {
+            "type": "integer",
+            "description": "Total verified contract bindings compiled across all `.hcl` modules (`130+`).",
+            "minimum": 0
+          }
+        }
+      },
+      "ProtocolModuleDto": {
+        "type": "object",
+        "description": "Single content-addressed `.hcl` module entry in `GET /v1/protocols` (`ADR-025`).",
+        "required": [
+          "id",
+          "kind",
+          "path",
+          "version",
+          "sha256",
+          "depends_on",
+          "protocols",
+          "import_snippet"
+        ],
+        "properties": {
+          "depends_on": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Upstream module paths this module imports (`depends_on` DAG edges)."
+          },
+          "id": {
+            "type": "string",
+            "description": "Unique stable module identifier (e.g., `\"protocol_pendle_v4\"`)."
+          },
+          "import_snippet": {
+            "type": "string",
+            "description": "Copyable HCL `module \"...\" { ... }` import snippet pinned to exact `sha256`."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Module classification (`\"archetype\"`, `\"protocol\"`, `\"catalog\"`)."
+          },
+          "path": {
+            "type": "string",
+            "description": "Canonical forward-slash workspace-relative path (e.g., `\"protocols/pendle_v4/protocol.hcl\"`)."
+          },
+          "protocols": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Protocol slugs declared inside this module."
+          },
+          "sha256": {
+            "type": "string",
+            "description": "Lowercase 64-hex SHA-256 content digest."
+          },
+          "version": {
+            "type": "string",
+            "description": "Semantic version string (`\"1.0.0\"`)."
+          }
+        }
+      },
+      "ReadinessResponse": {
+        "type": "object",
+        "description": "Deep readiness probe response (`GET /readyz`).",
+        "required": [
+          "schema_version",
+          "status",
+          "components",
+          "verified_contracts",
+          "protocol_modules",
+          "checked_at_unix_secs"
+        ],
+        "properties": {
+          "checked_at_unix_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp in seconds when readiness was evaluated.",
+            "minimum": 0
+          },
+          "components": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComponentReadiness"
+            },
+            "description": "Per-component readiness diagnostics."
+          },
+          "protocol_modules": {
+            "type": "integer",
+            "description": "Loaded SHA-256 `.hcl` protocol module count from `protocols/manifest.toml`.",
+            "minimum": 0
+          },
+          "schema_version": {
+            "type": "string",
+            "description": "Canonical schema version (`\"1.0.0\"`)."
+          },
+          "status": {
+            "type": "string",
+            "description": "Overall readiness (`\"ready\"`, `\"degraded\"`, `\"not_ready\"`)."
+          },
+          "verified_contracts": {
+            "type": "integer",
+            "description": "Loaded verified contract count from `contracts/manifest.toml`.",
+            "minimum": 0
+          }
+        }
+      },
+      "RemediationDto": {
+        "type": "object",
+        "description": "Structured quick-fix remediation attached to a diagnostic.",
+        "required": [
+          "message",
+          "edits",
+          "applicability"
+        ],
+        "properties": {
+          "applicability": {
+            "type": "string",
+            "description": "Applicability (`\"machine_applicable\"` or `\"maybe_incorrect\"`)."
+          },
+          "edits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TextEditDto"
+            },
+            "description": "Non-overlapping text edits implementing the fix."
+          },
+          "message": {
+            "type": "string",
+            "description": "Description of the fix."
+          }
+        }
+      },
+      "SagaListResponse": {
+        "type": "object",
+        "description": "Response payload for `GET /v1/sagas`.",
+        "required": [
+          "schema_version",
+          "store_configured",
+          "sagas"
+        ],
+        "properties": {
+          "sagas": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SagaRecordDto"
+            },
+            "description": "Active/recorded cross-chain sagas."
+          },
+          "schema_version": {
+            "type": "string",
+            "description": "Canonical JSON schema version (`\"1.0.0\"`)."
+          },
+          "store_configured": {
+            "type": "boolean",
+            "description": "Whether a durable `redb` `CrossChainSagaStore` is attached."
+          }
+        }
+      },
+      "SagaRecordDto": {
+        "type": "object",
+        "description": "Cross-chain saga inspection record DTO (`CrossChainSagaStore`, `FC-07`).",
+        "required": [
+          "schema_version",
+          "saga_id",
+          "boundary_id",
+          "protocol",
+          "async_strategy",
+          "state",
+          "src_chain",
+          "dst_chain",
+          "sender",
+          "recipient",
+          "expected_dst_asset",
+          "amount_in_raw",
+          "min_amount_out_raw",
+          "fill_deadline_unix_secs",
+          "sla_timeout_unix_secs",
+          "is_terminal_or_custody_safe"
+        ],
+        "properties": {
+          "amount_in_raw": {
+            "type": "string",
+            "description": "Input amount raw integer string."
+          },
+          "async_strategy": {
+            "type": "string",
+            "description": "Cross-chain async execution strategy (`\"parallel_pre_async\"` or `\"sequential_source_first\"`)."
+          },
+          "boundary_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Associated execution DAG async boundary ID.",
+            "minimum": 0
+          },
+          "dst_block_hash": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Finalized destination block hash (`0x`-prefixed hex) when credit reserved."
+          },
+          "dst_block_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Finalized destination block number when credit reserved.",
+            "minimum": 0
+          },
+          "dst_chain": {
+            "type": "string",
+            "description": "Destination chain slug."
+          },
+          "expected_dst_asset": {
+            "type": "string",
+            "description": "Expected destination asset identifier."
+          },
+          "fill_deadline_unix_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Fill deadline Unix timestamp in seconds.",
+            "minimum": 0
+          },
+          "is_terminal_or_custody_safe": {
+            "type": "boolean",
+            "description": "`true` iff saga is in a terminal or custody-safe state."
+          },
+          "min_amount_out_raw": {
+            "type": "string",
+            "description": "Minimum acceptable destination output raw integer string."
+          },
+          "post_async_approval_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Active post-async approval version (`None` until `FC-07` fresh re-sim + approval).",
+            "minimum": 0
+          },
+          "protocol": {
+            "type": "string",
+            "description": "Bridge protocol slug."
+          },
+          "recipient": {
+            "type": "string",
+            "description": "Destination recipient EIP-55 address."
+          },
+          "saga_id": {
+            "type": "string",
+            "description": "Unique 32-byte saga identifier (`0x`-prefixed hex)."
+          },
+          "schema_version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Durable record schema version.",
+            "minimum": 0
+          },
+          "sender": {
+            "type": "string",
+            "description": "Source sender EIP-55 address."
+          },
+          "sla_timeout_unix_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Relayer SLA timeout Unix timestamp in seconds.",
+            "minimum": 0
+          },
+          "source_tx_hash": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Source transaction hash (`0x`-prefixed hex) when broadcast."
+          },
+          "src_chain": {
+            "type": "string",
+            "description": "Source chain slug."
+          },
+          "state": {
+            "type": "string",
+            "description": "Current durable saga state (`\"created\"`, `\"source_confirmed\"`, `\"credit_reserved\"`, `\"post_async_approved\"`, `\"settled\"`, etc.)."
+          },
+          "verified_delivered_amount_raw": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Verified finalized delivered amount raw integer string (once reserved)."
+          }
+        }
+      },
+      "SignedBaseAmountWire": {
+        "type": "object",
+        "description": "Signed base-currency amount DTO (zero floats; `raw_signed` is exact base-10 integer string).",
+        "required": [
+          "denom",
+          "raw_signed",
+          "display"
+        ],
+        "properties": {
+          "denom": {
+            "type": "string",
+            "description": "Denominator asset identifier (`\"<chain_id>:<EIP-55>\"` or `\"<chain_id>:native\"`)."
+          },
+          "display": {
+            "type": "string",
+            "description": "Preformatted display string reserved for CLI/CSV exports."
+          },
+          "raw_signed": {
+            "type": "string",
+            "description": "Signed exact smallest base-unit integer string (canonical input for `Intl.NumberFormat`)."
+          }
+        }
+      },
+      "SimulateRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/simulate`.",
+        "properties": {
+          "backend": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional explicit lowering backend (`\"multicall3\"`; unsupported backends fail closed!)."
+          },
+          "chain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Target chain override (`\"mainnet\"` or `\"base\"`, defaults to `\"base\"`)."
+          },
+          "guard_address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional explicit onchain `HpmPostConditionGuard` contract address (`0x...`) verified\nagainst `CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH` on live fork simulations (`FC-10`)."
+          },
+          "input_bindings": {
+            "type": "object",
+            "description": "Optional HCL `input` variable bindings (`key -> value` string overrides).\n\nWhen simulating by `plan_id`, omitting `input_bindings` reuses the bindings cached\nby `POST /v1/plan`; supplying conflicting bindings fails closed with `400 HPM-E1003`.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "max_drain_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional max drain loss block cap in basis points (may tighten, never loosen, the\ngoverning runtime and HCL `risk_mandate` limit).",
+            "minimum": 0
+          },
+          "max_slippage_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional max slippage cap in basis points (may tighten, never loosen, the governing\nruntime and HCL `risk_mandate` limit).",
+            "minimum": 0
+          },
+          "nonce": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional sender nonce (defaults to `0`).",
+            "minimum": 0
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Logical HCL path for diagnostics."
+          },
+          "plan_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional cached `plan_id` from a prior `POST /v1/plan` call."
+          },
+          "rpc_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional loopback JSON-RPC URL override (strictly gated by `RpcOverridePolicy` + loopback-only SSRF check)."
+          },
+          "sender": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional originating sender EIP-55 address."
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional HCL strategy source text to compile, lower, and simulate directly."
+          },
+          "validity_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional certificate validity window in seconds (defaults to `120`, max `600`).",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "SimulateResponse": {
+        "type": "object",
+        "description": "Complete response payload for `POST /v1/simulate`.",
+        "required": [
+          "schema_version",
+          "plan_id",
+          "execution_id",
+          "approval_digest",
+          "approval_digest_suffix",
+          "confirmation_tier",
+          "simulation_mode",
+          "guard_verified_onchain",
+          "can_approve",
+          "signable",
+          "report",
+          "dual_valuation",
+          "claim_graph",
+          "guard_pin_receipts",
+          "unsigned_tx_count"
+        ],
+        "properties": {
+          "approval_digest": {
+            "type": "string",
+            "description": "Cryptographically bound `approval_digest` (`0x`-prefixed hex)."
+          },
+          "approval_digest_suffix": {
+            "type": "string",
+            "description": "Last 6 hex characters of `approval_digest` for Tier-2 confirmation verification (`SPEC-09 §3.3`)."
+          },
+          "can_approve": {
+            "type": "boolean",
+            "description": "`true` iff simulation succeeded with zero blocking alerts and a valid certificate was minted."
+          },
+          "certificate": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SimulationCertificateDto",
+                "description": "Cryptographically bound simulation certificate (`None` if simulation reverted or blocked)."
+              }
+            ]
+          },
+          "claim_graph": {
+            "$ref": "#/components/schemas/ClaimGraphSummaryDto",
+            "description": "Deduplicated `FC-09` Claim Graph NAV summary."
+          },
+          "confirmation_tier": {
+            "type": "string",
+            "description": "Confirmation tier (`\"tier_1_clean\"`, `\"tier_2_caution_digest\"`, `\"blocked_hazard\"`)."
+          },
+          "dual_valuation": {
+            "$ref": "#/components/schemas/DualValuationDto",
+            "description": "Authoritative dual valuation (`onchain_mark` vs `swap_realizable`)."
+          },
+          "execution_id": {
+            "type": "string",
+            "description": "Immutable lowered `ExecutionId` (`0x`-prefixed hex, distinct from `ProgramId`!)."
+          },
+          "guard_pin_receipts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GuardPinReceiptDto"
+            },
+            "description": "Terminal `HpmPostConditionGuard` pin receipts (`FC-10`)."
+          },
+          "guard_verified_onchain": {
+            "type": "boolean",
+            "description": "`true` ONLY when `HpmPostConditionGuard` bytecode was verified onchain at the pinned live\nfork block against `CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH` (`FC-10`)."
+          },
+          "plan_id": {
+            "type": "string",
+            "description": "Content-addressed `PlanId` (`0x`-prefixed hex)."
+          },
+          "report": {
+            "$ref": "#/components/schemas/SimulationReportDto",
+            "description": "Full local REVM 42 simulation report."
+          },
+          "schema_version": {
+            "type": "string",
+            "description": "Canonical JSON schema version (`\"1.0.0\"`)."
+          },
+          "signable": {
+            "type": "boolean",
+            "description": "Strictly fail-closed signing eligibility (`true` ONLY when `simulation_mode == \"live_fork\"`,\n`guard_verified_onchain == true`, AND `can_approve == true`!)."
+          },
+          "simulation_mode": {
+            "type": "string",
+            "description": "Execution environment mode (`\"live_fork\"` or `\"offline_witness\"`)."
+          },
+          "unsigned_tx_count": {
+            "type": "integer",
+            "description": "Unsigned EIP-1559 transaction preview bound to `execution_id`.",
+            "minimum": 0
+          }
+        }
+      },
+      "SimulationCertificateDto": {
+        "type": "object",
+        "description": "Immutable cryptographically bound [`SimulationCertificate`] DTO (`FC-01`).",
+        "required": [
+          "execution_id",
+          "approval_digest",
+          "block_ref",
+          "mandate_hash",
+          "expires_at_unix_secs",
+          "simulation_outcome_digest"
+        ],
+        "properties": {
+          "approval_digest": {
+            "type": "string",
+            "description": "Authenticated BLAKE3 `approval_digest` (`0x`-prefixed 32-byte hex)."
+          },
+          "block_ref": {
+            "$ref": "#/components/schemas/BlockRefDto",
+            "description": "Pinned block reference against which REVM ran."
+          },
+          "execution_id": {
+            "type": "string",
+            "description": "Lowered canonical `ExecutionId` (`0x`-prefixed 32-byte hex)."
+          },
+          "expires_at_unix_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Certificate expiration Unix timestamp in seconds.",
+            "minimum": 0
+          },
+          "mandate_hash": {
+            "type": "string",
+            "description": "Canonical hash of the governing `RiskMandate`."
+          },
+          "simulation_outcome_digest": {
+            "type": "string",
+            "description": "Domain-separated BLAKE3 digest of the REVM execution outcome."
+          }
+        }
+      },
+      "SimulationReportDto": {
+        "type": "object",
+        "description": "Complete local REVM 42 [`SimulationReport`] DTO (`SPEC-03 §3.3`).",
+        "required": [
+          "schema_version",
+          "plan_id",
+          "bundle_id",
+          "block_ref",
+          "success",
+          "token_deltas",
+          "approval_deltas",
+          "dual_valuation",
+          "gas_breakdown",
+          "decoded_events",
+          "state_diff_summary",
+          "risk_alerts",
+          "approval_digest"
+        ],
+        "properties": {
+          "approval_deltas": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalDeltaWire"
+            },
+            "description": "Observed ERC-20 allowance mutations."
+          },
+          "approval_digest": {
+            "type": "string",
+            "description": "Approval digest bound to lowered executable bytes."
+          },
+          "block_ref": {
+            "$ref": "#/components/schemas/BlockRefDto",
+            "description": "Pinned EIP-1898 block reference."
+          },
+          "bundle_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Simulated atomic bundle ID.",
+            "minimum": 0
+          },
+          "certificate": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SimulationCertificateDto",
+                "description": "Present ONLY when simulation succeeded with zero blocking alerts."
+              }
+            ]
+          },
+          "decoded_events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DecodedEventWire"
+            },
+            "description": "Decoded emitted events."
+          },
+          "dual_valuation": {
+            "$ref": "#/components/schemas/DualValuationDto",
+            "description": "Post-simulation dual valuation (`onchain_mark` vs `swap_realizable`)."
+          },
+          "gas_breakdown": {
+            "$ref": "#/components/schemas/GasBreakdownDto",
+            "description": "Exact gas and Base L1 DA / operator fee breakdown."
+          },
+          "plan_id": {
+            "type": "string",
+            "description": "Owning plan ID (`0x`-prefixed hex)."
+          },
+          "revert_reason": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DecodedRevertDto",
+                "description": "Decoded revert reason when `success == false`."
+              }
+            ]
+          },
+          "risk_alerts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AnomalyAlertDto"
+            },
+            "description": "Scam/drain and invariant anomaly alerts."
+          },
+          "schema_version": {
+            "type": "string",
+            "description": "Canonical JSON schema version (`\"1.0.0\"`)."
+          },
+          "state_diff_summary": {
+            "$ref": "#/components/schemas/StateDiffSummaryDto",
+            "description": "Touched state summary."
+          },
+          "success": {
+            "type": "boolean",
+            "description": "`true` iff top-level execution succeeded AND no Safe `ExecutionFromModuleFailure` fired."
+          },
+          "token_deltas": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TokenDeltaWire"
+            },
+            "description": "Observed account token balance deltas."
+          }
+        }
+      },
+      "SourceSpanDto": {
+        "type": "object",
+        "description": "Byte span inside an HCL source file.",
+        "required": [
+          "file_id",
+          "start",
+          "end"
+        ],
+        "properties": {
+          "end": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Exclusive ending byte offset.",
+            "minimum": 0
+          },
+          "file_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Numeric file identifier.",
+            "minimum": 0
+          },
+          "start": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Inclusive starting byte offset.",
+            "minimum": 0
+          },
+          "start_col": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional 1-based starting column computed from source text.",
+            "minimum": 0
+          },
+          "start_line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional 1-based starting line computed from source text.",
+            "minimum": 0
+          }
+        }
+      },
+      "StateDiffSummaryDto": {
+        "type": "object",
+        "description": "Compact touched-state summary DTO.",
+        "required": [
+          "touched_accounts",
+          "storage_writes",
+          "emitted_logs"
+        ],
+        "properties": {
+          "emitted_logs": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Emitted log count.",
+            "minimum": 0
+          },
+          "storage_writes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Mutated storage slot count.",
+            "minimum": 0
+          },
+          "touched_accounts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Distinct touched account count.",
+            "minimum": 0
+          }
+        }
+      },
+      "StreamEventEnvelope": {
+        "type": "object",
+        "description": "Typed real-time telemetry event envelope emitted on `GET /v1/events` (SSE) and `GET /v1/ws`.",
+        "required": [
+          "schema_version",
+          "seq",
+          "event",
+          "timestamp_unix_ms",
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "description": "Structured JSON payload for this event topic."
+          },
+          "event": {
+            "type": "string",
+            "description": "Canonical event topic (e.g., `\"simulation.completed\"`, `\"plan.created\"`,\n`\"indexer.progress\"`, `\"history.backfill_progress\"`, `\"bridge.arrival_poll\"`,\n`\"boundary.resim_ready\"`, `\"portfolio.updated\"`, `\"stream.resync_required\"`, `\"heartbeat\"`)."
+          },
+          "plan_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional scoping `plan_id` hex string for query filtering."
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional scoping `execution_id` or `saga_id` hex string."
+          },
+          "schema_version": {
+            "type": "string",
+            "description": "Canonical schema version (`\"1.0.0\"`)."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Monotonic numeric sequence ID matching SSE `id:` field for `Last-Event-ID` replay.",
+            "minimum": 0
+          },
+          "timestamp_unix_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Event timestamp in Unix milliseconds.",
+            "minimum": 0
+          }
+        }
+      },
+      "TaxLotDto": {
+        "type": "object",
+        "description": "Tax-lot reconciliation row exposed in `POST /v1/analyze` and historical fixtures.",
+        "required": [
+          "lot_id",
+          "asset",
+          "acquired_unix_secs",
+          "original_quantity_raw",
+          "remaining_quantity_raw",
+          "cost_basis_base_raw"
+        ],
+        "properties": {
+          "acquired_unix_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Acquisition Unix timestamp in seconds.",
+            "minimum": 0
+          },
+          "asset": {
+            "type": "string",
+            "description": "Asset identifier."
+          },
+          "cost_basis_base_raw": {
+            "type": "string",
+            "description": "Cost basis in smallest units of `base_currency`."
+          },
+          "lot_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Deterministic lot identifier.",
+            "minimum": 0
+          },
+          "original_quantity_raw": {
+            "type": "string",
+            "description": "Original acquired quantity raw string."
+          },
+          "remaining_quantity_raw": {
+            "type": "string",
+            "description": "Remaining open quantity raw string."
+          }
+        }
+      },
+      "TextEditDto": {
+        "type": "object",
+        "description": "Machine-applicable text replacement edit.",
+        "required": [
+          "span",
+          "replacement"
+        ],
+        "properties": {
+          "replacement": {
+            "type": "string",
+            "description": "Replacement UTF-8 string."
+          },
+          "span": {
+            "$ref": "#/components/schemas/SourceSpanDto",
+            "description": "Byte span to replace."
+          }
+        }
+      },
+      "TokenAmountWire": {
+        "type": "object",
+        "description": "Token quantity DTO inside Flow DAG nodes.",
+        "required": [
+          "asset",
+          "amount_raw",
+          "display"
+        ],
+        "properties": {
+          "amount_raw": {
+            "type": "string",
+            "description": "Exact unsigned integer string in smallest units."
+          },
+          "asset": {
+            "type": "string",
+            "description": "Asset identifier."
+          },
+          "display": {
+            "type": "string",
+            "description": "Human-readable formatted string."
+          }
+        }
+      },
+      "TokenDeltaWire": {
+        "type": "object",
+        "description": "Simulated token balance delta DTO.",
+        "required": [
+          "account",
+          "asset",
+          "delta_raw_signed",
+          "display"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "description": "Account EIP-55 address."
+          },
+          "asset": {
+            "type": "string",
+            "description": "Asset identifier."
+          },
+          "delta_raw_signed": {
+            "type": "string",
+            "description": "Signed raw delta integer string."
+          },
+          "display": {
+            "type": "string",
+            "description": "Formatted display string."
+          }
+        }
+      },
+      "UnsignedEip1559TxDto": {
+        "type": "object",
+        "description": "Unsigned EIP-1559 transaction payload ready for offline, hardware, EIP-1193, or CLI signing.",
+        "required": [
+          "tx_index",
+          "chain_id",
+          "chain",
+          "from",
+          "to",
+          "nonce",
+          "value_wei",
+          "max_fee_per_gas_wei",
+          "max_priority_fee_per_gas_wei",
+          "gas_limit",
+          "data_hex",
+          "calldata_blake3"
+        ],
+        "properties": {
+          "calldata_blake3": {
+            "type": "string",
+            "description": "BLAKE3 hash of `data_hex` matching the simulated bundle (`FC-01`)."
+          },
+          "chain": {
+            "type": "string",
+            "description": "Canonical chain slug."
+          },
+          "chain_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Numeric EVM chain ID (`1` = Mainnet, `8453` = Base, etc.).",
+            "minimum": 0
+          },
+          "data_hex": {
+            "type": "string",
+            "description": "Exact lowered calldata bytes (`0x`-prefixed hex)."
+          },
+          "from": {
+            "type": "string",
+            "description": "Originating sender EIP-55 address."
+          },
+          "gas_limit": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Gas limit.",
+            "minimum": 0
+          },
+          "max_fee_per_gas_wei": {
+            "type": "string",
+            "description": "EIP-1559 max fee per gas in wei (base-10 string)."
+          },
+          "max_priority_fee_per_gas_wei": {
+            "type": "string",
+            "description": "EIP-1559 max priority fee per gas in wei (base-10 string)."
+          },
+          "nonce": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Sender nonce.",
+            "minimum": 0
+          },
+          "to": {
+            "type": "string",
+            "description": "Target contract/EOA EIP-55 address."
+          },
+          "tx_index": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Zero-based transaction index inside the atomic bundle.",
+            "minimum": 0
+          },
+          "value_wei": {
+            "type": "string",
+            "description": "Native ETH value in wei (base-10 string)."
+          }
+        }
+      },
+      "VerifiedContractBindingDto": {
+        "type": "object",
+        "description": "Verified contract binding entry exposed in `GET /v1/protocols`.",
+        "required": [
+          "id",
+          "protocol",
+          "version",
+          "tier",
+          "chain_id",
+          "address",
+          "codehash",
+          "proxy_kind",
+          "abi_path"
+        ],
+        "properties": {
+          "abi_path": {
+            "type": "string",
+            "description": "Relative verified JSON ABI path."
+          },
+          "address": {
+            "type": "string",
+            "description": "EIP-55 checksummed contract address."
+          },
+          "chain_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Chain ID (`1`, `8453`, `10`, `42161`).",
+            "minimum": 0
+          },
+          "codehash": {
+            "type": "string",
+            "description": "Pinned runtime bytecode `keccak256` (`0x`-prefixed hex)."
+          },
+          "id": {
+            "type": "string",
+            "description": "Manifest contract ID (e.g., `\"pendle_market_factory_v6_base\"`)."
+          },
+          "protocol": {
+            "type": "string",
+            "description": "Protocol family slug."
+          },
+          "proxy_kind": {
+            "type": "string",
+            "description": "Proxy delegation kind."
+          },
+          "tier": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Integration tier (`1..=3`).",
+            "minimum": 0
+          },
+          "version": {
+            "type": "string",
+            "description": "Protocol version."
+          }
+        }
+      },
+      "WorkspaceMetadataDto": {
+        "type": "object",
+        "description": "Workspace metadata compiled from HCL.",
+        "required": [
+          "name",
+          "schema_version",
+          "default_backend",
+          "async_strategy"
+        ],
+        "properties": {
+          "async_strategy": {
+            "type": "string",
+            "description": "Default cross-chain async execution strategy (`\"parallel_pre_async\"` or `\"sequential_source_first\"`)."
+          },
+          "base_currency": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional portfolio denominator currency."
+          },
+          "default_backend": {
+            "type": "string",
+            "description": "Default onchain execution backend (`\"weiroll\"`, `\"makina:...\"`, `\"multicall3\"`, `\"raw_calldata\"`)."
+          },
+          "default_owner": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional default beneficial owner EIP-55 address."
+          },
+          "name": {
+            "type": "string",
+            "description": "Workspace or portfolio name."
+          },
+          "schema_version": {
+            "type": "string",
+            "description": "Schema version (`\"1.0.0\"`)."
+          }
+        }
+      },
+      "WsClientCommand": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Heartbeat ping expecting a `pong` telemetry frame.",
+            "required": [
+              "op"
+            ],
+            "properties": {
+              "op": {
+                "type": "string",
+                "enum": [
+                  "ping"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Low-latency live Stage-1 HCL check (`<30ms` diagnostic feedback for Score Editor).",
+            "required": [
+              "source",
+              "op"
+            ],
+            "properties": {
+              "op": {
+                "type": "string",
+                "enum": [
+                  "check_hcl"
+                ]
+              },
+              "path": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Optional logical filename."
+              },
+              "source": {
+                "type": "string",
+                "description": "HCL strategy source text."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Request replay of recent events strictly after `since_seq`.",
+            "required": [
+              "since_seq",
+              "op"
+            ],
+            "properties": {
+              "op": {
+                "type": "string",
+                "enum": [
+                  "replay"
+                ]
+              },
+              "since_seq": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Sequence number cursor.",
+                "minimum": 0
+              }
+            }
+          }
+        ],
+        "description": "Inbound WebSocket command accepted by `GET /v1/ws`."
+      },
+      "WsServerMessage": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Initial handshake greeting with current latest sequence ID.",
+            "required": [
+              "latest_seq",
+              "type"
+            ],
+            "properties": {
+              "latest_seq": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Highest published sequence number at connect time.",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "connected"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Heartbeat pong reply.",
+            "required": [
+              "timestamp_unix_ms",
+              "type"
+            ],
+            "properties": {
+              "timestamp_unix_ms": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Server timestamp in Unix milliseconds.",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "pong"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Live HCL compilation diagnostic result.",
+            "required": [
+              "result",
+              "type"
+            ],
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/CompileResponse",
+                "description": "Complete [`CompileResponse`] with structured spans & quick-fixes."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "check_result"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Live or replayed telemetry event envelope.",
+            "required": [
+              "envelope",
+              "type"
+            ],
+            "properties": {
+              "envelope": {
+                "$ref": "#/components/schemas/StreamEventEnvelope",
+                "description": "Canonical [`StreamEventEnvelope`]."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "event"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Structured WebSocket command error.",
+            "required": [
+              "code",
+              "message",
+              "type"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "description": "Canonical `HPM-*` error code."
+              },
+              "message": {
+                "type": "string",
+                "description": "Human-readable error detail."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "error"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Outbound WebSocket frame emitted by `GET /v1/ws`."
+      },
+      "YieldBreakdownItemDto": {
+        "type": "object",
+        "description": "Single yield/cost attribution item inside a position.",
+        "required": [
+          "kind",
+          "amount_base"
+        ],
+        "properties": {
+          "amount_base": {
+            "$ref": "#/components/schemas/SignedBaseAmountWire",
+            "description": "Signed base-currency contribution."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Attribution category (`\"principal\"`, `\"native_yield\"`, `\"swap_fees\"`, `\"incentive_emissions\"`, `\"borrow_interest_paid\"`, `\"protocol_fees_paid\"`, `\"gas_fees_paid\"`, `\"price_move_and_il\"`)."
+          },
+          "source_asset": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional underlying token asset identifier."
+          }
+        }
+      }
+    },
+    "responses": {
+      "GatewayTimeout": {
+        "description": "Unary HTTP request exceeded configured request_timeout_secs",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/ProblemDetailsDto"
+            }
+          }
+        }
+      },
+      "PayloadTooLarge": {
+        "description": "Request body exceeded configured max_body_bytes limit",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/ProblemDetailsDto"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "Missing or invalid X-HPM-Session authentication header",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/ProblemDetailsDto"
+            }
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "HpmSessionAuth": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-HPM-Session",
+        "description": "Cryptographic session token (`HPM_SESSION_TOKEN` or `<session_token>:<caller_sid>` with `[a-fA-F0-9_-]{16,64}` for per-caller isolated buckets) required on all mutating `/v1/*` routes, `GET /v1/review/latest`, `GET /v1/events`, and `GET /v1/ws`."
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "system",
+      "description": "Kubernetes liveness/readiness probes, Prometheus metrics, and OpenAPI 3.1 document"
+    },
+    {
+      "name": "strategy",
+      "description": "HCL compilation, Flow DAG planning, local REVM 42 certification, diffing, and strictly unsigned EIP-1559 payload assembly (INV-CLI-06)"
+    },
+    {
+      "name": "portfolio",
+      "description": "Live recursive claim-graph nested positions (FC-09)"
+    },
+    {
+      "name": "protocols",
+      "description": "ADR-025 content-addressed SHA-256 .hcl protocol module registry and verified contract bindings"
+    },
+    {
+      "name": "sagas",
+      "description": "Cross-chain durable saga state inspection (CrossChainSagaStore / FC-07)"
+    },
+    {
+      "name": "analytics",
+      "description": "100% general RPC-only historical wallet reconstruction and reconciliation export (ADR-010)"
+    },
+    {
+      "name": "streaming",
+      "description": "SSE telemetry with Last-Event-ID replay and WebSocket live HCL editor check"
+    }
+  ]
+}
