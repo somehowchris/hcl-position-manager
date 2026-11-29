@@ -151,6 +151,10 @@ pub struct JournalEntry {
     pub tx_envelope_hash: B256,
     /// Canonical Ethereum transaction hash (`keccak256(raw_eip2718)`).
     pub raw_tx_digest: B256,
+    /// Exact signed EIP-2718 raw RLP wire bytes persisted BEFORE RPC submission so crash-before-send
+    /// recovery can resume the exact original transaction without stranding the nonce (`M3`).
+    #[serde(default)]
+    pub raw_eip2718: Vec<u8>,
     /// EIP-1559 `maxFeePerGas` in wei.
     pub max_fee_per_gas: u128,
     /// EIP-1559 `maxPriorityFeePerGas` in wei.
@@ -205,7 +209,7 @@ pub struct NonceLease {
 }
 
 /// Input parameters for [`ExecutionJournal::reserve_nonce_and_journal_tx`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReserveTxRequest {
     /// Owning bundle [`ExecutionId`].
     pub execution_id: ExecutionId,
@@ -221,6 +225,9 @@ pub struct ReserveTxRequest {
     pub tx_envelope_hash: B256,
     /// Expected EIP-2718 transaction hash (`keccak256(raw_eip2718)`).
     pub raw_tx_digest: B256,
+    /// Exact signed EIP-2718 raw RLP bytes persisted atomically BEFORE `eth_sendRawTransaction`
+    /// (`M3`: enables deterministic crash-before-send resumption without stranding the nonce).
+    pub raw_eip2718: Vec<u8>,
     /// EIP-1559 `maxFeePerGas` in wei.
     pub max_fee_per_gas: u128,
     /// EIP-1559 `maxPriorityFeePerGas` in wei.
@@ -286,9 +293,24 @@ impl ExecutionJournal {
         &self,
         req: ReserveTxRequest,
     ) -> Result<NonceLease, ExecError> {
+        if req.raw_eip2718.is_empty()
+            || alloy_primitives::keccak256(&req.raw_eip2718) != req.raw_tx_digest
+        {
+            return Err(ExecError::RlpDecodeError(Cow::Borrowed(
+                "raw_eip2718 must be non-empty and match keccak256 == raw_tx_digest",
+            )));
+        }
         let journal_key = encode_journal_key(req.execution_id, req.tx_index);
         let lease_key = encode_nonce_key(req.chain, req.sender, req.nonce);
-        let (lease_bytes, entry_bytes) = serialize_initial_reserve_records(req)?;
+        let lease_return = NonceLease {
+            chain: req.chain,
+            sender: req.sender,
+            nonce: req.nonce,
+            execution_id: req.execution_id,
+            tx_index: req.tx_index,
+            tx_envelope_hash: req.tx_envelope_hash,
+            raw_tx_digest: req.raw_tx_digest,
+        };
 
         let mut write_txn = self
             .db
@@ -298,7 +320,7 @@ impl ExecutionJournal {
             .set_durability(Durability::Immediate)
             .map_err(|e| ExecError::JournalStorage(format!("set_durability failed: {e}")))?;
 
-        {
+        let should_commit = {
             let mut leases = write_txn
                 .open_table(NONCE_LEASES_TABLE)
                 .map_err(|e| ExecError::JournalStorage(format!("open nonce_leases failed: {e}")))?;
@@ -306,32 +328,38 @@ impl ExecutionJournal {
                 ExecError::JournalStorage(format!("open execution_journal failed: {e}"))
             })?;
 
-            check_reserve_conflicts(&leases, &journal, &lease_key, &journal_key, req)?;
-            leases
-                .insert(&lease_key, lease_bytes.as_slice())
-                .map_err(|e| {
-                    ExecError::JournalStorage(format!("nonce_leases insert failed: {e}"))
-                })?;
-            journal
-                .insert(&journal_key, entry_bytes.as_slice())
-                .map_err(|e| {
-                    ExecError::JournalStorage(format!("execution_journal insert failed: {e}"))
-                })?;
+            match check_reserve_conflicts(&leases, &journal, &lease_key, &journal_key, &req)? {
+                ReserveDecision::ResumeExistingPending => false,
+                ReserveDecision::InsertNew => {
+                    let (lease_bytes, entry_bytes) = serialize_initial_reserve_records(req)?;
+                    leases
+                        .insert(&lease_key, lease_bytes.as_slice())
+                        .map_err(|e| {
+                            ExecError::JournalStorage(format!("nonce_leases insert failed: {e}"))
+                        })?;
+                    journal
+                        .insert(&journal_key, entry_bytes.as_slice())
+                        .map_err(|e| {
+                            ExecError::JournalStorage(format!(
+                                "execution_journal insert failed: {e}"
+                            ))
+                        })?;
+                    true
+                }
+            }
+        };
+
+        if should_commit {
+            write_txn
+                .commit()
+                .map_err(|e| ExecError::JournalStorage(format!("reserve commit failed: {e}")))?;
+        } else {
+            write_txn
+                .abort()
+                .map_err(|e| ExecError::JournalStorage(format!("reserve abort failed: {e}")))?;
         }
 
-        write_txn
-            .commit()
-            .map_err(|e| ExecError::JournalStorage(format!("reserve commit failed: {e}")))?;
-
-        Ok(NonceLease {
-            chain: req.chain,
-            sender: req.sender,
-            nonce: req.nonce,
-            execution_id: req.execution_id,
-            tx_index: req.tx_index,
-            tx_envelope_hash: req.tx_envelope_hash,
-            raw_tx_digest: req.raw_tx_digest,
-        })
+        Ok(lease_return)
     }
 
     /// Transitions a journaled entry from `ReservedPendingBroadcast` to `Broadcasted(tx_hash)`.
@@ -726,6 +754,11 @@ impl ExecutionJournal {
     }
 }
 
+enum ReserveDecision {
+    InsertNew,
+    ResumeExistingPending,
+}
+
 fn serialize_initial_reserve_records(
     req: ReserveTxRequest,
 ) -> Result<(Vec<u8>, Vec<u8>), ExecError> {
@@ -750,6 +783,7 @@ fn serialize_initial_reserve_records(
         nonce: req.nonce,
         tx_envelope_hash: req.tx_envelope_hash,
         raw_tx_digest: req.raw_tx_digest,
+        raw_eip2718: req.raw_eip2718,
         max_fee_per_gas: req.max_fee_per_gas,
         max_priority_fee_per_gas: req.max_priority_fee_per_gas,
         created_at_unix_secs: req.now_unix_secs,
@@ -766,14 +800,20 @@ fn check_reserve_conflicts(
     journal: &redb::Table<'_, &[u8; 36], &[u8]>,
     lease_key: &[u8; 36],
     journal_key: &[u8; 36],
-    req: ReserveTxRequest,
-) -> Result<(), ExecError> {
+    req: &ReserveTxRequest,
+) -> Result<ReserveDecision, ExecError> {
     if let Some(existing_raw) = leases
         .get(lease_key)
         .map_err(|e| ExecError::JournalStorage(format!("nonce_leases get failed: {e}")))?
     {
         let existing: NonceLeaseRecord = serde_json::from_slice(existing_raw.value())
             .map_err(|e| ExecError::JournalStorage(format!("corrupt nonce lease record: {e}")))?;
+        if existing.status == LeaseStatus::Active
+            && existing.execution_id == req.execution_id
+            && existing.tx_index == req.tx_index
+        {
+            return check_same_execution_resume(journal, journal_key, req);
+        }
         if matches!(
             existing.status,
             LeaseStatus::Active | LeaseStatus::ReleasedConfirmed
@@ -800,7 +840,43 @@ fn check_reserve_conflicts(
             ),
         });
     }
-    Ok(())
+    Ok(ReserveDecision::InsertNew)
+}
+
+fn check_same_execution_resume(
+    journal: &redb::Table<'_, &[u8; 36], &[u8]>,
+    journal_key: &[u8; 36],
+    req: &ReserveTxRequest,
+) -> Result<ReserveDecision, ExecError> {
+    let Some(existing_entry_raw) = journal
+        .get(journal_key)
+        .map_err(|e| ExecError::JournalStorage(format!("execution_journal get failed: {e}")))?
+    else {
+        return Err(ExecError::JournalTransitionError {
+            execution_id: req.execution_id,
+            tx_index: req.tx_index,
+            detail: Cow::Borrowed("active lease exists without matching journal entry"),
+        });
+    };
+    let existing_entry: JournalEntry = serde_json::from_slice(existing_entry_raw.value())
+        .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?;
+    let identical_pending = existing_entry.state == TxJournalState::ReservedPendingBroadcast
+        && existing_entry.chain == req.chain
+        && existing_entry.sender == req.sender
+        && existing_entry.nonce == req.nonce
+        && existing_entry.tx_envelope_hash == req.tx_envelope_hash
+        && existing_entry.raw_tx_digest == req.raw_tx_digest
+        && existing_entry.raw_eip2718 == req.raw_eip2718;
+    if identical_pending {
+        return Ok(ReserveDecision::ResumeExistingPending);
+    }
+    Err(ExecError::JournalTransitionError {
+        execution_id: req.execution_id,
+        tx_index: req.tx_index,
+        detail: Cow::Borrowed(
+            "existing journal entry is not an identical ReservedPendingBroadcast; reconcile instead",
+        ),
+    })
 }
 
 /// Computes the exact ceiling-rounded `>= 12.5%` (`* 9 / 8`) EIP-1559 replacement fee bump using

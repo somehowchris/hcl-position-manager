@@ -153,6 +153,9 @@ pub enum ExecError {
         /// Transport or node error detail.
         detail: String,
     },
+    /// System wall-clock could not be read reliably to enforce pre-send approval expiry (`M1`).
+    #[error("system wall-clock error during pre-send expiry verification: {0}")]
+    ClockError(Cow<'static, str>),
 }
 
 impl ExecError {
@@ -162,7 +165,8 @@ impl ExecError {
         match self {
             Self::CertificateMismatch { .. }
             | Self::CertificateExpired { .. }
-            | Self::EnvelopeTampered { .. } => DiagCode::E7003,
+            | Self::EnvelopeTampered { .. }
+            | Self::ClockError(_) => DiagCode::E7003,
             Self::NonceLeaseConflict { .. }
             | Self::JournalTransitionError { .. }
             | Self::FeeBumpInsufficient { .. }

@@ -8,6 +8,9 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes};
@@ -19,7 +22,7 @@ use hpm_rpc::{ErpcClient, RpcError, build_strict_erpc_http_client};
 
 use crate::error::ExecError;
 use crate::gate::{
-    BroadcastAuthorization, VerifiedExecutionTicket, verify_broadcast_authorization,
+    BroadcastAuthorization, VerifiedExecutionTicket, verify_broadcast_authorization_at,
 };
 use crate::journal::{
     ExecutionJournal, JournalEntry, ReceiptExecutionStatus, ReserveTxRequest, TxConfirmation,
@@ -111,13 +114,51 @@ pub enum ReconciliationOutcome {
     },
 }
 
-/// `ExecutionId`-gated broadcaster uniting [`verify_broadcast_authorization`],
-/// [`verify_signed_tx_matches_sealed`], [`ExecutionJournal`] (`redb` `Durability::Immediate`), and
-/// hardened `hpm-rpc` JSON-RPC submission.
+/// Closed live-clock source used by [`Broadcaster`] to re-check `FC-01` certificate and `FC-07`
+/// boundary-approval expirations immediately before EVERY `eth_sendRawTransaction` call (`M1`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed static-dispatch broadcast clock ontology separating production wall-clock from deterministic tests"
+)]
+#[derive(Clone, Debug)]
+pub enum BroadcastClock {
+    /// Production wall-clock backed by [`SystemTime::now()`] (default for [`Broadcaster::new`]).
+    SystemWallClock,
+    /// Deterministic atomic Unix-seconds clock for unit/integration tests and mid-bundle expiry
+    /// simulations (never used in production unless explicitly injected via
+    /// [`Broadcaster::with_clock`]).
+    Deterministic(Arc<AtomicU64>),
+}
+
+impl BroadcastClock {
+    /// Reads the current Unix timestamp in seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::ClockError`] if [`SystemTime::now()`] precedes [`UNIX_EPOCH`].
+    pub fn now_unix_secs(&self) -> Result<u64, ExecError> {
+        match self {
+            Self::SystemWallClock => SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|dur| dur.as_secs())
+                .map_err(|_| {
+                    ExecError::ClockError(Cow::Borrowed("system wall-clock precedes UNIX_EPOCH"))
+                }),
+            Self::Deterministic(atom) => Ok(atom.load(Ordering::SeqCst)),
+        }
+    }
+}
+
+/// `ExecutionId`-gated broadcaster with durable `redb` journaling and live-clock expiry checks.
+///
+/// Unites [`verify_broadcast_authorization_at`], [`verify_signed_tx_matches_sealed`],
+/// [`ExecutionJournal`] (`redb` `Durability::Immediate`), live-clock per-tx expiry enforcement
+/// (`M1`), and hardened `hpm-rpc` JSON-RPC submission.
 pub struct Broadcaster {
     erpc: ErpcClient,
     tx_clients: BTreeMap<Chain, RpcClient>,
     journal: ExecutionJournal,
+    clock: BroadcastClock,
 }
 
 impl fmt::Debug for Broadcaster {
@@ -125,19 +166,35 @@ impl fmt::Debug for Broadcaster {
         f.debug_struct("Broadcaster")
             .field("erpc", &self.erpc)
             .field("journal", &self.journal)
+            .field("clock", &self.clock)
             .finish_non_exhaustive()
     }
 }
 
 impl Broadcaster {
-    /// Constructs a [`Broadcaster`] backed exclusively by the validated endpoints inside `erpc`
-    /// and a durable [`ExecutionJournal`].
+    /// Constructs a [`Broadcaster`] backed exclusively by the validated endpoints inside `erpc`,
+    /// a durable [`ExecutionJournal`], and the live [`BroadcastClock::SystemWallClock`].
     ///
     /// # Errors
     ///
     /// Returns [`ExecError::Rpc`] if constructing the hardened no-redirect/no-proxy HTTP client
     /// fails.
     pub fn new(erpc: ErpcClient, journal: ExecutionJournal) -> Result<Self, ExecError> {
+        Self::with_clock(erpc, journal, BroadcastClock::SystemWallClock)
+    }
+
+    /// Constructs a [`Broadcaster`] with an explicit [`BroadcastClock`] (useful for deterministic
+    /// tests simulating mid-bundle deadline rollover).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::Rpc`] if constructing the hardened no-redirect/no-proxy HTTP client
+    /// fails.
+    pub fn with_clock(
+        erpc: ErpcClient,
+        journal: ExecutionJournal,
+        clock: BroadcastClock,
+    ) -> Result<Self, ExecError> {
         let http = build_strict_erpc_http_client()?;
         let mut tx_clients = BTreeMap::new();
         for (&chain, url) in erpc.config().endpoints() {
@@ -148,6 +205,7 @@ impl Broadcaster {
             erpc,
             tx_clients,
             journal,
+            clock,
         })
     }
 
@@ -161,6 +219,16 @@ impl Broadcaster {
     #[must_use]
     pub const fn journal(&self) -> &ExecutionJournal {
         &self.journal
+    }
+
+    /// Returns the live effective Unix timestamp `max(clock_now, caller_now_unix_secs)` so neither
+    /// stale queued caller timestamps nor wall-clock rollover can bypass expiry enforcement (`M1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::ClockError`] if the underlying wall clock cannot be read.
+    pub fn effective_now_unix_secs(&self, caller_now_unix_secs: u64) -> Result<u64, ExecError> {
+        Ok(self.clock.now_unix_secs()?.max(caller_now_unix_secs))
     }
 
     /// Verifies the full pre-broadcast safety gate (`FC-01` + `FC-07`) and exports unsigned
@@ -178,7 +246,8 @@ impl Broadcaster {
         wallet_sender: Address,
         wallet_mode: ExternalWalletMode,
     ) -> Result<Vec<UnsignedEip1559Envelope>, ExecError> {
-        let ticket = verify_broadcast_authorization(auth)?;
+        let now = self.effective_now_unix_secs(auth.now_unix_secs)?;
+        let ticket = verify_broadcast_authorization_at(auth, now)?;
         if wallet_sender != ticket.sender() {
             return Err(ExecError::SenderMismatch {
                 expected: ticket.sender(),
@@ -210,27 +279,28 @@ impl Broadcaster {
 
     /// Executes the full fail-closed broadcast pipeline for `auth.bundle`:
     ///
-    /// 1. Pre-broadcast safety gate (`validate_sealed_invariants`, recomputed `ExecutionId`,
-    ///    `SimulationCertificate::verify_against_metadata`, expiry check `now >= expires_at`,
-    ///    `BoundaryReservationProof` for `wave > 0` / cross-chain, Creusot kernel gate).
+    /// 1. Pre-broadcast safety gate evaluated against the live [`BroadcastClock`] (`M1`).
     /// 2. Sender address verification (`signer.address() == bundle.sender`).
     /// 3. Per-transaction signing via `signer` -> full EIP-2718 decode + `k256` recovery +
     ///    byte-identity check against [`hpm_execution_ir::SealedTxEnvelope`].
-    /// 4. Atomic `redb` `Durability::Immediate` Journal-Before-Broadcast + [`crate::NonceLease`].
-    /// 5. RPC-only `eth_sendRawTransaction` via `hpm-rpc` validated endpoint, verifying the
-    ///    returned tx hash matches `keccak256(raw_eip2718)` before updating the journal to
-    ///    `Broadcasted`.
+    /// 4. Atomic `redb` `Durability::Immediate` Journal-Before-Broadcast persisting exact
+    ///    `raw_eip2718` bytes (`M3`) + [`crate::NonceLease`] (idempotently resumable for identical
+    ///    crash-before-send transactions).
+    /// 5. Immediate pre-send live-clock expiry re-check (`M1`) followed by RPC-only
+    ///    `eth_sendRawTransaction` via `hpm-rpc` validated endpoint, verifying returned tx hash
+    ///    matches `keccak256(raw_eip2718)` before updating the journal to `Broadcasted`.
     ///
     /// # Errors
     ///
-    /// Returns [`ExecError`] on any safety gate, custody, byte-identity, nonce-lease, journal, or
-    /// RPC failure.
+    /// Returns [`ExecError`] on any safety gate, custody, byte-identity, nonce-lease, journal,
+    /// expiry, or RPC failure.
     pub async fn broadcast_bundle(
         &self,
         auth: &BroadcastAuthorization<'_>,
         signer: &ExecutionSigner,
     ) -> Result<BroadcastReceipt, ExecError> {
-        let ticket = verify_broadcast_authorization(auth)?;
+        let initial_now = self.effective_now_unix_secs(auth.now_unix_secs)?;
+        let ticket = verify_broadcast_authorization_at(auth, initial_now)?;
         if signer.address() != ticket.sender() {
             return Err(ExecError::SenderMismatch {
                 expected: ticket.sender(),
@@ -267,22 +337,143 @@ impl Broadcaster {
 
     /// Broadcasts externally signed EIP-2718 raw RLP transactions (produced by EIP-1193,
     /// `WalletConnect`, or air-gapped QR wallets) through the IDENTICAL pre-broadcast safety gate,
-    /// byte-identity verification against [`hpm_execution_ir::SealedTxEnvelope`], durable `redb`
-    /// Journal-Before-Broadcast, and RPC-only `eth_sendRawTransaction` path.
+    /// live-clock expiry enforcement (`M1`), byte-identity verification against
+    /// [`hpm_execution_ir::SealedTxEnvelope`], durable `redb` Journal-Before-Broadcast (`M3`), and
+    /// RPC-only `eth_sendRawTransaction` path.
     ///
     /// # Errors
     ///
     /// Returns [`ExecError`] if pre-broadcast authorization fails, transaction count differs, ANY
     /// single signed field disagrees with `SealedTxEnvelope`, signer recovery disagrees with
-    /// `bundle.sender`, nonce leasing conflicts, or RPC broadcast fails.
+    /// `bundle.sender`, nonce leasing conflicts, approval expires mid-bundle, or RPC broadcast
+    /// fails.
     pub async fn broadcast_externally_signed_bundle(
         &self,
         auth: &BroadcastAuthorization<'_>,
         raw_eip2718_txs: &[Bytes],
     ) -> Result<BroadcastReceipt, ExecError> {
-        let ticket = verify_broadcast_authorization(auth)?;
+        let initial_now = self.effective_now_unix_secs(auth.now_unix_secs)?;
+        let ticket = verify_broadcast_authorization_at(auth, initial_now)?;
         self.verify_journal_and_submit_raw(auth, ticket, raw_eip2718_txs)
             .await
+    }
+
+    /// Resumes an unsubmitted `ReservedPendingBroadcast` journal entry directly from its durable
+    /// `raw_eip2718` bytes persisted in `redb` (`M3`), recovering from a crash between journal
+    /// commit and `eth_sendRawTransaction` without stranding the leased nonce.
+    ///
+    /// Strictly verifies:
+    /// - Entry is still in `ReservedPendingBroadcast` and `keccak256(raw_eip2718) == raw_tx_digest`.
+    /// - Onchain receipt is absent and `onchain_nonce <= entry.nonce` (if already mined or
+    ///   consumed, fails closed so caller reconciles instead of rebroadcasting).
+    /// - Live [`BroadcastClock`] is strictly `< expires_at_unix_secs` immediately before RPC send.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] if the entry is missing, not `ReservedPendingBroadcast`, expired,
+    /// already mined/consumed, or RPC submission fails.
+    pub async fn resume_pending_broadcast(
+        &self,
+        execution_id: ExecutionId,
+        tx_index: u32,
+        expires_at_unix_secs: u64,
+        caller_now_unix_secs: u64,
+    ) -> Result<BroadcastedTx, ExecError> {
+        let pre_now = self.effective_now_unix_secs(caller_now_unix_secs)?;
+        if pre_now >= expires_at_unix_secs {
+            return Err(ExecError::CertificateExpired {
+                now_unix_secs: pre_now,
+                expires_at_unix_secs,
+            });
+        }
+        let Some(entry) = self.journal.load_entry(execution_id, tx_index)? else {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed("cannot resume missing journal entry"),
+            });
+        };
+        if entry.state != TxJournalState::ReservedPendingBroadcast {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed(
+                    "resume_pending_broadcast requires ReservedPendingBroadcast state",
+                ),
+            });
+        }
+        if entry.raw_eip2718.is_empty()
+            || alloy_primitives::keccak256(&entry.raw_eip2718) != entry.raw_tx_digest
+        {
+            return Err(ExecError::RlpDecodeError(Cow::Borrowed(
+                "journaled raw_eip2718 missing or does not match raw_tx_digest",
+            )));
+        }
+
+        let rpc_client = self.tx_client_for(entry.chain)?;
+        let maybe_receipt: Option<TransactionReceipt> = rpc_client
+            .request("eth_getTransactionReceipt", (entry.raw_tx_digest,))
+            .await
+            .map_err(|e| RpcError::RpcCallFailed {
+                chain: entry.chain,
+                method: "eth_getTransactionReceipt",
+                detail: e.to_string(),
+            })?;
+        if maybe_receipt.is_some() {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed(
+                    "transaction already has an onchain receipt; reconcile instead of resuming",
+                ),
+            });
+        }
+        let latest_header = self
+            .erpc
+            .fetch_snapshot_header(entry.chain, BlockNumberOrTag::Latest)
+            .await?;
+        let onchain_nonce = self
+            .erpc
+            .get_transaction_count_pinned(&latest_header, entry.sender)
+            .await?;
+        if onchain_nonce > entry.nonce {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed(
+                    "sender onchain nonce already surpassed leased nonce; reconcile instead of resuming",
+                ),
+            });
+        }
+
+        let send_now = self.effective_now_unix_secs(caller_now_unix_secs)?;
+        if send_now >= expires_at_unix_secs {
+            return Err(ExecError::CertificateExpired {
+                now_unix_secs: send_now,
+                expires_at_unix_secs,
+            });
+        }
+
+        let raw_bytes = Bytes::from(entry.raw_eip2718);
+        let rpc_tx_hash = send_raw_tx_and_verify_hash(
+            rpc_client,
+            entry.chain,
+            tx_index,
+            &raw_bytes,
+            entry.raw_tx_digest,
+        )
+        .await?;
+        let _updated =
+            self.journal
+                .mark_broadcasted(execution_id, tx_index, rpc_tx_hash, send_now)?;
+
+        Ok(BroadcastedTx {
+            tx_index,
+            nonce: entry.nonce,
+            tx_hash: rpc_tx_hash,
+            tx_envelope_hash: entry.tx_envelope_hash,
+            raw_eip2718: raw_bytes,
+        })
     }
 
     async fn verify_journal_and_submit_raw(
@@ -349,8 +540,12 @@ impl Broadcaster {
         raw_bytes: &Bytes,
         expected_tx_hash: B256,
         fees: Eip1559FeeParams,
-        now_unix_secs: u64,
+        caller_now_unix_secs: u64,
     ) -> Result<BroadcastedTx, ExecError> {
+        // Re-check live clock BEFORE reserving/journaling (`M1`).
+        let pre_journal_now = self.effective_now_unix_secs(caller_now_unix_secs)?;
+        ticket.verify_not_expired(pre_journal_now)?;
+
         let tx_envelope_hash = sealed.tx_digest(ticket.chain(), ticket.sender());
 
         let _lease = self
@@ -363,10 +558,15 @@ impl Broadcaster {
                 nonce: sealed.nonce,
                 tx_envelope_hash,
                 raw_tx_digest: expected_tx_hash,
+                raw_eip2718: raw_bytes.to_vec(),
                 max_fee_per_gas: fees.max_fee_per_gas,
                 max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
-                now_unix_secs,
+                now_unix_secs: pre_journal_now,
             })?;
+
+        // Re-check live clock IMMEDIATELY BEFORE eth_sendRawTransaction (`M1`).
+        let pre_send_now = self.effective_now_unix_secs(caller_now_unix_secs)?;
+        ticket.verify_not_expired(pre_send_now)?;
 
         tracing::info!(
             execution_id = %ticket.execution_id(),
@@ -378,31 +578,20 @@ impl Broadcaster {
             "journaled ReservedPendingBroadcast; submitting eth_sendRawTransaction"
         );
 
-        let raw_hex_param = AlloyBytes::from(raw_bytes.clone());
-        let rpc_tx_hash: B256 = rpc_client
-            .request("eth_sendRawTransaction", (raw_hex_param,))
-            .await
-            .map_err(|e| ExecError::BroadcastFailed {
-                chain: ticket.chain(),
-                tx_index,
-                detail: e.to_string(),
-            })?;
-
-        if rpc_tx_hash != expected_tx_hash {
-            return Err(ExecError::BroadcastFailed {
-                chain: ticket.chain(),
-                tx_index,
-                detail: format!(
-                    "RPC returned mismatched tx_hash {rpc_tx_hash} != expected {expected_tx_hash}"
-                ),
-            });
-        }
+        let rpc_tx_hash = send_raw_tx_and_verify_hash(
+            rpc_client,
+            ticket.chain(),
+            tx_index,
+            raw_bytes,
+            expected_tx_hash,
+        )
+        .await?;
 
         let _entry = self.journal.mark_broadcasted(
             ticket.execution_id(),
             tx_index,
             rpc_tx_hash,
-            now_unix_secs,
+            pre_send_now,
         )?;
 
         Ok(BroadcastedTx {
@@ -564,6 +753,34 @@ impl Broadcaster {
             .get(&chain)
             .ok_or(ExecError::Rpc(RpcError::UnconfiguredChain(chain)))
     }
+}
+
+async fn send_raw_tx_and_verify_hash(
+    rpc_client: &RpcClient,
+    chain: Chain,
+    tx_index: u32,
+    raw_bytes: &Bytes,
+    expected_tx_hash: B256,
+) -> Result<B256, ExecError> {
+    let raw_hex_param = AlloyBytes::from(raw_bytes.clone());
+    let rpc_tx_hash: B256 = rpc_client
+        .request("eth_sendRawTransaction", (raw_hex_param,))
+        .await
+        .map_err(|e| ExecError::BroadcastFailed {
+            chain,
+            tx_index,
+            detail: e.to_string(),
+        })?;
+    if rpc_tx_hash != expected_tx_hash {
+        return Err(ExecError::BroadcastFailed {
+            chain,
+            tx_index,
+            detail: format!(
+                "RPC returned mismatched tx_hash {rpc_tx_hash} != expected {expected_tx_hash}"
+            ),
+        });
+    }
+    Ok(rpc_tx_hash)
 }
 
 fn validate_receipt_identity(
