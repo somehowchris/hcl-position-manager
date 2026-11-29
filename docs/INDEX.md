@@ -1,6 +1,6 @@
 # Documentation & Knowledge Index
 
-> **Control Plane:** [PLAN.md](../PLAN.md) | **Live State:** [STATE.md](../STATE.md) | **Last Updated:** `2026-11-29 10:25 UTC`
+> **Control Plane:** [PLAN.md](../PLAN.md) | **Live State:** [STATE.md](../STATE.md) | **Last Updated:** `2026-11-29 10:43 UTC`
 
 This index catalogs every architectural, research, planning, specification, verification, contract, and infrastructure document in the HCL Position Manager repository.
 
@@ -77,7 +77,7 @@ This index catalogs every architectural, research, planning, specification, veri
 | :--- | :--- | :--- | :---: |
 | [docs/reviews/phase1-verification.md](reviews/phase1-verification.md) | Full requirement traceability matrix, cross-spec consistency audit, link/ABI/hash/YAML verification, 10 GPT-6.2 failure cases & Opus 5.5 defect tracking | `@spec-verifier` | **PASS (`#43` — APPROVED)** |
 | [docs/reviews/phase2-verification.md](reviews/phase2-verification.md) | Phase 2 + PR #3 verification report (`234/234` nextest, `30/30` Forge, Slither/Opengrep 0, Palette `60/60`, TLC `26.8M`+`3.36M`, 24/24 benches, GPT-6.2-sol LGTM, **0 blockers / 0 majors / 0 minors**) | `@rust-verifier` | **MERGED (`v0.2.0-core`)** |
-| [docs/reviews/phase3-verification.md](reviews/phase3-verification.md) | Phase 3 Round-5 + `ADR-025` independent 20-crate verification report (`410/410` nextest + `2/2` live public Mainnet & Base RPC fork proofs = `412/412`, `35/35` `.hcl` modules, `git diff --check main` `0`, `30/30` Forge, Opengrep `0`, Palette `60/60`, `alloc-budget` `303`/`891`, **0 blockers / 0 majors / 0 minors**) | `@rust-verifier` | **FULL PASS (`#356`)** |
+| [docs/reviews/phase3-verification.md](reviews/phase3-verification.md) | Phase 3 Round-6 + `ADR-025` independent 20-crate verification report (`412/412` nextest + `2/2` live public Mainnet & Base RPC fork proofs = `414/414`, `35/35` `.hcl` modules, `git diff --check main` `0`, `30/30` Forge, Opengrep `0`, Palette `60/60`, `alloc-budget` `303`/`891`, **0 blockers / 0 majors / 0 minors**) | `@rust-verifier` | **FULL PASS (`#368`)** |
 | [docs/reviews/gpt62-technical-advisory.md](reviews/gpt62-technical-advisory.md) | Independent third-party technical architecture review by GPT-6.2-sol (`xhigh`): execution contract invariant, crate DAG, routing/saga/REVM/Creusot review & 10 mandatory failure cases | `@coordinator` (GPT-6.2-sol xhigh) | **Integrated & PASS (`#43`)** |
 | [docs/reviews/gpt62-phase2-redteam.md](reviews/gpt62-phase2-redteam.md) | Adversarial GPT-6.2-sol (`xhigh`) Phase 2 code red-team on PR #2 (`77e4471`): 227,694-case `mul_div` differential pass + 4 Blockers / 16 Majors / 6 Minors (26/26 closed & verified `#126`) | `@coordinator` (GPT-6.2-sol xhigh) | **26/26 Remediated (`#126`)** |
 | [docs/reviews/gpt62-phase2-reverify.md](reviews/gpt62-phase2-reverify.md) | GPT-6.2-sol (`xhigh`) re-verification audit on PR #3 (`c4bc28b`, `16/16` CI PASS): 3/3 Blockers, 14/14 Majors (+ 2 Codex P2s), 3/3 Minors — 100% closed & verified `#161` | `@coordinator` (GPT-6.2-sol xhigh) | **100% Remediated (`#161`)** |
