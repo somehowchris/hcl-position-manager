@@ -16,8 +16,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-#[cfg(not(unix))]
-use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use alloy_primitives::Address;
@@ -545,53 +543,14 @@ fn read_confined_segments_utf8(
 
 #[cfg(not(unix))]
 fn read_confined_segments_utf8(
-    workspace_root: &Path,
+    _workspace_root: &Path,
     rel: &str,
-    segments: &[&str],
+    _segments: &[&str],
 ) -> Result<String, ProtocolError> {
-    let root_meta =
-        fs::symlink_metadata(workspace_root).map_err(|err| ProtocolError::ProtocolModuleIo {
-            detail: format!("failed to stat {}: {err}", workspace_root.display()),
-        })?;
-    if root_meta.file_type().is_symlink() {
-        return Err(ProtocolError::ProtocolModuleIo {
-            detail: format!(
-                "symlink workspace root forbidden: {}",
-                workspace_root.display()
-            ),
-        });
-    }
-
-    let mut cur = PathBuf::from(workspace_root);
-    for (idx, seg) in segments.iter().enumerate() {
-        cur.push(seg);
-        let meta = fs::symlink_metadata(&cur).map_err(|err| ProtocolError::ProtocolModuleIo {
-            detail: format!("failed to stat {}: {err}", cur.display()),
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(ProtocolError::ProtocolModuleIo {
-                detail: format!(
-                    "symlink path component forbidden in protocols/: {}",
-                    cur.display()
-                ),
-            });
-        }
-        let is_last = idx.saturating_add(1) == segments.len();
-        if is_last {
-            if !meta.file_type().is_file() {
-                return Err(ProtocolError::ProtocolModuleIo {
-                    detail: format!("protocol module path '{rel}' is not a regular file"),
-                });
-            }
-        } else if !meta.file_type().is_dir() {
-            return Err(ProtocolError::ProtocolModuleIo {
-                detail: format!("intermediate component in '{rel}' is not a directory"),
-            });
-        }
-    }
-
-    fs::read_to_string(&cur).map_err(|err| ProtocolError::ProtocolModuleIo {
-        detail: format!("failed to read '{rel}': {err}"),
+    Err(ProtocolError::ProtocolModuleIo {
+        detail: format!(
+            "cannot read '{rel}': TOCTOU-free O_NOFOLLOW directory-relative open requires Unix; use in-memory RegistryOnly modules on non-Unix targets"
+        ),
     })
 }
 
