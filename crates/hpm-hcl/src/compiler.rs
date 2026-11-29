@@ -286,6 +286,21 @@ pub struct CompiledContractCall {
     pub encoded_calldata: Option<Vec<u8>>,
 }
 
+/// Evaluated top-level HCL `output "<name>" { value = ... }` block (`SPEC-01`, `#448`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledOutput {
+    /// Output block label.
+    pub name: String,
+    /// Optional human-readable description from `description = "..."`.
+    pub description: Option<String>,
+    /// Semantic IR type of the evaluated expression.
+    pub ty: IrType,
+    /// Concrete Stage-0 constant value (`None` when the expression is symbolic).
+    pub const_value: Option<ConstValue>,
+    /// Declaration source span.
+    pub span: SourceSpan,
+}
+
 /// Complete Stage-1 compilation artifact (`SPEC-01 §8.1`).
 #[derive(Clone, Debug)]
 pub struct CompiledProgram {
@@ -307,6 +322,8 @@ pub struct CompiledProgram {
     pub mandates: BTreeMap<String, RiskMandate>,
     /// Compiled onchain `call` descriptors preserving target, payable value, args, and calldata.
     pub contract_calls: Vec<CompiledContractCall>,
+    /// Evaluated top-level `output "<name>"` blocks keyed by label.
+    pub outputs: BTreeMap<String, CompiledOutput>,
     /// Non-blocking warnings/notes (empty or warnings only when compilation succeeds).
     pub diagnostics: DiagnosticEnvelope,
 }
@@ -469,6 +486,7 @@ pub fn compile_source(
         positions: state.positions_ordered,
         mandates: state.mandates,
         contract_calls: state.contract_calls,
+        outputs: state.outputs,
         diagnostics: diagnostics.clone(),
     };
 
@@ -503,6 +521,7 @@ struct CompilerState<'a> {
     action_names_seen: BTreeMap<String, SourceSpan>,
     graph: ActionGraph,
     template_digests: BTreeMap<String, B256>,
+    outputs: BTreeMap<String, CompiledOutput>,
     batch_ids: BTreeMap<Chain, BTreeMap<String, BatchId>>,
     next_batch_id: u32,
     next_bridge_boundary_id: u32,
@@ -572,6 +591,7 @@ impl<'a> CompilerState<'a> {
             action_names_seen: BTreeMap::new(),
             graph: ActionGraph::new(),
             template_digests: BTreeMap::new(),
+            outputs: BTreeMap::new(),
             batch_ids: BTreeMap::new(),
             next_batch_id: 1,
             next_bridge_boundary_id: 1,
@@ -2283,6 +2303,27 @@ impl<'a> CompilerState<'a> {
         self.action_names_seen.insert(name.clone(), label_span);
 
         let scope = self.eval_scope();
+        if let Some(when_attr) = arena.find_attr(block, "when") {
+            let Some(val) = eval_expr_in_scope(arena, when_attr.value, scope, diagnostics) else {
+                return;
+            };
+            match val.as_const() {
+                Some(ConstValue::Bool(true)) => {}
+                Some(ConstValue::Bool(false)) => return,
+                _ => {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            DiagCode::E3004,
+                            format!(
+                                "`when` guard on {verb} \"{name}\" must evaluate to a compile-time `bool`"
+                            ),
+                        )
+                        .with_span(when_attr.span),
+                    );
+                    return;
+                }
+            }
+        }
         let backend = attr_string(arena, block, "backend", scope, diagnostics)
             .and_then(|(s, sp)| parse_execution_target(&s, sp, diagnostics))
             .unwrap_or(self.workspace.default_backend);
@@ -4469,7 +4510,28 @@ impl<'a> CompilerState<'a> {
         );
         if let Some(val_attr) = arena.find_attr(block, "value") {
             let default_chain = self.default_chain();
-            let _ = self.eval_ssa(arena, val_attr.value, default_chain, diagnostics);
+            let description =
+                attr_string(arena, block, "description", self.eval_scope(), diagnostics)
+                    .map(|(s, _)| s);
+            if let Some(evaluated) =
+                self.eval_ssa(arena, val_attr.value, default_chain, diagnostics)
+            {
+                let const_value = match evaluated.payload {
+                    EvalPayload::Const(c) => Some(c),
+                    EvalPayload::ParamHole { .. } | EvalPayload::Symbolic { .. } => None,
+                };
+                let key = String::from(name);
+                let _ = self.outputs.insert(
+                    key,
+                    CompiledOutput {
+                        name: String::from(name),
+                        description,
+                        ty: evaluated.ty,
+                        const_value,
+                        span: block.span,
+                    },
+                );
+            }
         } else {
             diagnostics.push(missing_attr_diag(
                 "value",
@@ -6688,8 +6750,16 @@ fn parse_input_type_expr(
             if let Some(inner) = trimmed
                 .strip_prefix("quantity<")
                 .and_then(|s| s.strip_suffix('>'))
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix("quantity(")
+                        .and_then(|s| s.strip_suffix(')'))
+                })
             {
-                let asset_name = inner.strip_prefix("asset.").unwrap_or(inner);
+                let inner_trimmed = inner.trim();
+                let asset_name = inner_trimmed
+                    .strip_prefix("asset.")
+                    .unwrap_or(inner_trimmed);
                 let Some(def) = env.assets.get(asset_name) else {
                     diagnostics.push(
                         Diagnostic::new(
@@ -6709,8 +6779,16 @@ fn parse_input_type_expr(
             if let Some(inner) = trimmed
                 .strip_prefix("shares<")
                 .and_then(|s| s.strip_suffix('>'))
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix("shares(")
+                        .and_then(|s| s.strip_suffix(')'))
+                })
             {
-                let asset_name = inner.strip_prefix("asset.").unwrap_or(inner);
+                let inner_trimmed = inner.trim();
+                let asset_name = inner_trimmed
+                    .strip_prefix("asset.")
+                    .unwrap_or(inner_trimmed);
                 let Some(def) = env.assets.get(asset_name) else {
                     diagnostics.push(
                         Diagnostic::new(
@@ -6734,6 +6812,70 @@ fn parse_input_type_expr(
             None
         }
     }
+}
+
+fn parse_bound_int256(
+    raw: &str,
+    span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    let trimmed = raw.trim();
+    let parsed = trimmed.strip_prefix('-').map_or_else(
+        || {
+            parse_raw_u256(trimmed)
+                .ok()
+                .and_then(|u| I256::try_from(u).ok())
+        },
+        |unsigned| {
+            parse_raw_u256(unsigned)
+                .ok()
+                .and_then(|u| I256::try_from(u).ok())
+                .and_then(I256::checked_neg)
+        },
+    );
+    let Some(i) = parsed else {
+        diagnostics.push(
+            Diagnostic::new(DiagCode::E0103, format!("invalid int256 binding `{raw}`"))
+                .with_span(span),
+        );
+        return None;
+    };
+    Some(TypedValue::constant(
+        ConstValue::Int256(i),
+        IrType::Int256,
+        span,
+    ))
+}
+
+fn parse_bound_tick(
+    raw: &str,
+    span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    let parsed = raw
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|t| (crate::eval::MIN_CLMM_TICK..=crate::eval::MAX_CLMM_TICK).contains(t));
+    let Some(t) = parsed.and_then(|v| i32::try_from(v).ok()) else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!(
+                    "invalid CLMM tick binding `{raw}` (must be integer in [{}, {}])",
+                    crate::eval::MIN_CLMM_TICK,
+                    crate::eval::MAX_CLMM_TICK
+                ),
+            )
+            .with_span(span),
+        );
+        return None;
+    };
+    Some(TypedValue::constant(
+        ConstValue::Tick(t),
+        IrType::Tick,
+        span,
+    ))
 }
 
 fn parse_bound_input_value(
@@ -6785,6 +6927,8 @@ fn parse_bound_input_value(
                 }
             }
         }
+        IrType::Int256 => parse_bound_int256(raw, span, diagnostics),
+        IrType::Tick => parse_bound_tick(raw, span, diagnostics),
         IrType::Bps => {
             let Some(b) = raw.parse::<u32>().ok().and_then(|n| Bps::new(n).ok()) else {
                 diagnostics.push(

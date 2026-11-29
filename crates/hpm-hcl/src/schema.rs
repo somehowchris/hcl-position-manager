@@ -197,6 +197,7 @@ const DEPOSIT_ATTRS: &[&str] = &[
     "atomic_batch",
     "batch",
     "mandate",
+    "when",
 ];
 const UPDATE_ATTRS: &[&str] = &[
     "position",
@@ -212,6 +213,7 @@ const UPDATE_ATTRS: &[&str] = &[
     "atomic_batch",
     "batch",
     "mandate",
+    "when",
 ];
 const WITHDRAW_ATTRS: &[&str] = &[
     "position",
@@ -227,6 +229,7 @@ const WITHDRAW_ATTRS: &[&str] = &[
     "atomic_batch",
     "batch",
     "mandate",
+    "when",
 ];
 const SWAP_ATTRS: &[&str] = &[
     "chain",
@@ -243,6 +246,7 @@ const SWAP_ATTRS: &[&str] = &[
     "atomic_batch",
     "batch",
     "mandate",
+    "when",
 ];
 const CLAIM_ATTRS: &[&str] = &[
     "position",
@@ -258,6 +262,7 @@ const CLAIM_ATTRS: &[&str] = &[
     "atomic_batch",
     "batch",
     "mandate",
+    "when",
 ];
 const BORROW_ATTRS: &[&str] = &[
     "protocol",
@@ -272,6 +277,7 @@ const BORROW_ATTRS: &[&str] = &[
     "backend",
     "atomic_batch",
     "batch",
+    "when",
 ];
 const REPAY_ATTRS: &[&str] = &[
     "protocol",
@@ -286,6 +292,7 @@ const REPAY_ATTRS: &[&str] = &[
     "backend",
     "atomic_batch",
     "batch",
+    "when",
 ];
 const BRIDGE_ATTRS: &[&str] = &[
     "source_chain",
@@ -303,6 +310,7 @@ const BRIDGE_ATTRS: &[&str] = &[
     "atomic_batch",
     "batch",
     "mandate",
+    "when",
 ];
 const CALL_ATTRS: &[&str] = &[
     "contract",
@@ -316,6 +324,7 @@ const CALL_ATTRS: &[&str] = &[
     "backend",
     "atomic_batch",
     "batch",
+    "when",
 ];
 
 const fn allowed_attrs_for_action(action: ActionKind) -> &'static [&'static str] {

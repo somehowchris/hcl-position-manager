@@ -4152,7 +4152,30 @@ fn build_sim_dual_valuation(
         });
     }
 
-    let realizable = realizable_override.unwrap_or(post_mark_base);
+    let Some(realizable) = realizable_override else {
+        // B1: Without verified realizable unwind evidence, NEVER treat `accounting_mark`
+        // (`post_mark_base`) as `realizable_exit`. Report realizable exit honestly as
+        // `Incomplete` / `None` until verified unwind exit proceeds are observed!
+        return Ok(DualValuation {
+            base_currency,
+            mark_outcome: ValuationOutcome::Valued,
+            unwind_outcome: ValuationOutcome::Incomplete,
+            onchain_mark_base: Some(post_mark_base.to_string()),
+            swap_realizable_base: None,
+            joint_realizable_base: None,
+            inefficiency_gap_base: None,
+            inefficiency_gap_bps: None,
+            friction_breakdown: FrictionBreakdown {
+                slippage_base: String::from("0"),
+                protocol_exit_fees_base: String::from("0"),
+                gas_cost_base: String::from(gas.total_fee_base_raw.as_str()),
+                unexplained_leak_base: String::from("0"),
+            },
+            status: InefficiencyStatus::Incomplete,
+            completeness: ValuationCompleteness::Partial,
+        });
+    };
+
     let gap_bps = inefficiency_gap_bps_u128(post_mark_base, realizable)?;
     let gap_signed = format_u256_diff(U256::from(realizable), U256::from(post_mark_base));
     let gas_base_u128 = gas.total_fee_base_raw.parse::<u128>().unwrap_or(0);
@@ -4175,7 +4198,7 @@ fn build_sim_dual_valuation(
         unwind_outcome: ValuationOutcome::Valued,
         onchain_mark_base: Some(post_mark_base.to_string()),
         swap_realizable_base: Some(realizable.to_string()),
-        joint_realizable_base: realizable_override.map(|r| r.to_string()),
+        joint_realizable_base: Some(realizable.to_string()),
         inefficiency_gap_base: Some(gap_signed),
         inefficiency_gap_bps: Some(gap_bps),
         friction_breakdown: FrictionBreakdown {
@@ -4353,4 +4376,85 @@ fn format_u256_diff(pre: U256, post: U256) -> String {
 #[must_use]
 pub fn runtime_codehash(bytecode: &[u8]) -> B256 {
     keccak256(bytecode)
+}
+
+#[cfg(test)]
+mod dual_valuation_honesty_tests {
+    use hpm_domain::{
+        AssetId, Chain, GasBreakdown, InefficiencyStatus, ValuationCompleteness, ValuationOutcome,
+    };
+
+    use super::{EffectiveOutcome, build_sim_dual_valuation};
+
+    fn sample_gas() -> GasBreakdown {
+        GasBreakdown {
+            chain: Chain::Base,
+            tx_gas_used: 120_000,
+            gas_limit: 500_000,
+            base_fee_wei: "1000000".to_owned(),
+            priority_fee_wei: "0".to_owned(),
+            effective_gas_price_wei: "1000000".to_owned(),
+            execution_fee_wei: "120000000000".to_owned(),
+            l1_data_fee_wei: "0".to_owned(),
+            operator_fee_wei: "0".to_owned(),
+            total_native_fee_wei: "120000000000".to_owned(),
+            total_fee_base_raw: "120000000000".to_owned(),
+        }
+    }
+
+    #[test]
+    fn absent_realizable_unwind_reports_incomplete_never_copies_accounting_mark() {
+        let base = AssetId::native(Chain::Base);
+        let dv = build_sim_dual_valuation(
+            base,
+            10_000_000_000_000_000_000u128,
+            None,
+            &sample_gas(),
+            EffectiveOutcome::Succeeded,
+            100,
+        )
+        .expect("build dual valuation");
+
+        assert_eq!(dv.mark_outcome, ValuationOutcome::Valued);
+        assert_eq!(
+            dv.onchain_mark_base.as_deref(),
+            Some("10000000000000000000")
+        );
+        assert_eq!(
+            dv.unwind_outcome,
+            ValuationOutcome::Incomplete,
+            "absent unwind evidence MUST NOT claim ValuationOutcome::Valued"
+        );
+        assert_eq!(
+            dv.swap_realizable_base, None,
+            "absent unwind evidence MUST NOT copy accounting_mark into swap_realizable_base"
+        );
+        assert_eq!(dv.joint_realizable_base, None);
+        assert_eq!(dv.inefficiency_gap_base, None);
+        assert_eq!(dv.inefficiency_gap_bps, None);
+        assert_eq!(dv.status, InefficiencyStatus::Incomplete);
+        assert_eq!(dv.completeness, ValuationCompleteness::Partial);
+    }
+
+    #[test]
+    fn verified_realizable_unwind_computes_exact_gap_and_complete_status() {
+        let base = AssetId::native(Chain::Base);
+        let dv = build_sim_dual_valuation(
+            base,
+            10_000_000_000u128,
+            Some(9_970_000_000u128),
+            &sample_gas(),
+            EffectiveOutcome::Succeeded,
+            100,
+        )
+        .expect("build dual valuation");
+
+        assert_eq!(dv.mark_outcome, ValuationOutcome::Valued);
+        assert_eq!(dv.unwind_outcome, ValuationOutcome::Valued);
+        assert_eq!(dv.swap_realizable_base.as_deref(), Some("9970000000"));
+        assert_eq!(dv.joint_realizable_base.as_deref(), Some("9970000000"));
+        assert_eq!(dv.inefficiency_gap_bps, Some(30));
+        assert_eq!(dv.status, InefficiencyStatus::Nominal);
+        assert_eq!(dv.completeness, ValuationCompleteness::Complete);
+    }
 }

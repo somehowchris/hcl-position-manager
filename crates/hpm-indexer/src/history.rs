@@ -12,21 +12,26 @@
 //!   analytics export!
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256, U256, address};
+use bytes::Bytes;
 use hpm_accounting::{
     HistoricalCheckpointInput, HistoricalPositionCheckpoint, SignedU256, checked_mul_div_u256_val,
 };
 use hpm_domain::{
-    AssetId, BlockRef, Chain, Known, PositionId, ProtocolId, UnavailableReason, UnixMs,
-    UnknownReason, UnsupportedReason, ValuationCompleteness, YieldComponentKind,
+    AssetId, AssetKind, BlockRef, Chain, ContractId, Known, PositionId, ProtocolId,
+    UnavailableReason, UnixMs, UnknownReason, UnsupportedReason, ValuationCompleteness,
+    YieldComponentKind,
 };
 use hpm_kernel::Rounding;
 use hpm_protocols::discovery::build_chain_discovery_spec;
 use hpm_registry::ContractRegistry;
-use hpm_rpc::{DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS, ErpcClient, RpcError, SnapshotHeader};
+use hpm_rpc::{
+    DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS, ErpcClient, MulticallFailurePolicy, MulticallRequest,
+    RpcError, SnapshotHeader,
+};
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -130,21 +135,131 @@ impl AssetBasePrice {
     }
 }
 
+/// Maximum number of checkpoints permitted in a single historical reconstruction request
+/// (enforced in O(1) memory BEFORE any `Vec` allocation or archive RPC call).
+pub const MAX_ANALYZE_CHECKPOINTS: usize = 512;
+
+/// Maximum inclusive time span permitted in a single historical reconstruction request (`366` days).
+pub const MAX_ANALYZE_SPAN_SECS: u64 = 366 * 86_400;
+
+/// Minimum step interval in seconds for [`CheckpointCadence::CustomIntervalSecs`].
+pub const MIN_CADENCE_SECS: u64 = 60;
+
+/// Maximum inclusive block search span permitted in a single historical reconstruction request.
+pub const MAX_ANALYZE_BLOCK_SPAN: u64 = 35_000_000;
+
+/// `AaveV3Oracle.getAssetPrice(address)` 4-byte ABI selector (`0xb3596f07`, returns 8-decimal USD).
+const AAVE_ORACLE_GET_ASSET_PRICE_SELECTOR: [u8; 4] = [0xb3, 0x59, 0x6f, 0x07];
+
+const MAINNET_WETH: Address = address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+const MAINNET_USDC: Address = address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+const MAINNET_USDT: Address = address!("0xdAC17F958D2ee523a2206206994597C13D831ec7");
+const MAINNET_CBBTC: Address = address!("0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf");
+const BASE_WETH: Address = address!("0x4200000000000000000000000000000000000006");
+const BASE_USDC: Address = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+const BASE_USDBC: Address = address!("0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA");
+const BASE_CBBTC: Address = address!("0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf");
+
+/// Controls whether [`HistoricalPricingTable::price_at`] may fall back to `default_by_token` when
+/// an exact per-block quote is absent for a historical checkpoint.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed binary historical pricing fallback policy preventing silent head-price backfill"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HistoricalPriceFallbackPolicy {
+    /// Permits explicit caller-provided `default_by_token` fallback entries (legacy unit tests).
+    #[default]
+    AllowExplicitDefault,
+    /// Strictly requires exact canonical per-block quotes in `native_by_block` /
+    /// `by_block_and_token` (only the mathematical `1.0` identity price of `identity_base_asset`
+    /// is invariant across blocks; all other unpriced historical tokens return
+    /// `Known::Unknown(MissingOraclePrice)`).
+    StrictCanonicalBlockOnly,
+}
+
+/// Controls whether [`reconstruct_wallet_history`] automatically queries onchain `AaveV3Oracle`
+/// prices at each checkpoint's exact canonical block hash.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed canonical oracle hydration mode ontology"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CanonicalOraclePricingMode {
+    /// Use only caller-supplied entries in [`HistoricalPricingTable`].
+    #[default]
+    ManualOnly,
+    /// Automatically query the manifest-verified `AaveV3Oracle` at each checkpoint's (and cashflow's)
+    /// exact canonical EIP-1898 block hash, converting 8-decimal USD quotes into `base_currency`
+    /// smallest units with `base_decimals` precision.
+    AaveV3AtCheckpointBlock {
+        /// Decimal places of `WalletHistoryRequest::base_currency` (e.g. `6` for USDC, `18` for ETH).
+        base_decimals: u8,
+    },
+}
+
 /// Deterministic pricing lookup supplied to historical reconstruction (RPC-only; zero third-party
 /// price APIs!). Missing entries return [`Known::Unknown`] with
 /// [`UnknownReason::MissingOraclePrice`].
 #[derive(Clone, Debug, Default)]
 pub struct HistoricalPricingTable {
-    /// Native gas-token (`Address::ZERO`) price per checkpoint block (or fallback global).
+    /// Native gas-token (`Address::ZERO`) price per checkpoint block.
     pub native_by_block: BTreeMap<u64, Known<AssetBasePrice>>,
     /// Per-block `(block_number, token_address) -> Known<AssetBasePrice>` quotes.
     pub by_block_and_token: BTreeMap<(u64, Address), Known<AssetBasePrice>>,
-    /// Optional fallback token price across the range (e.g. from pinned pool snapshot).
+    /// Optional fallback token price (used only when [`Self::fallback_policy`] is
+    /// [`HistoricalPriceFallbackPolicy::AllowExplicitDefault`], or for the mathematical `1.0`
+    /// identity price of [`Self::identity_base_asset`]).
     pub default_by_token: BTreeMap<Address, Known<AssetBasePrice>>,
+    /// Fallback policy governing historical lookup behavior when a per-block entry is missing.
+    pub fallback_policy: HistoricalPriceFallbackPolicy,
+    /// Optional automatic canonical-block onchain oracle hydration mode.
+    pub canonical_oracle_mode: CanonicalOraclePricingMode,
+    /// Base currency token address (`Address::ZERO` for native) whose exact `1.0` identity price
+    /// holds mathematically at every block.
+    pub identity_base_asset: Option<Address>,
 }
 
 impl HistoricalPricingTable {
-    /// Resolves the price of `asset` at `block_number` honestly via [`Known`], NEVER fabricating 0.
+    /// Builds a strict canonical-block pricing table configured to query the manifest-verified
+    /// onchain `AaveV3Oracle` at EVERY checkpoint's exact EIP-1898 block hash.
+    ///
+    /// Never falls back to head-block prices for historical checkpoints: any token lacking an
+    /// onchain oracle price at block `B` honestly surfaces [`Known::Unknown`]
+    /// ([`UnknownReason::MissingOraclePrice`]).
+    #[must_use]
+    pub fn strict_canonical_aave_oracle(base_currency: AssetId, base_decimals: u8) -> Self {
+        let mut table = Self {
+            native_by_block: BTreeMap::new(),
+            by_block_and_token: BTreeMap::new(),
+            default_by_token: BTreeMap::new(),
+            fallback_policy: HistoricalPriceFallbackPolicy::StrictCanonicalBlockOnly,
+            canonical_oracle_mode: CanonicalOraclePricingMode::AaveV3AtCheckpointBlock {
+                base_decimals,
+            },
+            identity_base_asset: None,
+        };
+        table.insert_base_identity(base_currency, base_decimals);
+        table
+    }
+
+    /// Inserts the exact mathematical `1.0` identity quote for `base_currency` itself.
+    pub fn insert_base_identity(&mut self, base_currency: AssetId, base_decimals: u8) {
+        let base_unit = pow10_u256(base_decimals);
+        if let Some(identity) = AssetBasePrice::from_base_units_per_token(base_decimals, base_unit)
+        {
+            let key = match base_currency.kind {
+                AssetKind::Native => Address::ZERO,
+                AssetKind::Erc20(addr) => addr,
+            };
+            self.identity_base_asset = Some(key);
+            let _ = self.default_by_token.insert(key, Known::Known(identity));
+        }
+    }
+
+    /// Resolves the price of `asset` at `block_number` honestly via [`Known`], NEVER fabricating 0
+    /// and NEVER falling back to head-block prices when
+    /// [`HistoricalPriceFallbackPolicy::StrictCanonicalBlockOnly`] is active.
     #[must_use]
     pub fn price_at(&self, block_number: u64, asset: Address) -> Known<AssetBasePrice> {
         if asset == Address::ZERO
@@ -155,11 +270,458 @@ impl HistoricalPricingTable {
         if let Some(quote) = self.by_block_and_token.get(&(block_number, asset)) {
             return quote.clone();
         }
-        if let Some(quote) = self.default_by_token.get(&asset) {
+        let allow_default = self.fallback_policy
+            == HistoricalPriceFallbackPolicy::AllowExplicitDefault
+            || self.identity_base_asset == Some(asset);
+        if allow_default && let Some(quote) = self.default_by_token.get(&asset) {
             return quote.clone();
         }
         Known::Unknown(UnknownReason::MissingOraclePrice)
     }
+}
+
+/// Summary returned by [`fetch_canonical_block_pricing`] reporting exact per-block onchain oracle
+/// resolution counts.
+#[derive(Clone, Debug)]
+pub struct CanonicalPricingReport {
+    /// Strict canonical-block [`HistoricalPricingTable`] populated strictly at each queried block.
+    pub table: HistoricalPricingTable,
+    /// Number of distinct checkpoint blocks queried against the onchain oracle.
+    pub blocks_queried: usize,
+    /// Number of distinct checkpoint blocks where at least one onchain oracle price resolved.
+    pub blocks_priced: usize,
+    /// Total `(block, token)` quotes resolved onchain across all queried blocks.
+    pub total_quotes_resolved: usize,
+}
+
+/// Returns canonical onchain ERC-20 `(address, decimals)` pairs supported by the verified
+/// `AaveV3Oracle` on `chain` (100% general chain-level asset list — zero wallet addresses).
+#[must_use]
+pub fn canonical_oracle_token_specs(chain: Chain) -> Vec<(Address, u8)> {
+    match chain {
+        Chain::EthereumMainnet => vec![
+            (MAINNET_WETH, 18),
+            (MAINNET_USDC, 6),
+            (MAINNET_USDT, 6),
+            (address!("0x6B175474E89094C44Da98b954EedeAC495271d0F"), 18), // DAI
+            (address!("0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0"), 18), // wstETH
+            (address!("0xae78736Cd615f374D3085123A210448E74Fc6393"), 18), // rETH
+            (address!("0xBe9895146f7AF43049ca1c1AE358B0541Ea49704"), 18), // cbETH
+            (address!("0xCd5fE23C85820F7B72D0926FC9b05b43E359b7ee"), 18), // weETH
+            (address!("0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"), 8),  // WBTC
+            (MAINNET_CBBTC, 8),
+            (address!("0x4c9EDD5852cd905f086C759E8383e09bff1E68B3"), 18), // USDe
+            (address!("0x9D39A5DE30e57443BfF2A8307A4256c8797A3497"), 18), // sUSDe
+            (address!("0xdC035D45d973E3EC169d2276DDab16f1e407384F"), 18), // USDS
+        ],
+        Chain::Base => vec![
+            (BASE_WETH, 18),
+            (BASE_USDC, 6),
+            (address!("0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452"), 18), // wstETH
+            (address!("0x2Ae3F1Ec7F1F5012CFEab0185bfc7aa3cf0DEc22"), 18), // cbETH
+            (address!("0x04C0599Ae5A44757c0af6F9eC3b93da8976c150A"), 18), // weETH
+            (BASE_CBBTC, 8),
+            (BASE_USDBC, 6),
+            (address!("0x820C137fa70C8691f0e44Dc420a5e53c168921Dc"), 18), // USDS
+        ],
+        Chain::Optimism | Chain::ArbitrumOne => Vec::new(),
+    }
+}
+
+/// Validates historical reconstruction time span, cadence, checkpoint count, and block search
+/// bounds in **O(1) time and O(1) memory** BEFORE any schedule `Vec` allocation or RPC call!
+///
+/// Returns the exact upper-bound checkpoint count `<= MAX_ANALYZE_CHECKPOINTS`.
+///
+/// # Errors
+///
+/// Returns [`IndexerError::InvalidInput`] if any bound is inverted or exceeds the safety ceilings
+/// (`MAX_ANALYZE_SPAN_SECS`, `MIN_CADENCE_SECS`, `MAX_ANALYZE_CHECKPOINTS`,
+/// `MAX_ANALYZE_BLOCK_SPAN`).
+pub fn validate_history_bounds(
+    from_ts: u64,
+    to_ts: u64,
+    cadence: &CheckpointCadence,
+    low_block: u64,
+    high_block: u64,
+) -> Result<usize, IndexerError> {
+    if from_ts > to_ts {
+        return Err(IndexerError::InvalidInput(Cow::Owned(format!(
+            "from_ts ({from_ts}) > to_ts ({to_ts})"
+        ))));
+    }
+    let span_secs = to_ts.saturating_sub(from_ts);
+    if span_secs > MAX_ANALYZE_SPAN_SECS {
+        return Err(IndexerError::InvalidInput(Cow::Owned(format!(
+            "requested history window span ({span_secs}s) exceeds MAX_ANALYZE_SPAN_SECS ({MAX_ANALYZE_SPAN_SECS}s)"
+        ))));
+    }
+    if low_block > high_block {
+        return Err(IndexerError::InvalidInput(Cow::Owned(format!(
+            "search_low_block ({low_block}) > search_high_block ({high_block})"
+        ))));
+    }
+    let block_span = high_block.saturating_sub(low_block);
+    if block_span > MAX_ANALYZE_BLOCK_SPAN {
+        return Err(IndexerError::InvalidInput(Cow::Owned(format!(
+            "requested block search span ({block_span}) exceeds MAX_ANALYZE_BLOCK_SPAN ({MAX_ANALYZE_BLOCK_SPAN})"
+        ))));
+    }
+    validate_cadence_and_count(from_ts, to_ts, cadence)
+}
+
+fn validate_cadence_and_count(
+    from_ts: u64,
+    to_ts: u64,
+    cadence: &CheckpointCadence,
+) -> Result<usize, IndexerError> {
+    if from_ts > to_ts {
+        return Err(IndexerError::InvalidInput(Cow::Owned(format!(
+            "from_ts ({from_ts}) > to_ts ({to_ts})"
+        ))));
+    }
+    let span_secs = to_ts.saturating_sub(from_ts);
+    if span_secs > MAX_ANALYZE_SPAN_SECS {
+        return Err(IndexerError::InvalidInput(Cow::Owned(format!(
+            "requested history window span ({span_secs}s) exceeds MAX_ANALYZE_SPAN_SECS ({MAX_ANALYZE_SPAN_SECS}s)"
+        ))));
+    }
+
+    match cadence {
+        CheckpointCadence::ExplicitTimestamps(ts_list) => {
+            if ts_list.len() > MAX_ANALYZE_CHECKPOINTS {
+                return Err(IndexerError::InvalidInput(Cow::Owned(format!(
+                    "explicit checkpoint count ({}) exceeds MAX_ANALYZE_CHECKPOINTS ({MAX_ANALYZE_CHECKPOINTS})",
+                    ts_list.len()
+                ))));
+            }
+            Ok(ts_list.len())
+        }
+        CheckpointCadence::Hourly
+        | CheckpointCadence::Daily
+        | CheckpointCadence::Weekly
+        | CheckpointCadence::CustomIntervalSecs(_) => {
+            let step = match cadence {
+                CheckpointCadence::Hourly => 3_600u64,
+                CheckpointCadence::Daily => 86_400u64,
+                CheckpointCadence::Weekly => 604_800u64,
+                CheckpointCadence::CustomIntervalSecs(s) => {
+                    if *s < MIN_CADENCE_SECS {
+                        return Err(IndexerError::InvalidInput(Cow::Owned(format!(
+                            "CustomIntervalSecs ({s}) must be >= MIN_CADENCE_SECS ({MIN_CADENCE_SECS})"
+                        ))));
+                    }
+                    *s
+                }
+                CheckpointCadence::ExplicitTimestamps(_) => MIN_CADENCE_SECS,
+            };
+            let steps = span_secs / step;
+            let has_tail = u64::from(!span_secs.is_multiple_of(step));
+            let total_u64 = steps.saturating_add(1).saturating_add(has_tail);
+            let max_u64 = u64::try_from(MAX_ANALYZE_CHECKPOINTS).unwrap_or(512);
+            if total_u64 > max_u64 {
+                return Err(IndexerError::InvalidInput(Cow::Owned(format!(
+                    "requested checkpoint count ({total_u64}) exceeds MAX_ANALYZE_CHECKPOINTS ({MAX_ANALYZE_CHECKPOINTS}); widen interval or shorten [from_ts, to_ts]"
+                ))));
+            }
+            Ok(usize::try_from(total_u64).unwrap_or(MAX_ANALYZE_CHECKPOINTS))
+        }
+    }
+}
+
+/// Computes a tight monotonic archive `[low_block, head.block_number]` search bracket.
+///
+/// Finds `low_block` with `header(low_block).timestamp <= target_from_ts` using minimal bounded
+/// RPC calls (never silently clamping future timestamps or arbitrary `1..=1001` ranges).
+///
+/// # Errors
+///
+/// Returns [`IndexerError::InvalidInput`] if `target_from_ts > target_to_ts`, if `target_from_ts`
+/// or `target_to_ts` exceeds `head.timestamp`, or if the requested span exceeds
+/// [`MAX_ANALYZE_SPAN_SECS`] / [`MAX_ANALYZE_BLOCK_SPAN`]; returns [`IndexerError::Rpc`] if
+/// archive headers cannot be fetched or if even block `1` is newer than `target_from_ts`.
+pub async fn bracket_archive_block_range(
+    client: &ErpcClient,
+    chain: Chain,
+    head: &SnapshotHeader,
+    target_from_ts: u64,
+    target_to_ts: u64,
+) -> Result<(u64, u64), IndexerError> {
+    if target_from_ts > target_to_ts {
+        return Err(IndexerError::InvalidInput(Cow::Owned(format!(
+            "from_ts ({target_from_ts}) > to_ts ({target_to_ts})"
+        ))));
+    }
+    let span_secs = target_to_ts.saturating_sub(target_from_ts);
+    if span_secs > MAX_ANALYZE_SPAN_SECS {
+        return Err(IndexerError::InvalidInput(Cow::Owned(format!(
+            "requested history window span ({span_secs}s) exceeds MAX_ANALYZE_SPAN_SECS ({MAX_ANALYZE_SPAN_SECS}s)"
+        ))));
+    }
+    if target_from_ts > head.timestamp {
+        return Err(IndexerError::InvalidInput(Cow::Owned(format!(
+            "requested from_ts ({target_from_ts}) is ahead of canonical chain head timestamp ({})",
+            head.timestamp
+        ))));
+    }
+    if target_to_ts > head.timestamp {
+        return Err(IndexerError::InvalidInput(Cow::Owned(format!(
+            "requested end timestamp ({target_to_ts}) exceeds chain head block timestamp ({})",
+            head.timestamp
+        ))));
+    }
+    if head.block_number <= 1 {
+        return Ok((head.block_number, head.block_number));
+    }
+
+    let secs_per_block: u64 = match chain {
+        Chain::EthereumMainnet => 12,
+        Chain::Base | Chain::Optimism => 2,
+        Chain::ArbitrumOne => 1,
+    };
+    let delta_secs = head.timestamp.saturating_sub(target_from_ts);
+    let mut step_blocks = delta_secs
+        .checked_div(secs_per_block)
+        .unwrap_or(0)
+        .saturating_mul(2)
+        .max(256);
+
+    for _ in 0u8..32u8 {
+        let candidate = head.block_number.saturating_sub(step_blocks).max(1);
+        let hdr = client
+            .fetch_snapshot_header(chain, BlockNumberOrTag::Number(candidate))
+            .await?;
+        if hdr.timestamp <= target_from_ts {
+            let block_span = head.block_number.saturating_sub(candidate);
+            if block_span > MAX_ANALYZE_BLOCK_SPAN {
+                return Err(IndexerError::InvalidInput(Cow::Owned(format!(
+                    "derived archive block search span ({block_span}) exceeds MAX_ANALYZE_BLOCK_SPAN ({MAX_ANALYZE_BLOCK_SPAN})"
+                ))));
+            }
+            return Ok((candidate, head.block_number));
+        }
+        if candidate <= 1 {
+            return Err(IndexerError::Rpc(RpcError::BlockNotFound {
+                chain,
+                selector: format!(
+                    "earliest canonical block (1, timestamp {}) is newer than requested from_ts ({target_from_ts})",
+                    hdr.timestamp
+                ),
+            }));
+        }
+        let next_step = step_blocks.saturating_mul(2);
+        if next_step == step_blocks {
+            break;
+        }
+        step_blocks = next_step;
+    }
+
+    Err(IndexerError::Rpc(RpcError::BlockNotFound {
+        chain,
+        selector: format!(
+            "failed bracketing archive block for from_ts ({target_from_ts}) below head block {}",
+            head.block_number
+        ),
+    }))
+}
+
+/// Queries the manifest-verified onchain `AaveV3Oracle` at EACH checkpoint's exact canonical
+/// EIP-1898 [`SnapshotHeader`] (100% RPC-only, zero third-party price APIs, zero head-price
+/// backfill!).
+///
+/// Missing, reverted, or zero oracle responses at block `B` are strictly omitted so
+/// [`HistoricalPricingTable::price_at`] returns [`Known::Unknown`]
+/// ([`UnknownReason::MissingOraclePrice`]) honestly.
+#[expect(
+    clippy::too_many_lines,
+    reason = "batches canonical EIP-1898 pinned Multicall3 AaveV3Oracle queries per checkpoint block with checked 512-bit base-currency conversion"
+)]
+pub async fn fetch_canonical_block_pricing(
+    client: &ErpcClient,
+    registry: &ContractRegistry,
+    headers: &[SnapshotHeader],
+    base_currency: AssetId,
+    base_decimals: u8,
+) -> CanonicalPricingReport {
+    let mut table =
+        HistoricalPricingTable::strict_canonical_aave_oracle(base_currency, base_decimals);
+    let mut blocks_queried: usize = 0;
+    let mut blocks_priced: usize = 0;
+    let mut total_quotes_resolved: usize = 0;
+
+    let Some(first_hdr) = headers.first() else {
+        return CanonicalPricingReport {
+            table,
+            blocks_queried,
+            blocks_priced,
+            total_quotes_resolved,
+        };
+    };
+    let chain = first_hdr.chain;
+
+    let oracle_id_str = match chain {
+        Chain::EthereumMainnet => "aave_v3_oracle_eth",
+        Chain::Base => "aave_v3_oracle_base",
+        Chain::Optimism | Chain::ArbitrumOne => {
+            return CanonicalPricingReport {
+                table,
+                blocks_queried,
+                blocks_priced,
+                total_quotes_resolved,
+            };
+        }
+    };
+    let Ok(oracle_cid) = ContractId::new(oracle_id_str) else {
+        return CanonicalPricingReport {
+            table,
+            blocks_queried,
+            blocks_priced,
+            total_quotes_resolved,
+        };
+    };
+    let Some(oracle_entry) = registry.get_by_id(&oracle_cid) else {
+        return CanonicalPricingReport {
+            table,
+            blocks_queried,
+            blocks_priced,
+            total_quotes_resolved,
+        };
+    };
+
+    let token_specs = canonical_oracle_token_specs(chain);
+    if token_specs.is_empty() {
+        return CanonicalPricingReport {
+            table,
+            blocks_queried,
+            blocks_priced,
+            total_quotes_resolved,
+        };
+    }
+
+    let mut calls = Vec::with_capacity(token_specs.len());
+    for &(token_addr, _decimals) in &token_specs {
+        let mut calldata = Vec::with_capacity(36);
+        calldata.extend_from_slice(&AAVE_ORACLE_GET_ASSET_PRICE_SELECTOR);
+        calldata.extend_from_slice(&[0u8; 12]);
+        calldata.extend_from_slice(token_addr.as_slice());
+        calls.push(MulticallRequest {
+            target: oracle_entry.address,
+            call_data: Bytes::from(calldata),
+            failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+        });
+    }
+
+    let weth_addr = match chain {
+        Chain::Base | Chain::Optimism => BASE_WETH,
+        Chain::EthereumMainnet | Chain::ArbitrumOne => MAINNET_WETH,
+    };
+    let wad = U256::from(1_000_000_000_000_000_000u128);
+    let base_unit = pow10_u256(base_decimals);
+    let Some(base_unit_wad) = base_unit.checked_mul(wad) else {
+        return CanonicalPricingReport {
+            table,
+            blocks_queried,
+            blocks_priced,
+            total_quotes_resolved,
+        };
+    };
+
+    let mut seen_blocks: BTreeSet<u64> = BTreeSet::new();
+    for hdr in headers {
+        if hdr.chain != chain || !seen_blocks.insert(hdr.block_number) {
+            continue;
+        }
+        blocks_queried = blocks_queried.saturating_add(1);
+
+        let Ok(results) = client.multicall3_pinned(hdr, &calls).await else {
+            // Archive state unavailable or oracle call failed at this canonical block: omit
+            // quotes cleanly so historical checkpoint reports honest Unknown(MissingOraclePrice).
+            continue;
+        };
+
+        let mut usd_e8_by_token: BTreeMap<Address, (u8, U256)> = BTreeMap::new();
+        for (&(token_addr, decimals), res) in token_specs.iter().zip(results.iter()) {
+            if res.succeeded
+                && let Some(word) = res.return_data.get(0..32)
+            {
+                let usd_e8 = U256::from_be_slice(word);
+                if !usd_e8.is_zero() {
+                    let _ = usd_e8_by_token.insert(token_addr, (decimals, usd_e8));
+                }
+            }
+        }
+        if usd_e8_by_token.is_empty() {
+            continue;
+        }
+
+        let quotes_at_block = insert_canonical_block_oracle_quotes(
+            &mut table,
+            hdr.block_number,
+            base_currency,
+            weth_addr,
+            base_unit_wad,
+            &usd_e8_by_token,
+        );
+
+        if quotes_at_block > 0 {
+            blocks_priced = blocks_priced.saturating_add(1);
+            total_quotes_resolved = total_quotes_resolved.saturating_add(quotes_at_block);
+        }
+    }
+
+    CanonicalPricingReport {
+        table,
+        blocks_queried,
+        blocks_priced,
+        total_quotes_resolved,
+    }
+}
+
+/// Inserts canonical-block `AaveV3Oracle` quotes into `table` strictly when the denominator asset
+/// has an observed non-zero onchain oracle quote at `block_number` (`B3`).
+///
+/// NEVER synthesizes a nominal `$1.00` USD fallback for missing stablecoin denominator quotes: if
+/// the denominator quote is absent at `block_number`, zero dependent quotes are inserted so
+/// [`HistoricalPricingTable::price_at`] reports [`Known::Unknown`]
+/// ([`UnknownReason::MissingOraclePrice`]).
+fn insert_canonical_block_oracle_quotes(
+    table: &mut HistoricalPricingTable,
+    block_number: u64,
+    base_currency: AssetId,
+    weth_addr: Address,
+    base_unit_wad: U256,
+    usd_e8_by_token: &BTreeMap<Address, (u8, U256)>,
+) -> usize {
+    let base_usd_e8 = match base_currency.kind {
+        AssetKind::Native => usd_e8_by_token.get(&weth_addr).map(|&(_, p)| p),
+        AssetKind::Erc20(base_addr) => usd_e8_by_token.get(&base_addr).map(|&(_, p)| p),
+    };
+    let Some(denom_usd_e8) = base_usd_e8.filter(|p| !p.is_zero()) else {
+        return 0;
+    };
+
+    let mut quotes_at_block: usize = 0;
+    for (&addr, &(decimals, token_usd_e8)) in usd_e8_by_token {
+        // Exact checked 512-bit valuation: floor(token_usd_e8 * (10^base_decimals * 1e18) / base_usd_e8)
+        if let Ok(price_base_e18) =
+            checked_mul_div_u256_val(token_usd_e8, base_unit_wad, denom_usd_e8, Rounding::Down)
+        {
+            let quote = AssetBasePrice {
+                decimals,
+                price_base_e18,
+            };
+            let _ = table
+                .by_block_and_token
+                .insert((block_number, addr), Known::Known(quote));
+            quotes_at_block = quotes_at_block.saturating_add(1);
+            if addr == weth_addr {
+                let _ = table
+                    .native_by_block
+                    .insert(block_number, Known::Known(quote));
+            }
+        }
+    }
+    quotes_at_block
 }
 
 /// External capital cashflow direction relative to the wallet's `DeFi` portfolio.
@@ -548,8 +1110,14 @@ pub async fn resolve_block_by_timestamp_cached(
             });
         }
         if lo.block_number == high_block {
-            // Clamped at the caller's upper bound without proving `high_block + 1 > target`:
-            // serve from block-header cache without writing a clamped entry into `ts_to_block`.
+            if lo.timestamp < target_unix_secs {
+                return Err(IndexerError::InvalidInput(Cow::Owned(format!(
+                    "requested end timestamp ({target_unix_secs}) exceeds upper bound block {high_block} timestamp ({})",
+                    lo.timestamp
+                ))));
+            }
+            // Exact timestamp match at the caller's upper bound without proving `high_block + 1 > target`:
+            // serve from block-header cache without writing an unproven entry into `ts_to_block`.
             return Ok(TimestampBlockResolution {
                 target_unix_secs,
                 header: lo,
@@ -580,6 +1148,12 @@ pub async fn resolve_block_by_timestamp_cached(
             }));
         }
         if search_low == search_high {
+            if proven_upper_bound.is_none() && lo_hdr.timestamp < target_unix_secs {
+                return Err(IndexerError::InvalidInput(Cow::Owned(format!(
+                    "requested end timestamp ({target_unix_secs}) exceeds upper bound block {search_high} timestamp ({})",
+                    lo_hdr.timestamp
+                ))));
+            }
             if proven_upper_bound.is_some_and(|ub| lo_hdr.block_number.checked_add(1) == Some(ub)) {
                 store.cache_ts_resolution(chain, target_unix_secs, &lo_hdr)?;
             }
@@ -600,9 +1174,15 @@ pub async fn resolve_block_by_timestamp_cached(
     if bracket.upper.is_none() {
         let hi_hdr =
             fetch_or_cached_header(client, store, chain, search_high, &mut rpc_calls_used).await?;
-        if hi_hdr.timestamp <= target_unix_secs {
-            // Clamped at `high_block` without proving `high_block + 1 > target_unix_secs`:
-            // never cache into `ts_to_block` so later wider queries cannot read a stale clamp!
+        if hi_hdr.timestamp < target_unix_secs {
+            return Err(IndexerError::InvalidInput(Cow::Owned(format!(
+                "requested end timestamp ({target_unix_secs}) exceeds upper bound block {search_high} timestamp ({})",
+                hi_hdr.timestamp
+            ))));
+        }
+        if hi_hdr.timestamp == target_unix_secs {
+            // Exact timestamp match at `high_block` without proving `high_block + 1 > target_unix_secs`:
+            // never cache into `ts_to_block` so later wider queries cannot read an unproven clamp!
             return Ok(TimestampBlockResolution {
                 target_unix_secs,
                 header: hi_hdr,
@@ -674,11 +1254,7 @@ pub async fn resolve_checkpoint_schedule(
     low_block: u64,
     high_block: u64,
 ) -> Result<Vec<TimestampBlockResolution>, IndexerError> {
-    if from_ts > to_ts {
-        return Err(IndexerError::InvalidInput(Cow::Owned(format!(
-            "from_ts ({from_ts}) > to_ts ({to_ts})"
-        ))));
-    }
+    let _ = validate_history_bounds(from_ts, to_ts, cadence, low_block, high_block)?;
 
     let targets = expand_cadence_timestamps(from_ts, to_ts, cadence)?;
     let mut resolved = Vec::with_capacity(targets.len());
@@ -722,16 +1298,13 @@ pub async fn reconstruct_wallet_history(
             "history reconstruction owner address must be non-zero",
         )));
     }
-    if req.from_ts > req.to_ts {
-        return Err(IndexerError::InvalidInput(Cow::Borrowed(
-            "from_ts must be <= to_ts",
-        )));
-    }
-    if req.search_low_block > req.search_high_block {
-        return Err(IndexerError::InvalidInput(Cow::Borrowed(
-            "search_low_block must be <= search_high_block",
-        )));
-    }
+    let _ = validate_history_bounds(
+        req.from_ts,
+        req.to_ts,
+        &req.cadence,
+        req.search_low_block,
+        req.search_high_block,
+    )?;
 
     let spec = build_chain_discovery_spec(registry, req.chain, req.owner, &req.protocols)?;
     let probe_fingerprint = compute_history_probe_fingerprint(&req.protocols, &req.extra_tokens);
@@ -818,11 +1391,50 @@ pub async fn reconstruct_wallet_history(
         // decoded protocol lifecycle legs (with concrete on-chain ERC-4626 `asset()` tokens and
         // explicit `WETH9.Deposit`/`Withdrawal` events) and decoded DEX `Swap` events (`M13` /
         // `R2-M6` / `R3-M6`)!
-        let mut block_ts_map: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut block_hdr_map: BTreeMap<u64, SnapshotHeader> = BTreeMap::new();
         for s in &schedule {
-            block_ts_map.insert(s.header.block_number, s.header.timestamp);
+            let _ = block_hdr_map.insert(s.header.block_number, s.header);
         }
         let external_indices = select_external_cashflow_indices(&footprint);
+        // Resolve canonical block headers for all external cashflows BEFORE pricing so canonical
+        // per-block oracle quotes cover both checkpoint blocks AND cashflow blocks!
+        for &idx in &external_indices {
+            if let Some(inter) = footprint.interactions.get(idx)
+                && !block_hdr_map.contains_key(&inter.block_number)
+            {
+                let mut dummy_rpcs = 0usize;
+                let hdr = fetch_or_cached_header(
+                    client,
+                    store,
+                    req.chain,
+                    inter.block_number,
+                    &mut dummy_rpcs,
+                )
+                .await?;
+                let _ = block_hdr_map.insert(inter.block_number, hdr);
+            }
+        }
+
+        // Canonical-block onchain oracle pricing (`Blocker 3` / `Major 8`): when enabled, query
+        // `AaveV3Oracle` strictly at each checkpoint & cashflow block's canonical EIP-1898 header!
+        let fetched_canonical_pricing: Option<HistoricalPricingTable> =
+            match req.pricing.canonical_oracle_mode {
+                CanonicalOraclePricingMode::ManualOnly => None,
+                CanonicalOraclePricingMode::AaveV3AtCheckpointBlock { base_decimals } => {
+                    let oracle_headers: Vec<SnapshotHeader> =
+                        block_hdr_map.values().copied().collect();
+                    let report = fetch_canonical_block_pricing(
+                        client,
+                        registry,
+                        &oracle_headers,
+                        req.base_currency,
+                        base_decimals,
+                    )
+                    .await;
+                    Some(report.table)
+                }
+            };
+
         let mut all_cashflows = Vec::with_capacity(external_indices.len());
         for idx in external_indices {
             let Some(inter) = footprint.interactions.get(idx) else {
@@ -834,23 +1446,15 @@ pub async fn reconstruct_wallet_history(
                 InteractionDirection::Neutral => continue,
             };
 
-            let ts = if let Some(&cached_ts) = block_ts_map.get(&inter.block_number) {
-                cached_ts
-            } else {
-                let mut dummy_rpcs = 0usize;
-                let resolved_ts = fetch_or_cached_header(
-                    client,
-                    store,
-                    req.chain,
-                    inter.block_number,
-                    &mut dummy_rpcs,
-                )
-                .await?
-                .timestamp;
-                block_ts_map.insert(inter.block_number, resolved_ts);
-                resolved_ts
-            };
-            let price = req.pricing.price_at(inter.block_number, inter.asset);
+            let ts = block_hdr_map
+                .get(&inter.block_number)
+                .map_or(0, |h| h.timestamp);
+            let price = lookup_effective_price(
+                fetched_canonical_pricing.as_ref(),
+                &req.pricing,
+                inter.block_number,
+                inter.asset,
+            );
             let amount_base = value_quantity_with_price(Known::Known(inter.amount), price);
             all_cashflows.push(ExternalCashflowRecord {
                 block_number: inter.block_number,
@@ -962,12 +1566,22 @@ pub async fn reconstruct_wallet_history(
             };
 
             // Price native balance + each position honestly via Known::and_then (zero silent zero!).
-            let native_price = req.pricing.price_at(block_num, Address::ZERO);
+            let native_price = lookup_effective_price(
+                fetched_canonical_pricing.as_ref(),
+                &req.pricing,
+                block_num,
+                Address::ZERO,
+            );
             let native_value_base = value_quantity_with_price(native_balance.clone(), native_price);
 
             let mut balances = Vec::with_capacity(raw_positions.len());
             for pos in raw_positions {
-                let price = req.pricing.price_at(block_num, pos.contract);
+                let price = lookup_effective_price(
+                    fetched_canonical_pricing.as_ref(),
+                    &req.pricing,
+                    block_num,
+                    pos.contract,
+                );
                 let value_base = compute_position_value_base(&pos, price);
                 balances.push(HistoricalBalanceEntry {
                     contract: pos.contract,
@@ -1251,11 +1865,27 @@ async fn fetch_or_cached_header(
     Ok(hdr)
 }
 
+fn lookup_effective_price(
+    fetched: Option<&HistoricalPricingTable>,
+    fallback: &HistoricalPricingTable,
+    block_number: u64,
+    asset: Address,
+) -> Known<AssetBasePrice> {
+    if let Some(canonical) = fetched {
+        let quote = canonical.price_at(block_number, asset);
+        if !matches!(quote, Known::Unknown(UnknownReason::MissingOraclePrice)) {
+            return quote;
+        }
+    }
+    fallback.price_at(block_number, asset)
+}
+
 fn expand_cadence_timestamps(
     from_ts: u64,
     to_ts: u64,
     cadence: &CheckpointCadence,
 ) -> Result<Vec<u64>, IndexerError> {
+    let cap = validate_cadence_and_count(from_ts, to_ts, cadence)?;
     match cadence {
         CheckpointCadence::ExplicitTimestamps(ts_list) => {
             let mut filtered: Vec<u64> = ts_list
@@ -1275,17 +1905,10 @@ fn expand_cadence_timestamps(
                 CheckpointCadence::Hourly => 3_600u64,
                 CheckpointCadence::Daily => 86_400u64,
                 CheckpointCadence::Weekly => 604_800u64,
-                CheckpointCadence::CustomIntervalSecs(s) => {
-                    if *s == 0 {
-                        return Err(IndexerError::InvalidInput(Cow::Borrowed(
-                            "CustomIntervalSecs must be >= 1",
-                        )));
-                    }
-                    *s
-                }
-                CheckpointCadence::ExplicitTimestamps(_) => 1,
+                CheckpointCadence::CustomIntervalSecs(s) => *s,
+                CheckpointCadence::ExplicitTimestamps(_) => MIN_CADENCE_SECS,
             };
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(cap);
             let mut cur = from_ts;
             while cur <= to_ts {
                 out.push(cur);
@@ -1904,6 +2527,152 @@ mod tests {
         assert!(!should_cache_checkpoint(
             &Known::Known(U256::ZERO),
             &[bad_lending]
+        ));
+    }
+
+    #[test]
+    fn bounds_reject_ten_year_one_second_cadence_in_o1_memory() {
+        let start = 1_700_000_000u64;
+        let ten_years = 10u64 * 365 * 86_400;
+        let err = expand_cadence_timestamps(
+            start,
+            start + ten_years,
+            &CheckpointCadence::CustomIntervalSecs(1),
+        )
+        .expect_err("10-year 1s cadence MUST fail immediately before allocating");
+        assert!(matches!(err, IndexerError::InvalidInput(_)));
+
+        // Below MIN_CADENCE_SECS fails immediately even on short windows.
+        let err_cad = validate_history_bounds(
+            start,
+            start + 300,
+            &CheckpointCadence::CustomIntervalSecs(MIN_CADENCE_SECS - 1),
+            1,
+            100,
+        )
+        .expect_err("cadence below MIN_CADENCE_SECS must be rejected");
+        assert!(matches!(err_cad, IndexerError::InvalidInput(_)));
+
+        // Exceeding MAX_ANALYZE_CHECKPOINTS fails immediately in O(1).
+        let err_cnt = validate_history_bounds(
+            start,
+            start + 60 * 600,
+            &CheckpointCadence::CustomIntervalSecs(60),
+            1,
+            10_000,
+        )
+        .expect_err("601 checkpoints must exceed MAX_ANALYZE_CHECKPOINTS=512");
+        assert!(matches!(err_cnt, IndexerError::InvalidInput(_)));
+
+        // Exceeding MAX_ANALYZE_BLOCK_SPAN fails immediately.
+        let err_blk = validate_history_bounds(
+            start,
+            start + 86_400,
+            &CheckpointCadence::Daily,
+            1,
+            MAX_ANALYZE_BLOCK_SPAN + 5,
+        )
+        .expect_err("oversized block span must be rejected");
+        assert!(matches!(err_blk, IndexerError::InvalidInput(_)));
+
+        // Valid 30-day daily window passes cleanly.
+        let count = validate_history_bounds(
+            start,
+            start + 30 * 86_400,
+            &CheckpointCadence::Daily,
+            100,
+            200_000,
+        )
+        .expect("30-day daily schedule should pass");
+        assert_eq!(count, 31);
+    }
+
+    #[test]
+    fn strict_canonical_pricing_never_backfills_head_prices_onto_unpriced_blocks() {
+        let base_usdc = AssetId::erc20(Chain::Base, BASE_USDC);
+        let mut table = HistoricalPricingTable::strict_canonical_aave_oracle(base_usdc, 6);
+        let eth_at_100 =
+            AssetBasePrice::from_base_units_per_token(18, U256::from(3_100_000_000u64))
+                .expect("price");
+        let eth_at_200 =
+            AssetBasePrice::from_base_units_per_token(18, U256::from(3_400_000_000u64))
+                .expect("price");
+        let _ = table
+            .by_block_and_token
+            .insert((100, BASE_WETH), Known::Known(eth_at_100));
+        let _ = table
+            .by_block_and_token
+            .insert((200, BASE_WETH), Known::Known(eth_at_200));
+        // Even if someone inserts a head fallback in `default_by_token`, strict mode MUST ignore it!
+        let _ = table
+            .default_by_token
+            .insert(BASE_WETH, Known::Known(eth_at_200));
+
+        assert_eq!(table.price_at(100, BASE_WETH), Known::Known(eth_at_100));
+        assert_eq!(table.price_at(200, BASE_WETH), Known::Known(eth_at_200));
+        // Block 150 has NO canonical quote -> MUST return Unknown(MissingOraclePrice), NEVER eth_at_200!
+        assert_eq!(
+            table.price_at(150, BASE_WETH),
+            Known::Unknown(UnknownReason::MissingOraclePrice)
+        );
+        // Base currency mathematical 1.0 identity holds at every block.
+        assert!(matches!(table.price_at(150, BASE_USDC), Known::Known(_)));
+    }
+
+    #[test]
+    fn missing_stablecoin_denominator_quote_leaves_dependent_assets_unknown() {
+        let base_usdc = AssetId::erc20(Chain::Base, BASE_USDC);
+        let mut table = HistoricalPricingTable::strict_canonical_aave_oracle(base_usdc, 6);
+        let base_unit_wad = pow10_u256(6)
+            .checked_mul(U256::from(1_000_000_000_000_000_000u128))
+            .expect("base_unit_wad");
+
+        // Oracle returned a live USD quote for WETH ($3,200) at block 25_000_000,
+        // but NO quote for the base stablecoin denominator BASE_USDC!
+        let mut missing_denom: BTreeMap<Address, (u8, U256)> = BTreeMap::new();
+        let _ = missing_denom.insert(BASE_WETH, (18, U256::from(320_000_000_000u64)));
+
+        let inserted = insert_canonical_block_oracle_quotes(
+            &mut table,
+            25_000_000,
+            base_usdc,
+            BASE_WETH,
+            base_unit_wad,
+            &missing_denom,
+        );
+        assert_eq!(
+            inserted, 0,
+            "missing base stablecoin oracle quote must NOT synthesize nominal $1.00 USD fallback"
+        );
+        assert_eq!(
+            table.price_at(25_000_000, BASE_WETH),
+            Known::Unknown(UnknownReason::MissingOraclePrice)
+        );
+        assert_eq!(
+            table.price_at(25_000_000, Address::ZERO),
+            Known::Unknown(UnknownReason::MissingOraclePrice)
+        );
+
+        // Once the canonical block DOES return a non-zero BASE_USDC denominator quote ($0.9995),
+        // WETH is priced cleanly via exact checked 512-bit cross-rate!
+        let mut with_denom = missing_denom;
+        let _ = with_denom.insert(BASE_USDC, (6, U256::from(99_950_000u64)));
+        let inserted_ok = insert_canonical_block_oracle_quotes(
+            &mut table,
+            25_000_001,
+            base_usdc,
+            BASE_WETH,
+            base_unit_wad,
+            &with_denom,
+        );
+        assert_eq!(inserted_ok, 2);
+        assert!(matches!(
+            table.price_at(25_000_001, BASE_WETH),
+            Known::Known(_)
+        ));
+        assert!(matches!(
+            table.price_at(25_000_001, Address::ZERO),
+            Known::Known(_)
         ));
     }
 }
