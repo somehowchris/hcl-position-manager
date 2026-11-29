@@ -13,6 +13,10 @@ bench = false
 name = "routing_bench"
 harness = false
 
+[[bench]]
+name = "router_vs_1inch"
+harness = false
+
 [dependencies]
 alloy-primitives.workspace = true
 bumpalo.workspace = true
@@ -30,8 +34,16 @@ smallvec.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
 criterion.workspace = true
+hex.workspace = true
+hpm-execution-ir.workspace = true
+hpm-registry.workspace = true
+hpm-rpc.workspace = true
+hpm-sim.workspace = true
 proptest.workspace = true
+revm.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true
