@@ -48,6 +48,8 @@ pub struct CachedPlan {
     pub path: String,
     /// Original HCL strategy source.
     pub source: String,
+    /// HCL `input` variable bindings supplied when compiling this plan.
+    pub input_bindings: BTreeMap<String, String>,
     /// Planned response payload (shared zero-copy via `Arc`).
     pub response: Arc<PlanApiResponse>,
 }

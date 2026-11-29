@@ -16,8 +16,9 @@ use alloy_primitives::{Address, B256, U256, address, b256, keccak256};
 use axum::Json;
 use axum::extract::{Extension, State};
 use hpm_domain::{
-    AssetId, AsyncExecutionStrategy, BlockRef, Bps, Chain, DiagCode, DualValuation,
-    ExecutionTarget, FileId, FrictionBreakdown, InefficiencyStatus, Known, PositionId, ProtocolId,
+    AssetId, AsyncExecutionStrategy, BlockRef, BorrowAuthority, Bps, Chain, DiagCode, DomainError,
+    DualValuation, ExecutionTarget, FileId, FrictionBreakdown, HealthBand, InefficiencyStatus,
+    Known, MandateMode, MetamorphicPolicy, PositionId, ProtocolId, RawCalldataPolicy, RiskMandate,
     SCHEMA_VERSION, SimulationCertificate, SourceFile, ValuationCompleteness, ValuationOutcome,
 };
 use hpm_execution_ir::{SealedCodePin, SealedProxyExpectation};
@@ -369,6 +370,7 @@ pub async fn post_plan(
         CachedPlan {
             path: String::from(path),
             source: req.source,
+            input_bindings: req.input_bindings,
             response: Arc::clone(&response),
         },
     );
@@ -458,7 +460,7 @@ pub async fn post_simulate(
         ExecutionTarget::Multicall3
     };
 
-    let (path_owned, source_owned) = if let Some(src) = req.source.as_deref() {
+    let (path_owned, source_owned, effective_bindings) = if let Some(src) = req.source.as_deref() {
         if src.trim().is_empty() {
             return Err(ApiError::BadRequest {
                 diag_code: DiagCode::E0001,
@@ -471,6 +473,7 @@ pub async fn post_simulate(
         (
             String::from(req.path.as_deref().unwrap_or("strategy.hcl")),
             String::from(src),
+            req.input_bindings,
         )
     } else if let Some(plan_id) = req.plan_id.as_deref() {
         let Some(cached) = state.get_plan(session_key.as_str(), plan_id) else {
@@ -480,9 +483,25 @@ pub async fn post_simulate(
                 trace_id,
             });
         };
+        if !req.input_bindings.is_empty() && req.input_bindings != cached.input_bindings {
+            return Err(ApiError::BadRequest {
+                diag_code: DiagCode::E1003,
+                title: "Conflicting Simulation Input Bindings",
+                detail: format!(
+                    "`input_bindings` supplied with `plan_id` `{plan_id}` conflict with the bindings cached by POST /v1/plan; omit `input_bindings` to reuse the planned bindings or pass `source` directly"
+                ),
+                instance,
+                trace_id,
+            });
+        }
+        let mut restored_bindings = BTreeMap::new();
+        for (k, v) in &cached.input_bindings {
+            let _ = restored_bindings.insert(String::from(k.as_str()), String::from(v.as_str()));
+        }
         (
             String::from(cached.path.as_str()),
             String::from(cached.source.as_str()),
+            restored_bindings,
         )
     } else {
         return Err(ApiError::BadRequest {
@@ -494,9 +513,12 @@ pub async fn post_simulate(
         });
     };
 
-    let opts = state
+    let mut opts = state
         .protocol_modules()
         .build_compile_options(CompileMode::Check);
+    for (k, v) in effective_bindings {
+        let _ = opts.input_bindings.insert(k, v);
+    }
     let outcome = compile_str(
         path_owned.as_str(),
         source_owned.as_str(),
@@ -563,6 +585,20 @@ pub async fn post_simulate(
         });
     }
     let sim_chain = target_chain;
+
+    // Resolve and validate governing risk mandate (runtime config intersected with compiled HCL
+    // `risk_mandate` blocks plus optional tighter request caps) fail-closed before planning or RPC.
+    let mandate = resolve_simulation_mandate(
+        &state.runtime().config().mandate,
+        &program,
+        sim_chain,
+        MandateCapOverrides {
+            max_slippage_bps: req.max_slippage_bps,
+            max_drain_bps: req.max_drain_bps,
+        },
+        instance.as_str(),
+        trace_id.as_str(),
+    )?;
 
     let sender = if let Some(raw_sender) = req.sender.as_deref() {
         parse_evm_address(raw_sender, "sender", &instance, &trace_id)?
@@ -719,33 +755,6 @@ pub async fn post_simulate(
         balanceFloors: balance_floors,
         ..PostConditionBundle::default()
     };
-
-    let mut mandate = hpm_runtime::RuntimeConfig::default_mandate().map_err(|e| {
-        map_runtime_error(
-            e,
-            String::from(instance.as_str()),
-            String::from(trace_id.as_str()),
-        )
-    })?;
-    if let Some(slip) = req.max_slippage_bps {
-        mandate.max_slippage_bps =
-            Bps::new(u32::from(slip)).map_err(|err| ApiError::BadRequest {
-                diag_code: DiagCode::E5001,
-                title: "Invalid max_slippage_bps",
-                detail: format!("{err}"),
-                instance: String::from(instance.as_str()),
-                trace_id: String::from(trace_id.as_str()),
-            })?;
-    }
-    if let Some(drain) = req.max_drain_bps {
-        mandate.max_drain_bps = Bps::new(u32::from(drain)).map_err(|err| ApiError::BadRequest {
-            diag_code: DiagCode::E5001,
-            title: "Invalid max_drain_bps",
-            detail: format!("{err}"),
-            instance: String::from(instance.as_str()),
-            trace_id: String::from(trace_id.as_str()),
-        })?;
-    }
 
     let max_fee = header
         .base_fee_per_gas
@@ -2642,6 +2651,241 @@ const CANONICAL_GUARD_RUNTIME_HEX: &str = "608060405234801561000f575f5ffd5b50600
 const WETH9_RUNTIME_HEX: &str = "60806040526004361061009d575f3560e01c8063313ce56711610062578063313ce5671461018757806370a08231146101ad57806395d89b41146101d8578063a9059cbb14610207578063d0e30db014610226578063dd62ed3e1461022e575f80fd5b806306fdde03146100b0578063095ea7b3146100fe57806318160ddd1461012d57806323b872dd146101495780632e1a7d4d14610168575f80fd5b366100ac576100aa610264565b005b5f80fd5b3480156100bb575f80fd5b506100e86040518060400160405280600d81526020016c2bb930b83832b21022ba3432b960991b81525081565b6040516100f5919061075b565b60405180910390f35b348015610109575f80fd5b5061011d6101183660046107c2565b6102f5565b60405190151581526020016100f5565b348015610138575f80fd5b50475b6040519081526020016100f5565b348015610154575f80fd5b5061011d6101633660046107ea565b610361565b348015610173575f80fd5b506100aa610182366004610823565b6105c2565b348015610192575f80fd5b5061019b601281565b60405160ff90911681526020016100f5565b3480156101b8575f80fd5b5061013b6101c736600461083a565b5f6020819052908152604090205481565b3480156101e3575f80fd5b506100e8604051806040016040528060048152602001630ae8aa8960e31b81525081565b348015610212575f80fd5b5061011d6102213660046107c2565b610748565b6100aa610264565b348015610239575f80fd5b5061013b610248366004610853565b600160209081525f928352604080842090915290825290205481565b335f9081526020819052604081208054349290610282908490610898565b909155505060405134815233907fe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c9060200160405180910390a260405134815233905f907fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef9060200160405180910390a3565b335f8181526001602090815260408083206001600160a01b038716808552925280832085905551919290917f8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b9259061034f9086815260200190565b60405180910390a35060015b92915050565b6001600160a01b0383165f908152602081905260408120548211156103cd5760405162461bcd60e51b815260206004820152601a60248201527f574554483a20696e73756666696369656e742062616c616e636500000000000060448201526064015b60405180910390fd5b6001600160a01b038416331480159061040957506001600160a01b0384165f9081526001602090815260408083203384529091529020545f1914155b15610511576001600160a01b0384165f9081526001602090815260408083203384529091529020548211156104805760405162461bcd60e51b815260206004820152601c60248201527f574554483a20696e73756666696369656e7420616c6c6f77616e63650000000060448201526064016103c4565b6001600160a01b0384165f908152600160209081526040808320338452909152812080548492906104b29084906108ab565b90915550506001600160a01b0384165f81815260016020908152604080832033808552908352928190205490519081529192917f8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925910160405180910390a35b6001600160a01b0384165f90815260208190526040812080548492906105389084906108ab565b90915550506001600160a01b0383165f9081526020819052604081208054849290610564908490610898565b92505081905550826001600160a01b0316846001600160a01b03167fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef846040516105b091815260200190565b60405180910390a35060019392505050565b335f908152602081905260409020548111156106205760405162461bcd60e51b815260206004820152601a60248201527f574554483a20696e73756666696369656e742062616c616e636500000000000060448201526064016103c4565b335f908152602081905260408120805483929061063e9084906108ab565b909155505060405181815233907f7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b659060200160405180910390a26040518181525f9033907fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef9060200160405180910390a36040515f90339083908381818185875af1925050503d805f81146106ee576040519150601f19603f3d011682016040523d82523d5f602084013e6106f3565b606091505b50509050806107445760405162461bcd60e51b815260206004820152601960248201527f574554483a20455448207472616e73666572206661696c65640000000000000060448201526064016103c4565b5050565b5f610754338484610361565b9392505050565b5f602080835283518060208501525f5b818110156107875785810183015185820160400152820161076b565b505f604082860101526040601f19601f8301168501019250505092915050565b80356001600160a01b03811681146107bd575f80fd5b919050565b5f80604083850312156107d3575f80fd5b6107dc836107a7565b946020939093013593505050565b5f805f606084860312156107fc575f80fd5b610805846107a7565b9250610813602085016107a7565b9150604084013590509250925092565b5f60208284031215610833575f80fd5b5035919050565b5f6020828403121561084a575f80fd5b610754826107a7565b5f8060408385031215610864575f80fd5b61086d836107a7565b915061087b602084016107a7565b90509250929050565b634e487b7160e01b5f52601160045260245ffd5b8082018082111561035b5761035b610884565b8181038181111561035b5761035b61088456fea2646970667358221220b50f36e54788d1d88fa2bb143e3a19dfadc406c4a893f51dcc33c63530cc701c64736f6c63430008180033";
 
 const PROOF_MULTICALL3_RUNTIME_HEX: &str = "608060405260043610610033575f3560e01c8063174dea71146100375780634d2301cc1461006057806382ad56cb14610095575b5f80fd5b61004a610045366004610446565b6100a8565b6040516100579190610485565b60405180910390f35b34801561006b575f80fd5b5061008761007a366004610531565b6001600160a01b03163190565b604051908152602001610057565b61004a6100a3366004610446565b610288565b60605f828067ffffffffffffffff8111156100c5576100c561055e565b60405190808252806020026020018201604052801561010a57816020015b604080518082019091525f8152606060208201528152602001906001900390816100e35790505b5092505f5b8181101561022c573686868381811061012a5761012a610572565b905060200281019061013c9190610586565b6040810135948501949091505f806101576020850185610531565b6001600160a01b03168361016e60608701876105a4565b60405161017c9291906105e7565b5f6040518083038185875af1925050503d805f81146101b6576040519150601f19603f3d011682016040523d82523d5f602084013e6101bb565b606091505b5090925090506101d160408501602086016105f6565b1580156101dc575081155b156101e957805160208201fd5b604051806040016040528083151581526020018281525088868151811061021257610212610572565b60200260200101819052508460010194505050505061010f565b508134146102805760405162461bcd60e51b815260206004820152601a60248201527f4d756c746963616c6c333a2076616c7565206d69736d61746368000000000000604482015260640160405180910390fd5b505092915050565b6060818067ffffffffffffffff8111156102a4576102a461055e565b6040519080825280602002602001820160405280156102e957816020015b604080518082019091525f8152606060208201528152602001906001900390816102c25790505b5091505f5b81811015610280573685858381811061030957610309610572565b905060200281019061031b9190610615565b90505f8061032c6020840184610531565b6001600160a01b031661034260408501856105a4565b6040516103509291906105e7565b5f604051808303815f865af19150503d805f8114610389576040519150601f19603f3d011682016040523d82523d5f602084013e61038e565b606091505b5090925090506103a460408401602085016105f6565b1580156103af575081155b156103bc57805160208201fd5b60405180604001604052808315158152602001828152508685815181106103e5576103e5610572565b60200260200101819052508360010193505050506102ee565b5f8083601f84011261040e575f80fd5b50813567ffffffffffffffff811115610425575f80fd5b6020830191508360208260051b850101111561043f575f80fd5b9250929050565b5f8060208385031215610457575f80fd5b823567ffffffffffffffff81111561046d575f80fd5b610479858286016103fe565b90969095509350505050565b5f60208083018184528085518083526040925060408601915060408160051b8701018488015f5b8381101561052357888303603f19018552815180511515845287015187840187905280518785018190525f5b818110156104f4578281018a01518682016060015289016104d8565b505f85820160609081019190915296890196601f909101601f19169094019093019250908601906001016104ac565b509098975050505050505050565b5f60208284031215610541575f80fd5b81356001600160a01b0381168114610557575f80fd5b9392505050565b634e487b7160e01b5f52604160045260245ffd5b634e487b7160e01b5f52603260045260245ffd5b5f8235607e1983360301811261059a575f80fd5b9190910192915050565b5f808335601e198436030181126105b9575f80fd5b83018035915067ffffffffffffffff8211156105d3575f80fd5b60200191503681900382131561043f575f80fd5b818382375f9101908152919050565b5f60208284031215610606575f80fd5b81358015158114610557575f80fd5b5f8235605e1983360301811261059a575f80fdfea2646970667358221220880ab64ae54a3b6fd3b6834c95034089f28135202cca1e76d809086240921d5864736f6c63430008180033";
+
+/// Optional request-level slippage/drain tightening overrides supplied to `POST /v1/simulate`.
+#[derive(Clone, Copy, Debug)]
+struct MandateCapOverrides {
+    max_slippage_bps: Option<u16>,
+    max_drain_bps: Option<u16>,
+}
+
+fn copy_risk_mandate(src: &RiskMandate) -> RiskMandate {
+    RiskMandate {
+        name: String::from(src.name.as_str()),
+        chains: src.chains.iter().copied().collect(),
+        protocols: src.protocols.iter().copied().collect(),
+        max_slippage_bps: src.max_slippage_bps,
+        max_drain_bps: src.max_drain_bps,
+        health: src.health,
+        mode: src.mode,
+        raw_calldata: src.raw_calldata,
+        metamorphic: src.metamorphic,
+    }
+}
+
+fn intersect_borrow_authority(a: BorrowAuthority, b: BorrowAuthority) -> BorrowAuthority {
+    match (a, b) {
+        (BorrowAuthority::Forbidden, _) | (_, BorrowAuthority::Forbidden) => {
+            BorrowAuthority::Forbidden
+        }
+        (BorrowAuthority::Permitted { cap: cap_a }, BorrowAuthority::Permitted { cap: cap_b }) => {
+            match (cap_a, cap_b) {
+                (None, None) => BorrowAuthority::Permitted { cap: None },
+                (Some(cap), None) | (None, Some(cap)) => {
+                    BorrowAuthority::Permitted { cap: Some(cap) }
+                }
+                (Some(ca), Some(cb)) if ca.asset() == cb.asset() => BorrowAuthority::Permitted {
+                    cap: Some(if ca.raw() <= cb.raw() { ca } else { cb }),
+                },
+                (Some(_), Some(_)) => BorrowAuthority::Forbidden,
+            }
+        }
+    }
+}
+
+fn tighten_health_band(a: HealthBand, b: HealthBand) -> Result<HealthBand, DomainError> {
+    let intermediate_floor_bps = a.intermediate_floor_bps().max(b.intermediate_floor_bps());
+    let target_bps = a
+        .target_bps()
+        .max(b.target_bps())
+        .max(intermediate_floor_bps);
+    let tolerance_bps = a.tolerance_bps().min(b.tolerance_bps()).min(target_bps);
+    let borrow = intersect_borrow_authority(a.borrow(), b.borrow());
+    HealthBand::new(target_bps, tolerance_bps, intermediate_floor_bps, borrow)
+}
+
+fn tighten_mandate_with_hcl(
+    mandate: &mut RiskMandate,
+    runtime_name: &str,
+    hcl_mandate: &RiskMandate,
+    instance: &str,
+    trace_id: &str,
+) -> Result<(), ApiError> {
+    if !hcl_mandate.chains.is_empty() {
+        if mandate.chains.is_empty() {
+            mandate.chains = hcl_mandate.chains.iter().copied().collect();
+        } else {
+            mandate.chains.retain(|c| hcl_mandate.chains.contains(c));
+            if mandate.chains.is_empty() {
+                return Err(ApiError::BadRequest {
+                    diag_code: DiagCode::E5001,
+                    title: "Conflicting Risk Mandate Chain Allowlists",
+                    detail: format!(
+                        "governing HCL risk_mandate `{}` has no chain overlap with runtime mandate `{runtime_name}`",
+                        hcl_mandate.name
+                    ),
+                    instance: String::from(instance),
+                    trace_id: String::from(trace_id),
+                });
+            }
+        }
+    }
+
+    if !hcl_mandate.protocols.is_empty() {
+        if mandate.protocols.is_empty() {
+            mandate.protocols = hcl_mandate.protocols.iter().copied().collect();
+        } else {
+            mandate
+                .protocols
+                .retain(|p| hcl_mandate.protocols.contains(p));
+            if mandate.protocols.is_empty() {
+                return Err(ApiError::BadRequest {
+                    diag_code: DiagCode::E5001,
+                    title: "Conflicting Risk Mandate Protocol Allowlists",
+                    detail: format!(
+                        "governing HCL risk_mandate `{}` has no protocol overlap with runtime mandate `{runtime_name}`",
+                        hcl_mandate.name
+                    ),
+                    instance: String::from(instance),
+                    trace_id: String::from(trace_id),
+                });
+            }
+        }
+    }
+
+    if hcl_mandate.max_slippage_bps.raw() < mandate.max_slippage_bps.raw() {
+        mandate.max_slippage_bps = hcl_mandate.max_slippage_bps;
+    }
+    if hcl_mandate.max_drain_bps.raw() < mandate.max_drain_bps.raw() {
+        mandate.max_drain_bps = hcl_mandate.max_drain_bps;
+    }
+    mandate.health = tighten_health_band(mandate.health, hcl_mandate.health).map_err(|err| {
+        ApiError::BadRequest {
+            diag_code: DiagCode::E5001,
+            title: "Invalid Governing Health Band",
+            detail: format!(
+                "failed tightening health band for risk_mandate `{}`: {err}",
+                hcl_mandate.name
+            ),
+            instance: String::from(instance),
+            trace_id: String::from(trace_id),
+        }
+    })?;
+    if hcl_mandate.mode == MandateMode::Passive {
+        mandate.mode = MandateMode::Passive;
+    }
+    if hcl_mandate.raw_calldata == RawCalldataPolicy::Disallowed {
+        mandate.raw_calldata = RawCalldataPolicy::Disallowed;
+    }
+    if hcl_mandate.metamorphic == MetamorphicPolicy::RejectSelfDestruct {
+        mandate.metamorphic = MetamorphicPolicy::RejectSelfDestruct;
+    }
+    Ok(())
+}
+
+fn apply_mandate_cap_overrides(
+    mandate: &mut RiskMandate,
+    overrides: MandateCapOverrides,
+    instance: &str,
+    trace_id: &str,
+) -> Result<(), ApiError> {
+    if let Some(slip) = overrides.max_slippage_bps {
+        let parsed = Bps::new(u32::from(slip)).map_err(|err| ApiError::BadRequest {
+            diag_code: DiagCode::E5001,
+            title: "Invalid max_slippage_bps",
+            detail: format!("{err}"),
+            instance: String::from(instance),
+            trace_id: String::from(trace_id),
+        })?;
+        if parsed.raw() > mandate.max_slippage_bps.raw() {
+            return Err(ApiError::BadRequest {
+                diag_code: DiagCode::E5001,
+                title: "Request Loosens Governing Risk Mandate",
+                detail: format!(
+                    "requested max_slippage_bps ({}) exceeds governing risk mandate `{}` limit ({} bps)",
+                    parsed.raw(),
+                    mandate.name,
+                    mandate.max_slippage_bps.raw()
+                ),
+                instance: String::from(instance),
+                trace_id: String::from(trace_id),
+            });
+        }
+        mandate.max_slippage_bps = parsed;
+    }
+
+    if let Some(drain) = overrides.max_drain_bps {
+        let parsed = Bps::new(u32::from(drain)).map_err(|err| ApiError::BadRequest {
+            diag_code: DiagCode::E5001,
+            title: "Invalid max_drain_bps",
+            detail: format!("{err}"),
+            instance: String::from(instance),
+            trace_id: String::from(trace_id),
+        })?;
+        if parsed.raw() > mandate.max_drain_bps.raw() {
+            return Err(ApiError::BadRequest {
+                diag_code: DiagCode::E5001,
+                title: "Request Loosens Governing Risk Mandate",
+                detail: format!(
+                    "requested max_drain_bps ({}) exceeds governing risk mandate `{}` limit ({} bps)",
+                    parsed.raw(),
+                    mandate.name,
+                    mandate.max_drain_bps.raw()
+                ),
+                instance: String::from(instance),
+                trace_id: String::from(trace_id),
+            });
+        }
+        mandate.max_drain_bps = parsed;
+    }
+    Ok(())
+}
+
+fn resolve_simulation_mandate(
+    runtime_mandate: &RiskMandate,
+    program: &CompiledProgram,
+    sim_chain: Chain,
+    overrides: MandateCapOverrides,
+    instance: &str,
+    trace_id: &str,
+) -> Result<RiskMandate, ApiError> {
+    let mut mandate = copy_risk_mandate(runtime_mandate);
+
+    if !program.mandates.is_empty() {
+        let mut names = String::new();
+        for (idx, hcl_mandate) in program.mandates.values().enumerate() {
+            if idx > 0 {
+                names.push('+');
+            }
+            names.push_str(hcl_mandate.name.as_str());
+            tighten_mandate_with_hcl(
+                &mut mandate,
+                runtime_mandate.name.as_str(),
+                hcl_mandate,
+                instance,
+                trace_id,
+            )?;
+        }
+        mandate.name = names;
+    }
+
+    if !mandate.chains.is_empty() && !mandate.chains.contains(&sim_chain) {
+        return Err(ApiError::BadRequest {
+            diag_code: DiagCode::E5001,
+            title: "Chain Disallowed by Risk Mandate",
+            detail: format!(
+                "simulation target chain `{}` is outside governing risk mandate `{}` chain allowlist",
+                sim_chain.slug(),
+                mandate.name
+            ),
+            instance: String::from(instance),
+            trace_id: String::from(trace_id),
+        });
+    }
+
+    apply_mandate_cap_overrides(&mut mandate, overrides, instance, trace_id)?;
+    Ok(mandate)
+}
 
 #[cfg(test)]
 mod tests {
