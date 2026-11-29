@@ -902,41 +902,52 @@ impl ExecutionJournal {
                     tx_index: req.tx_index,
                     detail: Cow::Borrowed("tx_index out of bounds"),
                 })?;
-
-        // R4-M6: Validate the target journal row's schema (< v2), state (Broadcasted/Confirmed/Reorged),
-        // and persisted identity/tx_hash BEFORE binding or mutating any claim in CrossChainSagaStore!
-        let existing = self.load_entry(req.execution_id, req.tx_index)?.ok_or(
-            ExecError::JournalTransitionError {
-                execution_id: req.execution_id,
-                tx_index: req.tx_index,
-                detail: Cow::Borrowed("journal entry not found"),
-            },
-        )?;
-        validate_legacy_broadcast_target_entry(
-            &existing,
-            &req,
-            target_tx_hash,
-            target_nonce,
-            expected_env_hash,
-        )?;
-
-        let (min_boundary_exp, claim_refs) = bind_legacy_broadcast_claims(&req)?;
         let total_txs = u32::try_from(req.bundle.transactions.len())
             .map_err(|_| ExecError::IrValidation(hpm_execution_ir::IrError::CapacityExceeded))?;
-        let effective_approval_exp = min_boundary_exp
-            .map_or(req.bundle.expires_at_unix_secs, |b| {
-                b.min(req.bundle.expires_at_unix_secs)
-            });
         let req_boundaries = Vec::from(req.bundle.required_boundaries.as_slice());
+        let journal_key = encode_journal_key(req.execution_id, req.tx_index);
 
-        self.update_entry_atomic(req.execution_id, req.tx_index, |entry, _lease| {
+        // R5-M5: Acquire redb's exclusive write transaction FIRST (serializing against any
+        // concurrent in-process OR cross-process `mark_replaced`), validate the persisted legacy
+        // row + lease ownership INSIDE that exclusive write txn, THEN bind/reauthenticate claims
+        // in CrossChainSagaStore, write the upgraded row in the SAME write txn, and commit!
+        let mut write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| ExecError::JournalStorage(format!("begin_write failed: {e}")))?;
+        write_txn
+            .set_durability(Durability::Immediate)
+            .map_err(|e| ExecError::JournalStorage(format!("set_durability failed: {e}")))?;
+
+        let updated = {
+            let mut journal = write_txn.open_table(EXECUTION_JOURNAL_TABLE).map_err(|e| {
+                ExecError::JournalStorage(format!("open execution_journal failed: {e}"))
+            })?;
+            let leases = write_txn
+                .open_table(NONCE_LEASES_TABLE)
+                .map_err(|e| ExecError::JournalStorage(format!("open nonce_leases failed: {e}")))?;
+
+            let mut entry = load_owned_journal_entry_in_txn(
+                &journal,
+                &leases,
+                &journal_key,
+                req.execution_id,
+                req.tx_index,
+            )?;
+
             validate_legacy_broadcast_target_entry(
-                entry,
+                &entry,
                 &req,
                 target_tx_hash,
                 target_nonce,
                 expected_env_hash,
             )?;
+
+            let (min_boundary_exp, claim_refs) = bind_legacy_broadcast_claims(&req)?;
+            let effective_approval_exp = min_boundary_exp
+                .map_or(req.bundle.expires_at_unix_secs, |b| {
+                    b.min(req.bundle.expires_at_unix_secs)
+                });
             entry.schema_version = CURRENT_JOURNAL_SCHEMA_VERSION;
             entry.total_bundle_txs = total_txs;
             entry.raw_eip2718 = target_raw;
@@ -946,8 +957,20 @@ impl ExecutionJournal {
             entry.required_boundaries = req_boundaries;
             entry.boundary_claim_refs = claim_refs;
             entry.updated_at_unix_secs = req.now_unix_secs;
-            Ok(())
-        })
+
+            let new_entry_bytes = serde_json::to_vec(&entry).map_err(|e| {
+                ExecError::JournalStorage(format!("serialize journal entry failed: {e}"))
+            })?;
+            journal
+                .insert(&journal_key, new_entry_bytes.as_slice())
+                .map_err(|e| ExecError::JournalStorage(format!("journal insert failed: {e}")))?;
+            entry
+        };
+
+        write_txn
+            .commit()
+            .map_err(|e| ExecError::JournalStorage(format!("commit failed: {e}")))?;
+        Ok(updated)
     }
 
     /// Lists every journal entry currently pending crash-recovery reconciliation
@@ -1432,6 +1455,58 @@ fn build_bundle_reserve_requests(
     Ok((reqs, leases_out))
 }
 
+fn load_owned_journal_entry_in_txn<TJ, TL>(
+    journal: &TJ,
+    leases: &TL,
+    journal_key: &[u8; 36],
+    execution_id: ExecutionId,
+    tx_index: u32,
+) -> Result<JournalEntry, ExecError>
+where
+    TJ: ReadableTable<&'static [u8; 36], &'static [u8]>,
+    TL: ReadableTable<&'static [u8; 36], &'static [u8]>,
+{
+    let entry: JournalEntry = {
+        let Some(guard) = journal
+            .get(journal_key)
+            .map_err(|e| ExecError::JournalStorage(format!("journal get failed: {e}")))?
+        else {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed("journal entry not found"),
+            });
+        };
+        serde_json::from_slice(guard.value())
+            .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?
+    };
+    let lease_key = encode_nonce_key(entry.chain, entry.sender, entry.nonce);
+    let lease: NonceLeaseRecord = {
+        let Some(guard) = leases
+            .get(&lease_key)
+            .map_err(|e| ExecError::JournalStorage(format!("nonce_leases get failed: {e}")))?
+        else {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed("matching nonce lease record missing"),
+            });
+        };
+        serde_json::from_slice(guard.value())
+            .map_err(|e| ExecError::JournalStorage(format!("corrupt nonce lease: {e}")))?
+    };
+    if lease.execution_id != entry.execution_id || lease.tx_index != entry.tx_index {
+        return Err(ExecError::JournalTransitionError {
+            execution_id,
+            tx_index,
+            detail: Cow::Borrowed(
+                "nonce lease is owned by a superseding execution entry; refusing to backfill stale lease",
+            ),
+        });
+    }
+    Ok(entry)
+}
+
 fn validate_legacy_broadcast_target_entry(
     entry: &JournalEntry,
     req: &BackfillLegacyBroadcastRequest<'_>,
@@ -1524,12 +1599,24 @@ fn bind_legacy_broadcast_claims(
                 ),
             });
         }
-        store.bind_submission_claim_envelopes(
-            claim,
-            req.bundle,
-            req.all_bundle_raw_eip2718,
-            req.now_unix_secs,
-        )?;
+        if store
+            .load_active_submission_claim(claim.saga_id())?
+            .is_some_and(|persisted| !persisted.bound_tx_hashes.is_empty())
+        {
+            store.reauthenticate_legacy_claim_envelopes(
+                claim.saga_id(),
+                claim.claim_id(),
+                req.bundle,
+                req.all_bundle_raw_eip2718,
+            )?;
+        } else {
+            store.bind_submission_claim_envelopes(
+                claim,
+                req.bundle,
+                req.all_bundle_raw_eip2718,
+                req.now_unix_secs,
+            )?;
+        }
         let exp = claim.approval_expires_at_unix_secs();
         min_exp = Some(min_exp.map_or(exp, |cur| cur.min(exp)));
         refs.push(PersistedBoundaryClaimRef {

@@ -1344,7 +1344,7 @@ const fn relay_test_requests(
             src_contract: RELAY_ROUTER,
             src_asset: AssetId::erc20(Chain::Base, USDC_BASE),
             refund_recipient: TEST_SENDER,
-            intent_id: None,
+            intent_id: Some(B256::repeat_byte(0xF4)),
             min_refund_amount: delivered,
         },
     )
@@ -4947,6 +4947,249 @@ async fn r4_m6_baseline_v2_saga_without_src_emitter_migrates_to_v3_and_v3_reject
     assert!(matches!(
         store.reverify_legacy_saga_from_source(&verified_src),
         Err(BridgeError::IllegalSagaTransition { .. })
+    ));
+}
+
+fn strip_claim_envelopes_authenticated_in_redb(
+    db_path: &Path,
+    saga_id: B256,
+) -> Result<(), String> {
+    const CLAIMS_TBL: TableDefinition<'_, &[u8; 32], &[u8]> =
+        TableDefinition::new("submission_claims");
+    let db = RedbDatabase::open(db_path).map_err(|e| e.to_string())?;
+    let wtxn = db.begin_write().map_err(|e| e.to_string())?;
+    {
+        let mut tbl = wtxn.open_table(CLAIMS_TBL).map_err(|e| e.to_string())?;
+        let raw = tbl
+            .get(&saga_id.0)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing submission_claims row".to_owned())?
+            .value()
+            .to_vec();
+        let mut val: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        if let Some(obj) = val.as_object_mut() {
+            let _ = obj.remove("envelopes_authenticated");
+        }
+        let updated = serde_json::to_vec(&val).map_err(|e| e.to_string())?;
+        let _ = tbl
+            .insert(&saga_id.0, updated.as_slice())
+            .map_err(|e| e.to_string())?;
+    }
+    wtxn.commit().map_err(|e| e.to_string())
+}
+
+#[tokio::test]
+async fn r5_m2_legacy_unauthenticated_bound_claim_fails_settlement_until_reauthenticated() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("r5_m2_legacy_claim.redb");
+    let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
+    let tag = 91u8;
+    let spend = U256::from(5_000_000u64);
+    let wave = mint_bridge_wave_bundle(TEST_RECIPIENT, spend, 91, 91).expect("wave");
+
+    let (saga_id, claim_id) = {
+        let store = CrossChainSagaStore::open(&db_path).expect("open store");
+        let saga_id = setup_m2_approved_saga(
+            &rpc,
+            &store,
+            tag,
+            63_495_000,
+            wave.attestation.execution_id(),
+            spend,
+        )
+        .await
+        .expect("approved saga");
+        let claim = store
+            .acquire_submission_claim(BoundaryId(u32::from(tag)), &wave.attestation, 1_120)
+            .expect("claim");
+        store
+            .bind_submission_claim_envelopes(&claim, &wave.bundle, &wave.signed_raw_txs, 1_125)
+            .expect("bind");
+        (saga_id, claim.claim_id())
+    };
+    rpc.register_dest_receipt(
+        wave.tx_hash,
+        63_495_010,
+        B256::repeat_byte(0x92),
+        wave.sender,
+        ReceiptStatusHex::Succeeded,
+    )
+    .await;
+
+    // Simulate an fb7f43a-era claim persisted with hash-only `bound_tx_hashes` and NO `envelopes_authenticated`!
+    strip_claim_envelopes_authenticated_in_redb(&db_path, saga_id).expect("strip auth bit");
+    let store = CrossChainSagaStore::open(&db_path).expect("reopen legacy claim store");
+    let loaded = store
+        .load_active_submission_claim(saga_id)
+        .expect("load claim")
+        .expect("claim exists");
+    assert_eq!(loaded.bound_tx_hashes, vec![wave.tx_hash]);
+    assert!(
+        !loaded.envelopes_authenticated,
+        "legacy fb7f43a claim must deserialize with envelopes_authenticated == false"
+    );
+
+    // 1. Settlement MUST fail closed with LegacySagaNeedsReverification until reauthenticated!
+    assert!(matches!(
+        store
+            .verify_and_commit_post_async_settled(saga_id, claim_id, &rpc.erpc, 1_600)
+            .await,
+        Err(BridgeError::LegacySagaNeedsReverification { saga_id: err_id }) if err_id == saga_id
+    ));
+
+    // 2. Tampered signed envelope MUST be rejected by reauthenticate_legacy_claim_envelopes!
+    let mut bad_raw = wave.signed_raw_txs.clone();
+    if let Some(first_tx) = bad_raw.first_mut()
+        && let Some(last_byte) = first_tx.last_mut()
+    {
+        *last_byte ^= 0x01;
+    }
+    assert!(matches!(
+        store.reauthenticate_legacy_claim_envelopes(saga_id, claim_id, &wave.bundle, &bad_raw),
+        Err(BridgeError::ApprovalInvalid { .. })
+    ));
+    assert!(
+        !store
+            .load_active_submission_claim(saga_id)
+            .expect("load")
+            .expect("exists")
+            .envelopes_authenticated
+    );
+
+    // 3. Reauthenticating with the genuine sealed bundle + signed wire envelopes works EVEN post-expiry
+    //    (now = 1_600 > approval_expires_at = 1_500) and unblocks settlement cleanly!
+    store
+        .reauthenticate_legacy_claim_envelopes(
+            saga_id,
+            claim_id,
+            &wave.bundle,
+            &wave.signed_raw_txs,
+        )
+        .expect("reauthenticate legacy claim envelopes");
+    assert!(
+        store
+            .load_active_submission_claim(saga_id)
+            .expect("load")
+            .expect("exists")
+            .envelopes_authenticated
+    );
+    let settled = store
+        .verify_and_commit_post_async_settled(saga_id, claim_id, &rpc.erpc, 1_600)
+        .await
+        .expect("reauthenticated legacy claim settles cleanly");
+    assert_eq!(settled.state, SagaState::Settled);
+    assert_eq!(settled.post_async_spent, spend);
+}
+
+#[tokio::test]
+async fn r5_m3_relay_source_refund_rejects_missing_zero_request_id_and_bare_transfer() {
+    let blk_num = 3_600u64;
+    let blk_hash = B256::repeat_byte(0xCA);
+    let wrong_blk_hash = B256::repeat_byte(0xCB);
+    let tx_refund = B256::repeat_byte(0xCC);
+    let request_id = B256::repeat_byte(0xCD);
+    let delivered = U256::from(2_000_000_000u64);
+
+    let mut st = finalized_mock_state(blk_num, blk_hash, delivered);
+    // Bare ERC-20 Transfer(RELAY_ROUTER -> TEST_SENDER) with ZERO SolverCallExecuted event!
+    st.logs.push(erc20_transfer_log(
+        RELAY_ROUTER,
+        TEST_SENDER,
+        delivered,
+        blk_hash,
+        blk_num,
+        tx_refund,
+        4,
+    ));
+    let state = Arc::new(AsyncMutex::new(st));
+    let url = spawn_bridge_mock_rpc(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let erpc = build_bridge_erpc(Chain::Base, url).expect("erpc");
+    let verifier = ArrivalVerifier::new(&erpc);
+    let window = ArrivalScanWindow {
+        from_block: blk_num,
+        to_block: blk_num + 5,
+        policy: ConfirmationPolicy::Finalized,
+    };
+    let make_req = |intent_id: Option<B256>| RefundVerificationRequest {
+        protocol: BridgeProtocol::Relay,
+        src_chain: Chain::Base,
+        src_contract: RELAY_ROUTER,
+        src_asset: AssetId::erc20(Chain::Base, USDC_BASE),
+        refund_recipient: TEST_SENDER,
+        intent_id,
+        min_refund_amount: delivered,
+    };
+
+    // 1. intent_id: None MUST fail closed (never bypassing SolverCallExecuted)!
+    assert!(matches!(
+        verifier
+            .verify_source_refund(&make_req(None), &window)
+            .await,
+        Err(BridgeError::ArrivalVerificationFailed {
+            protocol: BridgeProtocol::Relay,
+            ..
+        })
+    ));
+    // 2. intent_id: Some(B256::ZERO) MUST fail closed!
+    assert!(matches!(
+        verifier
+            .verify_source_refund(&make_req(Some(B256::ZERO)), &window)
+            .await,
+        Err(BridgeError::ArrivalVerificationFailed {
+            protocol: BridgeProtocol::Relay,
+            ..
+        })
+    ));
+    // 3. Valid non-zero request_id against bare Transfer WITHOUT SolverCallExecuted MUST stay Pending!
+    assert_eq!(
+        verifier
+            .verify_source_refund(&make_req(Some(request_id)), &window)
+            .await
+            .expect("ok"),
+        RefundCheckOutcome::Pending
+    );
+    // 4. SolverCallExecuted in a DIFFERENT block_hash (same tx_hash & block_number) MUST stay Pending!
+    state.lock().await.logs.push(relay_solver_v2_erc20_log(
+        USDC_BASE,
+        TEST_SENDER,
+        request_id,
+        delivered,
+        wrong_blk_hash,
+        blk_num,
+        tx_refund,
+        5,
+    ));
+    assert_eq!(
+        verifier
+            .verify_source_refund(&make_req(Some(request_id)), &window)
+            .await
+            .expect("ok"),
+        RefundCheckOutcome::Pending
+    );
+    // 5. Genuine in-window (tx_hash, block_hash, block_number) SolverCallExecuted returns Refunded!
+    state.lock().await.logs.push(relay_solver_v2_erc20_log(
+        USDC_BASE,
+        TEST_SENDER,
+        request_id,
+        delivered,
+        blk_hash,
+        blk_num,
+        tx_refund,
+        5,
+    ));
+    assert!(matches!(
+        verifier
+            .verify_source_refund(&make_req(Some(request_id)), &window)
+            .await
+            .expect("ok"),
+        RefundCheckOutcome::Refunded {
+            src_tx_hash,
+            src_block_hash,
+            refunded_amount,
+            ..
+        } if src_tx_hash == tx_refund && src_block_hash == blk_hash && refunded_amount == delivered
     ));
 }
 

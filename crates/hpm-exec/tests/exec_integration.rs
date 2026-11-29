@@ -1963,7 +1963,7 @@ async fn m3_crash_before_send_resumes_persisted_raw_tx_without_stranding_nonce()
     );
 
     let resumed = broadcaster
-        .resume_pending_broadcast(exec_id, 0, None, now + 5)
+        .resume_pending_broadcast(exec_id, 0, None, None, now + 5)
         .await
         .expect("resume submits persisted raw tx");
     assert_eq!(resumed.tx_hash, signed_tx.tx_hash, "resumed exact tx hash");
@@ -2155,7 +2155,7 @@ async fn verify_fresh_wave1_resume_succeeds(
     };
     let _ = b2.broadcast_bundle(&auth2, signer).await;
     let resumed = b2
-        .resume_pending_broadcast(exec_id, 0, Some(&fx2.store), now + 5)
+        .resume_pending_broadcast(exec_id, 0, Some(&fx2.store), None, now + 5)
         .await
         .map_err(|e| e.to_string())?;
     Ok(resumed.nonce)
@@ -2222,7 +2222,7 @@ async fn r2_b1_recovery_enforces_persisted_deadlines_and_live_saga_claim() {
     // 1. Missing saga_store rejected on Wave-1 pending entry.
     assert!(matches!(
         broadcaster
-            .resume_pending_broadcast(exec_id, 0, None, now + 5)
+            .resume_pending_broadcast(exec_id, 0, None, None, now + 5)
             .await,
         Err(ExecError::MissingBoundaryReservation {
             boundary_id: BoundaryId(42)
@@ -2232,7 +2232,7 @@ async fn r2_b1_recovery_enforces_persisted_deadlines_and_live_saga_claim() {
     clock_atomic.store(now + 40, Ordering::SeqCst);
     assert!(matches!(
         broadcaster
-            .resume_pending_broadcast(exec_id, 0, Some(&fx.store), now + 1)
+            .resume_pending_broadcast(exec_id, 0, Some(&fx.store), None, now + 1)
             .await,
         Err(ExecError::CertificateExpired { .. })
     ));
@@ -2247,7 +2247,7 @@ async fn r2_b1_recovery_enforces_persisted_deadlines_and_live_saga_claim() {
         CrossChainSagaStore::open(dir.path().join("r2_b1_empty_saga.redb")).expect("empty store");
     assert!(matches!(
         broadcaster
-            .resume_pending_broadcast(exec_id, 0, Some(&empty_saga_store), now + 10)
+            .resume_pending_broadcast(exec_id, 0, Some(&empty_saga_store), None, now + 10)
             .await,
         Err(ExecError::InvalidBoundaryReservation { .. })
     ));
@@ -2574,7 +2574,7 @@ async fn r2_m10_legacy_pending_journal_entry_backfills_only_with_authorized_matc
     // 2. Direct resume before backfill fails closed with zero RPC sends!
     assert!(matches!(
         broadcaster
-            .resume_pending_broadcast(exec_id, 0, None, now + 5)
+            .resume_pending_broadcast(exec_id, 0, None, None, now + 5)
             .await,
         Err(ExecError::JournalTransitionError { .. })
     ));
@@ -2620,7 +2620,7 @@ async fn r2_m10_legacy_pending_journal_entry_backfills_only_with_authorized_matc
         .expect("authorized backfill upgrades legacy row");
     assert_eq!(upgraded.schema_version, CURRENT_JOURNAL_SCHEMA_VERSION);
     let resumed = broadcaster
-        .resume_pending_broadcast(exec_id, 0, None, now + 5)
+        .resume_pending_broadcast(exec_id, 0, None, None, now + 5)
         .await
         .expect("resumes cleanly after authorized backfill");
     assert_eq!(resumed.tx_hash, signed_tx.tx_hash);
@@ -3052,7 +3052,7 @@ async fn r4_m1_journal_precedes_claim_binding_and_unbound_resume_fails_closed() 
     );
     assert!(matches!(
         broadcaster
-            .resume_pending_broadcast(exec_id, 0, Some(&fx_unbound.store), now + 2)
+            .resume_pending_broadcast(exec_id, 0, Some(&fx_unbound.store), None, now + 2)
             .await,
         Err(ExecError::InvalidBoundaryReservation { .. })
     ));
@@ -3179,6 +3179,369 @@ async fn r4_m6_rejected_legacy_broadcast_backfill_leaves_saga_store_unmutated() 
     fx.store
         .release_submission_claim(fx.claim)
         .expect("unmutated unbound claim remains cleanly releasable");
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture simulating true process crash between atomic journal commit and claim binding"
+)]
+async fn seed_crash_between_journal_and_bind(
+    journal_path: &Path,
+    bound_saga_path: &Path,
+    crash_saga_path: &Path,
+    url: &Url,
+    state: &Arc<MockRpcState>,
+    signer: &ExecutionSigner,
+    bundle: &LoweredBundle,
+    cert: &SimulationCertificate,
+    att: &CertifiedWaveSpendAttestation,
+    total_debit: u64,
+    now: u64,
+) -> Result<B256, String> {
+    let fx_bound = setup_live_wave1_claim(
+        bound_saga_path,
+        url.clone(),
+        state,
+        signer.address(),
+        att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 90,
+    )
+    .await?;
+    let fx_crash = setup_live_wave1_claim(
+        crash_saga_path,
+        url.clone(),
+        state,
+        signer.address(),
+        att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 90,
+    )
+    .await?;
+    if fx_bound.claim.claim_id() != fx_crash.claim.claim_id() {
+        return Err("bound and crash fixtures must derive identical claim_id".to_owned());
+    }
+    let broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url.clone()).map_err(|e| e.to_string())?,
+        ExecutionJournal::open(journal_path).map_err(|e| e.to_string())?,
+        BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now + 2))),
+    )
+    .map_err(|e| e.to_string())?;
+    state.fail_send_raw_once.store(true, Ordering::SeqCst);
+    let auth = BroadcastAuthorization {
+        bundle,
+        certificate: Some(cert),
+        expected_approval_digest: cert.approval_digest,
+        now_unix_secs: now,
+        saga_store: Some(&fx_bound.store),
+        boundary_claims: std::slice::from_ref(&fx_bound.claim),
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    if !matches!(
+        broadcaster.broadcast_bundle(&auth, signer).await,
+        Err(ExecError::BroadcastFailed { .. })
+    ) {
+        return Err("expected BroadcastFailed after atomic journal commit".to_owned());
+    }
+    let sid = fx_crash.saga_id;
+    // TRUE CRASH: drop in-memory BoundarySubmissionClaim handle, ExecutionJournal, and store!
+    drop(fx_crash);
+    drop(fx_bound);
+    drop(broadcaster);
+    Ok(sid)
+}
+
+#[tokio::test]
+async fn r5_m1_true_restart_drops_claim_handle_and_resumes_via_recovery_bundle() {
+    let dir = TempDir::new().expect("tempdir");
+    let journal_path = dir.path().join("r5_m1_journal.redb");
+    let bound_saga_path = dir.path().join("r5_m1_bound_saga.redb");
+    let crash_saga_path = dir.path().join("r5_m1_crash_saga.redb");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(49).expect("signer");
+    let now = 1_764_370_500;
+    let total_debit = 1_000_000_000_000_000u64;
+    let mut bundle = sample_two_tx_bundle(Chain::Base, signer.address(), 90, now + 120);
+    bundle.wave = 1;
+    bundle.required_boundaries = vec![BoundaryId(42)];
+    let (cert, att) =
+        simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+    let exec_id = bundle.compute_execution_id();
+
+    let saga_id = seed_crash_between_journal_and_bind(
+        &journal_path,
+        &bound_saga_path,
+        &crash_saga_path,
+        &url,
+        &state,
+        &signer,
+        &bundle,
+        &cert,
+        &att,
+        total_debit,
+        now,
+    )
+    .await
+    .expect("seed crash state");
+
+    // TRUE RESTART: reopen BOTH ExecutionJournal and CrossChainSagaStore from disk with ZERO claim handle!
+    let reopened_store =
+        CrossChainSagaStore::open(&crash_saga_path).expect("reopen unbound crash saga store");
+    assert!(
+        reopened_store
+            .acquire_submission_claim(BoundaryId(42), &att, now + 2)
+            .is_err(),
+        "unexpired persisted unbound claim blocks reacquisition on restart"
+    );
+    let reopened_broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url).expect("erpc"),
+        ExecutionJournal::open(&journal_path).expect("reopen journal"),
+        BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now + 2))),
+    )
+    .expect("reopen broadcaster");
+    let sends_before_resume = state.send_calls.load(Ordering::SeqCst);
+
+    // 1. Missing or tampered recovery_bundle fails closed with zero sends!
+    assert!(matches!(
+        reopened_broadcaster
+            .resume_pending_broadcast(exec_id, 0, Some(&reopened_store), None, now + 2)
+            .await,
+        Err(ExecError::InvalidBoundaryReservation { .. })
+    ));
+    let mut tampered = bundle.clone();
+    tampered.bundle_id = tampered.bundle_id.saturating_add(7);
+    assert!(matches!(
+        reopened_broadcaster
+            .resume_pending_broadcast(exec_id, 0, Some(&reopened_store), Some(&tampered), now + 2)
+            .await,
+        Err(ExecError::InvalidBoundaryReservation { .. })
+    ));
+    assert_eq!(state.send_calls.load(Ordering::SeqCst), sends_before_resume);
+
+    // 2. Genuine recovery_bundle authenticates & binds persisted claim and resumes BOTH tx #0 and tx #1!
+    let tx0 = reopened_broadcaster
+        .resume_pending_broadcast(exec_id, 0, Some(&reopened_store), Some(&bundle), now + 2)
+        .await
+        .expect("true restart resumes tx #0 via bind_persisted_claim_envelopes_for_recovery");
+    let tx1 = reopened_broadcaster
+        .resume_pending_broadcast(exec_id, 1, Some(&reopened_store), None, now + 3)
+        .await
+        .expect("tx #1 resumes cleanly now that persisted claim is bound and authenticated");
+    let persisted_claim = reopened_store
+        .load_active_submission_claim(saga_id)
+        .expect("load claim")
+        .expect("claim exists");
+    assert!(persisted_claim.envelopes_authenticated);
+    assert_eq!(
+        persisted_claim.bound_tx_hashes,
+        vec![tx0.tx_hash, tx1.tx_hash]
+    );
+
+    // 3. Both txs confirm onchain and saga settles cleanly!
+    let blk = *state.canonical_block_hash.lock().await;
+    for tx_hash in [tx0.tx_hash, tx1.tx_hash] {
+        state.receipts_by_tx.lock().await.insert(
+            tx_hash,
+            mock_custom_receipt_value(
+                tx_hash,
+                blk,
+                signer.address(),
+                MockTxReceiptOutcome::Succeeded,
+            ),
+        );
+    }
+    let settled = reopened_broadcaster
+        .verify_and_settle_post_async_saga(&reopened_store, saga_id, exec_id, now + 10)
+        .await
+        .expect("recovered crash-between-journal-and-bind bundle settles cleanly");
+    assert_eq!(settled.state, SagaState::Settled);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper exercising concurrent mark_replaced vs backfill_legacy_broadcast_metadata serialization"
+)]
+async fn assert_concurrent_replaced_backfill_race_is_atomic(
+    dir: &TempDir,
+    url: Url,
+    state: &Arc<MockRpcState>,
+    signer: &ExecutionSigner,
+    bundle: &LoweredBundle,
+    cert: &SimulationCertificate,
+    att: &CertifiedWaveSpendAttestation,
+    blk: B256,
+    total_debit: u64,
+    bumped: u128,
+    now: u64,
+) -> Result<(), String> {
+    let exec_id = bundle.compute_execution_id();
+    let race_db = dir.path().join("r5_m5_race_j.redb");
+    let fx_race = setup_live_wave1_claim(
+        &dir.path().join("r5_m5_race_saga.redb"),
+        url,
+        state,
+        signer.address(),
+        att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 90,
+    )
+    .await?;
+    let (_, _, race_raw) = seed_legacy_two_tx_wave1_rows(&race_db, signer, bundle, blk, now)?;
+    let race_journal = Arc::new(ExecutionJournal::open(&race_db).map_err(|e| e.to_string())?);
+    let j_repl = Arc::clone(&race_journal);
+    let repl_handle = std::thread::spawn(move || {
+        j_repl.mark_replaced(exec_id, 1, B256::repeat_byte(0xE6), bumped, now + 5)
+    });
+    let backfill_res =
+        race_journal.backfill_legacy_broadcast_metadata(BackfillLegacyBroadcastRequest {
+            execution_id: exec_id,
+            tx_index: 1,
+            all_bundle_raw_eip2718: &race_raw,
+            bundle,
+            certificate: cert,
+            expected_approval_digest: cert.approval_digest,
+            saga_store: Some(&fx_race.store),
+            boundary_claims: std::slice::from_ref(&fx_race.claim),
+            now_unix_secs: now + 5,
+        });
+    let _repl_res = repl_handle
+        .join()
+        .map_err(|_| "mark_replaced thread panicked".to_owned())?;
+    let final_row = race_journal
+        .load_entry(exec_id, 1)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "missing final row".to_owned())?;
+    let final_claim = fx_race
+        .store
+        .load_active_submission_claim(fx_race.saga_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "missing final claim".to_owned())?;
+    if let Ok(up) = backfill_res {
+        if up.schema_version != CURRENT_JOURNAL_SCHEMA_VERSION
+            || !final_claim.envelopes_authenticated
+            || final_claim.bound_tx_hashes.len() != 2
+        {
+            return Err(
+                "winning backfill must upgrade journal to v2 and bind authenticated claim"
+                    .to_owned(),
+            );
+        }
+    } else if !matches!(final_row.state, TxJournalState::Replaced { .. })
+        || !final_claim.bound_tx_hashes.is_empty()
+        || final_claim.envelopes_authenticated
+    {
+        return Err(
+            "losing backfill against mark_replaced must leave claim unbound and unauthenticated"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn r5_m5_replaced_legacy_row_rejected_atomically_with_zero_saga_mutation() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("r5_m5_replaced_j.redb");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(51).expect("signer");
+    let now = 1_764_370_500;
+    let total_debit = 1_000_000_000_000_000u64;
+    let mut bundle = sample_two_tx_bundle(Chain::Base, signer.address(), 95, now + 120);
+    bundle.wave = 1;
+    bundle.required_boundaries = vec![BoundaryId(42)];
+    let (cert, att) =
+        simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+    let exec_id = bundle.compute_execution_id();
+    let fx = setup_live_wave1_claim(
+        &dir.path().join("r5_m5_saga.redb"),
+        url.clone(),
+        &state,
+        signer.address(),
+        &att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 90,
+    )
+    .await
+    .expect("wave1 fixture");
+    let blk = *state.canonical_block_hash.lock().await;
+    let (_tx0_hash, _tx1_hash, all_raw) =
+        seed_legacy_two_tx_wave1_rows(&db_path, &signer, &bundle, blk, now).expect("seed legacy");
+    let journal = Arc::new(ExecutionJournal::open(&db_path).expect("reopen journal"));
+
+    // 1. Replace legacy tx #1 (Broadcasted -> Replaced) BEFORE backfill!
+    let bumped = min_replacement_fee_bump(bundle.max_fee_per_gas).expect("fee bump");
+    let replaced = journal
+        .mark_replaced(exec_id, 1, B256::repeat_byte(0xE5), bumped, now + 4)
+        .expect("mark_replaced transitions legacy Broadcasted row -> Replaced");
+    assert!(matches!(replaced.state, TxJournalState::Replaced { .. }));
+
+    // 2. Backfilling Replaced legacy row MUST fail closed inside redb begin_write() with ZERO saga mutation!
+    let err = journal
+        .backfill_legacy_broadcast_metadata(BackfillLegacyBroadcastRequest {
+            execution_id: exec_id,
+            tx_index: 1,
+            all_bundle_raw_eip2718: &all_raw,
+            bundle: &bundle,
+            certificate: &cert,
+            expected_approval_digest: cert.approval_digest,
+            saga_store: Some(&fx.store),
+            boundary_claims: std::slice::from_ref(&fx.claim),
+            now_unix_secs: now + 5,
+        })
+        .expect_err("Replaced legacy row must be rejected by backfill_legacy_broadcast_metadata");
+    assert!(matches!(err, ExecError::JournalTransitionError { .. }));
+    let live = fx
+        .store
+        .verify_active_submission_claim(
+            fx.claim.claim_id(),
+            fx.saga_id,
+            BoundaryId(42),
+            exec_id,
+            now + 5,
+        )
+        .expect("claim still live");
+    assert!(
+        live.bound_tx_hashes.is_empty() && !live.envelopes_authenticated,
+        "rejected Replaced backfill must leave CrossChainSagaStore completely unmutated"
+    );
+    fx.store
+        .release_submission_claim(fx.claim)
+        .expect("unmutated claim remains releasable");
+
+    // 3. Concurrent race between mark_replaced and backfill_legacy_broadcast_metadata serializes atomically!
+    assert_concurrent_replaced_backfill_race_is_atomic(
+        &dir,
+        url,
+        &state,
+        &signer,
+        &bundle,
+        &cert,
+        &att,
+        blk,
+        total_debit,
+        bumped,
+        now,
+    )
+    .await
+    .expect("concurrent race serialized atomically");
 }
 
 proptest! {
