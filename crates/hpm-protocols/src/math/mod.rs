@@ -35,7 +35,7 @@ use crate::math::erc4626::{
     ERC4626_EDGE_GAS, Erc4626EdgeState, VaultDirection, quote_erc4626_edge,
 };
 use crate::math::pendle::{
-    PENDLE_SWAP_GAS, PendleMarketState, PendleSwapDirection, quote_pendle_exact_in,
+    PENDLE_SWAP_GAS, PendleMarketState, PendleSwapDirection, quote_pendle_exact_in_with_reserve_fee,
 };
 use crate::math::solidly::{
     SOLIDLY_STABLE_SWAP_GAS, SOLIDLY_VOLATILE_SWAP_GAS, quote_solidly_exact_in,
@@ -70,7 +70,7 @@ enum OverlayPoolState {
     AeroV2 { reserve0: U256, reserve1: U256 },
     Clmm { post: ClmmPostState },
     MultiCoinBalances(SmallVec<[U256; MAX_STACK_COINS]>),
-    Pendle(PendleMarketState),
+    Pendle(PendleMarketState, u8),
     Erc4626(Erc4626EdgeState),
 }
 
@@ -583,52 +583,63 @@ fn eval_pool_swap(
                 SwapDirection::ZeroForOne => PendleSwapDirection::PtForSy,
                 SwapDirection::OneForZero => PendleSwapDirection::SyForPt,
             };
-            let state = match override_state {
-                Some(OverlayPoolState::Pendle(s)) => *s,
-                _ => PendleMarketState {
-                    total_pt: *snapshot
-                        .pendle
-                        .total_pt
-                        .get(row)
-                        .ok_or(ProtocolError::InvalidParameters("Pendle row out of bounds"))?,
-                    total_sy: *snapshot
-                        .pendle
-                        .total_sy
-                        .get(row)
-                        .ok_or(ProtocolError::InvalidParameters("Pendle total_sy missing"))?,
-                    total_lp: *snapshot
-                        .pendle
-                        .total_lp
-                        .get(row)
-                        .ok_or(ProtocolError::InvalidParameters("Pendle total_lp missing"))?,
-                    expiry: *snapshot
-                        .pendle
-                        .expiry
-                        .get(row)
-                        .ok_or(ProtocolError::InvalidParameters("Pendle expiry missing"))?,
-                    scalar_root: *snapshot.pendle.scalar_root.get(row).ok_or(
-                        ProtocolError::InvalidParameters("Pendle scalar_root missing"),
-                    )?,
-                    initial_anchor: *snapshot.pendle.initial_anchor.get(row).ok_or(
-                        ProtocolError::InvalidParameters("Pendle initial_anchor missing"),
-                    )?,
-                    ln_fee_rate_root: *snapshot.pendle.ln_fee_rate_root.get(row).ok_or(
-                        ProtocolError::InvalidParameters("Pendle ln_fee_rate_root missing"),
-                    )?,
-                    last_ln_implied_rate: *snapshot.pendle.last_ln_implied_rate.get(row).ok_or(
-                        ProtocolError::InvalidParameters("Pendle last_ln_implied_rate missing"),
-                    )?,
-                    py_index_stored: snapshot
-                        .pendle
-                        .py_index_stored
-                        .get(row)
-                        .ok_or(ProtocolError::InvalidParameters(
-                            "Pendle py_index_stored missing",
-                        ))?
-                        .to_u256(),
-                },
-            };
-            let q = quote_pendle_exact_in(&state, direction, amount_in, snapshot.header.timestamp)?;
+            let (state, reserve_fee_percent) =
+                if let Some(OverlayPoolState::Pendle(s, rfp)) = override_state {
+                    (*s, *rfp)
+                } else {
+                    let reserve_fee_percent = *snapshot.pendle.reserve_fee_percent.get(row).ok_or(
+                        ProtocolError::InvalidParameters("Pendle reserve_fee_percent missing"),
+                    )?;
+                    let s =
+                        PendleMarketState {
+                            total_pt: *snapshot.pendle.total_pt.get(row).ok_or(
+                                ProtocolError::InvalidParameters("Pendle row out of bounds"),
+                            )?,
+                            total_sy: *snapshot.pendle.total_sy.get(row).ok_or(
+                                ProtocolError::InvalidParameters("Pendle total_sy missing"),
+                            )?,
+                            total_lp: *snapshot.pendle.total_lp.get(row).ok_or(
+                                ProtocolError::InvalidParameters("Pendle total_lp missing"),
+                            )?,
+                            expiry: *snapshot
+                                .pendle
+                                .expiry
+                                .get(row)
+                                .ok_or(ProtocolError::InvalidParameters("Pendle expiry missing"))?,
+                            scalar_root: *snapshot.pendle.scalar_root.get(row).ok_or(
+                                ProtocolError::InvalidParameters("Pendle scalar_root missing"),
+                            )?,
+                            initial_anchor: *snapshot.pendle.initial_anchor.get(row).ok_or(
+                                ProtocolError::InvalidParameters("Pendle initial_anchor missing"),
+                            )?,
+                            ln_fee_rate_root: *snapshot.pendle.ln_fee_rate_root.get(row).ok_or(
+                                ProtocolError::InvalidParameters("Pendle ln_fee_rate_root missing"),
+                            )?,
+                            last_ln_implied_rate: *snapshot
+                                .pendle
+                                .last_ln_implied_rate
+                                .get(row)
+                                .ok_or(ProtocolError::InvalidParameters(
+                                    "Pendle last_ln_implied_rate missing",
+                                ))?,
+                            py_index_stored: snapshot
+                                .pendle
+                                .py_index_stored
+                                .get(row)
+                                .ok_or(ProtocolError::InvalidParameters(
+                                    "Pendle py_index_stored missing",
+                                ))?
+                                .to_u256(),
+                        };
+                    (s, reserve_fee_percent)
+                };
+            let q = quote_pendle_exact_in_with_reserve_fee(
+                &state,
+                direction,
+                amount_in,
+                snapshot.header.timestamp,
+                reserve_fee_percent,
+            )?;
             Ok((
                 SwapQuote {
                     pool_id,
@@ -639,7 +650,7 @@ fn eval_pool_swap(
                     crossed_ticks: 0,
                     estimated_gas: PENDLE_SWAP_GAS,
                 },
-                OverlayPoolState::Pendle(q.post_state),
+                OverlayPoolState::Pendle(q.post_state, reserve_fee_percent),
             ))
         }
         PoolKindTag::Erc4626 => {
@@ -865,7 +876,7 @@ fn commit_state_to_snapshot(
                 }
             }
         }
-        (PoolKindTag::Pendle, OverlayPoolState::Pendle(p)) => {
+        (PoolKindTag::Pendle, OverlayPoolState::Pendle(p, _)) => {
             if let Some(s) = snapshot.pendle.total_pt.get_mut(row) {
                 *s = p.total_pt;
             }

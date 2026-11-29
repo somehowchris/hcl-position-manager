@@ -8,7 +8,7 @@ module "v4_arch" {
 module "weth" {
   source  = "protocols/weth/protocol.hcl"
   version = "1.0.0"
-  sha256  = "sha256:bb7c22e7a4cc8ce432dd2c05b2f8da4d1e482da4477c5d309dd7ef43a57cc3a9"
+  sha256  = "sha256:4adc8b1dc866bd3ba27a47cfdecf69bae7124b86e2f578a0c90949c2a5c5e12b"
 }
 
 protocol "uniswap_v4" {

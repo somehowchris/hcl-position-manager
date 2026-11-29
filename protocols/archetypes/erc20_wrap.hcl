@@ -44,3 +44,23 @@ template "erc20_balance_read" {
     call  = token::balanceOf(param.owner)
   }
 }
+
+template "wrap_and_transfer" {
+  contract "weth_token" {
+    chain      = param.chain
+    address    = param.weth_address
+    abi_file   = "abis/weth/WETH9.json"
+    abi_sha256 = "sha256:7c17b8776f3fdc968f1033e0a3c6996c767f44c1abae4f67530287b88c08ceb4"
+  }
+
+  call "deposit_weth" {
+    chain = param.chain
+    call  = weth_token::deposit()
+    value = param.amount
+  }
+
+  call "transfer_weth" {
+    chain = param.chain
+    call  = weth_token::transfer(param.recipient, param.amount)
+  }
+}

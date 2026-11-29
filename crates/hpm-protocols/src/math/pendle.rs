@@ -250,8 +250,7 @@ fn required_sy_for_exact_pt_out(
     let pre_fee_asset_in = div_wad_down(net_pt_out, pre_fee_rate)?;
     let fee_asset = net_asset_in.saturating_sub(pre_fee_asset_in);
     let net_sy_in = div_wad_up(net_asset_in, py_index_stored)?;
-    let fee_sy = div_wad_up(fee_asset, py_index_stored)?;
-    Ok((net_sy_in, fee_sy))
+    Ok((net_sy_in, fee_asset))
 }
 
 /// Evaluates Pendle's post-trade spot exchange rate (`PT per 1 underlying asset`, `>= WAD`) using
@@ -365,10 +364,12 @@ pub fn quote_pendle_exact_in_with_reserve_fee(
             let net_asset_out = div_wad_down(amount_in, post_fee_rate)?;
             let fee_asset = pre_fee_asset_out.saturating_sub(net_asset_out);
 
+            // Match `MarketMathCore.sol:203-244`: apply treasury split in ASSET units BEFORE
+            // converting to SY via `PYIndexLib.assetToSy` (`R2-M5`).
+            let treasury_fee_asset = mul_div_down(fee_asset, reserve_pct, hundred)?;
             let net_sy_out = div_wad_down(net_asset_out, state.py_index_stored)?;
             let fee_sy = div_wad_up(fee_asset, state.py_index_stored)?;
-            // Match `MarketMathCore.sol:203-244`: treasury reserve share leaves market SY reserves.
-            let treasury_fee_sy = mul_div_down(fee_sy, reserve_pct, hundred)?;
+            let treasury_fee_sy = div_wad_down(treasury_fee_asset, state.py_index_stored)?;
             let total_sy_removed = net_sy_out
                 .checked_add(treasury_fee_sy)
                 .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
@@ -432,9 +433,12 @@ pub fn quote_pendle_exact_in_with_reserve_fee(
                     .checked_add(hi.saturating_sub(lo).saturating_add(one) >> 1)
                     .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
                 match required_sy_for_exact_pt_out(&params, state.py_index_stored, mid) {
-                    Ok((req_sy, cand_fee_sy)) if req_sy <= amount_in => {
+                    Ok((req_sy, cand_fee_asset)) if req_sy <= amount_in => {
+                        let cand_treasury_asset =
+                            mul_div_down(cand_fee_asset, reserve_pct, hundred)?;
                         let cand_treasury =
-                            mul_div_down(cand_fee_sy, reserve_pct, hundred)?.min(amount_in);
+                            div_wad_down(cand_treasury_asset, state.py_index_stored)?
+                                .min(amount_in);
                         let cand_net_sy = amount_in.saturating_sub(cand_treasury);
                         let cand_ok = params
                             .total_pt
@@ -462,13 +466,17 @@ pub fn quote_pendle_exact_in_with_reserve_fee(
             }
 
             let net_pt_out = lo;
-            let (_, fee_sy) = if net_pt_out.is_zero() {
+            let (_, fee_asset) = if net_pt_out.is_zero() {
                 (U256::ZERO, U256::ZERO)
             } else {
                 required_sy_for_exact_pt_out(&params, state.py_index_stored, net_pt_out)?
             };
-            // Match `MarketMathCore.sol:203-244`: treasury reserve share leaves market SY reserves.
-            let treasury_fee_sy = mul_div_down(fee_sy, reserve_pct, hundred)?.min(amount_in);
+            // Match `MarketMathCore.sol:203-244`: apply treasury split in ASSET units BEFORE
+            // converting to SY via `PYIndexLib.assetToSy` (`R2-M5`).
+            let treasury_fee_asset = mul_div_down(fee_asset, reserve_pct, hundred)?;
+            let treasury_fee_sy =
+                div_wad_down(treasury_fee_asset, state.py_index_stored)?.min(amount_in);
+            let fee_sy = div_wad_up(fee_asset, state.py_index_stored)?;
             let net_sy_to_market = amount_in
                 .checked_sub(treasury_fee_sy)
                 .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;

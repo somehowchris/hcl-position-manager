@@ -2,7 +2,7 @@
 module "erc20_wrap" {
   source  = "protocols/archetypes/erc20_wrap.hcl"
   version = "1.0.0"
-  sha256  = "sha256:e76f6aedea9012d93f7e16a9150c9673581692025b1e4f3635c5b2cd953cd340"
+  sha256  = "sha256:a3c6fb1b269062ba651d3d6c7f41be07eb94e141c685f2a8dfba30448fbde41a"
 }
 
 protocol "weth" {
@@ -54,6 +54,20 @@ template "wrap_mainnet" {
   call "deposit_weth" {
     chain = "mainnet"
     call  = weth_eth::deposit()
+    value = param.amount
+  }
+}
+
+template "wrap_and_transfer_mainnet" {
+  call "deposit_weth" {
+    chain = "mainnet"
+    call  = weth_eth::deposit()
+    value = param.amount
+  }
+
+  call "transfer_weth" {
+    chain = "mainnet"
+    call  = weth_eth::transfer(param.recipient, param.amount)
   }
 }
 
@@ -68,6 +82,20 @@ template "wrap_base" {
   call "deposit_weth" {
     chain = "base"
     call  = weth_base::deposit()
+    value = param.amount
+  }
+}
+
+template "wrap_and_transfer_base" {
+  call "deposit_weth" {
+    chain = "base"
+    call  = weth_base::deposit()
+    value = param.amount
+  }
+
+  call "transfer_weth" {
+    chain = "base"
+    call  = weth_base::transfer(param.recipient, param.amount)
   }
 }
 
@@ -75,5 +103,17 @@ template "unwrap_base" {
   call "withdraw_weth" {
     chain = "base"
     call  = weth_base::withdraw(param.amount)
+  }
+}
+
+template "wrap_and_transfer_at" {
+  use "inner" {
+    template = "erc20_wrap.wrap_and_transfer"
+    params = {
+      chain        = param.chain
+      weth_address = param.weth_address
+      amount       = param.amount
+      recipient    = param.recipient
+    }
   }
 }

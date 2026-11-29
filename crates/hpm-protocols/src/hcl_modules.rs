@@ -21,7 +21,10 @@ use std::path::{Component, Path, PathBuf};
 
 use alloy_primitives::Address;
 use hpm_domain::{Chain, ContractId, Severity};
-use hpm_hcl::{CompileMode, CompileOptions, CompileOutcome, CompiledProgram, compile_str};
+use hpm_hcl::{
+    CompileMode, CompileOptions, CompileOutcome, CompiledProgram, ModuleResolutionPolicy,
+    compile_str, extract_module_import_sources,
+};
 use hpm_registry::ContractRegistry;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -132,16 +135,8 @@ impl ProtocolModuleRegistry {
     /// Returns [`ProtocolError::ProtocolModuleIo`], [`ProtocolError::ProtocolManifestParse`],
     /// [`ProtocolError::ProtocolModuleHashMismatch`], or [`ProtocolError::ProtocolModuleCycle`].
     pub fn load_from_workspace(workspace_root: &Path) -> Result<Self, ProtocolError> {
-        let protocols_dir = workspace_root.join("protocols");
-        reject_symlink(&protocols_dir)?;
-
-        let manifest_path = protocols_dir.join("manifest.toml");
-        reject_symlink(&manifest_path)?;
-
         let manifest_raw =
-            fs::read_to_string(&manifest_path).map_err(|err| ProtocolError::ProtocolModuleIo {
-                detail: format!("failed to read {}: {err}", manifest_path.display()),
-            })?;
+            read_confined_regular_file_utf8(workspace_root, "protocols/manifest.toml")?;
 
         let parsed: RawProtocolsManifest =
             toml::from_str(&manifest_raw).map_err(|err| ProtocolError::ProtocolManifestParse {
@@ -191,12 +186,7 @@ impl ProtocolModuleRegistry {
                 });
             }
 
-            let abs_path = workspace_root.join(&entry.path);
-            reject_symlink(&abs_path)?;
-            let source_text =
-                fs::read_to_string(&abs_path).map_err(|err| ProtocolError::ProtocolModuleIo {
-                    detail: format!("failed to read module '{}': {err}", entry.path),
-                })?;
+            let source_text = read_confined_regular_file_utf8(workspace_root, entry.path.as_str())?;
 
             let actual_sha = sha256_hex(source_text.as_bytes());
             if !actual_sha.eq_ignore_ascii_case(entry.sha256.as_str()) {
@@ -206,6 +196,8 @@ impl ProtocolModuleRegistry {
                     actual: actual_sha,
                 });
             }
+
+            validate_ast_import_edges_match_manifest(&entry, source_text.as_str())?;
 
             let path_key = String::from(entry.path.as_str());
             sources.insert(String::from(entry.path.as_str()), source_text);
@@ -241,13 +233,21 @@ impl ProtocolModuleRegistry {
         let digest = sha256_hex(source.as_bytes());
         let pinned = format!("sha256:{digest}");
 
+        let mut depends_on: Vec<String> = Vec::new();
+        if let Ok(imports) = extract_module_import_sources(path, source) {
+            for imp in imports {
+                if !depends_on.iter().any(|d| d == &imp) {
+                    depends_on.push(imp);
+                }
+            }
+        }
         let entry = ProtocolModuleEntry {
             id: format!("custom_{}", path.replace(['/', '.'], "_")),
             kind: ProtocolModuleKind::Protocol,
             path: String::from(path),
             version: String::from("0.0.0-custom"),
             sha256: digest,
-            depends_on: Vec::new(),
+            depends_on,
             protocols: Vec::new(),
         };
         self.sources
@@ -302,6 +302,7 @@ impl ProtocolModuleRegistry {
         }
         CompileOptions {
             mode,
+            module_resolution: ModuleResolutionPolicy::RegistryOnly,
             contracts_dir: self.contracts_dir.as_deref().map(PathBuf::from),
             modules,
             ..CompileOptions::default()
@@ -390,6 +391,7 @@ impl ProtocolModuleRegistry {
                     actual: actual_sha,
                 });
             }
+            validate_ast_import_edges_match_manifest(entry, src.as_str())?;
 
             let compiled = self.compile_module(path.as_str(), registry)?;
             for expected_slug in &entry.protocols {
@@ -472,13 +474,91 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(digest)
 }
 
-fn reject_symlink(path: &Path) -> Result<(), ProtocolError> {
-    let meta = fs::symlink_metadata(path).map_err(|err| ProtocolError::ProtocolModuleIo {
-        detail: format!("failed to stat {}: {err}", path.display()),
-    })?;
-    if meta.file_type().is_symlink() {
+fn read_confined_regular_file_utf8(
+    workspace_root: &Path,
+    rel: &str,
+) -> Result<String, ProtocolError> {
+    validate_rel_module_path(rel)?;
+    let root_meta =
+        fs::symlink_metadata(workspace_root).map_err(|err| ProtocolError::ProtocolModuleIo {
+            detail: format!("failed to stat {}: {err}", workspace_root.display()),
+        })?;
+    if root_meta.file_type().is_symlink() {
         return Err(ProtocolError::ProtocolModuleIo {
-            detail: format!("symlinks are forbidden in protocols/: {}", path.display()),
+            detail: format!(
+                "symlink workspace root forbidden: {}",
+                workspace_root.display()
+            ),
+        });
+    }
+
+    let components: Vec<&std::ffi::OsStr> = Path::new(rel)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(seg) => Some(seg),
+            _ => None,
+        })
+        .collect();
+    let mut cur = PathBuf::from(workspace_root);
+    for (idx, seg) in components.iter().enumerate() {
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur).map_err(|err| ProtocolError::ProtocolModuleIo {
+            detail: format!("failed to stat {}: {err}", cur.display()),
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(ProtocolError::ProtocolModuleIo {
+                detail: format!(
+                    "symlink path component forbidden in protocols/: {}",
+                    cur.display()
+                ),
+            });
+        }
+        let is_last = idx.saturating_add(1) == components.len();
+        if is_last {
+            if !meta.file_type().is_file() {
+                return Err(ProtocolError::ProtocolModuleIo {
+                    detail: format!("protocol module path '{rel}' is not a regular file"),
+                });
+            }
+        } else if !meta.file_type().is_dir() {
+            return Err(ProtocolError::ProtocolModuleIo {
+                detail: format!("intermediate component in '{rel}' is not a directory"),
+            });
+        }
+    }
+
+    fs::read_to_string(&cur).map_err(|err| ProtocolError::ProtocolModuleIo {
+        detail: format!("failed to read '{rel}': {err}"),
+    })
+}
+
+fn validate_ast_import_edges_match_manifest(
+    entry: &ProtocolModuleEntry,
+    source_text: &str,
+) -> Result<(), ProtocolError> {
+    let actual_vec =
+        extract_module_import_sources(entry.path.as_str(), source_text).map_err(|detail| {
+            ProtocolError::ProtocolManifestParse {
+                detail: format!(
+                    "failed extracting module imports for '{}': {detail}",
+                    entry.path
+                ),
+            }
+        })?;
+    let mut actual_set: BTreeSet<&str> = BTreeSet::new();
+    for imp in &actual_vec {
+        actual_set.insert(imp.as_str());
+    }
+    let mut declared_set: BTreeSet<&str> = BTreeSet::new();
+    for dep in &entry.depends_on {
+        declared_set.insert(dep.as_str());
+    }
+    if actual_set != declared_set {
+        return Err(ProtocolError::ProtocolManifestParse {
+            detail: format!(
+                "module '{}' actual HCL `module` imports {actual_set:?} do not match manifest.toml `depends_on` {declared_set:?}",
+                entry.path
+            ),
         });
     }
     Ok(())
