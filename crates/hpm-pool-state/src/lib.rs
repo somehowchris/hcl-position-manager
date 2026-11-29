@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 //! High-performance, zero-RPC pool state snapshots: dense `TokenId`/`PoolId` interning,
 //! Compressed Sparse Row (CSR) token-pool incidence hypergraph, protocol-partitioned
 //! Structure-of-Arrays (`SoA`) buffers for 9 `DeFi` pool families, sparse initialized-tick pages,

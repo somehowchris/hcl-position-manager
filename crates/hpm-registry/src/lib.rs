@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 //! Content-addressed contract registry (`contracts/manifest.toml`), SHA-256 ABI integrity
 //! loader, and deterministic live bytecode + 6-kind proxy verification engine.
 //!

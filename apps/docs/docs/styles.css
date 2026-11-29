@@ -1,0 +1,289 @@
+/* Glacier Ledger ("Firn & Ice") visual alignment for Vocs docs */
+:root {
+  --hpm-glacial-border: #d5dbe2;
+  --hpm-glacial-surface: #f2f1ec;
+  --hpm-glacial-ink: #13202b;
+  --hpm-glacial-accent: #0b688a;
+}
+
+.dark {
+  --hpm-glacial-border: #23303f;
+  --hpm-glacial-surface: #141c25;
+  --hpm-glacial-ink: #eaf1f6;
+  --hpm-glacial-accent: #5bc4e4;
+}
+
+.hpm-rustdoc-link {
+  color: var(--hpm-glacial-accent);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.hpm-badge-supported {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  background: rgba(11, 104, 138, 0.12);
+  color: #0b688a;
+  border: 1px solid rgba(11, 104, 138, 0.28);
+}
+
+.dark .hpm-badge-supported {
+  background: rgba(91, 196, 228, 0.14);
+  color: #7bd3ef;
+  border-color: rgba(91, 196, 228, 0.34);
+}
+
+.hpm-badge-roadmap {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  background: rgba(176, 109, 17, 0.14);
+  color: #8a5100;
+  border: 1px solid rgba(176, 109, 17, 0.32);
+}
+
+.dark .hpm-badge-roadmap {
+  background: rgba(235, 179, 77, 0.15);
+  color: #f3c46b;
+  border-color: rgba(235, 179, 77, 0.34);
+}
+
+.hpm-screenshot-figure {
+  margin: 20px 0;
+  padding: 12px;
+  border: 1px solid var(--hpm-glacial-border);
+  border-radius: 10px;
+  background: var(--hpm-glacial-surface);
+}
+
+.hpm-screenshot-figure img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 6px;
+  border: 1px solid var(--hpm-glacial-border);
+}
+
+.hpm-screenshot-figure figcaption {
+  margin-top: 8px;
+  font-size: 13px;
+  opacity: 0.85;
+}
+
+/* Tabular financial legibility in documentation tables & terminal blocks */
+table {
+  font-variant-numeric: tabular-nums;
+  max-width: 100%;
+}
+
+table code {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@media (max-width: 640px) {
+  table td,
+  table th {
+    padding: 8px 6px;
+    font-size: 13px;
+  }
+}
+
+/* Keep Ondine/Mermaid diagrams legible on narrow viewports with local horizontal scroll */
+.ondine-diagram {
+  display: block !important;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  max-width: 100%;
+}
+
+.ondine-diagram svg.ondine {
+  display: block;
+  margin: 0 auto;
+  min-width: 560px;
+  height: auto;
+}
+
+pre {
+  overflow-x: auto;
+}
+
+pre code {
+  font-variant-numeric: tabular-nums;
+  font-size: 12.5px;
+}
+
+/* Glacier Ledger Editorial Landing Hero */
+.hpm-hero {
+  margin: 8px 0 36px;
+  padding: 36px 32px;
+  border-radius: 12px;
+  border: 1px solid var(--hpm-glacial-border);
+  background: linear-gradient(155deg, rgba(11, 104, 138, 0.06) 0%, var(--hpm-glacial-surface) 60%);
+}
+
+.dark .hpm-hero {
+  background: linear-gradient(155deg, rgba(91, 196, 228, 0.09) 0%, var(--hpm-glacial-surface) 65%);
+}
+
+.hpm-hero code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.86em;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(11, 104, 138, 0.11);
+  border: 1px solid rgba(11, 104, 138, 0.22);
+  color: var(--hpm-glacial-accent);
+  white-space: nowrap;
+}
+
+.dark .hpm-hero code {
+  background: rgba(91, 196, 228, 0.13);
+  border-color: rgba(91, 196, 228, 0.28);
+}
+
+.hpm-hero-title code {
+  font-size: 0.62em;
+  vertical-align: middle;
+  margin-left: 6px;
+}
+
+/* Responsive Glacier Pipeline Stepper */
+.hpm-pipeline {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  list-style: none;
+  margin: 18px 0 32px !important;
+  padding: 0 !important;
+}
+
+.hpm-pipeline-step {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0 !important;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--hpm-glacial-border);
+  background: var(--hpm-glacial-surface);
+}
+
+.hpm-pipeline-num {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--hpm-glacial-accent);
+}
+
+.hpm-pipeline-title {
+  font-size: 14px;
+  line-height: 1.3;
+  color: var(--hpm-glacial-ink);
+}
+
+.hpm-pipeline-detail {
+  font-size: 12.5px;
+  line-height: 1.45;
+  opacity: 0.82;
+}
+
+@media (max-width: 900px) {
+  .hpm-pipeline {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .hpm-pipeline {
+    grid-template-columns: 1fr;
+  }
+}
+
+.hpm-hero-eyebrow {
+  margin: 0 0 10px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: var(--hpm-glacial-accent);
+}
+
+.hpm-hero-title {
+  margin: 0 0 8px !important;
+  font-size: clamp(2rem, 4vw, 2.75rem) !important;
+  line-height: 1.15 !important;
+  letter-spacing: -0.02em;
+}
+
+.hpm-hero-tagline {
+  margin: 0 0 14px;
+  font-size: 1.15rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  opacity: 0.9;
+}
+
+.hpm-hero-desc {
+  margin: 0 0 24px;
+  max-width: 68ch;
+  font-size: 1rem;
+  line-height: 1.65;
+  opacity: 0.88;
+}
+
+.hpm-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.hpm-btn-primary,
+.hpm-btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  padding: 9px 16px;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none !important;
+  transition: opacity 0.15s ease, border-color 0.15s ease;
+}
+
+.hpm-btn-primary {
+  background: #0b688a;
+  color: #ffffff !important;
+  border: 1px solid #0b688a;
+}
+
+.dark .hpm-btn-primary {
+  background: #5bc4e4;
+  color: #0b141c !important;
+  border-color: #5bc4e4;
+}
+
+.hpm-btn-secondary {
+  background: transparent;
+  color: var(--hpm-glacial-ink) !important;
+  border: 1px solid var(--hpm-glacial-border);
+}
+
+.hpm-btn-primary:hover,
+.hpm-btn-secondary:hover {
+  opacity: 0.88;
+  border-color: var(--hpm-glacial-accent);
+}
+
+@media (max-width: 640px) {
+  .hpm-hero {
+    padding: 24px 18px;
+  }
+}

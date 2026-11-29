@@ -1,0 +1,31 @@
+---
+title: hpm-execution-ir
+description: Public API summary, workspace dependencies, and Rustdoc entrypoint for hpm-execution-ir.
+---
+
+import { RustdocLink } from '../../../../src/components/RustdocLink'
+
+# `hpm-execution-ir`
+
+Typed SSA Execution IR, arena-backed `ActionGraph` with custody/entitlement/resource effects, `BackendCapFlags`, `LoweredBundle` envelopes, and strictly separated `ProgramId` vs. `ExecutionId` BLAKE3 commitments.
+
+- **Version:** `0.1.0`
+- **First-party `pub trait`s:** `0` (strict zero-`dyn`)
+- **Public API items:** `18` structs · `9` enums · `1` functions · `0` constants
+- **Rustdoc API:** <RustdocLink crate="hpm_execution_ir">Open `hpm-execution-ir` in Rustdoc →</RustdocLink>
+
+## Workspace Dependencies
+
+- [`hpm-domain`](/reference/crates/hpm-domain)
+
+## Key Public Structs
+
+`ActionGraph` · `BackendCapFlags` · `BackendCapabilities` · `CustodyDomain` · `IrEdge` · `IrNode` · `IrValue` · `LoweredBundle` · `Multicall3Call` · `NodeId` · `PostConditionCommitment` · `ProgramIr` · `RawCallTx` · `ResourceAccess` · `SealedCodePin` · `SealedDiamondFacetPin` · `SealedTxEnvelope` · `ValueId`
+
+## Key Public Enums
+
+`AccessMode` · `DebtDirection` · `EntitlementEffect` · `IrError` · `IrOp` · `IrType` · `LoweredPayload` · `ResourceKey` · `SealedProxyExpectation`
+
+## Key Public Functions
+
+`backend_capabilities`

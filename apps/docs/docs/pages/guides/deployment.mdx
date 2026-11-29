@@ -1,0 +1,42 @@
+---
+title: Deployment & eRPC Quorum
+description: Hardened rootless Docker images, Helm 1.0.0 chart, Kubernetes PodSecurity restricted manifests, Terraform workflow, and 2-of-2 / 2-of-3 eRPC consensus.
+---
+
+# Deployment & eRPC Quorum (`infra/`)
+
+HPM ships hardened, digest-pinned container and Kubernetes infrastructure enforcing **RPC-only egress**, **PodSecurity `restricted`**, and **fail-closed multi-upstream eRPC consensus**.
+
+## Container Images (`infra/docker/`)
+
+- **`infra/docker/Dockerfile.hpm-api`** & **`infra/docker/Dockerfile.web`**: multi-stage builds with immutable `@sha256:` base digests, non-root `UID 65532:65532`, read-only root filesystem, explicit allowlist `.dockerignore`, and container `HEALTHCHECK`.
+
+## eRPC `0.5.0` True Default-Deny & Quorum (`infra/erpc/erpc.yaml`)
+
+All 4 eRPC configurations (Docker Compose, static Kubernetes, default Helm, Minikube Helm) are enforced in CI by a recursive-descent `WildcardMatch` validator:
+
+1. **True Default-Deny (`TM-15`):** `upstreamDefaults.ignoreMethods` MUST include `"*"` alongside forbidden signing/debug/admin namespaces (`eth_sendTransaction`, `eth_sign*`, `personal_*`, `debug_*`, `admin_*`, `anvil_*`, `hardhat_*`), paired with an explicit 21-method literal-only `allowMethods` whitelist (`^[A-Za-z0-9_]+$`).
+2. **Fail-Closed Consensus Quorum:** Every network enforces `maxParticipants >= 2`, `agreementThreshold >= 2`, `disputeBehavior: "returnError"`, and `lowParticipantsBehavior: "returnError"` across all **7 critical state methods** (`eth_getCode`, `eth_getStorageAt`, `eth_getBlockByHash`, `eth_getTransactionReceipt`, `eth_getTransactionCount`, `eth_getLogs`, `eth_call`) and all **4 finalities** (`realtime`, `unfinalized`, `finalized`, `unknown`).
+3. **Anti-Aliasing:** No two upstreams in the same network may alias the same Kubernetes Service host or loopback endpoint. In Minikube smoke mode (`values-minikube.yaml`), two independent single-replica Anvil Deployments (`anvil-smoke-a` and `anvil-smoke-b`) provide genuine 2-of-2 quorum with verified `ErrConsensusDispute` and `ErrConsensusLowParticipants` fail-closed behavior.
+
+```bash
+# Run local eRPC proxy via Docker Compose
+docker compose -f infra/erpc/docker-compose.erpc.yml up -d
+```
+
+## Kubernetes Helm Chart (`infra/helm/hpm-stack/`) & Static Manifests (`infra/k8s/base/`)
+
+- **Zero Predictable Default Secrets:** `auth.createSecret` defaults to `false` (referencing pre-provisioned `existingSecret: "hpm-session"`); setting `auth.createSecret=true` without an explicit `>= 32`-char token fails Helm template rendering.
+- **Zero Default External Egress:** `erpc.egressAllowedCidrs` defaults to `[]` (no `0.0.0.0/0` TCP-443 egress in default NetworkPolicies).
+- **PodSecurity `restricted`:** `runAsNonRoot: true`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`.
+
+```bash
+# Validate chart and manifests locally
+helm lint --strict infra/helm/hpm-stack
+helm template hpm infra/helm/hpm-stack -f infra/helm/hpm-stack/values-minikube.yaml | kubeconform -strict -summary
+```
+
+## Terraform (`infra/terraform/`) & Minikube Smoke (`scripts/minikube-e2e-smoke.sh`)
+
+- **Terraform:** Requires an explicit validated `kube_context`, generates a CSPRNG session token (or validates a `>= 32`-char supplied token), and follows a strict saved-plan workflow (`terraform plan -out=tfplan && terraform apply tfplan`).
+- **Minikube E2E Smoke:** `scripts/minikube-e2e-smoke.sh` performs a strictly tri-state fail-closed profile lookup (aborting on lookup error, invalid JSON, or pre-existing profile unless `--allow-existing` is passed) and only marks `CREATED_PROFILE=1` after `minikube start` succeeds.

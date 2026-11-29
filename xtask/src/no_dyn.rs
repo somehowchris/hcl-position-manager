@@ -150,6 +150,11 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
         collect_rs_files(&cli_dir, &mut rs_files)?;
     }
 
+    let examples_dir = workspace_root.join("examples").join("rust");
+    if examples_dir.exists() {
+        collect_rs_files(&examples_dir, &mut rs_files)?;
+    }
+
     rs_files.sort();
     let mut all_violations = Vec::new();
     for file in &rs_files {
@@ -168,7 +173,7 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     }
 
     Ok(format!(
-        "no-dyn PASS: scanned {} first-party Rust source files across crates/hpm-* and bins/hpm-cli (0 dyn / 0 Any / 0 downcasts)",
+        "no-dyn PASS: scanned {} first-party Rust source files across crates/hpm-*, bins/hpm-cli, and examples/rust (0 dyn / 0 Any / 0 downcasts)",
         rs_files.len()
     ))
 }

@@ -1,0 +1,31 @@
+---
+title: hpm-registry
+description: Public API summary, workspace dependencies, and Rustdoc entrypoint for hpm-registry.
+---
+
+import { RustdocLink } from '../../../../src/components/RustdocLink'
+
+# `hpm-registry`
+
+Content-addressed onchain contract registry (`contracts/manifest.toml`), SHA-256 ABI integrity loader, and deterministic bytecode + 6-kind proxy verification engine.
+
+- **Version:** `0.1.0`
+- **First-party `pub trait`s:** `0` (strict zero-`dyn`)
+- **Public API items:** `9` structs · `5` enums · `9` functions · `7` constants
+- **Rustdoc API:** <RustdocLink crate="hpm_registry">Open `hpm-registry` in Rustdoc →</RustdocLink>
+
+## Workspace Dependencies
+
+- [`hpm-domain`](/reference/crates/hpm-domain)
+
+## Key Public Structs
+
+`ContractEntry` · `ContractRegistry` · `DiamondFacetPin` · `LiveContractObservation` · `LiveVerificationReceipt` · `ManifestFile` · `ObservedDiamondFacet` · `StandardEntry` · `VerifiedContract`
+
+## Key Public Enums
+
+`ContractRef` · `MutableProxyPolicy` · `ProxyKind` · `ProxyVerificationMode` · `RegistryError`
+
+## Key Public Functions
+
+`eip7702_designator_bytes` · `eip7702_designator_codehash` · `extract_eip1167_clone_target` · `extract_eip7702_delegate` · `is_empty_or_zero_codehash` · `scan_evm_bytecode_for_selfdestruct` · `verify_beacon_runtime_bytecode` · `verify_eip7702_designator_bytes` · `verify_live_contract`

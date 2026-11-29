@@ -1,0 +1,51 @@
+---
+title: Agent Quickstart & Machine Endpoints
+description: Token-budgeted llms.txt task router, topic shards, 1:1 clean .md mirrors, JSON schemas, and repo-local AGENTS.md parity.
+---
+
+import { StaticAssetLink } from '../../../src/components/RustdocLink'
+
+# Agent Quickstart & Machine Endpoints
+
+This documentation site is engineered **agent-first**: every HTML page has a clean raw Markdown mirror with pre-expanded code snippets, and structured registries are served directly as static JSON.
+
+## Token-Budgeted `llms*.txt` Hierarchy
+
+| Endpoint | Purpose | Token Budget |
+| :--- | :--- | :--- |
+| <StaticAssetLink path="/llms.txt">`/llms.txt`</StaticAssetLink> | `llmstxt.org`-compliant entry router with core invariants & task-routing table | **Hard CI cap `<= 4,000` tokens** |
+| <StaticAssetLink path="/llms-cli.txt">`/llms-cli.txt`</StaticAssetLink> | Topic shard: Getting Started, CLI Operator Guide, Glacier Web UI, Deployment & CLI Reference | Focused (~10–25k tok) |
+| <StaticAssetLink path="/llms-hcl.txt">`/llms-hcl.txt`</StaticAssetLink> | Topic shard: HCL Language, Compiler, 19 Builtins & 56 Diagnostics | Focused (~10–20k tok) |
+| <StaticAssetLink path="/llms-protocols.txt">`/llms-protocols.txt`</StaticAssetLink> | Topic shard: ADR-025 Protocols, Custom Authoring, Remote Git HCL & 118 Contracts | Focused (~15–35k tok) |
+| <StaticAssetLink path="/llms-crates.txt">`/llms-crates.txt`</StaticAssetLink> | Topic shard: Rust Crates SDK, 6 Compiled Examples & 19-Crate Reference | Focused (~10–25k tok) |
+| <StaticAssetLink path="/llms-full.txt">`/llms-full.txt`</StaticAssetLink> | Complete concatenated site corpus (prefer shards above to preserve context window) | Full corpus |
+
+## 1:1 Raw Markdown Mirrors (`.md`)
+
+Every HTML page `<BASE_PATH>/<route>` is mirrored at `<BASE_PATH>/<route>.md` (HTTP `200 OK`) with:
+- Zero JSX wrapper tags (`<RustdocLink>` serialized to plain Markdown links)
+- All source-file snippet includes (Rust SDK examples & golden CLI outputs) pre-expanded verbatim (`0` unexpanded include directives)
+- Auto-injected `<link rel="alternate" type="text/markdown">` in every HTML `<head>`
+
+Example fetches (append `.md` to any HTML route):
+- `https://somehowchris.github.io/hcl-position-manager/guides/cli.md`
+- `https://somehowchris.github.io/hcl-position-manager/guides/custom-protocol.md`
+- `https://somehowchris.github.io/hcl-position-manager/guides/rust-sdk.md`
+- `https://somehowchris.github.io/hcl-position-manager/reference/cli/simulate.md`
+
+## Canonical JSON Data & Schemas
+
+| Endpoint | Contents | Source of Truth |
+| :--- | :--- | :--- |
+| <StaticAssetLink path="/data/openapi.json">`/data/openapi.json`</StaticAssetLink> | Canonical OpenAPI 3.1.0 spec (18 routes, 71 schemas) | Byte-identical to `fixtures/ui/openapi.json` |
+| <StaticAssetLink path="/data/commands.json">`/data/commands.json`</StaticAssetLink> | Full `clap::CommandFactory` CLI tree, env vars, exit codes `0–7` | `bins/hpm-cli` |
+| <StaticAssetLink path="/data/crates-index.json">`/data/crates-index.json`</StaticAssetLink> | Compact `cargo metadata` + `syn 2.0` API index (~30 KB) | All 19 `crates/hpm-*` |
+| <StaticAssetLink path="/schemas/hcl.schema.json">`/schemas/hcl.schema.json`</StaticAssetLink> | JSON Schema 2020-12 for HCL blocks, 9 actions, 19 builtins | `crates/hpm-hcl` |
+| <StaticAssetLink path="/schemas/diagnostics.json">`/schemas/diagnostics.json`</StaticAssetLink> | All 56 `DiagCode` entries (`code`, `severity`, `category`, `summary`) | `crates/hpm-domain` |
+| <StaticAssetLink path="/schemas/protocols-catalog.json">`/schemas/protocols-catalog.json`</StaticAssetLink> | 35 ADR-025 modules, 58 protocols, 130 bindings, SHA-256 pins | `protocols/manifest.toml` |
+| <StaticAssetLink path="/schemas/contracts-manifest.json">`/schemas/contracts-manifest.json`</StaticAssetLink> | 118 RPC-verified contracts & 80 SHA-256 ABIs | Byte-identical to `contracts/manifest.json` |
+| <StaticAssetLink path="/docs-manifest.json">`/docs-manifest.json`</StaticAssetLink> | Complete deployed inventory (`url`, `kind`, `sha256`, `bytes`, `approx_tokens`, `git_sha`) | Stage 3 `xtask docs assemble` |
+
+## Repo-Local Agent Parity (`AGENTS.md`)
+
+Coding agents working directly inside a local Git checkout should start with root `AGENTS.md`, which points to the exact same canonical code sources, verification gates (`cargo xtask docs check`), and security invariants.

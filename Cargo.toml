@@ -22,8 +22,9 @@ members = [
     "crates/hpm-runtime",
     "crates/hpm-api",
     "crates/hpm-fork-proofs",
-    # CLI & automation
+    # CLI, SDK examples & automation
     "bins/hpm-cli",
+    "examples/rust",
     "xtask",
 ]
 
@@ -109,7 +110,7 @@ clarabel = { version = "0.11.1", default-features = false }
 tokio = { version = "1.48", default-features = false, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "net", "io-util", "signal"] }
 
 # === CLI, API & Tooling ===
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.5", features = ["derive", "env"] }
 miette = { version = "7.6", features = ["fancy"] }
 proc-macro2 = "1.0"
 syn = { version = "2.0", features = ["full", "visit"] }

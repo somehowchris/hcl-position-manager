@@ -1,0 +1,563 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "async_strategies": [
+    "parallel_pre_async",
+    "sequential_source_first"
+  ],
+  "blocks": [
+    {
+      "allowed_attrs": [
+        "schema_version",
+        "default_backend",
+        "async_strategy",
+        "base_currency",
+        "owner",
+        "mandate"
+      ],
+      "category": "top_level",
+      "kind": "workspace",
+      "summary": "Portfolio-wide execution defaults (alias: `portfolio`)."
+    },
+    {
+      "allowed_attrs": [
+        "source",
+        "version",
+        "sha256",
+        "params"
+      ],
+      "category": "top_level",
+      "kind": "module",
+      "summary": "Content-addressed protocol or template module import verified by SHA-256."
+    },
+    {
+      "allowed_attrs": [
+        "type",
+        "default",
+        "description"
+      ],
+      "category": "top_level",
+      "kind": "input",
+      "summary": "Typed strategy input parameter (alias: `var`)."
+    },
+    {
+      "allowed_attrs": [],
+      "category": "top_level",
+      "kind": "locals",
+      "summary": "Stage-0 pure constant bindings evaluated at compile time."
+    },
+    {
+      "allowed_attrs": [
+        "chain",
+        "native",
+        "address",
+        "decimals",
+        "symbol",
+        "receipt_standard"
+      ],
+      "category": "top_level",
+      "kind": "asset",
+      "summary": "Typed chain-qualified ERC-20 or native asset declaration."
+    },
+    {
+      "allowed_attrs": [
+        "chain",
+        "address",
+        "abi_json",
+        "abi_file",
+        "abi_sha256",
+        "codehash",
+        "proxy_mode",
+        "proxy_kind",
+        "expected_impl_codehash",
+        "expected_delegate_codehash",
+        "runtime_bytecode",
+        "runtime_bytecode_file",
+        "signatures",
+        "allow_raw_calldata",
+        "verified_hash",
+        "registry_ref",
+        "registry_id"
+      ],
+      "category": "top_level",
+      "kind": "contract",
+      "summary": "Pinned onchain contract binding (Mode A JsonAbi, Mode B RawBytecode, or Mode C VerifiedHash)."
+    },
+    {
+      "allowed_attrs": [
+        "selector",
+        "address",
+        "codehash"
+      ],
+      "category": "nested",
+      "kind": "facet",
+      "summary": "EIP-2535 Diamond facet selector and implementation codehash inside a `contract` block."
+    },
+    {
+      "allowed_attrs": [
+        "archetype",
+        "chains",
+        "receipt_standard",
+        "yield_kinds",
+        "depends_on",
+        "requires_fungible_input",
+        "display_name",
+        "version"
+      ],
+      "category": "top_level",
+      "kind": "protocol",
+      "summary": "Declarative protocol archetype, supported chains, receipt standard, and yield classification."
+    },
+    {
+      "allowed_attrs": [
+        "factories",
+        "events",
+        "probe_kind",
+        "registry_refs"
+      ],
+      "category": "nested",
+      "kind": "discovery",
+      "summary": "RPC-only pool/market discovery hints nested inside a `protocol` block."
+    },
+    {
+      "allowed_attrs": [
+        "chains",
+        "protocols",
+        "max_slippage_bps",
+        "max_drain_bps",
+        "mode",
+        "borrow",
+        "allow_raw_calldata",
+        "allow_metamorphic"
+      ],
+      "category": "top_level",
+      "kind": "risk_mandate",
+      "summary": "Fail-closed execution guardrail (allowlisted chains/protocols, slippage, drain cap, borrow authority)."
+    },
+    {
+      "allowed_attrs": [
+        "target_bps",
+        "tolerance_bps",
+        "intermediate_floor_bps",
+        "borrow",
+        "borrow_cap"
+      ],
+      "category": "nested",
+      "kind": "health",
+      "summary": "Lending health-factor band and borrow cap nested inside a `risk_mandate` or `position`."
+    },
+    {
+      "allowed_attrs": [
+        "chain",
+        "call",
+        "max_staleness_blocks",
+        "snapshot_id"
+      ],
+      "category": "top_level",
+      "kind": "read",
+      "summary": "Stage-1 offchain snapshot `view`/`pure` RPC read."
+    },
+    {
+      "allowed_attrs": [
+        "parent",
+        "chain",
+        "owner",
+        "protocol",
+        "underlying_proto",
+        "base_currency",
+        "layer_kind",
+        "receipt_standard",
+        "receipt_asset",
+        "pool_address",
+        "yield_sources",
+        "incentives",
+        "market"
+      ],
+      "category": "top_level",
+      "kind": "position",
+      "summary": "Declarative DeFi position node supporting nested receipt-standard composition."
+    },
+    {
+      "allowed_attrs": [],
+      "category": "top_level",
+      "kind": "template",
+      "summary": "Reusable bounded HCL strategy fragment instantiated via `use`."
+    },
+    {
+      "allowed_attrs": [],
+      "category": "top_level",
+      "kind": "use",
+      "summary": "Instantiates a declared `template` with explicit parameter bindings."
+    },
+    {
+      "allowed_attrs": [
+        "value",
+        "base_currency",
+        "description"
+      ],
+      "category": "top_level",
+      "kind": "output",
+      "summary": "Named strategy output exported in plan/simulation reports."
+    },
+    {
+      "allowed_attrs": [
+        "position",
+        "protocol",
+        "market",
+        "chain",
+        "assets",
+        "amount",
+        "asset",
+        "mode",
+        "min_shares",
+        "slippage_bps",
+        "deadline_secs",
+        "backend",
+        "atomic_batch",
+        "batch",
+        "mandate",
+        "when"
+      ],
+      "category": "action",
+      "kind": "deposit",
+      "summary": "Supply liquidity or collateral into a target position."
+    },
+    {
+      "allowed_attrs": [
+        "position",
+        "chain",
+        "params",
+        "tick_lower",
+        "tick_upper",
+        "rebalance_mode",
+        "max_slippage_bps",
+        "collect_fees",
+        "compound",
+        "backend",
+        "atomic_batch",
+        "batch",
+        "mandate",
+        "when"
+      ],
+      "category": "action",
+      "kind": "update",
+      "summary": "Rebalance ticks, compound rewards, or update position parameters."
+    },
+    {
+      "allowed_attrs": [
+        "position",
+        "chain",
+        "mode",
+        "amount",
+        "shares",
+        "percent_bps",
+        "min_amounts_out",
+        "unwind_to_base",
+        "claim_rewards",
+        "backend",
+        "atomic_batch",
+        "batch",
+        "mandate",
+        "when"
+      ],
+      "category": "action",
+      "kind": "withdraw",
+      "summary": "Redeem shares or unwind a position back toward underlying/base assets."
+    },
+    {
+      "allowed_attrs": [
+        "chain",
+        "asset_in",
+        "asset_out",
+        "amount_in",
+        "amount_out",
+        "router",
+        "max_slippage_bps",
+        "max_hops",
+        "gas_aware",
+        "recipient",
+        "backend",
+        "atomic_batch",
+        "batch",
+        "mandate",
+        "when"
+      ],
+      "category": "action",
+      "kind": "swap",
+      "summary": "Swap between assets via HPM's local convex multi-hop router (or opt-in verified external quote)."
+    },
+    {
+      "allowed_attrs": [
+        "position",
+        "protocol",
+        "gauge",
+        "chain",
+        "asset",
+        "reward_asset",
+        "reward_assets",
+        "recipient",
+        "auto_swap_to_base",
+        "backend",
+        "atomic_batch",
+        "batch",
+        "mandate",
+        "when"
+      ],
+      "category": "action",
+      "kind": "claim",
+      "summary": "Claim protocol incentives/gauge rewards with optional base-currency sweep."
+    },
+    {
+      "allowed_attrs": [
+        "protocol",
+        "market",
+        "chain",
+        "asset",
+        "amount",
+        "account_scope",
+        "interest_rate_mode",
+        "target_health_band",
+        "mandate",
+        "backend",
+        "atomic_batch",
+        "batch",
+        "when"
+      ],
+      "category": "action",
+      "kind": "borrow",
+      "summary": "Borrow debt asset subject to `RiskMandate` borrow authority and health band."
+    },
+    {
+      "allowed_attrs": [
+        "protocol",
+        "market",
+        "chain",
+        "asset",
+        "amount",
+        "full",
+        "account_scope",
+        "use_collateral",
+        "mandate",
+        "backend",
+        "atomic_batch",
+        "batch",
+        "when"
+      ],
+      "category": "action",
+      "kind": "repay",
+      "summary": "Repay active debt balance partially or in full."
+    },
+    {
+      "allowed_attrs": [
+        "source_chain",
+        "dest_chain",
+        "asset_in",
+        "asset_out",
+        "amount",
+        "protocol",
+        "bridge_policy",
+        "async_strategy",
+        "max_fee_bps",
+        "timeout_secs",
+        "recipient",
+        "backend",
+        "atomic_batch",
+        "batch",
+        "mandate",
+        "when"
+      ],
+      "category": "action",
+      "kind": "bridge",
+      "summary": "Cross-chain asset transfer introducing an explicit `AsyncBoundary` saga checkpoint."
+    },
+    {
+      "allowed_attrs": [
+        "contract",
+        "chain",
+        "call",
+        "raw_data",
+        "data",
+        "value",
+        "call_type",
+        "mandate",
+        "backend",
+        "atomic_batch",
+        "batch",
+        "when"
+      ],
+      "category": "action",
+      "kind": "call",
+      "summary": "Explicit typed ABI contract call (`contract::fn(...)`) or policy-gated raw calldata call."
+    }
+  ],
+  "builtins": [
+    {
+      "name": "units",
+      "return_type": "Quantity<AssetId>",
+      "signature": "units(decimal_str: string, asset: AssetRef)",
+      "stage": "Stage 0 (Const)",
+      "summary": "Scales an exact decimal string to smallest integer units using asset decimals (zero floats, rejects excess precision)."
+    },
+    {
+      "name": "raw",
+      "return_type": "Uint256 | Quantity<AssetId>",
+      "signature": "raw(value: string | uint, asset?: AssetRef)",
+      "stage": "Stage 0 (Const)",
+      "summary": "Parses an exact decimal or 0x-hex integer into a U256 (or asset-tagged Quantity when asset is provided)."
+    },
+    {
+      "name": "bps",
+      "return_type": "Bps",
+      "signature": "bps(value: uint)",
+      "stage": "Stage 0 (Const)",
+      "summary": "Constructs a validated basis-point quantity in `0..=10_000`."
+    },
+    {
+      "name": "add",
+      "return_type": "Uint256 | Quantity",
+      "signature": "add(a: Uint256 | Quantity, b: Uint256 | Quantity)",
+      "stage": "Stage 0 (Const)",
+      "summary": "Checked 256-bit addition enforcing identical AssetId across Quantity operands."
+    },
+    {
+      "name": "sub",
+      "return_type": "Uint256 | Quantity",
+      "signature": "sub(a: Uint256 | Quantity, b: Uint256 | Quantity)",
+      "stage": "Stage 0 (Const)",
+      "summary": "Checked 256-bit subtraction failing closed on underflow or mismatched AssetId."
+    },
+    {
+      "name": "mul_div_down",
+      "return_type": "Uint256 | Quantity",
+      "signature": "mul_div_down(a: Uint256 | Quantity, b: Uint256, denom: Uint256)",
+      "stage": "Stage 0 (Const)",
+      "summary": "Full-precision 512-bit intermediate `floor(a * b / denom)` backed by `hpm-kernel`."
+    },
+    {
+      "name": "mul_div_up",
+      "return_type": "Uint256 | Quantity",
+      "signature": "mul_div_up(a: Uint256 | Quantity, b: Uint256, denom: Uint256)",
+      "stage": "Stage 0 (Const)",
+      "summary": "Full-precision 512-bit intermediate `ceil(a * b / denom)` backed by `hpm-kernel`."
+    },
+    {
+      "name": "apply_bps_down",
+      "return_type": "Uint256 | Quantity",
+      "signature": "apply_bps_down(amount: Uint256 | Quantity, rate: Bps | uint)",
+      "stage": "Stage 0 (Const)",
+      "summary": "Applies a basis-point multiplier rounded down (`floor(amount * bps / 10_000)`)."
+    },
+    {
+      "name": "apply_bps_up",
+      "return_type": "Uint256 | Quantity",
+      "signature": "apply_bps_up(amount: Uint256 | Quantity, rate: Bps | uint)",
+      "stage": "Stage 0 (Const)",
+      "summary": "Applies a basis-point multiplier rounded up (`ceil(amount * bps / 10_000)`)."
+    },
+    {
+      "name": "min",
+      "return_type": "Uint256 | Quantity",
+      "signature": "min(a: Uint256 | Quantity, b: Uint256 | Quantity)",
+      "stage": "Stage 0 (Const)",
+      "summary": "Returns the smaller operand while enforcing identical AssetId on Quantity values."
+    },
+    {
+      "name": "max",
+      "return_type": "Uint256 | Quantity",
+      "signature": "max(a: Uint256 | Quantity, b: Uint256 | Quantity)",
+      "stage": "Stage 0 (Const)",
+      "summary": "Returns the larger operand while enforcing identical AssetId on Quantity values."
+    },
+    {
+      "name": "address",
+      "return_type": "Address",
+      "signature": "address(hex_str: string)",
+      "stage": "Stage 0 (Const)",
+      "summary": "Parses and validates a 0x-prefixed 40-hex EIP-55 checksummed EVM address."
+    },
+    {
+      "name": "bytes",
+      "return_type": "Bytes",
+      "signature": "bytes(hex_str: string)",
+      "stage": "Stage 0 (Const)",
+      "summary": "Parses an even-length 0x-prefixed hex byte string."
+    },
+    {
+      "name": "bytes32",
+      "return_type": "Bytes32",
+      "signature": "bytes32(hex_str: string)",
+      "stage": "Stage 0 (Const)",
+      "summary": "Parses a fixed 32-byte 0x-prefixed hex word (codehash, pool id, or salt)."
+    },
+    {
+      "name": "tick",
+      "return_type": "Tick",
+      "signature": "tick(value: int)",
+      "stage": "Stage 0 (Const)",
+      "summary": "Validates a Uniswap v3 / Slipstream CLMM tick within `-887_272..=887_272`."
+    },
+    {
+      "name": "isqrt",
+      "return_type": "Uint256",
+      "signature": "isqrt(value: Uint256)",
+      "stage": "Stage 0 (Const)",
+      "summary": "Exact integer floor square root of a 256-bit unsigned integer."
+    },
+    {
+      "name": "compound_apy_bps",
+      "return_type": "Uint256",
+      "signature": "compound_apy_bps(principal, gross_apr_bps, swap_fee_bps, gas_cost_per_harvest, compounds_per_year)",
+      "stage": "Stage 0 (Const)",
+      "summary": "Integer-exact net effective APY in basis points after swap fee and per-harvest gas drag."
+    },
+    {
+      "name": "optimal_compound_cadence",
+      "return_type": "Map",
+      "signature": "optimal_compound_cadence(principal, apr_bps, gas_cost, swap_fee_bps)",
+      "stage": "Stage 0 (Const)",
+      "summary": "Computes net-yield-maximizing annual compounding cadence and break-even interval in integer math."
+    },
+    {
+      "name": "plan_compound_sweep",
+      "return_type": "Map",
+      "signature": "plan_compound_sweep(mode, total_reward, targets)",
+      "stage": "Stage 0 (Const)",
+      "summary": "Allocates claimed reward proceeds across target legs using exact integer sweep modes."
+    }
+  ],
+  "chains": [
+    "mainnet",
+    "base",
+    "optimism",
+    "arbitrum"
+  ],
+  "contract_binding_modes": [
+    "JsonAbi (Mode A)",
+    "RawBytecode (Mode B)",
+    "VerifiedHash (Mode C)"
+  ],
+  "execution_backends": [
+    "weiroll",
+    "makina",
+    "makina-core-v2",
+    "makina-medici",
+    "makina-x",
+    "multicall3",
+    "raw_calldata"
+  ],
+  "limits": {
+    "max_comprehension_items": 4096,
+    "max_expanded_nodes": 65536,
+    "max_template_depth": 16
+  },
+  "proxy_kinds": [
+    "none",
+    "eip1967_transparent",
+    "eip1967_uups",
+    "eip1967_beacon",
+    "eip1167_clone",
+    "eip2535_diamond",
+    "compound_unitroller"
+  ],
+  "schema_version": "1.0.0",
+  "title": "HCL Position Manager (hpm) Strategy Language Schema"
+}

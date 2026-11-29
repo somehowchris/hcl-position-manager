@@ -1,0 +1,1223 @@
+{
+  "about": "HCL Position Manager — Terraform-style multi-chain DeFi compiler, local REVM 42 simulator, and RPC-only historical analytics CLI",
+  "banned_non_rpc_hosts": [
+    "defillama",
+    "llama.fi",
+    "thegraph",
+    "goldsky",
+    "dune.com",
+    "etherscan",
+    "basescan",
+    "arbiscan",
+    "tenderly",
+    "coingecko",
+    "moralis",
+    "sourcify",
+    "blowfish",
+    "blocknative",
+    "propellerheads"
+  ],
+  "binary": "hpm",
+  "default_hpm_toml": {
+    "async_strategy": "parallel_pre_async",
+    "base_currency": "USDC",
+    "chains": [
+      "mainnet",
+      "base"
+    ],
+    "default_backend": "weiroll",
+    "erpc_url": "http://127.0.0.1:4000",
+    "risk": {
+      "inefficiency_warn_bps": 100,
+      "max_net_loss_block_bps": 250,
+      "max_slippage_bps": 50,
+      "require_verified_codehash": true
+    },
+    "schema_version": "1.0.0"
+  },
+  "exit_codes": [
+    {
+      "code": 0,
+      "description": "Command completed cleanly.",
+      "name": "EXIT_OK"
+    },
+    {
+      "code": 1,
+      "description": "Stage 1 HCL parse, schema, ABI, type, effect, or codehash error (E0xxx-E4xxx).",
+      "name": "EXIT_COMPILE_ERROR"
+    },
+    {
+      "code": 2,
+      "description": "Risk/policy gate blocked execution (E5xxx: drain cap, codehash drift, unlimited approval, missing approval).",
+      "name": "EXIT_POLICY_OR_RISK_BLOCK"
+    },
+    {
+      "code": 3,
+      "description": "Local REVM 42 simulation reverted or post-condition assertion failed.",
+      "name": "EXIT_SIMULATION_REVERT"
+    },
+    {
+      "code": 4,
+      "description": "Operator declined confirmation at Pre-Execution Safety Screen or async boundary.",
+      "name": "EXIT_USER_ABORTED"
+    },
+    {
+      "code": 5,
+      "description": "eRPC unreachable, archive block unavailable, banned vendor, or pool index error.",
+      "name": "EXIT_RPC_OR_INDEX_ERROR"
+    },
+    {
+      "code": 6,
+      "description": "Cross-chain run paused at AsyncBoundary (resumable via `hpm status`).",
+      "name": "EXIT_EXECUTION_PARTIAL"
+    },
+    {
+      "code": 7,
+      "description": "Invalid CLI flags, missing file/config, or malformed address/hex/timestamp argument.",
+      "name": "EXIT_USAGE_ERROR"
+    }
+  ],
+  "global_args": [
+    {
+      "defaults": [
+        "./hpm.toml"
+      ],
+      "env": "HPM_CONFIG",
+      "global": true,
+      "help": "Project manifest path (`hpm.toml`)",
+      "id": "config",
+      "long": "--config",
+      "positional": false,
+      "possible_values": [],
+      "required": false,
+      "short": "-c"
+    },
+    {
+      "defaults": [],
+      "env": "HPM_WORKSPACE_ROOT",
+      "global": true,
+      "help": "Optional workspace root containing `contracts/manifest.toml` and `protocols/manifest.toml`",
+      "id": "workspace_root",
+      "long": "--workspace-root",
+      "positional": false,
+      "possible_values": [],
+      "required": false,
+      "short": null
+    },
+    {
+      "defaults": [
+        "http://127.0.0.1:4000"
+      ],
+      "env": "HPM_ERPC_URL",
+      "global": true,
+      "help": "Local `erpc` gateway base URL (strictly RPC-only)",
+      "id": "erpc_url",
+      "long": "--erpc-url",
+      "positional": false,
+      "possible_values": [],
+      "required": false,
+      "short": null
+    },
+    {
+      "defaults": [
+        "./.hpm"
+      ],
+      "env": "HPM_DATA_DIR",
+      "global": true,
+      "help": "Local durable `redb` data directory for pool snapshots, execution journal, and bridge sagas",
+      "id": "data_dir",
+      "long": "--data-dir",
+      "positional": false,
+      "possible_values": [],
+      "required": false,
+      "short": null
+    },
+    {
+      "defaults": [
+        "USDC"
+      ],
+      "env": "HPM_BASE_CURRENCY",
+      "global": true,
+      "help": "Portfolio accounting denominator currency (`USDC`, `ETH`, `WETH`, `cbBTC`, or `0x...`)",
+      "id": "base_currency",
+      "long": "--base-currency",
+      "positional": false,
+      "possible_values": [],
+      "required": false,
+      "short": null
+    },
+    {
+      "defaults": [
+        "human"
+      ],
+      "env": "HPM_FORMAT",
+      "global": true,
+      "help": "Output format (`human`, `json`, `ndjson`, or `compact`; `compact` currently renders the terse human summary)",
+      "id": "format",
+      "long": "--format",
+      "positional": false,
+      "possible_values": [
+        "human",
+        "json",
+        "ndjson",
+        "compact"
+      ],
+      "required": false,
+      "short": null
+    },
+    {
+      "defaults": [
+        "auto"
+      ],
+      "env": null,
+      "global": true,
+      "help": "ANSI color mode (`auto`, `always`, `never`; always honors `NO_COLOR`)",
+      "id": "color",
+      "long": "--color",
+      "positional": false,
+      "possible_values": [
+        "auto",
+        "always",
+        "never"
+      ],
+      "required": false,
+      "short": null
+    },
+    {
+      "defaults": [
+        "glacier-dark"
+      ],
+      "env": "HPM_CLI_THEME",
+      "global": true,
+      "help": "Glacier Ledger CLI ANSI theme (`glacier-dark`, `glacier-light`, `high-contrast`, `cvd-plus`; applied when color is active)",
+      "id": "theme",
+      "long": "--theme",
+      "positional": false,
+      "possible_values": [
+        "glacier-dark",
+        "glacier-light",
+        "high-contrast",
+        "cvd-plus"
+      ],
+      "required": false,
+      "short": null
+    },
+    {
+      "defaults": [
+        "en-US"
+      ],
+      "env": "HPM_LOCALE",
+      "global": true,
+      "help": "BCP-47 locale tag reserved for human output formatting (currently canonical `en-US` formatting)",
+      "id": "locale",
+      "long": "--locale",
+      "positional": false,
+      "possible_values": [],
+      "required": false,
+      "short": null
+    },
+    {
+      "defaults": [],
+      "env": "HPM_NON_INTERACTIVE",
+      "global": true,
+      "help": "Disable interactive TTY prompts; fail closed if explicit confirmation/input is missing",
+      "id": "non_interactive",
+      "long": "--non-interactive",
+      "positional": false,
+      "possible_values": [
+        "true",
+        "false"
+      ],
+      "required": false,
+      "short": null
+    },
+    {
+      "defaults": [],
+      "env": null,
+      "global": true,
+      "help": "Enable structured verbose tracing logs to `stderr` (keeps `stdout` clean for JSON)",
+      "id": "verbose",
+      "long": "--verbose",
+      "positional": false,
+      "possible_values": [
+        "true",
+        "false"
+      ],
+      "required": false,
+      "short": "-v"
+    }
+  ],
+  "schema_version": "1.0.0",
+  "subcommands": [
+    {
+      "about": "Scaffold a clean `hpm.toml` and verified `ADR-025` `.hcl` starter strategy",
+      "args": [
+        {
+          "defaults": [
+            "."
+          ],
+          "env": null,
+          "global": false,
+          "help": "Target directory to scaffold (`hpm.toml` and `strategies/main.hcl`)",
+          "id": "dir",
+          "long": null,
+          "positional": true,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [
+            "base"
+          ],
+          "env": null,
+          "global": false,
+          "help": "Primary chain for the starter strategy (`mainnet` or `base`)",
+          "id": "chain",
+          "long": "--chain",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [
+            "weiroll"
+          ],
+          "env": null,
+          "global": false,
+          "help": "Default execution backend (`weiroll`, `makina`, `multicall3`, `raw_calldata`)",
+          "id": "backend",
+          "long": "--backend",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [
+            "parallel_pre_async"
+          ],
+          "env": null,
+          "global": false,
+          "help": "Default cross-chain async mode (`parallel_pre_async` or `sequential_source_first`)",
+          "id": "async_mode",
+          "long": "--async-mode",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Overwrite existing `hpm.toml` / `strategies/main.hcl` if present",
+          "id": "force",
+          "long": "--force",
+          "positional": false,
+          "possible_values": [
+            "true",
+            "false"
+          ],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Emit machine-readable JSON output",
+          "id": "json",
+          "long": "--json",
+          "positional": false,
+          "possible_values": [
+            "true",
+            "false"
+          ],
+          "required": false,
+          "short": null
+        }
+      ],
+      "name": "init",
+      "subcommands": []
+    },
+    {
+      "about": "Static Stage-1 HCL verification & `miette` source-annotated diagnostics",
+      "args": [
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Path to the `.hcl` strategy file to verify",
+          "id": "file",
+          "long": null,
+          "positional": true,
+          "possible_values": [],
+          "required": true,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Input variable bindings (`KEY=VALUE`)",
+          "id": "vars",
+          "long": "--var",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Treat warnings as compilation errors (`exit 1`)",
+          "id": "strict",
+          "long": "--strict",
+          "positional": false,
+          "possible_values": [
+            "true",
+            "false"
+          ],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Emit machine-readable JSON diagnostics and summary",
+          "id": "json",
+          "long": "--json",
+          "positional": false,
+          "possible_values": [
+            "true",
+            "false"
+          ],
+          "required": false,
+          "short": null
+        }
+      ],
+      "name": "check",
+      "subcommands": []
+    },
+    {
+      "about": "List & cryptographically verify all 35 `ADR-025` `.hcl` protocol modules / 58 protocols / 130 bindings",
+      "args": [
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Cryptographically verify SHA-256 digests, acyclic DAG, and compile EVERY `.hcl` module via `hpm-hcl`",
+          "id": "verify",
+          "long": "--verify",
+          "positional": false,
+          "possible_values": [
+            "true",
+            "false"
+          ],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Emit machine-readable JSON output",
+          "id": "json",
+          "long": "--json",
+          "positional": false,
+          "possible_values": [
+            "true",
+            "false"
+          ],
+          "required": false,
+          "short": null
+        }
+      ],
+      "name": "protocols",
+      "subcommands": []
+    },
+    {
+      "about": "Strictly RPC-only pool state hydration & `IndexerStore` status",
+      "args": [
+        {
+          "defaults": [
+            "base"
+          ],
+          "env": null,
+          "global": false,
+          "help": "Target chain (`mainnet` or `base`)",
+          "id": "chain",
+          "long": "--chain",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional explicit RPC URL (strictly RPC-only; third-party data APIs are rejected)",
+          "id": "rpc_url",
+          "long": "--rpc-url",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Inspect local `IndexerStore` snapshot status without issuing network RPC calls",
+          "id": "status",
+          "long": "--status",
+          "positional": false,
+          "possible_values": [
+            "true",
+            "false"
+          ],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Emit machine-readable JSON output",
+          "id": "json",
+          "long": "--json",
+          "positional": false,
+          "possible_values": [
+            "true",
+            "false"
+          ],
+          "required": false,
+          "short": null
+        }
+      ],
+      "name": "index",
+      "subcommands": []
+    },
+    {
+      "about": "Compile, optimize 5-pass Flow DAG, route via convex solver, and render ASCII Flow DAG",
+      "args": [
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Path to the `.hcl` strategy file to plan",
+          "id": "file",
+          "long": null,
+          "positional": true,
+          "possible_values": [],
+          "required": true,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional execution backend override (`weiroll`, `makina`, `multicall3`, `raw_calldata`)",
+          "id": "backend",
+          "long": "--backend",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional cross-chain async strategy override (`parallel_pre_async` or `sequential_source_first`)",
+          "id": "async_mode",
+          "long": "--async-mode",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Input variable bindings (`KEY=VALUE`)",
+          "id": "vars",
+          "long": "--var",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Opt-in external 1inch v6 swap quote comparison — strictly opt-in over HTTPS ONLY when passed, and ALWAYS locally REVM-simulated via `HpmRuntime::simulate_and_compare_external_quote`!",
+          "id": "compare_1inch",
+          "long": "--compare-1inch",
+          "positional": false,
+          "possible_values": [
+            "true",
+            "false"
+          ],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional custom 1inch v6 swap quote endpoint override (used ONLY when `--compare-1inch` is set)",
+          "id": "one_inch_url",
+          "long": "--one-inch-url",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional `0400` file containing a 1inch API Bearer token (never passed as CLI arg)",
+          "id": "one_inch_api_key_file",
+          "long": "--one-inch-api-key-file",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Input token address for `--compare-1inch` / convex routing quote",
+          "id": "swap_in",
+          "long": "--swap-in",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Output token address for `--compare-1inch` / convex routing quote",
+          "id": "swap_out",
+          "long": "--swap-out",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Exact raw integer swap input amount for `--compare-1inch` / convex routing quote",
+          "id": "swap_amount",
+          "long": "--swap-amount",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional explicit RPC URL used for live REVM verification of `--compare-1inch`",
+          "id": "rpc_url",
+          "long": "--rpc-url",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Deployed `HpmPostConditionGuard` contract address verified onchain for `--compare-1inch`",
+          "id": "guard_address",
+          "long": "--guard-address",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Emit machine-readable JSON output",
+          "id": "json",
+          "long": "--json",
+          "positional": false,
+          "possible_values": [
+            "true",
+            "false"
+          ],
+          "required": false,
+          "short": null
+        }
+      ],
+      "name": "plan",
+      "subcommands": []
+    },
+    {
+      "about": "Lower concrete bytes + run local REVM 42 certification + 6-Zone Pre-Execution Safety Screen",
+      "args": [
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Path to the `.hcl` strategy file to lower and simulate in local REVM 42",
+          "id": "file",
+          "long": null,
+          "positional": true,
+          "possible_values": [],
+          "required": true,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional execution backend override (`weiroll`, `makina`, `multicall3`, `raw_calldata`)",
+          "id": "backend",
+          "long": "--backend",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional sender EOA address override (`0x...`)",
+          "id": "sender",
+          "long": "--sender",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional deployed `HpmPostConditionGuard` contract address (`0x...`) for live fork verification",
+          "id": "guard_address",
+          "long": "--guard-address",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional explicit RPC URL for live EIP-1898 fork simulation (default: deterministic local REVM witness)",
+          "id": "rpc_url",
+          "long": "--rpc-url",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Input variable bindings (`KEY=VALUE`)",
+          "id": "vars",
+          "long": "--var",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Emit machine-readable JSON output",
+          "id": "json",
+          "long": "--json",
+          "positional": false,
+          "possible_values": [
+            "true",
+            "false"
+          ],
+          "required": false,
+          "short": null
+        }
+      ],
+      "name": "simulate",
+      "subcommands": []
+    },
+    {
+      "about": "Terraform-style desired HCL vs live observed onchain position diff",
+      "args": [
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Path to the target `.hcl` strategy file",
+          "id": "file",
+          "long": null,
+          "positional": true,
+          "possible_values": [],
+          "required": true,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional explicit RPC URL to observe live onchain balances (strictly RPC-only)",
+          "id": "rpc_url",
+          "long": "--rpc-url",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional wallet owner address override (`0x...`)",
+          "id": "owner",
+          "long": "--owner",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Input variable bindings (`KEY=VALUE`)",
+          "id": "vars",
+          "long": "--var",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Emit machine-readable JSON diff report",
+          "id": "json",
+          "long": "--json",
+          "positional": false,
+          "possible_values": [
+            "true",
+            "false"
+          ],
+          "required": false,
+          "short": null
+        }
+      ],
+      "name": "diff",
+      "subcommands": []
+    },
+    {
+      "about": "Approval-gated execution (`--unsigned-out` or encrypted `--keystore`; ZERO `--private-key`!)",
+      "args": [
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Path to the `.hcl` strategy file to lower, REVM-simulate, verify, and execute/export",
+          "id": "file",
+          "long": null,
+          "positional": true,
+          "possible_values": [],
+          "required": true,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Path to an encrypted Web3 V3 / EIP-2335 JSON keystore file (mutually exclusive with `--unsigned-out`; passphrase prompted interactively via non-echoing `rustix::termios` unless `--passphrase-file` is provided)",
+          "id": "keystore",
+          "long": "--keystore",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional path to a `0400` mounted keystore passphrase file (e.g., Kubernetes tmpfs secret; NEVER pass secrets via CLI args or env vars)",
+          "id": "passphrase_file",
+          "long": "--passphrase-file",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Export verified unsigned EIP-1559 transaction envelopes to `<PATH>` for offline / hardware wallet / `WalletConnect` / EIP-1193 signing (zero private keys touched!)",
+          "id": "unsigned_out",
+          "long": "--unsigned-out",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Explicit 32-byte `0x...` `approval_digest` matching the fresh local REVM 42 `SimulationReport.approval_digest` (`INV-CLI-07`: never self-approves!)",
+          "id": "approve_digest",
+          "long": "--approve-digest",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional execution backend override (`weiroll`, `makina`, `multicall3`, `raw_calldata`)",
+          "id": "backend",
+          "long": "--backend",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional sender EOA address override (`0x...`)",
+          "id": "sender",
+          "long": "--sender",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional deployed `HpmPostConditionGuard` contract address (`0x...`, required alongside `--rpc-url` for `--keystore` live broadcast per `FC-10`)",
+          "id": "guard_address",
+          "long": "--guard-address",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional explicit RPC URL for live simulation & broadcast (strictly RPC-only)",
+          "id": "rpc_url",
+          "long": "--rpc-url",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Input variable bindings (`KEY=VALUE`)",
+          "id": "vars",
+          "long": "--var",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Emit machine-readable JSON output",
+          "id": "json",
+          "long": "--json",
+          "positional": false,
+          "possible_values": [
+            "true",
+            "false"
+          ],
+          "required": false,
+          "short": null
+        }
+      ],
+      "name": "execute",
+      "subcommands": []
+    },
+    {
+      "about": "Inspect durable `ExecutionJournal` and `CrossChainSagaStore` state",
+      "args": [
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Inspect a specific cross-chain saga by 32-byte hex ID (`0x...`)",
+          "id": "saga",
+          "long": "--saga",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Inspect all journal entries for a specific 32-byte hex `ExecutionId` (`0x...`)",
+          "id": "execution_id",
+          "long": "--execution-id",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Emit machine-readable JSON output",
+          "id": "json",
+          "long": "--json",
+          "positional": false,
+          "possible_values": [
+            "true",
+            "false"
+          ],
+          "required": false,
+          "short": null
+        }
+      ],
+      "name": "status",
+      "subcommands": []
+    },
+    {
+      "about": "Run the `hpm-api` Axum + utoipa `OpenAPI` 3.1 HTTP/SSE/WebSocket backend server",
+      "args": [
+        {
+          "defaults": [
+            "127.0.0.1:8787"
+          ],
+          "env": null,
+          "global": false,
+          "help": "Socket address to bind (`127.0.0.1:8787` locally, `0.0.0.0:8787` inside Kubernetes)",
+          "id": "bind",
+          "long": "--bind",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional Ethereum Mainnet JSON-RPC endpoint (strictly RPC-only)",
+          "id": "rpc_mainnet",
+          "long": "--rpc-mainnet",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional Base Mainnet JSON-RPC endpoint (strictly RPC-only)",
+          "id": "rpc_base",
+          "long": "--rpc-base",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Additional allowed CORS origins (localhost origins permitted by default)",
+          "id": "cors_origins",
+          "long": "--cors-origin",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        }
+      ],
+      "name": "serve",
+      "subcommands": []
+    },
+    {
+      "about": "100% general RPC-only historical wallet reconstruction, TWR/MWR/PnL, lots, CSV+JSON export",
+      "args": [
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Any arbitrary EVM wallet address (`0x...`) to analyze strictly via RPC (`ADR-010`)",
+          "id": "address",
+          "long": "--address",
+          "positional": false,
+          "possible_values": [],
+          "required": true,
+          "short": null
+        },
+        {
+          "defaults": [
+            "mainnet"
+          ],
+          "env": null,
+          "global": false,
+          "help": "Target EVM chain (`mainnet` or `base`)",
+          "id": "chain",
+          "long": "--chain",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Window start timestamp (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SSZ`, or Unix seconds)",
+          "id": "from",
+          "long": "--from",
+          "positional": false,
+          "possible_values": [],
+          "required": true,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Window end timestamp (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SSZ`, or Unix seconds)",
+          "id": "to",
+          "long": "--to",
+          "positional": false,
+          "possible_values": [],
+          "required": true,
+          "short": null
+        },
+        {
+          "defaults": [
+            "daily"
+          ],
+          "env": null,
+          "global": false,
+          "help": "Checkpoint sampling cadence (`hourly`, `daily`, `weekly`, `6h`, or `blocks:<N>`)",
+          "id": "interval",
+          "long": "--interval",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [
+            "fifo"
+          ],
+          "env": null,
+          "global": false,
+          "help": "Cost-basis lot relief method (`fifo`, `weighted_average`; `specific_id` fails closed unless explicit per-disposal lot selections are provided)",
+          "id": "cost_basis",
+          "long": "--cost-basis",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional output directory (or `.csv`/`.json` path) for deterministic reconciliation exports",
+          "id": "reconcile_export",
+          "long": "--reconcile-export",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional explicit RPC URL (strictly RPC-only; third-party data APIs rejected fail-closed)",
+          "id": "rpc_url",
+          "long": "--rpc-url",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [
+            "5000"
+          ],
+          "env": null,
+          "global": false,
+          "help": "Optional log scan chunk size in blocks (defaults to conservative public-RPC chunking)",
+          "id": "log_chunk_size",
+          "long": "--log-chunk-size",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Emit machine-readable JSON output",
+          "id": "json",
+          "long": "--json",
+          "positional": false,
+          "possible_values": [
+            "true",
+            "false"
+          ],
+          "required": false,
+          "short": null
+        }
+      ],
+      "name": "analyze",
+      "subcommands": []
+    }
+  ]
+}

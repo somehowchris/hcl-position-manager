@@ -160,6 +160,66 @@ pub enum DiagCode {
 }
 
 impl DiagCode {
+    /// Complete ordered list of all 56 stable diagnostic codes (`E0xxx..E8xxx`, `W2xxx`, `W3xxx`).
+    pub const ALL: &[Self] = &[
+        Self::E0001,
+        Self::E0102,
+        Self::E0103,
+        Self::E0104,
+        Self::E1001,
+        Self::E1002,
+        Self::E1003,
+        Self::E1004,
+        Self::E1104,
+        Self::E1105,
+        Self::E2001,
+        Self::E2002,
+        Self::E2003,
+        Self::W2005,
+        Self::E2006,
+        Self::E2011,
+        Self::E2012,
+        Self::E2013,
+        Self::E3001,
+        Self::E3002,
+        Self::E3004,
+        Self::E3006,
+        Self::E3013,
+        Self::W3014,
+        Self::E3020,
+        Self::E3022,
+        Self::E3023,
+        Self::E3031,
+        Self::E3032,
+        Self::E3033,
+        Self::E3034,
+        Self::E4002,
+        Self::E4003,
+        Self::E4005,
+        Self::E4007,
+        Self::E4008,
+        Self::E4020,
+        Self::E4021,
+        Self::E5001,
+        Self::E5002,
+        Self::E5005,
+        Self::E5010,
+        Self::E5015,
+        Self::E6001,
+        Self::E6002,
+        Self::E6005,
+        Self::E6010,
+        Self::E6020,
+        Self::E7001,
+        Self::E7002,
+        Self::E7003,
+        Self::E7004,
+        Self::E8001,
+        Self::E8003,
+        Self::E8010,
+        Self::E8020,
+    ];
+
     /// Returns the canonical diagnostic code string (e.g., `"E3032"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -229,6 +289,138 @@ impl DiagCode {
         match self {
             Self::W2005 | Self::W3014 => Severity::Warning,
             _ => Severity::Error,
+        }
+    }
+
+    /// Returns the concise canonical summary for this diagnostic code.
+    #[must_use]
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::E0001 => "HCL2 syntax error.",
+            Self::E0102 => {
+                "Unquoted integer literal exceeds u64::MAX; requires quoted decimal/hex or units()/raw()."
+            }
+            Self::E0103 => "Non-integer monetary amount where integer smallest units are required.",
+            Self::E0104 => "Forbidden IEEE-754 floating-point literal in monetary expression.",
+            Self::E1001 => "Unknown top-level or nested block type.",
+            Self::E1002 => "Unknown attribute name inside block.",
+            Self::E1003 => "Missing required attribute.",
+            Self::E1004 => "Conflicting or missing mutually exclusive contract verification mode.",
+            Self::E1104 => {
+                "Legacy string `call = \"contract.method\"` syntax; use `contract::method(...)`."
+            }
+            Self::E1105 => "Non-canonical contract call syntax fixable automatically.",
+            Self::E2001 => "Duplicate declaration in the same scope.",
+            Self::E2002 => "Unresolved identifier or reference.",
+            Self::E2003 => "Dependency, template, or nested position cycle detected.",
+            Self::W2005 => "Unbound input parameter (warning during `hpm check`).",
+            Self::E2006 => "Unbound input parameter required during `hpm plan`.",
+            Self::E2011 => "Module or template SHA-256 content digest mismatch.",
+            Self::E2012 => "Template expansion depth or node-count limit exceeded.",
+            Self::E2013 => "Comprehension iteration limit (4,096) exceeded.",
+            Self::E3001 => "Invalid JSON ABI payload.",
+            Self::E3002 => "Unknown ABI function or event selector.",
+            Self::E3004 => "ABI argument or return type mismatch.",
+            Self::E3006 => "Non-view/pure function invoked inside a `read` block.",
+            Self::E3013 => "Invalid EIP-55 address checksum.",
+            Self::W3014 => "Non-canonical EIP-55 address casing warning (machine-fixable).",
+            Self::E3020 => "Incompatible AssetId across arithmetic or composition boundary.",
+            Self::E3022 => {
+                "Child position funding asset does not match parent receipt or declared residual."
+            }
+            Self::E3023 => {
+                "Incompatible receipt standard (e.g., ERC-721 CLMM NFT passed into ERC-20 Pendle SY)."
+            }
+            Self::E3031 => {
+                "Live runtime bytecode keccak256 mismatch against pinned manifest/source."
+            }
+            Self::E3032 => {
+                "Proxy, beacon, clone, Diamond facet, or Unitroller implementation codehash drift."
+            }
+            Self::E3033 => "CREATE2 metamorphic / SELFDESTRUCT bytecode rejected fail-closed.",
+            Self::E3034 => "Unexpected EIP-7702 (0xef0100) delegated EOA bytecode detected.",
+            Self::E4002 => "Pure host math applied to Stage::Transaction operand.",
+            Self::E4003 => "Offchain Stage::Snapshot read depends on Stage::Transaction value.",
+            Self::E4005 => {
+                "Transaction<T> runtime wiring unsupported by selected execution backend."
+            }
+            Self::E4007 => {
+                "Illegal consumption of AfterReceipt value inside an atomic batch or cross-batch InTx."
+            }
+            Self::E4008 => "Weiroll 127-slot state capacity exceeded.",
+            Self::E4020 => "Forbidden effect invoked in restricted context.",
+            Self::E4021 => {
+                "External swap quote provider requires explicit --allow-external-quote opt-in."
+            }
+            Self::E5001 => "Invalid health-factor band configuration.",
+            Self::E5002 => "Borrow action disallowed under BorrowAuthority::Forbidden mandate.",
+            Self::E5005 => "Raw calldata disallowed under current RiskMandate.",
+            Self::E5010 => "Scam/drain basis-point guard exceeded.",
+            Self::E5015 => {
+                "Makina Merkle leaf proof failed verification against active onchain root."
+            }
+            Self::E6001 => "Required observation is Unknown, Unavailable, or unaccepted Stale.",
+            Self::E6002 => "eRPC transport timeout or RPC endpoint error.",
+            Self::E6005 => "Insufficient wallet balance for reserved parallel branch spend.",
+            Self::E6010 => "Local convex multi-hop router found no feasible executable route.",
+            Self::E6020 => "No bridge route available matching policy.",
+            Self::E7001 => "Local REVM simulation reverted.",
+            Self::E7002 => "Missing state witness in local REVM database.",
+            Self::E7003 => "Simulation certificate expired or invalidated by reorg/drift.",
+            Self::E7004 => {
+                "Simulated net base-value drain or valuation-spread anomaly blocked approval."
+            }
+            Self::E8001 => "Source or manifest file not found (or invalid relative module path).",
+            Self::E8003 => "Input file is not valid UTF-8.",
+            Self::E8010 => "Execution or async-boundary approval rejected or expired.",
+            Self::E8020 => "Nonce lease conflict on sender domain.",
+        }
+    }
+
+    /// Returns the diagnostic domain category label for grouping in docs and schemas.
+    #[must_use]
+    pub const fn category(self) -> &'static str {
+        match self {
+            Self::E0001 | Self::E0102 | Self::E0103 | Self::E0104 => "Parse & Lex",
+            Self::E1001 | Self::E1002 | Self::E1003 | Self::E1004 | Self::E1104 | Self::E1105 => {
+                "Schema"
+            }
+            Self::E2001
+            | Self::E2002
+            | Self::E2003
+            | Self::W2005
+            | Self::E2006
+            | Self::E2011
+            | Self::E2012
+            | Self::E2013 => "Resolution & Templates",
+            Self::E3001
+            | Self::E3002
+            | Self::E3004
+            | Self::E3006
+            | Self::E3013
+            | Self::W3014
+            | Self::E3020
+            | Self::E3022
+            | Self::E3023
+            | Self::E3031
+            | Self::E3032
+            | Self::E3033
+            | Self::E3034 => "Types, ABI & Contracts",
+            Self::E4002
+            | Self::E4003
+            | Self::E4005
+            | Self::E4007
+            | Self::E4008
+            | Self::E4020
+            | Self::E4021 => "Stage, Availability & Effects",
+            Self::E5001 | Self::E5002 | Self::E5005 | Self::E5010 | Self::E5015 => {
+                "Risk Mandate & Policy"
+            }
+            Self::E6001 | Self::E6002 | Self::E6005 | Self::E6010 | Self::E6020 => {
+                "Offchain Runtime & Routing"
+            }
+            Self::E7001 | Self::E7002 | Self::E7003 | Self::E7004 => "Simulation & Fork Proofs",
+            Self::E8001 | Self::E8003 | Self::E8010 | Self::E8020 => "I/O, CLI & Execution",
         }
     }
 }

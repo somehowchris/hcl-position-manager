@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 //! Ephemeral Foundry Anvil Ethereum Mainnet and Base real-EOA signed settlement fork proofs
 //! (`SPEC-03`, `ADR-003`, `SIM-002`, `FC-01`, `FC-10`).
 //!

@@ -1,0 +1,103 @@
+<style>
+  :root {
+    --hpm-bar-h: 40px;
+    --hpm-bar-bg: #f2f1ec;
+    --hpm-bar-fg: #13202b;
+    --hpm-bar-border: #d5dbe2;
+    --hpm-bar-accent: #0b688a;
+  }
+  :root[data-theme="dark"],
+  :root[data-theme="ayu"] {
+    --hpm-bar-bg: #141c25;
+    --hpm-bar-fg: #e6eef4;
+    --hpm-bar-border: #253445;
+    --hpm-bar-accent: #67c2e4;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --hpm-bar-bg: #141c25;
+      --hpm-bar-fg: #e6eef4;
+      --hpm-bar-border: #253445;
+      --hpm-bar-accent: #67c2e4;
+    }
+  }
+  html {
+    scroll-padding-top: calc(var(--hpm-bar-h) + 12px);
+  }
+  body.rustdoc {
+    padding-top: var(--hpm-bar-h) !important;
+  }
+  @media (min-width: 701px) {
+    body.rustdoc > nav.sidebar,
+    body.rustdoc nav.sidebar {
+      top: var(--hpm-bar-h) !important;
+      height: calc(100vh - var(--hpm-bar-h)) !important;
+    }
+  }
+  @media (max-width: 700px) {
+    html {
+      scroll-padding-top: calc(var(--hpm-bar-h) + var(--topbar-height, 45px) + 12px);
+    }
+    body.rustdoc rustdoc-topbar,
+    body.rustdoc .mobile-topbar {
+      top: var(--hpm-bar-h) !important;
+    }
+    body.rustdoc > nav.sidebar,
+    body.rustdoc nav.sidebar {
+      top: calc(var(--hpm-bar-h) + var(--topbar-height, 45px)) !important;
+      height: calc(100vh - var(--hpm-bar-h) - var(--topbar-height, 45px)) !important;
+    }
+    .hpm-rustdoc-topbar {
+      padding: 0 10px !important;
+      gap: 8px !important;
+      font-size: 12px !important;
+    }
+    .hpm-rustdoc-topbar-brand,
+    .hpm-hide-sm {
+      display: none !important;
+    }
+    .hpm-rustdoc-topbar-links {
+      width: 100%;
+      justify-content: space-between;
+      gap: 8px !important;
+    }
+  }
+  .hpm-rustdoc-topbar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: var(--hpm-bar-h);
+    z-index: 9999;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 0 18px;
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    background: var(--hpm-bar-bg);
+    color: var(--hpm-bar-fg);
+    border-bottom: 1px solid var(--hpm-bar-border);
+    white-space: nowrap;
+  }
+  .hpm-rustdoc-topbar-brand {
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: var(--hpm-bar-fg);
+  }
+  .hpm-rustdoc-topbar-links {
+    display: flex;
+    gap: 16px;
+    align-items: center;
+  }
+  .hpm-rustdoc-topbar a {
+    color: var(--hpm-bar-accent);
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .hpm-rustdoc-topbar a:hover {
+    text-decoration: underline;
+  }
+</style>

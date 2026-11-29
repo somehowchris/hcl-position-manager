@@ -1,0 +1,39 @@
+---
+title: hpm-fork-proofs
+description: Public API summary, workspace dependencies, and Rustdoc entrypoint for hpm-fork-proofs.
+---
+
+import { RustdocLink } from '../../../../src/components/RustdocLink'
+
+# `hpm-fork-proofs`
+
+Ephemeral Foundry Anvil Ethereum Mainnet and Base real-EOA signed settlement fork proofs (`ADR-003`).
+
+- **Version:** `0.1.0`
+- **First-party `pub trait`s:** `0` (strict zero-`dyn`)
+- **Public API items:** `4` structs · `1` enums · `8` functions · `11` constants
+
+## Workspace Dependencies
+
+- [`hpm-domain`](/reference/crates/hpm-domain)
+- [`hpm-exec`](/reference/crates/hpm-exec)
+- [`hpm-execution-ir`](/reference/crates/hpm-execution-ir)
+- [`hpm-flow`](/reference/crates/hpm-flow)
+- [`hpm-hcl`](/reference/crates/hpm-hcl)
+- [`hpm-lowering`](/reference/crates/hpm-lowering)
+- [`hpm-registry`](/reference/crates/hpm-registry)
+- [`hpm-rpc`](/reference/crates/hpm-rpc)
+- [`hpm-runtime`](/reference/crates/hpm-runtime)
+- [`hpm-sim`](/reference/crates/hpm-sim)
+
+## Key Public Structs
+
+`AnvilLaunchConfig` · `DeployedProofSuite` · `EphemeralAnvilHarness` · `LiveForkProofReport`
+
+## Key Public Enums
+
+`ForkProofError`
+
+## Key Public Functions
+
+`build_authorised_proof_mandate` · `build_erc4626_vault_initcode` · `decode_hex_bytecode` · `load_guard_creation_bytecode` · `run_live_rpc_fork_proof` · `runtime_codehash_from_hex` · `workspace_root_dir` · `zero_l1_fee_base_config`

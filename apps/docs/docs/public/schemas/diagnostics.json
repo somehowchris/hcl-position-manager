@@ -1,0 +1,342 @@
+{
+  "count": 56,
+  "diagnostics": [
+    {
+      "category": "Parse & Lex",
+      "code": "E0001",
+      "severity": "error",
+      "summary": "HCL2 syntax error."
+    },
+    {
+      "category": "Parse & Lex",
+      "code": "E0102",
+      "severity": "error",
+      "summary": "Unquoted integer literal exceeds u64::MAX; requires quoted decimal/hex or units()/raw()."
+    },
+    {
+      "category": "Parse & Lex",
+      "code": "E0103",
+      "severity": "error",
+      "summary": "Non-integer monetary amount where integer smallest units are required."
+    },
+    {
+      "category": "Parse & Lex",
+      "code": "E0104",
+      "severity": "error",
+      "summary": "Forbidden IEEE-754 floating-point literal in monetary expression."
+    },
+    {
+      "category": "Schema",
+      "code": "E1001",
+      "severity": "error",
+      "summary": "Unknown top-level or nested block type."
+    },
+    {
+      "category": "Schema",
+      "code": "E1002",
+      "severity": "error",
+      "summary": "Unknown attribute name inside block."
+    },
+    {
+      "category": "Schema",
+      "code": "E1003",
+      "severity": "error",
+      "summary": "Missing required attribute."
+    },
+    {
+      "category": "Schema",
+      "code": "E1004",
+      "severity": "error",
+      "summary": "Conflicting or missing mutually exclusive contract verification mode."
+    },
+    {
+      "category": "Schema",
+      "code": "E1104",
+      "severity": "error",
+      "summary": "Legacy string `call = \"contract.method\"` syntax; use `contract::method(...)`."
+    },
+    {
+      "category": "Schema",
+      "code": "E1105",
+      "severity": "error",
+      "summary": "Non-canonical contract call syntax fixable automatically."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2001",
+      "severity": "error",
+      "summary": "Duplicate declaration in the same scope."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2002",
+      "severity": "error",
+      "summary": "Unresolved identifier or reference."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2003",
+      "severity": "error",
+      "summary": "Dependency, template, or nested position cycle detected."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "W2005",
+      "severity": "warning",
+      "summary": "Unbound input parameter (warning during `hpm check`)."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2006",
+      "severity": "error",
+      "summary": "Unbound input parameter required during `hpm plan`."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2011",
+      "severity": "error",
+      "summary": "Module or template SHA-256 content digest mismatch."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2012",
+      "severity": "error",
+      "summary": "Template expansion depth or node-count limit exceeded."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2013",
+      "severity": "error",
+      "summary": "Comprehension iteration limit (4,096) exceeded."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3001",
+      "severity": "error",
+      "summary": "Invalid JSON ABI payload."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3002",
+      "severity": "error",
+      "summary": "Unknown ABI function or event selector."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3004",
+      "severity": "error",
+      "summary": "ABI argument or return type mismatch."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3006",
+      "severity": "error",
+      "summary": "Non-view/pure function invoked inside a `read` block."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3013",
+      "severity": "error",
+      "summary": "Invalid EIP-55 address checksum."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "W3014",
+      "severity": "warning",
+      "summary": "Non-canonical EIP-55 address casing warning (machine-fixable)."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3020",
+      "severity": "error",
+      "summary": "Incompatible AssetId across arithmetic or composition boundary."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3022",
+      "severity": "error",
+      "summary": "Child position funding asset does not match parent receipt or declared residual."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3023",
+      "severity": "error",
+      "summary": "Incompatible receipt standard (e.g., ERC-721 CLMM NFT passed into ERC-20 Pendle SY)."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3031",
+      "severity": "error",
+      "summary": "Live runtime bytecode keccak256 mismatch against pinned manifest/source."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3032",
+      "severity": "error",
+      "summary": "Proxy, beacon, clone, Diamond facet, or Unitroller implementation codehash drift."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3033",
+      "severity": "error",
+      "summary": "CREATE2 metamorphic / SELFDESTRUCT bytecode rejected fail-closed."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3034",
+      "severity": "error",
+      "summary": "Unexpected EIP-7702 (0xef0100) delegated EOA bytecode detected."
+    },
+    {
+      "category": "Stage, Availability & Effects",
+      "code": "E4002",
+      "severity": "error",
+      "summary": "Pure host math applied to Stage::Transaction operand."
+    },
+    {
+      "category": "Stage, Availability & Effects",
+      "code": "E4003",
+      "severity": "error",
+      "summary": "Offchain Stage::Snapshot read depends on Stage::Transaction value."
+    },
+    {
+      "category": "Stage, Availability & Effects",
+      "code": "E4005",
+      "severity": "error",
+      "summary": "Transaction<T> runtime wiring unsupported by selected execution backend."
+    },
+    {
+      "category": "Stage, Availability & Effects",
+      "code": "E4007",
+      "severity": "error",
+      "summary": "Illegal consumption of AfterReceipt value inside an atomic batch or cross-batch InTx."
+    },
+    {
+      "category": "Stage, Availability & Effects",
+      "code": "E4008",
+      "severity": "error",
+      "summary": "Weiroll 127-slot state capacity exceeded."
+    },
+    {
+      "category": "Stage, Availability & Effects",
+      "code": "E4020",
+      "severity": "error",
+      "summary": "Forbidden effect invoked in restricted context."
+    },
+    {
+      "category": "Stage, Availability & Effects",
+      "code": "E4021",
+      "severity": "error",
+      "summary": "External swap quote provider requires explicit --allow-external-quote opt-in."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5001",
+      "severity": "error",
+      "summary": "Invalid health-factor band configuration."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5002",
+      "severity": "error",
+      "summary": "Borrow action disallowed under BorrowAuthority::Forbidden mandate."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5005",
+      "severity": "error",
+      "summary": "Raw calldata disallowed under current RiskMandate."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5010",
+      "severity": "error",
+      "summary": "Scam/drain basis-point guard exceeded."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5015",
+      "severity": "error",
+      "summary": "Makina Merkle leaf proof failed verification against active onchain root."
+    },
+    {
+      "category": "Offchain Runtime & Routing",
+      "code": "E6001",
+      "severity": "error",
+      "summary": "Required observation is Unknown, Unavailable, or unaccepted Stale."
+    },
+    {
+      "category": "Offchain Runtime & Routing",
+      "code": "E6002",
+      "severity": "error",
+      "summary": "eRPC transport timeout or RPC endpoint error."
+    },
+    {
+      "category": "Offchain Runtime & Routing",
+      "code": "E6005",
+      "severity": "error",
+      "summary": "Insufficient wallet balance for reserved parallel branch spend."
+    },
+    {
+      "category": "Offchain Runtime & Routing",
+      "code": "E6010",
+      "severity": "error",
+      "summary": "Local convex multi-hop router found no feasible executable route."
+    },
+    {
+      "category": "Offchain Runtime & Routing",
+      "code": "E6020",
+      "severity": "error",
+      "summary": "No bridge route available matching policy."
+    },
+    {
+      "category": "Simulation & Fork Proofs",
+      "code": "E7001",
+      "severity": "error",
+      "summary": "Local REVM simulation reverted."
+    },
+    {
+      "category": "Simulation & Fork Proofs",
+      "code": "E7002",
+      "severity": "error",
+      "summary": "Missing state witness in local REVM database."
+    },
+    {
+      "category": "Simulation & Fork Proofs",
+      "code": "E7003",
+      "severity": "error",
+      "summary": "Simulation certificate expired or invalidated by reorg/drift."
+    },
+    {
+      "category": "Simulation & Fork Proofs",
+      "code": "E7004",
+      "severity": "error",
+      "summary": "Simulated net base-value drain or valuation-spread anomaly blocked approval."
+    },
+    {
+      "category": "I/O, CLI & Execution",
+      "code": "E8001",
+      "severity": "error",
+      "summary": "Source or manifest file not found (or invalid relative module path)."
+    },
+    {
+      "category": "I/O, CLI & Execution",
+      "code": "E8003",
+      "severity": "error",
+      "summary": "Input file is not valid UTF-8."
+    },
+    {
+      "category": "I/O, CLI & Execution",
+      "code": "E8010",
+      "severity": "error",
+      "summary": "Execution or async-boundary approval rejected or expired."
+    },
+    {
+      "category": "I/O, CLI & Execution",
+      "code": "E8020",
+      "severity": "error",
+      "summary": "Nonce lease conflict on sender domain."
+    }
+  ],
+  "schema_version": "1.0.0"
+}
