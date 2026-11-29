@@ -690,7 +690,31 @@ impl SimulationOutput {
     }
 }
 
-fn negative_report_debit_for_account(
+fn observed_report_debit_for_account(
+    report: &SimulationReport,
+    account: Address,
+    asset: AssetId,
+) -> Result<U256, SimError> {
+    let delta = report
+        .token_deltas
+        .iter()
+        .find(|d| d.account == account && d.asset == asset)
+        .ok_or_else(|| {
+            SimError::ContextMismatch(format!(
+                "R5-B1: certified SimulationReport lacks explicit REVM-observed balance entry for custody account {account} and asset {asset:?}"
+            ))
+        })?;
+    let Some(neg) = delta.delta_raw_signed.as_str().strip_prefix('-') else {
+        return Ok(U256::ZERO);
+    };
+    U256::from_str_radix(neg, 10).map_err(|_| {
+        SimError::ContextMismatch(String::from(
+            "R3-B2: malformed negative token_delta in certified SimulationReport",
+        ))
+    })
+}
+
+fn optional_negative_report_debit_for_account(
     report: &SimulationReport,
     account: Address,
     asset: AssetId,
@@ -735,16 +759,18 @@ fn derive_certified_wave_debit(
                     ))
                 })?;
             let sender_sim_debit =
-                negative_report_debit_for_account(report, bundle.sender, target_asset)?
+                observed_report_debit_for_account(report, bundle.sender, target_asset)?
                     .saturating_sub(gas_fee_wei);
+            // R5-B1: Always require explicit REVM-observed pre/post balance coverage for
+            // `custody_account` (never silently treat a missing delta entry as 0).
             let custody_debit = if custody_account == bundle.sender {
                 U256::ZERO
             } else {
-                negative_report_debit_for_account(report, custody_account, target_asset)?
+                observed_report_debit_for_account(report, custody_account, target_asset)?
             };
             let exec_debit =
                 if bundle.executor != bundle.sender && bundle.executor != custody_account {
-                    negative_report_debit_for_account(report, bundle.executor, target_asset)?
+                    observed_report_debit_for_account(report, bundle.executor, target_asset)?
                 } else {
                     U256::ZERO
                 };
@@ -765,19 +791,28 @@ fn derive_certified_wave_debit(
             Ok(actual)
         }
         hpm_domain::AssetKind::Erc20(_) => {
-            let mut total = negative_report_debit_for_account(report, bundle.sender, target_asset)?;
-            if custody_account != bundle.sender {
-                let custody_debit =
-                    negative_report_debit_for_account(report, custody_account, target_asset)?;
-                total = total.checked_add(custody_debit).ok_or_else(|| {
+            // R5-B1: Require explicit REVM-observed pre/post balance entry for `(custody_account,
+            // target_asset)` (fail closed if unobserved — never silently treat missing delta as 0!).
+            let mut total =
+                observed_report_debit_for_account(report, custody_account, target_asset)?;
+            if bundle.sender != custody_account {
+                let sender_debit = optional_negative_report_debit_for_account(
+                    report,
+                    bundle.sender,
+                    target_asset,
+                )?;
+                total = total.checked_add(sender_debit).ok_or_else(|| {
                     SimError::ContextMismatch(String::from(
-                        "R3-B2: Wave 1+ ERC-20 custody spend debit overflowed U256",
+                        "R3-B2: Wave 1+ ERC-20 sender spend debit overflowed U256",
                     ))
                 })?;
             }
             if bundle.executor != bundle.sender && bundle.executor != custody_account {
-                let exec_debit =
-                    negative_report_debit_for_account(report, bundle.executor, target_asset)?;
+                let exec_debit = optional_negative_report_debit_for_account(
+                    report,
+                    bundle.executor,
+                    target_asset,
+                )?;
                 total = total.checked_add(exec_debit).ok_or_else(|| {
                     SimError::ContextMismatch(String::from(
                         "R3-B2: Wave 1+ ERC-20 executor spend debit overflowed U256",
@@ -1327,8 +1362,10 @@ fn assemble_simulation_output(
         Vec::new()
     };
 
+    let managed_custody = collect_managed_custody_accounts(ctx.bundle, ctx.req);
     let token_deltas = build_token_deltas(
         ctx.bundle.chain,
+        &managed_custody,
         &ctx.observed.pre.eth,
         &ctx.observed.post.eth,
         &ctx.observed.pre.erc20,
@@ -3836,6 +3873,7 @@ fn accumulate_state_diff(
 
 fn build_token_deltas(
     chain: Chain,
+    managed_custody: &BTreeSet<Address>,
     pre_eth: &BTreeMap<Address, U256>,
     post_eth: &BTreeMap<Address, U256>,
     pre_erc20: &BTreeMap<TrackedBalanceQuery, U256>,
@@ -3844,8 +3882,13 @@ fn build_token_deltas(
     let mut deltas = Vec::new();
 
     for (&addr, &pre) in pre_eth {
-        let post = post_eth.get(&addr).copied().unwrap_or(U256::ZERO);
-        if pre != post {
+        let Some(&post) = post_eth.get(&addr) else {
+            continue;
+        };
+        // R5-B1: Emit an explicit entry for every managed custody account (even when pre == post)
+        // AND every non-zero native balance change so `certify_wave_spend_for_recipient` can
+        // distinguish REVM-observed zero-delta custody accounts from unobserved accounts.
+        if pre != post || managed_custody.contains(&addr) {
             let signed = format_u256_diff(pre, post);
             deltas.push(TokenDeltaDto {
                 account: addr,
@@ -3857,16 +3900,18 @@ fn build_token_deltas(
     }
 
     for (&q, &pre) in pre_erc20 {
-        let post = post_erc20.get(&q).copied().unwrap_or(U256::ZERO);
-        if pre != post {
-            let signed = format_u256_diff(pre, post);
-            deltas.push(TokenDeltaDto {
-                account: q.account,
-                asset: AssetId::erc20(chain, q.token),
-                display: format!("{signed} raw"),
-                delta_raw_signed: signed,
-            });
-        }
+        let Some(&post) = post_erc20.get(&q) else {
+            continue;
+        };
+        // R5-B1: Always emit every explicitly observed pre/post ERC-20 `balanceOf` pair (even when
+        // pre == post) so unobserved `(custody_account, token)` pairs fail closed.
+        let signed = format_u256_diff(pre, post);
+        deltas.push(TokenDeltaDto {
+            account: q.account,
+            asset: AssetId::erc20(chain, q.token),
+            display: format!("{signed} raw"),
+            delta_raw_signed: signed,
+        });
     }
 
     deltas

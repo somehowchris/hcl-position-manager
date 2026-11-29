@@ -1127,7 +1127,12 @@ impl HpmRuntime {
 
     /// Resumes an interrupted `ReservedPendingBroadcast` journal entry strictly enforcing the
     /// durably persisted `(bundle_expires_at_unix_secs, approval_expires_at_unix_secs)` deadlines
-    /// and live `CrossChainSagaStore` submission claims (`R2-B1` / `M1` / `M3`).
+    /// and live `CrossChainSagaStore` submission claims (`R2-B1` / `R5-M1` / `M1` / `M3`).
+    ///
+    /// When recovering a Wave 1+ execution that crashed between atomic journal reservation and
+    /// claim envelope binding, pass `recovery_bundle: Some(&bundle)` so `Broadcaster` can
+    /// authenticate the persisted `raw_eip2718` envelopes against the sealed bundle and finish
+    /// claim binding before submitting.
     ///
     /// # Errors
     ///
@@ -1138,6 +1143,7 @@ impl HpmRuntime {
         &self,
         execution_id: ExecutionId,
         tx_index: u32,
+        recovery_bundle: Option<&LoweredBundle>,
         now_unix_secs: u64,
     ) -> Result<BroadcastedTx, RuntimeError> {
         let broadcaster = self
@@ -1149,6 +1155,7 @@ impl HpmRuntime {
                 execution_id,
                 tx_index,
                 self.saga_store.as_deref(),
+                recovery_bundle,
                 now_unix_secs,
             )
             .await?)
@@ -1623,11 +1630,25 @@ impl HpmRuntime {
         }
 
         let reapproval = resim.reapproval;
+        let mut sim_context = resim.sim_context;
+        // R5-B1: Always ensure `saga.recipient` and `(saga.recipient, expected_dst_asset)` are
+        // explicitly observed in local REVM 42 so post-arrival wave spend attestation never misses
+        // custody balance deltas.
+        sim_context.managed_accounts.insert(saga.recipient);
+        if let AssetKind::Erc20(dst_token) = saga.expected_dst_asset.kind {
+            let query = TrackedBalanceQuery {
+                account: saga.recipient,
+                token: dst_token,
+            };
+            if !sim_context.tracked_balances.contains(&query) {
+                sim_context.tracked_balances.push(query);
+            }
+        }
         let lowered_and_simulated = self.lower_and_simulate(LowerAndSimulateRequest {
             lowering_request: resim.lowering_request,
             lowering_policy: resim.lowering_policy,
             backend: resim.backend,
-            sim_context: resim.sim_context,
+            sim_context,
             accounting: resim.accounting,
             plan_output: None,
             expected_approval_digest: None,
