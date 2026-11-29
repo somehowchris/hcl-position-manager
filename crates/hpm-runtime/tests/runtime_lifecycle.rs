@@ -1648,8 +1648,9 @@ fn advance_cross_chain_saga_enforces_fc07_fresh_snapshot_resim_and_reapproval() 
     // and consumes the owned linear handle on release!
     let attestation = lowered_and_simulated
         .simulation
-        .certify_wave_spend(&lowered_and_simulated.sealed.bundle, dst_asset)
+        .certify_wave_spend_for_recipient(&lowered_and_simulated.sealed.bundle, dst_asset, SENDER)
         .expect("mint sealed CertifiedWaveSpendAttestation");
+    assert_eq!(attestation.attested_custody_account(), SENDER);
     assert_eq!(attestation.certified_debit_amount(), delivered);
     let claim = saga_store
         .acquire_submission_claim(boundary_id, &attestation, fresh_hdr.timestamp + 15)

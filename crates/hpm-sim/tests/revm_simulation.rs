@@ -4736,16 +4736,27 @@ fn r3b2_certify_wave_spend_attestation_authenticates_revm_debit_and_rejects_tamp
     .expect("simulate certified bundle");
 
     let att = out
-        .certify_wave_spend(&bundle, AssetId::native(Chain::EthereumMainnet))
-        .expect("certify_wave_spend mints sealed attestation");
+        .certify_wave_spend_for_recipient(&bundle, AssetId::native(Chain::EthereumMainnet), SENDER)
+        .expect("certify_wave_spend_for_recipient mints sealed attestation");
     assert!(att.verify_integrity());
     assert_eq!(att.execution_id(), bundle.compute_execution_id());
     assert_eq!(att.chain(), Chain::EthereumMainnet);
     assert_eq!(att.expected_sender(), SENDER);
+    assert_eq!(att.attested_custody_account(), SENDER);
     assert_eq!(att.total_bundle_txs(), 1);
     assert_eq!(att.certified_debit_amount(), tx_val);
 
-    // Tampered SimulationReport delta MUST fail closed inside `certify_wave_spend`!
+    // R4-B1: Zero custody account MUST fail closed!
+    let err_zero_custody = out
+        .certify_wave_spend_for_recipient(
+            &bundle,
+            AssetId::native(Chain::EthereumMainnet),
+            Address::ZERO,
+        )
+        .expect_err("zero custody_account MUST fail certify_wave_spend_for_recipient");
+    assert!(matches!(err_zero_custody, SimError::ContextMismatch(_)));
+
+    // Tampered SimulationReport delta MUST fail closed inside `certify_wave_spend_for_recipient`!
     let mut tampered_out = out.clone();
     tampered_out
         .report
@@ -4754,14 +4765,14 @@ fn r3b2_certify_wave_spend_attestation_authenticates_revm_debit_and_rejects_tamp
         .expect("delta")
         .delta_raw_signed = String::from("-1");
     let err_tamper = tampered_out
-        .certify_wave_spend(&bundle, AssetId::native(Chain::EthereumMainnet))
-        .expect_err("tampered report MUST fail certify_wave_spend");
+        .certify_wave_spend_for_recipient(&bundle, AssetId::native(Chain::EthereumMainnet), SENDER)
+        .expect_err("tampered report MUST fail certify_wave_spend_for_recipient");
     assert!(matches!(err_tamper, SimError::ContextMismatch(_)));
 
     // Mismatched target_asset chain MUST fail closed!
     let err_chain = out
-        .certify_wave_spend(&bundle, AssetId::native(Chain::Base))
-        .expect_err("wrong target_asset chain MUST fail certify_wave_spend");
+        .certify_wave_spend_for_recipient(&bundle, AssetId::native(Chain::Base), SENDER)
+        .expect_err("wrong target_asset chain MUST fail certify_wave_spend_for_recipient");
     assert!(matches!(err_chain, SimError::ContextMismatch(_)));
 }
 
@@ -4938,7 +4949,6 @@ fn r3m7_simulate_and_compare_verified_external_quote_revm_tests() {
             input_token: token_in,
             output_token: token_out,
             expected_input_amount: amount_in,
-            guard_address: None,
         })
         .expect("simulate_verified_external_quote mints sealed receipt");
     low_verified.receipt.verify_integrity().expect("integrity");
@@ -5012,7 +5022,6 @@ fn r3m7_simulate_and_compare_verified_external_quote_revm_tests() {
             input_token: token_in,
             output_token: token_out,
             expected_input_amount: amount_in,
-            guard_address: None,
         })
         .expect("superior quote receipt");
     let superior_sub = ExternalQuoteSubmission {
@@ -5070,7 +5079,69 @@ fn r3m7_simulate_and_compare_verified_external_quote_revm_tests() {
             input_token: token_in,
             output_token: token_out,
             expected_input_amount: amount_in,
-            guard_address: None,
         });
     assert!(matches!(err_multi, Err(SimError::ContextMismatch(_))));
+
+    // R4-M4: Side call to an arbitrary non-canonical "fake guard" contract inside a Multicall3
+    // wrapper MUST fail closed (zero caller-selected guard exemption!).
+    let mut fake_guard_cd = Vec::with_capacity(68);
+    fake_guard_cd.extend_from_slice(&set_bal_sel);
+    fake_guard_cd.extend_from_slice(&[0u8; 12]);
+    fake_guard_cd.extend_from_slice(SENDER.as_slice());
+    fake_guard_cd.extend_from_slice(&high_out.to_be_bytes::<32>());
+    let mc3_side_call_code =
+        build_mc3_forwarding_bytecode(TOKEN, &fake_guard_cd, Some(BEACON_ADDR), 2);
+    let noop_side_contract: Vec<u8> = vec![0x00]; // STOP (non-canonical guard codehash!)
+    let mut side_snap = OfflineWitnessSnapshot::pinned_to(hdr);
+    side_snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+    side_snap.insert_empty_account(COINBASE);
+    side_snap.insert_contract(PROXY_ADDR, &mc3_side_call_code, U256::ZERO, 1);
+    side_snap.insert_contract(TOKEN, &payable_erc20_bytes, U256::ZERO, 1);
+    side_snap.insert_contract(BEACON_ADDR, &noop_side_contract, U256::ZERO, 1);
+    let mut side_bundle =
+        build_multicall3_test_bundle(&hdr, &mandate, PROXY_ADDR, TOKEN, amount_in);
+    side_bundle.executor = PROXY_ADDR;
+    side_bundle.postcondition_commitment = Some(PostConditionCommitment {
+        guard_address: BEACON_ADDR,
+        mandatory_guard_call_index: 1,
+        checks_digest: B256::repeat_byte(0x77),
+        min_output_check_count: 1,
+        health_check_count: 0,
+        codehash_pin_count: 0,
+    });
+    let mut side_sim_req = default_sim_request(0xC4, hdr, mandate, token_in);
+    side_sim_req.allowed_recipients.insert(SENDER);
+    side_sim_req.allowed_recipients.insert(TOKEN);
+    side_sim_req.allowed_recipients.insert(PROXY_ADDR);
+    side_sim_req.allowed_recipients.insert(BEACON_ADDR);
+    side_sim_req.tracked_balances.push(TrackedBalanceQuery {
+        account: SENDER,
+        token: TOKEN,
+    });
+    side_sim_req
+        .asset_prices
+        .insert(token_in, AssetBasePrice::one());
+    side_sim_req
+        .asset_prices
+        .insert(token_out, AssetBasePrice::one());
+    let err_side =
+        hpm_sim::simulate_verified_external_quote(hpm_sim::VerifiedExternalQuoteRequest {
+            bundle: &side_bundle,
+            sim_request: &side_sim_req,
+            backend: SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+                side_snap,
+                WitnessMissPolicy::AllowEmptyAccountLookup,
+            )),
+            snapshot: &pool_snap,
+            quoted_target: TOKEN,
+            quoted_calldata: &fake_guard_cd,
+            recipient: SENDER,
+            input_token: token_in,
+            output_token: token_out,
+            expected_input_amount: amount_in,
+        });
+    assert!(
+        matches!(err_side, Err(SimError::ContextMismatch(_))),
+        "R4-M4: arbitrary non-canonical side call / fake guard MUST fail closed, got {err_side:?}"
+    );
 }

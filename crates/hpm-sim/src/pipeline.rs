@@ -148,6 +148,10 @@ mod guard_abi {
     }
 }
 
+/// Exact 4-byte selector for `HpmPostConditionGuard.assertPostConditions(PostConditionBundle)`.
+pub(crate) const ASSERT_POST_CONDITIONS_SELECTOR: [u8; 4] =
+    guard_abi::assertPostConditionsCall::SELECTOR;
+
 /// Canonical Ethereum Mainnet USDT address (known legacy void-return ERC-20 token).
 pub const MAINNET_USDT_ADDRESS: Address =
     alloy_primitives::address!("0xdAC17F958D2ee523a2206206994597C13D831ec7");
@@ -468,10 +472,11 @@ impl SimulationOutcomeEvidence {
 }
 
 /// Sealed REVM-authenticated wave spend attestation minted strictly by
-/// [`SimulationOutput::certify_wave_spend`] (`R3-B2` / `FC-07`).
+/// [`SimulationOutput::certify_wave_spend_for_recipient`] (`R3-B2` / `R4-B1` / `FC-07`).
 ///
-/// All fields are private so callers cannot fabricate a spend debit, bundle envelope count, or
-/// `simulation_outcome_digest` when acquiring a `CrossChainSagaStore` submission claim.
+/// All fields are private so callers cannot fabricate a spend debit, custody account, bundle
+/// envelope count, or `simulation_outcome_digest` when acquiring a `CrossChainSagaStore`
+/// submission claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CertifiedWaveSpendAttestation {
     execution_id: ExecutionId,
@@ -479,6 +484,7 @@ pub struct CertifiedWaveSpendAttestation {
     simulation_outcome_digest: B256,
     approval_digest: B256,
     expected_sender: Address,
+    attested_custody_account: Address,
     total_bundle_txs: u32,
     sealed_bundle_digest: B256,
     target_asset: AssetId,
@@ -515,6 +521,12 @@ impl CertifiedWaveSpendAttestation {
     #[must_use]
     pub const fn expected_sender(&self) -> Address {
         self.expected_sender
+    }
+
+    /// Mandatory non-zero custody account (`saga.recipient`) whose spend debit is attested (`R4-B1`).
+    #[must_use]
+    pub const fn attested_custody_account(&self) -> Address {
+        self.attested_custody_account
     }
 
     /// Exact number of immutable envelopes in `bundle.transactions`.
@@ -554,6 +566,7 @@ impl CertifiedWaveSpendAttestation {
             && !self.simulation_outcome_digest.is_zero()
             && !self.approval_digest.is_zero()
             && !self.expected_sender.is_zero()
+            && !self.attested_custody_account.is_zero()
             && self.total_bundle_txs > 0
             && !self.sealed_bundle_digest.is_zero()
             && !self.certified_debit_amount.is_zero()
@@ -568,6 +581,7 @@ impl CertifiedWaveSpendAttestation {
             .write_b256(self.simulation_outcome_digest)
             .write_b256(self.approval_digest)
             .write_address(self.expected_sender)
+            .write_address(self.attested_custody_account)
             .write_u32(self.total_bundle_txs)
             .write_b256(self.sealed_bundle_digest);
         write_asset_id(&mut w, self.target_asset);
@@ -593,45 +607,27 @@ pub struct SimulationOutput {
 }
 
 impl SimulationOutput {
-    /// Mints a sealed [`CertifiedWaveSpendAttestation`] directly from this REVM-certified
-    /// simulation output and its exact sealed `bundle` (`R3-B2` / `FC-07`).
+    /// Mints a sealed [`CertifiedWaveSpendAttestation`] bound to a mandatory non-zero
+    /// `custody_account` (`saga.recipient`), measuring the REVM-verified net debit covering
+    /// `bundle.sender`, `custody_account`, and `bundle.executor` (`R3-B2` / `R4-B1` / `FC-07`).
     ///
     /// # Errors
     ///
-    /// Returns [`SimError::ContextMismatch`] if `bundle` fails sealed invariant validation,
-    /// `report` lacks an authentic matching [`SimulationCertificate`], `target_asset.chain`
-    /// disagrees with `bundle.chain`, or REVM observed zero net debit for `target_asset`.
-    pub fn certify_wave_spend(
-        &self,
-        bundle: &LoweredBundle,
-        target_asset: AssetId,
-    ) -> Result<CertifiedWaveSpendAttestation, SimError> {
-        self.certify_wave_spend_inner(bundle, target_asset, None)
-    }
-
-    /// Mints a sealed [`CertifiedWaveSpendAttestation`] including any REVM-observed debit on an
-    /// explicit custody `recipient` address (distinct from `bundle.sender`, e.g., Safe/vault)
-    /// (`R3-B2` / `FC-07`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SimError::ContextMismatch`] under the same fail-closed conditions as
-    /// [`Self::certify_wave_spend`].
+    /// Returns [`SimError::ContextMismatch`] if `custody_account` is zero, `bundle` fails sealed
+    /// invariant validation, `report` lacks an authentic matching [`SimulationCertificate`],
+    /// `target_asset.chain` disagrees with `bundle.chain`, or REVM observed zero net debit for
+    /// `target_asset`.
     pub fn certify_wave_spend_for_recipient(
         &self,
         bundle: &LoweredBundle,
         target_asset: AssetId,
-        recipient: Address,
+        custody_account: Address,
     ) -> Result<CertifiedWaveSpendAttestation, SimError> {
-        self.certify_wave_spend_inner(bundle, target_asset, Some(recipient))
-    }
-
-    fn certify_wave_spend_inner(
-        &self,
-        bundle: &LoweredBundle,
-        target_asset: AssetId,
-        extra_recipient: Option<Address>,
-    ) -> Result<CertifiedWaveSpendAttestation, SimError> {
+        if custody_account.is_zero() {
+            return Err(SimError::ContextMismatch(String::from(
+                "R4-B1: custody_account must be non-zero when certifying Wave 1+ spend",
+            )));
+        }
         bundle.validate_sealed_invariants().map_err(|e| {
             SimError::ContextMismatch(format!(
                 "R3-B2: cannot certify wave spend on invalid bundle: {e}"
@@ -670,13 +666,14 @@ impl SimulationOutput {
         verify_report_matches_certificate(&self.report, cert, &self.outcome_evidence)?;
 
         let certified_debit_amount =
-            derive_certified_wave_debit(bundle, &self.report, target_asset, extra_recipient)?;
+            derive_certified_wave_debit(bundle, &self.report, target_asset, custody_account)?;
         let mut att = CertifiedWaveSpendAttestation {
             execution_id: exec_id,
             chain: bundle.chain,
             simulation_outcome_digest: cert.simulation_outcome_digest,
             approval_digest: cert.approval_digest,
             expected_sender: bundle.sender,
+            attested_custody_account: custody_account,
             total_bundle_txs,
             sealed_bundle_digest: bundle.transactions_digest(),
             target_asset,
@@ -719,7 +716,7 @@ fn derive_certified_wave_debit(
     bundle: &LoweredBundle,
     report: &SimulationReport,
     target_asset: AssetId,
-    extra_recipient: Option<Address>,
+    custody_account: Address,
 ) -> Result<U256, SimError> {
     match target_asset.kind {
         hpm_domain::AssetKind::Native => {
@@ -740,15 +737,21 @@ fn derive_certified_wave_debit(
             let sender_sim_debit =
                 negative_report_debit_for_account(report, bundle.sender, target_asset)?
                     .saturating_sub(gas_fee_wei);
-            let recipient_debit = match extra_recipient {
-                Some(rcpt) if rcpt != bundle.sender => {
-                    negative_report_debit_for_account(report, rcpt, target_asset)?
-                }
-                _ => U256::ZERO,
+            let custody_debit = if custody_account == bundle.sender {
+                U256::ZERO
+            } else {
+                negative_report_debit_for_account(report, custody_account, target_asset)?
             };
+            let exec_debit =
+                if bundle.executor != bundle.sender && bundle.executor != custody_account {
+                    negative_report_debit_for_account(report, bundle.executor, target_asset)?
+                } else {
+                    U256::ZERO
+                };
             let actual = tx_value_sum
                 .max(sender_sim_debit)
-                .checked_add(recipient_debit)
+                .checked_add(custody_debit)
+                .and_then(|v| v.checked_add(exec_debit))
                 .ok_or_else(|| {
                     SimError::ContextMismatch(String::from(
                         "R3-B2: Wave 1+ native spend debit overflowed U256",
@@ -763,17 +766,16 @@ fn derive_certified_wave_debit(
         }
         hpm_domain::AssetKind::Erc20(_) => {
             let mut total = negative_report_debit_for_account(report, bundle.sender, target_asset)?;
-            if let Some(rcpt) = extra_recipient
-                && rcpt != bundle.sender
-            {
-                let rcpt_debit = negative_report_debit_for_account(report, rcpt, target_asset)?;
-                total = total.checked_add(rcpt_debit).ok_or_else(|| {
+            if custody_account != bundle.sender {
+                let custody_debit =
+                    negative_report_debit_for_account(report, custody_account, target_asset)?;
+                total = total.checked_add(custody_debit).ok_or_else(|| {
                     SimError::ContextMismatch(String::from(
-                        "R3-B2: Wave 1+ ERC-20 recipient spend debit overflowed U256",
+                        "R3-B2: Wave 1+ ERC-20 custody spend debit overflowed U256",
                     ))
                 })?;
             }
-            if bundle.executor != bundle.sender && extra_recipient != Some(bundle.executor) {
+            if bundle.executor != bundle.sender && bundle.executor != custody_account {
                 let exec_debit =
                     negative_report_debit_for_account(report, bundle.executor, target_asset)?;
                 total = total.checked_add(exec_debit).ok_or_else(|| {
