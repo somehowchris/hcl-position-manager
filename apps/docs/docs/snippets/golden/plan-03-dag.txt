@@ -1,0 +1,30 @@
+╭─ HPM FLOW EXECUTION DAG ───────────────────────────────────────────────╮
+│ Plan: 0x60133721…c0d792 │ Strategy: parallel_pre_async (DEFAULT) │ Approval: ⏸ SIMULATION REQUIRED │
+├─ OPTIMIZATION TELEMETRY (5-PASS COMPILER) ───────────────────────────────────────────┤
+│  ● Pooled RPC reads: 0   │ Coalesced approvals: 0   │ Merged swaps: 0
+│  ● Netted flows: 0       │ Eliminated bridges: 0    │ Est. gas saved: 0 units
+├─ FLOW GRAPH TOPOLOGY (14 nodes · 11 edges · 1 atomic bundles · 0 async boundaries) ─┤
+│  WAVE 0 — PRE-ASYNC (parallel_pre_async (DEFAULT))
+│  ┌─ ⟦ B0: base · Weiroll · Atomic · exec=0x52f76a12…2f8241 ⟧ ─┐
+│  │  ├─▶ ● [#1] convex_swap: swap.fund_aero_usdt_leg
+│  │  ├─▶ ● [#3] deposit: deposit.deploy_aero_cl_10pct
+│  │  ├─▶ ● [#5] deposit: deposit.deploy_morpho_vault_50pct
+│  │  ├─▶ ● [#7] deposit: deposit.deploy_moonwell_20pct
+│  │  ├─▶ ● [#9] deposit: deposit.deploy_aave_v3_20pct
+│  │  ├─▶ ● [#10] claim: claim.harvest_aero_rewards
+│  │  ├─▶ ● [#11] claim: claim.harvest_well_rewards
+│  │  └─▶ ● [#13] deposit: deposit.sweep_into_morpho_vault
+│  └─────────────────────────────────────────────────────────────────────────────┘
+├─ DEPENDENCY EDGES ───────────────────────────────────────────────────────────────────┤
+│  [#0] const ──▶ [#1] swap.fund_aero_usdt_leg  [token_flow]
+│  [#2] const ──▶ [#3] deposit.deploy_aero_cl_10pct  [token_flow]
+│  [#1] swap.fund_aero_usdt_leg ══▶ [#3] deposit.deploy_aero_cl_10pct  [runtime_binding]
+│  [#4] const ──▶ [#5] deposit.deploy_morpho_vault_50pct  [token_flow]
+│  [#6] const ──▶ [#7] deposit.deploy_moonwell_20pct  [token_flow]
+│  [#8] const ──▶ [#9] deposit.deploy_aave_v3_20pct  [token_flow]
+│  [#12] const ──▶ [#13] deposit.sweep_into_morpho_vault  [token_flow]
+│  [#3] deposit.deploy_aero_cl_10pct ┊─▶ [#5] deposit.deploy_morpho_vault_50pct  [resource_order]
+│  [#5] deposit.deploy_morpho_vault_50pct ┊─▶ [#7] deposit.deploy_moonwell_20pct  [resource_order]
+│  [#7] deposit.deploy_moonwell_20pct ┊─▶ [#9] deposit.deploy_aave_v3_20pct  [resource_order]
+│  [#9] deposit.deploy_aave_v3_20pct ┊─▶ [#13] deposit.sweep_into_morpho_vault  [resource_order]
+╰──────────────────────────────────────────────────────────────────────────────────────╯

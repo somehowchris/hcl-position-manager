@@ -26,7 +26,7 @@ use crate::error::CliError;
 
 /// Permanently banned non-RPC third-party data/indexer/simulation vendor host patterns
 /// (`INV-CLI-04`, aligned 1:1 with `hpm_rpc::guard`).
-const BANNED_NON_RPC_HOSTS: [&str; 15] = [
+pub const BANNED_NON_RPC_HOSTS: [&str; 15] = [
     "defillama",
     "llama.fi",
     "thegraph",

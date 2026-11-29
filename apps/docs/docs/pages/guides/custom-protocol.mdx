@@ -1,0 +1,101 @@
+---
+title: Authoring a Custom Protocol
+description: Zero-Rust ERC-4626 custom protocol walkthrough, RegistryOnly module resolution, concrete call lowering rules, and the Rust math boundary.
+---
+
+# Authoring a Custom Protocol
+
+Most ERC-4626 vaults, ERC-20 wrappers, lending markets, and custom routers can be integrated into HPM with **zero Rust code** by declaring `asset`, `contract`, `protocol`, `position`, and concrete ABI `call` blocks in HCL2.
+
+## Zero-Rust Walkthrough: Custom ERC-4626 Vault on Base
+
+This complete strategy declares a custom ERC-4626 protocol, binds its Mode A `JsonAbi` contract (using the standard `contracts/abis/standards/ERC4626.json` ABI), declares the position, and lowers concrete ABI `call` blocks ready for `hpm simulate`:
+
+```hcl
+workspace "custom_erc4626_demo" {
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  async_strategy  = "parallel_pre_async"
+  base_currency   = asset.usdc_base
+  owner           = "0x1111111111111111111111111111111111111111"
+}
+
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+  symbol   = "USDC"
+}
+
+protocol "my_erc4626_vault" {
+  archetype               = "erc4626_vault"
+  chains                  = ["base"]
+  receipt_standard        = "erc20_fungible"
+  yield_kinds             = ["native_yield"]
+  requires_fungible_input = true
+  display_name            = "Custom Base USDC Vault"
+  version                 = "1.0.0"
+}
+
+contract "usdc_token" {
+  chain      = "base"
+  address    = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  abi_file   = "abis/standards/ERC20.json"
+  abi_sha256 = "fe2b039dbbc74093efa0b46b7d1d9826e4db2ba0a3c9f1645b63db218ae16d4a"
+}
+
+contract "custom_vault" {
+  chain      = "base"
+  address    = "0x7BfA7C4f149E7415b73bdeDfe609237e29CBF34A"
+  abi_file   = "abis/standards/ERC4626.json"
+  abi_sha256 = "605868a3b9fe800021f71f4e7dcba30e07314ae5d6630d77f6624a4d76a0dade"
+}
+
+risk_mandate "custom_vault_guard" {
+  chains              = ["base"]
+  protocols           = ["my_erc4626_vault"]
+  max_slippage_bps    = bps(50)
+  max_drain_bps       = bps(100)
+  borrow              = "forbidden"
+  allow_raw_calldata  = false
+  allow_metamorphic   = false
+}
+
+locals {
+  deposit_assets = units("1000.00", asset.usdc_base)
+  vault_addr     = address("0x7BfA7C4f149E7415b73bdeDfe609237e29CBF34A")
+  receiver_addr  = address("0x1111111111111111111111111111111111111111")
+}
+
+call "approve_usdc" {
+  contract = contract.usdc_token
+  chain    = "base"
+  call     = usdc_token::approve(local.vault_addr, local.deposit_assets)
+  mandate  = "custom_vault_guard"
+}
+
+call "deposit_into_vault" {
+  contract = contract.custom_vault
+  chain    = "base"
+  call     = custom_vault::deposit(local.deposit_assets, local.receiver_addr)
+  mandate  = "custom_vault_guard"
+}
+```
+
+## Five Crucial Authoring Rules & Sharp Edges
+
+1. **CLI & API Use `ModuleResolutionPolicy::RegistryOnly`:**
+   Today, `hpm` CLI and `hpm serve` only resolve `module { source = "..." }` imports registered with exact SHA-256 pins in `protocols/manifest.toml` (there is no `--module-dir` CLI flag yet). To test a brand-new custom protocol without editing `protocols/manifest.toml`, inline the `protocol`/`contract`/`call` blocks in your strategy `.hcl` (as shown above) or register a `.hcl` module + SHA-256 entry in `protocols/manifest.toml` and verify with `hpm protocols --verify`.
+2. **Concrete `call` Blocks & `--backend multicall3` for `hpm simulate`:**
+   High-level declarative verbs (`deposit`, `withdraw`) compile into the Flow DAG for `hpm plan`, whereas `hpm simulate` lowers **concrete typed ABI `call` blocks** (using `--backend multicall3` today) and refuses fail-closed (`INV-CLI-07`) to fabricate synthetic transactions when zero `call` blocks exist. For contracts outside the built-in offline witness (`WETH9`, `Multicall3`, `HpmPostConditionGuard`), supply `--rpc-url` pointing to your local eRPC proxy or Anvil fork.
+3. **Nested Position Flattening (`position.a.b.c` → `a_b_c`):**
+   When referencing nested position labels inside expressions or `parent = ...`, hierarchical names flatten cleanly to underscore-joined identifiers.
+4. **Relative `abi_file` Paths & Unix `O_NOFOLLOW` Confinement:**
+   All `abi_file` paths in `contract` blocks resolve strictly relative to `contracts/` (e.g., `abis/standards/ERC4626.json`). Path traversal (`..`) and symlinks escaping `contracts/` are rejected fail-closed (`O_NOFOLLOW`) to prevent TOCTOU file swaps.
+5. **When You DO Need Rust Code (`crates/hpm-protocols`):**
+   You only need to touch Rust when introducing:
+   - Custom AMM invariant / bonding-curve math in `hpm-protocols` + `hpm-routing`
+   - A new closed-enum `ProtocolArchetype` or `ProtocolId` variant in `hpm-domain`
+   - Custom onchain RPC-only position discovery probes in `hpm-indexer`
+
+Next: learn how to share reusable HCL modules across repositories in [Remote Git HCL Modules](/guides/remote-hcl).

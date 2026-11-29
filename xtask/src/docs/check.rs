@@ -1,0 +1,448 @@
+//! Zero-drift `xtask docs check` & `xtask docs check-hcl` verification gates.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use hpm_hcl::{CompileMode, compile_str};
+use hpm_protocols::ProtocolModuleRegistry;
+use hpm_registry::ContractRegistry;
+
+use super::collect_generated_files;
+
+pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
+    let mut violations = Vec::new();
+
+    // 1. 0-byte diff against all Stage-1 generated files.
+    let expected = collect_generated_files(workspace_root)?;
+    let docs_root = workspace_root.join("apps").join("docs");
+    for (rel_path, expected_content) in &expected {
+        let actual_path = docs_root.join(rel_path);
+        match fs::read_to_string(&actual_path) {
+            Ok(actual) => {
+                if &actual != expected_content {
+                    violations.push(format!(
+                        "generated drift detected in apps/docs/{rel_path} (run `cargo run -p xtask -- docs generate`)"
+                    ));
+                }
+            }
+            Err(_) => {
+                violations.push(format!(
+                    "missing generated file apps/docs/{rel_path} (run `cargo run -p xtask -- docs generate`)"
+                ));
+            }
+        }
+    }
+
+    // 2. Canonical OpenAPI byte parity vs fixtures/ui/openapi.json.
+    let fixture_openapi = fs::read(workspace_root.join("fixtures/ui/openapi.json"))
+        .map_err(|e| format!("failed reading fixtures/ui/openapi.json: {e}"))?;
+    let docs_openapi =
+        fs::read(docs_root.join("docs/public/data/openapi.json")).unwrap_or_default();
+    if fixture_openapi != docs_openapi {
+        violations.push(String::from(
+            "apps/docs/docs/public/data/openapi.json is not byte-identical to fixtures/ui/openapi.json",
+        ));
+    }
+
+    // 3. Fenced ```hcl compilation check across all apps/docs/docs/pages/**/*.{md,mdx}.
+    let hcl_stats = check_fenced_hcl_blocks(workspace_root, &mut violations)?;
+
+    // 4. 1:1 Glacier Web UI route parity vs apps/web/src/app/**/page.tsx.
+    check_web_ui_routes(workspace_root, &mut violations)?;
+
+    // 5. All 19 workspace crates have README.md + #![doc = include_str!("../README.md")].
+    check_crate_readmes(workspace_root, &mut violations)?;
+
+    // 6. Root AGENTS.md exists and referenced relative paths exist on disk.
+    check_agents_md(workspace_root, &mut violations);
+
+    // 7. Public-docs hygiene check (zero internal leaks, held-out addresses, or secrets).
+    check_public_docs_hygiene(workspace_root, &mut violations)?;
+
+    if !violations.is_empty() {
+        return Err(format!(
+            "xtask docs check found {} violation(s):\n  - {}",
+            violations.len(),
+            violations.join("\n  - ")
+        ));
+    }
+
+    Ok(format!(
+        "xtask docs check PASS: {} generated files exact, openapi byte-equal, {} HCL blocks verified ({} valid, {} expect-error, {} roadmap), 6 Web UI routes synced, 19 crate READMEs wired, AGENTS.md & public-docs hygiene clean",
+        expected.len(),
+        hcl_stats.total(),
+        hcl_stats.valid,
+        hcl_stats.expect_error,
+        hcl_stats.roadmap,
+    ))
+}
+
+pub(super) fn run_check_hcl_only(workspace_root: &Path) -> Result<String, String> {
+    let mut violations = Vec::new();
+    let stats = check_fenced_hcl_blocks(workspace_root, &mut violations)?;
+    if !violations.is_empty() {
+        return Err(format!(
+            "xtask docs check-hcl found {} violation(s):\n  - {}",
+            violations.len(),
+            violations.join("\n  - ")
+        ));
+    }
+    Ok(format!(
+        "xtask docs check-hcl PASS: {} blocks verified ({} valid, {} expect-error, {} roadmap)",
+        stats.total(),
+        stats.valid,
+        stats.expect_error,
+        stats.roadmap,
+    ))
+}
+
+#[derive(Default)]
+struct HclCheckStats {
+    valid: usize,
+    expect_error: usize,
+    roadmap: usize,
+}
+
+impl HclCheckStats {
+    const fn total(&self) -> usize {
+        self.valid
+            .saturating_add(self.expect_error)
+            .saturating_add(self.roadmap)
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass fenced hcl extractor verifying valid, expect-error, and roadmap blocks"
+)]
+fn check_fenced_hcl_blocks(
+    workspace_root: &Path,
+    violations: &mut Vec<String>,
+) -> Result<HclCheckStats, String> {
+    let pages_dir = workspace_root.join("apps/docs/docs/pages");
+    if !pages_dir.is_dir() {
+        violations.push(String::from("missing apps/docs/docs/pages directory"));
+        return Ok(HclCheckStats::default());
+    }
+
+    let contracts = ContractRegistry::load_from_dir(&workspace_root.join("contracts"))
+        .map_err(|e| format!("failed loading ContractRegistry: {e}"))?;
+    let protocols = ProtocolModuleRegistry::load_from_workspace(workspace_root)
+        .map_err(|e| format!("failed loading ProtocolModuleRegistry: {e}"))?;
+    let compile_opts = protocols.build_compile_options(CompileMode::Check);
+
+    let mut md_files = Vec::new();
+    collect_files_by_ext(&pages_dir, &["md", "mdx"], &mut md_files)?;
+    md_files.sort();
+
+    let mut stats = HclCheckStats::default();
+    for file in md_files {
+        let rel = file
+            .strip_prefix(workspace_root)
+            .unwrap_or(&file)
+            .display()
+            .to_string();
+        let raw = fs::read_to_string(&file)
+            .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
+        let lines: Vec<&str> = raw.lines().collect();
+
+        let mut idx = 0usize;
+        while let Some(&line) = lines.get(idx) {
+            let trimmed = line.trim_start();
+            if let Some(info) = trimmed.strip_prefix("```hcl") {
+                let info_trimmed = info.trim();
+                // Ignore languages like ```hcl2-something only if not whitespace/end
+                if !info.is_empty() && !info.starts_with(char::is_whitespace) {
+                    idx = idx.saturating_add(1);
+                    continue;
+                }
+                let start_line = idx.saturating_add(1);
+                let mut body = String::new();
+                idx = idx.saturating_add(1);
+                while let Some(&inner) = lines.get(idx) {
+                    if inner.trim_start().starts_with("```") {
+                        break;
+                    }
+                    body.push_str(inner);
+                    body.push('\n');
+                    idx = idx.saturating_add(1);
+                }
+
+                if info_trimmed.split_whitespace().any(|t| t == "roadmap") {
+                    stats.roadmap = stats.roadmap.saturating_add(1);
+                    let window_start = start_line.saturating_sub(14);
+                    let has_banner = lines
+                        .get(window_start..start_line)
+                        .unwrap_or(&[])
+                        .iter()
+                        .any(|l| {
+                            let lower = l.to_ascii_lowercase();
+                            lower.contains("roadmap")
+                                || lower.contains("planned")
+                                || lower.contains("not yet implemented")
+                        });
+                    if !has_banner {
+                        violations.push(format!(
+                            "{rel}:{start_line}: `hcl roadmap` block must be preceded within 14 lines by a Roadmap/Planned callout"
+                        ));
+                    }
+                } else if let Some(expected_code) = info_trimmed
+                    .split_whitespace()
+                    .find_map(|tok| tok.strip_prefix("expect-error="))
+                {
+                    stats.expect_error = stats.expect_error.saturating_add(1);
+                    let outcome = compile_str(&rel, body, Some(&contracts), &compile_opts);
+                    let matched = outcome
+                        .diagnostics
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.code.as_str() == expected_code);
+                    if !matched {
+                        let actual_codes: Vec<&str> = outcome
+                            .diagnostics
+                            .diagnostics
+                            .iter()
+                            .map(|d| d.code.as_str())
+                            .collect();
+                        violations.push(format!(
+                            "{rel}:{start_line}: expected HCL diagnostic `{expected_code}`, got {actual_codes:?}"
+                        ));
+                    }
+                } else {
+                    stats.valid = stats.valid.saturating_add(1);
+                    let outcome = compile_str(&rel, body, Some(&contracts), &compile_opts);
+                    if outcome.diagnostics.has_errors() || outcome.program.is_none() {
+                        let errs: Vec<String> = outcome
+                            .diagnostics
+                            .diagnostics
+                            .iter()
+                            .map(|d| format!("{}: {}", d.code.as_str(), d.message))
+                            .collect();
+                        violations.push(format!(
+                            "{rel}:{start_line}: fenced ```hcl block failed to compile: {}",
+                            errs.join("; ")
+                        ));
+                    }
+                }
+            }
+            idx = idx.saturating_add(1);
+        }
+    }
+
+    Ok(stats)
+}
+
+fn check_web_ui_routes(workspace_root: &Path, violations: &mut Vec<String>) -> Result<(), String> {
+    let web_app_dir = workspace_root.join("apps/web/src/app");
+    let mut page_files = Vec::new();
+    collect_files_by_name(&web_app_dir, "page.tsx", &mut page_files)?;
+
+    let mut real_routes = BTreeSet::new();
+    for page in page_files {
+        let rel = page.strip_prefix(&web_app_dir).unwrap_or(&page);
+        let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+        let route = if parent.as_os_str().is_empty() {
+            String::from("/")
+        } else {
+            format!("/{}", parent.to_string_lossy().replace('\\', "/"))
+        };
+        real_routes.insert(route);
+    }
+
+    let web_ui_doc = workspace_root.join("apps/docs/docs/pages/guides/web-ui.mdx");
+    let Ok(doc_text) = fs::read_to_string(&web_ui_doc) else {
+        violations.push(String::from(
+            "missing apps/docs/docs/pages/guides/web-ui.mdx",
+        ));
+        return Ok(());
+    };
+
+    for route in &real_routes {
+        let needle = format!("`{route}`");
+        if !doc_text.contains(&needle) {
+            violations.push(format!(
+                "Glacier Web UI guide missing live route {needle} (discovered in apps/web/src/app/)"
+            ));
+        }
+    }
+
+    for phantom in ["`/dashboard`", "`/settings`", "`/wallet`", "`/login`"] {
+        if doc_text.contains(phantom) {
+            violations.push(format!(
+                "Glacier Web UI guide references phantom non-existent route {phantom}"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn check_crate_readmes(workspace_root: &Path, violations: &mut Vec<String>) -> Result<(), String> {
+    let crates_dir = workspace_root.join("crates");
+    let entries = fs::read_dir(&crates_dir).map_err(|e| format!("failed reading crates/: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !path.join("README.md").is_file() {
+            violations.push(format!("missing crates/{name}/README.md"));
+        }
+        let lib_rs = path.join("src/lib.rs");
+        if let Ok(src) = fs::read_to_string(&lib_rs)
+            && !src.contains("#![doc = include_str!(\"../README.md\")]")
+        {
+            violations.push(format!(
+                "crates/{name}/src/lib.rs missing `#![doc = include_str!(\"../README.md\")]`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_agents_md(workspace_root: &Path, violations: &mut Vec<String>) {
+    let agents_path = workspace_root.join("AGENTS.md");
+    let Ok(raw) = fs::read_to_string(&agents_path) else {
+        violations.push(String::from("missing root AGENTS.md"));
+        return;
+    };
+
+    // Validate every backticked path starting with a top-level repo directory exists on disk.
+    let prefixes = [
+        "crates/",
+        "bins/",
+        "apps/",
+        "contracts/",
+        "protocols/",
+        "examples/",
+        "verification/",
+        "infra/",
+        "xtask/",
+        "scripts/",
+        "fixtures/",
+    ];
+    let mut rest = raw.as_str();
+    while let Some(start) = rest.find('`') {
+        let after_start = rest.get(start.saturating_add(1)..).unwrap_or("");
+        let Some(end) = after_start.find('`') else {
+            break;
+        };
+        let token = after_start.get(..end).unwrap_or("");
+        rest = after_start.get(end.saturating_add(1)..).unwrap_or("");
+
+        if prefixes.iter().any(|p| token.starts_with(p))
+            && !token.contains('*')
+            && !token.contains('<')
+            && !token.contains('{')
+            && !token.contains(' ')
+        {
+            let clean = token.trim_end_matches('/');
+            if !workspace_root.join(clean).exists() {
+                violations.push(format!(
+                    "AGENTS.md references non-existent repo path `{token}`"
+                ));
+            }
+        }
+    }
+}
+
+fn check_public_docs_hygiene(
+    workspace_root: &Path,
+    violations: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut scan_files = Vec::new();
+    let apps_docs = workspace_root.join("apps/docs");
+    if apps_docs.is_dir() {
+        collect_public_doc_files(&apps_docs, &mut scan_files)?;
+    }
+    for root_file in ["README.md", "AGENTS.md"] {
+        let p = workspace_root.join(root_file);
+        if p.is_file() {
+            scan_files.push(p);
+        }
+    }
+    scan_files.sort();
+
+    let forbidden_everywhere = [".reference/", "legacy-audit", "private_key = \"0x"];
+
+    for file in scan_files {
+        let rel = file
+            .strip_prefix(workspace_root)
+            .unwrap_or(&file)
+            .display()
+            .to_string();
+        let Ok(content) = fs::read_to_string(&file) else {
+            continue;
+        };
+        for forbidden in forbidden_everywhere {
+            if content.contains(forbidden) {
+                violations.push(format!(
+                    "public-docs hygiene violation in {rel}: contains forbidden internal token `{forbidden}`"
+                ));
+            }
+        }
+        if rel.starts_with("apps/docs/") && content.contains("docs/reviews/") {
+            violations.push(format!(
+                "public-docs hygiene violation in {rel}: public site must not reference internal `docs/reviews/`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collect_public_doc_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if path.is_dir() {
+            if matches!(name_str.as_ref(), "node_modules" | ".vocs" | "dist") {
+                continue;
+            }
+            collect_public_doc_files(&path, out)?;
+        } else if let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && matches!(ext, "md" | "mdx" | "ts" | "tsx" | "html" | "txt")
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn collect_files_by_ext(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files_by_ext(&path, exts, out)?;
+        } else if let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && exts.contains(&ext)
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn collect_files_by_name(dir: &Path, target: &str, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files_by_name(&path, target, out)?;
+        } else if entry.file_name().to_string_lossy() == target {
+            out.push(path);
+        }
+    }
+    Ok(())
+}

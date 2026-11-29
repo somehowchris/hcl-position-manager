@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 //! Isolated transaction signer, pre-broadcast `ExecutionId` + store-backed
 //! [`hpm_bridge::BoundarySubmissionClaim`] safety gate, durable `redb` Journal-Before-Broadcast &
 //! [`NonceLease`] manager, and RPC-only [`Broadcaster`] (`SPEC-02`, `FC-01`, `FC-07`,

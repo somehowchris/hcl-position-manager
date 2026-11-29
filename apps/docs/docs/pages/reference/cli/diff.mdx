@@ -1,0 +1,24 @@
+---
+title: hpm diff
+description: Terraform-style desired HCL vs live observed onchain position diff
+---
+
+# `hpm diff`
+
+Terraform-style desired HCL vs live observed onchain position diff
+
+```bash
+hpm diff [OPTIONS]
+```
+
+## Options & Arguments
+
+| Argument / Flag | Required | Default | Possible Values | Description |
+| :--- | :---: | :--- | :--- | :--- |
+| `<FILE>` | yes | — | — | Path to the target `.hcl` strategy file |
+| `--rpc-url` | no | — | — | Optional explicit RPC URL to observe live onchain balances (strictly RPC-only) |
+| `--owner` | no | — | — | Optional wallet owner address override (`0x...`) |
+| `--var` | no | — | — | Input variable bindings (`KEY=VALUE`) |
+| `--json` | no | — | `true`, `false` | Emit machine-readable JSON diff report |
+
+See [CLI Overview & Global Flags](/reference/cli) for inherited global flags, environment variables, and exit codes.

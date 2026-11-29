@@ -31,9 +31,6 @@ pub struct InitArgs {
     /// Default cross-chain async mode (`parallel_pre_async` or `sequential_source_first`).
     #[arg(long, default_value = "parallel_pre_async")]
     pub async_mode: String,
-    /// Default base accounting currency (`USDC`, `ETH`, `cbBTC`).
-    #[arg(long, default_value = "USDC")]
-    pub base_currency: String,
     /// Overwrite existing `hpm.toml` / `strategies/main.hcl` if present.
     #[arg(long)]
     pub force: bool,
@@ -65,6 +62,7 @@ pub fn run(
     args: &InitArgs,
     workspace_root: Option<&Path>,
     erpc_url: &str,
+    base_currency: &str,
     global_format: OutputFormat,
     style: TerminalStyle,
 ) -> Result<(), CliError> {
@@ -96,7 +94,7 @@ pub fn run(
         schema_version: String::from(hpm_domain::SCHEMA_VERSION),
         erpc_url: String::from(erpc_url),
         chains: vec![String::from("mainnet"), String::from("base")],
-        base_currency: String::from(args.base_currency.as_str()),
+        base_currency: String::from(base_currency),
         default_backend: String::from(args.backend.as_str()),
         async_strategy: String::from(args.async_mode.as_str()),
         risk: HpmRiskConfig {
@@ -142,7 +140,7 @@ pub fn run(
         chain: chain_slug(chain),
         backend: String::from(args.backend.as_str()),
         async_strategy: String::from(args.async_mode.as_str()),
-        base_currency: String::from(args.base_currency.as_str()),
+        base_currency: String::from(base_currency),
         imported_modules: imported,
     };
 

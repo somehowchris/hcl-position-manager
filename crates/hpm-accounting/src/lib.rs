@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 //! Unique Custody-Root Claim-Graph Nested Position Accounting, Dual Valuation, Cash-Flow / Lot
 //! Ledger, and Generalized Historical Time-Series Engine (`SPEC-04`).
 //!

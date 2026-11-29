@@ -1,0 +1,23 @@
+---
+title: hpm check
+description: Static Stage-1 HCL verification & `miette` source-annotated diagnostics
+---
+
+# `hpm check`
+
+Static Stage-1 HCL verification & `miette` source-annotated diagnostics
+
+```bash
+hpm check [OPTIONS]
+```
+
+## Options & Arguments
+
+| Argument / Flag | Required | Default | Possible Values | Description |
+| :--- | :---: | :--- | :--- | :--- |
+| `<FILE>` | yes | — | — | Path to the `.hcl` strategy file to verify |
+| `--var` | no | — | — | Input variable bindings (`KEY=VALUE`) |
+| `--strict` | no | — | `true`, `false` | Treat warnings as compilation errors (`exit 1`) |
+| `--json` | no | — | `true`, `false` | Emit machine-readable JSON diagnostics and summary |
+
+See [CLI Overview & Global Flags](/reference/cli) for inherited global flags, environment variables, and exit codes.

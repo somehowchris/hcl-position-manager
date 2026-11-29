@@ -45,40 +45,63 @@ use crate::tty::InteractivePolicy;
     propagate_version = true
 )]
 pub struct Cli {
-    /// Project manifest path (`hpm.toml`; fallback: `HPM_CONFIG`).
-    #[arg(short = 'c', long, default_value = "./hpm.toml", global = true)]
+    /// Project manifest path (`hpm.toml`).
+    #[arg(
+        short = 'c',
+        long,
+        env = "HPM_CONFIG",
+        default_value = "./hpm.toml",
+        global = true
+    )]
     pub config: PathBuf,
-    /// Optional workspace root containing `contracts/manifest.toml` and `protocols/manifest.toml`
-    /// (fallback: `HPM_WORKSPACE_ROOT`).
-    #[arg(long, global = true)]
+    /// Optional workspace root containing `contracts/manifest.toml` and `protocols/manifest.toml`.
+    #[arg(long, env = "HPM_WORKSPACE_ROOT", global = true)]
     pub workspace_root: Option<PathBuf>,
-    /// Local `erpc` gateway base URL (strictly RPC-only; fallback: `HPM_ERPC_URL`).
-    #[arg(long, default_value = hpm_rpc::DEFAULT_ERPC_BASE_URL, global = true)]
+    /// Local `erpc` gateway base URL (strictly RPC-only).
+    #[arg(
+        long,
+        env = "HPM_ERPC_URL",
+        default_value = hpm_rpc::DEFAULT_ERPC_BASE_URL,
+        global = true
+    )]
     pub erpc_url: String,
-    /// Local durable `redb` data directory for pool snapshots, execution journal, and bridge sagas
-    /// (fallback: `HPM_DATA_DIR`).
-    #[arg(long, default_value = "./.hpm", global = true)]
+    /// Local durable `redb` data directory for pool snapshots, execution journal, and bridge sagas.
+    #[arg(long, env = "HPM_DATA_DIR", default_value = "./.hpm", global = true)]
     pub data_dir: PathBuf,
-    /// Portfolio accounting denominator currency (`USDC`, `ETH`, `WETH`, `cbBTC`, or `0x...`;
-    /// fallback: `HPM_BASE_CURRENCY`).
-    #[arg(long, default_value = "USDC", global = true)]
+    /// Portfolio accounting denominator currency (`USDC`, `ETH`, `WETH`, `cbBTC`, or `0x...`).
+    #[arg(long, env = "HPM_BASE_CURRENCY", default_value = "USDC", global = true)]
     pub base_currency: String,
-    /// Output format (`human`, `json`, `ndjson`, `compact`; fallback: `HPM_FORMAT`).
-    #[arg(long, value_enum, default_value_t = OutputFormat::Human, global = true)]
+    /// Output format (`human`, `json`, `ndjson`, or `compact`; `compact` currently renders the terse human summary).
+    #[arg(
+        long,
+        env = "HPM_FORMAT",
+        value_enum,
+        default_value_t = OutputFormat::Human,
+        global = true
+    )]
     pub format: OutputFormat,
     /// ANSI color mode (`auto`, `always`, `never`; always honors `NO_COLOR`).
     #[arg(long, value_enum, default_value_t = ColorMode::Auto, global = true)]
     pub color: ColorMode,
-    /// Glacier Ledger CLI theme (`glacier-dark`, `glacier-light`, `high-contrast`, `cvd-plus`;
-    /// fallback: `HPM_CLI_THEME`).
-    #[arg(long, value_enum, default_value_t = CliTheme::GlacierDark, global = true)]
+    /// Glacier Ledger CLI ANSI theme (`glacier-dark`, `glacier-light`, `high-contrast`, `cvd-plus`; applied when color is active).
+    #[arg(
+        long,
+        env = "HPM_CLI_THEME",
+        value_enum,
+        default_value_t = CliTheme::GlacierDark,
+        global = true
+    )]
     pub theme: CliTheme,
-    /// BCP-47 locale tag for human formatting (`en-US`, `de-CH`, `fr-CH`; fallback: `HPM_LOCALE`).
-    #[arg(long, default_value = "en-US", global = true)]
+    /// BCP-47 locale tag reserved for human output formatting (currently canonical `en-US` formatting).
+    #[arg(long, env = "HPM_LOCALE", default_value = "en-US", global = true)]
     pub locale: String,
-    /// Disable interactive TTY prompts; fail closed if explicit confirmation/input is missing
-    /// (fallback: `HPM_NON_INTERACTIVE=1`).
-    #[arg(long, global = true)]
+    /// Disable interactive TTY prompts; fail closed if explicit confirmation/input is missing.
+    #[arg(
+        long,
+        env = "HPM_NON_INTERACTIVE",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        global = true
+    )]
     pub non_interactive: bool,
     /// Enable structured verbose tracing logs to `stderr` (keeps `stdout` clean for JSON).
     #[arg(short = 'v', long, global = true)]
@@ -161,37 +184,17 @@ pub async fn dispatch(cli: Cli) -> Result<(), CliError> {
     };
     init_tracing(verbosity);
 
-    let env_non_interactive = std::env::var("HPM_NON_INTERACTIVE")
-        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
-    let interactive = if cli.non_interactive || env_non_interactive {
+    let interactive = if cli.non_interactive {
         InteractivePolicy::NonInteractive
     } else {
         InteractivePolicy::Interactive
     };
 
-    let config_path = if cli.config.as_path() == std::path::Path::new("./hpm.toml") {
-        std::env::var("HPM_CONFIG").map_or_else(|_| cli.config, PathBuf::from)
-    } else {
-        cli.config
-    };
-    let workspace_root = cli
-        .workspace_root
-        .or_else(|| std::env::var("HPM_WORKSPACE_ROOT").ok().map(PathBuf::from));
-    let data_dir = if cli.data_dir.as_path() == std::path::Path::new("./.hpm") {
-        std::env::var("HPM_DATA_DIR").map_or_else(|_| cli.data_dir, PathBuf::from)
-    } else {
-        cli.data_dir
-    };
-    let base_currency = if cli.base_currency == "USDC" {
-        std::env::var("HPM_BASE_CURRENCY").unwrap_or(cli.base_currency)
-    } else {
-        cli.base_currency
-    };
-    let erpc_override = if cli.erpc_url == hpm_rpc::DEFAULT_ERPC_BASE_URL {
-        std::env::var("HPM_ERPC_URL").unwrap_or(cli.erpc_url)
-    } else {
-        cli.erpc_url
-    };
+    let config_path = cli.config;
+    let workspace_root = cli.workspace_root;
+    let data_dir = cli.data_dir;
+    let base_currency = cli.base_currency;
+    let erpc_override = cli.erpc_url;
 
     let style = TerminalStyle::resolve(cli.color, cli.theme);
     let project_cfg = workspace::load_project_config(&config_path)?;
@@ -208,6 +211,7 @@ pub async fn dispatch(cli: Cli) -> Result<(), CliError> {
             args,
             workspace_root.as_deref(),
             effective_erpc,
+            &base_currency,
             cli.format,
             style,
         ),

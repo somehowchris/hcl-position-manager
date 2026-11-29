@@ -37,6 +37,158 @@ pub const MIN_CLMM_TICK: i64 = -887_272;
 /// Maximum Uniswap v3 / Slipstream CLMM tick (`int24`).
 pub const MAX_CLMM_TICK: i64 = 887_272;
 
+/// Machine-readable specification of a pure Stage-0 HCL builtin function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuiltinSpec {
+    /// Builtin function identifier (e.g., `"units"`, `"mul_div_down"`).
+    pub name: &'static str,
+    /// Parameter signature rendered in documentation and JSON schemas.
+    pub signature: &'static str,
+    /// Output type description.
+    pub return_type: &'static str,
+    /// Evaluation stage (`"Stage 0 (Const)"`).
+    pub stage: &'static str,
+    /// Concise semantic summary.
+    pub summary: &'static str,
+}
+
+/// Exhaustive registry of all 19 pure Stage-0 HCL builtin functions.
+pub const BUILTIN_SPECS: &[BuiltinSpec] = &[
+    BuiltinSpec {
+        name: "units",
+        signature: "units(decimal_str: string, asset: AssetRef)",
+        return_type: "Quantity<AssetId>",
+        stage: "Stage 0 (Const)",
+        summary: "Scales an exact decimal string to smallest integer units using asset decimals (zero floats, rejects excess precision).",
+    },
+    BuiltinSpec {
+        name: "raw",
+        signature: "raw(value: string | uint, asset?: AssetRef)",
+        return_type: "Uint256 | Quantity<AssetId>",
+        stage: "Stage 0 (Const)",
+        summary: "Parses an exact decimal or 0x-hex integer into a U256 (or asset-tagged Quantity when asset is provided).",
+    },
+    BuiltinSpec {
+        name: "bps",
+        signature: "bps(value: uint)",
+        return_type: "Bps",
+        stage: "Stage 0 (Const)",
+        summary: "Constructs a validated basis-point quantity in `0..=10_000`.",
+    },
+    BuiltinSpec {
+        name: "add",
+        signature: "add(a: Uint256 | Quantity, b: Uint256 | Quantity)",
+        return_type: "Uint256 | Quantity",
+        stage: "Stage 0 (Const)",
+        summary: "Checked 256-bit addition enforcing identical AssetId across Quantity operands.",
+    },
+    BuiltinSpec {
+        name: "sub",
+        signature: "sub(a: Uint256 | Quantity, b: Uint256 | Quantity)",
+        return_type: "Uint256 | Quantity",
+        stage: "Stage 0 (Const)",
+        summary: "Checked 256-bit subtraction failing closed on underflow or mismatched AssetId.",
+    },
+    BuiltinSpec {
+        name: "mul_div_down",
+        signature: "mul_div_down(a: Uint256 | Quantity, b: Uint256, denom: Uint256)",
+        return_type: "Uint256 | Quantity",
+        stage: "Stage 0 (Const)",
+        summary: "Full-precision 512-bit intermediate `floor(a * b / denom)` backed by `hpm-kernel`.",
+    },
+    BuiltinSpec {
+        name: "mul_div_up",
+        signature: "mul_div_up(a: Uint256 | Quantity, b: Uint256, denom: Uint256)",
+        return_type: "Uint256 | Quantity",
+        stage: "Stage 0 (Const)",
+        summary: "Full-precision 512-bit intermediate `ceil(a * b / denom)` backed by `hpm-kernel`.",
+    },
+    BuiltinSpec {
+        name: "apply_bps_down",
+        signature: "apply_bps_down(amount: Uint256 | Quantity, rate: Bps | uint)",
+        return_type: "Uint256 | Quantity",
+        stage: "Stage 0 (Const)",
+        summary: "Applies a basis-point multiplier rounded down (`floor(amount * bps / 10_000)`).",
+    },
+    BuiltinSpec {
+        name: "apply_bps_up",
+        signature: "apply_bps_up(amount: Uint256 | Quantity, rate: Bps | uint)",
+        return_type: "Uint256 | Quantity",
+        stage: "Stage 0 (Const)",
+        summary: "Applies a basis-point multiplier rounded up (`ceil(amount * bps / 10_000)`).",
+    },
+    BuiltinSpec {
+        name: "min",
+        signature: "min(a: Uint256 | Quantity, b: Uint256 | Quantity)",
+        return_type: "Uint256 | Quantity",
+        stage: "Stage 0 (Const)",
+        summary: "Returns the smaller operand while enforcing identical AssetId on Quantity values.",
+    },
+    BuiltinSpec {
+        name: "max",
+        signature: "max(a: Uint256 | Quantity, b: Uint256 | Quantity)",
+        return_type: "Uint256 | Quantity",
+        stage: "Stage 0 (Const)",
+        summary: "Returns the larger operand while enforcing identical AssetId on Quantity values.",
+    },
+    BuiltinSpec {
+        name: "address",
+        signature: "address(hex_str: string)",
+        return_type: "Address",
+        stage: "Stage 0 (Const)",
+        summary: "Parses and validates a 0x-prefixed 40-hex EIP-55 checksummed EVM address.",
+    },
+    BuiltinSpec {
+        name: "bytes",
+        signature: "bytes(hex_str: string)",
+        return_type: "Bytes",
+        stage: "Stage 0 (Const)",
+        summary: "Parses an even-length 0x-prefixed hex byte string.",
+    },
+    BuiltinSpec {
+        name: "bytes32",
+        signature: "bytes32(hex_str: string)",
+        return_type: "Bytes32",
+        stage: "Stage 0 (Const)",
+        summary: "Parses a fixed 32-byte 0x-prefixed hex word (codehash, pool id, or salt).",
+    },
+    BuiltinSpec {
+        name: "tick",
+        signature: "tick(value: int)",
+        return_type: "Tick",
+        stage: "Stage 0 (Const)",
+        summary: "Validates a Uniswap v3 / Slipstream CLMM tick within `-887_272..=887_272`.",
+    },
+    BuiltinSpec {
+        name: "isqrt",
+        signature: "isqrt(value: Uint256)",
+        return_type: "Uint256",
+        stage: "Stage 0 (Const)",
+        summary: "Exact integer floor square root of a 256-bit unsigned integer.",
+    },
+    BuiltinSpec {
+        name: "compound_apy_bps",
+        signature: "compound_apy_bps(principal, gross_apr_bps, swap_fee_bps, gas_cost_per_harvest, compounds_per_year)",
+        return_type: "Uint256",
+        stage: "Stage 0 (Const)",
+        summary: "Integer-exact net effective APY in basis points after swap fee and per-harvest gas drag.",
+    },
+    BuiltinSpec {
+        name: "optimal_compound_cadence",
+        signature: "optimal_compound_cadence(principal, apr_bps, gas_cost, swap_fee_bps)",
+        return_type: "Map",
+        stage: "Stage 0 (Const)",
+        summary: "Computes net-yield-maximizing annual compounding cadence and break-even interval in integer math.",
+    },
+    BuiltinSpec {
+        name: "plan_compound_sweep",
+        signature: "plan_compound_sweep(mode, total_reward, targets)",
+        return_type: "Map",
+        stage: "Stage 0 (Const)",
+        summary: "Allocates claimed reward proceeds across target legs using exact integer sweep modes.",
+    },
+];
+
 /// Concrete error for exact decimal-string -> `U256` scaling (`E0103`).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]

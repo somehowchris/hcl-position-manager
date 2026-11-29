@@ -1,0 +1,31 @@
+---
+title: hpm-domain
+description: Public API summary, workspace dependencies, and Rustdoc entrypoint for hpm-domain.
+---
+
+import { RustdocLink } from '../../../../src/components/RustdocLink'
+
+# `hpm-domain`
+
+Core domain ontology, closed availability and staging types, 56 stable `DiagCode` diagnostics, `RiskMandate` guardrails, and canonical `schema_version = "1.0.0"` JSON DTOs.
+
+- **Version:** `0.1.0`
+- **First-party `pub trait`s:** `0` (strict zero-`dyn`)
+- **Public API items:** `70` structs · `38` enums · `2` functions · `1` constants
+- **Rustdoc API:** <RustdocLink crate="hpm_domain">Open `hpm-domain` in Rustdoc →</RustdocLink>
+
+## Workspace Dependencies
+
+- [`hpm-kernel`](/reference/crates/hpm-kernel)
+
+## Key Public Structs
+
+`AbiId` · `AfterReceipt` · `AnomalyAlert` · `ApprovalDeltaDto` · `AssetId` · `AsyncBoundary` · `AtomicBundle` · `AvailabilityProvenance` · `BaseValue` · `BatchId` · `BlockRef` · `BoundaryId` · `Bps` · `BundleSimulationRef` · `CanonicalWriter` · `ChainId` · `Const` · `ContractId` · `Debt` · `DecodedEventDto` · `DecodedRevert` · `Diagnostic` · `DiagnosticEnvelope` · `DiagnosticLabel`
+
+## Key Public Enums
+
+`AlertSeverity` · `AnomalyKind` · `AssetKind` · `AsyncBoundaryStatus` · `AsyncExecutionStrategy` · `Availability` · `AvailabilityJoinError` · `BorrowAuthority` · `Chain` · `CostBasisMethod` · `DependencyKind` · `DiagCode` · `DomainError` · `ExecutionTarget` · `FixApplicability` · `FlowNodeKind` · `Health` · `InefficiencyStatus` · `Known` · `MakinaDialect`
+
+## Key Public Functions
+
+`mul_div_u256` · `parse_eip55_address`

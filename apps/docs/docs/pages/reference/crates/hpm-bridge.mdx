@@ -1,0 +1,35 @@
+---
+title: hpm-bridge
+description: Public API summary, workspace dependencies, and Rustdoc entrypoint for hpm-bridge.
+---
+
+import { RustdocLink } from '../../../../src/components/RustdocLink'
+
+# `hpm-bridge`
+
+Closed-enum cross-chain bridge adapters (all 9 supported bridge protocols), 100% RPC-only `ArrivalVerifier`, and durable ACID `redb` `CrossChainSagaStore` aligned 1:1 with `verification/tla/CrossChainSaga.tla`.
+
+- **Version:** `0.1.0`
+- **First-party `pub trait`s:** `0` (strict zero-`dyn`)
+- **Public API items:** `44` structs · `17` enums · `84` functions · `22` constants
+- **Rustdoc API:** <RustdocLink crate="hpm_bridge">Open `hpm-bridge` in Rustdoc →</RustdocLink>
+
+## Workspace Dependencies
+
+- [`hpm-domain`](/reference/crates/hpm-domain)
+- [`hpm-execution-ir`](/reference/crates/hpm-execution-ir)
+- [`hpm-kernel`](/reference/crates/hpm-kernel)
+- [`hpm-rpc`](/reference/crates/hpm-rpc)
+- [`hpm-sim`](/reference/crates/hpm-sim)
+
+## Key Public Structs
+
+`AcrossV3DepositParams` · `ActiveSubmissionClaimRecord` · `ApprovePostAsyncRequest` · `ArrivalScanWindow` · `ArrivalVerificationRequest` · `ArrivalVerifier` · `BoundaryProofEnvelope` · `BoundarySubmissionClaim` · `BridgeBuildParams` · `BridgeCallSpec` · `BridgeMask` · `BridgeQuote` · `BridgeQuoteRequest` · `CcipSendParams` · `CctpV2BurnParams` · `CreateSagaRequest` · `CrossChainSagaStore` · `DecodedAcrossFill` · `DecodedAcrossSourceDeposit` · `DecodedCcipExecutionState` · `DecodedCcipSourceSend` · `DecodedCctpMessageReceived` · `DecodedCctpMintAndWithdraw` · `DecodedCctpSourceMessage`
+
+## Key Public Enums
+
+`ArrivalCheckOutcome` · `ArrivalProtocolProbe` · `BridgeAdapter` · `BridgeError` · `BridgeLatencyClass` · `BridgeProtocol` · `CctpRelayMode` · `CctpTransferSpeed` · `ConfirmationPolicy` · `PreAsyncDecision` · `PreconditionStatus` · `RefundCheckOutcome` · `RefundSemantics` · `ReservationCasOutcome` · `SagaState` · `SourceBridgeCorrelationId` · `StargateTransportMode`
+
+## Key Public Functions
+
+`across_fill_event_topics` · `across_refund_event_topics` · `address_to_b256` · `b256_to_address_strict` · `canonical_wrapped_native` · `ccip_chain_selector` · `ccip_execution_state_changed_topic` · `ccip_execution_state_changed_topics` · `ccip_v16_execution_state_changed_topic` · `cctp_domain` · `cctp_message_received_topic` · `cctp_mint_and_withdraw_topic` · `compute_global_receipt_key` · `compute_relay_erc20_v3_data_hash` · `decode_across_fill_log` · `decode_across_refund_for_recipient` · `decode_across_source_deposit` · `decode_bool_return` · `decode_ccip_execution_state` · `decode_ccip_source_send` · `decode_cctp_message_received` · `decode_cctp_mint_and_withdraw` · `decode_cctp_source_deposit_for_burn` · `decode_cctp_source_message_sent`

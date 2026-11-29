@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 //! Strictly RPC-only EVM Pool Indexer & Generalized Historical Reconstruction Engine
 //! (`SPEC-06 §4`, `SPEC-08 §3–§4`).
 //!

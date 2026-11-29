@@ -1,0 +1,60 @@
+---
+title: Built-in Protocols (ADR-025)
+description: Content-addressed HCL protocol module registry (35 modules, 58 protocols, 130 verified bindings), nested receipt composition, and Stage-0 compounding builtins.
+---
+
+import { StatusPill } from '../../../src/components/RustdocLink'
+
+# Built-in Protocols (`ADR-025`)
+
+Protocol definitions in HPM live declaratively in content-addressed `.hcl` modules under `protocols/` and are compiled by dogfooding `hpm-hcl` via `ProtocolModuleRegistry`.
+
+- **35 verified `.hcl` modules:** `13` reusable archetypes · `21` concrete protocol modules · `1` master catalog
+- **58 declared protocols** across Ethereum Mainnet, Base, Optimism, and Arbitrum One
+- **130 verified contract bindings** backed by `118` RPC-verified contracts and `80` SHA-256-pinned ABIs in `contracts/manifest.toml`
+
+## Importing a Built-in Protocol Module
+
+Every `module` block pins the exact SHA-256 content digest from `protocols/manifest.toml`. Any byte mismatch fails compilation immediately with `E2011`:
+
+```hcl
+workspace "aave_module_import" {
+  schema_version  = "1.0.0"
+  default_backend = "weiroll"
+  async_strategy  = "parallel_pre_async"
+  base_currency   = asset.usdc_base
+  owner           = "0x1111111111111111111111111111111111111111"
+}
+
+module "aave_v3" {
+  source  = "protocols/aave_v3/protocol.hcl"
+  version = "1.0.0"
+  sha256  = "sha256:55c839083f70354f35f9b9eaccbc2b40c23ff41a515f7403392e390d4d3d7032"
+}
+
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+  symbol   = "USDC"
+}
+```
+
+## Nested Position Composition & `FC-04` / `E3023` Boundary
+
+HPM tracks arbitrarily nested DeFi positions (`WETH -> wstETH -> Aerodrome Slipstream CL -> Beefy CLM -> Pendle SY/PT -> Morpho Collateral`) while enforcing:
+
+1. **Receipt-Standard Compatibility (`E3023`):** An `erc721_nft` CLMM position **cannot** directly fund an `erc20_fungible` wrapper like Pendle SY — it must first be wrapped by a fungible CLM vault (such as `beefy_clm`) that mints an ERC-20 receipt token.
+2. **Unique Custody-Root Deduplication (`FC-09`):** Inner underlying layers are marked `LookThroughOnly` so portfolio NAV sums only outermost held receipts — never double-counting wrapped collateral.
+
+## Auto-Compounding & Reward Sweeps: Supported Today vs. `ADR-027` Policy Roadmap
+
+<StatusPill kind="supported" label="Supported Today (Stage 0)" />
+Use HPM's pure integer Stage-0 builtins (`compound_apy_bps`, `optimal_compound_cadence`, `plan_compound_sweep`) inside `locals` to compute optimal gas-adjusted compounding cadence and deterministic sweep allocations (see `examples/02-aerodrome-cl-autocompound.hcl`).
+
+<StatusPill kind="roadmap" label="Planned Roadmap (ADR-027)" />
+Declarative recurring `policy "auto_compound" { ... }` blocks and autonomous keeper triggers are **not yet implemented**; today operators re-run `hpm plan` / `hpm simulate` / `hpm execute` on their chosen cadence.
+
+Browse the live generated tables:
+- [Protocol Modules & Dependency Graph (35 Modules)](/reference/protocols)
+- [Verified Contracts & ABIs (118 Contracts)](/reference/protocols/contracts)

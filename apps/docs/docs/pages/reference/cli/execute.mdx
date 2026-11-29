@@ -1,0 +1,30 @@
+---
+title: hpm execute
+description: Approval-gated execution (`--unsigned-out` or encrypted `--keystore`; ZERO `--private-key`!)
+---
+
+# `hpm execute`
+
+Approval-gated execution (`--unsigned-out` or encrypted `--keystore`; ZERO `--private-key`!)
+
+```bash
+hpm execute [OPTIONS]
+```
+
+## Options & Arguments
+
+| Argument / Flag | Required | Default | Possible Values | Description |
+| :--- | :---: | :--- | :--- | :--- |
+| `<FILE>` | yes | — | — | Path to the `.hcl` strategy file to lower, REVM-simulate, verify, and execute/export |
+| `--keystore` | no | — | — | Path to an encrypted Web3 V3 / EIP-2335 JSON keystore file (mutually exclusive with `--unsigned-out`; passphrase prompted interactively via non-echoing `rustix::termios` unless `--passphrase-file` is provided) |
+| `--passphrase-file` | no | — | — | Optional path to a `0400` mounted keystore passphrase file (e.g., Kubernetes tmpfs secret; NEVER pass secrets via CLI args or env vars) |
+| `--unsigned-out` | no | — | — | Export verified unsigned EIP-1559 transaction envelopes to `&lt;PATH&gt;` for offline / hardware wallet / `WalletConnect` / EIP-1193 signing (zero private keys touched!) |
+| `--approve-digest` | no | — | — | Explicit 32-byte `0x...` `approval_digest` matching the fresh local REVM 42 `SimulationReport.approval_digest` (`INV-CLI-07`: never self-approves!) |
+| `--backend` | no | — | — | Optional execution backend override (`weiroll`, `makina`, `multicall3`, `raw_calldata`) |
+| `--sender` | no | — | — | Optional sender EOA address override (`0x...`) |
+| `--guard-address` | no | — | — | Optional deployed `HpmPostConditionGuard` contract address (`0x...`, required alongside `--rpc-url` for `--keystore` live broadcast per `FC-10`) |
+| `--rpc-url` | no | — | — | Optional explicit RPC URL for live simulation & broadcast (strictly RPC-only) |
+| `--var` | no | — | — | Input variable bindings (`KEY=VALUE`) |
+| `--json` | no | — | `true`, `false` | Emit machine-readable JSON output |
+
+See [CLI Overview & Global Flags](/reference/cli) for inherited global flags, environment variables, and exit codes.

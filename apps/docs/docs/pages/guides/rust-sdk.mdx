@@ -1,0 +1,299 @@
+---
+title: Rust Crates SDK (Zero-dyn)
+description: Integrate HPM's 19 zero-dyn static-dispatch Rust crates via 6 real extension points with 6 compiled, integration-tested SDK examples.
+---
+
+import { RustdocLink, StaticAssetLink } from '../../../src/components/RustdocLink'
+
+# Rust Crates SDK & Zero-`dyn` Extensibility
+
+HPM's 19 Rust workspace crates enforce a **zero-`dyn` static-dispatch architecture**:
+- **0 first-party `pub trait`s** across all 19 crates (verified by `xtask docs generate` and `xtask no-dyn`)
+- Zero `unsafe`, zero non-test `unwrap`/`expect`/`panic!`/`as` casts, zero floats in financial math
+- Strict key-custody isolation (`alloy-signer-local` exists **only** in `hpm-exec`)
+
+<RustdocLink>Browse full stable Rustdoc API reference (`rustc 1.100.0`) →</RustdocLink>
+
+## Honest Closed-Enum Boundaries
+
+Because HPM uses closed-enum static dispatch instead of `Box<dyn Trait>`, extending certain core ontologies requires a workspace PR rather than a runtime plugin:
+- **Closed enums:** `Chain`, `ExecutionTarget`, `BridgeProtocol`, `ProtocolId`, `ProtocolArchetype`
+- **Open without Rust changes:** Any ERC-4626/ERC-20/ABI contract via HCL2 (`hpm-hcl` + `protocols/manifest.toml`)
+
+## Six Real Static-Dispatch Extension Points
+
+Every code block below is **compiled and integration-tested** on every CI run inside `examples/rust/` (`cargo nextest run -p hpm-examples --locked`) and synchronized directly from source by `xtask docs generate` (verified zero-drift in CI).
+
+### 1. Zero-Rust Declarative Protocols (`hpm-hcl` + `hpm-protocols`)
+
+{/* hpm:snippet-start snippets/rust/ex01_compile_hcl.rs rust */}
+```rust
+use hpm_hcl::{CompileOptions, compile_str};
+use hpm_protocols::ProtocolModuleRegistry;
+use hpm_registry::ContractRegistry;
+
+/// Compiles an inline HCL strategy against the verified workspace contract and protocol registries,
+/// returning the number of verified ADR-025 protocol modules loaded.
+///
+/// # Errors
+///
+/// Returns an error string if registries fail integrity checks or HCL compilation reports errors.
+pub fn compile_with_workspace_registries(workspace_root: &Path) -> Result<usize, String> {
+    let contracts = ContractRegistry::load_from_dir(&workspace_root.join("contracts"))
+        .map_err(|e| format!("contract registry load failed: {e}"))?;
+    let protocols = ProtocolModuleRegistry::load_from_workspace(workspace_root)
+        .map_err(|e| format!("protocol registry load failed: {e}"))?;
+
+    let strategy = r#"
+workspace "sdk_demo" {
+  schema_version = "1.0.0"
+  base_currency  = asset.usdc_base
+  owner          = "0x1111111111111111111111111111111111111111"
+}
+
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+  symbol   = "USDC"
+}
+
+locals {
+  deposit_amount = units("500.00", asset.usdc_base)
+  max_loss       = apply_bps_up(local.deposit_amount, bps(50))
+}
+"#;
+
+    let outcome = compile_str(
+        "sdk_demo.hcl",
+        strategy,
+        Some(&contracts),
+        &CompileOptions::default(),
+    );
+    if outcome.diagnostics.has_errors() || outcome.program.is_none() {
+        return Err(String::from("HCL compilation failed with diagnostics"));
+    }
+
+    Ok(protocols.len())
+}
+```
+{/* hpm:snippet-end */}
+
+### 2. Programmatic Flow DAG Planning (`hpm-flow` + `hpm-execution-ir`)
+
+{/* hpm:snippet-start snippets/rust/ex02_plan_arena.rs rust */}
+```rust
+use hpm_domain::{AssetId, AsyncExecutionStrategy, Chain};
+use hpm_flow::{FlowDagArena, FlowPlanner, FlowPlannerConfig};
+
+/// Builds a `FlowPlanner` configured for `ParallelPreAsync` wave partitioning and plans an arena.
+///
+/// # Errors
+///
+/// Returns an error string if planning fails.
+pub fn plan_static_action_graph() -> Result<String, String> {
+    let mut config = FlowPlannerConfig::new(AssetId::native(Chain::Base));
+    config.async_strategy = AsyncExecutionStrategy::ParallelPreAsync;
+    let planner = FlowPlanner::new(config);
+    let arena = FlowDagArena::default();
+
+    let output = planner
+        .plan(arena, Vec::new())
+        .map_err(|e| format!("flow planning failed: {e}"))?;
+
+    Ok(format!("{}", output.response.plan_id))
+}
+```
+{/* hpm:snippet-end */}
+
+### 3. Offline Pool Snapshots & Convex Routing (`hpm-pool-state` + `hpm-routing`)
+
+`hpm-pool-state` and `hpm-routing` are strictly RPC-free (verified by `xtask check-signer-isolation`):
+
+{/* hpm:snippet-start snippets/rust/ex03_offline_routing.rs rust */}
+```rust
+use hpm_kernel::net_opposing_flows;
+use hpm_pool_state::PoolGraphCsr;
+use hpm_routing::ConvexRouter;
+
+/// Demonstrates HPM's strictly RPC-free routing boundary: intra-portfolio `CoW` netting via
+/// `hpm-kernel` paired with an offline `PoolGraphCsr` and reusable `ConvexRouter` scratchpad.
+///
+/// # Errors
+///
+/// Returns an error string if invariant assertions fail.
+pub fn verify_offline_pool_routing_setup() -> Result<u128, String> {
+    // Stage 0 CoW netting cancels opposing same-custody flows at zero AMM fee.
+    let cow = net_opposing_flows(120_000_000, 45_000_000);
+    if cow.netted != 45_000_000 || cow.remaining_supply != 75_000_000 {
+        return Err(String::from("unexpected CoW netting split"));
+    }
+
+    // Offline CSR graph + reusable bumpalo scratchpad (zero RPC/network dependencies).
+    let csr =
+        PoolGraphCsr::build(0, &[], Vec::new()).map_err(|e| format!("CSR build failed: {e}"))?;
+    let _router = ConvexRouter::with_scratchpad_bytes(64 * 1024);
+
+    if csr.num_pools != 0 {
+        return Err(String::from("expected empty demo CSR"));
+    }
+    Ok(cow.remaining_supply)
+}
+```
+{/* hpm:snippet-end */}
+
+### 4. Local REVM 42 Simulation & Risk Guards (`hpm-sim` + `hpm-kernel`)
+
+{/* hpm:snippet-start snippets/rust/ex04_local_revm_sim.rs rust */}
+```rust
+use hpm_domain::Chain;
+use hpm_kernel::{exceeds_drain_guard_u128, inefficiency_gap_bps_u128};
+use hpm_sim::{
+    OfflineWitnessDb, OfflineWitnessSnapshot, SimBackendDb, Simulator, WitnessMissPolicy,
+};
+
+/// Constructs an air-gapped fail-closed REVM 42 `Simulator` and evaluates canonical drain guards.
+///
+/// # Errors
+///
+/// Returns an error string if guard math overflows or invariants fail.
+pub fn build_fail_closed_offline_simulator() -> Result<u64, String> {
+    let snapshot = OfflineWitnessSnapshot::default();
+    let witness_db = OfflineWitnessDb::new(snapshot, WitnessMissPolicy::FailClosed);
+    let simulator = Simulator::new(SimBackendDb::OfflineWitness(witness_db));
+
+    // Exact cross-multiplied drain guard (250 bps ceiling, zero floats).
+    let pre_nav: u128 = 42_804_010_000;
+    let post_exit: u128 = 42_630_500_000;
+    let blocked = exceeds_drain_guard_u128(pre_nav, post_exit, 250)
+        .map_err(|e| format!("drain guard overflow: {e}"))?;
+    let spread_bps = inefficiency_gap_bps_u128(pre_nav, post_exit)
+        .map_err(|e| format!("spread bps overflow: {e}"))?;
+
+    if blocked || spread_bps != 41 {
+        return Err(format!(
+            "unexpected guard outcome: blocked={blocked}, spread_bps={spread_bps}"
+        ));
+    }
+    if simulator.backend().pinned_header().is_some() {
+        return Err(String::from("expected unpinned default snapshot"));
+    }
+
+    Ok(Chain::Base.chain_id().0)
+}
+```
+{/* hpm:snippet-end */}
+
+### 5. External HSM / MPC / Hardware-Wallet Signing (`hpm-exec`)
+
+Keep private keys completely off the host: build the unsigned envelope, sign only `envelope.signature_hash` externally, reassemble, and assert byte-identity against `SealedTxEnvelope`:
+
+{/* hpm:snippet-start snippets/rust/ex05_external_signing.rs rust */}
+```rust
+use alloy_primitives::{Address, B256, U256, address};
+use bytes::Bytes;
+use hpm_domain::{Chain, ExecutionId};
+use hpm_exec::{
+    Eip1559FeeParams, ExecutionSigner, ExternalWalletMode, LocalPrivateKeySigner,
+    assemble_externally_signed_eip1559_tx, build_unsigned_eip1559_envelope,
+    verify_signed_tx_matches_sealed,
+};
+use hpm_execution_ir::SealedTxEnvelope;
+
+/// Builds a sealed unsigned EIP-1559 envelope for external signing, demonstrates signature
+/// re-assembly, and verifies byte-for-byte identity against the sealed envelope.
+///
+/// # Errors
+///
+/// Returns an error string if signing or sealed verification fails.
+pub fn export_and_verify_external_eip1559() -> Result<String, String> {
+    // Ephemeral non-production test key used strictly inside this offline example.
+    let mut key_bytes = [0u8; 32];
+    key_bytes[31] = 1;
+    let local = LocalPrivateKeySigner::from_zeroized_bytes(&mut key_bytes)
+        .map_err(|e| format!("signer init failed: {e}"))?;
+    let external_signer = ExecutionSigner::LocalPrivateKey(local);
+    let sender: Address = external_signer.address();
+
+    let sealed = SealedTxEnvelope {
+        to: address!("0xcA11bde05977b3631167028862bE2a173976CA11"),
+        value: U256::ZERO,
+        nonce: 7,
+        data: Bytes::from_static(&[0x82, 0xad, 0x56, 0xcb]),
+    };
+    let fees = Eip1559FeeParams {
+        max_fee_per_gas: 12_000_000,
+        max_priority_fee_per_gas: 2_000_000,
+        gas_limit: 260_000,
+    };
+
+    // 1. Export unsigned envelope (contains exact EIP-1559 signature_hash for hardware wallets).
+    let envelope = build_unsigned_eip1559_envelope(
+        ExecutionId(B256::repeat_byte(0x11)),
+        0,
+        Chain::Base,
+        sender,
+        &sealed,
+        fees,
+        ExternalWalletMode::QrOffline,
+    );
+
+    // 2. External HSM/hardware device signs ONLY `envelope.signature_hash`.
+    let sig = external_signer
+        .sign_prehash(&envelope.signature_hash)
+        .map_err(|e| format!("external sign failed: {e}"))?;
+
+    // 3. Reassemble & verify decoded RLP + recovered sender match `sealed` byte-for-byte.
+    let signed = assemble_externally_signed_eip1559_tx(Chain::Base, sender, &sealed, fees, sig)
+        .map_err(|e| format!("assemble failed: {e}"))?;
+    let verified_hash =
+        verify_signed_tx_matches_sealed(&signed.raw_eip2718, 0, Chain::Base, sender, &sealed, fees)
+            .map_err(|e| format!("sealed verification failed: {e}"))?;
+
+    Ok(format!("{verified_hash:#x}"))
+}
+```
+{/* hpm:snippet-end */}
+
+### 6. Embedded Axum HTTP/SSE/WebSocket Server (`hpm-api`)
+
+{/* hpm:snippet-start snippets/rust/ex06_embed_axum_api.rs rust */}
+```rust
+use std::sync::Arc;
+
+use axum::{Router, routing::get};
+use hpm_api::{ApiConfig, ApiState, build_openapi, build_router, default_base_usdc};
+use hpm_protocols::ProtocolModuleRegistry;
+use hpm_registry::ContractRegistry;
+use hpm_runtime::{HpmRuntime, RuntimeConfig};
+
+/// Mounts `hpm-api`'s full HTTP/SSE/WebSocket router inside a custom host Axum `Router` and
+/// returns the count of registered `OpenAPI` 3.1 endpoints.
+///
+/// # Errors
+///
+/// Returns an error string if workspace registries cannot be loaded.
+pub fn build_embedded_router(workspace_root: &Path) -> Result<usize, String> {
+    let contracts = Arc::new(
+        ContractRegistry::load_from_dir(&workspace_root.join("contracts"))
+            .map_err(|e| format!("contract registry failed: {e}"))?,
+    );
+    let protocols = ProtocolModuleRegistry::load_from_workspace(workspace_root)
+        .map_err(|e| format!("protocol registry failed: {e}"))?;
+
+    let rt_cfg = RuntimeConfig::strict_defaults(default_base_usdc())
+        .map_err(|e| format!("runtime config failed: {e}"))?;
+    let runtime = HpmRuntime::new(rt_cfg, contracts);
+    let state = ApiState::new(ApiConfig::default(), runtime, protocols);
+
+    let host_router: Router = Router::new()
+        .route("/custom/ping", get(|| async { "pong" }))
+        .merge(build_router(state));
+
+    let _ = host_router;
+    Ok(build_openapi().paths.paths.len())
+}
+```
+{/* hpm:snippet-end */}
+
+See the auto-generated [Workspace Crate DAG & Reference](/reference/crates) and <StaticAssetLink path="/data/crates-index.json">`/data/crates-index.json`</StaticAssetLink>.

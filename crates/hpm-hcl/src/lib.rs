@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 //! Stage 1 HCL2 language frontend, pure typed Stage-0 evaluator, 3-mode contract/ABI resolver,
 //! economic-unit & closed-availability typechecker, zero-`dyn` `miette` renderer, and
 //! deterministic typed SSA IR emitter (`SPEC-01`).
@@ -36,15 +38,16 @@ pub use contracts::{
     ir_type_matches_sol_type, sol_type_to_ir_type, typed_value_matches_sol_type,
 };
 pub use eval::{
-    ActionOutputSlot, AssetDef, CompoundMathError, CompoundSweepError, CompoundSweepLeg,
-    CompoundSweepMode, CompoundSweepPlan, ConstMapKey, ConstValue, DecimalParseError, EvalEnv,
-    EvalPayload, MAX_COMPOUNDS_PER_YEAR, MAX_COMPREHENSION_ITEMS, MAX_EXPANDED_NODES,
-    MAX_TEMPLATE_DEPTH, OptimalCompoundResult, TypedValue, compound_apy_bps,
+    ActionOutputSlot, AssetDef, BUILTIN_SPECS, BuiltinSpec, CompoundMathError, CompoundSweepError,
+    CompoundSweepLeg, CompoundSweepMode, CompoundSweepPlan, ConstMapKey, ConstValue,
+    DecimalParseError, EvalEnv, EvalPayload, MAX_COMPOUNDS_PER_YEAR, MAX_COMPREHENSION_ITEMS,
+    MAX_EXPANDED_NODES, MAX_TEMPLATE_DEPTH, OptimalCompoundResult, TypedValue, compound_apy_bps,
     optimal_compound_cadence, parse_decimal_to_u256, parse_raw_u256, plan_compound_sweep,
     u256_isqrt,
 };
 pub use parser::{ParseOutput, parse_source, source_file_from_bytes};
 pub use render::{RenderTheme, diagnostic_to_miette_report, render_diagnostic, render_envelope};
+pub use schema::{BLOCK_SCHEMAS, BlockSchemaSpec};
 pub use template::extract_module_import_sources;
 
 /// Canonical schema version supported by the HCL compiler frontend.

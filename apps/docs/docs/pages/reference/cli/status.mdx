@@ -1,0 +1,22 @@
+---
+title: hpm status
+description: Inspect durable `ExecutionJournal` and `CrossChainSagaStore` state
+---
+
+# `hpm status`
+
+Inspect durable `ExecutionJournal` and `CrossChainSagaStore` state
+
+```bash
+hpm status [OPTIONS]
+```
+
+## Options & Arguments
+
+| Argument / Flag | Required | Default | Possible Values | Description |
+| :--- | :---: | :--- | :--- | :--- |
+| `--saga` | no | — | — | Inspect a specific cross-chain saga by 32-byte hex ID (`0x...`) |
+| `--execution-id` | no | — | — | Inspect all journal entries for a specific 32-byte hex `ExecutionId` (`0x...`) |
+| `--json` | no | — | `true`, `false` | Emit machine-readable JSON output |
+
+See [CLI Overview & Global Flags](/reference/cli) for inherited global flags, environment variables, and exit codes.

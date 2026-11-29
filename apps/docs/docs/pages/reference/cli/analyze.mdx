@@ -1,0 +1,29 @@
+---
+title: hpm analyze
+description: 100% general RPC-only historical wallet reconstruction, TWR/MWR/PnL, lots, CSV+JSON export
+---
+
+# `hpm analyze`
+
+100% general RPC-only historical wallet reconstruction, TWR/MWR/PnL, lots, CSV+JSON export
+
+```bash
+hpm analyze [OPTIONS]
+```
+
+## Options & Arguments
+
+| Argument / Flag | Required | Default | Possible Values | Description |
+| :--- | :---: | :--- | :--- | :--- |
+| `--address` | yes | — | — | Any arbitrary EVM wallet address (`0x...`) to analyze strictly via RPC (`ADR-010`) |
+| `--chain` | no | `mainnet` | — | Target EVM chain (`mainnet` or `base`) |
+| `--from` | yes | — | — | Window start timestamp (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SSZ`, or Unix seconds) |
+| `--to` | yes | — | — | Window end timestamp (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SSZ`, or Unix seconds) |
+| `--interval` | no | `daily` | — | Checkpoint sampling cadence (`hourly`, `daily`, `weekly`, `6h`, or `blocks:&lt;N&gt;`) |
+| `--cost-basis` | no | `fifo` | — | Cost-basis lot relief method (`fifo`, `weighted_average`; `specific_id` fails closed unless explicit per-disposal lot selections are provided) |
+| `--reconcile-export` | no | — | — | Optional output directory (or `.csv`/`.json` path) for deterministic reconciliation exports |
+| `--rpc-url` | no | — | — | Optional explicit RPC URL (strictly RPC-only; third-party data APIs rejected fail-closed) |
+| `--log-chunk-size` | no | `5000` | — | Optional log scan chunk size in blocks (defaults to conservative public-RPC chunking) |
+| `--json` | no | — | `true`, `false` | Emit machine-readable JSON output |
+
+See [CLI Overview & Global Flags](/reference/cli) for inherited global flags, environment variables, and exit codes.

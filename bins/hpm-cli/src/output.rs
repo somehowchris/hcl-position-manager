@@ -61,7 +61,7 @@ pub enum OutputFormat {
     Json,
     /// Single-line newline-delimited JSON.
     Ndjson,
-    /// Compact human summary (80-col safe).
+    /// Compact human summary (80-col safe; currently renders the same terse human summary as `human`).
     Compact,
 }
 

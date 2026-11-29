@@ -1,0 +1,23 @@
+---
+title: hpm serve
+description: Run the `hpm-api` Axum + utoipa `OpenAPI` 3.1 HTTP/SSE/WebSocket backend server
+---
+
+# `hpm serve`
+
+Run the `hpm-api` Axum + utoipa `OpenAPI` 3.1 HTTP/SSE/WebSocket backend server
+
+```bash
+hpm serve [OPTIONS]
+```
+
+## Options & Arguments
+
+| Argument / Flag | Required | Default | Possible Values | Description |
+| :--- | :---: | :--- | :--- | :--- |
+| `--bind` | no | `127.0.0.1:8787` | — | Socket address to bind (`127.0.0.1:8787` locally, `0.0.0.0:8787` inside Kubernetes) |
+| `--rpc-mainnet` | no | — | — | Optional Ethereum Mainnet JSON-RPC endpoint (strictly RPC-only) |
+| `--rpc-base` | no | — | — | Optional Base Mainnet JSON-RPC endpoint (strictly RPC-only) |
+| `--cors-origin` | no | — | — | Additional allowed CORS origins (localhost origins permitted by default) |
+
+See [CLI Overview & Global Flags](/reference/cli) for inherited global flags, environment variables, and exit codes.
