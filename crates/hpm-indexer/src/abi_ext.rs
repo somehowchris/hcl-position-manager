@@ -8,6 +8,10 @@ pub mod univ2_ext {
     use alloy_sol_types::sol;
 
     sol! {
+        /// Canonical AMM pool `token0()` getter (`UniV2`, `SolidlyV2`, `UniV3`, `AeroCL`).
+        function token0() external view returns (address);
+        /// Canonical AMM pool `token1()` getter (`UniV2`, `SolidlyV2`, `UniV3`, `AeroCL`).
+        function token1() external view returns (address);
         /// `UniswapV2Pair.Mint`.
         event Mint(address indexed sender, uint256 amount0, uint256 amount1);
         /// `UniswapV2Pair.Burn`.
@@ -116,6 +120,10 @@ pub mod curve_ng_ext {
     use alloy_sol_types::sol;
 
     sol! {
+        /// `StableSwapNG.coins(uint256)`.
+        function coins(uint256 i) external view returns (address);
+        /// Curve meta/lending pool `underlying_coins(uint256)`.
+        function underlying_coins(uint256 i) external view returns (address);
         /// `StableSwapNG.balances(uint256)`.
         function balances(uint256 i) external view returns (uint256);
         /// `StableSwapNG.stored_rates()`.
