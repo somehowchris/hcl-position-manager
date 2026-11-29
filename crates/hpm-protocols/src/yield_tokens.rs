@@ -1,19 +1,18 @@
-//! Deep Tier-1 Yield Tokenization helpers & calldata encoders for Pendle v4 & Spectra v2
+//! Deep Tier-1 Yield Tokenization exact integer math & maturity helpers for Pendle v4 & Spectra v2
 //! (`SPEC-05 §4.7, §4.8`).
 //!
 //! Includes:
 //! - Pendle v4 pre- vs post-maturity state machine, offchain bracketed `ApproxParams` computation
-//!   (NEVER hardcoding unbounded `(0, U256::MAX)`!), `SY <-> PT + YT` mint/redeem math, and
-//!   `PendleRouterV4` calldata encoders.
-//! - Spectra v2 ERC-4626 IBT -> PT/YT `getIBTRate()` yield index accounting, Curve pool swap
-//!   calldata integration, and maturity redemption encoders.
+//!   (NEVER hardcoding unbounded `(0, U256::MAX)`!), and `SY <-> PT + YT` mint/redeem math.
+//! - Spectra v2 ERC-4626 IBT -> PT/YT `getIBTRate()` yield index accounting and post-maturity math.
+//!
+//! Per-protocol yield-tokenization action templates live declaratively in `protocols/*/protocol.hcl`
+//! (see [`crate::hcl_modules::ProtocolModuleRegistry`]).
 
-use alloy_primitives::{Address, U256};
-use alloy_sol_types::SolCall;
-use bytes::Bytes;
+use alloy_primitives::U256;
 use hpm_kernel::{BPS_DENOMINATOR, KernelMathError};
 
-use crate::abi::{pendle as pendle_abi, spectra as spectra_abi, tier2 as tier2_abi};
+use crate::abi::pendle as pendle_abi;
 use crate::error::ProtocolError;
 use crate::math::fixed::{BPS_DENOM, WAD, div_wad_down, mul_div_down, mul_div_up, mul_wad_down};
 use crate::math::pendle::{
@@ -121,124 +120,6 @@ pub fn pendle_sy_redeemed_from_py(
     quote_pendle_post_maturity_redeem(py_in, py_index_stored)
 }
 
-/// Encodes `PendleRouterV4.swapExactSyForPtSimple`.
-#[must_use]
-pub fn encode_pendle_swap_sy_for_pt_simple(
-    receiver: Address,
-    market: Address,
-    exact_sy_in: U256,
-    min_pt_out: U256,
-) -> Bytes {
-    Bytes::from(
-        pendle_abi::swapExactSyForPtSimpleCall {
-            receiver,
-            market,
-            exactSyIn: exact_sy_in,
-            minPtOut: min_pt_out,
-        }
-        .abi_encode(),
-    )
-}
-
-/// Encodes `PendleRouterV4.addLiquidityDualSyAndPt`.
-#[must_use]
-pub fn encode_pendle_add_liquidity_dual(
-    receiver: Address,
-    market: Address,
-    net_sy_desired: U256,
-    net_pt_desired: U256,
-    min_lp_out: U256,
-) -> Bytes {
-    Bytes::from(
-        pendle_abi::addLiquidityDualSyAndPtCall {
-            receiver,
-            market,
-            netSyDesired: net_sy_desired,
-            netPtDesired: net_pt_desired,
-            minLpOut: min_lp_out,
-        }
-        .abi_encode(),
-    )
-}
-
-/// Encodes `PendleRouterV4.removeLiquidityDualSyAndPt`.
-#[must_use]
-pub fn encode_pendle_remove_liquidity_dual(
-    receiver: Address,
-    market: Address,
-    net_lp_to_remove: U256,
-    min_sy_out: U256,
-    min_pt_out: U256,
-) -> Bytes {
-    Bytes::from(
-        pendle_abi::removeLiquidityDualSyAndPtCall {
-            receiver,
-            market,
-            netLpToRemove: net_lp_to_remove,
-            minSyOut: min_sy_out,
-            minPtOut: min_pt_out,
-        }
-        .abi_encode(),
-    )
-}
-
-/// Encodes `PendleRouterV4.mintPyFromSy`.
-#[must_use]
-pub fn encode_pendle_mint_py_from_sy(
-    receiver: Address,
-    yt: Address,
-    net_sy_in: U256,
-    min_py_out: U256,
-) -> Bytes {
-    Bytes::from(
-        pendle_abi::mintPyFromSyCall {
-            receiver,
-            yt,
-            netSyIn: net_sy_in,
-            minPyOut: min_py_out,
-        }
-        .abi_encode(),
-    )
-}
-
-/// Encodes `PendleRouterV4.redeemPyToSy`.
-#[must_use]
-pub fn encode_pendle_redeem_py_to_sy(
-    receiver: Address,
-    yt: Address,
-    net_py_in: U256,
-    min_sy_out: U256,
-) -> Bytes {
-    Bytes::from(
-        pendle_abi::redeemPyToSyCall {
-            receiver,
-            yt,
-            netPyIn: net_py_in,
-            minSyOut: min_sy_out,
-        }
-        .abi_encode(),
-    )
-}
-
-/// Encodes `PendleRouterV4.redeemDueInterestAndRewards(user, sys, yts, markets)`.
-#[must_use]
-pub fn encode_pendle_claim_interest_and_rewards(
-    user: Address,
-    sys: &[Address],
-    yts: &[Address],
-    markets: &[Address],
-) -> Bytes {
-    Bytes::from(
-        pendle_abi::redeemDueInterestAndRewardsCall {
-            user,
-            sys: sys.to_vec(),
-            yts: yts.to_vec(),
-            markets: markets.to_vec(),
-        }
-        .abi_encode(),
-    )
-}
-
 // ============================================================================
 // Spectra v2 (ERC-4626 IBT -> PT/YT PrincipalToken + Curve Pool)
 // ============================================================================
@@ -336,87 +217,4 @@ pub fn spectra_yt_accrued_yield_ibt(
     let gross_ibt = mul_div_down(step1, WAD, state.ibt_rate_wad)?;
     let fee_ibt = mul_div_up(gross_ibt, U256::from(state.yield_fee_bps), BPS_DENOM)?;
     Ok(gross_ibt.saturating_sub(fee_ibt))
-}
-
-/// Encodes `SpectraPrincipalToken.depositIBT(ibts, ptReceiver, ytReceiver)`.
-#[must_use]
-pub fn encode_spectra_deposit_ibt(ibts: U256, pt_receiver: Address, yt_receiver: Address) -> Bytes {
-    Bytes::from(
-        spectra_abi::depositIBTCall {
-            ibts,
-            ptReceiver: pt_receiver,
-            ytReceiver: yt_receiver,
-        }
-        .abi_encode(),
-    )
-}
-
-/// Encodes `SpectraPrincipalToken.deposit(assets, ptReceiver, ytReceiver)`.
-#[must_use]
-pub fn encode_spectra_deposit_underlying(
-    assets: U256,
-    pt_receiver: Address,
-    yt_receiver: Address,
-) -> Bytes {
-    Bytes::from(
-        spectra_abi::depositCall {
-            assets,
-            ptReceiver: pt_receiver,
-            ytReceiver: yt_receiver,
-        }
-        .abi_encode(),
-    )
-}
-
-/// Encodes `SpectraPrincipalToken.redeem(shares, receiver, owner)`.
-#[must_use]
-pub fn encode_spectra_redeem(shares: U256, receiver: Address, owner: Address) -> Bytes {
-    Bytes::from(
-        spectra_abi::redeemCall {
-            shares,
-            receiver,
-            owner,
-        }
-        .abi_encode(),
-    )
-}
-
-/// Encodes `SpectraPrincipalToken.redeemForIBT(shares, receiver, owner)`.
-#[must_use]
-pub fn encode_spectra_redeem_for_ibt(shares: U256, receiver: Address, owner: Address) -> Bytes {
-    Bytes::from(
-        spectra_abi::redeemForIBTCall {
-            shares,
-            receiver,
-            owner,
-        }
-        .abi_encode(),
-    )
-}
-
-/// Encodes `SpectraPrincipalToken.claimYield(receiver, minAssets)`.
-#[must_use]
-pub fn encode_spectra_claim_yield(receiver: Address, min_assets: U256) -> Bytes {
-    Bytes::from(
-        spectra_abi::claimYieldCall {
-            receiver,
-            minAssets: min_assets,
-        }
-        .abi_encode(),
-    )
-}
-
-/// Encodes Curve StableSwap-NG / Spectra pool `exchange(i, j, dx, minDy, receiver)`.
-#[must_use]
-pub fn encode_curve_exchange(i: i128, j: i128, dx: U256, min_dy: U256, receiver: Address) -> Bytes {
-    Bytes::from(
-        tier2_abi::exchangeCall {
-            i,
-            j,
-            dx,
-            minDy: min_dy,
-            receiver,
-        }
-        .abi_encode(),
-    )
 }

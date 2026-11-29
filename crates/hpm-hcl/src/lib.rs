@@ -27,7 +27,8 @@ pub use ast::{
 };
 pub use compiler::{
     CompileMode, CompileOptions, CompileOutcome, CompiledPosition, CompiledProgram,
-    ExternalQuotePolicy, WorkspaceMetadata, compile_source,
+    CompiledProtocol, CompiledProtocolDiscovery, ExternalQuotePolicy, WorkspaceMetadata,
+    compile_source,
 };
 pub use contracts::{
     CallContext, CompiledContract, ContractSource, ResolvedAbiCall, const_value_to_dyn_sol_value,

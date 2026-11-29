@@ -6,6 +6,8 @@
 //!   SDKs anywhere, and canonical crate DAG invariants (`hpm-kernel -> ∅`, `hpm-routing` RPC-free).
 //! - `verify-contracts`: verifies 118/118 TOML/JSON manifest parity, EIP-55 addresses, and 80/80
 //!   ABI SHA-256 hashes + `JsonAbi` parsing on disk.
+//! - `verify-protocols`: verifies 100% disk/manifest parity, SHA-256 pins, acyclic dependency DAG,
+//!   and zero-error `hpm-hcl` compilation of every declarative `.hcl` module under `protocols/`.
 //! - `alloc-budget`: AST (`syn`) telemetry gate (`BL-112` / `ADR-024`) counting non-test
 //!   `.clone()`, `.cloned()`, `.clone_from(`, `.to_owned()`, and `.to_string()` across
 //!   `crates/*/src/**/*.rs` & `bins/*/src/**/*.rs` with `--max-clones <N>` and
@@ -15,6 +17,7 @@ mod alloc_budget;
 mod no_dyn;
 mod signer_isolation;
 mod verify_contracts;
+mod verify_protocols;
 
 use std::env;
 use std::path::PathBuf;
@@ -33,7 +36,7 @@ fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let Some(cmd) = args.next() else {
         eprintln!(
-            "usage: cargo run -p xtask -- <no-dyn|check-signer-isolation|verify-contracts|alloc-budget>"
+            "usage: cargo run -p xtask -- <no-dyn|check-signer-isolation|verify-contracts|verify-protocols|alloc-budget>"
         );
         return ExitCode::FAILURE;
     };
@@ -50,12 +53,15 @@ fn main() -> ExitCode {
         "verify-contracts" => verify_contracts::run(&root).map(|summary| {
             println!("{summary}");
         }),
+        "verify-protocols" => verify_protocols::run(&root).map(|summary| {
+            println!("{summary}");
+        }),
         "alloc-budget" => alloc_budget::run(&root, &rest).map(|summary| {
             println!("{summary}");
         }),
         other => {
             eprintln!(
-                "unknown xtask command '{other}'; expected one of: no-dyn, check-signer-isolation, verify-contracts, alloc-budget"
+                "unknown xtask command '{other}'; expected one of: no-dyn, check-signer-isolation, verify-contracts, verify-protocols, alloc-budget"
             );
             return ExitCode::FAILURE;
         }

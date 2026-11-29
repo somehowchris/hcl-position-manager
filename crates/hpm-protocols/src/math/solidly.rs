@@ -9,7 +9,7 @@ use hpm_pool_state::SolidlyCurveKind;
 
 use crate::error::ProtocolError;
 use crate::math::fixed::{PPM_DENOM, WAD, mul_div_down, mul_div_up, mul_wad_down};
-use crate::math::univ2::{ConstantProductQuote, quote_exact_in_ppm};
+use crate::math::univ2::ConstantProductQuote;
 
 /// Estimated gas for a Solidly v2 swap leg (slightly higher for stable curve `Newton` math).
 pub const SOLIDLY_VOLATILE_SWAP_GAS: u64 = 110_000;
@@ -133,8 +133,10 @@ pub fn solve_stable_y(x0: U256, xy: U256, y_init: U256) -> Result<U256, Protocol
     Ok(y)
 }
 
-/// Quotes an exact-input swap on a Solidly v2 pool (either [`SolidlyCurveKind::Volatile`] or
-/// [`SolidlyCurveKind::Stable`]).
+/// Quotes an exact-input swap on a Solidly v2 pool (volatile or stable).
+///
+/// Matches `Aerodrome Pool.sol:339-352`: swap fees are floored and transferred out to `PoolFees`,
+/// so post-swap `new_reserve_in == reserve_in + (amount_in - fee)`.
 ///
 /// # Errors
 ///
@@ -152,7 +154,7 @@ pub fn quote_solidly_exact_in(
 ) -> Result<ConstantProductQuote, ProtocolError> {
     match curve_kind {
         SolidlyCurveKind::Volatile => {
-            quote_exact_in_ppm(reserve_in, reserve_out, amount_in, fee_ppm)
+            quote_volatile_exact_in(reserve_in, reserve_out, amount_in, fee_ppm)
         }
         SolidlyCurveKind::Stable => quote_stable_exact_in(
             reserve_in,
@@ -165,7 +167,70 @@ pub fn quote_solidly_exact_in(
     }
 }
 
+/// Quotes an exact-input swap on an Aerodrome / Velodrome v2 **volatile** pool (`x * y >= k`).
+///
+/// Matches `Aerodrome Pool.sol:339-352`: the floored fee is transferred out to `PoolFees` rather
+/// than retained in pool reserves (`new_reserve_in = reserve_in + (amount_in - fee)`).
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::ZeroInputAmount`], [`ProtocolError::InsufficientLiquidity`],
+/// [`ProtocolError::InvalidParameters`], or [`ProtocolError::Math`].
+pub fn quote_volatile_exact_in(
+    reserve_in: U256,
+    reserve_out: U256,
+    amount_in: U256,
+    fee_ppm: u32,
+) -> Result<ConstantProductQuote, ProtocolError> {
+    if amount_in.is_zero() {
+        return Err(ProtocolError::ZeroInputAmount);
+    }
+    if reserve_in.is_zero() || reserve_out.is_zero() {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "zero reserve in Solidly volatile pool",
+        });
+    }
+    if fee_ppm >= 1_000_000 {
+        return Err(ProtocolError::InvalidParameters(
+            "Solidly fee_ppm must be < 1_000_000",
+        ));
+    }
+
+    // Match Aerodrome `Pool.sol:339-352`: fee is floored and transferred out to `PoolFees`.
+    let fee_paid = mul_div_down(amount_in, U256::from(fee_ppm), PPM_DENOM)?;
+    let amount_in_net = amount_in
+        .checked_sub(fee_paid)
+        .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+    let denom = reserve_in
+        .checked_add(amount_in_net)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let amount_out = mul_div_down(amount_in_net, reserve_out, denom)?;
+    if amount_out >= reserve_out {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "Solidly volatile swap cannot drain entire reserve",
+        });
+    }
+
+    let new_reserve_in = denom;
+    let new_reserve_out = reserve_out
+        .checked_sub(amount_out)
+        .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+
+    Ok(ConstantProductQuote {
+        amount_in,
+        amount_out,
+        fee_paid,
+        new_reserve_in,
+        new_reserve_out,
+    })
+}
+
 /// Quotes an exact-input swap on an Aerodrome / Velodrome v2 **stable** pool (`x^3*y + y^3*x >= k`).
+///
+/// Matches `Aerodrome Pool.sol:339-352`: the floored fee is transferred out to `PoolFees`
+/// (`new_reserve_in = reserve_in + (amount_in - fee)`).
 ///
 /// # Errors
 ///
@@ -200,8 +265,8 @@ pub fn quote_stable_exact_in(
         ));
     }
 
-    // Deduct fee strictly rounding UP so trader never benefits from fee truncation.
-    let fee_paid = mul_div_up(amount_in, U256::from(fee_ppm), PPM_DENOM)?;
+    // Match Aerodrome `Pool.sol:339-352`: fee is floored and transferred out to `PoolFees`.
+    let fee_paid = mul_div_down(amount_in, U256::from(fee_ppm), PPM_DENOM)?;
     let amount_in_net = amount_in
         .checked_sub(fee_paid)
         .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
@@ -212,7 +277,7 @@ pub fn quote_stable_exact_in(
 
     if dx_norm.is_zero() {
         let new_reserve_in = reserve_in
-            .checked_add(amount_in)
+            .checked_add(amount_in_net)
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
         return Ok(ConstantProductQuote {
             amount_in,
@@ -238,8 +303,10 @@ pub fn quote_stable_exact_in(
         });
     }
 
+    // Only net input (`amount_in - fee_paid`) remains in pool reserves; `fee_paid` is transferred
+    // out to `PoolFees` (`Aerodrome Pool.sol:339-352`).
     let new_reserve_in = reserve_in
-        .checked_add(amount_in)
+        .checked_add(amount_in_net)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
     let new_reserve_out = reserve_out
         .checked_sub(amount_out)

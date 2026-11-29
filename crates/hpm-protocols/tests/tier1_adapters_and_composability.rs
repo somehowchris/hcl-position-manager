@@ -1,8 +1,6 @@
-//! Deep Tier-1 protocol adapter tests (all 11 mandatory protocols + remaining Top-50 archetypes),
-//! Beefy CLM -> Pendle SY composability (`E3023` / `E3020`), lending health, yield tokenization,
-//! and Makina Machine/SecurityModule/dialect accounting.
-
-use std::path::PathBuf;
+//! Deep Tier-1 protocol math & decomposition tests (all 11 mandatory protocols + remaining
+//! Top-50 archetypes), Beefy CLM -> Pendle SY composability (`E3023` / `E3020`), lending health,
+//! yield tokenization, and Makina Machine/SecurityModule/dialect accounting.
 
 use alloy_primitives::{Address, U256};
 use hpm_domain::{
@@ -12,10 +10,9 @@ use hpm_domain::{
 use hpm_protocols::math::fixed::{RAY, WAD};
 use hpm_protocols::math::pendle::{IMPLIED_RATE_TIME, PendleMarketState};
 use hpm_protocols::{
-    AaveV4SpokeContext, ActionRequest, BeefyClmVaultState, CooldownStatus, GaugeStakingStatus,
-    LendingOp, MakinaMachineState, MakinaSecurityModuleState, MaturityPhase, MorphoMarketState,
-    ProtocolAdapter, ProtocolError, ProtocolVerb, RawPositionState, SolidlyPoolFlavor,
-    SpectraPrincipalState, aave_atoken_balance, aave_variable_debt_balance,
+    AaveV4SpokeContext, BeefyClmVaultState, CooldownStatus, GaugeStakingStatus, MakinaMachineState,
+    MakinaSecurityModuleState, MaturityPhase, MorphoMarketState, ProtocolAdapter, ProtocolError,
+    RawPositionState, SpectraPrincipalState, aave_atoken_balance, aave_variable_debt_balance,
     check_compound_error_code, compute_pendle_approx_params, ensure_min_health_bps,
     evaluate_beefy_v7_shares, lst_shares_to_underlying, lst_valuation_outcome, lt_adjusted_health,
     makina_dialect_metadata, makina_msb_bitmap_bit, maturity_phase, max_additional_borrow_base,
@@ -24,25 +21,9 @@ use hpm_protocols::{
     spectra_yt_accrued_yield_ibt, underlying_to_lst_shares, validate_beefy_clm_to_pendle_sy,
     validate_moonwell_liquidity, validate_position_composition, validate_weth_deposit_gas_reserve,
 };
-use hpm_registry::ContractRegistry;
-
-#[expect(
-    clippy::unwrap_used,
-    reason = "integration test registry fixture loader"
-)]
-fn load_registry() -> ContractRegistry {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let contracts_dir = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .unwrap()
-        .join("contracts");
-    ContractRegistry::load_from_dir(&contracts_dir).unwrap()
-}
 
 #[test]
-fn weth9_gas_reserve_guard_and_actions() {
-    let reg = load_registry();
+fn weth9_gas_reserve_guard() {
     let eth_bal = U256::from(2u64) * WAD;
     let reserve = WAD / U256::from(10u64); // 0.1 ETH gas reserve
     assert_eq!(
@@ -57,23 +38,6 @@ fn weth9_gas_reserve_guard_and_actions() {
         ),
         Err(ProtocolError::GasReserveBreach { .. })
     ));
-
-    let weth_addr = Address::repeat_byte(0xC0);
-    let wrap = ProtocolAdapter::Weth
-        .build_action(
-            &ActionRequest::WethWrap {
-                chain: Chain::EthereumMainnet,
-                weth: weth_addr,
-                amount_wei: WAD,
-            },
-            &reg,
-        )
-        .unwrap();
-    assert_eq!(wrap.steps.len(), 1);
-    let first_step = wrap.steps.first().unwrap();
-    assert_eq!(first_step.value_wei, WAD);
-    assert_eq!(first_step.calldata.as_ref(), &[0xd0, 0xe3, 0x0d, 0xb0]);
-    assert_eq!(wrap.output_receipt_standard, ReceiptStandard::Erc20Fungible);
 }
 
 #[test]
@@ -213,13 +177,7 @@ fn aerodrome_and_velodrome_slipstream_staked_vs_unstaked_fee_toggle() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "comprehensive Aave v2/v3/v4, Moonwell, and Morpho lending math and action tests"
-)]
-fn aave_v2_v3_v4_moonwell_and_morpho_lending_math_and_actions() {
-    let reg = load_registry();
-
+fn aave_v2_v3_v4_moonwell_and_morpho_lending_math() {
     // Aave scaled index rounding: aToken rounds DOWN, debt rounds UP.
     let liq_idx = RAY + (RAY / U256::from(10u64)); // 1.1 RAY
     assert_eq!(
@@ -307,54 +265,6 @@ fn aave_v2_v3_v4_moonwell_and_morpho_lending_math_and_actions() {
         .position_health(U256::from(200_000u64), U256::from(100_000_000_000u128))
         .unwrap();
     assert!(mh.is_at_least_bps(15_000));
-
-    // Build action sanity across Aave v3, Aave v4, Moonwell.
-    let aave_exp = ProtocolAdapter::AaveV3
-        .build_action(
-            &ActionRequest::AavePoolAction {
-                chain: Chain::Base,
-                pool: Address::repeat_byte(0xA2),
-                asset: Address::repeat_byte(0x42),
-                op: LendingOp::Supply,
-                amount: WAD,
-                account: Address::repeat_byte(0x11),
-            },
-            &reg,
-        )
-        .unwrap();
-    assert_eq!(aave_exp.allowances.len(), 1);
-    assert_eq!(aave_exp.steps.len(), 1);
-
-    let v4_exp = ProtocolAdapter::AaveV4
-        .build_action(
-            &ActionRequest::AaveV4SpokeAction {
-                chain: Chain::EthereumMainnet,
-                spoke: Address::repeat_byte(0x97),
-                asset: Address::repeat_byte(0xC0),
-                reserve_id: U256::from(0u64),
-                op: LendingOp::Borrow,
-                amount: WAD,
-                account: Address::repeat_byte(0x11),
-            },
-            &reg,
-        )
-        .unwrap();
-    assert!(v4_exp.allowances.is_empty());
-
-    let mw_claim = ProtocolAdapter::MoonwellCore
-        .build_action(
-            &ActionRequest::MoonwellCoreAction {
-                chain: Chain::Base,
-                target: Address::repeat_byte(0xFB),
-                underlying: Address::ZERO,
-                verb: ProtocolVerb::Claim,
-                amount: U256::ZERO,
-                account: Address::repeat_byte(0x11),
-            },
-            &reg,
-        )
-        .unwrap();
-    assert_eq!(mw_claim.steps.len(), 1);
 }
 
 #[test]
@@ -363,7 +273,6 @@ fn aave_v2_v3_v4_moonwell_and_morpho_lending_math_and_actions() {
     reason = "comprehensive Pendle, Spectra, Makina, and LST lifecycle accounting test suite"
 )]
 fn pendle_spectra_makina_and_lst_lifecycle_accounting() {
-    let reg = load_registry();
     let now = 1_750_000_000u64;
     let expiry = now + IMPLIED_RATE_TIME / 2;
 
@@ -483,25 +392,4 @@ fn pendle_spectra_makina_and_lst_lifecycle_accounting() {
         ),
         ValuationOutcome::Locked
     );
-
-    // Solidly v2 swap action sanity.
-    let aero_swap = ProtocolAdapter::AerodromeV2
-        .build_action(
-            &ActionRequest::SolidlyV2Swap {
-                chain: Chain::Base,
-                router: Address::repeat_byte(0xCF),
-                factory: Address::repeat_byte(0x42),
-                token_in: Address::repeat_byte(0x01),
-                token_out: Address::repeat_byte(0x02),
-                flavor: SolidlyPoolFlavor::Stable,
-                amount_in: WAD,
-                min_out: WAD / U256::from(2u64),
-                recipient: Address::repeat_byte(0x11),
-                deadline: U256::from(now + 600),
-            },
-            &reg,
-        )
-        .unwrap();
-    assert_eq!(aero_swap.steps.len(), 1);
-    assert_eq!(aero_swap.allowances.len(), 1);
 }

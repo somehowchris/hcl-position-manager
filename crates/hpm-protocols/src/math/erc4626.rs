@@ -30,15 +30,22 @@ pub enum VaultDirection {
 }
 
 /// Snapshot state of an ERC-4626 / LST conversion edge mirroring `hpm_pool_state::Erc4626EdgeSoA`.
+///
+/// **Capacity semantics (`M17`):**
+/// - `max_deposit` is the vault-wide deposit cap (`maxDeposit(receiver)` when unbounded/global).
+/// - `max_redeem` is strictly the **vault-wide available redemption liquidity in share units**
+///   (e.g., `convertToShares(min(underlying.balanceOf(vault), totalAssets))`, or `0` when
+///   redemptions are paused — NEVER per-owner `maxRedeem(address(0))`, which returns `0` on
+///   standard ERC-4626 vaults for an address holding zero shares).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Erc4626EdgeState {
     /// Total underlying assets (`totalAssets()`).
     pub total_assets: U256,
     /// Total vault share supply (`totalSupply()`).
     pub total_supply: U256,
-    /// Instantaneous deposit cap (`maxDeposit()`).
+    /// Instantaneous vault-wide deposit cap (`maxDeposit()`).
     pub max_deposit: U256,
-    /// Instantaneous redeem cap (`maxRedeem()`).
+    /// Vault-wide available redeem liquidity in share units (NOT `maxRedeem(address(0))`).
     pub max_redeem: U256,
     /// Entry fee in basis points (`0..=10_000`).
     pub entry_fee_bps: u16,
@@ -46,6 +53,38 @@ pub struct Erc4626EdgeState {
     pub exit_fee_bps: u16,
     /// Vault operational pause state.
     pub pause_state: VaultPauseState,
+}
+
+/// Computes vault-wide available ERC-4626 redemption liquidity in share units (`M17`), replacing
+/// broken `maxRedeem(address(0))` probing with actual liquid underlying availability.
+///
+/// Returns `Ok(U256::ZERO)` when redemptions are paused or the vault has zero supply/assets;
+/// otherwise returns `convert_to_shares(min(underlying_vault_balance, total_assets), ..., Down)`
+/// clamped to `total_supply`.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::Math`] on arithmetic overflow.
+pub fn vault_wide_max_redeem_shares(
+    underlying_vault_balance: U256,
+    total_assets: U256,
+    total_supply: U256,
+    pause_state: VaultPauseState,
+) -> Result<U256, ProtocolError> {
+    if matches!(
+        pause_state,
+        VaultPauseState::FullyPaused | VaultPauseState::RedemptionsPaused
+    ) || total_supply.is_zero()
+        || total_assets.is_zero()
+    {
+        return Ok(U256::ZERO);
+    }
+    let liquid_assets = underlying_vault_balance.min(total_assets);
+    if liquid_assets.is_zero() {
+        return Ok(U256::ZERO);
+    }
+    let shares = convert_to_shares(liquid_assets, total_assets, total_supply, Rounding::Down)?;
+    Ok(shares.min(total_supply))
 }
 
 /// Result of quoting an ERC-4626 directed conversion edge.

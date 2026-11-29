@@ -383,12 +383,47 @@ fn compute_swap_step_exact_in(
     })
 }
 
+/// Computes the next Uniswap v3 tick-bitmap word boundary tick from `current_tick`.
+///
+/// Matches `TickBitmap.nextInitializedTickWithinOneWord` and `UniswapV3Pool.sol:588-605` clamping
+/// to `[MIN_TICK, MAX_TICK]`.
+#[must_use]
+pub fn next_word_boundary_tick(
+    current_tick: i32,
+    tick_spacing: i32,
+    direction: SwapDirection,
+) -> i32 {
+    if tick_spacing <= 0 {
+        return current_tick.clamp(MIN_TICK, MAX_TICK);
+    }
+    let compressed = current_tick.div_euclid(tick_spacing);
+    let boundary_compressed: i64 = match direction {
+        SwapDirection::ZeroForOne => {
+            // Same 256-bit bitmap word: lower edge is `(compressed >> 8) * 256`.
+            let word_pos = i64::from(compressed >> 8);
+            word_pos.saturating_mul(256)
+        }
+        SwapDirection::OneForZero => {
+            // Search starts at `compressed + 1`: upper edge of its word is `((c + 1) >> 8) * 256 + 255`.
+            let next_comp = i64::from(compressed).saturating_add(1);
+            let word_pos = next_comp >> 8;
+            word_pos.saturating_mul(256).saturating_add(255)
+        }
+    };
+    let raw_tick = boundary_compressed.saturating_mul(i64::from(tick_spacing));
+    let clamped = raw_tick.clamp(i64::from(MIN_TICK), i64::from(MAX_TICK));
+    i32::try_from(clamped).unwrap_or(if raw_tick < 0 { MIN_TICK } else { MAX_TICK })
+}
+
 /// Quotes an exact-input swap across a CLMM pool's hydrated initialized-tick window.
 ///
-/// Strictly enforces the hydrated tick-window capacity guard: if `amount_in` would push the price
-/// beyond the lowest (for `ZeroForOne`) or highest (for `OneForZero`) hydrated tick in
-/// `pool.ticks`, returns [`ProtocolError::TickWindowExhausted`] instead of extrapolating
-/// unhydrated liquidity.
+/// Strictly enforces:
+/// - On-chain `UniswapV3Pool.sol:588-619` tick-bitmap word-boundary stepping (rounding input,
+///   output, and fee separately at intermediate empty word boundaries while mutating `liquidity`
+///   and `crossed_ticks` ONLY on initialized ticks).
+/// - The hydrated tick-window capacity guard: if `amount_in` would push the price beyond the
+///   lowest (for `ZeroForOne`) or highest (for `OneForZero`) hydrated tick in `pool.ticks`,
+///   returns [`ProtocolError::TickWindowExhausted`] instead of extrapolating unhydrated liquidity.
 ///
 /// # Errors
 ///
@@ -397,7 +432,7 @@ fn compute_swap_step_exact_in(
 /// [`ProtocolError::Math`].
 #[expect(
     clippy::too_many_lines,
-    reason = "single-loop CLMM tick-walk state machine enforcing hydrated boundary guard and signed liquidity_net updates"
+    reason = "single-loop UniswapV3Pool.sol word-boundary + initialized-tick swap state machine"
 )]
 pub fn quote_clmm_exact_in(
     pool: &ClmmPoolView<'_>,
@@ -410,6 +445,11 @@ pub fn quote_clmm_exact_in(
     if pool.fee_ppm >= 1_000_000 {
         return Err(ProtocolError::InvalidParameters(
             "CLMM fee_ppm must be < 1_000_000",
+        ));
+    }
+    if pool.tick_spacing <= 0 {
+        return Err(ProtocolError::InvalidParameters(
+            "CLMM tick_spacing must be > 0",
         ));
     }
     if pool.ticks.len() != pool.liquidity_net.len() {
@@ -437,7 +477,7 @@ pub fn quote_clmm_exact_in(
     let mut total_fee = U256::ZERO;
     let mut crossed_ticks: u16 = 0;
 
-    // Locate starting hydrated tick boundary in the direction of movement.
+    // Locate starting hydrated initialized-tick index in the direction of movement.
     let mut next_idx: Option<usize> = match direction {
         SwapDirection::ZeroForOne => {
             // Largest index with ticks[idx] <= current_tick.
@@ -467,18 +507,38 @@ pub fn quote_clmm_exact_in(
             });
         };
 
-        let target_tick = pool
+        let next_init_tick = pool
             .ticks
             .get(idx)
             .copied()
             .ok_or(ProtocolError::InvalidParameters("tick index out of bounds"))?;
-        let liq_net =
-            pool.liquidity_net
-                .get(idx)
-                .copied()
-                .ok_or(ProtocolError::InvalidParameters(
-                    "liquidity_net index out of bounds",
-                ))?;
+        if !(MIN_TICK..=MAX_TICK).contains(&next_init_tick) {
+            return Err(ProtocolError::InvalidParameters(
+                "CLMM initialized tick out of [MIN_TICK, MAX_TICK]",
+            ));
+        }
+
+        // Match `UniswapV3Pool.sol:588-619`: step to the intermediate tick-bitmap word boundary
+        // when the next initialized tick lies in a farther word, rounding input/output/fee at
+        // each word boundary while mutating liquidity ONLY when `initialized == true`.
+        let word_boundary = next_word_boundary_tick(current_tick, pool.tick_spacing, direction);
+        let (target_tick, initialized) = match direction {
+            SwapDirection::ZeroForOne => {
+                if next_init_tick >= word_boundary {
+                    (next_init_tick, true)
+                } else {
+                    (word_boundary, false)
+                }
+            }
+            SwapDirection::OneForZero => {
+                if next_init_tick <= word_boundary {
+                    (next_init_tick, true)
+                } else {
+                    (word_boundary, false)
+                }
+            }
+        };
+
         let sqrt_target = get_sqrt_ratio_at_tick(target_tick)?;
 
         let sqrt_start = sqrt_price;
@@ -504,38 +564,44 @@ pub fn quote_clmm_exact_in(
                 .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
             sqrt_price = step.sqrt_next;
         } else {
-            // Zero-liquidity gap between initialized ticks: jump to next hydrated tick boundary.
+            // Zero-liquidity gap between ticks: jump to target tick / word boundary.
             sqrt_price = sqrt_target;
         }
 
         if sqrt_price == sqrt_target {
-            // Per UniswapV3Pool.sol, whenever sqrtPriceX96 == sqrtPriceNextX96, the initialized
-            // tick MUST be crossed even if amountRemaining == 0, so sequential swaps in
-            // PoolOverlay start from the updated liquidity and tick.
-            let signed_delta = match direction {
-                SwapDirection::ZeroForOne => liq_net
-                    .checked_neg()
-                    .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
-                SwapDirection::OneForZero => liq_net,
-            };
-            liquidity = apply_liquidity_delta(liquidity, signed_delta)?;
-            crossed_ticks = crossed_ticks
-                .checked_add(1)
-                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            // Per UniswapV3Pool.sol, whenever sqrtPriceX96 == sqrtPriceNextX96:
+            // cross ONLY if `initialized == true` (updating liquidity, crossed_ticks, next_idx),
+            // and ALWAYS advance `current_tick` (`target_tick - 1` on ZeroForOne, `target_tick` on
+            // OneForZero) even if `amount_remaining == 0`.
+            if initialized {
+                let liq_net = pool.liquidity_net.get(idx).copied().ok_or(
+                    ProtocolError::InvalidParameters("liquidity_net index out of bounds"),
+                )?;
+                let signed_delta = match direction {
+                    SwapDirection::ZeroForOne => liq_net
+                        .checked_neg()
+                        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+                    SwapDirection::OneForZero => liq_net,
+                };
+                liquidity = apply_liquidity_delta(liquidity, signed_delta)?;
+                crossed_ticks = crossed_ticks
+                    .checked_add(1)
+                    .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+                next_idx = match direction {
+                    SwapDirection::ZeroForOne => idx.checked_sub(1),
+                    SwapDirection::OneForZero => {
+                        let next = idx.saturating_add(1);
+                        if next < pool.ticks.len() {
+                            Some(next)
+                        } else {
+                            None
+                        }
+                    }
+                };
+            }
             current_tick = match direction {
                 SwapDirection::ZeroForOne => target_tick.saturating_sub(1),
                 SwapDirection::OneForZero => target_tick,
-            };
-            next_idx = match direction {
-                SwapDirection::ZeroForOne => idx.checked_sub(1),
-                SwapDirection::OneForZero => {
-                    let next = idx.saturating_add(1);
-                    if next < pool.ticks.len() {
-                        Some(next)
-                    } else {
-                        None
-                    }
-                }
             };
             if amount_remaining.is_zero() {
                 break;
