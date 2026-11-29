@@ -80,8 +80,8 @@ pub struct ActiveSetSearchOutput {
 /// `output_token_id` smallest units (conservative ceiling) using the pinned [`PoolSnapshot`].
 ///
 /// Reuses the exact fail-closed dimensional gas conversion rules of Stage 3 (never falling back to
-/// `$1/ETH`, `1 ETH == 1 token`, or raw wei for a non-native token). Intended for `hpm-runtime`
-/// when constructing a [`crate::VerifiedExternalQuoteReceipt`] from local REVM 42 execution fees.
+/// `$1/ETH`, `1 ETH == 1 token`, or raw wei for a non-native token). Intended for `hpm-sim` when
+/// sealing a verified external quote REVM receipt from local REVM 42 execution fees.
 ///
 /// # Errors
 ///

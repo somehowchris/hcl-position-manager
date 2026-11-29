@@ -23,9 +23,10 @@ use std::time::Duration;
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes, TxKind, U256, address};
 use alloy_sol_types::{SolCall, SolEvent, sol};
 use hpm_bridge::{
-    ApprovePostAsyncRequest, ArrivalVerifier, BridgeProtocol, CreateSagaRequest,
-    CrossChainSagaStore, ReservationCasOutcome, SagaState, SourceBridgeCorrelationId,
-    SourceBroadcastRecord, VerifiedArrival,
+    ApprovePostAsyncRequest, ArrivalCheckOutcome, ArrivalProtocolProbe, ArrivalScanWindow,
+    ArrivalVerificationRequest, ArrivalVerifier, BridgeProtocol, ConfirmationPolicy,
+    CreateSagaRequest, CrossChainSagaStore, ReservationCasOutcome, SagaState,
+    SourceBridgeCorrelationId, SourceBroadcastRecord, VerifiedArrival, canonical_wrapped_native,
 };
 use hpm_domain::{
     AssetId, AsyncExecutionStrategy, BoundaryId, Chain, ExecutionId, ExecutionTarget, Known,
@@ -554,8 +555,7 @@ async fn e2e_mainnet_real_eoa_compile_lower_revm_broadcast_parity() {
                 now_unix_secs: pre_header.timestamp + 2,
                 mode: ExecutionMode::LiveBroadcast,
             },
-            simulation_report: Some(&sim_out.simulation.report),
-            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
+            simulation: Some(&sim_out.simulation),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await
@@ -832,8 +832,7 @@ async fn e2e_base_chain_real_eoa_guarded_execution() {
                 now_unix_secs: pre_header.timestamp + 2,
                 mode: ExecutionMode::LiveBroadcast,
             },
-            simulation_report: Some(&sim_out.simulation.report),
-            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
+            simulation: Some(&sim_out.simulation),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await
@@ -1076,8 +1075,7 @@ async fn fc10_live_anvil_competing_tx_drift_reverts_guard_atomically() {
                 now_unix_secs: pre_header.timestamp + 10,
                 mode: ExecutionMode::LiveBroadcast,
             },
-            simulation_report: Some(&sim_out.simulation.report),
-            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
+            simulation: Some(&sim_out.simulation),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await
@@ -1232,8 +1230,7 @@ async fn fc01_hpm_exec_blocks_tampered_bundle_and_expired_cert_before_anvil_broa
                 now_unix_secs: pre_header.timestamp + 2,
                 mode: ExecutionMode::LiveBroadcast,
             },
-            simulation_report: Some(&sim_out.simulation.report),
-            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
+            simulation: Some(&sim_out.simulation),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await;
@@ -1253,8 +1250,7 @@ async fn fc01_hpm_exec_blocks_tampered_bundle_and_expired_cert_before_anvil_broa
                 now_unix_secs: expires_at,
                 mode: ExecutionMode::LiveBroadcast,
             },
-            simulation_report: Some(&sim_out.simulation.report),
-            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
+            simulation: Some(&sim_out.simulation),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await;
@@ -1274,8 +1270,7 @@ async fn fc01_hpm_exec_blocks_tampered_bundle_and_expired_cert_before_anvil_broa
                 now_unix_secs: pre_header.timestamp + 2,
                 mode: ExecutionMode::LiveBroadcast,
             },
-            simulation_report: Some(&sim_out.simulation.report),
-            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
+            simulation: Some(&sim_out.simulation),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await;
@@ -1295,8 +1290,7 @@ async fn fc01_hpm_exec_blocks_tampered_bundle_and_expired_cert_before_anvil_broa
                 now_unix_secs: pre_header.timestamp + 2,
                 mode: ExecutionMode::DryRunPreview,
             },
-            simulation_report: Some(&sim_out.simulation.report),
-            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
+            simulation: Some(&sim_out.simulation),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await;
@@ -1460,6 +1454,31 @@ sol! {
         address exclusiveRelayer,
         bytes message
     );
+
+    struct V3RelayExecutionEventInfo {
+        address updatedRecipient;
+        bytes updatedMessage;
+        uint256 updatedOutputAmount;
+        uint8 fillType;
+    }
+
+    event FilledV3Relay(
+        address inputToken,
+        address outputToken,
+        uint256 inputAmount,
+        uint256 outputAmount,
+        uint256 repaymentChainId,
+        uint256 indexed originChainId,
+        uint32 indexed depositId,
+        uint32 fillDeadline,
+        uint32 exclusivityDeadline,
+        address exclusiveRelayer,
+        address indexed relayer,
+        address depositor,
+        address recipient,
+        bytes message,
+        V3RelayExecutionEventInfo relayExecutionInfo
+    );
 }
 
 #[expect(
@@ -1618,7 +1637,7 @@ async fn confirm_across_source_on_mock_rpc(
     )
     .expect("src erpc client");
     let confirmation = ArrivalVerifier::new(&src_erpc)
-        .verify_source_tx_confirmation(&saga, SRC_SPOKE_POOL_MAINNET, now_unix_secs)
+        .verify_source_tx_confirmation(saga_store, saga_id, now_unix_secs)
         .await
         .expect("verify canonical source receipt");
     stop.store(true, Ordering::SeqCst);
@@ -1626,6 +1645,187 @@ async fn confirm_across_source_on_mock_rpc(
     let _ = saga_store
         .record_source_confirmed(&confirmation)
         .expect("record verified source confirmation");
+}
+
+#[expect(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_arguments,
+    reason = "integration test helper minting a genuine sealed VerifiedArrival over loopback mock destination RPC"
+)]
+async fn verify_across_arrival_on_mock_rpc(
+    src_chain: Chain,
+    dst_chain: Chain,
+    spoke_pool: Address,
+    deposit_id: u32,
+    dst_asset: AssetId,
+    recipient: Address,
+    delivered_amount: U256,
+    dst_header: SnapshotHeader,
+    dst_tx_hash: B256,
+) -> VerifiedArrival {
+    let output_token = match dst_asset.kind {
+        hpm_domain::AssetKind::Erc20(addr) => addr,
+        hpm_domain::AssetKind::Native => canonical_wrapped_native(dst_chain),
+    };
+    let log_data = FilledV3Relay {
+        inputToken: output_token,
+        outputToken: output_token,
+        inputAmount: delivered_amount,
+        outputAmount: delivered_amount,
+        repaymentChainId: U256::from(src_chain.chain_id().0),
+        originChainId: U256::from(src_chain.chain_id().0),
+        depositId: deposit_id,
+        fillDeadline: u32::MAX,
+        exclusivityDeadline: 0,
+        exclusiveRelayer: Address::ZERO,
+        relayer: Address::repeat_byte(0xAA),
+        depositor: recipient,
+        recipient,
+        message: AlloyBytes::new(),
+        relayExecutionInfo: V3RelayExecutionEventInfo {
+            updatedRecipient: recipient,
+            updatedMessage: AlloyBytes::new(),
+            updatedOutputAmount: delivered_amount,
+            fillType: 0,
+        },
+    }
+    .encode_log_data();
+    let topics_json: Vec<String> = log_data
+        .topics()
+        .iter()
+        .map(|t| format!("{t:#x}"))
+        .collect();
+    let data_hex = format!("0x{}", hex::encode(log_data.data.as_ref()));
+    let tx_hash_hex = format!("{dst_tx_hash:#x}");
+    let block_hash_hex = format!("{:#x}", dst_header.block_hash);
+    let block_num_hex = format!("{:#x}", dst_header.block_number);
+    let emitter_hex = format!("{spoke_pool:#x}");
+    let ts_hex = format!("{:#x}", dst_header.timestamp);
+    let bal_hex = format!("{delivered_amount:#x}");
+    let bal_word_hex = format!("0x{delivered_amount:064x}");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock dst rpc");
+    let port = listener.local_addr().expect("local addr").port();
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let srv = thread::spawn(move || {
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut buf = [0u8; 8_192];
+            let Ok(n) = stream.read(&mut buf) else {
+                continue;
+            };
+            let raw = String::from_utf8_lossy(&buf[..n]);
+            let body = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
+            let req_v: serde_json::Value =
+                serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+            let id = req_v
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!(1));
+            let method = req_v
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let result = match method {
+                "eth_getLogs" => serde_json::json!([{
+                    "address": emitter_hex,
+                    "topics": topics_json,
+                    "data": data_hex,
+                    "blockHash": block_hash_hex,
+                    "blockNumber": block_num_hex,
+                    "transactionHash": tx_hash_hex,
+                    "transactionIndex": "0x0",
+                    "logIndex": "0x0",
+                    "removed": false
+                }]),
+                "eth_getBalance" => serde_json::json!(bal_hex),
+                "eth_call" => serde_json::json!(bal_word_hex),
+                "eth_getBlockByHash" | "eth_getBlockByNumber" => serde_json::json!({
+                    "number": block_num_hex,
+                    "hash": block_hash_hex,
+                    "parentHash": format!("{:#x}", B256::repeat_byte(0x99)),
+                    "nonce": "0x0000000000000000",
+                    "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                    "logsBloom": format!("0x{}", "00".repeat(256)),
+                    "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "stateRoot": format!("{:#x}", B256::repeat_byte(0x88)),
+                    "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "miner": "0x0000000000000000000000000000000000000000",
+                    "mixHash": format!("{:#x}", B256::repeat_byte(0x77)),
+                    "difficulty": "0x0",
+                    "extraData": "0x",
+                    "gasLimit": "0x1c9c380",
+                    "gasUsed": "0x5208",
+                    "timestamp": ts_hex,
+                    "baseFeePerGas": "0x3b9aca00",
+                    "transactions": [],
+                    "uncles": []
+                }),
+                _ => serde_json::json!(null),
+            };
+            let resp_body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            })
+            .to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(http.as_bytes());
+        }
+    });
+
+    let mut endpoints = BTreeMap::new();
+    endpoints.insert(
+        dst_chain,
+        Url::parse(&format!("http://127.0.0.1:{port}")).expect("mock dst url"),
+    );
+    let dst_erpc = ErpcClient::new(
+        ErpcConfig::from_endpoints(
+            endpoints,
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::AllowLocalForkPath,
+        )
+        .expect("dst erpc cfg"),
+    )
+    .expect("dst erpc client");
+    let outcome = ArrivalVerifier::new(&dst_erpc)
+        .verify_arrival(
+            &ArrivalVerificationRequest {
+                src_chain,
+                dst_chain,
+                dst_asset,
+                recipient,
+                min_amount_out: delivered_amount,
+                probe: ArrivalProtocolProbe::AcrossV3 {
+                    spoke_pool,
+                    deposit_id: U256::from(deposit_id),
+                },
+            },
+            &ArrivalScanWindow {
+                from_block: dst_header.block_number,
+                to_block: dst_header.block_number,
+                policy: ConfirmationPolicy::Finalized,
+            },
+        )
+        .await
+        .expect("verify sealed Across arrival");
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+    match outcome {
+        ArrivalCheckOutcome::Finalized(arrival) => arrival,
+        other => panic!("expected Finalized VerifiedArrival from mock RPC, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -1676,6 +1876,7 @@ async fn b1_m2_live_anvil_wave1_cross_chain_saga_live_store_and_verified_settlem
             dst_chain: Chain::Base,
             sender: user_eoa,
             recipient: user_eoa,
+            expected_src_emitter: SRC_SPOKE_POOL_MAINNET,
             expected_dst_asset: dst_asset,
             expected_dst_emitter: dst_emitter,
             expected_source_bridge_id: Some(source_bridge_id),
@@ -1709,26 +1910,20 @@ async fn b1_m2_live_anvil_wave1_cross_chain_saga_live_store_and_verified_settlem
         pre_header.timestamp + 2,
     )
     .await;
-    let receipt_key = source_bridge_id.canonical_receipt_key(Chain::EthereumMainnet, Chain::Base);
+    let arrival = verify_across_arrival_on_mock_rpc(
+        Chain::EthereumMainnet,
+        Chain::Base,
+        dst_emitter,
+        777,
+        dst_asset,
+        user_eoa,
+        ONE_ETH,
+        pre_header,
+        B256::repeat_byte(0x65),
+    )
+    .await;
     let cas = saga_store
-        .finalize_and_reserve_credit(
-            saga_id,
-            &VerifiedArrival {
-                protocol: BridgeProtocol::AcrossV3,
-                dst_chain: Chain::Base,
-                source_bridge_id,
-                dst_asset,
-                dst_emitter,
-                receipt_key,
-                dst_tx_hash: B256::repeat_byte(0x65),
-                dst_log_index: 0,
-                dst_block_hash: pre_header.block_hash,
-                dst_block_number: pre_header.block_number,
-                delivered_amount: ONE_ETH,
-                recipient: user_eoa,
-            },
-            pre_header.timestamp + 3,
-        )
+        .finalize_and_reserve_credit(saga_id, &arrival, pre_header.timestamp + 3)
         .expect("reserve credit");
     assert!(matches!(cas, ReservationCasOutcome::Reserved(_)));
 
@@ -1789,8 +1984,7 @@ async fn b1_m2_live_anvil_wave1_cross_chain_saga_live_store_and_verified_settlem
         .execute_approved(ExecuteApprovedRequest {
             bundle: &sim_out.sealed.bundle,
             certificate: Some(cert),
-            simulation_report: Some(&sim_out.simulation.report),
-            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
+            simulation: Some(&sim_out.simulation),
             grant: ApprovalGrant {
                 execution_id: wave1_exec_id,
                 expected_approval_digest: sim_out.simulation.report.approval_digest,
@@ -1819,8 +2013,7 @@ async fn b1_m2_live_anvil_wave1_cross_chain_saga_live_store_and_verified_settlem
         .execute_approved(ExecuteApprovedRequest {
             bundle: &sim_out.sealed.bundle,
             certificate: Some(cert),
-            simulation_report: Some(&sim_out.simulation.report),
-            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
+            simulation: Some(&sim_out.simulation),
             grant: ApprovalGrant {
                 execution_id: wave1_exec_id,
                 expected_approval_digest: sim_out.simulation.report.approval_digest,
@@ -1870,8 +2063,7 @@ async fn b1_m2_live_anvil_wave1_cross_chain_saga_live_store_and_verified_settlem
         .execute_approved(ExecuteApprovedRequest {
             bundle: &sim_out.sealed.bundle,
             certificate: Some(cert),
-            simulation_report: Some(&sim_out.simulation.report),
-            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
+            simulation: Some(&sim_out.simulation),
             grant: ApprovalGrant {
                 execution_id: wave1_exec_id,
                 expected_approval_digest: sim_out.simulation.report.approval_digest,
@@ -1886,16 +2078,15 @@ async fn b1_m2_live_anvil_wave1_cross_chain_saga_live_store_and_verified_settlem
         "B1: expired live saga approval MUST fail closed before broadcast"
     );
 
-    // R2-B2 Check 4: Tampering `report.token_deltas` by even 1 wei MUST fail cryptographic
-    // verification against `SimulationCertificate` BEFORE acquiring a claim or hitting Anvil!
-    let mut tampered_report = sim_out.simulation.report.clone();
-    tampered_report.token_deltas[0].delta_raw_signed = String::from("-1");
+    // R3-B2 Check 4: Tampering `simulation.report.token_deltas` by even 1 wei MUST fail sealed
+    // `CertifiedWaveSpendAttestation` minting BEFORE acquiring a claim or hitting Anvil!
+    let mut tampered_sim = sim_out.simulation.clone();
+    tampered_sim.report.token_deltas[0].delta_raw_signed = String::from("-1");
     let tampered_report_err = runtime
         .execute_approved(ExecuteApprovedRequest {
             bundle: &sim_out.sealed.bundle,
             certificate: Some(cert),
-            simulation_report: Some(&tampered_report),
-            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
+            simulation: Some(&tampered_sim),
             grant: ApprovalGrant {
                 execution_id: wave1_exec_id,
                 expected_approval_digest: sim_out.simulation.report.approval_digest,
@@ -1918,8 +2109,7 @@ async fn b1_m2_live_anvil_wave1_cross_chain_saga_live_store_and_verified_settlem
         .execute_approved(ExecuteApprovedRequest {
             bundle: &sim_out.sealed.bundle,
             certificate: Some(cert),
-            simulation_report: Some(&sim_out.simulation.report),
-            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
+            simulation: Some(&sim_out.simulation),
             grant: ApprovalGrant {
                 execution_id: wave1_exec_id,
                 expected_approval_digest: sim_out.simulation.report.approval_digest,
@@ -2373,8 +2563,7 @@ use "wrap_eth" {{
                 now_unix_secs: pre_header.timestamp + 2,
                 mode: ExecutionMode::LiveBroadcast,
             },
-            simulation_report: Some(&sim_out.simulation.report),
-            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
+            simulation: Some(&sim_out.simulation),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await

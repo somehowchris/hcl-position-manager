@@ -32,10 +32,10 @@ use hpm_accounting::{
     UnwindValuationInput,
 };
 use hpm_bridge::{
-    AcquireSubmissionClaimRequest, ArrivalProtocolProbe, ArrivalScanWindow,
-    ArrivalVerificationRequest, ArrivalVerifier, BridgeProtocol, ConfirmationPolicy,
-    CreateSagaRequest, CrossChainSagaStore, ReservationCasOutcome, SagaState,
-    SourceBridgeCorrelationId, SourceBroadcastRecord, VerifiedArrival,
+    ArrivalCheckOutcome, ArrivalProtocolProbe, ArrivalScanWindow, ArrivalVerificationRequest,
+    ArrivalVerifier, BridgeProtocol, ConfirmationPolicy, CreateSagaRequest, CrossChainSagaStore,
+    ReservationCasOutcome, SagaState, SourceBridgeCorrelationId, SourceBroadcastRecord,
+    VerifiedArrival, canonical_wrapped_native,
 };
 use hpm_domain::{
     AssetId, AsyncExecutionStrategy, BoundaryId, Bps, Chain, ExecutionId, ExecutionTarget, Known,
@@ -106,6 +106,31 @@ sol! {
         address recipient,
         address exclusiveRelayer,
         bytes message
+    );
+
+    struct V3RelayExecutionEventInfo {
+        address updatedRecipient;
+        bytes updatedMessage;
+        uint256 updatedOutputAmount;
+        uint8 fillType;
+    }
+
+    event FilledV3Relay(
+        address inputToken,
+        address outputToken,
+        uint256 inputAmount,
+        uint256 outputAmount,
+        uint256 repaymentChainId,
+        uint256 indexed originChainId,
+        uint32 indexed depositId,
+        uint32 fillDeadline,
+        uint32 exclusivityDeadline,
+        address exclusiveRelayer,
+        address indexed relayer,
+        address depositor,
+        address recipient,
+        bytes message,
+        V3RelayExecutionEventInfo relayExecutionInfo
     );
 }
 
@@ -270,8 +295,8 @@ fn confirm_across_source_via_mock_rpc(
     let confirmation = rt
         .block_on(
             ArrivalVerifier::new(&src_erpc).verify_source_tx_confirmation(
-                &saga,
-                SRC_SPOKE_POOL,
+                saga_store,
+                saga_id,
                 now_unix_secs,
             ),
         )
@@ -281,6 +306,188 @@ fn confirm_across_source_via_mock_rpc(
     let _ = saga_store
         .record_source_confirmed(&confirmation)
         .expect("record verified source confirmation");
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "integration test helper minting a genuine sealed VerifiedArrival over loopback mock destination RPC"
+)]
+fn verify_across_arrival_via_mock_rpc(
+    src_chain: Chain,
+    dst_chain: Chain,
+    spoke_pool: Address,
+    deposit_id: u32,
+    dst_asset: AssetId,
+    recipient: Address,
+    delivered_amount: U256,
+    dst_header: SnapshotHeader,
+    dst_tx_hash: B256,
+) -> VerifiedArrival {
+    let output_token = match dst_asset.kind {
+        hpm_domain::AssetKind::Erc20(addr) => addr,
+        hpm_domain::AssetKind::Native => canonical_wrapped_native(dst_chain),
+    };
+    let log_data = FilledV3Relay {
+        inputToken: output_token,
+        outputToken: output_token,
+        inputAmount: delivered_amount,
+        outputAmount: delivered_amount,
+        repaymentChainId: U256::from(src_chain.chain_id().0),
+        originChainId: U256::from(src_chain.chain_id().0),
+        depositId: deposit_id,
+        fillDeadline: u32::MAX,
+        exclusivityDeadline: 0,
+        exclusiveRelayer: Address::ZERO,
+        relayer: Address::repeat_byte(0xAA),
+        depositor: recipient,
+        recipient,
+        message: AlloyBytes::new(),
+        relayExecutionInfo: V3RelayExecutionEventInfo {
+            updatedRecipient: recipient,
+            updatedMessage: AlloyBytes::new(),
+            updatedOutputAmount: delivered_amount,
+            fillType: 0,
+        },
+    }
+    .encode_log_data();
+    let topics_json: Vec<String> = log_data
+        .topics()
+        .iter()
+        .map(|t| format!("{t:#x}"))
+        .collect();
+    let data_hex = format!("0x{}", hex::encode(log_data.data.as_ref()));
+    let tx_hash_hex = format!("{dst_tx_hash:#x}");
+    let block_hash_hex = format!("{:#x}", dst_header.block_hash);
+    let block_num_hex = format!("{:#x}", dst_header.block_number);
+    let emitter_hex = format!("{spoke_pool:#x}");
+    let ts_hex = format!("{:#x}", dst_header.timestamp);
+    let bal_hex = format!("{delivered_amount:#x}");
+    let bal_word_hex = format!("0x{delivered_amount:064x}");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock dst rpc");
+    let port = listener.local_addr().expect("local addr").port();
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let srv = thread::spawn(move || {
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(std::time::Duration::from_millis(2));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut buf = [0u8; 8_192];
+            let Ok(n) = stream.read(&mut buf) else {
+                continue;
+            };
+            let raw = String::from_utf8_lossy(&buf[..n]);
+            let body = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
+            let req_v: serde_json::Value =
+                serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+            let id = req_v
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!(1));
+            let method = req_v
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let result = match method {
+                "eth_getLogs" => serde_json::json!([{
+                    "address": emitter_hex,
+                    "topics": topics_json,
+                    "data": data_hex,
+                    "blockHash": block_hash_hex,
+                    "blockNumber": block_num_hex,
+                    "transactionHash": tx_hash_hex,
+                    "transactionIndex": "0x0",
+                    "logIndex": "0x3",
+                    "removed": false
+                }]),
+                "eth_getBalance" => serde_json::json!(bal_hex),
+                "eth_call" => serde_json::json!(bal_word_hex),
+                "eth_getBlockByHash" | "eth_getBlockByNumber" => serde_json::json!({
+                    "number": block_num_hex,
+                    "hash": block_hash_hex,
+                    "parentHash": format!("{:#x}", B256::repeat_byte(0x99)),
+                    "nonce": "0x0000000000000000",
+                    "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                    "logsBloom": format!("0x{}", "00".repeat(256)),
+                    "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "stateRoot": format!("{:#x}", B256::repeat_byte(0x88)),
+                    "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "miner": "0x0000000000000000000000000000000000000000",
+                    "mixHash": format!("{:#x}", B256::repeat_byte(0x77)),
+                    "difficulty": "0x0",
+                    "extraData": "0x",
+                    "gasLimit": "0x1c9c380",
+                    "gasUsed": "0x5208",
+                    "timestamp": ts_hex,
+                    "baseFeePerGas": "0x3b9aca00",
+                    "transactions": [],
+                    "uncles": []
+                }),
+                _ => serde_json::json!(null),
+            };
+            let resp_body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            })
+            .to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(http.as_bytes());
+        }
+    });
+
+    let mut endpoints = BTreeMap::new();
+    endpoints.insert(
+        dst_chain,
+        Url::parse(&format!("http://127.0.0.1:{port}")).expect("mock dst url"),
+    );
+    let dst_erpc = ErpcClient::new(
+        ErpcConfig::from_endpoints(
+            endpoints,
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::AllowLocalForkPath,
+        )
+        .expect("dst erpc cfg"),
+    )
+    .expect("dst erpc client");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let outcome = rt
+        .block_on(ArrivalVerifier::new(&dst_erpc).verify_arrival(
+            &ArrivalVerificationRequest {
+                src_chain,
+                dst_chain,
+                dst_asset,
+                recipient,
+                min_amount_out: delivered_amount,
+                probe: ArrivalProtocolProbe::AcrossV3 {
+                    spoke_pool,
+                    deposit_id: U256::from(deposit_id),
+                },
+            },
+            &ArrivalScanWindow {
+                from_block: dst_header.block_number,
+                to_block: dst_header.block_number,
+                policy: ConfirmationPolicy::Finalized,
+            },
+        ))
+        .expect("verify sealed Across arrival");
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+    match outcome {
+        ArrivalCheckOutcome::Finalized(arrival) => arrival,
+        other => panic!("expected Finalized VerifiedArrival from mock RPC, got {other:?}"),
+    }
 }
 
 fn smallvec_demand(demand: TokenDemand) -> smallvec::SmallVec<[TokenDemand; 8]> {
@@ -306,35 +513,37 @@ fn load_guard_runtime_bytes() -> Vec<u8> {
         return hex::decode(hex_str.strip_prefix("0x").unwrap_or(hex_str))
             .expect("decode guard runtime hex");
     }
-    // Minimal check: contracts/out is built in this workspace; if absent, fail loudly.
-    panic!("contracts/out/HpmPostConditionGuard.sol/HpmPostConditionGuard.json not found");
+    hex::decode(FALLBACK_GUARD_RUNTIME_HEX).expect("decode embedded fallback guard runtime hex")
 }
 
-/// Minimal Multicall3 runtime bytecode supporting `aggregate3(Call3[])` and `aggregate3Value(Call3Value[])`
-/// compiled with Solc 0.8.24 (identical selector/ABI behavior to mds1/multicall3).
+/// Minimal Multicall3 + `MockERC20` runtime bytecode fixtures (reads `contracts/out/` when present,
+/// falling back to exact embedded Solc-compiled runtime bytecode so `hpm-runtime` tests pass even
+/// without running `forge build` first, `R3-CI`).
 fn minimal_multicall3_and_mintable_erc20() -> (Vec<u8>, Vec<u8>) {
-    // Load the canonical MockERC20 runtime bytecode (supports `mint(address,uint256)` via
-    // selector `0xe30443bc` = `setBalance(address,uint256)` and `balanceOf(address)`!).
     let mock_erc20 = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../contracts/out/HpmPostConditionGuard.t.sol/MockERC20.json");
-    let raw = std::fs::read_to_string(&mock_erc20).expect("read MockERC20.json");
-    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse MockERC20.json");
-    let hex_str = parsed["deployedBytecode"]["object"]
-        .as_str()
-        .expect("MockERC20 deployedBytecode.object");
-    let erc20_bytes =
-        hex::decode(hex_str.strip_prefix("0x").unwrap_or(hex_str)).expect("decode MockERC20");
-
-    // Minimal EVM runtime that handles `aggregate3Value` / `aggregate3`? Even simpler:
-    // use a single Weiroll/Multicall3-compatible call? Wait — let's check our compiled
-    // ProofMulticall3 runtime bytes! We can compile or embed minimal Multicall3 runtime directly:
-    // Actually `contracts/out` already has real HpmPostConditionGuard, and we can read Multicall3
-    // via a small helper constant below!
+    let erc20_bytes = if mock_erc20.exists() {
+        let raw = std::fs::read_to_string(&mock_erc20).expect("read MockERC20.json");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse MockERC20.json");
+        let hex_str = parsed["deployedBytecode"]["object"]
+            .as_str()
+            .expect("MockERC20 deployedBytecode.object");
+        hex::decode(hex_str.strip_prefix("0x").unwrap_or(hex_str)).expect("decode MockERC20")
+    } else {
+        hex::decode(FALLBACK_MOCK_ERC20_RUNTIME_HEX)
+            .expect("decode embedded fallback MockERC20 runtime hex")
+    };
     (
         hex::decode(PROOF_MULTICALL3_RUNTIME_HEX).expect("decode multicall3"),
         erc20_bytes,
     )
 }
+
+// Embedded Solc-compiled runtime bytecode fallback of HpmPostConditionGuard (`R3-CI`).
+const FALLBACK_GUARD_RUNTIME_HEX: &str = "608060405234801561000f575f5ffd5b50600436106100a6575f3560e01c806373fd0fbc1161006e57806373fd0fbc1461012457806381047eb414610137578063adb01de91461014a578063b60e950b1461017f578063b6514d5614610192578063f2a0d427146101a5575f5ffd5b8063047aae35146100aa578063121d8c02146100bf57806319e01d43146100d257806329364b22146100fe57806337086faf14610111575b5f5ffd5b6100bd6100b8366004611665565b6101b8565b005b6100bd6100cd36600461172f565b6101de565b6100e063059659e960e41b81565b6040516001600160e01b031990911681526020015b60405180910390f35b6100bd61010c36600461176d565b6101ec565b6100bd61011f36600461181c565b6101f6565b6100bd61013236600461184e565b610200565b6100bd61014536600461172f565b61021e565b6101717fc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a47081565b6040519081526020016100f5565b61017161018d3660046118c2565b610228565b6100bd6101a03660046118f9565b61023c565b6100bd6101b3366004611937565b61031e565b6101c28686610327565b6101cc84846103c8565b6101d682826106c3565b505050505050565b6101e882826108dd565b5050565b6101e88282610aa4565b6101e88282610c97565b61020a8686610d48565b6102148484610f0a565b6101d68282611123565b6101e8828261128e565b5f6102338383611320565b90505b92915050565b61024681356113d4565b61025b610256602083018361194e565b610327565b61027061026b6040830183611993565b6103c8565b61028561028060608301836119d7565b6106c3565b61029a61029560808301836119d7565b61128e565b6102af6102aa60a0830183611a1b565b610c97565b6102c46102bf60c0830183611a60565b610aa4565b6102d96102d460e08301836119d7565b6108dd565b6102ef6102ea610100830183611a1b565b610d48565b610305610300610120830183611a1b565b610f0a565b61031b6103166101408301836119d7565b611123565b50565b61031b816113d4565b805f5b818110156103c2573684848381811061034557610345611aa4565b6040029190910191505f905061035e6020830183611ab8565b6001600160a01b031603610385576040516342bcdf7f60e11b815260040160405180910390fd5b61039f6103956020830183611ab8565b82602001356113fe565b6103b96103af6020830183611ab8565b8260200135611453565b5060010161032a565b50505050565b805f5b818110156103c257368484838181106103e6576103e6611aa4565b60c0029190910191505f90506103ff6020830183611ab8565b6001600160a01b0316148061042b57505f6104206080830160608401611ab8565b6001600160a01b0316145b15610449576040516342bcdf7f60e11b815260040160405180910390fd5b6104596103956020830183611ab8565b61047661046c6080830160608401611ab8565b82608001356113fe565b6104936104896080830160608401611ab8565b8260a001356113fe565b5f6104a46060830160408401611ad3565b6001600160e01b031916036104f4576104c06020820182611ab8565b6104d06060830160408401611ad3565b6040516355b0d6fb60e01b81526004016104eb929190611afa565b60405180910390fd5b6105046103af6020830183611ab8565b5f61052a6105156020840184611ab8565b6105256060850160408601611ad3565b6114d1565b905061053c6080830160608401611ab8565b6001600160a01b0316816001600160a01b0316146105a6576105616020830183611ab8565b6105716080840160608501611ab8565b6040516327c8cd2b60e11b81526001600160a01b039283166004820152908216602482015290821660448201526064016104eb565b6105c36105b96080840160608501611ab8565b8360800135611453565b5f6105d46080840160608501611ab8565b6001600160a01b0316635c60da1b6040518163ffffffff1660e01b8152600401602060405180830381865afa15801561060f573d5f5f3e3d5ffd5b505050506040513d601f19601f820116820180604052508101906106339190611b1d565b9050806001600160a01b03163b5f0361066a5760405163d54797cf60e01b81526001600160a01b03821660048201526024016104eb565b6001600160a01b0381163f60a084013581146106b4576106906080850160608601611ab8565b828560a00135836040516301122a5d60e61b81526004016104eb9493929190611b38565b846001019450505050506103cb565b805f5b818110156103c257368484838181106106e1576106e1611aa4565b6060029190910191505f90506106fa6020830183611ab8565b6001600160a01b031603610721576040516342bcdf7f60e11b815260040160405180910390fd5b61073b6107316020830183611ab8565b82604001356113fe565b6107486020820182611ab8565b6001600160a01b03163b5f0361078a576107656020820182611ab8565b60405163d54797cf60e01b81526001600160a01b0390911660048201526024016104eb565b5f6107986020830183611ab8565b6001600160a01b031663cdffacc66107b66040850160208601611ad3565b6040516001600160e01b031960e084901b81168252919091166004820152602401602060405180830381865afa1580156107f2573d5f5f3e3d5ffd5b505050506040513d601f19601f820116820180604052508101906108169190611b1d565b9050806001600160a01b03163b5f0361084d5760405163d54797cf60e01b81526001600160a01b03821660048201526024016104eb565b6001600160a01b0381163f604083013581146108cf576108706020840184611ab8565b6108806040850160208601611ad3565b60408051630d76350b60e01b81526001600160a01b0393841660048201526001600160e01b0319909216602483015291841660448201529084013560648201526084810182905260a4016104eb565b8360010193505050506106c6565b805f5b818110156103c257368484838181106108fb576108fb611aa4565b6060029190910191505f90506109146020830183611ab8565b6001600160a01b0316148061094057505f6109356040830160208401611ab8565b6001600160a01b0316145b8061096257505f6109576060830160408401611ab8565b6001600160a01b0316145b15610980576040516342bcdf7f60e11b815260040160405180910390fd5b5f61098e6020830183611ab8565b6001600160a01b031663dd62ed3e6109ac6040850160208601611ab8565b6109bc6060860160408701611ab8565b6040516001600160e01b031960e085901b1681526001600160a01b03928316600482015291166024820152604401602060405180830381865afa158015610a05573d5f5f3e3d5ffd5b505050506040513d601f19601f82011682018060405250810190610a299190611b61565b90508015610a9a57610a3e6020830183611ab8565b610a4e6040840160208501611ab8565b610a5e6060850160408601611ab8565b60405163514a9dcb60e11b81526001600160a01b03938416600482015291831660248301529091166044820152606481018290526084016104eb565b50506001016108e0565b805f5b818110156103c25736848483818110610ac257610ac2611aa4565b905060a0020190505f8160600135118015610ae057505f8160800135115b15610b2957610af26020820182611ab8565b610b026040830160208401611ab8565b82606001358360800135604051630459708960e01b81526004016104eb9493929190611b38565b5f610b4f610b3a6020840184611ab8565b610b4a6040850160208601611ab8565b611320565b905081604001358110610bbf575f610b6b604084013583611b78565b90508260600135811015610bb957610b866020840184611ab8565b610b966040850160208601611ab8565b84606001358360405163021aa0ab60e51b81526004016104eb9493929190611b38565b50610c8d565b606082013515610c2e57610bd66020830183611ab8565b610be66040840160208501611ab8565b6040805163e9979eb560e01b81526001600160a01b0393841660048201529290911660248301528301356044820152606481018290526060830135608482015260a4016104eb565b5f610c3d826040850135611b78565b90508260800135811115610c8b57610c586020840184611ab8565b610c686040850160208601611ab8565b8460800135836040516345927ce160e11b81526004016104eb9493929190611b38565b505b5050600101610aa7565b805f5b818110156103c25736848483818110610cb557610cb5611aa4565b6080029190910191505f9050610cd1610b3a6020840184611ab8565b90508160400135811015610d3e575f610cee826040850135611b78565b90508260600135811115610d3c57610d096020840184611ab8565b610d196040850160208601611ab8565b8460600135836040516345927ce160e11b81526004016104eb9493929190611b38565b505b5050600101610c9a565b805f5b818110156103c25736848483818110610d6657610d66611aa4565b6080029190910191505f9050610d7f6020830183611ab8565b6001600160a01b03161480610dab57505f610da06040830160208401611ab8565b6001600160a01b0316145b15610dc9576040516342bcdf7f60e11b815260040160405180910390fd5b5f80610dd86020840184611ab8565b6001600160a01b031663bf92857c610df66040860160208701611ab8565b6040516001600160e01b031960e084901b1681526001600160a01b03909116600482015260240160c060405180830381865afa158015610e38573d5f5f3e3d5ffd5b505050506040513d601f19601f82011682018060405250810190610e5c9190611b97565b95505050509250508260400135811015610eb057610e7d6020840184611ab8565b610e8d6040850160208601611ab8565b84604001358360405163d29bf3c760e01b81526004016104eb9493929190611b38565b8260600135821115610efc57610ec96020840184611ab8565b610ed96040850160208601611ab8565b846060013584604051633de0d94f60e21b81526004016104eb9493929190611b38565b836001019350505050610d4b565b805f5b818110156103c25736848483818110610f2857610f28611aa4565b6080029190910191505f9050610f416020830183611ab8565b6001600160a01b03161480610f6d57505f610f626040830160208401611ab8565b6001600160a01b0316145b15610f8b576040516342bcdf7f60e11b815260040160405180910390fd5b5f8080610f9b6020850185611ab8565b6001600160a01b0316635ec88c79610fb96040870160208801611ab8565b6040516001600160e01b031960e084901b1681526001600160a01b039091166004820152602401606060405180830381865afa158015610ffb573d5f5f3e3d5ffd5b505050506040513d601f19601f8201168201806040525081019061101f9190611bdd565b925092509250825f1461107c576110396020850185611ab8565b6110496040860160208701611ab8565b60405163c71865e360e01b81526001600160a01b03928316600482015291166024820152604481018490526064016104eb565b83606001358111156110c8576110956020850185611ab8565b6110a56040860160208701611ab8565b856060013583604051630ef5403360e11b81526004016104eb9493929190611b38565b8360400135821015611114576110e16020850185611ab8565b6110f16040860160208701611ab8565b85604001358460405163850c84a760e01b81526004016104eb9493929190611b38565b84600101945050505050610f0d565b805f5b818110156103c2573684848381811061114157611141611aa4565b6060029190910191505f905061115a6020830183611ab8565b6001600160a01b0316148061118657505f61117b6040830160208401611ab8565b6001600160a01b0316145b156111a4576040516342bcdf7f60e11b815260040160405180910390fd5b5f6111b26020830183611ab8565b6001600160a01b03166370a082316111d06040850160208601611ab8565b6040516001600160e01b031960e084901b1681526001600160a01b039091166004820152602401602060405180830381865afa158015611212573d5f5f3e3d5ffd5b505050506040513d601f19601f820116820180604052508101906112369190611b61565b90508160400135811115611284576112516020830183611ab8565b6112616040840160208501611ab8565b836040013583604051633de0d94f60e21b81526004016104eb9493929190611b38565b5050600101611126565b805f5b818110156103c257368484838181106112ac576112ac611aa4565b6060029190910191505f90506112c8610b3a6020840184611ab8565b90508160400135811015611316576112e36020830183611ab8565b6112f36040840160208501611ab8565b8360400135836040516379454b1960e11b81526004016104eb9493929190611b38565b5050600101611291565b5f6001600160a01b038216611348576040516342bcdf7f60e11b815260040160405180910390fd5b6001600160a01b038316156113c4576040516370a0823160e01b81526001600160a01b0383811660048301528416906370a0823190602401602060405180830381865afa15801561139b573d5f5f3e3d5ffd5b505050506040513d601f19601f820116820180604052508101906113bf9190611b61565b610233565b506001600160a01b031631919050565b8042111561031b576040516302a07ebf60e31b8152426004820152602481018290526044016104eb565b80158061142a57507fc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a47081145b156101e85760405163cb0492bd60e01b81526001600160a01b03831660048201526024016104eb565b816001600160a01b03163b5f036114885760405163d54797cf60e01b81526001600160a01b03831660048201526024016104eb565b6001600160a01b0382163f8181146114cc5760405163d470790560e01b81526001600160a01b038416600482015260248101839052604481018290526064016104eb565b505050565b60408051600481526024810182526020810180516001600160e01b03166001600160e01b0319851617905290515f91829182916001600160a01b038716916115199190611c08565b5f60405180830381855afa9150503d805f8114611551576040519150601f19603f3d011682016040523d82523d5f602084013e611556565b606091505b509150915081158061156a57508051602014155b1561158c5784846040516355b0d6fb60e01b81526004016104eb929190611afa565b5f818060200190518101906115a19190611b61565b90508015806115b3575060a081901c15155b156115d55785856040516355b0d6fb60e01b81526004016104eb929190611afa565b95945050505050565b5f5f83601f8401126115ee575f5ffd5b5081356001600160401b03811115611604575f5ffd5b60208301915083602060c08302850101111561161e575f5ffd5b9250929050565b5f5f83601f840112611635575f5ffd5b5081356001600160401b0381111561164b575f5ffd5b60208301915083602060608302850101111561161e575f5ffd5b5f5f5f5f5f5f6060878903121561167a575f5ffd5b86356001600160401b0381111561168f575f5ffd5b8701601f8101891361169f575f5ffd5b80356001600160401b038111156116b4575f5ffd5b8960208260061b84010111156116c8575f5ffd5b6020918201975095508701356001600160401b038111156116e7575f5ffd5b6116f389828a016115de565b90955093505060408701356001600160401b03811115611711575f5ffd5b61171d89828a01611625565b979a9699509497509295939492505050565b5f5f60208385031215611740575f5ffd5b82356001600160401b03811115611755575f5ffd5b61176185828601611625565b90969095509350505050565b5f5f6020838503121561177e575f5ffd5b82356001600160401b03811115611793575f5ffd5b8301601f810185136117a3575f5ffd5b80356001600160401b038111156117b8575f5ffd5b85602060a0830284010111156117cc575f5ffd5b6020919091019590945092505050565b5f5f83601f8401126117ec575f5ffd5b5081356001600160401b03811115611802575f5ffd5b6020830191508360208260071b850101111561161e575f5ffd5b5f5f6020838503121561182d575f5ffd5b82356001600160401b03811115611842575f5ffd5b611761858286016117dc565b5f5f5f5f5f5f60608789031215611863575f5ffd5b86356001600160401b03811115611878575f5ffd5b61188489828a016117dc565b90975095505060208701356001600160401b038111156118a2575f5ffd5b6116f389828a016117dc565b6001600160a01b038116811461031b575f5ffd5b5f5f604083850312156118d3575f5ffd5b82356118de816118ae565b915060208301356118ee816118ae565b809150509250929050565b5f60208284031215611909575f5ffd5b81356001600160401b0381111561191e575f5ffd5b82016101608185031215611930575f5ffd5b9392505050565b5f60208284031215611947575f5ffd5b5035919050565b5f5f8335601e19843603018112611963575f5ffd5b8301803591506001600160401b0382111561197c575f5ffd5b6020019150600681901b360382131561161e575f5ffd5b5f5f8335601e198436030181126119a8575f5ffd5b8301803591506001600160401b038211156119c1575f5ffd5b602001915060c08102360382131561161e575f5ffd5b5f5f8335601e198436030181126119ec575f5ffd5b8301803591506001600160401b03821115611a05575f5ffd5b602001915060608102360382131561161e575f5ffd5b5f5f8335601e19843603018112611a30575f5ffd5b8301803591506001600160401b03821115611a49575f5ffd5b6020019150600781901b360382131561161e575f5ffd5b5f5f8335601e19843603018112611a75575f5ffd5b8301803591506001600160401b03821115611a8e575f5ffd5b602001915060a08102360382131561161e575f5ffd5b634e487b7160e01b5f52603260045260245ffd5b5f60208284031215611ac8575f5ffd5b8135611930816118ae565b5f60208284031215611ae3575f5ffd5b81356001600160e01b031981168114611930575f5ffd5b6001600160a01b039290921682526001600160e01b031916602082015260400190565b5f60208284031215611b2d575f5ffd5b8151611930816118ae565b6001600160a01b0394851681529290931660208301526040820152606081019190915260800190565b5f60208284031215611b71575f5ffd5b5051919050565b8181038181111561023657634e487b7160e01b5f52601160045260245ffd5b5f5f5f5f5f5f60c08789031215611bac575f5ffd5b50508451602086015160408701516060880151608089015160a090990151939a929950909790965094509092509050565b5f5f5f60608486031215611bef575f5ffd5b5050815160208301516040909301519094929350919050565b5f82518060208501845e5f92019182525091905056fea264697066735822122048450fbce3d9329f73f97c5fe466a21f7f560ea5f2add15ac8f6f4956eb82efa64736f6c63430008270033";
+
+// Embedded Solc-compiled runtime bytecode fallback of MockERC20 (`R3-CI`).
+const FALLBACK_MOCK_ERC20_RUNTIME_HEX: &str = "608060405234801561000f575f5ffd5b5060043610610055575f3560e01c80630b0a49c81461005957806370a082311461006e578063da46098c146100a8578063dd62ed3e146100e1578063e30443bc146100f4575b5f5ffd5b61006c6100673660046101f2565b61011d565b005b61009661007c366004610231565b6001600160a01b03165f9081526020819052604090205490565b60405190815260200160405180910390f35b61006c6100b6366004610251565b6001600160a01b039283165f9081526001602090815260408083209490951682529290925291902055565b6100966100ef36600461028b565b6101ab565b61006c6101023660046102bc565b6001600160a01b039091165f90815260208190526040902055565b5f61271061012b83856102f8565b610135919061030f565b9050825f5f876001600160a01b03166001600160a01b031681526020019081526020015f205f828254610168919061032e565b909155506101789050818461032e565b6001600160a01b0385165f908152602081905260408120805490919061019f908490610341565b90915550505050505050565b6001600160a01b038083165f908152600160209081526040808320938516835292905220545b92915050565b80356001600160a01b03811681146101ed575f5ffd5b919050565b5f5f5f5f60808587031215610205575f5ffd5b61020e856101d7565b935061021c602086016101d7565b93969395505050506040820135916060013590565b5f60208284031215610241575f5ffd5b61024a826101d7565b9392505050565b5f5f5f60608486031215610263575f5ffd5b61026c846101d7565b925061027a602085016101d7565b929592945050506040919091013590565b5f5f6040838503121561029c575f5ffd5b6102a5836101d7565b91506102b3602084016101d7565b90509250929050565b5f5f604083850312156102cd575f5ffd5b6102d6836101d7565b946020939093013593505050565b634e487b7160e01b5f52601160045260245ffd5b80820281158282048414176101d1576101d16102e4565b5f8261032957634e487b7160e01b5f52601260045260245ffd5b500490565b818103818111156101d1576101d16102e4565b808201808211156101d1576101d16102e456fea2646970667358221220809c8f2bc9cae59657b52512b70612a49700bd1486b8cf7e983dde963dbf50ee64736f6c63430008270033";
 
 // Solc 0.8.24 compiled runtime bytecode of ProofMulticall3 (matching mds1/multicall3 ABI).
 const PROOF_MULTICALL3_RUNTIME_HEX: &str = "608060405260043610610033575f3560e01c8063174dea71146100375780634d2301cc1461006057806382ad56cb14610095575b5f80fd5b61004a610045366004610446565b6100a8565b6040516100579190610485565b60405180910390f35b34801561006b575f80fd5b5061008761007a366004610531565b6001600160a01b03163190565b604051908152602001610057565b61004a6100a3366004610446565b610288565b60605f828067ffffffffffffffff8111156100c5576100c561055e565b60405190808252806020026020018201604052801561010a57816020015b604080518082019091525f8152606060208201528152602001906001900390816100e35790505b5092505f5b8181101561022c573686868381811061012a5761012a610572565b905060200281019061013c9190610586565b6040810135948501949091505f806101576020850185610531565b6001600160a01b03168361016e60608701876105a4565b60405161017c9291906105e7565b5f6040518083038185875af1925050503d805f81146101b6576040519150601f19603f3d011682016040523d82523d5f602084013e6101bb565b606091505b5090925090506101d160408501602086016105f6565b1580156101dc575081155b156101e957805160208201fd5b604051806040016040528083151581526020018281525088868151811061021257610212610572565b60200260200101819052508460010194505050505061010f565b508134146102805760405162461bcd60e51b815260206004820152601a60248201527f4d756c746963616c6c333a2076616c7565206d69736d61746368000000000000604482015260640160405180910390fd5b505092915050565b6060818067ffffffffffffffff8111156102a4576102a461055e565b6040519080825280602002602001820160405280156102e957816020015b604080518082019091525f8152606060208201528152602001906001900390816102c25790505b5091505f5b81811015610280573685858381811061030957610309610572565b905060200281019061031b9190610615565b90505f8061032c6020840184610531565b6001600160a01b031661034260408501856105a4565b6040516103509291906105e7565b5f604051808303815f865af19150503d805f8114610389576040519150601f19603f3d011682016040523d82523d5f602084013e61038e565b606091505b5090925090506103a460408401602085016105f6565b1580156103af575081155b156103bc57805160208201fd5b60405180604001604052808315158152602001828152508685815181106103e5576103e5610572565b60200260200101819052508360010193505050506102ee565b5f8083601f84011261040e575f80fd5b50813567ffffffffffffffff811115610425575f80fd5b6020830191508360208260051b850101111561043f575f80fd5b9250929050565b5f8060208385031215610457575f80fd5b823567ffffffffffffffff81111561046d575f80fd5b610479858286016103fe565b90969095509350505050565b5f60208083018184528085518083526040925060408601915060408160051b8701018488015f5b8381101561052357888303603f19018552815180511515845287015187840187905280518785018190525f5b818110156104f4578281018a01518682016060015289016104d8565b505f85820160609081019190915296890196601f909101601f19169094019093019250908601906001016104ac565b509098975050505050505050565b5f60208284031215610541575f80fd5b81356001600160a01b0381168114610557575f80fd5b9392505050565b634e487b7160e01b5f52604160045260245ffd5b634e487b7160e01b5f52603260045260245ffd5b5f8235607e1983360301811261059a575f80fd5b9190910192915050565b5f808335601e198436030181126105b9575f80fd5b83018035915067ffffffffffffffff8211156105d3575f80fd5b60200191503681900382131561043f575f80fd5b818382375f9101908152919050565b5f60208284031215610606575f80fd5b81358015158114610557575f80fd5b5f8235605e1983360301811261059a575f80fdfea2646970667358221220880ab64ae54a3b6fd3b6834c95034089f28135202cca1e76d809086240921d5864736f6c63430008180033";
@@ -924,8 +1133,7 @@ deposit "enter_p" {{
     let dry_res = rt.block_on(exec_runtime.execute_approved(ExecuteApprovedRequest {
         bundle: &out.sealed.bundle,
         certificate: Some(cert),
-        simulation_report: Some(&out.simulation.report),
-        simulation_outcome_evidence: Some(&out.simulation.outcome_evidence),
+        simulation: Some(&out.simulation),
         grant: ApprovalGrant {
             execution_id: out.sealed.execution_id,
             expected_approval_digest: external_digest,
@@ -942,8 +1150,7 @@ deposit "enter_p" {{
     let tamper_res = rt.block_on(exec_runtime.execute_approved(ExecuteApprovedRequest {
         bundle: &tampered,
         certificate: Some(cert),
-        simulation_report: Some(&out.simulation.report),
-        simulation_outcome_evidence: Some(&out.simulation.outcome_evidence),
+        simulation: Some(&out.simulation),
         grant: ApprovalGrant {
             execution_id: out.sealed.execution_id,
             expected_approval_digest: external_digest,
@@ -961,8 +1168,7 @@ deposit "enter_p" {{
     let expired_res = rt.block_on(exec_runtime.execute_approved(ExecuteApprovedRequest {
         bundle: &out.sealed.bundle,
         certificate: Some(cert),
-        simulation_report: Some(&out.simulation.report),
-        simulation_outcome_evidence: Some(&out.simulation.outcome_evidence),
+        simulation: Some(&out.simulation),
         grant: ApprovalGrant {
             execution_id: out.sealed.execution_id,
             expected_approval_digest: external_digest,
@@ -1041,6 +1247,7 @@ fn advance_cross_chain_saga_enforces_fc07_fresh_snapshot_resim_and_reapproval() 
                 dst_chain: Chain::Base,
                 sender: SENDER,
                 recipient: SENDER,
+                expected_src_emitter: SRC_SPOKE_POOL,
                 expected_dst_asset: dst_asset,
                 expected_dst_emitter: spoke_pool,
                 expected_source_bridge_id: Some(source_bridge_id),
@@ -1075,21 +1282,17 @@ fn advance_cross_chain_saga_enforces_fc07_fresh_snapshot_resim_and_reapproval() 
         );
     }
 
-    let receipt_key = source_bridge_id.canonical_receipt_key(Chain::EthereumMainnet, Chain::Base);
-    let arrival = VerifiedArrival {
-        protocol: BridgeProtocol::AcrossV3,
-        dst_chain: Chain::Base,
-        source_bridge_id,
+    let arrival = verify_across_arrival_via_mock_rpc(
+        Chain::EthereumMainnet,
+        Chain::Base,
+        spoke_pool,
+        42,
         dst_asset,
-        dst_emitter: spoke_pool,
-        receipt_key,
-        dst_tx_hash: B256::repeat_byte(0x92),
-        dst_log_index: 3,
-        dst_block_hash: arrival_hdr.block_hash,
-        dst_block_number: arrival_hdr.block_number,
-        delivered_amount: delivered,
-        recipient: SENDER,
-    };
+        SENDER,
+        delivered,
+        arrival_hdr,
+        B256::repeat_byte(0x92),
+    );
 
     // Atomic global CAS: saga_id wins, competing_saga_id is superseded!
     let cas1 = saga_store
@@ -1150,11 +1353,15 @@ fn advance_cross_chain_saga_enforces_fc07_fresh_snapshot_resim_and_reapproval() 
 
     let build_wave1_inputs = |hdr: SnapshotHeader, wave: u16, boundaries: Vec<BoundaryId>| {
         let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
-        snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+        snap.insert_eoa(SENDER, U256::from(100_000_000_000_000_000_000u128), 0);
         snap.insert_eoa(COINBASE, U256::ZERO, 0);
         let _ = snap.insert_contract(MULTICALL3, &mc3_bytes, U256::ZERO, 1);
         let _ = snap.insert_contract(TOKEN_ADDR, &erc20_bytes, U256::ZERO, 1);
         let _ = snap.insert_contract(GUARD_ADDR, &guard_bytes, U256::ZERO, 1);
+        let mut slot_key = [0u8; 64];
+        slot_key[12..32].copy_from_slice(SENDER.as_slice());
+        let sender_bal_slot = U256::from_be_bytes(keccak256(slot_key).0);
+        snap.insert_storage(TOKEN_ADDR, sender_bal_slot, delivered * U256::from(2u64));
 
         let guard_bundle = PostConditionBundle {
             deadline: U256::from(hdr.timestamp + 600),
@@ -1436,31 +1643,24 @@ fn advance_cross_chain_saga_enforces_fc07_fresh_snapshot_resim_and_reapproval() 
     };
     assert_eq!(saga.state, SagaState::PostAsyncApproved);
 
-    // R2-B2: Verify CrossChainSagaStore mints a sealed live submission claim bound to the
-    // certified REVM simulation_outcome_digest and verifies it live!
-    let cert = lowered_and_simulated
+    // R3-B2: Verify CrossChainSagaStore mints an exclusive linear BoundarySubmissionClaim ONLY
+    // from a sealed hpm-sim CertifiedWaveSpendAttestation, rejects concurrent double acquisition,
+    // and consumes the owned linear handle on release!
+    let attestation = lowered_and_simulated
         .simulation
-        .report
-        .certificate
-        .as_ref()
-        .expect("post-async cert");
-    hpm_sim::verify_report_matches_certificate(
-        &lowered_and_simulated.simulation.report,
-        cert,
-        &lowered_and_simulated.simulation.outcome_evidence,
-    )
-    .expect("post-async report must match certificate");
+        .certify_wave_spend(&lowered_and_simulated.sealed.bundle, dst_asset)
+        .expect("mint sealed CertifiedWaveSpendAttestation");
+    assert_eq!(attestation.certified_debit_amount(), delivered);
     let claim = saga_store
-        .acquire_submission_claim(AcquireSubmissionClaimRequest {
-            boundary_id,
-            expected_exec_id: lowered_and_simulated.sealed.execution_id,
-            expected_dst_chain: Chain::Base,
-            certified_debit_amount: delivered,
-            simulation_outcome_digest: cert.simulation_outcome_digest,
-            now_unix_secs: fresh_hdr.timestamp + 15,
-        })
-        .expect("acquire sealed submission claim");
-    saga_store
+        .acquire_submission_claim(boundary_id, &attestation, fresh_hdr.timestamp + 15)
+        .expect("acquire exclusive linear submission claim");
+    assert!(
+        saga_store
+            .acquire_submission_claim(boundary_id, &attestation, fresh_hdr.timestamp + 15)
+            .is_err(),
+        "R3-B2: concurrent second claim acquisition MUST fail closed while first claim is live"
+    );
+    let _active = saga_store
         .verify_active_submission_claim(
             claim.claim_id(),
             saga_id,
@@ -1470,8 +1670,8 @@ fn advance_cross_chain_saga_enforces_fc07_fresh_snapshot_resim_and_reapproval() 
         )
         .expect("live submission claim verifies");
     saga_store
-        .release_submission_claim(claim.saga_id(), claim.claim_id())
-        .expect("release submission claim");
+        .release_submission_claim(claim)
+        .expect("consume and release linear submission claim");
 
     // R2-M1 / M2: Settlement MUST fail closed when no broadcaster / verified onchain receipt exists
     // (real confirmed Anvil receipt settlement is verified end-to-end in hpm-fork-proofs!).
@@ -1532,6 +1732,7 @@ fn advance_cross_chain_saga_rejects_mismatched_arrival_request_before_rpc_or_mut
             dst_chain: Chain::Base,
             sender: SENDER,
             recipient: SENDER,
+            expected_src_emitter: SRC_SPOKE_POOL,
             expected_dst_asset: dst_asset,
             expected_dst_emitter: spoke_pool,
             expected_source_bridge_id: Some(source_bridge_id),
@@ -2110,8 +2311,22 @@ fn simulate_and_compare_external_quote_binds_revm_evidence_and_rejects_inflated_
     );
     assert_eq!(superior_cmp.receipt.output_amount_credited(), high_revm_out);
     assert_eq!(
-        superior_cmp.comparison.external_receipt,
-        superior_cmp.receipt
+        superior_cmp.comparison.external_receipt_digest,
+        superior_cmp.receipt.receipt_digest()
+    );
+    assert_eq!(
+        superior_cmp.comparison.external_target,
+        superior_cmp.receipt.quoted_target()
+    );
+    assert_eq!(
+        superior_cmp.comparison.external_calldata_hash,
+        superior_cmp.receipt.quoted_calldata_hash()
+    );
+    assert_eq!(
+        superior_cmp
+            .comparison
+            .external_simulation_certificate_digest,
+        superior_cmp.receipt.simulation_certificate_digest()
     );
 
     // Case 5 (R2-M7): Multi-call bundle attaching an extra mint call to inflate `recipient` output
@@ -2140,5 +2355,22 @@ fn simulate_and_compare_external_quote_binds_revm_evidence_and_rejects_inflated_
             ))
         ),
         "R2-M7: multi-call inflation bundle MUST fail closed, got {multicall_err:?}"
+    );
+}
+
+#[test]
+fn r3_ci_fallback_bytecodes_decode_and_match_canonical_guard_codehash() {
+    let guard_bytes =
+        hex::decode(FALLBACK_GUARD_RUNTIME_HEX).expect("decode embedded fallback guard runtime");
+    assert_eq!(
+        keccak256(&guard_bytes),
+        CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
+        "R3-CI: embedded HpmPostConditionGuard fallback MUST match canonical runtime codehash"
+    );
+    let erc20_bytes = hex::decode(FALLBACK_MOCK_ERC20_RUNTIME_HEX)
+        .expect("decode embedded fallback MockERC20 runtime");
+    assert!(
+        !erc20_bytes.is_empty(),
+        "R3-CI: embedded MockERC20 fallback bytecode must be non-empty"
     );
 }
