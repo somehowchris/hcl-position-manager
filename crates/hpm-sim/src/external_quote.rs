@@ -20,7 +20,8 @@ use crate::db::SimBackendDb;
 use crate::error::SimError;
 use crate::inspector::CallFrame;
 use crate::pipeline::{
-    SimulationOutput, SimulationRequest, Simulator, verify_report_matches_certificate,
+    ASSERT_POST_CONDITIONS_SELECTOR, CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, SimulationOutput,
+    SimulationRequest, Simulator, verify_report_matches_certificate,
 };
 
 /// Input bundle and pinned snapshot metadata for [`simulate_verified_external_quote`].
@@ -46,9 +47,6 @@ pub struct VerifiedExternalQuoteRequest<'a> {
     pub output_token: AssetId,
     /// Expected input amount debited from `bundle.sender`.
     pub expected_input_amount: U256,
-    /// Optional terminal `HpmPostConditionGuard` contract address permitted alongside the single
-    /// quoted swap call inside `Multicall3`/`Weiroll`/`Makina` wrappers.
-    pub guard_address: Option<Address>,
 }
 
 /// Complete output of [`simulate_verified_external_quote`].
@@ -364,11 +362,10 @@ pub fn simulate_verified_external_quote(
 
     verify_single_quote_call_frames(
         &simulation.call_frames,
-        req.bundle.target,
-        req.bundle.executor,
+        &simulation.verification_receipts,
+        req.bundle,
         req.quoted_target,
         req.quoted_calldata,
-        req.guard_address,
     )?;
 
     let revm_gas_used = report.gas_breakdown.tx_gas_used;
@@ -581,16 +578,15 @@ fn write_asset(w: &mut CanonicalWriter, asset: AssetId) {
 
 fn verify_single_quote_call_frames(
     frames: &[CallFrame],
-    exec_target: ExecutionTarget,
-    executor: Address,
+    verification_receipts: &[hpm_registry::LiveVerificationReceipt],
+    bundle: &LoweredBundle,
     quoted_target: Address,
     quoted_calldata: &[u8],
-    guard_address: Option<Address>,
 ) -> Result<(), SimError> {
     let mut depth0_count: usize = 0;
     let mut matched_quote_calls: usize = 0;
 
-    match exec_target {
+    match bundle.target {
         ExecutionTarget::RawCalldata => {
             for frame in frames {
                 if frame.depth == 0 {
@@ -603,35 +599,68 @@ fn verify_single_quote_call_frames(
                         matched_quote_calls = matched_quote_calls.saturating_add(1);
                     } else {
                         return Err(SimError::ContextMismatch(String::from(
-                            "R3-M7: direct external quote call frame diverged from (target, calldata)",
+                            "R4-M4: direct external quote call frame diverged from (target, calldata)",
                         )));
                     }
                 }
             }
             if depth0_count != 1 || matched_quote_calls != 1 {
                 return Err(SimError::ContextMismatch(String::from(
-                    "R3-M7: direct external quote must commit strictly one call matching (target, calldata)",
+                    "R4-M4: direct external quote must commit strictly one call matching (target, calldata)",
                 )));
             }
         }
         ExecutionTarget::Multicall3 | ExecutionTarget::Weiroll | ExecutionTarget::Makina { .. } => {
             let mut non_guard_depth1_count: usize = 0;
+            let mut canonical_guard_frames: usize = 0;
+            let executor = bundle.executor;
+            let committed_guard = bundle
+                .postcondition_commitment
+                .as_ref()
+                .map(|pc| pc.guard_address);
             for frame in frames {
                 if frame.depth == 0 {
                     depth0_count = depth0_count.saturating_add(1);
                     if !frame.succeeded || !frame.committed || frame.target != executor {
                         return Err(SimError::ContextMismatch(String::from(
-                            "R3-M7: external quote wrapper top-level call did not succeed against executor",
+                            "R4-M4: external quote wrapper top-level call did not succeed against executor",
                         )));
                     }
                 } else if frame.depth == 1 {
-                    if guard_address == Some(frame.target) {
-                        if !frame.succeeded || !frame.committed {
+                    // R4-M4: ZERO caller-supplied guard exemptions! A second depth-1 frame is
+                    // permitted ONLY if it is a terminal, zero-value `assertPostConditions` call
+                    // to the bundle's `post_conditions.guard_address` whose REVM-verified runtime
+                    // bytecode hash strictly equals `CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH`
+                    // (pure read-only view bytecode that cannot mutate state or inflate balances).
+                    let is_verified_canonical_guard = committed_guard == Some(frame.target)
+                        && frame.value.is_zero()
+                        && frame
+                            .input
+                            .as_ref()
+                            .starts_with(&ASSERT_POST_CONDITIONS_SELECTOR)
+                        && verification_receipts.iter().any(|r| {
+                            r.address == frame.target
+                                && r.verified_codehash
+                                    == CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH
+                                && r.verified_implementation.is_none()
+                        });
+                    if is_verified_canonical_guard {
+                        if !frame.succeeded
+                            || !frame.committed
+                            || matched_quote_calls != 1
+                            || canonical_guard_frames != 0
+                        {
                             return Err(SimError::ContextMismatch(String::from(
-                                "R3-M7: external quote HpmPostConditionGuard frame did not succeed",
+                                "R4-M4: canonical HpmPostConditionGuard frame must succeed once strictly after the single quote call",
                             )));
                         }
+                        canonical_guard_frames = canonical_guard_frames.saturating_add(1);
                         continue;
+                    }
+                    if canonical_guard_frames != 0 {
+                        return Err(SimError::ContextMismatch(String::from(
+                            "R4-M4: unexpected subcall after terminal HpmPostConditionGuard rejected",
+                        )));
                     }
                     non_guard_depth1_count = non_guard_depth1_count.saturating_add(1);
                     if frame.succeeded
@@ -642,14 +671,14 @@ fn verify_single_quote_call_frames(
                         matched_quote_calls = matched_quote_calls.saturating_add(1);
                     } else {
                         return Err(SimError::ContextMismatch(String::from(
-                            "R3-M7: external quote wrapper executed an unrelated non-guard subcall (multi-call inflation rejected)",
+                            "R4-M4: external quote wrapper executed an unattributed side call (rejected)",
                         )));
                     }
                 }
             }
             if depth0_count != 1 || non_guard_depth1_count != 1 || matched_quote_calls != 1 {
                 return Err(SimError::ContextMismatch(String::from(
-                    "R3-M7: external quote wrapper must execute strictly one non-guard subcall matching (target, calldata)",
+                    "R4-M4: external quote wrapper must execute strictly one swap call matching (target, calldata)",
                 )));
             }
         }

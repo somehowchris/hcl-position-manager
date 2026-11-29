@@ -985,11 +985,6 @@ impl HpmRuntime {
             ));
         }
 
-        let guard_address = req
-            .external_lowering_request
-            .post_condition_guard
-            .as_ref()
-            .map(|g| g.guard_address);
         let policy = req.lowering_policy.unwrap_or(&self.config.lowering_policy);
         let sealed = lower_bundle(req.external_lowering_request, policy)?;
         let sim_req = self.build_simulation_request(req.sim_context, sealed.execution_id);
@@ -1005,7 +1000,6 @@ impl HpmRuntime {
             input_token: req.external_submission.token_in,
             output_token: req.external_submission.token_out,
             expected_input_amount: req.external_submission.amount_in,
-            guard_address,
         })?;
 
         let comparison = compare_local_vs_external_quote(
