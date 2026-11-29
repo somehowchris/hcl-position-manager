@@ -20,7 +20,7 @@ use hpm_accounting::{
     HistoricalCheckpointInput, HistoricalPositionCheckpoint, SignedU256, checked_mul_div_u256_val,
 };
 use hpm_domain::{
-    AssetId, BlockRef, Chain, ChainId, Known, PositionId, ProtocolId, UnavailableReason, UnixMs,
+    AssetId, BlockRef, Chain, Known, PositionId, ProtocolId, UnavailableReason, UnixMs,
     UnknownReason, UnsupportedReason, ValuationCompleteness, YieldComponentKind,
 };
 use hpm_kernel::Rounding;
@@ -33,8 +33,9 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use crate::discovery::{
     DiscoveredInteraction, DiscoveredPosition, DiscoveredPositionKind, InteractionDirection,
-    PositionActivityStatus, TxLogKey, WalletLogFootprint, classify_rpc_unavailable,
-    execute_pinned_discovery_probes, interaction_tx_key, scan_wallet_log_footprint,
+    PositionActivityStatus, TxLogKey, WalletLogFootprint, WalletLogScanBounds,
+    classify_rpc_unavailable, execute_pinned_discovery_probes, interaction_tx_key,
+    scan_wallet_log_footprint,
 };
 use crate::error::IndexerError;
 use crate::store::IndexerStore;
@@ -734,7 +735,6 @@ pub async fn reconstruct_wallet_history(
 
     let spec = build_chain_discovery_spec(registry, req.chain, req.owner, &req.protocols)?;
     let probe_fingerprint = compute_history_probe_fingerprint(&req.protocols, &req.extra_tokens);
-    let chain_id = req.chain.chain_id();
 
     // Branch-atomic retry loop (`R2-M6` / `M12`): if ANY post-scan or mid-checkpoint reorg is
     // detected, invalidate `redb` history caches from `scan_from`, discard partial results, and
@@ -790,9 +790,12 @@ pub async fn reconstruct_wallet_history(
             registry,
             Some(store),
             &spec,
-            scan_from,
-            scan_to,
-            req.initial_log_chunk_size.max(1),
+            WalletLogScanBounds {
+                pin_header: last_res.header,
+                from_block: scan_from,
+                to_block: scan_to,
+                initial_chunk_size: req.initial_log_chunk_size.max(1),
+            },
         )
         .await?;
 
@@ -812,13 +815,14 @@ pub async fn reconstruct_wallet_history(
         }
 
         // Resolve block timestamps for genuine external cashflows only, matched 1:1 against
-        // decoded protocol lifecycle legs, WETH wrap/unwrap legs, and same-counterparty swap pairs
-        // (`M13` / `R2-M6`) so unrelated external transfers sharing a batch/NFT tx are preserved!
+        // decoded protocol lifecycle legs (with concrete on-chain ERC-4626 `asset()` tokens and
+        // explicit `WETH9.Deposit`/`Withdrawal` events) and decoded DEX `Swap` events (`M13` /
+        // `R2-M6` / `R3-M6`)!
         let mut block_ts_map: BTreeMap<u64, u64> = BTreeMap::new();
         for s in &schedule {
             block_ts_map.insert(s.header.block_number, s.header.timestamp);
         }
-        let external_indices = select_external_cashflow_indices(&footprint, registry, chain_id);
+        let external_indices = select_external_cashflow_indices(&footprint);
         let mut all_cashflows = Vec::with_capacity(external_indices.len());
         for idx in external_indices {
             let Some(inter) = footprint.interactions.get(idx) else {
@@ -1063,35 +1067,31 @@ struct Erc20LegCandidate {
 fn transfer_counterparty(
     footprint: &WalletLogFootprint,
     inter: &DiscoveredInteraction,
-) -> (Option<Address>, Option<Address>, Option<Address>) {
-    let Some(meta) =
-        footprint
-            .erc20_transfer_meta
-            .get(&(inter.block_number, inter.tx_index, inter.log_index))
-    else {
-        return (None, None, None);
-    };
-    let cp = match inter.direction {
+) -> Option<Address> {
+    let meta = footprint.erc20_transfer_meta.get(&(
+        inter.block_number,
+        inter.tx_index,
+        inter.log_index,
+    ))?;
+    match inter.direction {
         InteractionDirection::Outflow => meta.to,
         InteractionDirection::Inflow => meta.from,
         InteractionDirection::Neutral => None,
-    };
-    (meta.from, meta.to, cp)
+    }
 }
 
 /// Returns the sorted indices into `footprint.interactions` of genuine external ERC-20 cashflows,
 /// applying exact 1:1 matching against:
-/// 1. Registered WETH wrap/unwrap mint/burn legs (`from == 0x0 || to == 0x0`),
-/// 2. Decoded protocol lifecycle legs (`(direction, token, counterparty, amount)`), and
-/// 3. Same-counterparty opposing-token DEX swap pairs (`(Outflow, A, C)` + `(Inflow, B, C)`).
+/// 1. Decoded protocol lifecycle legs (`(direction, token, counterparty, amount)`), including
+///    explicit `WETH9.Deposit`/`WETH9.Withdrawal` wrap/unwrap logs and concrete on-chain resolved
+///    ERC-4626 `asset()` tokens (ZERO wildcard `token: None` and ZERO arbitrary `0x0` suppression!),
+/// 2. Decoded DEX `Swap` events (`UniswapV2`/`V3`/`V4`/`Aerodrome`/`Curve`/`Balancer`)
+///    corroborating exact opposing-token `(Outflow, Inflow)` transfer pairs (NEVER suppressing
+///    unrelated opposite-direction transfers without a decoded `Swap` event!).
 ///
 /// Genuine external transfers sharing a multi-action, batch, or NFT transaction are preserved
-/// (`R2-M6` / `M13`)!
-fn select_external_cashflow_indices(
-    footprint: &WalletLogFootprint,
-    registry: &ContractRegistry,
-    chain_id: ChainId,
-) -> Vec<usize> {
+/// (`R2-M6` / `R3-M6` / `M13`)!
+fn select_external_cashflow_indices(footprint: &WalletLogFootprint) -> Vec<usize> {
     let mut by_tx: BTreeMap<TxLogKey, Vec<Erc20LegCandidate>> = BTreeMap::new();
 
     for (idx, inter) in footprint.interactions.iter().enumerate() {
@@ -1101,16 +1101,7 @@ fn select_external_cashflow_indices(
         {
             continue;
         }
-        let (from_addr, to_addr, counterparty) = transfer_counterparty(footprint, inter);
-        // 1. Registered WETH wrap/unwrap mint/burn is an internal native<->WETH conversion.
-        //    Genuine WETH transfers to/from non-zero EOAs are preserved!
-        if (from_addr == Some(Address::ZERO) || to_addr == Some(Address::ZERO))
-            && registry
-                .get_by_address(chain_id, inter.emitter)
-                .is_some_and(|vc| vc.protocol.eq_ignore_ascii_case("weth"))
-        {
-            continue;
-        }
+        let counterparty = transfer_counterparty(footprint, inter);
         by_tx
             .entry(interaction_tx_key(inter))
             .or_default()
@@ -1126,7 +1117,7 @@ fn select_external_cashflow_indices(
 
     let mut kept = Vec::new();
     for (tx_key, mut candidates) in by_tx {
-        // 2. Exact 1:1 matching against decoded protocol lifecycle legs (most specific first).
+        // 1. Exact 1:1 matching against decoded protocol lifecycle legs (most specific first).
         if let Some(proto_legs) = footprint.protocol_legs.get(&tx_key) {
             let mut leg_used = vec![false; proto_legs.len()];
             for target_rank in [2u8, 1u8] {
@@ -1154,37 +1145,11 @@ fn select_external_cashflow_indices(
             }
         }
 
-        // 3. Exact 1:1 matching of same-counterparty opposing-token DEX swap pairs:
-        //    `(Outflow, token_a, C)` paired with `(Inflow, token_b, C)` where `C != 0x0` and
-        //    `token_a != token_b`. Unpaired transfers or transfers with other counterparties are
-        //    NEVER suppressed!
-        let len = candidates.len();
-        for out_i in 0..len {
-            let Some(out_c) = candidates.get(out_i).copied() else {
-                continue;
-            };
-            if out_c.suppressed || out_c.direction != InteractionDirection::Outflow {
-                continue;
-            }
-            let Some(cp) = out_c.counterparty.filter(|&addr| addr != Address::ZERO) else {
-                continue;
-            };
-            let match_in = (0..len).find(|&in_i| {
-                candidates.get(in_i).is_some_and(|in_c| {
-                    !in_c.suppressed
-                        && in_c.direction == InteractionDirection::Inflow
-                        && in_c.counterparty == Some(cp)
-                        && in_c.token != out_c.token
-                })
-            });
-            if let Some(in_i) = match_in {
-                if let Some(slot) = candidates.get_mut(out_i) {
-                    slot.suppressed = true;
-                }
-                if let Some(slot) = candidates.get_mut(in_i) {
-                    slot.suppressed = true;
-                }
-            }
+        // 2. Exact 1:1 matching of opposing-token transfer pairs corroborated by an actual decoded
+        //    DEX `Swap` event in `tx_key` (`R3-M6`). Without a decoded DEX `Swap` log, opposing
+        //    transfers to the same counterparty are NEVER suppressed!
+        if let Some(swaps) = footprint.dex_swaps.get(&tx_key) {
+            match_corroborated_dex_swaps(swaps, &mut candidates);
         }
 
         for cand in candidates {
@@ -1196,6 +1161,56 @@ fn select_external_cashflow_indices(
 
     kept.sort_unstable();
     kept
+}
+
+fn match_corroborated_dex_swaps(
+    swaps: &[crate::discovery::DexSwapEvidence],
+    candidates: &mut [Erc20LegCandidate],
+) {
+    let len = candidates.len();
+    let mut swap_used = vec![false; swaps.len()];
+    for (swap_idx, &swap) in swaps.iter().enumerate() {
+        if swap_used.get(swap_idx).copied().unwrap_or(true) {
+            continue;
+        }
+        let mut matched_pair: Option<(usize, usize)> = None;
+        for out_i in 0..len {
+            let Some(out_c) = candidates.get(out_i).copied() else {
+                continue;
+            };
+            if out_c.suppressed || out_c.direction != InteractionDirection::Outflow {
+                continue;
+            }
+            if let Some(in_i) = (0..len).find(|&in_i| {
+                candidates.get(in_i).is_some_and(|in_c| {
+                    !in_c.suppressed
+                        && in_c.direction == InteractionDirection::Inflow
+                        && swap.corroborates_pair(
+                            out_c.token,
+                            out_c.counterparty,
+                            out_c.amount,
+                            in_c.token,
+                            in_c.counterparty,
+                            in_c.amount,
+                        )
+                })
+            }) {
+                matched_pair = Some((out_i, in_i));
+                break;
+            }
+        }
+        if let Some((out_i, in_i)) = matched_pair {
+            if let Some(slot) = candidates.get_mut(out_i) {
+                slot.suppressed = true;
+            }
+            if let Some(slot) = candidates.get_mut(in_i) {
+                slot.suppressed = true;
+            }
+            if let Some(slot) = swap_used.get_mut(swap_idx) {
+                *slot = true;
+            }
+        }
+    }
 }
 
 async fn verify_cached_header_or_invalidate(

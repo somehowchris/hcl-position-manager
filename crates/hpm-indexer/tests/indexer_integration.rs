@@ -53,7 +53,7 @@ use hpm_pool_state::{
 use hpm_protocols::abi::{
     aave_v3 as aave_v3_abi, erc20 as erc20_abi, erc721 as erc721_abi, erc4626 as erc4626_abi,
     pendle as pendle_abi, solidly_v2 as solidly_v2_abi, uniswap_v2 as uni_v2_abi,
-    uniswap_v3 as uni_v3_abi, uniswap_v4 as uni_v4_abi,
+    uniswap_v3 as uni_v3_abi, uniswap_v4 as uni_v4_abi, weth as weth_abi,
 };
 use hpm_protocols::math::quote_pool_swap;
 use hpm_registry::ContractRegistry;
@@ -3441,6 +3441,7 @@ async fn balancer_scaling_fallback_amplification_normalization_and_tick_spacing_
     let bal_ok = address!("0000000000000000000000000000000000002010");
     let bal_zero_prec = address!("0000000000000000000000000000000000002011");
     let bal_huge_amp = address!("0000000000000000000000000000000000002012");
+    let bal_no_sf = address!("0000000000000000000000000000000000002016");
     let aero_bad_ts = address!("0000000000000000000000000000000000002013");
     let v4_mgr = address!("0000000000000000000000000000000000002014");
     let v4_sv = address!("0000000000000000000000000000000000002015");
@@ -3449,6 +3450,7 @@ async fn balancer_scaling_fallback_amplification_normalization_and_tick_spacing_
         bal_ok,
         bal_zero_prec,
         bal_huge_amp,
+        bal_no_sf,
         aero_bad_ts,
         v4_mgr,
         v4_sv,
@@ -3456,16 +3458,18 @@ async fn balancer_scaling_fallback_amplification_normalization_and_tick_spacing_
         mock.code_by_addr.insert(addr, vec![0x60, 0x00, 0x55]);
     }
 
-    // 1. Balancer V2 pools via canonical IVault.getPoolTokens(poolId) (`M16`) with reverted
-    //    getScalingFactors (triggers fallback 10^(36-dec)) and normalized amplification!
+    // 1. Balancer V2 pools via canonical IVault.getPoolTokens(poolId) (`M16` / `R3-M5`):
+    //    `getScalingFactors()` is MANDATORY (no decimal-only fallback — `bal_no_sf` MUST be evicted!).
     let bal_vault = address!("BA12222222228d8Ba445958a75a0704d566BF2C8");
     let pid_ok = B256::repeat_byte(0x01);
     let pid_zero_prec = B256::repeat_byte(0x02);
     let pid_huge_amp = B256::repeat_byte(0x03);
-    for (pool, pool_id) in [
-        (bal_ok, pid_ok),
-        (bal_zero_prec, pid_zero_prec),
-        (bal_huge_amp, pid_huge_amp),
+    let pid_no_sf = B256::repeat_byte(0x04);
+    for (pool, pool_id, has_sf) in [
+        (bal_ok, pid_ok, true),
+        (bal_zero_prec, pid_zero_prec, true),
+        (bal_huge_amp, pid_huge_amp, true),
+        (bal_no_sf, pid_no_sf, false),
     ] {
         mock.set_call_ok(
             bh,
@@ -3482,6 +3486,23 @@ async fn balancer_scaling_fallback_amplification_normalization_and_tick_spacing_
                 },
             ),
         );
+        if has_sf {
+            mock.set_call_ok(
+                bh,
+                pool,
+                balancer_ext::getScalingFactorsCall {}.abi_encode(),
+                balancer_ext::getScalingFactorsCall::abi_encode_returns(&vec![
+                    U256::from(1_000_000_000_000_000_000u128),
+                    U256::from(1_000_000_000_000_000_000_000_000_000_000u128),
+                ]),
+            );
+        } else {
+            mock.set_call_revert(
+                bh,
+                pool,
+                balancer_ext::getScalingFactorsCall {}.abi_encode(),
+            );
+        }
         mock.set_call_ok(
             bh,
             pool,
@@ -3650,6 +3671,15 @@ async fn balancer_scaling_fallback_amplification_normalization_and_tick_spacing_
             tokens: vec![weth, usdc],
             expected_codehash: None,
         },
+        PoolSeed::Balancer {
+            address: bal_no_sf,
+            vault_binding: BalancerVaultBinding::V2 {
+                vault: bal_vault,
+                pool_id: pid_no_sf,
+            },
+            tokens: vec![weth, usdc],
+            expected_codehash: None,
+        },
         PoolSeed::AeroCl {
             address: aero_bad_ts,
             token0: weth,
@@ -3679,7 +3709,11 @@ async fn balancer_scaling_fallback_amplification_normalization_and_tick_spacing_
         .await
         .unwrap();
     assert_eq!(rep.hydrated_pools, 1);
-    assert_eq!(rep.rejected_pools.len(), 4);
+    assert_eq!(rep.rejected_pools.len(), 5);
+    assert!(
+        rep.rejected_pools.iter().any(|f| f.address == bal_no_sf),
+        "Balancer V2 with reverted getScalingFactors MUST be evicted (no decimal fallback!)"
+    );
 
     // Check normalized Balancer amplification == 200 and fallback WAD scaling factors [1e18, 1e30]!
     assert_eq!(rep.snapshot.balancer.amplification.first(), Some(&200u64));
@@ -6494,11 +6528,12 @@ async fn m13_internal_protocol_activity_excluded_from_external_cashflows_and_nev
         data: dep_ev.encode_data(),
     });
 
-    // Tx 3 (block 140): Registered WETH wrap (mint from 0x0 -> wallet) — internal wrap, NOT external inflow!
+    // Tx 3 (block 140): Registered WETH wrap (explicit WETH9.Deposit + Transfer from 0x0 -> wallet).
+    let tx3 = B256::repeat_byte(0x03);
     mock.logs.push(MockLogEntry {
         block_number: 140,
         block_hash: h140,
-        tx_hash: B256::repeat_byte(0x03),
+        tx_hash: tx3,
         tx_index: 0,
         log_index: 0,
         address: weth_base,
@@ -6507,8 +6542,22 @@ async fn m13_internal_protocol_activity_excluded_from_external_cashflows_and_nev
             .to_be_bytes::<32>()
             .to_vec(),
     });
+    mock.logs.push(MockLogEntry {
+        block_number: 140,
+        block_hash: h140,
+        tx_hash: tx3,
+        tx_index: 0,
+        log_index: 1,
+        address: weth_base,
+        topics: vec![weth_abi::Deposit::SIGNATURE_HASH, wallet_t],
+        data: weth_abi::Deposit {
+            dst: wallet,
+            wad: U256::from(1_000_000_000_000_000_000u128),
+        }
+        .encode_data(),
+    });
 
-    // Tx 4 (block 160): Opposing ERC-20 swap legs in same tx (100 USDC out + 100 DAI in) -> internal swap!
+    // Tx 4 (block 160): Opposing ERC-20 swap legs corroborated by decoded UniswapV2.Swap event!
     let tx4 = B256::repeat_byte(0x04);
     mock.logs.push(MockLogEntry {
         block_number: 160,
@@ -6531,6 +6580,25 @@ async fn m13_internal_protocol_activity_excluded_from_external_cashflows_and_nev
         data: U256::from(100_000_000_000_000_000_000u128)
             .to_be_bytes::<32>()
             .to_vec(),
+    });
+    let swap_tx4 = uni_v2_abi::Swap {
+        sender: wallet,
+        amount0In: U256::from(100_000_000u64),
+        amount1In: U256::ZERO,
+        amount0Out: U256::ZERO,
+        amount1Out: U256::from(100_000_000_000_000_000_000u128),
+        to: wallet,
+    }
+    .encode_log_data();
+    mock.logs.push(MockLogEntry {
+        block_number: 160,
+        block_hash: h160,
+        tx_hash: tx4,
+        tx_index: 0,
+        log_index: 2,
+        address: dex,
+        topics: swap_tx4.topics().to_vec(),
+        data: swap_tx4.data.to_vec(),
     });
 
     // Tx 5 (block 180): Internal ERC-4626 withdrawal (500e18 shares burned -> 1,100 USDC received = +10% yield!).
@@ -6578,6 +6646,13 @@ async fn m13_internal_protocol_activity_excluded_from_external_cashflows_and_nev
         data: wd_ev.encode_data(),
     });
 
+    // Pin `vault_18dec.asset() -> usdc` so ERC-4626 underlying legs resolve concrete token address (`R3-M6`).
+    mock.set_call_ok(
+        h200,
+        vault_18dec,
+        erc4626_abi::assetCall {}.abi_encode(),
+        erc4626_abi::assetCall::abi_encode_returns(&usdc),
+    );
     // Checkpoint balances: block 100 holds 1,000 USDC; block 200 holds 1,100 USDC (all other balances 0).
     let bal_call = erc20_abi::balanceOfCall { account: wallet }.abi_encode();
     for (bh, usdc_bal) in [(h100, 1_000_000_000u64), (h200, 1_100_000_000u64)] {
@@ -7934,7 +8009,7 @@ async fn r2_m5_balancer_v3_failed_rates_erc4626_failed_balance_and_pendle_reserv
     // Restore block 1001_a to test Balancer V3 & rate-bearing V2 fail-closed delta refresh!
     {
         let mut w = state.write();
-        w.put_block(b1001_a);
+        w.put_block(b1001_a.clone());
     }
 
     // Part 2: Balancer V3 hydrated with live rates fails closed on block 1001 `getPoolTokenRates` revert!
@@ -8004,6 +8079,103 @@ async fn r2_m5_balancer_v3_failed_rates_erc4626_failed_balance_and_pendle_reserv
     assert!(
         eng_v2.sync_to_block(Chain::Base, 1_001).await.is_err(),
         "rate-bearing Balancer V2 delta refresh must fail closed when getScalingFactors reverts"
+    );
+
+    // Part 4 (`R3-M5`): Balancer V2 whose initial `getScalingFactors` equals pure `1.0` decimal
+    // scaling `[1e18, 1e30]` (e.g. a rate-provider pool initialized at 1.0!) MUST ALSO fail closed
+    // when `getScalingFactors` reverts on delta refresh — ZERO `1.0` numeric-scale inference!
+    let p_bal_v2_unit = address!("000000000000000000000000000000000000F515");
+    let bal_v2_unit_pid = B256::repeat_byte(0x73);
+    {
+        let mut w = state.write();
+        w.code_by_addr.insert(p_bal_v2_unit, good_code);
+        for bh in [b1000.hash, b1001_a.hash] {
+            w.set_call_ok(
+                bh,
+                bal_v2_vault,
+                balancer_ext::getPoolTokensCall {
+                    poolId: bal_v2_unit_pid,
+                }
+                .abi_encode(),
+                balancer_ext::getPoolTokensCall::abi_encode_returns(
+                    &balancer_ext::getPoolTokensReturn {
+                        tokens: vec![weth, usdc],
+                        balances: vec![
+                            U256::from(50_000_000_000_000_000_000u128),
+                            U256::from(150_000_000_000u128),
+                        ],
+                        lastChangeBlock: U256::from(1_000u64),
+                    },
+                ),
+            );
+            w.set_call_ok(
+                bh,
+                p_bal_v2_unit,
+                balancer_ext::getNormalizedWeightsCall {}.abi_encode(),
+                balancer_ext::getNormalizedWeightsCall::abi_encode_returns(&vec![
+                    U256::from(500_000_000_000_000_000u128),
+                    U256::from(500_000_000_000_000_000u128),
+                ]),
+            );
+            w.set_call_ok(
+                bh,
+                p_bal_v2_unit,
+                balancer_ext::getSwapFeePercentageCall {}.abi_encode(),
+                balancer_ext::getSwapFeePercentageCall::abi_encode_returns(&U256::from(
+                    3_000_000_000_000_000u64,
+                )),
+            );
+        }
+        w.set_call_ok(
+            b1000.hash,
+            p_bal_v2_unit,
+            balancer_ext::getScalingFactorsCall {}.abi_encode(),
+            balancer_ext::getScalingFactorsCall::abi_encode_returns(&vec![
+                U256::from(1_000_000_000_000_000_000u128),
+                U256::from(1_000_000_000_000_000_000_000_000_000_000u128),
+            ]),
+        );
+        w.set_call_revert(
+            b1001_a.hash,
+            p_bal_v2_unit,
+            balancer_ext::getScalingFactorsCall {}.abi_encode(),
+        );
+    }
+    let seeds_v2_unit = [PoolSeed::Balancer {
+        address: p_bal_v2_unit,
+        vault_binding: BalancerVaultBinding::V2 {
+            vault: bal_v2_vault,
+            pool_id: bal_v2_unit_pid,
+        },
+        tokens: vec![weth, usdc],
+        expected_codehash: None,
+    }];
+    let rep_v2_unit = hydrate_pool_snapshot(
+        &client,
+        &hdr,
+        &HydrationConfig::new(Chain::Base),
+        &tokens,
+        &seeds_v2_unit,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep_v2_unit.hydrated_pools, 1);
+    let tmp_v2_unit = TempDir::new().unwrap();
+    let store_v2_unit = IndexerStore::open(tmp_v2_unit.path()).unwrap();
+    store_v2_unit
+        .register_refresh_metadata_from_seeds(Chain::Base, &seeds_v2_unit)
+        .unwrap();
+    let _ = store_v2_unit
+        .publish_snapshot(
+            Chain::Base,
+            PoolSnapshot::clone(rep_v2_unit.snapshot.as_ref()),
+        )
+        .unwrap();
+    let eng_v2_unit = DeltaSyncEngine::new(&client, &store_v2_unit, DeltaSyncConfig::default());
+    assert!(
+        eng_v2_unit.sync_to_block(Chain::Base, 1_001).await.is_err(),
+        "Balancer V2 pool at 1.0 scaling must STILL fail closed when getScalingFactors reverts"
     );
 }
 
@@ -8345,6 +8517,25 @@ async fn r2_m6_history_mid_checkpoint_reorg_restarts_whole_branch_and_exact_leg_
         topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, funder_t, wallet_t],
         data: U256::from(300_000_000u64).to_be_bytes::<32>().to_vec(),
     });
+    let swap_tx_batch = uni_v2_abi::Swap {
+        sender: wallet,
+        amount0In: U256::from(100_000_000u64),
+        amount1In: U256::ZERO,
+        amount0Out: U256::ZERO,
+        amount1Out: U256::from(100_000_000_000_000_000_000u128),
+        to: wallet,
+    }
+    .encode_log_data();
+    mock_b.logs.push(MockLogEntry {
+        block_number: 107,
+        block_hash: part_b_107,
+        tx_hash: tx_swap_plus_ext,
+        tx_index: 0,
+        log_index: 3,
+        address: dex,
+        topics: swap_tx_batch.topics().to_vec(),
+        data: swap_tx_batch.data.to_vec(),
+    });
 
     // Tx 4 (block 108): Two unrelated transfers to DIFFERENT counterparties (`alice != bob`) in
     // ONE batch tx -> NEITHER may be falsely treated as a swap; BOTH must be preserved!
@@ -8373,7 +8564,7 @@ async fn r2_m6_history_mid_checkpoint_reorg_restarts_whole_branch_and_exact_leg_
     });
 
     // Tx 5 (block 109): Genuine external WETH transfer from non-zero EOA -> PRESERVED!
-    // Tx 6 (block 110): Internal WETH wrap mint from 0x0 -> EXCLUDED!
+    // Tx 6 (block 110): Internal WETH wrap (explicit WETH9.Deposit + Transfer from 0x0) -> EXCLUDED!
     mock_b.logs.push(MockLogEntry {
         block_number: 109,
         block_hash: part_b_109,
@@ -8386,10 +8577,11 @@ async fn r2_m6_history_mid_checkpoint_reorg_restarts_whole_branch_and_exact_leg_
             .to_be_bytes::<32>()
             .to_vec(),
     });
+    let tx_wrap_b = B256::repeat_byte(0xC6);
     mock_b.logs.push(MockLogEntry {
         block_number: 110,
         block_hash: part_b_110,
-        tx_hash: B256::repeat_byte(0xC6),
+        tx_hash: tx_wrap_b,
         tx_index: 0,
         log_index: 0,
         address: weth_base,
@@ -8398,7 +8590,27 @@ async fn r2_m6_history_mid_checkpoint_reorg_restarts_whole_branch_and_exact_leg_
             .to_be_bytes::<32>()
             .to_vec(),
     });
+    mock_b.logs.push(MockLogEntry {
+        block_number: 110,
+        block_hash: part_b_110,
+        tx_hash: tx_wrap_b,
+        tx_index: 0,
+        log_index: 1,
+        address: weth_base,
+        topics: vec![weth_abi::Deposit::SIGNATURE_HASH, wallet_t],
+        data: weth_abi::Deposit {
+            dst: wallet,
+            wad: U256::from(2_000_000_000_000_000_000u128),
+        }
+        .encode_data(),
+    });
 
+    mock_b.set_call_ok(
+        part_b_110,
+        vault,
+        erc4626_abi::assetCall {}.abi_encode(),
+        erc4626_abi::assetCall::abi_encode_returns(&usdc),
+    );
     for bh in [part_b_100, part_b_110] {
         for tok in [usdc, dai, weth_base, vault] {
             mock_b.set_call_ok(
@@ -8478,5 +8690,404 @@ async fn r2_m6_history_mid_checkpoint_reorg_restarts_whole_branch_and_exact_leg_
             ),
         ],
         "exact 1:1 leg matching must preserve all 6 genuine external cashflows and exclude ONLY internal legs"
+    );
+}
+
+// ============================================================================
+// Test 25 (R3-M6): Concrete ERC-4626 `asset()` Token Resolution (Zero Wildcard),
+//         Explicit WETH9 Deposit/Withdrawal Event Corroboration, and Decoded DEX
+//         Swap Event Corroboration (OTC Same-Counterparty Preserved; Balancer V2
+//         & UniV3 Router Swaps Excluded)
+// ============================================================================
+
+#[tokio::test]
+async fn r3_m6_erc4626_asset_resolution_weth_event_and_dex_swap_corroboration_guards() {
+    let registry = load_workspace_registry().unwrap();
+    let wallet = address!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4444");
+    let vault_ok = address!("000000000000000000000000000000000000F701");
+    let vault_bad_asset = address!("000000000000000000000000000000000000F702");
+    let otc_desk = address!("000000000000000000000000000000000000F703");
+    let bal_vault = address!("BA12222222228d8Ba445958a75a0704d566BF2C8");
+    let v3_pool = address!("000000000000000000000000000000000000F704");
+    let v3_router = address!("000000000000000000000000000000000000F705");
+    let usdc = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let dai = address!("50c5725949A6F0c72E6C4a641F24049A917DB0Cb");
+    let weth_base = address!("4200000000000000000000000000000000000006");
+    let base_asset = AssetId::erc20(Chain::Base, usdc);
+
+    let wallet_t = B256::left_padding_from(wallet.as_slice());
+    let vault_ok_t = B256::left_padding_from(vault_ok.as_slice());
+    let vault_bad_t = B256::left_padding_from(vault_bad_asset.as_slice());
+    let otc_t = B256::left_padding_from(otc_desk.as_slice());
+    let bal_v_t = B256::left_padding_from(bal_vault.as_slice());
+    let v3_pool_t = B256::left_padding_from(v3_pool.as_slice());
+    let v3_router_t = B256::left_padding_from(v3_router.as_slice());
+
+    let base_ts: u64 = 1_805_000_000;
+    let mut mock = MockRpcState::default();
+    let mut prev = B256::ZERO;
+    let mut h_map = BTreeMap::new();
+    for b in 100u64..=120u64 {
+        let h = keccak256((b + 700_000).to_be_bytes());
+        h_map.insert(b, h);
+        mock.put_block(MockBlock {
+            number: b,
+            hash: h,
+            parent_hash: prev,
+            state_root: keccak256((b + 710_000).to_be_bytes()),
+            timestamp: base_ts + (b - 100) * 60,
+            base_fee: 1_000_000,
+        });
+        prev = h;
+    }
+    let h100 = *h_map.get(&100).unwrap();
+    let h101 = *h_map.get(&101).unwrap();
+    let h102 = *h_map.get(&102).unwrap();
+    let h103 = *h_map.get(&103).unwrap();
+    let h104 = *h_map.get(&104).unwrap();
+    let h105 = *h_map.get(&105).unwrap();
+    let h106 = *h_map.get(&106).unwrap();
+    let h107 = *h_map.get(&107).unwrap();
+    let h110 = *h_map.get(&110).unwrap();
+
+    // Pin `vault_ok.asset() -> usdc` and make `vault_bad_asset.asset()` REVERT!
+    mock.set_call_ok(
+        h110,
+        vault_ok,
+        erc4626_abi::assetCall {}.abi_encode(),
+        erc4626_abi::assetCall::abi_encode_returns(&usdc),
+    );
+    mock.set_call_revert(
+        h110,
+        vault_bad_asset,
+        erc4626_abi::assetCall {}.abi_encode(),
+    );
+
+    // Tx 1 (block 101): ERC-4626 Deposit of 1,000 USDC into `vault_ok` PLUS a separate transfer of
+    // DIFFERENT token DAI (same direction Outflow, same counterparty `vault_ok`, same raw amount
+    // `1_000_000_000`!) -> USDC deposit excluded, DAI transfer PRESERVED (zero wildcard token)!
+    let tx1 = B256::repeat_byte(0xE1);
+    let shares_1 = U256::from(500_000_000_000_000_000_000u128);
+    mock.logs.push(MockLogEntry {
+        block_number: 101,
+        block_hash: h101,
+        tx_hash: tx1,
+        tx_index: 0,
+        log_index: 0,
+        address: dai,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, wallet_t, vault_ok_t],
+        data: U256::from(1_000_000_000u64).to_be_bytes::<32>().to_vec(),
+    });
+    mock.logs.push(MockLogEntry {
+        block_number: 101,
+        block_hash: h101,
+        tx_hash: tx1,
+        tx_index: 0,
+        log_index: 1,
+        address: usdc,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, wallet_t, vault_ok_t],
+        data: U256::from(1_000_000_000u64).to_be_bytes::<32>().to_vec(),
+    });
+    mock.logs.push(MockLogEntry {
+        block_number: 101,
+        block_hash: h101,
+        tx_hash: tx1,
+        tx_index: 0,
+        log_index: 2,
+        address: vault_ok,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, B256::ZERO, wallet_t],
+        data: shares_1.to_be_bytes::<32>().to_vec(),
+    });
+    mock.logs.push(MockLogEntry {
+        block_number: 101,
+        block_hash: h101,
+        tx_hash: tx1,
+        tx_index: 0,
+        log_index: 3,
+        address: vault_ok,
+        topics: vec![erc4626_abi::Deposit::SIGNATURE_HASH, wallet_t, wallet_t],
+        data: erc4626_abi::Deposit {
+            sender: wallet,
+            owner: wallet,
+            assets: U256::from(1_000_000_000u64),
+            shares: shares_1,
+        }
+        .encode_data(),
+    });
+
+    // Tx 2 (block 102): ERC-4626 Deposit on `vault_bad_asset` whose `asset()` reverts -> share leg
+    // excluded (concrete share token), underlying USDC transfer PRESERVED (fail closed, no wildcard)!
+    let tx2 = B256::repeat_byte(0xE2);
+    let shares_2 = U256::from(250_000_000_000_000_000_000u128);
+    mock.logs.push(MockLogEntry {
+        block_number: 102,
+        block_hash: h102,
+        tx_hash: tx2,
+        tx_index: 0,
+        log_index: 0,
+        address: usdc,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, wallet_t, vault_bad_t],
+        data: U256::from(500_000_000u64).to_be_bytes::<32>().to_vec(),
+    });
+    mock.logs.push(MockLogEntry {
+        block_number: 102,
+        block_hash: h102,
+        tx_hash: tx2,
+        tx_index: 0,
+        log_index: 1,
+        address: vault_bad_asset,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, B256::ZERO, wallet_t],
+        data: shares_2.to_be_bytes::<32>().to_vec(),
+    });
+    mock.logs.push(MockLogEntry {
+        block_number: 102,
+        block_hash: h102,
+        tx_hash: tx2,
+        tx_index: 0,
+        log_index: 2,
+        address: vault_bad_asset,
+        topics: vec![erc4626_abi::Deposit::SIGNATURE_HASH, wallet_t, wallet_t],
+        data: erc4626_abi::Deposit {
+            sender: wallet,
+            owner: wallet,
+            assets: U256::from(500_000_000u64),
+            shares: shares_2,
+        }
+        .encode_data(),
+    });
+
+    // Tx 3 (block 103): WETH Transfer from 0x0 WITHOUT `WETH9.Deposit` event -> PRESERVED!
+    mock.logs.push(MockLogEntry {
+        block_number: 103,
+        block_hash: h103,
+        tx_hash: B256::repeat_byte(0xE3),
+        tx_index: 0,
+        log_index: 0,
+        address: weth_base,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, B256::ZERO, wallet_t],
+        data: U256::from(2_000_000_000_000_000_000u128)
+            .to_be_bytes::<32>()
+            .to_vec(),
+    });
+
+    // Tx 4 (block 104): WETH Transfer to 0x0 WITH explicit `WETH9.Withdrawal` -> EXCLUDED!
+    let tx4 = B256::repeat_byte(0xE4);
+    mock.logs.push(MockLogEntry {
+        block_number: 104,
+        block_hash: h104,
+        tx_hash: tx4,
+        tx_index: 0,
+        log_index: 0,
+        address: weth_base,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, wallet_t, B256::ZERO],
+        data: U256::from(1_000_000_000_000_000_000u128)
+            .to_be_bytes::<32>()
+            .to_vec(),
+    });
+    mock.logs.push(MockLogEntry {
+        block_number: 104,
+        block_hash: h104,
+        tx_hash: tx4,
+        tx_index: 0,
+        log_index: 1,
+        address: weth_base,
+        topics: vec![weth_abi::Withdrawal::SIGNATURE_HASH, wallet_t],
+        data: weth_abi::Withdrawal {
+            src: wallet,
+            wad: U256::from(1_000_000_000_000_000_000u128),
+        }
+        .encode_data(),
+    });
+
+    // Tx 5 (block 105): Opposite-direction transfers to SAME counterparty `otc_desk` WITHOUT any
+    // decoded DEX `Swap` event -> BOTH MUST BE PRESERVED!
+    let tx5 = B256::repeat_byte(0xE5);
+    mock.logs.push(MockLogEntry {
+        block_number: 105,
+        block_hash: h105,
+        tx_hash: tx5,
+        tx_index: 0,
+        log_index: 0,
+        address: usdc,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, wallet_t, otc_t],
+        data: U256::from(100_000_000u64).to_be_bytes::<32>().to_vec(),
+    });
+    mock.logs.push(MockLogEntry {
+        block_number: 105,
+        block_hash: h105,
+        tx_hash: tx5,
+        tx_index: 0,
+        log_index: 1,
+        address: dai,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, otc_t, wallet_t],
+        data: U256::from(100_000_000_000_000_000_000u128)
+            .to_be_bytes::<32>()
+            .to_vec(),
+    });
+
+    // Tx 6 (block 106): Balancer V2 Vault.Swap (no `owner` in topics!) -> targeted single-block
+    // counterparty Swap lookup corroborates & EXCLUDES both swap legs!
+    let tx6 = B256::repeat_byte(0xE6);
+    mock.logs.push(MockLogEntry {
+        block_number: 106,
+        block_hash: h106,
+        tx_hash: tx6,
+        tx_index: 0,
+        log_index: 0,
+        address: usdc,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, wallet_t, bal_v_t],
+        data: U256::from(250_000_000u64).to_be_bytes::<32>().to_vec(),
+    });
+    mock.logs.push(MockLogEntry {
+        block_number: 106,
+        block_hash: h106,
+        tx_hash: tx6,
+        tx_index: 0,
+        log_index: 1,
+        address: dai,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, bal_v_t, wallet_t],
+        data: U256::from(250_000_000_000_000_000_000u128)
+            .to_be_bytes::<32>()
+            .to_vec(),
+    });
+    let bal_swap_ev = balancer_ext::Swap {
+        poolId: B256::repeat_byte(0x77),
+        tokenIn: usdc,
+        tokenOut: dai,
+        amountIn: U256::from(250_000_000u64),
+        amountOut: U256::from(250_000_000_000_000_000_000u128),
+    }
+    .encode_log_data();
+    mock.logs.push(MockLogEntry {
+        block_number: 106,
+        block_hash: h106,
+        tx_hash: tx6,
+        tx_index: 0,
+        log_index: 2,
+        address: bal_vault,
+        topics: bal_swap_ev.topics().to_vec(),
+        data: bal_swap_ev.data.to_vec(),
+    });
+
+    // Tx 7 (block 107): Router-mediated UniswapV3.Swap (wallet -> v3_router, v3_pool -> wallet) ->
+    // decoded Swap corroborates BOTH legs & EXCLUDES them!
+    let tx7 = B256::repeat_byte(0xE7);
+    mock.logs.push(MockLogEntry {
+        block_number: 107,
+        block_hash: h107,
+        tx_hash: tx7,
+        tx_index: 0,
+        log_index: 0,
+        address: usdc,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, wallet_t, v3_router_t],
+        data: U256::from(50_000_000u64).to_be_bytes::<32>().to_vec(),
+    });
+    mock.logs.push(MockLogEntry {
+        block_number: 107,
+        block_hash: h107,
+        tx_hash: tx7,
+        tx_index: 0,
+        log_index: 1,
+        address: dai,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, v3_pool_t, wallet_t],
+        data: U256::from(50_000_000_000_000_000_000u128)
+            .to_be_bytes::<32>()
+            .to_vec(),
+    });
+    let v3_swap_ev = uni_v3_abi::Swap {
+        sender: v3_router,
+        recipient: wallet,
+        amount0: I256::try_from(50_000_000i128).unwrap(),
+        amount1: I256::try_from(-50_000_000_000_000_000_000i128).unwrap(),
+        sqrtPriceX96: Uint::<160, 3>::from(1u128 << 96),
+        liquidity: 1_000_000u128,
+        tick: Signed::<24, 1>::ZERO,
+    }
+    .encode_log_data();
+    mock.logs.push(MockLogEntry {
+        block_number: 107,
+        block_hash: h107,
+        tx_hash: tx7,
+        tx_index: 0,
+        log_index: 2,
+        address: v3_pool,
+        topics: v3_swap_ev.topics().to_vec(),
+        data: v3_swap_ev.data.to_vec(),
+    });
+
+    let bal_call = erc20_abi::balanceOfCall { account: wallet }.abi_encode();
+    for bh in [h100, h110] {
+        for tok in [usdc, dai, weth_base, vault_ok, vault_bad_asset] {
+            mock.set_call_ok(
+                bh,
+                tok,
+                bal_call.clone(),
+                erc20_abi::balanceOfCall::abi_encode_returns(&U256::ZERO),
+            );
+        }
+    }
+
+    let state = Arc::new(RwLock::new(mock));
+    let client = spawn_mock_erpc(Chain::Base, Arc::clone(&state))
+        .await
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let store = IndexerStore::open(tmp.path()).unwrap();
+
+    let mut req = WalletHistoryRequest::new(
+        Chain::Base,
+        wallet,
+        base_ts,
+        base_ts + 10 * 60,
+        CheckpointCadence::CustomIntervalSecs(10 * 60),
+        100..=120,
+        base_asset,
+    );
+    req.protocols = vec![ProtocolId::Weth];
+    req.extra_tokens = vec![usdc, dai];
+
+    let report = reconstruct_wallet_history(&client, &registry, &store, &req)
+        .await
+        .unwrap();
+    let summary: Vec<(u64, Address, CashflowDirection, U256)> = report
+        .all_cashflows
+        .iter()
+        .map(|c| (c.block_number, c.asset, c.direction, c.amount_raw))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (
+                101,
+                dai,
+                CashflowDirection::Outflow,
+                U256::from(1_000_000_000u64)
+            ),
+            (
+                102,
+                usdc,
+                CashflowDirection::Outflow,
+                U256::from(500_000_000u64)
+            ),
+            (
+                103,
+                weth_base,
+                CashflowDirection::Inflow,
+                U256::from(2_000_000_000_000_000_000u128),
+            ),
+            (
+                105,
+                usdc,
+                CashflowDirection::Outflow,
+                U256::from(100_000_000u64)
+            ),
+            (
+                105,
+                dai,
+                CashflowDirection::Inflow,
+                U256::from(100_000_000_000_000_000_000u128),
+            ),
+        ],
+        "R3-M6: must preserve non-asset ERC-4626 token, unresolved-asset vault transfer, bare 0x0 WETH mint, and non-Swap same-counterparty transfers while excluding ONLY event-corroborated legs!"
     );
 }

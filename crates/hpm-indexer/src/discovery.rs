@@ -15,13 +15,14 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256};
 use alloy_rpc_types_eth::Log;
 use alloy_sol_types::{SolCall, SolEvent};
-use hpm_domain::{Chain, Known, ProtocolId, UnavailableReason, YieldComponentKind};
+use hpm_domain::{Chain, ChainId, Known, ProtocolId, UnavailableReason, YieldComponentKind};
 use hpm_protocols::abi::{
     aave_v3 as aave_v3_abi, aave_v4 as aave_v4_abi, beefy_clm as beefy_clm_abi,
     beefy_v7 as beefy_v7_abi, erc20 as erc20_abi, erc721 as erc721_abi, erc4626 as erc4626_abi,
     makina as makina_abi, makina_sm as makina_sm_abi, moonwell as moonwell_abi,
     pendle as pendle_abi, solidly_cl as solidly_cl_abi, solidly_v2 as solidly_v2_abi,
-    spectra as spectra_abi, tier2 as tier2_abi, uniswap_v3 as uni_v3_abi,
+    spectra as spectra_abi, tier2 as tier2_abi, uniswap_v2 as uni_v2_abi, uniswap_v3 as uni_v3_abi,
+    uniswap_v4 as uni_v4_abi, weth as weth_abi,
 };
 use hpm_protocols::discovery::{
     DiscoveryProbeSpec, LogTopicFilterSpec, MulticallProbeCall, OwnerTopicSlot, ProbeKind,
@@ -33,7 +34,7 @@ use hpm_rpc::{
     MulticallRequest, MulticallResult, RpcError, SnapshotHeader,
 };
 
-use crate::abi_ext::rewards_ext;
+use crate::abi_ext::{balancer_ext, curve_ng_ext, rewards_ext};
 use crate::error::IndexerError;
 use crate::store::IndexerStore;
 
@@ -342,6 +343,70 @@ impl ProtocolLifecycleLeg {
     }
 }
 
+/// Exact decoded DEX `Swap` event corroboration within a transaction (`R3-M6`).
+///
+/// An opposing-token transfer pair `(Outflow token_a, Inflow token_b)` is classified as an internal
+/// DEX swap ONLY when a decoded DEX `Swap` event (`UniswapV2`/`V3`/`V4`/`Aerodrome`/`Curve`/
+/// `Balancer`) in the same transaction corroborates the counterparty and exact input/output
+/// amounts (and exact token addresses when encoded by the event, e.g. Balancer V2/V3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DexSwapEvidence {
+    /// Emitting pool, `PoolManager`, or `Vault` contract.
+    pub(crate) emitter: Address,
+    /// Optional swap `sender` / `buyer` address (e.g. intermediating router when `!= owner`).
+    pub(crate) router_counterparty: Option<Address>,
+    /// Optional exact `(token_in, token_out)` when encoded in the `Swap` event (Balancer V2/V3).
+    pub(crate) exact_tokens: Option<(Address, Address)>,
+    /// Exact `(amount_in_to_pool, amount_out_from_pool)` decoded from the `Swap` event.
+    pub(crate) amount_in: U256,
+    pub(crate) amount_out: U256,
+}
+
+impl DexSwapEvidence {
+    /// Returns `true` iff `(out_token, out_cp, out_amount)` + `(in_token, in_cp, in_amount)`
+    /// are corroborated by this decoded DEX `Swap` event.
+    #[must_use]
+    pub(crate) fn corroborates_pair(
+        self,
+        out_token: Address,
+        out_cp: Option<Address>,
+        out_amount: U256,
+        in_token: Address,
+        in_cp: Option<Address>,
+        in_amount: U256,
+    ) -> bool {
+        if out_token == in_token
+            || self.amount_in.is_zero()
+            || self.amount_out.is_zero()
+            || out_amount != self.amount_in
+            || in_amount != self.amount_out
+        {
+            return false;
+        }
+        if let Some((exp_in, exp_out)) = self.exact_tokens
+            && (out_token != exp_in || in_token != exp_out)
+        {
+            return false;
+        }
+        let cp_matches = |cp: Option<Address>| -> bool {
+            let Some(addr) = cp.filter(|&a| a != Address::ZERO) else {
+                return false;
+            };
+            addr == self.emitter || self.router_counterparty == Some(addr)
+        };
+        cp_matches(out_cp) && cp_matches(in_cp)
+    }
+}
+
+/// Parameters controlling a pinned wallet log footprint scan.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WalletLogScanBounds {
+    pub(crate) pin_header: SnapshotHeader,
+    pub(crate) from_block: u64,
+    pub(crate) to_block: u64,
+    pub(crate) initial_chunk_size: u64,
+}
+
 /// Footprint extracted purely from adaptive chunked `eth_getLogs` for an arbitrary wallet.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WalletLogFootprint {
@@ -355,8 +420,10 @@ pub(crate) struct WalletLogFootprint {
     /// Counterparty addresses keyed by `(block_number, tx_index, log_index)` for `ERC20.Transfer`.
     pub(crate) erc20_transfer_meta: BTreeMap<(u64, u64, u64), TransferCounterpartyMeta>,
     /// Exact expected 1:1 ERC-20 transfer legs decoded from protocol lifecycle events, grouped by
-    /// canonical transaction key (`R2-M6`).
+    /// canonical transaction key (`R2-M6` / `R3-M6`).
     pub(crate) protocol_legs: BTreeMap<TxLogKey, Vec<ProtocolLifecycleLeg>>,
+    /// Decoded DEX `Swap` event corroborations grouped by canonical transaction key (`R3-M6`).
+    pub(crate) dex_swaps: BTreeMap<TxLogKey, Vec<DexSwapEvidence>>,
 }
 
 impl WalletLogFootprint {
@@ -365,7 +432,10 @@ impl WalletLogFootprint {
     pub(crate) fn at_block(&self, max_block: u64) -> Self {
         let mut touched_contracts: BTreeMap<Address, (ProtocolId, u64, u64)> = BTreeMap::new();
         for inter in &self.interactions {
-            if inter.block_number > max_block || inter.token_id.is_some() {
+            if inter.block_number > max_block
+                || inter.token_id.is_some()
+                || is_dex_swap_event_name(inter.event_name)
+            {
                 continue;
             }
             touched_contracts
@@ -400,6 +470,7 @@ impl WalletLogFootprint {
             nft_transfers: Vec::new(),
             erc20_transfer_meta: BTreeMap::new(),
             protocol_legs: BTreeMap::new(),
+            dex_swaps: BTreeMap::new(),
         }
     }
 }
@@ -455,9 +526,12 @@ pub async fn discover_wallet_positions(
         registry,
         store,
         &spec,
-        req.from_block,
-        req.to_block,
-        req.initial_log_chunk_size.max(1),
+        WalletLogScanBounds {
+            pin_header: header,
+            from_block: req.from_block,
+            to_block: req.to_block,
+            initial_chunk_size: req.initial_log_chunk_size.max(1),
+        },
     )
     .await?;
 
@@ -483,21 +557,24 @@ pub async fn discover_wallet_positions(
 }
 
 /// Scans adaptive chunked `eth_getLogs` for an arbitrary wallet across `[from_block, to_block]`
-/// using all wallet-indexed `topic0` filters from [`DiscoveryProbeSpec`] plus claim/withdraw/burn
-/// lifecycle events.
+/// using all wallet-indexed `topic0` filters from [`DiscoveryProbeSpec`] plus claim/withdraw/burn/
+/// wrap/swap lifecycle events, resolving pinned ERC-4626 `asset()` tokens and targeted counterparty
+/// DEX `Swap` logs (`R3-M6`).
 #[expect(
     clippy::too_many_lines,
-    reason = "partitions topic filters by owner slot, deduplicates chunked eth_getLogs, updates watermarks, and builds footprint"
+    reason = "partitions topic filters by owner slot, deduplicates chunked eth_getLogs, resolves pinned ERC-4626 assets, updates watermarks, and builds footprint"
 )]
 pub(crate) async fn scan_wallet_log_footprint(
     client: &ErpcClient,
     registry: &ContractRegistry,
     store: Option<&IndexerStore>,
     spec: &DiscoveryProbeSpec,
-    from_block: u64,
-    to_block: u64,
-    initial_chunk_size: u64,
+    bounds: WalletLogScanBounds,
 ) -> Result<WalletLogFootprint, IndexerError> {
+    let from_block = bounds.from_block;
+    let to_block = bounds.to_block;
+    let initial_chunk_size = bounds.initial_chunk_size;
+
     let mut filters = spec.log_filters.clone();
     append_extra_wallet_log_filters(&mut filters);
 
@@ -578,6 +655,11 @@ pub(crate) async fn scan_wallet_log_footprint(
         }
     }
 
+    // Resolve concrete ERC-4626 underlying `asset()` addresses via EIP-1898-pinned Multicall3 so
+    // ERC-4626 protocol legs NEVER use a wildcard `token: None` (`R3-M6`).
+    let erc4626_assets =
+        resolve_erc4626_underlying_assets(client, &bounds.pin_header, &deduped).await?;
+
     // Persist resumable watermark in redb when store is provided.
     if let Some(st) = store {
         let topic_hash = compute_topic_set_hash(&filters);
@@ -614,8 +696,10 @@ pub(crate) async fn scan_wallet_log_footprint(
             spec.owner, blk, tx_idx, log_idx, emitter, protocol, event_name, &log,
         );
 
-        // Record ERC-20 transfer counterparties and exact 1:1 protocol lifecycle legs so history
-        // cashflow classification filters ONLY matched internal legs (`M13` / `R2-M6`).
+        let is_dex_swap = is_dex_swap_topic(topic0);
+
+        // Record ERC-20 transfer counterparties, decoded DEX `Swap` corroborations, and exact 1:1
+        // protocol lifecycle legs (`M13` / `R2-M6` / `R3-M6`).
         if topic0 == erc20_abi::Transfer::SIGNATURE_HASH && log.topics().len() == 3 {
             footprint.erc20_transfer_meta.insert(
                 (blk, tx_idx, log_idx),
@@ -624,16 +708,30 @@ pub(crate) async fn scan_wallet_log_footprint(
                     to: topic_to_address(log.topics().get(2).copied()),
                 },
             );
+        } else if is_dex_swap {
+            if let Some(ev) = extract_dex_swap_evidence(spec.owner, emitter, &log) {
+                let tx_key = interaction_tx_key(&interaction);
+                footprint.dex_swaps.entry(tx_key).or_default().push(ev);
+            }
         } else {
             let tx_key = interaction_tx_key(&interaction);
             let legs = footprint.protocol_legs.entry(tx_key).or_default();
-            extract_protocol_lifecycle_legs(spec.owner, emitter, &log, legs);
+            extract_protocol_lifecycle_legs(
+                spec.owner,
+                emitter,
+                &log,
+                registry,
+                chain_id,
+                &erc4626_assets,
+                legs,
+            );
             if legs.is_empty() {
                 footprint.protocol_legs.remove(&tx_key);
             }
         }
 
-        // Track NFT holdings if ERC-721 Transfer (4 topics: sig, from, to, tokenId).
+        // Track NFT holdings if ERC-721 Transfer (4 topics: sig, from, to, tokenId). Never insert
+        // pure DEX Swap emitters (UniV3/V4/Balancer Vault) as fake ERC-20 `touched_contracts`.
         if topic0 == erc721_abi::Transfer::SIGNATURE_HASH
             && log.topics().len() == 4
             && let Some(token_id) = interaction.token_id
@@ -657,7 +755,7 @@ pub(crate) async fn scan_wallet_log_footprint(
                     entry.3 = entry.3.max(blk);
                 })
                 .or_insert((protocol, held_now, blk, blk));
-        } else {
+        } else if !is_dex_swap {
             footprint
                 .touched_contracts
                 .entry(emitter)
@@ -670,6 +768,11 @@ pub(crate) async fn scan_wallet_log_footprint(
 
         footprint.interactions.push(interaction);
     }
+
+    // Targeted single-block lookup for non-wallet-indexed DEX `Swap` events (e.g. Balancer V2/V3
+    // `Vault.Swap` or router-internal swaps) ONLY on blocks/counterparties that actually exhibit an
+    // opposing-token transfer pair (`R3-M6`).
+    fetch_corroborating_counterparty_swaps(client, spec.chain, spec.owner, &mut footprint).await?;
 
     Ok(footprint)
 }
@@ -1324,6 +1427,54 @@ fn append_extra_wallet_log_filters(filters: &mut Vec<LogTopicFilterSpec>) {
             owner_slot: OwnerTopicSlot::Topic3,
         },
         LogTopicFilterSpec {
+            protocol: ProtocolId::Weth,
+            event_name: "WETH9.Deposit",
+            topic0: weth_abi::Deposit::SIGNATURE_HASH,
+            owner_slot: OwnerTopicSlot::Topic1,
+        },
+        LogTopicFilterSpec {
+            protocol: ProtocolId::Weth,
+            event_name: "WETH9.Withdrawal",
+            topic0: weth_abi::Withdrawal::SIGNATURE_HASH,
+            owner_slot: OwnerTopicSlot::Topic1,
+        },
+        LogTopicFilterSpec {
+            protocol: ProtocolId::UniswapV2,
+            event_name: "UniswapV2.Swap",
+            topic0: uni_v2_abi::Swap::SIGNATURE_HASH,
+            owner_slot: OwnerTopicSlot::Topic1OrTopic2,
+        },
+        LogTopicFilterSpec {
+            protocol: ProtocolId::AerodromeV2,
+            event_name: "SolidlyV2.Swap",
+            topic0: solidly_v2_abi::Swap::SIGNATURE_HASH,
+            owner_slot: OwnerTopicSlot::Topic1OrTopic2,
+        },
+        LogTopicFilterSpec {
+            protocol: ProtocolId::UniswapV3,
+            event_name: "UniswapV3.Swap",
+            topic0: uni_v3_abi::Swap::SIGNATURE_HASH,
+            owner_slot: OwnerTopicSlot::Topic1OrTopic2,
+        },
+        LogTopicFilterSpec {
+            protocol: ProtocolId::UniswapV4,
+            event_name: "UniswapV4.Swap",
+            topic0: uni_v4_abi::Swap::SIGNATURE_HASH,
+            owner_slot: OwnerTopicSlot::Topic2,
+        },
+        LogTopicFilterSpec {
+            protocol: ProtocolId::CurveStableSwapNg,
+            event_name: "Curve.TokenExchange",
+            topic0: tier2_abi::TokenExchange::SIGNATURE_HASH,
+            owner_slot: OwnerTopicSlot::Topic1,
+        },
+        LogTopicFilterSpec {
+            protocol: ProtocolId::CurveStableSwapNg,
+            event_name: "Curve.TokenExchangeUnderlying",
+            topic0: curve_ng_ext::TokenExchangeUnderlying::SIGNATURE_HASH,
+            owner_slot: OwnerTopicSlot::Topic1,
+        },
+        LogTopicFilterSpec {
             protocol: ProtocolId::AerodromeV2,
             event_name: "SolidlyGauge.Withdraw",
             topic0: solidly_v2_abi::Withdraw::SIGNATURE_HASH,
@@ -1610,6 +1761,57 @@ fn decode_wallet_interaction(
         };
     }
 
+    // 5. WETH9 Deposit / Withdrawal — explicit wrap/unwrap events (`R3-M6`).
+    if topic0 == weth_abi::Deposit::SIGNATURE_HASH
+        && let Ok(ev) = weth_abi::Deposit::decode_log_data(data)
+    {
+        return DiscoveredInteraction {
+            block_number,
+            tx_hash,
+            tx_index,
+            log_index,
+            emitter,
+            protocol,
+            event_name,
+            direction: InteractionDirection::Neutral,
+            asset: emitter,
+            amount: ev.wad,
+            token_id: None,
+        };
+    }
+    if topic0 == weth_abi::Withdrawal::SIGNATURE_HASH
+        && let Ok(ev) = weth_abi::Withdrawal::decode_log_data(data)
+    {
+        return DiscoveredInteraction {
+            block_number,
+            tx_hash,
+            tx_index,
+            log_index,
+            emitter,
+            protocol,
+            event_name,
+            direction: InteractionDirection::Neutral,
+            asset: emitter,
+            amount: ev.wad,
+            token_id: None,
+        };
+    }
+    if is_dex_swap_topic(topic0) {
+        return DiscoveredInteraction {
+            block_number,
+            tx_hash,
+            tx_index,
+            log_index,
+            emitter,
+            protocol,
+            event_name,
+            direction: InteractionDirection::Neutral,
+            asset: emitter,
+            amount: U256::ZERO,
+            token_id: None,
+        };
+    }
+
     // Generic fallback for remaining lifecycle events (Makina, Pendle, Spectra, Aave v4, Beefy CLM).
     let first_word_amount = data.data.get(..32).map_or(U256::ZERO, U256::from_be_slice);
     DiscoveredInteraction {
@@ -1627,6 +1829,376 @@ fn decode_wallet_interaction(
     }
 }
 
+fn is_dex_swap_topic(topic0: B256) -> bool {
+    topic0 == uni_v2_abi::Swap::SIGNATURE_HASH
+        || topic0 == solidly_v2_abi::Swap::SIGNATURE_HASH
+        || topic0 == uni_v3_abi::Swap::SIGNATURE_HASH
+        || topic0 == uni_v4_abi::Swap::SIGNATURE_HASH
+        || topic0 == tier2_abi::TokenExchange::SIGNATURE_HASH
+        || topic0 == curve_ng_ext::TokenExchangeUnderlying::SIGNATURE_HASH
+        || topic0 == balancer_ext::Swap::SIGNATURE_HASH
+        || topic0 == tier2_abi::Swap::SIGNATURE_HASH
+}
+
+fn is_dex_swap_event_name(name: &str) -> bool {
+    matches!(
+        name,
+        "UniswapV2.Swap"
+            | "SolidlyV2.Swap"
+            | "UniswapV3.Swap"
+            | "UniswapV4.Swap"
+            | "Curve.TokenExchange"
+            | "Curve.TokenExchangeUnderlying"
+            | "BalancerV2.Swap"
+            | "BalancerV3.Swap"
+    )
+}
+
+fn all_dex_swap_topic0s() -> Vec<B256> {
+    vec![
+        uni_v2_abi::Swap::SIGNATURE_HASH,
+        solidly_v2_abi::Swap::SIGNATURE_HASH,
+        uni_v3_abi::Swap::SIGNATURE_HASH,
+        uni_v4_abi::Swap::SIGNATURE_HASH,
+        tier2_abi::TokenExchange::SIGNATURE_HASH,
+        curve_ng_ext::TokenExchangeUnderlying::SIGNATURE_HASH,
+        balancer_ext::Swap::SIGNATURE_HASH,
+        tier2_abi::Swap::SIGNATURE_HASH,
+    ]
+}
+
+async fn resolve_erc4626_underlying_assets(
+    client: &ErpcClient,
+    pin_header: &SnapshotHeader,
+    deduped: &BTreeMap<(u64, u64, u64), Log>,
+) -> Result<BTreeMap<Address, Address>, IndexerError> {
+    let mut vaults: BTreeSet<Address> = BTreeSet::new();
+    for log in deduped.values() {
+        let Some(&topic0) = log.topics().first() else {
+            continue;
+        };
+        if topic0 == erc4626_abi::Deposit::SIGNATURE_HASH
+            || topic0 == erc4626_abi::Withdraw::SIGNATURE_HASH
+        {
+            vaults.insert(log.address());
+        }
+    }
+    if vaults.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    let vault_list: Vec<Address> = vaults.into_iter().collect();
+    let reqs: Vec<MulticallRequest> = vault_list
+        .iter()
+        .map(|&vault| MulticallRequest {
+            target: vault,
+            call_data: erc4626_abi::assetCall {}.abi_encode().into(),
+            failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+        })
+        .collect();
+
+    let results = match client.multicall3_pinned(pin_header, &reqs).await {
+        Ok(batch_results) => batch_results,
+        Err(err @ RpcError::ReorgDetected { .. }) => return Err(IndexerError::Rpc(err)),
+        Err(_) => return Ok(BTreeMap::new()),
+    };
+
+    let mut resolved = BTreeMap::new();
+    for (vault, res) in vault_list.into_iter().zip(results.iter()) {
+        if res.succeeded
+            && let Ok(asset) = erc4626_abi::assetCall::abi_decode_returns(res.return_data.as_ref())
+            && asset != Address::ZERO
+        {
+            resolved.insert(vault, asset);
+        }
+    }
+    Ok(resolved)
+}
+
+#[derive(Default)]
+struct TxTransferEndpoints {
+    outflows: Vec<(Address, Address)>,
+    inflows: Vec<(Address, Address)>,
+}
+
+async fn fetch_corroborating_counterparty_swaps(
+    client: &ErpcClient,
+    chain: Chain,
+    owner: Address,
+    footprint: &mut WalletLogFootprint,
+) -> Result<(), IndexerError> {
+    // Group non-zero wallet ERC-20 transfers by tx to find opposing-token same-counterparty pairs
+    // that do not yet have a wallet-indexed Swap log (e.g. Balancer V2/V3 Vault.Swap).
+    let mut tx_pairs: BTreeMap<TxLogKey, TxTransferEndpoints> = BTreeMap::new();
+    for inter in &footprint.interactions {
+        if inter.event_name != "ERC20.Transfer"
+            || inter.amount.is_zero()
+            || inter.direction == InteractionDirection::Neutral
+        {
+            continue;
+        }
+        let Some(meta) = footprint.erc20_transfer_meta.get(&(
+            inter.block_number,
+            inter.tx_index,
+            inter.log_index,
+        )) else {
+            continue;
+        };
+        let tx_key = interaction_tx_key(inter);
+        let entry = tx_pairs.entry(tx_key).or_default();
+        match inter.direction {
+            InteractionDirection::Outflow => {
+                if let Some(cp) = meta.to.filter(|&a| a != Address::ZERO) {
+                    entry.outflows.push((cp, inter.asset));
+                }
+            }
+            InteractionDirection::Inflow => {
+                if let Some(cp) = meta.from.filter(|&a| a != Address::ZERO) {
+                    entry.inflows.push((cp, inter.asset));
+                }
+            }
+            InteractionDirection::Neutral => {}
+        }
+    }
+
+    let mut lookups: BTreeMap<(u64, Address), BTreeSet<TxLogKey>> = BTreeMap::new();
+    for (tx_key, endpoints) in tx_pairs {
+        if footprint.dex_swaps.contains_key(&tx_key) {
+            continue;
+        }
+        for &(out_cp, out_tok) in &endpoints.outflows {
+            if endpoints
+                .inflows
+                .iter()
+                .any(|&(in_cp, in_tok)| in_cp == out_cp && in_tok != out_tok)
+            {
+                lookups
+                    .entry((tx_key.0, out_cp))
+                    .or_default()
+                    .insert(tx_key);
+            }
+        }
+    }
+
+    for ((blk, cp), wanted_txs) in lookups {
+        let mut req = LogScanRequest::new(chain, blk, blk);
+        req.initial_chunk_size = 1;
+        req.addresses = vec![cp];
+        req.topics[0] = Some(all_dex_swap_topic0s());
+        let logs = client.get_logs_adaptive(&req).await?;
+        for log in logs {
+            if log.removed {
+                continue;
+            }
+            let tx_hash = log.transaction_hash.unwrap_or(B256::ZERO);
+            let tx_idx = log.transaction_index.unwrap_or(0);
+            let tx_key: TxLogKey = if tx_hash == B256::ZERO {
+                (blk, B256::ZERO, tx_idx)
+            } else {
+                (blk, tx_hash, 0)
+            };
+            if !wanted_txs.contains(&tx_key) {
+                continue;
+            }
+            if let Some(ev) = extract_dex_swap_evidence(owner, log.address(), &log) {
+                footprint.dex_swaps.entry(tx_key).or_default().push(ev);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_dex_swap_evidence(
+    owner: Address,
+    emitter: Address,
+    log: &Log,
+) -> Option<DexSwapEvidence> {
+    let topic0 = *log.topics().first()?;
+    extract_v2_v3_v4_swap(owner, emitter, topic0, log)
+        .or_else(|| extract_curve_balancer_swap(owner, emitter, topic0, log))
+}
+
+fn extract_v2_v3_v4_swap(
+    owner: Address,
+    emitter: Address,
+    topic0: B256,
+    log: &Log,
+) -> Option<DexSwapEvidence> {
+    let data = log.data();
+
+    if topic0 == uni_v2_abi::Swap::SIGNATURE_HASH
+        && let Ok(ev) = uni_v2_abi::Swap::decode_log_data(data)
+    {
+        let sender = topic_to_address(log.topics().get(1).copied());
+        let (amount_in, amount_out) =
+            extract_v2_swap_amounts(ev.amount0In, ev.amount1In, ev.amount0Out, ev.amount1Out)?;
+        return Some(DexSwapEvidence {
+            emitter,
+            router_counterparty: sender.filter(|&s| s != owner && s != emitter),
+            exact_tokens: None,
+            amount_in,
+            amount_out,
+        });
+    }
+    if topic0 == solidly_v2_abi::Swap::SIGNATURE_HASH
+        && let Ok(ev) = solidly_v2_abi::Swap::decode_log_data(data)
+    {
+        let sender = topic_to_address(log.topics().get(1).copied());
+        let (amount_in, amount_out) =
+            extract_v2_swap_amounts(ev.amount0In, ev.amount1In, ev.amount0Out, ev.amount1Out)?;
+        return Some(DexSwapEvidence {
+            emitter,
+            router_counterparty: sender.filter(|&s| s != owner && s != emitter),
+            exact_tokens: None,
+            amount_in,
+            amount_out,
+        });
+    }
+    if topic0 == uni_v3_abi::Swap::SIGNATURE_HASH
+        && let Ok(ev) = uni_v3_abi::Swap::decode_log_data(data)
+    {
+        let sender = topic_to_address(log.topics().get(1).copied());
+        // UniV3 / AeroCL: positive amount = sent into pool; negative = sent out of pool.
+        let (amount_in, amount_out) = if ev.amount0.is_positive() && ev.amount1.is_negative() {
+            (ev.amount0.unsigned_abs(), ev.amount1.unsigned_abs())
+        } else if ev.amount1.is_positive() && ev.amount0.is_negative() {
+            (ev.amount1.unsigned_abs(), ev.amount0.unsigned_abs())
+        } else {
+            return None;
+        };
+        return Some(DexSwapEvidence {
+            emitter,
+            router_counterparty: sender.filter(|&s| s != owner && s != emitter),
+            exact_tokens: None,
+            amount_in,
+            amount_out,
+        });
+    }
+    if topic0 == uni_v4_abi::Swap::SIGNATURE_HASH
+        && let Ok(ev) = uni_v4_abi::Swap::decode_log_data(data)
+    {
+        let sender = topic_to_address(log.topics().get(2).copied());
+        // UniV4 BalanceDelta: negative = owed by caller (in to pool); positive = paid to caller.
+        let (amount_in, amount_out) = if ev.amount0 < 0 && ev.amount1 > 0 {
+            (
+                U256::from(ev.amount0.unsigned_abs()),
+                U256::from(ev.amount1.unsigned_abs()),
+            )
+        } else if ev.amount1 < 0 && ev.amount0 > 0 {
+            (
+                U256::from(ev.amount1.unsigned_abs()),
+                U256::from(ev.amount0.unsigned_abs()),
+            )
+        } else {
+            return None;
+        };
+        return Some(DexSwapEvidence {
+            emitter,
+            router_counterparty: sender.filter(|&s| s != owner && s != emitter),
+            exact_tokens: None,
+            amount_in,
+            amount_out,
+        });
+    }
+    None
+}
+
+fn extract_v2_swap_amounts(
+    amount0_in: U256,
+    amount1_in: U256,
+    amount0_out: U256,
+    amount1_out: U256,
+) -> Option<(U256, U256)> {
+    if !amount0_in.is_zero()
+        && amount1_in.is_zero()
+        && amount0_out.is_zero()
+        && !amount1_out.is_zero()
+    {
+        Some((amount0_in, amount1_out))
+    } else if !amount1_in.is_zero()
+        && amount0_in.is_zero()
+        && amount1_out.is_zero()
+        && !amount0_out.is_zero()
+    {
+        Some((amount1_in, amount0_out))
+    } else {
+        None
+    }
+}
+
+fn extract_curve_balancer_swap(
+    owner: Address,
+    emitter: Address,
+    topic0: B256,
+    log: &Log,
+) -> Option<DexSwapEvidence> {
+    let data = log.data();
+
+    if topic0 == tier2_abi::TokenExchange::SIGNATURE_HASH
+        && let Ok(ev) = tier2_abi::TokenExchange::decode_log_data(data)
+    {
+        let buyer = topic_to_address(log.topics().get(1).copied());
+        if ev.tokens_sold.is_zero() || ev.tokens_bought.is_zero() {
+            return None;
+        }
+        return Some(DexSwapEvidence {
+            emitter,
+            router_counterparty: buyer.filter(|&b| b != owner && b != emitter),
+            exact_tokens: None,
+            amount_in: ev.tokens_sold,
+            amount_out: ev.tokens_bought,
+        });
+    }
+    if topic0 == curve_ng_ext::TokenExchangeUnderlying::SIGNATURE_HASH
+        && let Ok(ev) = curve_ng_ext::TokenExchangeUnderlying::decode_log_data(data)
+    {
+        let buyer = topic_to_address(log.topics().get(1).copied());
+        if ev.tokens_sold.is_zero() || ev.tokens_bought.is_zero() {
+            return None;
+        }
+        return Some(DexSwapEvidence {
+            emitter,
+            router_counterparty: buyer.filter(|&b| b != owner && b != emitter),
+            exact_tokens: None,
+            amount_in: ev.tokens_sold,
+            amount_out: ev.tokens_bought,
+        });
+    }
+    if topic0 == balancer_ext::Swap::SIGNATURE_HASH
+        && let Ok(ev) = balancer_ext::Swap::decode_log_data(data)
+    {
+        let token_in = topic_to_address(log.topics().get(2).copied())?;
+        let token_out = topic_to_address(log.topics().get(3).copied())?;
+        if ev.amountIn.is_zero() || ev.amountOut.is_zero() {
+            return None;
+        }
+        return Some(DexSwapEvidence {
+            emitter,
+            router_counterparty: None,
+            exact_tokens: Some((token_in, token_out)),
+            amount_in: ev.amountIn,
+            amount_out: ev.amountOut,
+        });
+    }
+    if topic0 == tier2_abi::Swap::SIGNATURE_HASH
+        && let Ok(ev) = tier2_abi::Swap::decode_log_data(data)
+    {
+        let token_in = topic_to_address(log.topics().get(2).copied())?;
+        let token_out = topic_to_address(log.topics().get(3).copied())?;
+        if ev.amountIn.is_zero() || ev.amountOut.is_zero() {
+            return None;
+        }
+        return Some(DexSwapEvidence {
+            emitter,
+            router_counterparty: None,
+            exact_tokens: Some((token_in, token_out)),
+            amount_in: ev.amountIn,
+            amount_out: ev.amountOut,
+        });
+    }
+    None
+}
+
 fn push_nonzero_leg(out: &mut Vec<ProtocolLifecycleLeg>, leg: ProtocolLifecycleLeg) {
     if !leg.amount.is_zero() {
         out.push(leg);
@@ -1635,11 +2207,14 @@ fn push_nonzero_leg(out: &mut Vec<ProtocolLifecycleLeg>, leg: ProtocolLifecycleL
 
 /// Extracts exact expected 1:1 ERC-20 transfer legs from decoded protocol lifecycle events so
 /// `history` suppresses ONLY matched internal protocol legs — NEVER unrelated external transfers
-/// sharing a batch/multicall/NFT transaction (`R2-M6`).
+/// sharing a batch/multicall/NFT transaction (`R2-M6` / `R3-M6`).
 fn extract_protocol_lifecycle_legs(
     owner: Address,
     emitter: Address,
     log: &Log,
+    registry: &ContractRegistry,
+    chain_id: ChainId,
+    erc4626_assets: &BTreeMap<Address, Address>,
     out: &mut Vec<ProtocolLifecycleLeg>,
 ) {
     let Some(&topic0) = log.topics().first() else {
@@ -1651,7 +2226,8 @@ fn extract_protocol_lifecycle_legs(
         return;
     }
 
-    if extract_erc4626_legs(owner, emitter, topic0, log, out)
+    if extract_weth_wrap_legs(owner, emitter, topic0, log, registry, chain_id, out)
+        || extract_erc4626_legs(owner, emitter, topic0, log, erc4626_assets, out)
         || extract_gauge_clm_makina_legs(owner, emitter, topic0, log, out)
         || extract_aave_v2_v3_legs(topic0, log, out)
     {
@@ -1660,14 +2236,71 @@ fn extract_protocol_lifecycle_legs(
     extract_aave_v4_legs(owner, emitter, topic0, log, out);
 }
 
+/// Emits exact 1:1 wrap/unwrap legs ONLY from decoded `WETH9.Deposit(dst, wad)` and
+/// `WETH9.Withdrawal(src, wad)` events emitted by a registered WETH contract (`R3-M6`).
+fn extract_weth_wrap_legs(
+    owner: Address,
+    emitter: Address,
+    topic0: B256,
+    log: &Log,
+    registry: &ContractRegistry,
+    chain_id: ChainId,
+    out: &mut Vec<ProtocolLifecycleLeg>,
+) -> bool {
+    let is_weth = registry
+        .get_by_address(chain_id, emitter)
+        .is_some_and(|vc| vc.protocol.eq_ignore_ascii_case("weth"));
+    if !is_weth {
+        return false;
+    }
+    let data = log.data();
+    if topic0 == weth_abi::Deposit::SIGNATURE_HASH
+        && let Ok(ev) = weth_abi::Deposit::decode_log_data(data)
+    {
+        if topic_to_address(log.topics().get(1).copied()) == Some(owner) {
+            push_nonzero_leg(
+                out,
+                ProtocolLifecycleLeg {
+                    direction: InteractionDirection::Inflow,
+                    token: Some(emitter),
+                    counterparty: Some(Address::ZERO),
+                    alt_counterparty: Some(emitter),
+                    amount: ev.wad,
+                },
+            );
+        }
+        return true;
+    }
+    if topic0 == weth_abi::Withdrawal::SIGNATURE_HASH
+        && let Ok(ev) = weth_abi::Withdrawal::decode_log_data(data)
+    {
+        if topic_to_address(log.topics().get(1).copied()) == Some(owner) {
+            push_nonzero_leg(
+                out,
+                ProtocolLifecycleLeg {
+                    direction: InteractionDirection::Outflow,
+                    token: Some(emitter),
+                    counterparty: Some(Address::ZERO),
+                    alt_counterparty: Some(emitter),
+                    amount: ev.wad,
+                },
+            );
+        }
+        return true;
+    }
+    false
+}
+
 fn extract_erc4626_legs(
     owner: Address,
     emitter: Address,
     topic0: B256,
     log: &Log,
+    erc4626_assets: &BTreeMap<Address, Address>,
     out: &mut Vec<ProtocolLifecycleLeg>,
 ) -> bool {
     let data = log.data();
+    let resolved_asset = erc4626_assets.get(&emitter).copied();
 
     // 1. ERC-4626 Deposit(sender, owner, assets, shares)
     if topic0 == erc4626_abi::Deposit::SIGNATURE_HASH
@@ -1676,12 +2309,15 @@ fn extract_erc4626_legs(
         let sender = topic_to_address(log.topics().get(1).copied());
         let ev_owner = topic_to_address(log.topics().get(2).copied());
         let router_alt = sender.filter(|&s| s != owner && s != emitter);
-        if sender == Some(owner) || ev_owner == Some(owner) || ev_owner.is_none() {
+        // Require concrete on-chain resolved `asset()` token (ZERO wildcard `token: None`!) (`R3-M6`).
+        if let Some(asset_token) = resolved_asset
+            && (sender == Some(owner) || ev_owner == Some(owner) || ev_owner.is_none())
+        {
             push_nonzero_leg(
                 out,
                 ProtocolLifecycleLeg {
                     direction: InteractionDirection::Outflow,
-                    token: None,
+                    token: Some(asset_token),
                     counterparty: Some(emitter),
                     alt_counterparty: router_alt,
                     amount: ev.assets,
@@ -1723,12 +2359,15 @@ fn extract_erc4626_legs(
                 },
             );
         }
-        if receiver == Some(owner) || receiver.is_none() {
+        // Require concrete on-chain resolved `asset()` token (ZERO wildcard `token: None`!) (`R3-M6`).
+        if let Some(asset_token) = resolved_asset
+            && (receiver == Some(owner) || receiver.is_none())
+        {
             push_nonzero_leg(
                 out,
                 ProtocolLifecycleLeg {
                     direction: InteractionDirection::Inflow,
-                    token: None,
+                    token: Some(asset_token),
                     counterparty: Some(emitter),
                     alt_counterparty: router_alt,
                     amount: ev.assets,
