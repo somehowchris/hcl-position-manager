@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: hpm-data
+  namespace: hpm
+  labels:
+    app.kubernetes.io/name: hpm-api
+    app.kubernetes.io/component: hpm-api
+    app.kubernetes.io/instance: hpm
+    app.kubernetes.io/part-of: hpm-stack
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: hpm-stack-1.0.0
+    app.kubernetes.io/version: "1.0.0"
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: "1Gi"

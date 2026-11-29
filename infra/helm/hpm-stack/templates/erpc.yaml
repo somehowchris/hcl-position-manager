@@ -1,0 +1,461 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: erpc-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hpm-stack.componentLabels" (dict "root" . "component" "erpc") | nindent 4 }}
+data:
+  erpc.yaml: |
+    logLevel: {{ .Values.erpc.logLevel }}
+    server:
+      httpHostV4: 0.0.0.0
+      httpPortV4: {{ .Values.erpc.service.port }}
+      maxTimeout: 50s
+    metrics:
+      enabled: true
+      hostV4: 0.0.0.0
+      port: {{ .Values.erpc.service.metricsPort }}
+    database:
+      evmJsonRpcCache:
+        connectors:
+          - id: memory-cache
+            driver: memory
+            memory:
+              maxItems: 250000
+        policies:
+          - network: "*"
+            method: "eth_getCode"
+            finality: realtime
+            empty: ignore
+            connector: memory-cache
+            ttl: 1s
+          - network: "*"
+            method: "eth_getCode"
+            finality: unfinalized
+            empty: ignore
+            connector: memory-cache
+            ttl: 1s
+          - network: "*"
+            method: "*"
+            finality: realtime
+            empty: ignore
+            connector: memory-cache
+            ttl: 1s
+          - network: "*"
+            method: "*"
+            finality: unfinalized
+            empty: ignore
+            connector: memory-cache
+            ttl: 6s
+          - network: "*"
+            method: "*"
+            finality: finalized
+            empty: allow
+            connector: memory-cache
+            ttl: 0
+    rateLimiters:
+      budgets:
+        - id: project-main-budget
+          rules:
+            - method: "*"
+              maxCount: 250
+              period: 1s
+        - id: publicnode-budget
+          rules:
+            - method: "*"
+              maxCount: 35
+              period: 1s
+            - method: "eth_getLogs"
+              maxCount: 8
+              period: 1s
+        - id: drpc-archive-budget
+          rules:
+            - method: "*"
+              maxCount: 25
+              period: 1s
+            - method: "eth_getLogs"
+              maxCount: 6
+              period: 1s
+        - id: pokt-archive-budget
+          rules:
+            - method: "*"
+              maxCount: 25
+              period: 1s
+            - method: "eth_getLogs"
+              maxCount: 6
+              period: 1s
+        - id: sequencer-archive-budget
+          rules:
+            - method: "*"
+              maxCount: 30
+              period: 1s
+            - method: "eth_getLogs"
+              maxCount: 6
+              period: 1s
+        - id: fallback-public-budget
+          rules:
+            - method: "*"
+              maxCount: 15
+              period: 1s
+            - method: "eth_getLogs"
+              maxCount: 4
+              period: 1s
+        - id: local-anvil-budget
+          rules:
+            - method: "*"
+              maxCount: 5000
+              period: 1s
+    projects:
+      - id: main
+        rateLimitBudget: project-main-budget
+        scoreMetricsWindowSize: 10s
+        upstreamDefaults:
+          # Explicit read-only + signed-raw-tx allowlist (avoids `eth_*` wildcard overriding
+          # `ignoreMethods` in eRPC 0.5.0) paired with TM-15 blocked signer methods.
+          allowMethods:
+            - "eth_blockNumber"
+            - "eth_call"
+            - "eth_chainId"
+            - "eth_estimateGas"
+            - "eth_feeHistory"
+            - "eth_gasPrice"
+            - "eth_getBalance"
+            - "eth_getBlockByHash"
+            - "eth_getBlockByNumber"
+            - "eth_getBlockReceipts"
+            - "eth_getCode"
+            - "eth_getLogs"
+            - "eth_getProof"
+            - "eth_getStorageAt"
+            - "eth_getTransactionByHash"
+            - "eth_getTransactionCount"
+            - "eth_getTransactionReceipt"
+            - "eth_maxPriorityFeePerGas"
+            - "eth_sendRawTransaction"
+            - "net_version"
+            - "web3_clientVersion"
+          ignoreMethods:
+            - "*"
+            - "eth_sendTransaction"
+            - "eth_sign*"
+            - "personal_*"
+            - "debug_*"
+            - "admin_*"
+            - "anvil_*"
+            - "hardhat_*"
+          evm:
+            statePollerInterval: 2s
+        networks:
+          - architecture: evm
+            evm:
+              chainId: 1
+            failsafe:
+              - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
+                matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
+                timeout:
+                  duration: 20s
+                consensus:
+                  maxParticipants: 3
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+                  punishMisbehavior:
+                    disputeThreshold: 5
+                    disputeWindow: "10m"
+                    sitOutPenalty: "30m"
+              - matchMethod: "*"
+                timeout:
+                  duration: 25s
+                retry:
+                  maxAttempts: 4
+                  delay: 250ms
+                  backoffMaxDelay: 4s
+                  backoffFactor: 1.5
+                  jitter: 150ms
+                hedge:
+                  delay: 700ms
+                  maxCount: 1
+          - architecture: evm
+            evm:
+              chainId: 8453
+            failsafe:
+              - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
+                matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
+                timeout:
+                  duration: 18s
+                consensus:
+                  maxParticipants: 3
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+                  punishMisbehavior:
+                    disputeThreshold: 5
+                    disputeWindow: "10m"
+                    sitOutPenalty: "30m"
+              - matchMethod: "*"
+                timeout:
+                  duration: 20s
+                retry:
+                  maxAttempts: 4
+                  delay: 200ms
+                  backoffMaxDelay: 3s
+                  backoffFactor: 1.5
+                  jitter: 100ms
+                hedge:
+                  delay: 500ms
+                  maxCount: 1
+          - architecture: evm
+            evm:
+              chainId: 10
+            failsafe:
+              - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
+                matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
+                timeout:
+                  duration: 18s
+                consensus:
+                  maxParticipants: 3
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+                  punishMisbehavior:
+                    disputeThreshold: 5
+                    disputeWindow: "10m"
+                    sitOutPenalty: "30m"
+              - matchMethod: "*"
+                timeout:
+                  duration: 20s
+                retry:
+                  maxAttempts: 3
+                  delay: 200ms
+                  backoffMaxDelay: 3s
+                  backoffFactor: 1.5
+                  jitter: 100ms
+                hedge:
+                  delay: 550ms
+                  maxCount: 1
+          - architecture: evm
+            evm:
+              chainId: 42161
+            failsafe:
+              - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
+                matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
+                timeout:
+                  duration: 18s
+                consensus:
+                  maxParticipants: 3
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+                  punishMisbehavior:
+                    disputeThreshold: 5
+                    disputeWindow: "10m"
+                    sitOutPenalty: "30m"
+              - matchMethod: "*"
+                timeout:
+                  duration: 20s
+                retry:
+                  maxAttempts: 3
+                  delay: 200ms
+                  backoffMaxDelay: 3s
+                  backoffFactor: 1.5
+                  jitter: 100ms
+                hedge:
+                  delay: 550ms
+                  maxCount: 1
+          {{- if .Values.smoke.anvil.enabled }}
+          - architecture: evm
+            evm:
+              chainId: {{ .Values.smoke.anvil.chainId }}
+            failsafe:
+              - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
+                matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
+                timeout:
+                  duration: 10s
+                consensus:
+                  maxParticipants: 2
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+              - matchMethod: "*"
+                timeout:
+                  duration: 10s
+                retry:
+                  maxAttempts: 2
+                  delay: 100ms
+          {{- end }}
+        upstreams:
+          {{- range .Values.erpc.upstreams.mainnet }}
+          - id: {{ .id }}
+            type: evm
+            endpoint: {{ .endpoint }}
+            rateLimitBudget: {{ .rateLimitBudget }}
+            evm:
+              chainId: 1
+              {{- if .maxAvailableRecentBlocks }}
+              maxAvailableRecentBlocks: {{ .maxAvailableRecentBlocks }}
+              {{- end }}
+              getLogsMaxAllowedRange: {{ .getLogsMaxAllowedRange }}
+            failsafe:
+              timeout:
+                duration: 15s
+          {{- end }}
+          {{- range .Values.erpc.upstreams.base }}
+          - id: {{ .id }}
+            type: evm
+            endpoint: {{ .endpoint }}
+            rateLimitBudget: {{ .rateLimitBudget }}
+            evm:
+              chainId: 8453
+              {{- if .maxAvailableRecentBlocks }}
+              maxAvailableRecentBlocks: {{ .maxAvailableRecentBlocks }}
+              {{- end }}
+              getLogsMaxAllowedRange: {{ .getLogsMaxAllowedRange }}
+            failsafe:
+              timeout:
+                duration: 12s
+          {{- end }}
+          {{- range .Values.erpc.upstreams.optimism }}
+          - id: {{ .id }}
+            type: evm
+            endpoint: {{ .endpoint }}
+            rateLimitBudget: {{ .rateLimitBudget }}
+            evm:
+              chainId: 10
+              {{- if .maxAvailableRecentBlocks }}
+              maxAvailableRecentBlocks: {{ .maxAvailableRecentBlocks }}
+              {{- end }}
+              getLogsMaxAllowedRange: {{ .getLogsMaxAllowedRange }}
+            failsafe:
+              timeout:
+                duration: 12s
+          {{- end }}
+          {{- range .Values.erpc.upstreams.arbitrum }}
+          - id: {{ .id }}
+            type: evm
+            endpoint: {{ .endpoint }}
+            rateLimitBudget: {{ .rateLimitBudget }}
+            evm:
+              chainId: 42161
+              {{- if .maxAvailableRecentBlocks }}
+              maxAvailableRecentBlocks: {{ .maxAvailableRecentBlocks }}
+              {{- end }}
+              getLogsMaxAllowedRange: {{ .getLogsMaxAllowedRange }}
+            failsafe:
+              timeout:
+                duration: 12s
+          {{- end }}
+          {{- if .Values.smoke.anvil.enabled }}
+          - id: local-anvil-smoke-a
+            type: evm
+            endpoint: http://anvil-smoke-a:{{ .Values.smoke.anvil.service.port }}
+            rateLimitBudget: local-anvil-budget
+            evm:
+              chainId: {{ .Values.smoke.anvil.chainId }}
+            failsafe:
+              timeout:
+                duration: 10s
+          - id: local-anvil-smoke-b
+            type: evm
+            endpoint: http://anvil-smoke-b:{{ .Values.smoke.anvil.service.port }}
+            rateLimitBudget: local-anvil-budget
+            evm:
+              chainId: {{ .Values.smoke.anvil.chainId }}
+            failsafe:
+              timeout:
+                duration: 10s
+          {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: erpc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hpm-stack.componentLabels" (dict "root" . "component" "erpc") | nindent 4 }}
+spec:
+  replicas: {{ .Values.erpc.replicas }}
+  selector:
+    matchLabels:
+      {{- include "hpm-stack.selectorLabels" (dict "root" . "component" "erpc") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "hpm-stack.componentLabels" (dict "root" . "component" "erpc") | nindent 8 }}
+      annotations:
+        hpm.dev/erpc-config-sha256: {{ .Values.erpc | toJson | sha256sum | quote }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "hpm-stack.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: erpc
+          image: "{{ .Values.erpc.image.repository }}:{{ .Values.erpc.image.tag }}"
+          imagePullPolicy: {{ .Values.erpc.image.pullPolicy }}
+          command:
+            - /erpc-server
+          args:
+            - --config
+            - /etc/erpc/erpc.yaml
+            - --require-config
+            - start
+          ports:
+            - name: rpc
+              containerPort: {{ .Values.erpc.service.port }}
+              protocol: TCP
+            - name: metrics
+              containerPort: {{ .Values.erpc.service.metricsPort }}
+              protocol: TCP
+          securityContext:
+            {{- include "hpm-stack.containerSecurityContext" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.erpc.resources | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: erpc-config
+              mountPath: /etc/erpc
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: erpc-config
+          configMap:
+            name: erpc-config
+            defaultMode: 0444
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: erpc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hpm-stack.componentLabels" (dict "root" . "component" "erpc") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "hpm-stack.selectorLabels" (dict "root" . "component" "erpc") | nindent 4 }}
+  ports:
+    - name: rpc
+      port: {{ .Values.erpc.service.port }}
+      targetPort: rpc
+      protocol: TCP
+    - name: metrics
+      port: {{ .Values.erpc.service.metricsPort }}
+      targetPort: metrics
+      protocol: TCP

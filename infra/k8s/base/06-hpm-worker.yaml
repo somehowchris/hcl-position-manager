@@ -1,0 +1,134 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hpm-worker
+  namespace: hpm
+  labels:
+    app.kubernetes.io/name: hpm-worker
+    app.kubernetes.io/component: hpm-worker
+    app.kubernetes.io/instance: hpm
+    app.kubernetes.io/part-of: hpm-stack
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: hpm-stack-1.0.0
+    app.kubernetes.io/version: "1.0.0"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hpm-worker
+      app.kubernetes.io/instance: hpm
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: hpm-worker
+        app.kubernetes.io/component: hpm-worker
+        app.kubernetes.io/instance: hpm
+        app.kubernetes.io/part-of: hpm-stack
+        app.kubernetes.io/managed-by: Helm
+        helm.sh/chart: hpm-stack-1.0.0
+        app.kubernetes.io/version: "1.0.0"
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: hpm-worker
+          image: "ghcr.io/hcl-position-manager/hpm-api:1.0.0"
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              trap 'exit 0' TERM INT
+              echo "[hpm-worker] starting RPC-only pool indexer & router sync loop (chain=${HPM_WORKER_CHAIN}, interval=${HPM_SYNC_INTERVAL}s)"
+              while true; do
+                if curl -fsS --max-time 5 "http://hpm-api:8787/healthz" >/dev/null \
+                  && curl -fsS --max-time 5 "http://erpc:4001/metrics" >/dev/null; then
+                  if /app/hpm --workspace-root /app --data-dir /var/lib/hpm-worker --erpc-url "http://erpc:4000" index --chain "${HPM_WORKER_CHAIN}" --json; then
+                    echo "[hpm-worker] pool snapshot hydrated via eRPC"
+                  else
+                    echo "[hpm-worker] warn: live RPC hydration degraded; verifying local snapshot status" >&2
+                    /app/hpm --workspace-root /app --data-dir /var/lib/hpm-worker --erpc-url "http://erpc:4000" index --chain "${HPM_WORKER_CHAIN}" --status --json || true
+                  fi
+                  date -u +%s > /tmp/worker-healthy
+                else
+                  echo "[hpm-worker] waiting for hpm-api and erpc readiness..." >&2
+                  rm -f /tmp/worker-healthy
+                fi
+                sleep "${HPM_SYNC_INTERVAL}" &
+                wait $! || true
+              done
+          env:
+            - name: HPM_NON_INTERACTIVE
+              value: "1"
+            - name: HPM_WORKSPACE_ROOT
+              value: /app
+            - name: HPM_DATA_DIR
+              value: /var/lib/hpm-worker
+            - name: HPM_ERPC_URL
+              value: "http://erpc:4000"
+            - name: HPM_WORKER_CHAIN
+              value: "base"
+            - name: HPM_SYNC_INTERVAL
+              value: "60"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:4318"
+            - name: RUST_LOG
+              value: "info"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            limits:
+              cpu: 500m
+              memory: 256Mi
+            requests:
+              cpu: 50m
+              memory: 96Mi
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - test -f /tmp/worker-healthy
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - test -f /tmp/worker-healthy
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          volumeMounts:
+            - name: worker-data
+              mountPath: /var/lib/hpm-worker
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: worker-data
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi

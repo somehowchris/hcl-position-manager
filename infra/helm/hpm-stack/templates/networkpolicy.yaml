@@ -1,0 +1,415 @@
+{{- if .Values.networkPolicy.enabled }}
+# 1. Default-Deny ALL Ingress & Egress across the entire namespace (Zero-Trust Baseline)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hpm-stack.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+# 2. Cluster DNS Egress Only (kube-system CoreDNS UDP/TCP 53)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hpm-stack.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.dnsNamespace }}
+          podSelector:
+            matchLabels:
+              {{ .Values.networkPolicy.dnsPodLabelKey }}: {{ .Values.networkPolicy.dnsPodLabelValue }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+# 3. eRPC Gateway: ONLY pod permitted external HTTPS:443 RPC egress (kernel-enforced ADR-001)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: erpc-rpc-only
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hpm-stack.componentLabels" (dict "root" . "component" "erpc") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "hpm-stack.selectorLabels" (dict "root" . "component" "erpc") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hpm-api
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hpm-worker
+        {{- if .Values.smoke.enabled }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hpm-smoke
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.erpc.service.port }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hpm-worker
+        {{- if .Values.otelCollector.enabled }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+        {{- end }}
+        {{- if .Values.smoke.enabled }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hpm-smoke
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.erpc.service.metricsPort }}
+  {{- if or (gt (len .Values.erpc.egressAllowedCidrs) 0) .Values.smoke.anvil.enabled }}
+  egress:
+    {{- range .Values.erpc.egressAllowedCidrs }}
+    # Operator-pinned HTTPS JSON-RPC upstream CIDR ONLY (strictly no 0.0.0.0/0 default)
+    - to:
+        - ipBlock:
+            cidr: {{ . | quote }}
+      ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
+    {{- if .Values.smoke.anvil.enabled }}
+    # Two independent ephemeral in-cluster Anvil backends for genuine 2-of-2 Minikube E2E quorum
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - anvil-smoke-a
+                  - anvil-smoke-b
+      ports:
+        - protocol: TCP
+          port: {{ .Values.smoke.anvil.service.port }}
+    {{- end }}
+  {{- else }}
+  egress: []
+  {{- end }}
+---
+# 4. hpm-api: ZERO direct internet egress — strictly erpc:4000 + otel-collector:4317/4318 (+ anvil:8545 if enabled)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hpm-api-isolated
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hpm-stack.componentLabels" (dict "root" . "component" "hpm-api") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "hpm-stack.selectorLabels" (dict "root" . "component" "hpm-api") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hpm-web
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hpm-worker
+        {{- if .Values.otelCollector.enabled }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+        {{- end }}
+        {{- if .Values.smoke.enabled }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hpm-smoke
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.service.port }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: erpc
+      ports:
+        - protocol: TCP
+          port: {{ .Values.erpc.service.port }}
+    {{- if .Values.otelCollector.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: {{ .Values.otelCollector.service.grpcPort }}
+        - protocol: TCP
+          port: {{ .Values.otelCollector.service.httpPort }}
+    {{- end }}
+    {{- if .Values.smoke.anvil.enabled }}
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - anvil-smoke-a
+                  - anvil-smoke-b
+      ports:
+        - protocol: TCP
+          port: {{ .Values.smoke.anvil.service.port }}
+    {{- end }}
+---
+# 5. hpm-worker: ZERO ingress, ZERO direct internet egress — strictly erpc + hpm-api + otel-collector
+{{- if .Values.worker.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hpm-worker-isolated
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hpm-stack.componentLabels" (dict "root" . "component" "hpm-worker") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "hpm-stack.selectorLabels" (dict "root" . "component" "hpm-worker") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: erpc
+      ports:
+        - protocol: TCP
+          port: {{ .Values.erpc.service.port }}
+        - protocol: TCP
+          port: {{ .Values.erpc.service.metricsPort }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hpm-api
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.service.port }}
+    {{- if .Values.otelCollector.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: {{ .Values.otelCollector.service.grpcPort }}
+        - protocol: TCP
+          port: {{ .Values.otelCollector.service.httpPort }}
+    {{- end }}
+---
+{{- end }}
+# 6. hpm-web: ZERO direct internet or RPC egress — strictly hpm-api:8787
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hpm-web-isolated
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hpm-stack.componentLabels" (dict "root" . "component" "hpm-web") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "hpm-stack.selectorLabels" (dict "root" . "component" "hpm-web") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.ingressControllerNamespace }}
+        {{- if .Values.smoke.enabled }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hpm-smoke
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.web.service.port }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hpm-api
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.service.port }}
+{{- if .Values.otelCollector.enabled }}
+---
+# 7. otel-collector: internal OTLP ingress (4317/4318) + health (13133); zero external egress
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: otel-collector-isolated
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hpm-stack.componentLabels" (dict "root" . "component" "otel-collector") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "hpm-stack.selectorLabels" (dict "root" . "component" "otel-collector") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hpm-api
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hpm-worker
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: erpc
+      ports:
+        - protocol: TCP
+          port: {{ .Values.otelCollector.service.grpcPort }}
+        - protocol: TCP
+          port: {{ .Values.otelCollector.service.httpPort }}
+    {{- if .Values.smoke.enabled }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hpm-smoke
+      ports:
+        - protocol: TCP
+          port: {{ .Values.otelCollector.service.healthPort }}
+    {{- end }}
+  egress: []
+{{- end }}
+{{- if .Values.smoke.anvil.enabled }}
+---
+# 8. Dual Ephemeral Anvil Backends (anvil-smoke-a / anvil-smoke-b): internal JSON-RPC ingress (8545) only; zero external egress
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: anvil-smoke-isolated
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hpm-stack.componentLabels" (dict "root" . "component" "anvil-smoke") | nindent 4 }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values:
+          - anvil-smoke-a
+          - anvil-smoke-b
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: erpc
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hpm-api
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hpm-smoke
+      ports:
+        - protocol: TCP
+          port: {{ .Values.smoke.anvil.service.port }}
+  egress: []
+{{- end }}
+{{- if .Values.smoke.enabled }}
+---
+# 9. E2E Smoke Job: in-cluster service verification only; zero external internet egress
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hpm-smoke-isolated
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hpm-stack.componentLabels" (dict "root" . "component" "hpm-smoke") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "hpm-stack.selectorLabels" (dict "root" . "component" "hpm-smoke") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hpm-api
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.service.port }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hpm-web
+      ports:
+        - protocol: TCP
+          port: {{ .Values.web.service.port }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: erpc
+      ports:
+        - protocol: TCP
+          port: {{ .Values.erpc.service.port }}
+        - protocol: TCP
+          port: {{ .Values.erpc.service.metricsPort }}
+    {{- if .Values.otelCollector.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: {{ .Values.otelCollector.service.healthPort }}
+    {{- end }}
+    {{- if .Values.smoke.anvil.enabled }}
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - anvil-smoke-a
+                  - anvil-smoke-b
+      ports:
+        - protocol: TCP
+          port: {{ .Values.smoke.anvil.service.port }}
+    {{- end }}
+{{- end }}
+{{- end }}
