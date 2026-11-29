@@ -17,7 +17,7 @@ use alloy_primitives::{Address, B256, Bytes as AlloyBytes};
 use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_eth::TransactionReceipt;
 use bytes::Bytes;
-use hpm_bridge::{CrossChainSagaStore, SagaRecord};
+use hpm_bridge::{BoundarySubmissionClaim, CrossChainSagaStore, SagaRecord};
 use hpm_domain::{BoundaryId, Chain, ExecutionId};
 use hpm_execution_ir::LoweredBundle;
 use hpm_rpc::{ErpcClient, RpcError, build_strict_erpc_http_client};
@@ -377,13 +377,19 @@ impl Broadcaster {
     ///   LIVE against `CrossChainSagaStore` (`PostAsyncApproved`, unexpired, active claim,
     ///   `envelopes_authenticated == true`, exact bound tx hash) BEFORE receipt/nonce checks AND
     ///   again IMMEDIATELY BEFORE `eth_sendRawTransaction`!
-    /// - **Crash-Between-Journal-And-Bind Recovery (`R5-M1`)**: If a process crashed AFTER
-    ///   `reserve_bundle_nonces_and_journal_txs` committed and BEFORE
-    ///   `bind_submission_claim_envelopes` ran (dropping the in-memory `BoundarySubmissionClaim`),
+    /// - **Crash-Between-Journal-And-Bind Recovery (`R5-M1`, `R6-M1`, `R6-M2`)**: If a process
+    ///   crashed AFTER `reserve_bundle_nonces_and_journal_txs` committed and BEFORE
+    ///   `bind_submission_claims_envelopes_atomic` ran (dropping the in-memory
+    ///   `BoundarySubmissionClaim`), first checks `eth_getTransactionReceipt(entry.raw_tx_digest)`
+    ///   AND `eth_getTransactionCount(entry.sender)` BEFORE mutating any claim so a superseded
+    ///   nonce (`receipt.is_none() && onchain_nonce > entry.nonce`) fails closed WITHOUT binding
+    ///   the unbound claim (preventing stranded credit!). Only after confirming `receipt.is_none()`
+    ///   and `onchain_nonce <= entry.nonce` (and re-checking live expiry + no custody hold),
     ///   passing `recovery_bundle = Some(&bundle)` loads all `0..total_bundle_txs` `raw_eip2718`
-    ///   rows from `ExecutionJournal`, authenticates & binds the persisted live claim via
-    ///   [`CrossChainSagaStore::bind_persisted_claim_envelopes_for_recovery`], and submits cleanly
-    ///   (failing closed if `recovery_bundle` is `None` or fails cryptographic authentication!).
+    ///   rows from `ExecutionJournal`, atomically authenticates & binds ALL unbound persisted
+    ///   claims in ONE `redb` write transaction via
+    ///   [`CrossChainSagaStore::bind_persisted_claims_envelopes_for_recovery_atomic`], and submits
+    ///   cleanly (failing closed if `recovery_bundle` is `None` or fails authentication!).
     /// - Onchain receipt is absent and `onchain_nonce <= entry.nonce`.
     ///
     /// # Errors
@@ -408,19 +414,9 @@ impl Broadcaster {
         };
         validate_resumable_entry(&entry)?;
 
+        // Read-only pre-RPC deadline & live-claim verification (ZERO CrossChainSagaStore writes!).
         let pre_now = self.effective_now_unix_secs(caller_now_unix_secs)?;
         verify_entry_deadlines(&entry, pre_now)?;
-        self.bind_unbound_claims_for_recovery(
-            execution_id,
-            &entry,
-            saga_store,
-            recovery_bundle,
-            pre_now,
-        )?;
-        let binding_check = ClaimBindingCheck::RequireBoundTx {
-            tx_index,
-            expected_tx_hash: entry.raw_tx_digest,
-        };
         verify_persisted_claims_live(
             execution_id,
             entry.wave,
@@ -428,9 +424,11 @@ impl Broadcaster {
             &entry.boundary_claim_refs,
             saga_store,
             pre_now,
-            binding_check,
+            ClaimBindingCheck::AllowUnbound,
         )?;
 
+        // R6-M1: Check onchain receipt AND sender nonce BEFORE binding any unbound persisted claim
+        // so a nonce already consumed during the outage fails closed WITHOUT stranding credit!
         let rpc_client = self.tx_client_for(entry.chain)?;
         let maybe_receipt: Option<TransactionReceipt> = rpc_client
             .request("eth_getTransactionReceipt", (entry.raw_tx_digest,))
@@ -467,9 +465,22 @@ impl Broadcaster {
             });
         }
 
-        // Re-verify BOTH persisted deadlines AND live bound CrossChainSagaStore claims IMMEDIATELY BEFORE send!
+        // Re-verify persisted deadlines, atomically bind any unbound recovery claims across ALL
+        // required boundaries (`R6-M1` / `R6-M2`), and confirm live bound claims IMMEDIATELY BEFORE send!
         let send_now = self.effective_now_unix_secs(caller_now_unix_secs)?;
         verify_entry_deadlines(&entry, send_now)?;
+        self.bind_unbound_claims_for_recovery(
+            execution_id,
+            &entry,
+            saga_store,
+            recovery_bundle,
+            onchain_nonce,
+            send_now,
+        )?;
+        let binding_check = ClaimBindingCheck::RequireBoundTx {
+            tx_index,
+            expected_tx_hash: entry.raw_tx_digest,
+        };
         verify_persisted_claims_live(
             execution_id,
             entry.wave,
@@ -508,6 +519,7 @@ impl Broadcaster {
         entry: &JournalEntry,
         saga_store: Option<&CrossChainSagaStore>,
         recovery_bundle: Option<&LoweredBundle>,
+        onchain_nonce: u64,
         now_unix_secs: u64,
     ) -> Result<(), ExecError> {
         if entry.wave == 0
@@ -521,8 +533,8 @@ impl Broadcaster {
         if unbound_claims.is_empty() {
             return Ok(());
         }
+        let first_b = unbound_claims.first().map_or(BoundaryId(0), |c| c.boundary);
         let Some(bundle) = recovery_bundle else {
-            let first_b = unbound_claims.first().map_or(BoundaryId(0), |c| c.boundary);
             return Err(ExecError::InvalidBoundaryReservation {
                 boundary_id: first_b,
                 detail: Cow::Borrowed(
@@ -531,23 +543,25 @@ impl Broadcaster {
             });
         };
         let all_entries = self.journal.load_entries_for_execution(execution_id)?;
-        let all_raw_txs = collect_recovery_bundle_raw_txs(execution_id, entry, all_entries)?;
-        for target in unbound_claims {
-            store
-                .bind_persisted_claim_envelopes_for_recovery(
-                    target.saga,
-                    target.claim,
-                    bundle,
-                    &all_raw_txs,
-                    now_unix_secs,
-                )
-                .map_err(|_| ExecError::InvalidBoundaryReservation {
-                    boundary_id: target.boundary,
-                    detail: Cow::Borrowed(
-                        "recovery envelope authentication and binding failed against persisted submission claim",
-                    ),
-                })?;
-        }
+        let all_raw_txs =
+            collect_recovery_bundle_raw_txs(execution_id, entry, onchain_nonce, all_entries)?;
+        let batch_refs: Vec<(B256, B256)> = unbound_claims
+            .iter()
+            .map(|target| (target.saga, target.claim))
+            .collect();
+        store
+            .bind_persisted_claims_envelopes_for_recovery_atomic(
+                &batch_refs,
+                bundle,
+                &all_raw_txs,
+                now_unix_secs,
+            )
+            .map_err(|_| ExecError::InvalidBoundaryReservation {
+                boundary_id: first_b,
+                detail: Cow::Borrowed(
+                    "atomic recovery envelope authentication and binding failed against persisted submission claims",
+                ),
+            })?;
         Ok(())
     }
 
@@ -691,21 +705,15 @@ impl Broadcaster {
             .journal
             .reserve_bundle_nonces_and_journal_txs(ticket, reservations)?;
 
-        // Phase 2 (`R4-M1`): Cryptographically authenticate & bind ALL `0..N` signed envelopes onto
-        // EVERY active Wave 1+ submission claim AFTER all `0..N` journal rows are durably committed!
+        // Phase 2 (`R4-M1`, `R6-M2`): Cryptographically authenticate & bind ALL `0..N` signed
+        // envelopes onto EVERY required Wave 1+ submission claim in ONE atomic `redb` write
+        // transaction AFTER all `0..N` journal rows are durably committed!
         if let Some(saga_store) = auth.saga_store
-            && !auth.boundary_claims.is_empty()
+            && !auth.bundle.required_boundaries.is_empty()
         {
             let bind_now = self.effective_now_unix_secs(auth.now_unix_secs)?;
             ticket.verify_not_expired(bind_now)?;
-            for claim in auth.boundary_claims {
-                saga_store.bind_submission_claim_envelopes(
-                    claim,
-                    auth.bundle,
-                    &raw_vecs,
-                    bind_now,
-                )?;
-            }
+            bind_required_claims_atomic(saga_store, auth, &raw_vecs, bind_now)?;
         }
 
         let rpc_client = self.tx_client_for(ticket.chain())?;
@@ -1062,6 +1070,33 @@ fn validate_resumable_entry(entry: &JournalEntry) -> Result<(), ExecError> {
     Ok(())
 }
 
+fn bind_required_claims_atomic(
+    saga_store: &CrossChainSagaStore,
+    auth: &BroadcastAuthorization<'_>,
+    raw_vecs: &[Vec<u8>],
+    bind_now: u64,
+) -> Result<(), ExecError> {
+    let mut required_claims: Vec<&BoundarySubmissionClaim> =
+        Vec::with_capacity(auth.bundle.required_boundaries.len());
+    for &req_b in &auth.bundle.required_boundaries {
+        let Some(claim) = auth
+            .boundary_claims
+            .iter()
+            .find(|c| c.boundary_id() == req_b)
+        else {
+            return Err(ExecError::MissingBoundaryReservation { boundary_id: req_b });
+        };
+        required_claims.push(claim);
+    }
+    saga_store.bind_submission_claims_envelopes_atomic(
+        &required_claims,
+        auth.bundle,
+        raw_vecs,
+        bind_now,
+    )?;
+    Ok(())
+}
+
 struct UnboundRecoveryClaim {
     boundary: BoundaryId,
     saga: B256,
@@ -1152,6 +1187,7 @@ fn collect_unbound_recovery_claims<'a>(
 fn collect_recovery_bundle_raw_txs(
     execution_id: ExecutionId,
     anchor: &JournalEntry,
+    onchain_nonce: u64,
     entries: Vec<JournalEntry>,
 ) -> Result<Vec<Vec<u8>>, ExecError> {
     let expected_len = usize::try_from(anchor.total_bundle_txs).unwrap_or(0);
@@ -1182,6 +1218,15 @@ fn collect_recovery_bundle_raw_txs(
                 tx_index: row.tx_index,
                 detail: Cow::Borrowed(
                     "bundle journal entries are non-contiguous, non-pending, or inconsistent for crash-recovery claim binding",
+                ),
+            });
+        }
+        if onchain_nonce > row.nonce {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index: row.tx_index,
+                detail: Cow::Borrowed(
+                    "earlier bundle transaction nonce already surpassed onchain; refusing to bind unbound recovery claim",
                 ),
             });
         }

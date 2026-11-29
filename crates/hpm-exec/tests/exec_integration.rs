@@ -3544,6 +3544,461 @@ async fn r5_m5_replaced_legacy_row_rejected_atomically_with_zero_saga_mutation()
     .expect("concurrent race serialized atomically");
 }
 
+#[tokio::test]
+async fn r6_m1_consumed_nonce_before_recovery_bind_leaves_claim_unbound_and_recoverable() {
+    let dir = TempDir::new().expect("tempdir");
+    let journal_path = dir.path().join("r6_m1_journal.redb");
+    let bound_saga_path = dir.path().join("r6_m1_bound_saga.redb");
+    let crash_saga_path = dir.path().join("r6_m1_crash_saga.redb");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(53).expect("signer");
+    let now = 1_764_370_500;
+    let total_debit = 1_000_000_000_000_000u64;
+    let mut bundle = sample_two_tx_bundle(Chain::Base, signer.address(), 90, now + 120);
+    bundle.wave = 1;
+    bundle.required_boundaries = vec![BoundaryId(42)];
+    let (cert, att) =
+        simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+    let exec_id = bundle.compute_execution_id();
+
+    let saga_id = seed_crash_between_journal_and_bind(
+        &journal_path,
+        &bound_saga_path,
+        &crash_saga_path,
+        &url,
+        &state,
+        &signer,
+        &bundle,
+        &cert,
+        &att,
+        total_debit,
+        now,
+    )
+    .await
+    .expect("seed crash state");
+
+    // Another tx already consumed nonce 90 during the outage (`onchain_nonce = 91 > 90`, `receipt = None`)!
+    *state.onchain_nonce.lock().await = 91;
+    let sends_before = state.send_calls.load(Ordering::SeqCst);
+
+    let reopened_store =
+        CrossChainSagaStore::open(&crash_saga_path).expect("reopen unbound crash saga store");
+    let reopened_broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url).expect("erpc"),
+        ExecutionJournal::open(&journal_path).expect("reopen journal"),
+        BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now + 2))),
+    )
+    .expect("reopen broadcaster");
+
+    // 1. Resuming tx #0 (nonce 90 < 91) MUST fail closed BEFORE binding the unbound claim!
+    assert!(matches!(
+        reopened_broadcaster
+            .resume_pending_broadcast(exec_id, 0, Some(&reopened_store), Some(&bundle), now + 2)
+            .await,
+        Err(ExecError::JournalTransitionError { .. })
+    ));
+    // 2. Resuming tx #1 (nonce 91 == 91, but earlier pending tx #0 has nonce 90 < 91) MUST ALSO fail
+    //    closed WITHOUT binding the unbound claim!
+    assert!(matches!(
+        reopened_broadcaster
+            .resume_pending_broadcast(exec_id, 1, Some(&reopened_store), Some(&bundle), now + 2)
+            .await,
+        Err(ExecError::JournalTransitionError { .. })
+    ));
+    assert_eq!(
+        state.send_calls.load(Ordering::SeqCst),
+        sends_before,
+        "zero RPC sends when nonce already consumed"
+    );
+    let still_unbound = reopened_store
+        .load_active_submission_claim(saga_id)
+        .expect("load claim")
+        .expect("claim exists");
+    assert!(
+        still_unbound.bound_tx_hashes.is_empty() && !still_unbound.envelopes_authenticated,
+        "R6-M1: consumed nonce MUST leave previously unbound claim 100% unbound"
+    );
+
+    // 3. After expiry (now + 95 > now + 90), custody hold AND post-expiry re-approval/reacquisition
+    //    succeed cleanly with ZERO stranded credit!
+    let held = reopened_store
+        .enter_recoverable_custody_hold(saga_id, "nonce consumed during outage", now + 95)
+        .expect("expired unbound claim cleanly releases into RecoverableCustodyHold");
+    assert_eq!(held.state, SagaState::RecoverableCustodyHold);
+    assert!(
+        reopened_store
+            .load_active_submission_claim(saga_id)
+            .expect("load claim")
+            .is_none(),
+        "expired unbound claim cleared on custody hold"
+    );
+
+    let mut replacement = sample_two_tx_bundle(Chain::Base, signer.address(), 91, now + 300);
+    replacement.wave = 1;
+    replacement.required_boundaries = vec![BoundaryId(42)];
+    let (_repl_cert, repl_att) =
+        simulate_and_certify_wave_bundle(&replacement, AssetId::native(Chain::Base))
+            .expect("sim replacement");
+    let _ = reopened_store
+        .approve_post_async(ApprovePostAsyncRequest {
+            saga_id,
+            post_exec_id: repl_att.execution_id(),
+            spend_amt: U256::from(total_debit),
+            expires_at_unix_secs: now + 240,
+            now_unix_secs: now + 100,
+        })
+        .expect("re-approve replacement bundle from RecoverableCustodyHold");
+    let reacquired = reopened_store
+        .acquire_submission_claim(BoundaryId(42), &repl_att, now + 101)
+        .expect("reacquire fresh claim after nonce-consumed crash with zero stranded credit");
+    assert_eq!(
+        reacquired.reserved_for_execution_id(),
+        repl_att.execution_id()
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper confirming Across source receipt & destination arrival for a custom deposit_id"
+)]
+async fn confirm_custom_across_boundary(
+    store: &CrossChainSagaStore,
+    rpc_url: Url,
+    rpc_state: &MockRpcState,
+    saga_id: B256,
+    sender: Address,
+    deposit_id: u32,
+    dst_asset: AssetId,
+    delivered: u64,
+    now: u64,
+) -> Result<(), String> {
+    let src_tx_hash = B256::repeat_byte(0x46);
+    let src_blk_hash = *rpc_state.canonical_block_hash.lock().await;
+    rpc_state.receipts_by_tx.lock().await.insert(
+        src_tx_hash,
+        encode_across_v3_funds_deposited_receipt(
+            src_tx_hash,
+            src_blk_hash,
+            sender,
+            dst_asset,
+            deposit_id,
+            U256::from(delivered),
+        ),
+    );
+    let _ = store
+        .record_source_broadcasted(
+            saga_id,
+            SourceBroadcastRecord {
+                source_exec_id: ExecutionId(B256::repeat_byte(0xAC)),
+                approval_expires_at_unix_secs: now + 300,
+                source_nonce_lease_digest: B256::repeat_byte(0xBD),
+                source_tx_hash: src_tx_hash,
+                now_unix_secs: now.saturating_sub(15),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let mut eps = BTreeMap::new();
+    eps.insert(Chain::EthereumMainnet, rpc_url.clone());
+    eps.insert(Chain::Base, rpc_url);
+    let erpc = build_test_erpc_multi(eps).map_err(|e| e.to_string())?;
+    let verifier = ArrivalVerifier::new(&erpc);
+    let src_conf = verifier
+        .verify_source_tx_confirmation(store, saga_id, now.saturating_sub(10))
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = store
+        .record_source_confirmed(&src_conf)
+        .map_err(|e| e.to_string())?;
+    *rpc_state.logs.lock().await = vec![encode_across_v3_filled_relay_log(
+        src_blk_hash,
+        B256::repeat_byte(0xC2),
+        sender,
+        dst_asset,
+        deposit_id,
+        U256::from(delivered),
+    )];
+    let ArrivalCheckOutcome::Finalized(arrival) = verifier
+        .verify_arrival(
+            &ArrivalVerificationRequest {
+                src_chain: Chain::EthereumMainnet,
+                dst_chain: Chain::Base,
+                dst_asset,
+                recipient: sender,
+                min_amount_out: U256::from(1u64),
+                probe: ArrivalProtocolProbe::AcrossV3 {
+                    spoke_pool: ACROSS_V3_SPOKEPOOL_BASE,
+                    deposit_id: U256::from(deposit_id),
+                },
+            },
+            &ArrivalScanWindow {
+                from_block: 26_515_160,
+                to_block: 26_515_168,
+                policy: ConfirmationPolicy::Finalized,
+            },
+        )
+        .await
+        .map_err(|e| format!("verify_arrival: {e}"))?
+    else {
+        return Err("expected Finalized arrival".to_owned());
+    };
+    let _ = store
+        .finalize_and_reserve_credit(saga_id, &arrival, now.saturating_sub(5))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture adding a second independent boundary saga & claim into an existing CrossChainSagaStore"
+)]
+async fn add_second_boundary_claim_to_store(
+    store: &CrossChainSagaStore,
+    rpc_url: Url,
+    rpc_state: &MockRpcState,
+    sender: Address,
+    boundary_id: BoundaryId,
+    saga_id: B256,
+    deposit_id: u32,
+    attestation: &CertifiedWaveSpendAttestation,
+    dst_asset: AssetId,
+    delivered: u64,
+    approved_spend: u64,
+    now: u64,
+    approval_expires_at: u64,
+) -> Result<BoundarySubmissionClaim, String> {
+    let _ = store
+        .create_saga(CreateSagaRequest {
+            saga_id,
+            boundary_id,
+            protocol: BridgeProtocol::AcrossV3,
+            strategy: AsyncExecutionStrategy::ParallelPreAsync,
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            sender,
+            recipient: sender,
+            expected_src_emitter: ACROSS_V3_SPOKEPOOL_ETH,
+            expected_dst_asset: dst_asset,
+            expected_dst_emitter: ACROSS_V3_SPOKEPOOL_BASE,
+            expected_source_bridge_id: None,
+            amount_in: U256::from(delivered),
+            min_amount_out: U256::from(approved_spend),
+            fill_deadline_unix_secs: now + 3_600,
+            sla_timeout_unix_secs: now + 1_800,
+            now_unix_secs: now.saturating_sub(20),
+        })
+        .map_err(|e| e.to_string())?;
+    confirm_custom_across_boundary(
+        store, rpc_url, rpc_state, saga_id, sender, deposit_id, dst_asset, delivered, now,
+    )
+    .await?;
+    let _ = store
+        .approve_post_async(ApprovePostAsyncRequest {
+            saga_id,
+            post_exec_id: attestation.execution_id(),
+            spend_amt: U256::from(approved_spend),
+            expires_at_unix_secs: approval_expires_at,
+            now_unix_secs: now.saturating_sub(2),
+        })
+        .map_err(|e| e.to_string())?;
+    store
+        .acquire_submission_claim(boundary_id, attestation, now.saturating_sub(1))
+        .map_err(|e| e.to_string())
+}
+
+fn assert_atomic_batch_bind_aborts_cleanly_on_expired_second_boundary(
+    fx0: &Wave1Fixture,
+    saga1_id: B256,
+    claim1: &BoundarySubmissionClaim,
+    bundle: &LoweredBundle,
+    all_raw: &[Vec<u8>],
+    expired_now: u64,
+) -> Result<(), String> {
+    if fx0
+        .store
+        .bind_submission_claims_envelopes_atomic(
+            &[&fx0.claim, claim1],
+            bundle,
+            all_raw,
+            expired_now,
+        )
+        .is_ok()
+    {
+        return Err("expired boundary #1 must abort atomic batch bind".to_owned());
+    }
+    if fx0
+        .store
+        .bind_persisted_claims_envelopes_for_recovery_atomic(
+            &[
+                (fx0.saga_id, fx0.claim.claim_id()),
+                (saga1_id, claim1.claim_id()),
+            ],
+            bundle,
+            all_raw,
+            expired_now,
+        )
+        .is_ok()
+    {
+        return Err("expired boundary #1 must abort atomic recovery batch bind".to_owned());
+    }
+    let b0 = fx0
+        .store
+        .load_active_submission_claim(fx0.saga_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "missing boundary #0 claim".to_owned())?;
+    if !b0.bound_tx_hashes.is_empty() || b0.envelopes_authenticated {
+        return Err("R6-M2: atomic batch abort must leave boundary #0 100% unbound".to_owned());
+    }
+    Ok(())
+}
+
+fn assert_missing_second_boundary_backfill_leaves_b0_unbound(
+    journal: &ExecutionJournal,
+    fx0: &Wave1Fixture,
+    exec_id: ExecutionId,
+    all_raw: &[Vec<u8>],
+    bundle: &LoweredBundle,
+    cert: &SimulationCertificate,
+    now: u64,
+) -> Result<(), String> {
+    let err = journal
+        .backfill_legacy_broadcast_metadata(BackfillLegacyBroadcastRequest {
+            execution_id: exec_id,
+            tx_index: 1,
+            all_bundle_raw_eip2718: all_raw,
+            bundle,
+            certificate: cert,
+            expected_approval_digest: cert.approval_digest,
+            saga_store: Some(&fx0.store),
+            boundary_claims: std::slice::from_ref(&fx0.claim),
+            now_unix_secs: now + 5,
+        })
+        .err()
+        .ok_or_else(|| "missing second required boundary must fail closed".to_owned())?;
+    if !matches!(
+        err,
+        ExecError::MissingBoundaryReservation {
+            boundary_id: BoundaryId(43)
+        }
+    ) {
+        return Err(format!(
+            "expected MissingBoundaryReservation(43), got {err:?}"
+        ));
+    }
+    let b0 = fx0
+        .store
+        .load_active_submission_claim(fx0.saga_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "missing boundary #0 claim".to_owned())?;
+    if !b0.bound_tx_hashes.is_empty() || b0.envelopes_authenticated {
+        return Err(
+            "R6-M2: failed multi-boundary backfill must leave boundary #0 100% unbound".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn r6_m2_multi_boundary_legacy_backfill_and_batch_bind_leave_zero_partial_commits() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("r6_m2_journal.redb");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(55).expect("signer");
+    let now = 1_764_370_500;
+    let total_debit = 1_000_000_000_000_000u64;
+    let mut bundle = sample_two_tx_bundle(Chain::Base, signer.address(), 100, now + 120);
+    bundle.wave = 1;
+    bundle.required_boundaries = vec![BoundaryId(42), BoundaryId(43)];
+    let (cert, att) =
+        simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+    let exec_id = bundle.compute_execution_id();
+
+    let fx0 = setup_live_wave1_claim(
+        &dir.path().join("r6_m2_saga.redb"),
+        url.clone(),
+        &state,
+        signer.address(),
+        &att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 90,
+    )
+    .await
+    .expect("boundary 42 claim");
+    let blk = *state.canonical_block_hash.lock().await;
+    let (_, _, all_raw) =
+        seed_legacy_two_tx_wave1_rows(&db_path, &signer, &bundle, blk, now).expect("seed legacy");
+    let journal = ExecutionJournal::open(&db_path).expect("reopen journal");
+
+    // 1. Missing boundary #1 (BoundaryId(43)) fails closed leaving boundary #0 100% UNBOUND!
+    assert_missing_second_boundary_backfill_leaves_b0_unbound(
+        &journal, &fx0, exec_id, &all_raw, &bundle, &cert, now,
+    )
+    .expect("missing boundary #1 leaves boundary #0 unbound");
+
+    // 2. Boundary #1 expiring earlier (now + 10) aborts BOTH atomic batch binders at now + 15 with
+    //    ZERO partial commit to boundary #0!
+    let saga1_id = B256::repeat_byte(0x43);
+    let claim1 = add_second_boundary_claim_to_store(
+        &fx0.store,
+        url,
+        &state,
+        signer.address(),
+        BoundaryId(43),
+        saga1_id,
+        4343,
+        &att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 10,
+    )
+    .await
+    .expect("boundary 43 claim");
+    assert_atomic_batch_bind_aborts_cleanly_on_expired_second_boundary(
+        &fx0,
+        saga1_id,
+        &claim1,
+        &bundle,
+        &all_raw,
+        now + 15,
+    )
+    .expect("atomic batch aborts with zero partial commit");
+
+    // 3. When BOTH boundaries are live & valid (now + 5), multi-boundary backfill binds BOTH atomically!
+    let upgraded = journal
+        .backfill_legacy_broadcast_metadata(BackfillLegacyBroadcastRequest {
+            execution_id: exec_id,
+            tx_index: 1,
+            all_bundle_raw_eip2718: &all_raw,
+            bundle: &bundle,
+            certificate: &cert,
+            expected_approval_digest: cert.approval_digest,
+            saga_store: Some(&fx0.store),
+            boundary_claims: &[fx0.claim, claim1],
+            now_unix_secs: now + 5,
+        })
+        .expect("valid multi-boundary legacy backfill commits both claims atomically");
+    assert_eq!(upgraded.schema_version, CURRENT_JOURNAL_SCHEMA_VERSION);
+    for sid in [fx0.saga_id, saga1_id] {
+        let c = fx0
+            .store
+            .load_active_submission_claim(sid)
+            .expect("load bound")
+            .expect("exists");
+        assert!(c.envelopes_authenticated);
+        assert_eq!(c.bound_tx_hashes.len(), 2);
+    }
+}
+
 proptest! {
     #[test]
     fn prop_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection(
