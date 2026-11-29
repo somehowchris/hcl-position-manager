@@ -53,7 +53,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - name: Run Workspace Tests
+      - name: Run Workspace Tests (incl. examples/*.hcl strict check & plan)
         run: cargo nextest run --workspace --locked
 
   workspace-invariants:
@@ -73,6 +73,16 @@ jobs:
         run: cargo run --locked -p xtask -- verify-protocols
       - name: Enforce Allocation & Clone Budget (BL-112 / ADR-024)
         run: cargo run --locked -p xtask -- alloc-budget --fail-on-regression
+      - name: Verify Deterministic UI Fixtures & OpenAPI 3.1 Schema
+        run: |
+          set -euo pipefail
+          cargo run --locked -p xtask -- emit-ui-fixtures
+          git diff --exit-code -- fixtures/ui/
+          if [ -n "$(git status --porcelain -- fixtures/ui/)" ]; then
+            echo "ERROR: xtask emit-ui-fixtures produced untracked or drifted files under fixtures/ui/!" >&2
+            git status --short -- fixtures/ui/ >&2
+            exit 1
+          fi
       - name: Assert Zero Duplicate EVM Crates & Zero secp256k1/op-revm
         run: |
           set -euo pipefail
@@ -118,19 +128,36 @@ jobs:
         run: forge test -vvv
 
   palette-and-web-guards:
-    name: Glacier Ledger Palette & Web Quality Guards
+    name: Glacier Ledger Palette Math Guard (66/66 OKLCH)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
-      - name: Verify OKLCH/WCAG/CVD Palette Math
+      - name: Verify OKLCH/WCAG/CVD Palette Math (SPEC-10 & tokens.css)
         run: ./scripts/verify-palette.sh
-      - name: Web Lint & Typecheck (when apps/web exists)
-        if: hashFiles('apps/web/package.json') != ''
-        run: |
-          set -euo pipefail
-          npm --prefix apps/web ci
-          npx --prefix apps/web oxlint --deny-warnings apps/web/src
-          npm --prefix apps/web run typecheck
+
+  web-ci:
+    name: Glacier Ledger Next.js Web CI (Node 22)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Install Web Dependencies (npm ci)
+        run: npm ci
+      - name: Generate Next.js Route Types (next typegen)
+        run: npx next typegen
+      - name: Typecheck Next.js App (tsc --noEmit)
+        run: npm run typecheck
+      - name: Lint Web Sources (oxlint --deny-warnings)
+        run: npm run lint
+      - name: Production Build (next build)
+        run: npm run build
