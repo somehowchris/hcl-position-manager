@@ -1,10 +1,48 @@
-//! Local-eRPC log and multicall indexer maintaining `hpm-pool-state` snapshots and `redb` journals.
+//! Strictly RPC-only EVM Pool Indexer & Generalized Historical Reconstruction Engine
+//! (`SPEC-06 §4`, `SPEC-08 §3–§4`).
 //!
-//! Full implementation lands in Phase 3.
+//! Strictly enforces:
+//! - **100% RPC-ONLY via [`hpm_rpc::ErpcClient`] (`ADR-001`)**: zero third-party indexer HTTP APIs,
+//!   every live and archive read pinned to EIP-1898 `block_hash` (`requireCanonical: true`).
+//! - **100% General Arbitrary-Wallet Discovery & Historical Analytics (`ADR-010`)**: zero
+//!   hardcoded or special-cased benchmark addresses anywhere in the crate.
+//! - **Rust Engineering Constitution**: zero `dyn`, zero `Box` in hot paths, zero `unsafe`, zero
+//!   `f32`/`f64`, zero non-test `unwrap`/`expect`/`panic!`/`as`-casts, lock-free `scc::HashMap`
+//!   publication (zero `dashmap`, zero `.await` holding locks).
 
-use hpm_pool_state as _;
-use hpm_protocols as _;
-use hpm_rpc as _;
+pub mod abi_ext;
+pub mod delta_sync;
+pub mod discovery;
+pub mod error;
+pub mod history;
+pub mod hydration;
+pub mod store;
 
-/// Canonical schema version for indexer checkpoints.
+pub use delta_sync::{
+    DEFAULT_MAX_REORG_DEPTH, DeltaSyncConfig, DeltaSyncEngine, DeltaSyncReport,
+    ReorgRecoveryReport, delta_sync_topic0s,
+};
+pub use discovery::{
+    ClmmPositionObservation, DiscoveredInteraction, DiscoveredPosition, DiscoveredPositionKind,
+    InteractionDirection, LendingAccountObservation, PositionActivityStatus, WalletDiscoveryReport,
+    WalletDiscoveryRequest, discover_wallet_positions,
+};
+pub use error::IndexerError;
+pub use history::{
+    AssetBasePrice, CacheOrigin, CashflowDirection, CheckpointCacheMode, CheckpointCadence,
+    ExternalCashflowRecord, HistoricalBalanceEntry, HistoricalPricingTable,
+    TimestampBlockResolution, WalletHistoryCheckpoint, WalletHistoryReport, WalletHistoryRequest,
+    reconstruct_wallet_history, resolve_block_by_timestamp_cached, resolve_checkpoint_schedule,
+};
+pub use hydration::{
+    BytecodeCheckPolicy, HubTokenClass, HydrationConfig, HydrationReport, PoolSeed,
+    RejectedPoolRecord, TickHydrationMode, TokenSeed, compute_univ4_pool_id,
+    hydrate_latest_pool_snapshot, hydrate_pool_snapshot,
+};
+pub use store::{
+    AeroV2AuxDelta, CachedHeaderRecord, CachedTimestampBracket, ClmmTickNetAuxDelta,
+    Erc4626AuxDelta, IndexerStore, ReversibleAuxiliaryDelta,
+};
+
+/// Canonical schema version for indexer checkpoints and snapshots.
 pub const INDEXER_SCHEMA_VERSION: &str = hpm_domain::SCHEMA_VERSION;

@@ -1,0 +1,1504 @@
+//! Generalized RPC-Only Arbitrary-Wallet Position Discovery (`SPEC-08 §4.2`, `SPEC-05 §6`).
+//!
+//! Strictly enforces:
+//! - 100% general logic for ANY arbitrary EVM wallet address (`ADR-010`: ZERO hardcoded or
+//!   special-cased wallet addresses!).
+//! - 100% RPC-only via [`hpm_rpc::ErpcClient`] pinned to EIP-1898 `block_hash`
+//!   (`requireCanonical: true`) (`ADR-001`).
+//! - Honest [`hpm_domain::Known`] availability on every observation — reverted or unavailable
+//!   view probes produce [`Known::Unavailable`], NEVER silently zero-filled!
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
+use alloy_eips::BlockNumberOrTag;
+use alloy_primitives::{Address, B256, U256};
+use alloy_rpc_types_eth::Log;
+use alloy_sol_types::{SolCall, SolEvent};
+use hpm_domain::{Chain, Known, ProtocolId, UnavailableReason, YieldComponentKind};
+use hpm_protocols::abi::{
+    aave_v3 as aave_v3_abi, aave_v4 as aave_v4_abi, beefy_clm as beefy_clm_abi,
+    beefy_v7 as beefy_v7_abi, erc20 as erc20_abi, erc721 as erc721_abi, erc4626 as erc4626_abi,
+    makina as makina_abi, makina_sm as makina_sm_abi, moonwell as moonwell_abi,
+    pendle as pendle_abi, solidly_cl as solidly_cl_abi, solidly_v2 as solidly_v2_abi,
+    spectra as spectra_abi, tier2 as tier2_abi, uniswap_v3 as uni_v3_abi,
+};
+use hpm_protocols::discovery::{
+    DiscoveryProbeSpec, LogTopicFilterSpec, MulticallProbeCall, OwnerTopicSlot, ProbeKind,
+    build_chain_discovery_spec, probe_clmm_position, probe_erc20_balance,
+};
+use hpm_registry::ContractRegistry;
+use hpm_rpc::{
+    DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS, ErpcClient, LogScanRequest, MulticallFailurePolicy,
+    MulticallRequest, MulticallResult, RpcError, SnapshotHeader,
+};
+
+use crate::abi_ext::rewards_ext;
+use crate::error::IndexerError;
+use crate::store::IndexerStore;
+
+/// Economic direction of a wallet-scoped protocol event log.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 3-way cashflow/interaction direction ontology"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InteractionDirection {
+    /// Tokens or shares entering the wallet / supplied into protocol custody.
+    Inflow,
+    /// Tokens or shares leaving the wallet / withdrawn or repaid.
+    Outflow,
+    /// Protocol state event without direct directional cashflow classification.
+    Neutral,
+}
+
+/// Normalized chronological event log involving an arbitrary queried wallet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredInteraction {
+    /// Block height where the event was emitted.
+    pub block_number: u64,
+    /// Transaction hash containing the event (`B256::ZERO` if omitted by node).
+    pub tx_hash: B256,
+    /// Transaction index inside the block.
+    pub tx_index: u64,
+    /// Canonical log index inside the block.
+    pub log_index: u64,
+    /// Contract address that emitted the log.
+    pub emitter: Address,
+    /// Associated protocol family.
+    pub protocol: ProtocolId,
+    /// Static canonical event label (e.g. `"ERC20.Transfer"`, `"AaveV3.Supply"`).
+    pub event_name: &'static str,
+    /// Economic direction relative to the queried wallet.
+    pub direction: InteractionDirection,
+    /// Relevant token/reserve asset address (defaults to `emitter`).
+    pub asset: Address,
+    /// Raw token/asset amount decoded from the log (`U256::ZERO` for pure NFT events).
+    pub amount: U256,
+    /// Optional ERC-721 token ID (for CLMM NFPM `Transfer` events).
+    pub token_id: Option<U256>,
+}
+
+/// Classification of a reconstructed wallet position.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed taxonomy of discovered onchain wallet position archetypes"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DiscoveredPositionKind {
+    /// Fungible ERC-20 balance (including WETH, LSTs, and protocol receipt tokens).
+    TokenBalance,
+    /// ERC-4626 or auto-compounding vault share position (with PPS / valuation rate).
+    VaultShares,
+    /// Concentrated-liquidity ERC-721 NFT position (`UniV3` / `AeroCL` Slipstream).
+    ClmmNft,
+    /// Lending pool account summary (`AaveV2` / `AaveV3` / `AaveV4` / `Moonwell`).
+    LendingAccount,
+    /// Individual lending market supply/borrow/mToken position.
+    LendingMarket,
+    /// Solidly / Velodrome / Aerodrome gauge staked position + claimable rewards.
+    StakedGauge,
+    /// Yield tokenization market / Principal Token (`Pendle` / `Spectra`).
+    YieldToken,
+    /// `Makina` Machine vault or `SecurityModule` staked share position.
+    MakinaVault,
+    /// `Morpho Blue` isolated lending market position.
+    MorphoMarket,
+}
+
+/// Activity status of a discovered wallet position at the pinned snapshot block.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 3-state position activity classification avoiding bool flags"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PositionActivityStatus {
+    /// Non-zero balance, liquidity, collateral, debt, or claimable reward observed.
+    Active,
+    /// Wallet interacted with this contract historically, but current balance/liquidity is `0`.
+    HistoricalClosed,
+    /// Onchain probe reverted or archive state was unavailable — status cannot be assumed zero!
+    Unverified,
+}
+
+/// Decoded CLMM NFPM position detail (`UniV3` or `AeroCL` Slipstream).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClmmPositionObservation {
+    /// NFT `tokenId`.
+    pub token_id: U256,
+    /// Token 0 address.
+    pub token0: Address,
+    /// Token 1 address.
+    pub token1: Address,
+    /// Lower tick bound.
+    pub tick_lower: i32,
+    /// Upper tick bound.
+    pub tick_upper: i32,
+    /// Active position liquidity `L`.
+    pub liquidity: u128,
+    /// Uncollected token0 fees owed.
+    pub tokens_owed0: u128,
+    /// Uncollected token1 fees owed.
+    pub tokens_owed1: u128,
+}
+
+/// Decoded lending account health & collateral/debt summary (`AaveV2`/`AaveV3`/`AaveV4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LendingAccountObservation {
+    /// Total collateral value in protocol base oracle units.
+    pub total_collateral_base: U256,
+    /// Total debt value in protocol base oracle units.
+    pub total_debt_base: U256,
+    /// Available remaining borrow capacity (`U256::ZERO` if not reported).
+    pub available_borrows_base: U256,
+    /// Health factor scaled by `1e18` (`U256::MAX` when debt is zero).
+    pub health_factor_wad: U256,
+}
+
+/// Single reconstructed active or historical position for an arbitrary wallet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredPosition {
+    /// Owning protocol family.
+    pub protocol: ProtocolId,
+    /// Target contract address (token, vault, gauge, NFPM, lending pool, market).
+    pub contract: Address,
+    /// Position archetype.
+    pub kind: DiscoveredPositionKind,
+    /// Whether active, historically closed, or unverified due to reverted probe.
+    pub status: PositionActivityStatus,
+    /// Primary token/share/collateral quantity observed at the pinned block (`Known::Unavailable`
+    /// if the view call reverted — NEVER fabricated as zero!).
+    pub balance_or_shares: Known<U256>,
+    /// Optional debt balance observed at the pinned block.
+    pub debt_amount: Option<Known<U256>>,
+    /// Optional accrued/claimable incentive reward amount.
+    pub claimable_rewards: Option<Known<U256>>,
+    /// Optional share-to-underlying exchange rate scaled by `1e18` (`ERC-4626`, `Beefy`,
+    /// `wstETH`, `Moonwell`, `Curve`, `Spectra`).
+    pub exchange_rate_e18: Option<Known<U256>>,
+    /// Optional CLMM NFT position breakdown.
+    pub clmm_detail: Option<Known<ClmmPositionObservation>>,
+    /// Optional lending account summary.
+    pub lending_detail: Option<Known<LendingAccountObservation>>,
+    /// Yield/accounting attribution bucket.
+    pub yield_tag: YieldComponentKind,
+    /// Earliest block where this contract appeared in the scanned log range, if any.
+    pub first_seen_block: Option<u64>,
+    /// Latest block where this contract appeared in the scanned log range, if any.
+    pub last_seen_block: Option<u64>,
+}
+
+/// Input parameters for generalized arbitrary-wallet position discovery (`SPEC-08 §4.2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalletDiscoveryRequest {
+    /// Target EVM chain.
+    pub chain: Chain,
+    /// Arbitrary wallet address to inspect (must be non-zero).
+    pub owner: Address,
+    /// Inclusive starting block for `eth_getLogs` footprint scan.
+    pub from_block: u64,
+    /// Inclusive ending block for `eth_getLogs` footprint scan.
+    pub to_block: u64,
+    /// Optional already-pinned [`SnapshotHeader`] (defaults to fetching `to_block`).
+    pub snapshot_header: Option<SnapshotHeader>,
+    /// Optional protocol filter (empty = all protocols deployed on `chain`).
+    pub protocols: Vec<ProtocolId>,
+    /// Initial `eth_getLogs` chunk size in blocks.
+    pub initial_log_chunk_size: u64,
+    /// Optional additional ERC-20 / receipt contracts to probe alongside manifest + log footprint.
+    pub extra_tokens: Vec<Address>,
+}
+
+impl WalletDiscoveryRequest {
+    /// Creates a generalized discovery request covering ALL deployed protocols on `chain` across
+    /// `[from_block, to_block]`.
+    #[must_use]
+    pub const fn new(chain: Chain, owner: Address, from_block: u64, to_block: u64) -> Self {
+        Self {
+            chain,
+            owner,
+            from_block,
+            to_block,
+            snapshot_header: None,
+            protocols: Vec::new(),
+            initial_log_chunk_size: DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS,
+            extra_tokens: Vec::new(),
+        }
+    }
+}
+
+/// Result of generalized RPC-only arbitrary-wallet position discovery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalletDiscoveryReport {
+    /// Target chain.
+    pub chain: Chain,
+    /// Queried wallet address.
+    pub owner: Address,
+    /// Pinned EIP-1898 snapshot header at which all `Multicall3` probes executed.
+    pub header: SnapshotHeader,
+    /// Inclusive starting block scanned via `eth_getLogs`.
+    pub scanned_from_block: u64,
+    /// Inclusive ending block scanned via `eth_getLogs`.
+    pub scanned_to_block: u64,
+    /// Native gas-token balance at `header` (honest [`Known`] — never silent zero on failure).
+    pub native_balance: Known<U256>,
+    /// Reconstructed active, historical-closed, and unverified positions sorted deterministically.
+    pub positions: Vec<DiscoveredPosition>,
+    /// Chronological wallet-scoped interaction events extracted from `eth_getLogs`.
+    pub interactions: Vec<DiscoveredInteraction>,
+    /// Count of individual `Multicall3` probes that reverted or failed decoding.
+    pub failed_probe_count: usize,
+}
+
+/// Chronological ERC-721 transfer observation recorded during wallet log scanning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NftTransferRecord {
+    pub(crate) block_number: u64,
+    pub(crate) nfpm: Address,
+    pub(crate) protocol: ProtocolId,
+    pub(crate) token_id: U256,
+    pub(crate) held_after: bool,
+}
+
+/// Footprint extracted purely from adaptive chunked `eth_getLogs` for an arbitrary wallet.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WalletLogFootprint {
+    pub(crate) interactions: Vec<DiscoveredInteraction>,
+    /// Contracts touched by wallet logs mapped to `(protocol, first_block, last_block)`.
+    pub(crate) touched_contracts: BTreeMap<Address, (ProtocolId, u64, u64)>,
+    /// ERC-721 NFT positions `(nfpm_address, token_id) -> currently_held_by_owner`.
+    pub(crate) nft_holdings: BTreeMap<(Address, U256), (ProtocolId, bool, u64, u64)>,
+    /// Chronological ERC-721 transfer ledger enabling causal point-in-time slicing at any block.
+    pub(crate) nft_transfers: Vec<NftTransferRecord>,
+}
+
+impl WalletLogFootprint {
+    /// Returns a causal point-in-time slice of `touched_contracts` and `nft_holdings` containing
+    /// strictly log evidence observed at or before `max_block`.
+    pub(crate) fn at_block(&self, max_block: u64) -> Self {
+        let mut touched_contracts: BTreeMap<Address, (ProtocolId, u64, u64)> = BTreeMap::new();
+        for inter in &self.interactions {
+            if inter.block_number > max_block || inter.token_id.is_some() {
+                continue;
+            }
+            touched_contracts
+                .entry(inter.emitter)
+                .and_modify(|entry| {
+                    entry.1 = entry.1.min(inter.block_number);
+                    entry.2 = entry.2.max(inter.block_number);
+                })
+                .or_insert((inter.protocol, inter.block_number, inter.block_number));
+        }
+
+        let mut nft_holdings: BTreeMap<(Address, U256), (ProtocolId, bool, u64, u64)> =
+            BTreeMap::new();
+        for ev in &self.nft_transfers {
+            if ev.block_number > max_block {
+                continue;
+            }
+            nft_holdings
+                .entry((ev.nfpm, ev.token_id))
+                .and_modify(|entry| {
+                    entry.1 = ev.held_after;
+                    entry.2 = entry.2.min(ev.block_number);
+                    entry.3 = entry.3.max(ev.block_number);
+                })
+                .or_insert((ev.protocol, ev.held_after, ev.block_number, ev.block_number));
+        }
+
+        Self {
+            interactions: Vec::new(),
+            touched_contracts,
+            nft_holdings,
+            nft_transfers: Vec::new(),
+        }
+    }
+}
+
+/// Runs generalized, 100% RPC-only arbitrary-wallet position discovery across Top-50 protocols
+/// (`SPEC-08 §4.2–4.3`, `SPEC-05 §6`).
+///
+/// Consumes [`build_chain_discovery_spec`], executes adaptive chunked `eth_getLogs` (`Transfer`
+/// to/from wallet + protocol `Deposit`/`Withdraw`/`Mint`/`Burn`/`Supply`/`Borrow`/`Repay`/`Claim`
+/// topic0s), and executes batched EIP-1898-pinned `Multicall3.aggregate3` probes to reconstruct
+/// active and historical positions with honest [`Known`] availability.
+///
+/// # Errors
+///
+/// Returns [`IndexerError`] on invalid inputs (`owner == Address::ZERO`, `from_block > to_block`),
+/// transport failures, or EIP-1898 canonicality errors.
+pub async fn discover_wallet_positions(
+    client: &ErpcClient,
+    registry: &ContractRegistry,
+    store: Option<&IndexerStore>,
+    req: &WalletDiscoveryRequest,
+) -> Result<WalletDiscoveryReport, IndexerError> {
+    if req.owner == Address::ZERO {
+        return Err(IndexerError::InvalidInput(Cow::Borrowed(
+            "discovery owner address must be non-zero",
+        )));
+    }
+    if req.from_block > req.to_block {
+        return Err(IndexerError::InvalidInput(Cow::Borrowed(
+            "discovery from_block must be <= to_block",
+        )));
+    }
+
+    let spec = build_chain_discovery_spec(registry, req.chain, req.owner, &req.protocols)?;
+    let header = match req.snapshot_header {
+        Some(hdr) => {
+            if hdr.chain != req.chain {
+                return Err(IndexerError::InvalidInput(Cow::Borrowed(
+                    "snapshot_header chain disagrees with WalletDiscoveryRequest chain",
+                )));
+            }
+            hdr
+        }
+        None => {
+            client
+                .fetch_snapshot_header(req.chain, BlockNumberOrTag::Number(req.to_block))
+                .await?
+        }
+    };
+
+    let footprint = scan_wallet_log_footprint(
+        client,
+        registry,
+        store,
+        &spec,
+        req.from_block,
+        req.to_block,
+        req.initial_log_chunk_size.max(1),
+    )
+    .await?;
+
+    let (native_balance, positions, failed_probe_count) = if header.block_number < req.to_block {
+        let sliced = footprint.at_block(header.block_number);
+        execute_pinned_discovery_probes(client, &header, &spec, &sliced, &req.extra_tokens).await?
+    } else {
+        execute_pinned_discovery_probes(client, &header, &spec, &footprint, &req.extra_tokens)
+            .await?
+    };
+
+    Ok(WalletDiscoveryReport {
+        chain: req.chain,
+        owner: req.owner,
+        header,
+        scanned_from_block: req.from_block,
+        scanned_to_block: req.to_block,
+        native_balance,
+        positions,
+        interactions: footprint.interactions,
+        failed_probe_count,
+    })
+}
+
+/// Scans adaptive chunked `eth_getLogs` for an arbitrary wallet across `[from_block, to_block]`
+/// using all wallet-indexed `topic0` filters from [`DiscoveryProbeSpec`] plus claim/withdraw/burn
+/// lifecycle events.
+#[expect(
+    clippy::too_many_lines,
+    reason = "partitions topic filters by owner slot, deduplicates chunked eth_getLogs, updates watermarks, and builds footprint"
+)]
+pub(crate) async fn scan_wallet_log_footprint(
+    client: &ErpcClient,
+    registry: &ContractRegistry,
+    store: Option<&IndexerStore>,
+    spec: &DiscoveryProbeSpec,
+    from_block: u64,
+    to_block: u64,
+    initial_chunk_size: u64,
+) -> Result<WalletLogFootprint, IndexerError> {
+    let mut filters = spec.log_filters.clone();
+    append_extra_wallet_log_filters(&mut filters);
+
+    let owner_topic = B256::left_padding_from(spec.owner.as_slice());
+
+    // Group wallet-scoped filters by indexed owner topic slot so every eth_getLogs request is
+    // strictly scoped to `spec.owner` (zero unbounded global scans!).
+    let mut topic1_list = Vec::new();
+    let mut topic2_list = Vec::new();
+    let mut topic3_list = Vec::new();
+    let mut t1_or_t2_list = Vec::new();
+    let mut filter_lookup: BTreeMap<B256, (ProtocolId, &'static str)> = BTreeMap::new();
+
+    for f in &filters {
+        filter_lookup
+            .entry(f.topic0)
+            .or_insert((f.protocol, f.event_name));
+        match f.owner_slot {
+            OwnerTopicSlot::Topic1 => push_unique(&mut topic1_list, f.topic0),
+            OwnerTopicSlot::Topic2 => push_unique(&mut topic2_list, f.topic0),
+            OwnerTopicSlot::Topic3 => push_unique(&mut topic3_list, f.topic0),
+            OwnerTopicSlot::Topic1OrTopic2 => push_unique(&mut t1_or_t2_list, f.topic0),
+            OwnerTopicSlot::GlobalFactory => {}
+        }
+    }
+
+    // Build deterministic list of scoped LogScanRequests.
+    let mut scan_batches: Vec<LogScanRequest> = Vec::with_capacity(5);
+    if !t1_or_t2_list.is_empty() {
+        let mut outbound = LogScanRequest::new(spec.chain, from_block, to_block);
+        outbound.initial_chunk_size = initial_chunk_size;
+        outbound.topics[0] = Some(t1_or_t2_list.clone());
+        outbound.topics[1] = Some(vec![owner_topic]);
+        scan_batches.push(outbound);
+
+        let mut inbound = LogScanRequest::new(spec.chain, from_block, to_block);
+        inbound.initial_chunk_size = initial_chunk_size;
+        inbound.topics[0] = Some(t1_or_t2_list);
+        inbound.topics[2] = Some(vec![owner_topic]);
+        scan_batches.push(inbound);
+    }
+    if !topic1_list.is_empty() {
+        let mut req = LogScanRequest::new(spec.chain, from_block, to_block);
+        req.initial_chunk_size = initial_chunk_size;
+        req.topics[0] = Some(topic1_list);
+        req.topics[1] = Some(vec![owner_topic]);
+        scan_batches.push(req);
+    }
+    if !topic2_list.is_empty() {
+        let mut req = LogScanRequest::new(spec.chain, from_block, to_block);
+        req.initial_chunk_size = initial_chunk_size;
+        req.topics[0] = Some(topic2_list);
+        req.topics[2] = Some(vec![owner_topic]);
+        scan_batches.push(req);
+    }
+    if !topic3_list.is_empty() {
+        let mut req = LogScanRequest::new(spec.chain, from_block, to_block);
+        req.initial_chunk_size = initial_chunk_size;
+        req.topics[0] = Some(topic3_list);
+        req.topics[3] = Some(vec![owner_topic]);
+        scan_batches.push(req);
+    }
+
+    // Deduplicate logs across overlapping topic scans by (block, tx_idx, log_idx).
+    let mut deduped: BTreeMap<(u64, u64, u64), Log> = BTreeMap::new();
+    for scan in &scan_batches {
+        let logs = client.get_logs_adaptive(scan).await?;
+        for log in logs {
+            if log.removed {
+                continue;
+            }
+            let key = (
+                log.block_number.unwrap_or(0),
+                log.transaction_index.unwrap_or(0),
+                log.log_index.unwrap_or(0),
+            );
+            deduped.entry(key).or_insert(log);
+        }
+    }
+
+    // Persist resumable watermark in redb when store is provided.
+    if let Some(st) = store {
+        let topic_hash = compute_topic_set_hash(&filters);
+        let prev = st.get_log_watermark(spec.chain, spec.owner, topic_hash)?;
+        if prev.is_none_or(|p| to_block > p) {
+            st.set_log_watermark(spec.chain, spec.owner, topic_hash, to_block)?;
+        }
+    }
+
+    let mut footprint = WalletLogFootprint::default();
+    let chain_id = spec.chain.chain_id();
+
+    for ((blk, tx_idx, log_idx), log) in deduped {
+        let emitter = log.address();
+        let Some(&topic0) = log.topics().first() else {
+            continue;
+        };
+        let protocol = registry
+            .get_by_address(chain_id, emitter)
+            .and_then(|vc| {
+                hpm_protocols::protocol_from_manifest_fields(
+                    &vc.protocol,
+                    &vc.version,
+                    vc.archetype,
+                )
+            })
+            .or_else(|| filter_lookup.get(&topic0).map(|&(p, _)| p))
+            .unwrap_or(ProtocolId::Weth);
+        let event_name = filter_lookup
+            .get(&topic0)
+            .map_or("UnknownEvent", |&(_, name)| name);
+
+        let interaction = decode_wallet_interaction(
+            spec.owner, blk, tx_idx, log_idx, emitter, protocol, event_name, &log,
+        );
+
+        // Track NFT holdings if ERC-721 Transfer (4 topics: sig, from, to, tokenId).
+        if topic0 == erc721_abi::Transfer::SIGNATURE_HASH
+            && log.topics().len() == 4
+            && let Some(token_id) = interaction.token_id
+        {
+            let to_addr = topic_to_address(log.topics().get(2).copied());
+            // Self-transfer (`from == owner && to == owner`) leaves the NFT held by `spec.owner`!
+            let held_now = to_addr == Some(spec.owner);
+            footprint.nft_transfers.push(NftTransferRecord {
+                block_number: blk,
+                nfpm: emitter,
+                protocol,
+                token_id,
+                held_after: held_now,
+            });
+            footprint
+                .nft_holdings
+                .entry((emitter, token_id))
+                .and_modify(|entry| {
+                    entry.1 = held_now;
+                    entry.2 = entry.2.min(blk);
+                    entry.3 = entry.3.max(blk);
+                })
+                .or_insert((protocol, held_now, blk, blk));
+        } else {
+            footprint
+                .touched_contracts
+                .entry(emitter)
+                .and_modify(|entry| {
+                    entry.1 = entry.1.min(blk);
+                    entry.2 = entry.2.max(blk);
+                })
+                .or_insert((protocol, blk, blk));
+        }
+
+        footprint.interactions.push(interaction);
+    }
+
+    Ok(footprint)
+}
+
+/// Executes batched EIP-1898-pinned `Multicall3` probes + `eth_getBalance` for `spec.owner` at
+/// `header`, expanding manifest probes with log-discovered contracts and CLMM NFTs.
+#[expect(
+    clippy::too_many_lines,
+    reason = "merges manifest probes with log-discovered tokens/NFTs, enforces transferred-out NFT guard, and decodes every ProbeKind"
+)]
+pub(crate) async fn execute_pinned_discovery_probes(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    spec: &DiscoveryProbeSpec,
+    footprint: &WalletLogFootprint,
+    extra_tokens: &[Address],
+) -> Result<(Known<U256>, Vec<DiscoveredPosition>, usize), IndexerError> {
+    // 1. Fetch native gas balance pinned to `header` (honest Known on failure!).
+    let native_balance = match client.get_balance_pinned(header, spec.owner).await {
+        Ok(bal) => Known::Known(bal),
+        Err(err) => Known::Unavailable(classify_rpc_unavailable(&err)),
+    };
+
+    // 2. Combine manifest probes + log-discovered ERC-20/vault contracts + extra tokens + NFTs.
+    let mut probes: Vec<MulticallProbeCall> = Vec::with_capacity(
+        spec.multicall_probes
+            .len()
+            .saturating_add(footprint.touched_contracts.len())
+            .saturating_add(extra_tokens.len())
+            .saturating_add(footprint.nft_holdings.len()),
+    );
+    let mut probed_erc20: BTreeSet<Address> = BTreeSet::new();
+
+    for p in &spec.multicall_probes {
+        if p.kind == ProbeKind::Erc20BalanceOf {
+            probed_erc20.insert(p.target);
+        }
+        probes.push(p.clone());
+    }
+
+    for (&contract, &(protocol, _, _)) in &footprint.touched_contracts {
+        if probed_erc20.insert(contract) {
+            probes.push(probe_erc20_balance(protocol, contract, spec.owner));
+        }
+    }
+
+    for &tok in extra_tokens {
+        if tok != Address::ZERO && probed_erc20.insert(tok) {
+            probes.push(probe_erc20_balance(ProtocolId::Weth, tok, spec.owner));
+        }
+    }
+
+    let mut nft_probe_token_ids: BTreeMap<usize, U256> = BTreeMap::new();
+    let mut closed_nfts: Vec<DiscoveredPosition> = Vec::new();
+    for (&(nfpm, token_id), &(protocol, held_now, first_seen, last_seen)) in &footprint.nft_holdings
+    {
+        if held_now {
+            let probe_idx = probes.len();
+            nft_probe_token_ids.insert(probe_idx, token_id);
+            probes.push(probe_clmm_position(protocol, nfpm, token_id));
+        } else {
+            // NFT was transferred out before `header` — do NOT attribute the new owner's live
+            // liquidity to `spec.owner`! Record cleanly as `HistoricalClosed`.
+            closed_nfts.push(DiscoveredPosition {
+                protocol,
+                contract: nfpm,
+                kind: DiscoveredPositionKind::ClmmNft,
+                status: PositionActivityStatus::HistoricalClosed,
+                balance_or_shares: Known::Known(U256::ZERO),
+                debt_amount: None,
+                claimable_rewards: None,
+                exchange_rate_e18: None,
+                clmm_detail: None,
+                lending_detail: None,
+                yield_tag: YieldComponentKind::SwapFees,
+                first_seen_block: Some(first_seen),
+                last_seen_block: Some(last_seen),
+            });
+        }
+    }
+
+    if probes.is_empty() {
+        return Ok((native_balance, closed_nfts, 0));
+    }
+
+    let mc_requests: Vec<MulticallRequest> = probes
+        .iter()
+        .map(|p| MulticallRequest {
+            target: p.target,
+            call_data: bytes::Bytes::clone(&p.calldata),
+            failure_policy: if p.allow_failure {
+                MulticallFailurePolicy::AllowIndividualFailure
+            } else {
+                MulticallFailurePolicy::RevertOnFailure
+            },
+        })
+        .collect();
+
+    let results = match client.multicall3_pinned(header, &mc_requests).await {
+        Ok(res) => res,
+        Err(err) => {
+            // Whole-batch failure (e.g., archive state unavailable at historical block):
+            // return honest Known::Unavailable for every tracked position instead of fabricating 0!
+            let reason = classify_rpc_unavailable(&err);
+            let unavailable_positions =
+                build_unavailable_positions(&probes, footprint, &reason, &nft_probe_token_ids);
+            return Ok((native_balance, unavailable_positions, probes.len()));
+        }
+    };
+
+    // 3. Aggregate decoded probe results per (contract, optional_token_id) key.
+    let mut acc_map: BTreeMap<(Address, Option<U256>), PositionAccumulator> = BTreeMap::new();
+    let mut failed_probe_count: usize = 0;
+
+    for (idx, (probe, res)) in probes.iter().zip(results.iter()).enumerate() {
+        let token_id_opt = nft_probe_token_ids.get(&idx).copied();
+        let seen_bounds = token_id_opt.map_or_else(
+            || {
+                footprint
+                    .touched_contracts
+                    .get(&probe.target)
+                    .map(|&(_, first, last)| (first, last))
+            },
+            |tid| {
+                footprint
+                    .nft_holdings
+                    .get(&(probe.target, tid))
+                    .map(|&(_, _, first, last)| (first, last))
+            },
+        );
+
+        let acc = acc_map
+            .entry((probe.target, token_id_opt))
+            .or_insert_with(|| PositionAccumulator::new(probe, seen_bounds));
+
+        if !res.succeeded {
+            failed_probe_count = failed_probe_count.saturating_add(1);
+            acc.record_failure(probe.kind);
+            continue;
+        }
+
+        if !decode_probe_result(probe, res, token_id_opt, acc) {
+            failed_probe_count = failed_probe_count.saturating_add(1);
+            acc.record_failure(probe.kind);
+        }
+    }
+
+    // 4. Finalize positions: emit active positions, historically touched closed positions, and
+    //    unverified positions (omitting manifest-only contracts with verified zero balance and zero
+    //    historical interactions).
+    let mut positions = Vec::with_capacity(acc_map.len().saturating_add(closed_nfts.len()));
+    for acc in acc_map.into_values() {
+        if let Some(pos) = acc.finalize() {
+            positions.push(pos);
+        }
+    }
+    positions.extend(closed_nfts);
+
+    Ok((native_balance, positions, failed_probe_count))
+}
+
+/// Classifies an [`RpcError`] into the most honest [`UnavailableReason`] (never silent zero).
+#[must_use]
+pub(crate) fn classify_rpc_unavailable(err: &RpcError) -> UnavailableReason {
+    match err {
+        RpcError::BlockNotFound { .. } => UnavailableReason::ArchiveUnavailable,
+        RpcError::RpcCallFailed { detail, .. } => {
+            let lower = detail.to_ascii_lowercase();
+            if lower.contains("missing trie node")
+                || lower.contains("pruned")
+                || lower.contains("archive")
+                || lower.contains("state not available")
+                || lower.contains("historical state")
+                || lower.contains("header not found")
+            {
+                UnavailableReason::ArchiveUnavailable
+            } else if lower.contains("revert") || lower.contains("execution reverted") {
+                UnavailableReason::ViewCallReverted
+            } else {
+                UnavailableReason::RpcTimeout
+            }
+        }
+        _ => UnavailableReason::RpcTimeout,
+    }
+}
+
+struct PositionAccumulator {
+    protocol: ProtocolId,
+    contract: Address,
+    kind: DiscoveredPositionKind,
+    yield_tag: YieldComponentKind,
+    balance_or_shares: Option<Known<U256>>,
+    debt_amount: Option<Known<U256>>,
+    claimable_rewards: Option<Known<U256>>,
+    exchange_rate_e18: Option<Known<U256>>,
+    vault_total_assets: Option<U256>,
+    vault_total_supply: Option<U256>,
+    clmm_detail: Option<Known<ClmmPositionObservation>>,
+    lending_detail: Option<Known<LendingAccountObservation>>,
+    first_seen_block: Option<u64>,
+    last_seen_block: Option<u64>,
+    had_primary_failure: bool,
+}
+
+impl PositionAccumulator {
+    fn new(probe: &MulticallProbeCall, seen_bounds: Option<(u64, u64)>) -> Self {
+        let kind = default_kind_for_probe(probe.kind);
+        Self {
+            protocol: probe.protocol,
+            contract: probe.target,
+            kind,
+            yield_tag: probe.yield_tag,
+            balance_or_shares: None,
+            debt_amount: None,
+            claimable_rewards: None,
+            exchange_rate_e18: None,
+            vault_total_assets: None,
+            vault_total_supply: None,
+            clmm_detail: None,
+            lending_detail: None,
+            first_seen_block: seen_bounds.map(|b| b.0),
+            last_seen_block: seen_bounds.map(|b| b.1),
+            had_primary_failure: false,
+        }
+    }
+
+    const fn record_failure(&mut self, probe_kind: ProbeKind) {
+        let unavail = Known::Unavailable(UnavailableReason::ViewCallReverted);
+        match probe_kind {
+            ProbeKind::Erc20BalanceOf | ProbeKind::Erc721BalanceOf => {
+                self.balance_or_shares = Some(unavail);
+                self.had_primary_failure = true;
+            }
+            ProbeKind::ClmmPositionByTokenId => {
+                self.kind = DiscoveredPositionKind::ClmmNft;
+                self.clmm_detail = Some(Known::Unavailable(UnavailableReason::ViewCallReverted));
+                self.balance_or_shares = Some(unavail);
+                self.had_primary_failure = true;
+            }
+            ProbeKind::AaveAccountData | ProbeKind::AaveV4SpokeAccountData => {
+                self.kind = DiscoveredPositionKind::LendingAccount;
+                self.lending_detail = Some(Known::Unavailable(UnavailableReason::ViewCallReverted));
+                self.balance_or_shares = Some(unavail);
+                self.had_primary_failure = true;
+            }
+            ProbeKind::GaugePositionAndRewards => {
+                self.kind = DiscoveredPositionKind::StakedGauge;
+                self.claimable_rewards = Some(unavail);
+            }
+            ProbeKind::Erc4626Valuation
+            | ProbeKind::BeefyPricePerFullShare
+            | ProbeKind::LiquidStakingExchangeRate
+            | ProbeKind::CurveVirtualPrice
+                if self.exchange_rate_e18.is_none() =>
+            {
+                self.exchange_rate_e18 = Some(unavail);
+            }
+            _ => {}
+        }
+    }
+
+    fn finalize(mut self) -> Option<DiscoveredPosition> {
+        // Compute ERC-4626 PPS = totalAssets * 1e18 / totalSupply if both were observed.
+        if self.exchange_rate_e18.is_none()
+            && let (Some(assets), Some(supply)) = (self.vault_total_assets, self.vault_total_supply)
+            && !supply.is_zero()
+        {
+            let wad = U256::from(1_000_000_000_000_000_000u128);
+            if let Some(rate) = assets.checked_mul(wad).and_then(|p| p.checked_div(supply)) {
+                self.exchange_rate_e18 = Some(Known::Known(rate));
+            }
+        }
+
+        let balance = self.balance_or_shares.unwrap_or(Known::Known(U256::ZERO));
+        let has_nonzero_balance = matches!(balance, Known::Known(v) if !v.is_zero());
+        let has_nonzero_debt = matches!(self.debt_amount, Some(Known::Known(v)) if !v.is_zero());
+        let has_nonzero_rewards =
+            matches!(self.claimable_rewards, Some(Known::Known(v)) if !v.is_zero());
+        let has_nonzero_clmm = matches!(
+            self.clmm_detail,
+            Some(Known::Known(c)) if c.liquidity > 0 || c.tokens_owed0 > 0 || c.tokens_owed1 > 0
+        );
+        let has_nonzero_lending = matches!(
+            self.lending_detail,
+            Some(Known::Known(l)) if !l.total_collateral_base.is_zero() || !l.total_debt_base.is_zero()
+        );
+
+        let is_active = has_nonzero_balance
+            || has_nonzero_debt
+            || has_nonzero_rewards
+            || has_nonzero_clmm
+            || has_nonzero_lending;
+        let seen_historically = self.first_seen_block.is_some();
+
+        let status = if is_active {
+            PositionActivityStatus::Active
+        } else if self.had_primary_failure || !matches!(balance, Known::Known(_)) {
+            PositionActivityStatus::Unverified
+        } else if seen_historically {
+            PositionActivityStatus::HistoricalClosed
+        } else {
+            // Untouched manifest contract with verified zero balance/debt/rewards -> omit noise.
+            return None;
+        };
+
+        Some(DiscoveredPosition {
+            protocol: self.protocol,
+            contract: self.contract,
+            kind: self.kind,
+            status,
+            balance_or_shares: balance,
+            debt_amount: self.debt_amount,
+            claimable_rewards: self.claimable_rewards,
+            exchange_rate_e18: self.exchange_rate_e18,
+            clmm_detail: self.clmm_detail,
+            lending_detail: self.lending_detail,
+            yield_tag: self.yield_tag,
+            first_seen_block: self.first_seen_block,
+            last_seen_block: self.last_seen_block,
+        })
+    }
+}
+
+const fn default_kind_for_probe(kind: ProbeKind) -> DiscoveredPositionKind {
+    match kind {
+        ProbeKind::Erc20BalanceOf
+        | ProbeKind::LiquidStakingExchangeRate
+        | ProbeKind::CurveVirtualPrice
+        | ProbeKind::FactoryEnumeration => DiscoveredPositionKind::TokenBalance,
+        ProbeKind::Erc4626Valuation
+        | ProbeKind::BeefyPricePerFullShare
+        | ProbeKind::BeefyClmPreviewWithdraw => DiscoveredPositionKind::VaultShares,
+        ProbeKind::Erc721BalanceOf
+        | ProbeKind::ClmmPositionByTokenId
+        | ProbeKind::UniV4PoolState
+        | ProbeKind::UniV4PositionInfo => DiscoveredPositionKind::ClmmNft,
+        ProbeKind::AaveAccountData
+        | ProbeKind::AaveV4SpokeAccountData
+        | ProbeKind::AaveV4RiskPremium
+        | ProbeKind::MoonwellAccountLiquidity => DiscoveredPositionKind::LendingAccount,
+        ProbeKind::AaveV3UserReserveData
+        | ProbeKind::AaveV4SpokePosition
+        | ProbeKind::MoonwellMTokenState
+        | ProbeKind::MoonwellRewardsOwed => DiscoveredPositionKind::LendingMarket,
+        ProbeKind::GaugePositionAndRewards => DiscoveredPositionKind::StakedGauge,
+        ProbeKind::PendleMarketSnapshot | ProbeKind::SpectraPrincipalSnapshot => {
+            DiscoveredPositionKind::YieldToken
+        }
+        ProbeKind::MakinaMachineSnapshot | ProbeKind::MakinaSecurityModuleSnapshot => {
+            DiscoveredPositionKind::MakinaVault
+        }
+        ProbeKind::MorphoMarketPosition => DiscoveredPositionKind::MorphoMarket,
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "closed exhaustive ABI decoder across all ProbeKind variants"
+)]
+fn decode_probe_result(
+    probe: &MulticallProbeCall,
+    res: &MulticallResult,
+    token_id_opt: Option<U256>,
+    acc: &mut PositionAccumulator,
+) -> bool {
+    let raw = res.return_data.as_ref();
+    let sel = probe.calldata.get(..4);
+
+    match probe.kind {
+        ProbeKind::Erc20BalanceOf => {
+            let Ok(bal) = erc20_abi::balanceOfCall::abi_decode_returns(raw) else {
+                return false;
+            };
+            acc.balance_or_shares = Some(Known::Known(bal));
+            true
+        }
+        ProbeKind::Erc721BalanceOf => {
+            let Ok(count) = erc721_abi::balanceOfCall::abi_decode_returns(raw) else {
+                return false;
+            };
+            acc.kind = DiscoveredPositionKind::ClmmNft;
+            acc.balance_or_shares = Some(Known::Known(count));
+            true
+        }
+        ProbeKind::ClmmPositionByTokenId => {
+            let token_id = token_id_opt.unwrap_or(U256::ZERO);
+            acc.kind = DiscoveredPositionKind::ClmmNft;
+            if let Ok(p) = uni_v3_abi::positionsCall::abi_decode_returns(raw) {
+                let obs = ClmmPositionObservation {
+                    token_id,
+                    token0: p.token0,
+                    token1: p.token1,
+                    tick_lower: p.tickLower.as_i32(),
+                    tick_upper: p.tickUpper.as_i32(),
+                    liquidity: p.liquidity,
+                    tokens_owed0: p.tokensOwed0,
+                    tokens_owed1: p.tokensOwed1,
+                };
+                acc.balance_or_shares = Some(Known::Known(U256::from(p.liquidity)));
+                acc.clmm_detail = Some(Known::Known(obs));
+                return true;
+            }
+            if let Ok(p) = solidly_cl_abi::positionsCall::abi_decode_returns(raw) {
+                let obs = ClmmPositionObservation {
+                    token_id,
+                    token0: p.token0,
+                    token1: p.token1,
+                    tick_lower: p.tickLower.as_i32(),
+                    tick_upper: p.tickUpper.as_i32(),
+                    liquidity: p.liquidity,
+                    tokens_owed0: p.tokensOwed0,
+                    tokens_owed1: p.tokensOwed1,
+                };
+                acc.balance_or_shares = Some(Known::Known(U256::from(p.liquidity)));
+                acc.clmm_detail = Some(Known::Known(obs));
+                return true;
+            }
+            false
+        }
+        ProbeKind::Erc4626Valuation => {
+            acc.kind = DiscoveredPositionKind::VaultShares;
+            if sel == Some(erc4626_abi::totalAssetsCall::SELECTOR.as_slice()) {
+                let Ok(val) = erc4626_abi::totalAssetsCall::abi_decode_returns(raw) else {
+                    return false;
+                };
+                acc.vault_total_assets = Some(val);
+                return true;
+            }
+            if sel == Some(erc20_abi::totalSupplyCall::SELECTOR.as_slice()) {
+                let Ok(val) = erc20_abi::totalSupplyCall::abi_decode_returns(raw) else {
+                    return false;
+                };
+                acc.vault_total_supply = Some(val);
+                return true;
+            }
+            if let Ok(val) = erc4626_abi::convertToAssetsCall::abi_decode_returns(raw) {
+                acc.exchange_rate_e18 = Some(Known::Known(val));
+                return true;
+            }
+            false
+        }
+        ProbeKind::BeefyPricePerFullShare => {
+            acc.kind = DiscoveredPositionKind::VaultShares;
+            let Ok(rate) = beefy_v7_abi::getPricePerFullShareCall::abi_decode_returns(raw) else {
+                return false;
+            };
+            acc.exchange_rate_e18 = Some(Known::Known(rate));
+            true
+        }
+        ProbeKind::AaveAccountData => {
+            acc.kind = DiscoveredPositionKind::LendingAccount;
+            let Ok(d) = aave_v3_abi::getUserAccountDataCall::abi_decode_returns(raw) else {
+                return false;
+            };
+            acc.balance_or_shares = Some(Known::Known(d.totalCollateralBase));
+            acc.debt_amount = Some(Known::Known(d.totalDebtBase));
+            acc.lending_detail = Some(Known::Known(LendingAccountObservation {
+                total_collateral_base: d.totalCollateralBase,
+                total_debt_base: d.totalDebtBase,
+                available_borrows_base: d.availableBorrowsBase,
+                health_factor_wad: d.healthFactor,
+            }));
+            true
+        }
+        ProbeKind::AaveV4SpokeAccountData => {
+            acc.kind = DiscoveredPositionKind::LendingAccount;
+            let Ok(d) = aave_v4_abi::getUserAccountDataCall::abi_decode_returns(raw) else {
+                return false;
+            };
+            acc.balance_or_shares = Some(Known::Known(d.totalCollateralValue));
+            acc.debt_amount = Some(Known::Known(d.totalDebtValue));
+            acc.lending_detail = Some(Known::Known(LendingAccountObservation {
+                total_collateral_base: d.totalCollateralValue,
+                total_debt_base: d.totalDebtValue,
+                available_borrows_base: U256::ZERO,
+                health_factor_wad: d.healthFactor,
+            }));
+            true
+        }
+        ProbeKind::MoonwellAccountLiquidity => {
+            acc.kind = DiscoveredPositionKind::LendingAccount;
+            let Ok(d) = moonwell_abi::getAccountLiquidityCall::abi_decode_returns(raw) else {
+                return false;
+            };
+            acc.balance_or_shares = Some(Known::Known(d.liquidity));
+            acc.debt_amount = Some(Known::Known(d.shortfall));
+            true
+        }
+        ProbeKind::MoonwellMTokenState => {
+            acc.kind = DiscoveredPositionKind::LendingMarket;
+            if sel == Some(moonwell_abi::exchangeRateStoredCall::SELECTOR.as_slice()) {
+                let Ok(rate) = moonwell_abi::exchangeRateStoredCall::abi_decode_returns(raw) else {
+                    return false;
+                };
+                acc.exchange_rate_e18 = Some(Known::Known(rate));
+                return true;
+            }
+            if sel == Some(moonwell_abi::borrowBalanceStoredCall::SELECTOR.as_slice()) {
+                let Ok(debt) = moonwell_abi::borrowBalanceStoredCall::abi_decode_returns(raw)
+                else {
+                    return false;
+                };
+                acc.debt_amount = Some(Known::Known(debt));
+                return true;
+            }
+            false
+        }
+        ProbeKind::GaugePositionAndRewards => {
+            acc.kind = DiscoveredPositionKind::StakedGauge;
+            let Ok(earned) = solidly_v2_abi::earnedCall::abi_decode_returns(raw) else {
+                return false;
+            };
+            acc.claimable_rewards = Some(Known::Known(earned));
+            true
+        }
+        ProbeKind::LiquidStakingExchangeRate => {
+            let Ok(rate) = tier2_abi::stEthPerTokenCall::abi_decode_returns(raw) else {
+                return false;
+            };
+            acc.exchange_rate_e18 = Some(Known::Known(rate));
+            true
+        }
+        ProbeKind::CurveVirtualPrice => {
+            let Ok(vp) = tier2_abi::get_virtual_priceCall::abi_decode_returns(raw) else {
+                return false;
+            };
+            acc.exchange_rate_e18 = Some(Known::Known(vp));
+            true
+        }
+        ProbeKind::SpectraPrincipalSnapshot => {
+            acc.kind = DiscoveredPositionKind::YieldToken;
+            if sel == Some(spectra_abi::getIBTRateCall::SELECTOR.as_slice()) {
+                let Ok(rate) = spectra_abi::getIBTRateCall::abi_decode_returns(raw) else {
+                    return false;
+                };
+                acc.exchange_rate_e18 = Some(Known::Known(rate));
+                return true;
+            }
+            spectra_abi::maturityCall::abi_decode_returns(raw).is_ok()
+        }
+        ProbeKind::PendleMarketSnapshot => {
+            acc.kind = DiscoveredPositionKind::YieldToken;
+            if sel == Some(pendle_abi::expiryCall::SELECTOR.as_slice()) {
+                return pendle_abi::expiryCall::abi_decode_returns(raw).is_ok();
+            }
+            pendle_abi::readTokensCall::abi_decode_returns(raw).is_ok()
+        }
+        ProbeKind::MakinaMachineSnapshot => {
+            acc.kind = DiscoveredPositionKind::MakinaVault;
+            if sel == Some(makina_abi::lastTotalAumCall::SELECTOR.as_slice()) {
+                return makina_abi::lastTotalAumCall::abi_decode_returns(raw).is_ok();
+            }
+            makina_abi::shareTokenCall::abi_decode_returns(raw).is_ok()
+        }
+        ProbeKind::MakinaSecurityModuleSnapshot => {
+            acc.kind = DiscoveredPositionKind::MakinaVault;
+            makina_sm_abi::cooldownDurationCall::abi_decode_returns(raw).is_ok()
+        }
+        ProbeKind::MorphoMarketPosition => {
+            acc.kind = DiscoveredPositionKind::MorphoMarket;
+            let Ok(p) = tier2_abi::positionCall::abi_decode_returns(raw) else {
+                return false;
+            };
+            acc.balance_or_shares = Some(Known::Known(p.supplyShares));
+            acc.debt_amount = Some(Known::Known(U256::from(p.borrowShares)));
+            true
+        }
+        ProbeKind::BeefyClmPreviewWithdraw
+        | ProbeKind::AaveV3UserReserveData
+        | ProbeKind::AaveV4SpokePosition
+        | ProbeKind::AaveV4RiskPremium
+        | ProbeKind::MoonwellRewardsOwed
+        | ProbeKind::UniV4PoolState
+        | ProbeKind::UniV4PositionInfo
+        | ProbeKind::FactoryEnumeration => !raw.is_empty(),
+    }
+}
+
+fn build_unavailable_positions(
+    probes: &[MulticallProbeCall],
+    footprint: &WalletLogFootprint,
+    reason: &UnavailableReason,
+    nft_probe_token_ids: &BTreeMap<usize, U256>,
+) -> Vec<DiscoveredPosition> {
+    let mut seen_keys: BTreeSet<(Address, Option<U256>)> = BTreeSet::new();
+    let mut out = Vec::new();
+    for (idx, probe) in probes.iter().enumerate() {
+        let tid = nft_probe_token_ids.get(&idx).copied();
+        let touched = tid.map_or_else(
+            || {
+                footprint
+                    .touched_contracts
+                    .get(&probe.target)
+                    .map(|&(_, f, l)| (f, l))
+            },
+            |token_id| {
+                footprint
+                    .nft_holdings
+                    .get(&(probe.target, token_id))
+                    .map(|&(_, _, f, l)| (f, l))
+            },
+        );
+        // Report unavailable for every contract the wallet interacted with (or primary balance probes).
+        if touched.is_none()
+            && !matches!(
+                probe.kind,
+                ProbeKind::Erc20BalanceOf
+                    | ProbeKind::AaveAccountData
+                    | ProbeKind::AaveV4SpokeAccountData
+                    | ProbeKind::ClmmPositionByTokenId
+            )
+        {
+            continue;
+        }
+        if !seen_keys.insert((probe.target, tid)) {
+            continue;
+        }
+        out.push(DiscoveredPosition {
+            protocol: probe.protocol,
+            contract: probe.target,
+            kind: default_kind_for_probe(probe.kind),
+            status: PositionActivityStatus::Unverified,
+            balance_or_shares: Known::Unavailable(reason.clone()),
+            debt_amount: None,
+            claimable_rewards: None,
+            exchange_rate_e18: None,
+            clmm_detail: None,
+            lending_detail: None,
+            yield_tag: probe.yield_tag,
+            first_seen_block: touched.map(|b| b.0),
+            last_seen_block: touched.map(|b| b.1),
+        });
+    }
+    out
+}
+
+fn append_extra_wallet_log_filters(filters: &mut Vec<LogTopicFilterSpec>) {
+    let extras = [
+        LogTopicFilterSpec {
+            protocol: ProtocolId::AerodromeV2,
+            event_name: "SolidlyGauge.Withdraw",
+            topic0: solidly_v2_abi::Withdraw::SIGNATURE_HASH,
+            owner_slot: OwnerTopicSlot::Topic1,
+        },
+        LogTopicFilterSpec {
+            protocol: ProtocolId::AerodromeV2,
+            event_name: "SolidlyGauge.ClaimRewards",
+            topic0: rewards_ext::ClaimRewards::SIGNATURE_HASH,
+            owner_slot: OwnerTopicSlot::Topic1,
+        },
+        LogTopicFilterSpec {
+            protocol: ProtocolId::AaveV4,
+            event_name: "AaveV4.Withdraw",
+            topic0: aave_v4_abi::Withdraw::SIGNATURE_HASH,
+            owner_slot: OwnerTopicSlot::Topic3,
+        },
+        LogTopicFilterSpec {
+            protocol: ProtocolId::BeefyClm,
+            event_name: "BeefyCLM.Withdraw",
+            topic0: beefy_clm_abi::Withdraw::SIGNATURE_HASH,
+            owner_slot: OwnerTopicSlot::Topic1,
+        },
+    ];
+    for extra in extras {
+        if !filters
+            .iter()
+            .any(|f| f.topic0 == extra.topic0 && f.owner_slot == extra.owner_slot)
+        {
+            filters.push(extra);
+        }
+    }
+}
+
+fn push_unique(list: &mut Vec<B256>, val: B256) {
+    if !list.contains(&val) {
+        list.push(val);
+    }
+}
+
+fn compute_topic_set_hash(filters: &[LogTopicFilterSpec]) -> B256 {
+    let mut sorted: Vec<B256> = filters.iter().map(|f| f.topic0).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut hasher = blake3::Hasher::new();
+    for topic in sorted {
+        hasher.update(topic.as_slice());
+    }
+    B256::from_slice(hasher.finalize().as_bytes())
+}
+
+fn topic_to_address(topic: Option<B256>) -> Option<Address> {
+    let t = topic?;
+    let slice = t.as_slice().get(12..32)?;
+    Some(Address::from_slice(slice))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal normalized event log decoder constructing DiscoveredInteraction"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "closed exhaustive decoder across ERC-20/721/4626, Aave, and Solidly Gauge lifecycle events"
+)]
+fn decode_wallet_interaction(
+    owner: Address,
+    block_number: u64,
+    tx_index: u64,
+    log_index: u64,
+    emitter: Address,
+    protocol: ProtocolId,
+    event_name: &'static str,
+    log: &Log,
+) -> DiscoveredInteraction {
+    let tx_hash = log.transaction_hash.unwrap_or(B256::ZERO);
+    let topic0 = log.topics().first().copied().unwrap_or(B256::ZERO);
+    let data = log.data();
+
+    // 1. ERC-20 vs ERC-721 Transfer
+    if topic0 == erc20_abi::Transfer::SIGNATURE_HASH {
+        let from_addr = topic_to_address(log.topics().get(1).copied());
+        let to_addr = topic_to_address(log.topics().get(2).copied());
+        let direction = if to_addr == Some(owner) && from_addr != Some(owner) {
+            InteractionDirection::Inflow
+        } else if from_addr == Some(owner) && to_addr != Some(owner) {
+            InteractionDirection::Outflow
+        } else {
+            InteractionDirection::Neutral
+        };
+        if log.topics().len() == 4 {
+            let token_id = log.topics().get(3).map(|t| U256::from_be_bytes(t.0));
+            return DiscoveredInteraction {
+                block_number,
+                tx_hash,
+                tx_index,
+                log_index,
+                emitter,
+                protocol,
+                event_name: "ERC721.Transfer",
+                direction,
+                asset: emitter,
+                amount: U256::ZERO,
+                token_id,
+            };
+        }
+        let amount = erc20_abi::Transfer::decode_log_data(data).map_or(U256::ZERO, |ev| ev.value);
+        return DiscoveredInteraction {
+            block_number,
+            tx_hash,
+            tx_index,
+            log_index,
+            emitter,
+            protocol,
+            event_name: "ERC20.Transfer",
+            direction,
+            asset: emitter,
+            amount,
+            token_id: None,
+        };
+    }
+
+    // 2. ERC-4626 Deposit / Withdraw
+    if topic0 == erc4626_abi::Deposit::SIGNATURE_HASH
+        && let Ok(ev) = erc4626_abi::Deposit::decode_log_data(data)
+    {
+        return DiscoveredInteraction {
+            block_number,
+            tx_hash,
+            tx_index,
+            log_index,
+            emitter,
+            protocol,
+            event_name,
+            direction: InteractionDirection::Inflow,
+            asset: emitter,
+            amount: ev.assets,
+            token_id: None,
+        };
+    }
+    if topic0 == erc4626_abi::Withdraw::SIGNATURE_HASH
+        && let Ok(ev) = erc4626_abi::Withdraw::decode_log_data(data)
+    {
+        return DiscoveredInteraction {
+            block_number,
+            tx_hash,
+            tx_index,
+            log_index,
+            emitter,
+            protocol,
+            event_name,
+            direction: InteractionDirection::Outflow,
+            asset: emitter,
+            amount: ev.assets,
+            token_id: None,
+        };
+    }
+
+    // 3. Aave v3 Supply / Withdraw / Borrow / Repay
+    if topic0 == aave_v3_abi::Supply::SIGNATURE_HASH
+        && let Ok(ev) = aave_v3_abi::Supply::decode_log_data(data)
+    {
+        let reserve = topic_to_address(log.topics().get(1).copied()).unwrap_or(emitter);
+        return DiscoveredInteraction {
+            block_number,
+            tx_hash,
+            tx_index,
+            log_index,
+            emitter,
+            protocol,
+            event_name,
+            direction: InteractionDirection::Inflow,
+            asset: reserve,
+            amount: ev.amount,
+            token_id: None,
+        };
+    }
+    if topic0 == aave_v3_abi::Withdraw::SIGNATURE_HASH
+        && let Ok(ev) = aave_v3_abi::Withdraw::decode_log_data(data)
+    {
+        let reserve = topic_to_address(log.topics().get(1).copied()).unwrap_or(emitter);
+        return DiscoveredInteraction {
+            block_number,
+            tx_hash,
+            tx_index,
+            log_index,
+            emitter,
+            protocol,
+            event_name,
+            direction: InteractionDirection::Outflow,
+            asset: reserve,
+            amount: ev.amount,
+            token_id: None,
+        };
+    }
+    if topic0 == aave_v3_abi::Borrow::SIGNATURE_HASH
+        && let Ok(ev) = aave_v3_abi::Borrow::decode_log_data(data)
+    {
+        let reserve = topic_to_address(log.topics().get(1).copied()).unwrap_or(emitter);
+        return DiscoveredInteraction {
+            block_number,
+            tx_hash,
+            tx_index,
+            log_index,
+            emitter,
+            protocol,
+            event_name,
+            direction: InteractionDirection::Outflow,
+            asset: reserve,
+            amount: ev.amount,
+            token_id: None,
+        };
+    }
+    if topic0 == aave_v3_abi::Repay::SIGNATURE_HASH
+        && let Ok(ev) = aave_v3_abi::Repay::decode_log_data(data)
+    {
+        let reserve = topic_to_address(log.topics().get(1).copied()).unwrap_or(emitter);
+        return DiscoveredInteraction {
+            block_number,
+            tx_hash,
+            tx_index,
+            log_index,
+            emitter,
+            protocol,
+            event_name,
+            direction: InteractionDirection::Inflow,
+            asset: reserve,
+            amount: ev.amount,
+            token_id: None,
+        };
+    }
+
+    // 4. Solidly Gauge Deposit / Withdraw / ClaimRewards
+    if topic0 == solidly_v2_abi::Deposit::SIGNATURE_HASH
+        && let Ok(ev) = solidly_v2_abi::Deposit::decode_log_data(data)
+    {
+        return DiscoveredInteraction {
+            block_number,
+            tx_hash,
+            tx_index,
+            log_index,
+            emitter,
+            protocol,
+            event_name,
+            direction: InteractionDirection::Inflow,
+            asset: emitter,
+            amount: ev.amount,
+            token_id: None,
+        };
+    }
+    if topic0 == solidly_v2_abi::Withdraw::SIGNATURE_HASH
+        && let Ok(ev) = solidly_v2_abi::Withdraw::decode_log_data(data)
+    {
+        return DiscoveredInteraction {
+            block_number,
+            tx_hash,
+            tx_index,
+            log_index,
+            emitter,
+            protocol,
+            event_name,
+            direction: InteractionDirection::Outflow,
+            asset: emitter,
+            amount: ev.amount,
+            token_id: None,
+        };
+    }
+    if topic0 == rewards_ext::ClaimRewards::SIGNATURE_HASH
+        && let Ok(ev) = rewards_ext::ClaimRewards::decode_log_data(data)
+    {
+        return DiscoveredInteraction {
+            block_number,
+            tx_hash,
+            tx_index,
+            log_index,
+            emitter,
+            protocol,
+            event_name,
+            direction: InteractionDirection::Inflow,
+            asset: emitter,
+            amount: ev.amount,
+            token_id: None,
+        };
+    }
+
+    // Generic fallback for remaining lifecycle events (Makina, Pendle, Spectra, Aave v4, Beefy CLM).
+    let first_word_amount = data.data.get(..32).map_or(U256::ZERO, U256::from_be_slice);
+    DiscoveredInteraction {
+        block_number,
+        tx_hash,
+        tx_index,
+        log_index,
+        emitter,
+        protocol,
+        event_name,
+        direction: InteractionDirection::Neutral,
+        asset: emitter,
+        amount: first_word_amount,
+        token_id: None,
+    }
+}
