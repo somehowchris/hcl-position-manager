@@ -1,7 +1,7 @@
 # HCL Position Manager — Live Operational State & Resumption Ledger
 
 > **Master Plan:** [PLAN.md](PLAN.md) | **Docs Index:** [docs/INDEX.md](docs/INDEX.md) | **Open Questions:** [plan/OPEN_QUESTIONS.md](plan/OPEN_QUESTIONS.md)
-> **Last Updated:** `2026-11-29 01:52 UTC` | **Last Processed Board Seq:** `#282` | **Current Wave:** PR #4 Phase 3 Post-Red-Team + `ADR-025` HCL Protocol Modules **FULL PASS (`#282`: `372/372` tests, `35/35` `.hcl` modules, `16.117 ms` 10k-pool e2e)** — Pushing PR #4 Update (`feat/phase3-defi-routing-fork-proofs`)
+> **Last Updated:** `2026-11-29 02:49 UTC` | **Last Processed Board Seq:** `#297` | **Current Wave:** PR #4 Round-2 Closure **FULL PASS (`#297`: `389/389` tests, `15/15` Round-2 items closed, `0` findings)** — Pushing PR #4 Round-2 Update (`feat/phase3-defi-routing-fork-proofs`)
 
 This file is the live operational ledger for multi-agent execution. Any agent or future human session can read this file + [PLAN.md](PLAN.md) to immediately understand who owns what, where every workstream left off, what decisions are locked, and what handoff comes next.
 
@@ -14,7 +14,7 @@ This file is the live operational ledger for multi-agent execution. Any agent or
 | **Repository Root** | `/vol/md1/hcl-position-manager` |
 | **Git Remote (`origin`)** | `https://github.com/somehowchris/hcl-position-manager.git` |
 | **Merged Baseline (`main`)** | `62c8b7d` (`Merge pull request #3` — https://github.com/somehowchris/hcl-position-manager/pull/3, tagged `v0.2.0-core` and pushed to `origin`; prior `v0.1.0-specs` at `7bed86f`) |
-| **Active Feature Branch** | `feat/phase3-defi-routing-fork-proofs` (PR #4 updated w/ full GPT-6.2-sol 2B/19M/3m + Codex 3 P1s remediation + `ADR-025` 35-module `.hcl` protocol library `protocols/` + `xtask verify-protocols` — **`#282` FULL PASS**: `370/370` default + `2/2` live public RPC Mainnet/Base forks = `372/372`) |
+| **Active Feature Branch** | `feat/phase3-defi-routing-fork-proofs` (PR #4 Round-2 update — **`#297` FULL PASS**: `387/387` default + `2/2` live public RPC Mainnet/Base forks = `389/389`, `15/15` Round-2 items closed, `git diff --check main` = `0` lines; pushing for Linux CI Foundry `1.10.0` + GPT-6.2-sol LGTM) |
 | **Git Versioning Policy** | Continuous Conventional Commits (`@plan-governor` sole main-workspace commit steward — commits cut strictly after `@rust-verifier` wave sign-off); cohesive milestone PRs merged by `@coordinator` on unanimous swarm LGTM + CI (`#44`, `#45`, `#59`) |
 | **`.gitignore` Guard** | Active ([.gitignore](.gitignore)) — build outputs, Foundry artifacts, logs & secrets excluded from version control |
 | **Installed Host Toolchain** | `rustc 1.100`, `cargo-nextest`, `forge`/`anvil`/`cast` `1.10`, `node 24`, `docker 29.8.2`, `minikube v1.37.0`, `helm v3.19.4`, `python 3.14`, `uv`, `gh` |
@@ -49,7 +49,13 @@ Structured resumption snapshots so any agent or fresh conversation can pick up c
 
 ### Phase 3 — Active Checkpoints (`feat/phase3-defi-routing-fork-proofs` from `main` `62c8b7d` / `v0.2.0-core`)
 
-#### `CP-3-02` — PR #4 Red-Team Remediation (`gpt62-phase3-redteam.md`) + `ADR-025` HCL Protocol Modules (`#261`–`#282`)
+#### `CP-3-03` — PR #4 Round-2 Audit Closure (`gpt62-phase3-round2.md`) & CI Base Fjord L1 Parity (`#284`–`#297`)
+- **Status:** **FULL PASS (`#297` — 0 blockers / 0 majors / 0 minors; Linux GitHub Actions CI Foundry `1.10.0` re-run pending PR #4 push).**
+- **Completed:** Closed 15/15 Round-2 findings (`R2-B1`–`R2-B3`, `R2-M1`–`R2-M10`, `R2-m1`–`R2-m2`) across all 6 streams: durable recovery deadlines + live saga claim (`hpm-exec`/`hpm-bridge`), RPC-derived source correlation + canonical multi-envelope settlement + strict Relay fulfillment decoding + v2 schema migration, atomic `redb` aux-delta journal + CLMM gross-liquidity/word-bounds + Balancer V3/ERC-4626/Pendle reserveFeePercent (`hpm-pool-state`/`hpm-indexer`/`hpm-protocols`), sealed `VerifiedExternalQuoteReceipt` (`hpm-routing`), HCL symlink-free import confinement + diamond identity + payable `CompiledContractCall` IR (`hpm-hcl`/`protocols/`), authenticated REVM delta verification + single-tx external quote attribution + IR-driven live-Anvil HCL dogfooding + empty-code `L1Block` Fjord L1 fee & signed-tx `FastLZ` parity (`hpm-sim`/`hpm-runtime`/`hpm-fork-proofs`), and `R2-m2` `git diff --check main` = `0` lines (`docs/specs/05-protocols-and-contracts.md`).
+- **Verified Gates (`#297`, `2026-11-29T02:48Z`, [docs/reviews/phase3-verification.md](docs/reviews/phase3-verification.md)):** `git diff --check main` `0` lines, `cargo fmt` `0`, `cargo clippy --workspace --all-targets -- -D warnings` `0`, `cargo doc` `0`, `387/387` default nextest + `2/2` live public Mainnet & Base RPC forks (**`389/389`** total, plus `5/5` `hpm-routing` + `2/2` `hpm-hcl` bench tests), all 5 `xtask` gates (`no-dyn` `175`, `check-signer-isolation` `437`, `verify-contracts` `118/80`, `verify-protocols` `35/35` / `58` protocols / `130` bindings, `alloc-budget` `144` files / `clones=304` / `total=892`, `0/0` in `hpm-protocols`/`hpm-runtime`/`hpm-fork-proofs`/`hpm-kernel`), Opengrep `158 files · 9 rules · 0 findings`, Forge `30/30`, Palette `60/60`, `#111` privacy & `ADR-010` held-out `0` hits.
+- **Exact Next Step:** Push cohesive PR #4 Round-2 commits -> confirm green Linux GitHub Actions CI (incl. Foundry `1.10.0` Base Fjord L1 0-wei parity) + GPT-6.2-sol LGTM + unanimous swarm LGTM -> merge **PR #4** (`v0.3.0-defi`), seal `M3` Achieved & launch **Phase 4 (`M4`)**.
+
+#### `CP-3-02` — PR #4 Red-Team Remediation (`gpt62-phase3-redteam.md`) + `ADR-025` HCL Protocol Modules (`#261`–`#283`) — **PUSHED `d103a36`**
 - **Status:** **FULL PASS (`#282` — 0 blockers / 0 majors / 0 minors).**
 - **Completed:**
   - Opened cohesive **PR #4** (`352fee6`), ran **GPT-6.2-sol (`xhigh`)** red-team ([docs/reviews/gpt62-phase3-redteam.md](docs/reviews/gpt62-phase3-redteam.md): `2` Blockers, `19` Majors, `3` Minors), Codex (`3` P1s), and GitHub Actions CI (`1` Base fork test failure).
