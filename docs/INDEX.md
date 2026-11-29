@@ -1,6 +1,6 @@
 # Documentation & Knowledge Index
 
-> **Control Plane:** [PLAN.md](../PLAN.md) | **Live State:** [STATE.md](../STATE.md) | **Last Updated:** `2026-11-29 17:52 UTC`
+> **Control Plane:** [PLAN.md](../PLAN.md) | **Live State:** [STATE.md](../STATE.md) | **Last Updated:** `2026-11-29 18:41 UTC`
 
 This index catalogs every architectural, research, planning, specification, verification, example, contract, and infrastructure document in the HCL Position Manager repository.
 
@@ -99,7 +99,7 @@ This index catalogs every architectural, research, planning, specification, veri
 | [docs/reviews/gpt62-phase3-round5.md](reviews/gpt62-phase3-round5.md) | GPT-6.2-sol (`xhigh`) Phase 3 Round-5 audit on PR #4 (`62a90b1`): 1 Blocker (`R5-B1`), 5 Majors (`R5-M1`–`R5-M5`), 1 Minor (`R5-m1`) — 7/7 micro-items closed & verified (`#356`) | `@coordinator` (GPT-6.2-sol xhigh) | **7/7 Remediated (`#356`)** |
 | [docs/reviews/opus55-ux-personality-brief.md](reviews/opus55-ux-personality-brief.md) | Independent third-party visual personality & empirical Playwright/Chromium PaneloUI/SBB/Bencho/AffectUI design brief by Claude Opus 5.5 (`xhigh`): Mount geometry, Live-Wire neon blue, Ghost & Solid, Strata & CVD tokens | `@coordinator` (Claude Opus 5.5 xhigh) | **Integrated & PASS (`#43`)** |
 | [docs/reviews/opus55-ui-review-and-uisdk.md](reviews/opus55-ui-review-and-uisdk.md) | Second-pass Claude Opus 5.5 (`xhigh`) audit of UI specs `09`–`11` + `palette-validator.py` & live `ui-sdk.dev` Adopt/Adapt/Reject integration review | `@coordinator` (Claude Opus 5.5 xhigh) | **Reconciled & PASS (`#96`)** |
-| [docs/reviews/phase4-verification.md](reviews/phase4-verification.md) | Phase 4 full 20-crate Rust, HCL auto-compounding builtins, CLI, `examples/`, Solidity, `fixtures/ui/`, `ADR-026` palette & `M4-HO` independent verification report (`492/492` + `2/2` live RPC = **`494/494`**, `8/8` benches, `30/30` Forge, `194` files Opengrep `0`, `66/66` palette, `304/350` clones / `897` total, **0 blockers / 0 majors / 0 minors**) | `@rust-verifier` | **FULL PASS (`#495`)** |
+| [docs/reviews/phase4-verification.md](reviews/phase4-verification.md) | Phase 4 full 20-crate Rust, HCL auto-compounding builtins, CLI, `examples/`, Solidity, `fixtures/ui/`, `ADR-026` palette & `M4-HO` independent verification report (`496/496` + `2/2` live RPC = **`498/498`**, `17/17` CI green, `8/8` benches, `30/30` Forge, `194` files Opengrep `0`, `66/66` palette, `304/350` clones / `897` total, **0 blockers / 0 majors / 0 minors**) | `@rust-verifier` | **MERGED (`v0.4.0-ui`)** |
 | [docs/reviews/gpt62-phase4-security-audit-r9.md](reviews/gpt62-phase4-security-audit-r9.md) | GPT-6.2-sol (`xhigh`) Phase 4 Round-9 **FINAL SECURITY SIGN-OFF (`VERDICT: LGTM PR #5`, `0` Blockers, `0` Majors)** — full Rounds 1–9 closure of `B1..B3`, `M1..M8`, `NewM1..NewM2`, `HCL` (Knaster–Tarski proof), and `Minors 1–3` | `@coordinator` / `@plan-governor` (GPT-6.2-sol xhigh) | **LGTM (`PR #5`, `#497`)** |
 | [docs/reviews/opus55-phase4-ui-audit.md](reviews/opus55-phase4-ui-audit.md) | Claude Opus 5.5 (`xhigh`) Phase 4 Round-1 visual & UX audit (`55/100`, 3 Blockers, 12 Majors) motivating `ADR-026` "Firn & Ice" overhaul (`#415`) | `@coordinator` (Claude Opus 5.5 xhigh) | **Remediated** |
 | [docs/reviews/opus55-phase4-ui-audit-r2.md](reviews/opus55-phase4-ui-audit-r2.md) | Claude Opus 5.5 (`xhigh`) Phase 4 Round-2 re-audit (`73/100`, 1 new Blocker `N-B1` Tier-2 export gate + realism/data polish) | `@coordinator` (Claude Opus 5.5 xhigh) | **Remediated** |
@@ -167,7 +167,7 @@ This index catalogs every architectural, research, planning, specification, veri
 
 ---
 
-## 10. Phase 4 Interactive CLI, Axum/Utoipa API, Examples Suite & "Firn & Ice" Web UI (`feat/phase4-cli-api-glacier-ui` — Ready for PR #5 / `v0.4.0-ui`)
+## 10. Phase 4 Interactive CLI, Axum/Utoipa API, Examples Suite & "Firn & Ice" Web UI (**MERGED `v0.4.0-ui` @ `50f6036`**)
 
 | Canonical Path | Scope | Owner | Status |
 | :--- | :--- | :--- | :---: |
