@@ -2001,3 +2001,544 @@ call "illegal_eth_transfer" {{
         bad_payable_out.diagnostics.diagnostics
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end R3-M8 canonical path enforcement and TOCTOU-free openat O_NOFOLLOW regression test"
+)]
+fn r3_m8_non_canonical_module_and_abi_paths_and_openat_confinement() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("hpm_r3m8_test_{nonce}"));
+    let sub_dir = base.join("sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+
+    let leaf_src = r#"
+protocol "leaf_canon_proto" {
+  display_name            = "Leaf Canon Proto"
+  version                 = "1.0.0"
+  archetype               = "erc4626_vault"
+  chains                  = ["base"]
+  receipt_standard        = "erc20"
+  yield_kinds             = ["principal"]
+  depends_on              = []
+  requires_fungible_input = false
+}
+"#;
+    let abi_src = r#"[{"type":"function","name":"deposit","inputs":[],"outputs":[],"stateMutability":"payable"}]"#;
+    fs::write(sub_dir.join("leaf.hcl"), leaf_src).unwrap();
+    fs::write(sub_dir.join("abi.json"), abi_src).unwrap();
+
+    let mut reg = ProtocolModuleRegistry::load_from_workspace(&workspace_root()).unwrap();
+    let leaf_sha = reg
+        .register_custom_module("tmp/r3m8_leaf.hcl", leaf_src)
+        .unwrap();
+
+    // 1. Canonical path compiles cleanly under AllowFilesystemFallback.
+    let canonical_strat = format!(
+        r#"
+module "leaf" {{
+  source = "sub/leaf.hcl"
+  sha256 = "{leaf_sha}"
+}}
+
+contract "ok_abi" {{
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  abi_file = "sub/abi.json"
+}}
+"#
+    );
+    let ok_out = compile_str(
+        "canon_ok.hcl",
+        &canonical_strat,
+        None,
+        &CompileOptions {
+            mode: CompileMode::Plan,
+            contracts_dir: Some(base.clone()),
+            module_resolution: ModuleResolutionPolicy::AllowFilesystemFallback,
+            ..CompileOptions::default()
+        },
+    );
+    assert!(
+        !ok_out.diagnostics.has_errors(),
+        "canonical relative module + ABI paths should compile cleanly: {:#?}",
+        ok_out.diagnostics.diagnostics
+    );
+
+    // 2. Every non-canonical spelling of `sub/leaf.hcl` MUST be rejected BEFORE module caching
+    // and digest keying (`E8001`), preventing cache/digest aliasing or diamond bypass.
+    for bad_rel in [
+        "./sub/leaf.hcl",
+        "sub/./leaf.hcl",
+        "sub//leaf.hcl",
+        "sub/leaf.hcl/",
+        "sub\\leaf.hcl",
+        "sub/../sub/leaf.hcl",
+    ] {
+        let escaped = bad_rel.replace('\\', "\\\\");
+        let alias_bypass_strat = format!(
+            r#"
+module "canon" {{
+  source  = "sub/leaf.hcl"
+  sha256  = "{leaf_sha}"
+  fee_bps = 10
+}}
+
+module "non_canon" {{
+  source  = "{escaped}"
+  sha256  = "{leaf_sha}"
+  fee_bps = 99
+}}
+"#
+        );
+        let out = compile_str(
+            "non_canon_mod.hcl",
+            &alias_bypass_strat,
+            None,
+            &CompileOptions {
+                mode: CompileMode::Plan,
+                contracts_dir: Some(base.clone()),
+                module_resolution: ModuleResolutionPolicy::AllowFilesystemFallback,
+                ..CompileOptions::default()
+            },
+        );
+        assert!(
+            out.diagnostics
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E8001),
+            "non-canonical module path `{bad_rel}` must fail with E8001, got: {:#?}",
+            out.diagnostics.diagnostics
+        );
+        assert!(
+            out.program.is_none(),
+            "non-canonical module path `{bad_rel}` must never produce a CompiledProgram"
+        );
+    }
+
+    // 3. Non-canonical `contract.abi_file` paths MUST also fail closed with `E8001`.
+    for bad_abi in ["./sub/abi.json", "sub//abi.json", "sub/./abi.json", "sub"] {
+        let abi_strat = format!(
+            r#"
+contract "bad_abi" {{
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  abi_file = "{bad_abi}"
+}}
+"#
+        );
+        let out = compile_str(
+            "non_canon_abi.hcl",
+            &abi_strat,
+            None,
+            &CompileOptions {
+                mode: CompileMode::Plan,
+                contracts_dir: Some(base.clone()),
+                ..CompileOptions::default()
+            },
+        );
+        assert!(
+            out.diagnostics
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E8001),
+            "non-canonical or non-regular abi_file `{bad_abi}` must fail with E8001, got: {:#?}",
+            out.diagnostics.diagnostics
+        );
+    }
+
+    // 4. `ProtocolModuleRegistry::register_custom_module` MUST also reject every non-canonical path.
+    for bad_reg_path in [
+        "./protocols/a.hcl",
+        "protocols/./a.hcl",
+        "protocols//a.hcl",
+        "protocols/a.hcl/",
+        "protocols\\a.hcl",
+    ] {
+        assert!(
+            matches!(
+                reg.register_custom_module(bad_reg_path, "# x\n"),
+                Err(ProtocolError::ProtocolModuleIo { .. })
+            ),
+            "expected ProtocolModuleIo for non-canonical path `{bad_reg_path}`"
+        );
+    }
+
+    // 5. Unix TOCTOU-free `openat` + `O_NOFOLLOW` confinement rejects symlinked root dir,
+    // symlinked intermediate dir, and symlinked leaf file for BOTH module & ABI reads!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside = std::env::temp_dir().join(format!("hpm_r3m8_outside_{nonce}"));
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.hcl"), leaf_src).unwrap();
+        fs::write(outside.join("secret.json"), abi_src).unwrap();
+
+        let linked_root = std::env::temp_dir().join(format!("hpm_r3m8_linked_root_{nonce}"));
+        symlink(&base, &linked_root).unwrap();
+        symlink(&outside, sub_dir.join("linked_dir")).unwrap();
+        symlink(outside.join("secret.hcl"), sub_dir.join("linked_leaf.hcl")).unwrap();
+        symlink(outside.join("secret.json"), sub_dir.join("linked_abi.json")).unwrap();
+
+        // Symlinked root dir rejected by `openat(CWD, root, O_NOFOLLOW)`.
+        let root_link_out = compile_str(
+            "symlink_root.hcl",
+            &canonical_strat,
+            None,
+            &CompileOptions {
+                mode: CompileMode::Plan,
+                contracts_dir: Some(linked_root.clone()),
+                module_resolution: ModuleResolutionPolicy::AllowFilesystemFallback,
+                ..CompileOptions::default()
+            },
+        );
+        assert!(
+            root_link_out
+                .diagnostics
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E8001),
+            "symlinked base directory must be rejected with E8001, got: {:#?}",
+            root_link_out.diagnostics.diagnostics
+        );
+        assert!(matches!(
+            ProtocolModuleRegistry::load_from_workspace(&linked_root),
+            Err(ProtocolError::ProtocolModuleIo { .. })
+        ));
+
+        // Symlinked intermediate dir AND symlinked leaf rejected by `openat(&dir_fd, seg, O_NOFOLLOW)`.
+        for evil_mod in ["sub/linked_dir/secret.hcl", "sub/linked_leaf.hcl", "sub"] {
+            let strat = format!(
+                r#"
+module "evil" {{
+  source = "{evil_mod}"
+  sha256 = "{leaf_sha}"
+}}
+"#
+            );
+            let out = compile_str(
+                "evil_openat.hcl",
+                &strat,
+                None,
+                &CompileOptions {
+                    mode: CompileMode::Plan,
+                    contracts_dir: Some(base.clone()),
+                    module_resolution: ModuleResolutionPolicy::AllowFilesystemFallback,
+                    ..CompileOptions::default()
+                },
+            );
+            assert!(
+                out.diagnostics
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == DiagCode::E8001),
+                "confined openat must reject `{evil_mod}` with E8001, got: {:#?}",
+                out.diagnostics.diagnostics
+            );
+        }
+
+        for evil_abi in ["sub/linked_dir/secret.json", "sub/linked_abi.json"] {
+            let strat = format!(
+                r#"
+contract "evil_abi" {{
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  abi_file = "{evil_abi}"
+}}
+"#
+            );
+            let out = compile_str(
+                "evil_openat_abi.hcl",
+                &strat,
+                None,
+                &CompileOptions {
+                    mode: CompileMode::Plan,
+                    contracts_dir: Some(base.clone()),
+                    ..CompileOptions::default()
+                },
+            );
+            assert!(
+                out.diagnostics
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == DiagCode::E8001),
+                "confined openat must reject ABI `{evil_abi}` with E8001, got: {:#?}",
+                out.diagnostics.diagnostics
+            );
+        }
+
+        let _ = fs::remove_file(&linked_root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end R3-M9 explicit action protocol conflict rejection across deposit, update, withdraw, and claim"
+)]
+fn r3_m9_explicit_action_protocol_conflict_rejected_before_mandate() {
+    let (_root, contracts, mut protocols) = load_fixtures();
+    let pendle_sha = sha_pin(&protocols, "protocols/pendle_v4/protocol.hcl");
+    let custom_proto_hcl = r#"
+protocol "acme_delta_vault" {
+  display_name            = "Acme Delta Vault"
+  version                 = "1.0.0"
+  archetype               = "erc4626_vault"
+  chains                  = ["base"]
+  receipt_standard        = "erc4626"
+  yield_kinds             = ["native_yield"]
+  depends_on              = []
+  requires_fungible_input = true
+}
+"#;
+    let acme_sha = protocols
+        .register_custom_module("protocols/custom/acme_r3m9.hcl", custom_proto_hcl)
+        .unwrap();
+
+    let header = format!(
+        r#"
+workspace "r3m9_conflict_check" {{
+  schema_version  = "1.0.0"
+  default_backend = "weiroll"
+  base_currency   = asset.usdc_base
+  owner           = "0x1111111111111111111111111111111111111111"
+}}
+
+module "acme" {{
+  source = "protocols/custom/acme_r3m9.hcl"
+  sha256 = "{acme_sha}"
+}}
+
+module "pendle" {{
+  source = "protocols/pendle_v4/protocol.hcl"
+  sha256 = "{pendle_sha}"
+}}
+
+asset "usdc_base" {{
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}}
+
+asset "acme_share" {{
+  chain            = "base"
+  address          = "0x3333333333333333333333333333333333333333"
+  decimals         = 18
+  receipt_standard = "erc4626"
+}}
+
+asset "pt_asset" {{
+  chain            = "base"
+  address          = "0xE00bd3Df25fb187d6ABBB620b3dfd19839947b81"
+  decimals         = 18
+  receipt_standard = "erc20"
+}}
+
+position "usdc_root" {{
+  chain            = "base"
+  receipt_standard = "erc20"
+  receipt_asset    = asset.usdc_base
+  base_currency    = asset.usdc_base
+}}
+
+position "acme_pos" {{
+  parent           = position.usdc_root
+  chain            = "base"
+  protocol         = "acme_delta_vault"
+  receipt_standard = "erc4626"
+  receipt_asset    = asset.acme_share
+  base_currency    = asset.usdc_base
+}}
+
+position "pendle_pos" {{
+  parent           = position.usdc_root
+  chain            = "base"
+  protocol         = "pendle_v4"
+  receipt_standard = "erc20"
+  receipt_asset    = asset.pt_asset
+  base_currency    = asset.usdc_base
+}}
+
+risk_mandate "strict_weth_only" {{
+  chains    = ["base"]
+  protocols = ["weth"]
+}}
+"#
+    );
+
+    // 1. ALL FOUR action verbs (`deposit`, `update`, `withdraw`, `claim`) MUST reject an explicit
+    // `protocol = "weth"` that conflicts with `position.acme_pos` (`acme_delta_vault`) or
+    // `position.pendle_pos` (`pendle_v4`) BEFORE mandate checks or target lowering (`E3004`)!
+    let conflicting_actions = [
+        (
+            "deposit_acme_spoof_weth",
+            r#"
+deposit "spoof_weth" {
+  position = position.acme_pos
+  protocol = "weth"
+  chain    = "base"
+  asset    = asset.usdc_base
+  amount   = raw(1000000, asset.usdc_base)
+}
+"#,
+        ),
+        (
+            "update_acme_spoof_weth",
+            r#"
+update "spoof_weth" {
+  position = position.acme_pos
+  protocol = "weth"
+}
+"#,
+        ),
+        (
+            "withdraw_acme_spoof_weth",
+            r#"
+withdraw "spoof_weth" {
+  position = position.acme_pos
+  protocol = "weth"
+  shares   = raw(1000000, asset.acme_share)
+}
+"#,
+        ),
+        (
+            "claim_acme_spoof_weth",
+            r#"
+claim "spoof_weth" {
+  position     = position.acme_pos
+  protocol     = "weth"
+  reward_asset = asset.usdc_base
+}
+"#,
+        ),
+        (
+            "deposit_pendle_spoof_weth",
+            r#"
+deposit "spoof_pendle_as_weth" {
+  position = position.pendle_pos
+  protocol = "weth"
+  chain    = "base"
+  asset    = asset.usdc_base
+  amount   = raw(1000000, asset.usdc_base)
+}
+"#,
+        ),
+        (
+            "deposit_chain_conflict",
+            r#"
+deposit "wrong_chain_override" {
+  position = position.pendle_pos
+  protocol = "pendle_v4"
+  chain    = "mainnet"
+  asset    = asset.usdc_base
+  amount   = raw(1000000, asset.usdc_base)
+}
+"#,
+        ),
+    ];
+
+    for (label, body) in conflicting_actions {
+        let strat = format!("{header}\n{body}");
+        let outcome = protocols.compile_strategy_hcl(
+            &format!("strategies/{label}.hcl"),
+            &strat,
+            &contracts,
+            CompileMode::Plan,
+        );
+        assert!(
+            outcome.program.is_none(),
+            "conflicting action `{label}` MUST fail closed and never emit a CompiledProgram"
+        );
+        assert!(
+            outcome
+                .diagnostics
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E3004),
+            "conflicting action `{label}` must emit E3004 before mandate/lowering, got: {:#?}",
+            outcome.diagnostics.diagnostics
+        );
+    }
+
+    // 2. Positive control: matching `protocol = "pendle_v4"` + matching `chain = "base"` compiles
+    // cleanly when `pendle_v4` is allowlisted in `risk_mandate`.
+    let matching_strat = format!(
+        r#"
+workspace "r3m9_matching_ok" {{
+  schema_version  = "1.0.0"
+  default_backend = "weiroll"
+  base_currency   = asset.usdc_base
+  owner           = "0x1111111111111111111111111111111111111111"
+}}
+
+module "pendle" {{
+  source = "protocols/pendle_v4/protocol.hcl"
+  sha256 = "{pendle_sha}"
+}}
+
+asset "usdc_base" {{
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}}
+
+asset "pt_asset" {{
+  chain            = "base"
+  address          = "0xE00bd3Df25fb187d6ABBB620b3dfd19839947b81"
+  decimals         = 18
+  receipt_standard = "erc20"
+}}
+
+position "usdc_root" {{
+  chain            = "base"
+  receipt_standard = "erc20"
+  receipt_asset    = asset.usdc_base
+  base_currency    = asset.usdc_base
+}}
+
+position "pendle_pos" {{
+  parent           = position.usdc_root
+  chain            = "base"
+  protocol         = "pendle_v4"
+  receipt_standard = "erc20"
+  receipt_asset    = asset.pt_asset
+  base_currency    = asset.usdc_base
+}}
+
+risk_mandate "allow_pendle" {{
+  chains    = ["base"]
+  protocols = ["pendle_v4"]
+}}
+
+deposit "enter_ok" {{
+  position = position.pendle_pos
+  protocol = "pendle_v4"
+  chain    = "base"
+  asset    = asset.usdc_base
+  amount   = raw(1000000, asset.usdc_base)
+}}
+"#
+    );
+    let ok_out = protocols.compile_strategy_hcl(
+        "strategies/r3m9_matching_ok.hcl",
+        &matching_strat,
+        &contracts,
+        CompileMode::Plan,
+    );
+    assert!(
+        !ok_out.diagnostics.has_errors(),
+        "matching explicit action protocol + chain must compile cleanly: {:#?}",
+        ok_out.diagnostics.diagnostics
+    );
+}
