@@ -1,0 +1,21 @@
+# Standalone excluded Creusot proof workspace (SPEC-04 §5, ADR-015).
+# Declares its own `[workspace]` table so it is completely isolated from the
+# root Cargo.toml / Cargo.lock (stable Rust 1.100.0).
+
+[workspace]
+resolver = "2"
+
+[package]
+name = "hpm-kernel-creusot"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Isolated Creusot / Pearlite deductive proof harness for crates/hpm-kernel (SPEC-04 §5)"
+
+[dependencies]
+# Pinned to the latest crates.io-published `creusot-contracts` release (`0.8.0`).
+creusot-contracts = "0.8.0"
+
+[lints.rust]
+unsafe_code = "forbid"
