@@ -33,6 +33,7 @@ import {
 import { Amount, SvgPatternsDefs } from "@/components/glacier/FinancialPrimitives";
 import { fetchPortfolioPositions } from "@/lib/api/client";
 import type { ApiResult, PortfolioData, StrataNodeData } from "@/lib/api/types";
+import { RISK_THRESHOLDS } from "@/lib/domain/riskThresholds";
 import { formatBps, formatDecimalString, type AppLocale } from "@/lib/format/amount";
 import { humanizeIdentifier } from "@/lib/format/evm";
 import type { MessageKey } from "@/lib/i18n/messages";
@@ -95,6 +96,11 @@ function humanizeFlag(
   return humanizeIdentifier(flag);
 }
 
+/**
+ * Proportional Strata composition bar using ONE common monetary scale across principal, yield,
+ * incentives, fees, and debt (Fable P1-7). Tiny fees ($6.20 vs $39,800 principal) stay at their
+ * honest proportional sliver instead of an exaggerated fixed negative slot.
+ */
 function InlineStrataBar({
   principal,
   yieldVal,
@@ -113,33 +119,36 @@ function InlineStrataBar({
   readonly ariaLabel: string;
 }) {
   const safeId = idSuffix.replace(/[^a-zA-Z0-9_-]/g, "_");
-  const posTotal = Math.max(1, principal + Math.max(0, yieldVal) + Math.max(0, incentives));
-  const negTotal = Math.abs(fees) + Math.abs(debt);
-  const totalSpan = Math.max(posTotal + negTotal, 1);
+  const posP = Math.max(0, principal);
+  const posY = Math.max(0, yieldVal);
+  const posI = Math.max(0, incentives);
+  const absF = Math.abs(fees);
+  const absD = Math.abs(debt);
 
-  const zeroX = negTotal > 0 ? 34 : 10;
-  const posMaxW = 116 - zeroX;
-  const negMaxW = Math.max(0, zeroX - 4);
+  const posTotal = posP + posY + posI;
+  const negTotal = absF + absD;
+  const totalSpan = Math.max(1, posTotal + negTotal);
 
-  const pW = (Math.max(0, principal) / posTotal) * posMaxW * (posTotal / totalSpan);
-  const yW = Math.max(
-    yieldVal > 0 ? 4 : 0,
-    (Math.max(0, yieldVal) / posTotal) * posMaxW * (posTotal / totalSpan),
-  );
-  const iW = Math.max(
-    incentives > 0 ? 4 : 0,
-    (Math.max(0, incentives) / posTotal) * posMaxW * (posTotal / totalSpan),
-  );
-  const clampedPW = Math.max(4, Math.min(posMaxW - yW - iW, pW));
+  const barW = 112;
+  const startX = 4;
+  // ONE strictly proportional linear monetary scale across principal, yield, incentives, fees, and debt.
+  // Zero artificial 50%/35%/25% component caps; only a tiny 2px sliver floor keeps non-zero fees perceptible.
+  const pxPerUnit = barW / totalSpan;
+  const rawFW = absF > 0 ? Math.max(2, absF * pxPerUnit) : 0;
+  const rawDW = absD > 0 ? Math.max(2, absD * pxPerUnit) : 0;
+  const rawYW = posY > 0 ? Math.max(2, posY * pxPerUnit) : 0;
+  const rawIW = posI > 0 ? Math.max(2, posI * pxPerUnit) : 0;
+  const rawPW = posP > 0 ? posP * pxPerUnit : 0;
+  const rawSum = rawFW + rawDW + rawPW + rawYW + rawIW;
+  const shrink = rawSum > barW ? barW / rawSum : 1;
 
-  const fW =
-    Math.abs(fees) > 0
-      ? Math.max(3, Math.min(negMaxW, (Math.abs(fees) / Math.max(negTotal, 1)) * negMaxW))
-      : 0;
-  const dW =
-    Math.abs(debt) > 0
-      ? Math.max(4, Math.min(negMaxW - fW, (Math.abs(debt) / Math.max(negTotal, 1)) * negMaxW))
-      : 0;
+  const fW = rawFW * shrink;
+  const dW = rawDW * shrink;
+  const negW = fW + dW;
+  const zeroX = startX + negW;
+  const yW = rawYW * shrink;
+  const iW = rawIW * shrink;
+  const pW = posP > 0 ? Math.max(0, startX + barW - zeroX - 1 - yW - iW) : 0;
 
   return (
     <svg
@@ -167,20 +176,22 @@ function InlineStrataBar({
         <rect x={zeroX - fW} y="3" width={fW} height="10" rx="1" fill={`url(#st-${safeId}-costs)`} />
       )}
       <line x1={zeroX} y1="1" x2={zeroX} y2="15" stroke="var(--ink-2)" strokeWidth="1" />
-      <rect
-        x={zeroX + 1}
-        y="3"
-        width={clampedPW}
-        height="10"
-        rx="1.5"
-        fill={`url(#st-${safeId}-principal)`}
-      />
+      {pW > 0.5 && (
+        <rect
+          x={zeroX + 1}
+          y="3"
+          width={pW}
+          height="10"
+          rx="1.5"
+          fill={`url(#st-${safeId}-principal)`}
+        />
+      )}
       {yW > 0.5 && (
-        <rect x={zeroX + 1 + clampedPW} y="3" width={yW} height="10" fill={`url(#st-${safeId}-yield)`} />
+        <rect x={zeroX + 1 + pW} y="3" width={yW} height="10" fill={`url(#st-${safeId}-yield)`} />
       )}
       {iW > 0.5 && (
         <rect
-          x={zeroX + 1 + clampedPW + yW}
+          x={zeroX + 1 + pW + yW}
           y="3"
           width={iW}
           height="10"
@@ -406,7 +417,18 @@ export function StrataView({ initialResult }: StrataViewProps) {
     {
       id: "fees",
       term: t("strata.colFees"),
-      detail: <Amount value={selectedNode.feesBase} denom={selectedNode.baseCurrency} signed className="type-body-sm" />,
+      detail: (
+        <Amount
+          value={
+            Math.abs(Number(selectedNode.feesBase)) > 0
+              ? (-Math.abs(Number(selectedNode.feesBase))).toFixed(2)
+              : "0.00"
+          }
+          denom={selectedNode.baseCurrency}
+          signed
+          className="type-body-sm"
+        />
+      ),
     },
   ];
 
@@ -506,13 +528,13 @@ export function StrataView({ initialResult }: StrataViewProps) {
               className="w-full min-w-176 table-fixed border-collapse text-start"
             >
               <colgroup>
-                {/* Label column: minmax(22rem, 2fr) intent — never narrower than 22rem. */}
-                <col style={{ width: "max(22rem, 42%)" }} />
-                <col style={{ width: "10%" }} />
+                {/* Label column: minmax(21rem, 38%) intent — roomy columns so headers never collide. */}
+                <col style={{ width: "max(21rem, 38%)" }} />
                 <col style={{ width: "11%" }} />
+                <col style={{ width: "14%" }} />
                 <col style={{ width: "7%" }} />
-                <col style={{ width: "9%" }} />
-                <col style={{ width: "9%" }} />
+                <col style={{ width: "10%" }} />
+                <col style={{ width: "8%" }} />
                 <col style={{ width: "12%" }} />
               </colgroup>
               <thead className="sticky top-0 z-10 bg-paper">
@@ -540,10 +562,16 @@ export function StrataView({ initialResult }: StrataViewProps) {
                       </span>
                     </div>
                   </th>
-                  <th className="py-2.5 pe-2 type-th text-end">{t("strata.colMark")}</th>
-                  <th className="py-2.5 pe-2 type-th text-end">{t("strata.colExit")}</th>
+                  <th className="py-2.5 pe-2 type-th text-end whitespace-nowrap">
+                    {t("strata.colMark")} ({baseCurrency})
+                  </th>
+                  <th className="py-2.5 pe-2 type-th text-end whitespace-nowrap">
+                    {t("strata.colExit")} ({baseCurrency})
+                  </th>
                   <th className="py-2.5 pe-2 type-th text-end">{t("strata.colGap")}</th>
-                  <th className="py-2.5 pe-2 type-th text-end">{t("strata.colYield")}</th>
+                  <th className="py-2.5 pe-2 type-th text-end whitespace-nowrap">
+                    {t("strata.colYield")} ({baseCurrency})
+                  </th>
                   <th className="py-2.5 pe-2 type-th text-end">{t("strata.colHealth")}</th>
                   <th className="py-2.5 pe-3 type-th text-end">{t("strata.colStrata")}</th>
                 </tr>
@@ -557,7 +585,11 @@ export function StrataView({ initialResult }: StrataViewProps) {
                   const depth = node.layerDepth;
                   const muted = node.isLookThroughOnly;
                   const elbowX = (depth - 1) * INDENT + TOGGLE_CENTER;
-                  const compositionAria = `${t("strata.colStrata")}: ${t("strata.colPrincipal")} ${formatDecimalString(node.principalBase, { locale })}, ${t("strata.colYield")} ${formatDecimalString(node.yieldBase, { locale })}, ${t("strata.colIncentives")} ${formatDecimalString(node.incentivesBase, { locale })}, ${t("strata.colFees")} ${formatDecimalString(node.feesBase, { locale })}`;
+                  const signedFees =
+                    Math.abs(Number(node.feesBase)) > 0
+                      ? (-Math.abs(Number(node.feesBase))).toFixed(2)
+                      : "0.00";
+                  const compositionAria = `${t("strata.colStrata")}: ${t("strata.colPrincipal")} ${formatDecimalString(node.principalBase, { locale })}, ${t("strata.colYield")} ${formatDecimalString(node.yieldBase, { locale })}, ${t("strata.colIncentives")} ${formatDecimalString(node.incentivesBase, { locale })}, ${t("strata.colFees")} ${formatDecimalString(signedFees, { locale, signed: true })}`;
 
                   return (
                     <tr
@@ -570,57 +602,56 @@ export function StrataView({ initialResult }: StrataViewProps) {
                       aria-selected={isSelected}
                       data-testid={`strata-row-${node.positionId}`}
                       onClick={() => setSelectedId(node.positionId)}
-                      className={`h-14 cursor-pointer transition-colors transition-quick ${
+                      className={`min-h-14 cursor-pointer transition-colors transition-quick ${
                         isSelected ? "bg-signal-wash" : "hover:bg-paper"
                       }`}
                     >
-                      {/* Tree column: continuous guides + elbow connector */}
-                      <td role="gridcell" className="ps-3 pe-2 align-middle">
+                      {/* Tree column: continuous guides + elbow connector + 2-line focusable label button */}
+                      <td role="gridcell" className="relative ps-3 pe-2 py-2 align-middle">
+                        {guides.map((continues, level) =>
+                          continues ? (
+                            <span
+                              key={`g-${level}`}
+                              aria-hidden="true"
+                              className="absolute w-px bg-line-control"
+                              style={{
+                                insetInlineStart: `${12 + level * INDENT + TOGGLE_CENTER}px`,
+                                top: "-1px",
+                                bottom: 0,
+                              }}
+                            />
+                          ) : null,
+                        )}
+                        {depth > 0 && (
+                          <>
+                            <span
+                              aria-hidden="true"
+                              className={`absolute border-s ${
+                                muted ? "border-dashed border-ink-3" : "border-line-control"
+                              }`}
+                              style={{
+                                insetInlineStart: `${12 + elbowX}px`,
+                                top: "-1px",
+                                bottom: isLast ? "50%" : 0,
+                              }}
+                            />
+                            <span
+                              aria-hidden="true"
+                              className={`absolute border-t ${
+                                muted ? "border-dashed border-ink-3" : "border-line-control"
+                              }`}
+                              style={{
+                                insetInlineStart: `${12 + elbowX}px`,
+                                top: "50%",
+                                width: `${INDENT - TOGGLE_CENTER}px`,
+                              }}
+                            />
+                          </>
+                        )}
                         <div
-                          className="relative flex h-14 items-center gap-1.5 min-w-0"
+                          className="relative flex min-h-10 items-center gap-1.5 min-w-0"
                           style={{ paddingInlineStart: `${depth * INDENT}px` }}
                         >
-                          {guides.map((continues, level) =>
-                            continues ? (
-                              <span
-                                key={`g-${level}`}
-                                aria-hidden="true"
-                                className="absolute w-px bg-line-control"
-                                style={{
-                                  insetInlineStart: `${level * INDENT + TOGGLE_CENTER}px`,
-                                  top: "-1px",
-                                  bottom: 0,
-                                }}
-                              />
-                            ) : null,
-                          )}
-                          {depth > 0 && (
-                            <>
-                              <span
-                                aria-hidden="true"
-                                className={`absolute border-s ${
-                                  muted ? "border-dashed border-ink-3" : "border-line-control"
-                                }`}
-                                style={{
-                                  insetInlineStart: `${elbowX}px`,
-                                  top: "-1px",
-                                  bottom: isLast ? "50%" : 0,
-                                }}
-                              />
-                              <span
-                                aria-hidden="true"
-                                className={`absolute border-t ${
-                                  muted ? "border-dashed border-ink-3" : "border-line-control"
-                                }`}
-                                style={{
-                                  insetInlineStart: `${elbowX}px`,
-                                  top: "50%",
-                                  width: `${INDENT - TOGGLE_CENTER}px`,
-                                }}
-                              />
-                            </>
-                          )}
-
                           {hasChildren ? (
                             <button
                               type="button"
@@ -647,16 +678,23 @@ export function StrataView({ initialResult }: StrataViewProps) {
                             <span className="inline-block h-6 w-6 shrink-0" aria-hidden="true" />
                           )}
 
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <span
-                                title={node.label}
-                                className={`min-w-0 truncate type-body-sm font-medium ${
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex items-start gap-2 min-w-0">
+                              <button
+                                type="button"
+                                data-testid={`strata-select-${node.positionId}`}
+                                aria-pressed={isSelected}
+                                title={node.label.replace(/\s*->\s*/g, " → ")}
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  setSelectedId(node.positionId);
+                                }}
+                                className={`min-w-0 flex-1 text-start break-words type-body-sm font-medium hover:underline underline-offset-4 ${
                                   muted ? "text-ink-3" : "text-ink"
                                 }`}
                               >
-                                {node.label}
-                              </span>
+                                {node.label.replace(/\s*->\s*/g, " → ")}
+                              </button>
                               {!isExpanded && hasChildren && subtree.hasCaution && (
                                 <StatusGlyph state="caution" size={16} />
                               )}
@@ -666,7 +704,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
                                 </span>
                               )}
                             </div>
-                            <div className="flex items-center gap-1.5 min-w-0 type-caption text-ink-3">
+                            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 min-w-0 type-caption text-ink-3">
                               <span
                                 className="min-w-0 truncate"
                                 title={`L${depth} · ${humanizeIdentifier(node.protocol)} · ${node.chain}`}
@@ -678,17 +716,13 @@ export function StrataView({ initialResult }: StrataViewProps) {
                               </span>
                               <span className="shrink-0">{node.chain}</span>
                               {node.maturityDate && ownsMaturity(node) && (
-                                <>
-                                  <span aria-hidden="true" className="shrink-0">
-                                    ·
-                                  </span>
-                                  <span
-                                    className="shrink-0 whitespace-nowrap font-medium text-saffron-ink"
-                                    title={humanizeFlag(node.maturityDate, t, locale)}
-                                  >
-                                    {humanizeFlag(node.maturityDate, t, locale)}
-                                  </span>
-                                </>
+                                <span
+                                  data-testid="strata-maturity-pill"
+                                  className="shrink-0 whitespace-nowrap rounded-full border border-saffron-ink bg-saffron-wash px-2 py-0.5 font-medium text-saffron-ink"
+                                  title={humanizeFlag(node.maturityDate, t, locale)}
+                                >
+                                  {humanizeFlag(node.maturityDate, t, locale)}
+                                </span>
                               )}
                               {muted && (
                                 <span
@@ -703,22 +737,42 @@ export function StrataView({ initialResult }: StrataViewProps) {
                         </div>
                       </td>
 
-                      {/* Mark */}
+                      {/* Mark — look-through amounts prefixed with ↳ so they never read as accounting-negative */}
                       <td role="gridcell" className="pe-2 text-end whitespace-nowrap">
-                        <Amount
-                          value={node.markBase}
-                          outcome={node.markOutcome}
-                          className={`type-caption ${muted ? "text-ink-3" : ""}`}
-                        />
+                        {muted && node.markOutcome === "valued" && node.markBase !== null ? (
+                          <span
+                            data-ui-number="true"
+                            className="type-caption text-ink-3"
+                            title={t("fin.lookThroughNotSummed")}
+                          >
+                            {`↳ ${formatDecimalString(node.markBase, { locale })}`}
+                          </span>
+                        ) : (
+                          <Amount
+                            value={node.markBase}
+                            outcome={node.markOutcome}
+                            className={`type-caption ${muted ? "text-ink-3" : ""}`}
+                          />
+                        )}
                       </td>
 
                       {/* Realizable Exit */}
                       <td role="gridcell" className="pe-2 text-end whitespace-nowrap">
-                        <Amount
-                          value={node.exitBase}
-                          outcome={node.unwindOutcome}
-                          className={`type-caption font-medium ${muted ? "text-ink-3" : ""}`}
-                        />
+                        {muted && node.unwindOutcome === "valued" && node.exitBase !== null ? (
+                          <span
+                            data-ui-number="true"
+                            className="type-caption font-medium text-ink-3"
+                            title={t("fin.lookThroughNotSummed")}
+                          >
+                            {`↳ ${formatDecimalString(node.exitBase, { locale })}`}
+                          </span>
+                        ) : (
+                          <Amount
+                            value={node.exitBase}
+                            outcome={node.unwindOutcome}
+                            className={`type-caption font-medium ${muted ? "text-ink-3" : ""}`}
+                          />
+                        )}
                       </td>
 
                       {/* Gap */}
@@ -732,14 +786,24 @@ export function StrataView({ initialResult }: StrataViewProps) {
 
                       {/* Yield */}
                       <td role="gridcell" className="pe-2 text-end whitespace-nowrap">
-                        <Amount
-                          value={node.yieldBase}
-                          signed
-                          className={`type-caption ${muted ? "text-ink-3" : ""}`}
-                        />
+                        {muted && node.yieldBase !== null ? (
+                          <span
+                            data-ui-number="true"
+                            className="type-caption text-ink-3"
+                            title={t("fin.lookThroughNotSummed")}
+                          >
+                            {`↳ ${formatDecimalString(node.yieldBase, { locale, signed: true })}`}
+                          </span>
+                        ) : (
+                          <Amount
+                            value={node.yieldBase}
+                            signed
+                            className={`type-caption ${muted ? "text-ink-3" : ""}`}
+                          />
+                        )}
                       </td>
 
-                      {/* Health Factor */}
+                      {/* Health Factor (unified RISK_THRESHOLDS: 1.50 caution / 1.30 critical) */}
                       <td
                         role="gridcell"
                         className="pe-2 text-end whitespace-nowrap type-caption"
@@ -747,9 +811,21 @@ export function StrataView({ initialResult }: StrataViewProps) {
                       >
                         {node.healthFactorBps !== null ? (
                           <StatusBadge
-                            state={node.healthFactorBps < 16500 ? "caution" : "succeeded"}
+                            state={
+                              node.healthFactorBps < RISK_THRESHOLDS.healthCriticalBps
+                                ? "critical"
+                                : node.healthFactorBps < RISK_THRESHOLDS.healthCautionBps
+                                  ? "caution"
+                                  : "succeeded"
+                            }
                             label={formatHealth(node.healthFactorBps)}
-                            tone={node.healthFactorBps < 16500 ? "saffron" : "lagoon"}
+                            tone={
+                              node.healthFactorBps < RISK_THRESHOLDS.healthCriticalBps
+                                ? "garnet"
+                                : node.healthFactorBps < RISK_THRESHOLDS.healthCautionBps
+                                  ? "saffron"
+                                  : "lagoon"
+                            }
                           />
                         ) : (
                           <span className="text-ink-3">—</span>

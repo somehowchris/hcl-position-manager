@@ -64,11 +64,11 @@ export function buildReviewLatestFixture(
     const alerts = (report.risk_alerts as JsonRecord[]) ?? [];
     if (alerts[0]) {
       alerts[0].counterfactual =
-        "unallowlisted spender 0x8b4E…48A2 receives unlimited USDC transfer authority across your Base wallet.";
+        "unallowlisted spender 0x8B4e…48A2 receives unlimited USDC transfer authority across your Base wallet.";
       alerts[0].decoded_call =
-        "USDC.approve(spender=0x8b4e91c7d20a5f63e184c9b2d07a3f56e91c48a2, amount=type(uint256).max)";
+        "USDC.approve(spender=0x8B4e91c7d20a5f63e184c9B2D07a3F56e91c48A2, amount=type(uint256).max)";
       alerts[0].state_diff =
-        "allowance[owner][0x8b4e…48a2]: 0 -> 115,792,089,237,316,195,423,570,985,008,687,907,853,269,984,665,640,564,039,457,584,007,913,129,639,935";
+        "allowance[owner][0x8B4e…48A2]: 0 -> 115,792,089,237,316,195,423,570,985,008,687,907,853,269,984,665,640,564,039,457,584,007,913,129,639,935";
     }
     return {
       schema_version: "1.0.0",
@@ -186,7 +186,12 @@ export type ExecuteFaultKind =
   | "demo_source_header"
   | "offline_source_header"
   | "empty_source_header"
-  | "uppercase_live_source_header";
+  | "uppercase_live_source_header"
+  | "mismatched_signing_hash"
+  | "non_empty_access_list"
+  | "overflow_uint64_gas_limit"
+  | "overflow_uint256_value"
+  | "leading_zero_decimal";
 
 export function buildUnsignedExecuteFixture(opts?: {
   executionId?: string;
@@ -236,6 +241,23 @@ export function buildUnsignedExecuteFixture(opts?: {
       preview[0].r = "0x0";
       preview[0].s = "0x0";
       preview[0].v = 0;
+    } else if (fault === "mismatched_signing_hash") {
+      preview[0].signing_hash =
+        "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    } else if (fault === "non_empty_access_list") {
+      preview[0].access_list = [
+        {
+          address: "0xcA11bde05977b3631167028862bE2a173976CA11",
+          storageKeys: [],
+        },
+      ];
+    } else if (fault === "overflow_uint64_gas_limit") {
+      preview[0].gas_limit = "18446744073709551616";
+    } else if (fault === "overflow_uint256_value") {
+      preview[0].value_wei =
+        "115792089237316195423570985008687907853269984665640564039457584007913129639936";
+    } else if (fault === "leading_zero_decimal") {
+      preview[0].nonce = "042";
     }
   }
 

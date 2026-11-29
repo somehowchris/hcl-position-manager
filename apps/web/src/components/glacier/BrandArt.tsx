@@ -255,13 +255,15 @@ export function OfflineStateCard({
             {isOffline || !backendDetail ? t("state.offlineDetail") : backendDetail}
           </p>
           {isOffline && (
-            <p className="flex flex-wrap items-center gap-2 type-body-sm text-ink-2">
-              <span>{t("state.offlineStartHint")}</span>
-              <CommandChip command="hpm serve" />
-            </p>
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <p className="flex flex-wrap items-center gap-2 type-body-sm text-ink-2">
+                <span>{t("state.offlineStartHint")}</span>
+                <CommandChip command="hpm serve" />
+              </p>
+            </div>
           )}
-          <div className="flex flex-wrap items-center gap-3 pt-2">
-            {onRetry && (
+          {onRetry && (
+            <div className="flex flex-wrap items-center gap-3 pt-1">
               <button
                 type="button"
                 data-testid="retry-backend-btn"
@@ -271,20 +273,8 @@ export function OfflineStateCard({
               >
                 {t("state.retryConnection")}
               </button>
-            )}
-            <Link href="/score" className="firn-ghost-btn type-body-sm min-h-10">
-              {t("state.openScore")}
-            </Link>
-            <button
-              type="button"
-              disabled
-              data-testid="sign-execute-btn"
-              aria-describedby="offline-lock-reason"
-              className="firn-pill-cta px-5 py-2.5 type-body-sm min-h-10 whitespace-nowrap"
-            >
-              {t("review.signAction")}
-            </button>
-          </div>
+            </div>
+          )}
         </div>
         <div className="md:col-span-5 flex justify-center md:justify-end">
           <AlpineHorizonVignette variant="paper" className="w-full max-w-xs h-auto" />

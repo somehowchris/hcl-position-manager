@@ -32,6 +32,7 @@ import {
 import { Amount } from "@/components/glacier/FinancialPrimitives";
 import { fetchPortfolioPositions } from "@/lib/api/client";
 import type { ApiResult, FleetPositionRow, PortfolioData } from "@/lib/api/types";
+import { RISK_THRESHOLDS } from "@/lib/domain/riskThresholds";
 import {
   formatBps,
   formatDecimalString,
@@ -112,9 +113,18 @@ function matchesCommandQuery(row: FleetPositionRow, rawQuery: string): boolean {
 }
 
 function formatSizeTick(value: number): string {
-  if (value >= 1_000_000_000) return `${value / 1_000_000_000}B`;
-  if (value >= 1_000_000) return `${value / 1_000_000}M`;
-  if (value >= 1_000) return `${value / 1_000}k`;
+  if (value >= 1_000_000_000) {
+    const n = value / 1_000_000_000;
+    return `${Number.isInteger(n) ? n : n.toFixed(1)}B`;
+  }
+  if (value >= 1_000_000) {
+    const n = value / 1_000_000;
+    return `${Number.isInteger(n) ? n : n.toFixed(1)}M`;
+  }
+  if (value >= 1_000) {
+    const n = value / 1_000;
+    return `${Number.isInteger(n) ? n : n.toFixed(1)}k`;
+  }
   return String(value);
 }
 
@@ -174,12 +184,6 @@ export interface LedgerWallViewProps {
   readonly initialResult: ApiResult<PortfolioData>;
 }
 
-/** `fleet_0517_base_curve_ng` → `pos-517`: tells adjacent outliers of one protocol apart. */
-function shortPositionId(positionId: string): string {
-  const digits = positionId.match(/\d{2,}/)?.[0];
-  return digits ? `pos-${Number(digits)}` : positionId.slice(-8);
-}
-
 export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
   const { locale, t } = usePreferences();
   const [result, setResult] = useState<ApiResult<PortfolioData>>(initialResult);
@@ -190,6 +194,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
   const [sortKey, setSortKey] = useState<SortKey>("exitBase");
   const [sortDir, setSortDir] = useState<"desc" | "asc">("desc");
   const [activeRowIndex, setActiveRowIndex] = useState(0);
+  const [pendingScrollId, setPendingScrollId] = useState<string | null>(null);
 
   const scrollParentRef = useRef<HTMLDivElement | null>(null);
   const ledgerRef = useRef<HTMLSpanElement | null>(null);
@@ -315,65 +320,135 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     ledgerRef.current?.scrollIntoView({ block: "start" });
   };
 
+  const focusQueuePosition = (positionId: string) => {
+    const existingIdx = filteredRows.findIndex((r) => r.positionId === positionId);
+    if (existingIdx >= 0) {
+      setActiveRowIndex(existingIdx);
+      rowVirtualizer.scrollToIndex(existingIdx, { align: "center" });
+      ledgerRef.current?.scrollIntoView({ block: "nearest" });
+      return;
+    }
+    setSearch("");
+    setChainFilter("all");
+    setProtocolFilter("all");
+    setRiskFilter("all");
+    setPendingScrollId(positionId);
+  };
+
+  useEffect(() => {
+    if (!pendingScrollId) return;
+    const idx = filteredRows.findIndex((r) => r.positionId === pendingScrollId);
+    if (idx >= 0) {
+      setActiveRowIndex(idx);
+      rowVirtualizer.scrollToIndex(idx, { align: "center" });
+      ledgerRef.current?.scrollIntoView({ block: "nearest" });
+    }
+    setPendingScrollId(null);
+  }, [pendingScrollId, filteredRows, rowVirtualizer]);
+
   const reasonText = (code: string): string => {
     const key = REASON_KEYS[code];
     return key ? t(key) : humanizeIdentifier(code);
   };
 
-  // Gap Map geometry: honest, data-derived log-x and linear-y domains over ALL positions.
+  // Gap Map geometry: fit x-domain tightly to actual plotted positions (no empty decade wings),
+  // drop zero-count legend items, and label outliers directly by position name.
   const gapMap = useMemo(() => {
     const W = 560;
-    const padL = 48;
+    const padL = 44;
     const padR = 16;
-    const top = 18;
-    const base = 182;
+    const top = 34;
+    const base = 148;
     const plotted = allRows.filter((r) => r.exitBase > 0);
     const unplotted = allRows.length - plotted.length;
     const sizes = plotted.map((r) => r.exitBase);
     const minSize = sizes.length > 0 ? Math.min(...sizes) : 1_000;
-    const maxSize = sizes.length > 0 ? Math.max(...sizes) : 1_000_000;
-    const loExp = Math.floor(Math.log10(Math.max(1, minSize)));
-    const hiExp = Math.max(loExp + 1, Math.ceil(Math.log10(Math.max(1, maxSize))));
+    const maxSize = sizes.length > 0 ? Math.max(...sizes) : 100_000;
+    const loLog = Math.log10(Math.max(1, minSize * 0.85));
+    const hiLog = Math.max(loLog + 0.25, Math.log10(Math.max(10, maxSize * 1.15)));
     const maxGap = plotted.reduce((acc, r) => Math.max(acc, r.gapBps), 0);
     const yMax = Math.max(300, Math.ceil((maxGap * 1.1) / 50) * 50);
-    // Rounded to 0.01 SVG units: Node and browser Math.log10 differ in the last ULP, which would
-    // otherwise cause SSR hydration mismatches on 520 plotted points.
+    // Rounded to 0.01 SVG units: Node and browser Math.log10 differ in the last ULP.
     const round2 = (v: number) => Math.round(v * 100) / 100;
     const xFor = (size: number) =>
-      round2(padL + ((Math.log10(Math.max(1, size)) - loExp) / (hiExp - loExp)) * (W - padL - padR));
+      round2(padL + ((Math.log10(Math.max(1, size)) - loLog) / (hiLog - loLog)) * (W - padL - padR));
     const yFor = (bps: number) =>
       round2(base - (Math.max(0, Math.min(yMax, bps)) / yMax) * (base - top));
+
+    // Data-fitted nice log ticks spaced >= 52 SVG units apart
+    const candidates = [
+      100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 150_000, 250_000,
+      500_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000,
+    ];
     const xTicks: number[] = [];
-    for (let e = loExp; e <= hiExp; e += 1) xTicks.push(10 ** e);
-    const yTicks = Array.from(new Set([0, 100, 250, yMax])).filter((v) => v <= yMax);
+    let lastTickX = -Infinity;
+    for (const val of candidates) {
+      const lv = Math.log10(val);
+      if (lv < loLog || lv > hiLog) continue;
+      const tx = xFor(val);
+      if (tx - lastTickX >= 52) {
+        xTicks.push(val);
+        lastTickX = tx;
+      }
+    }
+    const yTicks = Array.from(
+      new Set([0, RISK_THRESHOLDS.spreadCautionBps, RISK_THRESHOLDS.spreadCapBps, yMax]),
+    ).filter((v) => v <= yMax);
+
+    const bandCounts: Record<RiskBand, number> = {
+      nominal: 0,
+      caution: 0,
+      elevated: 0,
+      critical: 0,
+    };
+    for (const r of plotted) bandCounts[r.riskBand] += 1;
+    const visibleBands = (["nominal", "caution", "elevated", "critical"] as const).filter(
+      (b) => bandCounts[b] > 0,
+    );
 
     const ordered = [...plotted].sort(
       (a, b) => SEVERITY_RANK[b.riskBand] - SEVERITY_RANK[a.riskBand],
     );
 
-    // Two largest outliers above the cap, labeled AT their marks (stacked if they would collide).
+    // Two largest outliers above the cap, stacked cleanly ABOVE their marks (never intersecting 250 bps cap line).
     const outliers = plotted
-      .filter((r) => r.gapBps > 250)
+      .filter((r) => r.gapBps > RISK_THRESHOLDS.spreadCapBps)
       .sort((a, b) => b.gapBps - a.gapBps || b.exitBase - a.exitBase)
       .slice(0, 2)
       .map((r) => ({ row: r, cx: xFor(r.exitBase), cy: yFor(r.gapBps) }));
     const placed: { cx: number; ly: number }[] = [];
     const labels = outliers.map((o) => {
-      const anchor: "start" | "end" = o.cx > W - 170 ? "end" : "start";
-      let ly = o.cy - 15;
-      let below = ly < top + 10;
-      if (below) ly = o.cy + 24;
-      const clash = placed.some((p) => Math.abs(p.cx - o.cx) < 160 && Math.abs(p.ly - ly) < 14);
-      if (clash) {
-        below = !below;
-        ly = below ? o.cy + 24 : o.cy - 15;
+      const anchor: "start" | "end" = o.cx > W - 210 ? "end" : "start";
+      let ly = o.cy - 11;
+      for (const p of placed) {
+        if (Math.abs(p.cx - o.cx) < 220 && Math.abs(p.ly - ly) < 14) {
+          ly = Math.max(12, Math.min(ly, p.ly) - 14);
+        }
       }
       placed.push({ cx: o.cx, ly });
-      return { ...o, anchor, below, lx: anchor === "end" ? o.cx + 3 : o.cx - 3, ly };
+      return { ...o, anchor, below: false, lx: anchor === "end" ? o.cx + 3 : o.cx - 3, ly };
     });
     const outlierIds = new Set(outliers.map((o) => o.row.positionId));
 
-    return { W, padL, padR, top, base, yMax, xFor, yFor, xTicks, yTicks, ordered, labels, outlierIds, plottedCount: plotted.length, unplotted };
+    return {
+      W,
+      padL,
+      padR,
+      top,
+      base,
+      yMax,
+      xFor,
+      yFor,
+      xTicks,
+      yTicks,
+      ordered,
+      labels,
+      outlierIds,
+      bandCounts,
+      visibleBands,
+      plottedCount: plotted.length,
+      unplotted,
+    };
   }, [allRows]);
 
   if (!result.ok) {
@@ -420,12 +495,21 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
           ? "bg-saffron-wash text-saffron-ink"
           : "bg-lagoon-wash text-lagoon-ink";
 
+  const bandInkClass = (band: RiskBand) =>
+    band === "critical"
+      ? "text-garnet-ink"
+      : band === "elevated"
+        ? "text-ember-ink"
+        : band === "caution"
+          ? "text-saffron-ink"
+          : "text-lagoon-ink";
+
   return (
-    <div key="fleet-live" className="space-y-8">
+    <div key="fleet-live" className="space-y-5">
       {isDemo && <DemoModeBanner />}
 
       <PageHeader
-        title={`${compact(totals.exit)} ${baseCurrency} ${t("fleet.headlineRealizable")}`}
+        title={t("fleet.titleLead")}
         subtitle={`${formatInteger(allRows.length, locale)} ${t("fleet.subtitlePositions")} ${t("fleet.subtitleOn")} ${formatInteger(uniqueChains.length, locale)} ${t("fleet.subtitleChains")}, ${t("fleet.subtitleRanked")}.`}
       />
 
@@ -433,13 +517,13 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
         ariaLabel={t("fleet.figuresLabel")}
         items={[
           {
-            // The headline already states realizable NAV: the strip leads with the accounting mark.
-            id: "mark",
-            label: t("fleet.fig.mark"),
+            id: "realizable",
+            label: t("fleet.fig.realizable"),
             value: (
-              <Amount value={totals.mark.toFixed(2)} denom={baseCurrency} compact className="type-figure" />
+              <Amount value={totals.exit.toFixed(2)} denom={baseCurrency} compact className="type-figure" />
             ),
-            detail: t("fleet.fig.markDetail"),
+            detail: `${t("fleet.fig.mark")}: ${compact(totals.mark)} ${baseCurrency}`,
+            testId: "fleet-fig-realizable",
           },
           {
             id: "gap",
@@ -461,17 +545,29 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
             id: "exceptions",
             label: t("fleet.fig.exceptions"),
             value: formatInteger(exceptionTotal, locale),
-            detail: `${formatInteger(exceptionCounts.critical, locale)} ${t("fleet.fig.critical")} · ${formatInteger(exceptionCounts.elevated, locale)} ${t("fleet.fig.elevated")} · ${formatInteger(exceptionCounts.caution, locale)} ${t("fleet.fig.caution")}`,
+            detail: [
+              exceptionCounts.critical > 0
+                ? `${formatInteger(exceptionCounts.critical, locale)} ${t("fleet.fig.critical")}`
+                : null,
+              exceptionCounts.elevated > 0
+                ? `${formatInteger(exceptionCounts.elevated, locale)} ${t("fleet.fig.elevated")}`
+                : null,
+              exceptionCounts.caution > 0
+                ? `${formatInteger(exceptionCounts.caution, locale)} ${t("fleet.fig.caution")}`
+                : null,
+            ]
+              .filter(Boolean)
+              .join(" · ") || t("fleet.band.nominal"),
           },
         ]}
       />
 
-      <div className="grid grid-cols-1 gap-x-10 gap-y-8 xl:grid-cols-12 items-start">
-        {/* Exception queue: full count, top four by severity, View all applies the filter */}
+      <div className="grid grid-cols-1 gap-x-8 gap-y-5 xl:grid-cols-12 items-start">
+        {/* Exception queue: full count, top 4 compact rows, band label at full ink contrast beside glyph */}
         <EditorialSheet
           as="section"
           aria-labelledby="fleet-queue-title"
-          className="xl:col-span-5 space-y-2"
+          className="xl:col-span-5 pt-4 space-y-1.5"
         >
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h2 id="fleet-queue-title" className="type-title text-ink">
@@ -496,57 +592,55 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
             )}
           </div>
           {queuePreview.length === 0 ? (
-            <p className="type-body-sm text-ink-2 py-3">{t("fleet.queueEmpty")}</p>
+            <p className="type-body-sm text-ink-2 py-2">{t("fleet.queueEmpty")}</p>
           ) : (
-            <ul className="divide-y divide-rule border-t border-rule">
-              {queuePreview.map((item) => (
-                <li key={item.positionId} className="py-3 flex items-start justify-between gap-4">
-                  <div className="flex items-start gap-2.5 min-w-0">
-                    <StatusGlyph state={item.status} size={16} className="mt-0.5" />
-                    <div className="min-w-0 space-y-0.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSearch(item.positionId);
-                          setActiveRowIndex(0);
-                        }}
-                        className="type-body-sm font-medium text-ink hover:underline text-start truncate block max-w-full"
-                      >
-                        {item.label}
-                      </button>
-                      <p className="type-caption text-ink-2">
+            <ul className="divide-y divide-rule border-t border-rule" data-testid="fleet-exception-queue">
+              {queuePreview.map((item) => {
+                const primaryReason = rowReasons(item)[0];
+                return (
+                  <li key={item.positionId} className="py-2 flex items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <StatusGlyph state={item.status} size={14} decorative />
+                        <span className={`type-caption font-medium shrink-0 ${bandInkClass(item.riskBand)}`}>
+                          {t(BAND_KEYS[item.riskBand])}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => focusQueuePosition(item.positionId)}
+                          className="type-body-sm font-medium text-ink hover:underline text-start truncate min-w-0"
+                        >
+                          {item.label}
+                        </button>
+                      </div>
+                      <p className="type-caption text-ink-2 truncate">
                         {item.chain} · {humanizeIdentifier(item.protocol)}
+                        {primaryReason ? ` · ${reasonText(primaryReason)}` : ""}
                       </p>
-                      <ul className="type-caption text-ink-2">
-                        {rowReasons(item).map((code) => (
-                          <li key={code}>{reasonText(code)}</li>
-                        ))}
-                      </ul>
                     </div>
-                  </div>
-                  <div className="text-end shrink-0 space-y-0.5">
-                    <Amount
-                      value={item.exitBase.toFixed(0)}
-                      denom={baseCurrency}
-                      decimals={0}
-                      className="type-caption font-medium"
-                    />
-                    <div className="type-caption text-ink-2" data-ui-number="true">
-                      {formatBps(item.gapBps, locale, { decimals: 0 })}
+                    <div className="text-end shrink-0">
+                      <Amount
+                        value={item.exitBase.toFixed(0)}
+                        denom={baseCurrency}
+                        decimals={0}
+                        className="type-caption font-medium"
+                      />
+                      <div className="type-caption text-ink-2" data-ui-number="true">
+                        {formatBps(item.gapBps, locale, { decimals: 0 })}
+                      </div>
                     </div>
-                    <div className="type-caption text-ink-3">{t(BAND_KEYS[item.riskBand])}</div>
-                  </div>
-                </li>
-              ))}
+                  </li>
+                );
+              })}
             </ul>
           )}
         </EditorialSheet>
 
-        {/* Gap Map: ALL positions, glyph per band, outliers labeled at their marks */}
-        <EditorialSheet as="section" aria-label={t("fleet.gapMap.aria")} className="xl:col-span-7">
+        {/* Gap Map: fitted x-domain, outliers labeled by position name, zero-count legend bands hidden */}
+        <EditorialSheet as="section" aria-label={t("fleet.gapMap.aria")} className="xl:col-span-7 pt-4">
           <figure className="m-0">
             <svg
-              viewBox={`0 0 ${gapMap.W} 222`}
+              viewBox={`0 0 ${gapMap.W} 184`}
               className="w-full h-auto block"
               role="img"
               aria-label={t("fleet.gapMap.aria")}
@@ -559,8 +653,8 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                     y1={gapMap.yFor(tick)}
                     x2={gapMap.W - gapMap.padR}
                     y2={gapMap.yFor(tick)}
-                    stroke={tick === 250 ? "var(--saffron-ink)" : "var(--rule)"}
-                    strokeDasharray={tick === 0 ? undefined : tick === 250 ? "4 3" : "3 3"}
+                    stroke={tick === RISK_THRESHOLDS.spreadCapBps ? "var(--saffron-ink)" : "var(--rule)"}
+                    strokeDasharray={tick === 0 ? undefined : tick === RISK_THRESHOLDS.spreadCapBps ? "4 3" : "3 3"}
                   />
                   <text
                     x={gapMap.padL - 8}
@@ -575,10 +669,14 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                 </g>
               ))}
               <text
-                x={gapMap.W - gapMap.padR}
-                y={gapMap.yFor(250) + 14}
-                textAnchor="end"
+                x={gapMap.padL + 6}
+                y={gapMap.yFor(RISK_THRESHOLDS.spreadCapBps) - 5}
+                textAnchor="start"
                 fill="var(--saffron-ink)"
+                stroke="var(--canvas)"
+                strokeWidth="4"
+                strokeLinejoin="round"
+                paintOrder="stroke"
                 fontSize="11"
                 fontFamily="var(--font-mono)"
               >
@@ -589,23 +687,23 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
               <line x1={gapMap.padL} y1={gapMap.base} x2={gapMap.W - gapMap.padR} y2={gapMap.base} stroke="var(--line-control)" />
               <line x1={gapMap.padL} y1={gapMap.top} x2={gapMap.padL} y2={gapMap.base} stroke="var(--line-control)" />
 
-              {/* Log x ticks (one per decade, derived from the data) */}
+              {/* Data-fitted log x ticks */}
               {gapMap.xTicks.map((val) => {
                 const tx = gapMap.xFor(val);
                 return (
                   <g key={`x-${val}`}>
                     <line x1={tx} y1={gapMap.base} x2={tx} y2={gapMap.base + 5} stroke="var(--line-control)" />
-                    <text x={tx} y={gapMap.base + 18} textAnchor="middle" fill="var(--ink-3)" fontSize="11" fontFamily="var(--font-mono)">
+                    <text x={tx} y={gapMap.base + 17} textAnchor="middle" fill="var(--ink-3)" fontSize="11" fontFamily="var(--font-mono)">
                       {formatSizeTick(val)}
                     </text>
                   </g>
                 );
               })}
-              <text x={(gapMap.W + gapMap.padL) / 2} y="218" textAnchor="middle" fill="var(--ink-3)" fontSize="11">
+              <text x={(gapMap.W + gapMap.padL) / 2} y="180" textAnchor="middle" fill="var(--ink-3)" fontSize="11">
                 {`${t("fleet.gapMap.axisX")} (${baseCurrency}, ${t("fleet.gapMap.logScale")}) · ${t("fleet.gapMap.axisY")}`}
               </text>
 
-              {/* Every position — nominal first so the more severe marks draw on top */}
+              {/* Every position — nominal first so severe marks draw on top */}
               <g opacity="0.65">
                 {gapMap.ordered
                   .filter((pt) => !gapMap.outlierIds.has(pt.positionId))
@@ -619,7 +717,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                   ))}
               </g>
 
-              {/* Outliers at full strength with labels anchored at the mark */}
+              {/* Outliers at full strength with position name anchored at mark */}
               {gapMap.labels.map((o) => (
                 <g key={`out-${o.row.positionId}`}>
                   <BandMark band={o.row.riskBand} cx={o.cx} cy={o.cy} />
@@ -636,28 +734,38 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                     y={o.ly}
                     textAnchor={o.anchor}
                     fill="var(--ink)"
+                    stroke="var(--canvas)"
+                    strokeWidth="4"
+                    strokeLinejoin="round"
+                    paintOrder="stroke"
                     fontSize="11"
                     fontWeight="500"
                   >
-                    {`${humanizeIdentifier(o.row.protocol)} · ${shortPositionId(o.row.positionId)} · ${formatBps(o.row.gapBps, locale, { decimals: 0 })}`}
+                    {`${o.row.label} · ${formatBps(o.row.gapBps, locale, { decimals: 0 })}`}
                   </text>
                 </g>
               ))}
             </svg>
 
-            {/* Shape legend (band is carried by shape, not colour alone) */}
-            <ul className="mt-2 flex flex-wrap items-center gap-x-5 gap-y-1 type-caption text-ink-2">
-              {(["nominal", "caution", "elevated", "critical"] as const).map((band) => (
+            {/* Shape legend: only non-zero risk bands shown with counts */}
+            <ul
+              data-testid="fleet-gapmap-legend"
+              className="mt-1.5 flex flex-wrap items-center gap-x-5 gap-y-1 type-caption text-ink-2"
+            >
+              {gapMap.visibleBands.map((band) => (
                 <li key={band} className="inline-flex items-center gap-1.5">
                   <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
                     <BandMark band={band} cx={6} cy={6.5} />
                   </svg>
-                  <span>{t(BAND_KEYS[band])}</span>
+                  <span data-ui-number="true">
+                    {t(BAND_KEYS[band])} ({formatInteger(gapMap.bandCounts[band], locale)})
+                  </span>
                 </li>
               ))}
             </ul>
 
             <MuseumLabel
+              className="mt-1.5"
               finding={`${formatInteger(gapMap.plottedCount, locale)} ${t("fleet.gapMap.plotted")}`}
               detail={
                 gapMap.unplotted > 0
@@ -669,8 +777,8 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
         </EditorialSheet>
       </div>
 
-      {/* Filter bar + accessible virtualized dense ledger */}
-      <EditorialSheet as="section" aria-labelledby="fleet-ledger-title" className="space-y-3">
+      {/* Filter bar + viewport-filling virtualized dense ledger visible in the first viewport */}
+      <EditorialSheet as="section" aria-labelledby="fleet-ledger-title" className="pt-4 space-y-2.5">
         <span ref={ledgerRef} aria-hidden="true" className="block" />
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2.5">
           <h2 id="fleet-ledger-title" className="type-title text-ink me-2">
@@ -777,7 +885,8 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
           aria-rowcount={filteredRows.length + 1}
           data-testid="fleet-virtual-list"
           onKeyDown={handleTableKeyDown}
-          className="h-120 overflow-auto border-y border-rule focus-visible:outline-signal-ink"
+          style={{ height: "max(24rem, calc(100dvh - 18rem))" }}
+          className="overflow-auto border-y border-rule focus-visible:outline-signal-ink"
         >
           <div role="rowgroup" className="sticky top-0 z-10 min-w-240 border-b border-rule bg-paper">
             <div
