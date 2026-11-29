@@ -72,6 +72,8 @@ pub struct TaxLot {
     pub asset: AssetId,
     /// Acquisition Unix timestamp in seconds.
     pub acquired_unix_secs: u64,
+    /// Original acquired asset quantity in smallest asset units.
+    pub original_quantity: U256,
     /// Remaining open asset quantity in smallest asset units.
     pub remaining_quantity: U256,
     /// Remaining cost basis in smallest units of `base_currency`.
@@ -214,6 +216,7 @@ impl LotLedger {
             position_id: req.position_id.clone(),
             asset: req.asset,
             acquired_unix_secs: req.timestamp_unix_secs,
+            original_quantity: req.quantity,
             remaining_quantity: req.quantity,
             remaining_cost_base: req.cost_base,
         };
@@ -408,6 +411,20 @@ impl LotLedger {
         &self.journal
     }
 
+    /// Returns all currently open tax lots in deterministic chronological acquisition order.
+    #[must_use]
+    pub fn open_lots(&self) -> Vec<&TaxLot> {
+        let mut lots: Vec<&TaxLot> = self.lots.values().flat_map(|q| q.iter()).collect();
+        lots.sort_by(|a, b| {
+            a.acquired_unix_secs
+                .cmp(&b.acquired_unix_secs)
+                .then_with(|| a.position_id.cmp(&b.position_id))
+                .then_with(|| a.asset.cmp(&b.asset))
+                .then_with(|| a.lot_id.cmp(&b.lot_id))
+        });
+        lots
+    }
+
     /// Verifies the fundamental accounting `PnL` conservation identity (`SPEC-04 §4.3`):
     /// `RealizedPnL + UnrealizedPnL == EndNAV - StartNAV - NetExternalCashFlow` (when `StartNAV`
     /// is `0` for a fresh ledger initialized before first deposit).
@@ -490,9 +507,13 @@ fn relieve_weighted_average(
     total_avail_qty: U256,
 ) -> Result<(U256, Vec<ConsumedLot>), AccountingError> {
     let mut total_pool_cost = U256::ZERO;
+    let mut total_orig_qty = U256::ZERO;
     for lot in queue.iter() {
         total_pool_cost = total_pool_cost
             .checked_add(lot.remaining_cost_base)
+            .ok_or(KernelMathError::Overflow)?;
+        total_orig_qty = total_orig_qty
+            .checked_add(lot.original_quantity)
             .ok_or(KernelMathError::Overflow)?;
     }
 
@@ -525,6 +546,7 @@ fn relieve_weighted_average(
             position_id: template.position_id,
             asset: template.asset,
             acquired_unix_secs: template.acquired_unix_secs,
+            original_quantity: total_orig_qty,
             remaining_quantity: new_qty,
             remaining_cost_base: new_cost,
         });

@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
-"""Validate the Glacier Ledger OKLCH color system (SPEC-10 §3 & SPEC-11 B7).
+"""Validate the Glacier Ledger ("Firn & Ice") OKLCH color system (ADR-026, SPEC-10 §3 & SPEC-11 B7).
 
 Checks enforced (fail-closed with --check, zero out-of-gamut allow-lists):
-  1. 100% sRGB gamut compliance for every Light and Dark token.
+  1. 100% sRGB gamut compliance for every Light and Dark token (66 tokens = 33 per scheme).
   2. Normative WCAG 2.2 text contrast (>= 4.50:1 AA on canvas, surface, well,
      raised, and own *-wash; >= 7.00:1 AAA for --ink and --on-signal).
-  3. Advisory APCA-W3 (0.0.98G-4g) Lc + font-lookup guidance (never flattens ramp).
-  4. Ink hierarchy ramp step ratios (Light >= 1.45; Dark >= 1.50 on canvas).
-  5. Dark/Light --signal-ink != --signal-core (dE_OK >= 0.10) AND signal
+  3. Firn & Ice brand token checks (--glacier, --glacier-field, --on-glacier):
+     --glacier on canvas & surface >= 7.00:1 AAA, --on-glacier on --glacier-field
+     >= 7.00:1 AAA, primary CTA contrast (--on-glacier on --glacier Light /
+     --canvas on --glacier Dark >= 7.00:1 AAA), and dE_OK >= 0.10 from --signal-core.
+  4. Advisory APCA-W3 (0.0.98G-4g) Lc + font-lookup guidance (never flattens ramp).
+  5. Ink hierarchy ramp step ratios (Light >= 1.45; Dark >= 1.50 on canvas).
+  6. Dark/Light --signal-ink != --signal-core (dE_OK >= 0.10) AND signal
      exclusivity: every non-signal token sits >= 0.10 dE_OK from --signal-core.
-  6. Normative WCAG 1.4.11 non-text contrast (>= 3.00:1) for line-control,
+  7. Normative WCAG 1.4.11 non-text contrast (>= 3.00:1) for line-control,
      semantic marks, and per-scheme CVD+ marks on canvas, surface, well, and
      raised (light signal-core & saffron-mark verified via mandatory ink outline).
-  7. Per-scheme CVD+ pair validation (in-gamut, >= 3.00:1 on all 4 surfaces,
+  8. Per-scheme CVD+ pair validation (in-gamut, >= 3.00:1 on all 4 surfaces,
      |dL| >= 0.20, mutual luminance contrast >= 2.00:1 for achromatopsia,
      Machado-2009 dE_OK >= 0.20 across normal/protan/deutan/tritan).
-  8. Machado 2009 full-severity CVD pairwise separation (>= 0.090 key pairs).
+  9. Machado 2009 full-severity CVD pairwise separation (>= 0.090 key pairs).
 
 Usage:
   python3 docs/reviews/palette-validator.py [--check] [--json] [path/to/tokens.css]
@@ -33,68 +37,74 @@ import re
 import sys
 from typing import Any
 
-# Canonical SPEC-10 §3 OKLCH palette (single source of truth until apps/web/src/styles/tokens.css lands).
+# Canonical SPEC-10 §3 / ADR-026 ("Firn & Ice") 66-token OKLCH palette (33 Light + 33 Dark).
 CANONICAL_THEMES: dict[str, dict[str, tuple[float, float, float]]] = {
     "light": {
-        "canvas": (0.975, 0.004, 85.0),
-        "surface": (0.993, 0.002, 85.0),
+        "canvas": (0.964, 0.013, 82.0),
+        "surface": (0.994, 0.004, 85.0),
         "raised": (1.000, 0.000, 0.0),
-        "well": (0.952, 0.006, 250.0),
-        "ink": (0.200, 0.012, 255.0),
-        "ink-2": (0.430, 0.012, 255.0),
-        "ink-3": (0.520, 0.010, 255.0),
-        "line-hair": (0.885, 0.006, 255.0),
-        "line-control": (0.600, 0.010, 255.0),
-        "signal-core": (0.800, 0.140, 222.0),
-        "signal-ink": (0.500, 0.125, 245.0),
-        "signal-wash": (0.955, 0.030, 222.0),
-        "lagoon-ink": (0.470, 0.085, 180.0),
-        "lagoon-mark": (0.610, 0.110, 178.0),
-        "lagoon-wash": (0.955, 0.030, 178.0),
-        "ember-ink": (0.500, 0.140, 40.0),
-        "ember-mark": (0.640, 0.150, 42.0),
-        "ember-wash": (0.955, 0.022, 45.0),
-        "saffron-ink": (0.480, 0.100, 75.0),
-        "saffron-mark": (0.800, 0.140, 82.0),
-        "saffron-wash": (0.965, 0.040, 88.0),
-        "garnet-ink": (0.450, 0.170, 8.0),
-        "garnet-mark": (0.500, 0.190, 8.0),
-        "garnet-wash": (0.945, 0.026, 10.0),
-        "lilac-ink": (0.480, 0.130, 300.0),
-        "lilac-mark": (0.640, 0.120, 300.0),
-        "lilac-wash": (0.955, 0.025, 300.0),
-        "slate-mark": (0.550, 0.030, 255.0),
-        "cvd-gain-mark": (0.390, 0.065, 215.0),
-        "cvd-loss-mark": (0.630, 0.140, 60.0),
+        "well": (0.940, 0.016, 82.0),
+        "ink": (0.190, 0.016, 262.0),
+        "ink-2": (0.415, 0.016, 262.0),
+        "ink-3": (0.505, 0.014, 262.0),
+        "line-hair": (0.865, 0.014, 82.0),
+        "line-control": (0.580, 0.016, 262.0),
+        "glacier": (0.435, 0.195, 264.0),
+        "glacier-field": (0.420, 0.190, 264.0),
+        "on-glacier": (0.985, 0.006, 85.0),
+        "signal-core": (0.800, 0.135, 222.0),
+        "signal-ink": (0.475, 0.125, 248.0),
+        "signal-wash": (0.945, 0.028, 228.0),
+        "lagoon-ink": (0.455, 0.080, 180.0),
+        "lagoon-mark": (0.595, 0.105, 178.0),
+        "lagoon-wash": (0.945, 0.028, 178.0),
+        "ember-ink": (0.485, 0.145, 38.0),
+        "ember-mark": (0.610, 0.155, 40.0),
+        "ember-wash": (0.948, 0.024, 44.0),
+        "saffron-ink": (0.465, 0.095, 74.0),
+        "saffron-mark": (0.785, 0.142, 82.0),
+        "saffron-wash": (0.955, 0.042, 86.0),
+        "garnet-ink": (0.440, 0.172, 10.0),
+        "garnet-mark": (0.485, 0.192, 10.0),
+        "garnet-wash": (0.940, 0.028, 12.0),
+        "lilac-ink": (0.465, 0.132, 300.0),
+        "lilac-mark": (0.615, 0.122, 300.0),
+        "lilac-wash": (0.948, 0.024, 300.0),
+        "slate-mark": (0.530, 0.032, 262.0),
+        "cvd-gain-mark": (0.385, 0.064, 215.0),
+        "cvd-loss-mark": (0.615, 0.142, 58.0),
     },
     "dark": {
-        "canvas": (0.165, 0.010, 255.0),
-        "surface": (0.205, 0.012, 255.0),
-        "raised": (0.245, 0.012, 255.0),
-        "well": (0.135, 0.010, 255.0),
-        "ink": (0.955, 0.004, 85.0),
-        "ink-2": (0.790, 0.010, 255.0),
-        "ink-3": (0.660, 0.011, 255.0),
-        "line-hair": (0.300, 0.012, 255.0),
-        "line-control": (0.550, 0.012, 255.0),
+        "canvas": (0.158, 0.024, 262.0),
+        "surface": (0.200, 0.026, 262.0),
+        "raised": (0.240, 0.026, 262.0),
+        "well": (0.128, 0.022, 262.0),
+        "ink": (0.962, 0.010, 84.0),
+        "ink-2": (0.790, 0.014, 255.0),
+        "ink-3": (0.660, 0.014, 255.0),
+        "line-hair": (0.300, 0.022, 262.0),
+        "line-control": (0.555, 0.020, 262.0),
+        "glacier": (0.720, 0.135, 258.0),
+        "glacier-field": (0.325, 0.135, 264.0),
+        "on-glacier": (0.975, 0.008, 84.0),
         "signal-core": (0.840, 0.115, 218.0),
-        "signal-ink": (0.730, 0.090, 242.0),
-        "signal-wash": (0.270, 0.055, 235.0),
+        "signal-ink": (0.730, 0.092, 242.0),
+        "signal-wash": (0.265, 0.055, 242.0),
         "lagoon-ink": (0.770, 0.110, 174.0),
         "lagoon-mark": (0.720, 0.110, 178.0),
-        "lagoon-wash": (0.270, 0.040, 185.0),
+        "lagoon-wash": (0.265, 0.040, 185.0),
         "ember-ink": (0.800, 0.110, 45.0),
         "ember-mark": (0.720, 0.140, 42.0),
-        "ember-wash": (0.270, 0.045, 40.0),
+        "ember-wash": (0.265, 0.045, 40.0),
         "saffron-ink": (0.860, 0.120, 85.0),
         "saffron-mark": (0.820, 0.140, 82.0),
-        "saffron-wash": (0.270, 0.040, 80.0),
+        "saffron-wash": (0.265, 0.040, 80.0),
         "garnet-ink": (0.760, 0.130, 10.0),
         "garnet-mark": (0.620, 0.200, 8.0),
-        "garnet-wash": (0.270, 0.070, 10.0),
+        "garnet-wash": (0.265, 0.070, 10.0),
         "lilac-ink": (0.800, 0.100, 300.0),
         "lilac-mark": (0.720, 0.120, 300.0),
-        "lilac-wash": (0.270, 0.050, 300.0),
+        "lilac-wash": (0.265, 0.050, 300.0),
         "slate-mark": (0.620, 0.030, 255.0),
         "cvd-gain-mark": (0.600, 0.095, 200.0),
         "cvd-loss-mark": (0.860, 0.115, 75.0),
@@ -363,6 +373,7 @@ def validate_themes(
         scheme_data: dict[str, Any] = {
             "tokens": {},
             "ramp_ratios": {},
+            "brand_contrast": {},
             "text_contrast": {},
             "non_text_contrast": {},
             "signal_exclusivity": {},
@@ -438,6 +449,66 @@ def validate_themes(
             violations.append(
                 f"[{scheme}] on-signal ({on_sig_tok}) on signal-core = {on_sig_cr:.2f}:1 (< 7.00:1 AAA)"
             )
+
+        # 3b. Firn & Ice brand token contrast checks (ADR-026: >= 7.00:1 AAA)
+        glacier_on_canvas_cr = contrast(C["glacier"], C["canvas"])
+        glacier_on_surface_cr = contrast(C["glacier"], C["surface"])
+        on_glacier_on_field_cr = contrast(C["on-glacier"], C["glacier-field"])
+        cta_fg_tok = "on-glacier" if scheme == "light" else "canvas"
+        cta_cr = contrast(C[cta_fg_tok], C["glacier"])
+        glacier_de_sig = de_ok(C["glacier"], C["signal-core"])
+        glacier_field_de_sig = de_ok(C["glacier-field"], C["signal-core"])
+        on_glacier_de_sig = de_ok(C["on-glacier"], C["signal-core"])
+        scheme_data["brand_contrast"] = {
+            "glacier_on_canvas": {
+                "wcag": round(glacier_on_canvas_cr, 2),
+                "apca_lc": round(apca_lc(C["glacier"], C["canvas"]), 1),
+            },
+            "glacier_on_surface": {
+                "wcag": round(glacier_on_surface_cr, 2),
+                "apca_lc": round(apca_lc(C["glacier"], C["surface"]), 1),
+            },
+            "on_glacier_on_glacier_field": {
+                "wcag": round(on_glacier_on_field_cr, 2),
+                "apca_lc": round(apca_lc(C["on-glacier"], C["glacier-field"]), 1),
+            },
+            "primary_cta": {
+                "fg": cta_fg_tok,
+                "bg": "glacier",
+                "wcag": round(cta_cr, 2),
+                "apca_lc": round(apca_lc(C[cta_fg_tok], C["glacier"]), 1),
+            },
+            "de_ok_from_signal_core": {
+                "glacier": round(glacier_de_sig, 4),
+                "glacier-field": round(glacier_field_de_sig, 4),
+                "on-glacier": round(on_glacier_de_sig, 4),
+            },
+        }
+        if glacier_on_canvas_cr < 7.00:
+            violations.append(
+                f"[{scheme}] Brand contrast FAIL: glacier on canvas = {glacier_on_canvas_cr:.2f}:1 (< 7.00:1 AAA)"
+            )
+        if glacier_on_surface_cr < 7.00:
+            violations.append(
+                f"[{scheme}] Brand contrast FAIL: glacier on surface = {glacier_on_surface_cr:.2f}:1 (< 7.00:1 AAA)"
+            )
+        if on_glacier_on_field_cr < 7.00:
+            violations.append(
+                f"[{scheme}] Brand contrast FAIL: on-glacier on glacier-field = {on_glacier_on_field_cr:.2f}:1 (< 7.00:1 AAA)"
+            )
+        if cta_cr < 7.00:
+            violations.append(
+                f"[{scheme}] Primary CTA contrast FAIL: {cta_fg_tok} on glacier = {cta_cr:.2f}:1 (< 7.00:1 AAA)"
+            )
+        for btok, bde in (
+            ("glacier", glacier_de_sig),
+            ("glacier-field", glacier_field_de_sig),
+            ("on-glacier", on_glacier_de_sig),
+        ):
+            if bde < 0.10:
+                violations.append(
+                    f"[{scheme}] Brand separation FAIL: --{btok} within dE_OK {bde:.3f} (< 0.100) of --signal-core"
+                )
 
         # 4. Non-text marks & controls vs canvas, surface, well, raised (WCAG 1.4.11 >= 3.00:1)
         for m in NON_TEXT_TOKENS:
@@ -544,6 +615,18 @@ def print_human_report(report: dict[str, Any]) -> None:
             f"ink/ink-2={rr['ink_to_ink2']:.2f}  ink-2/ink-3={rr['ink2_to_ink3']:.2f}"
         )
 
+        bc = data["brand_contrast"]
+        cta = bc["primary_cta"]
+        bse = bc["de_ok_from_signal_core"]
+        print(
+            "-- Firn & Ice brand contrast (need >= 7.00:1 AAA; dE_OK >= 0.100 vs signal-core)\n"
+            f"  glacier on canvas:{bc['glacier_on_canvas']['wcag']:5.2f}(Lc{bc['glacier_on_canvas']['apca_lc']:+5.1f})  "
+            f"surface:{bc['glacier_on_surface']['wcag']:5.2f}(Lc{bc['glacier_on_surface']['apca_lc']:+5.1f})  "
+            f"on-glacier/field:{bc['on_glacier_on_glacier_field']['wcag']:5.2f}(Lc{bc['on_glacier_on_glacier_field']['apca_lc']:+5.1f})  "
+            f"CTA({cta['fg']}/{cta['bg']}):{cta['wcag']:5.2f}(Lc{cta['apca_lc']:+5.1f})\n"
+            f"  dE_OK vs signal-core: glacier={bse['glacier']:.3f}  glacier-field={bse['glacier-field']:.3f}  on-glacier={bse['on-glacier']:.3f}"
+        )
+
         print("-- text contrast (normative WCAG >= 4.50, ink/on-signal >= 7.00; advisory APCA Lc)")
         for fg, bgs in data["text_contrast"].items():
             parts = [
@@ -590,8 +673,9 @@ def print_human_report(report: dict[str, Any]) -> None:
             print(f"  - {v}", file=sys.stderr)
     else:
         print(
-            "\nOK: 0 violations — 100% sRGB in-gamut, WCAG 2.2 AA/AAA text + 1.4.11 marks (incl. --well & --raised), "
-            "ramp hierarchy, signal exclusivity, per-scheme CVD+, advisory APCA, and Machado-2009 checks passed."
+            "\nOK: 0 violations — 100% sRGB in-gamut (66/66 tokens), Firn & Ice brand AAA, WCAG 2.2 AA/AAA text + "
+            "1.4.11 marks (incl. --well & --raised), ramp hierarchy, signal exclusivity, per-scheme CVD+, advisory APCA, "
+            "and Machado-2009 checks passed."
         )
 
 

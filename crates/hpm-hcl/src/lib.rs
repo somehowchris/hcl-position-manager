@@ -27,7 +27,7 @@ pub use ast::{
 };
 pub use compiler::{
     CompileMode, CompileOptions, CompileOutcome, CompiledCallArg, CompiledCallArgValue,
-    CompiledContractCall, CompiledPosition, CompiledProgram, CompiledProtocol,
+    CompiledContractCall, CompiledOutput, CompiledPosition, CompiledProgram, CompiledProtocol,
     CompiledProtocolDiscovery, ExternalQuotePolicy, ModuleResolutionPolicy, WorkspaceMetadata,
     compile_source,
 };
@@ -36,9 +36,12 @@ pub use contracts::{
     ir_type_matches_sol_type, sol_type_to_ir_type, typed_value_matches_sol_type,
 };
 pub use eval::{
-    ActionOutputSlot, AssetDef, ConstMapKey, ConstValue, DecimalParseError, EvalEnv, EvalPayload,
-    MAX_COMPREHENSION_ITEMS, MAX_EXPANDED_NODES, MAX_TEMPLATE_DEPTH, TypedValue,
-    parse_decimal_to_u256, parse_raw_u256,
+    ActionOutputSlot, AssetDef, CompoundMathError, CompoundSweepError, CompoundSweepLeg,
+    CompoundSweepMode, CompoundSweepPlan, ConstMapKey, ConstValue, DecimalParseError, EvalEnv,
+    EvalPayload, MAX_COMPOUNDS_PER_YEAR, MAX_COMPREHENSION_ITEMS, MAX_EXPANDED_NODES,
+    MAX_TEMPLATE_DEPTH, OptimalCompoundResult, TypedValue, compound_apy_bps,
+    optimal_compound_cadence, parse_decimal_to_u256, parse_raw_u256, plan_compound_sweep,
+    u256_isqrt,
 };
 pub use parser::{ParseOutput, parse_source, source_file_from_bytes};
 pub use render::{RenderTheme, diagnostic_to_miette_report, render_diagnostic, render_envelope};

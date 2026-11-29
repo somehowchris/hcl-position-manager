@@ -33,9 +33,9 @@ assert status == "pass", f"Expected status=pass, got {status}"
 assert violations == [], f"Unexpected violations: {violations}"
 for scheme in ("light", "dark"):
     tokens = data["themes"][scheme]["tokens"]
-    assert len(tokens) == 30, f"Expected 30 tokens in {scheme}, got {len(tokens)}"
+    assert len(tokens) == 33, f"Expected 33 tokens in {scheme}, got {len(tokens)}"
     assert all(t["in_gamut"] for t in tokens.values()), f"Out-of-gamut token found in {scheme}"
-print("OK: Structured --json output verified (60/60 sRGB in-gamut tokens, 0 violations).")
+print("OK: Structured --json output verified (66/66 sRGB in-gamut tokens, 0 violations).")
 '
 
 # 3. Once Phase 4 creates apps/web/src/styles/tokens.css, validate the live CSS file directly too

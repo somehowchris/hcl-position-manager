@@ -1,0 +1,307 @@
+"use client";
+
+/**
+ * Financial Display Primitives (ADR-026 / SPEC-10 §4.2, §4.3 / SPEC-11 C1-C10, F5, F6).
+ *
+ * - <Amount>: ALWAYS renders in `--ink` (AAA >= 14:1), tabular-nums, <bdi dir="ltr">,
+ *   explicit `+`/`−` (U+2212), unpriced renders `—` + `unpriced` pill (never `0`),
+ *   keyboard `i`/`Enter` opens <ProvenancePopover>.
+ * - <AddressChip>: EIP-55 middle-truncated >= 6+4 chars, full value on focus, localized copy button.
+ * - <SvgPatternsDefs>: Firn stipple + Ice solid + all 8 mandatory CVD+ chart patterns.
+ */
+
+import React, { useCallback, useId, useState } from "react";
+import {
+  formatDecimalString,
+  truncateAddress,
+  type ValuationOutcomeKind,
+} from "@/lib/format/amount";
+import { usePreferences } from "@/components/providers/PreferencesProvider";
+import { StatusGlyph } from "@/components/glacier/StatusGlyph";
+
+export interface AmountProvenance {
+  readonly source: string;
+  readonly block: string;
+  readonly method: string;
+  readonly freshness: string;
+}
+
+export interface AmountProps {
+  readonly value: string | null | undefined;
+  readonly denom?: string;
+  readonly signed?: boolean;
+  readonly decimals?: number;
+  readonly compact?: boolean;
+  readonly outcome?: ValuationOutcomeKind;
+  readonly prefixAtLeast?: boolean;
+  readonly provenance?: AmountProvenance;
+  readonly className?: string;
+  readonly "data-testid"?: string;
+}
+
+export function Amount({
+  value,
+  denom,
+  signed = false,
+  decimals = 2,
+  compact = false,
+  outcome = "valued",
+  prefixAtLeast = false,
+  provenance,
+  className = "",
+  "data-testid": testId,
+}: AmountProps) {
+  const { locale, t } = usePreferences();
+  const [open, setOpen] = useState(false);
+  const popoverId = useId();
+
+  const isUnpriced = outcome === "unpriced" || value === null || value === undefined;
+  const isUnavailable = outcome === "locked" || outcome === "no_executable_route";
+
+  const formatted = isUnpriced
+    ? "—"
+    : formatDecimalString(value, {
+        locale,
+        signed,
+        minimumFractionDigits: decimals,
+        maximumFractionDigits: decimals,
+        compact,
+        prefixAtLeast: prefixAtLeast || outcome === "incomplete",
+      });
+
+  const onKeyDown = useCallback(
+    (ev: React.KeyboardEvent<HTMLButtonElement>) => {
+      if (ev.key === "i" || ev.key === "I") {
+        ev.preventDefault();
+        setOpen((prev) => !prev);
+      } else if (ev.key === "Escape") {
+        setOpen(false);
+      }
+    },
+    [],
+  );
+
+  const innerContent = (
+    <span className="inline-flex items-baseline gap-1.5">
+      {outcome === "incomplete" && <StatusGlyph state="incomplete" decorative />}
+      <bdi dir="ltr" data-ui-number="true" className={`text-ink tabular-nums ${className}`.trim()}>
+        {isUnavailable ? t("fin.exitUnavailable") : formatted}
+      </bdi>
+      {denom && !isUnavailable && !isUnpriced && (
+        <span className="type-caption text-ink-3 font-normal">{denom}</span>
+      )}
+      {isUnpriced && (
+        <span className="inline-flex items-center gap-1 rounded-full border border-line-control bg-well px-2 py-0.5 type-caption text-ink-2">
+          <StatusGlyph state="incomplete" decorative />
+          {t("fin.unpriced")}
+        </span>
+      )}
+    </span>
+  );
+
+  if (!provenance) {
+    return (
+      <span data-testid={testId} className="inline-flex items-baseline">
+        {innerContent}
+      </span>
+    );
+  }
+
+  return (
+    <span className="relative inline-flex items-baseline">
+      <button
+        type="button"
+        data-testid={testId}
+        aria-expanded={open}
+        aria-controls={popoverId}
+        onClick={() => setOpen((prev) => !prev)}
+        onKeyDown={onKeyDown}
+        className="inline-flex items-baseline rounded-md underline decoration-line-control decoration-dotted underline-offset-4 hover:decoration-glacier transition-colors transition-quick"
+      >
+        {innerContent}
+      </button>
+      {open && (
+        <div
+          id={popoverId}
+          role="dialog"
+          aria-label={t("fin.provenanceTitle")}
+          className="firn-popover absolute start-0 top-full z-40 mt-2 w-72 p-4 text-start"
+        >
+          <div className="flex items-center justify-between gap-2 pb-2 border-b border-rule">
+            <span className="type-body-sm font-medium text-ink">{t("fin.provenanceTitle")}</span>
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              className="rounded-md px-1.5 py-0.5 type-caption text-ink-2 hover:bg-well hover:text-ink"
+            >
+              {t("fin.close")}
+            </button>
+          </div>
+          <dl className="mt-2.5 space-y-1.5 type-caption">
+            <div className="flex justify-between gap-2">
+              <dt className="text-ink-3">{t("fin.source")}</dt>
+              <dd className="text-ink text-end font-medium">{provenance.source}</dd>
+            </div>
+            <div className="flex justify-between gap-2">
+              <dt className="text-ink-3">{t("fin.block")}</dt>
+              <dd className="text-ink font-mono text-end">{provenance.block}</dd>
+            </div>
+            <div className="flex justify-between gap-2">
+              <dt className="text-ink-3">{t("fin.method")}</dt>
+              <dd className="text-ink text-end">{provenance.method}</dd>
+            </div>
+            <div className="flex justify-between gap-2">
+              <dt className="text-ink-3">{t("fin.freshness")}</dt>
+              <dd className="text-ink-2 text-end">{provenance.freshness}</dd>
+            </div>
+          </dl>
+        </div>
+      )}
+    </span>
+  );
+}
+
+export function AddressChip({
+  address,
+  label,
+  head = 6,
+  tail = 4,
+  className = "",
+  "data-testid": testId,
+}: {
+  readonly address: string;
+  readonly label?: string;
+  readonly head?: number;
+  readonly tail?: number;
+  readonly className?: string;
+  readonly "data-testid"?: string;
+}) {
+  const { t } = usePreferences();
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(address);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      setCopied(false);
+    }
+  }, [address]);
+
+  return (
+    <span
+      data-slot="address-chip"
+      data-testid={testId}
+      className={`inline-flex items-center gap-1.5 rounded-lg border border-rule bg-well px-2.5 py-1 ${className}`.trim()}
+    >
+      {label && <span className="type-caption text-ink-2">{label}</span>}
+      <bdi dir="ltr" title={address} className="type-hash text-ink select-all">
+        {address.length > head + tail + 3 ? (
+          <>
+            {address.slice(0, head + 2)}…
+            <span data-slot="address-tail" className="font-medium">
+              {address.slice(-tail)}
+            </span>
+          </>
+        ) : (
+          truncateAddress(address, head, tail)
+        )}
+      </bdi>
+      <button
+        type="button"
+        onClick={handleCopy}
+        aria-label={`${t("fin.copyAddress")}: ${address}`}
+        title={address}
+        className="rounded px-1.5 py-0.5 type-caption text-ink-2 hover:bg-sheet hover:text-ink transition-colors transition-quick"
+      >
+        {copied ? t("fin.copied") : t("fin.copy")}
+      </button>
+    </span>
+  );
+}
+
+/**
+ * Shared SVG <defs> for Firn & Ice valuation encoding + all 8 CVD+ semantic patterns.
+ */
+export function SvgPatternsDefs({ idPrefix = "glacier" }: { readonly idPrefix?: string }) {
+  return (
+    <defs>
+      {/* Firn (Accounting Mark): porous compressed-snow stipple — CVD-safe by density */}
+      <pattern id={`${idPrefix}-firn`} width="6" height="6" patternUnits="userSpaceOnUse">
+        <rect width="6" height="6" fill="var(--paper)" />
+        <circle cx="1.8" cy="1.8" r="1.05" fill="var(--ink-2)" fillOpacity="0.45" />
+        <circle cx="4.8" cy="4.8" r="0.9" fill="var(--ink-3)" fillOpacity="0.35" />
+      </pattern>
+
+      {/* Ice (Realizable Exit): solid crystalline lagoon fill */}
+      <pattern id={`${idPrefix}-ice`} width="6" height="6" patternUnits="userSpaceOnUse">
+        <rect width="6" height="6" fill="var(--lagoon-mark)" />
+      </pattern>
+
+      {/* Principal: Slate solid */}
+      <pattern id={`${idPrefix}-principal`} width="6" height="6" patternUnits="userSpaceOnUse">
+        <rect width="6" height="6" fill="var(--slate-mark)" />
+      </pattern>
+
+      {/* Native Yield: Lagoon solid + fine crystal dot for CVD+ */}
+      <pattern id={`${idPrefix}-yield`} width="6" height="6" patternUnits="userSpaceOnUse">
+        <rect width="6" height="6" fill="var(--lagoon-mark)" />
+        <circle cx="3" cy="3" r="0.85" fill="var(--paper)" fillOpacity="0.38" />
+      </pattern>
+
+      {/* Incentives: Lilac 45° stripes */}
+      <pattern
+        id={`${idPrefix}-incentives`}
+        width="6"
+        height="6"
+        patternUnits="userSpaceOnUse"
+        patternTransform="rotate(45)"
+      >
+        <rect width="6" height="6" fill="var(--lilac-wash)" />
+        <line x1="0" y1="0" x2="0" y2="6" stroke="var(--lilac-mark)" strokeWidth="3.2" />
+      </pattern>
+
+      {/* Costs (gas/fees/slippage): Ember horizontal lines */}
+      <pattern id={`${idPrefix}-costs`} width="6" height="5" patternUnits="userSpaceOnUse">
+        <rect width="6" height="5" fill="var(--ember-wash)" />
+        <line x1="0" y1="2" x2="6" y2="2" stroke="var(--ember-mark)" strokeWidth="2.4" />
+      </pattern>
+
+      {/* Debt / Liability: Ember-ink crosshatch */}
+      <pattern id={`${idPrefix}-debt`} width="6" height="6" patternUnits="userSpaceOnUse">
+        <rect width="6" height="6" fill="var(--ember-wash)" />
+        <path d="M0 0L6 6M6 0L0 6" stroke="var(--ember-ink)" strokeWidth="1.2" />
+      </pattern>
+
+      {/* Inefficiency Gap: ink-3 135° hatch */}
+      <pattern
+        id={`${idPrefix}-gap`}
+        width="6"
+        height="6"
+        patternUnits="userSpaceOnUse"
+        patternTransform="rotate(135)"
+      >
+        <rect width="6" height="6" fill="var(--well)" />
+        <line x1="0" y1="0" x2="0" y2="6" stroke="var(--ink-3)" strokeWidth="1.6" />
+      </pattern>
+
+      {/* Unpriced: dotted outline, no fill */}
+      <pattern id={`${idPrefix}-unpriced`} width="6" height="6" patternUnits="userSpaceOnUse">
+        <circle cx="2" cy="2" r="0.95" fill="var(--ink-3)" />
+      </pattern>
+
+      {/* Critical: 6px garnet 45° band */}
+      <pattern
+        id={`${idPrefix}-critical`}
+        width="8"
+        height="8"
+        patternUnits="userSpaceOnUse"
+        patternTransform="rotate(45)"
+      >
+        <rect width="8" height="8" fill="var(--garnet-wash)" />
+        <line x1="0" y1="0" x2="0" y2="8" stroke="var(--garnet-mark)" strokeWidth="4" />
+      </pattern>
+    </defs>
+  );
+}

@@ -1,0 +1,4 @@
+# Keep archived Markdown critique logs tracked; ignore transient scratch files.
+*
+!*.md
+!.gitignore

@@ -1,0 +1,594 @@
+//! Shared zero-`dyn`, zero-clone (`Arc`-backed) Axum application state (`SPEC-09 §4.1`).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use alloy_primitives::Address;
+use hpm_domain::{
+    AssetId, Chain, DualValuation, FrictionBreakdown, InefficiencyStatus, PortfolioSnapshot,
+    SCHEMA_VERSION, SignedBaseAmountDto, SimulationCertificate, ValuationCompleteness,
+    ValuationOutcome,
+};
+use hpm_protocols::{ProtocolError, ProtocolModuleKind, ProtocolModuleRegistry};
+use hpm_registry::{ContractRegistry, RegistryError};
+use hpm_runtime::{HpmRuntime, RuntimeConfig};
+use parking_lot::Mutex;
+
+use crate::config::ApiConfig;
+use crate::dto::{
+    ModuleDagEdgeDto, PlanApiResponse, PortfolioSnapshotDto, ProtocolCatalogResponse,
+    ProtocolModuleDto, SimulateResponse, UnsignedEip1559TxDto, VerifiedContractBindingDto,
+};
+use crate::events::EventBus;
+use crate::metrics::ApiMetrics;
+use crate::telemetry::{OtlpSpanExporter, now_unix_ms, now_unix_secs};
+
+/// Initialization error when loading workspace registries into [`ApiState`].
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ApiInitError {
+    /// Failed loading `contracts/manifest.toml` or verifying ABI SHA-256 digests.
+    #[error("contract registry load failed: {0}")]
+    ContractRegistry(#[from] RegistryError),
+    /// Failed loading `protocols/manifest.toml` or verifying `.hcl` SHA-256 digests.
+    #[error("protocol module registry load failed: {0}")]
+    ProtocolRegistry(#[from] ProtocolError),
+    /// Failed initializing runtime defaults.
+    #[error("runtime initialization failed: {0}")]
+    Runtime(#[from] Box<hpm_runtime::RuntimeError>),
+}
+
+/// Cached plan artifact retained for follow-up `POST /v1/simulate` calls by `plan_id`.
+#[derive(Debug)]
+pub struct CachedPlan {
+    /// Original logical HCL filename.
+    pub path: String,
+    /// Original HCL strategy source.
+    pub source: String,
+    /// HCL `input` variable bindings supplied when compiling this plan.
+    pub input_bindings: BTreeMap<String, String>,
+    /// Planned response payload (shared zero-copy via `Arc`).
+    pub response: Arc<PlanApiResponse>,
+}
+
+/// Cached sealed unsigned execution artifact produced by a **live-fork, onchain-guard-verified**
+/// `POST /v1/simulate` and verified by `POST /v1/execute` (`INV-CLI-06`, `FC-01`, `FC-10`).
+#[derive(Debug)]
+pub struct CachedExecution {
+    /// Canonical lowered `ExecutionId` (`0x`-prefixed hex).
+    pub execution_id: String,
+    /// Authenticated `approval_digest` (`0x`-prefixed hex).
+    pub approval_digest: String,
+    /// Last 6 hex characters of `approval_digest` required for Tier-2 confirmation (`N-B1`).
+    pub approval_digest_suffix: String,
+    /// Confirmation tier (`"tier_1_clean"` or `"tier_2_caution_digest"`).
+    pub confirmation_tier: String,
+    /// Execution environment mode (MUST be `"live_fork"` for execution!).
+    pub simulation_mode: String,
+    /// `true` iff `HpmPostConditionGuard` runtime bytecode was verified onchain at the pinned block.
+    pub guard_verified_onchain: bool,
+    /// Non-reversible BLAKE3 session key owning this cached execution.
+    pub session_key: String,
+    /// Authenticated `SimulationCertificate` minted by local REVM 42.
+    pub certificate: SimulationCertificate,
+    /// Defense-in-depth flag confirming the simulation passed without blocking alerts (`FC-01`).
+    pub can_approve: bool,
+    /// Strictly unsigned EIP-1559 transaction payloads matching the lowered & simulated bytes.
+    pub unsigned_txs: Vec<UnsignedEip1559TxDto>,
+}
+
+/// Atomic read-only snapshot of the latest simulated review served by `GET /v1/review/latest`.
+///
+/// Scoped per authenticated session and strictly fail-closed: offline witness or blocked
+/// simulations are NEVER signable.
+#[derive(Debug)]
+pub struct LatestReviewRecord {
+    /// Latest simulated Flow DAG plan (shared zero-copy via `Arc`).
+    pub plan: Arc<PlanApiResponse>,
+    /// Latest local REVM simulation response (shared zero-copy via `Arc`).
+    pub simulation: Arc<SimulateResponse>,
+    /// Execution environment mode (`"live_fork"` or `"offline_witness"`).
+    pub simulation_mode: String,
+    /// `true` ONLY when `HpmPostConditionGuard` was verified onchain at the live fork block.
+    pub guard_verified_onchain: bool,
+    /// Strictly fail-closed pass indicator (`true` iff REVM succeeded, 0 blocking alerts, cert minted).
+    pub passed: bool,
+    /// Unix epoch milliseconds when this snapshot was recorded.
+    pub recorded_at_unix_ms: u64,
+}
+
+/// Bounded FIFO eviction map for cached plans and executions (prevents unbounded memory growth).
+#[derive(Debug)]
+struct BoundedMap<V> {
+    capacity: usize,
+    order: VecDeque<String>,
+    entries: BTreeMap<String, Arc<V>>,
+}
+
+impl<V> BoundedMap<V> {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.max(8);
+        Self {
+            capacity: cap,
+            order: VecDeque::with_capacity(cap),
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn insert(&mut self, key: String, value: Arc<V>) {
+        if !self.entries.contains_key(key.as_str()) {
+            while self.entries.len() >= self.capacity {
+                if let Some(evicted) = self.order.pop_front() {
+                    let _ = self.entries.remove(evicted.as_str());
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(String::from(key.as_str()));
+        }
+        let _ = self.entries.insert(key, value);
+    }
+
+    fn get(&self, key: &str) -> Option<Arc<V>> {
+        self.entries.get(key).map(Arc::clone)
+    }
+}
+
+#[derive(Debug)]
+struct ApiStateInner {
+    config: ApiConfig,
+    runtime: HpmRuntime,
+    protocol_modules: ProtocolModuleRegistry,
+    protocol_catalog: Arc<ProtocolCatalogResponse>,
+    metrics: Arc<ApiMetrics>,
+    events: EventBus,
+    otlp: OtlpSpanExporter,
+    started_at: Instant,
+    /// Optional server-side clock override (`0` = real wall clock; NEVER controllable over HTTP!).
+    clock_override_unix_secs: AtomicU64,
+    plans: Mutex<BoundedMap<CachedPlan>>,
+    executions: Mutex<BoundedMap<CachedExecution>>,
+    /// Bounded record of offline-witness / unverified-guard `execution_id`s so `POST /v1/execute`
+    /// returns explicit `422 HPM-SIM-UNVERIFIED` instead of generic 404.
+    unverified_executions: Mutex<BoundedMap<String>>,
+    /// Session-scoped latest review snapshots keyed by non-reversible BLAKE3 session slot key.
+    latest_reviews: Mutex<BoundedMap<LatestReviewRecord>>,
+    portfolio: Mutex<Arc<PortfolioSnapshotDto>>,
+}
+
+/// Statically typed, zero-`dyn` Axum application state (`SPEC-09 §4.1`).
+///
+/// Cloning [`ApiState`] performs a single O(1) `Arc::clone` refcount bump with zero heap copies.
+#[derive(Debug)]
+pub struct ApiState {
+    inner: Arc<ApiStateInner>,
+}
+
+impl Clone for ApiState {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl ApiState {
+    /// Returns a zero-copy shared handle via `Arc::clone` (O(1) refcount bump).
+    #[must_use]
+    pub fn share(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// Constructs [`ApiState`] directly from an already configured [`HpmRuntime`] and verified
+    /// [`ProtocolModuleRegistry`].
+    #[must_use]
+    pub fn new(
+        config: ApiConfig,
+        runtime: HpmRuntime,
+        protocol_modules: ProtocolModuleRegistry,
+    ) -> Self {
+        let protocol_catalog = Arc::new(build_protocol_catalog(
+            &protocol_modules,
+            runtime.registry(),
+        ));
+        let metrics = Arc::new(ApiMetrics::new());
+        let events = EventBus::new(config.sse_buffer_capacity);
+        let otlp =
+            OtlpSpanExporter::start_optional(config.otlp_endpoint.as_deref(), Arc::clone(&metrics));
+        let cache_cap = config.artifact_cache_capacity;
+        let default_portfolio = Arc::new(empty_portfolio_snapshot(
+            Address::ZERO,
+            runtime.config().base_currency,
+            now_unix_ms(),
+        ));
+        Self {
+            inner: Arc::new(ApiStateInner {
+                config,
+                runtime,
+                protocol_modules,
+                protocol_catalog,
+                metrics,
+                events,
+                otlp,
+                started_at: Instant::now(),
+                clock_override_unix_secs: AtomicU64::new(0),
+                plans: Mutex::new(BoundedMap::new(cache_cap)),
+                executions: Mutex::new(BoundedMap::new(cache_cap)),
+                unverified_executions: Mutex::new(BoundedMap::new(cache_cap)),
+                latest_reviews: Mutex::new(BoundedMap::new(cache_cap)),
+                portfolio: Mutex::new(default_portfolio),
+            }),
+        }
+    }
+
+    /// Loads `contracts/` and `protocols/` from `workspace_root` and constructs a ready [`ApiState`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiInitError`] if either manifest fails cryptographic SHA-256 or DAG verification.
+    pub fn from_workspace(
+        workspace_root: &Path,
+        config: ApiConfig,
+        runtime_config: RuntimeConfig,
+    ) -> Result<Self, ApiInitError> {
+        let contracts_dir = workspace_root.join("contracts");
+        let contract_registry = Arc::new(ContractRegistry::load_from_dir(&contracts_dir)?);
+        let protocol_modules = ProtocolModuleRegistry::load_from_workspace(workspace_root)?;
+        let runtime = HpmRuntime::new(runtime_config, contract_registry);
+        Ok(Self::new(config, runtime, protocol_modules))
+    }
+
+    /// Replaces the active in-memory [`PortfolioSnapshotDto`] served by `GET /v1/positions`.
+    pub fn set_portfolio(&self, snapshot: PortfolioSnapshotDto) {
+        let mut guard = self.inner.portfolio.lock();
+        *guard = Arc::new(snapshot);
+    }
+
+    /// Atomically updates the latest simulated review snapshot for `session_key` served by
+    /// `GET /v1/review/latest`.
+    pub fn set_latest_review(&self, session_key: String, record: LatestReviewRecord) {
+        let mut guard = self.inner.latest_reviews.lock();
+        guard.insert(session_key, Arc::new(record));
+    }
+
+    /// Returns a zero-copy `Arc` handle to the latest simulated review snapshot for `session_key`,
+    /// or `None` if no simulation has been run yet in this session.
+    #[must_use]
+    pub fn latest_review(&self, session_key: &str) -> Option<Arc<LatestReviewRecord>> {
+        let guard = self.inner.latest_reviews.lock();
+        guard.get(session_key)
+    }
+
+    /// Records an `execution_id` as an unverified/offline simulation reason scoped to
+    /// `session_key` so `POST /v1/execute` fails closed with `422 HPM-SIM-UNVERIFIED`.
+    pub fn record_unverified_execution(
+        &self,
+        session_key: &str,
+        execution_id: &str,
+        reason: String,
+    ) {
+        let mut guard = self.inner.unverified_executions.lock();
+        guard.insert(
+            scoped_artifact_key(session_key, execution_id),
+            Arc::new(reason),
+        );
+    }
+
+    /// Looks up whether `execution_id` came from an unverified/offline simulation in `session_key`.
+    #[must_use]
+    pub fn unverified_execution_reason(
+        &self,
+        session_key: &str,
+        execution_id: &str,
+    ) -> Option<Arc<String>> {
+        let guard = self.inner.unverified_executions.lock();
+        let scoped = scoped_artifact_key(session_key, execution_id);
+        guard.get(scoped.as_str())
+    }
+
+    /// Returns a zero-copy `Arc` handle to the active [`PortfolioSnapshotDto`].
+    #[must_use]
+    pub fn portfolio(&self) -> Arc<PortfolioSnapshotDto> {
+        let guard = self.inner.portfolio.lock();
+        Arc::clone(&guard)
+    }
+
+    /// Borrows the server [`ApiConfig`].
+    #[must_use]
+    pub fn config(&self) -> &ApiConfig {
+        &self.inner.config
+    }
+
+    /// Borrows the underlying [`HpmRuntime`].
+    #[must_use]
+    pub fn runtime(&self) -> &HpmRuntime {
+        &self.inner.runtime
+    }
+
+    /// Borrows the verified `ADR-025` [`ProtocolModuleRegistry`].
+    #[must_use]
+    pub fn protocol_modules(&self) -> &ProtocolModuleRegistry {
+        &self.inner.protocol_modules
+    }
+
+    /// Borrows the precomputed `ADR-025` [`ProtocolCatalogResponse`].
+    #[must_use]
+    pub fn protocol_catalog(&self) -> &ProtocolCatalogResponse {
+        self.inner.protocol_catalog.as_ref()
+    }
+
+    /// Returns a zero-copy `Arc` handle to the precomputed `ADR-025` [`ProtocolCatalogResponse`].
+    #[must_use]
+    pub fn protocol_catalog_arc(&self) -> Arc<ProtocolCatalogResponse> {
+        Arc::clone(&self.inner.protocol_catalog)
+    }
+
+    /// Returns the authoritative server Unix timestamp in seconds (wall clock, or an internal
+    /// server-side test override — NEVER controllable from HTTP request payloads, `FC-01`).
+    #[must_use]
+    pub fn current_unix_secs(&self) -> u64 {
+        let override_secs = self.inner.clock_override_unix_secs.load(Ordering::Relaxed);
+        if override_secs == 0 {
+            now_unix_secs()
+        } else {
+            override_secs
+        }
+    }
+
+    /// Sets an internal server-side clock override for deterministic expiration testing (`None`
+    /// restores the real wall clock). This is never exposed over HTTP.
+    pub fn set_clock_override_for_testing(&self, unix_secs: Option<u64>) {
+        self.inner
+            .clock_override_unix_secs
+            .store(unix_secs.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// Borrows the atomic Prometheus [`ApiMetrics`] registry.
+    #[must_use]
+    pub fn metrics(&self) -> &ApiMetrics {
+        self.inner.metrics.as_ref()
+    }
+
+    /// Borrows the bounded SSE/WS [`EventBus`].
+    #[must_use]
+    pub fn events(&self) -> &EventBus {
+        &self.inner.events
+    }
+
+    /// Borrows the optional OTLP/HTTP span exporter.
+    #[must_use]
+    pub fn otlp(&self) -> &OtlpSpanExporter {
+        &self.inner.otlp
+    }
+
+    /// Returns whole seconds since this server state was instantiated.
+    #[must_use]
+    pub fn uptime_secs(&self) -> u64 {
+        self.inner.started_at.elapsed().as_secs()
+    }
+
+    /// Publishes an unscoped global event onto the SSE/WS bus and increments the Prometheus counter.
+    pub fn publish_event(
+        &self,
+        event: &str,
+        plan_id: Option<String>,
+        run_id: Option<String>,
+        data: serde_json::Value,
+    ) -> u64 {
+        let seq = self
+            .inner
+            .events
+            .publish(event, now_unix_ms(), plan_id, run_id, data);
+        self.inner.metrics.record_sse_event_published();
+        seq
+    }
+
+    /// Publishes a session-scoped event onto the SSE/WS bus (`New Major 1`): only streams
+    /// authenticated under `session_key` receive this event!
+    pub fn publish_session_event(
+        &self,
+        session_key: &str,
+        event: &str,
+        plan_id: Option<String>,
+        run_id: Option<String>,
+        data: serde_json::Value,
+    ) -> u64 {
+        let seq = self.inner.events.publish_scoped(
+            event,
+            now_unix_ms(),
+            plan_id,
+            run_id,
+            Some(String::from(session_key)),
+            data,
+        );
+        self.inner.metrics.record_sse_event_published();
+        seq
+    }
+
+    /// Stores a planned strategy in the bounded session-scoped plan cache (`New Major 1`).
+    pub fn cache_plan(&self, session_key: &str, plan_id: &str, cached: CachedPlan) {
+        let mut guard = self.inner.plans.lock();
+        guard.insert(scoped_artifact_key(session_key, plan_id), Arc::new(cached));
+    }
+
+    /// Looks up a cached plan by `(session_key, plan_id)` (`New Major 1`).
+    #[must_use]
+    pub fn get_plan(&self, session_key: &str, plan_id: &str) -> Option<Arc<CachedPlan>> {
+        let guard = self.inner.plans.lock();
+        let scoped = scoped_artifact_key(session_key, plan_id);
+        guard.get(scoped.as_str())
+    }
+
+    /// Stores a simulated sealed unsigned bundle in the bounded session-scoped execution cache
+    /// (`New Major 1`).
+    pub fn cache_execution(&self, session_key: &str, execution_id: &str, cached: CachedExecution) {
+        let mut guard = self.inner.executions.lock();
+        guard.insert(
+            scoped_artifact_key(session_key, execution_id),
+            Arc::new(cached),
+        );
+    }
+
+    /// Looks up a cached execution by `(session_key, execution_id)` (`New Major 1`).
+    #[must_use]
+    pub fn get_execution(
+        &self,
+        session_key: &str,
+        execution_id: &str,
+    ) -> Option<Arc<CachedExecution>> {
+        let guard = self.inner.executions.lock();
+        let scoped = scoped_artifact_key(session_key, execution_id);
+        guard.get(scoped.as_str())
+    }
+}
+
+fn scoped_artifact_key(session_key: &str, artifact_id: &str) -> String {
+    format!("{session_key}:{artifact_id}")
+}
+
+/// Builds the complete live `ADR-025` [`ProtocolCatalogResponse`].
+///
+/// Compiles and summarizes all 35 SHA-256 `.hcl` modules, 58+ protocols, 130+ verified contract
+/// bindings, and the acyclic `depends_on` DAG from [`ProtocolModuleRegistry`] and
+/// [`ContractRegistry`].
+#[must_use]
+pub fn build_protocol_catalog(
+    protocol_modules: &ProtocolModuleRegistry,
+    contract_registry: &ContractRegistry,
+) -> ProtocolCatalogResponse {
+    let mut modules = Vec::with_capacity(protocol_modules.len());
+    let mut archetype_count = 0usize;
+    let mut protocol_module_count = 0usize;
+    let mut catalog_module_count = 0usize;
+    let mut protocol_slugs: BTreeSet<String> = BTreeSet::new();
+    let mut depends_on_dag: Vec<ModuleDagEdgeDto> = Vec::new();
+    let mut verified_contract_bindings_count = 0usize;
+
+    for entry in protocol_modules.entries().values() {
+        match entry.kind {
+            ProtocolModuleKind::Archetype => {
+                archetype_count = archetype_count.saturating_add(1);
+            }
+            ProtocolModuleKind::Protocol => {
+                protocol_module_count = protocol_module_count.saturating_add(1);
+            }
+            ProtocolModuleKind::Catalog => {
+                catalog_module_count = catalog_module_count.saturating_add(1);
+            }
+        }
+        for slug in &entry.protocols {
+            let _ = protocol_slugs.insert(String::from(slug.as_str()));
+        }
+        for dep in &entry.depends_on {
+            depends_on_dag.push(ModuleDagEdgeDto {
+                from_path: String::from(entry.path.as_str()),
+                to_path: String::from(dep.as_str()),
+            });
+        }
+        if let Ok(compiled) =
+            protocol_modules.compile_module(entry.path.as_str(), contract_registry)
+        {
+            verified_contract_bindings_count =
+                verified_contract_bindings_count.saturating_add(compiled.contracts.len());
+            for slug in compiled.protocols.keys() {
+                let _ = protocol_slugs.insert(String::from(slug.as_str()));
+            }
+        }
+        modules.push(ProtocolModuleDto::from_entry(entry));
+    }
+
+    let contract_bindings: Vec<VerifiedContractBindingDto> = contract_registry
+        .iter_contracts()
+        .map(|vc| VerifiedContractBindingDto {
+            id: String::from(vc.id.as_str()),
+            protocol: String::from(vc.protocol.as_str()),
+            version: String::from(vc.version.as_str()),
+            tier: vc.tier,
+            chain_id: vc.chain_id.0,
+            address: vc.address.to_checksum(None),
+            codehash: format!("{:#x}", vc.codehash),
+            proxy_kind: format!("{:?}", vc.proxy_kind),
+            abi_path: String::from(vc.abi_path.as_str()),
+        })
+        .collect();
+
+    let protocols: Vec<String> = protocol_slugs.into_iter().collect();
+    let manifest_contracts_count = contract_bindings.len();
+
+    ProtocolCatalogResponse {
+        schema_version: String::from(SCHEMA_VERSION),
+        module_count: modules.len(),
+        archetype_count,
+        protocol_module_count,
+        catalog_module_count,
+        protocol_count: protocols.len(),
+        verified_contract_bindings_count,
+        manifest_contracts_count,
+        modules,
+        protocols,
+        depends_on_dag,
+        contract_bindings,
+    }
+}
+
+/// Constructs an empty canonical [`PortfolioSnapshotDto`] for onboarding / initial server state.
+#[must_use]
+pub fn empty_portfolio_snapshot(
+    owner: Address,
+    base_currency: AssetId,
+    observed_unix_ms: u64,
+) -> PortfolioSnapshotDto {
+    let zero_amt = || SignedBaseAmountDto {
+        denom: base_currency,
+        raw_signed: String::from("0"),
+        display: String::from("0.00"),
+    };
+    let domain_snap = PortfolioSnapshot {
+        schema_version: String::from(SCHEMA_VERSION),
+        owner,
+        base_currency,
+        block_refs: Vec::new(),
+        observed_unix_ms,
+        total_dual_valuation: DualValuation {
+            base_currency,
+            mark_outcome: ValuationOutcome::Valued,
+            unwind_outcome: ValuationOutcome::Valued,
+            onchain_mark_base: Some(String::from("0")),
+            swap_realizable_base: Some(String::from("0")),
+            joint_realizable_base: Some(String::from("0")),
+            inefficiency_gap_base: Some(String::from("0")),
+            inefficiency_gap_bps: Some(0),
+            friction_breakdown: FrictionBreakdown {
+                slippage_base: String::from("0"),
+                protocol_exit_fees_base: String::from("0"),
+                gas_cost_base: String::from("0"),
+                unexplained_leak_base: String::from("0"),
+            },
+            status: InefficiencyStatus::Nominal,
+            completeness: ValuationCompleteness::Complete,
+        },
+        total_principal_base: zero_amt(),
+        total_accrued_yield_base: zero_amt(),
+        total_incentives_base: zero_amt(),
+        total_fees_base: zero_amt(),
+        total_realized_pnl_base: zero_amt(),
+        total_unrealized_pnl_base: zero_amt(),
+        positions: Vec::new(),
+        completeness: ValuationCompleteness::Complete,
+    };
+    PortfolioSnapshotDto::from_domain(&domain_snap, None)
+}
+
+/// Canonical USDC asset on Base (`8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`) helper.
+#[must_use]
+pub const fn default_base_usdc() -> AssetId {
+    AssetId::erc20(
+        Chain::Base,
+        alloy_primitives::address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+    )
+}

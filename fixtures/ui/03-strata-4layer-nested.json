@@ -1,0 +1,785 @@
+{
+  "frozen_unix_secs": 1795876200,
+  "portfolio": {
+    "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    "block_refs": [
+      {
+        "chain": "base",
+        "chain_id": 8453,
+        "hash": "0x8f4c2a91e3b7d5064c8a1f9e2b7d40536a8e1c94f2b5703d6e1a84c9b2f057e3",
+        "number": 54218400,
+        "parent_hash": "0x3d9a7c14f8b2e6059a4d7c1e3f8b52061c9e4a73b8d2605f4a1c9e7b3d8025f6",
+        "state_root": "0x6e2b9d47a1f5c8302e7b9d4a6f1c58034b9e2d76a1f8305c7d4b9e1a6f2083c5",
+        "timestamp": 1795876196
+      }
+    ],
+    "claim_graph": {
+      "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "capacity_haircut_base": "0",
+      "excluded_look_through_count": 3,
+      "gross_mark_base": "73989120000",
+      "gross_realizable_base": "73708400000",
+      "held_root_count": 2,
+      "net_mark_base": "73989120000",
+      "net_realizable_base": "73708400000",
+      "total_liabilities_base": "0"
+    },
+    "completeness": "complete",
+    "observed_unix_ms": 1795876200000,
+    "owner": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+    "positions": [
+      {
+        "accrued_yield_base": {
+          "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "display": "0 USDC",
+          "raw_signed": "0"
+        },
+        "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "chain": "base",
+        "children": [
+          {
+            "accrued_yield_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "140 USDC",
+              "raw_signed": "140000000"
+            },
+            "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            "chain": "base",
+            "children": [
+              {
+                "accrued_yield_base": {
+                  "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                  "display": "612 USDC",
+                  "raw_signed": "612000000"
+                },
+                "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                "chain": "base",
+                "children": [
+                  {
+                    "accrued_yield_base": {
+                      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                      "display": "1280 USDC",
+                      "raw_signed": "1280000000"
+                    },
+                    "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                    "chain": "base",
+                    "children": [],
+                    "dual_valuation": {
+                      "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                      "completeness": "complete",
+                      "friction_breakdown": {
+                        "gas_cost_base": "1200000",
+                        "protocol_exit_fees_base": "27520000",
+                        "slippage_base": "142000000",
+                        "unexplained_leak_base": "0"
+                      },
+                      "inefficiency_gap_base": "170720000",
+                      "inefficiency_gap_bps": 41,
+                      "joint_realizable_base": "42418400000",
+                      "mark_outcome": "valued",
+                      "onchain_mark_base": "42589120000",
+                      "status": "nominal",
+                      "swap_realizable_base": "42418400000",
+                      "unwind_outcome": "valued"
+                    },
+                    "fees_base": {
+                      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                      "display": "20.68 USDC",
+                      "raw_signed": "20680000"
+                    },
+                    "health_factor_bps": null,
+                    "incentives_base": {
+                      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                      "display": "0 USDC",
+                      "raw_signed": "0"
+                    },
+                    "is_look_through_only": false,
+                    "label": "Pendle v4 PT-mooAeroCLM (25DEC2026)",
+                    "layer_depth": 3,
+                    "layer_kind": "yield_tokenization",
+                    "position_id": "strata.pendle_v4_pt",
+                    "principal_base": {
+                      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                      "display": "39800 USDC",
+                      "raw_signed": "39800000000"
+                    },
+                    "protocol": "pendle_v4",
+                    "realized_pnl_base": {
+                      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                      "display": "0 USDC",
+                      "raw_signed": "0"
+                    },
+                    "receipt_asset": "8453:0xE00bd3Df25fb187d6ABBB620b3dfd19839947b81",
+                    "receipt_quantity_raw": "11428100000000000000",
+                    "risk_flags": [
+                      "pendle_maturity_27d"
+                    ],
+                    "unrealized_pnl_base": {
+                      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                      "display": "2304.12 USDC",
+                      "raw_signed": "2304120000"
+                    },
+                    "yield_breakdown": [
+                      {
+                        "amount_base": {
+                          "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                          "display": "39800 USDC",
+                          "raw_signed": "39800000000"
+                        },
+                        "kind": "principal",
+                        "source_asset": null
+                      },
+                      {
+                        "amount_base": {
+                          "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                          "display": "1280 USDC",
+                          "raw_signed": "1280000000"
+                        },
+                        "kind": "native_yield",
+                        "source_asset": null
+                      },
+                      {
+                        "amount_base": {
+                          "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                          "display": "0 USDC",
+                          "raw_signed": "0"
+                        },
+                        "kind": "swap_fees",
+                        "source_asset": null
+                      },
+                      {
+                        "amount_base": {
+                          "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                          "display": "0 USDC",
+                          "raw_signed": "0"
+                        },
+                        "kind": "incentive_emissions",
+                        "source_asset": null
+                      },
+                      {
+                        "amount_base": {
+                          "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                          "display": "0 USDC",
+                          "raw_signed": "0"
+                        },
+                        "kind": "borrow_interest_paid",
+                        "source_asset": null
+                      },
+                      {
+                        "amount_base": {
+                          "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                          "display": "18 USDC",
+                          "raw_signed": "18000000"
+                        },
+                        "kind": "protocol_fees_paid",
+                        "source_asset": null
+                      },
+                      {
+                        "amount_base": {
+                          "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                          "display": "2.68 USDC",
+                          "raw_signed": "2680000"
+                        },
+                        "kind": "gas_fees_paid",
+                        "source_asset": null
+                      },
+                      {
+                        "amount_base": {
+                          "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                          "display": "329 USDC",
+                          "raw_signed": "329000000"
+                        },
+                        "kind": "price_move_and_il",
+                        "source_asset": null
+                      }
+                    ]
+                  }
+                ],
+                "dual_valuation": {
+                  "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                  "completeness": "complete",
+                  "friction_breakdown": {
+                    "gas_cost_base": "1200000",
+                    "protocol_exit_fees_base": "27520000",
+                    "slippage_base": "142000000",
+                    "unexplained_leak_base": "0"
+                  },
+                  "inefficiency_gap_base": "170720000",
+                  "inefficiency_gap_bps": 41,
+                  "joint_realizable_base": "42418400000",
+                  "mark_outcome": "valued",
+                  "onchain_mark_base": "42589120000",
+                  "status": "nominal",
+                  "swap_realizable_base": "42418400000",
+                  "unwind_outcome": "valued"
+                },
+                "fees_base": {
+                  "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                  "display": "27.6 USDC",
+                  "raw_signed": "27600000"
+                },
+                "health_factor_bps": null,
+                "incentives_base": {
+                  "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                  "display": "485 USDC",
+                  "raw_signed": "485000000"
+                },
+                "is_look_through_only": true,
+                "label": "Beefy CLM ERC-20 Wrapper (Aerodrome Slipstream WETH/wstETH)",
+                "layer_depth": 2,
+                "layer_kind": "clmm_vault_wrapper",
+                "position_id": "strata.beefy_clm",
+                "principal_base": {
+                  "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                  "display": "39800 USDC",
+                  "raw_signed": "39800000000"
+                },
+                "protocol": "beefy_clm",
+                "realized_pnl_base": {
+                  "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                  "display": "485 USDC",
+                  "raw_signed": "485000000"
+                },
+                "receipt_asset": "8453:0x1C7877051af66a0BC519f1245Eb1FaCFdB2F2A41",
+                "receipt_quantity_raw": "11428100000000000000",
+                "risk_flags": [
+                  "clmm_narrow_tick_band",
+                  "pendle_maturity_27d"
+                ],
+                "unrealized_pnl_base": {
+                  "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                  "display": "1044.8 USDC",
+                  "raw_signed": "1044800000"
+                },
+                "yield_breakdown": [
+                  {
+                    "amount_base": {
+                      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                      "display": "39800 USDC",
+                      "raw_signed": "39800000000"
+                    },
+                    "kind": "principal",
+                    "source_asset": null
+                  },
+                  {
+                    "amount_base": {
+                      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                      "display": "0 USDC",
+                      "raw_signed": "0"
+                    },
+                    "kind": "native_yield",
+                    "source_asset": null
+                  },
+                  {
+                    "amount_base": {
+                      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                      "display": "612 USDC",
+                      "raw_signed": "612000000"
+                    },
+                    "kind": "swap_fees",
+                    "source_asset": null
+                  },
+                  {
+                    "amount_base": {
+                      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                      "display": "485 USDC",
+                      "raw_signed": "485000000"
+                    },
+                    "kind": "incentive_emissions",
+                    "source_asset": null
+                  },
+                  {
+                    "amount_base": {
+                      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                      "display": "0 USDC",
+                      "raw_signed": "0"
+                    },
+                    "kind": "borrow_interest_paid",
+                    "source_asset": null
+                  },
+                  {
+                    "amount_base": {
+                      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                      "display": "24 USDC",
+                      "raw_signed": "24000000"
+                    },
+                    "kind": "protocol_fees_paid",
+                    "source_asset": null
+                  },
+                  {
+                    "amount_base": {
+                      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                      "display": "3.6 USDC",
+                      "raw_signed": "3600000"
+                    },
+                    "kind": "gas_fees_paid",
+                    "source_asset": null
+                  },
+                  {
+                    "amount_base": {
+                      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                      "display": "0 USDC",
+                      "raw_signed": "0"
+                    },
+                    "kind": "price_move_and_il",
+                    "source_asset": null
+                  }
+                ]
+              }
+            ],
+            "dual_valuation": {
+              "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "completeness": "complete",
+              "friction_breakdown": {
+                "gas_cost_base": "1200000",
+                "protocol_exit_fees_base": "27520000",
+                "slippage_base": "142000000",
+                "unexplained_leak_base": "0"
+              },
+              "inefficiency_gap_base": "170720000",
+              "inefficiency_gap_bps": 41,
+              "joint_realizable_base": "42418400000",
+              "mark_outcome": "valued",
+              "onchain_mark_base": "42589120000",
+              "status": "nominal",
+              "swap_realizable_base": "42418400000",
+              "unwind_outcome": "valued"
+            },
+            "fees_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "2.4 USDC",
+              "raw_signed": "2400000"
+            },
+            "health_factor_bps": null,
+            "incentives_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "0 USDC",
+              "raw_signed": "0"
+            },
+            "is_look_through_only": true,
+            "label": "Wrapped Ether (WETH9 on Base)",
+            "layer_depth": 1,
+            "layer_kind": "wrapped_native",
+            "position_id": "strata.weth_base",
+            "principal_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "39800 USDC",
+              "raw_signed": "39800000000"
+            },
+            "protocol": "weth",
+            "realized_pnl_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "0 USDC",
+              "raw_signed": "0"
+            },
+            "receipt_asset": "8453:0x4200000000000000000000000000000000000006",
+            "receipt_quantity_raw": "12498100000000000000",
+            "risk_flags": [
+              "clmm_narrow_tick_band",
+              "pendle_maturity_27d"
+            ],
+            "unrealized_pnl_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "460.4 USDC",
+              "raw_signed": "460400000"
+            },
+            "yield_breakdown": [
+              {
+                "amount_base": {
+                  "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                  "display": "39800 USDC",
+                  "raw_signed": "39800000000"
+                },
+                "kind": "principal",
+                "source_asset": null
+              },
+              {
+                "amount_base": {
+                  "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                  "display": "140 USDC",
+                  "raw_signed": "140000000"
+                },
+                "kind": "native_yield",
+                "source_asset": null
+              },
+              {
+                "amount_base": {
+                  "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                  "display": "0 USDC",
+                  "raw_signed": "0"
+                },
+                "kind": "swap_fees",
+                "source_asset": null
+              },
+              {
+                "amount_base": {
+                  "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                  "display": "0 USDC",
+                  "raw_signed": "0"
+                },
+                "kind": "incentive_emissions",
+                "source_asset": null
+              },
+              {
+                "amount_base": {
+                  "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                  "display": "0 USDC",
+                  "raw_signed": "0"
+                },
+                "kind": "borrow_interest_paid",
+                "source_asset": null
+              },
+              {
+                "amount_base": {
+                  "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                  "display": "0 USDC",
+                  "raw_signed": "0"
+                },
+                "kind": "protocol_fees_paid",
+                "source_asset": null
+              },
+              {
+                "amount_base": {
+                  "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                  "display": "2.4 USDC",
+                  "raw_signed": "2400000"
+                },
+                "kind": "gas_fees_paid",
+                "source_asset": null
+              },
+              {
+                "amount_base": {
+                  "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                  "display": "0 USDC",
+                  "raw_signed": "0"
+                },
+                "kind": "price_move_and_il",
+                "source_asset": null
+              }
+            ]
+          }
+        ],
+        "dual_valuation": {
+          "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "completeness": "complete",
+          "friction_breakdown": {
+            "gas_cost_base": "1200000",
+            "protocol_exit_fees_base": "27520000",
+            "slippage_base": "142000000",
+            "unexplained_leak_base": "0"
+          },
+          "inefficiency_gap_base": "170720000",
+          "inefficiency_gap_bps": 41,
+          "joint_realizable_base": "42418400000",
+          "mark_outcome": "valued",
+          "onchain_mark_base": "42589120000",
+          "status": "nominal",
+          "swap_realizable_base": "42418400000",
+          "unwind_outcome": "valued"
+        },
+        "fees_base": {
+          "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "display": "6.2 USDC",
+          "raw_signed": "6200000"
+        },
+        "health_factor_bps": null,
+        "incentives_base": {
+          "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "display": "0 USDC",
+          "raw_signed": "0"
+        },
+        "is_look_through_only": true,
+        "label": "ETH Funding Root -> WETH -> Beefy CLM -> Pendle v4 PT",
+        "layer_depth": 0,
+        "layer_kind": "funding_root",
+        "position_id": "strata.eth_funding_root",
+        "principal_base": {
+          "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "display": "39800 USDC",
+          "raw_signed": "39800000000"
+        },
+        "protocol": "weth",
+        "realized_pnl_base": {
+          "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "display": "0 USDC",
+          "raw_signed": "0"
+        },
+        "receipt_asset": "8453:native",
+        "receipt_quantity_raw": "12500000000000000000",
+        "risk_flags": [
+          "clmm_narrow_tick_band",
+          "pendle_maturity_27d"
+        ],
+        "unrealized_pnl_base": {
+          "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "display": "322.8 USDC",
+          "raw_signed": "322800000"
+        },
+        "yield_breakdown": [
+          {
+            "amount_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "39800 USDC",
+              "raw_signed": "39800000000"
+            },
+            "kind": "principal",
+            "source_asset": null
+          },
+          {
+            "amount_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "0 USDC",
+              "raw_signed": "0"
+            },
+            "kind": "native_yield",
+            "source_asset": null
+          },
+          {
+            "amount_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "0 USDC",
+              "raw_signed": "0"
+            },
+            "kind": "swap_fees",
+            "source_asset": null
+          },
+          {
+            "amount_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "0 USDC",
+              "raw_signed": "0"
+            },
+            "kind": "incentive_emissions",
+            "source_asset": null
+          },
+          {
+            "amount_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "0 USDC",
+              "raw_signed": "0"
+            },
+            "kind": "borrow_interest_paid",
+            "source_asset": null
+          },
+          {
+            "amount_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "0 USDC",
+              "raw_signed": "0"
+            },
+            "kind": "protocol_fees_paid",
+            "source_asset": null
+          },
+          {
+            "amount_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "6.2 USDC",
+              "raw_signed": "6200000"
+            },
+            "kind": "gas_fees_paid",
+            "source_asset": null
+          },
+          {
+            "amount_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "329 USDC",
+              "raw_signed": "329000000"
+            },
+            "kind": "price_move_and_il",
+            "source_asset": null
+          }
+        ]
+      },
+      {
+        "accrued_yield_base": {
+          "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "display": "1520 USDC",
+          "raw_signed": "1520000000"
+        },
+        "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "chain": "base",
+        "children": [],
+        "dual_valuation": {
+          "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "completeness": "complete",
+          "friction_breakdown": {
+            "gas_cost_base": "1200000",
+            "protocol_exit_fees_base": "20800000",
+            "slippage_base": "88000000",
+            "unexplained_leak_base": "0"
+          },
+          "inefficiency_gap_base": "110000000",
+          "inefficiency_gap_bps": 36,
+          "joint_realizable_base": "31290000000",
+          "mark_outcome": "valued",
+          "onchain_mark_base": "31400000000",
+          "status": "nominal",
+          "swap_realizable_base": "31290000000",
+          "unwind_outcome": "valued"
+        },
+        "fees_base": {
+          "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "display": "120 USDC",
+          "raw_signed": "120000000"
+        },
+        "health_factor_bps": 18400,
+        "incentives_base": {
+          "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "display": "0 USDC",
+          "raw_signed": "0"
+        },
+        "is_look_through_only": false,
+        "label": "Aave v3 Base wstETH Collateral / USDC Debt",
+        "layer_depth": 0,
+        "layer_kind": "lending_collateral",
+        "position_id": "lending.aave_v3_wsteth",
+        "principal_base": {
+          "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "display": "30000 USDC",
+          "raw_signed": "30000000000"
+        },
+        "protocol": "aave_v3",
+        "realized_pnl_base": {
+          "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "display": "0 USDC",
+          "raw_signed": "0"
+        },
+        "receipt_asset": "8453:0xD4a0e0b9149BCee3C920d2E00b5dE09138fd8bb7",
+        "receipt_quantity_raw": "8500000000000000000",
+        "risk_flags": [
+          "variable_borrow_rate_412bps"
+        ],
+        "unrealized_pnl_base": {
+          "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "display": "1400 USDC",
+          "raw_signed": "1400000000"
+        },
+        "yield_breakdown": [
+          {
+            "amount_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "30000 USDC",
+              "raw_signed": "30000000000"
+            },
+            "kind": "principal",
+            "source_asset": null
+          },
+          {
+            "amount_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "1520 USDC",
+              "raw_signed": "1520000000"
+            },
+            "kind": "native_yield",
+            "source_asset": null
+          },
+          {
+            "amount_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "0 USDC",
+              "raw_signed": "0"
+            },
+            "kind": "swap_fees",
+            "source_asset": null
+          },
+          {
+            "amount_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "0 USDC",
+              "raw_signed": "0"
+            },
+            "kind": "incentive_emissions",
+            "source_asset": null
+          },
+          {
+            "amount_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "120 USDC",
+              "raw_signed": "120000000"
+            },
+            "kind": "borrow_interest_paid",
+            "source_asset": null
+          },
+          {
+            "amount_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "0 USDC",
+              "raw_signed": "0"
+            },
+            "kind": "protocol_fees_paid",
+            "source_asset": null
+          },
+          {
+            "amount_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "0 USDC",
+              "raw_signed": "0"
+            },
+            "kind": "gas_fees_paid",
+            "source_asset": null
+          },
+          {
+            "amount_base": {
+              "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "display": "0 USDC",
+              "raw_signed": "0"
+            },
+            "kind": "price_move_and_il",
+            "source_asset": null
+          }
+        ]
+      }
+    ],
+    "schema_version": "1.0.0",
+    "total_accrued_yield_base": {
+      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "display": "3552 USDC",
+      "raw_signed": "3552000000"
+    },
+    "total_dual_valuation": {
+      "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "completeness": "complete",
+      "friction_breakdown": {
+        "gas_cost_base": "2400000",
+        "protocol_exit_fees_base": "48320000",
+        "slippage_base": "230000000",
+        "unexplained_leak_base": "0"
+      },
+      "inefficiency_gap_base": "280720000",
+      "inefficiency_gap_bps": 38,
+      "joint_realizable_base": "73740000000",
+      "mark_outcome": "valued",
+      "onchain_mark_base": "73989120000",
+      "status": "nominal",
+      "swap_realizable_base": "73708400000",
+      "unwind_outcome": "valued"
+    },
+    "total_fees_base": {
+      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "display": "176.88 USDC",
+      "raw_signed": "176880000"
+    },
+    "total_incentives_base": {
+      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "display": "485 USDC",
+      "raw_signed": "485000000"
+    },
+    "total_principal_base": {
+      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "display": "69800 USDC",
+      "raw_signed": "69800000000"
+    },
+    "total_realized_pnl_base": {
+      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "display": "485 USDC",
+      "raw_signed": "485000000"
+    },
+    "total_unrealized_pnl_base": {
+      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "display": "3704.12 USDC",
+      "raw_signed": "3704120000"
+    }
+  },
+  "scenario": "strata_4layer_nested_fc09",
+  "schema_version": "1.0.0"
+}

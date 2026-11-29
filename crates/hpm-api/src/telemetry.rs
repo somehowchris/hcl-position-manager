@@ -1,0 +1,587 @@
+//! W3C `traceparent` extraction & propagation, JSON `tracing-subscriber` setup, and optional
+//! non-blocking OTLP/HTTP JSON span emission (`OTEL_EXPORTER_OTLP_ENDPOINT`, `SPEC-09 §4.7`).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use axum::body::{Body, to_bytes};
+use axum::extract::{MatchedPath, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use hpm_domain::DiagCode;
+use tokio::sync::mpsc;
+use tracing_subscriber::EnvFilter;
+
+use crate::error::{ApiError, find_forbidden_custody_field};
+use crate::metrics::ApiMetrics;
+use crate::state::ApiState;
+
+/// Canonical W3C Trace Context header name.
+pub const TRACEPARENT_HEADER: HeaderName = HeaderName::from_static("traceparent");
+
+/// Canonical request correlation header name.
+pub const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
+
+/// Canonical trace ID header name echoed alongside `traceparent`.
+pub const TRACE_ID_HEADER: HeaderName = HeaderName::from_static("x-trace-id");
+
+/// Canonical session authentication header (`SPEC-09`, `Major 1`).
+pub const SESSION_HEADER: HeaderName = HeaderName::from_static("x-hpm-session");
+
+/// Validated session scope attached to authenticated requests (stores a domain-separated BLAKE3
+/// digest of the session token — NEVER the raw secret token!).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthenticatedSession {
+    /// Non-reversible BLAKE3 hex key identifying the authenticated session slot.
+    pub session_key: String,
+}
+
+impl AuthenticatedSession {
+    /// Derives a non-reversible BLAKE3 session key from a validated `X-HPM-Session` token.
+    #[must_use]
+    pub fn from_token(token: &str) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        let _ = hasher.update(b"hpm.api.session.slot.v1:");
+        let _ = hasher.update(token.as_bytes());
+        Self {
+            session_key: hex::encode(hasher.finalize().as_bytes()),
+        }
+    }
+
+    /// Returns the fixed session key used when `SessionAuthMode::ExplicitLoopbackOptOut` is active.
+    #[must_use]
+    pub fn loopback_opt_out() -> Self {
+        Self {
+            session_key: String::from("loopback-opt-out"),
+        }
+    }
+}
+
+static TRACE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Parsed or freshly generated W3C Trace Context attached to every request via [`axum::Extension`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraceContext {
+    /// 32 lowercase hex characters (128-bit W3C trace ID).
+    pub trace_id: String,
+    /// 16 lowercase hex characters (64-bit W3C span ID for this HTTP handler span).
+    pub span_id: String,
+    /// Optional 16 lowercase hex parent span ID from inbound `traceparent`.
+    pub parent_span_id: Option<String>,
+    /// 2 hex chars trace flags (`"01"` sampled by default).
+    pub trace_flags: String,
+}
+
+impl TraceContext {
+    /// Formats this context as a valid W3C `traceparent` header value
+    /// (`00-<trace_id>-<span_id>-<flags>`).
+    #[must_use]
+    pub fn to_traceparent(&self) -> String {
+        format!("00-{}-{}-{}", self.trace_id, self.span_id, self.trace_flags)
+    }
+
+    /// Parses an inbound W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`) or generates a
+    /// fresh valid W3C [`TraceContext`] when absent or malformed.
+    #[must_use]
+    pub fn from_headers_or_new(headers: &HeaderMap) -> Self {
+        if let Some(raw) = headers
+            .get(&TRACEPARENT_HEADER)
+            .and_then(|v| v.to_str().ok())
+            && let Some(parsed) = parse_w3c_traceparent(raw)
+        {
+            return parsed;
+        }
+        Self::generate_fresh()
+    }
+
+    /// Generates a fresh W3C [`TraceContext`] using BLAKE3 over wall-clock nanos + monotonic counter
+    /// (zero `rand` dependency, zero panics).
+    #[must_use]
+    pub fn generate_fresh() -> Self {
+        let seq = TRACE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = now_unix_nanos();
+        let mut input = [0u8; 24];
+        if let Some(slice) = input.get_mut(0..16) {
+            slice.copy_from_slice(&nanos.to_le_bytes());
+        }
+        if let Some(slice) = input.get_mut(16..24) {
+            slice.copy_from_slice(&seq.to_le_bytes());
+        }
+        let hash = blake3::hash(&input);
+        let bytes = hash.as_bytes();
+        let trace_bytes = bytes.get(0..16).unwrap_or(&[1u8; 16]);
+        let span_bytes = bytes.get(16..24).unwrap_or(&[2u8; 8]);
+        Self {
+            trace_id: hex::encode(trace_bytes),
+            span_id: hex::encode(span_bytes),
+            parent_span_id: None,
+            trace_flags: String::from("01"),
+        }
+    }
+}
+
+/// Parses a W3C `traceparent` header string strictly validating hex lengths and non-zero IDs.
+#[must_use]
+pub fn parse_w3c_traceparent(raw: &str) -> Option<TraceContext> {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.split('-');
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let parent_span_id = parts.next()?;
+    let flags = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if version != "00" || trace_id.len() != 32 || parent_span_id.len() != 16 || flags.len() != 2 {
+        return None;
+    }
+    if !is_hex(trace_id) || !is_hex(parent_span_id) || !is_hex(flags) {
+        return None;
+    }
+    if trace_id.bytes().all(|b| b == b'0') || parent_span_id.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    let fresh = TraceContext::generate_fresh();
+    Some(TraceContext {
+        trace_id: trace_id.to_ascii_lowercase(),
+        span_id: fresh.span_id,
+        parent_span_id: Some(parent_span_id.to_ascii_lowercase()),
+        trace_flags: flags.to_ascii_lowercase(),
+    })
+}
+
+fn is_hex(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Completed HTTP span queued for optional non-blocking OTLP/HTTP JSON export.
+#[derive(Clone, Debug)]
+pub struct CompletedHttpSpan {
+    /// W3C trace ID (32 hex chars).
+    pub trace_id: String,
+    /// W3C span ID (16 hex chars).
+    pub span_id: String,
+    /// Optional W3C parent span ID (16 hex chars).
+    pub parent_span_id: Option<String>,
+    /// HTTP method (`GET`, `POST`, etc.).
+    pub method: String,
+    /// Request path.
+    pub path: String,
+    /// HTTP response status code.
+    pub status_code: u16,
+    /// Start timestamp in Unix nanoseconds.
+    pub start_time_unix_nano: u128,
+    /// End timestamp in Unix nanoseconds.
+    pub end_time_unix_nano: u128,
+}
+
+/// Optional non-blocking OTLP/HTTP JSON span emitter (`OTEL_EXPORTER_OTLP_ENDPOINT`).
+#[derive(Debug)]
+pub struct OtlpSpanExporter {
+    tx: Option<mpsc::Sender<CompletedHttpSpan>>,
+}
+
+impl OtlpSpanExporter {
+    /// Creates a disabled no-op exporter (zero background tasks).
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self { tx: None }
+    }
+
+    /// Starts an optional background OTLP/HTTP JSON exporter when `endpoint` is `Some`.
+    ///
+    /// Gracefully returns a no-op exporter if no Tokio runtime handle is active or `endpoint` is
+    /// `None` / empty.
+    #[must_use]
+    pub fn start_optional(endpoint: Option<&str>, metrics: Arc<ApiMetrics>) -> Self {
+        let Some(raw_endpoint) = endpoint.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::disabled();
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return Self::disabled();
+        };
+        let traces_url = if raw_endpoint.ends_with("/v1/traces") {
+            String::from(raw_endpoint)
+        } else {
+            format!("{}/v1/traces", raw_endpoint.trim_end_matches('/'))
+        };
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+        else {
+            return Self::disabled();
+        };
+
+        let (tx, mut rx) = mpsc::channel::<CompletedHttpSpan>(256);
+        handle.spawn(async move {
+            while let Some(first) = rx.recv().await {
+                let mut batch = Vec::with_capacity(16);
+                batch.push(first);
+                while batch.len() < 16 {
+                    match rx.try_recv() {
+                        Ok(next) => batch.push(next),
+                        Err(_) => break,
+                    }
+                }
+                let payload = encode_otlp_json_batch(&batch);
+                let count = u64::try_from(batch.len()).unwrap_or(1);
+                match client
+                    .post(&traces_url)
+                    .header("content-type", "application/json")
+                    .json(&payload)
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        metrics.record_otlp_exported(count);
+                    }
+                    Ok(_) | Err(_) => {
+                        metrics.record_otlp_failure();
+                    }
+                }
+            }
+        });
+        Self { tx: Some(tx) }
+    }
+
+    /// Enqueues a completed HTTP span without blocking the request handler.
+    pub fn record_span(&self, span: CompletedHttpSpan) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(span);
+        }
+    }
+
+    /// Returns `true` when OTLP export is enabled.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.tx.is_some()
+    }
+}
+
+/// Encodes completed HTTP spans into the standard OpenTelemetry OTLP/HTTP JSON
+/// `ExportTraceServiceRequest` schema (`resourceSpans`).
+#[must_use]
+pub fn encode_otlp_json_batch(spans: &[CompletedHttpSpan]) -> serde_json::Value {
+    let encoded_spans: Vec<serde_json::Value> = spans
+        .iter()
+        .map(|s| {
+            let mut obj = serde_json::json!({
+                "traceId": s.trace_id,
+                "spanId": s.span_id,
+                "name": format!("{} {}", s.method, s.path),
+                "kind": 2,
+                "startTimeUnixNano": format!("{}", s.start_time_unix_nano),
+                "endTimeUnixNano": format!("{}", s.end_time_unix_nano),
+                "attributes": [
+                    { "key": "http.request.method", "value": { "stringValue": s.method } },
+                    { "key": "url.path", "value": { "stringValue": s.path } },
+                    { "key": "http.response.status_code", "value": { "intValue": s.status_code } }
+                ],
+                "status": {
+                    "code": if s.status_code >= 500 { 2 } else { 1 }
+                }
+            });
+            if let Some(parent) = &s.parent_span_id
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert(
+                    String::from("parentSpanId"),
+                    serde_json::Value::String(String::from(parent.as_str())),
+                );
+            }
+            obj
+        })
+        .collect();
+
+    serde_json::json!({
+        "resourceSpans": [{
+            "resource": {
+                "attributes": [
+                    { "key": "service.name", "value": { "stringValue": "hpm-api" } },
+                    { "key": "service.version", "value": { "stringValue": env!("CARGO_PKG_VERSION") } }
+                ]
+            },
+            "scopeSpans": [{
+                "scope": { "name": "hpm-api.http" },
+                "spans": encoded_spans
+            }]
+        }]
+    })
+}
+
+/// Initializes structured JSON `tracing-subscriber` logging to `stderr` (idempotent; safe if a
+/// subscriber is already installed).
+pub fn init_tracing() {
+    let env_filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("hpm_api=info,tower_http=info,warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .json()
+        .with_writer(std::io::stderr)
+        .with_target(true)
+        .with_current_span(true)
+        .try_init();
+}
+
+/// RAII guard ensuring `hpm_http_in_flight_requests` is always decremented even if a request
+/// future is cancelled or disconnected mid-flight.
+struct InFlightRequestGuard {
+    state: ApiState,
+}
+
+impl Drop for InFlightRequestGuard {
+    fn drop(&mut self) {
+        self.state.metrics().dec_in_flight();
+    }
+}
+
+/// Axum middleware that extracts/propagates W3C `traceparent`, records atomic Prometheus HTTP
+/// request metrics, logs structured JSON spans, and emits optional OTLP/HTTP JSON spans.
+pub async fn trace_and_metrics_middleware(
+    State(state): State<ApiState>,
+    mut req: Request<Body>,
+    next: Next,
+) -> Response {
+    let trace_ctx = TraceContext::from_headers_or_new(req.headers());
+    let method = String::from(req.method().as_str());
+    // Strictly log and emit Axum's matched route template (NEVER raw URI paths or query strings!).
+    let route_template = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("<unmatched>", MatchedPath::as_str);
+    let path = String::from(route_template);
+    let start_instant = Instant::now();
+    let start_nanos = now_unix_nanos();
+
+    let resp_traceparent = trace_ctx.to_traceparent();
+    let resp_trace_id = String::from(trace_ctx.trace_id.as_str());
+    let resp_span_id = String::from(trace_ctx.span_id.as_str());
+    let resp_parent_span_id = trace_ctx.parent_span_id.as_deref().map(String::from);
+
+    req.extensions_mut().insert(trace_ctx);
+    state.metrics().on_request_start();
+    let _in_flight_guard = InFlightRequestGuard {
+        state: state.share(),
+    };
+
+    let span = tracing::info_span!(
+        "http_request",
+        http.method = %method,
+        http.path = %path,
+        trace_id = %resp_trace_id,
+        span_id = %resp_span_id,
+    );
+    let entered = span.enter();
+    drop(entered);
+
+    let mut response = next.run(req).await;
+    let status = response.status().as_u16();
+    let elapsed_ms = u64::try_from(start_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let end_nanos = now_unix_nanos();
+
+    state.metrics().record_request_completed(status);
+    tracing::info!(
+        http.method = %method,
+        http.path = %path,
+        http.status = status,
+        duration_ms = elapsed_ms,
+        trace_id = %resp_trace_id,
+        "http_request_completed"
+    );
+
+    state.otlp().record_span(CompletedHttpSpan {
+        trace_id: String::from(resp_trace_id.as_str()),
+        span_id: resp_span_id,
+        parent_span_id: resp_parent_span_id,
+        method,
+        path,
+        status_code: status,
+        start_time_unix_nano: start_nanos,
+        end_time_unix_nano: end_nanos,
+    });
+
+    if let Ok(val) = HeaderValue::from_str(&resp_traceparent) {
+        response.headers_mut().insert(TRACEPARENT_HEADER, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&resp_trace_id) {
+        response.headers_mut().insert(TRACE_ID_HEADER, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&resp_trace_id) {
+        response.headers_mut().insert(REQUEST_ID_HEADER, val);
+    }
+    response
+}
+
+/// Axum middleware enforcing the configured unary HTTP request timeout and returning an RFC 9457
+/// `504 Gateway Timeout` envelope (zero `dyn` / zero `BoxError`).
+pub async fn unary_timeout_middleware(
+    State(state): State<ApiState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let timeout_secs = state.config().request_timeout_secs;
+    let timeout_dur = state.config().request_timeout();
+    let instance = String::from(
+        req.extensions()
+            .get::<MatchedPath>()
+            .map_or("<unmatched>", MatchedPath::as_str),
+    );
+    let trace_id = req.extensions().get::<TraceContext>().map_or_else(
+        || String::from("00000000000000000000000000000000"),
+        |c| String::from(c.trace_id.as_str()),
+    );
+
+    tokio::time::timeout(timeout_dur, next.run(req))
+        .await
+        .unwrap_or_else(|_| {
+            ApiError::RequestTimeout {
+                timeout_secs,
+                instance,
+                trace_id,
+            }
+            .into_response()
+        })
+}
+
+/// Axum middleware enforcing `X-HPM-Session` authorization on all mutating `/v1/*` routes and
+/// `GET /v1/review/latest` (`SPEC-09`, `Major 1`).
+///
+/// Attaches [`AuthenticatedSession`] (a non-reversible BLAKE3 slot key) into request extensions so
+/// review state is strictly isolated per session.
+pub async fn session_auth_middleware(
+    State(state): State<ApiState>,
+    mut req: Request<Body>,
+    next: Next,
+) -> Response {
+    let instance = String::from(
+        req.extensions()
+            .get::<MatchedPath>()
+            .map_or("<unmatched>", MatchedPath::as_str),
+    );
+    let trace_id = req.extensions().get::<TraceContext>().map_or_else(
+        || String::from("00000000000000000000000000000000"),
+        |c| String::from(c.trace_id.as_str()),
+    );
+
+    if let Some(raw_header) = req.headers().get(&SESSION_HEADER) {
+        let Ok(token) = raw_header.to_str() else {
+            return ApiError::Unauthorized {
+                diag_code: DiagCode::E5005,
+                title: "Invalid X-HPM-Session Header",
+                detail: String::from("X-HPM-Session header must contain valid ASCII characters"),
+                instance,
+                trace_id,
+            }
+            .into_response();
+        };
+        let trimmed = token.trim();
+        if state.config().is_valid_session_token(trimmed) {
+            let session = AuthenticatedSession::from_token(trimmed);
+            req.extensions_mut().insert(session);
+            return next.run(req).await;
+        }
+        return ApiError::Unauthorized {
+            diag_code: DiagCode::E5005,
+            title: "Unauthorized Session",
+            detail: String::from("supplied X-HPM-Session token is invalid"),
+            instance,
+            trace_id,
+        }
+        .into_response();
+    }
+
+    if state.config().allows_unauthenticated_loopback() {
+        req.extensions_mut()
+            .insert(AuthenticatedSession::loopback_opt_out());
+        return next.run(req).await;
+    }
+
+    ApiError::Unauthorized {
+        diag_code: DiagCode::E5005,
+        title: "Missing X-HPM-Session Authentication",
+        detail: String::from(
+            "this endpoint requires a valid `X-HPM-Session` header matching the server session token (`HPM_SESSION_TOKEN`)",
+        ),
+        instance,
+        trace_id,
+    }
+    .into_response()
+}
+
+/// Axum middleware enforcing `INV-CLI-06` recursive zero-custody rejection across ALL JSON `POST`
+/// endpoints (not just `POST /v1/execute`!) plus RFC 9457 `413 Payload Too Large` enforcement.
+///
+/// Strictly logs ONLY fixed code `HPM-CUSTODY-REJECTED` — NEVER raw rejected key names or secret
+/// values!
+pub async fn zero_custody_post_guard_middleware(
+    State(state): State<ApiState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if *req.method() != Method::POST {
+        return next.run(req).await;
+    }
+
+    let max_bytes = state.config().max_body_bytes;
+    let instance = String::from(
+        req.extensions()
+            .get::<MatchedPath>()
+            .map_or("<unmatched>", MatchedPath::as_str),
+    );
+    let trace_id = req.extensions().get::<TraceContext>().map_or_else(
+        || String::from("00000000000000000000000000000000"),
+        |c| String::from(c.trace_id.as_str()),
+    );
+
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = to_bytes(body, max_bytes).await else {
+        return ApiError::PayloadTooLarge {
+            max_bytes,
+            instance,
+            trace_id,
+        }
+        .into_response();
+    };
+
+    if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && find_forbidden_custody_field(&json_val).is_some()
+    {
+        state.metrics().record_zero_custody_rejection();
+        tracing::warn!(
+            error_code = "HPM-CUSTODY-REJECTED",
+            route = %instance,
+            trace_id = %trace_id,
+            "zero_custody_payload_rejected"
+        );
+        return ApiError::ZeroCustodyViolation { instance, trace_id }.into_response();
+    }
+
+    let rebuilt = Request::from_parts(parts, Body::from(bytes));
+    next.run(rebuilt).await
+}
+
+/// Returns current Unix timestamp in seconds (monotonic fallback `0` if system clock precedes epoch).
+#[must_use]
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Returns current Unix timestamp in milliseconds.
+#[must_use]
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Returns current Unix timestamp in nanoseconds.
+#[must_use]
+pub fn now_unix_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}

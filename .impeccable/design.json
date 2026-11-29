@@ -1,0 +1,1353 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-29T18:00:00Z",
+  "title": "Design System: Glacier Ledger",
+  "extensions": {
+    "colorMeta": {
+      "canvas": {
+        "role": "neutral",
+        "displayName": "Sunlit Bone Paper",
+        "canonical": "oklch(0.964 0.013 82)",
+        "hex": "#f8f2ea",
+        "tonalRamp": [
+          "oklch(0.150 0.003 82)",
+          "oklch(0.264 0.006 82)",
+          "oklch(0.379 0.008 82)",
+          "oklch(0.493 0.011 82)",
+          "oklch(0.607 0.013 82)",
+          "oklch(0.721 0.010 82)",
+          "oklch(0.836 0.008 82)",
+          "oklch(0.950 0.005 82)"
+        ]
+      },
+      "canvas-dark": {
+        "role": "neutral",
+        "displayName": "Alpine Night",
+        "canonical": "oklch(0.158 0.024 262)",
+        "hex": "#070d17",
+        "tonalRamp": [
+          "oklch(0.150 0.006 262)",
+          "oklch(0.264 0.011 262)",
+          "oklch(0.379 0.015 262)",
+          "oklch(0.493 0.020 262)",
+          "oklch(0.607 0.024 262)",
+          "oklch(0.721 0.019 262)",
+          "oklch(0.836 0.015 262)",
+          "oklch(0.950 0.010 262)"
+        ]
+      },
+      "surface": {
+        "role": "neutral",
+        "displayName": "Alabaster Sheet",
+        "canonical": "oklch(0.994 0.004 85)",
+        "hex": "#fefdfa",
+        "tonalRamp": [
+          "oklch(0.150 0.001 85)",
+          "oklch(0.264 0.002 85)",
+          "oklch(0.379 0.003 85)",
+          "oklch(0.493 0.003 85)",
+          "oklch(0.607 0.004 85)",
+          "oklch(0.721 0.003 85)",
+          "oklch(0.836 0.002 85)",
+          "oklch(0.950 0.002 85)"
+        ]
+      },
+      "surface-dark": {
+        "role": "neutral",
+        "displayName": "Basalt Sheet",
+        "canonical": "oklch(0.200 0.026 262)",
+        "hex": "#101622",
+        "tonalRamp": [
+          "oklch(0.150 0.007 262)",
+          "oklch(0.264 0.011 262)",
+          "oklch(0.379 0.016 262)",
+          "oklch(0.493 0.021 262)",
+          "oklch(0.607 0.026 262)",
+          "oklch(0.721 0.021 262)",
+          "oklch(0.836 0.016 262)",
+          "oklch(0.950 0.011 262)"
+        ]
+      },
+      "raised": {
+        "role": "neutral",
+        "displayName": "Pure Raised White",
+        "canonical": "oklch(1.000 0.000 0)",
+        "hex": "#ffffff",
+        "tonalRamp": [
+          "oklch(0.150 0.000 0)",
+          "oklch(0.264 0.000 0)",
+          "oklch(0.379 0.000 0)",
+          "oklch(0.493 0.000 0)",
+          "oklch(0.607 0.000 0)",
+          "oklch(0.721 0.000 0)",
+          "oklch(0.836 0.000 0)",
+          "oklch(0.950 0.000 0)"
+        ]
+      },
+      "raised-dark": {
+        "role": "neutral",
+        "displayName": "Raised Basalt",
+        "canonical": "oklch(0.240 0.026 262)",
+        "hex": "#181f2c",
+        "tonalRamp": [
+          "oklch(0.150 0.007 262)",
+          "oklch(0.264 0.011 262)",
+          "oklch(0.379 0.016 262)",
+          "oklch(0.493 0.021 262)",
+          "oklch(0.607 0.026 262)",
+          "oklch(0.721 0.021 262)",
+          "oklch(0.836 0.016 262)",
+          "oklch(0.950 0.011 262)"
+        ]
+      },
+      "well": {
+        "role": "neutral",
+        "displayName": "Packed Snow Well",
+        "canonical": "oklch(0.940 0.016 82)",
+        "hex": "#f1eadf",
+        "tonalRamp": [
+          "oklch(0.150 0.004 82)",
+          "oklch(0.264 0.007 82)",
+          "oklch(0.379 0.010 82)",
+          "oklch(0.493 0.013 82)",
+          "oklch(0.607 0.016 82)",
+          "oklch(0.721 0.013 82)",
+          "oklch(0.836 0.010 82)",
+          "oklch(0.950 0.007 82)"
+        ]
+      },
+      "well-dark": {
+        "role": "neutral",
+        "displayName": "Crevasse Well",
+        "canonical": "oklch(0.128 0.022 262)",
+        "hex": "#040710",
+        "tonalRamp": [
+          "oklch(0.150 0.006 262)",
+          "oklch(0.264 0.010 262)",
+          "oklch(0.379 0.014 262)",
+          "oklch(0.493 0.018 262)",
+          "oklch(0.607 0.022 262)",
+          "oklch(0.721 0.018 262)",
+          "oklch(0.836 0.013 262)",
+          "oklch(0.950 0.009 262)"
+        ]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "Glacier Ink",
+        "canonical": "oklch(0.190 0.016 262)",
+        "hex": "#10141b",
+        "tonalRamp": [
+          "oklch(0.150 0.004 262)",
+          "oklch(0.264 0.007 262)",
+          "oklch(0.379 0.010 262)",
+          "oklch(0.493 0.013 262)",
+          "oklch(0.607 0.016 262)",
+          "oklch(0.721 0.013 262)",
+          "oklch(0.836 0.010 262)",
+          "oklch(0.950 0.007 262)"
+        ]
+      },
+      "ink-dark": {
+        "role": "neutral",
+        "displayName": "Moonlit Ink",
+        "canonical": "oklch(0.962 0.010 84)",
+        "hex": "#f6f2eb",
+        "tonalRamp": [
+          "oklch(0.150 0.003 84)",
+          "oklch(0.264 0.004 84)",
+          "oklch(0.379 0.006 84)",
+          "oklch(0.493 0.008 84)",
+          "oklch(0.607 0.010 84)",
+          "oklch(0.721 0.008 84)",
+          "oklch(0.836 0.006 84)",
+          "oklch(0.950 0.004 84)"
+        ]
+      },
+      "ink-2": {
+        "role": "neutral",
+        "displayName": "Slate Ink",
+        "canonical": "oklch(0.415 0.016 262)",
+        "hex": "#474c55",
+        "tonalRamp": [
+          "oklch(0.150 0.004 262)",
+          "oklch(0.264 0.007 262)",
+          "oklch(0.379 0.010 262)",
+          "oklch(0.493 0.013 262)",
+          "oklch(0.607 0.016 262)",
+          "oklch(0.721 0.013 262)",
+          "oklch(0.836 0.010 262)",
+          "oklch(0.950 0.007 262)"
+        ]
+      },
+      "ink-2-dark": {
+        "role": "neutral",
+        "displayName": "Mist Ink",
+        "canonical": "oklch(0.790 0.014 255)",
+        "hex": "#b5bbc4",
+        "tonalRamp": [
+          "oklch(0.150 0.004 255)",
+          "oklch(0.264 0.006 255)",
+          "oklch(0.379 0.009 255)",
+          "oklch(0.493 0.012 255)",
+          "oklch(0.607 0.014 255)",
+          "oklch(0.721 0.011 255)",
+          "oklch(0.836 0.008 255)",
+          "oklch(0.950 0.006 255)"
+        ]
+      },
+      "ink-3": {
+        "role": "neutral",
+        "displayName": "Fog Ink",
+        "canonical": "oklch(0.505 0.014 262)",
+        "hex": "#60656d",
+        "tonalRamp": [
+          "oklch(0.150 0.004 262)",
+          "oklch(0.264 0.006 262)",
+          "oklch(0.379 0.009 262)",
+          "oklch(0.493 0.012 262)",
+          "oklch(0.607 0.014 262)",
+          "oklch(0.721 0.011 262)",
+          "oklch(0.836 0.008 262)",
+          "oklch(0.950 0.006 262)"
+        ]
+      },
+      "ink-3-dark": {
+        "role": "neutral",
+        "displayName": "Dusk Ink",
+        "canonical": "oklch(0.660 0.014 255)",
+        "hex": "#8d939b",
+        "tonalRamp": [
+          "oklch(0.150 0.004 255)",
+          "oklch(0.264 0.006 255)",
+          "oklch(0.379 0.009 255)",
+          "oklch(0.493 0.012 255)",
+          "oklch(0.607 0.014 255)",
+          "oklch(0.721 0.011 255)",
+          "oklch(0.836 0.008 255)",
+          "oklch(0.950 0.006 255)"
+        ]
+      },
+      "line-hair": {
+        "role": "neutral",
+        "displayName": "Bone Hairline",
+        "canonical": "oklch(0.865 0.014 82)",
+        "hex": "#d7d2c9",
+        "tonalRamp": [
+          "oklch(0.150 0.004 82)",
+          "oklch(0.264 0.006 82)",
+          "oklch(0.379 0.009 82)",
+          "oklch(0.493 0.012 82)",
+          "oklch(0.607 0.014 82)",
+          "oklch(0.721 0.011 82)",
+          "oklch(0.836 0.008 82)",
+          "oklch(0.950 0.006 82)"
+        ]
+      },
+      "line-hair-dark": {
+        "role": "neutral",
+        "displayName": "Night Hairline",
+        "canonical": "oklch(0.300 0.022 262)",
+        "hex": "#282e39",
+        "tonalRamp": [
+          "oklch(0.150 0.006 262)",
+          "oklch(0.264 0.010 262)",
+          "oklch(0.379 0.014 262)",
+          "oklch(0.493 0.018 262)",
+          "oklch(0.607 0.022 262)",
+          "oklch(0.721 0.018 262)",
+          "oklch(0.836 0.013 262)",
+          "oklch(0.950 0.009 262)"
+        ]
+      },
+      "line-control": {
+        "role": "neutral",
+        "displayName": "Control Stroke",
+        "canonical": "oklch(0.580 0.016 262)",
+        "hex": "#757b84",
+        "tonalRamp": [
+          "oklch(0.150 0.004 262)",
+          "oklch(0.264 0.007 262)",
+          "oklch(0.379 0.010 262)",
+          "oklch(0.493 0.013 262)",
+          "oklch(0.607 0.016 262)",
+          "oklch(0.721 0.013 262)",
+          "oklch(0.836 0.010 262)",
+          "oklch(0.950 0.007 262)"
+        ]
+      },
+      "line-control-dark": {
+        "role": "neutral",
+        "displayName": "Control Stroke",
+        "canonical": "oklch(0.555 0.020 262)",
+        "hex": "#6d737f",
+        "tonalRamp": [
+          "oklch(0.150 0.005 262)",
+          "oklch(0.264 0.009 262)",
+          "oklch(0.379 0.013 262)",
+          "oklch(0.493 0.016 262)",
+          "oklch(0.607 0.020 262)",
+          "oklch(0.721 0.016 262)",
+          "oklch(0.836 0.012 262)",
+          "oklch(0.950 0.008 262)"
+        ]
+      },
+      "glacier": {
+        "role": "primary",
+        "displayName": "Cobalt-Glacier",
+        "canonical": "oklch(0.435 0.195 264)",
+        "hex": "#1542ba",
+        "tonalRamp": [
+          "oklch(0.150 0.049 264)",
+          "oklch(0.264 0.086 264)",
+          "oklch(0.379 0.123 264)",
+          "oklch(0.493 0.160 264)",
+          "oklch(0.607 0.193 264)",
+          "oklch(0.721 0.156 264)",
+          "oklch(0.836 0.118 264)",
+          "oklch(0.950 0.081 264)"
+        ]
+      },
+      "glacier-dark": {
+        "role": "primary",
+        "displayName": "Glacier Blue",
+        "canonical": "oklch(0.720 0.135 258)",
+        "hex": "#6da5f8",
+        "tonalRamp": [
+          "oklch(0.150 0.034 258)",
+          "oklch(0.264 0.059 258)",
+          "oklch(0.379 0.085 258)",
+          "oklch(0.493 0.111 258)",
+          "oklch(0.607 0.133 258)",
+          "oklch(0.721 0.108 258)",
+          "oklch(0.836 0.082 258)",
+          "oklch(0.950 0.056 258)"
+        ]
+      },
+      "glacier-field": {
+        "role": "primary",
+        "displayName": "Cobalt Field",
+        "canonical": "oklch(0.420 0.190 264)",
+        "hex": "#123eb2",
+        "tonalRamp": [
+          "oklch(0.150 0.048 264)",
+          "oklch(0.264 0.084 264)",
+          "oklch(0.379 0.120 264)",
+          "oklch(0.493 0.156 264)",
+          "oklch(0.607 0.188 264)",
+          "oklch(0.721 0.152 264)",
+          "oklch(0.836 0.115 264)",
+          "oklch(0.950 0.079 264)"
+        ]
+      },
+      "glacier-field-dark": {
+        "role": "primary",
+        "displayName": "Deep Glacier Field",
+        "canonical": "oklch(0.325 0.135 264)",
+        "hex": "#0e2b78",
+        "tonalRamp": [
+          "oklch(0.150 0.034 264)",
+          "oklch(0.264 0.059 264)",
+          "oklch(0.379 0.085 264)",
+          "oklch(0.493 0.111 264)",
+          "oklch(0.607 0.133 264)",
+          "oklch(0.721 0.108 264)",
+          "oklch(0.836 0.082 264)",
+          "oklch(0.950 0.056 264)"
+        ]
+      },
+      "on-glacier": {
+        "role": "primary",
+        "displayName": "Bone on Cobalt",
+        "canonical": "oklch(0.985 0.006 85)",
+        "hex": "#fcfaf6",
+        "tonalRamp": [
+          "oklch(0.150 0.002 85)",
+          "oklch(0.264 0.003 85)",
+          "oklch(0.379 0.004 85)",
+          "oklch(0.493 0.005 85)",
+          "oklch(0.607 0.006 85)",
+          "oklch(0.721 0.005 85)",
+          "oklch(0.836 0.004 85)",
+          "oklch(0.950 0.003 85)"
+        ]
+      },
+      "on-glacier-dark": {
+        "role": "primary",
+        "displayName": "Bone on Glacier",
+        "canonical": "oklch(0.975 0.008 84)",
+        "hex": "#f9f6f1",
+        "tonalRamp": [
+          "oklch(0.150 0.002 84)",
+          "oklch(0.264 0.004 84)",
+          "oklch(0.379 0.005 84)",
+          "oklch(0.493 0.007 84)",
+          "oklch(0.607 0.008 84)",
+          "oklch(0.721 0.006 84)",
+          "oklch(0.836 0.005 84)",
+          "oklch(0.950 0.003 84)"
+        ]
+      },
+      "signal-core": {
+        "role": "secondary",
+        "displayName": "Cherenkov Core",
+        "canonical": "oklch(0.800 0.135 222)",
+        "hex": "#39d0fc",
+        "tonalRamp": [
+          "oklch(0.150 0.034 222)",
+          "oklch(0.264 0.059 222)",
+          "oklch(0.379 0.085 222)",
+          "oklch(0.493 0.111 222)",
+          "oklch(0.607 0.133 222)",
+          "oklch(0.721 0.108 222)",
+          "oklch(0.836 0.082 222)",
+          "oklch(0.950 0.056 222)"
+        ]
+      },
+      "signal-core-dark": {
+        "role": "secondary",
+        "displayName": "Cherenkov Core",
+        "canonical": "oklch(0.840 0.115 218)",
+        "hex": "#66ddfc",
+        "tonalRamp": [
+          "oklch(0.150 0.029 218)",
+          "oklch(0.264 0.051 218)",
+          "oklch(0.379 0.073 218)",
+          "oklch(0.493 0.094 218)",
+          "oklch(0.607 0.114 218)",
+          "oklch(0.721 0.092 218)",
+          "oklch(0.836 0.070 218)",
+          "oklch(0.950 0.048 218)"
+        ]
+      },
+      "signal-ink": {
+        "role": "secondary",
+        "displayName": "Cherenkov Ink",
+        "canonical": "oklch(0.475 0.125 248)",
+        "hex": "#065f9e",
+        "tonalRamp": [
+          "oklch(0.150 0.031 248)",
+          "oklch(0.264 0.055 248)",
+          "oklch(0.379 0.079 248)",
+          "oklch(0.493 0.103 248)",
+          "oklch(0.607 0.124 248)",
+          "oklch(0.721 0.100 248)",
+          "oklch(0.836 0.076 248)",
+          "oklch(0.950 0.052 248)"
+        ]
+      },
+      "signal-ink-dark": {
+        "role": "secondary",
+        "displayName": "Cherenkov Ink",
+        "canonical": "oklch(0.730 0.092 242)",
+        "hex": "#72afdd",
+        "tonalRamp": [
+          "oklch(0.150 0.023 242)",
+          "oklch(0.264 0.041 242)",
+          "oklch(0.379 0.058 242)",
+          "oklch(0.493 0.076 242)",
+          "oklch(0.607 0.091 242)",
+          "oklch(0.721 0.073 242)",
+          "oklch(0.836 0.056 242)",
+          "oklch(0.950 0.038 242)"
+        ]
+      },
+      "signal-wash": {
+        "role": "secondary",
+        "displayName": "Cherenkov Wash",
+        "canonical": "oklch(0.945 0.028 228)",
+        "hex": "#daf1fc",
+        "tonalRamp": [
+          "oklch(0.150 0.007 228)",
+          "oklch(0.264 0.012 228)",
+          "oklch(0.379 0.018 228)",
+          "oklch(0.493 0.023 228)",
+          "oklch(0.607 0.028 228)",
+          "oklch(0.721 0.022 228)",
+          "oklch(0.836 0.017 228)",
+          "oklch(0.950 0.012 228)"
+        ]
+      },
+      "signal-wash-dark": {
+        "role": "secondary",
+        "displayName": "Cherenkov Wash",
+        "canonical": "oklch(0.265 0.055 242)",
+        "hex": "#07283d",
+        "tonalRamp": [
+          "oklch(0.150 0.014 242)",
+          "oklch(0.264 0.024 242)",
+          "oklch(0.379 0.035 242)",
+          "oklch(0.493 0.045 242)",
+          "oklch(0.607 0.054 242)",
+          "oklch(0.721 0.044 242)",
+          "oklch(0.836 0.033 242)",
+          "oklch(0.950 0.023 242)"
+        ]
+      },
+      "lagoon-wash": {
+        "role": "tertiary",
+        "displayName": "Lagoon Wash",
+        "canonical": "oklch(0.945 0.028 178)",
+        "hex": "#daf3ed",
+        "tonalRamp": [
+          "oklch(0.150 0.007 178)",
+          "oklch(0.264 0.012 178)",
+          "oklch(0.379 0.018 178)",
+          "oklch(0.493 0.023 178)",
+          "oklch(0.607 0.028 178)",
+          "oklch(0.721 0.022 178)",
+          "oklch(0.836 0.017 178)",
+          "oklch(0.950 0.012 178)"
+        ]
+      },
+      "lagoon-wash-dark": {
+        "role": "tertiary",
+        "displayName": "Lagoon Wash",
+        "canonical": "oklch(0.265 0.040 185)",
+        "hex": "#082b28",
+        "tonalRamp": [
+          "oklch(0.150 0.010 185)",
+          "oklch(0.264 0.018 185)",
+          "oklch(0.379 0.025 185)",
+          "oklch(0.493 0.033 185)",
+          "oklch(0.607 0.040 185)",
+          "oklch(0.721 0.032 185)",
+          "oklch(0.836 0.024 185)",
+          "oklch(0.950 0.017 185)"
+        ]
+      },
+      "lagoon-ink": {
+        "role": "tertiary",
+        "displayName": "Lagoon Ink",
+        "canonical": "oklch(0.455 0.080 180)",
+        "hex": "#096558",
+        "tonalRamp": [
+          "oklch(0.150 0.020 180)",
+          "oklch(0.264 0.035 180)",
+          "oklch(0.379 0.050 180)",
+          "oklch(0.493 0.066 180)",
+          "oklch(0.607 0.079 180)",
+          "oklch(0.721 0.064 180)",
+          "oklch(0.836 0.049 180)",
+          "oklch(0.950 0.033 180)"
+        ]
+      },
+      "lagoon-ink-dark": {
+        "role": "tertiary",
+        "displayName": "Lagoon Ink",
+        "canonical": "oklch(0.770 0.110 174)",
+        "hex": "#5dcbaf",
+        "tonalRamp": [
+          "oklch(0.150 0.028 174)",
+          "oklch(0.264 0.048 174)",
+          "oklch(0.379 0.069 174)",
+          "oklch(0.493 0.090 174)",
+          "oklch(0.607 0.109 174)",
+          "oklch(0.721 0.088 174)",
+          "oklch(0.836 0.067 174)",
+          "oklch(0.950 0.046 174)"
+        ]
+      },
+      "lagoon-mark": {
+        "role": "tertiary",
+        "displayName": "Ice Lagoon Mark",
+        "canonical": "oklch(0.595 0.105 178)",
+        "hex": "#16937f",
+        "tonalRamp": [
+          "oklch(0.150 0.026 178)",
+          "oklch(0.264 0.046 178)",
+          "oklch(0.379 0.066 178)",
+          "oklch(0.493 0.086 178)",
+          "oklch(0.607 0.104 178)",
+          "oklch(0.721 0.084 178)",
+          "oklch(0.836 0.064 178)",
+          "oklch(0.950 0.044 178)"
+        ]
+      },
+      "lagoon-mark-dark": {
+        "role": "tertiary",
+        "displayName": "Ice Lagoon Mark",
+        "canonical": "oklch(0.720 0.110 178)",
+        "hex": "#46bba5",
+        "tonalRamp": [
+          "oklch(0.150 0.028 178)",
+          "oklch(0.264 0.048 178)",
+          "oklch(0.379 0.069 178)",
+          "oklch(0.493 0.090 178)",
+          "oklch(0.607 0.109 178)",
+          "oklch(0.721 0.088 178)",
+          "oklch(0.836 0.067 178)",
+          "oklch(0.950 0.046 178)"
+        ]
+      },
+      "ember-wash": {
+        "role": "tertiary",
+        "displayName": "Ember Wash",
+        "canonical": "oklch(0.948 0.024 44)",
+        "hex": "#fde9e1",
+        "tonalRamp": [
+          "oklch(0.150 0.006 44)",
+          "oklch(0.264 0.011 44)",
+          "oklch(0.379 0.015 44)",
+          "oklch(0.493 0.020 44)",
+          "oklch(0.607 0.024 44)",
+          "oklch(0.721 0.019 44)",
+          "oklch(0.836 0.015 44)",
+          "oklch(0.950 0.010 44)"
+        ]
+      },
+      "ember-wash-dark": {
+        "role": "tertiary",
+        "displayName": "Ember Wash",
+        "canonical": "oklch(0.265 0.045 40)",
+        "hex": "#381d14",
+        "tonalRamp": [
+          "oklch(0.150 0.011 40)",
+          "oklch(0.264 0.020 40)",
+          "oklch(0.379 0.028 40)",
+          "oklch(0.493 0.037 40)",
+          "oklch(0.607 0.044 40)",
+          "oklch(0.721 0.036 40)",
+          "oklch(0.836 0.027 40)",
+          "oklch(0.950 0.019 40)"
+        ]
+      },
+      "ember-ink": {
+        "role": "tertiary",
+        "displayName": "Ember Ink",
+        "canonical": "oklch(0.485 0.145 38)",
+        "hex": "#a03814",
+        "tonalRamp": [
+          "oklch(0.150 0.036 38)",
+          "oklch(0.264 0.064 38)",
+          "oklch(0.379 0.091 38)",
+          "oklch(0.493 0.119 38)",
+          "oklch(0.607 0.143 38)",
+          "oklch(0.721 0.116 38)",
+          "oklch(0.836 0.088 38)",
+          "oklch(0.950 0.060 38)"
+        ]
+      },
+      "ember-ink-dark": {
+        "role": "tertiary",
+        "displayName": "Ember Ink",
+        "canonical": "oklch(0.800 0.110 45)",
+        "hex": "#f9a782",
+        "tonalRamp": [
+          "oklch(0.150 0.028 45)",
+          "oklch(0.264 0.048 45)",
+          "oklch(0.379 0.069 45)",
+          "oklch(0.493 0.090 45)",
+          "oklch(0.607 0.109 45)",
+          "oklch(0.721 0.088 45)",
+          "oklch(0.836 0.067 45)",
+          "oklch(0.950 0.046 45)"
+        ]
+      },
+      "ember-mark": {
+        "role": "tertiary",
+        "displayName": "Ember Mark",
+        "canonical": "oklch(0.610 0.155 40)",
+        "hex": "#ce5c32",
+        "tonalRamp": [
+          "oklch(0.150 0.039 40)",
+          "oklch(0.264 0.068 40)",
+          "oklch(0.379 0.098 40)",
+          "oklch(0.493 0.127 40)",
+          "oklch(0.607 0.153 40)",
+          "oklch(0.721 0.124 40)",
+          "oklch(0.836 0.094 40)",
+          "oklch(0.950 0.065 40)"
+        ]
+      },
+      "ember-mark-dark": {
+        "role": "tertiary",
+        "displayName": "Ember Mark",
+        "canonical": "oklch(0.720 0.140 42)",
+        "hex": "#ed845b",
+        "tonalRamp": [
+          "oklch(0.150 0.035 42)",
+          "oklch(0.264 0.062 42)",
+          "oklch(0.379 0.088 42)",
+          "oklch(0.493 0.115 42)",
+          "oklch(0.607 0.138 42)",
+          "oklch(0.721 0.112 42)",
+          "oklch(0.836 0.085 42)",
+          "oklch(0.950 0.058 42)"
+        ]
+      },
+      "saffron-wash": {
+        "role": "tertiary",
+        "displayName": "Saffron Wash",
+        "canonical": "oklch(0.955 0.042 86)",
+        "hex": "#fdefd1",
+        "tonalRamp": [
+          "oklch(0.150 0.011 86)",
+          "oklch(0.264 0.019 86)",
+          "oklch(0.379 0.026 86)",
+          "oklch(0.493 0.035 86)",
+          "oklch(0.607 0.042 86)",
+          "oklch(0.721 0.034 86)",
+          "oklch(0.836 0.025 86)",
+          "oklch(0.950 0.018 86)"
+        ]
+      },
+      "saffron-wash-dark": {
+        "role": "tertiary",
+        "displayName": "Saffron Wash",
+        "canonical": "oklch(0.265 0.040 80)",
+        "hex": "#2f230d",
+        "tonalRamp": [
+          "oklch(0.150 0.010 80)",
+          "oklch(0.264 0.018 80)",
+          "oklch(0.379 0.025 80)",
+          "oklch(0.493 0.033 80)",
+          "oklch(0.607 0.040 80)",
+          "oklch(0.721 0.032 80)",
+          "oklch(0.836 0.024 80)",
+          "oklch(0.950 0.017 80)"
+        ]
+      },
+      "saffron-ink": {
+        "role": "tertiary",
+        "displayName": "Saffron Ink",
+        "canonical": "oklch(0.465 0.095 74)",
+        "hex": "#795008",
+        "tonalRamp": [
+          "oklch(0.150 0.024 74)",
+          "oklch(0.264 0.042 74)",
+          "oklch(0.379 0.060 74)",
+          "oklch(0.493 0.078 74)",
+          "oklch(0.607 0.094 74)",
+          "oklch(0.721 0.076 74)",
+          "oklch(0.836 0.058 74)",
+          "oklch(0.950 0.040 74)"
+        ]
+      },
+      "saffron-ink-dark": {
+        "role": "tertiary",
+        "displayName": "Saffron Ink",
+        "canonical": "oklch(0.860 0.120 85)",
+        "hex": "#f5cb70",
+        "tonalRamp": [
+          "oklch(0.150 0.030 85)",
+          "oklch(0.264 0.053 85)",
+          "oklch(0.379 0.076 85)",
+          "oklch(0.493 0.099 85)",
+          "oklch(0.607 0.119 85)",
+          "oklch(0.721 0.096 85)",
+          "oklch(0.836 0.073 85)",
+          "oklch(0.950 0.050 85)"
+        ]
+      },
+      "saffron-mark": {
+        "role": "tertiary",
+        "displayName": "Saffron Rule",
+        "canonical": "oklch(0.785 0.142 82)",
+        "hex": "#e6af3b",
+        "tonalRamp": [
+          "oklch(0.150 0.036 82)",
+          "oklch(0.264 0.063 82)",
+          "oklch(0.379 0.090 82)",
+          "oklch(0.493 0.117 82)",
+          "oklch(0.607 0.140 82)",
+          "oklch(0.721 0.113 82)",
+          "oklch(0.836 0.086 82)",
+          "oklch(0.950 0.059 82)"
+        ]
+      },
+      "saffron-mark-dark": {
+        "role": "tertiary",
+        "displayName": "Saffron Rule",
+        "canonical": "oklch(0.820 0.140 82)",
+        "hex": "#f1ba4b",
+        "tonalRamp": [
+          "oklch(0.150 0.035 82)",
+          "oklch(0.264 0.062 82)",
+          "oklch(0.379 0.088 82)",
+          "oklch(0.493 0.115 82)",
+          "oklch(0.607 0.138 82)",
+          "oklch(0.721 0.112 82)",
+          "oklch(0.836 0.085 82)",
+          "oklch(0.950 0.058 82)"
+        ]
+      },
+      "garnet-wash": {
+        "role": "tertiary",
+        "displayName": "Garnet Wash",
+        "canonical": "oklch(0.940 0.028 12)",
+        "hex": "#fde4e6",
+        "tonalRamp": [
+          "oklch(0.150 0.007 12)",
+          "oklch(0.264 0.012 12)",
+          "oklch(0.379 0.018 12)",
+          "oklch(0.493 0.023 12)",
+          "oklch(0.607 0.028 12)",
+          "oklch(0.721 0.022 12)",
+          "oklch(0.836 0.017 12)",
+          "oklch(0.950 0.012 12)"
+        ]
+      },
+      "garnet-wash-dark": {
+        "role": "tertiary",
+        "displayName": "Garnet Wash",
+        "canonical": "oklch(0.265 0.070 10)",
+        "hex": "#40141d",
+        "tonalRamp": [
+          "oklch(0.150 0.018 10)",
+          "oklch(0.264 0.031 10)",
+          "oklch(0.379 0.044 10)",
+          "oklch(0.493 0.058 10)",
+          "oklch(0.607 0.069 10)",
+          "oklch(0.721 0.056 10)",
+          "oklch(0.836 0.042 10)",
+          "oklch(0.950 0.029 10)"
+        ]
+      },
+      "garnet-ink": {
+        "role": "tertiary",
+        "displayName": "Garnet Ink",
+        "canonical": "oklch(0.440 0.172 10)",
+        "hex": "#99073c",
+        "tonalRamp": [
+          "oklch(0.150 0.043 10)",
+          "oklch(0.264 0.076 10)",
+          "oklch(0.379 0.109 10)",
+          "oklch(0.493 0.141 10)",
+          "oklch(0.607 0.170 10)",
+          "oklch(0.721 0.137 10)",
+          "oklch(0.836 0.104 10)",
+          "oklch(0.950 0.072 10)"
+        ]
+      },
+      "garnet-ink-dark": {
+        "role": "tertiary",
+        "displayName": "Garnet Ink",
+        "canonical": "oklch(0.760 0.130 10)",
+        "hex": "#f78c9e",
+        "tonalRamp": [
+          "oklch(0.150 0.033 10)",
+          "oklch(0.264 0.057 10)",
+          "oklch(0.379 0.082 10)",
+          "oklch(0.493 0.107 10)",
+          "oklch(0.607 0.128 10)",
+          "oklch(0.721 0.104 10)",
+          "oklch(0.836 0.079 10)",
+          "oklch(0.950 0.054 10)"
+        ]
+      },
+      "garnet-mark": {
+        "role": "tertiary",
+        "displayName": "Garnet Hazard",
+        "canonical": "oklch(0.485 0.192 10)",
+        "hex": "#b00446",
+        "tonalRamp": [
+          "oklch(0.150 0.048 10)",
+          "oklch(0.264 0.085 10)",
+          "oklch(0.379 0.121 10)",
+          "oklch(0.493 0.158 10)",
+          "oklch(0.607 0.190 10)",
+          "oklch(0.721 0.153 10)",
+          "oklch(0.836 0.117 10)",
+          "oklch(0.950 0.080 10)"
+        ]
+      },
+      "garnet-mark-dark": {
+        "role": "tertiary",
+        "displayName": "Garnet Hazard",
+        "canonical": "oklch(0.620 0.200 8)",
+        "hex": "#e2406f",
+        "tonalRamp": [
+          "oklch(0.150 0.050 8)",
+          "oklch(0.264 0.088 8)",
+          "oklch(0.379 0.126 8)",
+          "oklch(0.493 0.164 8)",
+          "oklch(0.607 0.198 8)",
+          "oklch(0.721 0.160 8)",
+          "oklch(0.836 0.121 8)",
+          "oklch(0.950 0.083 8)"
+        ]
+      },
+      "lilac-wash": {
+        "role": "tertiary",
+        "displayName": "Lilac Wash",
+        "canonical": "oklch(0.948 0.024 300)",
+        "hex": "#f0ebfc",
+        "tonalRamp": [
+          "oklch(0.150 0.006 300)",
+          "oklch(0.264 0.011 300)",
+          "oklch(0.379 0.015 300)",
+          "oklch(0.493 0.020 300)",
+          "oklch(0.607 0.024 300)",
+          "oklch(0.721 0.019 300)",
+          "oklch(0.836 0.015 300)",
+          "oklch(0.950 0.010 300)"
+        ]
+      },
+      "lilac-wash-dark": {
+        "role": "tertiary",
+        "displayName": "Lilac Wash",
+        "canonical": "oklch(0.265 0.050 300)",
+        "hex": "#291f3a",
+        "tonalRamp": [
+          "oklch(0.150 0.013 300)",
+          "oklch(0.264 0.022 300)",
+          "oklch(0.379 0.032 300)",
+          "oklch(0.493 0.041 300)",
+          "oklch(0.607 0.049 300)",
+          "oklch(0.721 0.040 300)",
+          "oklch(0.836 0.030 300)",
+          "oklch(0.950 0.021 300)"
+        ]
+      },
+      "lilac-ink": {
+        "role": "tertiary",
+        "displayName": "Lilac Ink",
+        "canonical": "oklch(0.465 0.132 300)",
+        "hex": "#664497",
+        "tonalRamp": [
+          "oklch(0.150 0.033 300)",
+          "oklch(0.264 0.058 300)",
+          "oklch(0.379 0.083 300)",
+          "oklch(0.493 0.108 300)",
+          "oklch(0.607 0.130 300)",
+          "oklch(0.721 0.105 300)",
+          "oklch(0.836 0.080 300)",
+          "oklch(0.950 0.055 300)"
+        ]
+      },
+      "lilac-ink-dark": {
+        "role": "tertiary",
+        "displayName": "Lilac Ink",
+        "canonical": "oklch(0.800 0.100 300)",
+        "hex": "#c7aff5",
+        "tonalRamp": [
+          "oklch(0.150 0.025 300)",
+          "oklch(0.264 0.044 300)",
+          "oklch(0.379 0.063 300)",
+          "oklch(0.493 0.082 300)",
+          "oklch(0.607 0.099 300)",
+          "oklch(0.721 0.080 300)",
+          "oklch(0.836 0.061 300)",
+          "oklch(0.950 0.042 300)"
+        ]
+      },
+      "lilac-mark": {
+        "role": "tertiary",
+        "displayName": "Incentive Lilac",
+        "canonical": "oklch(0.615 0.122 300)",
+        "hex": "#9072c3",
+        "tonalRamp": [
+          "oklch(0.150 0.031 300)",
+          "oklch(0.264 0.054 300)",
+          "oklch(0.379 0.077 300)",
+          "oklch(0.493 0.100 300)",
+          "oklch(0.607 0.121 300)",
+          "oklch(0.721 0.097 300)",
+          "oklch(0.836 0.074 300)",
+          "oklch(0.950 0.051 300)"
+        ]
+      },
+      "lilac-mark-dark": {
+        "role": "tertiary",
+        "displayName": "Incentive Lilac",
+        "canonical": "oklch(0.720 0.120 300)",
+        "hex": "#b093e5",
+        "tonalRamp": [
+          "oklch(0.150 0.030 300)",
+          "oklch(0.264 0.053 300)",
+          "oklch(0.379 0.076 300)",
+          "oklch(0.493 0.099 300)",
+          "oklch(0.607 0.119 300)",
+          "oklch(0.721 0.096 300)",
+          "oklch(0.836 0.073 300)",
+          "oklch(0.950 0.050 300)"
+        ]
+      },
+      "slate-mark": {
+        "role": "tertiary",
+        "displayName": "Principal Slate",
+        "canonical": "oklch(0.530 0.032 262)",
+        "hex": "#626c7f",
+        "tonalRamp": [
+          "oklch(0.150 0.008 262)",
+          "oklch(0.264 0.014 262)",
+          "oklch(0.379 0.020 262)",
+          "oklch(0.493 0.026 262)",
+          "oklch(0.607 0.032 262)",
+          "oklch(0.721 0.026 262)",
+          "oklch(0.836 0.019 262)",
+          "oklch(0.950 0.013 262)"
+        ]
+      },
+      "slate-mark-dark": {
+        "role": "tertiary",
+        "displayName": "Principal Slate",
+        "canonical": "oklch(0.620 0.030 255)",
+        "hex": "#7a8798",
+        "tonalRamp": [
+          "oklch(0.150 0.008 255)",
+          "oklch(0.264 0.013 255)",
+          "oklch(0.379 0.019 255)",
+          "oklch(0.493 0.025 255)",
+          "oklch(0.607 0.030 255)",
+          "oklch(0.721 0.024 255)",
+          "oklch(0.836 0.018 255)",
+          "oklch(0.950 0.013 255)"
+        ]
+      },
+      "cvd-gain-mark": {
+        "role": "tertiary",
+        "displayName": "CVD+ Gain Teal",
+        "canonical": "oklch(0.385 0.064 215)",
+        "hex": "#0a4c59",
+        "tonalRamp": [
+          "oklch(0.150 0.016 215)",
+          "oklch(0.264 0.028 215)",
+          "oklch(0.379 0.040 215)",
+          "oklch(0.493 0.053 215)",
+          "oklch(0.607 0.063 215)",
+          "oklch(0.721 0.051 215)",
+          "oklch(0.836 0.039 215)",
+          "oklch(0.950 0.027 215)"
+        ]
+      },
+      "cvd-gain-mark-dark": {
+        "role": "tertiary",
+        "displayName": "CVD+ Gain Teal",
+        "canonical": "oklch(0.600 0.095 200)",
+        "hex": "#1f9197",
+        "tonalRamp": [
+          "oklch(0.150 0.024 200)",
+          "oklch(0.264 0.042 200)",
+          "oklch(0.379 0.060 200)",
+          "oklch(0.493 0.078 200)",
+          "oklch(0.607 0.094 200)",
+          "oklch(0.721 0.076 200)",
+          "oklch(0.836 0.058 200)",
+          "oklch(0.950 0.040 200)"
+        ]
+      },
+      "cvd-loss-mark": {
+        "role": "tertiary",
+        "displayName": "CVD+ Loss Amber",
+        "canonical": "oklch(0.615 0.142 58)",
+        "hex": "#c26b11",
+        "tonalRamp": [
+          "oklch(0.150 0.036 58)",
+          "oklch(0.264 0.063 58)",
+          "oklch(0.379 0.090 58)",
+          "oklch(0.493 0.117 58)",
+          "oklch(0.607 0.140 58)",
+          "oklch(0.721 0.113 58)",
+          "oklch(0.836 0.086 58)",
+          "oklch(0.950 0.059 58)"
+        ]
+      },
+      "cvd-loss-mark-dark": {
+        "role": "tertiary",
+        "displayName": "CVD+ Loss Amber",
+        "canonical": "oklch(0.860 0.115 75)",
+        "hex": "#fdc678",
+        "tonalRamp": [
+          "oklch(0.150 0.029 75)",
+          "oklch(0.264 0.051 75)",
+          "oklch(0.379 0.073 75)",
+          "oklch(0.493 0.094 75)",
+          "oklch(0.607 0.114 75)",
+          "oklch(0.721 0.092 75)",
+          "oklch(0.836 0.070 75)",
+          "oklch(0.950 0.048 75)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Verdict Display",
+        "purpose": "Verdict headline in the hero band and Hazard Slab; 2.25rem below 640px."
+      },
+      "headline": {
+        "displayName": "Route Headline",
+        "purpose": "Route h1 page titles; 2rem below 640px."
+      },
+      "brand": {
+        "displayName": "Wordmark",
+        "purpose": "The Glacier wordmark beside the 3-strata mark."
+      },
+      "figure": {
+        "displayName": "Editorial Figure",
+        "purpose": "Figures in the 4-column hairline figure strip."
+      },
+      "title": {
+        "displayName": "Section Title",
+        "purpose": "Section h2."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Prose, table cells, guard details."
+      },
+      "body-lg": {
+        "displayName": "Body Large",
+        "purpose": "Verdict summaries and state explanations (max 68ch)."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Captions, tabs, toggles, chip text, table headers (500)."
+      },
+      "code": {
+        "displayName": "Code",
+        "purpose": "HCL source and decoded calldata."
+      },
+      "hash": {
+        "displayName": "Hash",
+        "purpose": "EVM addresses, digests, block numbers, axis ticks."
+      }
+    },
+    "shadows": [
+      {
+        "name": "rail-card",
+        "value": "0 1px 2px oklch(0.190 0.016 262 / 0.04), 0 8px 24px -12px oklch(0.190 0.016 262 / 0.08)",
+        "purpose": "The single elevated rail card per view (Light)."
+      },
+      {
+        "name": "rail-card-dark",
+        "value": "inset 0 1px 0 oklch(1 0 0 / 0.05), 0 12px 28px -12px oklch(0 0 0 / 0.45)",
+        "purpose": "The single elevated rail card per view (Dark)."
+      },
+      {
+        "name": "popover-e3",
+        "value": "0 0 0 1px var(--ring-hair), 0 12px 32px -8px oklch(0.190 0.016 262 / 0.14)",
+        "purpose": "Provenance popovers."
+      },
+      {
+        "name": "cherenkov-glow",
+        "value": "0 0 0 1.5px var(--glacier), 0 4px 16px -4px oklch(0.435 0.195 264 / 0.45)",
+        "purpose": "Armed Sign CTA only (<= 1 per view, GlowProvider); Dark uses --signal-core."
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease-enter",
+        "value": "cubic-bezier(0.22, 1, 0.36, 1)",
+        "purpose": "Exponential ease-out for every entrance and state change."
+      },
+      {
+        "name": "ease-move",
+        "value": "cubic-bezier(0.65, 0, 0.35, 1)",
+        "purpose": "Live marching edge on async bridge edges."
+      },
+      {
+        "name": "ease-exit",
+        "value": "cubic-bezier(0.55, 0, 1, 0.45)",
+        "purpose": "Seal settle-away."
+      },
+      {
+        "name": "duration-quick",
+        "value": "120ms",
+        "purpose": "Hover, colour and toggle transitions."
+      },
+      {
+        "name": "duration-base",
+        "value": "200ms",
+        "purpose": "Progress / TTL meter width."
+      },
+      {
+        "name": "seal-draw",
+        "value": "480ms ease-enter",
+        "purpose": "The one authored moment: Seal ring draws clockwise along the Clean band edge."
+      },
+      {
+        "name": "seal-settle",
+        "value": "640ms ease-exit, 1400ms delay",
+        "purpose": "Hero Seal fades away so the resting band never shows a double bezel."
+      },
+      {
+        "name": "reduced-motion",
+        "value": "0ms",
+        "purpose": "prefers-reduced-motion removes all transitions; hero Seal hidden."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "sm",
+        "value": "640px"
+      },
+      {
+        "name": "md",
+        "value": "768px"
+      },
+      {
+        "name": "lg",
+        "value": "1024px"
+      },
+      {
+        "name": "xl",
+        "value": "1280px"
+      }
+    ],
+    "accessibility": {
+      "contrast": "WCAG 2.2 AA for all text and controls; AAA (>= 7:1) for --ink, --glacier on paper and --on-glacier on the Cobalt field; 1.4.11 >= 3:1 for marks and control strokes.",
+      "cvd": "data-cvd=\"plus\" swaps lagoon/ember marks for per-scheme CVD+ gain/loss marks (Machado-2009 protan/deutan/tritan + achromatopsia luminance separation); Firn stipple vs. Ice solid vs. hatched gap stays separable by density.",
+      "forcedColors": "forced-colors: active maps every token to system colours and outlines every data fill.",
+      "locales": [
+        "en-US",
+        "de-CH",
+        "pseudo"
+      ]
+    }
+  },
+  "components": [
+    {
+      "name": "Primary Pill CTA",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The one Cobalt pill per view (Sign & export, Reconstruct, Compile). Disabled state always carries an aria-describedby lock sentence.",
+      "html": "<button class=\"ds-btn-primary\">Sign &amp; export unsigned EIP‑1559 tx</button>",
+      "css": ".ds-btn-primary { display: inline-flex; align-items: center; justify-content: center; gap: 0.5rem; border: 0; border-radius: 9999px; padding: 12px 20px; min-height: 44px; white-space: nowrap; background: var(--cta-bg, var(--glacier)); color: var(--cta-fg, var(--on-glacier)); font: 500 0.875rem/1.375rem var(--font-sans, Geist, system-ui, sans-serif); cursor: pointer; transition: opacity 120ms cubic-bezier(0.22, 1, 0.36, 1); } .ds-btn-primary:hover { opacity: 0.92; } .ds-btn-primary:focus-visible { outline: 2px solid var(--signal-ink); outline-offset: 3px; } .ds-btn-primary:disabled { background: var(--well); color: var(--ink-3); cursor: not-allowed; }"
+    },
+    {
+      "name": "Ghost Action",
+      "kind": "button",
+      "refersTo": "button-ghost",
+      "description": "Borderless secondary action (Copy unsigned JSON, Open Score).",
+      "html": "<button class=\"ds-btn-ghost\">Copy unsigned EIP‑1559 JSON</button>",
+      "css": ".ds-btn-ghost { display: inline-flex; align-items: center; gap: 0.375rem; border: 0; background: transparent; border-radius: 9999px; padding: 6px 12px; color: var(--ink-2); font: 500 0.75rem/1.125rem var(--font-sans, Geist, system-ui, sans-serif); cursor: pointer; transition: color 120ms cubic-bezier(0.22, 1, 0.36, 1), background-color 120ms cubic-bezier(0.22, 1, 0.36, 1); } .ds-btn-ghost:hover { background: var(--well); color: var(--ink); } .ds-btn-ghost:focus-visible { outline: 2px solid var(--signal-ink); outline-offset: 3px; }"
+    },
+    {
+      "name": "Underline Tabs + Quiet Toggles",
+      "kind": "nav",
+      "refersTo": "tab",
+      "description": "View tabs (Cobalt underline) separated from parameter toggles (ink weight) by a 1px vertical rule; never two underlines per row.",
+      "html": "<div class=\"ds-switch-row\"><div role=\"group\" aria-label=\"Unwind basis\" class=\"ds-toggles\"><button class=\"ds-toggle\" aria-pressed=\"true\">Solo unwind</button><button class=\"ds-toggle\" aria-pressed=\"false\">Joint unwind</button></div><span class=\"ds-divider\" aria-hidden=\"true\"></span><div role=\"tablist\" class=\"ds-tabs\"><button role=\"tab\" class=\"ds-tab\" aria-selected=\"true\">Valuation</button><button role=\"tab\" class=\"ds-tab\" aria-selected=\"false\">Flow</button></div></div>",
+      "css": ".ds-switch-row { display: flex; align-items: center; gap: 1rem; font: 400 0.75rem/1.125rem var(--font-sans, Geist, system-ui, sans-serif); } .ds-toggles, .ds-tabs { display: inline-flex; gap: 0.75rem; } .ds-divider { width: 1px; height: 1rem; background: var(--rule, var(--line-hair)); } .ds-toggle { border: 0; background: none; padding: 8px 2px; color: var(--ink-3); cursor: pointer; } .ds-toggle:hover { color: var(--ink-2); } .ds-toggle[aria-pressed=\"true\"] { color: var(--ink); font-weight: 500; } .ds-tab { border: 0; border-bottom: 2px solid transparent; background: none; padding: 8px 4px; color: var(--ink-2); font-weight: 500; cursor: pointer; transition: color 120ms, border-color 120ms; } .ds-tab:hover { color: var(--ink); } .ds-tab[aria-selected=\"true\"] { color: var(--ink); border-bottom-color: var(--glacier); } .ds-toggle:focus-visible, .ds-tab:focus-visible { outline: 2px solid var(--signal-ink); outline-offset: 3px; }"
+    },
+    {
+      "name": "Digest Confirmation Input",
+      "kind": "input",
+      "refersTo": "input-digest",
+      "description": "Tier-2 6-hex digest confirmation; paste allowed, the answer is never printed beside it.",
+      "html": "<label class=\"ds-field\"><span>Type the last 6 characters of the approval digest</span><input class=\"ds-input\" placeholder=\"6 hex characters\" autocomplete=\"off\" spellcheck=\"false\" /></label>",
+      "css": ".ds-field { display: grid; gap: 0.5rem; border-top: 2px solid var(--saffron-mark); padding-top: 0.75rem; color: var(--ink); font: 500 0.8125rem/1.25rem var(--font-sans, Geist, system-ui, sans-serif); } .ds-input { min-height: 40px; border: 1px solid var(--line-control); border-radius: 0.5rem; background: var(--surface); padding: 8px 12px; color: var(--ink); font: 400 0.75rem/1.125rem var(--font-mono, 'Geist Mono', ui-monospace, monospace); } .ds-input:focus-visible { outline: 2px solid var(--signal-ink); outline-offset: 3px; } .ds-input::placeholder { color: var(--ink-3); }"
+    },
+    {
+      "name": "Address Chip",
+      "kind": "chip",
+      "refersTo": "chip-address",
+      "description": "Middle-truncated EVM identifier with inline copy; approval digests keep a 6-hex tail.",
+      "html": "<span class=\"ds-chip\"><bdi dir=\"ltr\">0x45d9dd…<b>ed167c</b></bdi><button class=\"ds-chip-copy\">Copy</button></span>",
+      "css": ".ds-chip { display: inline-flex; align-items: center; gap: 0.375rem; border: 1px solid var(--rule, var(--line-hair)); border-radius: 0.5rem; background: var(--well); padding: 4px 4px 4px 10px; color: var(--ink); font: 400 0.75rem/1.125rem var(--font-mono, 'Geist Mono', ui-monospace, monospace); } .ds-chip b { font-weight: 500; } .ds-chip-copy { border: 0; background: none; border-radius: 0.25rem; padding: 2px 6px; color: var(--ink-2); font: 400 0.75rem/1.125rem var(--font-sans, Geist, system-ui, sans-serif); cursor: pointer; } .ds-chip-copy:hover { background: var(--surface); color: var(--ink); }"
+    },
+    {
+      "name": "Editorial Section + Figure Strip",
+      "kind": "card",
+      "refersTo": "editorial-sheet",
+      "description": "Open hairline section on paper with one 4-column figure strip divided by vertical hairlines (replaces KPI cards).",
+      "html": "<section class=\"ds-sheet\"><h2>Fleet at a glance</h2><dl class=\"ds-strip\"><div><dt>Accounting mark</dt><dd>21.93M</dd></div><div><dt>Mark-to-exit gap</dt><dd>38 bps</dd></div><div><dt>Min health</dt><dd>1.31</dd></div><div><dt>Exceptions</dt><dd>13</dd></div></dl></section>",
+      "css": ".ds-sheet { background: transparent; border: 0; border-top: 1px solid var(--rule, var(--line-hair)); border-radius: 0; padding-top: 1.5rem; color: var(--ink); font-family: var(--font-sans, Geist, system-ui, sans-serif); } .ds-sheet h2 { margin: 0 0 0.75rem; font: 500 1.0625rem/1.5rem var(--font-sans, Geist, system-ui, sans-serif); letter-spacing: -0.01em; } .ds-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0; border-block: 1px solid var(--rule, var(--line-hair)); } .ds-strip > div { padding: 16px 24px; } .ds-strip > div:first-child { padding-inline-start: 0; } .ds-strip > div + div { border-inline-start: 1px solid var(--rule, var(--line-hair)); } .ds-strip dt { color: var(--ink-2); font-size: 0.75rem; line-height: 1.125rem; } .ds-strip dd { margin: 4px 0 0; font: 500 1.75rem/2.25rem var(--font-sans, Geist, system-ui, sans-serif); letter-spacing: -0.02em; font-variant-numeric: tabular-nums lining-nums; }"
+    },
+    {
+      "name": "Sign Rail Card",
+      "kind": "card",
+      "refersTo": "rail-card",
+      "description": "The single elevated card per view: status label, certificate hairline row + TTL meter (well track, hairline outline, Cobalt fill; hidden when no certificate applies), gated primary CTA; a sealed export renders as a hairline section inside it, never a nested card.",
+      "html": "<aside class=\"ds-rail\"><header><h2>Sign Rail</h2><span class=\"ds-status\">● Certified</span></header><div class=\"ds-cert\"><span>Simulation certificate</span><time>expires in 1:52</time></div><div class=\"ds-ttl\"><i style=\"width:93%\"></i></div><button class=\"ds-rail-cta\">Sign &amp; export unsigned EIP‑1559 tx</button></aside>",
+      "css": ".ds-rail { display: grid; gap: 1.25rem; max-width: 22rem; background: var(--surface); border: 1px solid var(--rule, var(--line-hair)); border-radius: 1rem; padding: 24px; box-shadow: 0 1px 2px oklch(0.190 0.016 262 / 0.04), 0 8px 24px -12px oklch(0.190 0.016 262 / 0.08); color: var(--ink); font-family: var(--font-sans, Geist, system-ui, sans-serif); } .ds-rail header { display: flex; justify-content: space-between; align-items: center; } .ds-rail h2 { margin: 0; font: 500 1.0625rem/1.5rem var(--font-sans, Geist, system-ui, sans-serif); } .ds-status { font-size: 0.75rem; font-weight: 500; color: var(--lagoon-ink); } .ds-cert { display: flex; justify-content: space-between; border-top: 1px solid var(--rule, var(--line-hair)); padding-top: 0.875rem; font-size: 0.8125rem; color: var(--ink-2); } .ds-cert time { font-variant-numeric: tabular-nums; font-weight: 500; } .ds-ttl { height: 6px; border-radius: 9999px; background: var(--well); border: 1px solid var(--line-hair); overflow: hidden; } .ds-ttl i { display: block; height: 100%; border-radius: 9999px; background: var(--glacier); } .ds-rail-cta { border: 0; border-radius: 9999px; min-height: 44px; padding: 12px 20px; background: var(--cta-bg, var(--glacier)); color: var(--cta-fg, var(--on-glacier)); font-weight: 500; white-space: nowrap; cursor: pointer; } .ds-rail-cta:hover { opacity: 0.92; } .ds-rail-cta:focus-visible { outline: 2px solid var(--signal-ink); outline-offset: 3px; }"
+    },
+    {
+      "name": "Clean Verdict Hero Band",
+      "kind": "custom",
+      "refersTo": "hero-glacier",
+      "description": "Full-bleed Cobalt field with display-serif verdict, plan chip and pinned block anchor; the Seal ring draws once along the edge then settles away.",
+      "html": "<section class=\"ds-hero\"><h1>Ready to sign.</h1><p>Net 42,630.50 USDC realizable after 3.10 USDC gas; 41.0 bps exit spread.</p><div class=\"ds-hero-meta\"><span class=\"ds-hero-chip\">Plan 0x60c9a1…f09e</span><span>Pinned Base #24,891,104</span></div></section>",
+      "css": ".ds-hero { border-radius: 1rem; padding: 32px; background: var(--glacier-field); color: var(--on-glacier); font-family: var(--font-sans, Geist, system-ui, sans-serif); } .ds-hero h1 { margin: 0 0 0.75rem; font: 400 3.25rem/1.04 var(--font-display, 'Instrument Serif', Georgia, serif); letter-spacing: -0.03em; } .ds-hero p { margin: 0 0 1rem; max-width: 68ch; opacity: 0.9; font-size: 1rem; line-height: 1.5rem; } .ds-hero-meta { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; font-size: 0.75rem; } .ds-hero-chip { border: 1px solid color-mix(in oklch, var(--on-glacier) 25%, transparent); background: color-mix(in oklch, var(--on-glacier) 15%, transparent); border-radius: 9999px; padding: 4px 12px; font-family: var(--font-mono, 'Geist Mono', monospace); }"
+    },
+    {
+      "name": "Hazard Slab",
+      "kind": "custom",
+      "refersTo": "hazard-slab",
+      "description": "Critical (blocks_approval) verdict: 2px Garnet on four sides, 6px 45° hatch, octagon glyph, wrapped evidence rows, no export controls.",
+      "html": "<section class=\"ds-hazard\" role=\"alert\"><div class=\"ds-hazard-band\"></div><div class=\"ds-hazard-body\"><h1>Do not sign.</h1><p class=\"ds-hazard-lead\">Unlimited ERC-20 approval (2²⁵⁶ − 1) granted to unallowlisted spender.</p><dl><div><dt>amount</dt><dd>Unlimited (2²⁵⁶ − 1)</dd></div></dl></div></section>",
+      "css": ".ds-hazard { border: 2px solid var(--garnet-ink); border-radius: 1rem; background: var(--garnet-wash); overflow: hidden; color: var(--ink); font-family: var(--font-sans, Geist, system-ui, sans-serif); } .ds-hazard-band { height: 6px; background-image: repeating-linear-gradient(45deg, var(--garnet-mark) 0 6px, var(--garnet-wash) 6px 12px); } .ds-hazard-body { padding: 28px; } .ds-hazard h1 { margin: 0 0 0.5rem; font: 400 3.25rem/1.04 var(--font-display, 'Instrument Serif', Georgia, serif); letter-spacing: -0.03em; } .ds-hazard-lead { margin: 0 0 1rem; color: var(--garnet-ink); font-weight: 500; } .ds-hazard dl { margin: 0; border-top: 1px solid color-mix(in oklch, var(--garnet-ink) 30%, transparent); } .ds-hazard dl div { display: grid; grid-template-columns: 1fr 2fr; gap: 1rem; padding: 10px 0; } .ds-hazard dt { color: var(--ink-2); font-size: 0.75rem; } .ds-hazard dd { margin: 0; color: var(--garnet-ink); overflow-wrap: anywhere; }"
+    },
+    {
+      "name": "Editorial Nav Rail",
+      "kind": "nav",
+      "refersTo": "nav-link",
+      "description": "Ink rows with a 1px Cobalt underline and Cobalt icon on the active route; no pill wash.",
+      "html": "<nav class=\"ds-nav\"><a href=\"#\" aria-current=\"page\"><span class=\"ds-nav-label\">Review Desk</span></a><a href=\"#\"><span class=\"ds-nav-label\">Rail Map</span></a><a href=\"#\"><span class=\"ds-nav-label\">Strata</span></a></nav>",
+      "css": ".ds-nav { display: grid; gap: 0.25rem; width: 13rem; font: 500 0.875rem/1.375rem var(--font-sans, Geist, system-ui, sans-serif); } .ds-nav a { padding: 10px 8px; color: var(--ink-2); text-decoration: none; transition: color 120ms cubic-bezier(0.22, 1, 0.36, 1); } .ds-nav a:hover { color: var(--ink); } .ds-nav a[aria-current=\"page\"] { color: var(--ink); } .ds-nav-label { border-block-end: 1px solid transparent; padding-block-end: 1px; } .ds-nav a[aria-current=\"page\"] .ds-nav-label { border-block-end-color: var(--glacier); } .ds-nav a:focus-visible { outline: 2px solid var(--signal-ink); outline-offset: 3px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Firn & Ice",
+    "overview": "Glacier Ledger is an operator's signing desk, not a dashboard. The North Star is the physical transition from granular firn to solid glacier ice: the unrealized accounting mark is drawn as stippled Firn, the verified realizable exit as solid Ice, and the friction between them as a hatched gap. The whole system exists so an operator can tell in seconds whether a plan is safe to export for signing, and why not when it is locked.\n\nThe canvas is warm sunlit bone paper by day and deep alpine blue-black by night. Content sits directly on that paper as open editorial sections divided by single 1px hairlines, with generous 40px vertical rhythm. One committed Cobalt-Glacier ink carries authority (the Clean verdict band, the one primary pill, the active-nav hairline, the tab underline); everything else is ink, hairline and the semantic families. Exactly one elevated card exists per view: the Sign Rail on the Review Desk, the Inspector on the Rail Map and Strata, the Pinned Checkpoint on History.\n\nThe rejected direction is explicit: no 1990s Silverlight double-bezel grey chrome, no nested frames, no card grids of SaaS KPI tiles, no uppercase mono eyebrows, and never decorative texture behind numbers. Safety states are fail-closed and visually unmistakable: a Saffron-ruled Caution band, a 4-sided Garnet Hazard Slab, and a Seal that draws once along the Clean band's edge and settles away.",
+    "keyCharacteristics": [
+      "Open hairline editorial sections on warm bone paper; one elevated rail card per view.",
+      "Stippled Firn (mark) vs. solid Ice (exit) vs. hatched gap, CVD-proof by density, not hue.",
+      "One Cobalt-Glacier brand ink; Garnet reserved for blocking hazards; Saffron for caution.",
+      "Instrument Serif for wordmark, verdict and h1 only; Geist tabular figures for every number; Geist Mono for hashes, code and ticks.",
+      "Charts share one percentage coordinate system with their dimension ticks; magnitudes are proportional.",
+      "Fail-closed export: Sign, Copy and Download share one gate and a verified backend payload."
+    ],
+    "rules": [
+      {
+        "name": "The One Cobalt Rule",
+        "body": "Cobalt-Glacier is the only brand ink: the Clean verdict band, one primary pill per view, the active-nav hairline, the selected-tab underline and the fill of progress / certificate TTL meters. It is never a decorative fill, background tint or chart series.",
+        "section": "colors"
+      },
+      {
+        "name": "The Garnet Authority Rule",
+        "body": "Garnet appears only when blocks_approval === true (the Hazard Slab) or a certificate has expired. It is never a generic destructive colour.",
+        "section": "colors"
+      },
+      {
+        "name": "The Saffron Clock Rule",
+        "body": "Saffron means \"needs your confirmation\". In a countdown it appears only at ≤ 20 seconds; a Caution plan at 2:00 shows a neutral clock.",
+        "section": "colors"
+      },
+      {
+        "name": "The Ink Amount Rule",
+        "body": "Every financial amount renders in --ink with tabular lining numerals, <bdi dir=\"ltr\">, explicit + and Unicode minus −. Colour never carries a number's sign.",
+        "section": "colors"
+      },
+      {
+        "name": "The Three Voices Rule",
+        "body": "Serif only for the wordmark, the verdict and route h1; Geist for every number, control and sentence; Geist Mono only for hashes, addresses, code and axis ticks. No italics anywhere (only the upright Instrument Serif 400 faces ship).",
+        "section": "typography"
+      },
+      {
+        "name": "The No Eyebrow Rule",
+        "body": "No uppercase letter-spaced micro-labels above headings and no mono as decoration. A heading carries its own weight.",
+        "section": "typography"
+      },
+      {
+        "name": "The One Card Rule",
+        "body": ".firn-rail-card is the only elevated surface in a view. Every other block is an open .firn-sheet section (transparent, border-block-start: 1px solid var(--rule), radius 0). Nested cards are always wrong.",
+        "section": "elevation"
+      },
+      {
+        "name": "The No Stipple Behind Numbers Rule",
+        "body": "Texture (dot field, horizon stipple) never sits behind figures, tables or signing controls.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do keep exactly one `.firn-rail-card` per view and render every other block as an open hairline section.",
+      "Do render every amount in `--ink` with tabular lining numerals and explicit `+` / `−` (U+2212).",
+      "Do gate Sign, Copy and Download on one predicate and a verified backend payload; describe every disabled control.",
+      "Do draw bars and their dimension ticks in one shared percentage coordinate system.",
+      "Do pair every state with a glyph, a text label and a tint (never colour alone), and give the lifecycle strip screen-reader state text.",
+      "Do ship authentic de-CH (U+2019 grouping, Swiss spelling, matching verdict and CTA verbs: \"Unterschriftsreif.\" / \"Unterschreiben & exportieren\").",
+      "Do separate parameter toggles from view tabs with a 1px vertical rule."
+    ],
+    "donts": [
+      "Don't nest cards, draw boxed KPI tiles, or put rounded bordered boxes inside sections.",
+      "Don't place stipple, dots or imagery behind numbers, tables or signing controls.",
+      "Don't use Saffron in a countdown above 20 seconds, or Garnet for anything but blocking hazards and expiry.",
+      "Don't use italics, uppercase mono eyebrows, or mono as decoration.",
+      "Don't fabricate values: unknown PnL is \"—\", missing lowered calldata says so, and no address is ever prefilled.",
+      "Don't use a one-sided accent border on a rounded box; use a full border, a tint or a leading glyph.",
+      "Don't add arbitrary Tailwind `[...px]` / `[...ms]` values or new colour tokens outside the 66-token palette."
+    ]
+  }
+}

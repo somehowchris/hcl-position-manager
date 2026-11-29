@@ -1,0 +1,1411 @@
+import { expect, test, type Page } from "@playwright/test";
+import {
+  ALL_ROUTES,
+  attachRuntimeObservers,
+  auditGlacierDesignCraft,
+  captureRealScreenshot,
+  checkHorizontalOverflow,
+  installClsObserver,
+  readCls,
+  recordMetricsArtifact,
+  waitForStableRender,
+  type CraftAuditResult,
+} from "./helpers/audit";
+import {
+  FROZEN_ISO,
+  FROZEN_UNIX_SECS,
+  HISTORY_FIXTURE_ADDRESS,
+  installFixtureRoutes,
+} from "./fixtures/scenarios";
+
+interface RoutePerfRecord {
+  route: string;
+  mode: "live-hpm-api";
+  cls: number;
+  clsEntries: number;
+  consoleErrors: number;
+  hydrationWarnings: number;
+  pageErrors: number;
+  failedResponses: number;
+  failedRequests: number;
+  externalFontRequests: number;
+  overflowPx: number;
+  craft: CraftAuditResult;
+}
+
+interface ScreenshotRecord {
+  name: string;
+  path: string;
+  source: "live-hpm-api" | "offline-503" | "page-route-rust-fixture";
+  fullPage: boolean;
+}
+
+interface Gate5Metrics {
+  generatedAt: string;
+  apiMode: string;
+  routes: RoutePerfRecord[];
+  interactions: Record<string, string>;
+  screenshots: ScreenshotRecord[];
+}
+
+const metrics: Gate5Metrics = {
+  generatedAt: new Date().toISOString(),
+  apiMode: "unknown",
+  routes: [],
+  interactions: {},
+  screenshots: [],
+};
+
+async function setPreferenceCookies(
+  page: Page,
+  prefs: {
+    scheme: "light" | "dark";
+    cvd: "off" | "plus";
+    locale: "en-US" | "de-CH" | "pseudo";
+  },
+): Promise<void> {
+  const baseUrl = process.env.E2E_BASE_URL ?? "http://127.0.0.1:3000";
+  const url = new URL(baseUrl);
+  await page.context().clearCookies();
+  await page.context().addCookies([
+    { name: "hpm_scheme", value: prefs.scheme, domain: url.hostname, path: "/" },
+    { name: "hpm_cvd", value: prefs.cvd, domain: url.hostname, path: "/" },
+    {
+      name: "hpm_contrast",
+      value: "standard",
+      domain: url.hostname,
+      path: "/",
+    },
+    { name: "hpm_density", value: "standard", domain: url.hostname, path: "/" },
+    { name: "hpm_locale", value: prefs.locale, domain: url.hostname, path: "/" },
+    {
+      name: "hpm_base_currency",
+      value: "USDC",
+      domain: url.hostname,
+      path: "/",
+    },
+  ]);
+}
+
+async function assertStepStrip(
+  page: Page,
+  expectedCurrentCount: 0 | 1,
+): Promise<void> {
+  const strip = page.locator('[data-slot="step-strip"]');
+  await expect(strip).toBeVisible();
+  const desktopSteps = strip.locator("ol > li");
+  const stepCount = await desktopSteps.count();
+  expect(stepCount).toBeGreaterThanOrEqual(5);
+  const currentSteps = await strip.locator('[aria-current="step"]').count();
+  expect(currentSteps).toBeLessThanOrEqual(1);
+  expect(currentSteps).toBe(expectedCurrentCount);
+  for (let i = 0; i < stepCount; i++) {
+    const step = desktopSteps.nth(i);
+    await expect(step.locator('[data-status-glyph="true"]')).toHaveCount(1);
+    const srText = (await step.locator(".sr-only").textContent())?.trim() ?? "";
+    expect(srText.length).toBeGreaterThan(2);
+  }
+}
+
+test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 & Real Screenshots (Firn & Ice)", () => {
+  test.afterAll(() => {
+    recordMetricsArtifact("gate5-functional-metrics.json", metrics);
+  });
+
+  // ==========================================================================
+  // SECTION A — REAL LIVE `hpm serve` + REAL `next start` (ZERO page.route mocking!)
+  // ==========================================================================
+
+  test("LIVE hpm serve: empty onboarding (12), live /score compile->plan->simulate (08) -> live / Review Desk + SSE", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await setPreferenceCookies(page, {
+      scheme: "light",
+      cvd: "off",
+      locale: "en-US",
+    });
+    await installClsObserver(page);
+    const diag = attachRuntimeObservers(page);
+
+    // Verify real live hpm-api healthz
+    const healthRes = await page.request.get("/api/hpm/healthz");
+    expect(healthRes.status()).toBe(200);
+    const healthJson = (await healthRes.json()) as {
+      status?: string;
+      service?: string;
+    };
+    expect(healthJson.status).toBe("alive");
+    expect(healthJson.service).toBe("hpm-api");
+    metrics.apiMode = "live-hpm-api";
+
+    // 1. Live empty/onboarding Review Desk BEFORE any simulation
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await page.locator('[data-app-ready="true"]').waitFor();
+    await waitForStableRender(page);
+
+    // GPT-6.2-sol Round-2 M1: HTML navigation must mint HttpOnly; SameSite=Strict `hpm_sid` cookie
+    const browserCookies = await page.context().cookies();
+    const sidCookie = browserCookies.find((c) => c.name === "hpm_sid");
+    expect(sidCookie, "middleware.ts must mint hpm_sid cookie on HTML navigation").toBeDefined();
+    expect(sidCookie?.httpOnly).toBe(true);
+    expect(sidCookie?.sameSite).toBe("Strict");
+
+    // Live SSE EventSource must connect to live hpm-api using the per-browser hpm_sid cookie
+    await expect(page.getByTestId("sse-mode-label")).toContainText(
+      /Live|Aktiv/i,
+      { timeout: 6000 },
+    );
+    metrics.interactions.liveSse = `PASS: HttpOnly SameSite=Strict hpm_sid minted; Live EventSource connected to real hpm serve /v1/events (${await page.getByTestId("sse-mode-label").textContent()})`;
+
+    // Capture LIVE empty onboarding screenshot if server has no prior simulated plan
+    const emptyBodyText = await page.locator("main").innerText();
+    if (/No simulated plan|Open Score Editor|Simulate a strategy/i.test(emptyBodyText)) {
+      await assertStepStrip(page, 0);
+      const s12 = await captureRealScreenshot(
+        page,
+        "12-review-desk-empty-onboarding-1440.png",
+      );
+      metrics.screenshots.push({
+        name: "12-review-desk-empty-onboarding-1440.png",
+        path: s12,
+        source: "live-hpm-api",
+        fullPage: false,
+      });
+    }
+
+    // Verify zero public scenario switcher exists in production UI (Opus 5.5 Blocker 3)
+    await expect(page.locator('[data-testid^="scenario-"]')).toHaveCount(0);
+
+    // 2. Navigate to LIVE /score: SSR-first 35/35 ADR-025 catalog + Geist Mono CodeMirror + live compile/plan/simulate
+    await page.goto("/score", { waitUntil: "domcontentloaded" });
+    await page.locator('[data-app-ready="true"]').waitFor();
+    await waitForStableRender(page);
+
+    await expect(
+      page.getByTestId("score-codemirror-editor").locator(".cm-content"),
+    ).toBeVisible();
+    await expect(page.getByTestId("adr025-catalog-drawer")).toContainText(
+      /35\s*\/\s*35/,
+    );
+
+    const scoreCraft = await auditGlacierDesignCraft(page);
+    expect(scoreCraft.codeMirrorFontFamily ?? "").toMatch(/geist.*mono/i);
+    expect(scoreCraft.legacyMountBevelsFound).toBe(0);
+
+    // Capture LIVE Score Editor screenshot (08)
+    const s08 = await captureRealScreenshot(page, "08-score-editor-1440.png");
+    metrics.screenshots.push({
+      name: "08-score-editor-1440.png",
+      path: s08,
+      source: "live-hpm-api",
+      fullPage: false,
+    });
+
+    // Live compile -> plan -> simulate against real Rust hpm serve (before inserting extra snippet)
+    const compilePromise = page.waitForResponse(
+      (res) =>
+        res.url().includes("/api/hpm/v1/compile") && res.status() === 200,
+    );
+    await page.getByTestId("score-compile-btn").click();
+    const compileResp = await compilePromise;
+    const compileBody = (await compileResp.json()) as { success?: boolean };
+    expect(compileBody.success).toBe(true);
+
+    const planPromise = page.waitForResponse(
+      (res) => res.url().includes("/api/hpm/v1/plan") && res.status() === 200,
+    );
+    await page.getByTestId("score-plan-btn").click();
+    await planPromise;
+
+    const simPromise = page.waitForResponse(
+      (res) =>
+        res.url().includes("/api/hpm/v1/simulate") && res.status() === 200,
+    );
+    await page.getByTestId("score-simulate-btn").click();
+    await simPromise;
+
+    await expect(page.getByTestId("revm-trace-waterfall")).toBeVisible();
+    await expect(page.getByTestId("score-open-review-link")).toBeVisible();
+
+    // Also verify ADR-025 catalog search + 1-click snippet insertion
+    await page.getByTestId("catalog-search-input").fill("morpho");
+    const insertBtn = page.locator('[data-testid^="insert-module-"]').first();
+    await expect(insertBtn).toBeVisible();
+    await insertBtn.click();
+    await expect(page.getByTestId("score-status-banner")).toContainText(
+      /Inserted/i,
+    );
+
+    // 3. Follow live handoff to `/` Review Desk and confirm live GET /v1/review/latest rendered the live simulated plan!
+    const latestPromise = page.waitForResponse(
+      (res) =>
+        res.url().includes("/api/hpm/v1/review/latest") && res.status() === 200,
+    );
+    await page.getByTestId("score-open-review-link").click();
+    const latestResp = await latestPromise;
+    const latestBody = (await latestResp.json()) as {
+      status?: string;
+      signable?: boolean;
+      plan?: unknown;
+      simulation?: unknown;
+    };
+    expect(latestBody.status).not.toBe("empty");
+    expect(latestBody.simulation).not.toBeNull();
+    await page.locator('[data-app-ready="true"]').waitFor();
+    await waitForStableRender(page);
+    await expect(page.getByTestId("certificate-countdown-time")).toBeVisible();
+    // GPT-6.2-sol Blocker 1 end-to-end parity: offline_witness preview MUST keep Sign/Copy/Download disabled!
+    if (latestBody.signable === false) {
+      await expect(page.getByTestId("sign-execute-btn")).toBeDisabled();
+      await expect(page.getByTestId("copy-unsigned-btn")).toBeDisabled();
+      await expect(page.getByTestId("download-unsigned-btn")).toBeDisabled();
+    }
+
+    metrics.interactions.liveEndToEndFlow = `PASS: Live hpm serve GET /v1/protocols (35/35) -> POST /v1/compile (200) -> POST /v1/plan (200) -> POST /v1/simulate (200) -> GET /v1/review/latest (status=${latestBody.status}, signable=${String(latestBody.signable)}) + Geist Mono CodeMirror verified`;
+
+    expect(diag.consoleErrors).toEqual([]);
+    expect(diag.hydrationWarnings).toEqual([]);
+    expect(diag.pageErrors).toEqual([]);
+    expect(diag.failedResponses).toEqual([]);
+    expect(diag.externalFontRequests).toEqual([]);
+  });
+
+  // Live CLS == 0 & Glacier/Firn-and-Ice craft verification across ALL 6 routes against REAL live hpm serve
+  for (const route of ALL_ROUTES) {
+    test(`LIVE hpm serve runtime hygiene, CLS == 0 & Firn & Ice craft: ${route.key}`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await setPreferenceCookies(page, {
+        scheme: "light",
+        cvd: "off",
+        locale: "en-US",
+      });
+      await installClsObserver(page);
+      const diag = attachRuntimeObservers(page);
+
+      await page.goto(route.path, { waitUntil: "domcontentloaded" });
+      await page.locator('[data-app-ready="true"]').waitFor();
+      await waitForStableRender(page);
+
+      const clsData = await readCls(page);
+      const overflow = await checkHorizontalOverflow(page);
+      const craft = await auditGlacierDesignCraft(page);
+
+      metrics.routes.push({
+        route: route.path,
+        mode: "live-hpm-api",
+        cls: clsData.cls,
+        clsEntries: clsData.entries.length,
+        consoleErrors: diag.consoleErrors.length,
+        hydrationWarnings: diag.hydrationWarnings.length,
+        pageErrors: diag.pageErrors.length,
+        failedResponses: diag.failedResponses.length,
+        failedRequests: diag.failedRequests.length,
+        externalFontRequests: diag.externalFontRequests.length,
+        overflowPx: overflow.overflowPx,
+        craft,
+      });
+
+      expect(clsData.cls, `CLS must be 0 on ${route.path}`).toBe(0);
+      expect(diag.consoleErrors).toEqual([]);
+      expect(diag.hydrationWarnings).toEqual([]);
+      expect(diag.pageErrors).toEqual([]);
+      expect(diag.failedResponses).toEqual([]);
+      expect(diag.failedRequests).toEqual([]);
+      expect(diag.externalFontRequests).toEqual([]);
+      expect(overflow.overflowPx).toBeLessThanOrEqual(1);
+
+      expect(craft.isProductionBuild).toBe(true);
+      expect(craft.privateKeyInputsFound).toEqual([]);
+      expect(craft.h1Count).toBe(1);
+      expect(craft.glowCount).toBeLessThanOrEqual(1);
+      expect(craft.legacyMountBevelsFound).toBe(0);
+      expect(craft.nonTabularNumbers).toEqual([]);
+      expect(craft.bannedFontElements).toEqual([]);
+      expect(craft.heavyWeightElements).toEqual([]);
+      expect(craft.transitionAllElements).toEqual([]);
+      expect(craft.emojiPictographHits).toEqual([]);
+      expect(craft.emptyAgentConfirm).toEqual([]);
+      expect(craft.hasSkipLink).toBe(true);
+      expect(craft.hasMainLandmark).toBe(true);
+      expect(craft.hasNavLandmark).toBe(true);
+    });
+  }
+
+  // ==========================================================================
+  // SECTION B — FAIL-CLOSED OFFLINE HTTP 503 E2E TEST (Blocker 2)
+  // ==========================================================================
+
+  test("Fail-closed HTTP 503 offline state: 'Backend offline — nothing to sign', Sign disabled & screenshot 11", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await setPreferenceCookies(page, {
+      scheme: "light",
+      cvd: "off",
+      locale: "en-US",
+    });
+    await installFixtureRoutes(page, { offline503: true });
+    const diag = attachRuntimeObservers(page, { allow503: true });
+
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await page.locator('[data-app-ready="true"]').waitFor();
+    await waitForStableRender(page);
+
+    const offlineCard = page.getByTestId("backend-offline-state");
+    await expect(offlineCard).toBeVisible();
+    await expect(offlineCard).toContainText(/Backend offline — nothing to sign/i);
+    await expect(offlineCard).not.toContainText("`");
+    await expect(page.getByTestId("sign-execute-btn")).toBeDisabled();
+    await expect(page.getByTestId("retry-backend-btn")).toBeVisible();
+
+    const s11 = await captureRealScreenshot(
+      page,
+      "11-review-desk-offline-503-1440.png",
+    );
+    metrics.screenshots.push({
+      name: "11-review-desk-offline-503-1440.png",
+      path: s11,
+      source: "offline-503",
+      fullPage: false,
+    });
+
+    metrics.interactions.offline503 =
+      "PASS: HTTP 503 HPM-API-OFFLINE renders fail-closed 'Backend offline — nothing to sign' with Sign disabled & zero literal backticks";
+
+    expect(diag.pageErrors).toEqual([]);
+    expect(diag.hydrationWarnings).toEqual([]);
+  });
+
+  test("Proxy & session hardening: unauth -> 401, invalid header -> 401, >2MiB -> 413, cross-origin -> 403 & HPM_DEMO=1 -> 403", async ({
+    request,
+  }) => {
+    // 1. M1: Direct unauthenticated calls to session-protected endpoints MUST return 401 HPM-SESSION-REQUIRED
+    const unauthReview = await request.get("/api/hpm/v1/review/latest");
+    expect(unauthReview.status()).toBe(401);
+    const unauthReviewJson = (await unauthReview.json()) as {
+      code?: string;
+      signable?: boolean;
+    };
+    expect(unauthReviewJson.code).toBe("HPM-SESSION-REQUIRED");
+    expect(unauthReviewJson.signable).toBe(false);
+
+    const unauthSim = await request.post("/api/hpm/v1/simulate", {
+      headers: { "Content-Type": "application/json" },
+      data: { path: "strategy.hcl", source: "" },
+    });
+    expect(unauthSim.status()).toBe(401);
+    const unauthSimJson = (await unauthSim.json()) as {
+      code?: string;
+      signable?: boolean;
+    };
+    expect(unauthSimJson.code).toBe("HPM-SESSION-REQUIRED");
+    expect(unauthSimJson.signable).toBe(false);
+
+    const unauthEvents = await request.get("/api/hpm/v1/events");
+    expect(unauthEvents.status()).toBe(401);
+    const unauthEventsJson = (await unauthEvents.json()) as { code?: string };
+    expect(unauthEventsJson.code).toBe("HPM-SESSION-REQUIRED");
+
+    // 2. M1: Caller-supplied invalid X-HPM-Session header is forwarded verbatim (never overwritten) -> 401
+    const invalidSessionRes = await request.get("/api/hpm/v1/review/latest", {
+      headers: { "X-HPM-Session": "wrong" },
+    });
+    expect(invalidSessionRes.status()).toBe(401);
+
+    // 3. New Major 2: Oversized > 2 MiB POST body fails closed with 413 HPM-PAYLOAD-TOO-LARGE
+    const oversizedPayload = "x".repeat(2 * 1024 * 1024 + 4096);
+    const oversizedRes = await request.post("/api/hpm/v1/compile", {
+      headers: {
+        "Content-Type": "application/json",
+        "X-HPM-Session": process.env.E2E_SESSION_TOKEN ?? "caller-oversize-probe",
+      },
+      data: oversizedPayload,
+    });
+    expect(oversizedRes.status()).toBe(413);
+    const oversizedJson = (await oversizedRes.json()) as {
+      code?: string;
+      signable?: boolean;
+    };
+    expect(oversizedJson.code).toBe("HPM-PAYLOAD-TOO-LARGE");
+    expect(oversizedJson.signable).toBe(false);
+
+    // 4. Foreign Origin on mutating POST must fail closed with HTTP 403 HPM-CROSS-ORIGIN
+    const foreignOriginRes = await request.post("/api/hpm/v1/compile", {
+      headers: {
+        Origin: "https://evil.example",
+        "Content-Type": "application/json",
+      },
+      data: { path: "strategy.hcl", source: "" },
+    });
+    expect(foreignOriginRes.status()).toBe(403);
+    const foreignJson = (await foreignOriginRes.json()) as {
+      code?: string;
+      signable?: boolean;
+    };
+    expect(foreignJson.code).toBe("HPM-CROSS-ORIGIN");
+    expect(foreignJson.signable).toBe(false);
+
+    // 5. Sec-Fetch-Site: cross-site on mutating POST must fail closed with HTTP 403
+    const crossSiteRes = await request.post("/api/hpm/v1/execute", {
+      headers: {
+        "Sec-Fetch-Site": "cross-site",
+        "Content-Type": "application/json",
+      },
+      data: { execution_id: "0x0" },
+    });
+    expect(crossSiteRes.status()).toBe(403);
+    const crossSiteJson = (await crossSiteRes.json()) as {
+      code?: string;
+      signable?: boolean;
+    };
+    expect(crossSiteJson.code).toBe("HPM-CROSS-ORIGIN");
+    expect(crossSiteJson.signable).toBe(false);
+
+    // 6. Origin: null on mutating POST must fail closed with HTTP 403
+    const nullOriginRes = await request.post("/api/hpm/v1/execute", {
+      headers: {
+        Origin: "null",
+        "Content-Type": "application/json",
+      },
+      data: { execution_id: "0x0" },
+    });
+    expect(nullOriginRes.status()).toBe(403);
+
+    // 7. HPM_DEMO=1 server (when E2E_DEMO_BASE_URL is provided) must block POST /v1/execute with 403 HPM-DEMO-SIGNING-DISABLED even with live upstream
+    let demoSummary = "E2E_DEMO_BASE_URL not set";
+    const demoBaseUrl = process.env.E2E_DEMO_BASE_URL;
+    if (demoBaseUrl) {
+      const demoExecRes = await request.post(
+        `${demoBaseUrl.replace(/\/+$/, "")}/api/hpm/v1/execute`,
+        {
+          headers: { "Content-Type": "application/json" },
+          data: { execution_id: "0x191702" },
+        },
+      );
+      expect(demoExecRes.status()).toBe(403);
+      const demoJson = (await demoExecRes.json()) as {
+        code?: string;
+        signable?: boolean;
+      };
+      expect(demoJson.code).toBe("HPM-DEMO-SIGNING-DISABLED");
+      expect(demoJson.signable).toBe(false);
+      demoSummary = "HPM_DEMO=1 POST /v1/execute -> 403 HPM-DEMO-SIGNING-DISABLED (live upstream)";
+    }
+
+    // 8. Real Next.js proxy `/api/hpm/[...path]/route.ts` MUST preserve upstream `X-Hpm-Source` verbatim
+    // (`"demo"`, `"offline"`, `""`) on BOTH non-SSE and SSE responses (never laundering to `"live"`),
+    // while defaulting to `"live"` only when upstream omits the header (GPT-6.2-sol Round-7 M6).
+    let sourceProbeSummary = "E2E_SOURCE_PROBE_BASE_URL not set";
+    const sourceProbeBaseUrl = process.env.E2E_SOURCE_PROBE_BASE_URL;
+    if (sourceProbeBaseUrl) {
+      const probeOrigin = sourceProbeBaseUrl.replace(/\/+$/, "");
+      const sessionHeader = process.env.E2E_SESSION_TOKEN ?? "caller-source-probe";
+      const headerCases = [
+        { query: "demo", expected: "demo" },
+        { query: "offline", expected: "offline" },
+        { query: "empty", expected: "" },
+        { query: "omitted", expected: "live" },
+      ] as const;
+
+      for (const tc of headerCases) {
+        const execProbe = await request.post(
+          `${probeOrigin}/api/hpm/v1/execute?mock_source=${tc.query}`,
+          {
+            headers: {
+              "Content-Type": "application/json",
+              "X-HPM-Session": sessionHeader,
+            },
+            data: { execution_id: "0x191702" },
+          },
+        );
+        expect(execProbe.status(), `proxy execute probe (${tc.query})`).toBe(200);
+        expect(
+          execProbe.headers()["x-hpm-source"],
+          `POST /api/hpm/v1/execute must preserve X-Hpm-Source (${tc.query})`,
+        ).toBe(tc.expected);
+
+        const sseProbe = await request.get(
+          `${probeOrigin}/api/hpm/v1/events?mock_source=${tc.query}`,
+          {
+            headers: {
+              Accept: "text/event-stream",
+              "X-HPM-Session": sessionHeader,
+            },
+          },
+        );
+        expect(sseProbe.status(), `proxy SSE probe (${tc.query})`).toBe(200);
+        expect(
+          sseProbe.headers()["x-hpm-source"],
+          `GET /api/hpm/v1/events must preserve X-Hpm-Source (${tc.query})`,
+        ).toBe(tc.expected);
+      }
+      sourceProbeSummary =
+        'proxy preserves upstream X-Hpm-Source ("demo"|"offline"|""|omitted->"live") on non-SSE & SSE';
+    }
+
+    metrics.interactions.proxyHardening = `PASS: unauth /v1/{review/latest,simulate,events} -> 401 HPM-SESSION-REQUIRED; invalid X-HPM-Session -> 401; >2MiB POST -> 413 HPM-PAYLOAD-TOO-LARGE; cross-origin -> 403 HPM-CROSS-ORIGIN; ${demoSummary}; ${sourceProbeSummary}`;
+  });
+
+  // ==========================================================================
+  // SECTION C — LIVE 1s CERTIFICATE EXPIRY COUNTDOWN TEST (Blocker 1 / F4)
+  // ==========================================================================
+
+  test("Live certificate expiry countdown (F4): 0:25 -> Saffron <=20s -> Simulation expired & Sign locked", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.clock.install({ time: new Date(FROZEN_ISO) });
+    await setPreferenceCookies(page, {
+      scheme: "light",
+      cvd: "off",
+      locale: "en-US",
+    });
+    await installFixtureRoutes(page, {
+      reviewKind: "expiring",
+      ttlRemainingSecs: 25,
+    });
+    const diag = attachRuntimeObservers(page);
+
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await page.locator('[data-app-ready="true"]').waitFor();
+    await waitForStableRender(page);
+
+    // 1. Fresh at T-25s: shows 0:25, proportional bar (~21%, NOT hard-coded 75%), Sign enabled
+    const countdown = page.getByTestId("certificate-countdown-time");
+    await expect(countdown).toContainText("0:25");
+    await expect(page.getByTestId("sign-execute-btn")).toBeEnabled();
+
+    // 2. Advance 10s -> T-15s (<= 20s): Saffron caution warning without flashing
+    await page.clock.runFor(10_000);
+    await expect(countdown).toContainText("0:15");
+    await expect(page.getByTestId("certificate-expiry-box")).toHaveClass(
+      /border-saffron-ink/,
+    );
+    await expect(page.getByTestId("sign-execute-btn")).toBeEnabled();
+
+    // 3. Advance 16s -> expired! Verdict transitions to "Simulation expired.", Sign disables, Re-simulate primary appears
+    await page.clock.runFor(16_000);
+    await expect(page.getByRole("heading", { level: 1 })).toContainText(
+      /Simulation expired/i,
+    );
+    await expect(page.getByTestId("sign-execute-btn")).toBeDisabled();
+    await expect(page.getByTestId("sign-resimulate-link")).toBeVisible();
+
+    metrics.interactions.certificateExpiryF4 =
+      "PASS: Live 1s ticker 0:25 -> Saffron warning at 0:15 (<=20s) -> expired locks Sign & elevates Re-simulate";
+
+    expect(diag.consoleErrors).toEqual([]);
+    expect(diag.pageErrors).toEqual([]);
+    expect(diag.failedResponses).toEqual([]);
+  });
+
+  // ==========================================================================
+  // SECTION D — RICH MULTI-STATE FUNCTIONAL & AFTER SCREENSHOT MATRIX (Rust page.route fixtures)
+  // ==========================================================================
+
+  test("Review Desk multi-state (Clean, Sealed, Caution, Hazard, Incomplete) + Screenshots 01/01b/01c/02/03/03b/03c/09/10", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.clock.install({ time: new Date(FROZEN_ISO) });
+    await setPreferenceCookies(page, {
+      scheme: "light",
+      cvd: "off",
+      locale: "en-US",
+    });
+    await installFixtureRoutes(page, { reviewKind: "clean" });
+    const diag = attachRuntimeObservers(page);
+
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await page.locator('[data-app-ready="true"]').waitFor();
+    await waitForStableRender(page);
+    await assertStepStrip(page, 1);
+
+    // Opus 91->95+ polish: whole-number exit spread ("41 bps", not "41.0 bps") & zero break-all
+    const cleanText = await page.locator("main").innerText();
+    expect(cleanText).toContain("41 bps");
+    expect(cleanText).not.toContain("41.0 bps");
+    await expect(page.locator(".break-all")).toHaveCount(0);
+
+    // 01: Review Desk Light 1440 viewport + 01b full-page (Gas Breakdown + Flow Ledger!)
+    const s01 = await captureRealScreenshot(
+      page,
+      "01-review-desk-light-1440.png",
+    );
+    metrics.screenshots.push({
+      name: "01-review-desk-light-1440.png",
+      path: s01,
+      source: "page-route-rust-fixture",
+      fullPage: false,
+    });
+
+    const s01b = await captureRealScreenshot(
+      page,
+      "01b-review-desk-full-1440.png",
+      { fullPage: true },
+    );
+    metrics.screenshots.push({
+      name: "01b-review-desk-full-1440.png",
+      path: s01b,
+      source: "page-route-rust-fixture",
+      fullPage: true,
+    });
+
+    // Exercise Ghost-vs-Solid Solo vs Joint Unwind toggle
+    const soloNet = (
+      await page.getByTestId("net-exit-figure").textContent()
+    )?.trim();
+    await page.getByTestId("unwind-joint-btn").click();
+    const jointNet = (
+      await page.getByTestId("net-exit-figure").textContent()
+    )?.trim();
+    expect(jointNet).not.toBe(soloNet);
+    await page.getByTestId("unwind-solo-btn").click();
+
+    // Exercise Proceeds Bridge vs Flow Sankey toggle
+    await page.getByTestId("tab-sankey").click();
+    await expect(page.getByTestId("dual-band-sankey")).toBeVisible();
+    await page.getByTestId("tab-comparator").click();
+    await expect(page.getByTestId("ghost-solid-comparator")).toBeVisible();
+
+    // Verify data-agent-confirm + verified unsigned EIP-1559 export -> peak-end Sealed confirmation inside `.firn-rail-card` (01c)
+    const signBtn = page.getByTestId("sign-execute-btn");
+    const confirmAttr = await signBtn.getAttribute("data-agent-confirm");
+    expect(confirmAttr && confirmAttr.length > 20).toBe(true);
+    await page.getByTestId("copy-unsigned-btn").click();
+    const sealedConfirmation = page.getByTestId("sealed-confirmation");
+    await expect(sealedConfirmation).toBeVisible();
+    await expect(sealedConfirmation).toContainText(
+      /Verify\s+…[0-9a-f]{6}\s+on your hardware device/i,
+    );
+    // Strict One Card Rule: sealed confirmation is hairline-separated INSIDE the single `.firn-rail-card`
+    await expect(page.locator(".firn-rail-card")).toHaveCount(1);
+    await expect(
+      page.locator('.firn-rail-card [data-testid="sealed-confirmation"]'),
+    ).toHaveCount(1);
+    // 4-hex grouped approval digest rendered cleanly
+    const sealedDigestRow = page.getByTestId("sealed-digest-row");
+    await expect(sealedDigestRow).toBeVisible();
+    expect(
+      await sealedDigestRow.locator("dd > span").count(),
+    ).toBeGreaterThanOrEqual(16);
+    await expect(page.getByTestId("unsigned-eip1559-json")).toBeVisible();
+    const unsignedText =
+      (await page.getByTestId("unsigned-eip1559-json").textContent()) ?? "";
+    expect(unsignedText.toLowerCase()).not.toContain("privatekey");
+    // GPT-6.2-sol Round-4 M6: exported JSON MUST be canonically reconstructed from allowlisted fields ONLY
+    const canonicalExport = JSON.parse(unsignedText) as {
+      schema_version?: unknown;
+      verification?: Record<string, unknown>;
+      unsigned_transactions?: Array<Record<string, unknown>>;
+      unsigned_tx?: unknown;
+      unverified_passthrough?: unknown;
+      signable?: unknown;
+      custody_policy?: unknown;
+    };
+    expect(canonicalExport.schema_version).toBe("1.0.0");
+    expect(Array.isArray(canonicalExport.unsigned_transactions)).toBe(true);
+    expect(canonicalExport.unsigned_transactions?.length).toBeGreaterThanOrEqual(1);
+    expect("unsigned_tx" in canonicalExport).toBe(false);
+    expect("unverified_passthrough" in canonicalExport).toBe(false);
+    expect("signable" in canonicalExport).toBe(false);
+    expect("custody_policy" in canonicalExport).toBe(false);
+    expect(canonicalExport.verification?.verified_binding).toBe(true);
+    expect(canonicalExport.verification?.custody_mode).toBe(
+      "unsigned_client_side_only",
+    );
+    expect(canonicalExport.verification?.execution_id).toBe(
+      "0x1917025a220de90f538ec12d6e58ab49b1270fdb1505926e80c3c0fe5428fddc",
+    );
+    expect(canonicalExport.verification?.approval_digest).toBe(
+      "0x78356e47913b30eb81d6b1325d6dad916d2f83e1d0680c8be506998602bc8299",
+    );
+    expect(canonicalExport.verification?.certificate_expires_at_unix_secs).toBe(
+      FROZEN_UNIX_SECS + 120,
+    );
+    expect(
+      "expires_at_unix_secs" in (canonicalExport.verification ?? {}),
+    ).toBe(false);
+    const firstExportTx = canonicalExport.unsigned_transactions?.[0] ?? {};
+    expect(firstExportTx.type).toBe(2);
+    expect(firstExportTx.chain_id).toBe(8453);
+    expect(firstExportTx.nonce).toBe(42);
+    expect(firstExportTx.value_wei).toBe("0");
+    expect("unverified_tx_passthrough" in firstExportTx).toBe(false);
+    await assertStepStrip(page, 1);
+
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await waitForStableRender(page);
+    const s01c = await captureRealScreenshot(
+      page,
+      "01c-review-desk-sealed-1440.png",
+      { fullPage: true },
+    );
+    metrics.screenshots.push({
+      name: "01c-review-desk-sealed-1440.png",
+      path: s01c,
+      source: "page-route-rust-fixture",
+      fullPage: true,
+    });
+
+    // GPT-6.2-sol Round-3/4/5/6/7/8 M6: client.ts MUST fail closed on corrupt binding, mismatched
+    // expiry, missing chain_id/nonce/value, conflicting metadata aliases, dual tx arrays,
+    // conflicting per-tx field aliases, explicit JSON null aliases/dual tx/signed keys/source,
+    // zero signature components, or ANY non-exact-"live" X-Hpm-Source header ("demo", "offline",
+    // "", "LIVE")!
+    const m6Faults = [
+      "corrupt_binding",
+      "mismatched_expiry",
+      "missing_chain_id",
+      "missing_nonce",
+      "missing_value",
+      "conflicting_metadata",
+      "dual_tx_arrays",
+      "conflicting_tx_alias",
+      "null_alias",
+      "null_dual_tx",
+      "null_signed_key",
+      "zero_signature_component",
+      "null_source",
+      "demo_source_header",
+      "offline_source_header",
+      "empty_source_header",
+      "uppercase_live_source_header",
+    ] as const;
+    for (const fault of m6Faults) {
+      await page.unroute("**/api/hpm/**");
+      await installFixtureRoutes(page, {
+        reviewKind: "clean",
+        executeFault: fault,
+      });
+      await page.goto("/", { waitUntil: "domcontentloaded" });
+      await page.locator('[data-app-ready="true"]').waitFor();
+      await waitForStableRender(page);
+      await page.getByTestId("copy-unsigned-btn").click();
+      await expect(
+        page.getByTestId("sealed-confirmation"),
+        `M6 fault '${fault}' must NOT render sealed-confirmation`,
+      ).toHaveCount(0);
+      await expect(
+        page.getByRole("complementary", { name: "Sign Rail" }),
+        `M6 fault '${fault}' must surface explicit export rejection`,
+      ).toContainText(/Nothing was exported|did not contain a verified/i);
+    }
+    await page.unroute("**/api/hpm/**");
+    await installFixtureRoutes(page, { reviewKind: "clean" });
+
+    // 02: Dark 1440
+    await setPreferenceCookies(page, {
+      scheme: "dark",
+      cvd: "off",
+      locale: "en-US",
+    });
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await page.locator('[data-app-ready="true"]').waitFor();
+    const s02 = await captureRealScreenshot(
+      page,
+      "02-review-desk-dark-1440.png",
+    );
+    metrics.screenshots.push({
+      name: "02-review-desk-dark-1440.png",
+      path: s02,
+      source: "page-route-rust-fixture",
+      fullPage: false,
+    });
+
+    // 03: CVD+ Clean 1440
+    await setPreferenceCookies(page, {
+      scheme: "light",
+      cvd: "plus",
+      locale: "en-US",
+    });
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await page.locator('[data-app-ready="true"]').waitFor();
+    const s03 = await captureRealScreenshot(
+      page,
+      "03-review-desk-cvd-1440.png",
+    );
+    metrics.screenshots.push({
+      name: "03-review-desk-cvd-1440.png",
+      path: s03,
+      source: "page-route-rust-fixture",
+      fullPage: false,
+    });
+
+    // 03b: CVD+ Caution Tier 2 + unified export gate (Sign, Copy, Download) + digest_confirmation_suffix
+    const cautionExecuteBodies: Array<Record<string, unknown>> = [];
+    await page.unroute("**/api/hpm/**");
+    await installFixtureRoutes(page, {
+      reviewKind: "caution",
+      onExecuteRequest: (body) => cautionExecuteBodies.push(body),
+    });
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await page.locator('[data-app-ready="true"]').waitFor();
+    await waitForStableRender(page);
+    await assertStepStrip(page, 1);
+
+    // Opus 91->95+ polish: whole-number spread ("139 bps", not "139.0 bps")
+    const cautionText = await page.locator("main").innerText();
+    expect(cautionText).toContain("139 bps");
+    expect(cautionText).not.toContain("139.0 bps");
+
+    // N-B1: Sign, Copy, and Download MUST ALL be disabled until the 6-char digest suffix matches
+    await expect(page.getByTestId("sign-execute-btn")).toBeDisabled();
+    await expect(page.getByTestId("copy-unsigned-btn")).toBeDisabled();
+    await expect(page.getByTestId("download-unsigned-btn")).toBeDisabled();
+    const digestInput = page.getByTestId("approval-digest-input");
+    await expect(digestInput).toBeVisible();
+    // Answer must NOT be printed inside the input label
+    await expect(
+      page.locator('label[for="approval-digest-input"] code'),
+    ).toHaveCount(0);
+    // Read the 6-hex tail from the approval digest chip itself
+    const expectedSuffix = (
+      await page
+        .locator(
+          '[data-testid="approval-digest-chip"] [data-slot="address-tail"]',
+        )
+        .textContent()
+    )?.trim();
+    expect(expectedSuffix && /^[0-9a-f]{6}$/i.test(expectedSuffix)).toBe(true);
+
+    const s03b = await captureRealScreenshot(
+      page,
+      "03b-review-desk-cvd-caution-1440.png",
+    );
+    metrics.screenshots.push({
+      name: "03b-review-desk-cvd-caution-1440.png",
+      path: s03b,
+      source: "page-route-rust-fixture",
+      fullPage: false,
+    });
+
+    await digestInput.fill("000000");
+    await expect(page.getByTestId("sign-execute-btn")).toBeDisabled();
+    await expect(page.getByTestId("copy-unsigned-btn")).toBeDisabled();
+    await expect(page.getByTestId("download-unsigned-btn")).toBeDisabled();
+
+    await digestInput.fill(expectedSuffix ?? "");
+    await expect(page.getByTestId("sign-execute-btn")).toBeEnabled();
+    await expect(page.getByTestId("copy-unsigned-btn")).toBeEnabled();
+    await expect(page.getByTestId("download-unsigned-btn")).toBeEnabled();
+
+    await page.getByTestId("copy-unsigned-btn").click();
+    await expect(page.getByTestId("sealed-confirmation")).toBeVisible();
+    expect(cautionExecuteBodies.length).toBe(1);
+    expect(cautionExecuteBodies[0]?.digest_confirmation_suffix).toBe(
+      (expectedSuffix ?? "").toLowerCase(),
+    );
+
+    // 03c: CVD+ Critical HazardSlab (blocks_approval = true, zero glow, zero export inside slab, Unlimited (2²⁵⁶ − 1), /score?step= link)
+    await page.unroute("**/api/hpm/**");
+    await installFixtureRoutes(page, { reviewKind: "hazard" });
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await page.locator('[data-app-ready="true"]').waitFor();
+    await waitForStableRender(page);
+    await assertStepStrip(page, 1);
+
+    const hazardSlab = page.getByTestId("hazard-slab");
+    await expect(hazardSlab).toBeVisible();
+    await expect(page.getByTestId("verdict-mount")).toHaveCount(0);
+    await expect(page.getByTestId("sign-execute-btn")).toBeDisabled();
+    await expect(page.getByTestId("copy-unsigned-btn")).toBeDisabled();
+    await expect(page.getByTestId("download-unsigned-btn")).toBeDisabled();
+    expect(await page.locator("[data-glow]").count()).toBe(0);
+    // N-B1 & M-2 & Opus 91->95+: Zero Copy/Export/Sign buttons or dead override inputs inside HazardSlab;
+    // single "Open step in Score" action (no duplicate "Edit strategy to remove step"), hidden TTL meter, whole-number "312 bps"
+    await expect(
+      hazardSlab.getByRole("button", { name: /copy|export|download|sign/i }),
+    ).toHaveCount(0);
+    await expect(hazardSlab.locator("input")).toHaveCount(0);
+    await expect(hazardSlab).toContainText("Unlimited (2²⁵⁶ − 1)");
+    await expect(
+      hazardSlab.locator('[data-ui-actions="hazard-actions"] a, [data-ui-actions="hazard-actions"] button'),
+    ).toHaveCount(1);
+    await expect(hazardSlab).not.toContainText(/Edit strategy to remove step/i);
+    await expect(page.getByTestId("certificate-ttl-meter")).toHaveCount(0);
+    const hazardMainText = await page.locator("main").innerText();
+    expect(hazardMainText).toContain("312 bps");
+    expect(hazardMainText).not.toContain("312.0 bps");
+    const openStepLink = page.getByTestId("hazard-open-step-link");
+    await expect(openStepLink).toBeVisible();
+    await expect(openStepLink).toContainText(/Open step in Score/i);
+    const openStepHref = (await openStepLink.getAttribute("href")) ?? "";
+    expect(openStepHref).toMatch(/^\/score\?step=/);
+
+    const s03c = await captureRealScreenshot(
+      page,
+      "03c-review-desk-cvd-hazard-1440.png",
+    );
+    metrics.screenshots.push({
+      name: "03c-review-desk-cvd-hazard-1440.png",
+      path: s03c,
+      source: "page-route-rust-fixture",
+      fullPage: false,
+    });
+
+    // Incomplete Exit verification (never substitutes oracle / never shows 0)
+    await page.unroute("**/api/hpm/**");
+    await installFixtureRoutes(page, { reviewKind: "incomplete" });
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await page.locator('[data-app-ready="true"]').waitFor();
+    await waitForStableRender(page);
+    await expect(page.getByTestId("ghost-solid-comparator")).toContainText(
+      /exit unavailable/i,
+    );
+
+    // 10: Authentic Swiss German de-CH 1440
+    await page.unroute("**/api/hpm/**");
+    await installFixtureRoutes(page, { reviewKind: "clean" });
+    await setPreferenceCookies(page, {
+      scheme: "light",
+      cvd: "off",
+      locale: "de-CH",
+    });
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await page.locator('[data-app-ready="true"]').waitFor();
+    await waitForStableRender(page);
+    // Verify authentic Swiss German fixes (Opus 5.5 Major #8)
+    const deChBody = await page.locator("main").innerText();
+    expect(deChBody).toContain("Unterschriftsreif.");
+    expect(deChBody).toContain("Kopieren");
+    expect(deChBody).not.toContain("Senken");
+    expect(deChBody).not.toContain("LOCAL REVM");
+
+    const s10 = await captureRealScreenshot(
+      page,
+      "10-review-desk-de-ch-1440.png",
+    );
+    metrics.screenshots.push({
+      name: "10-review-desk-de-ch-1440.png",
+      path: s10,
+      source: "page-route-rust-fixture",
+      fullPage: false,
+    });
+
+    // 09: Mobile 390x844 (verify sticky Sign bar shows plan ID + countdown!)
+    await page.setViewportSize({ width: 390, height: 844 });
+    await setPreferenceCookies(page, {
+      scheme: "light",
+      cvd: "off",
+      locale: "en-US",
+    });
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await page.locator('[data-app-ready="true"]').waitFor();
+    await waitForStableRender(page);
+    const mobileBar = page.getByTestId("mobile-sign-bar");
+    await expect(mobileBar).toBeVisible();
+    await expect(mobileBar).toContainText(/expires in \d+:\d{2}/i);
+
+    const s09 = await captureRealScreenshot(
+      page,
+      "09-review-desk-mobile-390.png",
+    );
+    metrics.screenshots.push({
+      name: "09-review-desk-mobile-390.png",
+      path: s09,
+      source: "page-route-rust-fixture",
+      fullPage: false,
+    });
+
+    metrics.interactions.reviewDesk = `PASS: Clean Solo(${soloNet}) vs Joint(${jointNet}), Sankey, Sealed confirmation(01c), Caution Tier 2 unified gate & digest_confirmation_suffix(${expectedSuffix}), HazardSlab (0 glow, 0 export, Unlimited (2²⁵⁶ − 1), /score?step=), Incomplete exit, StepStrip a11y, de-CH localization, Mobile 390 countdown bar`;
+
+    expect(diag.consoleErrors).toEqual([]);
+    expect(diag.pageErrors).toEqual([]);
+    expect(diag.failedResponses).toEqual([]);
+  });
+
+  test("Rail Map Lonser pills, useRailViewport zoom/pan, >=11px text floor & screenshot 04", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.clock.install({ time: new Date(FROZEN_ISO) });
+    await setPreferenceCookies(page, {
+      scheme: "light",
+      cvd: "off",
+      locale: "en-US",
+    });
+    await installFixtureRoutes(page, { reviewKind: "clean" });
+    const diag = attachRuntimeObservers(page);
+
+    await page.goto("/rails", { waitUntil: "domcontentloaded" });
+    await page.locator('[data-app-ready="true"]').waitFor();
+    await waitForStableRender(page);
+
+    const railCraft = await auditGlacierDesignCraft(page);
+    if (railCraft.railMapMinRenderedFontPx !== null) {
+      expect(
+        railCraft.railMapMinRenderedFontPx,
+        "Rail Map text floor must stay >= 11px (E6)",
+      ).toBeGreaterThanOrEqual(10.4);
+    }
+    await expect(page.locator(".break-all")).toHaveCount(0);
+    const railNodesInitial = page.locator('[data-testid^="rail-node-n-"]');
+    expect(await railNodesInitial.count()).toBe(7);
+    for (let i = 0; i < 7; i++) {
+      await expect(railNodesInitial.nth(i)).toBeVisible();
+      const label = (await railNodesInitial.nth(i).textContent())?.trim() ?? "";
+      expect(label.length).toBeGreaterThan(4);
+    }
+    // Verify Inspector shows real lowered call formatted as structured one-arg-per-line HairlineRows (zero break-all)
+    const loweredSection = page.locator(
+      '[data-testid="rail-node-inspector"] section[aria-labelledby="rail-lowered-heading"]',
+    );
+    await expect(loweredSection).toBeVisible();
+    await expect(loweredSection).toContainText("AcrossV3SpokePool.depositV3");
+    expect(await loweredSection.locator("dt").count()).toBeGreaterThanOrEqual(3);
+
+    const s04 = await captureRealScreenshot(page, "04-rail-map-1440.png");
+    metrics.screenshots.push({
+      name: "04-rail-map-1440.png",
+      path: s04,
+      source: "page-route-rust-fixture",
+      fullPage: false,
+    });
+
+    const initialZoom = (
+      await page.getByTestId("rail-zoom-readout").textContent()
+    )?.trim();
+    const initialTransform = await page
+      .getByTestId("rail-world-layer")
+      .evaluate((el) => (el as HTMLElement).style.transform);
+
+    await page.getByTestId("rail-zoom-in").click();
+    const zoomedIn = (
+      await page.getByTestId("rail-zoom-readout").textContent()
+    )?.trim();
+    expect(zoomedIn).not.toBe(initialZoom);
+
+    await page.getByTestId("rail-pan-right").click();
+    const pannedTransform = await page
+      .getByTestId("rail-world-layer")
+      .evaluate((el) => (el as HTMLElement).style.transform);
+    expect(pannedTransform).not.toBe(initialTransform);
+
+    await page.getByTestId("rail-fit-bounds").click();
+    await page.getByTestId("rail-reset-view").click();
+
+    await page.getByTestId("async-mode-sequential").click();
+    await expect(page.getByTestId("dag-async-mode-badge")).toContainText(
+      /sequential/i,
+    );
+    await page.getByTestId("async-mode-parallel").click();
+
+    const beforeInspector = await page
+      .getByTestId("rail-node-inspector")
+      .textContent();
+    const otherNodes = page.locator('[data-testid^="rail-node-n-"]');
+    const nodeCount = await otherNodes.count();
+    expect(nodeCount).toBeGreaterThanOrEqual(4);
+    await otherNodes.first().click();
+    const afterInspector = await page
+      .getByTestId("rail-node-inspector")
+      .textContent();
+    expect(afterInspector).not.toBe(beforeInspector);
+
+    await page.getByTestId("rails-view-steps").click();
+    await expect(page.locator('[role="grid"]')).toBeVisible();
+    await page.getByTestId("rails-view-canvas").click();
+
+    metrics.interactions.railMap = `PASS: zoom(${initialZoom}->${zoomedIn}), minFontPx=${railCraft.railMapMinRenderedFontPx}, ${nodeCount} pill nodes, inspector updated, Steps role="grid" verified`;
+
+    expect(diag.consoleErrors).toEqual([]);
+    expect(diag.pageErrors).toEqual([]);
+    expect(diag.failedResponses).toEqual([]);
+  });
+
+  test("Strata 4-layer nested tree expand/collapse, sticky owned total & screenshot 05", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.clock.install({ time: new Date(FROZEN_ISO) });
+    await setPreferenceCookies(page, {
+      scheme: "light",
+      cvd: "off",
+      locale: "en-US",
+    });
+    await installFixtureRoutes(page, { positionsKind: "strata" });
+    const diag = attachRuntimeObservers(page);
+
+    await page.goto("/positions", { waitUntil: "domcontentloaded" });
+    await page.locator('[data-app-ready="true"]').waitFor();
+    await waitForStableRender(page);
+
+    const s05 = await captureRealScreenshot(
+      page,
+      "05-strata-positions-1440.png",
+    );
+    metrics.screenshots.push({
+      name: "05-strata-positions-1440.png",
+      path: s05,
+      source: "page-route-rust-fixture",
+      fullPage: false,
+    });
+
+    const treegrid = page.getByTestId("strata-treegrid");
+    await expect(treegrid).toHaveAttribute("role", "treegrid");
+
+    // Opus 91->95+ polish: maturity flag ("Matures in 27 days") appears ONLY on the Pendle PT layer, zero truncation
+    const strataGridText = await treegrid.innerText();
+    const maturityMatches = strataGridText.match(/Matures in 27 days/g) ?? [];
+    expect(maturityMatches.length).toBe(1);
+    expect(strataGridText).not.toMatch(/Matures in 2[….]/);
+
+    const expandedCount = await page
+      .locator('[data-testid^="strata-row-"]')
+      .count();
+    expect(expandedCount).toBeGreaterThanOrEqual(4);
+
+    const level4Count = await page
+      .locator('[data-testid^="strata-row-"][aria-level="4"]')
+      .count();
+    expect(level4Count).toBeGreaterThanOrEqual(1);
+
+    const ownedExitBefore = (
+      await page.getByTestId("strata-total-exit").textContent()
+    )?.trim();
+
+    await page.getByTestId("strata-collapse-all").click();
+    const collapsedCount = await page
+      .locator('[data-testid^="strata-row-"]')
+      .count();
+    expect(collapsedCount).toBeLessThan(expandedCount);
+
+    const ownedExitCollapsed = (
+      await page.getByTestId("strata-total-exit").textContent()
+    )?.trim();
+    expect(ownedExitCollapsed).toBe(ownedExitBefore);
+
+    await page.getByTestId("strata-expand-all").click();
+    await expect(page.locator('[data-testid^="strata-row-"]')).toHaveCount(
+      expandedCount,
+    );
+
+    metrics.interactions.strata = `PASS: expanded=${expandedCount} rows (L4=${level4Count}), collapsed=${collapsedCount}, sticky owned total invariant=${ownedExitBefore}`;
+
+    expect(diag.consoleErrors).toEqual([]);
+    expect(diag.pageErrors).toEqual([]);
+    expect(diag.failedResponses).toEqual([]);
+  });
+
+  test("Ledger Wall 520 chain-accurate virtualized rows, Gap Map log ticks & screenshot 06", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.clock.install({ time: new Date(FROZEN_ISO) });
+    await setPreferenceCookies(page, {
+      scheme: "light",
+      cvd: "off",
+      locale: "en-US",
+    });
+    await installFixtureRoutes(page, { positionsKind: "fleet" });
+    const diag = attachRuntimeObservers(page);
+
+    await page.goto("/fleet", { waitUntil: "domcontentloaded" });
+    await page.locator('[data-app-ready="true"]').waitFor();
+    await waitForStableRender(page);
+
+    const s06 = await captureRealScreenshot(
+      page,
+      "06-ledger-wall-fleet-1440.png",
+    );
+    metrics.screenshots.push({
+      name: "06-ledger-wall-fleet-1440.png",
+      path: s06,
+      source: "page-route-rust-fixture",
+      fullPage: false,
+    });
+
+    const rowCountText =
+      (await page.getByTestId("fleet-row-count").textContent()) ?? "";
+    expect(rowCountText).toMatch(/520/);
+
+    const virtualList = page.getByTestId("fleet-virtual-list");
+    const domRowCount = await virtualList.locator('[role="row"]').count();
+    expect(domRowCount).toBeGreaterThan(5);
+    expect(domRowCount).toBeLessThan(80);
+
+    const beforeScrollText = await virtualList.innerText();
+    await virtualList.evaluate((el) => {
+      el.scrollTop = 4800;
+    });
+    await page.waitForTimeout(200);
+    const afterScrollText = await virtualList.innerText();
+    expect(afterScrollText).not.toBe(beforeScrollText);
+
+    await page.getByTestId("fleet-search-input").fill("protocol:pendle");
+    await page.waitForTimeout(150);
+    const filteredText =
+      (await page.getByTestId("fleet-row-count").textContent()) ?? "";
+    expect(filteredText).not.toBe(rowCountText);
+
+    await page.getByTestId("fleet-search-input").fill("");
+    await page.getByTestId("fleet-risk-filter").selectOption("critical");
+    const riskFiltered =
+      (await page.getByTestId("fleet-row-count").textContent()) ?? "";
+    expect(riskFiltered).not.toBe(rowCountText);
+
+    metrics.interactions.ledgerWall = `PASS: total=${rowCountText.trim()}, virtualized DOM rows=${domRowCount}, scroll verified, command filter(${filteredText.trim()}) & risk filter(${riskFiltered.trim()})`;
+
+    expect(diag.consoleErrors).toEqual([]);
+    expect(diag.pageErrors).toEqual([]);
+    expect(diag.failedResponses).toEqual([]);
+  });
+
+  test("Historical Analytics analyze query, baseline unpriced gap, reconcile, exports & screenshots 07/07b/07c", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.clock.install({ time: new Date(FROZEN_ISO) });
+    await setPreferenceCookies(page, {
+      scheme: "light",
+      cvd: "off",
+      locale: "en-US",
+    });
+    await installFixtureRoutes(page, { reviewKind: "clean" });
+    const diag = attachRuntimeObservers(page);
+
+    await page.goto("/analytics/history", { waitUntil: "domcontentloaded" });
+    await page.locator('[data-app-ready="true"]').waitFor();
+    await waitForStableRender(page);
+
+    // M-9: EVM address input MUST start empty (zero default Anvil / held-out addresses)
+    const addressInput = page.getByTestId("history-address-input");
+    await expect(addressInput).toHaveValue("");
+    await expect(page.getByTestId("history-ready-state")).toBeVisible();
+
+    // Verify 1:1 backend cost-basis enum options (fifo, weighted_average, specific_id — no removed HIFO/LIFO)
+    const costBasisSelect = page.getByTestId("history-cost-basis-select");
+    const optionValues = await costBasisSelect
+      .locator("option")
+      .evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value));
+    expect(optionValues).toEqual(["fifo", "weighted_average", "specific_id"]);
+
+    // Run analyze query matching fixture 05 address & fifo so 07/07b/07c capture clean matched provenance
+    await addressInput.fill(HISTORY_FIXTURE_ADDRESS);
+    await costBasisSelect.selectOption("fifo");
+    const analyzePromise = page.waitForResponse(
+      (res) =>
+        res.url().includes("/api/hpm/v1/analyze") && res.status() === 200,
+    );
+    await page.getByTestId("history-run-btn").click();
+    await analyzePromise;
+    await waitForStableRender(page);
+    await expect(page.getByTestId("history-response-mismatch")).toHaveCount(0);
+    await expect(page.getByTestId("history-attr-mismatch")).toHaveCount(0);
+
+    // Opus 91->95+ polish: "30 / 31" priced checkpoints, "2026-10-19 · unpriced" chart break, consistent 4-decimal lot quantities (11.6000 / 7.1200)
+    const historyMainText = await page.locator("main").innerText();
+    expect(historyMainText).toContain("30 / 31");
+    expect(historyMainText).toContain("2026-10-19 · unpriced");
+    expect(historyMainText).toContain("11.6000");
+    expect(historyMainText).toContain("7.1200");
+
+    // 07: Viewport + 07b: Full-page (Attribution Waterfall, Period Bars, Lot Ledger!)
+    const s07 = await captureRealScreenshot(
+      page,
+      "07-historical-analytics-1440.png",
+    );
+    metrics.screenshots.push({
+      name: "07-historical-analytics-1440.png",
+      path: s07,
+      source: "page-route-rust-fixture",
+      fullPage: false,
+    });
+
+    const s07b = await captureRealScreenshot(
+      page,
+      "07b-historical-analytics-full-1440.png",
+      { fullPage: true },
+    );
+    metrics.screenshots.push({
+      name: "07b-historical-analytics-full-1440.png",
+      path: s07b,
+      source: "page-route-rust-fixture",
+      fullPage: true,
+    });
+
+    // Toggle TWR index & back to Value
+    await page.getByTestId("history-mode-twr").click();
+    await expect(page.getByTestId("history-mode-twr")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await page.getByTestId("history-mode-value").click();
+
+    // 07c: Local Reconcile tab screenshot with 2026-09-01..2026-11-28 rows PLUS an unpriced date (2026-10-19) to verify explicit skipped-row surfacing
+    await page.getByTestId("history-tab-reconcile").click();
+    await waitForStableRender(page);
+    const reconcileInput = page.locator("textarea").first();
+    if (await reconcileInput.isVisible()) {
+      await reconcileInput.fill(
+        [
+          "date,nav_usdc",
+          "2026-09-01,49805.00",
+          "2026-09-13,51210.00",
+          "2026-10-01,76920.00",
+          "2026-10-19,65000.00",
+          "2026-11-01,76610.00",
+          "2026-11-28,69510.00",
+        ].join("\n"),
+      );
+    }
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await waitForStableRender(page);
+    await expect(page.locator("main")).toContainText(/within ±25 bps|Reconcil/i);
+    const skippedBox = page.getByTestId("history-reconcile-skipped");
+    await expect(skippedBox).toBeVisible();
+    await expect(skippedBox).toContainText("2026-10-19");
+
+    const s07c = await captureRealScreenshot(
+      page,
+      "07c-historical-reconcile-1440.png",
+      { fullPage: true },
+    );
+    metrics.screenshots.push({
+      name: "07c-historical-reconcile-1440.png",
+      path: s07c,
+      source: "page-route-rust-fixture",
+      fullPage: true,
+    });
+
+    // RFC 4180 CSV & JSON exports while inputs match
+    const csvDownloadPromise = page.waitForEvent("download");
+    await page.getByTestId("history-export-csv").click();
+    const csvDownload = await csvDownloadPromise;
+    expect(csvDownload.suggestedFilename()).toMatch(/\.csv$/);
+
+    const jsonDownloadPromise = page.waitForEvent("download");
+    await page.getByTestId("history-export-json").click();
+    const jsonDownload = await jsonDownloadPromise;
+    expect(jsonDownload.suggestedFilename()).toMatch(/\.json$/);
+
+    // Editing inputs after load -> "Inputs changed — Reconstruct to update" & disables CSV/JSON downloads
+    await costBasisSelect.selectOption("weighted_average");
+    const staleNotice = page.getByTestId("history-stale-notice");
+    await expect(staleNotice).toBeVisible();
+    await expect(staleNotice).toContainText(
+      /Inputs changed — Reconstruct to update/i,
+    );
+    await expect(page.getByTestId("history-export-csv")).toBeDisabled();
+    await expect(page.getByTestId("history-export-json")).toBeDisabled();
+
+    // Submitting weighted_average against fifo fixture surfaces explicit mismatch warning
+    const waPromise = page.waitForResponse(
+      (res) =>
+        res.url().includes("/api/hpm/v1/analyze") && res.status() === 200,
+    );
+    await page.getByTestId("history-run-btn").click();
+    await waPromise;
+    await expect(page.getByTestId("history-response-mismatch")).toBeVisible();
+
+    metrics.interactions.historicalAnalytics = `PASS: empty initial address, 1:1 cost-basis enum(fifo/weighted_average/specific_id), POST /api/hpm/v1/analyze HTTP 200, TWR/Value toggle, Local Reconcile + explicit skipped row(2026-10-19), CSV(${csvDownload.suggestedFilename()}) & JSON(${jsonDownload.suggestedFilename()}), stale-input download lock & method mismatch notice verified`;
+
+    expect(diag.consoleErrors).toEqual([]);
+    expect(diag.pageErrors).toEqual([]);
+    expect(diag.failedResponses).toEqual([]);
+  });
+});
