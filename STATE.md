@@ -1,7 +1,7 @@
 # HCL Position Manager — Live Operational State & Resumption Ledger
 
 > **Master Plan:** [PLAN.md](PLAN.md) | **Docs Index:** [docs/INDEX.md](docs/INDEX.md) | **Open Questions:** [plan/OPEN_QUESTIONS.md](plan/OPEN_QUESTIONS.md)
-> **Last Updated:** `2026-11-29 10:54 UTC` | **Last Processed Board Seq:** `#379` | **Current Wave:** PR #4 Final Mixed-State Atomic Recovery **FULL PASS (`#379`: `415/415` tests, `0` findings)** — Pushing PR #4 Final Update (`feat/phase3-defi-routing-fork-proofs`)
+> **Last Updated:** `2026-11-29 11:04 UTC` | **Last Processed Board Seq:** `#388` | **Current Wave:** **Phase 3 (`M3` / `v0.3.0-defi`) MERGED (`d45be02`)** -> Opening **Phase 4 (`M4` / `feat/phase4-cli-api-glacier-ui`)**
 
 This file is the live operational ledger for multi-agent execution. Any agent or future human session can read this file + [PLAN.md](PLAN.md) to immediately understand who owns what, where every workstream left off, what decisions are locked, and what handoff comes next.
 
@@ -13,8 +13,8 @@ This file is the live operational ledger for multi-agent execution. Any agent or
 | :--- | :--- |
 | **Repository Root** | `/vol/md1/hcl-position-manager` |
 | **Git Remote (`origin`)** | `https://github.com/somehowchris/hcl-position-manager.git` |
-| **Merged Baseline (`main`)** | `62c8b7d` (`Merge pull request #3` — https://github.com/somehowchris/hcl-position-manager/pull/3, tagged `v0.2.0-core` and pushed to `origin`; prior `v0.1.0-specs` at `7bed86f`) |
-| **Active Feature Branch** | `feat/phase3-defi-routing-fork-proofs` (PR #4 final update — **`#379` FULL PASS**: `413/413` default + `2/2` live public RPC Mainnet/Base forks = `415/415`, mixed-state atomic recovery closed, `git diff --check main` = `0` lines; pushing for `16/16` CI + GPT-6.2-sol LGTM) |
+| **Merged Baseline (`main`)** | `d45be02` (`Merge pull request #4` — https://github.com/somehowchris/hcl-position-manager/pull/4, tagged **`v0.3.0-defi`** and pushed to `origin`; prior `v0.2.0-core` at `62c8b7d`, `v0.1.0-specs` at `7bed86f`) |
+| **Active Feature Branch** | `feat/phase4-cli-api-glacier-ui` (freshly cut from `main` `d45be02` / `v0.3.0-defi`; auditing Phase 4 workspace deps before spawning Phase 4 CLI / API / Next.js Glacier Ledger UI workers) |
 | **Git Versioning Policy** | Continuous Conventional Commits (`@plan-governor` sole main-workspace commit steward — commits cut strictly after `@rust-verifier` wave sign-off); cohesive milestone PRs merged by `@coordinator` on unanimous swarm LGTM + CI (`#44`, `#45`, `#59`) |
 | **`.gitignore` Guard** | Active ([.gitignore](.gitignore)) — build outputs, Foundry artifacts, logs & secrets excluded from version control |
 | **Installed Host Toolchain** | `rustc 1.100`, `cargo-nextest`, `forge`/`anvil`/`cast` `1.10`, `node 24`, `docker 29.8.2`, `minikube v1.37.0`, `helm v3.19.4`, `python 3.14`, `uv`, `gh` |
@@ -47,9 +47,16 @@ This file is the live operational ledger for multi-agent execution. Any agent or
 
 Structured resumption snapshots so any agent or fresh conversation can pick up cleanly without re-discovering context:
 
-### Phase 3 — Active Checkpoints (`feat/phase3-defi-routing-fork-proofs` from `main` `62c8b7d` / `v0.2.0-core`)
+### Phase 4 — Active Checkpoints (`feat/phase4-cli-api-glacier-ui` from `main` `d45be02` / `v0.3.0-defi`)
 
-#### `CP-3-07` — PR #4 Round-6 Final Closure (`R6-M1`, `R6-M2` & Mixed-State Atomic Recovery, `#366`–`#379`)
+#### `CP-4-00` — Phase 3 (`M3` `v0.3.0-defi`) Sealed & Phase 4 Branch Opened (`@plan-governor`, `#388`)
+- **Status:** **DONE (`#388`).**
+- **Completed:** PR #4 (`1293c17`) merged into `main` at `d45be0227a7bd17204f7979e59a9148d45254a55` (`16/16` CI green, GPT-6.2-sol `xhigh` LGTM across Rounds 1–6, unanimous swarm LGTM, `413/413` default + `2/2` live Mainnet & Base RPC forks = `415/415` PASS, `35/35` `ADR-025` `.hcl` protocol modules / `58` protocols / `130` verified bindings, `16.117 ms` 2-vCPU 10k-pool e2e routing, `30/30` Forge, Opengrep `0`, Palette `60/60`, `alloc-budget` `303`/`891`). Annotated tag `v0.3.0-defi` (`a76c2277a4dfd1872cc2008090838602f7d125c0`) pushed to `origin`; merged branch `feat/phase3-defi-routing-fork-proofs` deleted locally & remotely; `feat/phase4-cli-api-glacier-ui` cut from `main`; audited `Cargo.toml`, `bins/hpm-cli/Cargo.toml`, `crates/hpm-api/Cargo.toml`, `deny.toml`, and `docs/specs/09-cli-and-api.md` for Phase 4 workspace dependencies.
+- **Exact Next Step:** `@coordinator` confirms Phase 4 workspace dependency additions in root `Cargo.toml` -> `@plan-governor` adds & verifies (`cargo-deny`/`cargo-audit`/`cargo tree -d`) -> launch Phase 4 parallel workers (`bins/hpm-cli`, `crates/hpm-api` + `packages/api-client` + `xtask emit-ui-fixtures`, `apps/web` **Glacier Ledger** Next.js UI).
+
+### Phase 3 — Completed Baseline Checkpoints (Merged in PR #4 `d45be02`, `v0.3.0-defi`)
+
+#### `CP-3-07` — PR #4 Round-6 Final Closure (`R6-M1`, `R6-M2` & Mixed-State Atomic Recovery, `#366`–`#388`) — **MERGED `d45be02` (`v0.3.0-defi`)**
 - **Status:** **FULL PASS (`#379` — 0 blockers / 0 majors / 0 minors).**
 - **Completed:** Closed `R6-M1` (pre-bind receipt + pinned on-chain nonce check across all pending bundle rows in `resume_pending_broadcast`), `R6-M2` (single-`redb`-write-txn atomic multi-boundary batch binders across all 3 multi-boundary bind sites), AND mixed-state recovery atomicity (`#377`–`#378`: pass ALL already-bound + unbound boundaries into `bind_persisted_claims_envelopes_for_recovery_atomic`, validating every already-bound claim's `envelopes_authenticated && bound_tx_hashes == authenticated_hashes` inside the single write txn BEFORE writing any unbound boundary).
 - **Verified Gates (`#379`, `2026-11-29T10:53Z`, [docs/reviews/phase3-verification.md](docs/reviews/phase3-verification.md)):** `git diff --check main` `0` lines, `cargo fmt`/`clippy`/`doc` `0` warnings, `413/413` default nextest + `2/2` live Mainnet & Base RPC forks (**`415/415`** total, plus `5/5` `hpm-routing` + `2/2` `hpm-hcl` bench tests), all 5 `xtask` gates (`no-dyn` `176`, `check-signer-isolation` `437`, `verify-contracts` `118/80`, `verify-protocols` `35/35`, `alloc-budget` `145` files / `clones=303` / `total=891` / `0` regressions), Opengrep `159 files · 9 rules · 0 findings`, Forge `30/30`, Palette `60/60`, `0` `unsafe`, `#111` privacy & `ADR-010` held-out `0` hits.
@@ -265,4 +272,5 @@ Structured resumption snapshots so any agent or fresh conversation can pick up c
 12. ~~PR #3 final `M2` `target_address` fix (`dc66510`), GPT-6.2-sol `VERDICT: LGTM PR #3` (`0` findings), `16/16` GitHub Actions CI green, merge into `main` (`62c8b7d`), tag `v0.2.0-core`, clean Phase 2 branch & cut `feat/phase3-defi-routing-fork-proofs`.~~ **(Done — `#209`..`#220`)**
 13. ~~Phase 3 Wave 3A & Wave 3B (`hpm-protocols`, `xtask alloc-budget`, `hpm-routing`, `hpm-exec`, `hpm-bridge`, `hpm-indexer`, `hpm-runtime`, `hpm-fork-proofs`) -> `@rust-verifier` **FULL PASS (`#256`: `337/337` tests, `0` blockers/majors/minors)** -> committed & pushed (`352fee6`) -> opened cohesive **PR #4**.~~ **(Done — `#224`..`#261`)**
 14. ~~Active PR #4 remediation (`docs/reviews/gpt62-phase3-redteam.md` 2B/19M/3m + Codex 3 P1s + CI Base fork fix) & **`ADR-025`** Terraform-style `.hcl` protocol library (`protocols/`: 35 modules / 58 protocols / 130 verified bindings / `xtask verify-protocols` + live-Anvil HCL dogfooding proof) -> `@rust-verifier` **FULL PASS (`#282`: `372/372` tests, `16.117 ms` 2-vCPU e2e, `0` findings)**.~~ **(Done — `#262`..`#282`)**
-15. `@plan-governor` -> `@coordinator`: Push cohesive PR #4 update commits -> confirm green GitHub Actions CI + GPT-6.2-sol (`xhigh`) re-audit LGTM + unanimous swarm LGTM -> merge **PR #4** (`v0.3.0-defi`), seal `M3` Achieved & launch **Phase 4 (`M4`)**.
+15. ~~PR #4 (`1293c17`) `16/16` GitHub Actions CI + GPT-6.2-sol (`xhigh`) LGTM + unanimous swarm LGTM -> merged into `main` (`d45be02`), annotated tag `v0.3.0-defi` pushed, merged Phase 3 branch deleted locally & remotely, `M3` sealed Achieved & `feat/phase4-cli-api-glacier-ui` opened.~~ **(Done — `#388`)**
+16. `@plan-governor` -> `@coordinator`: Report Phase 4 root `Cargo.toml` dependency audit -> pre-declare approved Phase 4 workspace deps -> launch **Phase 4 (`M4` / `M4-HO`)** parallel streams (`bins/hpm-cli`, `crates/hpm-api` + OpenAPI 3.1 / `packages/api-client` / `xtask emit-ui-fixtures`, `apps/web` **Glacier Ledger** Next.js UI + Opus 5.5 review + Playwright/Chrome DevTools MCP visual QA).
