@@ -1,0 +1,707 @@
+//! Declarative Terraform-style `.hcl` protocol module registry, SHA-256 integrity verifier,
+//! dependency-DAG validator, and `hpm-hcl` dogfooding bridge (`SPEC-05`).
+//!
+//! Instead of hardcoding per-protocol action/calldata builders in Rust, every protocol and
+//! archetype lives as a content-addressed `.hcl` module under `protocols/`:
+//! - `protocols/archetypes/*.hcl` — reusable archetype templates (`erc4626_vault`, `solidly_dex`,
+//!   `clmm_dex`, `clm_wrapper`, `lending_aave`, `lending_compound`, `yield_pt_yt`, etc.)
+//! - `protocols/<slug>/protocol.hcl` — concrete protocol declarations, verified contract bindings,
+//!   discovery metadata, and composable templates depending on archetypes or other protocols
+//! - `protocols/catalog.hcl` — declarative metadata for the full Top-50 `DeFi` + bridge catalog
+//! - `protocols/manifest.toml` — SHA-256 content-addressed pin table and `depends_on` DAG.
+//!
+//! Any user strategy `.hcl` — or any brand-new custom third-party protocol `.hcl` with ZERO Rust
+//! adapter code or enum variants — can import these modules via `module` and invoke them via `use`
+//! through the pure typed `hpm-hcl` engine (`ADR-013`, ZERO `rhai`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::path::{Component, Path, PathBuf};
+
+use alloy_primitives::Address;
+use hpm_domain::{Chain, ContractId, Severity};
+use hpm_hcl::{
+    CompileMode, CompileOptions, CompileOutcome, CompiledProgram, ModuleResolutionPolicy,
+    compile_str, extract_module_import_sources,
+};
+use hpm_registry::ContractRegistry;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use crate::error::ProtocolError;
+
+/// Canonical schema version expected in `protocols/manifest.toml`.
+pub const PROTOCOLS_MANIFEST_SCHEMA_VERSION: &str = "1.0.0";
+
+/// Classification of a declarative `.hcl` module registered in `protocols/manifest.toml`.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 3-kind classification of declarative protocol HCL modules"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolModuleKind {
+    /// Reusable cross-protocol archetype templates (`protocols/archetypes/*.hcl`).
+    Archetype,
+    /// Concrete protocol definition (`protocols/<slug>/protocol.hcl`).
+    Protocol,
+    /// Aggregate catalog declarations (`protocols/catalog.hcl`).
+    Catalog,
+}
+
+/// Single content-addressed entry in `protocols/manifest.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtocolModuleEntry {
+    /// Unique stable module identifier (e.g. `"protocol_pendle_v4"`, `"archetype_erc4626_vault"`).
+    pub id: String,
+    /// Archetype, concrete protocol, or catalog module kind.
+    pub kind: ProtocolModuleKind,
+    /// Canonical forward-slash workspace-relative path (e.g. `"protocols/pendle_v4/protocol.hcl"`).
+    pub path: String,
+    /// Semantic version string (`"1.0.0"`).
+    pub version: String,
+    /// Lowercase 64-character hex SHA-256 digest of the UTF-8 `.hcl` module bytes.
+    pub sha256: String,
+    /// Canonical paths of modules this module depends on via `module` blocks.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    /// Protocol slugs declared via `protocol "<slug>"` blocks inside this module.
+    #[serde(default)]
+    pub protocols: Vec<String>,
+}
+
+/// Raw TOML representation of `protocols/manifest.toml`.
+#[derive(Debug, Deserialize)]
+struct RawProtocolsManifest {
+    schema_version: String,
+    hash_algorithm: String,
+    #[serde(default)]
+    modules: Vec<ProtocolModuleEntry>,
+}
+
+/// Verification summary emitted by [`ProtocolModuleRegistry::verify_all_modules`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtocolModuleVerificationSummary {
+    /// Total `.hcl` modules verified and compiled cleanly.
+    pub modules_verified: usize,
+    /// Archetype `.hcl` modules verified.
+    pub archetypes_verified: usize,
+    /// Concrete protocol `.hcl` modules verified.
+    pub protocol_modules_verified: usize,
+    /// Catalog `.hcl` modules verified.
+    pub catalog_modules_verified: usize,
+    /// Deduplicated set of all `protocol "<slug>"` declarations compiled across the registry.
+    pub protocols_declared: BTreeSet<String>,
+    /// Total verified contract declarations compiled across all standalone module compilations.
+    pub contracts_verified: usize,
+}
+
+/// Discovery factory/registry binding derived directly from a compiled `.hcl` `protocol` block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledDiscoveryBinding {
+    /// Protocol slug declared in the `.hcl` module (built-in or custom).
+    pub protocol_slug: String,
+    /// Target chain of the resolved contract.
+    pub chain: Chain,
+    /// Verified `contracts/manifest.toml` contract ID referenced by `discovery.factories`.
+    pub registry_ref: String,
+    /// Verified contract address resolved from [`ContractRegistry`].
+    pub address: Address,
+    /// Optional probe kind hint declared in `discovery.probe_kind`.
+    pub probe_kind: Option<String>,
+}
+
+/// In-memory registry of verified, content-addressed Terraform-style `.hcl` protocol modules.
+#[derive(Debug)]
+pub struct ProtocolModuleRegistry {
+    entries: BTreeMap<String, ProtocolModuleEntry>,
+    sources: BTreeMap<String, String>,
+    contracts_dir: Option<PathBuf>,
+}
+
+impl ProtocolModuleRegistry {
+    /// Loads and cryptographically verifies all `.hcl` modules pinned in
+    /// `<workspace_root>/protocols/manifest.toml`.
+    ///
+    /// Enforces:
+    /// - Rejects symlinks on `protocols/`, `protocols/manifest.toml`, and every module file.
+    /// - Rejects path traversal (`..`, absolute paths, backslashes).
+    /// - Verifies exact SHA-256 parity for every module file against `manifest.toml`.
+    /// - Validates that `depends_on` references exist and form a strictly acyclic DAG.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::ProtocolModuleIo`], [`ProtocolError::ProtocolManifestParse`],
+    /// [`ProtocolError::ProtocolModuleHashMismatch`], or [`ProtocolError::ProtocolModuleCycle`].
+    pub fn load_from_workspace(workspace_root: &Path) -> Result<Self, ProtocolError> {
+        let manifest_raw =
+            read_confined_regular_file_utf8(workspace_root, "protocols/manifest.toml")?;
+
+        let parsed: RawProtocolsManifest =
+            toml::from_str(&manifest_raw).map_err(|err| ProtocolError::ProtocolManifestParse {
+                detail: format!("failed to parse protocols/manifest.toml: {err}"),
+            })?;
+
+        if parsed.schema_version != PROTOCOLS_MANIFEST_SCHEMA_VERSION {
+            return Err(ProtocolError::ProtocolManifestParse {
+                detail: format!(
+                    "unsupported protocols/manifest.toml schema_version '{}'; expected '{PROTOCOLS_MANIFEST_SCHEMA_VERSION}'",
+                    parsed.schema_version
+                ),
+            });
+        }
+        if parsed.hash_algorithm != "sha256" {
+            return Err(ProtocolError::ProtocolManifestParse {
+                detail: format!(
+                    "unsupported protocols/manifest.toml hash_algorithm '{}'; expected 'sha256'",
+                    parsed.hash_algorithm
+                ),
+            });
+        }
+
+        let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+        let mut entries: BTreeMap<String, ProtocolModuleEntry> = BTreeMap::new();
+        let mut sources: BTreeMap<String, String> = BTreeMap::new();
+
+        for entry in parsed.modules {
+            validate_rel_module_path(&entry.path)?;
+            for dep in &entry.depends_on {
+                validate_rel_module_path(dep)?;
+            }
+            if !seen_ids.insert(String::from(entry.id.as_str())) {
+                return Err(ProtocolError::ProtocolManifestParse {
+                    detail: format!(
+                        "duplicate module id '{}' in protocols/manifest.toml",
+                        entry.id
+                    ),
+                });
+            }
+            if entries.contains_key(entry.path.as_str()) {
+                return Err(ProtocolError::ProtocolManifestParse {
+                    detail: format!(
+                        "duplicate module path '{}' in protocols/manifest.toml",
+                        entry.path
+                    ),
+                });
+            }
+
+            let source_text = read_confined_regular_file_utf8(workspace_root, entry.path.as_str())?;
+
+            let actual_sha = sha256_hex(source_text.as_bytes());
+            if !actual_sha.eq_ignore_ascii_case(entry.sha256.as_str()) {
+                return Err(ProtocolError::ProtocolModuleHashMismatch {
+                    module_id: entry.id,
+                    expected: entry.sha256,
+                    actual: actual_sha,
+                });
+            }
+
+            validate_ast_import_edges_match_manifest(&entry, source_text.as_str())?;
+
+            let path_key = String::from(entry.path.as_str());
+            sources.insert(String::from(entry.path.as_str()), source_text);
+            entries.insert(path_key, entry);
+        }
+
+        validate_dependency_dag(&entries)?;
+
+        let contracts_dir = workspace_root.join("contracts");
+        Ok(Self {
+            entries,
+            sources,
+            contracts_dir: contracts_dir.is_dir().then_some(contracts_dir),
+        })
+    }
+
+    /// Registers an additional custom `.hcl` protocol or archetype module in memory with ZERO
+    /// Rust adapter code or enum variants required.
+    ///
+    /// Returns the content-addressed `"sha256:<hex>"` digest string that strategies or other
+    /// modules can pin in their `module` block.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::ProtocolModuleIo`] if `path` contains traversal components or
+    /// empty segments.
+    pub fn register_custom_module(
+        &mut self,
+        path: &str,
+        source: &str,
+    ) -> Result<String, ProtocolError> {
+        validate_rel_module_path(path)?;
+        let digest = sha256_hex(source.as_bytes());
+        let pinned = format!("sha256:{digest}");
+
+        let mut depends_on: Vec<String> = Vec::new();
+        if let Ok(imports) = extract_module_import_sources(path, source) {
+            for imp in imports {
+                if !depends_on.iter().any(|d| d == &imp) {
+                    depends_on.push(imp);
+                }
+            }
+        }
+        let entry = ProtocolModuleEntry {
+            id: format!("custom_{}", path.replace(['/', '.'], "_")),
+            kind: ProtocolModuleKind::Protocol,
+            path: String::from(path),
+            version: String::from("0.0.0-custom"),
+            sha256: digest,
+            depends_on,
+            protocols: Vec::new(),
+        };
+        self.sources
+            .insert(String::from(path), String::from(source));
+        self.entries.insert(String::from(path), entry);
+        Ok(pinned)
+    }
+
+    /// Returns the total number of registered `.hcl` modules.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if no `.hcl` modules are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns the ordered map of registered module metadata keyed by canonical relative path.
+    #[must_use]
+    pub const fn entries(&self) -> &BTreeMap<String, ProtocolModuleEntry> {
+        &self.entries
+    }
+
+    /// Looks up metadata for a module by canonical workspace-relative path.
+    #[must_use]
+    pub fn get_entry(&self, path: &str) -> Option<&ProtocolModuleEntry> {
+        self.entries.get(path)
+    }
+
+    /// Returns the verified UTF-8 `.hcl` source of a registered module.
+    #[must_use]
+    pub fn module_source(&self, path: &str) -> Option<&str> {
+        self.sources.get(path).map(String::as_str)
+    }
+
+    /// Returns the lowercase hex SHA-256 digest of a registered module.
+    #[must_use]
+    pub fn module_sha256(&self, path: &str) -> Option<&str> {
+        self.entries.get(path).map(|e| e.sha256.as_str())
+    }
+
+    /// Builds [`CompileOptions`] with every registered `.hcl` protocol & archetype module mounted
+    /// in memory plus `contracts_dir` wired for Mode-A ABI file verification.
+    #[must_use]
+    pub fn build_compile_options(&self, mode: CompileMode) -> CompileOptions {
+        let mut modules: BTreeMap<String, String> = BTreeMap::new();
+        for (path, src) in &self.sources {
+            modules.insert(String::from(path.as_str()), String::from(src.as_str()));
+        }
+        CompileOptions {
+            mode,
+            module_resolution: ModuleResolutionPolicy::RegistryOnly,
+            contracts_dir: self.contracts_dir.as_deref().map(PathBuf::from),
+            modules,
+            ..CompileOptions::default()
+        }
+    }
+
+    /// Compiles a single registered `.hcl` protocol or archetype module through `hpm-hcl`
+    /// against `registry`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::ProtocolModuleNotFound`] if `module_path` is not registered, or
+    /// [`ProtocolError::HclCompileFailed`] if compilation produces error diagnostics.
+    pub fn compile_module(
+        &self,
+        module_path: &str,
+        registry: &ContractRegistry,
+    ) -> Result<CompiledProgram, ProtocolError> {
+        let src = self.module_source(module_path).ok_or_else(|| {
+            ProtocolError::ProtocolModuleNotFound {
+                path: String::from(module_path),
+            }
+        })?;
+        let opts = self.build_compile_options(CompileMode::Check);
+        let outcome = compile_str(module_path, src, Some(registry), &opts);
+        if outcome.diagnostics.has_errors() {
+            return Err(format_compile_failure(module_path, &outcome.diagnostics));
+        }
+        let CompileOutcome {
+            program,
+            diagnostics,
+        } = outcome;
+        program.ok_or_else(|| format_compile_failure(module_path, &diagnostics))
+    }
+
+    /// Compiles an arbitrary user strategy `.hcl` source with ALL registered protocol and
+    /// archetype modules automatically available for `module` / `use` composition.
+    #[must_use]
+    pub fn compile_strategy_hcl(
+        &self,
+        source_name: &str,
+        source: &str,
+        registry: &ContractRegistry,
+        mode: CompileMode,
+    ) -> CompileOutcome {
+        let opts = self.build_compile_options(mode);
+        compile_str(source_name, source, Some(registry), &opts)
+    }
+
+    /// Compiles and verifies EVERY `.hcl` module in the registry against `registry`:
+    /// - Re-validates the acyclic dependency DAG
+    /// - Re-verifies exact SHA-256 digests of every in-memory module source
+    /// - Compiles every module cleanly through `hpm-hcl` with zero errors
+    /// - Verifies every slug declared in `entry.protocols` appears in `compiled.protocols`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first hash mismatch, cycle error, missing protocol declaration, or `hpm-hcl`
+    /// compilation failure encountered.
+    pub fn verify_all_modules(
+        &self,
+        registry: &ContractRegistry,
+    ) -> Result<ProtocolModuleVerificationSummary, ProtocolError> {
+        validate_dependency_dag(&self.entries)?;
+
+        let mut summary = ProtocolModuleVerificationSummary {
+            modules_verified: 0,
+            archetypes_verified: 0,
+            protocol_modules_verified: 0,
+            catalog_modules_verified: 0,
+            protocols_declared: BTreeSet::new(),
+            contracts_verified: 0,
+        };
+
+        for (path, entry) in &self.entries {
+            let src = self.sources.get(path.as_str()).ok_or_else(|| {
+                ProtocolError::ProtocolModuleNotFound {
+                    path: String::from(path.as_str()),
+                }
+            })?;
+            let actual_sha = sha256_hex(src.as_bytes());
+            if !actual_sha.eq_ignore_ascii_case(entry.sha256.as_str()) {
+                return Err(ProtocolError::ProtocolModuleHashMismatch {
+                    module_id: String::from(entry.id.as_str()),
+                    expected: String::from(entry.sha256.as_str()),
+                    actual: actual_sha,
+                });
+            }
+            validate_ast_import_edges_match_manifest(entry, src.as_str())?;
+
+            let compiled = self.compile_module(path.as_str(), registry)?;
+            for expected_slug in &entry.protocols {
+                if !compiled.protocols.contains_key(expected_slug.as_str()) {
+                    return Err(ProtocolError::ProtocolManifestParse {
+                        detail: format!(
+                            "module '{}' lists protocol '{expected_slug}' in manifest.toml, but compiled HCL did not declare `protocol \"{expected_slug}\"`",
+                            entry.path
+                        ),
+                    });
+                }
+            }
+
+            for slug in compiled.protocols.keys() {
+                summary
+                    .protocols_declared
+                    .insert(String::from(slug.as_str()));
+            }
+            summary.contracts_verified = summary
+                .contracts_verified
+                .saturating_add(compiled.contracts.len());
+            summary.modules_verified = summary.modules_verified.saturating_add(1);
+            match entry.kind {
+                ProtocolModuleKind::Archetype => {
+                    summary.archetypes_verified = summary.archetypes_verified.saturating_add(1);
+                }
+                ProtocolModuleKind::Protocol => {
+                    summary.protocol_modules_verified =
+                        summary.protocol_modules_verified.saturating_add(1);
+                }
+                ProtocolModuleKind::Catalog => {
+                    summary.catalog_modules_verified =
+                        summary.catalog_modules_verified.saturating_add(1);
+                }
+            }
+        }
+
+        Ok(summary)
+    }
+}
+
+/// Resolves verified discovery factory bindings directly from a compiled `.hcl` program's
+/// `protocol "<slug>" { discovery { factories = [...] } }` declarations against `registry`.
+#[must_use]
+pub fn derive_discovery_factories_from_compiled(
+    program: &CompiledProgram,
+    registry: &ContractRegistry,
+    chain: Chain,
+) -> Vec<CompiledDiscoveryBinding> {
+    let mut bindings: Vec<CompiledDiscoveryBinding> = Vec::new();
+    for (slug, proto) in &program.protocols {
+        if !proto.chains.contains(&chain) {
+            continue;
+        }
+        let Some(disc) = &proto.discovery else {
+            continue;
+        };
+        for factory_ref in &disc.factories {
+            let Ok(cid) = ContractId::new(factory_ref.as_str()) else {
+                continue;
+            };
+            if let Some(verified) = registry.get_by_id(&cid)
+                && verified.chain_id == chain.chain_id()
+            {
+                bindings.push(CompiledDiscoveryBinding {
+                    protocol_slug: String::from(slug.as_str()),
+                    chain,
+                    registry_ref: String::from(factory_ref.as_str()),
+                    address: verified.address,
+                    probe_kind: disc.probe_kind.as_deref().map(String::from),
+                });
+            }
+        }
+    }
+    bindings
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    hex::encode(digest)
+}
+
+fn read_confined_regular_file_utf8(
+    workspace_root: &Path,
+    rel: &str,
+) -> Result<String, ProtocolError> {
+    let segments = validate_canonical_rel_module_path(rel)?;
+    read_confined_segments_utf8(workspace_root, rel, &segments)
+}
+
+#[cfg(unix)]
+fn read_confined_segments_utf8(
+    workspace_root: &Path,
+    rel: &str,
+    segments: &[&str],
+) -> Result<String, ProtocolError> {
+    use std::fs::File;
+    use std::io::Read as _;
+
+    use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir_fd = openat(CWD, workspace_root, dir_flags, Mode::empty()).map_err(|err| {
+        ProtocolError::ProtocolModuleIo {
+            detail: format!(
+                "failed to open workspace root '{}' without following symlinks: {err}",
+                workspace_root.display()
+            ),
+        }
+    })?;
+
+    let Some((leaf, parents)) = segments.split_last() else {
+        return Err(ProtocolError::ProtocolModuleIo {
+            detail: format!("empty relative module path '{rel}'"),
+        });
+    };
+    for seg in parents {
+        dir_fd = openat(&dir_fd, *seg, dir_flags, Mode::empty()).map_err(|err| {
+            ProtocolError::ProtocolModuleIo {
+                detail: format!(
+                    "confined directory open rejected component '{seg}' while resolving '{rel}': {err}"
+                ),
+            }
+        })?;
+    }
+
+    let leaf_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let file_fd = openat(&dir_fd, *leaf, leaf_flags, Mode::empty()).map_err(|err| {
+        ProtocolError::ProtocolModuleIo {
+            detail: format!("confined file open rejected '{rel}': {err}"),
+        }
+    })?;
+    let stat = fstat(&file_fd).map_err(|err| ProtocolError::ProtocolModuleIo {
+        detail: format!("failed to fstat '{rel}': {err}"),
+    })?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(ProtocolError::ProtocolModuleIo {
+            detail: format!("protocol module path '{rel}' is not a regular file"),
+        });
+    }
+
+    let mut file = File::from(file_fd);
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|err| ProtocolError::ProtocolModuleIo {
+            detail: format!("failed to read '{rel}': {err}"),
+        })?;
+    Ok(text)
+}
+
+#[cfg(not(unix))]
+fn read_confined_segments_utf8(
+    _workspace_root: &Path,
+    rel: &str,
+    _segments: &[&str],
+) -> Result<String, ProtocolError> {
+    Err(ProtocolError::ProtocolModuleIo {
+        detail: format!(
+            "cannot read '{rel}': TOCTOU-free O_NOFOLLOW directory-relative open requires Unix; use in-memory RegistryOnly modules on non-Unix targets"
+        ),
+    })
+}
+
+fn validate_ast_import_edges_match_manifest(
+    entry: &ProtocolModuleEntry,
+    source_text: &str,
+) -> Result<(), ProtocolError> {
+    let actual_vec =
+        extract_module_import_sources(entry.path.as_str(), source_text).map_err(|detail| {
+            ProtocolError::ProtocolManifestParse {
+                detail: format!(
+                    "failed extracting module imports for '{}': {detail}",
+                    entry.path
+                ),
+            }
+        })?;
+    let mut actual_set: BTreeSet<&str> = BTreeSet::new();
+    for imp in &actual_vec {
+        actual_set.insert(imp.as_str());
+    }
+    let mut declared_set: BTreeSet<&str> = BTreeSet::new();
+    for dep in &entry.depends_on {
+        declared_set.insert(dep.as_str());
+    }
+    if actual_set != declared_set {
+        return Err(ProtocolError::ProtocolManifestParse {
+            detail: format!(
+                "module '{}' actual HCL `module` imports {actual_set:?} do not match manifest.toml `depends_on` {declared_set:?}",
+                entry.path
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_canonical_rel_module_path(rel: &str) -> Result<Vec<&str>, ProtocolError> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains('\\')
+        || rel.contains('\0')
+    {
+        return Err(ProtocolError::ProtocolModuleIo {
+            detail: format!("non-canonical relative module path '{rel}'"),
+        });
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        return Err(ProtocolError::ProtocolModuleIo {
+            detail: format!("absolute module path '{rel}' rejected"),
+        });
+    }
+    for comp in rel_path.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(ProtocolError::ProtocolModuleIo {
+                detail: format!("non-canonical component rejected in module path '{rel}'"),
+            });
+        }
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(ProtocolError::ProtocolModuleIo {
+                detail: format!("non-canonical segment '{seg}' rejected in module path '{rel}'"),
+            });
+        }
+        segments.push(seg);
+    }
+    if segments.is_empty() {
+        return Err(ProtocolError::ProtocolModuleIo {
+            detail: format!("empty relative module path '{rel}'"),
+        });
+    }
+    Ok(segments)
+}
+
+fn validate_rel_module_path(rel: &str) -> Result<(), ProtocolError> {
+    let _ = validate_canonical_rel_module_path(rel)?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisitMark {
+    InProgress,
+    Done,
+}
+
+fn validate_dependency_dag(
+    entries: &BTreeMap<String, ProtocolModuleEntry>,
+) -> Result<(), ProtocolError> {
+    let mut marks: BTreeMap<&str, VisitMark> = BTreeMap::new();
+    for path in entries.keys() {
+        if !marks.contains_key(path.as_str()) {
+            dfs_dag(path.as_str(), entries, &mut marks)?;
+        }
+    }
+    Ok(())
+}
+
+fn dfs_dag<'a>(
+    node: &'a str,
+    entries: &'a BTreeMap<String, ProtocolModuleEntry>,
+    marks: &mut BTreeMap<&'a str, VisitMark>,
+) -> Result<(), ProtocolError> {
+    marks.insert(node, VisitMark::InProgress);
+    let Some(entry) = entries.get(node) else {
+        return Err(ProtocolError::ProtocolModuleNotFound {
+            path: String::from(node),
+        });
+    };
+    for dep in &entry.depends_on {
+        if !entries.contains_key(dep.as_str()) {
+            return Err(ProtocolError::ProtocolModuleNotFound {
+                path: String::from(dep.as_str()),
+            });
+        }
+        match marks.get(dep.as_str()).copied() {
+            Some(VisitMark::InProgress) => {
+                return Err(ProtocolError::ProtocolModuleCycle {
+                    module_path: String::from(dep.as_str()),
+                });
+            }
+            Some(VisitMark::Done) => {}
+            None => dfs_dag(dep.as_str(), entries, marks)?,
+        }
+    }
+    marks.insert(node, VisitMark::Done);
+    Ok(())
+}
+
+fn format_compile_failure(
+    module_path: &str,
+    diagnostics: &hpm_domain::DiagnosticEnvelope,
+) -> ProtocolError {
+    let mut error_count = 0usize;
+    let mut summary = String::new();
+    for diag in &diagnostics.diagnostics {
+        if diag.severity == Severity::Error {
+            if error_count > 0 {
+                summary.push_str("; ");
+            }
+            let _ = write!(summary, "[{}] {}", diag.code, diag.message);
+            error_count = error_count.saturating_add(1);
+        }
+    }
+    if summary.is_empty() {
+        summary.push_str("compiler returned no CompiledProgram");
+    }
+    ProtocolError::HclCompileFailed {
+        module_path: String::from(module_path),
+        error_count,
+        summary,
+    }
+}

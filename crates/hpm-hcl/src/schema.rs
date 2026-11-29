@@ -4,8 +4,8 @@
 use alloy_primitives::{Address, B256};
 use hpm_domain::{
     Chain, DiagCode, Diagnostic, DiagnosticEnvelope, DiagnosticLabel, ExecutionTarget,
-    FixApplicability, MakinaDialect, ProtocolId, ReceiptStandard, Remediation, SourceSpan,
-    TextEdit, parse_eip55_address,
+    FixApplicability, MakinaDialect, ProtocolArchetype, ProtocolId, ReceiptStandard, Remediation,
+    SourceSpan, TextEdit, YieldComponentKind, parse_eip55_address,
 };
 
 use crate::ast::{ActionKind, AstArena, BlockKind, BlockNode, ExprKind};
@@ -126,6 +126,17 @@ pub(crate) const fn allowed_attrs_for_block(kind: BlockKind) -> &'static [&'stat
             "registry_ref",
             "registry_id",
         ],
+        BlockKind::Protocol => &[
+            "archetype",
+            "chains",
+            "receipt_standard",
+            "yield_kinds",
+            "depends_on",
+            "requires_fungible_input",
+            "display_name",
+            "version",
+        ],
+        BlockKind::Discovery => &["factories", "events", "probe_kind", "registry_refs"],
         BlockKind::RiskMandate => &[
             "chains",
             "protocols",
@@ -635,4 +646,121 @@ pub(crate) fn check_legacy_string_call(
         }),
     );
     true
+}
+
+/// Parses an HCL `protocol.archetype` string into [`ProtocolArchetype`].
+pub(crate) fn parse_protocol_archetype(
+    raw: &str,
+    span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<ProtocolArchetype> {
+    let parsed = match raw {
+        "wrapped_native" | "erc20_wrap" => ProtocolArchetype::WrappedNative,
+        "erc4626_vault" | "erc4626" => ProtocolArchetype::Erc4626Vault,
+        "auto_compounder_vault" | "beefy_v7" => ProtocolArchetype::AutoCompounderVault,
+        "cowcentrated_clm_vault" | "clm_wrapper" => ProtocolArchetype::CowcentratedClmVault,
+        "cowcentrated_clm_strategy" => ProtocolArchetype::CowcentratedClmStrategy,
+        "constant_product_amm" | "uniswap_v2" => ProtocolArchetype::ConstantProductAmm,
+        "constant_product_amm_pool" => ProtocolArchetype::ConstantProductAmmPool,
+        "solidly_amm" | "solidly_dex" => ProtocolArchetype::SolidlyAmm,
+        "solidly_amm_pool" => ProtocolArchetype::SolidlyAmmPool,
+        "solidly_factory_registry" => ProtocolArchetype::SolidlyFactoryRegistry,
+        "clmm_v3" | "clmm_dex" => ProtocolArchetype::ClmmV3,
+        "clmm_v3_pool" => ProtocolArchetype::ClmmV3Pool,
+        "clmm_solidly" => ProtocolArchetype::ClmmSolidly,
+        "clmm_solidly_pool" => ProtocolArchetype::ClmmSolidlyPool,
+        "singleton_hook_amm" | "uniswap_v4" => ProtocolArchetype::SingletonHookAmm,
+        "stableswap_ng" | "stableswap_dex" => ProtocolArchetype::StableSwapNg,
+        "stableswap_ng_pool" => ProtocolArchetype::StableSwapNgPool,
+        "cryptoswap_amm" => ProtocolArchetype::CryptoSwapAmm,
+        "singleton_vault_amm" | "weighted_dex" => ProtocolArchetype::SingletonVaultAmm,
+        "universal_router" => ProtocolArchetype::UniversalRouter,
+        "lending_pool" | "lending_aave" => ProtocolArchetype::LendingPool,
+        "lending_liquidity_hub" => ProtocolArchetype::LendingLiquidityHub,
+        "lending_spoke" => ProtocolArchetype::LendingSpoke,
+        "lending_registry" => ProtocolArchetype::LendingRegistry,
+        "lending_data_provider" => ProtocolArchetype::LendingDataProvider,
+        "compound_v2_lending" | "lending_compound" => ProtocolArchetype::CompoundV2Lending,
+        "compound_v2_mtoken" => ProtocolArchetype::CompoundV2MToken,
+        "compound_v3_comet" => ProtocolArchetype::CompoundV3Comet,
+        "singleton_lending" | "lending_isolated" => ProtocolArchetype::SingletonLending,
+        "vault_lending" => ProtocolArchetype::VaultLending,
+        "yield_tokenization_router" | "yield_pt_yt" => ProtocolArchetype::YieldTokenizationRouter,
+        "yield_tokenization_factory" => ProtocolArchetype::YieldTokenizationFactory,
+        "yield_tokenization_market" => ProtocolArchetype::YieldTokenizationMarket,
+        "standardized_yield" => ProtocolArchetype::StandardizedYield,
+        "principal_token" => ProtocolArchetype::PrincipalToken,
+        "yield_token" => ProtocolArchetype::YieldToken,
+        "liquid_staking" | "lst" => ProtocolArchetype::LiquidStaking,
+        "makina_machine_vault" | "makina_machine" => ProtocolArchetype::MakinaMachineVault,
+        "makina_caliber_vm" => ProtocolArchetype::MakinaCaliberVM,
+        "makina_periphery" => ProtocolArchetype::MakinaPeriphery,
+        "makina_registry" => ProtocolArchetype::MakinaRegistry,
+        "makina_security_module" => ProtocolArchetype::MakinaSecurityModule,
+        "ve33_gauge_voter" => ProtocolArchetype::Ve33GaugeVoter,
+        "ve33_gauge" | "gauge_booster" => ProtocolArchetype::Ve33Gauge,
+        "incentive_distributor" => ProtocolArchetype::IncentiveDistributor,
+        "price_oracle" => ProtocolArchetype::PriceOracle,
+        "execution_batcher" => ProtocolArchetype::ExecutionBatcher,
+        "allowance_router" => ProtocolArchetype::AllowanceRouter,
+        "intent_bridge" => ProtocolArchetype::IntentBridge,
+        "burn_mint_bridge" => ProtocolArchetype::BurnMintBridge,
+        "oft_liquidity_bridge" => ProtocolArchetype::OftLiquidityBridge,
+        "messaging_bridge" => ProtocolArchetype::MessagingBridge,
+        "clearing_bridge" => ProtocolArchetype::ClearingBridge,
+        "solver_bridge" => ProtocolArchetype::SolverBridge,
+        "native_rollup_bridge" => ProtocolArchetype::NativeRollupBridge,
+        other => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!("unknown protocol archetype `{other}`"),
+                )
+                .with_span(span)
+                .with_label(DiagnosticLabel {
+                    span,
+                    message: "expected a canonical ProtocolArchetype slug (e.g., `erc4626_vault`, `clmm_solidly`, `lending_pool`, `yield_pt_yt`)".to_owned(),
+                    is_primary: true,
+                }),
+            );
+            return None;
+        }
+    };
+    Some(parsed)
+}
+
+/// Parses an HCL `protocol.yield_kinds` item into [`YieldComponentKind`].
+pub(crate) fn parse_yield_component_kind(
+    raw: &str,
+    span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<YieldComponentKind> {
+    let parsed = match raw {
+        "principal" => YieldComponentKind::Principal,
+        "native_yield" | "vault_compounding" | "staking_yield" | "fixed_yield" => {
+            YieldComponentKind::NativeYield
+        }
+        "swap_fees" | "trading_fees" => YieldComponentKind::SwapFees,
+        "incentive_emissions" | "emissions" => YieldComponentKind::IncentiveEmissions,
+        "borrow_interest_paid" | "borrow_interest" => YieldComponentKind::BorrowInterestPaid,
+        "protocol_fees_paid" | "protocol_fees" => YieldComponentKind::ProtocolFeesPaid,
+        "gas_fees_paid" | "gas_fees" => YieldComponentKind::GasFeesPaid,
+        "price_move_and_il" | "il" => YieldComponentKind::PriceMoveAndIl,
+        other => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!("unknown yield_kind `{other}`"),
+                )
+                .with_span(span)
+                .with_label(DiagnosticLabel {
+                    span,
+                    message: "expected one of: principal, native_yield, swap_fees, incentive_emissions, borrow_interest_paid, protocol_fees_paid, gas_fees_paid, price_move_and_il".to_owned(),
+                    is_primary: true,
+                }),
+            );
+            return None;
+        }
+    };
+    Some(parsed)
 }

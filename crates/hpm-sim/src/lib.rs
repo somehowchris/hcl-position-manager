@@ -34,6 +34,7 @@ pub mod chain_rules;
 pub mod db;
 pub mod decode;
 pub mod error;
+pub mod external_quote;
 pub mod guards;
 pub mod inspector;
 pub mod pipeline;
@@ -53,6 +54,10 @@ pub use decode::{
     erc20_approval_topic, erc20_transfer_topic, extract_erc20_approvals, extract_erc20_transfers,
 };
 pub use error::SimError;
+pub use external_quote::{
+    VerifiedExternalQuoteOutput, VerifiedExternalQuoteReceipt, VerifiedExternalQuoteRequest,
+    compare_local_vs_external_quote, simulate_verified_external_quote,
+};
 pub use guards::{
     BalanceReconciliationEntry, ExpectedOutputCheck, GuardEvalContext, HealthCheckStage,
     HealthReading, Multicall3SubcallFailure, WitnessPinningStatus, evaluate_all_guards,
@@ -62,10 +67,12 @@ pub use inspector::{
     safe_module_failure_topic, safe_module_success_topic,
 };
 pub use pipeline::{
-    AssetBasePrice, CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, ContractVerificationSpec,
-    MAINNET_USDT_ADDRESS, PostConditionEnforcement, ProtocolHealthProbe, RegistryEnforcement,
-    SimulationOutput, SimulationRequest, Simulator, TrackedAllowanceQuery, TrackedBalanceQuery,
+    AssetBasePrice, CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, CertifiedWaveSpendAttestation,
+    ContractVerificationSpec, MAINNET_USDT_ADDRESS, PostConditionEnforcement, ProtocolHealthProbe,
+    RegistryEnforcement, SimulationOutcomeEvidence, SimulationOutput, SimulationRequest, Simulator,
+    TrackedAllowanceQuery, TrackedBalanceQuery, compute_simulation_report_digest,
     default_void_return_erc20_allowlist, runtime_codehash, verify_certificate_against_bundle,
+    verify_report_matches_certificate,
 };
 
 /// Canonical schema version for simulation reports.

@@ -4,11 +4,12 @@
 use alloy_primitives::{Address, B256, U256, address};
 use hpm_domain::{BlockRef, Chain};
 use hpm_pool_state::{
-    AddressBytes, B256Bytes, BlockHeaderRecord, ClmmDelta, CustodyKind, HookPolicy, PoolBitmaps,
-    PoolFlags, PoolGraphCsr, PoolId, PoolKindTag, PoolLocator, PoolSnapshot, PoolSnapshotArchive,
-    PoolSnapshotHeader, PoolStateError, RangeU32, RedbJournal, ReversibleBlockDelta,
-    SolidlyCurveKind, SubgraphFilterFlags, TokenFlags, TokenId, TokenMeta, U256Bytes, UniV2Delta,
-    UniV4PoolKey, apply_forward_delta, apply_reverse_deltas,
+    AddressBytes, AuxDeltaPresencePolicy, B256Bytes, BlockHeaderRecord, ClmmDelta, CustodyKind,
+    HookPolicy, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag, PoolLocator,
+    PoolSnapshot, PoolSnapshotArchive, PoolSnapshotHeader, PoolStateError, RangeU32, RedbJournal,
+    ReversibleBlockDelta, SolidlyCurveKind, SubgraphFilterFlags, TickWordCoverage, TokenFlags,
+    TokenId, TokenMeta, U256Bytes, UniV2Delta, UniV4PoolKey, apply_forward_delta,
+    apply_reverse_deltas,
 };
 use tempfile::tempdir;
 
@@ -125,6 +126,9 @@ fn populate_sample_tables(snap: &mut PoolSnapshot, weth: Address, usdc: Address)
     snap.aero_cl.fee_ppm.push(100);
     snap.aero_cl.tick_spacing.push(1);
     snap.aero_cl.tick_page_range.push(page);
+    snap.aero_cl
+        .hydrated_word_bounds
+        .push(TickWordCoverage::inclusive(-1, 1));
 
     // Populate UniV4 with denied hook
     snap.uni_v4.pool_keys.push(UniV4PoolKey {
@@ -148,6 +152,10 @@ fn populate_sample_tables(snap: &mut PoolSnapshot, weth: Address, usdc: Address)
     snap.uni_v4.clmm.fee_ppm.push(3_000);
     snap.uni_v4.clmm.tick_spacing.push(60);
     snap.uni_v4.clmm.tick_page_range.push(RangeU32::default());
+    snap.uni_v4
+        .clmm
+        .hydrated_word_bounds
+        .push(TickWordCoverage::None);
 
     // Populate AeroV2 and ERC4626 rows
     snap.aero_v2.pool_ids.push(PoolId(3));
@@ -585,4 +593,249 @@ fn snapshot_validation_rejects_corrupt_csr_locators_soa_and_bitmaps() {
     let bad_bm_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_bm).unwrap();
     assert!(PoolSnapshot::access_archived(bad_bm_bytes.as_slice()).is_err());
     assert!(PoolSnapshot::from_rkyv_bytes(bad_bm_bytes.as_slice()).is_err());
+}
+
+#[test]
+fn r2_m3_atomic_append_and_rollback_with_aux_and_missing_aux_fail_closed() {
+    let dir = tempdir().unwrap();
+    let journal = RedbJournal::open(&dir.path().join("atomic_aux.redb")).unwrap();
+    let mut snap = sample_snapshot().unwrap();
+
+    let h099 = B256Bytes::from(B256::repeat_byte(0x09));
+    let h100 = B256Bytes::from(B256::repeat_byte(0x10));
+    let h101 = B256Bytes::from(B256::repeat_byte(0x11));
+    let h102 = B256Bytes::from(B256::repeat_byte(0x12));
+    let h103 = B256Bytes::from(B256::repeat_byte(0x13));
+
+    for (blk, h, p, ts, aux) in [
+        (100u64, h100, h099, 1_795_000_100u64, b"aux-100".as_slice()),
+        (101u64, h101, h100, 1_795_000_102u64, b"aux-101".as_slice()),
+        (102u64, h102, h101, 1_795_000_104u64, b"aux-102".as_slice()),
+    ] {
+        journal
+            .append_block_delta_with_aux(
+                Chain::Base,
+                header_rec(blk, h, p, ts),
+                &empty_delta(blk, h, p),
+                aux,
+            )
+            .unwrap();
+    }
+
+    for (blk, expected) in [
+        (101u64, b"aux-101".as_slice()),
+        (102u64, b"aux-102".as_slice()),
+    ] {
+        assert_eq!(
+            journal
+                .aux_delta_bytes(Chain::Base, blk)
+                .unwrap()
+                .as_deref(),
+            Some(expected)
+        );
+    }
+
+    snap.header.block_number = 102;
+    snap.header.block_hash = h102;
+    snap.header.parent_hash = h101;
+
+    // Atomic rollback 102 -> 101 delivers exact aux payload and deletes block 102's aux row!
+    let mut seen_aux: Vec<(u64, Vec<u8>)> = Vec::new();
+    let (_gen, unwound) = journal
+        .rollback_snapshot_to_block_with_aux(
+            Chain::Base,
+            &mut snap,
+            101,
+            h101,
+            dir.path(),
+            |_staged, aux_rows| {
+                seen_aux = aux_rows.to_vec();
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(unwound.len(), 1);
+    assert_eq!(seen_aux, vec![(102u64, b"aux-102".to_vec())]);
+    assert_eq!(journal.aux_delta_bytes(Chain::Base, 102).unwrap(), None);
+    assert_eq!(
+        journal
+            .aux_delta_bytes(Chain::Base, 101)
+            .unwrap()
+            .as_deref(),
+        Some(b"aux-101".as_slice())
+    );
+
+    // Commit block 102 again via legacy primary-only API (NO aux row!) -> RequirePresent MUST fail closed!
+    journal
+        .append_block_delta(
+            Chain::Base,
+            header_rec(102, h103, h101, 1_795_000_106),
+            &empty_delta(102, h103, h101),
+        )
+        .unwrap();
+    let plan_err = journal
+        .plan_rollback_to_block_with_aux(
+            Chain::Base,
+            101,
+            h101,
+            AuxDeltaPresencePolicy::RequirePresent,
+        )
+        .unwrap_err();
+    assert!(matches!(plan_err, PoolStateError::JournalIntegrity(_)));
+
+    snap.header.block_number = 102;
+    snap.header.block_hash = h103;
+    snap.header.parent_hash = h101;
+    let rb_err = journal
+        .rollback_snapshot_to_block_with_aux(
+            Chain::Base,
+            &mut snap,
+            101,
+            h101,
+            dir.path(),
+            |_staged, _aux_rows| Ok(()),
+        )
+        .unwrap_err();
+    assert!(matches!(rb_err, PoolStateError::JournalIntegrity(_)));
+    // Snapshot and journal remain untouched on fail-closed error!
+    assert_eq!(snap.header.block_number, 102);
+    assert_eq!(
+        journal
+            .latest_block(Chain::Base)
+            .unwrap()
+            .map(|h| h.block_number),
+        Some(102)
+    );
+}
+
+fn sample_pendle_snapshot(reserve_fee_percent: u8) -> Result<PoolSnapshot, PoolStateError> {
+    let pt = address!("0000000000000000000000000000000000009001");
+    let sy = address!("0000000000000000000000000000000000009002");
+    let mkt = address!("0000000000000000000000000000000000009003");
+    let tokens = [pt, sy]
+        .into_iter()
+        .map(|addr| TokenMeta {
+            address: AddressBytes::from(addr),
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 0,
+        })
+        .collect();
+    let csr = PoolGraphCsr::build(
+        2,
+        &[&[TokenId(0), TokenId(1)]],
+        vec![PoolLocator {
+            protocol_tag: PoolKindTag::Pendle,
+            flags: PoolFlags::new(PoolFlags::ACTIVE),
+            row_index: 0,
+        }],
+    )?;
+    let bitmaps = PoolBitmaps::from_csr(&csr);
+    let mut snap = PoolSnapshot::new(
+        PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain: Chain::Base,
+            number: 100,
+            hash: B256::repeat_byte(0xAA),
+            parent_hash: B256::repeat_byte(0x99),
+            state_root: B256::repeat_byte(0x88),
+            timestamp: 1_795_000_000,
+        }),
+        tokens,
+        csr,
+        bitmaps,
+    );
+    snap.pendle.pool_ids.push(PoolId(0));
+    snap.pendle.addresses.push(AddressBytes::from(mkt));
+    snap.pendle.total_pt.push(1_000_000);
+    snap.pendle.total_sy.push(1_000_000);
+    snap.pendle.total_lp.push(1_000_000);
+    snap.pendle.scalar_root.push(50_000_000_000_000_000_000);
+    snap.pendle.initial_anchor.push(1_050_000_000_000_000_000);
+    snap.pendle.expiry.push(1_850_000_000);
+    snap.pendle.ln_fee_rate_root.push(1_000_000_000_000_000);
+    snap.pendle.reserve_fee_percent.push(reserve_fee_percent);
+    snap.pendle
+        .last_ln_implied_rate
+        .push(50_000_000_000_000_000);
+    snap.pendle
+        .py_index_stored
+        .push(U256Bytes::from(U256::from(1_000_000_000_000_000_000u128)));
+    snap.pendle.py_index_last_updated.push(1_795_000_000);
+    Ok(snap)
+}
+
+#[test]
+fn r2_m4_m5_snapshot_invariants_reject_invalid_tick_coverage_zero_gross_and_invalid_pendle_fee() {
+    let base_snap = sample_snapshot().unwrap();
+    let valid_bytes = base_snap.to_rkyv_bytes().unwrap();
+    let base_archive: PoolSnapshotArchive =
+        rkyv::from_bytes::<PoolSnapshotArchive, rkyv::rancor::Error>(valid_bytes.as_slice())
+            .unwrap();
+
+    // 1. Inverted TickWordCoverage (min > max) rejected in BOTH owned & archived paths!
+    let mut bad_cov = base_snap.clone();
+    *bad_cov
+        .aero_cl
+        .hydrated_word_bounds
+        .first_mut()
+        .expect("aero_cl row exists") = TickWordCoverage::inclusive(5, 2);
+    assert!(matches!(
+        bad_cov.validate_invariants(),
+        Err(PoolStateError::Archive(_))
+    ));
+    let mut bad_cov_arch = base_archive.clone();
+    *bad_cov_arch
+        .aero_cl
+        .hydrated_word_bounds
+        .first_mut()
+        .expect("archived aero_cl row exists") = TickWordCoverage::inclusive(5, 2);
+    let bad_cov_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_cov_arch).unwrap();
+    assert!(PoolSnapshot::access_archived(bad_cov_bytes.as_slice()).is_err());
+
+    // 2. Zero liquidity_gross entry in TickPageStore rejected in BOTH owned & archived paths!
+    let mut bad_gross = base_snap;
+    *bad_gross
+        .aero_cl
+        .ticks
+        .liquidity_gross
+        .first_mut()
+        .expect("aero_cl tick gross exists") = 0;
+    assert!(matches!(
+        bad_gross.validate_invariants(),
+        Err(PoolStateError::Archive(_))
+    ));
+    let mut bad_gross_arch = base_archive;
+    *bad_gross_arch
+        .aero_cl
+        .ticks
+        .liquidity_gross
+        .first_mut()
+        .expect("archived aero_cl tick gross exists") = 0;
+    let bad_gross_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_gross_arch).unwrap();
+    assert!(PoolSnapshot::access_archived(bad_gross_bytes.as_slice()).is_err());
+
+    // 3. Pendle reserve_fee_percent > 100 rejected in BOTH owned & archived paths; 0 & 100 accepted!
+    let mut pendle_snap = sample_pendle_snapshot(100).unwrap();
+    pendle_snap.validate_invariants().unwrap();
+    let pendle_valid_bytes = pendle_snap.to_rkyv_bytes().unwrap();
+    let mut pendle_arch: PoolSnapshotArchive =
+        rkyv::from_bytes::<PoolSnapshotArchive, rkyv::rancor::Error>(pendle_valid_bytes.as_slice())
+            .unwrap();
+    *pendle_snap
+        .pendle
+        .reserve_fee_percent
+        .first_mut()
+        .expect("pendle fee exists") = 101;
+    assert!(matches!(
+        pendle_snap.validate_invariants(),
+        Err(PoolStateError::Archive(_))
+    ));
+    *pendle_arch
+        .pendle
+        .reserve_fee_percent
+        .first_mut()
+        .expect("archived pendle fee exists") = 101;
+    let bad_pendle_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&pendle_arch).unwrap();
+    assert!(PoolSnapshot::access_archived(bad_pendle_bytes.as_slice()).is_err());
 }

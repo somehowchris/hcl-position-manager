@@ -26,8 +26,10 @@ pub use ast::{
     TraversalOpKind, TraversalOpNode, UnaryOpKind,
 };
 pub use compiler::{
-    CompileMode, CompileOptions, CompileOutcome, CompiledPosition, CompiledProgram,
-    ExternalQuotePolicy, WorkspaceMetadata, compile_source,
+    CompileMode, CompileOptions, CompileOutcome, CompiledCallArg, CompiledCallArgValue,
+    CompiledContractCall, CompiledPosition, CompiledProgram, CompiledProtocol,
+    CompiledProtocolDiscovery, ExternalQuotePolicy, ModuleResolutionPolicy, WorkspaceMetadata,
+    compile_source,
 };
 pub use contracts::{
     CallContext, CompiledContract, ContractSource, ResolvedAbiCall, const_value_to_dyn_sol_value,
@@ -40,6 +42,7 @@ pub use eval::{
 };
 pub use parser::{ParseOutput, parse_source, source_file_from_bytes};
 pub use render::{RenderTheme, diagnostic_to_miette_report, render_diagnostic, render_envelope};
+pub use template::extract_module_import_sources;
 
 /// Canonical schema version supported by the HCL compiler frontend.
 pub const COMPILER_SCHEMA_VERSION: &str = hpm_domain::SCHEMA_VERSION;

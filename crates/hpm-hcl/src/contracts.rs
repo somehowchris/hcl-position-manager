@@ -4,8 +4,7 @@
 //! and all 6 live `ProxyVerificationMode` architectures plus EIP-7702 delegated EOAs.
 
 use std::borrow::Cow;
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use alloy_dyn_abi::{DynSolType, DynSolValue};
@@ -1588,68 +1587,32 @@ fn read_safe_abi_file(
     contracts_dir: Option<&Path>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<Vec<u8>> {
-    let rel_path = Path::new(rel);
-    if rel_path.is_absolute()
-        || rel_path
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_)))
+    if let Some(base) = contracts_dir
+        && let Some(stripped) = rel.strip_prefix("contracts/")
     {
-        diagnostics.push(
-            Diagnostic::new(
-                DiagCode::E8001,
-                format!("unsafe or absolute ABI file path `{rel}` rejected"),
-            )
-            .with_span(span),
-        );
-        return None;
-    }
-
-    let candidate: PathBuf = contracts_dir.map_or_else(
-        || PathBuf::from(rel),
-        |base| {
-            let stripped = rel.strip_prefix("contracts/").unwrap_or(rel);
-            let direct = base.join(stripped);
-            if direct.exists() {
-                direct
-            } else {
-                base.join(rel_path)
+        match crate::template::read_confined_regular_file_bytes(Some(base), stripped) {
+            Ok(bytes) => return Some(bytes),
+            Err(first_err)
+                if !first_err.contains("symlink") && !first_err.contains("traversal") =>
+            {
+                // Fall through to try `rel` beneath `base` directly (only when not a symlink/traversal error).
             }
-        },
-    );
-
-    match fs::symlink_metadata(&candidate) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E8001,
-                    format!("symlink ABI file path `{rel}` rejected"),
-                )
-                .with_span(span),
-            );
-            return None;
-        }
-        Ok(_) => {}
-        Err(err) => {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E8001,
-                    format!("ABI file `{rel}` not found: {err}"),
-                )
-                .with_span(span),
-            );
-            return None;
+            Err(msg) => {
+                diagnostics.push(
+                    Diagnostic::new(DiagCode::E8001, format!("ABI file `{rel}`: {msg}"))
+                        .with_span(span),
+                );
+                return None;
+            }
         }
     }
 
-    match fs::read(&candidate) {
+    match crate::template::read_confined_regular_file_bytes(contracts_dir, rel) {
         Ok(bytes) => Some(bytes),
-        Err(err) => {
+        Err(msg) => {
             diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E8001,
-                    format!("failed reading ABI file `{rel}`: {err}"),
-                )
-                .with_span(span),
+                Diagnostic::new(DiagCode::E8001, format!("ABI file `{rel}`: {msg}"))
+                    .with_span(span),
             );
             None
         }

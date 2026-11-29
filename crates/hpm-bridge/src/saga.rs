@@ -1,0 +1,4235 @@
+//! Durable ACID `redb` [`CrossChainSagaStore`] enforcing 1:1 parity with
+//! `verification/tla/CrossChainSaga.tla` (`SPEC-07 §5`, `FC-07`).
+//!
+//! Enforces ALL TLC-verified safety invariants at runtime:
+//! 1. **`AtMostOnceReservation`**: single-transaction `redb` global cross-saga `receipt_res` CAS
+//!    (`Durability::Immediate`) ensuring at most one saga ever reserves a destination receipt
+//!    (losing concurrent sagas transition cleanly to [`SagaState::DuplicateSuperseded`]).
+//! 2. **`NoUnreservedSpend`**: post-async approval & settlement require verified finalized credit
+//!    owned by the saga and strictly enforce `0 < spend_amt <= verified_delivered_amount`.
+//! 3. **`AuthorizedBroadcastOnly`**: exact `(exec_id, spend_amt)` live approval binding.
+//! 4. **`JournalBeforeBroadcast`**: `SourceBroadcasted` requires a durable source nonce lease.
+//! 5. **`RefundAndReservationExclusive`**: refunded sagas never reserve or spend destination
+//!    credit; irreversible `CctpV2` burns transition to `NeedsManualRelay`, NEVER `Refunded`.
+//! 6. **`SequentialModeIsolation`** & **`ParallelPreAsyncPreconditions`**: all 5 `SPEC-02 §4.2`
+//!    checks.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::Path;
+
+use alloy_consensus::{Signed, TxEip1559};
+use alloy_primitives::{Address, B256, TxKind, U256, keccak256};
+use hpm_domain::{
+    AssetId, AssetKind, AsyncExecutionStrategy, BoundaryId, CanonicalWriter, Chain, ExecutionId,
+};
+use hpm_execution_ir::LoweredBundle;
+use hpm_rpc::ErpcClient;
+use hpm_sim::CertifiedWaveSpendAttestation;
+use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
+use serde::{Deserialize, Serialize};
+
+use crate::adapters::BridgeProtocol;
+use crate::error::BridgeError;
+use crate::verifier::{
+    ArrivalVerificationRequest, SourceBridgeCorrelationId, VerifiedArrival,
+    VerifiedSourceConfirmation, fetch_verified_canonical_receipt,
+};
+
+/// `redb` table storing per-saga durable records keyed by `saga_id: [u8; 32]`.
+const BRIDGE_SAGAS_TABLE: TableDefinition<'_, &[u8; 32], &[u8]> =
+    TableDefinition::new("bridge_sagas");
+
+/// `redb` table storing GLOBAL cross-saga receipt reservations (`receipt_res` CAS table!) keyed
+/// by `receipt_key: [u8; 32]`.
+const RECEIPT_RES_TABLE: TableDefinition<'_, &[u8; 32], &[u8]> =
+    TableDefinition::new("receipt_res");
+
+/// `redb` table storing active serialized submission claims (`R2-B2`) keyed by `saga_id: [u8; 32]`.
+///
+/// Serializes broadcast submission against `enter_recoverable_custody_hold` and `approve_post_async`
+/// inside a single `redb` ACID write transaction so a custody hold can NEVER slip in between claim
+/// acquisition and `eth_sendRawTransaction`!
+const SUBMISSION_CLAIMS_TABLE: TableDefinition<'_, &[u8; 32], &[u8]> =
+    TableDefinition::new("submission_claims");
+
+/// Current durable schema version persisted in [`SagaRecord::schema_version`] (`R2-M10`, `R4-M6`).
+///
+/// Version 3 requires persisted non-zero `expected_src_emitter` alongside verified source-receipt
+/// correlation metadata, enabling both legacy v1 (`0`/`1`) and baseline `4d18abd` v2 (`2`) rows
+/// to migrate cleanly via [`CrossChainSagaStore::reverify_legacy_saga_from_source`].
+pub const CURRENT_SAGA_SCHEMA_VERSION: u32 = 3;
+
+/// Canonical BLAKE3 domain matching `BoundaryProofEnvelope` informational digests.
+pub const SAGA_BOUNDARY_PROOF_DOMAIN: &str = "hpm.dev/v1/boundary-reservation-proof";
+
+/// Canonical BLAKE3 domain minting durable [`BoundarySubmissionClaim`] IDs (`R2-B2`).
+pub const SUBMISSION_CLAIM_DOMAIN: &str = "hpm.dev/v1/boundary-submission-claim";
+
+const fn legacy_unverified_dst_asset() -> AssetId {
+    AssetId::erc20(Chain::EthereumMainnet, Address::ZERO)
+}
+
+/// Closed cross-chain settlement saga state machine aligned 1:1 with `CrossChainSaga.tla` and
+/// `SPEC-07`.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed cross-chain saga state machine ontology aligned 1:1 with CrossChainSaga.tla"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SagaState {
+    /// Initial persisted saga prior to source broadcast (`Planned` in TLA+).
+    Created,
+    /// Source bridge transaction journaled with durable nonce lease and broadcasted.
+    SourceBroadcasted,
+    /// Source bridge transaction observed onchain (`SourceConfirmed` in TLA+).
+    SourceConfirmed,
+    /// Unfinalized source transaction evicted by a source-chain reorg; reconciles under existing
+    /// durable nonce lease without re-leasing blindly.
+    SourceReorged,
+    /// Source transaction reverted or nonce was consumed externally with zero reserved credit.
+    SourceFailed,
+    /// Fill deadline reached on a refundable bridge; awaiting either late fill or source refund.
+    TimeoutReconcile,
+    /// Destination fill log observed onchain, awaiting confirmation depth / finality.
+    DestFillObserved,
+    /// Unfinalized destination fill evicted by a destination-chain reorg before finality.
+    DestReorged,
+    /// Destination fill finalized AND global `receipt_res` CAS won at most once!
+    CreditReserved,
+    /// Fresh post-arrival REVM simulation succeeded and operator approved exact `(exec_id,
+    /// spend_amt)`.
+    PostAsyncApproved,
+    /// Post-async destination bundle broadcast & settled against reserved credit (`Completed`).
+    Settled,
+    /// Canonical source-chain refund verified (FORBIDDEN for `CctpV2`!).
+    Refunded,
+    /// Losing concurrent saga cleanly superseded after another saga won global `receipt_res` CAS.
+    DuplicateSuperseded,
+    /// Irreversible burn / failed destination execution stalled past SLA (e.g., CCTP v2 relayer
+    /// stall or CCIP `OffRamp` failure); requires explicit manual relay/execution.
+    NeedsManualRelay,
+    /// Post-async approval withheld or expired; delivered destination funds remain safely held in
+    /// user custody and resumable upon fresh re-simulation + approval.
+    RecoverableCustodyHold,
+}
+
+impl SagaState {
+    /// Returns `true` iff this state is terminal or custody-safe (`TerminalOrCustodySafe` in
+    /// `CrossChainSaga.tla`).
+    #[must_use]
+    pub const fn is_terminal_or_custody_safe(self) -> bool {
+        matches!(
+            self,
+            Self::Settled
+                | Self::RecoverableCustodyHold
+                | Self::Refunded
+                | Self::SourceFailed
+                | Self::DuplicateSuperseded
+                | Self::NeedsManualRelay
+        )
+    }
+}
+
+/// Evaluation status for one of the five mandatory `SPEC-02 §4.2` `ParallelPreAsync` checks.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed precondition check status avoiding boolean fields"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PreconditionStatus {
+    /// Precondition verified satisfied.
+    Satisfied,
+    /// Precondition violated for the given static reason.
+    Violated(&'static str),
+}
+
+/// All five mandatory preconditions required before admitting a destination bundle to Wave 0 under
+/// [`AsyncExecutionStrategy::ParallelPreAsync`] (`SPEC-02 §4.2`, `SPEC-07 §6.2`, `B07-03`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreAsyncEligibilityChecks {
+    /// 1. Executes strictly against pre-existing destination inventory and reserved native gas.
+    pub pre_existing_inventory_and_gas: PreconditionStatus,
+    /// 2. Remains safe & policy-compliant if the source bridge fails, reverts, or refunds.
+    pub safe_under_source_failure_or_refund: PreconditionStatus,
+    /// 3. Zero overlapping ERC-20 approval slots or `Permit2` nonces with post-async bundles.
+    pub disjoint_approvals_and_permit2: PreconditionStatus,
+    /// 4. Zero shared executor nonce lane or Makina policy cooldown conflict.
+    pub disjoint_nonce_lane_and_cooldowns: PreconditionStatus,
+    /// 5. Zero shared AMM pool slippage collision or portfolio health-factor violation.
+    pub disjoint_pool_slippage_and_health: PreconditionStatus,
+}
+
+impl PreAsyncEligibilityChecks {
+    /// Convenience constructor where all 5 checks are [`PreconditionStatus::Satisfied`].
+    #[must_use]
+    pub const fn all_satisfied() -> Self {
+        Self {
+            pre_existing_inventory_and_gas: PreconditionStatus::Satisfied,
+            safe_under_source_failure_or_refund: PreconditionStatus::Satisfied,
+            disjoint_approvals_and_permit2: PreconditionStatus::Satisfied,
+            disjoint_nonce_lane_and_cooldowns: PreconditionStatus::Satisfied,
+            disjoint_pool_slippage_and_health: PreconditionStatus::Satisfied,
+        }
+    }
+
+    /// Returns the first violated precondition reason, or `None` if all 5 hold.
+    #[must_use]
+    pub const fn first_violation(&self) -> Option<&'static str> {
+        if let PreconditionStatus::Violated(r) = self.pre_existing_inventory_and_gas {
+            return Some(r);
+        }
+        if let PreconditionStatus::Violated(r) = self.safe_under_source_failure_or_refund {
+            return Some(r);
+        }
+        if let PreconditionStatus::Violated(r) = self.disjoint_approvals_and_permit2 {
+            return Some(r);
+        }
+        if let PreconditionStatus::Violated(r) = self.disjoint_nonce_lane_and_cooldowns {
+            return Some(r);
+        }
+        if let PreconditionStatus::Violated(r) = self.disjoint_pool_slippage_and_health {
+            return Some(r);
+        }
+        None
+    }
+}
+
+/// Decision returned by [`evaluate_pre_async_admission`] enforcing `SequentialModeIsolation` and
+/// `ParallelPreAsyncPreconditions`.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed Wave-0 pre-async admission decision ontology"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PreAsyncDecision {
+    /// Safe to execute in Wave 0 concurrently with source bridge dispatch.
+    AdmitWave0,
+    /// Must be held behind the `AsyncBoundary` until `CreditReserved`.
+    HoldBehindAsyncBoundary {
+        /// Exact static reason.
+        reason: &'static str,
+    },
+}
+
+/// Evaluates whether a destination bundle may execute in Wave 0 (`SPEC-02 §4.2`, `B07-03`).
+#[must_use]
+pub const fn evaluate_pre_async_admission(
+    strategy: AsyncExecutionStrategy,
+    checks: &PreAsyncEligibilityChecks,
+) -> PreAsyncDecision {
+    match strategy {
+        AsyncExecutionStrategy::SequentialSourceFirst => {
+            PreAsyncDecision::HoldBehindAsyncBoundary {
+                reason: "SequentialSourceFirst isolates all destination bundles behind AsyncBoundary",
+            }
+        }
+        AsyncExecutionStrategy::ParallelPreAsync => match checks.first_violation() {
+            None => PreAsyncDecision::AdmitWave0,
+            Some(reason) => PreAsyncDecision::HoldBehindAsyncBoundary { reason },
+        },
+    }
+}
+
+/// Durable global cross-saga reservation row inside `redb` `receipt_res`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptReservationRecord {
+    /// Global canonical receipt key.
+    pub receipt_key: B256,
+    /// Unique owning saga ID that won the atomic CAS.
+    pub owner_saga_id: B256,
+    /// Monotonic claim count (invariant: ALWAYS `== 1`!).
+    pub claim_count: u32,
+    /// Bridge protocol.
+    pub protocol: BridgeProtocol,
+    /// Finalized destination block hash.
+    pub dst_block_hash: B256,
+    /// Finalized destination block number.
+    pub dst_block_number: u64,
+    /// Verified finalized delivered amount.
+    pub verified_delivered_amount: U256,
+    /// Reservation timestamp in Unix seconds.
+    pub reserved_at_unix_secs: u64,
+}
+
+/// Active post-async approval binding BOTH exact `exec_id` AND exact `spend_amt`
+/// (`CrossChainSaga.tla` `ApprovePostAsync`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostAsyncApprovalRecord {
+    /// Monotonically increasing post-async approval version (`1, 2, ...`).
+    pub version: u32,
+    /// Exact lowered destination `ExecutionId`.
+    pub exec_id: ExecutionId,
+    /// Exact approved spend amount (`0 < spend_amt <= verified_delivered_amount`).
+    pub spend_amt: U256,
+    /// Approval expiration Unix timestamp in seconds.
+    pub expires_at_unix_secs: u64,
+    /// Timestamp when approval was recorded.
+    pub approved_at_unix_secs: u64,
+}
+
+/// Authenticated boundary proof emitted by [`CrossChainSagaStore::approve_post_async`] and
+/// [`CrossChainSagaStore::verify_live_post_async_boundary`] (`B1`).
+///
+/// Uses the exact BLAKE3 domain (`"hpm.dev/v1/boundary-reservation-proof"`) and field layout
+/// verified by `hpm-exec::BoundaryReservationProof`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BoundaryProofEnvelope {
+    /// Async boundary identifier.
+    pub boundary_id: BoundaryId,
+    /// Owning saga identifier.
+    pub saga_id: B256,
+    /// Global `receipt_res` key owned by `saga_id`.
+    pub receipt_key: B256,
+    /// Exact downstream post-async `ExecutionId`.
+    pub reserved_for_execution_id: ExecutionId,
+    /// Verified destination asset reserved by this saga (`B2`).
+    pub dst_asset: AssetId,
+    /// Verified finalized delivered amount on destination chain.
+    pub verified_delivered_amount: U256,
+    /// Approved post-async spend amount (`0 < spend <= delivered`).
+    pub approved_spend_amount: U256,
+    /// Actual destination bundle spend debit verified against live saga approval (`B1`).
+    pub actual_bundle_spend_amount: U256,
+    /// Active monotonic post-async approval version (`> 0`).
+    pub approval_version: u32,
+    /// Active post-async approval expiration Unix timestamp in seconds (`B1`).
+    pub approval_expires_at_unix_secs: u64,
+    /// Unix timestamp when live `CrossChainSagaStore` attested `PostAsyncApproved` (`B1`).
+    pub store_verified_at_unix_secs: u64,
+    /// Canonical finalized destination block hash.
+    pub dst_block_hash: B256,
+    /// Canonical finalized destination block height.
+    pub dst_block_number: u64,
+    /// Canonical BLAKE3 commitment over all fields above.
+    pub reservation_digest: B256,
+}
+
+impl BoundaryProofEnvelope {
+    /// Computes the canonical BLAKE3 proof digest aligned 1:1 with `hpm-exec`.
+    #[must_use]
+    pub fn compute_digest(&self) -> B256 {
+        let mut w = CanonicalWriter::new(SAGA_BOUNDARY_PROOF_DOMAIN);
+        w.write_u32(self.boundary_id.0)
+            .write_b256(self.saga_id)
+            .write_b256(self.receipt_key)
+            .write_b256(self.reserved_for_execution_id.0)
+            .write_u64(self.dst_asset.chain.chain_id().0);
+        match self.dst_asset.kind {
+            AssetKind::Native => {
+                w.write_u8(0);
+            }
+            AssetKind::Erc20(token) => {
+                w.write_u8(1).write_address(token);
+            }
+        }
+        w.write_u256(self.verified_delivered_amount)
+            .write_u256(self.approved_spend_amount)
+            .write_u256(self.actual_bundle_spend_amount)
+            .write_u32(self.approval_version)
+            .write_u64(self.approval_expires_at_unix_secs)
+            .write_u64(self.store_verified_at_unix_secs)
+            .write_b256(self.dst_block_hash)
+            .write_u64(self.dst_block_number);
+        w.finalize()
+    }
+}
+
+/// Durable active submission claim persisted in `redb` `submission_claims` (`R3-B2`, `R3-M1`).
+///
+/// Serializes Wave 1+ broadcast submission against `enter_recoverable_custody_hold` and
+/// `approve_post_async` inside a single `redb` ACID write transaction, and durably binds the
+/// REVM-attested bundle identity (`exec_id`, `expected_sender`, `total_bundle_txs`,
+/// `sealed_bundle_digest`) plus exact signed `bound_tx_hashes` verified on settlement.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ActiveSubmissionClaimRecord {
+    /// Deterministic BLAKE3 claim identifier binding all immutable acquisition fields below.
+    pub claim_id: B256,
+    /// Owning saga identifier.
+    pub saga_id: B256,
+    /// Async boundary identifier.
+    pub boundary_id: BoundaryId,
+    /// Global `receipt_res` key owned exclusively by `saga_id`.
+    pub receipt_key: B256,
+    /// Exact authorized destination bundle [`ExecutionId`].
+    pub exec_id: ExecutionId,
+    /// Expected destination sender EOA attested by `hpm-sim` (`R3-B2`, `R3-M1`).
+    #[serde(default)]
+    pub expected_sender: Address,
+    /// Total sealed transactions in the destination bundle attested by `hpm-sim` (`R3-M1`).
+    #[serde(default)]
+    pub total_bundle_txs: u32,
+    /// Canonical BLAKE3 digest of all sealed transaction envelopes attested by `hpm-sim`.
+    #[serde(default)]
+    pub sealed_bundle_digest: B256,
+    /// Exact signed destination transaction hashes bound once prior to broadcast (`R3-M1`).
+    ///
+    /// Empty until [`CrossChainSagaStore::bind_submission_claim_envelopes`] or
+    /// [`CrossChainSagaStore::bind_persisted_claim_envelopes_for_recovery`] commits the full
+    /// `0..total_bundle_txs` set; once non-empty, `release_submission_claim` refuses release and
+    /// `verify_and_commit_post_async_settled` verifies EVERY hash directly from this row!
+    #[serde(default)]
+    pub bound_tx_hashes: Vec<B256>,
+    /// Cryptographic envelope authentication bit (`R5-M2`).
+    ///
+    /// Set to `true` EXCLUSIVELY by [`CrossChainSagaStore::bind_submission_claim_envelopes`],
+    /// [`CrossChainSagaStore::bind_persisted_claim_envelopes_for_recovery`], and
+    /// [`CrossChainSagaStore::reauthenticate_legacy_claim_envelopes`] AFTER full sealed
+    /// `LoweredBundle` + EIP-2718 `Signed<TxEip1559>` + `k256` ECDSA recovery + 1:1 field parity
+    /// verification across all `0..total_bundle_txs` envelopes. Defaults to `false` for legacy
+    /// pre-`R4-M1` rows so unauthenticated hash-only claims fail closed on settlement until
+    /// reauthenticated!
+    #[serde(default)]
+    pub envelopes_authenticated: bool,
+    /// Verified destination asset reserved by this saga.
+    pub dst_asset: AssetId,
+    /// Destination recipient verified onchain.
+    pub recipient: Address,
+    /// Verified finalized delivered amount on destination chain.
+    pub verified_delivered_amount: U256,
+    /// Approved post-async spend amount (`0 < spend <= delivered`).
+    pub approved_spend_amount: U256,
+    /// Certified bundle debit amount attested by `hpm_sim::CertifiedWaveSpendAttestation`.
+    pub certified_debit_amount: U256,
+    /// `SimulationCertificate::simulation_outcome_digest` binding the certified debit to REVM deltas.
+    pub simulation_outcome_digest: B256,
+    /// Active monotonic post-async approval version.
+    pub approval_version: u32,
+    /// Active post-async approval expiration Unix timestamp in seconds.
+    pub approval_expires_at_unix_secs: u64,
+    /// Unix timestamp in seconds when the claim was acquired.
+    pub claimed_at_unix_secs: u64,
+    /// Canonical destination block hash where the bridge fill finalized.
+    pub dst_block_hash: B256,
+    /// Canonical destination block height where the bridge fill finalized.
+    pub dst_block_number: u64,
+}
+
+impl ActiveSubmissionClaimRecord {
+    /// Recomputes the canonical BLAKE3 `claim_id` over all immutable acquisition fields of this
+    /// submission claim (`bound_tx_hashes` and `envelopes_authenticated` are set post-acquisition
+    /// without mutating `claim_id`).
+    #[must_use]
+    pub fn compute_claim_id(&self) -> B256 {
+        let mut w = CanonicalWriter::new(SUBMISSION_CLAIM_DOMAIN);
+        w.write_b256(self.saga_id)
+            .write_u32(self.boundary_id.0)
+            .write_b256(self.receipt_key)
+            .write_b256(self.exec_id.0)
+            .write_address(self.expected_sender)
+            .write_u32(self.total_bundle_txs)
+            .write_b256(self.sealed_bundle_digest)
+            .write_u64(self.dst_asset.chain.chain_id().0);
+        match self.dst_asset.kind {
+            AssetKind::Native => {
+                w.write_u8(0);
+            }
+            AssetKind::Erc20(token) => {
+                w.write_u8(1).write_address(token);
+            }
+        }
+        w.write_address(self.recipient)
+            .write_u256(self.verified_delivered_amount)
+            .write_u256(self.approved_spend_amount)
+            .write_u256(self.certified_debit_amount)
+            .write_b256(self.simulation_outcome_digest)
+            .write_u32(self.approval_version)
+            .write_u64(self.approval_expires_at_unix_secs)
+            .write_u64(self.claimed_at_unix_secs)
+            .write_b256(self.dst_block_hash)
+            .write_u64(self.dst_block_number);
+        w.finalize()
+    }
+}
+
+/// Sealed, **non-`Clone` linear** store-backed submission authorization handle minted EXCLUSIVELY
+/// by [`CrossChainSagaStore::acquire_submission_claim`] (`R3-B2`, `R3-M1`).
+///
+/// All fields are private and `Clone`, `Copy`, and `Deserialize` are intentionally omitted: ONLY
+/// the exclusive owner holding this handle can bind signed transaction hashes via
+/// [`CrossChainSagaStore::bind_submission_claim_envelopes`] or release an unbound claim by value
+/// via [`CrossChainSagaStore::release_submission_claim`]!
+#[derive(Debug, PartialEq, Eq)]
+pub struct BoundarySubmissionClaim {
+    inner: ActiveSubmissionClaimRecord,
+}
+
+impl BoundarySubmissionClaim {
+    /// Unique BLAKE3 submission claim identifier persisted in `redb` `submission_claims`.
+    #[must_use]
+    pub const fn claim_id(&self) -> B256 {
+        self.inner.claim_id
+    }
+
+    /// Owning saga identifier.
+    #[must_use]
+    pub const fn saga_id(&self) -> B256 {
+        self.inner.saga_id
+    }
+
+    /// Required async boundary identifier.
+    #[must_use]
+    pub const fn boundary_id(&self) -> BoundaryId {
+        self.inner.boundary_id
+    }
+
+    /// Global `receipt_res` key owned by `saga_id`.
+    #[must_use]
+    pub const fn receipt_key(&self) -> B256 {
+        self.inner.receipt_key
+    }
+
+    /// Exact authorized downstream [`ExecutionId`].
+    #[must_use]
+    pub const fn reserved_for_execution_id(&self) -> ExecutionId {
+        self.inner.exec_id
+    }
+
+    /// Expected destination sender EOA attested by `hpm-sim`.
+    #[must_use]
+    pub const fn expected_sender(&self) -> Address {
+        self.inner.expected_sender
+    }
+
+    /// Total sealed transactions in the destination bundle attested by `hpm-sim`.
+    #[must_use]
+    pub const fn total_bundle_txs(&self) -> u32 {
+        self.inner.total_bundle_txs
+    }
+
+    /// Canonical BLAKE3 digest of all sealed transactions attested by `hpm-sim`.
+    #[must_use]
+    pub const fn sealed_bundle_digest(&self) -> B256 {
+        self.inner.sealed_bundle_digest
+    }
+
+    /// Verified destination asset reserved by this saga.
+    #[must_use]
+    pub const fn dst_asset(&self) -> AssetId {
+        self.inner.dst_asset
+    }
+
+    /// Destination recipient verified onchain.
+    #[must_use]
+    pub const fn recipient(&self) -> Address {
+        self.inner.recipient
+    }
+
+    /// Verified finalized delivered amount on destination chain.
+    #[must_use]
+    pub const fn verified_delivered_amount(&self) -> U256 {
+        self.inner.verified_delivered_amount
+    }
+
+    /// Approved post-async spend amount.
+    #[must_use]
+    pub const fn approved_spend_amount(&self) -> U256 {
+        self.inner.approved_spend_amount
+    }
+
+    /// Certified bundle debit amount bound to `simulation_outcome_digest`.
+    #[must_use]
+    pub const fn certified_debit_amount(&self) -> U256 {
+        self.inner.certified_debit_amount
+    }
+
+    /// `SimulationCertificate::simulation_outcome_digest` committed into this claim.
+    #[must_use]
+    pub const fn simulation_outcome_digest(&self) -> B256 {
+        self.inner.simulation_outcome_digest
+    }
+
+    /// Active monotonic approval version.
+    #[must_use]
+    pub const fn approval_version(&self) -> u32 {
+        self.inner.approval_version
+    }
+
+    /// Active post-async approval expiration Unix timestamp in seconds.
+    #[must_use]
+    pub const fn approval_expires_at_unix_secs(&self) -> u64 {
+        self.inner.approval_expires_at_unix_secs
+    }
+
+    /// Timestamp when the claim was acquired in `CrossChainSagaStore`.
+    #[must_use]
+    pub const fn claimed_at_unix_secs(&self) -> u64 {
+        self.inner.claimed_at_unix_secs
+    }
+
+    /// Finalized destination block hash.
+    #[must_use]
+    pub const fn dst_block_hash(&self) -> B256 {
+        self.inner.dst_block_hash
+    }
+
+    /// Finalized destination block height.
+    #[must_use]
+    pub const fn dst_block_number(&self) -> u64 {
+        self.inner.dst_block_number
+    }
+}
+
+/// Atomic reservation grant returned to the winning saga in
+/// [`CrossChainSagaStore::finalize_and_reserve_credit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReservationGrant {
+    /// Winning saga ID.
+    pub saga_id: B256,
+    /// Globally claimed receipt key in `receipt_res`.
+    pub receipt_key: B256,
+    /// Verified finalized delivered amount.
+    pub verified_delivered_amount: U256,
+    /// Canonical destination block hash.
+    pub dst_block_hash: B256,
+    /// Canonical destination block height.
+    pub dst_block_number: u64,
+}
+
+/// Outcome of the single-transaction `redb` global cross-saga `receipt_res` CAS.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed global cross-saga CAS outcome ontology"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReservationCasOutcome {
+    /// This saga won the atomic CAS, claimed `receipt_res[receipt_key]`, and transitioned to
+    /// [`SagaState::CreditReserved`].
+    Reserved(ReservationGrant),
+    /// Idempotent replay for the saga that already owns `receipt_res[receipt_key]`.
+    AlreadyReservedBySelf(ReservationGrant),
+    /// A competing saga already won `receipt_res[receipt_key]`; this saga transitioned cleanly to
+    /// [`SagaState::DuplicateSuperseded`] with zero credit reserved.
+    SupersededBy {
+        /// Owning saga ID recorded in `receipt_res`.
+        winner_saga_id: B256,
+    },
+}
+
+/// Complete durable cross-chain saga record persisted in `redb` `bridge_sagas`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SagaRecord {
+    /// Durable record schema version (`CURRENT_SAGA_SCHEMA_VERSION == 2`; pre-upgrade v1 rows
+    /// deserialize as `0` and fail closed until re-verified from canonical source receipts, `R2-M10`).
+    #[serde(default)]
+    pub schema_version: u32,
+    /// Unique saga identifier.
+    pub saga_id: B256,
+    /// Associated execution DAG async boundary ID.
+    pub boundary_id: BoundaryId,
+    /// Bridge protocol executing this transfer.
+    pub protocol: BridgeProtocol,
+    /// Async execution strategy (`ParallelPreAsync` or `SequentialSourceFirst`).
+    pub strategy: AsyncExecutionStrategy,
+    /// Whether an eligible Wave-0 pre-async destination bundle executed for this saga.
+    pub pre_async_executed: bool,
+    /// Source EVM chain.
+    pub src_chain: Chain,
+    /// Destination EVM chain.
+    pub dst_chain: Chain,
+    /// Source sender EOA address.
+    pub sender: Address,
+    /// Destination recipient address.
+    pub recipient: Address,
+    /// Expected primary source bridge emitter contract persisted at saga creation (`R3-B3`;
+    /// legacy pre-v2 rows default to `Address::ZERO` and require re-verification).
+    #[serde(default)]
+    pub expected_src_emitter: Address,
+    /// Expected destination asset delivered on `dst_chain` (`B2`; legacy v1 rows default to an
+    /// unverified zero-address sentinel and fail closed until re-verified, `R2-M10`).
+    #[serde(default = "legacy_unverified_dst_asset")]
+    pub expected_dst_asset: AssetId,
+    /// Expected primary destination bridge contract emitting the fill (`B2`; legacy v1 rows
+    /// default to `Address::ZERO` and fail closed until re-verified, `R2-M10`).
+    #[serde(default)]
+    pub expected_dst_emitter: Address,
+    /// Expected source-to-destination bridge correlation ID bound to this saga (`B2`, `R2-B3`).
+    #[serde(default)]
+    pub expected_source_bridge_id: Option<SourceBridgeCorrelationId>,
+    /// `true` iff `expected_source_bridge_id` was extracted & verified directly from the canonical
+    /// source-chain receipt (`R2-B3`).
+    #[serde(default)]
+    pub source_receipt_verified: bool,
+    /// Input amount locked/burned on source chain.
+    pub amount_in: U256,
+    /// Minimum acceptable delivered output amount on destination chain.
+    pub min_amount_out: U256,
+    /// Bridge fill deadline Unix seconds.
+    pub fill_deadline_unix_secs: u64,
+    /// Relayer SLA timeout Unix seconds (triggers `NeedsManualRelay` for `CctpV2`).
+    pub sla_timeout_unix_secs: u64,
+    /// Current durable saga state.
+    pub state: SagaState,
+    /// Source bundle `ExecutionId` recorded on broadcast.
+    pub source_exec_id: Option<ExecutionId>,
+    /// Durable source nonce lease digest (`JournalBeforeBroadcast` invariant!).
+    pub source_nonce_lease_digest: Option<B256>,
+    /// Broadcast source transaction hash.
+    pub source_tx_hash: Option<B256>,
+    /// Observed canonical source block hash.
+    pub source_block_hash: Option<B256>,
+    /// Observed canonical source block height.
+    pub source_block_number: Option<u64>,
+    /// Last unfinalized observed destination receipt key.
+    pub observed_receipt_key: Option<B256>,
+    /// Last unfinalized observed destination block hash (eviction target for `DestReorged`).
+    pub observed_dst_block_hash: Option<B256>,
+    /// Last unfinalized observed destination block height.
+    pub observed_dst_block_number: Option<u64>,
+    /// Globally reserved destination receipt key (invariant: `reserve_count <= 1`).
+    pub reserved_receipt_key: Option<B256>,
+    /// Monotonic per-saga reservation count (`0` or `1`).
+    pub reserve_count: u32,
+    /// Verified finalized delivered amount on destination (`0` until `CreditReserved`).
+    pub verified_delivered_amount: U256,
+    /// Finalized destination block hash.
+    pub dst_block_hash: Option<B256>,
+    /// Finalized destination block height.
+    pub dst_block_number: Option<u64>,
+    /// Winning saga ID if this saga transitioned to [`SagaState::DuplicateSuperseded`].
+    pub superseded_by: Option<B256>,
+    /// Active post-async approval record binding exact `(exec_id, spend_amt, expires_at)`.
+    pub post_async_approval: Option<PostAsyncApprovalRecord>,
+    /// Monotonic post-async approval version counter.
+    pub post_async_approval_version: u32,
+    /// Amount spent by settled post-async destination bundle (`<= verified_delivered_amount`).
+    pub post_async_spent: U256,
+    /// Settled post-async destination transaction hash.
+    pub post_async_tx_hash: Option<B256>,
+    /// Canonical destination block hash where the settled post-async tx confirmed (`M2`).
+    #[serde(default)]
+    pub post_async_block_hash: Option<B256>,
+    /// Canonical destination block height where the settled post-async tx confirmed (`M2`).
+    #[serde(default)]
+    pub post_async_block_number: Option<u64>,
+    /// Canonical source refund transaction hash (`None` forever for `CctpV2`).
+    pub refund_tx_hash: Option<B256>,
+    /// Human-readable reason if transitioned to `NeedsManualRelay` or `RecoverableCustodyHold`.
+    pub status_note: Option<String>,
+    /// Creation Unix timestamp in seconds.
+    pub created_at_unix_secs: u64,
+    /// Last state update Unix timestamp in seconds.
+    pub updated_at_unix_secs: u64,
+}
+
+impl SagaRecord {
+    /// Returns `true` iff this record was persisted under a legacy pre-v2 schema lacking verified
+    /// source-receipt correlation metadata (`R2-M10`, `R3-B3`: must be upgraded via
+    /// [`CrossChainSagaStore::reverify_legacy_saga_from_source`] before arrival/approval/broadcast!).
+    #[must_use]
+    pub fn needs_reverification(&self) -> bool {
+        self.schema_version < CURRENT_SAGA_SCHEMA_VERSION
+            || self.expected_src_emitter.is_zero()
+            || self.expected_dst_emitter.is_zero()
+            || self.recipient.is_zero()
+            || self.expected_dst_asset.chain != self.dst_chain
+            || matches!(self.expected_dst_asset.kind, AssetKind::Erc20(tok) if tok.is_zero())
+    }
+}
+
+/// Input specification for [`CrossChainSagaStore::create_saga`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreateSagaRequest {
+    /// Unique saga ID.
+    pub saga_id: B256,
+    /// Async boundary ID in the execution DAG.
+    pub boundary_id: BoundaryId,
+    /// Bridge protocol.
+    pub protocol: BridgeProtocol,
+    /// Async execution strategy.
+    pub strategy: AsyncExecutionStrategy,
+    /// Source chain.
+    pub src_chain: Chain,
+    /// Destination chain.
+    pub dst_chain: Chain,
+    /// Source sender address.
+    pub sender: Address,
+    /// Destination recipient address (non-zero, persisted for source/dest verification, `R3-B3`).
+    pub recipient: Address,
+    /// Expected primary source bridge emitter contract (non-zero, persisted at creation, `R3-B3`).
+    pub expected_src_emitter: Address,
+    /// Expected destination asset delivered on `dst_chain` (`B2`: must match `dst_chain`).
+    pub expected_dst_asset: AssetId,
+    /// Expected primary destination bridge emitter contract (`B2`: non-zero!).
+    pub expected_dst_emitter: Address,
+    /// Optional pre-known source-to-destination bridge correlation ID (`B2`: e.g. Relay
+    /// `request_id`; otherwise bound immutably on [`CrossChainSagaStore::record_source_confirmed`]).
+    pub expected_source_bridge_id: Option<SourceBridgeCorrelationId>,
+    /// Input amount.
+    pub amount_in: U256,
+    /// Minimum acceptable output amount.
+    pub min_amount_out: U256,
+    /// Bridge fill deadline Unix seconds.
+    pub fill_deadline_unix_secs: u64,
+    /// Relayer SLA timeout Unix seconds.
+    pub sla_timeout_unix_secs: u64,
+    /// Creation Unix timestamp in seconds.
+    pub now_unix_secs: u64,
+}
+
+/// Input specification for [`CrossChainSagaStore::record_source_broadcasted`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceBroadcastRecord {
+    /// Exact approved source bundle `ExecutionId`.
+    pub source_exec_id: ExecutionId,
+    /// Approval expiration Unix seconds (`now_unix_secs < expires_at_unix_secs` enforced!).
+    pub approval_expires_at_unix_secs: u64,
+    /// Non-zero digest of the durable `hpm-exec` `NonceLease` (`JournalBeforeBroadcast`!).
+    pub source_nonce_lease_digest: B256,
+    /// Broadcast source transaction hash.
+    pub source_tx_hash: B256,
+    /// Current Unix timestamp in seconds.
+    pub now_unix_secs: u64,
+}
+
+/// Input specification for [`CrossChainSagaStore::approve_post_async`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApprovePostAsyncRequest {
+    /// Saga ID.
+    pub saga_id: B256,
+    /// Exact freshly simulated & lowered post-async `ExecutionId`.
+    pub post_exec_id: ExecutionId,
+    /// Exact approved spend amount (`0 < spend_amt <= verified_delivered_amount`).
+    pub spend_amt: U256,
+    /// Approval expiry Unix seconds (`now_unix_secs < expires_at_unix_secs`).
+    pub expires_at_unix_secs: u64,
+    /// Current Unix timestamp in seconds.
+    pub now_unix_secs: u64,
+}
+
+/// Durable ACID `redb` cross-chain settlement saga store (`FC-07`, `CrossChainSaga.tla`).
+pub struct CrossChainSagaStore {
+    db: Database,
+}
+
+impl fmt::Debug for CrossChainSagaStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CrossChainSagaStore")
+            .finish_non_exhaustive()
+    }
+}
+
+impl CrossChainSagaStore {
+    /// Opens or creates a durable [`CrossChainSagaStore`] at `path` and initializes both
+    /// `bridge_sagas` and `receipt_res` tables with [`Durability::Immediate`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::Storage`] on `redb` open or table creation failure.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, BridgeError> {
+        let db = Database::create(path.as_ref())
+            .map_err(|e| BridgeError::Storage(format!("failed opening saga redb: {e}")))?;
+        let mut write_txn = db
+            .begin_write()
+            .map_err(|e| BridgeError::Storage(format!("begin_write failed: {e}")))?;
+        write_txn
+            .set_durability(Durability::Immediate)
+            .map_err(|e| BridgeError::Storage(format!("set_durability failed: {e}")))?;
+        {
+            let _ = write_txn
+                .open_table(BRIDGE_SAGAS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+            let _ = write_txn
+                .open_table(RECEIPT_RES_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open receipt_res failed: {e}")))?;
+            let _ = write_txn
+                .open_table(SUBMISSION_CLAIMS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
+        }
+        write_txn
+            .commit()
+            .map_err(|e| BridgeError::Storage(format!("initial saga commit failed: {e}")))?;
+        Ok(Self { db })
+    }
+
+    /// Creates a new durable saga in [`SagaState::Created`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::SagaAlreadyExists`] or [`BridgeError::InvalidQuoteRequest`].
+    pub fn create_saga(&self, req: CreateSagaRequest) -> Result<SagaRecord, BridgeError> {
+        if req.saga_id.is_zero() || req.amount_in.is_zero() || req.min_amount_out.is_zero() {
+            return Err(BridgeError::InvalidQuoteRequest(Cow::Borrowed(
+                "saga_id, amount_in, and min_amount_out must be non-zero",
+            )));
+        }
+        if req.src_chain == req.dst_chain {
+            return Err(BridgeError::InvalidQuoteRequest(Cow::Borrowed(
+                "saga src_chain and dst_chain must differ",
+            )));
+        }
+        if req.expected_dst_asset.chain != req.dst_chain
+            || req.expected_src_emitter.is_zero()
+            || req.expected_dst_emitter.is_zero()
+            || req.recipient.is_zero()
+        {
+            return Err(BridgeError::InvalidQuoteRequest(Cow::Borrowed(
+                "expected_dst_asset.chain must match dst_chain and expected_src_emitter, expected_dst_emitter, recipient must be non-zero",
+            )));
+        }
+        if let Some(corr) = req.expected_source_bridge_id
+            && (corr.is_zero() || corr.protocol() != req.protocol)
+        {
+            return Err(BridgeError::InvalidQuoteRequest(Cow::Borrowed(
+                "expected_source_bridge_id must be non-zero and match saga protocol",
+            )));
+        }
+
+        let write_txn = self.begin_immediate_write()?;
+        let record = {
+            let mut sagas = write_txn
+                .open_table(BRIDGE_SAGAS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+            if sagas
+                .get(&req.saga_id.0)
+                .map_err(|e| BridgeError::Storage(format!("bridge_sagas get failed: {e}")))?
+                .is_some()
+            {
+                return Err(BridgeError::SagaAlreadyExists(req.saga_id));
+            }
+            let rec = SagaRecord {
+                schema_version: CURRENT_SAGA_SCHEMA_VERSION,
+                saga_id: req.saga_id,
+                boundary_id: req.boundary_id,
+                protocol: req.protocol,
+                strategy: req.strategy,
+                pre_async_executed: false,
+                src_chain: req.src_chain,
+                dst_chain: req.dst_chain,
+                sender: req.sender,
+                recipient: req.recipient,
+                expected_src_emitter: req.expected_src_emitter,
+                expected_dst_asset: req.expected_dst_asset,
+                expected_dst_emitter: req.expected_dst_emitter,
+                expected_source_bridge_id: req.expected_source_bridge_id,
+                source_receipt_verified: false,
+                amount_in: req.amount_in,
+                min_amount_out: req.min_amount_out,
+                fill_deadline_unix_secs: req.fill_deadline_unix_secs,
+                sla_timeout_unix_secs: req.sla_timeout_unix_secs,
+                state: SagaState::Created,
+                source_exec_id: None,
+                source_nonce_lease_digest: None,
+                source_tx_hash: None,
+                source_block_hash: None,
+                source_block_number: None,
+                observed_receipt_key: None,
+                observed_dst_block_hash: None,
+                observed_dst_block_number: None,
+                reserved_receipt_key: None,
+                reserve_count: 0,
+                verified_delivered_amount: U256::ZERO,
+                dst_block_hash: None,
+                dst_block_number: None,
+                superseded_by: None,
+                post_async_approval: None,
+                post_async_approval_version: 0,
+                post_async_spent: U256::ZERO,
+                post_async_tx_hash: None,
+                post_async_block_hash: None,
+                post_async_block_number: None,
+                refund_tx_hash: None,
+                status_note: None,
+                created_at_unix_secs: req.now_unix_secs,
+                updated_at_unix_secs: req.now_unix_secs,
+            };
+            let bytes = serialize_json(&rec)?;
+            sagas
+                .insert(&req.saga_id.0, bytes.as_slice())
+                .map_err(|e| BridgeError::Storage(format!("bridge_sagas insert failed: {e}")))?;
+            rec
+        };
+        commit_write(write_txn)?;
+        Ok(record)
+    }
+
+    /// Records execution of a Wave-0 pre-async destination bundle, enforcing BOTH
+    /// `SequentialModeIsolation` and all 5 `ParallelPreAsyncPreconditions` (`CrossChainSaga.tla`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::IllegalSagaTransition`] if strategy is `SequentialSourceFirst`, any
+    /// of the 5 preconditions is violated, or the saga is not in `Created`.
+    pub fn record_pre_async_executed(
+        &self,
+        saga_id: B256,
+        checks: &PreAsyncEligibilityChecks,
+        now_unix_secs: u64,
+    ) -> Result<SagaRecord, BridgeError> {
+        self.mutate_saga(saga_id, |rec| {
+            if rec.state != SagaState::Created {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: rec.state,
+                    attempted: "record_pre_async_executed",
+                    detail: Cow::Borrowed("pre-async bundle may only execute while Created"),
+                });
+            }
+            if rec.pre_async_executed {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: rec.state,
+                    attempted: "record_pre_async_executed",
+                    detail: Cow::Borrowed("pre-async bundle already executed"),
+                });
+            }
+            match evaluate_pre_async_admission(rec.strategy, checks) {
+                PreAsyncDecision::AdmitWave0 => {
+                    rec.pre_async_executed = true;
+                    rec.updated_at_unix_secs = now_unix_secs;
+                    Ok(())
+                }
+                PreAsyncDecision::HoldBehindAsyncBoundary { reason } => {
+                    Err(BridgeError::IllegalSagaTransition {
+                        saga_id,
+                        from: rec.state,
+                        attempted: "record_pre_async_executed",
+                        detail: Cow::Borrowed(reason),
+                    })
+                }
+            }
+        })
+    }
+
+    /// Transitions `Created` -> [`SagaState::SourceBroadcasted`], enforcing
+    /// `JournalBeforeBroadcast` (non-zero `source_nonce_lease_digest`) and live approval
+    /// (`now_unix_secs < approval_expires_at_unix_secs`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::ApprovalInvalid`] or [`BridgeError::IllegalSagaTransition`].
+    pub fn record_source_broadcasted(
+        &self,
+        saga_id: B256,
+        info: SourceBroadcastRecord,
+    ) -> Result<SagaRecord, BridgeError> {
+        if info.source_exec_id.0.is_zero() || info.source_tx_hash.is_zero() {
+            return Err(BridgeError::ApprovalInvalid {
+                saga_id,
+                detail: Cow::Borrowed("source_exec_id and source_tx_hash must be non-zero"),
+            });
+        }
+        if info.source_nonce_lease_digest.is_zero() {
+            return Err(BridgeError::ApprovalInvalid {
+                saga_id,
+                detail: Cow::Borrowed(
+                    "JournalBeforeBroadcast violated: source_nonce_lease_digest must be non-zero",
+                ),
+            });
+        }
+        if info.now_unix_secs >= info.approval_expires_at_unix_secs {
+            return Err(BridgeError::ApprovalInvalid {
+                saga_id,
+                detail: Cow::Borrowed("source broadcast approval expired"),
+            });
+        }
+
+        self.mutate_saga(saga_id, |rec| {
+            if rec.state != SagaState::Created {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: rec.state,
+                    attempted: "record_source_broadcasted",
+                    detail: Cow::Borrowed("source broadcast requires Created state"),
+                });
+            }
+            rec.state = SagaState::SourceBroadcasted;
+            rec.source_exec_id = Some(info.source_exec_id);
+            rec.source_nonce_lease_digest = Some(info.source_nonce_lease_digest);
+            rec.source_tx_hash = Some(info.source_tx_hash);
+            rec.updated_at_unix_secs = info.now_unix_secs;
+            Ok(())
+        })
+    }
+
+    /// Transitions `SourceBroadcasted` | `SourceReorged` -> [`SagaState::SourceConfirmed`] using
+    /// ONLY a sealed [`VerifiedSourceConfirmation`] minted by
+    /// [`crate::ArrivalVerifier::verify_source_tx_confirmation`] from the canonical onchain source
+    /// transaction receipt (`R2-B3`: NEVER trusts caller-asserted correlation IDs!).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::IllegalSagaTransition`] or
+    /// [`BridgeError::LegacySagaNeedsReverification`] if confirmation metadata disagrees with the
+    /// persisted saga or the prior state is invalid.
+    pub fn record_source_confirmed(
+        &self,
+        confirmation: &VerifiedSourceConfirmation,
+    ) -> Result<SagaRecord, BridgeError> {
+        let saga_id = confirmation.saga_id();
+        self.mutate_saga(saga_id, |rec| {
+            if rec.needs_reverification() {
+                return Err(BridgeError::LegacySagaNeedsReverification { saga_id });
+            }
+            if !matches!(
+                rec.state,
+                SagaState::SourceBroadcasted | SagaState::SourceReorged
+            ) {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: rec.state,
+                    attempted: "record_source_confirmed",
+                    detail: Cow::Borrowed(
+                        "record_source_confirmed requires SourceBroadcasted or SourceReorged",
+                    ),
+                });
+            }
+            validate_verified_source_confirmation_matches_saga(
+                rec,
+                confirmation,
+                SourceConfirmMode::Standard,
+            )?;
+            rec.state = SagaState::SourceConfirmed;
+            rec.source_block_hash = Some(confirmation.source_block_hash());
+            rec.source_block_number = Some(confirmation.source_block_number());
+            rec.expected_source_bridge_id = Some(confirmation.source_bridge_id());
+            rec.source_receipt_verified = true;
+            rec.updated_at_unix_secs = confirmation.verified_at_unix_secs();
+            Ok(())
+        })
+    }
+
+    /// Explicitly upgrades and re-verifies a legacy pre-v2 saga row (`schema_version < 2`, `R3-M10`)
+    /// using a sealed [`VerifiedSourceConfirmation`] minted from its canonical onchain source
+    /// receipt by [`crate::ArrivalVerifier::verify_legacy_source_tx_confirmation`].
+    ///
+    /// Strictly rejects any saga already on `CURRENT_SAGA_SCHEMA_VERSION` (`>= 2`) and preserves
+    /// any already-pinned non-zero identity fields (`expected_src_emitter`, `expected_dst_asset`,
+    /// `expected_dst_emitter`, `recipient`) instead of overwriting them!
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::IllegalSagaTransition`] if the saga is already current (`>= v2`),
+    /// `confirmation` disagrees with any already-pinned identity field, or a previously reserved
+    /// receipt conflicts with the verified canonical key.
+    pub fn reverify_legacy_saga_from_source(
+        &self,
+        confirmation: &VerifiedSourceConfirmation,
+    ) -> Result<SagaRecord, BridgeError> {
+        let saga_id = confirmation.saga_id();
+        self.mutate_saga(saga_id, |rec| {
+            if rec.schema_version >= CURRENT_SAGA_SCHEMA_VERSION {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: rec.state,
+                    attempted: "reverify_legacy_saga_from_source",
+                    detail: Cow::Borrowed(
+                        "legacy saga migration rejected: record is already on current schema version",
+                    ),
+                });
+            }
+            validate_verified_source_confirmation_matches_saga(
+                rec,
+                confirmation,
+                SourceConfirmMode::LegacyMigration,
+            )?;
+            let canonical_key = confirmation
+                .source_bridge_id()
+                .canonical_receipt_key(rec.src_chain, rec.dst_chain);
+            if let Some(reserved) = rec.reserved_receipt_key
+                && reserved != canonical_key
+            {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: rec.state,
+                    attempted: "reverify_legacy_saga_from_source",
+                    detail: Cow::Borrowed(
+                        "legacy saga reserved_receipt_key disagrees with verified source canonical key",
+                    ),
+                });
+            }
+            if rec.expected_src_emitter.is_zero() {
+                rec.expected_src_emitter = confirmation.verified_src_emitter();
+            }
+            if matches!(rec.expected_dst_asset.kind, AssetKind::Erc20(tok) if tok.is_zero()) {
+                rec.expected_dst_asset = confirmation.verified_dst_asset();
+            }
+            if rec.expected_dst_emitter.is_zero() {
+                rec.expected_dst_emitter = confirmation.verified_dst_emitter();
+            }
+            rec.expected_source_bridge_id = Some(confirmation.source_bridge_id());
+            rec.source_block_hash = Some(confirmation.source_block_hash());
+            rec.source_block_number = Some(confirmation.source_block_number());
+            rec.source_receipt_verified = true;
+            rec.schema_version = CURRENT_SAGA_SCHEMA_VERSION;
+            rec.updated_at_unix_secs = confirmation.verified_at_unix_secs();
+            Ok(())
+        })
+    }
+
+    /// Records an independent source-chain reorg evicting an unfinalized source tx inclusion
+    /// (`SourceConfirmed` | `TimeoutReconcile` -> [`SagaState::SourceReorged`]).
+    ///
+    /// Preserves the durable `source_nonce_lease_digest` so reconciliation never allocates a fresh
+    /// nonce blindly (`CrossChainSaga.tla` `DetectSourceReorg`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::IllegalSagaTransition`] if not in `SourceConfirmed` or
+    /// `TimeoutReconcile`.
+    pub fn record_source_reorged(
+        &self,
+        saga_id: B256,
+        evicted_source_block_hash: B256,
+        now_unix_secs: u64,
+    ) -> Result<SagaRecord, BridgeError> {
+        self.mutate_saga(saga_id, |rec| {
+            if !matches!(
+                rec.state,
+                SagaState::SourceConfirmed | SagaState::TimeoutReconcile
+            ) {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: rec.state,
+                    attempted: "record_source_reorged",
+                    detail: Cow::Borrowed(
+                        "source reorg transition valid only from SourceConfirmed or TimeoutReconcile",
+                    ),
+                });
+            }
+            if rec.source_block_hash != Some(evicted_source_block_hash) {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: rec.state,
+                    attempted: "record_source_reorged",
+                    detail: Cow::Borrowed(
+                        "evicted_source_block_hash does not match tracked source_block_hash",
+                    ),
+                });
+            }
+            rec.state = SagaState::SourceReorged;
+            rec.source_block_hash = None;
+            rec.source_block_number = None;
+            rec.status_note = Some(format!(
+                "source block {evicted_source_block_hash} evicted by reorg; reconciling under leased nonce"
+            ));
+            rec.updated_at_unix_secs = now_unix_secs;
+            Ok(())
+        })
+    }
+
+    /// Transitions a reverted/dropped source transaction to [`SagaState::SourceFailed`], strictly
+    /// verifying `reserved_receipt_key.is_none()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::IllegalSagaTransition`] if credit was already reserved or state is
+    /// invalid.
+    pub fn record_source_failed(
+        &self,
+        saga_id: B256,
+        reason: impl Into<String>,
+        now_unix_secs: u64,
+    ) -> Result<SagaRecord, BridgeError> {
+        let note = reason.into();
+        self.mutate_saga(saga_id, |rec| {
+            if rec.reserved_receipt_key.is_some() {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: rec.state,
+                    attempted: "record_source_failed",
+                    detail: Cow::Borrowed("cannot mark SourceFailed after credit was reserved"),
+                });
+            }
+            if !matches!(
+                rec.state,
+                SagaState::SourceBroadcasted
+                    | SagaState::SourceConfirmed
+                    | SagaState::SourceReorged
+                    | SagaState::TimeoutReconcile
+            ) {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: rec.state,
+                    attempted: "record_source_failed",
+                    detail: Cow::Borrowed("invalid prior state for SourceFailed"),
+                });
+            }
+            rec.state = SagaState::SourceFailed;
+            rec.status_note = Some(note);
+            rec.updated_at_unix_secs = now_unix_secs;
+            Ok(())
+        })
+    }
+
+    /// Records an observed destination fill minted by [`crate::ArrivalVerifier::verify_arrival`]
+    /// (`SourceConfirmed` | `TimeoutReconcile` | `DestReorged` -> [`SagaState::DestFillObserved`],
+    /// `R3-B3`).
+    ///
+    /// Requires a sealed [`VerifiedArrival`] token (zero publicly constructible `ObservedDestFill`
+    /// bypass!).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::IllegalSagaTransition`] or [`BridgeError::ArrivalVerificationFailed`]
+    /// on mismatched protocol/recipient/correlation or invalid prior state.
+    pub fn record_dest_fill_observed(
+        &self,
+        saga_id: B256,
+        arrival: &VerifiedArrival,
+        now_unix_secs: u64,
+    ) -> Result<SagaRecord, BridgeError> {
+        if arrival.receipt_key().is_zero()
+            || arrival.dst_block_hash().is_zero()
+            || arrival.source_bridge_id().is_zero()
+            || arrival.dst_emitter().is_zero()
+        {
+            return Err(BridgeError::IllegalSagaTransition {
+                saga_id,
+                from: SagaState::SourceConfirmed,
+                attempted: "record_dest_fill_observed",
+                detail: Cow::Borrowed(
+                    "receipt_key, source_bridge_id, dst_emitter, and dst_block_hash must be non-zero",
+                ),
+            });
+        }
+        self.mutate_saga(saga_id, |rec| {
+            if !matches!(
+                rec.state,
+                SagaState::SourceConfirmed
+                    | SagaState::TimeoutReconcile
+                    | SagaState::DestReorged
+            ) {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: rec.state,
+                    attempted: "record_dest_fill_observed",
+                    detail: Cow::Borrowed(
+                        "record_dest_fill_observed requires SourceConfirmed, TimeoutReconcile, or DestReorged",
+                    ),
+                });
+            }
+            validate_arrival_against_saga(rec, arrival)?;
+            rec.state = SagaState::DestFillObserved;
+            rec.observed_receipt_key = Some(arrival.receipt_key());
+            rec.observed_dst_block_hash = Some(arrival.dst_block_hash());
+            rec.observed_dst_block_number = Some(arrival.dst_block_number());
+            rec.updated_at_unix_secs = now_unix_secs;
+            Ok(())
+        })
+    }
+
+    /// Records an independent destination-chain reorg evicting an unfinalized fill before
+    /// finality (`DestFillObserved` -> [`SagaState::DestReorged`]), scrubbing unfinalized fill
+    /// evidence so it can NEVER be reserved (`CrossChainSaga.tla` `DetectDestReorg`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::IllegalSagaTransition`] if the saga is not in `DestFillObserved` or
+    /// `evicted_dst_block_hash` disagrees with the recorded unfinalized block hash.
+    pub fn record_dest_reorged(
+        &self,
+        saga_id: B256,
+        evicted_dst_block_hash: B256,
+        now_unix_secs: u64,
+    ) -> Result<SagaRecord, BridgeError> {
+        self.mutate_saga(saga_id, |rec| {
+            if rec.state != SagaState::DestFillObserved {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: rec.state,
+                    attempted: "record_dest_reorged",
+                    detail: Cow::Borrowed(
+                        "DestReorged valid only from unfinalized DestFillObserved",
+                    ),
+                });
+            }
+            if rec.observed_dst_block_hash != Some(evicted_dst_block_hash) {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: rec.state,
+                    attempted: "record_dest_reorged",
+                    detail: Cow::Borrowed(
+                        "evicted_dst_block_hash does not match observed unfinalized block",
+                    ),
+                });
+            }
+            rec.state = SagaState::DestReorged;
+            rec.observed_receipt_key = None;
+            rec.observed_dst_block_hash = None;
+            rec.observed_dst_block_number = None;
+            rec.status_note = Some(format!(
+                "unfinalized destination block {evicted_dst_block_hash} evicted by reorg"
+            ));
+            rec.updated_at_unix_secs = now_unix_secs;
+            Ok(())
+        })
+    }
+
+    /// **Single-Transaction `redb` Global Cross-Saga `receipt_res` CAS (`FC-07`):**
+    ///
+    /// Atomically verifies finalized `arrival` and attempts to claim `receipt_res[arrival.receipt_key]`
+    /// inside ONE [`Durability::Immediate`] write transaction:
+    /// - If `receipt_res[r]` is vacant: inserts `{ owner_saga_id: saga_id, claim_count: 1, ... }`,
+    ///   transitions `saga_id` -> [`SagaState::CreditReserved`] (`reserve_count = 1`), and returns
+    ///   [`ReservationCasOutcome::Reserved`].
+    /// - If `receipt_res[r]` is already owned by `saga_id`: idempotent no-op returning
+    ///   [`ReservationCasOutcome::AlreadyReservedBySelf`] (zero double-counting!).
+    /// - If `receipt_res[r]` is already owned by ANOTHER saga `winner`: transitions `saga_id` ->
+    ///   [`SagaState::DuplicateSuperseded`] (`reserve_count = 0`, `reserved_receipt_key = None`)
+    ///   and returns [`ReservationCasOutcome::SupersededBy { winner_saga_id }`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] if the saga is not found, `arrival` is invalid or below
+    /// `min_amount_out`, or saga is in an illegal state (e.g. `Refunded`).
+    pub fn finalize_and_reserve_credit(
+        &self,
+        saga_id: B256,
+        arrival: &VerifiedArrival,
+        now_unix_secs: u64,
+    ) -> Result<ReservationCasOutcome, BridgeError> {
+        if !arrival.is_finalized() {
+            return Err(BridgeError::ArrivalVerificationFailed {
+                protocol: arrival.protocol(),
+                detail: Cow::Borrowed(
+                    "cannot reserve credit from unfinalized VerifiedArrival; finality/depth not met",
+                ),
+            });
+        }
+        if arrival.receipt_key().is_zero()
+            || arrival.dst_block_hash().is_zero()
+            || arrival.delivered_amount().is_zero()
+        {
+            return Err(BridgeError::ArrivalVerificationFailed {
+                protocol: arrival.protocol(),
+                detail: Cow::Borrowed(
+                    "finalized arrival requires non-zero receipt_key, dst_block_hash, and delivered_amount",
+                ),
+            });
+        }
+
+        let write_txn = self.begin_immediate_write()?;
+        let outcome = {
+            let mut sagas = write_txn
+                .open_table(BRIDGE_SAGAS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+            let mut receipt_res = write_txn
+                .open_table(RECEIPT_RES_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open receipt_res failed: {e}")))?;
+
+            let mut saga = load_saga_from_table(&sagas, saga_id)?;
+            validate_arrival_against_saga(&saga, arrival)?;
+
+            let existing_owner = load_optional_receipt_res(&receipt_res, arrival.receipt_key())?;
+            if let Some(existing) = existing_owner {
+                handle_existing_receipt_cas(
+                    &mut sagas,
+                    &mut saga,
+                    existing,
+                    saga_id,
+                    now_unix_secs,
+                )?
+            } else {
+                claim_vacant_receipt_cas(
+                    &mut sagas,
+                    &mut receipt_res,
+                    &mut saga,
+                    arrival,
+                    saga_id,
+                    now_unix_secs,
+                )?
+            }
+        };
+
+        commit_write(write_txn)?;
+        Ok(outcome)
+    }
+
+    /// Handles bridge deadline / SLA timeout deterministically:
+    /// - For **`CctpV2`** (attestation-honest irreversible burn): when `now_unix_secs >=
+    ///   sla_timeout_unix_secs`, transitions strictly to [`SagaState::NeedsManualRelay`] — NEVER
+    ///   claiming automatic refund!
+    /// - For automatic-refund protocols (`AcrossV3`, `Everclear`, `Relay`): when `now_unix_secs >=
+    ///   fill_deadline_unix_secs`, transitions to [`SagaState::TimeoutReconcile`].
+    /// - For manual-retry bridges (`StargateV2`, `ChainlinkCcip`, `Hyperlane`): transitions to
+    ///   [`SagaState::NeedsManualRelay`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::IllegalSagaTransition`] if timeout has not elapsed or saga state is
+    /// ineligible.
+    pub fn handle_timeout(
+        &self,
+        saga_id: B256,
+        now_unix_secs: u64,
+    ) -> Result<SagaRecord, BridgeError> {
+        self.mutate_saga(saga_id, |rec| {
+            if !matches!(
+                rec.state,
+                SagaState::SourceConfirmed | SagaState::DestReorged
+            ) {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: rec.state,
+                    attempted: "handle_timeout",
+                    detail: Cow::Borrowed(
+                        "timeout transition requires SourceConfirmed or DestReorged",
+                    ),
+                });
+            }
+            if rec.protocol == BridgeProtocol::CctpV2 {
+                if now_unix_secs < rec.sla_timeout_unix_secs {
+                    return Err(BridgeError::IllegalSagaTransition {
+                        saga_id,
+                        from: rec.state,
+                        attempted: "handle_timeout",
+                        detail: Cow::Borrowed("CCTP v2 sla_timeout has not elapsed yet"),
+                    });
+                }
+                rec.state = SagaState::NeedsManualRelay;
+                rec.status_note = Some(
+                    "CCTP v2 burn is permanent; external relayer stalled past sla_timeout — opt-in manual receiveMessage relay required"
+                        .to_owned(),
+                );
+                rec.updated_at_unix_secs = now_unix_secs;
+                return Ok(());
+            }
+
+            if rec.protocol.supports_automatic_source_refund() {
+                if now_unix_secs < rec.fill_deadline_unix_secs {
+                    return Err(BridgeError::IllegalSagaTransition {
+                        saga_id,
+                        from: rec.state,
+                        attempted: "handle_timeout",
+                        detail: Cow::Borrowed("fill_deadline_unix_secs has not elapsed yet"),
+                    });
+                }
+                rec.state = SagaState::TimeoutReconcile;
+                rec.updated_at_unix_secs = now_unix_secs;
+                return Ok(());
+            }
+
+            if now_unix_secs < rec.sla_timeout_unix_secs {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: rec.state,
+                    attempted: "handle_timeout",
+                    detail: Cow::Borrowed("bridge sla_timeout has not elapsed yet"),
+                });
+            }
+            rec.state = SagaState::NeedsManualRelay;
+            rec.status_note = Some(
+                "cross-chain executor stalled past sla_timeout; manual retry or execution required"
+                    .to_owned(),
+            );
+            rec.updated_at_unix_secs = now_unix_secs;
+            Ok(())
+        })
+    }
+
+    /// Explicitly marks an unreserved saga as [`SagaState::NeedsManualRelay`] (e.g., when
+    /// `ArrivalVerifier` observes Chainlink CCIP `OffRamp` `ExecutionStateChanged(state=3 FAILURE)`
+    /// or CCTP v2 stall).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::IllegalSagaTransition`] if credit was already reserved or state is
+    /// terminal.
+    pub fn record_needs_manual_relay(
+        &self,
+        saga_id: B256,
+        reason: impl Into<String>,
+        now_unix_secs: u64,
+    ) -> Result<SagaRecord, BridgeError> {
+        let note = reason.into();
+        self.mutate_saga(saga_id, |rec| {
+            if rec.reserved_receipt_key.is_some() {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: rec.state,
+                    attempted: "record_needs_manual_relay",
+                    detail: Cow::Borrowed("credit already reserved; manual relay not applicable"),
+                });
+            }
+            if !matches!(
+                rec.state,
+                SagaState::SourceConfirmed
+                    | SagaState::DestFillObserved
+                    | SagaState::DestReorged
+                    | SagaState::TimeoutReconcile
+            ) {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: rec.state,
+                    attempted: "record_needs_manual_relay",
+                    detail: Cow::Borrowed("invalid prior state for NeedsManualRelay"),
+                });
+            }
+            rec.state = SagaState::NeedsManualRelay;
+            rec.status_note = Some(note);
+            rec.updated_at_unix_secs = now_unix_secs;
+            Ok(())
+        })
+    }
+
+    /// Transitions `TimeoutReconcile` -> [`SagaState::Refunded`] after RPC-verified canonical
+    /// source-chain refund.
+    ///
+    /// **Enforces TWO critical invariants fail-closed:**
+    /// 1. **CCTP v2 Attestation Honesty**: ALWAYS rejects `BridgeProtocol::CctpV2` with
+    ///    [`BridgeError::ProtocolDoesNotSupportAutomaticRefund`]!
+    /// 2. **`RefundAndReservationExclusive`**: ALWAYS rejects if `reserved_receipt_key.is_some()`
+    ///    or `post_async_spent > 0`!
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::ProtocolDoesNotSupportAutomaticRefund`] or
+    /// [`BridgeError::IllegalSagaTransition`].
+    pub fn record_refunded(
+        &self,
+        saga_id: B256,
+        refund_tx_hash: B256,
+        now_unix_secs: u64,
+    ) -> Result<SagaRecord, BridgeError> {
+        if refund_tx_hash.is_zero() {
+            return Err(BridgeError::IllegalSagaTransition {
+                saga_id,
+                from: SagaState::TimeoutReconcile,
+                attempted: "record_refunded",
+                detail: Cow::Borrowed("refund_tx_hash must be non-zero"),
+            });
+        }
+        self.mutate_saga(saga_id, |rec| {
+            if rec.protocol == BridgeProtocol::CctpV2 {
+                return Err(BridgeError::ProtocolDoesNotSupportAutomaticRefund(
+                    BridgeProtocol::CctpV2,
+                ));
+            }
+            if !rec.protocol.supports_automatic_source_refund() {
+                return Err(BridgeError::ProtocolDoesNotSupportAutomaticRefund(
+                    rec.protocol,
+                ));
+            }
+            if rec.reserved_receipt_key.is_some() || !rec.post_async_spent.is_zero() {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: rec.state,
+                    attempted: "record_refunded",
+                    detail: Cow::Borrowed(
+                        "RefundAndReservationExclusive violated: saga already reserved or spent credit",
+                    ),
+                });
+            }
+            if rec.state != SagaState::TimeoutReconcile {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: rec.state,
+                    attempted: "record_refunded",
+                    detail: Cow::Borrowed("record_refunded requires TimeoutReconcile state"),
+                });
+            }
+            rec.state = SagaState::Refunded;
+            rec.refund_tx_hash = Some(refund_tx_hash);
+            rec.updated_at_unix_secs = now_unix_secs;
+            Ok(())
+        })
+    }
+
+    /// Binds an exact post-async operator approval `(post_exec_id, spend_amt, expires_at)` to a
+    /// reserved saga (`CreditReserved` | `RecoverableCustodyHold` ->
+    /// [`SagaState::PostAsyncApproved`]) and returns an authenticated [`BoundaryProofEnvelope`]
+    /// whose BLAKE3 digest matches `hpm-exec::BoundaryReservationProof` 1:1.
+    ///
+    /// Enforces `NoUnreservedSpend` (verifying ownership inside global `receipt_res` and `0 <
+    /// spend_amt <= verified_delivered_amount`) and live expiry (`now < expires_at`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::InsufficientDeliveredCredit`], [`BridgeError::ApprovalInvalid`], or
+    /// [`BridgeError::IllegalSagaTransition`].
+    pub fn approve_post_async(
+        &self,
+        req: ApprovePostAsyncRequest,
+    ) -> Result<BoundaryProofEnvelope, BridgeError> {
+        validate_approve_post_async_request(&req)?;
+
+        let write_txn = self.begin_immediate_write()?;
+        let proof = {
+            let mut sagas = write_txn
+                .open_table(BRIDGE_SAGAS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+            let receipt_res = write_txn
+                .open_table(RECEIPT_RES_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open receipt_res failed: {e}")))?;
+            let mut claims = write_txn
+                .open_table(SUBMISSION_CLAIMS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
+
+            let mut saga = load_saga_from_table(&sagas, req.saga_id)?;
+            if saga.needs_reverification() || !saga.source_receipt_verified {
+                return Err(BridgeError::LegacySagaNeedsReverification {
+                    saga_id: req.saga_id,
+                });
+            }
+            if !matches!(
+                saga.state,
+                SagaState::CreditReserved | SagaState::RecoverableCustodyHold
+            ) {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id: req.saga_id,
+                    from: saga.state,
+                    attempted: "approve_post_async",
+                    detail: Cow::Borrowed(
+                        "approve_post_async requires CreditReserved or RecoverableCustodyHold",
+                    ),
+                });
+            }
+            ensure_no_unexpired_submission_claim(
+                &mut claims,
+                req.saga_id,
+                saga.state,
+                "approve_post_async",
+                req.now_unix_secs,
+            )?;
+            let Some(receipt_key) = saga.reserved_receipt_key else {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id: req.saga_id,
+                    from: saga.state,
+                    attempted: "approve_post_async",
+                    detail: Cow::Borrowed("NoUnreservedSpend: saga holds no reserved receipt"),
+                });
+            };
+            verify_global_receipt_ownership(&receipt_res, receipt_key, req.saga_id)?;
+
+            if req.spend_amt > saga.verified_delivered_amount {
+                return Err(BridgeError::InsufficientDeliveredCredit {
+                    saga_id: req.saga_id,
+                    requested_spend: req.spend_amt,
+                    verified_delivered: saga.verified_delivered_amount,
+                });
+            }
+
+            let next_ver = saga
+                .post_async_approval_version
+                .checked_add(1)
+                .ok_or_else(|| BridgeError::Storage("approval version overflow".to_owned()))?;
+            saga.post_async_approval_version = next_ver;
+            saga.post_async_approval = Some(PostAsyncApprovalRecord {
+                version: next_ver,
+                exec_id: req.post_exec_id,
+                spend_amt: req.spend_amt,
+                expires_at_unix_secs: req.expires_at_unix_secs,
+                approved_at_unix_secs: req.now_unix_secs,
+            });
+            saga.state = SagaState::PostAsyncApproved;
+            saga.updated_at_unix_secs = req.now_unix_secs;
+
+            let dst_block_hash = saga.dst_block_hash.ok_or_else(|| {
+                BridgeError::Storage("CreditReserved saga missing dst_block_hash".to_owned())
+            })?;
+            let dst_block_number = saga.dst_block_number.ok_or_else(|| {
+                BridgeError::Storage("CreditReserved saga missing dst_block_number".to_owned())
+            })?;
+
+            let saga_bytes = serialize_json(&saga)?;
+            sagas
+                .insert(&req.saga_id.0, saga_bytes.as_slice())
+                .map_err(|e| BridgeError::Storage(format!("bridge_sagas insert failed: {e}")))?;
+
+            build_authenticated_boundary_envelope(
+                &saga,
+                receipt_key,
+                req.post_exec_id,
+                req.spend_amt,
+                req.spend_amt,
+                next_ver,
+                req.expires_at_unix_secs,
+                req.now_unix_secs,
+                dst_block_hash,
+                dst_block_number,
+            )
+        };
+
+        commit_write(write_txn)?;
+        Ok(proof)
+    }
+
+    /// Reads the live durable `redb` `bridge_sagas` AND `receipt_res` tables inside a single read
+    /// transaction to prove that `saga_id` is STILL actively [`SagaState::PostAsyncApproved`],
+    /// holds exclusive `receipt_res` ownership (`claim_count == 1`), has an unexpired active
+    /// approval matching `(expected_boundary, expected_exec_id, actual_bundle_spend)`, and has NOT
+    /// been spent, held, or refunded (`B1` / `FC-07`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] if the saga is missing, not `PostAsyncApproved`, expired, spent,
+    /// mismatched, or lacks global `receipt_res` ownership.
+    pub fn verify_live_post_async_saga(
+        &self,
+        saga_id: B256,
+        expected_boundary: BoundaryId,
+        expected_exec_id: ExecutionId,
+        actual_bundle_spend: U256,
+        now_unix_secs: u64,
+    ) -> Result<BoundaryProofEnvelope, BridgeError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| BridgeError::Storage(format!("begin_read failed: {e}")))?;
+        let sagas = read_txn
+            .open_table(BRIDGE_SAGAS_TABLE)
+            .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+        let receipt_res = read_txn
+            .open_table(RECEIPT_RES_TABLE)
+            .map_err(|e| BridgeError::Storage(format!("open receipt_res failed: {e}")))?;
+
+        let Some(guard) = sagas
+            .get(&saga_id.0)
+            .map_err(|e| BridgeError::Storage(format!("bridge_sagas get failed: {e}")))?
+        else {
+            return Err(BridgeError::SagaNotFound(saga_id));
+        };
+        let saga: SagaRecord = serde_json::from_slice(guard.value())
+            .map_err(|e| BridgeError::Storage(format!("corrupt saga record: {e}")))?;
+        build_verified_live_boundary_envelope(
+            &saga,
+            &receipt_res,
+            expected_boundary,
+            expected_exec_id,
+            actual_bundle_spend,
+            now_unix_secs,
+        )
+    }
+
+    /// Locates and live-verifies the unique active [`SagaState::PostAsyncApproved`] saga owning
+    /// `boundary_id` directly from `redb` (`B1` — never trusts detached caller envelopes!).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] if zero or multiple `PostAsyncApproved` sagas match `boundary_id`,
+    /// or if live approval/spend/ownership validation fails.
+    pub fn verify_live_post_async_boundary(
+        &self,
+        boundary_id: BoundaryId,
+        expected_exec_id: ExecutionId,
+        actual_bundle_spend: U256,
+        now_unix_secs: u64,
+    ) -> Result<BoundaryProofEnvelope, BridgeError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| BridgeError::Storage(format!("begin_read failed: {e}")))?;
+        let sagas = read_txn
+            .open_table(BRIDGE_SAGAS_TABLE)
+            .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+        let receipt_res = read_txn
+            .open_table(RECEIPT_RES_TABLE)
+            .map_err(|e| BridgeError::Storage(format!("open receipt_res failed: {e}")))?;
+
+        let mut matched: Option<SagaRecord> = None;
+        let iter = sagas
+            .iter()
+            .map_err(|e| BridgeError::Storage(format!("bridge_sagas iter failed: {e}")))?;
+        for row in iter {
+            let (_k, v) = row
+                .map_err(|e| BridgeError::Storage(format!("bridge_sagas iter row failed: {e}")))?;
+            let saga: SagaRecord = serde_json::from_slice(v.value())
+                .map_err(|e| BridgeError::Storage(format!("corrupt saga record: {e}")))?;
+            if saga.boundary_id == boundary_id && saga.state == SagaState::PostAsyncApproved {
+                if matched.is_some() {
+                    return Err(BridgeError::ApprovalInvalid {
+                        saga_id: saga.saga_id,
+                        detail: Cow::Borrowed(
+                            "multiple live PostAsyncApproved sagas found for same boundary_id",
+                        ),
+                    });
+                }
+                matched = Some(saga);
+            }
+        }
+
+        let Some(saga) = matched else {
+            return Err(BridgeError::ApprovalInvalid {
+                saga_id: B256::ZERO,
+                detail: Cow::Borrowed(
+                    "no live PostAsyncApproved saga found in store for required boundary_id",
+                ),
+            });
+        };
+
+        build_verified_live_boundary_envelope(
+            &saga,
+            &receipt_res,
+            boundary_id,
+            expected_exec_id,
+            actual_bundle_spend,
+            now_unix_secs,
+        )
+    }
+
+    /// Atomically acquires an exclusive, non-`Clone` linear [`BoundarySubmissionClaim`] inside
+    /// `redb` `submission_claims` strictly from a REVM-sealed
+    /// [`hpm_sim::CertifiedWaveSpendAttestation`] (`Durability::Immediate`, `R3-B2`, `R3-M1`).
+    ///
+    /// Accepts ZERO caller-supplied debit amount, outcome digest, sender, or envelope count —
+    /// EVERY field is read from the sealed `hpm-sim` attestation after
+    /// `attestation.verify_integrity()`. Rejects any concurrent acquisition while an unexpired
+    /// claim is already in flight so ONLY ONE exclusive linear handle ever exists per active saga
+    /// approval!
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] on tampered attestation, mismatched `asset/chain/exec_id/spend`,
+    /// missing/ambiguous/expired/legacy/held saga, or an already in-flight submission claim.
+    pub fn acquire_submission_claim(
+        &self,
+        boundary_id: BoundaryId,
+        attestation: &CertifiedWaveSpendAttestation,
+        now_unix_secs: u64,
+    ) -> Result<BoundarySubmissionClaim, BridgeError> {
+        if !attestation.verify_integrity()
+            || attestation.execution_id().0.is_zero()
+            || attestation.simulation_outcome_digest().is_zero()
+            || attestation.expected_sender().is_zero()
+            || attestation.total_bundle_txs() == 0
+        {
+            return Err(BridgeError::ApprovalInvalid {
+                saga_id: B256::ZERO,
+                detail: Cow::Borrowed(
+                    "invalid or tampered CertifiedWaveSpendAttestation for submission claim",
+                ),
+            });
+        }
+
+        let write_txn = self.begin_immediate_write()?;
+        let claim = {
+            let sagas = write_txn
+                .open_table(BRIDGE_SAGAS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+            let receipt_res = write_txn
+                .open_table(RECEIPT_RES_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open receipt_res failed: {e}")))?;
+            let mut claims = write_txn
+                .open_table(SUBMISSION_CLAIMS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
+
+            let saga = find_unique_approved_saga_for_boundary(&sagas, boundary_id)?;
+            if let Some(existing) = load_optional_submission_claim(&claims, saga.saga_id)? {
+                if !existing.bound_tx_hashes.is_empty() {
+                    return Err(BridgeError::IllegalSagaTransition {
+                        saga_id: saga.saga_id,
+                        from: saga.state,
+                        attempted: "acquire_submission_claim",
+                        detail: Cow::Borrowed(
+                            "a bound submission claim with signed destination tx hashes is already persisted for this saga; settle on-chain txs first",
+                        ),
+                    });
+                }
+                if now_unix_secs < existing.approval_expires_at_unix_secs {
+                    return Err(BridgeError::IllegalSagaTransition {
+                        saga_id: saga.saga_id,
+                        from: saga.state,
+                        attempted: "acquire_submission_claim",
+                        detail: Cow::Borrowed(
+                            "an unexpired exclusive submission claim is already in flight for this saga",
+                        ),
+                    });
+                }
+            }
+            let record = build_validated_submission_claim(
+                &saga,
+                &receipt_res,
+                boundary_id,
+                attestation,
+                now_unix_secs,
+            )?;
+
+            let claim_bytes = serialize_json(&record)?;
+            claims
+                .insert(&saga.saga_id.0, claim_bytes.as_slice())
+                .map_err(|e| {
+                    BridgeError::Storage(format!("submission_claims insert failed: {e}"))
+                })?;
+            BoundarySubmissionClaim { inner: record }
+        };
+        commit_write(write_txn)?;
+        Ok(claim)
+    }
+
+    /// Durably authenticates and binds the exact signed EIP-1559 destination envelopes
+    /// (`0..total_bundle_txs`) onto the active `submission_claims` row using the owned linear
+    /// [`BoundarySubmissionClaim`] (`R3-M1`, `R4-M1`).
+    ///
+    /// Before persisting a single hash, verifies:
+    /// 1. `bundle.validate_sealed_invariants()`, `bundle.compute_execution_id() == claim.reserved_for_execution_id()`,
+    ///    `bundle.chain == claim.dst_asset().chain`, `bundle.sender == claim.expected_sender()`,
+    ///    `bundle.transactions_digest() == claim.sealed_bundle_digest()`, and
+    ///    `signed_raw_txs.len() == bundle.transactions.len() == claim.total_bundle_txs()`.
+    /// 2. For EVERY index `i`, decodes `Signed<TxEip1559>` via EIP-2718 (rejecting trailing bytes),
+    ///    ECDSA-recovers `signer == bundle.sender`, verifies 1:1 parity on `(chain_id, nonce, to,
+    ///    value, input, gas_limit, max_fee_per_gas, max_priority_fee_per_gas, empty access_list)`
+    ///    against `bundle.transactions[i]`, and derives `keccak256(&signed_raw_txs[i])`.
+    ///
+    /// Bind-once semantics: once bound, `release_submission_claim` refuses release and
+    /// [`Self::verify_and_commit_post_async_settled`] verifies EVERY hash directly from this row!
+    /// Re-binding the exact identical authenticated hash vector (crash retry) is idempotent; binding
+    /// any different envelope set fails closed!
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] if `bundle` or any signed wire envelope fails cryptographic
+    /// authentication, the saga left `PostAsyncApproved`, the claim expired/mismatched, or a
+    /// different envelope set was already bound.
+    pub fn bind_submission_claim_envelopes(
+        &self,
+        claim: &BoundarySubmissionClaim,
+        bundle: &LoweredBundle,
+        signed_raw_txs: &[Vec<u8>],
+        now_unix_secs: u64,
+    ) -> Result<(), BridgeError> {
+        self.bind_submission_claims_envelopes_atomic(
+            &[claim],
+            bundle,
+            signed_raw_txs,
+            now_unix_secs,
+        )
+    }
+
+    /// Atomically authenticates and binds signed EIP-1559 destination envelopes onto ALL
+    /// `claims_to_bind` in a **single `redb` ACID write transaction** (`R6-M2`).
+    ///
+    /// Authenticates `(bundle, signed_raw_txs)` ONCE (sealed invariants, EIP-2718 decode, `k256`
+    /// ECDSA recovery, 1:1 field parity), validates EVERY saga/claim in `claims_to_bind` BEFORE
+    /// writing ANY row (aborting with ZERO partial mutations if any boundary fails), then persists
+    /// `bound_tx_hashes` and `envelopes_authenticated = true` for all boundaries atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] if `bundle`/envelopes fail cryptographic authentication, duplicate
+    /// `saga_id`s are supplied, or ANY claim/saga in the batch is absent, expired, mismatched,
+    /// non-`PostAsyncApproved`, or already bound to a different hash set.
+    pub fn bind_submission_claims_envelopes_atomic(
+        &self,
+        claims_to_bind: &[&BoundarySubmissionClaim],
+        bundle: &LoweredBundle,
+        signed_raw_txs: &[Vec<u8>],
+        now_unix_secs: u64,
+    ) -> Result<(), BridgeError> {
+        let Some(&first_claim) = claims_to_bind.first() else {
+            return Ok(());
+        };
+        let auth = authenticate_bundle_signed_envelopes_once(
+            first_claim.saga_id(),
+            bundle,
+            signed_raw_txs,
+        )?;
+        validate_unique_claim_batch_against_bundle(claims_to_bind, &auth)?;
+
+        let write_txn = self.begin_immediate_write()?;
+        let pending_writes = {
+            let sagas = write_txn
+                .open_table(BRIDGE_SAGAS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+            let receipt_res = write_txn
+                .open_table(RECEIPT_RES_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open receipt_res failed: {e}")))?;
+            let mut claims = write_txn
+                .open_table(SUBMISSION_CLAIMS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
+
+            let mut staged: Vec<(B256, Vec<u8>)> = Vec::with_capacity(claims_to_bind.len());
+            for &claim in claims_to_bind {
+                let saga_id = claim.saga_id();
+                let saga = load_saga_from_table(&sagas, saga_id)?;
+                let Some(mut stored) = load_optional_submission_claim(&claims, saga_id)? else {
+                    return Err(BridgeError::ApprovalInvalid {
+                        saga_id,
+                        detail: Cow::Borrowed("no active submission claim found in store to bind"),
+                    });
+                };
+                validate_active_submission_claim(
+                    &saga,
+                    &receipt_res,
+                    &stored,
+                    claim.claim_id(),
+                    claim.boundary_id(),
+                    claim.reserved_for_execution_id(),
+                    now_unix_secs,
+                )?;
+                validate_claim_record_matches_auth(&stored, &auth)?;
+                if let Some(bytes) = stage_bound_claim_update(&mut stored, &auth.tx_hashes)? {
+                    staged.push((saga_id, bytes));
+                }
+            }
+            for (saga_id, bytes) in &staged {
+                claims.insert(&saga_id.0, bytes.as_slice()).map_err(|e| {
+                    BridgeError::Storage(format!("submission_claims bind insert failed: {e}"))
+                })?;
+            }
+            !staged.is_empty()
+        };
+        if pending_writes {
+            commit_write(write_txn)?;
+        }
+        Ok(())
+    }
+
+    /// Crash-recovery counterpart to [`Self::bind_submission_claim_envelopes`] (`R5-M1`).
+    ///
+    /// Used when a process crashes AFTER committing `ExecutionJournal` pending rows and BEFORE
+    /// binding the persisted `submission_claims` row, dropping the in-memory linear
+    /// [`BoundarySubmissionClaim`] handle. Delegates to
+    /// [`Self::bind_persisted_claims_envelopes_for_recovery_atomic`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] if the claim is absent, expired, mismatched, already bound, the
+    /// saga left `PostAsyncApproved`, or ANY signed wire envelope fails cryptographic
+    /// authentication against the persisted claim.
+    pub fn bind_persisted_claim_envelopes_for_recovery(
+        &self,
+        saga_id: B256,
+        claim_id: B256,
+        bundle: &LoweredBundle,
+        signed_raw_txs: &[Vec<u8>],
+        now_unix_secs: u64,
+    ) -> Result<(), BridgeError> {
+        self.bind_persisted_claims_envelopes_for_recovery_atomic(
+            &[(saga_id, claim_id)],
+            bundle,
+            signed_raw_txs,
+            now_unix_secs,
+        )
+    }
+
+    /// Atomically authenticates and binds persisted crash-recovery submission claims
+    /// (`(saga_id, claim_id)` pairs) across ALL required boundaries in **one single `redb` ACID
+    /// write transaction** (`R5-M1`, `R6-M2`).
+    ///
+    /// Validates `(bundle, signed_raw_txs)` ONCE, verifies EVERY `(saga_id, claim_id)` is live,
+    /// unexpired, `PostAsyncApproved`, and matches the authenticated bundle BEFORE writing ANY row:
+    /// - Unbound claims (`bound_tx_hashes.is_empty()`) are staged with `bound_tx_hashes` and
+    ///   `envelopes_authenticated = true`.
+    /// - Already-bound claims (`!bound_tx_hashes.is_empty()`) MUST ALREADY have
+    ///   `envelopes_authenticated == true` AND `bound_tx_hashes == authenticated_hashes` — if ANY
+    ///   already-bound claim in the batch is unauthenticated or bound to a different signature set,
+    ///   the entire single write transaction aborts leaving EVERY unbound boundary 100% untouched!
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] if `bundle`/envelopes fail cryptographic authentication, duplicate
+    /// `saga_id`s are supplied, or ANY persisted claim is absent, expired, mismatched,
+    /// unauthenticated/conflictingly bound, or no longer `PostAsyncApproved`.
+    pub fn bind_persisted_claims_envelopes_for_recovery_atomic(
+        &self,
+        refs: &[(B256, B256)],
+        bundle: &LoweredBundle,
+        signed_raw_txs: &[Vec<u8>],
+        now_unix_secs: u64,
+    ) -> Result<(), BridgeError> {
+        let Some(&(first_saga_id, _)) = refs.first() else {
+            return Ok(());
+        };
+        let mut seen: BTreeSet<B256> = BTreeSet::new();
+        for &(saga_id, _) in refs {
+            if !seen.insert(saga_id) {
+                return Err(BridgeError::ApprovalInvalid {
+                    saga_id,
+                    detail: Cow::Borrowed("duplicate saga_id in atomic recovery claim batch"),
+                });
+            }
+        }
+        let auth =
+            authenticate_bundle_signed_envelopes_once(first_saga_id, bundle, signed_raw_txs)?;
+
+        let write_txn = self.begin_immediate_write()?;
+        let has_writes = {
+            let sagas = write_txn
+                .open_table(BRIDGE_SAGAS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+            let receipt_res = write_txn
+                .open_table(RECEIPT_RES_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open receipt_res failed: {e}")))?;
+            let mut claims = write_txn
+                .open_table(SUBMISSION_CLAIMS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
+
+            let mut staged: Vec<(B256, Vec<u8>)> = Vec::with_capacity(refs.len());
+            for &(saga_id, claim_id) in refs {
+                let saga = load_saga_from_table(&sagas, saga_id)?;
+                let Some(mut stored) = load_optional_submission_claim(&claims, saga_id)? else {
+                    return Err(BridgeError::ApprovalInvalid {
+                        saga_id,
+                        detail: Cow::Borrowed(
+                            "no persisted submission claim found in store for crash recovery",
+                        ),
+                    });
+                };
+                validate_active_submission_claim(
+                    &saga,
+                    &receipt_res,
+                    &stored,
+                    claim_id,
+                    stored.boundary_id,
+                    stored.exec_id,
+                    now_unix_secs,
+                )?;
+                validate_claim_record_matches_auth(&stored, &auth)?;
+                if stored.bound_tx_hashes.is_empty() {
+                    stored.bound_tx_hashes = Vec::from(auth.tx_hashes.as_slice());
+                    stored.envelopes_authenticated = true;
+                    staged.push((saga_id, serialize_json(&stored)?));
+                } else if !stored.envelopes_authenticated
+                    || stored.bound_tx_hashes.as_slice() != auth.tx_hashes.as_slice()
+                {
+                    return Err(BridgeError::ApprovalInvalid {
+                        saga_id,
+                        detail: Cow::Borrowed(
+                            "already-bound persisted claim in recovery batch is unauthenticated or disagrees with signed envelope hashes",
+                        ),
+                    });
+                }
+            }
+            for (saga_id, bytes) in &staged {
+                claims.insert(&saga_id.0, bytes.as_slice()).map_err(|e| {
+                    BridgeError::Storage(format!(
+                        "submission_claims recovery bind insert failed: {e}"
+                    ))
+                })?;
+            }
+            !staged.is_empty()
+        };
+        if has_writes {
+            commit_write(write_txn)?;
+        }
+        Ok(())
+    }
+
+    /// Atomically binds unbound claims and/or cryptographically reauthenticates legacy pre-`R4-M1`
+    /// already-bound claims across ALL required boundaries of a legacy broadcast backfill in **one
+    /// single `redb` ACID write transaction** (`R5-M2`, `R5-M5`, `R6-M2`).
+    ///
+    /// Unbound claims require live unexpired `PostAsyncApproved` authorization (`now_unix_secs <
+    /// approval_expires_at_unix_secs`); already-bound legacy claims permit post-expiry
+    /// reauthentication strictly when the authenticated envelope hashes match persisted
+    /// `bound_tx_hashes` byte-for-byte. If ANY boundary in `claims_to_bind` fails validation, the
+    /// single write transaction aborts with ZERO partial mutations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] if envelope authentication fails, duplicate `saga_id`s are
+    /// supplied, or ANY claim/saga in the batch fails live-binding or legacy-reauthentication
+    /// invariants.
+    pub fn bind_or_reauthenticate_legacy_claims_atomic(
+        &self,
+        claims_to_bind: &[&BoundarySubmissionClaim],
+        bundle: &LoweredBundle,
+        signed_raw_txs: &[Vec<u8>],
+        now_unix_secs: u64,
+    ) -> Result<(), BridgeError> {
+        let Some(&first_claim) = claims_to_bind.first() else {
+            return Ok(());
+        };
+        let auth = authenticate_bundle_signed_envelopes_once(
+            first_claim.saga_id(),
+            bundle,
+            signed_raw_txs,
+        )?;
+        validate_unique_claim_batch_against_bundle(claims_to_bind, &auth)?;
+
+        let write_txn = self.begin_immediate_write()?;
+        let pending_writes = {
+            let sagas = write_txn
+                .open_table(BRIDGE_SAGAS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+            let receipt_res = write_txn
+                .open_table(RECEIPT_RES_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open receipt_res failed: {e}")))?;
+            let mut claims = write_txn
+                .open_table(SUBMISSION_CLAIMS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
+
+            let mut staged: Vec<(B256, Vec<u8>)> = Vec::with_capacity(claims_to_bind.len());
+            for &claim in claims_to_bind {
+                let saga_id = claim.saga_id();
+                let saga = load_saga_from_table(&sagas, saga_id)?;
+                let Some(mut stored) = load_optional_submission_claim(&claims, saga_id)? else {
+                    return Err(BridgeError::ApprovalInvalid {
+                        saga_id,
+                        detail: Cow::Borrowed(
+                            "no active submission claim found in store for legacy backfill",
+                        ),
+                    });
+                };
+                if stored.bound_tx_hashes.is_empty() {
+                    validate_active_submission_claim(
+                        &saga,
+                        &receipt_res,
+                        &stored,
+                        claim.claim_id(),
+                        claim.boundary_id(),
+                        claim.reserved_for_execution_id(),
+                        now_unix_secs,
+                    )?;
+                    validate_claim_record_matches_auth(&stored, &auth)?;
+                    stored.bound_tx_hashes = Vec::from(auth.tx_hashes.as_slice());
+                    stored.envelopes_authenticated = true;
+                    staged.push((saga_id, serialize_json(&stored)?));
+                } else {
+                    let mut validated = validate_legacy_reauth_claim_record(
+                        &saga,
+                        &receipt_res,
+                        &claims,
+                        claim.claim_id(),
+                    )?;
+                    validate_claim_record_matches_auth(&validated, &auth)?;
+                    if validated.bound_tx_hashes != auth.tx_hashes {
+                        return Err(BridgeError::ApprovalInvalid {
+                            saga_id,
+                            detail: Cow::Borrowed(
+                                "authenticated signed envelopes disagree with persisted legacy bound_tx_hashes",
+                            ),
+                        });
+                    }
+                    if !validated.envelopes_authenticated {
+                        validated.envelopes_authenticated = true;
+                        staged.push((saga_id, serialize_json(&validated)?));
+                    }
+                }
+            }
+            for (saga_id, bytes) in &staged {
+                claims.insert(&saga_id.0, bytes.as_slice()).map_err(|e| {
+                    BridgeError::Storage(format!(
+                        "submission_claims legacy bind insert failed: {e}"
+                    ))
+                })?;
+            }
+            !staged.is_empty()
+        };
+        if pending_writes {
+            commit_write(write_txn)?;
+        }
+        Ok(())
+    }
+
+    /// Cryptographically reauthenticates a legacy pre-`R4-M1` (`fb7f43a`) bound
+    /// `submission_claims` row whose `bound_tx_hashes` were persisted without wire-envelope
+    /// verification (`envelopes_authenticated == false`) (`R5-M2`).
+    ///
+    /// Runs full `LoweredBundle` sealed-invariant + `transactions_digest()` + EIP-2718
+    /// `Signed<TxEip1559>` + `k256` ECDSA recovery + 1:1 field parity across all
+    /// `0..total_bundle_txs` envelopes and requires the computed hashes to match the persisted
+    /// `bound_tx_hashes` byte-for-byte before setting `envelopes_authenticated = true`.
+    /// Permitted even after `approval_expires_at_unix_secs` for already-bound legacy transactions
+    /// so confirmed on-chain txs can complete settlement cleanly after reauthentication!
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] if the saga needs source reverification, is not unsettled
+    /// `PostAsyncApproved`, the claim is absent/unbound/mismatched, or ANY signed envelope fails
+    /// cryptographic authentication or disagrees with persisted `bound_tx_hashes`.
+    pub fn reauthenticate_legacy_claim_envelopes(
+        &self,
+        saga_id: B256,
+        claim_id: B256,
+        bundle: &LoweredBundle,
+        signed_raw_txs: &[Vec<u8>],
+    ) -> Result<(), BridgeError> {
+        let write_txn = self.begin_immediate_write()?;
+        let should_commit = {
+            let sagas = write_txn
+                .open_table(BRIDGE_SAGAS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+            let receipt_res = write_txn
+                .open_table(RECEIPT_RES_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open receipt_res failed: {e}")))?;
+            let mut claims = write_txn
+                .open_table(SUBMISSION_CLAIMS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
+
+            let saga = load_saga_from_table(&sagas, saga_id)?;
+            let mut stored =
+                validate_legacy_reauth_claim_record(&saga, &receipt_res, &claims, claim_id)?;
+            let authenticated_hashes =
+                authenticate_signed_bundle_envelopes_for_record(&stored, bundle, signed_raw_txs)?;
+            if authenticated_hashes != stored.bound_tx_hashes {
+                return Err(BridgeError::ApprovalInvalid {
+                    saga_id,
+                    detail: Cow::Borrowed(
+                        "authenticated signed envelopes disagree with persisted legacy bound_tx_hashes",
+                    ),
+                });
+            }
+            if stored.envelopes_authenticated {
+                false
+            } else {
+                stored.envelopes_authenticated = true;
+                let bytes = serialize_json(&stored)?;
+                claims.insert(&saga_id.0, bytes.as_slice()).map_err(|e| {
+                    BridgeError::Storage(format!(
+                        "submission_claims reauthentication insert failed: {e}"
+                    ))
+                })?;
+                true
+            }
+        };
+        if should_commit {
+            commit_write(write_txn)?;
+        }
+        Ok(())
+    }
+
+    /// Reads `bridge_sagas`, `receipt_res`, AND `submission_claims` inside a single `redb` read
+    /// transaction to prove that `claim_id` is STILL active, unexpired, owned by `saga_id` in
+    /// [`SagaState::PostAsyncApproved`], and backed by exclusive `receipt_res` ownership (`R3-B1`,
+    /// `R3-B2`).
+    ///
+    /// Returns a read-only [`ActiveSubmissionClaimRecord`] snapshot (NEVER minting a second
+    /// releasable linear [`BoundarySubmissionClaim`] handle!).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] if the claim is absent/revoked/expired/mismatched or if the saga
+    /// transitioned out of `PostAsyncApproved` (e.g., `RecoverableCustodyHold` or `Settled`).
+    pub fn verify_active_submission_claim(
+        &self,
+        claim_id: B256,
+        saga_id: B256,
+        expected_boundary: BoundaryId,
+        expected_exec_id: ExecutionId,
+        now_unix_secs: u64,
+    ) -> Result<ActiveSubmissionClaimRecord, BridgeError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| BridgeError::Storage(format!("begin_read failed: {e}")))?;
+        let sagas = read_txn
+            .open_table(BRIDGE_SAGAS_TABLE)
+            .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+        let receipt_res = read_txn
+            .open_table(RECEIPT_RES_TABLE)
+            .map_err(|e| BridgeError::Storage(format!("open receipt_res failed: {e}")))?;
+        let claims = read_txn
+            .open_table(SUBMISSION_CLAIMS_TABLE)
+            .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
+
+        let Some(saga_guard) = sagas
+            .get(&saga_id.0)
+            .map_err(|e| BridgeError::Storage(format!("bridge_sagas get failed: {e}")))?
+        else {
+            return Err(BridgeError::SagaNotFound(saga_id));
+        };
+        let saga: SagaRecord = serde_json::from_slice(saga_guard.value())
+            .map_err(|e| BridgeError::Storage(format!("corrupt saga record: {e}")))?;
+
+        let Some(claim_guard) = claims
+            .get(&saga_id.0)
+            .map_err(|e| BridgeError::Storage(format!("submission_claims get failed: {e}")))?
+        else {
+            return Err(BridgeError::ApprovalInvalid {
+                saga_id,
+                detail: Cow::Borrowed("no active submission claim found in store for saga"),
+            });
+        };
+        let claim: ActiveSubmissionClaimRecord = serde_json::from_slice(claim_guard.value())
+            .map_err(|e| BridgeError::Storage(format!("corrupt submission_claims record: {e}")))?;
+
+        validate_active_submission_claim(
+            &saga,
+            &receipt_res,
+            &claim,
+            claim_id,
+            expected_boundary,
+            expected_exec_id,
+            now_unix_secs,
+        )?;
+        Ok(claim)
+    }
+
+    /// Consumes the owned linear [`BoundarySubmissionClaim`] handle and releases it ONLY IF no
+    /// signed destination transaction hashes have been bound for broadcast yet (`R3-B2`).
+    ///
+    /// Prevents any parallel retry or unrelated caller from releasing an in-flight submission's
+    /// claim: once [`Self::bind_submission_claim_envelopes`] has succeeded, release is REFUSED
+    /// fail-closed!
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::IllegalSagaTransition`] if `bound_tx_hashes` is already non-empty,
+    /// or [`BridgeError::Storage`] on `redb` write failure.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "linear ownership: release consumes the exclusive BoundarySubmissionClaim handle by value"
+    )]
+    pub fn release_submission_claim(
+        &self,
+        claim: BoundarySubmissionClaim,
+    ) -> Result<(), BridgeError> {
+        let saga_id = claim.saga_id();
+        let claim_id = claim.claim_id();
+        let write_txn = self.begin_immediate_write()?;
+        {
+            let mut claims = write_txn
+                .open_table(SUBMISSION_CLAIMS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
+            if let Some(existing) = load_optional_submission_claim(&claims, saga_id)?
+                && existing.claim_id == claim_id
+            {
+                if !existing.bound_tx_hashes.is_empty() {
+                    return Err(BridgeError::IllegalSagaTransition {
+                        saga_id,
+                        from: SagaState::PostAsyncApproved,
+                        attempted: "release_submission_claim",
+                        detail: Cow::Borrowed(
+                            "cannot release submission claim after signed transaction hashes have been bound for broadcast",
+                        ),
+                    });
+                }
+                let _ = claims.remove(&saga_id.0).map_err(|e| {
+                    BridgeError::Storage(format!("submission_claims remove failed: {e}"))
+                })?;
+            }
+        }
+        commit_write(write_txn)
+    }
+
+    /// Loads the currently persisted [`ActiveSubmissionClaimRecord`] for `saga_id`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::Storage`] on read or deserialization failure.
+    pub fn load_active_submission_claim(
+        &self,
+        saga_id: B256,
+    ) -> Result<Option<ActiveSubmissionClaimRecord>, BridgeError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| BridgeError::Storage(format!("begin_read failed: {e}")))?;
+        let claims = read_txn
+            .open_table(SUBMISSION_CLAIMS_TABLE)
+            .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
+        let Some(guard) = claims
+            .get(&saga_id.0)
+            .map_err(|e| BridgeError::Storage(format!("submission_claims get failed: {e}")))?
+        else {
+            return Ok(None);
+        };
+        let rec = serde_json::from_slice(guard.value())
+            .map_err(|e| BridgeError::Storage(format!("corrupt submission_claims record: {e}")))?;
+        Ok(Some(rec))
+    }
+
+    /// Transitions `CreditReserved` or `PostAsyncApproved` -> [`SagaState::RecoverableCustodyHold`]
+    /// when operator withholds approval or approval expires (`CrossChainSaga.tla`
+    /// `EnterRecoverableCustodyHold`).
+    ///
+    /// Serialized atomically against `submission_claims` (`R2-B2`): while an unexpired
+    /// [`BoundarySubmissionClaim`] is actively in flight (`now_unix_secs <
+    /// claim.approval_expires_at_unix_secs`), custody hold is REJECTED fail-closed so an async hold
+    /// can NEVER race between claim acquisition and `eth_sendRawTransaction`! Once expired, the
+    /// expired claim is cleared and funds remain safely resumable in `RecoverableCustodyHold`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::IllegalSagaTransition`] if not in `CreditReserved` /
+    /// `PostAsyncApproved`, or if an unexpired submission claim is actively in flight.
+    pub fn enter_recoverable_custody_hold(
+        &self,
+        saga_id: B256,
+        reason: impl Into<String>,
+        now_unix_secs: u64,
+    ) -> Result<SagaRecord, BridgeError> {
+        let note = reason.into();
+        let write_txn = self.begin_immediate_write()?;
+        let updated = {
+            let mut sagas = write_txn
+                .open_table(BRIDGE_SAGAS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+            let mut claims = write_txn
+                .open_table(SUBMISSION_CLAIMS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
+
+            let mut rec = load_saga_from_table(&sagas, saga_id)?;
+            if !matches!(
+                rec.state,
+                SagaState::CreditReserved | SagaState::PostAsyncApproved
+            ) {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: rec.state,
+                    attempted: "enter_recoverable_custody_hold",
+                    detail: Cow::Borrowed(
+                        "RecoverableCustodyHold requires CreditReserved or PostAsyncApproved",
+                    ),
+                });
+            }
+            ensure_no_unexpired_submission_claim(
+                &mut claims,
+                saga_id,
+                rec.state,
+                "enter_recoverable_custody_hold",
+                now_unix_secs,
+            )?;
+
+            rec.state = SagaState::RecoverableCustodyHold;
+            rec.status_note = Some(note);
+            rec.updated_at_unix_secs = now_unix_secs;
+            let bytes = serialize_json(&rec)?;
+            sagas
+                .insert(&saga_id.0, bytes.as_slice())
+                .map_err(|e| BridgeError::Storage(format!("bridge_sagas insert failed: {e}")))?;
+            rec
+        };
+        commit_write(write_txn)?;
+        Ok(updated)
+    }
+
+    /// Verifies EVERY persisted destination transaction hash (`0..total_bundle_txs`) stored inside
+    /// `submission_claims[saga_id]` directly against live canonical RPC receipts (`status == 1`,
+    /// `receipt.from == expected_sender`, `block_number >= saga.dst_block_number`, and
+    /// `erpc.verify_header_canonical`), derives the settled spend strictly from the store's active
+    /// `PostAsyncApprovalRecord` + `ActiveSubmissionClaimRecord` (**ZERO caller-supplied envelope
+    /// count, tx hashes, senders, or spend amounts!**), and atomically transitions
+    /// `PostAsyncApproved` -> [`SagaState::Settled`] while clearing the submission claim (`R3-M1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] if the claim is missing/unbound/mismatched, ANY persisted tx hash is
+    /// missing/pending/reverted/reorged/wrong-sender, precedes the bridge arrival height, or fails
+    /// store invariants.
+    pub async fn verify_and_commit_post_async_settled(
+        &self,
+        saga_id: B256,
+        claim_id: B256,
+        erpc: &ErpcClient,
+        now_unix_secs: u64,
+    ) -> Result<SagaRecord, BridgeError> {
+        // Phase 1: load persisted (dst_chain, arrival_blk, expected_sender, bound_tx_hashes)
+        // strictly from our own `bridge_sagas` + `submission_claims` tables (zero caller inputs!).
+        let pre = self.precheck_settlement_state(saga_id, claim_id)?;
+
+        // Phase 2: independently verify EVERY persisted tx hash (`status == 1`, `from == sender`)!
+        let mut last_tx_hash = B256::ZERO;
+        let mut last_blk_hash = B256::ZERO;
+        let mut max_blk_num = 0u64;
+        for &tx_hash in &pre.bound_tx_hashes {
+            let (receipt, header) =
+                fetch_verified_canonical_receipt(erpc, pre.dst_chain, tx_hash).await?;
+            if receipt.from != pre.expected_sender {
+                return Err(BridgeError::ApprovalInvalid {
+                    saga_id,
+                    detail: Cow::Borrowed(
+                        "destination receipt sender disagrees with REVM-attested expected_sender",
+                    ),
+                });
+            }
+            if header.block_number < pre.arrival_blk {
+                return Err(BridgeError::ApprovalInvalid {
+                    saga_id,
+                    detail: Cow::Borrowed(
+                        "destination receipt block_number precedes bridge arrival block height",
+                    ),
+                });
+            }
+            if header.block_number >= max_blk_num {
+                max_blk_num = header.block_number;
+                last_tx_hash = tx_hash;
+                last_blk_hash = header.block_hash;
+            }
+        }
+
+        // Phase 3: atomically commit `Settled` using store-derived `appr.spend_amt` and delete claim!
+        let write_txn = self.begin_immediate_write()?;
+        let updated = {
+            let mut sagas = write_txn
+                .open_table(BRIDGE_SAGAS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+            let receipt_res = write_txn
+                .open_table(RECEIPT_RES_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open receipt_res failed: {e}")))?;
+            let mut claims = write_txn
+                .open_table(SUBMISSION_CLAIMS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
+
+            let mut saga = load_saga_from_table(&sagas, saga_id)?;
+            let (settled_spend, verified_claim) = validate_settlement_commit_ready(
+                &saga,
+                &receipt_res,
+                &claims,
+                claim_id,
+                max_blk_num,
+            )?;
+            if verified_claim.bound_tx_hashes != pre.bound_tx_hashes
+                || verified_claim.expected_sender != pre.expected_sender
+            {
+                return Err(BridgeError::ApprovalInvalid {
+                    saga_id,
+                    detail: Cow::Borrowed(
+                        "submission claim changed concurrently during settlement receipt verification",
+                    ),
+                });
+            }
+
+            saga.post_async_spent = settled_spend;
+            saga.post_async_tx_hash = Some(last_tx_hash);
+            saga.post_async_block_hash = Some(last_blk_hash);
+            saga.post_async_block_number = Some(max_blk_num);
+            saga.state = SagaState::Settled;
+            saga.updated_at_unix_secs = now_unix_secs;
+
+            let saga_bytes = serialize_json(&saga)?;
+            sagas
+                .insert(&saga_id.0, saga_bytes.as_slice())
+                .map_err(|e| BridgeError::Storage(format!("bridge_sagas insert failed: {e}")))?;
+            let _ = claims.remove(&saga_id.0).map_err(|e| {
+                BridgeError::Storage(format!("submission_claims remove failed: {e}"))
+            })?;
+            saga
+        };
+
+        commit_write(write_txn)?;
+        Ok(updated)
+    }
+
+    fn precheck_settlement_state(
+        &self,
+        saga_id: B256,
+        claim_id: B256,
+    ) -> Result<SettlementPrecheck, BridgeError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| BridgeError::Storage(format!("begin_read failed: {e}")))?;
+        let sagas = read_txn
+            .open_table(BRIDGE_SAGAS_TABLE)
+            .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+        let receipt_res = read_txn
+            .open_table(RECEIPT_RES_TABLE)
+            .map_err(|e| BridgeError::Storage(format!("open receipt_res failed: {e}")))?;
+        let claims = read_txn
+            .open_table(SUBMISSION_CLAIMS_TABLE)
+            .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
+
+        let Some(guard) = sagas
+            .get(&saga_id.0)
+            .map_err(|e| BridgeError::Storage(format!("bridge_sagas get failed: {e}")))?
+        else {
+            return Err(BridgeError::SagaNotFound(saga_id));
+        };
+        let saga: SagaRecord = serde_json::from_slice(guard.value())
+            .map_err(|e| BridgeError::Storage(format!("corrupt saga record: {e}")))?;
+        let arrival_blk = saga.dst_block_number.unwrap_or(0);
+        let (_, claim) =
+            validate_settlement_commit_ready(&saga, &receipt_res, &claims, claim_id, arrival_blk)?;
+        Ok(SettlementPrecheck {
+            dst_chain: saga.dst_chain,
+            arrival_blk,
+            expected_sender: claim.expected_sender,
+            bound_tx_hashes: claim.bound_tx_hashes,
+        })
+    }
+
+    /// Loads a single saga record by `saga_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::Storage`] on read or deserialization failure.
+    pub fn load_saga(&self, saga_id: B256) -> Result<Option<SagaRecord>, BridgeError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| BridgeError::Storage(format!("begin_read failed: {e}")))?;
+        let table = read_txn
+            .open_table(BRIDGE_SAGAS_TABLE)
+            .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+        let Some(guard) = table
+            .get(&saga_id.0)
+            .map_err(|e| BridgeError::Storage(format!("bridge_sagas get failed: {e}")))?
+        else {
+            return Ok(None);
+        };
+        let rec = serde_json::from_slice(guard.value())
+            .map_err(|e| BridgeError::Storage(format!("corrupt saga record: {e}")))?;
+        Ok(Some(rec))
+    }
+
+    /// Loads a global cross-saga reservation row from `receipt_res`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::Storage`] on read or deserialization failure.
+    pub fn load_receipt_reservation(
+        &self,
+        receipt_key: B256,
+    ) -> Result<Option<ReceiptReservationRecord>, BridgeError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| BridgeError::Storage(format!("begin_read failed: {e}")))?;
+        let table = read_txn
+            .open_table(RECEIPT_RES_TABLE)
+            .map_err(|e| BridgeError::Storage(format!("open receipt_res failed: {e}")))?;
+        let Some(guard) = table
+            .get(&receipt_key.0)
+            .map_err(|e| BridgeError::Storage(format!("receipt_res get failed: {e}")))?
+        else {
+            return Ok(None);
+        };
+        let rec = serde_json::from_slice(guard.value())
+            .map_err(|e| BridgeError::Storage(format!("corrupt receipt_res record: {e}")))?;
+        Ok(Some(rec))
+    }
+
+    /// Lists all non-terminal sagas requiring ongoing monitoring or crash-recovery reconciliation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::Storage`] on iteration or deserialization failure.
+    pub fn list_active_sagas(&self) -> Result<Vec<SagaRecord>, BridgeError> {
+        let all = self.load_all_sagas()?;
+        Ok(all
+            .into_iter()
+            .filter(|s| !s.state.is_terminal_or_custody_safe())
+            .collect())
+    }
+
+    /// Audits EVERY `CrossChainSaga.tla` safety invariant (`AtMostOnceReservation`,
+    /// `NoUnreservedSpend`, `JournalBeforeBroadcast`, `RefundAndReservationExclusive`,
+    /// `SequentialModeIsolation`, CCTP v2 honesty) across all persisted `bridge_sagas` and
+    /// `receipt_res` rows!
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::Storage`] describing the exact violated invariant if any corruption
+    /// or violation is detected.
+    pub fn verify_store_invariants(&self) -> Result<(), BridgeError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| BridgeError::Storage(format!("begin_read failed: {e}")))?;
+        let sagas_tbl = read_txn
+            .open_table(BRIDGE_SAGAS_TABLE)
+            .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+        let res_tbl = read_txn
+            .open_table(RECEIPT_RES_TABLE)
+            .map_err(|e| BridgeError::Storage(format!("open receipt_res failed: {e}")))?;
+        let claims_tbl = read_txn
+            .open_table(SUBMISSION_CLAIMS_TABLE)
+            .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
+
+        let mut sagas: BTreeMap<B256, SagaRecord> = BTreeMap::new();
+        for row in sagas_tbl
+            .iter()
+            .map_err(|e| BridgeError::Storage(format!("bridge_sagas iter failed: {e}")))?
+        {
+            let (_k, v) =
+                row.map_err(|e| BridgeError::Storage(format!("bridge_sagas row error: {e}")))?;
+            let rec: SagaRecord = serde_json::from_slice(v.value())
+                .map_err(|e| BridgeError::Storage(format!("corrupt saga: {e}")))?;
+            sagas.insert(rec.saga_id, rec);
+        }
+
+        let mut receipts: BTreeMap<B256, ReceiptReservationRecord> = BTreeMap::new();
+        for row in res_tbl
+            .iter()
+            .map_err(|e| BridgeError::Storage(format!("receipt_res iter failed: {e}")))?
+        {
+            let (_k, v) =
+                row.map_err(|e| BridgeError::Storage(format!("receipt_res row error: {e}")))?;
+            let rec: ReceiptReservationRecord = serde_json::from_slice(v.value())
+                .map_err(|e| BridgeError::Storage(format!("corrupt receipt_res: {e}")))?;
+            audit_receipt_row(&rec, &sagas)?;
+            receipts.insert(rec.receipt_key, rec);
+        }
+
+        for row in claims_tbl
+            .iter()
+            .map_err(|e| BridgeError::Storage(format!("submission_claims iter failed: {e}")))?
+        {
+            let (_k, v) =
+                row.map_err(|e| BridgeError::Storage(format!("submission_claims row error: {e}")))?;
+            let claim: ActiveSubmissionClaimRecord = serde_json::from_slice(v.value())
+                .map_err(|e| BridgeError::Storage(format!("corrupt submission_claims: {e}")))?;
+            audit_submission_claim_row(&claim, &sagas)?;
+        }
+
+        let mut claimed_receipt_owners: BTreeMap<B256, B256> = BTreeMap::new();
+        for saga in sagas.values() {
+            audit_saga_row(saga, &receipts, &mut claimed_receipt_owners)?;
+        }
+
+        Ok(())
+    }
+
+    fn load_all_sagas(&self) -> Result<Vec<SagaRecord>, BridgeError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| BridgeError::Storage(format!("begin_read failed: {e}")))?;
+        let table = read_txn
+            .open_table(BRIDGE_SAGAS_TABLE)
+            .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+        let mut out = Vec::new();
+        for row in table
+            .iter()
+            .map_err(|e| BridgeError::Storage(format!("bridge_sagas iter failed: {e}")))?
+        {
+            let (_k, v) =
+                row.map_err(|e| BridgeError::Storage(format!("bridge_sagas row error: {e}")))?;
+            let rec: SagaRecord = serde_json::from_slice(v.value())
+                .map_err(|e| BridgeError::Storage(format!("corrupt saga record: {e}")))?;
+            out.push(rec);
+        }
+        Ok(out)
+    }
+
+    fn mutate_saga<F>(&self, saga_id: B256, f: F) -> Result<SagaRecord, BridgeError>
+    where
+        F: FnOnce(&mut SagaRecord) -> Result<(), BridgeError>,
+    {
+        let write_txn = self.begin_immediate_write()?;
+        let updated = {
+            let mut sagas = write_txn
+                .open_table(BRIDGE_SAGAS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+            let mut rec = load_saga_from_table(&sagas, saga_id)?;
+            f(&mut rec)?;
+            let bytes = serialize_json(&rec)?;
+            sagas
+                .insert(&saga_id.0, bytes.as_slice())
+                .map_err(|e| BridgeError::Storage(format!("bridge_sagas insert failed: {e}")))?;
+            rec
+        };
+        commit_write(write_txn)?;
+        Ok(updated)
+    }
+
+    fn begin_immediate_write(&self) -> Result<redb::WriteTransaction, BridgeError> {
+        let mut txn = self
+            .db
+            .begin_write()
+            .map_err(|e| BridgeError::Storage(format!("begin_write failed: {e}")))?;
+        txn.set_durability(Durability::Immediate)
+            .map_err(|e| BridgeError::Storage(format!("set_durability failed: {e}")))?;
+        Ok(txn)
+    }
+}
+
+fn commit_write(txn: redb::WriteTransaction) -> Result<(), BridgeError> {
+    txn.commit()
+        .map_err(|e| BridgeError::Storage(format!("redb commit failed: {e}")))
+}
+
+fn serialize_json<T: Serialize>(val: &T) -> Result<Vec<u8>, BridgeError> {
+    serde_json::to_vec(val).map_err(|e| BridgeError::Storage(format!("serialize failed: {e}")))
+}
+
+fn load_saga_from_table(
+    table: &redb::Table<'_, &[u8; 32], &[u8]>,
+    saga_id: B256,
+) -> Result<SagaRecord, BridgeError> {
+    let bytes = {
+        let Some(guard) = table
+            .get(&saga_id.0)
+            .map_err(|e| BridgeError::Storage(format!("bridge_sagas get failed: {e}")))?
+        else {
+            return Err(BridgeError::SagaNotFound(saga_id));
+        };
+        guard.value().to_vec()
+    };
+    serde_json::from_slice(&bytes)
+        .map_err(|e| BridgeError::Storage(format!("corrupt saga record: {e}")))
+}
+
+fn verify_global_receipt_ownership<T>(
+    receipt_res: &T,
+    receipt_key: B256,
+    expected_owner: B256,
+) -> Result<(), BridgeError>
+where
+    T: ReadableTable<&'static [u8; 32], &'static [u8]>,
+{
+    let Some(guard) = receipt_res
+        .get(&receipt_key.0)
+        .map_err(|e| BridgeError::Storage(format!("receipt_res get failed: {e}")))?
+    else {
+        return Err(BridgeError::Storage(format!(
+            "global receipt_res missing key {receipt_key}"
+        )));
+    };
+    let rec: ReceiptReservationRecord = serde_json::from_slice(guard.value())
+        .map_err(|e| BridgeError::Storage(format!("corrupt receipt_res record: {e}")))?;
+    if rec.owner_saga_id != expected_owner || rec.claim_count != 1 {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id: expected_owner,
+            from: SagaState::CreditReserved,
+            attempted: "verify_global_receipt_ownership",
+            detail: Cow::Borrowed("global receipt_res ownership or claim_count invariant violated"),
+        });
+    }
+    Ok(())
+}
+
+/// Validates an [`ArrivalVerificationRequest`] upfront against a durable [`SagaRecord`] BEFORE
+/// executing any RPC scan (`B2`: prevents Transfer #1 from ever being scanned/applied to Saga #2).
+///
+/// # Errors
+///
+/// Returns [`BridgeError::ArrivalVerificationFailed`] if chain, recipient, protocol, minimum
+/// output, destination asset, destination emitter, or persisted `expected_source_bridge_id`
+/// disagrees with `saga`.
+pub fn validate_arrival_request_against_saga(
+    arrival: &ArrivalVerificationRequest,
+    saga: &SagaRecord,
+) -> Result<(), BridgeError> {
+    let protocol = arrival.probe.protocol();
+    if arrival.src_chain != saga.src_chain || arrival.dst_chain != saga.dst_chain {
+        return Err(BridgeError::ArrivalVerificationFailed {
+            protocol,
+            detail: Cow::Borrowed("arrival request chains disagree with saga"),
+        });
+    }
+    if protocol != saga.protocol {
+        return Err(BridgeError::ArrivalVerificationFailed {
+            protocol,
+            detail: Cow::Borrowed("arrival request protocol disagrees with saga"),
+        });
+    }
+    if arrival.recipient != saga.recipient {
+        return Err(BridgeError::ArrivalVerificationFailed {
+            protocol,
+            detail: Cow::Borrowed("arrival request recipient disagrees with saga"),
+        });
+    }
+    if arrival.min_amount_out < saga.min_amount_out {
+        return Err(BridgeError::ArrivalVerificationFailed {
+            protocol,
+            detail: Cow::Borrowed("arrival request min_amount_out is below saga.min_amount_out"),
+        });
+    }
+    let corr_id = arrival.probe.correlation_id();
+    let expected_key = corr_id.canonical_receipt_key(saga.src_chain, saga.dst_chain);
+    validate_correlation_parity(
+        saga,
+        corr_id,
+        arrival.dst_asset,
+        arrival.probe.primary_emitter(),
+        expected_key,
+    )
+}
+
+fn validate_correlation_parity(
+    saga: &SagaRecord,
+    observed_bridge_id: SourceBridgeCorrelationId,
+    observed_dst_asset: AssetId,
+    observed_dst_emitter: Address,
+    observed_receipt_key: B256,
+) -> Result<(), BridgeError> {
+    if saga.needs_reverification() || !saga.source_receipt_verified {
+        return Err(BridgeError::LegacySagaNeedsReverification {
+            saga_id: saga.saga_id,
+        });
+    }
+    let Some(expected_bridge_id) = saga.expected_source_bridge_id else {
+        return Err(BridgeError::ArrivalVerificationFailed {
+            protocol: saga.protocol,
+            detail: Cow::Borrowed(
+                "saga has no persisted expected_source_bridge_id; confirm source tx before crediting destination fill",
+            ),
+        });
+    };
+    if observed_bridge_id != expected_bridge_id {
+        return Err(BridgeError::ArrivalVerificationFailed {
+            protocol: saga.protocol,
+            detail: Cow::Borrowed(
+                "observed fill source_bridge_id does not match saga.expected_source_bridge_id",
+            ),
+        });
+    }
+    if observed_dst_asset != saga.expected_dst_asset {
+        return Err(BridgeError::ArrivalVerificationFailed {
+            protocol: saga.protocol,
+            detail: Cow::Borrowed("observed fill dst_asset disagrees with saga.expected_dst_asset"),
+        });
+    }
+    if observed_dst_emitter != saga.expected_dst_emitter {
+        return Err(BridgeError::ArrivalVerificationFailed {
+            protocol: saga.protocol,
+            detail: Cow::Borrowed(
+                "observed fill dst_emitter disagrees with saga.expected_dst_emitter",
+            ),
+        });
+    }
+    let canonical_key = expected_bridge_id.canonical_receipt_key(saga.src_chain, saga.dst_chain);
+    if observed_receipt_key != canonical_key {
+        return Err(BridgeError::ArrivalVerificationFailed {
+            protocol: saga.protocol,
+            detail: Cow::Borrowed(
+                "observed receipt_key disagrees with canonical correlation receipt key",
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_arrival_against_saga(
+    saga: &SagaRecord,
+    arrival: &VerifiedArrival,
+) -> Result<(), BridgeError> {
+    if saga.protocol != arrival.protocol() || saga.dst_chain != arrival.dst_chain() {
+        return Err(BridgeError::ArrivalVerificationFailed {
+            protocol: arrival.protocol(),
+            detail: Cow::Borrowed("arrival protocol or dst_chain disagrees with saga"),
+        });
+    }
+    if arrival.recipient() != saga.recipient {
+        return Err(BridgeError::ArrivalVerificationFailed {
+            protocol: arrival.protocol(),
+            detail: Cow::Borrowed("arrival recipient disagrees with saga recipient"),
+        });
+    }
+    if arrival.delivered_amount() < saga.min_amount_out {
+        return Err(BridgeError::ArrivalVerificationFailed {
+            protocol: arrival.protocol(),
+            detail: Cow::Borrowed("finalized delivered_amount < saga.min_amount_out"),
+        });
+    }
+    validate_correlation_parity(
+        saga,
+        arrival.source_bridge_id(),
+        arrival.dst_asset(),
+        arrival.dst_emitter(),
+        arrival.receipt_key(),
+    )
+}
+
+fn build_verified_live_boundary_envelope<T>(
+    saga: &SagaRecord,
+    receipt_res: &T,
+    expected_boundary: BoundaryId,
+    expected_exec_id: ExecutionId,
+    actual_bundle_spend: U256,
+    now_unix_secs: u64,
+) -> Result<BoundaryProofEnvelope, BridgeError>
+where
+    T: ReadableTable<&'static [u8; 32], &'static [u8]>,
+{
+    if saga.needs_reverification() || !saga.source_receipt_verified {
+        return Err(BridgeError::LegacySagaNeedsReverification {
+            saga_id: saga.saga_id,
+        });
+    }
+    if saga.boundary_id != expected_boundary {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id: saga.saga_id,
+            detail: Cow::Borrowed("saga boundary_id disagrees with required boundary"),
+        });
+    }
+    if saga.state != SagaState::PostAsyncApproved {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id: saga.saga_id,
+            from: saga.state,
+            attempted: "verify_live_post_async_boundary",
+            detail: Cow::Borrowed("live boundary verification requires PostAsyncApproved state"),
+        });
+    }
+    if !saga.post_async_spent.is_zero() {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id: saga.saga_id,
+            from: saga.state,
+            attempted: "verify_live_post_async_boundary",
+            detail: Cow::Borrowed("post-async proceeds already spent"),
+        });
+    }
+    let Some(receipt_key) = saga.reserved_receipt_key else {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id: saga.saga_id,
+            from: saga.state,
+            attempted: "verify_live_post_async_boundary",
+            detail: Cow::Borrowed("NoUnreservedSpend: missing reserved receipt"),
+        });
+    };
+    verify_global_receipt_ownership(receipt_res, receipt_key, saga.saga_id)?;
+
+    let Some(appr) = saga.post_async_approval else {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id: saga.saga_id,
+            detail: Cow::Borrowed("missing active PostAsyncApprovalRecord"),
+        });
+    };
+    if now_unix_secs >= appr.expires_at_unix_secs {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id: saga.saga_id,
+            detail: Cow::Borrowed("post-async saga approval expired"),
+        });
+    }
+    if expected_exec_id != appr.exec_id {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id: saga.saga_id,
+            detail: Cow::Borrowed("bundle ExecutionId disagrees with live saga approval exec_id"),
+        });
+    }
+    if actual_bundle_spend.is_zero() || actual_bundle_spend != appr.spend_amt {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id: saga.saga_id,
+            detail: Cow::Borrowed(
+                "actual_bundle_spend must be non-zero and match live saga approved spend_amt",
+            ),
+        });
+    }
+    if actual_bundle_spend > saga.verified_delivered_amount {
+        return Err(BridgeError::InsufficientDeliveredCredit {
+            saga_id: saga.saga_id,
+            requested_spend: actual_bundle_spend,
+            verified_delivered: saga.verified_delivered_amount,
+        });
+    }
+    let dst_block_hash = saga.dst_block_hash.ok_or_else(|| {
+        BridgeError::Storage("PostAsyncApproved saga missing dst_block_hash".to_owned())
+    })?;
+    let dst_block_number = saga.dst_block_number.ok_or_else(|| {
+        BridgeError::Storage("PostAsyncApproved saga missing dst_block_number".to_owned())
+    })?;
+
+    Ok(build_authenticated_boundary_envelope(
+        saga,
+        receipt_key,
+        appr.exec_id,
+        appr.spend_amt,
+        actual_bundle_spend,
+        appr.version,
+        appr.expires_at_unix_secs,
+        now_unix_secs,
+        dst_block_hash,
+        dst_block_number,
+    ))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper assembling authenticated BoundaryProofEnvelope fields"
+)]
+fn build_authenticated_boundary_envelope(
+    saga: &SagaRecord,
+    receipt_key: B256,
+    reserved_for_execution_id: ExecutionId,
+    approved_spend_amount: U256,
+    actual_bundle_spend_amount: U256,
+    approval_version: u32,
+    approval_expires_at_unix_secs: u64,
+    store_verified_at_unix_secs: u64,
+    dst_block_hash: B256,
+    dst_block_number: u64,
+) -> BoundaryProofEnvelope {
+    let mut env = BoundaryProofEnvelope {
+        boundary_id: saga.boundary_id,
+        saga_id: saga.saga_id,
+        receipt_key,
+        reserved_for_execution_id,
+        dst_asset: saga.expected_dst_asset,
+        verified_delivered_amount: saga.verified_delivered_amount,
+        approved_spend_amount,
+        actual_bundle_spend_amount,
+        approval_version,
+        approval_expires_at_unix_secs,
+        store_verified_at_unix_secs,
+        dst_block_hash,
+        dst_block_number,
+        reservation_digest: B256::ZERO,
+    };
+    env.reservation_digest = env.compute_digest();
+    env
+}
+
+fn validate_approve_post_async_request(req: &ApprovePostAsyncRequest) -> Result<(), BridgeError> {
+    if req.post_exec_id.0.is_zero() {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id: req.saga_id,
+            detail: Cow::Borrowed("post_exec_id must be non-zero"),
+        });
+    }
+    if req.spend_amt.is_zero() {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id: req.saga_id,
+            detail: Cow::Borrowed("approved post-async spend_amt must be > 0"),
+        });
+    }
+    if req.now_unix_secs >= req.expires_at_unix_secs {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id: req.saga_id,
+            detail: Cow::Borrowed("post-async approval is already expired"),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceConfirmMode {
+    Standard,
+    LegacyMigration,
+}
+
+fn validate_verified_source_confirmation_matches_saga(
+    rec: &SagaRecord,
+    confirmation: &VerifiedSourceConfirmation,
+    mode: SourceConfirmMode,
+) -> Result<(), BridgeError> {
+    let saga_id = rec.saga_id;
+    let attempted = match mode {
+        SourceConfirmMode::Standard => "record_source_confirmed",
+        SourceConfirmMode::LegacyMigration => "reverify_legacy_saga_from_source",
+    };
+    if confirmation.saga_id() != saga_id
+        || confirmation.protocol() != rec.protocol
+        || confirmation.src_chain() != rec.src_chain
+        || confirmation.dst_chain() != rec.dst_chain
+        || confirmation.verified_recipient() != rec.recipient
+        || rec.source_tx_hash != Some(confirmation.source_tx_hash())
+    {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id,
+            from: rec.state,
+            attempted,
+            detail: Cow::Borrowed(
+                "VerifiedSourceConfirmation identity, recipient, or source_tx_hash disagrees with saga",
+            ),
+        });
+    }
+    let src_emitter_mismatch = !rec.expected_src_emitter.is_zero()
+        && confirmation.verified_src_emitter() != rec.expected_src_emitter;
+    let dst_emitter_mismatch = !rec.expected_dst_emitter.is_zero()
+        && confirmation.verified_dst_emitter() != rec.expected_dst_emitter;
+    let dst_asset_pinned =
+        !matches!(rec.expected_dst_asset.kind, AssetKind::Erc20(tok) if tok.is_zero());
+    let dst_asset_mismatch =
+        dst_asset_pinned && confirmation.verified_dst_asset() != rec.expected_dst_asset;
+    if src_emitter_mismatch || dst_emitter_mismatch || dst_asset_mismatch {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id,
+            from: rec.state,
+            attempted,
+            detail: Cow::Borrowed(
+                "VerifiedSourceConfirmation disagrees with pinned src_emitter, dst_asset, or dst_emitter",
+            ),
+        });
+    }
+    if mode == SourceConfirmMode::Standard
+        && (confirmation.verified_src_emitter() != rec.expected_src_emitter
+            || confirmation.verified_dst_asset() != rec.expected_dst_asset
+            || confirmation.verified_dst_emitter() != rec.expected_dst_emitter)
+    {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id,
+            from: rec.state,
+            attempted,
+            detail: Cow::Borrowed(
+                "VerifiedSourceConfirmation src_emitter, dst_asset, or dst_emitter disagrees with saga",
+            ),
+        });
+    }
+    if confirmation.source_block_hash().is_zero() || confirmation.source_bridge_id().is_zero() {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id,
+            from: rec.state,
+            attempted,
+            detail: Cow::Borrowed("source_block_hash and source_bridge_id must be non-zero"),
+        });
+    }
+    if let Some(existing) = rec.expected_source_bridge_id
+        && rec.state != SagaState::SourceReorged
+        && existing != confirmation.source_bridge_id()
+    {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id,
+            from: rec.state,
+            attempted,
+            detail: Cow::Borrowed(
+                "source_bridge_id disagrees with previously persisted correlation ID",
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn find_unique_approved_saga_for_boundary<T>(
+    sagas: &T,
+    boundary_id: BoundaryId,
+) -> Result<SagaRecord, BridgeError>
+where
+    T: ReadableTable<&'static [u8; 32], &'static [u8]>,
+{
+    let mut matched: Option<SagaRecord> = None;
+    for row in sagas
+        .iter()
+        .map_err(|e| BridgeError::Storage(format!("bridge_sagas iter failed: {e}")))?
+    {
+        let (_k, v) =
+            row.map_err(|e| BridgeError::Storage(format!("bridge_sagas iter row failed: {e}")))?;
+        let saga: SagaRecord = serde_json::from_slice(v.value())
+            .map_err(|e| BridgeError::Storage(format!("corrupt saga record: {e}")))?;
+        if saga.boundary_id == boundary_id && saga.state == SagaState::PostAsyncApproved {
+            if matched.is_some() {
+                return Err(BridgeError::ApprovalInvalid {
+                    saga_id: saga.saga_id,
+                    detail: Cow::Borrowed(
+                        "multiple live PostAsyncApproved sagas found for same boundary_id",
+                    ),
+                });
+            }
+            matched = Some(saga);
+        }
+    }
+    matched.ok_or(BridgeError::ApprovalInvalid {
+        saga_id: B256::ZERO,
+        detail: Cow::Borrowed(
+            "no live PostAsyncApproved saga found in store for required boundary_id",
+        ),
+    })
+}
+
+fn build_validated_submission_claim<T>(
+    saga: &SagaRecord,
+    receipt_res: &T,
+    boundary_id: BoundaryId,
+    attestation: &CertifiedWaveSpendAttestation,
+    now_unix_secs: u64,
+) -> Result<ActiveSubmissionClaimRecord, BridgeError>
+where
+    T: ReadableTable<&'static [u8; 32], &'static [u8]>,
+{
+    if saga.needs_reverification() || !saga.source_receipt_verified {
+        return Err(BridgeError::LegacySagaNeedsReverification {
+            saga_id: saga.saga_id,
+        });
+    }
+    if saga.dst_chain != attestation.chain()
+        || saga.expected_dst_asset != attestation.target_asset()
+    {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id: saga.saga_id,
+            detail: Cow::Borrowed(
+                "CertifiedWaveSpendAttestation chain or target_asset disagrees with saga",
+            ),
+        });
+    }
+    if attestation.attested_custody_account().is_zero()
+        || attestation.attested_custody_account() != saga.recipient
+    {
+        return Err(BridgeError::ArrivalCorrelationMismatch {
+            saga_id: saga.saga_id,
+            detail: Cow::Borrowed(
+                "CertifiedWaveSpendAttestation attested_custody_account disagrees with saga.recipient",
+            ),
+        });
+    }
+    let env = build_verified_live_boundary_envelope(
+        saga,
+        receipt_res,
+        boundary_id,
+        attestation.execution_id(),
+        attestation.certified_debit_amount(),
+        now_unix_secs,
+    )?;
+    let mut rec = ActiveSubmissionClaimRecord {
+        claim_id: B256::ZERO,
+        saga_id: saga.saga_id,
+        boundary_id: saga.boundary_id,
+        receipt_key: env.receipt_key,
+        exec_id: attestation.execution_id(),
+        expected_sender: attestation.expected_sender(),
+        total_bundle_txs: attestation.total_bundle_txs(),
+        sealed_bundle_digest: attestation.sealed_bundle_digest(),
+        bound_tx_hashes: Vec::new(),
+        envelopes_authenticated: false,
+        dst_asset: saga.expected_dst_asset,
+        recipient: saga.recipient,
+        verified_delivered_amount: saga.verified_delivered_amount,
+        approved_spend_amount: env.approved_spend_amount,
+        certified_debit_amount: attestation.certified_debit_amount(),
+        simulation_outcome_digest: attestation.simulation_outcome_digest(),
+        approval_version: env.approval_version,
+        approval_expires_at_unix_secs: env.approval_expires_at_unix_secs,
+        claimed_at_unix_secs: now_unix_secs,
+        dst_block_hash: env.dst_block_hash,
+        dst_block_number: env.dst_block_number,
+    };
+    rec.claim_id = rec.compute_claim_id();
+    Ok(rec)
+}
+
+fn validate_active_submission_claim<T>(
+    saga: &SagaRecord,
+    receipt_res: &T,
+    claim: &ActiveSubmissionClaimRecord,
+    expected_claim_id: B256,
+    expected_boundary: BoundaryId,
+    expected_exec_id: ExecutionId,
+    now_unix_secs: u64,
+) -> Result<(), BridgeError>
+where
+    T: ReadableTable<&'static [u8; 32], &'static [u8]>,
+{
+    if saga.needs_reverification() || !saga.source_receipt_verified {
+        return Err(BridgeError::LegacySagaNeedsReverification {
+            saga_id: saga.saga_id,
+        });
+    }
+    if claim.claim_id != expected_claim_id
+        || claim.claim_id != claim.compute_claim_id()
+        || claim.saga_id != saga.saga_id
+        || claim.boundary_id != expected_boundary
+        || claim.exec_id != expected_exec_id
+        || claim.expected_sender.is_zero()
+        || claim.total_bundle_txs == 0
+        || claim.sealed_bundle_digest.is_zero()
+        || claim.simulation_outcome_digest.is_zero()
+    {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id: saga.saga_id,
+            detail: Cow::Borrowed("active submission claim identity or digest mismatch"),
+        });
+    }
+    let env = build_verified_live_boundary_envelope(
+        saga,
+        receipt_res,
+        expected_boundary,
+        expected_exec_id,
+        claim.certified_debit_amount,
+        now_unix_secs,
+    )?;
+    if claim.approval_version != env.approval_version
+        || claim.approval_expires_at_unix_secs != env.approval_expires_at_unix_secs
+        || claim.approved_spend_amount != env.approved_spend_amount
+        || claim.receipt_key != env.receipt_key
+    {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id: saga.saga_id,
+            detail: Cow::Borrowed(
+                "active submission claim no longer matches live PostAsyncApprovalRecord",
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn load_optional_submission_claim<T>(
+    claims: &T,
+    saga_id: B256,
+) -> Result<Option<ActiveSubmissionClaimRecord>, BridgeError>
+where
+    T: ReadableTable<&'static [u8; 32], &'static [u8]>,
+{
+    let Some(guard) = claims
+        .get(&saga_id.0)
+        .map_err(|e| BridgeError::Storage(format!("submission_claims get failed: {e}")))?
+    else {
+        return Ok(None);
+    };
+    let rec: ActiveSubmissionClaimRecord = serde_json::from_slice(guard.value())
+        .map_err(|e| BridgeError::Storage(format!("corrupt submission_claims record: {e}")))?;
+    Ok(Some(rec))
+}
+
+fn ensure_no_unexpired_submission_claim(
+    claims: &mut redb::Table<'_, &[u8; 32], &[u8]>,
+    saga_id: B256,
+    current_state: SagaState,
+    attempted: &'static str,
+    now_unix_secs: u64,
+) -> Result<(), BridgeError> {
+    if let Some(active) = load_optional_submission_claim(claims, saga_id)? {
+        if !active.bound_tx_hashes.is_empty() {
+            return Err(BridgeError::IllegalSagaTransition {
+                saga_id,
+                from: current_state,
+                attempted,
+                detail: Cow::Borrowed(
+                    "bound submission claim with signed destination tx hashes cannot be cleared or invalidated after approval expiry; settle on-chain txs first",
+                ),
+            });
+        }
+        if now_unix_secs < active.approval_expires_at_unix_secs {
+            return Err(BridgeError::IllegalSagaTransition {
+                saga_id,
+                from: current_state,
+                attempted,
+                detail: Cow::Borrowed(
+                    "unexpired submission claim is actively in flight; cannot invalidate approval until released or expired",
+                ),
+            });
+        }
+        let _ = claims
+            .remove(&saga_id.0)
+            .map_err(|e| BridgeError::Storage(format!("submission_claims remove failed: {e}")))?;
+    }
+    Ok(())
+}
+
+struct SettlementPrecheck {
+    dst_chain: Chain,
+    arrival_blk: u64,
+    expected_sender: Address,
+    bound_tx_hashes: Vec<B256>,
+}
+
+struct AuthenticatedBundleEnvelopes {
+    exec_id: ExecutionId,
+    chain: Chain,
+    sender: Address,
+    sealed_bundle_digest: B256,
+    total_bundle_txs: u32,
+    tx_hashes: Vec<B256>,
+}
+
+fn authenticate_bundle_signed_envelopes_once(
+    context_saga_id: B256,
+    bundle: &LoweredBundle,
+    signed_raw_txs: &[Vec<u8>],
+) -> Result<AuthenticatedBundleEnvelopes, BridgeError> {
+    bundle
+        .validate_sealed_invariants()
+        .map_err(|_| BridgeError::ApprovalInvalid {
+            saga_id: context_saga_id,
+            detail: Cow::Borrowed("bundle failed sealed invariant validation during claim bind"),
+        })?;
+    let total_bundle_txs = u32::try_from(bundle.transactions.len()).unwrap_or(0);
+    if total_bundle_txs == 0 || signed_raw_txs.len() != bundle.transactions.len() {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id: context_saga_id,
+            detail: Cow::Borrowed(
+                "signed_raw_txs length disagrees with LoweredBundle transaction count",
+            ),
+        });
+    }
+    let sealed_bundle_digest = bundle.transactions_digest();
+    if sealed_bundle_digest.is_zero() {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id: context_saga_id,
+            detail: Cow::Borrowed("sealed_bundle_digest cannot be zero"),
+        });
+    }
+    let mut tx_hashes = Vec::with_capacity(bundle.transactions.len());
+    for (sealed, raw) in bundle.transactions.iter().zip(signed_raw_txs.iter()) {
+        let tx_hash = authenticate_single_signed_envelope(context_saga_id, bundle, sealed, raw)?;
+        tx_hashes.push(tx_hash);
+    }
+    validate_bound_tx_hashes_slice(context_saga_id, total_bundle_txs, &tx_hashes)?;
+    Ok(AuthenticatedBundleEnvelopes {
+        exec_id: bundle.compute_execution_id(),
+        chain: bundle.chain,
+        sender: bundle.sender,
+        sealed_bundle_digest,
+        total_bundle_txs,
+        tx_hashes,
+    })
+}
+
+fn validate_claim_record_matches_auth(
+    claim: &ActiveSubmissionClaimRecord,
+    auth: &AuthenticatedBundleEnvelopes,
+) -> Result<(), BridgeError> {
+    if claim.total_bundle_txs != auth.total_bundle_txs
+        || claim.sealed_bundle_digest.is_zero()
+        || claim.exec_id != auth.exec_id
+        || claim.dst_asset.chain != auth.chain
+        || claim.expected_sender != auth.sender
+        || claim.sealed_bundle_digest != auth.sealed_bundle_digest
+    {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id: claim.saga_id,
+            detail: Cow::Borrowed(
+                "LoweredBundle or signed_raw_txs disagrees with sealed submission claim",
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_unique_claim_batch_against_bundle(
+    claims_to_bind: &[&BoundarySubmissionClaim],
+    auth: &AuthenticatedBundleEnvelopes,
+) -> Result<(), BridgeError> {
+    let mut seen: BTreeSet<B256> = BTreeSet::new();
+    for &claim in claims_to_bind {
+        if !seen.insert(claim.saga_id()) {
+            return Err(BridgeError::ApprovalInvalid {
+                saga_id: claim.saga_id(),
+                detail: Cow::Borrowed("duplicate saga_id in atomic submission claim batch"),
+            });
+        }
+        validate_claim_record_matches_auth(&claim.inner, auth)?;
+    }
+    Ok(())
+}
+
+fn stage_bound_claim_update(
+    stored: &mut ActiveSubmissionClaimRecord,
+    authenticated_hashes: &[B256],
+) -> Result<Option<Vec<u8>>, BridgeError> {
+    if stored.bound_tx_hashes.is_empty() {
+        stored.bound_tx_hashes = Vec::from(authenticated_hashes);
+        stored.envelopes_authenticated = true;
+        Ok(Some(serialize_json(stored)?))
+    } else if stored.bound_tx_hashes.as_slice() != authenticated_hashes {
+        Err(BridgeError::ApprovalInvalid {
+            saga_id: stored.saga_id,
+            detail: Cow::Borrowed(
+                "submission claim already bound to a different transaction hash set",
+            ),
+        })
+    } else if stored.envelopes_authenticated {
+        Ok(None)
+    } else {
+        stored.envelopes_authenticated = true;
+        Ok(Some(serialize_json(stored)?))
+    }
+}
+
+fn authenticate_signed_bundle_envelopes_for_record(
+    claim: &ActiveSubmissionClaimRecord,
+    bundle: &LoweredBundle,
+    signed_raw_txs: &[Vec<u8>],
+) -> Result<Vec<B256>, BridgeError> {
+    let auth = authenticate_bundle_signed_envelopes_once(claim.saga_id, bundle, signed_raw_txs)?;
+    validate_claim_record_matches_auth(claim, &auth)?;
+    Ok(auth.tx_hashes)
+}
+
+fn authenticate_single_signed_envelope(
+    saga_id: B256,
+    bundle: &LoweredBundle,
+    sealed: &hpm_execution_ir::SealedTxEnvelope,
+    raw_eip2718: &[u8],
+) -> Result<B256, BridgeError> {
+    if raw_eip2718.is_empty() {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id,
+            detail: Cow::Borrowed("empty signed EIP-2718 transaction buffer"),
+        });
+    }
+    let mut cursor = raw_eip2718;
+    let signed = Signed::<TxEip1559>::eip2718_decode(&mut cursor).map_err(|_| {
+        BridgeError::ApprovalInvalid {
+            saga_id,
+            detail: Cow::Borrowed("failed decoding signed EIP-1559 envelope for claim bind"),
+        }
+    })?;
+    if !cursor.is_empty() {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id,
+            detail: Cow::Borrowed("trailing bytes after signed EIP-1559 envelope"),
+        });
+    }
+    let recovered_sender = signed
+        .recover_signer()
+        .map_err(|_| BridgeError::ApprovalInvalid {
+            saga_id,
+            detail: Cow::Borrowed("ECDSA signer recovery failed on signed EIP-1559 envelope"),
+        })?;
+    let tx_hash = keccak256(raw_eip2718);
+    let (tx, _sig, cached_hash) = signed.into_parts();
+    if tx_hash != cached_hash
+        || tx_hash.is_zero()
+        || recovered_sender != bundle.sender
+        || tx.chain_id != bundle.chain.chain_id().0
+        || tx.nonce != sealed.nonce
+        || tx.to != TxKind::Call(sealed.to)
+        || tx.value != sealed.value
+        || tx.input.as_ref() != sealed.data.as_ref()
+        || tx.gas_limit != bundle.gas_limit
+        || tx.max_fee_per_gas != bundle.max_fee_per_gas
+        || tx.max_priority_fee_per_gas != bundle.max_priority_fee_per_gas
+        || !tx.access_list.0.is_empty()
+    {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id,
+            detail: Cow::Borrowed(
+                "signed EIP-1559 envelope disagrees with sealed LoweredBundle transaction or sender",
+            ),
+        });
+    }
+    Ok(tx_hash)
+}
+
+fn validate_bound_tx_hashes_slice(
+    saga_id: B256,
+    total_bundle_txs: u32,
+    tx_hashes: &[B256],
+) -> Result<(), BridgeError> {
+    let expected_len = usize::try_from(total_bundle_txs).unwrap_or(0);
+    if total_bundle_txs == 0 || tx_hashes.len() != expected_len {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id,
+            detail: Cow::Borrowed(
+                "bound destination tx hashes must match REVM-attested total_bundle_txs exactly",
+            ),
+        });
+    }
+    let mut seen: BTreeSet<B256> = BTreeSet::new();
+    for &tx_hash in tx_hashes {
+        if tx_hash.is_zero() || !seen.insert(tx_hash) {
+            return Err(BridgeError::ApprovalInvalid {
+                saga_id,
+                detail: Cow::Borrowed(
+                    "bound destination tx hashes must be non-zero and pairwise distinct",
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_settlement_commit_ready<TR, TC>(
+    saga: &SagaRecord,
+    receipt_res: &TR,
+    claims: &TC,
+    claim_id: B256,
+    confirmed_block_number: u64,
+) -> Result<(U256, ActiveSubmissionClaimRecord), BridgeError>
+where
+    TR: ReadableTable<&'static [u8; 32], &'static [u8]>,
+    TC: ReadableTable<&'static [u8; 32], &'static [u8]>,
+{
+    let saga_id = saga.saga_id;
+    if saga.needs_reverification() || !saga.source_receipt_verified {
+        return Err(BridgeError::LegacySagaNeedsReverification { saga_id });
+    }
+    if saga.state != SagaState::PostAsyncApproved {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id,
+            from: saga.state,
+            attempted: "verify_and_commit_post_async_settled",
+            detail: Cow::Borrowed("settlement requires PostAsyncApproved state"),
+        });
+    }
+    if !saga.post_async_spent.is_zero() {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id,
+            from: saga.state,
+            attempted: "verify_and_commit_post_async_settled",
+            detail: Cow::Borrowed("post-async proceeds already spent"),
+        });
+    }
+    if let Some(arrived_blk) = saga.dst_block_number
+        && confirmed_block_number < arrived_blk
+    {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id,
+            detail: Cow::Borrowed(
+                "settlement destination block_number precedes bridge arrival block height",
+            ),
+        });
+    }
+    let Some(receipt_key) = saga.reserved_receipt_key else {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id,
+            from: saga.state,
+            attempted: "verify_and_commit_post_async_settled",
+            detail: Cow::Borrowed("NoUnreservedSpend: missing reserved receipt"),
+        });
+    };
+    verify_global_receipt_ownership(receipt_res, receipt_key, saga_id)?;
+
+    let Some(appr) = saga.post_async_approval else {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id,
+            detail: Cow::Borrowed("missing active PostAsyncApprovalRecord"),
+        });
+    };
+    if appr.spend_amt.is_zero() || appr.spend_amt > saga.verified_delivered_amount {
+        return Err(BridgeError::InsufficientDeliveredCredit {
+            saga_id,
+            requested_spend: appr.spend_amt,
+            verified_delivered: saga.verified_delivered_amount,
+        });
+    }
+    let Some(active_claim) = load_optional_submission_claim(claims, saga_id)? else {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id,
+            detail: Cow::Borrowed(
+                "cannot settle saga without an active store-backed submission claim",
+            ),
+        });
+    };
+    if active_claim.claim_id != claim_id
+        || active_claim.exec_id != appr.exec_id
+        || active_claim.expected_sender.is_zero()
+        || active_claim.sealed_bundle_digest.is_zero()
+        || active_claim.approval_version != appr.version
+        || active_claim.approved_spend_amount != appr.spend_amt
+        || active_claim.certified_debit_amount != appr.spend_amt
+        || active_claim.claim_id != active_claim.compute_claim_id()
+    {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id,
+            detail: Cow::Borrowed(
+                "active submission claim disagrees with settlement claim_id, execution, or approved spend",
+            ),
+        });
+    }
+    validate_bound_tx_hashes_slice(
+        saga_id,
+        active_claim.total_bundle_txs,
+        &active_claim.bound_tx_hashes,
+    )?;
+    if !active_claim.envelopes_authenticated {
+        return Err(BridgeError::LegacySagaNeedsReverification { saga_id });
+    }
+    Ok((appr.spend_amt, active_claim))
+}
+
+fn validate_legacy_reauth_claim_record<TR, TC>(
+    saga: &SagaRecord,
+    receipt_res: &TR,
+    claims: &TC,
+    claim_id: B256,
+) -> Result<ActiveSubmissionClaimRecord, BridgeError>
+where
+    TR: ReadableTable<&'static [u8; 32], &'static [u8]>,
+    TC: ReadableTable<&'static [u8; 32], &'static [u8]>,
+{
+    let saga_id = saga.saga_id;
+    if saga.needs_reverification() || !saga.source_receipt_verified {
+        return Err(BridgeError::LegacySagaNeedsReverification { saga_id });
+    }
+    if saga.state != SagaState::PostAsyncApproved || !saga.post_async_spent.is_zero() {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id,
+            from: saga.state,
+            attempted: "reauthenticate_legacy_claim_envelopes",
+            detail: Cow::Borrowed(
+                "legacy claim reauthentication requires unsettled PostAsyncApproved state",
+            ),
+        });
+    }
+    let Some(receipt_key) = saga.reserved_receipt_key else {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id,
+            from: saga.state,
+            attempted: "reauthenticate_legacy_claim_envelopes",
+            detail: Cow::Borrowed("NoUnreservedSpend: missing reserved receipt"),
+        });
+    };
+    verify_global_receipt_ownership(receipt_res, receipt_key, saga_id)?;
+    let Some(appr) = saga.post_async_approval else {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id,
+            detail: Cow::Borrowed("missing active PostAsyncApprovalRecord"),
+        });
+    };
+    if appr.spend_amt.is_zero() || appr.spend_amt > saga.verified_delivered_amount {
+        return Err(BridgeError::InsufficientDeliveredCredit {
+            saga_id,
+            requested_spend: appr.spend_amt,
+            verified_delivered: saga.verified_delivered_amount,
+        });
+    }
+    let Some(stored) = load_optional_submission_claim(claims, saga_id)? else {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id,
+            detail: Cow::Borrowed("no active submission claim found in store to reauthenticate"),
+        });
+    };
+    if stored.claim_id != claim_id
+        || stored.claim_id != stored.compute_claim_id()
+        || stored.saga_id != saga_id
+        || stored.boundary_id != saga.boundary_id
+        || stored.receipt_key != receipt_key
+        || stored.exec_id != appr.exec_id
+        || stored.expected_sender.is_zero()
+        || stored.total_bundle_txs == 0
+        || stored.sealed_bundle_digest.is_zero()
+        || stored.simulation_outcome_digest.is_zero()
+        || stored.approval_version != appr.version
+        || stored.approval_expires_at_unix_secs != appr.expires_at_unix_secs
+        || stored.approved_spend_amount != appr.spend_amt
+        || stored.certified_debit_amount != appr.spend_amt
+        || stored.dst_asset != saga.expected_dst_asset
+        || stored.recipient != saga.recipient
+    {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id,
+            detail: Cow::Borrowed(
+                "persisted submission claim disagrees with saga, approval, or claim_id",
+            ),
+        });
+    }
+    validate_bound_tx_hashes_slice(saga_id, stored.total_bundle_txs, &stored.bound_tx_hashes)?;
+    Ok(stored)
+}
+
+fn audit_submission_claim_row(
+    claim: &ActiveSubmissionClaimRecord,
+    sagas: &BTreeMap<B256, SagaRecord>,
+) -> Result<(), BridgeError> {
+    if claim.claim_id != claim.compute_claim_id() {
+        return Err(BridgeError::Storage(format!(
+            "submission_claims row for saga {} has corrupted claim_id",
+            claim.saga_id
+        )));
+    }
+    let Some(saga) = sagas.get(&claim.saga_id) else {
+        return Err(BridgeError::Storage(format!(
+            "submission_claims references missing saga {}",
+            claim.saga_id
+        )));
+    };
+    if saga.state != SagaState::PostAsyncApproved {
+        return Err(BridgeError::Storage(format!(
+            "submission_claims row exists for saga {} in non-PostAsyncApproved state {:?}",
+            claim.saga_id, saga.state
+        )));
+    }
+    if saga.reserved_receipt_key != Some(claim.receipt_key) {
+        return Err(BridgeError::Storage(format!(
+            "submission_claims row for saga {} disagrees on reserved_receipt_key",
+            claim.saga_id
+        )));
+    }
+    Ok(())
+}
+
+fn load_optional_receipt_res(
+    receipt_res: &redb::Table<'_, &[u8; 32], &[u8]>,
+    receipt_key: B256,
+) -> Result<Option<ReceiptReservationRecord>, BridgeError> {
+    let Some(guard) = receipt_res
+        .get(&receipt_key.0)
+        .map_err(|e| BridgeError::Storage(format!("receipt_res get failed: {e}")))?
+    else {
+        return Ok(None);
+    };
+    let rec = serde_json::from_slice(guard.value())
+        .map_err(|e| BridgeError::Storage(format!("corrupt receipt_res record: {e}")))?;
+    Ok(Some(rec))
+}
+
+fn handle_existing_receipt_cas(
+    sagas: &mut redb::Table<'_, &[u8; 32], &[u8]>,
+    saga: &mut SagaRecord,
+    existing: ReceiptReservationRecord,
+    saga_id: B256,
+    now_unix_secs: u64,
+) -> Result<ReservationCasOutcome, BridgeError> {
+    if existing.owner_saga_id == saga_id {
+        return Ok(ReservationCasOutcome::AlreadyReservedBySelf(
+            ReservationGrant {
+                saga_id,
+                receipt_key: existing.receipt_key,
+                verified_delivered_amount: existing.verified_delivered_amount,
+                dst_block_hash: existing.dst_block_hash,
+                dst_block_number: existing.dst_block_number,
+            },
+        ));
+    }
+    if !matches!(
+        saga.state,
+        SagaState::SourceConfirmed
+            | SagaState::DestFillObserved
+            | SagaState::DestReorged
+            | SagaState::TimeoutReconcile
+            | SagaState::NeedsManualRelay
+            | SagaState::DuplicateSuperseded
+    ) {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id,
+            from: saga.state,
+            attempted: "observe_receipt_claimed_by_other_saga",
+            detail: Cow::Borrowed("cannot transition to DuplicateSuperseded from current state"),
+        });
+    }
+    if saga.reserved_receipt_key.is_some() {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id,
+            from: saga.state,
+            attempted: "observe_receipt_claimed_by_other_saga",
+            detail: Cow::Borrowed("saga already owns a reserved receipt; cannot supersede"),
+        });
+    }
+    saga.state = SagaState::DuplicateSuperseded;
+    saga.superseded_by = Some(existing.owner_saga_id);
+    saga.updated_at_unix_secs = now_unix_secs;
+    let saga_bytes = serialize_json(saga)?;
+    sagas
+        .insert(&saga_id.0, saga_bytes.as_slice())
+        .map_err(|e| BridgeError::Storage(format!("bridge_sagas insert failed: {e}")))?;
+    Ok(ReservationCasOutcome::SupersededBy {
+        winner_saga_id: existing.owner_saga_id,
+    })
+}
+
+fn claim_vacant_receipt_cas(
+    sagas: &mut redb::Table<'_, &[u8; 32], &[u8]>,
+    receipt_res: &mut redb::Table<'_, &[u8; 32], &[u8]>,
+    saga: &mut SagaRecord,
+    arrival: &VerifiedArrival,
+    saga_id: B256,
+    now_unix_secs: u64,
+) -> Result<ReservationCasOutcome, BridgeError> {
+    if !matches!(
+        saga.state,
+        SagaState::SourceConfirmed
+            | SagaState::DestFillObserved
+            | SagaState::DestReorged
+            | SagaState::TimeoutReconcile
+            | SagaState::NeedsManualRelay
+    ) {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id,
+            from: saga.state,
+            attempted: "finalize_and_reserve_credit",
+            detail: Cow::Borrowed(
+                "saga state is ineligible for credit reservation (e.g. Refunded or Created)",
+            ),
+        });
+    }
+    if saga.reserved_receipt_key.is_some() || saga.reserve_count != 0 {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id,
+            from: saga.state,
+            attempted: "finalize_and_reserve_credit",
+            detail: Cow::Borrowed("AtMostOnceReservation: saga already reserved credit"),
+        });
+    }
+
+    let res_record = ReceiptReservationRecord {
+        receipt_key: arrival.receipt_key(),
+        owner_saga_id: saga_id,
+        claim_count: 1,
+        protocol: arrival.protocol(),
+        dst_block_hash: arrival.dst_block_hash(),
+        dst_block_number: arrival.dst_block_number(),
+        verified_delivered_amount: arrival.delivered_amount(),
+        reserved_at_unix_secs: now_unix_secs,
+    };
+    let res_bytes = serialize_json(&res_record)?;
+    receipt_res
+        .insert(&arrival.receipt_key().0, res_bytes.as_slice())
+        .map_err(|e| BridgeError::Storage(format!("receipt_res insert failed: {e}")))?;
+
+    saga.state = SagaState::CreditReserved;
+    saga.reserved_receipt_key = Some(arrival.receipt_key());
+    saga.reserve_count = 1;
+    saga.verified_delivered_amount = arrival.delivered_amount();
+    saga.dst_block_hash = Some(arrival.dst_block_hash());
+    saga.dst_block_number = Some(arrival.dst_block_number());
+    saga.updated_at_unix_secs = now_unix_secs;
+    let saga_bytes = serialize_json(saga)?;
+    sagas
+        .insert(&saga_id.0, saga_bytes.as_slice())
+        .map_err(|e| BridgeError::Storage(format!("bridge_sagas insert failed: {e}")))?;
+
+    Ok(ReservationCasOutcome::Reserved(ReservationGrant {
+        saga_id,
+        receipt_key: arrival.receipt_key(),
+        verified_delivered_amount: arrival.delivered_amount(),
+        dst_block_hash: arrival.dst_block_hash(),
+        dst_block_number: arrival.dst_block_number(),
+    }))
+}
+
+fn audit_receipt_row(
+    rec: &ReceiptReservationRecord,
+    sagas: &BTreeMap<B256, SagaRecord>,
+) -> Result<(), BridgeError> {
+    if rec.claim_count != 1 {
+        return Err(BridgeError::Storage(format!(
+            "AtMostOnceReservation violated: receipt {} has claim_count {}",
+            rec.receipt_key, rec.claim_count
+        )));
+    }
+    let Some(owner) = sagas.get(&rec.owner_saga_id) else {
+        return Err(BridgeError::Storage(format!(
+            "receipt {} references missing owner saga {}",
+            rec.receipt_key, rec.owner_saga_id
+        )));
+    };
+    if owner.reserved_receipt_key != Some(rec.receipt_key) {
+        return Err(BridgeError::Storage(format!(
+            "receipt {} owner {} disagrees on reserved_receipt_key",
+            rec.receipt_key, rec.owner_saga_id
+        )));
+    }
+    Ok(())
+}
+
+fn audit_saga_row(
+    saga: &SagaRecord,
+    receipts: &BTreeMap<B256, ReceiptReservationRecord>,
+    claimed_receipt_owners: &mut BTreeMap<B256, B256>,
+) -> Result<(), BridgeError> {
+    if saga.strategy == AsyncExecutionStrategy::SequentialSourceFirst && saga.pre_async_executed {
+        return Err(BridgeError::Storage(format!(
+            "SequentialModeIsolation violated for saga {}",
+            saga.saga_id
+        )));
+    }
+    if saga.state != SagaState::Created && saga.source_nonce_lease_digest.is_none() {
+        return Err(BridgeError::Storage(format!(
+            "JournalBeforeBroadcast violated for saga {}",
+            saga.saga_id
+        )));
+    }
+    if saga.reserve_count > 1 {
+        return Err(BridgeError::Storage(format!(
+            "AtMostOnceReservation violated: saga {} reserve_count {}",
+            saga.saga_id, saga.reserve_count
+        )));
+    }
+    if let Some(rk) = saga.reserved_receipt_key {
+        if saga.reserve_count != 1 {
+            return Err(BridgeError::Storage(format!(
+                "saga {} holds receipt {rk} with reserve_count != 1",
+                saga.saga_id
+            )));
+        }
+        let Some(res_rec) = receipts.get(&rk) else {
+            return Err(BridgeError::Storage(format!(
+                "saga {} references missing receipt_res entry {rk}",
+                saga.saga_id
+            )));
+        };
+        if res_rec.owner_saga_id != saga.saga_id {
+            return Err(BridgeError::Storage(format!(
+                "cross-saga ownership mismatch on receipt {rk}"
+            )));
+        }
+        if let Some(prev) = claimed_receipt_owners.insert(rk, saga.saga_id) {
+            return Err(BridgeError::Storage(format!(
+                "cross-saga duplicate reservation on receipt {rk}: {prev} and {}",
+                saga.saga_id
+            )));
+        }
+    }
+    if saga.state == SagaState::Refunded {
+        if saga.protocol == BridgeProtocol::CctpV2 {
+            return Err(BridgeError::Storage(format!(
+                "CCTP v2 saga {} illegally in Refunded state",
+                saga.saga_id
+            )));
+        }
+        if saga.reserved_receipt_key.is_some() || !saga.post_async_spent.is_zero() {
+            return Err(BridgeError::Storage(format!(
+                "RefundAndReservationExclusive violated for saga {}",
+                saga.saga_id
+            )));
+        }
+    }
+    if !saga.post_async_spent.is_zero() {
+        let Some(rk) = saga.reserved_receipt_key else {
+            return Err(BridgeError::Storage(format!(
+                "NoUnreservedSpend violated: saga {} spent without receipt",
+                saga.saga_id
+            )));
+        };
+        let Some(appr) = saga.post_async_approval else {
+            return Err(BridgeError::Storage(format!(
+                "AuthorizedBroadcastOnly violated: saga {} spent without approval",
+                saga.saga_id
+            )));
+        };
+        let spend_mismatch = saga.post_async_spent != appr.spend_amt;
+        let exceeds_delivered = saga.post_async_spent > saga.verified_delivered_amount;
+        if spend_mismatch || exceeds_delivered {
+            return Err(BridgeError::Storage(format!(
+                "NoUnreservedSpend amount mismatch for saga {} on receipt {rk}",
+                saga.saga_id
+            )));
+        }
+    }
+    Ok(())
+}

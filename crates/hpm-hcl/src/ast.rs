@@ -112,6 +112,10 @@ pub enum BlockKind {
     Asset,
     /// `contract "<name>" { ... }`
     Contract,
+    /// `protocol "<slug>" { ... }` declarative protocol metadata & discovery descriptor.
+    Protocol,
+    /// Nested `discovery { ... }` block inside `protocol`.
+    Discovery,
     /// `risk_mandate "<name>" { ... }`
     RiskMandate,
     /// `read "<name>" { ... }`
@@ -150,6 +154,8 @@ impl BlockKind {
             "locals" => Self::Locals,
             "asset" => Self::Asset,
             "contract" => Self::Contract,
+            "protocol" => Self::Protocol,
+            "discovery" => Self::Discovery,
             "risk_mandate" => Self::RiskMandate,
             "read" => Self::Read,
             "position" => Self::Position,

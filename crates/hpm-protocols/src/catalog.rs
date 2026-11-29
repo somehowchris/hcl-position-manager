@@ -1,0 +1,1935 @@
+//! Closed-enum Top-50 `DeFi` protocol catalog (`SPEC-05 §3, §5`), static `ProtocolAdapter`
+//! dispatch, custody/receipt typing, yield attribution metadata, and `ContractRegistry` wiring.
+//!
+//! Strictly ZERO `dyn`, ZERO `Box`, ZERO heap string cloning on metadata lookups (`&'static str`
+//! descriptors per `ADR-024`).
+
+use hpm_domain::{
+    AssetId, Chain, DiagCode, ProtocolArchetype, ProtocolId, ReceiptStandard, YieldComponentKind,
+};
+use hpm_pool_state::PoolKindTag;
+use hpm_registry::{ContractRegistry, VerifiedContract};
+use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
+
+use crate::error::ProtocolError;
+
+/// Closed taxonomy of HCL protocol action verbs (`SPEC-05 §5`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed HCL protocol verb ontology matching SPEC-01 and SPEC-05"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolVerb {
+    /// Supply / mint / wrap / add liquidity.
+    Deposit,
+    /// Redeem / burn / unwrap / remove liquidity.
+    Withdraw,
+    /// Spot token-for-token exchange.
+    Swap,
+    /// Open or expand a lending debt position.
+    Borrow,
+    /// Repay lending debt.
+    Repay,
+    /// Harvest swap fees, YT yield, or protocol incentive emissions.
+    Claim,
+    /// Rebalance ticks, adjust collateral/eMode, or update vault parameters.
+    Update,
+    /// Cross-chain bridge transfer (`SPEC-07`).
+    Bridge,
+}
+
+/// Compact 8-bit bitmask of supported [`ProtocolVerb`]s (zero heap allocations, zero struct bools).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProtocolVerbMask(u8);
+
+impl ProtocolVerbMask {
+    /// `deposit` verb bit.
+    pub const DEPOSIT: u8 = 1 << 0;
+    /// `withdraw` verb bit.
+    pub const WITHDRAW: u8 = 1 << 1;
+    /// `swap` verb bit.
+    pub const SWAP: u8 = 1 << 2;
+    /// `borrow` verb bit.
+    pub const BORROW: u8 = 1 << 3;
+    /// `repay` verb bit.
+    pub const REPAY: u8 = 1 << 4;
+    /// `claim` verb bit.
+    pub const CLAIM: u8 = 1 << 5;
+    /// `update` verb bit.
+    pub const UPDATE: u8 = 1 << 6;
+    /// `bridge` verb bit.
+    pub const BRIDGE: u8 = 1 << 7;
+
+    /// Constructs a verb mask from raw bits.
+    #[must_use]
+    pub const fn new(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    /// Returns `true` iff `verb` is supported.
+    #[must_use]
+    pub const fn supports(self, verb: ProtocolVerb) -> bool {
+        let bit = match verb {
+            ProtocolVerb::Deposit => Self::DEPOSIT,
+            ProtocolVerb::Withdraw => Self::WITHDRAW,
+            ProtocolVerb::Swap => Self::SWAP,
+            ProtocolVerb::Borrow => Self::BORROW,
+            ProtocolVerb::Repay => Self::REPAY,
+            ProtocolVerb::Claim => Self::CLAIM,
+            ProtocolVerb::Update => Self::UPDATE,
+            ProtocolVerb::Bridge => Self::BRIDGE,
+        };
+        (self.0 & bit) != 0
+    }
+
+    /// Raw bitmask.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+}
+
+/// Compact 8-bit bitmask of supported EVM [`Chain`] deployments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ChainMask(u8);
+
+impl ChainMask {
+    /// Ethereum Mainnet (`1`).
+    pub const ETHEREUM: u8 = 1 << 0;
+    /// Base Mainnet (`8453`).
+    pub const BASE: u8 = 1 << 1;
+    /// Optimism Mainnet (`10`).
+    pub const OPTIMISM: u8 = 1 << 2;
+    /// Arbitrum One (`42161`).
+    pub const ARBITRUM: u8 = 1 << 3;
+    /// All four first-class chains.
+    pub const ALL: Self = Self(Self::ETHEREUM | Self::BASE | Self::OPTIMISM | Self::ARBITRUM);
+
+    /// Constructs a chain mask from raw bits.
+    #[must_use]
+    pub const fn new(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    /// Returns `true` iff `chain` is supported.
+    #[must_use]
+    pub const fn supports(self, chain: Chain) -> bool {
+        let bit = match chain {
+            Chain::EthereumMainnet => Self::ETHEREUM,
+            Chain::Base => Self::BASE,
+            Chain::Optimism => Self::OPTIMISM,
+            Chain::ArbitrumOne => Self::ARBITRUM,
+        };
+        (self.0 & bit) != 0
+    }
+}
+
+/// Protocol integration tier (`SPEC-05 §5`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 3-tier protocol priority classification from SPEC-05"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolTier {
+    /// Tier 1 mandatory deep integration (`SPEC-05 §4`).
+    Tier1Mandatory,
+    /// Tier 2 production archetype-shared integration.
+    Tier2Production,
+    /// Tier 3 long-tail archetype-shared integration.
+    Tier3LongTail,
+}
+
+/// Static composability classification for downstream fungible ERC-20 / Pendle SY slots (`E3023`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed receipt composability classification enforcing GPT-6.2 Failure Case #4"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyComposability {
+    /// Receipt is a fungible ERC-20 / ERC-4626 token directly eligible for SY / vault composition.
+    DirectlyComposableErc20,
+    /// Receipt is non-fungible (e.g. ERC-721 CLMM NFT) and MUST be wrapped through a fungible
+    /// wrapper (such as `ProtocolId::BeefyClm`) before entering a fungible ERC-20 / Pendle SY slot.
+    RequiresWrapper(ProtocolId),
+    /// Receipt cannot be wrapped as a fungible yield asset (e.g., debt liability or bridge intent).
+    NonComposable,
+}
+
+/// Custody and receipt-standard metadata preventing ERC-721 / ERC-20 confusion (`E3023`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CustodyProfile {
+    /// Canonical receipt standard issued on `deposit`.
+    pub receipt_standard: ReceiptStandard,
+    /// Whether the position can enter a fungible ERC-20 / Pendle SY slot directly or requires a wrapper.
+    pub sy_composability: SyComposability,
+    /// Optional secondary receipt standard (e.g., gauge receipt or debt token).
+    pub secondary_receipt: Option<ReceiptStandard>,
+}
+
+/// Static exit-lockup / cooldown semantics for dual valuation (`ValuationOutcome::Locked`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed exit liquidity timing model for protocol valuation"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitLiquidityKind {
+    /// Atomically exitable within a single EVM transaction.
+    InstantAtomic,
+    /// Subject to an epoch queue or cooldown lockup (reports `ValuationOutcome::Locked` when queued).
+    CooldownOrAsyncQueue,
+    /// Fixed maturity date: AMM exit pre-maturity, 1:1 redemption post-maturity.
+    MaturityBounded,
+}
+
+/// Static yield & fee attribution profile (`SPEC-04 §2.2` & `SPEC-05 §5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct YieldMetadata {
+    /// Primary organic return bucket (or `Principal` for 1:1 wrappers/bridges).
+    pub primary_yield: YieldComponentKind,
+    /// Optional separate trading-fee bucket (e.g., unstaked CLMM swap fees).
+    pub fee_component: Option<YieldComponentKind>,
+    /// Optional separate incentive emission bucket (e.g., AERO, VELO, WELL, PENDLE, CRV).
+    pub incentive_component: Option<YieldComponentKind>,
+    /// Exit timing classification.
+    pub exit_liquidity: ExitLiquidityKind,
+    /// Static human-readable attribution note (`ADR-024`: zero heap allocation).
+    pub attribution_note: &'static str,
+}
+
+/// Static metadata descriptor for every protocol in the Top-50 catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProtocolDescriptor {
+    /// Canonical closed protocol identifier.
+    pub id: ProtocolId,
+    /// Human-readable display name.
+    pub display_name: &'static str,
+    /// Priority tier (`1..3`).
+    pub tier: ProtocolTier,
+    /// Primary architectural archetype.
+    pub primary_archetype: ProtocolArchetype,
+    /// Optional secondary archetype for hybrid protocols (e.g., Aerodrome AMM + Ve33 Gauge).
+    pub secondary_archetype: Option<ProtocolArchetype>,
+    /// Supported EVM networks.
+    pub chains: ChainMask,
+    /// Supported HCL verbs.
+    pub verbs: ProtocolVerbMask,
+    /// Receipt standard and composability profile.
+    pub custody: CustodyProfile,
+    /// Yield/fee separation metadata.
+    pub yield_meta: YieldMetadata,
+    /// Protocol family slug inside `contracts/manifest.toml` (empty if factory-only / off-manifest).
+    pub manifest_slug: &'static str,
+}
+
+/// All Top-50 `DeFi` protocols (plus bridge suite & canonical infrastructure) in deterministic order.
+pub const ALL_PROTOCOLS: &[ProtocolId] = &[
+    ProtocolId::Weth,
+    ProtocolId::AerodromeV2,
+    ProtocolId::AerodromeSlipstream,
+    ProtocolId::VelodromeV2,
+    ProtocolId::VelodromeSlipstream,
+    ProtocolId::AaveV2,
+    ProtocolId::AaveV3,
+    ProtocolId::AaveV4,
+    ProtocolId::MoonwellCore,
+    ProtocolId::MoonwellMetaMorpho,
+    ProtocolId::BeefyV7,
+    ProtocolId::BeefyClm,
+    ProtocolId::PendleV4,
+    ProtocolId::SpectraV2,
+    ProtocolId::Makina,
+    ProtocolId::UniswapV2,
+    ProtocolId::UniswapV3,
+    ProtocolId::UniswapV4,
+    ProtocolId::MorphoBlue,
+    ProtocolId::MetaMorpho,
+    ProtocolId::CurveStableSwapNg,
+    ProtocolId::CurveCryptoSwap,
+    ProtocolId::BalancerV2,
+    ProtocolId::BalancerV3,
+    ProtocolId::Lido,
+    ProtocolId::Spark,
+    ProtocolId::CompoundV3,
+    ProtocolId::Fluid,
+    ProtocolId::EulerV2,
+    ProtocolId::Sky,
+    ProtocolId::Ethena,
+    ProtocolId::EtherFi,
+    ProtocolId::RocketPool,
+    ProtocolId::CoinbaseWrapped,
+    ProtocolId::Usual,
+    ProtocolId::Lombard,
+    ProtocolId::Convex,
+    ProtocolId::Aura,
+    ProtocolId::YearnV3,
+    ProtocolId::Frax,
+    ProtocolId::Silo,
+    ProtocolId::Gearbox,
+    ProtocolId::MaverickV2,
+    ProtocolId::PancakeSwapV3,
+    ProtocolId::SushiSwap,
+    ProtocolId::Seamless,
+    ProtocolId::ExtraFinance,
+    ProtocolId::CurveLlamaLend,
+    ProtocolId::Gyroscope,
+    ProtocolId::AcrossV3,
+    ProtocolId::CctpV2,
+    ProtocolId::StargateV2,
+    ProtocolId::ChainlinkCcip,
+    ProtocolId::Everclear,
+    ProtocolId::Relay,
+    ProtocolId::Hyperlane,
+    ProtocolId::SuperchainErc20,
+    ProtocolId::OpStackNativeBridge,
+    ProtocolId::Multicall3,
+    ProtocolId::Permit2,
+];
+
+/// Closed static-dispatch protocol adapter enum (`SPEC-05 §3.2`, zero `dyn`, zero `Box`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed static-dispatch protocol adapter enum replacing dynamic trait objects per Law 1"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolAdapter {
+    // === Tier 1 Mandatory Protocols ===
+    /// WETH9 exact 1:1 native ETH wrapper.
+    Weth,
+    /// Aerodrome v2 volatile/stable AMM + gauge (Base).
+    AerodromeV2,
+    /// Aerodrome Slipstream CLMM + ERC-721 NFT + gauge (Base).
+    AerodromeSlipstream,
+    /// Velodrome v2 volatile/stable AMM + gauge (Optimism).
+    VelodromeV2,
+    /// Velodrome Slipstream CLMM + ERC-721 NFT + gauge (Optimism).
+    VelodromeSlipstream,
+    /// Aave v2 lending pool (Mainnet).
+    AaveV2,
+    /// Aave v3 lending pools (Mainnet / Base / OP / Arb).
+    AaveV3,
+    /// Aave v4 Liquidity Hub + Spoke architecture (Mainnet).
+    AaveV4,
+    /// Moonwell core Compound-v2 Unitroller + mTokens (Base / OP).
+    MoonwellCore,
+    /// Moonwell curated `MetaMorpho` ERC-4626 vaults (Base).
+    MoonwellMetaMorpho,
+    /// Beefy Vault v7 auto-compounder (`getPricePerFullShare`).
+    BeefyV7,
+    /// Beefy Cowcentrated CLM fungible ERC-20 wrapper (`mooCow` shares -> composable with Pendle SY).
+    BeefyClm,
+    /// Pendle v3/v4 yield tokenization (`SY`/`PT`/`YT`/Market logit AMM + Router Diamond).
+    PendleV4,
+    /// Spectra v2 yield tokenization (ERC-4626 IBT -> PT/YT + Curve pool).
+    SpectraV2,
+    /// Makina Machine / Caliber / Depositor / Redeemer / `SecurityModule`.
+    MakinaMachine,
+    /// Uniswap v2 constant-product AMM (`x*y=k`).
+    UniswapV2,
+    /// Uniswap v3 CLMM (`sqrtPriceX96` + ERC-721 NFT).
+    UniswapV3,
+    /// Uniswap v4 singleton `PoolManager` + `HookPolicy` + native `Currency(0)`.
+    UniswapV4,
+
+    // === Tier 2 & 3 Archetype-Shared Production Adapters (Remaining Top-50 Coverage) ===
+    /// Generic ERC-4626 tokenized vault (`MetaMorpho`, Sky `sUSDS`, Yearn v3, Usual, etc.).
+    Erc4626Vault(ProtocolId),
+    /// Curve StableSwap-NG & `CryptoSwap` AMMs.
+    CurveStableSwapNg(ProtocolId),
+    /// Balancer v2 / v3 weighted & stable / Gyro E-CLP singleton vaults.
+    BalancerWeightedV3(ProtocolId),
+    /// Isolated / vault lending (`MorphoBlue`, `EulerV2`, `CompoundV3`, `Spark`, `Fluid`, `Frax`,
+    /// `Silo`, `Gearbox`, `Seamless`, `ExtraFinance`, `CurveLlamaLend`).
+    LendingIsolated(ProtocolId),
+    /// Liquid staking / restaking (`Lido` wstETH, `RocketPool` rETH, `CoinbaseWrapped` cbETH,
+    /// `EtherFi` weETH, `Ethena` sUSDe, `Lombard` LBTC).
+    LiquidStaking(ProtocolId),
+    /// Staking gauge / booster wrappers (`Convex`, `Aura`).
+    GaugeBooster(ProtocolId),
+    /// Perpetual / moving-bin / spot-vault liquidity venues (`MaverickV2`, `PancakeSwapV3`, `SushiSwap`).
+    PerpSpotVault(ProtocolId),
+    /// Cross-chain bridge protocols (`AcrossV3`, `CctpV2`, `StargateV2`, `ChainlinkCcip`, etc.).
+    CrossChainBridge(ProtocolId),
+}
+
+impl ProtocolAdapter {
+    /// Resolves any Top-50 [`ProtocolId`] into its concrete static-dispatch [`ProtocolAdapter`].
+    ///
+    /// Returns `None` ONLY for infrastructure primitives (`Multicall3`, `Permit2`) that are not
+    /// investment or liquidity protocols.
+    #[must_use]
+    pub const fn from_protocol_id(id: ProtocolId) -> Option<Self> {
+        match id {
+            ProtocolId::Weth => Some(Self::Weth),
+            ProtocolId::AerodromeV2 => Some(Self::AerodromeV2),
+            ProtocolId::AerodromeSlipstream => Some(Self::AerodromeSlipstream),
+            ProtocolId::VelodromeV2 => Some(Self::VelodromeV2),
+            ProtocolId::VelodromeSlipstream => Some(Self::VelodromeSlipstream),
+            ProtocolId::AaveV2 => Some(Self::AaveV2),
+            ProtocolId::AaveV3 => Some(Self::AaveV3),
+            ProtocolId::AaveV4 => Some(Self::AaveV4),
+            ProtocolId::MoonwellCore => Some(Self::MoonwellCore),
+            ProtocolId::MoonwellMetaMorpho => Some(Self::MoonwellMetaMorpho),
+            ProtocolId::BeefyV7 => Some(Self::BeefyV7),
+            ProtocolId::BeefyClm => Some(Self::BeefyClm),
+            ProtocolId::PendleV4 => Some(Self::PendleV4),
+            ProtocolId::SpectraV2 => Some(Self::SpectraV2),
+            ProtocolId::Makina => Some(Self::MakinaMachine),
+            ProtocolId::UniswapV2 => Some(Self::UniswapV2),
+            ProtocolId::UniswapV3 => Some(Self::UniswapV3),
+            ProtocolId::UniswapV4 => Some(Self::UniswapV4),
+            ProtocolId::MetaMorpho | ProtocolId::Sky | ProtocolId::Usual | ProtocolId::YearnV3 => {
+                Some(Self::Erc4626Vault(id))
+            }
+            ProtocolId::CurveStableSwapNg | ProtocolId::CurveCryptoSwap => {
+                Some(Self::CurveStableSwapNg(id))
+            }
+            ProtocolId::BalancerV2 | ProtocolId::BalancerV3 | ProtocolId::Gyroscope => {
+                Some(Self::BalancerWeightedV3(id))
+            }
+            ProtocolId::MorphoBlue
+            | ProtocolId::Spark
+            | ProtocolId::CompoundV3
+            | ProtocolId::Fluid
+            | ProtocolId::EulerV2
+            | ProtocolId::Frax
+            | ProtocolId::Silo
+            | ProtocolId::Gearbox
+            | ProtocolId::Seamless
+            | ProtocolId::ExtraFinance
+            | ProtocolId::CurveLlamaLend => Some(Self::LendingIsolated(id)),
+            ProtocolId::Lido
+            | ProtocolId::Ethena
+            | ProtocolId::EtherFi
+            | ProtocolId::RocketPool
+            | ProtocolId::CoinbaseWrapped
+            | ProtocolId::Lombard => Some(Self::LiquidStaking(id)),
+            ProtocolId::Convex | ProtocolId::Aura => Some(Self::GaugeBooster(id)),
+            ProtocolId::MaverickV2 | ProtocolId::PancakeSwapV3 | ProtocolId::SushiSwap => {
+                Some(Self::PerpSpotVault(id))
+            }
+            ProtocolId::AcrossV3
+            | ProtocolId::CctpV2
+            | ProtocolId::StargateV2
+            | ProtocolId::ChainlinkCcip
+            | ProtocolId::Everclear
+            | ProtocolId::Relay
+            | ProtocolId::Hyperlane
+            | ProtocolId::SuperchainErc20
+            | ProtocolId::OpStackNativeBridge => Some(Self::CrossChainBridge(id)),
+            ProtocolId::Multicall3 | ProtocolId::Permit2 => None,
+        }
+    }
+
+    /// Maps an `hpm_pool_state::PoolKindTag` to its default swap [`ProtocolAdapter`] on `chain`.
+    #[must_use]
+    pub const fn from_pool_kind(tag: PoolKindTag, chain: Chain) -> Self {
+        match tag {
+            PoolKindTag::UniV2 => Self::UniswapV2,
+            PoolKindTag::AeroV2 => match chain {
+                Chain::Optimism => Self::VelodromeV2,
+                Chain::Base | Chain::EthereumMainnet | Chain::ArbitrumOne => Self::AerodromeV2,
+            },
+            PoolKindTag::UniV3 => Self::UniswapV3,
+            PoolKindTag::AeroCl => match chain {
+                Chain::Optimism => Self::VelodromeSlipstream,
+                Chain::Base | Chain::EthereumMainnet | Chain::ArbitrumOne => {
+                    Self::AerodromeSlipstream
+                }
+            },
+            PoolKindTag::UniV4 => Self::UniswapV4,
+            PoolKindTag::CurveNg => Self::CurveStableSwapNg(ProtocolId::CurveStableSwapNg),
+            PoolKindTag::Balancer => Self::BalancerWeightedV3(ProtocolId::BalancerV3),
+            PoolKindTag::Pendle => Self::PendleV4,
+            PoolKindTag::Erc4626 => Self::Erc4626Vault(ProtocolId::MetaMorpho),
+        }
+    }
+
+    /// Returns the underlying canonical [`ProtocolId`].
+    #[must_use]
+    pub const fn protocol_id(self) -> ProtocolId {
+        match self {
+            Self::Weth => ProtocolId::Weth,
+            Self::AerodromeV2 => ProtocolId::AerodromeV2,
+            Self::AerodromeSlipstream => ProtocolId::AerodromeSlipstream,
+            Self::VelodromeV2 => ProtocolId::VelodromeV2,
+            Self::VelodromeSlipstream => ProtocolId::VelodromeSlipstream,
+            Self::AaveV2 => ProtocolId::AaveV2,
+            Self::AaveV3 => ProtocolId::AaveV3,
+            Self::AaveV4 => ProtocolId::AaveV4,
+            Self::MoonwellCore => ProtocolId::MoonwellCore,
+            Self::MoonwellMetaMorpho => ProtocolId::MoonwellMetaMorpho,
+            Self::BeefyV7 => ProtocolId::BeefyV7,
+            Self::BeefyClm => ProtocolId::BeefyClm,
+            Self::PendleV4 => ProtocolId::PendleV4,
+            Self::SpectraV2 => ProtocolId::SpectraV2,
+            Self::MakinaMachine => ProtocolId::Makina,
+            Self::UniswapV2 => ProtocolId::UniswapV2,
+            Self::UniswapV3 => ProtocolId::UniswapV3,
+            Self::UniswapV4 => ProtocolId::UniswapV4,
+            Self::Erc4626Vault(id)
+            | Self::CurveStableSwapNg(id)
+            | Self::BalancerWeightedV3(id)
+            | Self::LendingIsolated(id)
+            | Self::LiquidStaking(id)
+            | Self::GaugeBooster(id)
+            | Self::PerpSpotVault(id)
+            | Self::CrossChainBridge(id) => id,
+        }
+    }
+
+    /// Returns the static [`ProtocolDescriptor`] for this adapter (zero allocation).
+    #[must_use]
+    pub const fn descriptor(self) -> ProtocolDescriptor {
+        describe_protocol(self.protocol_id())
+    }
+
+    /// Returns the primary [`ProtocolArchetype`] for this adapter.
+    #[must_use]
+    pub const fn archetype(self) -> ProtocolArchetype {
+        self.descriptor().primary_archetype
+    }
+
+    /// Returns the custody & receipt profile for this adapter.
+    #[must_use]
+    pub const fn custody_profile(self) -> CustodyProfile {
+        self.descriptor().custody
+    }
+
+    /// Returns the yield & fee attribution metadata for this adapter.
+    #[must_use]
+    pub const fn yield_metadata(self) -> YieldMetadata {
+        self.descriptor().yield_meta
+    }
+
+    /// Validates that `chain` and `verb` are supported by this adapter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::UnsupportedChain`] or [`ProtocolError::UnsupportedVerb`].
+    pub const fn ensure_supported(
+        self,
+        chain: Chain,
+        verb: ProtocolVerb,
+    ) -> Result<(), ProtocolError> {
+        let desc = self.descriptor();
+        if !desc.chains.supports(chain) {
+            return Err(ProtocolError::UnsupportedChain {
+                protocol: desc.id,
+                chain,
+            });
+        }
+        if !desc.verbs.supports(verb) {
+            return Err(ProtocolError::UnsupportedVerb {
+                protocol: desc.id,
+                verb,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Validates static cross-protocol receipt composability (`GPT-6.2 Failure Case #4`: `E3020` & `E3023`).
+///
+/// Ensures a non-fungible Aerodrome/Velodrome Slipstream or Uniswap v3 ERC-721 NFT CANNOT be
+/// wired directly into a fungible ERC-20 / Pendle SY slot without a fungible wrapper like
+/// [`ProtocolAdapter::BeefyClm`].
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::AssetMismatch`] (`E3020`) if `produced_asset != expected_asset`, or
+/// [`ProtocolError::IncompatibleReceiptStandard`] (`E3023`) if the upstream receipt standard does
+/// not satisfy `required_standard`.
+pub fn validate_position_composition(
+    producer: ProtocolAdapter,
+    produced_asset: AssetId,
+    expected_asset: AssetId,
+    required_standard: ReceiptStandard,
+) -> Result<(), ProtocolError> {
+    if produced_asset != expected_asset {
+        return Err(ProtocolError::AssetMismatch {
+            code: DiagCode::E3020,
+            expected: expected_asset,
+            actual: produced_asset,
+        });
+    }
+    let custody = producer.custody_profile();
+    let compatible = match required_standard {
+        ReceiptStandard::Erc20Fungible => matches!(
+            custody.receipt_standard,
+            ReceiptStandard::Erc20Fungible
+                | ReceiptStandard::Erc4626Share
+                | ReceiptStandard::RebasingToken
+        ),
+        other => custody.receipt_standard == other,
+    };
+    if !compatible {
+        let detail = match custody.sy_composability {
+            SyComposability::RequiresWrapper(ProtocolId::BeefyClm) => {
+                "CLMM ERC-721 NFT cannot enter fungible ERC-20 / Pendle SY slot directly; wrap via Beefy CLM (mooCow ERC-20) or use fungible v2 LP"
+            }
+            SyComposability::RequiresWrapper(_) => {
+                "position receipt requires a verified fungible ERC-20 wrapper before downstream composition"
+            }
+            SyComposability::NonComposable => {
+                "receipt standard is non-composable with downstream fungible slot"
+            }
+            SyComposability::DirectlyComposableErc20 => "receipt standard mismatch",
+        };
+        return Err(ProtocolError::IncompatibleReceiptStandard {
+            code: DiagCode::E3023,
+            expected: required_standard,
+            actual: custody.receipt_standard,
+            detail,
+        });
+    }
+    Ok(())
+}
+
+/// Resolves a manifest entry's `(protocol, version, archetype)` fields to its canonical
+/// [`ProtocolId`] without heap allocations.
+#[must_use]
+pub fn protocol_from_manifest_fields(
+    protocol_slug: &str,
+    version: &str,
+    archetype: ProtocolArchetype,
+) -> Option<ProtocolId> {
+    match protocol_slug {
+        "weth" => Some(ProtocolId::Weth),
+        "aerodrome" => match archetype {
+            ProtocolArchetype::ClmmSolidly | ProtocolArchetype::ClmmSolidlyPool => {
+                Some(ProtocolId::AerodromeSlipstream)
+            }
+            _ => Some(ProtocolId::AerodromeV2),
+        },
+        "velodrome" => match archetype {
+            ProtocolArchetype::ClmmSolidly | ProtocolArchetype::ClmmSolidlyPool => {
+                Some(ProtocolId::VelodromeSlipstream)
+            }
+            _ => Some(ProtocolId::VelodromeV2),
+        },
+        "aave-v2" => Some(ProtocolId::AaveV2),
+        "aave-v3" => Some(ProtocolId::AaveV3),
+        "aave-v4" => Some(ProtocolId::AaveV4),
+        "moonwell" => match archetype {
+            ProtocolArchetype::Erc4626Vault => Some(ProtocolId::MoonwellMetaMorpho),
+            _ => Some(ProtocolId::MoonwellCore),
+        },
+        "beefy" => match archetype {
+            ProtocolArchetype::CowcentratedClmVault
+            | ProtocolArchetype::CowcentratedClmStrategy => Some(ProtocolId::BeefyClm),
+            _ => Some(ProtocolId::BeefyV7),
+        },
+        "pendle" => Some(ProtocolId::PendleV4),
+        "spectra" => Some(ProtocolId::SpectraV2),
+        "makina" => Some(ProtocolId::Makina),
+        "uniswap-v2" => Some(ProtocolId::UniswapV2),
+        "uniswap-v3" => Some(ProtocolId::UniswapV3),
+        "uniswap-v4" => Some(ProtocolId::UniswapV4),
+        "morpho" => Some(ProtocolId::MorphoBlue),
+        "curve" => Some(ProtocolId::CurveStableSwapNg),
+        "balancer" => {
+            if version.starts_with('2') || version.starts_with("v2") {
+                Some(ProtocolId::BalancerV2)
+            } else {
+                Some(ProtocolId::BalancerV3)
+            }
+        }
+        "lido" => Some(ProtocolId::Lido),
+        "across" => Some(ProtocolId::AcrossV3),
+        "cctp" => Some(ProtocolId::CctpV2),
+        "stargate" => Some(ProtocolId::StargateV2),
+        "chainlink-ccip" => Some(ProtocolId::ChainlinkCcip),
+        "everclear" => Some(ProtocolId::Everclear),
+        "relay" => Some(ProtocolId::Relay),
+        "superchain" => Some(ProtocolId::SuperchainErc20),
+        "op-stack" => Some(ProtocolId::OpStackNativeBridge),
+        "multicall3" => Some(ProtocolId::Multicall3),
+        "permit2" => Some(ProtocolId::Permit2),
+        _ => None,
+    }
+}
+
+/// Borrows all manifest-verified contracts belonging to `(protocol, chain)` directly from
+/// [`ContractRegistry`] without cloning any strings or ABIs (`ADR-024`).
+#[must_use]
+pub fn resolve_manifest_contracts(
+    registry: &ContractRegistry,
+    protocol: ProtocolId,
+    chain: Chain,
+) -> SmallVec<[&VerifiedContract; 8]> {
+    let target_chain = chain.chain_id();
+    let mut out = SmallVec::new();
+    for contract in registry.iter_contracts() {
+        if contract.chain_id != target_chain {
+            continue;
+        }
+        if protocol_from_manifest_fields(&contract.protocol, &contract.version, contract.archetype)
+            == Some(protocol)
+        {
+            out.push(contract);
+        }
+    }
+    out
+}
+
+/// Exhaustive compile-time metadata catalog covering EVERY Top-50 `DeFi` protocol (`SPEC-05 §5`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive static const lookup table over all 60 closed ProtocolId variants"
+)]
+#[must_use]
+pub const fn describe_protocol(id: ProtocolId) -> ProtocolDescriptor {
+    const V_DW: ProtocolVerbMask =
+        ProtocolVerbMask::new(ProtocolVerbMask::DEPOSIT | ProtocolVerbMask::WITHDRAW);
+    const V_DWS: ProtocolVerbMask = ProtocolVerbMask::new(
+        ProtocolVerbMask::DEPOSIT | ProtocolVerbMask::WITHDRAW | ProtocolVerbMask::SWAP,
+    );
+    const V_DWSC: ProtocolVerbMask = ProtocolVerbMask::new(
+        ProtocolVerbMask::DEPOSIT
+            | ProtocolVerbMask::WITHDRAW
+            | ProtocolVerbMask::SWAP
+            | ProtocolVerbMask::CLAIM,
+    );
+    const V_CLMM: ProtocolVerbMask = ProtocolVerbMask::new(
+        ProtocolVerbMask::DEPOSIT
+            | ProtocolVerbMask::UPDATE
+            | ProtocolVerbMask::WITHDRAW
+            | ProtocolVerbMask::SWAP
+            | ProtocolVerbMask::CLAIM,
+    );
+    const V_LEND: ProtocolVerbMask = ProtocolVerbMask::new(
+        ProtocolVerbMask::DEPOSIT
+            | ProtocolVerbMask::WITHDRAW
+            | ProtocolVerbMask::BORROW
+            | ProtocolVerbMask::REPAY,
+    );
+    const V_LEND_CLAIM: ProtocolVerbMask = ProtocolVerbMask::new(
+        ProtocolVerbMask::DEPOSIT
+            | ProtocolVerbMask::WITHDRAW
+            | ProtocolVerbMask::BORROW
+            | ProtocolVerbMask::REPAY
+            | ProtocolVerbMask::CLAIM,
+    );
+    const V_DWC: ProtocolVerbMask = ProtocolVerbMask::new(
+        ProtocolVerbMask::DEPOSIT | ProtocolVerbMask::WITHDRAW | ProtocolVerbMask::CLAIM,
+    );
+
+    const C_ETH: ChainMask = ChainMask::new(ChainMask::ETHEREUM);
+    const C_BASE: ChainMask = ChainMask::new(ChainMask::BASE);
+    const C_OP: ChainMask = ChainMask::new(ChainMask::OPTIMISM);
+    const C_ETH_BASE: ChainMask = ChainMask::new(ChainMask::ETHEREUM | ChainMask::BASE);
+    const C_ETH_ARB: ChainMask = ChainMask::new(ChainMask::ETHEREUM | ChainMask::ARBITRUM);
+    const C_BASE_OP: ChainMask = ChainMask::new(ChainMask::BASE | ChainMask::OPTIMISM);
+    const C_ETH_BASE_ARB: ChainMask =
+        ChainMask::new(ChainMask::ETHEREUM | ChainMask::BASE | ChainMask::ARBITRUM);
+    const C_BASE_OP_ARB: ChainMask =
+        ChainMask::new(ChainMask::BASE | ChainMask::OPTIMISM | ChainMask::ARBITRUM);
+
+    match id {
+        ProtocolId::Weth => ProtocolDescriptor {
+            id,
+            display_name: "WETH9",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::WrappedNative,
+            secondary_archetype: None,
+            chains: ChainMask::ALL,
+            verbs: V_DW,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: Some(ReceiptStandard::Native),
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::Principal,
+                fee_component: None,
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "1:1 exact native ETH <-> WETH parity; zero slippage",
+            },
+            manifest_slug: "weth",
+        },
+        ProtocolId::AerodromeV2 => ProtocolDescriptor {
+            id,
+            display_name: "Aerodrome v2",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::SolidlyAmm,
+            secondary_archetype: Some(ProtocolArchetype::Ve33GaugeVoter),
+            chains: C_BASE,
+            verbs: V_DWSC,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::SwapFees,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "LP swap fees (unstaked) vs AERO gauge emissions (staked)",
+            },
+            manifest_slug: "aerodrome",
+        },
+        ProtocolId::AerodromeSlipstream => ProtocolDescriptor {
+            id,
+            display_name: "Aerodrome Slipstream",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::ClmmSolidly,
+            secondary_archetype: Some(ProtocolArchetype::Ve33Gauge),
+            chains: C_BASE,
+            verbs: V_CLMM,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc721Nft,
+                sy_composability: SyComposability::RequiresWrapper(ProtocolId::BeefyClm),
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::SwapFees,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Unstaked earns swap fees only; staked in CLGauge routes 100% fees to veAERO and pays AERO emissions; requires BeefyCLM wrapper for SY",
+            },
+            manifest_slug: "aerodrome",
+        },
+        ProtocolId::VelodromeV2 => ProtocolDescriptor {
+            id,
+            display_name: "Velodrome v2",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::SolidlyAmm,
+            secondary_archetype: Some(ProtocolArchetype::Ve33GaugeVoter),
+            chains: C_OP,
+            verbs: V_DWSC,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::SwapFees,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "LP swap fees (unstaked) vs VELO gauge emissions (staked)",
+            },
+            manifest_slug: "velodrome",
+        },
+        ProtocolId::VelodromeSlipstream => ProtocolDescriptor {
+            id,
+            display_name: "Velodrome Slipstream",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::ClmmSolidly,
+            secondary_archetype: Some(ProtocolArchetype::Ve33Gauge),
+            chains: C_OP,
+            verbs: V_CLMM,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc721Nft,
+                sy_composability: SyComposability::RequiresWrapper(ProtocolId::BeefyClm),
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::SwapFees,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Unstaked earns swap fees only; staked earns VELO emissions only; requires BeefyCLM wrapper for SY",
+            },
+            manifest_slug: "velodrome",
+        },
+        ProtocolId::AaveV2 => ProtocolDescriptor {
+            id,
+            display_name: "Aave v2",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::LendingPool,
+            secondary_archetype: None,
+            chains: C_ETH,
+            verbs: V_LEND,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::RebasingToken,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: Some(ReceiptStandard::DebtToken),
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Scaled aToken liquidity index accrual vs variable borrow interest",
+            },
+            manifest_slug: "aave-v2",
+        },
+        ProtocolId::AaveV3 => ProtocolDescriptor {
+            id,
+            display_name: "Aave v3",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::LendingPool,
+            secondary_archetype: None,
+            chains: ChainMask::ALL,
+            verbs: V_LEND_CLAIM,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::RebasingToken,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: Some(ReceiptStandard::DebtToken),
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Scaled aToken supply index + eMode + RewardsController incentives",
+            },
+            manifest_slug: "aave-v3",
+        },
+        ProtocolId::AaveV4 => ProtocolDescriptor {
+            id,
+            display_name: "Aave v4",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::LendingLiquidityHub,
+            secondary_archetype: Some(ProtocolArchetype::LendingSpoke),
+            chains: C_ETH,
+            verbs: ProtocolVerbMask::new(V_LEND.bits() | ProtocolVerbMask::UPDATE),
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc4626Share,
+                sy_composability: SyComposability::NonComposable,
+                secondary_receipt: Some(ReceiptStandard::DebtToken),
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Hub/Spoke drawn shares, collateral-weighted dynamic risk premium, spoke draw caps",
+            },
+            manifest_slug: "aave-v4",
+        },
+        ProtocolId::MoonwellCore => ProtocolDescriptor {
+            id,
+            display_name: "Moonwell Core",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::CompoundV2Lending,
+            secondary_archetype: Some(ProtocolArchetype::CompoundV2MToken),
+            chains: C_BASE_OP,
+            verbs: V_LEND_CLAIM,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: Some(ReceiptStandard::DebtToken),
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "mToken exchangeRateStored accrual + MultiRewardDistributor WELL/OP",
+            },
+            manifest_slug: "moonwell",
+        },
+        ProtocolId::MoonwellMetaMorpho => ProtocolDescriptor {
+            id,
+            display_name: "Moonwell MetaMorpho",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::Erc4626Vault,
+            secondary_archetype: None,
+            chains: C_BASE,
+            verbs: V_DWC,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc4626Share,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "ERC-4626 share price appreciation + Morpho/Merkl rewards",
+            },
+            manifest_slug: "moonwell",
+        },
+        ProtocolId::BeefyV7 => ProtocolDescriptor {
+            id,
+            display_name: "Beefy Vault v7",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::AutoCompounderVault,
+            secondary_archetype: None,
+            chains: ChainMask::ALL,
+            verbs: V_DW,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: Some(YieldComponentKind::ProtocolFeesPaid),
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Auto-compounded getPricePerFullShare minus strategy withdrawalFee",
+            },
+            manifest_slug: "beefy",
+        },
+        ProtocolId::BeefyClm => ProtocolDescriptor {
+            id,
+            display_name: "Beefy CLM",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::CowcentratedClmVault,
+            secondary_archetype: Some(ProtocolArchetype::CowcentratedClmStrategy),
+            chains: C_BASE_OP_ARB,
+            verbs: V_DWC,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::SwapFees,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Fungible mooCow ERC-20 wrapper bridging non-fungible CLMM LP into composable ERC-20/Pendle SY shares",
+            },
+            manifest_slug: "beefy",
+        },
+        ProtocolId::PendleV4 => ProtocolDescriptor {
+            id,
+            display_name: "Pendle v4",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::YieldTokenizationRouter,
+            secondary_archetype: Some(ProtocolArchetype::YieldTokenizationMarket),
+            chains: C_ETH_BASE_ARB,
+            verbs: V_DWSC,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::MaturityBounded,
+                attribution_note: "Implied fixed PT convergence, YT accrued interest, and PENDLE rewards separated cleanly",
+            },
+            manifest_slug: "pendle",
+        },
+        ProtocolId::SpectraV2 => ProtocolDescriptor {
+            id,
+            display_name: "Spectra v2",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::YieldTokenizationRouter,
+            secondary_archetype: Some(ProtocolArchetype::PrincipalToken),
+            chains: C_ETH_BASE_ARB,
+            verbs: V_DWSC,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::MaturityBounded,
+                attribution_note: "ERC-4626 IBT getIBTRate accrual, YT claimYield, Curve pool swap fees",
+            },
+            manifest_slug: "spectra",
+        },
+        ProtocolId::Makina => ProtocolDescriptor {
+            id,
+            display_name: "Makina Finance",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::MakinaMachineVault,
+            secondary_archetype: Some(ProtocolArchetype::MakinaCaliberVM),
+            chains: C_ETH_BASE,
+            verbs: ProtocolVerbMask::new(V_DW.bits() | ProtocolVerbMask::UPDATE),
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc4626Share,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: Some(ReceiptStandard::Erc721Nft),
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: Some(YieldComponentKind::ProtocolFeesPaid),
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::CooldownOrAsyncQueue,
+                attribution_note: "Machine AUM share price oracle + Redeemer epoch queue + SecurityModule cooldown NFT lockup",
+            },
+            manifest_slug: "makina",
+        },
+        ProtocolId::UniswapV2 => ProtocolDescriptor {
+            id,
+            display_name: "Uniswap v2",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::ConstantProductAmm,
+            secondary_archetype: Some(ProtocolArchetype::ConstantProductAmmPool),
+            chains: ChainMask::ALL,
+            verbs: V_DWS,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::SwapFees,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "0.30% constant-product swap fee accrued directly in sqrt(k)",
+            },
+            manifest_slug: "uniswap-v2",
+        },
+        ProtocolId::UniswapV3 => ProtocolDescriptor {
+            id,
+            display_name: "Uniswap v3",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::ClmmV3,
+            secondary_archetype: Some(ProtocolArchetype::ClmmV3Pool),
+            chains: ChainMask::ALL,
+            verbs: V_CLMM,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc721Nft,
+                sy_composability: SyComposability::RequiresWrapper(ProtocolId::BeefyClm),
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::SwapFees,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Uncollected tokensOwed0/1 concentrated-liquidity swap fees",
+            },
+            manifest_slug: "uniswap-v3",
+        },
+        ProtocolId::UniswapV4 => ProtocolDescriptor {
+            id,
+            display_name: "Uniswap v4",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::SingletonHookAmm,
+            secondary_archetype: Some(ProtocolArchetype::UniversalRouter),
+            chains: ChainMask::ALL,
+            verbs: V_CLMM,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc721Nft,
+                sy_composability: SyComposability::RequiresWrapper(ProtocolId::BeefyClm),
+                secondary_receipt: Some(ReceiptStandard::Erc6909),
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::SwapFees,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Hook-policy classified PoolManager singleton fees + ERC-6909 claims",
+            },
+            manifest_slug: "uniswap-v4",
+        },
+        ProtocolId::MorphoBlue => ProtocolDescriptor {
+            id,
+            display_name: "Morpho Blue",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::SingletonLending,
+            secondary_archetype: None,
+            chains: C_ETH_BASE,
+            verbs: V_LEND,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc4626Share,
+                sy_composability: SyComposability::NonComposable,
+                secondary_receipt: Some(ReceiptStandard::DebtToken),
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Isolated LLTV market supply/borrow shares with zero cross-collateral",
+            },
+            manifest_slug: "morpho",
+        },
+        ProtocolId::MetaMorpho => ProtocolDescriptor {
+            id,
+            display_name: "MetaMorpho",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::Erc4626Vault,
+            secondary_archetype: None,
+            chains: C_ETH_BASE,
+            verbs: V_DWC,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc4626Share,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Multi-market curated ERC-4626 lending yield + MORPHO rewards",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::CurveStableSwapNg => ProtocolDescriptor {
+            id,
+            display_name: "Curve StableSwap-NG",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::StableSwapNg,
+            secondary_archetype: Some(ProtocolArchetype::StableSwapNgPool),
+            chains: ChainMask::ALL,
+            verbs: V_DWSC,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::SwapFees,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Virtual price swap fee appreciation + CRV gauge emissions",
+            },
+            manifest_slug: "curve",
+        },
+        ProtocolId::CurveCryptoSwap => ProtocolDescriptor {
+            id,
+            display_name: "Curve CryptoSwap",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::CryptoSwapAmm,
+            secondary_archetype: None,
+            chains: C_ETH_BASE_ARB,
+            verbs: V_DWSC,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::SwapFees,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Dynamic fee rebalance profit + CRV gauge emissions",
+            },
+            manifest_slug: "curve",
+        },
+        ProtocolId::BalancerV2 => ProtocolDescriptor {
+            id,
+            display_name: "Balancer v2",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::SingletonVaultAmm,
+            secondary_archetype: None,
+            chains: ChainMask::ALL,
+            verbs: V_DWS,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::SwapFees,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Weighted/stable BPT swap fees + rate-provider accrual",
+            },
+            manifest_slug: "balancer",
+        },
+        ProtocolId::BalancerV3 => ProtocolDescriptor {
+            id,
+            display_name: "Balancer v3",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::SingletonVaultAmm,
+            secondary_archetype: None,
+            chains: C_ETH_BASE,
+            verbs: V_DWS,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::SwapFees,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Singleton transient Vault + ERC-4626 buffered pools + hooks",
+            },
+            manifest_slug: "balancer",
+        },
+        ProtocolId::Lido => ProtocolDescriptor {
+            id,
+            display_name: "Lido wstETH",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::LiquidStaking,
+            secondary_archetype: None,
+            chains: ChainMask::ALL,
+            verbs: V_DWS,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: Some(ReceiptStandard::RebasingToken),
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Beacon staking yield via stEthPerToken exchange rate",
+            },
+            manifest_slug: "lido",
+        },
+        ProtocolId::Spark => ProtocolDescriptor {
+            id,
+            display_name: "Spark",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::LendingPool,
+            secondary_archetype: Some(ProtocolArchetype::Erc4626Vault),
+            chains: C_ETH_BASE,
+            verbs: V_LEND,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc4626Share,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: Some(ReceiptStandard::DebtToken),
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "SparkLend spToken + sUSDS/sDAI SSR/DSR continuous accrual",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::CompoundV3 => ProtocolDescriptor {
+            id,
+            display_name: "Compound v3 Comet",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::CompoundV3Comet,
+            secondary_archetype: None,
+            chains: ChainMask::ALL,
+            verbs: V_LEND_CLAIM,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::RebasingToken,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: Some(ReceiptStandard::DebtToken),
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Base supply/borrow rate index + COMP rewards",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::Fluid => ProtocolDescriptor {
+            id,
+            display_name: "Fluid",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::Erc4626Vault,
+            secondary_archetype: Some(ProtocolArchetype::LendingPool),
+            chains: C_ETH_BASE_ARB,
+            verbs: ProtocolVerbMask::new(V_LEND.bits() | ProtocolVerbMask::SWAP),
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc4626Share,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: Some(ReceiptStandard::Erc721Nft),
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "fToken ERC-4626 lending + smart-collateral DEX fee offset",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::EulerV2 => ProtocolDescriptor {
+            id,
+            display_name: "Euler v2",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::VaultLending,
+            secondary_archetype: Some(ProtocolArchetype::Erc4626Vault),
+            chains: C_ETH_BASE,
+            verbs: V_LEND,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc4626Share,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: Some(ReceiptStandard::DebtToken),
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "EVK ERC-4626 eVault supply yield with EVC deferred health checks",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::Sky => ProtocolDescriptor {
+            id,
+            display_name: "Sky sUSDS",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::Erc4626Vault,
+            secondary_archetype: None,
+            chains: C_ETH_BASE,
+            verbs: V_DW,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc4626Share,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Sky Savings Rate chi accumulator via ERC-4626 sUSDS",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::Ethena => ProtocolDescriptor {
+            id,
+            display_name: "Ethena sUSDe",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::Erc4626Vault,
+            secondary_archetype: None,
+            chains: C_ETH_BASE,
+            verbs: V_DW,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc4626Share,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::CooldownOrAsyncQueue,
+                attribution_note: "sUSDe staking accrual; unstake cooldown reports ValuationOutcome::Locked",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::EtherFi => ProtocolDescriptor {
+            id,
+            display_name: "Ether.fi weETH",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::LiquidStaking,
+            secondary_archetype: None,
+            chains: C_ETH_BASE_ARB,
+            verbs: V_DWS,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Non-rebasing weETH ETH staking + EigenLayer restaking accrual",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::RocketPool => ProtocolDescriptor {
+            id,
+            display_name: "Rocket Pool rETH",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::LiquidStaking,
+            secondary_archetype: None,
+            chains: ChainMask::ALL,
+            verbs: V_DWS,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Non-rebasing rETH getExchangeRate staking appreciation",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::CoinbaseWrapped => ProtocolDescriptor {
+            id,
+            display_name: "Coinbase cbETH / cbBTC",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::LiquidStaking,
+            secondary_archetype: None,
+            chains: C_ETH_BASE,
+            verbs: ProtocolVerbMask::new(ProtocolVerbMask::SWAP),
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "cbETH exchangeRate oracle vs spot AMM realizable spread",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::Usual => ProtocolDescriptor {
+            id,
+            display_name: "Usual USD0++",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::Erc4626Vault,
+            secondary_archetype: None,
+            chains: C_ETH,
+            verbs: V_DWC,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::MaturityBounded,
+                attribution_note: "T-Bill bond yield + USUAL emissions; floor vs secondary exit price",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::Lombard => ProtocolDescriptor {
+            id,
+            display_name: "Lombard LBTC",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::LiquidStaking,
+            secondary_archetype: None,
+            chains: C_ETH_BASE,
+            verbs: ProtocolVerbMask::new(ProtocolVerbMask::DEPOSIT | ProtocolVerbMask::SWAP),
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Babylon BTC liquid staking ERC-20",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::Convex => ProtocolDescriptor {
+            id,
+            display_name: "Convex Finance",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::Ve33GaugeVoter,
+            secondary_archetype: None,
+            chains: C_ETH_ARB,
+            verbs: V_DWC,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::IncentiveEmissions,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Boosted CRV + CVX + extra reward tokens on staked Curve LP",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::Aura => ProtocolDescriptor {
+            id,
+            display_name: "Aura Finance",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::Ve33GaugeVoter,
+            secondary_archetype: None,
+            chains: ChainMask::ALL,
+            verbs: V_DWC,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::IncentiveEmissions,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Boosted BAL + AURA emissions on staked BPT",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::YearnV3 => ProtocolDescriptor {
+            id,
+            display_name: "Yearn v3",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::Erc4626Vault,
+            secondary_archetype: None,
+            chains: C_ETH_BASE_ARB,
+            verbs: V_DW,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc4626Share,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: Some(YieldComponentKind::ProtocolFeesPaid),
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Multi-strategy ERC-4626 yVault PPS accrual",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::Frax => ProtocolDescriptor {
+            id,
+            display_name: "Frax",
+            tier: ProtocolTier::Tier2Production,
+            primary_archetype: ProtocolArchetype::Erc4626Vault,
+            secondary_archetype: Some(ProtocolArchetype::VaultLending),
+            chains: C_ETH_ARB,
+            verbs: V_LEND,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc4626Share,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: Some(ReceiptStandard::DebtToken),
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "sfrxETH / sFRAX ERC-4626 vaults + isolated Fraxlend pairs",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::Silo => ProtocolDescriptor {
+            id,
+            display_name: "Silo Finance",
+            tier: ProtocolTier::Tier3LongTail,
+            primary_archetype: ProtocolArchetype::VaultLending,
+            secondary_archetype: None,
+            chains: C_ETH_ARB,
+            verbs: V_LEND,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc4626Share,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: Some(ReceiptStandard::DebtToken),
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Isolated risk-silo lending share accrual",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::Gearbox => ProtocolDescriptor {
+            id,
+            display_name: "Gearbox v3",
+            tier: ProtocolTier::Tier3LongTail,
+            primary_archetype: ProtocolArchetype::VaultLending,
+            secondary_archetype: None,
+            chains: C_ETH_ARB,
+            verbs: V_LEND,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc4626Share,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: Some(ReceiptStandard::DebtToken),
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Passive Diesel ERC-4626 pool yield + leveraged Credit Accounts",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::MaverickV2 => ProtocolDescriptor {
+            id,
+            display_name: "Maverick v2",
+            tier: ProtocolTier::Tier3LongTail,
+            primary_archetype: ProtocolArchetype::ClmmV3,
+            secondary_archetype: None,
+            chains: C_ETH_BASE,
+            verbs: ProtocolVerbMask::new(V_DWS.bits() | ProtocolVerbMask::UPDATE),
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc721Nft,
+                sy_composability: SyComposability::NonComposable,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::SwapFees,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Directional moving-bin liquidity fees",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::PancakeSwapV3 => ProtocolDescriptor {
+            id,
+            display_name: "PancakeSwap v3",
+            tier: ProtocolTier::Tier3LongTail,
+            primary_archetype: ProtocolArchetype::ClmmV3,
+            secondary_archetype: None,
+            chains: C_ETH_BASE_ARB,
+            verbs: V_CLMM,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc721Nft,
+                sy_composability: SyComposability::RequiresWrapper(ProtocolId::BeefyClm),
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::SwapFees,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "V3-compatible CLMM fees + MasterChef v3 CAKE emissions",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::SushiSwap => ProtocolDescriptor {
+            id,
+            display_name: "SushiSwap",
+            tier: ProtocolTier::Tier3LongTail,
+            primary_archetype: ProtocolArchetype::ConstantProductAmm,
+            secondary_archetype: Some(ProtocolArchetype::ClmmV3),
+            chains: ChainMask::ALL,
+            verbs: V_DWS,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: Some(ReceiptStandard::Erc721Nft),
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::SwapFees,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "V2 LP & V3 CLMM trading fees",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::Seamless => ProtocolDescriptor {
+            id,
+            display_name: "Seamless Protocol",
+            tier: ProtocolTier::Tier3LongTail,
+            primary_archetype: ProtocolArchetype::LendingPool,
+            secondary_archetype: Some(ProtocolArchetype::Erc4626Vault),
+            chains: C_BASE,
+            verbs: V_LEND_CLAIM,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::RebasingToken,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: Some(ReceiptStandard::DebtToken),
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Aave v3 fork lending on Base + SEAM emissions + ILM vaults",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::ExtraFinance => ProtocolDescriptor {
+            id,
+            display_name: "Extra Finance",
+            tier: ProtocolTier::Tier3LongTail,
+            primary_archetype: ProtocolArchetype::VaultLending,
+            secondary_archetype: None,
+            chains: C_BASE_OP,
+            verbs: V_DWC,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Aerodrome/Velodrome leveraged yield lending reserves",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::CurveLlamaLend => ProtocolDescriptor {
+            id,
+            display_name: "Curve LlamaLend",
+            tier: ProtocolTier::Tier3LongTail,
+            primary_archetype: ProtocolArchetype::VaultLending,
+            secondary_archetype: None,
+            chains: C_ETH_ARB,
+            verbs: V_LEND,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc4626Share,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: Some(ReceiptStandard::DebtToken),
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::NativeYield,
+                fee_component: None,
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "LLAMMA soft-liquidation band conversion accounting + crvUSD",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::Gyroscope => ProtocolDescriptor {
+            id,
+            display_name: "Gyroscope E-CLP",
+            tier: ProtocolTier::Tier3LongTail,
+            primary_archetype: ProtocolArchetype::SingletonVaultAmm,
+            secondary_archetype: None,
+            chains: ChainMask::ALL,
+            verbs: V_DWS,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+                sy_composability: SyComposability::DirectlyComposableErc20,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::SwapFees,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Asymmetric elliptic concentrated stable curve BPT",
+            },
+            manifest_slug: "",
+        },
+        ProtocolId::AcrossV3 => {
+            bridge_descriptor(id, "Across v3", ProtocolArchetype::IntentBridge, "across")
+        }
+        ProtocolId::CctpV2 => bridge_descriptor(
+            id,
+            "Circle CCTP v2",
+            ProtocolArchetype::BurnMintBridge,
+            "cctp",
+        ),
+        ProtocolId::StargateV2 => bridge_descriptor(
+            id,
+            "Stargate v2",
+            ProtocolArchetype::OftLiquidityBridge,
+            "stargate",
+        ),
+        ProtocolId::ChainlinkCcip => bridge_descriptor(
+            id,
+            "Chainlink CCIP",
+            ProtocolArchetype::MessagingBridge,
+            "chainlink-ccip",
+        ),
+        ProtocolId::Everclear => bridge_descriptor(
+            id,
+            "Everclear",
+            ProtocolArchetype::ClearingBridge,
+            "everclear",
+        ),
+        ProtocolId::Relay => {
+            bridge_descriptor(id, "Relay", ProtocolArchetype::SolverBridge, "relay")
+        }
+        ProtocolId::Hyperlane => {
+            bridge_descriptor(id, "Hyperlane", ProtocolArchetype::MessagingBridge, "")
+        }
+        ProtocolId::SuperchainErc20 => bridge_descriptor(
+            id,
+            "SuperchainERC20",
+            ProtocolArchetype::NativeRollupBridge,
+            "superchain",
+        ),
+        ProtocolId::OpStackNativeBridge => bridge_descriptor(
+            id,
+            "OP Stack StandardBridge",
+            ProtocolArchetype::NativeRollupBridge,
+            "op-stack",
+        ),
+        ProtocolId::Multicall3 => ProtocolDescriptor {
+            id,
+            display_name: "Multicall3",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::ExecutionBatcher,
+            secondary_archetype: None,
+            chains: ChainMask::ALL,
+            verbs: ProtocolVerbMask::new(0),
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Native,
+                sy_composability: SyComposability::NonComposable,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::Principal,
+                fee_component: None,
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Canonical Multicall3 read/execution batcher",
+            },
+            manifest_slug: "multicall3",
+        },
+        ProtocolId::Permit2 => ProtocolDescriptor {
+            id,
+            display_name: "Permit2",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::AllowanceRouter,
+            secondary_archetype: None,
+            chains: ChainMask::ALL,
+            verbs: ProtocolVerbMask::new(0),
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Native,
+                sy_composability: SyComposability::NonComposable,
+                secondary_receipt: None,
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::Principal,
+                fee_component: None,
+                incentive_component: None,
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Canonical Permit2 allowance router",
+            },
+            manifest_slug: "permit2",
+        },
+    }
+}
+
+const fn bridge_descriptor(
+    id: ProtocolId,
+    display_name: &'static str,
+    archetype: ProtocolArchetype,
+    manifest_slug: &'static str,
+) -> ProtocolDescriptor {
+    ProtocolDescriptor {
+        id,
+        display_name,
+        tier: ProtocolTier::Tier1Mandatory,
+        primary_archetype: archetype,
+        secondary_archetype: None,
+        chains: ChainMask::ALL,
+        verbs: ProtocolVerbMask::new(ProtocolVerbMask::BRIDGE),
+        custody: CustodyProfile {
+            receipt_standard: ReceiptStandard::BridgeIntent,
+            sy_composability: SyComposability::NonComposable,
+            secondary_receipt: None,
+        },
+        yield_meta: YieldMetadata {
+            primary_yield: YieldComponentKind::Principal,
+            fee_component: Some(YieldComponentKind::ProtocolFeesPaid),
+            incentive_component: None,
+            exit_liquidity: ExitLiquidityKind::CooldownOrAsyncQueue,
+            attribution_note: "Source lock/burn -> async destination settlement saga (SPEC-07)",
+        },
+        manifest_slug,
+    }
+}

@@ -7,8 +7,37 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
+alloy-primitives.workspace = true
+alloy-rpc-client.workspace = true
+alloy-rpc-types-eth.workspace = true
+alloy-sol-types.workspace = true
+base-common-evm.workspace = true
+bytes.workspace = true
+hex.workspace = true
 hpm-domain.workspace = true
+hpm-exec.workspace = true
+hpm-execution-ir.workspace = true
+hpm-flow.workspace = true
+hpm-hcl.workspace = true
+hpm-lowering.workspace = true
+hpm-registry.workspace = true
+hpm-rpc.workspace = true
 hpm-runtime.workspace = true
+hpm-sim.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+hpm-bridge.workspace = true
+hpm-indexer.workspace = true
+hpm-protocols.workspace = true
 
 [lints]
 workspace = true

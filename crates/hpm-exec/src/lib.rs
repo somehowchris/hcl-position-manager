@@ -1,11 +1,48 @@
-//! Isolated transaction signer, nonce lease manager, and `ExecutionId`-gated broadcaster.
+//! Isolated transaction signer, pre-broadcast `ExecutionId` + store-backed
+//! [`hpm_bridge::BoundarySubmissionClaim`] safety gate, durable `redb` Journal-Before-Broadcast &
+//! [`NonceLease`] manager, and RPC-only [`Broadcaster`] (`SPEC-02`, `FC-01`, `FC-07`,
+//! `OFFCHAIN_EVM_DEVSECOPS`).
 //!
-//! This is the ONLY production crate in the workspace permitted to depend on signing primitives.
-//! Full implementation lands in Phase 3.
+//! This crate is the SOLE production crate in the workspace permitted to import
+//! `alloy-signer-local` (enforced by `cargo deny check` and `cargo run -p xtask --
+//! check-signer-isolation`).
+//!
+//! Strictly enforces:
+//! - Zero first-party `dyn`, zero `unsafe`, zero `f32`/`f64`, zero non-test panics/unwraps/`as`
+//! - `ZeroizeOnDrop` key/passphrase custody with strictly redacted `Debug` output
+//! - Pre-broadcast byte-identity verification of decoded signed EIP-1559 wire bytes against
+//!   [`hpm_execution_ir::SealedTxEnvelope`]
+//! - Durable ACID `redb` (`Durability::Immediate`) journaling BEFORE `eth_sendRawTransaction`
 
-use alloy_signer_local as _;
-use hpm_execution_ir as _;
-use hpm_rpc as _;
+#![deny(clippy::arithmetic_side_effects)]
+
+pub mod broadcaster;
+pub mod error;
+pub mod gate;
+pub mod journal;
+pub mod signer;
+
+pub use broadcaster::{
+    BroadcastClock, BroadcastReceipt, BroadcastedTx, Broadcaster, ReconciliationOutcome,
+};
+pub use error::ExecError;
+pub use gate::{
+    BroadcastAuthorization, ExecutionMode, VerifiedExecutionTicket, verify_broadcast_authorization,
+    verify_broadcast_authorization_at, verify_pre_broadcast_gate,
+};
+pub use journal::{
+    BackfillLegacyBroadcastRequest, BackfillPendingTxRequest, CURRENT_JOURNAL_SCHEMA_VERSION,
+    ExecutionJournal, JournalEntry, LeaseStatus, NonceLease, NonceLeaseRecord,
+    PersistedBoundaryClaimRef, ReceiptExecutionStatus, TxConfirmation, TxJournalState,
+    min_replacement_fee_bump,
+};
+pub use signer::{
+    Eip1559FeeParams, ExecutionSigner, ExternalWalletMode, KeystorePassphraseSource,
+    KeystoreSigner, LocalPrivateKeySigner, SecretKeyMaterial, SecretPassphrase, SignedEip1559Tx,
+    UnsignedEip1559Envelope, assemble_externally_signed_eip1559_tx, build_eip1559_from_sealed,
+    build_unsigned_eip1559_envelope, decode_and_recover_eip1559_raw_rlp, sign_eoa_tx_to_raw_rlp,
+    sign_sealed_tx_to_raw_rlp, verify_signed_tx_matches_sealed,
+};
 
 /// Canonical schema version for execution receipts.
 pub const EXEC_SCHEMA_VERSION: &str = hpm_domain::SCHEMA_VERSION;

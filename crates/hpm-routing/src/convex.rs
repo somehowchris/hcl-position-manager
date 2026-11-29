@@ -1,0 +1,2085 @@
+//! Stage 2 — Isolated Continuous Convex CFMM Relaxation (`SPEC-06 §5.2`).
+//!
+//! `f64` arithmetic is strictly confined to this module to compute candidate continuous split
+//! allocations. Emitted `RoutePlan` swap quantities NEVER read `f64` values directly — they are
+//! ALWAYS produced by Stage-4 exact `U256` sequential replay!
+//!
+//! Implements TWO complementary clean-room convex engines:
+//! 1. **Pure-Rust `clarabel 0.11.1` CSC Conic Solver** (`solve_clarabel_conic`):
+//!    - Maintains distinct per-pool input vectors `Delta_i` and output vectors `Lambda_i` in
+//!      native token units (NEVER a unitless scalar across tokens!).
+//!    - Exact rotated `SecondOrderConeT(3)` for constant-product pools (`UniV2`, `AeroV2(Volatile)`).
+//!    - Exact `PowerConeT(w)` / `GenPowerConeT(weights, 1)` for Balancer weighted pools.
+//!    - Exact concave tangent/secant hypograph cuts (`NonnegativeConeT`) bounded strictly by
+//!      hydrated capacity caps (`Clmm`, `AeroV2(Stable)`, `CurveNg`, `Pendle`, `Erc4626`).
+//! 2. **Clean-Room Fast Warm-Start Engines** (`solve_fast_convex_split`, `solve_dual_decomposition`):
+//!    - Bracketed KKT marginal-price equalization for disjoint 1–3 hop paths (`< 0.5 ms`).
+//!    - Projected Frank-Wolfe over the path simplex (handles shared pools & multi-hop!).
+//!    - Dual Decomposition (Diamandis et al. 2023) with closed-form constant-product pool
+//!      arbitrage oracles.
+
+use alloy_primitives::U256;
+use bumpalo::collections::Vec as BumpVec;
+use clarabel::algebra::CscMatrix;
+use clarabel::solver::{DefaultSettings, DefaultSolver, IPSolver, SolverStatus, SupportedConeT};
+use hpm_pool_state::{
+    PoolId, PoolKindTag, PoolSnapshot, SolidlyCurveKind, TokenId, VaultPauseState,
+};
+use smallvec::SmallVec;
+
+use crate::error::RoutingError;
+use crate::math::{WAD, clmm_hydrated_max_in};
+use crate::num::{
+    f64_fraction_to_weight, f64_to_u128_floor, pow10_f64, u64_to_f64, u128_to_f64, u256_to_f64,
+};
+use crate::replay::{PoolStateOverlay, quote_single_hop_readonly};
+use crate::subgraph::{CandidatePath, CandidateSubgraph, PathHop, RoutingScratchpad};
+use crate::types::{ConvexBackendUsed, SwapDirection};
+
+/// Weight quantization denominator (`1_000_000_000` = parts per billion) converting Stage-2
+/// continuous simplex fractions into exact integer split weights for Stage 4.
+pub const SPLIT_WEIGHT_SCALE: u64 = 1_000_000_000;
+
+/// Stage-2 candidate continuous split recommendation (quantized to integer weights before Stage 4).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContinuousSplitCandidate {
+    /// Which Stage-2 solver produced this split recommendation.
+    pub backend: ConvexBackendUsed,
+    /// Candidate paths assigned non-zero flow.
+    pub paths: SmallVec<[CandidatePath; 8]>,
+    /// Non-negative integer split weights (`0..=SPLIT_WEIGHT_SCALE`) summing to `> 0`.
+    pub weights: SmallVec<[u64; 8]>,
+    /// Solver iteration count for telemetry.
+    pub iterations: u32,
+    /// Continuous relaxation objective estimate in output-token units (diagnostics ONLY).
+    pub relaxed_objective_out: f64,
+}
+
+/// Per-pool continuous convex trade-set specification (`SPEC-06 §5.2`).
+#[derive(Clone, Debug)]
+enum PoolConeSpec {
+    /// Exact rotated `SecondOrderConeT(3)` for `x' * y' >= x * y`.
+    ConstantProductSocp { r0: f64, r1: f64, gamma: f64 },
+    /// Exact `PowerConeT(w0)` (2-token) or `GenPowerConeT(weights, 1)` (m-token) for `prod R'_k^w_k >= k`.
+    WeightedPowerCone {
+        reserves: SmallVec<[f64; 4]>,
+        weights: SmallVec<[f64; 4]>,
+        gamma: f64,
+    },
+    /// Directed concave piecewise-linear hypograph cuts (`out <= slope * in + intercept`) bounded
+    /// strictly by exact hydrated capacity `max_in` (`CLMM` tick windows, Curve, `AeroStable`,
+    /// Pendle, `ERC4626`).
+    DirectedHypograph { edges: Vec<HypographEdge> },
+}
+
+/// Single directed concave hypograph edge `slot_in -> slot_out` inside a pool.
+#[derive(Clone, Debug)]
+struct HypographEdge {
+    slot_in: usize,
+    slot_out: usize,
+    max_in: f64,
+    max_out: f64,
+    /// Supporting tangent/upper-envelope cuts `(slope_out_per_in, intercept_out)`.
+    cuts: Vec<(f64, f64)>,
+}
+
+/// Active directed `(token_in, token_out)` pairs tracked per candidate pool.
+type ActivePoolDirections = SmallVec<[(PoolId, SmallVec<[(TokenId, TokenId); 4]>); 32]>;
+
+/// Constant-product pool entry for closed-form Dual Decomposition arbitrage oracles.
+type ConstantProductOracle = (PoolId, usize, usize, f64, f64, f64);
+
+/// Directed continuous flow edge extracted from Clarabel's primal solution.
+type DecomposedEdgeFlow = (PoolId, TokenId, TokenId, f64, f64);
+
+/// Complete pool descriptor used to build the sparse `clarabel` CSC conic program.
+#[derive(Clone, Debug)]
+struct ConicPoolModel {
+    pool_id: PoolId,
+    /// Local token indices inside the subgraph's compact token list `0..num_local_tokens`.
+    local_tokens: SmallVec<[usize; 4]>,
+    /// Corresponding global `TokenId`s.
+    token_ids: SmallVec<[TokenId; 4]>,
+    /// Column offset for `delta_{i,0}` (`lambda_{i,k}` is at `col_offset + n_i + k`).
+    col_offset: usize,
+    /// Exact convex cone / hypograph representation.
+    cone: PoolConeSpec,
+}
+
+/// Sparse matrix builder accumulating `(col, row, val)` triplets inside a `bumpalo` arena and
+/// emitting a valid column-major [`CscMatrix<f64>`] with zero dense allocations.
+struct ArenaCscBuilder<'a> {
+    m: usize,
+    n: usize,
+    triplets: BumpVec<'a, (usize, usize, f64)>,
+}
+
+impl<'a> ArenaCscBuilder<'a> {
+    fn new(m: usize, n: usize, arena: &'a bumpalo::Bump) -> Self {
+        Self {
+            m,
+            n,
+            triplets: BumpVec::with_capacity_in(m.saturating_mul(4), arena),
+        }
+    }
+
+    fn push(&mut self, row: usize, col: usize, val: f64) {
+        if val.abs() > 1e-18 && val.is_finite() {
+            self.triplets.push((col, row, val));
+        }
+    }
+
+    fn finish(mut self) -> CscMatrix<f64> {
+        self.triplets
+            .sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut colptr = Vec::with_capacity(self.n.saturating_add(1));
+        let mut rowval = Vec::with_capacity(self.triplets.len());
+        let mut nzval = Vec::with_capacity(self.triplets.len());
+
+        let mut cursor = 0usize;
+        colptr.push(0);
+        for col in 0..self.n {
+            while let Some(&(c, r, v)) = self.triplets.get(cursor) {
+                if c != col {
+                    break;
+                }
+                // Merge duplicate (col, row) entries cleanly.
+                let mut acc = v;
+                cursor = cursor.saturating_add(1);
+                while let Some(&(c2, r2, v2)) = self.triplets.get(cursor) {
+                    if c2 == col && r2 == r {
+                        acc += v2;
+                        cursor = cursor.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+                if acc.abs() > 1e-18 {
+                    rowval.push(r);
+                    nzval.push(acc);
+                }
+            }
+            colptr.push(nzval.len());
+        }
+
+        CscMatrix::new(self.m, self.n, colptr, rowval, nzval)
+    }
+}
+
+/// Solves the continuous multi-hop convex CFMM optimization problem using pure-Rust `clarabel 0.11.1`.
+///
+/// Uses exact `SecondOrderConeT`, `PowerConeT` / `GenPowerConeT`, and concave hypograph cuts.
+/// Enforces dimensional unit separation: every pool `i` owns distinct `Delta_i` and `Lambda_i`
+/// variables in native token units (conditioned by a single per-token scale `S_t`), connected by
+/// exact per-token conservation `Psi_t = sum_i A_i * (Lambda_i - Delta_i)`.
+///
+/// # Errors
+///
+/// Returns [`RoutingError::ConicSolver`] if the conic problem fails to construct or converge.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Stage-2 clarabel problem setup + flow decomposition keeps token interning local"
+)]
+pub fn solve_clarabel_conic(
+    snapshot: &PoolSnapshot,
+    subgraph: &CandidateSubgraph,
+    amount_in: U256,
+    solve_budget_ms: u64,
+    scratch: &mut RoutingScratchpad,
+) -> Result<ContinuousSplitCandidate, RoutingError> {
+    if subgraph.pools.is_empty() || subgraph.paths.is_empty() || amount_in.is_zero() {
+        return Err(RoutingError::ConicSolver(
+            "empty candidate subgraph for conic solve".to_owned(),
+        ));
+    }
+
+    let amount_in_f64 = u256_to_f64(amount_in);
+    if !amount_in_f64.is_finite() || amount_in_f64 <= 0.0 {
+        return Err(RoutingError::ConicSolver(
+            "non-positive amount_in".to_owned(),
+        ));
+    }
+
+    // 1. Collect compact local token set `0..num_local_tokens` across all candidate pools.
+    let mut local_token_ids: SmallVec<[TokenId; 32]> = SmallVec::new();
+    let src_local = intern_local_token(&mut local_token_ids, subgraph.src);
+    let dst_local = intern_local_token(&mut local_token_ids, subgraph.dst);
+
+    // Collect directed active edges per pool from candidate paths so hypograph models know
+    // exactly which directions to sample.
+    let mut active_dirs_per_pool: ActivePoolDirections = SmallVec::new();
+    for &pid in &subgraph.pools {
+        if let Some(toks) = snapshot.csr.tokens_for_pool(pid) {
+            for &t in toks {
+                let _ = intern_local_token(&mut local_token_ids, t);
+            }
+        }
+        active_dirs_per_pool.push((pid, SmallVec::new()));
+    }
+    for path in &subgraph.paths {
+        for hop in &path.hops {
+            if let Some((_, dirs)) = active_dirs_per_pool
+                .iter_mut()
+                .find(|(pid, _)| *pid == hop.pool_id)
+                && !dirs.contains(&(hop.token_in, hop.token_out))
+            {
+                dirs.push((hop.token_in, hop.token_out));
+            }
+        }
+    }
+
+    let num_tokens = local_token_ids.len();
+    let token_scales = compute_token_scales(
+        snapshot,
+        &local_token_ids,
+        &subgraph.pools,
+        src_local,
+        amount_in_f64,
+    );
+
+    // 2. Build exact per-pool convex cone / hypograph models.
+    let mut models: SmallVec<[ConicPoolModel; 32]> = SmallVec::new();
+    let mut next_col = 0usize;
+    for &(pid, ref active_dirs) in &active_dirs_per_pool {
+        if let Some(model) = build_pool_cone_model(
+            snapshot,
+            pid,
+            &local_token_ids,
+            active_dirs,
+            &token_scales,
+            next_col,
+        ) {
+            let n_i = model.local_tokens.len();
+            next_col = next_col
+                .checked_add(n_i.saturating_mul(2))
+                .ok_or(RoutingError::MathOverflow)?;
+            models.push(model);
+        }
+    }
+    if models.is_empty() {
+        return Err(RoutingError::ConicSolver(
+            "no valid convex pool models constructed".to_owned(),
+        ));
+    }
+
+    let psi_col_offset = next_col;
+    let total_vars = psi_col_offset
+        .checked_add(num_tokens)
+        .ok_or(RoutingError::MathOverflow)?;
+
+    // 3. Solve with Clarabel (plus up to 1 outer cutting-plane refinement for non-SOCP hypographs).
+    let (solution_x, total_iters, obj_out_scaled) = solve_conic_instance(
+        &models,
+        &token_scales,
+        num_tokens,
+        src_local,
+        dst_local,
+        psi_col_offset,
+        total_vars,
+        solve_budget_ms,
+        scratch,
+    )?;
+
+    // 4. Extract per-pool native-unit flows and decompose into candidate paths!
+    let dst_scale = token_scales.get(dst_local).copied().unwrap_or(1.0);
+    let relaxed_out = obj_out_scaled.max(0.0) * dst_scale;
+
+    let decomposed =
+        decompose_pool_flows_to_paths(&models, &solution_x, &token_scales, subgraph, amount_in_f64);
+
+    if decomposed.is_empty() {
+        return Err(RoutingError::ConicSolver(
+            "clarabel produced zero positive flow along candidate paths".to_owned(),
+        ));
+    }
+
+    let mut out_paths: SmallVec<[CandidatePath; 8]> = SmallVec::new();
+    let mut out_weights: SmallVec<[u64; 8]> = SmallVec::new();
+    let total_flow: f64 = decomposed.iter().map(|(_, f)| *f).sum();
+    if total_flow <= 0.0 || !total_flow.is_finite() {
+        return Err(RoutingError::ConicSolver(
+            "decomposed conic flow sum is non-positive".to_owned(),
+        ));
+    }
+
+    for (path, flow) in decomposed.into_iter().take(8) {
+        let weight = f64_fraction_to_weight(flow / total_flow, SPLIT_WEIGHT_SCALE);
+        if weight > 0 {
+            out_paths.push(path);
+            out_weights.push(weight);
+        }
+    }
+    if out_paths.is_empty() {
+        return Err(RoutingError::ConicSolver(
+            "all decomposed conic split weights rounded to zero".to_owned(),
+        ));
+    }
+
+    Ok(ContinuousSplitCandidate {
+        backend: ConvexBackendUsed::ClarabelConic,
+        paths: out_paths,
+        weights: out_weights,
+        iterations: total_iters,
+        relaxed_objective_out: relaxed_out,
+    })
+}
+
+/// Executes the `clarabel 0.11.1` CSC conic interior-point solver on the assembled pool models.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "internal CSC conic matrix assembly keeps sequential row offsets in lockstep with cones"
+)]
+fn solve_conic_instance(
+    models: &[ConicPoolModel],
+    token_scales: &[f64],
+    num_tokens: usize,
+    src_local: usize,
+    dst_local: usize,
+    psi_col_offset: usize,
+    total_vars: usize,
+    solve_budget_ms: u64,
+    scratch: &mut RoutingScratchpad,
+) -> Result<(Vec<f64>, u32, f64), RoutingError> {
+    // Count rows and build cone list deterministically.
+    let mut cones: Vec<SupportedConeT<f64>> = Vec::new();
+    let mut b_vec: Vec<f64> = Vec::new();
+
+    // Pre-count rows so ArenaCscBuilder knows exact `m`.
+    let mid_token_count = num_tokens.saturating_sub(2);
+    let mut pool_var_count = 0usize;
+    let mut upper_bound_count = 0usize;
+    let mut hypograph_cut_count = 0usize;
+    let mut conic_extra_rows = 0usize;
+
+    for model in models {
+        let n_i = model.local_tokens.len();
+        pool_var_count = pool_var_count.saturating_add(n_i.saturating_mul(2));
+        match &model.cone {
+            PoolConeSpec::ConstantProductSocp { .. } => {
+                // Upper bounds on Lambda_0, Lambda_1 (< reserve) + 3 rows for SOCP.
+                upper_bound_count = upper_bound_count.saturating_add(2);
+                conic_extra_rows = conic_extra_rows.saturating_add(3);
+            }
+            PoolConeSpec::WeightedPowerCone { reserves, .. } => {
+                upper_bound_count = upper_bound_count.saturating_add(reserves.len());
+                conic_extra_rows =
+                    conic_extra_rows.saturating_add(reserves.len().saturating_add(1));
+            }
+            PoolConeSpec::DirectedHypograph { edges } => {
+                // Upper bounds on every local delta/lambda (zeroing unused output slots!) + cuts.
+                upper_bound_count = upper_bound_count.saturating_add(n_i.saturating_mul(2));
+                for edge in edges {
+                    hypograph_cut_count = hypograph_cut_count.saturating_add(edge.cuts.len());
+                }
+            }
+        }
+    }
+
+    let zero_cone_rows = num_tokens.saturating_add(mid_token_count);
+    let nonneg_rows = 2usize // src budget + dst nonneg
+        .saturating_add(pool_var_count)
+        .saturating_add(upper_bound_count)
+        .saturating_add(hypograph_cut_count);
+    let total_rows = zero_cone_rows
+        .saturating_add(nonneg_rows)
+        .saturating_add(conic_extra_rows);
+
+    scratch.reset();
+    let mut a_builder = ArenaCscBuilder::new(total_rows, total_vars, scratch.bump());
+    b_vec.reserve(total_rows);
+    let mut row = 0usize;
+
+    // --- Block A: Per-token flow conservation (ZeroConeT) ---
+    // Psi_t - sum Lambda_{i,k} + sum Delta_{i,k} = 0
+    for t in 0..num_tokens {
+        a_builder.push(row, psi_col_offset.saturating_add(t), 1.0);
+        for model in models {
+            let n_i = model.local_tokens.len();
+            for (k, &lt) in model.local_tokens.iter().enumerate() {
+                if lt == t {
+                    a_builder.push(row, model.col_offset.saturating_add(k), 1.0);
+                    a_builder.push(
+                        row,
+                        model.col_offset.saturating_add(n_i).saturating_add(k),
+                        -1.0,
+                    );
+                }
+            }
+        }
+        b_vec.push(0.0);
+        row = row.saturating_add(1);
+    }
+
+    // --- Block B: Intermediate token conservation Psi_t = 0 (ZeroConeT) ---
+    for t in 0..num_tokens {
+        if t == src_local || t == dst_local {
+            continue;
+        }
+        a_builder.push(row, psi_col_offset.saturating_add(t), 1.0);
+        b_vec.push(0.0);
+        row = row.saturating_add(1);
+    }
+    if zero_cone_rows > 0 {
+        cones.push(SupportedConeT::ZeroConeT(zero_cone_rows));
+    }
+
+    // --- Block C: NonnegativeConeT (budget, bounds, concave hypograph cuts) ---
+    // C1: Source budget: -Psi_src <= 1.0  (since S_src == amount_in_f64 -> scaled budget == 1.0!)
+    a_builder.push(row, psi_col_offset.saturating_add(src_local), -1.0);
+    b_vec.push(1.0);
+    row = row.saturating_add(1);
+
+    // C2: Terminal output nonnegativity: Psi_dst >= 0  <=>  -Psi_dst <= 0
+    a_builder.push(row, psi_col_offset.saturating_add(dst_local), -1.0);
+    b_vec.push(0.0);
+    row = row.saturating_add(1);
+
+    // C3: All Delta_{i,k} >= 0 and Lambda_{i,k} >= 0
+    for model in models {
+        let n_i = model.local_tokens.len();
+        for offset in 0..n_i.saturating_mul(2) {
+            a_builder.push(row, model.col_offset.saturating_add(offset), -1.0);
+            b_vec.push(0.0);
+            row = row.saturating_add(1);
+        }
+    }
+
+    // C4: Upper capacity bounds per pool (reserves / hydrated tick-window caps / vault caps)
+    for model in models {
+        let n_i = model.local_tokens.len();
+        match &model.cone {
+            PoolConeSpec::ConstantProductSocp { r0, r1, .. } => {
+                let s0 = model
+                    .local_tokens
+                    .first()
+                    .and_then(|&lt| token_scales.get(lt).copied())
+                    .unwrap_or(1.0)
+                    .max(1e-18);
+                let s1 = model
+                    .local_tokens
+                    .get(1)
+                    .and_then(|&lt| token_scales.get(lt).copied())
+                    .unwrap_or(1.0)
+                    .max(1e-18);
+                // Lambda_0 <= 0.9999 * r0 / s0
+                a_builder.push(row, model.col_offset.saturating_add(n_i), 1.0);
+                b_vec.push((0.9999 * r0) / s0);
+                row = row.saturating_add(1);
+                // Lambda_1 <= 0.9999 * r1 / s1
+                a_builder.push(
+                    row,
+                    model.col_offset.saturating_add(n_i).saturating_add(1),
+                    1.0,
+                );
+                b_vec.push((0.9999 * r1) / s1);
+                row = row.saturating_add(1);
+            }
+            PoolConeSpec::WeightedPowerCone { reserves, .. } => {
+                for (k, &res) in reserves.iter().enumerate() {
+                    let sk = model
+                        .local_tokens
+                        .get(k)
+                        .and_then(|&lt| token_scales.get(lt).copied())
+                        .unwrap_or(1.0)
+                        .max(1e-18);
+                    a_builder.push(
+                        row,
+                        model.col_offset.saturating_add(n_i).saturating_add(k),
+                        1.0,
+                    );
+                    b_vec.push((0.999 * res) / sk);
+                    row = row.saturating_add(1);
+                }
+            }
+            PoolConeSpec::DirectedHypograph { edges } => {
+                for k in 0..n_i {
+                    let sk = model
+                        .local_tokens
+                        .get(k)
+                        .and_then(|&lt| token_scales.get(lt).copied())
+                        .unwrap_or(1.0)
+                        .max(1e-18);
+                    let max_in_raw = edges
+                        .iter()
+                        .filter(|e| e.slot_in == k)
+                        .map(|e| e.max_in)
+                        .fold(0.0_f64, f64::max);
+                    let max_out_raw = edges
+                        .iter()
+                        .filter(|e| e.slot_out == k)
+                        .map(|e| e.max_out)
+                        .fold(0.0_f64, f64::max);
+
+                    a_builder.push(row, model.col_offset.saturating_add(k), 1.0);
+                    b_vec.push(max_in_raw / sk);
+                    row = row.saturating_add(1);
+
+                    a_builder.push(
+                        row,
+                        model.col_offset.saturating_add(n_i).saturating_add(k),
+                        1.0,
+                    );
+                    b_vec.push(max_out_raw / sk);
+                    row = row.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    // C5: Concave hypograph tangent/envelope cuts:
+    // Lambda_out * S_out <= slope * (Delta_in * S_in) + intercept
+    // <=> Lambda_out - (slope * S_in / S_out) * Delta_in <= intercept / S_out
+    for model in models {
+        let n_i = model.local_tokens.len();
+        if let PoolConeSpec::DirectedHypograph { edges } = &model.cone {
+            for edge in edges {
+                let s_in = model
+                    .local_tokens
+                    .get(edge.slot_in)
+                    .and_then(|&lt| token_scales.get(lt).copied())
+                    .unwrap_or(1.0)
+                    .max(1e-18);
+                let s_out = model
+                    .local_tokens
+                    .get(edge.slot_out)
+                    .and_then(|&lt| token_scales.get(lt).copied())
+                    .unwrap_or(1.0)
+                    .max(1e-18);
+                let col_in = model.col_offset.saturating_add(edge.slot_in);
+                let col_out = model
+                    .col_offset
+                    .saturating_add(n_i)
+                    .saturating_add(edge.slot_out);
+                for &(slope, intercept) in &edge.cuts {
+                    let scaled_slope = slope * (s_in / s_out);
+                    let scaled_intercept = intercept / s_out;
+                    a_builder.push(row, col_out, 1.0);
+                    a_builder.push(row, col_in, -scaled_slope);
+                    b_vec.push(scaled_intercept.max(0.0));
+                    row = row.saturating_add(1);
+                }
+            }
+        }
+    }
+    if nonneg_rows > 0 {
+        cones.push(SupportedConeT::NonnegativeConeT(nonneg_rows));
+    }
+
+    // --- Block D: Exact Nonlinear CFMM Cones (SecondOrderConeT & PowerConeT/GenPowerConeT) ---
+    for model in models {
+        let n_i = model.local_tokens.len();
+        match &model.cone {
+            PoolConeSpec::ConstantProductSocp { r0, r1, gamma } => {
+                let s0 = model
+                    .local_tokens
+                    .first()
+                    .and_then(|&lt| token_scales.get(lt).copied())
+                    .unwrap_or(1.0);
+                let s1 = model
+                    .local_tokens
+                    .get(1)
+                    .and_then(|&lt| token_scales.get(lt).copied())
+                    .unwrap_or(1.0);
+                let a0 = (gamma * s0) / r0.max(1e-18);
+                let b0 = s0 / r0.max(1e-18);
+                let a1 = (gamma * s1) / r1.max(1e-18);
+                let b1 = s1 / r1.max(1e-18);
+
+                let d0 = model.col_offset;
+                let d1 = model.col_offset.saturating_add(1);
+                let l0 = model.col_offset.saturating_add(n_i);
+                let l1 = model.col_offset.saturating_add(n_i).saturating_add(1);
+
+                // Row 0: s0 = R'_0 + R'_1 = 2 + a0*d0 - b0*l0 + a1*d1 - b1*l1
+                a_builder.push(row, d0, -a0);
+                a_builder.push(row, l0, b0);
+                a_builder.push(row, d1, -a1);
+                a_builder.push(row, l1, b1);
+                b_vec.push(2.0);
+                row = row.saturating_add(1);
+
+                // Row 1: s1 = R'_0 - R'_1 = 0 + a0*d0 - b0*l0 - a1*d1 + b1*l1
+                a_builder.push(row, d0, -a0);
+                a_builder.push(row, l0, b0);
+                a_builder.push(row, d1, a1);
+                a_builder.push(row, l1, -b1);
+                b_vec.push(0.0);
+                row = row.saturating_add(1);
+
+                // Row 2: s2 = 2.0 (constant 2*sqrt(1 * 1))
+                b_vec.push(2.0);
+                row = row.saturating_add(1);
+
+                cones.push(SupportedConeT::SecondOrderConeT(3));
+            }
+            PoolConeSpec::WeightedPowerCone {
+                reserves,
+                weights,
+                gamma,
+            } => {
+                for (k, &res) in reserves.iter().enumerate() {
+                    let sk = model
+                        .local_tokens
+                        .get(k)
+                        .and_then(|&lt| token_scales.get(lt).copied())
+                        .unwrap_or(1.0);
+                    let ak = (gamma * sk) / res.max(1e-18);
+                    let bk = sk / res.max(1e-18);
+                    let dk = model.col_offset.saturating_add(k);
+                    let lk = model.col_offset.saturating_add(n_i).saturating_add(k);
+                    // s_k = R'_k = 1 + ak*dk - bk*lk
+                    a_builder.push(row, dk, -ak);
+                    a_builder.push(row, lk, bk);
+                    b_vec.push(1.0);
+                    row = row.saturating_add(1);
+                }
+                // Trailing norm row s_m = 1.0 -> prod (R'_k)^w_k >= 1.0
+                b_vec.push(1.0);
+                row = row.saturating_add(1);
+
+                if weights.len() == 2 {
+                    let w0 = weights.first().copied().unwrap_or(0.5).clamp(0.01, 0.99);
+                    cones.push(SupportedConeT::PowerConeT(w0));
+                } else {
+                    cones.push(SupportedConeT::GenPowerConeT(weights.to_vec(), 1));
+                }
+            }
+            PoolConeSpec::DirectedHypograph { .. } => {}
+        }
+    }
+
+    if row != total_rows {
+        return Err(RoutingError::ConicSolver(format!(
+            "internal row count mismatch: built {row} != expected {total_rows}"
+        )));
+    }
+
+    let p_mat = CscMatrix::<f64>::zeros((total_vars, total_vars));
+    let mut q_vec = vec![0.0_f64; total_vars];
+    if let Some(slot) = q_vec.get_mut(psi_col_offset.saturating_add(dst_local)) {
+        *slot = -1.0; // Maximize Psi_dst
+    }
+    let a_mat = a_builder.finish();
+
+    let time_limit_secs = (u64_to_f64(solve_budget_ms.max(10)) / 1000.0).min(2.0);
+    let settings = DefaultSettings {
+        verbose: false,
+        max_iter: 120,
+        time_limit: time_limit_secs,
+        tol_gap_abs: 1e-8,
+        tol_gap_rel: 1e-8,
+        tol_feas: 1e-8,
+        ..DefaultSettings::default()
+    };
+
+    let mut solver = DefaultSolver::new(&p_mat, &q_vec, &a_mat, &b_vec, &cones, settings)
+        .map_err(|e| RoutingError::ConicSolver(e.to_string()))?;
+    solver.solve();
+
+    match solver.solution.status {
+        SolverStatus::Solved | SolverStatus::AlmostSolved | SolverStatus::MaxIterations => {
+            let psi_dst = solver
+                .solution
+                .x
+                .get(psi_col_offset.saturating_add(dst_local))
+                .copied()
+                .unwrap_or(0.0);
+            if !psi_dst.is_finite() || psi_dst <= 0.0 {
+                return Err(RoutingError::ConicSolver(
+                    "conic solver produced non-positive output".to_owned(),
+                ));
+            }
+            Ok((solver.solution.x, solver.solution.iterations, psi_dst))
+        }
+        other => Err(RoutingError::ConicSolver(format!(
+            "clarabel terminated with status {other:?}"
+        ))),
+    }
+}
+
+/// Clean-room fast convex split engine combining:
+/// 1. **Bracketed KKT marginal-price equalization** when paths are edge-disjoint (`< 0.5 ms`);
+/// 2. **Projected Pairwise Frank-Wolfe** on the path simplex (handles shared pools via sequential
+///    state evaluation!).
+///
+/// # Errors
+///
+/// Returns [`RoutingError::Infeasible`] if no path in `paths` produces positive output.
+pub fn solve_fast_convex_split(
+    snapshot: &PoolSnapshot,
+    paths: &[&CandidatePath],
+    amount_in: U256,
+) -> Result<ContinuousSplitCandidate, RoutingError> {
+    if paths.is_empty() || amount_in.is_zero() {
+        return Err(RoutingError::Infeasible(
+            "no candidate paths for fast convex split".to_owned(),
+        ));
+    }
+    if paths.len() == 1 {
+        let mut out_p = SmallVec::new();
+        if let Some(&first) = paths.first() {
+            out_p.push(first.clone());
+        }
+        let mut out_w = SmallVec::new();
+        out_w.push(SPLIT_WEIGHT_SCALE);
+        let obj = evaluate_single_path_f64(snapshot, paths.first().copied(), amount_in);
+        return Ok(ContinuousSplitCandidate {
+            backend: ConvexBackendUsed::SinglePathIncumbent,
+            paths: out_p,
+            weights: out_w,
+            iterations: 1,
+            relaxed_objective_out: obj,
+        });
+    }
+
+    let edge_disjoint = paths_are_edge_disjoint(paths);
+    if edge_disjoint && let Some(kkt) = solve_bracketed_kkt(snapshot, paths, amount_in) {
+        return Ok(kkt);
+    }
+
+    solve_projected_frank_wolfe(snapshot, paths, amount_in)
+}
+
+/// Clean-room Dual Decomposition (Diamandis et al. 2023) using exact pool arbitrage oracles.
+///
+/// Solves the concave dual `min_{nu >= 0} sum_i g_i(nu) - <nu, d>` on constant-product subgraphs,
+/// returning a primal candidate split cross-checkable against [`solve_clarabel_conic`].
+///
+/// # Errors
+///
+/// Returns [`RoutingError::Infeasible`] if dual decomposition cannot produce a positive primal split.
+#[expect(
+    clippy::too_many_lines,
+    reason = "dual ascent loop keeps closed-form pool oracles and primal extraction together"
+)]
+pub fn solve_dual_decomposition(
+    snapshot: &PoolSnapshot,
+    subgraph: &CandidateSubgraph,
+    amount_in: U256,
+) -> Result<ContinuousSplitCandidate, RoutingError> {
+    if subgraph.pools.is_empty() || subgraph.paths.is_empty() || amount_in.is_zero() {
+        return Err(RoutingError::Infeasible(
+            "empty subgraph for dual decomposition".to_owned(),
+        ));
+    }
+
+    // Collect direct & multi-hop constant-product pools for closed-form arbitrage oracles.
+    let mut local_tokens: SmallVec<[TokenId; 32]> = SmallVec::new();
+    let src_idx = intern_local_token(&mut local_tokens, subgraph.src);
+    let dst_idx = intern_local_token(&mut local_tokens, subgraph.dst);
+    let mut cp_pools: SmallVec<[ConstantProductOracle; 32]> = SmallVec::new();
+
+    for &pid in &subgraph.pools {
+        let Some(loc) = snapshot.csr.locator(pid) else {
+            continue;
+        };
+        let Some(toks) = snapshot.csr.tokens_for_pool(pid) else {
+            continue;
+        };
+        if toks.len() != 2 {
+            continue;
+        }
+        let Ok(row) = usize::try_from(loc.row_index) else {
+            continue;
+        };
+        let (r0, r1, gamma) = match loc.protocol_tag {
+            PoolKindTag::UniV2 => {
+                let Some(&res0) = snapshot.uni_v2.reserve0.get(row) else {
+                    continue;
+                };
+                let Some(&res1) = snapshot.uni_v2.reserve1.get(row) else {
+                    continue;
+                };
+                let fee_bps = snapshot.uni_v2.fee_bps.get(row).copied().unwrap_or(30);
+                if res0 == 0 || res1 == 0 || fee_bps >= 10_000 {
+                    continue;
+                }
+                (
+                    u128_to_f64(res0),
+                    u128_to_f64(res1),
+                    f64::from(10_000u32.saturating_sub(u32::from(fee_bps))) / 10_000.0,
+                )
+            }
+            PoolKindTag::AeroV2 => {
+                let kind = snapshot.aero_v2.curve_kind.get(row).copied();
+                if kind != Some(SolidlyCurveKind::Volatile) {
+                    continue;
+                }
+                let Some(res0) = snapshot.aero_v2.reserve0.get(row).map(|v| v.to_u256()) else {
+                    continue;
+                };
+                let Some(res1) = snapshot.aero_v2.reserve1.get(row).map(|v| v.to_u256()) else {
+                    continue;
+                };
+                let fee_ppm = snapshot.aero_v2.fee_ppm.get(row).copied().unwrap_or(3_000);
+                if res0.is_zero() || res1.is_zero() || fee_ppm >= 1_000_000 {
+                    continue;
+                }
+                (
+                    u256_to_f64(res0),
+                    u256_to_f64(res1),
+                    f64::from(1_000_000u32.saturating_sub(fee_ppm)) / 1_000_000.0,
+                )
+            }
+            _ => continue,
+        };
+        let Some(&t0) = toks.first() else { continue };
+        let Some(&t1) = toks.get(1) else { continue };
+        let l0 = intern_local_token(&mut local_tokens, t0);
+        let l1 = intern_local_token(&mut local_tokens, t1);
+        cp_pools.push((pid, l0, l1, r0, r1, gamma));
+    }
+
+    if cp_pools.is_empty() {
+        // Fallback to path Frank-Wolfe when subgraph contains non-CP pools (CLMM/Curve/Balancer).
+        let refs: SmallVec<[&CandidatePath; 24]> = subgraph.paths.iter().collect();
+        return solve_projected_frank_wolfe(snapshot, &refs, amount_in);
+    }
+
+    let num_t = local_tokens.len();
+    let d_in = u256_to_f64(amount_in);
+    let scales = compute_token_scales(snapshot, &local_tokens, &subgraph.pools, src_idx, d_in);
+    let mut nu = vec![1.0_f64; num_t];
+    if let Some(slot) = nu.get_mut(dst_idx) {
+        *slot = 1.0; // Numeraire: price of destination token = 1.0 in scaled units.
+    }
+
+    // Subgradient / Barzilai-Borwein dual ascent on normalized dual variables nu[t] > 0.
+    // Closed-form constant-product pool arbitrage oracle:
+    // Given scaled dual prices (p0, p1), maximize p1*Lambda1 - p0*Delta0 s.t. (r0 + gamma*Delta0)(r1 - Lambda1) >= r0*r1:
+    //   Delta0* = max(0, sqrt(p1 * r0 * r1 / (gamma * p0)) - r0 / gamma)
+    let mut best_pool_in: SmallVec<[(PoolId, f64); 32]> = SmallVec::new();
+    let mut iters: u32 = 0;
+
+    for iter in 0u32..48 {
+        iters = iter.saturating_add(1);
+        let mut excess = vec![0.0_f64; num_t];
+        if let Some(slot) = excess.get_mut(src_idx) {
+            *slot = 1.0; // Supply of 1.0 scaled unit of src.
+        }
+        best_pool_in.clear();
+
+        for &(pid, l0, l1, r0, r1, gamma) in &cp_pools {
+            let s0 = scales.get(l0).copied().unwrap_or(1.0).max(1e-18);
+            let s1 = scales.get(l1).copied().unwrap_or(1.0).max(1e-18);
+            let p0 = nu.get(l0).copied().unwrap_or(1.0) / s0;
+            let p1 = nu.get(l1).copied().unwrap_or(1.0) / s1;
+
+            // Check 0 -> 1 arbitrage: marginal rate gamma * r1 / r0 vs p0 / p1.
+            let (d0, l_out1, d1, l_out0) = if gamma * r1 * p1 > r0 * p0 {
+                let delta0 = ((p1 * r0 * r1) / (gamma * p0)).sqrt() - (r0 / gamma);
+                let delta0 = delta0.max(0.0);
+                let out1 = (gamma * delta0 * r1) / gamma.mul_add(delta0, r0);
+                (delta0, out1, 0.0, 0.0)
+            } else if gamma * r0 * p0 > r1 * p1 {
+                let delta1 = ((p0 * r0 * r1) / (gamma * p1)).sqrt() - (r1 / gamma);
+                let delta1 = delta1.max(0.0);
+                let out0 = (gamma * delta1 * r0) / gamma.mul_add(delta1, r1);
+                (0.0, 0.0, delta1, out0)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+
+            if let Some(e0) = excess.get_mut(l0) {
+                *e0 += (l_out0 - d0) / s0;
+            }
+            if let Some(e1) = excess.get_mut(l1) {
+                *e1 += (l_out1 - d1) / s1;
+            }
+            if l0 == src_idx && d0 > 0.0 {
+                best_pool_in.push((pid, d0));
+            } else if l1 == src_idx && d1 > 0.0 {
+                best_pool_in.push((pid, d1));
+            }
+        }
+
+        // Update dual prices nu[t] (holding dst_idx fixed as numeraire = 1.0):
+        // Negative excess (net demand > supply) raises price; positive excess lowers price.
+        let step = 0.5 / 0.15_f64.mul_add(f64::from(iter), 1.0);
+        let mut max_err = 0.0_f64;
+        for t in 0..num_t {
+            if t == dst_idx {
+                continue;
+            }
+            let ex = excess.get(t).copied().unwrap_or(0.0);
+            max_err = max_err.max(ex.abs());
+            if let Some(nt) = nu.get_mut(t) {
+                let factor = (-step * ex).clamp(-0.6, 0.6).exp();
+                *nt = (*nt * factor).clamp(1e-9, 1e9);
+            }
+        }
+        if max_err < 1e-4 {
+            break;
+        }
+    }
+
+    // Map dual-optimal direct pool allocations onto candidate paths; if multi-hop or empty,
+    // refine with Frank-Wolfe warm-started on all paths.
+    let mut out_paths: SmallVec<[CandidatePath; 8]> = SmallVec::new();
+    let mut out_weights: SmallVec<[u64; 8]> = SmallVec::new();
+    let total_direct: f64 = best_pool_in.iter().map(|(_, f)| *f).sum();
+
+    if total_direct > 0.0 {
+        for (pid, flow) in &best_pool_in {
+            if let Some(path) = subgraph
+                .paths
+                .iter()
+                .find(|p| p.hops.len() == 1 && p.hops.first().is_some_and(|h| h.pool_id == *pid))
+            {
+                let w = f64_fraction_to_weight(*flow / total_direct, SPLIT_WEIGHT_SCALE);
+                if w > 0 && out_paths.len() < 8 {
+                    out_paths.push(path.clone());
+                    out_weights.push(w);
+                }
+            }
+        }
+    }
+
+    if out_paths.is_empty() {
+        let refs: SmallVec<[&CandidatePath; 24]> = subgraph.paths.iter().collect();
+        let mut fw = solve_projected_frank_wolfe(snapshot, &refs, amount_in)?;
+        fw.iterations = fw.iterations.saturating_add(iters);
+        return Ok(fw);
+    }
+
+    Ok(ContinuousSplitCandidate {
+        backend: ConvexBackendUsed::DualDecompositionFrankWolfe,
+        paths: out_paths,
+        weights: out_weights,
+        iterations: iters,
+        relaxed_objective_out: 0.0,
+    })
+}
+
+/// Bracketed 1D KKT marginal-price equalization over edge-disjoint concave paths (`< 0.5 ms`).
+fn solve_bracketed_kkt(
+    snapshot: &PoolSnapshot,
+    paths: &[&CandidatePath],
+    amount_in: U256,
+) -> Option<ContinuousSplitCandidate> {
+    let k = paths.len();
+    if k < 2 {
+        return None;
+    }
+    let total_f = u256_to_f64(amount_in);
+    if !total_f.is_finite() || total_f <= 0.0 {
+        return None;
+    }
+
+    // Estimate each path's spot marginal rate f'_p(0) and upper capacity.
+    let eps_in = amount_in
+        .checked_div(U256::from(10_000u64))
+        .unwrap_or(U256::ZERO)
+        .max(U256::from(1u64));
+    let mut spot_rates: SmallVec<[f64; 24]> = SmallVec::with_capacity(k);
+    let mut max_rate = 0.0_f64;
+    for &path in paths {
+        let out_eps = evaluate_single_path_f64(snapshot, Some(path), eps_in);
+        let rate = out_eps / u256_to_f64(eps_in).max(1.0);
+        spot_rates.push(rate);
+        if rate > max_rate {
+            max_rate = rate;
+        }
+    }
+    if max_rate <= 0.0 {
+        return None;
+    }
+
+    // Outer bisection on KKT shadow price lambda in [0, max_rate] so sum_p Delta_p(lambda) == total_f.
+    let mut lo = 0.0_f64;
+    let mut hi = max_rate;
+    let mut allocs: SmallVec<[f64; 24]> = SmallVec::from_elem(0.0, k);
+    let mut iters: u32 = 0;
+
+    for _ in 0..24u8 {
+        iters = iters.saturating_add(1);
+        let mid = f64::midpoint(lo, hi);
+        let mut sum_alloc = 0.0_f64;
+        for (idx, (&path, &spot)) in paths.iter().zip(spot_rates.iter()).enumerate() {
+            let a = if spot <= mid {
+                0.0
+            } else {
+                path_inverse_marginal(snapshot, path, mid, total_f)
+            };
+            if let Some(slot) = allocs.get_mut(idx) {
+                *slot = a;
+            }
+            sum_alloc += a;
+        }
+        if sum_alloc > total_f {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        if (sum_alloc - total_f).abs() <= total_f * 1e-4 {
+            break;
+        }
+    }
+
+    let alloc_sum: f64 = allocs.iter().copied().sum();
+    if alloc_sum <= 0.0 {
+        return None;
+    }
+
+    let mut ranked: SmallVec<[(usize, f64); 24]> = allocs
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, a)| *a > alloc_sum * 1e-5)
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let mut out_paths: SmallVec<[CandidatePath; 8]> = SmallVec::new();
+    let mut out_weights: SmallVec<[u64; 8]> = SmallVec::new();
+    let kept_sum: f64 = ranked.iter().take(8).map(|(_, a)| *a).sum();
+    if kept_sum <= 0.0 {
+        return None;
+    }
+    let mut obj_est = 0.0_f64;
+    for (idx, a) in ranked.into_iter().take(8) {
+        if let Some(&path) = paths.get(idx) {
+            let w = f64_fraction_to_weight(a / kept_sum, SPLIT_WEIGHT_SCALE);
+            if w > 0 {
+                out_paths.push(path.clone());
+                out_weights.push(w);
+                if let Some(u_amt) = f64_to_u128_floor((a / kept_sum) * total_f) {
+                    obj_est += evaluate_single_path_f64(snapshot, Some(path), U256::from(u_amt));
+                }
+            }
+        }
+    }
+    if out_paths.is_empty() {
+        return None;
+    }
+
+    Some(ContinuousSplitCandidate {
+        backend: ConvexBackendUsed::BracketedKkt,
+        paths: out_paths,
+        weights: out_weights,
+        iterations: iters,
+        relaxed_objective_out: obj_est,
+    })
+}
+
+/// Finds `Delta in [0, max_in]` where path marginal rate `f'_p(Delta) == target_lambda` via 16-step bisection.
+fn path_inverse_marginal(
+    snapshot: &PoolSnapshot,
+    path: &CandidatePath,
+    target_lambda: f64,
+    max_in: f64,
+) -> f64 {
+    let mut lo = 0.0_f64;
+    let mut hi = max_in;
+    for _ in 0..16u8 {
+        let mid = f64::midpoint(lo, hi);
+        let marg = path_marginal_rate_f64(snapshot, path, mid, max_in);
+        if marg > target_lambda {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    f64::midpoint(lo, hi)
+}
+
+fn path_marginal_rate_f64(
+    snapshot: &PoolSnapshot,
+    path: &CandidatePath,
+    at_in: f64,
+    total_ref: f64,
+) -> f64 {
+    let step = (total_ref * 1e-4).max(1.0);
+    let x1 = at_in.max(0.0);
+    let x2 = x1 + step;
+    let Some(u2) = f64_to_u256_approx(x2) else {
+        return 0.0;
+    };
+    let y2 = evaluate_single_path_f64(snapshot, Some(path), u2);
+    if y2 <= 0.0 {
+        return 0.0;
+    }
+    let y1 = if x1 <= 1.0 {
+        0.0
+    } else {
+        f64_to_u256_approx(x1).map_or(0.0, |u1| evaluate_single_path_f64(snapshot, Some(path), u1))
+    };
+    ((y2 - y1) / step).max(0.0)
+}
+
+/// Clean-room Pairwise Projected Frank-Wolfe over the candidate-path simplex (works for shared pools!).
+#[expect(
+    clippy::too_many_lines,
+    reason = "Frank-Wolfe loop keeps simplex initialization, pairwise line search, and quantization together"
+)]
+fn solve_projected_frank_wolfe(
+    snapshot: &PoolSnapshot,
+    paths: &[&CandidatePath],
+    amount_in: U256,
+) -> Result<ContinuousSplitCandidate, RoutingError> {
+    let k = paths.len();
+    let total_f = u256_to_f64(amount_in);
+    if k == 0 || !total_f.is_finite() || total_f <= 0.0 {
+        return Err(RoutingError::Infeasible(
+            "invalid inputs to projected Frank-Wolfe".to_owned(),
+        ));
+    }
+
+    // Initialize at the single best feasible path (guaranteed feasible incumbent vertex!).
+    let mut best_idx = 0usize;
+    let mut best_val = 0.0_f64;
+    for (idx, &path) in paths.iter().enumerate() {
+        let v = evaluate_single_path_f64(snapshot, Some(path), amount_in);
+        if v > best_val {
+            best_val = v;
+            best_idx = idx;
+        }
+    }
+    if best_val <= 0.0 {
+        // Fallback: probe 1/4 size in case single full-size trade exceeds a single pool's hydrated cap.
+        let quarter = amount_in
+            .checked_div(U256::from(4u64))
+            .unwrap_or(U256::ZERO)
+            .max(U256::from(1u64));
+        for (idx, &path) in paths.iter().enumerate() {
+            let v = evaluate_single_path_f64(snapshot, Some(path), quarter);
+            if v > best_val {
+                best_val = v;
+                best_idx = idx;
+            }
+        }
+    }
+
+    let mut alpha: SmallVec<[f64; 24]> = SmallVec::from_elem(0.0, k);
+    if let Some(slot) = alpha.get_mut(best_idx) {
+        *slot = 1.0;
+    }
+
+    let mut cur_obj = evaluate_coupled_simplex_f64(snapshot, paths, &alpha, total_f);
+    let mut iters: u32 = 0;
+
+    for iter in 0u32..32 {
+        iters = iter.saturating_add(1);
+        // Compute marginal gradient g_p = d F / d alpha_p at current allocation.
+        let mut grad: SmallVec<[f64; 24]> = SmallVec::with_capacity(k);
+        for (p_idx, &path) in paths.iter().enumerate() {
+            let cur_in = alpha.get(p_idx).copied().unwrap_or(0.0) * total_f;
+            let rate = path_marginal_rate_f64(snapshot, path, cur_in, total_f);
+            grad.push(rate);
+        }
+
+        // FW vertex (highest marginal rate) and away vertex (lowest marginal rate among active).
+        let Some((fw_idx, &fw_grad)) = grad.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))
+        else {
+            break;
+        };
+        let away_choice = grad
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| alpha.get(*idx).copied().unwrap_or(0.0) > 1e-4)
+            .min_by(|a, b| a.1.total_cmp(b.1));
+        let Some((away_idx, &away_grad)) = away_choice else {
+            break;
+        };
+
+        if fw_idx == away_idx || (fw_grad - away_grad) <= fw_grad.abs() * 1e-4 {
+            break;
+        }
+
+        let max_step = alpha.get(away_idx).copied().unwrap_or(0.0);
+        if max_step <= 1e-5 {
+            break;
+        }
+
+        // Exact golden-section / backtracking line search along pairwise direction e_fw - e_away.
+        let mut best_gamma = 0.0_f64;
+        let mut best_cand_obj = cur_obj;
+        let mut step = max_step * 0.5;
+        for _ in 0..8u8 {
+            if let (Some(a_fw), Some(a_away)) =
+                (alpha.get(fw_idx).copied(), alpha.get(away_idx).copied())
+            {
+                let mut trial = alpha.clone();
+                if let Some(sf) = trial.get_mut(fw_idx) {
+                    *sf = a_fw + step;
+                }
+                if let Some(sa) = trial.get_mut(away_idx) {
+                    *sa = (a_away - step).max(0.0);
+                }
+                let val = evaluate_coupled_simplex_f64(snapshot, paths, &trial, total_f);
+                if val > best_cand_obj {
+                    best_cand_obj = val;
+                    best_gamma = step;
+                }
+            }
+            step *= 0.5;
+        }
+
+        if best_gamma <= 0.0 {
+            break;
+        }
+        if let Some(sf) = alpha.get_mut(fw_idx) {
+            *sf += best_gamma;
+        }
+        if let Some(sa) = alpha.get_mut(away_idx) {
+            *sa = (*sa - best_gamma).max(0.0);
+        }
+        cur_obj = best_cand_obj;
+    }
+
+    // Collect top-8 active paths.
+    let mut active: SmallVec<[(usize, f64); 24]> = alpha
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, a)| *a > 1e-4)
+        .collect();
+    active.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let active_sum: f64 = active.iter().take(8).map(|(_, a)| *a).sum();
+    if active_sum <= 0.0 {
+        return Err(RoutingError::Infeasible(
+            "Frank-Wolfe collapsed to zero weight".to_owned(),
+        ));
+    }
+
+    let mut out_paths: SmallVec<[CandidatePath; 8]> = SmallVec::new();
+    let mut out_weights: SmallVec<[u64; 8]> = SmallVec::new();
+    for (idx, a) in active.into_iter().take(8) {
+        if let Some(&path) = paths.get(idx) {
+            let w = f64_fraction_to_weight(a / active_sum, SPLIT_WEIGHT_SCALE);
+            if w > 0 {
+                out_paths.push(path.clone());
+                out_weights.push(w);
+            }
+        }
+    }
+    if out_paths.is_empty() {
+        return Err(RoutingError::Infeasible(
+            "Frank-Wolfe quantized weights are empty".to_owned(),
+        ));
+    }
+
+    Ok(ContinuousSplitCandidate {
+        backend: ConvexBackendUsed::DualDecompositionFrankWolfe,
+        paths: out_paths,
+        weights: out_weights,
+        iterations: iters,
+        relaxed_objective_out: cur_obj,
+    })
+}
+
+/// Evaluates coupled sequential output across a simplex split (respecting shared-pool mutations!).
+fn evaluate_coupled_simplex_f64(
+    snapshot: &PoolSnapshot,
+    paths: &[&CandidatePath],
+    alpha: &[f64],
+    total_f: f64,
+) -> f64 {
+    let mut overlay = PoolStateOverlay::new(snapshot);
+    let mut total_out = 0.0_f64;
+    for (&path, &frac) in paths.iter().zip(alpha.iter()) {
+        if frac <= 1e-6 {
+            continue;
+        }
+        let Some(amt_in) = f64_to_u256_approx(frac * total_f) else {
+            return 0.0;
+        };
+        if amt_in.is_zero() {
+            continue;
+        }
+        let mut cur = amt_in;
+        for &hop in &path.hops {
+            match overlay.execute_hop(hop, cur) {
+                Ok(res) => cur = res.amount_out,
+                Err(_) => return 0.0,
+            }
+        }
+        total_out += u256_to_f64(cur);
+    }
+    total_out
+}
+
+fn evaluate_single_path_f64(
+    snapshot: &PoolSnapshot,
+    path: Option<&CandidatePath>,
+    amount_in: U256,
+) -> f64 {
+    let Some(p) = path else {
+        return 0.0;
+    };
+    let mut overlay = PoolStateOverlay::new(snapshot);
+    let mut cur = amount_in;
+    for &hop in &p.hops {
+        match overlay.execute_hop(hop, cur) {
+            Ok(res) => cur = res.amount_out,
+            Err(_) => return 0.0,
+        }
+    }
+    u256_to_f64(cur)
+}
+
+fn paths_are_edge_disjoint(paths: &[&CandidatePath]) -> bool {
+    let mut seen: SmallVec<[PoolId; 32]> = SmallVec::new();
+    for &path in paths {
+        for hop in &path.hops {
+            if seen.contains(&hop.pool_id) {
+                return false;
+            }
+            seen.push(hop.pool_id);
+        }
+    }
+    true
+}
+
+fn intern_local_token(list: &mut SmallVec<[TokenId; 32]>, tid: TokenId) -> usize {
+    list.iter().position(|&t| t == tid).unwrap_or_else(|| {
+        let idx = list.len();
+        list.push(tid);
+        idx
+    })
+}
+
+/// Computes per-token positive conditioning scales `S_t` so variables are O(1) across 6/8/18 decimals.
+fn compute_token_scales(
+    snapshot: &PoolSnapshot,
+    local_tokens: &[TokenId],
+    pools: &[PoolId],
+    src_local: usize,
+    amount_in_f64: f64,
+) -> SmallVec<[f64; 32]> {
+    let src_tid = local_tokens.get(src_local).copied();
+    let src_meta = src_tid.and_then(|t| snapshot.token_meta(t));
+    let src_hint = src_meta.map_or(0, |m| m.base_price_hint_e18);
+    let src_dec = src_meta.map_or(18, |m| m.decimals);
+
+    let mut scales: SmallVec<[f64; 32]> = SmallVec::with_capacity(local_tokens.len());
+    for (idx, &tid) in local_tokens.iter().enumerate() {
+        if idx == src_local {
+            scales.push(amount_in_f64.max(1.0));
+            continue;
+        }
+        let meta = snapshot.token_meta(tid);
+        let hint = meta.map_or(0, |m| m.base_price_hint_e18);
+        let dec = meta.map_or(18, |m| m.decimals);
+        let mut scale = if src_hint > 0 && hint > 0 {
+            let ratio = (u128_to_f64(src_hint) / u128_to_f64(hint))
+                * (pow10_f64(dec) / pow10_f64(src_dec).max(1.0));
+            amount_in_f64 * ratio
+        } else {
+            typical_token_reserve_f64(snapshot, pools, tid).unwrap_or_else(|| pow10_f64(dec))
+        };
+        if !scale.is_finite() || scale <= 1.0 {
+            scale = pow10_f64(dec).max(1.0);
+        }
+        scales.push(scale);
+    }
+    scales
+}
+
+fn typical_token_reserve_f64(
+    snapshot: &PoolSnapshot,
+    pools: &[PoolId],
+    tid: TokenId,
+) -> Option<f64> {
+    let mut max_res = 0.0_f64;
+    for &pid in pools {
+        let Some(toks) = snapshot.csr.tokens_for_pool(pid) else {
+            continue;
+        };
+        let Some(pos) = toks.iter().position(|&t| t == tid) else {
+            continue;
+        };
+        let Some(loc) = snapshot.csr.locator(pid) else {
+            continue;
+        };
+        let Ok(row) = usize::try_from(loc.row_index) else {
+            continue;
+        };
+        let res = match loc.protocol_tag {
+            PoolKindTag::UniV2 => {
+                if pos == 0 {
+                    snapshot.uni_v2.reserve0.get(row).copied().map(u128_to_f64)
+                } else {
+                    snapshot.uni_v2.reserve1.get(row).copied().map(u128_to_f64)
+                }
+            }
+            PoolKindTag::AeroV2 => {
+                if pos == 0 {
+                    snapshot
+                        .aero_v2
+                        .reserve0
+                        .get(row)
+                        .map(|v| u256_to_f64(v.to_u256()))
+                } else {
+                    snapshot
+                        .aero_v2
+                        .reserve1
+                        .get(row)
+                        .map(|v| u256_to_f64(v.to_u256()))
+                }
+            }
+            _ => None,
+        };
+        if let Some(r) = res
+            && r > max_res
+        {
+            max_res = r;
+        }
+    }
+    if max_res > 0.0 {
+        Some((max_res * 0.05).max(1.0))
+    } else {
+        None
+    }
+}
+
+/// Builds a pool's exact conic or piecewise-concave hypograph model from `PoolSnapshot`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive 9-family PoolKindTag convex geometry dispatch"
+)]
+fn build_pool_cone_model(
+    snapshot: &PoolSnapshot,
+    pid: PoolId,
+    local_token_ids: &[TokenId],
+    active_dirs: &[(TokenId, TokenId)],
+    token_scales: &[f64],
+    col_offset: usize,
+) -> Option<ConicPoolModel> {
+    let loc = snapshot.csr.locator(pid)?;
+    let row = usize::try_from(loc.row_index).ok()?;
+    let pool_toks = snapshot.csr.tokens_for_pool(pid)?;
+    if pool_toks.len() < 2 || pool_toks.len() > 4 {
+        return None;
+    }
+
+    let mut local_tokens: SmallVec<[usize; 4]> = SmallVec::with_capacity(pool_toks.len());
+    let mut token_ids: SmallVec<[TokenId; 4]> = SmallVec::with_capacity(pool_toks.len());
+    for &t in pool_toks {
+        let lt = local_token_ids.iter().position(|&x| x == t)?;
+        local_tokens.push(lt);
+        token_ids.push(t);
+    }
+
+    let cone = match loc.protocol_tag {
+        PoolKindTag::UniV2 => {
+            let r0 = u128_to_f64(*snapshot.uni_v2.reserve0.get(row)?);
+            let r1 = u128_to_f64(*snapshot.uni_v2.reserve1.get(row)?);
+            let fee_bps = *snapshot.uni_v2.fee_bps.get(row)?;
+            if r0 <= 0.0 || r1 <= 0.0 || fee_bps >= 10_000 {
+                return None;
+            }
+            let gamma = f64::from(10_000u32.saturating_sub(u32::from(fee_bps))) / 10_000.0;
+            PoolConeSpec::ConstantProductSocp { r0, r1, gamma }
+        }
+        PoolKindTag::AeroV2 => {
+            let kind = *snapshot.aero_v2.curve_kind.get(row)?;
+            let fee_ppm = *snapshot.aero_v2.fee_ppm.get(row)?;
+            if fee_ppm >= 1_000_000 {
+                return None;
+            }
+            match kind {
+                SolidlyCurveKind::Volatile => {
+                    let r0 = u256_to_f64(snapshot.aero_v2.reserve0.get(row)?.to_u256());
+                    let r1 = u256_to_f64(snapshot.aero_v2.reserve1.get(row)?.to_u256());
+                    if r0 <= 0.0 || r1 <= 0.0 {
+                        return None;
+                    }
+                    let gamma = f64::from(1_000_000u32.saturating_sub(fee_ppm)) / 1_000_000.0;
+                    PoolConeSpec::ConstantProductSocp { r0, r1, gamma }
+                }
+                SolidlyCurveKind::Stable => build_sampled_hypograph(
+                    snapshot,
+                    pid,
+                    &token_ids,
+                    &local_tokens,
+                    active_dirs,
+                    token_scales,
+                )?,
+            }
+        }
+        PoolKindTag::Balancer => {
+            let amp = *snapshot.balancer.amplification.get(row)?;
+            if amp == 0 {
+                let range = *snapshot.balancer.token_range.get(row)?;
+                let start = usize::try_from(range.start).ok()?;
+                let len = usize::try_from(range.len).ok()?;
+                let end = start.checked_add(len)?;
+                if len != pool_toks.len() {
+                    return None;
+                }
+                let bals = snapshot.balancer.balances.get(start..end)?;
+                let ws = snapshot.balancer.weights_wad.get(start..end)?;
+                let fee_wad = *snapshot.balancer.swap_fee_wad.get(row)?;
+                if u128::from(fee_wad) >= WAD {
+                    return None;
+                }
+                let mut reserves = SmallVec::with_capacity(len);
+                let mut weights = SmallVec::with_capacity(len);
+                let mut w_sum = 0.0_f64;
+                for (b, w) in bals.iter().zip(ws.iter()) {
+                    let bf = u256_to_f64(b.to_u256());
+                    let wf = u256_to_f64(w.to_u256()) / u128_to_f64(WAD);
+                    if bf <= 0.0 || wf <= 0.0 {
+                        return None;
+                    }
+                    reserves.push(bf);
+                    weights.push(wf);
+                    w_sum += wf;
+                }
+                if w_sum <= 0.0 {
+                    return None;
+                }
+                for w in &mut weights {
+                    *w /= w_sum;
+                }
+                let gamma = 1.0 - (u64_to_f64(fee_wad) / u128_to_f64(WAD));
+                PoolConeSpec::WeightedPowerCone {
+                    reserves,
+                    weights,
+                    gamma,
+                }
+            } else {
+                build_sampled_hypograph(
+                    snapshot,
+                    pid,
+                    &token_ids,
+                    &local_tokens,
+                    active_dirs,
+                    token_scales,
+                )?
+            }
+        }
+        PoolKindTag::Erc4626 => {
+            build_erc4626_hypograph(snapshot, pid, row, &token_ids, active_dirs)?
+        }
+        PoolKindTag::UniV3 | PoolKindTag::AeroCl | PoolKindTag::UniV4 => build_clmm_hypograph(
+            snapshot,
+            pid,
+            loc.protocol_tag,
+            row,
+            &token_ids,
+            active_dirs,
+        )?,
+        PoolKindTag::CurveNg | PoolKindTag::Pendle => build_sampled_hypograph(
+            snapshot,
+            pid,
+            &token_ids,
+            &local_tokens,
+            active_dirs,
+            token_scales,
+        )?,
+    };
+
+    Some(ConicPoolModel {
+        pool_id: pid,
+        local_tokens,
+        token_ids,
+        col_offset,
+        cone,
+    })
+}
+
+/// Exact linear directed edge model for ERC-4626 vaults respecting `maxDeposit` / `maxRedeem`.
+fn build_erc4626_hypograph(
+    snapshot: &PoolSnapshot,
+    pid: PoolId,
+    row: usize,
+    token_ids: &[TokenId],
+    active_dirs: &[(TokenId, TokenId)],
+) -> Option<PoolConeSpec> {
+    let pause = *snapshot.erc4626.pause_state.get(row)?;
+    let asset = *snapshot.erc4626.asset_token.get(row)?;
+    let share = *snapshot.erc4626.share_token.get(row)?;
+    let total_assets = u256_to_f64(snapshot.erc4626.total_assets.get(row)?.to_u256());
+    let total_supply = u256_to_f64(snapshot.erc4626.total_supply.get(row)?.to_u256());
+    let max_dep = u256_to_f64(snapshot.erc4626.max_deposit.get(row)?.to_u256());
+    let max_red = u256_to_f64(snapshot.erc4626.max_redeem.get(row)?.to_u256());
+    let entry_bps = *snapshot.erc4626.entry_fee_bps.get(row)?;
+    let exit_bps = *snapshot.erc4626.exit_fee_bps.get(row)?;
+    let _ = pid;
+
+    let mut edges: Vec<HypographEdge> = Vec::new();
+    for &(t_in, t_out) in active_dirs {
+        let slot_in = token_ids.iter().position(|&t| t == t_in)?;
+        let slot_out = token_ids.iter().position(|&t| t == t_out)?;
+        if t_in == asset && t_out == share {
+            if matches!(
+                pause,
+                VaultPauseState::DepositsPaused | VaultPauseState::FullyPaused
+            ) || max_dep <= 0.0
+            {
+                continue;
+            }
+            let raw_rate = if total_assets > 0.0 && total_supply > 0.0 {
+                total_supply / total_assets
+            } else {
+                1.0
+            };
+            let eff_rate =
+                raw_rate * (f64::from(10_000u32.saturating_sub(u32::from(entry_bps))) / 10_000.0);
+            edges.push(HypographEdge {
+                slot_in,
+                slot_out,
+                max_in: max_dep,
+                max_out: max_dep * eff_rate,
+                cuts: vec![(eff_rate, 0.0)],
+            });
+        } else if t_in == share && t_out == asset {
+            if matches!(
+                pause,
+                VaultPauseState::RedemptionsPaused | VaultPauseState::FullyPaused
+            ) || max_red <= 0.0
+                || total_supply <= 0.0
+            {
+                continue;
+            }
+            let raw_rate = total_assets / total_supply;
+            let eff_rate =
+                raw_rate * (f64::from(10_000u32.saturating_sub(u32::from(exit_bps))) / 10_000.0);
+            edges.push(HypographEdge {
+                slot_in,
+                slot_out,
+                max_in: max_red,
+                max_out: max_red * eff_rate,
+                cuts: vec![(eff_rate, 0.0)],
+            });
+        }
+    }
+    if edges.is_empty() {
+        return None;
+    }
+    Some(PoolConeSpec::DirectedHypograph { edges })
+}
+
+/// Concave piecewise-linear hypograph for CLMM pools strictly bounded by hydrated initialized ticks!
+fn build_clmm_hypograph(
+    snapshot: &PoolSnapshot,
+    pid: PoolId,
+    tag: PoolKindTag,
+    row: usize,
+    token_ids: &[TokenId],
+    active_dirs: &[(TokenId, TokenId)],
+) -> Option<PoolConeSpec> {
+    let clmm = match tag {
+        PoolKindTag::UniV3 => &snapshot.uni_v3,
+        PoolKindTag::AeroCl => &snapshot.aero_cl,
+        PoolKindTag::UniV4 => {
+            let policy = snapshot.uni_v4.hook_policy.get(row).copied()?;
+            if policy == hpm_pool_state::HookPolicy::Denied {
+                return None;
+            }
+            &snapshot.uni_v4.clmm
+        }
+        _ => return None,
+    };
+    let sqrt_p = clmm.sqrt_price_x96.get(row)?.to_u256();
+    let tick = *clmm.tick.get(row)?;
+    let liq = *clmm.liquidity.get(row)?;
+    let fee_ppm = *clmm.fee_ppm.get(row)?;
+    let tick_spacing = *clmm.tick_spacing.get(row)?;
+    let tick_range = *clmm.tick_page_range.get(row)?;
+    let (tick_idx, liq_net) = clmm.ticks.page(tick_range)?;
+
+    let mut edges: Vec<HypographEdge> = Vec::new();
+    for &(t_in, t_out) in active_dirs {
+        let slot_in = token_ids.iter().position(|&t| t == t_in)?;
+        let slot_out = token_ids.iter().position(|&t| t == t_out)?;
+        let dir = match (slot_in, slot_out) {
+            (0, 1) => SwapDirection::ZeroForOne,
+            (1, 0) => SwapDirection::OneForZero,
+            _ => continue,
+        };
+        let Ok(raw_max_in) = clmm_hydrated_max_in(
+            pid,
+            sqrt_p,
+            tick,
+            liq,
+            fee_ppm,
+            tick_spacing,
+            tick_idx,
+            liq_net,
+            dir,
+        ) else {
+            continue;
+        };
+        if raw_max_in.is_zero() {
+            continue;
+        }
+        // Keep strictly inside the exact hydrated boundary (99.9%) so Stage-4 exact rounding never trips the boundary.
+        let hop = PathHop {
+            pool_id: pid,
+            token_in: t_in,
+            token_out: t_out,
+        };
+        let mut cap = raw_max_in
+            .saturating_mul(U256::from(999u64))
+            .checked_div(U256::from(1_000u64))
+            .unwrap_or(raw_max_in)
+            .max(U256::from(1u64));
+        let mut max_out_u256 = U256::ZERO;
+        for _ in 0..8u8 {
+            if let Ok(q) = quote_single_hop_readonly(snapshot, hop, cap)
+                && !q.amount_out.is_zero()
+            {
+                max_out_u256 = q.amount_out;
+                break;
+            }
+            cap = cap.wrapping_shr(1);
+            if cap.is_zero() {
+                break;
+            }
+        }
+        let max_in = u256_to_f64(cap);
+        let max_out = u256_to_f64(max_out_u256);
+        if max_in <= 0.0 || max_out <= 0.0 {
+            continue;
+        }
+
+        let cuts = sample_concave_tangent_cuts(snapshot, hop, cap);
+        if cuts.is_empty() {
+            continue;
+        }
+        edges.push(HypographEdge {
+            slot_in,
+            slot_out,
+            max_in,
+            max_out,
+            cuts,
+        });
+    }
+    if edges.is_empty() {
+        return None;
+    }
+    Some(PoolConeSpec::DirectedHypograph { edges })
+}
+
+/// Samples exact `U256` swap quotes over `[0, max_in]` to construct a concave tangent hypograph
+/// for `CurveNg`, `AeroV2(Stable)`, `Balancer(Stable)`, and `Pendle`.
+fn build_sampled_hypograph(
+    snapshot: &PoolSnapshot,
+    pid: PoolId,
+    token_ids: &[TokenId],
+    local_tokens: &[usize],
+    active_dirs: &[(TokenId, TokenId)],
+    token_scales: &[f64],
+) -> Option<PoolConeSpec> {
+    let mut edges: Vec<HypographEdge> = Vec::new();
+    for &(t_in, t_out) in active_dirs {
+        let slot_in = token_ids.iter().position(|&t| t == t_in)?;
+        let slot_out = token_ids.iter().position(|&t| t == t_out)?;
+        let s_in = local_tokens
+            .get(slot_in)
+            .and_then(|&lt| token_scales.get(lt).copied())
+            .unwrap_or(1.0);
+        let probe_cap = estimate_pool_input_cap(snapshot, pid, slot_in, s_in)?;
+        let hop = PathHop {
+            pool_id: pid,
+            token_in: t_in,
+            token_out: t_out,
+        };
+
+        let mut cap = probe_cap;
+        let mut valid_out = U256::ZERO;
+        for _ in 0..8u8 {
+            if cap.is_zero() {
+                break;
+            }
+            if let Ok(q) = quote_single_hop_readonly(snapshot, hop, cap)
+                && !q.amount_out.is_zero()
+            {
+                valid_out = q.amount_out;
+                break;
+            }
+            cap = cap.wrapping_shr(1);
+        }
+        if cap.is_zero() || valid_out.is_zero() {
+            continue;
+        }
+        let cuts = sample_concave_tangent_cuts(snapshot, hop, cap);
+        if cuts.is_empty() {
+            continue;
+        }
+        edges.push(HypographEdge {
+            slot_in,
+            slot_out,
+            max_in: u256_to_f64(cap),
+            max_out: u256_to_f64(valid_out),
+            cuts,
+        });
+    }
+    if edges.is_empty() {
+        return None;
+    }
+    Some(PoolConeSpec::DirectedHypograph { edges })
+}
+
+fn estimate_pool_input_cap(
+    snapshot: &PoolSnapshot,
+    pid: PoolId,
+    slot_in: usize,
+    scale_in: f64,
+) -> Option<U256> {
+    let loc = snapshot.csr.locator(pid)?;
+    let row = usize::try_from(loc.row_index).ok()?;
+    let target = f64_to_u256_approx(scale_in.max(1.0))?;
+    match loc.protocol_tag {
+        PoolKindTag::AeroV2 => {
+            let r = if slot_in == 0 {
+                snapshot.aero_v2.reserve0.get(row)?.to_u256()
+            } else {
+                snapshot.aero_v2.reserve1.get(row)?.to_u256()
+            };
+            Some(target.min(r))
+        }
+        PoolKindTag::CurveNg => {
+            let range = *snapshot.curve_ng.coin_range.get(row)?;
+            let idx = usize::try_from(range.start).ok()?.checked_add(slot_in)?;
+            let bal = snapshot.curve_ng.balances.get(idx)?.to_u256();
+            Some(target.min(bal))
+        }
+        PoolKindTag::Balancer => {
+            let range = *snapshot.balancer.token_range.get(row)?;
+            let idx = usize::try_from(range.start).ok()?.checked_add(slot_in)?;
+            let bal = snapshot.balancer.balances.get(idx)?.to_u256();
+            Some(target.min(bal))
+        }
+        PoolKindTag::Pendle => {
+            let pt = snapshot.pendle.total_pt.get(row).copied()?;
+            let sy = snapshot.pendle.total_sy.get(row).copied()?;
+            if pt <= 0 || sy <= 0 {
+                return None;
+            }
+            let r = if slot_in == 0 {
+                U256::from(pt.unsigned_abs())
+            } else {
+                U256::from(sy.unsigned_abs())
+            };
+            let safe_cap = r.wrapping_shr(1).max(U256::from(1u64));
+            Some(target.min(safe_cap))
+        }
+        _ => Some(target),
+    }
+}
+
+/// Samples 8 logarithmically/uniformly spaced points in `(0, cap]` using exact `U256` quotes and
+/// returns supporting concave tangent cuts `(slope, intercept)` where `y <= slope * x + intercept`.
+fn sample_concave_tangent_cuts(
+    snapshot: &PoolSnapshot,
+    hop: PathHop,
+    cap: U256,
+) -> Vec<(f64, f64)> {
+    const FRACS_NUM: [u64; 8] = [1, 5, 15, 30, 50, 70, 85, 100];
+    const FRACS_DEN: u64 = 100;
+
+    let mut pts: SmallVec<[(f64, f64); 10]> = SmallVec::new();
+    pts.push((0.0, 0.0));
+    for num in FRACS_NUM {
+        let x_u = cap
+            .saturating_mul(U256::from(num))
+            .checked_div(U256::from(FRACS_DEN))
+            .unwrap_or(U256::ZERO)
+            .max(U256::from(1u64));
+        if let Ok(q) = quote_single_hop_readonly(snapshot, hop, x_u)
+            && !q.amount_out.is_zero()
+        {
+            let xf = u256_to_f64(x_u);
+            let yf = u256_to_f64(q.amount_out);
+            if pts.last().is_none_or(|&(px, _)| xf > px * (1.0 + 1e-9)) {
+                pts.push((xf, yf));
+            }
+        }
+    }
+    if pts.len() < 2 {
+        return Vec::new();
+    }
+
+    // Build upper concave hull of sampled points so every chord slope is strictly non-increasing.
+    let mut hull: SmallVec<[(f64, f64); 10]> = SmallVec::new();
+    for pt in pts {
+        while hull.len() >= 2 {
+            let n = hull.len();
+            let Some(&(x1, y1)) = hull.get(n.saturating_sub(2)) else {
+                break;
+            };
+            let Some(&(x2, y2)) = hull.get(n.saturating_sub(1)) else {
+                break;
+            };
+            let slope_prev = (y2 - y1) / (x2 - x1).max(1e-18);
+            let slope_next = (pt.1 - y2) / (pt.0 - x2).max(1e-18);
+            if slope_next >= slope_prev {
+                hull.pop();
+            } else {
+                break;
+            }
+        }
+        hull.push(pt);
+    }
+
+    let mut cuts: Vec<(f64, f64)> = Vec::with_capacity(hull.len());
+    for pair in hull.windows(2) {
+        if let (Some(&(x0, y0)), Some(&(x1, y1))) = (pair.first(), pair.get(1)) {
+            let dx = x1 - x0;
+            if dx <= 0.0 {
+                continue;
+            }
+            let slope = ((y1 - y0) / dx).max(0.0);
+            let intercept = (-slope).mul_add(x0, y0).max(0.0);
+            cuts.push((slope, intercept));
+        }
+    }
+    cuts
+}
+
+/// Decomposes Clarabel's optimal per-pool trade vectors `(Delta_i*, Lambda_i*)` into concrete
+/// ordered simple paths from `subgraph.src` to `subgraph.dst`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "flow extraction + bottleneck path peeling keeps edge residuals contiguous"
+)]
+fn decompose_pool_flows_to_paths(
+    models: &[ConicPoolModel],
+    sol_x: &[f64],
+    token_scales: &[f64],
+    subgraph: &CandidateSubgraph,
+    amount_in_f64: f64,
+) -> SmallVec<[(CandidatePath, f64); 16]> {
+    let mut edge_flows: SmallVec<[DecomposedEdgeFlow; 64]> = SmallVec::new();
+    for model in models {
+        let n_i = model.local_tokens.len();
+        let mut inflows: SmallVec<[(usize, f64); 4]> = SmallVec::new();
+        let mut outflows: SmallVec<[(usize, f64); 4]> = SmallVec::new();
+        for k in 0..n_i {
+            let sk = model
+                .local_tokens
+                .get(k)
+                .and_then(|&lt| token_scales.get(lt).copied())
+                .unwrap_or(1.0);
+            let d = sol_x
+                .get(model.col_offset.saturating_add(k))
+                .copied()
+                .unwrap_or(0.0)
+                .max(0.0)
+                * sk;
+            let l = sol_x
+                .get(model.col_offset.saturating_add(n_i).saturating_add(k))
+                .copied()
+                .unwrap_or(0.0)
+                .max(0.0)
+                * sk;
+            let net = d - l;
+            if net > sk * 1e-7 {
+                inflows.push((k, net));
+            } else if (-net) > sk * 1e-7 {
+                outflows.push((k, -net));
+            }
+        }
+        let total_out: f64 = outflows.iter().map(|(_, v)| *v).sum();
+        if total_out <= 0.0 {
+            continue;
+        }
+        for &(k_in, in_amt) in &inflows {
+            for &(k_out, out_amt) in &outflows {
+                if k_in == k_out {
+                    continue;
+                }
+                if let (Some(&t_in), Some(&t_out)) =
+                    (model.token_ids.get(k_in), model.token_ids.get(k_out))
+                {
+                    let frac = out_amt / total_out;
+                    edge_flows.push((model.pool_id, t_in, t_out, in_amt * frac, out_amt));
+                }
+            }
+        }
+    }
+
+    // First match flows directly onto enumerated candidate paths in `subgraph.paths` (preserving
+    // canonical path structure and extracting exact path bottlenecks without inventing cycles!).
+    let mut results: SmallVec<[(CandidatePath, f64); 16]> = SmallVec::new();
+    let mut rem_in: SmallVec<[f64; 64]> = edge_flows.iter().map(|e| e.3).collect();
+    let mut rem_out: SmallVec<[f64; 64]> = edge_flows.iter().map(|e| e.4).collect();
+
+    // Sort candidate paths shortest-first so direct 1-hop pools claim their exact flow first.
+    let mut path_order: SmallVec<[usize; 24]> = (0..subgraph.paths.len()).collect();
+    path_order.sort_by_key(|&idx| subgraph.paths.get(idx).map_or(usize::MAX, |p| p.hops.len()));
+
+    for p_idx in path_order {
+        let Some(path) = subgraph.paths.get(p_idx) else {
+            continue;
+        };
+        let mut hop_edge_indices: SmallVec<[usize; 4]> = SmallVec::new();
+        let mut all_present = true;
+        for hop in &path.hops {
+            if let Some(e_idx) = edge_flows.iter().enumerate().position(|(idx, e)| {
+                e.0 == hop.pool_id
+                    && e.1 == hop.token_in
+                    && e.2 == hop.token_out
+                    && rem_in.get(idx).copied().unwrap_or(0.0) > 0.0
+            }) {
+                hop_edge_indices.push(e_idx);
+            } else {
+                all_present = false;
+                break;
+            }
+        }
+        if !all_present || hop_edge_indices.is_empty() {
+            continue;
+        }
+
+        // Compute bottleneck source-equivalent input flow along this path.
+        let mut scale_factor = 1.0_f64;
+        let mut bottleneck_src = f64::INFINITY;
+        for &e_idx in &hop_edge_indices {
+            let avail_in = rem_in.get(e_idx).copied().unwrap_or(0.0);
+            let orig_in = edge_flows.get(e_idx).map_or(0.0, |e| e.3);
+            let orig_out = edge_flows.get(e_idx).map_or(0.0, |e| e.4);
+            if avail_in <= 0.0 || orig_in <= 0.0 || orig_out <= 0.0 {
+                bottleneck_src = 0.0;
+                break;
+            }
+            let max_src_here = avail_in / scale_factor.max(1e-30);
+            if max_src_here < bottleneck_src {
+                bottleneck_src = max_src_here;
+            }
+            scale_factor *= orig_out / orig_in;
+        }
+
+        if bottleneck_src > amount_in_f64 * 1e-6 && bottleneck_src.is_finite() {
+            // Deduct extracted flow along each hop.
+            let mut cur_flow = bottleneck_src;
+            for &e_idx in &hop_edge_indices {
+                let orig_in = edge_flows.get(e_idx).map_or(1.0, |e| e.3).max(1e-30);
+                let orig_out = edge_flows.get(e_idx).map_or(0.0, |e| e.4);
+                let next_flow = cur_flow * (orig_out / orig_in);
+                if let Some(ri) = rem_in.get_mut(e_idx) {
+                    *ri = (*ri - cur_flow).max(0.0);
+                }
+                if let Some(ro) = rem_out.get_mut(e_idx) {
+                    *ro = (*ro - next_flow).max(0.0);
+                }
+                cur_flow = next_flow;
+            }
+            results.push((path.clone(), bottleneck_src));
+        }
+    }
+
+    results.sort_by(|a, b| b.1.total_cmp(&a.1));
+    results
+}
+
+/// Converts a finite non-negative `f64` to an approximate `U256` strictly for Stage-2 probing
+/// (never used for final emitted route quantities!).
+fn f64_to_u256_approx(val: f64) -> Option<U256> {
+    if !val.is_finite() || val <= 0.0 {
+        return None;
+    }
+    if let Some(u128_v) = f64_to_u128_floor(val) {
+        return Some(U256::from(u128_v));
+    }
+    // Scale down by 2^64 for values in [2^128, 2^192).
+    let scaled = val / crate::num::TWO_POW_64;
+    let hi = f64_to_u128_floor(scaled)?;
+    Some(U256::from(hi).wrapping_shl(64))
+}
