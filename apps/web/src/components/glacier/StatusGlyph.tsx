@@ -1,0 +1,283 @@
+"use client";
+
+/**
+ * Custom Inline SVG <StatusGlyph> Grammar + <GlyphSetProvider> (SPEC-10 §4.2 / SPEC-11 B6, B8).
+ *
+ * - Strictly custom geometric SVG (`currentColor`, 1.5px stroke, fixed square 20x20 viewBox).
+ * - ZERO Unicode pictographs or emojis in web DOM.
+ * - Automatic 16px -> 20px enlargement in `CVD+` mode.
+ * - Regular true octagon for `critical`.
+ * - Enforces IBM Carbon rule: never mix outlined & filled indicator sets within one view.
+ */
+
+import React, { createContext, useContext } from "react";
+import { STATUS_GLYPH_META, type StatusGlyphState } from "@/lib/domain/glyphForState";
+import { usePreferences } from "@/components/providers/PreferencesProvider";
+import type { MessageKey } from "@/lib/i18n/messages";
+
+export type GlyphSetVariant = "outlined" | "filled";
+
+const GlyphSetContext = createContext<GlyphSetVariant>("outlined");
+
+export function GlyphSetProvider({
+  variant = "outlined",
+  children,
+}: {
+  readonly variant?: GlyphSetVariant;
+  readonly children: React.ReactNode;
+}) {
+  return <GlyphSetContext.Provider value={variant}>{children}</GlyphSetContext.Provider>;
+}
+
+export interface StatusGlyphProps {
+  readonly state: StatusGlyphState;
+  readonly size?: 12 | 14 | 16 | 20;
+  readonly decorative?: boolean;
+  readonly className?: string;
+}
+
+export function StatusGlyph({
+  state,
+  size,
+  decorative = false,
+  className = "",
+}: StatusGlyphProps) {
+  const { cvd, t } = usePreferences();
+  const glyphVariant = useContext(GlyphSetContext);
+  const meta = STATUS_GLYPH_META[state];
+  const resolvedSize: 12 | 14 | 16 | 20 = size ?? (cvd === "plus" ? 20 : 16);
+  const ariaLabel = t(meta.labelKey as MessageKey);
+
+  return (
+    <svg
+      width={resolvedSize}
+      height={resolvedSize}
+      viewBox="0 0 20 20"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      data-status-glyph="true"
+      data-shape={meta.shape}
+      data-glyph-variant={glyphVariant}
+      role={decorative ? undefined : "img"}
+      aria-label={decorative ? undefined : ariaLabel}
+      aria-hidden={decorative ? "true" : undefined}
+      className={`shrink-0 inline-block align-middle ${meta.colorClass} ${className}`.trim()}
+    >
+      {renderShapeGeometry(state)}
+    </svg>
+  );
+}
+
+function renderShapeGeometry(state: StatusGlyphState): React.ReactNode {
+  switch (state) {
+    case "not-started":
+      return <circle cx="10" cy="10" r="6.5" stroke="currentColor" strokeWidth="1.5" />;
+
+    case "queued":
+      return (
+        <circle
+          cx="10"
+          cy="10"
+          r="6.5"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeDasharray="2.8 2.4"
+        />
+      );
+
+    case "live":
+      return (
+        <>
+          <circle cx="10" cy="10" r="7" stroke="currentColor" strokeWidth="1.5" />
+          <circle cx="10" cy="10" r="3.4" fill="var(--signal-core)" stroke="currentColor" strokeWidth="1" />
+        </>
+      );
+
+    case "awaiting-approval":
+      return (
+        <>
+          <circle cx="10" cy="10" r="7" stroke="currentColor" strokeWidth="1.5" />
+          <line x1="8" y1="6.8" x2="8" y2="13.2" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+          <line x1="12" y1="6.8" x2="12" y2="13.2" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+        </>
+      );
+
+    case "succeeded":
+      return (
+        <>
+          <circle cx="10" cy="10" r="7" stroke="currentColor" strokeWidth="1.5" />
+          <path
+            d="M6.8 10.2L9.1 12.5L13.5 7.7"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </>
+      );
+
+    case "final-sealed":
+      return (
+        <>
+          <circle cx="10" cy="10" r="8" stroke="currentColor" strokeWidth="1.25" />
+          <circle cx="10" cy="10" r="4.8" fill="currentColor" />
+          <path
+            d="M7.9 10.1L9.4 11.6L12.3 8.5"
+            stroke="var(--surface)"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </>
+      );
+
+    case "caution":
+      return (
+        <>
+          <path
+            d="M10 3L17.4 16H2.6L10 3Z"
+            fill="var(--saffron-mark)"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinejoin="round"
+          />
+          <line x1="10" y1="7.8" x2="10" y2="11.6" stroke="var(--ink)" strokeWidth="1.6" strokeLinecap="round" />
+          <circle cx="10" cy="13.8" r="0.9" fill="var(--ink)" />
+        </>
+      );
+
+    case "failed":
+      return (
+        <>
+          <rect x="3.2" y="3.2" width="13.6" height="13.6" rx="2.5" stroke="currentColor" strokeWidth="1.5" />
+          <path
+            d="M7.3 7.3L12.7 12.7M12.7 7.3L7.3 12.7"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+          />
+        </>
+      );
+
+    case "critical":
+      // True regular octagon (8 equal vertices) with exclamation mark
+      return (
+        <>
+          <polygon
+            points="7.1,2.6 12.9,2.6 17.4,7.1 17.4,12.9 12.9,17.4 7.1,17.4 2.6,12.9 2.6,7.1"
+            fill="var(--garnet-wash)"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinejoin="round"
+          />
+          <line x1="10" y1="6.4" x2="10" y2="11" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+          <circle cx="10" cy="13.8" r="1" fill="currentColor" />
+        </>
+      );
+
+    case "incomplete":
+      return (
+        <>
+          <circle cx="10" cy="10" r="6.8" stroke="currentColor" strokeWidth="1.5" />
+          <path d="M10 3.2A6.8 6.8 0 0 0 10 16.8Z" fill="currentColor" />
+        </>
+      );
+
+    case "skipped":
+      return (
+        <>
+          <circle cx="10" cy="10" r="6.8" stroke="currentColor" strokeWidth="1.5" />
+          <line x1="5.6" y1="14.4" x2="14.4" y2="5.6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+        </>
+      );
+
+    case "bridge-pending":
+      return (
+        <polygon
+          points="10,2.8 17.2,10 10,17.2 2.8,10"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeLinejoin="round"
+        />
+      );
+
+    case "bridge-attested":
+      return (
+        <>
+          <polygon
+            points="10,2.8 17.2,10 10,17.2 2.8,10"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinejoin="round"
+          />
+          <polygon points="10,2.8 10,17.2 2.8,10" fill="currentColor" />
+        </>
+      );
+
+    case "bridge-finalized":
+      return (
+        <polygon
+          points="10,2.8 17.2,10 10,17.2 2.8,10"
+          fill="currentColor"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeLinejoin="round"
+        />
+      );
+
+    case "atomic-bundle":
+      return (
+        <>
+          <path
+            d="M7 3.5H4.2V16.5H7M8.5 3.5H6.2V16.5H8.5"
+            stroke="currentColor"
+            strokeWidth="1.4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+          <path
+            d="M13 3.5H15.8V16.5H13M11.5 3.5H13.8V16.5H11.5"
+            stroke="currentColor"
+            strokeWidth="1.4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </>
+      );
+  }
+}
+
+/**
+ * Carbon 3-of-4 Status Pill: always combines SVG shape + color + text label.
+ */
+export function StatusBadge({
+  state,
+  label,
+  tone = "neutral",
+  className = "",
+}: {
+  readonly state: StatusGlyphState;
+  readonly label: string;
+  readonly tone?: "neutral" | "signal" | "lagoon" | "saffron" | "ember" | "garnet" | "lilac";
+  readonly className?: string;
+}) {
+  const toneStyles: Record<typeof tone, string> = {
+    neutral: "bg-well text-ink-2 border-line-hair",
+    signal: "bg-signal-wash text-signal-ink border-signal-ink",
+    lagoon: "bg-lagoon-wash text-lagoon-ink border-lagoon-ink",
+    saffron: "bg-saffron-wash text-saffron-ink border-saffron-ink",
+    ember: "bg-ember-wash text-ember-ink border-ember-ink",
+    garnet: "bg-garnet-wash text-garnet-ink border-garnet-ink",
+    lilac: "bg-lilac-wash text-lilac-ink border-lilac-ink",
+  };
+
+  return (
+    <span
+      data-slot="status-badge"
+      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 type-caption font-medium ${toneStyles[tone]} ${className}`.trim()}
+    >
+      <StatusGlyph state={state} decorative />
+      <span>{label}</span>
+    </span>
+  );
+}
