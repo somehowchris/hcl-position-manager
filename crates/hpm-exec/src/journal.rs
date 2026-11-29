@@ -386,50 +386,21 @@ impl ExecutionJournal {
         Ok(Self { db })
     }
 
-    /// Atomically acquires a durable [`NonceLease`] for `(ticket.chain(), ticket.sender(), tx.nonce)`
-    /// AND persists `TxJournalState::ReservedPendingBroadcast` in a single `Durability::Immediate`
-    /// `redb` write transaction BEFORE `eth_sendRawTransaction` (`R3-B1`).
+    /// Atomically acquires durable [`NonceLease`]s AND persists
+    /// `TxJournalState::ReservedPendingBroadcast` for EVERY transaction (`0..N`) in a bundle inside
+    /// a SINGLE `Durability::Immediate` `redb` write transaction BEFORE Wave 1+ claim binding and
+    /// BEFORE `eth_sendRawTransaction` (`R3-B1`, `R4-M1`).
     ///
     /// Strictly crate-private and derives ALL authorization metadata (`execution_id`,
     /// `total_bundle_txs`, `chain`, `sender`, deadlines, `wave`, `required_boundaries`,
     /// `boundary_claim_refs`) EXCLUSIVELY from the sealed [`VerifiedExecutionTicket`] minted by
     /// [`verify_pre_broadcast_gate`].
-    pub(crate) fn reserve_nonce_and_journal_tx(
+    pub(crate) fn reserve_bundle_nonces_and_journal_txs(
         &self,
         ticket: &VerifiedExecutionTicket,
-        tx: SealedTxReservation,
-    ) -> Result<NonceLease, ExecError> {
-        let req = ReserveTxRequest {
-            execution_id: ticket.execution_id(),
-            tx_index: tx.tx_index,
-            total_bundle_txs: ticket.tx_count(),
-            chain: ticket.chain(),
-            sender: ticket.sender(),
-            nonce: tx.nonce,
-            tx_envelope_hash: tx.tx_envelope_hash,
-            raw_tx_digest: tx.raw_tx_digest,
-            raw_eip2718: tx.raw_eip2718,
-            bundle_expires_at_unix_secs: ticket.expires_at_unix_secs(),
-            approval_expires_at_unix_secs: ticket.effective_approval_expires_at(),
-            wave: ticket.wave(),
-            required_boundaries: Vec::from(ticket.required_boundaries()),
-            boundary_claim_refs: Vec::from(ticket.boundary_claim_refs()),
-            max_fee_per_gas: tx.fees.max_fee_per_gas,
-            max_priority_fee_per_gas: tx.fees.max_priority_fee_per_gas,
-            now_unix_secs: tx.now_unix_secs,
-        };
-        validate_reserve_tx_request(&req)?;
-        let journal_key = encode_journal_key(req.execution_id, req.tx_index);
-        let lease_key = encode_nonce_key(req.chain, req.sender, req.nonce);
-        let lease_return = NonceLease {
-            chain: req.chain,
-            sender: req.sender,
-            nonce: req.nonce,
-            execution_id: req.execution_id,
-            tx_index: req.tx_index,
-            tx_envelope_hash: req.tx_envelope_hash,
-            raw_tx_digest: req.raw_tx_digest,
-        };
+        txs: Vec<SealedTxReservation>,
+    ) -> Result<Vec<NonceLease>, ExecError> {
+        let (reqs, leases_out) = build_bundle_reserve_requests(ticket, txs)?;
 
         let mut write_txn = self
             .db
@@ -439,36 +410,43 @@ impl ExecutionJournal {
             .set_durability(Durability::Immediate)
             .map_err(|e| ExecError::JournalStorage(format!("set_durability failed: {e}")))?;
 
-        let should_commit = {
+        let any_inserted = {
             let mut leases = write_txn
                 .open_table(NONCE_LEASES_TABLE)
                 .map_err(|e| ExecError::JournalStorage(format!("open nonce_leases failed: {e}")))?;
             let mut journal = write_txn.open_table(EXECUTION_JOURNAL_TABLE).map_err(|e| {
                 ExecError::JournalStorage(format!("open execution_journal failed: {e}"))
             })?;
-
-            match check_reserve_conflicts(&leases, &journal, &lease_key, &journal_key, &req)? {
-                ReserveDecision::ResumeExistingPending => false,
-                ReserveDecision::InsertNew => {
-                    let (lease_bytes, entry_bytes) = serialize_initial_reserve_records(req)?;
-                    leases
-                        .insert(&lease_key, lease_bytes.as_slice())
-                        .map_err(|e| {
-                            ExecError::JournalStorage(format!("nonce_leases insert failed: {e}"))
-                        })?;
-                    journal
-                        .insert(&journal_key, entry_bytes.as_slice())
-                        .map_err(|e| {
-                            ExecError::JournalStorage(format!(
-                                "execution_journal insert failed: {e}"
-                            ))
-                        })?;
-                    true
+            let mut inserted = false;
+            for req in reqs {
+                let journal_key = encode_journal_key(req.execution_id, req.tx_index);
+                let lease_key = encode_nonce_key(req.chain, req.sender, req.nonce);
+                match check_reserve_conflicts(&leases, &journal, &lease_key, &journal_key, &req)? {
+                    ReserveDecision::ResumeExistingPending => {}
+                    ReserveDecision::InsertNew => {
+                        let (lease_bytes, entry_bytes) = serialize_initial_reserve_records(req)?;
+                        leases
+                            .insert(&lease_key, lease_bytes.as_slice())
+                            .map_err(|e| {
+                                ExecError::JournalStorage(format!(
+                                    "nonce_leases insert failed: {e}"
+                                ))
+                            })?;
+                        journal
+                            .insert(&journal_key, entry_bytes.as_slice())
+                            .map_err(|e| {
+                                ExecError::JournalStorage(format!(
+                                    "execution_journal insert failed: {e}"
+                                ))
+                            })?;
+                        inserted = true;
+                    }
                 }
             }
+            inserted
         };
 
-        if should_commit {
+        if any_inserted {
             write_txn
                 .commit()
                 .map_err(|e| ExecError::JournalStorage(format!("reserve commit failed: {e}")))?;
@@ -478,7 +456,7 @@ impl ExecutionJournal {
                 .map_err(|e| ExecError::JournalStorage(format!("reserve abort failed: {e}")))?;
         }
 
-        Ok(lease_return)
+        Ok(leases_out)
     }
 
     /// Transitions a journaled entry from `ReservedPendingBroadcast` to `Broadcasted(tx_hash)`.
@@ -925,7 +903,24 @@ impl ExecutionJournal {
                     detail: Cow::Borrowed("tx_index out of bounds"),
                 })?;
 
-        let (min_boundary_exp, claim_refs) = bind_legacy_broadcast_claims(&req, &verified_hashes)?;
+        // R4-M6: Validate the target journal row's schema (< v2), state (Broadcasted/Confirmed/Reorged),
+        // and persisted identity/tx_hash BEFORE binding or mutating any claim in CrossChainSagaStore!
+        let existing = self.load_entry(req.execution_id, req.tx_index)?.ok_or(
+            ExecError::JournalTransitionError {
+                execution_id: req.execution_id,
+                tx_index: req.tx_index,
+                detail: Cow::Borrowed("journal entry not found"),
+            },
+        )?;
+        validate_legacy_broadcast_target_entry(
+            &existing,
+            &req,
+            target_tx_hash,
+            target_nonce,
+            expected_env_hash,
+        )?;
+
+        let (min_boundary_exp, claim_refs) = bind_legacy_broadcast_claims(&req)?;
         let total_txs = u32::try_from(req.bundle.transactions.len())
             .map_err(|_| ExecError::IrValidation(hpm_execution_ir::IrError::CapacityExceeded))?;
         let effective_approval_exp = min_boundary_exp
@@ -935,44 +930,13 @@ impl ExecutionJournal {
         let req_boundaries = Vec::from(req.bundle.required_boundaries.as_slice());
 
         self.update_entry_atomic(req.execution_id, req.tx_index, |entry, _lease| {
-            if entry.schema_version >= CURRENT_JOURNAL_SCHEMA_VERSION {
-                return Err(ExecError::JournalTransitionError {
-                    execution_id: req.execution_id,
-                    tx_index: req.tx_index,
-                    detail: Cow::Borrowed(
-                        "legacy broadcast backfill rejected: entry already on current schema version",
-                    ),
-                });
-            }
-            let state_tx_hash = match entry.state {
-                TxJournalState::Broadcasted { tx_hash }
-                | TxJournalState::Confirmed { tx_hash, .. }
-                | TxJournalState::Reorged { tx_hash, .. } => tx_hash,
-                TxJournalState::ReservedPendingBroadcast | TxJournalState::Replaced { .. } => {
-                    return Err(ExecError::JournalTransitionError {
-                        execution_id: req.execution_id,
-                        tx_index: req.tx_index,
-                        detail: Cow::Borrowed(
-                            "legacy broadcast backfill requires Broadcasted, Confirmed, or Reorged state",
-                        ),
-                    });
-                }
-            };
-            if state_tx_hash != target_tx_hash
-                || entry.raw_tx_digest != target_tx_hash
-                || entry.chain != req.bundle.chain
-                || entry.sender != req.bundle.sender
-                || entry.nonce != target_nonce
-                || entry.tx_envelope_hash != expected_env_hash
-            {
-                return Err(ExecError::JournalTransitionError {
-                    execution_id: req.execution_id,
-                    tx_index: req.tx_index,
-                    detail: Cow::Borrowed(
-                        "legacy broadcast backfill disagrees with persisted journal identity or tx_hash",
-                    ),
-                });
-            }
+            validate_legacy_broadcast_target_entry(
+                entry,
+                &req,
+                target_tx_hash,
+                target_nonce,
+                expected_env_hash,
+            )?;
             entry.schema_version = CURRENT_JOURNAL_SCHEMA_VERSION;
             entry.total_bundle_txs = total_txs;
             entry.raw_eip2718 = target_raw;
@@ -1401,9 +1365,123 @@ fn verify_legacy_broadcast_envelopes(
     ))
 }
 
+fn build_bundle_reserve_requests(
+    ticket: &VerifiedExecutionTicket,
+    txs: Vec<SealedTxReservation>,
+) -> Result<(Vec<ReserveTxRequest>, Vec<NonceLease>), ExecError> {
+    let expected_len = usize::try_from(ticket.tx_count()).unwrap_or(0);
+    if expected_len == 0 || txs.len() != expected_len {
+        return Err(ExecError::JournalTransitionError {
+            execution_id: ticket.execution_id(),
+            tx_index: 0,
+            detail: Cow::Borrowed(
+                "atomic bundle reservation count disagrees with sealed ticket tx_count",
+            ),
+        });
+    }
+    let mut seen_nonces = std::collections::BTreeSet::new();
+    let mut reqs = Vec::with_capacity(expected_len);
+    let mut leases_out = Vec::with_capacity(expected_len);
+    for (idx, tx) in txs.into_iter().enumerate() {
+        if u32::try_from(idx) != Ok(tx.tx_index) {
+            return Err(ExecError::JournalTransitionError {
+                execution_id: ticket.execution_id(),
+                tx_index: tx.tx_index,
+                detail: Cow::Borrowed("atomic bundle reservation tx_index out of sequence"),
+            });
+        }
+        if !seen_nonces.insert(tx.nonce) {
+            return Err(ExecError::NonceLeaseConflict {
+                chain: ticket.chain(),
+                sender: ticket.sender(),
+                requested_nonce: tx.nonce,
+                held_by: ticket.execution_id(),
+            });
+        }
+        let req = ReserveTxRequest {
+            execution_id: ticket.execution_id(),
+            tx_index: tx.tx_index,
+            total_bundle_txs: ticket.tx_count(),
+            chain: ticket.chain(),
+            sender: ticket.sender(),
+            nonce: tx.nonce,
+            tx_envelope_hash: tx.tx_envelope_hash,
+            raw_tx_digest: tx.raw_tx_digest,
+            raw_eip2718: tx.raw_eip2718,
+            bundle_expires_at_unix_secs: ticket.expires_at_unix_secs(),
+            approval_expires_at_unix_secs: ticket.effective_approval_expires_at(),
+            wave: ticket.wave(),
+            required_boundaries: Vec::from(ticket.required_boundaries()),
+            boundary_claim_refs: Vec::from(ticket.boundary_claim_refs()),
+            max_fee_per_gas: tx.fees.max_fee_per_gas,
+            max_priority_fee_per_gas: tx.fees.max_priority_fee_per_gas,
+            now_unix_secs: tx.now_unix_secs,
+        };
+        validate_reserve_tx_request(&req)?;
+        leases_out.push(NonceLease {
+            chain: req.chain,
+            sender: req.sender,
+            nonce: req.nonce,
+            execution_id: req.execution_id,
+            tx_index: req.tx_index,
+            tx_envelope_hash: req.tx_envelope_hash,
+            raw_tx_digest: req.raw_tx_digest,
+        });
+        reqs.push(req);
+    }
+    Ok((reqs, leases_out))
+}
+
+fn validate_legacy_broadcast_target_entry(
+    entry: &JournalEntry,
+    req: &BackfillLegacyBroadcastRequest<'_>,
+    target_tx_hash: B256,
+    target_nonce: u64,
+    expected_env_hash: B256,
+) -> Result<(), ExecError> {
+    if entry.schema_version >= CURRENT_JOURNAL_SCHEMA_VERSION {
+        return Err(ExecError::JournalTransitionError {
+            execution_id: req.execution_id,
+            tx_index: req.tx_index,
+            detail: Cow::Borrowed(
+                "legacy broadcast backfill rejected: entry already on current schema version",
+            ),
+        });
+    }
+    let state_tx_hash = match entry.state {
+        TxJournalState::Broadcasted { tx_hash }
+        | TxJournalState::Confirmed { tx_hash, .. }
+        | TxJournalState::Reorged { tx_hash, .. } => tx_hash,
+        TxJournalState::ReservedPendingBroadcast | TxJournalState::Replaced { .. } => {
+            return Err(ExecError::JournalTransitionError {
+                execution_id: req.execution_id,
+                tx_index: req.tx_index,
+                detail: Cow::Borrowed(
+                    "legacy broadcast backfill requires Broadcasted, Confirmed, or Reorged state",
+                ),
+            });
+        }
+    };
+    if state_tx_hash != target_tx_hash
+        || entry.raw_tx_digest != target_tx_hash
+        || entry.chain != req.bundle.chain
+        || entry.sender != req.bundle.sender
+        || entry.nonce != target_nonce
+        || entry.tx_envelope_hash != expected_env_hash
+    {
+        return Err(ExecError::JournalTransitionError {
+            execution_id: req.execution_id,
+            tx_index: req.tx_index,
+            detail: Cow::Borrowed(
+                "legacy broadcast backfill disagrees with persisted journal identity or tx_hash",
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn bind_legacy_broadcast_claims(
     req: &BackfillLegacyBroadcastRequest<'_>,
-    verified_hashes: &[B256],
 ) -> Result<(Option<u64>, Vec<PersistedBoundaryClaimRef>), ExecError> {
     if req.bundle.wave == 0 && req.bundle.required_boundaries.is_empty() {
         return Ok((None, Vec::new()));
@@ -1446,7 +1524,12 @@ fn bind_legacy_broadcast_claims(
                 ),
             });
         }
-        store.bind_submission_claim_tx_hashes(claim, verified_hashes, req.now_unix_secs)?;
+        store.bind_submission_claim_envelopes(
+            claim,
+            req.bundle,
+            req.all_bundle_raw_eip2718,
+            req.now_unix_secs,
+        )?;
         let exp = claim.approval_expires_at_unix_secs();
         min_exp = Some(min_exp.map_or(exp, |cur| cur.min(exp)));
         refs.push(PersistedBoundaryClaimRef {

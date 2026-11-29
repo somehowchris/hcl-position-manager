@@ -1746,9 +1746,19 @@ pub struct DecodedCcipSourceSend {
     pub dest_chain_selector: Option<u64>,
     /// Source chain selector.
     pub source_chain_selector: u64,
+    /// Decoded canonical 20-byte EVM destination recipient address (`R4-B2`).
+    pub receiver: Address,
 }
 
-/// Decodes Chainlink CCIP source `CCIPSendRequested` (v1.5) or `CCIPMessageSent` (v1.6+, `R2-B3`).
+fn decode_ccip_v16_evm_receiver(raw: &[u8]) -> Option<Address> {
+    // CCIP v1.6+ encodes EVM receivers as canonical 32-byte ABI-encoded `address`
+    // (12 leading zero bytes followed by 20-byte non-zero EVM address).
+    let word: [u8; 32] = raw.try_into().ok()?;
+    let addr = b256_to_address_strict(B256::from(word))?;
+    (!addr.is_zero()).then_some(addr)
+}
+
+/// Decodes Chainlink CCIP source `CCIPSendRequested` (v1.5) or `CCIPMessageSent` (v1.6+, `R2-B3`, `R4-B2`).
 #[must_use]
 pub fn decode_ccip_source_send(topics: &[B256], data: &[u8]) -> Option<DecodedCcipSourceSend> {
     let sig = *topics.first()?;
@@ -1758,22 +1768,25 @@ pub fn decode_ccip_source_send(topics: &[B256], data: &[u8]) -> Option<DecodedCc
         if msg_id.is_zero() {
             return None;
         }
+        let receiver = decode_ccip_v16_evm_receiver(ev.message.receiver.as_ref())?;
         return Some(DecodedCcipSourceSend {
             message_id: msg_id,
             dest_chain_selector: Some(ev.destChainSelector),
             source_chain_selector: ev.message.header.sourceChainSelector,
+            receiver,
         });
     }
     if sig == source_sol::CCIPSendRequested::SIGNATURE_HASH {
         let ev =
             source_sol::CCIPSendRequested::decode_raw_log(topics.iter().copied(), data).ok()?;
-        if ev.message.messageId.is_zero() {
+        if ev.message.messageId.is_zero() || ev.message.receiver.is_zero() {
             return None;
         }
         return Some(DecodedCcipSourceSend {
             message_id: ev.message.messageId,
             dest_chain_selector: None,
             source_chain_selector: ev.message.sourceChainSelector,
+            receiver: ev.message.receiver,
         });
     }
     None
