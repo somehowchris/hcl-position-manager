@@ -18,6 +18,14 @@ node_modules/
 dist/
 build/
 .pnpm-store/
+*.tsbuildinfo
+apps/web/next-env.d.ts
+apps/web/test-results/
+apps/web/playwright-report/
+
+# Local HPM runtime state & Impeccable local config
+.hpm/
+.impeccable/config.local.json
 
 # Foundry / Solidity build artifacts (root and contracts/ subproject)
 /out/
