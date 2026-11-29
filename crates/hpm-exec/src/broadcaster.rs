@@ -17,7 +17,7 @@ use alloy_primitives::{Address, B256, Bytes as AlloyBytes};
 use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_eth::TransactionReceipt;
 use bytes::Bytes;
-use hpm_bridge::{CrossChainSagaStore, DestEnvelopeRef, SagaRecord};
+use hpm_bridge::{CrossChainSagaStore, SagaRecord};
 use hpm_domain::{BoundaryId, Chain, ExecutionId};
 use hpm_rpc::{ErpcClient, RpcError, build_strict_erpc_http_client};
 
@@ -28,7 +28,7 @@ use crate::gate::{
 };
 use crate::journal::{
     CURRENT_JOURNAL_SCHEMA_VERSION, ExecutionJournal, JournalEntry, ReceiptExecutionStatus,
-    ReserveTxRequest, TxConfirmation, TxJournalState,
+    SealedTxReservation, TxConfirmation, TxJournalState,
 };
 use crate::signer::{
     Eip1559FeeParams, ExecutionSigner, ExternalWalletMode, SignedEip1559Tx,
@@ -520,34 +520,9 @@ impl Broadcaster {
             });
         }
 
-        let mut envelopes: Vec<DestEnvelopeRef> = Vec::with_capacity(entries.len());
-        for (idx, entry) in entries.iter().enumerate() {
-            let expected_idx = u32::try_from(idx).unwrap_or(u32::MAX);
-            if entry.tx_index != expected_idx || entry.total_bundle_txs != total_txs {
-                return Err(ExecError::JournalTransitionError {
-                    execution_id,
-                    tx_index: entry.tx_index,
-                    detail: Cow::Borrowed(
-                        "non-contiguous tx_index or mismatched total_bundle_txs in ExecutionJournal",
-                    ),
-                });
-            }
-            if !entry
-                .boundary_claim_refs
-                .iter()
-                .any(|claim| claim.saga_id == saga_id)
-            {
-                return Err(ExecError::InvalidBoundaryReservation {
-                    boundary_id: entry
-                        .required_boundaries
-                        .first()
-                        .copied()
-                        .unwrap_or(BoundaryId(0)),
-                    detail: Cow::Borrowed(
-                        "journaled destination transaction does not reference this saga_id",
-                    ),
-                });
-            }
+        let claim_id =
+            extract_consistent_saga_claim_id(execution_id, saga_id, total_txs, &entries)?;
+        for entry in &entries {
             let recon = self
                 .reconcile_journal_entry(execution_id, entry.tx_index, now_unix_secs)
                 .await?;
@@ -556,13 +531,7 @@ impl Broadcaster {
                     tx_hash,
                     evm_succeeded: true,
                     ..
-                } if tx_hash == entry.raw_tx_digest => {
-                    envelopes.push(DestEnvelopeRef {
-                        tx_index: entry.tx_index,
-                        tx_hash,
-                        sender: entry.sender,
-                    });
-                }
+                } if tx_hash == entry.raw_tx_digest => {}
                 ReconciliationOutcome::Confirmed {
                     evm_succeeded: false,
                     ..
@@ -588,14 +557,7 @@ impl Broadcaster {
         }
 
         let settled = saga_store
-            .verify_and_commit_post_async_settled(
-                saga_id,
-                execution_id,
-                total_txs,
-                &envelopes,
-                &self.erpc,
-                now_unix_secs,
-            )
+            .verify_and_commit_post_async_settled(saga_id, claim_id, &self.erpc, now_unix_secs)
             .await?;
         Ok(settled)
     }
@@ -612,6 +574,19 @@ impl Broadcaster {
             gas_limit: auth.bundle.gas_limit,
         };
         let verified_hashes = verify_all_signed_envelopes(auth, ticket, raw_eip2718_txs, fees)?;
+
+        // Phase 1.5 (`R3-M1`): Bind exact signed tx hashes onto EVERY active Wave 1+ submission
+        // claim inside `CrossChainSagaStore` BEFORE journaling or broadcasting tx #0!
+        if let Some(saga_store) = auth.saga_store
+            && !auth.boundary_claims.is_empty()
+        {
+            let bind_now = self.effective_now_unix_secs(auth.now_unix_secs)?;
+            ticket.verify_not_expired(bind_now)?;
+            for claim in auth.boundary_claims {
+                saga_store.bind_submission_claim_tx_hashes(claim, &verified_hashes, bind_now)?;
+            }
+        }
+
         let rpc_client = self.tx_client_for(ticket.chain())?;
 
         // Phase 2: Per-tx Journal-Before-Broadcast (`redb` Immediate durability) -> eth_sendRawTransaction.
@@ -680,27 +655,18 @@ impl Broadcaster {
 
         let tx_envelope_hash = sealed.tx_digest(ticket.chain(), ticket.sender());
 
-        let _lease = self
-            .journal
-            .reserve_nonce_and_journal_tx(ReserveTxRequest {
-                execution_id: ticket.execution_id(),
+        let _lease = self.journal.reserve_nonce_and_journal_tx(
+            ticket,
+            SealedTxReservation {
                 tx_index,
-                total_bundle_txs: ticket.tx_count(),
-                chain: ticket.chain(),
-                sender: ticket.sender(),
                 nonce: sealed.nonce,
                 tx_envelope_hash,
                 raw_tx_digest: expected_tx_hash,
                 raw_eip2718: raw_bytes.to_vec(),
-                bundle_expires_at_unix_secs: ticket.expires_at_unix_secs(),
-                approval_expires_at_unix_secs: ticket.effective_approval_expires_at(),
-                wave: ticket.wave(),
-                required_boundaries: auth.bundle.required_boundaries.as_slice().to_vec(),
-                boundary_claim_refs: ticket.boundary_claim_refs().to_vec(),
-                max_fee_per_gas: fees.max_fee_per_gas,
-                max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+                fees,
                 now_unix_secs: pre_journal_now,
-            })?;
+            },
+        )?;
 
         // Re-check live clock AND live CrossChainSagaStore claims IMMEDIATELY BEFORE send (`M1`, `R2-B2`).
         let pre_send_now = self.effective_now_unix_secs(auth.now_unix_secs)?;
@@ -996,6 +962,58 @@ fn validate_resumable_entry(entry: &JournalEntry) -> Result<(), ExecError> {
         )));
     }
     Ok(())
+}
+
+fn extract_consistent_saga_claim_id(
+    execution_id: ExecutionId,
+    saga_id: B256,
+    total_txs: u32,
+    entries: &[JournalEntry],
+) -> Result<B256, ExecError> {
+    let mut bound_claim_id: Option<B256> = None;
+    for (idx, entry) in entries.iter().enumerate() {
+        let expected_idx = u32::try_from(idx).unwrap_or(u32::MAX);
+        if entry.tx_index != expected_idx || entry.total_bundle_txs != total_txs {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index: entry.tx_index,
+                detail: Cow::Borrowed(
+                    "non-contiguous tx_index or mismatched total_bundle_txs in ExecutionJournal",
+                ),
+            });
+        }
+        let Some(claim_ref) = entry
+            .boundary_claim_refs
+            .iter()
+            .find(|claim| claim.saga_id == saga_id)
+        else {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id: entry
+                    .required_boundaries
+                    .first()
+                    .copied()
+                    .unwrap_or(BoundaryId(0)),
+                detail: Cow::Borrowed(
+                    "journaled destination transaction does not reference this saga_id",
+                ),
+            });
+        };
+        if let Some(prev_cid) = bound_claim_id
+            && prev_cid != claim_ref.claim_id
+        {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id: claim_ref.boundary_id,
+                detail: Cow::Borrowed(
+                    "destination bundle envelopes disagree on persisted submission claim_id",
+                ),
+            });
+        }
+        bound_claim_id = Some(claim_ref.claim_id);
+    }
+    bound_claim_id.ok_or(ExecError::InvalidBoundaryReservation {
+        boundary_id: BoundaryId(0),
+        detail: Cow::Borrowed("missing persisted submission claim_id for saga settlement"),
+    })
 }
 
 const fn verify_entry_deadlines(entry: &JournalEntry, now_unix_secs: u64) -> Result<(), ExecError> {

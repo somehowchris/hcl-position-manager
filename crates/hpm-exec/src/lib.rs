@@ -31,9 +31,10 @@ pub use gate::{
     verify_broadcast_authorization_at, verify_pre_broadcast_gate,
 };
 pub use journal::{
-    BackfillPendingTxRequest, CURRENT_JOURNAL_SCHEMA_VERSION, ExecutionJournal, JournalEntry,
-    LeaseStatus, NonceLease, NonceLeaseRecord, PersistedBoundaryClaimRef, ReceiptExecutionStatus,
-    ReserveTxRequest, TxConfirmation, TxJournalState, min_replacement_fee_bump,
+    BackfillLegacyBroadcastRequest, BackfillPendingTxRequest, CURRENT_JOURNAL_SCHEMA_VERSION,
+    ExecutionJournal, JournalEntry, LeaseStatus, NonceLease, NonceLeaseRecord,
+    PersistedBoundaryClaimRef, ReceiptExecutionStatus, TxConfirmation, TxJournalState,
+    min_replacement_fee_bump,
 };
 pub use signer::{
     Eip1559FeeParams, ExecutionSigner, ExternalWalletMode, KeystorePassphraseSource,

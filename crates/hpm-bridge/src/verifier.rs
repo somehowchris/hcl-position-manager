@@ -6,6 +6,7 @@
 //! confirmation check is pinned strictly to canonical EIP-1898 block headers.
 
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256, address};
@@ -44,7 +45,7 @@ use crate::adapters::{
     layerzero_eid,
 };
 use crate::error::BridgeError;
-use crate::saga::SagaRecord;
+use crate::saga::{CURRENT_SAGA_SCHEMA_VERSION, CrossChainSagaStore, SagaRecord};
 
 /// Returns the canonical wrapped native token (`WETH9`) address for `chain` (`contracts/manifest.toml`).
 ///
@@ -75,8 +76,10 @@ pub struct VerifiedSourceConfirmation {
     source_block_hash: B256,
     source_block_number: u64,
     source_bridge_id: SourceBridgeCorrelationId,
+    verified_src_emitter: Address,
     verified_dst_asset: AssetId,
     verified_dst_emitter: Address,
+    verified_recipient: Address,
     verified_at_unix_secs: u64,
 }
 
@@ -129,6 +132,12 @@ impl VerifiedSourceConfirmation {
         self.source_bridge_id
     }
 
+    /// Source bridge contract emitter validated against the canonical source receipt (`R3-B3`).
+    #[must_use]
+    pub const fn verified_src_emitter(&self) -> Address {
+        self.verified_src_emitter
+    }
+
     /// Destination asset validated against the source bridge initiation event.
     #[must_use]
     pub const fn verified_dst_asset(&self) -> AssetId {
@@ -139,6 +148,12 @@ impl VerifiedSourceConfirmation {
     #[must_use]
     pub const fn verified_dst_emitter(&self) -> Address {
         self.verified_dst_emitter
+    }
+
+    /// Persisted destination recipient validated against the source bridge initiation event (`R3-B3`).
+    #[must_use]
+    pub const fn verified_recipient(&self) -> Address {
+        self.verified_recipient
     }
 
     /// Unix timestamp in seconds when verification completed.
@@ -471,34 +486,117 @@ pub struct ArrivalVerificationRequest {
     pub probe: ArrivalProtocolProbe,
 }
 
-/// Verified finalized destination arrival evidence suitable for atomic `redb` CAS credit
-/// reservation in [`crate::CrossChainSagaStore`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Sealed finality status carried inside [`VerifiedArrival`] (`R3-B3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ArrivalFinality {
+    /// Canonical destination block observed, but required confirmation depth / finality not yet met.
+    Unfinalized,
+    /// Canonical destination block satisfies configured finality / confirmation depth.
+    Finalized,
+}
+
+/// Sealed destination arrival evidence minted EXCLUSIVELY by [`ArrivalVerifier::verify_arrival`]
+/// (`R3-B3`).
+///
+/// All fields are private and `Deserialize` is intentionally omitted so external callers can NEVER
+/// forge or self-construct a `VerifiedArrival` to bypass RPC verification!
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct VerifiedArrival {
-    /// Bridge protocol verified.
-    pub protocol: BridgeProtocol,
-    /// Destination chain.
-    pub dst_chain: Chain,
+    protocol: BridgeProtocol,
+    dst_chain: Chain,
+    source_bridge_id: SourceBridgeCorrelationId,
+    dst_asset: AssetId,
+    dst_emitter: Address,
+    receipt_key: B256,
+    dst_tx_hash: B256,
+    dst_log_index: u64,
+    dst_block_hash: B256,
+    dst_block_number: u64,
+    delivered_amount: U256,
+    recipient: Address,
+    finality: ArrivalFinality,
+}
+
+impl VerifiedArrival {
+    /// Bridge protocol verified onchain.
+    #[must_use]
+    pub const fn protocol(&self) -> BridgeProtocol {
+        self.protocol
+    }
+
+    /// Destination chain verified onchain.
+    #[must_use]
+    pub const fn dst_chain(&self) -> Chain {
+        self.dst_chain
+    }
+
     /// Exact source-to-destination bridge correlation ID verified onchain (`B2`).
-    pub source_bridge_id: SourceBridgeCorrelationId,
+    #[must_use]
+    pub const fn source_bridge_id(&self) -> SourceBridgeCorrelationId {
+        self.source_bridge_id
+    }
+
     /// Exact delivered destination asset verified onchain (`B2`).
-    pub dst_asset: AssetId,
+    #[must_use]
+    pub const fn dst_asset(&self) -> AssetId {
+        self.dst_asset
+    }
+
     /// Exact primary destination bridge emitter contract verified onchain (`B2`).
-    pub dst_emitter: Address,
+    #[must_use]
+    pub const fn dst_emitter(&self) -> Address {
+        self.dst_emitter
+    }
+
     /// Canonical global cross-saga receipt key (`receipt_res` CAS key).
-    pub receipt_key: B256,
+    #[must_use]
+    pub const fn receipt_key(&self) -> B256 {
+        self.receipt_key
+    }
+
     /// Destination fill transaction hash.
-    pub dst_tx_hash: B256,
+    #[must_use]
+    pub const fn dst_tx_hash(&self) -> B256 {
+        self.dst_tx_hash
+    }
+
     /// Destination fill log index.
-    pub dst_log_index: u64,
-    /// Canonical finalized destination block hash.
-    pub dst_block_hash: B256,
-    /// Canonical finalized destination block height.
-    pub dst_block_number: u64,
+    #[must_use]
+    pub const fn dst_log_index(&self) -> u64 {
+        self.dst_log_index
+    }
+
+    /// Canonical destination block hash.
+    #[must_use]
+    pub const fn dst_block_hash(&self) -> B256 {
+        self.dst_block_hash
+    }
+
+    /// Canonical destination block height.
+    #[must_use]
+    pub const fn dst_block_number(&self) -> u64 {
+        self.dst_block_number
+    }
+
     /// Actual verified delivered amount on destination chain (`>= min_amount_out`).
-    pub delivered_amount: U256,
+    #[must_use]
+    pub const fn delivered_amount(&self) -> U256 {
+        self.delivered_amount
+    }
+
     /// Verified destination recipient address.
-    pub recipient: Address,
+    #[must_use]
+    pub const fn recipient(&self) -> Address {
+        self.recipient
+    }
+
+    /// Returns `true` iff this arrival satisfied finality / confirmation depth requirements and is
+    /// eligible for atomic credit reservation (`R3-B3`).
+    #[must_use]
+    pub const fn is_finalized(&self) -> bool {
+        matches!(self.finality, ArrivalFinality::Finalized)
+    }
 }
 
 /// Result of a single RPC-only [`ArrivalVerifier::verify_arrival`] check.
@@ -511,24 +609,12 @@ pub enum ArrivalCheckOutcome {
     /// No matching fill log observed in the scanned block range yet.
     Pending,
     /// Matching canonical fill observed, but confirmation depth / finality is NOT yet satisfied.
-    ObservedUnfinalized {
-        /// Canonical source-to-destination bridge correlation ID (`B2`).
-        source_bridge_id: SourceBridgeCorrelationId,
-        /// Verified destination asset (`B2`).
-        dst_asset: AssetId,
-        /// Verified destination bridge emitter contract (`B2`).
-        dst_emitter: Address,
-        /// Observed destination block hash (tracked for reorg detection).
-        dst_block_hash: B256,
-        /// Observed destination block height.
-        dst_block_number: u64,
-        /// Observed delivered amount.
-        observed_amount: U256,
-        /// Canonical global receipt key.
-        receipt_key: B256,
-    },
+    ///
+    /// Carries a sealed unfinalized [`VerifiedArrival`] (`is_finalized() == false`) accepted ONLY
+    /// by [`crate::CrossChainSagaStore::record_dest_fill_observed`], NEVER by credit reservation!
+    ObservedUnfinalized(VerifiedArrival),
     /// Fill verified canonically at required finality/depth AND pinned storage/balance checks
-    /// passed! Ready for atomic `redb` `receipt_res` CAS reservation.
+    /// passed (`is_finalized() == true`)! Ready for atomic `redb` `receipt_res` CAS reservation.
     Finalized(VerifiedArrival),
     /// Previously observed destination block hash was evicted off the canonical chain.
     Reorged {
@@ -732,19 +818,8 @@ impl<'a> ArrivalVerifier<'a> {
 
         // Enforce confirmation depth against anchored Finalized/Safe header.
         let required_head = candidate.block_number.saturating_add(required_depth);
-        if anchor_header.block_number < required_head {
-            return Ok(ArrivalCheckOutcome::ObservedUnfinalized {
-                source_bridge_id,
-                dst_asset: req.dst_asset,
-                dst_emitter,
-                dst_block_hash: candidate.block_hash,
-                dst_block_number: candidate.block_number,
-                observed_amount: candidate.delivered_amount,
-                receipt_key: candidate.receipt_key,
-            });
-        }
-
-        Ok(ArrivalCheckOutcome::Finalized(VerifiedArrival {
+        let is_finalized = anchor_header.block_number >= required_head;
+        let arrival = VerifiedArrival {
             protocol,
             dst_chain: req.dst_chain,
             source_bridge_id,
@@ -757,7 +832,17 @@ impl<'a> ArrivalVerifier<'a> {
             dst_block_number: candidate.block_number,
             delivered_amount: candidate.delivered_amount,
             recipient: req.recipient,
-        }))
+            finality: if is_finalized {
+                ArrivalFinality::Finalized
+            } else {
+                ArrivalFinality::Unfinalized
+            },
+        };
+        if !is_finalized {
+            return Ok(ArrivalCheckOutcome::ObservedUnfinalized(arrival));
+        }
+
+        Ok(ArrivalCheckOutcome::Finalized(arrival))
     }
 
     /// Verifies canonical source-chain refund evidence via `hpm-rpc` ONLY.
@@ -802,7 +887,7 @@ impl<'a> ArrivalVerifier<'a> {
             if log.removed {
                 continue;
             }
-            let Some((block_hash, block_number, tx_hash, _log_idx)) = extract_log_meta(log) else {
+            let Some((block_hash, block_number, tx_hash, log_idx)) = extract_log_meta(log) else {
                 continue;
             };
             let Some(refunded_amount) = decode_source_refund_amount(req, log)? else {
@@ -818,6 +903,7 @@ impl<'a> ArrivalVerifier<'a> {
                         req.src_chain,
                         block_number,
                         tx_hash,
+                        log_idx,
                         req.src_contract,
                         req.src_asset,
                         req.refund_recipient,
@@ -1297,15 +1383,20 @@ impl<'a> ArrivalVerifier<'a> {
                 detail: Cow::Borrowed("Relay arrival verification requires non-zero request_id"),
             });
         }
-        // R2-M2: Strictly decode Relay Router `SolverCallExecuted` (v2 exact 100-byte
+        // R3-M2: Strictly decode Relay Router `SolverCallExecuted` (v2 exact 100-byte
         // `transfer(recipient, amount) || request_id` or 32-byte native `request_id`; v3 exact
-        // Keccak-256 `dataHash`) so credited `(token, recipient, amount)` is bound strictly to
-        // THIS specific `request_id` fulfillment — even when two fills share the same transaction!
+        // Keccak-256 `dataHash`) AND attribute ERC-20 `Transfer(dst_router, recipient, amount)`
+        // strictly within THIS specific call's log window `(prev_solver_idx, solver_idx)` with
+        // single-use transfer log index tracking (rejecting cross-call reuse and non-reverting
+        // ERC-20 `transfer -> false` calls that emitted no `Transfer` inside their own window!).
         let mut scan = LogScanRequest::new(req.dst_chain, window.from_block, window.to_block);
         scan.addresses.push(dst_router);
         scan.topics[0] = Some(relay_solver_call_executed_topics().to_vec());
 
         let router_logs = self.erpc.get_logs_adaptive(&scan).await?;
+        let tx_solver_windows = collect_sorted_solver_indices_by_tx(&router_logs, dst_router);
+        let mut consumed_transfers_by_tx: BTreeMap<B256, BTreeSet<u64>> = BTreeMap::new();
+
         for log in &router_logs {
             if log.removed || log.address() != dst_router {
                 continue;
@@ -1328,7 +1419,11 @@ impl<'a> ArrivalVerifier<'a> {
                     amt
                 }
                 AssetKind::Erc20(expected_tok) => {
-                    let Some(amt) = self
+                    let prev_solver_idx = tx_solver_windows
+                        .get(&tx_hash)
+                        .and_then(|sorted| previous_solver_log_index(sorted, log_index));
+                    let consumed = consumed_transfers_by_tx.entry(tx_hash).or_default();
+                    let Some((amt, matched_xfer_idx)) = self
                         .match_relay_erc20_solver_log(
                             req,
                             dst_router,
@@ -1336,12 +1431,16 @@ impl<'a> ArrivalVerifier<'a> {
                             request_id,
                             block_number,
                             tx_hash,
+                            prev_solver_idx,
+                            log_index,
+                            consumed,
                             log,
                         )
                         .await?
                     else {
                         continue;
                     };
+                    let _ = consumed.insert(matched_xfer_idx);
                     amt
                 }
             };
@@ -1361,7 +1460,7 @@ impl<'a> ArrivalVerifier<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "strict Relay ERC-20 v2/v3 fulfillment matcher binding token, recipient, amount, and request_id"
+        reason = "strict Relay ERC-20 v2/v3 per-call window fulfillment matcher binding token, recipient, amount, request_id, and transfer log index"
     )]
     async fn match_relay_erc20_solver_log(
         &self,
@@ -1371,8 +1470,11 @@ impl<'a> ArrivalVerifier<'a> {
         request_id: B256,
         block_number: u64,
         tx_hash: B256,
+        prev_solver_idx: Option<u64>,
+        solver_idx: u64,
+        consumed_transfers: &BTreeSet<u64>,
         solver_log: &Log,
-    ) -> Result<Option<U256>, BridgeError> {
+    ) -> Result<Option<(U256, u64)>, BridgeError> {
         let mut xfer_scan = LogScanRequest::new(req.dst_chain, block_number, block_number);
         xfer_scan.addresses.push(expected_tok);
         xfer_scan.topics[0] = Some(vec![erc20_transfer_topic()]);
@@ -1389,29 +1491,45 @@ impl<'a> ArrivalVerifier<'a> {
                 return Ok(None);
             }
             let xfer_logs = self.erpc.get_logs_adaptive(&xfer_scan).await?;
-            let has_exact_transfer = xfer_logs.iter().any(|xl| {
-                !xl.removed
-                    && xl.address() == expected_tok
-                    && xl.transaction_hash == Some(tx_hash)
-                    && decode_erc20_transfer(
-                        BridgeProtocol::Relay,
-                        xl.topics(),
-                        xl.data().data.as_ref(),
-                    )
-                    .is_ok_and(|(from, to, amt)| {
-                        from == dst_router && to == req.recipient && amt == v2.amount
-                    })
-            });
-            return Ok(has_exact_transfer.then_some(v2.amount));
+            for xl in &xfer_logs {
+                let Some(xfer_idx) = relay_window_matching_transfer_index(
+                    xl,
+                    expected_tok,
+                    tx_hash,
+                    prev_solver_idx,
+                    solver_idx,
+                    consumed_transfers,
+                ) else {
+                    continue;
+                };
+                if decode_erc20_transfer(
+                    BridgeProtocol::Relay,
+                    xl.topics(),
+                    xl.data().data.as_ref(),
+                )
+                .is_ok_and(|(from, to, amt)| {
+                    from == dst_router && to == req.recipient && amt == v2.amount
+                }) {
+                    return Ok(Some((v2.amount, xfer_idx)));
+                }
+            }
+            return Ok(None);
         }
 
         // V3 path: verify exact Keccak-256 `dataHash == keccak256(transfer(recipient, amt) || request_id)`
-        // against a concrete same-tx `Transfer(dst_router, recipient, amt)` on `expected_tok`.
+        // strictly against an unconsumed `Transfer(dst_router, recipient, amt)` inside `(prev_solver_idx, solver_idx)`.
         let xfer_logs = self.erpc.get_logs_adaptive(&xfer_scan).await?;
         for xl in &xfer_logs {
-            if xl.removed || xl.address() != expected_tok || xl.transaction_hash != Some(tx_hash) {
+            let Some(xfer_idx) = relay_window_matching_transfer_index(
+                xl,
+                expected_tok,
+                tx_hash,
+                prev_solver_idx,
+                solver_idx,
+                consumed_transfers,
+            ) else {
                 continue;
-            }
+            };
             if let Ok((from, to, amt)) =
                 decode_erc20_transfer(BridgeProtocol::Relay, xl.topics(), xl.data().data.as_ref())
                 && from == dst_router
@@ -1425,7 +1543,7 @@ impl<'a> ArrivalVerifier<'a> {
                     request_id,
                 )
             {
-                return Ok(Some(amt));
+                return Ok(Some((amt, xfer_idx)));
             }
         }
         Ok(None)
@@ -1690,13 +1808,14 @@ impl<'a> ArrivalVerifier<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "strict Relay refund/fulfillment verification binding router, asset, recipient, amount, and request_id"
+        reason = "strict Relay refund/fulfillment verification binding router, asset, recipient, amount, request_id, and log window"
     )]
     async fn tx_has_strict_relay_fulfillment(
         &self,
         chain: Chain,
         block_number: u64,
         tx_hash: B256,
+        transfer_log_index: u64,
         router: Address,
         asset: AssetId,
         recipient: Address,
@@ -1707,31 +1826,41 @@ impl<'a> ArrivalVerifier<'a> {
         scan.addresses.push(router);
         scan.topics[0] = Some(relay_solver_call_executed_topics().to_vec());
         let logs = self.erpc.get_logs_adaptive(&scan).await?;
+        let tx_solver_windows = collect_sorted_solver_indices_by_tx(&logs, router);
+        let sorted_indices = tx_solver_windows.get(&tx_hash);
         Ok(logs.iter().any(|l| {
             if l.removed || l.address() != router || l.transaction_hash != Some(tx_hash) {
                 return false;
             }
+            let Some(solver_idx) = l.log_index else {
+                return false;
+            };
             match asset.kind {
                 AssetKind::Native => {
                     decode_relay_native_solver_call(l.topics(), l.data().data.as_ref(), request_id)
                         .is_some_and(|(to, amt)| to == recipient && amt == amount)
                 }
                 AssetKind::Erc20(token) => {
-                    decode_relay_erc20_solver_call_v2(l.topics(), l.data().data.as_ref())
-                        .is_some_and(|ev| {
-                            ev.token == token
-                                && ev.recipient == recipient
-                                && ev.amount == amount
-                                && ev.request_id == request_id
-                        })
-                        || verify_relay_erc20_solver_call_v3(
-                            l.topics(),
-                            l.data().data.as_ref(),
-                            token,
-                            recipient,
-                            amount,
-                            request_id,
-                        )
+                    let prev_idx =
+                        sorted_indices.and_then(|s| previous_solver_log_index(s, solver_idx));
+                    let in_window = prev_idx.is_none_or(|p| transfer_log_index > p)
+                        && transfer_log_index < solver_idx;
+                    in_window
+                        && (decode_relay_erc20_solver_call_v2(l.topics(), l.data().data.as_ref())
+                            .is_some_and(|ev| {
+                                ev.token == token
+                                    && ev.recipient == recipient
+                                    && ev.amount == amount
+                                    && ev.request_id == request_id
+                            })
+                            || verify_relay_erc20_solver_call_v3(
+                                l.topics(),
+                                l.data().data.as_ref(),
+                                token,
+                                recipient,
+                                amount,
+                                request_id,
+                            ))
                 }
             }
         }))
@@ -1935,25 +2064,35 @@ impl<'a> ArrivalVerifier<'a> {
         }
     }
 
-    /// Verifies `saga.source_tx_hash` against a canonical, succeeded (`status == 1`) source-chain
-    /// transaction receipt via `hpm-rpc::ErpcClient`, extracts the exact protocol-specific
-    /// [`SourceBridgeCorrelationId`] directly from the receipt's logs emitted by
-    /// `expected_src_emitter`, validates destination chain / recipient / denomination parity, and
-    /// mints a sealed [`VerifiedSourceConfirmation`] (`R2-B3`).
+    /// Loads the persisted [`SagaRecord`] directly from `store` by `saga_id`, verifies its
+    /// persisted `source_tx_hash` against a canonical succeeded (`status == 1`) source-chain
+    /// transaction receipt via `hpm-rpc::ErpcClient`, validates logs strictly against the store's
+    /// persisted `(expected_src_emitter, dst_chain, expected_dst_asset, recipient)`, and mints a
+    /// sealed [`VerifiedSourceConfirmation`] (`R3-B3`).
+    ///
+    /// Accepts ZERO caller-supplied `SagaRecord` or `expected_src_emitter` — all expected bridge
+    /// intent comes strictly from durable `CrossChainSagaStore` state!
     ///
     /// # Errors
     ///
-    /// Returns [`BridgeError`] if `source_tx_hash` is absent, receipt is missing/reverted/reorged,
-    /// source emitter/destination/recipient/denomination check fails, or correlation event is absent.
+    /// Returns [`BridgeError`] if the saga is missing, requires legacy migration, has no
+    /// `source_tx_hash`, receipt is missing/reverted/reorged, or source logs disagree with
+    /// persisted saga intent.
     pub async fn verify_source_tx_confirmation(
         &self,
-        saga: &SagaRecord,
-        expected_src_emitter: Address,
+        store: &CrossChainSagaStore,
+        saga_id: B256,
         now_unix_secs: u64,
     ) -> Result<VerifiedSourceConfirmation, BridgeError> {
+        let saga = store
+            .load_saga(saga_id)?
+            .ok_or(BridgeError::SagaNotFound(saga_id))?;
+        if saga.needs_reverification() {
+            return Err(BridgeError::LegacySagaNeedsReverification { saga_id });
+        }
         self.verify_source_tx_confirmation_inner(
-            saga,
-            expected_src_emitter,
+            &saga,
+            saga.expected_src_emitter,
             saga.expected_dst_asset,
             saga.expected_dst_emitter,
             now_unix_secs,
@@ -1961,28 +2100,57 @@ impl<'a> ArrivalVerifier<'a> {
         .await
     }
 
-    /// Re-verifies a legacy pre-upgrade saga row (`R2-M10`) against its canonical onchain source
-    /// transaction receipt, validating `expected_dst_asset` and `expected_dst_emitter` against the
-    /// decoded source bridge event and minting a sealed [`VerifiedSourceConfirmation`] for
-    /// [`crate::CrossChainSagaStore::reverify_legacy_saga_from_source`].
+    /// Re-verifies a legacy pre-upgrade saga row (`schema_version < 2`, `R3-M10`) loaded directly
+    /// from `store` against its canonical onchain source transaction receipt, preserving any
+    /// already-pinned non-zero identity fields and minting a sealed [`VerifiedSourceConfirmation`]
+    /// for [`crate::CrossChainSagaStore::reverify_legacy_saga_from_source`].
     ///
     /// # Errors
     ///
-    /// Returns [`BridgeError`] if the source receipt is missing/reverted/non-canonical or disagrees
-    /// with `(expected_src_emitter, expected_dst_asset, expected_dst_emitter)`.
+    /// Returns [`BridgeError`] if the saga is missing, is ALREADY on the current schema version
+    /// (`>= 2`), any fallback conflicts with an already-pinned non-zero identity field, or the
+    /// source receipt fails canonical/event validation.
     pub async fn verify_legacy_source_tx_confirmation(
         &self,
-        saga: &SagaRecord,
-        expected_src_emitter: Address,
-        expected_dst_asset: AssetId,
-        expected_dst_emitter: Address,
+        store: &CrossChainSagaStore,
+        saga_id: B256,
+        fallback_src_emitter: Address,
+        fallback_dst_asset: AssetId,
+        fallback_dst_emitter: Address,
         now_unix_secs: u64,
     ) -> Result<VerifiedSourceConfirmation, BridgeError> {
+        let saga = store
+            .load_saga(saga_id)?
+            .ok_or(BridgeError::SagaNotFound(saga_id))?;
+        if saga.schema_version >= CURRENT_SAGA_SCHEMA_VERSION {
+            return Err(BridgeError::IllegalSagaTransition {
+                saga_id,
+                from: saga.state,
+                attempted: "verify_legacy_source_tx_confirmation",
+                detail: Cow::Borrowed(
+                    "legacy source re-verification is restricted strictly to pre-v2 saga rows",
+                ),
+            });
+        }
+        let resolved_src_emitter = resolve_legacy_address(
+            saga.protocol,
+            saga.expected_src_emitter,
+            fallback_src_emitter,
+            "legacy saga already pins expected_src_emitter; fallback conflicts",
+        )?;
+        let resolved_dst_emitter = resolve_legacy_address(
+            saga.protocol,
+            saga.expected_dst_emitter,
+            fallback_dst_emitter,
+            "legacy saga already pins expected_dst_emitter; fallback conflicts",
+        )?;
+        let resolved_dst_asset = resolve_legacy_dst_asset(&saga, fallback_dst_asset)?;
+
         self.verify_source_tx_confirmation_inner(
-            saga,
-            expected_src_emitter,
-            expected_dst_asset,
-            expected_dst_emitter,
+            &saga,
+            resolved_src_emitter,
+            resolved_dst_asset,
+            resolved_dst_emitter,
             now_unix_secs,
         )
         .await
@@ -2005,12 +2173,13 @@ impl<'a> ArrivalVerifier<'a> {
         if source_tx_hash.is_zero()
             || expected_src_emitter.is_zero()
             || expected_dst_emitter.is_zero()
+            || saga.recipient.is_zero()
             || expected_dst_asset.chain != saga.dst_chain
         {
             return Err(BridgeError::ArrivalVerificationFailed {
                 protocol: saga.protocol,
                 detail: Cow::Borrowed(
-                    "invalid zero source_tx_hash, emitter, or mismatched expected_dst_asset chain",
+                    "invalid zero source_tx_hash, emitter, recipient, or mismatched expected_dst_asset chain",
                 ),
             });
         }
@@ -2050,11 +2219,93 @@ impl<'a> ArrivalVerifier<'a> {
             source_block_hash: header.block_hash,
             source_block_number: header.block_number,
             source_bridge_id,
+            verified_src_emitter: expected_src_emitter,
             verified_dst_asset: expected_dst_asset,
             verified_dst_emitter: expected_dst_emitter,
+            verified_recipient: saga.recipient,
             verified_at_unix_secs: now_unix_secs,
         })
     }
+}
+
+fn resolve_legacy_address(
+    protocol: BridgeProtocol,
+    pinned: Address,
+    fallback: Address,
+    conflict_msg: &'static str,
+) -> Result<Address, BridgeError> {
+    if !pinned.is_zero() {
+        if !fallback.is_zero() && fallback != pinned {
+            return Err(BridgeError::ArrivalVerificationFailed {
+                protocol,
+                detail: Cow::Borrowed(conflict_msg),
+            });
+        }
+        return Ok(pinned);
+    }
+    Ok(fallback)
+}
+
+fn resolve_legacy_dst_asset(saga: &SagaRecord, fallback: AssetId) -> Result<AssetId, BridgeError> {
+    let pinned_is_uninitialized =
+        matches!(saga.expected_dst_asset.kind, AssetKind::Erc20(tok) if tok.is_zero());
+    if !pinned_is_uninitialized {
+        if fallback != saga.expected_dst_asset {
+            return Err(BridgeError::ArrivalVerificationFailed {
+                protocol: saga.protocol,
+                detail: Cow::Borrowed(
+                    "legacy saga already pins expected_dst_asset; fallback conflicts",
+                ),
+            });
+        }
+        return Ok(saga.expected_dst_asset);
+    }
+    Ok(fallback)
+}
+
+fn collect_sorted_solver_indices_by_tx(
+    router_logs: &[Log],
+    router: Address,
+) -> BTreeMap<B256, Vec<u64>> {
+    let mut map: BTreeMap<B256, Vec<u64>> = BTreeMap::new();
+    for log in router_logs {
+        if log.removed || log.address() != router {
+            continue;
+        }
+        if let (Some(tx_hash), Some(idx)) = (log.transaction_hash, log.log_index) {
+            map.entry(tx_hash).or_default().push(idx);
+        }
+    }
+    for indices in map.values_mut() {
+        indices.sort_unstable();
+        indices.dedup();
+    }
+    map
+}
+
+fn previous_solver_log_index(sorted_indices: &[u64], solver_idx: u64) -> Option<u64> {
+    let pos = sorted_indices.partition_point(|&idx| idx < solver_idx);
+    pos.checked_sub(1)
+        .and_then(|prev_pos| sorted_indices.get(prev_pos).copied())
+}
+
+fn relay_window_matching_transfer_index(
+    xl: &Log,
+    expected_tok: Address,
+    tx_hash: B256,
+    prev_solver_idx: Option<u64>,
+    solver_idx: u64,
+    consumed_transfers: &BTreeSet<u64>,
+) -> Option<u64> {
+    if xl.removed || xl.address() != expected_tok || xl.transaction_hash != Some(tx_hash) {
+        return None;
+    }
+    let xfer_idx = xl.log_index?;
+    if consumed_transfers.contains(&xfer_idx) {
+        return None;
+    }
+    let after_prev = prev_solver_idx.is_none_or(|prev| xfer_idx > prev);
+    (after_prev && xfer_idx < solver_idx).then_some(xfer_idx)
 }
 
 /// Fetches `eth_getTransactionReceipt(tx_hash)` over the hardened `ErpcClient` transport,
