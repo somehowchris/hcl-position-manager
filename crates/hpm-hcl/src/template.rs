@@ -9,10 +9,6 @@
 //! - Bounded total expanded nodes `MAX_EXPANDED_NODES = 65_536` (`E2012`)
 
 use std::collections::BTreeMap;
-#[cfg(not(unix))]
-use std::fs;
-#[cfg(not(unix))]
-use std::path::PathBuf;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
@@ -1330,45 +1326,13 @@ fn read_confined_segments_bytes(
 
 #[cfg(not(unix))]
 fn read_confined_segments_bytes(
-    base_dir: Option<&Path>,
+    _base_dir: Option<&Path>,
     rel: &str,
-    segments: &[&str],
+    _segments: &[&str],
 ) -> Result<Vec<u8>, String> {
-    let mut cur = base_dir.map_or_else(PathBuf::new, PathBuf::from);
-    if let Some(root) = base_dir {
-        let root_meta = fs::symlink_metadata(root)
-            .map_err(|err| format!("failed to stat base dir `{}`: {err}", root.display()))?;
-        if root_meta.file_type().is_symlink() {
-            return Err(format!(
-                "symlink base directory `{}` rejected",
-                root.display()
-            ));
-        }
-    }
-
-    for (idx, seg) in segments.iter().enumerate() {
-        cur.push(seg);
-        let meta = fs::symlink_metadata(&cur)
-            .map_err(|err| format!("path `{rel}` component not accessible: {err}"))?;
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "symlink path component `{}` rejected while resolving `{rel}`",
-                cur.display()
-            ));
-        }
-        let is_last = idx.saturating_add(1) == segments.len();
-        if is_last {
-            if !meta.file_type().is_file() {
-                return Err(format!("path `{rel}` is not a regular file"));
-            }
-        } else if !meta.file_type().is_dir() {
-            return Err(format!(
-                "intermediate component in `{rel}` is not a directory"
-            ));
-        }
-    }
-
-    fs::read(&cur).map_err(|err| format!("failed reading `{rel}`: {err}"))
+    Err(format!(
+        "cannot read `{rel}`: TOCTOU-free O_NOFOLLOW directory-relative open requires Unix; use in-memory RegistryOnly modules on non-Unix targets"
+    ))
 }
 
 fn read_safe_module_file(
