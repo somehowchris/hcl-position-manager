@@ -1,0 +1,26 @@
+---
+title: hpm simulate
+description: Lower concrete bytes + run local REVM 42 certification + 6-Zone Pre-Execution Safety Screen
+---
+
+# `hpm simulate`
+
+Lower concrete bytes + run local REVM 42 certification + 6-Zone Pre-Execution Safety Screen
+
+```bash
+hpm simulate [OPTIONS]
+```
+
+## Options & Arguments
+
+| Argument / Flag | Required | Default | Possible Values | Description |
+| :--- | :---: | :--- | :--- | :--- |
+| `<FILE>` | yes | — | — | Path to the `.hcl` strategy file to lower and simulate in local REVM 42 |
+| `--backend` | no | — | — | Optional execution backend override (`weiroll`, `makina`, `multicall3`, `raw_calldata`) |
+| `--sender` | no | — | — | Optional sender EOA address override (`0x...`) |
+| `--guard-address` | no | — | — | Optional deployed `HpmPostConditionGuard` contract address (`0x...`) for live fork verification |
+| `--rpc-url` | no | — | — | Optional explicit RPC URL for live EIP-1898 fork simulation (default: deterministic local REVM witness) |
+| `--var` | no | — | — | Input variable bindings (`KEY=VALUE`) |
+| `--json` | no | — | `true`, `false` | Emit machine-readable JSON output |
+
+See [CLI Overview & Global Flags](/reference/cli) for inherited global flags, environment variables, and exit codes.

@@ -1,0 +1,137 @@
+---
+title: HCL Language & Compiler
+description: 3-stage HCL2 compiler (Const, Snapshot, Transaction), zero-float semantic units, 19 pure Stage-0 builtins, Modes A/B/C contract binding, and 56 diagnostics.
+---
+
+# HCL Language & Compiler (`hpm-hcl`)
+
+HPM compiles Terraform-style `.hcl` files through a lossless `hcl-edit` CST parser and arena-backed static compiler with **zero `rhai`** and **zero floating-point monetary arithmetic**.
+
+## 3-Stage Evaluation & Availability Model
+
+| Stage | Name | Evaluated When | Allowed Operations |
+| :---: | :--- | :--- | :--- |
+| **0** | `Stage::Const` | Compile time (`hpm check`) | All 19 pure checked-integer builtins (`units`, `raw`, `bps`, `mul_div_down/up`, `apply_bps_down/up`, `compound_apy_bps`, `optimal_compound_cadence`, `plan_compound_sweep`), bounded comprehensions (`<= 4,096`). |
+| **1** | `Stage::Snapshot` | Offchain planning (`hpm plan` / `read`) | Pinned EIP-1898 `view`/`pure` RPC reads (`read` blocks). Cannot depend on `Stage::Transaction` outputs (`E4003`). |
+| **2** | `Stage::Transaction` | Onchain execution (`Weiroll` / `Makina`) | Dynamic return-value wiring inside an atomic batch (`E4002` forbids pure host math on `Stage::Transaction` operands; `E4005` rejects backends lacking dynamic return wiring). |
+
+## Zero-Float Semantic Units (Compiled Live by CI)
+
+Every fenced `hcl` block in these docs (unless tagged `expect-error` or `roadmap`) is compiled against HPM's live registries during `cargo xtask docs check`:
+
+```hcl
+workspace "hcl_units_demo" {
+  schema_version  = "1.0.0"
+  default_backend = "weiroll"
+  async_strategy  = "parallel_pre_async"
+  base_currency   = asset.usdc_base
+  owner           = "0x1111111111111111111111111111111111111111"
+}
+
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+  symbol   = "USDC"
+}
+
+locals {
+  principal       = units("25000.00", asset.usdc_base)
+  reserve_buffer  = apply_bps_up(local.principal, bps(50))
+  net_deploy      = sub(local.principal, local.reserve_buffer)
+  harvest_gas     = units("0.50", asset.usdc_base)
+  effective_apy   = compound_apy_bps(local.principal, bps(480), bps(25), local.harvest_gas, 52)
+}
+
+output "net_deploy" {
+  value = local.net_deploy
+}
+```
+
+## Three Contract Binding Modes & 6 Proxy Kinds
+
+Every `contract` block declares **one** mutually exclusive verification mode (`E1004` rejects conflicting modes):
+
+| Mode | Attributes | Live Verification Guarantee |
+| :--- | :--- | :--- |
+| **Mode A — `JsonAbi`** | `abi_file` + `abi_sha256` (or `abi_json`) + `codehash` | Verifies ABI file SHA-256 on disk, type-checks `contract::method(...)` arguments/returns, and pins onchain runtime bytecode `keccak256` (`E3031`). |
+| **Mode B — `RawBytecode`** | `runtime_bytecode` / `runtime_bytecode_file` + `signatures` | Pins exact bytecode for unverified contracts; raw calldata requires explicit `allow_raw_calldata = true` in the governing `risk_mandate` (`E5005`). |
+| **Mode C — `VerifiedHash`** | `registry_ref` / `registry_id` (or `verified_hash`) | Resolves directly from `contracts/manifest.toml` (118 verified contracts, 80 SHA-256 ABIs). |
+
+All three modes enforce **6 proxy verification kinds** (`eip1967_transparent`, `eip1967_uups`, `eip1967_beacon`, `eip1167_clone`, `eip2535_diamond` with per-selector `facet` pins, and `compound_unitroller`), reject CREATE2 metamorphic `SELFDESTRUCT` (`E3033`), and reject unexpected EIP-7702 (`0xef0100`) delegated EOAs (`E3034`).
+
+## Type & Receipt-Standard Diagnostics (`miette`)
+
+Attempting to compose an incompatible receipt standard — for example passing an `erc721_nft` CLMM position directly into an `erc20_fungible` wrapper — fails at Stage 1 with **`E3023`**:
+
+```hcl expect-error=E3023
+workspace "e3023_incompatible_receipt" {
+  schema_version = "1.0.0"
+  base_currency  = asset.usdc_base
+  owner          = "0x1111111111111111111111111111111111111111"
+}
+
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+  symbol   = "USDC"
+}
+
+asset "aero_nft" {
+  chain            = "base"
+  address          = "0x827922686190790b37229fd06084350E74485b72"
+  decimals         = 0
+  symbol           = "AERO-POS"
+  receipt_standard = "erc721_nft"
+}
+
+position "clmm_lp" {
+  chain            = "base"
+  protocol         = "aerodrome_slipstream"
+  receipt_standard = "erc721_nft"
+  receipt_asset    = asset.aero_nft
+}
+
+position "pendle_wrap" {
+  parent           = position.clmm_lp
+  chain            = "base"
+  protocol         = "pendle_v4"
+  receipt_standard = "erc20_fungible"
+  receipt_asset    = asset.usdc_base
+}
+```
+
+Golden `NO_COLOR=1` `miette` output produced by `hpm check`:
+
+{/* hpm:snippet-start snippets/golden/miette-diagnostic.txt text */}
+```text
+E3023
+
+  × incompatible receipt standard for `pendle_wrap` (pendle_v4): requires fungible ERC-20/ERC-4626 share, but
+  │ `clmm_lp` produces `Erc721Nft`
+    ╭─[invalid_e3023.hcl:30:22]
+ 21 │     
+ 22 │ ╭─▶ position "clmm_lp" {
+ 23 │ │     chain            = "base"
+ 24 │ │     protocol         = "aerodrome_slipstream"
+ 25 │ │     receipt_standard = "erc721_nft"
+ 26 │ │     receipt_asset    = asset.aero_nft
+ 27 │ ├─▶ }
+    · ╰──── non-fungible `Erc721Nft` receipt declared here
+ 28 │     
+ 29 │     position "pendle_wrap" {
+ 30 │       parent           = position.clmm_lp
+    ·                          ────────┬───────
+    ·                                  ╰── pendle_v4 requires fungible ERC-20 shares (cannot accept Erc721Nft)
+ 31 │       chain            = "base"
+    ╰────
+  help: wrap concentrated-liquidity ERC-721 positions through a verified fungible ERC-20 wrapper (e.g., `beefy_clm`)
+        or use an ERC-20 AMM LP (e.g., `aerodrome_v2`) before entering Pendle SY
+```
+{/* hpm:snippet-end */}
+
+Explore the generated references:
+- [HCL Blocks & Attributes Reference](/reference/hcl)
+- [All 19 Stage-0 Builtins](/reference/hcl/builtins)
+- [All 56 Diagnostic Codes (`E0xxx–E8xxx`, `W2005`, `W3014`)](/reference/hcl/diagnostics)

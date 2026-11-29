@@ -157,7 +157,7 @@ jobs:
             --exit-code 1 \
             --format sarif \
             --output reports/trivy.sarif \
-            --skip-dirs target,node_modules,contracts/out,contracts/cache,contracts/lib \
+            --skip-dirs target,node_modules,contracts/out,contracts/cache,contracts/lib,apps/docs/docs/dist,apps/docs/.vocs \
             .
       - name: Upload Trivy SARIF
         if: always() && hashFiles('reports/trivy.sarif') != ''

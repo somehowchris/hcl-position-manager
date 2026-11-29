@@ -1,0 +1,54 @@
+---
+title: HCL Blocks & Attributes Reference
+description: Exhaustive compiler-enforced block kinds, action verbs, and attribute allowlists generated from hpm-hcl.
+---
+
+import { StaticAssetLink } from '../../../../src/components/RustdocLink'
+
+# HCL Blocks & Attributes Reference
+
+> Generated directly from `hpm_hcl::BLOCK_SCHEMAS`. Any unrecognized attribute inside a block fails compilation with `E1002`.
+
+- **Machine-readable schema:** <StaticAssetLink path="/schemas/hcl.schema.json">`/schemas/hcl.schema.json`</StaticAssetLink>
+- **Compiler bounds:** `MAX_TEMPLATE_DEPTH = 16`, `MAX_EXPANDED_NODES = 65_536`, `MAX_COMPREHENSION_ITEMS = 4_096`
+
+## Top-Level Blocks
+
+| Block | Allowed Attributes | Summary |
+| :--- | :--- | :--- |
+| `workspace` | `schema_version`, `default_backend`, `async_strategy`, `base_currency`, `owner`, `mandate` | Portfolio-wide execution defaults (alias: `portfolio`). |
+| `module` | `source`, `version`, `sha256`, `params` | Content-addressed protocol or template module import verified by SHA-256. |
+| `input` | `type`, `default`, `description` | Typed strategy input parameter (alias: `var`). |
+| `locals` | *(dynamic bindings)* | Stage-0 pure constant bindings evaluated at compile time. |
+| `asset` | `chain`, `native`, `address`, `decimals`, `symbol`, `receipt_standard` | Typed chain-qualified ERC-20 or native asset declaration. |
+| `contract` | `chain`, `address`, `abi_json`, `abi_file`, `abi_sha256`, `codehash`, `proxy_mode`, `proxy_kind`, `expected_impl_codehash`, `expected_delegate_codehash`, `runtime_bytecode`, `runtime_bytecode_file`, `signatures`, `allow_raw_calldata`, `verified_hash`, `registry_ref`, `registry_id` | Pinned onchain contract binding (Mode A JsonAbi, Mode B RawBytecode, or Mode C VerifiedHash). |
+| `protocol` | `archetype`, `chains`, `receipt_standard`, `yield_kinds`, `depends_on`, `requires_fungible_input`, `display_name`, `version` | Declarative protocol archetype, supported chains, receipt standard, and yield classification. |
+| `risk_mandate` | `chains`, `protocols`, `max_slippage_bps`, `max_drain_bps`, `mode`, `borrow`, `allow_raw_calldata`, `allow_metamorphic` | Fail-closed execution guardrail (allowlisted chains/protocols, slippage, drain cap, borrow authority). |
+| `read` | `chain`, `call`, `max_staleness_blocks`, `snapshot_id` | Stage-1 offchain snapshot `view`/`pure` RPC read. |
+| `position` | `parent`, `chain`, `owner`, `protocol`, `underlying_proto`, `base_currency`, `layer_kind`, `receipt_standard`, `receipt_asset`, `pool_address`, `yield_sources`, `incentives`, `market` | Declarative DeFi position node supporting nested receipt-standard composition. |
+| `template` | *(dynamic bindings)* | Reusable bounded HCL strategy fragment instantiated via `use`. |
+| `use` | *(dynamic bindings)* | Instantiates a declared `template` with explicit parameter bindings. |
+| `output` | `value`, `base_currency`, `description` | Named strategy output exported in plan/simulation reports. |
+
+## Nested Configuration Blocks
+
+| Block | Allowed Attributes | Summary |
+| :--- | :--- | :--- |
+| `facet` | `selector`, `address`, `codehash` | EIP-2535 Diamond facet selector and implementation codehash inside a `contract` block. |
+| `discovery` | `factories`, `events`, `probe_kind`, `registry_refs` | RPC-only pool/market discovery hints nested inside a `protocol` block. |
+| `health` | `target_bps`, `tolerance_bps`, `intermediate_floor_bps`, `borrow`, `borrow_cap` | Lending health-factor band and borrow cap nested inside a `risk_mandate` or `position`. |
+
+## Action Verbs (9)
+
+| Block | Allowed Attributes | Summary |
+| :--- | :--- | :--- |
+| `deposit` | `position`, `protocol`, `market`, `chain`, `assets`, `amount`, `asset`, `mode`, `min_shares`, `slippage_bps`, `deadline_secs`, `backend`, `atomic_batch`, `batch`, `mandate`, `when` | Supply liquidity or collateral into a target position. |
+| `update` | `position`, `chain`, `params`, `tick_lower`, `tick_upper`, `rebalance_mode`, `max_slippage_bps`, `collect_fees`, `compound`, `backend`, `atomic_batch`, `batch`, `mandate`, `when` | Rebalance ticks, compound rewards, or update position parameters. |
+| `withdraw` | `position`, `chain`, `mode`, `amount`, `shares`, `percent_bps`, `min_amounts_out`, `unwind_to_base`, `claim_rewards`, `backend`, `atomic_batch`, `batch`, `mandate`, `when` | Redeem shares or unwind a position back toward underlying/base assets. |
+| `swap` | `chain`, `asset_in`, `asset_out`, `amount_in`, `amount_out`, `router`, `max_slippage_bps`, `max_hops`, `gas_aware`, `recipient`, `backend`, `atomic_batch`, `batch`, `mandate`, `when` | Swap between assets via HPM's local convex multi-hop router (or opt-in verified external quote). |
+| `claim` | `position`, `protocol`, `gauge`, `chain`, `asset`, `reward_asset`, `reward_assets`, `recipient`, `auto_swap_to_base`, `backend`, `atomic_batch`, `batch`, `mandate`, `when` | Claim protocol incentives/gauge rewards with optional base-currency sweep. |
+| `borrow` | `protocol`, `market`, `chain`, `asset`, `amount`, `account_scope`, `interest_rate_mode`, `target_health_band`, `mandate`, `backend`, `atomic_batch`, `batch`, `when` | Borrow debt asset subject to `RiskMandate` borrow authority and health band. |
+| `repay` | `protocol`, `market`, `chain`, `asset`, `amount`, `full`, `account_scope`, `use_collateral`, `mandate`, `backend`, `atomic_batch`, `batch`, `when` | Repay active debt balance partially or in full. |
+| `bridge` | `source_chain`, `dest_chain`, `asset_in`, `asset_out`, `amount`, `protocol`, `bridge_policy`, `async_strategy`, `max_fee_bps`, `timeout_secs`, `recipient`, `backend`, `atomic_batch`, `batch`, `mandate`, `when` | Cross-chain asset transfer introducing an explicit `AsyncBoundary` saga checkpoint. |
+| `call` | `contract`, `chain`, `call`, `raw_data`, `data`, `value`, `call_type`, `mandate`, `backend`, `atomic_batch`, `batch`, `when` | Explicit typed ABI contract call (`contract::fn(...)`) or policy-gated raw calldata call. |
+

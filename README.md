@@ -2,6 +2,8 @@
 
 **Plan · Rehearse · Account.**
 
+- **Documentation & Interactive API:** [somehowchris.github.io/hcl-position-manager](https://somehowchris.github.io/hcl-position-manager/) · **Rustdoc:** [/rustdoc/](https://somehowchris.github.io/hcl-position-manager/rustdoc/index.html) · **Agents:** [`/llms.txt`](https://somehowchris.github.io/hcl-position-manager/llms.txt) · [`AGENTS.md`](AGENTS.md)
+
 HCL Position Manager (`hpm`) is a local-first, zero-custody DeFi position management, routing, and pre-execution safety engine built in strict, panic-free, first-party zero-`dyn` Rust (Edition 2024) paired with a Next.js 15 **Glacier Ledger ("Firn & Ice")** workbench.
 
 Operators author composable, deeply nested multi-chain DeFi strategies (for example `WETH → wstETH → Aerodrome Slipstream CL → Pendle PT/YT/SY`) in declarative HCL2 pinned to SHA-256 protocol modules (`ADR-025`). Every strategy passes through a deterministic, fail-closed pipeline—**Compile → Flow DAG → Convex Route → Lower Concrete Calldata → Local REVM 42 Fork Rehearsal → Explicit `ExecutionId` Approval**—before exporting strictly unsigned EIP-1559 payloads or handing off to an isolated signer boundary.

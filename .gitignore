@@ -22,6 +22,8 @@ build/
 apps/web/next-env.d.ts
 apps/web/test-results/
 apps/web/playwright-report/
+apps/docs/.vocs/
+apps/docs/docs/dist/
 
 # Local HPM runtime state & Impeccable local config
 .hpm/

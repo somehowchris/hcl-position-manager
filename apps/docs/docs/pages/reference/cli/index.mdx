@@ -1,0 +1,95 @@
+---
+title: CLI Reference Overview
+description: Global flags, environment variables, exit codes 0-7, hpm.toml defaults, and CLI-to-API/UI crosswalk generated from hpm-cli.
+---
+
+import { StaticAssetLink } from '../../../../src/components/RustdocLink'
+
+# `hpm` CLI Reference
+
+> Generated directly from `hpm_cli::Cli::command()`, `hpm_cli::error::EXIT_CODES`, `HpmProjectConfig::default()`, and `BANNED_NON_RPC_HOSTS`.
+
+- **Machine-readable command tree:** <StaticAssetLink path="/data/commands.json">`/data/commands.json`</StaticAssetLink>
+- **Zero key custody flags (`INV-CLI-06`):** `hpm` intentionally provides **zero** `--private-key`, `--mnemonic`, or `--passphrase` CLI flags.
+
+## Subcommands & Surface Crosswalk
+
+| CLI Command | HTTP API Endpoint(s) | Glacier Web UI Route | Purpose |
+| :--- | :--- | :--- | :--- |
+| [`hpm init`](/reference/cli/init) | — (local scaffold) | `/score` | Scaffold `hpm.toml` + starter SHA-256-pinned strategy |
+| [`hpm check`](/reference/cli/check) | `POST /v1/compile` | `/score` | Stage-1 HCL compile, typecheck & `miette` diagnostics |
+| [`hpm protocols`](/reference/cli/protocols) | `GET /v1/protocols` | `/score` | List & SHA-256 verify all 35 ADR-025 protocol modules |
+| [`hpm index`](/reference/cli/index-cmd) | `GET /healthz`, `GET /readyz` | `/fleet` | Strictly RPC-only pool state hydration & `IndexerStore` |
+| [`hpm plan`](/reference/cli/plan) | `POST /v1/plan` | `/rails` | 5-pass Flow DAG optimizer, convex routing & ASCII DAG |
+| [`hpm simulate`](/reference/cli/simulate) | `POST /v1/simulate` | `/` (Review Desk) | Lower concrete bytes + local REVM 42 + 6-Zone Safety Screen |
+| [`hpm diff`](/reference/cli/diff) | `GET /v1/positions` | `/positions` | Desired HCL vs live observed onchain position diff |
+| [`hpm execute`](/reference/cli/execute) | `POST /v1/execute` | `/` (Sign Rail) | Approval-gated unsigned export or encrypted `--keystore` |
+| [`hpm status`](/reference/cli/status) | `GET /v1/events`, `/v1/ws` | `/rails` | Inspect durable `ExecutionJournal` & `CrossChainSagaStore` |
+| [`hpm serve`](/reference/cli/serve) | All 18 `/v1/*` routes | All 6 routes | Run hardened Axum + OpenAPI 3.1 backend for Glacier UI |
+| [`hpm analyze`](/reference/cli/analyze) | `POST /v1/analyze` | `/analytics/history` | RPC-only historical wallet TWR/MWR/PnL & tax-lot ledger |
+
+## Global Flags & Environment Variables
+
+| Flag | Env Var | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `-c`, `--config` | `HPM_CONFIG` | `./hpm.toml` | Project manifest path (`hpm.toml`) |
+| `--workspace-root` | `HPM_WORKSPACE_ROOT` | — | Optional workspace root containing `contracts/manifest.toml` and `protocols/manifest.toml` |
+| `--erpc-url` | `HPM_ERPC_URL` | `http://127.0.0.1:4000` | Local `erpc` gateway base URL (strictly RPC-only) |
+| `--data-dir` | `HPM_DATA_DIR` | `./.hpm` | Local durable `redb` data directory for pool snapshots, execution journal, and bridge sagas |
+| `--base-currency` | `HPM_BASE_CURRENCY` | `USDC` | Portfolio accounting denominator currency (`USDC`, `ETH`, `WETH`, `cbBTC`, or `0x...`) |
+| `--format` | `HPM_FORMAT` | `human` | Output format (`human`, `json`, `ndjson`, or `compact`; `compact` currently renders the terse human summary) |
+| `--color` | — | `auto` | ANSI color mode (`auto`, `always`, `never`; always honors `NO_COLOR`) |
+| `--theme` | `HPM_CLI_THEME` | `glacier-dark` | Glacier Ledger CLI ANSI theme (`glacier-dark`, `glacier-light`, `high-contrast`, `cvd-plus`; applied when color is active) |
+| `--locale` | `HPM_LOCALE` | `en-US` | BCP-47 locale tag reserved for human output formatting (currently canonical `en-US` formatting) |
+| `--non-interactive` | `HPM_NON_INTERACTIVE` | — | Disable interactive TTY prompts; fail closed if explicit confirmation/input is missing |
+| `-v`, `--verbose` | — | — | Enable structured verbose tracing logs to `stderr` (keeps `stdout` clean for JSON) |
+
+## Canonical Exit Codes (`0`–`7`)
+
+| Code | Constant | Meaning |
+| :---: | :--- | :--- |
+| `0` | `EXIT_OK` | Command completed cleanly. |
+| `1` | `EXIT_COMPILE_ERROR` | Stage 1 HCL parse, schema, ABI, type, effect, or codehash error (E0xxx-E4xxx). |
+| `2` | `EXIT_POLICY_OR_RISK_BLOCK` | Risk/policy gate blocked execution (E5xxx: drain cap, codehash drift, unlimited approval, missing approval). |
+| `3` | `EXIT_SIMULATION_REVERT` | Local REVM 42 simulation reverted or post-condition assertion failed. |
+| `4` | `EXIT_USER_ABORTED` | Operator declined confirmation at Pre-Execution Safety Screen or async boundary. |
+| `5` | `EXIT_RPC_OR_INDEX_ERROR` | eRPC unreachable, archive block unavailable, banned vendor, or pool index error. |
+| `6` | `EXIT_EXECUTION_PARTIAL` | Cross-chain run paused at AsyncBoundary (resumable via `hpm status`). |
+| `7` | `EXIT_USAGE_ERROR` | Invalid CLI flags, missing file/config, or malformed address/hex/timestamp argument. |
+
+## Glacier Ledger Terminal Glyph Legend
+
+| Glyph | Meaning | Glyph | Meaning |
+| :---: | :--- | :---: | :--- |
+| `●` | Succeeded / verified pass | `▲` | Caution / warning |
+| `○` | Idle / not started | `■` | Reverted / failed |
+| `◌` | Queued / pending | `⬣` | Hazard (`DO NOT SIGN`) |
+| `◉` | Active / live | `◆` | Bridge checkpoint (filled) |
+| `⏸` | Awaiting approval / paused | `◇` | Bridge checkpoint (pending) |
+| `◐` | Incomplete / unpriced | `⊘` | Skipped / no-op |
+
+## Default `hpm.toml`
+
+```toml
+schema_version = "1.0.0"
+erpc_url = "http://127.0.0.1:4000"
+chains = [
+    "mainnet",
+    "base",
+]
+base_currency = "USDC"
+default_backend = "weiroll"
+async_strategy = "parallel_pre_async"
+
+[risk]
+max_slippage_bps = 50
+inefficiency_warn_bps = 100
+max_net_loss_block_bps = 250
+require_verified_codehash = true
+```
+
+## Permanently Banned Non-RPC Vendors (`INV-CLI-04`)
+
+Any RPC URL containing one of these 15 non-RPC data/simulation vendor host patterns is rejected fail-closed with exit code `5` before opening any socket:
+
+`defillama` · `llama.fi` · `thegraph` · `goldsky` · `dune.com` · `etherscan` · `basescan` · `arbiscan` · `tenderly` · `coingecko` · `moralis` · `sourcify` · `blowfish` · `blocknative` · `propellerheads`

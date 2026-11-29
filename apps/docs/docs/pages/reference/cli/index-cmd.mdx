@@ -1,0 +1,23 @@
+---
+title: hpm index
+description: Strictly RPC-only pool state hydration & `IndexerStore` status
+---
+
+# `hpm index`
+
+Strictly RPC-only pool state hydration & `IndexerStore` status
+
+```bash
+hpm index [OPTIONS]
+```
+
+## Options & Arguments
+
+| Argument / Flag | Required | Default | Possible Values | Description |
+| :--- | :---: | :--- | :--- | :--- |
+| `--chain` | no | `base` | — | Target chain (`mainnet` or `base`) |
+| `--rpc-url` | no | — | — | Optional explicit RPC URL (strictly RPC-only; third-party data APIs are rejected) |
+| `--status` | no | — | `true`, `false` | Inspect local `IndexerStore` snapshot status without issuing network RPC calls |
+| `--json` | no | — | `true`, `false` | Emit machine-readable JSON output |
+
+See [CLI Overview & Global Flags](/reference/cli) for inherited global flags, environment variables, and exit codes.

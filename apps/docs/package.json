@@ -1,0 +1,25 @@
+{
+  "name": "hpm-docs",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "vocs dev",
+    "build": "vocs build",
+    "preview": "vocs preview",
+    "audit-md": "vocs markdown-audit --validation fail"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "vite": "8.4.0",
+    "vocs": "2.14.1",
+    "waku": "1.0.0-rc.5"
+  },
+  "overrides": {
+    "toml": "5.0.1"
+  }
+}

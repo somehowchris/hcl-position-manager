@@ -1,0 +1,45 @@
+---
+title: hpm-api
+description: Public API summary, workspace dependencies, and Rustdoc entrypoint for hpm-api.
+---
+
+import { RustdocLink } from '../../../../src/components/RustdocLink'
+
+# `hpm-api`
+
+Axum `0.8` + `utoipa 5` `OpenAPI` 3.1 HTTP/SSE/`WebSocket` backend server backing the Glacier Ledger Web Workbench and programmatic operators.
+
+- **Version:** `0.1.0`
+- **First-party `pub trait`s:** `0` (strict zero-`dyn`)
+- **Public API items:** `83` structs · `8` enums · `68` functions · `15` constants
+- **Rustdoc API:** <RustdocLink crate="hpm_api">Open `hpm-api` in Rustdoc →</RustdocLink>
+
+## Workspace Dependencies
+
+- [`hpm-accounting`](/reference/crates/hpm-accounting)
+- [`hpm-bridge`](/reference/crates/hpm-bridge)
+- [`hpm-domain`](/reference/crates/hpm-domain)
+- [`hpm-execution-ir`](/reference/crates/hpm-execution-ir)
+- [`hpm-flow`](/reference/crates/hpm-flow)
+- [`hpm-hcl`](/reference/crates/hpm-hcl)
+- [`hpm-indexer`](/reference/crates/hpm-indexer)
+- [`hpm-kernel`](/reference/crates/hpm-kernel)
+- [`hpm-lowering`](/reference/crates/hpm-lowering)
+- [`hpm-protocols`](/reference/crates/hpm-protocols)
+- [`hpm-registry`](/reference/crates/hpm-registry)
+- [`hpm-routing`](/reference/crates/hpm-routing)
+- [`hpm-rpc`](/reference/crates/hpm-rpc)
+- [`hpm-runtime`](/reference/crates/hpm-runtime)
+- [`hpm-sim`](/reference/crates/hpm-sim)
+
+## Key Public Structs
+
+`AnalyzeRequest` · `AnalyzeResponse` · `AnomalyAlertDto` · `ApiConfig` · `ApiDoc` · `ApiMetrics` · `ApiState` · `ApprovalDeltaWire` · `ApprovalVerificationMetadataDto` · `AsyncBoundaryDto` · `AtomicBundleDto` · `AuthenticatedSession` · `BlockRefDto` · `BundleSimulationRefDto` · `CachedExecution` · `CachedPlan` · `ClaimGraphSummaryDto` · `CompileRequest` · `CompileResponse` · `CompiledActionDto` · `CompiledContractCallDto` · `CompiledPositionDto` · `CompletedHttpSpan` · `ComponentReadiness`
+
+## Key Public Enums
+
+`ApiError` · `ApiInitError` · `ReplayResult` · `RpcOverridePolicy` · `SessionAuthMode` · `SimGuardOutcome` · `WsClientCommand` · `WsServerMessage`
+
+## Key Public Functions
+
+`async_boundary_status_str` · `async_strategy_str` · `build_openapi` · `build_openapi_json` · `build_problem` · `build_protocol_catalog` · `build_router` · `byte_offset_to_line_col` · `canonical_usdc_for_chain` · `completeness_str` · `cost_basis_str` · `default_allowed_origins` · `default_base_usdc` · `dependency_kind_str` · `empty_portfolio_snapshot` · `encode_otlp_json_batch` · `execution_target_label` · `extract_trace_id` · `find_forbidden_custody_field` · `flow_node_kind_str` · `format_micros_as_decimal_secs` · `generate_session_token` · `get_events_sse` · `get_latest_review`
