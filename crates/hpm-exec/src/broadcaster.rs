@@ -528,12 +528,14 @@ impl Broadcaster {
         {
             return Ok(());
         }
-        let (store, unbound_claims) =
-            collect_unbound_recovery_claims(execution_id, entry, saga_store, now_unix_secs)?;
-        if unbound_claims.is_empty() {
+        let batch = collect_recovery_claim_batch(execution_id, entry, saga_store, now_unix_secs)?;
+        if !batch.has_unbound {
             return Ok(());
         }
-        let first_b = unbound_claims.first().map_or(BoundaryId(0), |c| c.boundary);
+        let first_b = batch
+            .all_claims
+            .first()
+            .map_or(BoundaryId(0), |c| c.boundary);
         let Some(bundle) = recovery_bundle else {
             return Err(ExecError::InvalidBoundaryReservation {
                 boundary_id: first_b,
@@ -545,11 +547,16 @@ impl Broadcaster {
         let all_entries = self.journal.load_entries_for_execution(execution_id)?;
         let all_raw_txs =
             collect_recovery_bundle_raw_txs(execution_id, entry, onchain_nonce, all_entries)?;
-        let batch_refs: Vec<(B256, B256)> = unbound_claims
+        // Pass ALL required boundaries (BOTH already-bound AND unbound!) into the single atomic
+        // redb write transaction so any already-bound claim mismatch aborts BEFORE any unbound
+        // boundary is mutated!
+        let batch_refs: Vec<(B256, B256)> = batch
+            .all_claims
             .iter()
             .map(|target| (target.saga, target.claim))
             .collect();
-        store
+        batch
+            .store
             .bind_persisted_claims_envelopes_for_recovery_atomic(
                 &batch_refs,
                 bundle,
@@ -1097,18 +1104,24 @@ fn bind_required_claims_atomic(
     Ok(())
 }
 
-struct UnboundRecoveryClaim {
+struct RecoveryClaimTarget {
     boundary: BoundaryId,
     saga: B256,
     claim: B256,
 }
 
-fn collect_unbound_recovery_claims<'a>(
+struct RecoveryClaimBatch<'a> {
+    store: &'a CrossChainSagaStore,
+    all_claims: Vec<RecoveryClaimTarget>,
+    has_unbound: bool,
+}
+
+fn collect_recovery_claim_batch<'a>(
     execution_id: ExecutionId,
     entry: &JournalEntry,
     saga_store: Option<&'a CrossChainSagaStore>,
     now_unix_secs: u64,
-) -> Result<(&'a CrossChainSagaStore, Vec<UnboundRecoveryClaim>), ExecError> {
+) -> Result<RecoveryClaimBatch<'a>, ExecError> {
     if entry.required_boundaries.is_empty()
         || entry.boundary_claim_refs.len() != entry.required_boundaries.len()
     {
@@ -1132,7 +1145,9 @@ fn collect_unbound_recovery_claims<'a>(
                 .unwrap_or(BoundaryId(0)),
         });
     };
-    let mut unbound_claims: Vec<UnboundRecoveryClaim> = Vec::new();
+    let mut all_claims: Vec<RecoveryClaimTarget> =
+        Vec::with_capacity(entry.required_boundaries.len());
+    let mut has_unbound = false;
     for &req_b in &entry.required_boundaries {
         let Some(claim_ref) = entry
             .boundary_claim_refs
@@ -1174,14 +1189,19 @@ fn collect_unbound_recovery_claims<'a>(
             });
         }
         if live.bound_tx_hashes.is_empty() {
-            unbound_claims.push(UnboundRecoveryClaim {
-                boundary: req_b,
-                saga: claim_ref.saga_id,
-                claim: claim_ref.claim_id,
-            });
+            has_unbound = true;
         }
+        all_claims.push(RecoveryClaimTarget {
+            boundary: req_b,
+            saga: claim_ref.saga_id,
+            claim: claim_ref.claim_id,
+        });
     }
-    Ok((store, unbound_claims))
+    Ok(RecoveryClaimBatch {
+        store,
+        all_claims,
+        has_unbound,
+    })
 }
 
 fn collect_recovery_bundle_raw_txs(
