@@ -66,7 +66,6 @@ jobs:
             llms-crates.txt \
             llms-full.txt \
             docs-manifest.json \
-            .nojekyll \
             guides/getting-started.md \
             guides/cli.md \
             guides/web-ui.md \
@@ -85,8 +84,9 @@ jobs:
             rustdoc/hpm_kernel/index.html; do
             test -s "${PUB}/${f}" || { echo "MISSING OR EMPTY: ${PUB}/${f}" >&2; exit 1; }
           done
+          test -f "${PUB}/.nojekyll" || { echo "MISSING: ${PUB}/.nojekyll" >&2; exit 1; }
           test -s "${PUB}/api/index.html" || test -s "${PUB}/api.html" || { echo "MISSING /api HTML" >&2; exit 1; }
-          if grep -rn '\[!include' "${PUB}/llms-full.txt" "${PUB}/guides/" "${PUB}/reference/" 2>/dev/null; then
+          if grep -rn '\[!include' "${PUB}/llms-full.txt" "${PUB}/guides/" "${PUB}/reference/" "${PUB}/assets/search-index-"*.json 2>/dev/null; then
             echo "ERROR: Unexpanded [!include directive found in assembled Markdown or HTML!" >&2
             exit 1
           fi

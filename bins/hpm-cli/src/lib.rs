@@ -96,7 +96,12 @@ pub struct Cli {
     #[arg(long, env = "HPM_LOCALE", default_value = "en-US", global = true)]
     pub locale: String,
     /// Disable interactive TTY prompts; fail closed if explicit confirmation/input is missing.
-    #[arg(long, env = "HPM_NON_INTERACTIVE", global = true)]
+    #[arg(
+        long,
+        env = "HPM_NON_INTERACTIVE",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        global = true
+    )]
     pub non_interactive: bool,
     /// Enable structured verbose tracing logs to `stderr` (keeps `stdout` clean for JSON).
     #[arg(short = 'v', long, global = true)]
