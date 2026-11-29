@@ -1,9 +1,9 @@
 ### 2-vCPU Reproducible Benchmark Report
 
-- **Recorded At:** `20261129T004323Z`
+- **Recorded At:** `20261129T014859Z`
 - **Envelope:** `host-taskset-2vcpu` (`vcpu_limit=2`, `cpuset=0,1`, `cpu_quota=unknown`)
 - **Hardware / Toolchain:** `AMD Ryzen 9 7950X3D 16-Core Processor` (`x86_64`) · `rustc 1.100.0 (0ef1bc386 2026-11-09)`
-- **Commit:** `3e36f73a9ba09da551ab7d3e3eb4a227aef1125a`
+- **Commit:** `352fee677eb3b15a34db71f6297e74815fa8b1bb`
 
 | Benchmark | Median | Mean | 95% CI | Std Dev |
 | :--- | ---: | ---: | ---: | ---: |
@@ -12,8 +12,8 @@
 | `hpm_accounting/historical_365d_twr_mwr_csv_export` | 400.859 µs | 399.181 µs | [397.842 µs, 400.455 µs] | 3.079 µs |
 | `hpm_flow/250_positions/parallel_pre_async_5_passes` | 2.024 ms | 2.026 ms | [2.022 ms, 2.031 ms] | 9.649 µs |
 | `hpm_flow/250_positions/sequential_source_first_5_passes` | 2.016 ms | 2.018 ms | [2.014 ms, 2.023 ms] | 10.977 µs |
-| `hpm_hcl/100_position_nested_portfolio/compile_typecheck_and_ssa_lower` | 2.489 ms | 2.490 ms | [2.485 ms, 2.495 ms] | 11.729 µs |
-| `hpm_hcl/100_position_nested_portfolio/parse_to_arena` | 1.398 ms | 1.400 ms | [1.397 ms, 1.403 ms] | 6.992 µs |
+| `hpm_hcl/100_position_nested_portfolio/compile_typecheck_and_ssa_lower` | 2.473 ms | 2.474 ms | [2.472 ms, 2.478 ms] | 6.950 µs |
+| `hpm_hcl/100_position_nested_portfolio/parse_to_arena` | 1.395 ms | 1.399 ms | [1.395 ms, 1.404 ms] | 10.569 µs |
 | `hpm_kernel/mul_div/u128_wide_ceil` | 25.90 ns | 25.93 ns | [25.88 ns, 25.98 ns] | 0.12 ns |
 | `hpm_kernel/mul_div/u256_full_4limb_div` | 424.99 ns | 427.83 ns | [425.66 ns, 430.37 ns] | 5.57 ns |
 | `hpm_kernel/mul_div/u256_single_limb_bps` | 16.17 ns | 16.17 ns | [16.15 ns, 16.19 ns] | 0.05 ns |
@@ -29,10 +29,10 @@
 | `hpm_pool_state/csr_hub_traverse_10k_pools` | 1.052 µs | 1.053 µs | [1.052 µs, 1.054 µs] | 3.17 ns |
 | `hpm_pool_state/rkyv_zero_copy_access_10k_pools` | 126.130 µs | 126.207 µs | [126.059 µs, 126.377 µs] | 373.83 ns |
 | `hpm_pool_state/roaring_eligible_10k_pools` | 1.586 µs | 1.587 µs | [1.585 µs, 1.589 µs] | 3.79 ns |
-| `hpm_routing_10k/e2e_warm_solve_10k_pools_split` | 16.243 ms | 16.271 ms | [16.238 ms, 16.310 ms] | 83.735 µs |
-| `hpm_routing_10k/stage1_roaring_and_csr_prune_10k_pools` | 79.606 µs | 79.721 µs | [79.435 µs, 80.044 µs] | 715.87 ns |
-| `hpm_routing_10k/stage2_clarabel_conic_multi_pool_split` | 2.301 ms | 2.299 ms | [2.295 ms, 2.303 ms] | 8.795 µs |
-| `hpm_routing_10k/stage3_fixed_gas_active_set_prune` | 8.728 ms | 8.729 ms | [8.720 ms, 8.737 ms] | 20.076 µs |
-| `hpm_routing_10k/stage4_exact_u256_sequential_replay` | 2.913 µs | 2.916 µs | [2.911 µs, 2.921 µs] | 10.78 ns |
+| `hpm_routing_10k/e2e_warm_solve_10k_pools_split` | 16.117 ms | 16.172 ms | [16.093 ms, 16.279 ms] | 221.107 µs |
+| `hpm_routing_10k/stage1_roaring_and_csr_prune_10k_pools` | 77.915 µs | 77.923 µs | [77.794 µs, 78.063 µs] | 314.91 ns |
+| `hpm_routing_10k/stage2_clarabel_conic_multi_pool_split` | 2.284 ms | 2.287 ms | [2.284 ms, 2.290 ms] | 7.237 µs |
+| `hpm_routing_10k/stage3_fixed_gas_active_set_prune` | 8.639 ms | 8.657 ms | [8.637 ms, 8.680 ms] | 50.116 µs |
+| `hpm_routing_10k/stage4_exact_u256_sequential_replay` | 2.869 µs | 2.868 µs | [2.864 µs, 2.872 µs] | 10.03 ns |
 | `hpm_sim/local_revm/base_beryl_transfer_l1_fee_pipeline` | 12.517 µs | 12.520 µs | [12.494 µs, 12.554 µs] | 70.73 ns |
 | `hpm_sim/local_revm/mainnet_bpo2_transfer_pipeline` | 9.040 µs | 9.037 µs | [9.018 µs, 9.057 µs] | 46.20 ns |
