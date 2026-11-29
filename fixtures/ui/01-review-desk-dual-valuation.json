@@ -1,0 +1,396 @@
+{
+  "frozen_unix_secs": 1795876200,
+  "scenario": "review_desk_dual_valuation",
+  "schema_version": "1.0.0",
+  "tier_1_clean": {
+    "approval_digest": "0x78356e47913b30eb81d6b1325d6dad916d2f83e1d0680c8be506998602bc8299",
+    "approval_digest_suffix": "bc8299",
+    "can_approve": true,
+    "certificate": {
+      "approval_digest": "0x78356e47913b30eb81d6b1325d6dad916d2f83e1d0680c8be506998602bc8299",
+      "block_ref": {
+        "chain": "base",
+        "chain_id": 8453,
+        "hash": "0x8f4c2a91e3b7d5064c8a1f9e2b7d40536a8e1c94f2b5703d6e1a84c9b2f057e3",
+        "number": 54218400,
+        "parent_hash": "0x3d9a7c14f8b2e6059a4d7c1e3f8b52061c9e4a73b8d2605f4a1c9e7b3d8025f6",
+        "state_root": "0x6e2b9d47a1f5c8302e7b9d4a6f1c58034b9e2d76a1f8305c7d4b9e1a6f2083c5",
+        "timestamp": 1795876196
+      },
+      "execution_id": "0x1917025a220de90f538ec12d6e58ab49b1270fdb1505926e80c3c0fe5428fddc",
+      "expires_at_unix_secs": 1795876320,
+      "mandate_hash": "0xe953ec6557b8253368b1a8ef6f963dba57efcd4d6b1c1c46beee6ab46a3ea12c",
+      "simulation_outcome_digest": "0x5377f08ed6cdd2389def89d23c3922988bef3e5b7600595c8a6693af59b561b4"
+    },
+    "claim_graph": {
+      "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "capacity_haircut_base": "0",
+      "excluded_look_through_count": 3,
+      "gross_mark_base": "42804010000",
+      "gross_realizable_base": "42630500000",
+      "held_root_count": 2,
+      "net_mark_base": "42804010000",
+      "net_realizable_base": "42630500000",
+      "total_liabilities_base": "0"
+    },
+    "confirmation_tier": "tier_1_clean",
+    "dual_valuation": {
+      "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "completeness": "complete",
+      "friction_breakdown": {
+        "gas_cost_base": "4820000",
+        "protocol_exit_fees_base": "34490000",
+        "slippage_base": "134200000",
+        "unexplained_leak_base": "0"
+      },
+      "inefficiency_gap_base": "173510000",
+      "inefficiency_gap_bps": 41,
+      "joint_realizable_base": "42692150000",
+      "mark_outcome": "valued",
+      "onchain_mark_base": "42804010000",
+      "status": "nominal",
+      "swap_realizable_base": "42630500000",
+      "unwind_outcome": "valued"
+    },
+    "execution_id": "0x1917025a220de90f538ec12d6e58ab49b1270fdb1505926e80c3c0fe5428fddc",
+    "guard_pin_receipts": [
+      {
+        "checks_digest": "0x66bca2c16fff946acbc3c03a90b78ea3974ddfecd15c9c06339da04251d14aaf",
+        "codehash_pin_count": 7,
+        "guard_address": "0x5C84d2A93f17E6B084a29C51d7f30E68b421A9C7",
+        "health_check_count": 1,
+        "mandatory_guard_call_index": 4,
+        "min_output_check_count": 2,
+        "status": "enforced_verified"
+      }
+    ],
+    "guard_verified_onchain": true,
+    "plan_id": "0x60c9c623bacaa55c6a5e0056cdeddfbd423462f1cdd800d70ab83616d374f09e",
+    "report": {
+      "approval_deltas": [
+        {
+          "next_raw": "0",
+          "owner": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+          "previous_raw": "0",
+          "spender": "0xcA11bde05977b3631167028862bE2a173976CA11",
+          "token": "8453:0x4200000000000000000000000000000000000006"
+        }
+      ],
+      "approval_digest": "0x78356e47913b30eb81d6b1325d6dad916d2f83e1d0680c8be506998602bc8299",
+      "block_ref": {
+        "chain": "base",
+        "chain_id": 8453,
+        "hash": "0x8f4c2a91e3b7d5064c8a1f9e2b7d40536a8e1c94f2b5703d6e1a84c9b2f057e3",
+        "number": 54218400,
+        "parent_hash": "0x3d9a7c14f8b2e6059a4d7c1e3f8b52061c9e4a73b8d2605f4a1c9e7b3d8025f6",
+        "state_root": "0x6e2b9d47a1f5c8302e7b9d4a6f1c58034b9e2d76a1f8305c7d4b9e1a6f2083c5",
+        "timestamp": 1795876196
+      },
+      "bundle_id": 1,
+      "certificate": {
+        "approval_digest": "0x78356e47913b30eb81d6b1325d6dad916d2f83e1d0680c8be506998602bc8299",
+        "block_ref": {
+          "chain": "base",
+          "chain_id": 8453,
+          "hash": "0x8f4c2a91e3b7d5064c8a1f9e2b7d40536a8e1c94f2b5703d6e1a84c9b2f057e3",
+          "number": 54218400,
+          "parent_hash": "0x3d9a7c14f8b2e6059a4d7c1e3f8b52061c9e4a73b8d2605f4a1c9e7b3d8025f6",
+          "state_root": "0x6e2b9d47a1f5c8302e7b9d4a6f1c58034b9e2d76a1f8305c7d4b9e1a6f2083c5",
+          "timestamp": 1795876196
+        },
+        "execution_id": "0x1917025a220de90f538ec12d6e58ab49b1270fdb1505926e80c3c0fe5428fddc",
+        "expires_at_unix_secs": 1795876320,
+        "mandate_hash": "0xe953ec6557b8253368b1a8ef6f963dba57efcd4d6b1c1c46beee6ab46a3ea12c",
+        "simulation_outcome_digest": "0x5377f08ed6cdd2389def89d23c3922988bef3e5b7600595c8a6693af59b561b4"
+      },
+      "decoded_events": [
+        {
+          "emitter": "0x4200000000000000000000000000000000000006",
+          "event_name": "Deposit",
+          "summary": "dst=0x7a93...2A38 wad=12.500000 WETH"
+        },
+        {
+          "emitter": "0xE00bd3Df25fb187d6ABBB620b3dfd19839947b81",
+          "event_name": "Mint",
+          "summary": "receiver=0x7a93...2A38 netPtOut=11.428100"
+        }
+      ],
+      "dual_valuation": {
+        "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "completeness": "complete",
+        "friction_breakdown": {
+          "gas_cost_base": "4820000",
+          "protocol_exit_fees_base": "34490000",
+          "slippage_base": "134200000",
+          "unexplained_leak_base": "0"
+        },
+        "inefficiency_gap_base": "173510000",
+        "inefficiency_gap_bps": 41,
+        "joint_realizable_base": "42692150000",
+        "mark_outcome": "valued",
+        "onchain_mark_base": "42804010000",
+        "status": "nominal",
+        "swap_realizable_base": "42630500000",
+        "unwind_outcome": "valued"
+      },
+      "gas_breakdown": {
+        "base_fee_wei": "8000000",
+        "chain": "base",
+        "effective_gas_price_wei": "10000000",
+        "execution_fee_wei": "1842200000000",
+        "gas_limit": 260000,
+        "l1_data_fee_wei": "94200000000000",
+        "operator_fee_wei": "1240000000000",
+        "priority_fee_wei": "2000000",
+        "total_fee_base_raw": "4820000",
+        "total_native_fee_wei": "97282200000000",
+        "tx_gas_used": 184220
+      },
+      "plan_id": "0x60c9c623bacaa55c6a5e0056cdeddfbd423462f1cdd800d70ab83616d374f09e",
+      "revert_reason": null,
+      "risk_alerts": [],
+      "schema_version": "1.0.0",
+      "state_diff_summary": {
+        "emitted_logs": 11,
+        "storage_writes": 19,
+        "touched_accounts": 7
+      },
+      "success": true,
+      "token_deltas": [
+        {
+          "account": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+          "asset": "1:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+          "delta_raw_signed": "-12500000000000000000",
+          "display": "-12.500000 WETH"
+        },
+        {
+          "account": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+          "asset": "8453:0xE00bd3Df25fb187d6ABBB620b3dfd19839947b81",
+          "delta_raw_signed": "+11428100000000000000",
+          "display": "+11.428100 PT-aBasWstETH"
+        },
+        {
+          "account": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+          "asset": "8453:0x940181a94A35A4569E4529A3CDfB74e38FD98631",
+          "delta_raw_signed": "+148200000000000000000",
+          "display": "+148.200000 AERO"
+        }
+      ]
+    },
+    "schema_version": "1.0.0",
+    "signable": true,
+    "simulation_mode": "live_fork",
+    "unsigned_tx_count": 1
+  },
+  "tier_2_caution": {
+    "approval_digest": "0x9736f2755fd2ae4aa62cf701c18323a45e54bf69ee56c280a98e710ea84f4a3d",
+    "approval_digest_suffix": "4f4a3d",
+    "can_approve": true,
+    "certificate": {
+      "approval_digest": "0x9736f2755fd2ae4aa62cf701c18323a45e54bf69ee56c280a98e710ea84f4a3d",
+      "block_ref": {
+        "chain": "base",
+        "chain_id": 8453,
+        "hash": "0x8f4c2a91e3b7d5064c8a1f9e2b7d40536a8e1c94f2b5703d6e1a84c9b2f057e3",
+        "number": 54218400,
+        "parent_hash": "0x3d9a7c14f8b2e6059a4d7c1e3f8b52061c9e4a73b8d2605f4a1c9e7b3d8025f6",
+        "state_root": "0x6e2b9d47a1f5c8302e7b9d4a6f1c58034b9e2d76a1f8305c7d4b9e1a6f2083c5",
+        "timestamp": 1795876196
+      },
+      "execution_id": "0x7c2d8637ca8108239002bc7af5ffa81d6f0709b063039a3e7bc2d25a8c107215",
+      "expires_at_unix_secs": 1795876320,
+      "mandate_hash": "0xe953ec6557b8253368b1a8ef6f963dba57efcd4d6b1c1c46beee6ab46a3ea12c",
+      "simulation_outcome_digest": "0x8fd7caf237d04c5029278139dd4ce9583712476b55b8fd0e4dfe522cafc8b03b"
+    },
+    "claim_graph": {
+      "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "capacity_haircut_base": "0",
+      "excluded_look_through_count": 3,
+      "gross_mark_base": "42804010000",
+      "gross_realizable_base": "42630500000",
+      "held_root_count": 2,
+      "net_mark_base": "42804010000",
+      "net_realizable_base": "42630500000",
+      "total_liabilities_base": "0"
+    },
+    "confirmation_tier": "tier_2_caution_digest",
+    "dual_valuation": {
+      "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "completeness": "complete",
+      "friction_breakdown": {
+        "gas_cost_base": "4820000",
+        "protocol_exit_fees_base": "73880000",
+        "slippage_base": "512000000",
+        "unexplained_leak_base": "0"
+      },
+      "inefficiency_gap_base": "590700000",
+      "inefficiency_gap_bps": 139,
+      "joint_realizable_base": "42310000000",
+      "mark_outcome": "valued",
+      "onchain_mark_base": "42804010000",
+      "status": "elevated_friction",
+      "swap_realizable_base": "42213310000",
+      "unwind_outcome": "valued"
+    },
+    "execution_id": "0x7c2d8637ca8108239002bc7af5ffa81d6f0709b063039a3e7bc2d25a8c107215",
+    "guard_pin_receipts": [
+      {
+        "checks_digest": "0x66bca2c16fff946acbc3c03a90b78ea3974ddfecd15c9c06339da04251d14aaf",
+        "codehash_pin_count": 7,
+        "guard_address": "0x5C84d2A93f17E6B084a29C51d7f30E68b421A9C7",
+        "health_check_count": 1,
+        "mandatory_guard_call_index": 4,
+        "min_output_check_count": 2,
+        "status": "enforced_verified"
+      }
+    ],
+    "guard_verified_onchain": true,
+    "plan_id": "0x60c9c623bacaa55c6a5e0056cdeddfbd423462f1cdd800d70ab83616d374f09e",
+    "report": {
+      "approval_deltas": [
+        {
+          "next_raw": "0",
+          "owner": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+          "previous_raw": "0",
+          "spender": "0xcA11bde05977b3631167028862bE2a173976CA11",
+          "token": "8453:0x4200000000000000000000000000000000000006"
+        }
+      ],
+      "approval_digest": "0x9736f2755fd2ae4aa62cf701c18323a45e54bf69ee56c280a98e710ea84f4a3d",
+      "block_ref": {
+        "chain": "base",
+        "chain_id": 8453,
+        "hash": "0x8f4c2a91e3b7d5064c8a1f9e2b7d40536a8e1c94f2b5703d6e1a84c9b2f057e3",
+        "number": 54218400,
+        "parent_hash": "0x3d9a7c14f8b2e6059a4d7c1e3f8b52061c9e4a73b8d2605f4a1c9e7b3d8025f6",
+        "state_root": "0x6e2b9d47a1f5c8302e7b9d4a6f1c58034b9e2d76a1f8305c7d4b9e1a6f2083c5",
+        "timestamp": 1795876196
+      },
+      "bundle_id": 1,
+      "certificate": {
+        "approval_digest": "0x9736f2755fd2ae4aa62cf701c18323a45e54bf69ee56c280a98e710ea84f4a3d",
+        "block_ref": {
+          "chain": "base",
+          "chain_id": 8453,
+          "hash": "0x8f4c2a91e3b7d5064c8a1f9e2b7d40536a8e1c94f2b5703d6e1a84c9b2f057e3",
+          "number": 54218400,
+          "parent_hash": "0x3d9a7c14f8b2e6059a4d7c1e3f8b52061c9e4a73b8d2605f4a1c9e7b3d8025f6",
+          "state_root": "0x6e2b9d47a1f5c8302e7b9d4a6f1c58034b9e2d76a1f8305c7d4b9e1a6f2083c5",
+          "timestamp": 1795876196
+        },
+        "execution_id": "0x7c2d8637ca8108239002bc7af5ffa81d6f0709b063039a3e7bc2d25a8c107215",
+        "expires_at_unix_secs": 1795876320,
+        "mandate_hash": "0xe953ec6557b8253368b1a8ef6f963dba57efcd4d6b1c1c46beee6ab46a3ea12c",
+        "simulation_outcome_digest": "0x8fd7caf237d04c5029278139dd4ce9583712476b55b8fd0e4dfe522cafc8b03b"
+      },
+      "decoded_events": [
+        {
+          "emitter": "0x4200000000000000000000000000000000000006",
+          "event_name": "Deposit",
+          "summary": "dst=0x7a93...2A38 wad=12.500000 WETH"
+        },
+        {
+          "emitter": "0xE00bd3Df25fb187d6ABBB620b3dfd19839947b81",
+          "event_name": "Mint",
+          "summary": "receiver=0x7a93...2A38 netPtOut=11.428100"
+        }
+      ],
+      "dual_valuation": {
+        "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "completeness": "complete",
+        "friction_breakdown": {
+          "gas_cost_base": "4820000",
+          "protocol_exit_fees_base": "73880000",
+          "slippage_base": "512000000",
+          "unexplained_leak_base": "0"
+        },
+        "inefficiency_gap_base": "590700000",
+        "inefficiency_gap_bps": 139,
+        "joint_realizable_base": "42310000000",
+        "mark_outcome": "valued",
+        "onchain_mark_base": "42804010000",
+        "status": "elevated_friction",
+        "swap_realizable_base": "42213310000",
+        "unwind_outcome": "valued"
+      },
+      "gas_breakdown": {
+        "base_fee_wei": "8000000",
+        "chain": "base",
+        "effective_gas_price_wei": "10000000",
+        "execution_fee_wei": "1842200000000",
+        "gas_limit": 260000,
+        "l1_data_fee_wei": "94200000000000",
+        "operator_fee_wei": "1240000000000",
+        "priority_fee_wei": "2000000",
+        "total_fee_base_raw": "4820000",
+        "total_native_fee_wei": "97282200000000",
+        "tx_gas_used": 184220
+      },
+      "plan_id": "0x60c9c623bacaa55c6a5e0056cdeddfbd423462f1cdd800d70ab83616d374f09e",
+      "revert_reason": null,
+      "risk_alerts": [
+        {
+          "alert_id": "alert_spread_watch_b3",
+          "blocks_approval": false,
+          "details": {
+            "kind": "valuation_spread_anomaly",
+            "onchain_mark_base_raw": "42804010000",
+            "spread_bps": 139,
+            "swap_realizable_base_raw": "42213310000",
+            "threshold_bps": 100
+          },
+          "kind": "valuation_spread_anomaly",
+          "severity": "warning",
+          "summary": "Pendle PT pool depth implies 139 bps realizable exit friction (above 100 bps caution threshold; below 250 bps hard block cap)."
+        }
+      ],
+      "schema_version": "1.0.0",
+      "state_diff_summary": {
+        "emitted_logs": 11,
+        "storage_writes": 19,
+        "touched_accounts": 7
+      },
+      "success": true,
+      "token_deltas": [
+        {
+          "account": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+          "asset": "1:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+          "delta_raw_signed": "-12500000000000000000",
+          "display": "-12.500000 WETH"
+        },
+        {
+          "account": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+          "asset": "8453:0xE00bd3Df25fb187d6ABBB620b3dfd19839947b81",
+          "delta_raw_signed": "+11428100000000000000",
+          "display": "+11.428100 PT-aBasWstETH"
+        },
+        {
+          "account": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+          "asset": "8453:0x940181a94A35A4569E4529A3CDfB74e38FD98631",
+          "delta_raw_signed": "+148200000000000000000",
+          "display": "+148.200000 AERO"
+        }
+      ]
+    },
+    "schema_version": "1.0.0",
+    "signable": true,
+    "simulation_mode": "live_fork",
+    "unsigned_tx_count": 1
+  },
+  "unsigned_tx_preview": [
+    {
+      "calldata_blake3": "0x1b787b1968a452c61ada7183467649c42e35f5bcc4d3a8bbcb19f4fb250ab616",
+      "chain": "base",
+      "chain_id": 8453,
+      "data_hex": "0x82ad56cb0000000000000000",
+      "from": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+      "gas_limit": 260000,
+      "max_fee_per_gas_wei": "12000000",
+      "max_priority_fee_per_gas_wei": "2000000",
+      "nonce": 42,
+      "to": "0xcA11bde05977b3631167028862bE2a173976CA11",
+      "tx_index": 0,
+      "value_wei": "0"
+    }
+  ]
+}

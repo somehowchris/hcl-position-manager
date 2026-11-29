@@ -8,10 +8,20 @@ publish.workspace = true
 
 [dependencies]
 alloy-json-abi.workspace = true
+alloy-primitives.workspace = true
+blake3.workspace = true
 hex.workspace = true
+hpm-accounting.workspace = true
+hpm-api.workspace = true
+hpm-domain.workspace = true
+hpm-flow.workspace = true
+hpm-hcl.workspace = true
+hpm-kernel.workspace = true
 hpm-protocols.workspace = true
 hpm-registry.workspace = true
+http.workspace = true
 proc-macro2.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 syn.workspace = true

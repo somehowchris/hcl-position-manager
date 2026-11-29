@@ -1,0 +1,3345 @@
+//! Comprehensive `tower::ServiceExt::oneshot` + live loopback HTTP/SSE/WS/OTLP integration test
+//! suite for `crates/hpm-api` (`SPEC-09`, `INV-CLI-06`, `ADR-010`, `ADR-025`).
+
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    clippy::needless_pass_by_value,
+    reason = "integration tests assert loudly on HTTP/SSE/WS contracts and JSON payload invariants"
+)]
+
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use alloy_primitives::{Address, B256, U256, address};
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use hpm_api::dto::{
+    AnalyzeResponse, CompileResponse, DiffResponse, ExecuteUnsignedResponse, LivenessResponse,
+    PlanApiResponse, PortfolioSnapshotDto, ProtocolCatalogResponse, ReadinessResponse,
+    SagaListResponse, SagaRecordDto, SimulateResponse,
+};
+use hpm_api::{
+    ApiConfig, ApiState, PROBLEM_JSON_CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE, ProblemDetailsDto,
+    RpcOverridePolicy, SESSION_HEADER, SessionAuthMode, TRACEPARENT_HEADER, build_router,
+    default_base_usdc, empty_portfolio_snapshot, spawn_ephemeral_server,
+};
+use hpm_bridge::{BridgeProtocol, CreateSagaRequest, CrossChainSagaStore};
+use hpm_domain::{AssetId, AsyncExecutionStrategy, BoundaryId, Chain};
+use hpm_protocols::ProtocolModuleRegistry;
+use hpm_registry::ContractRegistry;
+use hpm_runtime::{HpmRuntime, RuntimeConfig};
+use http::HeaderValue;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
+use tower::ServiceExt as _;
+
+const SYNTH_WALLET: Address = address!("0x7a93c4e28b1f6d045e39a7c12d84f06b91e52a38");
+const SYNTH_SPOKE: Address = address!("0x5c7BCd6E7De5423a257D81B442095A1a6ced35C5");
+const CANONICAL_MULTICALL3: Address = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
+const BASE_WETH: Address = address!("0x4200000000000000000000000000000000000006");
+const TEST_LIVE_GUARD: Address = address!("0x5c84d2a93f17e6b084a29c51d7f30e68b421a9c7");
+const TEST_SESSION_TOKEN: &str = "test-session-token-0123456789abcdef0123456789abcdef";
+const TEST_SESSION_TOKEN_B: &str = "other-session-token-fedcba9876543210fedcba9876543210";
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn test_api_config() -> ApiConfig {
+    ApiConfig {
+        session_auth_mode: SessionAuthMode::Required,
+        session_token: String::from(TEST_SESSION_TOKEN),
+        additional_session_tokens: vec![String::from(TEST_SESSION_TOKEN_B)],
+        ..ApiConfig::default()
+    }
+}
+
+fn build_test_state(config: ApiConfig) -> ApiState {
+    let root = workspace_root();
+    let rt_cfg = RuntimeConfig::strict_defaults(default_base_usdc()).expect("runtime config");
+    ApiState::from_workspace(&root, config, rt_cfg).expect("load ApiState from workspace")
+}
+
+fn authed_post(uri: &str, body_json: serde_json::Value) -> Request<Body> {
+    authed_post_with_session(uri, TEST_SESSION_TOKEN, body_json)
+}
+
+fn authed_post_with_session(
+    uri: &str,
+    session_token: &str,
+    body_json: serde_json::Value,
+) -> Request<Body> {
+    Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(SESSION_HEADER, session_token)
+        .body(Body::from(body_json.to_string()))
+        .unwrap()
+}
+
+fn authed_get_with_session(uri: &str, session_token: &str) -> Request<Body> {
+    Request::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .header(SESSION_HEADER, session_token)
+        .body(Body::empty())
+        .unwrap()
+}
+
+fn valid_4layer_strategy_hcl(protocols: &ProtocolModuleRegistry) -> String {
+    let weth_sha = protocols
+        .module_sha256("protocols/weth/protocol.hcl")
+        .expect("weth sha");
+    let clm_sha = protocols
+        .module_sha256("protocols/beefy_clm/protocol.hcl")
+        .expect("beefy_clm sha");
+    let owner = SYNTH_WALLET.to_checksum(None);
+    format!(
+        r#"workspace "api_test_strategy" {{
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  async_strategy  = "parallel_pre_async"
+  base_currency   = asset.usdc_base
+  owner           = "{owner}"
+}}
+
+module "weth" {{
+  source  = "protocols/weth/protocol.hcl"
+  version = "1.0.0"
+  sha256  = "sha256:{weth_sha}"
+}}
+
+module "beefy_clm" {{
+  source  = "protocols/beefy_clm/protocol.hcl"
+  version = "1.0.0"
+  sha256  = "sha256:{clm_sha}"
+}}
+
+asset "eth_base" {{
+  chain    = "base"
+  native   = true
+  decimals = 18
+}}
+
+asset "weth_base" {{
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  decimals = 18
+}}
+
+asset "usdc_base" {{
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}}
+
+asset "moo_aero_clm" {{
+  chain            = "base"
+  address          = "0x1C7877051af66a0BC519f1245Eb1FaCFdB2F2A41"
+  decimals         = 18
+  receipt_standard = "erc20"
+}}
+
+position "eth_root" {{
+  chain            = "base"
+  receipt_standard = "native"
+  receipt_asset    = asset.eth_base
+  base_currency    = asset.usdc_base
+  layer_kind       = "funding_root"
+}}
+
+use "weth_pos" {{
+  template = "weth.position"
+  params = {{
+    parent        = position.eth_root
+    chain         = "base"
+    wrapped_asset = asset.weth_base
+    base_currency = asset.usdc_base
+  }}
+}}
+
+use "wrap_eth" {{
+  template = "weth.wrap_base"
+  params = {{
+    amount = 1000000000000000000
+  }}
+}}
+
+use "clm_pos" {{
+  template = "beefy_clm.position"
+  params = {{
+    parent          = position.weth_pos.inner.wrapped
+    clm_share_asset = asset.moo_aero_clm
+    base_currency   = asset.usdc_base
+  }}
+}}
+"#
+    )
+}
+
+async fn read_body_bytes(resp: axum::response::Response) -> Vec<u8> {
+    axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("read body bytes")
+        .to_vec()
+}
+
+#[tokio::test]
+async fn openapi_3_1_document_is_valid_and_covers_all_required_endpoints() {
+    let state = build_test_state(ApiConfig::default());
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_body_bytes(resp).await;
+    let doc: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
+
+    assert_eq!(doc["openapi"].as_str(), Some("3.1.0"));
+    assert_eq!(doc["info"]["version"].as_str(), Some("1.0.0"));
+
+    let paths = doc["paths"].as_object().expect("openapi paths object");
+    for required in [
+        "/openapi.json",
+        "/v1/openapi.json",
+        "/healthz",
+        "/readyz",
+        "/metrics",
+        "/v1/compile",
+        "/v1/plan",
+        "/v1/simulate",
+        "/v1/review/latest",
+        "/v1/diff",
+        "/v1/execute",
+        "/v1/positions",
+        "/v1/protocols",
+        "/v1/sagas",
+        "/v1/sagas/{saga_id}",
+        "/v1/analyze",
+        "/v1/events",
+        "/v1/ws",
+    ] {
+        assert!(
+            paths.contains_key(required),
+            "OpenAPI 3.1 document missing required path `{required}`"
+        );
+    }
+
+    // Security scheme & shared 401/413/504 responses (`Major 1`, `Minor 2`)
+    assert!(
+        doc["components"]["securitySchemes"]["HpmSessionAuth"].is_object(),
+        "OpenAPI 3.1 must document X-HPM-Session securityScheme"
+    );
+    let shared_responses = doc["components"]["responses"]
+        .as_object()
+        .expect("components.responses");
+    assert!(shared_responses.contains_key("Unauthorized"));
+    assert!(shared_responses.contains_key("PayloadTooLarge"));
+    assert!(shared_responses.contains_key("GatewayTimeout"));
+
+    let schemas = doc["components"]["schemas"]
+        .as_object()
+        .expect("components.schemas");
+    assert!(schemas.contains_key("ProblemDetailsDto"));
+    assert!(schemas.contains_key("ExecuteRequest"));
+    assert!(schemas.contains_key("ExecuteUnsignedResponse"));
+    assert!(schemas.contains_key("SimulateResponse"));
+    assert!(schemas.contains_key("LatestReviewResponse"));
+    assert!(schemas.contains_key("ProtocolCatalogResponse"));
+    assert!(schemas.contains_key("AnalyzeResponse"));
+
+    // FC-01 regression: ExecuteRequest MUST NOT accept any caller-supplied clock override,
+    // and MUST expose Tier-2 `digest_confirmation_suffix` (`N-B1`).
+    let exec_props = schemas["ExecuteRequest"]["properties"]
+        .as_object()
+        .expect("ExecuteRequest.properties");
+    assert!(
+        !exec_props.contains_key("now_unix_secs"),
+        "ExecuteRequest MUST NOT expose caller-controllable now_unix_secs"
+    );
+    assert!(exec_props.contains_key("digest_confirmation_suffix"));
+    // SimulateResponse MUST distinguish offline witness sandbox from live RPC forks + onchain guard!
+    let sim_props = schemas["SimulateResponse"]["properties"]
+        .as_object()
+        .expect("SimulateResponse.properties");
+    assert!(sim_props.contains_key("simulation_mode"));
+    assert!(sim_props.contains_key("guard_verified_onchain"));
+    assert!(sim_props.contains_key("signable"));
+    let analyze_props = schemas["AnalyzeResponse"]["properties"]
+        .as_object()
+        .expect("AnalyzeResponse.properties");
+    assert!(analyze_props.contains_key("lot_accounting_warnings"));
+}
+
+#[tokio::test]
+async fn healthz_readyz_metrics_and_w3c_traceparent_propagation() {
+    let state = build_test_state(ApiConfig::default());
+    let app = build_router(state);
+
+    let inbound_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let inbound_tp = format!("00-{inbound_trace_id}-00f067aa0ba902b7-01");
+
+    let health_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/healthz")
+                .header(TRACEPARENT_HEADER, &inbound_tp)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    let out_tp = health_resp
+        .headers()
+        .get(TRACEPARENT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .expect("traceparent response header");
+    assert!(
+        out_tp.starts_with(&format!("00-{inbound_trace_id}-")),
+        "traceparent must propagate inbound W3C trace_id, got {out_tp}"
+    );
+    assert_eq!(
+        health_resp
+            .headers()
+            .get("x-trace-id")
+            .and_then(|v| v.to_str().ok()),
+        Some(inbound_trace_id)
+    );
+    let liveness: LivenessResponse =
+        serde_json::from_slice(&read_body_bytes(health_resp).await).unwrap();
+    assert_eq!(liveness.status, "alive");
+    assert_eq!(liveness.schema_version, "1.0.0");
+
+    let ready_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready_resp.status(), StatusCode::OK);
+    let readiness: ReadinessResponse =
+        serde_json::from_slice(&read_body_bytes(ready_resp).await).unwrap();
+    assert_eq!(readiness.status, "ready");
+    assert!(readiness.verified_contracts >= 118);
+    assert_eq!(readiness.protocol_modules, 35);
+
+    let metrics_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    assert_eq!(
+        metrics_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some(PROMETHEUS_CONTENT_TYPE)
+    );
+    let prom_text = String::from_utf8(read_body_bytes(metrics_resp).await).unwrap();
+    assert!(prom_text.contains("# TYPE hpm_http_requests_total counter"));
+    assert!(prom_text.contains("hpm_http_requests_total 2"));
+    assert!(prom_text.contains("hpm_zero_custody_rejections_total 0"));
+    assert!(prom_text.contains("hpm_revm_sim_duration_seconds"));
+}
+
+#[tokio::test]
+async fn protocols_endpoint_exposes_all_35_adr025_modules_58_protocols_and_dag() {
+    let state = build_test_state(ApiConfig::default());
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/protocols")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let catalog: ProtocolCatalogResponse =
+        serde_json::from_slice(&read_body_bytes(resp).await).unwrap();
+
+    assert_eq!(catalog.module_count, 35);
+    assert_eq!(catalog.archetype_count, 13);
+    assert_eq!(catalog.protocol_module_count, 21);
+    assert_eq!(catalog.catalog_module_count, 1);
+    assert!(
+        catalog.protocol_count >= 58,
+        "expected >=58 protocols, got {}",
+        catalog.protocol_count
+    );
+    assert!(
+        catalog.verified_contract_bindings_count >= 130,
+        "expected >=130 compiled contract bindings, got {}",
+        catalog.verified_contract_bindings_count
+    );
+    assert!(catalog.manifest_contracts_count >= 118);
+    assert_ne!(catalog.depends_on_dag.len(), 0);
+    assert!(
+        catalog
+            .modules
+            .iter()
+            .all(|m| m.sha256.len() == 64 && m.import_snippet.contains("sha256:")),
+        "every ADR-025 module must expose 64-hex sha256 and copyable pinned import_snippet"
+    );
+}
+
+#[tokio::test]
+async fn compile_plan_diff_offline_simulate_and_fail_closed_execute() {
+    let state = build_test_state(test_api_config());
+    let hcl = valid_4layer_strategy_hcl(state.protocol_modules());
+    let app = build_router(state.share());
+
+    // 1. POST /v1/compile (valid strategy)
+    let compile_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/compile",
+            serde_json::json!({
+                "path": "strategies/test.hcl",
+                "source": hcl,
+                "mode": "check",
+                "render_miette": true
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(compile_resp.status(), StatusCode::OK);
+    let compiled: CompileResponse =
+        serde_json::from_slice(&read_body_bytes(compile_resp).await).unwrap();
+    assert!(compiled.success, "expected clean compile: {compiled:?}");
+    assert!(compiled.program_id.is_some());
+    assert!(compiled.positions.len() >= 3);
+    assert!(
+        compiled
+            .contract_calls
+            .iter()
+            .any(|c| c.selector_hex.as_deref() == Some("0xd0e30db0")),
+        "expected verified WETH9.deposit() call selector 0xd0e30db0"
+    );
+
+    // 2. POST /v1/compile (broken syntax -> structured miette diagnostics with spans)
+    let broken_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/compile",
+            serde_json::json!({
+                "path": "broken.hcl",
+                "source": "position \"bad\" { unknown_attr = 123 }",
+                "render_miette": true
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(broken_resp.status(), StatusCode::OK);
+    let broken: CompileResponse =
+        serde_json::from_slice(&read_body_bytes(broken_resp).await).unwrap();
+    assert!(!broken.success);
+    assert!(broken.diagnostics.error_count >= 1);
+    assert!(broken.rendered_diagnostics.is_some());
+
+    // 3. POST /v1/plan
+    let plan_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/plan",
+            serde_json::json!({
+                "path": "strategies/test.hcl",
+                "source": hcl,
+                "async_strategy": "parallel_pre_async"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(plan_resp.status(), StatusCode::OK);
+    let planned: PlanApiResponse =
+        serde_json::from_slice(&read_body_bytes(plan_resp).await).unwrap();
+    assert!(
+        !planned.can_approve,
+        "plan must NEVER self-approve prior to local REVM simulation"
+    );
+    assert_ne!(planned.dag.nodes.len(), 0);
+
+    // 4. POST /v1/diff
+    let diff_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/diff",
+            serde_json::json!({
+                "source": hcl,
+                "observed_positions": [
+                    {
+                        "position_id": "legacy_exit_pos",
+                        "chain": "base",
+                        "protocol": "aave_v3",
+                        "receipt_asset": "8453:0x4200000000000000000000000000000000000006",
+                        "receipt_amount_raw": "500000000000000000"
+                    }
+                ]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(diff_resp.status(), StatusCode::OK);
+    let diff: DiffResponse = serde_json::from_slice(&read_body_bytes(diff_resp).await).unwrap();
+    assert!(diff.to_create >= 3);
+    assert_eq!(diff.to_destroy, 1);
+
+    // 5. POST /v1/simulate without RPC -> real lowered WETH9.deposit() in `offline_witness` mode!
+    //    `B1`: Without an onchain AaveV3Oracle quote, non-base ERC-20 WETH MUST NOT be assigned a
+    //    fabricated 1:1 price (REVM honestly emits `E5010-UNPRICED`), AND absent unwind proceeds
+    //    MUST report `unwind_outcome == "incomplete"` / `swap_realizable_base == None`!
+    let sim_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "plan_id": planned.plan_id,
+                "chain": "base",
+                "validity_secs": 300
+            }),
+        ))
+        .await
+        .unwrap();
+    let sim_status = sim_resp.status();
+    let sim_body = read_body_bytes(sim_resp).await;
+    assert_eq!(
+        sim_status,
+        StatusCode::OK,
+        "POST /v1/simulate failed: {}",
+        String::from_utf8_lossy(&sim_body)
+    );
+    let simulated: SimulateResponse = serde_json::from_slice(&sim_body).unwrap();
+    assert!(simulated.report.success);
+    assert_eq!(simulated.simulation_mode, "offline_witness");
+    assert!(!simulated.guard_verified_onchain);
+    assert!(!simulated.can_approve);
+    assert!(
+        !simulated.signable,
+        "Blocker 1: offline_witness simulation MUST NEVER be marked signable!"
+    );
+    assert!(
+        simulated
+            .report
+            .risk_alerts
+            .iter()
+            .any(|a| a.alert_id.starts_with("E5010-UNPRICED")),
+        "B1: offline ERC-20 holding without AaveV3Oracle quote MUST fire E5010-UNPRICED: {:?}",
+        simulated.report.risk_alerts
+    );
+    assert_eq!(simulated.dual_valuation.unwind_outcome, "incomplete");
+    assert_eq!(simulated.dual_valuation.swap_realizable_base, None);
+    assert_eq!(simulated.dual_valuation.status, "incomplete");
+    assert_eq!(simulated.dual_valuation.completeness, "partial");
+    assert_eq!(simulated.guard_pin_receipts.len(), 1);
+    assert_eq!(simulated.guard_pin_receipts[0].status, "enforced_verified");
+    assert_eq!(simulated.unsigned_tx_count, 1);
+
+    // 6. Offline zero-balance call mints an unverified preview cert (`signable: false`) whose
+    //    `POST /v1/execute` MUST fail closed with 422 HPM-SIM-UNVERIFIED!
+    let zero_hcl = valid_zero_balance_weth_hcl(state.protocol_modules());
+    let preview_sim_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "source": zero_hcl,
+                "chain": "base",
+                "validity_secs": 300
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(preview_sim_resp.status(), StatusCode::OK);
+    let preview_sim: SimulateResponse =
+        serde_json::from_slice(&read_body_bytes(preview_sim_resp).await).unwrap();
+    assert!(preview_sim.can_approve);
+    assert!(!preview_sim.signable);
+    let cert = preview_sim
+        .certificate
+        .clone()
+        .expect("offline preview SimulationCertificate on 0-balance call");
+
+    let exec_resp = app
+        .oneshot(authed_post(
+            "/v1/execute",
+            serde_json::json!({
+                "execution_id": preview_sim.execution_id,
+                "approval_digest": preview_sim.approval_digest,
+                "certificate": cert
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(exec_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let exec_prob: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(exec_resp).await).unwrap();
+    assert_eq!(exec_prob.code, "HPM-SIM-UNVERIFIED");
+}
+
+#[tokio::test]
+async fn zero_custody_inv_cli_06_rejects_secrets_across_all_post_routes_and_blocks_tampering() {
+    let state = build_test_state(test_api_config());
+    let hcl = valid_zero_balance_weth_hcl(state.protocol_modules());
+    let app = build_router(state.share());
+
+    // Mint a real offline simulation certificate first.
+    let sim_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({ "source": hcl, "chain": "base", "validity_secs": 120 }),
+        ))
+        .await
+        .unwrap();
+    let sim_status = sim_resp.status();
+    let sim_body = read_body_bytes(sim_resp).await;
+    assert_eq!(
+        sim_status,
+        StatusCode::OK,
+        "POST /v1/simulate failed: {}",
+        String::from_utf8_lossy(&sim_body)
+    );
+    let sim: SimulateResponse = serde_json::from_slice(&sim_body).unwrap();
+    let cert = sim.certificate.clone().expect("cert");
+
+    // 1. Global zero-custody middleware (`Major 2` / `INV-CLI-06`): forbidden secret fields MUST be
+    //    hard-rejected with HTTP 400 RFC 9457 `HPM-CUSTODY-REJECTED` on EVERY POST route, and
+    //    MUST NEVER echo the raw rejected key name or secret value!
+    let synthetic_key = format!("0x{}", "0123456789abcdef".repeat(4));
+    for (route, label, secret_payload) in [
+        (
+            "/v1/execute",
+            "private_key",
+            serde_json::json!({
+                "execution_id": sim.execution_id,
+                "approval_digest": sim.approval_digest,
+                "certificate": cert,
+                "private_key": synthetic_key
+            }),
+        ),
+        (
+            "/v1/execute",
+            "mnemonic",
+            serde_json::json!({
+                "execution_id": sim.execution_id,
+                "approval_digest": sim.approval_digest,
+                "certificate": cert,
+                "mnemonic": "test test test test test test test test test test test junk"
+            }),
+        ),
+        (
+            "/v1/execute",
+            "nested_passphrase",
+            serde_json::json!({
+                "execution_id": sim.execution_id,
+                "approval_digest": sim.approval_digest,
+                "certificate": cert,
+                "signer": { "keystore": "{}", "passphrase": "super-secret-password" }
+            }),
+        ),
+        (
+            "/v1/compile",
+            "compile_private_key",
+            serde_json::json!({
+                "source": "workspace \"x\" { schema_version = \"1.0.0\" }",
+                "private_key": "0xdeadbeef"
+            }),
+        ),
+        (
+            "/v1/plan",
+            "plan_seed_phrase",
+            serde_json::json!({
+                "source": "workspace \"x\" { schema_version = \"1.0.0\" }",
+                "seed_phrase": "abandon abandon abandon"
+            }),
+        ),
+        (
+            "/v1/simulate",
+            "simulate_wallet_secret",
+            serde_json::json!({
+                "source": "workspace \"x\" { schema_version = \"1.0.0\" }",
+                "nested": { "wallet_secret": "ultra-secret" }
+            }),
+        ),
+        (
+            "/v1/analyze",
+            "analyze_keystore_password",
+            serde_json::json!({
+                "address": SYNTH_WALLET.to_checksum(None),
+                "chain": "base",
+                "from_unix_secs": 1_795_000_000u64,
+                "to_unix_secs": 1_795_003_600u64,
+                "keystore_password": "secret-analyze-pass"
+            }),
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(authed_post(route, secret_payload))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "zero-custody guard MUST reject `{label}` on `{route}`"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some(PROBLEM_JSON_CONTENT_TYPE)
+        );
+        let problem: ProblemDetailsDto =
+            serde_json::from_slice(&read_body_bytes(resp).await).unwrap();
+        assert_eq!(problem.code, "HPM-CUSTODY-REJECTED");
+        assert!(
+            !problem.detail.contains("super-secret-password")
+                && !problem.detail.contains("private_key")
+                && !problem.detail.contains("wallet_secret")
+                && !problem.detail.contains("keystore_password"),
+            "error response MUST NEVER echo raw rejected key names or secret values: {}",
+            problem.detail
+        );
+    }
+    assert_eq!(state.metrics().zero_custody_rejections_total(), 7);
+
+    // 2. Unknown non-secret fields rejected by `#[serde(deny_unknown_fields)]` (`Major 2`).
+    let unknown_field_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/compile",
+            serde_json::json!({
+                "source": "workspace \"x\" { schema_version = \"1.0.0\" }",
+                "unexpected_extra_field": 42
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        unknown_field_resp.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    // 3. Tampered approval_digest MUST fail closed with 422 HPM-E8010!
+    let tampered_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/execute",
+            serde_json::json!({
+                "execution_id": sim.execution_id,
+                "approval_digest": format!("{:#x}", B256::repeat_byte(0xAA)),
+                "certificate": cert
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(tampered_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let tampered_prob: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(tampered_resp).await).unwrap();
+    assert_eq!(tampered_prob.code, "HPM-E8010");
+
+    // 4. Expired SimulationCertificate MUST fail closed with 422 HPM-E7003 against the
+    //    authoritative server clock, AND passing a malicious caller `"now_unix_secs": 1` MUST be
+    //    hard-rejected (unknown field -> 400)!
+    state.set_clock_override_for_testing(Some(cert.expires_at_unix_secs + 1));
+    let expired_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/execute",
+            serde_json::json!({
+                "execution_id": sim.execution_id,
+                "approval_digest": sim.approval_digest,
+                "certificate": cert
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(expired_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let expired_prob: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(expired_resp).await).unwrap();
+    assert_eq!(expired_prob.code, "HPM-E7003");
+
+    let clock_spoof_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/execute",
+            serde_json::json!({
+                "execution_id": sim.execution_id,
+                "approval_digest": sim.approval_digest,
+                "certificate": cert,
+                "now_unix_secs": 1
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(clock_spoof_resp.status(), StatusCode::BAD_REQUEST);
+    state.set_clock_override_for_testing(None);
+}
+
+#[tokio::test]
+async fn review_latest_endpoint_tracks_empty_preview_offline_expired_and_blocked_states() {
+    let state = build_test_state(test_api_config());
+    let hcl = valid_zero_balance_weth_hcl(state.protocol_modules());
+    let app = build_router(state.share());
+
+    // 1. Fresh session with no simulated plan -> HTTP 200 `{ status: "empty", passed: false, signable: false, plan: null }`
+    let empty_resp = app
+        .clone()
+        .oneshot(authed_get_with_session(
+            "/v1/review/latest",
+            TEST_SESSION_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.status(), StatusCode::OK);
+    let empty_json: serde_json::Value =
+        serde_json::from_slice(&read_body_bytes(empty_resp).await).unwrap();
+    assert_eq!(empty_json["status"].as_str(), Some("empty"));
+    assert_eq!(empty_json["passed"].as_bool(), Some(false));
+    assert_eq!(empty_json["signable"].as_bool(), Some(false));
+    assert_eq!(empty_json["guard_verified_onchain"].as_bool(), Some(false));
+    assert!(empty_json["plan"].is_null());
+    assert!(empty_json["simulation"].is_null());
+
+    // 2. Offline POST /v1/simulate -> GET /v1/review/latest MUST report `preview_offline`, `signable: false`!
+    let sim_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({ "source": hcl, "chain": "base", "validity_secs": 180 }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(sim_resp.status(), StatusCode::OK);
+    let sim: SimulateResponse = serde_json::from_slice(&read_body_bytes(sim_resp).await).unwrap();
+    let cert = sim.certificate.clone().expect("certified simulation");
+
+    let preview_resp = app
+        .clone()
+        .oneshot(authed_get_with_session(
+            "/v1/review/latest",
+            TEST_SESSION_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(preview_resp.status(), StatusCode::OK);
+    let preview_json: serde_json::Value =
+        serde_json::from_slice(&read_body_bytes(preview_resp).await).unwrap();
+    assert_eq!(preview_json["status"].as_str(), Some("preview_offline"));
+    assert_eq!(preview_json["passed"].as_bool(), Some(true));
+    assert_eq!(preview_json["signable"].as_bool(), Some(false));
+    assert_eq!(
+        preview_json["guard_verified_onchain"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        preview_json["simulation_mode"].as_str(),
+        Some("offline_witness")
+    );
+    assert_eq!(
+        preview_json["plan"]["plan_id"].as_str(),
+        Some(sim.plan_id.as_str())
+    );
+    assert_eq!(
+        preview_json["simulation"]["execution_id"].as_str(),
+        Some(sim.execution_id.as_str())
+    );
+    assert!(preview_json["recorded_at_unix_ms"].as_u64().is_some());
+
+    // 3. Advance server clock past cert expiration -> strictly fail-closed `status: "expired", signable: false`!
+    state.set_clock_override_for_testing(Some(cert.expires_at_unix_secs + 5));
+    let expired_resp = app
+        .clone()
+        .oneshot(authed_get_with_session(
+            "/v1/review/latest",
+            TEST_SESSION_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(expired_resp.status(), StatusCode::OK);
+    let expired_json: serde_json::Value =
+        serde_json::from_slice(&read_body_bytes(expired_resp).await).unwrap();
+    assert_eq!(expired_json["status"].as_str(), Some("expired"));
+    assert_eq!(expired_json["passed"].as_bool(), Some(true));
+    assert_eq!(expired_json["signable"].as_bool(), Some(false));
+    state.set_clock_override_for_testing(None);
+
+    // 4. Blocked simulation MUST report `status: "blocked", passed: false, signable: false`!
+    let session_key = hpm_api::AuthenticatedSession::from_token(TEST_SESSION_TOKEN).session_key;
+    let latest_rec = state
+        .latest_review(session_key.as_str())
+        .expect("latest review record");
+    let mut blocked_sim = (*latest_rec.simulation).clone();
+    blocked_sim.can_approve = false;
+    blocked_sim.signable = false;
+    blocked_sim.confirmation_tier = String::from("blocked_hazard");
+    blocked_sim.certificate = None;
+    blocked_sim.report.success = false;
+    state.set_latest_review(
+        session_key,
+        hpm_api::LatestReviewRecord {
+            plan: Arc::clone(&latest_rec.plan),
+            simulation: Arc::new(blocked_sim),
+            simulation_mode: String::from("live_fork"),
+            guard_verified_onchain: true,
+            passed: false,
+            recorded_at_unix_ms: latest_rec.recorded_at_unix_ms + 1,
+        },
+    );
+    let blocked_resp = app
+        .oneshot(authed_get_with_session(
+            "/v1/review/latest",
+            TEST_SESSION_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(blocked_resp.status(), StatusCode::OK);
+    let blocked_json: serde_json::Value =
+        serde_json::from_slice(&read_body_bytes(blocked_resp).await).unwrap();
+    assert_eq!(blocked_json["status"].as_str(), Some("blocked"));
+    assert_eq!(blocked_json["passed"].as_bool(), Some(false));
+    assert_eq!(blocked_json["signable"].as_bool(), Some(false));
+}
+
+#[tokio::test]
+async fn rfc9457_errors_cors_allowlist_and_body_size_limit() {
+    let cfg = ApiConfig {
+        max_body_bytes: 256,
+        ..test_api_config()
+    };
+    let state = build_test_state(cfg);
+    let app = build_router(state);
+
+    // Empty compile source -> RFC 9457 400
+    let err_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/compile",
+            serde_json::json!({"source": "   "}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(err_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        err_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some(PROBLEM_JSON_CONTENT_TYPE)
+    );
+    let prob: ProblemDetailsDto = serde_json::from_slice(&read_body_bytes(err_resp).await).unwrap();
+    assert_eq!(prob.code, "HPM-E0001");
+    assert_eq!(prob.trace_id.len(), 32);
+
+    // Allowed localhost CORS origin
+    let allowed_cors = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/healthz")
+                .header(
+                    header::ORIGIN,
+                    HeaderValue::from_static("http://127.0.0.1:3000"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed_cors
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("http://127.0.0.1:3000")
+    );
+
+    // Disallowed origin MUST NOT receive Access-Control-Allow-Origin
+    let blocked_cors = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/healthz")
+                .header(
+                    header::ORIGIN,
+                    HeaderValue::from_static("https://evil.example"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        blocked_cors
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none()
+    );
+
+    // Body exceeding 256-byte limit -> RFC 9457 413 Payload Too Large
+    let big_body = format!(r#"{{"source":"{}"}}"#, "a".repeat(512));
+    let too_big = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/compile")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(SESSION_HEADER, TEST_SESSION_TOKEN)
+                .body(Body::from(big_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn sagas_and_positions_endpoints_inspect_live_stores() {
+    let root = workspace_root();
+    let contracts = Arc::new(ContractRegistry::load_from_dir(&root.join("contracts")).unwrap());
+    let protocols = ProtocolModuleRegistry::load_from_workspace(&root).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let saga_store = Arc::new(CrossChainSagaStore::open(tmp.path().join("sagas.redb")).unwrap());
+    let saga_id = B256::repeat_byte(0x42);
+
+    let created = saga_store
+        .create_saga(CreateSagaRequest {
+            saga_id,
+            boundary_id: BoundaryId(7),
+            protocol: BridgeProtocol::AcrossV3,
+            strategy: AsyncExecutionStrategy::ParallelPreAsync,
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            sender: SYNTH_WALLET,
+            recipient: SYNTH_WALLET,
+            expected_src_emitter: SYNTH_SPOKE,
+            expected_dst_asset: default_base_usdc(),
+            expected_dst_emitter: SYNTH_SPOKE,
+            expected_source_bridge_id: None,
+            amount_in: U256::from(10_000_000_000u64),
+            min_amount_out: U256::from(9_950_000_000u64),
+            fill_deadline_unix_secs: 1_800_000_000,
+            sla_timeout_unix_secs: 1_800_003_600,
+            now_unix_secs: 1_795_789_800,
+        })
+        .expect("create saga");
+    assert_eq!(created.saga_id, saga_id);
+
+    let runtime = HpmRuntime::new(
+        RuntimeConfig::strict_defaults(default_base_usdc()).unwrap(),
+        contracts,
+    )
+    .with_saga_store(saga_store);
+    let state = ApiState::new(ApiConfig::default(), runtime, protocols);
+    state.set_portfolio(empty_portfolio_snapshot(
+        SYNTH_WALLET,
+        default_base_usdc(),
+        1_795_789_800_000,
+    ));
+
+    let app = build_router(state);
+
+    // GET /v1/sagas
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/sagas")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list: SagaListResponse = serde_json::from_slice(&read_body_bytes(list_resp).await).unwrap();
+    assert!(list.store_configured);
+    assert_eq!(list.sagas.len(), 1);
+    assert_eq!(list.sagas[0].boundary_id, 7);
+    assert_eq!(list.sagas[0].state, "created");
+
+    // GET /v1/sagas/{saga_id}
+    let single_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/sagas/{saga_id:#x}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(single_resp.status(), StatusCode::OK);
+    let single: SagaRecordDto =
+        serde_json::from_slice(&read_body_bytes(single_resp).await).unwrap();
+    assert_eq!(single.saga_id, format!("{saga_id:#x}"));
+    assert_eq!(single.dst_chain, "base");
+
+    // Unknown saga -> 404 RFC 9457
+    let missing_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/sagas/{:#x}", B256::repeat_byte(0x99)))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        missing_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some(PROBLEM_JSON_CONTENT_TYPE)
+    );
+
+    // GET /v1/positions
+    let pos_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/positions?chain=base")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pos_resp.status(), StatusCode::OK);
+    let snap: PortfolioSnapshotDto =
+        serde_json::from_slice(&read_body_bytes(pos_resp).await).unwrap();
+    assert_eq!(snap.owner, SYNTH_WALLET.to_checksum(None));
+}
+
+#[tokio::test]
+async fn post_analyze_runs_general_rpc_only_history_and_csv_json_reconciliation() {
+    // Loopback mock archive JSON-RPC server responding to eth_getBlockByNumber, eth_getLogs,
+    // eth_getBalance, and eth_call cleanly for ANY arbitrary wallet address!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let srv = thread::spawn(move || {
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut buf = [0u8; 16_384];
+            let Ok(n) = stream.read(&mut buf) else {
+                continue;
+            };
+            let raw = String::from_utf8_lossy(&buf[..n]);
+            let body = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
+            let req_v: serde_json::Value =
+                serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+            let id = req_v
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!(1));
+            let method = req_v
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let result = match method {
+                "eth_getBlockByNumber" => {
+                    let block_param = req_v["params"][0].as_str().unwrap_or("0x64");
+                    let block_num = if block_param == "latest" {
+                        200u64
+                    } else {
+                        u64::from_str_radix(block_param.strip_prefix("0x").unwrap_or("64"), 16)
+                            .unwrap_or(100)
+                    };
+                    let ts = 1_795_000_000u64.saturating_add(block_num.saturating_mul(12));
+                    let tag = u8::try_from((block_num % 250).saturating_add(1)).unwrap_or(1);
+                    serde_json::json!({
+                        "number": format!("{block_num:#x}"),
+                        "hash": format!("{:#x}", B256::repeat_byte(tag)),
+                        "parentHash": format!("{:#x}", B256::repeat_byte(tag.saturating_sub(1))),
+                        "nonce": "0x0000000000000000",
+                        "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                        "logsBloom": format!("0x{}", "00".repeat(256)),
+                        "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                        "stateRoot": format!("{:#x}", B256::repeat_byte(0x88)),
+                        "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                        "miner": "0x0000000000000000000000000000000000000000",
+                        "mixHash": format!("{:#x}", B256::repeat_byte(0x77)),
+                        "difficulty": "0x0",
+                        "extraData": "0x",
+                        "gasLimit": "0x1c9c380",
+                        "gasUsed": "0x5208",
+                        "timestamp": format!("{ts:#x}"),
+                        "baseFeePerGas": "0x3b9aca00",
+                        "transactions": [],
+                        "uncles": []
+                    })
+                }
+                "eth_getLogs" => serde_json::json!([]),
+                "eth_getBalance" => serde_json::json!("0xde0b6b3a7640000"),
+                "eth_call" => serde_json::json!(format!("0x{:064x}", 0u64)),
+                _ => serde_json::json!(null),
+            };
+            let resp_body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            })
+            .to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(http.as_bytes());
+        }
+    });
+
+    // Verify default ApiConfig fails closed to ServerConfiguredOnly and rejects rpc_url overrides.
+    assert_eq!(
+        ApiConfig::default().rpc_override_policy,
+        RpcOverridePolicy::ServerConfiguredOnly
+    );
+    let default_app = build_router(build_test_state(test_api_config()));
+    let rejected_default = default_app
+        .oneshot(authed_post(
+            "/v1/analyze",
+            serde_json::json!({
+                "address": SYNTH_WALLET.to_checksum(None),
+                "chain": "base",
+                "from_unix_secs": 1_795_001_200u64,
+                "to_unix_secs": 1_795_001_440u64,
+                "rpc_url": format!("http://127.0.0.1:{port}")
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rejected_default.status(), StatusCode::BAD_REQUEST);
+    let default_prob: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(rejected_default).await).unwrap();
+    assert_eq!(default_prob.code, "HPM-E5005");
+
+    let cfg = ApiConfig {
+        rpc_override_policy: RpcOverridePolicy::AllowLoopbackOverride,
+        ..test_api_config()
+    };
+    let state = build_test_state(cfg);
+    let app = build_router(state);
+
+    // O(1) bounds guard (`Blocker 2`): 10-year 1s cadence and sub-60s cadence MUST reject
+    // immediately with HTTP 400 HPM-E1003 BEFORE any schedule allocation or RPC discovery!
+    let ten_year_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/analyze",
+            serde_json::json!({
+                "address": SYNTH_WALLET.to_checksum(None),
+                "chain": "base",
+                "from_unix_secs": 1_500_000_000u64,
+                "to_unix_secs": 1_815_360_000u64,
+                "interval": "interval:1",
+                "rpc_url": format!("http://127.0.0.1:{port}")
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ten_year_resp.status(), StatusCode::BAD_REQUEST);
+    let ten_year_prob: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(ten_year_resp).await).unwrap();
+    assert_eq!(ten_year_prob.code, "HPM-E1003");
+
+    // `Major 7`: SpecificId without explicit lot IDs MUST fail closed with HTTP 400!
+    let specific_id_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/analyze",
+            serde_json::json!({
+                "address": SYNTH_WALLET.to_checksum(None),
+                "chain": "base",
+                "from_unix_secs": 1_795_001_200u64,
+                "to_unix_secs": 1_795_001_440u64,
+                "cost_basis_method": "specific_id",
+                "rpc_url": format!("http://127.0.0.1:{port}")
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(specific_id_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Even with AllowLoopbackOverride, cluster-internal / IMDS / credential-smuggled URLs MUST be
+    // hard-rejected (SSRF defense).
+    for ssrf_url in [
+        "http://erpc.default.svc.cluster.local:4000",
+        "http://169.254.169.254/latest/meta-data",
+        "http://user:pass@127.0.0.1:8545",
+        "ftp://127.0.0.1:8545",
+    ] {
+        let ssrf_resp = app
+            .clone()
+            .oneshot(authed_post(
+                "/v1/analyze",
+                serde_json::json!({
+                    "address": SYNTH_WALLET.to_checksum(None),
+                    "chain": "base",
+                    "from_unix_secs": 1_795_001_200u64,
+                    "to_unix_secs": 1_795_001_440u64,
+                    "rpc_url": ssrf_url
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            ssrf_resp.status(),
+            StatusCode::BAD_REQUEST,
+            "SSRF guard MUST reject `{ssrf_url}`"
+        );
+        let ssrf_prob: ProblemDetailsDto =
+            serde_json::from_slice(&read_body_bytes(ssrf_resp).await).unwrap();
+        assert_eq!(ssrf_prob.code, "HPM-E5005");
+    }
+
+    let from_ts = 1_795_000_000u64 + 100 * 12;
+    let to_ts = 1_795_000_000u64 + 120 * 12;
+
+    // `Major 8`: Future timestamp beyond archive head MUST fail explicitly instead of clamping!
+    let future_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/analyze",
+            serde_json::json!({
+                "address": SYNTH_WALLET.to_checksum(None),
+                "chain": "base",
+                "from_unix_secs": 1_795_000_000u64 + 500 * 12,
+                "to_unix_secs": 1_795_000_000u64 + 600 * 12,
+                "interval": "interval:120",
+                "rpc_url": format!("http://127.0.0.1:{port}")
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(future_resp.status(), StatusCode::BAD_REQUEST);
+
+    // `Major 8`: Omitting `search_low_block`/`search_high_block` derives real archive bounds via
+    // `bracket_archive_block_range` instead of defaulting to `1..=1001`!
+    let resp = app
+        .oneshot(authed_post(
+            "/v1/analyze",
+            serde_json::json!({
+                "address": SYNTH_WALLET.to_checksum(None),
+                "chain": "base",
+                "from_unix_secs": from_ts,
+                "to_unix_secs": to_ts,
+                "interval": "interval:120",
+                "cost_basis_method": "fifo",
+                "base_currency": "USDC",
+                "rpc_url": format!("http://127.0.0.1:{port}")
+            }),
+        ))
+        .await
+        .unwrap();
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let analyzed: AnalyzeResponse = serde_json::from_slice(&read_body_bytes(resp).await).unwrap();
+    assert_eq!(analyzed.address, SYNTH_WALLET.to_checksum(None));
+    assert_eq!(analyzed.chain, "base");
+    assert_ne!(analyzed.export.series.len(), 0);
+    assert!(
+        analyzed
+            .reconciliation_csv
+            .starts_with("timestamp_utc,chain_id,block_number,block_hash,")
+    );
+    let parsed_recon: serde_json::Value =
+        serde_json::from_str(&analyzed.reconciliation_json).expect("valid JSON export");
+    assert_eq!(parsed_recon["schema_version"].as_str(), Some("1.0.0"));
+}
+
+#[tokio::test]
+async fn live_loopback_sse_last_event_id_replay_and_resync_required() {
+    let cfg = ApiConfig {
+        sse_buffer_capacity: 16,
+        sse_heartbeat_secs: 30,
+        ..test_api_config()
+    };
+    let state = build_test_state(cfg);
+    // Publish 20 events into a 16-slot ring buffer so seq 1..=4 are evicted and 5..=20 remain!
+    for i in 1u64..=20 {
+        let _ = state.publish_event(
+            "indexer.progress",
+            None,
+            None,
+            serde_json::json!({ "block": 24_891_000 + i }),
+        );
+    }
+
+    let (addr, shutdown) = spawn_ephemeral_server(state).await.expect("spawn server");
+    let client = reqwest::Client::new();
+
+    // 1. Unauthenticated SSE MUST fail closed with 401 (`New Major 1`)!
+    let unauth_resp = client
+        .get(format!("http://{addr}/v1/events?max_events=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Replay from Last-Event-ID: 17 -> MUST receive exact seq 18, 19, 20!
+    let resp = client
+        .get(format!("http://{addr}/v1/events?max_events=3"))
+        .header("X-HPM-Session", TEST_SESSION_TOKEN)
+        .header("Last-Event-ID", "17")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-accel-buffering")
+            .and_then(|v| v.to_str().ok()),
+        Some("no")
+    );
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("id: 18\n"), "missing seq 18 in:\n{body}");
+    assert!(body.contains("id: 19\n"), "missing seq 19 in:\n{body}");
+    assert!(body.contains("id: 20\n"), "missing seq 20 in:\n{body}");
+    assert!(!body.contains("id: 17\n"));
+
+    // 3. Evicted Last-Event-ID: 1 -> MUST emit `stream.resync_required` first!
+    let resync_resp = client
+        .get(format!("http://{addr}/v1/events?max_events=1"))
+        .header("X-HPM-Session", TEST_SESSION_TOKEN)
+        .header("Last-Event-ID", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resync_resp.status(), StatusCode::OK);
+    let resync_body = resync_resp.text().await.unwrap();
+    assert!(
+        resync_body.contains("event: stream.resync_required"),
+        "expected stream.resync_required on evicted cursor, got:\n{resync_body}"
+    );
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn live_loopback_websocket_ping_and_live_hcl_check() {
+    let state = build_test_state(test_api_config());
+    let (addr, shutdown) = spawn_ephemeral_server(state)
+        .await
+        .expect("spawn ws server");
+
+    // Low-entropy 16-byte base64 RFC 6455 test nonce (avoids Gitleaks generic-api-key false positive).
+    let test_ws_key = "AAAAAAAAAAAAAAAAAAAAAA==";
+
+    // 0. Session auth + CSWSH guard (`New Major 1`, `Minor 2`): unauthenticated upgrade MUST fail
+    //    with 401; authenticated upgrade with missing Origin OR disallowed browser Origin MUST be
+    //    rejected with 403 RFC 9457 HPM-E5005!
+    {
+        let client = reqwest::Client::new();
+        let unauth_resp = client
+            .get(format!("http://{addr}/v1/ws"))
+            .header("Origin", "http://localhost:3000")
+            .header("Upgrade", "websocket")
+            .header("Connection", "Upgrade")
+            .header("Sec-WebSocket-Key", test_ws_key)
+            .header("Sec-WebSocket-Version", "13")
+            .send()
+            .await
+            .expect("send unauth ws");
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        let missing_origin_resp = client
+            .get(format!("http://{addr}/v1/ws"))
+            .header("X-HPM-Session", TEST_SESSION_TOKEN)
+            .header("Upgrade", "websocket")
+            .header("Connection", "Upgrade")
+            .header("Sec-WebSocket-Key", test_ws_key)
+            .header("Sec-WebSocket-Version", "13")
+            .send()
+            .await
+            .expect("send ws without origin");
+        assert_eq!(missing_origin_resp.status(), StatusCode::FORBIDDEN);
+        let missing_prob: ProblemDetailsDto =
+            missing_origin_resp.json().await.expect("problem json");
+        assert_eq!(missing_prob.code, "HPM-E5005");
+
+        let evil_resp = client
+            .get(format!("http://{addr}/v1/ws"))
+            .header("X-HPM-Session", TEST_SESSION_TOKEN)
+            .header("Origin", "https://evil.example")
+            .header("Upgrade", "websocket")
+            .header("Connection", "Upgrade")
+            .header("Sec-WebSocket-Key", test_ws_key)
+            .header("Sec-WebSocket-Version", "13")
+            .send()
+            .await
+            .expect("send evil ws upgrade");
+        assert_eq!(evil_resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            evil_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some(PROBLEM_JSON_CONTENT_TYPE)
+        );
+        let evil_prob: ProblemDetailsDto = evil_resp.json().await.expect("problem json");
+        assert_eq!(evil_prob.code, "HPM-E5005");
+    }
+
+    // Allowed browser Origin (`http://localhost:3000`) + valid X-HPM-Session upgrades cleanly to 101!
+    let mut stream = TcpStream::connect(addr).await.expect("connect ws");
+    let handshake = format!(
+        "GET /v1/ws HTTP/1.1\r\nHost: {addr}\r\nX-HPM-Session: {TEST_SESSION_TOKEN}\r\nOrigin: http://localhost:3000\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {test_ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream.write_all(handshake.as_bytes()).await.unwrap();
+
+    // Read HTTP 101 upgrade response headers
+    let mut header_buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !header_buf.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).await.unwrap();
+        header_buf.push(byte[0]);
+    }
+    let resp_head = String::from_utf8_lossy(&header_buf);
+    assert!(
+        resp_head.starts_with("HTTP/1.1 101"),
+        "expected 101 Switching Protocols, got:\n{resp_head}"
+    );
+
+    // 1. Read initial server `connected` text frame
+    let hello_text = read_ws_text_frame(&mut stream).await;
+    let hello_json: serde_json::Value = serde_json::from_str(&hello_text).unwrap();
+    assert_eq!(hello_json["type"].as_str(), Some("connected"));
+
+    // 2. Send masked `{"op":"ping"}` text frame and assert `pong` reply
+    write_masked_ws_text_frame(&mut stream, r#"{"op":"ping"}"#).await;
+    let pong_text = read_ws_text_frame(&mut stream).await;
+    let pong_json: serde_json::Value = serde_json::from_str(&pong_text).unwrap();
+    assert_eq!(pong_json["type"].as_str(), Some("pong"));
+
+    // 3. Send masked `check_hcl` command and verify structured `check_result`
+    let cmd = serde_json::json!({
+        "op": "check_hcl",
+        "path": "ws_live.hcl",
+        "source": "position \"bad\" { unknown_field = 1 }"
+    })
+    .to_string();
+    write_masked_ws_text_frame(&mut stream, &cmd).await;
+    let check_text = read_ws_text_frame(&mut stream).await;
+    let check_json: serde_json::Value = serde_json::from_str(&check_text).unwrap();
+    assert_eq!(check_json["type"].as_str(), Some("check_result"));
+    assert_eq!(check_json["result"]["success"].as_bool(), Some(false));
+    assert!(
+        check_json["result"]["diagnostics"]["error_count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn otlp_http_json_exporter_emits_w3c_spans_when_configured() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(4);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let srv = thread::spawn(move || {
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut buf = vec![0u8; 32_768];
+            let Ok(n) = stream.read(&mut buf) else {
+                continue;
+            };
+            let raw = String::from_utf8_lossy(&buf[..n]);
+            if let Some(body) = raw.split("\r\n\r\n").nth(1) {
+                let _ = tx.blocking_send(String::from(body));
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            );
+        }
+    });
+
+    let cfg = ApiConfig {
+        otlp_endpoint: Some(format!("http://127.0.0.1:{port}")),
+        ..ApiConfig::default()
+    };
+    let state = build_test_state(cfg);
+    assert!(state.otlp().is_enabled());
+    let app = build_router(state);
+
+    let trace_id = "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb";
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/sagas/0x4242424242424242424242424242424242424242424242424242424242424242?api_key=supersecret")
+                .header(
+                    TRACEPARENT_HEADER,
+                    format!("00-{trace_id}-1111222233334444-01"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let received = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("timed out waiting for OTLP span export")
+        .expect("OTLP body received");
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+
+    let otlp: serde_json::Value = serde_json::from_str(&received).expect("valid OTLP JSON");
+    let span = &otlp["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+    assert_eq!(span["traceId"].as_str(), Some(trace_id));
+    // `Major 2`: OTLP span MUST record Axum MatchedPath template — NEVER raw dynamic IDs or query strings!
+    assert_eq!(span["name"].as_str(), Some("GET /v1/sagas/{saga_id}"));
+    assert!(
+        !received.contains("supersecret") && !received.contains("0x42424242"),
+        "OTLP telemetry MUST NEVER record query parameters or dynamic path segments: {received}"
+    );
+}
+
+#[tokio::test]
+async fn session_auth_middleware_protects_all_mutating_routes_and_review_latest() {
+    let state = build_test_state(test_api_config());
+    let app = build_router(state);
+
+    for (method, uri) in [
+        (Method::POST, "/v1/compile"),
+        (Method::POST, "/v1/plan"),
+        (Method::POST, "/v1/simulate"),
+        (Method::POST, "/v1/diff"),
+        (Method::POST, "/v1/execute"),
+        (Method::POST, "/v1/analyze"),
+        (Method::GET, "/v1/review/latest"),
+        (Method::GET, "/v1/events"),
+        (Method::GET, "/v1/ws"),
+    ] {
+        // Missing header -> 401 RFC 9457
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.clone())
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            missing.status(),
+            StatusCode::UNAUTHORIZED,
+            "missing X-HPM-Session MUST return 401 on {method} {uri}"
+        );
+        let prob: ProblemDetailsDto =
+            serde_json::from_slice(&read_body_bytes(missing).await).unwrap();
+        assert_eq!(prob.code, "HPM-E5005");
+
+        // Wrong token -> 401 RFC 9457
+        let wrong = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.clone())
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(SESSION_HEADER, "wrong-token-value")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            wrong.status(),
+            StatusCode::UNAUTHORIZED,
+            "invalid X-HPM-Session MUST return 401 on {method} {uri}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_fork_simulation_with_verified_guard_enables_execute_session_isolation_and_tier2_suffix()
+ {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let mc3_addr_lower = format!("{CANONICAL_MULTICALL3:#x}").to_ascii_lowercase();
+    let weth_addr_lower = format!("{BASE_WETH:#x}").to_ascii_lowercase();
+    let guard_addr_lower = format!("{TEST_LIVE_GUARD:#x}").to_ascii_lowercase();
+    let sender_addr_lower = format!("{SYNTH_WALLET:#x}").to_ascii_lowercase();
+    let bad_guard_addr = address!("0x9a41e8c3f205b6d1748e2c9a3f15b7084d2e6a19");
+    let bad_guard_lower = format!("{bad_guard_addr:#x}").to_ascii_lowercase();
+
+    let srv = thread::spawn(move || {
+        let block_num: u64 = 54_218_400;
+        let block_ts: u64 = 1_795_876_200;
+        let block_hash = format!(
+            "{:#x}",
+            B256::from_slice(blake3::hash(b"live.fork.test.block.54218400").as_bytes())
+        );
+        let parent_hash = format!(
+            "{:#x}",
+            B256::from_slice(blake3::hash(b"live.fork.test.block.54218399").as_bytes())
+        );
+        let state_root = format!(
+            "{:#x}",
+            B256::from_slice(blake3::hash(b"live.fork.test.state.54218400").as_bytes())
+        );
+        let mix_hash = format!(
+            "{:#x}",
+            B256::from_slice(blake3::hash(b"live.fork.test.mix.54218400").as_bytes())
+        );
+
+        let handle_rpc = |req_v: &serde_json::Value| -> serde_json::Value {
+            let id = req_v
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!(1));
+            let method = req_v
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let result = match method {
+                "eth_getBlockByNumber" | "eth_getBlockByHash" => serde_json::json!({
+                    "number": format!("{block_num:#x}"),
+                    "hash": block_hash,
+                    "parentHash": parent_hash,
+                    "nonce": "0x0000000000000000",
+                    "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                    "logsBloom": format!("0x{}", "00".repeat(256)),
+                    "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "stateRoot": state_root,
+                    "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "miner": "0x4200000000000000000000000000000000000011",
+                    "mixHash": mix_hash,
+                    "difficulty": "0x0",
+                    "extraData": "0x",
+                    "gasLimit": "0x1c9c380",
+                    "gasUsed": "0x5208",
+                    "timestamp": format!("{block_ts:#x}"),
+                    "baseFeePerGas": "0x3b9aca00",
+                    "excessBlobGas": "0x0",
+                    "transactions": [],
+                    "uncles": []
+                }),
+                "eth_getTransactionCount" => {
+                    let addr = req_v["params"][0]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if addr == sender_addr_lower {
+                        serde_json::json!("0x7")
+                    } else if addr == mc3_addr_lower
+                        || addr == weth_addr_lower
+                        || addr == guard_addr_lower
+                    {
+                        serde_json::json!("0x1")
+                    } else {
+                        serde_json::json!("0x0")
+                    }
+                }
+                "eth_getBalance" => {
+                    let addr = req_v["params"][0]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if addr == sender_addr_lower {
+                        // 100 ETH
+                        serde_json::json!("0x56bc75e2d63100000")
+                    } else {
+                        serde_json::json!("0x0")
+                    }
+                }
+                "eth_getCode" => {
+                    let addr = req_v["params"][0]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if addr == mc3_addr_lower {
+                        serde_json::json!(format!("0x{TEST_MULTICALL3_RUNTIME_HEX}"))
+                    } else if addr == weth_addr_lower {
+                        serde_json::json!(format!("0x{TEST_WETH9_RUNTIME_HEX}"))
+                    } else if addr == guard_addr_lower {
+                        serde_json::json!(format!("0x{TEST_CANONICAL_GUARD_RUNTIME_HEX}"))
+                    } else if addr == bad_guard_lower {
+                        serde_json::json!("0x60006000fd")
+                    } else {
+                        serde_json::json!("0x")
+                    }
+                }
+                "eth_call" => {
+                    // Mock Multicall3.aggregate3 -> AaveV3Oracle.getAssetPrice for Base WETH ($3,200)
+                    // and Base USDC ($1.00) so `fetch_canonical_block_pricing` resolves real oracle prices!
+                    let tx_obj = &req_v["params"][0];
+                    let to = tx_obj["to"].as_str().unwrap_or("").to_ascii_lowercase();
+                    let data_hex = tx_obj["input"]
+                        .as_str()
+                        .or_else(|| tx_obj["data"].as_str())
+                        .unwrap_or("0x");
+                    let raw = hex::decode(data_hex.trim_start_matches("0x")).unwrap_or_default();
+                    if to == mc3_addr_lower
+                        && raw.len() >= 4
+                        && raw[..4] == [0x82, 0xad, 0x56, 0xcb]
+                    {
+                        let out =
+                            mock_multicall3_aggregate3_with_calldata(&raw, |_target, inner| {
+                                if inner.len() >= 36 && inner[..4] == [0xb3, 0x59, 0x6f, 0x07] {
+                                    let token_hex = format!("0x{}", hex::encode(&inner[16..36]));
+                                    if token_hex.eq_ignore_ascii_case(&weth_addr_lower) {
+                                        return (
+                                            true,
+                                            U256::from(320_000_000_000u64).to_be_bytes(),
+                                        );
+                                    }
+                                    if token_hex.eq_ignore_ascii_case(
+                                        "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+                                    ) {
+                                        return (true, U256::from(100_000_000u64).to_be_bytes());
+                                    }
+                                }
+                                (false, [0u8; 32])
+                            });
+                        serde_json::json!(format!("0x{}", hex::encode(out)))
+                    } else {
+                        serde_json::json!("0x")
+                    }
+                }
+                "eth_getStorageAt" => serde_json::json!(
+                    "0x0000000000000000000000000000000000000000000000000000000000000000"
+                ),
+                _ => serde_json::json!(null),
+            };
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            })
+        };
+
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let Some(body_bytes) = read_http_request_body(&mut stream) else {
+                continue;
+            };
+            let req_v: serde_json::Value =
+                serde_json::from_slice(&body_bytes).unwrap_or(serde_json::Value::Null);
+            let resp_v = match req_v {
+                serde_json::Value::Array(items) => {
+                    serde_json::Value::Array(items.iter().map(handle_rpc).collect())
+                }
+                single => handle_rpc(&single),
+            };
+            let resp_body = resp_v.to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(http.as_bytes());
+        }
+    });
+
+    let cfg = ApiConfig {
+        rpc_override_policy: RpcOverridePolicy::AllowLoopbackOverride,
+        ..test_api_config()
+    };
+    let state = build_test_state(cfg);
+    // Pin server clock right inside the live fork header window so SimulationCertificate is unexpired.
+    state.set_clock_override_for_testing(Some(1_795_876_210));
+    let hcl = valid_4layer_strategy_hcl(state.protocol_modules());
+    let app = build_router(state.share());
+    let rpc_url = format!("http://127.0.0.1:{port}");
+
+    // 1. Fail-closed on 0-call strategies (`Blocker 1`):
+    let zero_call_hcl = r#"workspace "no_calls" {
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  base_currency   = asset.usdc_base
+}
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}
+position "idle_usdc" {
+  chain            = "base"
+  receipt_standard = "erc20"
+  receipt_asset    = asset.usdc_base
+  base_currency    = asset.usdc_base
+  layer_kind       = "funding_root"
+}
+"#;
+    let zero_call_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({ "source": zero_call_hcl, "chain": "base", "rpc_url": rpc_url }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(zero_call_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 2. Fail-closed on explicit unsupported backend override (`Blocker 1`):
+    let bad_backend_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({ "source": hcl, "chain": "base", "backend": "weiroll" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bad_backend_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Fail-closed on explicit guard_address whose onchain codehash does not match canonical guard (`FC-10`):
+    let bad_guard_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "source": hcl,
+                "chain": "base",
+                "rpc_url": rpc_url,
+                "guard_address": bad_guard_addr.to_checksum(None)
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bad_guard_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let bad_guard_prob: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(bad_guard_resp).await).unwrap();
+    assert_eq!(bad_guard_prob.code, "HPM-E3031");
+
+    // 4. Real live-fork REVM 42 simulation with canonical onchain HpmPostConditionGuard!
+    let live_sim_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "source": hcl,
+                "chain": "base",
+                "rpc_url": rpc_url,
+                "guard_address": TEST_LIVE_GUARD.to_checksum(None),
+                "validity_secs": 300
+            }),
+        ))
+        .await
+        .unwrap();
+    let live_status = live_sim_resp.status();
+    let live_body = read_body_bytes(live_sim_resp).await;
+    assert_eq!(
+        live_status,
+        StatusCode::OK,
+        "live fork POST /v1/simulate failed: {}",
+        String::from_utf8_lossy(&live_body)
+    );
+    let live_sim: SimulateResponse = serde_json::from_slice(&live_body).unwrap();
+    assert_eq!(live_sim.simulation_mode, "live_fork");
+    assert!(live_sim.guard_verified_onchain);
+    assert!(live_sim.can_approve);
+    assert!(live_sim.signable);
+    assert!(live_sim.report.success);
+    // `#436` Major 2 & `#442` B1: DualValuation MUST come directly from real REVM execution (never
+    // overwritten with fabricated `1e18` mark or fake `1/300` slippage, AND when realizable unwind
+    // proceeds were not observed, `unwind_outcome` MUST be `"incomplete"` and `swap_realizable_base`
+    // MUST be `None` — NEVER copying `onchain_mark_base` into `swap_realizable_base`!).
+    assert_eq!(live_sim.dual_valuation, live_sim.report.dual_valuation);
+    assert_eq!(live_sim.dual_valuation.unwind_outcome, "incomplete");
+    assert_eq!(live_sim.dual_valuation.swap_realizable_base, None);
+    assert_eq!(live_sim.dual_valuation.status, "incomplete");
+    assert_eq!(live_sim.dual_valuation.completeness, "partial");
+    assert_eq!(
+        live_sim.dual_valuation.friction_breakdown.slippage_base,
+        "0"
+    );
+    assert_eq!(
+        live_sim.claim_graph.gross_mark_base,
+        live_sim
+            .dual_valuation
+            .onchain_mark_base
+            .as_deref()
+            .unwrap_or("0")
+    );
+    let cert = live_sim
+        .certificate
+        .clone()
+        .expect("live_fork authenticated SimulationCertificate");
+
+    // 5. Session isolation on GET /v1/review/latest (`Major 1`):
+    //    Session A sees `status: "ready", signable: true`, while Session B sees `status: "empty"`!
+    let review_a = app
+        .clone()
+        .oneshot(authed_get_with_session(
+            "/v1/review/latest",
+            TEST_SESSION_TOKEN,
+        ))
+        .await
+        .unwrap();
+    let review_a_json: serde_json::Value =
+        serde_json::from_slice(&read_body_bytes(review_a).await).unwrap();
+    assert_eq!(review_a_json["status"].as_str(), Some("ready"));
+    assert_eq!(review_a_json["signable"].as_bool(), Some(true));
+    assert_eq!(
+        review_a_json["guard_verified_onchain"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(review_a_json["simulation_mode"].as_str(), Some("live_fork"));
+
+    let review_b = app
+        .clone()
+        .oneshot(authed_get_with_session(
+            "/v1/review/latest",
+            TEST_SESSION_TOKEN_B,
+        ))
+        .await
+        .unwrap();
+    let other_session_review_json: serde_json::Value =
+        serde_json::from_slice(&read_body_bytes(review_b).await).unwrap();
+    assert_eq!(other_session_review_json["status"].as_str(), Some("empty"));
+
+    // 6. Cross-session POST /v1/execute MUST fail with 404 Not Found (`New Major 1`: executions
+    //    are strictly partitioned by `(session_key, execution_id)`, zero cross-session existence leak)!
+    let cross_session_exec = app
+        .clone()
+        .oneshot(authed_post_with_session(
+            "/v1/execute",
+            TEST_SESSION_TOKEN_B,
+            serde_json::json!({
+                "execution_id": live_sim.execution_id,
+                "approval_digest": live_sim.approval_digest,
+                "certificate": cert
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cross_session_exec.status(), StatusCode::NOT_FOUND);
+
+    // 7. Owning Session A POST /v1/execute succeeds with verified unsigned EIP-1559 payload!
+    let exec_ok = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/execute",
+            serde_json::json!({
+                "execution_id": live_sim.execution_id,
+                "approval_digest": live_sim.approval_digest,
+                "certificate": cert
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(exec_ok.status(), StatusCode::OK);
+    let unsigned: ExecuteUnsignedResponse =
+        serde_json::from_slice(&read_body_bytes(exec_ok).await).unwrap();
+    assert!(unsigned.verification.verified_binding);
+    assert_eq!(
+        unsigned.verification.custody_mode,
+        "unsigned_client_side_only"
+    );
+    assert_eq!(unsigned.unsigned_transactions.len(), 1);
+    assert_eq!(unsigned.unsigned_transactions[0].chain_id, 8453);
+    assert_eq!(unsigned.unsigned_transactions[0].nonce, 7);
+    assert_eq!(
+        unsigned.unsigned_transactions[0].to,
+        CANONICAL_MULTICALL3.to_checksum(None)
+    );
+
+    // 8. `N-B1` Tier-2 6-hex digest confirmation suffix enforcement (`#429 §1`):
+    let session_a_key = hpm_api::AuthenticatedSession::from_token(TEST_SESSION_TOKEN).session_key;
+    let cached = state
+        .get_execution(session_a_key.as_str(), live_sim.execution_id.as_str())
+        .expect("cached live execution");
+    state.cache_execution(
+        session_a_key.as_str(),
+        live_sim.execution_id.as_str(),
+        hpm_api::CachedExecution {
+            execution_id: cached.execution_id.clone(),
+            approval_digest: cached.approval_digest.clone(),
+            approval_digest_suffix: cached.approval_digest_suffix.clone(),
+            confirmation_tier: String::from("tier_2_caution_digest"),
+            simulation_mode: cached.simulation_mode.clone(),
+            guard_verified_onchain: cached.guard_verified_onchain,
+            session_key: cached.session_key.clone(),
+            certificate: cached.certificate.clone(),
+            can_approve: cached.can_approve,
+            unsigned_txs: cached.unsigned_txs.clone(),
+        },
+    );
+    // Missing suffix -> HTTP 400 HPM-E8010
+    let missing_suffix = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/execute",
+            serde_json::json!({
+                "execution_id": live_sim.execution_id,
+                "approval_digest": live_sim.approval_digest,
+                "certificate": cert
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing_suffix.status(), StatusCode::BAD_REQUEST);
+    let ms_prob: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(missing_suffix).await).unwrap();
+    assert_eq!(ms_prob.code, "HPM-E8010");
+
+    // Wrong suffix -> HTTP 400 HPM-E8010
+    let wrong_suffix = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/execute",
+            serde_json::json!({
+                "execution_id": live_sim.execution_id,
+                "approval_digest": live_sim.approval_digest,
+                "certificate": cert,
+                "digest_confirmation_suffix": "zzzzzz"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(wrong_suffix.status(), StatusCode::BAD_REQUEST);
+
+    // Exact 6-hex suffix -> HTTP 200 OK!
+    let exact_suffix = app
+        .oneshot(authed_post(
+            "/v1/execute",
+            serde_json::json!({
+                "execution_id": live_sim.execution_id,
+                "approval_digest": live_sim.approval_digest,
+                "certificate": cert,
+                "digest_confirmation_suffix": live_sim.approval_digest_suffix
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(exact_suffix.status(), StatusCode::OK);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+}
+
+#[tokio::test]
+async fn post_analyze_emits_real_open_tax_lots_after_opening_holding_and_partial_disposal() {
+    const USDC_BASE_LOWER: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+    const TRANSFER_TOPIC0: &str =
+        "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let owner_topic = format!(
+        "0x000000000000000000000000{}",
+        format!("{SYNTH_WALLET:#x}").trim_start_matches("0x")
+    )
+    .to_ascii_lowercase();
+    let peer_topic = "0x0000000000000000000000009a41e8c3f205b6d1748e2c9a3f15b7084d2e6a19";
+
+    let srv = thread::spawn(move || {
+        let block_json = |block_num: u64| -> serde_json::Value {
+            let ts = 1_795_000_000u64.saturating_add(block_num.saturating_mul(12));
+            let tag = u8::try_from((block_num % 250).saturating_add(1)).unwrap_or(1);
+            serde_json::json!({
+                "number": format!("{block_num:#x}"),
+                "hash": format!("{:#x}", B256::repeat_byte(tag)),
+                "parentHash": format!("{:#x}", B256::repeat_byte(tag.saturating_sub(1))),
+                "nonce": "0x0000000000000000",
+                "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                "logsBloom": format!("0x{}", "00".repeat(256)),
+                "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                "stateRoot": format!("{:#x}", B256::repeat_byte(0x88)),
+                "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                "miner": "0x0000000000000000000000000000000000000000",
+                "mixHash": format!("{:#x}", B256::repeat_byte(0x77)),
+                "difficulty": "0x0",
+                "extraData": "0x",
+                "gasLimit": "0x1c9c380",
+                "gasUsed": "0x5208",
+                "timestamp": format!("{ts:#x}"),
+                "baseFeePerGas": "0x3b9aca00",
+                "transactions": [],
+                "uncles": []
+            })
+        };
+
+        let handle_rpc = |req_v: &serde_json::Value| -> serde_json::Value {
+            let id = req_v
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!(1));
+            let method = req_v
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let result = match method {
+                "eth_getBlockByNumber" => {
+                    let block_param = req_v["params"][0].as_str().unwrap_or("0x64");
+                    let block_num = if block_param == "latest" {
+                        130u64
+                    } else {
+                        u64::from_str_radix(block_param.strip_prefix("0x").unwrap_or("64"), 16)
+                            .unwrap_or(100)
+                    };
+                    block_json(block_num)
+                }
+                "eth_getBlockByHash" => {
+                    let hash_str = req_v["params"][0].as_str().unwrap_or("");
+                    let tag = u8::from_str_radix(
+                        hash_str
+                            .strip_prefix("0x")
+                            .and_then(|s| s.get(0..2))
+                            .unwrap_or("65"),
+                        16,
+                    )
+                    .unwrap_or(101);
+                    let block_num = u64::from(tag.saturating_sub(1));
+                    block_json(block_num)
+                }
+                "eth_getBalance" => serde_json::json!("0x0"),
+                "eth_call" => {
+                    let to = req_v["params"][0]["to"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let data = req_v["params"][0]["input"]
+                        .as_str()
+                        .or_else(|| req_v["params"][0]["data"].as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let blk_ref = &req_v["params"][1];
+                    let is_after_withdrawal = blk_ref
+                        .as_str()
+                        .and_then(|s| u64::from_str_radix(s.strip_prefix("0x")?, 16).ok())
+                        .or_else(|| {
+                            blk_ref["blockHash"]
+                                .as_str()
+                                .and_then(|h| {
+                                    u8::from_str_radix(h.strip_prefix("0x")?.get(0..2)?, 16).ok()
+                                })
+                                .map(|tag| u64::from(tag.saturating_sub(1)))
+                        })
+                        .is_some_and(|n| n >= 110);
+                    let usdc_bal: u64 = if is_after_withdrawal {
+                        40_000_000_000
+                    } else {
+                        50_000_000_000
+                    };
+                    if to == format!("{CANONICAL_MULTICALL3:#x}").to_ascii_lowercase()
+                        && data.starts_with("0x82ad56cb")
+                    {
+                        let raw = hex::decode(data.trim_start_matches("0x")).unwrap_or_default();
+                        let encoded = mock_multicall3_aggregate3(&raw, |target_hex, sel| {
+                            if target_hex == USDC_BASE_LOWER && sel == [0x70, 0xa0, 0x82, 0x31] {
+                                (true, U256::from(usdc_bal).to_be_bytes::<32>())
+                            } else {
+                                (true, [0u8; 32])
+                            }
+                        });
+                        serde_json::json!(format!("0x{}", hex::encode(encoded)))
+                    } else if to == USDC_BASE_LOWER && data.starts_with("0x70a08231") {
+                        serde_json::json!(format!("0x{usdc_bal:064x}"))
+                    } else {
+                        serde_json::json!(format!("0x{:064x}", 0u64))
+                    }
+                }
+                "eth_getLogs" => {
+                    let filter = &req_v["params"][0];
+                    let topic_matches = |v: &serde_json::Value, target: &str| -> bool {
+                        if let Some(s) = v.as_str() {
+                            return s.eq_ignore_ascii_case(target);
+                        }
+                        v.as_array().is_some_and(|arr| {
+                            arr.iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .any(|s| s.eq_ignore_ascii_case(target))
+                        })
+                    };
+                    let from_blk = filter["fromBlock"]
+                        .as_str()
+                        .and_then(|s| u64::from_str_radix(s.strip_prefix("0x")?, 16).ok())
+                        .unwrap_or(0);
+                    let to_blk = filter["toBlock"]
+                        .as_str()
+                        .and_then(|s| u64::from_str_radix(s.strip_prefix("0x")?, 16).ok())
+                        .unwrap_or(0);
+                    // Emit ONE 10,000 USDC outgoing ERC-20 Transfer at block 110 (`0x6e`)
+                    if topic_matches(&filter["topics"][0], TRANSFER_TOPIC0)
+                        && topic_matches(&filter["topics"][1], &owner_topic)
+                        && from_blk <= 110
+                        && to_blk >= 110
+                    {
+                        let tag110: u8 = 111;
+                        serde_json::json!([{
+                            "address": USDC_BASE_LOWER,
+                            "topics": [TRANSFER_TOPIC0, owner_topic, peer_topic],
+                            "data": format!("0x{:064x}", 10_000_000_000u64),
+                            "blockNumber": "0x6e",
+                            "blockHash": format!("{:#x}", B256::repeat_byte(tag110)),
+                            "transactionHash": format!("{:#x}", B256::repeat_byte(0x5a)),
+                            "transactionIndex": "0x0",
+                            "logIndex": "0x0",
+                            "removed": false
+                        }])
+                    } else {
+                        serde_json::json!([])
+                    }
+                }
+                _ => serde_json::json!(null),
+            };
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result })
+        };
+
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let Some(body_bytes) = read_http_request_body(&mut stream) else {
+                continue;
+            };
+            let req_v: serde_json::Value =
+                serde_json::from_slice(&body_bytes).unwrap_or(serde_json::Value::Null);
+            let resp_v = match req_v {
+                serde_json::Value::Array(items) => {
+                    serde_json::Value::Array(items.iter().map(handle_rpc).collect())
+                }
+                single => handle_rpc(&single),
+            };
+            let resp_body = resp_v.to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(http.as_bytes());
+        }
+    });
+
+    let cfg = ApiConfig {
+        rpc_override_policy: RpcOverridePolicy::AllowLoopbackOverride,
+        ..test_api_config()
+    };
+    let app = build_router(build_test_state(cfg));
+    let from_ts = 1_795_000_000u64 + 100 * 12;
+    let to_ts = 1_795_000_000u64 + 120 * 12;
+
+    let resp = app
+        .oneshot(authed_post(
+            "/v1/analyze",
+            serde_json::json!({
+                "address": SYNTH_WALLET.to_checksum(None),
+                "chain": "base",
+                "from_unix_secs": from_ts,
+                "to_unix_secs": to_ts,
+                "search_low_block": 95,
+                "search_high_block": 125,
+                "interval": "interval:120",
+                "cost_basis_method": "fifo",
+                "base_currency": "USDC",
+                "rpc_url": format!("http://127.0.0.1:{port}")
+            }),
+        ))
+        .await
+        .unwrap();
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+
+    let status = resp.status();
+    let body = read_body_bytes(resp).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "POST /v1/analyze failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let analyzed: AnalyzeResponse = serde_json::from_slice(&body).unwrap();
+    // `#436` Major 1: MUST expose real open TaxLot relieved by partial disposal (NOT journal events
+    // with "0" opening quantities or negative disposal rows!).
+    assert_eq!(
+        analyzed.lots.len(),
+        1,
+        "expected exactly 1 relieved open FIFO tax lot, got {:?}",
+        analyzed.lots
+    );
+    let lot = &analyzed.lots[0];
+    assert_eq!(lot.asset, "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    assert_eq!(lot.original_quantity_raw, "50000000000");
+    assert_eq!(lot.remaining_quantity_raw, "40000000000");
+    assert_eq!(lot.cost_basis_base_raw, "40000000000");
+    assert!(!lot.original_quantity_raw.starts_with('-'));
+    assert!(!lot.remaining_quantity_raw.starts_with('-'));
+    assert!(!lot.cost_basis_base_raw.starts_with('-'));
+}
+
+#[tokio::test]
+async fn post_simulate_zero_msg_value_erc20_call_does_not_fabricate_1e18_mark() {
+    let state = build_test_state(test_api_config());
+    let weth_sha = state
+        .protocol_modules()
+        .module_sha256("protocols/weth/protocol.hcl")
+        .expect("weth sha");
+    let owner = SYNTH_WALLET.to_checksum(None);
+    // 0-msg.value ERC-20 `withdraw(0)` on canonical Base WETH9
+    let zero_value_hcl = format!(
+        r#"workspace "zero_value_erc20" {{
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  base_currency   = asset.weth_base
+  owner           = "{owner}"
+}}
+
+module "weth" {{
+  source  = "protocols/weth/protocol.hcl"
+  version = "1.0.0"
+  sha256  = "sha256:{weth_sha}"
+}}
+
+asset "weth_base" {{
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  decimals = 18
+}}
+
+use "unwrap_zero" {{
+  template = "weth.unwrap_base"
+  params = {{
+    amount = 0
+  }}
+}}
+"#
+    );
+    let app = build_router(state);
+    let resp = app
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({ "source": zero_value_hcl, "chain": "base", "validity_secs": 120 }),
+        ))
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body = read_body_bytes(resp).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "POST /v1/simulate failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let sim: SimulateResponse = serde_json::from_slice(&body).unwrap();
+    // `#436` Major 2: Zero fabricated `1e18` mark or fake `1/300` spread!
+    assert_eq!(sim.dual_valuation, sim.report.dual_valuation);
+    assert_ne!(
+        sim.dual_valuation.onchain_mark_base.as_deref(),
+        Some("1000000000000000000"),
+        "POST /v1/simulate MUST NOT fabricate a synthetic 1e18 mark on 0-value ERC-20 calls"
+    );
+    assert_ne!(
+        sim.claim_graph.gross_mark_base.as_str(),
+        "1000000000000000000"
+    );
+    assert_eq!(sim.dual_valuation.friction_breakdown.slippage_base, "0");
+    assert_eq!(sim.dual_valuation.swap_realizable_base, None);
+}
+
+fn valid_zero_balance_weth_hcl(protocols: &ProtocolModuleRegistry) -> String {
+    let weth_sha = &protocols
+        .entries()
+        .get("protocols/weth/protocol.hcl")
+        .expect("weth module")
+        .sha256;
+    let owner = SYNTH_WALLET.to_checksum(None);
+    format!(
+        r#"
+workspace "zero_balance_preview" {{
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  base_currency   = asset.weth_base
+  owner           = "{owner}"
+}}
+
+module "weth" {{
+  source  = "protocols/weth/protocol.hcl"
+  version = "1.0.0"
+  sha256  = "sha256:{weth_sha}"
+}}
+
+asset "weth_base" {{
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  decimals = 18
+}}
+
+use "wrap_zero" {{
+  template = "weth.wrap_base"
+  params = {{
+    amount = 0
+  }}
+}}
+"#
+    )
+}
+
+#[tokio::test]
+async fn m8_analyze_defaults_to_chain_canonical_usdc_rejects_future_end_ts_and_bounds_discovery() {
+    const MAINNET_USDC_STR: &str = "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
+    const HEAD_BLOCK: u64 = 21_500_000;
+    const HEAD_TS: u64 = 1_795_876_200; // 12s blocks on Mainnet
+    const START_BLOCK: u64 = 21_499_900; // ts = HEAD_TS - 1200
+    const END_BLOCK: u64 = 21_499_950; // ts = HEAD_TS - 600
+    const FROM_TS: u64 = HEAD_TS - 1_200;
+    const TO_TS: u64 = HEAD_TS - 600;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let recorded_log_ranges = Arc::new(parking_lot::Mutex::new(Vec::<(u64, u64)>::new()));
+    let recorded_log_ranges_srv = Arc::clone(&recorded_log_ranges);
+
+    let srv = thread::spawn(move || {
+        let make_block = |num: u64| -> serde_json::Value {
+            let clamped = num.min(HEAD_BLOCK);
+            let ts = HEAD_TS.saturating_sub(HEAD_BLOCK.saturating_sub(clamped).saturating_mul(12));
+            let h = format!(
+                "{:#x}",
+                B256::from_slice(
+                    blake3::hash(format!("m8.eth.blk.{clamped}").as_bytes()).as_bytes()
+                )
+            );
+            let ph = format!(
+                "{:#x}",
+                B256::from_slice(
+                    blake3::hash(format!("m8.eth.blk.{}", clamped.saturating_sub(1)).as_bytes())
+                        .as_bytes()
+                )
+            );
+            let sr = format!(
+                "{:#x}",
+                B256::from_slice(
+                    blake3::hash(format!("m8.eth.sr.{clamped}").as_bytes()).as_bytes()
+                )
+            );
+            serde_json::json!({
+                "number": format!("{clamped:#x}"),
+                "hash": h,
+                "parentHash": ph,
+                "nonce": "0x0000000000000000",
+                "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                "logsBloom": format!("0x{}", "00".repeat(256)),
+                "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                "stateRoot": sr,
+                "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                "miner": "0x0000000000000000000000000000000000000000",
+                "mixHash": sr,
+                "difficulty": "0x0",
+                "extraData": "0x",
+                "gasLimit": "0x1c9c380",
+                "gasUsed": "0x5208",
+                "timestamp": format!("{ts:#x}"),
+                "baseFeePerGas": "0x3b9aca00",
+                "excessBlobGas": "0x0",
+                "transactions": [],
+                "uncles": []
+            })
+        };
+
+        let handle_rpc = |req_v: &serde_json::Value| -> serde_json::Value {
+            let id = req_v
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!(1));
+            let method = req_v
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let result = match method {
+                "eth_getBlockByNumber" => {
+                    let tag = req_v["params"][0].as_str().unwrap_or("latest");
+                    let n = if tag == "latest" {
+                        HEAD_BLOCK
+                    } else {
+                        u64::from_str_radix(tag.trim_start_matches("0x"), 16).unwrap_or(HEAD_BLOCK)
+                    };
+                    make_block(n)
+                }
+                "eth_getLogs" => {
+                    let filter = &req_v["params"][0];
+                    let fb = filter["fromBlock"]
+                        .as_str()
+                        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                        .unwrap_or(0);
+                    let tb = filter["toBlock"]
+                        .as_str()
+                        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                        .unwrap_or(0);
+                    recorded_log_ranges_srv.lock().push((fb, tb));
+                    serde_json::json!([])
+                }
+                "eth_getBalance" => serde_json::json!("0x0"),
+                "eth_call" => {
+                    let tx_obj = &req_v["params"][0];
+                    let data_hex = tx_obj["input"]
+                        .as_str()
+                        .or_else(|| tx_obj["data"].as_str())
+                        .unwrap_or("0x");
+                    let raw = hex::decode(data_hex.trim_start_matches("0x")).unwrap_or_default();
+                    if raw.len() >= 4 && raw[..4] == [0x82, 0xad, 0x56, 0xcb] {
+                        let out = mock_multicall3_aggregate3(&raw, |_t, _sel| (true, [0u8; 32]));
+                        serde_json::json!(format!("0x{}", hex::encode(out)))
+                    } else {
+                        serde_json::json!("0x")
+                    }
+                }
+                _ => serde_json::json!(null),
+            };
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result })
+        };
+
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let Some(body_bytes) = read_http_request_body(&mut stream) else {
+                continue;
+            };
+            let req_v: serde_json::Value =
+                serde_json::from_slice(&body_bytes).unwrap_or(serde_json::Value::Null);
+            let resp_v = match req_v {
+                serde_json::Value::Array(items) => {
+                    serde_json::Value::Array(items.iter().map(handle_rpc).collect())
+                }
+                single => handle_rpc(&single),
+            };
+            let resp_body = resp_v.to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(http.as_bytes());
+        }
+    });
+
+    let cfg = ApiConfig {
+        rpc_override_policy: RpcOverridePolicy::AllowLoopbackOverride,
+        ..test_api_config()
+    };
+    let state = build_test_state(cfg);
+    let app = build_router(state);
+    let rpc_url = format!("http://127.0.0.1:{port}");
+
+    // 1. Future `to_unix_secs > head.timestamp` MUST fail closed with HTTP 400 E1003!
+    let future_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/analyze",
+            serde_json::json!({
+                "address": SYNTH_WALLET.to_checksum(None),
+                "chain": "mainnet",
+                "from_unix_secs": FROM_TS,
+                "to_unix_secs": HEAD_TS + 600,
+                "interval": "interval:300",
+                "rpc_url": rpc_url
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(future_resp.status(), StatusCode::BAD_REQUEST);
+    let future_prob: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(future_resp).await).unwrap();
+    assert_eq!(future_prob.code, "HPM-E1003");
+    assert!(
+        future_prob
+            .detail
+            .contains("exceeds chain head block timestamp"),
+        "expected fail-closed future end timestamp message, got: {}",
+        future_prob.detail
+    );
+
+    // 1b. Explicit `search_high_block > head.number` MUST fail closed immediately with HTTP 400 E1003
+    //     (NEVER falling through to missing-block 422 HPM-E6002!).
+    let ahead_block_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/analyze",
+            serde_json::json!({
+                "address": SYNTH_WALLET.to_checksum(None),
+                "chain": "mainnet",
+                "from_unix_secs": FROM_TS,
+                "to_unix_secs": TO_TS,
+                "interval": "interval:300",
+                "search_low_block": START_BLOCK,
+                "search_high_block": HEAD_BLOCK + 50,
+                "rpc_url": rpc_url
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ahead_block_resp.status(), StatusCode::BAD_REQUEST);
+    let ahead_block_prob: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(ahead_block_resp).await).unwrap();
+    assert_eq!(ahead_block_prob.code, "HPM-E1003");
+    assert!(
+        ahead_block_prob
+            .detail
+            .contains("exceeds chain head block number"),
+        "expected fail-closed ahead-of-head end block message, got: {}",
+        ahead_block_prob.detail
+    );
+
+    // 1c. Explicit valid block bounds WITH future `to_unix_secs > head.timestamp` MUST ALSO fail closed
+    //     with HTTP 400 E1003 (chain head validated BEFORE taking the explicit-bounds branch!).
+    let explicit_future_ts_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/analyze",
+            serde_json::json!({
+                "address": SYNTH_WALLET.to_checksum(None),
+                "chain": "mainnet",
+                "from_unix_secs": FROM_TS,
+                "to_unix_secs": HEAD_TS + 600,
+                "interval": "interval:300",
+                "search_low_block": START_BLOCK,
+                "search_high_block": HEAD_BLOCK,
+                "rpc_url": rpc_url
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(explicit_future_ts_resp.status(), StatusCode::BAD_REQUEST);
+    let explicit_future_ts_prob: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(explicit_future_ts_resp).await).unwrap();
+    assert_eq!(explicit_future_ts_prob.code, "HPM-E1003");
+    assert!(
+        explicit_future_ts_prob
+            .detail
+            .contains("exceeds chain head block timestamp"),
+        "expected fail-closed future timestamp with explicit bounds, got: {}",
+        explicit_future_ts_prob.detail
+    );
+
+    // 2. Omitting `base_currency` on `chain: "mainnet"` MUST select Mainnet USDC (NEVER Base USDC!),
+    //    AND discovery/history `eth_getLogs` MUST stay strictly within `START_BLOCK..=END_BLOCK`!
+    let ok_resp = app
+        .oneshot(authed_post(
+            "/v1/analyze",
+            serde_json::json!({
+                "address": SYNTH_WALLET.to_checksum(None),
+                "chain": "mainnet",
+                "from_unix_secs": FROM_TS,
+                "to_unix_secs": TO_TS,
+                "interval": "interval:300",
+                "rpc_url": rpc_url
+            }),
+        ))
+        .await
+        .unwrap();
+    let ok_status = ok_resp.status();
+    let ok_body = read_body_bytes(ok_resp).await;
+    assert_eq!(
+        ok_status,
+        StatusCode::OK,
+        "POST /v1/analyze mainnet failed: {}",
+        String::from_utf8_lossy(&ok_body)
+    );
+    let analyzed: AnalyzeResponse = serde_json::from_slice(&ok_body).unwrap();
+    assert_eq!(analyzed.chain, "mainnet");
+    assert_eq!(
+        analyzed.export.base_currency, MAINNET_USDC_STR,
+        "M8: omitted base_currency on mainnet MUST default to canonical Mainnet USDC, never Base USDC!"
+    );
+
+    let log_ranges = recorded_log_ranges.lock().clone();
+    assert!(
+        !log_ranges.is_empty(),
+        "expected eth_getLogs scans during discovery/history"
+    );
+    for (fb, tb) in &log_ranges {
+        assert!(
+            *fb >= START_BLOCK && *tb <= END_BLOCK,
+            "M8: eth_getLogs scanned [{fb}, {tb}] outside exact resolved [{START_BLOCK}, {END_BLOCK}] (head={HEAD_BLOCK})"
+        );
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+}
+
+#[tokio::test]
+async fn per_caller_scoped_session_isolates_plans_executions_reviews_and_sse_events() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let mc3_addr_lower = format!("{CANONICAL_MULTICALL3:#x}").to_ascii_lowercase();
+    let weth_addr_lower = format!("{BASE_WETH:#x}").to_ascii_lowercase();
+    let guard_addr_lower = format!("{TEST_LIVE_GUARD:#x}").to_ascii_lowercase();
+    let sender_addr_lower = format!("{SYNTH_WALLET:#x}").to_ascii_lowercase();
+
+    let srv = thread::spawn(move || {
+        let block_num: u64 = 54_218_500;
+        let block_ts: u64 = 1_795_876_200;
+        let block_hash = format!(
+            "{:#x}",
+            B256::from_slice(blake3::hash(b"scoped.session.block.54218500").as_bytes())
+        );
+        let parent_hash = format!(
+            "{:#x}",
+            B256::from_slice(blake3::hash(b"scoped.session.block.54218499").as_bytes())
+        );
+        let state_root = format!(
+            "{:#x}",
+            B256::from_slice(blake3::hash(b"scoped.session.state.54218500").as_bytes())
+        );
+
+        let handle_rpc = |req_v: &serde_json::Value| -> serde_json::Value {
+            let id = req_v
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!(1));
+            let method = req_v
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let result = match method {
+                "eth_getBlockByNumber" | "eth_getBlockByHash" => serde_json::json!({
+                    "number": format!("{block_num:#x}"),
+                    "hash": block_hash,
+                    "parentHash": parent_hash,
+                    "nonce": "0x0000000000000000",
+                    "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                    "logsBloom": format!("0x{}", "00".repeat(256)),
+                    "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "stateRoot": state_root,
+                    "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "miner": "0x4200000000000000000000000000000000000011",
+                    "mixHash": state_root,
+                    "difficulty": "0x0",
+                    "extraData": "0x",
+                    "gasLimit": "0x1c9c380",
+                    "gasUsed": "0x5208",
+                    "timestamp": format!("{block_ts:#x}"),
+                    "baseFeePerGas": "0x3b9aca00",
+                    "excessBlobGas": "0x0",
+                    "transactions": [],
+                    "uncles": []
+                }),
+                "eth_getTransactionCount" => {
+                    let addr = req_v["params"][0]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if addr == sender_addr_lower {
+                        serde_json::json!("0x3")
+                    } else if addr == mc3_addr_lower
+                        || addr == weth_addr_lower
+                        || addr == guard_addr_lower
+                    {
+                        serde_json::json!("0x1")
+                    } else {
+                        serde_json::json!("0x0")
+                    }
+                }
+                "eth_getBalance" => {
+                    let addr = req_v["params"][0]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if addr == sender_addr_lower {
+                        serde_json::json!("0x56bc75e2d63100000")
+                    } else {
+                        serde_json::json!("0x0")
+                    }
+                }
+                "eth_getCode" => {
+                    let addr = req_v["params"][0]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if addr == mc3_addr_lower {
+                        serde_json::json!(format!("0x{TEST_MULTICALL3_RUNTIME_HEX}"))
+                    } else if addr == weth_addr_lower {
+                        serde_json::json!(format!("0x{TEST_WETH9_RUNTIME_HEX}"))
+                    } else if addr == guard_addr_lower {
+                        serde_json::json!(format!("0x{TEST_CANONICAL_GUARD_RUNTIME_HEX}"))
+                    } else {
+                        serde_json::json!("0x")
+                    }
+                }
+                "eth_call" => {
+                    let tx_obj = &req_v["params"][0];
+                    let to = tx_obj["to"].as_str().unwrap_or("").to_ascii_lowercase();
+                    let data_hex = tx_obj["input"]
+                        .as_str()
+                        .or_else(|| tx_obj["data"].as_str())
+                        .unwrap_or("0x");
+                    let raw = hex::decode(data_hex.trim_start_matches("0x")).unwrap_or_default();
+                    if to == mc3_addr_lower
+                        && raw.len() >= 4
+                        && raw[..4] == [0x82, 0xad, 0x56, 0xcb]
+                    {
+                        let out = mock_multicall3_aggregate3_with_calldata(&raw, |_t, inner| {
+                            if inner.len() >= 36 && inner[..4] == [0xb3, 0x59, 0x6f, 0x07] {
+                                let tok = format!("0x{}", hex::encode(&inner[16..36]));
+                                if tok.eq_ignore_ascii_case(&weth_addr_lower) {
+                                    return (true, U256::from(320_000_000_000u64).to_be_bytes());
+                                }
+                            }
+                            (false, [0u8; 32])
+                        });
+                        serde_json::json!(format!("0x{}", hex::encode(out)))
+                    } else {
+                        serde_json::json!("0x")
+                    }
+                }
+                "eth_getStorageAt" => serde_json::json!(
+                    "0x0000000000000000000000000000000000000000000000000000000000000000"
+                ),
+                _ => serde_json::json!(null),
+            };
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result })
+        };
+
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let Some(body_bytes) = read_http_request_body(&mut stream) else {
+                continue;
+            };
+            let req_v: serde_json::Value =
+                serde_json::from_slice(&body_bytes).unwrap_or(serde_json::Value::Null);
+            let resp_v = match req_v {
+                serde_json::Value::Array(items) => {
+                    serde_json::Value::Array(items.iter().map(handle_rpc).collect())
+                }
+                single => handle_rpc(&single),
+            };
+            let resp_body = resp_v.to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(http.as_bytes());
+        }
+    });
+
+    let cfg = ApiConfig {
+        rpc_override_policy: RpcOverridePolicy::AllowLoopbackOverride,
+        sse_buffer_capacity: 64,
+        sse_heartbeat_secs: 30,
+        ..test_api_config()
+    };
+    let state = build_test_state(cfg);
+    state.set_clock_override_for_testing(Some(1_795_876_210));
+    let hcl = valid_4layer_strategy_hcl(state.protocol_modules());
+    let (addr, shutdown) = spawn_ephemeral_server(state.share())
+        .await
+        .expect("spawn server");
+
+    let caller_a = format!("{TEST_SESSION_TOKEN}:0123456789abcdef_aaaa");
+    let caller_b = format!("{TEST_SESSION_TOKEN}:fedcba9876543210-bbbb");
+    let bad_sid_short = format!("{TEST_SESSION_TOKEN}:deadbeef");
+    let bad_sid_chars = format!("{TEST_SESSION_TOKEN}:0123456789abcdef/evil");
+    let client = reqwest::Client::new();
+    let rpc_url = format!("http://127.0.0.1:{port}");
+
+    // 0. Invalid caller_sid suffix formats MUST fail closed with 401!
+    for bad in [&bad_sid_short, &bad_sid_chars] {
+        let resp = client
+            .get(format!("http://{addr}/v1/review/latest"))
+            .header("X-HPM-Session", bad.as_str())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // 1. Caller A runs POST /v1/plan -> creates session-scoped plan_id_a + emits plan.created!
+    let plan_resp = client
+        .post(format!("http://{addr}/v1/plan"))
+        .header("X-HPM-Session", caller_a.as_str())
+        .json(&serde_json::json!({ "source": hcl, "path": "caller_a.hcl" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plan_resp.status(), StatusCode::OK);
+    let planned_a: PlanApiResponse = plan_resp.json().await.unwrap();
+
+    // 2. Caller B CANNOT simulate using Caller A's plan_id -> 404 Not Found!
+    let cross_plan_sim = client
+        .post(format!("http://{addr}/v1/simulate"))
+        .header("X-HPM-Session", caller_b.as_str())
+        .json(&serde_json::json!({ "plan_id": planned_a.plan_id, "chain": "base" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        cross_plan_sim.status(),
+        StatusCode::NOT_FOUND,
+        "Caller B MUST NOT read or simulate Caller A's cached plan"
+    );
+
+    // 3. Caller A runs live-fork POST /v1/simulate using its own plan_id -> 200 OK, signable!
+    let sim_a_resp = client
+        .post(format!("http://{addr}/v1/simulate"))
+        .header("X-HPM-Session", caller_a.as_str())
+        .json(&serde_json::json!({
+            "plan_id": planned_a.plan_id,
+            "chain": "base",
+            "rpc_url": rpc_url,
+            "guard_address": TEST_LIVE_GUARD.to_checksum(None),
+            "validity_secs": 300
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sim_a_resp.status(), StatusCode::OK);
+    let sim_a: SimulateResponse = sim_a_resp.json().await.unwrap();
+    assert!(sim_a.signable);
+    let cert_a = sim_a.certificate.clone().expect("live_fork cert");
+
+    // 4. Caller A sees its review as `ready`; Caller B sees `empty`!
+    let rev_a: serde_json::Value = client
+        .get(format!("http://{addr}/v1/review/latest"))
+        .header("X-HPM-Session", caller_a.as_str())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rev_a["status"].as_str(), Some("ready"));
+
+    let rev_b: serde_json::Value = client
+        .get(format!("http://{addr}/v1/review/latest"))
+        .header("X-HPM-Session", caller_b.as_str())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rev_b["status"].as_str(), Some("empty"));
+
+    // 5. Caller B CANNOT execute Caller A's verified execution_id -> 404 Not Found!
+    let cross_exec = client
+        .post(format!("http://{addr}/v1/execute"))
+        .header("X-HPM-Session", caller_b.as_str())
+        .json(&serde_json::json!({
+            "execution_id": sim_a.execution_id,
+            "approval_digest": sim_a.approval_digest,
+            "certificate": cert_a
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        cross_exec.status(),
+        StatusCode::NOT_FOUND,
+        "Caller B MUST NOT access Caller A's verified execution cache"
+    );
+
+    // 6. Publish a global unscoped event after Caller A's strategy events so Caller B's finite SSE
+    //    replay returns immediately with ONLY the global event — ZERO leakage of Caller A's
+    //    `plan.created` / `simulation.completed` / `plan_id` / `execution_id` / `approval_digest`!
+    let _ = state.publish_event(
+        "indexer.progress",
+        None,
+        None,
+        serde_json::json!({ "block": 54_218_501 }),
+    );
+
+    let sse_b = client
+        .get(format!(
+            "http://{addr}/v1/events?last_event_id=0&max_events=1"
+        ))
+        .header("X-HPM-Session", caller_b.as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_b.status(), StatusCode::OK);
+    let body_b = sse_b.text().await.unwrap();
+    assert!(
+        body_b.contains("event: indexer.progress"),
+        "Caller B should receive global indexer.progress event: {body_b}"
+    );
+    assert!(
+        !body_b.contains(&planned_a.plan_id)
+            && !body_b.contains(&sim_a.execution_id)
+            && !body_b.contains(&sim_a.approval_digest)
+            && !body_b.contains("plan.created")
+            && !body_b.contains("simulation.completed"),
+        "New Major 1: Caller B's SSE stream MUST NEVER receive Caller A's strategy events: {body_b}"
+    );
+
+    // 7. Caller A's SSE replay DOES see Caller A's `plan.created` & `simulation.completed` events
+    //    AND NEVER exposes `session_key` on the JSON wire!
+    let sse_a = client
+        .get(format!(
+            "http://{addr}/v1/events?last_event_id=0&max_events=3"
+        ))
+        .header("X-HPM-Session", caller_a.as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_a.status(), StatusCode::OK);
+    let body_a = sse_a.text().await.unwrap();
+    assert!(body_a.contains("event: plan.created"), "got:\n{body_a}");
+    assert!(
+        body_a.contains("event: simulation.completed"),
+        "got:\n{body_a}"
+    );
+    assert!(
+        !body_a.contains("session_key"),
+        "internal session_key MUST NEVER be serialized onto SSE wire: {body_a}"
+    );
+
+    let _ = shutdown.send(());
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+}
+
+fn mock_multicall3_aggregate3<F>(calldata: &[u8], mut handler: F) -> Vec<u8>
+where
+    F: FnMut(&str, [u8; 4]) -> (bool, [u8; 32]),
+{
+    mock_multicall3_aggregate3_with_calldata(calldata, |target, inner| {
+        let sel = if inner.len() >= 4 {
+            [inner[0], inner[1], inner[2], inner[3]]
+        } else {
+            [0u8; 4]
+        };
+        handler(target, sel)
+    })
+}
+
+fn mock_multicall3_aggregate3_with_calldata<F>(calldata: &[u8], mut handler: F) -> Vec<u8>
+where
+    F: FnMut(&str, &[u8]) -> (bool, [u8; 32]),
+{
+    if calldata.len() < 68 {
+        return Vec::new();
+    }
+    let count = usize::try_from(U256::from_be_slice(&calldata[36..68])).unwrap_or(0);
+    let mut results: Vec<(bool, [u8; 32])> = Vec::with_capacity(count);
+    for i in 0..count {
+        let off_pos = 68 + i * 32;
+        if off_pos + 32 > calldata.len() {
+            break;
+        }
+        let elem_off =
+            usize::try_from(U256::from_be_slice(&calldata[off_pos..off_pos + 32])).unwrap_or(0);
+        let elem_start = 68 + elem_off;
+        if elem_start + 96 > calldata.len() {
+            results.push((false, [0u8; 32]));
+            continue;
+        }
+        let target_hex = format!(
+            "0x{}",
+            hex::encode(&calldata[elem_start + 12..elem_start + 32])
+        );
+        let data_rel = usize::try_from(U256::from_be_slice(
+            &calldata[elem_start + 64..elem_start + 96],
+        ))
+        .unwrap_or(0);
+        let data_pos = elem_start + data_rel;
+        let inner: &[u8] = if data_pos + 32 <= calldata.len() {
+            let inner_len =
+                usize::try_from(U256::from_be_slice(&calldata[data_pos..data_pos + 32]))
+                    .unwrap_or(0);
+            let inner_end = data_pos + 32 + inner_len;
+            if inner_end <= calldata.len() {
+                &calldata[data_pos + 32..inner_end]
+            } else {
+                &[]
+            }
+        } else {
+            &[]
+        };
+        results.push(handler(&target_hex, inner));
+    }
+
+    // Encode `(bool success, bytes returnData)[]` where every `returnData` is 32 bytes.
+    let n = results.len();
+    let mut out = Vec::with_capacity(64 + n * 160);
+    out.extend_from_slice(&U256::from(32u64).to_be_bytes::<32>());
+    out.extend_from_slice(&U256::from(n).to_be_bytes::<32>());
+    for i in 0..n {
+        let rel_offset = n * 32 + i * 128;
+        out.extend_from_slice(&U256::from(rel_offset).to_be_bytes::<32>());
+    }
+    for (ok, word) in results {
+        out.extend_from_slice(&U256::from(u64::from(ok)).to_be_bytes::<32>());
+        out.extend_from_slice(&U256::from(64u64).to_be_bytes::<32>());
+        out.extend_from_slice(&U256::from(32u64).to_be_bytes::<32>());
+        out.extend_from_slice(&word);
+    }
+    out
+}
+
+fn read_http_request_body(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]);
+    let content_len: usize = head
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end.saturating_add(content_len) {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Some(buf[header_end..].to_vec())
+}
+
+const TEST_CANONICAL_GUARD_RUNTIME_HEX: &str = "608060405234801561000f575f5ffd5b50600436106100a6575f3560e01c806373fd0fbc1161006e57806373fd0fbc1461012457806381047eb414610137578063adb01de91461014a578063b60e950b1461017f578063b6514d5614610192578063f2a0d427146101a5575f5ffd5b8063047aae35146100aa578063121d8c02146100bf57806319e01d43146100d257806329364b22146100fe57806337086faf14610111575b5f5ffd5b6100bd6100b8366004611665565b6101b8565b005b6100bd6100cd36600461172f565b6101de565b6100e063059659e960e41b81565b6040516001600160e01b031990911681526020015b60405180910390f35b6100bd61010c36600461176d565b6101ec565b6100bd61011f36600461181c565b6101f6565b6100bd61013236600461184e565b610200565b6100bd61014536600461172f565b61021e565b6101717fc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a47081565b6040519081526020016100f5565b61017161018d3660046118c2565b610228565b6100bd6101a03660046118f9565b61023c565b6100bd6101b3366004611937565b61031e565b6101c28686610327565b6101cc84846103c8565b6101d682826106c3565b505050505050565b6101e882826108dd565b5050565b6101e88282610aa4565b6101e88282610c97565b61020a8686610d48565b6102148484610f0a565b6101d68282611123565b6101e8828261128e565b5f6102338383611320565b90505b92915050565b61024681356113d4565b61025b610256602083018361194e565b610327565b61027061026b6040830183611993565b6103c8565b61028561028060608301836119d7565b6106c3565b61029a61029560808301836119d7565b61128e565b6102af6102aa60a0830183611a1b565b610c97565b6102c46102bf60c0830183611a60565b610aa4565b6102d96102d460e08301836119d7565b6108dd565b6102ef6102ea610100830183611a1b565b610d48565b610305610300610120830183611a1b565b610f0a565b61031b6103166101408301836119d7565b611123565b50565b61031b816113d4565b805f5b818110156103c2573684848381811061034557610345611aa4565b6040029190910191505f905061035e6020830183611ab8565b6001600160a01b031603610385576040516342bcdf7f60e11b815260040160405180910390fd5b61039f6103956020830183611ab8565b82602001356113fe565b6103b96103af6020830183611ab8565b8260200135611453565b5060010161032a565b50505050565b805f5b818110156103c257368484838181106103e6576103e6611aa4565b60c0029190910191505f90506103ff6020830183611ab8565b6001600160a01b0316148061042b57505f6104206080830160608401611ab8565b6001600160a01b0316145b15610449576040516342bcdf7f60e11b815260040160405180910390fd5b6104596103956020830183611ab8565b61047661046c6080830160608401611ab8565b82608001356113fe565b6104936104896080830160608401611ab8565b8260a001356113fe565b5f6104a46060830160408401611ad3565b6001600160e01b031916036104f4576104c06020820182611ab8565b6104d06060830160408401611ad3565b6040516355b0d6fb60e01b81526004016104eb929190611afa565b60405180910390fd5b6105046103af6020830183611ab8565b5f61052a6105156020840184611ab8565b6105256060850160408601611ad3565b6114d1565b905061053c6080830160608401611ab8565b6001600160a01b0316816001600160a01b0316146105a6576105616020830183611ab8565b6105716080840160608501611ab8565b6040516327c8cd2b60e11b81526001600160a01b039283166004820152908216602482015290821660448201526064016104eb565b6105c36105b96080840160608501611ab8565b8360800135611453565b5f6105d46080840160608501611ab8565b6001600160a01b0316635c60da1b6040518163ffffffff1660e01b8152600401602060405180830381865afa15801561060f573d5f5f3e3d5ffd5b505050506040513d601f19601f820116820180604052508101906106339190611b1d565b9050806001600160a01b03163b5f0361066a5760405163d54797cf60e01b81526001600160a01b03821660048201526024016104eb565b6001600160a01b0381163f60a084013581146106b4576106906080850160608601611ab8565b828560a00135836040516301122a5d60e61b81526004016104eb9493929190611b38565b846001019450505050506103cb565b805f5b818110156103c257368484838181106106e1576106e1611aa4565b6060029190910191505f90506106fa6020830183611ab8565b6001600160a01b031603610721576040516342bcdf7f60e11b815260040160405180910390fd5b61073b6107316020830183611ab8565b82604001356113fe565b6107486020820182611ab8565b6001600160a01b03163b5f0361078a576107656020820182611ab8565b60405163d54797cf60e01b81526001600160a01b0390911660048201526024016104eb565b5f6107986020830183611ab8565b6001600160a01b031663cdffacc66107b66040850160208601611ad3565b6040516001600160e01b031960e084901b81168252919091166004820152602401602060405180830381865afa1580156107f2573d5f5f3e3d5ffd5b505050506040513d601f19601f820116820180604052508101906108169190611b1d565b9050806001600160a01b03163b5f0361084d5760405163d54797cf60e01b81526001600160a01b03821660048201526024016104eb565b6001600160a01b0381163f604083013581146108cf576108706020840184611ab8565b6108806040850160208601611ad3565b60408051630d76350b60e01b81526001600160a01b0393841660048201526001600160e01b0319909216602483015291841660448201529084013560648201526084810182905260a4016104eb565b8360010193505050506106c6565b805f5b818110156103c257368484838181106108fb576108fb611aa4565b6060029190910191505f90506109146020830183611ab8565b6001600160a01b0316148061094057505f6109356040830160208401611ab8565b6001600160a01b0316145b8061096257505f6109576060830160408401611ab8565b6001600160a01b0316145b15610980576040516342bcdf7f60e11b815260040160405180910390fd5b5f61098e6020830183611ab8565b6001600160a01b031663dd62ed3e6109ac6040850160208601611ab8565b6109bc6060860160408701611ab8565b6040516001600160e01b031960e085901b1681526001600160a01b03928316600482015291166024820152604401602060405180830381865afa158015610a05573d5f5f3e3d5ffd5b505050506040513d601f19601f82011682018060405250810190610a299190611b61565b90508015610a9a57610a3e6020830183611ab8565b610a4e6040840160208501611ab8565b610a5e6060850160408601611ab8565b60405163514a9dcb60e11b81526001600160a01b03938416600482015291831660248301529091166044820152606481018290526084016104eb565b50506001016108e0565b805f5b818110156103c25736848483818110610ac257610ac2611aa4565b905060a0020190505f8160600135118015610ae057505f8160800135115b15610b2957610af26020820182611ab8565b610b026040830160208401611ab8565b82606001358360800135604051630459708960e01b81526004016104eb9493929190611b38565b5f610b4f610b3a6020840184611ab8565b610b4a6040850160208601611ab8565b611320565b905081604001358110610bbf575f610b6b604084013583611b78565b90508260600135811015610bb957610b866020840184611ab8565b610b966040850160208601611ab8565b84606001358360405163021aa0ab60e51b81526004016104eb9493929190611b38565b50610c8d565b606082013515610c2e57610bd66020830183611ab8565b610be66040840160208501611ab8565b6040805163e9979eb560e01b81526001600160a01b0393841660048201529290911660248301528301356044820152606481018290526060830135608482015260a4016104eb565b5f610c3d826040850135611b78565b90508260800135811115610c8b57610c586020840184611ab8565b610c686040850160208601611ab8565b8460800135836040516345927ce160e11b81526004016104eb9493929190611b38565b505b5050600101610aa7565b805f5b818110156103c25736848483818110610cb557610cb5611aa4565b6080029190910191505f9050610cd1610b3a6020840184611ab8565b90508160400135811015610d3e575f610cee826040850135611b78565b90508260600135811115610d3c57610d096020840184611ab8565b610d196040850160208601611ab8565b8460600135836040516345927ce160e11b81526004016104eb9493929190611b38565b505b5050600101610c9a565b805f5b818110156103c25736848483818110610d6657610d66611aa4565b6080029190910191505f9050610d7f6020830183611ab8565b6001600160a01b03161480610dab57505f610da06040830160208401611ab8565b6001600160a01b0316145b15610dc9576040516342bcdf7f60e11b815260040160405180910390fd5b5f80610dd86020840184611ab8565b6001600160a01b031663bf92857c610df66040860160208701611ab8565b6040516001600160e01b031960e084901b1681526001600160a01b03909116600482015260240160c060405180830381865afa158015610e38573d5f5f3e3d5ffd5b505050506040513d601f19601f82011682018060405250810190610e5c9190611b97565b95505050509250508260400135811015610eb057610e7d6020840184611ab8565b610e8d6040850160208601611ab8565b84604001358360405163d29bf3c760e01b81526004016104eb9493929190611b38565b8260600135821115610efc57610ec96020840184611ab8565b610ed96040850160208601611ab8565b846060013584604051633de0d94f60e21b81526004016104eb9493929190611b38565b836001019350505050610d4b565b805f5b818110156103c25736848483818110610f2857610f28611aa4565b6080029190910191505f9050610f416020830183611ab8565b6001600160a01b03161480610f6d57505f610f626040830160208401611ab8565b6001600160a01b0316145b15610f8b576040516342bcdf7f60e11b815260040160405180910390fd5b5f8080610f9b6020850185611ab8565b6001600160a01b0316635ec88c79610fb96040870160208801611ab8565b6040516001600160e01b031960e084901b1681526001600160a01b039091166004820152602401606060405180830381865afa158015610ffb573d5f5f3e3d5ffd5b505050506040513d601f19601f8201168201806040525081019061101f9190611bdd565b925092509250825f1461107c576110396020850185611ab8565b6110496040860160208701611ab8565b60405163c71865e360e01b81526001600160a01b03928316600482015291166024820152604481018490526064016104eb565b83606001358111156110c8576110956020850185611ab8565b6110a56040860160208701611ab8565b856060013583604051630ef5403360e11b81526004016104eb9493929190611b38565b8360400135821015611114576110e16020850185611ab8565b6110f16040860160208701611ab8565b85604001358460405163850c84a760e01b81526004016104eb9493929190611b38565b84600101945050505050610f0d565b805f5b818110156103c2573684848381811061114157611141611aa4565b6060029190910191505f905061115a6020830183611ab8565b6001600160a01b0316148061118657505f61117b6040830160208401611ab8565b6001600160a01b0316145b156111a4576040516342bcdf7f60e11b815260040160405180910390fd5b5f6111b26020830183611ab8565b6001600160a01b03166370a082316111d06040850160208601611ab8565b6040516001600160e01b031960e084901b1681526001600160a01b039091166004820152602401602060405180830381865afa158015611212573d5f5f3e3d5ffd5b505050506040513d601f19601f820116820180604052508101906112369190611b61565b90508160400135811115611284576112516020830183611ab8565b6112616040840160208501611ab8565b836040013583604051633de0d94f60e21b81526004016104eb9493929190611b38565b5050600101611126565b805f5b818110156103c257368484838181106112ac576112ac611aa4565b6060029190910191505f90506112c8610b3a6020840184611ab8565b90508160400135811015611316576112e36020830183611ab8565b6112f36040840160208501611ab8565b8360400135836040516379454b1960e11b81526004016104eb9493929190611b38565b5050600101611291565b5f6001600160a01b038216611348576040516342bcdf7f60e11b815260040160405180910390fd5b6001600160a01b038316156113c4576040516370a0823160e01b81526001600160a01b0383811660048301528416906370a0823190602401602060405180830381865afa15801561139b573d5f5f3e3d5ffd5b505050506040513d601f19601f820116820180604052508101906113bf9190611b61565b610233565b506001600160a01b031631919050565b8042111561031b576040516302a07ebf60e31b8152426004820152602481018290526044016104eb565b80158061142a57507fc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a47081145b156101e85760405163cb0492bd60e01b81526001600160a01b03831660048201526024016104eb565b816001600160a01b03163b5f036114885760405163d54797cf60e01b81526001600160a01b03831660048201526024016104eb565b6001600160a01b0382163f8181146114cc5760405163d470790560e01b81526001600160a01b038416600482015260248101839052604481018290526064016104eb565b505050565b60408051600481526024810182526020810180516001600160e01b03166001600160e01b0319851617905290515f91829182916001600160a01b038716916115199190611c08565b5f60405180830381855afa9150503d805f8114611551576040519150601f19603f3d011682016040523d82523d5f602084013e611556565b606091505b509150915081158061156a57508051602014155b1561158c5784846040516355b0d6fb60e01b81526004016104eb929190611afa565b5f818060200190518101906115a19190611b61565b90508015806115b3575060a081901c15155b156115d55785856040516355b0d6fb60e01b81526004016104eb929190611afa565b95945050505050565b5f5f83601f8401126115ee575f5ffd5b5081356001600160401b03811115611604575f5ffd5b60208301915083602060c08302850101111561161e575f5ffd5b9250929050565b5f5f83601f840112611635575f5ffd5b5081356001600160401b0381111561164b575f5ffd5b60208301915083602060608302850101111561161e575f5ffd5b5f5f5f5f5f5f6060878903121561167a575f5ffd5b86356001600160401b0381111561168f575f5ffd5b8701601f8101891361169f575f5ffd5b80356001600160401b038111156116b4575f5ffd5b8960208260061b84010111156116c8575f5ffd5b6020918201975095508701356001600160401b038111156116e7575f5ffd5b6116f389828a016115de565b90955093505060408701356001600160401b03811115611711575f5ffd5b61171d89828a01611625565b979a9699509497509295939492505050565b5f5f60208385031215611740575f5ffd5b82356001600160401b03811115611755575f5ffd5b61176185828601611625565b90969095509350505050565b5f5f6020838503121561177e575f5ffd5b82356001600160401b03811115611793575f5ffd5b8301601f810185136117a3575f5ffd5b80356001600160401b038111156117b8575f5ffd5b85602060a0830284010111156117cc575f5ffd5b6020919091019590945092505050565b5f5f83601f8401126117ec575f5ffd5b5081356001600160401b03811115611802575f5ffd5b6020830191508360208260071b850101111561161e575f5ffd5b5f5f6020838503121561182d575f5ffd5b82356001600160401b03811115611842575f5ffd5b611761858286016117dc565b5f5f5f5f5f5f60608789031215611863575f5ffd5b86356001600160401b03811115611878575f5ffd5b61188489828a016117dc565b90975095505060208701356001600160401b038111156118a2575f5ffd5b6116f389828a016117dc565b6001600160a01b038116811461031b575f5ffd5b5f5f604083850312156118d3575f5ffd5b82356118de816118ae565b915060208301356118ee816118ae565b809150509250929050565b5f60208284031215611909575f5ffd5b81356001600160401b0381111561191e575f5ffd5b82016101608185031215611930575f5ffd5b9392505050565b5f60208284031215611947575f5ffd5b5035919050565b5f5f8335601e19843603018112611963575f5ffd5b8301803591506001600160401b0382111561197c575f5ffd5b6020019150600681901b360382131561161e575f5ffd5b5f5f8335601e198436030181126119a8575f5ffd5b8301803591506001600160401b038211156119c1575f5ffd5b602001915060c08102360382131561161e575f5ffd5b5f5f8335601e198436030181126119ec575f5ffd5b8301803591506001600160401b03821115611a05575f5ffd5b602001915060608102360382131561161e575f5ffd5b5f5f8335601e19843603018112611a30575f5ffd5b8301803591506001600160401b03821115611a49575f5ffd5b6020019150600781901b360382131561161e575f5ffd5b5f5f8335601e19843603018112611a75575f5ffd5b8301803591506001600160401b03821115611a8e575f5ffd5b602001915060a08102360382131561161e575f5ffd5b634e487b7160e01b5f52603260045260245ffd5b5f60208284031215611ac8575f5ffd5b8135611930816118ae565b5f60208284031215611ae3575f5ffd5b81356001600160e01b031981168114611930575f5ffd5b6001600160a01b039290921682526001600160e01b031916602082015260400190565b5f60208284031215611b2d575f5ffd5b8151611930816118ae565b6001600160a01b0394851681529290931660208301526040820152606081019190915260800190565b5f60208284031215611b71575f5ffd5b5051919050565b8181038181111561023657634e487b7160e01b5f52601160045260245ffd5b5f5f5f5f5f5f60c08789031215611bac575f5ffd5b50508451602086015160408701516060880151608089015160a090990151939a929950909790965094509092509050565b5f5f5f60608486031215611bef575f5ffd5b5050815160208301516040909301519094929350919050565b5f82518060208501845e5f92019182525091905056fea264697066735822122048450fbce3d9329f73f97c5fe466a21f7f560ea5f2add15ac8f6f4956eb82efa64736f6c63430008270033";
+
+const TEST_WETH9_RUNTIME_HEX: &str = "60806040526004361061009d575f3560e01c8063313ce56711610062578063313ce5671461018757806370a08231146101ad57806395d89b41146101d8578063a9059cbb14610207578063d0e30db014610226578063dd62ed3e1461022e575f80fd5b806306fdde03146100b0578063095ea7b3146100fe57806318160ddd1461012d57806323b872dd146101495780632e1a7d4d14610168575f80fd5b366100ac576100aa610264565b005b5f80fd5b3480156100bb575f80fd5b506100e86040518060400160405280600d81526020016c2bb930b83832b21022ba3432b960991b81525081565b6040516100f5919061075b565b60405180910390f35b348015610109575f80fd5b5061011d6101183660046107c2565b6102f5565b60405190151581526020016100f5565b348015610138575f80fd5b50475b6040519081526020016100f5565b348015610154575f80fd5b5061011d6101633660046107ea565b610361565b348015610173575f80fd5b506100aa610182366004610823565b6105c2565b348015610192575f80fd5b5061019b601281565b60405160ff90911681526020016100f5565b3480156101b8575f80fd5b5061013b6101c736600461083a565b5f6020819052908152604090205481565b3480156101e3575f80fd5b506100e8604051806040016040528060048152602001630ae8aa8960e31b81525081565b348015610212575f80fd5b5061011d6102213660046107c2565b610748565b6100aa610264565b348015610239575f80fd5b5061013b610248366004610853565b600160209081525f928352604080842090915290825290205481565b335f9081526020819052604081208054349290610282908490610898565b909155505060405134815233907fe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c9060200160405180910390a260405134815233905f907fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef9060200160405180910390a3565b335f8181526001602090815260408083206001600160a01b038716808552925280832085905551919290917f8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b9259061034f9086815260200190565b60405180910390a35060015b92915050565b6001600160a01b0383165f908152602081905260408120548211156103cd5760405162461bcd60e51b815260206004820152601a60248201527f574554483a20696e73756666696369656e742062616c616e636500000000000060448201526064015b60405180910390fd5b6001600160a01b038416331480159061040957506001600160a01b0384165f9081526001602090815260408083203384529091529020545f1914155b15610511576001600160a01b0384165f9081526001602090815260408083203384529091529020548211156104805760405162461bcd60e51b815260206004820152601c60248201527f574554483a20696e73756666696369656e7420616c6c6f77616e63650000000060448201526064016103c4565b6001600160a01b0384165f908152600160209081526040808320338452909152812080548492906104b29084906108ab565b90915550506001600160a01b0384165f81815260016020908152604080832033808552908352928190205490519081529192917f8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925910160405180910390a35b6001600160a01b0384165f90815260208190526040812080548492906105389084906108ab565b90915550506001600160a01b0383165f9081526020819052604081208054849290610564908490610898565b92505081905550826001600160a01b0316846001600160a01b03167fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef846040516105b091815260200190565b60405180910390a35060019392505050565b335f908152602081905260409020548111156106205760405162461bcd60e51b815260206004820152601a60248201527f574554483a20696e73756666696369656e742062616c616e636500000000000060448201526064016103c4565b335f908152602081905260408120805483929061063e9084906108ab565b909155505060405181815233907f7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b659060200160405180910390a26040518181525f9033907fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef9060200160405180910390a36040515f90339083908381818185875af1925050503d805f81146106ee576040519150601f19603f3d011682016040523d82523d5f602084013e6106f3565b606091505b50509050806107445760405162461bcd60e51b815260206004820152601960248201527f574554483a20455448207472616e73666572206661696c65640000000000000060448201526064016103c4565b5050565b5f610754338484610361565b9392505050565b5f602080835283518060208501525f5b818110156107875785810183015185820160400152820161076b565b505f604082860101526040601f19601f8301168501019250505092915050565b80356001600160a01b03811681146107bd575f80fd5b919050565b5f80604083850312156107d3575f80fd5b6107dc836107a7565b946020939093013593505050565b5f805f606084860312156107fc575f80fd5b610805846107a7565b9250610813602085016107a7565b9150604084013590509250925092565b5f60208284031215610833575f80fd5b5035919050565b5f6020828403121561084a575f80fd5b610754826107a7565b5f8060408385031215610864575f80fd5b61086d836107a7565b915061087b602084016107a7565b90509250929050565b634e487b7160e01b5f52601160045260245ffd5b8082018082111561035b5761035b610884565b8181038181111561035b5761035b61088456fea2646970667358221220b50f36e54788d1d88fa2bb143e3a19dfadc406c4a893f51dcc33c63530cc701c64736f6c63430008180033";
+
+const TEST_MULTICALL3_RUNTIME_HEX: &str = "608060405260043610610033575f3560e01c8063174dea71146100375780634d2301cc1461006057806382ad56cb14610095575b5f80fd5b61004a610045366004610446565b6100a8565b6040516100579190610485565b60405180910390f35b34801561006b575f80fd5b5061008761007a366004610531565b6001600160a01b03163190565b604051908152602001610057565b61004a6100a3366004610446565b610288565b60605f828067ffffffffffffffff8111156100c5576100c561055e565b60405190808252806020026020018201604052801561010a57816020015b604080518082019091525f8152606060208201528152602001906001900390816100e35790505b5092505f5b8181101561022c573686868381811061012a5761012a610572565b905060200281019061013c9190610586565b6040810135948501949091505f806101576020850185610531565b6001600160a01b03168361016e60608701876105a4565b60405161017c9291906105e7565b5f6040518083038185875af1925050503d805f81146101b6576040519150601f19603f3d011682016040523d82523d5f602084013e6101bb565b606091505b5090925090506101d160408501602086016105f6565b1580156101dc575081155b156101e957805160208201fd5b604051806040016040528083151581526020018281525088868151811061021257610212610572565b60200260200101819052508460010194505050505061010f565b508134146102805760405162461bcd60e51b815260206004820152601a60248201527f4d756c746963616c6c333a2076616c7565206d69736d61746368000000000000604482015260640160405180910390fd5b505092915050565b6060818067ffffffffffffffff8111156102a4576102a461055e565b6040519080825280602002602001820160405280156102e957816020015b604080518082019091525f8152606060208201528152602001906001900390816102c25790505b5091505f5b81811015610280573685858381811061030957610309610572565b905060200281019061031b9190610615565b90505f8061032c6020840184610531565b6001600160a01b031661034260408501856105a4565b6040516103509291906105e7565b5f604051808303815f865af19150503d805f8114610389576040519150601f19603f3d011682016040523d82523d5f602084013e61038e565b606091505b5090925090506103a460408401602085016105f6565b1580156103af575081155b156103bc57805160208201fd5b60405180604001604052808315158152602001828152508685815181106103e5576103e5610572565b60200260200101819052508360010193505050506102ee565b5f8083601f84011261040e575f80fd5b50813567ffffffffffffffff811115610425575f80fd5b6020830191508360208260051b850101111561043f575f80fd5b9250929050565b5f8060208385031215610457575f80fd5b823567ffffffffffffffff81111561046d575f80fd5b610479858286016103fe565b90969095509350505050565b5f60208083018184528085518083526040925060408601915060408160051b8701018488015f5b8381101561052357888303603f19018552815180511515845287015187840187905280518785018190525f5b818110156104f4578281018a01518682016060015289016104d8565b505f85820160609081019190915296890196601f909101601f19169094019093019250908601906001016104ac565b509098975050505050505050565b5f60208284031215610541575f80fd5b81356001600160a01b0381168114610557575f80fd5b9392505050565b634e487b7160e01b5f52604160045260245ffd5b634e487b7160e01b5f52603260045260245ffd5b5f8235607e1983360301811261059a575f80fd5b9190910192915050565b5f808335601e198436030181126105b9575f80fd5b83018035915067ffffffffffffffff8211156105d3575f80fd5b60200191503681900382131561043f575f80fd5b818382375f9101908152919050565b5f60208284031215610606575f80fd5b81358015158114610557575f80fd5b5f8235605e1983360301811261059a575f80fdfea2646970667358221220880ab64ae54a3b6fd3b6834c95034089f28135202cca1e76d809086240921d5864736f6c63430008180033";
+
+async fn write_masked_ws_text_frame(stream: &mut TcpStream, payload: &str) {
+    let bytes = payload.as_bytes();
+    let mask_key: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d];
+    let mut frame = Vec::with_capacity(bytes.len() + 14);
+    frame.push(0x81); // FIN + Text opcode
+    if bytes.len() < 126 {
+        frame.push(0x80 | u8::try_from(bytes.len()).unwrap());
+    } else {
+        frame.push(0x80 | 0x7e);
+        let len_u16 = u16::try_from(bytes.len()).unwrap();
+        frame.extend_from_slice(&len_u16.to_be_bytes());
+    }
+    frame.extend_from_slice(&mask_key);
+    for (idx, &b) in bytes.iter().enumerate() {
+        frame.push(b ^ mask_key[idx % 4]);
+    }
+    stream.write_all(&frame).await.unwrap();
+}
+
+async fn read_ws_text_frame(stream: &mut TcpStream) -> String {
+    let mut head = [0u8; 2];
+    stream.read_exact(&mut head).await.unwrap();
+    let len_byte = head[1] & 0x7f;
+    let payload_len: usize = match len_byte {
+        126 => {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).await.unwrap();
+            usize::from(u16::from_be_bytes(ext))
+        }
+        127 => {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).await.unwrap();
+            usize::try_from(u64::from_be_bytes(ext)).unwrap()
+        }
+        n => usize::from(n),
+    };
+    let mut payload = vec![0u8; payload_len];
+    stream.read_exact(&mut payload).await.unwrap();
+    String::from_utf8(payload).unwrap()
+}
+
+// Keep AssetId import used across address checks if needed
+const _: fn(Chain) -> AssetId = AssetId::native;

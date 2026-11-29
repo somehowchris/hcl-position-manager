@@ -1,0 +1,1108 @@
+//! `hpm analyze` — Arbitrary-wallet RPC-only historical reconstruction (`SPEC-09 §3.2 #9`).
+//!
+//! Computes TWR/MWR/Realized & Unrealized `PnL`, Cost-Basis Lot Accounting, and RFC 4180 CSV +
+//! JSON Reconciliation Exports (`SPEC-08 §4`, `ADR-010`).
+//!
+//! **STRICT `ADR-010` DISCIPLINE:** ZERO hardcoded wallet addresses, ZERO cached benchmark
+//! fixtures, and ZERO third-party indexer or price APIs anywhere in this crate. Every block
+//! anchor, position balance, transfer/protocol event log, and per-checkpoint canonical-block
+//! onchain oracle price is fetched strictly through `hpm-rpc::ErpcClient`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::str::FromStr as _;
+use std::sync::Arc;
+
+use alloy_eips::BlockNumberOrTag;
+use alloy_primitives::{Address, U256};
+use clap::Args;
+use hpm_accounting::{CashFlowKind, LotLedger, SignedU256};
+use hpm_domain::{Chain, CostBasisMethod, HistoricalAnalyticsExport, Known};
+use hpm_indexer::history::{
+    bracket_archive_block_range, canonical_oracle_token_specs, fetch_canonical_block_pricing,
+    validate_history_bounds,
+};
+use hpm_indexer::{
+    CheckpointCacheMode, CheckpointCadence, HistoricalPricingTable, IndexerStore,
+    PositionActivityStatus, WalletDiscoveryRequest, WalletHistoryRequest,
+};
+use hpm_rpc::SnapshotHeader;
+use hpm_runtime::{AnalyzeWalletHistoryRequest, HpmRuntime, RuntimeConfig};
+use serde::Serialize;
+
+use crate::error::CliError;
+use crate::output::{
+    JsonMode, OutputFormat, TerminalStyle, effective_output_format, format_scaled_signed_denom,
+    format_scaled_unsigned_denom, format_signed_bps, glyphs, write_stdout_json, write_stdout_line,
+};
+use crate::render_dag::short_hex;
+use crate::rpc_bridge::connect_chain_rpc;
+use crate::workspace::{
+    ResolvedBaseCurrency, WorkspaceRegistries, chain_slug, parse_chain_arg, resolve_base_currency,
+};
+
+/// Arguments for `hpm analyze`.
+#[derive(Args, Debug)]
+pub struct AnalyzeArgs {
+    /// Any arbitrary EVM wallet address (`0x...`) to analyze strictly via RPC (`ADR-010`).
+    #[arg(long)]
+    pub address: String,
+    /// Target EVM chain (`mainnet` or `base`).
+    #[arg(long, default_value = "mainnet")]
+    pub chain: String,
+    /// Window start timestamp (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SSZ`, or Unix seconds).
+    #[arg(long)]
+    pub from: String,
+    /// Window end timestamp (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SSZ`, or Unix seconds).
+    #[arg(long)]
+    pub to: String,
+    /// Checkpoint sampling cadence (`hourly`, `daily`, `weekly`, `6h`, or `blocks:<N>`).
+    #[arg(long, default_value = "daily")]
+    pub interval: String,
+    /// Cost-basis lot relief method (`fifo`, `weighted_average`; `specific_id` fails closed unless
+    /// explicit per-disposal lot selections are provided).
+    #[arg(long, default_value = "fifo")]
+    pub cost_basis: String,
+    /// Optional output directory (or `.csv`/`.json` path) for deterministic reconciliation exports.
+    #[arg(long)]
+    pub reconcile_export: Option<PathBuf>,
+    /// Optional explicit RPC URL (strictly RPC-only; third-party data APIs rejected fail-closed).
+    #[arg(long)]
+    pub rpc_url: Option<String>,
+    /// Optional log scan chunk size in blocks (defaults to conservative public-RPC chunking).
+    #[arg(long, default_value_t = 5_000)]
+    pub log_chunk_size: u64,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct DiscoveredPositionSummary {
+    protocol: String,
+    contract: Address,
+    kind: String,
+    status: String,
+    balance_or_shares: String,
+    first_seen_block: Option<u64>,
+    last_seen_block: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct LotLedgerSummary {
+    cost_basis_method: CostBasisMethod,
+    realized_pnl_base_raw: String,
+    external_cashflow_base_raw: String,
+    remaining_cost_basis_base_raw: String,
+    cashflow_events_recorded: usize,
+    opening_lot_count: usize,
+    disposal_count: usize,
+    accounting_complete: bool,
+    accounting_warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CanonicalBoundaryPriceSample {
+    role: &'static str,
+    block_number: u64,
+    block_hash: String,
+    timestamp: u64,
+    native_eth_price_base_e18: Option<String>,
+}
+
+#[expect(
+    clippy::struct_field_names,
+    reason = "stable JSON field names csv_path, json_path, summary_path for machine consumers"
+)]
+#[derive(Debug, Serialize)]
+struct ExportedArtifacts {
+    csv_path: Option<String>,
+    json_path: Option<String>,
+    summary_path: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SummaryArtifact<'a> {
+    schema_version: &'static str,
+    chain: &'static str,
+    address: Address,
+    pricing_mode: &'static str,
+    anchor_block_number: u64,
+    anchor_block_hash: String,
+    anchor_timestamp: u64,
+    canonical_boundary_prices: &'a [CanonicalBoundaryPriceSample],
+    lot_ledger: &'a LotLedgerSummary,
+    positions: &'a [DiscoveredPositionSummary],
+}
+
+#[derive(Debug, Serialize)]
+struct AnalyzeCliReport {
+    schema_version: &'static str,
+    chain: &'static str,
+    address: Address,
+    rpc_endpoint: String,
+    pricing_mode: &'static str,
+    base_currency_symbol: &'static str,
+    base_currency_decimals: u8,
+    from_unix_secs: u64,
+    to_unix_secs: u64,
+    search_low_block: u64,
+    search_high_block: u64,
+    head_block_number: u64,
+    head_block_hash: String,
+    native_balance_wei: String,
+    oracle_prices_resolved: usize,
+    canonical_boundary_prices: Vec<CanonicalBoundaryPriceSample>,
+    discovered_positions_total: usize,
+    discovered_positions_active: usize,
+    discovered_interactions: usize,
+    external_cashflows_count: usize,
+    checkpoints_count: usize,
+    rpc_timestamp_resolutions: usize,
+    cached_timestamp_resolutions: usize,
+    lot_ledger: LotLedgerSummary,
+    positions: Vec<DiscoveredPositionSummary>,
+    reconcile_exports: ExportedArtifacts,
+    analytics: HistoricalAnalyticsExport,
+}
+
+/// Executes `hpm analyze`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] on invalid address/timestamp/interval/cost-basis arguments or
+/// O(1)-rejected oversized history bounds, or [`CliError::RpcOrIndex`] on disallowed endpoint,
+/// RPC failure, or empty checkpoints.
+#[expect(
+    clippy::too_many_lines,
+    reason = "cohesive general RPC-only wallet analytics pipeline: O(1) bounds, archive bracketing, per-checkpoint canonical oracle pricing, runtime lot ledger, reconciliation export"
+)]
+pub async fn run(
+    args: &AnalyzeArgs,
+    workspace_root: Option<&Path>,
+    data_dir: &Path,
+    erpc_base_url: &str,
+    base_currency_raw: &str,
+    global_format: OutputFormat,
+    style: TerminalStyle,
+) -> Result<(), CliError> {
+    let owner = Address::from_str(args.address.trim()).map_err(|_| {
+        CliError::usage(format!(
+            "invalid --address '{}'; expected 0x-prefixed 20-byte EVM address",
+            args.address
+        ))
+    })?;
+    if owner.is_zero() {
+        return Err(CliError::usage("--address must be a non-zero EVM address"));
+    }
+
+    let chain = parse_chain_arg(&args.chain)?;
+    let base = resolve_base_currency(base_currency_raw, chain)?;
+    let from_ts = parse_timestamp_arg(&args.from)?;
+    let to_ts = parse_timestamp_arg(&args.to)?;
+    if from_ts > to_ts {
+        return Err(CliError::usage(format!(
+            "--from ({from_ts}) must be <= --to ({to_ts})"
+        )));
+    }
+    let cost_basis = parse_cost_basis_arg(&args.cost_basis)?;
+    let cadence = parse_interval_arg(&args.interval, chain)?;
+
+    // Fail closed in O(1) memory BEFORE opening RPC connections or allocating checkpoint schedules.
+    let _expected_cp_count = validate_history_bounds(from_ts, to_ts, &cadence, 0, 0)?;
+
+    let regs = WorkspaceRegistries::load(workspace_root)?;
+    let managed = connect_chain_rpc(chain, args.rpc_url.as_deref(), erpc_base_url).await?;
+    let erpc = managed.client();
+
+    let head = erpc
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await?;
+    if from_ts > head.timestamp {
+        return Err(CliError::usage(format!(
+            "--from ({from_ts}) exceeds canonical chain head timestamp ({}); refusing to clamp future timestamps",
+            head.timestamp
+        )));
+    }
+    if to_ts > head.timestamp {
+        return Err(CliError::usage(format!(
+            "--to ({to_ts}) exceeds canonical chain head timestamp ({}); refusing to clamp future timestamps",
+            head.timestamp
+        )));
+    }
+    let effective_from_ts = from_ts;
+    let effective_to_ts = to_ts;
+
+    let (search_low_block, search_high_block) = bracket_archive_block_range(
+        erpc.as_ref(),
+        chain,
+        &head,
+        effective_from_ts,
+        effective_to_ts,
+    )
+    .await?;
+    let _validated_cp_count = validate_history_bounds(
+        effective_from_ts,
+        effective_to_ts,
+        &cadence,
+        search_low_block,
+        search_high_block,
+    )?;
+
+    // Resolve discovery block bounds tightly around [from, to] using cached binary search.
+    let indexer_dir = data_dir.join("indexer");
+    let store = Arc::new(IndexerStore::open(&indexer_dir)?);
+
+    let start_res = hpm_indexer::resolve_block_by_timestamp_cached(
+        erpc.as_ref(),
+        store.as_ref(),
+        chain,
+        effective_from_ts,
+        search_low_block,
+        search_high_block,
+    )
+    .await?;
+    let end_res = hpm_indexer::resolve_block_by_timestamp_cached(
+        erpc.as_ref(),
+        store.as_ref(),
+        chain,
+        effective_to_ts,
+        start_res.header.block_number,
+        search_high_block,
+    )
+    .await?;
+
+    // Query exact canonical-block AaveV3Oracle prices at window start & end anchors for explicit
+    // audit provenance; `reconstruct_wallet_history` independently queries EVERY checkpoint and
+    // cashflow block at its own canonical block hash via `strict_canonical_aave_oracle`!
+    let boundary_headers = if start_res.header.block_number == end_res.header.block_number {
+        vec![start_res.header]
+    } else {
+        vec![start_res.header, end_res.header]
+    };
+    let boundary_pricing = fetch_canonical_block_pricing(
+        erpc.as_ref(),
+        regs.contracts.as_ref(),
+        &boundary_headers,
+        base.asset_id,
+        base.decimals,
+    )
+    .await;
+    let oracle_prices_resolved = boundary_pricing.total_quotes_resolved;
+    let canonical_boundary_prices =
+        build_boundary_price_samples(&start_res.header, &end_res.header, &boundary_pricing.table);
+
+    let extra_tokens = canonical_chain_tokens(chain);
+    let mut discovery_req = WalletDiscoveryRequest::new(
+        chain,
+        owner,
+        start_res.header.block_number,
+        end_res.header.block_number,
+    );
+    discovery_req.snapshot_header = Some(end_res.header);
+    discovery_req.initial_log_chunk_size = args.log_chunk_size.max(1);
+    discovery_req.extra_tokens = extra_tokens;
+
+    let mut history_req = WalletHistoryRequest::new(
+        chain,
+        owner,
+        effective_from_ts,
+        effective_to_ts,
+        cadence,
+        search_low_block..=search_high_block,
+        base.asset_id,
+    );
+    history_req.initial_log_chunk_size = args.log_chunk_size.max(1);
+    history_req.extra_tokens = canonical_chain_tokens(chain);
+    // STRICT CANONICAL-BLOCK PRICING (ZERO head-price backfill!):
+    history_req.pricing =
+        HistoricalPricingTable::strict_canonical_aave_oracle(base.asset_id, base.decimals);
+    history_req.cache_mode = CheckpointCacheMode::UseAndPopulateCache;
+
+    let mut rt_cfg = RuntimeConfig::strict_defaults(base.asset_id)?;
+    rt_cfg.cost_basis_method = cost_basis;
+    let runtime = HpmRuntime::new(rt_cfg, Arc::clone(&regs.contracts))
+        .with_erpc(Arc::clone(&erpc))
+        .with_indexer_store(Arc::clone(&store));
+
+    let bundle = runtime
+        .analyze_wallet_history(&AnalyzeWalletHistoryRequest {
+            discovery: discovery_req,
+            history: history_req,
+            cost_basis_method: Some(cost_basis),
+            max_stale_blocks: Some(0),
+        })
+        .await?;
+
+    // Consume `bundle.lot_ledger` & `bundle.lot_accounting_warnings` directly from `hpm-runtime`
+    // (opening carry-in lots reconciled from start checkpoint; zero errors silently discarded!).
+    let lot_summary = summarize_lot_ledger(
+        &bundle.lot_ledger,
+        bundle.lot_accounting_warnings,
+        cost_basis,
+    );
+
+    let positions: Vec<DiscoveredPositionSummary> = bundle
+        .discovery
+        .positions
+        .iter()
+        .map(|p| DiscoveredPositionSummary {
+            protocol: format!("{:?}", p.protocol),
+            contract: p.contract,
+            kind: format!("{:?}", p.kind),
+            status: format!("{:?}", p.status),
+            balance_or_shares: format_known_u256(&p.balance_or_shares),
+            first_seen_block: p.first_seen_block,
+            last_seen_block: p.last_seen_block,
+        })
+        .collect();
+    let active_positions_count = bundle
+        .discovery
+        .positions
+        .iter()
+        .filter(|p| p.status == PositionActivityStatus::Active)
+        .count();
+
+    let native_balance_wei = format_known_u256(&bundle.discovery.native_balance);
+    let reconcile_exports = if let Some(ref target) = args.reconcile_export {
+        let enriched_csv = enrich_reconcile_csv(&bundle.csv, &lot_summary);
+        let enriched_json = enrich_reconcile_json(&bundle.json, &lot_summary)?;
+        write_reconciliation_exports(
+            target,
+            chain,
+            owner,
+            &enriched_csv,
+            &enriched_json,
+            &canonical_boundary_prices,
+            &positions,
+            &lot_summary,
+            &end_res.header,
+        )?
+    } else {
+        ExportedArtifacts {
+            csv_path: None,
+            json_path: None,
+            summary_path: None,
+        }
+    };
+
+    let report = AnalyzeCliReport {
+        schema_version: hpm_domain::SCHEMA_VERSION,
+        chain: chain_slug(chain),
+        address: owner,
+        rpc_endpoint: String::from(managed.redacted_endpoint()),
+        pricing_mode: "canonical_block_aave_v3_oracle",
+        base_currency_symbol: base.symbol,
+        base_currency_decimals: base.decimals,
+        from_unix_secs: effective_from_ts,
+        to_unix_secs: effective_to_ts,
+        search_low_block,
+        search_high_block,
+        head_block_number: head.block_number,
+        head_block_hash: format!("{:#x}", head.block_hash),
+        native_balance_wei,
+        oracle_prices_resolved,
+        canonical_boundary_prices,
+        discovered_positions_total: positions.len(),
+        discovered_positions_active: active_positions_count,
+        discovered_interactions: bundle.discovery.interactions.len(),
+        external_cashflows_count: bundle.history.all_cashflows.len(),
+        checkpoints_count: bundle.history.checkpoints.len(),
+        rpc_timestamp_resolutions: bundle.history.rpc_timestamp_resolutions,
+        cached_timestamp_resolutions: bundle.history.cached_timestamp_resolutions,
+        lot_ledger: lot_summary,
+        positions,
+        reconcile_exports,
+        analytics: bundle.export,
+    };
+
+    drop(managed);
+
+    let json_mode = if args.json {
+        JsonMode::ForceJson
+    } else {
+        JsonMode::UseGlobal
+    };
+    let fmt = effective_output_format(global_format, json_mode);
+    if matches!(fmt, OutputFormat::Json | OutputFormat::Ndjson) {
+        return write_stdout_json(&report, fmt);
+    }
+
+    render_human_analytics(&report, base, style)
+}
+
+fn build_boundary_price_samples(
+    start_hdr: &SnapshotHeader,
+    end_hdr: &SnapshotHeader,
+    table: &HistoricalPricingTable,
+) -> Vec<CanonicalBoundaryPriceSample> {
+    let mut samples = Vec::with_capacity(2);
+    for (role, hdr) in [("window_start", start_hdr), ("window_end", end_hdr)] {
+        let native_eth_price_base_e18 = match table.price_at(hdr.block_number, Address::ZERO) {
+            Known::Known(quote) => Some(format!("{}", quote.price_base_e18)),
+            _ => None,
+        };
+        samples.push(CanonicalBoundaryPriceSample {
+            role,
+            block_number: hdr.block_number,
+            block_hash: format!("{:#x}", hdr.block_hash),
+            timestamp: hdr.timestamp,
+            native_eth_price_base_e18,
+        });
+    }
+    samples
+}
+
+fn summarize_lot_ledger(
+    ledger: &LotLedger,
+    mut warnings: Vec<String>,
+    method: CostBasisMethod,
+) -> LotLedgerSummary {
+    let mut opening_lot_count = 0usize;
+    let mut disposal_count = 0usize;
+    for ev in ledger.journal() {
+        if ev.kind == CashFlowKind::InternalRebalance && ev.memo.starts_with("acquire ") {
+            opening_lot_count = opening_lot_count.saturating_add(1);
+        }
+        if ev.memo.starts_with("dispose ") {
+            disposal_count = disposal_count.saturating_add(1);
+        }
+    }
+
+    let remaining_cost_basis_base_raw = match ledger.total_remaining_cost_basis() {
+        Ok(total) => format!("{total}"),
+        Err(err) => {
+            warnings.push(format!("remaining cost basis calculation failed: {err}"));
+            String::from("unavailable")
+        }
+    };
+    let realized_pnl: SignedU256 = ledger.cumulative_realized_pnl();
+    let ext_cf: SignedU256 = ledger.cumulative_external_cashflow();
+    let accounting_complete = warnings.is_empty();
+
+    LotLedgerSummary {
+        cost_basis_method: method,
+        realized_pnl_base_raw: realized_pnl.to_raw_signed_string(),
+        external_cashflow_base_raw: ext_cf.to_raw_signed_string(),
+        remaining_cost_basis_base_raw,
+        cashflow_events_recorded: ledger.journal().len(),
+        opening_lot_count,
+        disposal_count,
+        accounting_complete,
+        accounting_warnings: warnings,
+    }
+}
+
+/// Appends RFC 4180 `lot_accounting_complete,lot_accounting_warnings` columns to every row of
+/// the deterministic historical CSV so incomplete lot accounting is never hidden in CSV exports.
+fn enrich_reconcile_csv(base_csv: &str, lot_summary: &LotLedgerSummary) -> String {
+    let warnings_joined = lot_summary.accounting_warnings.join(" | ");
+    let warnings_escaped = format!("\"{}\"", warnings_joined.replace('"', "\"\""));
+    let complete_str = if lot_summary.accounting_complete {
+        "true"
+    } else {
+        "false"
+    };
+
+    let mut out = String::with_capacity(base_csv.len().saturating_add(256));
+    for (idx, line) in base_csv.lines().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        out.push_str(line);
+        if idx == 0 {
+            out.push_str(",lot_accounting_complete,lot_accounting_warnings\r\n");
+        } else {
+            out.push(',');
+            out.push_str(complete_str);
+            out.push(',');
+            out.push_str(&warnings_escaped);
+            out.push_str("\r\n");
+        }
+    }
+    out
+}
+
+/// Embeds `lot_ledger` (including `accounting_complete` and `accounting_warnings`) into the
+/// exported reconciliation JSON document while preserving every `HistoricalAnalyticsExport` field.
+fn enrich_reconcile_json(
+    base_json: &str,
+    lot_summary: &LotLedgerSummary,
+) -> Result<String, CliError> {
+    let mut doc: serde_json::Value =
+        serde_json::from_str(base_json).map_err(|e| CliError::Codec {
+            detail: format!("failed parsing reconciliation JSON for lot enrichment: {e}"),
+        })?;
+    let lot_val = serde_json::to_value(lot_summary).map_err(|e| CliError::Codec {
+        detail: format!("failed serializing lot ledger summary: {e}"),
+    })?;
+    if let Some(obj) = doc.as_object_mut() {
+        let _ = obj.insert(String::from("lot_ledger"), lot_val);
+    }
+    serde_json::to_string_pretty(&doc).map_err(|e| CliError::Codec {
+        detail: format!("failed serializing enriched reconciliation JSON: {e}"),
+    })
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "renders complete boxed Glacier Ledger historical analytics summary table including lot warnings"
+)]
+fn render_human_analytics(
+    report: &AnalyzeCliReport,
+    base: ResolvedBaseCurrency,
+    style: TerminalStyle,
+) -> Result<(), CliError> {
+    let summary = &report.analytics.summary;
+    let start_nav = summary.start_nav_base_raw.as_deref().map_or_else(
+        || format!("{} unpriced", glyphs::INCOMPLETE),
+        |r| format_scaled_unsigned_denom(r, base.decimals, base.symbol),
+    );
+    let end_nav = summary.end_nav_base_raw.as_deref().map_or_else(
+        || format!("{} unpriced", glyphs::INCOMPLETE),
+        |r| format_scaled_unsigned_denom(r, base.decimals, base.symbol),
+    );
+    let net_cf = format_scaled_signed_denom(
+        &summary.net_external_cashflow_base_raw,
+        base.decimals,
+        base.symbol,
+    );
+    let total_pnl = summary.total_pnl_base_raw.as_deref().map_or_else(
+        || format!("{} unpriced", glyphs::INCOMPLETE),
+        |r| format_scaled_signed_denom(r, base.decimals, base.symbol),
+    );
+    let twr_str = summary
+        .cumulative_twr_bps
+        .map_or_else(|| String::from("n/a"), format_signed_bps);
+    let mwr_str = summary
+        .cumulative_mwr_bps
+        .map_or_else(|| String::from("n/a"), format_signed_bps);
+
+    write_stdout_line(&format!(
+        "╭─ {} ─────────────────────────────────────────────────────────╮",
+        style.signal("HPM HISTORICAL WALLET ANALYTICS (100% RPC-ONLY)")
+    ))?;
+    write_stdout_line(&format!(
+        "│ Wallet   : {:#x} · Chain: {} · Head: #{} ({})",
+        report.address,
+        report.chain,
+        report.head_block_number,
+        short_hex(&report.head_block_hash),
+    ))?;
+    write_stdout_line(&format!(
+        "│ Window   : {} -> {} ({} checkpoints · {} RPC / {} cached ts-resolutions)",
+        report.from_unix_secs,
+        report.to_unix_secs,
+        report.checkpoints_count,
+        report.rpc_timestamp_resolutions,
+        report.cached_timestamp_resolutions,
+    ))?;
+    write_stdout_line(&format!(
+        "│ RPC      : {} · Pricing: {} ({} boundary quotes)",
+        report.rpc_endpoint, report.pricing_mode, report.oracle_prices_resolved,
+    ))?;
+    write_stdout_line(
+        "├─ PERFORMANCE SUMMARY ────────────────────────────────────────────────────────────────────┤",
+    )?;
+    write_stdout_line(&format!(
+        "│  Start NAV : {start_nav:<28} │ End NAV      : {end_nav}"
+    ))?;
+    write_stdout_line(&format!(
+        "│  Net Flow  : {net_cf:<28} │ Total PnL    : {total_pnl}"
+    ))?;
+    write_stdout_line(&format!(
+        "│  Cum. TWR  : {twr_str:<28} │ Cum. MWR     : {mwr_str} · Max DD: {} bps",
+        summary.max_drawdown_bps
+    ))?;
+    write_stdout_line(&format!(
+        "│  Lot Ledger: method={:?} · realized_pnl={} · opening_lots={} · disposals={} · complete={}",
+        report.lot_ledger.cost_basis_method,
+        format_scaled_signed_denom(
+            &report.lot_ledger.realized_pnl_base_raw,
+            base.decimals,
+            base.symbol
+        ),
+        report.lot_ledger.opening_lot_count,
+        report.lot_ledger.disposal_count,
+        report.lot_ledger.accounting_complete,
+    ))?;
+    if !report.lot_ledger.accounting_warnings.is_empty() {
+        write_stdout_line(&format!(
+            "│  {} INCOMPLETE LOT ACCOUNTING ({} warning(s)):",
+            glyphs::WARN,
+            report.lot_ledger.accounting_warnings.len(),
+        ))?;
+        for w in report.lot_ledger.accounting_warnings.iter().take(8) {
+            write_stdout_line(&format!("│    {} {w}", glyphs::WARN))?;
+        }
+    }
+    write_stdout_line(
+        "├─ DISCOVERED POSITIONS & FOOTPRINT ───────────────────────────────────────────────────────┤",
+    )?;
+    write_stdout_line(&format!(
+        "│  Native Balance : {} wei · Active Positions: {}/{} · Interactions: {} · Cashflows: {}",
+        report.native_balance_wei,
+        report.discovered_positions_active,
+        report.discovered_positions_total,
+        report.discovered_interactions,
+        report.external_cashflows_count,
+    ))?;
+    for pos in report
+        .positions
+        .iter()
+        .filter(|p| p.status == "Active")
+        .take(12)
+    {
+        write_stdout_line(&format!(
+            "│    {} {:<18} {:<14} {} bal={}",
+            glyphs::PASS,
+            pos.protocol,
+            pos.kind,
+            short_hex(&format!("{:#x}", pos.contract)),
+            pos.balance_or_shares,
+        ))?;
+    }
+    if let Some(ref csv) = report.reconcile_exports.csv_path {
+        write_stdout_line(
+            "├─ RECONCILIATION ARTIFACTS ───────────────────────────────────────────────────────────────┤",
+        )?;
+        write_stdout_line(&format!("│  {} CSV     : {csv}", glyphs::PASS))?;
+        if let Some(ref json) = report.reconcile_exports.json_path {
+            write_stdout_line(&format!("│  {} JSON    : {json}", glyphs::PASS))?;
+        }
+        if let Some(ref sum) = report.reconcile_exports.summary_path {
+            write_stdout_line(&format!("│  {} Summary : {sum}", glyphs::PASS))?;
+        }
+    }
+    write_stdout_line(
+        "╰──────────────────────────────────────────────────────────────────────────────────────────╯",
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "writes deterministic CSV, JSON, and summary reconciliation artifacts to target directory or file"
+)]
+fn write_reconciliation_exports(
+    target: &Path,
+    chain: Chain,
+    owner: Address,
+    csv: &str,
+    json: &str,
+    canonical_boundary_prices: &[CanonicalBoundaryPriceSample],
+    positions: &[DiscoveredPositionSummary],
+    lot_summary: &LotLedgerSummary,
+    anchor: &SnapshotHeader,
+) -> Result<ExportedArtifacts, CliError> {
+    let ext = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if matches!(ext.as_deref(), Some("csv")) {
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| CliError::io("create reconcile dir", e))?;
+        }
+        fs::write(target, csv).map_err(|e| CliError::io("write reconcile CSV", e))?;
+        return Ok(ExportedArtifacts {
+            csv_path: Some(format!("{}", target.display())),
+            json_path: None,
+            summary_path: None,
+        });
+    }
+    if matches!(ext.as_deref(), Some("json")) {
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| CliError::io("create reconcile dir", e))?;
+        }
+        fs::write(target, json).map_err(|e| CliError::io("write reconcile JSON", e))?;
+        return Ok(ExportedArtifacts {
+            csv_path: None,
+            json_path: Some(format!("{}", target.display())),
+            summary_path: None,
+        });
+    }
+
+    fs::create_dir_all(target).map_err(|e| CliError::io("create reconcile export dir", e))?;
+    let stem = format!("reconcile_{}_{:x}", chain_slug(chain), owner);
+    let csv_path = target.join(format!("{stem}.csv"));
+    let json_path = target.join(format!("{stem}.json"));
+    let summary_path = target.join(format!("{stem}_summary.json"));
+
+    fs::write(&csv_path, csv).map_err(|e| CliError::io("write reconcile CSV", e))?;
+    fs::write(&json_path, json).map_err(|e| CliError::io("write reconcile JSON", e))?;
+
+    let summary_doc = SummaryArtifact {
+        schema_version: hpm_domain::SCHEMA_VERSION,
+        chain: chain_slug(chain),
+        address: owner,
+        pricing_mode: "canonical_block_aave_v3_oracle",
+        anchor_block_number: anchor.block_number,
+        anchor_block_hash: format!("{:#x}", anchor.block_hash),
+        anchor_timestamp: anchor.timestamp,
+        canonical_boundary_prices,
+        lot_ledger: lot_summary,
+        positions,
+    };
+    let summary_json = serde_json::to_string_pretty(&summary_doc).map_err(|e| CliError::Codec {
+        detail: format!("failed serializing reconciliation summary: {e}"),
+    })?;
+    fs::write(&summary_path, summary_json)
+        .map_err(|e| CliError::io("write reconcile summary JSON", e))?;
+
+    Ok(ExportedArtifacts {
+        csv_path: Some(format!("{}", csv_path.display())),
+        json_path: Some(format!("{}", json_path.display())),
+        summary_path: Some(format!("{}", summary_path.display())),
+    })
+}
+
+fn canonical_chain_tokens(chain: Chain) -> Vec<Address> {
+    canonical_oracle_token_specs(chain)
+        .into_iter()
+        .map(|(a, _)| a)
+        .collect()
+}
+
+fn format_known_u256(val: &Known<U256>) -> String {
+    match val {
+        Known::Known(v) => format!("{v}"),
+        Known::Stale {
+            value,
+            older_than_blocks,
+            ..
+        } => format!("{value} (stale +{older_than_blocks} blk)"),
+        Known::Unknown(r) => format!("unknown({r:?})"),
+        Known::Unavailable(r) => format!("unavailable({r:?})"),
+        Known::Unsupported(r) => format!("unsupported({r:?})"),
+    }
+}
+
+fn parse_cost_basis_arg(raw: &str) -> Result<CostBasisMethod, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fifo" => Ok(CostBasisMethod::Fifo),
+        "weighted_average" | "weighted-average" | "avg" => Ok(CostBasisMethod::WeightedAverage),
+        "specific_id" | "specific-id" | "specific" => Err(CliError::usage(
+            "--cost-basis specific_id requires explicit per-disposal lot selections which are not supplied by RPC-only historical replay; use fifo or weighted_average",
+        )),
+        other => Err(CliError::usage(format!(
+            "unsupported --cost-basis '{other}'; expected fifo or weighted_average"
+        ))),
+    }
+}
+
+fn parse_interval_arg(raw: &str, chain: Chain) -> Result<CheckpointCadence, CliError> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "hourly" | "1h" => Ok(CheckpointCadence::Hourly),
+        "daily" | "1d" => Ok(CheckpointCadence::Daily),
+        "weekly" | "1w" => Ok(CheckpointCadence::Weekly),
+        "6h" => Ok(CheckpointCadence::CustomIntervalSecs(21_600)),
+        "block" => {
+            let secs = match chain {
+                Chain::EthereumMainnet => 12,
+                Chain::Base | Chain::Optimism => 2,
+                Chain::ArbitrumOne => 1,
+            };
+            Ok(CheckpointCadence::CustomIntervalSecs(secs))
+        }
+        _ => {
+            if let Some(rest) = lower.strip_prefix("blocks:") {
+                let n = rest.parse::<u64>().map_err(|_| {
+                    CliError::usage(format!("invalid block step in --interval '{raw}'"))
+                })?;
+                if n == 0 {
+                    return Err(CliError::usage("--interval blocks:<N> requires N >= 1"));
+                }
+                let secs_per_blk: u64 = match chain {
+                    Chain::EthereumMainnet => 12,
+                    Chain::Base | Chain::Optimism => 2,
+                    Chain::ArbitrumOne => 1,
+                };
+                return Ok(CheckpointCadence::CustomIntervalSecs(
+                    n.saturating_mul(secs_per_blk).max(1),
+                ));
+            }
+            Err(CliError::usage(format!(
+                "unsupported --interval '{raw}'; expected hourly, daily, weekly, 6h, block, or blocks:<N>"
+            )))
+        }
+    }
+}
+
+/// Parses an ISO-8601 UTC date/datetime (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ`) or raw Unix
+/// timestamp in seconds into `u64` Unix seconds (pure checked integer math, zero external deps).
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the string is not a valid Unix timestamp or ISO-8601 UTC date.
+pub fn parse_timestamp_arg(raw: &str) -> Result<u64, CliError> {
+    let s = raw.trim();
+    if let Ok(unix) = s.parse::<u64>() {
+        return Ok(unix);
+    }
+
+    let cleaned = s
+        .strip_suffix('Z')
+        .or_else(|| s.strip_suffix('z'))
+        .unwrap_or(s);
+    let (date_part, time_part) = match cleaned.split_once('T').or_else(|| cleaned.split_once(' ')) {
+        Some((d, t)) => (d, Some(t)),
+        None => (cleaned, None),
+    };
+
+    let mut d_parts = date_part.split('-');
+    let year = d_parts
+        .next()
+        .and_then(|p| p.parse::<i64>().ok())
+        .ok_or_else(|| CliError::usage(format!("invalid ISO-8601 timestamp '{raw}'")))?;
+    let month = d_parts
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .ok_or_else(|| CliError::usage(format!("invalid ISO-8601 timestamp '{raw}'")))?;
+    let day = d_parts
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .ok_or_else(|| CliError::usage(format!("invalid ISO-8601 timestamp '{raw}'")))?;
+    if d_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(CliError::usage(format!(
+            "invalid ISO-8601 date components in '{raw}'"
+        )));
+    }
+
+    let (hour, min, sec) = if let Some(tp) = time_part {
+        let mut t_parts = tp.split(':');
+        let h = t_parts
+            .next()
+            .and_then(|p| p.parse::<u64>().ok())
+            .ok_or_else(|| CliError::usage(format!("invalid ISO-8601 time in '{raw}'")))?;
+        let m = t_parts
+            .next()
+            .and_then(|p| p.parse::<u64>().ok())
+            .ok_or_else(|| CliError::usage(format!("invalid ISO-8601 time in '{raw}'")))?;
+        let sc = t_parts
+            .next()
+            .and_then(|p| p.split('.').next())
+            .and_then(|p| p.parse::<u64>().ok())
+            .unwrap_or(0);
+        if h > 23 || m > 59 || sc > 60 {
+            return Err(CliError::usage(format!(
+                "out-of-range ISO-8601 time in '{raw}'"
+            )));
+        }
+        (h, m, sc)
+    } else {
+        (0, 0, 0)
+    };
+
+    let days = days_from_civil(year, month, day)?;
+    let secs = days
+        .checked_mul(86_400)
+        .and_then(|v| v.checked_add(hour.saturating_mul(3_600)))
+        .and_then(|v| v.checked_add(min.saturating_mul(60)))
+        .and_then(|v| v.checked_add(sec))
+        .ok_or_else(|| CliError::usage(format!("timestamp overflow for '{raw}'")))?;
+    Ok(secs)
+}
+
+/// Howard Hinnant's exact integer civil-date -> days since `1970-01-01` conversion.
+fn days_from_civil(year: i64, month: u32, day: u32) -> Result<u64, CliError> {
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let y = if m <= 2 { year.saturating_sub(1) } else { year };
+    let era = (if y >= 0 { y } else { y.saturating_sub(399) })
+        .checked_div(400)
+        .unwrap_or(0);
+    let yoe = y.saturating_sub(era.saturating_mul(400));
+    let mp = if m > 2 {
+        m.saturating_sub(3)
+    } else {
+        m.saturating_add(9)
+    };
+    let doy = 153i64
+        .saturating_mul(mp)
+        .saturating_add(2)
+        .checked_div(5)
+        .unwrap_or(0)
+        .saturating_add(d.saturating_sub(1));
+    let doe = yoe
+        .saturating_mul(365)
+        .saturating_add(yoe.checked_div(4).unwrap_or(0))
+        .saturating_sub(yoe.checked_div(100).unwrap_or(0))
+        .saturating_add(doy);
+    let days = era
+        .saturating_mul(146_097)
+        .saturating_add(doe)
+        .saturating_sub(719_468);
+    u64::try_from(days).map_err(|_| CliError::usage("timestamp precedes 1970-01-01 Unix epoch"))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{B256, U256, address};
+    use hpm_domain::{
+        AssetId, BlockRef, Chain, CostBasisMethod, Known, ProtocolId, UnknownReason,
+        ValuationCompleteness, YieldComponentKind,
+    };
+    use hpm_indexer::history::{
+        CacheOrigin, CashflowDirection, ExternalCashflowRecord, HistoricalBalanceEntry,
+        WalletHistoryCheckpoint, WalletHistoryReport,
+    };
+    use hpm_indexer::{DiscoveredPositionKind, PositionActivityStatus};
+    use hpm_runtime::runtime::populate_wallet_lot_ledger;
+
+    use super::{
+        enrich_reconcile_csv, enrich_reconcile_json, parse_cost_basis_arg, summarize_lot_ledger,
+    };
+    use crate::error::CliError;
+
+    #[test]
+    fn specific_id_cost_basis_fails_closed() -> Result<(), String> {
+        for raw in ["specific_id", "specific-id", "specific"] {
+            match parse_cost_basis_arg(raw) {
+                Err(CliError::Usage { .. }) => {}
+                other => {
+                    return Err(format!(
+                        "cost basis '{raw}' must fail closed with CliError::Usage, got {other:?}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs synthetic start-block holding + partial/unpriced outflows and verifies LotLedgerSummary + CSV + JSON enrichment"
+    )]
+    fn lot_summary_reconciles_opening_lots_and_surfaces_warnings_in_csv_and_json()
+    -> Result<(), String> {
+        let owner = address!("0x1111111111111111111111111111111111111111");
+        let usdc = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+        let weth = address!("0x4200000000000000000000000000000000000006");
+        let base_asset = AssetId::erc20(Chain::Base, usdc);
+
+        let start_cp = WalletHistoryCheckpoint {
+            block_ref: BlockRef {
+                chain: Chain::Base,
+                number: 100,
+                hash: B256::repeat_byte(0x01),
+                parent_hash: B256::repeat_byte(0x00),
+                state_root: B256::ZERO,
+                timestamp: 1_760_000_000,
+            },
+            native_balance: Known::Known(U256::ZERO),
+            native_value_base: Known::Known(U256::ZERO),
+            balances: vec![HistoricalBalanceEntry {
+                contract: weth,
+                protocol: ProtocolId::Weth,
+                kind: DiscoveredPositionKind::TokenBalance,
+                yield_tag: YieldComponentKind::Principal,
+                status: PositionActivityStatus::Active,
+                quantity: Known::Known(U256::from(100u64)),
+                debt: None,
+                rewards: None,
+                exchange_rate_e18: None,
+                value_base: Known::Known(U256::from(1_000u64)),
+            }],
+            external_cashflows: Vec::new(),
+            total_mark_base: Known::Known(U256::from(1_000u64)),
+            completeness: ValuationCompleteness::Complete,
+            origin: CacheOrigin::RpcArchive,
+        };
+        let partial_outflow = ExternalCashflowRecord {
+            block_number: 110,
+            timestamp: 1_760_000_100,
+            tx_hash: B256::repeat_byte(0x02),
+            log_index: 0,
+            protocol: ProtocolId::Weth,
+            asset: weth,
+            direction: CashflowDirection::Outflow,
+            amount_raw: U256::from(40u64),
+            amount_base: Known::Known(U256::from(500u64)),
+        };
+        let unpriced_outflow = ExternalCashflowRecord {
+            block_number: 120,
+            timestamp: 1_760_000_200,
+            tx_hash: B256::repeat_byte(0x03),
+            log_index: 1,
+            protocol: ProtocolId::Weth,
+            asset: weth,
+            direction: CashflowDirection::Outflow,
+            amount_raw: U256::from(10u64),
+            amount_base: Known::Unknown(UnknownReason::MissingOraclePrice),
+        };
+
+        let history = WalletHistoryReport {
+            chain: Chain::Base,
+            owner,
+            base_currency: base_asset,
+            from_ts: 1_760_000_000,
+            to_ts: 1_760_000_200,
+            checkpoints: vec![start_cp],
+            all_cashflows: vec![partial_outflow, unpriced_outflow],
+            rpc_timestamp_resolutions: 1,
+            cached_timestamp_resolutions: 0,
+        };
+
+        let (ledger, warnings) = populate_wallet_lot_ledger(&history, CostBasisMethod::Fifo, 0)
+            .map_err(|e| format!("populate_wallet_lot_ledger: {e}"))?;
+        let summary = summarize_lot_ledger(&ledger, warnings, CostBasisMethod::Fifo);
+
+        if summary.opening_lot_count != 1 {
+            return Err(format!(
+                "expected 1 opening carry-in lot from start block, got {}",
+                summary.opening_lot_count
+            ));
+        }
+        if summary.disposal_count != 1 {
+            return Err(format!(
+                "expected 1 priced disposal against opening lot, got {}",
+                summary.disposal_count
+            ));
+        }
+        if summary.accounting_complete {
+            return Err(String::from(
+                "unpriced cashflow must mark accounting_complete = false",
+            ));
+        }
+        if summary.accounting_warnings.is_empty() {
+            return Err(String::from("expected explicit accounting warning"));
+        }
+
+        let csv = enrich_reconcile_csv("col_a,col_b\r\n1,2\r\n", &summary);
+        let lines: Vec<&str> = csv.lines().collect();
+        if lines.len() != 2 {
+            return Err(format!("expected 2 CSV lines, got {}", lines.len()));
+        }
+        let header = lines.first().copied().unwrap_or("");
+        let row = lines.get(1).copied().unwrap_or("");
+        if !header.ends_with(",lot_accounting_complete,lot_accounting_warnings") {
+            return Err(format!("unexpected enriched CSV header: {header}"));
+        }
+        if !row.contains(",false,\"") {
+            return Err(format!(
+                "enriched CSV row missing incomplete lot warning flag: {row}"
+            ));
+        }
+
+        let enriched_json = enrich_reconcile_json("{\"series\":[]}", &summary)
+            .map_err(|e| format!("enrich_reconcile_json: {e}"))?;
+        let parsed: serde_json::Value = serde_json::from_str(&enriched_json)
+            .map_err(|e| format!("parse enriched json: {e}"))?;
+        if parsed
+            .get("lot_ledger")
+            .and_then(|l| l.get("accounting_complete"))
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        {
+            return Err(format!(
+                "enriched JSON missing lot_ledger.accounting_complete=false: {parsed}"
+            ));
+        }
+        Ok(())
+    }
+}

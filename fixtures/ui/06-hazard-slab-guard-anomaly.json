@@ -1,0 +1,194 @@
+{
+  "frozen_unix_secs": 1795876200,
+  "problem": {
+    "code": "HPM-E5010",
+    "detail": "Simulated realizable unwind drain of 312 bps and unlimited approval to 0x8b4E...48A2 blocked by HpmPostConditionGuard.",
+    "diag_code": "E5010",
+    "diagnostics": [],
+    "instance": "/v1/simulate",
+    "schema_version": "1.0.0",
+    "status": 422,
+    "title": "Scam/Drain Loss Guard Triggered",
+    "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+    "type": "https://hpm.local/problems/HPM-E5010"
+  },
+  "scenario": "hazard_slab_guard_anomaly",
+  "schema_version": "1.0.0",
+  "simulation": {
+    "approval_digest": "0x9c0f488b1769caa21ce0ea54a3a5b0c4ee9e7fc0dfe058ed8d04563684fda4e0",
+    "approval_digest_suffix": "blocked",
+    "can_approve": false,
+    "certificate": null,
+    "claim_graph": {
+      "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "capacity_haircut_base": "0",
+      "excluded_look_through_count": 0,
+      "gross_mark_base": "50000000000",
+      "gross_realizable_base": "48440000000",
+      "held_root_count": 1,
+      "net_mark_base": "50000000000",
+      "net_realizable_base": "48440000000",
+      "total_liabilities_base": "0"
+    },
+    "confirmation_tier": "blocked_hazard",
+    "dual_valuation": {
+      "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "completeness": "complete",
+      "friction_breakdown": {
+        "gas_cost_base": "5000000",
+        "protocol_exit_fees_base": "20000000",
+        "slippage_base": "140000000",
+        "unexplained_leak_base": "1395000000"
+      },
+      "inefficiency_gap_base": "1560000000",
+      "inefficiency_gap_bps": 312,
+      "joint_realizable_base": null,
+      "mark_outcome": "valued",
+      "onchain_mark_base": "50000000000",
+      "status": "critical_anomaly_or_trap",
+      "swap_realizable_base": "48440000000",
+      "unwind_outcome": "valued"
+    },
+    "execution_id": "0xa9f83dc9788472dbcd96b5cc105bd3a08f19ca6d5e3e4422d9d372287c908423",
+    "guard_pin_receipts": [
+      {
+        "checks_digest": "0x69131ba5e224a650071aa53838be32438923bf35d29e5c15ff7c40f2c595604c",
+        "codehash_pin_count": 3,
+        "guard_address": "0x5C84d2A93f17E6B084a29C51d7f30E68b421A9C7",
+        "health_check_count": 0,
+        "mandatory_guard_call_index": 3,
+        "min_output_check_count": 1,
+        "status": "failed_revert"
+      }
+    ],
+    "guard_verified_onchain": true,
+    "plan_id": "0x7815695f2146eeb5e5de49c66912e1c1def4796dd95f42eef1c7f781f77c34b0",
+    "report": {
+      "approval_deltas": [
+        {
+          "next_raw": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+          "owner": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+          "previous_raw": "0",
+          "spender": "0x8B4e91c7d20a5f63e184c9B2D07a3F56e91c48A2",
+          "token": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+        }
+      ],
+      "approval_digest": "0x9c0f488b1769caa21ce0ea54a3a5b0c4ee9e7fc0dfe058ed8d04563684fda4e0",
+      "block_ref": {
+        "chain": "base",
+        "chain_id": 8453,
+        "hash": "0x8f4c2a91e3b7d5064c8a1f9e2b7d40536a8e1c94f2b5703d6e1a84c9b2f057e3",
+        "number": 54218400,
+        "parent_hash": "0x3d9a7c14f8b2e6059a4d7c1e3f8b52061c9e4a73b8d2605f4a1c9e7b3d8025f6",
+        "state_root": "0x6e2b9d47a1f5c8302e7b9d4a6f1c58034b9e2d76a1f8305c7d4b9e1a6f2083c5",
+        "timestamp": 1795876196
+      },
+      "bundle_id": 1,
+      "certificate": null,
+      "decoded_events": [],
+      "dual_valuation": {
+        "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "completeness": "complete",
+        "friction_breakdown": {
+          "gas_cost_base": "5000000",
+          "protocol_exit_fees_base": "20000000",
+          "slippage_base": "140000000",
+          "unexplained_leak_base": "1395000000"
+        },
+        "inefficiency_gap_base": "1560000000",
+        "inefficiency_gap_bps": 312,
+        "joint_realizable_base": null,
+        "mark_outcome": "valued",
+        "onchain_mark_base": "50000000000",
+        "status": "critical_anomaly_or_trap",
+        "swap_realizable_base": "48440000000",
+        "unwind_outcome": "valued"
+      },
+      "gas_breakdown": {
+        "base_fee_wei": "8000000",
+        "chain": "base",
+        "effective_gas_price_wei": "10000000",
+        "execution_fee_wei": "1418000000000",
+        "gas_limit": 250000,
+        "l1_data_fee_wei": "81000000000000",
+        "operator_fee_wei": "980000000000",
+        "priority_fee_wei": "2000000",
+        "total_fee_base_raw": "5000000",
+        "total_native_fee_wei": "83398000000000",
+        "tx_gas_used": 141800
+      },
+      "plan_id": "0x7815695f2146eeb5e5de49c66912e1c1def4796dd95f42eef1c7f781f77c34b0",
+      "revert_reason": {
+        "raw_data_hex": "0x79454b19",
+        "reason": "HpmPostConditionGuard::BalanceFloorNotMet(token=0xE00b...7b81, expected>=49500000000, actual=48440000000)",
+        "selector": "0x79454b19",
+        "source_span": null,
+        "target": "0x5C84d2A93f17E6B084a29C51d7f30E68b421A9C7"
+      },
+      "risk_alerts": [
+        {
+          "alert_id": "hazard_unlimited_approval",
+          "blocks_approval": true,
+          "details": {
+            "allowance_raw": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+            "is_unlimited": true,
+            "kind": "unexpected_approval",
+            "spender": "0x8b4e91c7d20a5f63e184c9b2d07a3f56e91c48a2",
+            "token": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+          },
+          "kind": "unexpected_approval",
+          "severity": "critical",
+          "summary": "CRITICAL: Unlimited ERC-20 approval (2^256-1) granted to unallowlisted spender 0x8b4E...48A2."
+        },
+        {
+          "alert_id": "hazard_net_drain_312bps",
+          "blocks_approval": true,
+          "details": {
+            "kind": "net_base_value_drain",
+            "loss_base_raw": "1560000000",
+            "loss_bps": 312,
+            "post_base_raw": "48440000000",
+            "pre_base_raw": "50000000000",
+            "threshold_bps": 250
+          },
+          "kind": "net_base_value_drain",
+          "severity": "critical",
+          "summary": "CRITICAL: Simulated net value drain of 312 bps (1,560.00 USDC) breaches RiskMandate cap of 250 bps."
+        },
+        {
+          "alert_id": "hazard_codehash_drift",
+          "blocks_approval": true,
+          "details": {
+            "call_type": "DELEGATECALL",
+            "kind": "untrusted_code_execution",
+            "observed_codehash": "0x5cc4b9c357c943afeaca3e3afdf9db5c5b66e446eff17d5c06ba63251eeb534a",
+            "target": "0x8b4e91c7d20a5f63e184c9b2d07a3f56e91c48a2"
+          },
+          "kind": "untrusted_code_execution",
+          "severity": "critical",
+          "summary": "CRITICAL: DELEGATECALL targeted unverified bytecode hash absent from contracts/manifest.toml."
+        }
+      ],
+      "schema_version": "1.0.0",
+      "state_diff_summary": {
+        "emitted_logs": 2,
+        "storage_writes": 8,
+        "touched_accounts": 5
+      },
+      "success": false,
+      "token_deltas": [
+        {
+          "account": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+          "asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "delta_raw_signed": "-1560000000",
+          "display": "-1,560.00 USDC"
+        }
+      ]
+    },
+    "schema_version": "1.0.0",
+    "signable": false,
+    "simulation_mode": "live_fork",
+    "unsigned_tx_count": 0
+  },
+  "verdict_headline": "Do not sign."
+}

@@ -1,0 +1,726 @@
+{
+  "frozen_unix_secs": 1795876200,
+  "parallel_pre_async": {
+    "async_strategy": "parallel_pre_async",
+    "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    "can_approve": false,
+    "dag": {
+      "async_boundaries": [
+        {
+          "boundary_id": 1,
+          "bridge_protocol": "across_v3",
+          "dependent_bundle_ids": [
+            3
+          ],
+          "dest_chain": "base",
+          "expected_arrival_p50_secs": 18,
+          "expected_arrival_p95_secs": 65,
+          "from_wave": 0,
+          "requires_explicit_approval": true,
+          "requires_fresh_resimulation": true,
+          "source_bundle_id": 1,
+          "source_chain": "mainnet",
+          "status": "pending",
+          "to_wave": 1
+        }
+      ],
+      "atomic_bundles": [
+        {
+          "approval_digest": "0x57c80598147270b1c89ecac81cffaa1298ce5191bbee4bc498119ef26584f790",
+          "bundle_id": 1,
+          "calldata_hash": "0x23d4073a633440ec4f7bad92b296c030a2ef28785fca721729034c08d9a7dd6d",
+          "chain": "mainnet",
+          "execution_id": "0xfa42dc8c90c7901032c208f92fc4e84f7b7bdce61068670f26a8e8147019bf4f",
+          "executor": "0xcA11bde05977b3631167028862bE2a173976CA11",
+          "node_indices": [
+            0,
+            1,
+            2
+          ],
+          "required_boundaries": [],
+          "sender": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+          "simulation": null,
+          "target": "weiroll",
+          "wave": 0
+        },
+        {
+          "approval_digest": "0x4de489a1f909986a40b54a8bb448082faa1b78c7ab4fe799c3da9754e5304ace",
+          "bundle_id": 2,
+          "calldata_hash": "0xbfb34790f8b7460822ac933081cd0d382b41acb6d86f3ad8620cd52d22f72cb1",
+          "chain": "base",
+          "execution_id": "0xb7003be525a695ba137029b6ee2f762b4f16d40a87e83ce61b6b9d4d0bae3ac1",
+          "executor": "0xcA11bde05977b3631167028862bE2a173976CA11",
+          "node_indices": [
+            3
+          ],
+          "required_boundaries": [],
+          "sender": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+          "simulation": null,
+          "target": "multicall3",
+          "wave": 0
+        },
+        {
+          "approval_digest": "0xd6ecc1efd0c3e9d1bdd9cb80eedecabb15a30a456c605dbdd37c87c251a348cd",
+          "bundle_id": 3,
+          "calldata_hash": "0x734d2101624a2796feeb2d9d4d9bb51170a8c967c44c80fbe7baacea90de096d",
+          "chain": "base",
+          "execution_id": "0x72fe25bd894d16e551eaca81262d43390c66b5f5ef5f2b11d1c39a16b796e77f",
+          "executor": "0xcA11bde05977b3631167028862bE2a173976CA11",
+          "node_indices": [
+            4,
+            5,
+            6
+          ],
+          "required_boundaries": [
+            1
+          ],
+          "sender": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+          "simulation": null,
+          "target": "makina:makina_core_v2",
+          "wave": 1
+        }
+      ],
+      "edges": [
+        {
+          "amount_raw": "12500000000000000000",
+          "asset": "1:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+          "base_value_raw": "42660560000",
+          "from": 0,
+          "kind": "runtime_binding",
+          "to": 1
+        },
+        {
+          "amount_raw": "12500000000000000000",
+          "asset": "1:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+          "base_value_raw": "42660560000",
+          "from": 1,
+          "kind": "token_flow",
+          "to": 2
+        },
+        {
+          "amount_raw": "12498100000000000000",
+          "asset": "8453:0x4200000000000000000000000000000000000006",
+          "base_value_raw": "42654160000",
+          "from": 2,
+          "kind": "async_bridge_arrival",
+          "to": 4
+        },
+        {
+          "amount_raw": "11428100000000000000",
+          "asset": "8453:0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452",
+          "base_value_raw": "42589120000",
+          "from": 4,
+          "kind": "runtime_binding",
+          "to": 5
+        },
+        {
+          "amount_raw": null,
+          "asset": null,
+          "base_value_raw": null,
+          "from": 5,
+          "kind": "resource_order",
+          "to": 6
+        }
+      ],
+      "nodes": [
+        {
+          "abi_call": "WETH9.deposit{value: 12500000000000000000}()",
+          "bundle_id": 1,
+          "chain": "mainnet",
+          "idx": 0,
+          "kind": "deposit",
+          "label": "Wrap 12.50 ETH -> WETH",
+          "position_id": "eth_funding_root",
+          "source_span": null,
+          "stage": "Transaction",
+          "state": "ready",
+          "token_in": [
+            {
+              "amount_raw": "12500000000000000000",
+              "asset": "1:native",
+              "display": "12.500000 ETH"
+            }
+          ],
+          "token_out": [
+            {
+              "amount_raw": "12500000000000000000",
+              "asset": "1:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+              "display": "12.500000 WETH"
+            }
+          ],
+          "wave": 0
+        },
+        {
+          "abi_call": "ConvexRouteMerger.executeBatch(legs: 3, tokenOut: 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2, minOut: 12500000000000000000)",
+          "bundle_id": 1,
+          "chain": "mainnet",
+          "idx": 1,
+          "kind": "convex_swap",
+          "label": "Convex Merged Swap (3 legs -> WETH)",
+          "position_id": null,
+          "source_span": null,
+          "stage": "Transaction",
+          "state": "ready",
+          "token_in": [
+            {
+              "amount_raw": "12500000000000000000",
+              "asset": "1:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+              "display": "12.500000 WETH"
+            }
+          ],
+          "token_out": [
+            {
+              "amount_raw": "12500000000000000000",
+              "asset": "1:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+              "display": "12.500000 WETH"
+            }
+          ],
+          "wave": 0
+        },
+        {
+          "abi_call": "AcrossV3SpokePool.depositV3(depositor: 0x7a93...2A38, recipient: 0x7a93...2A38, inputToken: WETH, outputToken: WETH_BASE, inputAmount: 12500000000000000000, outputAmount: 12498100000000000000, destinationChainId: 8453)",
+          "bundle_id": 1,
+          "chain": "mainnet",
+          "idx": 2,
+          "kind": "bridge",
+          "label": "Across v3 depositV3 (Mainnet -> Base)",
+          "position_id": null,
+          "source_span": null,
+          "stage": "Transaction",
+          "state": "ready",
+          "token_in": [
+            {
+              "amount_raw": "12500000000000000000",
+              "asset": "1:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+              "display": "12.500000 WETH"
+            }
+          ],
+          "token_out": [
+            {
+              "amount_raw": "12498100000000000000",
+              "asset": "8453:0x4200000000000000000000000000000000000006",
+              "display": "12.498100 WETH"
+            }
+          ],
+          "wave": 0
+        },
+        {
+          "abi_call": "AerodromeCLGauge.getReward(account: 0x7a93...2A38)",
+          "bundle_id": 2,
+          "chain": "base",
+          "idx": 3,
+          "kind": "claim",
+          "label": "Claim AERO Incentives (Independent Base Pre-Async)",
+          "position_id": "base_aero_gauge",
+          "source_span": null,
+          "stage": "Transaction",
+          "state": "ready",
+          "token_in": [],
+          "token_out": [
+            {
+              "amount_raw": "148200000000000000000",
+              "asset": "8453:0x940181a94A35A4569E4529A3CDfB74e38FD98631",
+              "display": "148.200000 AERO"
+            }
+          ],
+          "wave": 0
+        },
+        {
+          "abi_call": "BeefyClmVault.deposit(amount0: 6249050000000000000, amount1: 5179050000000000000, minShares: 11428100000000000000)",
+          "bundle_id": 3,
+          "chain": "base",
+          "idx": 4,
+          "kind": "deposit",
+          "label": "Mint wstETH + Enter Beefy CLM Vault",
+          "position_id": "eth_stack.beefy_clm",
+          "source_span": null,
+          "stage": "Transaction",
+          "state": "ready",
+          "token_in": [
+            {
+              "amount_raw": "12498100000000000000",
+              "asset": "8453:0x4200000000000000000000000000000000000006",
+              "display": "12.498100 WETH"
+            }
+          ],
+          "token_out": [
+            {
+              "amount_raw": "11428100000000000000",
+              "asset": "8453:0x1C7877051af66a0BC519f1245Eb1FaCFdB2F2A41",
+              "display": "11.428100 mooAeroCLM"
+            }
+          ],
+          "wave": 1
+        },
+        {
+          "abi_call": "PendleRouterV4.mintPyFromToken(receiver: 0x7a93...2A38, YT: 0xE00b...7b81, minPyOut: 11428100000000000000, input: mooAeroCLM)",
+          "bundle_id": 3,
+          "chain": "base",
+          "idx": 5,
+          "kind": "deposit",
+          "label": "Pendle v4 Router Mint PT-aBasWstETH",
+          "position_id": "eth_stack.pendle_pt",
+          "source_span": null,
+          "stage": "Transaction",
+          "state": "ready",
+          "token_in": [
+            {
+              "amount_raw": "11428100000000000000",
+              "asset": "8453:0x1C7877051af66a0BC519f1245Eb1FaCFdB2F2A41",
+              "display": "11.428100 mooAeroCLM"
+            }
+          ],
+          "token_out": [
+            {
+              "amount_raw": "11428100000000000000",
+              "asset": "8453:0xE00bd3Df25fb187d6ABBB620b3dfd19839947b81",
+              "display": "11.428100 PT-aBasWstETH"
+            }
+          ],
+          "wave": 1
+        },
+        {
+          "abi_call": "HpmPostConditionGuard.verifyAll(deadline: 1795876320, codeChecks: 7, balanceFloors: 2, healthChecks: 1)",
+          "bundle_id": 3,
+          "chain": "base",
+          "idx": 6,
+          "kind": "assert",
+          "label": "Terminal HpmPostConditionGuard STATICCALL (FC-10)",
+          "position_id": null,
+          "source_span": null,
+          "stage": "Transaction",
+          "state": "ready",
+          "token_in": [],
+          "token_out": [],
+          "wave": 1
+        }
+      ]
+    },
+    "diagnostics": {
+      "diagnostics": [],
+      "error_count": 0,
+      "schema_version": "1.0.0",
+      "warning_count": 0
+    },
+    "dual_valuation_preview": {
+      "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "completeness": "complete",
+      "friction_breakdown": {
+        "gas_cost_base": "4820000",
+        "protocol_exit_fees_base": "34490000",
+        "slippage_base": "134200000",
+        "unexplained_leak_base": "0"
+      },
+      "inefficiency_gap_base": "173510000",
+      "inefficiency_gap_bps": 41,
+      "joint_realizable_base": "42692150000",
+      "mark_outcome": "valued",
+      "onchain_mark_base": "42804010000",
+      "status": "nominal",
+      "swap_realizable_base": "42630500000",
+      "unwind_outcome": "valued"
+    },
+    "optimization_summary": {
+      "coalesced_approvals_count": 2,
+      "eliminated_bridges_count": 1,
+      "estimated_gas_saved_units": 248600,
+      "estimated_slippage_saved_base_raw": "41200000",
+      "merged_swap_groups": 3,
+      "netted_flows": [
+        {
+          "asset": "1:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+          "chain": "mainnet",
+          "consumer_position": "eth_funding_root",
+          "netted_amount_raw": "5400000000000000000",
+          "supplier_position": "eth_rebalance_out"
+        }
+      ],
+      "pooled_reads_count": 6
+    },
+    "plan_id": "0xbc457944de1566436925574588d280f9d5eb1d5e8951600a3ce402ba23a98465",
+    "program_id": "0xae4df14dd435c14ef20b9815f3de1a659e43e80b6efa13349cb02b83be1395fa",
+    "schema_version": "1.0.0",
+    "simulations": [
+      {
+        "bundle_id": 1,
+        "execution_id": "0xfa42dc8c90c7901032c208f92fc4e84f7b7bdce61068670f26a8e8147019bf4f",
+        "passed": true
+      },
+      {
+        "bundle_id": 2,
+        "execution_id": "0xb7003be525a695ba137029b6ee2f762b4f16d40a87e83ce61b6b9d4d0bae3ac1",
+        "passed": true
+      },
+      {
+        "bundle_id": 3,
+        "execution_id": "0x72fe25bd894d16e551eaca81262d43390c66b5f5ef5f2b11d1c39a16b796e77f",
+        "passed": false
+      }
+    ],
+    "wave_count": 2
+  },
+  "scenario": "rail_map_multiwave_fc07",
+  "schema_version": "1.0.0",
+  "sequential_source_first": {
+    "async_strategy": "sequential_source_first",
+    "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    "can_approve": false,
+    "dag": {
+      "async_boundaries": [
+        {
+          "boundary_id": 1,
+          "bridge_protocol": "across_v3",
+          "dependent_bundle_ids": [
+            2,
+            3
+          ],
+          "dest_chain": "base",
+          "expected_arrival_p50_secs": 18,
+          "expected_arrival_p95_secs": 65,
+          "from_wave": 0,
+          "requires_explicit_approval": true,
+          "requires_fresh_resimulation": true,
+          "source_bundle_id": 1,
+          "source_chain": "mainnet",
+          "status": "pending",
+          "to_wave": 1
+        }
+      ],
+      "atomic_bundles": [
+        {
+          "approval_digest": "0x57c80598147270b1c89ecac81cffaa1298ce5191bbee4bc498119ef26584f790",
+          "bundle_id": 1,
+          "calldata_hash": "0x23d4073a633440ec4f7bad92b296c030a2ef28785fca721729034c08d9a7dd6d",
+          "chain": "mainnet",
+          "execution_id": "0xfa42dc8c90c7901032c208f92fc4e84f7b7bdce61068670f26a8e8147019bf4f",
+          "executor": "0xcA11bde05977b3631167028862bE2a173976CA11",
+          "node_indices": [
+            0,
+            1,
+            2
+          ],
+          "required_boundaries": [],
+          "sender": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+          "simulation": null,
+          "target": "weiroll",
+          "wave": 0
+        },
+        {
+          "approval_digest": "0x4de489a1f909986a40b54a8bb448082faa1b78c7ab4fe799c3da9754e5304ace",
+          "bundle_id": 2,
+          "calldata_hash": "0xbfb34790f8b7460822ac933081cd0d382b41acb6d86f3ad8620cd52d22f72cb1",
+          "chain": "base",
+          "execution_id": "0xb7003be525a695ba137029b6ee2f762b4f16d40a87e83ce61b6b9d4d0bae3ac1",
+          "executor": "0xcA11bde05977b3631167028862bE2a173976CA11",
+          "node_indices": [
+            3
+          ],
+          "required_boundaries": [
+            1
+          ],
+          "sender": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+          "simulation": null,
+          "target": "multicall3",
+          "wave": 1
+        },
+        {
+          "approval_digest": "0xd6ecc1efd0c3e9d1bdd9cb80eedecabb15a30a456c605dbdd37c87c251a348cd",
+          "bundle_id": 3,
+          "calldata_hash": "0x734d2101624a2796feeb2d9d4d9bb51170a8c967c44c80fbe7baacea90de096d",
+          "chain": "base",
+          "execution_id": "0x72fe25bd894d16e551eaca81262d43390c66b5f5ef5f2b11d1c39a16b796e77f",
+          "executor": "0xcA11bde05977b3631167028862bE2a173976CA11",
+          "node_indices": [
+            4,
+            5,
+            6
+          ],
+          "required_boundaries": [
+            1
+          ],
+          "sender": "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+          "simulation": null,
+          "target": "makina:makina_core_v2",
+          "wave": 1
+        }
+      ],
+      "edges": [
+        {
+          "amount_raw": "12500000000000000000",
+          "asset": "1:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+          "base_value_raw": "42660560000",
+          "from": 0,
+          "kind": "runtime_binding",
+          "to": 1
+        },
+        {
+          "amount_raw": "12500000000000000000",
+          "asset": "1:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+          "base_value_raw": "42660560000",
+          "from": 1,
+          "kind": "token_flow",
+          "to": 2
+        },
+        {
+          "amount_raw": "12498100000000000000",
+          "asset": "8453:0x4200000000000000000000000000000000000006",
+          "base_value_raw": "42654160000",
+          "from": 2,
+          "kind": "async_bridge_arrival",
+          "to": 4
+        },
+        {
+          "amount_raw": "11428100000000000000",
+          "asset": "8453:0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452",
+          "base_value_raw": "42589120000",
+          "from": 4,
+          "kind": "runtime_binding",
+          "to": 5
+        },
+        {
+          "amount_raw": null,
+          "asset": null,
+          "base_value_raw": null,
+          "from": 5,
+          "kind": "resource_order",
+          "to": 6
+        }
+      ],
+      "nodes": [
+        {
+          "abi_call": "WETH9.deposit{value: 12500000000000000000}()",
+          "bundle_id": 1,
+          "chain": "mainnet",
+          "idx": 0,
+          "kind": "deposit",
+          "label": "Wrap 12.50 ETH -> WETH",
+          "position_id": "eth_funding_root",
+          "source_span": null,
+          "stage": "Transaction",
+          "state": "ready",
+          "token_in": [
+            {
+              "amount_raw": "12500000000000000000",
+              "asset": "1:native",
+              "display": "12.500000 ETH"
+            }
+          ],
+          "token_out": [
+            {
+              "amount_raw": "12500000000000000000",
+              "asset": "1:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+              "display": "12.500000 WETH"
+            }
+          ],
+          "wave": 0
+        },
+        {
+          "abi_call": "ConvexRouteMerger.executeBatch(legs: 3, tokenOut: 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2, minOut: 12500000000000000000)",
+          "bundle_id": 1,
+          "chain": "mainnet",
+          "idx": 1,
+          "kind": "convex_swap",
+          "label": "Convex Merged Swap (3 legs -> WETH)",
+          "position_id": null,
+          "source_span": null,
+          "stage": "Transaction",
+          "state": "ready",
+          "token_in": [
+            {
+              "amount_raw": "12500000000000000000",
+              "asset": "1:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+              "display": "12.500000 WETH"
+            }
+          ],
+          "token_out": [
+            {
+              "amount_raw": "12500000000000000000",
+              "asset": "1:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+              "display": "12.500000 WETH"
+            }
+          ],
+          "wave": 0
+        },
+        {
+          "abi_call": "AcrossV3SpokePool.depositV3(depositor: 0x7a93...2A38, recipient: 0x7a93...2A38, inputToken: WETH, outputToken: WETH_BASE, inputAmount: 12500000000000000000, outputAmount: 12498100000000000000, destinationChainId: 8453)",
+          "bundle_id": 1,
+          "chain": "mainnet",
+          "idx": 2,
+          "kind": "bridge",
+          "label": "Across v3 depositV3 (Mainnet -> Base)",
+          "position_id": null,
+          "source_span": null,
+          "stage": "Transaction",
+          "state": "ready",
+          "token_in": [
+            {
+              "amount_raw": "12500000000000000000",
+              "asset": "1:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+              "display": "12.500000 WETH"
+            }
+          ],
+          "token_out": [
+            {
+              "amount_raw": "12498100000000000000",
+              "asset": "8453:0x4200000000000000000000000000000000000006",
+              "display": "12.498100 WETH"
+            }
+          ],
+          "wave": 0
+        },
+        {
+          "abi_call": "AerodromeCLGauge.getReward(account: 0x7a93...2A38)",
+          "bundle_id": 2,
+          "chain": "base",
+          "idx": 3,
+          "kind": "claim",
+          "label": "Claim AERO Incentives (Independent Base Pre-Async)",
+          "position_id": "base_aero_gauge",
+          "source_span": null,
+          "stage": "Transaction",
+          "state": "ready",
+          "token_in": [],
+          "token_out": [
+            {
+              "amount_raw": "148200000000000000000",
+              "asset": "8453:0x940181a94A35A4569E4529A3CDfB74e38FD98631",
+              "display": "148.200000 AERO"
+            }
+          ],
+          "wave": 1
+        },
+        {
+          "abi_call": "BeefyClmVault.deposit(amount0: 6249050000000000000, amount1: 5179050000000000000, minShares: 11428100000000000000)",
+          "bundle_id": 3,
+          "chain": "base",
+          "idx": 4,
+          "kind": "deposit",
+          "label": "Mint wstETH + Enter Beefy CLM Vault",
+          "position_id": "eth_stack.beefy_clm",
+          "source_span": null,
+          "stage": "Transaction",
+          "state": "ready",
+          "token_in": [
+            {
+              "amount_raw": "12498100000000000000",
+              "asset": "8453:0x4200000000000000000000000000000000000006",
+              "display": "12.498100 WETH"
+            }
+          ],
+          "token_out": [
+            {
+              "amount_raw": "11428100000000000000",
+              "asset": "8453:0x1C7877051af66a0BC519f1245Eb1FaCFdB2F2A41",
+              "display": "11.428100 mooAeroCLM"
+            }
+          ],
+          "wave": 1
+        },
+        {
+          "abi_call": "PendleRouterV4.mintPyFromToken(receiver: 0x7a93...2A38, YT: 0xE00b...7b81, minPyOut: 11428100000000000000, input: mooAeroCLM)",
+          "bundle_id": 3,
+          "chain": "base",
+          "idx": 5,
+          "kind": "deposit",
+          "label": "Pendle v4 Router Mint PT-aBasWstETH",
+          "position_id": "eth_stack.pendle_pt",
+          "source_span": null,
+          "stage": "Transaction",
+          "state": "ready",
+          "token_in": [
+            {
+              "amount_raw": "11428100000000000000",
+              "asset": "8453:0x1C7877051af66a0BC519f1245Eb1FaCFdB2F2A41",
+              "display": "11.428100 mooAeroCLM"
+            }
+          ],
+          "token_out": [
+            {
+              "amount_raw": "11428100000000000000",
+              "asset": "8453:0xE00bd3Df25fb187d6ABBB620b3dfd19839947b81",
+              "display": "11.428100 PT-aBasWstETH"
+            }
+          ],
+          "wave": 1
+        },
+        {
+          "abi_call": "HpmPostConditionGuard.verifyAll(deadline: 1795876320, codeChecks: 7, balanceFloors: 2, healthChecks: 1)",
+          "bundle_id": 3,
+          "chain": "base",
+          "idx": 6,
+          "kind": "assert",
+          "label": "Terminal HpmPostConditionGuard STATICCALL (FC-10)",
+          "position_id": null,
+          "source_span": null,
+          "stage": "Transaction",
+          "state": "ready",
+          "token_in": [],
+          "token_out": [],
+          "wave": 1
+        }
+      ]
+    },
+    "diagnostics": {
+      "diagnostics": [],
+      "error_count": 0,
+      "schema_version": "1.0.0",
+      "warning_count": 0
+    },
+    "dual_valuation_preview": {
+      "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "completeness": "complete",
+      "friction_breakdown": {
+        "gas_cost_base": "4820000",
+        "protocol_exit_fees_base": "34490000",
+        "slippage_base": "134200000",
+        "unexplained_leak_base": "0"
+      },
+      "inefficiency_gap_base": "173510000",
+      "inefficiency_gap_bps": 41,
+      "joint_realizable_base": "42692150000",
+      "mark_outcome": "valued",
+      "onchain_mark_base": "42804010000",
+      "status": "nominal",
+      "swap_realizable_base": "42630500000",
+      "unwind_outcome": "valued"
+    },
+    "optimization_summary": {
+      "coalesced_approvals_count": 2,
+      "eliminated_bridges_count": 1,
+      "estimated_gas_saved_units": 248600,
+      "estimated_slippage_saved_base_raw": "41200000",
+      "merged_swap_groups": 3,
+      "netted_flows": [
+        {
+          "asset": "1:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+          "chain": "mainnet",
+          "consumer_position": "eth_funding_root",
+          "netted_amount_raw": "5400000000000000000",
+          "supplier_position": "eth_rebalance_out"
+        }
+      ],
+      "pooled_reads_count": 6
+    },
+    "plan_id": "0x59b2a1cc55abfb7e9b2f4a78ab82da6d03789dad1db7b723017f9dd8b0d14c5d",
+    "program_id": "0xae4df14dd435c14ef20b9815f3de1a659e43e80b6efa13349cb02b83be1395fa",
+    "schema_version": "1.0.0",
+    "simulations": [
+      {
+        "bundle_id": 1,
+        "execution_id": "0xfa42dc8c90c7901032c208f92fc4e84f7b7bdce61068670f26a8e8147019bf4f",
+        "passed": true
+      },
+      {
+        "bundle_id": 2,
+        "execution_id": "0xb7003be525a695ba137029b6ee2f762b4f16d40a87e83ce61b6b9d4d0bae3ac1",
+        "passed": true
+      },
+      {
+        "bundle_id": 3,
+        "execution_id": "0x72fe25bd894d16e551eaca81262d43390c66b5f5ef5f2b11d1c39a16b796e77f",
+        "passed": false
+      }
+    ],
+    "wave_count": 2
+  }
+}
