@@ -47,6 +47,9 @@ jobs:
       - uses: foundry-rs/foundry-toolchain@v1
         with:
           version: "1.10.0"
+      - name: Build Solidity Test Fixtures
+        working-directory: contracts
+        run: forge build
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
