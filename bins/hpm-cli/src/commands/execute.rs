@@ -1,0 +1,511 @@
+//! `hpm execute` — Fail-closed approval-gated execution & unsigned EIP-1559 export
+//! (`SPEC-09 §3.2 #7`, `INV-CLI-06`, `INV-CLI-07`).
+//!
+//! **STRICT `INV-CLI-06` SECURITY GUARANTEE:**
+//! - ZERO `--private-key` CLI flags
+//! - ZERO `--mnemonic` / `--seed` CLI flags
+//! - ZERO `--passphrase` CLI flags
+//! - ZERO secret environment variable reads
+//! - Interactive encrypted keystore passphrases are read strictly via non-echoing
+//!   `rustix::termios` into `Zeroizing<String>` (or mounted `0400` `--passphrase-file`).
+//! - NEVER self-approves: requires explicit `--approve-digest <0x64-hex>` (or interactive 6-hex
+//!   digest confirmation on a real TTY) matching the fresh local REVM 42 `SimulationCertificate`.
+
+use std::fs;
+use std::path::PathBuf;
+use std::str::FromStr as _;
+use std::sync::Arc;
+
+use alloy_primitives::{Address, B256};
+use clap::Args;
+use hpm_bridge::CrossChainSagaStore;
+use hpm_domain::{FileId, SimulationCertificate, SourceFile};
+use hpm_exec::{
+    Broadcaster, Eip1559FeeParams, ExecutionJournal, ExecutionMode, ExecutionSigner,
+    ExternalWalletMode, KeystorePassphraseSource, KeystoreSigner, SecretPassphrase,
+    UnsignedEip1559Envelope, build_unsigned_eip1559_envelope,
+};
+use hpm_hcl::{CompileMode, compile_source, render_envelope};
+use hpm_runtime::{
+    ApprovalGrant, ExecuteApprovedRequest, ExecutionSigningInput, HpmRuntime, RuntimeConfig,
+};
+use serde::Serialize;
+
+use crate::ExecuteContext;
+use crate::error::CliError;
+use crate::lowering_bridge::{
+    GuardVerificationStatus, SimulateStrategyParams, SimulationMode, current_unix_secs,
+    plan_lower_and_simulate,
+};
+use crate::output::{
+    JsonMode, OutputFormat, effective_output_format, glyphs, write_stderr_line, write_stdout_json,
+    write_stdout_line,
+};
+use crate::render_safety::{SafetyScreenProvenance, digest_suffix_6, render_safety_screen};
+use crate::rpc_bridge::connect_chain_rpc;
+use crate::tty::{
+    InteractivePolicy, prompt_approval_digest_confirmation, read_keystore_passphrase_tty,
+};
+use crate::workspace::{WorkspaceRegistries, chain_slug, parse_backend_arg, parse_var_bindings};
+
+/// Arguments for `hpm execute` (STRICT `INV-CLI-06`: ZERO `--private-key` or `--mnemonic` flags!).
+#[derive(Args, Debug)]
+pub struct ExecuteArgs {
+    /// Path to the `.hcl` strategy file to lower, REVM-simulate, verify, and execute/export.
+    pub file: PathBuf,
+    /// Path to an encrypted Web3 V3 / EIP-2335 JSON keystore file (mutually exclusive with
+    /// `--unsigned-out`; passphrase prompted interactively via non-echoing `rustix::termios`
+    /// unless `--passphrase-file` is provided).
+    #[arg(long, conflicts_with = "unsigned_out")]
+    pub keystore: Option<PathBuf>,
+    /// Optional path to a `0400` mounted keystore passphrase file (e.g., Kubernetes tmpfs secret;
+    /// NEVER pass secrets via CLI args or env vars).
+    #[arg(long, requires = "keystore")]
+    pub passphrase_file: Option<PathBuf>,
+    /// Export verified unsigned EIP-1559 transaction envelopes to `<PATH>` for offline / hardware
+    /// wallet / `WalletConnect` / EIP-1193 signing (zero private keys touched!).
+    #[arg(long, conflicts_with = "keystore")]
+    pub unsigned_out: Option<PathBuf>,
+    /// Explicit 32-byte `0x...` `approval_digest` matching the fresh local REVM 42
+    /// `SimulationReport.approval_digest` (`INV-CLI-07`: never self-approves!).
+    #[arg(long)]
+    pub approve_digest: Option<String>,
+    /// Optional execution backend override (`weiroll`, `makina`, `multicall3`, `raw_calldata`).
+    #[arg(long)]
+    pub backend: Option<String>,
+    /// Optional sender EOA address override (`0x...`).
+    #[arg(long)]
+    pub sender: Option<String>,
+    /// Optional deployed `HpmPostConditionGuard` contract address (`0x...`, required alongside
+    /// `--rpc-url` for `--keystore` live broadcast per `FC-10`).
+    #[arg(long)]
+    pub guard_address: Option<String>,
+    /// Optional explicit RPC URL for live simulation & broadcast (strictly RPC-only).
+    #[arg(long)]
+    pub rpc_url: Option<String>,
+    /// Input variable bindings (`KEY=VALUE`).
+    #[arg(long = "var")]
+    pub vars: Vec<String>,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct UnsignedExportArtifact {
+    schema_version: &'static str,
+    chain: &'static str,
+    simulation_mode: SimulationMode,
+    guard_address: Address,
+    guard_status: GuardVerificationStatus,
+    execution_id: String,
+    approval_digest: String,
+    certificate: SimulationCertificate,
+    envelopes: Vec<UnsignedEip1559Envelope>,
+}
+
+#[derive(Debug, Serialize)]
+struct ExecuteJsonOutput {
+    schema_version: &'static str,
+    mode: &'static str,
+    simulation_mode: SimulationMode,
+    guard_status: GuardVerificationStatus,
+    chain: &'static str,
+    execution_id: String,
+    approval_digest: String,
+    unsigned_out_path: Option<String>,
+    broadcasted_tx_hashes: Vec<String>,
+}
+
+/// Executes `hpm execute`.
+///
+/// # Errors
+///
+/// Returns [`CliError::PolicyBlocked`] (exit 2) on missing/mismatched `approval_digest` or hazard
+/// alert, [`CliError::SimulationRevert`] (exit 3) on REVM revert, [`CliError::UserAborted`]
+/// (exit 4) on operator abort, or [`CliError::Usage`] (exit 7) if neither `--keystore` nor
+/// `--unsigned-out` is supplied.
+#[expect(
+    clippy::too_many_lines,
+    reason = "enforces compile -> REVM sim -> 6-zone safety screen -> explicit approval_digest -> unsigned export OR non-echoing keystore broadcast"
+)]
+pub async fn run(args: &ExecuteArgs, ctx: ExecuteContext<'_>) -> Result<(), CliError> {
+    if args.keystore.is_none() && args.unsigned_out.is_none() {
+        return Err(CliError::usage(
+            "INV-CLI-06: specify either `--unsigned-out <PATH>` (zero-custody unsigned EIP-1559 export) or `--keystore <PATH>` (encrypted Web3 keystore with non-echoing passphrase)",
+        ));
+    }
+
+    let regs = WorkspaceRegistries::load(ctx.workspace_root)?;
+    let source_text =
+        fs::read_to_string(&args.file).map_err(|e| CliError::io("read HCL strategy file", e))?;
+    let file_display = format!("{}", args.file.display());
+    let source = SourceFile::new(FileId(0), file_display.as_str(), source_text.as_str())?;
+
+    let mut opts = regs.protocols.build_compile_options(CompileMode::Plan);
+    opts.input_bindings = parse_var_bindings(&args.vars)?;
+
+    let outcome = compile_source(&source, Some(regs.contracts.as_ref()), &opts);
+    if outcome.diagnostics.has_errors() {
+        let rendered = render_envelope(&outcome.diagnostics, &source, ctx.style.miette_theme());
+        write_stderr_line(&rendered)?;
+        return Err(CliError::Compile {
+            detail: format!(
+                "HCL compilation failed with {} diagnostic(s)",
+                outcome.diagnostics.diagnostics.len()
+            ),
+        });
+    }
+    let Some(program) = outcome.program else {
+        return Err(CliError::Compile {
+            detail: String::from("compiler returned no CompiledProgram"),
+        });
+    };
+
+    let backend_override = match &args.backend {
+        Some(raw) => Some(parse_backend_arg(raw)?),
+        None => None,
+    };
+    let sender_override = match &args.sender {
+        Some(raw) => Some(
+            Address::from_str(raw.trim())
+                .map_err(|_| CliError::usage(format!("invalid --sender address '{raw}'")))?,
+        ),
+        None => None,
+    };
+
+    let guard_address_override = match &args.guard_address {
+        Some(raw) => Some(
+            Address::from_str(raw.trim())
+                .map_err(|_| CliError::usage(format!("invalid --guard-address '{raw}'")))?,
+        ),
+        None => None,
+    };
+
+    // 1. Fresh lowering + local REVM 42 simulation (`INV-CLI-07`: NEVER self-approves!).
+    let simulated = plan_lower_and_simulate(SimulateStrategyParams {
+        workspace_root: &regs.root,
+        contracts: Arc::clone(&regs.contracts),
+        program: &program,
+        backend_override,
+        sender_override,
+        guard_address_override,
+        rpc_url: args.rpc_url.as_deref(),
+        erpc_base_url: ctx.erpc_base_url,
+        base_currency_raw: ctx.base_currency_raw,
+        nonce_override: None,
+    })
+    .await?;
+
+    let json_mode = if args.json {
+        JsonMode::ForceJson
+    } else {
+        JsonMode::UseGlobal
+    };
+    let fmt = effective_output_format(ctx.global_format, json_mode);
+    let report = &simulated.sim.simulation.report;
+    let dual = simulated.sim.dual_valuation();
+
+    // 2. Always render the 6-Zone Pre-Execution Safety Screen (stderr in JSON mode so stdout stays pure JSON).
+    let screen = render_safety_screen(
+        &simulated.sim.sealed.bundle,
+        report,
+        dual,
+        simulated.base,
+        simulated.plan.response.async_strategy,
+        SafetyScreenProvenance {
+            simulation_mode: simulated.simulation_mode,
+            guard_status: simulated.guard_status,
+        },
+        ctx.style,
+    );
+    if matches!(fmt, OutputFormat::Json | OutputFormat::Ndjson) {
+        write_stderr_line(&screen)?;
+    } else {
+        write_stdout_line(&screen)?;
+    }
+
+    // 3. Fail closed if simulation reverted, certificate is absent, or any blocking alert fired.
+    if !report.success {
+        return Err(CliError::sim_revert(
+            "local REVM 42 execution reverted — execution gate locked",
+        ));
+    }
+    if report.risk_alerts.iter().any(|a| a.blocks_approval) {
+        return Err(CliError::policy_blocked(
+            "critical hazard alert blocks approval — DO NOT SIGN",
+        ));
+    }
+    let Some(cert) = report.certificate.as_ref() else {
+        return Err(CliError::policy_blocked(
+            "local REVM 42 did not issue a valid SimulationCertificate — execution blocked",
+        ));
+    };
+
+    // 4. Explicit approval_digest verification (`INV-CLI-07`: ZERO blind `--yes`, NEVER self-approves!).
+    let approved_digest =
+        verify_explicit_approval(args.approve_digest.as_deref(), cert, ctx.interactive)?;
+
+    // 4b. Authoritative wall-clock certificate expiry gate (`FC-01` — applies to BOTH `--unsigned-out`
+    //     and `--keystore` so an operator pausing past TTL cannot export or broadcast stale payloads!).
+    ensure_certificate_not_expired(cert, current_unix_secs())?;
+
+    let exec_id = simulated.sim.sealed.execution_id;
+    let bundle = &simulated.sim.sealed.bundle;
+    let fees = Eip1559FeeParams {
+        max_fee_per_gas: bundle.max_fee_per_gas,
+        max_priority_fee_per_gas: bundle.max_priority_fee_per_gas,
+        gas_limit: bundle.gas_limit,
+    };
+
+    // 5a. Zero-custody unsigned EIP-1559 export path (`--unsigned-out <PATH>`)
+    if let Some(ref out_path) = args.unsigned_out {
+        let mut envelopes = Vec::with_capacity(bundle.transactions.len());
+        for (idx, sealed_tx) in bundle.transactions.iter().enumerate() {
+            let tx_index = u32::try_from(idx)
+                .map_err(|_| CliError::usage("bundle transaction index exceeds u32"))?;
+            envelopes.push(build_unsigned_eip1559_envelope(
+                exec_id,
+                tx_index,
+                bundle.chain,
+                bundle.sender,
+                sealed_tx,
+                fees,
+                ExternalWalletMode::QrOffline,
+            ));
+        }
+
+        let artifact = UnsignedExportArtifact {
+            schema_version: hpm_domain::SCHEMA_VERSION,
+            chain: chain_slug(bundle.chain),
+            simulation_mode: simulated.simulation_mode,
+            guard_address: simulated.guard_address,
+            guard_status: simulated.guard_status,
+            execution_id: format!("{:#x}", exec_id.0),
+            approval_digest: format!("{approved_digest:#x}"),
+            certificate: SimulationCertificate {
+                execution_id: cert.execution_id,
+                approval_digest: cert.approval_digest,
+                block_ref: cert.block_ref,
+                mandate_hash: cert.mandate_hash,
+                expires_at_unix_secs: cert.expires_at_unix_secs,
+                simulation_outcome_digest: cert.simulation_outcome_digest,
+            },
+            envelopes,
+        };
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| CliError::io("create unsigned-out dir", e))?;
+        }
+        let payload_json =
+            serde_json::to_string_pretty(&artifact).map_err(|e| CliError::Codec {
+                detail: format!("failed serializing unsigned EIP-1559 payload: {e}"),
+            })?;
+        // Recheck certificate TTL immediately before writing unsigned artifact (`FC-01`).
+        ensure_certificate_not_expired(cert, current_unix_secs())?;
+        fs::write(out_path, payload_json)
+            .map_err(|e| CliError::io("write unsigned EIP-1559 payload", e))?;
+
+        let out = ExecuteJsonOutput {
+            schema_version: hpm_domain::SCHEMA_VERSION,
+            mode: "unsigned_export",
+            simulation_mode: simulated.simulation_mode,
+            guard_status: simulated.guard_status,
+            chain: chain_slug(bundle.chain),
+            execution_id: format!("{:#x}", exec_id.0),
+            approval_digest: format!("{approved_digest:#x}"),
+            unsigned_out_path: Some(format!("{}", out_path.display())),
+            broadcasted_tx_hashes: Vec::new(),
+        };
+        if matches!(fmt, OutputFormat::Json | OutputFormat::Ndjson) {
+            return write_stdout_json(&out, fmt);
+        }
+        write_stdout_line(&format!(
+            "{} Exported {} verified unsigned EIP-1559 envelope(s) to {} (mode={:?}, guard={:?}, approval_digest={approved_digest:#x})",
+            ctx.style.signal(glyphs::PASS),
+            artifact.envelopes.len(),
+            out_path.display(),
+            simulated.simulation_mode,
+            simulated.guard_status,
+        ))?;
+        return Ok(());
+    }
+
+    // 5b. Encrypted keystore signing + Journal-Before-Broadcast execution path (`--keystore <PATH>`)
+    // STRICT `FC-01` / `FC-10` FAIL-CLOSED GATE: NEVER sign or live-broadcast an offline-witness
+    // bundle or a bundle whose terminal `HpmPostConditionGuard` was not verified onchain!
+    if simulated.simulation_mode != SimulationMode::LiveFork
+        || simulated.guard_status != GuardVerificationStatus::VerifiedOnchain
+    {
+        return Err(CliError::policy_blocked(
+            "FC-01/FC-10: `--keystore` live broadcast requires live RPC fork simulation (`--rpc-url`) AND an onchain HpmPostConditionGuard (`--guard-address`) verified at the pinned block to match CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH; refusing to broadcast offline-witness bundle",
+        ));
+    }
+
+    let Some(ref ks_path) = args.keystore else {
+        return Err(CliError::usage("missing --keystore or --unsigned-out"));
+    };
+    let passphrase_source = if let Some(ref secret_file) = args.passphrase_file {
+        KeystorePassphraseSource::SecretFile(PathBuf::from(secret_file))
+    } else {
+        let secret =
+            read_keystore_passphrase_tty("Enter encrypted keystore passphrase: ", ctx.interactive)?;
+        KeystorePassphraseSource::InMemory(SecretPassphrase::from_string(String::from(
+            secret.as_str(),
+        )))
+    };
+
+    let ks_signer = KeystoreSigner::new(PathBuf::from(ks_path), bundle.sender, passphrase_source)?;
+    let exec_signer = ExecutionSigner::KeystoreFile(ks_signer);
+
+    let managed =
+        connect_chain_rpc(bundle.chain, args.rpc_url.as_deref(), ctx.erpc_base_url).await?;
+    let erpc = managed.client();
+    let broadcaster_erpc = managed.new_owned_client()?;
+    fs::create_dir_all(ctx.data_dir).map_err(|e| CliError::io("create data dir", e))?;
+    let journal = ExecutionJournal::open(ctx.data_dir.join("journal.redb"))?;
+    let saga_store = Arc::new(CrossChainSagaStore::open(ctx.data_dir.join("sagas.redb"))?);
+    let broadcaster = Arc::new(Broadcaster::new(broadcaster_erpc, journal)?);
+
+    let rt_cfg = RuntimeConfig::strict_defaults(simulated.base.asset_id)?;
+    let exec_runtime = HpmRuntime::new(rt_cfg, Arc::clone(&regs.contracts))
+        .with_erpc(erpc)
+        .with_saga_store(saga_store)
+        .with_broadcaster(broadcaster);
+
+    let broadcast_now = current_unix_secs();
+    ensure_certificate_not_expired(cert, broadcast_now)?;
+    let receipt = exec_runtime
+        .execute_approved(ExecuteApprovedRequest {
+            bundle,
+            certificate: Some(cert),
+            simulation: Some(&simulated.sim.simulation),
+            grant: ApprovalGrant {
+                execution_id: exec_id,
+                expected_approval_digest: approved_digest,
+                now_unix_secs: broadcast_now,
+                mode: ExecutionMode::LiveBroadcast,
+            },
+            signing: ExecutionSigningInput::Signer(&exec_signer),
+        })
+        .await?;
+
+    let tx_hashes: Vec<String> = receipt
+        .transactions
+        .iter()
+        .map(|t| format!("{:#x}", t.tx_hash))
+        .collect();
+    let out = ExecuteJsonOutput {
+        schema_version: hpm_domain::SCHEMA_VERSION,
+        mode: "keystore_broadcast",
+        simulation_mode: simulated.simulation_mode,
+        guard_status: simulated.guard_status,
+        chain: chain_slug(bundle.chain),
+        execution_id: format!("{:#x}", exec_id.0),
+        approval_digest: format!("{approved_digest:#x}"),
+        unsigned_out_path: None,
+        broadcasted_tx_hashes: tx_hashes,
+    };
+    if matches!(fmt, OutputFormat::Json | OutputFormat::Ndjson) {
+        return write_stdout_json(&out, fmt);
+    }
+    write_stdout_line(&format!(
+        "{} Broadcasted {} signed transaction(s) on {} (execution_id={:#x})",
+        ctx.style.signal(glyphs::PASS),
+        out.broadcasted_tx_hashes.len(),
+        out.chain,
+        exec_id.0,
+    ))?;
+    for hash in &out.broadcasted_tx_hashes {
+        write_stdout_line(&format!("  tx_hash : {hash}"))?;
+    }
+    Ok(())
+}
+
+fn verify_explicit_approval(
+    cli_digest: Option<&str>,
+    cert: &SimulationCertificate,
+    interactive: InteractivePolicy,
+) -> Result<B256, CliError> {
+    if let Some(raw) = cli_digest {
+        let supplied = B256::from_str(raw.trim()).map_err(|_| {
+            CliError::usage(format!(
+                "invalid --approve-digest '{raw}'; expected 0x-prefixed 32-byte hex digest"
+            ))
+        })?;
+        if supplied != cert.approval_digest {
+            return Err(CliError::policy_blocked(format!(
+                "INV-CLI-07: --approve-digest ({supplied:#x}) does not match fresh SimulationCertificate.approval_digest ({:#x}); re-inspect `hpm simulate` output before approving",
+                cert.approval_digest
+            )));
+        }
+        return Ok(supplied);
+    }
+
+    let expected_hex = format!("{:#x}", cert.approval_digest);
+    let suffix_6 = digest_suffix_6(&expected_hex);
+    prompt_approval_digest_confirmation(&suffix_6, interactive)?;
+    Ok(cert.approval_digest)
+}
+
+fn ensure_certificate_not_expired(
+    cert: &SimulationCertificate,
+    now_secs: u64,
+) -> Result<(), CliError> {
+    if now_secs >= cert.expires_at_unix_secs {
+        return Err(CliError::policy_blocked(format!(
+            "FC-01: SimulationCertificate expired at unix={} (now={now_secs}); re-run simulation",
+            cert.expires_at_unix_secs
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::B256;
+    use hpm_domain::{BlockRef, Chain, SimulationCertificate};
+
+    use super::ensure_certificate_not_expired;
+    use crate::error::CliError;
+
+    #[test]
+    fn fc01_certificate_expiry_gate_rejects_expired_and_accepts_fresh() -> Result<(), String> {
+        let cert = SimulationCertificate {
+            execution_id: B256::repeat_byte(0x11),
+            approval_digest: B256::repeat_byte(0x22),
+            block_ref: BlockRef {
+                chain: Chain::Base,
+                number: 100,
+                hash: B256::repeat_byte(0x33),
+                parent_hash: B256::repeat_byte(0x44),
+                state_root: B256::ZERO,
+                timestamp: 1_760_000_000,
+            },
+            mandate_hash: B256::repeat_byte(0x55),
+            expires_at_unix_secs: 1_760_000_300,
+            simulation_outcome_digest: B256::repeat_byte(0x66),
+        };
+
+        if let Err(err) = ensure_certificate_not_expired(&cert, 1_760_000_299) {
+            return Err(format!(
+                "strictly before deadline should succeed, got {err}"
+            ));
+        }
+        match ensure_certificate_not_expired(&cert, 1_760_000_300) {
+            Err(CliError::PolicyBlocked { .. }) => {}
+            other => {
+                return Err(format!(
+                    "exact boundary (now == expires_at) must fail closed with PolicyBlocked, got {other:?}"
+                ));
+            }
+        }
+        match ensure_certificate_not_expired(&cert, 1_760_000_301) {
+            Err(CliError::PolicyBlocked { .. }) => Ok(()),
+            other => Err(format!(
+                "past deadline must fail closed with PolicyBlocked, got {other:?}"
+            )),
+        }
+    }
+}

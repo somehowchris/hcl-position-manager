@@ -1,0 +1,160 @@
+{
+  "expired_certificate": {
+    "approval_digest": "0xbadbd06e52c3e566575002a201bdaf559b3d0055ef228620fae43232782bc42e",
+    "block_ref": {
+      "chain": "base",
+      "chain_id": 8453,
+      "hash": "0x8f4c2a91e3b7d5064c8a1f9e2b7d40536a8e1c94f2b5703d6e1a84c9b2f057e3",
+      "number": 54218400,
+      "parent_hash": "0x3d9a7c14f8b2e6059a4d7c1e3f8b52061c9e4a73b8d2605f4a1c9e7b3d8025f6",
+      "state_root": "0x6e2b9d47a1f5c8302e7b9d4a6f1c58034b9e2d76a1f8305c7d4b9e1a6f2083c5",
+      "timestamp": 1795876196
+    },
+    "execution_id": "0x48b7eb4d9c81d6161aaf917601402f54b78f7fbfa55a7f74487d8777e260c073",
+    "expires_at_unix_secs": 1795876155,
+    "mandate_hash": "0xe953ec6557b8253368b1a8ef6f963dba57efcd4d6b1c1c46beee6ab46a3ea12c",
+    "simulation_outcome_digest": "0xada52e3807818bc898031ea296503e3b80fb116a4c8c9c49cee216801b8ff418"
+  },
+  "frozen_unix_secs": 1795876200,
+  "no_route_dual_valuation": {
+    "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    "completeness": "partial",
+    "friction_breakdown": {
+      "gas_cost_base": "0",
+      "protocol_exit_fees_base": "0",
+      "slippage_base": "0",
+      "unexplained_leak_base": "0"
+    },
+    "inefficiency_gap_base": null,
+    "inefficiency_gap_bps": null,
+    "joint_realizable_base": null,
+    "mark_outcome": "valued",
+    "onchain_mark_base": "18400000000",
+    "status": "incomplete",
+    "swap_realizable_base": null,
+    "unwind_outcome": "no_executable_route"
+  },
+  "partial_position": {
+    "accrued_yield_base": {
+      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "display": "0.00 USDC",
+      "raw_signed": "0"
+    },
+    "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    "chain": "base",
+    "children": [],
+    "dual_valuation": {
+      "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "completeness": "unavailable",
+      "friction_breakdown": {
+        "gas_cost_base": "0",
+        "protocol_exit_fees_base": "0",
+        "slippage_base": "0",
+        "unexplained_leak_base": "0"
+      },
+      "inefficiency_gap_base": null,
+      "inefficiency_gap_bps": null,
+      "joint_realizable_base": null,
+      "mark_outcome": "unpriced",
+      "onchain_mark_base": null,
+      "status": "incomplete",
+      "swap_realizable_base": null,
+      "unwind_outcome": "locked"
+    },
+    "fees_base": {
+      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "display": "0.00 USDC",
+      "raw_signed": "0"
+    },
+    "health_factor_bps": null,
+    "incentives_base": {
+      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "display": "0.00 USDC",
+      "raw_signed": "0"
+    },
+    "is_look_through_only": false,
+    "label": "Locked veAERO & Unpriced Custom Vault",
+    "layer_depth": 0,
+    "layer_kind": "locked_governance",
+    "position_id": "degraded.locked_veaero",
+    "principal_base": {
+      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "display": "18,400.00 USDC",
+      "raw_signed": "18400000000"
+    },
+    "protocol": "aerodrome_v2",
+    "realized_pnl_base": {
+      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "display": "0.00 USDC",
+      "raw_signed": "0"
+    },
+    "receipt_asset": "8453:0x940181a94A35A4569E4529A3CDfB74e38FD98631",
+    "receipt_quantity_raw": "12000000000000000000000",
+    "risk_flags": [
+      "erpc_quorum_lag",
+      "exit_locked_or_unpriced"
+    ],
+    "unrealized_pnl_base": {
+      "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "display": "0.00 USDC",
+      "raw_signed": "0"
+    },
+    "yield_breakdown": []
+  },
+  "problem": {
+    "code": "HPM-E6002",
+    "detail": "Upstream eRPC archive quorum returned stale head (+14 blocks behind); valuation marked incomplete and signing paused.",
+    "diag_code": "E6002",
+    "diagnostics": [],
+    "instance": "/readyz",
+    "schema_version": "1.0.0",
+    "status": 503,
+    "title": "eRPC Quorum Degraded",
+    "trace_id": "9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b",
+    "type": "https://hpm.local/problems/HPM-E6002"
+  },
+  "readiness": {
+    "checked_at_unix_secs": 1795876200,
+    "components": [
+      {
+        "component": "contract_registry",
+        "detail": "118 verified contracts loaded",
+        "status": "ready"
+      },
+      {
+        "component": "protocol_modules",
+        "detail": "35 SHA-256 verified .hcl modules loaded",
+        "status": "ready"
+      },
+      {
+        "component": "erpc",
+        "detail": "quorum warning: archive RPC lagging 14 blocks behind canonical head on base (p95=1,420ms)",
+        "status": "degraded"
+      }
+    ],
+    "protocol_modules": 35,
+    "schema_version": "1.0.0",
+    "status": "degraded",
+    "verified_contracts": 118
+  },
+  "scenario": "degraded_rpc_quorum",
+  "schema_version": "1.0.0",
+  "unpriced_dual_valuation": {
+    "base_currency": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    "completeness": "unavailable",
+    "friction_breakdown": {
+      "gas_cost_base": "0",
+      "protocol_exit_fees_base": "0",
+      "slippage_base": "0",
+      "unexplained_leak_base": "0"
+    },
+    "inefficiency_gap_base": null,
+    "inefficiency_gap_bps": null,
+    "joint_realizable_base": null,
+    "mark_outcome": "unpriced",
+    "onchain_mark_base": null,
+    "status": "incomplete",
+    "swap_realizable_base": null,
+    "unwind_outcome": "locked"
+  }
+}
