@@ -56,7 +56,9 @@ pub use math::{
     clmm_swap_exact_in, clmm_tick_at_sqrt_ratio, curve_ng_swap_exact_in, curve_ramped_a,
     erc4626_swap_exact_in, pendle_swap_exact_in, univ2_swap_exact_in,
 };
-pub use ranking::{compare_local_vs_external_quote, rerank_candidates_with_revm, signed_bps_delta};
+pub use ranking::{
+    rerank_candidates_with_revm, signed_bps_delta, validate_external_quote_submission_parity,
+};
 pub use replay::{
     PER_TICK_GAS_UNITS, PoolStateOverlay, ReplayedHop, ReplayedPath, SplitReplayOutcome,
     apply_slippage_floor, quantize_split_amounts_u256, quote_single_hop_readonly,
@@ -69,9 +71,8 @@ pub use subgraph::{
 };
 pub use types::{
     ConvexBackendUsed, CowNettingRecord, EMPTY_CALLDATA_KECCAK256, EXTERNAL_QUOTE_RECEIPT_DOMAIN,
-    ExternalQuoteComparison, ExternalQuoteOptIn, ExternalQuoteSimulationEvidence,
-    ExternalQuoteSubmission, PositionAllocation, ProtocolMask, RevmVerificationState,
-    RouteCandidate, RoutePlan, RouteRequest, RoutingResult, SolverTelemetry, SwapDirection,
-    SwapLeg, SwapRouter, TokenDemand, VerifiedExternalQuoteReceipt, compute_external_calldata_hash,
-    default_protocol_id,
+    ExternalQuoteComparison, ExternalQuoteOptIn, ExternalQuoteSubmission, PositionAllocation,
+    ProtocolMask, RevmVerificationState, RouteCandidate, RoutePlan, RouteRequest, RoutingResult,
+    SolverTelemetry, SwapDirection, SwapLeg, SwapRouter, TokenDemand,
+    compute_external_calldata_hash, default_protocol_id,
 };

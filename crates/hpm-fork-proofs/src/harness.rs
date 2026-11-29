@@ -1367,8 +1367,7 @@ pub async fn run_live_rpc_fork_proof(
         .execute_approved(ExecuteApprovedRequest {
             bundle: &sim_out.sealed.bundle,
             certificate: Some(cert),
-            simulation_report: Some(&sim_out.simulation.report),
-            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
+            simulation: Some(&sim_out.simulation),
             grant: ApprovalGrant {
                 execution_id: sim_out.sealed.execution_id,
                 expected_approval_digest: sim_out.simulation.report.approval_digest,

@@ -467,6 +467,115 @@ impl SimulationOutcomeEvidence {
     }
 }
 
+/// Sealed REVM-authenticated wave spend attestation minted strictly by
+/// [`SimulationOutput::certify_wave_spend`] (`R3-B2` / `FC-07`).
+///
+/// All fields are private so callers cannot fabricate a spend debit, bundle envelope count, or
+/// `simulation_outcome_digest` when acquiring a `CrossChainSagaStore` submission claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CertifiedWaveSpendAttestation {
+    execution_id: ExecutionId,
+    chain: Chain,
+    simulation_outcome_digest: B256,
+    approval_digest: B256,
+    expected_sender: Address,
+    total_bundle_txs: u32,
+    sealed_bundle_digest: B256,
+    target_asset: AssetId,
+    certified_debit_amount: U256,
+    attestation_digest: B256,
+}
+
+impl CertifiedWaveSpendAttestation {
+    /// Exact sealed [`ExecutionId`] verified by local REVM 42.
+    #[must_use]
+    pub const fn execution_id(&self) -> ExecutionId {
+        self.execution_id
+    }
+
+    /// Target destination chain verified by REVM.
+    #[must_use]
+    pub const fn chain(&self) -> Chain {
+        self.chain
+    }
+
+    /// Authenticated `SimulationCertificate::simulation_outcome_digest`.
+    #[must_use]
+    pub const fn simulation_outcome_digest(&self) -> B256 {
+        self.simulation_outcome_digest
+    }
+
+    /// Authenticated `SimulationCertificate::approval_digest`.
+    #[must_use]
+    pub const fn approval_digest(&self) -> B256 {
+        self.approval_digest
+    }
+
+    /// Expected originating transaction sender (`bundle.sender`).
+    #[must_use]
+    pub const fn expected_sender(&self) -> Address {
+        self.expected_sender
+    }
+
+    /// Exact number of immutable envelopes in `bundle.transactions`.
+    #[must_use]
+    pub const fn total_bundle_txs(&self) -> u32 {
+        self.total_bundle_txs
+    }
+
+    /// Canonical BLAKE3 digest of `bundle.transactions` (`bundle.transactions_digest()`).
+    #[must_use]
+    pub const fn sealed_bundle_digest(&self) -> B256 {
+        self.sealed_bundle_digest
+    }
+
+    /// Target destination asset whose REVM-observed net debit was certified.
+    #[must_use]
+    pub const fn target_asset(&self) -> AssetId {
+        self.target_asset
+    }
+
+    /// Exact REVM-verified spend debit amount in smallest units of `target_asset`.
+    #[must_use]
+    pub const fn certified_debit_amount(&self) -> U256 {
+        self.certified_debit_amount
+    }
+
+    /// Domain-separated BLAKE3 digest sealing all attestation fields.
+    #[must_use]
+    pub const fn attestation_digest(&self) -> B256 {
+        self.attestation_digest
+    }
+
+    /// Recomputes and verifies internal cryptographic integrity of this attestation.
+    #[must_use]
+    pub fn verify_integrity(&self) -> bool {
+        !self.execution_id.0.is_zero()
+            && !self.simulation_outcome_digest.is_zero()
+            && !self.approval_digest.is_zero()
+            && !self.expected_sender.is_zero()
+            && self.total_bundle_txs > 0
+            && !self.sealed_bundle_digest.is_zero()
+            && !self.certified_debit_amount.is_zero()
+            && self.target_asset.chain == self.chain
+            && self.compute_attestation_digest() == self.attestation_digest
+    }
+
+    fn compute_attestation_digest(&self) -> B256 {
+        let mut w = CanonicalWriter::new("hpm.dev/v1/certified-wave-spend-attestation");
+        w.write_b256(self.execution_id.0)
+            .write_u64(self.chain.chain_id().0)
+            .write_b256(self.simulation_outcome_digest)
+            .write_b256(self.approval_digest)
+            .write_address(self.expected_sender)
+            .write_u32(self.total_bundle_txs)
+            .write_b256(self.sealed_bundle_digest);
+        write_asset_id(&mut w, self.target_asset);
+        w.write_u256(self.certified_debit_amount);
+        w.finalize()
+    }
+}
+
 /// Rich simulation output pairing [`SimulationReport`] with local inspection artifacts and
 /// cryptographic outcome evidence.
 #[derive(Clone, Debug)]
@@ -481,6 +590,206 @@ pub struct SimulationOutput {
     pub access_list: AccessList,
     /// Pre-state contract & proxy verification receipts (`FC-02`).
     pub verification_receipts: Vec<LiveVerificationReceipt>,
+}
+
+impl SimulationOutput {
+    /// Mints a sealed [`CertifiedWaveSpendAttestation`] directly from this REVM-certified
+    /// simulation output and its exact sealed `bundle` (`R3-B2` / `FC-07`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError::ContextMismatch`] if `bundle` fails sealed invariant validation,
+    /// `report` lacks an authentic matching [`SimulationCertificate`], `target_asset.chain`
+    /// disagrees with `bundle.chain`, or REVM observed zero net debit for `target_asset`.
+    pub fn certify_wave_spend(
+        &self,
+        bundle: &LoweredBundle,
+        target_asset: AssetId,
+    ) -> Result<CertifiedWaveSpendAttestation, SimError> {
+        self.certify_wave_spend_inner(bundle, target_asset, None)
+    }
+
+    /// Mints a sealed [`CertifiedWaveSpendAttestation`] including any REVM-observed debit on an
+    /// explicit custody `recipient` address (distinct from `bundle.sender`, e.g., Safe/vault)
+    /// (`R3-B2` / `FC-07`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError::ContextMismatch`] under the same fail-closed conditions as
+    /// [`Self::certify_wave_spend`].
+    pub fn certify_wave_spend_for_recipient(
+        &self,
+        bundle: &LoweredBundle,
+        target_asset: AssetId,
+        recipient: Address,
+    ) -> Result<CertifiedWaveSpendAttestation, SimError> {
+        self.certify_wave_spend_inner(bundle, target_asset, Some(recipient))
+    }
+
+    fn certify_wave_spend_inner(
+        &self,
+        bundle: &LoweredBundle,
+        target_asset: AssetId,
+        extra_recipient: Option<Address>,
+    ) -> Result<CertifiedWaveSpendAttestation, SimError> {
+        bundle.validate_sealed_invariants().map_err(|e| {
+            SimError::ContextMismatch(format!(
+                "R3-B2: cannot certify wave spend on invalid bundle: {e}"
+            ))
+        })?;
+        if target_asset.chain != bundle.chain {
+            return Err(SimError::ContextMismatch(String::from(
+                "R3-B2: target_asset chain disagrees with LoweredBundle chain",
+            )));
+        }
+        let total_bundle_txs = u32::try_from(bundle.transactions.len()).map_err(|_| {
+            SimError::ContextMismatch(String::from("R3-B2: bundle transaction count exceeds u32"))
+        })?;
+        if total_bundle_txs == 0 {
+            return Err(SimError::ContextMismatch(String::from(
+                "R3-B2: Wave 1+ bundle must contain at least one sealed transaction",
+            )));
+        }
+        let exec_id = bundle.compute_execution_id();
+        let cert = self.report.certificate.as_ref().ok_or_else(|| {
+            SimError::ContextMismatch(String::from(
+                "R3-B2: cannot certify wave spend without an authentic SimulationCertificate",
+            ))
+        })?;
+        if !cert.verify_against_metadata(
+            exec_id.0,
+            self.report.approval_digest,
+            bundle.block_ref,
+            bundle.mandate_hash,
+            bundle.expires_at_unix_secs,
+        ) {
+            return Err(SimError::ContextMismatch(String::from(
+                "R3-B2: SimulationCertificate failed authenticated binding against LoweredBundle",
+            )));
+        }
+        verify_report_matches_certificate(&self.report, cert, &self.outcome_evidence)?;
+
+        let certified_debit_amount =
+            derive_certified_wave_debit(bundle, &self.report, target_asset, extra_recipient)?;
+        let mut att = CertifiedWaveSpendAttestation {
+            execution_id: exec_id,
+            chain: bundle.chain,
+            simulation_outcome_digest: cert.simulation_outcome_digest,
+            approval_digest: cert.approval_digest,
+            expected_sender: bundle.sender,
+            total_bundle_txs,
+            sealed_bundle_digest: bundle.transactions_digest(),
+            target_asset,
+            certified_debit_amount,
+            attestation_digest: B256::ZERO,
+        };
+        att.attestation_digest = att.compute_attestation_digest();
+        if !att.verify_integrity() {
+            return Err(SimError::ContextMismatch(String::from(
+                "R3-B2: minted CertifiedWaveSpendAttestation failed integrity check",
+            )));
+        }
+        Ok(att)
+    }
+}
+
+fn negative_report_debit_for_account(
+    report: &SimulationReport,
+    account: Address,
+    asset: AssetId,
+) -> Result<U256, SimError> {
+    let Some(delta) = report
+        .token_deltas
+        .iter()
+        .find(|d| d.account == account && d.asset == asset)
+    else {
+        return Ok(U256::ZERO);
+    };
+    let Some(neg) = delta.delta_raw_signed.as_str().strip_prefix('-') else {
+        return Ok(U256::ZERO);
+    };
+    U256::from_str_radix(neg, 10).map_err(|_| {
+        SimError::ContextMismatch(String::from(
+            "R3-B2: malformed negative token_delta in certified SimulationReport",
+        ))
+    })
+}
+
+fn derive_certified_wave_debit(
+    bundle: &LoweredBundle,
+    report: &SimulationReport,
+    target_asset: AssetId,
+    extra_recipient: Option<Address>,
+) -> Result<U256, SimError> {
+    match target_asset.kind {
+        hpm_domain::AssetKind::Native => {
+            let mut tx_value_sum = U256::ZERO;
+            for tx in &bundle.transactions {
+                tx_value_sum = tx_value_sum.checked_add(tx.value).ok_or_else(|| {
+                    SimError::ContextMismatch(String::from(
+                        "R3-B2: Wave 1+ native tx value sum overflowed U256",
+                    ))
+                })?;
+            }
+            let gas_fee_wei = U256::from_str_radix(&report.gas_breakdown.total_native_fee_wei, 10)
+                .map_err(|_| {
+                    SimError::ContextMismatch(String::from(
+                        "R3-B2: malformed total_native_fee_wei in SimulationReport",
+                    ))
+                })?;
+            let sender_sim_debit =
+                negative_report_debit_for_account(report, bundle.sender, target_asset)?
+                    .saturating_sub(gas_fee_wei);
+            let recipient_debit = match extra_recipient {
+                Some(rcpt) if rcpt != bundle.sender => {
+                    negative_report_debit_for_account(report, rcpt, target_asset)?
+                }
+                _ => U256::ZERO,
+            };
+            let actual = tx_value_sum
+                .max(sender_sim_debit)
+                .checked_add(recipient_debit)
+                .ok_or_else(|| {
+                    SimError::ContextMismatch(String::from(
+                        "R3-B2: Wave 1+ native spend debit overflowed U256",
+                    ))
+                })?;
+            if actual.is_zero() {
+                return Err(SimError::ContextMismatch(String::from(
+                    "R3-B2: Wave 1+ bundle has zero REVM-verified native spend debit",
+                )));
+            }
+            Ok(actual)
+        }
+        hpm_domain::AssetKind::Erc20(_) => {
+            let mut total = negative_report_debit_for_account(report, bundle.sender, target_asset)?;
+            if let Some(rcpt) = extra_recipient
+                && rcpt != bundle.sender
+            {
+                let rcpt_debit = negative_report_debit_for_account(report, rcpt, target_asset)?;
+                total = total.checked_add(rcpt_debit).ok_or_else(|| {
+                    SimError::ContextMismatch(String::from(
+                        "R3-B2: Wave 1+ ERC-20 recipient spend debit overflowed U256",
+                    ))
+                })?;
+            }
+            if bundle.executor != bundle.sender && extra_recipient != Some(bundle.executor) {
+                let exec_debit =
+                    negative_report_debit_for_account(report, bundle.executor, target_asset)?;
+                total = total.checked_add(exec_debit).ok_or_else(|| {
+                    SimError::ContextMismatch(String::from(
+                        "R3-B2: Wave 1+ ERC-20 executor spend debit overflowed U256",
+                    ))
+                })?;
+            }
+            if total.is_zero() {
+                return Err(SimError::ContextMismatch(String::from(
+                    "R3-B2: Wave 1+ bundle has zero REVM-verified ERC-20 spend debit",
+                )));
+            }
+            Ok(total)
+        }
+    }
 }
 
 /// Concrete transaction call derived verbatim from `LoweredBundle::transactions` (`FC-01`).

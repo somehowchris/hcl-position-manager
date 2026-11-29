@@ -7,12 +7,7 @@
 )]
 
 use alloy_primitives::{Address, B256, U256};
-use hpm_domain::{
-    AlertSeverity, AnomalyAlert, AnomalyKind, AssetId, BlockRef, Chain, DiagCode, DualValuation,
-    FrictionBreakdown, GasBreakdown, InefficiencyStatus, PlanId, PositionId, SCHEMA_VERSION,
-    SimulationCertificate, SimulationReport, StateDiffSummary, TokenDeltaDto,
-    ValuationCompleteness, ValuationOutcome,
-};
+use hpm_domain::{AssetId, BlockRef, Chain, DiagCode, PositionId};
 use hpm_kernel::CheckpointAttestation;
 use hpm_pool_state::{
     AddressBytes, CustodyKind, HookPolicy, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId,
@@ -22,16 +17,15 @@ use hpm_pool_state::{
 };
 use hpm_routing::num::{f64_fraction_to_weight, f64_to_u128_floor, u64_to_f64};
 use hpm_routing::{
-    CandidatePath, ConvexBackendUsed, ConvexRouter, ExternalQuoteOptIn,
-    ExternalQuoteSimulationEvidence, ExternalQuoteSubmission, PathHop, PoolStateOverlay,
-    ProtocolMask, RevmVerificationState, RouteRequest, RoutingError, RoutingScratchpad,
-    SwapDirection, SwapRouter, TokenDemand, VerifiedExternalQuoteReceipt, aerov2_swap_exact_in,
-    balancer_swap_exact_in, clmm_sqrt_ratio_at_tick, clmm_swap_exact_in,
-    compare_local_vs_external_quote, compute_external_calldata_hash,
-    convert_wei_fee_to_token_units_ceil, curve_ng_swap_exact_in, erc4626_swap_exact_in,
-    extract_candidate_subgraph, filter_eligible_pools, net_same_token_flows, pendle_swap_exact_in,
-    quantize_split_amounts_u256, replay_split_sequential, rerank_candidates_with_revm,
-    solve_clarabel_conic, solve_dual_decomposition, univ2_swap_exact_in,
+    CandidatePath, ConvexBackendUsed, ConvexRouter, EMPTY_CALLDATA_KECCAK256,
+    ExternalQuoteSubmission, PathHop, PoolStateOverlay, ProtocolMask, RevmVerificationState,
+    RouteRequest, RoutingError, RoutingScratchpad, SwapDirection, SwapRouter, TokenDemand,
+    aerov2_swap_exact_in, balancer_swap_exact_in, clmm_sqrt_ratio_at_tick, clmm_swap_exact_in,
+    compute_external_calldata_hash, convert_wei_fee_to_token_units_ceil, curve_ng_swap_exact_in,
+    erc4626_swap_exact_in, extract_candidate_subgraph, filter_eligible_pools, net_same_token_flows,
+    pendle_swap_exact_in, quantize_split_amounts_u256, replay_split_sequential,
+    rerank_candidates_with_revm, signed_bps_delta, solve_clarabel_conic, solve_dual_decomposition,
+    univ2_swap_exact_in, validate_external_quote_submission_parity,
 };
 use proptest::prelude::{ProptestConfig, proptest};
 use smallvec::SmallVec;
@@ -1142,7 +1136,9 @@ fn stage5_revm_rerank_and_external_1inch_comparison_gates() {
             observed_net_value_base: f1_better,
         };
     }
-    let winner = rerank_candidates_with_revm(&mut res.finalists).expect("REVM rerank");
+    let winner = rerank_candidates_with_revm(&mut res.finalists)
+        .expect("REVM rerank")
+        .clone();
     assert_eq!(winner.rank, 1);
     assert_eq!(
         winner.revm_verified,
@@ -1153,102 +1149,49 @@ fn stage5_revm_rerank_and_external_1inch_comparison_gates() {
         }
     );
 
-    // 2. External 1inch comparison gates (`M18` / `R2-M7`: sealed `VerifiedExternalQuoteReceipt`):
-    let build_sim_report = |block_ref: BlockRef,
-                            exec_id: B256,
-                            outcome_digest: B256,
-                            sender: Address,
-                            recipient: Address,
-                            debited_in: U256,
-                            credited_out: U256,
-                            gas_used: u64,
-                            fee_wei: U256,
-                            net_val_base: U256|
-     -> SimulationReport {
-        let cert = SimulationCertificate::new_authenticated(
-            exec_id,
-            block_ref,
-            B256::repeat_byte(0x71),
-            block_ref.timestamp.saturating_add(300),
-            outcome_digest,
-        );
-        SimulationReport {
-            schema_version: SCHEMA_VERSION.to_owned(),
-            plan_id: PlanId(B256::repeat_byte(0x72)),
-            bundle_id: 0,
-            block_ref,
-            success: true,
-            revert_reason: None,
-            token_deltas: vec![
-                TokenDeltaDto {
-                    account: sender,
-                    asset: weth,
-                    delta_raw_signed: format!("-{debited_in}"),
-                    display: format!("-{debited_in} raw"),
-                },
-                TokenDeltaDto {
-                    account: recipient,
-                    asset: usdc,
-                    delta_raw_signed: format!("+{credited_out}"),
-                    display: format!("+{credited_out} raw"),
-                },
-            ],
-            approval_deltas: Vec::new(),
-            dual_valuation: DualValuation {
-                base_currency: usdc,
-                mark_outcome: ValuationOutcome::Valued,
-                unwind_outcome: ValuationOutcome::Valued,
-                onchain_mark_base: Some(net_val_base.to_string()),
-                swap_realizable_base: Some(net_val_base.to_string()),
-                joint_realizable_base: None,
-                inefficiency_gap_base: Some("0".to_owned()),
-                inefficiency_gap_bps: Some(0),
-                friction_breakdown: FrictionBreakdown {
-                    slippage_base: "0".to_owned(),
-                    protocol_exit_fees_base: "0".to_owned(),
-                    gas_cost_base: "0".to_owned(),
-                    unexplained_leak_base: "0".to_owned(),
-                },
-                status: InefficiencyStatus::Nominal,
-                completeness: ValuationCompleteness::Complete,
-            },
-            gas_breakdown: GasBreakdown {
-                chain: block_ref.chain,
-                tx_gas_used: gas_used,
-                gas_limit: gas_used.saturating_mul(2),
-                base_fee_wei: "50000000".to_owned(),
-                priority_fee_wei: "0".to_owned(),
-                effective_gas_price_wei: "50000000".to_owned(),
-                execution_fee_wei: fee_wei.to_string(),
-                l1_data_fee_wei: "0".to_owned(),
-                operator_fee_wei: "0".to_owned(),
-                total_native_fee_wei: fee_wei.to_string(),
-                total_fee_base_raw: "0".to_owned(),
-            },
-            decoded_events: Vec::new(),
-            state_diff_summary: StateDiffSummary {
-                touched_accounts: 3,
-                storage_writes: 2,
-                emitted_logs: 2,
-            },
-            risk_alerts: Vec::new(),
-            approval_digest: cert.approval_digest,
-            certificate: Some(cert),
-        }
-    };
+    // 2. Pure offline Stage-5 helpers (`R3-M7` — REVM receipt sealing & comparison live in `hpm-sim`):
+    let mut unverified_cands = res.finalists.clone();
+    for cand in &mut unverified_cands {
+        cand.revm_verified = RevmVerificationState::PendingSimulation;
+    }
+    let err_no_verified = rerank_candidates_with_revm(&mut unverified_cands)
+        .expect_err("zero REVM-verified finalists MUST fail closed");
+    assert_eq!(err_no_verified.diag_code(), DiagCode::E7004);
 
     let ext_target = synth_addr(0x1C);
-    let ext_sender = synth_addr(0x2A);
-    let ext_recipient = synth_addr(0x2B);
     let ext_calldata = [0x12u8, 0xaa, 0x3c, 0xaf, 0xde, 0xad, 0xbe, 0xef];
     let ext_calldata_hash = compute_external_calldata_hash(&ext_calldata);
-    let ext_exec_id = B256::repeat_byte(0x61);
-    let ext_outcome_digest = B256::repeat_byte(0x55);
+    assert!(!ext_calldata_hash.is_zero());
+    assert_ne!(ext_calldata_hash, EMPTY_CALLDATA_KECCAK256);
+    assert_eq!(
+        compute_external_calldata_hash(&[]),
+        EMPTY_CALLDATA_KECCAK256
+    );
+
     let ext_fee_wei = U256::from(240_000u64) * U256::from(50_000_000u64);
     let ext_gas_cost_usdc = convert_wei_fee_to_token_units_ceil(&snap, ext_fee_wei, TokenId(1))
         .expect("REVM wei fee conversion");
     assert!(ext_gas_cost_usdc > U256::ZERO);
+    assert_eq!(
+        convert_wei_fee_to_token_units_ceil(&snap, U256::ZERO, TokenId(1)).expect("zero fee"),
+        U256::ZERO
+    );
 
+    // Signed integer basis-point delta math (ZERO floats):
+    assert_eq!(
+        signed_bps_delta(U256::from(10_500u64), U256::from(10_000u64)),
+        500
+    );
+    assert_eq!(
+        signed_bps_delta(U256::from(9_500u64), U256::from(10_000u64)),
+        -500
+    );
+    assert_eq!(
+        signed_bps_delta(U256::from(10_000u64), U256::from(10_000u64)),
+        0
+    );
+
+    // Pure single-pair external submission parity guards consumed by `hpm-sim`:
     let mut ext = ExternalQuoteSubmission {
         source: SwapRouter::ExternalOneInchV6,
         snapshot_block_hash: block.hash,
@@ -1257,534 +1200,64 @@ fn stage5_revm_rerank_and_external_1inch_comparison_gates() {
         amount_in: trade_in,
         target: ext_target,
         calldata_hash: ext_calldata_hash,
-        quoted_gross_out: f1_better * U256::from(10u64), // wildly inflated provider quote!
+        quoted_gross_out: f1_better,
         quoted_gas_units: 240_000,
         quote_latency_us: 180_000,
         block_delta: 0,
     };
+    validate_external_quote_submission_parity(&winner, &ext)
+        .expect("matching single-pair submission passes pure parity check");
 
-    let ext_worse_out = f1_better - U256::from(500_000_000u64); // $500 worse on ~$140k (~35 bps)
-    let report_worse = build_sim_report(
-        block,
-        ext_exec_id,
-        ext_outcome_digest,
-        ext_sender,
-        ext_recipient,
-        trade_in,
-        ext_worse_out,
-        240_000,
-        ext_fee_wei,
-        ext_worse_out.saturating_sub(ext_gas_cost_usdc),
-    );
-    let receipt =
-        VerifiedExternalQuoteReceipt::from_verified_simulation(ExternalQuoteSimulationEvidence {
-            snapshot: &snap,
-            report: &report_worse,
-            expected_execution_id: ext_exec_id,
-            quoted_target: ext_target,
-            quoted_calldata: &ext_calldata,
-            sender: ext_sender,
-            recipient: ext_recipient,
-            input_token: weth,
-            output_token: usdc,
-            call_attributed_input_debited: trade_in,
-            call_attributed_output_credited: ext_worse_out,
-        })
-        .expect("authenticated SimulationReport must mint sealed receipt");
-    assert!(!receipt.receipt_digest().is_zero());
-    assert_eq!(receipt.snapshot_block_hash(), block.hash);
-    assert_eq!(receipt.quoted_target(), ext_target);
-    assert_eq!(receipt.quoted_calldata_hash(), ext_calldata_hash);
-    assert_eq!(receipt.sender(), ext_sender);
-    assert_eq!(receipt.recipient(), ext_recipient);
-    assert_eq!(receipt.input_token(), weth);
-    assert_eq!(receipt.input_amount_debited(), trade_in);
-    assert_eq!(receipt.output_token(), usdc);
-    assert_eq!(receipt.output_amount_credited(), ext_worse_out);
-    assert_eq!(receipt.revm_gas_used(), 240_000);
-    assert_eq!(receipt.revm_total_native_fee_wei(), ext_fee_wei);
-    assert_eq!(receipt.fee_in_output_units(), ext_gas_cost_usdc);
-    assert_eq!(
-        receipt.simulation_certificate_digest(),
-        report_worse.approval_digest
-    );
-
-    // Disabled opt-in -> E4021!
-    let err_disabled =
-        compare_local_vs_external_quote(winner, &ext, Some(&receipt), ExternalQuoteOptIn::Disabled)
-            .expect_err("disabled external quote MUST fail with E4021");
-    assert_eq!(err_disabled.diag_code(), DiagCode::E4021);
-
-    // Opt-in enabled, but NO bound REVM receipt (`None`) -> E7004 fail-closed!
-    let err_unverified =
-        compare_local_vs_external_quote(winner, &ext, None, ExternalQuoteOptIn::AllowedOneInchV6)
-            .expect_err("missing REVM receipt MUST fail closed");
-    assert_eq!(err_unverified.diag_code(), DiagCode::E7004);
-
-    // R2-M7: Tampered certificate digest, zero outcome digest, reverted report, blocking alert,
-    // wrong block pin, empty calldata, zero target/sender/recipient, zero gas, or call-attribution
-    // mismatch (multi-call balance inflation!) MUST all fail closed at receipt minting (E7004)!
-    let mut bad_cert_report = report_worse.clone();
-    bad_cert_report.approval_digest = B256::repeat_byte(0x99);
-    if let Some(cert) = bad_cert_report.certificate.as_mut() {
-        cert.approval_digest = B256::repeat_byte(0x99);
-    }
-    assert_eq!(
-        VerifiedExternalQuoteReceipt::from_verified_simulation(ExternalQuoteSimulationEvidence {
-            snapshot: &snap,
-            report: &bad_cert_report,
-            expected_execution_id: ext_exec_id,
-            quoted_target: ext_target,
-            quoted_calldata: &ext_calldata,
-            sender: ext_sender,
-            recipient: ext_recipient,
-            input_token: weth,
-            output_token: usdc,
-            call_attributed_input_debited: trade_in,
-            call_attributed_output_credited: ext_worse_out,
-        })
-        .expect_err("forged certificate approval_digest MUST fail closed")
-        .diag_code(),
-        DiagCode::E7004
-    );
-
-    let report_zero_outcome = build_sim_report(
-        block,
-        ext_exec_id,
-        B256::ZERO,
-        ext_sender,
-        ext_recipient,
-        trade_in,
-        ext_worse_out,
-        240_000,
-        ext_fee_wei,
-        ext_worse_out,
-    );
-    assert_eq!(
-        VerifiedExternalQuoteReceipt::from_verified_simulation(ExternalQuoteSimulationEvidence {
-            snapshot: &snap,
-            report: &report_zero_outcome,
-            expected_execution_id: ext_exec_id,
-            quoted_target: ext_target,
-            quoted_calldata: &ext_calldata,
-            sender: ext_sender,
-            recipient: ext_recipient,
-            input_token: weth,
-            output_token: usdc,
-            call_attributed_input_debited: trade_in,
-            call_attributed_output_credited: ext_worse_out,
-        })
-        .expect_err("zero simulation_outcome_digest MUST fail closed")
-        .diag_code(),
-        DiagCode::E7004
-    );
-
-    let mut report_blocking_alert = report_worse.clone();
-    report_blocking_alert.risk_alerts.push(AnomalyAlert {
-        alert_id: "drain".to_owned(),
-        severity: AlertSeverity::Critical,
-        kind: AnomalyKind::RecipientMismatch {
-            asset: usdc,
-            expected_recipient: ext_recipient,
-            actual_recipient: synth_addr(0xEE),
-            amount_raw: ext_worse_out.to_string(),
-        },
-        summary: "recipient mismatch".to_owned(),
-        blocks_approval: true,
-    });
-    assert_eq!(
-        VerifiedExternalQuoteReceipt::from_verified_simulation(ExternalQuoteSimulationEvidence {
-            snapshot: &snap,
-            report: &report_blocking_alert,
-            expected_execution_id: ext_exec_id,
-            quoted_target: ext_target,
-            quoted_calldata: &ext_calldata,
-            sender: ext_sender,
-            recipient: ext_recipient,
-            input_token: weth,
-            output_token: usdc,
-            call_attributed_input_debited: trade_in,
-            call_attributed_output_credited: ext_worse_out,
-        })
-        .expect_err("blocking risk alert MUST fail closed")
-        .diag_code(),
-        DiagCode::E7004
-    );
-
-    // Call-attributed output mismatch (e.g. extra unrelated bundle call inflated report delta) -> E7004!
-    assert_eq!(
-        VerifiedExternalQuoteReceipt::from_verified_simulation(ExternalQuoteSimulationEvidence {
-            snapshot: &snap,
-            report: &report_worse,
-            expected_execution_id: ext_exec_id,
-            quoted_target: ext_target,
-            quoted_calldata: &ext_calldata,
-            sender: ext_sender,
-            recipient: ext_recipient,
-            input_token: weth,
-            output_token: usdc,
-            call_attributed_input_debited: trade_in,
-            call_attributed_output_credited: ext_worse_out.saturating_sub(U256::from(1u64)),
-        })
-        .expect_err("single-call output attribution divergence MUST fail closed")
-        .diag_code(),
-        DiagCode::E7004
-    );
-
-    // Empty calldata, zero target, zero sender, or zero gas MUST fail closed (E7004)!
-    assert_eq!(
-        VerifiedExternalQuoteReceipt::from_verified_simulation(ExternalQuoteSimulationEvidence {
-            snapshot: &snap,
-            report: &report_worse,
-            expected_execution_id: ext_exec_id,
-            quoted_target: ext_target,
-            quoted_calldata: &[],
-            sender: ext_sender,
-            recipient: ext_recipient,
-            input_token: weth,
-            output_token: usdc,
-            call_attributed_input_debited: trade_in,
-            call_attributed_output_credited: ext_worse_out,
-        })
-        .expect_err("empty calldata MUST fail closed")
-        .diag_code(),
-        DiagCode::E7004
-    );
-    assert_eq!(
-        VerifiedExternalQuoteReceipt::from_verified_simulation(ExternalQuoteSimulationEvidence {
-            snapshot: &snap,
-            report: &report_worse,
-            expected_execution_id: ext_exec_id,
-            quoted_target: Address::ZERO,
-            quoted_calldata: &ext_calldata,
-            sender: ext_sender,
-            recipient: ext_recipient,
-            input_token: weth,
-            output_token: usdc,
-            call_attributed_input_debited: trade_in,
-            call_attributed_output_credited: ext_worse_out,
-        })
-        .expect_err("zero target MUST fail closed")
-        .diag_code(),
-        DiagCode::E7004
-    );
-
-    // Understated zero gas fee on a non-zero gas local block MUST fail closed in comparator (E7004)!
-    let report_zero_fee = build_sim_report(
-        block,
-        ext_exec_id,
-        ext_outcome_digest,
-        ext_sender,
-        ext_recipient,
-        trade_in,
-        ext_worse_out,
-        240_000,
-        U256::ZERO,
-        ext_worse_out,
-    );
-    let receipt_zero_fee =
-        VerifiedExternalQuoteReceipt::from_verified_simulation(ExternalQuoteSimulationEvidence {
-            snapshot: &snap,
-            report: &report_zero_fee,
-            expected_execution_id: ext_exec_id,
-            quoted_target: ext_target,
-            quoted_calldata: &ext_calldata,
-            sender: ext_sender,
-            recipient: ext_recipient,
-            input_token: weth,
-            output_token: usdc,
-            call_attributed_input_debited: trade_in,
-            call_attributed_output_credited: ext_worse_out,
-        })
-        .expect("zero-fee receipt builds on zero-fee report");
-    assert_eq!(
-        compare_local_vs_external_quote(
-            winner,
-            &ext,
-            Some(&receipt_zero_fee),
-            ExternalQuoteOptIn::AllowedOneInchV6,
-        )
-        .expect_err("zero external fee on non-zero gas local block MUST fail closed")
-        .diag_code(),
-        DiagCode::E7004
-    );
-
-    // Receipt minted for a different target or debited amount MUST fail closed against submission (E7004)!
-    let receipt_other_target =
-        VerifiedExternalQuoteReceipt::from_verified_simulation(ExternalQuoteSimulationEvidence {
-            snapshot: &snap,
-            report: &report_worse,
-            expected_execution_id: ext_exec_id,
-            quoted_target: synth_addr(0xEE),
-            quoted_calldata: &ext_calldata,
-            sender: ext_sender,
-            recipient: ext_recipient,
-            input_token: weth,
-            output_token: usdc,
-            call_attributed_input_debited: trade_in,
-            call_attributed_output_credited: ext_worse_out,
-        })
-        .expect("other target receipt");
-    assert_eq!(
-        compare_local_vs_external_quote(
-            winner,
-            &ext,
-            Some(&receipt_other_target),
-            ExternalQuoteOptIn::AllowedOneInchV6,
-        )
-        .expect_err("mismatched receipt target MUST fail closed")
-        .diag_code(),
-        DiagCode::E7004
-    );
-
-    let report_wrong_debit = build_sim_report(
-        block,
-        ext_exec_id,
-        ext_outcome_digest,
-        ext_sender,
-        ext_recipient,
-        trade_in + U256::from(WAD),
-        ext_worse_out,
-        240_000,
-        ext_fee_wei,
-        ext_worse_out,
-    );
-    let receipt_wrong_debit =
-        VerifiedExternalQuoteReceipt::from_verified_simulation(ExternalQuoteSimulationEvidence {
-            snapshot: &snap,
-            report: &report_wrong_debit,
-            expected_execution_id: ext_exec_id,
-            quoted_target: ext_target,
-            quoted_calldata: &ext_calldata,
-            sender: ext_sender,
-            recipient: ext_recipient,
-            input_token: weth,
-            output_token: usdc,
-            call_attributed_input_debited: trade_in + U256::from(WAD),
-            call_attributed_output_credited: ext_worse_out,
-        })
-        .expect("wrong debit receipt");
-    assert_eq!(
-        compare_local_vs_external_quote(
-            winner,
-            &ext,
-            Some(&receipt_wrong_debit),
-            ExternalQuoteOptIn::AllowedOneInchV6,
-        )
-        .expect_err("mismatched receipt input_amount_debited MUST fail closed")
-        .diag_code(),
-        DiagCode::E7004
-    );
-
-    // Even with a 10x inflated `ext.quoted_gross_out`, Stage 5 uses STRICTLY `receipt.output_amount_credited()`:
-    // LocalConvex beats external net of gas by ~35 bps -> LocalConvex wins with positive net_bps_delta!
-    let cmp_local_wins = compare_local_vs_external_quote(
-        winner,
-        &ext,
-        Some(&receipt),
-        ExternalQuoteOptIn::AllowedOneInchV6,
-    )
-    .expect("verified comparison");
-    assert_eq!(cmp_local_wins.selected_winner, SwapRouter::LocalConvex);
-    assert_eq!(cmp_local_wins.external_gross_out, ext_worse_out);
-    assert_eq!(cmp_local_wins.external_receipt, receipt);
-    assert!(
-        cmp_local_wins.net_bps_delta > 0,
-        "expected positive bps advantage, got {}",
-        cmp_local_wins.net_bps_delta
-    );
-
-    // Sealed REVM receipt beating local by ~50 bps -> ExternalOneInchV6 wins with negative net_bps_delta!
-    let ext_better_out = f1_better + U256::from(800_000_000u64);
-    let ext_better_fee_wei = U256::from(180_000u64) * U256::from(50_000_000u64);
-    let report_better = build_sim_report(
-        block,
-        ext_exec_id,
-        B256::repeat_byte(0x56),
-        ext_sender,
-        ext_recipient,
-        trade_in,
-        ext_better_out,
-        180_000,
-        ext_better_fee_wei,
-        ext_better_out.saturating_sub(ext_gas_cost_usdc),
-    );
-    let receipt_better =
-        VerifiedExternalQuoteReceipt::from_verified_simulation(ExternalQuoteSimulationEvidence {
-            snapshot: &snap,
-            report: &report_better,
-            expected_execution_id: ext_exec_id,
-            quoted_target: ext_target,
-            quoted_calldata: &ext_calldata,
-            sender: ext_sender,
-            recipient: ext_recipient,
-            input_token: weth,
-            output_token: usdc,
-            call_attributed_input_debited: trade_in,
-            call_attributed_output_credited: ext_better_out,
-        })
-        .expect("better authenticated receipt");
-    ext.quoted_gross_out = ext_better_out;
-    let cmp_ext_wins = compare_local_vs_external_quote(
-        winner,
-        &ext,
-        Some(&receipt_better),
-        ExternalQuoteOptIn::AllowedOneInchV6,
-    )
-    .expect("verified external winner");
-    assert_eq!(cmp_ext_wins.selected_winner, SwapRouter::ExternalOneInchV6);
-    assert_eq!(cmp_ext_wins.external_receipt, receipt_better);
-    assert!(
-        cmp_ext_wins.net_bps_delta < 0,
-        "expected negative bps delta when external wins, got {}",
-        cmp_ext_wins.net_bps_delta
-    );
-
-    // Mismatched snapshot block hash MUST fail closed (preventing torn-read comparison!).
+    // Mismatched snapshot block hash, zero target, empty calldata hash, or token/amount mismatch fail closed.
     ext.snapshot_block_hash = B256::repeat_byte(0xFF);
-    let err_pin = compare_local_vs_external_quote(
-        winner,
-        &ext,
-        Some(&receipt_better),
-        ExternalQuoteOptIn::AllowedOneInchV6,
-    )
-    .expect_err("mismatched snapshot_block_hash must fail closed");
-    assert_eq!(err_pin.diag_code(), DiagCode::E3020);
-
-    // Major 1 regression: mismatched token_in, token_out, or inflated amount_in MUST fail closed!
-    ext.snapshot_block_hash = block.hash;
-    ext.amount_in = trade_in + U256::from(1u64);
-    assert!(
-        matches!(
-            compare_local_vs_external_quote(
-                winner,
-                &ext,
-                Some(&receipt_better),
-                ExternalQuoteOptIn::AllowedOneInchV6
-            ),
-            Err(RoutingError::InvalidRequest(_))
-        ),
-        "mismatched external amount_in MUST fail closed"
+    assert_eq!(
+        validate_external_quote_submission_parity(&winner, &ext)
+            .expect_err("mismatched snapshot_block_hash MUST fail closed")
+            .diag_code(),
+        DiagCode::E3020
     );
-
+    ext.snapshot_block_hash = block.hash;
+    ext.target = Address::ZERO;
+    assert!(matches!(
+        validate_external_quote_submission_parity(&winner, &ext),
+        Err(RoutingError::InvalidRequest(_))
+    ));
+    ext.target = ext_target;
+    ext.calldata_hash = EMPTY_CALLDATA_KECCAK256;
+    assert!(matches!(
+        validate_external_quote_submission_parity(&winner, &ext),
+        Err(RoutingError::InvalidRequest(_))
+    ));
+    ext.calldata_hash = ext_calldata_hash;
+    ext.amount_in = trade_in + U256::from(1u64);
+    assert!(matches!(
+        validate_external_quote_submission_parity(&winner, &ext),
+        Err(RoutingError::InvalidRequest(_))
+    ));
     ext.amount_in = trade_in;
     ext.token_out = AssetId::erc20(Chain::Base, synth_addr(0x77));
-    assert!(
-        matches!(
-            compare_local_vs_external_quote(
-                winner,
-                &ext,
-                Some(&receipt_better),
-                ExternalQuoteOptIn::AllowedOneInchV6
-            ),
-            Err(RoutingError::InvalidRequest(_))
-        ),
-        "mismatched external token_out MUST fail closed"
-    );
-
+    assert!(matches!(
+        validate_external_quote_submission_parity(&winner, &ext),
+        Err(RoutingError::InvalidRequest(_))
+    ));
     ext.token_out = usdc;
     ext.token_in = AssetId::erc20(Chain::Base, synth_addr(0x78));
-    assert!(
-        matches!(
-            compare_local_vs_external_quote(
-                winner,
-                &ext,
-                Some(&receipt_better),
-                ExternalQuoteOptIn::AllowedOneInchV6
-            ),
-            Err(RoutingError::InvalidRequest(_))
-        ),
-        "mismatched external token_in MUST fail closed"
-    );
+    assert!(matches!(
+        validate_external_quote_submission_parity(&winner, &ext),
+        Err(RoutingError::InvalidRequest(_))
+    ));
 
     // Multi-pair local plan MUST be rejected from single-pair external comparison.
-    let mut multi_local = winner.clone();
+    let mut multi_local = winner;
     multi_local.plan.net_in_by_token.push((
         AssetId::erc20(Chain::Base, synth_addr(0x79)),
         U256::from(1u64),
     ));
     ext.token_in = weth;
-    assert!(
-        matches!(
-            compare_local_vs_external_quote(
-                &multi_local,
-                &ext,
-                Some(&receipt_better),
-                ExternalQuoteOptIn::AllowedOneInchV6
-            ),
-            Err(RoutingError::InvalidRequest(_))
-        ),
-        "multi-pair local plan MUST fail closed against single-pair external quote"
-    );
-
-    // Native ETH single-call attribution parity (separating tx gas fee from swap input/output):
-    let native_eth = AssetId::native(Chain::Base);
-    let eth_in = U256::from(WAD);
-    let mut report_native_in = report_worse.clone();
-    report_native_in.token_deltas = vec![
-        TokenDeltaDto {
-            account: ext_sender,
-            asset: native_eth,
-            delta_raw_signed: format!("-{}", eth_in + ext_fee_wei),
-            display: "native debit + gas".to_owned(),
-        },
-        TokenDeltaDto {
-            account: ext_recipient,
-            asset: usdc,
-            delta_raw_signed: format!("+{ext_worse_out}"),
-            display: "usdc out".to_owned(),
-        },
-    ];
-    let receipt_native_in =
-        VerifiedExternalQuoteReceipt::from_verified_simulation(ExternalQuoteSimulationEvidence {
-            snapshot: &snap,
-            report: &report_native_in,
-            expected_execution_id: ext_exec_id,
-            quoted_target: ext_target,
-            quoted_calldata: &ext_calldata,
-            sender: ext_sender,
-            recipient: ext_recipient,
-            input_token: native_eth,
-            output_token: usdc,
-            call_attributed_input_debited: eth_in,
-            call_attributed_output_credited: ext_worse_out,
-        })
-        .expect("native ETH input debit must strip total_native_fee_wei cleanly");
-    assert_eq!(receipt_native_in.input_amount_debited(), eth_in);
-
-    let eth_out = U256::from(2 * WAD);
-    let mut report_native_out_self = report_worse;
-    report_native_out_self.token_deltas = vec![
-        TokenDeltaDto {
-            account: ext_sender,
-            asset: usdc,
-            delta_raw_signed: format!("-{ext_worse_out}"),
-            display: "usdc in".to_owned(),
-        },
-        TokenDeltaDto {
-            account: ext_sender,
-            asset: native_eth,
-            delta_raw_signed: format!("+{}", eth_out - ext_fee_wei),
-            display: "native out minus gas".to_owned(),
-        },
-    ];
-    let receipt_native_out_self =
-        VerifiedExternalQuoteReceipt::from_verified_simulation(ExternalQuoteSimulationEvidence {
-            snapshot: &snap,
-            report: &report_native_out_self,
-            expected_execution_id: ext_exec_id,
-            quoted_target: ext_target,
-            quoted_calldata: &ext_calldata,
-            sender: ext_sender,
-            recipient: ext_sender,
-            input_token: usdc,
-            output_token: native_eth,
-            call_attributed_input_debited: ext_worse_out,
-            call_attributed_output_credited: eth_out,
-        })
-        .expect("self-recipient native ETH output must add back total_native_fee_wei cleanly");
-    assert_eq!(receipt_native_out_self.output_amount_credited(), eth_out);
-    assert_eq!(receipt_native_out_self.fee_in_output_units(), ext_fee_wei);
+    assert!(matches!(
+        validate_external_quote_submission_parity(&multi_local, &ext),
+        Err(RoutingError::InvalidRequest(_))
+    ));
 }
 
 #[test]
