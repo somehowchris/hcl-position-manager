@@ -3999,6 +3999,283 @@ async fn r6_m2_multi_boundary_legacy_backfill_and_batch_bind_leave_zero_partial_
     }
 }
 
+fn sign_sealed_with_unit_key_k1(
+    chain: Chain,
+    sender: Address,
+    sealed: &SealedTxEnvelope,
+    fees: Eip1559FeeParams,
+) -> Result<(Bytes, B256), String> {
+    // secp256k1 order n, half-n, and generator G.x (G.y is even -> y_parity = false).
+    // For private key d = 1 and ephemeral nonce k = 1: s = (z + G.x) mod n recovers to Q = 1*G!
+    let secp_n = U256::from_be_bytes(
+        b256!("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141").0,
+    );
+    let secp_half_n = U256::from_be_bytes(
+        b256!("7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0").0,
+    );
+    let gx = U256::from_be_bytes(
+        b256!("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798").0,
+    );
+    let unsigned = hpm_exec::build_unsigned_eip1559_envelope(
+        ExecutionId(B256::ZERO),
+        0,
+        chain,
+        sender,
+        sealed,
+        fees,
+        ExternalWalletMode::Eip1193,
+    );
+    let z = U256::from_be_bytes(unsigned.signature_hash.0);
+    let raw_s = z.add_mod(gx, secp_n);
+    let (s, v) = if raw_s > secp_half_n {
+        (secp_n.wrapping_sub(raw_s), true)
+    } else {
+        (raw_s, false)
+    };
+    let sig = alloy_primitives::Signature::new(gx, s, v);
+    let assembled = assemble_externally_signed_eip1559_tx(chain, sender, sealed, fees, sig)
+        .map_err(|e| format!("assemble k=1 tx: {e}"))?;
+    Ok((assembled.raw_eip2718, assembled.tx_hash))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper setting up two live unbound boundary claims (BoundaryId 42 and 43) in one CrossChainSagaStore"
+)]
+async fn setup_two_boundary_claims_in_store(
+    db_path: &Path,
+    url: &Url,
+    state: &Arc<MockRpcState>,
+    sender: Address,
+    saga_b: B256,
+    att: &CertifiedWaveSpendAttestation,
+    total_debit: u64,
+    now: u64,
+) -> Result<(Wave1Fixture, BoundarySubmissionClaim), String> {
+    let fx_a = setup_live_wave1_claim(
+        db_path,
+        url.clone(),
+        state,
+        sender,
+        att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 90,
+    )
+    .await?;
+    let claim_b = add_second_boundary_claim_to_store(
+        &fx_a.store,
+        url.clone(),
+        state,
+        sender,
+        BoundaryId(43),
+        saga_b,
+        4343,
+        att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 90,
+    )
+    .await?;
+    Ok((fx_a, claim_b))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture preparing mixed-state 2-boundary recovery DB (boundary A bound to sig set #1, boundary B unbound, journal holding sig set #2)"
+)]
+async fn seed_mixed_state_two_boundary_recovery(
+    dir: &TempDir,
+    url: &Url,
+    state: &Arc<MockRpcState>,
+    signer: &ExecutionSigner,
+    bundle: &LoweredBundle,
+    cert: &SimulationCertificate,
+    att: &CertifiedWaveSpendAttestation,
+    total_debit: u64,
+    now: u64,
+) -> Result<(B256, B256, Vec<B256>), String> {
+    let fees = Eip1559FeeParams {
+        max_fee_per_gas: bundle.max_fee_per_gas,
+        max_priority_fee_per_gas: bundle.max_priority_fee_per_gas,
+        gas_limit: bundle.gas_limit,
+    };
+    let tx0 = bundle.transactions.first().ok_or("missing tx0")?;
+    let tx1 = bundle.transactions.get(1).ok_or("missing tx1")?;
+    let s1_0 =
+        sign_sealed_tx_to_raw_rlp(signer, Chain::Base, tx0, fees).map_err(|e| e.to_string())?;
+    let s1_1 =
+        sign_sealed_tx_to_raw_rlp(signer, Chain::Base, tx1, fees).map_err(|e| e.to_string())?;
+    let (s2_0_raw, s2_0_hash) =
+        sign_sealed_with_unit_key_k1(Chain::Base, signer.address(), tx0, fees)?;
+    let (s2_1_raw, s2_1_hash) =
+        sign_sealed_with_unit_key_k1(Chain::Base, signer.address(), tx1, fees)?;
+    if s1_0.tx_hash == s2_0_hash || s1_1.tx_hash == s2_1_hash {
+        return Err("signature set #1 and #2 must have distinct tx hashes".to_owned());
+    }
+    let saga_b = B256::repeat_byte(0x43);
+    let (seed_fx_a, seed_claim_b) = setup_two_boundary_claims_in_store(
+        &dir.path().join("mixed_seed_saga.redb"),
+        url,
+        state,
+        signer.address(),
+        saga_b,
+        att,
+        total_debit,
+        now,
+    )
+    .await?;
+    let broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url.clone()).map_err(|e| e.to_string())?,
+        ExecutionJournal::open(dir.path().join("mixed_journal.redb")).map_err(|e| e.to_string())?,
+        BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now + 2))),
+    )
+    .map_err(|e| e.to_string())?;
+    state.fail_send_raw_once.store(true, Ordering::SeqCst);
+    let auth = BroadcastAuthorization {
+        bundle,
+        certificate: Some(cert),
+        expected_approval_digest: cert.approval_digest,
+        now_unix_secs: now,
+        saga_store: Some(&seed_fx_a.store),
+        boundary_claims: &[seed_fx_a.claim, seed_claim_b],
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    let _ = broadcaster
+        .broadcast_externally_signed_bundle(&auth, &[s2_0_raw, s2_1_raw])
+        .await;
+
+    // Crash store: boundary A ALREADY bound to sig set #1, boundary B 100% UNBOUND!
+    let (crash_fx_a, _crash_claim_b) = setup_two_boundary_claims_in_store(
+        &dir.path().join("mixed_crash_saga.redb"),
+        url,
+        state,
+        signer.address(),
+        saga_b,
+        att,
+        total_debit,
+        now,
+    )
+    .await?;
+    crash_fx_a
+        .store
+        .bind_submission_claim_envelopes(
+            &crash_fx_a.claim,
+            bundle,
+            &[s1_0.raw_eip2718.to_vec(), s1_1.raw_eip2718.to_vec()],
+            now,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok((crash_fx_a.saga_id, saga_b, vec![s1_0.tx_hash, s1_1.tx_hash]))
+}
+
+#[tokio::test]
+async fn r6_m2_mixed_state_recovery_conflicting_bound_claim_aborts_and_leaves_unbound_recoverable()
+{
+    let dir = TempDir::new().expect("tempdir");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let mut unit_key = [0u8; 32];
+    if let Some(last) = unit_key.last_mut() {
+        *last = 1;
+    }
+    let signer = ExecutionSigner::LocalPrivateKey(
+        LocalPrivateKeySigner::from_zeroized_bytes(&mut unit_key).expect("unit key signer"),
+    );
+    let now = 1_764_370_500;
+    let total_debit = 1_000_000_000_000_000u64;
+    let mut bundle = sample_two_tx_bundle(Chain::Base, signer.address(), 110, now + 120);
+    bundle.wave = 1;
+    bundle.required_boundaries = vec![BoundaryId(42), BoundaryId(43)];
+    let (cert, att) =
+        simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+    let exec_id = bundle.compute_execution_id();
+
+    let (saga_a, saga_b, sig1_hashes) = seed_mixed_state_two_boundary_recovery(
+        &dir,
+        &url,
+        &state,
+        &signer,
+        &bundle,
+        &cert,
+        &att,
+        total_debit,
+        now,
+    )
+    .await
+    .expect("seed mixed recovery state");
+
+    // Reopen stores after crash (zero in-memory claim handles!):
+    // journal holds sig set #2, boundary A is bound to sig set #1, boundary B is unbound!
+    let reopened_store =
+        CrossChainSagaStore::open(dir.path().join("mixed_crash_saga.redb")).expect("reopen saga");
+    let reopened_broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url).expect("erpc"),
+        ExecutionJournal::open(dir.path().join("mixed_journal.redb")).expect("reopen journal"),
+        BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now + 2))),
+    )
+    .expect("reopen broadcaster");
+    let sends_before = state.send_calls.load(Ordering::SeqCst);
+
+    // 1. Recovery MUST fail closed because boundary A is bound to sig set #1 != journal sig set #2!
+    assert!(matches!(
+        reopened_broadcaster
+            .resume_pending_broadcast(exec_id, 0, Some(&reopened_store), Some(&bundle), now + 2)
+            .await,
+        Err(ExecError::InvalidBoundaryReservation { .. })
+    ));
+    assert_eq!(state.send_calls.load(Ordering::SeqCst), sends_before);
+
+    // 2. Boundary A stays intact on sig set #1, AND boundary B MUST remain 100% UNBOUND!
+    let claim_a = reopened_store
+        .load_active_submission_claim(saga_a)
+        .expect("load a")
+        .expect("a exists");
+    assert!(claim_a.envelopes_authenticated);
+    assert_eq!(claim_a.bound_tx_hashes, sig1_hashes);
+    let claim_b = reopened_store
+        .load_active_submission_claim(saga_b)
+        .expect("load b")
+        .expect("b exists");
+    assert!(
+        claim_b.bound_tx_hashes.is_empty() && !claim_b.envelopes_authenticated,
+        "mixed-state recovery abort MUST leave boundary B 100% unbound"
+    );
+
+    // 3. Boundary B cleanly enters RecoverableCustodyHold after expiry and can reacquire!
+    let held_b = reopened_store
+        .enter_recoverable_custody_hold(saga_b, "conflicting boundary A", now + 95)
+        .expect("unbound boundary B releases cleanly into RecoverableCustodyHold");
+    assert_eq!(held_b.state, SagaState::RecoverableCustodyHold);
+    let mut repl_b = sample_two_tx_bundle(Chain::Base, signer.address(), 112, now + 300);
+    repl_b.wave = 1;
+    repl_b.required_boundaries = vec![BoundaryId(43)];
+    let (_, repl_att) =
+        simulate_and_certify_wave_bundle(&repl_b, AssetId::native(Chain::Base)).expect("sim repl");
+    let _ = reopened_store
+        .approve_post_async(ApprovePostAsyncRequest {
+            saga_id: saga_b,
+            post_exec_id: repl_att.execution_id(),
+            spend_amt: U256::from(total_debit),
+            expires_at_unix_secs: now + 240,
+            now_unix_secs: now + 100,
+        })
+        .expect("re-approve boundary B");
+    let reacquired_b = reopened_store
+        .acquire_submission_claim(BoundaryId(43), &repl_att, now + 101)
+        .expect("reacquire boundary B cleanly with zero stranded credit");
+    assert_eq!(
+        reacquired_b.reserved_for_execution_id(),
+        repl_att.execution_id()
+    );
+}
+
 proptest! {
     #[test]
     fn prop_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection(

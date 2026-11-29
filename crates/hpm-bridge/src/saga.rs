@@ -2095,20 +2095,24 @@ impl CrossChainSagaStore {
         )
     }
 
-    /// Atomically authenticates and binds persisted unbound crash-recovery submission claims
+    /// Atomically authenticates and binds persisted crash-recovery submission claims
     /// (`(saga_id, claim_id)` pairs) across ALL required boundaries in **one single `redb` ACID
     /// write transaction** (`R5-M1`, `R6-M2`).
     ///
     /// Validates `(bundle, signed_raw_txs)` ONCE, verifies EVERY `(saga_id, claim_id)` is live,
-    /// unexpired, `PostAsyncApproved`, unbound (`bound_tx_hashes.is_empty()`), and matches the
-    /// authenticated bundle BEFORE writing ANY row (so failure on boundary `#k` leaves boundaries
-    /// `0..k` 100% untouched!), then writes ALL rows and commits atomically.
+    /// unexpired, `PostAsyncApproved`, and matches the authenticated bundle BEFORE writing ANY row:
+    /// - Unbound claims (`bound_tx_hashes.is_empty()`) are staged with `bound_tx_hashes` and
+    ///   `envelopes_authenticated = true`.
+    /// - Already-bound claims (`!bound_tx_hashes.is_empty()`) MUST ALREADY have
+    ///   `envelopes_authenticated == true` AND `bound_tx_hashes == authenticated_hashes` — if ANY
+    ///   already-bound claim in the batch is unauthenticated or bound to a different signature set,
+    ///   the entire single write transaction aborts leaving EVERY unbound boundary 100% untouched!
     ///
     /// # Errors
     ///
     /// Returns [`BridgeError`] if `bundle`/envelopes fail cryptographic authentication, duplicate
-    /// `saga_id`s are supplied, or ANY persisted claim is absent, expired, mismatched, already
-    /// bound, or no longer `PostAsyncApproved`.
+    /// `saga_id`s are supplied, or ANY persisted claim is absent, expired, mismatched,
+    /// unauthenticated/conflictingly bound, or no longer `PostAsyncApproved`.
     pub fn bind_persisted_claims_envelopes_for_recovery_atomic(
         &self,
         refs: &[(B256, B256)],
@@ -2132,7 +2136,7 @@ impl CrossChainSagaStore {
             authenticate_bundle_signed_envelopes_once(first_saga_id, bundle, signed_raw_txs)?;
 
         let write_txn = self.begin_immediate_write()?;
-        {
+        let has_writes = {
             let sagas = write_txn
                 .open_table(BRIDGE_SAGAS_TABLE)
                 .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
@@ -2163,18 +2167,21 @@ impl CrossChainSagaStore {
                     stored.exec_id,
                     now_unix_secs,
                 )?;
-                if !stored.bound_tx_hashes.is_empty() {
+                validate_claim_record_matches_auth(&stored, &auth)?;
+                if stored.bound_tx_hashes.is_empty() {
+                    stored.bound_tx_hashes = Vec::from(auth.tx_hashes.as_slice());
+                    stored.envelopes_authenticated = true;
+                    staged.push((saga_id, serialize_json(&stored)?));
+                } else if !stored.envelopes_authenticated
+                    || stored.bound_tx_hashes.as_slice() != auth.tx_hashes.as_slice()
+                {
                     return Err(BridgeError::ApprovalInvalid {
                         saga_id,
                         detail: Cow::Borrowed(
-                            "recovery binding requires an unbound submission claim (bound_tx_hashes must be empty)",
+                            "already-bound persisted claim in recovery batch is unauthenticated or disagrees with signed envelope hashes",
                         ),
                     });
                 }
-                validate_claim_record_matches_auth(&stored, &auth)?;
-                stored.bound_tx_hashes = Vec::from(auth.tx_hashes.as_slice());
-                stored.envelopes_authenticated = true;
-                staged.push((saga_id, serialize_json(&stored)?));
             }
             for (saga_id, bytes) in &staged {
                 claims.insert(&saga_id.0, bytes.as_slice()).map_err(|e| {
@@ -2183,8 +2190,12 @@ impl CrossChainSagaStore {
                     ))
                 })?;
             }
+            !staged.is_empty()
+        };
+        if has_writes {
+            commit_write(write_txn)?;
         }
-        commit_write(write_txn)
+        Ok(())
     }
 
     /// Atomically binds unbound claims and/or cryptographically reauthenticates legacy pre-`R4-M1`
