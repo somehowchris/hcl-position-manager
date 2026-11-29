@@ -147,6 +147,10 @@ export interface ReviewDeskData {
   readonly onchainMarkBase: string | null;
   readonly swapRealizableBase: string | null;
   readonly jointRealizableBase: string | null;
+  /** True only when the backend supplied an explicit distinct `joint_realizable_base` quote. */
+  readonly hasJointQuote?: boolean;
+  /** Plan-configured exit-friction mandate cap in bps when supplied by backend (else client default 250 bps). */
+  readonly mandateCapBps?: number | null;
   readonly inefficiencyGapBase: string | null;
   readonly inefficiencyGapBps: number | null;
   readonly absoluteValueBase: number;

@@ -196,6 +196,29 @@ read_cpu_stat() {
   fi
 }
 
+# Discover explicit Criterion `[[bench]]` targets so crates without `[lib] bench = false`
+# (e.g. `hpm-api`, `hpm-cli`, `xtask`) do not invoke libtest harnesses that reject `--noplot`.
+mapfile -t BENCH_TARGETS < <(python3 - "${PACKAGES[@]}" <<'PY'
+import json, subprocess, sys
+filter_pkgs = set(sys.argv[1:])
+meta = json.loads(
+    subprocess.check_output(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        text=True,
+    )
+)
+names = []
+for pkg in meta.get("packages", []):
+    if filter_pkgs and pkg.get("name") not in filter_pkgs:
+        continue
+    for tgt in pkg.get("targets", []):
+        if "bench" in tgt.get("kind", []):
+            names.append(tgt["name"])
+for name in sorted(set(names)):
+    print(name)
+PY
+)
+
 CARGO_ARGS=(bench)
 if [[ "${#PACKAGES[@]}" -gt 0 ]]; then
   for pkg in "${PACKAGES[@]}"; do
@@ -204,6 +227,9 @@ if [[ "${#PACKAGES[@]}" -gt 0 ]]; then
 else
   CARGO_ARGS+=(--workspace)
 fi
+for bt in "${BENCH_TARGETS[@]}"; do
+  CARGO_ARGS+=(--bench "${bt}")
+done
 if [[ -f Cargo.lock ]]; then
   CARGO_ARGS+=(--locked)
 fi
@@ -214,6 +240,13 @@ cargo "${CARGO_ARGS[@]}" --no-run
 
 THROTTLE_BEFORE="$(read_cpu_stat || true)"
 LOG_FILE="${OUTPUT_DIR}/bench-${TIMESTAMP}.log"
+
+# Isolate Criterion output per invocation via CRITERION_HOME so filtered runs (`-p` or `-- <filter>`)
+# NEVER sweep stale `estimates.json` files left over from prior benchmark runs.
+mkdir -p "${REPO_ROOT}/target"
+CRITERION_RUN_DIR="$(mktemp -d "${REPO_ROOT}/target/criterion-run-${TIMESTAMP}.XXXXXX")"
+trap 'rm -rf "${CRITERION_RUN_DIR}"' EXIT
+export CRITERION_HOME="${CRITERION_RUN_DIR}"
 
 echo "==> Running 2-vCPU Criterion benchmarks (${ENVELOPE_MODE})..." >&2
 BENCH_CMD=(cargo "${CARGO_ARGS[@]}" -- --noplot)
@@ -232,8 +265,8 @@ THROTTLE_AFTER="$(read_cpu_stat || true)"
 JSON_OUT="${OUTPUT_DIR}/bench-${TIMESTAMP}.json"
 MD_OUT="${OUTPUT_DIR}/bench-${TIMESTAMP}.md"
 
-# Collect environment metadata & parse Criterion estimates into JSON + PR Markdown table.
-python3 - "${REPO_ROOT}" "${JSON_OUT}" "${MD_OUT}" "${TIMESTAMP}" "${ENVELOPE_MODE}" "${CPUSET}" "${THROTTLE_BEFORE}" "${THROTTLE_AFTER}" "${COMPARE_FILE}" <<'PY'
+# Collect environment metadata & parse Criterion estimates strictly from this run's CRITERION_HOME.
+python3 - "${REPO_ROOT}" "${CRITERION_RUN_DIR}" "${JSON_OUT}" "${MD_OUT}" "${TIMESTAMP}" "${ENVELOPE_MODE}" "${CPUSET}" "${THROTTLE_BEFORE}" "${THROTTLE_AFTER}" "${COMPARE_FILE}" <<'PY'
 import hashlib
 import json
 import os
@@ -243,14 +276,15 @@ import sys
 from pathlib import Path
 
 repo_root = Path(sys.argv[1])
-json_out = Path(sys.argv[2])
-md_out = Path(sys.argv[3])
-timestamp = sys.argv[4]
-envelope_mode = sys.argv[5]
-cpuset_req = sys.argv[6]
-throttle_before = sys.argv[7].strip()
-throttle_after = sys.argv[8].strip()
-compare_path = sys.argv[9].strip()
+criterion_root = Path(sys.argv[2])
+json_out = Path(sys.argv[3])
+md_out = Path(sys.argv[4])
+timestamp = sys.argv[5]
+envelope_mode = sys.argv[6]
+cpuset_req = sys.argv[7]
+throttle_before = sys.argv[8].strip()
+throttle_after = sys.argv[9].strip()
+compare_path = sys.argv[10].strip()
 
 def read_text_or(path: str, default: str = "unknown") -> str:
     p = Path(path)
@@ -305,8 +339,7 @@ env_info = {
     "lockfile_sha256": lock_sha,
 }
 
-# Walk target/criterion/**/new/estimates.json
-criterion_root = repo_root / "target" / "criterion"
+# Walk per-run CRITERION_HOME/**/new/estimates.json (strictly fresh from this invocation)
 benchmarks = []
 if criterion_root.is_dir():
     for est_path in sorted(criterion_root.rglob("new/estimates.json")):

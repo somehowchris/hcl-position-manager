@@ -1,0 +1,33 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hpm
+  labels:
+    helm.sh/chart: hpm-stack-1.0.0
+    app.kubernetes.io/part-of: hpm-stack
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/instance: hpm
+    app.kubernetes.io/version: "1.0.0"
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: "v1.32"
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: "v1.32"
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: "v1.32"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hpm-signer
+  labels:
+    helm.sh/chart: hpm-stack-1.0.0
+    app.kubernetes.io/part-of: hpm-stack
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/instance: hpm
+    app.kubernetes.io/version: "1.0.0"
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: "v1.32"
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: "v1.32"
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: "v1.32"

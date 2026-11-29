@@ -16,7 +16,7 @@
  * - Live Compile -> Plan DAG -> Simulate REVM; simulation unlocks "Open in Review Desk".
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
@@ -204,6 +204,7 @@ function findFocusLine(source: string, stepId: string): number | null {
 
 type StatusBanner =
   | { readonly kind: "ready"; readonly modules: number }
+  | { readonly kind: "modified" }
   | { readonly kind: "offline" }
   | { readonly kind: "error"; readonly title: string; readonly detail: string }
   | {
@@ -216,6 +217,8 @@ type StatusBanner =
   | { readonly kind: "sim"; readonly passed: boolean; readonly gas: number }
   | { readonly kind: "inserted"; readonly id: string; readonly path: string };
 
+type CompileState = "uncompiled" | "clean" | "diagnostics" | "stale";
+
 export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   const { locale, t } = usePreferences();
   const [catalogResult, setCatalogResult] =
@@ -227,6 +230,9 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   );
 
   const [hclSource, setHclSource] = useState(() => buildStarterHcl(initialModules));
+  const [compileState, setCompileState] = useState<CompileState>("uncompiled");
+  const [planStale, setPlanStale] = useState(false);
+  const [simStale, setSimStale] = useState(false);
   const [diagnostics, setDiagnostics] = useState<readonly HclDiagnosticItem[]>([]);
   const [catalogSearch, setCatalogSearch] = useState("");
   const [catalogKind, setCatalogKind] = useState<"all" | "protocol" | "archetype" | "catalog">(
@@ -260,6 +266,32 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [focus, setFocus] = useState<{ readonly id: string; readonly line: number | null } | null>(
     null,
+  );
+  /** Monotonic source revision + AbortController so in-flight responses for older HCL NEVER overwrite "Modified" (Astra hold #6). */
+  const sourceRevisionRef = useRef(0);
+  const activeRequestRef = useRef<AbortController | null>(null);
+
+  useEffect(
+    () => () => {
+      activeRequestRef.current?.abort();
+    },
+    [],
+  );
+
+  // Immediately invalidate in-flight compile/plan/sim requests and mark prior results stale on ANY source edit.
+  const handleSourceChange = useCallback(
+    (next: string) => {
+      sourceRevisionRef.current += 1;
+      activeRequestRef.current?.abort();
+      activeRequestRef.current = null;
+      setBusyAction(null);
+      setHclSource(next);
+      setCompileState((prev) => (prev === "uncompiled" ? "uncompiled" : "stale"));
+      if (lastPlanMeta) setPlanStale(true);
+      if (lastSimMeta) setSimStale(true);
+      setStatusBanner({ kind: "modified" });
+    },
+    [lastPlanMeta, lastSimMeta],
   );
 
   // `/score?step=<id>` deep link (read client-side to avoid a Suspense/CSR bailout).
@@ -335,12 +367,18 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   }, [modules, catalogSearch, catalogKind]);
 
   const handleCompile = useCallback(async () => {
+    const reqRevision = sourceRevisionRef.current;
+    activeRequestRef.current?.abort();
+    const controller = new AbortController();
+    activeRequestRef.current = controller;
     setBusyAction("compile");
-    const res = await compileHclSource(hclSource);
+    const res = await compileHclSource(hclSource, controller.signal);
+    if (reqRevision !== sourceRevisionRef.current || controller.signal.aborted) return;
     if (!res.ok) {
       setStatusBanner({ kind: "error", title: res.title, detail: res.detail });
     } else {
       setDiagnostics(res.data.diagnostics);
+      setCompileState(res.data.ok && res.data.diagnostics.length === 0 ? "clean" : "diagnostics");
       setLastCompileMeta({
         programId: res.data.programId,
         positions: res.data.positionsCount,
@@ -359,11 +397,17 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   }, [hclSource]);
 
   const handlePlan = useCallback(async () => {
+    const reqRevision = sourceRevisionRef.current;
+    activeRequestRef.current?.abort();
+    const controller = new AbortController();
+    activeRequestRef.current = controller;
     setBusyAction("plan");
-    const res = await planHclSource(hclSource);
+    const res = await planHclSource(hclSource, controller.signal);
+    if (reqRevision !== sourceRevisionRef.current || controller.signal.aborted) return;
     if (!res.ok) {
       setStatusBanner({ kind: "error", title: res.title, detail: res.detail });
     } else {
+      setPlanStale(false);
       setLastPlanMeta({
         planId: res.data.planId,
         waves: res.data.waves,
@@ -376,11 +420,17 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   }, [hclSource]);
 
   const handleSimulate = useCallback(async () => {
+    const reqRevision = sourceRevisionRef.current;
+    activeRequestRef.current?.abort();
+    const controller = new AbortController();
+    activeRequestRef.current = controller;
     setBusyAction("simulate");
-    const res = await simulateHclSource(hclSource, "base");
+    const res = await simulateHclSource(hclSource, "base", controller.signal);
+    if (reqRevision !== sourceRevisionRef.current || controller.signal.aborted) return;
     if (!res.ok) {
       setStatusBanner({ kind: "error", title: res.title, detail: res.detail });
     } else {
+      setSimStale(false);
       setLastSimMeta({
         passed: res.data.passed,
         gasUsed: res.data.gasUsed,
@@ -394,11 +444,21 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     setBusyAction(null);
   }, [hclSource]);
 
-  const handleInsertModule = useCallback((mod: ProtocolModuleEntry) => {
-    const snippet = formatModuleImportSnippet(mod);
-    setHclSource((prev) => `${snippet}\n\n${prev}`);
-    setStatusBanner({ kind: "inserted", id: mod.id, path: mod.path });
-  }, []);
+  const handleInsertModule = useCallback(
+    (mod: ProtocolModuleEntry) => {
+      sourceRevisionRef.current += 1;
+      activeRequestRef.current?.abort();
+      activeRequestRef.current = null;
+      setBusyAction(null);
+      const snippet = formatModuleImportSnippet(mod);
+      setHclSource((prev) => `${snippet}\n\n${prev}`);
+      setCompileState((prev) => (prev === "uncompiled" ? "uncompiled" : "stale"));
+      if (lastPlanMeta) setPlanStale(true);
+      if (lastSimMeta) setSimStale(true);
+      setStatusBanner({ kind: "inserted", id: mod.id, path: mod.path });
+    },
+    [lastPlanMeta, lastSimMeta],
+  );
 
   const handleCopyModule = useCallback(async (mod: ProtocolModuleEntry) => {
     const snippet = formatModuleImportSnippet(mod);
@@ -427,7 +487,9 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   const bannerText = (() => {
     switch (statusBanner.kind) {
       case "ready":
-        return `${t("score.statusReady")} · ${formatInteger(statusBanner.modules, locale)} ${t("score.statusModulesLoaded")}`;
+        return `${t("score.statusReady")} · ${formatInteger(statusBanner.modules, locale)} ${t("score.statusModulesLoaded")} · ${t("score.statusNotCompiled")}`;
+      case "modified":
+        return t("score.statusModified");
       case "offline":
         return t("score.statusOffline");
       case "error":
@@ -441,15 +503,20 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
           ? `${t("score.simPassed")} (${formatInteger(statusBanner.gas, locale)} ${t("score.gas")}).`
           : t("score.simBlocked");
       case "inserted":
-        return `${t("score.inserted")} "${statusBanner.id}" (${statusBanner.path}).`;
+        return `${t("score.inserted")} "${statusBanner.id}" (${statusBanner.path}) — ${t("score.statusModified")}`;
     }
   })();
 
-  const bannerGlyph = diagnostics.some((d) => d.severity === "error")
-    ? "failed"
-    : diagnostics.length > 0 || statusBanner.kind === "error" || statusBanner.kind === "offline"
-      ? "caution"
-      : "succeeded";
+  const bannerGlyph =
+    statusBanner.kind === "ready"
+      ? "queued"
+      : statusBanner.kind === "modified" || statusBanner.kind === "inserted"
+        ? "caution"
+        : diagnostics.some((d) => d.severity === "error")
+          ? "failed"
+          : diagnostics.length > 0 || statusBanner.kind === "error" || statusBanner.kind === "offline"
+            ? "caution"
+            : "succeeded";
 
   const stageRows: HairlineRow[] = [
     ...(lastCompileMeta
@@ -626,7 +693,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
               value={catalogSearch}
               onChange={(ev) => setCatalogSearch(ev.target.value)}
               placeholder={t("score.catalogSearch")}
-              className="w-full rounded-full border border-line-control bg-sheet px-3.5 py-1.5 type-caption text-ink placeholder:text-ink-3 min-h-9"
+              className="w-full rounded-lg border border-line-control bg-sheet px-3 py-1.5 type-caption text-ink placeholder:text-ink-3 min-h-9"
             />
 
             {/* One-line underline filter tabs (never wrap) */}
@@ -679,19 +746,19 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
                         </span>
                       )}
                     </span>
-                    <span className="flex shrink-0 items-center">
+                    <span className="flex shrink-0 items-center gap-0.5">
                       <button
                         type="button"
                         data-testid={`insert-module-${mod.id}`}
                         onClick={() => handleInsertModule(mod)}
-                        className="firn-ghost-btn type-caption px-2 py-0.5 min-h-6 text-ink"
+                        className="firn-ghost-btn type-caption px-2 py-1 min-h-8 text-ink"
                       >
                         {t("score.insertModule")}
                       </button>
                       <button
                         type="button"
                         onClick={() => handleCopyModule(mod)}
-                        className="firn-ghost-btn type-caption px-2 py-0.5 min-h-6"
+                        className="firn-ghost-btn type-caption px-2 py-1 min-h-8"
                       >
                         {copiedId === mod.id ? t("fin.copied") : t("score.copySnippet")}
                       </button>
@@ -713,7 +780,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
           <HclCodeMirror
             value={hclSource}
             diagnostics={diagnostics}
-            onChange={setHclSource}
+            onChange={handleSourceChange}
             focusLine={focus?.line ?? null}
             contentAriaLabel={t("score.editorAria")}
             regionAriaLabel={t("score.editorRegion")}
@@ -750,8 +817,18 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
             </div>
 
             {activeTab === "diagnostics" && (
-              <div data-testid="score-diagnostics-panel">
-                {diagnostics.length === 0 ? (
+              <div data-testid="score-diagnostics-panel" className="space-y-2.5">
+                {compileState === "uncompiled" ? (
+                  <p className="flex items-center gap-2 type-body-sm text-ink-2">
+                    <StatusGlyph state="queued" size={16} decorative />
+                    <span>{t("score.notYetCompiledBody")}</span>
+                  </p>
+                ) : compileState === "stale" ? (
+                  <p className="flex items-center gap-2 type-body-sm font-medium text-saffron-ink">
+                    <StatusGlyph state="caution" size={16} decorative />
+                    <span>{t("score.statusModified")}</span>
+                  </p>
+                ) : diagnostics.length === 0 ? (
                   <p className="flex items-center gap-2 type-body-sm font-medium text-ink">
                     <StatusGlyph state="succeeded" size={16} decorative />
                     <span>{t("score.noErrors")}</span>
@@ -784,7 +861,15 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
 
             {activeTab === "stages" &&
               (stageRows.length > 0 ? (
-                <HairlineRows rows={stageRows} />
+                <div className="space-y-2.5">
+                  {(compileState === "stale" || planStale) && (
+                    <p className="flex items-center gap-2 type-caption font-medium text-saffron-ink">
+                      <StatusGlyph state="caution" size={14} decorative />
+                      <span>{t("score.staleResultsNote")}</span>
+                    </p>
+                  )}
+                  <HairlineRows rows={stageRows} />
+                </div>
               ) : (
                 <p className="type-body-sm text-ink-2">{t("score.stagesEmpty")}</p>
               ))}
@@ -803,6 +888,12 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
               <div className="space-y-3" data-testid="revm-trace-waterfall">
                 {lastSimMeta ? (
                   <>
+                    {simStale && (
+                      <p className="flex items-center gap-2 type-caption font-medium text-saffron-ink">
+                        <StatusGlyph state="caution" size={14} decorative />
+                        <span>{t("score.staleResultsNote")}</span>
+                      </p>
+                    )}
                     <div className="flex items-baseline justify-between gap-2">
                       <span className="type-body-sm font-medium text-ink">{t("score.revmSim")}</span>
                       <span className="type-hash text-ink" data-ui-number="true">

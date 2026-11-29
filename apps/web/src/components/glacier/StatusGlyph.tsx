@@ -73,6 +73,15 @@ function renderShapeGeometry(state: StatusGlyphState): React.ReactNode {
     case "not-started":
       return <circle cx="10" cy="10" r="6.5" stroke="currentColor" strokeWidth="1.5" />;
 
+    case "simulated":
+      // Hollow circle + crisp inner diamond: pre-broadcast locally simulated step (distinct from succeeded/live/queued)
+      return (
+        <>
+          <circle cx="10" cy="10" r="6.8" stroke="currentColor" strokeWidth="1.5" />
+          <polygon points="10,6.4 13.6,10 10,13.6 6.4,10" fill="currentColor" />
+        </>
+      );
+
     case "queued":
       return (
         <circle

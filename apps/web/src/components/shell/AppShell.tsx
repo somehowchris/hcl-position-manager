@@ -223,7 +223,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
                   aria-expanded={mobileNavOpen}
                   aria-controls="mobile-nav-drawer"
                   aria-label={t("topbar.menuToggle")}
-                  className="lg:hidden inline-flex h-9 w-9 items-center justify-center rounded-full border border-rule bg-sheet text-ink hover:bg-well transition-colors transition-quick"
+                  className="lg:hidden inline-flex h-11 w-11 items-center justify-center rounded-full border border-rule bg-sheet text-ink hover:bg-well transition-colors transition-quick"
                 >
                   <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
                     <path

@@ -456,6 +456,13 @@
     background-color: var(--well);
     color: var(--ink);
   }
+  .firn-ghost-btn:disabled {
+    opacity: 0.48;
+    color: var(--ink-3);
+    background-color: transparent;
+    border-color: var(--rule);
+    cursor: not-allowed;
+  }
 
   /* Underline Tabs (replacing pressed grey-well segmented pills) */
   .firn-tab {
@@ -567,14 +574,41 @@
     background-color: var(--ink);
   }
 
+  /* Caution border: warm Saffron rule by default, darkened to --saffron-ink (>= 3:1) in CVD+ */
+  .firn-caution-border {
+    border-color: var(--saffron-mark);
+  }
+  [data-cvd="plus"] .firn-caution-border {
+    border-color: var(--saffron-ink);
+  }
+
   /* HTML data fills sharing ONE percentage coordinate system with <DimensionLine> ticks.
      Firn = stippled accounting mark, Ice = solid realizable exit, Gap = hatched friction. */
   .firn-fill-firn {
     background-color: var(--paper);
     background-image:
-      radial-gradient(circle at 30% 30%, color-mix(in oklch, var(--ink-2) 45%, transparent) 1.05px, transparent 1.25px),
-      radial-gradient(circle at 80% 80%, color-mix(in oklch, var(--ink-3) 35%, transparent) 0.9px, transparent 1.1px);
+      radial-gradient(circle at 30% 30%, color-mix(in oklch, var(--ink-2) 48%, transparent) 1.05px, transparent 1.25px),
+      radial-gradient(circle at 80% 80%, color-mix(in oklch, var(--ink-3) 38%, transparent) 0.9px, transparent 1.1px);
     background-size: 6px 6px;
+  }
+  [data-scheme="dark"] .firn-fill-firn {
+    background-image:
+      radial-gradient(circle at 30% 30%, color-mix(in oklch, var(--ink-2) 82%, transparent) 1.15px, transparent 1.35px),
+      radial-gradient(circle at 80% 80%, color-mix(in oklch, var(--ink-3) 72%, transparent) 1.0px, transparent 1.2px);
+  }
+  .firn-svg-dot-primary {
+    fill: var(--ink-2);
+    fill-opacity: 0.48;
+  }
+  .firn-svg-dot-secondary {
+    fill: var(--ink-3);
+    fill-opacity: 0.38;
+  }
+  [data-scheme="dark"] .firn-svg-dot-primary {
+    fill-opacity: 0.82;
+  }
+  [data-scheme="dark"] .firn-svg-dot-secondary {
+    fill-opacity: 0.72;
   }
   .firn-fill-ice {
     background-color: var(--lagoon-mark);

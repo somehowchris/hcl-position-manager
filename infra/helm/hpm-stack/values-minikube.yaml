@@ -1,0 +1,125 @@
+# HCL Position Manager — Local Minikube Full-Stack Deployment Values
+# Uses locally loaded images (`minikube -p hpm-e2e image load hpm-api:local hpm-web:local`)
+# with Calico NetworkPolicy enforcement, PodSecurity `restricted`, and ephemeral Anvil E2E smoke.
+
+namespace:
+  create: false
+  name: hpm
+  podSecurityVersion: "v1.32"
+  createSignerNamespace: false
+
+networkPolicy:
+  enabled: true
+
+auth:
+  createSecret: false
+  existingSecret: "hpm-session"
+
+persistence:
+  enabled: true
+  size: 1Gi
+  storageClassName: standard
+
+erpc:
+  replicas: 1
+  # Strict default-deny external egress; scripts/minikube-e2e-smoke.sh passes resolved /32 CIDRs
+  # via `--set-json erpc.egressAllowedCidrs=[...]` (never 0.0.0.0/0).
+  egressAllowedCidrs: []
+  image:
+    repository: ghcr.io/erpc/erpc
+    tag: "0.5.0"
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 384Mi
+
+otelCollector:
+  enabled: true
+  image:
+    repository: otel/opentelemetry-collector-contrib
+    tag: "0.120.0"
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 50m
+      memory: 96Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+
+api:
+  replicas: 1
+  image:
+    repository: hpm-api
+    tag: "local"
+    pullPolicy: Never
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 1000m
+      memory: 512Mi
+
+worker:
+  enabled: true
+  image:
+    repository: hpm-api
+    tag: "local"
+    pullPolicy: Never
+  chain: base
+  syncIntervalSeconds: 45
+  resources:
+    requests:
+      cpu: 50m
+      memory: 96Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+web:
+  replicas: 1
+  image:
+    repository: hpm-web
+    tag: "local"
+    pullPolicy: Never
+  resources:
+    requests:
+      cpu: 100m
+      memory: 192Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+ingress:
+  enabled: true
+  className: nginx
+  host: hpm.local
+
+smoke:
+  enabled: true
+  anvil:
+    enabled: true
+    chainId: 31337
+    image:
+      repository: ghcr.io/foundry-rs/foundry
+      tag: "v1.10.0"
+      pullPolicy: IfNotPresent
+    resources:
+      requests:
+        cpu: 50m
+        memory: 96Mi
+      limits:
+        cpu: 500m
+        memory: 384Mi
+  job:
+    image:
+      repository: hpm-api
+      tag: "local"
+      pullPolicy: Never
+    activeDeadlineSeconds: 180
+    ttlSecondsAfterFinished: 600

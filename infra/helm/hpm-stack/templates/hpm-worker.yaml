@@ -1,0 +1,105 @@
+{{- if .Values.worker.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hpm-worker
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hpm-stack.componentLabels" (dict "root" . "component" "hpm-worker") | nindent 4 }}
+spec:
+  replicas: {{ .Values.worker.replicas }}
+  selector:
+    matchLabels:
+      {{- include "hpm-stack.selectorLabels" (dict "root" . "component" "hpm-worker") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "hpm-stack.componentLabels" (dict "root" . "component" "hpm-worker") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "hpm-stack.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: hpm-worker
+          image: "{{ .Values.worker.image.repository }}:{{ .Values.worker.image.tag }}"
+          imagePullPolicy: {{ .Values.worker.image.pullPolicy }}
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              trap 'exit 0' TERM INT
+              echo "[hpm-worker] starting RPC-only pool indexer & router sync loop (chain=${HPM_WORKER_CHAIN}, interval=${HPM_SYNC_INTERVAL}s)"
+              while true; do
+                if curl -fsS --max-time 5 "http://hpm-api:{{ .Values.api.service.port }}/healthz" >/dev/null \
+                  && curl -fsS --max-time 5 "http://erpc:{{ .Values.erpc.service.metricsPort }}/metrics" >/dev/null; then
+                  if /app/hpm --workspace-root /app --data-dir /var/lib/hpm-worker --erpc-url "http://erpc:{{ .Values.erpc.service.port }}" index --chain "${HPM_WORKER_CHAIN}" --json; then
+                    echo "[hpm-worker] pool snapshot hydrated via eRPC"
+                  else
+                    echo "[hpm-worker] warn: live RPC hydration degraded; verifying local snapshot status" >&2
+                    /app/hpm --workspace-root /app --data-dir /var/lib/hpm-worker --erpc-url "http://erpc:{{ .Values.erpc.service.port }}" index --chain "${HPM_WORKER_CHAIN}" --status --json || true
+                  fi
+                  date -u +%s > /tmp/worker-healthy
+                else
+                  echo "[hpm-worker] waiting for hpm-api and erpc readiness..." >&2
+                  rm -f /tmp/worker-healthy
+                fi
+                sleep "${HPM_SYNC_INTERVAL}" &
+                wait $! || true
+              done
+          env:
+            - name: HPM_NON_INTERACTIVE
+              value: "1"
+            - name: HPM_WORKSPACE_ROOT
+              value: /app
+            - name: HPM_DATA_DIR
+              value: /var/lib/hpm-worker
+            - name: HPM_ERPC_URL
+              value: "http://erpc:{{ .Values.erpc.service.port }}"
+            - name: HPM_WORKER_CHAIN
+              value: {{ .Values.worker.chain | quote }}
+            - name: HPM_SYNC_INTERVAL
+              value: {{ .Values.worker.syncIntervalSeconds | quote }}
+            {{- if .Values.otelCollector.enabled }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:{{ .Values.otelCollector.service.httpPort }}"
+            {{- end }}
+            - name: RUST_LOG
+              value: {{ .Values.worker.rustLog | quote }}
+          securityContext:
+            {{- include "hpm-stack.containerSecurityContext" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - test -f /tmp/worker-healthy
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - test -f /tmp/worker-healthy
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          volumeMounts:
+            - name: worker-data
+              mountPath: /var/lib/hpm-worker
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: worker-data
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+{{- end }}

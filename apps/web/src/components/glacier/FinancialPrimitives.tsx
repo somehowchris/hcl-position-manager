@@ -114,9 +114,10 @@ export function Amount({
         data-testid={testId}
         aria-expanded={open}
         aria-controls={popoverId}
+        title={t("fin.provenanceTitle")}
         onClick={() => setOpen((prev) => !prev)}
         onKeyDown={onKeyDown}
-        className="inline-flex items-baseline rounded-md underline decoration-line-control decoration-dotted underline-offset-4 hover:decoration-glacier transition-colors transition-quick"
+        className="inline-flex items-baseline rounded-md px-1 -mx-1 hover:bg-well transition-colors transition-quick"
       >
         {innerContent}
       </button>
@@ -230,8 +231,8 @@ export function SvgPatternsDefs({ idPrefix = "glacier" }: { readonly idPrefix?: 
       {/* Firn (Accounting Mark): porous compressed-snow stipple — CVD-safe by density */}
       <pattern id={`${idPrefix}-firn`} width="6" height="6" patternUnits="userSpaceOnUse">
         <rect width="6" height="6" fill="var(--paper)" />
-        <circle cx="1.8" cy="1.8" r="1.05" fill="var(--ink-2)" fillOpacity="0.45" />
-        <circle cx="4.8" cy="4.8" r="0.9" fill="var(--ink-3)" fillOpacity="0.35" />
+        <circle cx="1.8" cy="1.8" r="1.1" className="firn-svg-dot-primary" />
+        <circle cx="4.8" cy="4.8" r="0.95" className="firn-svg-dot-secondary" />
       </pattern>
 
       {/* Ice (Realizable Exit): solid crystalline lagoon fill */}

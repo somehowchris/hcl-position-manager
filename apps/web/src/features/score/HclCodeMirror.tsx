@@ -74,14 +74,14 @@ function buildMonochromeDecorations(view: EditorView): DecorationSet {
         ranges.push({
           from,
           to,
-          deco: Decoration.mark({ attributes: { style: "color: var(--ink-2);" } }),
+          deco: Decoration.mark({ attributes: { style: "color: var(--lagoon-ink);" } }),
         });
       } else if (HCL_KEYWORDS.has(tok)) {
         ranges.push({
           from,
           to,
           deco: Decoration.mark({
-            attributes: { style: "color: var(--ink-2); font-weight: 600;" },
+            attributes: { style: "color: var(--glacier); font-weight: 500;" },
           }),
         });
       } else if (/^\d/.test(tok)) {
