@@ -151,14 +151,39 @@ projects:
     rateLimitBudget: project-main-budget
     scoreMetricsWindowSize: 10s
     upstreamDefaults:
+      # Explicit safe read-only + signed-raw-tx allowlist (avoids `eth_*` wildcard overriding
+      # `ignoreMethods` in eRPC 0.5.0) paired with TM-15 blocked signer/admin methods.
       allowMethods:
-        - "eth_*"
+        - "eth_blockNumber"
+        - "eth_call"
+        - "eth_chainId"
+        - "eth_estimateGas"
+        - "eth_feeHistory"
+        - "eth_gasPrice"
+        - "eth_getBalance"
+        - "eth_getBlockByHash"
+        - "eth_getBlockByNumber"
+        - "eth_getBlockReceipts"
+        - "eth_getCode"
+        - "eth_getLogs"
+        - "eth_getProof"
+        - "eth_getStorageAt"
+        - "eth_getTransactionByHash"
+        - "eth_getTransactionCount"
+        - "eth_getTransactionReceipt"
+        - "eth_maxPriorityFeePerGas"
+        - "eth_sendRawTransaction"
         - "net_version"
         - "web3_clientVersion"
       ignoreMethods:
+        - "*"
         - "eth_sendTransaction"
         - "eth_sign*"
         - "personal_*"
+        - "debug_*"
+        - "admin_*"
+        - "anvil_*"
+        - "hardhat_*"
       evm:
         statePollerInterval: 2s
 
@@ -173,8 +198,8 @@ projects:
         evm:
           chainId: 1
         failsafe:
-          - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount"
-            matchFinality: ["realtime", "unfinalized", "finalized"]
+          - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
+            matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
             timeout:
               duration: 20s
             consensus:
@@ -206,8 +231,8 @@ projects:
         evm:
           chainId: 8453
         failsafe:
-          - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount"
-            matchFinality: ["realtime", "unfinalized", "finalized"]
+          - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
+            matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
             timeout:
               duration: 18s
             consensus:
@@ -239,8 +264,8 @@ projects:
         evm:
           chainId: 10
         failsafe:
-          - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount"
-            matchFinality: ["realtime", "unfinalized", "finalized"]
+          - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
+            matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
             timeout:
               duration: 18s
             consensus:
@@ -272,8 +297,8 @@ projects:
         evm:
           chainId: 42161
         failsafe:
-          - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount"
-            matchFinality: ["realtime", "unfinalized", "finalized"]
+          - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
+            matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
             timeout:
               duration: 18s
             consensus:

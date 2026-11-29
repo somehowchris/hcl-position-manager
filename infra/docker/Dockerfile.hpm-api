@@ -1,0 +1,67 @@
+# syntax=docker/dockerfile:1.7
+# HCL Position Manager — Hardened Production Rust API & Worker Image
+# Multi-stage build: rust:1.100.0-slim-bookworm -> minimal non-root debian:bookworm-slim (UID 65532)
+# Enforces zero key custody, read-only rootfs compatibility, and Trivy 0 CRITICAL/HIGH compliance.
+
+FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS builder
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        git \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+COPY Cargo.toml Cargo.lock ./
+COPY .cargo ./.cargo
+COPY crates ./crates
+COPY bins ./bins
+COPY xtask ./xtask
+COPY contracts ./contracts
+COPY protocols ./protocols
+COPY examples ./examples
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked --bin hpm \
+    && mkdir -p /out \
+    && cp /src/target/release/hpm /out/hpm \
+    && strip /out/hpm
+
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 65532 --system hpm \
+    && useradd --uid 65532 --gid 65532 --system --home-dir /app --shell /usr/sbin/nologin hpm \
+    && mkdir -p /app /var/lib/hpm \
+    && chown -R 65532:65532 /app /var/lib/hpm
+
+WORKDIR /app
+
+COPY --from=builder --chown=65532:65532 /out/hpm /app/hpm
+COPY --from=builder --chown=65532:65532 /src/contracts /app/contracts
+COPY --from=builder --chown=65532:65532 /src/protocols /app/protocols
+COPY --from=builder --chown=65532:65532 /src/examples /app/examples
+
+ENV HPM_NON_INTERACTIVE=1 \
+    HPM_WORKSPACE_ROOT=/app \
+    HPM_DATA_DIR=/var/lib/hpm \
+    RUST_LOG=info
+
+USER 65532:65532
+
+EXPOSE 8787
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["curl", "-fsS", "http://127.0.0.1:8787/healthz"]
+
+ENTRYPOINT ["/app/hpm"]
+CMD ["serve", "--bind", "0.0.0.0:8787", "--workspace-root", "/app", "--data-dir", "/var/lib/hpm"]

@@ -1,0 +1,117 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hpm-api
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hpm-stack.componentLabels" (dict "root" . "component" "hpm-api") | nindent 4 }}
+spec:
+  replicas: {{ .Values.api.replicas }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "hpm-stack.selectorLabels" (dict "root" . "component" "hpm-api") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "hpm-stack.componentLabels" (dict "root" . "component" "hpm-api") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "hpm-stack.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: hpm-api
+          image: "{{ .Values.api.image.repository }}:{{ .Values.api.image.tag }}"
+          imagePullPolicy: {{ .Values.api.image.pullPolicy }}
+          args:
+            - serve
+            - --bind
+            - "0.0.0.0:{{ .Values.api.service.port }}"
+            - --workspace-root
+            - /app
+            - --data-dir
+            - /var/lib/hpm
+            {{- range .Values.api.corsOrigins }}
+            - --cors-origin
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            - name: HPM_NON_INTERACTIVE
+              value: "1"
+            - name: HPM_WORKSPACE_ROOT
+              value: /app
+            - name: HPM_DATA_DIR
+              value: /var/lib/hpm
+            - name: HPM_BASE_CURRENCY
+              value: {{ .Values.api.baseCurrency | quote }}
+            - name: HPM_ERPC_URL
+              value: "http://erpc:{{ .Values.erpc.service.port }}/main"
+            {{- if .Values.otelCollector.enabled }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:{{ .Values.otelCollector.service.httpPort }}"
+            {{- end }}
+            - name: RUST_LOG
+              value: {{ .Values.api.rustLog | quote }}
+            - name: HPM_SESSION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "hpm-stack.sessionSecretName" . }}
+                  key: {{ .Values.auth.secretKey }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.api.service.port }}
+              protocol: TCP
+          securityContext:
+            {{- include "hpm-stack.containerSecurityContext" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.api.resources | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 10
+            failureThreshold: 6
+          volumeMounts:
+            - name: hpm-data
+              mountPath: /var/lib/hpm
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: hpm-data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: hpm-data
+          {{- else }}
+          emptyDir:
+            sizeLimit: 512Mi
+          {{- end }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hpm-api
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hpm-stack.componentLabels" (dict "root" . "component" "hpm-api") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "hpm-stack.selectorLabels" (dict "root" . "component" "hpm-api") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.api.service.port }}
+      targetPort: http
+      protocol: TCP

@@ -186,30 +186,418 @@ jobs:
           tar -xzf "${TMPDIR}/${KUBECONFORM_ASSET}" -C "${TMPDIR}" kubeconform
           sudo install -m 0755 "${TMPDIR}/kubeconform" /usr/local/bin/kubeconform
           kubeconform -v
-      - name: Validate eRPC Config (Strict YAML, Quorum & Signer Method Blocks)
+      - name: Validate All eRPC Configs (TM-15 Default+Per-Upstream, TM-20 First-Match Quorum & Anti-Aliasing)
         run: |
           uvx --with pyyaml python3 - <<'PY'
-          import pathlib, yaml
+          import ipaddress, pathlib, re, subprocess, urllib.parse, yaml
 
-          cfg = yaml.safe_load(pathlib.Path("infra/erpc/erpc.yaml").read_text())
-          assert isinstance(cfg, dict) and "projects" in cfg and cfg["projects"], "Invalid erpc.yaml root"
-          required_ignored = {"eth_sendTransaction", "eth_sign*", "personal_*"}
-          for proj in cfg["projects"]:
-              ignored = set(proj.get("upstreamDefaults", {}).get("ignoreMethods", []))
-              missing_ignored = required_ignored - ignored
-              assert not missing_ignored, f"TM-15 violation: missing blocked signer methods {missing_ignored} on project {proj.get('id')}"
-              networks = proj.get("networks", [])
-              assert networks, f"No networks configured on project {proj.get('id')}"
-              for net in networks:
-                  failsafes = net.get("failsafe", [])
-                  has_quorum = any(
-                      fs.get("consensus", {}).get("agreementThreshold", 0) >= 2
-                      and fs.get("consensus", {}).get("disputeBehavior") == "returnError"
-                      and fs.get("consensus", {}).get("lowParticipantsBehavior") == "returnError"
-                      for fs in failsafes
+          REQUIRED_IGNORED = {"*", "eth_sendTransaction", "eth_sign*", "personal_*"}
+          FORBIDDEN_PREFIXES = (
+              "eth_sign",
+              "personal_",
+              "debug_",
+              "admin_",
+              "anvil_",
+              "hardhat_",
+              "evm_",
+              "miner_",
+              "txpool_",
+          )
+          FORBIDDEN_EXACT_LOWER = {"eth_sendtransaction", "eth_accounts", "eth_coinbase"}
+          LITERAL_METHOD_RE = re.compile(r"^[A-Za-z0-9_]+$")
+          MATCH_TOKEN_RE = re.compile(r"\s*(?:([|&!()])|([A-Za-z0-9_*]+))")
+          REQUIRED_QUORUM_METHODS = (
+              "eth_getCode",
+              "eth_getStorageAt",
+              "eth_getBlockByHash",
+              "eth_getTransactionReceipt",
+              "eth_getTransactionCount",
+              "eth_getLogs",
+              "eth_call",
+          )
+          REQUIRED_FINALITIES = ("realtime", "unfinalized", "finalized", "unknown")
+          VALID_FINALITIES = set(REQUIRED_FINALITIES)
+
+          def is_strict_int(val):
+              return isinstance(val, int) and not isinstance(val, bool)
+
+          def extract_configmap_erpc(docs, label):
+              found = []
+              for doc in docs:
+                  if isinstance(doc, dict) and doc.get("kind") == "ConfigMap":
+                      data = doc.get("data") or {}
+                      if "erpc.yaml" in data:
+                          meta = doc.get("metadata") or {}
+                          cm_name = meta.get("name", "cm")
+                          cm_ns = meta.get("namespace") or "default"
+                          found.append((f"{label}:{cm_name}", yaml.safe_load(data["erpc.yaml"]), cm_ns))
+              assert found, f"No ConfigMap with data['erpc.yaml'] found in {label}"
+              return found
+
+          def parse_match_method(pattern, scope):
+              """Exact eRPC 0.5.0 WildcardMatch parser (|, &, !, (), * glob; fail-closed on unknown syntax)."""
+              if pattern is None or pattern == "":
+                  return lambda _m: True
+              assert isinstance(pattern, str), f"{scope}: TM-20 matchMethod must be a string, got {type(pattern).__name__}"
+              tokens = []
+              pos = 0
+              n = len(pattern)
+              while pos < n:
+                  if pattern[pos].isspace():
+                      pos += 1
+                      continue
+                  m = MATCH_TOKEN_RE.match(pattern, pos)
+                  assert m is not None, f"{scope}: TM-20 unrecognized syntax in matchMethod {pattern!r} at index {pos}"
+                  tokens.append(m.group(1) or m.group(2))
+                  pos = m.end()
+              assert tokens, f"{scope}: TM-20 blank matchMethod expression {pattern!r}"
+
+              idx = 0
+
+              def parse_or():
+                  nonlocal idx
+                  left = parse_and()
+                  while idx < len(tokens) and tokens[idx] == "|":
+                      idx += 1
+                      right = parse_and()
+                      left = (lambda l, r: lambda val: l(val) or r(val))(left, right)
+                  return left
+
+              def parse_and():
+                  nonlocal idx
+                  left = parse_not()
+                  while idx < len(tokens) and tokens[idx] == "&":
+                      idx += 1
+                      right = parse_not()
+                      left = (lambda l, r: lambda val: l(val) and r(val))(left, right)
+                  return left
+
+              def parse_not():
+                  nonlocal idx
+                  if idx < len(tokens) and tokens[idx] == "!":
+                      idx += 1
+                      inner = parse_not()
+                      return (lambda fn: lambda val: not fn(val))(inner)
+                  return parse_primary()
+
+              def parse_primary():
+                  nonlocal idx
+                  assert idx < len(tokens), f"{scope}: TM-20 unexpected end of matchMethod {pattern!r}"
+                  tok = tokens[idx]
+                  if tok == "(":
+                      idx += 1
+                      inner = parse_or()
+                      assert idx < len(tokens) and tokens[idx] == ")", (
+                          f"{scope}: TM-20 unclosed '(' in matchMethod {pattern!r}"
+                      )
+                      idx += 1
+                      return inner
+                  assert tok not in ("|", "&", ")"), f"{scope}: TM-20 unexpected token {tok!r} in matchMethod {pattern!r}"
+                  idx += 1
+                  rx = re.compile("^" + re.escape(tok).replace(r"\*", ".*") + "$")
+                  return (lambda r: lambda val: r.match(val) is not None)(rx)
+
+              fn = parse_or()
+              assert idx == len(tokens), f"{scope}: TM-20 trailing token {tokens[idx]!r} in matchMethod {pattern!r}"
+              return fn
+
+          def finality_matches(match_finality, finality, scope):
+              if match_finality is None or match_finality == []:
+                  return True
+              if isinstance(match_finality, str):
+                  mf = [match_finality]
+              else:
+                  assert isinstance(match_finality, list), (
+                      f"{scope}: TM-20 invalid matchFinality type {type(match_finality).__name__}"
                   )
-                  assert has_quorum, f"TM-20 violation: missing fail-closed >=2 quorum on network {net}"
-          print("OK: infra/erpc/erpc.yaml validated (fail-closed >=2 quorum + blocked signer methods)")
+                  mf = match_finality
+              norm = set()
+              for f in mf:
+                  assert isinstance(f, str) and f.lower() in VALID_FINALITIES, (
+                      f"{scope}: TM-20 invalid matchFinality entry {f!r}"
+                  )
+                  norm.add(f.lower())
+              return finality in norm
+
+          def validate_method_lists(scope, ignored, allowed, default_ignored=None, default_allowed=None):
+              assert isinstance(ignored, list) and all(isinstance(m, str) and m for m in ignored), (
+                  f"{scope}: TM-15 ignoreMethods must be a non-empty list of strings"
+              )
+              for m in ignored:
+                  assert not m.startswith("!"), f"{scope}: TM-15 negated entry {m!r} forbidden in ignoreMethods"
+              ignored_set = set(ignored)
+              missing_ignored = REQUIRED_IGNORED - ignored_set
+              assert not missing_ignored, f"{scope}: TM-15 missing default-deny ignoreMethods {sorted(missing_ignored)}"
+              if default_ignored is not None:
+                  dropped_defaults = set(default_ignored) - ignored_set
+                  assert not dropped_defaults, (
+                      f"{scope}: TM-15 override dropped upstreamDefaults.ignoreMethods {sorted(dropped_defaults)}"
+                  )
+
+              assert isinstance(allowed, list) and allowed, f"{scope}: TM-15 empty allowMethods"
+              for m in allowed:
+                  assert isinstance(m, str) and LITERAL_METHOD_RE.fullmatch(m), (
+                      f"{scope}: TM-15 non-literal allowMethods entry {m!r} forbidden (must match ^[A-Za-z0-9_]+$)"
+                  )
+                  ml = m.lower()
+                  assert ml not in FORBIDDEN_EXACT_LOWER and not ml.startswith(FORBIDDEN_PREFIXES), (
+                      f"{scope}: TM-15 forbidden method {m!r} in allowMethods"
+                  )
+              if default_allowed is not None:
+                  widened = set(allowed) - set(default_allowed)
+                  assert not widened, (
+                      f"{scope}: TM-15 override allowMethods widens access beyond upstreamDefaults: {sorted(widened)}"
+                  )
+
+          def walk_method_overrides(obj, path, default_ignored, default_allowed, skip_obj=None):
+              """Recursively enforce TM-15 on every dict containing ignoreMethods/allowMethods (providers[].overrides, upstreams[], networks[], etc.)."""
+              if obj is skip_obj:
+                  return
+              if isinstance(obj, dict):
+                  for k in obj:
+                      if isinstance(k, str) and k.lower() in ("ignoremethods", "allowmethods") and k not in ("ignoreMethods", "allowMethods"):
+                          raise AssertionError(f"{path}: TM-15 malformed key casing {k!r}")
+                  if "ignoreMethods" in obj or "allowMethods" in obj:
+                      eff_ignored = obj["ignoreMethods"] if "ignoreMethods" in obj else default_ignored
+                      eff_allowed = obj["allowMethods"] if "allowMethods" in obj else default_allowed
+                      validate_method_lists(
+                          path,
+                          eff_ignored,
+                          eff_allowed,
+                          default_ignored=default_ignored,
+                          default_allowed=default_allowed,
+                      )
+                  for k, v in obj.items():
+                      walk_method_overrides(v, f"{path}.{k}", default_ignored, default_allowed, skip_obj=skip_obj)
+              elif isinstance(obj, list):
+                  for idx, item in enumerate(obj):
+                      walk_method_overrides(item, f"{path}[{idx}]", default_ignored, default_allowed, skip_obj=skip_obj)
+
+          def normalize_failsafes(raw, scope):
+              if isinstance(raw, dict):
+                  return [raw]
+              assert isinstance(raw, list) and raw, f"{scope}: TM-20 failsafe must be a non-empty list or object"
+              for idx, fs in enumerate(raw):
+                  assert isinstance(fs, dict), f"{scope}: TM-20 failsafe[{idx}] must be an object, got {type(fs).__name__}"
+              return raw
+
+          def validate_failsafe_rules(scope, failsafes):
+              compiled = [
+                  (idx, fs, parse_match_method(fs.get("matchMethod"), f"{scope} failsafe[{idx}]"))
+                  for idx, fs in enumerate(failsafes)
+              ]
+              max_required_agreement = 2
+              # Exact eRPC 0.5.0 first-match failsafe rule selection (erpc/networks.go#L1620-L1641)
+              for method in REQUIRED_QUORUM_METHODS:
+                  for finality in REQUIRED_FINALITIES:
+                      first_idx, first_rule = None, None
+                      for idx, fs, matcher in compiled:
+                          if matcher(method) and finality_matches(fs.get("matchFinality"), finality, f"{scope} failsafe[{idx}]"):
+                              first_idx, first_rule = idx, fs
+                              break
+                      assert first_rule is not None, (
+                          f"{scope} (method={method} finality={finality}): TM-20 no failsafe rule matches"
+                      )
+                      cons = first_rule.get("consensus")
+                      assert isinstance(cons, dict), (
+                          f"{scope} (method={method} finality={finality}): "
+                          f"TM-20 first-matching failsafe rule #{first_idx} lacks consensus "
+                          f"(shadowed by matchMethod={first_rule.get('matchMethod')!r}, "
+                          f"matchFinality={first_rule.get('matchFinality')!r})"
+                      )
+                      max_p = cons.get("maxParticipants")
+                      req_p = cons.get("requiredParticipants")
+                      agr = cons.get("agreementThreshold")
+                      if req_p is not None:
+                          assert is_strict_int(req_p) and req_p >= 2, (
+                              f"{scope} (method={method} finality={finality}): "
+                              f"TM-20 consensus.requiredParticipants={req_p!r} must be >= 2"
+                          )
+                      participants = max_p if max_p is not None else req_p
+                      assert is_strict_int(participants) and participants >= 2, (
+                          f"{scope} (method={method} finality={finality}): "
+                          f"TM-20 consensus participant count (maxParticipants={max_p!r}, "
+                          f"requiredParticipants={req_p!r}) must be >= 2"
+                      )
+                      assert is_strict_int(agr) and agr >= 2, (
+                          f"{scope} (method={method} finality={finality}): "
+                          f"TM-20 consensus.agreementThreshold={agr!r} must be >= 2"
+                      )
+                      assert agr <= participants, (
+                          f"{scope} (method={method} finality={finality}): "
+                          f"TM-20 consensus.agreementThreshold={agr} exceeds participants={participants}"
+                      )
+                      assert cons.get("disputeBehavior") == "returnError", (
+                          f"{scope} (method={method} finality={finality}): "
+                          f"TM-20 consensus.disputeBehavior must be 'returnError', got {cons.get('disputeBehavior')!r}"
+                      )
+                      assert cons.get("lowParticipantsBehavior") == "returnError", (
+                          f"{scope} (method={method} finality={finality}): "
+                          f"TM-20 consensus.lowParticipantsBehavior must be 'returnError', "
+                          f"got {cons.get('lowParticipantsBehavior')!r}"
+                      )
+                      max_required_agreement = max(max_required_agreement, agr)
+              return max_required_agreement
+
+          def classify_host(endpoint, known_k8s_ns):
+              parsed = urllib.parse.urlparse(str(endpoint))
+              host = (parsed.hostname or "").lower().rstrip(".")
+              assert host, f"Invalid upstream endpoint {endpoint!r}: missing hostname"
+              if host == "localhost":
+                  return ("loopback", "loopback", None)
+              try:
+                  ip = ipaddress.ip_address(host)
+                  if ip.is_loopback or ip.is_unspecified:
+                      return ("loopback", "loopback", None)
+                  return ("host", str(ip), None)
+              except ValueError:
+                  pass
+              if host.endswith(".svc.cluster.local"):
+                  rem = host[: -len(".svc.cluster.local")]
+                  parts = rem.split(".")
+                  if len(parts) == 2:
+                      return ("k8s-svc", parts[0], parts[1])
+                  return ("k8s-fqdn", rem, None)
+              if host.endswith(".svc"):
+                  rem = host[: -len(".svc")]
+                  parts = rem.split(".")
+                  if len(parts) == 2:
+                      return ("k8s-svc", parts[0], parts[1])
+                  return ("k8s-fqdn", rem, None)
+              if "." not in host:
+                  return ("k8s-svc", host, None)
+              parts = host.split(".")
+              if len(parts) == 2 and parts[1] in known_k8s_ns:
+                  return ("k8s-svc", parts[0], parts[1])
+              return ("host", host, None)
+
+          def targets_alias(t1, t2):
+              k1, h1, ns1 = t1
+              k2, h2, ns2 = t2
+              if k1 != k2:
+                  return False
+              if k1 == "loopback":
+                  return True
+              if k1 in ("host", "k8s-fqdn"):
+                  return h1 == h2
+              if k1 == "k8s-svc":
+                  return h1 == h2 and (ns1 is None or ns2 is None or ns1 == ns2)
+              return False
+
+          def validate_erpc(label, cfg, default_ns=None):
+              assert isinstance(cfg, dict) and cfg.get("projects"), f"{label}: invalid erpc.yaml root"
+              for proj in cfg["projects"]:
+                  pid = proj.get("id")
+                  ud = proj.get("upstreamDefaults") or {}
+                  default_ignored = ud.get("ignoreMethods")
+                  default_allowed = ud.get("allowMethods")
+                  validate_method_lists(f"{label} ({pid} upstreamDefaults)", default_ignored, default_allowed)
+
+                  # Recursively validate EVERY nested ignoreMethods/allowMethods override anywhere in proj
+                  # (providers[].overrides.<key>, providers[], upstreams[], networks[], auth, etc.)
+                  walk_method_overrides(proj, f"{label} ({pid})", default_ignored, default_allowed, skip_obj=ud)
+
+                  upstreams = proj.get("upstreams") or []
+                  assert isinstance(upstreams, list) and upstreams, f"{label} ({pid}): no upstreams configured"
+                  seen_ids = set()
+                  upstreams_by_chain = {}
+                  known_k8s_ns = {default_ns.lower()} if default_ns else set()
+
+                  for up in upstreams:
+                      uid = up.get("id") or "<unnamed>"
+                      assert uid not in seen_ids, f"{label} ({pid}): duplicate upstream id {uid!r}"
+                      seen_ids.add(uid)
+
+                      ep = up.get("endpoint")
+                      assert isinstance(ep, str) and ep.strip(), f"{label} ({pid} upstream={uid}): missing endpoint"
+                      host = (urllib.parse.urlparse(ep).hostname or "").lower().rstrip(".")
+                      for suffix in (".svc.cluster.local", ".svc"):
+                          if host.endswith(suffix):
+                              parts = host[: -len(suffix)].split(".")
+                              if len(parts) == 2:
+                                  known_k8s_ns.add(parts[1])
+
+                      chain_id = (up.get("evm") or {}).get("chainId")
+                      assert is_strict_int(chain_id), f"{label} ({pid} upstream={uid}): missing/invalid evm.chainId"
+                      upstreams_by_chain.setdefault(chain_id, []).append((uid, ep))
+
+                  networks = proj.get("networks") or []
+                  assert isinstance(networks, list) and networks, f"{label} ({pid}): no networks configured"
+
+                  net_defaults = proj.get("networkDefaults") or {}
+                  net_defaults_fs = None
+                  if "failsafe" in net_defaults and net_defaults["failsafe"] is not None:
+                      net_defaults_fs = normalize_failsafes(
+                          net_defaults["failsafe"], f"{label} ({pid} networkDefaults)"
+                      )
+                      validate_failsafe_rules(f"{label} ({pid} networkDefaults)", net_defaults_fs)
+
+                  seen_chains = set()
+                  for net in networks:
+                      assert isinstance(net, dict), f"{label} ({pid}): invalid network entry"
+                      assert net.get("architecture") == "evm", (
+                          f"{label} ({pid}): network architecture must be 'evm', got {net.get('architecture')!r}"
+                      )
+                      nid = (net.get("evm") or {}).get("chainId")
+                      assert is_strict_int(nid), f"{label} ({pid}): network missing/invalid evm.chainId"
+                      assert nid not in seen_chains, f"{label} ({pid}): duplicate network chainId={nid}"
+                      seen_chains.add(nid)
+
+                      raw_fs = net.get("failsafe")
+                      if raw_fs is not None and raw_fs != []:
+                          failsafes = normalize_failsafes(raw_fs, f"{label} ({pid} chain={nid})")
+                      else:
+                          assert net_defaults_fs is not None, (
+                              f"{label} ({pid} chain={nid}): TM-20 missing failsafe rules (and no networkDefaults.failsafe)"
+                          )
+                          failsafes = net_defaults_fs
+
+                      max_required_agreement = validate_failsafe_rules(f"{label} ({pid} chain={nid})", failsafes)
+
+                      # Anti-aliasing & genuine quorum backend diversity per network
+                      net_ups = upstreams_by_chain.get(nid, [])
+                      classified = [(uid, ep, classify_host(ep, known_k8s_ns)) for uid, ep in net_ups]
+                      for i in range(len(classified)):
+                          uid_a, ep_a, tgt_a = classified[i]
+                          for j in range(i + 1, len(classified)):
+                              uid_b, ep_b, tgt_b = classified[j]
+                              assert not targets_alias(tgt_a, tgt_b), (
+                                  f"{label} ({pid} chain={nid}): upstream host aliasing detected between "
+                                  f"{uid_a} ({ep_a} -> {tgt_a}) and {uid_b} ({ep_b} -> {tgt_b})"
+                              )
+                      assert len(classified) >= max_required_agreement, (
+                          f"{label} ({pid} chain={nid}): only {len(classified)} distinct upstreams configured, "
+                          f"need >= {max_required_agreement} for consensus agreementThreshold"
+                      )
+
+                  unconfigured_chains = set(upstreams_by_chain.keys()) - seen_chains
+                  assert not unconfigured_chains, (
+                      f"{label} ({pid}): TM-20 upstreams configured for unguarded networks {sorted(unconfigured_chains)}"
+                  )
+              print(
+                  f"OK: {label} validated (TM-15 literal allowMethods + recursive override enforcement, "
+                  f"TM-20 exact first-match 7-method x 4-finality quorum, distinct non-aliased upstream hosts)"
+              )
+
+          configs = [
+              ("infra/erpc/erpc.yaml", yaml.safe_load(pathlib.Path("infra/erpc/erpc.yaml").read_text()), None)
+          ]
+          k8s_docs = list(yaml.safe_load_all(pathlib.Path("infra/k8s/base/03-erpc.yaml").read_text()))
+          configs.extend(extract_configmap_erpc(k8s_docs, "infra/k8s/base/03-erpc.yaml"))
+          helm_default = subprocess.check_output(
+              ["helm", "template", "hpm", "infra/helm/hpm-stack"],
+              text=True,
+          )
+          configs.extend(extract_configmap_erpc(list(yaml.safe_load_all(helm_default)), "helm:values.yaml"))
+          helm_minikube = subprocess.check_output(
+              ["helm", "template", "hpm", "infra/helm/hpm-stack", "-f", "infra/helm/hpm-stack/values-minikube.yaml"],
+              text=True,
+          )
+          configs.extend(extract_configmap_erpc(list(yaml.safe_load_all(helm_minikube)), "helm:values-minikube.yaml"))
+
+          assert len(configs) == 4, f"Expected 4 eRPC configs, found {len(configs)}"
+          for label, cfg, default_ns in configs:
+              validate_erpc(label, cfg, default_ns)
           PY
       - name: Validate Static Kubernetes Manifests via kubeconform
         if: hashFiles('infra/k8s/**/*.yaml', 'infra/k8s/**/*.yml') != ''
@@ -222,6 +610,8 @@ jobs:
         run: |
           set -euo pipefail
           helm lint infra/helm/hpm-stack --strict
+          helm template hpm infra/helm/hpm-stack \
+            | kubeconform -strict -summary -kubernetes-version 1.32.0 -ignore-missing-schemas
           helm template hpm infra/helm/hpm-stack -f infra/helm/hpm-stack/values-minikube.yaml \
             | kubeconform -strict -summary -kubernetes-version 1.32.0 -ignore-missing-schemas
 
@@ -257,3 +647,56 @@ jobs:
               -config verification/tla/CrossChainSagaLiveness.cfg \
               verification/tla/CrossChainSaga.tla
           fi
+          if [ -f verification/tla/CrossChainSagaProofs.tla ]; then
+            mkdir -p "${TMPDIR}/tlaps-lib"
+            cat <<'TLA' > "${TMPDIR}/tlaps-lib/TLAPS.tla"
+          ---- MODULE TLAPS ----
+          SMT == TRUE
+          CVC3 == TRUE
+          Yices == TRUE
+          Z3 == TRUE
+          Zenon == TRUE
+          Isa == TRUE
+          Blast == TRUE
+          Auto == TRUE
+          Force == TRUE
+          PTL == TRUE
+          SimpleArithmetic == TRUE
+          SmtT(t) == TRUE
+          ZenonT(t) == TRUE
+          IsaM(m) == TRUE
+          IsaT(t) == TRUE
+          IsaMT(m, t) == TRUE
+          ====
+          TLA
+            java -DTLA-Library="verification/tla:${TMPDIR}/tlaps-lib" \
+              -cp "${TMPDIR}/tla2tools.jar" \
+              tla2sany.SANY verification/tla/CrossChainSagaProofs.tla 2>&1 | tee "${TMPDIR}/sany.log"
+            grep -q "Semantic processing of module CrossChainSagaProofs" "${TMPDIR}/sany.log"
+            if grep -Eqi "(\*\*\* Errors:|Semantic errors|Lexical errors|Parse Error|Fatal errors|Could not parse|Aborting messages|AbortException)" "${TMPDIR}/sany.log"; then
+              echo "ERROR: SANY reported parse/semantic errors on CrossChainSagaProofs.tla!" >&2
+              exit 1
+            fi
+          fi
+
+  formal-z3-and-creusot-sync:
+    name: Formal Z3 SMT-LIB2 Kernel Proofs & Creusot Parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Install Z3 SMT Solver
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y z3
+          z3 --version
+      - name: Run Machine-Checked Z3 SMT-LIB2 Kernel Proofs (27 VCs + ACCT-004 Mutation)
+        run: ./verification/smt/verify-z3.sh
+      - name: Verify Creusot <-> hpm-kernel Source Parity & Zero #[trusted] Escapes
+        run: |
+          set -euo pipefail
+          python3 -B verification/creusot/check-kernel-sync.py
+          python3 -B verification/creusot/check-kernel-sync.py --self-test

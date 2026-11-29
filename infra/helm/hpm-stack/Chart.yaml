@@ -1,0 +1,18 @@
+apiVersion: v2
+name: hpm-stack
+description: >-
+  Hardened, zero-custody, RPC-only Kubernetes deployment stack for HCL Position Manager
+  (eRPC quorum gateway, OpenTelemetry collector, hpm-api, hpm-worker, Firn & Ice Next.js UI,
+  default-deny Calico NetworkPolicies, and ephemeral Anvil E2E smoke suite).
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+keywords:
+  - defi
+  - evm
+  - hcl
+  - erpc
+  - rust
+  - security
+maintainers:
+  - name: HCL Position Manager Engineering

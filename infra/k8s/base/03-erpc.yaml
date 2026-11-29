@@ -1,0 +1,552 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: erpc-config
+  namespace: hpm
+  labels:
+    app.kubernetes.io/name: erpc
+    app.kubernetes.io/component: erpc
+    app.kubernetes.io/instance: hpm
+    app.kubernetes.io/part-of: hpm-stack
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: hpm-stack-1.0.0
+    app.kubernetes.io/version: "1.0.0"
+data:
+  erpc.yaml: |
+    logLevel: info
+    server:
+      httpHostV4: 0.0.0.0
+      httpPortV4: 4000
+      maxTimeout: 50s
+    metrics:
+      enabled: true
+      hostV4: 0.0.0.0
+      port: 4001
+    database:
+      evmJsonRpcCache:
+        connectors:
+          - id: memory-cache
+            driver: memory
+            memory:
+              maxItems: 250000
+        policies:
+          - network: "*"
+            method: "eth_getCode"
+            finality: realtime
+            empty: ignore
+            connector: memory-cache
+            ttl: 1s
+          - network: "*"
+            method: "eth_getCode"
+            finality: unfinalized
+            empty: ignore
+            connector: memory-cache
+            ttl: 1s
+          - network: "*"
+            method: "*"
+            finality: realtime
+            empty: ignore
+            connector: memory-cache
+            ttl: 1s
+          - network: "*"
+            method: "*"
+            finality: unfinalized
+            empty: ignore
+            connector: memory-cache
+            ttl: 6s
+          - network: "*"
+            method: "*"
+            finality: finalized
+            empty: allow
+            connector: memory-cache
+            ttl: 0
+    rateLimiters:
+      budgets:
+        - id: project-main-budget
+          rules:
+            - method: "*"
+              maxCount: 250
+              period: 1s
+        - id: publicnode-budget
+          rules:
+            - method: "*"
+              maxCount: 35
+              period: 1s
+            - method: "eth_getLogs"
+              maxCount: 8
+              period: 1s
+        - id: drpc-archive-budget
+          rules:
+            - method: "*"
+              maxCount: 25
+              period: 1s
+            - method: "eth_getLogs"
+              maxCount: 6
+              period: 1s
+        - id: pokt-archive-budget
+          rules:
+            - method: "*"
+              maxCount: 25
+              period: 1s
+            - method: "eth_getLogs"
+              maxCount: 6
+              period: 1s
+        - id: sequencer-archive-budget
+          rules:
+            - method: "*"
+              maxCount: 30
+              period: 1s
+            - method: "eth_getLogs"
+              maxCount: 6
+              period: 1s
+        - id: fallback-public-budget
+          rules:
+            - method: "*"
+              maxCount: 15
+              period: 1s
+            - method: "eth_getLogs"
+              maxCount: 4
+              period: 1s
+        - id: local-anvil-budget
+          rules:
+            - method: "*"
+              maxCount: 5000
+              period: 1s
+    projects:
+      - id: main
+        rateLimitBudget: project-main-budget
+        scoreMetricsWindowSize: 10s
+        upstreamDefaults:
+          # Explicit read-only + signed-raw-tx allowlist (avoids `eth_*` wildcard overriding
+          # `ignoreMethods` in eRPC 0.5.0) paired with TM-15 blocked signer methods.
+          allowMethods:
+            - "eth_blockNumber"
+            - "eth_call"
+            - "eth_chainId"
+            - "eth_estimateGas"
+            - "eth_feeHistory"
+            - "eth_gasPrice"
+            - "eth_getBalance"
+            - "eth_getBlockByHash"
+            - "eth_getBlockByNumber"
+            - "eth_getBlockReceipts"
+            - "eth_getCode"
+            - "eth_getLogs"
+            - "eth_getProof"
+            - "eth_getStorageAt"
+            - "eth_getTransactionByHash"
+            - "eth_getTransactionCount"
+            - "eth_getTransactionReceipt"
+            - "eth_maxPriorityFeePerGas"
+            - "eth_sendRawTransaction"
+            - "net_version"
+            - "web3_clientVersion"
+          ignoreMethods:
+            - "*"
+            - "eth_sendTransaction"
+            - "eth_sign*"
+            - "personal_*"
+            - "debug_*"
+            - "admin_*"
+            - "anvil_*"
+            - "hardhat_*"
+          evm:
+            statePollerInterval: 2s
+        networks:
+          - architecture: evm
+            evm:
+              chainId: 1
+            failsafe:
+              - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
+                matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
+                timeout:
+                  duration: 20s
+                consensus:
+                  maxParticipants: 3
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+                  punishMisbehavior:
+                    disputeThreshold: 5
+                    disputeWindow: "10m"
+                    sitOutPenalty: "30m"
+              - matchMethod: "*"
+                timeout:
+                  duration: 25s
+                retry:
+                  maxAttempts: 4
+                  delay: 250ms
+                  backoffMaxDelay: 4s
+                  backoffFactor: 1.5
+                  jitter: 150ms
+                hedge:
+                  delay: 700ms
+                  maxCount: 1
+          - architecture: evm
+            evm:
+              chainId: 8453
+            failsafe:
+              - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
+                matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
+                timeout:
+                  duration: 18s
+                consensus:
+                  maxParticipants: 3
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+                  punishMisbehavior:
+                    disputeThreshold: 5
+                    disputeWindow: "10m"
+                    sitOutPenalty: "30m"
+              - matchMethod: "*"
+                timeout:
+                  duration: 20s
+                retry:
+                  maxAttempts: 4
+                  delay: 200ms
+                  backoffMaxDelay: 3s
+                  backoffFactor: 1.5
+                  jitter: 100ms
+                hedge:
+                  delay: 500ms
+                  maxCount: 1
+          - architecture: evm
+            evm:
+              chainId: 10
+            failsafe:
+              - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
+                matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
+                timeout:
+                  duration: 18s
+                consensus:
+                  maxParticipants: 3
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+                  punishMisbehavior:
+                    disputeThreshold: 5
+                    disputeWindow: "10m"
+                    sitOutPenalty: "30m"
+              - matchMethod: "*"
+                timeout:
+                  duration: 20s
+                retry:
+                  maxAttempts: 3
+                  delay: 200ms
+                  backoffMaxDelay: 3s
+                  backoffFactor: 1.5
+                  jitter: 100ms
+                hedge:
+                  delay: 550ms
+                  maxCount: 1
+          - architecture: evm
+            evm:
+              chainId: 42161
+            failsafe:
+              - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
+                matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
+                timeout:
+                  duration: 18s
+                consensus:
+                  maxParticipants: 3
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+                  punishMisbehavior:
+                    disputeThreshold: 5
+                    disputeWindow: "10m"
+                    sitOutPenalty: "30m"
+              - matchMethod: "*"
+                timeout:
+                  duration: 20s
+                retry:
+                  maxAttempts: 3
+                  delay: 200ms
+                  backoffMaxDelay: 3s
+                  backoffFactor: 1.5
+                  jitter: 100ms
+                hedge:
+                  delay: 550ms
+                  maxCount: 1
+        upstreams:
+          - id: drpc-eth-archive-1
+            type: evm
+            endpoint: https://eth.drpc.org
+            rateLimitBudget: drpc-archive-budget
+            evm:
+              chainId: 1
+              getLogsMaxAllowedRange: 1000
+            failsafe:
+              timeout:
+                duration: 15s
+          - id: pokt-nodies-eth-archive-1
+            type: evm
+            endpoint: https://eth-pokt.nodies.app
+            rateLimitBudget: pokt-archive-budget
+            evm:
+              chainId: 1
+              getLogsMaxAllowedRange: 1000
+            failsafe:
+              timeout:
+                duration: 15s
+          - id: mevblocker-eth-archive-1
+            type: evm
+            endpoint: https://rpc.mevblocker.io
+            rateLimitBudget: fallback-public-budget
+            evm:
+              chainId: 1
+              getLogsMaxAllowedRange: 500
+            failsafe:
+              timeout:
+                duration: 15s
+          - id: publicnode-eth-recent-1
+            type: evm
+            endpoint: https://ethereum-rpc.publicnode.com
+            rateLimitBudget: publicnode-budget
+            evm:
+              chainId: 1
+              maxAvailableRecentBlocks: 128
+              getLogsMaxAllowedRange: 1000
+            failsafe:
+              timeout:
+                duration: 15s
+          - id: official-base-archive-8453
+            type: evm
+            endpoint: https://mainnet.base.org
+            rateLimitBudget: sequencer-archive-budget
+            evm:
+              chainId: 8453
+              getLogsMaxAllowedRange: 1000
+            failsafe:
+              timeout:
+                duration: 12s
+          - id: drpc-base-archive-8453
+            type: evm
+            endpoint: https://base.drpc.org
+            rateLimitBudget: drpc-archive-budget
+            evm:
+              chainId: 8453
+              getLogsMaxAllowedRange: 1000
+            failsafe:
+              timeout:
+                duration: 12s
+          - id: pokt-nodies-base-archive-8453
+            type: evm
+            endpoint: https://base-pokt.nodies.app
+            rateLimitBudget: pokt-archive-budget
+            evm:
+              chainId: 8453
+              getLogsMaxAllowedRange: 1000
+            failsafe:
+              timeout:
+                duration: 12s
+          - id: publicnode-base-recent-8453
+            type: evm
+            endpoint: https://base-rpc.publicnode.com
+            rateLimitBudget: publicnode-budget
+            evm:
+              chainId: 8453
+              maxAvailableRecentBlocks: 128
+              getLogsMaxAllowedRange: 1000
+            failsafe:
+              timeout:
+                duration: 12s
+          - id: official-op-archive-10
+            type: evm
+            endpoint: https://mainnet.optimism.io
+            rateLimitBudget: sequencer-archive-budget
+            evm:
+              chainId: 10
+              getLogsMaxAllowedRange: 1000
+            failsafe:
+              timeout:
+                duration: 12s
+          - id: drpc-op-archive-10
+            type: evm
+            endpoint: https://optimism.drpc.org
+            rateLimitBudget: drpc-archive-budget
+            evm:
+              chainId: 10
+              getLogsMaxAllowedRange: 1000
+            failsafe:
+              timeout:
+                duration: 12s
+          - id: publicnode-op-recent-10
+            type: evm
+            endpoint: https://optimism-rpc.publicnode.com
+            rateLimitBudget: publicnode-budget
+            evm:
+              chainId: 10
+              maxAvailableRecentBlocks: 128
+              getLogsMaxAllowedRange: 1000
+            failsafe:
+              timeout:
+                duration: 12s
+          - id: official-arb-recent-42161
+            type: evm
+            endpoint: https://arb1.arbitrum.io/rpc
+            rateLimitBudget: sequencer-archive-budget
+            evm:
+              chainId: 42161
+              maxAvailableRecentBlocks: 128
+              getLogsMaxAllowedRange: 1000
+            failsafe:
+              timeout:
+                duration: 12s
+          - id: publicnode-arb-recent-42161
+            type: evm
+            endpoint: https://arbitrum-one-rpc.publicnode.com
+            rateLimitBudget: publicnode-budget
+            evm:
+              chainId: 42161
+              maxAvailableRecentBlocks: 128
+              getLogsMaxAllowedRange: 1000
+            failsafe:
+              timeout:
+                duration: 12s
+          - id: drpc-arb-recent-42161
+            type: evm
+            endpoint: https://arbitrum.drpc.org
+            rateLimitBudget: drpc-archive-budget
+            evm:
+              chainId: 42161
+              maxAvailableRecentBlocks: 128
+              getLogsMaxAllowedRange: 1000
+            failsafe:
+              timeout:
+                duration: 12s
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: erpc
+  namespace: hpm
+  labels:
+    app.kubernetes.io/name: erpc
+    app.kubernetes.io/component: erpc
+    app.kubernetes.io/instance: hpm
+    app.kubernetes.io/part-of: hpm-stack
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: hpm-stack-1.0.0
+    app.kubernetes.io/version: "1.0.0"
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: erpc
+    app.kubernetes.io/instance: hpm
+  ports:
+    - name: rpc
+      port: 4000
+      targetPort: rpc
+      protocol: TCP
+    - name: metrics
+      port: 4001
+      targetPort: metrics
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: erpc
+  namespace: hpm
+  labels:
+    app.kubernetes.io/name: erpc
+    app.kubernetes.io/component: erpc
+    app.kubernetes.io/instance: hpm
+    app.kubernetes.io/part-of: hpm-stack
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: hpm-stack-1.0.0
+    app.kubernetes.io/version: "1.0.0"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: erpc
+      app.kubernetes.io/instance: hpm
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: erpc
+        app.kubernetes.io/component: erpc
+        app.kubernetes.io/instance: hpm
+        app.kubernetes.io/part-of: hpm-stack
+        app.kubernetes.io/managed-by: Helm
+        helm.sh/chart: hpm-stack-1.0.0
+        app.kubernetes.io/version: "1.0.0"
+      annotations:
+        hpm.dev/erpc-config-sha256: "213575a2a02cf8e10b4f5e896954256246bf555956d199f3320557a4adbe1b85"
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: erpc
+          image: "ghcr.io/erpc/erpc:0.5.0"
+          imagePullPolicy: IfNotPresent
+          command:
+            - /erpc-server
+          args:
+            - --config
+            - /etc/erpc/erpc.yaml
+            - --require-config
+            - start
+          ports:
+            - name: rpc
+              containerPort: 4000
+              protocol: TCP
+            - name: metrics
+              containerPort: 4001
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            limits:
+              cpu: 500m
+              memory: 512Mi
+            requests:
+              cpu: 100m
+              memory: 128Mi
+          livenessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: erpc-config
+              mountPath: /etc/erpc
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: erpc-config
+          configMap:
+            name: erpc-config
+            defaultMode: 0444
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

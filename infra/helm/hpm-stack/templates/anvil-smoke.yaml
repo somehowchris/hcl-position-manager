@@ -1,0 +1,231 @@
+{{- if .Values.smoke.anvil.enabled }}
+{{- range $peer := list "a" "b" }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: anvil-smoke-{{ $peer }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "hpm-stack.componentLabels" (dict "root" $ "component" (printf "anvil-smoke-%s" $peer)) | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "hpm-stack.selectorLabels" (dict "root" $ "component" (printf "anvil-smoke-%s" $peer)) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "hpm-stack.componentLabels" (dict "root" $ "component" (printf "anvil-smoke-%s" $peer)) | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "hpm-stack.podSecurityContext" $ | nindent 8 }}
+      containers:
+        - name: anvil
+          image: "{{ $.Values.smoke.anvil.image.repository }}:{{ $.Values.smoke.anvil.image.tag }}"
+          imagePullPolicy: {{ $.Values.smoke.anvil.image.pullPolicy }}
+          command:
+            - anvil
+          args:
+            - --host
+            - "0.0.0.0"
+            - --port
+            - {{ $.Values.smoke.anvil.service.port | quote }}
+            - --chain-id
+            - {{ $.Values.smoke.anvil.chainId | quote }}
+            - --timestamp
+            - "1735689600"
+          env:
+            - name: HOME
+              value: /tmp
+          ports:
+            - name: rpc
+              containerPort: {{ $.Values.smoke.anvil.service.port }}
+              protocol: TCP
+          securityContext:
+            {{- include "hpm-stack.containerSecurityContext" $ | nindent 12 }}
+          resources:
+            {{- toYaml $.Values.smoke.anvil.resources | nindent 12 }}
+          livenessProbe:
+            tcpSocket:
+              port: rpc
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+          readinessProbe:
+            tcpSocket:
+              port: rpc
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: anvil-smoke-{{ $peer }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "hpm-stack.componentLabels" (dict "root" $ "component" (printf "anvil-smoke-%s" $peer)) | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "hpm-stack.selectorLabels" (dict "root" $ "component" (printf "anvil-smoke-%s" $peer)) | nindent 6 }}
+  ports:
+    - name: rpc
+      port: {{ $.Values.smoke.anvil.service.port }}
+      targetPort: rpc
+      protocol: TCP
+{{- end }}
+{{- end }}
+{{- if .Values.smoke.enabled }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: hpm-smoke
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hpm-stack.componentLabels" (dict "root" . "component" "hpm-smoke") | nindent 4 }}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: {{ .Values.smoke.job.activeDeadlineSeconds }}
+  ttlSecondsAfterFinished: {{ .Values.smoke.job.ttlSecondsAfterFinished }}
+  template:
+    metadata:
+      labels:
+        {{- include "hpm-stack.componentLabels" (dict "root" . "component" "hpm-smoke") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "hpm-stack.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: smoke
+          image: "{{ .Values.smoke.job.image.repository }}:{{ .Values.smoke.job.image.tag }}"
+          imagePullPolicy: {{ .Values.smoke.job.image.pullPolicy }}
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              echo "=== [1/7] Waiting for core services ==="
+              for i in $(seq 1 40); do
+                if curl -fsS --max-time 5 "http://hpm-api:{{ .Values.api.service.port }}/readyz" >/dev/null 2>&1 \
+                  && curl -fsS --max-time 5 "http://hpm-web:{{ .Values.web.service.port }}/api/runtime-config" >/dev/null 2>&1; then
+                  break
+                fi
+                sleep 2
+              done
+
+              echo "=== [2/7] hpm-api /healthz, /readyz, /metrics, /v1/protocols ==="
+              curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/healthz" | grep -q '"status":"alive"'
+              curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/readyz" | grep -q '"status":"ready"'
+              curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/metrics" | grep -q 'hpm_http_requests_total'
+              PROTO_JSON="$(curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/v1/protocols")"
+              echo "$PROTO_JSON" | grep -q '"module_count":35'
+              echo "PASS: hpm-api health/ready/metrics/protocols (35 modules)"
+
+              echo "=== [3/7] hpm-api POST /v1/compile & POST /v1/plan ==="
+              HCL_ESC="$(sed -e ':a;N;$!ba;s/\\/\\\\/g;s/"/\\"/g;s/\r//g;s/\t/\\t/g;s/\n/\\n/g' /app/examples/01-aave-v3-lending.hcl)"
+              printf '{"path":"examples/01-aave-v3-lending.hcl","source":"%s","mode":"check"}' "$HCL_ESC" > /tmp/compile-req.json
+              COMPILE_OUT="$(curl -fsS -X POST "http://hpm-api:{{ .Values.api.service.port }}/v1/compile" \
+                -H "Content-Type: application/json" \
+                -H "X-HPM-Session: ${HPM_SESSION_TOKEN}" \
+                --data-binary @/tmp/compile-req.json)"
+              echo "$COMPILE_OUT" | grep -q '"success":true'
+              printf '{"path":"examples/01-aave-v3-lending.hcl","source":"%s"}' "$HCL_ESC" > /tmp/plan-req.json
+              PLAN_OUT="$(curl -fsS -X POST "http://hpm-api:{{ .Values.api.service.port }}/v1/plan" \
+                -H "Content-Type: application/json" \
+                -H "X-HPM-Session: ${HPM_SESSION_TOKEN}" \
+                --data-binary @/tmp/plan-req.json)"
+              echo "$PLAN_OUT" | grep -q '"plan_id"'
+              echo "PASS: hpm-api POST /v1/compile and POST /v1/plan"
+
+              echo "=== [4/7] hpm-web SSR + runtime-config + live proxy /api/hpm/v1/protocols ==="
+              curl -fsS "http://hpm-web:{{ .Values.web.service.port }}/" | grep -qi "<!DOCTYPE html"
+              curl -fsS "http://hpm-web:{{ .Values.web.service.port }}/api/runtime-config" | grep -q '"clusterMode":true'
+              curl -fsS -D /tmp/web-headers.txt "http://hpm-web:{{ .Values.web.service.port }}/api/hpm/v1/protocols" > /tmp/web-proto.json
+              grep -qi 'x-hpm-source: live' /tmp/web-headers.txt
+              grep -q '"module_count":35' /tmp/web-proto.json
+              echo "PASS: hpm-web SSR + X-Hpm-Source: live proxy (35 modules)"
+
+              echo "=== [5/7] eRPC JSON-RPC routing + TM-15 blocked eth_sendTransaction ==="
+              CHAIN_RESP="$(curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/1" \
+                -H "Content-Type: application/json" \
+                -d '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}')"
+              echo "$CHAIN_RESP" | grep -qi '"result":"0x1"'
+              BLOCKED_RESP="$(curl -sS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/1" \
+                -H "Content-Type: application/json" \
+                -d '{"jsonrpc":"2.0","id":2,"method":"eth_sendTransaction","params":[{}]}')"
+              echo "$BLOCKED_RESP" | grep -qi 'ErrUpstreamMethodIgnored\|ErrEndpointUnsupported\|not supported\|ignored'
+              echo "PASS: eRPC mainnet eth_chainId=0x1 + eth_sendTransaction locally blocked by eRPC"
+
+              {{- if .Values.smoke.anvil.enabled }}
+              echo "=== [6/7] Dual Ephemeral Anvil Nodes (anvil-smoke-a & anvil-smoke-b) + Genuine 2-of-2 eRPC Quorum ==="
+              curl -fsS -X POST "http://anvil-smoke-a:{{ .Values.smoke.anvil.service.port }}" \
+                -H "Content-Type: application/json" \
+                -d '{"jsonrpc":"2.0","id":3,"method":"eth_chainId","params":[]}' | grep -qi '"result":"0x7a69"'
+              curl -fsS -X POST "http://anvil-smoke-b:{{ .Values.smoke.anvil.service.port }}" \
+                -H "Content-Type: application/json" \
+                -d '{"jsonrpc":"2.0","id":4,"method":"eth_chainId","params":[]}' | grep -qi '"result":"0x7a69"'
+              curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
+                -H "Content-Type: application/json" \
+                -d '{"jsonrpc":"2.0","id":5,"method":"eth_chainId","params":[]}' | grep -qi '"result":"0x7a69"'
+              curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
+                -H "Content-Type: application/json" \
+                -d '{"jsonrpc":"2.0","id":6,"method":"eth_getCode","params":["0x0000000000000000000000000000000000000001","latest"]}' | grep -qi '"result":"0x"'
+              curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
+                -H "Content-Type: application/json" \
+                -d '{"jsonrpc":"2.0","id":7,"method":"eth_getTransactionCount","params":["0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266","latest"]}' | grep -qi '"result":"0x0"'
+              curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
+                -H "Content-Type: application/json" \
+                -d '{"jsonrpc":"2.0","id":8,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"latest"]}' | grep -qi '"result":"0x"'
+              ANVIL_BLOCKED="$(curl -sS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
+                -H "Content-Type: application/json" \
+                -d '{"jsonrpc":"2.0","id":9,"method":"eth_sendTransaction","params":[{}]}')"
+              echo "$ANVIL_BLOCKED" | grep -qi 'ErrUpstreamMethodIgnored'
+              echo "$ANVIL_BLOCKED" | grep -qv '"result"'
+              ANVIL_UNLISTED="$(curl -sS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
+                -H "Content-Type: application/json" \
+                -d '{"jsonrpc":"2.0","id":10,"method":"net_listening","params":[]}')"
+              echo "$ANVIL_UNLISTED" | grep -qi 'ErrUpstreamMethodIgnored'
+              echo "$ANVIL_UNLISTED" | grep -qv '"result"'
+              echo "PASS: Dual Anvil nodes (anvil-smoke-a/b) 2-of-2 quorum (eth_getCode, eth_getTransactionCount, eth_call) + TM-15 default-deny verified"
+              {{- end }}
+
+              {{- if .Values.otelCollector.enabled }}
+              echo "=== [7/7] OpenTelemetry Collector health & Calico negative egress check ==="
+              curl -fsS "http://otel-collector:{{ .Values.otelCollector.service.healthPort }}/" | grep -qi 'Server available'
+              {{- end }}
+              if curl -sS --max-time 3 https://1.1.1.1 >/dev/null 2>&1; then
+                echo "FAIL: unauthorized direct internet egress was NOT blocked by NetworkPolicy!" >&2
+                exit 1
+              fi
+              echo "PASS: Calico default-deny NetworkPolicy blocked unauthorized egress to 1.1.1.1:443"
+              echo "ALL IN-CLUSTER E2E SMOKE CHECKS PASSED!"
+          env:
+            - name: HPM_SESSION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "hpm-stack.sessionSecretName" . }}
+                  key: {{ .Values.auth.secretKey }}
+          securityContext:
+            {{- include "hpm-stack.containerSecurityContext" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.smoke.job.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+{{- end }}
