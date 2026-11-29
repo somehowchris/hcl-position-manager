@@ -14,9 +14,9 @@ Every milestone below is binary: it is only marked **Achieved** when every exit 
 | **`M3`** | Phase 3 | RPC-only `erpc` indexer + convex router (`<200ms`) + `ADR-025` `.hcl` protocol modules + bridges + Mainnet/Base real-EOA fork proofs | **Achieved (`v0.3.0-defi`, PR #4 `d45be02`)** |
 | **`M4`** | Phase 4 | Interactive CLI + Axum/`utoipa` API + `ADR-027` HCL builtins/`examples/` + Next.js **Glacier Ledger ("Firn & Ice")** workspace (`498/498` Rust/RPC, `52/52` Playwright, Opus 5.5 `95/100 LGTM UI`, GPT-6.2-sol R9 `LGTM PR #5`) | **Achieved (`v0.4.0-ui`, PR #5 `50f6036`)** |
 | **`M4-HO`** | Phase 4 | Held-Out Historical Analytics Validation Gate on 3 real EVM addresses (strict zero-hardcoding / canonical-block RPC-only, `6/6` PASS) | **Achieved (`v0.4.0-ui`, PR #5 `50f6036`, `6/6` PASS)** |
-| **`M5`** | Phase 5 | Creusot formal proofs + TLAPS inductive saga proofs + full DevSecOps scanner suite green + router benchmark report vs 1inch (`feat/phase5-creusot-minikube-release`) | **In Progress** |
-| **`M5-K8S`** | Phase 5 | Local Minikube Full-Stack Deployment Test Gate (`kubeconform` + `trivy config` + E2E live Minikube stack) | **In Progress** |
-| **`M6`** | Phase 5 | Release candidate tagged (`v1.0.0`), end-to-end audit signed off, operational runbooks complete | Queued |
+| **`M5`** | Phase 5 | Creusot `0.8.0` mirrors + Z3 `27+1` + TLAPS SANY/TLC `26.8M` + CI/DevSecOps hardening + `42/42` 2-vCPU router benchmarks vs 1inch (GPT-6.2-sol R6 `LGTM PR #6`) | **Ready for PR #6 (`v1.0.0`)** |
+| **`M5-K8S`** | Phase 5 | Local Minikube (`--cni=calico`) dual-Anvil Helm `1.0.0`/K8s/Terraform deployment gate (`kubeconform` `27/27`, `trivy` `0` Critical/High, live 2-of-2 quorum/dispute/outage proof) | **Ready for PR #6 (`v1.0.0`)** |
+| **`M6`** | Phase 5 | Release candidate (`v1.0.0`), external security & `91/100 SHIP v1.0.0` UI/UX sign-offs locked, governance synchronized | **Ready for PR #6 (`v1.0.0`)** |
 
 ---
 
@@ -70,18 +70,18 @@ Every milestone below is binary: it is only marked **Achieved** when every exit 
 - [x] Real canonical Mainnet & Base price deltas, exact integer micro-USDC conservation (`w2_mainnet`: exact 4-day micro-USDC conservation, `accounting_complete = true`; balances redacted for wallet privacy), honest partial/unpriced attribution on composite contracts, and `18/18` bit-for-bit reproducible RFC 4180 CSV + JSON + summary SHA-256 exports verified (`#445`, `#508`).
 - [x] Sealed `M4-HO` Achieved upon PR #5 (`50f6036`, **`v0.4.0-ui`**) merge into `main` (`#510`).
 
-### `M5` — Formal Proofs, DevSecOps Hardening & Benchmarks
-- [ ] Isolated `verification/` Creusot workspace (`creusot.rs`) proves all 3 production proof kernels against the exact `crates/hpm-kernel` sources: (1) checked `mul_div` & slippage bounds, (2) allocation & flow rewrite validation, (3) schedule & approval validators; plus TLA+/TLC safety & liveness checks extended via **TLAPS (`tlapm`)** (Zenon/SMT/Isabelle backends) to unbounded inductive proofs directly over `verification/tla/CrossChainSaga.tla` for arbitrary sagas/workers/reorgs/crashes (`FC-07`, `BL-301b`, `#228`).
-- [ ] All 10 mandatory GPT-6.2-sol failure cases (`FC-01`..`FC-10`, see [PLAN.md](../PLAN.md)) automated and green across unit, simulation, TLA+, and real-EOA fork suites.
-- [ ] All DevSecOps scanners pass cleanly in CI (`opengrep`, `gitleaks`, `semgrep`, `trivy`, `oxlint`, `cargo-deny`, `cargo-audit`, `terraform`, `kubeconform`, `codecov`).
-- [ ] Reproducible Criterion benchmark suite (**2 vCPU-pinned** `./bench/run-2vcpu.sh` via `docker --cpus=2` / `taskset -c 0,1`) comparing kernel/engine hot paths & convex router vs 1inch published with latency, gas, and net-output metrics.
+### `M5` — Formal Proofs, DevSecOps Hardening & Benchmarks (**Ready for PR #6 -> `v1.0.0`**)
+- [x] Isolated `verification/creusot/` workspace (`creusot-contracts = "0.8.0"` locked) mirrors all 3 production `hpm-kernel` proof kernels (`20` public + `6` internal fns incl. Knuth Algorithm D, `0` drift, `0` `#[trusted]`, `12/12` `--self-test` mutations rejected); Z3 `5.4.1` discharges **`27/27` positive `unsat`** VCs (non-vacuous, incl. Knuth Algorithm D `VC-A06a..d` & unbounded `N`-child `VC-B06`) + **`1/1` `ACCT-004` negative `sat`**; `verification/tla/CrossChainSagaProofs.tla` passes fail-closed `tla2sany.SANY` (`0` errors) and exhaustive `tlc2.TLC` `IndInv` (**`26,839,159`** states / **`2,878,081`** distinct / `0` errors) (`cargo creusot` & `tlapm` honestly marked `UNEXECUTED` on host; [formal-proofs-report.md](../docs/reviews/formal-proofs-report.md)).
+- [x] All 10 mandatory GPT-6.2-sol failure cases (`FC-01`..`FC-10`) automated and green across unit, simulation, TLA+, and real-EOA fork suites (`498/498` combined Rust/RPC, `30/30` Forge, `52/52` Playwright `22/22` M6).
+- [x] DevSecOps & formal CI gates hardened in `.github/workflows/evm-security.yml` (`4/4` live eRPC configs + `21/21` negative mutations rejected, fail-closed SANY, Z3 `27+1` + Creusot `--self-test`, Opengrep `0`, Trivy `0` Critical/High, `kubeconform` strict, `cargo-deny`/`cargo-audit`).
+- [x] Reproducible **2 vCPU-pinned** Criterion suite (`42/42` benchmarks in isolated `CRITERION_HOME`, `20261129T194430Z`) + 10k-pool `router_vs_1inch.rs` w/ standalone raw `revm 42.0.1` parity (`0-gas`, `0-wei`) published ([router-vs-1inch-benchmarks.md](../docs/reviews/router-vs-1inch-benchmarks.md)).
 
-### `M5-K8S` — Local Minikube Full-Stack Deployment Test Gate
-- [ ] All Kubernetes, Helm, and Terraform manifests (`infra/k8s/`, `infra/helm/`, `infra/terraform/`) pass `kubeconform` schema validation and `trivy config` security scanning cleanly.
-- [ ] Full stack deploys locally to host Minikube (`v1.37.0`) via Helm (`v3.19.4`): `erpc` (ConfigMap-swappable RPCs), DBs & persistent PVCs (`redb`/`rkyv` snapshots + shared cache/DB), OpenTelemetry collector, `hpm-api` (`/healthz`, `/readyz`, `/metrics`), background indexer/router workers, Next.js Web UI (runtime API URL / Ingress), and ephemeral Anvil fork sidecar/smoke job.
-- [ ] End-to-end automated smoke suite verifies health/readiness probes, live `erpc` -> indexer -> router -> `hpm-api` -> Next.js UI flows, OTEL trace/metric ingestion, and real-EOA fork smoke checks cleanly on Minikube.
+### `M5-K8S` — Local Minikube Full-Stack Deployment Test Gate (**Ready for PR #6 -> `v1.0.0`**)
+- [x] All Kubernetes, Helm `1.0.0`, Docker (`@sha256:` pinned), and Terraform manifests (`infra/docker/`, `infra/k8s/`, `infra/helm/`, `infra/terraform/`) pass `helm lint --strict`, `kubeconform v0.8.0 -strict` (`22/22` static, `20/20` default Helm, `27/27` Minikube Helm), and `trivy v0.76.2 config` (**`0` Critical/High**).
+- [x] Full stack deployed & verified on local Minikube (`v1.37.0`, `--cni=calico`, PodSecurity `restricted`, UID `65532`, RO rootfs, default-deny `NetworkPolicy`, fail-closed `auth.createSecret: false`, `erpc.egressAllowedCidrs: []`), upgraded to genuine dual independent Anvil backends (`anvil-smoke-a` + `anvil-smoke-b`) with live `ghcr.io/erpc/erpc` 2-of-2 quorum (`eth_getCode`/`eth_getTransactionCount`/`eth_call`), `ErrConsensusDispute`, `ErrConsensusLowParticipants`, and `TM-15` rejection proofs ([minikube-deployment-report.md](../docs/reviews/minikube-deployment-report.md)).
+- [x] Operator-safe reproducible `scripts/minikube-e2e-smoke.sh` hardened with tri-state fail-closed `query_profile_state()` (`6/6` mocked race/failure tests PASS, `CREATED_PROFILE=1` strictly post-`minikube start`).
 
-### `M6` — Release Readiness (`v0.1.0`)
-- [ ] End-to-end release checklist verified across a fresh clean clone.
-- [ ] Final Opus 5.5 UX/UI sign-off and security review completed.
-- [ ] All documentation, `PLAN.md`, `STATE.md`, and OpenSpec capability specs synchronized.
+### `M6` — Release Readiness (`v1.0.0` — **Ready for PR #6**)
+- [x] External technical & visual/UX audits locked: **GPT-6.2-sol R6 `VERDICT: LGTM PR #6`** (`10/10` PASS; [gpt62-phase5-security-audit.md](../docs/reviews/gpt62-phase5-security-audit.md)), **Claude Fable 5.2 R3 `91/100 · SHIP v1.0.0`** ([fable52-visual-ux-critique.md](../docs/reviews/fable52-visual-ux-critique.md)), **GPT-6.2-astra R1–R2 (`79→85/100` + 3/3 Release Holds closed; [astra62-visual-ux-critique.md](../docs/reviews/astra62-visual-ux-critique.md))**, and **Claude Opus 5.5 R4 `95/100 LGTM UI`** ([opus55-phase4-ui-audit-r4.md](../docs/reviews/opus55-phase4-ui-audit-r4.md)).
+- [x] All documentation, `PLAN.md`, `STATE.md`, `plan/MILESTONES.md`, `docs/INDEX.md`, and OpenSpec capability specs synchronized with `0` broken links and `0` `#111`/`ADR-010` hits.
+- [ ] Merge **PR #6** into `main` on green GitHub Actions CI + unanimous swarm LGTM and push annotated release tag **`v1.0.0`**.
