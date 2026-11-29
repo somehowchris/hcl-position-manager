@@ -1,0 +1,1130 @@
+//! Ephemeral real-EOA Foundry Anvil harness (`ADR-003` / `SPEC-03`).
+//!
+//! Strictly enforces:
+//! - ZERO account impersonation or cheatcodes (never passes auto-impersonation flags and never
+//!   invokes impersonation or balance-mutation RPC methods).
+//! - ALL local EOA funding transfers, contract deployments, competing transactions, and `DeFi`
+//!   execution bundles are real ECDSA-signed EIP-1559 transactions (`eth_sendRawTransaction`)
+//!   signed strictly through `hpm-exec` (`ExecutionSigner`, `sign_eoa_tx_to_raw_rlp`, `Broadcaster`).
+//! - Ephemeral `anvil` child processes bind `127.0.0.1:<free_port>` with explicit RAII `Drop`
+//!   termination so zero orphan processes linger after tests complete or panic.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use alloy_consensus::TxEip1559;
+use alloy_eips::BlockNumberOrTag;
+use alloy_eips::eip2930::AccessList;
+use alloy_primitives::{Address, B256, Bytes as AlloyBytes, TxKind, U256, address, keccak256};
+use alloy_rpc_client::RpcClient;
+use alloy_rpc_types_eth::TransactionReceipt;
+use alloy_sol_types::{SolCall, sol};
+use base_common_evm::L1BlockInfo;
+use hpm_domain::{
+    AssetId, BorrowAuthority, Bps, Chain, ExecutionTarget, HealthBand, MandateMode,
+    MetamorphicPolicy, ProtocolId, RawCalldataPolicy, RiskMandate,
+};
+use hpm_exec::{
+    Broadcaster, ExecutionJournal, ExecutionMode, ExecutionSigner, LocalPrivateKeySigner,
+    ReconciliationOutcome, sign_eoa_tx_to_raw_rlp,
+};
+use hpm_execution_ir::{SealedCodePin, SealedProxyExpectation};
+use hpm_lowering::{
+    AtomicityRequirement, BalanceFloorCheck, CallFailureMode, CallKind, CallerContextRequirement,
+    CodehashCheck, LoweringCall, LoweringRequest, PostConditionBundle, ReturnCaptureMode,
+    SafeErc20ReturnPolicy, build_post_condition_guard_spec,
+};
+use hpm_registry::ContractRegistry;
+use hpm_rpc::{
+    ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, SnapshotHeader,
+    build_strict_erpc_http_client, validate_erpc_url,
+};
+use hpm_runtime::{
+    ApprovalGrant, ExecuteApprovedRequest, ExecutionSigningInput, HpmRuntime,
+    LowerAndSimulateRequest, RuntimeConfig, SimulationContextInput,
+};
+use hpm_sim::{
+    AssetBasePrice, BASE_BERYL_TIMESTAMP, BaseL1FeeConfig,
+    CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, MAINNET_BPO2_TIMESTAMP, PostConditionEnforcement,
+    RegistryEnforcement, SimulationBlockMode, TrackedBalanceQuery,
+};
+use tempfile::TempDir;
+use url::Url;
+
+use crate::error::ForkProofError;
+use crate::fixtures::{
+    MULTICALL3_CREATION_HEX, WETH9_CREATION_HEX, build_erc4626_vault_initcode, decode_hex_bytecode,
+    load_guard_creation_bytecode,
+};
+
+/// Well-known Foundry Anvil genesis account #0 private key (public test-only genesis scalar
+/// documented by Foundry; used ONLY to fund freshly generated ephemeral EOAs via real signed
+/// EIP-1559 ETH transfers on local ephemeral Anvil).
+const ANVIL_GENESIS_ACCOUNT0_KEY_HEX: &str =
+    "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+
+/// Canonical Ethereum Mainnet WETH9 address (`contracts/manifest.toml`).
+pub const CANONICAL_MAINNET_WETH9: Address = address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+
+/// Canonical Base Mainnet WETH9 predeploy address (`contracts/manifest.toml`).
+pub const CANONICAL_BASE_WETH9: Address = address!("0x4200000000000000000000000000000000000006");
+
+/// Canonical Multicall3 address deployed identically across Ethereum Mainnet and Base.
+pub const CANONICAL_MULTICALL3: Address = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
+
+sol! {
+    /// Standard ERC-20 `balanceOf(address)` view call.
+    function balanceOf(address account) external view returns (uint256);
+    /// Standard ERC-20 `allowance(address,address)` view call.
+    function allowance(address owner, address spender) external view returns (uint256);
+    /// Standard ERC-20 `approve(address,uint256)` mutating call.
+    function approve(address spender, uint256 amount) external returns (bool);
+    /// Standard ERC-20 `transfer(address,uint256)` mutating call.
+    function transfer(address to, uint256 amount) external returns (bool);
+    /// Standard WETH9 `deposit()` payable call.
+    function deposit() external payable;
+    /// Standard ERC-4626 `deposit(uint256,address)` mutating call.
+    function deposit(uint256 assets, address receiver) external returns (uint256 shares);
+    /// Standard ERC-4626 `totalAssets()` view call.
+    function totalAssets() external view returns (uint256);
+}
+
+/// Configuration for spawning an ephemeral local Foundry Anvil node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnvilLaunchConfig {
+    /// Target EVM chain identity (`Chain::EthereumMainnet` or `Chain::Base`).
+    pub chain: Chain,
+    /// Optional upstream RPC URL passed via `--fork-url` for live fork proofs (`None` for local
+    /// deterministic ephemeral Anvil).
+    pub fork_url: Option<String>,
+    /// Optional explicit genesis block number (used in local deterministic mode so Mainnet
+    /// runs post-Merge/Osaka rules with `block_number >= 15_537_394`).
+    pub initial_block_number: Option<u64>,
+    /// Optional explicit genesis block timestamp (used in local deterministic mode so Mainnet
+    /// runs Osaka/BPO2 rules and Base runs Beryl rules).
+    pub initial_timestamp: Option<u64>,
+    /// Optional explicit initial base fee in wei for local deterministic mode.
+    pub initial_base_fee_wei: Option<u64>,
+    /// Readiness poll timeout.
+    pub startup_timeout: Duration,
+}
+
+impl AnvilLaunchConfig {
+    /// Deterministic local Anvil configuration for Ethereum Mainnet (`chain_id = 1`, Osaka/BPO2
+    /// timestamp, post-Merge block number `25_000_000`, 1 gwei initial base fee, zero external
+    /// network calls).
+    #[must_use]
+    pub const fn local_mainnet() -> Self {
+        Self {
+            chain: Chain::EthereumMainnet,
+            fork_url: None,
+            initial_block_number: Some(25_000_000),
+            initial_timestamp: Some(MAINNET_BPO2_TIMESTAMP + 3_600),
+            initial_base_fee_wei: Some(1_000_000_000),
+            startup_timeout: Duration::from_secs(15),
+        }
+    }
+
+    /// Deterministic local Anvil configuration for Base (`chain_id = 8453`, Beryl activation
+    /// timestamp, block number `60_000_000`, 0.01 gwei initial base fee, zero external network
+    /// calls).
+    #[must_use]
+    pub const fn local_base() -> Self {
+        Self {
+            chain: Chain::Base,
+            fork_url: None,
+            initial_block_number: Some(60_000_000),
+            initial_timestamp: Some(BASE_BERYL_TIMESTAMP + 3_600),
+            initial_base_fee_wei: Some(10_000_000),
+            startup_timeout: Duration::from_secs(15),
+        }
+    }
+
+    /// Live fork configuration pointing Anvil at `fork_url` (e.g. local `erpc` or public archive
+    /// RPC) without ever passing impersonation flags.
+    #[must_use]
+    pub const fn live_fork(chain: Chain, fork_url: String) -> Self {
+        Self {
+            chain,
+            fork_url: Some(fork_url),
+            initial_block_number: None,
+            initial_timestamp: None,
+            initial_base_fee_wei: None,
+            startup_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Deployed on-chain contract addresses & pinned runtime `keccak256` codehashes for the
+/// deterministic real-EOA fork proof environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeployedProofSuite {
+    /// Deployed real compiled `HpmPostConditionGuard.sol` address.
+    pub guard: Address,
+    /// Verified runtime codehash of `guard` (`== CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH`).
+    pub guard_codehash: B256,
+    /// Deployed real compiled `Multicall3` address.
+    pub multicall3: Address,
+    /// Verified runtime codehash of `multicall3`.
+    pub multicall3_codehash: B256,
+    /// Deployed real compiled `WETH9` address.
+    pub weth: Address,
+    /// Verified runtime codehash of `weth`.
+    pub weth_codehash: B256,
+    /// Deployed real compiled `ERC-4626` vault over `weth`.
+    pub vault: Address,
+    /// Verified runtime codehash of `vault`.
+    pub vault_codehash: B256,
+}
+
+/// Live fork proof summary returned by [`run_live_rpc_fork_proof`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveForkProofReport {
+    /// Target forked chain (`EthereumMainnet` or `Base`).
+    pub chain: Chain,
+    /// Pinned fork block height prior to submitting the user's transaction.
+    pub pre_block_number: u64,
+    /// Freshly generated real EOA funded via signed genesis transfer.
+    pub fresh_eoa: Address,
+    /// Deployed real `HpmPostConditionGuard` contract address on the fork.
+    pub guard_address: Address,
+    /// Canonical `WETH9` address wrapped on the fork.
+    pub weth_address: Address,
+    /// Verified on-chain transaction hash of the guarded WETH9 wrap bundle.
+    pub wrap_tx_hash: B256,
+    /// Confirmed block number of the guarded WETH9 wrap bundle.
+    pub confirmed_block_number: u64,
+    /// Wrapped WETH balance confirmed on-chain (`== REVM predicted WETH balance`, 0-wei parity).
+    pub post_weth_balance: U256,
+    /// Gas used in local REVM simulation (`== on-chain receipt gas_used`).
+    pub revm_gas_used: u64,
+    /// Actual gas used in the mined Anvil receipt.
+    pub anvil_gas_used: u64,
+}
+
+/// RAII wrapper over an ephemeral local `anvil` child process that unconditionally kills and reaps
+/// the child on [`Drop`].
+struct AnvilChildGuard {
+    child: Child,
+}
+
+impl fmt::Debug for AnvilChildGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnvilChildGuard")
+            .field("pid", &self.child.id())
+            .finish()
+    }
+}
+
+impl Drop for AnvilChildGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Ephemeral real-EOA Anvil harness providing loopback-validated `ErpcClient`, isolated `hpm-exec`
+/// signing, real EIP-1559 EOA funding & contract deployment, and RAII cleanup.
+pub struct EphemeralAnvilHarness {
+    _child: AnvilChildGuard,
+    chain: Chain,
+    rpc_url: Url,
+    erpc: Arc<ErpcClient>,
+    raw_rpc: RpcClient,
+    genesis_signer: ExecutionSigner,
+}
+
+impl fmt::Debug for EphemeralAnvilHarness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EphemeralAnvilHarness")
+            .field("chain", &self.chain)
+            .field("rpc_url", &self.rpc_url.as_str())
+            .field("genesis_funder", &self.genesis_signer.address())
+            .finish_non_exhaustive()
+    }
+}
+
+impl EphemeralAnvilHarness {
+    /// Spawns a fresh ephemeral local `anvil` process on `127.0.0.1:<free_port>` (NEVER passing
+    /// impersonation flags) and waits until its JSON-RPC endpoint serves canonical headers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError`] if binding a free port, launching `anvil`, building the loopback
+    /// `ErpcClient`, or waiting for readiness fails.
+    pub async fn spawn(cfg: AnvilLaunchConfig) -> Result<Self, ForkProofError> {
+        let port = reserve_loopback_port()?;
+        let port_str = format!("{port}");
+        let chain_id_str = format!("{}", cfg.chain.chain_id().0);
+        let mut cmd = Command::new("anvil");
+        cmd.arg("--host")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(&port_str)
+            .arg("--chain-id")
+            .arg(&chain_id_str)
+            .arg("--silent")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        if let Some(ref fork_url) = cfg.fork_url {
+            cmd.arg("--fork-url").arg(fork_url);
+        } else {
+            if let Some(num) = cfg.initial_block_number {
+                let num_str = format!("{num}");
+                cmd.arg("--number").arg(&num_str);
+            }
+            if let Some(ts) = cfg.initial_timestamp {
+                let ts_str = format!("{ts}");
+                cmd.arg("--timestamp").arg(&ts_str);
+            }
+            if let Some(base_fee) = cfg.initial_base_fee_wei {
+                let fee_str = format!("{base_fee}");
+                cmd.arg("--base-fee").arg(&fee_str);
+            }
+        }
+
+        let child = cmd.spawn().map_err(|e| ForkProofError::AnvilProcess {
+            detail: format!("failed spawning `anvil` binary: {e}"),
+        })?;
+        let guard = AnvilChildGuard { child };
+
+        let url_str = format!("http://127.0.0.1:{port}");
+        let rpc_url = Url::parse(&url_str).map_err(|e| ForkProofError::AnvilProcess {
+            detail: format!("invalid loopback anvil url {url_str}: {e}"),
+        })?;
+        validate_erpc_url(
+            &rpc_url,
+            cfg.chain,
+            &ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::AllowLocalForkPath,
+        )?;
+
+        let mut endpoints = BTreeMap::new();
+        endpoints.insert(
+            cfg.chain,
+            Url::parse(&url_str).map_err(|e| ForkProofError::AnvilProcess {
+                detail: format!("invalid loopback anvil url {url_str}: {e}"),
+            })?,
+        );
+        let erpc_cfg = ErpcConfig::from_endpoints(
+            endpoints,
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::AllowLocalForkPath,
+        )?;
+        let erpc = Arc::new(ErpcClient::new(erpc_cfg)?);
+        let http = build_strict_erpc_http_client()?;
+        let raw_rpc = RpcClient::new_http_with_client(
+            http,
+            Url::parse(&url_str).map_err(|e| ForkProofError::AnvilProcess {
+                detail: format!("invalid loopback anvil url {url_str}: {e}"),
+            })?,
+        );
+
+        let mut key_hex = String::from(ANVIL_GENESIS_ACCOUNT0_KEY_HEX);
+        let genesis_signer = ExecutionSigner::LocalPrivateKey(
+            LocalPrivateKeySigner::from_hex_zeroizing(&mut key_hex)?,
+        );
+
+        let harness = Self {
+            _child: guard,
+            chain: cfg.chain,
+            rpc_url,
+            erpc,
+            raw_rpc,
+            genesis_signer,
+        };
+        harness.wait_until_ready(cfg.startup_timeout).await?;
+        Ok(harness)
+    }
+
+    /// Returns the configured [`Chain`].
+    #[must_use]
+    pub const fn chain(&self) -> Chain {
+        self.chain
+    }
+
+    /// Borrows the loopback JSON-RPC URL (`http://127.0.0.1:<port>`).
+    #[must_use]
+    pub const fn rpc_url(&self) -> &Url {
+        &self.rpc_url
+    }
+
+    /// Returns a zero-cost `Arc` handle to the loopback [`ErpcClient`].
+    #[must_use]
+    pub fn erpc(&self) -> Arc<ErpcClient> {
+        Arc::clone(&self.erpc)
+    }
+
+    /// Creates a new [`ErpcClient`] bound to this ephemeral Anvil instance (used for constructing
+    /// an independent [`Broadcaster`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError::Rpc`] if constructing the hardened HTTP client fails.
+    pub fn build_erpc_client(&self) -> Result<ErpcClient, ForkProofError> {
+        let mut endpoints = BTreeMap::new();
+        let parsed =
+            Url::parse(self.rpc_url.as_str()).map_err(|e| ForkProofError::AnvilProcess {
+                detail: format!("invalid rpc_url: {e}"),
+            })?;
+        endpoints.insert(self.chain, parsed);
+        let cfg = ErpcConfig::from_endpoints(
+            endpoints,
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::AllowLocalForkPath,
+        )?;
+        Ok(ErpcClient::new(cfg)?)
+    }
+
+    /// Fetches the latest canonical [`SnapshotHeader`] from ephemeral Anvil via `hpm-rpc`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError::Rpc`] on JSON-RPC failure.
+    pub async fn latest_header(&self) -> Result<SnapshotHeader, ForkProofError> {
+        Ok(self
+            .erpc
+            .fetch_snapshot_header(self.chain, BlockNumberOrTag::Latest)
+            .await?)
+    }
+
+    /// Generates a brand-new random local EOA strictly inside `hpm-exec` and funds it with
+    /// `amount_wei` via a **real ECDSA-signed EIP-1559 ETH transfer (`eth_sendRawTransaction`)**
+    /// from Anvil's genesis account #0 (ZERO impersonation, ZERO balance cheatcodes!).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError`] on signing, broadcast, or receipt confirmation failure.
+    pub async fn create_funded_eoa(
+        &self,
+        amount_wei: U256,
+    ) -> Result<ExecutionSigner, ForkProofError> {
+        let fresh = ExecutionSigner::LocalPrivateKey(LocalPrivateKeySigner::random_ephemeral()?);
+        let recipient = fresh.address();
+        let receipt = self
+            .send_signed_eip1559_tx(
+                &self.genesis_signer,
+                TxKind::Call(recipient),
+                amount_wei,
+                AlloyBytes::new(),
+                21_000,
+            )
+            .await?;
+        if !receipt.status() {
+            return Err(ForkProofError::AssertionFailed {
+                detail: format!("funding transfer to fresh EOA {recipient} reverted"),
+            });
+        }
+        Ok(fresh)
+    }
+
+    /// Signs and submits any concrete EIP-1559 transaction (`Call` or `Create`) strictly through
+    /// `hpm_exec::sign_eoa_tx_to_raw_rlp` + `eth_sendRawTransaction` and awaits its mined receipt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError`] if nonce/header queries, signing, RPC submission, or receipt
+    /// polling fail.
+    pub async fn send_signed_eip1559_tx(
+        &self,
+        signer: &ExecutionSigner,
+        to: TxKind,
+        value: U256,
+        input: AlloyBytes,
+        gas_limit: u64,
+    ) -> Result<TransactionReceipt, ForkProofError> {
+        let header = self.latest_header().await?;
+        let nonce = self
+            .erpc
+            .get_transaction_count_pinned(&header, signer.address())
+            .await?;
+
+        let fee_floor = header.base_fee_per_gas.saturating_mul(2).max(2_000_000_000);
+        let tx = TxEip1559 {
+            chain_id: self.chain.chain_id().0,
+            nonce,
+            gas_limit,
+            max_fee_per_gas: fee_floor,
+            max_priority_fee_per_gas: fee_floor,
+            to,
+            value,
+            access_list: AccessList::default(),
+            input,
+        };
+        let signed_tx = sign_eoa_tx_to_raw_rlp(signer, &tx)?;
+        let raw_param = AlloyBytes::from(signed_tx.raw_eip2718);
+        let tx_hash: B256 = self
+            .raw_rpc
+            .request("eth_sendRawTransaction", (raw_param,))
+            .await
+            .map_err(|e| ForkProofError::AnvilProcess {
+                detail: format!("eth_sendRawTransaction failed: {e}"),
+            })?;
+        if tx_hash != signed_tx.tx_hash {
+            return Err(ForkProofError::AssertionFailed {
+                detail: format!(
+                    "anvil returned tx_hash {tx_hash} != signed hash {}",
+                    signed_tx.tx_hash
+                ),
+            });
+        }
+        self.wait_for_receipt(tx_hash, Duration::from_secs(15))
+            .await
+    }
+
+    /// Deploys a contract via a real signed EIP-1559 `CREATE` transaction from `deployer` and
+    /// verifies its deployed on-chain runtime bytecode `keccak256`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError`] if deployment reverts, returns no address, or yields empty code.
+    pub async fn deploy_contract_signed(
+        &self,
+        deployer: &ExecutionSigner,
+        contract_name: &'static str,
+        initcode: AlloyBytes,
+        gas_limit: u64,
+    ) -> Result<(Address, B256), ForkProofError> {
+        let receipt = self
+            .send_signed_eip1559_tx(deployer, TxKind::Create, U256::ZERO, initcode, gas_limit)
+            .await?;
+        if !receipt.status() {
+            return Err(ForkProofError::DeployFailed {
+                contract: contract_name,
+                detail: format!("CREATE tx {} reverted on anvil", receipt.transaction_hash),
+            });
+        }
+        let deployed_addr =
+            receipt
+                .contract_address
+                .ok_or_else(|| ForkProofError::DeployFailed {
+                    contract: contract_name,
+                    detail: String::from("deployment receipt missing contract_address"),
+                })?;
+
+        let header = self.latest_header().await?;
+        let runtime_code = self
+            .erpc
+            .get_code_pinned_uncached(&header, deployed_addr)
+            .await?;
+        if runtime_code.is_empty() {
+            return Err(ForkProofError::DeployFailed {
+                contract: contract_name,
+                detail: format!("deployed contract at {deployed_addr} has empty runtime bytecode"),
+            });
+        }
+        let codehash = keccak256(runtime_code.as_ref());
+        Ok((deployed_addr, codehash))
+    }
+
+    /// Deploys the complete deterministic proof suite (`HpmPostConditionGuard`, `Multicall3`,
+    /// `WETH9`, and `ERC-4626` vault over `WETH9`) via real signed EIP-1559 deployment
+    /// transactions from a freshly funded deployer EOA.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError`] if any deployment fails or `HpmPostConditionGuard` runtime
+    /// codehash deviates from [`CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH`].
+    pub async fn deploy_proof_suite(
+        &self,
+        workspace_root: &Path,
+    ) -> Result<DeployedProofSuite, ForkProofError> {
+        let deployer = self
+            .create_funded_eoa(U256::from(2_000_000_000_000_000_000u128))
+            .await?;
+
+        let guard_initcode = load_guard_creation_bytecode(workspace_root)?;
+        let (guard, guard_codehash) = self
+            .deploy_contract_signed(
+                &deployer,
+                "HpmPostConditionGuard",
+                guard_initcode,
+                3_000_000,
+            )
+            .await?;
+        if guard_codehash != CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH {
+            return Err(ForkProofError::AssertionFailed {
+                detail: format!(
+                    "deployed HpmPostConditionGuard codehash {guard_codehash} != canonical {CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH}"
+                ),
+            });
+        }
+
+        let mc3_initcode = AlloyBytes::from(decode_hex_bytecode(MULTICALL3_CREATION_HEX)?);
+        let (multicall3, multicall3_codehash) = self
+            .deploy_contract_signed(&deployer, "Multicall3", mc3_initcode, 2_000_000)
+            .await?;
+
+        let weth_initcode = AlloyBytes::from(decode_hex_bytecode(WETH9_CREATION_HEX)?);
+        let (weth, weth_codehash) = self
+            .deploy_contract_signed(&deployer, "WETH9", weth_initcode, 2_000_000)
+            .await?;
+
+        let vault_initcode = build_erc4626_vault_initcode(weth)?;
+        let (vault, vault_codehash) = self
+            .deploy_contract_signed(&deployer, "ProofErc4626Vault", vault_initcode, 3_000_000)
+            .await?;
+
+        Ok(DeployedProofSuite {
+            guard,
+            guard_codehash,
+            multicall3,
+            multicall3_codehash,
+            weth,
+            weth_codehash,
+            vault,
+            vault_codehash,
+        })
+    }
+
+    /// Fetches a confirmed [`TransactionReceipt`] via `eth_getTransactionReceipt`, polling up to
+    /// `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError::Timeout`] if no receipt appears within `timeout`.
+    pub async fn wait_for_receipt(
+        &self,
+        tx_hash: B256,
+        timeout: Duration,
+    ) -> Result<TransactionReceipt, ForkProofError> {
+        let start = Instant::now();
+        loop {
+            let maybe: Option<TransactionReceipt> = self
+                .raw_rpc
+                .request("eth_getTransactionReceipt", (tx_hash,))
+                .await
+                .map_err(|e| ForkProofError::AnvilProcess {
+                    detail: format!("eth_getTransactionReceipt failed: {e}"),
+                })?;
+            if let Some(receipt) = maybe {
+                return Ok(receipt);
+            }
+            if start.elapsed() >= timeout {
+                return Err(ForkProofError::Timeout {
+                    detail: format!("timed out waiting for receipt of tx {tx_hash}"),
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Queries an ERC-20 `balanceOf(account)` pinned strictly to `header`'s EIP-1898 `block_hash`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError`] if `eth_call` or ABI decoding fails.
+    pub async fn query_erc20_balance(
+        &self,
+        header: &SnapshotHeader,
+        token: Address,
+        account: Address,
+    ) -> Result<U256, ForkProofError> {
+        let calldata = balanceOfCall { account }.abi_encode();
+        let ret = self
+            .erpc
+            .eth_call_pinned(header, token, bytes::Bytes::from(calldata))
+            .await?;
+        let decoded = balanceOfCall::abi_decode_returns(ret.as_ref()).map_err(|e| {
+            ForkProofError::AssertionFailed {
+                detail: format!("failed decoding balanceOf({account}) on {token}: {e}"),
+            }
+        })?;
+        Ok(decoded)
+    }
+
+    /// Queries an ERC-20 `allowance(owner, spender)` pinned strictly to `header`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError`] if `eth_call` or ABI decoding fails.
+    pub async fn query_erc20_allowance(
+        &self,
+        header: &SnapshotHeader,
+        token: Address,
+        owner: Address,
+        spender: Address,
+    ) -> Result<U256, ForkProofError> {
+        let calldata = allowanceCall { owner, spender }.abi_encode();
+        let ret = self
+            .erpc
+            .eth_call_pinned(header, token, bytes::Bytes::from(calldata))
+            .await?;
+        let decoded = allowanceCall::abi_decode_returns(ret.as_ref()).map_err(|e| {
+            ForkProofError::AssertionFailed {
+                detail: format!("failed decoding allowance({owner}, {spender}) on {token}: {e}"),
+            }
+        })?;
+        Ok(decoded)
+    }
+
+    /// Builds an [`HpmRuntime`] configured against this ephemeral Anvil node, workspace
+    /// `ContractRegistry`, and durable `redb` `Broadcaster` in `journal_path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError`] if registry loading, runtime config, or broadcaster creation
+    /// fails.
+    pub fn build_runtime(
+        &self,
+        workspace_root: &Path,
+        journal_path: &Path,
+    ) -> Result<HpmRuntime, ForkProofError> {
+        let registry = Arc::new(ContractRegistry::load_from_dir(
+            &workspace_root.join("contracts"),
+        )?);
+        let base_currency = AssetId::native(self.chain);
+        let mut config = RuntimeConfig::strict_defaults(base_currency)?;
+        config.mandate = build_authorised_proof_mandate(self.chain)?;
+        config.lowering_policy.erc20_return_policy =
+            SafeErc20ReturnPolicy::RecordManifestForPostVerification;
+
+        let journal = ExecutionJournal::open(journal_path)?;
+        let broadcaster = Arc::new(Broadcaster::new(self.build_erpc_client()?, journal)?);
+
+        Ok(HpmRuntime::new(config, registry)
+            .with_erpc(self.erpc())
+            .with_broadcaster(broadcaster))
+    }
+
+    async fn wait_until_ready(&self, timeout: Duration) -> Result<(), ForkProofError> {
+        let start = Instant::now();
+        loop {
+            if self
+                .erpc
+                .fetch_snapshot_header(self.chain, BlockNumberOrTag::Latest)
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            if start.elapsed() >= timeout {
+                return Err(ForkProofError::Timeout {
+                    detail: format!(
+                        "ephemeral anvil at {} did not respond within {:?}",
+                        self.rpc_url, timeout
+                    ),
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// Builds a deterministic authorized [`RiskMandate`] for real-EOA fork proofs.
+///
+/// # Errors
+///
+/// Returns [`ForkProofError::Domain`] if parameter bounds fail validation.
+pub fn build_authorised_proof_mandate(chain: Chain) -> Result<RiskMandate, ForkProofError> {
+    let mut chains = BTreeSet::new();
+    chains.insert(chain);
+    let mut protocols = BTreeSet::new();
+    protocols.insert(ProtocolId::Weth);
+    protocols.insert(ProtocolId::UniswapV3);
+    protocols.insert(ProtocolId::AerodromeSlipstream);
+    let health = HealthBand::new(18_000, 2_000, 13_000, BorrowAuthority::Forbidden)?;
+    Ok(RiskMandate {
+        name: String::from("hpm-fork-proof-mandate"),
+        chains,
+        protocols,
+        max_slippage_bps: Bps::new(100)?,
+        max_drain_bps: Bps::new(150)?,
+        health,
+        mode: MandateMode::Authorised,
+        raw_calldata: RawCalldataPolicy::Disallowed,
+        metamorphic: MetamorphicPolicy::RejectSelfDestruct,
+    })
+}
+
+/// Builds a zero-L1-fee [`BaseL1FeeConfig`] matching local non-OP-Stack `anvil --chain-id 8453`
+/// gas accounting for exact 0-wei ETH parity while running genuine `BaseEvm` / Beryl rules.
+#[must_use]
+pub fn zero_l1_fee_base_config(block_number: u64) -> BaseL1FeeConfig {
+    BaseL1FeeConfig::explicit(L1BlockInfo {
+        l2_block: Some(U256::from(block_number)),
+        l1_base_fee: U256::ZERO,
+        l1_fee_overhead: None,
+        l1_base_fee_scalar: U256::ZERO,
+        l1_blob_base_fee: Some(U256::ZERO),
+        l1_blob_base_fee_scalar: Some(U256::ZERO),
+        operator_fee_scalar: Some(U256::ZERO),
+        operator_fee_constant: Some(U256::ZERO),
+        da_footprint_gas_scalar: Some(0),
+        empty_ecotone_scalars: false,
+        tx_l1_cost: None,
+    })
+}
+
+/// Resolves the workspace root directory from `CARGO_MANIFEST_DIR`.
+#[must_use]
+pub fn workspace_root_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// Executes a real signed fresh-EOA WETH9 wrap + `HpmPostConditionGuard` verification proof on a
+/// live Mainnet or Base RPC fork (`--fork-url`, ZERO impersonation / ZERO cheatcodes!).
+///
+/// Steps:
+/// 1. Spawns ephemeral `anvil --fork-url <fork_url> --chain-id <chain_id>` (NO impersonation flags).
+/// 2. Funds a freshly generated local EOA via a real signed EIP-1559 ETH transfer from genesis #0.
+/// 3. Deploys real compiled `HpmPostConditionGuard.sol` via a real signed EIP-1559 deployment tx.
+/// 4. Lowers & simulates a `Multicall3.aggregate3Value` bundle wrapping `wrap_amount_wei` into
+///    canonical WETH9 + transferring WETH9 to the fresh EOA + asserting terminal
+///    `HpmPostConditionGuard.assertPostConditions` in local REVM 42 over live `ErpcForkDb`.
+/// 5. Broadcasts strictly through `HpmRuntime::execute_approved` (`hpm-exec::Broadcaster`) and
+///    verifies receipt `status == 1` and exact 0-wei WETH balance parity on the live fork!
+///
+/// # Errors
+///
+/// Returns [`ForkProofError`] if Anvil fork startup, RPC calls, simulation, broadcast, or parity
+/// checks fail.
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end live fork proof sequentially orchestrating spawn, deploy, lower, REVM sim, broadcast, and parity check"
+)]
+pub async fn run_live_rpc_fork_proof(
+    chain: Chain,
+    fork_url: String,
+    wrap_amount_wei: U256,
+) -> Result<LiveForkProofReport, ForkProofError> {
+    let weth_address = match chain {
+        Chain::EthereumMainnet => CANONICAL_MAINNET_WETH9,
+        Chain::Base => CANONICAL_BASE_WETH9,
+        other => {
+            return Err(ForkProofError::AssertionFailed {
+                detail: format!("live fork proof only supports Mainnet/Base, got {other}"),
+            });
+        }
+    };
+
+    let harness =
+        EphemeralAnvilHarness::spawn(AnvilLaunchConfig::live_fork(chain, fork_url)).await?;
+    let ws_root = workspace_root_dir();
+    let tmp = TempDir::new().map_err(|e| ForkProofError::AnvilProcess {
+        detail: format!("failed creating temp journal dir: {e}"),
+    })?;
+    let runtime = harness.build_runtime(&ws_root, &tmp.path().join("live_fork_exec.redb"))?;
+
+    // Fund a freshly generated EOA via real signed EIP-1559 ETH transfer (ZERO impersonation!).
+    let funding_wei = wrap_amount_wei
+        .checked_add(U256::from(1_000_000_000_000_000_000u128))
+        .ok_or_else(|| ForkProofError::AssertionFailed {
+            detail: String::from("funding amount overflow"),
+        })?;
+    let user_signer = harness.create_funded_eoa(funding_wei).await?;
+    let user_eoa = user_signer.address();
+
+    // Deploy real compiled HpmPostConditionGuard.sol onto the live fork via real signed CREATE tx.
+    let deployer = harness
+        .create_funded_eoa(U256::from(500_000_000_000_000_000u128))
+        .await?;
+    let guard_initcode = load_guard_creation_bytecode(&ws_root)?;
+    let (guard_address, guard_codehash) = harness
+        .deploy_contract_signed(
+            &deployer,
+            "HpmPostConditionGuard",
+            guard_initcode,
+            3_000_000,
+        )
+        .await?;
+
+    let pre_header = harness.latest_header().await?;
+    let weth_code = harness
+        .erpc()
+        .get_code_pinned_uncached(&pre_header, weth_address)
+        .await?;
+    let mc3_code = harness
+        .erpc()
+        .get_code_pinned_uncached(&pre_header, CANONICAL_MULTICALL3)
+        .await?;
+    let weth_codehash = keccak256(weth_code.as_ref());
+    let mc3_codehash = keccak256(mc3_code.as_ref());
+    let user_nonce = harness
+        .erpc()
+        .get_transaction_count_pinned(&pre_header, user_eoa)
+        .await?;
+
+    let gas_price = pre_header
+        .base_fee_per_gas
+        .saturating_mul(2)
+        .max(2_000_000_000);
+    let expires_at = pre_header.timestamp.saturating_add(600);
+
+    let guard_bundle = PostConditionBundle {
+        deadline: U256::from(expires_at),
+        codeChecks: vec![
+            CodehashCheck {
+                target: weth_address,
+                expectedHash: weth_codehash,
+            },
+            CodehashCheck {
+                target: guard_address,
+                expectedHash: guard_codehash,
+            },
+        ],
+        balanceFloors: vec![BalanceFloorCheck {
+            token: weth_address,
+            account: user_eoa,
+            minPostBal: wrap_amount_wei,
+        }],
+        ..PostConditionBundle::default()
+    };
+
+    let mut verified_codehashes = BTreeMap::new();
+    verified_codehashes.insert(CANONICAL_MULTICALL3, mc3_codehash);
+    verified_codehashes.insert(weth_address, weth_codehash);
+    verified_codehashes.insert(guard_address, guard_codehash);
+
+    let lowering_req = LoweringRequest {
+        bundle_id: 1,
+        program_id: hpm_domain::ProgramId(B256::repeat_byte(0xF1)),
+        wave: 0,
+        required_boundaries: Vec::new(),
+        chain,
+        target: ExecutionTarget::Multicall3,
+        sender: user_eoa,
+        executor: CANONICAL_MULTICALL3,
+        target_address: CANONICAL_MULTICALL3,
+        native_value: wrap_amount_wei,
+        nonce: user_nonce,
+        max_fee_per_gas: gas_price,
+        max_priority_fee_per_gas: gas_price,
+        gas_limit: 500_000,
+        block_ref: pre_header.to_block_ref(),
+        verified_codehashes,
+        verified_impl_codehashes: BTreeMap::new(),
+        sealed_code_pins: vec![
+            SealedCodePin {
+                address: CANONICAL_MULTICALL3,
+                expected_runtime_codehash: mc3_codehash,
+                invoked_selectors: Vec::new(),
+                proxy: SealedProxyExpectation::None,
+            },
+            SealedCodePin {
+                address: weth_address,
+                expected_runtime_codehash: weth_codehash,
+                invoked_selectors: vec![deposit_0Call::SELECTOR, transferCall::SELECTOR],
+                proxy: SealedProxyExpectation::None,
+            },
+            SealedCodePin {
+                address: guard_address,
+                expected_runtime_codehash: guard_codehash,
+                invoked_selectors: Vec::new(),
+                proxy: SealedProxyExpectation::None,
+            },
+        ],
+        mandate_hash: runtime.config().mandate.canonical_hash(),
+        expires_at_unix_secs: expires_at,
+        atomicity: AtomicityRequirement::AtomicSingleTx,
+        calls: vec![
+            LoweringCall {
+                target: weth_address,
+                selector: Some(deposit_0Call::SELECTOR),
+                raw_calldata_override: None,
+                call_kind: CallKind::CallWithValue,
+                native_value: wrap_amount_wei,
+                args: Vec::new(),
+                return_mode: ReturnCaptureMode::Discard,
+                caller_context: CallerContextRequirement::ContextAgnostic,
+                failure_mode: CallFailureMode::MustSucceed,
+            },
+            LoweringCall {
+                target: weth_address,
+                selector: Some(transferCall::SELECTOR),
+                raw_calldata_override: None,
+                call_kind: CallKind::Call,
+                native_value: U256::ZERO,
+                args: vec![
+                    hpm_lowering::CallArg::pinned_address(
+                        user_eoa,
+                        hpm_lowering::CallArgRole::Recipient,
+                    ),
+                    hpm_lowering::CallArg::u256(
+                        wrap_amount_wei,
+                        hpm_lowering::CallArgRole::BoundedAmount,
+                        hpm_lowering::ArgMutability::Pinned,
+                    ),
+                ],
+                return_mode: ReturnCaptureMode::Discard,
+                caller_context: CallerContextRequirement::ContextAgnostic,
+                failure_mode: CallFailureMode::MustSucceed,
+            },
+        ],
+        post_condition_guard: Some(build_post_condition_guard_spec(
+            guard_address,
+            &guard_bundle,
+        )),
+        makina: None,
+    };
+
+    let base_currency = AssetId::native(chain);
+    let mut asset_prices = BTreeMap::new();
+    asset_prices.insert(base_currency, AssetBasePrice::one());
+    asset_prices.insert(AssetId::erc20(chain, weth_address), AssetBasePrice::one());
+
+    let mut allowed_recipients = BTreeSet::new();
+    allowed_recipients.insert(weth_address);
+    allowed_recipients.insert(user_eoa);
+
+    let fork_db = runtime.build_live_fork_db(pre_header)?;
+    let l1_cfg = match chain {
+        Chain::EthereumMainnet => BaseL1FeeConfig::LoadFromPredeploy,
+        _ => zero_l1_fee_base_config(pre_header.block_number.saturating_add(1)),
+    };
+
+    let sim_out = runtime.lower_and_simulate(LowerAndSimulateRequest {
+        lowering_request: &lowering_req,
+        lowering_policy: None,
+        backend: fork_db,
+        sim_context: SimulationContextInput {
+            plan_id: hpm_domain::PlanId(B256::repeat_byte(0xF2)),
+            header: pre_header,
+            block_mode: SimulationBlockMode::HypotheticalChildBlock {
+                next_block_number: pre_header.block_number.saturating_add(1),
+                next_timestamp: pre_header.timestamp.saturating_add(1),
+                next_base_fee: None,
+            },
+            beneficiary: Address::ZERO,
+            prevrandao: pre_header
+                .prevrandao
+                .filter(|p| !p.is_zero())
+                .unwrap_or_else(|| B256::repeat_byte(0x42)),
+            base_l1_fee_config: l1_cfg,
+            mandate: None,
+            base_currency: Some(base_currency),
+            postcondition_enforcement: Some(PostConditionEnforcement::MandatoryForStateChanging),
+            registry_enforcement: Some(RegistryEnforcement::RequireManifestForCertification),
+            contract_checks: Vec::new(),
+            tracked_balances: vec![TrackedBalanceQuery {
+                account: user_eoa,
+                token: weth_address,
+            }],
+            tracked_allowances: Vec::new(),
+            allowed_spenders: BTreeSet::new(),
+            allowed_recipients,
+            managed_accounts: BTreeSet::new(),
+            void_return_erc20_allowlist: BTreeSet::new(),
+            expected_safe_module: None,
+            asset_prices,
+            realizable_unwind_override_base: None,
+            health_readings: Vec::new(),
+            health_probes: Vec::new(),
+            expected_outputs: Vec::new(),
+            max_call_frames: None,
+        },
+        accounting: None,
+        plan_output: None,
+        expected_approval_digest: None,
+        now_unix_secs: pre_header.timestamp.saturating_add(2),
+    })?;
+
+    let cert = sim_out
+        .simulation
+        .report
+        .certificate
+        .as_ref()
+        .ok_or_else(|| ForkProofError::AssertionFailed {
+            detail: format!(
+                "live fork REVM simulation did not certify bundle: alerts={:?} revert={:?}",
+                sim_out.simulation.report.risk_alerts, sim_out.simulation.report.revert_reason
+            ),
+        })?;
+
+    let broadcast = runtime
+        .execute_approved(ExecuteApprovedRequest {
+            bundle: &sim_out.sealed.bundle,
+            certificate: Some(cert),
+            grant: ApprovalGrant {
+                execution_id: sim_out.sealed.execution_id,
+                expected_approval_digest: sim_out.simulation.report.approval_digest,
+                now_unix_secs: pre_header.timestamp.saturating_add(2),
+                mode: ExecutionMode::LiveBroadcast,
+            },
+            boundary_envelopes: &[],
+            signing: ExecutionSigningInput::Signer(&user_signer),
+        })
+        .await?;
+
+    let tx_hash = broadcast
+        .transactions
+        .first()
+        .ok_or_else(|| ForkProofError::AssertionFailed {
+            detail: String::from("broadcast receipt missing transaction"),
+        })?
+        .tx_hash;
+    let receipt = harness
+        .wait_for_receipt(tx_hash, Duration::from_secs(20))
+        .await?;
+    if !receipt.status() {
+        return Err(ForkProofError::AssertionFailed {
+            detail: format!("live fork guarded WETH9 wrap tx {tx_hash} reverted"),
+        });
+    }
+
+    let recon = runtime
+        .reconcile_execution(
+            sim_out.sealed.execution_id,
+            0,
+            pre_header.timestamp.saturating_add(5),
+        )
+        .await?;
+    let confirmed_block_number = match recon {
+        ReconciliationOutcome::Confirmed {
+            block_number,
+            evm_succeeded: true,
+            ..
+        } => block_number,
+        other => {
+            return Err(ForkProofError::AssertionFailed {
+                detail: format!("unexpected live fork reconciliation outcome: {other:?}"),
+            });
+        }
+    };
+
+    let post_header = harness.latest_header().await?;
+    let post_weth = harness
+        .query_erc20_balance(&post_header, weth_address, user_eoa)
+        .await?;
+    if post_weth != wrap_amount_wei {
+        return Err(ForkProofError::AssertionFailed {
+            detail: format!(
+                "live fork WETH9 balance parity mismatch: expected {wrap_amount_wei}, actual {post_weth}"
+            ),
+        });
+    }
+
+    Ok(LiveForkProofReport {
+        chain,
+        pre_block_number: pre_header.block_number,
+        fresh_eoa: user_eoa,
+        guard_address,
+        weth_address,
+        wrap_tx_hash: tx_hash,
+        confirmed_block_number,
+        post_weth_balance: post_weth,
+        revm_gas_used: sim_out.simulation.report.gas_breakdown.tx_gas_used,
+        anvil_gas_used: receipt.gas_used,
+    })
+}
+
+fn reserve_loopback_port() -> Result<u16, ForkProofError> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| ForkProofError::AnvilProcess {
+        detail: format!("failed binding ephemeral loopback port: {e}"),
+    })?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| ForkProofError::AnvilProcess {
+            detail: format!("failed reading ephemeral port: {e}"),
+        })?
+        .port();
+    drop(listener);
+    Ok(port)
+}
