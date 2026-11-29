@@ -2366,6 +2366,9 @@ fn extract_v2_swap_leg(
     }
 }
 
+/// Builds Curve `TokenExchange`/`TokenExchangeUnderlying` swap evidence strictly for direct
+/// `buyer == owner` pool swaps (`out_cp == emitter` and `in_cp == emitter`, zero router/alt
+/// wildcards!) because Curve's event omits `_receiver` (`R5-M4`).
 fn build_curve_swap_evidence(
     owner: Address,
     emitter: Address,
@@ -2375,21 +2378,21 @@ fn build_curve_swap_evidence(
     amount_in: U256,
     amount_out: U256,
 ) -> Option<DexSwapEvidence> {
-    if amount_in.is_zero() || amount_out.is_zero() || token_in == token_out {
+    if buyer != Some(owner)
+        || amount_in.is_zero()
+        || amount_out.is_zero()
+        || token_in == Address::ZERO
+        || token_out == Address::ZERO
+        || token_in == token_out
+    {
         return None;
     }
-    let (out_cp_primary, out_cp_alt, in_cp_primary, in_cp_alt) = if buyer == Some(owner) {
-        (emitter, None, emitter, None)
-    } else {
-        let router = buyer.filter(|&b| b != owner && b != emitter)?;
-        (router, Some(emitter), router, Some(emitter))
-    };
     Some(DexSwapEvidence {
         emitter,
-        out_cp_primary,
-        out_cp_alt,
-        in_cp_primary,
-        in_cp_alt,
+        out_cp_primary: emitter,
+        out_cp_alt: None,
+        in_cp_primary: emitter,
+        in_cp_alt: None,
         token_in,
         token_out,
         amount_in,
