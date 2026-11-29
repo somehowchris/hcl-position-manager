@@ -4706,6 +4706,10 @@ fn r2b2_verify_report_matches_certificate_rejects_delta_or_gas_tampering() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end R3-B2 / R4-B1 / R5-B1 wave spend attestation and unobserved-custody regression suite"
+)]
 fn r3b2_certify_wave_spend_attestation_authenticates_revm_debit_and_rejects_tampering() {
     let mandate = default_mandate(500);
     let hdr = mainnet_header();
@@ -4774,6 +4778,111 @@ fn r3b2_certify_wave_spend_attestation_authenticates_revm_debit_and_rejects_tamp
         .certify_wave_spend_for_recipient(&bundle, AssetId::native(Chain::Base), SENDER)
         .expect_err("wrong target_asset chain MUST fail certify_wave_spend_for_recipient");
     assert!(matches!(err_chain, SimError::ContextMismatch(_)));
+
+    // R5-B1 (Native): Distinct custody_account (`SAFE_PROXY != SENDER`) NOT observed in REVM
+    // `token_deltas` MUST fail closed even though `SENDER` has a positive native debit!
+    let err_unobserved_native = out
+        .certify_wave_spend_for_recipient(
+            &bundle,
+            AssetId::native(Chain::EthereumMainnet),
+            SAFE_PROXY,
+        )
+        .expect_err("R5-B1: unobserved distinct custody_account MUST fail closed (native)");
+    assert!(
+        matches!(err_unobserved_native, SimError::ContextMismatch(ref msg) if msg.contains("R5-B1")),
+        "expected R5-B1 unobserved custody error, got {err_unobserved_native:?}"
+    );
+
+    // R5-B1 (ERC-20): Distinct custody_account omitted from `tracked_balances` MUST fail closed
+    // even when `SENDER` has a positive ERC-20 debit; once observed in `tracked_balances` (even
+    // with zero change on `SAFE_PROXY`), certification succeeds cleanly!
+    let erc20_code = common::decode_bytecode(common::MOCK_ERC20_HEX);
+    let token_asset = AssetId::erc20(Chain::EthereumMainnet, TOKEN);
+    let erc20_debit = U256::from(2_000u64);
+    let mut erc20_snap = OfflineWitnessSnapshot::pinned_to(hdr);
+    erc20_snap.insert_eoa(SENDER, U256::from(100_000_000_000_000_000_000u128), 0);
+    erc20_snap.insert_empty_account(SAFE_PROXY);
+    erc20_snap.insert_empty_account(RECEIVER);
+    erc20_snap.insert_empty_account(COINBASE);
+    erc20_snap.insert_contract(TOKEN, &erc20_code, U256::ZERO, 1);
+    erc20_snap.insert_storage(
+        TOKEN,
+        mapping_slot_address(SENDER, 0),
+        U256::from(10_000u64),
+    );
+    let erc20_bundle = build_raw_bundle(
+        &hdr,
+        &default_mandate(500),
+        vec![RawCallTx {
+            to: TOKEN,
+            value: U256::ZERO,
+            call_data: Bytes::from(
+                transferWithTaxCall {
+                    from: SENDER,
+                    to: RECEIVER,
+                    amount: erc20_debit,
+                    taxBps: U256::ZERO,
+                }
+                .abi_encode(),
+            ),
+        }],
+        150_000,
+        5_000_000_000,
+        1_000_000_000,
+    );
+    let build_erc20_req = |track_safe_proxy: bool| {
+        let mut r = default_sim_request(
+            0xC8,
+            hdr,
+            default_mandate(500),
+            AssetId::native(Chain::EthereumMainnet),
+        );
+        r.allowed_recipients.insert(RECEIVER);
+        r.allowed_recipients.insert(TOKEN);
+        r.tracked_balances.push(TrackedBalanceQuery {
+            account: SENDER,
+            token: TOKEN,
+        });
+        if track_safe_proxy {
+            r.tracked_balances.push(TrackedBalanceQuery {
+                account: SAFE_PROXY,
+                token: TOKEN,
+            });
+        }
+        r.asset_prices.insert(
+            AssetId::native(Chain::EthereumMainnet),
+            AssetBasePrice::one(),
+        );
+        r.asset_prices.insert(token_asset, AssetBasePrice::one());
+        r
+    };
+
+    let out_untracked_rcpt = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        erc20_snap.clone(),
+        WitnessMissPolicy::FailClosed,
+    )))
+    .simulate_bundle(&erc20_bundle, &build_erc20_req(false))
+    .expect("simulate ERC-20 without tracking SAFE_PROXY");
+    assert!(out_untracked_rcpt.report.certificate.is_some());
+    let err_unobserved_erc20 = out_untracked_rcpt
+        .certify_wave_spend_for_recipient(&erc20_bundle, token_asset, SAFE_PROXY)
+        .expect_err("R5-B1: unobserved distinct custody_account MUST fail closed (ERC-20)");
+    assert!(
+        matches!(err_unobserved_erc20, SimError::ContextMismatch(ref msg) if msg.contains("R5-B1")),
+        "expected R5-B1 unobserved ERC-20 custody error, got {err_unobserved_erc20:?}"
+    );
+
+    let out_tracked_rcpt = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        erc20_snap,
+        WitnessMissPolicy::FailClosed,
+    )))
+    .simulate_bundle(&erc20_bundle, &build_erc20_req(true))
+    .expect("simulate ERC-20 with SAFE_PROXY explicitly tracked");
+    let att_tracked = out_tracked_rcpt
+        .certify_wave_spend_for_recipient(&erc20_bundle, token_asset, SAFE_PROXY)
+        .expect("R5-B1: explicitly tracked zero-delta custody_account certifies cleanly");
+    assert_eq!(att_tracked.attested_custody_account(), SAFE_PROXY);
+    assert_eq!(att_tracked.certified_debit_amount(), erc20_debit);
 }
 
 #[test]
@@ -5082,8 +5191,9 @@ fn r3m7_simulate_and_compare_verified_external_quote_revm_tests() {
         });
     assert!(matches!(err_multi, Err(SimError::ContextMismatch(_))));
 
-    // R4-M4: Side call to an arbitrary non-canonical "fake guard" contract inside a Multicall3
-    // wrapper MUST fail closed (zero caller-selected guard exemption!).
+    // R4-M4 / R5-m1: Valid 2-call Multicall3 bundle passing `validate_sealed_invariants()` and
+    // executing BOTH the quoted swap AND a non-canonical "fake guard" contract inside REVM MUST
+    // fail closed directly inside `verify_single_quote_call_frames` (zero caller guard exemption!).
     let mut fake_guard_cd = Vec::with_capacity(68);
     fake_guard_cd.extend_from_slice(&set_bal_sel);
     fake_guard_cd.extend_from_slice(&[0u8; 12]);
@@ -5098,17 +5208,37 @@ fn r3m7_simulate_and_compare_verified_external_quote_revm_tests() {
     side_snap.insert_contract(PROXY_ADDR, &mc3_side_call_code, U256::ZERO, 1);
     side_snap.insert_contract(TOKEN, &payable_erc20_bytes, U256::ZERO, 1);
     side_snap.insert_contract(BEACON_ADDR, &noop_side_contract, U256::ZERO, 1);
+    let fake_guard_calldata = Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]);
+    let side_calls = vec![
+        Multicall3Call {
+            target: TOKEN,
+            allow_failure: false,
+            value: amount_in,
+            call_data: Bytes::from(fake_guard_cd.clone()),
+        },
+        Multicall3Call {
+            target: BEACON_ADDR,
+            allow_failure: false,
+            value: U256::ZERO,
+            call_data: fake_guard_calldata,
+        },
+    ];
+    let side_sealed_data = encode_mc3_calls_for_test(&side_calls);
     let mut side_bundle =
         build_multicall3_test_bundle(&hdr, &mandate, PROXY_ADDR, TOKEN, amount_in);
     side_bundle.executor = PROXY_ADDR;
-    side_bundle.postcondition_commitment = Some(PostConditionCommitment {
-        guard_address: BEACON_ADDR,
-        mandatory_guard_call_index: 1,
-        checks_digest: B256::repeat_byte(0x77),
-        min_output_check_count: 1,
-        health_check_count: 0,
-        codehash_pin_count: 0,
-    });
+    side_bundle.gas_limit = 300_000;
+    side_bundle.transactions = vec![SealedTxEnvelope {
+        to: PROXY_ADDR,
+        value: amount_in,
+        nonce: 0,
+        data: side_sealed_data,
+    }];
+    side_bundle.payload = LoweredPayload::Multicall3 { calls: side_calls };
+    side_bundle.postcondition_commitment = None;
+    side_bundle.validate_sealed_invariants().expect(
+        "R5-m1: 2-call Multicall3 bundle must pass sealed invariants so REVM executes both calls",
+    );
     let mut side_sim_req = default_sim_request(0xC4, hdr, mandate, token_in);
     side_sim_req.allowed_recipients.insert(SENDER);
     side_sim_req.allowed_recipients.insert(TOKEN);
@@ -5124,6 +5254,31 @@ fn r3m7_simulate_and_compare_verified_external_quote_revm_tests() {
     side_sim_req
         .asset_prices
         .insert(token_out, AssetBasePrice::one());
+
+    // First prove REVM itself executes BOTH depth-1 calls and issues a valid SimulationCertificate,
+    // guaranteeing that `simulate_verified_external_quote` reaches `verify_single_quote_call_frames`!
+    let raw_side_sim = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        side_snap.clone(),
+        WitnessMissPolicy::AllowEmptyAccountLookup,
+    )))
+    .simulate_bundle(&side_bundle, &side_sim_req)
+    .expect("raw 2-call Multicall3 simulation");
+    assert!(
+        raw_side_sim.report.certificate.is_some(),
+        "R5-m1: raw 2-call Multicall3 bundle must reach SimulationCertificate; alerts={:?} revert={:?}",
+        raw_side_sim.report.risk_alerts,
+        raw_side_sim.report.revert_reason
+    );
+    assert_eq!(
+        raw_side_sim
+            .call_frames
+            .iter()
+            .filter(|f| f.depth == 1)
+            .count(),
+        2,
+        "R5-m1: REVM must execute both depth-1 calls"
+    );
+
     let err_side =
         hpm_sim::simulate_verified_external_quote(hpm_sim::VerifiedExternalQuoteRequest {
             bundle: &side_bundle,
@@ -5141,7 +5296,7 @@ fn r3m7_simulate_and_compare_verified_external_quote_revm_tests() {
             expected_input_amount: amount_in,
         });
     assert!(
-        matches!(err_side, Err(SimError::ContextMismatch(_))),
-        "R4-M4: arbitrary non-canonical side call / fake guard MUST fail closed, got {err_side:?}"
+        matches!(err_side, Err(SimError::ContextMismatch(ref msg)) if msg.contains("unattributed side call")),
+        "R4-M4 / R5-m1: non-canonical side call executed in REVM MUST fail closed inside verify_single_quote_call_frames, got {err_side:?}"
     );
 }
