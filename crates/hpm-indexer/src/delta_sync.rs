@@ -22,8 +22,9 @@ use bytes::Bytes;
 use hashbrown::HashMap;
 use hpm_domain::Chain;
 use hpm_pool_state::{
-    B256Bytes, BlockHeaderRecord, ClmmDelta, ClmmSoA, JournalGeneration, PoolKindTag, PoolSnapshot,
-    ReversibleBlockDelta, U256Bytes, UniV2Delta, VaultPauseState, apply_forward_delta,
+    AuxDeltaPresencePolicy, B256Bytes, BlockHeaderRecord, ClmmDelta, ClmmSoA, JournalGeneration,
+    PoolKindTag, PoolSnapshot, ReversibleBlockDelta, TickWordCoverage, U256Bytes, UniV2Delta,
+    VaultPauseState, apply_forward_delta,
 };
 use hpm_protocols::abi::{
     erc20 as erc20_abi, erc4626 as erc4626_abi, pendle as pendle_abi, solidly_v2 as solidly_v2_abi,
@@ -177,7 +178,11 @@ impl<'a> DeltaSyncEngine<'a> {
         chain: Chain,
         target_block: u64,
     ) -> Result<DeltaSyncReport, IndexerError> {
-        // Reconcile any ahead-of-snapshot committed journal deltas or orphan aux entries first (`M8`).
+        // Strictly serialize reconciliation, reorg rollback, and per-block commits per chain (`R2-M3`).
+        let chain_lock = self.store.chain_sync_lock(chain);
+        let _chain_guard = chain_lock.lock().await;
+
+        // Reconcile any ahead-of-snapshot committed journal deltas first (`M8` / `R2-M3`).
         let active = self
             .store
             .reconcile_snapshot_with_journal(chain)?
@@ -404,9 +409,22 @@ impl<'a> DeltaSyncEngine<'a> {
             uni_v2_deltas: Vec::new(),
             clmm_deltas: Vec::new(),
         };
-        self.store
-            .journal()
-            .append_block_delta(chain, baseline_hdr, &baseline_delta)?;
+        let baseline_aux = ReversibleAuxiliaryDelta {
+            block_number: snapshot.header.block_number,
+            block_hash: snapshot.header.block_hash,
+            aero_v2_deltas: Vec::new(),
+            erc4626_deltas: Vec::new(),
+            clmm_tick_net_deltas: Vec::new(),
+            curve_ng_deltas: Vec::new(),
+            balancer_deltas: Vec::new(),
+            pendle_deltas: Vec::new(),
+        };
+        self.store.append_block_delta_atomic(
+            chain,
+            baseline_hdr,
+            &baseline_delta,
+            &baseline_aux,
+        )?;
         Ok(())
     }
 
@@ -472,35 +490,50 @@ impl<'a> DeltaSyncEngine<'a> {
         };
 
         let ancestor_bytes = B256Bytes::from(ancestor_hash);
-        // Validate unwind plan non-destructively first via `plan_rollback_to_block`.
-        let planned =
-            self.store
-                .journal()
-                .plan_rollback_to_block(chain, ancestor_block, ancestor_bytes)?;
-        let planned_aux = self.store.plan_auxiliary_rollback(chain, ancestor_block)?;
+        // Validate unwind plan (primary + mandatory atomic aux rows) non-destructively first (`R2-M3`).
+        let planned = self.store.journal().plan_rollback_to_block_with_aux(
+            chain,
+            ancestor_block,
+            ancestor_bytes,
+            AuxDeltaPresencePolicy::RequirePresent,
+        )?;
         tracing::warn!(
             %chain,
             rolled_back_from = local_tip,
             common_ancestor = ancestor_block,
             unwound_blocks = planned.len(),
-            "L1/L2 chain reorg detected — executing crash-atomic redb/rkyv rollback"
+            "L1/L2 chain reorg detected — executing single-txn crash-atomic redb/rkyv rollback"
         );
 
-        // Stage auxiliary reverse-deltas (AeroV2 & ERC-4626) onto a clone BEFORE durable rkyv
-        // generation publication so the written snapshot file is 100% rolled back across ALL tables!
-        let mut staged = PoolSnapshot::clone(working);
-        apply_reverse_auxiliary_deltas(&mut staged, &planned_aux)?;
-
-        let (generation, unwound) = self.store.journal().rollback_snapshot_to_block(
+        let (generation, unwound) = self.store.journal().rollback_snapshot_to_block_with_aux(
             chain,
-            &mut staged,
+            working,
             ancestor_block,
             ancestor_bytes,
             self.store.snapshot_dir(),
+            |staged, raw_aux_rows| {
+                let mut decoded_aux = Vec::with_capacity(raw_aux_rows.len());
+                for (blk_num, raw) in raw_aux_rows {
+                    let aux = IndexerStore::decode_auxiliary_delta_bytes(raw).map_err(|e| {
+                        hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                            "decode atomic aux delta for block {blk_num}: {e}"
+                        ))
+                    })?;
+                    if aux.block_number != *blk_num {
+                        return Err(hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                            "atomic aux delta block_number {} != key {blk_num}",
+                            aux.block_number
+                        )));
+                    }
+                    decoded_aux.push(aux);
+                }
+                apply_reverse_auxiliary_deltas(staged, &decoded_aux).map_err(|e| {
+                    hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                        "reverse atomic aux delta application failed: {e}"
+                    ))
+                })
+            },
         )?;
-        self.store
-            .truncate_auxiliary_deltas_above(chain, ancestor_block)?;
-        *working = staged;
 
         Ok(ReorgRecoveryReport {
             rolled_back_from_block: local_tip,
@@ -561,16 +594,13 @@ impl<'a> DeltaSyncEngine<'a> {
             timestamp: header.timestamp,
             base_fee_per_gas: header.base_fee_per_gas,
         };
-        // Crash-safe commit order (`M8`):
-        // 1. Persist `aux_delta` FIRST so no committed `RedbJournal` block can ever lack rollback
-        //    data (if crash precedes step 2, orphan aux rows above `journal_tip` are truncated).
-        // 2. Commit `(hdr_record, delta)` into `RedbJournal` atomically.
-        // 3. Durably write `.rkyv` snapshot files per block (if crash precedes step 3, startup
+        // Crash-safe atomic single-transaction commit (`M8` / `R2-M3`):
+        // 1. Commit `(hdr_record, delta, aux_delta)` atomically inside ONE `RedbJournal` write txn
+        //    so primary and auxiliary rollback data can NEVER tear or be truncated concurrently.
+        // 2. Durably write `.rkyv` snapshot files per block (if crash precedes step 2, startup
         //    and retry reconcile ahead-of-snapshot journal deltas seamlessly!).
-        self.store.put_auxiliary_delta(chain, &aux_delta)?;
         self.store
-            .journal()
-            .append_block_delta(chain, hdr_record, &delta)?;
+            .append_block_delta_atomic(chain, hdr_record, &delta, &aux_delta)?;
         let snap_path = self.store.write_snapshot_files(chain, working)?;
         let _ = self.store.cache_block_header(header);
 
@@ -1116,12 +1146,13 @@ fn decode_balancer_refresh_delta(
         .checked_add(n)
         .ok_or(IndexerError::Overflow("balancer end"))?;
 
-    let expected_tokens: Vec<Address> = working
+    let token_ids = working
         .csr
         .tokens_for_pool(pool_id)
         .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
             "Balancer CSR pool missing token slice",
-        )))?
+        )))?;
+    let expected_tokens: Vec<Address> = token_ids
         .iter()
         .map(|tid| {
             let tidx = usize::try_from(tid.0).map_err(|_| IndexerError::Overflow("bal tid"))?;
@@ -1192,6 +1223,11 @@ fn decode_balancer_refresh_delta(
                         "BalancerV3.VaultExtension.getPoolTokenInfo decode: {e}"
                     )))
                 })?;
+                if ret.tokenInfo.len() != n {
+                    return Err(IndexerError::InvalidInput(Cow::Borrowed(
+                        "BalancerV3 tokenInfo length mismatch during pinned refresh",
+                    )));
+                }
                 (ret.tokens, ret.balancesRaw)
             }
         };
@@ -1202,29 +1238,18 @@ fn decode_balancer_refresh_delta(
     }
     let next_balances: Vec<U256Bytes> = raw_balances.into_iter().map(U256Bytes::from).collect();
 
-    let next_scaling_factors = match (binding, results.get(1)) {
-        (BalancerVaultBinding::V2 { .. }, Some(r)) if r.succeeded => {
-            let s = balancer_ext::getScalingFactorsCall::abi_decode_returns(r.return_data.as_ref())
+    // Fail closed on Balancer V3 `getPoolTokenRates` AND on rate-bearing Balancer V2
+    // `getScalingFactors` — NEVER silently republish stale prior rates under a newer pin (`R2-M5`).
+    let next_scaling_factors = match binding {
+        BalancerVaultBinding::V3 { .. } => {
+            let raw_rates =
+                require_refresh_ok(results, 1, "BalancerV3.VaultExtension.getPoolTokenRates")?;
+            let rates = balancer_ext::getPoolTokenRatesCall::abi_decode_returns(raw_rates)
                 .map_err(|e| {
                     IndexerError::InvalidInput(Cow::Owned(format!(
-                        "BalancerV2.getScalingFactors decode: {e}"
+                        "BalancerV3.getPoolTokenRates decode: {e}"
                     )))
                 })?;
-            if s.len() != n {
-                return Err(IndexerError::InvalidInput(Cow::Borrowed(
-                    "BalancerV2.getScalingFactors length mismatch on refresh",
-                )));
-            }
-            s.into_iter().map(U256Bytes::from).collect()
-        }
-        (BalancerVaultBinding::V3 { .. }, Some(r)) if r.succeeded => {
-            let rates =
-                balancer_ext::getPoolTokenRatesCall::abi_decode_returns(r.return_data.as_ref())
-                    .map_err(|e| {
-                        IndexerError::InvalidInput(Cow::Owned(format!(
-                            "BalancerV3.getPoolTokenRates decode: {e}"
-                        )))
-                    })?;
             if rates.decimalScalingFactors.len() != n || rates.tokenRates.len() != n {
                 return Err(IndexerError::InvalidInput(Cow::Borrowed(
                     "BalancerV3.getPoolTokenRates length mismatch on refresh",
@@ -1236,6 +1261,11 @@ fn decode_balancer_refresh_delta(
                 .iter()
                 .zip(rates.tokenRates.iter())
             {
+                if dec_scale.is_zero() || rate.is_zero() {
+                    return Err(IndexerError::InvalidInput(Cow::Borrowed(
+                        "BalancerV3.getPoolTokenRates returned zero scale or rate on refresh",
+                    )));
+                }
                 let eff = dec_scale
                     .checked_mul(*rate)
                     .ok_or(IndexerError::Overflow("BalancerV3 scaling factor overflow"))?;
@@ -1243,7 +1273,41 @@ fn decode_balancer_refresh_delta(
             }
             out
         }
-        _ => prev_scaling_factors.as_slice().to_vec(),
+        BalancerVaultBinding::V2 { .. } => match results.get(1) {
+            Some(r) if r.succeeded => {
+                let s =
+                    balancer_ext::getScalingFactorsCall::abi_decode_returns(r.return_data.as_ref())
+                        .map_err(|e| {
+                            IndexerError::InvalidInput(Cow::Owned(format!(
+                                "BalancerV2.getScalingFactors decode: {e}"
+                            )))
+                        })?;
+                if s.len() != n {
+                    return Err(IndexerError::InvalidInput(Cow::Borrowed(
+                        "BalancerV2.getScalingFactors length mismatch on refresh",
+                    )));
+                }
+                s.into_iter().map(U256Bytes::from).collect()
+            }
+            _ => {
+                let is_rate_bearing =
+                    token_ids
+                        .iter()
+                        .zip(prev_scaling_factors.iter())
+                        .any(|(&tid, prev_sf)| {
+                            let dec = working.token_meta(tid).map_or(18, |m| m.decimals);
+                            let exp = u32::from(36u8.saturating_sub(dec).min(38));
+                            let pure_decimal_scale = U256::from(10u64).pow(U256::from(exp));
+                            prev_sf.to_u256() != pure_decimal_scale
+                        });
+                if is_rate_bearing {
+                    return Err(IndexerError::InvalidInput(Cow::Borrowed(
+                        "rate-bearing BalancerV2 getScalingFactors failed — refusing stale rate advancement",
+                    )));
+                }
+                prev_scaling_factors.as_slice().to_vec()
+            }
+        },
     };
 
     let fee_raw = match binding {
@@ -1359,6 +1423,13 @@ fn decode_pendle_refresh_delta(
         u64::try_from(st.expiry).map_err(|_| IndexerError::Overflow("Pendle expiry"))?;
     let next_ln_fee_rate_root = u64::try_from(st.lnFeeRateRoot)
         .map_err(|_| IndexerError::Overflow("Pendle lnFeeRateRoot"))?;
+    let next_reserve_fee_percent = u8::try_from(st.reserveFeePercent)
+        .map_err(|_| IndexerError::Overflow("Pendle reserveFeePercent"))?;
+    if next_reserve_fee_percent > 100 {
+        return Err(IndexerError::InvalidInput(Cow::Borrowed(
+            "Pendle reserveFeePercent exceeds 100 on refresh",
+        )));
+    }
     let next_last_ln_implied_rate = u64::try_from(st.lastLnImpliedRate)
         .map_err(|_| IndexerError::Overflow("Pendle lastLnImpliedRate"))?;
     let next_py_index_stored = U256Bytes::from(py_index);
@@ -1399,6 +1470,14 @@ fn decode_pendle_refresh_delta(
             .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
                 "pendle ln_fee_rate_root",
             )))?;
+    let prev_reserve_fee_percent =
+        *working
+            .pendle
+            .reserve_fee_percent
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "pendle reserve_fee_percent",
+            )))?;
     let prev_last_ln_implied_rate =
         *working
             .pendle
@@ -1430,6 +1509,7 @@ fn decode_pendle_refresh_delta(
         && prev_scalar_root == next_scalar_root
         && prev_expiry == next_expiry
         && prev_ln_fee_rate_root == next_ln_fee_rate_root
+        && prev_reserve_fee_percent == next_reserve_fee_percent
         && prev_last_ln_implied_rate == next_last_ln_implied_rate
         && prev_py_index_stored == next_py_index_stored
         && prev_py_index_last_updated == block_timestamp
@@ -1445,6 +1525,7 @@ fn decode_pendle_refresh_delta(
         prev_scalar_root,
         prev_expiry,
         prev_ln_fee_rate_root,
+        prev_reserve_fee_percent,
         prev_last_ln_implied_rate,
         prev_py_index_stored,
         prev_py_index_last_updated,
@@ -1454,6 +1535,7 @@ fn decode_pendle_refresh_delta(
         next_scalar_root,
         next_expiry,
         next_ln_fee_rate_root,
+        next_reserve_fee_percent,
         next_last_ln_implied_rate,
         next_py_index_stored,
         next_py_index_last_updated: block_timestamp,
@@ -1692,9 +1774,10 @@ struct ClmmStatePoint {
 
 #[derive(Clone, Copy)]
 struct StagedTickNet {
-    existed_before: bool,
-    prev: i128,
-    next: i128,
+    prev_net: i128,
+    prev_gross: u128,
+    next_net: i128,
+    next_gross: u128,
 }
 
 #[expect(
@@ -1921,19 +2004,20 @@ fn build_block_delta(
 
     let mut clmm_tick_net_deltas = Vec::with_capacity(clmm_tick_net_staged.len());
     for ((protocol, pool_row_index, tick_idx), staged) in clmm_tick_net_staged {
-        let is_noop = if staged.existed_before {
-            staged.prev == staged.next
-        } else {
-            staged.next == 0
-        };
-        if !is_noop {
+        if staged.next_gross == 0 && staged.next_net != 0 {
+            return Err(IndexerError::Overflow(
+                "CLMM cleared tick (liquidity_gross == 0) has non-zero liquidity_net",
+            ));
+        }
+        if staged.prev_gross != staged.next_gross || staged.prev_net != staged.next_net {
             clmm_tick_net_deltas.push(ClmmTickNetAuxDelta {
                 protocol,
                 pool_row_index,
                 tick_idx,
-                existed_before: staged.existed_before,
-                prev_liquidity_net: staged.prev,
-                next_liquidity_net: staged.next,
+                prev_liquidity_net: staged.prev_net,
+                prev_liquidity_gross: staged.prev_gross,
+                next_liquidity_net: staged.next_net,
+                next_liquidity_gross: staged.next_gross,
             });
         }
     }
@@ -2045,24 +2129,15 @@ struct ClmmLiquidityMutation {
     liq_delta: i128,
 }
 
-const fn should_track_new_tick(
-    tick_indices: &[i32],
-    current_tick: i32,
+const fn is_tick_within_hydrated_coverage(
+    coverage: TickWordCoverage,
     tick_spacing: i32,
     candidate_tick: i32,
 ) -> bool {
     if tick_spacing <= 0 || candidate_tick.rem_euclid(tick_spacing) != 0 {
         return false;
     }
-    if let (Some(&first), Some(&last)) = (tick_indices.first(), tick_indices.last())
-        && candidate_tick >= first
-        && candidate_tick <= last
-    {
-        return true;
-    }
-    let cur_word = tick_to_word_pos(current_tick, tick_spacing);
-    let cand_word = tick_to_word_pos(candidate_tick, tick_spacing);
-    cand_word.saturating_sub(cur_word).abs() <= 1
+    coverage.contains_word(tick_to_word_pos(candidate_tick, tick_spacing))
 }
 
 fn apply_clmm_liquidity_delta(
@@ -2095,23 +2170,33 @@ fn apply_clmm_liquidity_delta(
         }
     }
 
-    // Update existing OR newly initialized hydrated-window TickPageStore `liquidity_net` entries
-    // at `tick_lower` (+delta) and `tick_upper` (-delta) reversibly (`M11`).
+    // Update existing OR newly initialized TickPageStore `(liquidity_net, liquidity_gross)` entries
+    // across the pool's persisted authoritative `hydrated_word_bounds`, inserting on `0 -> >0` and
+    // clearing/removing on `>0 -> 0` reversibly (`M11` / `R2-M4`).
     let table = clmm_table_ref(working, mutation.tag)?;
     let row = usize::try_from(mutation.row_u32).map_err(|_| IndexerError::Overflow("clmm row"))?;
     let tick_spacing = table.tick_spacing.get(row).copied().unwrap_or(0);
+    let coverage = table
+        .hydrated_word_bounds
+        .get(row)
+        .copied()
+        .unwrap_or(TickWordCoverage::None);
     if let Some(&range) = table.tick_page_range.get(row)
-        && let Some((tick_indices, liq_nets)) = table.ticks.page(range)
+        && let Some((tick_indices, liq_nets, liq_grosses)) = table.ticks.page_with_gross(range)
     {
         for (boundary_tick, is_lower) in [(mutation.tick_lower, true), (mutation.tick_upper, false)]
         {
-            let existing_net = tick_indices
+            let existing = tick_indices
                 .binary_search(&boundary_tick)
                 .ok()
-                .and_then(|local_idx| liq_nets.get(local_idx).copied());
+                .and_then(|local_idx| {
+                    let net = liq_nets.get(local_idx).copied()?;
+                    let gross = liq_grosses.get(local_idx).copied()?;
+                    Some((net, gross))
+                });
 
-            let should_stage = existing_net.is_some()
-                || should_track_new_tick(tick_indices, entry.1.tick, tick_spacing, boundary_tick);
+            let should_stage = existing.is_some()
+                || is_tick_within_hydrated_coverage(coverage, tick_spacing, boundary_tick);
             if !should_stage {
                 continue;
             }
@@ -2119,53 +2204,62 @@ fn apply_clmm_liquidity_delta(
             let staged = clmm_tick_net_staged
                 .entry((mutation.tag, mutation.row_u32, boundary_tick))
                 .or_insert_with(|| {
-                    existing_net.map_or(
+                    existing.map_or(
                         StagedTickNet {
-                            existed_before: false,
-                            prev: 0,
-                            next: 0,
+                            prev_net: 0,
+                            prev_gross: 0,
+                            next_net: 0,
+                            next_gross: 0,
                         },
-                        |orig| StagedTickNet {
-                            existed_before: true,
-                            prev: orig,
-                            next: orig,
+                        |(orig_net, orig_gross)| StagedTickNet {
+                            prev_net: orig_net,
+                            prev_gross: orig_gross,
+                            next_net: orig_net,
+                            next_gross: orig_gross,
                         },
                     )
                 });
-            staged.next = if is_lower {
-                staged
-                    .next
-                    .checked_add(mutation.liq_delta)
-                    .ok_or(IndexerError::Overflow(
-                        "CLMM tick_lower liquidity_net overflow",
-                    ))?
+            if mutation.liq_delta >= 0 {
+                let add = u128::try_from(mutation.liq_delta)
+                    .map_err(|_| IndexerError::Overflow("CLMM tick liquidity_gross add conv"))?;
+                staged.next_gross = staged
+                    .next_gross
+                    .checked_add(add)
+                    .ok_or(IndexerError::Overflow("CLMM tick liquidity_gross overflow"))?;
             } else {
-                staged
-                    .next
-                    .checked_sub(mutation.liq_delta)
-                    .ok_or(IndexerError::Overflow(
-                        "CLMM tick_upper liquidity_net overflow",
-                    ))?
-            };
+                let sub = mutation.liq_delta.unsigned_abs();
+                staged.next_gross =
+                    staged
+                        .next_gross
+                        .checked_sub(sub)
+                        .ok_or(IndexerError::Overflow(
+                            "CLMM tick liquidity_gross underflow",
+                        ))?;
+            }
+            staged.next_net =
+                if is_lower {
+                    staged.next_net.checked_add(mutation.liq_delta).ok_or(
+                        IndexerError::Overflow("CLMM tick_lower liquidity_net overflow"),
+                    )?
+                } else {
+                    staged.next_net.checked_sub(mutation.liq_delta).ok_or(
+                        IndexerError::Overflow("CLMM tick_upper liquidity_net overflow"),
+                    )?
+                };
         }
     }
     Ok(())
 }
 
-fn apply_clmm_tick_delta_forward(
+fn insert_clmm_tick_entry(
     table: &mut ClmmSoA,
-    d: ClmmTickNetAuxDelta,
-    block_number: u64,
+    row: usize,
+    range: hpm_pool_state::RangeU32,
+    tick_idx: i32,
+    liq_net: i128,
+    liq_gross: u128,
+    context: &str,
 ) -> Result<(), IndexerError> {
-    let row = usize::try_from(d.pool_row_index)
-        .map_err(|_| IndexerError::Overflow("clmm tick pool row"))?;
-    let range = table
-        .tick_page_range
-        .get(row)
-        .copied()
-        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-            "CLMM tick_page_range row out of bounds",
-        )))?;
     let start =
         usize::try_from(range.start).map_err(|_| IndexerError::Overflow("clmm tick start"))?;
     let len = usize::try_from(range.len).map_err(|_| IndexerError::Overflow("clmm tick len"))?;
@@ -2179,44 +2273,10 @@ fn apply_clmm_tick_delta_forward(
         .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
             "CLMM tick page slice out of bounds",
         )))?;
-
-    if d.existed_before {
-        let Ok(local_idx) = page_ticks.binary_search(&d.tick_idx) else {
-            return Err(IndexerError::PoolState(
-                hpm_pool_state::PoolStateError::JournalIntegrity(format!(
-                    "clmm {:?} row {row} missing existing tick {} applying block {block_number}",
-                    d.protocol, d.tick_idx
-                )),
-            ));
-        };
-        let flat_idx = start
-            .checked_add(local_idx)
-            .ok_or(IndexerError::Overflow("clmm flat idx"))?;
-        let slot =
-            table
-                .ticks
-                .liquidity_net
-                .get_mut(flat_idx)
-                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                    "CLMM liquidity_net index out of bounds",
-                )))?;
-        if *slot != d.prev_liquidity_net {
-            return Err(IndexerError::PoolState(
-                hpm_pool_state::PoolStateError::JournalIntegrity(format!(
-                    "clmm {:?} row {row} tick {} pre-value mismatch applying block {block_number}",
-                    d.protocol, d.tick_idx
-                )),
-            ));
-        }
-        *slot = d.next_liquidity_net;
-        return Ok(());
-    }
-
-    let Err(insert_local) = page_ticks.binary_search(&d.tick_idx) else {
+    let Err(insert_local) = page_ticks.binary_search(&tick_idx) else {
         return Err(IndexerError::PoolState(
             hpm_pool_state::PoolStateError::JournalIntegrity(format!(
-                "clmm {:?} row {row} newly inserted tick {} already exists applying block {block_number}",
-                d.protocol, d.tick_idx
+                "clmm row {row} tick {tick_idx} already exists ({context})"
             )),
         ));
     };
@@ -2228,11 +2288,9 @@ fn apply_clmm_tick_delta_forward(
         .checked_add(range.len)
         .ok_or(IndexerError::Overflow("clmm old_end u32"))?;
 
-    table.ticks.tick_idx.insert(insert_flat, d.tick_idx);
-    table
-        .ticks
-        .liquidity_net
-        .insert(insert_flat, d.next_liquidity_net);
+    table.ticks.tick_idx.insert(insert_flat, tick_idx);
+    table.ticks.liquidity_net.insert(insert_flat, liq_net);
+    table.ticks.liquidity_gross.insert(insert_flat, liq_gross);
     if let Some(r_slot) = table.tick_page_range.get_mut(row) {
         r_slot.len = r_slot
             .len
@@ -2254,75 +2312,19 @@ fn apply_clmm_tick_delta_forward(
     Ok(())
 }
 
-fn apply_clmm_tick_delta_reverse(
+fn remove_clmm_tick_entry(
     table: &mut ClmmSoA,
-    d: ClmmTickNetAuxDelta,
-    block_number: u64,
+    row: usize,
+    range: hpm_pool_state::RangeU32,
+    flat_idx: usize,
 ) -> Result<(), IndexerError> {
-    let row = usize::try_from(d.pool_row_index)
-        .map_err(|_| IndexerError::Overflow("clmm tick pool row"))?;
-    let range = table
-        .tick_page_range
-        .get(row)
-        .copied()
-        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-            "CLMM tick_page_range row out of bounds",
-        )))?;
-    let start =
-        usize::try_from(range.start).map_err(|_| IndexerError::Overflow("clmm tick start"))?;
-    let len = usize::try_from(range.len).map_err(|_| IndexerError::Overflow("clmm tick len"))?;
-    let end = start
-        .checked_add(len)
-        .ok_or(IndexerError::Overflow("clmm tick end"))?;
-    let page_ticks = table
-        .ticks
-        .tick_idx
-        .get(start..end)
-        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-            "CLMM tick page slice out of bounds",
-        )))?;
-    let Ok(local_idx) = page_ticks.binary_search(&d.tick_idx) else {
-        return Err(IndexerError::PoolState(
-            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
-                "clmm {:?} row {row} missing tick {} rolling back block {block_number}",
-                d.protocol, d.tick_idx
-            )),
-        ));
-    };
-    let flat_idx = start
-        .checked_add(local_idx)
-        .ok_or(IndexerError::Overflow("clmm flat idx"))?;
-    let current_val =
-        table
-            .ticks
-            .liquidity_net
-            .get(flat_idx)
-            .copied()
-            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                "CLMM liquidity_net index out of bounds",
-            )))?;
-    if current_val != d.next_liquidity_net {
-        return Err(IndexerError::PoolState(
-            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
-                "clmm {:?} row {row} tick {} post-value mismatch rolling back block {block_number}",
-                d.protocol, d.tick_idx
-            )),
-        ));
-    }
-
-    if d.existed_before {
-        if let Some(slot) = table.ticks.liquidity_net.get_mut(flat_idx) {
-            *slot = d.prev_liquidity_net;
-        }
-        return Ok(());
-    }
-
     let old_end_u32 = range
         .start
         .checked_add(range.len)
         .ok_or(IndexerError::Overflow("clmm old_end u32"))?;
     let _ = table.ticks.tick_idx.remove(flat_idx);
     let _ = table.ticks.liquidity_net.remove(flat_idx);
+    let _ = table.ticks.liquidity_gross.remove(flat_idx);
     if let Some(r_slot) = table.tick_page_range.get_mut(row) {
         r_slot.len = r_slot
             .len
@@ -2342,6 +2344,205 @@ fn apply_clmm_tick_delta_reverse(
         }
     }
     Ok(())
+}
+
+fn find_clmm_tick_flat_idx(
+    table: &ClmmSoA,
+    range: hpm_pool_state::RangeU32,
+    tick_idx: i32,
+    row: usize,
+    protocol: PoolKindTag,
+    context: &str,
+) -> Result<usize, IndexerError> {
+    let start =
+        usize::try_from(range.start).map_err(|_| IndexerError::Overflow("clmm tick start"))?;
+    let len = usize::try_from(range.len).map_err(|_| IndexerError::Overflow("clmm tick len"))?;
+    let end = start
+        .checked_add(len)
+        .ok_or(IndexerError::Overflow("clmm tick end"))?;
+    let page_ticks = table
+        .ticks
+        .tick_idx
+        .get(start..end)
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "CLMM tick page slice out of bounds",
+        )))?;
+    let Ok(local_idx) = page_ticks.binary_search(&tick_idx) else {
+        return Err(IndexerError::PoolState(
+            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                "clmm {protocol:?} row {row} missing tick {tick_idx} ({context})"
+            )),
+        ));
+    };
+    start
+        .checked_add(local_idx)
+        .ok_or(IndexerError::Overflow("clmm flat idx"))
+}
+
+fn apply_clmm_tick_delta_forward(
+    table: &mut ClmmSoA,
+    d: ClmmTickNetAuxDelta,
+    block_number: u64,
+) -> Result<(), IndexerError> {
+    let row = usize::try_from(d.pool_row_index)
+        .map_err(|_| IndexerError::Overflow("clmm tick pool row"))?;
+    let range = table
+        .tick_page_range
+        .get(row)
+        .copied()
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "CLMM tick_page_range row out of bounds",
+        )))?;
+
+    match (d.prev_liquidity_gross > 0, d.next_liquidity_gross > 0) {
+        (false, false) => Ok(()),
+        (false, true) => {
+            let ctx = format!("inserting block {block_number}");
+            insert_clmm_tick_entry(
+                table,
+                row,
+                range,
+                d.tick_idx,
+                d.next_liquidity_net,
+                d.next_liquidity_gross,
+                &ctx,
+            )
+        }
+        (true, true) => {
+            let ctx = format!("applying block {block_number}");
+            let flat_idx =
+                find_clmm_tick_flat_idx(table, range, d.tick_idx, row, d.protocol, &ctx)?;
+            let cur_net = table.ticks.liquidity_net.get(flat_idx).copied().ok_or(
+                IndexerError::InvalidInput(Cow::Borrowed("CLMM liquidity_net index out of bounds")),
+            )?;
+            let cur_gross = table.ticks.liquidity_gross.get(flat_idx).copied().ok_or(
+                IndexerError::InvalidInput(Cow::Borrowed(
+                    "CLMM liquidity_gross index out of bounds",
+                )),
+            )?;
+            if cur_net != d.prev_liquidity_net || cur_gross != d.prev_liquidity_gross {
+                return Err(IndexerError::PoolState(
+                    hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                        "clmm {:?} row {row} tick {} pre-value mismatch applying block {block_number}",
+                        d.protocol, d.tick_idx
+                    )),
+                ));
+            }
+            if let Some(s) = table.ticks.liquidity_net.get_mut(flat_idx) {
+                *s = d.next_liquidity_net;
+            }
+            if let Some(s) = table.ticks.liquidity_gross.get_mut(flat_idx) {
+                *s = d.next_liquidity_gross;
+            }
+            Ok(())
+        }
+        (true, false) => {
+            let ctx = format!("clearing block {block_number}");
+            let flat_idx =
+                find_clmm_tick_flat_idx(table, range, d.tick_idx, row, d.protocol, &ctx)?;
+            let cur_net = table.ticks.liquidity_net.get(flat_idx).copied().ok_or(
+                IndexerError::InvalidInput(Cow::Borrowed("CLMM liquidity_net index out of bounds")),
+            )?;
+            let cur_gross = table.ticks.liquidity_gross.get(flat_idx).copied().ok_or(
+                IndexerError::InvalidInput(Cow::Borrowed(
+                    "CLMM liquidity_gross index out of bounds",
+                )),
+            )?;
+            if cur_net != d.prev_liquidity_net || cur_gross != d.prev_liquidity_gross {
+                return Err(IndexerError::PoolState(
+                    hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                        "clmm {:?} row {row} tick {} pre-value mismatch clearing block {block_number}",
+                        d.protocol, d.tick_idx
+                    )),
+                ));
+            }
+            remove_clmm_tick_entry(table, row, range, flat_idx)
+        }
+    }
+}
+
+fn apply_clmm_tick_delta_reverse(
+    table: &mut ClmmSoA,
+    d: ClmmTickNetAuxDelta,
+    block_number: u64,
+) -> Result<(), IndexerError> {
+    let row = usize::try_from(d.pool_row_index)
+        .map_err(|_| IndexerError::Overflow("clmm tick pool row"))?;
+    let range = table
+        .tick_page_range
+        .get(row)
+        .copied()
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "CLMM tick_page_range row out of bounds",
+        )))?;
+
+    match (d.prev_liquidity_gross > 0, d.next_liquidity_gross > 0) {
+        (false, false) => Ok(()),
+        (true, false) => {
+            // Undo forward tick clearing -> re-insert `(tick_idx, prev_net, prev_gross)`!
+            let ctx = format!("re-inserting rolling back block {block_number}");
+            insert_clmm_tick_entry(
+                table,
+                row,
+                range,
+                d.tick_idx,
+                d.prev_liquidity_net,
+                d.prev_liquidity_gross,
+                &ctx,
+            )
+        }
+        (true, true) => {
+            let ctx = format!("rolling back block {block_number}");
+            let flat_idx =
+                find_clmm_tick_flat_idx(table, range, d.tick_idx, row, d.protocol, &ctx)?;
+            let cur_net = table.ticks.liquidity_net.get(flat_idx).copied().ok_or(
+                IndexerError::InvalidInput(Cow::Borrowed("CLMM liquidity_net index out of bounds")),
+            )?;
+            let cur_gross = table.ticks.liquidity_gross.get(flat_idx).copied().ok_or(
+                IndexerError::InvalidInput(Cow::Borrowed(
+                    "CLMM liquidity_gross index out of bounds",
+                )),
+            )?;
+            if cur_net != d.next_liquidity_net || cur_gross != d.next_liquidity_gross {
+                return Err(IndexerError::PoolState(
+                    hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                        "clmm {:?} row {row} tick {} post-value mismatch rolling back block {block_number}",
+                        d.protocol, d.tick_idx
+                    )),
+                ));
+            }
+            if let Some(s) = table.ticks.liquidity_net.get_mut(flat_idx) {
+                *s = d.prev_liquidity_net;
+            }
+            if let Some(s) = table.ticks.liquidity_gross.get_mut(flat_idx) {
+                *s = d.prev_liquidity_gross;
+            }
+            Ok(())
+        }
+        (false, true) => {
+            // Undo forward tick insertion -> verify post-values and remove!
+            let ctx = format!("removing rolling back block {block_number}");
+            let flat_idx =
+                find_clmm_tick_flat_idx(table, range, d.tick_idx, row, d.protocol, &ctx)?;
+            let cur_net = table.ticks.liquidity_net.get(flat_idx).copied().ok_or(
+                IndexerError::InvalidInput(Cow::Borrowed("CLMM liquidity_net index out of bounds")),
+            )?;
+            let cur_gross = table.ticks.liquidity_gross.get(flat_idx).copied().ok_or(
+                IndexerError::InvalidInput(Cow::Borrowed(
+                    "CLMM liquidity_gross index out of bounds",
+                )),
+            )?;
+            if cur_net != d.next_liquidity_net || cur_gross != d.next_liquidity_gross {
+                return Err(IndexerError::PoolState(
+                    hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                        "clmm {:?} row {row} tick {} post-value mismatch rolling back block {block_number}",
+                        d.protocol, d.tick_idx
+                    )),
+                ));
+            }
+            remove_clmm_tick_entry(table, row, range, flat_idx)
+        }
+    }
 }
 
 fn apply_curve_ng_delta_forward(
@@ -2624,6 +2825,9 @@ fn apply_pendle_delta_forward(
     if let Some(s) = working.pendle.ln_fee_rate_root.get_mut(row) {
         *s = d.next_ln_fee_rate_root;
     }
+    if let Some(s) = working.pendle.reserve_fee_percent.get_mut(row) {
+        *s = d.next_reserve_fee_percent;
+    }
     if let Some(s) = working.pendle.last_ln_implied_rate.get_mut(row) {
         *s = d.next_last_ln_implied_rate;
     }
@@ -2682,6 +2886,9 @@ fn apply_pendle_delta_reverse(
     }
     if let Some(s) = working.pendle.ln_fee_rate_root.get_mut(row) {
         *s = d.prev_ln_fee_rate_root;
+    }
+    if let Some(s) = working.pendle.reserve_fee_percent.get_mut(row) {
+        *s = d.prev_reserve_fee_percent;
     }
     if let Some(s) = working.pendle.last_ln_implied_rate.get_mut(row) {
         *s = d.prev_last_ln_implied_rate;

@@ -29,6 +29,34 @@ const TS_TO_BLOCK_TABLE: TableDefinition<'static, (u64, u64), u64> =
 const GENERATION_TABLE: TableDefinition<'static, u64, &'static [u8]> =
     TableDefinition::new("generations");
 
+/// `(chain_id, block_number) -> opaque auxiliary delta bytes` committed atomically in the SAME
+/// `redb` ACID write transaction as [`BLOCKS_TABLE`] and [`DELTAS_TABLE`] (`R2-M3`).
+const AUX_DELTAS_TABLE: TableDefinition<'static, (u64, u64), &'static [u8]> =
+    TableDefinition::new("aux_deltas");
+
+/// Policy governing whether every block unwound or replayed by [`RedbJournal`] must carry a
+/// committed row in `AUX_DELTAS_TABLE` (`R2-M3`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 2-variant auxiliary delta presence enforcement policy"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AuxDeltaPresencePolicy {
+    /// Auxiliary rows are optional (for legacy callers using [`RedbJournal::append_block_delta`]).
+    Optional,
+    /// Every unwound/replayed block MUST have a committed auxiliary row; missing rows fail closed!
+    RequirePresent,
+}
+
+/// Paired primary and optional atomic auxiliary delta for a single journaled block (`R2-M3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedBlockUnwind {
+    /// Primary reversible block delta (`UniV2` & CLMM header state).
+    pub delta: ReversibleBlockDelta,
+    /// Atomically paired auxiliary delta bytes from `AUX_DELTAS_TABLE`, if present.
+    pub aux_bytes: Option<Vec<u8>>,
+}
+
 /// Recoverable generation record linking a durably published snapshot file to the committed
 /// journal tip under a single ACID `redb` transaction (`SPEC-06 §3.5`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -141,6 +169,9 @@ impl RedbJournal {
             let _ = write_txn
                 .open_table(GENERATION_TABLE)
                 .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            let _ = write_txn
+                .open_table(AUX_DELTAS_TABLE)
+                .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
         }
         write_txn
             .commit()
@@ -263,6 +294,36 @@ impl RedbJournal {
         header: BlockHeaderRecord,
         delta: &ReversibleBlockDelta,
     ) -> Result<(), PoolStateError> {
+        self.append_block_delta_inner(chain, header, delta, None)
+    }
+
+    /// Atomically appends `(BlockHeaderRecord, ReversibleBlockDelta, aux_bytes)` and timestamp
+    /// mapping inside **ONE** `redb` ACID write transaction (`R2-M3`).
+    ///
+    /// Guarantees zero window between writing auxiliary rollback data and committing the primary
+    /// journal block — concurrent readers/syncs can NEVER truncate or observe a torn pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolStateError`] on tuple mismatch, parent-hash/height discontinuity, capacity
+    /// overflow, or storage/serialization failure.
+    pub fn append_block_delta_with_aux(
+        &self,
+        chain: Chain,
+        header: BlockHeaderRecord,
+        delta: &ReversibleBlockDelta,
+        aux_bytes: &[u8],
+    ) -> Result<(), PoolStateError> {
+        self.append_block_delta_inner(chain, header, delta, Some(aux_bytes))
+    }
+
+    fn append_block_delta_inner(
+        &self,
+        chain: Chain,
+        header: BlockHeaderRecord,
+        delta: &ReversibleBlockDelta,
+        aux_bytes: Option<&[u8]>,
+    ) -> Result<(), PoolStateError> {
         validate_header_delta_tuple(header.block_number, &header, delta)?;
 
         let cid = chain.chain_id().0;
@@ -322,6 +383,9 @@ impl RedbJournal {
             let mut ts_idx = write_txn
                 .open_table(TS_TO_BLOCK_TABLE)
                 .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            let mut aux_table = write_txn
+                .open_table(AUX_DELTAS_TABLE)
+                .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
 
             blocks
                 .insert((cid, header.block_number), header_bytes.as_slice())
@@ -332,11 +396,96 @@ impl RedbJournal {
             ts_idx
                 .insert((cid, header.timestamp), header.block_number)
                 .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            if let Some(aux) = aux_bytes {
+                aux_table
+                    .insert((cid, header.block_number), aux)
+                    .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
+            }
         }
         write_txn
             .commit()
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
         Ok(())
+    }
+
+    /// Reads the atomically committed auxiliary delta bytes for `(chain, block_number)`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolStateError::Journal`] on storage read error.
+    pub fn aux_delta_bytes(
+        &self,
+        chain: Chain,
+        block_number: u64,
+    ) -> Result<Option<Vec<u8>>, PoolStateError> {
+        let cid = chain.chain_id().0;
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
+        let table = read_txn
+            .open_table(AUX_DELTAS_TABLE)
+            .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
+        Ok(table
+            .get((cid, block_number))
+            .map_err(|e| PoolStateError::Journal(format!("{e}")))?
+            .map(|g| g.value().to_vec()))
+    }
+
+    /// Non-destructive read-only rollback preview returning paired [`PlannedBlockUnwind`] entries
+    /// in reverse block order (highest block first).
+    ///
+    /// When `aux_policy == AuxDeltaPresencePolicy::RequirePresent`, fails closed with
+    /// [`PoolStateError::JournalIntegrity`] if ANY unwound block is missing its atomic
+    /// `AUX_DELTAS_TABLE` row (`R2-M3`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolStateError`] on validation, hash-chain, or missing-aux integrity failure.
+    pub fn plan_rollback_to_block_with_aux(
+        &self,
+        chain: Chain,
+        common_ancestor_block: u64,
+        expected_ancestor_hash: B256Bytes,
+        aux_policy: AuxDeltaPresencePolicy,
+    ) -> Result<Vec<PlannedBlockUnwind>, PoolStateError> {
+        let cid = chain.chain_id().0;
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
+        let blocks = read_txn
+            .open_table(BLOCKS_TABLE)
+            .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
+        let deltas = read_txn
+            .open_table(DELTAS_TABLE)
+            .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
+        let aux_table = read_txn
+            .open_table(AUX_DELTAS_TABLE)
+            .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
+
+        let plan = load_and_validate_unwind_plan_tables(
+            &blocks,
+            &deltas,
+            cid,
+            common_ancestor_block,
+            Some(expected_ancestor_hash),
+        )?;
+        let mut paired = Vec::with_capacity(plan.reverse_deltas.len());
+        for delta in plan.reverse_deltas {
+            let aux_bytes = aux_table
+                .get((cid, delta.block_number))
+                .map_err(|e| PoolStateError::Journal(format!("{e}")))?
+                .map(|g| g.value().to_vec());
+            if aux_policy == AuxDeltaPresencePolicy::RequirePresent && aux_bytes.is_none() {
+                return Err(PoolStateError::JournalIntegrity(format!(
+                    "missing atomic auxiliary delta row for journaled block {}",
+                    delta.block_number
+                )));
+            }
+            paired.push(PlannedBlockUnwind { delta, aux_bytes });
+        }
+        Ok(paired)
     }
 
     /// Non-destructive read-only rollback preview validating ancestor hash continuity, contiguous
@@ -408,6 +557,72 @@ impl RedbJournal {
         expected_ancestor_hash: B256Bytes,
         snapshot_publish_dir: &Path,
     ) -> Result<(JournalGeneration, Vec<ReversibleBlockDelta>), PoolStateError> {
+        self.rollback_snapshot_to_block_inner(
+            chain,
+            snapshot,
+            common_ancestor_block,
+            expected_ancestor_hash,
+            snapshot_publish_dir,
+            AuxDeltaPresencePolicy::Optional,
+            |_staged, _aux| Ok(()),
+        )
+    }
+
+    /// Fully staged, crash-atomic reorg rollback coordinating primary deltas, atomic auxiliary
+    /// deltas (`AUX_DELTAS_TABLE`), `.rkyv` snapshot publication, and journal truncation inside
+    /// **ONE** exclusive `redb` ACID write transaction (`R2-M3`).
+    ///
+    /// Fails closed with [`PoolStateError::JournalIntegrity`] if ANY unwound block is missing its
+    /// atomic auxiliary delta row!
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolStateError`] on any validation, missing-aux, reverse-application, invariant,
+    /// disk I/O, or journal error — leaving BOTH `snapshot` and `redb` completely unmodified.
+    pub fn rollback_snapshot_to_block_with_aux<F>(
+        &self,
+        chain: Chain,
+        snapshot: &mut PoolSnapshot,
+        common_ancestor_block: u64,
+        expected_ancestor_hash: B256Bytes,
+        snapshot_publish_dir: &Path,
+        apply_reverse_aux: F,
+    ) -> Result<(JournalGeneration, Vec<ReversibleBlockDelta>), PoolStateError>
+    where
+        F: FnOnce(&mut PoolSnapshot, &[(u64, Vec<u8>)]) -> Result<(), PoolStateError>,
+    {
+        self.rollback_snapshot_to_block_inner(
+            chain,
+            snapshot,
+            common_ancestor_block,
+            expected_ancestor_hash,
+            snapshot_publish_dir,
+            AuxDeltaPresencePolicy::RequirePresent,
+            apply_reverse_aux,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "private shared helper backing public 5/6-arg rollback entry points"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single-transaction ACID rollback verifying plan, auxiliary rows, staged snapshot, durable rkyv write, and deletion"
+    )]
+    fn rollback_snapshot_to_block_inner<F>(
+        &self,
+        chain: Chain,
+        snapshot: &mut PoolSnapshot,
+        common_ancestor_block: u64,
+        expected_ancestor_hash: B256Bytes,
+        snapshot_publish_dir: &Path,
+        aux_policy: AuxDeltaPresencePolicy,
+        apply_reverse_aux: F,
+    ) -> Result<(JournalGeneration, Vec<ReversibleBlockDelta>), PoolStateError>
+    where
+        F: FnOnce(&mut PoolSnapshot, &[(u64, Vec<u8>)]) -> Result<(), PoolStateError>,
+    {
         if snapshot_publish_dir.as_os_str().is_empty() || !snapshot_publish_dir.is_dir() {
             return Err(PoolStateError::JournalIntegrity(format!(
                 "snapshot_publish_dir '{}' must be a non-empty existing directory for durable rollback",
@@ -466,8 +681,33 @@ impl RedbJournal {
             )));
         }
 
-        // Phase 2: stage full rollback on cloned snapshot (zero mutation on failure!).
+        // Load atomic auxiliary rows in exact reverse block order INSIDE the exclusive write_txn.
+        let mut reverse_aux_rows: Vec<(u64, Vec<u8>)> =
+            Vec::with_capacity(plan.reverse_deltas.len());
+        {
+            let aux_table = write_txn
+                .open_table(AUX_DELTAS_TABLE)
+                .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
+            for d in &plan.reverse_deltas {
+                match aux_table
+                    .get((cid, d.block_number))
+                    .map_err(|e| PoolStateError::Journal(format!("{e}")))?
+                {
+                    Some(guard) => reverse_aux_rows.push((d.block_number, guard.value().to_vec())),
+                    None if aux_policy == AuxDeltaPresencePolicy::RequirePresent => {
+                        return Err(PoolStateError::JournalIntegrity(format!(
+                            "missing atomic auxiliary delta row for journaled block {} during rollback",
+                            d.block_number
+                        )));
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        // Phase 2: stage full rollback (aux + primary) on cloned snapshot (zero mutation on failure!).
         let mut staged_snapshot = snapshot.clone();
+        apply_reverse_aux(&mut staged_snapshot, &reverse_aux_rows)?;
         apply_reverse_deltas(&mut staged_snapshot, &plan.reverse_deltas)?;
         staged_snapshot.header.block_number = ancestor_hdr.block_number;
         staged_snapshot.header.block_hash = ancestor_hdr.block_hash;
@@ -506,7 +746,7 @@ impl RedbJournal {
         let gen_bytes = rkyv::to_bytes::<RkyvError>(&generation)
             .map_err(|e| PoolStateError::Archive(e.to_string()))?;
 
-        // Phase 4: single ACID commit deleting unwound rows and publishing the new generation.
+        // Phase 4: single ACID commit deleting unwound primary+aux rows and publishing generation.
         delete_unwound_rows(&write_txn, cid, common_ancestor_block, &plan)?;
         {
             let mut gen_table = write_txn
@@ -773,6 +1013,9 @@ fn delete_unwound_rows(
     let mut ts_idx = write_txn
         .open_table(TS_TO_BLOCK_TABLE)
         .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+    let mut aux_table = write_txn
+        .open_table(AUX_DELTAS_TABLE)
+        .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
 
     for &blk_num in &plan.keys_to_remove {
         let _ = blocks
@@ -781,6 +1024,9 @@ fn delete_unwound_rows(
         let _ = deltas
             .remove((cid, blk_num))
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        let _ = aux_table
+            .remove((cid, blk_num))
+            .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
     }
     for &ts in &plan.ts_to_remove {
         let should_remove = ts_idx

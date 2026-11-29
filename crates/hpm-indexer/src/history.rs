@@ -20,7 +20,7 @@ use hpm_accounting::{
     HistoricalCheckpointInput, HistoricalPositionCheckpoint, SignedU256, checked_mul_div_u256_val,
 };
 use hpm_domain::{
-    AssetId, BlockRef, Chain, Known, PositionId, ProtocolId, UnavailableReason, UnixMs,
+    AssetId, BlockRef, Chain, ChainId, Known, PositionId, ProtocolId, UnavailableReason, UnixMs,
     UnknownReason, UnsupportedReason, ValuationCompleteness, YieldComponentKind,
 };
 use hpm_kernel::Rounding;
@@ -32,8 +32,9 @@ use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use crate::discovery::{
-    DiscoveredPosition, DiscoveredPositionKind, InteractionDirection, PositionActivityStatus,
-    classify_rpc_unavailable, execute_pinned_discovery_probes, scan_wallet_log_footprint,
+    DiscoveredInteraction, DiscoveredPosition, DiscoveredPositionKind, InteractionDirection,
+    PositionActivityStatus, TxLogKey, WalletLogFootprint, classify_rpc_unavailable,
+    execute_pinned_discovery_probes, interaction_tx_key, scan_wallet_log_footprint,
 };
 use crate::error::IndexerError;
 use crate::store::IndexerStore;
@@ -731,315 +732,470 @@ pub async fn reconstruct_wallet_history(
         )));
     }
 
-    // 1. Resolve deterministic ascending checkpoint schedule (cached in redb ts_to_block).
-    let schedule = resolve_checkpoint_schedule(
-        client,
-        store,
-        req.chain,
-        req.from_ts,
-        req.to_ts,
-        &req.cadence,
-        req.search_low_block,
-        req.search_high_block,
-    )
-    .await?;
+    let spec = build_chain_discovery_spec(registry, req.chain, req.owner, &req.protocols)?;
+    let probe_fingerprint = compute_history_probe_fingerprint(&req.protocols, &req.extra_tokens);
+    let chain_id = req.chain.chain_id();
 
-    let mut rpc_timestamp_resolutions: usize = 0;
-    let mut cached_timestamp_resolutions: usize = 0;
-    for s in &schedule {
-        match s.origin {
-            CacheOrigin::RedbCache => {
-                cached_timestamp_resolutions = cached_timestamp_resolutions.saturating_add(1);
-            }
-            CacheOrigin::RpcArchive => {
-                rpc_timestamp_resolutions = rpc_timestamp_resolutions.saturating_add(1);
+    // Branch-atomic retry loop (`R2-M6` / `M12`): if ANY post-scan or mid-checkpoint reorg is
+    // detected, invalidate `redb` history caches from `scan_from`, discard partial results, and
+    // restart `(schedule, footprint, all_cashflows, checkpoints)` TOGETHER on the new canonical
+    // branch! NEVER pair a replacement checkpoint header with an old branch's footprint/cashflows.
+    'attempt: for attempt in 0u8..2u8 {
+        // 1. Resolve deterministic ascending checkpoint schedule (cached in redb ts_to_block).
+        let schedule = resolve_checkpoint_schedule(
+            client,
+            store,
+            req.chain,
+            req.from_ts,
+            req.to_ts,
+            &req.cadence,
+            req.search_low_block,
+            req.search_high_block,
+        )
+        .await?;
+
+        let mut rpc_timestamp_resolutions: usize = 0;
+        let mut cached_timestamp_resolutions: usize = 0;
+        for s in &schedule {
+            match s.origin {
+                CacheOrigin::RedbCache => {
+                    cached_timestamp_resolutions = cached_timestamp_resolutions.saturating_add(1);
+                }
+                CacheOrigin::RpcArchive => {
+                    rpc_timestamp_resolutions = rpc_timestamp_resolutions.saturating_add(1);
+                }
             }
         }
-    }
 
-    let (Some(first_res), Some(last_res)) = (schedule.first(), schedule.last()) else {
+        let (Some(first_res), Some(last_res)) = (schedule.first(), schedule.last()) else {
+            return Ok(WalletHistoryReport {
+                chain: req.chain,
+                owner: req.owner,
+                base_currency: req.base_currency,
+                from_ts: req.from_ts,
+                to_ts: req.to_ts,
+                checkpoints: Vec::new(),
+                all_cashflows: Vec::new(),
+                rpc_timestamp_resolutions,
+                cached_timestamp_resolutions,
+            });
+        };
+
+        let scan_from = first_res.header.block_number;
+        let scan_to = last_res.header.block_number;
+
+        // 2. Scan wallet event footprint & external cashflows across [scan_from, scan_to].
+        let footprint = scan_wallet_log_footprint(
+            client,
+            registry,
+            Some(store),
+            &spec,
+            scan_from,
+            scan_to,
+            req.initial_log_chunk_size.max(1),
+        )
+        .await?;
+
+        // Verify canonicality of ALL resolved schedule anchors AFTER log scanning so a mid-scan
+        // reorg restarts `(schedule, footprint, cashflows, checkpoints)` together (`R2-M6`).
+        if let Err(err) = verify_schedule_canonical(client, &schedule).await {
+            if matches!(
+                err,
+                RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }
+            ) {
+                store.invalidate_history_caches_from_block(req.chain, scan_from)?;
+                if attempt == 0 {
+                    continue 'attempt;
+                }
+            }
+            return Err(IndexerError::Rpc(err));
+        }
+
+        // Resolve block timestamps for genuine external cashflows only, matched 1:1 against
+        // decoded protocol lifecycle legs, WETH wrap/unwrap legs, and same-counterparty swap pairs
+        // (`M13` / `R2-M6`) so unrelated external transfers sharing a batch/NFT tx are preserved!
+        let mut block_ts_map: BTreeMap<u64, u64> = BTreeMap::new();
+        for s in &schedule {
+            block_ts_map.insert(s.header.block_number, s.header.timestamp);
+        }
+        let external_indices = select_external_cashflow_indices(&footprint, registry, chain_id);
+        let mut all_cashflows = Vec::with_capacity(external_indices.len());
+        for idx in external_indices {
+            let Some(inter) = footprint.interactions.get(idx) else {
+                continue;
+            };
+            let direction = match inter.direction {
+                InteractionDirection::Inflow => CashflowDirection::Inflow,
+                InteractionDirection::Outflow => CashflowDirection::Outflow,
+                InteractionDirection::Neutral => continue,
+            };
+
+            let ts = if let Some(&cached_ts) = block_ts_map.get(&inter.block_number) {
+                cached_ts
+            } else {
+                let mut dummy_rpcs = 0usize;
+                let resolved_ts = fetch_or_cached_header(
+                    client,
+                    store,
+                    req.chain,
+                    inter.block_number,
+                    &mut dummy_rpcs,
+                )
+                .await?
+                .timestamp;
+                block_ts_map.insert(inter.block_number, resolved_ts);
+                resolved_ts
+            };
+            let price = req.pricing.price_at(inter.block_number, inter.asset);
+            let amount_base = value_quantity_with_price(Known::Known(inter.amount), price);
+            all_cashflows.push(ExternalCashflowRecord {
+                block_number: inter.block_number,
+                timestamp: ts,
+                tx_hash: inter.tx_hash,
+                log_index: inter.log_index,
+                protocol: inter.protocol,
+                asset: inter.asset,
+                direction,
+                amount_raw: inter.amount,
+                amount_base,
+            });
+        }
+        all_cashflows.sort_unstable_by_key(|c| (c.block_number, c.log_index));
+
+        // 3. Reconstruct each checkpoint in strictly ascending timestamp/block order. Buffer
+        //    newly built cache writes until final post-loop canonicality verification succeeds!
+        let mut checkpoints = Vec::with_capacity(schedule.len());
+        let mut pending_cache_writes: Vec<(u64, AlignedVec)> = Vec::new();
+        let mut prev_block: Option<u64> = None;
+
+        for res in &schedule {
+            let hdr = res.header;
+            let block_num = hdr.block_number;
+
+            // Partition cashflows belonging to (prev_block, block_num] (or == block_num on first).
+            let interval_cashflows: Vec<ExternalCashflowRecord> = all_cashflows
+                .iter()
+                .filter(|cf| {
+                    prev_block.map_or(cf.block_number == block_num, |prev| {
+                        cf.block_number > prev && cf.block_number <= block_num
+                    })
+                })
+                .cloned()
+                .collect();
+            prev_block = Some(block_num);
+
+            // Try persistent redb historical checkpoint cache first when enabled — ALWAYS
+            // verifying live canonicality via `erpc.verify_header_canonical`. On reorg, restart
+            // the entire branch atomically instead of mixing a replacement header with old logs!
+            let mut cached_hit: Option<(Known<U256>, Vec<DiscoveredPosition>)> = None;
+            if req.cache_mode == CheckpointCacheMode::UseAndPopulateCache
+                && let Some(raw_bytes) =
+                    store.get_raw_historical_checkpoint(req.chain, req.owner, block_num)?
+                && let Ok(cached) = decode_cached_checkpoint(&raw_bytes)
+                && cached.block_hash == hdr.block_hash.0
+                && cached.probe_fingerprint == probe_fingerprint
+            {
+                let mut verify_rpcs = 0usize;
+                if verify_cached_header_or_invalidate(
+                    client,
+                    store,
+                    req.chain,
+                    &hdr,
+                    &mut verify_rpcs,
+                )
+                .await?
+                {
+                    cached_hit = Some(cached.into_runtime());
+                } else {
+                    store.invalidate_history_caches_from_block(req.chain, scan_from)?;
+                    if attempt == 0 {
+                        continue 'attempt;
+                    }
+                    return Err(IndexerError::Rpc(RpcError::ReorgDetected {
+                        chain: req.chain,
+                        expected: hdr.block_hash,
+                        observed: B256::ZERO,
+                    }));
+                }
+            }
+
+            let (native_balance, raw_positions, origin) = if let Some((nat, pos)) = cached_hit {
+                (nat, pos, CacheOrigin::RedbCache)
+            } else {
+                // Slice log footprint strictly up to `block_num` so earlier checkpoints never observe
+                // future NFT transfers or future contract touches!
+                let cp_footprint = footprint.at_block(block_num);
+                // Execute EIP-1898-pinned archive probes at `hdr`.
+                let (nat, pos, _failed) = match execute_pinned_discovery_probes(
+                    client,
+                    &hdr,
+                    &spec,
+                    &cp_footprint,
+                    &req.extra_tokens,
+                )
+                .await
+                {
+                    Ok(ok) => ok,
+                    Err(IndexerError::Rpc(err @ RpcError::ReorgDetected { .. })) => {
+                        store.invalidate_history_caches_from_block(req.chain, scan_from)?;
+                        if attempt == 0 {
+                            continue 'attempt;
+                        }
+                        return Err(IndexerError::Rpc(err));
+                    }
+                    Err(err) => return Err(err),
+                };
+                if req.cache_mode == CheckpointCacheMode::UseAndPopulateCache
+                    && should_cache_checkpoint(&nat, &pos)
+                {
+                    let archived =
+                        CachedCheckpointPayload::from_runtime(&hdr, probe_fingerprint, &nat, &pos);
+                    if let Ok(encoded) = rkyv::to_bytes::<RkyvError>(&archived) {
+                        pending_cache_writes.push((block_num, encoded));
+                    }
+                }
+                (nat, pos, CacheOrigin::RpcArchive)
+            };
+
+            // Price native balance + each position honestly via Known::and_then (zero silent zero!).
+            let native_price = req.pricing.price_at(block_num, Address::ZERO);
+            let native_value_base = value_quantity_with_price(native_balance.clone(), native_price);
+
+            let mut balances = Vec::with_capacity(raw_positions.len());
+            for pos in raw_positions {
+                let price = req.pricing.price_at(block_num, pos.contract);
+                let value_base = compute_position_value_base(&pos, price);
+                balances.push(HistoricalBalanceEntry {
+                    contract: pos.contract,
+                    protocol: pos.protocol,
+                    kind: pos.kind,
+                    yield_tag: pos.yield_tag,
+                    status: pos.status,
+                    quantity: pos.balance_or_shares,
+                    debt: pos.debt_amount,
+                    rewards: pos.claimable_rewards,
+                    exchange_rate_e18: pos.exchange_rate_e18,
+                    value_base,
+                });
+            }
+            balances.sort_unstable_by_key(|b| (b.contract, b.kind));
+
+            let (total_mark_base, completeness) =
+                aggregate_checkpoint_mark(&native_balance, &native_value_base, &balances);
+
+            checkpoints.push(WalletHistoryCheckpoint {
+                block_ref: hdr.to_block_ref(),
+                native_balance,
+                native_value_base,
+                balances,
+                external_cashflows: interval_cashflows,
+                total_mark_base,
+                completeness,
+                origin,
+            });
+        }
+
+        // Final post-checkpoint canonicality gate (`R2-M6`): ensures no reorg occurred during
+        // live Multicall3 checkpoint probes before committing new cache rows or returning!
+        if let Err(err) = verify_schedule_canonical(client, &schedule).await {
+            if matches!(
+                err,
+                RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }
+            ) {
+                store.invalidate_history_caches_from_block(req.chain, scan_from)?;
+                if attempt == 0 {
+                    continue 'attempt;
+                }
+            }
+            return Err(IndexerError::Rpc(err));
+        }
+
+        for (block_num, encoded) in pending_cache_writes {
+            let _ = store.put_raw_historical_checkpoint(
+                req.chain,
+                req.owner,
+                block_num,
+                encoded.as_slice(),
+            );
+        }
+
         return Ok(WalletHistoryReport {
             chain: req.chain,
             owner: req.owner,
             base_currency: req.base_currency,
             from_ts: req.from_ts,
             to_ts: req.to_ts,
-            checkpoints: Vec::new(),
-            all_cashflows: Vec::new(),
+            checkpoints,
+            all_cashflows,
             rpc_timestamp_resolutions,
             cached_timestamp_resolutions,
         });
+    }
+
+    Err(IndexerError::Rpc(RpcError::ReorgDetected {
+        chain: req.chain,
+        expected: B256::ZERO,
+        observed: B256::ZERO,
+    }))
+}
+
+async fn verify_schedule_canonical(
+    client: &ErpcClient,
+    schedule: &[TimestampBlockResolution],
+) -> Result<(), RpcError> {
+    for res in schedule {
+        client.verify_header_canonical(&res.header).await?;
+    }
+    Ok(())
+}
+
+/// Candidate non-zero wallet `ERC20.Transfer` leg evaluated for exact 1:1 internal-leg matching.
+#[derive(Clone, Copy)]
+struct Erc20LegCandidate {
+    interaction_idx: usize,
+    direction: InteractionDirection,
+    token: Address,
+    counterparty: Option<Address>,
+    amount: U256,
+    suppressed: bool,
+}
+
+fn transfer_counterparty(
+    footprint: &WalletLogFootprint,
+    inter: &DiscoveredInteraction,
+) -> (Option<Address>, Option<Address>, Option<Address>) {
+    let Some(meta) =
+        footprint
+            .erc20_transfer_meta
+            .get(&(inter.block_number, inter.tx_index, inter.log_index))
+    else {
+        return (None, None, None);
     };
+    let cp = match inter.direction {
+        InteractionDirection::Outflow => meta.to,
+        InteractionDirection::Inflow => meta.from,
+        InteractionDirection::Neutral => None,
+    };
+    (meta.from, meta.to, cp)
+}
 
-    let spec = build_chain_discovery_spec(registry, req.chain, req.owner, &req.protocols)?;
-    let scan_from = first_res.header.block_number;
-    let scan_to = last_res.header.block_number;
+/// Returns the sorted indices into `footprint.interactions` of genuine external ERC-20 cashflows,
+/// applying exact 1:1 matching against:
+/// 1. Registered WETH wrap/unwrap mint/burn legs (`from == 0x0 || to == 0x0`),
+/// 2. Decoded protocol lifecycle legs (`(direction, token, counterparty, amount)`), and
+/// 3. Same-counterparty opposing-token DEX swap pairs (`(Outflow, A, C)` + `(Inflow, B, C)`).
+///
+/// Genuine external transfers sharing a multi-action, batch, or NFT transaction are preserved
+/// (`R2-M6` / `M13`)!
+fn select_external_cashflow_indices(
+    footprint: &WalletLogFootprint,
+    registry: &ContractRegistry,
+    chain_id: ChainId,
+) -> Vec<usize> {
+    let mut by_tx: BTreeMap<TxLogKey, Vec<Erc20LegCandidate>> = BTreeMap::new();
 
-    // 2. Scan wallet event footprint & external cashflows across [scan_from, scan_to].
-    let footprint = scan_wallet_log_footprint(
-        client,
-        registry,
-        Some(store),
-        &spec,
-        scan_from,
-        scan_to,
-        req.initial_log_chunk_size.max(1),
-    )
-    .await?;
-
-    // Verify canonicality of the upper schedule anchor AFTER log scanning so a mid-scan reorg can
-    // never combine orphaned headers/checkpoints with replacement-branch logs (`M12`).
-    if let Err(err) = client.verify_header_canonical(&last_res.header).await {
-        if matches!(
-            err,
-            RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }
-        ) {
-            store.invalidate_history_caches_from_block(req.chain, scan_from)?;
-        }
-        return Err(IndexerError::Rpc(err));
-    }
-
-    // Resolve block timestamps for genuine external cashflows only (excluding internal protocol
-    // wrap/deposit/withdraw/mint/burn/swap legs per `M13`).
-    let mut block_ts_map: BTreeMap<u64, u64> = BTreeMap::new();
-    for s in &schedule {
-        block_ts_map.insert(s.header.block_number, s.header.timestamp);
-    }
-    let tx_summaries = summarize_tx_activity(&footprint.interactions);
-    let chain_id = req.chain.chain_id();
-    let mut all_cashflows = Vec::new();
-    for inter in &footprint.interactions {
-        // Strictly ERC-20 transfers can represent external cashflows (`M13`).
-        if inter.event_name != "ERC20.Transfer" || inter.amount.is_zero() {
-            continue;
-        }
-        let direction = match inter.direction {
-            InteractionDirection::Inflow => CashflowDirection::Inflow,
-            InteractionDirection::Outflow => CashflowDirection::Outflow,
-            InteractionDirection::Neutral => continue,
-        };
-        let tx_key = interaction_tx_key(inter);
-        if let Some(flags) = tx_summaries.get(&tx_key)
-            && (flags.has_protocol_lifecycle_event() || flags.has_opposing_erc20_pair())
+    for (idx, inter) in footprint.interactions.iter().enumerate() {
+        if inter.event_name != "ERC20.Transfer"
+            || inter.amount.is_zero()
+            || inter.direction == InteractionDirection::Neutral
         {
             continue;
         }
-        if let Some(meta) = footprint.erc20_transfer_meta.get(&(
-            inter.block_number,
-            inter.tx_index,
-            inter.log_index,
-        )) && (meta.from == Some(Address::ZERO) || meta.to == Some(Address::ZERO))
+        let (from_addr, to_addr, counterparty) = transfer_counterparty(footprint, inter);
+        // 1. Registered WETH wrap/unwrap mint/burn is an internal native<->WETH conversion.
+        //    Genuine WETH transfers to/from non-zero EOAs are preserved!
+        if (from_addr == Some(Address::ZERO) || to_addr == Some(Address::ZERO))
             && registry
                 .get_by_address(chain_id, inter.emitter)
                 .is_some_and(|vc| vc.protocol.eq_ignore_ascii_case("weth"))
         {
-            // Registered WETH wrap/unwrap mint/burn is an internal native<->WETH conversion.
             continue;
         }
-
-        let ts = if let Some(&cached_ts) = block_ts_map.get(&inter.block_number) {
-            cached_ts
-        } else {
-            let mut dummy_rpcs = 0usize;
-            let resolved_ts = fetch_or_cached_header(
-                client,
-                store,
-                req.chain,
-                inter.block_number,
-                &mut dummy_rpcs,
-            )
-            .await?
-            .timestamp;
-            block_ts_map.insert(inter.block_number, resolved_ts);
-            resolved_ts
-        };
-        let price = req.pricing.price_at(inter.block_number, inter.asset);
-        let amount_base = value_quantity_with_price(Known::Known(inter.amount), price);
-        all_cashflows.push(ExternalCashflowRecord {
-            block_number: inter.block_number,
-            timestamp: ts,
-            tx_hash: inter.tx_hash,
-            log_index: inter.log_index,
-            protocol: inter.protocol,
-            asset: inter.asset,
-            direction,
-            amount_raw: inter.amount,
-            amount_base,
-        });
+        by_tx
+            .entry(interaction_tx_key(inter))
+            .or_default()
+            .push(Erc20LegCandidate {
+                interaction_idx: idx,
+                direction: inter.direction,
+                token: inter.asset,
+                counterparty,
+                amount: inter.amount,
+                suppressed: false,
+            });
     }
-    all_cashflows.sort_unstable_by_key(|c| (c.block_number, c.log_index));
 
-    // 3. Reconstruct each checkpoint in strictly ascending timestamp/block order.
-    let probe_fingerprint = compute_history_probe_fingerprint(&req.protocols, &req.extra_tokens);
-    let mut checkpoints = Vec::with_capacity(schedule.len());
-    let mut prev_block: Option<u64> = None;
-
-    for res in &schedule {
-        let mut hdr = res.header;
-        let block_num = hdr.block_number;
-
-        // Partition cashflows belonging to (prev_block, block_num] (or == block_num on first).
-        let interval_cashflows: Vec<ExternalCashflowRecord> = all_cashflows
-            .iter()
-            .filter(|cf| {
-                prev_block.map_or(cf.block_number == block_num, |prev| {
-                    cf.block_number > prev && cf.block_number <= block_num
-                })
-            })
-            .cloned()
-            .collect();
-        prev_block = Some(block_num);
-
-        // Try persistent redb historical checkpoint cache first when enabled — ALWAYS verifying
-        // live canonicality via `erpc.verify_header_canonical` before serving cached data (`M12`).
-        let mut cached_hit: Option<(Known<U256>, Vec<DiscoveredPosition>)> = None;
-        if req.cache_mode == CheckpointCacheMode::UseAndPopulateCache
-            && let Some(raw_bytes) =
-                store.get_raw_historical_checkpoint(req.chain, req.owner, block_num)?
-            && let Ok(cached) = decode_cached_checkpoint(&raw_bytes)
-            && cached.block_hash == hdr.block_hash.0
-            && cached.probe_fingerprint == probe_fingerprint
-        {
-            let mut verify_rpcs = 0usize;
-            if verify_cached_header_or_invalidate(client, store, req.chain, &hdr, &mut verify_rpcs)
-                .await?
-            {
-                cached_hit = Some(cached.into_runtime());
-            } else {
-                // Header was reorged off-chain: re-fetch live canonical header at `block_num`!
-                hdr = client
-                    .fetch_snapshot_header(req.chain, BlockNumberOrTag::Number(block_num))
-                    .await?;
-                store.cache_block_header(&hdr)?;
-            }
-        }
-
-        let (native_balance, raw_positions, origin) = if let Some((nat, pos)) = cached_hit {
-            (nat, pos, CacheOrigin::RedbCache)
-        } else {
-            // Slice log footprint strictly up to `block_num` so earlier checkpoints never observe
-            // future NFT transfers or future contract touches!
-            let cp_footprint = footprint.at_block(block_num);
-            // Execute EIP-1898-pinned archive probes at `hdr`.
-            let (nat, pos, _failed) = execute_pinned_discovery_probes(
-                client,
-                &hdr,
-                &spec,
-                &cp_footprint,
-                &req.extra_tokens,
-            )
-            .await?;
-            if req.cache_mode == CheckpointCacheMode::UseAndPopulateCache
-                && should_cache_checkpoint(&nat, &pos)
-            {
-                let archived =
-                    CachedCheckpointPayload::from_runtime(&hdr, probe_fingerprint, &nat, &pos);
-                if let Ok(encoded) = rkyv::to_bytes::<RkyvError>(&archived) {
-                    let _ = store.put_raw_historical_checkpoint(
-                        req.chain,
-                        req.owner,
-                        block_num,
-                        encoded.as_slice(),
-                    );
+    let mut kept = Vec::new();
+    for (tx_key, mut candidates) in by_tx {
+        // 2. Exact 1:1 matching against decoded protocol lifecycle legs (most specific first).
+        if let Some(proto_legs) = footprint.protocol_legs.get(&tx_key) {
+            let mut leg_used = vec![false; proto_legs.len()];
+            for target_rank in [2u8, 1u8] {
+                for (leg_idx, &leg) in proto_legs.iter().enumerate() {
+                    if leg.specificity_rank() != target_rank
+                        || leg_used.get(leg_idx).copied().unwrap_or(true)
+                    {
+                        continue;
+                    }
+                    if let Some(cand) = candidates.iter_mut().find(|c| {
+                        !c.suppressed
+                            && leg.matches_erc20_transfer(
+                                c.direction,
+                                c.token,
+                                c.counterparty,
+                                c.amount,
+                            )
+                    }) {
+                        cand.suppressed = true;
+                        if let Some(slot) = leg_used.get_mut(leg_idx) {
+                            *slot = true;
+                        }
+                    }
                 }
             }
-            (nat, pos, CacheOrigin::RpcArchive)
-        };
-
-        // Price native balance + each position honestly via Known::and_then (zero silent zero!).
-        let native_price = req.pricing.price_at(block_num, Address::ZERO);
-        let native_value_base = value_quantity_with_price(native_balance.clone(), native_price);
-
-        let mut balances = Vec::with_capacity(raw_positions.len());
-        for pos in raw_positions {
-            let price = req.pricing.price_at(block_num, pos.contract);
-            let value_base = compute_position_value_base(&pos, price);
-            balances.push(HistoricalBalanceEntry {
-                contract: pos.contract,
-                protocol: pos.protocol,
-                kind: pos.kind,
-                yield_tag: pos.yield_tag,
-                status: pos.status,
-                quantity: pos.balance_or_shares,
-                debt: pos.debt_amount,
-                rewards: pos.claimable_rewards,
-                exchange_rate_e18: pos.exchange_rate_e18,
-                value_base,
-            });
         }
-        balances.sort_unstable_by_key(|b| (b.contract, b.kind));
 
-        let (total_mark_base, completeness) =
-            aggregate_checkpoint_mark(&native_balance, &native_value_base, &balances);
+        // 3. Exact 1:1 matching of same-counterparty opposing-token DEX swap pairs:
+        //    `(Outflow, token_a, C)` paired with `(Inflow, token_b, C)` where `C != 0x0` and
+        //    `token_a != token_b`. Unpaired transfers or transfers with other counterparties are
+        //    NEVER suppressed!
+        let len = candidates.len();
+        for out_i in 0..len {
+            let Some(out_c) = candidates.get(out_i).copied() else {
+                continue;
+            };
+            if out_c.suppressed || out_c.direction != InteractionDirection::Outflow {
+                continue;
+            }
+            let Some(cp) = out_c.counterparty.filter(|&addr| addr != Address::ZERO) else {
+                continue;
+            };
+            let match_in = (0..len).find(|&in_i| {
+                candidates.get(in_i).is_some_and(|in_c| {
+                    !in_c.suppressed
+                        && in_c.direction == InteractionDirection::Inflow
+                        && in_c.counterparty == Some(cp)
+                        && in_c.token != out_c.token
+                })
+            });
+            if let Some(in_i) = match_in {
+                if let Some(slot) = candidates.get_mut(out_i) {
+                    slot.suppressed = true;
+                }
+                if let Some(slot) = candidates.get_mut(in_i) {
+                    slot.suppressed = true;
+                }
+            }
+        }
 
-        checkpoints.push(WalletHistoryCheckpoint {
-            block_ref: hdr.to_block_ref(),
-            native_balance,
-            native_value_base,
-            balances,
-            external_cashflows: interval_cashflows,
-            total_mark_base,
-            completeness,
-            origin,
-        });
-    }
-
-    Ok(WalletHistoryReport {
-        chain: req.chain,
-        owner: req.owner,
-        base_currency: req.base_currency,
-        from_ts: req.from_ts,
-        to_ts: req.to_ts,
-        checkpoints,
-        all_cashflows,
-        rpc_timestamp_resolutions,
-        cached_timestamp_resolutions,
-    })
-}
-
-#[derive(Clone, Copy, Default)]
-struct TxActivityFlags(u8);
-
-impl TxActivityFlags {
-    const PROTOCOL_LIFECYCLE: u8 = 1 << 0;
-    const ERC20_INFLOW: u8 = 1 << 1;
-    const ERC20_OUTFLOW: u8 = 1 << 2;
-
-    const fn has_protocol_lifecycle_event(self) -> bool {
-        (self.0 & Self::PROTOCOL_LIFECYCLE) != 0
-    }
-
-    const fn has_opposing_erc20_pair(self) -> bool {
-        let pair = Self::ERC20_INFLOW | Self::ERC20_OUTFLOW;
-        (self.0 & pair) == pair
-    }
-}
-
-fn interaction_tx_key(inter: &crate::discovery::DiscoveredInteraction) -> (u64, B256, u64) {
-    if inter.tx_hash == B256::ZERO {
-        (inter.block_number, B256::ZERO, inter.tx_index)
-    } else {
-        (inter.block_number, inter.tx_hash, 0)
-    }
-}
-
-fn summarize_tx_activity(
-    interactions: &[crate::discovery::DiscoveredInteraction],
-) -> BTreeMap<(u64, B256, u64), TxActivityFlags> {
-    let mut map: BTreeMap<(u64, B256, u64), TxActivityFlags> = BTreeMap::new();
-    for inter in interactions {
-        let entry = map.entry(interaction_tx_key(inter)).or_default();
-        if inter.event_name != "ERC20.Transfer" {
-            entry.0 |= TxActivityFlags::PROTOCOL_LIFECYCLE;
-        } else if !inter.amount.is_zero() {
-            match inter.direction {
-                InteractionDirection::Inflow => entry.0 |= TxActivityFlags::ERC20_INFLOW,
-                InteractionDirection::Outflow => entry.0 |= TxActivityFlags::ERC20_OUTFLOW,
-                InteractionDirection::Neutral => {}
+        for cand in candidates {
+            if !cand.suppressed {
+                kept.push(cand.interaction_idx);
             }
         }
     }
-    map
+
+    kept.sort_unstable();
+    kept
 }
 
 async fn verify_cached_header_or_invalidate(
