@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, B256, U256};
-use hpm_bridge::{BoundarySubmissionClaim, CrossChainSagaStore};
+use hpm_bridge::{ActiveSubmissionClaimRecord, BoundarySubmissionClaim, CrossChainSagaStore};
 use hpm_domain::{AssetKind, BoundaryId, Chain, ExecutionId, SimulationCertificate};
 use hpm_execution_ir::{LoweredBundle, LoweredPayload};
 use hpm_kernel::{ApprovalCheckResult, ReceiptGate, evaluate_approval_gate};
@@ -47,6 +47,7 @@ pub struct VerifiedExecutionTicket {
     tx_count: u32,
     expires_at_unix_secs: u64,
     min_boundary_approval_expires_at: Option<u64>,
+    required_boundaries: Vec<BoundaryId>,
     boundary_claim_refs: Vec<PersistedBoundaryClaimRef>,
 }
 
@@ -106,6 +107,12 @@ impl VerifiedExecutionTicket {
             .map_or(self.expires_at_unix_secs, |b| {
                 b.min(self.expires_at_unix_secs)
             })
+    }
+
+    /// Borrows the verified required async boundary IDs (`R3-B1`).
+    #[must_use]
+    pub fn required_boundaries(&self) -> &[BoundaryId] {
+        &self.required_boundaries
     }
 
     /// Borrows the verified store-backed boundary claim references persisted into `ExecutionJournal`
@@ -310,6 +317,7 @@ pub fn verify_pre_broadcast_gate(
         tx_count,
         expires_at_unix_secs: cert.expires_at_unix_secs,
         min_boundary_approval_expires_at,
+        required_boundaries: Vec::from(bundle.required_boundaries.as_slice()),
         boundary_claim_refs: claim_refs,
     })
 }
@@ -375,8 +383,8 @@ pub(crate) fn verify_persisted_claims_live(
                     "live CrossChainSagaStore submission claim verification failed",
                 ),
             })?;
-        if live.approved_spend_amount() != claim_ref.approved_spend_amount
-            || live.approval_expires_at_unix_secs() != claim_ref.approval_expires_at_unix_secs
+        if live.approved_spend_amount != claim_ref.approved_spend_amount
+            || live.approval_expires_at_unix_secs != claim_ref.approval_expires_at_unix_secs
         {
             return Err(ExecError::InvalidBoundaryReservation {
                 boundary_id: req_b,
@@ -417,7 +425,7 @@ fn verify_required_boundaries_live(
     }
 
     let mut min_expiry: Option<u64> = None;
-    let mut live_claims: Vec<BoundarySubmissionClaim> =
+    let mut live_claims: Vec<ActiveSubmissionClaimRecord> =
         Vec::with_capacity(bundle.required_boundaries.len());
     let mut claim_refs: Vec<PersistedBoundaryClaimRef> =
         Vec::with_capacity(bundle.required_boundaries.len());
@@ -442,13 +450,23 @@ fn verify_required_boundaries_live(
                     "live CrossChainSagaStore submission claim verification failed",
                 ),
             })?;
-        if live.dst_asset().chain != bundle.chain {
+        if live.dst_asset.chain != bundle.chain {
             return Err(ExecError::InvalidBoundaryReservation {
                 boundary_id: required_id,
                 detail: Cow::Borrowed("boundary claim dst_asset.chain disagrees with bundle.chain"),
             });
         }
-        if live.simulation_outcome_digest() != cert.simulation_outcome_digest {
+        if live.expected_sender != bundle.sender
+            || usize::try_from(live.total_bundle_txs) != Ok(bundle.transactions.len())
+        {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id: required_id,
+                detail: Cow::Borrowed(
+                    "boundary claim REVM-attested sender or tx count disagrees with bundle",
+                ),
+            });
+        }
+        if live.simulation_outcome_digest != cert.simulation_outcome_digest {
             return Err(ExecError::InvalidBoundaryReservation {
                 boundary_id: required_id,
                 detail: Cow::Borrowed(
@@ -456,14 +474,14 @@ fn verify_required_boundaries_live(
                 ),
             });
         }
-        let exp = live.approval_expires_at_unix_secs();
+        let exp = live.approval_expires_at_unix_secs;
         min_expiry = Some(min_expiry.map_or(exp, |cur| cur.min(exp)));
         claim_refs.push(PersistedBoundaryClaimRef {
             boundary_id: required_id,
-            saga_id: live.saga_id(),
-            claim_id: live.claim_id(),
+            saga_id: live.saga_id,
+            claim_id: live.claim_id,
             approval_expires_at_unix_secs: exp,
-            approved_spend_amount: live.approved_spend_amount(),
+            approved_spend_amount: live.approved_spend_amount,
         });
         live_claims.push(live);
     }
@@ -474,19 +492,19 @@ fn verify_required_boundaries_live(
 
 fn verify_bundle_debits_within_approved_spend(
     bundle: &LoweredBundle,
-    claims: &[BoundarySubmissionClaim],
+    claims: &[ActiveSubmissionClaimRecord],
 ) -> Result<(), ExecError> {
     let mut approved_native = U256::ZERO;
     let mut has_native_boundary = false;
     let mut approved_erc20: BTreeMap<Address, (BoundaryId, U256)> = BTreeMap::new();
 
     for claim in claims {
-        let boundary_id = claim.boundary_id();
-        match claim.dst_asset().kind {
+        let boundary_id = claim.boundary_id;
+        match claim.dst_asset.kind {
             AssetKind::Native => {
                 has_native_boundary = true;
                 approved_native = approved_native
-                    .checked_add(claim.approved_spend_amount())
+                    .checked_add(claim.approved_spend_amount)
                     .ok_or(ExecError::InvalidBoundaryReservation {
                         boundary_id,
                         detail: Cow::Borrowed("approved native boundary spend sum overflow"),
@@ -496,7 +514,7 @@ fn verify_bundle_debits_within_approved_spend(
                 let entry = approved_erc20
                     .entry(token)
                     .or_insert((boundary_id, U256::ZERO));
-                entry.1 = entry.1.checked_add(claim.approved_spend_amount()).ok_or(
+                entry.1 = entry.1.checked_add(claim.approved_spend_amount).ok_or(
                     ExecError::InvalidBoundaryReservation {
                         boundary_id,
                         detail: Cow::Borrowed("approved ERC-20 boundary spend sum overflow"),
@@ -510,7 +528,7 @@ fn verify_bundle_debits_within_approved_spend(
         let native_debit = compute_bundle_native_debit(bundle)?;
         let first_boundary = claims
             .first()
-            .map_or(BoundaryId(0), BoundarySubmissionClaim::boundary_id);
+            .map_or(BoundaryId(0), |claim| claim.boundary_id);
         if native_debit > approved_native {
             return Err(ExecError::InvalidBoundaryReservation {
                 boundary_id: first_boundary,

@@ -29,6 +29,8 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+hpm-registry.workspace = true
+hpm-sim.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
