@@ -47,7 +47,8 @@ pub use cow::{
 pub use error::RoutingError;
 pub use gas::{
     ActiveSetSearchOutput, BASE_TX_GAS_UNITS, EvaluatedActiveSet, GasContext,
-    compute_discontinuous_gas_cost, evaluate_active_set, select_active_sets_with_fixed_gas,
+    compute_discontinuous_gas_cost, convert_wei_fee_to_token_units_ceil, evaluate_active_set,
+    select_active_sets_with_fixed_gas,
 };
 pub use math::{
     CLMM_TICK_GAS_UNITS, CURVE_FEE_DENOM, ExactSwapOutput, MAX_CLMM_TICK, MIN_CLMM_TICK, WAD,
@@ -57,8 +58,9 @@ pub use math::{
 };
 pub use ranking::{compare_local_vs_external_quote, rerank_candidates_with_revm, signed_bps_delta};
 pub use replay::{
-    PER_TICK_GAS_UNITS, PoolStateOverlay, ReplayedHop, SplitReplayOutcome, apply_slippage_floor,
-    quantize_split_amounts_u256, quote_single_hop_readonly, replay_split_sequential,
+    PER_TICK_GAS_UNITS, PoolStateOverlay, ReplayedHop, ReplayedPath, SplitReplayOutcome,
+    apply_slippage_floor, quantize_split_amounts_u256, quote_single_hop_readonly,
+    replay_split_sequential,
 };
 pub use router::ConvexRouter;
 pub use subgraph::{
@@ -66,8 +68,9 @@ pub use subgraph::{
     RoutingScratchpad, extract_candidate_subgraph, fast_pool_depth_score, filter_eligible_pools,
 };
 pub use types::{
-    ConvexBackendUsed, CowNettingRecord, ExternalQuoteComparison, ExternalQuoteOptIn,
-    ExternalQuoteSubmission, PositionAllocation, ProtocolMask, RevmVerificationState,
-    RouteCandidate, RoutePlan, RouteRequest, RoutingResult, SolverTelemetry, SwapDirection,
-    SwapLeg, SwapRouter, TokenDemand, default_protocol_id,
+    ConvexBackendUsed, CowNettingRecord, EMPTY_CALLDATA_KECCAK256, EXTERNAL_QUOTE_RECEIPT_DOMAIN,
+    ExternalQuoteComparison, ExternalQuoteOptIn, ExternalQuoteSubmission, PositionAllocation,
+    ProtocolMask, RevmVerificationState, RouteCandidate, RoutePlan, RouteRequest, RoutingResult,
+    SolverTelemetry, SwapDirection, SwapLeg, SwapRouter, TokenDemand, VerifiedExternalQuoteReceipt,
+    compute_external_calldata_hash, default_protocol_id,
 };

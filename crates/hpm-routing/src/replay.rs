@@ -43,6 +43,19 @@ pub struct ReplayedHop {
     pub hop_gas: u64,
 }
 
+/// Output of executing a single multi-hop path against [`PoolStateOverlay`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplayedPath {
+    /// Exact integer terminal output amount from the final hop.
+    pub amount_out: U256,
+    /// Post-slippage enforceable terminal leg minimum (`leg.min_amount_out`) from the final hop.
+    pub min_amount_out: U256,
+    /// Sum of discontinuous per-hop gas units across all hops in the path.
+    pub gas_units: u64,
+    /// Total initialized CLMM ticks crossed across all hops in the path.
+    pub crossed_ticks: u32,
+}
+
 /// Complete Stage-4 exact `U256` replay outcome for a split set of candidate paths.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitReplayOutcome {
@@ -52,6 +65,8 @@ pub struct SplitReplayOutcome {
     pub total_amount_in: U256,
     /// Total exact `U256` output produced after sequential mutable-pool state transitions.
     pub total_amount_out: U256,
+    /// Sum of enforceable post-slippage terminal leg minimums (`leg.min_amount_out`) across all splits.
+    pub total_min_amount_out: U256,
     /// Sum of discontinuous pool + crossed-tick gas units across all executed legs (excluding tx base).
     pub total_legs_gas: u64,
     /// Total initialized CLMM ticks crossed across all legs.
@@ -113,11 +128,12 @@ impl<'a> PoolStateOverlay<'a> {
         max_slippage_bps: u16,
         split_index: u8,
         out_legs: &mut Vec<SwapLeg>,
-    ) -> Result<(U256, u64, u32), RoutingError> {
+    ) -> Result<ReplayedPath, RoutingError> {
         if path.hops.is_empty() || amount_in.is_zero() {
             return Err(RoutingError::InvalidRequest("empty path or zero amount_in"));
         }
         let mut current_amt = amount_in;
+        let mut terminal_min_out = U256::ZERO;
         let mut gas_sum: u64 = 0;
         let mut ticks_sum: u32 = 0;
 
@@ -143,11 +159,17 @@ impl<'a> PoolStateOverlay<'a> {
                 split_index,
             });
             current_amt = replayed.amount_out;
+            terminal_min_out = min_out;
             gas_sum = gas_sum.saturating_add(replayed.hop_gas);
             ticks_sum = ticks_sum.saturating_add(u32::from(replayed.crossed_ticks));
         }
 
-        Ok((current_amt, gas_sum, ticks_sum))
+        Ok(ReplayedPath {
+            amount_out: current_amt,
+            min_amount_out: terminal_min_out,
+            gas_units: gas_sum,
+            crossed_ticks: ticks_sum,
+        })
     }
 }
 
@@ -239,6 +261,7 @@ pub fn replay_split_sequential(
     let mut legs: Vec<SwapLeg> = Vec::with_capacity(paths.len().saturating_mul(2));
     let mut total_in = U256::ZERO;
     let mut total_out = U256::ZERO;
+    let mut total_min_out = U256::ZERO;
     let mut total_legs_gas: u64 = 0;
     let mut total_crossed_ticks: u32 = 0;
 
@@ -247,7 +270,7 @@ pub fn replay_split_sequential(
         if amt_in.is_zero() {
             continue;
         }
-        let (path_out, path_gas, path_ticks) = overlay.execute_path(
+        let replayed = overlay.execute_path(
             chain,
             path,
             amt_in,
@@ -259,10 +282,13 @@ pub fn replay_split_sequential(
             .checked_add(amt_in)
             .ok_or(RoutingError::MathOverflow)?;
         total_out = total_out
-            .checked_add(path_out)
+            .checked_add(replayed.amount_out)
             .ok_or(RoutingError::MathOverflow)?;
-        total_legs_gas = total_legs_gas.saturating_add(path_gas);
-        total_crossed_ticks = total_crossed_ticks.saturating_add(path_ticks);
+        total_min_out = total_min_out
+            .checked_add(replayed.min_amount_out)
+            .ok_or(RoutingError::MathOverflow)?;
+        total_legs_gas = total_legs_gas.saturating_add(replayed.gas_units);
+        total_crossed_ticks = total_crossed_ticks.saturating_add(replayed.crossed_ticks);
         active_split_idx = active_split_idx.saturating_add(1);
     }
 
@@ -276,6 +302,7 @@ pub fn replay_split_sequential(
         legs,
         total_amount_in: total_in,
         total_amount_out: total_out,
+        total_min_amount_out: total_min_out,
         total_legs_gas,
         total_crossed_ticks,
     })

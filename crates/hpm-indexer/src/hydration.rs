@@ -132,6 +132,37 @@ impl HydrationConfig {
     }
 }
 
+/// Vault interface binding for hydrating live Balancer pool balances (`M16`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 2-version Balancer Vault balance-getter ontology (V2 IVault vs V3 IVaultExtension)"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BalancerVaultBinding {
+    /// Balancer V2: queries canonical `IVault.getPoolTokens(poolId)`.
+    V2 {
+        /// Balancer V2 `Vault` contract address.
+        vault: Address,
+        /// 32-byte Balancer V2 `poolId`.
+        pool_id: B256,
+    },
+    /// Balancer V3: queries canonical `IVaultExtension.getPoolTokenInfo(pool)`.
+    V3 {
+        /// Balancer V3 `Vault` / `VaultExtension` contract address.
+        vault: Address,
+    },
+}
+
+impl BalancerVaultBinding {
+    /// Returns the underlying Vault contract address queried for pool balances.
+    #[must_use]
+    pub const fn vault_address(self) -> Address {
+        match self {
+            Self::V2 { vault, .. } | Self::V3 { vault } => vault,
+        }
+    }
+}
+
 /// Closed seed enum enumerating all 9 `PoolKindTag` families supported by RPC-only hydration.
 #[expect(
     clippy::exhaustive_enums,
@@ -231,6 +262,9 @@ pub enum PoolSeed {
     Balancer {
         /// Pool contract address.
         address: Address,
+        /// Vault binding specifying canonical V2 `IVault.getPoolTokens(poolId)` or V3
+        /// `IVaultExtension.getPoolTokenInfo(pool)` balance retrieval (`M16`).
+        vault_binding: BalancerVaultBinding,
         /// Ordered pool token addresses.
         tokens: Vec<Address>,
         /// Optional pinned runtime bytecode `keccak256`.
@@ -411,6 +445,10 @@ pub async fn hydrate_latest_pool_snapshot(
 /// # Errors
 ///
 /// Returns [`IndexerError`] on invalid inputs, transport failures, or snapshot invariant errors.
+#[expect(
+    clippy::too_many_lines,
+    reason = "orchestrates bytecode verification, pass-1/pass-2 Multicall3 hydration, fail-closed CLMM tick eviction, and CSR/SoA snapshot assembly"
+)]
 pub async fn hydrate_pool_snapshot(
     client: &ErpcClient,
     header: &SnapshotHeader,
@@ -502,8 +540,25 @@ pub async fn hydrate_pool_snapshot(
     }
 
     // 5. Optional Pass 2: batched CLMM initialized tick-page hydration for UniV3 / AeroCl / UniV4.
+    //    Fail closed per pool on any failed `tickBitmap` or `ticks`/`getTickInfo` read (`M11`).
     if config.tick_mode == TickHydrationMode::HydrateActiveWindow {
-        hydrate_clmm_tick_pages(client, header, &mut hydrated).await?;
+        let mut failed_tick_pools = hydrate_clmm_tick_pages(client, header, &mut hydrated).await?;
+        if !failed_tick_pools.is_empty() {
+            let mut kept = Vec::with_capacity(hydrated.len());
+            for (idx, record) in hydrated.into_iter().enumerate() {
+                if let Some(reason) = failed_tick_pools.remove(&idx) {
+                    let (protocol_tag, address) = record.protocol_and_address();
+                    rejected_pools.push(RejectedPoolRecord {
+                        protocol_tag,
+                        address,
+                        reason,
+                    });
+                } else {
+                    kept.push(record);
+                }
+            }
+            hydrated = kept;
+        }
     }
 
     // 6. Assemble CSR + all 9 SoA tables + Roaring bitmaps + validate invariants.
@@ -807,23 +862,50 @@ fn append_pass1_calls(
                 curve_ng_ext::admin_feeCall {}.abi_encode(),
             ));
         }
-        PoolSeed::Balancer { address, .. } => {
-            out.push(mc_allow(
-                *address,
-                balancer_ext::getBalancesCall {}.abi_encode(),
-            ));
-            out.push(mc_allow(
-                *address,
-                balancer_ext::getNormalizedWeightsCall {}.abi_encode(),
-            ));
-            out.push(mc_allow(
-                *address,
-                balancer_ext::getScalingFactorsCall {}.abi_encode(),
-            ));
-            out.push(mc_allow(
-                *address,
-                balancer_ext::getSwapFeePercentageCall {}.abi_encode(),
-            ));
+        PoolSeed::Balancer {
+            address,
+            vault_binding,
+            ..
+        } => {
+            match *vault_binding {
+                BalancerVaultBinding::V2 { vault, pool_id } => {
+                    out.push(mc_allow(
+                        vault,
+                        balancer_ext::getPoolTokensCall { poolId: pool_id }.abi_encode(),
+                    ));
+                    out.push(mc_allow(
+                        *address,
+                        balancer_ext::getNormalizedWeightsCall {}.abi_encode(),
+                    ));
+                    out.push(mc_allow(
+                        *address,
+                        balancer_ext::getScalingFactorsCall {}.abi_encode(),
+                    ));
+                    out.push(mc_allow(
+                        *address,
+                        balancer_ext::getSwapFeePercentageCall {}.abi_encode(),
+                    ));
+                }
+                BalancerVaultBinding::V3 { vault } => {
+                    out.push(mc_allow(
+                        vault,
+                        balancer_ext::getPoolTokenInfoCall { pool: *address }.abi_encode(),
+                    ));
+                    out.push(mc_allow(
+                        *address,
+                        balancer_ext::getNormalizedWeightsCall {}.abi_encode(),
+                    ));
+                    out.push(mc_allow(
+                        vault,
+                        balancer_ext::getPoolTokenRatesCall { pool: *address }.abi_encode(),
+                    ));
+                    out.push(mc_allow(
+                        vault,
+                        balancer_ext::getStaticSwapFeePercentageCall { pool: *address }
+                            .abi_encode(),
+                    ));
+                }
+            }
             out.push(mc_allow(
                 *address,
                 balancer_ext::getAmplificationParameterCall {}.abi_encode(),
@@ -838,7 +920,7 @@ fn append_pass1_calls(
             ));
             out.push(mc_allow(*sy, pendle_abi::exchangeRateCall {}.abi_encode()));
         }
-        PoolSeed::Erc4626 { vault, .. } => {
+        PoolSeed::Erc4626 { vault, asset, .. } => {
             out.push(mc_allow(
                 *vault,
                 erc4626_abi::totalAssetsCall {}.abi_encode(),
@@ -851,12 +933,11 @@ fn append_pass1_calls(
                 }
                 .abi_encode(),
             ));
+            // Measure real vault-wide redemption liquidity via underlying balance held by `vault`
+            // (NEVER `maxRedeem(address(0))`, which standard ERC-4626 vaults return `0` for!).
             out.push(mc_allow(
-                *vault,
-                erc4626_abi::maxRedeemCall {
-                    owner: Address::ZERO,
-                }
-                .abi_encode(),
+                *asset,
+                erc20_abi::balanceOfCall { account: *vault }.abi_encode(),
             ));
         }
     }
@@ -965,6 +1046,39 @@ enum HydratedPoolData {
         pause_state: VaultPauseState,
         tvl_e18: u128,
     },
+}
+
+impl HydratedPoolData {
+    const fn protocol_and_address(&self) -> (PoolKindTag, Address) {
+        match self {
+            Self::UniV2 { address, .. } => (PoolKindTag::UniV2, *address),
+            Self::AeroV2 { address, .. } => (PoolKindTag::AeroV2, *address),
+            Self::Clmm { tag, address, .. } => (*tag, *address),
+            Self::UniV4 { state_view, .. } => (PoolKindTag::UniV4, *state_view),
+            Self::CurveNg { address, .. } => (PoolKindTag::CurveNg, *address),
+            Self::Balancer { address, .. } => (PoolKindTag::Balancer, *address),
+            Self::Pendle { market, .. } => (PoolKindTag::Pendle, *market),
+            Self::Erc4626 { vault, .. } => (PoolKindTag::Erc4626, *vault),
+        }
+    }
+}
+
+/// Computes vault-wide ERC-4626 redeemable share capacity (`M17`) from liquid underlying balance
+/// held by the vault (`min(vault_underlying_balance, total_assets)`), delegating directly to
+/// [`hpm_protocols::math::erc4626::vault_wide_max_redeem_shares`].
+pub(crate) fn compute_erc4626_max_redeem(
+    total_assets: U256,
+    total_supply: U256,
+    vault_underlying_balance: Option<U256>,
+    pause_state: VaultPauseState,
+) -> U256 {
+    hpm_protocols::math::erc4626::vault_wide_max_redeem_shares(
+        vault_underlying_balance.unwrap_or(total_assets),
+        total_assets,
+        total_supply,
+        pause_state,
+    )
+    .unwrap_or(U256::ZERO)
 }
 
 fn require_ok_bytes<'a>(
@@ -1246,8 +1360,18 @@ fn decode_pass1_pool(
             decode_pass1_curve_ng(*address, coins, results, token_map, token_metas)
         }
         PoolSeed::Balancer {
-            address, tokens, ..
-        } => decode_pass1_balancer(*address, tokens, results, token_map, token_metas),
+            address,
+            vault_binding,
+            tokens,
+            ..
+        } => decode_pass1_balancer(
+            *address,
+            *vault_binding,
+            tokens,
+            results,
+            token_map,
+            token_metas,
+        ),
         PoolSeed::Pendle {
             market,
             sy,
@@ -1285,9 +1409,10 @@ fn decode_pass1_pool(
                         U256::from(pt_u128),
                         token_meta_for(token_metas, t_pt),
                     ));
+            // Canonical Pendle token order `[PT, SY]` matching `hpm-protocols::math` (`M14`).
             Ok(HydratedPoolData::Pendle {
                 market: *market,
-                tokens: [t_sy, t_pt],
+                tokens: [t_pt, t_sy],
                 total_pt,
                 total_sy,
                 total_lp,
@@ -1327,20 +1452,29 @@ fn decode_pass1_pool(
                 "ERC4626.totalSupply",
             )?)
             .map_err(|e| Cow::Owned(format!("ERC4626.totalSupply decode: {e}")))?;
-            let max_deposit = results
-                .get(2)
-                .filter(|r| r.succeeded)
-                .and_then(|r| {
-                    erc4626_abi::maxDepositCall::abi_decode_returns(r.return_data.as_ref()).ok()
-                })
-                .unwrap_or(U256::MAX);
-            let max_redeem = results
-                .get(3)
-                .filter(|r| r.succeeded)
-                .and_then(|r| {
-                    erc4626_abi::maxRedeemCall::abi_decode_returns(r.return_data.as_ref()).ok()
-                })
-                .unwrap_or(U256::MAX);
+            let max_deposit = if matches!(
+                pause_state,
+                VaultPauseState::DepositsPaused | VaultPauseState::FullyPaused
+            ) {
+                U256::ZERO
+            } else {
+                results
+                    .get(2)
+                    .filter(|r| r.succeeded)
+                    .and_then(|r| {
+                        erc4626_abi::maxDepositCall::abi_decode_returns(r.return_data.as_ref()).ok()
+                    })
+                    .unwrap_or(U256::MAX)
+            };
+            let vault_underlying_bal = results.get(3).filter(|r| r.succeeded).and_then(|r| {
+                erc20_abi::balanceOfCall::abi_decode_returns(r.return_data.as_ref()).ok()
+            });
+            let max_redeem = compute_erc4626_max_redeem(
+                total_assets,
+                total_supply,
+                vault_underlying_bal,
+                *pause_state,
+            );
             let tvl = approx_token_value_e18(total_assets, token_meta_for(token_metas, t_asset));
             Ok(HydratedPoolData::Erc4626 {
                 vault: *vault,
@@ -1425,8 +1559,129 @@ fn decode_pass1_curve_ng(
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "decodes canonical Balancer V2 and V3 vault token balances, scaling factors, and swap fees"
+)]
+fn decode_balancer_balances_and_scaling(
+    vault_binding: BalancerVaultBinding,
+    tokens: &[Address],
+    token_ids: &[TokenId],
+    results: &[hpm_rpc::MulticallResult],
+    token_metas: &[TokenMeta],
+) -> Result<(Vec<U256>, Vec<U256>, u64), Cow<'static, str>> {
+    let n = tokens.len();
+    let (returned_tokens, balances) = match vault_binding {
+        BalancerVaultBinding::V2 { .. } => {
+            let ret = balancer_ext::getPoolTokensCall::abi_decode_returns(require_ok_bytes(
+                results,
+                0,
+                "BalancerV2.Vault.getPoolTokens",
+            )?)
+            .map_err(|e| Cow::Owned(format!("BalancerV2.Vault.getPoolTokens decode: {e}")))?;
+            (ret.tokens, ret.balances)
+        }
+        BalancerVaultBinding::V3 { .. } => {
+            let ret = balancer_ext::getPoolTokenInfoCall::abi_decode_returns(require_ok_bytes(
+                results,
+                0,
+                "BalancerV3.VaultExtension.getPoolTokenInfo",
+            )?)
+            .map_err(|e| {
+                Cow::Owned(format!(
+                    "BalancerV3.VaultExtension.getPoolTokenInfo decode: {e}"
+                ))
+            })?;
+            (ret.tokens, ret.balancesRaw)
+        }
+    };
+
+    if returned_tokens.len() != n || balances.len() != n {
+        return Err(Cow::Borrowed(
+            "Balancer vault token/balance length mismatch",
+        ));
+    }
+    if returned_tokens.as_slice() != tokens {
+        return Err(Cow::Borrowed(
+            "Balancer vault token list does not match PoolSeed token order",
+        ));
+    }
+
+    let scaling_factors = match (vault_binding, results.get(2)) {
+        (BalancerVaultBinding::V2 { .. }, Some(r)) if r.succeeded => {
+            let s = balancer_ext::getScalingFactorsCall::abi_decode_returns(r.return_data.as_ref())
+                .map_err(|e| Cow::Owned(format!("BalancerV2.getScalingFactors decode: {e}")))?;
+            if s.len() != n {
+                return Err(Cow::Borrowed("Balancer.getScalingFactors length mismatch"));
+            }
+            s
+        }
+        (BalancerVaultBinding::V3 { .. }, Some(r)) if r.succeeded => {
+            let rates =
+                balancer_ext::getPoolTokenRatesCall::abi_decode_returns(r.return_data.as_ref())
+                    .map_err(|e| {
+                        Cow::Owned(format!(
+                            "BalancerV3.VaultExtension.getPoolTokenRates decode: {e}"
+                        ))
+                    })?;
+            if rates.decimalScalingFactors.len() != n || rates.tokenRates.len() != n {
+                return Err(Cow::Borrowed(
+                    "BalancerV3.getPoolTokenRates length mismatch",
+                ));
+            }
+            let mut combined = Vec::with_capacity(n);
+            for (dec_scale, rate) in rates
+                .decimalScalingFactors
+                .iter()
+                .zip(rates.tokenRates.iter())
+            {
+                let eff = dec_scale
+                    .checked_mul(*rate)
+                    .ok_or(Cow::Borrowed("BalancerV3 scaling factor overflow"))?;
+                combined.push(eff);
+            }
+            combined
+        }
+        _ => token_ids
+            .iter()
+            .map(|&tid| {
+                let dec = token_meta_for(token_metas, tid).map_or(18, |m| m.decimals);
+                pow10_u256(36u8.saturating_sub(dec))
+            })
+            .collect(),
+    };
+
+    let swap_fee_raw = match vault_binding {
+        BalancerVaultBinding::V2 { .. } => {
+            balancer_ext::getSwapFeePercentageCall::abi_decode_returns(require_ok_bytes(
+                results,
+                3,
+                "BalancerV2.getSwapFeePercentage",
+            )?)
+            .map_err(|e| Cow::Owned(format!("BalancerV2.getSwapFeePercentage decode: {e}")))?
+        }
+        BalancerVaultBinding::V3 { .. } => {
+            balancer_ext::getStaticSwapFeePercentageCall::abi_decode_returns(require_ok_bytes(
+                results,
+                3,
+                "BalancerV3.VaultExtension.getStaticSwapFeePercentage",
+            )?)
+            .map_err(|e| {
+                Cow::Owned(format!(
+                    "BalancerV3.VaultExtension.getStaticSwapFeePercentage decode: {e}"
+                ))
+            })?
+        }
+    };
+    let swap_fee_wad = u64::try_from(swap_fee_raw)
+        .map_err(|_| Cow::Borrowed("Balancer swapFeePercentage exceeds u64"))?;
+
+    Ok((balances, scaling_factors, swap_fee_wad))
+}
+
 fn decode_pass1_balancer(
     address: Address,
+    vault_binding: BalancerVaultBinding,
     tokens: &[Address],
     results: &[hpm_rpc::MulticallResult],
     token_map: &HashMap<Address, TokenId>,
@@ -1441,15 +1696,13 @@ fn decode_pass1_balancer(
         token_ids.push(tid);
     }
 
-    let balances = balancer_ext::getBalancesCall::abi_decode_returns(require_ok_bytes(
+    let (balances, scaling_factors, swap_fee_wad) = decode_balancer_balances_and_scaling(
+        vault_binding,
+        tokens,
+        &token_ids,
         results,
-        0,
-        "Balancer.getBalances",
-    )?)
-    .map_err(|e| Cow::Owned(format!("Balancer.getBalances decode: {e}")))?;
-    if balances.len() != n {
-        return Err(Cow::Borrowed("Balancer.getBalances length mismatch"));
-    }
+        token_metas,
+    )?;
 
     let weights_wad = match results.get(1) {
         Some(r) if r.succeeded => {
@@ -1471,31 +1724,6 @@ fn decode_pass1_balancer(
             vec![U256::from(equal); n]
         }
     };
-
-    let scaling_factors = match results.get(2) {
-        Some(r) if r.succeeded => {
-            let s = balancer_ext::getScalingFactorsCall::abi_decode_returns(r.return_data.as_ref())
-                .map_err(|e| Cow::Owned(format!("Balancer.getScalingFactors decode: {e}")))?;
-            if s.len() != n {
-                return Err(Cow::Borrowed("Balancer.getScalingFactors length mismatch"));
-            }
-            s
-        }
-        _ => token_ids
-            .iter()
-            .map(|&tid| {
-                let dec = token_meta_for(token_metas, tid).map_or(18, |m| m.decimals);
-                pow10_u256(36u8.saturating_sub(dec))
-            })
-            .collect(),
-    };
-
-    let swap_fee_raw = balancer_ext::getSwapFeePercentageCall::abi_decode_returns(
-        require_ok_bytes(results, 3, "Balancer.getSwapFeePercentage")?,
-    )
-    .map_err(|e| Cow::Owned(format!("Balancer.getSwapFeePercentage decode: {e}")))?;
-    let swap_fee_wad = u64::try_from(swap_fee_raw)
-        .map_err(|_| Cow::Borrowed("Balancer swapFeePercentage exceeds u64"))?;
 
     let amplification = match results.get(4) {
         Some(r) if r.succeeded => {
@@ -1538,13 +1766,13 @@ fn decode_pass1_balancer(
 
 #[expect(
     clippy::too_many_lines,
-    reason = "two-pass batched Multicall3 tickBitmap + ticks/getTickInfo hydration across UniV3, AeroCL, and UniV4"
+    reason = "two-pass batched Multicall3 tickBitmap + ticks/getTickInfo hydration across UniV3, AeroCL, and UniV4 with fail-closed gap rejection"
 )]
 async fn hydrate_clmm_tick_pages(
     client: &ErpcClient,
     header: &SnapshotHeader,
     hydrated: &mut [HydratedPoolData],
-) -> Result<(), IndexerError> {
+) -> Result<BTreeMap<usize, Cow<'static, str>>, IndexerError> {
     struct BitmapCallMeta {
         hydrated_idx: usize,
         word_pos: i16,
@@ -1627,21 +1855,38 @@ async fn hydrate_clmm_tick_pages(
         }
     }
 
+    let mut failed_pools: BTreeMap<usize, Cow<'static, str>> = BTreeMap::new();
     if bitmap_reqs.is_empty() {
-        return Ok(());
+        return Ok(failed_pools);
     }
 
     let bitmap_outputs = client.multicall3_pinned(header, &bitmap_reqs).await?;
+    if bitmap_outputs.len() != bitmap_meta.len() {
+        return Err(IndexerError::InvalidInput(Cow::Borrowed(
+            "Multicall3 tickBitmap response count mismatch",
+        )));
+    }
 
     let mut tick_reqs = Vec::new();
     let mut tick_meta = Vec::new();
 
     for (meta, res) in bitmap_meta.iter().zip(bitmap_outputs.iter()) {
+        if failed_pools.contains_key(&meta.hydrated_idx) {
+            continue;
+        }
         if !res.succeeded {
+            failed_pools.insert(
+                meta.hydrated_idx,
+                Cow::Borrowed("CLMM tickBitmap read failed — refusing partial tick window"),
+            );
             continue;
         }
         let Ok(word_val) = univ3_ext::tickBitmapCall::abi_decode_returns(res.return_data.as_ref())
         else {
+            failed_pools.insert(
+                meta.hydrated_idx,
+                Cow::Borrowed("CLMM tickBitmap ABI decode failed — refusing partial tick window"),
+            );
             continue;
         };
         if word_val.is_zero() {
@@ -1699,51 +1944,67 @@ async fn hydrate_clmm_tick_pages(
         }
     }
 
-    if tick_reqs.is_empty() {
-        return Ok(());
+    if !tick_reqs.is_empty() {
+        let tick_outputs = client.multicall3_pinned(header, &tick_reqs).await?;
+        if tick_outputs.len() != tick_meta.len() {
+            return Err(IndexerError::InvalidInput(Cow::Borrowed(
+                "Multicall3 ticks response count mismatch",
+            )));
+        }
+        for (meta, res) in tick_meta.iter().zip(tick_outputs.iter()) {
+            if failed_pools.contains_key(&meta.hydrated_idx) {
+                continue;
+            }
+            if !res.succeeded {
+                failed_pools.insert(
+                    meta.hydrated_idx,
+                    Cow::Borrowed("CLMM tick read failed — refusing partial tick window"),
+                );
+                continue;
+            }
+            let liq_net_opt = match meta.tag {
+                PoolKindTag::UniV3 => {
+                    univ3_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
+                        .ok()
+                        .map(|t| t.liquidityNet)
+                }
+                PoolKindTag::AeroCl => {
+                    slipstream_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
+                        .ok()
+                        .map(|t| t.liquidityNet)
+                        .or_else(|| {
+                            univ3_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
+                                .ok()
+                                .map(|t| t.liquidityNet)
+                        })
+                }
+                PoolKindTag::UniV4 => {
+                    uni_v4_abi::getTickInfoCall::abi_decode_returns(res.return_data.as_ref())
+                        .ok()
+                        .map(|t| t.liquidityNet)
+                }
+                _ => None,
+            };
+            let Some(liq_net) = liq_net_opt else {
+                failed_pools.insert(
+                    meta.hydrated_idx,
+                    Cow::Borrowed("CLMM tick ABI decode failed — refusing partial tick window"),
+                );
+                continue;
+            };
+            if let Some(
+                HydratedPoolData::Clmm { ticks, .. } | HydratedPoolData::UniV4 { ticks, .. },
+            ) = hydrated.get_mut(meta.hydrated_idx)
+            {
+                ticks.push((meta.tick_idx, liq_net));
+            }
+        }
     }
 
-    let tick_outputs = client.multicall3_pinned(header, &tick_reqs).await?;
-    for (meta, res) in tick_meta.iter().zip(tick_outputs.iter()) {
-        if !res.succeeded {
+    for (idx, item) in hydrated.iter_mut().enumerate() {
+        if failed_pools.contains_key(&idx) {
             continue;
         }
-        let liq_net_opt = match meta.tag {
-            PoolKindTag::UniV3 => {
-                univ3_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
-                    .ok()
-                    .map(|t| t.liquidityNet)
-            }
-            PoolKindTag::AeroCl => {
-                slipstream_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
-                    .ok()
-                    .map(|t| t.liquidityNet)
-                    .or_else(|| {
-                        univ3_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
-                            .ok()
-                            .map(|t| t.liquidityNet)
-                    })
-            }
-            PoolKindTag::UniV4 => {
-                uni_v4_abi::getTickInfoCall::abi_decode_returns(res.return_data.as_ref())
-                    .ok()
-                    .map(|t| t.liquidityNet)
-            }
-            _ => None,
-        };
-        if let Some(liq_net) = liq_net_opt
-            && let Some(pool) = hydrated.get_mut(meta.hydrated_idx)
-        {
-            match pool {
-                HydratedPoolData::Clmm { ticks, .. } | HydratedPoolData::UniV4 { ticks, .. } => {
-                    ticks.push((meta.tick_idx, liq_net));
-                }
-                _ => {}
-            }
-        }
-    }
-
-    for item in hydrated.iter_mut() {
         match item {
             HydratedPoolData::Clmm { ticks, .. } | HydratedPoolData::UniV4 { ticks, .. } => {
                 ticks.sort_unstable_by_key(|&(t, _)| t);
@@ -1753,10 +2014,10 @@ async fn hydrate_clmm_tick_pages(
         }
     }
 
-    Ok(())
+    Ok(failed_pools)
 }
 
-const fn tick_to_word_pos(tick: i32, tick_spacing: i32) -> i32 {
+pub(crate) const fn tick_to_word_pos(tick: i32, tick_spacing: i32) -> i32 {
     let compressed = tick.div_euclid(tick_spacing);
     compressed >> 8
 }

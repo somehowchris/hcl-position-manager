@@ -212,7 +212,7 @@ impl ConvexRouter {
             trade.amount_in,
             request.max_splits,
             request.max_slippage_bps,
-            request.top_m_candidates,
+            request.top_m_candidates.max(4),
             gas_ctx,
             deadline,
         )?;
@@ -224,15 +224,25 @@ impl ConvexRouter {
         let best_spot_out = best_spot_reference_output(snapshot, &subgraph.paths, trade.amount_in);
         let total_us = elapsed_us(total_start);
 
-        // Stage 5: Assemble Top-M finalists enforcing per-position fairness & exact allocation!
+        // Stage 5: Assemble Top-M finalists enforcing per-position post-slippage `min_amount_out`
+        // bounds strictly against each candidate's emitted enforceable terminal leg floors!
         let mut finalists: SmallVec<[RouteCandidate; 4]> = SmallVec::new();
+        let mut top_insufficient_err: Option<RoutingError> = None;
         for eval in search.ranked_candidates {
-            let Ok(allocations) = allocate_proceeds_to_demands(
+            let allocations = match allocate_proceeds_to_demands(
                 &request.demands,
                 cow,
                 &[eval.replay.total_amount_out],
-            ) else {
-                continue;
+                &[eval.replay.total_min_amount_out],
+            ) {
+                Ok(allocs) => allocs,
+                Err(err @ RoutingError::InsufficientOutput { .. }) => {
+                    if top_insufficient_err.is_none() {
+                        top_insufficient_err = Some(err);
+                    }
+                    continue;
+                }
+                Err(_) => continue,
             };
 
             let mut net_in = SmallVec::new();
@@ -287,9 +297,11 @@ impl ConvexRouter {
         let best = finalists
             .first()
             .ok_or_else(|| {
-                RoutingError::Infeasible(
-                    "no candidate route met per-position min_amount_out bounds".to_owned(),
-                )
+                top_insufficient_err.unwrap_or_else(|| {
+                    RoutingError::Infeasible(
+                        "no candidate route met per-position min_amount_out bounds".to_owned(),
+                    )
+                })
             })?
             .plan
             .clone();
@@ -321,6 +333,7 @@ impl ConvexRouter {
         let mut net_in: SmallVec<[(AssetId, U256); 4]> = SmallVec::new();
         let mut net_out: SmallVec<[(AssetId, U256); 4]> = SmallVec::new();
         let mut ext_outputs: Vec<U256> = Vec::with_capacity(cow.external_trades.len());
+        let mut ext_min_outputs: Vec<U256> = Vec::with_capacity(cow.external_trades.len());
 
         let mut total_scanned: u32 = 0;
         let mut total_selected: u32 = 0;
@@ -430,6 +443,7 @@ impl ConvexRouter {
             let mut split_map: SmallVec<[(u8, u8); 6]> = SmallVec::new();
             let mut trade_legs_count: usize = 0;
             let mut trade_legs_gas: u64 = 0;
+            let mut trade_realized_min_out = U256::ZERO;
             for leg in &chosen.replay.legs {
                 let tid_in = crate::cow::resolve_asset_token_id(&working_snapshot, leg.token_in)?;
                 let tid_out = crate::cow::resolve_asset_token_id(&working_snapshot, leg.token_out)?;
@@ -443,8 +457,8 @@ impl ConvexRouter {
                 .map_err(|err| RoutingError::from_protocol_error(leg.pool_id, err))?;
 
                 if applied.amount_out != leg.expected_amount_out {
-                    return Err(RoutingError::Infeasible(
-                        "multi-trade commit replay diverged from Stage-4 overlay output".to_owned(),
+                    return Err(RoutingError::InvalidSnapshot(
+                        "multi-trade commit replay diverged from Stage-4 overlay output",
                     ));
                 }
 
@@ -469,9 +483,20 @@ impl ConvexRouter {
                 committed_leg.crossed_ticks = applied.crossed_ticks;
                 committed_leg.split_index = mapped_split;
 
+                if committed_leg.token_out == trade.token_out {
+                    trade_realized_min_out = trade_realized_min_out
+                        .checked_add(committed_leg.min_amount_out)
+                        .ok_or(RoutingError::MathOverflow)?;
+                }
+
                 trade_legs_gas = trade_legs_gas.saturating_add(applied.estimated_gas);
                 trade_legs_count = trade_legs_count.saturating_add(1);
                 all_legs.push(committed_leg);
+            }
+            if trade_realized_min_out != chosen.replay.total_min_amount_out {
+                return Err(RoutingError::InvalidSnapshot(
+                    "multi-trade commit terminal leg floor diverged from Stage-4 replay",
+                ));
             }
             let trade_realized_out = chosen.replay.total_amount_out;
             total_legs_gas = total_legs_gas.saturating_add(trade_legs_gas);
@@ -482,11 +507,13 @@ impl ConvexRouter {
             stage4_us = stage4_us.saturating_add(elapsed_us(s4_t0));
 
             ext_outputs.push(trade_realized_out);
+            ext_min_outputs.push(trade_realized_min_out);
             accumulate_token_amount(&mut net_in, trade.token_in, trade.amount_in)?;
             accumulate_token_amount(&mut net_out, trade.token_out, trade_realized_out)?;
         }
 
-        let allocations = allocate_proceeds_to_demands(&request.demands, cow, &ext_outputs)?;
+        let allocations =
+            allocate_proceeds_to_demands(&request.demands, cow, &ext_outputs, &ext_min_outputs)?;
         let portfolio_gas_ctx = GasContext {
             gas_price_wei: request.gas_price_wei,
             l1_base_fee_wei: request.l1_base_fee_wei,
@@ -620,7 +647,7 @@ fn build_cow_only_result(
     cow_pairs: u32,
     total_start: Instant,
 ) -> Result<RoutingResult, RoutingError> {
-    let allocations = allocate_proceeds_to_demands(&request.demands, cow, &[])?;
+    let allocations = allocate_proceeds_to_demands(&request.demands, cow, &[], &[])?;
     let total_cow_out = allocations
         .first()
         .map_or(U256::ZERO, |a| a.allocated_amount_out);

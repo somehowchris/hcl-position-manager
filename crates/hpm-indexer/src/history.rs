@@ -480,22 +480,58 @@ pub async fn resolve_block_by_timestamp_cached(
         ))));
     }
 
-    // 1. Direct O(1) hit in `ts_to_block` redb table.
+    let mut rpc_calls_used: usize = 0;
+
+    // 1. Direct O(1) hit in `ts_to_block` redb table — verified canonical against eRPC (`M12`).
     if let Some(cached) = store.get_cached_ts_resolution(chain, target_unix_secs)?
         && cached.block_number >= low_block
         && cached.block_number <= high_block
         && cached.timestamp <= target_unix_secs
     {
-        return Ok(TimestampBlockResolution {
-            target_unix_secs,
-            header: cached,
-            origin: CacheOrigin::RedbCache,
-            rpc_calls_used: 0,
-        });
+        let mut canonical_ok =
+            verify_cached_header_or_invalidate(client, store, chain, &cached, &mut rpc_calls_used)
+                .await?;
+        if canonical_ok
+            && let Some(next_blk) = cached.block_number.checked_add(1)
+            && next_blk <= high_block
+            && let Some(next_hdr) = store.get_cached_block_header(chain, next_blk)?
+        {
+            canonical_ok = verify_cached_header_or_invalidate(
+                client,
+                store,
+                chain,
+                &next_hdr,
+                &mut rpc_calls_used,
+            )
+            .await?;
+        }
+        if canonical_ok {
+            return Ok(TimestampBlockResolution {
+                target_unix_secs,
+                header: cached,
+                origin: CacheOrigin::RedbCache,
+                rpc_calls_used,
+            });
+        }
     }
 
-    // 2. Bracket narrowing from cached archive block headers in `redb`.
-    let bracket = store.cached_timestamp_bracket(chain, target_unix_secs, low_block, high_block)?;
+    // 2. Bracket narrowing from cached archive block headers in `redb` — verified canonical (`M12`).
+    let mut bracket =
+        store.cached_timestamp_bracket(chain, target_unix_secs, low_block, high_block)?;
+    if let Some(lo) = bracket.lower
+        && !verify_cached_header_or_invalidate(client, store, chain, &lo, &mut rpc_calls_used)
+            .await?
+    {
+        bracket.lower = None;
+        bracket.upper = None;
+    }
+    if let Some(hi) = bracket.upper
+        && !verify_cached_header_or_invalidate(client, store, chain, &hi, &mut rpc_calls_used)
+            .await?
+    {
+        bracket.upper = None;
+    }
+
     if let Some(lo) = bracket.lower {
         let proven_adjacent = bracket
             .upper
@@ -506,7 +542,7 @@ pub async fn resolve_block_by_timestamp_cached(
                 target_unix_secs,
                 header: lo,
                 origin: CacheOrigin::RedbCache,
-                rpc_calls_used: 0,
+                rpc_calls_used,
             });
         }
         if lo.block_number == high_block {
@@ -516,12 +552,11 @@ pub async fn resolve_block_by_timestamp_cached(
                 target_unix_secs,
                 header: lo,
                 origin: CacheOrigin::RedbCache,
-                rpc_calls_used: 0,
+                rpc_calls_used,
             });
         }
     }
 
-    let mut rpc_calls_used: usize = 0;
     let mut search_low = bracket.lower.map_or(low_block, |h| h.block_number);
     let mut search_high = bracket
         .upper
@@ -752,21 +787,56 @@ pub async fn reconstruct_wallet_history(
     )
     .await?;
 
-    // Resolve block timestamps for cashflow blocks via redb cache / archive headers.
+    // Verify canonicality of the upper schedule anchor AFTER log scanning so a mid-scan reorg can
+    // never combine orphaned headers/checkpoints with replacement-branch logs (`M12`).
+    if let Err(err) = client.verify_header_canonical(&last_res.header).await {
+        if matches!(
+            err,
+            RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }
+        ) {
+            store.invalidate_history_caches_from_block(req.chain, scan_from)?;
+        }
+        return Err(IndexerError::Rpc(err));
+    }
+
+    // Resolve block timestamps for genuine external cashflows only (excluding internal protocol
+    // wrap/deposit/withdraw/mint/burn/swap legs per `M13`).
     let mut block_ts_map: BTreeMap<u64, u64> = BTreeMap::new();
     for s in &schedule {
         block_ts_map.insert(s.header.block_number, s.header.timestamp);
     }
+    let tx_summaries = summarize_tx_activity(&footprint.interactions);
+    let chain_id = req.chain.chain_id();
     let mut all_cashflows = Vec::new();
     for inter in &footprint.interactions {
+        // Strictly ERC-20 transfers can represent external cashflows (`M13`).
+        if inter.event_name != "ERC20.Transfer" || inter.amount.is_zero() {
+            continue;
+        }
         let direction = match inter.direction {
             InteractionDirection::Inflow => CashflowDirection::Inflow,
             InteractionDirection::Outflow => CashflowDirection::Outflow,
             InteractionDirection::Neutral => continue,
         };
-        if inter.amount.is_zero() {
+        let tx_key = interaction_tx_key(inter);
+        if let Some(flags) = tx_summaries.get(&tx_key)
+            && (flags.has_protocol_lifecycle_event() || flags.has_opposing_erc20_pair())
+        {
             continue;
         }
+        if let Some(meta) = footprint.erc20_transfer_meta.get(&(
+            inter.block_number,
+            inter.tx_index,
+            inter.log_index,
+        )) && (meta.from == Some(Address::ZERO) || meta.to == Some(Address::ZERO))
+            && registry
+                .get_by_address(chain_id, inter.emitter)
+                .is_some_and(|vc| vc.protocol.eq_ignore_ascii_case("weth"))
+        {
+            // Registered WETH wrap/unwrap mint/burn is an internal native<->WETH conversion.
+            continue;
+        }
+
         let ts = if let Some(&cached_ts) = block_ts_map.get(&inter.block_number) {
             cached_ts
         } else {
@@ -805,7 +875,7 @@ pub async fn reconstruct_wallet_history(
     let mut prev_block: Option<u64> = None;
 
     for res in &schedule {
-        let hdr = res.header;
+        let mut hdr = res.header;
         let block_num = hdr.block_number;
 
         // Partition cashflows belonging to (prev_block, block_num] (or == block_num on first).
@@ -820,16 +890,31 @@ pub async fn reconstruct_wallet_history(
             .collect();
         prev_block = Some(block_num);
 
-        // Try persistent redb historical checkpoint cache first when enabled.
-        let (native_balance, raw_positions, origin) = if req.cache_mode
-            == CheckpointCacheMode::UseAndPopulateCache
+        // Try persistent redb historical checkpoint cache first when enabled — ALWAYS verifying
+        // live canonicality via `erpc.verify_header_canonical` before serving cached data (`M12`).
+        let mut cached_hit: Option<(Known<U256>, Vec<DiscoveredPosition>)> = None;
+        if req.cache_mode == CheckpointCacheMode::UseAndPopulateCache
             && let Some(raw_bytes) =
                 store.get_raw_historical_checkpoint(req.chain, req.owner, block_num)?
             && let Ok(cached) = decode_cached_checkpoint(&raw_bytes)
             && cached.block_hash == hdr.block_hash.0
             && cached.probe_fingerprint == probe_fingerprint
         {
-            let (nat, pos) = cached.into_runtime();
+            let mut verify_rpcs = 0usize;
+            if verify_cached_header_or_invalidate(client, store, req.chain, &hdr, &mut verify_rpcs)
+                .await?
+            {
+                cached_hit = Some(cached.into_runtime());
+            } else {
+                // Header was reorged off-chain: re-fetch live canonical header at `block_num`!
+                hdr = client
+                    .fetch_snapshot_header(req.chain, BlockNumberOrTag::Number(block_num))
+                    .await?;
+                store.cache_block_header(&hdr)?;
+            }
+        }
+
+        let (native_balance, raw_positions, origin) = if let Some((nat, pos)) = cached_hit {
             (nat, pos, CacheOrigin::RedbCache)
         } else {
             // Slice log footprint strictly up to `block_num` so earlier checkpoints never observe
@@ -912,6 +997,69 @@ pub async fn reconstruct_wallet_history(
     })
 }
 
+#[derive(Clone, Copy, Default)]
+struct TxActivityFlags(u8);
+
+impl TxActivityFlags {
+    const PROTOCOL_LIFECYCLE: u8 = 1 << 0;
+    const ERC20_INFLOW: u8 = 1 << 1;
+    const ERC20_OUTFLOW: u8 = 1 << 2;
+
+    const fn has_protocol_lifecycle_event(self) -> bool {
+        (self.0 & Self::PROTOCOL_LIFECYCLE) != 0
+    }
+
+    const fn has_opposing_erc20_pair(self) -> bool {
+        let pair = Self::ERC20_INFLOW | Self::ERC20_OUTFLOW;
+        (self.0 & pair) == pair
+    }
+}
+
+fn interaction_tx_key(inter: &crate::discovery::DiscoveredInteraction) -> (u64, B256, u64) {
+    if inter.tx_hash == B256::ZERO {
+        (inter.block_number, B256::ZERO, inter.tx_index)
+    } else {
+        (inter.block_number, inter.tx_hash, 0)
+    }
+}
+
+fn summarize_tx_activity(
+    interactions: &[crate::discovery::DiscoveredInteraction],
+) -> BTreeMap<(u64, B256, u64), TxActivityFlags> {
+    let mut map: BTreeMap<(u64, B256, u64), TxActivityFlags> = BTreeMap::new();
+    for inter in interactions {
+        let entry = map.entry(interaction_tx_key(inter)).or_default();
+        if inter.event_name != "ERC20.Transfer" {
+            entry.0 |= TxActivityFlags::PROTOCOL_LIFECYCLE;
+        } else if !inter.amount.is_zero() {
+            match inter.direction {
+                InteractionDirection::Inflow => entry.0 |= TxActivityFlags::ERC20_INFLOW,
+                InteractionDirection::Outflow => entry.0 |= TxActivityFlags::ERC20_OUTFLOW,
+                InteractionDirection::Neutral => {}
+            }
+        }
+    }
+    map
+}
+
+async fn verify_cached_header_or_invalidate(
+    client: &ErpcClient,
+    store: &IndexerStore,
+    chain: Chain,
+    header: &SnapshotHeader,
+    rpc_calls_used: &mut usize,
+) -> Result<bool, IndexerError> {
+    *rpc_calls_used = rpc_calls_used.saturating_add(1);
+    match client.verify_header_canonical(header).await {
+        Ok(()) => Ok(true),
+        Err(RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }) => {
+            store.invalidate_history_caches_from_block(chain, header.block_number)?;
+            Ok(false)
+        }
+        Err(err) => Err(IndexerError::Rpc(err)),
+    }
+}
+
 async fn fetch_or_cached_header(
     client: &ErpcClient,
     store: &IndexerStore,
@@ -919,7 +1067,9 @@ async fn fetch_or_cached_header(
     block_number: u64,
     rpc_calls_used: &mut usize,
 ) -> Result<SnapshotHeader, IndexerError> {
-    if let Some(cached) = store.get_cached_block_header(chain, block_number)? {
+    if let Some(cached) = store.get_cached_block_header(chain, block_number)?
+        && verify_cached_header_or_invalidate(client, store, chain, &cached, rpc_calls_used).await?
+    {
         return Ok(cached);
     }
     *rpc_calls_used = rpc_calls_used.saturating_add(1);

@@ -37,23 +37,24 @@ use hpm_indexer::abi_ext::{
     balancer_ext, curve_ng_ext, pendle_ext, rewards_ext, slipstream_ext, solidly_v2_ext, univ3_ext,
 };
 use hpm_indexer::{
-    AssetBasePrice, BytecodeCheckPolicy, CacheOrigin, CashflowDirection, CheckpointCadence,
-    DeltaSyncConfig, DeltaSyncEngine, DiscoveredPositionKind, HistoricalPricingTable,
-    HubTokenClass, HydrationConfig, IndexerError, IndexerStore, PoolSeed, PositionActivityStatus,
-    TickHydrationMode, TokenSeed, WalletDiscoveryRequest, WalletHistoryRequest,
-    compute_univ4_pool_id, discover_wallet_positions, hydrate_latest_pool_snapshot,
-    hydrate_pool_snapshot, reconstruct_wallet_history, resolve_block_by_timestamp_cached,
-    resolve_checkpoint_schedule,
+    AssetBasePrice, BalancerVaultBinding, BytecodeCheckPolicy, CacheOrigin, CashflowDirection,
+    CheckpointCadence, DeltaSyncConfig, DeltaSyncEngine, DiscoveredPositionKind,
+    HistoricalPricingTable, HubTokenClass, HydrationConfig, IndexerError, IndexerStore, PoolSeed,
+    PositionActivityStatus, ReversibleAuxiliaryDelta, TickHydrationMode, TokenSeed,
+    WalletDiscoveryRequest, WalletHistoryRequest, compute_univ4_pool_id, discover_wallet_positions,
+    hydrate_latest_pool_snapshot, hydrate_pool_snapshot, reconstruct_wallet_history,
+    resolve_block_by_timestamp_cached, resolve_checkpoint_schedule,
 };
 use hpm_pool_state::{
-    AddressBytes, CustodyKind, HookPolicy, PoolKindTag, PoolSnapshot, SolidlyCurveKind, TokenFlags,
-    UniV4PoolKey, VaultPauseState,
+    AddressBytes, B256Bytes, BlockHeaderRecord, CustodyKind, HookPolicy, PoolKindTag, PoolSnapshot,
+    ReversibleBlockDelta, SolidlyCurveKind, TokenFlags, UniV2Delta, UniV4PoolKey, VaultPauseState,
 };
 use hpm_protocols::abi::{
     aave_v3 as aave_v3_abi, erc20 as erc20_abi, erc721 as erc721_abi, erc4626 as erc4626_abi,
     pendle as pendle_abi, solidly_v2 as solidly_v2_abi, uniswap_v2 as uni_v2_abi,
     uniswap_v3 as uni_v3_abi, uniswap_v4 as uni_v4_abi,
 };
+use hpm_protocols::math::quote_pool_swap;
 use hpm_registry::ContractRegistry;
 use hpm_rpc::multicall::{Result3, aggregate3Call};
 use hpm_rpc::{
@@ -138,6 +139,15 @@ impl MockLogEntry {
 
 type CallResponseMap = BTreeMap<(B256, Address, Vec<u8>), (bool, Vec<u8>)>;
 
+#[derive(Clone, Debug)]
+struct MidSyncReorgTrigger {
+    trigger_on_log_call_num: usize,
+    flip_before_log_read: bool,
+    replacement_block: MockBlock,
+    replacement_logs: Vec<MockLogEntry>,
+    fired: bool,
+}
+
 #[derive(Default)]
 struct MockRpcState {
     latest_block: u64,
@@ -153,6 +163,8 @@ struct MockRpcState {
     logs: Vec<MockLogEntry>,
     /// Optional max block span for `eth_getLogs` (triggers `-32005` when exceeded).
     max_log_span: Option<u64>,
+    /// Optional deterministic mid-sync reorg trigger on `eth_getLogs` (`M9` regression test).
+    mid_sync_reorg: Option<MidSyncReorgTrigger>,
     /// Counters for telemetry verification.
     block_header_calls: AtomicUsize,
     multicall_calls: AtomicUsize,
@@ -518,7 +530,39 @@ async fn spawn_mock_erpc(
                     .cloned()
                     .unwrap_or_default();
 
-                let resp_val = {
+                let resp_val = if method == "eth_getLogs" && st.read().mid_sync_reorg.is_some() {
+                    let mut guard = st.write();
+                    let next_call_num = guard.log_calls.load(Ordering::SeqCst).saturating_add(1);
+                    let should_flip_before = guard.mid_sync_reorg.as_ref().is_some_and(|t| {
+                        !t.fired
+                            && t.flip_before_log_read
+                            && t.trigger_on_log_call_num == next_call_num
+                    });
+                    if should_flip_before && let Some(mut trig) = guard.mid_sync_reorg.take() {
+                        trig.fired = true;
+                        let repl_num = trig.replacement_block.number;
+                        guard.put_block(trig.replacement_block.clone());
+                        guard.logs.retain(|l| l.block_number != repl_num);
+                        guard.logs.extend(trig.replacement_logs.clone());
+                        guard.mid_sync_reorg = Some(trig);
+                    }
+                    let resp = handle_mock_rpc(&guard, &id, method, &params);
+                    let cur_call_num = guard.log_calls.load(Ordering::SeqCst);
+                    let should_flip_after = guard.mid_sync_reorg.as_ref().is_some_and(|t| {
+                        !t.fired
+                            && !t.flip_before_log_read
+                            && t.trigger_on_log_call_num == cur_call_num
+                    });
+                    if should_flip_after && let Some(mut trig) = guard.mid_sync_reorg.take() {
+                        trig.fired = true;
+                        let repl_num = trig.replacement_block.number;
+                        guard.put_block(trig.replacement_block.clone());
+                        guard.logs.retain(|l| l.block_number != repl_num);
+                        guard.logs.extend(trig.replacement_logs.clone());
+                        guard.mid_sync_reorg = Some(trig);
+                    }
+                    resp
+                } else {
                     let guard = st.read();
                     handle_mock_rpc(&guard, &id, method, &params)
                 };
@@ -712,7 +756,7 @@ async fn live_multicall3_hydration_covers_all_9_pool_families_ticks_and_registry
         univ3_ext::tickSpacingCall {}.abi_encode(),
         univ3_ext::tickSpacingCall::abi_encode_returns(&Signed::<24, 1>::try_from(60).unwrap()),
     );
-    // Word 0 has bit 0 (tick 0) and bit 2 (tick 120) set!
+    // Word 0 has bit 0 (tick 0) and bit 2 (tick 120) set; adjacent words -1 & +1 are empty (`M11`).
     let mut bm0 = U256::ZERO;
     bm0.set_bit(0, true);
     bm0.set_bit(2, true);
@@ -722,6 +766,17 @@ async fn live_multicall3_hydration_covers_all_9_pool_families_ticks_and_registry
         univ3_ext::tickBitmapCall { wordPosition: 0 }.abi_encode(),
         univ3_ext::tickBitmapCall::abi_encode_returns(&bm0),
     );
+    for empty_word in [-1i16, 1i16] {
+        mock.set_call_ok(
+            bh,
+            p_v3,
+            univ3_ext::tickBitmapCall {
+                wordPosition: empty_word,
+            }
+            .abi_encode(),
+            univ3_ext::tickBitmapCall::abi_encode_returns(&U256::ZERO),
+        );
+    }
     mock.set_call_ok(
         bh,
         p_v3,
@@ -830,6 +885,18 @@ async fn live_multicall3_hydration_covers_all_9_pool_families_ticks_and_registry
         .abi_encode(),
         uni_v4_abi::getTickBitmapCall::abi_encode_returns(&v4_bm),
     );
+    for empty_word in [-1i16, 1i16] {
+        mock.set_call_ok(
+            bh,
+            p_v4_state_view,
+            uni_v4_abi::getTickBitmapCall {
+                poolId: v4_id_safe,
+                tick: empty_word,
+            }
+            .abi_encode(),
+            uni_v4_abi::getTickBitmapCall::abi_encode_returns(&U256::ZERO),
+        );
+    }
     mock.set_call_ok(
         bh,
         p_v4_state_view,
@@ -928,15 +995,24 @@ async fn live_multicall3_hydration_covers_all_9_pool_families_ticks_and_registry
         );
     }
 
-    // 7. Balancer
+    // 7. Balancer V2 via canonical IVault.getPoolTokens(poolId) (`M16`) — ZERO pool getBalances()!
+    let bal_v2_vault = address!("BA12222222228d8Ba445958a75a0704d566BF2C8");
+    let bal_v2_pool_id = B256::repeat_byte(0xB2);
     mock.set_call_ok(
         bh,
-        p_balancer,
-        balancer_ext::getBalancesCall {}.abi_encode(),
-        balancer_ext::getBalancesCall::abi_encode_returns(&vec![
-            U256::from(100_000_000_000_000_000_000u128),
-            U256::from(300_000_000_000u128),
-        ]),
+        bal_v2_vault,
+        balancer_ext::getPoolTokensCall {
+            poolId: bal_v2_pool_id,
+        }
+        .abi_encode(),
+        balancer_ext::getPoolTokensCall::abi_encode_returns(&balancer_ext::getPoolTokensReturn {
+            tokens: vec![weth, usdc],
+            balances: vec![
+                U256::from(100_000_000_000_000_000_000u128),
+                U256::from(300_000_000_000u128),
+            ],
+            lastChangeBlock: U256::from(25_000_000u64),
+        }),
     );
     mock.set_call_ok(
         bh,
@@ -1030,12 +1106,9 @@ async fn live_multicall3_hydration_covers_all_9_pool_families_ticks_and_registry
     );
     mock.set_call_ok(
         bh,
-        p_erc4626,
-        erc4626_abi::maxRedeemCall {
-            owner: Address::ZERO,
-        }
-        .abi_encode(),
-        erc4626_abi::maxRedeemCall::abi_encode_returns(&U256::from(50_000_000_000u128)),
+        usdc,
+        erc20_abi::balanceOfCall { account: p_erc4626 }.abi_encode(),
+        erc20_abi::balanceOfCall::abi_encode_returns(&U256::from(600_000_000_000u128)),
     );
 
     let state = Arc::new(RwLock::new(mock));
@@ -1152,6 +1225,10 @@ async fn live_multicall3_hydration_covers_all_9_pool_families_ticks_and_registry
         },
         PoolSeed::Balancer {
             address: p_balancer,
+            vault_binding: BalancerVaultBinding::V2 {
+                vault: bal_v2_vault,
+                pool_id: bal_v2_pool_id,
+            },
             tokens: vec![weth, usdc],
             expected_codehash: Some(good_codehash),
         },
@@ -1307,9 +1384,34 @@ async fn live_multicall3_hydration_covers_all_9_pool_families_ticks_and_registry
     assert!(!snap.bitmaps.hook_safe_pools.contains(denied_pid));
     assert_eq!(snap.bitmaps.active_pools.len(), 10);
     assert_eq!(snap.bitmaps.hook_safe_pools.len(), 9);
-    // Pendle pool touches (SY, PT) which are non-hub tokens -> excluded from touching_hubs!
-    let pendle_pid = snap.pendle.pool_ids.first().unwrap().0;
+    // Pendle pool touches [PT, SY] (`M14`) which are non-hub tokens -> excluded from touching_hubs!
+    let pendle_pid_typed = *snap.pendle.pool_ids.first().unwrap();
+    let pendle_pid = pendle_pid_typed.0;
     assert!(!snap.bitmaps.touching_hubs.contains(pendle_pid));
+    let pendle_tokens = snap.csr.tokens_for_pool(pendle_pid_typed).unwrap();
+    assert_eq!(pendle_tokens.len(), 2);
+    assert_eq!(
+        snap.tokens
+            .get(usize::try_from(pendle_tokens.first().unwrap().0).unwrap())
+            .unwrap()
+            .address
+            .to_address(),
+        pt_tok
+    );
+    assert_eq!(
+        snap.tokens
+            .get(usize::try_from(pendle_tokens.get(1).unwrap().0).unwrap())
+            .unwrap()
+            .address
+            .to_address(),
+        sy_tok
+    );
+    // ERC-4626 vault-wide max_redeem derived from asset.balanceOf(vault) (`M17`):
+    // 600_000_000_000 * 1_000_000_000_000 / 1_200_000_000_000 = 500_000_000_000 shares!
+    assert_eq!(
+        snap.erc4626.max_redeem.first().map(|u| u.to_u256()),
+        Some(U256::from(500_000_000_000u128))
+    );
 
     // Crash-atomic rkyv publication + reload via IndexerStore!
     let tmp = TempDir::new().unwrap();
@@ -1407,18 +1509,33 @@ async fn delta_sync_adaptive_logs_reorg_unwind_and_crash_recovery() {
         univ3_ext::tickSpacingCall {}.abi_encode(),
         univ3_ext::tickSpacingCall::abi_encode_returns(&Signed::<24, 1>::try_from(60).unwrap()),
     );
-    mock.set_call_ok(
-        b1000.hash,
-        vault,
-        erc4626_abi::totalAssetsCall {}.abi_encode(),
-        erc4626_abi::totalAssetsCall::abi_encode_returns(&U256::from(5_000u64)),
-    );
-    mock.set_call_ok(
-        b1000.hash,
-        vault,
-        erc20_abi::totalSupplyCall {}.abi_encode(),
-        erc20_abi::totalSupplyCall::abi_encode_returns(&U256::from(5_000u64)),
-    );
+    // Authoritative pinned ERC-4626 state across baseline + Fork A blocks (`M10` + `M17`):
+    for (bh_pin, assets_val, supply_val) in [
+        (b1000.hash, 5_000u64, 5_000u64),
+        (b1001.hash, 5_500u64, 5_500u64),
+        (b1002.hash, 5_500u64, 5_500u64),
+        (b1003_a.hash, 14_500u64, 14_500u64),
+        (b1004_a.hash, 14_500u64, 14_500u64),
+    ] {
+        mock.set_call_ok(
+            bh_pin,
+            vault,
+            erc4626_abi::totalAssetsCall {}.abi_encode(),
+            erc4626_abi::totalAssetsCall::abi_encode_returns(&U256::from(assets_val)),
+        );
+        mock.set_call_ok(
+            bh_pin,
+            vault,
+            erc20_abi::totalSupplyCall {}.abi_encode(),
+            erc20_abi::totalSupplyCall::abi_encode_returns(&U256::from(supply_val)),
+        );
+        mock.set_call_ok(
+            bh_pin,
+            usdc,
+            erc20_abi::balanceOfCall { account: vault }.abi_encode(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::from(assets_val)),
+        );
+    }
 
     // Emit canonical logs on Fork A (blocks 1_001..=1_004):
     // Block 1_001: UniV2 Sync -> (1100, 1900), UniV3 Swap -> (sqrt+10, tick 5, liq 10_000), ERC4626 Deposit +500
@@ -1665,6 +1782,27 @@ async fn delta_sync_adaptive_logs_reorg_unwind_and_crash_recovery() {
         let mut w = state.write();
         w.put_block(b1003_b.clone());
         w.put_block(b1004_b.clone());
+        // Authoritative pinned ERC-4626 state on Fork B (no orphaned deposit -> remains 5_500):
+        for bh_b in [b1003_b.hash, b1004_b.hash] {
+            w.set_call_ok(
+                bh_b,
+                vault,
+                erc4626_abi::totalAssetsCall {}.abi_encode(),
+                erc4626_abi::totalAssetsCall::abi_encode_returns(&U256::from(5_500u64)),
+            );
+            w.set_call_ok(
+                bh_b,
+                vault,
+                erc20_abi::totalSupplyCall {}.abi_encode(),
+                erc20_abi::totalSupplyCall::abi_encode_returns(&U256::from(5_500u64)),
+            );
+            w.set_call_ok(
+                bh_b,
+                usdc,
+                erc20_abi::balanceOfCall { account: vault }.abi_encode(),
+                erc20_abi::balanceOfCall::abi_encode_returns(&U256::from(5_500u64)),
+            );
+        }
         // Replace orphaned Fork A logs at 1_003 with Fork B logs: UniV2 -> (1_500, 1_500)!
         w.logs.retain(|l| l.block_number <= 1_002);
         let sync_1003_b = uni_v2_abi::Sync {
@@ -1809,7 +1947,7 @@ async fn timestamp_to_block_monotonic_binary_search_and_redb_cache_hits() {
     assert_eq!(cold.origin, CacheOrigin::RpcArchive);
     assert!(cold.rpc_calls_used <= 12);
 
-    // Repeat identical query -> ZERO RPC calls!
+    // Repeat identical query -> redb cache hit with O(1) live canonicality verification (`M12`)!
     let calls_before = state.read().block_header_calls.load(Ordering::SeqCst);
     let warm = resolve_block_by_timestamp_cached(
         &client,
@@ -1824,11 +1962,12 @@ async fn timestamp_to_block_monotonic_binary_search_and_redb_cache_hits() {
     let calls_after = state.read().block_header_calls.load(Ordering::SeqCst);
     assert_eq!(warm.header.block_number, 10_300);
     assert_eq!(warm.origin, CacheOrigin::RedbCache);
-    assert_eq!(warm.rpc_calls_used, 0);
-    assert_eq!(calls_before, calls_after);
+    assert!(warm.rpc_calls_used <= 2);
+    assert!(warm.rpc_calls_used < cold.rpc_calls_used);
+    assert!(calls_after.saturating_sub(calls_before) <= 2);
 
     // Also cache block 10_301 directly or via a query -> then an intermediate timestamp (ts + 3611)
-    // is proven adjacent by redb bracket with ZERO RPC calls!
+    // is proven adjacent by redb bracket with O(1) live canonicality checks (`M12`)!
     let _ = resolve_block_by_timestamp_cached(
         &client,
         &store,
@@ -1852,10 +1991,14 @@ async fn timestamp_to_block_monotonic_binary_search_and_redb_cache_hits() {
     .unwrap();
     assert_eq!(adjacent.header.block_number, 10_300);
     assert_eq!(adjacent.origin, CacheOrigin::RedbCache);
-    assert_eq!(adjacent.rpc_calls_used, 0);
-    assert_eq!(
-        state.read().block_header_calls.load(Ordering::SeqCst),
-        calls_before_adj
+    assert!(adjacent.rpc_calls_used <= 2);
+    assert!(
+        state
+            .read()
+            .block_header_calls
+            .load(Ordering::SeqCst)
+            .saturating_sub(calls_before_adj)
+            <= 2
     );
 
     // Schedule resolution + persistence across restart!
@@ -1880,7 +2023,7 @@ async fn timestamp_to_block_monotonic_binary_search_and_redb_cache_hits() {
         vec![10_050, 10_100, 10_150, 10_200]
     );
 
-    // Drop & reopen store -> repeat schedule MUST use ZERO RPC calls!
+    // Drop & reopen store -> repeat schedule hits redb cache with O(1) canonicality checks (zero binary search)!
     drop(store);
     let reopened = IndexerStore::open(tmp.path()).unwrap();
     let calls_before_reopen = state.read().block_header_calls.load(Ordering::SeqCst);
@@ -1898,9 +2041,13 @@ async fn timestamp_to_block_monotonic_binary_search_and_redb_cache_hits() {
     .unwrap();
     assert_eq!(sched2.len(), 4);
     assert!(sched2.iter().all(|s| s.origin == CacheOrigin::RedbCache));
-    assert_eq!(
-        state.read().block_header_calls.load(Ordering::SeqCst),
-        calls_before_reopen
+    assert!(
+        state
+            .read()
+            .block_header_calls
+            .load(Ordering::SeqCst)
+            .saturating_sub(calls_before_reopen)
+            <= 8
     );
 
     // Timestamp strictly before low_block fails cleanly with BlockNotFound!
@@ -3262,17 +3409,31 @@ async fn balancer_scaling_fallback_amplification_normalization_and_tick_spacing_
         mock.code_by_addr.insert(addr, vec![0x60, 0x00, 0x55]);
     }
 
-    // 1. Balancer pool with reverted getScalingFactors (triggers fallback 10^(36-dec))
-    //    and stable getAmplificationParameter(value = 200_000, precision = 1_000) -> A = 200!
-    for pool in [bal_ok, bal_zero_prec, bal_huge_amp] {
+    // 1. Balancer V2 pools via canonical IVault.getPoolTokens(poolId) (`M16`) with reverted
+    //    getScalingFactors (triggers fallback 10^(36-dec)) and normalized amplification!
+    let bal_vault = address!("BA12222222228d8Ba445958a75a0704d566BF2C8");
+    let pid_ok = B256::repeat_byte(0x01);
+    let pid_zero_prec = B256::repeat_byte(0x02);
+    let pid_huge_amp = B256::repeat_byte(0x03);
+    for (pool, pool_id) in [
+        (bal_ok, pid_ok),
+        (bal_zero_prec, pid_zero_prec),
+        (bal_huge_amp, pid_huge_amp),
+    ] {
         mock.set_call_ok(
             bh,
-            pool,
-            balancer_ext::getBalancesCall {}.abi_encode(),
-            balancer_ext::getBalancesCall::abi_encode_returns(&vec![
-                U256::from(10_000_000_000_000_000_000u128),
-                U256::from(30_000_000_000u128),
-            ]),
+            bal_vault,
+            balancer_ext::getPoolTokensCall { poolId: pool_id }.abi_encode(),
+            balancer_ext::getPoolTokensCall::abi_encode_returns(
+                &balancer_ext::getPoolTokensReturn {
+                    tokens: vec![weth, usdc],
+                    balances: vec![
+                        U256::from(10_000_000_000_000_000_000u128),
+                        U256::from(30_000_000_000u128),
+                    ],
+                    lastChangeBlock: U256::from(500u64),
+                },
+            ),
         );
         mock.set_call_ok(
             bh,
@@ -3417,16 +3578,28 @@ async fn balancer_scaling_fallback_amplification_normalization_and_tick_spacing_
     let seeds = vec![
         PoolSeed::Balancer {
             address: bal_ok,
+            vault_binding: BalancerVaultBinding::V2 {
+                vault: bal_vault,
+                pool_id: pid_ok,
+            },
             tokens: vec![weth, usdc],
             expected_codehash: None,
         },
         PoolSeed::Balancer {
             address: bal_zero_prec,
+            vault_binding: BalancerVaultBinding::V2 {
+                vault: bal_vault,
+                pool_id: pid_zero_prec,
+            },
             tokens: vec![weth, usdc],
             expected_codehash: None,
         },
         PoolSeed::Balancer {
             address: bal_huge_amp,
+            vault_binding: BalancerVaultBinding::V2 {
+                vault: bal_vault,
+                pool_id: pid_huge_amp,
+            },
             tokens: vec![weth, usdc],
             expected_codehash: None,
         },
@@ -3948,10 +4121,14 @@ async fn timestamp_to_block_upper_bound_equal_timestamps_and_clamped_high_no_poi
             .unwrap();
     assert_eq!(warm.header.block_number, 102);
     assert_eq!(warm.origin, CacheOrigin::RedbCache);
-    assert_eq!(warm.rpc_calls_used, 0);
-    assert_eq!(
-        state.read().block_header_calls.load(Ordering::SeqCst),
-        before_rpcs
+    assert!(warm.rpc_calls_used <= 2);
+    assert!(
+        state
+            .read()
+            .block_header_calls
+            .load(Ordering::SeqCst)
+            .saturating_sub(before_rpcs)
+            <= 2
     );
 }
 
@@ -4022,6 +4199,17 @@ async fn clmm_mint_burn_modify_liquidity_updates_tick_net_reversibly_and_fails_c
         univ3_ext::tickBitmapCall { wordPosition: 0 }.abi_encode(),
         univ3_ext::tickBitmapCall::abi_encode_returns(&v3_bm),
     );
+    for empty_word in [-1i16, 1i16] {
+        mock.set_call_ok(
+            b1000.hash,
+            p_v3,
+            univ3_ext::tickBitmapCall {
+                wordPosition: empty_word,
+            }
+            .abi_encode(),
+            univ3_ext::tickBitmapCall::abi_encode_returns(&U256::ZERO),
+        );
+    }
     for (t, net) in [(0i32, 1_000i128), (120i32, -1_000i128)] {
         mock.set_call_ok(
             b1000.hash,
@@ -4082,6 +4270,18 @@ async fn clmm_mint_burn_modify_liquidity_updates_tick_net_reversibly_and_fails_c
         .abi_encode(),
         uni_v4_abi::getTickBitmapCall::abi_encode_returns(&v4_bm),
     );
+    for empty_word in [-1i16, 1i16] {
+        mock.set_call_ok(
+            b1000.hash,
+            v4_sv,
+            uni_v4_abi::getTickBitmapCall {
+                poolId: v4_id,
+                tick: empty_word,
+            }
+            .abi_encode(),
+            uni_v4_abi::getTickBitmapCall::abi_encode_returns(&U256::ZERO),
+        );
+    }
     for (t, net) in [(0i32, 500i128), (40i32, -500i128)] {
         mock.set_call_ok(
             b1000.hash,
@@ -4441,5 +4641,2318 @@ async fn history_cashflow_missing_block_header_fails_closed_never_fabricates_fro
     assert!(
         matches!(err, IndexerError::Rpc(RpcError::BlockNotFound { .. })),
         "missing cashflow block header must fail closed with BlockNotFound, got: {err:?}"
+    );
+}
+
+// ============================================================================
+// Test 15 (M8 + Codex P1 #1): Interrupted Multi-Block Sync Retry & Ahead-of-Snapshot
+//         Journal Crash Reconciliation (With Orphan Aux Delta Truncation)
+// ============================================================================
+
+#[tokio::test]
+async fn m8_interrupted_sync_and_crash_ahead_of_snapshot_reconciles_without_parent_mismatch() {
+    let weth = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+    let usdc = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+    let vault = address!("000000000000000000000000000000000000E101");
+    let pair = address!("000000000000000000000000000000000000E102");
+    let good_code = vec![0x60, 0x80, 0x60, 0x40, 0x52, 0x00];
+
+    let b1000 = synthetic_block(1_000, 0x10, B256::repeat_byte(0x0F), 1_780_000_000);
+    let b1001 = synthetic_block(1_001, 0x11, b1000.hash, 1_780_000_012);
+    let b1002 = synthetic_block(1_002, 0x12, b1001.hash, 1_780_000_024);
+    let b1003 = synthetic_block(1_003, 0x13, b1002.hash, 1_780_000_036);
+    let b1004 = synthetic_block(1_004, 0x14, b1003.hash, 1_780_000_048);
+
+    let mut mock = MockRpcState::default();
+    for blk in [&b1000, &b1001, &b1002, &b1003, &b1004] {
+        mock.put_block(blk.clone());
+    }
+    for addr in [pair, vault] {
+        mock.code_by_addr.insert(addr, good_code.clone());
+    }
+
+    // Baseline at block 1000
+    mock.set_call_ok(
+        b1000.hash,
+        pair,
+        uni_v2_abi::getReservesCall {}.abi_encode(),
+        uni_v2_abi::getReservesCall::abi_encode_returns(&uni_v2_abi::getReservesReturn {
+            reserve0: Uint::<112, 2>::from(1_000u128),
+            reserve1: Uint::<112, 2>::from(2_000u128),
+            blockTimestampLast: 1_780_000_000,
+        }),
+    );
+    // ERC-4626 mocks valid at 1000 and 1001, DELIBERATELY REVERTING at 1002 initially!
+    for (bh, assets) in [(b1000.hash, 5_000u64), (b1001.hash, 5_200u64)] {
+        mock.set_call_ok(
+            bh,
+            vault,
+            erc4626_abi::totalAssetsCall {}.abi_encode(),
+            erc4626_abi::totalAssetsCall::abi_encode_returns(&U256::from(assets)),
+        );
+        mock.set_call_ok(
+            bh,
+            vault,
+            erc20_abi::totalSupplyCall {}.abi_encode(),
+            erc20_abi::totalSupplyCall::abi_encode_returns(&U256::from(5_000u64)),
+        );
+        mock.set_call_ok(
+            bh,
+            usdc,
+            erc20_abi::balanceOfCall { account: vault }.abi_encode(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::from(assets)),
+        );
+    }
+    mock.set_call_revert(
+        b1002.hash,
+        vault,
+        erc4626_abi::totalAssetsCall {}.abi_encode(),
+    );
+
+    // Block 1001: UniV2 Sync -> (1500, 1600); Block 1002: UniV2 Sync -> (1600, 1500)
+    mock.logs.push(MockLogEntry {
+        block_number: 1_001,
+        block_hash: b1001.hash,
+        tx_hash: B256::repeat_byte(0xA1),
+        tx_index: 0,
+        log_index: 0,
+        address: pair,
+        topics: vec![uni_v2_abi::Sync::SIGNATURE_HASH],
+        data: uni_v2_abi::Sync {
+            reserve0: Uint::<112, 2>::from(1_500u128),
+            reserve1: Uint::<112, 2>::from(1_600u128),
+        }
+        .encode_data(),
+    });
+    mock.logs.push(MockLogEntry {
+        block_number: 1_002,
+        block_hash: b1002.hash,
+        tx_hash: B256::repeat_byte(0xA2),
+        tx_index: 0,
+        log_index: 0,
+        address: pair,
+        topics: vec![uni_v2_abi::Sync::SIGNATURE_HASH],
+        data: uni_v2_abi::Sync {
+            reserve0: Uint::<112, 2>::from(1_600u128),
+            reserve1: Uint::<112, 2>::from(1_500u128),
+        }
+        .encode_data(),
+    });
+
+    let state = Arc::new(RwLock::new(mock));
+    let client = spawn_mock_erpc(Chain::EthereumMainnet, Arc::clone(&state))
+        .await
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let store = IndexerStore::open(tmp.path()).unwrap();
+
+    let hdr1000 = SnapshotHeader {
+        chain: Chain::EthereumMainnet,
+        block_number: 1_000,
+        block_hash: b1000.hash,
+        parent_hash: b1000.parent_hash,
+        state_root: b1000.state_root,
+        timestamp: b1000.timestamp,
+        base_fee_per_gas: b1000.base_fee,
+        excess_blob_gas: None,
+        prevrandao: None,
+    };
+    let tokens = vec![
+        TokenSeed {
+            address: weth,
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 3_000_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Hub,
+        },
+        TokenSeed {
+            address: usdc,
+            decimals: 6,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Hub,
+        },
+        TokenSeed {
+            address: vault,
+            decimals: 6,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::VaultShare,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Standard,
+        },
+    ];
+    let seeds = vec![
+        PoolSeed::UniV2 {
+            address: pair,
+            token0: weth,
+            token1: usdc,
+            fee_bps: 30,
+            gas_overhead: 90_000,
+            expected_codehash: None,
+        },
+        PoolSeed::Erc4626 {
+            vault,
+            asset: usdc,
+            share: vault,
+            entry_fee_bps: 0,
+            exit_fee_bps: 0,
+            pause_state: VaultPauseState::Active,
+            expected_codehash: None,
+        },
+    ];
+    let hyd = hydrate_pool_snapshot(
+        &client,
+        &hdr1000,
+        &HydrationConfig::new(Chain::EthereumMainnet),
+        &tokens,
+        &seeds,
+        None,
+    )
+    .await
+    .unwrap();
+    let _ = store
+        .publish_snapshot(
+            Chain::EthereumMainnet,
+            PoolSnapshot::clone(hyd.snapshot.as_ref()),
+        )
+        .unwrap();
+
+    let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default());
+
+    // Scenario A: Multi-block sync 1000 -> 1002 commits block 1001, then fails closed on block 1002!
+    let err_1002 = engine
+        .sync_to_block(Chain::EthereumMainnet, 1_002)
+        .await
+        .unwrap_err();
+    assert!(matches!(err_1002, IndexerError::InvalidInput(_)));
+    // Journal is now at block 1001 while in-memory scc::HashMap is still at 1000!
+    assert_eq!(
+        store
+            .journal()
+            .latest_block(Chain::EthereumMainnet)
+            .unwrap()
+            .unwrap()
+            .block_number,
+        1_001
+    );
+
+    // Now restore block 1002 ERC-4626 responses and retry `sync_to_block(1002)` IN-PROCESS!
+    // MUST reconcile ahead-of-snapshot journal cleanly without `parent_mismatch`!
+    {
+        let mut w = state.write();
+        for (bh, assets) in [
+            (b1002.hash, 5_300u64),
+            (b1003.hash, 5_300u64),
+            (b1004.hash, 5_400u64),
+        ] {
+            w.set_call_ok(
+                bh,
+                vault,
+                erc4626_abi::totalAssetsCall {}.abi_encode(),
+                erc4626_abi::totalAssetsCall::abi_encode_returns(&U256::from(assets)),
+            );
+            w.set_call_ok(
+                bh,
+                vault,
+                erc20_abi::totalSupplyCall {}.abi_encode(),
+                erc20_abi::totalSupplyCall::abi_encode_returns(&U256::from(5_000u64)),
+            );
+            w.set_call_ok(
+                bh,
+                usdc,
+                erc20_abi::balanceOfCall { account: vault }.abi_encode(),
+                erc20_abi::balanceOfCall::abi_encode_returns(&U256::from(assets)),
+            );
+        }
+    }
+    let rep_retry = engine
+        .sync_to_block(Chain::EthereumMainnet, 1_002)
+        .await
+        .unwrap();
+    assert_eq!(rep_retry.synced_to_block, 1_002);
+    assert_eq!(rep_retry.snapshot.uni_v2.reserve0.first(), Some(&1_600));
+    assert_eq!(
+        rep_retry
+            .snapshot
+            .erc4626
+            .total_assets
+            .first()
+            .map(|u| u.to_u256()),
+        Some(U256::from(5_300u64))
+    );
+
+    // Scenario B: Simulate crash strictly AFTER `put_auxiliary_delta(1003)` + `journal.append_block_delta(1003)`
+    // and BEFORE `.rkyv` snapshot publication (leaving `.rkyv` stuck at block 1002 while journal is at 1003),
+    // PLUS an uncommitted orphan `aux_delta` at block 1004!
+    let aux_1003 = ReversibleAuxiliaryDelta {
+        block_number: 1_003,
+        block_hash: B256Bytes::from(b1003.hash),
+        aero_v2_deltas: Vec::new(),
+        erc4626_deltas: Vec::new(),
+        clmm_tick_net_deltas: Vec::new(),
+        curve_ng_deltas: Vec::new(),
+        balancer_deltas: Vec::new(),
+        pendle_deltas: Vec::new(),
+    };
+    let delta_1003 = ReversibleBlockDelta {
+        block_number: 1_003,
+        block_hash: B256Bytes::from(b1003.hash),
+        parent_hash: B256Bytes::from(b1002.hash),
+        uni_v2_deltas: vec![UniV2Delta {
+            row_index: 0,
+            prev_reserve0: 1_600,
+            prev_reserve1: 1_500,
+            next_reserve0: 1_750,
+            next_reserve1: 1_350,
+        }],
+        clmm_deltas: Vec::new(),
+    };
+    store
+        .put_auxiliary_delta(Chain::EthereumMainnet, &aux_1003)
+        .unwrap();
+    store
+        .journal()
+        .append_block_delta(
+            Chain::EthereumMainnet,
+            BlockHeaderRecord {
+                block_number: 1_003,
+                block_hash: B256Bytes::from(b1003.hash),
+                parent_hash: B256Bytes::from(b1002.hash),
+                state_root: B256Bytes::from(b1003.state_root),
+                timestamp: b1003.timestamp,
+                base_fee_per_gas: b1003.base_fee,
+            },
+            &delta_1003,
+        )
+        .unwrap();
+    // Orphan uncommitted aux delta above journal tip (block 1004):
+    let orphan_aux_1004 = ReversibleAuxiliaryDelta {
+        block_number: 1_004,
+        block_hash: B256Bytes::from(b1004.hash),
+        aero_v2_deltas: Vec::new(),
+        erc4626_deltas: Vec::new(),
+        clmm_tick_net_deltas: Vec::new(),
+        curve_ng_deltas: Vec::new(),
+        balancer_deltas: Vec::new(),
+        pendle_deltas: Vec::new(),
+    };
+    store
+        .put_auxiliary_delta(Chain::EthereumMainnet, &orphan_aux_1004)
+        .unwrap();
+
+    // Crash & reopen! Startup MUST replay block 1003 forward onto `.rkyv` snapshot AND truncate orphan 1004!
+    drop(store);
+    let reopened = IndexerStore::open(tmp.path()).unwrap();
+    let rec = reopened.active_snapshot(Chain::EthereumMainnet).unwrap();
+    assert_eq!(rec.header.block_number, 1_003);
+    assert_eq!(rec.header.block_hash.to_b256(), b1003.hash);
+    assert_eq!(rec.uni_v2.reserve0.first(), Some(&1_750));
+    assert_eq!(rec.uni_v2.reserve1.first(), Some(&1_350));
+    assert!(
+        reopened
+            .plan_auxiliary_rollback(Chain::EthereumMainnet, 1_003)
+            .unwrap()
+            .is_empty(),
+        "orphan uncommitted aux_delta above journal tip must be truncated on startup"
+    );
+
+    // Subsequent sync to block 1004 succeeds cleanly with zero continuity errors!
+    {
+        let mut w = state.write();
+        w.logs.push(MockLogEntry {
+            block_number: 1_004,
+            block_hash: b1004.hash,
+            tx_hash: B256::repeat_byte(0xA4),
+            tx_index: 0,
+            log_index: 0,
+            address: pair,
+            topics: vec![uni_v2_abi::Sync::SIGNATURE_HASH],
+            data: uni_v2_abi::Sync {
+                reserve0: Uint::<112, 2>::from(1_900u128),
+                reserve1: Uint::<112, 2>::from(1_200u128),
+            }
+            .encode_data(),
+        });
+    }
+    let engine2 = DeltaSyncEngine::new(&client, &reopened, DeltaSyncConfig::default());
+    let rep_1004 = engine2
+        .sync_to_block(Chain::EthereumMainnet, 1_004)
+        .await
+        .unwrap();
+    assert_eq!(rep_1004.synced_to_block, 1_004);
+    assert_eq!(rep_1004.snapshot.uni_v2.reserve0.first(), Some(&1_900));
+    assert_eq!(
+        rep_1004
+            .snapshot
+            .erc4626
+            .total_assets
+            .first()
+            .map(|u| u.to_u256()),
+        Some(U256::from(5_400u64))
+    );
+}
+
+// ============================================================================
+// Test 16 (M9): Zero-Event -> Event Mid-Sync Reorg Never Attaches Stale Reserves
+//         to Replacement Canonical Block Hash
+// ============================================================================
+
+#[tokio::test]
+async fn m9_zero_event_to_event_reorg_mid_sync_never_publishes_stale_reserves_under_new_hash() {
+    let weth = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+    let usdc = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+    let pair = address!("000000000000000000000000000000000000E201");
+    let good_code = vec![0x60, 0x80, 0x60, 0x40, 0x52, 0x00];
+
+    let b1000 = synthetic_block(1_000, 0x20, B256::repeat_byte(0x1F), 1_785_000_000);
+    // Fork A at 1001 has ZERO watched events; Fork B at 1001 retains SAME parent (b1000) WITH a Sync log!
+    let b1001_a = synthetic_block(1_001, 0xAA, b1000.hash, 1_785_000_012);
+    let b1001_b = synthetic_block(1_001, 0xBB, b1000.hash, 1_785_000_012);
+
+    let sync_1001_b = MockLogEntry {
+        block_number: 1_001,
+        block_hash: b1001_b.hash,
+        tx_hash: B256::repeat_byte(0xB1),
+        tx_index: 0,
+        log_index: 0,
+        address: pair,
+        topics: vec![uni_v2_abi::Sync::SIGNATURE_HASH],
+        data: uni_v2_abi::Sync {
+            reserve0: Uint::<112, 2>::from(7_777u128),
+            reserve1: Uint::<112, 2>::from(8_888u128),
+        }
+        .encode_data(),
+    };
+
+    let mut mock = MockRpcState::default();
+    mock.put_block(b1000.clone());
+    mock.put_block(b1001_a.clone());
+    mock.code_by_addr.insert(pair, good_code);
+    mock.set_call_ok(
+        b1000.hash,
+        pair,
+        uni_v2_abi::getReservesCall {}.abi_encode(),
+        uni_v2_abi::getReservesCall::abi_encode_returns(&uni_v2_abi::getReservesReturn {
+            reserve0: Uint::<112, 2>::from(1_000u128),
+            reserve1: Uint::<112, 2>::from(2_000u128),
+            blockTimestampLast: 1_785_000_000,
+        }),
+    );
+    // Subtest A: Flip block 1001 from Fork A (0 logs) -> Fork B (with Sync log) RIGHT AFTER first eth_getLogs!
+    mock.mid_sync_reorg = Some(MidSyncReorgTrigger {
+        trigger_on_log_call_num: 1,
+        flip_before_log_read: false,
+        replacement_block: b1001_b.clone(),
+        replacement_logs: vec![sync_1001_b],
+        fired: false,
+    });
+
+    let state = Arc::new(RwLock::new(mock));
+    let client = spawn_mock_erpc(Chain::EthereumMainnet, Arc::clone(&state))
+        .await
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let store = IndexerStore::open(tmp.path()).unwrap();
+
+    let hdr1000 = SnapshotHeader {
+        chain: Chain::EthereumMainnet,
+        block_number: 1_000,
+        block_hash: b1000.hash,
+        parent_hash: b1000.parent_hash,
+        state_root: b1000.state_root,
+        timestamp: b1000.timestamp,
+        base_fee_per_gas: b1000.base_fee,
+        excess_blob_gas: None,
+        prevrandao: None,
+    };
+    let tokens = vec![
+        TokenSeed {
+            address: weth,
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 3_000_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Hub,
+        },
+        TokenSeed {
+            address: usdc,
+            decimals: 6,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Hub,
+        },
+    ];
+    let seeds = vec![PoolSeed::UniV2 {
+        address: pair,
+        token0: weth,
+        token1: usdc,
+        fee_bps: 30,
+        gas_overhead: 90_000,
+        expected_codehash: None,
+    }];
+    let hyd = hydrate_pool_snapshot(
+        &client,
+        &hdr1000,
+        &HydrationConfig::new(Chain::EthereumMainnet),
+        &tokens,
+        &seeds,
+        None,
+    )
+    .await
+    .unwrap();
+    let _ = store
+        .publish_snapshot(
+            Chain::EthereumMainnet,
+            PoolSnapshot::clone(hyd.snapshot.as_ref()),
+        )
+        .unwrap();
+
+    let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default());
+    let rep_a = engine
+        .sync_to_block(Chain::EthereumMainnet, 1_001)
+        .await
+        .unwrap();
+    // MUST have detected post-scan canonicality drift, retried on Fork B, and published Fork B's reserves!
+    assert_eq!(rep_a.snapshot.header.block_hash.to_b256(), b1001_b.hash);
+    assert_eq!(rep_a.snapshot.uni_v2.reserve0.first(), Some(&7_777));
+    assert_eq!(rep_a.snapshot.uni_v2.reserve1.first(), Some(&8_888));
+
+    // Subtest B: Flip block 1002 BETWEEN header pin and eth_getLogs (returns torn log blockHash -> retries Fork B)!
+    let b1002_a = synthetic_block(1_002, 0xCC, b1001_b.hash, 1_785_000_024);
+    let b1002_b = synthetic_block(1_002, 0xDD, b1001_b.hash, 1_785_000_024);
+    let sync_1002_b = MockLogEntry {
+        block_number: 1_002,
+        block_hash: b1002_b.hash,
+        tx_hash: B256::repeat_byte(0xB2),
+        tx_index: 0,
+        log_index: 0,
+        address: pair,
+        topics: vec![uni_v2_abi::Sync::SIGNATURE_HASH],
+        data: uni_v2_abi::Sync {
+            reserve0: Uint::<112, 2>::from(9_191u128),
+            reserve1: Uint::<112, 2>::from(9_292u128),
+        }
+        .encode_data(),
+    };
+    {
+        let mut w = state.write();
+        w.put_block(b1002_a);
+        let next_log_call = w.log_calls.load(Ordering::SeqCst).saturating_add(1);
+        w.mid_sync_reorg = Some(MidSyncReorgTrigger {
+            trigger_on_log_call_num: next_log_call,
+            flip_before_log_read: true,
+            replacement_block: b1002_b.clone(),
+            replacement_logs: vec![sync_1002_b],
+            fired: false,
+        });
+    }
+    let rep_b = engine
+        .sync_to_block(Chain::EthereumMainnet, 1_002)
+        .await
+        .unwrap();
+    assert_eq!(rep_b.snapshot.header.block_hash.to_b256(), b1002_b.hash);
+    assert_eq!(rep_b.snapshot.uni_v2.reserve0.first(), Some(&9_191));
+    assert_eq!(rep_b.snapshot.uni_v2.reserve1.first(), Some(&9_292));
+}
+
+// ============================================================================
+// Test 17 (M10): Pinned Per-Block Refresh of CurveNg, Balancer V2 & V3, Pendle,
+//         and ERC-4626 (Yield Accrual/Donation) + Reversible Unwind + Fail-Closed
+// ============================================================================
+
+#[tokio::test]
+async fn m10_delta_sync_refreshes_curve_balancer_pendle_erc4626_reversibly_and_fails_closed() {
+    let weth = address!("4200000000000000000000000000000000000006");
+    let usdc = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let dai = address!("50c5725949A6F0c72E6C4a641F24049A917DB0Cb");
+    let pt_tok = address!("000000000000000000000000000000000000E301");
+    let sy_tok = address!("000000000000000000000000000000000000E302");
+    let vault = address!("000000000000000000000000000000000000E303");
+
+    let p_curve = address!("000000000000000000000000000000000000E310");
+    let p_bal_v2 = address!("000000000000000000000000000000000000E311");
+    let bal_v2_vault = address!("BA12222222228d8Ba445958a75a0704d566BF2C8");
+    let bal_v2_pid = B256::repeat_byte(0x22);
+    let p_bal_v3 = address!("000000000000000000000000000000000000E312");
+    let bal_v3_vault = address!("bA1333333333a1BA1108E8412f11850A5C319bA9");
+    let p_pendle = address!("000000000000000000000000000000000000E313");
+    let p_pendle_router = address!("000000000000000000000000000000000000E314");
+
+    let good_code = vec![0x60, 0x80, 0x60, 0x40, 0x52, 0x00];
+    let b2000 = synthetic_block(2_000, 0x40, B256::repeat_byte(0x3F), 1_790_000_000);
+    let b2001 = synthetic_block(2_001, 0x41, b2000.hash, 1_790_000_012);
+    let b2002 = synthetic_block(2_002, 0x42, b2001.hash, 1_790_000_024);
+
+    let mut mock = MockRpcState::default();
+    for blk in [&b2000, &b2001, &b2002] {
+        mock.put_block(blk.clone());
+    }
+    for addr in [p_curve, p_bal_v2, p_bal_v3, p_pendle, vault] {
+        mock.code_by_addr.insert(addr, good_code.clone());
+    }
+
+    // Helper closure to install pinned state for all 5 non-log pools at a given block hash.
+    let set_all_five = |m: &mut MockRpcState,
+                        bh: B256,
+                        curve_b0: u128,
+                        bal2_b0: u128,
+                        bal3_b0: u128,
+                        pendle_pt: i128,
+                        vault_assets: u128| {
+        // 1. CurveNg
+        m.set_call_ok(
+            bh,
+            p_curve,
+            curve_ng_ext::balancesCall { i: U256::ZERO }.abi_encode(),
+            curve_ng_ext::balancesCall::abi_encode_returns(&U256::from(curve_b0)),
+        );
+        m.set_call_ok(
+            bh,
+            p_curve,
+            curve_ng_ext::balancesCall {
+                i: U256::from(1u64),
+            }
+            .abi_encode(),
+            curve_ng_ext::balancesCall::abi_encode_returns(&U256::from(
+                10_000_000_000_000_000_000_000_000u128,
+            )),
+        );
+        m.set_call_ok(
+            bh,
+            p_curve,
+            curve_ng_ext::stored_ratesCall {}.abi_encode(),
+            curve_ng_ext::stored_ratesCall::abi_encode_returns(&vec![
+                U256::from(1_000_000_000_000_000_000_000_000_000_000u128),
+                U256::from(1_000_000_000_000_000_000u128),
+            ]),
+        );
+        for (cd, v) in [
+            (curve_ng_ext::initial_ACall {}.abi_encode(), 500u64),
+            (curve_ng_ext::future_ACall {}.abi_encode(), 500u64),
+            (curve_ng_ext::initial_A_timeCall {}.abi_encode(), 0u64),
+            (curve_ng_ext::future_A_timeCall {}.abi_encode(), 0u64),
+            (curve_ng_ext::feeCall {}.abi_encode(), 4_000_000u64),
+            (
+                curve_ng_ext::offpeg_fee_multiplierCall {}.abi_encode(),
+                20_000_000_000u64,
+            ),
+            (
+                curve_ng_ext::admin_feeCall {}.abi_encode(),
+                5_000_000_000u64,
+            ),
+        ] {
+            m.set_call_ok(
+                bh,
+                p_curve,
+                cd,
+                curve_ng_ext::feeCall::abi_encode_returns(&U256::from(v)),
+            );
+        }
+
+        // 2. Balancer V2
+        m.set_call_ok(
+            bh,
+            bal_v2_vault,
+            balancer_ext::getPoolTokensCall { poolId: bal_v2_pid }.abi_encode(),
+            balancer_ext::getPoolTokensCall::abi_encode_returns(
+                &balancer_ext::getPoolTokensReturn {
+                    tokens: vec![weth, usdc],
+                    balances: vec![U256::from(bal2_b0), U256::from(300_000_000_000u128)],
+                    lastChangeBlock: U256::from(2_000u64),
+                },
+            ),
+        );
+        m.set_call_ok(
+            bh,
+            p_bal_v2,
+            balancer_ext::getNormalizedWeightsCall {}.abi_encode(),
+            balancer_ext::getNormalizedWeightsCall::abi_encode_returns(&vec![
+                U256::from(500_000_000_000_000_000u128),
+                U256::from(500_000_000_000_000_000u128),
+            ]),
+        );
+        m.set_call_ok(
+            bh,
+            p_bal_v2,
+            balancer_ext::getScalingFactorsCall {}.abi_encode(),
+            balancer_ext::getScalingFactorsCall::abi_encode_returns(&vec![
+                U256::from(1_000_000_000_000_000_000u128),
+                U256::from(1_000_000_000_000_000_000_000_000_000_000u128),
+            ]),
+        );
+        m.set_call_ok(
+            bh,
+            p_bal_v2,
+            balancer_ext::getSwapFeePercentageCall {}.abi_encode(),
+            balancer_ext::getSwapFeePercentageCall::abi_encode_returns(&U256::from(
+                3_000_000_000_000_000u64,
+            )),
+        );
+
+        // 3. Balancer V3
+        m.set_call_ok(
+            bh,
+            bal_v3_vault,
+            balancer_ext::getPoolTokenInfoCall { pool: p_bal_v3 }.abi_encode(),
+            balancer_ext::getPoolTokenInfoCall::abi_encode_returns(
+                &balancer_ext::getPoolTokenInfoReturn {
+                    tokens: vec![weth, usdc],
+                    tokenInfo: vec![
+                        balancer_ext::TokenInfo {
+                            tokenType: 0,
+                            rateProvider: Address::ZERO,
+                            paysYieldFees: false,
+                        },
+                        balancer_ext::TokenInfo {
+                            tokenType: 0,
+                            rateProvider: Address::ZERO,
+                            paysYieldFees: false,
+                        },
+                    ],
+                    balancesRaw: vec![U256::from(bal3_b0), U256::from(200_000_000_000u128)],
+                    lastBalancesLiveScaled18: vec![
+                        U256::from(bal3_b0),
+                        U256::from(200_000_000_000_000_000_000_000u128),
+                    ],
+                },
+            ),
+        );
+        m.set_call_ok(
+            bh,
+            p_bal_v3,
+            balancer_ext::getNormalizedWeightsCall {}.abi_encode(),
+            balancer_ext::getNormalizedWeightsCall::abi_encode_returns(&vec![
+                U256::from(500_000_000_000_000_000u128),
+                U256::from(500_000_000_000_000_000u128),
+            ]),
+        );
+        m.set_call_ok(
+            bh,
+            bal_v3_vault,
+            balancer_ext::getPoolTokenRatesCall { pool: p_bal_v3 }.abi_encode(),
+            balancer_ext::getPoolTokenRatesCall::abi_encode_returns(
+                &balancer_ext::getPoolTokenRatesReturn {
+                    decimalScalingFactors: vec![U256::from(1u64), U256::from(1_000_000_000_000u64)],
+                    tokenRates: vec![
+                        U256::from(1_000_000_000_000_000_000u128),
+                        U256::from(1_000_000_000_000_000_000u128),
+                    ],
+                },
+            ),
+        );
+        m.set_call_ok(
+            bh,
+            bal_v3_vault,
+            balancer_ext::getStaticSwapFeePercentageCall { pool: p_bal_v3 }.abi_encode(),
+            balancer_ext::getStaticSwapFeePercentageCall::abi_encode_returns(&U256::from(
+                2_500_000_000_000_000u64,
+            )),
+        );
+
+        // 4. Pendle
+        m.set_call_ok(
+            bh,
+            p_pendle,
+            pendle_ext::readStateCall {
+                router: p_pendle_router,
+            }
+            .abi_encode(),
+            pendle_ext::readStateCall::abi_encode_returns(&pendle_ext::MarketState {
+                totalPt: I256::try_from(pendle_pt).unwrap(),
+                totalSy: I256::try_from(480_000_000_000_000_000_000i128).unwrap(),
+                totalLp: I256::try_from(490_000_000_000_000_000_000i128).unwrap(),
+                treasury: Address::ZERO,
+                scalarRoot: I256::try_from(50_000_000_000_000_000_000i128).unwrap(),
+                expiry: U256::from(1_820_000_000u64),
+                lnFeeRateRoot: U256::from(1_000_000_000_000_000u64),
+                reserveFeePercent: U256::from(80u64),
+                lastLnImpliedRate: U256::from(50_000_000_000_000_000u64),
+            }),
+        );
+        m.set_call_ok(
+            bh,
+            sy_tok,
+            pendle_abi::exchangeRateCall {}.abi_encode(),
+            pendle_abi::exchangeRateCall::abi_encode_returns(&U256::from(
+                1_050_000_000_000_000_000u128,
+            )),
+        );
+
+        // 5. ERC-4626 (yield accrual / direct donation changes totalAssets & balanceOf with ZERO logs!)
+        m.set_call_ok(
+            bh,
+            vault,
+            erc4626_abi::totalAssetsCall {}.abi_encode(),
+            erc4626_abi::totalAssetsCall::abi_encode_returns(&U256::from(vault_assets)),
+        );
+        m.set_call_ok(
+            bh,
+            vault,
+            erc20_abi::totalSupplyCall {}.abi_encode(),
+            erc20_abi::totalSupplyCall::abi_encode_returns(&U256::from(1_000_000_000_000u128)),
+        );
+        m.set_call_ok(
+            bh,
+            usdc,
+            erc20_abi::balanceOfCall { account: vault }.abi_encode(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::from(vault_assets)),
+        );
+    };
+
+    // Baseline block 2000 vs mutated block 2001 (ZERO logs emitted!)
+    set_all_five(
+        &mut mock,
+        b2000.hash,
+        10_000_000_000_000,
+        100_000_000_000_000_000_000,
+        80_000_000_000_000_000_000,
+        500_000_000_000_000_000_000,
+        1_200_000_000_000,
+    );
+    set_all_five(
+        &mut mock,
+        b2001.hash,
+        11_111_000_000_000,
+        115_000_000_000_000_000_000,
+        92_000_000_000_000_000_000,
+        525_000_000_000_000_000_000,
+        1_350_000_000_000,
+    );
+    // Block 2002: CurveNg stored_rates REVERTS -> MUST fail closed!
+    set_all_five(
+        &mut mock,
+        b2002.hash,
+        11_111_000_000_000,
+        115_000_000_000_000_000_000,
+        92_000_000_000_000_000_000,
+        525_000_000_000_000_000_000,
+        1_350_000_000_000,
+    );
+    mock.set_call_revert(
+        b2002.hash,
+        p_curve,
+        curve_ng_ext::stored_ratesCall {}.abi_encode(),
+    );
+
+    let state = Arc::new(RwLock::new(mock));
+    let client = spawn_mock_erpc(Chain::Base, Arc::clone(&state))
+        .await
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let store = IndexerStore::open(tmp.path()).unwrap();
+
+    let hdr2000 = SnapshotHeader {
+        chain: Chain::Base,
+        block_number: 2_000,
+        block_hash: b2000.hash,
+        parent_hash: b2000.parent_hash,
+        state_root: b2000.state_root,
+        timestamp: b2000.timestamp,
+        base_fee_per_gas: b2000.base_fee,
+        excess_blob_gas: None,
+        prevrandao: None,
+    };
+    let tokens = vec![
+        TokenSeed {
+            address: weth,
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 3_000_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Hub,
+        },
+        TokenSeed {
+            address: usdc,
+            decimals: 6,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Hub,
+        },
+        TokenSeed {
+            address: dai,
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Standard,
+        },
+        TokenSeed {
+            address: pt_tok,
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Standard,
+        },
+        TokenSeed {
+            address: sy_tok,
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Standard,
+        },
+        TokenSeed {
+            address: vault,
+            decimals: 6,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::VaultShare,
+            base_price_hint_e18: 1_200_000_000_000_000_000,
+            hub_class: HubTokenClass::Standard,
+        },
+    ];
+    let seeds = vec![
+        PoolSeed::CurveNg {
+            address: p_curve,
+            coins: vec![usdc, dai],
+            expected_codehash: None,
+        },
+        PoolSeed::Balancer {
+            address: p_bal_v2,
+            vault_binding: BalancerVaultBinding::V2 {
+                vault: bal_v2_vault,
+                pool_id: bal_v2_pid,
+            },
+            tokens: vec![weth, usdc],
+            expected_codehash: None,
+        },
+        PoolSeed::Balancer {
+            address: p_bal_v3,
+            vault_binding: BalancerVaultBinding::V3 {
+                vault: bal_v3_vault,
+            },
+            tokens: vec![weth, usdc],
+            expected_codehash: None,
+        },
+        PoolSeed::Pendle {
+            market: p_pendle,
+            sy: sy_tok,
+            pt: pt_tok,
+            router: p_pendle_router,
+            initial_anchor: 1_000_000_000_000_000_000,
+            expected_codehash: None,
+        },
+        PoolSeed::Erc4626 {
+            vault,
+            asset: usdc,
+            share: vault,
+            entry_fee_bps: 0,
+            exit_fee_bps: 0,
+            pause_state: VaultPauseState::Active,
+            expected_codehash: None,
+        },
+    ];
+    let hyd = hydrate_pool_snapshot(
+        &client,
+        &hdr2000,
+        &HydrationConfig::new(Chain::Base),
+        &tokens,
+        &seeds,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(hyd.hydrated_pools, 5);
+    store
+        .register_refresh_metadata_from_seeds(Chain::Base, &seeds)
+        .unwrap();
+    let _ = store
+        .publish_snapshot(Chain::Base, PoolSnapshot::clone(hyd.snapshot.as_ref()))
+        .unwrap();
+
+    // 1. Advance to block 2001 with ZERO logs -> ALL 5 non-log pools MUST update authoritatively!
+    let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default());
+    let rep_2001 = engine.sync_to_block(Chain::Base, 2_001).await.unwrap();
+    assert_eq!(rep_2001.logs_processed, 0);
+    assert_eq!(rep_2001.auxiliary_pool_updates, 5);
+    assert_eq!(
+        rep_2001
+            .snapshot
+            .curve_ng
+            .balances
+            .first()
+            .map(|u| u.to_u256()),
+        Some(U256::from(11_111_000_000_000u128))
+    );
+    assert_eq!(
+        rep_2001
+            .snapshot
+            .balancer
+            .balances
+            .first()
+            .map(|u| u.to_u256()),
+        Some(U256::from(115_000_000_000_000_000_000u128))
+    );
+    assert_eq!(
+        rep_2001
+            .snapshot
+            .balancer
+            .balances
+            .get(2)
+            .map(|u| u.to_u256()),
+        Some(U256::from(92_000_000_000_000_000_000u128))
+    );
+    assert_eq!(
+        rep_2001.snapshot.pendle.total_pt.first(),
+        Some(&525_000_000_000_000_000_000i128)
+    );
+    assert_eq!(
+        rep_2001
+            .snapshot
+            .erc4626
+            .total_assets
+            .first()
+            .map(|u| u.to_u256()),
+        Some(U256::from(1_350_000_000_000u128))
+    );
+
+    // 2. Fail-closed check: block 2002 has reverted CurveNg.stored_rates -> MUST refuse advancing header!
+    let err_2002 = engine.sync_to_block(Chain::Base, 2_002).await.unwrap_err();
+    assert!(matches!(err_2002, IndexerError::InvalidInput(_)));
+    assert_eq!(
+        store
+            .active_snapshot(Chain::Base)
+            .unwrap()
+            .header
+            .block_number,
+        2_001
+    );
+
+    // 3. Reorg block 2001 off-chain -> ALL 5 pools unwind reversibly back to exact block 2000 state!
+    {
+        let mut w = state.write();
+        w.blocks.remove(&2_001);
+        w.blocks.remove(&2_002);
+        w.latest_block = 2_000;
+    }
+    let rep_rb = engine.sync_to_block(Chain::Base, 2_000).await.unwrap();
+    assert!(rep_rb.reorg_recovery.is_some());
+    assert_eq!(
+        rep_rb
+            .snapshot
+            .curve_ng
+            .balances
+            .first()
+            .map(|u| u.to_u256()),
+        Some(U256::from(10_000_000_000_000u128))
+    );
+    assert_eq!(
+        rep_rb
+            .snapshot
+            .balancer
+            .balances
+            .first()
+            .map(|u| u.to_u256()),
+        Some(U256::from(100_000_000_000_000_000_000u128))
+    );
+    assert_eq!(
+        rep_rb
+            .snapshot
+            .balancer
+            .balances
+            .get(2)
+            .map(|u| u.to_u256()),
+        Some(U256::from(80_000_000_000_000_000_000u128))
+    );
+    assert_eq!(
+        rep_rb.snapshot.pendle.total_pt.first(),
+        Some(&500_000_000_000_000_000_000i128)
+    );
+    assert_eq!(
+        rep_rb
+            .snapshot
+            .erc4626
+            .total_assets
+            .first()
+            .map(|u| u.to_u256()),
+        Some(U256::from(1_200_000_000_000u128))
+    );
+
+    // Crash recovery after rollback preserves all 5 unwound pools!
+    drop(store);
+    let reopened = IndexerStore::open(tmp.path()).unwrap();
+    let rec = reopened.active_snapshot(Chain::Base).unwrap();
+    assert_eq!(rec.header.block_number, 2_000);
+    assert_eq!(
+        rec.curve_ng.balances.first().map(|u| u.to_u256()),
+        Some(U256::from(10_000_000_000_000u128))
+    );
+    assert_eq!(
+        rec.pendle.total_pt.first(),
+        Some(&500_000_000_000_000_000_000i128)
+    );
+}
+
+// ============================================================================
+// Test 18 (M11 + Codex P1 #2): CLMM Dynamic Tick Insertion, Multi-Pool Range
+//         Shifting, Quote Impact, Reorg Unwind & Hydration Fail-Closed on Gaps
+// ============================================================================
+
+#[tokio::test]
+async fn m11_clmm_dynamic_tick_insertion_reorg_unwind_and_hydration_gap_fail_closed() {
+    let weth = address!("000000000000000000000000000000000000E401");
+    let usdc = address!("000000000000000000000000000000000000E402");
+    let p0 = address!("000000000000000000000000000000000000E410");
+    let p1 = address!("000000000000000000000000000000000000E411");
+    let p_bad_bm = address!("000000000000000000000000000000000000E412");
+    let p_bad_tick = address!("000000000000000000000000000000000000E413");
+    let good_code = vec![0x60, 0x80, 0x60, 0x40, 0x52, 0x00];
+
+    let b1000 = synthetic_block(1_000, 0x50, B256::repeat_byte(0x4F), 1_795_000_000);
+    let b1001 = synthetic_block(1_001, 0x51, b1000.hash, 1_795_000_012);
+    let mut mock = MockRpcState::default();
+    mock.put_block(b1000.clone());
+    mock.put_block(b1001.clone());
+    for addr in [p0, p1, p_bad_bm, p_bad_tick] {
+        mock.code_by_addr.insert(addr, good_code.clone());
+    }
+
+    // Price at tick 0 -> sqrtPriceX96 = 2^96; tick 30 -> slightly above 2^96 (1.0015 * 2^96).
+    let sqrt_p0 = Uint::<160, 3>::from((1u128 << 96) + (1u128 << 86));
+    let sqrt_p1 = Uint::<160, 3>::from(1u128 << 96);
+
+    // Helper to mock basic UniV3 slot0/liquidity/fee/tickSpacing.
+    let setup_v3_header =
+        |m: &mut MockRpcState, addr: Address, sqrt: Uint<160, 3>, tick: i32, liq: u128| {
+            m.set_call_ok(
+                b1000.hash,
+                addr,
+                uni_v3_abi::slot0Call {}.abi_encode(),
+                uni_v3_abi::slot0Call::abi_encode_returns(&uni_v3_abi::slot0Return {
+                    sqrtPriceX96: sqrt,
+                    tick: Signed::<24, 1>::try_from(tick).unwrap(),
+                    observationIndex: 0,
+                    observationCardinality: 1,
+                    observationCardinalityNext: 1,
+                    feeProtocol: 0,
+                    unlocked: true,
+                }),
+            );
+            m.set_call_ok(
+                b1000.hash,
+                addr,
+                univ3_ext::liquidityCall {}.abi_encode(),
+                univ3_ext::liquidityCall::abi_encode_returns(&liq),
+            );
+            m.set_call_ok(
+                b1000.hash,
+                addr,
+                univ3_ext::feeCall {}.abi_encode(),
+                univ3_ext::feeCall::abi_encode_returns(&Uint::<24, 1>::from(3_000u32)),
+            );
+            m.set_call_ok(
+                b1000.hash,
+                addr,
+                univ3_ext::tickSpacingCall {}.abi_encode(),
+                univ3_ext::tickSpacingCall::abi_encode_returns(
+                    &Signed::<24, 1>::try_from(60).unwrap(),
+                ),
+            );
+        };
+
+    // Pool 0: tick 30, L = 1e15, initial ticks [0: +1e15, 180: -1e15]
+    let base_liq_0: u128 = 1_000_000_000_000_000;
+    setup_v3_header(&mut mock, p0, sqrt_p0, 30, base_liq_0);
+    let mut bm_p0 = U256::ZERO;
+    bm_p0.set_bit(0, true); // tick 0
+    bm_p0.set_bit(3, true); // tick 180
+    mock.set_call_ok(
+        b1000.hash,
+        p0,
+        univ3_ext::tickBitmapCall { wordPosition: 0 }.abi_encode(),
+        univ3_ext::tickBitmapCall::abi_encode_returns(&bm_p0),
+    );
+    for ew in [-1i16, 1i16] {
+        mock.set_call_ok(
+            b1000.hash,
+            p0,
+            univ3_ext::tickBitmapCall { wordPosition: ew }.abi_encode(),
+            univ3_ext::tickBitmapCall::abi_encode_returns(&U256::ZERO),
+        );
+    }
+    for (t, net) in [
+        (0i32, 1_000_000_000_000_000i128),
+        (180i32, -1_000_000_000_000_000i128),
+    ] {
+        mock.set_call_ok(
+            b1000.hash,
+            p0,
+            univ3_ext::ticksCall {
+                tick: Signed::<24, 1>::try_from(t).unwrap(),
+            }
+            .abi_encode(),
+            univ3_ext::ticksCall::abi_encode_returns(&univ3_ext::ticksReturn {
+                liquidityGross: base_liq_0,
+                liquidityNet: net,
+                feeGrowthOutside0X128: U256::ZERO,
+                feeGrowthOutside1X128: U256::ZERO,
+                tickCumulativeOutside: Signed::<56, 1>::ZERO,
+                secondsPerLiquidityOutsideX128: Uint::<160, 3>::ZERO,
+                secondsOutside: 0,
+                initialized: true,
+            }),
+        );
+    }
+
+    // Pool 1: tick 0, L = 5e14, initial ticks [-60: +5e14, 60: -5e14]
+    let base_liq_1: u128 = 500_000_000_000_000;
+    setup_v3_header(&mut mock, p1, sqrt_p1, 0, base_liq_1);
+    let mut bm_p1_neg1 = U256::ZERO;
+    bm_p1_neg1.set_bit(255, true); // compressed -1 -> tick -60
+    let mut bm_p1_0 = U256::ZERO;
+    bm_p1_0.set_bit(1, true); // compressed +1 -> tick +60
+    mock.set_call_ok(
+        b1000.hash,
+        p1,
+        univ3_ext::tickBitmapCall { wordPosition: -1 }.abi_encode(),
+        univ3_ext::tickBitmapCall::abi_encode_returns(&bm_p1_neg1),
+    );
+    mock.set_call_ok(
+        b1000.hash,
+        p1,
+        univ3_ext::tickBitmapCall { wordPosition: 0 }.abi_encode(),
+        univ3_ext::tickBitmapCall::abi_encode_returns(&bm_p1_0),
+    );
+    mock.set_call_ok(
+        b1000.hash,
+        p1,
+        univ3_ext::tickBitmapCall { wordPosition: 1 }.abi_encode(),
+        univ3_ext::tickBitmapCall::abi_encode_returns(&U256::ZERO),
+    );
+    for (t, net) in [
+        (-60i32, 500_000_000_000_000i128),
+        (60i32, -500_000_000_000_000i128),
+    ] {
+        mock.set_call_ok(
+            b1000.hash,
+            p1,
+            univ3_ext::ticksCall {
+                tick: Signed::<24, 1>::try_from(t).unwrap(),
+            }
+            .abi_encode(),
+            univ3_ext::ticksCall::abi_encode_returns(&univ3_ext::ticksReturn {
+                liquidityGross: base_liq_1,
+                liquidityNet: net,
+                feeGrowthOutside0X128: U256::ZERO,
+                feeGrowthOutside1X128: U256::ZERO,
+                tickCumulativeOutside: Signed::<56, 1>::ZERO,
+                secondsPerLiquidityOutsideX128: Uint::<160, 3>::ZERO,
+                secondsOutside: 0,
+                initialized: true,
+            }),
+        );
+    }
+
+    // Part B Codex P1 #2 fail-closed pools:
+    // p_bad_bm reverts on word +1; p_bad_tick reverts on ticks(120)!
+    setup_v3_header(&mut mock, p_bad_bm, sqrt_p0, 30, base_liq_0);
+    mock.set_call_ok(
+        b1000.hash,
+        p_bad_bm,
+        univ3_ext::tickBitmapCall { wordPosition: -1 }.abi_encode(),
+        univ3_ext::tickBitmapCall::abi_encode_returns(&U256::ZERO),
+    );
+    mock.set_call_ok(
+        b1000.hash,
+        p_bad_bm,
+        univ3_ext::tickBitmapCall { wordPosition: 0 }.abi_encode(),
+        univ3_ext::tickBitmapCall::abi_encode_returns(&U256::ZERO),
+    );
+    mock.set_call_revert(
+        b1000.hash,
+        p_bad_bm,
+        univ3_ext::tickBitmapCall { wordPosition: 1 }.abi_encode(),
+    );
+
+    setup_v3_header(&mut mock, p_bad_tick, sqrt_p0, 30, base_liq_0);
+    let mut bm_bad_tick = U256::ZERO;
+    bm_bad_tick.set_bit(0, true); // tick 0
+    bm_bad_tick.set_bit(2, true); // tick 120 (will revert!)
+    mock.set_call_ok(
+        b1000.hash,
+        p_bad_tick,
+        univ3_ext::tickBitmapCall { wordPosition: -1 }.abi_encode(),
+        univ3_ext::tickBitmapCall::abi_encode_returns(&U256::ZERO),
+    );
+    mock.set_call_ok(
+        b1000.hash,
+        p_bad_tick,
+        univ3_ext::tickBitmapCall { wordPosition: 0 }.abi_encode(),
+        univ3_ext::tickBitmapCall::abi_encode_returns(&bm_bad_tick),
+    );
+    mock.set_call_ok(
+        b1000.hash,
+        p_bad_tick,
+        univ3_ext::tickBitmapCall { wordPosition: 1 }.abi_encode(),
+        univ3_ext::tickBitmapCall::abi_encode_returns(&U256::ZERO),
+    );
+    mock.set_call_ok(
+        b1000.hash,
+        p_bad_tick,
+        univ3_ext::ticksCall {
+            tick: Signed::<24, 1>::ZERO,
+        }
+        .abi_encode(),
+        univ3_ext::ticksCall::abi_encode_returns(&univ3_ext::ticksReturn {
+            liquidityGross: 1_000,
+            liquidityNet: 1_000,
+            feeGrowthOutside0X128: U256::ZERO,
+            feeGrowthOutside1X128: U256::ZERO,
+            tickCumulativeOutside: Signed::<56, 1>::ZERO,
+            secondsPerLiquidityOutsideX128: Uint::<160, 3>::ZERO,
+            secondsOutside: 0,
+            initialized: true,
+        }),
+    );
+    mock.set_call_revert(
+        b1000.hash,
+        p_bad_tick,
+        univ3_ext::ticksCall {
+            tick: Signed::<24, 1>::try_from(120).unwrap(),
+        }
+        .abi_encode(),
+    );
+
+    // Block 1001: Mint on Pool 0 initializing NEW interior boundaries [60, 120] with +50e15 liquidity!
+    let new_liq: u128 = 50_000_000_000_000_000;
+    let mint_new_ticks = univ3_ext::Mint {
+        sender: weth,
+        owner: weth,
+        tickLower: Signed::<24, 1>::try_from(60).unwrap(),
+        tickUpper: Signed::<24, 1>::try_from(120).unwrap(),
+        amount: new_liq,
+        amount0: U256::from(1u64),
+        amount1: U256::from(1u64),
+    }
+    .encode_log_data();
+    mock.logs.push(MockLogEntry {
+        block_number: 1_001,
+        block_hash: b1001.hash,
+        tx_hash: B256::repeat_byte(0x55),
+        tx_index: 0,
+        log_index: 0,
+        address: p0,
+        topics: mint_new_ticks.topics().to_vec(),
+        data: mint_new_ticks.data.to_vec(),
+    });
+
+    let state = Arc::new(RwLock::new(mock));
+    let client = spawn_mock_erpc(Chain::Base, Arc::clone(&state))
+        .await
+        .unwrap();
+    let hdr1000 = SnapshotHeader {
+        chain: Chain::Base,
+        block_number: 1_000,
+        block_hash: b1000.hash,
+        parent_hash: b1000.parent_hash,
+        state_root: b1000.state_root,
+        timestamp: b1000.timestamp,
+        base_fee_per_gas: b1000.base_fee,
+        excess_blob_gas: None,
+        prevrandao: None,
+    };
+    let tokens = vec![
+        TokenSeed {
+            address: weth,
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 3_000_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Hub,
+        },
+        TokenSeed {
+            address: usdc,
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Hub,
+        },
+    ];
+    let cfg = HydrationConfig {
+        chain: Chain::Base,
+        bytecode_policy: BytecodeCheckPolicy::VerifyNonEmptyAndPinned,
+        tick_mode: TickHydrationMode::HydrateActiveWindow,
+        min_liquid_tier_e18: 0,
+    };
+
+    // Part B assertion: failed tickBitmap and failed ticks MUST evict both pools (NEVER silent gap)!
+    let bad_seeds = vec![
+        PoolSeed::UniV3 {
+            address: p_bad_bm,
+            token0: weth,
+            token1: usdc,
+            fee_ppm: 3_000,
+            tick_spacing: 60,
+            tick_window_words: 1,
+            expected_codehash: None,
+        },
+        PoolSeed::UniV3 {
+            address: p_bad_tick,
+            token0: weth,
+            token1: usdc,
+            fee_ppm: 3_000,
+            tick_spacing: 60,
+            tick_window_words: 1,
+            expected_codehash: None,
+        },
+    ];
+    let bad_rep = hydrate_pool_snapshot(&client, &hdr1000, &cfg, &tokens, &bad_seeds, None)
+        .await
+        .unwrap();
+    assert_eq!(bad_rep.hydrated_pools, 0);
+    assert_eq!(bad_rep.rejected_pools.len(), 2);
+    assert!(bad_rep.rejected_pools.iter().any(|r| r.address == p_bad_bm));
+    assert!(
+        bad_rep
+            .rejected_pools
+            .iter()
+            .any(|r| r.address == p_bad_tick)
+    );
+
+    // Part A: Hydrate p0 & p1, quote before block 1001, sync block 1001, quote after, then unwind!
+    let good_seeds = vec![
+        PoolSeed::UniV3 {
+            address: p0,
+            token0: weth,
+            token1: usdc,
+            fee_ppm: 3_000,
+            tick_spacing: 60,
+            tick_window_words: 1,
+            expected_codehash: None,
+        },
+        PoolSeed::UniV3 {
+            address: p1,
+            token0: weth,
+            token1: usdc,
+            fee_ppm: 3_000,
+            tick_spacing: 60,
+            tick_window_words: 1,
+            expected_codehash: None,
+        },
+    ];
+    let hyd = hydrate_pool_snapshot(&client, &hdr1000, &cfg, &tokens, &good_seeds, None)
+        .await
+        .unwrap();
+    assert_eq!(hyd.hydrated_pools, 2);
+
+    let pid0 = *hyd.snapshot.uni_v3.pool_ids.first().unwrap();
+    let tok_pair = hyd.snapshot.csr.tokens_for_pool(pid0).unwrap();
+    let tok0 = *tok_pair.first().unwrap();
+    let tok1 = *tok_pair.get(1).unwrap();
+    // Quote a swap moving price UP across tick 60 (`tok1 -> tok0`) BEFORE new ticks exist!
+    let swap_in = U256::from(5_000_000_000_000u128);
+    let q_before = quote_pool_swap(&hyd.snapshot, pid0, tok1, tok0, swap_in).unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let store = IndexerStore::open(tmp.path()).unwrap();
+    let _ = store
+        .publish_snapshot(Chain::Base, PoolSnapshot::clone(hyd.snapshot.as_ref()))
+        .unwrap();
+
+    let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default());
+    let rep_1001 = engine.sync_to_block(Chain::Base, 1_001).await.unwrap();
+    rep_1001.snapshot.validate_invariants().unwrap();
+
+    // Pool 0 MUST now contain newly inserted ticks [0, 60, 120, 180] in sorted order!
+    let r0 = *rep_1001.snapshot.uni_v3.tick_page_range.first().unwrap();
+    let (p0_ticks, p0_nets) = rep_1001.snapshot.uni_v3.ticks.page(r0).unwrap();
+    assert_eq!(p0_ticks, &[0, 60, 120, 180]);
+    assert_eq!(
+        p0_nets,
+        &[
+            1_000_000_000_000_000i128,
+            50_000_000_000_000_000i128,
+            -50_000_000_000_000_000i128,
+            -1_000_000_000_000_000i128
+        ]
+    );
+
+    // Pool 1's page range MUST have shifted cleanly without corrupting its ticks [-60, 60]!
+    let r1 = *rep_1001.snapshot.uni_v3.tick_page_range.get(1).unwrap();
+    assert_eq!(r1.start, 4);
+    assert_eq!(r1.len, 2);
+    let (p1_ticks, p1_nets) = rep_1001.snapshot.uni_v3.ticks.page(r1).unwrap();
+    assert_eq!(p1_ticks, &[-60, 60]);
+    assert_eq!(
+        p1_nets,
+        &[500_000_000_000_000i128, -500_000_000_000_000i128]
+    );
+
+    // Quote crossing tick 60 AFTER block 1001 MUST yield strictly more output thanks to +50e15 depth!
+    let q_after = quote_pool_swap(&rep_1001.snapshot, pid0, tok1, tok0, swap_in).unwrap();
+    assert!(
+        q_after.amount_out > q_before.amount_out,
+        "newly inserted tick [60, 120] liquidity must improve quote output: before={} after={}",
+        q_before.amount_out,
+        q_after.amount_out
+    );
+
+    // Reorg block 1001 off-chain -> ticks 60 & 120 MUST be removed and Pool 1 range unshifted!
+    {
+        let mut w = state.write();
+        w.blocks.remove(&1_001);
+        w.latest_block = 1_000;
+    }
+    let rep_rb = engine.sync_to_block(Chain::Base, 1_000).await.unwrap();
+    assert!(rep_rb.reorg_recovery.is_some());
+    rep_rb.snapshot.validate_invariants().unwrap();
+    let r0_rb = *rep_rb.snapshot.uni_v3.tick_page_range.first().unwrap();
+    let (p0_ticks_rb, p0_nets_rb) = rep_rb.snapshot.uni_v3.ticks.page(r0_rb).unwrap();
+    assert_eq!(p0_ticks_rb, &[0, 180]);
+    assert_eq!(
+        p0_nets_rb,
+        &[1_000_000_000_000_000i128, -1_000_000_000_000_000i128]
+    );
+    let r1_rb = *rep_rb.snapshot.uni_v3.tick_page_range.get(1).unwrap();
+    assert_eq!(r1_rb.start, 2);
+    assert_eq!(r1_rb.len, 2);
+    let (p1_t_rb, _) = rep_rb.snapshot.uni_v3.ticks.page(r1_rb).unwrap();
+    assert_eq!(p1_t_rb, &[-60, 60]);
+}
+
+// ============================================================================
+// Test 19 (M12): History Verifies Live Canonicality on Cached Headers/Checkpoints,
+//         Invalidates Stale redb Caches & Refetches Replacement Fork on Reorg
+// ============================================================================
+
+#[tokio::test]
+async fn m12_history_verifies_cached_canonicality_invalidates_and_refetches_on_reorg() {
+    let registry = load_workspace_registry().unwrap();
+    let wallet = address!("7777777777777777777777777777777777771111");
+    let usdc = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let weth_base = address!("4200000000000000000000000000000000000006");
+    let eoa = address!("7777777777777777777777777777777777779999");
+    let base_asset = AssetId::erc20(Chain::Base, usdc);
+
+    let base_ts: u64 = 1_798_000_000;
+    let mut mock = MockRpcState::default();
+    let mut prev = B256::ZERO;
+    let mut hashes_a = BTreeMap::new();
+    for b in 100u64..=210u64 {
+        let h = keccak256((b + 300_000).to_be_bytes());
+        hashes_a.insert(b, h);
+        mock.put_block(MockBlock {
+            number: b,
+            hash: h,
+            parent_hash: prev,
+            state_root: keccak256((b + 310_000).to_be_bytes()),
+            timestamp: base_ts + (b - 100) * 60,
+            base_fee: 1_000_000,
+        });
+        prev = h;
+    }
+
+    let h100 = *hashes_a.get(&100).unwrap();
+    let h200_a = *hashes_a.get(&200).unwrap();
+    let bal_call = erc20_abi::balanceOfCall { account: wallet }.abi_encode();
+
+    // Fork A: block 100 has 0 USDC; block 200 receives 1,000 USDC transfer and holds 1,000 USDC!
+    for (bh, usdc_bal) in [(h100, 0u64), (h200_a, 1_000_000_000u64)] {
+        mock.set_call_ok(
+            bh,
+            weth_base,
+            bal_call.clone(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::ZERO),
+        );
+        mock.set_call_ok(
+            bh,
+            usdc,
+            bal_call.clone(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::from(usdc_bal)),
+        );
+    }
+    mock.logs.push(MockLogEntry {
+        block_number: 200,
+        block_hash: h200_a,
+        tx_hash: B256::repeat_byte(0xAA),
+        tx_index: 0,
+        log_index: 0,
+        address: usdc,
+        topics: vec![
+            erc20_abi::Transfer::SIGNATURE_HASH,
+            B256::left_padding_from(eoa.as_slice()),
+            B256::left_padding_from(wallet.as_slice()),
+        ],
+        data: U256::from(1_000_000_000u64).to_be_bytes::<32>().to_vec(),
+    });
+
+    let state = Arc::new(RwLock::new(mock));
+    let client = spawn_mock_erpc(Chain::Base, Arc::clone(&state))
+        .await
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let store = IndexerStore::open(tmp.path()).unwrap();
+
+    let mut pricing = HistoricalPricingTable::default();
+    let usdc_one = AssetBasePrice::from_base_units_per_token(6, U256::from(1_000_000u64)).unwrap();
+    pricing
+        .by_block_and_token
+        .insert((100, usdc), Known::Known(usdc_one));
+    pricing
+        .by_block_and_token
+        .insert((200, usdc), Known::Known(usdc_one));
+
+    let mut req = WalletHistoryRequest::new(
+        Chain::Base,
+        wallet,
+        base_ts,
+        base_ts + 100 * 60,
+        CheckpointCadence::CustomIntervalSecs(100 * 60),
+        100..=210,
+        base_asset,
+    );
+    req.protocols = vec![ProtocolId::Weth];
+    req.extra_tokens = vec![usdc];
+    req.pricing = pricing;
+
+    // Run 1 on Fork A -> populates ts_to_block, block_header_cache, and historical_checkpoints!
+    let rep_a = reconstruct_wallet_history(&client, &registry, &store, &req)
+        .await
+        .unwrap();
+    assert_eq!(rep_a.checkpoints.len(), 2);
+    let cp200_a = rep_a.checkpoints.get(1).unwrap();
+    assert_eq!(cp200_a.block_ref.hash, h200_a);
+    assert_eq!(
+        cp200_a.total_mark_base,
+        Known::Known(U256::from(1_000_000_000u64))
+    );
+    assert_eq!(rep_a.all_cashflows.len(), 1);
+
+    // Now REORG blocks 200..=210 onto Fork B: transfer REMOVED and balance is 0 USDC!
+    let mut prev_b = *hashes_a.get(&199).unwrap();
+    let mut h200_b = B256::ZERO;
+    {
+        let mut w = state.write();
+        for b in 200u64..=210u64 {
+            let h_b = keccak256((b + 900_000).to_be_bytes());
+            if b == 200 {
+                h200_b = h_b;
+            }
+            w.put_block(MockBlock {
+                number: b,
+                hash: h_b,
+                parent_hash: prev_b,
+                state_root: keccak256((b + 910_000).to_be_bytes()),
+                timestamp: base_ts + (b - 100) * 60,
+                base_fee: 1_000_000,
+            });
+            prev_b = h_b;
+        }
+        w.logs.retain(|l| l.block_number < 200);
+        w.set_call_ok(
+            h200_b,
+            weth_base,
+            bal_call.clone(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::ZERO),
+        );
+        w.set_call_ok(
+            h200_b,
+            usdc,
+            bal_call,
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::ZERO),
+        );
+    }
+    assert_ne!(h200_a, h200_b);
+
+    // Run 2 on the SAME store -> MUST detect Fork A is non-canonical, invalidate cached headers &
+    // checkpoints >= 200, re-fetch Fork B, and return Fork B's 0 USDC (NEVER orphaned 1,000 USDC)!
+    let rep_b = reconstruct_wallet_history(&client, &registry, &store, &req)
+        .await
+        .unwrap();
+    assert_eq!(rep_b.checkpoints.len(), 2);
+    let cp200_b = rep_b.checkpoints.get(1).unwrap();
+    assert_eq!(cp200_b.block_ref.hash, h200_b);
+    assert_eq!(cp200_b.origin, CacheOrigin::RpcArchive);
+    assert_eq!(cp200_b.total_mark_base, Known::Known(U256::ZERO));
+    assert_eq!(rep_b.all_cashflows.len(), 0);
+}
+
+// ============================================================================
+// Test 20 (M13): Internal Protocol Activity (ERC-4626 Deposit/Withdraw, WETH
+//         Wrap, Opposing ERC-20 Swap) Excluded from External Cashflows & Never
+//         Denominated in Vault Share Contract
+// ============================================================================
+
+#[tokio::test]
+async fn m13_internal_protocol_activity_excluded_from_external_cashflows_and_never_denominated_in_share()
+ {
+    let registry = load_workspace_registry().unwrap();
+    let wallet = address!("8888888888888888888888888888888888882222");
+    let eoa = address!("8888888888888888888888888888888888889999");
+    let dex = address!("8888888888888888888888888888888888887777");
+    let usdc = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let dai = address!("50c5725949A6F0c72E6C4a641F24049A917DB0Cb");
+    let weth_base = address!("4200000000000000000000000000000000000006");
+    let vault_18dec = address!("000000000000000000000000000000000000E501");
+    let base_asset = AssetId::erc20(Chain::Base, usdc);
+
+    let base_ts: u64 = 1_799_000_000;
+    let mut mock = MockRpcState::default();
+    let mut prev = B256::ZERO;
+    let mut hashes = BTreeMap::new();
+    for b in 100u64..=205u64 {
+        let h = keccak256((b + 400_000).to_be_bytes());
+        hashes.insert(b, h);
+        mock.put_block(MockBlock {
+            number: b,
+            hash: h,
+            parent_hash: prev,
+            state_root: keccak256((b + 410_000).to_be_bytes()),
+            timestamp: base_ts + (b - 100) * 60,
+            base_fee: 1_000_000,
+        });
+        prev = h;
+    }
+
+    let h100 = *hashes.get(&100).unwrap();
+    let h120 = *hashes.get(&120).unwrap();
+    let h140 = *hashes.get(&140).unwrap();
+    let h160 = *hashes.get(&160).unwrap();
+    let h180 = *hashes.get(&180).unwrap();
+    let h200 = *hashes.get(&200).unwrap();
+
+    let wallet_t = B256::left_padding_from(wallet.as_slice());
+    let eoa_t = B256::left_padding_from(eoa.as_slice());
+    let vault_t = B256::left_padding_from(vault_18dec.as_slice());
+    let dex_t = B256::left_padding_from(dex.as_slice());
+
+    // Tx 1 (block 100): ONLY genuine external cashflow (+1,000 USDC from EOA -> wallet).
+    mock.logs.push(MockLogEntry {
+        block_number: 100,
+        block_hash: h100,
+        tx_hash: B256::repeat_byte(0x01),
+        tx_index: 0,
+        log_index: 0,
+        address: usdc,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, eoa_t, wallet_t],
+        data: U256::from(1_000_000_000u64).to_be_bytes::<32>().to_vec(),
+    });
+
+    // Tx 2 (block 120): Internal ERC-4626 deposit (1,000 USDC -> 500e18 18-dec vault shares).
+    let tx2 = B256::repeat_byte(0x02);
+    mock.logs.push(MockLogEntry {
+        block_number: 120,
+        block_hash: h120,
+        tx_hash: tx2,
+        tx_index: 0,
+        log_index: 0,
+        address: usdc,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, wallet_t, vault_t],
+        data: U256::from(1_000_000_000u64).to_be_bytes::<32>().to_vec(),
+    });
+    let share_amt = U256::from(500_000_000_000_000_000_000u128);
+    mock.logs.push(MockLogEntry {
+        block_number: 120,
+        block_hash: h120,
+        tx_hash: tx2,
+        tx_index: 0,
+        log_index: 1,
+        address: vault_18dec,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, B256::ZERO, wallet_t],
+        data: share_amt.to_be_bytes::<32>().to_vec(),
+    });
+    let dep_ev = erc4626_abi::Deposit {
+        sender: wallet,
+        owner: wallet,
+        assets: U256::from(1_000_000_000u64),
+        shares: share_amt,
+    };
+    mock.logs.push(MockLogEntry {
+        block_number: 120,
+        block_hash: h120,
+        tx_hash: tx2,
+        tx_index: 0,
+        log_index: 2,
+        address: vault_18dec,
+        topics: vec![erc4626_abi::Deposit::SIGNATURE_HASH, wallet_t, wallet_t],
+        data: dep_ev.encode_data(),
+    });
+
+    // Tx 3 (block 140): Registered WETH wrap (mint from 0x0 -> wallet) — internal wrap, NOT external inflow!
+    mock.logs.push(MockLogEntry {
+        block_number: 140,
+        block_hash: h140,
+        tx_hash: B256::repeat_byte(0x03),
+        tx_index: 0,
+        log_index: 0,
+        address: weth_base,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, B256::ZERO, wallet_t],
+        data: U256::from(1_000_000_000_000_000_000u128)
+            .to_be_bytes::<32>()
+            .to_vec(),
+    });
+
+    // Tx 4 (block 160): Opposing ERC-20 swap legs in same tx (100 USDC out + 100 DAI in) -> internal swap!
+    let tx4 = B256::repeat_byte(0x04);
+    mock.logs.push(MockLogEntry {
+        block_number: 160,
+        block_hash: h160,
+        tx_hash: tx4,
+        tx_index: 0,
+        log_index: 0,
+        address: usdc,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, wallet_t, dex_t],
+        data: U256::from(100_000_000u64).to_be_bytes::<32>().to_vec(),
+    });
+    mock.logs.push(MockLogEntry {
+        block_number: 160,
+        block_hash: h160,
+        tx_hash: tx4,
+        tx_index: 0,
+        log_index: 1,
+        address: dai,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, dex_t, wallet_t],
+        data: U256::from(100_000_000_000_000_000_000u128)
+            .to_be_bytes::<32>()
+            .to_vec(),
+    });
+
+    // Tx 5 (block 180): Internal ERC-4626 withdrawal (500e18 shares burned -> 1,100 USDC received = +10% yield!).
+    let tx5 = B256::repeat_byte(0x05);
+    mock.logs.push(MockLogEntry {
+        block_number: 180,
+        block_hash: h180,
+        tx_hash: tx5,
+        tx_index: 0,
+        log_index: 0,
+        address: vault_18dec,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, wallet_t, B256::ZERO],
+        data: share_amt.to_be_bytes::<32>().to_vec(),
+    });
+    mock.logs.push(MockLogEntry {
+        block_number: 180,
+        block_hash: h180,
+        tx_hash: tx5,
+        tx_index: 0,
+        log_index: 1,
+        address: usdc,
+        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, vault_t, wallet_t],
+        data: U256::from(1_100_000_000u64).to_be_bytes::<32>().to_vec(),
+    });
+    let wd_ev = erc4626_abi::Withdraw {
+        sender: wallet,
+        receiver: wallet,
+        owner: wallet,
+        assets: U256::from(1_100_000_000u64),
+        shares: share_amt,
+    };
+    mock.logs.push(MockLogEntry {
+        block_number: 180,
+        block_hash: h180,
+        tx_hash: tx5,
+        tx_index: 0,
+        log_index: 2,
+        address: vault_18dec,
+        topics: vec![
+            erc4626_abi::Withdraw::SIGNATURE_HASH,
+            wallet_t,
+            wallet_t,
+            wallet_t,
+        ],
+        data: wd_ev.encode_data(),
+    });
+
+    // Checkpoint balances: block 100 holds 1,000 USDC; block 200 holds 1,100 USDC (all other balances 0).
+    let bal_call = erc20_abi::balanceOfCall { account: wallet }.abi_encode();
+    for (bh, usdc_bal) in [(h100, 1_000_000_000u64), (h200, 1_100_000_000u64)] {
+        for (tok, val) in [
+            (usdc, U256::from(usdc_bal)),
+            (weth_base, U256::ZERO),
+            (dai, U256::ZERO),
+            (vault_18dec, U256::ZERO),
+        ] {
+            mock.set_call_ok(
+                bh,
+                tok,
+                bal_call.clone(),
+                erc20_abi::balanceOfCall::abi_encode_returns(&val),
+            );
+        }
+    }
+
+    let state = Arc::new(RwLock::new(mock));
+    let client = spawn_mock_erpc(Chain::Base, Arc::clone(&state))
+        .await
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let store = IndexerStore::open(tmp.path()).unwrap();
+
+    // 1. Check discovery interaction classification: ERC4626.Deposit/Withdraw MUST be Neutral & share-denominated!
+    let mut disc_req = WalletDiscoveryRequest::new(Chain::Base, wallet, 100, 200);
+    disc_req.protocols = vec![ProtocolId::Weth];
+    let disc = discover_wallet_positions(&client, &registry, Some(&store), &disc_req)
+        .await
+        .unwrap();
+    let dep_inter = disc
+        .interactions
+        .iter()
+        .find(|i| i.event_name == "ERC4626.Deposit")
+        .expect("ERC4626.Deposit interaction must be decoded");
+    assert_eq!(
+        dep_inter.direction,
+        hpm_indexer::InteractionDirection::Neutral
+    );
+    assert_eq!(dep_inter.asset, vault_18dec);
+    assert_eq!(dep_inter.amount, share_amt);
+
+    // 2. Reconstruct wallet history across [block 100, block 200]:
+    //    ONLY Tx 1's genuine external 1,000 USDC inflow may appear in `all_cashflows`!
+    let mut pricing = HistoricalPricingTable::default();
+    let usdc_one = AssetBasePrice::from_base_units_per_token(6, U256::from(1_000_000u64)).unwrap();
+    pricing
+        .by_block_and_token
+        .insert((100, usdc), Known::Known(usdc_one));
+    pricing
+        .by_block_and_token
+        .insert((200, usdc), Known::Known(usdc_one));
+
+    let mut req = WalletHistoryRequest::new(
+        Chain::Base,
+        wallet,
+        base_ts,
+        base_ts + 100 * 60,
+        CheckpointCadence::CustomIntervalSecs(100 * 60),
+        100..=205,
+        base_asset,
+    );
+    req.protocols = vec![ProtocolId::Weth];
+    req.extra_tokens = vec![usdc];
+    req.pricing = pricing;
+
+    let report = reconstruct_wallet_history(&client, &registry, &store, &req)
+        .await
+        .unwrap();
+    assert_eq!(
+        report.all_cashflows.len(),
+        1,
+        "all internal ERC-4626/WETH/swap legs must be excluded; got: {:?}",
+        report.all_cashflows
+    );
+    let only_cf = report.all_cashflows.first().unwrap();
+    assert_eq!(only_cf.asset, usdc);
+    assert_eq!(only_cf.direction, CashflowDirection::Inflow);
+    assert_eq!(only_cf.amount_raw, U256::from(1_000_000_000u64));
+    assert_eq!(only_cf.block_number, 100);
+
+    // 3. Bridge into hpm-accounting -> Complete valuation & exact +10% (+1,000 bps) TWR!
+    let inputs = report.to_accounting_checkpoints(0);
+    let export =
+        build_historical_analytics_export(wallet, base_asset, CostBasisMethod::Fifo, &inputs)
+            .unwrap();
+    assert_eq!(export.summary.cumulative_twr_bps, Some(1_000));
+}
+
+// ============================================================================
+// Test 21 (M14 + M16 + M17): Pendle [PT, SY] Directional Quoting, Balancer V2 &
+//         V3 Vault-Level Hydration (No Pool getBalances()), and ERC-4626 Vault-Wide
+//         Redeem Capacity When maxRedeem(address(0)) == 0
+// ============================================================================
+
+#[tokio::test]
+async fn m14_m16_m17_pendle_directional_quote_balancer_v2_v3_and_erc4626_zero_max_redeem() {
+    let weth = address!("4200000000000000000000000000000000000006");
+    let usdc = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let pt_tok = address!("000000000000000000000000000000000000E601");
+    let sy_tok = address!("000000000000000000000000000000000000E602");
+    let vault_active = address!("000000000000000000000000000000000000E603");
+    let vault_paused = address!("000000000000000000000000000000000000E604");
+
+    let p_pendle = address!("000000000000000000000000000000000000E610");
+    let p_pendle_router = address!("000000000000000000000000000000000000E611");
+    let p_bal_v2 = address!("000000000000000000000000000000000000E612");
+    let bal_v2_vault = address!("BA12222222228d8Ba445958a75a0704d566BF2C8");
+    let bal_v2_pid = B256::repeat_byte(0x62);
+    let p_bal_v3 = address!("000000000000000000000000000000000000E613");
+    let bal_v3_vault = address!("bA1333333333a1BA1108E8412f11850A5C319bA9");
+
+    let good_code = vec![0x60, 0x80, 0x60, 0x40, 0x52, 0x00];
+    let now_ts: u64 = 1_750_000_000;
+    let blk = synthetic_block(30_000_000, 0x66, B256::repeat_byte(0x65), now_ts);
+    let bh = blk.hash;
+
+    let mut mock = MockRpcState::default();
+    mock.put_block(blk.clone());
+    for addr in [p_pendle, p_bal_v2, p_bal_v3, vault_active, vault_paused] {
+        mock.code_by_addr.insert(addr, good_code.clone());
+    }
+
+    // 1. Pendle market (180 days to maturity, positive yield -> 1 PT < 1 SY!)
+    mock.set_call_ok(
+        bh,
+        p_pendle,
+        pendle_ext::readStateCall {
+            router: p_pendle_router,
+        }
+        .abi_encode(),
+        pendle_ext::readStateCall::abi_encode_returns(&pendle_ext::MarketState {
+            totalPt: I256::try_from(500_000_000_000_000_000_000i128).unwrap(),
+            totalSy: I256::try_from(480_000_000_000_000_000_000i128).unwrap(),
+            totalLp: I256::try_from(490_000_000_000_000_000_000i128).unwrap(),
+            treasury: Address::ZERO,
+            scalarRoot: I256::try_from(50_000_000_000_000_000_000i128).unwrap(),
+            expiry: U256::from(now_ts + 180 * 86_400),
+            lnFeeRateRoot: U256::from(1_000_000_000_000_000u64),
+            reserveFeePercent: U256::from(80u64),
+            lastLnImpliedRate: U256::from(100_000_000_000_000_000u64), // ~10.5% APY
+        }),
+    );
+    mock.set_call_ok(
+        bh,
+        sy_tok,
+        pendle_abi::exchangeRateCall {}.abi_encode(),
+        pendle_abi::exchangeRateCall::abi_encode_returns(&U256::from(
+            1_000_000_000_000_000_000u128,
+        )),
+    );
+
+    // 2. Balancer V2 WeightedPool (NO pool-level getBalances() mocked -> proves Vault path!)
+    mock.set_call_ok(
+        bh,
+        bal_v2_vault,
+        balancer_ext::getPoolTokensCall { poolId: bal_v2_pid }.abi_encode(),
+        balancer_ext::getPoolTokensCall::abi_encode_returns(&balancer_ext::getPoolTokensReturn {
+            tokens: vec![weth, usdc],
+            balances: vec![
+                U256::from(100_000_000_000_000_000_000u128),
+                U256::from(300_000_000_000u128),
+            ],
+            lastChangeBlock: U256::from(30_000_000u64),
+        }),
+    );
+    mock.set_call_ok(
+        bh,
+        p_bal_v2,
+        balancer_ext::getNormalizedWeightsCall {}.abi_encode(),
+        balancer_ext::getNormalizedWeightsCall::abi_encode_returns(&vec![
+            U256::from(500_000_000_000_000_000u128),
+            U256::from(500_000_000_000_000_000u128),
+        ]),
+    );
+    mock.set_call_ok(
+        bh,
+        p_bal_v2,
+        balancer_ext::getScalingFactorsCall {}.abi_encode(),
+        balancer_ext::getScalingFactorsCall::abi_encode_returns(&vec![
+            U256::from(1_000_000_000_000_000_000u128),
+            U256::from(1_000_000_000_000_000_000_000_000_000_000u128),
+        ]),
+    );
+    mock.set_call_ok(
+        bh,
+        p_bal_v2,
+        balancer_ext::getSwapFeePercentageCall {}.abi_encode(),
+        balancer_ext::getSwapFeePercentageCall::abi_encode_returns(&U256::from(
+            3_000_000_000_000_000u64,
+        )),
+    );
+
+    // 3. Balancer V3 WeightedPool (NO pool-level getBalances() mocked -> proves VaultExtension path!)
+    mock.set_call_ok(
+        bh,
+        bal_v3_vault,
+        balancer_ext::getPoolTokenInfoCall { pool: p_bal_v3 }.abi_encode(),
+        balancer_ext::getPoolTokenInfoCall::abi_encode_returns(
+            &balancer_ext::getPoolTokenInfoReturn {
+                tokens: vec![weth, usdc],
+                tokenInfo: vec![
+                    balancer_ext::TokenInfo {
+                        tokenType: 0,
+                        rateProvider: Address::ZERO,
+                        paysYieldFees: false,
+                    },
+                    balancer_ext::TokenInfo {
+                        tokenType: 0,
+                        rateProvider: Address::ZERO,
+                        paysYieldFees: false,
+                    },
+                ],
+                balancesRaw: vec![
+                    U256::from(80_000_000_000_000_000_000u128),
+                    U256::from(240_000_000_000u128),
+                ],
+                lastBalancesLiveScaled18: vec![
+                    U256::from(80_000_000_000_000_000_000u128),
+                    U256::from(240_000_000_000_000_000_000_000u128),
+                ],
+            },
+        ),
+    );
+    mock.set_call_ok(
+        bh,
+        p_bal_v3,
+        balancer_ext::getNormalizedWeightsCall {}.abi_encode(),
+        balancer_ext::getNormalizedWeightsCall::abi_encode_returns(&vec![
+            U256::from(500_000_000_000_000_000u128),
+            U256::from(500_000_000_000_000_000u128),
+        ]),
+    );
+    mock.set_call_ok(
+        bh,
+        bal_v3_vault,
+        balancer_ext::getPoolTokenRatesCall { pool: p_bal_v3 }.abi_encode(),
+        balancer_ext::getPoolTokenRatesCall::abi_encode_returns(
+            &balancer_ext::getPoolTokenRatesReturn {
+                decimalScalingFactors: vec![U256::from(1u64), U256::from(1_000_000_000_000u64)],
+                tokenRates: vec![
+                    U256::from(1_000_000_000_000_000_000u128),
+                    U256::from(1_000_000_000_000_000_000u128),
+                ],
+            },
+        ),
+    );
+    mock.set_call_ok(
+        bh,
+        bal_v3_vault,
+        balancer_ext::getStaticSwapFeePercentageCall { pool: p_bal_v3 }.abi_encode(),
+        balancer_ext::getStaticSwapFeePercentageCall::abi_encode_returns(&U256::from(
+            2_000_000_000_000_000u64,
+        )),
+    );
+
+    // 4 & 5. Standard EIP-4626 Vaults where maxRedeem(address(0)) EXPLICITLY returns 0!
+    for v_addr in [vault_active, vault_paused] {
+        mock.set_call_ok(
+            bh,
+            v_addr,
+            erc4626_abi::totalAssetsCall {}.abi_encode(),
+            erc4626_abi::totalAssetsCall::abi_encode_returns(&U256::from(1_200_000_000u64)),
+        );
+        mock.set_call_ok(
+            bh,
+            v_addr,
+            erc20_abi::totalSupplyCall {}.abi_encode(),
+            erc20_abi::totalSupplyCall::abi_encode_returns(&U256::from(1_000_000_000u64)),
+        );
+        mock.set_call_ok(
+            bh,
+            v_addr,
+            erc4626_abi::maxDepositCall {
+                receiver: Address::ZERO,
+            }
+            .abi_encode(),
+            erc4626_abi::maxDepositCall::abi_encode_returns(&U256::from(5_000_000_000u64)),
+        );
+        // Standard EIP-4626 zero-address behavior: maxRedeem(address(0)) == 0!
+        mock.set_call_ok(
+            bh,
+            v_addr,
+            erc4626_abi::maxRedeemCall {
+                owner: Address::ZERO,
+            }
+            .abi_encode(),
+            erc4626_abi::maxRedeemCall::abi_encode_returns(&U256::ZERO),
+        );
+        // Underlying liquid balance held by the vault = 600 USDC -> 500 redeemable shares!
+        mock.set_call_ok(
+            bh,
+            usdc,
+            erc20_abi::balanceOfCall { account: v_addr }.abi_encode(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::from(600_000_000u64)),
+        );
+    }
+
+    let state = Arc::new(RwLock::new(mock));
+    let client = spawn_mock_erpc(Chain::Base, Arc::clone(&state))
+        .await
+        .unwrap();
+    let hdr = SnapshotHeader {
+        chain: Chain::Base,
+        block_number: blk.number,
+        block_hash: bh,
+        parent_hash: blk.parent_hash,
+        state_root: blk.state_root,
+        timestamp: blk.timestamp,
+        base_fee_per_gas: blk.base_fee,
+        excess_blob_gas: None,
+        prevrandao: None,
+    };
+    let tokens = vec![
+        TokenSeed {
+            address: weth,
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 3_000_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Hub,
+        },
+        TokenSeed {
+            address: usdc,
+            decimals: 6,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Hub,
+        },
+        TokenSeed {
+            address: pt_tok,
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 950_000_000_000_000_000,
+            hub_class: HubTokenClass::Standard,
+        },
+        TokenSeed {
+            address: sy_tok,
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Standard,
+        },
+        TokenSeed {
+            address: vault_active,
+            decimals: 6,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::VaultShare,
+            base_price_hint_e18: 1_200_000_000_000_000_000,
+            hub_class: HubTokenClass::Standard,
+        },
+        TokenSeed {
+            address: vault_paused,
+            decimals: 6,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::VaultShare,
+            base_price_hint_e18: 1_200_000_000_000_000_000,
+            hub_class: HubTokenClass::Standard,
+        },
+    ];
+    let seeds = vec![
+        PoolSeed::Pendle {
+            market: p_pendle,
+            sy: sy_tok,
+            pt: pt_tok,
+            router: p_pendle_router,
+            initial_anchor: 1_000_000_000_000_000_000,
+            expected_codehash: None,
+        },
+        PoolSeed::Balancer {
+            address: p_bal_v2,
+            vault_binding: BalancerVaultBinding::V2 {
+                vault: bal_v2_vault,
+                pool_id: bal_v2_pid,
+            },
+            tokens: vec![weth, usdc],
+            expected_codehash: None,
+        },
+        PoolSeed::Balancer {
+            address: p_bal_v3,
+            vault_binding: BalancerVaultBinding::V3 {
+                vault: bal_v3_vault,
+            },
+            tokens: vec![weth, usdc],
+            expected_codehash: None,
+        },
+        PoolSeed::Erc4626 {
+            vault: vault_active,
+            asset: usdc,
+            share: vault_active,
+            entry_fee_bps: 0,
+            exit_fee_bps: 0,
+            pause_state: VaultPauseState::Active,
+            expected_codehash: None,
+        },
+        PoolSeed::Erc4626 {
+            vault: vault_paused,
+            asset: usdc,
+            share: vault_paused,
+            entry_fee_bps: 0,
+            exit_fee_bps: 0,
+            pause_state: VaultPauseState::RedemptionsPaused,
+            expected_codehash: None,
+        },
+    ];
+    let rep = hydrate_pool_snapshot(
+        &client,
+        &hdr,
+        &HydrationConfig::new(Chain::Base),
+        &tokens,
+        &seeds,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.hydrated_pools, 5);
+    let snap = &rep.snapshot;
+
+    let find_tok = |addr: Address| {
+        let idx = snap
+            .tokens
+            .iter()
+            .position(|t| t.address.to_address() == addr)
+            .unwrap();
+        hpm_pool_state::TokenId(u32::try_from(idx).unwrap())
+    };
+    let weth_id = find_tok(weth);
+    let usdc_id = find_tok(usdc);
+    let pt_id = find_tok(pt_tok);
+    let sy_id = find_tok(sy_tok);
+    let active_share_id = find_tok(vault_active);
+    let paused_share_id = find_tok(vault_paused);
+
+    // M14: Pendle CSR tokens MUST be [PT, SY], and directional quotes MUST match positive yield!
+    let pendle_pid = *snap.pendle.pool_ids.first().unwrap();
+    assert_eq!(
+        snap.csr.tokens_for_pool(pendle_pid),
+        Some(&[pt_id, sy_id][..])
+    );
+    let ten_e18 = U256::from(10_000_000_000_000_000_000u128);
+    let pt_to_sy = quote_pool_swap(snap, pendle_pid, pt_id, sy_id, ten_e18).unwrap();
+    let sy_to_pt = quote_pool_swap(snap, pendle_pid, sy_id, pt_id, ten_e18).unwrap();
+    assert!(
+        pt_to_sy.amount_out < ten_e18 && !pt_to_sy.amount_out.is_zero(),
+        "selling discounted PT for SY must output < 10e18 SY, got {}",
+        pt_to_sy.amount_out
+    );
+    assert!(
+        sy_to_pt.amount_out > ten_e18,
+        "buying discounted PT with SY must output > 10e18 PT, got {}",
+        sy_to_pt.amount_out
+    );
+
+    // M16: Both Balancer V2 and V3 hydrate via Vault interfaces and quote cleanly!
+    let bal_v2_pid_snap = *snap.balancer.pool_ids.first().unwrap();
+    let bal_v3_pid_snap = *snap.balancer.pool_ids.get(1).unwrap();
+    let one_weth = U256::from(1_000_000_000_000_000_000u128);
+    let q_bal2 = quote_pool_swap(snap, bal_v2_pid_snap, weth_id, usdc_id, one_weth).unwrap();
+    let q_bal3 = quote_pool_swap(snap, bal_v3_pid_snap, weth_id, usdc_id, one_weth).unwrap();
+    assert!(q_bal2.amount_out > U256::from(2_900_000_000u64));
+    assert!(q_bal3.amount_out > U256::from(2_900_000_000u64));
+
+    // M17: Active ERC-4626 vault quotes positive redeem even though maxRedeem(address(0)) == 0;
+    //      paused vault fails closed with max_redeem == 0!
+    let active_v_pid = *snap.erc4626.pool_ids.first().unwrap();
+    let paused_v_pid = *snap.erc4626.pool_ids.get(1).unwrap();
+    assert_eq!(
+        snap.erc4626.max_redeem.first().map(|u| u.to_u256()),
+        Some(U256::from(500_000_000u64))
+    );
+    assert_eq!(
+        snap.erc4626.max_redeem.get(1).map(|u| u.to_u256()),
+        Some(U256::ZERO)
+    );
+    let q_redeem_ok = quote_pool_swap(
+        snap,
+        active_v_pid,
+        active_share_id,
+        usdc_id,
+        U256::from(100_000_000u64),
+    )
+    .unwrap();
+    assert_eq!(q_redeem_ok.amount_out, U256::from(120_000_000u64));
+    assert!(
+        quote_pool_swap(
+            snap,
+            paused_v_pid,
+            paused_share_id,
+            usdc_id,
+            U256::from(100_000_000u64),
+        )
+        .is_err(),
+        "redemptions-paused ERC-4626 vault must fail redeem quote"
     );
 }

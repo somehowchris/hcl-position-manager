@@ -17,24 +17,31 @@ use std::sync::Arc;
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256};
 use alloy_rpc_types_eth::Log;
-use alloy_sol_types::SolEvent;
+use alloy_sol_types::{SolCall, SolEvent};
+use bytes::Bytes;
 use hashbrown::HashMap;
 use hpm_domain::Chain;
 use hpm_pool_state::{
     B256Bytes, BlockHeaderRecord, ClmmDelta, ClmmSoA, JournalGeneration, PoolKindTag, PoolSnapshot,
-    ReversibleBlockDelta, U256Bytes, UniV2Delta, apply_forward_delta,
+    ReversibleBlockDelta, U256Bytes, UniV2Delta, VaultPauseState, apply_forward_delta,
 };
 use hpm_protocols::abi::{
-    erc4626 as erc4626_abi, solidly_v2 as solidly_v2_abi, uniswap_v2 as uni_v2_abi,
-    uniswap_v3 as uni_v3_abi, uniswap_v4 as uni_v4_abi,
+    erc20 as erc20_abi, erc4626 as erc4626_abi, pendle as pendle_abi, solidly_v2 as solidly_v2_abi,
+    uniswap_v2 as uni_v2_abi, uniswap_v3 as uni_v3_abi, uniswap_v4 as uni_v4_abi,
 };
-use hpm_rpc::{DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS, ErpcClient, LogScanRequest, SnapshotHeader};
+use hpm_rpc::{
+    DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS, ErpcClient, LogScanRequest, MulticallFailurePolicy,
+    MulticallRequest, MulticallResult, SnapshotHeader,
+};
 
-use crate::abi_ext::univ3_ext;
+use crate::abi_ext::{balancer_ext, curve_ng_ext, pendle_ext, univ3_ext};
 use crate::error::IndexerError;
-use crate::hydration::compute_univ4_pool_id;
+use crate::hydration::{
+    BalancerVaultBinding, compute_erc4626_max_redeem, compute_univ4_pool_id, tick_to_word_pos,
+};
 use crate::store::{
-    AeroV2AuxDelta, ClmmTickNetAuxDelta, Erc4626AuxDelta, IndexerStore, ReversibleAuxiliaryDelta,
+    AeroV2AuxDelta, BalancerAuxDelta, ClmmTickNetAuxDelta, CurveNgAuxDelta, Erc4626AuxDelta,
+    IndexerStore, PendleAuxDelta, ReversibleAuxiliaryDelta,
 };
 
 /// Default maximum reorg rollback search depth (`SPEC-06 §3.5`: 128 unfinalized blocks).
@@ -165,18 +172,15 @@ impl<'a> DeltaSyncEngine<'a> {
     ///
     /// Returns [`IndexerError`] on missing baseline snapshot, transport failure, deep reorg, or
     /// journal/snapshot integrity violation.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "coordinates baseline journal seeding, reorg detection/rollback, adaptive log scan, per-block delta replay, and atomic rkyv publication"
-    )]
     pub async fn sync_to_block(
         &self,
         chain: Chain,
         target_block: u64,
     ) -> Result<DeltaSyncReport, IndexerError> {
+        // Reconcile any ahead-of-snapshot committed journal deltas or orphan aux entries first (`M8`).
         let active = self
             .store
-            .active_snapshot(chain)
+            .reconcile_snapshot_with_journal(chain)?
             .ok_or(IndexerError::MissingActiveSnapshot(chain))?;
         let mut working = PoolSnapshot::clone(active.as_ref());
 
@@ -205,91 +209,48 @@ impl<'a> DeltaSyncEngine<'a> {
             });
         }
 
-        let from_block = start_tip
-            .checked_add(1)
-            .ok_or(IndexerError::Overflow("block number overflow"))?;
-
         // Build lookup indices over currently indexed pools for O(1) log dispatch.
         let lookup = PoolAddressLookup::from_snapshot(&working)?;
 
-        // Fetch logs across [from_block, target_block] via adaptive chunked eth_getLogs.
-        let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
-        scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
-        scan_req.addresses = lookup.watched_addresses();
-        scan_req.topics[0] = Some(delta_sync_topic0s());
+        // Pin canonical contiguous headers FIRST, fetch logs AFTER, and verify canonicality
+        // + exact log blockHash parity before applying a single block (`M9`).
+        let (headers, logs_by_block) = self
+            .fetch_verified_headers_and_logs(
+                chain,
+                &mut working,
+                &lookup,
+                target_block,
+                &mut reorg_recovery,
+            )
+            .await?;
 
-        let raw_logs = self.client.get_logs_adaptive(&scan_req).await?;
-        let logs_by_block = group_canonical_logs_by_block(raw_logs);
-
+        let synced_from_block = working.header.block_number;
         let mut blocks_applied: usize = 0;
         let mut logs_processed: usize = 0;
         let mut uni_v2_updates: usize = 0;
         let mut clmm_updates: usize = 0;
         let mut auxiliary_pool_updates: usize = 0;
+        let mut last_snapshot_path: Option<PathBuf> = None;
 
-        let mut next_block = from_block;
-        while next_block <= target_block {
-            let hdr = self
-                .client
-                .fetch_snapshot_header(chain, BlockNumberOrTag::Number(next_block))
-                .await?;
-            let expected_parent = working.header.block_hash.to_b256();
-            if hdr.parent_hash != expected_parent {
-                // Mid-sync parent-hash divergence detected! Unwind to canonical ancestor and resume.
-                let recovery = self
-                    .rollback_to_common_ancestor(chain, &mut working)
-                    .await?;
-                let resumed_from = recovery
-                    .common_ancestor_block
-                    .checked_add(1)
-                    .ok_or(IndexerError::Overflow("resumed block overflow"))?;
-                reorg_recovery = Some(recovery);
-
-                // Re-fetch logs from canonical resumed_from..=target_block cleanly.
-                let mut rescan = LogScanRequest::new(chain, resumed_from, target_block);
-                rescan.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
-                rescan.addresses = lookup.watched_addresses();
-                rescan.topics[0] = Some(delta_sync_topic0s());
-                let fresh_logs = self.client.get_logs_adaptive(&rescan).await?;
-                let fresh_by_block = group_canonical_logs_by_block(fresh_logs);
-                return self
-                    .apply_contiguous_blocks_and_publish(
-                        chain,
-                        working,
-                        &lookup,
-                        resumed_from,
-                        target_block,
-                        &fresh_by_block,
-                        reorg_recovery,
-                    )
-                    .await;
-            }
-
+        for hdr in &headers {
             let block_logs = logs_by_block
-                .get(&next_block)
+                .get(&hdr.block_number)
                 .map_or(&[][..], Vec::as_slice);
-            let counts = self.apply_and_journal_single_block(
-                chain,
-                &mut working,
-                &lookup,
-                &hdr,
-                block_logs,
-            )?;
+            let (counts, snap_path) = self
+                .apply_and_journal_single_block(chain, &mut working, &lookup, hdr, block_logs)
+                .await?;
             blocks_applied = blocks_applied.saturating_add(1);
             logs_processed = logs_processed.saturating_add(block_logs.len());
             uni_v2_updates = uni_v2_updates.saturating_add(counts.uni_v2);
             clmm_updates = clmm_updates.saturating_add(counts.clmm);
             auxiliary_pool_updates = auxiliary_pool_updates.saturating_add(counts.auxiliary);
-
-            next_block = next_block
-                .checked_add(1)
-                .ok_or(IndexerError::Overflow("next_block overflow"))?;
+            last_snapshot_path = Some(snap_path);
         }
 
-        let (published_arc, published_path) = self.store.publish_snapshot(chain, working)?;
+        let published_arc = self.store.set_active_snapshot_in_memory(chain, working)?;
         Ok(DeltaSyncReport {
             chain,
-            synced_from_block: start_tip,
+            synced_from_block,
             synced_to_block: published_arc.header.block_number,
             blocks_applied,
             logs_processed,
@@ -297,71 +258,127 @@ impl<'a> DeltaSyncEngine<'a> {
             clmm_updates,
             auxiliary_pool_updates,
             reorg_recovery,
-            published_snapshot_path: Some(published_path),
+            published_snapshot_path: last_snapshot_path,
             snapshot: published_arc,
         })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal post-reorg resume continuation sharing already-prepared lookup and log map"
-    )]
-    async fn apply_contiguous_blocks_and_publish(
+    async fn fetch_verified_headers_and_logs(
         &self,
         chain: Chain,
-        mut working: PoolSnapshot,
+        working: &mut PoolSnapshot,
         lookup: &PoolAddressLookup,
-        from_block: u64,
         target_block: u64,
-        logs_by_block: &BTreeMap<u64, Vec<Log>>,
-        reorg_recovery: Option<ReorgRecoveryReport>,
-    ) -> Result<DeltaSyncReport, IndexerError> {
-        let start_tip = working.header.block_number;
-        let mut blocks_applied: usize = 0;
-        let mut logs_processed: usize = 0;
-        let mut uni_v2_updates: usize = 0;
-        let mut clmm_updates: usize = 0;
-        let mut auxiliary_pool_updates: usize = 0;
+        reorg_recovery: &mut Option<ReorgRecoveryReport>,
+    ) -> Result<(Vec<SnapshotHeader>, BTreeMap<u64, Vec<Log>>), IndexerError> {
+        for attempt in 0u8..2u8 {
+            let from_block = working
+                .header
+                .block_number
+                .checked_add(1)
+                .ok_or(IndexerError::Overflow("block number overflow"))?;
+            if from_block > target_block {
+                return Ok((Vec::new(), BTreeMap::new()));
+            }
 
-        for blk_num in from_block..=target_block {
-            let hdr = self
-                .client
-                .fetch_snapshot_header(chain, BlockNumberOrTag::Number(blk_num))
-                .await?;
-            let expected_parent = working.header.block_hash.to_b256();
-            if hdr.parent_hash != expected_parent {
+            // 1. Pin contiguous canonical SnapshotHeaders FIRST (`M9`).
+            let span_len =
+                usize::try_from(target_block.saturating_sub(from_block).saturating_add(1))
+                    .unwrap_or(1);
+            let mut headers = Vec::with_capacity(span_len);
+            let mut expected_parent = working.header.block_hash.to_b256();
+            let mut parent_mismatch: Option<(u64, B256, B256)> = None;
+
+            for blk in from_block..=target_block {
+                let hdr = self
+                    .client
+                    .fetch_snapshot_header(chain, BlockNumberOrTag::Number(blk))
+                    .await?;
+                if hdr.parent_hash != expected_parent {
+                    parent_mismatch = Some((blk, expected_parent, hdr.parent_hash));
+                    break;
+                }
+                expected_parent = hdr.block_hash;
+                headers.push(hdr);
+            }
+
+            if let Some((blk, exp_parent, obs_parent)) = parent_mismatch {
+                if attempt == 0 {
+                    let recovery = self.rollback_to_common_ancestor(chain, working).await?;
+                    *reorg_recovery = Some(recovery);
+                    continue;
+                }
                 return Err(IndexerError::PoolState(
                     hpm_pool_state::PoolStateError::ParentHashMismatch {
-                        block_number: blk_num,
-                        expected_parent: B256Bytes::from(expected_parent),
-                        observed_parent: B256Bytes::from(hdr.parent_hash),
+                        block_number: blk,
+                        expected_parent: B256Bytes::from(exp_parent),
+                        observed_parent: B256Bytes::from(obs_parent),
                     },
                 ));
             }
-            let block_logs = logs_by_block.get(&blk_num).map_or(&[][..], Vec::as_slice);
-            let counts =
-                self.apply_and_journal_single_block(chain, &mut working, lookup, &hdr, block_logs)?;
-            blocks_applied = blocks_applied.saturating_add(1);
-            logs_processed = logs_processed.saturating_add(block_logs.len());
-            uni_v2_updates = uni_v2_updates.saturating_add(counts.uni_v2);
-            clmm_updates = clmm_updates.saturating_add(counts.clmm);
-            auxiliary_pool_updates = auxiliary_pool_updates.saturating_add(counts.auxiliary);
+
+            // 2. Fetch logs AFTER canonical headers are pinned.
+            let watched = lookup.watched_addresses();
+            let raw_logs = if watched.is_empty() {
+                Vec::new()
+            } else {
+                let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
+                scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                scan_req.addresses = watched;
+                scan_req.topics[0] = Some(delta_sync_topic0s());
+                self.client.get_logs_adaptive(&scan_req).await?
+            };
+            let logs_by_block = group_canonical_logs_by_block(raw_logs);
+
+            // 3. Re-verify EVERY pinned header is STILL canonical AFTER get_logs_adaptive AND
+            //    verify EVERY returned log carries exact `Some(hdr.block_hash)` (`M9`).
+            let mut post_scan_reorg: Option<(B256, B256)> = None;
+            for hdr in &headers {
+                match self.client.verify_header_canonical(hdr).await {
+                    Ok(()) => {}
+                    Err(hpm_rpc::RpcError::ReorgDetected {
+                        expected, observed, ..
+                    }) => {
+                        post_scan_reorg = Some((expected, observed));
+                        break;
+                    }
+                    Err(err) => return Err(IndexerError::Rpc(err)),
+                }
+                if let Some(blk_logs) = logs_by_block.get(&hdr.block_number) {
+                    for log in blk_logs {
+                        if log.block_hash != Some(hdr.block_hash) {
+                            return Err(IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
+                                chain,
+                                expected: hdr.block_hash,
+                                observed: log.block_hash.unwrap_or(B256::ZERO),
+                            }));
+                        }
+                    }
+                }
+            }
+
+            if let Some((expected, observed)) = post_scan_reorg {
+                if attempt == 0 {
+                    if let Some(rec) = self.detect_and_recover_reorg(chain, working).await? {
+                        *reorg_recovery = Some(rec);
+                    }
+                    continue;
+                }
+                return Err(IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
+                    chain,
+                    expected,
+                    observed,
+                }));
+            }
+
+            return Ok((headers, logs_by_block));
         }
 
-        let (published_arc, published_path) = self.store.publish_snapshot(chain, working)?;
-        Ok(DeltaSyncReport {
+        Err(IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
             chain,
-            synced_from_block: start_tip,
-            synced_to_block: published_arc.header.block_number,
-            blocks_applied,
-            logs_processed,
-            uni_v2_updates,
-            clmm_updates,
-            auxiliary_pool_updates,
-            reorg_recovery,
-            published_snapshot_path: Some(published_path),
-            snapshot: published_arc,
-        })
+            expected: working.header.block_hash.to_b256(),
+            observed: B256::ZERO,
+        }))
     }
 
     fn ensure_baseline_journaled(
@@ -494,33 +511,32 @@ impl<'a> DeltaSyncEngine<'a> {
         })
     }
 
-    fn apply_and_journal_single_block(
+    async fn apply_and_journal_single_block(
         &self,
         chain: Chain,
         working: &mut PoolSnapshot,
         lookup: &PoolAddressLookup,
         header: &SnapshotHeader,
         logs: &[Log],
-    ) -> Result<BlockApplyCounts, IndexerError> {
-        // Guard against torn eth_getLogs vs eth_getBlockByNumber reads across an in-flight reorg.
+    ) -> Result<(BlockApplyCounts, PathBuf), IndexerError> {
+        // Guard against torn or unpinned eth_getLogs reads across an in-flight reorg (`M9`).
         for log in logs {
-            if let Some(log_bh) = log.block_hash
-                && log_bh != header.block_hash
-            {
+            if log.block_hash != Some(header.block_hash) {
                 return Err(IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
                     chain,
                     expected: header.block_hash,
-                    observed: log_bh,
+                    observed: log.block_hash.unwrap_or(B256::ZERO),
                 }));
             }
         }
 
-        let (delta, aux_delta) = build_block_delta(working, lookup, header, logs)?;
-        let aux_count = aux_delta
-            .aero_v2_deltas
-            .len()
-            .saturating_add(aux_delta.erc4626_deltas.len())
-            .saturating_add(aux_delta.clmm_tick_net_deltas.len());
+        let (delta, mut aux_delta) = build_block_delta(working, lookup, header, logs)?;
+        // Refresh CurveNg, Balancer, Pendle, and ERC-4626 state pinned to `header.block_hash`
+        // so `snapshot.header` NEVER advances with stale non-log reserves or share prices (`M10`).
+        self.refresh_non_log_pools_pinned(chain, working, header, &mut aux_delta)
+            .await?;
+
+        let aux_count = aux_delta.total_updates();
         let counts = BlockApplyCounts {
             uni_v2: delta.uni_v2_deltas.len(),
             clmm: delta.clmm_deltas.len(),
@@ -545,16 +561,1012 @@ impl<'a> DeltaSyncEngine<'a> {
             timestamp: header.timestamp,
             base_fee_per_gas: header.base_fee_per_gas,
         };
+        // Crash-safe commit order (`M8`):
+        // 1. Persist `aux_delta` FIRST so no committed `RedbJournal` block can ever lack rollback
+        //    data (if crash precedes step 2, orphan aux rows above `journal_tip` are truncated).
+        // 2. Commit `(hdr_record, delta)` into `RedbJournal` atomically.
+        // 3. Durably write `.rkyv` snapshot files per block (if crash precedes step 3, startup
+        //    and retry reconcile ahead-of-snapshot journal deltas seamlessly!).
+        self.store.put_auxiliary_delta(chain, &aux_delta)?;
         self.store
             .journal()
             .append_block_delta(chain, hdr_record, &delta)?;
-        if aux_count > 0 {
-            self.store.put_auxiliary_delta(chain, &aux_delta)?;
-        }
+        let snap_path = self.store.write_snapshot_files(chain, working)?;
         let _ = self.store.cache_block_header(header);
 
-        Ok(counts)
+        Ok((counts, snap_path))
     }
+
+    async fn resolve_balancer_refresh_bindings(
+        &self,
+        chain: Chain,
+        working: &PoolSnapshot,
+        header: &SnapshotHeader,
+    ) -> Result<Vec<BalancerVaultBinding>, IndexerError> {
+        let count = working.balancer.pool_ids.len();
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut bindings: Vec<Option<BalancerVaultBinding>> = Vec::with_capacity(count);
+        let mut discovery_rows = Vec::new();
+        let mut discovery_reqs = Vec::new();
+        for (row, addr_bytes) in working.balancer.addresses.iter().enumerate() {
+            let pool_addr = addr_bytes.to_address();
+            if let Some(binding) = self.store.get_balancer_vault_binding(chain, pool_addr)? {
+                bindings.push(Some(binding));
+            } else {
+                bindings.push(None);
+                discovery_rows.push(row);
+                discovery_reqs.push(mc_allow(
+                    pool_addr,
+                    balancer_ext::getVaultCall {}.abi_encode(),
+                ));
+                discovery_reqs.push(mc_allow(
+                    pool_addr,
+                    balancer_ext::getPoolIdCall {}.abi_encode(),
+                ));
+            }
+        }
+
+        if !discovery_reqs.is_empty() {
+            let results = self
+                .client
+                .multicall3_pinned(header, &discovery_reqs)
+                .await?;
+            for (idx, &row) in discovery_rows.iter().enumerate() {
+                let base = idx.saturating_mul(2);
+                let vault_res =
+                    results
+                        .get(base)
+                        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                            "Balancer.getVault response missing during delta refresh",
+                        )))?;
+                if !vault_res.succeeded {
+                    return Err(IndexerError::InvalidInput(Cow::Borrowed(
+                        "Balancer vault binding missing and pool.getVault() reverted — refusing stale Balancer state",
+                    )));
+                }
+                let vault =
+                    balancer_ext::getVaultCall::abi_decode_returns(vault_res.return_data.as_ref())
+                        .map_err(|e| {
+                            IndexerError::InvalidInput(Cow::Owned(format!(
+                                "Balancer.getVault decode: {e}"
+                            )))
+                        })?;
+                let binding = match results.get(base.saturating_add(1)) {
+                    Some(pid_res) if pid_res.succeeded => {
+                        let pool_id = balancer_ext::getPoolIdCall::abi_decode_returns(
+                            pid_res.return_data.as_ref(),
+                        )
+                        .map_err(|e| {
+                            IndexerError::InvalidInput(Cow::Owned(format!(
+                                "Balancer.getPoolId decode: {e}"
+                            )))
+                        })?;
+                        BalancerVaultBinding::V2 { vault, pool_id }
+                    }
+                    _ => BalancerVaultBinding::V3 { vault },
+                };
+                if let Some(slot) = bindings.get_mut(row) {
+                    *slot = Some(binding);
+                }
+            }
+        }
+
+        bindings
+            .into_iter()
+            .map(|b| {
+                b.ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "unresolved Balancer vault binding during delta refresh",
+                )))
+            })
+            .collect()
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "batches EIP-1898-pinned Multicall3 state refreshes across CurveNg, Balancer V2/V3, Pendle, and ERC-4626 with fail-closed decode"
+    )]
+    async fn refresh_non_log_pools_pinned(
+        &self,
+        chain: Chain,
+        working: &PoolSnapshot,
+        header: &SnapshotHeader,
+        aux_delta: &mut ReversibleAuxiliaryDelta,
+    ) -> Result<(), IndexerError> {
+        if working.curve_ng.pool_ids.is_empty()
+            && working.balancer.pool_ids.is_empty()
+            && working.pendle.pool_ids.is_empty()
+            && working.erc4626.pool_ids.is_empty()
+        {
+            return Ok(());
+        }
+
+        let bal_bindings = self
+            .resolve_balancer_refresh_bindings(chain, working, header)
+            .await?;
+
+        let mut reqs = Vec::new();
+        let mut curve_spans = Vec::with_capacity(working.curve_ng.pool_ids.len());
+        let mut bal_spans = Vec::with_capacity(working.balancer.pool_ids.len());
+        let mut pendle_spans = Vec::with_capacity(working.pendle.pool_ids.len());
+        let mut erc4626_spans = Vec::with_capacity(working.erc4626.pool_ids.len());
+
+        // 1. CurveNg calls
+        for (row, (&addr_bytes, &range)) in working
+            .curve_ng
+            .addresses
+            .iter()
+            .zip(working.curve_ng.coin_range.iter())
+            .enumerate()
+        {
+            let addr = addr_bytes.to_address();
+            let n = usize::try_from(range.len)
+                .map_err(|_| IndexerError::Overflow("curve coin_range len"))?;
+            let start = reqs.len();
+            for coin_idx in 0..n {
+                reqs.push(mc_allow(
+                    addr,
+                    curve_ng_ext::balancesCall {
+                        i: U256::from(coin_idx),
+                    }
+                    .abi_encode(),
+                ));
+            }
+            reqs.push(mc_allow(
+                addr,
+                curve_ng_ext::stored_ratesCall {}.abi_encode(),
+            ));
+            reqs.push(mc_allow(addr, curve_ng_ext::initial_ACall {}.abi_encode()));
+            reqs.push(mc_allow(addr, curve_ng_ext::future_ACall {}.abi_encode()));
+            reqs.push(mc_allow(
+                addr,
+                curve_ng_ext::initial_A_timeCall {}.abi_encode(),
+            ));
+            reqs.push(mc_allow(
+                addr,
+                curve_ng_ext::future_A_timeCall {}.abi_encode(),
+            ));
+            reqs.push(mc_allow(addr, curve_ng_ext::feeCall {}.abi_encode()));
+            reqs.push(mc_allow(
+                addr,
+                curve_ng_ext::offpeg_fee_multiplierCall {}.abi_encode(),
+            ));
+            reqs.push(mc_allow(addr, curve_ng_ext::admin_feeCall {}.abi_encode()));
+            curve_spans.push((row, n, start, reqs.len()));
+        }
+
+        // 2. Balancer V2 / V3 calls
+        for (row, (&addr_bytes, &binding)) in working
+            .balancer
+            .addresses
+            .iter()
+            .zip(bal_bindings.iter())
+            .enumerate()
+        {
+            let addr = addr_bytes.to_address();
+            let start = reqs.len();
+            match binding {
+                BalancerVaultBinding::V2 { vault, pool_id } => {
+                    reqs.push(mc_allow(
+                        vault,
+                        balancer_ext::getPoolTokensCall { poolId: pool_id }.abi_encode(),
+                    ));
+                    reqs.push(mc_allow(
+                        addr,
+                        balancer_ext::getScalingFactorsCall {}.abi_encode(),
+                    ));
+                    reqs.push(mc_allow(
+                        addr,
+                        balancer_ext::getSwapFeePercentageCall {}.abi_encode(),
+                    ));
+                }
+                BalancerVaultBinding::V3 { vault } => {
+                    reqs.push(mc_allow(
+                        vault,
+                        balancer_ext::getPoolTokenInfoCall { pool: addr }.abi_encode(),
+                    ));
+                    reqs.push(mc_allow(
+                        vault,
+                        balancer_ext::getPoolTokenRatesCall { pool: addr }.abi_encode(),
+                    ));
+                    reqs.push(mc_allow(
+                        vault,
+                        balancer_ext::getStaticSwapFeePercentageCall { pool: addr }.abi_encode(),
+                    ));
+                }
+            }
+            reqs.push(mc_allow(
+                addr,
+                balancer_ext::getAmplificationParameterCall {}.abi_encode(),
+            ));
+            bal_spans.push((row, binding, start, reqs.len()));
+        }
+
+        // 3. Pendle calls (canonical CSR token order `[PT, SY]` -> index 1 is `SY`)
+        for (row, (&pool_id, &addr_bytes)) in working
+            .pendle
+            .pool_ids
+            .iter()
+            .zip(working.pendle.addresses.iter())
+            .enumerate()
+        {
+            let market = addr_bytes.to_address();
+            let router = self
+                .store
+                .get_pendle_router(chain, market)?
+                .unwrap_or(Address::ZERO);
+            let sy_tid = working
+                .csr
+                .tokens_for_pool(pool_id)
+                .and_then(|toks| toks.get(1).copied())
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "Pendle CSR pool missing SY token at index 1",
+                )))?;
+            let sy_idx =
+                usize::try_from(sy_tid.0).map_err(|_| IndexerError::Overflow("pendle sy tid"))?;
+            let sy_addr = working
+                .tokens
+                .get(sy_idx)
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "Pendle SY TokenId out of bounds",
+                )))?
+                .address
+                .to_address();
+            let start = reqs.len();
+            reqs.push(mc_allow(
+                market,
+                pendle_ext::readStateCall { router }.abi_encode(),
+            ));
+            reqs.push(mc_allow(
+                sy_addr,
+                pendle_abi::exchangeRateCall {}.abi_encode(),
+            ));
+            pendle_spans.push((row, start, reqs.len()));
+        }
+
+        // 4. ERC-4626 calls (totalAssets, totalSupply, maxDeposit(0), asset.balanceOf(vault))
+        for (row, (&vault_bytes, &asset_tid)) in working
+            .erc4626
+            .vault_addresses
+            .iter()
+            .zip(working.erc4626.asset_token.iter())
+            .enumerate()
+        {
+            let vault = vault_bytes.to_address();
+            let asset_idx = usize::try_from(asset_tid.0)
+                .map_err(|_| IndexerError::Overflow("erc4626 asset tid"))?;
+            let asset_addr = working
+                .tokens
+                .get(asset_idx)
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "ERC4626 asset TokenId out of bounds",
+                )))?
+                .address
+                .to_address();
+            let start = reqs.len();
+            reqs.push(mc_allow(
+                vault,
+                erc4626_abi::totalAssetsCall {}.abi_encode(),
+            ));
+            reqs.push(mc_allow(vault, erc20_abi::totalSupplyCall {}.abi_encode()));
+            reqs.push(mc_allow(
+                vault,
+                erc4626_abi::maxDepositCall {
+                    receiver: Address::ZERO,
+                }
+                .abi_encode(),
+            ));
+            reqs.push(mc_allow(
+                asset_addr,
+                erc20_abi::balanceOfCall { account: vault }.abi_encode(),
+            ));
+            erc4626_spans.push((row, start, reqs.len()));
+        }
+
+        let results = self.client.multicall3_pinned(header, &reqs).await?;
+        if results.len() != reqs.len() {
+            return Err(IndexerError::InvalidInput(Cow::Borrowed(
+                "Multicall3 pinned refresh response length mismatch",
+            )));
+        }
+
+        for (row, n, start, end) in curve_spans {
+            let slice =
+                results
+                    .get(start..end)
+                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                        "CurveNg refresh slice out of bounds",
+                    )))?;
+            if let Some(d) = decode_curve_ng_refresh_delta(working, row, n, slice)? {
+                aux_delta.curve_ng_deltas.push(d);
+            }
+        }
+        for (row, binding, start, end) in bal_spans {
+            let slice =
+                results
+                    .get(start..end)
+                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                        "Balancer refresh slice out of bounds",
+                    )))?;
+            if let Some(d) = decode_balancer_refresh_delta(working, row, binding, slice)? {
+                aux_delta.balancer_deltas.push(d);
+            }
+        }
+        for (row, start, end) in pendle_spans {
+            let slice =
+                results
+                    .get(start..end)
+                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                        "Pendle refresh slice out of bounds",
+                    )))?;
+            if let Some(d) = decode_pendle_refresh_delta(working, row, header.timestamp, slice)? {
+                aux_delta.pendle_deltas.push(d);
+            }
+        }
+        for (row, start, end) in erc4626_spans {
+            let slice =
+                results
+                    .get(start..end)
+                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                        "ERC4626 refresh slice out of bounds",
+                    )))?;
+            if let Some(d) = decode_erc4626_refresh_delta(working, row, slice)? {
+                aux_delta.erc4626_deltas.push(d);
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn mc_allow(target: Address, calldata: Vec<u8>) -> MulticallRequest {
+    MulticallRequest {
+        target,
+        call_data: Bytes::from(calldata),
+        failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+    }
+}
+
+fn require_refresh_ok<'a>(
+    results: &'a [MulticallResult],
+    idx: usize,
+    label: &'static str,
+) -> Result<&'a [u8], IndexerError> {
+    let res = results.get(idx).ok_or_else(|| {
+        IndexerError::InvalidInput(Cow::Owned(format!(
+            "missing pinned refresh result {idx} for {label}"
+        )))
+    })?;
+    if !res.succeeded {
+        return Err(IndexerError::InvalidInput(Cow::Owned(format!(
+            "pinned refresh probe {label} reverted — refusing stale snapshot advancement"
+        ))));
+    }
+    Ok(res.return_data.as_ref())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "decodes all CurveNg balances, stored_rates, A-ramp, and fee parameters into a reversible diff"
+)]
+fn decode_curve_ng_refresh_delta(
+    working: &PoolSnapshot,
+    row: usize,
+    n: usize,
+    results: &[MulticallResult],
+) -> Result<Option<CurveNgAuxDelta>, IndexerError> {
+    let row_u32 = u32::try_from(row).map_err(|_| IndexerError::Overflow("curve row u32"))?;
+    let range = working
+        .curve_ng
+        .coin_range
+        .get(row)
+        .copied()
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "curve coin_range out of bounds",
+        )))?;
+    let start = usize::try_from(range.start).map_err(|_| IndexerError::Overflow("curve start"))?;
+    let end = start
+        .checked_add(n)
+        .ok_or(IndexerError::Overflow("curve end"))?;
+    let prev_balances = working
+        .curve_ng
+        .balances
+        .get(start..end)
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "curve balances range out of bounds",
+        )))?
+        .to_vec();
+    let prev_stored_rates = working
+        .curve_ng
+        .stored_rates
+        .get(start..end)
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "curve stored_rates range out of bounds",
+        )))?
+        .to_vec();
+    let prev_params = [
+        *working
+            .curve_ng
+            .initial_a
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed("curve initial_a")))?,
+        *working
+            .curve_ng
+            .future_a
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed("curve future_a")))?,
+        *working
+            .curve_ng
+            .initial_a_time
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "curve initial_a_time",
+            )))?,
+        *working
+            .curve_ng
+            .future_a_time
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "curve future_a_time",
+            )))?,
+        *working
+            .curve_ng
+            .fee
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed("curve fee")))?,
+        *working
+            .curve_ng
+            .offpeg_fee_multiplier
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed("curve offpeg")))?,
+        *working
+            .curve_ng
+            .admin_fee
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed("curve admin_fee")))?,
+    ];
+
+    let mut next_balances = Vec::with_capacity(n);
+    for idx in 0..n {
+        let raw = require_refresh_ok(results, idx, "CurveNg.balances")?;
+        let bal = curve_ng_ext::balancesCall::abi_decode_returns(raw).map_err(|e| {
+            IndexerError::InvalidInput(Cow::Owned(format!("CurveNg.balances decode: {e}")))
+        })?;
+        next_balances.push(U256Bytes::from(bal));
+    }
+    let rates_raw = require_refresh_ok(results, n, "CurveNg.stored_rates")?;
+    let rates_u256 =
+        curve_ng_ext::stored_ratesCall::abi_decode_returns(rates_raw).map_err(|e| {
+            IndexerError::InvalidInput(Cow::Owned(format!("CurveNg.stored_rates decode: {e}")))
+        })?;
+    if rates_u256.len() != n {
+        return Err(IndexerError::InvalidInput(Cow::Borrowed(
+            "CurveNg.stored_rates length mismatch on refresh",
+        )));
+    }
+    let next_stored_rates: Vec<U256Bytes> = rates_u256.into_iter().map(U256Bytes::from).collect();
+
+    let decode_u64_slot = |offset: usize, name: &'static str| -> Result<u64, IndexerError> {
+        let raw = require_refresh_ok(results, n.saturating_add(offset), name)?;
+        let val = curve_ng_ext::feeCall::abi_decode_returns(raw)
+            .map_err(|e| IndexerError::InvalidInput(Cow::Owned(format!("{name} decode: {e}"))))?;
+        u64::try_from(val).map_err(|_| IndexerError::Overflow(name))
+    };
+    let next_params = [
+        decode_u64_slot(1, "CurveNg.initial_A")?,
+        decode_u64_slot(2, "CurveNg.future_A")?,
+        decode_u64_slot(3, "CurveNg.initial_A_time")?,
+        decode_u64_slot(4, "CurveNg.future_A_time")?,
+        decode_u64_slot(5, "CurveNg.fee")?,
+        decode_u64_slot(6, "CurveNg.offpeg_fee_multiplier")?,
+        decode_u64_slot(7, "CurveNg.admin_fee")?,
+    ];
+
+    if prev_balances == next_balances
+        && prev_stored_rates == next_stored_rates
+        && prev_params == next_params
+    {
+        return Ok(None);
+    }
+
+    Ok(Some(CurveNgAuxDelta {
+        row_index: row_u32,
+        prev_balances,
+        prev_stored_rates,
+        prev_params,
+        next_balances,
+        next_stored_rates,
+        next_params,
+    }))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates Balancer V2/V3 Vault token order, scaling factors, swap fee, and normalized amplification on pinned refresh"
+)]
+fn decode_balancer_refresh_delta(
+    working: &PoolSnapshot,
+    row: usize,
+    binding: BalancerVaultBinding,
+    results: &[MulticallResult],
+) -> Result<Option<BalancerAuxDelta>, IndexerError> {
+    let row_u32 = u32::try_from(row).map_err(|_| IndexerError::Overflow("balancer row u32"))?;
+    let pool_id = *working
+        .balancer
+        .pool_ids
+        .get(row)
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "balancer pool_id out of bounds",
+        )))?;
+    let range =
+        working
+            .balancer
+            .token_range
+            .get(row)
+            .copied()
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "balancer token_range out of bounds",
+            )))?;
+    let start =
+        usize::try_from(range.start).map_err(|_| IndexerError::Overflow("balancer start"))?;
+    let n = usize::try_from(range.len).map_err(|_| IndexerError::Overflow("balancer len"))?;
+    let end = start
+        .checked_add(n)
+        .ok_or(IndexerError::Overflow("balancer end"))?;
+
+    let expected_tokens: Vec<Address> = working
+        .csr
+        .tokens_for_pool(pool_id)
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "Balancer CSR pool missing token slice",
+        )))?
+        .iter()
+        .map(|tid| {
+            let tidx = usize::try_from(tid.0).map_err(|_| IndexerError::Overflow("bal tid"))?;
+            working
+                .tokens
+                .get(tidx)
+                .map(|m| m.address.to_address())
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "Balancer token id out of bounds",
+                )))
+        })
+        .collect::<Result<_, _>>()?;
+
+    let prev_balances = working
+        .balancer
+        .balances
+        .get(start..end)
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "balancer balances range out of bounds",
+        )))?
+        .to_vec();
+    let prev_scaling_factors = working
+        .balancer
+        .scaling_factors
+        .get(start..end)
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "balancer scaling_factors range out of bounds",
+        )))?
+        .to_vec();
+    let prev_swap_fee_wad =
+        *working
+            .balancer
+            .swap_fee_wad
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "balancer swap_fee_wad out of bounds",
+            )))?;
+    let prev_amplification =
+        *working
+            .balancer
+            .amplification
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "balancer amplification out of bounds",
+            )))?;
+
+    let (returned_tokens, raw_balances) =
+        match binding {
+            BalancerVaultBinding::V2 { .. } => {
+                let ret = balancer_ext::getPoolTokensCall::abi_decode_returns(require_refresh_ok(
+                    results,
+                    0,
+                    "BalancerV2.Vault.getPoolTokens",
+                )?)
+                .map_err(|e| {
+                    IndexerError::InvalidInput(Cow::Owned(format!(
+                        "BalancerV2.Vault.getPoolTokens decode: {e}"
+                    )))
+                })?;
+                (ret.tokens, ret.balances)
+            }
+            BalancerVaultBinding::V3 { .. } => {
+                let ret = balancer_ext::getPoolTokenInfoCall::abi_decode_returns(
+                    require_refresh_ok(results, 0, "BalancerV3.VaultExtension.getPoolTokenInfo")?,
+                )
+                .map_err(|e| {
+                    IndexerError::InvalidInput(Cow::Owned(format!(
+                        "BalancerV3.VaultExtension.getPoolTokenInfo decode: {e}"
+                    )))
+                })?;
+                (ret.tokens, ret.balancesRaw)
+            }
+        };
+    if returned_tokens.len() != n || raw_balances.len() != n || returned_tokens != expected_tokens {
+        return Err(IndexerError::InvalidInput(Cow::Borrowed(
+            "Balancer vault token list/count mismatch during pinned refresh",
+        )));
+    }
+    let next_balances: Vec<U256Bytes> = raw_balances.into_iter().map(U256Bytes::from).collect();
+
+    let next_scaling_factors = match (binding, results.get(1)) {
+        (BalancerVaultBinding::V2 { .. }, Some(r)) if r.succeeded => {
+            let s = balancer_ext::getScalingFactorsCall::abi_decode_returns(r.return_data.as_ref())
+                .map_err(|e| {
+                    IndexerError::InvalidInput(Cow::Owned(format!(
+                        "BalancerV2.getScalingFactors decode: {e}"
+                    )))
+                })?;
+            if s.len() != n {
+                return Err(IndexerError::InvalidInput(Cow::Borrowed(
+                    "BalancerV2.getScalingFactors length mismatch on refresh",
+                )));
+            }
+            s.into_iter().map(U256Bytes::from).collect()
+        }
+        (BalancerVaultBinding::V3 { .. }, Some(r)) if r.succeeded => {
+            let rates =
+                balancer_ext::getPoolTokenRatesCall::abi_decode_returns(r.return_data.as_ref())
+                    .map_err(|e| {
+                        IndexerError::InvalidInput(Cow::Owned(format!(
+                            "BalancerV3.getPoolTokenRates decode: {e}"
+                        )))
+                    })?;
+            if rates.decimalScalingFactors.len() != n || rates.tokenRates.len() != n {
+                return Err(IndexerError::InvalidInput(Cow::Borrowed(
+                    "BalancerV3.getPoolTokenRates length mismatch on refresh",
+                )));
+            }
+            let mut out = Vec::with_capacity(n);
+            for (dec_scale, rate) in rates
+                .decimalScalingFactors
+                .iter()
+                .zip(rates.tokenRates.iter())
+            {
+                let eff = dec_scale
+                    .checked_mul(*rate)
+                    .ok_or(IndexerError::Overflow("BalancerV3 scaling factor overflow"))?;
+                out.push(U256Bytes::from(eff));
+            }
+            out
+        }
+        _ => prev_scaling_factors.as_slice().to_vec(),
+    };
+
+    let fee_raw = match binding {
+        BalancerVaultBinding::V2 { .. } => {
+            balancer_ext::getSwapFeePercentageCall::abi_decode_returns(require_refresh_ok(
+                results,
+                2,
+                "BalancerV2.getSwapFeePercentage",
+            )?)
+            .map_err(|e| {
+                IndexerError::InvalidInput(Cow::Owned(format!(
+                    "BalancerV2.getSwapFeePercentage decode: {e}"
+                )))
+            })?
+        }
+        BalancerVaultBinding::V3 { .. } => {
+            balancer_ext::getStaticSwapFeePercentageCall::abi_decode_returns(require_refresh_ok(
+                results,
+                2,
+                "BalancerV3.VaultExtension.getStaticSwapFeePercentage",
+            )?)
+            .map_err(|e| {
+                IndexerError::InvalidInput(Cow::Owned(format!(
+                    "BalancerV3.getStaticSwapFeePercentage decode: {e}"
+                )))
+            })?
+        }
+    };
+    let next_swap_fee_wad =
+        u64::try_from(fee_raw).map_err(|_| IndexerError::Overflow("Balancer swapFee u64"))?;
+
+    let next_amplification = match results.get(3) {
+        Some(r) if r.succeeded => {
+            let amp = balancer_ext::getAmplificationParameterCall::abi_decode_returns(
+                r.return_data.as_ref(),
+            )
+            .map_err(|e| {
+                IndexerError::InvalidInput(Cow::Owned(format!(
+                    "Balancer.getAmplificationParameter decode: {e}"
+                )))
+            })?;
+            if amp.precision.is_zero() {
+                return Err(IndexerError::InvalidInput(Cow::Borrowed(
+                    "Balancer amplification precision is zero on refresh",
+                )));
+            }
+            let normalized = amp
+                .value
+                .checked_div(amp.precision)
+                .ok_or(IndexerError::Overflow("Balancer amplification div"))?;
+            u64::try_from(normalized)
+                .map_err(|_| IndexerError::Overflow("Balancer amplification exceeds u64"))?
+        }
+        _ => 0,
+    };
+
+    if prev_balances == next_balances
+        && prev_scaling_factors == next_scaling_factors
+        && prev_swap_fee_wad == next_swap_fee_wad
+        && prev_amplification == next_amplification
+    {
+        return Ok(None);
+    }
+
+    Ok(Some(BalancerAuxDelta {
+        row_index: row_u32,
+        prev_balances,
+        prev_scaling_factors,
+        prev_swap_fee_wad,
+        prev_amplification,
+        next_balances,
+        next_scaling_factors,
+        next_swap_fee_wad,
+        next_amplification,
+    }))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "decodes all Pendle readState fields and SY exchangeRate into a reversible diff"
+)]
+fn decode_pendle_refresh_delta(
+    working: &PoolSnapshot,
+    row: usize,
+    block_timestamp: u64,
+    results: &[MulticallResult],
+) -> Result<Option<PendleAuxDelta>, IndexerError> {
+    let row_u32 = u32::try_from(row).map_err(|_| IndexerError::Overflow("pendle row u32"))?;
+    let st = pendle_ext::readStateCall::abi_decode_returns(require_refresh_ok(
+        results,
+        0,
+        "Pendle.readState",
+    )?)
+    .map_err(|e| IndexerError::InvalidInput(Cow::Owned(format!("Pendle.readState decode: {e}"))))?;
+    let py_index = pendle_abi::exchangeRateCall::abi_decode_returns(require_refresh_ok(
+        results,
+        1,
+        "Pendle.SY.exchangeRate",
+    )?)
+    .map_err(|e| {
+        IndexerError::InvalidInput(Cow::Owned(format!("Pendle.exchangeRate decode: {e}")))
+    })?;
+
+    let next_total_pt =
+        i128::try_from(st.totalPt).map_err(|_| IndexerError::Overflow("Pendle totalPt"))?;
+    let next_total_sy =
+        i128::try_from(st.totalSy).map_err(|_| IndexerError::Overflow("Pendle totalSy"))?;
+    let next_total_lp =
+        i128::try_from(st.totalLp).map_err(|_| IndexerError::Overflow("Pendle totalLp"))?;
+    let next_scalar_root =
+        i128::try_from(st.scalarRoot).map_err(|_| IndexerError::Overflow("Pendle scalarRoot"))?;
+    let next_expiry =
+        u64::try_from(st.expiry).map_err(|_| IndexerError::Overflow("Pendle expiry"))?;
+    let next_ln_fee_rate_root = u64::try_from(st.lnFeeRateRoot)
+        .map_err(|_| IndexerError::Overflow("Pendle lnFeeRateRoot"))?;
+    let next_last_ln_implied_rate = u64::try_from(st.lastLnImpliedRate)
+        .map_err(|_| IndexerError::Overflow("Pendle lastLnImpliedRate"))?;
+    let next_py_index_stored = U256Bytes::from(py_index);
+
+    let prev_total_pt = *working
+        .pendle
+        .total_pt
+        .get(row)
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed("pendle total_pt")))?;
+    let prev_total_sy = *working
+        .pendle
+        .total_sy
+        .get(row)
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed("pendle total_sy")))?;
+    let prev_total_lp = *working
+        .pendle
+        .total_lp
+        .get(row)
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed("pendle total_lp")))?;
+    let prev_scalar_root =
+        *working
+            .pendle
+            .scalar_root
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "pendle scalar_root",
+            )))?;
+    let prev_expiry = *working
+        .pendle
+        .expiry
+        .get(row)
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed("pendle expiry")))?;
+    let prev_ln_fee_rate_root =
+        *working
+            .pendle
+            .ln_fee_rate_root
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "pendle ln_fee_rate_root",
+            )))?;
+    let prev_last_ln_implied_rate =
+        *working
+            .pendle
+            .last_ln_implied_rate
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "pendle last_ln_implied_rate",
+            )))?;
+    let prev_py_index_stored =
+        *working
+            .pendle
+            .py_index_stored
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "pendle py_index_stored",
+            )))?;
+    let prev_py_index_last_updated =
+        *working
+            .pendle
+            .py_index_last_updated
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "pendle py_index_last_updated",
+            )))?;
+
+    if prev_total_pt == next_total_pt
+        && prev_total_sy == next_total_sy
+        && prev_total_lp == next_total_lp
+        && prev_scalar_root == next_scalar_root
+        && prev_expiry == next_expiry
+        && prev_ln_fee_rate_root == next_ln_fee_rate_root
+        && prev_last_ln_implied_rate == next_last_ln_implied_rate
+        && prev_py_index_stored == next_py_index_stored
+        && prev_py_index_last_updated == block_timestamp
+    {
+        return Ok(None);
+    }
+
+    Ok(Some(PendleAuxDelta {
+        row_index: row_u32,
+        prev_total_pt,
+        prev_total_sy,
+        prev_total_lp,
+        prev_scalar_root,
+        prev_expiry,
+        prev_ln_fee_rate_root,
+        prev_last_ln_implied_rate,
+        prev_py_index_stored,
+        prev_py_index_last_updated,
+        next_total_pt,
+        next_total_sy,
+        next_total_lp,
+        next_scalar_root,
+        next_expiry,
+        next_ln_fee_rate_root,
+        next_last_ln_implied_rate,
+        next_py_index_stored,
+        next_py_index_last_updated: block_timestamp,
+    }))
+}
+
+fn decode_erc4626_refresh_delta(
+    working: &PoolSnapshot,
+    row: usize,
+    results: &[MulticallResult],
+) -> Result<Option<Erc4626AuxDelta>, IndexerError> {
+    let row_u32 = u32::try_from(row).map_err(|_| IndexerError::Overflow("erc4626 row u32"))?;
+    let pause_state = *working
+        .erc4626
+        .pause_state
+        .get(row)
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "erc4626 pause_state out of bounds",
+        )))?;
+    let prev_total_assets =
+        *working
+            .erc4626
+            .total_assets
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "erc4626 total_assets out of bounds",
+            )))?;
+    let prev_total_supply =
+        *working
+            .erc4626
+            .total_supply
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "erc4626 total_supply out of bounds",
+            )))?;
+    let prev_max_deposit =
+        *working
+            .erc4626
+            .max_deposit
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "erc4626 max_deposit out of bounds",
+            )))?;
+    let prev_max_redeem =
+        *working
+            .erc4626
+            .max_redeem
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "erc4626 max_redeem out of bounds",
+            )))?;
+
+    let next_assets = erc4626_abi::totalAssetsCall::abi_decode_returns(require_refresh_ok(
+        results,
+        0,
+        "ERC4626.totalAssets",
+    )?)
+    .map_err(|e| {
+        IndexerError::InvalidInput(Cow::Owned(format!("ERC4626.totalAssets decode: {e}")))
+    })?;
+    let next_supply = erc20_abi::totalSupplyCall::abi_decode_returns(require_refresh_ok(
+        results,
+        1,
+        "ERC4626.totalSupply",
+    )?)
+    .map_err(|e| {
+        IndexerError::InvalidInput(Cow::Owned(format!("ERC4626.totalSupply decode: {e}")))
+    })?;
+    let next_max_dep_u256 = if matches!(
+        pause_state,
+        VaultPauseState::DepositsPaused | VaultPauseState::FullyPaused
+    ) {
+        U256::ZERO
+    } else {
+        results
+            .get(2)
+            .filter(|r| r.succeeded)
+            .and_then(|r| {
+                erc4626_abi::maxDepositCall::abi_decode_returns(r.return_data.as_ref()).ok()
+            })
+            .unwrap_or_else(|| prev_max_deposit.to_u256())
+    };
+    let vault_underlying_bal = results
+        .get(3)
+        .filter(|r| r.succeeded)
+        .and_then(|r| erc20_abi::balanceOfCall::abi_decode_returns(r.return_data.as_ref()).ok());
+    let next_max_red_u256 =
+        compute_erc4626_max_redeem(next_assets, next_supply, vault_underlying_bal, pause_state);
+
+    let next_total_assets = U256Bytes::from(next_assets);
+    let next_total_supply = U256Bytes::from(next_supply);
+    let next_max_deposit = U256Bytes::from(next_max_dep_u256);
+    let next_max_redeem = U256Bytes::from(next_max_red_u256);
+
+    if prev_total_assets == next_total_assets
+        && prev_total_supply == next_total_supply
+        && prev_max_deposit == next_max_deposit
+        && prev_max_redeem == next_max_redeem
+    {
+        return Ok(None);
+    }
+
+    Ok(Some(Erc4626AuxDelta {
+        row_index: row_u32,
+        prev_total_assets,
+        prev_total_supply,
+        prev_max_deposit,
+        prev_max_redeem,
+        next_total_assets,
+        next_total_supply,
+        next_max_deposit,
+        next_max_redeem,
+    }))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -571,7 +1583,6 @@ struct PoolAddressLookup {
     aero_cl: HashMap<Address, u32>,
     uni_v4_by_id: HashMap<B256, u32>,
     uni_v4_managers: Vec<Address>,
-    erc4626: HashMap<Address, u32>,
 }
 
 impl PoolAddressLookup {
@@ -614,12 +1625,6 @@ impl PoolAddressLookup {
                 }
             }
         }
-        let mut erc4626 = HashMap::with_capacity(snap.erc4626.vault_addresses.len());
-        for (idx, addr) in snap.erc4626.vault_addresses.iter().enumerate() {
-            if let Ok(r) = u32::try_from(idx) {
-                erc4626.insert(addr.to_address(), r);
-            }
-        }
         Ok(Self {
             uni_v2,
             aero_v2,
@@ -627,7 +1632,6 @@ impl PoolAddressLookup {
             aero_cl,
             uni_v4_by_id,
             uni_v4_managers,
-            erc4626,
         })
     }
 
@@ -638,15 +1642,13 @@ impl PoolAddressLookup {
                 .saturating_add(self.aero_v2.len())
                 .saturating_add(self.uni_v3.len())
                 .saturating_add(self.aero_cl.len())
-                .saturating_add(self.uni_v4_managers.len())
-                .saturating_add(self.erc4626.len()),
+                .saturating_add(self.uni_v4_managers.len()),
         );
         set.extend(self.uni_v2.keys().copied());
         set.extend(self.aero_v2.keys().copied());
         set.extend(self.uni_v3.keys().copied());
         set.extend(self.aero_cl.keys().copied());
         set.extend(self.uni_v4_managers.iter().copied());
-        set.extend(self.erc4626.keys().copied());
         set.sort_unstable();
         set.dedup();
         set
@@ -688,9 +1690,16 @@ struct ClmmStatePoint {
     liquidity: u128,
 }
 
+#[derive(Clone, Copy)]
+struct StagedTickNet {
+    existed_before: bool,
+    prev: i128,
+    next: i128,
+}
+
 #[expect(
     clippy::too_many_lines,
-    reason = "decodes all canonical AMM/CLMM/ERC-4626 log delta events cleanly into reversible per-block diffs"
+    reason = "decodes all canonical AMM/CLMM log delta events cleanly into reversible per-block diffs"
 )]
 fn build_block_delta(
     working: &PoolSnapshot,
@@ -702,9 +1711,9 @@ fn build_block_delta(
     let mut v2_staged: BTreeMap<u32, V2ReserveSpan> = BTreeMap::new();
     let mut clmm_staged: BTreeMap<(PoolKindTag, u32), (ClmmStatePoint, ClmmStatePoint)> =
         BTreeMap::new();
-    let mut clmm_tick_net_staged: BTreeMap<(PoolKindTag, u32), (i128, i128)> = BTreeMap::new();
+    let mut clmm_tick_net_staged: BTreeMap<(PoolKindTag, u32, i32), StagedTickNet> =
+        BTreeMap::new();
     let mut aero_v2_staged: BTreeMap<u32, U256PairSpan> = BTreeMap::new();
-    let mut erc4626_staged: BTreeMap<u32, U256PairSpan> = BTreeMap::new();
 
     for log in logs {
         let Some(&topic0) = log.topics().first() else {
@@ -860,60 +1869,6 @@ fn build_block_delta(
                     liq_delta: delta_i128,
                 },
             )?;
-            continue;
-        }
-
-        if topic0 == erc4626_abi::Deposit::SIGNATURE_HASH
-            && let Some(&row_u32) = lookup.erc4626.get(&emitter)
-            && let Ok(decoded) = erc4626_abi::Deposit::decode_log_data(log.data())
-        {
-            let row = usize::try_from(row_u32)
-                .map_err(|_| IndexerError::Overflow("erc4626 row index"))?;
-            let prev_assets = working
-                .erc4626
-                .total_assets
-                .get(row)
-                .map_or(U256::ZERO, |v| v.to_u256());
-            let prev_supply = working
-                .erc4626
-                .total_supply
-                .get(row)
-                .map_or(U256::ZERO, |v| v.to_u256());
-            let entry = erc4626_staged.entry(row_u32).or_insert(U256PairSpan {
-                prev: (prev_assets, prev_supply),
-                next: (prev_assets, prev_supply),
-            });
-            entry.next = (
-                entry.next.0.saturating_add(decoded.assets),
-                entry.next.1.saturating_add(decoded.shares),
-            );
-            continue;
-        }
-
-        if topic0 == erc4626_abi::Withdraw::SIGNATURE_HASH
-            && let Some(&row_u32) = lookup.erc4626.get(&emitter)
-            && let Ok(decoded) = erc4626_abi::Withdraw::decode_log_data(log.data())
-        {
-            let row = usize::try_from(row_u32)
-                .map_err(|_| IndexerError::Overflow("erc4626 row index"))?;
-            let prev_assets = working
-                .erc4626
-                .total_assets
-                .get(row)
-                .map_or(U256::ZERO, |v| v.to_u256());
-            let prev_supply = working
-                .erc4626
-                .total_supply
-                .get(row)
-                .map_or(U256::ZERO, |v| v.to_u256());
-            let entry = erc4626_staged.entry(row_u32).or_insert(U256PairSpan {
-                prev: (prev_assets, prev_supply),
-                next: (prev_assets, prev_supply),
-            });
-            entry.next = (
-                entry.next.0.saturating_sub(decoded.assets),
-                entry.next.1.saturating_sub(decoded.shares),
-            );
         }
     }
 
@@ -964,29 +1919,21 @@ fn build_block_delta(
         }
     }
 
-    let mut erc4626_deltas = Vec::with_capacity(erc4626_staged.len());
-    for (row_index, span) in erc4626_staged {
-        if span.prev != span.next {
-            erc4626_deltas.push(Erc4626AuxDelta {
-                row_index,
-                prev_total_assets: U256Bytes::from(span.prev.0),
-                prev_total_supply: U256Bytes::from(span.prev.1),
-                next_total_assets: U256Bytes::from(span.next.0),
-                next_total_supply: U256Bytes::from(span.next.1),
-            });
-        }
-    }
-
     let mut clmm_tick_net_deltas = Vec::with_capacity(clmm_tick_net_staged.len());
-    for ((protocol, tick_entry_index), (prev_liquidity_net, next_liquidity_net)) in
-        clmm_tick_net_staged
-    {
-        if prev_liquidity_net != next_liquidity_net {
+    for ((protocol, pool_row_index, tick_idx), staged) in clmm_tick_net_staged {
+        let is_noop = if staged.existed_before {
+            staged.prev == staged.next
+        } else {
+            staged.next == 0
+        };
+        if !is_noop {
             clmm_tick_net_deltas.push(ClmmTickNetAuxDelta {
                 protocol,
-                tick_entry_index,
-                prev_liquidity_net,
-                next_liquidity_net,
+                pool_row_index,
+                tick_idx,
+                existed_before: staged.existed_before,
+                prev_liquidity_net: staged.prev,
+                next_liquidity_net: staged.next,
             });
         }
     }
@@ -1002,8 +1949,11 @@ fn build_block_delta(
         block_number: header.block_number,
         block_hash: B256Bytes::from(header.block_hash),
         aero_v2_deltas,
-        erc4626_deltas,
+        erc4626_deltas: Vec::new(),
         clmm_tick_net_deltas,
+        curve_ng_deltas: Vec::new(),
+        balancer_deltas: Vec::new(),
+        pendle_deltas: Vec::new(),
     };
 
     Ok((delta, aux_delta))
@@ -1095,10 +2045,30 @@ struct ClmmLiquidityMutation {
     liq_delta: i128,
 }
 
+const fn should_track_new_tick(
+    tick_indices: &[i32],
+    current_tick: i32,
+    tick_spacing: i32,
+    candidate_tick: i32,
+) -> bool {
+    if tick_spacing <= 0 || candidate_tick.rem_euclid(tick_spacing) != 0 {
+        return false;
+    }
+    if let (Some(&first), Some(&last)) = (tick_indices.first(), tick_indices.last())
+        && candidate_tick >= first
+        && candidate_tick <= last
+    {
+        return true;
+    }
+    let cur_word = tick_to_word_pos(current_tick, tick_spacing);
+    let cand_word = tick_to_word_pos(candidate_tick, tick_spacing);
+    cand_word.saturating_sub(cur_word).abs() <= 1
+}
+
 fn apply_clmm_liquidity_delta(
     working: &PoolSnapshot,
     clmm_staged: &mut BTreeMap<(PoolKindTag, u32), (ClmmStatePoint, ClmmStatePoint)>,
-    clmm_tick_net_staged: &mut BTreeMap<(PoolKindTag, u32), (i128, i128)>,
+    clmm_tick_net_staged: &mut BTreeMap<(PoolKindTag, u32, i32), StagedTickNet>,
     mutation: ClmmLiquidityMutation,
 ) -> Result<(), IndexerError> {
     let base = read_clmm_point(working, mutation.tag, mutation.row_u32)?;
@@ -1125,58 +2095,607 @@ fn apply_clmm_liquidity_delta(
         }
     }
 
-    // Update hydrated TickPageStore `liquidity_net` entries at `tick_lower` (+delta) and
-    // `tick_upper` (-delta) reversibly whenever those boundary ticks are hydrated in the window.
+    // Update existing OR newly initialized hydrated-window TickPageStore `liquidity_net` entries
+    // at `tick_lower` (+delta) and `tick_upper` (-delta) reversibly (`M11`).
     let table = clmm_table_ref(working, mutation.tag)?;
     let row = usize::try_from(mutation.row_u32).map_err(|_| IndexerError::Overflow("clmm row"))?;
+    let tick_spacing = table.tick_spacing.get(row).copied().unwrap_or(0);
     if let Some(&range) = table.tick_page_range.get(row)
         && let Some((tick_indices, liq_nets)) = table.ticks.page(range)
     {
-        let base_idx = usize::try_from(range.start)
-            .map_err(|_| IndexerError::Overflow("clmm tick range start"))?;
-        if let Ok(local_idx) = tick_indices.binary_search(&mutation.tick_lower)
-            && let Some(&orig_net) = liq_nets.get(local_idx)
+        for (boundary_tick, is_lower) in [(mutation.tick_lower, true), (mutation.tick_upper, false)]
         {
-            let flat_idx = u32::try_from(
-                base_idx
-                    .checked_add(local_idx)
-                    .ok_or(IndexerError::Overflow("clmm tick_lower flat index"))?,
-            )
-            .map_err(|_| IndexerError::Overflow("clmm tick_lower flat index u32"))?;
+            let existing_net = tick_indices
+                .binary_search(&boundary_tick)
+                .ok()
+                .and_then(|local_idx| liq_nets.get(local_idx).copied());
+
+            let should_stage = existing_net.is_some()
+                || should_track_new_tick(tick_indices, entry.1.tick, tick_spacing, boundary_tick);
+            if !should_stage {
+                continue;
+            }
+
             let staged = clmm_tick_net_staged
-                .entry((mutation.tag, flat_idx))
-                .or_insert((orig_net, orig_net));
-            staged.1 = staged
-                .1
-                .checked_add(mutation.liq_delta)
-                .ok_or(IndexerError::Overflow(
-                    "CLMM tick_lower liquidity_net overflow",
-                ))?;
-        }
-        if let Ok(local_idx) = tick_indices.binary_search(&mutation.tick_upper)
-            && let Some(&orig_net) = liq_nets.get(local_idx)
-        {
-            let flat_idx = u32::try_from(
-                base_idx
-                    .checked_add(local_idx)
-                    .ok_or(IndexerError::Overflow("clmm tick_upper flat index"))?,
-            )
-            .map_err(|_| IndexerError::Overflow("clmm tick_upper flat index u32"))?;
-            let staged = clmm_tick_net_staged
-                .entry((mutation.tag, flat_idx))
-                .or_insert((orig_net, orig_net));
-            staged.1 = staged
-                .1
-                .checked_sub(mutation.liq_delta)
-                .ok_or(IndexerError::Overflow(
-                    "CLMM tick_upper liquidity_net overflow",
-                ))?;
+                .entry((mutation.tag, mutation.row_u32, boundary_tick))
+                .or_insert_with(|| {
+                    existing_net.map_or(
+                        StagedTickNet {
+                            existed_before: false,
+                            prev: 0,
+                            next: 0,
+                        },
+                        |orig| StagedTickNet {
+                            existed_before: true,
+                            prev: orig,
+                            next: orig,
+                        },
+                    )
+                });
+            staged.next = if is_lower {
+                staged
+                    .next
+                    .checked_add(mutation.liq_delta)
+                    .ok_or(IndexerError::Overflow(
+                        "CLMM tick_lower liquidity_net overflow",
+                    ))?
+            } else {
+                staged
+                    .next
+                    .checked_sub(mutation.liq_delta)
+                    .ok_or(IndexerError::Overflow(
+                        "CLMM tick_upper liquidity_net overflow",
+                    ))?
+            };
         }
     }
     Ok(())
 }
 
-fn apply_forward_auxiliary_delta(
+fn apply_clmm_tick_delta_forward(
+    table: &mut ClmmSoA,
+    d: ClmmTickNetAuxDelta,
+    block_number: u64,
+) -> Result<(), IndexerError> {
+    let row = usize::try_from(d.pool_row_index)
+        .map_err(|_| IndexerError::Overflow("clmm tick pool row"))?;
+    let range = table
+        .tick_page_range
+        .get(row)
+        .copied()
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "CLMM tick_page_range row out of bounds",
+        )))?;
+    let start =
+        usize::try_from(range.start).map_err(|_| IndexerError::Overflow("clmm tick start"))?;
+    let len = usize::try_from(range.len).map_err(|_| IndexerError::Overflow("clmm tick len"))?;
+    let end = start
+        .checked_add(len)
+        .ok_or(IndexerError::Overflow("clmm tick end"))?;
+    let page_ticks = table
+        .ticks
+        .tick_idx
+        .get(start..end)
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "CLMM tick page slice out of bounds",
+        )))?;
+
+    if d.existed_before {
+        let Ok(local_idx) = page_ticks.binary_search(&d.tick_idx) else {
+            return Err(IndexerError::PoolState(
+                hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                    "clmm {:?} row {row} missing existing tick {} applying block {block_number}",
+                    d.protocol, d.tick_idx
+                )),
+            ));
+        };
+        let flat_idx = start
+            .checked_add(local_idx)
+            .ok_or(IndexerError::Overflow("clmm flat idx"))?;
+        let slot =
+            table
+                .ticks
+                .liquidity_net
+                .get_mut(flat_idx)
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "CLMM liquidity_net index out of bounds",
+                )))?;
+        if *slot != d.prev_liquidity_net {
+            return Err(IndexerError::PoolState(
+                hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                    "clmm {:?} row {row} tick {} pre-value mismatch applying block {block_number}",
+                    d.protocol, d.tick_idx
+                )),
+            ));
+        }
+        *slot = d.next_liquidity_net;
+        return Ok(());
+    }
+
+    let Err(insert_local) = page_ticks.binary_search(&d.tick_idx) else {
+        return Err(IndexerError::PoolState(
+            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                "clmm {:?} row {row} newly inserted tick {} already exists applying block {block_number}",
+                d.protocol, d.tick_idx
+            )),
+        ));
+    };
+    let insert_flat = start
+        .checked_add(insert_local)
+        .ok_or(IndexerError::Overflow("clmm insert flat idx"))?;
+    let old_end_u32 = range
+        .start
+        .checked_add(range.len)
+        .ok_or(IndexerError::Overflow("clmm old_end u32"))?;
+
+    table.ticks.tick_idx.insert(insert_flat, d.tick_idx);
+    table
+        .ticks
+        .liquidity_net
+        .insert(insert_flat, d.next_liquidity_net);
+    if let Some(r_slot) = table.tick_page_range.get_mut(row) {
+        r_slot.len = r_slot
+            .len
+            .checked_add(1)
+            .ok_or(IndexerError::Overflow("clmm tick_page_range len overflow"))?;
+    }
+    for (other_row, other_range) in table.tick_page_range.iter_mut().enumerate() {
+        if other_row == row {
+            continue;
+        }
+        if other_range.start > old_end_u32 || (other_range.start == old_end_u32 && other_row > row)
+        {
+            other_range.start = other_range
+                .start
+                .checked_add(1)
+                .ok_or(IndexerError::Overflow("clmm tick_page_range start shift"))?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_clmm_tick_delta_reverse(
+    table: &mut ClmmSoA,
+    d: ClmmTickNetAuxDelta,
+    block_number: u64,
+) -> Result<(), IndexerError> {
+    let row = usize::try_from(d.pool_row_index)
+        .map_err(|_| IndexerError::Overflow("clmm tick pool row"))?;
+    let range = table
+        .tick_page_range
+        .get(row)
+        .copied()
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "CLMM tick_page_range row out of bounds",
+        )))?;
+    let start =
+        usize::try_from(range.start).map_err(|_| IndexerError::Overflow("clmm tick start"))?;
+    let len = usize::try_from(range.len).map_err(|_| IndexerError::Overflow("clmm tick len"))?;
+    let end = start
+        .checked_add(len)
+        .ok_or(IndexerError::Overflow("clmm tick end"))?;
+    let page_ticks = table
+        .ticks
+        .tick_idx
+        .get(start..end)
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "CLMM tick page slice out of bounds",
+        )))?;
+    let Ok(local_idx) = page_ticks.binary_search(&d.tick_idx) else {
+        return Err(IndexerError::PoolState(
+            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                "clmm {:?} row {row} missing tick {} rolling back block {block_number}",
+                d.protocol, d.tick_idx
+            )),
+        ));
+    };
+    let flat_idx = start
+        .checked_add(local_idx)
+        .ok_or(IndexerError::Overflow("clmm flat idx"))?;
+    let current_val =
+        table
+            .ticks
+            .liquidity_net
+            .get(flat_idx)
+            .copied()
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "CLMM liquidity_net index out of bounds",
+            )))?;
+    if current_val != d.next_liquidity_net {
+        return Err(IndexerError::PoolState(
+            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                "clmm {:?} row {row} tick {} post-value mismatch rolling back block {block_number}",
+                d.protocol, d.tick_idx
+            )),
+        ));
+    }
+
+    if d.existed_before {
+        if let Some(slot) = table.ticks.liquidity_net.get_mut(flat_idx) {
+            *slot = d.prev_liquidity_net;
+        }
+        return Ok(());
+    }
+
+    let old_end_u32 = range
+        .start
+        .checked_add(range.len)
+        .ok_or(IndexerError::Overflow("clmm old_end u32"))?;
+    let _ = table.ticks.tick_idx.remove(flat_idx);
+    let _ = table.ticks.liquidity_net.remove(flat_idx);
+    if let Some(r_slot) = table.tick_page_range.get_mut(row) {
+        r_slot.len = r_slot
+            .len
+            .checked_sub(1)
+            .ok_or(IndexerError::Overflow("clmm tick_page_range len underflow"))?;
+    }
+    for (other_row, other_range) in table.tick_page_range.iter_mut().enumerate() {
+        if other_row == row {
+            continue;
+        }
+        if other_range.start > old_end_u32 || (other_range.start == old_end_u32 && other_row > row)
+        {
+            other_range.start = other_range
+                .start
+                .checked_sub(1)
+                .ok_or(IndexerError::Overflow("clmm tick_page_range start unshift"))?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_curve_ng_delta_forward(
+    working: &mut PoolSnapshot,
+    d: &CurveNgAuxDelta,
+) -> Result<(), IndexerError> {
+    let row = usize::try_from(d.row_index).map_err(|_| IndexerError::Overflow("curve row"))?;
+    let range = working
+        .curve_ng
+        .coin_range
+        .get(row)
+        .copied()
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "curve coin_range out of bounds",
+        )))?;
+    let start = usize::try_from(range.start).map_err(|_| IndexerError::Overflow("curve start"))?;
+    let len = usize::try_from(range.len).map_err(|_| IndexerError::Overflow("curve len"))?;
+    let end = start
+        .checked_add(len)
+        .ok_or(IndexerError::Overflow("curve end"))?;
+    if d.next_balances.len() != len || d.next_stored_rates.len() != len {
+        return Err(IndexerError::InvalidInput(Cow::Borrowed(
+            "curve delta length mismatch",
+        )));
+    }
+    let bal_slice =
+        working
+            .curve_ng
+            .balances
+            .get_mut(start..end)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "curve balances slice out of bounds",
+            )))?;
+    bal_slice.copy_from_slice(&d.next_balances);
+    let rate_slice =
+        working
+            .curve_ng
+            .stored_rates
+            .get_mut(start..end)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "curve stored_rates slice out of bounds",
+            )))?;
+    rate_slice.copy_from_slice(&d.next_stored_rates);
+    if let Some(s) = working.curve_ng.initial_a.get_mut(row) {
+        *s = d.next_params[0];
+    }
+    if let Some(s) = working.curve_ng.future_a.get_mut(row) {
+        *s = d.next_params[1];
+    }
+    if let Some(s) = working.curve_ng.initial_a_time.get_mut(row) {
+        *s = d.next_params[2];
+    }
+    if let Some(s) = working.curve_ng.future_a_time.get_mut(row) {
+        *s = d.next_params[3];
+    }
+    if let Some(s) = working.curve_ng.fee.get_mut(row) {
+        *s = d.next_params[4];
+    }
+    if let Some(s) = working.curve_ng.offpeg_fee_multiplier.get_mut(row) {
+        *s = d.next_params[5];
+    }
+    if let Some(s) = working.curve_ng.admin_fee.get_mut(row) {
+        *s = d.next_params[6];
+    }
+    Ok(())
+}
+
+fn apply_curve_ng_delta_reverse(
+    working: &mut PoolSnapshot,
+    d: &CurveNgAuxDelta,
+    block_number: u64,
+) -> Result<(), IndexerError> {
+    let row = usize::try_from(d.row_index).map_err(|_| IndexerError::Overflow("curve row"))?;
+    let range = working
+        .curve_ng
+        .coin_range
+        .get(row)
+        .copied()
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "curve coin_range out of bounds",
+        )))?;
+    let start = usize::try_from(range.start).map_err(|_| IndexerError::Overflow("curve start"))?;
+    let len = usize::try_from(range.len).map_err(|_| IndexerError::Overflow("curve len"))?;
+    let end = start
+        .checked_add(len)
+        .ok_or(IndexerError::Overflow("curve end"))?;
+    let bal_slice =
+        working
+            .curve_ng
+            .balances
+            .get_mut(start..end)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "curve balances slice out of bounds",
+            )))?;
+    if bal_slice != d.next_balances.as_slice() {
+        return Err(IndexerError::PoolState(
+            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                "curve_ng row {row} balances mismatch rolling back block {block_number}"
+            )),
+        ));
+    }
+    bal_slice.copy_from_slice(&d.prev_balances);
+    let rate_slice =
+        working
+            .curve_ng
+            .stored_rates
+            .get_mut(start..end)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "curve stored_rates slice out of bounds",
+            )))?;
+    if rate_slice != d.next_stored_rates.as_slice() {
+        return Err(IndexerError::PoolState(
+            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                "curve_ng row {row} stored_rates mismatch rolling back block {block_number}"
+            )),
+        ));
+    }
+    rate_slice.copy_from_slice(&d.prev_stored_rates);
+    if let Some(s) = working.curve_ng.initial_a.get_mut(row) {
+        *s = d.prev_params[0];
+    }
+    if let Some(s) = working.curve_ng.future_a.get_mut(row) {
+        *s = d.prev_params[1];
+    }
+    if let Some(s) = working.curve_ng.initial_a_time.get_mut(row) {
+        *s = d.prev_params[2];
+    }
+    if let Some(s) = working.curve_ng.future_a_time.get_mut(row) {
+        *s = d.prev_params[3];
+    }
+    if let Some(s) = working.curve_ng.fee.get_mut(row) {
+        *s = d.prev_params[4];
+    }
+    if let Some(s) = working.curve_ng.offpeg_fee_multiplier.get_mut(row) {
+        *s = d.prev_params[5];
+    }
+    if let Some(s) = working.curve_ng.admin_fee.get_mut(row) {
+        *s = d.prev_params[6];
+    }
+    Ok(())
+}
+
+fn apply_balancer_delta_forward(
+    working: &mut PoolSnapshot,
+    d: &BalancerAuxDelta,
+) -> Result<(), IndexerError> {
+    let row = usize::try_from(d.row_index).map_err(|_| IndexerError::Overflow("balancer row"))?;
+    let range =
+        working
+            .balancer
+            .token_range
+            .get(row)
+            .copied()
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "balancer token_range out of bounds",
+            )))?;
+    let start =
+        usize::try_from(range.start).map_err(|_| IndexerError::Overflow("balancer start"))?;
+    let len = usize::try_from(range.len).map_err(|_| IndexerError::Overflow("balancer len"))?;
+    let end = start
+        .checked_add(len)
+        .ok_or(IndexerError::Overflow("balancer end"))?;
+    if d.next_balances.len() != len || d.next_scaling_factors.len() != len {
+        return Err(IndexerError::InvalidInput(Cow::Borrowed(
+            "balancer delta length mismatch",
+        )));
+    }
+    working
+        .balancer
+        .balances
+        .get_mut(start..end)
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "balancer balances slice out of bounds",
+        )))?
+        .copy_from_slice(&d.next_balances);
+    working
+        .balancer
+        .scaling_factors
+        .get_mut(start..end)
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "balancer scaling_factors slice out of bounds",
+        )))?
+        .copy_from_slice(&d.next_scaling_factors);
+    if let Some(s) = working.balancer.swap_fee_wad.get_mut(row) {
+        *s = d.next_swap_fee_wad;
+    }
+    if let Some(s) = working.balancer.amplification.get_mut(row) {
+        *s = d.next_amplification;
+    }
+    Ok(())
+}
+
+fn apply_balancer_delta_reverse(
+    working: &mut PoolSnapshot,
+    d: &BalancerAuxDelta,
+    block_number: u64,
+) -> Result<(), IndexerError> {
+    let row = usize::try_from(d.row_index).map_err(|_| IndexerError::Overflow("balancer row"))?;
+    let range =
+        working
+            .balancer
+            .token_range
+            .get(row)
+            .copied()
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "balancer token_range out of bounds",
+            )))?;
+    let start =
+        usize::try_from(range.start).map_err(|_| IndexerError::Overflow("balancer start"))?;
+    let len = usize::try_from(range.len).map_err(|_| IndexerError::Overflow("balancer len"))?;
+    let end = start
+        .checked_add(len)
+        .ok_or(IndexerError::Overflow("balancer end"))?;
+    let bal_slice =
+        working
+            .balancer
+            .balances
+            .get_mut(start..end)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "balancer balances slice out of bounds",
+            )))?;
+    if bal_slice != d.next_balances.as_slice() {
+        return Err(IndexerError::PoolState(
+            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                "balancer row {row} balances mismatch rolling back block {block_number}"
+            )),
+        ));
+    }
+    bal_slice.copy_from_slice(&d.prev_balances);
+    let sf_slice =
+        working
+            .balancer
+            .scaling_factors
+            .get_mut(start..end)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "balancer scaling_factors slice out of bounds",
+            )))?;
+    if sf_slice != d.next_scaling_factors.as_slice() {
+        return Err(IndexerError::PoolState(
+            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                "balancer row {row} scaling_factors mismatch rolling back block {block_number}"
+            )),
+        ));
+    }
+    sf_slice.copy_from_slice(&d.prev_scaling_factors);
+    if let Some(s) = working.balancer.swap_fee_wad.get_mut(row) {
+        *s = d.prev_swap_fee_wad;
+    }
+    if let Some(s) = working.balancer.amplification.get_mut(row) {
+        *s = d.prev_amplification;
+    }
+    Ok(())
+}
+
+fn apply_pendle_delta_forward(
+    working: &mut PoolSnapshot,
+    d: &PendleAuxDelta,
+) -> Result<(), IndexerError> {
+    let row = usize::try_from(d.row_index).map_err(|_| IndexerError::Overflow("pendle row"))?;
+    if row >= working.pendle.pool_ids.len() {
+        return Err(IndexerError::InvalidInput(Cow::Borrowed(
+            "pendle row out of bounds",
+        )));
+    }
+    if let Some(s) = working.pendle.total_pt.get_mut(row) {
+        *s = d.next_total_pt;
+    }
+    if let Some(s) = working.pendle.total_sy.get_mut(row) {
+        *s = d.next_total_sy;
+    }
+    if let Some(s) = working.pendle.total_lp.get_mut(row) {
+        *s = d.next_total_lp;
+    }
+    if let Some(s) = working.pendle.scalar_root.get_mut(row) {
+        *s = d.next_scalar_root;
+    }
+    if let Some(s) = working.pendle.expiry.get_mut(row) {
+        *s = d.next_expiry;
+    }
+    if let Some(s) = working.pendle.ln_fee_rate_root.get_mut(row) {
+        *s = d.next_ln_fee_rate_root;
+    }
+    if let Some(s) = working.pendle.last_ln_implied_rate.get_mut(row) {
+        *s = d.next_last_ln_implied_rate;
+    }
+    if let Some(s) = working.pendle.py_index_stored.get_mut(row) {
+        *s = d.next_py_index_stored;
+    }
+    if let Some(s) = working.pendle.py_index_last_updated.get_mut(row) {
+        *s = d.next_py_index_last_updated;
+    }
+    Ok(())
+}
+
+fn apply_pendle_delta_reverse(
+    working: &mut PoolSnapshot,
+    d: &PendleAuxDelta,
+    block_number: u64,
+) -> Result<(), IndexerError> {
+    let row = usize::try_from(d.row_index).map_err(|_| IndexerError::Overflow("pendle row"))?;
+    let cur_pt = working
+        .pendle
+        .total_pt
+        .get(row)
+        .copied()
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "pendle row out of bounds",
+        )))?;
+    let cur_sy = working
+        .pendle
+        .total_sy
+        .get(row)
+        .copied()
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "pendle row out of bounds",
+        )))?;
+    if cur_pt != d.next_total_pt || cur_sy != d.next_total_sy {
+        return Err(IndexerError::PoolState(
+            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                "pendle row {row} post-value mismatch rolling back block {block_number}"
+            )),
+        ));
+    }
+    if let Some(s) = working.pendle.total_pt.get_mut(row) {
+        *s = d.prev_total_pt;
+    }
+    if let Some(s) = working.pendle.total_sy.get_mut(row) {
+        *s = d.prev_total_sy;
+    }
+    if let Some(s) = working.pendle.total_lp.get_mut(row) {
+        *s = d.prev_total_lp;
+    }
+    if let Some(s) = working.pendle.scalar_root.get_mut(row) {
+        *s = d.prev_scalar_root;
+    }
+    if let Some(s) = working.pendle.expiry.get_mut(row) {
+        *s = d.prev_expiry;
+    }
+    if let Some(s) = working.pendle.ln_fee_rate_root.get_mut(row) {
+        *s = d.prev_ln_fee_rate_root;
+    }
+    if let Some(s) = working.pendle.last_ln_implied_rate.get_mut(row) {
+        *s = d.prev_last_ln_implied_rate;
+    }
+    if let Some(s) = working.pendle.py_index_stored.get_mut(row) {
+        *s = d.prev_py_index_stored;
+    }
+    if let Some(s) = working.pendle.py_index_last_updated.get_mut(row) {
+        *s = d.prev_py_index_last_updated;
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_forward_auxiliary_delta(
     working: &mut PoolSnapshot,
     aux: &ReversibleAuxiliaryDelta,
 ) -> Result<(), IndexerError> {
@@ -1217,29 +2736,37 @@ fn apply_forward_auxiliary_delta(
             .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
                 "erc4626 total_supply row out of bounds",
             )))?;
+        let md = working
+            .erc4626
+            .max_deposit
+            .get_mut(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "erc4626 max_deposit row out of bounds",
+            )))?;
+        let mr = working
+            .erc4626
+            .max_redeem
+            .get_mut(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "erc4626 max_redeem row out of bounds",
+            )))?;
         *ta = d.next_total_assets;
         *ts = d.next_total_supply;
+        *md = d.next_max_deposit;
+        *mr = d.next_max_redeem;
     }
-    for d in &aux.clmm_tick_net_deltas {
-        let idx = usize::try_from(d.tick_entry_index)
-            .map_err(|_| IndexerError::Overflow("clmm tick entry index"))?;
+    for &d in &aux.clmm_tick_net_deltas {
         let table = clmm_table_mut(working, d.protocol)?;
-        let slot = table
-            .ticks
-            .liquidity_net
-            .get_mut(idx)
-            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                "CLMM tick liquidity_net index out of bounds",
-            )))?;
-        if *slot != d.prev_liquidity_net {
-            return Err(IndexerError::PoolState(
-                hpm_pool_state::PoolStateError::JournalIntegrity(format!(
-                    "clmm {:?} tick slot {idx} pre-value mismatch applying block {}",
-                    d.protocol, aux.block_number
-                )),
-            ));
-        }
-        *slot = d.next_liquidity_net;
+        apply_clmm_tick_delta_forward(table, d, aux.block_number)?;
+    }
+    for d in &aux.curve_ng_deltas {
+        apply_curve_ng_delta_forward(working, d)?;
+    }
+    for d in &aux.balancer_deltas {
+        apply_balancer_delta_forward(working, d)?;
+    }
+    for d in &aux.pendle_deltas {
+        apply_pendle_delta_forward(working, d)?;
     }
     Ok(())
 }
@@ -1249,6 +2776,69 @@ fn apply_reverse_auxiliary_deltas(
     reverse_deltas: &[ReversibleAuxiliaryDelta],
 ) -> Result<(), IndexerError> {
     for aux in reverse_deltas {
+        for d in aux.pendle_deltas.iter().rev() {
+            apply_pendle_delta_reverse(working, d, aux.block_number)?;
+        }
+        for d in aux.balancer_deltas.iter().rev() {
+            apply_balancer_delta_reverse(working, d, aux.block_number)?;
+        }
+        for d in aux.curve_ng_deltas.iter().rev() {
+            apply_curve_ng_delta_reverse(working, d, aux.block_number)?;
+        }
+        for &d in aux.clmm_tick_net_deltas.iter().rev() {
+            let table = clmm_table_mut(working, d.protocol)?;
+            apply_clmm_tick_delta_reverse(table, d, aux.block_number)?;
+        }
+        for d in aux.erc4626_deltas.iter().rev() {
+            let row =
+                usize::try_from(d.row_index).map_err(|_| IndexerError::Overflow("erc4626 row"))?;
+            let ta =
+                working
+                    .erc4626
+                    .total_assets
+                    .get_mut(row)
+                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                        "erc4626 total_assets row out of bounds",
+                    )))?;
+            let ts =
+                working
+                    .erc4626
+                    .total_supply
+                    .get_mut(row)
+                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                        "erc4626 total_supply row out of bounds",
+                    )))?;
+            let md = working
+                .erc4626
+                .max_deposit
+                .get_mut(row)
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "erc4626 max_deposit row out of bounds",
+                )))?;
+            let mr = working
+                .erc4626
+                .max_redeem
+                .get_mut(row)
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "erc4626 max_redeem row out of bounds",
+                )))?;
+            if *ta != d.next_total_assets
+                || *ts != d.next_total_supply
+                || *md != d.next_max_deposit
+                || *mr != d.next_max_redeem
+            {
+                return Err(IndexerError::PoolState(
+                    hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                        "erc4626 row {row} post-value mismatch rolling back block {}",
+                        aux.block_number
+                    )),
+                ));
+            }
+            *ta = d.prev_total_assets;
+            *ts = d.prev_total_supply;
+            *md = d.prev_max_deposit;
+            *mr = d.prev_max_redeem;
+        }
         for d in aux.aero_v2_deltas.iter().rev() {
             let row =
                 usize::try_from(d.row_index).map_err(|_| IndexerError::Overflow("aero_v2 row"))?;
@@ -1276,57 +2866,6 @@ fn apply_reverse_auxiliary_deltas(
             }
             *r0 = d.prev_reserve0;
             *r1 = d.prev_reserve1;
-        }
-        for d in aux.erc4626_deltas.iter().rev() {
-            let row =
-                usize::try_from(d.row_index).map_err(|_| IndexerError::Overflow("erc4626 row"))?;
-            let ta =
-                working
-                    .erc4626
-                    .total_assets
-                    .get_mut(row)
-                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                        "erc4626 total_assets row out of bounds",
-                    )))?;
-            let ts =
-                working
-                    .erc4626
-                    .total_supply
-                    .get_mut(row)
-                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                        "erc4626 total_supply row out of bounds",
-                    )))?;
-            if *ta != d.next_total_assets || *ts != d.next_total_supply {
-                return Err(IndexerError::PoolState(
-                    hpm_pool_state::PoolStateError::JournalIntegrity(format!(
-                        "erc4626 row {row} post-value mismatch rolling back block {}",
-                        aux.block_number
-                    )),
-                ));
-            }
-            *ta = d.prev_total_assets;
-            *ts = d.prev_total_supply;
-        }
-        for d in aux.clmm_tick_net_deltas.iter().rev() {
-            let idx = usize::try_from(d.tick_entry_index)
-                .map_err(|_| IndexerError::Overflow("clmm tick entry index"))?;
-            let table = clmm_table_mut(working, d.protocol)?;
-            let slot = table
-                .ticks
-                .liquidity_net
-                .get_mut(idx)
-                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                    "CLMM tick liquidity_net index out of bounds",
-                )))?;
-            if *slot != d.next_liquidity_net {
-                return Err(IndexerError::PoolState(
-                    hpm_pool_state::PoolStateError::JournalIntegrity(format!(
-                        "clmm {:?} tick slot {idx} post-value mismatch rolling back block {}",
-                        d.protocol, aux.block_number
-                    )),
-                ));
-            }
-            *slot = d.prev_liquidity_net;
         }
     }
     Ok(())

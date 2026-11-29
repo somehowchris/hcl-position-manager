@@ -35,13 +35,14 @@ pub use history::{
     reconstruct_wallet_history, resolve_block_by_timestamp_cached, resolve_checkpoint_schedule,
 };
 pub use hydration::{
-    BytecodeCheckPolicy, HubTokenClass, HydrationConfig, HydrationReport, PoolSeed,
-    RejectedPoolRecord, TickHydrationMode, TokenSeed, compute_univ4_pool_id,
+    BalancerVaultBinding, BytecodeCheckPolicy, HubTokenClass, HydrationConfig, HydrationReport,
+    PoolSeed, RejectedPoolRecord, TickHydrationMode, TokenSeed, compute_univ4_pool_id,
     hydrate_latest_pool_snapshot, hydrate_pool_snapshot,
 };
 pub use store::{
-    AeroV2AuxDelta, CachedHeaderRecord, CachedTimestampBracket, ClmmTickNetAuxDelta,
-    Erc4626AuxDelta, IndexerStore, ReversibleAuxiliaryDelta,
+    AeroV2AuxDelta, BalancerAuxDelta, CachedHeaderRecord, CachedTimestampBracket,
+    ClmmTickNetAuxDelta, CurveNgAuxDelta, Erc4626AuxDelta, IndexerStore, PendleAuxDelta,
+    ReversibleAuxiliaryDelta,
 };
 
 /// Canonical schema version for indexer checkpoints and snapshots.
