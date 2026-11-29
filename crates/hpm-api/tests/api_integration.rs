@@ -10,6 +10,7 @@
     reason = "integration tests assert loudly on HTTP/SSE/WS contracts and JSON payload invariants"
 )]
 
+use std::collections::BTreeSet;
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -32,7 +33,10 @@ use hpm_api::{
     default_base_usdc, empty_portfolio_snapshot, spawn_ephemeral_server,
 };
 use hpm_bridge::{BridgeProtocol, CreateSagaRequest, CrossChainSagaStore};
-use hpm_domain::{AssetId, AsyncExecutionStrategy, BoundaryId, Chain};
+use hpm_domain::{
+    AssetId, AsyncExecutionStrategy, BorrowAuthority, BoundaryId, Bps, Chain, HealthBand,
+    MandateMode, MetamorphicPolicy, ProtocolId, RawCalldataPolicy, RiskMandate,
+};
 use hpm_protocols::ProtocolModuleRegistry;
 use hpm_registry::ContractRegistry;
 use hpm_runtime::{HpmRuntime, RuntimeConfig};
@@ -281,6 +285,11 @@ async fn openapi_3_1_document_is_valid_and_covers_all_required_endpoints() {
         "ExecuteRequest MUST NOT expose caller-controllable now_unix_secs"
     );
     assert!(exec_props.contains_key("digest_confirmation_suffix"));
+    // SimulateRequest MUST accept `input_bindings` so direct and planned simulations bind HCL inputs!
+    let sim_req_props = schemas["SimulateRequest"]["properties"]
+        .as_object()
+        .expect("SimulateRequest.properties");
+    assert!(sim_req_props.contains_key("input_bindings"));
     // SimulateResponse MUST distinguish offline witness sandbox from live RPC forks + onchain guard!
     let sim_props = schemas["SimulateResponse"]["properties"]
         .as_object()
@@ -3339,6 +3348,596 @@ async fn read_ws_text_frame(stream: &mut TcpStream) -> String {
     let mut payload = vec![0u8; payload_len];
     stream.read_exact(&mut payload).await.unwrap();
     String::from_utf8(payload).unwrap()
+}
+
+#[tokio::test]
+async fn plan_input_bindings_are_preserved_across_simulate_and_reject_conflicts() {
+    let state = build_test_state(test_api_config());
+    let weth_sha = state
+        .protocol_modules()
+        .module_sha256("protocols/weth/protocol.hcl")
+        .expect("weth sha");
+    let owner = SYNTH_WALLET.to_checksum(None);
+    let hcl = format!(
+        r#"workspace "bound_inputs_strategy" {{
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  async_strategy  = "parallel_pre_async"
+  base_currency   = asset.usdc_base
+  owner           = "{owner}"
+}}
+
+input "required_wei" {{
+  type = "uint256"
+}}
+
+input "bonus_wei" {{
+  type    = "uint256"
+  default = 100000000000000000
+}}
+
+module "weth" {{
+  source  = "protocols/weth/protocol.hcl"
+  version = "1.0.0"
+  sha256  = "sha256:{weth_sha}"
+}}
+
+asset "eth_base" {{
+  chain    = "base"
+  native   = true
+  decimals = 18
+}}
+
+asset "weth_base" {{
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  decimals = 18
+}}
+
+asset "usdc_base" {{
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}}
+
+position "eth_root" {{
+  chain            = "base"
+  receipt_standard = "native"
+  receipt_asset    = asset.eth_base
+  base_currency    = asset.usdc_base
+  layer_kind       = "funding_root"
+}}
+
+use "weth_pos" {{
+  template = "weth.position"
+  params = {{
+    parent        = position.eth_root
+    chain         = "base"
+    wrapped_asset = asset.weth_base
+    base_currency = asset.usdc_base
+  }}
+}}
+
+contract "weth_direct" {{
+  chain         = "base"
+  address       = "0x4200000000000000000000000000000000000006"
+  registry_ref  = "weth_base"
+  verified_hash = "0x8a3a1f6a9f9dce633117adee5b458245835a8645a8c8726a26382a4622508b1c"
+}}
+
+call "deposit_weth" {{
+  chain = "base"
+  call  = weth_direct::deposit()
+  value = input.required_wei + input.bonus_wei
+}}
+"#
+    );
+
+    let app = build_router(state.share());
+
+    // 1. POST /v1/plan binding BOTH a required input (no default) AND overriding a defaulted input.
+    let plan_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/plan",
+            serde_json::json!({
+                "path": "strategies/bound.hcl",
+                "source": hcl,
+                "input_bindings": {
+                    "required_wei": "200000000000000000",
+                    "bonus_wei": "50000000000000000"
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    let plan_status = plan_resp.status();
+    let plan_body = read_body_bytes(plan_resp).await;
+    assert_eq!(
+        plan_status,
+        StatusCode::OK,
+        "POST /v1/plan failed: {}",
+        String::from_utf8_lossy(&plan_body)
+    );
+    let planned: PlanApiResponse = serde_json::from_slice(&plan_body).unwrap();
+
+    // 2. POST /v1/simulate by `plan_id` WITHOUT repeating `input_bindings` restores cached bindings
+    //    and lowers the exact sum (0.20 + 0.05 = 0.25 ETH = 250000000000000000 wei).
+    let sim_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "plan_id": planned.plan_id,
+                "chain": "base"
+            }),
+        ))
+        .await
+        .unwrap();
+    let sim_status = sim_resp.status();
+    let sim_body = read_body_bytes(sim_resp).await;
+    assert_eq!(
+        sim_status,
+        StatusCode::OK,
+        "POST /v1/simulate by plan_id failed: {}",
+        String::from_utf8_lossy(&sim_body)
+    );
+    let simulated: SimulateResponse = serde_json::from_slice(&sim_body).unwrap();
+    assert!(simulated.report.success);
+    assert!(
+        simulated
+            .report
+            .token_deltas
+            .iter()
+            .any(|td| td.delta_raw_signed.trim_start_matches('+') == "250000000000000000"),
+        "expected REVM WETH deposit delta of 0.25 ETH (250000000000000000 wei) from preserved input_bindings, got: {:?}",
+        simulated.report.token_deltas
+    );
+
+    // 3. Passing IDENTICAL `input_bindings` alongside `plan_id` also succeeds deterministically.
+    let sim_same = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "plan_id": planned.plan_id,
+                "chain": "base",
+                "input_bindings": {
+                    "required_wei": "200000000000000000",
+                    "bonus_wei": "50000000000000000"
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(sim_same.status(), StatusCode::OK);
+    let sim_same_dto: SimulateResponse =
+        serde_json::from_slice(&read_body_bytes(sim_same).await).unwrap();
+    assert!(
+        sim_same_dto
+            .report
+            .token_deltas
+            .iter()
+            .any(|td| td.delta_raw_signed.trim_start_matches('+') == "250000000000000000"),
+        "expected matching 250000000000000000 wei delta, got: {:?}",
+        sim_same_dto.report.token_deltas
+    );
+
+    // 4. Passing CONFLICTING `input_bindings` alongside `plan_id` MUST fail closed (`400 HPM-E1003`).
+    let sim_conflict = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "plan_id": planned.plan_id,
+                "chain": "base",
+                "input_bindings": {
+                    "required_wei": "200000000000000000",
+                    "bonus_wei": "999"
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(sim_conflict.status(), StatusCode::BAD_REQUEST);
+    let conflict_problem: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(sim_conflict).await).unwrap();
+    assert_eq!(conflict_problem.code, "HPM-E1003");
+    assert_eq!(conflict_problem.diag_code, "E1003");
+
+    // 5. Direct `POST /v1/simulate` with `source` + `input_bindings` lowers those exact bindings.
+    let sim_direct = app
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "path": "strategies/bound.hcl",
+                "source": hcl,
+                "chain": "base",
+                "input_bindings": {
+                    "required_wei": "300000000000000000",
+                    "bonus_wei": "10000000000000000"
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(sim_direct.status(), StatusCode::OK);
+    let sim_direct_dto: SimulateResponse =
+        serde_json::from_slice(&read_body_bytes(sim_direct).await).unwrap();
+    assert!(sim_direct_dto.report.success);
+    assert!(
+        sim_direct_dto
+            .report
+            .token_deltas
+            .iter()
+            .any(|td| td.delta_raw_signed.trim_start_matches('+') == "310000000000000000"),
+        "expected direct REVM WETH deposit delta of 0.31 ETH (310000000000000000 wei), got: {:?}",
+        sim_direct_dto.report.token_deltas
+    );
+    assert_ne!(sim_direct_dto.execution_id, simulated.execution_id);
+}
+
+#[tokio::test]
+async fn simulate_enforces_governing_hcl_and_runtime_risk_mandate_and_rejects_loosening() {
+    let state = build_test_state(test_api_config());
+    let weth_sha = state
+        .protocol_modules()
+        .module_sha256("protocols/weth/protocol.hcl")
+        .expect("weth sha");
+    let owner = SYNTH_WALLET.to_checksum(None);
+    // Use zero-value `weth.unwrap_base` so offline witness simulation mints a real
+    // `SimulationCertificate` (0 unpriced token delta) carrying the governing `mandate_hash`!
+    let strict_hcl = format!(
+        r#"workspace "strict_mandate_strategy" {{
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  async_strategy  = "parallel_pre_async"
+  base_currency   = asset.weth_base
+  owner           = "{owner}"
+}}
+
+risk_mandate "strict_base_wrap" {{
+  chains           = ["base"]
+  protocols        = ["weth"]
+  max_slippage_bps = 15
+  max_drain_bps    = 50
+  health {{
+    target_bps             = 20000
+    tolerance_bps          = 1000
+    intermediate_floor_bps = 15000
+  }}
+}}
+
+module "weth" {{
+  source  = "protocols/weth/protocol.hcl"
+  version = "1.0.0"
+  sha256  = "sha256:{weth_sha}"
+}}
+
+asset "weth_base" {{
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  decimals = 18
+}}
+
+use "wrap_zero" {{
+  template = "weth.wrap_base"
+  params = {{
+    amount = 0
+  }}
+}}
+"#
+    );
+
+    let mut expected_chains = BTreeSet::new();
+    expected_chains.insert(Chain::Base);
+    let mut expected_protocols = BTreeSet::new();
+    expected_protocols.insert(ProtocolId::Weth);
+    let mut expected_mandate = RiskMandate {
+        name: String::from("strict_base_wrap"),
+        chains: expected_chains,
+        protocols: expected_protocols,
+        max_slippage_bps: Bps::new(15).unwrap(),
+        max_drain_bps: Bps::new(50).unwrap(),
+        health: HealthBand::new(20_000, 1_000, 15_000, BorrowAuthority::Forbidden).unwrap(),
+        mode: MandateMode::Passive,
+        raw_calldata: RawCalldataPolicy::Disallowed,
+        metamorphic: MetamorphicPolicy::RejectSelfDestruct,
+    };
+    let expected_hash = format!("{:#x}", expected_mandate.canonical_hash());
+    let default_hash = format!(
+        "{:#x}",
+        RuntimeConfig::default_mandate().unwrap().canonical_hash()
+    );
+    assert_ne!(expected_hash, default_hash);
+
+    let app = build_router(state.share());
+
+    // 1. Governing HCL `risk_mandate` commits its tightened `mandate_hash` into the certificate.
+    let sim_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "path": "strategies/strict.hcl",
+                "source": strict_hcl,
+                "chain": "base"
+            }),
+        ))
+        .await
+        .unwrap();
+    let sim_status = sim_resp.status();
+    let sim_body = read_body_bytes(sim_resp).await;
+    assert_eq!(
+        sim_status,
+        StatusCode::OK,
+        "POST /v1/simulate with HCL risk_mandate failed: {}",
+        String::from_utf8_lossy(&sim_body)
+    );
+    let sim_dto: SimulateResponse = serde_json::from_slice(&sim_body).unwrap();
+    let sim_cert = sim_dto
+        .certificate
+        .as_ref()
+        .expect("certificate must be minted for clean zero-value simulation");
+    assert_eq!(sim_cert.mandate_hash, expected_hash);
+
+    // 2. Tighter request overrides (10 bps slippage, 25 bps drain) succeed and update `mandate_hash`.
+    expected_mandate.max_slippage_bps = Bps::new(10).unwrap();
+    expected_mandate.max_drain_bps = Bps::new(25).unwrap();
+    let tighter_hash = format!("{:#x}", expected_mandate.canonical_hash());
+    let sim_tighter = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "path": "strategies/strict.hcl",
+                "source": strict_hcl,
+                "chain": "base",
+                "max_slippage_bps": 10,
+                "max_drain_bps": 25
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(sim_tighter.status(), StatusCode::OK);
+    let sim_tighter_dto: SimulateResponse =
+        serde_json::from_slice(&read_body_bytes(sim_tighter).await).unwrap();
+    let tighter_cert = sim_tighter_dto
+        .certificate
+        .as_ref()
+        .expect("certificate must be minted for tightened override");
+    assert_eq!(tighter_cert.mandate_hash, tighter_hash);
+
+    // 3. Attempting to LOOSEN `max_drain_bps` beyond the HCL mandate (50) fails closed (`400 HPM-E5001`).
+    let loosen_drain = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "path": "strategies/strict.hcl",
+                "source": strict_hcl,
+                "chain": "base",
+                "max_drain_bps": 100
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(loosen_drain.status(), StatusCode::BAD_REQUEST);
+    let drain_prob: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(loosen_drain).await).unwrap();
+    assert_eq!(drain_prob.code, "HPM-E5001");
+    assert_eq!(drain_prob.diag_code, "E5001");
+
+    // 4. Attempting to LOOSEN `max_slippage_bps` beyond the HCL mandate (15) fails closed (`400 HPM-E5001`).
+    let loosen_slip = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "path": "strategies/strict.hcl",
+                "source": strict_hcl,
+                "chain": "base",
+                "max_slippage_bps": 30
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(loosen_slip.status(), StatusCode::BAD_REQUEST);
+    let slip_prob: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(loosen_slip).await).unwrap();
+    assert_eq!(slip_prob.code, "HPM-E5001");
+    assert_eq!(slip_prob.diag_code, "E5001");
+
+    // 5. Targeting a chain outside the HCL mandate allowlist (`mainnet` vs `["base"]`) fails closed (`400 HPM-E5001`).
+    let wrong_chain = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "path": "strategies/strict.hcl",
+                "source": strict_hcl,
+                "chain": "mainnet"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(wrong_chain.status(), StatusCode::BAD_REQUEST);
+    let chain_prob: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(wrong_chain).await).unwrap();
+    assert_eq!(chain_prob.code, "HPM-E5001");
+    assert_eq!(chain_prob.diag_code, "E5001");
+
+    // 6. Prove REVM actually enforces the stricter HCL `max_drain_bps = 50` during simulation:
+    //    depositing 0.8 ETH from the 100 ETH witness wallet incurs ~80 bps native base-value drop
+    //    (below the default 150 bps mandate -> NO `net_base_value_drain` alert; above HCL's 50 bps
+    //    mandate -> REVM fires `net_base_value_drain` citing `max_drain_bps=50`!).
+    let drain_body_base = format!(
+        r#"workspace "drain_check" {{
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  base_currency   = asset.weth_base
+  owner           = "{owner}"
+}}
+
+module "weth" {{
+  source  = "protocols/weth/protocol.hcl"
+  version = "1.0.0"
+  sha256  = "sha256:{weth_sha}"
+}}
+
+asset "weth_base" {{
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  decimals = 18
+}}
+
+use "wrap_80bps" {{
+  template = "weth.wrap_base"
+  params = {{
+    amount = 800000000000000000
+  }}
+}}
+"#
+    );
+    let drain_with_strict_mandate = format!(
+        r#"{drain_body_base}
+risk_mandate "strict_drain_50" {{
+  chains        = ["base"]
+  protocols     = ["weth"]
+  max_drain_bps = 50
+}}
+"#
+    );
+
+    let default_drain_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "path": "strategies/drain_default.hcl",
+                "source": drain_body_base,
+                "chain": "base"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(default_drain_resp.status(), StatusCode::OK);
+    let default_drain_dto: SimulateResponse =
+        serde_json::from_slice(&read_body_bytes(default_drain_resp).await).unwrap();
+    assert!(
+        !default_drain_dto
+            .report
+            .risk_alerts
+            .iter()
+            .any(|a| a.kind == "net_base_value_drain"),
+        "80 bps drop must not trip default 150 bps drain guard, got: {:?}",
+        default_drain_dto.report.risk_alerts
+    );
+
+    let strict_drain_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "path": "strategies/drain_strict.hcl",
+                "source": drain_with_strict_mandate,
+                "chain": "base"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(strict_drain_resp.status(), StatusCode::OK);
+    let strict_drain_dto: SimulateResponse =
+        serde_json::from_slice(&read_body_bytes(strict_drain_resp).await).unwrap();
+    assert!(
+        strict_drain_dto.report.risk_alerts.iter().any(|a| {
+            a.kind == "net_base_value_drain"
+                && a.blocks_approval
+                && a.summary.contains("max_drain_bps=50")
+        }),
+        "expected REVM to enforce HCL risk_mandate max_drain_bps=50, got alerts: {:?}",
+        strict_drain_dto.report.risk_alerts
+    );
+
+    // 6b. Disjoint HCL vs runtime `protocols` allowlists MUST fail closed (`400 HPM-E5001`),
+    //     never silently empty `mandate.protocols` to unrestricted!
+    let disjoint_protocols_hcl = format!(
+        r#"{drain_body_base}
+risk_mandate "disjoint_proto" {{
+  chains    = ["base"]
+  protocols = ["pendle_v4"]
+}}
+"#
+    );
+    let disjoint_proto_resp = app
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "path": "strategies/disjoint_proto.hcl",
+                "source": disjoint_protocols_hcl,
+                "chain": "base"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(disjoint_proto_resp.status(), StatusCode::BAD_REQUEST);
+    let disjoint_proto_prob: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(disjoint_proto_resp).await).unwrap();
+    assert_eq!(disjoint_proto_prob.code, "HPM-E5001");
+    assert_eq!(disjoint_proto_prob.diag_code, "E5001");
+
+    // 7. Custom server `RuntimeConfig.mandate` is respected even when HCL omits `risk_mandate`.
+    let root = workspace_root();
+    let registry = Arc::new(ContractRegistry::load_from_dir(&root.join("contracts")).unwrap());
+    let protocols = ProtocolModuleRegistry::load_from_workspace(&root).unwrap();
+    let mut custom_cfg = RuntimeConfig::strict_defaults(default_base_usdc()).unwrap();
+    custom_cfg.mandate.name = String::from("ops-strict-runtime");
+    custom_cfg.mandate.max_slippage_bps = Bps::new(20).unwrap();
+    custom_cfg.mandate.max_drain_bps = Bps::new(40).unwrap();
+    let custom_hash = format!("{:#x}", custom_cfg.mandate.canonical_hash());
+    let custom_runtime = HpmRuntime::new(custom_cfg, registry);
+    let custom_state = ApiState::new(test_api_config(), custom_runtime, protocols);
+    let no_mandate_hcl = valid_zero_balance_weth_hcl(custom_state.protocol_modules());
+    let custom_app = build_router(custom_state);
+
+    let custom_ok = custom_app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "path": "strategies/runtime_mandate.hcl",
+                "source": no_mandate_hcl,
+                "chain": "base"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(custom_ok.status(), StatusCode::OK);
+    let custom_ok_dto: SimulateResponse =
+        serde_json::from_slice(&read_body_bytes(custom_ok).await).unwrap();
+    let custom_cert = custom_ok_dto
+        .certificate
+        .as_ref()
+        .expect("certificate must be minted for clean zero-value runtime mandate test");
+    assert_eq!(custom_cert.mandate_hash, custom_hash);
+
+    let custom_loosen = custom_app
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "path": "strategies/runtime_mandate.hcl",
+                "source": no_mandate_hcl,
+                "chain": "base",
+                "max_drain_bps": 50
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(custom_loosen.status(), StatusCode::BAD_REQUEST);
+    let custom_prob: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(custom_loosen).await).unwrap();
+    assert_eq!(custom_prob.code, "HPM-E5001");
+    assert_eq!(custom_prob.diag_code, "E5001");
 }
 
 // Keep AssetId import used across address checks if needed

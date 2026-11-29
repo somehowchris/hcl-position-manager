@@ -3971,13 +3971,23 @@
             ],
             "description": "Optional explicit onchain `HpmPostConditionGuard` contract address (`0x...`) verified\nagainst `CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH` on live fork simulations (`FC-10`)."
           },
+          "input_bindings": {
+            "type": "object",
+            "description": "Optional HCL `input` variable bindings (`key -> value` string overrides).\n\nWhen simulating by `plan_id`, omitting `input_bindings` reuses the bindings cached\nby `POST /v1/plan`; supplying conflicting bindings fails closed with `400 HPM-E1003`.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "max_drain_bps": {
             "type": [
               "integer",
               "null"
             ],
             "format": "int32",
-            "description": "Optional max drain loss block cap in basis points (defaults to `250`).",
+            "description": "Optional max drain loss block cap in basis points (may tighten, never loosen, the\ngoverning runtime and HCL `risk_mandate` limit).",
             "minimum": 0
           },
           "max_slippage_bps": {
@@ -3986,7 +3996,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "Optional max slippage cap in basis points (defaults to `100`).",
+            "description": "Optional max slippage cap in basis points (may tighten, never loosen, the governing\nruntime and HCL `risk_mandate` limit).",
             "minimum": 0
           },
           "nonce": {

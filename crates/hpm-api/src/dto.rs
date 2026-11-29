@@ -1797,6 +1797,12 @@ pub struct SimulateRequest {
     /// Logical HCL path for diagnostics.
     #[serde(default)]
     pub path: Option<String>,
+    /// Optional HCL `input` variable bindings (`key -> value` string overrides).
+    ///
+    /// When simulating by `plan_id`, omitting `input_bindings` reuses the bindings cached
+    /// by `POST /v1/plan`; supplying conflicting bindings fails closed with `400 HPM-E1003`.
+    #[serde(default)]
+    pub input_bindings: BTreeMap<String, String>,
     /// Target chain override (`"mainnet"` or `"base"`, defaults to `"base"`).
     #[serde(default)]
     pub chain: Option<String>,
@@ -1809,10 +1815,12 @@ pub struct SimulateRequest {
     /// Optional certificate validity window in seconds (defaults to `120`, max `600`).
     #[serde(default)]
     pub validity_secs: Option<u64>,
-    /// Optional max slippage cap in basis points (defaults to `100`).
+    /// Optional max slippage cap in basis points (may tighten, never loosen, the governing
+    /// runtime and HCL `risk_mandate` limit).
     #[serde(default)]
     pub max_slippage_bps: Option<u16>,
-    /// Optional max drain loss block cap in basis points (defaults to `250`).
+    /// Optional max drain loss block cap in basis points (may tighten, never loosen, the
+    /// governing runtime and HCL `risk_mandate` limit).
     #[serde(default)]
     pub max_drain_bps: Option<u16>,
     /// Optional explicit lowering backend (`"multicall3"`; unsupported backends fail closed!).

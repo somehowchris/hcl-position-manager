@@ -1846,6 +1846,11 @@ const fn known_u256_accepted(val: &Known<U256>, max_stale_blocks: u64) -> Option
 ///    checkpoint balances already reflect end-of-block state at `opening_block` — and surfaces ANY
 ///    unpriced holding, unpriced cashflow, or insufficient-lot relief failure in the returned
 ///    warning list instead of silently swallowing errors.
+/// 4. Reconciles reconstructed open tax-lot quantities against observed closing onchain holdings
+///    from `history.checkpoints.last()` (when a closing checkpoint distinct from the opening
+///    checkpoint is present), emitting explicit incomplete-reconstruction warnings whenever
+///    internal swaps or protocol transfers cause open-lot inventory to diverge from closing
+///    onchain balances (or when any closing balance is unavailable/stale).
 ///
 /// # Errors
 ///
@@ -2017,7 +2022,95 @@ pub fn populate_wallet_lot_ledger(
         }
     }
 
+    // 3. Reconcile reconstructed open tax-lot quantities against observed closing onchain
+    //    balances so unrecorded internal swaps or protocol transfers never appear silently
+    //    complete.
+    reconcile_closing_checkpoint_lots(history, &ledger, max_stale_blocks, &mut warnings);
+
     Ok((ledger, warnings))
+}
+
+fn reconcile_closing_checkpoint_lots(
+    history: &WalletHistoryReport,
+    ledger: &LotLedger,
+    max_stale_blocks: u64,
+    warnings: &mut Vec<String>,
+) {
+    let Some((_first_cp, rest)) = history.checkpoints.split_first() else {
+        return;
+    };
+    let Some(last_cp) = rest.last() else {
+        return;
+    };
+    let closing_blk = last_cp.block_ref.number;
+
+    let mut reconstructed_by_asset: BTreeMap<AssetId, U256> = BTreeMap::new();
+    for lot in ledger.open_lots() {
+        if lot.remaining_quantity.is_zero() {
+            continue;
+        }
+        reconstructed_by_asset
+            .entry(lot.asset)
+            .and_modify(|sum| *sum = sum.saturating_add(lot.remaining_quantity))
+            .or_insert(lot.remaining_quantity);
+    }
+
+    let mut observed_by_asset: BTreeMap<AssetId, U256> = BTreeMap::new();
+    let mut unavailable_assets: BTreeSet<AssetId> = BTreeSet::new();
+
+    let native_asset = AssetId::native(history.chain);
+    if let Some(qty) = known_u256_accepted(&last_cp.native_balance, max_stale_blocks) {
+        if !qty.is_zero() {
+            let _ = observed_by_asset.insert(native_asset, qty);
+        }
+    } else {
+        let _ = unavailable_assets.insert(native_asset);
+        warnings.push(format!(
+            "closing native balance at block {closing_blk} is unavailable; closing tax-lot inventory reconciliation incomplete"
+        ));
+    }
+
+    for bal in &last_cp.balances {
+        let asset = AssetId::erc20(history.chain, bal.contract);
+        if let Some(qty) = known_u256_accepted(&bal.quantity, max_stale_blocks) {
+            if !qty.is_zero() {
+                observed_by_asset
+                    .entry(asset)
+                    .and_modify(|sum| *sum = sum.saturating_add(qty))
+                    .or_insert(qty);
+            }
+        } else {
+            let _ = unavailable_assets.insert(asset);
+            warnings.push(format!(
+                "closing balance for contract 0x{:x} at block {closing_blk} is unavailable; closing tax-lot inventory reconciliation incomplete",
+                bal.contract
+            ));
+        }
+    }
+
+    let mut all_assets: BTreeSet<AssetId> = BTreeSet::new();
+    for &asset in reconstructed_by_asset.keys() {
+        let _ = all_assets.insert(asset);
+    }
+    for &asset in observed_by_asset.keys() {
+        let _ = all_assets.insert(asset);
+    }
+
+    for asset in all_assets {
+        if unavailable_assets.contains(&asset) {
+            continue;
+        }
+        let reconstructed_qty = reconstructed_by_asset
+            .get(&asset)
+            .copied()
+            .unwrap_or(U256::ZERO);
+        let observed_qty = observed_by_asset.get(&asset).copied().unwrap_or(U256::ZERO);
+        if reconstructed_qty != observed_qty {
+            warnings.push(format!(
+                "closing tax-lot inventory mismatch for {asset} at block {closing_blk}: reconstructed open lots={reconstructed_qty}, observed onchain closing balance={observed_qty}; tax-lot inventory reconstruction is incomplete due to unrecorded internal swaps or protocol transfers"
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2261,6 +2354,243 @@ mod lot_reconciliation_tests {
                 .first()
                 .is_some_and(|w| w.contains("opening native balance at block 1000 is unavailable")),
             "expected explicit unavailable opening native balance warning, got: {warnings:?}"
+        );
+    }
+
+    fn make_token_entry(
+        contract: Address,
+        status: PositionActivityStatus,
+        quantity: Known<U256>,
+        value_base: Known<U256>,
+    ) -> HistoricalBalanceEntry {
+        HistoricalBalanceEntry {
+            contract,
+            protocol: ProtocolId::Weth,
+            kind: DiscoveredPositionKind::TokenBalance,
+            yield_tag: YieldComponentKind::Principal,
+            status,
+            quantity,
+            debt: None,
+            rewards: None,
+            exchange_rate_e18: None,
+            value_base,
+        }
+    }
+
+    fn make_base_checkpoint(
+        block_number: u64,
+        timestamp: u64,
+        hash_byte: u8,
+        balances: Vec<HistoricalBalanceEntry>,
+        total_mark_base: Known<U256>,
+        completeness: ValuationCompleteness,
+    ) -> WalletHistoryCheckpoint {
+        WalletHistoryCheckpoint {
+            block_ref: BlockRef {
+                chain: Chain::Base,
+                number: block_number,
+                hash: B256::repeat_byte(hash_byte),
+                parent_hash: B256::repeat_byte(hash_byte.saturating_sub(1)),
+                state_root: B256::repeat_byte(hash_byte.saturating_add(1)),
+                timestamp,
+            },
+            native_balance: Known::Known(U256::ZERO),
+            native_value_base: Known::Known(U256::ZERO),
+            balances,
+            external_cashflows: Vec::new(),
+            total_mark_base,
+            completeness,
+            origin: CacheOrigin::RpcArchive,
+        }
+    }
+
+    #[test]
+    fn internal_swap_divergence_between_lots_and_closing_checkpoint_emits_explicit_warnings() {
+        let usdc = Address::repeat_byte(0x83);
+        let weth = Address::repeat_byte(0x42);
+        let usdc_asset = AssetId::erc20(Chain::Base, usdc);
+        let weth_asset = AssetId::erc20(Chain::Base, weth);
+
+        let cp0 = make_base_checkpoint(
+            1_000,
+            1_795_000_000,
+            0x11,
+            vec![make_token_entry(
+                usdc,
+                PositionActivityStatus::Active,
+                Known::Known(U256::from(1_000_000u64)),
+                Known::Known(U256::from(1_000_000u64)),
+            )],
+            Known::Known(U256::from(1_000_000u64)),
+            ValuationCompleteness::Complete,
+        );
+
+        // Internal DEX swap (1_000_000 USDC -> 1e18 WETH) suppressed from `all_cashflows`.
+        let cp1 = make_base_checkpoint(
+            2_000,
+            1_795_010_000,
+            0x21,
+            vec![
+                make_token_entry(
+                    usdc,
+                    PositionActivityStatus::HistoricalClosed,
+                    Known::Known(U256::ZERO),
+                    Known::Known(U256::ZERO),
+                ),
+                make_token_entry(
+                    weth,
+                    PositionActivityStatus::Active,
+                    Known::Known(U256::from(1_000_000_000_000_000_000u128)),
+                    Known::Known(U256::from(1_000_000u64)),
+                ),
+            ],
+            Known::Known(U256::from(1_000_000u64)),
+            ValuationCompleteness::Complete,
+        );
+
+        let report = WalletHistoryReport {
+            chain: Chain::Base,
+            owner: Address::repeat_byte(0x55),
+            base_currency: usdc_asset,
+            from_ts: 1_795_000_000,
+            to_ts: 1_795_010_000,
+            checkpoints: vec![cp0, cp1],
+            all_cashflows: Vec::new(),
+            rpc_timestamp_resolutions: 2,
+            cached_timestamp_resolutions: 0,
+        };
+
+        let (_ledger, warnings) = populate_wallet_lot_ledger(&report, CostBasisMethod::Fifo, 0)
+            .expect("reconciliation succeeds with explicit divergence warnings");
+        assert_eq!(
+            warnings.len(),
+            2,
+            "expected explicit divergence warnings for BOTH USDC and WETH, got: {warnings:?}"
+        );
+        let usdc_tag = format!("{usdc_asset}");
+        let weth_tag = format!("{weth_asset}");
+        assert!(
+            warnings.iter().any(|w| {
+                w.contains(usdc_tag.as_str())
+                    && w.contains("reconstructed open lots=1000000")
+                    && w.contains("observed onchain closing balance=0")
+                    && w.contains("incomplete")
+            }),
+            "missing USDC closing inventory mismatch warning: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| {
+                w.contains(weth_tag.as_str())
+                    && w.contains("reconstructed open lots=0")
+                    && w.contains("observed onchain closing balance=1000000000000000000")
+                    && w.contains("incomplete")
+            }),
+            "missing WETH closing inventory mismatch warning: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn matching_closing_checkpoint_emits_zero_warnings_and_unknown_closing_warns() {
+        let usdc = Address::repeat_byte(0x83);
+        let usdc_asset = AssetId::erc20(Chain::Base, usdc);
+        let owner = Address::repeat_byte(0x55);
+
+        let make_cp0 = || {
+            make_base_checkpoint(
+                1_000,
+                1_795_000_000,
+                0x11,
+                vec![make_token_entry(
+                    usdc,
+                    PositionActivityStatus::Active,
+                    Known::Known(U256::from(1_000_000u64)),
+                    Known::Known(U256::from(1_000_000u64)),
+                )],
+                Known::Known(U256::from(1_000_000u64)),
+                ValuationCompleteness::Complete,
+            )
+        };
+        let make_outflow = || ExternalCashflowRecord {
+            block_number: 1_500,
+            timestamp: 1_795_005_000,
+            tx_hash: B256::repeat_byte(0x77),
+            log_index: 0,
+            protocol: ProtocolId::Weth,
+            asset: usdc,
+            direction: CashflowDirection::Outflow,
+            amount_raw: U256::from(400_000u64),
+            amount_base: Known::Known(U256::from(400_000u64)),
+        };
+
+        let cp1_matched = make_base_checkpoint(
+            2_000,
+            1_795_010_000,
+            0x21,
+            vec![make_token_entry(
+                usdc,
+                PositionActivityStatus::Active,
+                Known::Known(U256::from(600_000u64)),
+                Known::Known(U256::from(600_000u64)),
+            )],
+            Known::Known(U256::from(600_000u64)),
+            ValuationCompleteness::Complete,
+        );
+        let matched_report = WalletHistoryReport {
+            chain: Chain::Base,
+            owner,
+            base_currency: usdc_asset,
+            from_ts: 1_795_000_000,
+            to_ts: 1_795_010_000,
+            checkpoints: vec![make_cp0(), cp1_matched],
+            all_cashflows: vec![make_outflow()],
+            rpc_timestamp_resolutions: 2,
+            cached_timestamp_resolutions: 0,
+        };
+        let (_ledger, matched_warnings) =
+            populate_wallet_lot_ledger(&matched_report, CostBasisMethod::Fifo, 0)
+                .expect("matched reconciliation");
+        assert!(
+            matched_warnings.is_empty(),
+            "matched closing inventory must emit zero warnings: {matched_warnings:?}"
+        );
+
+        let cp1_unknown = make_base_checkpoint(
+            2_000,
+            1_795_010_000,
+            0x21,
+            vec![make_token_entry(
+                usdc,
+                PositionActivityStatus::Active,
+                Known::Unknown(UnknownReason::NotYetObserved),
+                Known::Unknown(UnknownReason::NotYetObserved),
+            )],
+            Known::Unknown(UnknownReason::NotYetObserved),
+            ValuationCompleteness::Unavailable,
+        );
+        let unknown_report = WalletHistoryReport {
+            chain: Chain::Base,
+            owner,
+            base_currency: usdc_asset,
+            from_ts: 1_795_000_000,
+            to_ts: 1_795_010_000,
+            checkpoints: vec![make_cp0(), cp1_unknown],
+            all_cashflows: vec![make_outflow()],
+            rpc_timestamp_resolutions: 2,
+            cached_timestamp_resolutions: 0,
+        };
+        let (_ledger2, unknown_warnings) =
+            populate_wallet_lot_ledger(&unknown_report, CostBasisMethod::Fifo, 0)
+                .expect("unknown closing reconciliation");
+        assert_eq!(
+            unknown_warnings.len(),
+            1,
+            "unknown closing balance must emit exactly one unavailability warning: {unknown_warnings:?}"
+        );
+        assert!(
+            unknown_warnings
+                .first()
+                .is_some_and(|w| w.contains("closing balance") && w.contains("is unavailable")),
+            "expected unavailable closing balance warning: {unknown_warnings:?}"
         );
     }
 }
