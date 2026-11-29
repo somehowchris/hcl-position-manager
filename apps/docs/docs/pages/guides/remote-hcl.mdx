@@ -1,0 +1,107 @@
+---
+title: Remote Git HCL Modules
+description: Clear separation between Supported Today (Git submodules/vendoring + SHA-256 manifest pins) and Planned Roadmap (hpm module fetch + hpm.lock.toml).
+---
+
+import { StatusPill } from '../../../src/components/RustdocLink'
+
+# Remote Git HCL Modules
+
+HPM's compiler (`hpm-hcl`) is **permanently 100% offline** — compilation never opens network sockets or executes `git`.
+
+> **Important Status Boundary:** Native remote URL fetching (`https://`, `git::https://`) is **not implemented today**. Both `validate_canonical_relative_path` (`crates/hpm-hcl/src/template.rs`) and `validate_canonical_rel_module_path` (`crates/hpm-protocols/src/hcl_modules.rs`) actively reject URLs and absolute paths with **`E8001`**.
+
+```hcl expect-error=E8001
+workspace "rejected_remote_url" {
+  schema_version = "1.0.0"
+  base_currency  = asset.usdc_base
+  owner          = "0x1111111111111111111111111111111111111111"
+}
+
+module "unpinned_remote" {
+  source  = "git::https://github.com/example/hpm-modules.git//vaults/erc4626.hcl?ref=v1.0.0"
+  version = "1.0.0"
+  sha256  = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+}
+
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+  symbol   = "USDC"
+}
+```
+
+## Git Submodules / Vendoring + SHA-256 Pinning
+
+<StatusPill kind="supported" label="Supported Today" />
+
+To consume HCL protocol modules from an external Git repository **today** with full cryptographic supply-chain integrity:
+
+### Step 1 — Pin the External Repo as a Submodule or Vendored Directory
+
+```bash
+# Option A: Git submodule pinned to an exact commit
+git submodule add https://github.com/your-org/hpm-community-protocols.git protocols/vendor/community
+git -C protocols/vendor/community checkout <40-hex-commit-sha>
+
+# Option B: Vendor a specific module file directly under protocols/vendor/
+mkdir -p protocols/vendor/my_vault
+cp /path/to/protocol.hcl protocols/vendor/my_vault/protocol.hcl
+```
+
+### Step 2 — Compute SHA-256 & Register in `protocols/manifest.toml`
+
+```bash
+sha256sum protocols/vendor/my_vault/protocol.hcl
+```
+
+Add the module entry to `protocols/manifest.toml`:
+
+```toml
+[[modules]]
+id = "vendor_my_vault"
+kind = "protocol"
+path = "protocols/vendor/my_vault/protocol.hcl"
+version = "1.0.0"
+sha256 = "<exact-64-hex-sha256>"
+depends_on = ["archetype_erc4626_vault"]
+protocols = ["my_vault"]
+```
+
+### Step 3 — Verify 100% Offline
+
+```bash
+# Verifies disk/manifest parity, acyclic depends_on DAG, SHA-256 pins & zero-error compilation
+hpm protocols --verify
+cargo run --locked -p xtask -- verify-protocols
+hpm check --strict strategies/my_strategy.hcl
+```
+
+### Rust SDK In-Memory Module Registration
+
+When embedding `hpm-hcl` / `hpm-protocols` from Rust, you can also register verified external module sources programmatically via `ProtocolModuleRegistry::register_custom_module` or `CompileOptions.modules` without touching `protocols/manifest.toml`.
+
+## Native `hpm module fetch` & `hpm.lock.toml` (`ADR-027`)
+
+<StatusPill kind="roadmap" label="Planned Roadmap" />
+
+> **Roadmap — Not yet implemented:** The syntax and commands below describe the planned `ADR-027` module fetcher design and are **not executable today**. `hpm-hcl` itself will remain permanently offline; a separate front-end `hpm module` command will resolve pinned Git commits into `.hpm/modules/<sha256>/` and `hpm.lock.toml`, which the compiler will consume strictly via `--offline --frozen-lockfile`.
+
+```hcl roadmap
+# Planned ADR-027 syntax — NOT yet implemented (currently rejected with E8001)
+module "community_vault" {
+  source  = "git::https://github.com/org/hpm-modules.git//vaults/erc4626.hcl?rev=40hexcommit"
+  version = "1.0.0"
+  sha256  = "sha256:<pinned-content-digest>"
+}
+```
+
+Planned CLI workflow:
+
+```bash
+# Roadmap commands (not yet implemented)
+hpm module fetch --lockfile hpm.lock.toml
+hpm module verify --frozen-lockfile
+hpm check --strict --offline --frozen-lockfile strategy.hcl
+```

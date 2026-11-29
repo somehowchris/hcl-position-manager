@@ -1,0 +1,37 @@
+---
+title: hpm-sim
+description: Public API summary, workspace dependencies, and Rustdoc entrypoint for hpm-sim.
+---
+
+import { RustdocLink } from '../../../../src/components/RustdocLink'
+
+# `hpm-sim`
+
+100% local REVM (`=42.0.1`) + Alloy EVM (`=0.38.0`) + Base EVM simulation engine with static-dispatch `HpmInspector`, explicit chain-rule hardfork selection, ABI revert decoding, and all 7 scam/drain anomaly guards.
+
+- **Version:** `0.1.0`
+- **First-party `pub trait`s:** `0` (strict zero-`dyn`)
+- **Public API items:** `29` structs · `12` enums · `20` functions · `14` constants
+- **Rustdoc API:** <RustdocLink crate="hpm_sim">Open `hpm-sim` in Rustdoc →</RustdocLink>
+
+## Workspace Dependencies
+
+- [`hpm-domain`](/reference/crates/hpm-domain)
+- [`hpm-execution-ir`](/reference/crates/hpm-execution-ir)
+- [`hpm-kernel`](/reference/crates/hpm-kernel)
+- [`hpm-pool-state`](/reference/crates/hpm-pool-state)
+- [`hpm-registry`](/reference/crates/hpm-registry)
+- [`hpm-routing`](/reference/crates/hpm-routing)
+- [`hpm-rpc`](/reference/crates/hpm-rpc)
+
+## Key Public Structs
+
+`AssetBasePrice` · `BalanceReconciliationEntry` · `BaseSimContext` · `CallFrame` · `CertifiedWaveSpendAttestation` · `ContractVerificationSpec` · `DecodedErc20Approval` · `DecodedErc20Transfer` · `EnvelopeFeeInput` · `ErpcForkDb` · `ExpectedOutputCheck` · `GuardEvalContext` · `HealthReading` · `HpmInspector` · `MainnetSimContext` · `Multicall3SubcallFailure` · `OfflineWitnessDb` · `OfflineWitnessSnapshot` · `SafeModuleFailure` · `SelfDestructRecord` · `SimulationOutcomeEvidence` · `SimulationOutput` · `SimulationRequest` · `Simulator`
+
+## Key Public Enums
+
+`BaseL1FeeConfig` · `CallFrameKind` · `ChainSimulator` · `HealthCheckStage` · `PostConditionEnforcement` · `ProtocolHealthProbe` · `RegistryEnforcement` · `SimBackendDb` · `SimError` · `SimulationBlockMode` · `WitnessMissPolicy` · `WitnessPinningStatus`
+
+## Key Public Functions
+
+`build_base_transaction` · `compare_local_vs_external_quote` · `compute_base_operator_fee` · `compute_simulation_report_digest` · `decode_log_event` · `decode_revert_data` · `default_void_return_erc20_allowlist` · `encode_placeholder_eip1559_envelope` · `erc20_approval_topic` · `erc20_transfer_topic` · `evaluate_all_guards` · `extract_erc20_approvals` · `extract_erc20_transfers` · `mainnet_blob_params_at` · `runtime_codehash` · `safe_module_failure_topic` · `safe_module_success_topic` · `simulate_verified_external_quote` · `verify_certificate_against_bundle` · `verify_report_matches_certificate`

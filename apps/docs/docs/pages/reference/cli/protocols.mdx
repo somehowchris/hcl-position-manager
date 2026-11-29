@@ -1,0 +1,21 @@
+---
+title: hpm protocols
+description: List & cryptographically verify all 35 `ADR-025` `.hcl` protocol modules / 58 protocols / 130 bindings
+---
+
+# `hpm protocols`
+
+List & cryptographically verify all 35 `ADR-025` `.hcl` protocol modules / 58 protocols / 130 bindings
+
+```bash
+hpm protocols [OPTIONS]
+```
+
+## Options & Arguments
+
+| Argument / Flag | Required | Default | Possible Values | Description |
+| :--- | :---: | :--- | :--- | :--- |
+| `--verify` | no | — | `true`, `false` | Cryptographically verify SHA-256 digests, acyclic DAG, and compile EVERY `.hcl` module via `hpm-hcl` |
+| `--json` | no | — | `true`, `false` | Emit machine-readable JSON output |
+
+See [CLI Overview & Global Flags](/reference/cli) for inherited global flags, environment variables, and exit codes.

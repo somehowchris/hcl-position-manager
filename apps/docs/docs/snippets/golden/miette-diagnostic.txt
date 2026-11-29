@@ -1,0 +1,22 @@
+E3023
+
+  × incompatible receipt standard for `pendle_wrap` (pendle_v4): requires fungible ERC-20/ERC-4626 share, but
+  │ `clmm_lp` produces `Erc721Nft`
+    ╭─[invalid_e3023.hcl:30:22]
+ 21 │     
+ 22 │ ╭─▶ position "clmm_lp" {
+ 23 │ │     chain            = "base"
+ 24 │ │     protocol         = "aerodrome_slipstream"
+ 25 │ │     receipt_standard = "erc721_nft"
+ 26 │ │     receipt_asset    = asset.aero_nft
+ 27 │ ├─▶ }
+    · ╰──── non-fungible `Erc721Nft` receipt declared here
+ 28 │     
+ 29 │     position "pendle_wrap" {
+ 30 │       parent           = position.clmm_lp
+    ·                          ────────┬───────
+    ·                                  ╰── pendle_v4 requires fungible ERC-20 shares (cannot accept Erc721Nft)
+ 31 │       chain            = "base"
+    ╰────
+  help: wrap concentrated-liquidity ERC-721 positions through a verified fungible ERC-20 wrapper (e.g., `beefy_clm`)
+        or use an ERC-20 AMM LP (e.g., `aerodrome_v2`) before entering Pendle SY

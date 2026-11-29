@@ -1,0 +1,116 @@
+name: Docs — Vocs Static Site, Rustdoc & GitHub Pages
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DOCS_BASE_PATH: /hcl-position-manager
+  DOCS_SITE_ORIGIN: https://somehowchris.github.io
+
+jobs:
+  build:
+    name: Build Vocs Static Docs, Rustdoc & Agent Endpoints
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/docs/package-lock.json
+
+      - name: Install Docs Dependencies (npm ci)
+        run: npm --prefix apps/docs ci
+
+      - name: Audit Docs Dependencies (0 High/Critical CVEs)
+        run: npm --prefix apps/docs audit --audit-level=high
+
+      - name: Stage 1 — Zero-Drift Docs, HCL Compile & Hygiene Check
+        run: cargo run --locked -p xtask -- docs check
+
+      - name: Stage 2 — Build Vocs Full-Static Site & Audit Agent Markdown
+        run: |
+          npm --prefix apps/docs run build
+          npm --prefix apps/docs run audit-md
+
+      - name: Stage 3 — Assemble Stable Rustdoc, Root .md Mirrors & llms*.txt
+        run: |
+          cargo run --locked -p xtask -- docs assemble \
+            --base-path "${DOCS_BASE_PATH}" \
+            --site-origin "${DOCS_SITE_ORIGIN}"
+
+      - name: Smoke-Test Assembled Static Artifact
+        run: |
+          set -euo pipefail
+          PUB="apps/docs/docs/dist/public"
+          for f in \
+            index.html \
+            index.md \
+            llms.txt \
+            llms-cli.txt \
+            llms-hcl.txt \
+            llms-protocols.txt \
+            llms-crates.txt \
+            llms-full.txt \
+            docs-manifest.json \
+            .nojekyll \
+            guides/getting-started.md \
+            guides/cli.md \
+            guides/web-ui.md \
+            guides/custom-protocol.md \
+            guides/remote-hcl.md \
+            guides/rust-sdk.md \
+            guides/agents.md \
+            data/openapi.json \
+            data/commands.json \
+            data/crates-index.json \
+            schemas/hcl.schema.json \
+            schemas/diagnostics.json \
+            schemas/protocols-catalog.json \
+            schemas/contracts-manifest.json \
+            rustdoc/index.html \
+            rustdoc/hpm_kernel/index.html; do
+            test -s "${PUB}/${f}" || { echo "MISSING OR EMPTY: ${PUB}/${f}" >&2; exit 1; }
+          done
+          test -s "${PUB}/api/index.html" || test -s "${PUB}/api.html" || { echo "MISSING /api HTML" >&2; exit 1; }
+          if grep -rn '\[!include' "${PUB}/llms-full.txt" "${PUB}/guides/" "${PUB}/reference/" 2>/dev/null; then
+            echo "ERROR: Unexpanded [!include directive found in assembled Markdown or HTML!" >&2
+            exit 1
+          fi
+          echo "Docs smoke test PASS (all HTML, .md, llms*.txt, JSON, OpenAPI, and rustdoc endpoints verified)."
+
+      - name: Upload GitHub Pages Artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: apps/docs/docs/dist/public
+
+  deploy:
+    name: Deploy to GitHub Pages
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v6
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

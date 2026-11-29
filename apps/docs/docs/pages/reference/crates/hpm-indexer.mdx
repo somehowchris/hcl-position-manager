@@ -1,0 +1,37 @@
+---
+title: hpm-indexer
+description: Public API summary, workspace dependencies, and Rustdoc entrypoint for hpm-indexer.
+---
+
+import { RustdocLink } from '../../../../src/components/RustdocLink'
+
+# `hpm-indexer`
+
+Strictly RPC-only EVM pool state hydration, incremental reorg-safe delta sync, and generalized arbitrary-wallet historical reconstruction engine.
+
+- **Version:** `0.1.0`
+- **First-party `pub trait`s:** `0` (strict zero-`dyn`)
+- **Public API items:** `33` structs · `15` enums · `13` functions · `6` constants
+- **Rustdoc API:** <RustdocLink crate="hpm_indexer">Open `hpm-indexer` in Rustdoc →</RustdocLink>
+
+## Workspace Dependencies
+
+- [`hpm-accounting`](/reference/crates/hpm-accounting)
+- [`hpm-domain`](/reference/crates/hpm-domain)
+- [`hpm-kernel`](/reference/crates/hpm-kernel)
+- [`hpm-pool-state`](/reference/crates/hpm-pool-state)
+- [`hpm-protocols`](/reference/crates/hpm-protocols)
+- [`hpm-registry`](/reference/crates/hpm-registry)
+- [`hpm-rpc`](/reference/crates/hpm-rpc)
+
+## Key Public Structs
+
+`AeroV2AuxDelta` · `AssetBasePrice` · `BalancerAuxDelta` · `CachedHeaderRecord` · `CachedTimestampBracket` · `CanonicalPricingReport` · `ClmmPositionObservation` · `ClmmTickNetAuxDelta` · `CurveNgAuxDelta` · `DeltaSyncConfig` · `DeltaSyncEngine` · `DeltaSyncReport` · `DiscoveredInteraction` · `DiscoveredPosition` · `Erc4626AuxDelta` · `ExternalCashflowRecord` · `HistoricalBalanceEntry` · `HistoricalPricingTable` · `HydrationConfig` · `HydrationReport` · `IndexerStore` · `LendingAccountObservation` · `PendleAuxDelta` · `RejectedPoolRecord`
+
+## Key Public Enums
+
+`BalancerVaultBinding` · `BytecodeCheckPolicy` · `CacheOrigin` · `CanonicalOraclePricingMode` · `CashflowDirection` · `CheckpointCacheMode` · `CheckpointCadence` · `DiscoveredPositionKind` · `HistoricalPriceFallbackPolicy` · `HubTokenClass` · `IndexerError` · `InteractionDirection` · `PoolSeed` · `PositionActivityStatus` · `TickHydrationMode`
+
+## Key Public Functions
+
+`bracket_archive_block_range` · `canonical_oracle_token_specs` · `classify_archive_error` · `compute_univ4_pool_id` · `delta_sync_topic0s` · `discover_wallet_positions` · `fetch_canonical_block_pricing` · `hydrate_latest_pool_snapshot` · `hydrate_pool_snapshot` · `reconstruct_wallet_history` · `resolve_block_by_timestamp_cached` · `resolve_checkpoint_schedule` · `validate_history_bounds`

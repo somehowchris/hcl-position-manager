@@ -1,0 +1,34 @@
+---
+title: hpm-routing
+description: Public API summary, workspace dependencies, and Rustdoc entrypoint for hpm-routing.
+---
+
+import { RustdocLink } from '../../../../src/components/RustdocLink'
+
+# `hpm-routing`
+
+Pure deterministic RPC-free convex CFMM multi-hop gas-aware swap optimizer combining Stage-0 `CoW` netting, Roaring+CSR subgraph pruning, `clarabel` conic relaxation, fixed-gas active-set pruning, and exact `U256` sequential replay.
+
+- **Version:** `0.1.0`
+- **First-party `pub trait`s:** `0` (strict zero-`dyn`)
+- **Public API items:** `29` structs · `6` enums · `47` functions · `13` constants
+- **Rustdoc API:** <RustdocLink crate="hpm_routing">Open `hpm-routing` in Rustdoc →</RustdocLink>
+
+## Workspace Dependencies
+
+- [`hpm-domain`](/reference/crates/hpm-domain)
+- [`hpm-kernel`](/reference/crates/hpm-kernel)
+- [`hpm-pool-state`](/reference/crates/hpm-pool-state)
+- [`hpm-protocols`](/reference/crates/hpm-protocols)
+
+## Key Public Structs
+
+`ActiveSetSearchOutput` · `CandidatePath` · `CandidateSubgraph` · `ContinuousSplitCandidate` · `ConvexRouter` · `CowNettingOutcome` · `CowNettingRecord` · `EvaluatedActiveSet` · `ExactSwapOutput` · `ExternalQuoteComparison` · `ExternalQuoteSubmission` · `GasContext` · `NetExternalTrade` · `PathHop` · `PoolStateOverlay` · `PositionAllocation` · `ProtocolMask` · `ReplayedHop` · `ReplayedPath` · `RouteCandidate` · `RoutePlan` · `RouteRequest` · `RoutingResult` · `RoutingScratchpad`
+
+## Key Public Enums
+
+`ConvexBackendUsed` · `ExternalQuoteOptIn` · `RevmVerificationState` · `RoutingError` · `SwapDirection` · `SwapRouter`
+
+## Key Public Functions
+
+`aerov2_swap_exact_in` · `allocate_proceeds_to_demands` · `apply_slippage_floor` · `balancer_swap_exact_in` · `clmm_hydrated_max_in` · `clmm_sqrt_ratio_at_tick` · `clmm_swap_exact_in` · `clmm_tick_at_sqrt_ratio` · `compute_discontinuous_gas_cost` · `compute_external_calldata_hash` · `convert_wei_fee_to_token_units_ceil` · `curve_ng_swap_exact_in` · `curve_ramped_a` · `default_protocol_id` · `erc4626_swap_exact_in` · `evaluate_active_set` · `extract_candidate_subgraph` · `f64_fraction_to_weight` · `f64_to_u128_floor` · `fast_pool_depth_score` · `filter_eligible_pools` · `i128_to_f64` · `net_same_token_flows` · `pendle_swap_exact_in`

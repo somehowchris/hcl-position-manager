@@ -32,10 +32,10 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Strict Clippy (Zero Warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Build Rustdoc (Zero Warnings)
+      - name: Build Rustdoc (Zero Warnings & Zero Broken Links)
         env:
-          RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --workspace --no-deps --locked
+          RUSTDOCFLAGS: "-D warnings -D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links"
+        run: cargo doc --workspace --exclude xtask --exclude hpm-fork-proofs --exclude hpm-examples --no-deps --locked
 
   rust-nextest:
     name: Rust Unit & Property Tests (nextest)
@@ -55,6 +55,10 @@ jobs:
           tool: cargo-nextest
       - name: Run Workspace Tests (incl. examples/*.hcl strict check & plan)
         run: cargo nextest run --workspace --locked
+      - name: Run Workspace Doctests (Tier-1 Crate Entrypoints)
+        run: cargo test --doc --workspace --locked
+      - name: Run Compiled Rust SDK Examples (hpm-examples)
+        run: cargo nextest run -p hpm-examples --locked
 
   workspace-invariants:
     name: Xtask & Dependency Stack Invariants
@@ -73,6 +77,8 @@ jobs:
         run: cargo run --locked -p xtask -- verify-protocols
       - name: Enforce Allocation & Clone Budget (BL-112 / ADR-024)
         run: cargo run --locked -p xtask -- alloc-budget --fail-on-regression
+      - name: Verify Zero-Drift Docs, Fenced HCL Compilation & Public Hygiene
+        run: cargo run --locked -p xtask -- docs check
       - name: Verify Deterministic UI Fixtures & OpenAPI 3.1 Schema
         run: |
           set -euo pipefail

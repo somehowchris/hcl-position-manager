@@ -1,0 +1,83 @@
+---
+title: Glacier Ledger Web UI
+description: Complete guide to the Next.js 15 Glacier Ledger ("Firn & Ice") workbench — all 6 real routes, session auth, EIP-1559 signing receipts, and themes.
+---
+
+import { DocsFigure } from '../../../src/components/RustdocLink'
+
+# Glacier Ledger Web UI (`apps/web`)
+
+The **Glacier Ledger ("Firn & Ice")** workbench is a Next.js 15.5 + React 19 browser interface backed by `hpm serve` (`crates/hpm-api`, 18 OpenAPI 3.1 endpoints).
+
+> **Surface Truth:** HPM ships **two** human interfaces today — the `hpm` CLI and this 6-route Glacier Ledger Web UI. **No terminal TUI (`ratatui`/`crossterm`) exists**, and only the 6 routes listed below exist in `apps/web/src/app/`.
+
+## Complete Route Map (6 Live Routes)
+
+| Route | View | Backed By | Purpose |
+| :--- | :--- | :--- | :--- |
+| `/` | **Review Desk** | `GET /v1/review/latest`, `POST /v1/simulate`, `POST /v1/execute` | Hero verdict, Dual Valuation (Solo & Joint unwind reconciliation), Proceeds Bridge, Gap Lens, and fail-closed Sign Rail with real EIP-1559 signing hash. |
+| `/rails` | **Rail Map** | `POST /v1/plan`, `GET /v1/events`, `GET /v1/ws` | Interactive wave/bundle Flow DAG (`Parallel` vs `Sequential` scheduling preview), honest pre-broadcast `simulated` states, and cross-chain async boundary tracking. |
+| `/positions` | **Strata Positions** | `GET /v1/positions` | Hierarchical nested position tree with `↳` look-through deduplication (`FC-09`), proportional composition bars, and exact protocol/gas fee breakdowns. |
+| `/fleet` | **Portfolio Fleet** | `GET /v1/positions` | Multi-wallet fleet overview, fitted exit-gap scatter map (`100 bps` / `250 bps default cap` ticks), risk queue, and filterable ledger rows. |
+| `/analytics/history` | **Historical Analytics** | `POST /v1/analyze` | Pixel-aligned NAV & Exit-Gap shared x-axis charts, cashflow markers, keyboard checkpoint slider, attribution, and tax-lot reconciliation. |
+| `/score` | **Strategy Editor** | `GET /v1/protocols`, `POST /v1/compile`, `POST /v1/plan`, `POST /v1/simulate` | Two-tone HCL2 editor with monotonic revision-guarded Compile / Plan / Simulate actions and stale-on-edit protection. |
+
+## Local & Cluster Setup
+
+```bash
+# 1. Generate a high-entropy session token and start hpm serve
+export HPM_SESSION_TOKEN="$(openssl rand -hex 32)"
+target/debug/hpm serve --bind 127.0.0.1:8787
+
+# 2. Start the Next.js workbench pointed at the local backend
+export HPM_API_URL="http://127.0.0.1:8787"
+npm --prefix apps/web ci
+npm --prefix apps/web run build
+npm --prefix apps/web run start
+```
+
+### Security & Failure Modes
+- **Session Isolation (`X-HPM-Session` + `hpm_sid`):** The Next.js `/api/hpm/*` proxy injects `X-HPM-Session` server-side from `HPM_SESSION_TOKEN` and isolates per-browser sessions via HttpOnly `hpm_sid` cookies.
+- **Fail-Closed Offline (`503`):** When `hpm serve` is unreachable in live mode, the UI renders an explicit offline recovery view with `hpm serve` startup instructions and **never** falls back to synthetic demo payloads.
+- **Explicit Demo Mode (`HPM_DEMO=1`):** Opt-in static demo fixtures require explicitly setting `HPM_DEMO=1`; live execute responses must pass 22 client-side M6 integrity checks (including exact `"live"` source header, fail-closed `access_list`, `uint64`/`uint256` bounds, and `keccak256(0x02 || rlp(...))` EIP-1559 signing-hash verification).
+
+## Hardware-Wallet Signing Receipt & Themes
+
+The sealed Sign Rail computes the exact **EIP-1559 signing hash** in pure TypeScript (`keccak256(0x02 || rlp([...]))`), displays `Chain` derived directly from the hashed `tx.chain_id`, exact 18-decimal ETH values (`1 wei` never truncates to `0.000000 ETH`), `From` / `To` EIP-55 addresses, `Max Total Fee`, `Priority Fee`, and `Calldata` selector + byte length, and separates the BLAKE3 certificate digest for `hpm` CLI comparison.
+
+<DocsFigure
+  src="/images/ui/01c-review-desk-sealed-1440.png"
+  alt="Glacier Ledger Review Desk sealed EIP-1559 signing receipt"
+  caption="Review Desk (/) — Sealed unsigned EIP-1559 signing receipt with decoded transaction fields and hardware-wallet signing hash."
+/>
+
+<DocsFigure
+  src="/images/ui/03b-review-desk-cvd-caution-1440.png"
+  alt="Glacier Ledger Review Desk CVD+ Caution gate"
+  caption="Review Desk (/) — CVD+ theme with Tier-2 Caution digest confirmation gate and shape-redundant status glyphs."
+/>
+
+<DocsFigure
+  src="/images/ui/02-review-desk-dark-1440.png"
+  alt="Glacier Ledger Review Desk dark theme"
+  caption="Review Desk (/) — Basalt dark theme (66/66 OKLCH tokens verified in-gamut with WCAG 2.2 AA/AAA contrast)."
+/>
+
+<DocsFigure
+  src="/images/ui/04-rail-map-1440.png"
+  alt="Glacier Ledger Rail Map execution graph"
+  caption="Rail Map (/rails) — Honest pre-broadcast simulated wave graph with Parallel/Sequential scheduling preview."
+/>
+
+<DocsFigure
+  src="/images/ui/06-ledger-wall-fleet-1440.png"
+  alt="Glacier Ledger Portfolio Fleet view"
+  caption="Portfolio Fleet (/fleet) — Fitted Gap Map scatter plot with 250 bps default cap reference line and filterable ledger rows."
+/>
+
+### Accessibility, Themes & Localization
+- **Themes:** Alabaster Light, Basalt Dark, and **CVD+** (Machado-2009 color-vision-deficiency-safe palette with shape-redundant status glyphs).
+- **Locales:** Full `en-US` and Swiss `de-CH` localization (`"Unsigniert exportieren"`, Swiss apostrophe grouping).
+- **Layout Stability:** Verified `CLS == 0.000000` across all 6 live routes and `0` WCAG 2.2 `axe-core` violations.
+
+See the interactive [HTTP API Reference (`/api`)](/api) for every `hpm serve` endpoint, SSE `/v1/events`, and WebSocket `/v1/ws` payload.
