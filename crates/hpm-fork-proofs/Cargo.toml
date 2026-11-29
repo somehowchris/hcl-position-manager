@@ -35,7 +35,9 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+hpm-bridge.workspace = true
 hpm-indexer.workspace = true
+hpm-protocols.workspace = true
 
 [lints]
 workspace = true

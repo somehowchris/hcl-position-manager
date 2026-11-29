@@ -54,12 +54,14 @@ pub struct RuntimeConfig {
 }
 
 impl RuntimeConfig {
-    /// Constructs a fail-closed [`RuntimeConfig`] for `base_currency`.
+    /// Constructs the canonical fail-closed default [`RiskMandate`] (`MandateMode::Passive`,
+    /// `BorrowAuthority::Forbidden`, `RawCalldataPolicy::Disallowed`,
+    /// `MetamorphicPolicy::RejectSelfDestruct`).
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError::Domain`] if the canonical default risk parameters fail validation.
-    pub fn strict_defaults(base_currency: AssetId) -> Result<Self, RuntimeError> {
+    /// Returns [`RuntimeError::Domain`] if the canonical risk parameters fail validation.
+    pub fn default_mandate() -> Result<RiskMandate, RuntimeError> {
         let mut chains = BTreeSet::new();
         chains.insert(Chain::EthereumMainnet);
         chains.insert(Chain::Base);
@@ -71,7 +73,7 @@ impl RuntimeConfig {
         protocols.insert(ProtocolId::AaveV3);
 
         let health = HealthBand::new(18_000, 2_000, 13_000, BorrowAuthority::Forbidden)?;
-        let mandate = RiskMandate {
+        Ok(RiskMandate {
             name: String::from("hpm-runtime-default"),
             chains,
             protocols,
@@ -81,7 +83,16 @@ impl RuntimeConfig {
             mode: MandateMode::Passive,
             raw_calldata: RawCalldataPolicy::Disallowed,
             metamorphic: MetamorphicPolicy::RejectSelfDestruct,
-        };
+        })
+    }
+
+    /// Constructs a fail-closed [`RuntimeConfig`] for `base_currency`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Domain`] if the canonical default risk parameters fail validation.
+    pub fn strict_defaults(base_currency: AssetId) -> Result<Self, RuntimeError> {
+        let mandate = Self::default_mandate()?;
 
         Ok(Self {
             default_target: ExecutionTarget::Multicall3,

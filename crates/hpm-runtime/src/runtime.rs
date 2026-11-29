@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
+use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256};
 use bytes::Bytes;
 use hpm_accounting::{
@@ -28,12 +29,14 @@ use hpm_accounting::{
 };
 use hpm_bridge::{
     ApprovePostAsyncRequest, ArrivalCheckOutcome, ArrivalScanWindow, ArrivalVerificationRequest,
-    ArrivalVerifier, BoundaryProofEnvelope, CrossChainSagaStore, ReservationCasOutcome,
-    ReservationGrant, SagaRecord, SagaState,
+    ArrivalVerifier, BoundaryProofEnvelope, ConfirmedDestExecutionProof, CrossChainSagaStore,
+    ObservedDestFill, ReservationCasOutcome, ReservationGrant, SagaRecord, SagaState,
+    validate_arrival_request_against_saga as bridge_validate_arrival_request_against_saga,
 };
 use hpm_domain::{
-    AssetId, BundleSimulationRef, Chain, CostBasisMethod, Diagnostic, DualValuation, ExecutionId,
-    ExecutionTarget, HistoricalAnalyticsExport, Known, PlanId, RiskMandate, SimulationCertificate,
+    AssetId, AssetKind, BundleSimulationRef, Chain, CostBasisMethod, Diagnostic, DualValuation,
+    ExecutionId, ExecutionTarget, HistoricalAnalyticsExport, Known, PlanId, RiskMandate,
+    SimulationCertificate, SimulationReport,
 };
 use hpm_exec::{
     BoundaryReservationParams, BoundaryReservationProof, BroadcastAuthorization, BroadcastReceipt,
@@ -55,8 +58,13 @@ use hpm_lowering::{
 };
 use hpm_pool_state::PoolSnapshot;
 use hpm_registry::ContractRegistry;
-use hpm_routing::{ConvexRouter, RouteRequest, RoutingResult};
-use hpm_rpc::{ErpcClient, SnapshotHeader};
+use hpm_routing::{
+    ConvexRouter, ExternalQuoteComparison, ExternalQuoteOptIn, ExternalQuoteSubmission,
+    RouteCandidate, RouteRequest, RoutingError, RoutingResult, VerifiedExternalQuoteReceipt,
+    compare_local_vs_external_quote, compute_external_calldata_hash,
+    convert_wei_fee_to_token_units_ceil,
+};
+use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, SnapshotHeader};
 use hpm_sim::{
     AssetBasePrice, BaseL1FeeConfig, ContractVerificationSpec, ErpcForkDb, ExpectedOutputCheck,
     HealthReading, PostConditionEnforcement, ProtocolHealthProbe, RegistryEnforcement,
@@ -64,6 +72,7 @@ use hpm_sim::{
     TrackedAllowanceQuery, TrackedBalanceQuery,
 };
 use parking_lot::Mutex;
+use url::Url;
 
 use crate::config::RuntimeConfig;
 use crate::error::RuntimeError;
@@ -143,8 +152,8 @@ pub struct SimulationContextInput {
     pub prevrandao: B256,
     /// Base L1 data fee & Jovian operator fee configuration (ignored on Ethereum Mainnet).
     pub base_l1_fee_config: BaseL1FeeConfig,
-    /// Optional governing [`RiskMandate`] override (defaults to `config.mandate`).
-    pub mandate: Option<RiskMandate>,
+    /// Governing operator [`RiskMandate`] passed directly into local REVM simulation (owned, zero clone).
+    pub mandate: RiskMandate,
     /// Optional denominator currency override (defaults to `config.base_currency`).
     pub base_currency: Option<AssetId>,
     /// Optional post-condition guard enforcement override (defaults to `config.postcondition_enforcement`).
@@ -213,14 +222,73 @@ pub struct LowerAndSimulateOutput {
     pub sealed: SealedBundle,
     /// Complete local REVM 42 simulation report, call frames, access list, and receipts.
     pub simulation: SimulationOutput,
-    /// `hpm-accounting` dual valuation (from explicit [`AccountingEvaluationInput`] when supplied,
-    /// otherwise the simulation's canonical [`DualValuation`]).
-    pub dual_valuation: DualValuation,
+    /// Explicit `hpm-accounting` dual valuation when [`AccountingEvaluationInput`] was supplied
+    /// (`None` when the simulation's canonical `report.dual_valuation` is authoritative — avoids
+    /// redundant heap clones; access either via [`Self::dual_valuation`]).
+    pub accounting_dual_valuation: Option<DualValuation>,
     /// Optional deduplicated [`ClaimGraph`] NAV summary (`FC-09`).
     pub nav_summary: Option<DeduplicatedNavSummary>,
     /// Result of [`recompute_plan_output_approval_eligibility`] when `plan_output` was provided
     /// (`false` whenever no external `expected_approval_digest` was supplied!).
     pub approval_eligible: bool,
+}
+
+impl LowerAndSimulateOutput {
+    /// Borrows the authoritative [`DualValuation`] without cloning: returns the explicit
+    /// `hpm-accounting` evaluation when supplied, otherwise `self.simulation.report.dual_valuation`.
+    #[must_use]
+    pub fn dual_valuation(&self) -> &DualValuation {
+        self.accounting_dual_valuation
+            .as_ref()
+            .unwrap_or(&self.simulation.report.dual_valuation)
+    }
+}
+
+/// Request payload for [`HpmRuntime::simulate_and_compare_external_quote`] (`M18` / `SPEC-06 §5.5`).
+///
+/// Runs actual local REVM 42 simulation over the external quote's concrete `(target, calldata)`
+/// pinned at `snapshot_block_hash`, verifies the committed call frame executed those exact bytes,
+/// derives a bound [`VerifiedExternalQuoteReceipt`], and compares apples-to-apples against the
+/// REVM-verified local convex route candidate.
+#[derive(Debug)]
+pub struct ExternalQuoteCompareRequest<'a> {
+    /// Local REVM-verified Stage-5 route candidate (`RevmVerificationState::Verified`).
+    pub local_candidate: &'a RouteCandidate,
+    /// External provider quote submission (informational quote + pinned `(target, calldata_hash)`).
+    pub external_submission: &'a ExternalQuoteSubmission,
+    /// Exact external swap router calldata bytes whose `keccak256` must equal
+    /// `external_submission.calldata_hash`.
+    pub external_calldata: &'a [u8],
+    /// Concrete lowering request wrapping the external swap execution pinned at
+    /// `external_submission.snapshot_block_hash`.
+    pub external_lowering_request: &'a LoweringRequest,
+    /// Optional lowering policy override.
+    pub lowering_policy: Option<&'a LoweringPolicy>,
+    /// Local REVM 42 state backend pinned at `external_submission.snapshot_block_hash`.
+    pub backend: SimBackendDb,
+    /// Local REVM 42 simulation context pinned at `external_submission.snapshot_block_hash`.
+    pub sim_context: SimulationContextInput,
+    /// Recipient address whose REVM `token_out` balance delta measures `revm_amount_out`.
+    pub recipient: Address,
+    /// Pinned [`PoolSnapshot`] used for fail-closed Stage-3 dimensional gas conversion
+    /// (`convert_wei_fee_to_token_units_ceil`).
+    pub pool_snapshot: &'a PoolSnapshot,
+    /// Explicit operator opt-in (`ExternalQuoteOptIn::AllowedOneInchV6` required; `Disabled`
+    /// fails closed with `E4021`).
+    pub opt_in: ExternalQuoteOptIn,
+    /// Current wall-clock Unix timestamp in seconds.
+    pub now_unix_secs: u64,
+}
+
+/// Complete REVM-bound Stage-5 external quote comparison output (`M18`).
+#[derive(Clone, Debug)]
+pub struct ExternalQuoteCompareOutput {
+    /// Stage-5 apples-to-apples winner selection comparing local convex vs external REVM net output.
+    pub comparison: ExternalQuoteComparison,
+    /// Bound local REVM 42 verification receipt proving `(target, calldata_hash, snapshot_block_hash)`.
+    pub receipt: VerifiedExternalQuoteReceipt,
+    /// Full local REVM 42 simulation output for the external quote transaction.
+    pub simulation: LowerAndSimulateOutput,
 }
 
 /// Explicit caller-supplied approval authorization passed to [`HpmRuntime::execute_approved`].
@@ -254,16 +322,23 @@ pub enum ExecutionSigningInput<'a> {
 }
 
 /// Request payload for [`HpmRuntime::execute_approved`].
+///
+/// For Wave 1+ bundles (`bundle.wave >= 1 || !bundle.required_boundaries.is_empty()`),
+/// [`HpmRuntime::execute_approved`] NEVER accepts detached caller-supplied boundary proofs: it
+/// reads live `PostAsyncApproved` records directly from [`CrossChainSagaStore`] and checks the
+/// bundle's actual destination spend debit derived from `bundle` + `simulation_report` (`B1`).
 #[derive(Debug)]
 pub struct ExecuteApprovedRequest<'a> {
     /// Concrete lowered bundle to verify byte-for-byte and broadcast.
     pub bundle: &'a LoweredBundle,
     /// Concrete REVM [`SimulationCertificate`] (`None` is rejected fail-closed!).
     pub certificate: Option<&'a SimulationCertificate>,
+    /// Certified REVM [`SimulationReport`] corresponding to `certificate` (mandatory for Wave 1+
+    /// bundles so `execute_approved` verifies actual destination asset spend debit against live
+    /// `CrossChainSagaStore` approvals, `B1`).
+    pub simulation_report: Option<&'a SimulationReport>,
     /// Explicit caller-supplied approval grant (`expected_approval_digest` + `now_unix_secs`).
     pub grant: ApprovalGrant,
-    /// Verified upstream cross-chain [`BoundaryProofEnvelope`]s (mandatory for Wave 1+!).
-    pub boundary_envelopes: &'a [BoundaryProofEnvelope],
     /// Isolated `hpm-exec` signer or externally signed raw EIP-2718 bytes.
     pub signing: ExecutionSigningInput<'a>,
 }
@@ -321,7 +396,8 @@ pub struct AdvanceSagaRequest<'a> {
 /// Closed state-progression outcome emitted by [`HpmRuntime::advance_cross_chain_saga`].
 #[expect(
     clippy::exhaustive_enums,
-    reason = "closed cross-chain saga advancement ontology enforcing FC-07 post-async re-simulation"
+    clippy::large_enum_variant,
+    reason = "closed cold-path cross-chain saga advancement ontology enforcing FC-07 post-async re-simulation"
 )]
 #[derive(Clone, Debug)]
 pub enum SagaAdvanceOutcome {
@@ -433,6 +509,7 @@ pub struct HpmRuntime {
     config: RuntimeConfig,
     registry: Arc<ContractRegistry>,
     erpc: Option<Arc<ErpcClient>>,
+    fork_erpc: Option<Arc<ErpcClient>>,
     indexer_store: Option<Arc<IndexerStore>>,
     saga_store: Option<Arc<CrossChainSagaStore>>,
     broadcaster: Option<Arc<Broadcaster>>,
@@ -444,6 +521,7 @@ impl fmt::Debug for HpmRuntime {
         f.debug_struct("HpmRuntime")
             .field("config", &self.config)
             .field("has_erpc", &self.erpc.is_some())
+            .field("has_fork_erpc", &self.fork_erpc.is_some())
             .field("has_indexer_store", &self.indexer_store.is_some())
             .field("has_saga_store", &self.saga_store.is_some())
             .field("has_broadcaster", &self.broadcaster.is_some())
@@ -459,6 +537,7 @@ impl HpmRuntime {
             config,
             registry,
             erpc: None,
+            fork_erpc: None,
             indexer_store: None,
             saga_store: None,
             broadcaster: None,
@@ -470,6 +549,14 @@ impl HpmRuntime {
     #[must_use]
     pub fn with_erpc(mut self, erpc: Arc<ErpcClient>) -> Self {
         self.erpc = Some(erpc);
+        self
+    }
+
+    /// Attaches an independent dedicated [`ErpcClient`] pool for `ErpcForkDb`'s OS-thread Tokio
+    /// runtime so live REVM fork DBs reuse a single isolated HTTP client without cloning config.
+    #[must_use]
+    pub fn with_fork_erpc(mut self, fork_erpc: Arc<ErpcClient>) -> Self {
+        self.fork_erpc = Some(fork_erpc);
         self
     }
 
@@ -538,14 +625,44 @@ impl HpmRuntime {
     /// Returns [`RuntimeError::MissingComponent`] if `erpc` is not attached, or
     /// [`RuntimeError::Sim`] if spawning the fork DB bridge fails.
     pub fn build_live_fork_db(&self, header: SnapshotHeader) -> Result<SimBackendDb, RuntimeError> {
-        let erpc = self
-            .erpc
-            .as_deref()
-            .ok_or(RuntimeError::MissingComponent("erpc"))?;
-        // Build a dedicated `ErpcClient` so `ErpcForkDb`'s OS-thread Tokio runtime owns an
-        // independent `reqwest` HTTP connection pool and can NEVER deadlock against a caller's
-        // single-threaded Tokio reactor (`SPEC-03 §2.2`).
-        let dedicated_erpc = Arc::new(ErpcClient::new(hpm_rpc::ErpcConfig::clone(erpc.config()))?);
+        let dedicated_erpc = if let Some(ref fork_erpc) = self.fork_erpc {
+            Arc::clone(fork_erpc)
+        } else {
+            let erpc = self
+                .erpc
+                .as_deref()
+                .ok_or(RuntimeError::MissingComponent("erpc"))?;
+            // Build a single-chain dedicated `ErpcClient` for `header.chain` so `ErpcForkDb`'s
+            // OS-thread Tokio runtime owns an independent `reqwest` HTTP pool (`SPEC-03 §2.2`).
+            let cfg = erpc.config();
+            let raw_url =
+                cfg.endpoints()
+                    .get(&header.chain)
+                    .ok_or(RuntimeError::InvalidRequest(Cow::Borrowed(
+                        "no configured eRPC endpoint for requested fork header chain",
+                    )))?;
+            let parsed_url = Url::parse(raw_url.as_str()).map_err(|_| {
+                RuntimeError::InvalidRequest(Cow::Borrowed(
+                    "failed parsing configured eRPC endpoint URL for fork DB",
+                ))
+            })?;
+            let mut single_endpoint = BTreeMap::new();
+            single_endpoint.insert(header.chain, parsed_url);
+            let policy = match cfg.policy() {
+                ErpcEndpointPolicy::LoopbackOrClusterInternal => {
+                    ErpcEndpointPolicy::LoopbackOrClusterInternal
+                }
+                ErpcEndpointPolicy::AllowlistedHosts(hosts) => {
+                    let mut owned = BTreeSet::new();
+                    for host in hosts {
+                        owned.insert(String::from(host.as_str()));
+                    }
+                    ErpcEndpointPolicy::AllowlistedHosts(owned)
+                }
+            };
+            let single_cfg = ErpcConfig::from_endpoints(single_endpoint, policy, cfg.path_mode())?;
+            Arc::new(ErpcClient::new(single_cfg)?)
+        };
         let fork_db = ErpcForkDb::new(dedicated_erpc, header, BTreeMap::new())?;
         Ok(SimBackendDb::ErpcFork(fork_db))
     }
@@ -684,9 +801,7 @@ impl HpmRuntime {
 
         let sim_ctx = req.sim_context;
         let base_currency = sim_ctx.base_currency.unwrap_or(self.config.base_currency);
-        let mandate = sim_ctx
-            .mandate
-            .unwrap_or_else(|| RiskMandate::clone(&self.config.mandate));
+        let mandate = sim_ctx.mandate;
         let postcondition_enforcement = sim_ctx
             .postcondition_enforcement
             .unwrap_or(self.config.postcondition_enforcement);
@@ -728,7 +843,7 @@ impl HpmRuntime {
 
         let simulation = Simulator::new(req.backend).simulate_bundle(&sealed.bundle, &sim_req)?;
 
-        let (dual_valuation, nav_summary) = match req.accounting {
+        let (accounting_dual_valuation, nav_summary) = match req.accounting {
             Some(acct) => {
                 let dv = compute_dual_valuation(
                     base_currency,
@@ -740,12 +855,9 @@ impl HpmRuntime {
                     Some(graph) => Some(graph.compute_deduplicated_nav()?),
                     None => None,
                 };
-                (dv, nav)
+                (Some(dv), nav)
             }
-            None => (
-                DualValuation::clone(&simulation.report.dual_valuation),
-                None,
-            ),
+            None => (None, None),
         };
 
         let approval_eligible = if let Some(plan_output) = req.plan_output {
@@ -763,9 +875,156 @@ impl HpmRuntime {
         Ok(LowerAndSimulateOutput {
             sealed,
             simulation,
-            dual_valuation,
+            accounting_dual_valuation,
             nav_summary,
             approval_eligible,
+        })
+    }
+
+    /// Simulates an external swap quote's concrete `(target, calldata)` in local REVM 42 against
+    /// the pinned `snapshot_block_hash`, verifies the committed call frame executed those exact
+    /// bytes, constructs a bound [`VerifiedExternalQuoteReceipt`], and compares apples-to-apples
+    /// against `local_candidate` via [`compare_local_vs_external_quote`] (`M18` / `SPEC-06 §5.5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Routing`], [`RuntimeError::Lowering`], [`RuntimeError::Sim`], or
+    /// [`RuntimeError::InvalidRequest`] if external quotes are disabled (`E4021`), calldata or
+    /// snapshot bindings diverge, REVM simulation fails/reverts/omits the external call frame, or
+    /// gas pricing cannot be converted fail-closed.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequentially verifies calldata hash, snapshot pin, REVM call-frame commitment, gas fee conversion, and Stage-5 comparison"
+    )]
+    pub fn simulate_and_compare_external_quote(
+        &self,
+        req: ExternalQuoteCompareRequest<'_>,
+    ) -> Result<ExternalQuoteCompareOutput, RuntimeError> {
+        if req.opt_in != ExternalQuoteOptIn::AllowedOneInchV6 {
+            let _ = compare_local_vs_external_quote(
+                req.local_candidate,
+                req.external_submission,
+                None,
+                req.opt_in,
+            )?;
+        }
+        if req.external_calldata.is_empty() {
+            return Err(RuntimeError::Routing(
+                RoutingError::ExternalQuoteUnverified("external quote calldata must be non-empty"),
+            ));
+        }
+        let observed_calldata_hash = compute_external_calldata_hash(req.external_calldata);
+        if observed_calldata_hash != req.external_submission.calldata_hash {
+            return Err(RuntimeError::Routing(
+                RoutingError::ExternalQuoteUnverified(
+                    "external quote calldata keccak256 does not match submission calldata_hash",
+                ),
+            ));
+        }
+        let pinned_hash = req.external_submission.snapshot_block_hash;
+        if pinned_hash.is_zero()
+            || req.sim_context.header.block_hash != pinned_hash
+            || req.external_lowering_request.block_ref.hash != pinned_hash
+            || req.pool_snapshot.header.block_hash.to_b256() != pinned_hash
+        {
+            return Err(RuntimeError::Routing(
+                RoutingError::ExternalQuoteUnverified(
+                    "external quote REVM simulation, lowering block_ref, and PoolSnapshot must match pinned snapshot_block_hash",
+                ),
+            ));
+        }
+
+        let token_out_addr = match req.external_submission.token_out.kind {
+            AssetKind::Native => Address::ZERO,
+            AssetKind::Erc20(addr) => addr,
+        };
+        let out_token_id =
+            req.pool_snapshot
+                .token_id(token_out_addr)
+                .ok_or(RuntimeError::Routing(RoutingError::InvalidSnapshot(
+                    "external quote token_out missing from pinned PoolSnapshot",
+                )))?;
+
+        let simulation = self.lower_and_simulate(LowerAndSimulateRequest {
+            lowering_request: req.external_lowering_request,
+            lowering_policy: req.lowering_policy,
+            backend: req.backend,
+            sim_context: req.sim_context,
+            accounting: None,
+            plan_output: None,
+            expected_approval_digest: None,
+            now_unix_secs: req.now_unix_secs,
+        })?;
+
+        let report = &simulation.simulation.report;
+        let cert = report.certificate.as_ref().ok_or(RuntimeError::Routing(
+            RoutingError::ExternalQuoteUnverified(
+                "external quote REVM simulation did not issue a valid SimulationCertificate",
+            ),
+        ))?;
+        if !report.success || report.risk_alerts.iter().any(|a| a.blocks_approval) {
+            return Err(RuntimeError::Routing(
+                RoutingError::ExternalQuoteUnverified(
+                    "external quote REVM simulation reverted or triggered a blocking safety alert",
+                ),
+            ));
+        }
+
+        let executed_external_call = simulation.simulation.call_frames.iter().any(|frame| {
+            frame.succeeded
+                && frame.committed
+                && frame.target == req.external_submission.target
+                && frame.input.as_ref() == req.external_calldata
+        });
+        if !executed_external_call {
+            return Err(RuntimeError::Routing(
+                RoutingError::ExternalQuoteUnverified(
+                    "REVM call trace did not commit the exact submitted external (target, calldata)",
+                ),
+            ));
+        }
+
+        let revm_amount_out =
+            extract_positive_token_delta(report, req.recipient, req.external_submission.token_out)?;
+        let revm_gas_used = report.gas_breakdown.tx_gas_used;
+        let total_fee_wei = U256::from_str_radix(&report.gas_breakdown.total_native_fee_wei, 10)
+            .map_err(|_| {
+                RuntimeError::Routing(RoutingError::ExternalQuoteUnverified(
+                    "invalid total_fee_wei emitted by REVM gas breakdown",
+                ))
+            })?;
+        let revm_gas_cost_out_token =
+            convert_wei_fee_to_token_units_ceil(req.pool_snapshot, total_fee_wei, out_token_id)?;
+
+        let revm_net_value_base = report
+            .dual_valuation
+            .swap_realizable_base
+            .as_deref()
+            .or(report.dual_valuation.onchain_mark_base.as_deref())
+            .and_then(|s| U256::from_str_radix(s, 10).ok())
+            .unwrap_or(U256::ZERO);
+
+        let receipt = VerifiedExternalQuoteReceipt {
+            target: req.external_submission.target,
+            calldata_hash: observed_calldata_hash,
+            snapshot_block_hash: pinned_hash,
+            simulation_outcome_digest: cert.simulation_outcome_digest,
+            revm_amount_out,
+            revm_gas_used,
+            revm_gas_cost_out_token,
+            revm_net_value_base,
+        };
+        let comparison = compare_local_vs_external_quote(
+            req.local_candidate,
+            req.external_submission,
+            Some(&receipt),
+            req.opt_in,
+        )?;
+
+        Ok(ExternalQuoteCompareOutput {
+            comparison,
+            receipt,
+            simulation,
         })
     }
 
@@ -781,14 +1040,16 @@ impl HpmRuntime {
     }
 
     /// Enforces explicit caller-supplied [`ApprovalGrant`], exact `ExecutionId` byte-identity
-    /// (`FC-01`), and verified cross-chain [`BoundaryProofEnvelope`]s (for Wave 1+, `FC-07`), then
-    /// broadcasts strictly through [`Broadcaster`] (`redb` Journal-Before-Broadcast, zero private
-    /// key handling outside `hpm-exec`).
+    /// (`FC-01`), and live [`CrossChainSagaStore`] boundary verification + actual destination
+    /// bundle spend debit matching (for Wave 1+, `B1` / `FC-07`), then broadcasts strictly
+    /// through [`Broadcaster`] (`redb` Journal-Before-Broadcast + per-tx live-clock expiry check,
+    /// zero private key handling outside `hpm-exec`).
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError::MissingComponent`], [`RuntimeError::ApprovalRejected`], or
-    /// [`RuntimeError::Exec`] on any gate, tampering, expiry, custody, or RPC broadcast failure.
+    /// Returns [`RuntimeError::MissingComponent`], [`RuntimeError::ApprovalRejected`],
+    /// [`RuntimeError::Bridge`], or [`RuntimeError::Exec`] on any gate, tampering, expiry,
+    /// missing live reservation, spend mismatch, custody, or RPC broadcast failure.
     pub async fn execute_approved(
         &self,
         req: ExecuteApprovedRequest<'_>,
@@ -817,12 +1078,20 @@ impl HpmRuntime {
             });
         }
 
-        let boundary_proofs = convert_boundary_envelopes(req.boundary_envelopes)?;
+        let live_now = broadcaster.effective_now_unix_secs(req.grant.now_unix_secs)?;
+        let boundary_proofs = self.resolve_live_boundary_proofs(
+            req.bundle,
+            req.certificate,
+            req.simulation_report,
+            recomputed_exec_id,
+            live_now,
+        )?;
+
         let auth = BroadcastAuthorization {
             bundle: req.bundle,
             certificate: req.certificate,
             expected_approval_digest: req.grant.expected_approval_digest,
-            now_unix_secs: req.grant.now_unix_secs,
+            now_unix_secs: live_now,
             boundary_proofs: &boundary_proofs,
             mode: req.grant.mode,
         };
@@ -838,6 +1107,89 @@ impl HpmRuntime {
             }
         };
         Ok(receipt)
+    }
+
+    fn resolve_live_boundary_proofs(
+        &self,
+        bundle: &LoweredBundle,
+        certificate: Option<&SimulationCertificate>,
+        simulation_report: Option<&SimulationReport>,
+        exec_id: ExecutionId,
+        live_now: u64,
+    ) -> Result<Vec<BoundaryReservationProof>, RuntimeError> {
+        if bundle.wave == 0 && bundle.required_boundaries.is_empty() {
+            return Ok(Vec::new());
+        }
+        if bundle.required_boundaries.is_empty() {
+            return Err(RuntimeError::ApprovalRejected {
+                detail: Cow::Borrowed(
+                    "FC-07: Wave 1+ bundle must declare at least one required async boundary",
+                ),
+            });
+        }
+        let saga_store = self
+            .saga_store
+            .as_deref()
+            .ok_or(RuntimeError::MissingComponent("saga_store"))?;
+        let cert = certificate.ok_or(RuntimeError::ApprovalRejected {
+            detail: Cow::Borrowed(
+                "FC-01/FC-07: Wave 1+ execution requires a concrete SimulationCertificate",
+            ),
+        })?;
+        let report = simulation_report.ok_or(RuntimeError::ApprovalRejected {
+            detail: Cow::Borrowed(
+                "B1/FC-07: Wave 1+ execution requires certified SimulationReport to verify actual bundle spend debit",
+            ),
+        })?;
+        if !report.success
+            || report.certificate.as_ref() != Some(cert)
+            || report.approval_digest != cert.approval_digest
+            || report.block_ref != bundle.block_ref
+            || report.risk_alerts.iter().any(|a| a.blocks_approval)
+        {
+            return Err(RuntimeError::ApprovalRejected {
+                detail: Cow::Borrowed(
+                    "B1/FC-07: SimulationReport does not match certified passing Wave 1+ bundle",
+                ),
+            });
+        }
+
+        let active_sagas = saga_store.list_active_sagas()?;
+        let mut live_envelopes = Vec::with_capacity(bundle.required_boundaries.len());
+        for &boundary_id in &bundle.required_boundaries {
+            let mut matched_saga: Option<&SagaRecord> = None;
+            for saga in &active_sagas {
+                if saga.boundary_id == boundary_id && saga.state == SagaState::PostAsyncApproved {
+                    if matched_saga.is_some() {
+                        return Err(RuntimeError::ApprovalRejected {
+                            detail: Cow::Borrowed(
+                                "B1/FC-07: multiple live PostAsyncApproved sagas found for required boundary",
+                            ),
+                        });
+                    }
+                    matched_saga = Some(saga);
+                }
+            }
+            let saga = matched_saga.ok_or(RuntimeError::ApprovalRejected {
+                detail: Cow::Borrowed(
+                    "B1/FC-07: no live PostAsyncApproved saga in CrossChainSagaStore for required boundary",
+                ),
+            })?;
+            let actual_spend = derive_actual_bundle_spend(
+                bundle,
+                report,
+                saga.expected_dst_asset,
+                saga.recipient,
+            )?;
+            let live_env = saga_store.verify_live_post_async_boundary(
+                boundary_id,
+                exec_id,
+                actual_spend,
+                live_now,
+            )?;
+            live_envelopes.push(live_env);
+        }
+        convert_boundary_envelopes(&live_envelopes)
     }
 
     /// Reconciles a durable journal entry against live canonical chain state via
@@ -907,7 +1259,7 @@ impl HpmRuntime {
             return Ok(SagaAdvanceOutcome::UnchangedTerminal { saga });
         }
 
-        validate_arrival_request_against_saga(&req.arrival_request, &saga)?;
+        bridge_validate_arrival_request_against_saga(&req.arrival_request, &saga)?;
 
         let verifier = ArrivalVerifier::new(erpc);
 
@@ -936,6 +1288,9 @@ impl HpmRuntime {
                 self.handle_pending_arrival(saga_store, saga, req.now_unix_secs)
             }
             ArrivalCheckOutcome::ObservedUnfinalized {
+                source_bridge_id,
+                dst_asset,
+                dst_emitter,
                 dst_block_hash,
                 dst_block_number,
                 receipt_key,
@@ -948,10 +1303,15 @@ impl HpmRuntime {
                 } else {
                     saga_store.record_dest_fill_observed(
                         req.saga_id,
-                        receipt_key,
-                        dst_block_hash,
-                        dst_block_number,
-                        req.now_unix_secs,
+                        ObservedDestFill {
+                            receipt_key,
+                            source_bridge_id,
+                            dst_asset,
+                            dst_emitter,
+                            dst_block_hash,
+                            dst_block_number,
+                            now_unix_secs: req.now_unix_secs,
+                        },
                     )?
                 };
                 Ok(SagaAdvanceOutcome::ObservedUnfinalized {
@@ -1024,31 +1384,115 @@ impl HpmRuntime {
         }
     }
 
-    /// Commits post-async destination settlement in [`CrossChainSagaStore`] after Wave 1+ execution
-    /// succeeds onchain.
+    /// Commits post-async destination settlement in [`CrossChainSagaStore`] ONLY after verifying
+    /// the destination transaction in `self.broadcaster.journal()`, reconciling a canonical
+    /// onchain receipt with `evm_succeeded == true`, and confirming block canonicality via `erpc`
+    /// (`M2`).
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError::MissingComponent`] or [`RuntimeError::Bridge`].
-    pub fn commit_post_async_settlement(
+    /// Returns [`RuntimeError::MissingComponent`], [`RuntimeError::ApprovalRejected`],
+    /// [`RuntimeError::Exec`], [`RuntimeError::Rpc`], or [`RuntimeError::Bridge`] if the journal
+    /// entry is missing, receipt is pending/reverted/reorged, canonical block check fails, or
+    /// saga settlement invariants fail.
+    pub async fn commit_post_async_settlement(
         &self,
         saga_id: B256,
         broadcast_exec_id: ExecutionId,
+        tx_index: u32,
         broadcast_spend_amt: U256,
-        dst_tx_hash: B256,
         now_unix_secs: u64,
     ) -> Result<SagaRecord, RuntimeError> {
         let saga_store = self
             .saga_store
             .as_deref()
             .ok_or(RuntimeError::MissingComponent("saga_store"))?;
-        Ok(saga_store.commit_post_async_settled(
-            saga_id,
+        let broadcaster = self
+            .broadcaster
+            .as_deref()
+            .ok_or(RuntimeError::MissingComponent("broadcaster"))?;
+        let erpc = self
+            .erpc
+            .as_deref()
+            .ok_or(RuntimeError::MissingComponent("erpc"))?;
+
+        let saga = saga_store
+            .load_saga(saga_id)?
+            .ok_or(hpm_bridge::BridgeError::SagaNotFound(saga_id))?;
+
+        let journal_entry = broadcaster
+            .journal()
+            .load_entry(broadcast_exec_id, tx_index)?
+            .ok_or(RuntimeError::ApprovalRejected {
+                detail: Cow::Borrowed(
+                    "M2: destination transaction not found in durable ExecutionJournal",
+                ),
+            })?;
+        if journal_entry.chain != saga.dst_chain {
+            return Err(RuntimeError::ApprovalRejected {
+                detail: Cow::Borrowed(
+                    "M2: journaled destination transaction chain disagrees with saga.dst_chain",
+                ),
+            });
+        }
+
+        let recon = broadcaster
+            .reconcile_journal_entry(broadcast_exec_id, tx_index, now_unix_secs)
+            .await?;
+        let (tx_hash, block_hash, block_number) = match recon {
+            ReconciliationOutcome::Confirmed {
+                tx_hash,
+                block_hash,
+                block_number,
+                evm_succeeded: true,
+            } => (tx_hash, block_hash, block_number),
+            ReconciliationOutcome::Confirmed {
+                evm_succeeded: false,
+                ..
+            } => {
+                return Err(RuntimeError::ApprovalRejected {
+                    detail: Cow::Borrowed(
+                        "M2: destination transaction reverted onchain (status == 0); cannot settle saga",
+                    ),
+                });
+            }
+            _ => {
+                return Err(RuntimeError::ApprovalRejected {
+                    detail: Cow::Borrowed(
+                        "M2: destination transaction has not confirmed canonically; cannot settle saga",
+                    ),
+                });
+            }
+        };
+
+        if journal_entry.raw_tx_digest != tx_hash {
+            return Err(RuntimeError::ApprovalRejected {
+                detail: Cow::Borrowed(
+                    "M2: reconciled receipt tx_hash disagrees with ExecutionJournal raw_tx_digest",
+                ),
+            });
+        }
+
+        let canonical_hdr = erpc
+            .fetch_snapshot_header(saga.dst_chain, BlockNumberOrTag::Number(block_number))
+            .await?;
+        if canonical_hdr.block_hash != block_hash {
+            return Err(RuntimeError::ApprovalRejected {
+                detail: Cow::Borrowed(
+                    "M2: destination receipt block_hash is not canonical at confirmed block_number",
+                ),
+            });
+        }
+
+        let proof = ConfirmedDestExecutionProof::new_verified_succeeded(
             broadcast_exec_id,
             broadcast_spend_amt,
-            dst_tx_hash,
-            now_unix_secs,
-        )?)
+            saga.dst_chain,
+            tx_hash,
+            block_hash,
+            block_number,
+        );
+        Ok(saga_store.commit_post_async_settled(saga_id, &proof, now_unix_secs)?)
     }
 
     /// Executes 100% general arbitrary-wallet RPC-only discovery (`hpm-indexer`), archive
@@ -1381,8 +1825,13 @@ pub fn convert_boundary_envelopes(
             saga_id: env.saga_id,
             receipt_key: env.receipt_key,
             reserved_for_execution_id: env.reserved_for_execution_id,
+            dst_asset: env.dst_asset,
             verified_delivered_amount: env.verified_delivered_amount,
             approved_spend_amount: env.approved_spend_amount,
+            actual_bundle_spend_amount: env.actual_bundle_spend_amount,
+            approval_version: env.approval_version,
+            approval_expires_at_unix_secs: env.approval_expires_at_unix_secs,
+            store_verified_at_unix_secs: env.store_verified_at_unix_secs,
             dst_block_hash: env.dst_block_hash,
             dst_block_number: env.dst_block_number,
         });
@@ -1398,36 +1847,122 @@ pub fn convert_boundary_envelopes(
     Ok(proofs)
 }
 
-fn validate_arrival_request_against_saga(
-    arrival: &ArrivalVerificationRequest,
-    saga: &SagaRecord,
-) -> Result<(), RuntimeError> {
-    if arrival.src_chain != saga.src_chain {
-        return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
-            "arrival_request.src_chain does not match saga.src_chain",
-        )));
+fn extract_positive_token_delta(
+    report: &SimulationReport,
+    account: Address,
+    asset: AssetId,
+) -> Result<U256, RuntimeError> {
+    let delta = report
+        .token_deltas
+        .iter()
+        .find(|d| d.account == account && d.asset == asset)
+        .ok_or(RuntimeError::Routing(
+            RoutingError::ExternalQuoteUnverified(
+                "REVM report missing recipient token_out delta for external quote",
+            ),
+        ))?;
+    let raw = delta.delta_raw_signed.as_str();
+    if raw.starts_with('-') {
+        return Err(RuntimeError::Routing(
+            RoutingError::ExternalQuoteUnverified(
+                "external quote REVM simulation produced negative recipient token_out delta",
+            ),
+        ));
     }
-    if arrival.dst_chain != saga.dst_chain {
-        return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
-            "arrival_request.dst_chain does not match saga.dst_chain",
-        )));
+    let pos = raw.strip_prefix('+').unwrap_or(raw);
+    let parsed = U256::from_str_radix(pos, 10).map_err(|_| {
+        RuntimeError::Routing(RoutingError::ExternalQuoteUnverified(
+            "invalid positive recipient token_out delta in REVM report",
+        ))
+    })?;
+    if parsed.is_zero() {
+        return Err(RuntimeError::Routing(
+            RoutingError::ExternalQuoteUnverified(
+                "external quote REVM simulation produced zero recipient token_out delta",
+            ),
+        ));
     }
-    if arrival.recipient != saga.recipient {
-        return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
-            "arrival_request.recipient does not match saga.recipient",
-        )));
+    Ok(parsed)
+}
+
+fn derive_actual_bundle_spend(
+    bundle: &LoweredBundle,
+    report: &SimulationReport,
+    dst_asset: AssetId,
+    saga_recipient: Address,
+) -> Result<U256, RuntimeError> {
+    match dst_asset.kind {
+        AssetKind::Native => {
+            let mut tx_value_sum = U256::ZERO;
+            for tx in &bundle.transactions {
+                tx_value_sum =
+                    tx_value_sum
+                        .checked_add(tx.value)
+                        .ok_or(RuntimeError::ApprovalRejected {
+                            detail: Cow::Borrowed(
+                                "B1: Wave 1+ native transaction value sum overflowed U256",
+                            ),
+                        })?;
+            }
+            let gas_fee_wei = U256::from_str_radix(&report.gas_breakdown.total_native_fee_wei, 10)
+                .map_err(|_| RuntimeError::ApprovalRejected {
+                    detail: Cow::Borrowed("B1: invalid total_fee_wei in SimulationReport"),
+                })?;
+            let sim_debit =
+                negative_token_debit(report, bundle.sender, dst_asset)?.saturating_sub(gas_fee_wei);
+            let actual = tx_value_sum.max(sim_debit);
+            if actual.is_zero() {
+                return Err(RuntimeError::ApprovalRejected {
+                    detail: Cow::Borrowed(
+                        "B1: Wave 1+ bundle has zero verified native destination spend debit",
+                    ),
+                });
+            }
+            Ok(actual)
+        }
+        AssetKind::Erc20(_) => {
+            let sender_debit = negative_token_debit(report, bundle.sender, dst_asset)?;
+            let recipient_debit = if saga_recipient == bundle.sender {
+                U256::ZERO
+            } else {
+                negative_token_debit(report, saga_recipient, dst_asset)?
+            };
+            let actual = sender_debit.checked_add(recipient_debit).ok_or(
+                RuntimeError::ApprovalRejected {
+                    detail: Cow::Borrowed("B1: Wave 1+ ERC-20 spend debit sum overflowed U256"),
+                },
+            )?;
+            if actual.is_zero() {
+                return Err(RuntimeError::ApprovalRejected {
+                    detail: Cow::Borrowed(
+                        "B1: Wave 1+ bundle has zero verified ERC-20 destination spend debit in REVM SimulationReport",
+                    ),
+                });
+            }
+            Ok(actual)
+        }
     }
-    if arrival.probe.protocol() != saga.protocol {
-        return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
-            "arrival_request.probe protocol does not match saga.protocol",
-        )));
-    }
-    if arrival.min_amount_out < saga.min_amount_out {
-        return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
-            "arrival_request.min_amount_out is below saga.min_amount_out",
-        )));
-    }
-    Ok(())
+}
+
+fn negative_token_debit(
+    report: &SimulationReport,
+    account: Address,
+    asset: AssetId,
+) -> Result<U256, RuntimeError> {
+    let Some(delta) = report
+        .token_deltas
+        .iter()
+        .find(|d| d.account == account && d.asset == asset)
+    else {
+        return Ok(U256::ZERO);
+    };
+    let raw = delta.delta_raw_signed.as_str();
+    let Some(neg) = raw.strip_prefix('-') else {
+        return Ok(U256::ZERO);
+    };
+    U256::from_str_radix(neg, 10).map_err(|_| RuntimeError::ApprovalRejected {
+        detail: Cow::Borrowed("B1: invalid negative token_delta in SimulationReport"),
+    })
 }
 
 fn build_reservation_grant_from_saga(saga: &SagaRecord) -> Result<ReservationGrant, RuntimeError> {

@@ -15,6 +15,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use alloy_consensus::TxEip1559;
@@ -30,8 +31,8 @@ use hpm_domain::{
     MetamorphicPolicy, ProtocolId, RawCalldataPolicy, RiskMandate,
 };
 use hpm_exec::{
-    Broadcaster, ExecutionJournal, ExecutionMode, ExecutionSigner, LocalPrivateKeySigner,
-    ReconciliationOutcome, sign_eoa_tx_to_raw_rlp,
+    BroadcastClock, Broadcaster, ExecutionJournal, ExecutionMode, ExecutionSigner,
+    LocalPrivateKeySigner, ReconciliationOutcome, sign_eoa_tx_to_raw_rlp,
 };
 use hpm_execution_ir::{SealedCodePin, SealedProxyExpectation};
 use hpm_lowering::{
@@ -199,7 +200,13 @@ pub struct LiveForkProofReport {
     pub wrap_tx_hash: B256,
     /// Confirmed block number of the guarded WETH9 wrap bundle.
     pub confirmed_block_number: u64,
-    /// Wrapped WETH balance confirmed on-chain (`== REVM predicted WETH balance`, 0-wei parity).
+    /// Native ETH balance predicted by local REVM `token_deltas` (including gas & Base L1 DA fees).
+    pub revm_post_eth: U256,
+    /// Actual native ETH balance confirmed on-chain (`== revm_post_eth`, 0-wei parity).
+    pub anvil_post_eth: U256,
+    /// Wrapped WETH balance predicted by local REVM `token_deltas`.
+    pub revm_post_weth: U256,
+    /// Wrapped WETH balance confirmed on-chain (`== revm_post_weth`, 0-wei parity).
     pub post_weth_balance: U256,
     /// Gas used in local REVM simulation (`== on-chain receipt gas_used`).
     pub revm_gas_used: u64,
@@ -233,6 +240,7 @@ impl Drop for AnvilChildGuard {
 pub struct EphemeralAnvilHarness {
     _child: AnvilChildGuard,
     chain: Chain,
+    pinned_clock_secs: Option<u64>,
     rpc_url: Url,
     erpc: Arc<ErpcClient>,
     raw_rpc: RpcClient,
@@ -335,6 +343,11 @@ impl EphemeralAnvilHarness {
         let harness = Self {
             _child: guard,
             chain: cfg.chain,
+            pinned_clock_secs: if cfg.fork_url.is_none() {
+                cfg.initial_timestamp
+            } else {
+                None
+            },
             rpc_url,
             erpc,
             raw_rpc,
@@ -687,10 +700,19 @@ impl EphemeralAnvilHarness {
             SafeErc20ReturnPolicy::RecordManifestForPostVerification;
 
         let journal = ExecutionJournal::open(journal_path)?;
-        let broadcaster = Arc::new(Broadcaster::new(self.build_erpc_client()?, journal)?);
+        let broadcaster = match self.pinned_clock_secs {
+            Some(ts) => Arc::new(Broadcaster::with_clock(
+                self.build_erpc_client()?,
+                journal,
+                BroadcastClock::Deterministic(Arc::new(AtomicU64::new(ts))),
+            )?),
+            None => Arc::new(Broadcaster::new(self.build_erpc_client()?, journal)?),
+        };
+        let fork_erpc = Arc::new(self.build_erpc_client()?);
 
         Ok(HpmRuntime::new(config, registry)
             .with_erpc(self.erpc())
+            .with_fork_erpc(fork_erpc)
             .with_broadcaster(broadcaster))
     }
 
@@ -837,6 +859,13 @@ pub async fn run_live_rpc_fork_proof(
         .await?;
 
     let pre_header = harness.latest_header().await?;
+    let pre_native_balance = harness
+        .erpc()
+        .get_balance_pinned(&pre_header, user_eoa)
+        .await?;
+    let pre_weth_balance = harness
+        .query_erc20_balance(&pre_header, weth_address, user_eoa)
+        .await?;
     let weth_code = harness
         .erpc()
         .get_code_pinned_uncached(&pre_header, weth_address)
@@ -975,10 +1004,9 @@ pub async fn run_live_rpc_fork_proof(
     allowed_recipients.insert(user_eoa);
 
     let fork_db = runtime.build_live_fork_db(pre_header)?;
-    let l1_cfg = match chain {
-        Chain::EthereumMainnet => BaseL1FeeConfig::LoadFromPredeploy,
-        _ => zero_l1_fee_base_config(pre_header.block_number.saturating_add(1)),
-    };
+    // Load live L1Block predeploy slots directly from the forked chain (including real Base Fjord
+    // L1 DA + Jovian operator fees on live Base forks — NEVER zeroed!).
+    let l1_cfg = BaseL1FeeConfig::LoadFromPredeploy;
 
     let sim_out = runtime.lower_and_simulate(LowerAndSimulateRequest {
         lowering_request: &lowering_req,
@@ -998,7 +1026,7 @@ pub async fn run_live_rpc_fork_proof(
                 .filter(|p| !p.is_zero())
                 .unwrap_or_else(|| B256::repeat_byte(0x42)),
             base_l1_fee_config: l1_cfg,
-            mandate: None,
+            mandate: build_authorised_proof_mandate(chain)?,
             base_currency: Some(base_currency),
             postcondition_enforcement: Some(PostConditionEnforcement::MandatoryForStateChanging),
             registry_enforcement: Some(RegistryEnforcement::RequireManifestForCertification),
@@ -1042,13 +1070,13 @@ pub async fn run_live_rpc_fork_proof(
         .execute_approved(ExecuteApprovedRequest {
             bundle: &sim_out.sealed.bundle,
             certificate: Some(cert),
+            simulation_report: Some(&sim_out.simulation.report),
             grant: ApprovalGrant {
                 execution_id: sim_out.sealed.execution_id,
                 expected_approval_digest: sim_out.simulation.report.approval_digest,
                 now_unix_secs: pre_header.timestamp.saturating_add(2),
                 mode: ExecutionMode::LiveBroadcast,
             },
-            boundary_envelopes: &[],
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await?;
@@ -1090,13 +1118,41 @@ pub async fn run_live_rpc_fork_proof(
     };
 
     let post_header = harness.latest_header().await?;
+    let anvil_post_eth = harness
+        .erpc()
+        .get_balance_pinned(&post_header, user_eoa)
+        .await?;
     let post_weth = harness
         .query_erc20_balance(&post_header, weth_address, user_eoa)
         .await?;
-    if post_weth != wrap_amount_wei {
+    let revm_native_post =
+        apply_revm_token_delta(&sim_out, pre_native_balance, user_eoa, base_currency)?;
+    let revm_weth_post = apply_revm_token_delta(
+        &sim_out,
+        pre_weth_balance,
+        user_eoa,
+        AssetId::erc20(chain, weth_address),
+    )?;
+    if anvil_post_eth != revm_native_post {
         return Err(ForkProofError::AssertionFailed {
             detail: format!(
-                "live fork WETH9 balance parity mismatch: expected {wrap_amount_wei}, actual {post_weth}"
+                "live fork native ETH 0-wei parity mismatch: anvil={anvil_post_eth}, revm={revm_native_post}"
+            ),
+        });
+    }
+    if post_weth != revm_weth_post || post_weth != wrap_amount_wei {
+        return Err(ForkProofError::AssertionFailed {
+            detail: format!(
+                "live fork WETH9 0-wei parity mismatch: anvil={post_weth}, revm={revm_weth_post}, expected={wrap_amount_wei}"
+            ),
+        });
+    }
+    let revm_gas_used = sim_out.simulation.report.gas_breakdown.tx_gas_used;
+    if revm_gas_used != receipt.gas_used {
+        return Err(ForkProofError::AssertionFailed {
+            detail: format!(
+                "live fork gas parity mismatch: revm={revm_gas_used}, anvil={}",
+                receipt.gas_used
             ),
         });
     }
@@ -1109,10 +1165,51 @@ pub async fn run_live_rpc_fork_proof(
         weth_address,
         wrap_tx_hash: tx_hash,
         confirmed_block_number,
+        revm_post_eth: revm_native_post,
+        anvil_post_eth,
+        revm_post_weth: revm_weth_post,
         post_weth_balance: post_weth,
-        revm_gas_used: sim_out.simulation.report.gas_breakdown.tx_gas_used,
+        revm_gas_used,
         anvil_gas_used: receipt.gas_used,
     })
+}
+
+fn apply_revm_token_delta(
+    sim_out: &hpm_runtime::LowerAndSimulateOutput,
+    pre_balance: U256,
+    account: Address,
+    asset: AssetId,
+) -> Result<U256, ForkProofError> {
+    let delta = sim_out
+        .simulation
+        .report
+        .token_deltas
+        .iter()
+        .find(|d| d.account == account && d.asset == asset)
+        .ok_or_else(|| ForkProofError::AssertionFailed {
+            detail: format!("REVM report missing token_delta for ({account}, {asset})"),
+        })?;
+    let raw = delta.delta_raw_signed.as_str();
+    if let Some(neg) = raw.strip_prefix('-') {
+        let mag = U256::from_str_radix(neg, 10).map_err(|e| ForkProofError::AssertionFailed {
+            detail: format!("invalid negative REVM delta {raw}: {e}"),
+        })?;
+        pre_balance
+            .checked_sub(mag)
+            .ok_or_else(|| ForkProofError::AssertionFailed {
+                detail: format!("REVM delta {raw} underflows pre_balance {pre_balance}"),
+            })
+    } else {
+        let pos = raw.strip_prefix('+').unwrap_or(raw);
+        let mag = U256::from_str_radix(pos, 10).map_err(|e| ForkProofError::AssertionFailed {
+            detail: format!("invalid positive REVM delta {raw}: {e}"),
+        })?;
+        pre_balance
+            .checked_add(mag)
+            .ok_or_else(|| ForkProofError::AssertionFailed {
+                detail: format!("REVM delta {raw} overflows pre_balance {pre_balance}"),
+            })
+    }
 }
 
 fn reserve_loopback_port() -> Result<u16, ForkProofError> {
