@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 //! Typed SSA Execution IR, arena-backed [`ActionGraph`] with custody/entitlement/resource
 //! effects, [`BackendCapFlags`] bitset, concrete [`LoweredBundle`] envelopes, and strictly
 //! separated canonical `ProgramId` vs. `ExecutionId` BLAKE3 hashing.

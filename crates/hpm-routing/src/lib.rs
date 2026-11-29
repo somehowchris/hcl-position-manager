@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 //! Pure deterministic RPC-free convex CFMM multi-hop gas-aware swap optimizer (`SPEC-06`).
 //!
 //! Strictly enforces the five mathematical & engineering invariants of `SPEC-06 §1`:

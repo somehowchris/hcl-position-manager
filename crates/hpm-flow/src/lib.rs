@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 //! Terraform-style multi-position Flow DAG planner and 5-pass optimizer (`SPEC-02`).
 //!
 //! Zero first-party `dyn`, zero `unsafe`, zero panics/`unwrap`/`expect`/`as` casts, and flat

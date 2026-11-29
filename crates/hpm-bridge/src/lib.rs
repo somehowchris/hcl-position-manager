@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 //! Closed-enum cross-chain bridge adapters (all 9 `SPEC-07` protocols), 100% RPC-only
 //! [`ArrivalVerifier`], and durable ACID `redb` [`CrossChainSagaStore`] with 1:1 parity to
 //! `verification/tla/CrossChainSaga.tla` (`FC-07`).

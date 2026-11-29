@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 //! Top-level zero-`dyn` orchestration runtime gluing `compile -> plan & route -> lower & simulate
 //! -> approve -> execute -> cross-chain saga -> historical wallet analytics`
 //! (`SPEC-02`, `SPEC-03`, `SPEC-07`, `SPEC-08`).

@@ -35,6 +35,61 @@ pub const EXIT_EXECUTION_PARTIAL: u8 = 6;
 /// Invalid CLI flags, missing file/config, or malformed address/hex/timestamp argument.
 pub const EXIT_USAGE_ERROR: u8 = 7;
 
+/// Machine-readable specification of a canonical `hpm` CLI process exit code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExitCodeSpec {
+    /// Numeric process exit code (`0..=7`).
+    pub code: u8,
+    /// Symbolic constant name (e.g., `"EXIT_POLICY_OR_RISK_BLOCK"`).
+    pub name: &'static str,
+    /// Human-readable operational meaning.
+    pub description: &'static str,
+}
+
+/// Canonical `SPEC-09 §3.1` CLI exit code table exported for documentation and tooling.
+pub const EXIT_CODES: &[ExitCodeSpec] = &[
+    ExitCodeSpec {
+        code: EXIT_OK,
+        name: "EXIT_OK",
+        description: "Command completed cleanly.",
+    },
+    ExitCodeSpec {
+        code: EXIT_COMPILE_ERROR,
+        name: "EXIT_COMPILE_ERROR",
+        description: "Stage 1 HCL parse, schema, ABI, type, effect, or codehash error (E0xxx-E4xxx).",
+    },
+    ExitCodeSpec {
+        code: EXIT_POLICY_OR_RISK_BLOCK,
+        name: "EXIT_POLICY_OR_RISK_BLOCK",
+        description: "Risk/policy gate blocked execution (E5xxx: drain cap, codehash drift, unlimited approval, missing approval).",
+    },
+    ExitCodeSpec {
+        code: EXIT_SIMULATION_REVERT,
+        name: "EXIT_SIMULATION_REVERT",
+        description: "Local REVM 42 simulation reverted or post-condition assertion failed.",
+    },
+    ExitCodeSpec {
+        code: EXIT_USER_ABORTED,
+        name: "EXIT_USER_ABORTED",
+        description: "Operator declined confirmation at Pre-Execution Safety Screen or async boundary.",
+    },
+    ExitCodeSpec {
+        code: EXIT_RPC_OR_INDEX_ERROR,
+        name: "EXIT_RPC_OR_INDEX_ERROR",
+        description: "eRPC unreachable, archive block unavailable, banned vendor, or pool index error.",
+    },
+    ExitCodeSpec {
+        code: EXIT_EXECUTION_PARTIAL,
+        name: "EXIT_EXECUTION_PARTIAL",
+        description: "Cross-chain run paused at AsyncBoundary (resumable via `hpm status`).",
+    },
+    ExitCodeSpec {
+        code: EXIT_USAGE_ERROR,
+        name: "EXIT_USAGE_ERROR",
+        description: "Invalid CLI flags, missing file/config, or malformed address/hex/timestamp argument.",
+    },
+];
+
 /// Concrete typed error returned by `hpm` CLI commands.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]

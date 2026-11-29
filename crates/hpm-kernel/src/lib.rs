@@ -14,6 +14,7 @@
 //!   receipt-availability approval gating.
 
 #![no_std]
+#![doc = include_str!("../README.md")]
 #![deny(clippy::arithmetic_side_effects)]
 
 #[cfg(test)]

@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 //! Core domain ontology, closed availability/stage types, diagnostics, risk mandates, and
 //! canonical `schema_version = "1.0.0"` JSON DTOs for HCL Position Manager.
 //!
