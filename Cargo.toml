@@ -77,8 +77,7 @@ alloy-rlp = { version = "0.3.16", default-features = false, features = ["std"] }
 alloy-trie = { version = "0.9.8", default-features = false, features = ["std"] }
 alloy-hardforks = { version = "0.4.9", default-features = false }
 
-# Signer & network crates: alloy-signer-local strictly isolated to crates/hpm-exec (and dev-deps of hpm-fork-proofs)
-alloy-network = { version = "=2.5.0", default-features = false }
+# Signer crates: alloy-signer-local strictly isolated to crates/hpm-exec (and dev-deps of hpm-fork-proofs)
 alloy-signer = { version = "=2.6.1", default-features = false }
 alloy-signer-local = { version = "=2.5.0", default-features = false, features = ["keystore"] }
 
@@ -99,7 +98,6 @@ parking_lot = "0.12"
 hashbrown = { version = "0.15", default-features = false, features = ["default-hasher", "inline-more"] }
 zeroize = { version = "1.9.2", features = ["derive"] }
 bumpalo = { version = "3.20.4", default-features = false, features = ["collections"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
 
 # === High-Perf Pool State, Indexing, Convex Routing & Async ===
 roaring = { version = "0.12.0", features = ["serde"] }
