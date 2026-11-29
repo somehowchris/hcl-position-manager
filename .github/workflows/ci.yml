@@ -66,6 +66,8 @@ jobs:
         run: cargo run --locked -p xtask -- check-signer-isolation
       - name: Verify Content-Addressed Contract Registry
         run: cargo run --locked -p xtask -- verify-contracts
+      - name: Verify Content-Addressed HCL Protocol Modules (ADR-025)
+        run: cargo run --locked -p xtask -- verify-protocols
       - name: Enforce Allocation & Clone Budget (BL-112 / ADR-024)
         run: cargo run --locked -p xtask -- alloc-budget --fail-on-regression
       - name: Assert Zero Duplicate EVM Crates & Zero secp256k1/op-revm
