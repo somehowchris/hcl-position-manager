@@ -134,6 +134,14 @@ pub mod curve_ng_ext {
         function offpeg_fee_multiplier() external view returns (uint256);
         /// `StableSwapNG.admin_fee()`.
         function admin_fee() external view returns (uint256);
+        /// Curve `TokenExchangeUnderlying` event for meta/lending pool swaps (`R3-M6`).
+        event TokenExchangeUnderlying(
+            address indexed buyer,
+            int128 sold_id,
+            uint256 tokens_sold,
+            int128 bought_id,
+            uint256 tokens_bought
+        );
     }
 }
 
@@ -191,6 +199,14 @@ pub mod balancer_ext {
         function getSwapFeePercentage() external view returns (uint256);
         /// `StablePool.getAmplificationParameter()`.
         function getAmplificationParameter() external view returns (uint256 value, bool isUpdating, uint256 precision);
+        /// Balancer V2 `IVault.Swap(bytes32,address,address,uint256,uint256)` (`R3-M6`).
+        event Swap(
+            bytes32 indexed poolId,
+            address indexed tokenIn,
+            address indexed tokenOut,
+            uint256 amountIn,
+            uint256 amountOut
+        );
     }
 }
 

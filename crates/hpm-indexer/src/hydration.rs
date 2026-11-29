@@ -1584,9 +1584,7 @@ fn decode_pass1_curve_ng(
 fn decode_balancer_balances_and_scaling(
     vault_binding: BalancerVaultBinding,
     tokens: &[Address],
-    token_ids: &[TokenId],
     results: &[hpm_rpc::MulticallResult],
-    token_metas: &[TokenMeta],
 ) -> Result<(Vec<U256>, Vec<U256>, u64), Cow<'static, str>> {
     let n = tokens.len();
     let (returned_tokens, balances) = match vault_binding {
@@ -1630,8 +1628,9 @@ fn decode_balancer_balances_and_scaling(
         ));
     }
 
-    // Balancer V3 MUST always decode live `VaultExtension.getPoolTokenRates` (fail closed — NEVER
-    // silently substitute decimal-only scaling for a rate-bearing V3 pool!) (`R2-M5`).
+    // BOTH Balancer V2 (`getScalingFactors`) and Balancer V3 (`VaultExtension.getPoolTokenRates`)
+    // MUST succeed with non-zero pinned scaling factors (fail closed / evict — NEVER silently
+    // substitute decimal-only scaling for potentially rate-bearing pools!) (`R2-M5` / `R3-M5`).
     let scaling_factors = match vault_binding {
         BalancerVaultBinding::V3 { .. } => {
             let raw_rates =
@@ -1665,26 +1664,22 @@ fn decode_balancer_balances_and_scaling(
             }
             combined
         }
-        BalancerVaultBinding::V2 { .. } => match results.get(2) {
-            Some(r) if r.succeeded => {
-                let s =
-                    balancer_ext::getScalingFactorsCall::abi_decode_returns(r.return_data.as_ref())
-                        .map_err(|e| {
-                            Cow::Owned(format!("BalancerV2.getScalingFactors decode: {e}"))
-                        })?;
-                if s.len() != n {
-                    return Err(Cow::Borrowed("Balancer.getScalingFactors length mismatch"));
-                }
-                s
+        BalancerVaultBinding::V2 { .. } => {
+            let raw_sf = require_ok_bytes(results, 2, "BalancerV2.getScalingFactors")?;
+            let s = balancer_ext::getScalingFactorsCall::abi_decode_returns(raw_sf)
+                .map_err(|e| Cow::Owned(format!("BalancerV2.getScalingFactors decode: {e}")))?;
+            if s.len() != n {
+                return Err(Cow::Borrowed(
+                    "BalancerV2.getScalingFactors length mismatch",
+                ));
             }
-            _ => token_ids
-                .iter()
-                .map(|&tid| {
-                    let dec = token_meta_for(token_metas, tid).map_or(18, |m| m.decimals);
-                    pow10_u256(36u8.saturating_sub(dec))
-                })
-                .collect(),
-        },
+            if s.iter().any(U256::is_zero) {
+                return Err(Cow::Borrowed(
+                    "BalancerV2.getScalingFactors returned zero scaling factor",
+                ));
+            }
+            s
+        }
     };
 
     let swap_fee_raw = match vault_binding {
@@ -1732,13 +1727,8 @@ fn decode_pass1_balancer(
         token_ids.push(tid);
     }
 
-    let (balances, scaling_factors, swap_fee_wad) = decode_balancer_balances_and_scaling(
-        vault_binding,
-        tokens,
-        &token_ids,
-        results,
-        token_metas,
-    )?;
+    let (balances, scaling_factors, swap_fee_wad) =
+        decode_balancer_balances_and_scaling(vault_binding, tokens, results)?;
 
     let weights_wad = match results.get(1) {
         Some(r) if r.succeeded => {

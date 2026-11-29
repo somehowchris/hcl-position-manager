@@ -1238,8 +1238,9 @@ fn decode_balancer_refresh_delta(
     }
     let next_balances: Vec<U256Bytes> = raw_balances.into_iter().map(U256Bytes::from).collect();
 
-    // Fail closed on Balancer V3 `getPoolTokenRates` AND on rate-bearing Balancer V2
-    // `getScalingFactors` — NEVER silently republish stale prior rates under a newer pin (`R2-M5`).
+    // Fail closed on BOTH Balancer V3 `getPoolTokenRates` AND Balancer V2 `getScalingFactors` —
+    // NEVER infer non-rate-bearing from a `1.0` scale or republish prior rates under a newer pin
+    // (`R2-M5` / `R3-M5`).
     let next_scaling_factors = match binding {
         BalancerVaultBinding::V3 { .. } => {
             let raw_rates =
@@ -1273,41 +1274,26 @@ fn decode_balancer_refresh_delta(
             }
             out
         }
-        BalancerVaultBinding::V2 { .. } => match results.get(1) {
-            Some(r) if r.succeeded => {
-                let s =
-                    balancer_ext::getScalingFactorsCall::abi_decode_returns(r.return_data.as_ref())
-                        .map_err(|e| {
-                            IndexerError::InvalidInput(Cow::Owned(format!(
-                                "BalancerV2.getScalingFactors decode: {e}"
-                            )))
-                        })?;
-                if s.len() != n {
-                    return Err(IndexerError::InvalidInput(Cow::Borrowed(
-                        "BalancerV2.getScalingFactors length mismatch on refresh",
-                    )));
-                }
-                s.into_iter().map(U256Bytes::from).collect()
+        BalancerVaultBinding::V2 { .. } => {
+            let raw_sf = require_refresh_ok(results, 1, "BalancerV2.getScalingFactors")?;
+            let s =
+                balancer_ext::getScalingFactorsCall::abi_decode_returns(raw_sf).map_err(|e| {
+                    IndexerError::InvalidInput(Cow::Owned(format!(
+                        "BalancerV2.getScalingFactors decode: {e}"
+                    )))
+                })?;
+            if s.len() != n {
+                return Err(IndexerError::InvalidInput(Cow::Borrowed(
+                    "BalancerV2.getScalingFactors length mismatch on refresh",
+                )));
             }
-            _ => {
-                let is_rate_bearing =
-                    token_ids
-                        .iter()
-                        .zip(prev_scaling_factors.iter())
-                        .any(|(&tid, prev_sf)| {
-                            let dec = working.token_meta(tid).map_or(18, |m| m.decimals);
-                            let exp = u32::from(36u8.saturating_sub(dec).min(38));
-                            let pure_decimal_scale = U256::from(10u64).pow(U256::from(exp));
-                            prev_sf.to_u256() != pure_decimal_scale
-                        });
-                if is_rate_bearing {
-                    return Err(IndexerError::InvalidInput(Cow::Borrowed(
-                        "rate-bearing BalancerV2 getScalingFactors failed — refusing stale rate advancement",
-                    )));
-                }
-                prev_scaling_factors.as_slice().to_vec()
+            if s.iter().any(U256::is_zero) {
+                return Err(IndexerError::InvalidInput(Cow::Borrowed(
+                    "BalancerV2.getScalingFactors returned zero scaling factor on refresh",
+                )));
             }
-        },
+            s.into_iter().map(U256Bytes::from).collect()
+        }
     };
 
     let fee_raw = match binding {
