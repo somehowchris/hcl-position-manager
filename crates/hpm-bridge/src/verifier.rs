@@ -901,6 +901,7 @@ impl<'a> ArrivalVerifier<'a> {
                 && !self
                     .tx_has_strict_relay_fulfillment(
                         req.src_chain,
+                        block_hash,
                         block_number,
                         tx_hash,
                         log_idx,
@@ -1395,7 +1396,8 @@ impl<'a> ArrivalVerifier<'a> {
 
         let router_logs = self.erpc.get_logs_adaptive(&scan).await?;
         let tx_solver_windows = collect_sorted_solver_indices_by_tx(&router_logs, dst_router);
-        let mut consumed_transfers_by_tx: BTreeMap<B256, BTreeSet<u64>> = BTreeMap::new();
+        let mut consumed_transfers_by_tx: BTreeMap<(B256, B256, u64), BTreeSet<u64>> =
+            BTreeMap::new();
 
         for log in &router_logs {
             if log.removed || log.address() != dst_router {
@@ -1419,16 +1421,18 @@ impl<'a> ArrivalVerifier<'a> {
                     amt
                 }
                 AssetKind::Erc20(expected_tok) => {
+                    let window_key = (tx_hash, block_hash, block_number);
                     let prev_solver_idx = tx_solver_windows
-                        .get(&tx_hash)
+                        .get(&window_key)
                         .and_then(|sorted| previous_solver_log_index(sorted, log_index));
-                    let consumed = consumed_transfers_by_tx.entry(tx_hash).or_default();
+                    let consumed = consumed_transfers_by_tx.entry(window_key).or_default();
                     let Some((amt, matched_xfer_idx)) = self
                         .match_relay_erc20_solver_log(
                             req,
                             dst_router,
                             expected_tok,
                             request_id,
+                            block_hash,
                             block_number,
                             tx_hash,
                             prev_solver_idx,
@@ -1460,7 +1464,7 @@ impl<'a> ArrivalVerifier<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "strict Relay ERC-20 v2/v3 per-call window fulfillment matcher binding token, recipient, amount, request_id, and transfer log index"
+        reason = "strict Relay ERC-20 v2/v3 per-call window fulfillment matcher binding token, recipient, amount, request_id, block_hash, and transfer log index"
     )]
     async fn match_relay_erc20_solver_log(
         &self,
@@ -1468,6 +1472,7 @@ impl<'a> ArrivalVerifier<'a> {
         dst_router: Address,
         expected_tok: Address,
         request_id: B256,
+        block_hash: B256,
         block_number: u64,
         tx_hash: B256,
         prev_solver_idx: Option<u64>,
@@ -1496,6 +1501,8 @@ impl<'a> ArrivalVerifier<'a> {
                     xl,
                     expected_tok,
                     tx_hash,
+                    block_hash,
+                    block_number,
                     prev_solver_idx,
                     solver_idx,
                     consumed_transfers,
@@ -1517,13 +1524,16 @@ impl<'a> ArrivalVerifier<'a> {
         }
 
         // V3 path: verify exact Keccak-256 `dataHash == keccak256(transfer(recipient, amt) || request_id)`
-        // strictly against an unconsumed `Transfer(dst_router, recipient, amt)` inside `(prev_solver_idx, solver_idx)`.
+        // strictly against an unconsumed `Transfer(dst_router, recipient, amt)` in the SAME block
+        // (`block_hash`, `block_number`) inside `(prev_solver_idx, solver_idx)`.
         let xfer_logs = self.erpc.get_logs_adaptive(&xfer_scan).await?;
         for xl in &xfer_logs {
             let Some(xfer_idx) = relay_window_matching_transfer_index(
                 xl,
                 expected_tok,
                 tx_hash,
+                block_hash,
+                block_number,
                 prev_solver_idx,
                 solver_idx,
                 consumed_transfers,
@@ -1808,11 +1818,12 @@ impl<'a> ArrivalVerifier<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "strict Relay refund/fulfillment verification binding router, asset, recipient, amount, request_id, and log window"
+        reason = "strict Relay refund/fulfillment verification binding router, block_hash, asset, recipient, amount, request_id, and log window"
     )]
     async fn tx_has_strict_relay_fulfillment(
         &self,
         chain: Chain,
+        block_hash: B256,
         block_number: u64,
         tx_hash: B256,
         transfer_log_index: u64,
@@ -1822,14 +1833,22 @@ impl<'a> ArrivalVerifier<'a> {
         amount: U256,
         request_id: B256,
     ) -> Result<bool, BridgeError> {
+        if block_hash.is_zero() {
+            return Ok(false);
+        }
         let mut scan = LogScanRequest::new(chain, block_number, block_number);
         scan.addresses.push(router);
         scan.topics[0] = Some(relay_solver_call_executed_topics().to_vec());
         let logs = self.erpc.get_logs_adaptive(&scan).await?;
         let tx_solver_windows = collect_sorted_solver_indices_by_tx(&logs, router);
-        let sorted_indices = tx_solver_windows.get(&tx_hash);
+        let sorted_indices = tx_solver_windows.get(&(tx_hash, block_hash, block_number));
         Ok(logs.iter().any(|l| {
-            if l.removed || l.address() != router || l.transaction_hash != Some(tx_hash) {
+            if l.removed
+                || l.address() != router
+                || l.transaction_hash != Some(tx_hash)
+                || l.block_hash != Some(block_hash)
+                || l.block_number != Some(block_number)
+            {
                 return false;
             }
             let Some(solver_idx) = l.log_index else {
@@ -2128,7 +2147,7 @@ impl<'a> ArrivalVerifier<'a> {
                 from: saga.state,
                 attempted: "verify_legacy_source_tx_confirmation",
                 detail: Cow::Borrowed(
-                    "legacy source re-verification is restricted strictly to pre-v2 saga rows",
+                    "legacy source re-verification is restricted strictly to pre-v3 saga rows",
                 ),
             });
         }
@@ -2192,12 +2211,20 @@ impl<'a> ArrivalVerifier<'a> {
 
         let (receipt, header) =
             fetch_verified_canonical_receipt(self.erpc, saga.src_chain, source_tx_hash).await?;
-        let source_bridge_id = extract_source_bridge_id_from_receipt(
+        let (source_bridge_id, verified_recipient) = extract_source_bridge_id_from_receipt(
             saga,
             expected_dst_asset,
             expected_src_emitter,
             &receipt,
         )?;
+        if verified_recipient != saga.recipient {
+            return Err(BridgeError::ArrivalVerificationFailed {
+                protocol: saga.protocol,
+                detail: Cow::Borrowed(
+                    "decoded source receipt recipient disagrees with persisted saga.recipient",
+                ),
+            });
+        }
         if let Some(prebound) = saga.expected_source_bridge_id
             && saga.state != crate::saga::SagaState::SourceReorged
             && prebound != source_bridge_id
@@ -2222,7 +2249,7 @@ impl<'a> ArrivalVerifier<'a> {
             verified_src_emitter: expected_src_emitter,
             verified_dst_asset: expected_dst_asset,
             verified_dst_emitter: expected_dst_emitter,
-            verified_recipient: saga.recipient,
+            verified_recipient,
             verified_at_unix_secs: now_unix_secs,
         })
     }
@@ -2266,14 +2293,16 @@ fn resolve_legacy_dst_asset(saga: &SagaRecord, fallback: AssetId) -> Result<Asse
 fn collect_sorted_solver_indices_by_tx(
     router_logs: &[Log],
     router: Address,
-) -> BTreeMap<B256, Vec<u64>> {
-    let mut map: BTreeMap<B256, Vec<u64>> = BTreeMap::new();
+) -> BTreeMap<(B256, B256, u64), Vec<u64>> {
+    let mut map: BTreeMap<(B256, B256, u64), Vec<u64>> = BTreeMap::new();
     for log in router_logs {
         if log.removed || log.address() != router {
             continue;
         }
-        if let (Some(tx_hash), Some(idx)) = (log.transaction_hash, log.log_index) {
-            map.entry(tx_hash).or_default().push(idx);
+        if let Some((blk_hash, blk_num, tx_hash, idx)) = extract_log_meta(log) {
+            map.entry((tx_hash, blk_hash, blk_num))
+                .or_default()
+                .push(idx);
         }
     }
     for indices in map.values_mut() {
@@ -2289,15 +2318,27 @@ fn previous_solver_log_index(sorted_indices: &[u64], solver_idx: u64) -> Option<
         .and_then(|prev_pos| sorted_indices.get(prev_pos).copied())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Relay ERC-20 transfer window matcher enforcing exact (tx_hash, block_hash, block_number) and exclusive solver index bounds"
+)]
 fn relay_window_matching_transfer_index(
     xl: &Log,
     expected_tok: Address,
     tx_hash: B256,
+    block_hash: B256,
+    block_number: u64,
     prev_solver_idx: Option<u64>,
     solver_idx: u64,
     consumed_transfers: &BTreeSet<u64>,
 ) -> Option<u64> {
-    if xl.removed || xl.address() != expected_tok || xl.transaction_hash != Some(tx_hash) {
+    if xl.removed
+        || xl.address() != expected_tok
+        || xl.transaction_hash != Some(tx_hash)
+        || xl.block_hash != Some(block_hash)
+        || xl.block_number != Some(block_number)
+        || block_hash.is_zero()
+    {
         return None;
     }
     let xfer_idx = xl.log_index?;
@@ -2382,7 +2423,7 @@ fn extract_source_bridge_id_from_receipt(
     expected_dst_asset: AssetId,
     expected_src_emitter: Address,
     receipt: &TransactionReceipt,
-) -> Result<SourceBridgeCorrelationId, BridgeError> {
+) -> Result<(SourceBridgeCorrelationId, Address), BridgeError> {
     let logs = receipt.inner.logs();
     let found = match saga.protocol {
         BridgeProtocol::AcrossV3 => extract_across_source_id(
@@ -2391,30 +2432,41 @@ fn extract_source_bridge_id_from_receipt(
             saga.dst_chain,
             expected_dst_asset,
             saga.recipient,
-        ),
+        )
+        .map(|id| (id, saga.recipient)),
         BridgeProtocol::CctpV2 => extract_cctp_source_id(
             logs,
             expected_src_emitter,
             saga.src_chain,
             saga.dst_chain,
             saga.recipient,
-        ),
+        )
+        .map(|id| (id, saga.recipient)),
         BridgeProtocol::StargateV2 => {
             extract_stargate_source_id(logs, expected_src_emitter, saga.dst_chain)
+                .map(|id| (id, saga.recipient))
         }
-        BridgeProtocol::ChainlinkCcip => {
-            extract_ccip_source_id(logs, expected_src_emitter, saga.src_chain, saga.dst_chain)
-        }
+        BridgeProtocol::ChainlinkCcip => extract_ccip_source_id(
+            logs,
+            expected_src_emitter,
+            saga.src_chain,
+            saga.dst_chain,
+            saga.recipient,
+        ),
         BridgeProtocol::Everclear => extract_everclear_source_id(
             logs,
             expected_src_emitter,
             saga.dst_chain,
             expected_dst_asset,
             saga.recipient,
-        ),
-        BridgeProtocol::Relay => extract_relay_source_id(logs, expected_src_emitter),
+        )
+        .map(|id| (id, saga.recipient)),
+        BridgeProtocol::Relay => {
+            extract_relay_source_id(logs, expected_src_emitter).map(|id| (id, saga.recipient))
+        }
         BridgeProtocol::Hyperlane => {
             extract_hyperlane_source_id(logs, expected_src_emitter, saga.dst_chain, saga.recipient)
+                .map(|id| (id, saga.recipient))
         }
         BridgeProtocol::SuperchainErc20 => extract_superchain_source_id(
             logs,
@@ -2422,8 +2474,11 @@ fn extract_source_bridge_id_from_receipt(
             saga.src_chain,
             saga.dst_chain,
             saga.recipient,
-        ),
-        BridgeProtocol::NativeOpStack => extract_op_stack_source_id(logs, expected_src_emitter),
+        )
+        .map(|id| (id, saga.recipient)),
+        BridgeProtocol::NativeOpStack => {
+            extract_op_stack_source_id(logs, expected_src_emitter).map(|id| (id, saga.recipient))
+        }
     };
     found.ok_or(BridgeError::ArrivalVerificationFailed {
         protocol: saga.protocol,
@@ -2520,7 +2575,8 @@ fn extract_ccip_source_id(
     emitter: Address,
     src_chain: Chain,
     dst_chain: Chain,
-) -> Option<SourceBridgeCorrelationId> {
+    expected_recipient: Address,
+) -> Option<(SourceBridgeCorrelationId, Address)> {
     let want_src = ccip_chain_selector(src_chain);
     let want_dst = ccip_chain_selector(dst_chain);
     for log in logs {
@@ -2530,8 +2586,12 @@ fn extract_ccip_source_id(
         if let Some(send) = decode_ccip_source_send(log.topics(), log.data().data.as_ref())
             && send.source_chain_selector == want_src
             && send.dest_chain_selector.is_none_or(|d| d == want_dst)
+            && send.receiver == expected_recipient
         {
-            return Some(SourceBridgeCorrelationId::CcipMessageId(send.message_id));
+            return Some((
+                SourceBridgeCorrelationId::CcipMessageId(send.message_id),
+                send.receiver,
+            ));
         }
     }
     None

@@ -250,8 +250,8 @@ fn simulate_and_certify_wave_bundle(
         .clone()
         .ok_or_else(|| "missing simulation certificate".to_owned())?;
     let att = out
-        .certify_wave_spend(bundle, target_asset)
-        .map_err(|e| format!("certify_wave_spend failed: {e}"))?;
+        .certify_wave_spend_for_recipient(bundle, target_asset, bundle.sender)
+        .map_err(|e| format!("certify_wave_spend_for_recipient failed: {e}"))?;
     Ok((cert, att))
 }
 
@@ -2933,6 +2933,252 @@ async fn r3_m10_legacy_broadcast_and_confirmed_wave1_backfill_settles_without_re
         .expect("backfilled legacy Wave-1 rows settle cleanly without rebroadcast");
     assert_eq!(settled.state, SagaState::Settled);
     assert_eq!(state.send_calls.load(Ordering::SeqCst), 0);
+}
+
+fn assert_unrelated_signed_tx_rejected_by_claim_bind(
+    fx: &Wave1Fixture,
+    signer: &ExecutionSigner,
+    bundle: &LoweredBundle,
+    now: u64,
+) -> Result<(), String> {
+    let fees = Eip1559FeeParams {
+        max_fee_per_gas: bundle.max_fee_per_gas,
+        max_priority_fee_per_gas: bundle.max_priority_fee_per_gas,
+        gas_limit: bundle.gas_limit,
+    };
+    let mut bogus_sealed = bundle
+        .transactions
+        .first()
+        .ok_or_else(|| "missing tx0".to_owned())?
+        .clone();
+    bogus_sealed.value = U256::from(123u64);
+    let bogus_signed = sign_sealed_tx_to_raw_rlp(signer, Chain::Base, &bogus_sealed, fees)
+        .map_err(|e| e.to_string())?;
+    let valid_tx1 = sign_sealed_tx_to_raw_rlp(
+        signer,
+        Chain::Base,
+        bundle
+            .transactions
+            .get(1)
+            .ok_or_else(|| "missing tx1".to_owned())?,
+        fees,
+    )
+    .map_err(|e| e.to_string())?;
+    if fx
+        .store
+        .bind_submission_claim_envelopes(
+            &fx.claim,
+            bundle,
+            &[
+                bogus_signed.raw_eip2718.to_vec(),
+                valid_tx1.raw_eip2718.to_vec(),
+            ],
+            now,
+        )
+        .is_ok()
+    {
+        return Err("unrelated signed tx must fail bind_submission_claim_envelopes".to_owned());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn r4_m1_journal_precedes_claim_binding_and_unbound_resume_fails_closed() {
+    let dir = TempDir::new().expect("tempdir");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(45).expect("signer");
+    let now = 1_764_370_500;
+    let total_debit = 1_000_000_000_000_000u64;
+    let mut bundle = sample_two_tx_bundle(Chain::Base, signer.address(), 80, now + 120);
+    bundle.wave = 1;
+    bundle.required_boundaries = vec![BoundaryId(42)];
+    let (cert, att) =
+        simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+    let exec_id = bundle.compute_execution_id();
+
+    let mk_fx = async |name: &str| {
+        let path = dir.path().join(name);
+        setup_live_wave1_claim(
+            &path,
+            url.clone(),
+            &state,
+            signer.address(),
+            &att,
+            AssetId::native(Chain::Base),
+            total_debit * 2,
+            total_debit,
+            now,
+            now + 90,
+        )
+        .await
+    };
+    let fx_bound = mk_fx("r4_m1_bound.redb").await.expect("bound fixture");
+    let fx_unbound = mk_fx("r4_m1_unbound.redb").await.expect("unbound fixture");
+    assert_eq!(fx_bound.claim.claim_id(), fx_unbound.claim.claim_id());
+    assert_unrelated_signed_tx_rejected_by_claim_bind(&fx_unbound, &signer, &bundle, now)
+        .expect("unrelated tx rejected");
+
+    let broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url).expect("erpc"),
+        ExecutionJournal::open(dir.path().join("r4_m1_j.redb")).expect("journal"),
+        BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now + 2))),
+    )
+    .expect("broadcaster");
+    state.fail_send_raw_once.store(true, Ordering::SeqCst);
+    let auth_bound = BroadcastAuthorization {
+        bundle: &bundle,
+        certificate: Some(&cert),
+        expected_approval_digest: cert.approval_digest,
+        now_unix_secs: now,
+        saga_store: Some(&fx_bound.store),
+        boundary_claims: std::slice::from_ref(&fx_bound.claim),
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    assert!(matches!(
+        broadcaster.broadcast_bundle(&auth_bound, &signer).await,
+        Err(ExecError::BroadcastFailed { .. })
+    ));
+    assert_eq!(
+        broadcaster
+            .journal()
+            .load_entries_for_execution(exec_id)
+            .expect("load entries")
+            .len(),
+        2,
+        "BOTH tx #0 and tx #1 durably journaled atomically before binding & send"
+    );
+    assert!(matches!(
+        broadcaster
+            .resume_pending_broadcast(exec_id, 0, Some(&fx_unbound.store), now + 2)
+            .await,
+        Err(ExecError::InvalidBoundaryReservation { .. })
+    ));
+    assert_eq!(state.send_calls.load(Ordering::SeqCst), 1);
+
+    let auth_unbound = BroadcastAuthorization {
+        saga_store: Some(&fx_unbound.store),
+        boundary_claims: std::slice::from_ref(&fx_unbound.claim),
+        ..auth_bound
+    };
+    let retry_ok = broadcaster
+        .broadcast_bundle(&auth_unbound, &signer)
+        .await
+        .expect("idempotent broadcast_bundle reuses journal rows, binds claim, and sends 0..2");
+    assert_eq!(retry_ok.transactions.len(), 2);
+    let live_bound = fx_unbound
+        .store
+        .verify_active_submission_claim(
+            fx_unbound.claim.claim_id(),
+            fx_unbound.saga_id,
+            BoundaryId(42),
+            exec_id,
+            now + 2,
+        )
+        .expect("live bound claim");
+    assert_eq!(live_bound.bound_tx_hashes.len(), 2);
+}
+
+#[tokio::test]
+async fn r4_m6_rejected_legacy_broadcast_backfill_leaves_saga_store_unmutated() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("r4_m6_j.redb");
+    let state = Arc::new(MockRpcState::default());
+    let url = spawn_mock_rpc_server(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let signer = deterministic_signer(47).expect("signer");
+    let now = 1_764_370_500;
+    let total_debit = 1_000_000_000_000_000u64;
+    let mut bundle = sample_two_tx_bundle(Chain::Base, signer.address(), 85, now + 120);
+    bundle.wave = 1;
+    bundle.required_boundaries = vec![BoundaryId(42)];
+    let (cert, att) =
+        simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+    let exec_id = bundle.compute_execution_id();
+    let fx = setup_live_wave1_claim(
+        &dir.path().join("r4_m6_saga.redb"),
+        url,
+        &state,
+        signer.address(),
+        &att,
+        AssetId::native(Chain::Base),
+        total_debit * 2,
+        total_debit,
+        now,
+        now + 90,
+    )
+    .await
+    .expect("wave1 fixture");
+    let fees = Eip1559FeeParams {
+        max_fee_per_gas: bundle.max_fee_per_gas,
+        max_priority_fee_per_gas: bundle.max_priority_fee_per_gas,
+        gas_limit: bundle.gas_limit,
+    };
+    let s0 = sign_sealed_tx_to_raw_rlp(
+        &signer,
+        Chain::Base,
+        bundle.transactions.first().expect("tx0"),
+        fees,
+    )
+    .expect("sign tx0");
+    let s1 = sign_sealed_tx_to_raw_rlp(
+        &signer,
+        Chain::Base,
+        bundle.transactions.get(1).expect("tx1"),
+        fees,
+    )
+    .expect("sign tx1");
+    let all_raw = vec![s0.raw_eip2718.to_vec(), s1.raw_eip2718.to_vec()];
+
+    // Inject a legacy journal row in ReservedPendingBroadcast (rejected by backfill_legacy_broadcast_metadata!)
+    drop(ExecutionJournal::open(&db_path).expect("init tables"));
+    write_legacy_v1_pending_entry_to_redb(
+        &db_path,
+        exec_id,
+        &bundle,
+        signer.address(),
+        s0.tx_hash,
+        now,
+    )
+    .expect("write legacy pending row");
+    let journal = ExecutionJournal::open(&db_path).expect("reopen journal");
+
+    let err = journal
+        .backfill_legacy_broadcast_metadata(BackfillLegacyBroadcastRequest {
+            execution_id: exec_id,
+            tx_index: 0,
+            all_bundle_raw_eip2718: &all_raw,
+            bundle: &bundle,
+            certificate: &cert,
+            expected_approval_digest: cert.approval_digest,
+            saga_store: Some(&fx.store),
+            boundary_claims: std::slice::from_ref(&fx.claim),
+            now_unix_secs: now + 5,
+        })
+        .expect_err("ReservedPendingBroadcast row must be rejected by legacy broadcast backfill");
+    assert!(matches!(err, ExecError::JournalTransitionError { .. }));
+
+    // CrossChainSagaStore claim MUST remain completely unbound (zero partial mutation) and releasable!
+    let live = fx
+        .store
+        .verify_active_submission_claim(
+            fx.claim.claim_id(),
+            fx.saga_id,
+            BoundaryId(42),
+            exec_id,
+            now + 5,
+        )
+        .expect("claim still live");
+    assert!(
+        live.bound_tx_hashes.is_empty(),
+        "rejected backfill must leave CrossChainSagaStore submission_claims unbound"
+    );
+    fx.store
+        .release_submission_claim(fx.claim)
+        .expect("unmutated unbound claim remains cleanly releasable");
 }
 
 proptest! {

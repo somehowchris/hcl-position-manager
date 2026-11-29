@@ -19,10 +19,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
-use alloy_primitives::{Address, B256, U256};
+use alloy_consensus::{Signed, TxEip1559};
+use alloy_primitives::{Address, B256, TxKind, U256, keccak256};
 use hpm_domain::{
     AssetId, AssetKind, AsyncExecutionStrategy, BoundaryId, CanonicalWriter, Chain, ExecutionId,
 };
+use hpm_execution_ir::LoweredBundle;
 use hpm_rpc::ErpcClient;
 use hpm_sim::CertifiedWaveSpendAttestation;
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
@@ -52,8 +54,12 @@ const RECEIPT_RES_TABLE: TableDefinition<'_, &[u8; 32], &[u8]> =
 const SUBMISSION_CLAIMS_TABLE: TableDefinition<'_, &[u8; 32], &[u8]> =
     TableDefinition::new("submission_claims");
 
-/// Current durable schema version persisted in [`SagaRecord::schema_version`] (`R2-M10`).
-pub const CURRENT_SAGA_SCHEMA_VERSION: u32 = 2;
+/// Current durable schema version persisted in [`SagaRecord::schema_version`] (`R2-M10`, `R4-M6`).
+///
+/// Version 3 requires persisted non-zero `expected_src_emitter` alongside verified source-receipt
+/// correlation metadata, enabling both legacy v1 (`0`/`1`) and baseline `4d18abd` v2 (`2`) rows
+/// to migrate cleanly via [`CrossChainSagaStore::reverify_legacy_saga_from_source`].
+pub const CURRENT_SAGA_SCHEMA_VERSION: u32 = 3;
 
 /// Canonical BLAKE3 domain matching `BoundaryProofEnvelope` informational digests.
 pub const SAGA_BOUNDARY_PROOF_DOMAIN: &str = "hpm.dev/v1/boundary-reservation-proof";
@@ -360,7 +366,7 @@ pub struct ActiveSubmissionClaimRecord {
     pub sealed_bundle_digest: B256,
     /// Exact signed destination transaction hashes bound once prior to broadcast (`R3-M1`).
     ///
-    /// Empty until [`CrossChainSagaStore::bind_submission_claim_tx_hashes`] commits the full
+    /// Empty until [`CrossChainSagaStore::bind_submission_claim_envelopes`] commits the full
     /// `0..total_bundle_txs` set; once non-empty, `release_submission_claim` refuses release and
     /// `verify_and_commit_post_async_settled` verifies EVERY hash directly from this row!
     #[serde(default)]
@@ -430,7 +436,7 @@ impl ActiveSubmissionClaimRecord {
 ///
 /// All fields are private and `Clone`, `Copy`, and `Deserialize` are intentionally omitted: ONLY
 /// the exclusive owner holding this handle can bind signed transaction hashes via
-/// [`CrossChainSagaStore::bind_submission_claim_tx_hashes`] or release an unbound claim by value
+/// [`CrossChainSagaStore::bind_submission_claim_envelopes`] or release an unbound claim by value
 /// via [`CrossChainSagaStore::release_submission_claim`]!
 #[derive(Debug, PartialEq, Eq)]
 pub struct BoundarySubmissionClaim {
@@ -1930,28 +1936,41 @@ impl CrossChainSagaStore {
         Ok(claim)
     }
 
-    /// Durably binds the exact signed destination transaction hashes (`0..total_bundle_txs`) onto
-    /// the active `submission_claims` row using the owned linear [`BoundarySubmissionClaim`]
-    /// (`R3-M1`).
+    /// Durably authenticates and binds the exact signed EIP-1559 destination envelopes
+    /// (`0..total_bundle_txs`) onto the active `submission_claims` row using the owned linear
+    /// [`BoundarySubmissionClaim`] (`R3-M1`, `R4-M1`).
+    ///
+    /// Before persisting a single hash, verifies:
+    /// 1. `bundle.validate_sealed_invariants()`, `bundle.compute_execution_id() == claim.reserved_for_execution_id()`,
+    ///    `bundle.chain == claim.dst_asset().chain`, `bundle.sender == claim.expected_sender()`,
+    ///    `bundle.transactions_digest() == claim.sealed_bundle_digest()`, and
+    ///    `signed_raw_txs.len() == bundle.transactions.len() == claim.total_bundle_txs()`.
+    /// 2. For EVERY index `i`, decodes `Signed<TxEip1559>` via EIP-2718 (rejecting trailing bytes),
+    ///    ECDSA-recovers `signer == bundle.sender`, verifies 1:1 parity on `(chain_id, nonce, to,
+    ///    value, input, gas_limit, max_fee_per_gas, max_priority_fee_per_gas, empty access_list)`
+    ///    against `bundle.transactions[i]`, and derives `keccak256(&signed_raw_txs[i])`.
     ///
     /// Bind-once semantics: once bound, `release_submission_claim` refuses release and
     /// [`Self::verify_and_commit_post_async_settled`] verifies EVERY hash directly from this row!
-    /// Re-binding the exact identical hash vector (crash-before-send retry) is idempotent; binding
-    /// any different hash set or wrong length fails closed!
+    /// Re-binding the exact identical authenticated hash vector (crash retry) is idempotent; binding
+    /// any different envelope set fails closed!
     ///
     /// # Errors
     ///
-    /// Returns [`BridgeError`] if the saga left `PostAsyncApproved`, the claim expired/mismatched,
-    /// `tx_hashes.len() != total_bundle_txs`, any hash is zero or duplicated, or a different set
-    /// of hashes was already bound.
-    pub fn bind_submission_claim_tx_hashes(
+    /// Returns [`BridgeError`] if `bundle` or any signed wire envelope fails cryptographic
+    /// authentication, the saga left `PostAsyncApproved`, the claim expired/mismatched, or a
+    /// different envelope set was already bound.
+    pub fn bind_submission_claim_envelopes(
         &self,
         claim: &BoundarySubmissionClaim,
-        tx_hashes: &[B256],
+        bundle: &LoweredBundle,
+        signed_raw_txs: &[Vec<u8>],
         now_unix_secs: u64,
     ) -> Result<(), BridgeError> {
         let saga_id = claim.saga_id();
-        validate_bound_tx_hashes_slice(saga_id, claim.total_bundle_txs(), tx_hashes)?;
+        let authenticated_hashes =
+            authenticate_signed_bundle_envelopes(claim, bundle, signed_raw_txs)?;
+        validate_bound_tx_hashes_slice(saga_id, claim.total_bundle_txs(), &authenticated_hashes)?;
 
         let write_txn = self.begin_immediate_write()?;
         {
@@ -1982,7 +2001,7 @@ impl CrossChainSagaStore {
                 now_unix_secs,
             )?;
             if !stored.bound_tx_hashes.is_empty() {
-                if stored.bound_tx_hashes.as_slice() == tx_hashes {
+                if stored.bound_tx_hashes == authenticated_hashes {
                     return Ok(());
                 }
                 return Err(BridgeError::ApprovalInvalid {
@@ -1992,7 +2011,7 @@ impl CrossChainSagaStore {
                     ),
                 });
             }
-            stored.bound_tx_hashes = Vec::from(tx_hashes);
+            stored.bound_tx_hashes = authenticated_hashes;
             let bytes = serialize_json(&stored)?;
             claims.insert(&saga_id.0, bytes.as_slice()).map_err(|e| {
                 BridgeError::Storage(format!("submission_claims bind insert failed: {e}"))
@@ -2072,7 +2091,7 @@ impl CrossChainSagaStore {
     /// signed destination transaction hashes have been bound for broadcast yet (`R3-B2`).
     ///
     /// Prevents any parallel retry or unrelated caller from releasing an in-flight submission's
-    /// claim: once [`Self::bind_submission_claim_tx_hashes`] has succeeded, release is REFUSED
+    /// claim: once [`Self::bind_submission_claim_envelopes`] has succeeded, release is REFUSED
     /// fail-closed!
     ///
     /// # Errors
@@ -3035,6 +3054,16 @@ where
             ),
         });
     }
+    if attestation.attested_custody_account().is_zero()
+        || attestation.attested_custody_account() != saga.recipient
+    {
+        return Err(BridgeError::ArrivalCorrelationMismatch {
+            saga_id: saga.saga_id,
+            detail: Cow::Borrowed(
+                "CertifiedWaveSpendAttestation attested_custody_account disagrees with saga.recipient",
+            ),
+        });
+    }
     let env = build_verified_live_boundary_envelope(
         saga,
         receipt_res,
@@ -3181,6 +3210,98 @@ struct SettlementPrecheck {
     arrival_blk: u64,
     expected_sender: Address,
     bound_tx_hashes: Vec<B256>,
+}
+
+fn authenticate_signed_bundle_envelopes(
+    claim: &BoundarySubmissionClaim,
+    bundle: &LoweredBundle,
+    signed_raw_txs: &[Vec<u8>],
+) -> Result<Vec<B256>, BridgeError> {
+    let saga_id = claim.saga_id();
+    bundle
+        .validate_sealed_invariants()
+        .map_err(|_| BridgeError::ApprovalInvalid {
+            saga_id,
+            detail: Cow::Borrowed("bundle failed sealed invariant validation during claim bind"),
+        })?;
+    let expected_len = usize::try_from(claim.total_bundle_txs()).unwrap_or(0);
+    if expected_len == 0
+        || bundle.transactions.len() != expected_len
+        || signed_raw_txs.len() != expected_len
+        || bundle.compute_execution_id() != claim.reserved_for_execution_id()
+        || bundle.chain != claim.dst_asset().chain
+        || bundle.sender != claim.expected_sender()
+        || bundle.transactions_digest() != claim.sealed_bundle_digest()
+    {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id,
+            detail: Cow::Borrowed(
+                "LoweredBundle or signed_raw_txs disagrees with sealed BoundarySubmissionClaim",
+            ),
+        });
+    }
+    let mut hashes = Vec::with_capacity(expected_len);
+    for (sealed, raw) in bundle.transactions.iter().zip(signed_raw_txs.iter()) {
+        let tx_hash = authenticate_single_signed_envelope(saga_id, bundle, sealed, raw)?;
+        hashes.push(tx_hash);
+    }
+    Ok(hashes)
+}
+
+fn authenticate_single_signed_envelope(
+    saga_id: B256,
+    bundle: &LoweredBundle,
+    sealed: &hpm_execution_ir::SealedTxEnvelope,
+    raw_eip2718: &[u8],
+) -> Result<B256, BridgeError> {
+    if raw_eip2718.is_empty() {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id,
+            detail: Cow::Borrowed("empty signed EIP-2718 transaction buffer"),
+        });
+    }
+    let mut cursor = raw_eip2718;
+    let signed = Signed::<TxEip1559>::eip2718_decode(&mut cursor).map_err(|_| {
+        BridgeError::ApprovalInvalid {
+            saga_id,
+            detail: Cow::Borrowed("failed decoding signed EIP-1559 envelope for claim bind"),
+        }
+    })?;
+    if !cursor.is_empty() {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id,
+            detail: Cow::Borrowed("trailing bytes after signed EIP-1559 envelope"),
+        });
+    }
+    let recovered_sender = signed
+        .recover_signer()
+        .map_err(|_| BridgeError::ApprovalInvalid {
+            saga_id,
+            detail: Cow::Borrowed("ECDSA signer recovery failed on signed EIP-1559 envelope"),
+        })?;
+    let tx_hash = keccak256(raw_eip2718);
+    let (tx, _sig, cached_hash) = signed.into_parts();
+    if tx_hash != cached_hash
+        || tx_hash.is_zero()
+        || recovered_sender != bundle.sender
+        || tx.chain_id != bundle.chain.chain_id().0
+        || tx.nonce != sealed.nonce
+        || tx.to != TxKind::Call(sealed.to)
+        || tx.value != sealed.value
+        || tx.input.as_ref() != sealed.data.as_ref()
+        || tx.gas_limit != bundle.gas_limit
+        || tx.max_fee_per_gas != bundle.max_fee_per_gas
+        || tx.max_priority_fee_per_gas != bundle.max_priority_fee_per_gas
+        || !tx.access_list.0.is_empty()
+    {
+        return Err(BridgeError::ApprovalInvalid {
+            saga_id,
+            detail: Cow::Borrowed(
+                "signed EIP-1559 envelope disagrees with sealed LoweredBundle transaction or sender",
+            ),
+        });
+    }
+    Ok(tx_hash)
 }
 
 fn validate_bound_tx_hashes_slice(

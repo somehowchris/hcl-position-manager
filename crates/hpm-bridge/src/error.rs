@@ -133,6 +133,14 @@ pub enum BridgeError {
         /// Detailed failure explanation.
         detail: Cow<'static, str>,
     },
+    /// Attested custody recipient or arrival correlation disagrees with the persisted saga (`R4-B1`).
+    #[error("saga {saga_id} arrival/custody correlation mismatch: {detail}")]
+    ArrivalCorrelationMismatch {
+        /// Saga identifier.
+        saga_id: B256,
+        /// Detailed mismatch explanation.
+        detail: Cow<'static, str>,
+    },
     /// Requested post-async spend exceeds verified delivered destination proceeds (`FC-07`).
     #[error(
         "saga {saga_id} requested spend {requested_spend} exceeds verified delivered amount {verified_delivered}"
@@ -178,9 +186,9 @@ impl BridgeError {
                 DiagCode::E7003
             }
             Self::AbiDecode { .. } => DiagCode::E6002,
-            Self::ApprovalInvalid { .. } | Self::InsufficientDeliveredCredit { .. } => {
-                DiagCode::E8010
-            }
+            Self::ApprovalInvalid { .. }
+            | Self::ArrivalCorrelationMismatch { .. }
+            | Self::InsufficientDeliveredCredit { .. } => DiagCode::E8010,
             Self::SagaNotFound(_)
             | Self::SagaAlreadyExists(_)
             | Self::IllegalSagaTransition { .. }

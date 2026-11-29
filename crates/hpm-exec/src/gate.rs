@@ -327,8 +327,32 @@ pub fn verify_pre_broadcast_gate(
 ///
 /// # Errors
 ///
+/// Controls whether [`verify_persisted_claims_live`] requires the active `submission_claims` row
+/// to already have bound signed envelope hashes for a specific `(tx_index, expected_tx_hash)`
+/// (`R4-M1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaimBindingCheck {
+    /// Used immediately BEFORE atomic journaling + authenticated envelope binding inside
+    /// `Broadcaster::broadcast_bundle`.
+    AllowUnbound,
+    /// Used IMMEDIATELY BEFORE `eth_sendRawTransaction` (and inside `resume_pending_broadcast`)
+    /// so an unbound Wave 1+ envelope can NEVER be submitted to RPC.
+    RequireBoundTx {
+        /// Zero-based transaction index within the bundle.
+        tx_index: u32,
+        /// Exact expected `keccak256(raw_eip2718)` hash bound onto the claim at `tx_index`.
+        expected_tx_hash: B256,
+    },
+}
+
+/// Re-verifies EVERY persisted [`PersistedBoundaryClaimRef`] live against `CrossChainSagaStore`
+/// before submitting or resuming a Wave 1+ transaction (`R2-B1`, `R2-B2`, `R4-M1`).
+///
+/// # Errors
+///
 /// Returns [`ExecError`] if `saga_store` is absent when boundaries exist, or if any claim was
-/// revoked, expired, or its saga left `PostAsyncApproved`.
+/// revoked, expired, unbound when `RequireBoundTx` is enforced, or its saga left
+/// `PostAsyncApproved`.
 pub(crate) fn verify_persisted_claims_live(
     execution_id: ExecutionId,
     wave: u16,
@@ -336,6 +360,7 @@ pub(crate) fn verify_persisted_claims_live(
     claim_refs: &[PersistedBoundaryClaimRef],
     saga_store: Option<&CrossChainSagaStore>,
     now_unix_secs: u64,
+    binding_check: ClaimBindingCheck,
 ) -> Result<(), ExecError> {
     if wave == 0 && required_boundaries.is_empty() && claim_refs.is_empty() {
         return Ok(());
@@ -392,6 +417,21 @@ pub(crate) fn verify_persisted_claims_live(
                     "live CrossChainSagaStore claim disagrees with persisted journal metadata",
                 ),
             });
+        }
+        if let ClaimBindingCheck::RequireBoundTx {
+            tx_index,
+            expected_tx_hash,
+        } = binding_check
+        {
+            let idx = usize::try_from(tx_index).unwrap_or(usize::MAX);
+            if live.bound_tx_hashes.get(idx) != Some(&expected_tx_hash) {
+                return Err(ExecError::InvalidBoundaryReservation {
+                    boundary_id: req_b,
+                    detail: Cow::Borrowed(
+                        "Wave 1+ submission claim is not bound to this exact signed envelope hash; bind envelopes before sending/resuming",
+                    ),
+                });
+            }
         }
     }
     Ok(())

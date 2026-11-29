@@ -23,8 +23,8 @@ use hpm_rpc::{ErpcClient, RpcError, build_strict_erpc_http_client};
 
 use crate::error::ExecError;
 use crate::gate::{
-    BroadcastAuthorization, VerifiedExecutionTicket, verify_broadcast_authorization_at,
-    verify_persisted_claims_live,
+    BroadcastAuthorization, ClaimBindingCheck, VerifiedExecutionTicket,
+    verify_broadcast_authorization_at, verify_persisted_claims_live,
 };
 use crate::journal::{
     CURRENT_JOURNAL_SCHEMA_VERSION, ExecutionJournal, JournalEntry, ReceiptExecutionStatus,
@@ -400,6 +400,10 @@ impl Broadcaster {
 
         let pre_now = self.effective_now_unix_secs(caller_now_unix_secs)?;
         verify_entry_deadlines(&entry, pre_now)?;
+        let binding_check = ClaimBindingCheck::RequireBoundTx {
+            tx_index,
+            expected_tx_hash: entry.raw_tx_digest,
+        };
         verify_persisted_claims_live(
             execution_id,
             entry.wave,
@@ -407,6 +411,7 @@ impl Broadcaster {
             &entry.boundary_claim_refs,
             saga_store,
             pre_now,
+            binding_check,
         )?;
 
         let rpc_client = self.tx_client_for(entry.chain)?;
@@ -445,7 +450,7 @@ impl Broadcaster {
             });
         }
 
-        // Re-verify BOTH persisted deadlines AND live CrossChainSagaStore claims IMMEDIATELY BEFORE send!
+        // Re-verify BOTH persisted deadlines AND live bound CrossChainSagaStore claims IMMEDIATELY BEFORE send!
         let send_now = self.effective_now_unix_secs(caller_now_unix_secs)?;
         verify_entry_deadlines(&entry, send_now)?;
         verify_persisted_claims_live(
@@ -455,6 +460,7 @@ impl Broadcaster {
             &entry.boundary_claim_refs,
             saga_store,
             send_now,
+            binding_check,
         )?;
 
         let raw_bytes = Bytes::from(entry.raw_eip2718);
@@ -575,21 +581,70 @@ impl Broadcaster {
         };
         let verified_hashes = verify_all_signed_envelopes(auth, ticket, raw_eip2718_txs, fees)?;
 
-        // Phase 1.5 (`R3-M1`): Bind exact signed tx hashes onto EVERY active Wave 1+ submission
-        // claim inside `CrossChainSagaStore` BEFORE journaling or broadcasting tx #0!
+        // Phase 1.5 (`R4-M1`): Atomically journal ALL `0..N` signed envelopes (`redb` Immediate
+        // durability) BEFORE binding any Wave 1+ submission claim and BEFORE sending tx #0 to RPC!
+        // Eliminates the crash window where a claim is bound in `CrossChainSagaStore` while
+        // `ExecutionJournal` has zero rows to resume.
+        let pre_journal_now = self.effective_now_unix_secs(auth.now_unix_secs)?;
+        ticket.verify_not_expired(pre_journal_now)?;
+        verify_persisted_claims_live(
+            ticket.execution_id(),
+            ticket.wave(),
+            &auth.bundle.required_boundaries,
+            ticket.boundary_claim_refs(),
+            auth.saga_store,
+            pre_journal_now,
+            ClaimBindingCheck::AllowUnbound,
+        )?;
+        let mut reservations = Vec::with_capacity(raw_eip2718_txs.len());
+        let mut raw_vecs = Vec::with_capacity(raw_eip2718_txs.len());
+        for (idx, ((sealed, raw_bytes), &expected_tx_hash)) in auth
+            .bundle
+            .transactions
+            .iter()
+            .zip(raw_eip2718_txs.iter())
+            .zip(verified_hashes.iter())
+            .enumerate()
+        {
+            let tx_index = u32::try_from(idx).map_err(|_| {
+                ExecError::IrValidation(hpm_execution_ir::IrError::CapacityExceeded)
+            })?;
+            let tx_envelope_hash = sealed.tx_digest(ticket.chain(), ticket.sender());
+            reservations.push(SealedTxReservation {
+                tx_index,
+                nonce: sealed.nonce,
+                tx_envelope_hash,
+                raw_tx_digest: expected_tx_hash,
+                raw_eip2718: raw_bytes.to_vec(),
+                fees,
+                now_unix_secs: pre_journal_now,
+            });
+            raw_vecs.push(raw_bytes.to_vec());
+        }
+        let _leases = self
+            .journal
+            .reserve_bundle_nonces_and_journal_txs(ticket, reservations)?;
+
+        // Phase 2 (`R4-M1`): Cryptographically authenticate & bind ALL `0..N` signed envelopes onto
+        // EVERY active Wave 1+ submission claim AFTER all `0..N` journal rows are durably committed!
         if let Some(saga_store) = auth.saga_store
             && !auth.boundary_claims.is_empty()
         {
             let bind_now = self.effective_now_unix_secs(auth.now_unix_secs)?;
             ticket.verify_not_expired(bind_now)?;
             for claim in auth.boundary_claims {
-                saga_store.bind_submission_claim_tx_hashes(claim, &verified_hashes, bind_now)?;
+                saga_store.bind_submission_claim_envelopes(
+                    claim,
+                    auth.bundle,
+                    &raw_vecs,
+                    bind_now,
+                )?;
             }
         }
 
         let rpc_client = self.tx_client_for(ticket.chain())?;
 
-        // Phase 2: Per-tx Journal-Before-Broadcast (`redb` Immediate durability) -> eth_sendRawTransaction.
+        // Phase 3: Per-tx live-clock & live-bound-claim check -> eth_sendRawTransaction -> mark_broadcasted.
         let mut broadcasted = Vec::with_capacity(raw_eip2718_txs.len());
         for (idx, ((sealed, raw_bytes), &expected_tx_hash)) in auth
             .bundle
@@ -603,7 +658,7 @@ impl Broadcaster {
                 ExecError::IrValidation(hpm_execution_ir::IrError::CapacityExceeded)
             })?;
             let submitted = self
-                .journal_and_send_single_tx(
+                .send_journaled_single_tx(
                     rpc_client,
                     auth,
                     ticket,
@@ -611,7 +666,6 @@ impl Broadcaster {
                     sealed,
                     raw_bytes,
                     expected_tx_hash,
-                    fees,
                 )
                 .await?;
             broadcasted.push(submitted);
@@ -628,9 +682,9 @@ impl Broadcaster {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal single-tx journal-and-broadcast helper with explicit typed fields"
+        reason = "internal single-tx send helper with explicit typed fields"
     )]
-    async fn journal_and_send_single_tx(
+    async fn send_journaled_single_tx(
         &self,
         rpc_client: &RpcClient,
         auth: &BroadcastAuthorization<'_>,
@@ -639,36 +693,10 @@ impl Broadcaster {
         sealed: &hpm_execution_ir::SealedTxEnvelope,
         raw_bytes: &Bytes,
         expected_tx_hash: B256,
-        fees: Eip1559FeeParams,
     ) -> Result<BroadcastedTx, ExecError> {
-        // Re-check live clock AND live CrossChainSagaStore claims BEFORE reserving/journaling (`M1`, `R2-B2`).
-        let pre_journal_now = self.effective_now_unix_secs(auth.now_unix_secs)?;
-        ticket.verify_not_expired(pre_journal_now)?;
-        verify_persisted_claims_live(
-            ticket.execution_id(),
-            ticket.wave(),
-            &auth.bundle.required_boundaries,
-            ticket.boundary_claim_refs(),
-            auth.saga_store,
-            pre_journal_now,
-        )?;
-
         let tx_envelope_hash = sealed.tx_digest(ticket.chain(), ticket.sender());
 
-        let _lease = self.journal.reserve_nonce_and_journal_tx(
-            ticket,
-            SealedTxReservation {
-                tx_index,
-                nonce: sealed.nonce,
-                tx_envelope_hash,
-                raw_tx_digest: expected_tx_hash,
-                raw_eip2718: raw_bytes.to_vec(),
-                fees,
-                now_unix_secs: pre_journal_now,
-            },
-        )?;
-
-        // Re-check live clock AND live CrossChainSagaStore claims IMMEDIATELY BEFORE send (`M1`, `R2-B2`).
+        // Re-check live clock AND live bound CrossChainSagaStore claims IMMEDIATELY BEFORE send (`M1`, `R2-B2`, `R4-M1`).
         let pre_send_now = self.effective_now_unix_secs(auth.now_unix_secs)?;
         ticket.verify_not_expired(pre_send_now)?;
         verify_persisted_claims_live(
@@ -678,6 +706,10 @@ impl Broadcaster {
             ticket.boundary_claim_refs(),
             auth.saga_store,
             pre_send_now,
+            ClaimBindingCheck::RequireBoundTx {
+                tx_index,
+                expected_tx_hash,
+            },
         )?;
 
         tracing::info!(
@@ -711,7 +743,7 @@ impl Broadcaster {
             nonce: sealed.nonce,
             tx_hash: rpc_tx_hash,
             tx_envelope_hash,
-            raw_eip2718: raw_bytes.clone(),
+            raw_eip2718: raw_bytes.slice(..),
         })
     }
 

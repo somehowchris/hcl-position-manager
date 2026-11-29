@@ -2698,6 +2698,7 @@ dependencies = [
 name = "hpm-bridge"
 version = "0.1.0"
 dependencies = [
+ "alloy-consensus",
  "alloy-eips",
  "alloy-primitives",
  "alloy-rpc-client",
