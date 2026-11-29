@@ -95,6 +95,59 @@ pub struct AeroV2SoA {
     pub fee_ppm: Vec<u32>,
 }
 
+/// Authoritative hydrated tick-bitmap word bounds verified for one CLMM pool (`R2-M4`).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TickWordCoverage {
+    /// Pool ticks were not authoritatively hydrated (e.g. `HeaderOnly` or `tick_window_words == 0`).
+    #[default]
+    None,
+    /// Every tick-bitmap word `w` with `min_word <= w <= max_word` was authoritatively fetched
+    /// (`(min_word, max_word)` inclusive).
+    InclusiveWords(i32, i32),
+}
+
+impl TickWordCoverage {
+    /// Constructs an inclusive hydrated tick-bitmap word window `[min_word, max_word]`.
+    #[must_use]
+    pub const fn inclusive(min_word: i32, max_word: i32) -> Self {
+        Self::InclusiveWords(min_word, max_word)
+    }
+
+    /// Returns `Some((min_word, max_word))` when ticks were authoritatively hydrated.
+    #[must_use]
+    pub const fn bounds(self) -> Option<(i32, i32)> {
+        match self {
+            Self::None => None,
+            Self::InclusiveWords(min_word, max_word) => Some((min_word, max_word)),
+        }
+    }
+
+    /// Returns `true` iff `word_pos` lies inside the authoritatively hydrated bitmap word range.
+    #[must_use]
+    pub const fn contains_word(self, word_pos: i32) -> bool {
+        match self {
+            Self::None => false,
+            Self::InclusiveWords(min_word, max_word) => {
+                word_pos >= min_word && word_pos <= max_word
+            }
+        }
+    }
+}
+
 /// Sparse initialized-tick storage shared by all CLMM pools (`UniV3`, `AeroCL`, `UniV4`).
 ///
 /// Each pool's hydrated active tick window is stored as a contiguous sorted slice addressed by
@@ -116,10 +169,13 @@ pub struct TickPageStore {
     pub tick_idx: Vec<i32>,
     /// Corresponding signed net liquidity delta when crossing left-to-right.
     pub liquidity_net: Vec<i128>,
+    /// Corresponding unsigned gross liquidity referencing each initialized tick (`> 0`).
+    pub liquidity_gross: Vec<u128>,
 }
 
 impl TickPageStore {
-    /// Appends a sorted slice of `(tick, liquidity_net)` entries and returns its [`RangeU32`].
+    /// Appends a sorted slice of `(tick, liquidity_net)` entries (inferring minimal valid
+    /// `liquidity_gross = liquidity_net.unsigned_abs().max(1)`) and returns its [`RangeU32`].
     ///
     /// # Errors
     ///
@@ -130,9 +186,32 @@ impl TickPageStore {
         let _end = start.checked_add(len)?;
         self.tick_idx.reserve(entries.len());
         self.liquidity_net.reserve(entries.len());
+        self.liquidity_gross.reserve(entries.len());
         for &(tick, liq_net) in entries {
             self.tick_idx.push(tick);
             self.liquidity_net.push(liq_net);
+            self.liquidity_gross.push(liq_net.unsigned_abs().max(1));
+        }
+        Some(RangeU32 { start, len })
+    }
+
+    /// Appends a sorted slice of `(tick, liquidity_net, liquidity_gross)` entries with exact
+    /// on-chain gross liquidity and returns its [`RangeU32`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `None` if capacity exceeds `u32::MAX`.
+    pub fn push_page_with_gross(&mut self, entries: &[(i32, i128, u128)]) -> Option<RangeU32> {
+        let start = u32::try_from(self.tick_idx.len()).ok()?;
+        let len = u32::try_from(entries.len()).ok()?;
+        let _end = start.checked_add(len)?;
+        self.tick_idx.reserve(entries.len());
+        self.liquidity_net.reserve(entries.len());
+        self.liquidity_gross.reserve(entries.len());
+        for &(tick, liq_net, liq_gross) in entries {
+            self.tick_idx.push(tick);
+            self.liquidity_net.push(liq_net);
+            self.liquidity_gross.push(liq_gross);
         }
         Some(RangeU32 { start, len })
     }
@@ -146,6 +225,19 @@ impl TickPageStore {
         Some((
             self.tick_idx.get(start..end)?,
             self.liquidity_net.get(start..end)?,
+        ))
+    }
+
+    /// Borrows the sorted `(tick_idx, liquidity_net, liquidity_gross)` parallel slices for `range`.
+    #[must_use]
+    pub fn page_with_gross(&self, range: RangeU32) -> Option<(&[i32], &[i128], &[u128])> {
+        let start = usize::try_from(range.start).ok()?;
+        let len = usize::try_from(range.len).ok()?;
+        let end = start.checked_add(len)?;
+        Some((
+            self.tick_idx.get(start..end)?,
+            self.liquidity_net.get(start..end)?,
+            self.liquidity_gross.get(start..end)?,
         ))
     }
 }
@@ -180,6 +272,8 @@ pub struct ClmmSoA {
     pub tick_spacing: Vec<i32>,
     /// Slice range into [`Self::ticks`] covering the hydrated initialized-tick window.
     pub tick_page_range: Vec<RangeU32>,
+    /// Authoritative hydrated tick-bitmap word coverage per pool (`R2-M4`).
+    pub hydrated_word_bounds: Vec<TickWordCoverage>,
     /// Shared contiguous initialized-tick pages.
     pub ticks: TickPageStore,
 }
@@ -337,6 +431,8 @@ pub struct PendleLogitSoA {
     pub initial_anchor: Vec<i128>,
     /// Logit `lnFeeRateRoot` parameter.
     pub ln_fee_rate_root: Vec<u64>,
+    /// Pinned treasury fee percentage (`0..=100`, from `MarketState.reserveFeePercent`).
+    pub reserve_fee_percent: Vec<u8>,
     /// Last observed log implied rate.
     pub last_ln_implied_rate: Vec<u64>,
     /// Stored SY/PY exchange index (`1e18`).

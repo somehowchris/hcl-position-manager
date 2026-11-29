@@ -261,11 +261,85 @@ pub(crate) struct NftTransferRecord {
 }
 
 /// Counterparty addresses for an `ERC20.Transfer` log used to distinguish external cashflows
-/// from internal protocol mint/burn/wrap/deposit/withdraw legs (`M13`).
+/// from internal protocol mint/burn/wrap/deposit/withdraw legs (`M13` / `R2-M6`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TransferCounterpartyMeta {
     pub(crate) from: Option<Address>,
     pub(crate) to: Option<Address>,
+}
+
+/// Canonical transaction key grouping logs emitted within the same transaction (`R2-M6`).
+pub(crate) type TxLogKey = (u64, B256, u64);
+
+/// Computes the canonical transaction grouping key for a [`DiscoveredInteraction`].
+#[must_use]
+pub(crate) fn interaction_tx_key(inter: &DiscoveredInteraction) -> TxLogKey {
+    if inter.tx_hash == B256::ZERO {
+        (inter.block_number, B256::ZERO, inter.tx_index)
+    } else {
+        (inter.block_number, inter.tx_hash, 0)
+    }
+}
+
+/// Exact expected ERC-20 transfer leg produced by a decoded protocol lifecycle event (`R2-M6`).
+///
+/// Matched strictly 1:1 against wallet-scoped `ERC20.Transfer` logs in the same transaction by
+/// `(direction, token, counterparty, amount)` so genuine external transfers sharing a batch /
+/// multicall / NFT transaction are NEVER suppressed!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProtocolLifecycleLeg {
+    /// Expected transfer direction relative to the queried wallet (`Inflow` or `Outflow`).
+    pub(crate) direction: InteractionDirection,
+    /// Exact ERC-20 token contract when encoded by the protocol event, or `None` when omitted.
+    pub(crate) token: Option<Address>,
+    /// Expected ERC-20 counterparty (`to` on `Outflow`, `from` on `Inflow`), or `None` when a
+    /// protocol moves funds through an unencoded receipt/aToken contract while fixing `token`.
+    pub(crate) counterparty: Option<Address>,
+    /// Optional alternative counterparty (e.g. intermediating router `sender` or vault contract).
+    pub(crate) alt_counterparty: Option<Address>,
+    /// Exact raw ERC-20 transfer amount expected for this protocol leg.
+    pub(crate) amount: U256,
+}
+
+impl ProtocolLifecycleLeg {
+    /// Returns `true` iff an `ERC20.Transfer` leg matches this expected protocol lifecycle leg.
+    #[must_use]
+    pub(crate) fn matches_erc20_transfer(
+        self,
+        direction: InteractionDirection,
+        token: Address,
+        counterparty: Option<Address>,
+        amount: U256,
+    ) -> bool {
+        if self.direction != direction || self.amount.is_zero() || self.amount != amount {
+            return false;
+        }
+        if let Some(expected_tok) = self.token
+            && expected_tok != token
+        {
+            return false;
+        }
+        if let Some(expected_cp) = self.counterparty {
+            let matches_primary = counterparty == Some(expected_cp);
+            let matches_alt =
+                self.alt_counterparty.is_some() && counterparty == self.alt_counterparty;
+            if !matches_primary && !matches_alt {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Specificity rank so legs constraining both `token` and `counterparty` bind before looser
+    /// single-constraint legs during 1:1 matching.
+    #[must_use]
+    pub(crate) const fn specificity_rank(self) -> u8 {
+        match (self.token.is_some(), self.counterparty.is_some()) {
+            (true, true) => 2,
+            (true, false) | (false, true) => 1,
+            (false, false) => 0,
+        }
+    }
 }
 
 /// Footprint extracted purely from adaptive chunked `eth_getLogs` for an arbitrary wallet.
@@ -280,6 +354,9 @@ pub(crate) struct WalletLogFootprint {
     pub(crate) nft_transfers: Vec<NftTransferRecord>,
     /// Counterparty addresses keyed by `(block_number, tx_index, log_index)` for `ERC20.Transfer`.
     pub(crate) erc20_transfer_meta: BTreeMap<(u64, u64, u64), TransferCounterpartyMeta>,
+    /// Exact expected 1:1 ERC-20 transfer legs decoded from protocol lifecycle events, grouped by
+    /// canonical transaction key (`R2-M6`).
+    pub(crate) protocol_legs: BTreeMap<TxLogKey, Vec<ProtocolLifecycleLeg>>,
 }
 
 impl WalletLogFootprint {
@@ -322,6 +399,7 @@ impl WalletLogFootprint {
             nft_holdings,
             nft_transfers: Vec::new(),
             erc20_transfer_meta: BTreeMap::new(),
+            protocol_legs: BTreeMap::new(),
         }
     }
 }
@@ -536,8 +614,8 @@ pub(crate) async fn scan_wallet_log_footprint(
             spec.owner, blk, tx_idx, log_idx, emitter, protocol, event_name, &log,
         );
 
-        // Record ERC-20 transfer counterparties so history cashflow classification can filter
-        // internal protocol mint/burn/wrap legs accurately (`M13`).
+        // Record ERC-20 transfer counterparties and exact 1:1 protocol lifecycle legs so history
+        // cashflow classification filters ONLY matched internal legs (`M13` / `R2-M6`).
         if topic0 == erc20_abi::Transfer::SIGNATURE_HASH && log.topics().len() == 3 {
             footprint.erc20_transfer_meta.insert(
                 (blk, tx_idx, log_idx),
@@ -546,6 +624,13 @@ pub(crate) async fn scan_wallet_log_footprint(
                     to: topic_to_address(log.topics().get(2).copied()),
                 },
             );
+        } else {
+            let tx_key = interaction_tx_key(&interaction);
+            let legs = footprint.protocol_legs.entry(tx_key).or_default();
+            extract_protocol_lifecycle_legs(spec.owner, emitter, &log, legs);
+            if legs.is_empty() {
+                footprint.protocol_legs.remove(&tx_key);
+            }
         }
 
         // Track NFT holdings if ERC-721 Transfer (4 topics: sig, from, to, tokenId).
@@ -602,9 +687,11 @@ pub(crate) async fn execute_pinned_discovery_probes(
     footprint: &WalletLogFootprint,
     extra_tokens: &[Address],
 ) -> Result<(Known<U256>, Vec<DiscoveredPosition>, usize), IndexerError> {
-    // 1. Fetch native gas balance pinned to `header` (honest Known on failure!).
+    // 1. Fetch native gas balance pinned to `header` (propagate explicit reorg detection;
+    //    surface archive/transport failures honestly via `Known::Unavailable`!).
     let native_balance = match client.get_balance_pinned(header, spec.owner).await {
         Ok(bal) => Known::Known(bal),
+        Err(err @ RpcError::ReorgDetected { .. }) => return Err(IndexerError::Rpc(err)),
         Err(err) => Known::Unavailable(classify_rpc_unavailable(&err)),
     };
 
@@ -685,6 +772,7 @@ pub(crate) async fn execute_pinned_discovery_probes(
 
     let results = match client.multicall3_pinned(header, &mc_requests).await {
         Ok(res) => res,
+        Err(err @ RpcError::ReorgDetected { .. }) => return Err(IndexerError::Rpc(err)),
         Err(err) => {
             // Whole-batch failure (e.g., archive state unavailable at historical block):
             // return honest Known::Unavailable for every tracked position instead of fabricating 0!
@@ -1536,5 +1624,453 @@ fn decode_wallet_interaction(
         asset: emitter,
         amount: first_word_amount,
         token_id: None,
+    }
+}
+
+fn push_nonzero_leg(out: &mut Vec<ProtocolLifecycleLeg>, leg: ProtocolLifecycleLeg) {
+    if !leg.amount.is_zero() {
+        out.push(leg);
+    }
+}
+
+/// Extracts exact expected 1:1 ERC-20 transfer legs from decoded protocol lifecycle events so
+/// `history` suppresses ONLY matched internal protocol legs — NEVER unrelated external transfers
+/// sharing a batch/multicall/NFT transaction (`R2-M6`).
+fn extract_protocol_lifecycle_legs(
+    owner: Address,
+    emitter: Address,
+    log: &Log,
+    out: &mut Vec<ProtocolLifecycleLeg>,
+) {
+    let Some(&topic0) = log.topics().first() else {
+        return;
+    };
+    if topic0 == erc20_abi::Transfer::SIGNATURE_HASH
+        || topic0 == erc721_abi::Transfer::SIGNATURE_HASH
+    {
+        return;
+    }
+
+    if extract_erc4626_legs(owner, emitter, topic0, log, out)
+        || extract_gauge_clm_makina_legs(owner, emitter, topic0, log, out)
+        || extract_aave_v2_v3_legs(topic0, log, out)
+    {
+        return;
+    }
+    extract_aave_v4_legs(owner, emitter, topic0, log, out);
+}
+
+fn extract_erc4626_legs(
+    owner: Address,
+    emitter: Address,
+    topic0: B256,
+    log: &Log,
+    out: &mut Vec<ProtocolLifecycleLeg>,
+) -> bool {
+    let data = log.data();
+
+    // 1. ERC-4626 Deposit(sender, owner, assets, shares)
+    if topic0 == erc4626_abi::Deposit::SIGNATURE_HASH
+        && let Ok(ev) = erc4626_abi::Deposit::decode_log_data(data)
+    {
+        let sender = topic_to_address(log.topics().get(1).copied());
+        let ev_owner = topic_to_address(log.topics().get(2).copied());
+        let router_alt = sender.filter(|&s| s != owner && s != emitter);
+        if sender == Some(owner) || ev_owner == Some(owner) || ev_owner.is_none() {
+            push_nonzero_leg(
+                out,
+                ProtocolLifecycleLeg {
+                    direction: InteractionDirection::Outflow,
+                    token: None,
+                    counterparty: Some(emitter),
+                    alt_counterparty: router_alt,
+                    amount: ev.assets,
+                },
+            );
+        }
+        if ev_owner == Some(owner) || ev_owner.is_none() {
+            push_nonzero_leg(
+                out,
+                ProtocolLifecycleLeg {
+                    direction: InteractionDirection::Inflow,
+                    token: Some(emitter),
+                    counterparty: Some(Address::ZERO),
+                    alt_counterparty: Some(emitter),
+                    amount: ev.shares,
+                },
+            );
+        }
+        return true;
+    }
+
+    // 2. ERC-4626 Withdraw(sender, receiver, owner, assets, shares)
+    if topic0 == erc4626_abi::Withdraw::SIGNATURE_HASH
+        && let Ok(ev) = erc4626_abi::Withdraw::decode_log_data(data)
+    {
+        let sender = topic_to_address(log.topics().get(1).copied());
+        let receiver = topic_to_address(log.topics().get(2).copied());
+        let ev_owner = topic_to_address(log.topics().get(3).copied());
+        let router_alt = sender.filter(|&s| s != owner && s != emitter);
+        if ev_owner == Some(owner) || ev_owner.is_none() {
+            push_nonzero_leg(
+                out,
+                ProtocolLifecycleLeg {
+                    direction: InteractionDirection::Outflow,
+                    token: Some(emitter),
+                    counterparty: Some(Address::ZERO),
+                    alt_counterparty: Some(emitter),
+                    amount: ev.shares,
+                },
+            );
+        }
+        if receiver == Some(owner) || receiver.is_none() {
+            push_nonzero_leg(
+                out,
+                ProtocolLifecycleLeg {
+                    direction: InteractionDirection::Inflow,
+                    token: None,
+                    counterparty: Some(emitter),
+                    alt_counterparty: router_alt,
+                    amount: ev.assets,
+                },
+            );
+        }
+        return true;
+    }
+
+    false
+}
+
+fn extract_gauge_clm_makina_legs(
+    owner: Address,
+    emitter: Address,
+    topic0: B256,
+    log: &Log,
+    out: &mut Vec<ProtocolLifecycleLeg>,
+) -> bool {
+    let data = log.data();
+
+    // 3. Solidly Gauge Deposit / Withdraw / ClaimRewards
+    if topic0 == solidly_v2_abi::Deposit::SIGNATURE_HASH
+        && let Ok(ev) = solidly_v2_abi::Deposit::decode_log_data(data)
+    {
+        push_nonzero_leg(
+            out,
+            ProtocolLifecycleLeg {
+                direction: InteractionDirection::Outflow,
+                token: None,
+                counterparty: Some(emitter),
+                alt_counterparty: None,
+                amount: ev.amount,
+            },
+        );
+        return true;
+    }
+    if topic0 == solidly_v2_abi::Withdraw::SIGNATURE_HASH
+        && let Ok(ev) = solidly_v2_abi::Withdraw::decode_log_data(data)
+    {
+        push_nonzero_leg(
+            out,
+            ProtocolLifecycleLeg {
+                direction: InteractionDirection::Inflow,
+                token: None,
+                counterparty: Some(emitter),
+                alt_counterparty: None,
+                amount: ev.amount,
+            },
+        );
+        return true;
+    }
+    if topic0 == rewards_ext::ClaimRewards::SIGNATURE_HASH
+        && let Ok(ev) = rewards_ext::ClaimRewards::decode_log_data(data)
+    {
+        push_nonzero_leg(
+            out,
+            ProtocolLifecycleLeg {
+                direction: InteractionDirection::Inflow,
+                token: None,
+                counterparty: Some(emitter),
+                alt_counterparty: Some(Address::ZERO),
+                amount: ev.amount,
+            },
+        );
+        return true;
+    }
+
+    // 4. Beefy CLM Deposit / Withdraw & Makina Machine Deposit
+    extract_clm_and_makina_legs(owner, emitter, topic0, log, out)
+}
+
+fn extract_clm_and_makina_legs(
+    owner: Address,
+    emitter: Address,
+    topic0: B256,
+    log: &Log,
+    out: &mut Vec<ProtocolLifecycleLeg>,
+) -> bool {
+    let data = log.data();
+
+    if topic0 == beefy_clm_abi::Deposit::SIGNATURE_HASH
+        && let Ok(ev) = beefy_clm_abi::Deposit::decode_log_data(data)
+    {
+        for amt in [ev.amount0, ev.amount1] {
+            push_nonzero_leg(
+                out,
+                ProtocolLifecycleLeg {
+                    direction: InteractionDirection::Outflow,
+                    token: None,
+                    counterparty: Some(emitter),
+                    alt_counterparty: None,
+                    amount: amt,
+                },
+            );
+        }
+        push_nonzero_leg(
+            out,
+            ProtocolLifecycleLeg {
+                direction: InteractionDirection::Inflow,
+                token: Some(emitter),
+                counterparty: Some(Address::ZERO),
+                alt_counterparty: Some(emitter),
+                amount: ev.shares,
+            },
+        );
+        return true;
+    }
+    if topic0 == beefy_clm_abi::Withdraw::SIGNATURE_HASH
+        && let Ok(ev) = beefy_clm_abi::Withdraw::decode_log_data(data)
+    {
+        push_nonzero_leg(
+            out,
+            ProtocolLifecycleLeg {
+                direction: InteractionDirection::Outflow,
+                token: Some(emitter),
+                counterparty: Some(Address::ZERO),
+                alt_counterparty: Some(emitter),
+                amount: ev.shares,
+            },
+        );
+        for amt in [ev.amount0, ev.amount1] {
+            push_nonzero_leg(
+                out,
+                ProtocolLifecycleLeg {
+                    direction: InteractionDirection::Inflow,
+                    token: None,
+                    counterparty: Some(emitter),
+                    alt_counterparty: None,
+                    amount: amt,
+                },
+            );
+        }
+        return true;
+    }
+    if topic0 == makina_abi::Deposit::SIGNATURE_HASH
+        && let Ok(ev) = makina_abi::Deposit::decode_log_data(data)
+    {
+        let sender = topic_to_address(log.topics().get(1).copied());
+        let router_alt = sender.filter(|&s| s != owner && s != emitter);
+        push_nonzero_leg(
+            out,
+            ProtocolLifecycleLeg {
+                direction: InteractionDirection::Outflow,
+                token: None,
+                counterparty: Some(emitter),
+                alt_counterparty: router_alt,
+                amount: ev.assets,
+            },
+        );
+        push_nonzero_leg(
+            out,
+            ProtocolLifecycleLeg {
+                direction: InteractionDirection::Inflow,
+                token: None,
+                counterparty: Some(Address::ZERO),
+                alt_counterparty: Some(emitter),
+                amount: ev.shares,
+            },
+        );
+        return true;
+    }
+    false
+}
+
+fn push_aave_pair(
+    out: &mut Vec<ProtocolLifecycleLeg>,
+    reserve_dir: InteractionDirection,
+    receipt_dir: InteractionDirection,
+    reserve: Address,
+    amount: U256,
+) {
+    push_nonzero_leg(
+        out,
+        ProtocolLifecycleLeg {
+            direction: reserve_dir,
+            token: Some(reserve),
+            counterparty: None,
+            alt_counterparty: None,
+            amount,
+        },
+    );
+    push_nonzero_leg(
+        out,
+        ProtocolLifecycleLeg {
+            direction: receipt_dir,
+            token: None,
+            counterparty: Some(Address::ZERO),
+            alt_counterparty: None,
+            amount,
+        },
+    );
+}
+
+fn extract_aave_v2_v3_legs(topic0: B256, log: &Log, out: &mut Vec<ProtocolLifecycleLeg>) -> bool {
+    let data = log.data();
+    let Some(reserve) = topic_to_address(log.topics().get(1).copied()) else {
+        return false;
+    };
+
+    if topic0 == aave_v3_abi::Supply::SIGNATURE_HASH
+        && let Ok(ev) = aave_v3_abi::Supply::decode_log_data(data)
+    {
+        push_aave_pair(
+            out,
+            InteractionDirection::Outflow,
+            InteractionDirection::Inflow,
+            reserve,
+            ev.amount,
+        );
+        return true;
+    }
+    if topic0 == aave_v3_abi::Deposit::SIGNATURE_HASH
+        && let Ok(ev) = aave_v3_abi::Deposit::decode_log_data(data)
+    {
+        push_aave_pair(
+            out,
+            InteractionDirection::Outflow,
+            InteractionDirection::Inflow,
+            reserve,
+            ev.amount,
+        );
+        return true;
+    }
+    if topic0 == aave_v3_abi::Withdraw::SIGNATURE_HASH
+        && let Ok(ev) = aave_v3_abi::Withdraw::decode_log_data(data)
+    {
+        push_aave_pair(
+            out,
+            InteractionDirection::Inflow,
+            InteractionDirection::Outflow,
+            reserve,
+            ev.amount,
+        );
+        return true;
+    }
+    if topic0 == aave_v3_abi::Borrow::SIGNATURE_HASH
+        && let Ok(ev) = aave_v3_abi::Borrow::decode_log_data(data)
+    {
+        push_aave_pair(
+            out,
+            InteractionDirection::Inflow,
+            InteractionDirection::Inflow,
+            reserve,
+            ev.amount,
+        );
+        return true;
+    }
+    if topic0 == aave_v3_abi::Repay::SIGNATURE_HASH
+        && let Ok(ev) = aave_v3_abi::Repay::decode_log_data(data)
+    {
+        push_aave_pair(
+            out,
+            InteractionDirection::Outflow,
+            InteractionDirection::Outflow,
+            reserve,
+            ev.amount,
+        );
+        return true;
+    }
+    false
+}
+
+fn extract_aave_v4_legs(
+    owner: Address,
+    emitter: Address,
+    topic0: B256,
+    log: &Log,
+    out: &mut Vec<ProtocolLifecycleLeg>,
+) {
+    let data = log.data();
+    let caller = topic_to_address(log.topics().get(2).copied());
+    let alt = caller.filter(|&c| c != owner && c != emitter);
+
+    if topic0 == aave_v4_abi::Supply::SIGNATURE_HASH
+        && let Ok(ev) = aave_v4_abi::Supply::decode_log_data(data)
+    {
+        push_nonzero_leg(
+            out,
+            ProtocolLifecycleLeg {
+                direction: InteractionDirection::Outflow,
+                token: None,
+                counterparty: Some(emitter),
+                alt_counterparty: alt,
+                amount: ev.suppliedAmount,
+            },
+        );
+        push_nonzero_leg(
+            out,
+            ProtocolLifecycleLeg {
+                direction: InteractionDirection::Inflow,
+                token: None,
+                counterparty: Some(Address::ZERO),
+                alt_counterparty: None,
+                amount: ev.suppliedShares,
+            },
+        );
+    } else if topic0 == aave_v4_abi::Withdraw::SIGNATURE_HASH
+        && let Ok(ev) = aave_v4_abi::Withdraw::decode_log_data(data)
+    {
+        push_nonzero_leg(
+            out,
+            ProtocolLifecycleLeg {
+                direction: InteractionDirection::Outflow,
+                token: None,
+                counterparty: Some(Address::ZERO),
+                alt_counterparty: None,
+                amount: ev.withdrawnShares,
+            },
+        );
+        push_nonzero_leg(
+            out,
+            ProtocolLifecycleLeg {
+                direction: InteractionDirection::Inflow,
+                token: None,
+                counterparty: Some(emitter),
+                alt_counterparty: alt,
+                amount: ev.withdrawnAmount,
+            },
+        );
+    } else if topic0 == aave_v4_abi::Borrow::SIGNATURE_HASH
+        && let Ok(ev) = aave_v4_abi::Borrow::decode_log_data(data)
+    {
+        push_nonzero_leg(
+            out,
+            ProtocolLifecycleLeg {
+                direction: InteractionDirection::Inflow,
+                token: None,
+                counterparty: Some(emitter),
+                alt_counterparty: alt,
+                amount: ev.drawnAmount,
+            },
+        );
+        push_nonzero_leg(
+            out,
+            ProtocolLifecycleLeg {
+                direction: InteractionDirection::Inflow,
+                token: None,
+                counterparty: Some(Address::ZERO),
+                alt_counterparty: None,
+                amount: ev.drawnShares,
+            },
+        );
     }
 }

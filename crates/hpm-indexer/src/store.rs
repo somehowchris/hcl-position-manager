@@ -10,19 +10,22 @@
 //!   resumable `eth_getLogs` watermarks, and historical wallet checkpoints.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use alloy_primitives::{Address, B256};
 use hpm_domain::Chain;
-use hpm_pool_state::{B256Bytes, PoolSnapshot, RedbJournal, U256Bytes, apply_forward_delta};
+use hpm_pool_state::{
+    AuxDeltaPresencePolicy, B256Bytes, BlockHeaderRecord, PoolSnapshot, RedbJournal,
+    ReversibleBlockDelta, U256Bytes, apply_forward_delta,
+};
 use hpm_rpc::SnapshotHeader;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::error::IndexerError;
 use crate::hydration::{BalancerVaultBinding, PoolSeed};
@@ -42,10 +45,6 @@ const LOG_WATERMARK_TABLE: TableDefinition<'static, (u64, [u8; 20], [u8; 32]), u
 /// `(chain_id, owner_bytes, block_number) -> rkyv bytes` for cached historical checkpoints.
 const HISTORICAL_CHECKPOINT_TABLE: TableDefinition<'static, (u64, [u8; 20], u64), &'static [u8]> =
     TableDefinition::new("historical_checkpoints");
-
-/// `(chain_id, block_number) -> rkyv ReversibleAuxiliaryDelta` for non-V2/CLMM & tick-page unwind.
-const AUX_DELTAS_TABLE: TableDefinition<'static, (u64, u64), &'static [u8]> =
-    TableDefinition::new("auxiliary_block_deltas");
 
 /// `(chain_id, pool_address) -> rkyv PoolRefreshMetaRecord` (Balancer Vault bindings & Pendle
 /// routers used during pinned `M10` delta refresh).
@@ -97,11 +96,15 @@ pub struct Erc4626AuxDelta {
     pub next_max_redeem: U256Bytes,
 }
 
-/// Reversible before/after diff for one CLMM `TickPageStore` `(pool_row, tick_idx)` entry (`M11`).
+/// Reversible before/after diff for one CLMM `TickPageStore` `(pool_row, tick_idx)` entry
+/// (`M11` / `R2-M4`).
 ///
-/// When `existed_before` is `false`, `tick_idx` was newly initialized inside the hydrated window
-/// during this block: forward replay inserts `(tick_idx, next_liquidity_net)` in sorted order
-/// (shifting subsequent `tick_page_range` offsets), and reverse rollback removes it cleanly!
+/// Tracks BOTH `liquidity_net` and `liquidity_gross` symmetrically with zero bool fields:
+/// - `prev_liquidity_gross == 0 && next_liquidity_gross > 0`: inserts tick in sorted order on
+///   forward replay, removes on reverse rollback.
+/// - `prev_liquidity_gross > 0 && next_liquidity_gross > 0`: updates `(net, gross)` in-place.
+/// - `prev_liquidity_gross > 0 && next_liquidity_gross == 0`: removes cleared tick on forward
+///   replay (eliminating ghost swap steps), re-inserts on reverse rollback!
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct ClmmTickNetAuxDelta {
     /// Owning CLMM partition (`UniV3`, `AeroCl`, or `UniV4`).
@@ -110,12 +113,14 @@ pub struct ClmmTickNetAuxDelta {
     pub pool_row_index: u32,
     /// Tick index (`int24`).
     pub tick_idx: i32,
-    /// `true` iff `tick_idx` already existed in `ClmmSoA::ticks` before this block.
-    pub existed_before: bool,
-    /// Pre-block `liquidity_net` (`0` when `!existed_before`).
+    /// Pre-block `liquidity_net` (`0` when `prev_liquidity_gross == 0`).
     pub prev_liquidity_net: i128,
-    /// Post-block `liquidity_net`.
+    /// Pre-block `liquidity_gross` (`0` iff the tick was absent before this block).
+    pub prev_liquidity_gross: u128,
+    /// Post-block `liquidity_net` (`0` when `next_liquidity_gross == 0`).
     pub next_liquidity_net: i128,
+    /// Post-block `liquidity_gross` (`0` iff the tick was cleared and removed in this block).
+    pub next_liquidity_gross: u128,
 }
 
 /// Reversible before/after diff for one `CurveNgSoA` row (`M10`).
@@ -177,6 +182,8 @@ pub struct PendleAuxDelta {
     pub prev_expiry: u64,
     /// Pre-block `ln_fee_rate_root`.
     pub prev_ln_fee_rate_root: u64,
+    /// Pre-block pinned treasury `reserve_fee_percent` (`0..=100`).
+    pub prev_reserve_fee_percent: u8,
     /// Pre-block `last_ln_implied_rate`.
     pub prev_last_ln_implied_rate: u64,
     /// Pre-block `py_index_stored`.
@@ -195,6 +202,8 @@ pub struct PendleAuxDelta {
     pub next_expiry: u64,
     /// Post-block `ln_fee_rate_root`.
     pub next_ln_fee_rate_root: u64,
+    /// Post-block pinned treasury `reserve_fee_percent` (`0..=100`).
+    pub next_reserve_fee_percent: u8,
     /// Post-block `last_ln_implied_rate`.
     pub next_last_ln_implied_rate: u64,
     /// Post-block `py_index_stored`.
@@ -312,6 +321,7 @@ pub struct IndexerStore {
     journal: RedbJournal,
     meta_db: Database,
     active_snapshots: scc::HashMap<Chain, Arc<PoolSnapshot>>,
+    chain_sync_locks: scc::HashMap<Chain, Arc<AsyncMutex<()>>>,
 }
 
 impl IndexerStore {
@@ -354,9 +364,6 @@ impl IndexerStore {
             let _ = write_txn
                 .open_table(HISTORICAL_CHECKPOINT_TABLE)
                 .map_err(|e| IndexerError::Store(Cow::Owned(format!("init checkpoints: {e}"))))?;
-            let _ = write_txn
-                .open_table(AUX_DELTAS_TABLE)
-                .map_err(|e| IndexerError::Store(Cow::Owned(format!("init aux deltas: {e}"))))?;
             let _ = write_txn.open_table(POOL_REFRESH_META_TABLE).map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("init pool refresh meta: {e}")))
             })?;
@@ -366,15 +373,40 @@ impl IndexerStore {
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("commit init txn: {e}"))))?;
 
         let active_snapshots = scc::HashMap::new();
+        let chain_sync_locks = scc::HashMap::new();
         let store = Self {
             data_dir: data_dir.to_path_buf(),
             snapshot_dir,
             journal,
             meta_db,
             active_snapshots,
+            chain_sync_locks,
         };
         store.recover_published_snapshots()?;
         Ok(store)
+    }
+
+    /// Returns the per-chain async synchronization lock serializing delta sync, journal
+    /// reconciliation, reorg rollbacks, and snapshot commits (`R2-M3`).
+    #[must_use]
+    pub fn chain_sync_lock(&self, chain: Chain) -> Arc<AsyncMutex<()>> {
+        if let Some(lock) = self
+            .chain_sync_locks
+            .read_sync(&chain, |_, v| Arc::clone(v))
+        {
+            return lock;
+        }
+        let created = Arc::new(AsyncMutex::new(()));
+        match self
+            .chain_sync_locks
+            .insert_sync(chain, Arc::clone(&created))
+        {
+            Ok(()) => created,
+            Err(_) => self
+                .chain_sync_locks
+                .read_sync(&chain, |_, v| Arc::clone(v))
+                .unwrap_or(created),
+        }
     }
 
     /// Root data directory containing `index.redb`, `history_cache.redb`, and `snapshots/`.
@@ -769,115 +801,89 @@ impl IndexerStore {
         Ok(found)
     }
 
-    /// Persists a reversible auxiliary-pool delta (`AeroV2`, `Erc4626`, and CLMM `TickPageStore`
-    /// `liquidity_net`) for `(chain, block)`.
+    /// Atomically persists `(BlockHeaderRecord, ReversibleBlockDelta, ReversibleAuxiliaryDelta)`
+    /// inside **ONE** `RedbJournal` ACID write transaction (`R2-M3`), eliminating any crash or
+    /// concurrency window between primary and auxiliary rollback data.
     ///
     /// # Errors
     ///
-    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on persistence failure.
-    pub fn put_auxiliary_delta(
+    /// Returns [`IndexerError`] on header/aux block mismatch, parent-hash continuity failure,
+    /// `rkyv` serialization failure, or `redb` commit failure.
+    pub fn append_block_delta_atomic(
         &self,
         chain: Chain,
-        delta: &ReversibleAuxiliaryDelta,
+        header: BlockHeaderRecord,
+        delta: &ReversibleBlockDelta,
+        aux: &ReversibleAuxiliaryDelta,
     ) -> Result<(), IndexerError> {
-        let cid = chain.chain_id().0;
-        let encoded = rkyv::to_bytes::<RkyvError>(delta)
-            .map_err(|e| IndexerError::Archive(Cow::Owned(format!("encode aux delta: {e}"))))?;
-        let write_txn = self
-            .meta_db
-            .begin_write()
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin aux delta write: {e}"))))?;
-        {
-            let mut table = write_txn
-                .open_table(AUX_DELTAS_TABLE)
-                .map_err(|e| IndexerError::Store(Cow::Owned(format!("open aux deltas: {e}"))))?;
-            table
-                .insert((cid, delta.block_number), encoded.as_slice())
-                .map_err(|e| IndexerError::Store(Cow::Owned(format!("insert aux delta: {e}"))))?;
+        if aux.block_number != header.block_number || aux.block_hash != header.block_hash {
+            return Err(IndexerError::PoolState(
+                hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                    "auxiliary delta ({}, {}) disagrees with header ({}, {})",
+                    aux.block_number, aux.block_hash, header.block_number, header.block_hash
+                )),
+            ));
         }
-        write_txn
-            .commit()
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("commit aux delta: {e}"))))?;
+        let encoded_aux = rkyv::to_bytes::<RkyvError>(aux)
+            .map_err(|e| IndexerError::Archive(Cow::Owned(format!("encode aux delta: {e}"))))?;
+        self.journal
+            .append_block_delta_with_aux(chain, header, delta, encoded_aux.as_slice())?;
         Ok(())
     }
 
-    /// Loads all reversible auxiliary-pool deltas for blocks strictly above `common_ancestor_block`
-    /// in reverse block order (highest block first) without mutating storage.
+    /// Decodes a raw `rkyv`-archived [`ReversibleAuxiliaryDelta`] payload from `RedbJournal`.
     ///
     /// # Errors
     ///
-    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on read/decode failure.
+    /// Returns [`IndexerError::Archive`] if `raw` is corrupted.
+    pub fn decode_auxiliary_delta_bytes(
+        raw: &[u8],
+    ) -> Result<ReversibleAuxiliaryDelta, IndexerError> {
+        decode_aux_delta(raw)
+    }
+
+    /// Loads all atomically committed reversible auxiliary-pool deltas strictly above
+    /// `common_ancestor_block` in reverse block order (highest block first), failing closed if ANY
+    /// journaled block is missing its atomic auxiliary row (`R2-M3`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError`] on missing ancestor, hash-chain failure, missing auxiliary row, or
+    /// decode failure.
     pub fn plan_auxiliary_rollback(
         &self,
         chain: Chain,
         common_ancestor_block: u64,
+        expected_ancestor_hash: B256Bytes,
     ) -> Result<Vec<ReversibleAuxiliaryDelta>, IndexerError> {
-        let Some(start) = common_ancestor_block.checked_add(1) else {
-            return Ok(Vec::new());
-        };
-        let cid = chain.chain_id().0;
-        let read_txn = self
-            .meta_db
-            .begin_read()
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin aux plan read: {e}"))))?;
-        let table = read_txn
-            .open_table(AUX_DELTAS_TABLE)
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("open aux deltas: {e}"))))?;
-        let mut out = Vec::new();
-        for entry in table
-            .range((cid, start)..=(cid, u64::MAX))
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("range aux deltas: {e}"))))?
-        {
-            let (_k, v) = entry
-                .map_err(|e| IndexerError::Store(Cow::Owned(format!("iter aux deltas: {e}"))))?;
-            out.push(decode_aux_delta(v.value())?);
-        }
-        out.reverse();
-        Ok(out)
-    }
-
-    /// Deletes all reversible auxiliary-pool deltas strictly above `common_ancestor_block`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`IndexerError::Store`] on `redb` delete failure.
-    pub fn truncate_auxiliary_deltas_above(
-        &self,
-        chain: Chain,
-        common_ancestor_block: u64,
-    ) -> Result<(), IndexerError> {
-        let Some(start) = common_ancestor_block.checked_add(1) else {
-            return Ok(());
-        };
-        let cid = chain.chain_id().0;
-        let write_txn = self
-            .meta_db
-            .begin_write()
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin aux truncate: {e}"))))?;
-        {
-            let mut table = write_txn
-                .open_table(AUX_DELTAS_TABLE)
-                .map_err(|e| IndexerError::Store(Cow::Owned(format!("open aux deltas: {e}"))))?;
-            let mut keys = Vec::new();
-            for entry in table
-                .range((cid, start)..=(cid, u64::MAX))
-                .map_err(|e| IndexerError::Store(Cow::Owned(format!("range aux deltas: {e}"))))?
+        let planned = self.journal.plan_rollback_to_block_with_aux(
+            chain,
+            common_ancestor_block,
+            expected_ancestor_hash,
+            AuxDeltaPresencePolicy::RequirePresent,
+        )?;
+        let mut out = Vec::with_capacity(planned.len());
+        for item in planned {
+            let raw = item.aux_bytes.ok_or_else(|| {
+                IndexerError::PoolState(hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                    "missing atomic auxiliary delta row for block {}",
+                    item.delta.block_number
+                )))
+            })?;
+            let aux = decode_aux_delta(&raw)?;
+            if aux.block_number != item.delta.block_number
+                || aux.block_hash != item.delta.block_hash
             {
-                let (k, _) = entry.map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("iter aux deltas: {e}")))
-                })?;
-                keys.push(k.value());
+                return Err(IndexerError::PoolState(
+                    hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                        "auxiliary delta header mismatch at block {}",
+                        item.delta.block_number
+                    )),
+                ));
             }
-            for k in keys {
-                let _ = table.remove(k).map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("remove aux delta: {e}")))
-                })?;
-            }
+            out.push(aux);
         }
-        write_txn
-            .commit()
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("commit aux truncate: {e}"))))?;
-        Ok(())
+        Ok(out)
     }
 
     /// Persists Balancer Vault bindings (`V2` / `V3`) and Pendle router addresses extracted from
@@ -1120,18 +1126,17 @@ impl IndexerStore {
         Ok(())
     }
 
-    /// Reconciles the active snapshot for `chain` with committed `RedbJournal` + auxiliary deltas
-    /// (`M8` / Codex P1 #1):
-    /// 1. Truncates any uncommitted orphan `AUX_DELTAS_TABLE` entries strictly above `journal_tip`.
-    /// 2. If `journal_tip.block_number > active.header.block_number`, replays the validated
-    ///    contiguous `(ReversibleBlockDelta, ReversibleAuxiliaryDelta)` pairs forward onto the
-    ///    snapshot, validates invariants, and durably publishes the caught-up snapshot so
-    ///    restarts and retries NEVER get stuck behind the journal!
+    /// Reconciles the active snapshot for `chain` with committed `RedbJournal` + atomic auxiliary
+    /// deltas (`M8` / `R2-M3`):
+    /// - If `journal_tip.block_number > active.header.block_number`, replays the validated
+    ///   contiguous `(ReversibleBlockDelta, ReversibleAuxiliaryDelta)` pairs forward onto the
+    ///   snapshot, requiring an atomic auxiliary row for EVERY replayed block (failing closed if
+    ///   missing!), validates invariants, and durably publishes the caught-up snapshot.
     ///
     /// # Errors
     ///
-    /// Returns [`IndexerError`] on journal continuity, auxiliary-delta hash mismatch, or disk
-    /// publication failure.
+    /// Returns [`IndexerError`] on journal continuity, missing auxiliary row, hash mismatch, or
+    /// disk publication failure.
     pub fn reconcile_snapshot_with_journal(
         &self,
         chain: Chain,
@@ -1139,9 +1144,6 @@ impl IndexerStore {
         let Some(tip) = self.journal.latest_block(chain)? else {
             return Ok(self.active_snapshot(chain));
         };
-        // Clean up any uncommitted aux delta written before a crash prior to primary journal commit.
-        self.truncate_auxiliary_deltas_above(chain, tip.block_number)?;
-
         let Some(active) = self.active_snapshot(chain) else {
             return Ok(None);
         };
@@ -1164,21 +1166,34 @@ impl IndexerStore {
         if journal_tip_block <= working.header.block_number {
             return Ok(working);
         }
-        // `plan_rollback_to_block` validates ancestor hash + contiguous parent hashes up to tip!
-        let mut forward_deltas = self.journal.plan_rollback_to_block(
+        // `plan_rollback_to_block_with_aux` validates ancestor hash, contiguous parent hashes,
+        // AND fails closed if ANY replayed block is missing its atomic `AUX_DELTAS_TABLE` row!
+        let mut forward_items = self.journal.plan_rollback_to_block_with_aux(
             chain,
             working.header.block_number,
             working.header.block_hash,
+            AuxDeltaPresencePolicy::RequirePresent,
         )?;
-        forward_deltas.reverse();
+        forward_items.reverse();
 
-        let aux_rev = self.plan_auxiliary_rollback(chain, working.header.block_number)?;
-        let mut aux_by_block: BTreeMap<u64, ReversibleAuxiliaryDelta> = BTreeMap::new();
-        for aux in aux_rev {
-            aux_by_block.insert(aux.block_number, aux);
-        }
+        for item in forward_items {
+            let delta = item.delta;
+            let raw_aux = item.aux_bytes.ok_or_else(|| {
+                IndexerError::PoolState(hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                    "missing atomic auxiliary delta row for block {} during snapshot reconciliation",
+                    delta.block_number
+                )))
+            })?;
+            let aux = decode_aux_delta(&raw_aux)?;
+            if aux.block_number != delta.block_number || aux.block_hash != delta.block_hash {
+                return Err(IndexerError::PoolState(
+                    hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                        "auxiliary delta block_hash mismatch at block {} during reconciliation",
+                        delta.block_number
+                    )),
+                ));
+            }
 
-        for delta in forward_deltas {
             let hdr = self
                 .journal
                 .block_header(chain, delta.block_number)?
@@ -1191,17 +1206,7 @@ impl IndexerStore {
                     ))
                 })?;
             apply_forward_delta(&mut working, &delta)?;
-            if let Some(aux) = aux_by_block.get(&delta.block_number) {
-                if aux.block_hash != delta.block_hash {
-                    return Err(IndexerError::PoolState(
-                        hpm_pool_state::PoolStateError::JournalIntegrity(format!(
-                            "auxiliary delta block_hash mismatch at block {} during reconciliation",
-                            delta.block_number
-                        )),
-                    ));
-                }
-                crate::delta_sync::apply_forward_auxiliary_delta(&mut working, aux)?;
-            }
+            crate::delta_sync::apply_forward_auxiliary_delta(&mut working, &aux)?;
             working.header.block_number = hdr.block_number;
             working.header.block_hash = hdr.block_hash;
             working.header.parent_hash = hdr.parent_hash;
@@ -1221,9 +1226,6 @@ impl IndexerStore {
             Chain::ArbitrumOne,
         ] {
             let journal_tip = self.journal.latest_block(chain)?;
-            if let Some(tip) = journal_tip {
-                self.truncate_auxiliary_deltas_above(chain, tip.block_number)?;
-            }
             let latest_path = self
                 .snapshot_dir
                 .join(format!("latest-chain-{}.rkyv", chain.chain_id().0));

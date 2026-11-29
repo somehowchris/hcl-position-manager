@@ -22,8 +22,8 @@ use hpm_domain::Chain;
 use hpm_pool_state::{
     AddressBytes, AeroV2SoA, BalancerSoA, ClmmSoA, CurveNgSoA, CustodyKind, Erc4626EdgeSoA,
     HookPolicy, PendleLogitSoA, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag,
-    PoolLocator, PoolSnapshot, PoolSnapshotHeader, RangeU32, SolidlyCurveKind, TokenFlags, TokenId,
-    TokenMeta, U256Bytes, UniV2SoA, UniV4PoolKey, UniV4SoA, VaultPauseState,
+    PoolLocator, PoolSnapshot, PoolSnapshotHeader, RangeU32, SolidlyCurveKind, TickWordCoverage,
+    TokenFlags, TokenId, TokenMeta, U256Bytes, UniV2SoA, UniV4PoolKey, UniV4SoA, VaultPauseState,
 };
 use hpm_protocols::abi::{
     erc20 as erc20_abi, erc4626 as erc4626_abi, pendle as pendle_abi, solidly_v2 as solidly_v2_abi,
@@ -976,7 +976,8 @@ enum HydratedPoolData {
         fee_ppm: u32,
         tick_spacing: i32,
         tick_window_words: u16,
-        ticks: Vec<(i32, i128)>,
+        hydrated_word_bounds: TickWordCoverage,
+        ticks: Vec<(i32, i128, u128)>,
         tvl_e18: u128,
     },
     UniV4 {
@@ -992,7 +993,8 @@ enum HydratedPoolData {
         fee_ppm: u32,
         tick_spacing: i32,
         tick_window_words: u16,
-        ticks: Vec<(i32, i128)>,
+        hydrated_word_bounds: TickWordCoverage,
+        ticks: Vec<(i32, i128, u128)>,
         tvl_e18: u128,
     },
     CurveNg {
@@ -1029,6 +1031,7 @@ enum HydratedPoolData {
         scalar_root: i128,
         initial_anchor: i128,
         ln_fee_rate_root: u64,
+        reserve_fee_percent: u8,
         last_ln_implied_rate: u64,
         py_index_stored: U256,
         tvl_e18: u128,
@@ -1063,17 +1066,23 @@ impl HydratedPoolData {
     }
 }
 
-/// Computes vault-wide ERC-4626 redeemable share capacity (`M17`) from liquid underlying balance
-/// held by the vault (`min(vault_underlying_balance, total_assets)`), delegating directly to
-/// [`hpm_protocols::math::erc4626::vault_wide_max_redeem_shares`].
+/// Computes vault-wide ERC-4626 redeemable share capacity (`M17` / `R2-M5`) from liquid underlying
+/// balance held by the vault (`min(vault_underlying_balance, total_assets)`), delegating directly
+/// to [`hpm_protocols::math::erc4626::vault_wide_max_redeem_shares`].
+///
+/// Fails closed to `U256::ZERO` whenever `asset.balanceOf(vault)` failed or returned malformed
+/// data — NEVER optimistically assumes `totalAssets` is liquid!
 pub(crate) fn compute_erc4626_max_redeem(
     total_assets: U256,
     total_supply: U256,
     vault_underlying_balance: Option<U256>,
     pause_state: VaultPauseState,
 ) -> U256 {
+    let Some(liquid_balance) = vault_underlying_balance else {
+        return U256::ZERO;
+    };
     hpm_protocols::math::erc4626::vault_wide_max_redeem_shares(
-        vault_underlying_balance.unwrap_or(total_assets),
+        liquid_balance,
         total_assets,
         total_supply,
         pause_state,
@@ -1258,6 +1267,7 @@ fn decode_pass1_pool(
                 fee_ppm: live_fee,
                 tick_spacing: live_ts,
                 tick_window_words: *tick_window_words,
+                hydrated_word_bounds: TickWordCoverage::None,
                 ticks: Vec::new(),
                 tvl_e18: liq,
             })
@@ -1308,6 +1318,7 @@ fn decode_pass1_pool(
                 fee_ppm: live_fee,
                 tick_spacing: live_ts,
                 tick_window_words: *tick_window_words,
+                hydrated_word_bounds: TickWordCoverage::None,
                 ticks: Vec::new(),
                 tvl_e18: liq,
             })
@@ -1352,6 +1363,7 @@ fn decode_pass1_pool(
                 fee_ppm: effective_fee,
                 tick_spacing: pool_key.tick_spacing,
                 tick_window_words: *tick_window_words,
+                hydrated_word_bounds: TickWordCoverage::None,
                 ticks: Vec::new(),
                 tvl_e18: liq,
             })
@@ -1399,6 +1411,11 @@ fn decode_pass1_pool(
                 u64::try_from(st.expiry).map_err(|_| Cow::Borrowed("Pendle expiry overflow"))?;
             let ln_fee_rate_root = u64::try_from(st.lnFeeRateRoot)
                 .map_err(|_| Cow::Borrowed("Pendle lnFeeRateRoot overflow"))?;
+            let reserve_fee_percent = u8::try_from(st.reserveFeePercent)
+                .map_err(|_| Cow::Borrowed("Pendle reserveFeePercent exceeds u8"))?;
+            if reserve_fee_percent > 100 {
+                return Err(Cow::Borrowed("Pendle reserveFeePercent exceeds 100"));
+            }
             let last_ln_implied_rate = u64::try_from(st.lastLnImpliedRate)
                 .map_err(|_| Cow::Borrowed("Pendle lastLnImpliedRate overflow"))?;
             let sy_u128 = u128::try_from(total_sy).unwrap_or(0);
@@ -1409,7 +1426,7 @@ fn decode_pass1_pool(
                         U256::from(pt_u128),
                         token_meta_for(token_metas, t_pt),
                     ));
-            // Canonical Pendle token order `[PT, SY]` matching `hpm-protocols::math` (`M14`).
+            // Canonical Pendle token order `[PT, SY]` matching `hpm-protocols::math` (`M14` / `R2-M5`).
             Ok(HydratedPoolData::Pendle {
                 market: *market,
                 tokens: [t_pt, t_sy],
@@ -1420,6 +1437,7 @@ fn decode_pass1_pool(
                 scalar_root,
                 initial_anchor: *initial_anchor,
                 ln_fee_rate_root,
+                reserve_fee_percent,
                 last_ln_implied_rate,
                 py_index_stored: py_index,
                 tvl_e18: tvl,
@@ -1592,6 +1610,11 @@ fn decode_balancer_balances_and_scaling(
                     "BalancerV3.VaultExtension.getPoolTokenInfo decode: {e}"
                 ))
             })?;
+            if ret.tokenInfo.len() != n {
+                return Err(Cow::Borrowed(
+                    "BalancerV3 VaultExtension tokenInfo length mismatch",
+                ));
+            }
             (ret.tokens, ret.balancesRaw)
         }
     };
@@ -1607,23 +1630,18 @@ fn decode_balancer_balances_and_scaling(
         ));
     }
 
-    let scaling_factors = match (vault_binding, results.get(2)) {
-        (BalancerVaultBinding::V2 { .. }, Some(r)) if r.succeeded => {
-            let s = balancer_ext::getScalingFactorsCall::abi_decode_returns(r.return_data.as_ref())
-                .map_err(|e| Cow::Owned(format!("BalancerV2.getScalingFactors decode: {e}")))?;
-            if s.len() != n {
-                return Err(Cow::Borrowed("Balancer.getScalingFactors length mismatch"));
-            }
-            s
-        }
-        (BalancerVaultBinding::V3 { .. }, Some(r)) if r.succeeded => {
-            let rates =
-                balancer_ext::getPoolTokenRatesCall::abi_decode_returns(r.return_data.as_ref())
-                    .map_err(|e| {
-                        Cow::Owned(format!(
-                            "BalancerV3.VaultExtension.getPoolTokenRates decode: {e}"
-                        ))
-                    })?;
+    // Balancer V3 MUST always decode live `VaultExtension.getPoolTokenRates` (fail closed — NEVER
+    // silently substitute decimal-only scaling for a rate-bearing V3 pool!) (`R2-M5`).
+    let scaling_factors = match vault_binding {
+        BalancerVaultBinding::V3 { .. } => {
+            let raw_rates =
+                require_ok_bytes(results, 2, "BalancerV3.VaultExtension.getPoolTokenRates")?;
+            let rates = balancer_ext::getPoolTokenRatesCall::abi_decode_returns(raw_rates)
+                .map_err(|e| {
+                    Cow::Owned(format!(
+                        "BalancerV3.VaultExtension.getPoolTokenRates decode: {e}"
+                    ))
+                })?;
             if rates.decimalScalingFactors.len() != n || rates.tokenRates.len() != n {
                 return Err(Cow::Borrowed(
                     "BalancerV3.getPoolTokenRates length mismatch",
@@ -1635,6 +1653,11 @@ fn decode_balancer_balances_and_scaling(
                 .iter()
                 .zip(rates.tokenRates.iter())
             {
+                if dec_scale.is_zero() || rate.is_zero() {
+                    return Err(Cow::Borrowed(
+                        "BalancerV3.getPoolTokenRates returned zero scale or rate",
+                    ));
+                }
                 let eff = dec_scale
                     .checked_mul(*rate)
                     .ok_or(Cow::Borrowed("BalancerV3 scaling factor overflow"))?;
@@ -1642,13 +1665,26 @@ fn decode_balancer_balances_and_scaling(
             }
             combined
         }
-        _ => token_ids
-            .iter()
-            .map(|&tid| {
-                let dec = token_meta_for(token_metas, tid).map_or(18, |m| m.decimals);
-                pow10_u256(36u8.saturating_sub(dec))
-            })
-            .collect(),
+        BalancerVaultBinding::V2 { .. } => match results.get(2) {
+            Some(r) if r.succeeded => {
+                let s =
+                    balancer_ext::getScalingFactorsCall::abi_decode_returns(r.return_data.as_ref())
+                        .map_err(|e| {
+                            Cow::Owned(format!("BalancerV2.getScalingFactors decode: {e}"))
+                        })?;
+                if s.len() != n {
+                    return Err(Cow::Borrowed("Balancer.getScalingFactors length mismatch"));
+                }
+                s
+            }
+            _ => token_ids
+                .iter()
+                .map(|&tid| {
+                    let dec = token_meta_for(token_metas, tid).map_or(18, |m| m.decimals);
+                    pow10_u256(36u8.saturating_sub(dec))
+                })
+                .collect(),
+        },
     };
 
     let swap_fee_raw = match vault_binding {
@@ -1786,6 +1822,7 @@ async fn hydrate_clmm_tick_pages(
 
     let mut bitmap_reqs = Vec::new();
     let mut bitmap_meta = Vec::new();
+    let mut expected_coverage: BTreeMap<usize, TickWordCoverage> = BTreeMap::new();
 
     for (idx, item) in hydrated.iter().enumerate() {
         match item {
@@ -1798,6 +1835,8 @@ async fn hydrate_clmm_tick_pages(
             } if *tick_window_words > 0 && *tick_spacing > 0 => {
                 let center_word = tick_to_word_pos(*tick, *tick_spacing);
                 let half = i32::from(*tick_window_words);
+                let mut min_w = i32::MAX;
+                let mut max_w = i32::MIN;
                 for offset in -half..=half {
                     let Some(word_i32) = center_word.checked_add(offset) else {
                         continue;
@@ -1805,6 +1844,8 @@ async fn hydrate_clmm_tick_pages(
                     let Ok(word_i16) = i16::try_from(word_i32) else {
                         continue;
                     };
+                    min_w = min_w.min(word_i32);
+                    max_w = max_w.max(word_i32);
                     bitmap_reqs.push(mc_allow(
                         *address,
                         univ3_ext::tickBitmapCall {
@@ -1818,6 +1859,9 @@ async fn hydrate_clmm_tick_pages(
                         tick_spacing: *tick_spacing,
                     });
                 }
+                if min_w <= max_w {
+                    expected_coverage.insert(idx, TickWordCoverage::inclusive(min_w, max_w));
+                }
             }
             HydratedPoolData::UniV4 {
                 state_view,
@@ -1829,6 +1873,8 @@ async fn hydrate_clmm_tick_pages(
             } if *tick_window_words > 0 && *tick_spacing > 0 => {
                 let center_word = tick_to_word_pos(*tick, *tick_spacing);
                 let half = i32::from(*tick_window_words);
+                let mut min_w = i32::MAX;
+                let mut max_w = i32::MIN;
                 for offset in -half..=half {
                     let Some(word_i32) = center_word.checked_add(offset) else {
                         continue;
@@ -1836,6 +1882,8 @@ async fn hydrate_clmm_tick_pages(
                     let Ok(word_i16) = i16::try_from(word_i32) else {
                         continue;
                     };
+                    min_w = min_w.min(word_i32);
+                    max_w = max_w.max(word_i32);
                     bitmap_reqs.push(mc_allow(
                         *state_view,
                         uni_v4_abi::getTickBitmapCall {
@@ -1849,6 +1897,9 @@ async fn hydrate_clmm_tick_pages(
                         word_pos: word_i16,
                         tick_spacing: *tick_spacing,
                     });
+                }
+                if min_w <= max_w {
+                    expected_coverage.insert(idx, TickWordCoverage::inclusive(min_w, max_w));
                 }
             }
             _ => {}
@@ -1962,41 +2013,44 @@ async fn hydrate_clmm_tick_pages(
                 );
                 continue;
             }
-            let liq_net_opt = match meta.tag {
+            let tick_liq_opt = match meta.tag {
                 PoolKindTag::UniV3 => {
                     univ3_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
                         .ok()
-                        .map(|t| t.liquidityNet)
+                        .map(|t| (t.liquidityNet, t.liquidityGross))
                 }
                 PoolKindTag::AeroCl => {
                     slipstream_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
                         .ok()
-                        .map(|t| t.liquidityNet)
+                        .map(|t| (t.liquidityNet, t.liquidityGross))
                         .or_else(|| {
                             univ3_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
                                 .ok()
-                                .map(|t| t.liquidityNet)
+                                .map(|t| (t.liquidityNet, t.liquidityGross))
                         })
                 }
                 PoolKindTag::UniV4 => {
                     uni_v4_abi::getTickInfoCall::abi_decode_returns(res.return_data.as_ref())
                         .ok()
-                        .map(|t| t.liquidityNet)
+                        .map(|t| (t.liquidityNet, t.liquidityGross))
                 }
                 _ => None,
             };
-            let Some(liq_net) = liq_net_opt else {
+            let Some((liq_net, liq_gross)) = tick_liq_opt else {
                 failed_pools.insert(
                     meta.hydrated_idx,
                     Cow::Borrowed("CLMM tick ABI decode failed — refusing partial tick window"),
                 );
                 continue;
             };
+            if liq_gross == 0 {
+                continue;
+            }
             if let Some(
                 HydratedPoolData::Clmm { ticks, .. } | HydratedPoolData::UniV4 { ticks, .. },
             ) = hydrated.get_mut(meta.hydrated_idx)
             {
-                ticks.push((meta.tick_idx, liq_net));
+                ticks.push((meta.tick_idx, liq_net, liq_gross));
             }
         }
     }
@@ -2006,9 +2060,21 @@ async fn hydrate_clmm_tick_pages(
             continue;
         }
         match item {
-            HydratedPoolData::Clmm { ticks, .. } | HydratedPoolData::UniV4 { ticks, .. } => {
-                ticks.sort_unstable_by_key(|&(t, _)| t);
-                ticks.dedup_by_key(|(t, _)| *t);
+            HydratedPoolData::Clmm {
+                hydrated_word_bounds,
+                ticks,
+                ..
+            }
+            | HydratedPoolData::UniV4 {
+                hydrated_word_bounds,
+                ticks,
+                ..
+            } => {
+                if let Some(&cov) = expected_coverage.get(&idx) {
+                    *hydrated_word_bounds = cov;
+                }
+                ticks.sort_unstable_by_key(|&(t, _, _)| t);
+                ticks.dedup_by_key(|(t, _, _)| *t);
             }
             _ => {}
         }
@@ -2127,6 +2193,7 @@ fn assemble_pool_snapshot(
                 liquidity,
                 fee_ppm,
                 tick_spacing,
+                hydrated_word_bounds,
                 ticks,
                 tvl_e18,
                 ..
@@ -2139,7 +2206,7 @@ fn assemble_pool_snapshot(
                     .map_err(|_| IndexerError::Overflow("clmm row overflow"))?;
                 let range = table
                     .ticks
-                    .push_page(&ticks)
+                    .push_page_with_gross(&ticks)
                     .ok_or(IndexerError::Overflow("clmm tick store overflow"))?;
                 table.pool_ids.push(pid);
                 table.addresses.push(AddressBytes::from(address));
@@ -2149,6 +2216,7 @@ fn assemble_pool_snapshot(
                 table.fee_ppm.push(fee_ppm);
                 table.tick_spacing.push(tick_spacing);
                 table.tick_page_range.push(range);
+                table.hydrated_word_bounds.push(hydrated_word_bounds);
                 let active = !sqrt_price_x96.is_zero() && liquidity > 0;
                 let flags = build_pool_flags(active, true, false);
                 (
@@ -2172,6 +2240,7 @@ fn assemble_pool_snapshot(
                 liquidity,
                 fee_ppm,
                 tick_spacing,
+                hydrated_word_bounds,
                 ticks,
                 tvl_e18,
                 ..
@@ -2181,7 +2250,7 @@ fn assemble_pool_snapshot(
                 let range = uni_v4
                     .clmm
                     .ticks
-                    .push_page(&ticks)
+                    .push_page_with_gross(&ticks)
                     .ok_or(IndexerError::Overflow("uni_v4 tick store overflow"))?;
                 uni_v4.pool_keys.push(pool_key);
                 uni_v4.hook_policy.push(hook_policy);
@@ -2196,6 +2265,7 @@ fn assemble_pool_snapshot(
                 uni_v4.clmm.fee_ppm.push(fee_ppm);
                 uni_v4.clmm.tick_spacing.push(tick_spacing);
                 uni_v4.clmm.tick_page_range.push(range);
+                uni_v4.clmm.hydrated_word_bounds.push(hydrated_word_bounds);
                 let active = !sqrt_price_x96.is_zero() && liquidity > 0;
                 let hook_safe = hook_policy != HookPolicy::Denied;
                 let flags = build_pool_flags(active, hook_safe, false);
@@ -2312,6 +2382,7 @@ fn assemble_pool_snapshot(
                 scalar_root,
                 initial_anchor,
                 ln_fee_rate_root,
+                reserve_fee_percent,
                 last_ln_implied_rate,
                 py_index_stored,
                 tvl_e18,
@@ -2327,6 +2398,7 @@ fn assemble_pool_snapshot(
                 pendle.scalar_root.push(scalar_root);
                 pendle.initial_anchor.push(initial_anchor);
                 pendle.ln_fee_rate_root.push(ln_fee_rate_root);
+                pendle.reserve_fee_percent.push(reserve_fee_percent);
                 pendle.last_ln_implied_rate.push(last_ln_implied_rate);
                 pendle
                     .py_index_stored
