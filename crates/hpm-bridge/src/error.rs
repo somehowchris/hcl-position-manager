@@ -145,6 +145,15 @@ pub enum BridgeError {
         /// Verified finalized delivered amount.
         verified_delivered: U256,
     },
+    /// Legacy pre-upgrade saga record lacks verified schema v2 source correlation metadata
+    /// (`R2-M10`: must be explicitly re-verified from its canonical source receipt before use).
+    #[error(
+        "legacy saga {saga_id} requires source-receipt reverification before arrival, approval, or broadcast"
+    )]
+    LegacySagaNeedsReverification {
+        /// Saga identifier.
+        saga_id: B256,
+    },
     /// Durable `redb` saga store error.
     #[error("durable saga storage error: {0}")]
     Storage(String),
@@ -175,6 +184,7 @@ impl BridgeError {
             Self::SagaNotFound(_)
             | Self::SagaAlreadyExists(_)
             | Self::IllegalSagaTransition { .. }
+            | Self::LegacySagaNeedsReverification { .. }
             | Self::Storage(_) => DiagCode::E8020,
             Self::Rpc(rpc) => rpc.diag_code(),
         }

@@ -22,18 +22,26 @@ pub mod verifier;
 
 pub use abi::{
     AcrossV3DepositParams, CcipSendParams, CctpV2BurnParams, DecodedAcrossFill,
-    DecodedCcipExecutionState, DecodedCctpMessageReceived, DecodedCctpMintAndWithdraw,
-    DecodedEverclearEvent, DecodedOftReceived, DecodedOpBridgeFinalized,
-    DecodedSuperchainRelayedMessage, EverclearIntentParams, StargateV2SendParams,
+    DecodedAcrossSourceDeposit, DecodedCcipExecutionState, DecodedCcipSourceSend,
+    DecodedCctpMessageReceived, DecodedCctpMintAndWithdraw, DecodedCctpSourceMessage,
+    DecodedEverclearEvent, DecodedEverclearSourceIntent, DecodedOftReceived,
+    DecodedOpBridgeFinalized, DecodedRelayErc20Fulfillment, DecodedSuperchainRelayedMessage,
+    DecodedSuperchainSentMessage, EverclearIntentParams, StargateV2SendParams,
     across_fill_event_topics, across_refund_event_topics, address_to_b256, b256_to_address_strict,
     ccip_execution_state_changed_topic, ccip_execution_state_changed_topics,
     ccip_v16_execution_state_changed_topic, cctp_message_received_topic,
-    cctp_mint_and_withdraw_topic, decode_across_fill_log, decode_across_refund_for_recipient,
-    decode_bool_return, decode_ccip_execution_state, decode_cctp_message_received,
-    decode_cctp_mint_and_withdraw, decode_erc20_transfer, decode_everclear_event,
-    decode_hyperlane_process_id, decode_hyperlane_received_transfer, decode_op_bridge_finalized,
-    decode_op_relayed_message, decode_relay_native_transfer, decode_stargate_oft_received,
-    decode_superchain_relay_erc20, decode_superchain_relayed_message, decode_u256_return,
+    cctp_mint_and_withdraw_topic, compute_relay_erc20_v3_data_hash, decode_across_fill_log,
+    decode_across_refund_for_recipient, decode_across_source_deposit, decode_bool_return,
+    decode_ccip_execution_state, decode_ccip_source_send, decode_cctp_message_received,
+    decode_cctp_mint_and_withdraw, decode_cctp_source_deposit_for_burn,
+    decode_cctp_source_message_sent, decode_erc20_transfer, decode_everclear_event,
+    decode_everclear_source_intent, decode_hyperlane_dispatch_id, decode_hyperlane_process_id,
+    decode_hyperlane_received_transfer, decode_hyperlane_sent_transfer, decode_op_bridge_finalized,
+    decode_op_relayed_message, decode_op_sent_message_extension, decode_op_sent_message_hash,
+    decode_relay_erc20_solver_call_v2, decode_relay_native_solver_call,
+    decode_relay_native_transfer, decode_relay_source_request_id, decode_stargate_oft_received,
+    decode_stargate_oft_sent, decode_superchain_relay_erc20, decode_superchain_relayed_message,
+    decode_superchain_send_erc20, decode_superchain_sent_message, decode_u256_return,
     encode_across_deposit_v3, encode_ccip_get_fee, encode_ccip_send,
     encode_cctp_v2_deposit_for_burn, encode_cctp_v2_receive_message, encode_cctp_v2_used_nonces,
     encode_erc20_approve, encode_erc20_balance_of, encode_erc20_transfer,
@@ -42,9 +50,9 @@ pub use abi::{
     encode_relay_multicall, encode_stargate_v2_quote_send, encode_stargate_v2_send,
     encode_superchain_send_erc20, erc20_transfer_topic, everclear_fill_event_topics,
     hyperlane_process_id_topic, hyperlane_received_transfer_topic, op_bridge_finalized_topics,
-    op_relayed_message_topic, relay_log_matches_request_id, relay_solver_call_executed_topics,
+    op_relayed_message_topic, relay_solver_call_executed_topics,
     relay_solver_native_transfer_topic, stargate_oft_received_topic, superchain_relay_erc20_topic,
-    superchain_relayed_message_topic,
+    superchain_relayed_message_topic, verify_relay_erc20_solver_call_v3,
 };
 pub use adapters::{
     ACROSS_V3_SPOKEPOOL_BASE, ACROSS_V3_SPOKEPOOL_ETH, BridgeAdapter, BridgeBuildParams,
@@ -61,18 +69,19 @@ pub use adapters::{
 };
 pub use error::BridgeError;
 pub use saga::{
-    ApprovePostAsyncRequest, BoundaryProofEnvelope, CONFIRMED_DEST_EXECUTION_DOMAIN,
-    CanonicalVerificationStatus, ConfirmedDestExecutionProof, CreateSagaRequest,
-    CrossChainSagaStore, DestReceiptStatus, ObservedDestFill, PostAsyncApprovalRecord,
+    AcquireSubmissionClaimRequest, ActiveSubmissionClaimRecord, ApprovePostAsyncRequest,
+    BoundaryProofEnvelope, BoundarySubmissionClaim, CURRENT_SAGA_SCHEMA_VERSION, CreateSagaRequest,
+    CrossChainSagaStore, DestEnvelopeRef, ObservedDestFill, PostAsyncApprovalRecord,
     PreAsyncDecision, PreAsyncEligibilityChecks, PreconditionStatus, ReceiptReservationRecord,
-    ReservationCasOutcome, ReservationGrant, SAGA_BOUNDARY_PROOF_DOMAIN, SagaRecord, SagaState,
-    SourceBroadcastRecord, SourceConfirmationRecord, evaluate_pre_async_admission,
+    ReservationCasOutcome, ReservationGrant, SAGA_BOUNDARY_PROOF_DOMAIN, SUBMISSION_CLAIM_DOMAIN,
+    SagaRecord, SagaState, SourceBroadcastRecord, evaluate_pre_async_admission,
     validate_arrival_request_against_saga,
 };
 pub use verifier::{
     ArrivalCheckOutcome, ArrivalProtocolProbe, ArrivalScanWindow, ArrivalVerificationRequest,
     ArrivalVerifier, ConfirmationPolicy, RefundCheckOutcome, RefundVerificationRequest,
-    SourceBridgeCorrelationId, VerifiedArrival,
+    SourceBridgeCorrelationId, VerifiedArrival, VerifiedSourceConfirmation,
+    canonical_wrapped_native,
 };
 
 /// Canonical schema version for cross-chain saga records.

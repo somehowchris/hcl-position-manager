@@ -1,6 +1,7 @@
-//! Isolated transaction signer, pre-broadcast `ExecutionId` + `BoundaryReservationProof` safety
-//! gate, durable `redb` Journal-Before-Broadcast & [`NonceLease`] manager, and RPC-only
-//! [`Broadcaster`] (`SPEC-02`, `FC-01`, `FC-07`, `OFFCHAIN_EVM_DEVSECOPS`).
+//! Isolated transaction signer, pre-broadcast `ExecutionId` + store-backed
+//! [`hpm_bridge::BoundarySubmissionClaim`] safety gate, durable `redb` Journal-Before-Broadcast &
+//! [`NonceLease`] manager, and RPC-only [`Broadcaster`] (`SPEC-02`, `FC-01`, `FC-07`,
+//! `OFFCHAIN_EVM_DEVSECOPS`).
 //!
 //! This crate is the SOLE production crate in the workspace permitted to import
 //! `alloy-signer-local` (enforced by `cargo deny check` and `cargo run -p xtask --
@@ -26,14 +27,13 @@ pub use broadcaster::{
 };
 pub use error::ExecError;
 pub use gate::{
-    BOUNDARY_RESERVATION_PROOF_DOMAIN, BoundaryReservationParams, BoundaryReservationProof,
     BroadcastAuthorization, ExecutionMode, VerifiedExecutionTicket, verify_broadcast_authorization,
     verify_broadcast_authorization_at, verify_pre_broadcast_gate,
 };
 pub use journal::{
-    ExecutionJournal, JournalEntry, LeaseStatus, NonceLease, NonceLeaseRecord,
-    ReceiptExecutionStatus, ReserveTxRequest, TxConfirmation, TxJournalState,
-    min_replacement_fee_bump,
+    BackfillPendingTxRequest, CURRENT_JOURNAL_SCHEMA_VERSION, ExecutionJournal, JournalEntry,
+    LeaseStatus, NonceLease, NonceLeaseRecord, PersistedBoundaryClaimRef, ReceiptExecutionStatus,
+    ReserveTxRequest, TxConfirmation, TxJournalState, min_replacement_fee_bump,
 };
 pub use signer::{
     Eip1559FeeParams, ExecutionSigner, ExternalWalletMode, KeystorePassphraseSource,

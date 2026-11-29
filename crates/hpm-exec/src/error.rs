@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use alloy_primitives::{Address, B256};
+use hpm_bridge::BridgeError;
 use hpm_domain::{BoundaryId, Chain, DiagCode, ExecutionId};
 use hpm_execution_ir::IrError;
 use hpm_kernel::ApprovalCheckResult;
@@ -52,15 +53,15 @@ pub enum ExecError {
         /// Exact kernel rejection code.
         reason: ApprovalCheckResult,
     },
-    /// Post-async wave bundle lacks a verified [`crate::BoundaryReservationProof`] (`FC-07`).
-    #[error("missing verified boundary reservation proof for boundary {boundary_id:?}")]
+    /// Post-async wave bundle lacks a verified [`hpm_bridge::BoundarySubmissionClaim`] (`FC-07`).
+    #[error("missing verified boundary reservation claim for boundary {boundary_id:?}")]
     MissingBoundaryReservation {
         /// Missing upstream async boundary ID.
         boundary_id: BoundaryId,
     },
-    /// Supplied [`crate::BoundaryReservationProof`] failed authenticity, spend-bound, or binding
+    /// Supplied [`hpm_bridge::BoundarySubmissionClaim`] failed live store, spend-bound, or binding
     /// checks (`FC-07`).
-    #[error("invalid boundary reservation proof for boundary {boundary_id:?}: {detail}")]
+    #[error("invalid boundary reservation claim for boundary {boundary_id:?}: {detail}")]
     InvalidBoundaryReservation {
         /// Failing boundary ID.
         boundary_id: BoundaryId,
@@ -156,6 +157,9 @@ pub enum ExecError {
     /// System wall-clock could not be read reliably to enforce pre-send approval expiry (`M1`).
     #[error("system wall-clock error during pre-send expiry verification: {0}")]
     ClockError(Cow<'static, str>),
+    /// Live cross-chain saga store verification or settlement failure (`R2-B2`, `R2-M1`).
+    #[error("bridge saga store error: {0}")]
+    Bridge(#[from] BridgeError),
 }
 
 impl ExecError {
@@ -172,6 +176,7 @@ impl ExecError {
             | Self::FeeBumpInsufficient { .. }
             | Self::JournalStorage(_) => DiagCode::E8020,
             Self::Rpc(rpc) => rpc.diag_code(),
+            Self::Bridge(bridge) => bridge.diag_code(),
             Self::BroadcastFailed { .. } => DiagCode::E6002,
             Self::IrValidation(_)
             | Self::MissingCertificate { .. }
