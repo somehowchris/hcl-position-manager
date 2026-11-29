@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::io::Write as _;
 
-use alloy_primitives::{Address, B256, I256, U256};
+use alloy_primitives::{Address, B256, I256, U256, U512};
 use bytes::Bytes;
 use hpm_domain::{
     AssetId, Availability, AvailabilityProvenance, Bps, Chain, DependencyKind, DiagCode,
@@ -913,45 +913,155 @@ fn eval_traversal(
     let root_node = arena.get_expr(root)?;
     let ops = arena.traversal_ops(ops_range);
 
-    if let ExprKind::Var(root_sym) = root_node.kind {
-        let root_name = arena.resolve(root_sym)?;
-        let mut attr_names: SmallVec<[&str; 4]> = SmallVec::new();
-        for op in ops {
-            match op.kind {
-                TraversalOpKind::GetAttr(sym) => {
-                    attr_names.push(arena.resolve(sym)?);
-                }
-                TraversalOpKind::LegacyIndex(idx) => {
-                    let _ = idx;
-                    // Support `.0`, `.1` tuple projections via string lookup.
-                    let idx_str = match idx {
-                        0 => "0",
-                        1 => "1",
-                        2 => "2",
-                        3 => "3",
-                        _ => "",
-                    };
-                    attr_names.push(idx_str);
-                }
-                TraversalOpKind::Index(_) | TraversalOpKind::Splat => {
-                    diagnostics.push(
-                        Diagnostic::new(
-                            DiagCode::E3004,
-                            "dynamic indexing or splat traversal is not supported in static references",
-                        )
-                        .with_span(op.span),
-                    );
-                    return None;
-                }
+    let mut attr_names: SmallVec<[&str; 4]> = SmallVec::new();
+    for op in ops {
+        match op.kind {
+            TraversalOpKind::GetAttr(sym) => {
+                attr_names.push(arena.resolve(sym)?);
+            }
+            TraversalOpKind::LegacyIndex(idx) => {
+                // Support `.0`, `.1` tuple projections via string lookup.
+                let idx_str = match idx {
+                    0 => "0",
+                    1 => "1",
+                    2 => "2",
+                    3 => "3",
+                    _ => "",
+                };
+                attr_names.push(idx_str);
+            }
+            TraversalOpKind::Index(_) | TraversalOpKind::Splat => {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E3004,
+                        "dynamic indexing or splat traversal is not supported in static references",
+                    )
+                    .with_span(op.span),
+                );
+                return None;
             }
         }
+    }
+
+    if let ExprKind::Var(root_sym) = root_node.kind {
+        let root_name = arena.resolve(root_sym)?;
         return resolve_dotted_reference(root_name, &attr_names, span, scope, diagnostics);
     }
 
-    diagnostics.push(
-        Diagnostic::new(DiagCode::E3004, "unsupported traversal base expression").with_span(span),
-    );
-    None
+    // Support field projection on evaluated pure expressions (e.g.
+    // `optimal_compound_cadence(...).optimal_net_apy_bps`).
+    let base = eval_expr_in_scope(arena, root, scope, diagnostics)?;
+    project_const_map_fields(&base, &attr_names, span, diagnostics)
+}
+
+fn copy_const_value(val: &ConstValue) -> ConstValue {
+    match val {
+        ConstValue::Null => ConstValue::Null,
+        ConstValue::Bool(b) => ConstValue::Bool(*b),
+        ConstValue::Uint256(u) => ConstValue::Uint256(*u),
+        ConstValue::Int256(i) => ConstValue::Int256(*i),
+        ConstValue::Bps(b) => ConstValue::Bps(*b),
+        ConstValue::Tick(t) => ConstValue::Tick(*t),
+        ConstValue::Address(a) => ConstValue::Address(*a),
+        ConstValue::String(s) => ConstValue::String(String::from(s.as_str())),
+        ConstValue::Bytes(b) => ConstValue::Bytes(Bytes::copy_from_slice(b.as_ref())),
+        ConstValue::Bytes32(b) => ConstValue::Bytes32(*b),
+        ConstValue::AssetRef {
+            asset_id,
+            decimals,
+            standard,
+        } => ConstValue::AssetRef {
+            asset_id: *asset_id,
+            decimals: *decimals,
+            standard: *standard,
+        },
+        ConstValue::Quantity(q) => ConstValue::Quantity(*q),
+        ConstValue::PositionRef {
+            name,
+            receipt_asset,
+            receipt_standard,
+        } => ConstValue::PositionRef {
+            name: String::from(name.as_str()),
+            receipt_asset: *receipt_asset,
+            receipt_standard: *receipt_standard,
+        },
+        ConstValue::List(items) => ConstValue::List(items.iter().map(copy_const_value).collect()),
+        ConstValue::Map(entries) => ConstValue::Map(
+            entries
+                .iter()
+                .map(|(k, v)| {
+                    let copied_key = match k {
+                        ConstMapKey::String(s) => ConstMapKey::String(String::from(s.as_str())),
+                        ConstMapKey::Asset {
+                            asset_id,
+                            standard,
+                            source_position,
+                        } => ConstMapKey::Asset {
+                            asset_id: *asset_id,
+                            standard: *standard,
+                            source_position: source_position.as_deref().map(String::from),
+                        },
+                    };
+                    (copied_key, copy_const_value(v))
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn project_const_map_fields(
+    base: &TypedValue,
+    fields: &[&str],
+    span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    if fields.is_empty() {
+        if let Some(c) = base.as_const() {
+            let copied = copy_const_value(c);
+            return Some(TypedValue::constant(copied, base.ty, span));
+        }
+        return None;
+    }
+
+    let Some(mut current) = base.as_const() else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!(
+                    "cannot project field `.{}` on non-constant expression",
+                    fields.join(".")
+                ),
+            )
+            .with_span(span),
+        );
+        return None;
+    };
+
+    for &field in fields {
+        let ConstValue::Map(entries) = current else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!("cannot access field `.{field}` on non-object constant value"),
+                )
+                .with_span(span),
+            );
+            return None;
+        };
+        let found = entries.iter().find_map(|(k, v)| match k {
+            ConstMapKey::String(s) if s == field => Some(v),
+            _ => None,
+        });
+        let Some(next_val) = found else {
+            diagnostics.push(unresolved_diag("field", field, span));
+            return None;
+        };
+        current = next_val;
+    }
+
+    let copied = copy_const_value(current);
+    let ty = infer_const_type(&copied);
+    Some(TypedValue::constant(copied, ty, span))
 }
 
 fn resolve_action_output_ref(
@@ -1080,8 +1190,11 @@ fn resolve_dotted_reference(
                 span,
             ))
         }
-        ("input" | "var" | "param", [name]) => {
+        ("input" | "var" | "param", [name, rest @ ..]) => {
             if let Some(bound) = scope.lookup_binding(name) {
+                if !rest.is_empty() {
+                    return project_const_map_fields(bound, rest, span, diagnostics);
+                }
                 let mut out = bound.clone();
                 out.span = span;
                 return Some(out);
@@ -1090,15 +1203,21 @@ fn resolve_dotted_reference(
                 diagnostics.push(unresolved_diag(root, name, span));
                 return None;
             };
+            if !rest.is_empty() {
+                return project_const_map_fields(val, rest, span, diagnostics);
+            }
             let mut out = val.clone();
             out.span = span;
             Some(out)
         }
-        ("local" | "locals", [name]) => {
+        ("local" | "locals", [name, rest @ ..]) => {
             let Some((_, val)) = scope.lookup_scoped(&env.locals, name) else {
                 diagnostics.push(unresolved_diag("local", name, span));
                 return None;
             };
+            if !rest.is_empty() {
+                return project_const_map_fields(val, rest, span, diagnostics);
+            }
             let mut out = val.clone();
             out.span = span;
             Some(out)
@@ -1134,6 +1253,14 @@ fn resolve_dotted_reference(
             | "bridge" | "call" | "action"),
             [action_name, "outputs", out_name],
         ) => resolve_action_output_ref(verb, action_name, out_name, span, scope, diagnostics),
+        (bound_name, rest) if !rest.is_empty() => {
+            if let Some(bound) = scope.lookup_binding(bound_name) {
+                return project_const_map_fields(bound, rest, span, diagnostics);
+            }
+            let full = format!("{bound_name}.{}", rest.join("."));
+            diagnostics.push(unresolved_diag("reference", &full, span));
+            None
+        }
         _ => {
             let full = if parts.is_empty() {
                 root.to_owned()
@@ -1271,23 +1398,41 @@ fn eval_func_call(
         "bytes" => eval_builtin_bytes(arena, arg_ids, span, scope, diagnostics),
         "bytes32" => eval_builtin_bytes32(arena, arg_ids, span, scope, diagnostics),
         "tick" => eval_builtin_tick(arena, arg_ids, span, scope, diagnostics),
+        "isqrt" => eval_builtin_isqrt(arena, arg_ids, span, scope, diagnostics),
+        "compound_apy_bps" => {
+            eval_builtin_compound_apy_bps(arena, arg_ids, span, scope, diagnostics)
+        }
+        "optimal_compound_cadence" => {
+            eval_builtin_optimal_compound_cadence(arena, arg_ids, span, scope, diagnostics)
+        }
+        "plan_compound_sweep" => {
+            eval_builtin_plan_compound_sweep(arena, arg_ids, span, scope, diagnostics)
+        }
         other => {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E2002,
-                    format!("unknown builtin function `{other}`"),
-                )
-                .with_span(name_span)
-                .with_label(DiagnosticLabel {
-                    span: name_span,
-                    message: "not a supported pure HPM builtin".to_owned(),
-                    is_primary: true,
-                })
-                .with_help("supported builtins: units, raw, bps, add, sub, mul_div_down, mul_div_up, apply_bps_down, apply_bps_up, min, max, address, bytes, bytes32, tick"),
-            );
+            emit_unknown_builtin_diag(other, name_span, diagnostics);
             None
         }
     }
+}
+
+fn emit_unknown_builtin_diag(
+    other: &str,
+    name_span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) {
+    diagnostics.push(
+        Diagnostic::new(
+            DiagCode::E2002,
+            format!("unknown builtin function `{other}`"),
+        )
+        .with_span(name_span)
+        .with_label(DiagnosticLabel {
+            span: name_span,
+            message: "not a supported pure HPM builtin".to_owned(),
+            is_primary: true,
+        })
+        .with_help("supported builtins: units, raw, bps, add, sub, mul_div_down, mul_div_up, apply_bps_down, apply_bps_up, min, max, address, bytes, bytes32, tick, isqrt, compound_apy_bps, optimal_compound_cadence, plan_compound_sweep"),
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -2411,6 +2556,1774 @@ fn eval_builtin_tick(
     Some(TypedValue::constant(
         ConstValue::Tick(tick_i32),
         IrType::Tick,
+        span,
+    ))
+}
+
+/// Basis-point denominator (`100% = 10_000 bps`).
+const COMPOUND_BPS_SCALE: u64 = 10_000;
+
+/// Fixed-point WAD unit (`1e18`).
+const COMPOUND_WAD: u128 = 1_000_000_000_000_000_000;
+
+/// Scaling factor converting basis points (`10_000 = 1.0`) to WAD (`1e18 = 1.0`).
+const COMPOUND_BPS_TO_WAD: u128 = 100_000_000_000_000;
+
+/// Maximum discrete compounding frequency per year (hourly: `365 * 24 = 8_760`).
+pub const MAX_COMPOUNDS_PER_YEAR: u64 = 8_760;
+
+/// Seconds in a 365-day year (`31_536_000`).
+const SECS_PER_YEAR: u64 = 31_536_000;
+
+/// Hours in a 365-day year (`8_760`).
+const HOURS_PER_YEAR: u64 = 8_760;
+
+/// Concrete checked-math error for pure `U256` auto-compounding builtins (`#448`).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum CompoundMathError {
+    /// Swap fee exceeds `10_000` bps (`100%`).
+    #[error("swap_fee_bps ({0}) exceeds maximum 10000 (100%)")]
+    SwapFeeExceedsBpsCap(U256),
+    /// Fixed-point WAD exponentiation or checked multiplication overflowed `U256`.
+    #[error("compounding fixed-point arithmetic overflowed U256")]
+    Overflow,
+}
+
+/// Exact deterministic output of [`optimal_compound_cadence`] (zero floats).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OptimalCompoundResult {
+    /// Optimal discrete compounding frequency per year (`0..=8_760`).
+    pub optimal_compounds_per_year: U256,
+    /// Optimal harvest interval in seconds (`31_536_000 / n*`, or `0` when `n* == 0`).
+    pub optimal_interval_secs: U256,
+    /// Optimal harvest interval in whole hours (`8_760 / n*`, or `0` when `n* == 0`).
+    pub optimal_interval_hours: U256,
+    /// Minimum accrued reward threshold (raw principal units) before harvesting
+    /// (`ceil(principal * net_apr_bps / (10_000 * n*))`, or `0` when `n* == 0`).
+    pub min_harvest_reward: U256,
+    /// Input gross APR in integer bps.
+    pub gross_apr_bps: U256,
+    /// Net APR after proportional swap fee in integer bps.
+    pub net_apr_bps: U256,
+    /// Achieved net APY at `optimal_compounds_per_year` after swap & gas friction in integer bps.
+    pub optimal_net_apy_bps: U256,
+    /// Uncompounded baseline net APR (`compounds_per_year == 0`) in integer bps.
+    pub uncompounded_net_apr_bps: U256,
+    /// Net APY uplift over uncompounded baseline (`optimal_net_apy_bps - uncompounded_net_apr_bps`).
+    pub compounding_uplift_bps: U256,
+    /// Annualized harvest gas drag at `optimal_compounds_per_year` in integer bps.
+    pub annual_gas_drag_bps: U256,
+    /// `true` iff `n* >= 1 && optimal_net_apy_bps > uncompounded_net_apr_bps`.
+    pub should_compound: bool,
+}
+
+/// Exact `U256` floor square root $\lfloor \sqrt{n} \rfloor$ via deterministic Newton-Raphson
+/// (zero floats, zero overflow even at `U256::MAX`).
+#[must_use]
+pub fn u256_isqrt(n: U256) -> U256 {
+    if n <= U256::from(1u64) {
+        return n;
+    }
+    let shift = n.bit_len().saturating_add(1) / 2;
+    let mut x = U256::from(1u64) << shift;
+    loop {
+        let q = n / x;
+        let next = x.checked_add(q).map_or_else(
+            || {
+                // Defensive unreachable overflow-free midpoint: `(x >> 1) + (q >> 1) + ((x & q) & 1)`.
+                (x >> 1usize)
+                    .saturating_add(q >> 1usize)
+                    .saturating_add((x & q) & U256::from(1u64))
+            },
+            |sum| sum >> 1usize,
+        );
+        if next >= x {
+            return x;
+        }
+        x = next;
+    }
+}
+
+fn mul_div_u256(
+    a: U256,
+    b: U256,
+    den: U256,
+    rounding: Rounding,
+) -> Result<U256, CompoundMathError> {
+    checked_mul_div_u256(*a.as_limbs(), *b.as_limbs(), *den.as_limbs(), rounding)
+        .map(U256::from_limbs)
+        .map_err(|_| CompoundMathError::Overflow)
+}
+
+fn wad_pow(mut base_wad: U256, mut exp: u64) -> Result<U256, CompoundMathError> {
+    let wad = U256::from(COMPOUND_WAD);
+    let mut acc = wad;
+    while exp > 0 {
+        if (exp & 1) == 1 {
+            acc = mul_div_u256(acc, base_wad, wad, Rounding::Down)?;
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base_wad = mul_div_u256(base_wad, base_wad, wad, Rounding::Down)?;
+        }
+    }
+    Ok(acc)
+}
+
+fn compute_net_apr_bps(gross_apr_bps: U256, swap_fee_bps: U256) -> Result<U256, CompoundMathError> {
+    let bps_cap = U256::from(COMPOUND_BPS_SCALE);
+    if swap_fee_bps > bps_cap {
+        return Err(CompoundMathError::SwapFeeExceedsBpsCap(swap_fee_bps));
+    }
+    let keep_bps = bps_cap.saturating_sub(swap_fee_bps);
+    mul_div_u256(gross_apr_bps, keep_bps, bps_cap, Rounding::Down)
+}
+
+/// Exact signed 512-bit WAD value used for plateau-free unimodal search (`eval.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SignedWad {
+    non_negative: bool,
+    magnitude: U512,
+}
+
+impl SignedWad {
+    fn from_diff(lhs: U512, rhs: U512) -> Self {
+        if lhs >= rhs {
+            Self {
+                non_negative: true,
+                magnitude: lhs.saturating_sub(rhs),
+            }
+        } else {
+            Self {
+                non_negative: false,
+                magnitude: rhs.saturating_sub(lhs),
+            }
+        }
+    }
+}
+
+impl Ord for SignedWad {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        match (self.non_negative, other.non_negative) {
+            (true, true) => self.magnitude.cmp(&other.magnitude),
+            (false, false) => other.magnitude.cmp(&self.magnitude),
+            (true, false) => core::cmp::Ordering::Greater,
+            (false, true) => core::cmp::Ordering::Less,
+        }
+    }
+}
+
+impl PartialOrd for SignedWad {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DiscreteCompoundEval {
+    signed_wad: SignedWad,
+    net_wad: U256,
+    net_bps: U256,
+    gas_drag_bps: U256,
+}
+
+fn gross_yield_wad_only(net_apr_bps: U256, n: u64) -> Result<U256, CompoundMathError> {
+    let bps_to_wad = U256::from(COMPOUND_BPS_TO_WAD);
+    let wad = U256::from(COMPOUND_WAD);
+    if n == 0 {
+        return net_apr_bps
+            .checked_mul(bps_to_wad)
+            .ok_or(CompoundMathError::Overflow);
+    }
+    let step_wad = mul_div_u256(net_apr_bps, bps_to_wad, U256::from(n), Rounding::Down)?;
+    let base_wad = wad
+        .checked_add(step_wad)
+        .ok_or(CompoundMathError::Overflow)?;
+    let compounded_wad = wad_pow(base_wad, n)?;
+    Ok(compounded_wad.saturating_sub(wad))
+}
+
+const fn u512_to_u256(val: U512) -> Option<U256> {
+    let [l0, l1, l2, l3, h0, h1, h2, h3] = *val.as_limbs();
+    if (h0 | h1 | h2 | h3) != 0 {
+        return None;
+    }
+    Some(U256::from_limbs([l0, l1, l2, l3]))
+}
+
+fn wide_div_ceil_u512(num: U512, den: U512) -> U512 {
+    let q = num / den;
+    let r = num % den;
+    if r.is_zero() {
+        q
+    } else {
+        q.saturating_add(U512::from(1u64))
+    }
+}
+
+/// Evaluates exact WAD (`1e18`) net APY and annualized gas drag in integer bps for a fixed
+/// discrete compounding count `n <= MAX_COMPOUNDS_PER_YEAR` using full 512-bit wide multiply-divide
+/// (`Rounding::Up`) so large `n * gas_cost` intermediates NEVER prematurely overflow `U256`.
+fn eval_discrete_compound_wad_and_bps(
+    principal: U256,
+    net_apr_bps: U256,
+    gas_cost_per_harvest: U256,
+    n: u64,
+) -> Result<DiscreteCompoundEval, CompoundMathError> {
+    let bps_to_wad = U256::from(COMPOUND_BPS_TO_WAD);
+
+    if n == 0 {
+        let net_wad = gross_yield_wad_only(net_apr_bps, 0)?;
+        return Ok(DiscreteCompoundEval {
+            signed_wad: SignedWad {
+                non_negative: true,
+                magnitude: U512::from(net_wad),
+            },
+            net_wad,
+            net_bps: net_apr_bps,
+            gas_drag_bps: U256::ZERO,
+        });
+    }
+
+    let gross_yield_wad = gross_yield_wad_only(net_apr_bps, n)?;
+    let gross_yield_512 = U512::from(gross_yield_wad);
+
+    let (gas_drag_wad_512, gas_drag_bps) = if gas_cost_per_harvest.is_zero() {
+        (U512::ZERO, U256::ZERO)
+    } else if principal.is_zero() {
+        // Non-zero harvest gas on zero principal wipes out all yield cleanly (zero panic!).
+        (U512::MAX, U256::MAX)
+    } else {
+        // `n <= MAX_COMPOUNDS_PER_YEAR (8_760)` guarantees `n * WAD <= 8.76e21 < u128::MAX` and
+        // `n * 10_000 <= 8.76e7 < u64::MAX`, so full 512-bit multiply-divide evaluates
+        // `ceil((gas_cost * n * scale) / principal)` with ZERO intermediate overflow!
+        let n_wad = U256::from(u128::from(n).saturating_mul(COMPOUND_WAD));
+        let n_bps = U256::from(n.saturating_mul(COMPOUND_BPS_SCALE));
+        let drag_wad_512 = wide_div_ceil_u512(
+            U512::from(gas_cost_per_harvest) * U512::from(n_wad),
+            U512::from(principal),
+        );
+        let drag_bps =
+            mul_div_u256(gas_cost_per_harvest, n_bps, principal, Rounding::Up).unwrap_or(U256::MAX);
+        (drag_wad_512, drag_bps)
+    };
+
+    let signed_wad = SignedWad::from_diff(gross_yield_512, gas_drag_wad_512);
+    let net_wad = if signed_wad.non_negative {
+        u512_to_u256(signed_wad.magnitude).unwrap_or(U256::MAX)
+    } else {
+        U256::ZERO
+    };
+    let net_bps = net_wad / bps_to_wad;
+    Ok(DiscreteCompoundEval {
+        signed_wad,
+        net_wad,
+        net_bps,
+        gas_drag_bps,
+    })
+}
+
+/// Computes exact discrete net APY in integer bps after proportional swap friction and fixed
+/// per-harvest gas drag using zero-float `U256` WAD (`1e18`) exponentiation-by-squaring (`#448`).
+///
+/// # Errors
+///
+/// Returns [`CompoundMathError::SwapFeeExceedsBpsCap`] if `swap_fee_bps > 10_000`, or
+/// [`CompoundMathError::Overflow`] if the gross APR overflows 256-bit WAD exponentiation.
+pub fn compound_apy_bps(
+    principal: U256,
+    gross_apr_bps: U256,
+    swap_fee_bps: U256,
+    gas_cost_per_harvest: U256,
+    compounds_per_year: U256,
+) -> Result<U256, CompoundMathError> {
+    let net_apr_bps = compute_net_apr_bps(gross_apr_bps, swap_fee_bps)?;
+    let clamped_n = u64::try_from(compounds_per_year)
+        .unwrap_or(MAX_COMPOUNDS_PER_YEAR)
+        .min(MAX_COMPOUNDS_PER_YEAR);
+    let eval = eval_discrete_compound_wad_and_bps(
+        principal,
+        net_apr_bps,
+        gas_cost_per_harvest,
+        clamped_n,
+    )?;
+    Ok(eval.net_bps)
+}
+
+/// Locates the exact discrete inflection point `n_infl` where `g(n) = (1 + r/n)^n - 1` transitions
+/// from convex to strictly concave. Since `(1 + u) * ln(1 + u) - u < u^2 / 2` for all `u > 0`,
+/// `g''(n) < 0` is mathematically guaranteed for all `n >= ceil(r^2 / 4)`.
+fn find_compound_inflection_point(net_apr_bps: U256) -> Result<u64, CompoundMathError> {
+    // `r^2 / 4 = net_apr_bps^2 / (4 * 10_000^2) = net_apr_bps^2 / 400_000_000`.
+    let upper_u256 = mul_div_u256(
+        net_apr_bps,
+        net_apr_bps,
+        U256::from(400_000_000u64),
+        Rounding::Up,
+    )
+    .unwrap_or_else(|_| U256::from(MAX_COMPOUNDS_PER_YEAR));
+    let concave_upper = u64::try_from(upper_u256)
+        .unwrap_or(MAX_COMPOUNDS_PER_YEAR)
+        .clamp(1, MAX_COMPOUNDS_PER_YEAR);
+    if concave_upper <= 1 {
+        return Ok(1);
+    }
+
+    let mut lo = 2u64;
+    let mut hi = concave_upper;
+    while lo < hi {
+        let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+        let g_prev = gross_yield_wad_only(net_apr_bps, mid.saturating_sub(1))?;
+        let g_mid = gross_yield_wad_only(net_apr_bps, mid)?;
+        let g_next = gross_yield_wad_only(net_apr_bps, mid.saturating_add(1))?;
+        if g_next.saturating_sub(g_mid) > g_mid.saturating_sub(g_prev) {
+            lo = mid.saturating_add(1);
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(lo)
+}
+
+/// Unimodal ternary search over the strictly concave interval `[n_infl..=MAX_COMPOUNDS_PER_YEAR]`
+/// using exact unclamped `SignedWad`, returning a narrow bracket `[lo, hi]` (width `<= 24`)
+/// containing the global discrete optimum.
+fn search_concave_compound_bracket(
+    principal: U256,
+    net_apr_bps: U256,
+    gas_cost_per_harvest: U256,
+    n_infl: u64,
+) -> Result<(u64, u64), CompoundMathError> {
+    let mut lo = n_infl.clamp(1, MAX_COMPOUNDS_PER_YEAR);
+    let mut hi = MAX_COMPOUNDS_PER_YEAR;
+    while hi.saturating_sub(lo) > 24 {
+        let third = hi.saturating_sub(lo) / 3;
+        let mid1 = lo.saturating_add(third);
+        let mid2 = hi.saturating_sub(third);
+        let e1 =
+            eval_discrete_compound_wad_and_bps(principal, net_apr_bps, gas_cost_per_harvest, mid1)?;
+        let e2 =
+            eval_discrete_compound_wad_and_bps(principal, net_apr_bps, gas_cost_per_harvest, mid2)?;
+        if e1.signed_wad < e2.signed_wad {
+            lo = mid1;
+        } else {
+            hi = mid2;
+        }
+    }
+    Ok((lo, hi))
+}
+
+/// Computes the exact discrete optimal auto-compounding cadence maximizing net APY after swap
+/// fees and fixed per-harvest gas costs (zero floats, deterministic `U256` WAD math; `#448`).
+///
+/// Guarantees the true global integer optimum across `[1..=MAX_COMPOUNDS_PER_YEAR]` by splitting at
+/// the exact discrete inflection point `n_infl` (convex prefix `[1..=n_infl]` can only peak at its
+/// endpoints; concave suffix `[n_infl..=8_760]` is unimodal in exact signed WAD) and exhaustively
+/// scanning the narrowed peak neighborhood to eliminate any WAD floor rounding ties.
+///
+/// # Errors
+///
+/// Returns [`CompoundMathError::SwapFeeExceedsBpsCap`] if `swap_fee_bps > 10_000`, or
+/// [`CompoundMathError::Overflow`] if the gross APR overflows 256-bit WAD exponentiation.
+pub fn optimal_compound_cadence(
+    principal: U256,
+    gross_apr_bps: U256,
+    swap_fee_bps: U256,
+    gas_cost_per_harvest: U256,
+) -> Result<OptimalCompoundResult, CompoundMathError> {
+    let net_apr_bps = compute_net_apr_bps(gross_apr_bps, swap_fee_bps)?;
+    let base_eval =
+        eval_discrete_compound_wad_and_bps(principal, net_apr_bps, gas_cost_per_harvest, 0)?;
+    let uncompounded_net_apr_bps = base_eval.net_bps;
+
+    if principal.is_zero() || net_apr_bps.is_zero() {
+        return Ok(OptimalCompoundResult {
+            optimal_compounds_per_year: U256::ZERO,
+            optimal_interval_secs: U256::ZERO,
+            optimal_interval_hours: U256::ZERO,
+            min_harvest_reward: U256::ZERO,
+            gross_apr_bps,
+            net_apr_bps,
+            optimal_net_apy_bps: uncompounded_net_apr_bps,
+            uncompounded_net_apr_bps,
+            compounding_uplift_bps: U256::ZERO,
+            annual_gas_drag_bps: U256::ZERO,
+            should_compound: false,
+        });
+    }
+
+    let n_infl = find_compound_inflection_point(net_apr_bps)?;
+    let (win_lo, win_hi) =
+        search_concave_compound_bracket(principal, net_apr_bps, gas_cost_per_harvest, n_infl)?;
+
+    let mut candidates: SmallVec<[u64; 64]> = SmallVec::new();
+    candidates.push(1);
+    for c in n_infl.saturating_sub(4).max(1)..=n_infl.saturating_add(4).min(MAX_COMPOUNDS_PER_YEAR)
+    {
+        candidates.push(c);
+    }
+    for c in win_lo.saturating_sub(8).max(1)..=win_hi.saturating_add(8).min(MAX_COMPOUNDS_PER_YEAR)
+    {
+        candidates.push(c);
+    }
+    candidates.push(MAX_COMPOUNDS_PER_YEAR);
+    candidates.sort_unstable();
+    candidates.dedup();
+
+    let mut best_n: u64 = 0;
+    let mut best_wad: U256 = base_eval.net_wad;
+    let mut best_bps: U256 = uncompounded_net_apr_bps;
+    let mut best_gas_drag_bps: U256 = U256::ZERO;
+
+    for cand in candidates {
+        let ev =
+            eval_discrete_compound_wad_and_bps(principal, net_apr_bps, gas_cost_per_harvest, cand)?;
+        // Strictly greater WAD net APY wins; equal WAD prefers smaller `n` (less gas churn).
+        if ev.net_wad > best_wad {
+            best_n = cand;
+            best_wad = ev.net_wad;
+            best_bps = ev.net_bps;
+            best_gas_drag_bps = ev.gas_drag_bps;
+        }
+    }
+
+    // Only recommend compounding when it produces a strictly positive integer-bps uplift over
+    // uncompounded net APR (`should_compound = n* >= 1 && optimal_net_apy_bps > uncompounded_net_apr_bps`).
+    let should_compound = best_n >= 1 && best_bps > uncompounded_net_apr_bps;
+    let final_n = if should_compound { best_n } else { 0 };
+    let final_apy_bps = if should_compound {
+        best_bps
+    } else {
+        uncompounded_net_apr_bps
+    };
+    let final_gas_drag_bps = if should_compound {
+        best_gas_drag_bps
+    } else {
+        U256::ZERO
+    };
+    let optimal_interval_secs = U256::from(SECS_PER_YEAR.checked_div(final_n).unwrap_or(0));
+    let optimal_interval_hours = U256::from(HOURS_PER_YEAR.checked_div(final_n).unwrap_or(0));
+    let min_harvest_reward = if final_n == 0 {
+        U256::ZERO
+    } else {
+        let denom = U256::from(COMPOUND_BPS_SCALE).saturating_mul(U256::from(final_n));
+        mul_div_u256(principal, net_apr_bps, denom, Rounding::Up)?
+    };
+
+    Ok(OptimalCompoundResult {
+        optimal_compounds_per_year: U256::from(final_n),
+        optimal_interval_secs,
+        optimal_interval_hours,
+        min_harvest_reward,
+        gross_apr_bps,
+        net_apr_bps,
+        optimal_net_apy_bps: final_apy_bps,
+        uncompounded_net_apr_bps,
+        compounding_uplift_bps: final_apy_bps.saturating_sub(uncompounded_net_apr_bps),
+        annual_gas_drag_bps: final_gas_drag_bps,
+        should_compound,
+    })
+}
+
+fn extract_uint_or_quantity_raw(
+    builtin_name: &str,
+    arg_label: &str,
+    val: &TypedValue,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<(U256, Option<AssetId>)> {
+    match val.as_const() {
+        Some(ConstValue::Uint256(u)) => Some((*u, None)),
+        Some(ConstValue::Quantity(q)) => Some((q.raw(), Some(q.asset()))),
+        _ => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!(
+                        "`{builtin_name}` argument `{arg_label}` must be a compile-time `Uint256` or `Quantity<Asset>`"
+                    ),
+                )
+                .with_span(val.span),
+            );
+            None
+        }
+    }
+}
+
+fn extract_uint_or_bps_raw(
+    builtin_name: &str,
+    arg_label: &str,
+    val: &TypedValue,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<U256> {
+    match val.as_const() {
+        Some(ConstValue::Uint256(u)) => Some(*u),
+        Some(ConstValue::Bps(b)) => Some(U256::from(b.raw())),
+        _ => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!(
+                        "`{builtin_name}` argument `{arg_label}` must be a compile-time `Uint256` or `Bps`"
+                    ),
+                )
+                .with_span(val.span),
+            );
+            None
+        }
+    }
+}
+
+fn eval_builtin_isqrt(
+    arena: &AstArena,
+    arg_ids: &[ExprId],
+    span: SourceSpan,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    if !require_arity("isqrt", 1, arg_ids.len(), span, diagnostics) {
+        return None;
+    }
+    let a0 = eval_expr_in_scope(arena, *arg_ids.first()?, scope, diagnostics)?;
+    let Some(ConstValue::Uint256(n)) = a0.as_const() else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                "`isqrt(...)` expects a compile-time unsigned `Uint256` integer",
+            )
+            .with_span(a0.span),
+        );
+        return None;
+    };
+    Some(TypedValue::constant(
+        ConstValue::Uint256(u256_isqrt(*n)),
+        IrType::Uint256,
+        span,
+    ))
+}
+
+fn eval_builtin_compound_apy_bps(
+    arena: &AstArena,
+    arg_ids: &[ExprId],
+    span: SourceSpan,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    if !require_arity("compound_apy_bps", 5, arg_ids.len(), span, diagnostics) {
+        return None;
+    }
+    let a0 = eval_expr_in_scope(arena, *arg_ids.first()?, scope, diagnostics)?;
+    let a1 = eval_expr_in_scope(arena, *arg_ids.get(1)?, scope, diagnostics)?;
+    let a2 = eval_expr_in_scope(arena, *arg_ids.get(2)?, scope, diagnostics)?;
+    let a3 = eval_expr_in_scope(arena, *arg_ids.get(3)?, scope, diagnostics)?;
+    let a4 = eval_expr_in_scope(arena, *arg_ids.get(4)?, scope, diagnostics)?;
+
+    let (principal, principal_asset) =
+        extract_uint_or_quantity_raw("compound_apy_bps", "principal", &a0, diagnostics)?;
+    let gross_apr_bps =
+        extract_uint_or_bps_raw("compound_apy_bps", "gross_apr_bps", &a1, diagnostics)?;
+    let swap_fee_bps =
+        extract_uint_or_bps_raw("compound_apy_bps", "swap_fee_bps", &a2, diagnostics)?;
+    let (gas_cost, gas_asset) =
+        extract_uint_or_quantity_raw("compound_apy_bps", "gas_cost_per_harvest", &a3, diagnostics)?;
+    if let (Some(p_asset), Some(g_asset)) = (principal_asset, gas_asset)
+        && p_asset != g_asset
+    {
+        diagnostics.push(asset_mismatch_diag(p_asset, g_asset, a0.span, a3.span));
+        return None;
+    }
+    let Some(ConstValue::Uint256(compounds_per_year)) = a4.as_const() else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                "`compound_apy_bps` argument `compounds_per_year` must be a compile-time `Uint256`",
+            )
+            .with_span(a4.span),
+        );
+        return None;
+    };
+
+    match compound_apy_bps(
+        principal,
+        gross_apr_bps,
+        swap_fee_bps,
+        gas_cost,
+        *compounds_per_year,
+    ) {
+        Ok(apy) => Some(TypedValue::constant(
+            ConstValue::Uint256(apy),
+            IrType::Uint256,
+            span,
+        )),
+        Err(err) => {
+            diagnostics.push(
+                Diagnostic::new(DiagCode::E3004, format!("`compound_apy_bps` failed: {err}"))
+                    .with_span(span),
+            );
+            None
+        }
+    }
+}
+
+fn wrap_denom(val: U256, denom_asset: Option<AssetId>) -> ConstValue {
+    denom_asset.map_or(ConstValue::Uint256(val), |asset| {
+        ConstValue::Quantity(Quantity::new(asset, val))
+    })
+}
+
+fn eval_builtin_optimal_compound_cadence(
+    arena: &AstArena,
+    arg_ids: &[ExprId],
+    span: SourceSpan,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    if !require_arity(
+        "optimal_compound_cadence",
+        4,
+        arg_ids.len(),
+        span,
+        diagnostics,
+    ) {
+        return None;
+    }
+    let a0 = eval_expr_in_scope(arena, *arg_ids.first()?, scope, diagnostics)?;
+    let a1 = eval_expr_in_scope(arena, *arg_ids.get(1)?, scope, diagnostics)?;
+    let a2 = eval_expr_in_scope(arena, *arg_ids.get(2)?, scope, diagnostics)?;
+    let a3 = eval_expr_in_scope(arena, *arg_ids.get(3)?, scope, diagnostics)?;
+
+    let (principal, principal_asset) =
+        extract_uint_or_quantity_raw("optimal_compound_cadence", "principal", &a0, diagnostics)?;
+    let gross_apr_bps = extract_uint_or_bps_raw(
+        "optimal_compound_cadence",
+        "gross_apr_bps",
+        &a1,
+        diagnostics,
+    )?;
+    let swap_fee_bps =
+        extract_uint_or_bps_raw("optimal_compound_cadence", "swap_fee_bps", &a2, diagnostics)?;
+    let (gas_cost, gas_asset) = extract_uint_or_quantity_raw(
+        "optimal_compound_cadence",
+        "gas_cost_per_harvest",
+        &a3,
+        diagnostics,
+    )?;
+    if let (Some(p_asset), Some(g_asset)) = (principal_asset, gas_asset)
+        && p_asset != g_asset
+    {
+        diagnostics.push(asset_mismatch_diag(p_asset, g_asset, a0.span, a3.span));
+        return None;
+    }
+    let denom_asset = principal_asset.or(gas_asset);
+
+    let opt = match optimal_compound_cadence(principal, gross_apr_bps, swap_fee_bps, gas_cost) {
+        Ok(res) => res,
+        Err(err) => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!("`optimal_compound_cadence` failed: {err}"),
+                )
+                .with_span(span),
+            );
+            return None;
+        }
+    };
+
+    let entries = vec![
+        (
+            ConstMapKey::String(String::from("optimal_compounds_per_year")),
+            ConstValue::Uint256(opt.optimal_compounds_per_year),
+        ),
+        (
+            ConstMapKey::String(String::from("optimal_interval_secs")),
+            ConstValue::Uint256(opt.optimal_interval_secs),
+        ),
+        (
+            ConstMapKey::String(String::from("optimal_interval_hours")),
+            ConstValue::Uint256(opt.optimal_interval_hours),
+        ),
+        (
+            ConstMapKey::String(String::from("min_harvest_reward")),
+            wrap_denom(opt.min_harvest_reward, denom_asset),
+        ),
+        (
+            ConstMapKey::String(String::from("gross_apr_bps")),
+            ConstValue::Uint256(opt.gross_apr_bps),
+        ),
+        (
+            ConstMapKey::String(String::from("net_apr_bps")),
+            ConstValue::Uint256(opt.net_apr_bps),
+        ),
+        (
+            ConstMapKey::String(String::from("optimal_net_apy_bps")),
+            ConstValue::Uint256(opt.optimal_net_apy_bps),
+        ),
+        (
+            ConstMapKey::String(String::from("uncompounded_net_apr_bps")),
+            ConstValue::Uint256(opt.uncompounded_net_apr_bps),
+        ),
+        (
+            ConstMapKey::String(String::from("compounding_uplift_bps")),
+            ConstValue::Uint256(opt.compounding_uplift_bps),
+        ),
+        (
+            ConstMapKey::String(String::from("annual_gas_drag_bps")),
+            ConstValue::Uint256(opt.annual_gas_drag_bps),
+        ),
+        (
+            ConstMapKey::String(String::from("should_compound")),
+            ConstValue::Bool(opt.should_compound),
+        ),
+    ];
+
+    Some(TypedValue::constant(
+        ConstValue::Map(entries),
+        IrType::Bytes,
+        span,
+    ))
+}
+
+/// Strategy mode controlling cross-protocol reward sweep allocation (`#451`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 4-mode cross-protocol compound sweep policy ontology"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CompoundSweepMode {
+    /// Route rewards strictly into the most underweight leg(s) relative to post-harvest targets to
+    /// reduce portfolio drift organically without forced sells.
+    UnderweightRebalance,
+    /// Allocate pro-rata by `target_weight_bps`, pruning sub-dust legs `< min_economic_leg` and
+    /// re-normalizing across qualifying legs.
+    Proportional,
+    /// Route rewards greedily to the highest `net_apy_bps` leg(s) within `max_weight_bps` caps.
+    HighestApy,
+    /// Allocate pro-rata by each leg's current balance share (`current_value`) subject to dust &
+    /// recipient caps.
+    PerPosition,
+}
+
+impl CompoundSweepMode {
+    /// Parses a canonical HCL strategy mode string.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "underweight_rebalance" => Some(Self::UnderweightRebalance),
+            "proportional" => Some(Self::Proportional),
+            "highest_apy" => Some(Self::HighestApy),
+            "per_position" => Some(Self::PerPosition),
+            _ => None,
+        }
+    }
+}
+
+/// Single portfolio sleeve input to [`plan_compound_sweep`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompoundSweepLeg {
+    /// Stable unique leg identifier (e.g. `"morpho_usdc"`).
+    pub id: String,
+    /// Current sleeve value in raw principal units.
+    pub current_value: U256,
+    /// Target portfolio weight in integer bps (`0..=10_000`).
+    pub target_weight_bps: U256,
+    /// Concentration cap in integer bps (`0..=10_000`).
+    pub max_weight_bps: U256,
+    /// Expected net APY of this sleeve in integer bps.
+    pub net_apy_bps: U256,
+}
+
+/// Exact deterministic output of [`plan_compound_sweep`] (zero floats, exact conservation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompoundSweepPlan {
+    /// `true` iff at least one leg meets `min_economic_leg` and receives a non-zero allocation.
+    pub execute: bool,
+    /// Sum of all leg allocations (`total_allocated + unallocated_dust == reward_pool`).
+    pub total_allocated: U256,
+    /// Unallocated dust deferred to a future harvest.
+    pub unallocated_dust: U256,
+    /// Minimum economic leg size `ceil(marginal_deposit_gas * 10_000 / max_fee_drag_bps)`.
+    pub min_economic_leg: U256,
+    /// Count of legs receiving a non-zero allocation (`<= max_recipients`).
+    pub selected_count: U256,
+    /// Count of legs skipped due to dust, cap, or recipient limit (`legs.len() - selected_count`).
+    pub skipped_dust_count: U256,
+    /// Maximum absolute weight drift across all legs before applying the sweep (in integer bps).
+    pub max_drift_before_bps: U256,
+    /// Maximum absolute weight drift across all legs after applying the sweep (in integer bps).
+    pub max_drift_after_bps: U256,
+    /// Exact per-leg raw allocations preserving input leg order `(leg_id, amount_raw)`.
+    pub allocations: Vec<(String, U256)>,
+}
+
+/// Concrete checked error for [`plan_compound_sweep`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum CompoundSweepError {
+    /// `max_fee_drag_bps` must be in `1..=10_000`.
+    #[error("max_fee_drag_bps ({0}) must be in 1..=10000")]
+    InvalidMaxFeeDragBps(U256),
+    /// A leg's `target_weight_bps` or `max_weight_bps` exceeded `10_000`.
+    #[error("leg `{0}` weight bps ({1}) exceeds maximum 10000")]
+    WeightExceedsBpsCap(String, U256),
+    /// Arithmetic overflow in `U256` checked math.
+    #[error("compound sweep arithmetic overflowed U256")]
+    Overflow,
+}
+
+fn compute_max_drift_bps(
+    values: &[U256],
+    legs: &[CompoundSweepLeg],
+) -> Result<U256, CompoundSweepError> {
+    let mut total = U256::ZERO;
+    for &v in values {
+        total = total.checked_add(v).ok_or(CompoundSweepError::Overflow)?;
+    }
+    if total.is_zero() {
+        return Ok(U256::ZERO);
+    }
+    let bps_scale = U256::from(COMPOUND_BPS_SCALE);
+    let mut max_drift = U256::ZERO;
+    for (&val, leg) in values.iter().zip(legs.iter()) {
+        let actual_bps = checked_mul_div_u256(
+            *val.as_limbs(),
+            *bps_scale.as_limbs(),
+            *total.as_limbs(),
+            Rounding::Down,
+        )
+        .map(U256::from_limbs)
+        .map_err(|_| CompoundSweepError::Overflow)?;
+        let drift = actual_bps.abs_diff(leg.target_weight_bps);
+        if drift > max_drift {
+            max_drift = drift;
+        }
+    }
+    Ok(max_drift)
+}
+
+/// Evaluates the monotone post-sweep allocation operator for leg `leg` bounded above by `u_i` at
+/// candidate post-sweep portfolio total `t`: `a_i(t) = min(u_i, floor(t * w_i / 10_000) - c_i)`.
+fn eval_leg_cap_alloc(
+    t: U256,
+    leg: &CompoundSweepLeg,
+    upper_bound: U256,
+) -> Result<U256, CompoundSweepError> {
+    if upper_bound.is_zero() || leg.max_weight_bps.is_zero() {
+        return Ok(U256::ZERO);
+    }
+    let bps_scale = U256::from(COMPOUND_BPS_SCALE);
+    let max_post = checked_mul_div_u256(
+        *t.as_limbs(),
+        *leg.max_weight_bps.as_limbs(),
+        *bps_scale.as_limbs(),
+        Rounding::Down,
+    )
+    .map(U256::from_limbs)
+    .map_err(|_| CompoundSweepError::Overflow)?;
+    Ok(max_post.saturating_sub(leg.current_value).min(upper_bound))
+}
+
+/// Computes the next strictly smaller iterate `T_next < t` that never jumps below the Knaster-Tarski
+/// greatest fixed point `T*` of `S(T) = total_current + sum_i a_i(T)` (`#465`).
+fn compute_knaster_tarski_next_total(
+    t: U256,
+    s_t: U256,
+    a_vals: &[U256],
+    upper_bounds: &[U256],
+    legs: &[CompoundSweepLeg],
+    total_current: U256,
+) -> Result<U256, CompoundSweepError> {
+    let bps_512 = U512::from(COMPOUND_BPS_SCALE);
+    let t_512 = U512::from(t);
+    let mut t_bp = total_current;
+    let mut sum_u_alloc = U256::ZERO;
+    let mut sum_a_current = U256::ZERO;
+    let mut w_a_sum: u128 = 0;
+
+    for (leg, (&u_i, &a_i)) in legs.iter().zip(upper_bounds.iter().zip(a_vals.iter())) {
+        if u_i.is_zero() {
+            continue;
+        }
+        let cap_bps = u64::try_from(leg.max_weight_bps).unwrap_or(COMPOUND_BPS_SCALE);
+        let cap_wide = U512::from(cap_bps);
+        if a_i == u_i {
+            // Saturated at upper bound (`U`): highest `t < T` leaving `U` is
+            // `floor(((c_i + u_i) * 10_000 - 1) / w_i)`.
+            sum_u_alloc = sum_u_alloc
+                .checked_add(u_i)
+                .ok_or(CompoundSweepError::Overflow)?;
+            if !cap_wide.is_zero() {
+                let num =
+                    (U512::from(leg.current_value) + U512::from(u_i)) * bps_512 - U512::from(1u64);
+                let bp = num / cap_wide;
+                if bp < t_512
+                    && let Some(bp_u256) = u512_to_u256(bp)
+                    && bp_u256 > t_bp
+                {
+                    t_bp = bp_u256;
+                }
+            }
+        } else if !a_i.is_zero() {
+            // Strictly linear interior (`A`): highest `t < T` entering `Z` is
+            // `floor(((c_i + 1) * 10_000 - 1) / w_i)`.
+            sum_a_current = sum_a_current
+                .checked_add(leg.current_value)
+                .ok_or(CompoundSweepError::Overflow)?;
+            w_a_sum = w_a_sum.saturating_add(u128::from(cap_bps));
+            if !cap_wide.is_zero() {
+                let num =
+                    (U512::from(leg.current_value) + U512::from(1u64)) * bps_512 - U512::from(1u64);
+                let bp = num / cap_wide;
+                if bp < t_512
+                    && let Some(bp_u256) = u512_to_u256(bp)
+                    && bp_u256 > t_bp
+                {
+                    t_bp = bp_u256;
+                }
+            }
+        }
+    }
+
+    if w_a_sum < u128::from(COMPOUND_BPS_SCALE) {
+        let base_const = total_current
+            .saturating_sub(sum_a_current)
+            .checked_add(sum_u_alloc)
+            .ok_or(CompoundSweepError::Overflow)?;
+        let denom = u128::from(COMPOUND_BPS_SCALE).saturating_sub(w_a_sum);
+        let t_lin_512 = (U512::from(base_const) * bps_512) / U512::from(denom);
+        let t_lin = if t_lin_512 >= t_512 {
+            t
+        } else {
+            u512_to_u256(t_lin_512).unwrap_or(t)
+        };
+        Ok(s_t.min(t_bp.max(t_lin)))
+    } else {
+        Ok(s_t)
+    }
+}
+
+/// Inner breakpoint-clamped Knaster-Tarski solver returning the exact greatest fixed point
+/// `allocs[i] = a_i(T*)` for fixed upper bounds `upper_bounds` (`#465`).
+fn solve_greatest_cap_fixed_point(
+    allocs: &mut [U256],
+    legs: &[CompoundSweepLeg],
+    total_current: U256,
+) -> Result<(), CompoundSweepError> {
+    let upper_bounds = Vec::from(&*allocs);
+    let mut total_u = U256::ZERO;
+    for &u_i in &upper_bounds {
+        total_u = total_u
+            .checked_add(u_i)
+            .ok_or(CompoundSweepError::Overflow)?;
+    }
+    if total_u.is_zero() {
+        return Ok(());
+    }
+
+    let mut t = total_current
+        .checked_add(total_u)
+        .ok_or(CompoundSweepError::Overflow)?;
+    let mut a_vals = vec![U256::ZERO; legs.len()];
+
+    loop {
+        let mut s_t = total_current;
+        for ((leg, &u_i), slot) in legs.iter().zip(upper_bounds.iter()).zip(a_vals.iter_mut()) {
+            let a_i = eval_leg_cap_alloc(t, leg, u_i)?;
+            *slot = a_i;
+            s_t = s_t.checked_add(a_i).ok_or(CompoundSweepError::Overflow)?;
+        }
+        if s_t >= t {
+            allocs.copy_from_slice(&a_vals);
+            return Ok(());
+        }
+        t = compute_knaster_tarski_next_total(t, s_t, &a_vals, &upper_bounds, legs, total_current)?;
+    }
+}
+
+/// Enforces every funded leg's `max_weight_bps` concentration cap against the **actual**
+/// post-sweep portfolio total (`total_current + sum(allocs)`) via exact breakpoint-clamped
+/// Knaster-Tarski greatest fixed-point iteration while preserving the `min_economic_leg` floor
+/// (`#458`, `#465`).
+fn enforce_exact_post_sweep_caps(
+    allocs: &mut [U256],
+    legs: &[CompoundSweepLeg],
+    total_current: U256,
+    min_economic_leg: U256,
+) -> Result<(), CompoundSweepError> {
+    loop {
+        for amt in allocs.iter_mut() {
+            if !amt.is_zero() && *amt < min_economic_leg {
+                *amt = U256::ZERO;
+            }
+        }
+        solve_greatest_cap_fixed_point(allocs, legs, total_current)?;
+        let mut dropped_any = false;
+        for amt in allocs.iter_mut() {
+            if !amt.is_zero() && *amt < min_economic_leg {
+                *amt = U256::ZERO;
+                dropped_any = true;
+            }
+        }
+        if !dropped_any {
+            return Ok(());
+        }
+    }
+}
+
+fn top_up_selected_legs(
+    allocs: &mut [U256],
+    headrooms: &[U256],
+    order: &[usize],
+    remaining: &mut U256,
+) {
+    for &idx in order {
+        if remaining.is_zero() {
+            break;
+        }
+        let Some(cur) = allocs.get_mut(idx) else {
+            continue;
+        };
+        if cur.is_zero() {
+            continue;
+        }
+        let room = headrooms
+            .get(idx)
+            .copied()
+            .unwrap_or(U256::ZERO)
+            .saturating_sub(*cur);
+        let add = (*remaining).min(room);
+        if !add.is_zero() {
+            *cur = cur.saturating_add(add);
+            *remaining = remaining.saturating_sub(add);
+        }
+    }
+}
+
+fn waterfill_proportional_subset(
+    reward_pool: U256,
+    active: &[usize],
+    weights: &[U256],
+    headrooms: &[U256],
+    legs: &[CompoundSweepLeg],
+) -> Result<Vec<(usize, U256)>, CompoundSweepError> {
+    let mut alloc_map: Vec<(usize, U256)> = active.iter().map(|&idx| (idx, U256::ZERO)).collect();
+    let mut remaining = reward_pool;
+    let mut uncapped: Vec<usize> = (0..alloc_map.len()).collect();
+
+    while !remaining.is_zero() && !uncapped.is_empty() {
+        let mut weight_sum = U256::ZERO;
+        for &pos in &uncapped {
+            let Some(&(leg_idx, _)) = alloc_map.get(pos) else {
+                continue;
+            };
+            let w = weights.get(leg_idx).copied().unwrap_or(U256::ZERO);
+            weight_sum = weight_sum
+                .checked_add(w)
+                .ok_or(CompoundSweepError::Overflow)?;
+        }
+        if weight_sum.is_zero() {
+            break;
+        }
+
+        let round_budget = remaining;
+        let mut distributed = U256::ZERO;
+        let mut next_uncapped: Vec<usize> = Vec::with_capacity(uncapped.len());
+        let mut any_capped = false;
+
+        for &pos in &uncapped {
+            let Some(&mut (leg_idx, ref mut cur_alloc)) = alloc_map.get_mut(pos) else {
+                continue;
+            };
+            let w = weights.get(leg_idx).copied().unwrap_or(U256::ZERO);
+            let room = headrooms
+                .get(leg_idx)
+                .copied()
+                .unwrap_or(U256::ZERO)
+                .saturating_sub(*cur_alloc);
+            let share = checked_mul_div_u256(
+                *round_budget.as_limbs(),
+                *w.as_limbs(),
+                *weight_sum.as_limbs(),
+                Rounding::Down,
+            )
+            .map(U256::from_limbs)
+            .map_err(|_| CompoundSweepError::Overflow)?;
+
+            if share >= room {
+                *cur_alloc = cur_alloc.saturating_add(room);
+                distributed = distributed.saturating_add(room);
+                any_capped = true;
+            } else {
+                *cur_alloc = cur_alloc.saturating_add(share);
+                distributed = distributed.saturating_add(share);
+                next_uncapped.push(pos);
+            }
+        }
+
+        remaining = remaining.saturating_sub(distributed);
+        if !any_capped {
+            // Distribute rounding dust (at most `uncapped.len()` smallest units) deterministically
+            // to the highest-weight uncapped leg(s) with spare headroom so zero dust is lost.
+            next_uncapped.sort_unstable_by(|&a, &b| {
+                let la = alloc_map.get(a).map_or(0, |&(i, _)| i);
+                let lb = alloc_map.get(b).map_or(0, |&(i, _)| i);
+                let wa = weights.get(la).copied().unwrap_or(U256::ZERO);
+                let wb = weights.get(lb).copied().unwrap_or(U256::ZERO);
+                let ida = legs.get(la).map_or("", |l| l.id.as_str());
+                let idb = legs.get(lb).map_or("", |l| l.id.as_str());
+                wb.cmp(&wa).then_with(|| ida.cmp(idb))
+            });
+            for pos in next_uncapped {
+                if remaining.is_zero() {
+                    break;
+                }
+                let Some(&mut (leg_idx, ref mut cur_alloc)) = alloc_map.get_mut(pos) else {
+                    continue;
+                };
+                let room = headrooms
+                    .get(leg_idx)
+                    .copied()
+                    .unwrap_or(U256::ZERO)
+                    .saturating_sub(*cur_alloc);
+                let add = remaining.min(room);
+                *cur_alloc = cur_alloc.saturating_add(add);
+                remaining = remaining.saturating_sub(add);
+            }
+            break;
+        }
+        uncapped = next_uncapped;
+    }
+
+    Ok(alloc_map)
+}
+
+/// Computes a deterministic, dust-free, gas-gated cross-protocol harvest allocation plan (`#451`).
+///
+/// # Errors
+///
+/// Returns [`CompoundSweepError`] if `max_fee_drag_bps` is outside `1..=10_000`, if any leg weight
+/// exceeds `10_000`, or if checked `U256` math overflows.
+#[expect(
+    clippy::too_many_lines,
+    reason = "implements all 4 deterministic dust-gated cross-protocol compound sweep policies with exact integer conservation and before/after drift measurement"
+)]
+pub fn plan_compound_sweep(
+    reward_pool: U256,
+    marginal_deposit_gas: U256,
+    max_fee_drag_bps: U256,
+    max_recipients: usize,
+    mode: CompoundSweepMode,
+    legs: &[CompoundSweepLeg],
+) -> Result<CompoundSweepPlan, CompoundSweepError> {
+    let bps_scale = U256::from(COMPOUND_BPS_SCALE);
+    if max_fee_drag_bps.is_zero() || max_fee_drag_bps > bps_scale {
+        return Err(CompoundSweepError::InvalidMaxFeeDragBps(max_fee_drag_bps));
+    }
+    for leg in legs {
+        if leg.target_weight_bps > bps_scale {
+            return Err(CompoundSweepError::WeightExceedsBpsCap(
+                String::from(leg.id.as_str()),
+                leg.target_weight_bps,
+            ));
+        }
+        if leg.max_weight_bps > bps_scale {
+            return Err(CompoundSweepError::WeightExceedsBpsCap(
+                String::from(leg.id.as_str()),
+                leg.max_weight_bps,
+            ));
+        }
+    }
+
+    let min_economic_leg = if marginal_deposit_gas.is_zero() {
+        U256::ZERO
+    } else {
+        checked_mul_div_u256(
+            *marginal_deposit_gas.as_limbs(),
+            *bps_scale.as_limbs(),
+            *max_fee_drag_bps.as_limbs(),
+            Rounding::Up,
+        )
+        .map(U256::from_limbs)
+        .map_err(|_| CompoundSweepError::Overflow)?
+    };
+
+    let before_values: Vec<U256> = legs.iter().map(|l| l.current_value).collect();
+    let max_drift_before_bps = compute_max_drift_bps(&before_values, legs)?;
+
+    let effective_max_recipients = max_recipients.min(legs.len());
+    if reward_pool.is_zero()
+        || legs.is_empty()
+        || effective_max_recipients == 0
+        || reward_pool < min_economic_leg
+    {
+        let allocations = legs
+            .iter()
+            .map(|l| (String::from(l.id.as_str()), U256::ZERO))
+            .collect();
+        return Ok(CompoundSweepPlan {
+            execute: false,
+            total_allocated: U256::ZERO,
+            unallocated_dust: reward_pool,
+            min_economic_leg,
+            selected_count: U256::ZERO,
+            skipped_dust_count: U256::from(u64::try_from(legs.len()).unwrap_or(u64::MAX)),
+            max_drift_before_bps,
+            max_drift_after_bps: max_drift_before_bps,
+            allocations,
+        });
+    }
+
+    let mut total_current = U256::ZERO;
+    for leg in legs {
+        total_current = total_current
+            .checked_add(leg.current_value)
+            .ok_or(CompoundSweepError::Overflow)?;
+    }
+    let total_after = total_current
+        .checked_add(reward_pool)
+        .ok_or(CompoundSweepError::Overflow)?;
+
+    let mut headrooms: Vec<U256> = Vec::with_capacity(legs.len());
+    let mut deficits: Vec<U256> = Vec::with_capacity(legs.len());
+    for leg in legs {
+        let max_allowed = checked_mul_div_u256(
+            *total_after.as_limbs(),
+            *leg.max_weight_bps.as_limbs(),
+            *bps_scale.as_limbs(),
+            Rounding::Down,
+        )
+        .map(U256::from_limbs)
+        .map_err(|_| CompoundSweepError::Overflow)?;
+        headrooms.push(max_allowed.saturating_sub(leg.current_value));
+
+        let target_after = checked_mul_div_u256(
+            *total_after.as_limbs(),
+            *leg.target_weight_bps.as_limbs(),
+            *bps_scale.as_limbs(),
+            Rounding::Down,
+        )
+        .map(U256::from_limbs)
+        .map_err(|_| CompoundSweepError::Overflow)?;
+        deficits.push(target_after.saturating_sub(leg.current_value));
+    }
+
+    let mut allocs = vec![U256::ZERO; legs.len()];
+    let mut remaining = reward_pool;
+
+    match mode {
+        CompoundSweepMode::UnderweightRebalance => {
+            let mut ranked: Vec<usize> = (0..legs.len()).collect();
+            ranked.sort_unstable_by(|&a, &b| {
+                let da = deficits.get(a).copied().unwrap_or(U256::ZERO);
+                let db = deficits.get(b).copied().unwrap_or(U256::ZERO);
+                let apy_a = legs.get(a).map_or(U256::ZERO, |l| l.net_apy_bps);
+                let apy_b = legs.get(b).map_or(U256::ZERO, |l| l.net_apy_bps);
+                let ida = legs.get(a).map_or("", |l| l.id.as_str());
+                let idb = legs.get(b).map_or("", |l| l.id.as_str());
+                db.cmp(&da)
+                    .then_with(|| apy_b.cmp(&apy_a))
+                    .then_with(|| ida.cmp(idb))
+            });
+
+            let mut selected = 0usize;
+            for &idx in &ranked {
+                if selected >= effective_max_recipients
+                    || remaining.is_zero()
+                    || remaining < min_economic_leg
+                {
+                    break;
+                }
+                let need = deficits
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(U256::ZERO)
+                    .min(headrooms.get(idx).copied().unwrap_or(U256::ZERO));
+                let give = remaining.min(need);
+                if !give.is_zero() && give >= min_economic_leg {
+                    if let Some(slot) = allocs.get_mut(idx) {
+                        *slot = give;
+                    }
+                    remaining = remaining.saturating_sub(give);
+                    selected = selected.saturating_add(1);
+                }
+            }
+
+            // Absorb any residual below `min_economic_leg` into already-selected underweight legs
+            // within `max_weight_bps` headroom (zero extra gas, zero stranded dust).
+            top_up_selected_legs(&mut allocs, &headrooms, &ranked, &mut remaining);
+
+            // If a balanced portfolio left `remaining >= min_economic_leg` (no single deficit met
+            // `min_economic_leg`), route to the most underweight / highest-target eligible leg(s).
+            if remaining >= min_economic_leg && selected < effective_max_recipients {
+                let mut fallback_order: Vec<usize> = (0..legs.len()).collect();
+                fallback_order.sort_unstable_by(|&a, &b| {
+                    let da = deficits.get(a).copied().unwrap_or(U256::ZERO);
+                    let db = deficits.get(b).copied().unwrap_or(U256::ZERO);
+                    let wa = legs.get(a).map_or(U256::ZERO, |l| l.target_weight_bps);
+                    let wb = legs.get(b).map_or(U256::ZERO, |l| l.target_weight_bps);
+                    let ida = legs.get(a).map_or("", |l| l.id.as_str());
+                    let idb = legs.get(b).map_or("", |l| l.id.as_str());
+                    db.cmp(&da)
+                        .then_with(|| wb.cmp(&wa))
+                        .then_with(|| ida.cmp(idb))
+                });
+                for &idx in &fallback_order {
+                    if selected >= effective_max_recipients || remaining < min_economic_leg {
+                        break;
+                    }
+                    let already = allocs.get(idx).copied().unwrap_or(U256::ZERO);
+                    if !already.is_zero() {
+                        continue;
+                    }
+                    let room = headrooms.get(idx).copied().unwrap_or(U256::ZERO);
+                    let give = remaining.min(room);
+                    if !give.is_zero() && give >= min_economic_leg {
+                        if let Some(slot) = allocs.get_mut(idx) {
+                            *slot = give;
+                        }
+                        remaining = remaining.saturating_sub(give);
+                        selected = selected.saturating_add(1);
+                    }
+                }
+                top_up_selected_legs(&mut allocs, &headrooms, &fallback_order, &mut remaining);
+            }
+        }
+        CompoundSweepMode::HighestApy => {
+            let mut ranked: Vec<usize> = (0..legs.len()).collect();
+            ranked.sort_unstable_by(|&a, &b| {
+                let apy_a = legs.get(a).map_or(U256::ZERO, |l| l.net_apy_bps);
+                let apy_b = legs.get(b).map_or(U256::ZERO, |l| l.net_apy_bps);
+                let ha = headrooms.get(a).copied().unwrap_or(U256::ZERO);
+                let hb = headrooms.get(b).copied().unwrap_or(U256::ZERO);
+                let ida = legs.get(a).map_or("", |l| l.id.as_str());
+                let idb = legs.get(b).map_or("", |l| l.id.as_str());
+                apy_b
+                    .cmp(&apy_a)
+                    .then_with(|| hb.cmp(&ha))
+                    .then_with(|| ida.cmp(idb))
+            });
+            let mut selected = 0usize;
+            for &idx in &ranked {
+                if selected >= effective_max_recipients
+                    || remaining.is_zero()
+                    || remaining < min_economic_leg
+                {
+                    break;
+                }
+                let room = headrooms.get(idx).copied().unwrap_or(U256::ZERO);
+                let give = remaining.min(room);
+                if !give.is_zero() && give >= min_economic_leg {
+                    if let Some(slot) = allocs.get_mut(idx) {
+                        *slot = give;
+                    }
+                    remaining = remaining.saturating_sub(give);
+                    selected = selected.saturating_add(1);
+                }
+            }
+            top_up_selected_legs(&mut allocs, &headrooms, &ranked, &mut remaining);
+        }
+        CompoundSweepMode::Proportional | CompoundSweepMode::PerPosition => {
+            let weights: Vec<U256> = legs
+                .iter()
+                .map(|l| match mode {
+                    CompoundSweepMode::Proportional => l.target_weight_bps,
+                    CompoundSweepMode::PerPosition => l.current_value,
+                    CompoundSweepMode::UnderweightRebalance | CompoundSweepMode::HighestApy => {
+                        U256::ZERO
+                    }
+                })
+                .collect();
+
+            let mut active: Vec<usize> = (0..legs.len())
+                .filter(|&i| {
+                    let w = weights.get(i).copied().unwrap_or(U256::ZERO);
+                    let h = headrooms.get(i).copied().unwrap_or(U256::ZERO);
+                    !w.is_zero() && !h.is_zero() && h >= min_economic_leg
+                })
+                .collect();
+
+            active.sort_unstable_by(|&a, &b| {
+                let wa = weights.get(a).copied().unwrap_or(U256::ZERO);
+                let wb = weights.get(b).copied().unwrap_or(U256::ZERO);
+                let ha = headrooms.get(a).copied().unwrap_or(U256::ZERO);
+                let hb = headrooms.get(b).copied().unwrap_or(U256::ZERO);
+                let ida = legs.get(a).map_or("", |l| l.id.as_str());
+                let idb = legs.get(b).map_or("", |l| l.id.as_str());
+                wb.cmp(&wa)
+                    .then_with(|| hb.cmp(&ha))
+                    .then_with(|| ida.cmp(idb))
+            });
+            active.truncate(effective_max_recipients);
+
+            while !active.is_empty() {
+                let tentative = waterfill_proportional_subset(
+                    reward_pool,
+                    &active,
+                    &weights,
+                    &headrooms,
+                    legs,
+                )?;
+                let smallest_sub_dust = tentative
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &(_, amt))| amt.is_zero() || amt < min_economic_leg)
+                    .min_by(|&(_, &(ia, aa)), &(_, &(ib, ab))| {
+                        let wa = weights.get(ia).copied().unwrap_or(U256::ZERO);
+                        let wb = weights.get(ib).copied().unwrap_or(U256::ZERO);
+                        let ida = legs.get(ia).map_or("", |l| l.id.as_str());
+                        let idb = legs.get(ib).map_or("", |l| l.id.as_str());
+                        aa.cmp(&ab)
+                            .then_with(|| wa.cmp(&wb))
+                            .then_with(|| idb.cmp(ida))
+                    })
+                    .map(|(pos, _)| pos);
+                if let Some(drop_pos) = smallest_sub_dust {
+                    let _ = active.remove(drop_pos);
+                } else {
+                    for (leg_idx, amt) in tentative {
+                        if let Some(slot) = allocs.get_mut(leg_idx) {
+                            *slot = amt;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // Enforce exact concentration caps against ACTUAL post-sweep total (`total_current + sum(allocs)`)
+    // rather than assumed `total_current + reward_pool`, dropping any tightened leg that falls
+    // below `min_economic_leg` cleanly (`#458`).
+    enforce_exact_post_sweep_caps(&mut allocs, legs, total_current, min_economic_leg)?;
+
+    let mut total_allocated = U256::ZERO;
+    let mut selected_count = 0usize;
+    let mut after_values: Vec<U256> = Vec::with_capacity(legs.len());
+    let mut allocations: Vec<(String, U256)> = Vec::with_capacity(legs.len());
+
+    for (leg, &amt) in legs.iter().zip(allocs.iter()) {
+        if !amt.is_zero() {
+            selected_count = selected_count.saturating_add(1);
+            total_allocated = total_allocated
+                .checked_add(amt)
+                .ok_or(CompoundSweepError::Overflow)?;
+        }
+        let post_val = leg
+            .current_value
+            .checked_add(amt)
+            .ok_or(CompoundSweepError::Overflow)?;
+        after_values.push(post_val);
+        allocations.push((String::from(leg.id.as_str()), amt));
+    }
+
+    let unallocated_dust = reward_pool.saturating_sub(total_allocated);
+    let skipped_dust_count = legs.len().saturating_sub(selected_count);
+    let max_drift_after_bps = compute_max_drift_bps(&after_values, legs)?;
+    let execute = selected_count > 0 && !total_allocated.is_zero();
+
+    Ok(CompoundSweepPlan {
+        execute,
+        total_allocated,
+        unallocated_dust,
+        min_economic_leg,
+        selected_count: U256::from(u64::try_from(selected_count).unwrap_or(u64::MAX)),
+        skipped_dust_count: U256::from(u64::try_from(skipped_dust_count).unwrap_or(u64::MAX)),
+        max_drift_before_bps,
+        max_drift_after_bps,
+        allocations,
+    })
+}
+
+fn find_map_field<'a>(
+    entries: &'a [(ConstMapKey, ConstValue)],
+    key: &str,
+) -> Option<&'a ConstValue> {
+    entries.iter().find_map(|(k, v)| match k {
+        ConstMapKey::String(s) if s == key => Some(v),
+        _ => None,
+    })
+}
+
+fn extract_leg_uint_or_bps(
+    entries: &[(ConstMapKey, ConstValue)],
+    field: &str,
+    default_val: Option<U256>,
+    span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<U256> {
+    match find_map_field(entries, field) {
+        Some(ConstValue::Uint256(u)) => Some(*u),
+        Some(ConstValue::Bps(b)) => Some(U256::from(b.raw())),
+        None => default_val.or_else(|| {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!("`plan_compound_sweep` leg object missing required field `{field}`"),
+                )
+                .with_span(span),
+            );
+            None
+        }),
+        Some(_) => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!("`plan_compound_sweep` leg field `{field}` must be `Uint256` or `Bps`"),
+                )
+                .with_span(span),
+            );
+            None
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates all 6 typed HCL arguments, parses leg objects with unit-safe AssetId checks, invokes plan_compound_sweep, and builds typed ConstValue::Map"
+)]
+fn eval_builtin_plan_compound_sweep(
+    arena: &AstArena,
+    arg_ids: &[ExprId],
+    span: SourceSpan,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    if !require_arity("plan_compound_sweep", 6, arg_ids.len(), span, diagnostics) {
+        return None;
+    }
+    let a0 = eval_expr_in_scope(arena, *arg_ids.first()?, scope, diagnostics)?;
+    let a1 = eval_expr_in_scope(arena, *arg_ids.get(1)?, scope, diagnostics)?;
+    let a2 = eval_expr_in_scope(arena, *arg_ids.get(2)?, scope, diagnostics)?;
+    let a3 = eval_expr_in_scope(arena, *arg_ids.get(3)?, scope, diagnostics)?;
+    let a4 = eval_expr_in_scope(arena, *arg_ids.get(4)?, scope, diagnostics)?;
+    let a5 = eval_expr_in_scope(arena, *arg_ids.get(5)?, scope, diagnostics)?;
+
+    let (reward_pool, pool_asset) =
+        extract_uint_or_quantity_raw("plan_compound_sweep", "reward_pool", &a0, diagnostics)?;
+    let (marginal_gas, gas_asset) = extract_uint_or_quantity_raw(
+        "plan_compound_sweep",
+        "marginal_deposit_gas",
+        &a1,
+        diagnostics,
+    )?;
+    if let (Some(pa), Some(ga)) = (pool_asset, gas_asset)
+        && pa != ga
+    {
+        diagnostics.push(asset_mismatch_diag(pa, ga, a0.span, a1.span));
+        return None;
+    }
+    let mut denom_asset = pool_asset.or(gas_asset);
+
+    let max_fee_drag_bps =
+        extract_uint_or_bps_raw("plan_compound_sweep", "max_fee_drag_bps", &a2, diagnostics)?;
+    let Some(ConstValue::Uint256(max_rec_u256)) = a3.as_const() else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                "`plan_compound_sweep` argument `max_recipients` must be a compile-time `Uint256`",
+            )
+            .with_span(a3.span),
+        );
+        return None;
+    };
+    let max_recipients = usize::try_from(*max_rec_u256).unwrap_or(usize::MAX);
+
+    let Some(ConstValue::String(mode_str)) = a4.as_const() else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                "`plan_compound_sweep` argument `strategy_mode` must be a string (`\"underweight_rebalance\"`, `\"proportional\"`, `\"highest_apy\"`, or `\"per_position\"`)",
+            )
+            .with_span(a4.span),
+        );
+        return None;
+    };
+    let Some(mode) = CompoundSweepMode::parse(mode_str.as_str()) else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!(
+                    "unsupported `plan_compound_sweep` strategy_mode `{mode_str}`; expected `underweight_rebalance`, `proportional`, `highest_apy`, or `per_position`"
+                ),
+            )
+            .with_span(a4.span),
+        );
+        return None;
+    };
+
+    let Some(ConstValue::List(raw_legs)) = a5.as_const() else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                "`plan_compound_sweep` argument `legs` must be a list of leg objects",
+            )
+            .with_span(a5.span),
+        );
+        return None;
+    };
+
+    let mut parsed_legs: Vec<CompoundSweepLeg> = Vec::with_capacity(raw_legs.len());
+    let mut seen_ids: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+
+    for raw_leg in raw_legs {
+        let ConstValue::Map(entries) = raw_leg else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    "each element of `plan_compound_sweep` `legs` must be an object `{ id, current_value, target_weight_bps, max_weight_bps, net_apy_bps }`",
+                )
+                .with_span(a5.span),
+            );
+            return None;
+        };
+        let Some(ConstValue::String(leg_id)) = find_map_field(entries, "id") else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    "`plan_compound_sweep` leg missing string field `id`",
+                )
+                .with_span(a5.span),
+            );
+            return None;
+        };
+        if leg_id.trim().is_empty() || !seen_ids.insert(leg_id.as_str()) {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!(
+                        "`plan_compound_sweep` leg `id` `{leg_id}` must be non-empty and unique"
+                    ),
+                )
+                .with_span(a5.span),
+            );
+            return None;
+        }
+        let (current_value, leg_asset) = match find_map_field(entries, "current_value") {
+            Some(ConstValue::Uint256(u)) => (*u, None),
+            Some(ConstValue::Quantity(q)) => (q.raw(), Some(q.asset())),
+            _ => {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E3004,
+                        format!(
+                            "`plan_compound_sweep` leg `{leg_id}` field `current_value` must be `Uint256` or `Quantity<Asset>`"
+                        ),
+                    )
+                    .with_span(a5.span),
+                );
+                return None;
+            }
+        };
+        if let Some(actual_asset) = leg_asset {
+            if let Some(expected_asset) = denom_asset {
+                if expected_asset != actual_asset {
+                    diagnostics.push(asset_mismatch_diag(
+                        expected_asset,
+                        actual_asset,
+                        a0.span,
+                        a5.span,
+                    ));
+                    return None;
+                }
+            } else {
+                denom_asset = Some(actual_asset);
+            }
+        }
+        let target_weight_bps =
+            extract_leg_uint_or_bps(entries, "target_weight_bps", None, a5.span, diagnostics)?;
+        let max_weight_bps = extract_leg_uint_or_bps(
+            entries,
+            "max_weight_bps",
+            Some(U256::from(COMPOUND_BPS_SCALE)),
+            a5.span,
+            diagnostics,
+        )?;
+        let net_apy_bps = extract_leg_uint_or_bps(
+            entries,
+            "net_apy_bps",
+            Some(U256::ZERO),
+            a5.span,
+            diagnostics,
+        )?;
+
+        parsed_legs.push(CompoundSweepLeg {
+            id: String::from(leg_id.as_str()),
+            current_value,
+            target_weight_bps,
+            max_weight_bps,
+            net_apy_bps,
+        });
+    }
+
+    let plan = match plan_compound_sweep(
+        reward_pool,
+        marginal_gas,
+        max_fee_drag_bps,
+        max_recipients,
+        mode,
+        &parsed_legs,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!("`plan_compound_sweep` failed: {err}"),
+                )
+                .with_span(span),
+            );
+            return None;
+        }
+    };
+
+    let alloc_map_entries: Vec<(ConstMapKey, ConstValue)> = plan
+        .allocations
+        .into_iter()
+        .map(|(id, amt)| (ConstMapKey::String(id), wrap_denom(amt, denom_asset)))
+        .collect();
+
+    let entries = vec![
+        (
+            ConstMapKey::String(String::from("execute")),
+            ConstValue::Bool(plan.execute),
+        ),
+        (
+            ConstMapKey::String(String::from("total_allocated")),
+            wrap_denom(plan.total_allocated, denom_asset),
+        ),
+        (
+            ConstMapKey::String(String::from("unallocated_dust")),
+            wrap_denom(plan.unallocated_dust, denom_asset),
+        ),
+        (
+            ConstMapKey::String(String::from("min_economic_leg")),
+            wrap_denom(plan.min_economic_leg, denom_asset),
+        ),
+        (
+            ConstMapKey::String(String::from("selected_count")),
+            ConstValue::Uint256(plan.selected_count),
+        ),
+        (
+            ConstMapKey::String(String::from("skipped_dust_count")),
+            ConstValue::Uint256(plan.skipped_dust_count),
+        ),
+        (
+            ConstMapKey::String(String::from("max_drift_before_bps")),
+            ConstValue::Uint256(plan.max_drift_before_bps),
+        ),
+        (
+            ConstMapKey::String(String::from("max_drift_after_bps")),
+            ConstValue::Uint256(plan.max_drift_after_bps),
+        ),
+        (
+            ConstMapKey::String(String::from("allocations")),
+            ConstValue::Map(alloc_map_entries),
+        ),
+    ];
+
+    Some(TypedValue::constant(
+        ConstValue::Map(entries),
+        IrType::Bytes,
         span,
     ))
 }

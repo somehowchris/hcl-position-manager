@@ -22,9 +22,9 @@ use std::sync::Arc;
 use alloy_primitives::{Address, B256, U256};
 use bytes::Bytes;
 use hpm_accounting::{
-    ClaimGraph, DeduplicatedNavSummary, DualValuationPolicy, LotLedger, UnwindValuationInput,
-    build_historical_analytics_export, compute_dual_valuation, export_historical_csv,
-    export_historical_json,
+    AcquisitionRequest, CashFlowKind, ClaimGraph, DeduplicatedNavSummary, DisposalRequest,
+    DualValuationPolicy, LotLedger, UnwindValuationInput, build_historical_analytics_export,
+    compute_dual_valuation, export_historical_csv, export_historical_json,
 };
 use hpm_bridge::{
     ApprovePostAsyncRequest, ArrivalCheckOutcome, ArrivalScanWindow, ArrivalVerificationRequest,
@@ -34,8 +34,8 @@ use hpm_bridge::{
 };
 use hpm_domain::{
     AssetId, AssetKind, BundleSimulationRef, Chain, CostBasisMethod, Diagnostic, DualValuation,
-    ExecutionId, ExecutionTarget, HistoricalAnalyticsExport, Known, PlanId, RiskMandate,
-    SimulationCertificate,
+    ExecutionId, ExecutionTarget, HistoricalAnalyticsExport, Known, PlanId, PositionId,
+    RiskMandate, SimulationCertificate,
 };
 use hpm_exec::{
     BroadcastAuthorization, BroadcastReceipt, BroadcastedTx, Broadcaster, ExecutionMode,
@@ -48,8 +48,8 @@ use hpm_flow::{
 };
 use hpm_hcl::{CompileOptions, CompileOutcome, CompiledProgram, compile_str};
 use hpm_indexer::{
-    DeltaSyncEngine, DeltaSyncReport, IndexerStore, WalletDiscoveryReport, WalletDiscoveryRequest,
-    WalletHistoryReport, WalletHistoryRequest, discover_wallet_positions,
+    CashflowDirection, DeltaSyncEngine, DeltaSyncReport, IndexerStore, WalletDiscoveryReport,
+    WalletDiscoveryRequest, WalletHistoryReport, WalletHistoryRequest, discover_wallet_positions,
     reconstruct_wallet_history,
 };
 use hpm_lowering::{
@@ -491,8 +491,12 @@ pub struct WalletAnalyticsBundle {
     pub discovery: WalletDiscoveryReport,
     /// Chronological archive RPC historical checkpoints & external cashflows.
     pub history: WalletHistoryReport,
-    /// Initialized tax-lot ledger configured with the active [`CostBasisMethod`].
+    /// Reconciled tax-lot ledger populated from start-block opening holdings and chronological
+    /// window cashflows under the active [`CostBasisMethod`].
     pub lot_ledger: LotLedger,
+    /// Honest incomplete-accounting warnings (unpriced opening holdings, unpriced cashflows, or
+    /// insufficient inventory during lot relief — NEVER silently swallowed!).
+    pub lot_accounting_warnings: Vec<String>,
     /// Canonical `hpm-accounting` historical analytics export (TWR, MWR, max drawdown, rows).
     pub export: HistoricalAnalyticsExport,
     /// Deterministic RFC 4180 CSV export string.
@@ -1495,7 +1499,8 @@ impl HpmRuntime {
         let cost_basis_method = req
             .cost_basis_method
             .unwrap_or(self.config.cost_basis_method);
-        let lot_ledger = LotLedger::new(req.history.base_currency, cost_basis_method);
+        let (lot_ledger, lot_accounting_warnings) =
+            populate_wallet_lot_ledger(&history, cost_basis_method, max_stale_blocks)?;
         let export = build_historical_analytics_export(
             req.history.owner,
             req.history.base_currency,
@@ -1509,6 +1514,7 @@ impl HpmRuntime {
             discovery,
             history,
             lot_ledger,
+            lot_accounting_warnings,
             export,
             csv,
             json,
@@ -1811,4 +1817,450 @@ fn build_reservation_grant_from_saga(saga: &SagaRecord) -> Result<ReservationGra
         dst_block_hash,
         dst_block_number,
     })
+}
+
+const fn known_u256_accepted(val: &Known<U256>, max_stale_blocks: u64) -> Option<U256> {
+    match val {
+        Known::Known(v) => Some(*v),
+        Known::Stale {
+            value,
+            older_than_blocks,
+            ..
+        } if *older_than_blocks <= max_stale_blocks => Some(*value),
+        _ => None,
+    }
+}
+
+/// Populates a deterministic [`LotLedger`] from a reconstructed [`WalletHistoryReport`] (`Major 7`).
+///
+/// Strictly enforces honest cost-basis accounting:
+/// 1. Fails closed with [`RuntimeError::InvalidRequest`] when `cost_basis_method` is
+///    [`CostBasisMethod::SpecificId`] (explicit per-disposal lot selections are not recoverable
+///    from RPC logs alone).
+/// 2. Reconciles opening carry-in lots from the start checkpoint (`history.checkpoints[0]`) as
+///    `CashFlowKind::InternalRebalance` (preserving opening inventory without distorting mid-window
+///    external cashflows), emitting an explicit warning if the opening native or ERC-20 balance is
+///    unavailable (`Known::Unknown` / `Known::Unavailable` / stale).
+/// 3. Replays ONLY chronological `history.all_cashflows` strictly AFTER the opening checkpoint
+///    block (`cf.block_number > opening_block`) into acquisitions & disposals — because opening
+///    checkpoint balances already reflect end-of-block state at `opening_block` — and surfaces ANY
+///    unpriced holding, unpriced cashflow, or insufficient-lot relief failure in the returned
+///    warning list instead of silently swallowing errors.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::InvalidRequest`] if `cost_basis_method == CostBasisMethod::SpecificId`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "reconciles start-block opening holdings and chronological cashflow acquisitions/disposals with explicit incomplete-accounting warnings"
+)]
+pub fn populate_wallet_lot_ledger(
+    history: &WalletHistoryReport,
+    cost_basis_method: CostBasisMethod,
+    max_stale_blocks: u64,
+) -> Result<(LotLedger, Vec<String>), RuntimeError> {
+    if cost_basis_method == CostBasisMethod::SpecificId {
+        return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
+            "CostBasisMethod::SpecificId requires explicit per-disposal lot IDs which are not present in RPC-only historical reconstruction; select Fifo or WeightedAverage",
+        )));
+    }
+
+    let mut ledger = LotLedger::new(history.base_currency, cost_basis_method);
+    let mut warnings: Vec<String> = Vec::new();
+    let opening_block: Option<u64> = history.checkpoints.first().map(|cp| cp.block_ref.number);
+
+    // 1. Reconcile opening carry-in lots from start checkpoint holdings (`history.checkpoints[0]`).
+    if let Some(first_cp) = history.checkpoints.first() {
+        let start_blk = first_cp.block_ref.number;
+        let start_ts = first_cp.block_ref.timestamp;
+
+        match known_u256_accepted(&first_cp.native_balance, max_stale_blocks) {
+            Some(native_qty) if !native_qty.is_zero() => {
+                if let Some(cost_base) =
+                    known_u256_accepted(&first_cp.native_value_base, max_stale_blocks)
+                {
+                    if let Ok(pos_id) = PositionId::new("wallet_native")
+                        && let Err(err) = ledger.record_acquisition(AcquisitionRequest {
+                            lot_id: format!("opening_native_{start_blk}"),
+                            position_id: pos_id,
+                            asset: AssetId::native(history.chain),
+                            timestamp_unix_secs: start_ts,
+                            quantity: native_qty,
+                            cost_base,
+                            cash_flow_kind: CashFlowKind::InternalRebalance,
+                        })
+                    {
+                        warnings.push(format!(
+                            "opening native lot at block {start_blk} failed reconciliation: {err}"
+                        ));
+                    }
+                } else {
+                    warnings.push(format!(
+                        "opening native balance at block {start_blk} is unpriced; opening cost basis incomplete"
+                    ));
+                }
+            }
+            Some(_) => {}
+            None => {
+                warnings.push(format!(
+                    "opening native balance at block {start_blk} is unavailable; opening native lot omitted"
+                ));
+            }
+        }
+
+        for (idx, bal) in first_cp.balances.iter().enumerate() {
+            let Some(qty) = known_u256_accepted(&bal.quantity, max_stale_blocks) else {
+                warnings.push(format!(
+                    "opening balance for contract 0x{:x} at block {start_blk} is unavailable; opening lot omitted",
+                    bal.contract
+                ));
+                continue;
+            };
+            if qty.is_zero() {
+                continue;
+            }
+            if let Some(cost_base) = known_u256_accepted(&bal.value_base, max_stale_blocks) {
+                if let Ok(pos_id) = PositionId::new(format!("wallet_erc20_{:x}", bal.contract))
+                    && let Err(err) = ledger.record_acquisition(AcquisitionRequest {
+                        lot_id: format!("opening_{:x}_{start_blk}_{idx}", bal.contract),
+                        position_id: pos_id,
+                        asset: AssetId::erc20(history.chain, bal.contract),
+                        timestamp_unix_secs: start_ts,
+                        quantity: qty,
+                        cost_base,
+                        cash_flow_kind: CashFlowKind::InternalRebalance,
+                    })
+                {
+                    warnings.push(format!(
+                        "opening lot for 0x{:x} at block {start_blk} failed reconciliation: {err}",
+                        bal.contract
+                    ));
+                }
+            } else {
+                warnings.push(format!(
+                    "opening holding 0x{:x} at block {start_blk} is unpriced; cost basis incomplete for subsequent disposals",
+                    bal.contract
+                ));
+            }
+        }
+    }
+
+    // 2. Replay chronological window cashflows strictly AFTER `opening_block` (`M7`) so transfers
+    //    already included in the opening checkpoint's end-of-block state are never double-counted.
+    for (idx, cf) in history.all_cashflows.iter().enumerate() {
+        if opening_block.is_some_and(|ob| cf.block_number <= ob) {
+            continue;
+        }
+        if cf.amount_raw.is_zero() {
+            continue;
+        }
+        let (asset_id, pos_key) = if cf.asset.is_zero() {
+            (
+                AssetId::native(history.chain),
+                String::from("wallet_native"),
+            )
+        } else {
+            (
+                AssetId::erc20(history.chain, cf.asset),
+                format!("wallet_erc20_{:x}", cf.asset),
+            )
+        };
+        let Ok(pos_id) = PositionId::new(pos_key) else {
+            warnings.push(format!(
+                "invalid position identifier for cashflow at block {} log {}",
+                cf.block_number, cf.log_index
+            ));
+            continue;
+        };
+
+        let Some(val_base) = known_u256_accepted(&cf.amount_base, max_stale_blocks) else {
+            warnings.push(format!(
+                "cashflow {:?} for 0x{:x} at block {} log {} is unpriced; tax-lot accounting incomplete",
+                cf.direction, cf.asset, cf.block_number, cf.log_index
+            ));
+            continue;
+        };
+
+        match cf.direction {
+            CashflowDirection::Inflow => {
+                if let Err(err) = ledger.record_acquisition(AcquisitionRequest {
+                    lot_id: format!("cf_{}_{}_{idx}", cf.block_number, cf.log_index),
+                    position_id: pos_id,
+                    asset: asset_id,
+                    timestamp_unix_secs: cf.timestamp,
+                    quantity: cf.amount_raw,
+                    cost_base: val_base,
+                    cash_flow_kind: CashFlowKind::ExternalDeposit,
+                }) {
+                    warnings.push(format!(
+                        "inflow lot acquisition at block {} log {} failed: {err}",
+                        cf.block_number, cf.log_index
+                    ));
+                }
+            }
+            CashflowDirection::Outflow => {
+                if let Err(err) = ledger.record_disposal(&DisposalRequest {
+                    position_id: pos_id,
+                    asset: asset_id,
+                    timestamp_unix_secs: cf.timestamp,
+                    quantity: cf.amount_raw,
+                    proceeds_base: val_base,
+                    specific_lot_id: None,
+                    cash_flow_kind: CashFlowKind::ExternalWithdrawal,
+                }) {
+                    warnings.push(format!(
+                        "incomplete lot relief for disposal of 0x{:x} at block {} log {}: {err}",
+                        cf.asset, cf.block_number, cf.log_index
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok((ledger, warnings))
+}
+
+#[cfg(test)]
+mod lot_reconciliation_tests {
+    use alloy_primitives::{Address, B256, U256};
+    use hpm_domain::{
+        AssetId, BlockRef, Chain, CostBasisMethod, Known, ProtocolId, UnknownReason,
+        ValuationCompleteness, YieldComponentKind,
+    };
+    use hpm_indexer::{
+        CacheOrigin, CashflowDirection, DiscoveredPositionKind, ExternalCashflowRecord,
+        HistoricalBalanceEntry, PositionActivityStatus, WalletHistoryCheckpoint,
+        WalletHistoryReport,
+    };
+
+    use super::{RuntimeError, populate_wallet_lot_ledger};
+
+    #[test]
+    fn reconciles_opening_lots_relieves_disposals_and_rejects_specific_id() {
+        let token = Address::repeat_byte(0x21);
+        let base_usdc = AssetId::erc20(Chain::Base, Address::repeat_byte(0x83));
+        let owner = Address::repeat_byte(0x42);
+
+        let cp0 = WalletHistoryCheckpoint {
+            block_ref: BlockRef {
+                chain: Chain::Base,
+                number: 1_000,
+                hash: B256::repeat_byte(0x11),
+                parent_hash: B256::repeat_byte(0x10),
+                state_root: B256::repeat_byte(0x12),
+                timestamp: 1_795_000_000,
+            },
+            native_balance: Known::Known(U256::ZERO),
+            native_value_base: Known::Known(U256::ZERO),
+            balances: vec![HistoricalBalanceEntry {
+                contract: token,
+                protocol: ProtocolId::Weth,
+                kind: DiscoveredPositionKind::TokenBalance,
+                yield_tag: YieldComponentKind::Principal,
+                status: PositionActivityStatus::Active,
+                quantity: Known::Known(U256::from(100u64)),
+                debt: None,
+                rewards: None,
+                exchange_rate_e18: None,
+                value_base: Known::Known(U256::from(1_000_000_000u64)), // $1,000 opening cost
+            }],
+            external_cashflows: Vec::new(),
+            total_mark_base: Known::Known(U256::from(1_000_000_000u64)),
+            completeness: ValuationCompleteness::Complete,
+            origin: CacheOrigin::RpcArchive,
+        };
+
+        let disposal = ExternalCashflowRecord {
+            block_number: 1_050,
+            timestamp: 1_795_000_600,
+            tx_hash: B256::repeat_byte(0x55),
+            log_index: 1,
+            protocol: ProtocolId::Weth,
+            asset: token,
+            direction: CashflowDirection::Outflow,
+            amount_raw: U256::from(50u64),
+            amount_base: Known::Known(U256::from(650_000_000u64)), // $650 proceeds vs $500 basis -> +$150 PnL
+        };
+
+        let unpriced_inflow = ExternalCashflowRecord {
+            block_number: 1_060,
+            timestamp: 1_795_000_720,
+            tx_hash: B256::repeat_byte(0x56),
+            log_index: 2,
+            protocol: ProtocolId::Weth,
+            asset: Address::repeat_byte(0x99),
+            direction: CashflowDirection::Inflow,
+            amount_raw: U256::from(10u64),
+            amount_base: Known::Unknown(UnknownReason::MissingOraclePrice),
+        };
+
+        let report = WalletHistoryReport {
+            chain: Chain::Base,
+            owner,
+            base_currency: base_usdc,
+            from_ts: 1_795_000_000,
+            to_ts: 1_795_001_000,
+            checkpoints: vec![cp0],
+            all_cashflows: vec![disposal, unpriced_inflow],
+            rpc_timestamp_resolutions: 1,
+            cached_timestamp_resolutions: 0,
+        };
+
+        // SpecificId MUST fail closed without explicit per-disposal lot selections!
+        let spec_err = populate_wallet_lot_ledger(&report, CostBasisMethod::SpecificId, 0)
+            .expect_err("SpecificId must fail closed");
+        assert!(matches!(spec_err, RuntimeError::InvalidRequest(_)));
+
+        // FIFO reconciles opening lot, relieves half (+$150 realized PnL), and surfaces warning for unpriced inflow!
+        let (ledger, warnings) = populate_wallet_lot_ledger(&report, CostBasisMethod::Fifo, 0)
+            .expect("FIFO lot reconciliation");
+        assert_eq!(
+            ledger.cumulative_realized_pnl().to_raw_signed_string(),
+            "150000000"
+        );
+        assert_eq!(ledger.journal().len(), 2); // opening acquisition + disposal
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings.first().is_some_and(|w| w.contains("unpriced")));
+    }
+
+    #[test]
+    fn opening_block_cashflows_are_not_double_counted_in_lot_ledger() {
+        let token = Address::repeat_byte(0x31);
+        let base_usdc = AssetId::erc20(Chain::Base, Address::repeat_byte(0x83));
+        let owner = Address::repeat_byte(0x42);
+
+        let cp0 = WalletHistoryCheckpoint {
+            block_ref: BlockRef {
+                chain: Chain::Base,
+                number: 1_000,
+                hash: B256::repeat_byte(0x11),
+                parent_hash: B256::repeat_byte(0x10),
+                state_root: B256::repeat_byte(0x12),
+                timestamp: 1_795_000_000,
+            },
+            native_balance: Known::Known(U256::ZERO),
+            native_value_base: Known::Known(U256::ZERO),
+            balances: vec![HistoricalBalanceEntry {
+                contract: token,
+                protocol: ProtocolId::Weth,
+                kind: DiscoveredPositionKind::TokenBalance,
+                yield_tag: YieldComponentKind::Principal,
+                status: PositionActivityStatus::Active,
+                quantity: Known::Known(U256::from(100u64)),
+                debt: None,
+                rewards: None,
+                exchange_rate_e18: None,
+                value_base: Known::Known(U256::from(1_000_000_000u64)),
+            }],
+            external_cashflows: Vec::new(),
+            total_mark_base: Known::Known(U256::from(1_000_000_000u64)),
+            completeness: ValuationCompleteness::Complete,
+            origin: CacheOrigin::RpcArchive,
+        };
+
+        // Transfer IN at `block_number == opening_block (1_000)` is ALREADY reflected in cp0's
+        // end-of-block balance of 100 tokens! Replaying it would double-count to 200 tokens.
+        let same_block_inflow = ExternalCashflowRecord {
+            block_number: 1_000,
+            timestamp: 1_795_000_000,
+            tx_hash: B256::repeat_byte(0x54),
+            log_index: 0,
+            protocol: ProtocolId::Weth,
+            asset: token,
+            direction: CashflowDirection::Inflow,
+            amount_raw: U256::from(100u64),
+            amount_base: Known::Known(U256::from(1_000_000_000u64)),
+        };
+
+        let post_opening_disposal = ExternalCashflowRecord {
+            block_number: 1_010,
+            timestamp: 1_795_000_120,
+            tx_hash: B256::repeat_byte(0x55),
+            log_index: 1,
+            protocol: ProtocolId::Weth,
+            asset: token,
+            direction: CashflowDirection::Outflow,
+            amount_raw: U256::from(40u64),
+            amount_base: Known::Known(U256::from(480_000_000u64)), // $480 vs $400 basis -> +$80
+        };
+
+        let report = WalletHistoryReport {
+            chain: Chain::Base,
+            owner,
+            base_currency: base_usdc,
+            from_ts: 1_795_000_000,
+            to_ts: 1_795_001_000,
+            checkpoints: vec![cp0],
+            all_cashflows: vec![same_block_inflow, post_opening_disposal],
+            rpc_timestamp_resolutions: 1,
+            cached_timestamp_resolutions: 0,
+        };
+
+        let (ledger, warnings) = populate_wallet_lot_ledger(&report, CostBasisMethod::Fifo, 0)
+            .expect("FIFO reconciliation");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(
+            ledger.journal().len(),
+            2,
+            "same-block opening transfer must not produce a duplicate journal entry"
+        );
+        let open_lots = ledger.open_lots();
+        assert_eq!(open_lots.len(), 1);
+        assert_eq!(
+            open_lots.first().map(|l| l.remaining_quantity),
+            Some(U256::from(60u64)),
+            "remaining inventory must be 100 - 40 = 60, NEVER 200 - 40 = 160"
+        );
+        assert_eq!(
+            ledger.cumulative_realized_pnl().to_raw_signed_string(),
+            "80000000"
+        );
+    }
+
+    #[test]
+    fn unavailable_opening_native_balance_emits_explicit_warning() {
+        let base_usdc = AssetId::erc20(Chain::Base, Address::repeat_byte(0x83));
+        let owner = Address::repeat_byte(0x42);
+
+        let cp0 = WalletHistoryCheckpoint {
+            block_ref: BlockRef {
+                chain: Chain::Base,
+                number: 1_000,
+                hash: B256::repeat_byte(0x11),
+                parent_hash: B256::repeat_byte(0x10),
+                state_root: B256::repeat_byte(0x12),
+                timestamp: 1_795_000_000,
+            },
+            native_balance: Known::Unknown(UnknownReason::NotYetObserved),
+            native_value_base: Known::Unknown(UnknownReason::NotYetObserved),
+            balances: Vec::new(),
+            external_cashflows: Vec::new(),
+            total_mark_base: Known::Unknown(UnknownReason::NotYetObserved),
+            completeness: ValuationCompleteness::Unavailable,
+            origin: CacheOrigin::RpcArchive,
+        };
+
+        let report = WalletHistoryReport {
+            chain: Chain::Base,
+            owner,
+            base_currency: base_usdc,
+            from_ts: 1_795_000_000,
+            to_ts: 1_795_001_000,
+            checkpoints: vec![cp0],
+            all_cashflows: Vec::new(),
+            rpc_timestamp_resolutions: 1,
+            cached_timestamp_resolutions: 0,
+        };
+
+        let (ledger, warnings) = populate_wallet_lot_ledger(&report, CostBasisMethod::Fifo, 0)
+            .expect("reconciliation succeeds with explicit warning");
+        assert_eq!(ledger.open_lots().len(), 0);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings
+                .first()
+                .is_some_and(|w| w.contains("opening native balance at block 1000 is unavailable")),
+            "expected explicit unavailable opening native balance warning, got: {warnings:?}"
+        );
+    }
 }
