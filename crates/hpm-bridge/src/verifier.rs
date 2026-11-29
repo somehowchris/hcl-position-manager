@@ -16,20 +16,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::abi::{
     across_fill_event_topics, across_refund_event_topics, ccip_execution_state_changed_topic,
-    cctp_message_received_topic, cctp_mint_and_withdraw_topic, decode_across_fill_log,
-    decode_across_refund_for_recipient, decode_bool_return, decode_ccip_execution_state,
-    decode_cctp_message_received, decode_cctp_mint_and_withdraw, decode_erc20_transfer,
-    decode_everclear_event, decode_hyperlane_process_id, decode_hyperlane_received_transfer,
-    decode_op_bridge_finalized, decode_op_relayed_message, decode_relay_native_transfer,
-    decode_stargate_oft_received, decode_superchain_relay_erc20, decode_u256_return,
+    ccip_v16_execution_state_changed_topic, cctp_message_received_topic,
+    cctp_mint_and_withdraw_topic, decode_across_fill_log, decode_across_refund_for_recipient,
+    decode_bool_return, decode_ccip_execution_state, decode_cctp_message_received,
+    decode_cctp_mint_and_withdraw, decode_erc20_transfer, decode_everclear_event,
+    decode_hyperlane_process_id, decode_hyperlane_received_transfer, decode_op_bridge_finalized,
+    decode_op_relayed_message, decode_relay_native_transfer, decode_stargate_oft_received,
+    decode_superchain_relay_erc20, decode_superchain_relayed_message, decode_u256_return,
     encode_cctp_v2_used_nonces, encode_erc20_balance_of, encode_hyperlane_delivered,
     encode_op_successful_messages, erc20_transfer_topic, everclear_fill_event_topics,
     hyperlane_process_id_topic, hyperlane_received_transfer_topic, op_bridge_finalized_topics,
-    op_relayed_message_topic, relay_solver_native_transfer_topic, stargate_oft_received_topic,
-    superchain_relay_erc20_topic,
+    op_relayed_message_topic, relay_log_matches_request_id, relay_solver_native_transfer_topic,
+    stargate_oft_received_topic, superchain_relay_erc20_topic, superchain_relayed_message_topic,
 };
 use crate::adapters::{
-    BridgeProtocol, cctp_domain, compute_global_receipt_key, hyperlane_domain, layerzero_eid,
+    BridgeProtocol, ccip_chain_selector, cctp_domain, compute_global_receipt_key, hyperlane_domain,
+    layerzero_eid,
 };
 use crate::error::BridgeError;
 
@@ -62,6 +64,133 @@ pub struct ArrivalScanWindow {
     pub policy: ConfirmationPolicy,
 }
 
+/// Canonical source-to-destination bridge correlation identifier persisted on every saga (`B2`)
+/// and verified 1:1 against destination RPC fill evidence so Transfer #1 can NEVER credit Saga #2.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 9-protocol canonical source-bridge correlation ID ontology"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceBridgeCorrelationId {
+    /// Across v3 origin `depositId` (`uint256`).
+    AcrossDepositId(U256),
+    /// Circle CCTP v2 raw `bytes32` message nonce (domain-scoped in saga CAS key; queried raw in
+    /// `MessageTransmitterV2.usedNonces(nonce)`, `M5`).
+    CctpMessageNonce(B256),
+    /// `LayerZero` v2 / Stargate v2 message `guid` (`bytes32`).
+    StargateGuid(B256),
+    /// Chainlink CCIP `messageId` (`bytes32`).
+    CcipMessageId(B256),
+    /// Everclear `intentId` (`bytes32`).
+    EverclearIntentId(B256),
+    /// Relay v2/v3 source-intent `requestId` (`bytes32`, `Codex P1 #3`).
+    RelayRequestId(B256),
+    /// Hyperlane `Mailbox` `messageId` (`bytes32`).
+    HyperlaneMessageId(B256),
+    /// Optimism `L2ToL2CrossDomainMessenger` canonical `messageHash` (`bytes32`, `M6`).
+    SuperchainMessageHash(B256),
+    /// Native OP Stack `CrossDomainMessenger` canonical `msgHash` (`bytes32`, `M4`).
+    OpStackMessageHash(B256),
+}
+
+impl SourceBridgeCorrelationId {
+    /// Returns the [`BridgeProtocol`] owning this correlation ID.
+    #[must_use]
+    pub const fn protocol(self) -> BridgeProtocol {
+        match self {
+            Self::AcrossDepositId(_) => BridgeProtocol::AcrossV3,
+            Self::CctpMessageNonce(_) => BridgeProtocol::CctpV2,
+            Self::StargateGuid(_) => BridgeProtocol::StargateV2,
+            Self::CcipMessageId(_) => BridgeProtocol::ChainlinkCcip,
+            Self::EverclearIntentId(_) => BridgeProtocol::Everclear,
+            Self::RelayRequestId(_) => BridgeProtocol::Relay,
+            Self::HyperlaneMessageId(_) => BridgeProtocol::Hyperlane,
+            Self::SuperchainMessageHash(_) => BridgeProtocol::SuperchainErc20,
+            Self::OpStackMessageHash(_) => BridgeProtocol::NativeOpStack,
+        }
+    }
+
+    /// Returns `true` iff the underlying identifier is all-zero (always rejected fail-closed).
+    #[must_use]
+    pub fn is_zero(self) -> bool {
+        match self {
+            Self::AcrossDepositId(id) => id.is_zero(),
+            Self::CctpMessageNonce(id)
+            | Self::StargateGuid(id)
+            | Self::CcipMessageId(id)
+            | Self::EverclearIntentId(id)
+            | Self::RelayRequestId(id)
+            | Self::HyperlaneMessageId(id)
+            | Self::SuperchainMessageHash(id)
+            | Self::OpStackMessageHash(id) => id.is_zero(),
+        }
+    }
+
+    /// Computes the single canonical global `redb` `receipt_res` CAS key for `(self, src_chain,
+    /// dst_chain)` — ensuring one canonical fill ALWAYS maps to exactly one key (`M4`, `M5`, `B2`).
+    #[must_use]
+    pub fn canonical_receipt_key(self, src_chain: Chain, dst_chain: Chain) -> B256 {
+        match self {
+            Self::AcrossDepositId(deposit_id) => compute_global_receipt_key(
+                BridgeProtocol::AcrossV3,
+                src_chain,
+                dst_chain,
+                &deposit_id.to_be_bytes::<32>(),
+            ),
+            Self::CctpMessageNonce(nonce) => {
+                let mut scoped = [0u8; 36];
+                let (dom_part, nonce_part) = scoped.split_at_mut(4);
+                dom_part.copy_from_slice(&cctp_domain(src_chain).to_be_bytes());
+                nonce_part.copy_from_slice(nonce.as_slice());
+                compute_global_receipt_key(BridgeProtocol::CctpV2, src_chain, dst_chain, &scoped)
+            }
+            Self::StargateGuid(id) => compute_global_receipt_key(
+                BridgeProtocol::StargateV2,
+                src_chain,
+                dst_chain,
+                id.as_slice(),
+            ),
+            Self::CcipMessageId(id) => compute_global_receipt_key(
+                BridgeProtocol::ChainlinkCcip,
+                src_chain,
+                dst_chain,
+                id.as_slice(),
+            ),
+            Self::EverclearIntentId(id) => compute_global_receipt_key(
+                BridgeProtocol::Everclear,
+                src_chain,
+                dst_chain,
+                id.as_slice(),
+            ),
+            Self::RelayRequestId(id) => compute_global_receipt_key(
+                BridgeProtocol::Relay,
+                src_chain,
+                dst_chain,
+                id.as_slice(),
+            ),
+            Self::HyperlaneMessageId(id) => compute_global_receipt_key(
+                BridgeProtocol::Hyperlane,
+                src_chain,
+                dst_chain,
+                id.as_slice(),
+            ),
+            Self::SuperchainMessageHash(id) => compute_global_receipt_key(
+                BridgeProtocol::SuperchainErc20,
+                src_chain,
+                dst_chain,
+                id.as_slice(),
+            ),
+            Self::OpStackMessageHash(id) => compute_global_receipt_key(
+                BridgeProtocol::NativeOpStack,
+                src_chain,
+                dst_chain,
+                id.as_slice(),
+            ),
+        }
+    }
+}
+
 /// Protocol-specific RPC log + storage probe descriptor for all 9 bridges (compact variants).
 #[expect(
     clippy::exhaustive_enums,
@@ -76,16 +205,15 @@ pub enum ArrivalProtocolProbe {
         /// Origin `depositId`.
         deposit_id: U256,
     },
-    /// Circle CCTP v2 `MessageReceived` + `MintAndWithdraw` + `usedNonces(sourceAndNonce) == 1`.
+    /// Circle CCTP v2 `MessageReceived` + `MintAndWithdraw` + `usedNonces(nonce) == 1` (`M5`).
     CctpV2 {
         /// Destination `MessageTransmitterV2` address.
         message_transmitter: Address,
         /// Destination `TokenMessengerV2` address.
         token_messenger: Address,
-        /// Canonical CCTP v2 `bytes32` message nonce.
+        /// Raw canonical CCTP v2 `bytes32` message nonce queried directly via
+        /// `MessageTransmitterV2.usedNonces(nonce)` per `MessageTransmitterV2.sol:194-209`.
         nonce: B256,
-        /// Exact `keccak256(abi.encodePacked(sourceDomain, nonce))` key queried via `usedNonces`.
-        source_and_nonce_key: B256,
     },
     /// Stargate v2 `OFTReceived` on destination `StargateV2Pool`.
     StargateV2 {
@@ -94,7 +222,7 @@ pub enum ArrivalProtocolProbe {
         /// `LayerZero` v2 message GUID.
         guid: B256,
     },
-    /// Chainlink CCIP `ExecutionStateChanged(state=2 SUCCESS / state=3 FAILURE)` on dst `OffRamp`.
+    /// Chainlink CCIP v1.5 / v1.6+ `ExecutionStateChanged` on destination `OffRamp` (`M7`).
     ChainlinkCcip {
         /// Destination Chainlink CCIP `OffRamp` address.
         off_ramp: Address,
@@ -108,12 +236,14 @@ pub enum ArrivalProtocolProbe {
         /// Canonical Everclear `intentId`.
         intent_id: B256,
     },
-    /// Relay v2 solver fill (`SolverNativeTransfer` or ERC-20 `Transfer` to recipient).
+    /// Relay v2/v3 solver fill bound to exact source-intent `request_id` (`Codex P1 #3`).
     Relay {
         /// Destination `RelayRouter` address.
         dst_router: Address,
+        /// Source-intent-specific canonical Relay `requestId` (`bytes32`, non-zero!).
+        request_id: B256,
     },
-    /// Hyperlane `ReceivedTransferRemote` + `Mailbox.delivered(message_id) == true`.
+    /// Hyperlane `ReceivedTransferRemote` + `Mailbox.ProcessId` + `delivered(message_id) == true`.
     Hyperlane {
         /// Destination Hyperlane Warp Route address.
         dst_warp_route: Address,
@@ -122,24 +252,27 @@ pub enum ArrivalProtocolProbe {
         /// Canonical Hyperlane `messageId`.
         message_id: B256,
     },
-    /// `SuperchainERC20` `RelayERC20` + `RelayedMessage` + `successfulMessages(msg_hash) == true`.
+    /// `SuperchainERC20` `RelayERC20` + `L2ToL2CrossDomainMessenger.RelayedMessage(source, nonce,
+    /// messageHash, returnDataHash)` + `successfulMessages(msg_hash) == true` (`M6`).
     SuperchainErc20 {
         /// Destination `SuperchainTokenBridge` (`0x4200...0028`).
         token_bridge: Address,
         /// Destination `L2ToL2CrossDomainMessenger` (`0x4200...0023`).
         messenger: Address,
-        /// Expected cross-L2 message hash.
+        /// Expected indexed cross-L2 message nonce (`topic2` in `L2ToL2CrossDomainMessenger`).
+        expected_nonce: U256,
+        /// Expected indexed cross-L2 message hash (`topic3` in `L2ToL2CrossDomainMessenger`).
         expected_msg_hash: B256,
     },
-    /// Native OP Stack `ERC20BridgeFinalized` / `ETHBridgeFinalized` (+ optional
-    /// `CrossDomainMessenger.successfulMessages`).
+    /// Native OP Stack `ERC20BridgeFinalized` / `ETHBridgeFinalized` + mandatory same-tx
+    /// `CrossDomainMessenger.RelayedMessage(expected_msg_hash)` + `successfulMessages` (`M4`).
     NativeOpStack {
         /// Destination `L1StandardBridge` or `L2StandardBridge`.
         dst_bridge: Address,
         /// Destination `CrossDomainMessenger`.
         messenger: Address,
-        /// Optional expected cross-domain message hash.
-        expected_msg_hash: Option<B256>,
+        /// Mandatory canonical cross-domain message hash (`B256`, non-zero!).
+        expected_msg_hash: B256,
     },
 }
 
@@ -157,6 +290,53 @@ impl ArrivalProtocolProbe {
             Self::Hyperlane { .. } => BridgeProtocol::Hyperlane,
             Self::SuperchainErc20 { .. } => BridgeProtocol::SuperchainErc20,
             Self::NativeOpStack { .. } => BridgeProtocol::NativeOpStack,
+        }
+    }
+
+    /// Returns the canonical [`SourceBridgeCorrelationId`] enforced by this probe (`B2`).
+    #[must_use]
+    pub const fn correlation_id(&self) -> SourceBridgeCorrelationId {
+        match *self {
+            Self::AcrossV3 { deposit_id, .. } => {
+                SourceBridgeCorrelationId::AcrossDepositId(deposit_id)
+            }
+            Self::CctpV2 { nonce, .. } => SourceBridgeCorrelationId::CctpMessageNonce(nonce),
+            Self::StargateV2 { guid, .. } => SourceBridgeCorrelationId::StargateGuid(guid),
+            Self::ChainlinkCcip { message_id, .. } => {
+                SourceBridgeCorrelationId::CcipMessageId(message_id)
+            }
+            Self::Everclear { intent_id, .. } => {
+                SourceBridgeCorrelationId::EverclearIntentId(intent_id)
+            }
+            Self::Relay { request_id, .. } => SourceBridgeCorrelationId::RelayRequestId(request_id),
+            Self::Hyperlane { message_id, .. } => {
+                SourceBridgeCorrelationId::HyperlaneMessageId(message_id)
+            }
+            Self::SuperchainErc20 {
+                expected_msg_hash, ..
+            } => SourceBridgeCorrelationId::SuperchainMessageHash(expected_msg_hash),
+            Self::NativeOpStack {
+                expected_msg_hash, ..
+            } => SourceBridgeCorrelationId::OpStackMessageHash(expected_msg_hash),
+        }
+    }
+
+    /// Returns the primary destination bridge emitter contract bound to this probe (`B2`).
+    #[must_use]
+    pub const fn primary_emitter(&self) -> Address {
+        match *self {
+            Self::AcrossV3 { spoke_pool, .. } => spoke_pool,
+            Self::CctpV2 {
+                message_transmitter,
+                ..
+            } => message_transmitter,
+            Self::StargateV2 { dst_pool, .. } => dst_pool,
+            Self::ChainlinkCcip { off_ramp, .. } => off_ramp,
+            Self::Everclear { dst_spoke, .. } => dst_spoke,
+            Self::Relay { dst_router, .. } => dst_router,
+            Self::Hyperlane { dst_warp_route, .. } => dst_warp_route,
+            Self::SuperchainErc20 { token_bridge, .. } => token_bridge,
+            Self::NativeOpStack { dst_bridge, .. } => dst_bridge,
         }
     }
 }
@@ -186,6 +366,12 @@ pub struct VerifiedArrival {
     pub protocol: BridgeProtocol,
     /// Destination chain.
     pub dst_chain: Chain,
+    /// Exact source-to-destination bridge correlation ID verified onchain (`B2`).
+    pub source_bridge_id: SourceBridgeCorrelationId,
+    /// Exact delivered destination asset verified onchain (`B2`).
+    pub dst_asset: AssetId,
+    /// Exact primary destination bridge emitter contract verified onchain (`B2`).
+    pub dst_emitter: Address,
     /// Canonical global cross-saga receipt key (`receipt_res` CAS key).
     pub receipt_key: B256,
     /// Destination fill transaction hash.
@@ -213,6 +399,12 @@ pub enum ArrivalCheckOutcome {
     Pending,
     /// Matching canonical fill observed, but confirmation depth / finality is NOT yet satisfied.
     ObservedUnfinalized {
+        /// Canonical source-to-destination bridge correlation ID (`B2`).
+        source_bridge_id: SourceBridgeCorrelationId,
+        /// Verified destination asset (`B2`).
+        dst_asset: AssetId,
+        /// Verified destination bridge emitter contract (`B2`).
+        dst_emitter: Address,
         /// Observed destination block hash (tracked for reorg detection).
         dst_block_hash: B256,
         /// Observed destination block height.
@@ -350,16 +542,24 @@ impl<'a> ArrivalVerifier<'a> {
         window: &ArrivalScanWindow,
     ) -> Result<ArrivalCheckOutcome, BridgeError> {
         let protocol = req.probe.protocol();
+        let source_bridge_id = req.probe.correlation_id();
+        let dst_emitter = req.probe.primary_emitter();
         if req.dst_asset.chain != req.dst_chain {
             return Err(BridgeError::ArrivalVerificationFailed {
                 protocol,
                 detail: Cow::Borrowed("dst_asset chain disagrees with dst_chain"),
             });
         }
-        if req.recipient.is_zero() || req.min_amount_out.is_zero() {
+        if req.recipient.is_zero()
+            || req.min_amount_out.is_zero()
+            || source_bridge_id.is_zero()
+            || dst_emitter.is_zero()
+        {
             return Err(BridgeError::ArrivalVerificationFailed {
                 protocol,
-                detail: Cow::Borrowed("recipient and min_amount_out must be non-zero"),
+                detail: Cow::Borrowed(
+                    "recipient, min_amount_out, correlation_id, and dst_emitter must be non-zero",
+                ),
             });
         }
 
@@ -421,6 +621,9 @@ impl<'a> ArrivalVerifier<'a> {
         let required_head = candidate.block_number.saturating_add(required_depth);
         if anchor_header.block_number < required_head {
             return Ok(ArrivalCheckOutcome::ObservedUnfinalized {
+                source_bridge_id,
+                dst_asset: req.dst_asset,
+                dst_emitter,
                 dst_block_hash: candidate.block_hash,
                 dst_block_number: candidate.block_number,
                 observed_amount: candidate.delivered_amount,
@@ -431,6 +634,9 @@ impl<'a> ArrivalVerifier<'a> {
         Ok(ArrivalCheckOutcome::Finalized(VerifiedArrival {
             protocol,
             dst_chain: req.dst_chain,
+            source_bridge_id,
+            dst_asset: req.dst_asset,
+            dst_emitter,
             receipt_key: candidate.receipt_key,
             dst_tx_hash: candidate.tx_hash,
             dst_log_index: candidate.log_index,
@@ -492,6 +698,20 @@ impl<'a> ArrivalVerifier<'a> {
             if refunded_amount < req.min_refund_amount {
                 continue;
             }
+            if req.protocol == BridgeProtocol::Relay
+                && let Some(request_id) = req.intent_id
+                && !self
+                    .tx_has_relay_request_id_log(
+                        req.src_chain,
+                        block_number,
+                        tx_hash,
+                        req.src_contract,
+                        request_id,
+                    )
+                    .await?
+            {
+                continue;
+            }
             if self
                 .verify_log_block_canonical(req.src_chain, block_hash, block_number)
                 .await?
@@ -530,17 +750,9 @@ impl<'a> ArrivalVerifier<'a> {
                 message_transmitter,
                 token_messenger,
                 nonce,
-                source_and_nonce_key,
             } => {
-                self.scan_cctp_v2_fill(
-                    req,
-                    window,
-                    message_transmitter,
-                    token_messenger,
-                    nonce,
-                    source_and_nonce_key,
-                )
-                .await
+                self.scan_cctp_v2_fill(req, window, message_transmitter, token_messenger, nonce)
+                    .await
             }
             ArrivalProtocolProbe::StargateV2 { dst_pool, guid } => {
                 self.scan_stargate_v2_fill(req, window, dst_pool, guid)
@@ -557,8 +769,12 @@ impl<'a> ArrivalVerifier<'a> {
                 self.scan_everclear_fill(req, window, dst_spoke, intent_id)
                     .await
             }
-            ArrivalProtocolProbe::Relay { dst_router } => {
-                self.scan_relay_fill(req, window, dst_router).await
+            ArrivalProtocolProbe::Relay {
+                dst_router,
+                request_id,
+            } => {
+                self.scan_relay_fill(req, window, dst_router, request_id)
+                    .await
             }
             ArrivalProtocolProbe::Hyperlane {
                 dst_warp_route,
@@ -571,10 +787,18 @@ impl<'a> ArrivalVerifier<'a> {
             ArrivalProtocolProbe::SuperchainErc20 {
                 token_bridge,
                 messenger,
+                expected_nonce,
                 expected_msg_hash,
             } => {
-                self.scan_superchain_fill(req, window, token_bridge, messenger, expected_msg_hash)
-                    .await
+                self.scan_superchain_fill(
+                    req,
+                    window,
+                    token_bridge,
+                    messenger,
+                    expected_nonce,
+                    expected_msg_hash,
+                )
+                .await
             }
             ArrivalProtocolProbe::NativeOpStack {
                 dst_bridge,
@@ -659,7 +883,6 @@ impl<'a> ArrivalVerifier<'a> {
         message_transmitter: Address,
         token_messenger: Address,
         nonce: B256,
-        source_and_nonce_key: B256,
     ) -> Result<FillScanResult, BridgeError> {
         let AssetKind::Erc20(expected_usdc) = req.dst_asset.kind else {
             return Err(BridgeError::ArrivalVerificationFailed {
@@ -719,12 +942,8 @@ impl<'a> ArrivalVerifier<'a> {
                     detail: Cow::Borrowed("CCTP v2 MintAndWithdraw recipient or token mismatch"),
                 });
             }
-            let receipt_key = compute_global_receipt_key(
-                BridgeProtocol::CctpV2,
-                req.src_chain,
-                req.dst_chain,
-                source_and_nonce_key.as_slice(),
-            );
+            let receipt_key = SourceBridgeCorrelationId::CctpMessageNonce(nonce)
+                .canonical_receipt_key(req.src_chain, req.dst_chain);
             return Ok(FillScanResult::Found(CandidateFill {
                 receipt_key,
                 tx_hash,
@@ -807,74 +1026,86 @@ impl<'a> ArrivalVerifier<'a> {
                 ),
             });
         }
-        let mut scan = LogScanRequest::new(req.dst_chain, window.from_block, window.to_block);
-        scan.addresses.push(off_ramp);
-        scan.topics[0] = Some(vec![ccip_execution_state_changed_topic()]);
-        scan.topics[2] = Some(vec![message_id]);
+        let expected_src_selector = ccip_chain_selector(req.src_chain);
+        let logs = self
+            .fetch_ccip_execution_logs(
+                req.dst_chain,
+                window,
+                off_ramp,
+                expected_src_selector,
+                message_id,
+            )
+            .await?;
 
-        let logs = self.erpc.get_logs_adaptive(&scan).await?;
-        for log in &logs {
-            if log.removed || log.address() != off_ramp {
-                continue;
-            }
-            let Some((block_hash, block_number, tx_hash, log_index)) = extract_log_meta(log) else {
-                continue;
-            };
-            let ev = decode_ccip_execution_state(log.topics(), log.data().data.as_ref())?;
-            if ev.message_id != message_id {
-                continue;
-            }
-            match ev.state {
-                2 => {
-                    // SUCCESS — require a real same-tx ERC-20 Transfer into recipient (never fabricate!).
-                    let delivered = self
-                        .scan_same_tx_erc20_credit(
-                            BridgeProtocol::ChainlinkCcip,
-                            req.dst_chain,
-                            block_number,
-                            tx_hash,
-                            req.dst_asset,
-                            req.recipient,
-                        )
-                        .await?
-                        .ok_or(BridgeError::ArrivalVerificationFailed {
-                            protocol: BridgeProtocol::ChainlinkCcip,
-                            detail: Cow::Borrowed(
-                                "CCIP ExecutionStateChanged(SUCCESS) lacks matching same-tx ERC-20 Transfer to recipient",
-                            ),
-                        })?;
-                    let receipt_key = compute_global_receipt_key(
-                        BridgeProtocol::ChainlinkCcip,
-                        req.src_chain,
-                        req.dst_chain,
-                        message_id.as_slice(),
-                    );
-                    return Ok(FillScanResult::Found(CandidateFill {
-                        receipt_key,
-                        tx_hash,
-                        log_index,
-                        block_hash,
-                        block_number,
-                        delivered_amount: delivered,
-                    }));
-                }
-                3 => {
-                    return Ok(FillScanResult::NeedsManualRelay(Cow::Borrowed(
-                        "Chainlink CCIP OffRamp emitted ExecutionStateChanged(state=3 FAILURE); manual execute required",
-                    )));
-                }
-                _ => {
-                    return Err(BridgeError::ArrivalVerificationFailed {
-                        protocol: BridgeProtocol::ChainlinkCcip,
-                        detail: Cow::Owned(format!(
-                            "CCIP ExecutionStateChanged emitted non-terminal state {}",
-                            ev.state
-                        )),
-                    });
-                }
-            }
+        let summary = summarize_ccip_logs(&logs, off_ramp, expected_src_selector, message_id)?;
+
+        if let Some((block_hash, block_number, tx_hash, log_index)) = summary.latest_success {
+            let delivered = self
+                .scan_same_tx_erc20_credit(
+                    BridgeProtocol::ChainlinkCcip,
+                    req.dst_chain,
+                    block_number,
+                    tx_hash,
+                    req.dst_asset,
+                    req.recipient,
+                )
+                .await?
+                .ok_or(BridgeError::ArrivalVerificationFailed {
+                    protocol: BridgeProtocol::ChainlinkCcip,
+                    detail: Cow::Borrowed(
+                        "CCIP ExecutionStateChanged(SUCCESS) lacks matching same-tx ERC-20 Transfer to recipient",
+                    ),
+                })?;
+            let receipt_key = SourceBridgeCorrelationId::CcipMessageId(message_id)
+                .canonical_receipt_key(req.src_chain, req.dst_chain);
+            return Ok(FillScanResult::Found(CandidateFill {
+                receipt_key,
+                tx_hash,
+                log_index,
+                block_hash,
+                block_number,
+                delivered_amount: delivered,
+            }));
+        }
+        if summary.saw_failure {
+            return Ok(FillScanResult::NeedsManualRelay(Cow::Borrowed(
+                "Chainlink CCIP OffRamp emitted ExecutionStateChanged(state=3 FAILURE) with no subsequent SUCCESS; manual execute required",
+            )));
+        }
+        if let Some(state) = summary.saw_non_terminal {
+            return Err(BridgeError::ArrivalVerificationFailed {
+                protocol: BridgeProtocol::ChainlinkCcip,
+                detail: Cow::Owned(format!(
+                    "CCIP ExecutionStateChanged emitted non-terminal state {state}"
+                )),
+            });
         }
         Ok(FillScanResult::Pending)
+    }
+
+    async fn fetch_ccip_execution_logs(
+        &self,
+        dst_chain: Chain,
+        window: &ArrivalScanWindow,
+        off_ramp: Address,
+        expected_src_selector: u64,
+        message_id: B256,
+    ) -> Result<Vec<Log>, BridgeError> {
+        let mut scan_v15 = LogScanRequest::new(dst_chain, window.from_block, window.to_block);
+        scan_v15.addresses.push(off_ramp);
+        scan_v15.topics[0] = Some(vec![ccip_execution_state_changed_topic()]);
+        scan_v15.topics[2] = Some(vec![message_id]);
+
+        let mut scan_v16 = LogScanRequest::new(dst_chain, window.from_block, window.to_block);
+        scan_v16.addresses.push(off_ramp);
+        scan_v16.topics[0] = Some(vec![ccip_v16_execution_state_changed_topic()]);
+        scan_v16.topics[1] = Some(vec![B256::from(U256::from(expected_src_selector))]);
+        scan_v16.topics[3] = Some(vec![message_id]);
+
+        let mut combined = self.erpc.get_logs_adaptive(&scan_v15).await?;
+        let v16_logs = self.erpc.get_logs_adaptive(&scan_v16).await?;
+        combined.extend(v16_logs);
+        Ok(combined)
     }
 
     async fn scan_everclear_fill(
@@ -938,7 +1169,14 @@ impl<'a> ArrivalVerifier<'a> {
         req: &ArrivalVerificationRequest,
         window: &ArrivalScanWindow,
         dst_router: Address,
+        request_id: B256,
     ) -> Result<FillScanResult, BridgeError> {
+        if request_id.is_zero() {
+            return Err(BridgeError::ArrivalVerificationFailed {
+                protocol: BridgeProtocol::Relay,
+                detail: Cow::Borrowed("Relay arrival verification requires non-zero request_id"),
+            });
+        }
         let mut scan = LogScanRequest::new(req.dst_chain, window.from_block, window.to_block);
         match req.dst_asset.kind {
             AssetKind::Native => {
@@ -961,7 +1199,9 @@ impl<'a> ArrivalVerifier<'a> {
             };
             let (to, amt) = match req.dst_asset.kind {
                 AssetKind::Native => {
-                    if log.address() != dst_router {
+                    if log.address() != dst_router
+                        || log.topics().first() != Some(&relay_solver_native_transfer_topic())
+                    {
                         continue;
                     }
                     decode_relay_native_transfer(log.topics(), log.data().data.as_ref())?
@@ -978,7 +1218,6 @@ impl<'a> ArrivalVerifier<'a> {
                     if to != req.recipient {
                         continue;
                     }
-                    // Bind ERC-20 fill strictly to dst_router (direct transfer or same-tx router log).
                     let router_bound = from == dst_router
                         || self
                             .tx_has_contract_log(req.dst_chain, block_number, tx_hash, dst_router)
@@ -992,16 +1231,23 @@ impl<'a> ArrivalVerifier<'a> {
             if to != req.recipient {
                 continue;
             }
-            let mut key_bytes = [0u8; 40];
-            let (h_part, i_part) = key_bytes.split_at_mut(32);
-            h_part.copy_from_slice(tx_hash.as_slice());
-            i_part.copy_from_slice(&log_index.to_be_bytes());
-            let receipt_key = compute_global_receipt_key(
-                BridgeProtocol::Relay,
-                req.src_chain,
-                req.dst_chain,
-                &key_bytes,
-            );
+            // Codex P1 #3: MUST bind to a same-(block_number, tx_hash) dst_router fulfillment log
+            // carrying this exact source-intent `request_id` so concurrent Relay transfers to the
+            // same `(token, recipient)` can NEVER cross-credit!
+            if !self
+                .tx_has_relay_request_id_log(
+                    req.dst_chain,
+                    block_number,
+                    tx_hash,
+                    dst_router,
+                    request_id,
+                )
+                .await?
+            {
+                continue;
+            }
+            let receipt_key = SourceBridgeCorrelationId::RelayRequestId(request_id)
+                .canonical_receipt_key(req.src_chain, req.dst_chain);
             return Ok(FillScanResult::Found(CandidateFill {
                 receipt_key,
                 tx_hash,
@@ -1094,8 +1340,17 @@ impl<'a> ArrivalVerifier<'a> {
         window: &ArrivalScanWindow,
         token_bridge: Address,
         messenger: Address,
+        expected_nonce: U256,
         expected_msg_hash: B256,
     ) -> Result<FillScanResult, BridgeError> {
+        if expected_msg_hash.is_zero() {
+            return Err(BridgeError::ArrivalVerificationFailed {
+                protocol: BridgeProtocol::SuperchainErc20,
+                detail: Cow::Borrowed(
+                    "SuperchainERC20 requires non-zero canonical expected_msg_hash",
+                ),
+            });
+        }
         let AssetKind::Erc20(expected_tok) = req.dst_asset.kind else {
             return Err(BridgeError::ArrivalVerificationFailed {
                 protocol: BridgeProtocol::SuperchainErc20,
@@ -1108,6 +1363,7 @@ impl<'a> ArrivalVerifier<'a> {
         scan.topics[1] = Some(vec![expected_tok.into_word()]);
         scan.topics[3] = Some(vec![req.recipient.into_word()]);
 
+        let expected_source = req.src_chain.chain_id().0;
         let logs = self.erpc.get_logs_adaptive(&scan).await?;
         for log in &logs {
             if log.removed || log.address() != token_bridge {
@@ -1118,42 +1374,36 @@ impl<'a> ArrivalVerifier<'a> {
             };
             let (token, to, amount, source) =
                 decode_superchain_relay_erc20(log.topics(), log.data().data.as_ref())?;
-            if token != expected_tok || to != req.recipient || source != req.src_chain.chain_id().0
-            {
+            if token != expected_tok || to != req.recipient || source != expected_source {
                 continue;
             }
-            // Verify RelayedMessage on L2ToL2CrossDomainMessenger in same block & tx.
+            // M6: Verify canonical L2ToL2CrossDomainMessenger.RelayedMessage(
+            //   uint256 indexed source, uint256 indexed nonce, bytes32 indexed messageHash,
+            //   bytes32 returnDataHash) verifying topics 1, 2, AND 3 in the same block & tx!
             let mut mscan = LogScanRequest::new(req.dst_chain, block_number, block_number);
             mscan.addresses.push(messenger);
-            mscan.topics[0] = Some(vec![op_relayed_message_topic()]);
-            mscan.topics[1] = Some(vec![expected_msg_hash]);
+            mscan.topics[0] = Some(vec![superchain_relayed_message_topic()]);
+            mscan.topics[1] = Some(vec![B256::from(U256::from(expected_source))]);
+            mscan.topics[2] = Some(vec![B256::from(expected_nonce)]);
+            mscan.topics[3] = Some(vec![expected_msg_hash]);
             let mlogs = self.erpc.get_logs_adaptive(&mscan).await?;
             let msg_matched = mlogs.iter().any(|ml| {
                 !ml.removed
                     && ml.address() == messenger
                     && ml.transaction_hash == Some(tx_hash)
-                    && decode_op_relayed_message(
-                        BridgeProtocol::SuperchainErc20,
-                        ml.topics(),
-                        ml.data().data.as_ref(),
-                    )
-                    .ok()
-                        == Some(expected_msg_hash)
+                    && ml.topics().first() == Some(&superchain_relayed_message_topic())
+                    && decode_superchain_relayed_message(ml.topics(), ml.data().data.as_ref())
+                        .is_ok_and(|ev| {
+                            ev.source_chain_id == expected_source
+                                && ev.nonce == expected_nonce
+                                && ev.message_hash == expected_msg_hash
+                        })
             });
             if !msg_matched {
-                return Err(BridgeError::ArrivalVerificationFailed {
-                    protocol: BridgeProtocol::SuperchainErc20,
-                    detail: Cow::Borrowed(
-                        "RelayERC20 observed without matching RelayedMessage in same transaction",
-                    ),
-                });
+                continue;
             }
-            let receipt_key = compute_global_receipt_key(
-                BridgeProtocol::SuperchainErc20,
-                req.src_chain,
-                req.dst_chain,
-                expected_msg_hash.as_slice(),
-            );
+            let receipt_key = SourceBridgeCorrelationId::SuperchainMessageHash(expected_msg_hash)
+                .canonical_receipt_key(req.src_chain, req.dst_chain);
             return Ok(FillScanResult::Found(CandidateFill {
                 receipt_key,
                 tx_hash,
@@ -1172,20 +1422,22 @@ impl<'a> ArrivalVerifier<'a> {
         window: &ArrivalScanWindow,
         dst_bridge: Address,
         messenger: Address,
-        expected_msg_hash: Option<B256>,
+        expected_msg_hash: B256,
     ) -> Result<FillScanResult, BridgeError> {
-        let required_relayed_txs = match expected_msg_hash {
-            Some(msg_hash) => {
-                let txs = self
-                    .scan_relayed_message_txs(req.dst_chain, window, messenger, msg_hash)
-                    .await?;
-                if txs.is_empty() {
-                    return Ok(FillScanResult::Pending);
-                }
-                Some(txs)
-            }
-            None => None,
-        };
+        if expected_msg_hash.is_zero() {
+            return Err(BridgeError::ArrivalVerificationFailed {
+                protocol: BridgeProtocol::NativeOpStack,
+                detail: Cow::Borrowed(
+                    "Native OP Stack requires non-zero canonical expected_msg_hash",
+                ),
+            });
+        }
+        let relayed_txs = self
+            .scan_relayed_message_txs(req.dst_chain, window, messenger, expected_msg_hash)
+            .await?;
+        if relayed_txs.is_empty() {
+            return Ok(FillScanResult::Pending);
+        }
 
         let mut scan = LogScanRequest::new(req.dst_chain, window.from_block, window.to_block);
         scan.addresses.push(dst_bridge);
@@ -1199,9 +1451,7 @@ impl<'a> ArrivalVerifier<'a> {
             let Some((block_hash, block_number, tx_hash, log_index)) = extract_log_meta(log) else {
                 continue;
             };
-            if let Some(relayed_txs) = &required_relayed_txs
-                && !relayed_txs.contains(&(block_number, tx_hash))
-            {
+            if !relayed_txs.contains(&(block_number, tx_hash)) {
                 continue;
             }
             let ev = decode_op_bridge_finalized(log.topics(), log.data().data.as_ref())?;
@@ -1216,13 +1466,9 @@ impl<'a> ArrivalVerifier<'a> {
             if !asset_matches {
                 continue;
             }
-            let key_source = expected_msg_hash.unwrap_or(tx_hash);
-            let receipt_key = compute_global_receipt_key(
-                BridgeProtocol::NativeOpStack,
-                req.src_chain,
-                req.dst_chain,
-                key_source.as_slice(),
-            );
+            // M4: Always derive receipt key strictly from canonical `expected_msg_hash` (never tx_hash!).
+            let receipt_key = SourceBridgeCorrelationId::OpStackMessageHash(expected_msg_hash)
+                .canonical_receipt_key(req.src_chain, req.dst_chain);
             return Ok(FillScanResult::Found(CandidateFill {
                 receipt_key,
                 tx_hash,
@@ -1284,6 +1530,25 @@ impl<'a> ArrivalVerifier<'a> {
         Ok(logs
             .iter()
             .any(|l| !l.removed && l.address() == contract && l.transaction_hash == Some(tx_hash)))
+    }
+
+    async fn tx_has_relay_request_id_log(
+        &self,
+        chain: Chain,
+        block_number: u64,
+        tx_hash: B256,
+        router: Address,
+        request_id: B256,
+    ) -> Result<bool, BridgeError> {
+        let mut scan = LogScanRequest::new(chain, block_number, block_number);
+        scan.addresses.push(router);
+        let logs = self.erpc.get_logs_adaptive(&scan).await?;
+        Ok(logs.iter().any(|l| {
+            !l.removed
+                && l.address() == router
+                && l.transaction_hash == Some(tx_hash)
+                && relay_log_matches_request_id(l.topics(), l.data().data.as_ref(), request_id)
+        }))
     }
 
     async fn scan_same_tx_erc20_credit(
@@ -1354,15 +1619,17 @@ impl<'a> ArrivalVerifier<'a> {
         match req.probe {
             ArrivalProtocolProbe::CctpV2 {
                 message_transmitter,
-                source_and_nonce_key,
+                nonce,
                 ..
             } => {
+                // M5: Query Circle MessageTransmitterV2.usedNonces(raw_message_nonce) directly
+                // per MessageTransmitterV2.sol:194-209!
                 let raw = self
                     .erpc
                     .eth_call_pinned(
                         pinned_header,
                         message_transmitter,
-                        encode_cctp_v2_used_nonces(source_and_nonce_key),
+                        encode_cctp_v2_used_nonces(nonce),
                     )
                     .await?;
                 let used = decode_u256_return(BridgeProtocol::CctpV2, raw.as_ref())?;
@@ -1370,7 +1637,7 @@ impl<'a> ArrivalVerifier<'a> {
                     return Err(BridgeError::ArrivalVerificationFailed {
                         protocol: BridgeProtocol::CctpV2,
                         detail: Cow::Owned(format!(
-                            "CCTP v2 usedNonces(sourceAndNonce) returned {used}, expected 1"
+                            "CCTP v2 usedNonces(nonce) returned {used}, expected 1"
                         )),
                     });
                 }
@@ -1405,14 +1672,14 @@ impl<'a> ArrivalVerifier<'a> {
             }
             ArrivalProtocolProbe::NativeOpStack {
                 messenger,
-                expected_msg_hash: Some(msg_hash),
+                expected_msg_hash,
                 ..
             } => {
                 self.verify_bool_probe(
                     BridgeProtocol::NativeOpStack,
                     pinned_header,
                     messenger,
-                    encode_op_successful_messages(msg_hash),
+                    encode_op_successful_messages(expected_msg_hash),
                     "CrossDomainMessenger.successfulMessages(msg_hash) is false",
                 )
                 .await?;
@@ -1421,11 +1688,7 @@ impl<'a> ArrivalVerifier<'a> {
             | ArrivalProtocolProbe::StargateV2 { .. }
             | ArrivalProtocolProbe::ChainlinkCcip { .. }
             | ArrivalProtocolProbe::Everclear { .. }
-            | ArrivalProtocolProbe::Relay { .. }
-            | ArrivalProtocolProbe::NativeOpStack {
-                expected_msg_hash: None,
-                ..
-            } => {}
+            | ArrivalProtocolProbe::Relay { .. } => {}
         }
         Ok(())
     }
@@ -1572,6 +1835,67 @@ fn decode_source_refund_amount(
         },
         _ => Ok(None),
     }
+}
+
+struct CcipWindowSummary {
+    latest_success: Option<(B256, u64, B256, u64)>,
+    saw_failure: bool,
+    saw_non_terminal: Option<u8>,
+}
+
+fn summarize_ccip_logs(
+    logs: &[Log],
+    off_ramp: Address,
+    expected_src_selector: u64,
+    message_id: B256,
+) -> Result<CcipWindowSummary, BridgeError> {
+    let mut latest_success: Option<(B256, u64, B256, u64)> = None;
+    let mut saw_failure = false;
+    let mut saw_non_terminal: Option<u8> = None;
+
+    for log in logs {
+        if log.removed || log.address() != off_ramp {
+            continue;
+        }
+        let Some(&sig) = log.topics().first() else {
+            continue;
+        };
+        if sig != ccip_execution_state_changed_topic()
+            && sig != ccip_v16_execution_state_changed_topic()
+        {
+            continue;
+        }
+        let Some((block_hash, block_number, tx_hash, log_index)) = extract_log_meta(log) else {
+            continue;
+        };
+        let ev = decode_ccip_execution_state(log.topics(), log.data().data.as_ref())?;
+        if ev.message_id != message_id {
+            continue;
+        }
+        if let Some(src_sel) = ev.source_chain_selector
+            && src_sel != expected_src_selector
+        {
+            continue;
+        }
+        match ev.state {
+            2 => {
+                let is_newer = latest_success.is_none_or(|(_, prev_blk, _, prev_idx)| {
+                    (block_number, log_index) >= (prev_blk, prev_idx)
+                });
+                if is_newer {
+                    latest_success = Some((block_hash, block_number, tx_hash, log_index));
+                }
+            }
+            3 => saw_failure = true,
+            other => saw_non_terminal = Some(other),
+        }
+    }
+
+    Ok(CcipWindowSummary {
+        latest_success,
+        saw_failure,
+        saw_non_terminal,
+    })
 }
 
 fn extract_log_meta(log: &Log) -> Option<(B256, u64, B256, u64)> {

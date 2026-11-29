@@ -349,6 +349,44 @@ mod raw_sol {
     }
 }
 
+/// Chainlink CCIP `OffRamp` v1.6+ `ExecutionStateChanged` event (`M7`).
+mod ccip_v16_sol {
+    alloy_sol_types::sol! {
+        event ExecutionStateChanged(
+            uint64 indexed sourceChainSelector,
+            uint64 indexed sequenceNumber,
+            bytes32 indexed messageId,
+            bytes32 messageHash,
+            uint8 state,
+            bytes returnData,
+            uint256 gasUsed
+        );
+    }
+}
+
+/// Optimism `L2ToL2CrossDomainMessenger.sol` canonical `RelayedMessage` event (`M6`).
+mod l2_to_l2_sol {
+    alloy_sol_types::sol! {
+        event RelayedMessage(
+            uint256 indexed source,
+            uint256 indexed nonce,
+            bytes32 indexed messageHash,
+            bytes32 returnDataHash
+        );
+    }
+}
+
+/// Relay Router v3 `SolverCallExecuted(address, bytes32, uint256)` event (`Codex P1 #3`).
+mod relay_v3_sol {
+    alloy_sol_types::sol! {
+        event SolverCallExecuted(
+            address to,
+            bytes32 dataHash,
+            uint256 amount
+        );
+    }
+}
+
 /// Converts an EVM [`Address`] into left-zero-padded 32-byte `bytes32` ABI representation.
 #[must_use]
 pub fn address_to_b256(addr: Address) -> B256 {
@@ -970,15 +1008,33 @@ pub fn encode_ccip_get_fee(p: &CcipSendParams) -> Bytes {
     )
 }
 
-/// Canonical topic0 hash of CCIP `OffRamp` `ExecutionStateChanged`.
+/// Canonical topic0 hash of legacy CCIP v1.5 `OffRamp` `ExecutionStateChanged`.
 #[must_use]
 pub const fn ccip_execution_state_changed_topic() -> B256 {
     raw_sol::ExecutionStateChanged::SIGNATURE_HASH
 }
 
-/// Decoded Chainlink CCIP `OffRamp` `ExecutionStateChanged` event fields.
+/// Canonical topic0 hash of CCIP v1.6+ `OffRamp.ExecutionStateChanged` (with indexed
+/// `sourceChainSelector`, `M7`).
+#[must_use]
+pub const fn ccip_v16_execution_state_changed_topic() -> B256 {
+    ccip_v16_sol::ExecutionStateChanged::SIGNATURE_HASH
+}
+
+/// Both canonical Chainlink CCIP `OffRamp` `ExecutionStateChanged` topic0 hashes (v1.5 and v1.6+).
+#[must_use]
+pub const fn ccip_execution_state_changed_topics() -> [B256; 2] {
+    [
+        raw_sol::ExecutionStateChanged::SIGNATURE_HASH,
+        ccip_v16_sol::ExecutionStateChanged::SIGNATURE_HASH,
+    ]
+}
+
+/// Decoded Chainlink CCIP `OffRamp` `ExecutionStateChanged` event fields (v1.5 and v1.6+).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodedCcipExecutionState {
+    /// Indexed `sourceChainSelector` (populated for CCIP v1.6+ `OffRamp` logs; `None` for v1.5).
+    pub source_chain_selector: Option<u64>,
     /// CCIP message sequence number.
     pub sequence_number: u64,
     /// Canonical CCIP `messageId`.
@@ -987,15 +1043,35 @@ pub struct DecodedCcipExecutionState {
     pub state: u8,
 }
 
-/// Decodes Chainlink CCIP `ExecutionStateChanged` log.
+/// Decodes Chainlink CCIP `ExecutionStateChanged` log (both v1.5 and v1.6+ signatures, `M7`).
 ///
 /// # Errors
 ///
-/// Returns [`BridgeError::AbiDecode`] on decode failure.
+/// Returns [`BridgeError::AbiDecode`] on decode failure or missing topic0.
 pub fn decode_ccip_execution_state(
     topics: &[B256],
     data: &[u8],
 ) -> Result<DecodedCcipExecutionState, BridgeError> {
+    let sig_topic = topics
+        .first()
+        .copied()
+        .ok_or_else(|| BridgeError::AbiDecode {
+            protocol: BridgeProtocol::ChainlinkCcip,
+            detail: "CCIP ExecutionStateChanged log missing topic0".into(),
+        })?;
+    if sig_topic == ccip_v16_sol::ExecutionStateChanged::SIGNATURE_HASH {
+        let ev = ccip_v16_sol::ExecutionStateChanged::decode_raw_log(topics.iter().copied(), data)
+            .map_err(|e| BridgeError::AbiDecode {
+                protocol: BridgeProtocol::ChainlinkCcip,
+                detail: e.to_string().into(),
+            })?;
+        return Ok(DecodedCcipExecutionState {
+            source_chain_selector: Some(ev.sourceChainSelector),
+            sequence_number: ev.sequenceNumber,
+            message_id: ev.messageId,
+            state: ev.state,
+        });
+    }
     let ev = raw_sol::ExecutionStateChanged::decode_raw_log(topics.iter().copied(), data).map_err(
         |e| BridgeError::AbiDecode {
             protocol: BridgeProtocol::ChainlinkCcip,
@@ -1003,6 +1079,7 @@ pub fn decode_ccip_execution_state(
         },
     )?;
     Ok(DecodedCcipExecutionState {
+        source_chain_selector: None,
         sequence_number: ev.sequenceNumber,
         message_id: ev.messageId,
         state: ev.state,
@@ -1193,6 +1270,45 @@ pub const fn erc20_transfer_topic() -> B256 {
 #[must_use]
 pub const fn relay_solver_native_transfer_topic() -> B256 {
     raw_sol::SolverNativeTransfer::SIGNATURE_HASH
+}
+
+/// Canonical topic0 hashes of Relay `SolverCallExecuted` (v2 `bytes data` + v3 `bytes32 dataHash`).
+#[must_use]
+pub const fn relay_solver_call_executed_topics() -> [B256; 2] {
+    [
+        raw_sol::SolverCallExecuted::SIGNATURE_HASH,
+        relay_v3_sol::SolverCallExecuted::SIGNATURE_HASH,
+    ]
+}
+
+/// Returns `true` iff a non-removed Relay router log cryptographically binds `request_id` via:
+/// - `SolverCallExecuted(address, bytes, uint256)` whose `data` carries `request_id` (`RelayRouter.json`),
+/// - `SolverCallExecuted(address, bytes32, uint256)` whose `dataHash == request_id` (Router v3), OR
+/// - an indexed `request_id` topic (`topics[1..]`).
+#[must_use]
+pub fn relay_log_matches_request_id(topics: &[B256], data: &[u8], request_id: B256) -> bool {
+    if request_id.is_zero() {
+        return false;
+    }
+    let Some(&sig_topic) = topics.first() else {
+        return false;
+    };
+    if sig_topic == raw_sol::SolverCallExecuted::SIGNATURE_HASH {
+        return raw_sol::SolverCallExecuted::decode_raw_log(topics.iter().copied(), data)
+            .is_ok_and(|ev| {
+                ev.data
+                    .as_ref()
+                    .windows(32)
+                    .any(|win| win == request_id.as_slice())
+            });
+    }
+    if sig_topic == relay_v3_sol::SolverCallExecuted::SIGNATURE_HASH {
+        return relay_v3_sol::SolverCallExecuted::decode_raw_log(topics.iter().copied(), data)
+            .is_ok_and(|ev| ev.dataHash == request_id);
+    }
+    topics
+        .get(1..)
+        .is_some_and(|indexed| indexed.contains(&request_id))
 }
 
 /// Decodes ERC-20 `Transfer(from, to, value)`.
@@ -1389,10 +1505,58 @@ pub const fn superchain_relay_erc20_topic() -> B256 {
     raw_sol::RelayERC20::SIGNATURE_HASH
 }
 
-/// Canonical topic0 hash of OP Stack `RelayedMessage`.
+/// Canonical topic0 hash of OP Stack L1/L2 `CrossDomainMessenger.RelayedMessage(bytes32)`.
 #[must_use]
 pub const fn op_relayed_message_topic() -> B256 {
     raw_sol::RelayedMessage::SIGNATURE_HASH
+}
+
+/// Canonical topic0 hash of Optimism `L2ToL2CrossDomainMessenger.RelayedMessage`
+/// (`RelayedMessage(uint256 indexed source, uint256 indexed nonce, bytes32 indexed messageHash, bytes32 returnDataHash)`, `M6`).
+#[must_use]
+pub const fn superchain_relayed_message_topic() -> B256 {
+    l2_to_l2_sol::RelayedMessage::SIGNATURE_HASH
+}
+
+/// Decoded Optimism `L2ToL2CrossDomainMessenger.RelayedMessage` fields (`M6`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedSuperchainRelayedMessage {
+    /// Indexed source chain ID (`topic1`).
+    pub source_chain_id: u64,
+    /// Indexed cross-L2 message nonce (`topic2`).
+    pub nonce: U256,
+    /// Indexed cross-L2 message hash (`topic3`).
+    pub message_hash: B256,
+    /// Hash of returned execution data (`data`).
+    pub return_data_hash: B256,
+}
+
+/// Decodes `L2ToL2CrossDomainMessenger.RelayedMessage(source, nonce, messageHash, returnDataHash)`
+/// (`M6`).
+///
+/// # Errors
+///
+/// Returns [`BridgeError::AbiDecode`] on decode failure or `source` overflow.
+pub fn decode_superchain_relayed_message(
+    topics: &[B256],
+    data: &[u8],
+) -> Result<DecodedSuperchainRelayedMessage, BridgeError> {
+    let ev = l2_to_l2_sol::RelayedMessage::decode_raw_log(topics.iter().copied(), data).map_err(
+        |e| BridgeError::AbiDecode {
+            protocol: BridgeProtocol::SuperchainErc20,
+            detail: e.to_string().into(),
+        },
+    )?;
+    let source_chain_id = u64::try_from(ev.source).map_err(|_| BridgeError::AbiDecode {
+        protocol: BridgeProtocol::SuperchainErc20,
+        detail: "L2ToL2CrossDomainMessenger RelayedMessage source exceeds u64".into(),
+    })?;
+    Ok(DecodedSuperchainRelayedMessage {
+        source_chain_id,
+        nonce: ev.nonce,
+        message_hash: ev.messageHash,
+        return_data_hash: ev.returnDataHash,
+    })
 }
 
 /// Canonical topic0 hashes of OP Stack `ERC20BridgeFinalized` and `ETHBridgeFinalized`.

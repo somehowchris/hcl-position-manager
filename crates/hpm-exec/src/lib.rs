@@ -21,12 +21,14 @@ pub mod gate;
 pub mod journal;
 pub mod signer;
 
-pub use broadcaster::{BroadcastReceipt, BroadcastedTx, Broadcaster, ReconciliationOutcome};
+pub use broadcaster::{
+    BroadcastClock, BroadcastReceipt, BroadcastedTx, Broadcaster, ReconciliationOutcome,
+};
 pub use error::ExecError;
 pub use gate::{
     BOUNDARY_RESERVATION_PROOF_DOMAIN, BoundaryReservationParams, BoundaryReservationProof,
     BroadcastAuthorization, ExecutionMode, VerifiedExecutionTicket, verify_broadcast_authorization,
-    verify_pre_broadcast_gate,
+    verify_broadcast_authorization_at, verify_pre_broadcast_gate,
 };
 pub use journal::{
     ExecutionJournal, JournalEntry, LeaseStatus, NonceLease, NonceLeaseRecord,
