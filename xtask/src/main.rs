@@ -16,6 +16,7 @@
 //!   scenario fixtures produced directly from real Rust DTOs (`SPEC-09 §4.6.1`, `SPEC-11 §1.3`).
 
 mod alloc_budget;
+mod docs;
 mod emit_ui_fixtures;
 mod no_dyn;
 mod signer_isolation;
@@ -39,7 +40,7 @@ fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let Some(cmd) = args.next() else {
         eprintln!(
-            "usage: cargo run -p xtask -- <no-dyn|check-signer-isolation|verify-contracts|verify-protocols|alloc-budget|emit-ui-fixtures>"
+            "usage: cargo run -p xtask -- <no-dyn|check-signer-isolation|verify-contracts|verify-protocols|alloc-budget|emit-ui-fixtures|docs>"
         );
         return ExitCode::FAILURE;
     };
@@ -65,9 +66,12 @@ fn main() -> ExitCode {
         "emit-ui-fixtures" => emit_ui_fixtures::run(&root).map(|summary| {
             println!("{summary}");
         }),
+        "docs" => docs::run(&root, &rest).map(|summary| {
+            println!("{summary}");
+        }),
         other => {
             eprintln!(
-                "unknown xtask command '{other}'; expected one of: no-dyn, check-signer-isolation, verify-contracts, verify-protocols, alloc-budget, emit-ui-fixtures"
+                "unknown xtask command '{other}'; expected one of: no-dyn, check-signer-isolation, verify-contracts, verify-protocols, alloc-budget, emit-ui-fixtures, docs"
             );
             return ExitCode::FAILURE;
         }

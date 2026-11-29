@@ -10,10 +10,13 @@ publish.workspace = true
 alloy-json-abi.workspace = true
 alloy-primitives.workspace = true
 blake3.workspace = true
+clap.workspace = true
 hex.workspace = true
 hpm-accounting.workspace = true
 hpm-api.workspace = true
+hpm-cli = { path = "../bins/hpm-cli" }
 hpm-domain.workspace = true
+hpm-execution-ir.workspace = true
 hpm-flow.workspace = true
 hpm-hcl.workspace = true
 hpm-kernel.workspace = true
@@ -25,6 +28,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 syn.workspace = true
+toml.workspace = true
 
 [lints]
 workspace = true
