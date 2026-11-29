@@ -1,11 +1,11 @@
 # SPEC-05: DeFi Protocols, Adapter Archetypes & Content-Addressed Contract Registry
 
-**Status:** Implemented & Verified (`ADR-025` Declarative `.hcl` Protocol Modules)  
-**Schema Version:** `1.0.0`  
-**Owned Crates:** `crates/hpm-registry`, `crates/hpm-protocols`  
-**Owned Artifacts:** [`contracts/manifest.toml`](../../contracts/manifest.toml), [`contracts/manifest.json`](../../contracts/manifest.json), [`contracts/abis/`](../../contracts/abis/), [`contracts/interfaces/IHpmCoreInterfaces.sol`](../../contracts/interfaces/IHpmCoreInterfaces.sol), [`protocols/manifest.toml`](../../protocols/manifest.toml), [`protocols/catalog.hcl`](../../protocols/catalog.hcl), [`protocols/`](../../protocols/)  
-**Upstream Dependencies:** `crates/hpm-domain`, `crates/hpm-kernel`, `crates/hpm-pool-state`, `crates/hpm-hcl` (with `crates/hpm-protocols` depending on `hpm-hcl`, `hpm-registry`, `hpm-pool-state`, `hpm-kernel`, `hpm-domain` per canonical cycle-free crate DAG — zero dependency on `hpm-execution-ir` or `hpm-rpc`)  
-**Cross-Spec Interfaces:** `01-hcl-language.md`, `02-flow-graph-and-execution.md`, `03-revm-and-fork-verification.md`, `04-position-accounting.md`, `06-convex-routing-and-indexing.md`, `07-cross-chain-bridging.md`, `08-erpc-and-data-layer.md`
+- **Status:** Implemented & Verified (`ADR-025` Declarative `.hcl` Protocol Modules)
+- **Schema Version:** `1.0.0`
+- **Owned Crates:** `crates/hpm-registry`, `crates/hpm-protocols`
+- **Owned Artifacts:** [`contracts/manifest.toml`](../../contracts/manifest.toml), [`contracts/manifest.json`](../../contracts/manifest.json), [`contracts/abis/`](../../contracts/abis/), [`contracts/interfaces/IHpmCoreInterfaces.sol`](../../contracts/interfaces/IHpmCoreInterfaces.sol), [`protocols/manifest.toml`](../../protocols/manifest.toml), [`protocols/catalog.hcl`](../../protocols/catalog.hcl), [`protocols/`](../../protocols/)
+- **Upstream Dependencies:** `crates/hpm-domain`, `crates/hpm-kernel`, `crates/hpm-pool-state`, `crates/hpm-hcl` (with `crates/hpm-protocols` depending on `hpm-hcl`, `hpm-registry`, `hpm-pool-state`, `hpm-kernel`, `hpm-domain` per canonical cycle-free crate DAG — zero dependency on `hpm-execution-ir` or `hpm-rpc`)
+- **Cross-Spec Interfaces:** `01-hcl-language.md`, `02-flow-graph-and-execution.md`, `03-revm-and-fork-verification.md`, `04-position-accounting.md`, `06-convex-routing-and-indexing.md`, `07-cross-chain-bridging.md`, `08-erpc-and-data-layer.md`
 
 ---
 
