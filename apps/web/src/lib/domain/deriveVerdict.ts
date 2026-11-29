@@ -1,10 +1,13 @@
 /**
- * Pure Normative Verdict State Machine (SPEC-10 §6.1 / SPEC-11 F9, M3).
+ * Pure Normative Verdict State Machine (SPEC-10 §6.1 / SPEC-11 F9, M3 / Astra P1-3).
  *
- * First match wins. Eliminates contradictory Review Desk copy (never "Ready to sign... 2 cautions").
+ * First match wins. Eliminates contradictory Review Desk copy — the hero headline NEVER says
+ * "Ready to export" when the export gate is locked, preview-only (offline_witness / demo),
+ * or awaiting Tier-2 confirmation.
  */
 
 import type { ValuationOutcomeKind } from "@/lib/format/amount";
+import { RISK_THRESHOLDS } from "@/lib/domain/riskThresholds";
 
 export type SignTier = "disabled" | "tier1" | "tier2";
 
@@ -13,6 +16,8 @@ export type VerdictCode =
   | "simulation_reverted"
   | "certificate_expired"
   | "simulating"
+  | "preview_only"
+  | "not_signable"
   | "exit_incomplete"
   | "cautions_or_high_value"
   | "ready_to_sign";
@@ -27,6 +32,10 @@ export interface VerdictInput {
   readonly isSimulating?: boolean;
   readonly simulatingStage?: string;
   readonly success: boolean;
+  readonly signable?: boolean;
+  readonly isPreviewOnly?: boolean;
+  readonly simulationMode?: string;
+  readonly confirmationTier?: "tier_1_clean" | "tier_2_caution_digest" | "blocked_hazard" | null;
   readonly riskAlerts: readonly VerdictAlertInput[];
   readonly unwindOutcome: ValuationOutcomeKind;
   readonly markOutcome: ValuationOutcomeKind;
@@ -54,8 +63,6 @@ export interface DerivedVerdict {
     | "sign_execute";
 }
 
-const DEFAULT_HIGH_VALUE_THRESHOLD = 100_000;
-
 export function deriveVerdict(input: VerdictInput, nowUnixSecs: number): DerivedVerdict {
   const blockingAlerts = input.riskAlerts.filter((a) => a.blocks_approval);
   const warningAlerts = input.riskAlerts.filter(
@@ -64,8 +71,8 @@ export function deriveVerdict(input: VerdictInput, nowUnixSecs: number): Derived
   const blockingCount = blockingAlerts.length;
   const warningCount = warningAlerts.length;
 
-  // Priority 1: Any risk_alerts[].blocks_approval === true
-  if (blockingCount > 0) {
+  // Priority 1: Any risk_alerts[].blocks_approval === true or backend blocked_hazard
+  if (blockingCount > 0 || input.confirmationTier === "blocked_hazard") {
     return {
       code: "critical_blocked",
       signTier: "disabled",
@@ -74,7 +81,7 @@ export function deriveVerdict(input: VerdictInput, nowUnixSecs: number): Derived
       isArmedGlow: false,
       requiresDigestSuffix: false,
       warningCount,
-      blockingCount,
+      blockingCount: Math.max(blockingCount, 1),
       primaryActionId: "remove_step",
     };
   }
@@ -128,7 +135,40 @@ export function deriveVerdict(input: VerdictInput, nowUnixSecs: number): Derived
     };
   }
 
-  // Priority 5: Exit incomplete / locked / no executable route / unpriced
+  // Priority 5: Preview-only (demo mode or offline_witness / offline sandbox)
+  const simModeLower = (input.simulationMode ?? "").toLowerCase();
+  const isOfflineWitness =
+    simModeLower.includes("offline") && !simModeLower.includes("fork");
+  if (input.isPreviewOnly || isOfflineWitness) {
+    return {
+      code: "preview_only",
+      signTier: "disabled",
+      canSign: false,
+      isHazardSlab: false,
+      isArmedGlow: false,
+      requiresDigestSuffix: false,
+      warningCount,
+      blockingCount,
+      primaryActionId: "resimulate",
+    };
+  }
+
+  // Priority 6: Backend explicitly marked plan non-signable
+  if (input.signable === false) {
+    return {
+      code: "not_signable",
+      signTier: "disabled",
+      canSign: false,
+      isHazardSlab: false,
+      isArmedGlow: false,
+      requiresDigestSuffix: false,
+      warningCount,
+      blockingCount,
+      primaryActionId: "inspect_trace",
+    };
+  }
+
+  // Priority 7: Exit incomplete / locked / no executable route / unpriced
   if (
     input.unwindOutcome === "locked" ||
     input.unwindOutcome === "no_executable_route" ||
@@ -149,12 +189,13 @@ export function deriveVerdict(input: VerdictInput, nowUnixSecs: number): Derived
     };
   }
 
-  // Priority 6: Warning alerts OR value >= high_value_threshold
-  const threshold = input.highValueThresholdBase ?? DEFAULT_HIGH_VALUE_THRESHOLD;
+  // Priority 8: Warning alerts, backend Tier-2 confirmation, OR value >= high_value_threshold
+  const threshold = input.highValueThresholdBase ?? RISK_THRESHOLDS.highValueBase;
   const isHighValue =
     typeof input.absoluteValueBase === "number" && input.absoluteValueBase >= threshold;
+  const requiresTier2 = input.confirmationTier === "tier_2_caution_digest";
 
-  if (warningCount > 0 || isHighValue) {
+  if (warningCount > 0 || isHighValue || requiresTier2) {
     return {
       code: "cautions_or_high_value",
       signTier: "tier2",
@@ -168,7 +209,7 @@ export function deriveVerdict(input: VerdictInput, nowUnixSecs: number): Derived
     };
   }
 
-  // Priority 7: Clean (0 blockers, 0 warnings, valued exits, fresh cert)
+  // Priority 9: Clean (0 blockers, 0 warnings, valued exits, signable live fork, fresh cert)
   return {
     code: "ready_to_sign",
     signTier: "tier1",

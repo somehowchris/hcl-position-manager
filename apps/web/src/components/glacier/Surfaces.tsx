@@ -98,7 +98,7 @@ export function VerdictHeroBand({
         isGlacier
           ? "bg-glacier-field text-on-glacier"
           : isCaution
-            ? "bg-sheet text-ink border border-saffron-mark"
+            ? "bg-sheet text-ink border firn-caution-border"
             : "bg-sheet text-ink border border-rule"
       }`}
     >
@@ -378,7 +378,7 @@ export function StepStrip({
       aria-label={ariaLabel}
       data-slot="step-strip"
       data-ghosted={ghosted ? "true" : undefined}
-      className={`min-w-0 max-w-full ${ghosted ? "opacity-60" : ""}`.trim()}
+      className="min-w-0 max-w-full"
     >
       {/* Compact mobile strip (< 640px): bare hairline row, no box */}
       {mobileStep && (

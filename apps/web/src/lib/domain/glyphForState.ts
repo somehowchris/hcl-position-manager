@@ -7,6 +7,7 @@
 
 export type StatusGlyphState =
   | "not-started"
+  | "simulated"
   | "queued"
   | "live"
   | "awaiting-approval"
@@ -33,6 +34,11 @@ export const STATUS_GLYPH_META: Record<StatusGlyphState, StatusGlyphMeta> = {
     shape: "not-started",
     colorClass: "text-ink-3",
     labelKey: "status.notStarted",
+  },
+  simulated: {
+    shape: "simulated",
+    colorClass: "text-signal-ink",
+    labelKey: "status.simulated",
   },
   queued: {
     shape: "queued",

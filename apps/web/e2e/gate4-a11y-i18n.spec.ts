@@ -79,7 +79,7 @@ async function assertStepStripA11y(
   await expect(strip).toBeVisible();
   const desktopSteps = strip.locator("ol > li");
   const stepCount = await desktopSteps.count();
-  expect(stepCount).toBeGreaterThanOrEqual(5);
+  expect(stepCount).toBe(4);
   const currentSteps = await strip.locator('[aria-current="step"]').count();
   expect(currentSteps).toBeLessThanOrEqual(1);
   expect(currentSteps).toBe(expectedCurrentCount);

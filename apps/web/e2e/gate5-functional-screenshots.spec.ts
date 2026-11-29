@@ -95,7 +95,7 @@ async function assertStepStrip(
   await expect(strip).toBeVisible();
   const desktopSteps = strip.locator("ol > li");
   const stepCount = await desktopSteps.count();
-  expect(stepCount).toBeGreaterThanOrEqual(5);
+  expect(stepCount).toBe(4);
   const currentSteps = await strip.locator('[aria-current="step"]').count();
   expect(currentSteps).toBeLessThanOrEqual(1);
   expect(currentSteps).toBe(expectedCurrentCount);
@@ -160,7 +160,7 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
 
     // Capture LIVE empty onboarding screenshot if server has no prior simulated plan
     const emptyBodyText = await page.locator("main").innerText();
-    if (/No simulated plan|Open Score Editor|Simulate a strategy/i.test(emptyBodyText)) {
+    if (/No simulated plan|Open Strategy Editor|Open Score Editor|Simulate a strategy/i.test(emptyBodyText)) {
       await assertStepStrip(page, 0);
       const s12 = await captureRealScreenshot(
         page,
@@ -177,17 +177,23 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     // Verify zero public scenario switcher exists in production UI (Opus 5.5 Blocker 3)
     await expect(page.locator('[data-testid^="scenario-"]')).toHaveCount(0);
 
-    // 2. Navigate to LIVE /score: SSR-first 35/35 ADR-025 catalog + Geist Mono CodeMirror + live compile/plan/simulate
+    // 2. Navigate to LIVE /score: SSR-first 35/35 ADR-025 catalog + honest "Not yet compiled" state + Geist Mono CodeMirror
     await page.goto("/score", { waitUntil: "domcontentloaded" });
     await page.locator('[data-app-ready="true"]').waitFor();
     await waitForStableRender(page);
 
+    await expect(page.getByRole("heading", { level: 1 })).toContainText(/Strategy Editor/i);
     await expect(
       page.getByTestId("score-codemirror-editor").locator(".cm-content"),
     ).toBeVisible();
     await expect(page.getByTestId("adr025-catalog-drawer")).toContainText(
       /35\s*\/\s*35/,
     );
+    // Astra P1-8: NEVER claim "Clean Stage 1 compile" before compiling!
+    await expect(page.getByTestId("score-status-banner")).toContainText(/Catalog loaded/i);
+    await expect(page.getByTestId("score-status-banner")).toContainText(/Not yet compiled/i);
+    await expect(page.getByTestId("score-diagnostics-panel")).toContainText(/Not yet compiled/i);
+    await expect(page.getByTestId("score-diagnostics-panel")).not.toContainText(/Clean Stage 1 compile/i);
 
     const scoreCraft = await auditGlacierDesignCraft(page);
     expect(scoreCraft.codeMirrorFontFamily ?? "").toMatch(/geist.*mono/i);
@@ -211,6 +217,7 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     const compileResp = await compilePromise;
     const compileBody = (await compileResp.json()) as { success?: boolean };
     expect(compileBody.success).toBe(true);
+    await expect(page.getByTestId("score-diagnostics-panel")).toContainText(/Clean Stage 1 compile/i);
 
     const planPromise = page.waitForResponse(
       (res) => res.url().includes("/api/hpm/v1/plan") && res.status() === 200,
@@ -228,14 +235,45 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     await expect(page.getByTestId("revm-trace-waterfall")).toBeVisible();
     await expect(page.getByTestId("score-open-review-link")).toBeVisible();
 
-    // Also verify ADR-025 catalog search + 1-click snippet insertion
+    // Also verify ADR-025 catalog search + 1-click snippet insertion immediately marks prior results stale
+    // AND Astra hold #6: in-flight simulate response for older HCL MUST NOT overwrite "Modified — recompile to verify"!
+    let releaseDelayedSim: (() => void) | null = null;
+    await page.route("**/api/hpm/v1/simulate", async (route) => {
+      await new Promise<void>((resolve) => {
+        releaseDelayedSim = resolve;
+      });
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          can_approve: true,
+          passed: true,
+          plan_id: "0xstale",
+          execution_id: "0x0",
+          approval_digest: "0x0",
+          simulation_mode: "local_revm",
+          report: { gas_breakdown: { tx_gas_used: 184220 } },
+        }),
+      });
+    });
+    await page.getByTestId("score-simulate-btn").click();
     await page.getByTestId("catalog-search-input").fill("morpho");
     const insertBtn = page.locator('[data-testid^="insert-module-"]').first();
     await expect(insertBtn).toBeVisible();
     await insertBtn.click();
     await expect(page.getByTestId("score-status-banner")).toContainText(
-      /Inserted/i,
+      /Modified — recompile to verify/i,
     );
+    const releaseFn = releaseDelayedSim as (() => void) | null;
+    if (releaseFn) releaseFn();
+    await page.waitForTimeout(100);
+    await expect(page.getByTestId("score-status-banner")).toContainText(
+      /Modified — recompile to verify/i,
+    );
+    await expect(page.getByTestId("score-status-banner")).not.toContainText(
+      /Local REVM certification passed/i,
+    );
+    await page.unroute("**/api/hpm/v1/simulate");
 
     // 3. Follow live handoff to `/` Review Desk and confirm live GET /v1/review/latest rendered the live simulated plan!
     const latestPromise = page.waitForResponse(
@@ -254,12 +292,17 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     expect(latestBody.simulation).not.toBeNull();
     await page.locator('[data-app-ready="true"]').waitFor();
     await waitForStableRender(page);
-    await expect(page.getByTestId("certificate-countdown-time")).toBeVisible();
-    // GPT-6.2-sol Blocker 1 end-to-end parity: offline_witness preview MUST keep Sign/Copy/Download disabled!
+    // Astra P1-3 & GPT-6.2-sol Blocker 1: non-signable/offline_witness MUST keep export disabled & never say Ready!
     if (latestBody.signable === false) {
-      await expect(page.getByTestId("sign-execute-btn")).toBeDisabled();
-      await expect(page.getByTestId("copy-unsigned-btn")).toBeDisabled();
-      await expect(page.getByTestId("download-unsigned-btn")).toBeDisabled();
+      await expect(page.getByRole("heading", { level: 1 })).not.toContainText(/Ready to/i);
+      const exportBtns = page.getByTestId("sign-execute-btn");
+      if ((await exportBtns.count()) > 0) {
+        await expect(exportBtns).toBeDisabled();
+      }
+      const downloadBtns = page.getByTestId("download-unsigned-btn");
+      if ((await downloadBtns.count()) > 0) {
+        await expect(downloadBtns).toBeDisabled();
+      }
     }
 
     metrics.interactions.liveEndToEndFlow = `PASS: Live hpm serve GET /v1/protocols (35/35) -> POST /v1/compile (200) -> POST /v1/plan (200) -> POST /v1/simulate (200) -> GET /v1/review/latest (status=${latestBody.status}, signable=${String(latestBody.signable)}) + Geist Mono CodeMirror verified`;
@@ -357,8 +400,11 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     const offlineCard = page.getByTestId("backend-offline-state");
     await expect(offlineCard).toBeVisible();
     await expect(offlineCard).toContainText(/Backend offline — nothing to sign/i);
+    await expect(offlineCard).toContainText("hpm serve");
     await expect(offlineCard).not.toContainText("`");
-    await expect(page.getByTestId("sign-execute-btn")).toBeDisabled();
+    // Item 14: remove dead-end Score link & disabled Sign pill from offline 503 recovery card
+    await expect(offlineCard.locator('a[href="/score"]')).toHaveCount(0);
+    await expect(page.getByTestId("sign-execute-btn")).toHaveCount(0);
     await expect(page.getByTestId("retry-backend-btn")).toBeVisible();
 
     const s11 = await captureRealScreenshot(
@@ -624,10 +670,14 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     await waitForStableRender(page);
     await assertStepStrip(page, 1);
 
-    // Opus 91->95+ polish: whole-number exit spread ("41 bps", not "41.0 bps") & zero break-all
+    // v1.0.0 visual truthfulness polish: whole-number exit spread, policy ticks, truthful CTA, zero break-all
     const cleanText = await page.locator("main").innerText();
     expect(cleanText).toContain("41 bps");
     expect(cleanText).not.toContain("41.0 bps");
+    await expect(page.getByTestId("gap-policy-ticks")).toContainText("100 bps");
+    await expect(page.getByTestId("gap-policy-ticks")).toContainText("250 bps");
+    await expect(page.getByTestId("sign-execute-btn")).toContainText(/Export unsigned payload/i);
+    await expect(page.getByTestId("download-unsigned-btn")).toContainText(/Download JSON/i);
     await expect(page.locator(".break-all")).toHaveCount(0);
 
     // 01: Review Desk Light 1440 viewport + 01b full-page (Gas Breakdown + Flow Ledger!)
@@ -654,16 +704,26 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
       fullPage: true,
     });
 
-    // Exercise Ghost-vs-Solid Solo vs Joint Unwind toggle
+    // P0-4: Full Solo vs Joint Unwind Basis Reconciliation (Exit, Gap, Proceeds Bridge, Sign Rail)
     const soloNet = (
       await page.getByTestId("net-exit-figure").textContent()
     )?.trim();
+    expect(soloNet).toContain("42,630.50");
     await page.getByTestId("unwind-joint-btn").click();
     const jointNet = (
       await page.getByTestId("net-exit-figure").textContent()
     )?.trim();
+    expect(jointNet).toContain("42,692.15");
     expect(jointNet).not.toBe(soloNet);
+    await expect(page.getByTestId("bridge-close-amount")).toContainText("42,692.15");
+    await expect(page.getByTestId("bridge-joint-netting-row")).toContainText("+61.65");
+    await expect(page.getByTestId("rail-gap-figure")).toContainText("111.86");
+    // Upward ceiling bps rounding matching hpm-kernel/src/risk_guards.rs:105: ceil(11186*10000/4280401) = 27 bps
+    await expect(page.getByTestId("rail-gap-figure")).toContainText("27 bps");
+    await expect(page.getByTestId("certified-basis-note")).toBeVisible();
     await page.getByTestId("unwind-solo-btn").click();
+    await expect(page.getByTestId("rail-gap-figure")).toContainText("173.51");
+    await expect(page.getByTestId("rail-gap-figure")).toContainText("41 bps");
 
     // Exercise Proceeds Bridge vs Flow Sankey toggle
     await page.getByTestId("tab-sankey").click();
@@ -671,24 +731,76 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     await page.getByTestId("tab-comparator").click();
     await expect(page.getByTestId("ghost-solid-comparator")).toBeVisible();
 
-    // Verify data-agent-confirm + verified unsigned EIP-1559 export -> peak-end Sealed confirmation inside `.firn-rail-card` (01c)
+    // Astra hold #4: Clipboard failure MUST NOT report "Exported. Sign on your device."; Download JSON seals cleanly!
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: () => Promise.reject(new Error("Clipboard permission denied")),
+        },
+      });
+    });
+    await page.getByTestId("sign-execute-btn").click();
+    await expect(page.getByTestId("clipboard-fallback-panel")).toBeVisible();
+    await expect(page.getByTestId("clipboard-fallback-alert")).toContainText(
+      /Clipboard write unavailable/i,
+    );
+    await expect(page.getByTestId("sealed-confirmation")).toHaveCount(0);
+    await expect(page.getByRole("heading", { level: 1 })).toContainText(
+      /Ready to export\./i,
+    );
+    // Clicking Download JSON cleanly completes export and promotes hero to "Exported. Sign on your device."
+    await page.getByTestId("download-unsigned-btn").click();
+    await expect(page.getByTestId("sealed-confirmation")).toBeVisible();
+    await expect(page.getByRole("heading", { level: 1 })).toContainText(
+      /Exported\. Sign on your device\./i,
+    );
+
+    // Now test clean clipboard export path for 01c capture
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await page.locator('[data-app-ready="true"]').waitFor();
+    await waitForStableRender(page);
+
+    // P0-1 & P0-2: Verified unsigned EIP-1559 export -> post-export hero verdict, decoded tx summary + real EIP-1559 signing hash at TOP of Sign Rail (01c)
     const signBtn = page.getByTestId("sign-execute-btn");
     const confirmAttr = await signBtn.getAttribute("data-agent-confirm");
     expect(confirmAttr && confirmAttr.length > 20).toBe(true);
-    await page.getByTestId("copy-unsigned-btn").click();
+    await signBtn.click();
+    await expect(page.getByRole("heading", { level: 1 })).toContainText(
+      /Exported\. Sign on your device\./i,
+    );
     const sealedConfirmation = page.getByTestId("sealed-confirmation");
     await expect(sealedConfirmation).toBeVisible();
-    await expect(sealedConfirmation).toContainText(
-      /Verify\s+…[0-9a-f]{6}\s+on your hardware device/i,
+    // Decoded per-tx summary + Max Total Fee + Priority Fee + Calldata + real EIP-1559 signing hash FIRST, single BLAKE3 digest
+    const txSummary = page.getByTestId("sealed-tx-summary");
+    await expect(txSummary).toBeVisible();
+    await expect(txSummary).toContainText("Base (8453)");
+    await expect(page.getByTestId("sealed-tx-max-total-fee")).toContainText(/ETH/);
+    await expect(page.getByTestId("sealed-tx-priority-fee")).toContainText(/gwei/);
+    await expect(page.getByTestId("sealed-tx-calldata")).toContainText(/0x82ad56cb.*bytes/i);
+    // Duplicate approval-digest-chip is hidden once sealed (BLAKE3 digest appears ONLY ONCE in rail!)
+    await expect(page.getByTestId("approval-digest-chip")).toHaveCount(0);
+    const txToText = (
+      await page.getByTestId("sealed-tx-to").textContent()
+    )?.replace(/\s+/g, "");
+    expect(txToText).toBe("0xcA11bde05977b3631167028862bE2a173976CA11");
+    const eip1559HashText = (
+      await page.getByTestId("sealed-eip1559-hash").textContent()
+    )?.replace(/\s+/g, "");
+    expect(eip1559HashText).toBe(
+      "0xd627fd5a2a302699e0da4a53b4c4663f983b65ea21fd350b21024a9b262f0e87",
     );
     // Strict One Card Rule: sealed confirmation is hairline-separated INSIDE the single `.firn-rail-card`
     await expect(page.locator(".firn-rail-card")).toHaveCount(1);
     await expect(
       page.locator('.firn-rail-card [data-testid="sealed-confirmation"]'),
     ).toHaveCount(1);
-    // 4-hex grouped approval digest rendered cleanly
+    // 4-hex grouped BLAKE3 certificate binding digest explicitly labeled for hpm CLI (never hardware wallet)
     const sealedDigestRow = page.getByTestId("sealed-digest-row");
     await expect(sealedDigestRow).toBeVisible();
+    await expect(sealedDigestRow).toContainText(/Certificate binding digest/i);
+    await expect(sealedDigestRow).toContainText(/hpm CLI/i);
     expect(
       await sealedDigestRow.locator("dd > span").count(),
     ).toBeGreaterThanOrEqual(16);
@@ -735,7 +847,11 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     expect(firstExportTx.nonce).toBe(42);
     expect(firstExportTx.value_wei).toBe("0");
     expect("unverified_tx_passthrough" in firstExportTx).toBe(false);
+    // Lifecycle advances Export -> Sign externally (awaiting, never complete upon export!)
     await assertStepStrip(page, 1);
+    await expect(
+      page.locator('[data-slot="step-strip"] [aria-current="step"]'),
+    ).toContainText(/Sign externally/i);
 
     await page.evaluate(() => window.scrollTo(0, 0));
     await waitForStableRender(page);
@@ -751,11 +867,7 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
       fullPage: true,
     });
 
-    // GPT-6.2-sol Round-3/4/5/6/7/8 M6: client.ts MUST fail closed on corrupt binding, mismatched
-    // expiry, missing chain_id/nonce/value, conflicting metadata aliases, dual tx arrays,
-    // conflicting per-tx field aliases, explicit JSON null aliases/dual tx/signed keys/source,
-    // zero signature components, or ANY non-exact-"live" X-Hpm-Source header ("demo", "offline",
-    // "", "LIVE")!
+    // GPT-6.2-sol M6 + P0-1 signing_hash parity: client.ts MUST fail closed on all 18 fault injections!
     const m6Faults = [
       "corrupt_binding",
       "mismatched_expiry",
@@ -774,6 +886,11 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
       "offline_source_header",
       "empty_source_header",
       "uppercase_live_source_header",
+      "mismatched_signing_hash",
+      "non_empty_access_list",
+      "overflow_uint64_gas_limit",
+      "overflow_uint256_value",
+      "leading_zero_decimal",
     ] as const;
     for (const fault of m6Faults) {
       await page.unroute("**/api/hpm/**");
@@ -784,7 +901,7 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
       await page.goto("/", { waitUntil: "domcontentloaded" });
       await page.locator('[data-app-ready="true"]').waitFor();
       await waitForStableRender(page);
-      await page.getByTestId("copy-unsigned-btn").click();
+      await page.getByTestId("sign-execute-btn").click();
       await expect(
         page.getByTestId("sealed-confirmation"),
         `M6 fault '${fault}' must NOT render sealed-confirmation`,
@@ -852,16 +969,21 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     expect(cautionText).toContain("139 bps");
     expect(cautionText).not.toContain("139.0 bps");
 
-    // N-B1: Sign, Copy, and Download MUST ALL be disabled until the 6-char digest suffix matches
+    // N-B1 & P1-4: Export + Download MUST be disabled until 6-char suffix matches; Caution CTA focuses digest input
     await expect(page.getByTestId("sign-execute-btn")).toBeDisabled();
-    await expect(page.getByTestId("copy-unsigned-btn")).toBeDisabled();
     await expect(page.getByTestId("download-unsigned-btn")).toBeDisabled();
     const digestInput = page.getByTestId("approval-digest-input");
     await expect(digestInput).toBeVisible();
-    // Answer must NOT be printed inside the input label
+    await expect(page.getByTestId("caution-confirm-digest-btn")).toBeVisible();
+    await page.getByTestId("caution-confirm-digest-btn").click();
+    await expect(digestInput).toBeFocused();
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await waitForStableRender(page);
+    // Answer must NOT be printed inside the input label; full 64-hex digest IS shown above for CLI comparison
     await expect(
       page.locator('label[for="approval-digest-input"] code'),
     ).toHaveCount(0);
+    await expect(page.getByTestId("approval-digest-full")).toBeVisible();
     // Read the 6-hex tail from the approval digest chip itself
     const expectedSuffix = (
       await page
@@ -872,35 +994,35 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     )?.trim();
     expect(expectedSuffix && /^[0-9a-f]{6}$/i.test(expectedSuffix)).toBe(true);
 
+    // Full-page capture for 03b so Tier-2 digest confirmation input & locked Export rail are fully evidenced
     const s03b = await captureRealScreenshot(
       page,
       "03b-review-desk-cvd-caution-1440.png",
+      { fullPage: true },
     );
     metrics.screenshots.push({
       name: "03b-review-desk-cvd-caution-1440.png",
       path: s03b,
       source: "page-route-rust-fixture",
-      fullPage: false,
+      fullPage: true,
     });
 
     await digestInput.fill("000000");
     await expect(page.getByTestId("sign-execute-btn")).toBeDisabled();
-    await expect(page.getByTestId("copy-unsigned-btn")).toBeDisabled();
     await expect(page.getByTestId("download-unsigned-btn")).toBeDisabled();
 
     await digestInput.fill(expectedSuffix ?? "");
     await expect(page.getByTestId("sign-execute-btn")).toBeEnabled();
-    await expect(page.getByTestId("copy-unsigned-btn")).toBeEnabled();
     await expect(page.getByTestId("download-unsigned-btn")).toBeEnabled();
 
-    await page.getByTestId("copy-unsigned-btn").click();
+    await page.getByTestId("sign-execute-btn").click();
     await expect(page.getByTestId("sealed-confirmation")).toBeVisible();
     expect(cautionExecuteBodies.length).toBe(1);
     expect(cautionExecuteBodies[0]?.digest_confirmation_suffix).toBe(
       (expectedSuffix ?? "").toLowerCase(),
     );
 
-    // 03c: CVD+ Critical HazardSlab (blocks_approval = true, zero glow, zero export inside slab, Unlimited (2²⁵⁶ − 1), /score?step= link)
+    // 03c: CVD+ Critical HazardSlab (blocks_approval = true, unified EIP-55 casing, clean rail termination without disabled export controls)
     await page.unroute("**/api/hpm/**");
     await installFixtureRoutes(page, { reviewKind: "hazard" });
     await page.goto("/", { waitUntil: "domcontentloaded" });
@@ -911,12 +1033,18 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     const hazardSlab = page.getByTestId("hazard-slab");
     await expect(hazardSlab).toBeVisible();
     await expect(page.getByTestId("verdict-mount")).toHaveCount(0);
-    await expect(page.getByTestId("sign-execute-btn")).toBeDisabled();
-    await expect(page.getByTestId("copy-unsigned-btn")).toBeDisabled();
-    await expect(page.getByTestId("download-unsigned-btn")).toBeDisabled();
+    // Item 13: Clean Hazard Sign Rail termination — NO disabled Export/Download buttons or empty dash cert row!
+    await expect(page.getByTestId("sign-execute-btn")).toHaveCount(0);
+    await expect(page.getByTestId("download-unsigned-btn")).toHaveCount(0);
+    await expect(page.getByTestId("certificate-expiry-box")).toHaveCount(0);
+    await expect(page.getByTestId("certificate-ttl-meter")).toHaveCount(0);
+    await expect(page.getByTestId("rail-open-step-link")).toBeVisible();
     expect(await page.locator("[data-glow]").count()).toBe(0);
-    // N-B1 & M-2 & Opus 91->95+: Zero Copy/Export/Sign buttons or dead override inputs inside HazardSlab;
-    // single "Open step in Score" action (no duplicate "Edit strategy to remove step"), hidden TTL meter, whole-number "312 bps"
+    // Unified canonical EIP-55 spender casing across counterfactual, decoded call, and state diff
+    const hazardText = await hazardSlab.innerText();
+    expect(hazardText).toContain("0x8B4e91c7d20a5f63e184c9B2D07a3F56e91c48A2");
+    expect(hazardText).toContain("0x8B4e…48A2");
+    expect(hazardText).not.toContain("0x8b4e…48a2");
     await expect(
       hazardSlab.getByRole("button", { name: /copy|export|download|sign/i }),
     ).toHaveCount(0);
@@ -926,13 +1054,12 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
       hazardSlab.locator('[data-ui-actions="hazard-actions"] a, [data-ui-actions="hazard-actions"] button'),
     ).toHaveCount(1);
     await expect(hazardSlab).not.toContainText(/Edit strategy to remove step/i);
-    await expect(page.getByTestId("certificate-ttl-meter")).toHaveCount(0);
     const hazardMainText = await page.locator("main").innerText();
     expect(hazardMainText).toContain("312 bps");
     expect(hazardMainText).not.toContain("312.0 bps");
     const openStepLink = page.getByTestId("hazard-open-step-link");
     await expect(openStepLink).toBeVisible();
-    await expect(openStepLink).toContainText(/Open step in Score/i);
+    await expect(openStepLink).toContainText(/Open step in Strategy Editor/i);
     const openStepHref = (await openStepLink.getAttribute("href")) ?? "";
     expect(openStepHref).toMatch(/^\/score\?step=/);
 
@@ -957,7 +1084,7 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
       /exit unavailable/i,
     );
 
-    // 10: Authentic Swiss German de-CH 1440
+    // 10: Authentic Swiss German de-CH 1440 (Item 17 polish)
     await page.unroute("**/api/hpm/**");
     await installFixtureRoutes(page, { reviewKind: "clean" });
     await setPreferenceCookies(page, {
@@ -968,11 +1095,16 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     await page.goto("/", { waitUntil: "domcontentloaded" });
     await page.locator('[data-app-ready="true"]').waitFor();
     await waitForStableRender(page);
-    // Verify authentic Swiss German fixes (Opus 5.5 Major #8)
     const deChBody = await page.locator("main").innerText();
-    expect(deChBody).toContain("Unterschriftsreif.");
+    expect(deChBody).toContain("Bereit zum Export.");
+    expect(deChBody).toContain("Unsigniert exportieren");
+    expect(deChBody).toContain("Realisierbarer Erlös");
+    expect(deChBody).toContain("Ausstiegskosten");
+    expect(deChBody).toContain("Base-Block #54’218’400");
+    expect(deChBody).toContain("Prüf-Digest");
     expect(deChBody).toContain("Kopieren");
     expect(deChBody).not.toContain("Senken");
+    expect(deChBody).not.toContain("Nutzlast");
     expect(deChBody).not.toContain("LOCAL REVM");
 
     const s10 = await captureRealScreenshot(
@@ -986,7 +1118,7 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
       fullPage: false,
     });
 
-    // 09: Mobile 390x844 (verify sticky Sign bar shows plan ID + countdown!)
+    // 09: Mobile 390x844 (verify sticky Sign bar + 44px mobile menu touch target!)
     await page.setViewportSize({ width: 390, height: 844 });
     await setPreferenceCookies(page, {
       scheme: "light",
@@ -996,9 +1128,21 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     await page.goto("/", { waitUntil: "domcontentloaded" });
     await page.locator('[data-app-ready="true"]').waitFor();
     await waitForStableRender(page);
+    const mobileMenuBtn = page.getByRole("button", { name: /Toggle navigation menu/i });
+    const menuBox = await mobileMenuBtn.boundingBox();
+    expect(menuBox?.width ?? 0).toBeGreaterThanOrEqual(44);
+    expect(menuBox?.height ?? 0).toBeGreaterThanOrEqual(44);
     const mobileBar = page.getByTestId("mobile-sign-bar");
     await expect(mobileBar).toBeVisible();
     await expect(mobileBar).toContainText(/expires in \d+:\d{2}/i);
+
+    // Astra hold #5: Mobile Joint unwind MUST disclose that export uses certified Solo!
+    await page.getByTestId("unwind-joint-btn").click();
+    await expect(page.getByTestId("mobile-joint-basis-cue")).toContainText(
+      /Joint est\. · exports Solo \(42,630\.50\)/i,
+    );
+    await page.getByTestId("unwind-solo-btn").click();
+    await expect(page.getByTestId("mobile-joint-basis-cue")).toHaveCount(0);
 
     const s09 = await captureRealScreenshot(
       page,
@@ -1050,6 +1194,9 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
       const label = (await railNodesInitial.nth(i).textContent())?.trim() ?? "";
       expect(label.length).toBeGreaterThan(4);
     }
+    // P0-3: Truthful pre-broadcast "Simulated" status, visible legend, inspector text status label
+    await expect(page.getByTestId("rail-map-legend")).toBeVisible();
+    await expect(page.getByTestId("rail-node-inspector")).toContainText(/Simulated/i);
     // Verify Inspector shows real lowered call formatted as structured one-arg-per-line HairlineRows (zero break-all)
     const loweredSection = page.locator(
       '[data-testid="rail-node-inspector"] section[aria-labelledby="rail-lowered-heading"]',
@@ -1092,7 +1239,11 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     await expect(page.getByTestId("dag-async-mode-badge")).toContainText(
       /sequential/i,
     );
+    await expect(page.getByTestId("rail-scheduling-preview")).toContainText(
+      /Scheduling preview/i,
+    );
     await page.getByTestId("async-mode-parallel").click();
+    await expect(page.getByTestId("rail-scheduling-preview")).toHaveCount(0);
 
     const beforeInspector = await page
       .getByTestId("rail-node-inspector")
@@ -1148,11 +1299,23 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     const treegrid = page.getByTestId("strata-treegrid");
     await expect(treegrid).toHaveAttribute("role", "treegrid");
 
-    // Opus 91->95+ polish: maturity flag ("Matures in 27 days") appears ONLY on the Pendle PT layer, zero truncation
+    // P1-7 Strata honesty, keyboard access, units in headers, look-through ↳ prefix, typographic →, untruncated 25DEC2026 & Beefy CLM
     const strataGridText = await treegrid.innerText();
+    expect(strataGridText).toContain("Mark (USDC)");
+    expect(strataGridText).toContain("Yield (USDC)");
+    expect(strataGridText).toContain("25DEC2026");
+    expect(strataGridText).toContain("↳ 42,589.12");
+    expect(strataGridText).toContain("WETH/wstETH");
+    expect(strataGridText).not.toContain("->");
     const maturityMatches = strataGridText.match(/Matures in 27 days/g) ?? [];
     expect(maturityMatches.length).toBe(1);
     expect(strataGridText).not.toMatch(/Matures in 2[….]/);
+    await expect(page.getByTestId("strata-maturity-pill")).toHaveCount(1);
+    // Focusable <button> selects inspector independently of expand/collapse
+    const ptSelectBtn = page.getByTestId("strata-select-strata.pendle_v4_pt");
+    await expect(ptSelectBtn).toBeVisible();
+    await ptSelectBtn.click();
+    await expect(ptSelectBtn).toHaveAttribute("aria-pressed", "true");
 
     const expandedCount = await page
       .locator('[data-testid^="strata-row-"]')
@@ -1207,6 +1370,19 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     await page.goto("/fleet", { waitUntil: "domcontentloaded" });
     await page.locator('[data-app-ready="true"]').waitFor();
     await waitForStableRender(page);
+
+    // P1-10: Real page title, realizable NAV in figure strip, first-viewport virtualized rows!
+    await expect(page.getByRole("heading", { level: 1 })).toContainText(/Portfolio Fleet/i);
+    await expect(page.getByTestId("fleet-fig-realizable")).toContainText("37.82M");
+    const firstGridRowBox = await page
+      .getByTestId("fleet-virtual-list")
+      .locator('[role="row"]')
+      .nth(1)
+      .boundingBox();
+    expect(
+      (firstGridRowBox?.y ?? 9999),
+      "Ledger Wall first data row must appear inside the first 1440x900 viewport",
+    ).toBeLessThan(890);
 
     const s06 = await captureRealScreenshot(
       page,
@@ -1297,14 +1473,40 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     await expect(page.getByTestId("history-response-mismatch")).toHaveCount(0);
     await expect(page.getByTestId("history-attr-mismatch")).toHaveCount(0);
 
-    // Opus 91->95+ polish: "30 / 31" priced checkpoints, "2026-10-19 · unpriced" chart break, consistent 4-decimal lot quantities (11.6000 / 7.1200)
+    // P1-9: Collapsed query summary bar puts Equity Curve inside first viewport, cashflow markers, keyboard selector!
+    await expect(page.getByTestId("history-query-summary")).toBeVisible();
     const historyMainText = await page.locator("main").innerText();
     expect(historyMainText).toContain("30 / 31");
     expect(historyMainText).toContain("2026-10-19 · unpriced");
     expect(historyMainText).toContain("11.6000");
     expect(historyMainText).toContain("7.1200");
+    // Cashflow markers on Value chart (+25k deposit, −10k withdrawal)
+    expect(
+      await page.locator('[data-testid^="history-cashflow-marker-"]').count(),
+    ).toBeGreaterThanOrEqual(2);
+    // Exact shared x-axis alignment between NAV SVG and Exit Gap strip SVG, and exact Window PnL (no ≥ when endpoints priced)
+    expect(historyMainText).toContain("+4,832.00");
+    expect(historyMainText).not.toContain("≥ +4,832.00");
+    const navSvgBox = await page.getByTestId("history-nav-svg").boundingBox();
+    const gapSvgBox = await page.getByTestId("history-gap-strip-svg").boundingBox();
+    expect(navSvgBox).not.toBeNull();
+    expect(gapSvgBox).not.toBeNull();
+    expect(Math.abs((navSvgBox?.x ?? 0) - (gapSvgBox?.x ?? 0))).toBeLessThanOrEqual(0.5);
+    expect(Math.abs((navSvgBox?.width ?? 0) - (gapSvgBox?.width ?? 0))).toBeLessThanOrEqual(0.5);
+    // Keyboard checkpoint selector updates Pinned Checkpoint on ArrowLeft + Enter
+    const pinnedBefore = await page.getByTestId("history-pinned-card").innerText();
+    const selector = page.getByTestId("history-checkpoint-selector");
+    await selector.focus();
+    await page.keyboard.press("ArrowLeft");
+    await page.keyboard.press("Enter");
+    const pinnedAfter = await page.getByTestId("history-pinned-card").innerText();
+    expect(pinnedAfter).not.toBe(pinnedBefore);
+    // Return to final checkpoint and blur focus ring for clean 07/07b captures
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    await selector.evaluate((el) => (el as HTMLElement).blur());
 
-    // 07: Viewport + 07b: Full-page (Attribution Waterfall, Period Bars, Lot Ledger!)
+    // 07: Viewport (NAV chart now visible above the fold!) + 07b: Full-page
     const s07 = await captureRealScreenshot(
       page,
       "07-historical-analytics-1440.png",
@@ -1336,7 +1538,7 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     );
     await page.getByTestId("history-mode-value").click();
 
-    // 07c: Local Reconcile tab screenshot with 2026-09-01..2026-11-28 rows PLUS an unpriced date (2026-10-19) to verify explicit skipped-row surfacing
+    // 07c: Local Reconcile tab screenshot with single-line summary ("3 within tolerance · 2 outside · 1 skipped")
     await page.getByTestId("history-tab-reconcile").click();
     await waitForStableRender(page);
     const reconcileInput = page.locator("textarea").first();
@@ -1355,7 +1557,9 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     }
     await page.evaluate(() => window.scrollTo(0, 0));
     await waitForStableRender(page);
-    await expect(page.locator("main")).toContainText(/within ±25 bps|Reconcil/i);
+    await expect(page.getByTestId("history-reconcile-summary")).toContainText(
+      /3 within tolerance · 2 outside · 1 skipped/i,
+    );
     const skippedBox = page.getByTestId("history-reconcile-skipped");
     await expect(skippedBox).toBeVisible();
     await expect(skippedBox).toContainText("2026-10-19");
@@ -1383,8 +1587,9 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     const jsonDownload = await jsonDownloadPromise;
     expect(jsonDownload.suggestedFilename()).toMatch(/\.json$/);
 
-    // Editing inputs after load -> "Inputs changed — Reconstruct to update" & disables CSV/JSON downloads
-    await costBasisSelect.selectOption("weighted_average");
+    // Re-open query bar to edit inputs -> "Inputs changed — Reconstruct to update" & disables CSV/JSON downloads
+    await page.getByTestId("history-edit-query-btn").click();
+    await page.getByTestId("history-cost-basis-select").selectOption("weighted_average");
     const staleNotice = page.getByTestId("history-stale-notice");
     await expect(staleNotice).toBeVisible();
     await expect(staleNotice).toContainText(
