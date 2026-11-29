@@ -1,0 +1,1122 @@
+//! Clean-room `alloy-sol-types` ABI interfaces matching `contracts/abis/` 1:1.
+//!
+//! Every contract namespace lives in its own module so overloaded Solidity signatures (`deposit`,
+//! `withdraw`, `supply`, `borrow`, `repay`, `redeem`, `Swap`, `PoolCreated`) preserve their exact
+//! canonical 4-byte selectors and 32-byte event `topic0` hashes byte-for-byte.
+//! Zero BUSL-1.1 source code is vendored (`ADR-017`).
+
+/// Standard ERC-20 interface (`contracts/abis/standards/ERC20.json`).
+pub mod erc20 {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// `IERC20.balanceOf(address)`.
+        function balanceOf(address account) external view returns (uint256);
+        /// `IERC20.totalSupply()`.
+        function totalSupply() external view returns (uint256);
+        /// `IERC20.approve(address,uint256)`.
+        function approve(address spender, uint256 value) external returns (bool);
+        /// `IERC20.transfer(address,uint256)`.
+        function transfer(address to, uint256 value) external returns (bool);
+        /// `IERC20.allowance(address,address)`.
+        function allowance(address owner, address spender) external view returns (uint256);
+        /// `IERC20.Transfer(address,address,uint256)`.
+        event Transfer(address indexed from, address indexed to, uint256 value);
+    }
+}
+
+/// Canonical WETH9 interface (`contracts/abis/weth/WETH9.json`).
+pub mod weth {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// `WETH9.deposit()` payable (1:1 ETH -> WETH).
+        function deposit() external payable;
+        /// `WETH9.withdraw(uint256 wad)` (1:1 WETH -> ETH).
+        function withdraw(uint256 wad) external;
+        /// `WETH9.Deposit(address,uint256)`.
+        event Deposit(address indexed dst, uint256 wad);
+        /// `WETH9.Withdrawal(address,uint256)`.
+        event Withdrawal(address indexed src, uint256 wad);
+    }
+}
+
+/// Standard ERC-4626 tokenized vault interface (`contracts/abis/standards/ERC4626.json`).
+pub mod erc4626 {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// `IERC4626.asset()`.
+        function asset() external view returns (address);
+        /// `IERC4626.totalAssets()`.
+        function totalAssets() external view returns (uint256);
+        /// `IERC4626.convertToShares(uint256)`.
+        function convertToShares(uint256 assets) external view returns (uint256);
+        /// `IERC4626.convertToAssets(uint256)`.
+        function convertToAssets(uint256 shares) external view returns (uint256);
+        /// `IERC4626.maxDeposit(address)`.
+        function maxDeposit(address receiver) external view returns (uint256);
+        /// `IERC4626.maxRedeem(address)`.
+        function maxRedeem(address owner) external view returns (uint256);
+        /// `IERC4626.previewDeposit(uint256)`.
+        function previewDeposit(uint256 assets) external view returns (uint256);
+        /// `IERC4626.previewRedeem(uint256)`.
+        function previewRedeem(uint256 shares) external view returns (uint256);
+        /// `IERC4626.deposit(uint256,address)`.
+        function deposit(uint256 assets, address receiver) external returns (uint256 shares);
+        /// `IERC4626.withdraw(uint256,address,address)`.
+        function withdraw(uint256 assets, address receiver, address owner) external returns (uint256 shares);
+        /// `IERC4626.redeem(uint256,address,address)`.
+        function redeem(uint256 shares, address receiver, address owner) external returns (uint256 assets);
+        /// `IERC4626.Deposit(address,address,uint256,uint256)`.
+        event Deposit(address indexed sender, address indexed owner, uint256 assets, uint256 shares);
+        /// `IERC4626.Withdraw(address,address,address,uint256,uint256)`.
+        event Withdraw(
+            address indexed sender,
+            address indexed receiver,
+            address indexed owner,
+            uint256 assets,
+            uint256 shares
+        );
+    }
+}
+
+/// Standard ERC-721 NFT interface (`contracts/abis/standards/ERC721.json`).
+pub mod erc721 {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// `IERC721.balanceOf(address)`.
+        function balanceOf(address owner) external view returns (uint256);
+        /// `IERC721.ownerOf(uint256)`.
+        function ownerOf(uint256 tokenId) external view returns (address);
+        /// `IERC721.Transfer(address,address,uint256)`.
+        event Transfer(address indexed from, address indexed to, uint256 indexed tokenId);
+    }
+}
+
+/// Canonical Multicall3 interface (`contracts/abis/standards/Multicall3.json`).
+pub mod multicall3 {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// `Multicall3.Call3`.
+        #[derive(Debug, PartialEq, Eq)]
+        struct Call3 {
+            address target;
+            bool allowFailure;
+            bytes callData;
+        }
+
+        /// `Multicall3.Result`.
+        #[derive(Debug, PartialEq, Eq)]
+        struct Result3 {
+            bool success;
+            bytes returnData;
+        }
+
+        /// `Multicall3.aggregate3(Call3[])`.
+        function aggregate3(Call3[] calldata calls) external payable returns (Result3[] memory returnData);
+    }
+}
+
+/// Aerodrome & Velodrome Solidly v2 AMM + Gauge + Factory interfaces.
+pub mod solidly_v2 {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// Solidly v2 `Router.Route` hop tuple.
+        #[derive(Debug, PartialEq, Eq)]
+        struct Route {
+            address from;
+            address to;
+            bool stable;
+            address factory;
+        }
+
+        /// `Router.addLiquidity`.
+        function addLiquidity(
+            address tokenA,
+            address tokenB,
+            bool stable,
+            uint256 amountADesired,
+            uint256 amountBDesired,
+            uint256 amountAMin,
+            uint256 amountBMin,
+            address to,
+            uint256 deadline
+        ) external returns (uint256 amountA, uint256 amountB, uint256 liquidity);
+
+        /// `Router.removeLiquidity`.
+        function removeLiquidity(
+            address tokenA,
+            address tokenB,
+            bool stable,
+            uint256 liquidity,
+            uint256 amountAMin,
+            uint256 amountBMin,
+            address to,
+            uint256 deadline
+        ) external returns (uint256 amountA, uint256 amountB);
+
+        /// `Router.swapExactTokensForTokens`.
+        function swapExactTokensForTokens(
+            uint256 amountIn,
+            uint256 amountOutMin,
+            Route[] calldata routes,
+            address to,
+            uint256 deadline
+        ) external returns (uint256[] memory amounts);
+
+        /// `Pool.getReserves()`.
+        function getReserves() external view returns (uint256 reserve0, uint256 reserve1, uint256 blockTimestampLast);
+        /// `Pool.getAmountOut(uint256,address)`.
+        function getAmountOut(uint256 amountIn, address tokenIn) external view returns (uint256);
+        /// `Pool.claimFees()`.
+        function claimFees() external returns (uint256 claimed0, uint256 claimed1);
+        /// `FactoryRegistry.poolFactories()`.
+        function poolFactories() external view returns (address[] memory);
+        /// `PoolFactory.allPoolsLength()`.
+        function allPoolsLength() external view returns (uint256);
+        /// `PoolFactory.getPool(address,address,bool)`.
+        function getPool(address tokenA, address tokenB, bool stable) external view returns (address);
+        /// `Voter.gauges(address)`.
+        function gauges(address pool) external view returns (address);
+
+        /// `Gauge.deposit(uint256)`.
+        function deposit(uint256 amount) external;
+        /// `Gauge.withdraw(uint256)`.
+        function withdraw(uint256 amount) external;
+        /// `Gauge.getReward(address)`.
+        function getReward(address account) external;
+        /// `Gauge.earned(address)`.
+        function earned(address account) external view returns (uint256);
+
+        /// `PoolFactory.PoolCreated`.
+        event PoolCreated(address indexed token0, address indexed token1, bool indexed stable, address pool, uint256);
+        /// `Pool.Sync`.
+        event Sync(uint256 reserve0, uint256 reserve1);
+        /// `Pool.Swap`.
+        event Swap(
+            address indexed sender,
+            address indexed to,
+            uint256 amount0In,
+            uint256 amount1In,
+            uint256 amount0Out,
+            uint256 amount1Out
+        );
+        /// `Gauge.Deposit(address,address,uint256)`.
+        event Deposit(address indexed from, address indexed to, uint256 amount);
+        /// `Gauge.Withdraw(address,uint256)`.
+        event Withdraw(address indexed from, uint256 amount);
+    }
+}
+
+/// Aerodrome & Velodrome Slipstream CL interfaces.
+pub mod solidly_cl {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// Slipstream `CLNonfungiblePositionManager.MintParams` (12 fields: `int24 tickSpacing` + `uint160 sqrtPriceX96`).
+        #[derive(Debug, PartialEq, Eq)]
+        struct MintParams {
+            address token0;
+            address token1;
+            int24 tickSpacing;
+            int24 tickLower;
+            int24 tickUpper;
+            uint256 amount0Desired;
+            uint256 amount1Desired;
+            uint256 amount0Min;
+            uint256 amount1Min;
+            address recipient;
+            uint256 deadline;
+            uint160 sqrtPriceX96;
+        }
+
+        /// Slipstream `DecreaseLiquidityParams`.
+        #[derive(Debug, PartialEq, Eq)]
+        struct DecreaseLiquidityParams {
+            uint256 tokenId;
+            uint128 liquidity;
+            uint256 amount0Min;
+            uint256 amount1Min;
+            uint256 deadline;
+        }
+
+        /// Slipstream `CollectParams`.
+        #[derive(Debug, PartialEq, Eq)]
+        struct CollectParams {
+            uint256 tokenId;
+            address recipient;
+            uint128 amount0Max;
+            uint128 amount1Max;
+        }
+
+        /// Slipstream `CLSwapRouter.ExactInputSingleParams` (`int24 tickSpacing` + `deadline`).
+        #[derive(Debug, PartialEq, Eq)]
+        struct ExactInputSingleParams {
+            address tokenIn;
+            address tokenOut;
+            int24 tickSpacing;
+            address recipient;
+            uint256 deadline;
+            uint256 amountIn;
+            uint256 amountOutMinimum;
+            uint160 sqrtPriceLimitX96;
+        }
+
+        /// `CLNonfungiblePositionManager.mint`.
+        function mint(MintParams calldata params)
+            external
+            payable
+            returns (uint256 tokenId, uint128 liquidity, uint256 amount0, uint256 amount1);
+        /// `CLNonfungiblePositionManager.decreaseLiquidity`.
+        function decreaseLiquidity(DecreaseLiquidityParams calldata params)
+            external
+            payable
+            returns (uint256 amount0, uint256 amount1);
+        /// `CLNonfungiblePositionManager.collect`.
+        function collect(CollectParams calldata params)
+            external
+            payable
+            returns (uint256 amount0, uint256 amount1);
+        /// `CLNonfungiblePositionManager.burn(uint256)`.
+        function burn(uint256 tokenId) external payable;
+        /// `CLNonfungiblePositionManager.positions(uint256)`.
+        function positions(uint256 tokenId)
+            external
+            view
+            returns (
+                uint96 nonce,
+                address operator,
+                address token0,
+                address token1,
+                int24 tickSpacing,
+                int24 tickLower,
+                int24 tickUpper,
+                uint128 liquidity,
+                uint256 feeGrowthInside0LastX128,
+                uint256 feeGrowthInside1LastX128,
+                uint128 tokensOwed0,
+                uint128 tokensOwed1
+            );
+        /// `CLSwapRouter.exactInputSingle`.
+        function exactInputSingle(ExactInputSingleParams calldata params)
+            external
+            payable
+            returns (uint256 amountOut);
+        /// `CLFactory.getPool(address,address,int24)`.
+        function getPool(address tokenA, address tokenB, int24 tickSpacing) external view returns (address);
+        /// `CLFactory.PoolCreated(address,address,int24,address)`.
+        event PoolCreated(address indexed token0, address indexed token1, int24 indexed tickSpacing, address pool);
+    }
+}
+
+/// Aave v2 & v3 Pool / `DataProvider` interfaces.
+pub mod aave_v3 {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// Aave v2 `LendingPool.deposit(address,uint256,address,uint16)`.
+        function deposit(address asset, uint256 amount, address onBehalfOf, uint16 referralCode) external;
+        /// Aave v3 `Pool.supply(address,uint256,address,uint16)`.
+        function supply(address asset, uint256 amount, address onBehalfOf, uint16 referralCode) external;
+        /// Aave v2 & v3 `withdraw(address,uint256,address)`.
+        function withdraw(address asset, uint256 amount, address to) external returns (uint256);
+        /// Aave v2 & v3 `borrow(address,uint256,uint256,uint16,address)`.
+        function borrow(
+            address asset,
+            uint256 amount,
+            uint256 interestRateMode,
+            uint16 referralCode,
+            address onBehalfOf
+        ) external;
+        /// Aave v2 & v3 `repay(address,uint256,uint256,address)`.
+        function repay(
+            address asset,
+            uint256 amount,
+            uint256 interestRateMode,
+            address onBehalfOf
+        ) external returns (uint256);
+        /// Aave v2 & v3 `getUserAccountData(address)`.
+        function getUserAccountData(address user)
+            external
+            view
+            returns (
+                uint256 totalCollateralBase,
+                uint256 totalDebtBase,
+                uint256 availableBorrowsBase,
+                uint256 currentLiquidationThreshold,
+                uint256 ltv,
+                uint256 healthFactor
+            );
+        /// Aave v3 `PoolDataProvider.getUserReserveData(address,address)`.
+        function getUserReserveData(address asset, address user)
+            external
+            view
+            returns (
+                uint256 currentATokenBalance,
+                uint256 currentStableDebt,
+                uint256 currentVariableDebt,
+                uint256 principalStableDebt,
+                uint256 scaledVariableDebt,
+                uint256 stableBorrowRate,
+                uint256 liquidityRate,
+                uint40 stableRateLastUpdated,
+                bool usageAsCollateralEnabled
+            );
+        /// Aave v3 `Pool.getReservesList()`.
+        function getReservesList() external view returns (address[] memory);
+
+        /// Aave v2 `Deposit` event.
+        event Deposit(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint16 indexed referralCode);
+        /// Aave v3 `Supply` event.
+        event Supply(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint16 indexed referralCode);
+        /// Aave v3 `Borrow` event.
+        event Borrow(
+            address indexed reserve,
+            address user,
+            address indexed onBehalfOf,
+            uint256 amount,
+            uint8 interestRateMode,
+            uint256 borrowRate,
+            uint16 indexed referralCode
+        );
+        /// Aave v3 `Withdraw` event.
+        event Withdraw(address indexed reserve, address indexed user, address indexed to, uint256 amount);
+        /// Aave v3 `Repay` event.
+        event Repay(address indexed reserve, address indexed user, address indexed repayer, uint256 amount, bool useATokens);
+    }
+}
+
+/// Aave v4 Liquidity Hub & Spoke interfaces (`contracts/abis/aave/AaveV4{Hub,Spoke}.json`).
+pub mod aave_v4 {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// `Spoke.supply(uint256,uint256,address)`.
+        function supply(uint256 reserveId, uint256 amount, address onBehalfOf)
+            external
+            returns (uint256 shares, uint256 assets);
+        /// `Spoke.withdraw(uint256,uint256,address)`.
+        function withdraw(uint256 reserveId, uint256 amount, address onBehalfOf)
+            external
+            returns (uint256 shares, uint256 assets);
+        /// `Spoke.borrow(uint256,uint256,address)`.
+        function borrow(uint256 reserveId, uint256 amount, address onBehalfOf)
+            external
+            returns (uint256 shares, uint256 assets);
+        /// `Spoke.repay(uint256,uint256,address)`.
+        function repay(uint256 reserveId, uint256 amount, address onBehalfOf)
+            external
+            returns (uint256 shares, uint256 assets);
+        /// `Spoke.getUserAccountData(address)`.
+        function getUserAccountData(address user)
+            external
+            view
+            returns (uint256 riskPremium, uint256 avgCollateralFactor, uint256 healthFactor, uint256 totalCollateralValue, uint256 totalDebtValue, uint256 activeCollateralCount, uint256 borrowedCount);
+        /// `Spoke.getUserPosition(uint256,address)`.
+        function getUserPosition(uint256 reserveId, address user)
+            external
+            view
+            returns (uint120 drawnShares, uint120 premiumShares, int200 premiumOffsetRay, uint120 suppliedShares, uint32 dynamicConfigKey);
+        /// `Spoke.getUserLastRiskPremium(address)`.
+        function getUserLastRiskPremium(address user) external view returns (uint256);
+        /// `Spoke.setUserPositionManager(address,bool)`.
+        function setUserPositionManager(address positionManager, bool approve) external;
+        /// `Hub.getAssetLiquidity(uint256)`.
+        function getAssetLiquidity(uint256 assetId) external view returns (uint256);
+        /// `Hub.getSpokeDrawnShares(uint256,address)`.
+        function getSpokeDrawnShares(uint256 assetId, address spoke) external view returns (uint256);
+        /// `Hub.getAddedShares(uint256)`.
+        function getAddedShares(uint256 assetId) external view returns (uint256);
+
+        /// `Spoke.Supply(uint256,address,address,uint256,uint256)`.
+        event Supply(uint256 indexed reserveId, address indexed caller, address indexed user, uint256 suppliedShares, uint256 suppliedAmount);
+        /// `Spoke.Borrow(uint256,address,address,uint256,uint256)`.
+        event Borrow(uint256 indexed reserveId, address indexed caller, address indexed user, uint256 drawnShares, uint256 drawnAmount);
+        /// `Spoke.Withdraw(uint256,address,address,uint256,uint256)`.
+        event Withdraw(uint256 indexed reserveId, address indexed caller, address indexed user, uint256 withdrawnShares, uint256 withdrawnAmount);
+    }
+}
+
+/// Moonwell Compound-v2 Comptroller, mToken, and `MultiRewardDistributor` interfaces.
+pub mod moonwell {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// `Comptroller.enterMarkets(address[])`.
+        function enterMarkets(address[] calldata mTokens) external returns (uint256[] memory);
+        /// `Comptroller.getAccountLiquidity(address)`.
+        function getAccountLiquidity(address account) external view returns (uint256 err, uint256 liquidity, uint256 shortfall);
+        /// `Comptroller.claimReward(address)`.
+        function claimReward(address holder) external;
+        /// `MErc20Delegator.mint(uint256)`.
+        function mint(uint256 mintAmount) external returns (uint256);
+        /// `MErc20Delegator.redeem(uint256)`.
+        function redeem(uint256 redeemTokens) external returns (uint256);
+        /// `MErc20Delegator.redeemUnderlying(uint256)`.
+        function redeemUnderlying(uint256 redeemAmount) external returns (uint256);
+        /// `MErc20Delegator.borrow(uint256)`.
+        function borrow(uint256 borrowAmount) external returns (uint256);
+        /// `MErc20Delegator.repayBorrow(uint256)`.
+        function repayBorrow(uint256 repayAmount) external returns (uint256);
+        /// `MErc20Delegator.exchangeRateStored()`.
+        function exchangeRateStored() external view returns (uint256);
+        /// `MErc20Delegator.borrowBalanceStored(address)`.
+        function borrowBalanceStored(address account) external view returns (uint256);
+        /// `MultiRewardDistributor.getOutstandingRewardsForUser(address)`.
+        function getOutstandingRewardsForUser(address user) external view returns (bytes memory);
+
+        /// `MErc20Delegator.Mint`.
+        event Mint(address minter, uint256 mintAmount, uint256 mintTokens);
+        /// `MErc20Delegator.Borrow`.
+        event Borrow(address borrower, uint256 borrowAmount, uint256 accountBorrows, uint256 totalBorrows);
+        /// `MErc20Delegator.RepayBorrow`.
+        event RepayBorrow(address payer, address borrower, uint256 repayAmount, uint256 accountBorrows, uint256 totalBorrows);
+    }
+}
+
+/// Beefy `VaultV7` interface (`contracts/abis/beefy/BeefyVaultV7.json`).
+pub mod beefy_v7 {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// `BeefyVaultV7.deposit(uint256)`.
+        function deposit(uint256 amount) external;
+        /// `BeefyVaultV7.depositAll()`.
+        function depositAll() external;
+        /// `BeefyVaultV7.withdraw(uint256)`.
+        function withdraw(uint256 shares) external;
+        /// `BeefyVaultV7.withdrawAll()`.
+        function withdrawAll() external;
+        /// `BeefyVaultV7.getPricePerFullShare()`.
+        function getPricePerFullShare() external view returns (uint256);
+    }
+}
+
+/// Beefy CLM (`BeefyVaultConcLiq`) interface (`contracts/abis/beefy/BeefyVaultConcLiq.json`).
+pub mod beefy_clm {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// `BeefyVaultConcLiq.deposit(uint256,uint256,uint256)`.
+        function deposit(uint256 amount0, uint256 amount1, uint256 minShares) external;
+        /// `BeefyVaultConcLiq.withdraw(uint256,uint256,uint256)`.
+        function withdraw(uint256 shares, uint256 minAmount0, uint256 minAmount1) external;
+        /// `BeefyVaultConcLiq.previewDeposit(uint256,uint256)`.
+        function previewDeposit(uint256 amount0, uint256 amount1)
+            external
+            view
+            returns (uint256 shares, uint256 used0, uint256 used1, uint256 fee0, uint256 fee1);
+        /// `BeefyVaultConcLiq.previewWithdraw(uint256)`.
+        function previewWithdraw(uint256 shares) external view returns (uint256 amount0, uint256 amount1);
+        /// `BeefyVaultConcLiq.Deposit`.
+        event Deposit(address indexed user, uint256 shares, uint256 amount0, uint256 amount1, uint256 fee0, uint256 fee1);
+        /// `BeefyVaultConcLiq.Withdraw`.
+        event Withdraw(address indexed user, uint256 shares, uint256 amount0, uint256 amount1);
+    }
+}
+
+/// Pendle v3/v4 Router Diamond, Market, SY, PT, and YT interfaces.
+pub mod pendle {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// `PendleRouterV4.ApproxParams` bracket for logit AMM inversion.
+        #[derive(Debug, PartialEq, Eq)]
+        struct ApproxParams {
+            uint256 guessMin;
+            uint256 guessMax;
+            uint256 guessOffchain;
+            uint256 maxIteration;
+            uint256 eps;
+        }
+
+        /// `PendleRouterV4.SwapData`.
+        #[derive(Debug, PartialEq, Eq)]
+        struct SwapData {
+            uint8 swapType;
+            address extRouter;
+            bytes extCalldata;
+            bool needScale;
+        }
+
+        /// `PendleRouterV4.TokenInput`.
+        #[derive(Debug, PartialEq, Eq)]
+        struct TokenInput {
+            address tokenIn;
+            uint256 netTokenIn;
+            address tokenMintSy;
+            address pendleSwap;
+            SwapData swapData;
+        }
+
+        /// `PendleRouterV4.TokenOutput`.
+        #[derive(Debug, PartialEq, Eq)]
+        struct TokenOutput {
+            address tokenOut;
+            uint256 minTokenOut;
+            address tokenRedeemSy;
+            address pendleSwap;
+            SwapData swapData;
+        }
+
+        /// `PendleRouterV4.swapExactSyForPtSimple`.
+        function swapExactSyForPtSimple(
+            address receiver,
+            address market,
+            uint256 exactSyIn,
+            uint256 minPtOut
+        ) external returns (uint256 netPtOut, uint256 netSyFee);
+
+        /// `PendleRouterV4.addLiquidityDualSyAndPt`.
+        function addLiquidityDualSyAndPt(
+            address receiver,
+            address market,
+            uint256 netSyDesired,
+            uint256 netPtDesired,
+            uint256 minLpOut
+        ) external returns (uint256 netLpOut, uint256 netSyUsed, uint256 netPtUsed);
+
+        /// `PendleRouterV4.removeLiquidityDualSyAndPt`.
+        function removeLiquidityDualSyAndPt(
+            address receiver,
+            address market,
+            uint256 netLpToRemove,
+            uint256 minSyOut,
+            uint256 minPtOut
+        ) external returns (uint256 netSyOut, uint256 netPtOut);
+
+        /// `PendleRouterV4.mintPyFromSy`.
+        function mintPyFromSy(
+            address receiver,
+            address yt,
+            uint256 netSyIn,
+            uint256 minPyOut
+        ) external returns (uint256 netPyOut);
+
+        /// `PendleRouterV4.redeemPyToSy`.
+        function redeemPyToSy(
+            address receiver,
+            address yt,
+            uint256 netPyIn,
+            uint256 minSyOut
+        ) external returns (uint256 netSyOut);
+
+        /// `PendleRouterV4.mintPyFromToken`.
+        function mintPyFromToken(
+            address receiver,
+            address yt,
+            uint256 minPyOut,
+            TokenInput calldata input
+        ) external payable returns (uint256 netPyOut, uint256 netSyInterm);
+
+        /// `PendleRouterV4.redeemPyToToken`.
+        function redeemPyToToken(
+            address receiver,
+            address yt,
+            uint256 netPyIn,
+            TokenOutput calldata output
+        ) external returns (uint256 netTokenOut, uint256 netSyInterm);
+
+        /// `PendleRouterV4.redeemDueInterestAndRewards`.
+        function redeemDueInterestAndRewards(
+            address user,
+            address[] calldata sys,
+            address[] calldata yts,
+            address[] calldata markets
+        ) external;
+
+        /// `PendleMarketV3.readState(address)`.
+        function readState(address router) external view returns (bytes memory);
+        /// `PendleMarketV3.readTokens()`.
+        function readTokens() external view returns (address sy, address pt, address yt);
+        /// `PendleMarketV3.expiry()`.
+        function expiry() external view returns (uint256);
+        /// `PendleStandardizedYield.exchangeRate()`.
+        function exchangeRate() external view returns (uint256);
+
+        /// `PendleMarketFactoryV3.CreateNewMarket`.
+        event CreateNewMarket(address indexed market, address indexed pt, int256 scalarRoot, int256 initialAnchor, uint256 lnFeeRateRoot);
+        /// `PendleMarketV3.Swap`.
+        event Swap(address indexed caller, address indexed receiver, int256 netPtOut, int256 netSyOut, uint256 netSyFee, uint256 netSyToReserve);
+        /// `PendleRouterV4.MintPyFromSy`.
+        event MintPyFromSy(address indexed caller, address indexed receiver, address indexed yt, uint256 netSyIn, uint256 netPyOut);
+    }
+}
+
+/// Spectra v2 `PrincipalToken`, Registry, and Router interfaces.
+pub mod spectra {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// `SpectraPrincipalToken.depositIBT(uint256,address,address)`.
+        function depositIBT(uint256 ibts, address ptReceiver, address ytReceiver) external returns (uint256 shares);
+        /// `SpectraPrincipalToken.deposit(uint256,address,address)`.
+        function deposit(uint256 assets, address ptReceiver, address ytReceiver) external returns (uint256 shares);
+        /// `SpectraPrincipalToken.redeem(uint256,address,address)`.
+        function redeem(uint256 shares, address receiver, address owner) external returns (uint256 assets);
+        /// `SpectraPrincipalToken.redeemForIBT(uint256,address,address)`.
+        function redeemForIBT(uint256 shares, address receiver, address owner) external returns (uint256 ibts);
+        /// `SpectraPrincipalToken.claimYield(address,uint256)`.
+        function claimYield(address receiver, uint256 minAssets) external returns (uint256 assets);
+        /// `SpectraPrincipalToken.claimYieldInIBT(address,uint256)`.
+        function claimYieldInIBT(address receiver, uint256 minIBTs) external returns (uint256 ibts);
+        /// `SpectraPrincipalToken.maturity()`.
+        function maturity() external view returns (uint256);
+        /// `SpectraPrincipalToken.getIBTRate()`.
+        function getIBTRate() external view returns (uint256);
+        /// `SpectraPrincipalToken.convertToPrincipal(uint256)`.
+        function convertToPrincipal(uint256 assets) external view returns (uint256);
+        /// `SpectraPrincipalToken.convertToUnderlying(uint256)`.
+        function convertToUnderlying(uint256 principal) external view returns (uint256);
+        /// `SpectraRegistry.pTCount()`.
+        function pTCount() external view returns (uint256);
+        /// `SpectraRegistry.getPTAt(uint256)`.
+        function getPTAt(uint256 index) external view returns (address);
+        /// `SpectraRouter.execute(bytes,bytes[],uint256)`.
+        function execute(bytes calldata commands, bytes[] calldata inputs, uint256 deadline) external payable;
+        /// `SpectraPrincipalToken.Mint`.
+        event Mint(address indexed from, address indexed to, uint256 amount);
+    }
+}
+
+/// Makina Machine / Depositor / Redeemer / Caliber interfaces (`ADR-017`).
+pub mod makina {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// `Machine.deposit` & `Depositor.deposit`.
+        function deposit(uint256 assets, address receiver, uint256 minShares, bytes32 referralCode)
+            external
+            returns (uint256 shares);
+        /// `Machine.redeem(uint256,address,uint256)`.
+        function redeem(uint256 shares, address receiver, uint256 minAssets) external returns (uint256 assets);
+        /// `Machine.convertToAssets(uint256)`.
+        function convertToAssets(uint256 shares) external view returns (uint256);
+        /// `Machine.convertToShares(uint256)`.
+        function convertToShares(uint256 assets) external view returns (uint256);
+        /// `Machine.lastTotalAum()`.
+        function lastTotalAum() external view returns (uint256);
+        /// `Machine.shareToken()`.
+        function shareToken() external view returns (address);
+        /// `Machine.hubCaliber()`.
+        function hubCaliber() external view returns (address);
+        /// `Redeemer.requestRedeem(uint256,address,uint256)`.
+        function requestRedeem(uint256 shares, address receiver, uint256 minAssets) external returns (uint256 requestId);
+        /// `Redeemer.claimAssets(uint256)`.
+        function claimAssets(uint256 requestId) external returns (uint256 assets);
+        /// `Redeemer.getClaimableAssets(uint256)`.
+        function getClaimableAssets(uint256 requestId) external view returns (uint256);
+        /// `Caliber.getNetAum()`.
+        function getNetAum() external view returns (uint256);
+        /// `Caliber.allowedInstrRoot()`.
+        function allowedInstrRoot() external view returns (bytes32);
+        /// `Machine.Deposit`.
+        event Deposit(address indexed sender, address indexed owner, uint256 assets, uint256 shares, bytes32 referralCode);
+    }
+}
+
+/// Makina `SecurityModule` interface (`contracts/abis/makina/SecurityModule.json`).
+pub mod makina_sm {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// `SecurityModule.lock(uint256,address,uint256)`.
+        function lock(uint256 shares, address receiver, uint256 minOut) external returns (uint256 smShares);
+        /// `SecurityModule.startCooldown(uint256,address)`.
+        function startCooldown(uint256 shares, address receiver) external returns (uint256 receiptId);
+        /// `SecurityModule.redeem(uint256,uint256)`.
+        function redeem(uint256 receiptId, uint256 minAssets) external returns (uint256 assets);
+        /// `SecurityModule.cooldownDuration()`.
+        function cooldownDuration() external view returns (uint256);
+        /// `SecurityModule.maxSlashableBps()`.
+        function maxSlashableBps() external view returns (uint256);
+        /// `SecurityModule.convertToAssets(uint256)`.
+        function convertToAssets(uint256 shares) external view returns (uint256);
+    }
+}
+
+/// Uniswap v2 Router02, Factory, and Pair interfaces.
+pub mod uniswap_v2 {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// `UniswapV2Router02.swapExactTokensForTokens`.
+        function swapExactTokensForTokens(
+            uint256 amountIn,
+            uint256 amountOutMin,
+            address[] calldata path,
+            address to,
+            uint256 deadline
+        ) external returns (uint256[] memory amounts);
+        /// `UniswapV2Router02.addLiquidity`.
+        function addLiquidity(
+            address tokenA,
+            address tokenB,
+            uint256 amountADesired,
+            uint256 amountBDesired,
+            uint256 amountAMin,
+            uint256 amountBMin,
+            address to,
+            uint256 deadline
+        ) external returns (uint256 amountA, uint256 amountB, uint256 liquidity);
+        /// `UniswapV2Router02.removeLiquidity`.
+        function removeLiquidity(
+            address tokenA,
+            address tokenB,
+            uint256 liquidity,
+            uint256 amountAMin,
+            uint256 amountBMin,
+            address to,
+            uint256 deadline
+        ) external returns (uint256 amountA, uint256 amountB);
+        /// `UniswapV2Pair.getReserves()`.
+        function getReserves() external view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast);
+        /// `UniswapV2Factory.PairCreated`.
+        event PairCreated(address indexed token0, address indexed token1, address pair, uint256);
+        /// `UniswapV2Pair.Sync`.
+        event Sync(uint112 reserve0, uint112 reserve1);
+        /// `UniswapV2Pair.Swap`.
+        event Swap(
+            address indexed sender,
+            uint256 amount0In,
+            uint256 amount1In,
+            uint256 amount0Out,
+            uint256 amount1Out,
+            address indexed to
+        );
+    }
+}
+
+/// Uniswap v3 Factory, Pool, `SwapRouter02`, and NFPM interfaces.
+pub mod uniswap_v3 {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// `UniswapV3SwapRouter02.ExactInputSingleParams` (`uint24 fee`, no `deadline`).
+        #[derive(Debug, PartialEq, Eq)]
+        struct ExactInputSingleParams {
+            address tokenIn;
+            address tokenOut;
+            uint24 fee;
+            address recipient;
+            uint256 amountIn;
+            uint256 amountOutMinimum;
+            uint160 sqrtPriceLimitX96;
+        }
+
+        /// `UniswapV3NFPM.MintParams` (11 fields, `uint24 fee`).
+        #[derive(Debug, PartialEq, Eq)]
+        struct MintParams {
+            address token0;
+            address token1;
+            uint24 fee;
+            int24 tickLower;
+            int24 tickUpper;
+            uint256 amount0Desired;
+            uint256 amount1Desired;
+            uint256 amount0Min;
+            uint256 amount1Min;
+            address recipient;
+            uint256 deadline;
+        }
+
+        /// `UniswapV3NFPM.DecreaseLiquidityParams`.
+        #[derive(Debug, PartialEq, Eq)]
+        struct DecreaseLiquidityParams {
+            uint256 tokenId;
+            uint128 liquidity;
+            uint256 amount0Min;
+            uint256 amount1Min;
+            uint256 deadline;
+        }
+
+        /// `UniswapV3NFPM.CollectParams`.
+        #[derive(Debug, PartialEq, Eq)]
+        struct CollectParams {
+            uint256 tokenId;
+            address recipient;
+            uint128 amount0Max;
+            uint128 amount1Max;
+        }
+
+        /// `UniswapV3SwapRouter02.exactInputSingle`.
+        function exactInputSingle(ExactInputSingleParams calldata params)
+            external
+            payable
+            returns (uint256 amountOut);
+        /// `UniswapV3NFPM.mint`.
+        function mint(MintParams calldata params)
+            external
+            payable
+            returns (uint256 tokenId, uint128 liquidity, uint256 amount0, uint256 amount1);
+        /// `UniswapV3NFPM.decreaseLiquidity`.
+        function decreaseLiquidity(DecreaseLiquidityParams calldata params)
+            external
+            payable
+            returns (uint256 amount0, uint256 amount1);
+        /// `UniswapV3NFPM.collect`.
+        function collect(CollectParams calldata params)
+            external
+            payable
+            returns (uint256 amount0, uint256 amount1);
+        /// `UniswapV3NFPM.burn(uint256)`.
+        function burn(uint256 tokenId) external payable;
+        /// `UniswapV3NFPM.positions(uint256)`.
+        function positions(uint256 tokenId)
+            external
+            view
+            returns (
+                uint96 nonce,
+                address operator,
+                address token0,
+                address token1,
+                uint24 fee,
+                int24 tickLower,
+                int24 tickUpper,
+                uint128 liquidity,
+                uint256 feeGrowthInside0LastX128,
+                uint256 feeGrowthInside1LastX128,
+                uint128 tokensOwed0,
+                uint128 tokensOwed1
+            );
+        /// `UniswapV3Pool.slot0()`.
+        function slot0()
+            external
+            view
+            returns (
+                uint160 sqrtPriceX96,
+                int24 tick,
+                uint16 observationIndex,
+                uint16 observationCardinality,
+                uint16 observationCardinalityNext,
+                uint8 feeProtocol,
+                bool unlocked
+            );
+        /// `UniswapV3Factory.PoolCreated`.
+        event PoolCreated(address indexed token0, address indexed token1, uint24 indexed fee, int24 tickSpacing, address pool);
+        /// `UniswapV3Pool.Swap`.
+        event Swap(
+            address indexed sender,
+            address indexed recipient,
+            int256 amount0,
+            int256 amount1,
+            uint160 sqrtPriceX96,
+            uint128 liquidity,
+            int24 tick
+        );
+    }
+}
+
+/// Uniswap v4 `PoolManager`, `StateView`, and `PositionManager` interfaces.
+pub mod uniswap_v4 {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// Uniswap v4 `PoolKey` (`PoolId = keccak256(abi.encode(PoolKey))`).
+        #[derive(Debug, PartialEq, Eq)]
+        struct PoolKey {
+            address currency0;
+            address currency1;
+            uint24 fee;
+            int24 tickSpacing;
+            address hooks;
+        }
+
+        /// Uniswap v4 `SwapParams`.
+        #[derive(Debug, PartialEq, Eq)]
+        struct SwapParams {
+            bool zeroForOne;
+            int256 amountSpecified;
+            uint160 sqrtPriceLimitX96;
+        }
+
+        /// `PoolManager.swap`.
+        function swap(PoolKey calldata key, SwapParams calldata params, bytes calldata hookData)
+            external
+            returns (int256 delta);
+        /// `PoolManager.extsload(bytes32)`.
+        function extsload(bytes32 slot) external view returns (bytes32 value);
+        /// `StateView.getSlot0(bytes32)`.
+        function getSlot0(bytes32 poolId)
+            external
+            view
+            returns (uint160 sqrtPriceX96, int24 tick, uint24 protocolFee, uint24 lpFee);
+        /// `StateView.getLiquidity(bytes32)`.
+        function getLiquidity(bytes32 poolId) external view returns (uint128 liquidity);
+        /// `StateView.getTickBitmap(bytes32,int16)`.
+        function getTickBitmap(bytes32 poolId, int16 tick) external view returns (uint256 tickBitmap);
+        /// `StateView.getTickInfo(bytes32,int24)`.
+        function getTickInfo(bytes32 poolId, int24 tick)
+            external
+            view
+            returns (
+                uint128 liquidityGross,
+                int128 liquidityNet,
+                uint256 feeGrowthOutside0X128,
+                uint256 feeGrowthOutside1X128
+            );
+        /// `PositionManager.getPoolAndPositionInfo(uint256)`.
+        function getPoolAndPositionInfo(uint256 tokenId)
+            external
+            view
+            returns (PoolKey memory poolKey, uint256 info);
+        /// `PositionManager.modifyLiquidities(bytes,uint256)`.
+        function modifyLiquidities(bytes calldata unlockData, uint256 deadline) external payable;
+
+        /// `PoolManager.Initialize`.
+        event Initialize(
+            bytes32 indexed id,
+            address indexed currency0,
+            address indexed currency1,
+            uint24 fee,
+            int24 tickSpacing,
+            address hooks,
+            uint160 sqrtPriceX96,
+            int24 tick
+        );
+        /// `PoolManager.Swap`.
+        event Swap(
+            bytes32 indexed id,
+            address indexed sender,
+            int128 amount0,
+            int128 amount1,
+            uint160 sqrtPriceX96,
+            uint128 liquidity,
+            int24 tick,
+            uint24 fee
+        );
+        /// `PoolManager.ModifyLiquidity`.
+        event ModifyLiquidity(
+            bytes32 indexed id,
+            address indexed sender,
+            int24 tickLower,
+            int24 tickUpper,
+            int256 liquidityDelta,
+            bytes32 salt
+        );
+    }
+}
+
+/// Tier-2 production protocol interfaces (Curve StableSwap-NG, Balancer v3, Morpho Blue, Lido wstETH).
+pub mod tier2 {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// Curve StableSwap-NG `exchange(int128,int128,uint256,uint256,address)`.
+        function exchange(int128 i, int128 j, uint256 dx, uint256 minDy, address receiver)
+            external
+            returns (uint256);
+        /// Curve StableSwap-NG `get_dy(int128,int128,uint256)`.
+        function get_dy(int128 i, int128 j, uint256 dx) external view returns (uint256);
+        /// Curve StableSwap-NG `get_virtual_price()`.
+        function get_virtual_price() external view returns (uint256);
+        /// Curve StableSwap-NG `TokenExchange`.
+        event TokenExchange(
+            address indexed buyer,
+            int128 sold_id,
+            uint256 tokens_sold,
+            int128 bought_id,
+            uint256 tokens_bought
+        );
+        /// Curve StableSwap-NG Factory `PlainPoolDeployed`.
+        event PlainPoolDeployed(address[] coins, uint256 A, uint256 fee, address deployer);
+
+        /// Balancer v3 `VaultSwapParams`.
+        #[derive(Debug, PartialEq, Eq)]
+        struct VaultSwapParams {
+            uint8 kind;
+            address pool;
+            address tokenIn;
+            address tokenOut;
+            uint256 amountGivenRaw;
+            uint256 limitRaw;
+            bytes userData;
+        }
+        /// Balancer v3 `Vault.swap(VaultSwapParams)`.
+        function swap(VaultSwapParams calldata params)
+            external
+            returns (uint256 amountCalculatedRaw, uint256 amountInRaw, uint256 amountOutRaw);
+        /// Balancer v3 `Vault.Swap`.
+        event Swap(
+            address indexed pool,
+            address indexed tokenIn,
+            address indexed tokenOut,
+            uint256 amountIn,
+            uint256 amountOut,
+            uint256 swapFeePercentage,
+            uint256 swapFeeAmount
+        );
+
+        /// Morpho Blue `MarketParams`.
+        #[derive(Debug, PartialEq, Eq)]
+        struct MarketParams {
+            address loanToken;
+            address collateralToken;
+            address oracle;
+            address irm;
+            uint256 lltv;
+        }
+        /// Morpho Blue `supply`.
+        function supply(
+            MarketParams calldata marketParams,
+            uint256 assets,
+            uint256 shares,
+            address onBehalf,
+            bytes calldata data
+        ) external returns (uint256 assetsSupplied, uint256 sharesSupplied);
+        /// Morpho Blue `withdraw`.
+        function withdraw(
+            MarketParams calldata marketParams,
+            uint256 assets,
+            uint256 shares,
+            address onBehalf,
+            address receiver
+        ) external returns (uint256 assetsWithdrawn, uint256 sharesWithdrawn);
+        /// Morpho Blue `borrow`.
+        function borrow(
+            MarketParams calldata marketParams,
+            uint256 assets,
+            uint256 shares,
+            address onBehalf,
+            address receiver
+        ) external returns (uint256 assetsBorrowed, uint256 sharesBorrowed);
+        /// Morpho Blue `repay`.
+        function repay(
+            MarketParams calldata marketParams,
+            uint256 assets,
+            uint256 shares,
+            address onBehalf,
+            bytes calldata data
+        ) external returns (uint256 assetsRepaid, uint256 sharesRepaid);
+        /// Morpho Blue `position(bytes32,address)`.
+        function position(bytes32 id, address user)
+            external
+            view
+            returns (uint256 supplyShares, uint128 borrowShares, uint128 collateral);
+        /// Morpho Blue `market(bytes32)`.
+        function market(bytes32 id)
+            external
+            view
+            returns (
+                uint128 totalSupplyAssets,
+                uint128 totalSupplyShares,
+                uint128 totalBorrowAssets,
+                uint128 totalBorrowShares,
+                uint128 lastUpdate,
+                uint128 fee
+            );
+
+        /// Lido `wstETH.wrap(uint256)`.
+        function wrap(uint256 stETHAmount) external returns (uint256);
+        /// Lido `wstETH.unwrap(uint256)`.
+        function unwrap(uint256 wstETHAmount) external returns (uint256);
+        /// Lido `wstETH.stEthPerToken()`.
+        function stEthPerToken() external view returns (uint256);
+        /// Lido `wstETH.getStETHByWstETH(uint256)`.
+        function getStETHByWstETH(uint256 wstETHAmount) external view returns (uint256);
+    }
+}
