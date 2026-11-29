@@ -9,7 +9,7 @@ use hpm_domain::{AssetId, BlockRef, Chain};
 use hpm_pool_state::{
     AddressBytes, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag,
     PoolLocator, PoolSnapshot, PoolSnapshotHeader, RangeU32, SolidlyCurveKind, SubgraphFilterFlags,
-    TokenFlags, TokenId, TokenMeta, U256Bytes,
+    TickWordCoverage, TokenFlags, TokenId, TokenMeta, U256Bytes,
 };
 use hpm_routing::{
     ConvexRouter, GasContext, ProtocolMask, RouteRequest, RoutingScratchpad, TokenDemand,
@@ -298,6 +298,9 @@ fn build_10k_pool_benchmark_snapshot() -> Option<(PoolSnapshot, BlockRef)> {
     snap.uni_v3.fee_ppm.push(500);
     snap.uni_v3.tick_spacing.push(10);
     snap.uni_v3.tick_page_range.push(range);
+    snap.uni_v3
+        .hydrated_word_bounds
+        .push(TickWordCoverage::inclusive(-80, -73));
 
     Some((snap, block_ref))
 }

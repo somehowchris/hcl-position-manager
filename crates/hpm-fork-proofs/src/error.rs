@@ -45,7 +45,7 @@ pub enum ForkProofError {
     },
     /// `hpm-runtime` orchestration error.
     #[error("runtime orchestration failed: {0}")]
-    Runtime(#[from] RuntimeError),
+    Runtime(#[from] Box<RuntimeError>),
     /// `hpm-exec` signing, safety gate, journaling, or broadcast error.
     #[error("execution error: {0}")]
     Exec(#[from] ExecError),
@@ -61,4 +61,10 @@ pub enum ForkProofError {
     /// `hpm-domain` validation error.
     #[error("domain error: {0}")]
     Domain(#[from] DomainError),
+}
+
+impl From<RuntimeError> for ForkProofError {
+    fn from(err: RuntimeError) -> Self {
+        Self::Runtime(Box::new(err))
+    }
 }

@@ -23,7 +23,6 @@ pub use runtime::{
     ExternalQuoteCompareRequest, HpmRuntime, LowerAndSimulateOutput, LowerAndSimulateRequest,
     PlanAndRouteOutput, PlanAndRouteRequest, PlanInput, PostAsyncReapproval,
     PostAsyncResimAndApproval, SagaAdvanceOutcome, SimulationContextInput, WalletAnalyticsBundle,
-    convert_boundary_envelopes,
 };
 
 /// Canonical schema version exposed by the runtime orchestrator.

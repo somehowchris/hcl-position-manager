@@ -64,8 +64,10 @@ pub use inspector::{
 pub use pipeline::{
     AssetBasePrice, CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, ContractVerificationSpec,
     MAINNET_USDT_ADDRESS, PostConditionEnforcement, ProtocolHealthProbe, RegistryEnforcement,
-    SimulationOutput, SimulationRequest, Simulator, TrackedAllowanceQuery, TrackedBalanceQuery,
+    SimulationOutcomeEvidence, SimulationOutput, SimulationRequest, Simulator,
+    TrackedAllowanceQuery, TrackedBalanceQuery, compute_simulation_report_digest,
     default_void_return_erc20_allowlist, runtime_codehash, verify_certificate_against_bundle,
+    verify_report_matches_certificate,
 };
 
 /// Canonical schema version for simulation reports.

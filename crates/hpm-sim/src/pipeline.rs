@@ -437,12 +437,44 @@ pub struct SimulationRequest<'a> {
     pub max_call_frames: usize,
 }
 
-/// Rich simulation output combining the canonical [`SimulationReport`] DTO with local inspection
-/// artifacts (call frames, EIP-2930 access list, and live contract verification receipts).
+/// Sealed cryptographic witness pairing a [`SimulationReport`]'s live `token_deltas`,
+/// `approval_deltas`, gas breakdown, and `risk_alerts` directly to its [`SimulationCertificate`]
+/// (`R2-B2` / `FC-01` / `FC-07`).
+///
+/// Fields are private to `hpm-sim` so callers cannot forge an unsimulated report against an
+/// existing certificate; [`verify_report_matches_certificate`] live-recomputes `report_digest`
+/// from `report` and checks that `combine(context_digest, report_digest)` equals
+/// `certificate.simulation_outcome_digest` and reproduces `certificate.approval_digest`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SimulationOutcomeEvidence {
+    context_digest: B256,
+    report_digest: B256,
+}
+
+impl SimulationOutcomeEvidence {
+    /// Returns the committed simulation context leaf digest (`execution_id`, `block_mode`,
+    /// `prevrandao`, concrete calls, and pre-state verification receipts).
+    #[must_use]
+    pub const fn context_digest(&self) -> B256 {
+        self.context_digest
+    }
+
+    /// Returns the committed [`SimulationReport`] leaf digest (`token_deltas`, `approval_deltas`,
+    /// gas breakdown, and `risk_alerts`).
+    #[must_use]
+    pub const fn report_digest(&self) -> B256 {
+        self.report_digest
+    }
+}
+
+/// Rich simulation output pairing [`SimulationReport`] with local inspection artifacts and
+/// cryptographic outcome evidence.
 #[derive(Clone, Debug)]
 pub struct SimulationOutput {
     /// Canonical JSON-serializable [`SimulationReport`] DTO (`SPEC-03 §3.3`).
     pub report: SimulationReport,
+    /// Sealed cryptographic witness authenticating `report`'s live deltas against its certificate.
+    pub outcome_evidence: SimulationOutcomeEvidence,
     /// Captured internal call frames across all transactions in the bundle.
     pub call_frames: Vec<CallFrame>,
     /// EIP-2930 access list recorded by `revm_inspectors::access_list::AccessListInspector`.
@@ -1026,7 +1058,7 @@ fn assemble_simulation_output(
         &multicall3_failures,
         ctx.req.registry,
     );
-    let report = finalize_simulation_report(
+    let (report, outcome_evidence) = finalize_simulation_report(
         ctx,
         &executed,
         &verification_receipts,
@@ -1041,6 +1073,7 @@ fn assemble_simulation_output(
 
     Ok(SimulationOutput {
         report,
+        outcome_evidence,
         call_frames: executed.call_frames,
         access_list: executed.access_list,
         verification_receipts,
@@ -1060,7 +1093,7 @@ fn finalize_simulation_report(
     executed: &ExecutedBundle,
     verification_receipts: &[LiveVerificationReceipt],
     parts: ReportPayloadParts,
-) -> SimulationReport {
+) -> (SimulationReport, SimulationOutcomeEvidence) {
     let effective_outcome = parts.econ.effective_outcome;
     let effective_success = effective_outcome == EffectiveOutcome::Succeeded;
     let decoded_events = executed
@@ -1074,19 +1107,26 @@ fn finalize_simulation_report(
         emitted_logs: u32::try_from(executed.committed_logs.len()).unwrap_or(u32::MAX),
     };
     let execution_id = ctx.bundle.compute_execution_id();
-    let simulation_outcome_digest = compute_simulation_outcome_digest(&ApprovalDigestInput {
+    let context_digest = compute_simulation_context_digest(&ApprovalDigestInput {
         execution_id,
         bundle: ctx.bundle,
         block_mode: ctx.req.block_mode,
         prevrandao: ctx.req.prevrandao,
         concrete_calls: ctx.concrete_calls,
         verification_receipts,
-        outcome: effective_outcome,
-        tx_gas_used: parts.gas_breakdown.tx_gas_used,
+    });
+    let report_digest = compute_simulation_report_digest_parts(&ReportDigestParts {
+        plan_id: ctx.req.plan_id,
+        bundle_id: ctx.bundle.bundle_id,
+        block_ref: &ctx.bundle.block_ref,
+        success: effective_success,
+        gas_breakdown: &parts.gas_breakdown,
         token_deltas: &parts.token_deltas,
         approval_deltas: &parts.approval_deltas,
         alerts: &parts.econ.risk_alerts,
     });
+    let simulation_outcome_digest =
+        combine_simulation_outcome_digest(context_digest, report_digest);
     let approval_digest = SimulationCertificate::compute_authenticated_digest_parts(
         execution_id.0,
         &ctx.bundle.block_ref,
@@ -1110,7 +1150,7 @@ fn finalize_simulation_report(
         )
     });
 
-    SimulationReport {
+    let report = SimulationReport {
         schema_version: SCHEMA_VERSION.to_owned(),
         plan_id: ctx.req.plan_id,
         bundle_id: ctx.bundle.bundle_id,
@@ -1126,7 +1166,87 @@ fn finalize_simulation_report(
         risk_alerts: parts.econ.risk_alerts,
         approval_digest,
         certificate,
+    };
+    let evidence = SimulationOutcomeEvidence {
+        context_digest,
+        report_digest,
+    };
+    (report, evidence)
+}
+
+/// Cryptographically authenticates a [`SimulationReport`] against its [`SimulationCertificate`]
+/// (`R2-B2`).
+///
+/// Recomputes [`compute_simulation_report_digest`] over `report`'s live `token_deltas`,
+/// `approval_deltas`, `gas_breakdown`, and `risk_alerts`, combines it with the sealed
+/// [`SimulationOutcomeEvidence`] emitted by `Simulator::simulate_bundle`, and verifies the
+/// resulting root matches BOTH `certificate.simulation_outcome_digest` AND
+/// `certificate.approval_digest`. Rejects any 1-wei tampering of `report.token_deltas` or swapping
+/// an uncertified/unrelated report onto a valid certificate.
+///
+/// # Errors
+///
+/// Returns [`SimError::ContextMismatch`] if any field of `report`, `certificate`, or `evidence`
+/// fails cryptographic verification.
+pub fn verify_report_matches_certificate(
+    report: &SimulationReport,
+    certificate: &SimulationCertificate,
+    evidence: &SimulationOutcomeEvidence,
+) -> Result<(), SimError> {
+    if !report.success || report.risk_alerts.iter().any(|a| a.blocks_approval) {
+        return Err(SimError::ContextMismatch(String::from(
+            "E5010-R2B2-REPORT: simulation report did not succeed without blocking alerts",
+        )));
     }
+    if report.block_ref != certificate.block_ref {
+        return Err(SimError::ContextMismatch(String::from(
+            "E5010-R2B2-BLOCKREF: simulation report block_ref disagrees with certificate",
+        )));
+    }
+    if report.approval_digest != certificate.approval_digest
+        || report.certificate.as_ref() != Some(certificate)
+    {
+        return Err(SimError::ContextMismatch(String::from(
+            "E5010-R2B2-CERT: simulation report approval_digest or embedded certificate mismatch",
+        )));
+    }
+    if !certificate.verify_against_metadata(
+        certificate.execution_id,
+        certificate.approval_digest,
+        certificate.block_ref,
+        certificate.mandate_hash,
+        certificate.expires_at_unix_secs,
+    ) {
+        return Err(SimError::ContextMismatch(String::from(
+            "E5010-R2B2-META: simulation certificate failed self-authenticated BLAKE3 verification",
+        )));
+    }
+    let live_report_digest = compute_simulation_report_digest(report);
+    if live_report_digest != evidence.report_digest {
+        return Err(SimError::ContextMismatch(String::from(
+            "E5010-R2B2-DELTA-TAMPER: simulation report fields diverge from sealed outcome evidence",
+        )));
+    }
+    let recomputed_outcome =
+        combine_simulation_outcome_digest(evidence.context_digest, live_report_digest);
+    if recomputed_outcome != certificate.simulation_outcome_digest {
+        return Err(SimError::ContextMismatch(String::from(
+            "E5010-R2B2-OUTCOME: recomputed report+context Merkle root disagrees with certificate",
+        )));
+    }
+    let recomputed_approval = SimulationCertificate::compute_authenticated_digest_parts(
+        certificate.execution_id,
+        &report.block_ref,
+        certificate.mandate_hash,
+        certificate.expires_at_unix_secs,
+        recomputed_outcome,
+    );
+    if recomputed_approval != certificate.approval_digest {
+        return Err(SimError::ContextMismatch(String::from(
+            "E5010-R2B2-DIGEST: recomputed approval_digest disagrees with certificate",
+        )));
+    }
+    Ok(())
 }
 
 /// Cryptographically verifies a [`SimulationCertificate`] (`FC-01`/`FC-07`).
@@ -3720,24 +3840,29 @@ struct ApprovalDigestInput<'a> {
     prevrandao: B256,
     concrete_calls: &'a [ConcreteCall],
     verification_receipts: &'a [LiveVerificationReceipt],
-    outcome: EffectiveOutcome,
-    tx_gas_used: u64,
-    token_deltas: &'a [TokenDeltaDto],
-    approval_deltas: &'a [ApprovalDeltaDto],
-    alerts: &'a [AnomalyAlert],
 }
 
-fn compute_simulation_outcome_digest(input: &ApprovalDigestInput<'_>) -> B256 {
-    let mut w = CanonicalWriter::new("hpm.dev/v1/simulation-outcome-digest");
+fn write_asset_id(w: &mut CanonicalWriter, asset: AssetId) {
+    w.write_u64(asset.chain.chain_id().0);
+    match asset.kind {
+        hpm_domain::AssetKind::Native => {
+            w.write_u8(0);
+        }
+        hpm_domain::AssetKind::Erc20(addr) => {
+            w.write_u8(1).write_address(addr);
+        }
+    }
+}
+
+fn compute_simulation_context_digest(input: &ApprovalDigestInput<'_>) -> B256 {
+    let mut w = CanonicalWriter::new("hpm.dev/v1/simulation-context-digest");
     w.write_b256(input.execution_id.0)
         .write_u64(input.bundle.block_ref.chain.chain_id().0)
         .write_u64(input.bundle.block_ref.number)
         .write_b256(input.bundle.block_ref.hash)
         .write_b256(input.bundle.mandate_hash)
         .write_u64(input.bundle.expires_at_unix_secs)
-        .write_b256(input.prevrandao)
-        .write_u8(u8::from(input.outcome == EffectiveOutcome::Succeeded))
-        .write_u64(input.tx_gas_used);
+        .write_b256(input.prevrandao);
 
     // Commit explicit execution mode (`FC-08`: separates hypothetical child-block simulation from
     // exact historical replay certification!).
@@ -3784,28 +3909,79 @@ fn compute_simulation_outcome_digest(input: &ApprovalDigestInput<'_>) -> B256 {
         }
     }
 
-    w.write_u32(u32::try_from(input.token_deltas.len()).unwrap_or(u32::MAX));
-    for d in input.token_deltas {
-        w.write_address(d.account)
-            .write_str(&d.asset.to_string())
-            .write_str(&d.delta_raw_signed);
+    w.finalize()
+}
+
+struct ReportDigestParts<'a> {
+    plan_id: PlanId,
+    bundle_id: u32,
+    block_ref: &'a hpm_domain::BlockRef,
+    success: bool,
+    gas_breakdown: &'a GasBreakdown,
+    token_deltas: &'a [TokenDeltaDto],
+    approval_deltas: &'a [ApprovalDeltaDto],
+    alerts: &'a [AnomalyAlert],
+}
+
+fn compute_simulation_report_digest_parts(parts: &ReportDigestParts<'_>) -> B256 {
+    let mut w = CanonicalWriter::new("hpm.dev/v1/simulation-report-digest");
+    w.write_b256(parts.plan_id.0)
+        .write_u32(parts.bundle_id)
+        .write_u64(parts.block_ref.chain.chain_id().0)
+        .write_u64(parts.block_ref.number)
+        .write_b256(parts.block_ref.hash)
+        .write_b256(parts.block_ref.parent_hash)
+        .write_b256(parts.block_ref.state_root)
+        .write_u64(parts.block_ref.timestamp)
+        .write_u8(u8::from(parts.success))
+        .write_u64(parts.gas_breakdown.tx_gas_used)
+        .write_str(&parts.gas_breakdown.l1_data_fee_wei)
+        .write_str(&parts.gas_breakdown.operator_fee_wei)
+        .write_str(&parts.gas_breakdown.total_native_fee_wei);
+
+    w.write_u32(u32::try_from(parts.token_deltas.len()).unwrap_or(u32::MAX));
+    for d in parts.token_deltas {
+        w.write_address(d.account);
+        write_asset_id(&mut w, d.asset);
+        w.write_str(&d.delta_raw_signed);
     }
 
-    w.write_u32(u32::try_from(input.approval_deltas.len()).unwrap_or(u32::MAX));
-    for a in input.approval_deltas {
-        w.write_str(&a.token.to_string())
-            .write_address(a.owner)
+    w.write_u32(u32::try_from(parts.approval_deltas.len()).unwrap_or(u32::MAX));
+    for a in parts.approval_deltas {
+        write_asset_id(&mut w, a.token);
+        w.write_address(a.owner)
             .write_address(a.spender)
             .write_str(&a.next_raw);
     }
 
-    w.write_u32(u32::try_from(input.alerts.len()).unwrap_or(u32::MAX));
-    for al in input.alerts {
+    w.write_u32(u32::try_from(parts.alerts.len()).unwrap_or(u32::MAX));
+    for al in parts.alerts {
         w.write_str(&al.alert_id)
             .write_u8(u8::from(al.blocks_approval))
             .write_str(&al.summary);
     }
 
+    w.finalize()
+}
+
+/// Computes the canonical BLAKE3 digest of a [`SimulationReport`]'s live outcome fields.
+#[must_use]
+pub fn compute_simulation_report_digest(report: &SimulationReport) -> B256 {
+    compute_simulation_report_digest_parts(&ReportDigestParts {
+        plan_id: report.plan_id,
+        bundle_id: report.bundle_id,
+        block_ref: &report.block_ref,
+        success: report.success,
+        gas_breakdown: &report.gas_breakdown,
+        token_deltas: &report.token_deltas,
+        approval_deltas: &report.approval_deltas,
+        alerts: &report.risk_alerts,
+    })
+}
+
+fn combine_simulation_outcome_digest(context_digest: B256, report_digest: B256) -> B256 {
+    let mut w = CanonicalWriter::new("hpm.dev/v1/simulation-outcome-digest");
+    w.write_b256(context_digest).write_b256(report_digest);
     w.finalize()
 }
 

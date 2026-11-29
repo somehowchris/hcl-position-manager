@@ -4439,3 +4439,268 @@ fn b3_committed_internal_eth_transfer_with_zero_tx_value_requires_terminal_guard
         out_rev.report.risk_alerts
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "inline loopback JSON-RPC server reproducing Foundry 1.10.0 Base L1Block predeploy layout"
+)]
+fn erpc_fork_db_loads_base_l1_block_storage_when_predeploy_has_empty_code() {
+    // Reproduces official Foundry 1.10.0 (`--features base`) standalone Base genesis layout:
+    // `Predeploys::L1_BLOCK_INFO` (`0x4200...0015`) has empty bytecode (`0x`), zero balance, and
+    // zero nonce, yet holds non-zero Fjord L1 fee slots (`slot 1 = 1 gwei`, `slot 3 = scalar
+    // 1_000_000`, `slot 7 = 1`). `ErpcForkDb` + `CacheDB` MUST still fetch `eth_getStorageAt`
+    // and charge the exact Fjord L1 DA fee to 0 wei!
+    let hdr = base_header();
+    let mandate = default_mandate(500);
+    let l1_base_fee: u64 = 1_000_000_000;
+    let l1_base_fee_scalar: u32 = 1_000_000;
+    let mut scalar_word = [0u8; 32];
+    scalar_word[base_common_evm::L1BlockInfo::BASE_FEE_SCALAR_OFFSET
+        ..base_common_evm::L1BlockInfo::BASE_FEE_SCALAR_OFFSET + 4]
+        .copy_from_slice(&l1_base_fee_scalar.to_be_bytes());
+    let scalar_word_hex = format!("{:#x}", B256::from(scalar_word));
+    let l1_base_fee_hex = format!("{:#x}", B256::from(U256::from(l1_base_fee)));
+    let blob_base_fee_hex = format!("{:#x}", B256::with_last_byte(1));
+    let zero_word_hex = format!("{:#x}", B256::ZERO);
+    let sender_hex = format!("{SENDER:#x}").to_lowercase();
+    let l1_block_hex = format!("{:#x}", hpm_sim::BASE_L1_BLOCK_PREDEPLOY).to_lowercase();
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock base rpc");
+    let port = listener.local_addr().expect("local addr").port();
+    let hdr_srv = hdr;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop_flag);
+    listener
+        .set_nonblocking(true)
+        .expect("set nonblocking mock rpc");
+
+    let server = thread::spawn(move || {
+        let mix = hdr_srv.prevrandao.unwrap_or(B256::ZERO);
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(std::time::Duration::from_millis(2));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut buf = [0u8; 8_192];
+            let Ok(n) = stream.read(&mut buf) else {
+                continue;
+            };
+            let raw = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+            let body = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
+            let req_v: serde_json::Value =
+                serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+            let id = req_v
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!(1));
+            let method = req_v
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let params = req_v
+                .get("params")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let addr_param = params
+                .first()
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_lowercase();
+
+            let result = match method {
+                "eth_getBlockByNumber" | "eth_getBlockByHash" => serde_json::json!({
+                    "number": format!("{:#x}", hdr_srv.block_number),
+                    "hash": format!("{:#x}", hdr_srv.block_hash),
+                    "parentHash": format!("{:#x}", hdr_srv.parent_hash),
+                    "nonce": "0x0000000000000000",
+                    "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                    "logsBloom": format!("0x{}", "00".repeat(256)),
+                    "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "stateRoot": format!("{:#x}", hdr_srv.state_root),
+                    "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "miner": "0x0000000000000000000000000000000000000000",
+                    "mixHash": format!("{mix:#x}"),
+                    "difficulty": "0x0",
+                    "extraData": "0x",
+                    "gasLimit": "0x8f0d180",
+                    "gasUsed": "0x0",
+                    "timestamp": format!("{:#x}", hdr_srv.timestamp),
+                    "baseFeePerGas": format!("{:#x}", hdr_srv.base_fee_per_gas),
+                    "transactions": [],
+                    "uncles": []
+                }),
+                "eth_getBalance" => {
+                    if addr_param == sender_hex {
+                        serde_json::json!("0x8ac7230489e80000") // 10 ETH
+                    } else {
+                        serde_json::json!("0x0")
+                    }
+                }
+                "eth_getCode" => serde_json::json!("0x"),
+                "eth_getTransactionCount" => serde_json::json!("0x0"),
+                "eth_getStorageAt" => {
+                    let slot_str = params
+                        .get(1)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("0x0");
+                    let slot_val = U256::from_str_radix(slot_str.trim_start_matches("0x"), 16)
+                        .unwrap_or(U256::ZERO);
+                    if addr_param == l1_block_hex {
+                        if slot_val == base_common_evm::L1BlockInfo::L1_BASE_FEE_SLOT {
+                            serde_json::json!(l1_base_fee_hex)
+                        } else if slot_val
+                            == base_common_evm::L1BlockInfo::ECOTONE_L1_FEE_SCALARS_SLOT
+                        {
+                            serde_json::json!(scalar_word_hex)
+                        } else if slot_val
+                            == base_common_evm::L1BlockInfo::ECOTONE_L1_BLOB_BASE_FEE_SLOT
+                        {
+                            serde_json::json!(blob_base_fee_hex)
+                        } else {
+                            serde_json::json!(zero_word_hex)
+                        }
+                    } else {
+                        serde_json::json!(zero_word_hex)
+                    }
+                }
+                _ => serde_json::json!(null),
+            };
+            let resp_body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            })
+            .to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(http.as_bytes());
+        }
+    });
+
+    let cfg = ErpcConfig::from_base_url(&format!("http://127.0.0.1:{port}"), &[Chain::Base])
+        .expect("base erpc config");
+    let client = Arc::new(ErpcClient::new(cfg).expect("base erpc client"));
+    let fork_db = ErpcForkDb::new(client, hdr, BTreeMap::new()).expect("base fork db");
+
+    let tx_value = U256::from(1_000_000u64);
+    let fixed_gas_price: u128 = 50_000_000;
+    let bundle = build_raw_bundle(
+        &hdr,
+        &mandate,
+        vec![RawCallTx {
+            to: RECEIVER,
+            value: tx_value,
+            call_data: Bytes::new(),
+        }],
+        50_000,
+        fixed_gas_price,
+        fixed_gas_price,
+    );
+    let mut req = default_sim_request(0xB9, hdr, mandate, AssetId::native(Chain::Base));
+    req.base_l1_fee_config = BaseL1FeeConfig::LoadFromPredeploy;
+    req.allowed_recipients.insert(RECEIVER);
+
+    let out = Simulator::new(SimBackendDb::ErpcFork(fork_db))
+        .simulate_bundle(&bundle, &req)
+        .expect("Base ErpcForkDb with empty-code L1Block predeploy simulates");
+    stop_flag.store(true, Ordering::SeqCst);
+    let _ = server.join();
+
+    assert!(out.report.success);
+    assert!(out.report.certificate.is_some());
+
+    // Verify exact 0-wei Fjord L1 fee parity against Foundry 1.10.0 `apply_base_genesis` slots!
+    let base_ctx = hpm_sim::BaseSimContext::from_header(
+        hdr,
+        req.block_mode,
+        req.beneficiary,
+        BaseL1FeeConfig::LoadFromPredeploy,
+    )
+    .expect("base sim ctx");
+    let expected_l1_info = base_common_evm::L1BlockInfo {
+        l2_block: Some(U256::from(base_ctx.block_number)),
+        l1_base_fee: U256::from(l1_base_fee),
+        l1_fee_overhead: None,
+        l1_base_fee_scalar: U256::from(l1_base_fee_scalar),
+        l1_blob_base_fee: Some(U256::from(1u64)),
+        l1_blob_base_fee_scalar: Some(U256::ZERO),
+        operator_fee_scalar: Some(U256::ZERO),
+        operator_fee_constant: Some(U256::ZERO),
+        da_footprint_gas_scalar: Some(0u16),
+        empty_ecotone_scalars: false,
+        tx_l1_cost: None,
+    };
+    let placeholder_env = hpm_sim::encode_placeholder_eip1559_envelope(hpm_sim::EnvelopeFeeInput {
+        chain_id: Chain::Base.chain_id().0,
+        nonce: 0,
+        gas_limit: bundle.gas_limit,
+        max_fee_per_gas: bundle.max_fee_per_gas,
+        max_priority_fee_per_gas: bundle.max_priority_fee_per_gas,
+        to: RECEIVER,
+        value: tx_value,
+        input: alloy_primitives::Bytes::new(),
+    });
+    let (expected_l1_fee, expected_op_fee) = base_ctx.compute_l1_and_operator_fees(
+        &expected_l1_info,
+        &placeholder_env,
+        out.report.gas_breakdown.tx_gas_used,
+    );
+    assert!(
+        expected_l1_fee > U256::ZERO,
+        "Foundry Base L1Block slots must yield positive Fjord L1 fee"
+    );
+    assert_eq!(expected_op_fee, U256::ZERO);
+    assert_eq!(
+        out.report.gas_breakdown.l1_data_fee_wei,
+        expected_l1_fee.to_string(),
+        "ErpcForkDb MUST load empty-code L1Block storage slots and compute exact Fjord L1 fee"
+    );
+}
+
+#[test]
+fn r2b2_verify_report_matches_certificate_rejects_delta_or_gas_tampering() {
+    let mandate = default_mandate(500);
+    let out = simulate_mainnet_transfer(mandate, U256::from(1_000_000u64));
+    let cert = out
+        .report
+        .certificate
+        .as_ref()
+        .expect("certified transfer emits certificate");
+
+    // 1. Authentic (report, cert, outcome_evidence) passes cryptographic verification!
+    hpm_sim::verify_report_matches_certificate(&out.report, cert, &out.outcome_evidence)
+        .expect("authentic simulation report must match certificate");
+
+    // 2. Tampering a single wei in `report.token_deltas` MUST fail closed!
+    let mut tampered_delta = out.report.clone();
+    tampered_delta
+        .token_deltas
+        .first_mut()
+        .expect("at least one token delta")
+        .delta_raw_signed = String::from("-1");
+    let err_delta =
+        hpm_sim::verify_report_matches_certificate(&tampered_delta, cert, &out.outcome_evidence)
+            .expect_err("1-wei token_deltas tampering MUST fail closed");
+    assert!(matches!(err_delta, SimError::ContextMismatch(_)));
+
+    // 3. Tampering `gas_breakdown.tx_gas_used` MUST fail closed!
+    let mut tampered_gas = out.report.clone();
+    tampered_gas.gas_breakdown.tx_gas_used =
+        tampered_gas.gas_breakdown.tx_gas_used.saturating_add(1);
+    let err_gas =
+        hpm_sim::verify_report_matches_certificate(&tampered_gas, cert, &out.outcome_evidence)
+            .expect_err("gas tampering MUST fail closed");
+    assert!(matches!(err_gas, SimError::ContextMismatch(_)));
+
+    // 4. Pairing a different simulation's `outcome_evidence` MUST fail closed!
+    let other_out = simulate_mainnet_transfer(default_mandate(500), U256::from(2_000_000u64));
+    let err_swap =
+        hpm_sim::verify_report_matches_certificate(&out.report, cert, &other_out.outcome_evidence)
+            .expect_err("swapped outcome_evidence MUST fail closed");
+    assert!(matches!(err_swap, SimError::ContextMismatch(_)));
+}

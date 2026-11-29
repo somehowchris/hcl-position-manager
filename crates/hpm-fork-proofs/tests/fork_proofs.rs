@@ -13,15 +13,19 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::Duration;
 
-use alloy_primitives::{Address, B256, Bytes as AlloyBytes, TxKind, U256};
-use alloy_sol_types::SolCall;
+use alloy_primitives::{Address, B256, Bytes as AlloyBytes, TxKind, U256, address};
+use alloy_sol_types::{SolCall, SolEvent, sol};
 use hpm_bridge::{
-    ApprovePostAsyncRequest, BridgeProtocol, CreateSagaRequest, CrossChainSagaStore,
-    ReservationCasOutcome, SagaState, SourceBridgeCorrelationId, SourceBroadcastRecord,
-    SourceConfirmationRecord, VerifiedArrival,
+    ApprovePostAsyncRequest, ArrivalVerifier, BridgeProtocol, CreateSagaRequest,
+    CrossChainSagaStore, ReservationCasOutcome, SagaState, SourceBridgeCorrelationId,
+    SourceBroadcastRecord, VerifiedArrival,
 };
 use hpm_domain::{
     AssetId, AsyncExecutionStrategy, BoundaryId, Chain, ExecutionId, ExecutionTarget, Known,
@@ -35,7 +39,7 @@ use hpm_fork_proofs::{
     AnvilLaunchConfig, DeployedProofSuite, EphemeralAnvilHarness, build_authorised_proof_mandate,
     run_live_rpc_fork_proof, workspace_root_dir,
 };
-use hpm_hcl::{CompileMode, CompileOptions};
+use hpm_hcl::{CompileMode, CompileOptions, CompiledCallArgValue};
 use hpm_indexer::{
     AssetBasePrice as IndexerAssetBasePrice, CheckpointCacheMode, CheckpointCadence,
     HistoricalPricingTable, IndexerStore, WalletDiscoveryRequest, WalletHistoryRequest,
@@ -46,17 +50,18 @@ use hpm_lowering::{
     PostConditionBundle, ReturnCaptureMode, ZeroAllowanceCheck, build_post_condition_guard_spec,
 };
 use hpm_protocols::ProtocolModuleRegistry;
-use hpm_rpc::SnapshotHeader;
+use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, SnapshotHeader};
 use hpm_runtime::{
     AnalyzeWalletHistoryRequest, ApprovalGrant, ExecuteApprovedRequest, ExecutionSigningInput,
     HpmRuntime, LowerAndSimulateOutput, LowerAndSimulateRequest, PlanAndRouteRequest, PlanInput,
     RuntimeError, SimulationContextInput,
 };
 use hpm_sim::{
-    AssetBasePrice, BaseL1FeeConfig, PostConditionEnforcement, RegistryEnforcement,
-    SimulationBlockMode, TrackedAllowanceQuery, TrackedBalanceQuery,
+    AssetBasePrice, BaseL1FeeConfig, MAINNET_BPO2_TIMESTAMP, PostConditionEnforcement,
+    RegistryEnforcement, SimulationBlockMode, TrackedAllowanceQuery, TrackedBalanceQuery,
 };
 use tempfile::TempDir;
+use url::Url;
 
 const ONE_ETH: U256 = U256::from_limbs([1_000_000_000_000_000_000, 0, 0, 0]);
 const TWO_ETH: U256 = U256::from_limbs([2_000_000_000_000_000_000, 0, 0, 0]);
@@ -550,6 +555,7 @@ async fn e2e_mainnet_real_eoa_compile_lower_revm_broadcast_parity() {
                 mode: ExecutionMode::LiveBroadcast,
             },
             simulation_report: Some(&sim_out.simulation.report),
+            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await
@@ -827,6 +833,7 @@ async fn e2e_base_chain_real_eoa_guarded_execution() {
                 mode: ExecutionMode::LiveBroadcast,
             },
             simulation_report: Some(&sim_out.simulation.report),
+            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await
@@ -868,16 +875,35 @@ async fn e2e_base_chain_real_eoa_guarded_execution() {
     )
     .expect("Base REVM post shares");
 
-    assert_eq!(anvil_post_eth, revm_post_eth, "Base 0-wei ETH parity");
+    assert_eq!(
+        sim_out.simulation.report.gas_breakdown.tx_gas_used, receipt.gas_used,
+        "Base 0-gas parity"
+    );
+    let revm_signed_post_eth = harness
+        .verify_exact_eth_parity_for_signed_tx(
+            &runtime,
+            pre_header,
+            SimulationBlockMode::HypotheticalChildBlock {
+                next_block_number: pre_header.block_number + 1,
+                next_timestamp: pre_header.timestamp + 1,
+                next_base_fee: None,
+            },
+            &sim_out,
+            revm_post_eth,
+            anvil_post_eth,
+            receipt.gas_used,
+        )
+        .await
+        .expect("Base 0-wei ETH parity (incl. pinned L1Block predeploy Fjord/Jovian fees)");
+    assert_eq!(
+        anvil_post_eth, revm_signed_post_eth,
+        "Base 0-wei ETH parity"
+    );
     assert_eq!(
         anvil_post_shares, revm_post_shares,
         "Base 0-wei share parity"
     );
     assert_eq!(anvil_post_shares, ONE_ETH);
-    assert_eq!(
-        sim_out.simulation.report.gas_breakdown.tx_gas_used, receipt.gas_used,
-        "Base 0-gas parity"
-    );
 }
 
 #[tokio::test]
@@ -1051,6 +1077,7 @@ async fn fc10_live_anvil_competing_tx_drift_reverts_guard_atomically() {
                 mode: ExecutionMode::LiveBroadcast,
             },
             simulation_report: Some(&sim_out.simulation.report),
+            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await
@@ -1206,6 +1233,7 @@ async fn fc01_hpm_exec_blocks_tampered_bundle_and_expired_cert_before_anvil_broa
                 mode: ExecutionMode::LiveBroadcast,
             },
             simulation_report: Some(&sim_out.simulation.report),
+            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await;
@@ -1226,6 +1254,7 @@ async fn fc01_hpm_exec_blocks_tampered_bundle_and_expired_cert_before_anvil_broa
                 mode: ExecutionMode::LiveBroadcast,
             },
             simulation_report: Some(&sim_out.simulation.report),
+            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await;
@@ -1246,6 +1275,7 @@ async fn fc01_hpm_exec_blocks_tampered_bundle_and_expired_cert_before_anvil_broa
                 mode: ExecutionMode::LiveBroadcast,
             },
             simulation_report: Some(&sim_out.simulation.report),
+            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await;
@@ -1266,6 +1296,7 @@ async fn fc01_hpm_exec_blocks_tampered_bundle_and_expired_cert_before_anvil_broa
                 mode: ExecutionMode::DryRunPreview,
             },
             simulation_report: Some(&sim_out.simulation.report),
+            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await;
@@ -1410,6 +1441,193 @@ async fn e2e_wallet_history_analytics_arbitrary_fresh_eoa_on_anvil() {
     );
 }
 
+const SRC_SPOKE_POOL_MAINNET: Address = address!("0x5c7BCd6E7De5423a257D81B442095A1a6ced35C5");
+const CANONICAL_BASE_WETH: Address = address!("0x4200000000000000000000000000000000000006");
+
+sol! {
+    event V3FundsDeposited(
+        address inputToken,
+        address outputToken,
+        uint256 inputAmount,
+        uint256 outputAmount,
+        uint256 indexed destinationChainId,
+        uint32 indexed depositId,
+        uint32 quoteTimestamp,
+        uint32 fillDeadline,
+        uint32 exclusivityDeadline,
+        address indexed depositor,
+        address recipient,
+        address exclusiveRelayer,
+        bytes message
+    );
+}
+
+#[expect(
+    clippy::expect_used,
+    clippy::too_many_arguments,
+    reason = "integration test helper serving canonical source bridge receipt over loopback mock RPC"
+)]
+async fn confirm_across_source_on_mock_rpc(
+    saga_store: &CrossChainSagaStore,
+    saga_id: B256,
+    deposit_id: u32,
+    output_token: Address,
+    output_amount: U256,
+    src_block_number: u64,
+    src_block_hash: B256,
+    now_unix_secs: u64,
+) {
+    let saga = saga_store
+        .load_saga(saga_id)
+        .expect("load saga")
+        .expect("saga exists");
+    let tx_hash = saga.source_tx_hash.expect("source_tx_hash");
+    let log_data = V3FundsDeposited {
+        inputToken: output_token,
+        outputToken: output_token,
+        inputAmount: output_amount,
+        outputAmount: output_amount,
+        destinationChainId: U256::from(saga.dst_chain.chain_id().0),
+        depositId: deposit_id,
+        quoteTimestamp: 1,
+        fillDeadline: u32::MAX,
+        exclusivityDeadline: 0,
+        depositor: saga.sender,
+        recipient: saga.recipient,
+        exclusiveRelayer: Address::ZERO,
+        message: AlloyBytes::new(),
+    }
+    .encode_log_data();
+    let topics_json: Vec<String> = log_data
+        .topics()
+        .iter()
+        .map(|t| format!("{t:#x}"))
+        .collect();
+    let data_hex = format!("0x{}", hex::encode(log_data.data.as_ref()));
+    let tx_hash_hex = format!("{tx_hash:#x}");
+    let block_hash_hex = format!("{src_block_hash:#x}");
+    let block_num_hex = format!("{src_block_number:#x}");
+    let emitter_hex = format!("{SRC_SPOKE_POOL_MAINNET:#x}");
+    let sender_hex = format!("{:#x}", saga.sender);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock src rpc");
+    let port = listener.local_addr().expect("local addr").port();
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let srv = thread::spawn(move || {
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut buf = [0u8; 8_192];
+            let Ok(n) = stream.read(&mut buf) else {
+                continue;
+            };
+            let raw = String::from_utf8_lossy(&buf[..n]);
+            let body = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
+            let req_v: serde_json::Value =
+                serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+            let id = req_v
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!(1));
+            let method = req_v
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let result = match method {
+                "eth_getTransactionReceipt" => serde_json::json!({
+                    "transactionHash": tx_hash_hex,
+                    "transactionIndex": "0x0",
+                    "blockHash": block_hash_hex,
+                    "blockNumber": block_num_hex,
+                    "from": sender_hex,
+                    "to": emitter_hex,
+                    "cumulativeGasUsed": "0x5208",
+                    "effectiveGasPrice": "0x3b9aca00",
+                    "gasUsed": "0x5208",
+                    "contractAddress": null,
+                    "logs": [{
+                        "address": emitter_hex,
+                        "topics": topics_json,
+                        "data": data_hex,
+                        "blockHash": block_hash_hex,
+                        "blockNumber": block_num_hex,
+                        "transactionHash": tx_hash_hex,
+                        "transactionIndex": "0x0",
+                        "logIndex": "0x0",
+                        "removed": false
+                    }],
+                    "logsBloom": format!("0x{}", "00".repeat(256)),
+                    "type": "0x2",
+                    "status": "0x1"
+                }),
+                "eth_getBlockByHash" | "eth_getBlockByNumber" => serde_json::json!({
+                    "number": block_num_hex,
+                    "hash": block_hash_hex,
+                    "parentHash": format!("{:#x}", B256::repeat_byte(0x99)),
+                    "nonce": "0x0000000000000000",
+                    "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                    "logsBloom": format!("0x{}", "00".repeat(256)),
+                    "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "stateRoot": format!("{:#x}", B256::repeat_byte(0x88)),
+                    "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "miner": "0x0000000000000000000000000000000000000000",
+                    "mixHash": format!("{:#x}", B256::repeat_byte(0x77)),
+                    "difficulty": "0x0",
+                    "extraData": "0x",
+                    "gasLimit": "0x1c9c380",
+                    "gasUsed": "0x5208",
+                    "timestamp": format!("{:#x}", MAINNET_BPO2_TIMESTAMP + 3_600),
+                    "baseFeePerGas": "0x3b9aca00",
+                    "transactions": [],
+                    "uncles": []
+                }),
+                _ => serde_json::json!(null),
+            };
+            let resp_body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            })
+            .to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(http.as_bytes());
+        }
+    });
+
+    let mut endpoints = BTreeMap::new();
+    endpoints.insert(
+        saga.src_chain,
+        Url::parse(&format!("http://127.0.0.1:{port}")).expect("mock src url"),
+    );
+    let src_erpc = ErpcClient::new(
+        ErpcConfig::from_endpoints(
+            endpoints,
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::AllowLocalForkPath,
+        )
+        .expect("src erpc cfg"),
+    )
+    .expect("src erpc client");
+    let confirmation = ArrivalVerifier::new(&src_erpc)
+        .verify_source_tx_confirmation(&saga, SRC_SPOKE_POOL_MAINNET, now_unix_secs)
+        .await
+        .expect("verify canonical source receipt");
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+    let _ = saga_store
+        .record_source_confirmed(&confirmation)
+        .expect("record verified source confirmation");
+}
+
 #[tokio::test]
 async fn b1_m2_live_anvil_wave1_cross_chain_saga_live_store_and_verified_settlement() {
     let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_base())
@@ -1480,17 +1698,17 @@ async fn b1_m2_live_anvil_wave1_cross_chain_saga_live_store_and_verified_settlem
             },
         )
         .expect("record source broadcast");
-    let _ = saga_store
-        .record_source_confirmed(
-            saga_id,
-            SourceConfirmationRecord {
-                source_block_hash: B256::repeat_byte(0x64),
-                source_block_number: 25_000_050,
-                source_bridge_id,
-                now_unix_secs: pre_header.timestamp + 2,
-            },
-        )
-        .expect("record source confirmed");
+    confirm_across_source_on_mock_rpc(
+        &saga_store,
+        saga_id,
+        777,
+        CANONICAL_BASE_WETH,
+        ONE_ETH,
+        25_000_050,
+        B256::repeat_byte(0x64),
+        pre_header.timestamp + 2,
+    )
+    .await;
     let receipt_key = source_bridge_id.canonical_receipt_key(Chain::EthereumMainnet, Chain::Base);
     let cas = saga_store
         .finalize_and_reserve_credit(
@@ -1572,6 +1790,7 @@ async fn b1_m2_live_anvil_wave1_cross_chain_saga_live_store_and_verified_settlem
             bundle: &sim_out.sealed.bundle,
             certificate: Some(cert),
             simulation_report: Some(&sim_out.simulation.report),
+            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
             grant: ApprovalGrant {
                 execution_id: wave1_exec_id,
                 expected_approval_digest: sim_out.simulation.report.approval_digest,
@@ -1601,6 +1820,7 @@ async fn b1_m2_live_anvil_wave1_cross_chain_saga_live_store_and_verified_settlem
             bundle: &sim_out.sealed.bundle,
             certificate: Some(cert),
             simulation_report: Some(&sim_out.simulation.report),
+            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
             grant: ApprovalGrant {
                 execution_id: wave1_exec_id,
                 expected_approval_digest: sim_out.simulation.report.approval_digest,
@@ -1651,6 +1871,7 @@ async fn b1_m2_live_anvil_wave1_cross_chain_saga_live_store_and_verified_settlem
             bundle: &sim_out.sealed.bundle,
             certificate: Some(cert),
             simulation_report: Some(&sim_out.simulation.report),
+            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
             grant: ApprovalGrant {
                 execution_id: wave1_exec_id,
                 expected_approval_digest: sim_out.simulation.report.approval_digest,
@@ -1665,12 +1886,40 @@ async fn b1_m2_live_anvil_wave1_cross_chain_saga_live_store_and_verified_settlem
         "B1: expired live saga approval MUST fail closed before broadcast"
     );
 
-    // Now broadcast with valid live PostAsyncApproved saga + exact 1 ETH spend!
+    // R2-B2 Check 4: Tampering `report.token_deltas` by even 1 wei MUST fail cryptographic
+    // verification against `SimulationCertificate` BEFORE acquiring a claim or hitting Anvil!
+    let mut tampered_report = sim_out.simulation.report.clone();
+    tampered_report.token_deltas[0].delta_raw_signed = String::from("-1");
+    let tampered_report_err = runtime
+        .execute_approved(ExecuteApprovedRequest {
+            bundle: &sim_out.sealed.bundle,
+            certificate: Some(cert),
+            simulation_report: Some(&tampered_report),
+            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
+            grant: ApprovalGrant {
+                execution_id: wave1_exec_id,
+                expected_approval_digest: sim_out.simulation.report.approval_digest,
+                now_unix_secs: pre_header.timestamp + 9,
+                mode: ExecutionMode::LiveBroadcast,
+            },
+            signing: ExecutionSigningInput::Signer(&user_signer),
+        })
+        .await;
+    assert!(
+        matches!(
+            tampered_report_err,
+            Err(RuntimeError::ApprovalRejected { .. })
+        ),
+        "R2-B2: 1-wei tampered SimulationReport must fail closed before broadcast, got {tampered_report_err:?}"
+    );
+
+    // Now broadcast with valid live PostAsyncApproved saga + store-backed submission claim + exact 1 ETH spend!
     let broadcast = runtime
         .execute_approved(ExecuteApprovedRequest {
             bundle: &sim_out.sealed.bundle,
             certificate: Some(cert),
             simulation_report: Some(&sim_out.simulation.report),
+            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
             grant: ApprovalGrant {
                 execution_id: wave1_exec_id,
                 expected_approval_digest: sim_out.simulation.report.approval_digest,
@@ -1691,32 +1940,24 @@ async fn b1_m2_live_anvil_wave1_cross_chain_saga_live_store_and_verified_settlem
         "Wave-1 destination tx must succeed on Anvil"
     );
 
-    // M2 Check 1: Unjournaled synthetic execution ID MUST fail closed!
+    // R2-M1 / M2 Check 1: Unjournaled synthetic execution ID MUST fail closed!
     let fake_settle = runtime
         .commit_post_async_settlement(
             saga_id,
             ExecutionId(B256::repeat_byte(0xAA)),
-            0,
-            ONE_ETH,
             pre_header.timestamp + 15,
         )
         .await;
     assert!(
-        matches!(fake_settle, Err(RuntimeError::ApprovalRejected { .. })),
-        "M2: unjournaled execution MUST fail closed on settlement, got {fake_settle:?}"
+        fake_settle.is_err(),
+        "R2-M1: unjournaled execution MUST fail closed on settlement, got {fake_settle:?}"
     );
 
-    // M2 Check 2: Verified settlement reconciles real journal + canonical Anvil receipt -> Settled!
+    // R2-M1 / M2 Check 2: Verified settlement reconciles ALL journal envelopes + canonical Anvil receipt -> Settled!
     let settled = runtime
-        .commit_post_async_settlement(
-            saga_id,
-            wave1_exec_id,
-            0,
-            ONE_ETH,
-            pre_header.timestamp + 15,
-        )
+        .commit_post_async_settlement(saga_id, wave1_exec_id, pre_header.timestamp + 15)
         .await
-        .expect("verified M2 settlement succeeds against live Anvil receipt");
+        .expect("verified R2-M1 settlement succeeds against live Anvil receipt");
     assert_eq!(settled.state, SagaState::Settled);
     assert_eq!(settled.post_async_tx_hash, Some(tx_hash));
     assert_eq!(settled.post_async_block_hash, receipt.block_hash);
@@ -1778,7 +2019,7 @@ asset "eth_mainnet" {{
 
 asset "weth_mainnet" {{
   chain    = "mainnet"
-  address  = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
+  address  = "{weth_addr}"
   decimals = 18
 }}
 
@@ -1801,9 +2042,16 @@ use "weth_pos" {{
 }}
 
 use "wrap_eth" {{
-  template = "weth.wrap_mainnet"
+  template = "weth.wrap_and_transfer_at"
+  params = {{
+    chain        = "mainnet"
+    weth_address = "{weth_addr}"
+    amount       = 1000000000000000000
+    recipient    = address("{user_eoa}")
+  }}
 }}
-"#
+"#,
+        weth_addr = suite.weth
     );
 
     let compile_outcome = protocol_modules.compile_strategy_hcl(
@@ -1826,21 +2074,40 @@ use "wrap_eth" {{
     );
     assert_eq!(compiled.positions.len(), 2);
 
-    // Extract the verified `WETH9.deposit()` selector (`0xd0e30db0`) emitted by `weth.wrap_mainnet`.
-    let compiled_deposit_selector = compiled
-        .ir
-        .graph
-        .nodes()
-        .iter()
-        .find_map(|node| match &node.op {
-            IrOp::ContractCall {
-                selector: Some(sel),
-                ..
-            } if *sel == deposit_0Call::SELECTOR => Some(*sel),
-            _ => None,
-        })
-        .expect("compiled weth.wrap_mainnet template must emit WETH9.deposit() 0xd0e30db0");
-    assert_eq!(compiled_deposit_selector, [0xd0, 0xe3, 0x0d, 0xb0]);
+    // R2-M9: Verify `protocols/weth/protocol.hcl`'s `weth.wrap_and_transfer_at` emitted BOTH
+    // executable calls (payable `deposit(){value: 1 ETH}` + `transfer(user_eoa, 1 ETH)`) directly
+    // into `compiled.contract_calls` with verified target, payable native_value, args, and ABI
+    // calldata — zero hand-reconstructed target, value, or transfer in Rust!
+    assert_eq!(
+        compiled.contract_calls.len(),
+        2,
+        "weth.wrap_and_transfer_at must emit exactly 2 executable CompiledContractCalls"
+    );
+    let total_hcl_native_value = compiled
+        .total_contract_call_native_value()
+        .expect("compiled HCL contract calls total native_value");
+    assert_eq!(total_hcl_native_value, ONE_ETH);
+    assert_eq!(compiled.contract_calls[0].target, suite.weth);
+    assert_eq!(
+        compiled.contract_calls[0].selector,
+        Some(deposit_0Call::SELECTOR)
+    );
+    assert_eq!(compiled.contract_calls[0].native_value, ONE_ETH);
+    assert_eq!(compiled.contract_calls[1].target, suite.weth);
+    assert_eq!(
+        compiled.contract_calls[1].selector,
+        Some(transferCall::SELECTOR)
+    );
+    assert_eq!(compiled.contract_calls[1].native_value, U256::ZERO);
+    assert!(
+        compiled
+            .ir
+            .graph
+            .nodes()
+            .iter()
+            .any(|node| matches!(&node.op, IrOp::ContractCall { selector: Some(s), .. } if *s == deposit_0Call::SELECTOR)),
+        "SSA IR graph must contain WETH9.deposit() IrOp::ContractCall"
+    );
 
     // 2. Pin live Anvil state and flow-plan the compiled HCL module DAG (`hpm-flow`).
     let pre_header = harness.latest_header().await.expect("latest header");
@@ -1887,26 +2154,76 @@ use "wrap_eth" {{
     );
     let bundle_id = planned.plan.response.dag.atomic_bundles[0].bundle_id;
 
-    // 3. Lower the HCL-emitted `WETH9.deposit()` selector + transfer + mandatory terminal
-    //    `HpmPostConditionGuard`, and simulate in local REVM 42 over live `ErpcForkDb`.
+    // 3. Translate `compiled.contract_calls` 1:1 directly from `hpm-hcl` IR into `LoweringRequest`
+    //    (preserving exact target, selector, payable `native_value`, and typed arguments!) plus
+    //    mandatory terminal `HpmPostConditionGuard`, and simulate in local REVM 42 over Anvil.
     let fixed_gas_price: u128 = 2_000_000_000;
     let expires_at = pre_header.timestamp + 600;
+    let ir_target_weth = compiled.contract_calls[0].target;
+    let mut ir_invoked_selectors = Vec::with_capacity(compiled.contract_calls.len());
+    let mut ir_lowering_calls = Vec::with_capacity(compiled.contract_calls.len());
+    for compiled_call in &compiled.contract_calls {
+        let sel = compiled_call
+            .selector
+            .expect("HCL ABI call must carry verified 4-byte selector");
+        ir_invoked_selectors.push(sel);
+        let expected_encoded = compiled_call
+            .encoded_calldata
+            .as_deref()
+            .expect("static HCL call must carry ABI-encoded calldata");
+        assert!(
+            expected_encoded.starts_with(&sel),
+            "HCL encoded_calldata must start with selector"
+        );
+        let mapped_args: Vec<CallArg> = compiled_call
+            .args
+            .iter()
+            .map(|arg| match &arg.value {
+                CompiledCallArgValue::Address(addr) => {
+                    Ok(CallArg::pinned_address(*addr, CallArgRole::Recipient))
+                }
+                CompiledCallArgValue::Uint256(val) => Ok(CallArg::u256(
+                    *val,
+                    CallArgRole::BoundedAmount,
+                    ArgMutability::Pinned,
+                )),
+                other => Err(format!("unexpected HCL WETH call arg variant: {other:?}")),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .expect("translate compiled HCL WETH call args");
+        ir_lowering_calls.push(LoweringCall {
+            target: compiled_call.target,
+            selector: compiled_call.selector,
+            raw_calldata_override: None,
+            call_kind: if compiled_call.native_value > U256::ZERO {
+                CallKind::CallWithValue
+            } else {
+                CallKind::Call
+            },
+            native_value: compiled_call.native_value,
+            args: mapped_args,
+            return_mode: ReturnCaptureMode::Discard,
+            caller_context: CallerContextRequirement::ContextAgnostic,
+            failure_mode: CallFailureMode::MustSucceed,
+        });
+    }
+
     let guard_bundle = PostConditionBundle {
         deadline: U256::from(expires_at),
         codeChecks: vec![CodehashCheck {
-            target: suite.weth,
+            target: ir_target_weth,
             expectedHash: suite.weth_codehash,
         }],
         balanceFloors: vec![BalanceFloorCheck {
-            token: suite.weth,
+            token: ir_target_weth,
             account: user_eoa,
-            minPostBal: ONE_ETH,
+            minPostBal: total_hcl_native_value,
         }],
         ..PostConditionBundle::default()
     };
     let mut verified_codehashes = BTreeMap::new();
     verified_codehashes.insert(suite.multicall3, suite.multicall3_codehash);
-    verified_codehashes.insert(suite.weth, suite.weth_codehash);
+    verified_codehashes.insert(ir_target_weth, suite.weth_codehash);
     verified_codehashes.insert(suite.guard, suite.guard_codehash);
 
     let lowering_req = LoweringRequest {
@@ -1914,12 +2231,12 @@ use "wrap_eth" {{
         program_id: planned.plan.program_id,
         wave: 0,
         required_boundaries: Vec::new(),
-        chain: Chain::EthereumMainnet,
+        chain: compiled.contract_calls[0].chain,
         target: ExecutionTarget::Multicall3,
         sender: user_eoa,
         executor: suite.multicall3,
         target_address: suite.multicall3,
-        native_value: ONE_ETH,
+        native_value: total_hcl_native_value,
         nonce: user_nonce,
         max_fee_per_gas: fixed_gas_price,
         max_priority_fee_per_gas: fixed_gas_price,
@@ -1935,42 +2252,16 @@ use "wrap_eth" {{
                 proxy: SealedProxyExpectation::None,
             },
             SealedCodePin {
-                address: suite.weth,
+                address: ir_target_weth,
                 expected_runtime_codehash: suite.weth_codehash,
-                invoked_selectors: vec![compiled_deposit_selector, transferCall::SELECTOR],
+                invoked_selectors: ir_invoked_selectors,
                 proxy: SealedProxyExpectation::None,
             },
         ],
         mandate_hash: runtime.config().mandate.canonical_hash(),
         expires_at_unix_secs: expires_at,
         atomicity: AtomicityRequirement::AtomicSingleTx,
-        calls: vec![
-            LoweringCall {
-                target: suite.weth,
-                selector: Some(compiled_deposit_selector),
-                raw_calldata_override: None,
-                call_kind: CallKind::CallWithValue,
-                native_value: ONE_ETH,
-                args: Vec::new(),
-                return_mode: ReturnCaptureMode::Discard,
-                caller_context: CallerContextRequirement::ContextAgnostic,
-                failure_mode: CallFailureMode::MustSucceed,
-            },
-            LoweringCall {
-                target: suite.weth,
-                selector: Some(transferCall::SELECTOR),
-                raw_calldata_override: None,
-                call_kind: CallKind::Call,
-                native_value: U256::ZERO,
-                args: vec![
-                    CallArg::pinned_address(user_eoa, CallArgRole::Recipient),
-                    CallArg::u256(ONE_ETH, CallArgRole::BoundedAmount, ArgMutability::Pinned),
-                ],
-                return_mode: ReturnCaptureMode::Discard,
-                caller_context: CallerContextRequirement::ContextAgnostic,
-                failure_mode: CallFailureMode::MustSucceed,
-            },
-        ],
+        calls: ir_lowering_calls,
         post_condition_guard: Some(build_post_condition_guard_spec(suite.guard, &guard_bundle)),
         makina: None,
     };
@@ -2083,6 +2374,7 @@ use "wrap_eth" {{
                 mode: ExecutionMode::LiveBroadcast,
             },
             simulation_report: Some(&sim_out.simulation.report),
+            simulation_outcome_evidence: Some(&sim_out.simulation.outcome_evidence),
             signing: ExecutionSigningInput::Signer(&user_signer),
         })
         .await

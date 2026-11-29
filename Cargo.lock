@@ -2700,6 +2700,7 @@ version = "0.1.0"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
+ "alloy-rpc-client",
  "alloy-rpc-types-eth",
  "alloy-sol-types",
  "bytes",
@@ -2756,6 +2757,7 @@ dependencies = [
  "alloy-signer-local",
  "bytes",
  "hex",
+ "hpm-bridge",
  "hpm-domain",
  "hpm-execution-ir",
  "hpm-kernel",

@@ -19,7 +19,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
-use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256};
 use bytes::Bytes;
 use hpm_accounting::{
@@ -28,9 +27,10 @@ use hpm_accounting::{
     export_historical_json,
 };
 use hpm_bridge::{
-    ApprovePostAsyncRequest, ArrivalCheckOutcome, ArrivalScanWindow, ArrivalVerificationRequest,
-    ArrivalVerifier, BoundaryProofEnvelope, ConfirmedDestExecutionProof, CrossChainSagaStore,
-    ObservedDestFill, ReservationCasOutcome, ReservationGrant, SagaRecord, SagaState,
+    AcquireSubmissionClaimRequest, ApprovePostAsyncRequest, ArrivalCheckOutcome, ArrivalScanWindow,
+    ArrivalVerificationRequest, ArrivalVerifier, BoundaryProofEnvelope, BoundarySubmissionClaim,
+    CrossChainSagaStore, ObservedDestFill, ReservationCasOutcome, ReservationGrant, SagaRecord,
+    SagaState,
     validate_arrival_request_against_saga as bridge_validate_arrival_request_against_saga,
 };
 use hpm_domain::{
@@ -39,8 +39,8 @@ use hpm_domain::{
     SimulationCertificate, SimulationReport,
 };
 use hpm_exec::{
-    BoundaryReservationParams, BoundaryReservationProof, BroadcastAuthorization, BroadcastReceipt,
-    Broadcaster, ExecutionMode, ExecutionSigner, ReconciliationOutcome,
+    BroadcastAuthorization, BroadcastReceipt, BroadcastedTx, Broadcaster, ExecutionMode,
+    ExecutionSigner, ReconciliationOutcome,
 };
 use hpm_execution_ir::LoweredBundle;
 use hpm_flow::{
@@ -59,17 +59,17 @@ use hpm_lowering::{
 use hpm_pool_state::PoolSnapshot;
 use hpm_registry::ContractRegistry;
 use hpm_routing::{
-    ConvexRouter, ExternalQuoteComparison, ExternalQuoteOptIn, ExternalQuoteSubmission,
-    RouteCandidate, RouteRequest, RoutingError, RoutingResult, VerifiedExternalQuoteReceipt,
-    compare_local_vs_external_quote, compute_external_calldata_hash,
-    convert_wei_fee_to_token_units_ceil,
+    ConvexRouter, ExternalQuoteComparison, ExternalQuoteOptIn, ExternalQuoteSimulationEvidence,
+    ExternalQuoteSubmission, RouteCandidate, RouteRequest, RoutingError, RoutingResult,
+    VerifiedExternalQuoteReceipt, compare_local_vs_external_quote, compute_external_calldata_hash,
 };
 use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, SnapshotHeader};
 use hpm_sim::{
     AssetBasePrice, BaseL1FeeConfig, ContractVerificationSpec, ErpcForkDb, ExpectedOutputCheck,
     HealthReading, PostConditionEnforcement, ProtocolHealthProbe, RegistryEnforcement,
-    SimBackendDb, SimulationBlockMode, SimulationOutput, SimulationRequest, Simulator,
-    TrackedAllowanceQuery, TrackedBalanceQuery,
+    SimBackendDb, SimulationBlockMode, SimulationOutcomeEvidence, SimulationOutput,
+    SimulationRequest, Simulator, TrackedAllowanceQuery, TrackedBalanceQuery,
+    verify_report_matches_certificate,
 };
 use parking_lot::Mutex;
 use url::Url;
@@ -335,8 +335,12 @@ pub struct ExecuteApprovedRequest<'a> {
     pub certificate: Option<&'a SimulationCertificate>,
     /// Certified REVM [`SimulationReport`] corresponding to `certificate` (mandatory for Wave 1+
     /// bundles so `execute_approved` verifies actual destination asset spend debit against live
-    /// `CrossChainSagaStore` approvals, `B1`).
+    /// `CrossChainSagaStore` approvals, `B1` / `R2-B2`).
     pub simulation_report: Option<&'a SimulationReport>,
+    /// Sealed REVM [`SimulationOutcomeEvidence`] emitted by `Simulator::simulate_bundle`
+    /// cryptographically binding `simulation_report`'s live `token_deltas` to `certificate`
+    /// (mandatory for Wave 1+, `R2-B2`).
+    pub simulation_outcome_evidence: Option<&'a SimulationOutcomeEvidence>,
     /// Explicit caller-supplied approval grant (`expected_approval_digest` + `now_unix_secs`).
     pub grant: ApprovalGrant,
     /// Isolated `hpm-exec` signer or externally signed raw EIP-2718 bytes.
@@ -881,20 +885,22 @@ impl HpmRuntime {
         })
     }
 
-    /// Simulates an external swap quote's concrete `(target, calldata)` in local REVM 42 against
-    /// the pinned `snapshot_block_hash`, verifies the committed call frame executed those exact
-    /// bytes, constructs a bound [`VerifiedExternalQuoteReceipt`], and compares apples-to-apples
-    /// against `local_candidate` via [`compare_local_vs_external_quote`] (`M18` / `SPEC-06 §5.5`).
+    /// Simulates a single external swap quote `(target, calldata)` in local REVM 42 against the
+    /// pinned `snapshot_block_hash`, verifies exact single-call attribution (rejecting multi-call
+    /// bundles that could inflate output balances), authenticates `SimulationReport` deltas
+    /// against `SimulationCertificate`, mints a sealed [`VerifiedExternalQuoteReceipt`], and
+    /// compares apples-to-apples against `local_candidate` via [`compare_local_vs_external_quote`]
+    /// (`M18` / `R2-M7` / `SPEC-06 §5.5`).
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError::Routing`], [`RuntimeError::Lowering`], [`RuntimeError::Sim`], or
     /// [`RuntimeError::InvalidRequest`] if external quotes are disabled (`E4021`), calldata or
-    /// snapshot bindings diverge, REVM simulation fails/reverts/omits the external call frame, or
-    /// gas pricing cannot be converted fail-closed.
+    /// snapshot bindings diverge, the bundle contains extra non-quote calls, REVM simulation
+    /// fails/reverts/omits the exact external call frame, or certificate/delta verification fails.
     #[expect(
         clippy::too_many_lines,
-        reason = "sequentially verifies calldata hash, snapshot pin, REVM call-frame commitment, gas fee conversion, and Stage-5 comparison"
+        reason = "sequentially enforces opt-in, single-call bundle constraints, snapshot pin, REVM certificate verification, call-frame attribution, and sealed Stage-5 comparison"
     )]
     pub fn simulate_and_compare_external_quote(
         &self,
@@ -908,9 +914,11 @@ impl HpmRuntime {
                 req.opt_in,
             )?;
         }
-        if req.external_calldata.is_empty() {
+        if req.external_calldata.len() < 4 {
             return Err(RuntimeError::Routing(
-                RoutingError::ExternalQuoteUnverified("external quote calldata must be non-empty"),
+                RoutingError::ExternalQuoteUnverified(
+                    "external quote calldata must be at least 4 bytes",
+                ),
             ));
         }
         let observed_calldata_hash = compute_external_calldata_hash(req.external_calldata);
@@ -926,24 +934,60 @@ impl HpmRuntime {
             || req.sim_context.header.block_hash != pinned_hash
             || req.external_lowering_request.block_ref.hash != pinned_hash
             || req.pool_snapshot.header.block_hash.to_b256() != pinned_hash
+            || req.sim_context.header.block_number != req.pool_snapshot.header.block_number
+            || req.external_lowering_request.block_ref.number
+                != req.pool_snapshot.header.block_number
         {
             return Err(RuntimeError::Routing(
                 RoutingError::ExternalQuoteUnverified(
-                    "external quote REVM simulation, lowering block_ref, and PoolSnapshot must match pinned snapshot_block_hash",
+                    "external quote REVM simulation, lowering block_ref, and PoolSnapshot must match pinned snapshot_block_hash and block_number",
                 ),
             ));
         }
 
-        let token_out_addr = match req.external_submission.token_out.kind {
-            AssetKind::Native => Address::ZERO,
-            AssetKind::Erc20(addr) => addr,
+        // R2-M7: Enforce strictly ONE quoted swap call in the lowering request so no caller can
+        // attach unrelated mint/transfer/airdrop calls that inflate `recipient` output deltas!
+        if req.external_lowering_request.calls.len() != 1 {
+            return Err(RuntimeError::Routing(
+                RoutingError::ExternalQuoteUnverified(
+                    "external quote simulation MUST execute exactly one quoted swap call (multi-call bundles rejected)",
+                ),
+            ));
+        }
+        let Some(single_call) = req.external_lowering_request.calls.first() else {
+            return Err(RuntimeError::Routing(
+                RoutingError::ExternalQuoteUnverified("external quote call list is empty"),
+            ));
         };
-        let out_token_id =
-            req.pool_snapshot
-                .token_id(token_out_addr)
-                .ok_or(RuntimeError::Routing(RoutingError::InvalidSnapshot(
-                    "external quote token_out missing from pinned PoolSnapshot",
-                )))?;
+        if single_call.target != req.external_submission.target {
+            return Err(RuntimeError::Routing(
+                RoutingError::ExternalQuoteUnverified(
+                    "external quote lowering call target does not match submission target",
+                ),
+            ));
+        }
+        let expected_native_value = match req.external_submission.token_in.kind {
+            AssetKind::Native => req.external_submission.amount_in,
+            AssetKind::Erc20(_) => U256::ZERO,
+        };
+        if single_call.native_value != expected_native_value
+            || req.external_lowering_request.native_value != expected_native_value
+        {
+            return Err(RuntimeError::Routing(
+                RoutingError::ExternalQuoteUnverified(
+                    "external quote native_value disagrees with submission token_in / amount_in",
+                ),
+            ));
+        }
+
+        let guard_address = req
+            .external_lowering_request
+            .post_condition_guard
+            .as_ref()
+            .map(|g| g.guard_address);
+        let sender = req.external_lowering_request.sender;
+        let executor = req.external_lowering_request.executor;
+        let exec_target = req.external_lowering_request.target;
 
         let simulation = self.lower_and_simulate(LowerAndSimulateRequest {
             lowering_request: req.external_lowering_request,
@@ -956,64 +1000,71 @@ impl HpmRuntime {
             now_unix_secs: req.now_unix_secs,
         })?;
 
+        if simulation.sealed.bundle.transactions.len() != 1 {
+            return Err(RuntimeError::Routing(
+                RoutingError::ExternalQuoteUnverified(
+                    "external quote lowered bundle must be a single atomic transaction",
+                ),
+            ));
+        }
+
         let report = &simulation.simulation.report;
         let cert = report.certificate.as_ref().ok_or(RuntimeError::Routing(
             RoutingError::ExternalQuoteUnverified(
                 "external quote REVM simulation did not issue a valid SimulationCertificate",
             ),
         ))?;
-        if !report.success || report.risk_alerts.iter().any(|a| a.blocks_approval) {
-            return Err(RuntimeError::Routing(
-                RoutingError::ExternalQuoteUnverified(
-                    "external quote REVM simulation reverted or triggered a blocking safety alert",
-                ),
-            ));
-        }
-
-        let executed_external_call = simulation.simulation.call_frames.iter().any(|frame| {
-            frame.succeeded
-                && frame.committed
-                && frame.target == req.external_submission.target
-                && frame.input.as_ref() == req.external_calldata
-        });
-        if !executed_external_call {
-            return Err(RuntimeError::Routing(
-                RoutingError::ExternalQuoteUnverified(
-                    "REVM call trace did not commit the exact submitted external (target, calldata)",
-                ),
-            ));
-        }
-
-        let revm_amount_out =
-            extract_positive_token_delta(report, req.recipient, req.external_submission.token_out)?;
-        let revm_gas_used = report.gas_breakdown.tx_gas_used;
-        let total_fee_wei = U256::from_str_radix(&report.gas_breakdown.total_native_fee_wei, 10)
+        verify_report_matches_certificate(report, cert, &simulation.simulation.outcome_evidence)
             .map_err(|_| {
                 RuntimeError::Routing(RoutingError::ExternalQuoteUnverified(
-                    "invalid total_fee_wei emitted by REVM gas breakdown",
+                    "external quote SimulationReport failed cryptographic certificate verification",
                 ))
             })?;
-        let revm_gas_cost_out_token =
-            convert_wei_fee_to_token_units_ceil(req.pool_snapshot, total_fee_wei, out_token_id)?;
 
-        let revm_net_value_base = report
-            .dual_valuation
-            .swap_realizable_base
-            .as_deref()
-            .or(report.dual_valuation.onchain_mark_base.as_deref())
-            .and_then(|s| U256::from_str_radix(s, 10).ok())
-            .unwrap_or(U256::ZERO);
+        verify_single_quote_call_frame_attribution(
+            &simulation.simulation.call_frames,
+            exec_target,
+            executor,
+            req.external_submission.target,
+            req.external_calldata,
+            guard_address,
+        )?;
 
-        let receipt = VerifiedExternalQuoteReceipt {
-            target: req.external_submission.target,
-            calldata_hash: observed_calldata_hash,
-            snapshot_block_hash: pinned_hash,
-            simulation_outcome_digest: cert.simulation_outcome_digest,
-            revm_amount_out,
-            revm_gas_used,
-            revm_gas_cost_out_token,
-            revm_net_value_base,
-        };
+        let total_native_fee_wei =
+            U256::from_str_radix(&report.gas_breakdown.total_native_fee_wei, 10).map_err(|_| {
+                RuntimeError::Routing(RoutingError::ExternalQuoteUnverified(
+                    "invalid total_native_fee_wei emitted by REVM gas breakdown",
+                ))
+            })?;
+        let call_attributed_input_debited = extract_quote_input_debit(
+            report,
+            sender,
+            req.external_submission.token_in,
+            total_native_fee_wei,
+        )?;
+        let call_attributed_output_credited = extract_quote_output_credit(
+            report,
+            sender,
+            req.recipient,
+            req.external_submission.token_out,
+            total_native_fee_wei,
+        )?;
+
+        let receipt = VerifiedExternalQuoteReceipt::from_verified_simulation(
+            ExternalQuoteSimulationEvidence {
+                snapshot: req.pool_snapshot,
+                report,
+                expected_execution_id: simulation.sealed.execution_id.0,
+                quoted_target: req.external_submission.target,
+                quoted_calldata: req.external_calldata,
+                sender,
+                recipient: req.recipient,
+                input_token: req.external_submission.token_in,
+                output_token: req.external_submission.token_out,
+                call_attributed_input_debited,
+                call_attributed_output_credited,
+            },
+        )?;
         let comparison = compare_local_vs_external_quote(
             req.local_candidate,
             req.external_submission,
@@ -1079,10 +1130,11 @@ impl HpmRuntime {
         }
 
         let live_now = broadcaster.effective_now_unix_secs(req.grant.now_unix_secs)?;
-        let boundary_proofs = self.resolve_live_boundary_proofs(
+        let boundary_claims = self.resolve_live_submission_claims(
             req.bundle,
             req.certificate,
             req.simulation_report,
+            req.simulation_outcome_evidence,
             recomputed_exec_id,
             live_now,
         )?;
@@ -1092,31 +1144,81 @@ impl HpmRuntime {
             certificate: req.certificate,
             expected_approval_digest: req.grant.expected_approval_digest,
             now_unix_secs: live_now,
-            boundary_proofs: &boundary_proofs,
+            saga_store: self.saga_store.as_deref(),
+            boundary_claims: &boundary_claims,
             mode: req.grant.mode,
         };
 
-        let receipt = match req.signing {
+        let result = match req.signing {
             ExecutionSigningInput::Signer(signer) => {
-                broadcaster.broadcast_bundle(&auth, signer).await?
+                broadcaster.broadcast_bundle(&auth, signer).await
             }
             ExecutionSigningInput::ExternallySignedRawTxs(raw_txs) => {
                 broadcaster
                     .broadcast_externally_signed_bundle(&auth, raw_txs)
-                    .await?
+                    .await
             }
         };
-        Ok(receipt)
+        match result {
+            Ok(receipt) => Ok(receipt),
+            Err(err) => {
+                // If pre-broadcast validation failed BEFORE journaling tx 0, release the newly
+                // acquired submission claims so custody holds or re-approvals are not blocked.
+                if !boundary_claims.is_empty()
+                    && matches!(
+                        broadcaster.journal().load_entry(recomputed_exec_id, 0),
+                        Ok(None)
+                    )
+                    && let Some(saga_store) = self.saga_store.as_deref()
+                {
+                    for claim in &boundary_claims {
+                        let _ =
+                            saga_store.release_submission_claim(claim.saga_id(), claim.claim_id());
+                    }
+                }
+                Err(RuntimeError::Exec(err))
+            }
+        }
     }
 
-    fn resolve_live_boundary_proofs(
+    /// Resumes an interrupted `ReservedPendingBroadcast` journal entry strictly enforcing the
+    /// durably persisted `(bundle_expires_at_unix_secs, approval_expires_at_unix_secs)` deadlines
+    /// and live `CrossChainSagaStore` submission claims (`R2-B1` / `M1` / `M3`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::MissingComponent`] or [`RuntimeError::Exec`] if the broadcaster is
+    /// missing, the journal entry is absent/unresumable, any persisted deadline expired, or live
+    /// saga authorization is no longer active.
+    pub async fn resume_pending_execution(
+        &self,
+        execution_id: ExecutionId,
+        tx_index: u32,
+        now_unix_secs: u64,
+    ) -> Result<BroadcastedTx, RuntimeError> {
+        let broadcaster = self
+            .broadcaster
+            .as_deref()
+            .ok_or(RuntimeError::MissingComponent("broadcaster"))?;
+        Ok(broadcaster
+            .resume_pending_broadcast(
+                execution_id,
+                tx_index,
+                self.saga_store.as_deref(),
+                now_unix_secs,
+            )
+            .await?)
+    }
+
+    fn resolve_live_submission_claims(
         &self,
         bundle: &LoweredBundle,
         certificate: Option<&SimulationCertificate>,
         simulation_report: Option<&SimulationReport>,
+        simulation_outcome_evidence: Option<&SimulationOutcomeEvidence>,
         exec_id: ExecutionId,
         live_now: u64,
-    ) -> Result<Vec<BoundaryReservationProof>, RuntimeError> {
+    ) -> Result<Vec<BoundarySubmissionClaim>, RuntimeError> {
         if bundle.wave == 0 && bundle.required_boundaries.is_empty() {
             return Ok(Vec::new());
         }
@@ -1138,58 +1240,68 @@ impl HpmRuntime {
         })?;
         let report = simulation_report.ok_or(RuntimeError::ApprovalRejected {
             detail: Cow::Borrowed(
-                "B1/FC-07: Wave 1+ execution requires certified SimulationReport to verify actual bundle spend debit",
+                "R2-B2/FC-07: Wave 1+ execution requires certified SimulationReport to verify actual bundle spend debit",
             ),
         })?;
-        if !report.success
-            || report.certificate.as_ref() != Some(cert)
-            || report.approval_digest != cert.approval_digest
-            || report.block_ref != bundle.block_ref
-            || report.risk_alerts.iter().any(|a| a.blocks_approval)
-        {
+        let evidence = simulation_outcome_evidence.ok_or(RuntimeError::ApprovalRejected {
+            detail: Cow::Borrowed(
+                "R2-B2/FC-07: Wave 1+ execution requires sealed SimulationOutcomeEvidence authenticating SimulationReport token_deltas",
+            ),
+        })?;
+        if report.block_ref != bundle.block_ref {
             return Err(RuntimeError::ApprovalRejected {
                 detail: Cow::Borrowed(
-                    "B1/FC-07: SimulationReport does not match certified passing Wave 1+ bundle",
+                    "R2-B2/FC-07: SimulationReport block_ref disagrees with Wave 1+ bundle",
                 ),
             });
         }
+        if cert.execution_id != exec_id.0 {
+            return Err(RuntimeError::ApprovalRejected {
+                detail: Cow::Borrowed(
+                    "R2-B2/FC-07: SimulationCertificate execution_id disagrees with Wave 1+ bundle",
+                ),
+            });
+        }
+        verify_report_matches_certificate(report, cert, evidence).map_err(|_| {
+            RuntimeError::ApprovalRejected {
+                detail: Cow::Borrowed(
+                    "R2-B2/FC-07: SimulationReport token_deltas failed cryptographic verification against SimulationCertificate",
+                ),
+            }
+        })?;
 
         let active_sagas = saga_store.list_active_sagas()?;
-        let mut live_envelopes = Vec::with_capacity(bundle.required_boundaries.len());
-        for &boundary_id in &bundle.required_boundaries {
-            let mut matched_saga: Option<&SagaRecord> = None;
-            for saga in &active_sagas {
-                if saga.boundary_id == boundary_id && saga.state == SagaState::PostAsyncApproved {
-                    if matched_saga.is_some() {
-                        return Err(RuntimeError::ApprovalRejected {
-                            detail: Cow::Borrowed(
-                                "B1/FC-07: multiple live PostAsyncApproved sagas found for required boundary",
-                            ),
-                        });
-                    }
-                    matched_saga = Some(saga);
-                }
+        let mut claims: Vec<BoundarySubmissionClaim> =
+            Vec::with_capacity(bundle.required_boundaries.len());
+        let acquire_res: Result<(), RuntimeError> = (|| {
+            for &boundary_id in &bundle.required_boundaries {
+                let saga = find_unique_approved_saga(&active_sagas, boundary_id)?;
+                let actual_spend = derive_actual_bundle_spend(
+                    bundle,
+                    report,
+                    saga.expected_dst_asset,
+                    saga.recipient,
+                )?;
+                let claim = saga_store.acquire_submission_claim(AcquireSubmissionClaimRequest {
+                    boundary_id,
+                    expected_exec_id: exec_id,
+                    expected_dst_chain: bundle.chain,
+                    certified_debit_amount: actual_spend,
+                    simulation_outcome_digest: cert.simulation_outcome_digest,
+                    now_unix_secs: live_now,
+                })?;
+                claims.push(claim);
             }
-            let saga = matched_saga.ok_or(RuntimeError::ApprovalRejected {
-                detail: Cow::Borrowed(
-                    "B1/FC-07: no live PostAsyncApproved saga in CrossChainSagaStore for required boundary",
-                ),
-            })?;
-            let actual_spend = derive_actual_bundle_spend(
-                bundle,
-                report,
-                saga.expected_dst_asset,
-                saga.recipient,
-            )?;
-            let live_env = saga_store.verify_live_post_async_boundary(
-                boundary_id,
-                exec_id,
-                actual_spend,
-                live_now,
-            )?;
-            live_envelopes.push(live_env);
+            Ok(())
+        })();
+        if let Err(err) = acquire_res {
+            for acquired in &claims {
+                let _ =
+                    saga_store.release_submission_claim(acquired.saga_id(), acquired.claim_id());
+            }
+            return Err(err);
         }
-        convert_boundary_envelopes(&live_envelopes)
+        Ok(claims)
     }
 
     /// Reconciles a durable journal entry against live canonical chain state via
@@ -1384,23 +1496,21 @@ impl HpmRuntime {
         }
     }
 
-    /// Commits post-async destination settlement in [`CrossChainSagaStore`] ONLY after verifying
-    /// the destination transaction in `self.broadcaster.journal()`, reconciling a canonical
-    /// onchain receipt with `evm_succeeded == true`, and confirming block canonicality via `erpc`
-    /// (`M2`).
+    /// Commits post-async destination settlement in [`CrossChainSagaStore`] strictly through
+    /// [`Broadcaster::verify_and_settle_post_async_saga`] (`R2-M1` / `M2`).
+    ///
+    /// Verifies ALL `0..total_bundle_txs` envelopes in `ExecutionJournal`, reconciles canonical
+    /// onchain receipts with `evm_succeeded == true` for every envelope, and derives settled spend
+    /// strictly from the durable saga record (never trusting caller-supplied `tx_index` or spend).
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError::MissingComponent`], [`RuntimeError::ApprovalRejected`],
-    /// [`RuntimeError::Exec`], [`RuntimeError::Rpc`], or [`RuntimeError::Bridge`] if the journal
-    /// entry is missing, receipt is pending/reverted/reorged, canonical block check fails, or
-    /// saga settlement invariants fail.
+    /// Returns [`RuntimeError::MissingComponent`] or [`RuntimeError::Exec`] if any required
+    /// envelope is missing/unconfirmed/reverted/reorged or saga settlement invariants fail.
     pub async fn commit_post_async_settlement(
         &self,
         saga_id: B256,
-        broadcast_exec_id: ExecutionId,
-        tx_index: u32,
-        broadcast_spend_amt: U256,
+        execution_id: ExecutionId,
         now_unix_secs: u64,
     ) -> Result<SagaRecord, RuntimeError> {
         let saga_store = self
@@ -1411,88 +1521,9 @@ impl HpmRuntime {
             .broadcaster
             .as_deref()
             .ok_or(RuntimeError::MissingComponent("broadcaster"))?;
-        let erpc = self
-            .erpc
-            .as_deref()
-            .ok_or(RuntimeError::MissingComponent("erpc"))?;
-
-        let saga = saga_store
-            .load_saga(saga_id)?
-            .ok_or(hpm_bridge::BridgeError::SagaNotFound(saga_id))?;
-
-        let journal_entry = broadcaster
-            .journal()
-            .load_entry(broadcast_exec_id, tx_index)?
-            .ok_or(RuntimeError::ApprovalRejected {
-                detail: Cow::Borrowed(
-                    "M2: destination transaction not found in durable ExecutionJournal",
-                ),
-            })?;
-        if journal_entry.chain != saga.dst_chain {
-            return Err(RuntimeError::ApprovalRejected {
-                detail: Cow::Borrowed(
-                    "M2: journaled destination transaction chain disagrees with saga.dst_chain",
-                ),
-            });
-        }
-
-        let recon = broadcaster
-            .reconcile_journal_entry(broadcast_exec_id, tx_index, now_unix_secs)
-            .await?;
-        let (tx_hash, block_hash, block_number) = match recon {
-            ReconciliationOutcome::Confirmed {
-                tx_hash,
-                block_hash,
-                block_number,
-                evm_succeeded: true,
-            } => (tx_hash, block_hash, block_number),
-            ReconciliationOutcome::Confirmed {
-                evm_succeeded: false,
-                ..
-            } => {
-                return Err(RuntimeError::ApprovalRejected {
-                    detail: Cow::Borrowed(
-                        "M2: destination transaction reverted onchain (status == 0); cannot settle saga",
-                    ),
-                });
-            }
-            _ => {
-                return Err(RuntimeError::ApprovalRejected {
-                    detail: Cow::Borrowed(
-                        "M2: destination transaction has not confirmed canonically; cannot settle saga",
-                    ),
-                });
-            }
-        };
-
-        if journal_entry.raw_tx_digest != tx_hash {
-            return Err(RuntimeError::ApprovalRejected {
-                detail: Cow::Borrowed(
-                    "M2: reconciled receipt tx_hash disagrees with ExecutionJournal raw_tx_digest",
-                ),
-            });
-        }
-
-        let canonical_hdr = erpc
-            .fetch_snapshot_header(saga.dst_chain, BlockNumberOrTag::Number(block_number))
-            .await?;
-        if canonical_hdr.block_hash != block_hash {
-            return Err(RuntimeError::ApprovalRejected {
-                detail: Cow::Borrowed(
-                    "M2: destination receipt block_hash is not canonical at confirmed block_number",
-                ),
-            });
-        }
-
-        let proof = ConfirmedDestExecutionProof::new_verified_succeeded(
-            broadcast_exec_id,
-            broadcast_spend_amt,
-            saga.dst_chain,
-            tx_hash,
-            block_hash,
-            block_number,
-        );
-        Ok(saga_store.commit_post_async_settled(saga_id, &proof, now_unix_secs)?)
+        Ok(broadcaster
+            .verify_and_settle_post_async_saga(saga_store, saga_id, execution_id, now_unix_secs)
+            .await?)
     }
 
     /// Executes 100% general arbitrary-wallet RPC-only discovery (`hpm-indexer`), archive
@@ -1800,89 +1831,237 @@ fn bind_single_simulation_to_plan(
     }
 }
 
-/// Converts authenticated `hpm-bridge` [`BoundaryProofEnvelope`]s into `hpm-exec`
-/// [`BoundaryReservationProof`]s while verifying each BLAKE3 digest fail-closed.
-///
-/// # Errors
-///
-/// Returns [`RuntimeError::ApprovalRejected`] if any boundary envelope digest is zero or
-/// tampered.
-pub fn convert_boundary_envelopes(
-    envelopes: &[BoundaryProofEnvelope],
-) -> Result<Vec<BoundaryReservationProof>, RuntimeError> {
-    let mut proofs = Vec::with_capacity(envelopes.len());
-    for env in envelopes {
-        let recomputed = env.compute_digest();
-        if env.reservation_digest.is_zero() || recomputed != env.reservation_digest {
-            return Err(RuntimeError::ApprovalRejected {
-                detail: Cow::Borrowed(
-                    "FC-07: BoundaryProofEnvelope failed BLAKE3 digest verification",
-                ),
-            });
+fn verify_single_quote_call_frame_attribution(
+    frames: &[hpm_sim::CallFrame],
+    exec_target: ExecutionTarget,
+    executor: Address,
+    quoted_target: Address,
+    quoted_calldata: &[u8],
+    guard_address: Option<Address>,
+) -> Result<(), RuntimeError> {
+    let mut depth0_count: usize = 0;
+    let mut matched_quote_calls: usize = 0;
+
+    match exec_target {
+        ExecutionTarget::RawCalldata => {
+            for frame in frames {
+                if frame.depth == 0 {
+                    depth0_count = depth0_count.saturating_add(1);
+                    if frame.succeeded
+                        && frame.committed
+                        && frame.target == quoted_target
+                        && frame.input.as_ref() == quoted_calldata
+                    {
+                        matched_quote_calls = matched_quote_calls.saturating_add(1);
+                    } else {
+                        return Err(RuntimeError::Routing(
+                            RoutingError::ExternalQuoteUnverified(
+                                "direct external quote top-level call frame diverged from submitted (target, calldata)",
+                            ),
+                        ));
+                    }
+                }
+            }
+            if depth0_count != 1 || matched_quote_calls != 1 {
+                return Err(RuntimeError::Routing(
+                    RoutingError::ExternalQuoteUnverified(
+                        "direct external quote MUST commit exactly one top-level call matching (target, calldata)",
+                    ),
+                ));
+            }
         }
-        let proof = BoundaryReservationProof::new_authenticated(BoundaryReservationParams {
-            boundary_id: env.boundary_id,
-            saga_id: env.saga_id,
-            receipt_key: env.receipt_key,
-            reserved_for_execution_id: env.reserved_for_execution_id,
-            dst_asset: env.dst_asset,
-            verified_delivered_amount: env.verified_delivered_amount,
-            approved_spend_amount: env.approved_spend_amount,
-            actual_bundle_spend_amount: env.actual_bundle_spend_amount,
-            approval_version: env.approval_version,
-            approval_expires_at_unix_secs: env.approval_expires_at_unix_secs,
-            store_verified_at_unix_secs: env.store_verified_at_unix_secs,
-            dst_block_hash: env.dst_block_hash,
-            dst_block_number: env.dst_block_number,
-        });
-        if proof.reservation_digest != env.reservation_digest {
-            return Err(RuntimeError::ApprovalRejected {
-                detail: Cow::Borrowed(
-                    "FC-07: hpm-exec BoundaryReservationProof digest diverged from bridge envelope",
-                ),
-            });
+        ExecutionTarget::Multicall3 | ExecutionTarget::Weiroll | ExecutionTarget::Makina { .. } => {
+            let mut non_guard_depth1_count: usize = 0;
+            for frame in frames {
+                if frame.depth == 0 {
+                    depth0_count = depth0_count.saturating_add(1);
+                    if !frame.succeeded || !frame.committed || frame.target != executor {
+                        return Err(RuntimeError::Routing(
+                            RoutingError::ExternalQuoteUnverified(
+                                "external quote wrapper top-level call did not succeed against executor",
+                            ),
+                        ));
+                    }
+                } else if frame.depth == 1 {
+                    if guard_address == Some(frame.target) {
+                        if !frame.succeeded || !frame.committed {
+                            return Err(RuntimeError::Routing(
+                                RoutingError::ExternalQuoteUnverified(
+                                    "external quote HpmPostConditionGuard frame did not succeed",
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
+                    non_guard_depth1_count = non_guard_depth1_count.saturating_add(1);
+                    if frame.succeeded
+                        && frame.committed
+                        && frame.target == quoted_target
+                        && frame.input.as_ref() == quoted_calldata
+                    {
+                        matched_quote_calls = matched_quote_calls.saturating_add(1);
+                    } else {
+                        return Err(RuntimeError::Routing(
+                            RoutingError::ExternalQuoteUnverified(
+                                "external quote wrapper executed an unrelated non-guard subcall (multi-call inflation rejected)",
+                            ),
+                        ));
+                    }
+                }
+            }
+            if depth0_count != 1 || non_guard_depth1_count != 1 || matched_quote_calls != 1 {
+                return Err(RuntimeError::Routing(
+                    RoutingError::ExternalQuoteUnverified(
+                        "external quote wrapper MUST execute strictly one non-guard subcall matching (target, calldata)",
+                    ),
+                ));
+            }
         }
-        proofs.push(proof);
     }
-    Ok(proofs)
+    Ok(())
 }
 
-fn extract_positive_token_delta(
+fn parse_signed_token_delta(raw: &str) -> Result<(bool, U256), RuntimeError> {
+    if let Some(neg) = raw.strip_prefix('-') {
+        let mag = U256::from_str_radix(neg, 10).map_err(|_| {
+            RuntimeError::Routing(RoutingError::ExternalQuoteUnverified(
+                "invalid negative token delta in REVM report",
+            ))
+        })?;
+        Ok((true, mag))
+    } else {
+        let pos = raw.strip_prefix('+').unwrap_or(raw);
+        let mag = U256::from_str_radix(pos, 10).map_err(|_| {
+            RuntimeError::Routing(RoutingError::ExternalQuoteUnverified(
+                "invalid positive token delta in REVM report",
+            ))
+        })?;
+        Ok((false, mag))
+    }
+}
+
+fn extract_quote_input_debit(
     report: &SimulationReport,
-    account: Address,
-    asset: AssetId,
+    sender: Address,
+    input_token: AssetId,
+    total_native_fee_wei: U256,
 ) -> Result<U256, RuntimeError> {
     let delta = report
         .token_deltas
         .iter()
-        .find(|d| d.account == account && d.asset == asset)
+        .find(|d| d.account == sender && d.asset == input_token)
         .ok_or(RuntimeError::Routing(
             RoutingError::ExternalQuoteUnverified(
-                "REVM report missing recipient token_out delta for external quote",
+                "REVM report missing sender input_token delta for external quote",
             ),
         ))?;
-    let raw = delta.delta_raw_signed.as_str();
-    if raw.starts_with('-') {
+    let (is_neg, mag) = parse_signed_token_delta(delta.delta_raw_signed.as_str())?;
+    if !is_neg {
         return Err(RuntimeError::Routing(
             RoutingError::ExternalQuoteUnverified(
-                "external quote REVM simulation produced negative recipient token_out delta",
+                "external quote sender input_token delta was not a debit",
             ),
         ));
     }
-    let pos = raw.strip_prefix('+').unwrap_or(raw);
-    let parsed = U256::from_str_radix(pos, 10).map_err(|_| {
-        RuntimeError::Routing(RoutingError::ExternalQuoteUnverified(
-            "invalid positive recipient token_out delta in REVM report",
-        ))
-    })?;
-    if parsed.is_zero() {
+    let debited = match input_token.kind {
+        AssetKind::Native => mag
+            .checked_sub(total_native_fee_wei)
+            .ok_or(RuntimeError::Routing(
+                RoutingError::ExternalQuoteUnverified(
+                    "external quote sender native debit smaller than REVM tx fee",
+                ),
+            ))?,
+        AssetKind::Erc20(_) => mag,
+    };
+    if debited.is_zero() {
         return Err(RuntimeError::Routing(
             RoutingError::ExternalQuoteUnverified(
-                "external quote REVM simulation produced zero recipient token_out delta",
+                "external quote REVM simulation produced zero sender input_token debit",
             ),
         ));
     }
-    Ok(parsed)
+    Ok(debited)
+}
+
+fn extract_quote_output_credit(
+    report: &SimulationReport,
+    sender: Address,
+    recipient: Address,
+    output_token: AssetId,
+    total_native_fee_wei: U256,
+) -> Result<U256, RuntimeError> {
+    let delta = report
+        .token_deltas
+        .iter()
+        .find(|d| d.account == recipient && d.asset == output_token)
+        .ok_or(RuntimeError::Routing(
+            RoutingError::ExternalQuoteUnverified(
+                "REVM report missing recipient output_token delta for external quote",
+            ),
+        ))?;
+    let (is_neg, mag) = parse_signed_token_delta(delta.delta_raw_signed.as_str())?;
+    let credited = match output_token.kind {
+        AssetKind::Native if recipient == sender => {
+            if is_neg {
+                total_native_fee_wei
+                    .checked_sub(mag)
+                    .ok_or(RuntimeError::Routing(
+                        RoutingError::ExternalQuoteUnverified(
+                            "external quote produced net negative native output for sender",
+                        ),
+                    ))?
+            } else {
+                mag.checked_add(total_native_fee_wei)
+                    .ok_or(RuntimeError::Routing(
+                        RoutingError::ExternalQuoteUnverified(
+                            "external quote native output credit overflowed U256",
+                        ),
+                    ))?
+            }
+        }
+        AssetKind::Native | AssetKind::Erc20(_) => {
+            if is_neg {
+                return Err(RuntimeError::Routing(
+                    RoutingError::ExternalQuoteUnverified(
+                        "external quote REVM simulation produced negative recipient output_token delta",
+                    ),
+                ));
+            }
+            mag
+        }
+    };
+    if credited.is_zero() {
+        return Err(RuntimeError::Routing(
+            RoutingError::ExternalQuoteUnverified(
+                "external quote REVM simulation produced zero recipient output_token credit",
+            ),
+        ));
+    }
+    Ok(credited)
+}
+
+fn find_unique_approved_saga(
+    active_sagas: &[SagaRecord],
+    boundary_id: hpm_domain::BoundaryId,
+) -> Result<&SagaRecord, RuntimeError> {
+    let mut matched: Option<&SagaRecord> = None;
+    for saga in active_sagas {
+        if saga.boundary_id == boundary_id && saga.state == SagaState::PostAsyncApproved {
+            if matched.is_some() {
+                return Err(RuntimeError::ApprovalRejected {
+                    detail: Cow::Borrowed(
+                        "R2-B2/FC-07: multiple live PostAsyncApproved sagas found for required boundary",
+                    ),
+                });
+            }
+            matched = Some(saga);
+        }
+    }
+    matched.ok_or(RuntimeError::ApprovalRejected {
+        detail: Cow::Borrowed(
+            "R2-B2/FC-07: no live PostAsyncApproved saga in CrossChainSagaStore for required boundary",
+        ),
+    })
 }
 
 fn derive_actual_bundle_spend(
