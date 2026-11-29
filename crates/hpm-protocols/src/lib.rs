@@ -1,11 +1,17 @@
-//! Closed-enum Top-50 `DeFi` protocol adapters, exact `U256` swap/lending/vault/yield math,
-//! clean-room `alloy-sol-types` calldata encoders, and generalized RPC-only position discovery
-//! descriptors (`SPEC-05`).
+//! Declarative `.hcl` protocol module registry, exact `U256` swap/lending/vault/yield math,
+//! closed-enum Top-50 `DeFi` metadata catalog, clean-room `alloy-sol-types` ABI bindings, and
+//! generalized RPC-only position discovery descriptors (`SPEC-05`).
+//!
+//! Per-protocol action templates, contract bindings, and composition graphs live declaratively in
+//! Terraform-style `.hcl` modules under `protocols/` and are compiled by dogfooding our pure typed
+//! `hpm-hcl` compiler via [`ProtocolModuleRegistry`] (ZERO `rhai`, ZERO hardcoded per-protocol
+//! Rust action builders). Rust is reserved strictly for exact `U256` math kernels, lending health,
+//! Makina MSB/Merkle helpers, ABI descriptors, and generalized RPC-only discovery.
 //!
 //! Strictly obeys the Rust Engineering Constitution:
 //! - ZERO `dyn` trait objects, ZERO `Box` in hot paths, ZERO `unsafe`, ZERO `f32`/`f64`
 //! - ZERO non-test `unwrap`/`expect`/`panic!`/`as`-casts/unchecked indexing
-//! - ZERO network/RPC dependencies (`hpm-protocols -> {hpm-registry, hpm-pool-state, hpm-kernel, hpm-domain}`)
+//! - ZERO network/RPC dependencies (`hpm-protocols -> {hpm-hcl, hpm-registry, hpm-pool-state, hpm-kernel, hpm-domain}`)
 //! - ZERO hardcoded wallet addresses (`ADR-010`) and ZERO vendored BUSL-1.1 code (`ADR-017`).
 
 pub mod abi;
@@ -13,6 +19,7 @@ pub mod actions;
 pub mod catalog;
 pub mod discovery;
 pub mod error;
+pub mod hcl_modules;
 pub mod lending;
 pub mod makina;
 pub mod math;
@@ -20,8 +27,7 @@ pub mod vaults;
 pub mod yield_tokens;
 
 pub use actions::{
-    ActionCallStep, ActionExpansion, ActionRequest, AllowanceRequirement, DecomposedYieldSlice,
-    GaugeStakingStatus, LendingOp, PositionDecomposition, RawPositionState, SolidlyPoolFlavor,
+    DecomposedYieldSlice, GaugeStakingStatus, PositionDecomposition, RawPositionState,
 };
 pub use catalog::{
     ALL_PROTOCOLS, ChainMask, CustodyProfile, ExitLiquidityKind, ProtocolAdapter,
@@ -37,6 +43,11 @@ pub use discovery::{
     probe_moonwell_account_liquidity, probe_morpho_position, probe_univ4_pool_state,
 };
 pub use error::ProtocolError;
+pub use hcl_modules::{
+    CompiledDiscoveryBinding, PROTOCOLS_MANIFEST_SCHEMA_VERSION, ProtocolModuleEntry,
+    ProtocolModuleKind, ProtocolModuleRegistry, ProtocolModuleVerificationSummary,
+    derive_discovery_factories_from_compiled,
+};
 pub use hpm_domain::{ProtocolArchetype, ProtocolId, ReceiptStandard};
 pub use lending::{
     AaveV4SpokeContext, MorphoMarketState, aave_atoken_balance, aave_variable_debt_balance,

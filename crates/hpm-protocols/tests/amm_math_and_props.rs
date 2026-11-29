@@ -13,20 +13,27 @@ use hpm_protocols::math::balancer::{WeightedSwapParams, quote_weighted_exact_in}
 use hpm_protocols::math::clmm::{
     ClmmPoolView, MAX_SQRT_RATIO, MAX_TICK, MIN_SQRT_RATIO, MIN_TICK, SwapDirection,
     get_amount0_delta, get_amount1_delta, get_sqrt_ratio_at_tick, get_tick_at_sqrt_ratio,
-    max_hydrated_input_clmm, quote_clmm_exact_in,
+    max_hydrated_input_clmm, next_word_boundary_tick, quote_clmm_exact_in,
 };
 use hpm_protocols::math::curve_ng::{
     CurveNgPoolView, FEE_DENOM, compute_d, dynamic_fee, quote_curve_ng_exchange, ramped_a,
 };
 use hpm_protocols::math::erc4626::{
     Erc4626EdgeState, VaultDirection, convert_to_assets, convert_to_shares, quote_erc4626_edge,
+    vault_wide_max_redeem_shares,
 };
-use hpm_protocols::math::fixed::{WAD, exp_wad, ln_wad, mul_div_up, pow_wad_down, pow_wad_up};
+use hpm_protocols::math::fixed::{
+    PPM_DENOM, WAD, div_wad_down, exp_wad, ln_wad, mul_div_down, mul_div_up, mul_wad_down,
+    pow_wad_down, pow_wad_up,
+};
 use hpm_protocols::math::pendle::{
-    IMPLIED_RATE_TIME, PendleMarketState, PendleSwapDirection, implied_apy_bps,
-    quote_pendle_exact_in, quote_pendle_post_maturity_redeem,
+    DEFAULT_RESERVE_FEE_PERCENT, IMPLIED_RATE_TIME, PendleMarketState, PendleSwapDirection,
+    implied_apy_bps, quote_pendle_exact_in, quote_pendle_exact_in_with_reserve_fee,
+    quote_pendle_post_maturity_redeem,
 };
-use hpm_protocols::math::solidly::{quote_stable_exact_in, stable_k_wad};
+use hpm_protocols::math::solidly::{
+    quote_solidly_exact_in, quote_stable_exact_in, quote_volatile_exact_in, stable_k_wad,
+};
 use hpm_protocols::math::univ2::quote_exact_in_bps;
 use hpm_protocols::math::univ4::{
     AllowlistedHookEntry, DYNAMIC_FEE_FLAG, HookBytecodeStatus, HookPermissionFlags,
@@ -1139,6 +1146,571 @@ fn curve_ng_rejects_zero_amp_and_out_of_bounds_fees() {
     };
     assert!(matches!(
         quote_curve_ng_exchange(&zero_amp, 0, 1, WAD),
+        Err(ProtocolError::InvalidParameters(_))
+    ));
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "M14 Pendle treasury fee deduction, post-trade implied rate continuity, and PoolOverlay [PT, SY] orientation test"
+)]
+fn pendle_treasury_fee_deduction_and_post_trade_implied_rate_parity() {
+    let now = 1_750_000_000u64;
+    let t_rem = IMPLIED_RATE_TIME / 2;
+    let expiry = now + t_rem;
+    let p_state = PendleMarketState {
+        total_pt: 1_000_000_000_000_000_000_000_000i128,
+        total_sy: 1_000_000_000_000_000_000_000_000i128,
+        total_lp: 1_000_000_000_000_000_000_000_000i128,
+        expiry,
+        scalar_root: 10_000_000_000_000_000_000i128,
+        initial_anchor: 1_050_000_000_000_000_000i128,
+        ln_fee_rate_root: 5_000_000_000_000_000u64, // 0.5% annualized ln fee root
+        last_ln_implied_rate: 80_000_000_000_000_000u64, // ~8% APY
+        py_index_stored: U256::from(1_050_000_000_000_000_000u128),
+    };
+    let dx = U256::from(50_000u64) * WAD;
+
+    // 1. PtForSy: treasury fee share (80%) is subtracted from post-state total_sy.
+    let sell_pt = quote_pendle_exact_in(&p_state, PendleSwapDirection::PtForSy, dx, now).unwrap();
+    let expected_treasury_sell = mul_div_down(
+        sell_pt.fee_sy,
+        U256::from(DEFAULT_RESERVE_FEE_PERCENT),
+        U256::from(100u64),
+    )
+    .unwrap();
+    assert!(expected_treasury_sell > U256::ZERO);
+    assert_eq!(sell_pt.treasury_fee_sy, expected_treasury_sell);
+    let expected_sy_after_sell =
+        U256::from(p_state.total_sy.unsigned_abs()) - sell_pt.amount_out - sell_pt.treasury_fee_sy;
+    assert_eq!(
+        U256::from(sell_pt.post_state.total_sy.unsigned_abs()),
+        expected_sy_after_sell,
+        "PtForSy post_state.total_sy MUST deduct treasury_fee_sy"
+    );
+
+    // 2. SyForPt: treasury fee share (80%) is subtracted from incoming SY added to total_sy.
+    let buy_pt = quote_pendle_exact_in(&p_state, PendleSwapDirection::SyForPt, dx, now).unwrap();
+    let expected_treasury_buy = mul_div_down(
+        buy_pt.fee_sy,
+        U256::from(DEFAULT_RESERVE_FEE_PERCENT),
+        U256::from(100u64),
+    )
+    .unwrap();
+    assert!(expected_treasury_buy > U256::ZERO);
+    assert_eq!(buy_pt.treasury_fee_sy, expected_treasury_buy);
+    let expected_sy_after_buy =
+        U256::from(p_state.total_sy.unsigned_abs()) + dx - buy_pt.treasury_fee_sy;
+    assert_eq!(
+        U256::from(buy_pt.post_state.total_sy.unsigned_abs()),
+        expected_sy_after_buy,
+        "SyForPt post_state.total_sy MUST deduct treasury_fee_sy"
+    );
+
+    // 3. Explicit 0% reserve_fee_percent retains 100% of fees in total_sy; >100% fails closed.
+    let zero_treasury =
+        quote_pendle_exact_in_with_reserve_fee(&p_state, PendleSwapDirection::PtForSy, dx, now, 0)
+            .unwrap();
+    assert_eq!(zero_treasury.treasury_fee_sy, U256::ZERO);
+    assert_eq!(
+        U256::from(zero_treasury.post_state.total_sy.unsigned_abs()),
+        U256::from(p_state.total_sy.unsigned_abs()) - zero_treasury.amount_out
+    );
+    assert!(matches!(
+        quote_pendle_exact_in_with_reserve_fee(
+            &p_state,
+            PendleSwapDirection::PtForSy,
+            dx,
+            now,
+            101
+        ),
+        Err(ProtocolError::InvalidParameters(_))
+    ));
+
+    // 4. Verify post-trade `last_ln_implied_rate` preserves the exact logit rateAnchor using
+    // POST-TRADE `(total_pt_after, total_sy_after)` (not stale pre-trade total_sy!).
+    let rate_scalar = mul_div_down(
+        U256::from(p_state.scalar_root.unsigned_abs()),
+        U256::from(IMPLIED_RATE_TIME),
+        U256::from(t_rem),
+    )
+    .unwrap();
+    let pre_asset = mul_wad_down(
+        U256::from(p_state.total_sy.unsigned_abs()),
+        p_state.py_index_stored,
+    )
+    .unwrap();
+    let pre_pt = U256::from(p_state.total_pt.unsigned_abs());
+    let pre_p = div_wad_down(pre_pt, pre_pt + pre_asset).unwrap();
+    let pre_ln_p = ln_wad(div_wad_down(pre_p, WAD - pre_p).unwrap()).unwrap();
+    let pre_rate_arg = alloy_primitives::I256::try_from(
+        mul_div_down(
+            U256::from(p_state.last_ln_implied_rate),
+            U256::from(t_rem),
+            U256::from(IMPLIED_RATE_TIME),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let pre_rate_i =
+        alloy_primitives::I256::try_from(exp_wad(pre_rate_arg, Rounding::Down).unwrap()).unwrap();
+    let pre_shift = {
+        let neg = pre_ln_p.is_negative();
+        let mag = mul_div_down(pre_ln_p.unsigned_abs(), WAD, rate_scalar).unwrap();
+        let v = alloy_primitives::I256::try_from(mag).unwrap();
+        if neg { -v } else { v }
+    };
+    let pre_anchor = pre_rate_i - pre_shift;
+
+    // Reconstruct anchor from post-trade `(total_pt, total_sy, last_ln_implied_rate)`!
+    let post_pt = U256::from(sell_pt.post_state.total_pt.unsigned_abs());
+    let post_sy = U256::from(sell_pt.post_state.total_sy.unsigned_abs());
+    let post_asset = mul_wad_down(post_sy, p_state.py_index_stored).unwrap();
+    let post_p = div_wad_down(post_pt, post_pt + post_asset).unwrap();
+    let post_ln_p = ln_wad(div_wad_down(post_p, WAD - post_p).unwrap()).unwrap();
+    let post_rate_arg = alloy_primitives::I256::try_from(
+        mul_div_down(
+            U256::from(sell_pt.post_state.last_ln_implied_rate),
+            U256::from(t_rem),
+            U256::from(IMPLIED_RATE_TIME),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let post_rate_i =
+        alloy_primitives::I256::try_from(exp_wad(post_rate_arg, Rounding::Down).unwrap()).unwrap();
+    let post_shift = {
+        let neg = post_ln_p.is_negative();
+        let mag = mul_div_down(post_ln_p.unsigned_abs(), WAD, rate_scalar).unwrap();
+        let v = alloy_primitives::I256::try_from(mag).unwrap();
+        if neg { -v } else { v }
+    };
+    let post_anchor = post_rate_i - post_shift;
+
+    // Anchors must agree to within tight integer ln/exp truncation (< 1e-12 WAD = 1e6 wei)!
+    let anchor_diff = (post_anchor - pre_anchor).unsigned_abs();
+    assert!(
+        anchor_diff < U256::from(1_000_000u64),
+        "post-trade last_ln_implied_rate must preserve logit anchor using post-trade (pt, sy), diff={anchor_diff}"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "M15 Aerodrome v2 Volatile and Stable 2-leg sequential PoolOverlay replay parity"
+)]
+fn aerodrome_v2_volatile_and_stable_sequential_two_leg_overlay_excludes_fees() {
+    let fee_ppm = 3_000u32; // 0.30%
+    let r0 = U256::from(1_000_000u64) * WAD;
+    let r1 = U256::from(1_000_000u64) * WAD;
+    let dx = U256::from(100_000u64) * WAD;
+    let expected_fee = mul_div_down(dx, U256::from(fee_ppm), PPM_DENOM).unwrap();
+    let expected_net_in = dx - expected_fee;
+    assert_eq!(expected_fee, U256::from(300u64) * WAD);
+
+    // 1. Direct Volatile & Stable single-leg checks: new_reserve_in == r0 + (dx - fee_paid).
+    let vol1 = quote_volatile_exact_in(r0, r1, dx, fee_ppm).unwrap();
+    assert_eq!(vol1.fee_paid, expected_fee);
+    assert_eq!(
+        vol1.new_reserve_in,
+        r0 + expected_net_in,
+        "Aerodrome volatile MUST NOT retain fee_paid inside reserve_in"
+    );
+    assert_eq!(vol1.new_reserve_out, r1 - vol1.amount_out);
+
+    let stb1 = quote_stable_exact_in(r0, r1, WAD, WAD, dx, fee_ppm).unwrap();
+    assert_eq!(stb1.fee_paid, expected_fee);
+    assert_eq!(
+        stb1.new_reserve_in,
+        r0 + expected_net_in,
+        "Aerodrome stable MUST NOT retain fee_paid inside reserve_in"
+    );
+    assert_eq!(stb1.new_reserve_out, r1 - stb1.amount_out);
+
+    // 2. Build a 2-pool PoolSnapshot (Pool 0 = AeroV2 Volatile, Pool 1 = AeroV2 Stable) and
+    // verify 2-leg sequential PoolOverlay + apply_pool_swap replay matches exact net-reserve math
+    // to 0 wei and strictly differs from buggy gross-reserve retention!
+    let t0 = TokenId(0);
+    let t1 = TokenId(1);
+    let tokens = vec![
+        TokenMeta {
+            address: AddressBytes::from(Address::repeat_byte(0x20)),
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+        },
+        TokenMeta {
+            address: AddressBytes::from(Address::repeat_byte(0x21)),
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+        },
+    ];
+    let active =
+        PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+    let csr = PoolGraphCsr::build(
+        2,
+        &[&[t0, t1], &[t0, t1]],
+        vec![
+            PoolLocator {
+                protocol_tag: PoolKindTag::AeroV2,
+                flags: active,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::AeroV2,
+                flags: active,
+                row_index: 1,
+            },
+        ],
+    )
+    .unwrap();
+    let bitmaps = PoolBitmaps::from_csr(&csr);
+    let mut snap = PoolSnapshot::new(
+        PoolSnapshotHeader {
+            chain_id: 8453,
+            block_number: 30_000_000,
+            block_hash: B256Bytes::from(B256::repeat_byte(0xAB)),
+            parent_hash: B256Bytes::from(B256::repeat_byte(0xAC)),
+            state_root: B256Bytes::from(B256::repeat_byte(0xAD)),
+            timestamp: 1_750_000_000,
+        },
+        tokens,
+        csr,
+        bitmaps,
+    );
+    for (idx, kind) in [
+        (0u32, SolidlyCurveKind::Volatile),
+        (1u32, SolidlyCurveKind::Stable),
+    ] {
+        snap.aero_v2.pool_ids.push(PoolId(idx));
+        snap.aero_v2
+            .addresses
+            .push(AddressBytes::from(Address::repeat_byte(
+                0xB0 + u8::try_from(idx).unwrap(),
+            )));
+        snap.aero_v2.reserve0.push(U256Bytes::from(r0));
+        snap.aero_v2.reserve1.push(U256Bytes::from(r1));
+        snap.aero_v2.dec0_scale.push(U256Bytes::from(WAD));
+        snap.aero_v2.dec1_scale.push(U256Bytes::from(WAD));
+        snap.aero_v2.curve_kind.push(kind);
+        snap.aero_v2.fee_ppm.push(fee_ppm);
+    }
+
+    let mut overlay = PoolOverlay::new(&snap);
+    // Volatile 2-leg replay
+    let ov_vol1 = overlay.apply_swap(PoolId(0), t0, t1, dx).unwrap();
+    let ov_vol2 = overlay.apply_swap(PoolId(0), t0, t1, dx).unwrap();
+    let expected_vol2 = quote_solidly_exact_in(
+        SolidlyCurveKind::Volatile,
+        r0 + expected_net_in,
+        r1 - vol1.amount_out,
+        WAD,
+        WAD,
+        dx,
+        fee_ppm,
+    )
+    .unwrap();
+    let buggy_gross_vol2 = quote_solidly_exact_in(
+        SolidlyCurveKind::Volatile,
+        r0 + dx,
+        r1 - vol1.amount_out,
+        WAD,
+        WAD,
+        dx,
+        fee_ppm,
+    )
+    .unwrap();
+    assert_eq!(ov_vol1.amount_out, vol1.amount_out);
+    assert_eq!(ov_vol2.amount_out, expected_vol2.amount_out);
+    assert_ne!(
+        ov_vol2.amount_out, buggy_gross_vol2.amount_out,
+        "2nd volatile leg MUST reflect fee transferred out to PoolFees"
+    );
+
+    // Stable 2-leg replay
+    let ov_stb1 = overlay.apply_swap(PoolId(1), t0, t1, dx).unwrap();
+    let ov_stb2 = overlay.apply_swap(PoolId(1), t0, t1, dx).unwrap();
+    let expected_stb2 = quote_solidly_exact_in(
+        SolidlyCurveKind::Stable,
+        r0 + expected_net_in,
+        r1 - stb1.amount_out,
+        WAD,
+        WAD,
+        dx,
+        fee_ppm,
+    )
+    .unwrap();
+    let buggy_gross_stb2 = quote_solidly_exact_in(
+        SolidlyCurveKind::Stable,
+        r0 + dx,
+        r1 - stb1.amount_out,
+        WAD,
+        WAD,
+        dx,
+        fee_ppm,
+    )
+    .unwrap();
+    assert_eq!(ov_stb1.amount_out, stb1.amount_out);
+    assert_eq!(ov_stb2.amount_out, expected_stb2.amount_out);
+    assert_ne!(
+        ov_stb2.amount_out, buggy_gross_stb2.amount_out,
+        "2nd stable leg MUST reflect fee transferred out to PoolFees"
+    );
+
+    // apply_pool_swap commits exact net reserves to snapshot.
+    let mut snap_mut = snap.clone();
+    let _ = apply_pool_swap(&mut snap_mut, PoolId(0), t0, t1, dx).unwrap();
+    assert_eq!(
+        snap_mut.aero_v2.reserve0.first().unwrap().to_u256(),
+        r0 + expected_net_in
+    );
+    let _ = apply_pool_swap(&mut snap_mut, PoolId(1), t0, t1, dx).unwrap();
+    assert_eq!(
+        snap_mut.aero_v2.reserve0.get(1).unwrap().to_u256(),
+        r0 + expected_net_in
+    );
+}
+
+#[test]
+fn erc4626_vault_wide_max_redeem_shares_replaces_zero_address_cap() {
+    let total_assets = U256::from(2_000_000u64) * WAD;
+    let total_supply = U256::from(1_000_000u64) * WAD; // 2.0 assets per share
+
+    // Full underlying liquidity -> vault-wide redeem capacity equals total_supply.
+    let full_cap = vault_wide_max_redeem_shares(
+        total_assets,
+        total_assets,
+        total_supply,
+        VaultPauseState::Active,
+    )
+    .unwrap();
+    assert_eq!(full_cap, total_supply);
+
+    // Partial liquidity (25% liquid in vault, 75% deployed in strategies) -> 250k shares.
+    let liquid_assets = U256::from(500_000u64) * WAD;
+    let partial_cap = vault_wide_max_redeem_shares(
+        liquid_assets,
+        total_assets,
+        total_supply,
+        VaultPauseState::Active,
+    )
+    .unwrap();
+    assert_eq!(partial_cap, U256::from(250_000u64) * WAD);
+
+    // DepositsPaused still allows redemptions; RedemptionsPaused & FullyPaused return 0.
+    assert_eq!(
+        vault_wide_max_redeem_shares(
+            liquid_assets,
+            total_assets,
+            total_supply,
+            VaultPauseState::DepositsPaused
+        )
+        .unwrap(),
+        partial_cap
+    );
+    assert_eq!(
+        vault_wide_max_redeem_shares(
+            liquid_assets,
+            total_assets,
+            total_supply,
+            VaultPauseState::RedemptionsPaused
+        )
+        .unwrap(),
+        U256::ZERO
+    );
+    assert_eq!(
+        vault_wide_max_redeem_shares(
+            liquid_assets,
+            total_assets,
+            total_supply,
+            VaultPauseState::FullyPaused
+        )
+        .unwrap(),
+        U256::ZERO
+    );
+
+    // Quoting a redeem within vault-wide capacity succeeds; exceeding it fails closed.
+    let state = Erc4626EdgeState {
+        total_assets,
+        total_supply,
+        max_deposit: U256::MAX,
+        max_redeem: partial_cap,
+        entry_fee_bps: 0,
+        exit_fee_bps: 0,
+        pause_state: VaultPauseState::Active,
+    };
+    let ok_redeem =
+        quote_erc4626_edge(&state, VaultDirection::Redeem, U256::from(100_000u64) * WAD).unwrap();
+    assert_eq!(ok_redeem.amount_out, U256::from(200_000u64) * WAD);
+    assert_eq!(
+        ok_redeem.post_state.max_redeem,
+        U256::from(150_000u64) * WAD
+    );
+    assert!(matches!(
+        quote_erc4626_edge(
+            &state,
+            VaultDirection::Redeem,
+            partial_cap + U256::from(1u64)
+        ),
+        Err(ProtocolError::CapacityCapExceeded { .. })
+    ));
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "m3 CLMM multi-word empty tick-bitmap boundary stepping and UniswapV3Pool.sol parity test"
+)]
+fn clmm_multi_word_empty_bitmap_boundaries_match_uniswap_v3_step_rounding() {
+    // 1. Direct `next_word_boundary_tick` verification against TickBitmap.sol.
+    assert_eq!(next_word_boundary_tick(0, 10, SwapDirection::ZeroForOne), 0);
+    assert_eq!(
+        next_word_boundary_tick(-1, 10, SwapDirection::ZeroForOne),
+        -2560
+    );
+    assert_eq!(
+        next_word_boundary_tick(-2561, 10, SwapDirection::ZeroForOne),
+        -5120
+    );
+    assert_eq!(
+        next_word_boundary_tick(0, 10, SwapDirection::OneForZero),
+        2550
+    );
+    assert_eq!(
+        next_word_boundary_tick(2550, 10, SwapDirection::OneForZero),
+        5110
+    );
+    assert_eq!(
+        next_word_boundary_tick(-11, 10, SwapDirection::OneForZero),
+        -10
+    );
+    assert_eq!(
+        next_word_boundary_tick(MIN_TICK, 200, SwapDirection::ZeroForOne),
+        MIN_TICK
+    );
+    assert_eq!(
+        next_word_boundary_tick(MAX_TICK, 200, SwapDirection::OneForZero),
+        MAX_TICK
+    );
+
+    // 2. Multi-word empty-boundary ZeroForOne swap across words 0 -> -2560 -> -5120 -> -5500
+    // with initialized ticks ONLY at [-6000, +6000] (no initialized ticks crossed!).
+    let ticks = [-6000i32, 6000];
+    let liq_net = [1_000_000_000_000_000_000i128, -1_000_000_000_000_000_000];
+    let fee_ppm = 3_000u32;
+    let fee_comp = U256::from(1_000_000u32 - fee_ppm);
+    let liq = 1_000_000_000_000_000_000u128;
+    let sqrt_0 = get_sqrt_ratio_at_tick(0).unwrap();
+    let sqrt_neg_2560 = get_sqrt_ratio_at_tick(-2560).unwrap();
+    let sqrt_neg_5120 = get_sqrt_ratio_at_tick(-5120).unwrap();
+
+    let view = ClmmPoolView {
+        sqrt_price_x96: sqrt_0,
+        tick: 0,
+        liquidity: liq,
+        fee_ppm,
+        tick_spacing: 10,
+        ticks: &ticks,
+        liquidity_net: &liq_net,
+    };
+
+    // Exact input to cross -2560 and -5120 plus an extra 50e15 inside word -3 (before -6000).
+    let in_w1 = get_amount0_delta(sqrt_neg_2560, sqrt_0, liq, Rounding::Up).unwrap();
+    let fee_w1 = mul_div_up(in_w1, U256::from(fee_ppm), fee_comp).unwrap();
+    let out_w1 = get_amount1_delta(sqrt_neg_2560, sqrt_0, liq, Rounding::Down).unwrap();
+
+    let in_w2 = get_amount0_delta(sqrt_neg_5120, sqrt_neg_2560, liq, Rounding::Up).unwrap();
+    let fee_w2 = mul_div_up(in_w2, U256::from(fee_ppm), fee_comp).unwrap();
+    let out_w2 = get_amount1_delta(sqrt_neg_5120, sqrt_neg_2560, liq, Rounding::Down).unwrap();
+
+    let extra_w3 = U256::from(50_000_000_000_000_000u128);
+    let total_in_down = in_w1 + fee_w1 + in_w2 + fee_w2 + extra_w3;
+
+    let q_multi = quote_clmm_exact_in(&view, SwapDirection::ZeroForOne, total_in_down).unwrap();
+    assert_eq!(
+        q_multi.crossed_ticks, 0,
+        "empty word boundaries MUST NOT increment crossed_ticks"
+    );
+    assert_eq!(
+        q_multi.post_state.liquidity, liq,
+        "empty word boundaries MUST NOT mutate active liquidity"
+    );
+    assert!(
+        q_multi.post_state.tick < -5120 && q_multi.post_state.tick > -6000,
+        "swap should finish inside word -3 before initialized tick -6000 (got tick={})",
+        q_multi.post_state.tick
+    );
+
+    // Compare against explicit word-3 tail quote starting right at `-5121` / `sqrt_neg_5120`:
+    // must match to 0 wei on amount_out, fee_paid, sqrt_price_x96, and tick!
+    let view_w3 = ClmmPoolView {
+        sqrt_price_x96: sqrt_neg_5120,
+        tick: -5121,
+        ..view
+    };
+    let q_tail = quote_clmm_exact_in(&view_w3, SwapDirection::ZeroForOne, extra_w3).unwrap();
+    assert_eq!(q_multi.amount_out, out_w1 + out_w2 + q_tail.amount_out);
+    assert_eq!(q_multi.fee_paid, fee_w1 + fee_w2 + q_tail.fee_paid);
+    assert_eq!(
+        q_multi.post_state.sqrt_price_x96,
+        q_tail.post_state.sqrt_price_x96
+    );
+    assert_eq!(q_multi.post_state.tick, q_tail.post_state.tick);
+
+    // 3. Multi-word OneForZero swap traversing empty word boundaries +2550 and +5110.
+    let sqrt_pos_2550 = get_sqrt_ratio_at_tick(2550).unwrap();
+    let sqrt_pos_5110 = get_sqrt_ratio_at_tick(5110).unwrap();
+    let up_leg1_in = get_amount1_delta(sqrt_0, sqrt_pos_2550, liq, Rounding::Up).unwrap();
+    let up_leg1_fee = mul_div_up(up_leg1_in, U256::from(fee_ppm), fee_comp).unwrap();
+    let up_leg1_out = get_amount0_delta(sqrt_0, sqrt_pos_2550, liq, Rounding::Down).unwrap();
+
+    let up_leg2_in = get_amount1_delta(sqrt_pos_2550, sqrt_pos_5110, liq, Rounding::Up).unwrap();
+    let up_leg2_fee = mul_div_up(up_leg2_in, U256::from(fee_ppm), fee_comp).unwrap();
+    let up_leg2_out = get_amount0_delta(sqrt_pos_2550, sqrt_pos_5110, liq, Rounding::Down).unwrap();
+
+    let total_in_up = up_leg1_in + up_leg1_fee + up_leg2_in + up_leg2_fee + extra_w3;
+    let q_up = quote_clmm_exact_in(&view, SwapDirection::OneForZero, total_in_up).unwrap();
+    assert_eq!(q_up.crossed_ticks, 0);
+    assert_eq!(q_up.post_state.liquidity, liq);
+    assert!(q_up.post_state.tick > 5110 && q_up.post_state.tick < 6000);
+
+    let up_tail_view = ClmmPoolView {
+        sqrt_price_x96: sqrt_pos_5110,
+        tick: 5110,
+        ..view
+    };
+    let q_up_tail =
+        quote_clmm_exact_in(&up_tail_view, SwapDirection::OneForZero, extra_w3).unwrap();
+    assert_eq!(
+        q_up.amount_out,
+        up_leg1_out + up_leg2_out + q_up_tail.amount_out
+    );
+    assert_eq!(
+        q_up.fee_paid,
+        up_leg1_fee + up_leg2_fee + q_up_tail.fee_paid
+    );
+    assert_eq!(
+        q_up.post_state.sqrt_price_x96,
+        q_up_tail.post_state.sqrt_price_x96
+    );
+    assert_eq!(q_up.post_state.tick, q_up_tail.post_state.tick);
+
+    // 4. Reject invalid tick_spacing <= 0 fail-closed.
+    let bad_spacing = ClmmPoolView {
+        tick_spacing: 0,
+        ..view
+    };
+    assert!(matches!(
+        quote_clmm_exact_in(
+            &bad_spacing,
+            SwapDirection::ZeroForOne,
+            U256::from(1_000u64)
+        ),
         Err(ProtocolError::InvalidParameters(_))
     ));
 }

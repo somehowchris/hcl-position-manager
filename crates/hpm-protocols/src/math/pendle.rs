@@ -20,6 +20,9 @@ pub const MAX_MARKET_PROPORTION: U256 = U256::from_limbs([960_000_000_000_000_00
 pub const MIN_MARKET_PROPORTION: U256 = U256::from_limbs([1_000_000_000_000_000u64, 0, 0, 0]);
 /// Estimated gas for a Pendle market swap leg.
 pub const PENDLE_SWAP_GAS: u64 = 185_000;
+/// Canonical Pendle `MarketFactoryV3` treasury reserve fee share (`80%` of swap fees go to
+/// Pendle vePENDLE treasury reserve per `MarketMathCore.sol:203-244`; `20%` remain with LPs).
+pub const DEFAULT_RESERVE_FEE_PERCENT: u8 = 80;
 
 /// Explicit swap direction on a Pendle `PT <-> SY` market (zero bool params).
 #[expect(
@@ -64,9 +67,13 @@ pub struct PendleSwapQuote {
     pub amount_in: U256,
     /// Exact output amount produced (`SY` or `PT`, strictly rounded down).
     pub amount_out: U256,
-    /// Fee charged in SY units.
+    /// Total swap fee charged in SY units.
     pub fee_sy: U256,
-    /// Updated post-swap market state.
+    /// Treasury reserve share of `fee_sy` transferred out of market SY reserves
+    /// (`MarketMathCore.sol:203-244`).
+    pub treasury_fee_sy: U256,
+    /// Updated post-swap market state (with `treasury_fee_sy` deducted from `total_sy` and
+    /// `last_ln_implied_rate` evaluated at post-trade `(total_pt, total_sy)`).
     pub post_state: PendleMarketState,
 }
 
@@ -247,33 +254,103 @@ fn required_sy_for_exact_pt_out(
     Ok((net_sy_in, fee_sy))
 }
 
-/// Quotes an exact-input swap on a Pendle v3/v4 logit AMM market (`PT -> SY` or `SY -> PT`).
+/// Evaluates Pendle's post-trade spot exchange rate (`PT per 1 underlying asset`, `>= WAD`) using
+/// **post-trade** `(new_total_pt, new_total_sy)` per `MarketMathCore.sol:224-244`.
+fn post_trade_exchange_rate(
+    params: &DerivedLogitParams,
+    py_index_stored: U256,
+    new_total_pt: U256,
+    new_total_sy: U256,
+) -> Result<U256, ProtocolError> {
+    let new_total_asset = mul_wad_down(new_total_sy, py_index_stored)?;
+    let new_sum_reserves = new_total_pt
+        .checked_add(new_total_asset)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let post_proportion = div_wad_down(new_total_pt, new_sum_reserves)?;
+    if post_proportion <= MIN_MARKET_PROPORTION || post_proportion >= MAX_MARKET_PROPORTION {
+        return Err(ProtocolError::PendleDomainError {
+            detail: "post-trade Pendle market proportion outside (0.001, 0.96)",
+        });
+    }
+    let one_minus_p = WAD
+        .checked_sub(post_proportion)
+        .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+    let ratio = div_wad_down(post_proportion, one_minus_p)?;
+    let ln_p = ln_wad(ratio)?;
+    let logit_shift = div_signed_by_u256(ln_p, params.rate_scalar)?;
+    let rate_i = params
+        .rate_anchor
+        .checked_add(logit_shift)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let wad_i = I256::try_from(WAD).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+    if rate_i < wad_i {
+        return Ok(WAD);
+    }
+    Ok(rate_i.into_raw())
+}
+
+/// Quotes an exact-input swap on a Pendle v3/v4 logit AMM market (`PT -> SY` or `SY -> PT`) using
+/// the canonical [`DEFAULT_RESERVE_FEE_PERCENT`] (`80%` treasury share per `MarketMathCore.sol`).
 ///
 /// Strictly enforces:
 /// - `now_timestamp < expiry` (otherwise [`ProtocolError::MarketExpired`])
 /// - Convex logit proportion domain `(0.001, 0.96)`
 /// - Directional rounding strictly against the trader
-/// - Post-swap state update (`total_pt`, `total_sy`, `last_ln_implied_rate`).
+/// - Treasury fee deduction from post-state `total_sy` and post-trade `last_ln_implied_rate`
+///   computed from `(total_pt_after, total_sy_after)` (`MarketMathCore.sol:203-244`).
 ///
 /// # Errors
 ///
 /// Returns [`ProtocolError::ZeroInputAmount`], [`ProtocolError::MarketExpired`],
 /// [`ProtocolError::PendleDomainError`], [`ProtocolError::InsufficientLiquidity`], or
 /// [`ProtocolError::Math`].
-#[expect(
-    clippy::too_many_lines,
-    reason = "closed 2-direction Pendle logit AMM swap quote with integer binary-search SyForPt inversion"
-)]
 pub fn quote_pendle_exact_in(
     state: &PendleMarketState,
     direction: PendleSwapDirection,
     amount_in: U256,
     now_timestamp: u64,
 ) -> Result<PendleSwapQuote, ProtocolError> {
+    quote_pendle_exact_in_with_reserve_fee(
+        state,
+        direction,
+        amount_in,
+        now_timestamp,
+        DEFAULT_RESERVE_FEE_PERCENT,
+    )
+}
+
+/// Quotes an exact-input Pendle v3/v4 logit AMM swap with an explicit `reserve_fee_percent`.
+///
+/// `reserve_fee_percent` (`0..=100`) specifies the percentage of swap fees routed out of market
+/// SY reserves to the Pendle treasury per `MarketMathCore.sol:203-244`.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::ZeroInputAmount`], [`ProtocolError::InvalidParameters`],
+/// [`ProtocolError::MarketExpired`], [`ProtocolError::PendleDomainError`],
+/// [`ProtocolError::InsufficientLiquidity`], or [`ProtocolError::Math`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "closed 2-direction Pendle logit AMM swap quote with treasury fee deduction and post-trade implied rate"
+)]
+pub fn quote_pendle_exact_in_with_reserve_fee(
+    state: &PendleMarketState,
+    direction: PendleSwapDirection,
+    amount_in: U256,
+    now_timestamp: u64,
+    reserve_fee_percent: u8,
+) -> Result<PendleSwapQuote, ProtocolError> {
     if amount_in.is_zero() {
         return Err(ProtocolError::ZeroInputAmount);
     }
+    if reserve_fee_percent > 100 {
+        return Err(ProtocolError::InvalidParameters(
+            "Pendle reserve_fee_percent must be <= 100",
+        ));
+    }
     let params = derive_logit_params(state, now_timestamp)?;
+    let reserve_pct = U256::from(reserve_fee_percent);
+    let hundred = U256::from(100u64);
 
     match direction {
         PendleSwapDirection::PtForSy => {
@@ -290,7 +367,12 @@ pub fn quote_pendle_exact_in(
 
             let net_sy_out = div_wad_down(net_asset_out, state.py_index_stored)?;
             let fee_sy = div_wad_up(fee_asset, state.py_index_stored)?;
-            if net_sy_out >= params.total_sy {
+            // Match `MarketMathCore.sol:203-244`: treasury reserve share leaves market SY reserves.
+            let treasury_fee_sy = mul_div_down(fee_sy, reserve_pct, hundred)?;
+            let total_sy_removed = net_sy_out
+                .checked_add(treasury_fee_sy)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            if total_sy_removed >= params.total_sy {
                 return Err(ProtocolError::InsufficientLiquidity {
                     pool_id: None,
                     detail: "Pendle PT->SY swap cannot drain SY reserve",
@@ -298,13 +380,21 @@ pub fn quote_pendle_exact_in(
             }
             let new_total_sy = params
                 .total_sy
-                .checked_sub(net_sy_out)
+                .checked_sub(total_sy_removed)
                 .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
-            let new_ln_rate = updated_ln_implied_rate(pre_fee_rate, params.time_to_expiry)?;
+            // Compute `last_ln_implied_rate` strictly from post-trade `(new_total_pt, new_total_sy)`.
+            let post_rate = post_trade_exchange_rate(
+                &params,
+                state.py_index_stored,
+                new_total_pt,
+                new_total_sy,
+            )?;
+            let new_ln_rate = updated_ln_implied_rate(post_rate, params.time_to_expiry)?;
             Ok(PendleSwapQuote {
                 amount_in,
                 amount_out: net_sy_out,
                 fee_sy,
+                treasury_fee_sy,
                 post_state: PendleMarketState {
                     total_pt: i128::try_from(new_total_pt)
                         .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?,
@@ -332,7 +422,8 @@ pub fn quote_pendle_exact_in(
                 });
             }
 
-            // Monotonic binary search for maximal `net_pt_out` with `required_sy <= amount_in`.
+            // Monotonic binary search for maximal `net_pt_out` with `required_sy <= amount_in`
+            // and post-trade `(total_pt_after, total_sy_after)` strictly inside logit bounds.
             let mut lo = U256::ZERO;
             let mut hi = max_pt_out;
             let one = U256::from(1u64);
@@ -341,8 +432,28 @@ pub fn quote_pendle_exact_in(
                     .checked_add(hi.saturating_sub(lo).saturating_add(one) >> 1)
                     .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
                 match required_sy_for_exact_pt_out(&params, state.py_index_stored, mid) {
-                    Ok((req_sy, _)) if req_sy <= amount_in => {
-                        lo = mid;
+                    Ok((req_sy, cand_fee_sy)) if req_sy <= amount_in => {
+                        let cand_treasury =
+                            mul_div_down(cand_fee_sy, reserve_pct, hundred)?.min(amount_in);
+                        let cand_net_sy = amount_in.saturating_sub(cand_treasury);
+                        let cand_ok = params
+                            .total_pt
+                            .checked_sub(mid)
+                            .zip(params.total_sy.checked_add(cand_net_sy))
+                            .is_some_and(|(pt_after, sy_after)| {
+                                post_trade_exchange_rate(
+                                    &params,
+                                    state.py_index_stored,
+                                    pt_after,
+                                    sy_after,
+                                )
+                                .is_ok()
+                            });
+                        if cand_ok {
+                            lo = mid;
+                        } else {
+                            hi = mid.saturating_sub(one);
+                        }
                     }
                     _ => {
                         hi = mid.saturating_sub(one);
@@ -356,20 +467,32 @@ pub fn quote_pendle_exact_in(
             } else {
                 required_sy_for_exact_pt_out(&params, state.py_index_stored, net_pt_out)?
             };
+            // Match `MarketMathCore.sol:203-244`: treasury reserve share leaves market SY reserves.
+            let treasury_fee_sy = mul_div_down(fee_sy, reserve_pct, hundred)?.min(amount_in);
+            let net_sy_to_market = amount_in
+                .checked_sub(treasury_fee_sy)
+                .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
             let new_total_pt = params
                 .total_pt
                 .checked_sub(net_pt_out)
                 .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
             let new_total_sy = params
                 .total_sy
-                .checked_add(amount_in)
+                .checked_add(net_sy_to_market)
                 .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-            let post_rate = pre_fee_exchange_rate(&params, new_total_pt).unwrap_or(WAD);
+            // Compute `last_ln_implied_rate` strictly from post-trade `(new_total_pt, new_total_sy)`.
+            let post_rate = post_trade_exchange_rate(
+                &params,
+                state.py_index_stored,
+                new_total_pt,
+                new_total_sy,
+            )?;
             let new_ln_rate = updated_ln_implied_rate(post_rate, params.time_to_expiry)?;
             Ok(PendleSwapQuote {
                 amount_in,
                 amount_out: net_pt_out,
                 fee_sy,
+                treasury_fee_sy,
                 post_state: PendleMarketState {
                     total_pt: i128::try_from(new_total_pt)
                         .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?,

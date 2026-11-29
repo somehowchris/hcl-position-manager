@@ -1,13 +1,14 @@
 //! Workspace allocation & clone-budget telemetry (`BL-112` / `ADR-024`).
 //!
 //! Scans non-test production source files across `crates/*/src/**/*.rs` and `bins/*/src/**/*.rs`
-//! using `syn` AST visiting (skipping `#[cfg(test)]` modules/items and `#[test]` functions,
-//! comments, string literals, and zero-cost `Arc::clone` / `Bytes::clone` path calls) for:
-//! - `.clone()`
-//! - `.cloned()`
-//! - `.clone_from(...)`
-//! - `.to_owned()`
-//! - `.to_string()`
+//! using `syn` AST visiting (skipping `#[cfg(test)]` modules/items, `#[test]` functions,
+//! comments, string literals, and zero-cost `Arc::clone` / `Rc::clone` / `Bytes::clone` refcount
+//! bumps) for both method-call AND fully-qualified UFCS/type-associated forms:
+//! - `.clone()` / `Foo::clone(...)` / `Clone::clone(...)` / `<T as Clone>::clone(...)`
+//! - `.cloned()` / `Iterator::cloned(...)`
+//! - `.clone_from(...)` / `Clone::clone_from(...)`
+//! - `.to_owned()` / `ToOwned::to_owned(...)`
+//! - `.to_string()` / `ToString::to_string(...)`
 //!
 //! Prints deterministic per-crate & workspace totals and supports `--max-clones <N>`,
 //! `--max-total <N>`, and `--fail-on-regression`.
@@ -19,8 +20,8 @@ use std::path::{Path, PathBuf};
 
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, ExprMethodCall, ItemConst, ItemEnum, ItemFn, ItemImpl, ItemMod, ItemStatic,
-    ItemStruct, ItemTrait, Macro,
+    Attribute, Expr, ExprCall, ExprMethodCall, ItemConst, ItemEnum, ItemFn, ItemImpl, ItemMod,
+    ItemStatic, ItemStruct, ItemTrait, Macro,
 };
 
 /// Default workspace clone-family regression ceiling used when `--fail-on-regression` is passed
@@ -180,10 +181,43 @@ impl<'ast> Visit<'ast> for AllocVisitor {
         visit::visit_expr_method_call(self, call);
     }
 
+    fn visit_expr_call(&mut self, call: &'ast ExprCall) {
+        if let Expr::Path(expr_path) = call.func.as_ref()
+            && let Some(last) = expr_path.path.segments.last()
+            && (expr_path.path.segments.len() >= 2 || expr_path.qself.is_some())
+        {
+            let fn_name = last.ident.to_string();
+            let is_refcount_clone = fn_name == "clone"
+                && expr_path.qself.is_none()
+                && is_zero_cost_refcount_path(&expr_path.path);
+            if !is_refcount_clone {
+                record_method(&mut self.counts, fn_name.as_str());
+            }
+        }
+        visit::visit_expr_call(self, call);
+    }
+
     fn visit_macro(&mut self, mac: &'ast Macro) {
         scan_macro_tokens(mac.tokens.clone(), &mut self.counts);
         visit::visit_macro(self, mac);
     }
+}
+
+/// Returns `true` when `path` is an explicit O(1) refcount bump (`Arc::clone`, `Rc::clone`,
+/// `Bytes::clone`, or module-qualified variants like `std::sync::Arc::clone`, `bytes::Bytes::clone`).
+fn is_zero_cost_refcount_path(path: &syn::Path) -> bool {
+    let segs = &path.segments;
+    if segs.len() < 2 {
+        return false;
+    }
+    let Some(penultimate) = segs.iter().nth(segs.len().saturating_sub(2)) else {
+        return false;
+    };
+    is_zero_cost_refcount_ident(penultimate.ident.to_string().as_str())
+}
+
+fn is_zero_cost_refcount_ident(ident: &str) -> bool {
+    matches!(ident, "Arc" | "Rc" | "Bytes")
 }
 
 const fn record_method(counts: &mut AllocCounts, name: &str) {
@@ -197,8 +231,11 @@ const fn record_method(counts: &mut AllocCounts, name: &str) {
     }
 }
 
-/// Scans macro token streams (e.g., `format!`, `vec!`, `smallvec!`, `tracing::info!`) for
-/// `.clone()`, `.cloned()`, `.clone_from(...)`, `.to_owned()`, and `.to_string()` method calls.
+/// Scans macro token streams (e.g., `format!`, `vec!`, `smallvec!`, `tracing::info!`) for both
+/// method-call (`.clone()`, `.to_owned()`, `.to_string()`, `.cloned()`, `.clone_from(...)`) AND
+/// fully-qualified (`Foo::clone(...)`, `Clone::clone(...)`, `ToOwned::to_owned(...)`,
+/// `ToString::to_string(...)`, `<T as Clone>::clone(...)`) forms while exempting O(1) refcount
+/// bumps (`Arc::clone`, `Rc::clone`, `Bytes::clone`).
 fn scan_macro_tokens(stream: proc_macro2::TokenStream, counts: &mut AllocCounts) {
     let tokens: Vec<proc_macro2::TokenTree> = stream.into_iter().collect();
     let mut idx = 0usize;
@@ -217,6 +254,27 @@ fn scan_macro_tokens(stream: proc_macro2::TokenStream, counts: &mut AllocCounts)
         {
             let name = ident.to_string();
             record_method(counts, name.as_str());
+        } else if let proc_macro2::TokenTree::Punct(p1) = tt
+            && p1.as_char() == ':'
+            && p1.spacing() == proc_macro2::Spacing::Joint
+            && let Some(proc_macro2::TokenTree::Punct(p2)) = tokens.get(idx.saturating_add(1))
+            && p2.as_char() == ':'
+            && let Some(proc_macro2::TokenTree::Ident(ident)) = tokens.get(idx.saturating_add(2))
+            && let Some(proc_macro2::TokenTree::Group(call_args)) =
+                tokens.get(idx.saturating_add(3))
+            && call_args.delimiter() == proc_macro2::Delimiter::Parenthesis
+        {
+            let name = ident.to_string();
+            let is_refcount_clone = name == "clone"
+                && idx > 0
+                && matches!(
+                    tokens.get(idx.saturating_sub(1)),
+                    Some(proc_macro2::TokenTree::Ident(prev))
+                        if is_zero_cost_refcount_ident(prev.to_string().as_str())
+                );
+            if !is_refcount_clone {
+                record_method(counts, name.as_str());
+            }
         }
         idx = idx.saturating_add(1);
     }
@@ -461,6 +519,70 @@ mod tests {
         );
         assert_eq!(counts.clone_family_total(), 3);
         assert_eq!(counts.all_total(), 5);
+    }
+
+    #[test]
+    fn counts_fully_qualified_clone_and_conversion_calls_in_ast_and_macros() {
+        let src = r"
+            use std::rc::Rc;
+            use std::sync::Arc;
+
+            struct RiskMandate;
+            impl Clone for RiskMandate {
+                fn clone(&self) -> Self { Self }
+            }
+
+            pub fn qualified_calls(
+                m: &RiskMandate,
+                s: &str,
+                n: u64,
+                a: &Arc<str>,
+                r: &Rc<str>,
+                b: &bytes::Bytes,
+                v: &[String],
+            ) -> Vec<String> {
+                // Zero-cost O(1) refcount bumps remain exempt in both AST & macros.
+                let _a = Arc::clone(a);
+                let _a2 = std::sync::Arc::clone(a);
+                let _r = Rc::clone(r);
+                let _b = Bytes::clone(b);
+                let _b2 = bytes::Bytes::clone(b);
+                let _mb = vec![Arc::clone(a), bytes::Bytes::clone(b)];
+
+                // Qualified value/trait clones & conversions MUST be counted in AST:
+                let _m1 = RiskMandate::clone(m);
+                let _m2 = Clone::clone(m);
+                let _m3 = <RiskMandate as Clone>::clone(m);
+                let mut dst = String::new();
+                Clone::clone_from(&mut dst, &v[0]);
+                let _owned = ToOwned::to_owned(s);
+                let _num = ToString::to_string(&n);
+                let _iter = std::iter::Iterator::cloned(v.iter());
+
+                // Qualified calls inside macro bodies MUST also be counted:
+                vec![
+                    RiskMandate::clone(m),
+                    Clone::clone(m),
+                    ToOwned::to_owned(s),
+                    ToString::to_string(&n),
+                ];
+                Vec::new()
+            }
+        ";
+        let counts = scan_source(Path::new("qualified.rs"), src).unwrap();
+        assert_eq!(
+            counts,
+            AllocCounts {
+                files: 1,
+                clone: 5,      // 3 AST + 2 macro (Arc/Rc/Bytes excluded)
+                cloned: 1,     // Iterator::cloned
+                clone_from: 1, // Clone::clone_from
+                to_owned: 2,   // 1 AST + 1 macro
+                to_string: 2,  // 1 AST + 1 macro
+            }
+        );
+        assert_eq!(counts.clone_family_total(), 7);
+        assert_eq!(counts.all_total(), 11);
     }
 
     #[test]

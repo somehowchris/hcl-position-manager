@@ -1,22 +1,18 @@
-//! Deep Tier-1 Vault, Wrapper, and Liquid Staking math & calldata encoders:
-//! - WETH9 exact 1:1 wrap/unwrap + native ETH gas-reserve ring-fence guard (`SPEC-05 §4.1`)
+//! Deep Tier-1 Vault, Wrapper, and Liquid Staking exact integer valuation & guard primitives:
+//! - WETH9 native ETH gas-reserve ring-fence guard (`SPEC-05 §4.1`)
 //! - Beefy Vault V7 (`getPricePerFullShare` + strategy `withdrawalFee` unwind valuation, `SPEC-05 §4.6`)
 //! - Beefy CLM (`BeefyVaultConcLiq` dual-asset ERC-20 wrapper bridging non-fungible CLMM LP into
 //!   composable ERC-20 `mooCow` shares -> Pendle SY!)
-//! - Generic ERC-4626 vaults (`MetaMorpho`, Sky `sUSDS`, Yearn v3, Usual)
 //! - Liquid Staking / Restaking (`Lido` wstETH, `RocketPool` rETH, `CoinbaseWrapped` cbETH,
 //!   `EtherFi` weETH, `Ethena` sUSDe with cooldown lockup, `Lombard` LBTC).
+//!
+//! Per-protocol vault & wrapper action templates live declaratively in `protocols/*/protocol.hcl`
+//! (see [`crate::hcl_modules::ProtocolModuleRegistry`]).
 
-use alloy_primitives::{Address, U256};
-use alloy_sol_types::SolCall;
-use bytes::Bytes;
+use alloy_primitives::U256;
 use hpm_domain::{AssetId, Chain, ProtocolId, ReceiptStandard, ValuationOutcome};
 use hpm_kernel::{BPS_DENOMINATOR, KernelMathError};
 
-use crate::abi::{
-    beefy_clm as beefy_clm_abi, beefy_v7 as beefy_v7_abi, erc4626 as erc4626_abi,
-    tier2 as tier2_abi, weth as weth_abi,
-};
 use crate::catalog::{ProtocolAdapter, validate_position_composition};
 use crate::error::ProtocolError;
 use crate::math::fixed::{BPS_DENOM, WAD, mul_div_down, mul_div_up, mul_wad_down};
@@ -49,18 +45,6 @@ pub fn validate_weth_deposit_gas_reserve(
     }
     // 1:1 exact parity: ETH wrapped == WETH minted.
     Ok(wrap_amount)
-}
-
-/// Encodes `WETH9.deposit()` (0-arg selector `0xd0e30db0`, payable value carries ETH amount).
-#[must_use]
-pub fn encode_weth_deposit() -> Bytes {
-    Bytes::from(weth_abi::depositCall {}.abi_encode())
-}
-
-/// Encodes `WETH9.withdraw(uint256 wad)` (exact 1:1 WETH -> ETH).
-#[must_use]
-pub fn encode_weth_withdraw(wad: U256) -> Bytes {
-    Bytes::from(weth_abi::withdrawCall { wad }.abi_encode())
 }
 
 /// Beefy Vault V7 valuation & fee model (`SPEC-05 §4.6`).
@@ -99,18 +83,6 @@ pub fn evaluate_beefy_v7_shares(
         withdrawal_fee,
         realizable_underlying,
     })
-}
-
-/// Encodes `BeefyVaultV7.deposit(amount)`.
-#[must_use]
-pub fn encode_beefy_v7_deposit(amount: U256) -> Bytes {
-    Bytes::from(beefy_v7_abi::depositCall { amount }.abi_encode())
-}
-
-/// Encodes `BeefyVaultV7.withdraw(shares)`.
-#[must_use]
-pub fn encode_beefy_v7_withdraw(shares: U256) -> Bytes {
-    Bytes::from(beefy_v7_abi::withdrawCall { shares }.abi_encode())
 }
 
 /// Beefy Cowcentrated CLM vault snapshot (`SPEC-05 §4.6`).
@@ -229,64 +201,6 @@ pub fn validate_beefy_clm_to_pendle_sy(
     )
 }
 
-/// Encodes `BeefyVaultConcLiq.deposit(amount0, amount1, minShares)`.
-#[must_use]
-pub fn encode_beefy_clm_deposit(amount0: U256, amount1: U256, min_shares: U256) -> Bytes {
-    Bytes::from(
-        beefy_clm_abi::depositCall {
-            amount0,
-            amount1,
-            minShares: min_shares,
-        }
-        .abi_encode(),
-    )
-}
-
-/// Encodes `BeefyVaultConcLiq.withdraw(shares, minAmount0, minAmount1)`.
-#[must_use]
-pub fn encode_beefy_clm_withdraw(shares: U256, min_amount0: U256, min_amount1: U256) -> Bytes {
-    Bytes::from(
-        beefy_clm_abi::withdrawCall {
-            shares,
-            minAmount0: min_amount0,
-            minAmount1: min_amount1,
-        }
-        .abi_encode(),
-    )
-}
-
-/// Encodes standard ERC-4626 `deposit(assets, receiver)`.
-#[must_use]
-pub fn encode_erc4626_deposit(assets: U256, receiver: Address) -> Bytes {
-    Bytes::from(erc4626_abi::depositCall { assets, receiver }.abi_encode())
-}
-
-/// Encodes standard ERC-4626 `withdraw(assets, receiver, owner)`.
-#[must_use]
-pub fn encode_erc4626_withdraw(assets: U256, receiver: Address, owner: Address) -> Bytes {
-    Bytes::from(
-        erc4626_abi::withdrawCall {
-            assets,
-            receiver,
-            owner,
-        }
-        .abi_encode(),
-    )
-}
-
-/// Encodes standard ERC-4626 `redeem(shares, receiver, owner)`.
-#[must_use]
-pub fn encode_erc4626_redeem(shares: U256, receiver: Address, owner: Address) -> Bytes {
-    Bytes::from(
-        erc4626_abi::redeemCall {
-            shares,
-            receiver,
-            owner,
-        }
-        .abi_encode(),
-    )
-}
-
 /// Cooldown lock state for liquid-staking / yield-staking vaults such as Ethena `sUSDe`.
 #[expect(
     clippy::exhaustive_enums,
@@ -358,28 +272,6 @@ pub const fn lst_valuation_outcome(
             }
         }
     }
-}
-
-/// Encodes Lido `wstETH.wrap(stETHAmount)`.
-#[must_use]
-pub fn encode_wsteth_wrap(steth_amount: U256) -> Bytes {
-    Bytes::from(
-        tier2_abi::wrapCall {
-            stETHAmount: steth_amount,
-        }
-        .abi_encode(),
-    )
-}
-
-/// Encodes Lido `wstETH.unwrap(wstETHAmount)`.
-#[must_use]
-pub fn encode_wsteth_unwrap(wsteth_amount: U256) -> Bytes {
-    Bytes::from(
-        tier2_abi::unwrapCall {
-            wstETHAmount: wsteth_amount,
-        }
-        .abi_encode(),
-    )
 }
 
 /// Returns the canonical manifest contract ID for WETH9 on `chain` (if pinned in manifest).

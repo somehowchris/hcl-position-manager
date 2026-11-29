@@ -1,15 +1,14 @@
-//! Clean-room Makina Finance (`ADR-017`) vault, periphery, and dialect helpers (`SPEC-05 §4.9`).
+//! Clean-room Makina Finance (`ADR-017`) vault math, MSB-first state bitmap, and dialect helpers
+//! (`SPEC-05 §4.9`).
 //!
-//! Covers `Machine`, `Depositor`, `Redeemer`, `SecurityModule`, `Caliber`, and the
-//! `MediciV1`/`MakinaCoreV2`/`MakinaX` dialects with zero vendored BUSL-1.1 code.
+//! Covers `Machine`, `SecurityModule`, and the `MediciV1`/`MakinaCoreV2`/`MakinaX` dialects with
+//! zero vendored BUSL-1.1 code. Per-protocol Makina action templates live declaratively in
+//! `protocols/makina/protocol.hcl` (see [`crate::hcl_modules::ProtocolModuleRegistry`]).
 
-use alloy_primitives::{Address, B256, U256};
-use alloy_sol_types::SolCall;
-use bytes::Bytes;
+use alloy_primitives::U256;
 use hpm_domain::{MakinaDialect, ValuationOutcome};
 use hpm_kernel::{BPS_DENOMINATOR, KernelMathError, Rounding};
 
-use crate::abi::{makina as makina_abi, makina_sm as makina_sm_abi};
 use crate::error::ProtocolError;
 use crate::math::fixed::{BPS_DENOM, WAD, mul_div, mul_div_up};
 
@@ -220,91 +219,4 @@ impl MakinaSecurityModuleState {
             BPS_DENOM,
         )
     }
-}
-
-/// Encodes `Depositor.deposit` / `Machine.deposit(assets, receiver, minShares, referralCode)`.
-#[must_use]
-pub fn encode_makina_deposit(
-    assets: U256,
-    receiver: Address,
-    min_shares: U256,
-    referral_code: B256,
-) -> Bytes {
-    Bytes::from(
-        makina_abi::depositCall {
-            assets,
-            receiver,
-            minShares: min_shares,
-            referralCode: referral_code,
-        }
-        .abi_encode(),
-    )
-}
-
-/// Encodes `Machine.redeem(shares, receiver, minAssets)`.
-#[must_use]
-pub fn encode_makina_redeem(shares: U256, receiver: Address, min_assets: U256) -> Bytes {
-    Bytes::from(
-        makina_abi::redeemCall {
-            shares,
-            receiver,
-            minAssets: min_assets,
-        }
-        .abi_encode(),
-    )
-}
-
-/// Encodes `Redeemer.requestRedeem(shares, receiver, minAssets)` (async epoch queue).
-#[must_use]
-pub fn encode_makina_request_redeem(shares: U256, receiver: Address, min_assets: U256) -> Bytes {
-    Bytes::from(
-        makina_abi::requestRedeemCall {
-            shares,
-            receiver,
-            minAssets: min_assets,
-        }
-        .abi_encode(),
-    )
-}
-
-/// Encodes `Redeemer.claimAssets(requestId)`.
-#[must_use]
-pub fn encode_makina_claim_assets(request_id: U256) -> Bytes {
-    Bytes::from(
-        makina_abi::claimAssetsCall {
-            requestId: request_id,
-        }
-        .abi_encode(),
-    )
-}
-
-/// Encodes `SecurityModule.lock(shares, receiver, minOut)`.
-#[must_use]
-pub fn encode_makina_sm_lock(shares: U256, receiver: Address, min_out: U256) -> Bytes {
-    Bytes::from(
-        makina_sm_abi::lockCall {
-            shares,
-            receiver,
-            minOut: min_out,
-        }
-        .abi_encode(),
-    )
-}
-
-/// Encodes `SecurityModule.startCooldown(shares, receiver)`.
-#[must_use]
-pub fn encode_makina_sm_start_cooldown(shares: U256, receiver: Address) -> Bytes {
-    Bytes::from(makina_sm_abi::startCooldownCall { shares, receiver }.abi_encode())
-}
-
-/// Encodes `SecurityModule.redeem(receiptId, minAssets)`.
-#[must_use]
-pub fn encode_makina_sm_redeem(receipt_id: U256, min_assets: U256) -> Bytes {
-    Bytes::from(
-        makina_sm_abi::redeemCall {
-            receiptId: receipt_id,
-            minAssets: min_assets,
-        }
-        .abi_encode(),
-    )
 }

@@ -14,8 +14,9 @@ use hpm_domain::{
     AssetId, AssetKind, AsyncExecutionStrategy, Availability, AvailabilityProvenance, BatchId,
     BorrowAuthority, BoundaryId, Bps, CanonicalWriter, Chain, DependencyKind, DiagCode, Diagnostic,
     DiagnosticEnvelope, DiagnosticLabel, EffectSet, ExecutionTarget, HealthBand, MandateMode,
-    MetamorphicPolicy, PositionId, ProgramId, ProtocolId, Quantity, RawCalldataPolicy,
-    ReceiptStandard, RiskMandate, SCHEMA_VERSION, SnapshotId, SourceFile, SourceSpan, Stage, Sym,
+    MetamorphicPolicy, PositionId, ProgramId, ProtocolArchetype, ProtocolId, Quantity,
+    RawCalldataPolicy, ReceiptStandard, RiskMandate, SCHEMA_VERSION, SnapshotId, SourceFile,
+    SourceSpan, Stage, Sym, YieldComponentKind,
 };
 use hpm_execution_ir::{
     AccessMode, ActionGraph, BackendCapFlags, CustodyDomain, DebtDirection, EntitlementEffect,
@@ -40,10 +41,10 @@ use crate::parser::parse_source;
 use crate::schema::{
     allowed_attrs_for_block, check_allowed_attributes, check_legacy_string_call,
     default_receipt_standard_for_protocol, parse_chain_slug, parse_checked_address,
-    parse_execution_target, parse_protocol_slug, parse_receipt_standard,
-    protocol_requires_fungible_input, require_single_label,
+    parse_execution_target, parse_protocol_archetype, parse_protocol_slug, parse_receipt_standard,
+    parse_yield_component_kind, protocol_requires_fungible_input, require_single_label,
 };
-use crate::template::{ScheduledBlock, expand_templates_and_modules};
+use crate::template::{ScheduledBlock, expand_uses_pass, load_modules_pass};
 
 /// Compilation mode determining whether unbound `input`/`var` parameters emit warning `W2005`
 /// (`Check`) or hard error `E2006` (`Plan`).
@@ -132,8 +133,10 @@ pub struct CompiledPosition {
     pub chain: Chain,
     /// Beneficial owner address (`Address::ZERO` if bound via symbolic input param).
     pub owner: Address,
-    /// Protocol identifier (if protocol-managed layer).
+    /// Protocol identifier (if built-in Top-50 protocol).
     pub protocol: Option<ProtocolId>,
+    /// Declarative protocol slug (populated for BOTH built-in AND custom `.hcl`-only protocols).
+    pub protocol_slug: Option<String>,
     /// Optional underlying protocol wrapped by a vault wrapper (e.g., `beefy_clm` over `aerodrome_slipstream`).
     pub underlying_protocol: Option<ProtocolId>,
     /// Explicit base denominator currency.
@@ -152,6 +155,52 @@ pub struct CompiledPosition {
     pub span: SourceSpan,
 }
 
+/// Optional declarative RPC discovery descriptor inside a `protocol "<slug>" { discovery { ... } }` block.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompiledProtocolDiscovery {
+    /// Factory/registry contract references or slugs used for event/state discovery.
+    pub factories: Vec<String>,
+    /// Event names / signatures watched during RPC log discovery.
+    pub events: Vec<String>,
+    /// Optional probe classification hint (e.g., `"erc4626_valuation"`, `"clmm_position"`).
+    pub probe_kind: Option<String>,
+    /// Manifest contract `registry_ref` identifiers associated with discovery.
+    pub registry_refs: Vec<String>,
+}
+
+/// Declarative protocol metadata compiled from an HCL `protocol "<slug>" { ... }` block.
+///
+/// Allows both Top-50 protocols AND brand-new third-party/custom protocols (zero Rust enum variant
+/// required!) to declare their archetype, supported chains, receipt standard, yield attribution,
+/// dependency graph, fungible-input requirement (`E3023`), and optional discovery descriptors in HCL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledProtocol {
+    /// Canonical protocol slug (block label, e.g. `"pendle_v4"` or `"acme_delta_vault"`).
+    pub slug: String,
+    /// Built-in [`ProtocolId`] if `slug` corresponds to a cataloged Top-50 protocol (`None` for custom `.hcl` protocols).
+    pub builtin_id: Option<ProtocolId>,
+    /// Optional human-readable display name.
+    pub display_name: Option<String>,
+    /// Optional semantic version string.
+    pub version: Option<String>,
+    /// Canonical [`ProtocolArchetype`].
+    pub archetype: ProtocolArchetype,
+    /// Supported EVM chains.
+    pub chains: Vec<Chain>,
+    /// Default receipt standard emitted by positions on this protocol.
+    pub receipt_standard: ReceiptStandard,
+    /// Yield & fee attribution components produced by this protocol.
+    pub yield_kinds: Vec<YieldComponentKind>,
+    /// Upstream protocol module slugs this protocol depends on.
+    pub depends_on: Vec<String>,
+    /// Whether this protocol requires strictly fungible ERC-20/ERC-4626 input shares (`FC-04`, `E3023`).
+    pub requires_fungible_input: bool,
+    /// Optional declarative RPC discovery block.
+    pub discovery: Option<CompiledProtocolDiscovery>,
+    /// Declaration source span.
+    pub span: SourceSpan,
+}
+
 /// Complete Stage-1 compilation artifact (`SPEC-01 §8.1`).
 #[derive(Clone, Debug)]
 pub struct CompiledProgram {
@@ -165,6 +214,8 @@ pub struct CompiledProgram {
     pub assets: BTreeMap<String, AssetDef>,
     /// Compiled contracts keyed by HCL alias.
     pub contracts: BTreeMap<String, CompiledContract>,
+    /// Compiled declarative protocol blocks keyed by protocol slug.
+    pub protocols: BTreeMap<String, CompiledProtocol>,
     /// Compiled positions in declaration order.
     pub positions: Vec<CompiledPosition>,
     /// Compiled risk mandates keyed by HCL label.
@@ -228,35 +279,41 @@ pub fn compile_source(
     let mut state = CompilerState::new(registry, options);
     state.collect_assets_in_arena(&parsed.arena, &mut diagnostics);
 
-    // Pass 3a: Template & content-addressed module expansion.
-    let expansion = expand_templates_and_modules(
+    // Pass 3a.1: Recursive content-addressed module loading (with diamond dedup + exported templates).
+    let loaded = load_modules_pass(
         parsed.arena,
         &options.modules,
         options.contracts_dir.as_deref(),
         &state.env,
         &mut diagnostics,
     );
+    let module_singleton_count = loaded.module_singleton_blocks.len();
+
+    // Index assets declared in imported modules BEFORE expanding `use` blocks so `use` params can
+    // reference module-exported assets cleanly.
+    state.collect_scheduled_assets(
+        &loaded.arenas,
+        &loaded.module_singleton_blocks,
+        &mut diagnostics,
+    );
+
+    // Pass 3a.2: Parameterized template `use` expansion across modules and root.
+    let expansion = expand_uses_pass(loaded, &state.env, &mut diagnostics);
     state.template_digests = expansion.module_digests;
 
-    // Collect any additional assets introduced by expanded modules OR root-file templates.
-    for sb in &expansion.blocks {
-        if let Some(arena) = expansion.arenas.get(sb.arena_idx)
-            && let Some(block) = arena.get_block(sb.block_id)
-            && block.kind == BlockKind::Asset
-            && (sb.arena_idx != 0 || sb.instance_prefix.is_some())
-        {
-            let prev_overlay = state.swap_overlay(sb.param_bindings.as_ref());
-            state.compile_asset_block(
-                arena,
-                block,
-                sb.instance_prefix.as_deref(),
-                &mut diagnostics,
-            );
-            state.active_overlay = prev_overlay;
-        }
-    }
+    // Collect any additional assets introduced by `use` template expansions (skipping the module
+    // singleton prefix already collected above).
+    state.collect_scheduled_assets(
+        &expansion.arenas,
+        expansion
+            .blocks
+            .get(module_singleton_count..)
+            .unwrap_or(&[]),
+        &mut diagnostics,
+    );
 
-    // Pass 3b: Workspace/Portfolio, Risk Mandates, Inputs/Vars, and Locals (topological + cycle check).
+    // Pass 3b: Declarative `protocol` blocks, Workspace/Portfolio, Risk Mandates, Inputs, and Locals.
+    state.compile_protocols(&expansion.arenas, &expansion.blocks, &mut diagnostics);
     state.compile_workspace_and_mandates(&expansion.arenas, &expansion.blocks, &mut diagnostics);
     state.compile_inputs(&expansion.arenas, &expansion.blocks, &mut diagnostics);
     state.compile_locals(&expansion.arenas, &expansion.blocks, &mut diagnostics);
@@ -302,6 +359,7 @@ pub fn compile_source(
         workspace: state.workspace,
         assets: state.env.assets,
         contracts: state.contracts,
+        protocols: state.protocols,
         positions: state.positions_ordered,
         mandates: state.mandates,
         diagnostics: diagnostics.clone(),
@@ -313,6 +371,12 @@ pub fn compile_source(
     }
 }
 
+type SavedBlockScope = (
+    Option<Arc<BTreeMap<String, TypedValue>>>,
+    Option<Arc<str>>,
+    Option<Arc<str>>,
+);
+
 struct CompilerState<'a> {
     registry: Option<&'a ContractRegistry>,
     options: &'a CompileOptions,
@@ -320,8 +384,12 @@ struct CompilerState<'a> {
     env: EvalEnv,
     action_output_index: ActionOutputIndex,
     active_overlay: Option<Arc<BTreeMap<String, TypedValue>>>,
+    active_prefix: Option<Arc<str>>,
+    active_module_ns: Option<Arc<str>>,
     contracts: BTreeMap<String, CompiledContract>,
+    protocols: BTreeMap<String, CompiledProtocol>,
     mandates: BTreeMap<String, RiskMandate>,
+    mandate_custom_protocols: BTreeMap<String, BTreeSet<String>>,
     mandate_spans: BTreeMap<String, SourceSpan>,
     positions_by_name: BTreeMap<String, usize>,
     positions_ordered: Vec<CompiledPosition>,
@@ -382,8 +450,12 @@ impl<'a> CompilerState<'a> {
             env: EvalEnv::default(),
             action_output_index: BTreeMap::new(),
             active_overlay: None,
+            active_prefix: None,
+            active_module_ns: None,
             contracts: BTreeMap::new(),
+            protocols: BTreeMap::new(),
             mandates: BTreeMap::new(),
+            mandate_custom_protocols: BTreeMap::new(),
             mandate_spans: BTreeMap::new(),
             positions_by_name: BTreeMap::new(),
             positions_ordered: Vec::new(),
@@ -413,6 +485,8 @@ impl<'a> CompilerState<'a> {
             &self.env,
             &self.action_output_index,
             self.active_overlay.as_deref(),
+            self.active_prefix.as_deref(),
+            self.active_module_ns.as_deref(),
         )
     }
 
@@ -427,6 +501,8 @@ impl<'a> CompilerState<'a> {
             &self.env,
             &self.action_output_index,
             self.active_overlay.as_deref(),
+            self.active_prefix.as_deref(),
+            self.active_module_ns.as_deref(),
         );
         let mut sink = SsaEvalSink {
             graph: &mut self.graph,
@@ -440,6 +516,220 @@ impl<'a> CompilerState<'a> {
         next: Option<&Arc<BTreeMap<String, TypedValue>>>,
     ) -> Option<Arc<BTreeMap<String, TypedValue>>> {
         core::mem::replace(&mut self.active_overlay, next.map(Arc::clone))
+    }
+
+    fn swap_block_scope(&mut self, sb: &ScheduledBlock) -> SavedBlockScope {
+        let prev_overlay = core::mem::replace(
+            &mut self.active_overlay,
+            sb.param_bindings.as_ref().map(Arc::clone),
+        );
+        let prev_prefix = core::mem::replace(
+            &mut self.active_prefix,
+            sb.instance_prefix.as_ref().map(Arc::clone),
+        );
+        let prev_mod_ns = core::mem::replace(
+            &mut self.active_module_ns,
+            sb.module_namespace.as_ref().map(Arc::clone),
+        );
+        (prev_overlay, prev_prefix, prev_mod_ns)
+    }
+
+    fn restore_block_scope(&mut self, saved: SavedBlockScope) {
+        self.active_overlay = saved.0;
+        self.active_prefix = saved.1;
+        self.active_module_ns = saved.2;
+    }
+
+    fn resolve_contract_scoped(&self, raw_alias: &str) -> Option<&CompiledContract> {
+        if let Some(p) = self.active_prefix.as_deref() {
+            let key = prefix_name(Some(p), raw_alias);
+            if let Some(c) = self.contracts.get(&key) {
+                return Some(c);
+            }
+        }
+        if let Some(ns) = self.active_module_ns.as_deref() {
+            let key = prefix_name(Some(ns), raw_alias);
+            if let Some(c) = self.contracts.get(&key) {
+                return Some(c);
+            }
+        }
+        self.contracts.get(raw_alias)
+    }
+
+    fn resolve_position_scoped(&self, raw_name: &str) -> Option<&CompiledPosition> {
+        if let Some(p) = self.active_prefix.as_deref() {
+            let key = prefix_name(Some(p), raw_name);
+            if let Some(&idx) = self.positions_by_name.get(&key) {
+                return self.positions_ordered.get(idx);
+            }
+        }
+        if let Some(ns) = self.active_module_ns.as_deref() {
+            let key = prefix_name(Some(ns), raw_name);
+            if let Some(&idx) = self.positions_by_name.get(&key) {
+                return self.positions_ordered.get(idx);
+            }
+        }
+        self.positions_by_name
+            .get(raw_name)
+            .and_then(|&idx| self.positions_ordered.get(idx))
+    }
+
+    fn collect_scheduled_assets(
+        &mut self,
+        arenas: &[AstArena],
+        blocks: &[ScheduledBlock],
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        for sb in blocks {
+            if let Some(arena) = arenas.get(sb.arena_idx)
+                && let Some(block) = arena.get_block(sb.block_id)
+                && block.kind == BlockKind::Asset
+                && (sb.arena_idx != 0 || sb.instance_prefix.is_some())
+            {
+                let prev = self.swap_block_scope(sb);
+                self.compile_asset_block(arena, block, sb.instance_prefix.as_deref(), diagnostics);
+                self.restore_block_scope(prev);
+            }
+        }
+    }
+
+    fn resolve_position_protocol(
+        &self,
+        arena: &AstArena,
+        block: &BlockNode,
+        scope: EvalScope<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> (Option<ProtocolId>, Option<String>, Option<ProtocolId>) {
+        let (protocol, protocol_slug) =
+            if let Some((s, sp)) = attr_string(arena, block, "protocol", scope, diagnostics) {
+                if let Some(declared) = self.protocols.get(&s) {
+                    (declared.builtin_id, Some(s))
+                } else if let Some(id) = parse_protocol_slug(&s, sp, diagnostics) {
+                    (Some(id), Some(s))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+        let underlying_protocol = attr_string(arena, block, "underlying_proto", scope, diagnostics)
+            .and_then(|(s, sp)| {
+                self.protocols.get(&s).map_or_else(
+                    || parse_protocol_slug(&s, sp, diagnostics),
+                    |declared| declared.builtin_id,
+                )
+            });
+        (protocol, protocol_slug, underlying_protocol)
+    }
+
+    fn compile_protocols(
+        &mut self,
+        arenas: &[AstArena],
+        blocks: &[ScheduledBlock],
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        for sb in blocks {
+            let Some(arena) = arenas.get(sb.arena_idx) else {
+                continue;
+            };
+            let Some(block) = arena.get_block(sb.block_id) else {
+                continue;
+            };
+            if block.kind != BlockKind::Protocol {
+                continue;
+            }
+            let prev = self.swap_block_scope(sb);
+            self.compile_single_protocol(arena, block, diagnostics);
+            self.restore_block_scope(prev);
+        }
+    }
+
+    fn compile_single_protocol(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let Some((slug, label_span)) = require_single_label(arena, block, "protocol", diagnostics)
+        else {
+            return;
+        };
+        check_allowed_attributes(
+            arena,
+            block,
+            &format!("protocol \"{slug}\""),
+            allowed_attrs_for_block(BlockKind::Protocol),
+            diagnostics,
+        );
+        if let Some(prev) = self.protocols.get(slug) {
+            diagnostics.push(duplicate_decl_diag("protocol", slug, label_span, prev.span));
+            return;
+        }
+
+        let scope = self.eval_scope();
+        let archetype = if let Some((raw_arch, sp)) =
+            attr_string(arena, block, "archetype", scope, diagnostics)
+        {
+            parse_protocol_archetype(&raw_arch, sp, diagnostics)
+        } else {
+            diagnostics.push(missing_attr_diag(
+                "archetype",
+                &format!("protocol \"{slug}\""),
+                block.ident_span,
+            ));
+            None
+        };
+
+        let chains = parse_protocol_chains(arena, block, scope, diagnostics);
+        let builtin_id = ProtocolId::from_tag(match slug {
+            "lido_wsteth" => "lido",
+            "pendle_v2" | "pendle" => "pendle_v4",
+            other => other,
+        })
+        .ok();
+
+        let receipt_standard = if let Some((raw_std, sp)) =
+            attr_string(arena, block, "receipt_standard", scope, diagnostics)
+        {
+            parse_receipt_standard(&raw_std, sp, diagnostics)
+                .unwrap_or(ReceiptStandard::Erc20Fungible)
+        } else if let Some(id) = builtin_id {
+            default_receipt_standard_for_protocol(id)
+        } else {
+            ReceiptStandard::Erc20Fungible
+        };
+
+        let yield_kinds = parse_protocol_yield_kinds(arena, block, scope, diagnostics);
+        let depends_on = parse_string_list_attr(arena, block, "depends_on", scope, diagnostics);
+        let requires_fungible_input =
+            attr_bool(arena, block, "requires_fungible_input", scope, diagnostics)
+                .unwrap_or_else(|| builtin_id.is_some_and(protocol_requires_fungible_input));
+        let display_name =
+            attr_string(arena, block, "display_name", scope, diagnostics).map(|(s, _)| s);
+        let version = attr_string(arena, block, "version", scope, diagnostics).map(|(s, _)| s);
+        let discovery = parse_protocol_discovery(arena, block, scope, diagnostics);
+
+        let Some(archetype) = archetype else {
+            return;
+        };
+
+        self.protocols.insert(
+            String::from(slug),
+            CompiledProtocol {
+                slug: String::from(slug),
+                builtin_id,
+                display_name,
+                version,
+                archetype,
+                chains,
+                receipt_standard,
+                yield_kinds,
+                depends_on,
+                requires_fungible_input,
+                discovery,
+                span: block.span,
+            },
+        );
     }
 
     fn alloc_batch_id(&mut self, chain: Chain, batch_name: &str) -> BatchId {
@@ -751,7 +1041,8 @@ impl<'a> CompilerState<'a> {
 
         let scope = self.eval_scope();
         let chains = parse_mandate_chains(arena, block, scope, diagnostics);
-        let protocols = parse_mandate_protocols(arena, block, scope, diagnostics);
+        let (protocols, custom_protocols) =
+            parse_mandate_protocols(arena, block, scope, &self.protocols, diagnostics);
         let max_slippage_bps = attr_bps(arena, block, "max_slippage_bps", scope, diagnostics)
             .unwrap_or_else(|| Bps::new(50).unwrap_or(Bps::ZERO));
         let max_drain_bps = attr_bps(arena, block, "max_drain_bps", scope, diagnostics)
@@ -774,11 +1065,15 @@ impl<'a> CompilerState<'a> {
             return;
         };
 
-        self.mandate_spans.insert(name.to_owned(), block.span);
+        self.mandate_spans.insert(String::from(name), block.span);
+        if !custom_protocols.is_empty() {
+            self.mandate_custom_protocols
+                .insert(String::from(name), custom_protocols);
+        }
         self.mandates.insert(
-            name.to_owned(),
+            String::from(name),
             RiskMandate {
-                name: name.to_owned(),
+                name: String::from(name),
                 chains,
                 protocols,
                 max_slippage_bps,
@@ -1076,10 +1371,10 @@ impl<'a> CompilerState<'a> {
             if block.kind != BlockKind::Contract {
                 continue;
             }
-            let prev_overlay = self.swap_overlay(sb.param_bindings.as_ref());
+            let prev = self.swap_block_scope(sb);
             let compiled =
                 compile_contract_block(arena, block, self.eval_scope(), &ctx, diagnostics);
-            self.active_overlay = prev_overlay;
+            self.restore_block_scope(prev);
 
             if let Some(mut c) = compiled {
                 c.alias = prefix_name(sb.instance_prefix.as_deref(), &c.alias);
@@ -1141,9 +1436,9 @@ impl<'a> CompilerState<'a> {
             return None;
         }
 
-        let prev_overlay = self.swap_overlay(sb.param_bindings.as_ref());
+        let prev = self.swap_block_scope(sb);
         let parsed = self.extract_position_fields(arena, block, &name, sb, diagnostics);
-        self.active_overlay = prev_overlay;
+        self.restore_block_scope(prev);
 
         let raw = parsed?;
         validate_position_chain_alignment(&raw, diagnostics);
@@ -1181,10 +1476,8 @@ impl<'a> CompilerState<'a> {
             self.workspace.default_owner,
             diagnostics,
         );
-        let protocol = attr_string(arena, block, "protocol", scope, diagnostics)
-            .and_then(|(s, sp)| parse_protocol_slug(&s, sp, diagnostics));
-        let underlying_protocol = attr_string(arena, block, "underlying_proto", scope, diagnostics)
-            .and_then(|(s, sp)| parse_protocol_slug(&s, sp, diagnostics));
+        let (protocol, protocol_slug, underlying_protocol) =
+            self.resolve_position_protocol(arena, block, scope, diagnostics);
 
         let base_currency = resolve_asset_attr(arena, block, "base_currency", scope, diagnostics)
             .map(|(a, _)| a)
@@ -1208,21 +1501,31 @@ impl<'a> CompilerState<'a> {
         }
 
         let layer_kind = attr_string(arena, block, "layer_kind", scope, diagnostics)
-            .map_or_else(|| "position".to_owned(), |(s, _)| s);
+            .map_or_else(|| String::from("position"), |(s, _)| s);
+        let custom_default_std = protocol_slug
+            .as_deref()
+            .and_then(|slug| self.protocols.get(slug))
+            .map(|p| p.receipt_standard);
         let receipt_standard = resolve_position_receipt_standard(
             arena,
             block,
             protocol,
+            custom_default_std,
             receipt_asset_res,
             scope,
             diagnostics,
         );
         let pool_address =
             parse_optional_address_attr(arena, block, "pool_address", scope, diagnostics);
-        let parent_name = arena
-            .find_attr(block, "parent")
-            .and_then(|a| extract_position_ref_name(arena, a.value, diagnostics))
-            .map(|(p, sp)| (prefix_name(sb.instance_prefix.as_deref(), p), sp));
+        let parent_name = arena.find_attr(block, "parent").and_then(|a| {
+            let (raw_parent, sp) = extract_position_ref_name(arena, a.value, scope, diagnostics)?;
+            Some((
+                raw_parent,
+                sb.instance_prefix.as_deref().map(String::from),
+                sb.module_namespace.as_deref().map(String::from),
+                sp,
+            ))
+        });
 
         let (Some(chain), Some(base_currency), Some((receipt_asset, _))) =
             (chain, base_currency, receipt_asset_res)
@@ -1231,11 +1534,12 @@ impl<'a> CompilerState<'a> {
         };
 
         Some(RawPosition {
-            name: name.to_owned(),
-            parent_name,
+            name: String::from(name),
+            parent_ref: parent_name,
             chain,
             owner,
             protocol,
+            protocol_slug,
             underlying_protocol,
             base_currency,
             layer_kind,
@@ -1257,32 +1561,66 @@ impl<'a> CompilerState<'a> {
             .map(|(i, p)| (p.name.as_str(), i))
             .collect();
 
-        for pos in raw_positions {
-            let depth = compute_position_depth(pos, raw_positions, &by_name, diagnostics);
+        // Resolve scoped parent references (`instance_prefix` -> `module_namespace` -> unprefixed).
+        let resolved_parents: Vec<Option<(String, SourceSpan)>> = raw_positions
+            .iter()
+            .map(|pos| {
+                let (raw_parent, inst_pref, mod_ns, sp) = pos.parent_ref.as_ref()?;
+                if let Some(p) = inst_pref.as_deref() {
+                    let cand = prefix_name(Some(p), raw_parent);
+                    if by_name.contains_key(cand.as_str()) {
+                        return Some((cand, *sp));
+                    }
+                }
+                if let Some(ns) = mod_ns.as_deref() {
+                    let cand = prefix_name(Some(ns), raw_parent);
+                    if by_name.contains_key(cand.as_str()) {
+                        return Some((cand, *sp));
+                    }
+                }
+                Some((String::from(raw_parent.as_str()), *sp))
+            })
+            .collect();
 
-            if let Some((ref parent_name, parent_ref_span)) = pos.parent_name
+        for (idx, pos) in raw_positions.iter().enumerate() {
+            let depth = compute_position_depth(
+                idx,
+                raw_positions,
+                &resolved_parents,
+                &by_name,
+                diagnostics,
+            );
+
+            if let Some(Some((parent_name, parent_ref_span))) = resolved_parents.get(idx)
                 && let Some(&p_idx) = by_name.get(parent_name.as_str())
                 && let Some(parent_pos) = raw_positions.get(p_idx)
-                && let Some(child_proto) = pos.protocol
-                && protocol_requires_fungible_input(child_proto)
                 && parent_pos.receipt_standard == ReceiptStandard::Erc721Nft
             {
-                diagnostics.push(incompatible_receipt_standard_diag(
-                    &pos.name,
-                    child_proto,
-                    &parent_pos.name,
-                    parent_pos.receipt_standard,
-                    parent_ref_span,
-                    parent_pos.span,
-                ));
+                let needs_fungible = pos.protocol.is_some_and(protocol_requires_fungible_input)
+                    || pos
+                        .protocol_slug
+                        .as_deref()
+                        .and_then(|slug| self.protocols.get(slug))
+                        .is_some_and(|p| p.requires_fungible_input);
+                if needs_fungible {
+                    let proto_label = pos.protocol_slug.as_deref().unwrap_or("protocol");
+                    diagnostics.push(incompatible_receipt_standard_diag_label(
+                        &pos.name,
+                        proto_label,
+                        &parent_pos.name,
+                        parent_pos.receipt_standard,
+                        *parent_ref_span,
+                        parent_pos.span,
+                    ));
+                }
             }
 
             let Ok(id) = PositionId::new(pos.name.as_str()) else {
                 continue;
             };
-            let parent = pos
-                .parent_name
-                .as_ref()
+            let parent = resolved_parents
+                .get(idx)
+                .and_then(|opt| opt.as_ref())
                 .and_then(|(n, _)| PositionId::new(n.as_str()).ok());
             let custody_root =
                 compute_custody_root(&pos.name, pos.chain, pos.owner, pos.receipt_asset);
@@ -1294,9 +1632,10 @@ impl<'a> CompilerState<'a> {
                 chain: pos.chain,
                 owner: pos.owner,
                 protocol: pos.protocol,
+                protocol_slug: pos.protocol_slug.as_deref().map(String::from),
                 underlying_protocol: pos.underlying_protocol,
                 base_currency: pos.base_currency,
-                layer_kind: pos.layer_kind.clone(),
+                layer_kind: String::from(pos.layer_kind.as_str()),
                 receipt_standard: pos.receipt_standard,
                 receipt_asset: pos.receipt_asset,
                 pool_address: pos.pool_address,
@@ -1304,7 +1643,8 @@ impl<'a> CompilerState<'a> {
                 span: pos.span,
             };
             let pos_idx = self.positions_ordered.len();
-            self.positions_by_name.insert(pos.name.clone(), pos_idx);
+            self.positions_by_name
+                .insert(String::from(pos.name.as_str()), pos_idx);
             self.positions_ordered.push(compiled);
         }
     }
@@ -1325,7 +1665,7 @@ impl<'a> CompilerState<'a> {
             let Some(block) = arena.get_block(sb.block_id) else {
                 continue;
             };
-            let prev_overlay = self.swap_overlay(sb.param_bindings.as_ref());
+            let prev = self.swap_block_scope(sb);
             match block.kind {
                 BlockKind::Read => {
                     self.compile_read_block(
@@ -1351,7 +1691,7 @@ impl<'a> CompilerState<'a> {
                 }
                 _ => {}
             }
-            self.active_overlay = prev_overlay;
+            self.restore_block_scope(prev);
         }
         self.flush_deferred_read_locals(arenas, diagnostics);
     }
@@ -1399,8 +1739,7 @@ impl<'a> CompilerState<'a> {
         let contract_alias = arena.resolve(contract_sym).unwrap_or("");
         let method_name = arena.resolve(method_sym).unwrap_or("");
         let Some((contract_chain, contract_address)) = self
-            .contracts
-            .get(contract_alias)
+            .resolve_contract_scoped(contract_alias)
             .map(|c| (c.chain, c.address))
         else {
             return;
@@ -1425,7 +1764,7 @@ impl<'a> CompilerState<'a> {
             return;
         };
 
-        let Some(contract) = self.contracts.get(contract_alias) else {
+        let Some(contract) = self.resolve_contract_scoped(contract_alias) else {
             return;
         };
         let Some(resolved) = resolve_abi_call(
@@ -1591,7 +1930,7 @@ impl<'a> CompilerState<'a> {
         };
 
         let contract_alias = arena.resolve(ns_sym).unwrap_or("");
-        if !self.contracts.contains_key(contract_alias) {
+        if self.resolve_contract_scoped(contract_alias).is_none() {
             diagnostics.push(
                 Diagnostic::new(
                     DiagCode::E2002,
@@ -2129,14 +2468,10 @@ impl<'a> CompilerState<'a> {
         ctx: &ActionBuildCtx<'_>,
         diagnostics: &mut DiagnosticEnvelope,
     ) -> Option<PositionView> {
-        let (p_name, sp) = arena
-            .find_attr(block, "position")
-            .and_then(|a| extract_position_ref_name(arena, a.value, diagnostics))?;
-        let Some(p) = self
-            .positions_by_name
-            .get(p_name)
-            .and_then(|&idx| self.positions_ordered.get(idx))
-        else {
+        let (p_name, sp) = arena.find_attr(block, "position").and_then(|a| {
+            extract_position_ref_name(arena, a.value, self.eval_scope(), diagnostics)
+        })?;
+        let Some(p) = self.resolve_position_scoped(&p_name) else {
             diagnostics.push(
                 Diagnostic::new(
                     DiagCode::E2002,
@@ -2567,11 +2902,9 @@ impl<'a> CompilerState<'a> {
     ) {
         let pos_opt = arena
             .find_attr(block, "position")
-            .and_then(|a| extract_position_ref_name(arena, a.value, diagnostics))
+            .and_then(|a| extract_position_ref_name(arena, a.value, self.eval_scope(), diagnostics))
             .and_then(|(p, _)| {
-                self.positions_by_name
-                    .get(p)
-                    .and_then(|&idx| self.positions_ordered.get(idx))
+                self.resolve_position_scoped(&p)
                     .map(CompiledPosition::action_view)
             });
 
@@ -3268,8 +3601,7 @@ impl<'a> CompilerState<'a> {
         let contract_alias = arena.resolve(contract_sym).unwrap_or("");
         let method_name = arena.resolve(method_sym).unwrap_or("");
         let Some((contract_chain, contract_address)) = self
-            .contracts
-            .get(contract_alias)
+            .resolve_contract_scoped(contract_alias)
             .map(|c| (c.chain, c.address))
         else {
             return;
@@ -3299,7 +3631,7 @@ impl<'a> CompilerState<'a> {
             arg_vals.push(val);
         }
 
-        let Some(contract) = self.contracts.get(contract_alias) else {
+        let Some(contract) = self.resolve_contract_scoped(contract_alias) else {
             return;
         };
         let Some(resolved) = resolve_abi_call(
@@ -3531,7 +3863,7 @@ impl<'a> CompilerState<'a> {
             ));
             return None;
         };
-        let Some(contract) = self.contracts.get(&c_alias) else {
+        let Some(contract) = self.resolve_contract_scoped(&c_alias) else {
             diagnostics.push(
                 Diagnostic::new(DiagCode::E2002, format!("unknown contract `{c_alias}`"))
                     .with_span(c_sp),
@@ -3814,12 +4146,9 @@ impl<'a> CompilerState<'a> {
             ));
             return None;
         };
-        let (p_name, sp) = extract_position_ref_name(arena, pos_attr.value, diagnostics)?;
-        let Some(pos) = self
-            .positions_by_name
-            .get(p_name)
-            .and_then(|&idx| self.positions_ordered.get(idx))
-        else {
+        let (p_name, sp) =
+            extract_position_ref_name(arena, pos_attr.value, self.eval_scope(), diagnostics)?;
+        let Some(pos) = self.resolve_position_scoped(&p_name) else {
             diagnostics.push(
                 Diagnostic::new(
                     DiagCode::E2002,
@@ -4323,10 +4652,11 @@ enum WorkspacePresence {
 
 struct RawPosition {
     name: String,
-    parent_name: Option<(String, SourceSpan)>,
+    parent_ref: Option<(String, Option<String>, Option<String>, SourceSpan)>,
     chain: Chain,
     owner: Address,
     protocol: Option<ProtocolId>,
+    protocol_slug: Option<String>,
     underlying_protocol: Option<ProtocolId>,
     base_currency: AssetId,
     layer_kind: String,
@@ -4556,22 +4886,30 @@ fn parse_mandate_protocols(
     arena: &AstArena,
     block: &BlockNode,
     scope: EvalScope<'_>,
+    declared_protocols: &BTreeMap<String, CompiledProtocol>,
     diagnostics: &mut DiagnosticEnvelope,
-) -> BTreeSet<ProtocolId> {
+) -> (BTreeSet<ProtocolId>, BTreeSet<String>) {
     let mut protocols = BTreeSet::new();
+    let mut custom = BTreeSet::new();
     if let Some(p_attr) = arena.find_attr(block, "protocols")
         && let Some(val) = eval_expr_in_scope(arena, p_attr.value, scope, diagnostics)
         && let Some(ConstValue::List(items)) = val.as_const()
     {
         for item in items {
-            if let ConstValue::String(s) = item
-                && let Some(p) = parse_protocol_slug(s, val.span, diagnostics)
-            {
-                protocols.insert(p);
+            if let ConstValue::String(s) = item {
+                if let Some(declared) = declared_protocols.get(s) {
+                    if let Some(id) = declared.builtin_id {
+                        protocols.insert(id);
+                    } else {
+                        custom.insert(String::from(s.as_str()));
+                    }
+                } else if let Some(p) = parse_protocol_slug(s, val.span, diagnostics) {
+                    protocols.insert(p);
+                }
             }
         }
     }
-    protocols
+    (protocols, custom)
 }
 
 fn parse_mandate_mode(
@@ -4741,12 +5079,15 @@ fn resolve_position_receipt_standard(
     arena: &AstArena,
     block: &BlockNode,
     protocol: Option<ProtocolId>,
+    custom_protocol_std: Option<ReceiptStandard>,
     receipt_asset_res: Option<(AssetId, ReceiptStandard)>,
     scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> ReceiptStandard {
     if let Some((s, sp)) = attr_string(arena, block, "receipt_standard", scope, diagnostics) {
         parse_receipt_standard(&s, sp, diagnostics).unwrap_or(ReceiptStandard::Erc20Fungible)
+    } else if let Some(std) = custom_protocol_std {
+        std
     } else if let Some(proto) = protocol {
         default_receipt_standard_for_protocol(proto)
     } else if let Some((_, std)) = receipt_asset_res {
@@ -4786,13 +5127,19 @@ fn validate_position_chain_alignment(pos: &RawPosition, diagnostics: &mut Diagno
 }
 
 fn compute_position_depth(
-    pos: &RawPosition,
+    start_idx: usize,
     raw_positions: &[RawPosition],
+    resolved_parents: &[Option<(String, SourceSpan)>],
     by_name: &BTreeMap<&str, usize>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> u8 {
+    let Some(pos) = raw_positions.get(start_idx) else {
+        return 0;
+    };
     let mut depth = 0u8;
-    let mut cursor = pos.parent_name.as_ref().map(|(n, _)| n.as_str());
+    let mut cursor = resolved_parents
+        .get(start_idx)
+        .and_then(|opt| opt.as_ref().map(|(n, _)| n.as_str()));
     let mut visited: Vec<&str> = vec![pos.name.as_str()];
 
     while let Some(p_name) = cursor {
@@ -4812,7 +5159,10 @@ fn compute_position_depth(
             break;
         }
         let Some(&p_idx) = by_name.get(p_name) else {
-            let p_span = pos.parent_name.as_ref().map_or(pos.span, |(_, sp)| *sp);
+            let p_span = resolved_parents
+                .get(start_idx)
+                .and_then(|opt| opt.as_ref().map(|(_, sp)| *sp))
+                .unwrap_or(pos.span);
             diagnostics.push(
                 Diagnostic::new(
                     DiagCode::E2002,
@@ -4827,9 +5177,9 @@ fn compute_position_depth(
         };
         visited.push(p_name);
         depth = depth.saturating_add(1);
-        cursor = raw_positions
+        cursor = resolved_parents
             .get(p_idx)
-            .and_then(|p| p.parent_name.as_ref().map(|(n, _)| n.as_str()));
+            .and_then(|opt| opt.as_ref().map(|(n, _)| n.as_str()));
     }
     depth
 }
@@ -5166,9 +5516,9 @@ fn duplicate_decl_diag(
     })
 }
 
-fn incompatible_receipt_standard_diag(
+fn incompatible_receipt_standard_diag_label(
     consumer_label: &str,
-    protocol: ProtocolId,
+    protocol_label: &str,
     producer_label: &str,
     actual_std: ReceiptStandard,
     consumer_span: SourceSpan,
@@ -5177,13 +5527,13 @@ fn incompatible_receipt_standard_diag(
     Diagnostic::new(
         DiagCode::E3023,
         format!(
-            "incompatible receipt standard for `{consumer_label}` ({protocol}): requires fungible ERC-20/ERC-4626 share, but `{producer_label}` produces `{actual_std:?}`"
+            "incompatible receipt standard for `{consumer_label}` ({protocol_label}): requires fungible ERC-20/ERC-4626 share, but `{producer_label}` produces `{actual_std:?}`"
         ),
     )
     .with_span(consumer_span)
     .with_label(DiagnosticLabel {
         span: consumer_span,
-        message: format!("{protocol} requires fungible ERC-20 shares (cannot accept {actual_std:?})"),
+        message: format!("{protocol_label} requires fungible ERC-20 shares (cannot accept {actual_std:?})"),
         is_primary: true,
     })
     .with_label(DiagnosticLabel {
@@ -5192,6 +5542,25 @@ fn incompatible_receipt_standard_diag(
         is_primary: false,
     })
     .with_help("wrap concentrated-liquidity ERC-721 positions through a verified fungible ERC-20 wrapper (e.g., `beefy_clm`) or use an ERC-20 AMM LP (e.g., `aerodrome_v2`) before entering Pendle SY")
+}
+
+fn incompatible_receipt_standard_diag(
+    consumer_label: &str,
+    protocol: ProtocolId,
+    producer_label: &str,
+    actual_std: ReceiptStandard,
+    consumer_span: SourceSpan,
+    producer_span: SourceSpan,
+) -> Diagnostic {
+    let label = format!("{protocol}");
+    incompatible_receipt_standard_diag_label(
+        consumer_label,
+        &label,
+        producer_label,
+        actual_std,
+        consumer_span,
+        producer_span,
+    )
 }
 
 fn attr_string(
@@ -5404,26 +5773,58 @@ fn resolve_asset_map_key(
     }
 }
 
-fn extract_position_ref_name<'a>(
-    arena: &'a AstArena,
+fn extract_position_ref_name(
+    arena: &AstArena,
     expr_id: ExprId,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
-) -> Option<(&'a str, SourceSpan)> {
+) -> Option<(String, SourceSpan)> {
     let expr = arena.get_expr(expr_id)?;
     if let ExprKind::Traversal { root, ops } = expr.kind
         && let Some(root_node) = arena.get_expr(root)
         && let ExprKind::Var(r_sym) = root_node.kind
         && arena.resolve(r_sym) == Some("position")
-        && let Some(first_op) = arena.traversal_ops(ops).first()
-        && let crate::ast::TraversalOpKind::GetAttr(p_sym) = first_op.kind
-        && let Some(p_name) = arena.resolve(p_sym)
     {
-        return Some((p_name, expr.span));
+        let ops_slice = arena.traversal_ops(ops);
+        if !ops_slice.is_empty()
+            && ops_slice
+                .iter()
+                .all(|op| matches!(op.kind, crate::ast::TraversalOpKind::GetAttr(_)))
+        {
+            let mut joined = String::new();
+            let mut valid = true;
+            for (idx, op) in ops_slice.iter().enumerate() {
+                let crate::ast::TraversalOpKind::GetAttr(p_sym) = op.kind else {
+                    valid = false;
+                    break;
+                };
+                let Some(p_name) = arena.resolve(p_sym) else {
+                    valid = false;
+                    break;
+                };
+                if idx > 0 {
+                    joined.push('_');
+                }
+                joined.push_str(p_name);
+            }
+            if valid && !joined.is_empty() {
+                return Some((joined, expr.span));
+            }
+        }
     }
     if let ExprKind::String(s_sym) = expr.kind
         && let Some(s) = arena.resolve(s_sym)
     {
-        return Some((s, expr.span));
+        return Some((String::from(s), expr.span));
+    }
+    if let Some(val) = eval_expr_in_scope(arena, expr_id, scope, diagnostics) {
+        match val.payload {
+            EvalPayload::Const(ConstValue::String(s)) => return Some((s, expr.span)),
+            EvalPayload::Const(ConstValue::PositionRef { name, .. }) => {
+                return Some((name, expr.span));
+            }
+            _ => {}
+        }
     }
     diagnostics.push(
         Diagnostic::new(
@@ -5432,6 +5833,109 @@ fn extract_position_ref_name<'a>(
         )
         .with_span(expr.span),
     );
+    None
+}
+
+fn parse_protocol_chains(
+    arena: &AstArena,
+    block: &BlockNode,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Vec<Chain> {
+    let mut out = Vec::new();
+    if let Some(attr) = arena.find_attr(block, "chains")
+        && let Some(val) = eval_expr_in_scope(arena, attr.value, scope, diagnostics)
+        && let Some(ConstValue::List(items)) = val.as_const()
+    {
+        for item in items {
+            if let ConstValue::String(s) = item
+                && let Some(c) = parse_chain_slug(s, val.span, diagnostics)
+                && !out.contains(&c)
+            {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+fn parse_protocol_yield_kinds(
+    arena: &AstArena,
+    block: &BlockNode,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Vec<YieldComponentKind> {
+    let mut out = Vec::new();
+    if let Some(attr) = arena.find_attr(block, "yield_kinds")
+        && let Some(val) = eval_expr_in_scope(arena, attr.value, scope, diagnostics)
+        && let Some(ConstValue::List(items)) = val.as_const()
+    {
+        for item in items {
+            if let ConstValue::String(s) = item
+                && let Some(k) = parse_yield_component_kind(s, val.span, diagnostics)
+                && !out.contains(&k)
+            {
+                out.push(k);
+            }
+        }
+    }
+    out
+}
+
+fn parse_string_list_attr(
+    arena: &AstArena,
+    block: &BlockNode,
+    attr_name: &str,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(attr) = arena.find_attr(block, attr_name)
+        && let Some(val) = eval_expr_in_scope(arena, attr.value, scope, diagnostics)
+        && let Some(ConstValue::List(items)) = val.as_const()
+    {
+        for item in items {
+            if let ConstValue::String(s) = item {
+                out.push(String::from(s.as_str()));
+            }
+        }
+    }
+    out
+}
+
+fn parse_protocol_discovery(
+    arena: &AstArena,
+    block: &BlockNode,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<CompiledProtocolDiscovery> {
+    for &child_id in arena.child_blocks(block.blocks) {
+        let Some(child) = arena.get_block(child_id) else {
+            continue;
+        };
+        if child.kind != BlockKind::Discovery {
+            continue;
+        }
+        check_allowed_attributes(
+            arena,
+            child,
+            "protocol.discovery",
+            allowed_attrs_for_block(BlockKind::Discovery),
+            diagnostics,
+        );
+        let factories = parse_string_list_attr(arena, child, "factories", scope, diagnostics);
+        let events = parse_string_list_attr(arena, child, "events", scope, diagnostics);
+        let probe_kind =
+            attr_string(arena, child, "probe_kind", scope, diagnostics).map(|(s, _)| s);
+        let registry_refs =
+            parse_string_list_attr(arena, child, "registry_refs", scope, diagnostics);
+        return Some(CompiledProtocolDiscovery {
+            factories,
+            events,
+            probe_kind,
+            registry_refs,
+        });
+    }
     None
 }
 

@@ -1,0 +1,320 @@
+# HCL Position Manager — Content-Addressed Protocol Module Manifest (`SPEC-05`).
+# Every `.hcl` protocol & archetype module is SHA-256 pinned and verified by `xtask verify-protocols`.
+
+schema_version = "1.0.0"
+hash_algorithm = "sha256"
+
+[[modules]]
+id = "archetype_erc20_wrap"
+kind = "archetype"
+path = "protocols/archetypes/erc20_wrap.hcl"
+version = "1.0.0"
+sha256 = "e76f6aedea9012d93f7e16a9150c9673581692025b1e4f3635c5b2cd953cd340"
+depends_on = []
+protocols = []
+
+[[modules]]
+id = "archetype_erc4626_vault"
+kind = "archetype"
+path = "protocols/archetypes/erc4626_vault.hcl"
+version = "1.0.0"
+sha256 = "e2371f4ef49281582b33ed7f479b7b697077b72d05882061a7c694813289155d"
+depends_on = []
+protocols = []
+
+[[modules]]
+id = "archetype_solidly_dex"
+kind = "archetype"
+path = "protocols/archetypes/solidly_dex.hcl"
+version = "1.0.0"
+sha256 = "83fd75c348a259a3eea4015601fd511cd9ef7cbac29764bda1bf0f80d94013d1"
+depends_on = []
+protocols = []
+
+[[modules]]
+id = "archetype_clmm_dex"
+kind = "archetype"
+path = "protocols/archetypes/clmm_dex.hcl"
+version = "1.0.0"
+sha256 = "e5f0a85c77be43f9f0f4f18481e4a22eeba9e8d1282d044958a6762bd0ed5822"
+depends_on = []
+protocols = []
+
+[[modules]]
+id = "archetype_clm_wrapper"
+kind = "archetype"
+path = "protocols/archetypes/clm_wrapper.hcl"
+version = "1.0.0"
+sha256 = "7b8330c52981421828cacb51aa07a1cf59f4ff202b28ce6652e1530969b538d0"
+depends_on = []
+protocols = []
+
+[[modules]]
+id = "archetype_lending_aave"
+kind = "archetype"
+path = "protocols/archetypes/lending_aave.hcl"
+version = "1.0.0"
+sha256 = "6152c6763f21ed6d2824a4914e4017e649563850d22f066e4e89798e8ea32999"
+depends_on = []
+protocols = []
+
+[[modules]]
+id = "archetype_lending_compound"
+kind = "archetype"
+path = "protocols/archetypes/lending_compound.hcl"
+version = "1.0.0"
+sha256 = "fdf9f18d2fe5cb3d5e929d90e0bdd1236386bec40233e294bb026e5ce10c9987"
+depends_on = []
+protocols = []
+
+[[modules]]
+id = "archetype_yield_pt_yt"
+kind = "archetype"
+path = "protocols/archetypes/yield_pt_yt.hcl"
+version = "1.0.0"
+sha256 = "cccff22a675ea175f282de035366179cccaa28f7ec074a42a3214e87dbc23160"
+depends_on = []
+protocols = []
+
+[[modules]]
+id = "archetype_makina_machine"
+kind = "archetype"
+path = "protocols/archetypes/makina_machine.hcl"
+version = "1.0.0"
+sha256 = "4a2fc29129caa26953902fa7211762cb4a4c272da2d5eb30c5d74258a009a29b"
+depends_on = []
+protocols = []
+
+[[modules]]
+id = "archetype_uniswap_v4"
+kind = "archetype"
+path = "protocols/archetypes/uniswap_v4.hcl"
+version = "1.0.0"
+sha256 = "0c6d7ce75e95e760ad392353079085a4f6a0fd5dab4d9e215546848ade45b77f"
+depends_on = []
+protocols = []
+
+[[modules]]
+id = "archetype_stableswap_dex"
+kind = "archetype"
+path = "protocols/archetypes/stableswap_dex.hcl"
+version = "1.0.0"
+sha256 = "872a2ddd0ae375a229cafb682f2d42e5b322d6ba66370a44421e55f3ae6d610a"
+depends_on = []
+protocols = []
+
+[[modules]]
+id = "archetype_weighted_dex"
+kind = "archetype"
+path = "protocols/archetypes/weighted_dex.hcl"
+version = "1.0.0"
+sha256 = "44b5fff9c352f0d00ccb532a5471c4d7191f6fbae7a1715242cc02a53b85ad71"
+depends_on = []
+protocols = []
+
+[[modules]]
+id = "archetype_liquid_staking"
+kind = "archetype"
+path = "protocols/archetypes/liquid_staking.hcl"
+version = "1.0.0"
+sha256 = "849a4e7b0dbe124d7c2a7c26ce4868722742dafd9f7ee1998caa1d89368142d3"
+depends_on = []
+protocols = []
+
+[[modules]]
+id = "weth"
+kind = "protocol"
+path = "protocols/weth/protocol.hcl"
+version = "1.0.0"
+sha256 = "bb7c22e7a4cc8ce432dd2c05b2f8da4d1e482da4477c5d309dd7ef43a57cc3a9"
+depends_on = ["protocols/archetypes/erc20_wrap.hcl"]
+protocols = ["weth"]
+
+[[modules]]
+id = "aerodrome_v2"
+kind = "protocol"
+path = "protocols/aerodrome_v2/protocol.hcl"
+version = "1.0.0"
+sha256 = "4ae51134c3e0e86a8f2f4f054b84c58f0c61f0d1557a54284a220af8e6271c9c"
+depends_on = ["protocols/archetypes/solidly_dex.hcl", "protocols/weth/protocol.hcl"]
+protocols = ["aerodrome_v2"]
+
+[[modules]]
+id = "aerodrome_cl"
+kind = "protocol"
+path = "protocols/aerodrome_cl/protocol.hcl"
+version = "1.0.0"
+sha256 = "dbe9552713f9ea8fe199aaff702721e4df04cfe61b04ffaed79fcf34b0ef72a1"
+depends_on = ["protocols/archetypes/clmm_dex.hcl", "protocols/weth/protocol.hcl"]
+protocols = ["aerodrome_slipstream"]
+
+[[modules]]
+id = "velodrome_v2"
+kind = "protocol"
+path = "protocols/velodrome_v2/protocol.hcl"
+version = "1.0.0"
+sha256 = "9f7b1c56c106647b49b6f6c15d11e38f899d68a6e42e73650c42f356aa151249"
+depends_on = ["protocols/archetypes/solidly_dex.hcl"]
+protocols = ["velodrome_v2"]
+
+[[modules]]
+id = "velodrome_cl"
+kind = "protocol"
+path = "protocols/velodrome_cl/protocol.hcl"
+version = "1.0.0"
+sha256 = "49c0a55b07912b883d25c9d1f4eaef4608d5c204633a1107d6172fb50194358d"
+depends_on = ["protocols/archetypes/clmm_dex.hcl"]
+protocols = ["velodrome_slipstream"]
+
+[[modules]]
+id = "aave_v2"
+kind = "protocol"
+path = "protocols/aave_v2/protocol.hcl"
+version = "1.0.0"
+sha256 = "67d567a2eb4b8dbd0d926dd49da6b5416666346d9ad094c570c2ac9555bb5534"
+depends_on = ["protocols/archetypes/lending_aave.hcl", "protocols/weth/protocol.hcl"]
+protocols = ["aave_v2"]
+
+[[modules]]
+id = "aave_v3"
+kind = "protocol"
+path = "protocols/aave_v3/protocol.hcl"
+version = "1.0.0"
+sha256 = "7b4e3d1a22a31194f015db325a7172c7fe969e90be1511a54f0ade31a9e5f2af"
+depends_on = ["protocols/archetypes/lending_aave.hcl", "protocols/weth/protocol.hcl"]
+protocols = ["aave_v3"]
+
+[[modules]]
+id = "aave_v4"
+kind = "protocol"
+path = "protocols/aave_v4/protocol.hcl"
+version = "1.0.0"
+sha256 = "1db4470ff911e3b9920b8b67811bada126d892c75e3ee47a8af151498076d7b8"
+depends_on = ["protocols/archetypes/lending_aave.hcl", "protocols/weth/protocol.hcl"]
+protocols = ["aave_v4"]
+
+[[modules]]
+id = "moonwell"
+kind = "protocol"
+path = "protocols/moonwell/protocol.hcl"
+version = "1.0.0"
+sha256 = "8e72f464bfa82479753c99e67343cc5fc48ac9ec733e9285b747e5aaab21aaea"
+depends_on = ["protocols/archetypes/lending_compound.hcl", "protocols/archetypes/erc4626_vault.hcl", "protocols/weth/protocol.hcl"]
+protocols = ["moonwell_core"]
+
+[[modules]]
+id = "beefy_v7"
+kind = "protocol"
+path = "protocols/beefy_v7/protocol.hcl"
+version = "1.0.0"
+sha256 = "61cd4fd9b236c3b5299ce44e6455be014180af2d053dd2ab0fedd4eac57b58bf"
+depends_on = ["protocols/archetypes/erc4626_vault.hcl", "protocols/weth/protocol.hcl"]
+protocols = ["beefy_v7"]
+
+[[modules]]
+id = "beefy_clm"
+kind = "protocol"
+path = "protocols/beefy_clm/protocol.hcl"
+version = "1.0.0"
+sha256 = "21bc401f5125eb1a4bd71207ad416263639bc5d026b1a210671ae814910718ab"
+depends_on = ["protocols/archetypes/clm_wrapper.hcl", "protocols/aerodrome_cl/protocol.hcl", "protocols/weth/protocol.hcl"]
+protocols = ["beefy_clm"]
+
+[[modules]]
+id = "pendle_v4"
+kind = "protocol"
+path = "protocols/pendle_v4/protocol.hcl"
+version = "1.0.0"
+sha256 = "e8c50357fd393b53ebda7fcf634850a05a06e902e919fd9d1b555698498ca065"
+depends_on = ["protocols/archetypes/yield_pt_yt.hcl", "protocols/beefy_clm/protocol.hcl", "protocols/weth/protocol.hcl"]
+protocols = ["pendle_v4"]
+
+[[modules]]
+id = "spectra_v2"
+kind = "protocol"
+path = "protocols/spectra_v2/protocol.hcl"
+version = "1.0.0"
+sha256 = "81ceb6646a00642f3f5bc7c4aef68cec00c96c413a417ce6c5fc6cc5d3c54db6"
+depends_on = ["protocols/archetypes/yield_pt_yt.hcl", "protocols/archetypes/erc4626_vault.hcl"]
+protocols = ["spectra_v2"]
+
+[[modules]]
+id = "makina"
+kind = "protocol"
+path = "protocols/makina/protocol.hcl"
+version = "1.0.0"
+sha256 = "3abc1f1460e8302a6e612e009ed44f9cb05653fee1cd03a96432372e65e085f8"
+depends_on = ["protocols/archetypes/makina_machine.hcl", "protocols/weth/protocol.hcl"]
+protocols = ["makina"]
+
+[[modules]]
+id = "uniswap_v2"
+kind = "protocol"
+path = "protocols/uniswap_v2/protocol.hcl"
+version = "1.0.0"
+sha256 = "877238b04c1fa352b4ba309bab774899975ee173035ede246f913df1cc437f8d"
+depends_on = ["protocols/archetypes/solidly_dex.hcl", "protocols/weth/protocol.hcl"]
+protocols = ["uniswap_v2"]
+
+[[modules]]
+id = "uniswap_v3"
+kind = "protocol"
+path = "protocols/uniswap_v3/protocol.hcl"
+version = "1.0.0"
+sha256 = "99039791bda90431b400173dbed77887a2f5787da6550a182e53f6edede33a5b"
+depends_on = ["protocols/archetypes/clmm_dex.hcl", "protocols/weth/protocol.hcl"]
+protocols = ["uniswap_v3"]
+
+[[modules]]
+id = "uniswap_v4"
+kind = "protocol"
+path = "protocols/uniswap_v4/protocol.hcl"
+version = "1.0.0"
+sha256 = "987e4c9d2eddecad4f536c78603784d1842d4528f1d3368b03104b181855af77"
+depends_on = ["protocols/archetypes/uniswap_v4.hcl", "protocols/weth/protocol.hcl"]
+protocols = ["uniswap_v4"]
+
+[[modules]]
+id = "curve_ng"
+kind = "protocol"
+path = "protocols/curve_ng/protocol.hcl"
+version = "1.0.0"
+sha256 = "651269b4c10ca5ddd2bdaa9d19fcb0f8b113a9d3e9cb17e0b663ed054c8288fc"
+depends_on = ["protocols/archetypes/stableswap_dex.hcl"]
+protocols = ["curve_stableswap_ng"]
+
+[[modules]]
+id = "balancer_v3"
+kind = "protocol"
+path = "protocols/balancer_v3/protocol.hcl"
+version = "1.0.0"
+sha256 = "8b3085630353f43f74d4a27558906a9fee53d756b9e00ee1c9959d3a625e3a47"
+depends_on = ["protocols/archetypes/weighted_dex.hcl"]
+protocols = ["balancer_v3"]
+
+[[modules]]
+id = "morpho_blue"
+kind = "protocol"
+path = "protocols/morpho_blue/protocol.hcl"
+version = "1.0.0"
+sha256 = "72e75a6a188a4387e767a9341cdc261372336ca91650bae6f05f56ad74991666"
+depends_on = ["protocols/archetypes/lending_aave.hcl", "protocols/archetypes/erc4626_vault.hcl"]
+protocols = ["morpho_blue"]
+
+[[modules]]
+id = "lido"
+kind = "protocol"
+path = "protocols/lido/protocol.hcl"
+version = "1.0.0"
+sha256 = "3e99e9febaaba77e07a43f30d342a0900aed21400bc25d891c9a1518cf2cfd35"
+depends_on = ["protocols/archetypes/liquid_staking.hcl", "protocols/weth/protocol.hcl"]
+protocols = ["lido"]
+
+[[modules]]
+id = "catalog"
+kind = "catalog"
+path = "protocols/catalog.hcl"
+version = "1.0.0"
+sha256 = "5833311c9c54acd6e524566d31217e860e3e02842f891263c523a9539df41c2c"
+depends_on = ["protocols/archetypes/erc4626_vault.hcl", "protocols/archetypes/lending_aave.hcl", "protocols/archetypes/liquid_staking.hcl", "protocols/archetypes/stableswap_dex.hcl", "protocols/archetypes/weighted_dex.hcl", "protocols/archetypes/clmm_dex.hcl"]
+protocols = ["moonwell_metamorpho", "metamorpho", "curve_cryptoswap", "balancer_v2", "spark", "compound_v3", "fluid", "euler_v2", "sky", "ethena", "etherfi", "rocket_pool", "coinbase_wrapped", "usual", "lombard", "convex", "aura", "yearn_v3", "frax", "silo", "gearbox", "maverick_v2", "pancakeswap_v3", "sushiswap", "seamless", "extra_finance", "curve_llamalend", "gyroscope", "across_v3", "cctp_v2", "stargate_v2", "chainlink_ccip", "everclear", "relay", "hyperlane", "superchain_erc20", "op_stack_native_bridge"]

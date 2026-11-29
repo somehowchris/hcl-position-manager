@@ -1,12 +1,14 @@
-//! Bounded `template` and content-addressed `module` expansion (`SPEC-01 §2.2`, `HCL-002`).
+//! Bounded `template` and content-addressed recursive `module` expansion (`SPEC-01 §2.2`, `HCL-002`).
 //!
 //! Enforces:
-//! - Deterministic SHA-256 content pinning for `module` imports (`E2011`)
-//! - Cycle detection across `template` -> `use` -> `template` graphs (`E2003`)
+//! - Deterministic SHA-256 content pinning for `module` imports (`E2011`), including diamond re-imports
+//! - Transitive/recursive `module` dependency graphs with diamond-dependency deduplication
+//! - Exported module templates (`"<module_alias>.<template_name>"` & transitive paths)
+//! - Cycle detection across `module` -> `module` and `template` -> `use` -> `template` graphs (`E2003`)
 //! - Bounded nesting depth `MAX_TEMPLATE_DEPTH = 16` (`E2012`)
 //! - Bounded total expanded nodes `MAX_EXPANDED_NODES = 65_536` (`E2012`)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -15,9 +17,10 @@ use alloy_primitives::B256;
 use hpm_domain::{
     DiagCode, Diagnostic, DiagnosticEnvelope, DiagnosticLabel, FileId, SourceFile, SourceSpan,
 };
+use hpm_execution_ir::IrType;
 use sha2::{Digest, Sha256};
 
-use crate::ast::{AstArena, BlockId, BlockKind};
+use crate::ast::{AstArena, BlockId, BlockKind, ExprId, ExprKind, ObjectKeyKind, TraversalOpKind};
 use crate::eval::{
     ConstValue, EvalEnv, EvalPayload, EvalScope, MAX_EXPANDED_NODES, MAX_TEMPLATE_DEPTH,
     TypedValue, eval_expr_in_scope,
@@ -35,6 +38,9 @@ pub(crate) struct ScheduledBlock {
     pub block_id: BlockId,
     /// Optional instance prefix applied to nested labels during template/module expansion.
     pub instance_prefix: Option<Arc<str>>,
+    /// Canonical namespace of the owning `module` when this block was declared inside a module
+    /// (enables module-local `contract`/`asset`/`local` resolution inside exported templates).
+    pub module_namespace: Option<Arc<str>>,
     /// Shared parameter bindings active for this expanded block (`param.<name>` / `var.<name>`).
     pub param_bindings: Option<Arc<BTreeMap<String, TypedValue>>>,
 }
@@ -50,61 +56,129 @@ pub(crate) struct ExpansionResult {
     pub module_digests: BTreeMap<String, B256>,
 }
 
-/// Expands all `use "<instance>"` template instantiations and `module "<name>"` imports with
-/// cycle detection (`E2003`), SHA-256 pinning (`E2011`), and depth/node bounds (`E2012`).
-pub(crate) fn expand_templates_and_modules(
+/// Template registration entry scoped to an arena.
+#[derive(Clone, Debug)]
+struct TemplateEntry {
+    arena_idx: usize,
+    block_id: BlockId,
+    span: SourceSpan,
+    module_namespace: Option<Arc<str>>,
+}
+
+/// Cached unique loaded module for diamond-dependency deduplication.
+#[derive(Clone, Copy, Debug)]
+struct LoadedModule {
+    arena_idx: usize,
+    sha256: B256,
+}
+
+/// Pending top-level `use` block discovered inside an imported module.
+#[derive(Clone, Debug)]
+struct PendingModuleUse {
+    arena_idx: usize,
+    block_id: BlockId,
+    module_namespace: Arc<str>,
+    param_bindings: Option<Arc<BTreeMap<String, TypedValue>>>,
+}
+
+/// Intermediate state between Phase A (recursive `module` loading) and Phase B (`use` expansion),
+/// allowing the compiler to index module-exported `asset` blocks before evaluating `use` params.
+pub(crate) struct ModuleLoadState {
+    pub arenas: Vec<AstArena>,
+    pub module_singleton_blocks: Vec<ScheduledBlock>,
+    pub module_digests: BTreeMap<String, B256>,
+    arena_templates: BTreeMap<(usize, String), TemplateEntry>,
+    pending_module_uses: Vec<PendingModuleUse>,
+    expanded_nodes: usize,
+}
+
+/// Phase A of Pass 3: registers root templates and recursively resolves all `module` imports
+/// (with SHA-256 pinning, cycle detection, depth limits, exported template registration, and
+/// diamond-dependency deduplication).
+pub(crate) fn load_modules_pass(
     root_arena: AstArena,
     modules_map: &BTreeMap<String, String>,
     contracts_dir: Option<&Path>,
     base_env: &EvalEnv,
     diagnostics: &mut DiagnosticEnvelope,
-) -> ExpansionResult {
-    let mut templates: BTreeMap<String, (usize, BlockId, SourceSpan)> = BTreeMap::new();
-    for &bid in &root_arena.top_blocks {
-        if let Some(block) = root_arena.get_block(bid)
-            && block.kind == BlockKind::Template
-            && let Some((name, span)) =
-                require_single_label(&root_arena, block, "template", diagnostics)
-        {
-            if let Some(&(_, _, prev_span)) = templates.get(name) {
-                diagnostics.push(
-                    Diagnostic::new(
-                        DiagCode::E2001,
-                        format!("duplicate template declaration `{name}`"),
-                    )
-                    .with_span(span)
-                    .with_label(DiagnosticLabel {
-                        span,
-                        message: "redeclared here".to_owned(),
-                        is_primary: true,
-                    })
-                    .with_label(DiagnosticLabel {
-                        span: prev_span,
-                        message: "first declared here".to_owned(),
-                        is_primary: false,
-                    }),
-                );
-            } else {
-                templates.insert(name.to_owned(), (0, bid, span));
-            }
-        }
-    }
-
-    let mut state = ExpanderState {
+) -> ModuleLoadState {
+    let mut state = LoaderState {
         arenas: vec![root_arena],
-        blocks: Vec::new(),
+        module_singleton_blocks: Vec::new(),
         module_digests: BTreeMap::new(),
-        templates,
+        arena_templates: BTreeMap::new(),
+        loaded_modules: BTreeMap::new(),
+        used_namespaces: BTreeSet::new(),
+        pending_module_uses: Vec::new(),
         expanded_nodes: 0,
         next_module_file_id: 1,
         modules_map,
         contracts_dir,
     };
 
+    state.register_local_templates(0, None, diagnostics);
+
     let root_top_len = state.arenas.first().map_or(0, |a| a.top_blocks.len());
     let root_scope = EvalScope::from_env(base_env);
+    let mut module_stack: Vec<String> = Vec::new();
 
+    for idx in 0..root_top_len {
+        let Some((bid, kind)) = state.arenas.first().and_then(|a| {
+            let bid = *a.top_blocks.get(idx)?;
+            let kind = a.get_block(bid)?.kind;
+            Some((bid, kind))
+        }) else {
+            continue;
+        };
+        if kind == BlockKind::Module {
+            state.expand_module_block(0, bid, root_scope, &mut module_stack, diagnostics);
+        }
+    }
+
+    ModuleLoadState {
+        arenas: state.arenas,
+        module_singleton_blocks: state.module_singleton_blocks,
+        module_digests: state.module_digests,
+        arena_templates: state.arena_templates,
+        pending_module_uses: state.pending_module_uses,
+        expanded_nodes: state.expanded_nodes,
+    }
+}
+
+/// Phase B of Pass 3: expands all module-level and root-level `use` template invocations using the
+/// fully populated asset environment (including assets imported from modules) and flattens blocks.
+pub(crate) fn expand_uses_pass(
+    loaded: ModuleLoadState,
+    base_env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> ExpansionResult {
+    let mut state = UseExpanderState {
+        arenas: loaded.arenas,
+        blocks: loaded.module_singleton_blocks,
+        arena_templates: loaded.arena_templates,
+        expanded_nodes: loaded.expanded_nodes,
+    };
+
+    let root_scope = EvalScope::from_env(base_env);
     let mut call_stack: Vec<String> = Vec::new();
+
+    for pending in loaded.pending_module_uses {
+        let mod_scope = pending
+            .param_bindings
+            .as_deref()
+            .map_or(root_scope, |b| root_scope.with_map(b));
+        state.expand_use_block(
+            pending.arena_idx,
+            pending.block_id,
+            Some(&pending.module_namespace),
+            Some(&pending.module_namespace),
+            mod_scope,
+            &mut call_stack,
+            diagnostics,
+        );
+    }
+
+    let root_top_len = state.arenas.first().map_or(0, |a| a.top_blocks.len());
     for idx in 0..root_top_len {
         let Some((bid, kind)) = state.arenas.first().and_then(|a| {
             let bid = *a.top_blocks.get(idx)?;
@@ -114,20 +188,26 @@ pub(crate) fn expand_templates_and_modules(
             continue;
         };
         match kind {
-            BlockKind::Template => {
-                // Templates are declarative blueprints; only expanded on `use`.
+            BlockKind::Template | BlockKind::Module => {
+                // Already handled in Phase A.
             }
             BlockKind::Use => {
-                state.expand_use_block(0, bid, None, root_scope, &mut call_stack, diagnostics);
-            }
-            BlockKind::Module => {
-                state.expand_module_block(0, bid, root_scope, diagnostics);
+                state.expand_use_block(
+                    0,
+                    bid,
+                    None,
+                    None,
+                    root_scope,
+                    &mut call_stack,
+                    diagnostics,
+                );
             }
             _ => {
                 state.blocks.push(ScheduledBlock {
                     arena_idx: 0,
                     block_id: bid,
                     instance_prefix: None,
+                    module_namespace: None,
                     param_bindings: None,
                 });
             }
@@ -137,19 +217,29 @@ pub(crate) fn expand_templates_and_modules(
     ExpansionResult {
         arenas: state.arenas,
         blocks: state.blocks,
-        module_digests: state.module_digests,
+        module_digests: loaded.module_digests,
     }
 }
 
-struct ExpanderState<'a> {
+struct LoaderState<'a> {
     arenas: Vec<AstArena>,
-    blocks: Vec<ScheduledBlock>,
+    module_singleton_blocks: Vec<ScheduledBlock>,
     module_digests: BTreeMap<String, B256>,
-    templates: BTreeMap<String, (usize, BlockId, SourceSpan)>,
+    arena_templates: BTreeMap<(usize, String), TemplateEntry>,
+    loaded_modules: BTreeMap<String, LoadedModule>,
+    used_namespaces: BTreeSet<String>,
+    pending_module_uses: Vec<PendingModuleUse>,
     expanded_nodes: usize,
     next_module_file_id: u32,
     modules_map: &'a BTreeMap<String, String>,
     contracts_dir: Option<&'a Path>,
+}
+
+struct UseExpanderState {
+    arenas: Vec<AstArena>,
+    blocks: Vec<ScheduledBlock>,
+    arena_templates: BTreeMap<(usize, String), TemplateEntry>,
+    expanded_nodes: usize,
 }
 
 struct PreparedUseInvocation {
@@ -160,130 +250,106 @@ struct PreparedUseInvocation {
     param_bindings: BTreeMap<String, TypedValue>,
 }
 
-impl ExpanderState<'_> {
-    fn expand_use_block(
+struct ModuleHeader {
+    mod_name: String,
+    src_key: String,
+    src_span: SourceSpan,
+    pinned_sha: B256,
+    sha_span: SourceSpan,
+    block_span: SourceSpan,
+    param_bindings: BTreeMap<String, TypedValue>,
+}
+
+impl LoaderState<'_> {
+    fn register_local_templates(
         &mut self,
         arena_idx: usize,
-        use_block_id: BlockId,
-        parent_prefix: Option<&str>,
-        scope: EvalScope<'_>,
-        call_stack: &mut Vec<String>,
+        module_ns: Option<&Arc<str>>,
         diagnostics: &mut DiagnosticEnvelope,
     ) {
-        let Some(inv) = self.prepare_use_invocation(arena_idx, use_block_id, scope, diagnostics)
-        else {
-            return;
-        };
-        if !check_template_cycle_and_depth(&inv.tpl_name, inv.tpl_span, call_stack, diagnostics) {
-            return;
-        }
-        let Some(&(tpl_arena_idx, tpl_block_id, _)) = self.templates.get(&inv.tpl_name) else {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E2002,
-                    format!("unknown template `{}`", inv.tpl_name),
-                )
-                .with_span(inv.tpl_span),
-            );
-            return;
-        };
-
-        let full_prefix: Arc<str> = parent_prefix.map_or_else(
-            || Arc::from(inv.inst_name.as_str()),
-            |p| Arc::from(format!("{p}_{}", inv.inst_name)),
-        );
-        let child_len = self
-            .arenas
-            .get(tpl_arena_idx)
-            .and_then(|a| {
-                a.get_block(tpl_block_id)
-                    .map(|b| a.child_blocks(b.blocks).len())
-            })
-            .unwrap_or(0);
-        let shared_bindings = if inv.param_bindings.is_empty() {
-            None
-        } else {
-            Some(Arc::new(inv.param_bindings))
-        };
-        let child_scope = shared_bindings
-            .as_deref()
-            .map_or(scope, |bindings| scope.with_map(bindings));
-
-        call_stack.push(inv.tpl_name);
-        for child_idx in 0..child_len {
-            if !self.bump_expanded_nodes(inv.use_span, "template", diagnostics) {
-                break;
-            }
-            let Some((child_id, child_kind)) = self.arenas.get(tpl_arena_idx).and_then(|a| {
-                let tpl_block = a.get_block(tpl_block_id)?;
-                let child_id = *a.child_blocks(tpl_block.blocks).get(child_idx)?;
-                let child_kind = a.get_block(child_id)?.kind;
-                Some((child_id, child_kind))
-            }) else {
+        let top_len = self.arenas.get(arena_idx).map_or(0, |a| a.top_blocks.len());
+        for idx in 0..top_len {
+            let extracted = self.arenas.get(arena_idx).and_then(|arena| {
+                let bid = *arena.top_blocks.get(idx)?;
+                let block = arena.get_block(bid)?;
+                if block.kind != BlockKind::Template {
+                    return None;
+                }
+                let (name, span) = require_single_label(arena, block, "template", diagnostics)?;
+                Some((String::from(name), bid, span))
+            });
+            let Some((name, bid, span)) = extracted else {
                 continue;
             };
-            if child_kind == BlockKind::Use {
-                self.expand_use_block(
-                    tpl_arena_idx,
-                    child_id,
-                    Some(&full_prefix),
-                    child_scope,
-                    call_stack,
-                    diagnostics,
+            let key = (arena_idx, name);
+            if let Some(prev) = self.arena_templates.get(&key) {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E2001,
+                        format!("duplicate template declaration `{}`", key.1),
+                    )
+                    .with_span(span)
+                    .with_label(DiagnosticLabel {
+                        span,
+                        message: String::from("redeclared here"),
+                        is_primary: true,
+                    })
+                    .with_label(DiagnosticLabel {
+                        span: prev.span,
+                        message: String::from("first declared here"),
+                        is_primary: false,
+                    }),
                 );
-            } else if child_kind != BlockKind::Params {
-                self.blocks.push(ScheduledBlock {
-                    arena_idx: tpl_arena_idx,
-                    block_id: child_id,
-                    instance_prefix: Some(Arc::clone(&full_prefix)),
-                    param_bindings: shared_bindings.as_ref().map(Arc::clone),
-                });
+            } else {
+                self.arena_templates.insert(
+                    key,
+                    TemplateEntry {
+                        arena_idx,
+                        block_id: bid,
+                        span,
+                        module_namespace: module_ns.map(Arc::clone),
+                    },
+                );
             }
         }
-        call_stack.pop();
     }
 
-    fn prepare_use_invocation(
-        &self,
-        arena_idx: usize,
-        use_block_id: BlockId,
-        scope: EvalScope<'_>,
-        diagnostics: &mut DiagnosticEnvelope,
-    ) -> Option<PreparedUseInvocation> {
-        let arena = self.arenas.get(arena_idx)?;
-        let &use_block = arena.get_block(use_block_id)?;
-        let (inst_name, _) = require_single_label(arena, &use_block, "use", diagnostics)?;
-        let Some(tpl_attr) = arena.find_attr(&use_block, "template") else {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E1003,
-                    format!("`use \"{inst_name}\"` requires `template = \"<name>\"`"),
-                )
-                .with_span(use_block.ident_span),
-            );
-            return None;
-        };
-        let tpl_val = eval_expr_in_scope(arena, tpl_attr.value, scope, diagnostics)?;
-        let tpl_span = tpl_val.span;
-        let EvalPayload::Const(ConstValue::String(tpl_name)) = tpl_val.payload else {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E3004,
-                    "`use.template` must evaluate to a template name string",
-                )
-                .with_span(tpl_span),
-            );
-            return None;
-        };
-        let param_bindings =
-            collect_param_bindings(arena, &use_block, &["template"], scope, diagnostics);
-        Some(PreparedUseInvocation {
-            inst_name: inst_name.to_owned(),
-            tpl_name,
-            tpl_span,
-            use_span: use_block.span,
-            param_bindings,
-        })
+    fn export_child_templates_to_parent(
+        &mut self,
+        parent_arena_idx: usize,
+        child_arena_idx: usize,
+        mod_alias: &str,
+    ) {
+        let mut to_export: Vec<(String, TemplateEntry)> = Vec::new();
+        for ((a_idx, tpl_name), entry) in &self.arena_templates {
+            if *a_idx == child_arena_idx {
+                let exported_key = format!("{mod_alias}.{tpl_name}");
+                to_export.push((
+                    exported_key,
+                    TemplateEntry {
+                        arena_idx: entry.arena_idx,
+                        block_id: entry.block_id,
+                        span: entry.span,
+                        module_namespace: entry.module_namespace.as_ref().map(Arc::clone),
+                    },
+                ));
+            }
+        }
+        for (exported_name, entry) in to_export {
+            self.arena_templates
+                .entry((parent_arena_idx, exported_name))
+                .or_insert(entry);
+        }
+    }
+
+    fn alloc_canonical_namespace(&mut self, requested: &str, arena_idx: usize) -> Arc<str> {
+        if self.used_namespaces.insert(String::from(requested)) {
+            Arc::from(requested)
+        } else {
+            let unique = format!("{requested}_m{arena_idx}");
+            self.used_namespaces.insert(String::from(unique.as_str()));
+            Arc::from(unique.as_str())
+        }
     }
 
     fn bump_expanded_nodes(
@@ -308,49 +374,53 @@ impl ExpanderState<'_> {
 
     fn expand_module_block(
         &mut self,
-        arena_idx: usize,
+        parent_arena_idx: usize,
         mod_block_id: BlockId,
         scope: EvalScope<'_>,
+        module_stack: &mut Vec<String>,
         diagnostics: &mut DiagnosticEnvelope,
     ) {
-        let Some(hdr) = self.read_module_header(arena_idx, mod_block_id, scope, diagnostics) else {
+        let Some(hdr) = self.read_module_header(parent_arena_idx, mod_block_id, scope, diagnostics)
+        else {
             return;
         };
-        let module_text = if let Some(in_mem) = self.modules_map.get(&hdr.src_key) {
-            in_mem.clone()
-        } else {
-            let Some(loaded) =
-                read_safe_module_file(&hdr.src_key, hdr.src_span, self.contracts_dir, diagnostics)
-            else {
-                return;
-            };
-            loaded
-        };
 
+        if !check_module_cycle_and_depth(&hdr.src_key, hdr.src_span, module_stack, diagnostics) {
+            return;
+        }
+
+        // Diamond-dependency fast path: verify SHA-256 pin against the cached digest, export
+        // templates into the caller arena, and DO NOT re-schedule singleton contracts/assets!
+        if let Some(existing) = self.loaded_modules.get(&hdr.src_key) {
+            let cached_arena_idx = existing.arena_idx;
+            let cached_sha = existing.sha256;
+            if cached_sha != hdr.pinned_sha {
+                emit_sha_mismatch(&hdr, cached_sha, diagnostics);
+                return;
+            }
+            self.module_digests
+                .entry(String::from(hdr.mod_name.as_str()))
+                .or_insert(cached_sha);
+            self.export_child_templates_to_parent(
+                parent_arena_idx,
+                cached_arena_idx,
+                &hdr.mod_name,
+            );
+            return;
+        }
+
+        let Some(module_text) = self.load_module_source(&hdr, diagnostics) else {
+            return;
+        };
         let actual_sha = B256::from_slice(&Sha256::digest(module_text.as_bytes()));
         if actual_sha != hdr.pinned_sha {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E2011,
-                    format!(
-                        "module \"{}\" SHA-256 mismatch: expected {}, actual {actual_sha}",
-                        hdr.mod_name, hdr.pinned_sha
-                    ),
-                )
-                .with_span(hdr.sha_span)
-                .with_label(DiagnosticLabel {
-                    span: hdr.sha_span,
-                    message: format!("actual content SHA-256 is {actual_sha}"),
-                    is_primary: true,
-                })
-                .with_help("verify the module file contents and update `sha256` only after audit"),
-            );
+            emit_sha_mismatch(&hdr, actual_sha, diagnostics);
             return;
         }
 
         let file_id = FileId(self.next_module_file_id);
         self.next_module_file_id = self.next_module_file_id.saturating_add(1);
-        let Ok(mod_source) = SourceFile::new(file_id, hdr.src_key, module_text) else {
+        let Ok(mod_source) = SourceFile::new(file_id, hdr.src_key.as_str(), module_text) else {
             return;
         };
         let parsed = parse_source(&mod_source);
@@ -361,33 +431,117 @@ impl ExpanderState<'_> {
         let new_arena_idx = self.arenas.len();
         let top_len = parsed.arena.top_blocks.len();
         self.arenas.push(parsed.arena);
-        let shared_prefix: Arc<str> = Arc::from(hdr.mod_name.as_str());
+
+        let canonical_ns = self.alloc_canonical_namespace(&hdr.mod_name, new_arena_idx);
         let shared_bindings = if hdr.param_bindings.is_empty() {
             None
         } else {
             Some(Arc::new(hdr.param_bindings))
         };
-        self.module_digests.insert(hdr.mod_name, actual_sha);
+        let child_scope = shared_bindings
+            .as_deref()
+            .map_or(scope, |bindings| scope.with_map(bindings));
 
+        self.module_digests
+            .insert(String::from(hdr.mod_name.as_str()), actual_sha);
+        self.loaded_modules.insert(
+            String::from(hdr.src_key.as_str()),
+            LoadedModule {
+                arena_idx: new_arena_idx,
+                sha256: actual_sha,
+            },
+        );
+
+        self.register_local_templates(new_arena_idx, Some(&canonical_ns), diagnostics);
+
+        // Recursively expand transitive `module` dependencies BEFORE scheduling this module's own
+        // declarations so contracts/protocols appear in dependency-first topological order.
+        module_stack.push(hdr.src_key);
         for idx in 0..top_len {
-            if !self.bump_expanded_nodes(hdr.block_span, "module", diagnostics) {
+            let Some((bid, kind)) = self.arenas.get(new_arena_idx).and_then(|a| {
+                let bid = *a.top_blocks.get(idx)?;
+                let kind = a.get_block(bid)?.kind;
+                Some((bid, kind))
+            }) else {
+                continue;
+            };
+            if kind == BlockKind::Module {
+                self.expand_module_block(
+                    new_arena_idx,
+                    bid,
+                    child_scope,
+                    module_stack,
+                    diagnostics,
+                );
+            }
+        }
+        module_stack.pop();
+
+        // Export direct + transitive templates from `new_arena_idx` to `parent_arena_idx`.
+        self.export_child_templates_to_parent(parent_arena_idx, new_arena_idx, &hdr.mod_name);
+
+        self.schedule_module_blocks(
+            new_arena_idx,
+            top_len,
+            hdr.block_span,
+            &canonical_ns,
+            shared_bindings.as_ref(),
+            diagnostics,
+        );
+    }
+
+    fn schedule_module_blocks(
+        &mut self,
+        arena_idx: usize,
+        top_len: usize,
+        block_span: SourceSpan,
+        canonical_ns: &Arc<str>,
+        shared_bindings: Option<&Arc<BTreeMap<String, TypedValue>>>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        for idx in 0..top_len {
+            if !self.bump_expanded_nodes(block_span, "module", diagnostics) {
                 break;
             }
-            let Some(bid) = self
-                .arenas
-                .get(new_arena_idx)
-                .and_then(|a| a.top_blocks.get(idx))
-                .copied()
-            else {
+            let Some((bid, kind)) = self.arenas.get(arena_idx).and_then(|a| {
+                let bid = *a.top_blocks.get(idx)?;
+                let kind = a.get_block(bid)?.kind;
+                Some((bid, kind))
+            }) else {
                 break;
             };
-            self.blocks.push(ScheduledBlock {
-                arena_idx: new_arena_idx,
-                block_id: bid,
-                instance_prefix: Some(Arc::clone(&shared_prefix)),
-                param_bindings: shared_bindings.as_ref().map(Arc::clone),
-            });
+            match kind {
+                BlockKind::Template | BlockKind::Module => {}
+                BlockKind::Use => {
+                    self.pending_module_uses.push(PendingModuleUse {
+                        arena_idx,
+                        block_id: bid,
+                        module_namespace: Arc::clone(canonical_ns),
+                        param_bindings: shared_bindings.map(Arc::clone),
+                    });
+                }
+                _ => {
+                    self.module_singleton_blocks.push(ScheduledBlock {
+                        arena_idx,
+                        block_id: bid,
+                        instance_prefix: Some(Arc::clone(canonical_ns)),
+                        module_namespace: Some(Arc::clone(canonical_ns)),
+                        param_bindings: shared_bindings.map(Arc::clone),
+                    });
+                }
+            }
         }
+    }
+
+    fn load_module_source(
+        &self,
+        hdr: &ModuleHeader,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<String> {
+        if let Some(in_mem) = self.modules_map.get(&hdr.src_key) {
+            return Some(String::from(in_mem.as_str()));
+        }
+        read_safe_module_file(&hdr.src_key, hdr.src_span, self.contracts_dir, diagnostics)
     }
 
     fn read_module_header(
@@ -448,13 +602,13 @@ impl ExpanderState<'_> {
             None
         };
 
-        if arena.find_attr(&mod_block, "version").is_none() {
+        if let Some(ver_attr) = arena.find_attr(&mod_block, "version")
+            && let Some(v) = eval_expr_in_scope(arena, ver_attr.value, scope, diagnostics)
+            && !matches!(v.as_const(), Some(ConstValue::String(_)))
+        {
             diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E1003,
-                    format!("module \"{mod_name}\" requires semantic `version` attribute"),
-                )
-                .with_span(mod_block.ident_span),
+                Diagnostic::new(DiagCode::E3004, "`module.version` must be a string")
+                    .with_span(v.span),
             );
         }
 
@@ -468,7 +622,7 @@ impl ExpanderState<'_> {
             diagnostics,
         );
         Some(ModuleHeader {
-            mod_name: mod_name.to_owned(),
+            mod_name: String::from(mod_name),
             src_key,
             src_span,
             pinned_sha,
@@ -479,14 +633,234 @@ impl ExpanderState<'_> {
     }
 }
 
-struct ModuleHeader {
-    mod_name: String,
-    src_key: String,
+impl UseExpanderState {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recursive template expansion tracks caller arena, use block, instance prefix, module namespace, scope, call stack, and diagnostics"
+    )]
+    fn expand_use_block(
+        &mut self,
+        arena_idx: usize,
+        use_block_id: BlockId,
+        parent_prefix: Option<&str>,
+        caller_module_ns: Option<&Arc<str>>,
+        scope: EvalScope<'_>,
+        call_stack: &mut Vec<String>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) {
+        let Some(inv) = self.prepare_use_invocation(arena_idx, use_block_id, scope, diagnostics)
+        else {
+            return;
+        };
+        if !check_template_cycle_and_depth(&inv.tpl_name, inv.tpl_span, call_stack, diagnostics) {
+            return;
+        }
+        let lookup = self
+            .arena_templates
+            .get(&(arena_idx, String::from(inv.tpl_name.as_str())))
+            .or_else(|| {
+                self.arena_templates
+                    .get(&(0, String::from(inv.tpl_name.as_str())))
+            });
+        let Some(entry) = lookup else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E2002,
+                    format!("unknown template `{}`", inv.tpl_name),
+                )
+                .with_span(inv.tpl_span),
+            );
+            return;
+        };
+        let tpl_arena_idx = entry.arena_idx;
+        let tpl_block_id = entry.block_id;
+        let tpl_module_ns = entry
+            .module_namespace
+            .as_ref()
+            .or(caller_module_ns)
+            .map(Arc::clone);
+
+        let full_prefix: Arc<str> = parent_prefix.map_or_else(
+            || Arc::from(inv.inst_name.as_str()),
+            |p| Arc::from(format!("{p}_{}", inv.inst_name)),
+        );
+        let child_len = self
+            .arenas
+            .get(tpl_arena_idx)
+            .and_then(|a| {
+                a.get_block(tpl_block_id)
+                    .map(|b| a.child_blocks(b.blocks).len())
+            })
+            .unwrap_or(0);
+        let shared_bindings = if inv.param_bindings.is_empty() {
+            None
+        } else {
+            Some(Arc::new(inv.param_bindings))
+        };
+        let child_scope = shared_bindings
+            .as_deref()
+            .map_or(scope, |bindings| scope.with_map(bindings));
+
+        call_stack.push(inv.tpl_name);
+        for child_idx in 0..child_len {
+            if !self.bump_expanded_nodes(inv.use_span, "template", diagnostics) {
+                break;
+            }
+            let Some((child_id, child_kind)) = self.arenas.get(tpl_arena_idx).and_then(|a| {
+                let tpl_block = a.get_block(tpl_block_id)?;
+                let child_id = *a.child_blocks(tpl_block.blocks).get(child_idx)?;
+                let child_kind = a.get_block(child_id)?.kind;
+                Some((child_id, child_kind))
+            }) else {
+                continue;
+            };
+            if child_kind == BlockKind::Use {
+                self.expand_use_block(
+                    tpl_arena_idx,
+                    child_id,
+                    Some(&full_prefix),
+                    tpl_module_ns.as_ref(),
+                    child_scope,
+                    call_stack,
+                    diagnostics,
+                );
+            } else if child_kind != BlockKind::Params {
+                self.blocks.push(ScheduledBlock {
+                    arena_idx: tpl_arena_idx,
+                    block_id: child_id,
+                    instance_prefix: Some(Arc::clone(&full_prefix)),
+                    module_namespace: tpl_module_ns.as_ref().map(Arc::clone),
+                    param_bindings: shared_bindings.as_ref().map(Arc::clone),
+                });
+            }
+        }
+        call_stack.pop();
+    }
+
+    fn prepare_use_invocation(
+        &self,
+        arena_idx: usize,
+        use_block_id: BlockId,
+        scope: EvalScope<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<PreparedUseInvocation> {
+        let arena = self.arenas.get(arena_idx)?;
+        let &use_block = arena.get_block(use_block_id)?;
+        let (inst_name, _) = require_single_label(arena, &use_block, "use", diagnostics)?;
+        let Some(tpl_attr) = arena.find_attr(&use_block, "template") else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E1003,
+                    format!("`use \"{inst_name}\"` requires `template = \"<name>\"`"),
+                )
+                .with_span(use_block.ident_span),
+            );
+            return None;
+        };
+        let tpl_val = eval_expr_in_scope(arena, tpl_attr.value, scope, diagnostics)?;
+        let tpl_span = tpl_val.span;
+        let EvalPayload::Const(ConstValue::String(tpl_name)) = tpl_val.payload else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    "`use.template` must evaluate to a template name string",
+                )
+                .with_span(tpl_span),
+            );
+            return None;
+        };
+        let param_bindings =
+            collect_param_bindings(arena, &use_block, &["template"], scope, diagnostics);
+        Some(PreparedUseInvocation {
+            inst_name: String::from(inst_name),
+            tpl_name,
+            tpl_span,
+            use_span: use_block.span,
+            param_bindings,
+        })
+    }
+
+    fn bump_expanded_nodes(
+        &mut self,
+        span: SourceSpan,
+        kind: &str,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> bool {
+        self.expanded_nodes = self.expanded_nodes.saturating_add(1);
+        if self.expanded_nodes > MAX_EXPANDED_NODES {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E2012,
+                    format!("{kind} expansion node count exceeded maximum ({MAX_EXPANDED_NODES})"),
+                )
+                .with_span(span),
+            );
+            return false;
+        }
+        true
+    }
+}
+
+fn emit_sha_mismatch(hdr: &ModuleHeader, actual_sha: B256, diagnostics: &mut DiagnosticEnvelope) {
+    diagnostics.push(
+        Diagnostic::new(
+            DiagCode::E2011,
+            format!(
+                "module \"{}\" SHA-256 mismatch: expected {}, actual {actual_sha}",
+                hdr.mod_name, hdr.pinned_sha
+            ),
+        )
+        .with_span(hdr.sha_span)
+        .with_label(DiagnosticLabel {
+            span: hdr.sha_span,
+            message: format!("actual content SHA-256 is {actual_sha}"),
+            is_primary: true,
+        })
+        .with_help("verify the module file contents and update `sha256` only after audit"),
+    );
+}
+
+fn check_module_cycle_and_depth(
+    src_key: &str,
     src_span: SourceSpan,
-    pinned_sha: B256,
-    sha_span: SourceSpan,
-    block_span: SourceSpan,
-    param_bindings: BTreeMap<String, TypedValue>,
+    module_stack: &[String],
+    diagnostics: &mut DiagnosticEnvelope,
+) -> bool {
+    if let Some(cycle_start) = module_stack.iter().position(|n| n == src_key) {
+        let mut path: Vec<&str> = module_stack
+            .get(cycle_start..)
+            .unwrap_or(&[])
+            .iter()
+            .map(String::as_str)
+            .collect();
+        path.push(src_key);
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E2003,
+                format!("cyclic module dependency detected: {}", path.join(" -> ")),
+            )
+            .with_span(src_span)
+            .with_label(DiagnosticLabel {
+                span: src_span,
+                message: format!("module `{src_key}` transitively depends on itself"),
+                is_primary: true,
+            }),
+        );
+        return false;
+    }
+    if module_stack.len() >= MAX_TEMPLATE_DEPTH {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E2012,
+                format!(
+                    "module dependency depth exceeded maximum ({MAX_TEMPLATE_DEPTH}) at `{src_key}`"
+                ),
+            )
+            .with_span(src_span),
+        );
+        return false;
+    }
+    true
 }
 
 fn check_template_cycle_and_depth(
@@ -535,6 +909,55 @@ fn check_template_cycle_and_depth(
     true
 }
 
+/// Evaluates a single `use`/`module` parameter expression, gracefully deferring
+/// `position.<name>` (including nested module paths like `position.weth_pos.inner.wrapped`)
+/// declared later in Pass 5a as symbolic position-name string references.
+fn eval_param_value(
+    arena: &AstArena,
+    expr_id: ExprId,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    if let Some(expr) = arena.get_expr(expr_id)
+        && let ExprKind::Traversal { root, ops } = expr.kind
+        && let Some(root_node) = arena.get_expr(root)
+        && let ExprKind::Var(r_sym) = root_node.kind
+        && arena.resolve(r_sym) == Some("position")
+    {
+        let ops_slice = arena.traversal_ops(ops);
+        if !ops_slice.is_empty()
+            && ops_slice
+                .iter()
+                .all(|op| matches!(op.kind, TraversalOpKind::GetAttr(_)))
+        {
+            let mut joined = String::new();
+            let mut valid = true;
+            for (idx, op) in ops_slice.iter().enumerate() {
+                let TraversalOpKind::GetAttr(sym) = op.kind else {
+                    valid = false;
+                    break;
+                };
+                let Some(seg) = arena.resolve(sym) else {
+                    valid = false;
+                    break;
+                };
+                if idx > 0 {
+                    joined.push('_');
+                }
+                joined.push_str(seg);
+            }
+            if valid && !joined.is_empty() {
+                return Some(TypedValue::constant(
+                    ConstValue::String(joined),
+                    IrType::Bytes,
+                    expr.span,
+                ));
+            }
+        }
+    }
+    eval_expr_in_scope(arena, expr_id, scope, diagnostics)
+}
+
 fn collect_param_bindings(
     arena: &AstArena,
     block: &crate::ast::BlockNode,
@@ -544,16 +967,61 @@ fn collect_param_bindings(
 ) -> BTreeMap<String, TypedValue> {
     let mut param_bindings = BTreeMap::new();
     for &attr_id in arena.child_attrs(block.attrs) {
-        if let Some(attr) = arena.get_attr(attr_id) {
-            let key = arena.resolve(attr.key).unwrap_or("");
-            if skip_keys.contains(&key) {
-                continue;
+        let Some(attr) = arena.get_attr(attr_id) else {
+            continue;
+        };
+        let key = arena.resolve(attr.key).unwrap_or("");
+        if skip_keys.contains(&key) {
+            continue;
+        }
+        // Support `params = { k1 = v1, k2 = v2 }` object literals by unpacking entries directly
+        // into `param.<k1>` bindings (in addition to supporting flat attributes on `use`/`module`).
+        if key == "params"
+            && let Some(expr) = arena.get_expr(attr.value)
+            && let ExprKind::Object(entries) = expr.kind
+        {
+            for entry in arena.object_entries(entries) {
+                let entry_key = match entry.key {
+                    ObjectKeyKind::Ident(sym) => arena.resolve(sym).map(String::from),
+                    ObjectKeyKind::Expr(k_expr) => {
+                        eval_expr_in_scope(arena, k_expr, scope, diagnostics).and_then(|v| {
+                            if let EvalPayload::Const(ConstValue::String(s)) = v.payload {
+                                Some(s)
+                            } else {
+                                None
+                            }
+                        })
+                    }
+                };
+                if let Some(k) = entry_key
+                    && let Some(val) = eval_param_value(arena, entry.value, scope, diagnostics)
+                {
+                    param_bindings.insert(k, val);
+                }
             }
-            if let Some(val) = eval_expr_in_scope(arena, attr.value, scope, diagnostics) {
-                param_bindings.insert(key.to_owned(), val);
+            continue;
+        }
+        if let Some(val) = eval_param_value(arena, attr.value, scope, diagnostics) {
+            param_bindings.insert(String::from(key), val);
+        }
+    }
+
+    // Also support nested `params { k = v }` child block inside `use` / `module`.
+    for &child_id in arena.child_blocks(block.blocks) {
+        if let Some(child) = arena.get_block(child_id)
+            && child.kind == BlockKind::Params
+        {
+            for &attr_id in arena.child_attrs(child.attrs) {
+                if let Some(attr) = arena.get_attr(attr_id) {
+                    let key = arena.resolve(attr.key).unwrap_or("");
+                    if let Some(val) = eval_param_value(arena, attr.value, scope, diagnostics) {
+                        param_bindings.insert(String::from(key), val);
+                    }
+                }
             }
         }
     }
+
     param_bindings
 }
 

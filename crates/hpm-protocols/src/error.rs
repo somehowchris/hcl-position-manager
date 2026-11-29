@@ -181,6 +181,50 @@ pub enum ProtocolError {
         /// Minimum native gas reserve to keep ring-fenced.
         min_reserve: U256,
     },
+    /// I/O or path-safety failure loading a declarative `.hcl` protocol module or manifest.
+    #[error("protocol HCL module I/O error: {detail}")]
+    ProtocolModuleIo {
+        /// Human-readable error detail.
+        detail: String,
+    },
+    /// TOML parse or schema validation error in `protocols/manifest.toml`.
+    #[error("protocol manifest parse error: {detail}")]
+    ProtocolManifestParse {
+        /// Human-readable error detail.
+        detail: String,
+    },
+    /// SHA-256 content-address verification failure for a pinned `.hcl` protocol module.
+    #[error("protocol module '{module_id}' SHA-256 mismatch: expected {expected}, actual {actual}")]
+    ProtocolModuleHashMismatch {
+        /// Module identifier from `protocols/manifest.toml`.
+        module_id: String,
+        /// Expected lowercase hex SHA-256 digest.
+        expected: String,
+        /// Actual computed lowercase hex SHA-256 digest.
+        actual: String,
+    },
+    /// Cycle detected in the `protocols/manifest.toml` module dependency graph.
+    #[error("cycle detected in protocol module dependency graph involving '{module_path}'")]
+    ProtocolModuleCycle {
+        /// Module path where the cycle closed.
+        module_path: String,
+    },
+    /// Requested declarative `.hcl` protocol module path was not registered.
+    #[error("protocol module '{path}' not found in ProtocolModuleRegistry")]
+    ProtocolModuleNotFound {
+        /// Missing module source path.
+        path: String,
+    },
+    /// `hpm-hcl` compilation of a protocol module or strategy emitted one or more error diagnostics.
+    #[error("HCL compilation failed for '{module_path}' with {error_count} error(s): {summary}")]
+    HclCompileFailed {
+        /// Target module or strategy path.
+        module_path: String,
+        /// Number of error-level diagnostics emitted.
+        error_count: usize,
+        /// Concise diagnostic summary.
+        summary: String,
+    },
 }
 
 impl From<KernelMathError> for ProtocolError {
