@@ -627,34 +627,7 @@ fn collect_all_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::render_rustdoc_index_html;
-
-    /// Every `#` followed by 3 to 8 hex digits and then a non-identifier character.
-    fn hex_colour_literals(text: &str) -> Vec<&str> {
-        text.match_indices('#')
-            .filter_map(|(idx, _)| {
-                let rest = text.get(idx.saturating_add(1)..)?;
-                let digits = rest
-                    .find(|c: char| !c.is_ascii_hexdigit())
-                    .unwrap_or(rest.len());
-                let ends_word = rest
-                    .get(digits..)
-                    .and_then(|tail| tail.chars().next())
-                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'));
-                ((3..=8).contains(&digits) && ends_word)
-                    .then(|| text.get(idx..idx.saturating_add(1).saturating_add(digits)))
-                    .flatten()
-            })
-            .collect()
-    }
-
-    #[test]
-    fn hex_colour_literal_helper_finds_colours_only() {
-        assert_eq!(
-            hex_colour_literals("a { color: #fff; border: 1px solid #d7dde4 } #main-x #abcdefabc"),
-            ["#fff", "#d7dde4"],
-            "colours found, ids and long runs ignored"
-        );
-    }
+    use crate::docs::theme::hex_colours;
 
     #[test]
     fn rustdoc_index_takes_colours_from_the_palette() {
@@ -668,7 +641,7 @@ mod tests {
         assert!(!html.contains(".card"), "the dead .card rule is gone");
         let outside = html.replace(bar_css, "");
         assert_eq!(
-            hex_colour_literals(&outside),
+            hex_colours(&outside),
             Vec::<&str>::new(),
             "no hard-coded colour remains outside the bar block"
         );

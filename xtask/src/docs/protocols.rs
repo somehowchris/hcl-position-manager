@@ -525,7 +525,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        ProtocolManifestEntry, chain_heading, emit_module_group, join_with_and, proxy_label,
+        ProtocolManifestEntry, chain_heading, emit_module_group, join_with_and, protocol_sentence,
+        proxy_label,
     };
 
     fn module(id: &str, protocols: &[&str], depends_on: &[&str]) -> ProtocolManifestEntry {
@@ -565,6 +566,23 @@ mod tests {
                 "Each module declares the protocol with its own ID, except that `aerodrome_cl` declares `aerodrome_slipstream`. `helpers` declares no protocol."
             ),
             "the sentence names the renamed pair and the bare module: {out}"
+        );
+    }
+
+    #[test]
+    fn protocol_sentence_uses_the_plural_for_several_bare_modules() {
+        let same = module("weth", &["weth"], &[]);
+        let helpers = module("helpers", &[], &[]);
+        let math = module("math", &[], &[]);
+        assert_eq!(
+            protocol_sentence(&[&same, &helpers, &math]),
+            "Each module declares the protocol with its own ID. `helpers` and `math` declare no protocol.",
+            "two bare modules take `declare`"
+        );
+        assert_eq!(
+            protocol_sentence(&[&same]),
+            "Each module declares the protocol with its own ID.",
+            "no exception, no tail"
         );
     }
 

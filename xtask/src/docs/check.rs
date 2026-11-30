@@ -8,10 +8,8 @@ use hpm_hcl::{CompileMode, compile_str};
 use hpm_protocols::ProtocolModuleRegistry;
 use hpm_registry::ContractRegistry;
 
-use super::{GeneratedFiles, collect_generated_files, theme};
+use super::{GeneratedFiles, collect_generated_files, openapi, theme};
 
-/// Generated `OpenAPI` override pages, relative to `apps/docs/`.
-const OVERRIDE_PAGES_DIR: &str = "docs/pages/api";
 /// The docs theme stylesheet, which Vocs loads and Vite bundles.
 const ROOT_CSS: &str = "apps/docs/docs/pages/_root.css";
 /// The Vocs config, which must not inject styles into `<head>`.
@@ -21,6 +19,221 @@ const PALETTE_IMPORT: &str = "@import '../glacier-tokens.generated.css';";
 /// Colour functions that `_root.css` must not call; colours come from tokens only.
 const COLOUR_FUNCTIONS: [&str; 10] = [
     "rgb(", "rgba(", "hsl(", "hsla(", "hwb(", "lab(", "lch(", "oklab(", "oklch(", "color(",
+];
+/// CSS named colours (CSS Color 4), without `transparent`, which the theme may use.
+const NAMED_COLOURS: [&str; 148] = [
+    "aliceblue",
+    "antiquewhite",
+    "aqua",
+    "aquamarine",
+    "azure",
+    "beige",
+    "bisque",
+    "black",
+    "blanchedalmond",
+    "blue",
+    "blueviolet",
+    "brown",
+    "burlywood",
+    "cadetblue",
+    "chartreuse",
+    "chocolate",
+    "coral",
+    "cornflowerblue",
+    "cornsilk",
+    "crimson",
+    "cyan",
+    "darkblue",
+    "darkcyan",
+    "darkgoldenrod",
+    "darkgray",
+    "darkgreen",
+    "darkgrey",
+    "darkkhaki",
+    "darkmagenta",
+    "darkolivegreen",
+    "darkorange",
+    "darkorchid",
+    "darkred",
+    "darksalmon",
+    "darkseagreen",
+    "darkslateblue",
+    "darkslategray",
+    "darkslategrey",
+    "darkturquoise",
+    "darkviolet",
+    "deeppink",
+    "deepskyblue",
+    "dimgray",
+    "dimgrey",
+    "dodgerblue",
+    "firebrick",
+    "floralwhite",
+    "forestgreen",
+    "fuchsia",
+    "gainsboro",
+    "ghostwhite",
+    "gold",
+    "goldenrod",
+    "gray",
+    "green",
+    "greenyellow",
+    "grey",
+    "honeydew",
+    "hotpink",
+    "indianred",
+    "indigo",
+    "ivory",
+    "khaki",
+    "lavender",
+    "lavenderblush",
+    "lawngreen",
+    "lemonchiffon",
+    "lightblue",
+    "lightcoral",
+    "lightcyan",
+    "lightgoldenrodyellow",
+    "lightgray",
+    "lightgreen",
+    "lightgrey",
+    "lightpink",
+    "lightsalmon",
+    "lightseagreen",
+    "lightskyblue",
+    "lightslategray",
+    "lightslategrey",
+    "lightsteelblue",
+    "lightyellow",
+    "lime",
+    "limegreen",
+    "linen",
+    "magenta",
+    "maroon",
+    "mediumaquamarine",
+    "mediumblue",
+    "mediumorchid",
+    "mediumpurple",
+    "mediumseagreen",
+    "mediumslateblue",
+    "mediumspringgreen",
+    "mediumturquoise",
+    "mediumvioletred",
+    "midnightblue",
+    "mintcream",
+    "mistyrose",
+    "moccasin",
+    "navajowhite",
+    "navy",
+    "oldlace",
+    "olive",
+    "olivedrab",
+    "orange",
+    "orangered",
+    "orchid",
+    "palegoldenrod",
+    "palegreen",
+    "paleturquoise",
+    "palevioletred",
+    "papayawhip",
+    "peachpuff",
+    "peru",
+    "pink",
+    "plum",
+    "powderblue",
+    "purple",
+    "rebeccapurple",
+    "red",
+    "rosybrown",
+    "royalblue",
+    "saddlebrown",
+    "salmon",
+    "sandybrown",
+    "seagreen",
+    "seashell",
+    "sienna",
+    "silver",
+    "skyblue",
+    "slateblue",
+    "slategray",
+    "slategrey",
+    "snow",
+    "springgreen",
+    "steelblue",
+    "tan",
+    "teal",
+    "thistle",
+    "tomato",
+    "turquoise",
+    "violet",
+    "wheat",
+    "white",
+    "whitesmoke",
+    "yellow",
+    "yellowgreen",
+];
+/// CSS system colours (CSS Color 4), current and deprecated, lowercase.
+const SYSTEM_COLOURS: [&str; 42] = [
+    "accentcolor",
+    "accentcolortext",
+    "activetext",
+    "buttonborder",
+    "buttonface",
+    "buttontext",
+    "canvas",
+    "canvastext",
+    "field",
+    "fieldtext",
+    "graytext",
+    "highlight",
+    "highlighttext",
+    "linktext",
+    "mark",
+    "marktext",
+    "selecteditem",
+    "selecteditemtext",
+    "visitedtext",
+    "activeborder",
+    "activecaption",
+    "appworkspace",
+    "background",
+    "buttonhighlight",
+    "buttonshadow",
+    "captiontext",
+    "inactiveborder",
+    "inactivecaption",
+    "inactivecaptiontext",
+    "infobackground",
+    "infotext",
+    "menu",
+    "menutext",
+    "scrollbar",
+    "threeddarkshadow",
+    "threedface",
+    "threedhighlight",
+    "threedlightshadow",
+    "threedshadow",
+    "window",
+    "windowframe",
+    "windowtext",
+];
+/// Selector patterns that fight Vocs instead of using its tokens and `data-v-*` hooks.
+const SELECTOR_HACKS: [(&str, &str); 4] = [
+    (
+        ".vocs\\:",
+        "Vocs utility classes are internal and change between releases; use `data-v-*` hooks",
+    ),
+    (
+        "[class",
+        "class-substring selectors target Vocs internals; use `data-v-*` hooks",
+    ),
+    (
+        ":where(",
+        "specificity tricks are unnecessary: plain rules already beat Vocs' layers",
+    ),
+    (
+        ":root:root",
+        "specificity tricks are unnecessary: plain rules already beat Vocs' layers",
+    ),
 ];
 
 pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
@@ -47,26 +260,9 @@ pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
         }
     }
     // `docs generate` never deletes files, so an override page for a renamed or removed tag would
-    // linger and Vocs would mount it as a guide page.
-    let override_dir = docs_root.join(OVERRIDE_PAGES_DIR);
-    let mut on_disk = Vec::new();
-    if override_dir.is_dir() {
-        let entries = fs::read_dir(&override_dir)
-            .map_err(|e| format!("read_dir {}: {e}", override_dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if entry.path().is_file()
-                && Path::new(&name)
-                    .extension()
-                    .is_some_and(|ext| ext == "mdx" || ext == "md")
-            {
-                on_disk.push(name);
-            }
-        }
-    }
-    on_disk.sort();
-    for stale in stale_paths(&on_disk, &expected, OVERRIDE_PAGES_DIR) {
+    // linger and Vocs would mount it as a guide page (nested pages included).
+    let on_disk = override_pages_on_disk(&docs_root.join(openapi::OVERRIDE_DIR))?;
+    for stale in stale_paths(&on_disk, &expected, openapi::OVERRIDE_DIR) {
         violations.push(format!(
             "apps/docs/{stale}: stale OpenAPI override page; no OpenAPI group mounts it (delete it, then run docs generate)"
         ));
@@ -443,6 +639,23 @@ fn check_public_docs_hygiene(
     Ok(())
 }
 
+/// Every `.md`/`.mdx` file under `dir`, at any depth, as a `/`-separated path relative to it.
+/// Empty when `dir` does not exist.
+fn override_pages_on_disk(dir: &Path) -> Result<Vec<String>, String> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    collect_files_by_ext(dir, &["md", "mdx"], &mut files)?;
+    let mut names: Vec<String> = files
+        .iter()
+        .filter_map(|file| file.strip_prefix(dir).ok())
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
 /// Files in `dir` (names relative to it) that no generator produced.
 fn stale_paths(on_disk: &[String], generated: &GeneratedFiles, dir: &str) -> Vec<String> {
     on_disk
@@ -508,9 +721,8 @@ fn check_glacier_token_refs(
             .unwrap_or(&file)
             .display()
             .to_string();
-        let Ok(content) = fs::read_to_string(&file) else {
-            continue;
-        };
+        let content =
+            fs::read_to_string(&file).map_err(|e| format!("failed reading {rel}: {e}"))?;
         for name in theme::gl_token_refs(&content) {
             refs = refs.saturating_add(1);
             if !palette.contains(name) {
@@ -545,26 +757,22 @@ fn starts_word(text: &str, idx: usize) -> bool {
         .is_none_or(|c| !is_ident_char(c))
 }
 
-/// Every hex colour (`#` and 3, 4, 6 or 8 hex digits, then a non-identifier character).
-fn hex_colours(css: &str) -> Vec<&str> {
-    css.match_indices('#')
+/// The value of every declaration in `css`: the text after a `:` up to the next `;` or `}`. A `:`
+/// that runs into a `{` first belongs to a selector (a pseudo-class) or a media query and is
+/// skipped.
+fn declaration_values(css: &str) -> Vec<&str> {
+    css.match_indices(':')
         .filter_map(|(idx, _)| {
             let rest = css.get(idx.saturating_add(1)..)?;
-            let digits = rest
-                .find(|c: char| !c.is_ascii_hexdigit())
-                .unwrap_or(rest.len());
-            let ends_word = rest
-                .get(digits..)
-                .and_then(|tail| tail.chars().next())
-                .is_none_or(|c| !is_ident_char(c));
-            (matches!(digits, 3 | 4 | 6 | 8) && ends_word)
-                .then(|| css.get(idx..idx.saturating_add(digits).saturating_add(1)))
-                .flatten()
+            let end = rest.find([';', '}', '{']).unwrap_or(rest.len());
+            let opens_block = rest.get(end..).is_some_and(|tail| tail.starts_with('{'));
+            (!opens_block).then(|| rest.get(..end)).flatten()
         })
         .collect()
 }
 
-/// Colour functions and the keywords `black` and `white` used as whole identifiers.
+/// Colour functions anywhere, and named or system colours used as whole identifiers in a
+/// declaration value (so selectors such as `mark` and properties such as `background` pass).
 fn colour_words(css: &str) -> Vec<String> {
     let mut found: Vec<String> = COLOUR_FUNCTIONS
         .iter()
@@ -574,18 +782,49 @@ fn colour_words(css: &str) -> Vec<String> {
         })
         .map(|func| format!("{func}…)"))
         .collect();
-    for keyword in ["black", "white"] {
-        let whole = css.match_indices(keyword).any(|(idx, _)| {
-            let after = css
-                .get(idx.saturating_add(keyword.len())..)
-                .and_then(|tail| tail.chars().next());
-            starts_word(css, idx) && after.is_none_or(|c| !is_ident_char(c))
-        });
-        if whole {
-            found.push(String::from(keyword));
+    let mut keywords: BTreeSet<String> = BTreeSet::new();
+    for value in declaration_values(css) {
+        for word in value.split(|c: char| !is_ident_char(c)) {
+            let lower = word.to_ascii_lowercase();
+            if NAMED_COLOURS.contains(&lower.as_str()) || SYSTEM_COLOURS.contains(&lower.as_str()) {
+                keywords.insert(word.to_owned());
+            }
         }
     }
+    found.extend(keywords);
     found
+}
+
+/// Attribute names repeated within one run of attribute selectors, such as `[data-v][data-v]`,
+/// which only raises specificity.
+fn repeated_attributes(css: &str) -> Vec<&str> {
+    let mut repeated = Vec::new();
+    for (idx, _) in css.match_indices('[') {
+        if css.get(..idx).is_some_and(|before| before.ends_with(']')) {
+            continue;
+        }
+        let mut names: Vec<&str> = Vec::new();
+        let mut at = idx;
+        while let Some(rest) = css.get(at..).filter(|rest| rest.starts_with('[')) {
+            let inner = rest.get(1..).unwrap_or("");
+            let name = inner
+                .get(
+                    ..inner
+                        .find(|c: char| !is_ident_char(c))
+                        .unwrap_or(inner.len()),
+                )
+                .unwrap_or("");
+            if names.contains(&name) {
+                repeated.push(name);
+            }
+            names.push(name);
+            let Some(close) = rest.find(']') else {
+                break;
+            };
+            at = at.saturating_add(close).saturating_add(1);
+        }
+    }
+    repeated
 }
 
 /// Lints the comment-stripped `_root.css` and `vocs.config.ts` so the theme stays native.
@@ -603,10 +842,17 @@ fn docs_theme_violations(root_css: &str, vocs_config: &str) -> Vec<String> {
         ("-gradient(", "the docs use no gradients"),
         (".dark", "Vocs never sets `.dark`; use light-dark() tokens"),
     ];
-    for (needle, why) in banned {
+    for (needle, why) in banned.into_iter().chain(SELECTOR_HACKS) {
         if root_css.contains(needle) {
             found.push((ROOT_CSS, format!("`{needle}`"), why));
         }
+    }
+    for name in repeated_attributes(root_css) {
+        found.push((
+            ROOT_CSS,
+            format!("repeated attribute selector `[{name}]`"),
+            "specificity tricks are unnecessary: plain rules already beat Vocs' layers",
+        ));
     }
     let imports: Vec<&str> = root_css
         .match_indices("@import")
@@ -627,7 +873,7 @@ fn docs_theme_violations(root_css: &str, vocs_config: &str) -> Vec<String> {
             "the only import is the generated Glacier Ledger palette",
         ));
     }
-    for literal in hex_colours(root_css)
+    for literal in theme::hex_colours(root_css)
         .into_iter()
         .map(String::from)
         .chain(colour_words(root_css))
@@ -970,6 +1216,14 @@ mod tests {
             "a { color: color(display-p3 1 0 0); }",
             "a { color: white; }",
             "a { border-color: black; }",
+            "a { color: red; }",
+            "a { background: Canvas; }",
+            "a { border-color: rebeccapurple; }",
+            ".vocs\\:px-4 { padding: 0; }",
+            "[class*='vocs'] { padding: 0; }",
+            ":where(a) { color: var(--gl-ink); }",
+            ":root:root { --vocs-text-color-primary: var(--gl-ink); }",
+            "a[data-v][data-v] { color: var(--gl-ink); }",
         ] {
             let css = format!("{NATIVE_CSS}{bad}\n");
             assert_eq!(
@@ -978,6 +1232,22 @@ mod tests {
                 "`{bad}` is one violation"
             );
         }
+        let two = format!("{NATIVE_CSS}a {{ color: light-dark(navy, ivory); }}\n");
+        assert_eq!(
+            docs_theme_violations(&two, "").len(),
+            2,
+            "each named colour is reported"
+        );
+        let plain = format!(
+            "{NATIVE_CSS}mark, menu {{ background: var(--gl-canvas); }}\n\
+             a:link:hover {{ color: var(--gl-ink); }}\n\
+             @media (min-width: 40rem) {{ a[data-v-active][target='_blank'] {{ color: currentColor; }} }}\n"
+        );
+        assert_eq!(
+            docs_theme_violations(&plain, ""),
+            Vec::<String>::new(),
+            "colour words in selectors, properties and media queries pass"
+        );
         assert_eq!(
             docs_theme_violations("a { color: var(--gl-ink); }", "").len(),
             1,
@@ -1022,6 +1292,31 @@ mod tests {
             stale_paths(&on_disk, &generated, "docs/pages/api"),
             ["docs/pages/api/old-tag.mdx"],
             "only the page no generator produced"
+        );
+
+        let dir = std::env::temp_dir().join(format!("xtask-stale-api-{}", std::process::id()));
+        let nested = dir.join("sub");
+        fs::create_dir_all(&nested).expect("temp dir");
+        for file in [
+            dir.join("index.mdx"),
+            nested.join("x.mdx"),
+            dir.join("notes.txt"),
+        ] {
+            fs::write(file, "").expect("temp file");
+        }
+        let found = override_pages_on_disk(&dir);
+        fs::remove_dir_all(&dir).expect("temp dir removed");
+        let found = found.expect("listing works");
+        assert_eq!(found, ["index.mdx", "sub/x.mdx"], "nested pages are listed");
+        assert_eq!(
+            stale_paths(&found, &generated, "docs/pages/api"),
+            ["docs/pages/api/sub/x.mdx"],
+            "a nested hand-added page is stale"
+        );
+        assert_eq!(
+            override_pages_on_disk(&dir).expect("missing dir"),
+            Vec::<String>::new(),
+            "a missing directory has no pages"
         );
     }
 
