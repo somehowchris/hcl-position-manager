@@ -40,6 +40,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       UPSTREAM: base/base
       SCHEDULE_PATH: crates/common/chains/src/config.rs
+      LADDER_PATH: crates/common/chains/src/upgrade.rs
       RELEASE: ${{ inputs.release }}
     steps:
       - uses: actions/checkout@v6
@@ -82,22 +83,25 @@ jobs:
           work=$(mktemp -d)
           trap 'rm -rf "$work"' EXIT
 
-          # fetch <ref> <file>: SCHEDULE_PATH at <ref>, or a failed run. A failed fetch (rate limit,
+          # fetch <path> <ref> <file>: <path> at <ref>, or a failed run. A failed fetch (rate limit,
           # outage) is never read as a missing schedule, so it cannot open a drift issue.
           fetch() {
-            if ! gh api -H 'Accept: application/vnd.github.raw' "repos/${UPSTREAM}/contents/${SCHEDULE_PATH}?ref=$1" > "$2"; then
-              echo "::error title=GitHub API failure::could not fetch ${SCHEDULE_PATH} from ${UPSTREAM} at $1."
+            if ! gh api -H 'Accept: application/vnd.github.raw' "repos/${UPSTREAM}/contents/$1?ref=$2" > "$3"; then
+              echo "::error title=GitHub API failure::could not fetch $1 from ${UPSTREAM} at $2."
               exit 1
             fi
           }
 
-          fetch "$PINNED" "$work/pinned.rs"
-          fetch "$release" "$work/released.rs"
+          fetch "$SCHEDULE_PATH" "$PINNED" "$work/pinned.rs"
+          fetch "$SCHEDULE_PATH" "$release" "$work/released.rs"
+          fetch "$LADDER_PATH" "$PINNED" "$work/pinned-upgrade.rs"
+          fetch "$LADDER_PATH" "$release" "$work/released-upgrade.rs"
 
-          # `same`, or `drift` and one line per changed field, with every field resolved to its
-          # value (constants followed). A schedule either side cannot evaluate fails the job.
-          if ! result=$(cargo run -q --locked -p xtask -- base-watch schedule "$work/pinned.rs" "$work/released.rs"); then
-            echo "::error title=Base schedule not evaluable::xtask base-watch could not resolve Base mainnet's schedule in ${SCHEDULE_PATH} at ${PINNED} or ${release}; see the log and update xtask/src/base_watch.rs."
+          # `same`, or `drift` and one line per changed item: every MAINNET field (schedule
+          # fields resolved to their values, constants followed) and the functions that map them
+          # onto the upgrade ladder. A schedule either side cannot evaluate fails the job.
+          if ! result=$(cargo run -q --locked -p xtask -- base-watch schedule "$work/pinned.rs" "$work/released.rs" "$work/pinned-upgrade.rs" "$work/released-upgrade.rs"); then
+            echo "::error title=Base schedule not evaluable::xtask base-watch could not resolve Base mainnet's schedule in ${SCHEDULE_PATH} and ${LADDER_PATH} at ${PINNED} or ${release}; see the log and update xtask/src/base_watch.rs."
             exit 1
           fi
           verdict=$(head -n 1 <<< "$result")
@@ -121,7 +125,7 @@ jobs:
 
           body="$work/body.md"
           {
-            echo "The weekly \`base-upgrade-watch\` found that Base mainnet's upgrade schedule in \`${UPSTREAM}\` \`${release}\` differs from the schedule at the commit hpm pins: \`${PINNED}\` (\`BASE_NODE_COMMIT\` in \`scripts/base-anvil/install.sh\`)."
+            echo "The weekly \`base-upgrade-watch\` found that Base mainnet's upgrade schedule or chain config (every \`MAINNET\` field, and the functions that map it onto the upgrade ladder) in \`${UPSTREAM}\` \`${release}\` differs from the one at the commit hpm pins: \`${PINNED}\` (\`BASE_NODE_COMMIT\` in \`scripts/base-anvil/install.sh\`)."
             echo
             echo "\`BaseSpecId::from_timestamp\` cannot return an upgrade that the pinned commit leaves unscheduled, so blocks after a new activation are simulated under the previous rules (design §5.9). To fix it: re-pin \`base-common-{evm,chains}\` in \`Cargo.toml\` and base-anvil together (\`cargo run --locked -p xtask -- check-base-rev\`), whitelist the new upgrade in \`crates/hpm-sim/src/chain_rules.rs\` once \`hpm-sim\` supports it, re-attest the L1 schedule there, then rerun the B20 parity fork proofs."
             echo
@@ -131,7 +135,7 @@ jobs:
             tail -n +2 <<< "$result"
             echo '```'
             echo
-            echo "Source: \`${SCHEDULE_PATH}\` (\`const MAINNET\`). Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "Sources: \`${SCHEDULE_PATH}\` (\`const MAINNET\`, \`ChainConfig::upgrade_config\`) and \`${LADDER_PATH}\` (\`BaseUpgradeExt\`). Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           } > "$body"
           gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$body"
           echo "::warning title=Base upgrade drift::${title}"
