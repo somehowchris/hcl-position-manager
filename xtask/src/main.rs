@@ -14,10 +14,13 @@
 //!   `--fail-on-regression` enforcement.
 //! - `emit-ui-fixtures`: emits `fixtures/ui/openapi.json` and 10 deterministic golden JSON UI
 //!   scenario fixtures produced directly from real Rust DTOs (`SPEC-09 §4.6.1`, `SPEC-11 §1.3`).
+//! - `check-heldout`: scans every tracked text file for held-out benchmark addresses (by SHA-256
+//!   digest; `xtask` holds no address) and fails outside the 14 allowlisted paths (`ADR-010`, D6).
 
 mod alloc_budget;
 mod docs;
 mod emit_ui_fixtures;
+mod heldout;
 mod no_dyn;
 mod signer_isolation;
 mod verify_contracts;
@@ -40,7 +43,7 @@ fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let Some(cmd) = args.next() else {
         eprintln!(
-            "usage: cargo run -p xtask -- <no-dyn|check-signer-isolation|verify-contracts|verify-protocols|alloc-budget|emit-ui-fixtures|docs>"
+            "usage: cargo run -p xtask -- <no-dyn|check-signer-isolation|check-heldout|verify-contracts|verify-protocols|alloc-budget|emit-ui-fixtures|docs>"
         );
         return ExitCode::FAILURE;
     };
@@ -52,6 +55,9 @@ fn main() -> ExitCode {
             println!("{summary}");
         }),
         "check-signer-isolation" => signer_isolation::run(&root).map(|summary| {
+            println!("{summary}");
+        }),
+        "check-heldout" => heldout::run(&root).map(|summary| {
             println!("{summary}");
         }),
         "verify-contracts" => verify_contracts::run(&root).map(|summary| {
@@ -71,7 +77,7 @@ fn main() -> ExitCode {
         }),
         other => {
             eprintln!(
-                "unknown xtask command '{other}'; expected one of: no-dyn, check-signer-isolation, verify-contracts, verify-protocols, alloc-budget, emit-ui-fixtures, docs"
+                "unknown xtask command '{other}'; expected one of: no-dyn, check-signer-isolation, check-heldout, verify-contracts, verify-protocols, alloc-budget, emit-ui-fixtures, docs"
             );
             return ExitCode::FAILURE;
         }
