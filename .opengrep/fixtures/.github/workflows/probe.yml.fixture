@@ -25,3 +25,21 @@ jobs:
       - name: A node started from saved state
         # ruleid: hpm-scripts-no-impersonation-or-state-cheats
         run: anvil --port 8549 --state "$RUNNER_TEMP/state.json" &
+      - name: Ordinary HTTP requests are not JSON-RPC
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # ok: hpm-scripts-rpc-method-literal
+          curl -fsS -X POST https://hooks.example.com/notify -H 'content-type: application/json' -d '{"method":"GET","url":"https://example.com/health"}'
+          # ok: hpm-scripts-rpc-method-literal
+          curl -fsSL -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'content-type: application/json' --data @metadata.json "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=metadata.json"
+          # ok: hpm-scripts-rpc-method-literal
+          jq -n --arg verb "$VERB" '{method:$verb,url:"https://example.com"}' > request.json
+      - name: JSON-RPC to the node
+        run: |
+          # ruleid: hpm-scripts-rpc-method-literal
+          curl -fsS http://127.0.0.1:8545 -H 'content-type: application/json' --data-binary @body.json
+          # ruleid: hpm-scripts-rpc-method-literal
+          curl -fsS "$BASE_RPC_URL" -d '{"id":1,"method":"'"$METHOD"'","params":[]}'
+          # ruleid: hpm-scripts-rpc-method-literal
+          curl -fsS https://example.com/rpc -d '{"jsonrpc":"2.0","id":1,"method":"GET","params":[]}'

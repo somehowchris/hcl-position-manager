@@ -160,6 +160,25 @@ curl -s "$L" -H 'content-type: application/json' --data @probe_rewind.json
 # ruleid: hpm-scripts-rpc-method-literal
 curl -s "$L" --data-binary "@$TMPDIR/body.json"
 
+# A JSON-RPC body over several lines: the method is read inside the object that holds "jsonrpc".
+cat >"$TMPDIR/request.json" <<JSON
+{"jsonrpc": "2.0",
+ "id": 1,
+ # ruleid: hpm-scripts-rpc-method-literal
+ "method": "${method}",
+ "params": [{"to": "$ME", "data": "0x"}]}
+JSON
+# A body from a file sent to a node URL, however the URL is spelled.
+# ruleid: hpm-scripts-rpc-method-literal
+curl -s --data @"$TMPDIR/request.json" "${FORK_RPC_URL}"
+# ruleid: hpm-scripts-rpc-method-literal
+wget -qO- --post-file="$TMPDIR/request.json" http://localhost:8545
+# The same shapes outside JSON-RPC: an HTTP method in a plain object, an upload to another host.
+# ok: hpm-scripts-rpc-method-literal
+printf '%s\n' '{"method": "POST", "path": "/v1/upload"}' > "$TMPDIR/route.json"
+# ok: hpm-scripts-rpc-method-literal
+curl -fsS -X PUT --data-binary @"$TMPDIR/report.json" "https://storage.example.com/reports/latest"
+
 # Node flags that load saved state, set the genesis or mine on a timer.
 # ruleid: hpm-scripts-no-impersonation-or-state-cheats
 anvil --fork-url "$RPC" --load-state "$WORK/state.json" &
