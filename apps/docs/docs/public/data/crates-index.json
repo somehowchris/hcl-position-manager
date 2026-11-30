@@ -1054,6 +1054,7 @@
     {
       "key_enums": [
         "BaseL1FeeConfig",
+        "BaseScheduleSource",
         "CallFrameKind",
         "ChainSimulator",
         "HealthCheckStage",
@@ -1061,12 +1062,13 @@
         "ProtocolHealthProbe",
         "RegistryEnforcement",
         "SimBackendDb",
-        "SimError",
-        "SimulationBlockMode"
+        "SimError"
       ],
       "key_functions": [
+        "base_certification_horizon",
         "base_evm_factory",
         "build_base_transaction",
+        "certify_base_window",
         "compare_local_vs_external_quote",
         "compute_base_operator_fee",
         "compute_simulation_report_digest",
@@ -1074,13 +1076,12 @@
         "decode_revert_data",
         "default_void_return_erc20_allowlist",
         "encode_placeholder_eip1559_envelope",
-        "erc20_approval_topic",
-        "erc20_transfer_topic",
-        "evaluate_all_guards"
+        "erc20_approval_topic"
       ],
       "key_structs": [
         "AssetBasePrice",
         "BalanceReconciliationEntry",
+        "BaseScheduleEvidence",
         "BaseSimContext",
         "CallFrame",
         "CertifiedWaveSpendAttestation",
@@ -1089,15 +1090,14 @@
         "DecodedErc20Transfer",
         "EnvelopeFeeInput",
         "ErpcForkDb",
-        "ExpectedOutputCheck",
-        "GuardEvalContext"
+        "ExpectedOutputCheck"
       ],
       "name": "hpm-sim",
       "public_api_counts": {
-        "consts": 15,
-        "enums": 12,
-        "functions": 23,
-        "structs": 29,
+        "consts": 23,
+        "enums": 13,
+        "functions": 28,
+        "structs": 30,
         "traits": 0,
         "type_aliases": 0
       },
