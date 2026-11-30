@@ -29,7 +29,7 @@ use hpm_flow::{FlowDagArena, FlowPlanner, FlowPlannerConfig};
 use hpm_hcl::{CompileMode, CompileOptions, RenderTheme, compile_str, render_envelope};
 use serde_json::{Value, json};
 
-use super::{GeneratedFiles, insert_unique, mdx_escape_cell};
+use super::{GeneratedFiles, SearchIndexing, insert_unique, mdx_escape_cell, page_frontmatter};
 
 /// Maps a CLI subcommand name to a non-colliding docs slug (`index` would otherwise overwrite
 /// `reference/cli/index.mdx`, which holds the CLI overview page).
@@ -791,12 +791,15 @@ fn emit_cli_index_mdx(
         .map_err(|e| format!("failed encoding default hpm.toml: {e}"))?;
 
     let mut out = String::with_capacity(12_288);
+    out.push_str(&page_frontmatter(
+        "CLI Reference",
+        Some(
+            "Every hpm command, global flag, environment variable, exit code, and hpm.toml default.",
+        ),
+        SearchIndexing::Indexed,
+    ));
     out.push_str(
-        "---\n\
-         title: CLI Reference\n\
-         description: Every hpm command, global flag, environment variable, exit code, and hpm.toml default.\n\
-         ---\n\n\
-         import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
+        "import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
          # CLI Reference\n\n\
          This page lists every `hpm` command, global flag, environment variable, and exit code.\n\n\
          Machine-readable command tree: <StaticAssetLink path=\"/data/commands.json\">`/data/commands.json`</StaticAssetLink>\n\n\
@@ -876,14 +879,14 @@ fn emit_subcommand_mdx(cmd: &Command, files: &mut GeneratedFiles) -> Result<(), 
     );
     let description = summary.replace(['`', '#'], "").replace(':', " -");
 
-    let mut out = String::with_capacity(4096);
+    let mut out = page_frontmatter(
+        &format!("hpm {name}"),
+        Some(&description),
+        SearchIndexing::Indexed,
+    );
     let _ = write!(
         out,
-        "---\n\
-         title: hpm {name}\n\
-         description: {description}\n\
-         ---\n\n\
-         # hpm {name}\n\n\
+        "# hpm {name}\n\n\
          {}\n\n",
         mdx_escape_cell(&summary),
     );
