@@ -3,7 +3,8 @@
  *
  * Vocs loads this file (docs/pages/_root.css) and Vite bundles it after the Vocs stylesheet.
  * Every rule in Vocs' main stylesheet sits in a cascade layer, so the plain rules below win
- * without important flags.
+ * without important flags, except against Vocs' own important declarations. `docs assemble`
+ * checks that premise: the layering, the audited list of those declarations, and the Vocs version.
  * Colours come only from Glacier Ledger tokens (var(--gl-*), generated from
  * apps/web/src/styles/tokens.css) and Vocs tokens (var(--vocs-*)). The build compiles each
  * light-dark() pair to var(--lightningcss-light, …) var(--lightningcss-dark, …) and defines
