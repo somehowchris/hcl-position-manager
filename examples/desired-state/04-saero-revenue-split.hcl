@@ -5,7 +5,7 @@
 # and sits in a subfolder so the CI check over `examples/*.hcl` does not pick it up.
 #
 # Declared here: three sAERO stakes, how each spreads its allocation power across pools, seven Makina
-# vault positions, and one rule for what happens to revenue, which the three stakes share.
+# vault positions, and one policy for what happens to revenue, which the three stakes share.
 # Not declared: claims, swaps, deposits, re-allocation, term extension, cooldown timing, eligibility
 # checks. The engine derives those; see "What the engine derives" at the end.
 #
@@ -73,12 +73,13 @@ risk_mandate "guard" {
 #
 # Pools are named by the aero module, which pins each one's address and code, so a typo cannot send
 # power to a lookalike. A pool the module does not name can be given by address instead, for example
-# `{ pool = "0x…", share = bps(500) }`; it is then accepted only while Aero's registry shows a live gauge
-# for it.
+# `{ pool = "0x…", share = bps(500) }`; it has no code pin and, like every pool, is accepted only while
+# Aero's registry shows a live gauge for it.
 #
-# `compound { policy = policy.revenue }` hands the stake's revenue to the shared rule at the end of this
-# file; the stake is that rule's "source". Removing the line stops compounding the stake, and revenue it
-# had not yet spent is released to the wallet.
+# `compound { policy = policy.revenue }` hands the stake's revenue to the shared policy at the end of this
+# file; the stake is that policy's "source". Removing the line stops compounding the stake: its unspent
+# revenue stops being earmarked and becomes free balance in the holder's wallet. Moving the policy's body
+# into the stake as an inline `compound` block does the same once, because the policy's name changes.
 #
 # A stake cannot be reduced or withdrawn before it ends. Removing a block below stops managing that
 # stake; it does not unwind it.
@@ -141,8 +142,8 @@ locals {
   }
 }
 
-# No size is declared: each vault position is managed as it stands and grows through the rule below.
-# The vaults earn no claimable revenue, so they attach no rule of their own.
+# No size is declared: each vault position is managed as it stands and grows through the policy below.
+# The vaults earn no claimable revenue, so they attach no policy of their own.
 position "mag7" {
   for_each = local.mag7
   type     = makina.machine_position
@@ -152,9 +153,11 @@ position "mag7" {
 
 # --- What happens to revenue -----------------------------------------------------------------
 #
-# One rule for the three stakes. It names no position: each stake attaches it with its `compound`
-# line above. Sharing the rule shares its legs and limits, not its decisions: each stake is claimed only
-# when its own revenue outweighs its own costs, and the stakes that are due are claimed together.
+# One policy for the three stakes. It lists no sources: each stake attaches it with its `compound` line
+# above. Each stake is claimed only when its own revenue outweighs its own costs, and the stakes that are
+# due are claimed together. Their revenue is pooled per leg: stake_majors' pools match no vault, so its
+# 20 % is spread by the value the stock stakes' revenue matched in the same round, and carries over if
+# nothing matched.
 
 policy "compound" "revenue" {
   version      = "1.0.0"

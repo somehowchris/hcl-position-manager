@@ -419,7 +419,7 @@ After a successful apply and settlement with unchanged desired state, the next p
 - **THEN** the plan reports no changes
 
 ### Requirement: Policies are evaluated on observed state
-A compound policy SHALL be evaluated at the pinned block from observed values only: accrued value from the provider's harvest estimates, principal from its valuation holdings, both priced at reference prices in the base currency, and cost from the gas price, gas hints or simulated gas, and the L1 fee, counting both rounds on a sequential holder. No rate or other live input SHALL come from the user.
+A compound policy SHALL be evaluated at the pinned block from observed values only: accrued value from the provider's harvest estimates, principal from its valuation holdings, both priced at reference prices in the base currency, and cost from the gas price, gas hints or simulated gas, and the L1 fee, counting both rounds on a sequential holder. No rate or other live input SHALL come from the user. Each source of a policy SHALL be decided on its own.
 
 #### Scenario: Below the threshold
 - **WHEN** the observed rewards of a policy's source are worth less than the threshold for its principal and cost
@@ -429,6 +429,13 @@ A compound policy SHALL be evaluated at the pinned block from observed values on
 - **WHEN** three stakes share one compound policy and two of them are above their thresholds
 - **THEN** the plan harvests exactly those two, in the same round, and the third waits
 
+### Requirement: Due sources share the swap batch
+The swap batch's gas SHALL be charged as `⌈swap_batch_gas / n_due⌉` to each due source on its chain. The due set SHALL be the largest set of candidates (sources of every policy on that chain with something accrued and the minimum interval passed) in which every member passes its own threshold at that share, found by dropping failing candidates until none fails.
+
+#### Scenario: Batch share after a candidate drops out
+- **WHEN** three stakes are candidates, one fails its threshold even with a third of the swap batch's gas, and the other two pass with half of it
+- **THEN** those two are due, each charged half of the batch, and the plan is the same whatever order the stakes are listed in
+
 ### Requirement: Policy rounds open only on harvests
 A policy round SHALL be opened only by a due harvest or by unspent harvest earmarks; residual earmarks (swap surplus, the excess over projected proceeds) and dust SHALL be spent only in an opened round and otherwise carry without an executable.
 
@@ -437,7 +444,7 @@ A policy round SHALL be opened only by a due harvest or by unspent harvest earma
 - **THEN** the plan lists the carried surplus and contains no executable
 
 ### Requirement: Threshold harvest rule
-A harvest SHALL be due iff `accrued > 0`, `accrued² ≥ cost · (2 · principal + cost)`, `cost · 10⁴ ≤ accrued · max_fee_drag_bps`, and at least `min_interval_secs` have passed since the position's newest harvest earmark. Unpriced estimate tokens SHALL count as zero value. Formal targets: Kernel D `compound_threshold_met` and `fee_drag_within_bps`, which are the exact inequalities and therefore hold at zero cost with nothing accrued; the `accrued > 0` clause keeps such a plan empty.
+A harvest SHALL be due iff `accrued > 0`, `accrued² ≥ cost · (2 · principal + cost)`, `cost · 10⁴ ≤ accrued · max_fee_drag_bps`, and at least `min_interval_secs` have passed since the source's newest harvest earmark, of any policy. Unpriced estimate tokens SHALL count as zero value. Formal targets: Kernel D `compound_threshold_met` and `fee_drag_within_bps`, which are the exact inequalities and therefore hold at zero cost with nothing accrued; the `accrued > 0` clause keeps such a plan empty.
 
 #### Scenario: Threshold boundary
 - **WHEN** a position has a principal of 100,000 USDC, a harvest cost of 2 USDC and the default fee-drag limit, so that `cost · (2 · principal + cost) = 400,004`
@@ -462,6 +469,13 @@ Earmarks SHALL belong to a policy by name and record the policy version that spl
 - **WHEN** a stake that referenced `policy.revenue` now references `policy.other` while 4 AERO of its `revenue` earmarks are unspent
 - **THEN** the next plan releases those 4 AERO to free inventory with `W6114` as a state-only change
 
+### Requirement: Releases name their source
+A release SHALL be one operation per removed policy, and one per (policy, source) that names the source when a source is removed or detached, so a detached source releases only its own earmarks. A release SHALL take precedence over a re-split of the same earmark.
+
+#### Scenario: One source leaves a shared policy
+- **WHEN** three stakes share `policy.revenue`, each with unspent earmarks, and one of them drops its `compound` line
+- **THEN** the next plan releases only that stake's earmarks, naming the stake in the operation, and the other two stakes' earmarks stay spendable
+
 ### Requirement: Receipt proceeds split across legs
 Each proceed (source, origin, asset, amount) SHALL be split at settlement across the policy's legs in declaration order by integer floor shares, with the remainder to the last leg, giving one earmark per leg. The split SHALL need no price. Formal target: Kernel D `split_exact_u128`.
 
@@ -481,7 +495,7 @@ Per leg, spendable earmarks SHALL form buckets: one per earning position for `so
 - **THEN** one bucket targets AERO for that stake, the AERO is used as is, the other tokens are swapped to AERO, and the stake is increased by the result
 
 ### Requirement: By-origin weights
-With `weights = "by_origin"`, an earmark whose origin pool's tokens include a member's `absorbs` asset SHALL be split equally over the matching members in ascending order. Revenue from pools with no matching member SHALL follow `unmatched`: `pro_rata` spreads it over fed members by the base-currency value of their matched revenue at the pinned block; `source` moves it to the source leg; `hold` releases it.
+With `weights = "by_origin"`, an earmark whose origin pool's tokens include a member's `absorbs` asset SHALL be split equally over the matching members in ascending order. Revenue from pools with no matching member SHALL follow `unmatched`: `pro_rata` spreads it over fed members by the base-currency value of their matched revenue at the pinned block; `source` moves it to a bucket of the source that earned it; `hold` releases it.
 
 #### Scenario: Revenue from a matching pool
 - **WHEN** 3 of 8 USDC of a stake's revenue come from the USDC / NVDAc pool and the 20 % leg goes by origin to `position.mag7`
@@ -490,6 +504,13 @@ With `weights = "by_origin"`, an earmark whose origin pool's tokens include a me
 #### Scenario: Revenue from a pool with no matching vault
 - **WHEN** revenue arrives from a cbBTC / USDC pool, which matches no vault, and the NVDAc, GOOGLc and METAc vaults received matched revenue worth 6, 3 and 1 USDC
 - **THEN** that unmatched revenue is split 60 / 30 / 10 across those three vaults
+
+### Requirement: Shared policies pool their legs
+In a policy with several sources, the earmarks of every source in the round SHALL form the leg buckets together, and the by-origin `pro_rata` weights SHALL count the matched revenue of every source; only the `source` buckets SHALL be per source.
+
+#### Scenario: Unmatched revenue of one source in a shared policy
+- **WHEN** a stake whose pools match no vault shares a by-origin policy with stakes whose revenue matched the NVDAc and GOOGLc vaults in the round
+- **THEN** its unmatched revenue is spread over those two vaults by the other stakes' matched value; the same stake with an inline copy of the policy would carry it (`W6111`)
 
 ### Requirement: Pro-rata spread needs prices
 If any price needed for the pro-rata weights is unavailable, or every weight is zero, the unmatched revenue of that round SHALL carry over (`E6107` or `W6111`) instead of being spread. Set members that receive nothing in a round SHALL be listed as unfed (`W6110`).
@@ -526,6 +547,13 @@ A recipient leg SHALL move only earmarked proceeds, never principal, as an exact
 #### Scenario: New data directory
 - **WHEN** the user plans from a fresh `--data-dir` after a cap was used up from another one
 - **THEN** the cap still counts the earlier transfers, because they are read from chain logs
+
+### Requirement: Outflow caps count the whole plan
+The outflow-cap check SHALL add to the on-chain transfers of the period every transfer to the same recipient and asset on that chain that the plan already admitted, from any policy, in canonical order (policy name, leg, bucket id), and SHALL test the total against the cap of the bucket's own mandate.
+
+#### Scenario: Two policies paying one recipient
+- **WHEN** two inline policies each have a 300 USDC bucket for `recipient.savings`, whose cap is 1,000 USDC per period and whose logs already show 600 USDC
+- **THEN** the first bucket in canonical order is transferred and the second carries with a reason naming the cap
 
 ### Requirement: Swap surplus stays with its destination
 Swap output above the enforced minimum SHALL be earmarked from the receipt as a residual earmark locked to the destination of the bucket that paid for the swap, and spent with that destination's next opened policy round.
