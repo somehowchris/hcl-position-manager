@@ -7,7 +7,7 @@ use core::fmt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use alloy_eips::{BlockId, BlockNumberOrTag};
+use alloy_eips::{BlockId, BlockNumberOrTag, RpcBlockHash};
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes, U64, U256};
 use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_eth::{
@@ -23,7 +23,7 @@ use crate::multicall::{
     MULTICALL3_ADDRESS, MulticallRequest, MulticallResult, decode_aggregate3_output,
     encode_aggregate3_call, partition_multicall_batches,
 };
-use crate::types::{RpcError, SnapshotHeader};
+use crate::types::{PinnedCallOutcome, RpcError, SnapshotHeader};
 
 /// Cache key for block-hash-pinned `eth_getCode` responses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -442,6 +442,46 @@ impl ErpcClient {
             Err(err) => {
                 let _ = self.read_coalescer.remove_async(&key).await;
                 Err(err)
+            }
+        }
+    }
+
+    /// Executes a call with its full transaction context at a canonical block hash.
+    ///
+    /// Returns execution reverts as outcomes, with the node's revert bytes when present.
+    /// Each request is sent independently so the caller, value, and other transaction fields
+    /// remain part of the observation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::UnconfiguredChain`] for an unconfigured chain or
+    /// [`RpcError::RpcCallFailed`] for transport, canonicality, or other upstream failures.
+    pub async fn eth_call_pinned_request(
+        &self,
+        chain: Chain,
+        block_hash: B256,
+        request: TransactionRequest,
+    ) -> Result<PinnedCallOutcome, RpcError> {
+        let block = BlockId::Hash(RpcBlockHash::from_hash(block_hash, Some(true)));
+        let client = self.client_for(chain)?;
+        let result: Result<AlloyBytes, _> = client.request("eth_call", (request, block)).await;
+        match result {
+            Ok(bytes) => Ok(PinnedCallOutcome::Success(bytes.0)),
+            Err(error) => {
+                if let Some(response) = error.as_error_resp()
+                    && (response.code == 3 || response.message.starts_with("execution reverted"))
+                {
+                    let data = response
+                        .try_data_as::<AlloyBytes>()
+                        .and_then(Result::ok)
+                        .unwrap_or_default();
+                    return Ok(PinnedCallOutcome::Reverted(data.0));
+                }
+                Err(RpcError::RpcCallFailed {
+                    chain,
+                    method: "eth_call",
+                    detail: error.to_string(),
+                })
             }
         }
     }

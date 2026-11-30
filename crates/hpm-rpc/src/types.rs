@@ -2,6 +2,7 @@
 
 use alloy_eips::{BlockId, RpcBlockHash};
 use alloy_primitives::B256;
+use bytes::Bytes;
 use hpm_domain::{BlockRef, Chain, DiagCode};
 
 /// Pinned EVM block header driving EIP-1898 block-hash pinned reads (`SPEC-08 §3`).
@@ -50,6 +51,15 @@ impl SnapshotHeader {
             require_canonical: Some(true),
         })
     }
+}
+
+/// EVM execution outcome of an EIP-1898-pinned call.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PinnedCallOutcome {
+    /// The call succeeded and returned these bytes.
+    Success(Bytes),
+    /// Execution reverted with these bytes, or empty bytes if the node supplied none.
+    Reverted(Bytes),
 }
 
 /// Concrete error enum for `hpm-rpc` operations (zero `anyhow`, zero panics).

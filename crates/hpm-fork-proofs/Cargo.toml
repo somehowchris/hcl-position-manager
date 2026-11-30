@@ -41,7 +41,6 @@ alloy-rpc-client.workspace = true
 hpm-bridge.workspace = true
 hpm-indexer.workspace = true
 hpm-protocols.workspace = true
-sha2.workspace = true
 
 [lints]
 workspace = true
