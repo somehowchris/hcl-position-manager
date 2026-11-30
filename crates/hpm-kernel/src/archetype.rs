@@ -19,21 +19,25 @@ pub const WEEK_SECS: u64 = 604_800;
 /// Weeks start at multiples of [`WEEK_SECS`] since the Unix epoch.
 #[must_use]
 pub const fn week_floor(t: u64) -> u64 {
-    // Exact: `t % W <= t`, so the subtraction never saturates.
-    t.saturating_sub(t % WEEK_SECS)
+    // `t % W <= t`, so this subtraction never wraps.
+    t.wrapping_sub(t % WEEK_SECS)
 }
 
 /// Unlock time of a lock of `weeks` weeks included at `t`: `week_floor(t + weeks·W)`.
 ///
+/// Computed as `week_floor(t) + weeks·W`, which is equal because the duration is a whole number
+/// of weeks, so it overflows only when the end itself does not fit.
+///
 /// # Errors
 ///
-/// Returns [`KernelMathError::Overflow`] if `t + weeks·W` exceeds `u64::MAX`.
+/// Returns [`KernelMathError::Overflow`] if the end `week_floor(t) + weeks·W` exceeds `u64::MAX`.
 pub fn ve_end_for_weeks(t: u64, weeks: u64) -> Result<u64, KernelMathError> {
     let duration = weeks
         .checked_mul(WEEK_SECS)
         .ok_or(KernelMathError::Overflow)?;
-    let unrounded_end = t.checked_add(duration).ok_or(KernelMathError::Overflow)?;
-    Ok(week_floor(unrounded_end))
+    week_floor(t)
+        .checked_add(duration)
+        .ok_or(KernelMathError::Overflow)
 }
 
 /// Largest week count `w` such that a lock of `w` weeks is accepted at every inclusion time
@@ -52,7 +56,7 @@ pub fn ve_end_for_weeks(t: u64, weeks: u64) -> Result<u64, KernelMathError> {
 /// Returns [`KernelMathError::InvalidInput`] if `deadline < now`, or
 /// [`KernelMathError::Overflow`] if `deadline + max_term_secs` exceeds `u64::MAX` (so every end
 /// this count yields for an inclusion time up to `deadline` fits in a `u64`).
-pub fn ve_extension_weeks(
+pub const fn ve_extension_weeks(
     now: u64,
     deadline: u64,
     max_term_secs: u64,
@@ -60,12 +64,11 @@ pub fn ve_extension_weeks(
     if deadline < now {
         return Err(KernelMathError::InvalidInput);
     }
-    let _latest_limit = deadline
-        .checked_add(max_term_secs)
-        .ok_or(KernelMathError::Overflow)?;
-    let budget = min_week_offset(now, deadline)
-        .checked_add(max_term_secs)
-        .ok_or(KernelMathError::Overflow)?;
+    if deadline.checked_add(max_term_secs).is_none() {
+        return Err(KernelMathError::Overflow);
+    }
+    // `min_week_offset <= now <= deadline` and `deadline + max_term_secs` fits, so this never wraps.
+    let budget = min_week_offset(now, deadline).wrapping_add(max_term_secs);
     Ok(budget / WEEK_SECS)
 }
 
@@ -247,6 +250,28 @@ mod tests {
     }
 
     #[test]
+    fn archetype_end_for_weeks_composes_with_extension_weeks_at_the_u64_edge() {
+        // Regression: a count `ve_extension_weeks` accepts must give an end that fits, even where
+        // the unrounded `t + weeks·W` would not.
+        const LAST_WEEK: u64 = week_floor(u64::MAX);
+        const LATE: u64 = LAST_WEEK - 1;
+        const DEADLINE: u64 = week_floor(u64::MAX - 10 * WEEK_SECS) + WEEK_SECS - 1;
+        const MAX_TERM: u64 = u64::MAX - DEADLINE;
+        const END: u64 = week_floor(DEADLINE) + 10 * WEEK_SECS;
+
+        assert_eq!(
+            LATE % WEEK_SECS,
+            WEEK_SECS - 1,
+            "fixture is the last second of a week"
+        );
+        assert_eq!(ve_extension_weeks(LATE, LATE, 1), Ok(1));
+        assert_eq!(ve_end_for_weeks(LATE, 1), Ok(LAST_WEEK));
+        assert_eq!(ve_extension_weeks(DEADLINE, DEADLINE, MAX_TERM), Ok(10));
+        assert_eq!(ve_end_for_weeks(DEADLINE, 10), Ok(END));
+        assert!(accepted_at(DEADLINE, 10, MAX_TERM));
+    }
+
+    #[test]
     fn archetype_extension_weeks_exhaustive_around_a_boundary() {
         // Every one-second inclusion time of a window that crosses a boundary, and of one that
         // stops just short of it, checked against the defining predicate.
@@ -378,6 +403,33 @@ mod tests {
                         "{weeks} weeks must be accepted at t = {t}"
                     );
                 }
+            }
+        }
+
+        // At the top of the `u64` range: `now` lies `weeks_back` weeks below the last week
+        // boundary at any offset into its week, and `deadline + max_term` ends `gap` below
+        // `u64::MAX`, so the accepted count reaches exactly that last boundary. An end computed
+        // from the unrounded `t + weeks·W` would overflow there whenever `t mod W > u64::MAX mod W`.
+        #[test]
+        fn archetype_prop_extension_weeks_composes_at_the_u64_edge(
+            weeks_back in 1u64..300,
+            offset in 0u64..WEEK_SECS,
+            span in 0u64..64,
+            gap in 0u64..64,
+        ) {
+            let now = week_floor(u64::MAX)
+                .wrapping_sub(weeks_back.wrapping_mul(WEEK_SECS))
+                .wrapping_add(offset);
+            let deadline = now.wrapping_add(span);
+            let max_term = u64::MAX.wrapping_sub(gap).wrapping_sub(deadline);
+            let weeks = ve_extension_weeks(now, deadline, max_term).expect("the limit fits");
+            let mut checked = binding_times(now, deadline);
+            checked.push(deadline);
+            for &t in &checked {
+                assert!(
+                    accepted_at(t, weeks, max_term),
+                    "{weeks} weeks must give an end that fits and is accepted at t = {t}"
+                );
             }
         }
 
