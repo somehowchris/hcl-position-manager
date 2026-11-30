@@ -1,47 +1,18 @@
 ---
 title: hpm-cli
-description: Public API summary, workspace dependencies, and Rustdoc entrypoint for hpm-cli.
+description: The hpm command-line tool, built as a binary and a library.
 ---
 
 import { RustdocLink } from '../../../../src/components/RustdocLink'
 
-# `hpm-cli`
+# hpm-cli
 
-11-subcommand clap CLI binary and library (init, check, protocols, index, plan, simulate, diff, execute, status, serve, analyze).
+The hpm command-line tool, built as a binary and a library. Subcommands and flags are in the [CLI reference](/reference/cli).
 
-- **Version:** `0.1.0`
-- **First-party `pub trait`s:** `0` (strict zero-`dyn`)
-- **Public API items:** `25` structs · `10` enums · `46` functions · `33` constants
-- **Rustdoc API:** <RustdocLink crate="hpm_cli">Open `hpm-cli` in Rustdoc →</RustdocLink>
+Version `0.1.0`. Depends on [hpm-accounting](/reference/crates/hpm-accounting), [hpm-api](/reference/crates/hpm-api), [hpm-bridge](/reference/crates/hpm-bridge), [hpm-domain](/reference/crates/hpm-domain), [hpm-exec](/reference/crates/hpm-exec), [hpm-execution-ir](/reference/crates/hpm-execution-ir), [hpm-flow](/reference/crates/hpm-flow), [hpm-hcl](/reference/crates/hpm-hcl), [hpm-indexer](/reference/crates/hpm-indexer), [hpm-lowering](/reference/crates/hpm-lowering), [hpm-pool-state](/reference/crates/hpm-pool-state), [hpm-protocols](/reference/crates/hpm-protocols), [hpm-registry](/reference/crates/hpm-registry), [hpm-routing](/reference/crates/hpm-routing), [hpm-rpc](/reference/crates/hpm-rpc), [hpm-runtime](/reference/crates/hpm-runtime) and [hpm-sim](/reference/crates/hpm-sim).
 
-## Workspace Dependencies
+## Public API
 
-- [`hpm-accounting`](/reference/crates/hpm-accounting)
-- [`hpm-api`](/reference/crates/hpm-api)
-- [`hpm-bridge`](/reference/crates/hpm-bridge)
-- [`hpm-domain`](/reference/crates/hpm-domain)
-- [`hpm-exec`](/reference/crates/hpm-exec)
-- [`hpm-execution-ir`](/reference/crates/hpm-execution-ir)
-- [`hpm-flow`](/reference/crates/hpm-flow)
-- [`hpm-hcl`](/reference/crates/hpm-hcl)
-- [`hpm-indexer`](/reference/crates/hpm-indexer)
-- [`hpm-lowering`](/reference/crates/hpm-lowering)
-- [`hpm-pool-state`](/reference/crates/hpm-pool-state)
-- [`hpm-protocols`](/reference/crates/hpm-protocols)
-- [`hpm-registry`](/reference/crates/hpm-registry)
-- [`hpm-routing`](/reference/crates/hpm-routing)
-- [`hpm-rpc`](/reference/crates/hpm-rpc)
-- [`hpm-runtime`](/reference/crates/hpm-runtime)
-- [`hpm-sim`](/reference/crates/hpm-sim)
+Every public item is listed in <RustdocLink crate="hpm_cli" item="all.html">Rustdoc</RustdocLink>.
 
-## Key Public Structs
-
-`AnalyzeArgs` · `CheckArgs` · `Cli` · `DiffArgs` · `EvaluatedOutputJson` · `ExecuteArgs` · `ExecuteContext` · `ExitCodeSpec` · `HpmProjectConfig` · `HpmRiskConfig` · `IndexArgs` · `InitArgs` · `ManagedErpcClient` · `ManagedMultiChainErpc` · `PlanArgs` · `ProtocolsArgs` · `ResolvedBaseCurrency` · `SafetyScreenProvenance` · `ServeArgs` · `SimulateArgs` · `SimulateStrategyParams` · `SimulatedStrategyBundle` · `StatusArgs` · `TerminalStyle`
-
-## Key Public Enums
-
-`CliError` · `CliTheme` · `ColorMode` · `Command` · `GuardVerificationStatus` · `InteractivePolicy` · `JsonMode` · `OutputFormat` · `RpcConnectMode` · `SimulationMode`
-
-## Key Public Functions
-
-`build_evaluated_outputs_json` · `canonical_weth_for_chain` · `chain_slug` · `connect_chain_rpc` · `connect_chain_rpc_relayed` · `connect_multi_chain_rpc` · `const_value_to_json` · `current_unix_secs` · `digest_suffix_6` · `dispatch` · `effective_output_format` · `execution_target_label` · `format_bps_with_pct` · `format_const_value_human` · `format_scaled_signed_denom` · `format_scaled_unsigned_denom` · `format_signed_bps` · `format_unsigned_digits_scaled` · `infer_primary_chain` · `load_guard_runtime_bytes` · `load_project_config` · `parse_async_strategy_arg` · `parse_backend_arg` · `parse_chain_arg`
+Generated from `cargo metadata` and the crate's public items.

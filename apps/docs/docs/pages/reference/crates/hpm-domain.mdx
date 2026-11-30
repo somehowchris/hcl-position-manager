@@ -1,31 +1,20 @@
 ---
 title: hpm-domain
-description: Public API summary, workspace dependencies, and Rustdoc entrypoint for hpm-domain.
+description: Core domain types, stable diagnostic codes, risk mandate guardrails, and versioned JSON DTOs.
 ---
 
 import { RustdocLink } from '../../../../src/components/RustdocLink'
 
-# `hpm-domain`
+# hpm-domain
 
-Core domain ontology, closed availability and staging types, 56 stable `DiagCode` diagnostics, `RiskMandate` guardrails, and canonical `schema_version = "1.0.0"` JSON DTOs.
+Core domain types, stable diagnostic codes, risk mandate guardrails, and versioned JSON DTOs.
 
-- **Version:** `0.1.0`
-- **First-party `pub trait`s:** `0` (strict zero-`dyn`)
-- **Public API items:** `70` structs · `38` enums · `2` functions · `1` constants
-- **Rustdoc API:** <RustdocLink crate="hpm_domain">Open `hpm-domain` in Rustdoc →</RustdocLink>
+Version `0.1.0`. Depends on [hpm-kernel](/reference/crates/hpm-kernel).
 
-## Workspace Dependencies
+## Public API
 
-- [`hpm-kernel`](/reference/crates/hpm-kernel)
+Start with <RustdocLink crate="hpm_domain" item="ids/struct.AssetId.html">AssetId</RustdocLink>, <RustdocLink crate="hpm_domain" item="dto/enum.AsyncExecutionStrategy.html">AsyncExecutionStrategy</RustdocLink>, <RustdocLink crate="hpm_domain" item="chain/enum.Chain.html">Chain</RustdocLink> and <RustdocLink crate="hpm_domain" item="ids/struct.ExecutionId.html">ExecutionId</RustdocLink>. See [Plan a flow DAG](/guides/rust-sdk#plan-a-flow-dag), [Check a drain guard](/guides/rust-sdk#check-a-drain-guard) and [Sign with an external wallet](/guides/rust-sdk#sign-with-an-external-wallet) in the Rust SDK guide.
 
-## Key Public Structs
+Every public item is listed in <RustdocLink crate="hpm_domain" item="all.html">Rustdoc</RustdocLink>.
 
-`AbiId` · `AfterReceipt` · `AnomalyAlert` · `ApprovalDeltaDto` · `AssetId` · `AsyncBoundary` · `AtomicBundle` · `AvailabilityProvenance` · `BaseValue` · `BatchId` · `BlockRef` · `BoundaryId` · `Bps` · `BundleSimulationRef` · `CanonicalWriter` · `ChainId` · `Const` · `ContractId` · `Debt` · `DecodedEventDto` · `DecodedRevert` · `Diagnostic` · `DiagnosticEnvelope` · `DiagnosticLabel`
-
-## Key Public Enums
-
-`AlertSeverity` · `AnomalyKind` · `AssetKind` · `AsyncBoundaryStatus` · `AsyncExecutionStrategy` · `Availability` · `AvailabilityJoinError` · `BorrowAuthority` · `Chain` · `CostBasisMethod` · `DependencyKind` · `DiagCode` · `DomainError` · `ExecutionTarget` · `FixApplicability` · `FlowNodeKind` · `Health` · `InefficiencyStatus` · `Known` · `MakinaDialect`
-
-## Key Public Functions
-
-`mul_div_u256` · `parse_eip55_address`
+Generated from `cargo metadata`, the crate's public items, and the Rust SDK examples.

@@ -1,35 +1,20 @@
 ---
 title: hpm-exec
-description: Public API summary, workspace dependencies, and Rustdoc entrypoint for hpm-exec.
+description: Isolated transaction signer and broadcaster, with a journal-before-broadcast store and nonce leases.
 ---
 
 import { RustdocLink } from '../../../../src/components/RustdocLink'
 
-# `hpm-exec`
+# hpm-exec
 
-Isolated transaction signer, pre-broadcast `ExecutionId` + store-backed `BoundarySubmissionClaim` gate, durable ACID `redb` Journal-Before-Broadcast & `NonceLease` manager, and RPC-only `Broadcaster`.
+Isolated transaction signer and broadcaster, with a journal-before-broadcast store and nonce leases.
 
-- **Version:** `0.1.0`
-- **First-party `pub trait`s:** `0` (strict zero-`dyn`)
-- **Public API items:** `20` structs · `10` enums · `11` functions · `2` constants
-- **Rustdoc API:** <RustdocLink crate="hpm_exec">Open `hpm-exec` in Rustdoc →</RustdocLink>
+Version `0.1.0`. Depends on [hpm-bridge](/reference/crates/hpm-bridge), [hpm-domain](/reference/crates/hpm-domain), [hpm-execution-ir](/reference/crates/hpm-execution-ir), [hpm-kernel](/reference/crates/hpm-kernel) and [hpm-rpc](/reference/crates/hpm-rpc).
 
-## Workspace Dependencies
+## Public API
 
-- [`hpm-bridge`](/reference/crates/hpm-bridge)
-- [`hpm-domain`](/reference/crates/hpm-domain)
-- [`hpm-execution-ir`](/reference/crates/hpm-execution-ir)
-- [`hpm-kernel`](/reference/crates/hpm-kernel)
-- [`hpm-rpc`](/reference/crates/hpm-rpc)
+Start with <RustdocLink crate="hpm_exec" item="signer/struct.Eip1559FeeParams.html">Eip1559FeeParams</RustdocLink>, <RustdocLink crate="hpm_exec" item="signer/enum.ExecutionSigner.html">ExecutionSigner</RustdocLink>, <RustdocLink crate="hpm_exec" item="signer/enum.ExternalWalletMode.html">ExternalWalletMode</RustdocLink>, <RustdocLink crate="hpm_exec" item="signer/struct.LocalPrivateKeySigner.html">LocalPrivateKeySigner</RustdocLink>, <RustdocLink crate="hpm_exec" item="signer/fn.assemble_externally_signed_eip1559_tx.html">assemble_externally_signed_eip1559_tx</RustdocLink>, <RustdocLink crate="hpm_exec" item="signer/fn.build_unsigned_eip1559_envelope.html">build_unsigned_eip1559_envelope</RustdocLink> and <RustdocLink crate="hpm_exec" item="signer/fn.verify_signed_tx_matches_sealed.html">verify_signed_tx_matches_sealed</RustdocLink>. See [Sign with an external wallet](/guides/rust-sdk#sign-with-an-external-wallet) in the Rust SDK guide.
 
-## Key Public Structs
+Every public item is listed in <RustdocLink crate="hpm_exec" item="all.html">Rustdoc</RustdocLink>.
 
-`BackfillLegacyBroadcastRequest` · `BackfillPendingTxRequest` · `BroadcastAuthorization` · `BroadcastReceipt` · `BroadcastedTx` · `Broadcaster` · `Eip1559FeeParams` · `ExecutionJournal` · `JournalEntry` · `KeystoreSigner` · `LocalPrivateKeySigner` · `NonceLease` · `NonceLeaseRecord` · `PersistedBoundaryClaimRef` · `SecretKeyMaterial` · `SecretPassphrase` · `SignedEip1559Tx` · `TxConfirmation` · `UnsignedEip1559Envelope` · `VerifiedExecutionTicket`
-
-## Key Public Enums
-
-`BroadcastClock` · `ExecError` · `ExecutionMode` · `ExecutionSigner` · `ExternalWalletMode` · `KeystorePassphraseSource` · `LeaseStatus` · `ReceiptExecutionStatus` · `ReconciliationOutcome` · `TxJournalState`
-
-## Key Public Functions
-
-`assemble_externally_signed_eip1559_tx` · `build_eip1559_from_sealed` · `build_unsigned_eip1559_envelope` · `decode_and_recover_eip1559_raw_rlp` · `min_replacement_fee_bump` · `sign_eoa_tx_to_raw_rlp` · `sign_sealed_tx_to_raw_rlp` · `verify_broadcast_authorization` · `verify_broadcast_authorization_at` · `verify_pre_broadcast_gate` · `verify_signed_tx_matches_sealed`
+Generated from `cargo metadata`, the crate's public items, and the Rust SDK examples.

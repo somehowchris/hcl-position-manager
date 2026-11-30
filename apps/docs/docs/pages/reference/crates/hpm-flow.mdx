@@ -1,33 +1,20 @@
 ---
 title: hpm-flow
-description: Public API summary, workspace dependencies, and Rustdoc entrypoint for hpm-flow.
+description: Terraform-style planner and optimizer for many positions at once.
 ---
 
 import { RustdocLink } from '../../../../src/components/RustdocLink'
 
-# `hpm-flow`
+# hpm-flow
 
-Terraform-style multi-position Flow DAG planner and 5-pass optimizer scaling across hundreds of concurrent `DeFi` positions.
+Terraform-style planner and optimizer for many positions at once.
 
-- **Version:** `0.1.0`
-- **First-party `pub trait`s:** `0` (strict zero-`dyn`)
-- **Public API items:** `20` structs · `14` enums · `12` functions · `4` constants
-- **Rustdoc API:** <RustdocLink crate="hpm_flow">Open `hpm-flow` in Rustdoc →</RustdocLink>
+Version `0.1.0`. Depends on [hpm-domain](/reference/crates/hpm-domain), [hpm-execution-ir](/reference/crates/hpm-execution-ir) and [hpm-kernel](/reference/crates/hpm-kernel).
 
-## Workspace Dependencies
+## Public API
 
-- [`hpm-domain`](/reference/crates/hpm-domain)
-- [`hpm-execution-ir`](/reference/crates/hpm-execution-ir)
-- [`hpm-kernel`](/reference/crates/hpm-kernel)
+Start with <RustdocLink crate="hpm_flow" item="dag/struct.FlowDagArena.html">FlowDagArena</RustdocLink>, <RustdocLink crate="hpm_flow" item="planner/struct.FlowPlanner.html">FlowPlanner</RustdocLink> and <RustdocLink crate="hpm_flow" item="passes/struct.FlowPlannerConfig.html">FlowPlannerConfig</RustdocLink>. See [Plan a flow DAG](/guides/rust-sdk#plan-a-flow-dag) in the Rust SDK guide.
 
-## Key Public Structs
+Every public item is listed in <RustdocLink crate="hpm_flow" item="all.html">Rustdoc</RustdocLink>.
 
-`BundleGuardRequirement` · `DesiredPositionSpec` · `FlowDagArena` · `FlowGraphEdge` · `FlowPlanOutput` · `FlowPlanner` · `FlowPlannerConfig` · `FlowVertex` · `ObservedPositionState` · `OptimizationAccumulator` · `PinnedVaultRate` · `PlannedBundle` · `PositionDiff` · `PreAsyncDecision` · `PreAsyncSafetyFlags` · `ReconciliationReport` · `RewriteWitness` · `SwapConsolidation` · `SwapGroupQuote` · `VerifiedBundleAttestation`
-
-## Key Public Enums
-
-`AmountResolution` · `BorrowCapEnforcement` · `CheckpointInvarianceProof` · `CheckpointSensitivity` · `EntitlementClass` · `FlowDirection` · `FlowGraphError` · `FlowNodePayload` · `IntermediateYieldRequirement` · `MakinaLockStatus` · `PositionChangeKind` · `SwapMergePolicy` · `SwapQuoteProvenance` · `WaveAdmissionOutcome`
-
-## Key Public Functions
-
-`compute_plan_id` · `compute_strongest_child_aggregate_floor` · `mark_borrow_cap_enforced_by_guard` · `recompute_plan_output_approval_eligibility` · `reconcile_positions` · `run_pass1_pooling` · `run_pass2_netting` · `run_pass3_swap_merge` · `run_pass4_serialization` · `run_pass5_cross_chain` · `validate_rewrite_witness` · `validate_rewrite_witness_against_nodes`
+Generated from `cargo metadata`, the crate's public items, and the Rust SDK examples.

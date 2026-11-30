@@ -1,30 +1,45 @@
 ---
-title: Rust Crates SDK (Zero-dyn)
-description: Integrate HPM's 19 zero-dyn static-dispatch Rust crates via 6 real extension points with 6 compiled, integration-tested SDK examples.
+title: Rust SDK
+description: Use the hpm Rust crates as a library to compile HCL, plan, route, simulate, sign externally, and embed the HTTP API.
 ---
 
-import { RustdocLink, StaticAssetLink } from '../../../src/components/RustdocLink'
+import { RustdocLink } from '../../../src/components/RustdocLink'
 
-# Rust Crates SDK & Zero-`dyn` Extensibility
+# Rust SDK
 
-HPM's 19 Rust workspace crates enforce a **zero-`dyn` static-dispatch architecture**:
-- **0 first-party `pub trait`s** across all 19 crates (verified by `xtask docs generate` and `xtask no-dyn`)
-- Zero `unsafe`, zero non-test `unwrap`/`expect`/`panic!`/`as` casts, zero floats in financial math
-- Strict key-custody isolation (`alloy-signer-local` exists **only** in `hpm-exec`)
+Use the hpm crates as a Rust library to compile HCL, plan, route, simulate, sign externally, and embed the HTTP API. The crates contain no `unsafe` code and no floating-point money math.
 
-<RustdocLink>Browse full stable Rustdoc API reference (`rustc 1.100.0`) →</RustdocLink>
+Browse the <RustdocLink>Rustdoc API reference</RustdocLink> or the [crate reference](/reference/crates).
 
-## Honest Closed-Enum Boundaries
+## Add the crates
 
-Because HPM uses closed-enum static dispatch instead of `Box<dyn Trait>`, extending certain core ontologies requires a workspace PR rather than a runtime plugin:
-- **Closed enums:** `Chain`, `ExecutionTarget`, `BridgeProtocol`, `ProtocolId`, `ProtocolArchetype`
-- **Open without Rust changes:** Any ERC-4626/ERC-20/ABI contract via HCL2 (`hpm-hcl` + `protocols/manifest.toml`)
+The crates are not published to crates.io, so add them as Git dependencies. They need Rust 1.100 or newer.
 
-## Six Real Static-Dispatch Extension Points
+Under `[dependencies]`, add `hpm-hcl = { git = "https://github.com/somehowchris/hcl-position-manager" }` and any other crate you use the same way.
 
-Every code block below is **compiled and integration-tested** on every CI run inside `examples/rust/` (`cargo nextest run -p hpm-examples --locked`) and synchronized directly from source by `xtask docs generate` (verified zero-drift in CI).
+The compile and HTTP API examples load the registries from `contracts/` and `protocols/` under the `workspace_root` you pass. Point it at a checkout of this repo.
 
-### 1. Zero-Rust Declarative Protocols (`hpm-hcl` + `hpm-protocols`)
+## What you can extend
+
+Any ERC-4626, ERC-20, or ABI-described contract can be added in HCL without Rust changes. See [Custom Protocols](/guides/custom-protocol).
+
+The crates use closed enums and static dispatch, with no public traits to implement. Adding a variant to one of these enums takes a workspace pull request, not a plugin:
+
+- `Chain`: a supported EVM network.
+- `ExecutionTarget`: an onchain execution backend.
+- `BridgeProtocol`: a cross-chain bridge.
+- `ProtocolId`: a protocol identifier.
+- `ProtocolArchetype`: a protocol or contract kind.
+
+## Examples
+
+Each example is compiled and tested in CI from `examples/rust/`.
+
+Run them with `cargo nextest run -p hpm-examples --locked`.
+
+### Compile a strategy
+
+Load the contract and protocol registries, then compile an inline HCL strategy with `compile_str`.
 
 {/* hpm:snippet-start snippets/rust/ex01_compile_hcl.rs rust */}
 ```rust
@@ -79,7 +94,9 @@ locals {
 ```
 {/* hpm:snippet-end */}
 
-### 2. Programmatic Flow DAG Planning (`hpm-flow` + `hpm-execution-ir`)
+### Plan a flow DAG
+
+Configure a `FlowPlanner` with the default `ParallelPreAsync` strategy and plan an empty action graph. This strategy runs independent steps in the first wave. It holds bridge-dependent steps until the bridged funds arrive, then re-simulates them and waits for approval.
 
 {/* hpm:snippet-start snippets/rust/ex02_plan_arena.rs rust */}
 ```rust
@@ -106,9 +123,11 @@ pub fn plan_static_action_graph() -> Result<String, String> {
 ```
 {/* hpm:snippet-end */}
 
-### 3. Offline Pool Snapshots & Convex Routing (`hpm-pool-state` + `hpm-routing`)
+### Set up offline routing
 
-`hpm-pool-state` and `hpm-routing` are strictly RPC-free (verified by `xtask check-signer-isolation`):
+The [hpm-pool-state](/reference/crates/hpm-pool-state) and [hpm-routing](/reference/crates/hpm-routing) crates have no RPC dependency. Cancel opposing flows inside the portfolio first (CoW netting), then build an offline pool graph and router.
+
+The example stops before routing. See the <RustdocLink crate="hpm-routing">hpm-routing API</RustdocLink> for the routing calls.
 
 {/* hpm:snippet-start snippets/rust/ex03_offline_routing.rs rust */}
 ```rust
@@ -142,7 +161,11 @@ pub fn verify_offline_pool_routing_setup() -> Result<u128, String> {
 ```
 {/* hpm:snippet-end */}
 
-### 4. Local REVM 42 Simulation & Risk Guards (`hpm-sim` + `hpm-kernel`)
+### Check a drain guard
+
+Build a local REVM simulator over an offline witness snapshot that fails closed on missing state. Then check the drain guard, which flags a post-exit value more than a given number of basis points below the pre-exit NAV.
+
+The example builds the simulator but does not run a transaction. See the <RustdocLink crate="hpm-sim">hpm-sim API</RustdocLink>.
 
 {/* hpm:snippet-start snippets/rust/ex04_local_revm_sim.rs rust */}
 ```rust
@@ -184,9 +207,11 @@ pub fn build_fail_closed_offline_simulator() -> Result<u64, String> {
 ```
 {/* hpm:snippet-end */}
 
-### 5. External HSM / MPC / Hardware-Wallet Signing (`hpm-exec`)
+### Sign with an external wallet
 
-Keep private keys completely off the host: build the unsigned envelope, sign only `envelope.signature_hash` externally, reassemble, and assert byte-identity against `SealedTxEnvelope`:
+To keep private keys off the host, export an unsigned envelope and have your HSM, MPC service, or hardware wallet sign only `envelope.signature_hash`. Then reassemble the transaction and verify it byte for byte against the `SealedTxEnvelope`.
+
+The example signs with a throwaway local key in place of the external device. Local key signing exists only in [hpm-exec](/reference/crates/hpm-exec).
 
 {/* hpm:snippet-start snippets/rust/ex05_external_signing.rs rust */}
 ```rust
@@ -255,7 +280,9 @@ pub fn export_and_verify_external_eip1559() -> Result<String, String> {
 ```
 {/* hpm:snippet-end */}
 
-### 6. Embedded Axum HTTP/SSE/WebSocket Server (`hpm-api`)
+### Embed the HTTP API
+
+Mount the HTTP, SSE, and WebSocket routes from `build_router` inside your own Axum `Router`.
 
 {/* hpm:snippet-start snippets/rust/ex06_embed_axum_api.rs rust */}
 ```rust
@@ -295,5 +322,3 @@ pub fn build_embedded_router(workspace_root: &Path) -> Result<usize, String> {
 }
 ```
 {/* hpm:snippet-end */}
-
-See the auto-generated [Workspace Crate DAG & Reference](/reference/crates) and <StaticAssetLink path="/data/crates-index.json">`/data/crates-index.json`</StaticAssetLink>.

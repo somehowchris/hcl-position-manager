@@ -1,34 +1,20 @@
 ---
 title: hpm-hcl
-description: Public API summary, workspace dependencies, and Rustdoc entrypoint for hpm-hcl.
+description: HCL compiler frontend with a pure evaluator, a contract and ABI resolver, a type checker, and an SSA IR emitter.
 ---
 
 import { RustdocLink } from '../../../../src/components/RustdocLink'
 
-# `hpm-hcl`
+# hpm-hcl
 
-Stage-1 HCL2 compiler frontend, pure typed Stage-0 evaluator (19 builtins), 3-mode contract/ABI resolver (`JsonAbi`, `RawBytecode`, `VerifiedHash`), economic-unit & availability typechecker, and typed SSA IR emitter.
+HCL compiler frontend with a pure evaluator, a contract and ABI resolver, a type checker, and an SSA IR emitter.
 
-- **Version:** `0.1.0`
-- **First-party `pub trait`s:** `0` (strict zero-`dyn`)
-- **Public API items:** `33` structs · `22` enums · `19` functions · `9` constants
-- **Rustdoc API:** <RustdocLink crate="hpm_hcl">Open `hpm-hcl` in Rustdoc →</RustdocLink>
+Version `0.1.0`. Depends on [hpm-domain](/reference/crates/hpm-domain), [hpm-execution-ir](/reference/crates/hpm-execution-ir), [hpm-kernel](/reference/crates/hpm-kernel) and [hpm-registry](/reference/crates/hpm-registry).
 
-## Workspace Dependencies
+## Public API
 
-- [`hpm-domain`](/reference/crates/hpm-domain)
-- [`hpm-execution-ir`](/reference/crates/hpm-execution-ir)
-- [`hpm-kernel`](/reference/crates/hpm-kernel)
-- [`hpm-registry`](/reference/crates/hpm-registry)
+Start with <RustdocLink crate="hpm_hcl" item="compiler/struct.CompileOptions.html">CompileOptions</RustdocLink> and <RustdocLink crate="hpm_hcl" item="fn.compile_str.html">compile_str</RustdocLink>. See [Compile a strategy](/guides/rust-sdk#compile-a-strategy) in the Rust SDK guide.
 
-## Key Public Structs
+Every public item is listed in <RustdocLink crate="hpm_hcl" item="all.html">Rustdoc</RustdocLink>.
 
-`ActionOutputSlot` · `AssetDef` · `AstArena` · `AttrId` · `AttrNode` · `BlockId` · `BlockNode` · `BlockSchemaSpec` · `BuiltinSpec` · `CompileOptions` · `CompileOutcome` · `CompiledCallArg` · `CompiledContract` · `CompiledContractCall` · `CompiledOutput` · `CompiledPosition` · `CompiledProgram` · `CompiledProtocol` · `CompiledProtocolDiscovery` · `CompoundSweepLeg` · `CompoundSweepPlan` · `EvalEnv` · `ExprId` · `ExprNode`
-
-## Key Public Enums
-
-`ActionKind` · `BinaryOpKind` · `BlockKind` · `CallContext` · `CompileMode` · `CompiledCallArgValue` · `CompoundMathError` · `CompoundSweepError` · `CompoundSweepMode` · `ConstMapKey` · `ConstValue` · `ContractSource` · `DecimalParseError` · `EvalPayload` · `ExprKind` · `ExternalQuotePolicy` · `LabelKind` · `ModuleResolutionPolicy` · `ObjectKeyKind` · `RenderTheme`
-
-## Key Public Functions
-
-`compile_bytes` · `compile_source` · `compile_str` · `compound_apy_bps` · `const_value_to_dyn_sol_value` · `diagnostic_to_miette_report` · `extract_module_import_sources` · `ir_type_matches_sol_type` · `optimal_compound_cadence` · `parse_decimal_to_u256` · `parse_raw_u256` · `parse_source` · `plan_compound_sweep` · `render_diagnostic` · `render_envelope` · `sol_type_to_ir_type` · `source_file_from_bytes` · `typed_value_matches_sol_type` · `u256_isqrt`
+Generated from `cargo metadata`, the crate's public items, and the Rust SDK examples.

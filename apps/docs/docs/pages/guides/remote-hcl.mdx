@@ -1,15 +1,71 @@
 ---
-title: Remote Git HCL Modules
-description: Clear separation between Supported Today (Git submodules/vendoring + SHA-256 manifest pins) and Planned Roadmap (hpm module fetch + hpm.lock.toml).
+title: Remote Modules
+description: Use HCL modules from another Git repository by vendoring them and pinning their SHA-256 hashes; native fetching is planned.
 ---
 
 import { StatusPill } from '../../../src/components/RustdocLink'
 
-# Remote Git HCL Modules
+# Remote Modules
 
-HPM's compiler (`hpm-hcl`) is **permanently 100% offline** — compilation never opens network sockets or executes `git`.
+hpm cannot fetch modules over the network yet. To use modules from another Git repository, vendor the files and pin each one by its SHA-256 hash.
 
-> **Important Status Boundary:** Native remote URL fetching (`https://`, `git::https://`) is **not implemented today**. Both `validate_canonical_relative_path` (`crates/hpm-hcl/src/template.rs`) and `validate_canonical_rel_module_path` (`crates/hpm-protocols/src/hcl_modules.rs`) actively reject URLs and absolute paths with **`E8001`**.
+## Vendor and pin modules
+
+<StatusPill kind="supported" label="Supported today" />
+
+Paths below are relative to the hpm workspace root, the directory that holds `contracts/manifest.toml` and `protocols/manifest.toml`.
+
+### Add the module files
+
+```bash
+# Option A: Git submodule pinned to an exact commit
+git submodule add https://github.com/your-org/hpm-community-protocols.git protocols/vendor/community
+git -C protocols/vendor/community checkout <40-hex-commit-sha>
+
+# Option B: Vendor a specific module file directly under protocols/vendor/
+mkdir -p protocols/vendor/my_vault
+cp /path/to/protocol.hcl protocols/vendor/my_vault/protocol.hcl
+```
+
+### Pin the hash
+
+Compute the file's hash:
+
+```bash
+sha256sum protocols/vendor/my_vault/protocol.hcl
+```
+
+Then register it in `protocols/manifest.toml`:
+
+```toml
+[[modules]]
+id = "vendor_my_vault"
+kind = "protocol"
+path = "protocols/vendor/my_vault/protocol.hcl"
+version = "1.0.0"
+sha256 = "<exact-64-hex-sha256>"
+depends_on = ["archetype_erc4626_vault"]
+protocols = ["my_vault"]
+```
+
+### Verify offline
+
+```bash
+# Check manifest parity, dependency order, SHA-256 pins, and that every module compiles
+hpm protocols --verify
+cargo run --locked -p xtask -- verify-protocols
+hpm check --strict strategies/my_strategy.hcl
+```
+
+## Register modules from Rust
+
+Embedding hpm in Rust? Skip the manifest and register module sources in memory with `ProtocolModuleRegistry::register_custom_module` from [hpm-protocols](/reference/crates/hpm-protocols), or `CompileOptions.modules` from [hpm-hcl](/reference/crates/hpm-hcl).
+
+## Native module fetching
+
+<StatusPill kind="roadmap" label="Planned" />
+
+The compiler never opens a network socket or runs `git`. Today, a module `source` that is a URL or an absolute path fails with `E8001`:
 
 ```hcl expect-error=E8001
 workspace "rejected_remote_url" {
@@ -32,61 +88,9 @@ asset "usdc_base" {
 }
 ```
 
-## Git Submodules / Vendoring + SHA-256 Pinning
+A planned `hpm module` command will resolve pinned Git commits into `.hpm/modules/<sha256>/` and `hpm.lock.toml`. The compiler will stay offline and read them only with `--offline --frozen-lockfile`.
 
-<StatusPill kind="supported" label="Supported Today" />
-
-To consume HCL protocol modules from an external Git repository **today** with full cryptographic supply-chain integrity:
-
-### Step 1 — Pin the External Repo as a Submodule or Vendored Directory
-
-```bash
-# Option A: Git submodule pinned to an exact commit
-git submodule add https://github.com/your-org/hpm-community-protocols.git protocols/vendor/community
-git -C protocols/vendor/community checkout <40-hex-commit-sha>
-
-# Option B: Vendor a specific module file directly under protocols/vendor/
-mkdir -p protocols/vendor/my_vault
-cp /path/to/protocol.hcl protocols/vendor/my_vault/protocol.hcl
-```
-
-### Step 2 — Compute SHA-256 & Register in `protocols/manifest.toml`
-
-```bash
-sha256sum protocols/vendor/my_vault/protocol.hcl
-```
-
-Add the module entry to `protocols/manifest.toml`:
-
-```toml
-[[modules]]
-id = "vendor_my_vault"
-kind = "protocol"
-path = "protocols/vendor/my_vault/protocol.hcl"
-version = "1.0.0"
-sha256 = "<exact-64-hex-sha256>"
-depends_on = ["archetype_erc4626_vault"]
-protocols = ["my_vault"]
-```
-
-### Step 3 — Verify 100% Offline
-
-```bash
-# Verifies disk/manifest parity, acyclic depends_on DAG, SHA-256 pins & zero-error compilation
-hpm protocols --verify
-cargo run --locked -p xtask -- verify-protocols
-hpm check --strict strategies/my_strategy.hcl
-```
-
-### Rust SDK In-Memory Module Registration
-
-When embedding `hpm-hcl` / `hpm-protocols` from Rust, you can also register verified external module sources programmatically via `ProtocolModuleRegistry::register_custom_module` or `CompileOptions.modules` without touching `protocols/manifest.toml`.
-
-## Native `hpm module fetch` & `hpm.lock.toml` (`ADR-027`)
-
-<StatusPill kind="roadmap" label="Planned Roadmap" />
-
-> **Roadmap — Not yet implemented:** The syntax and commands below describe the planned `ADR-027` module fetcher design and are **not executable today**. `hpm-hcl` itself will remain permanently offline; a separate front-end `hpm module` command will resolve pinned Git commits into `.hpm/modules/<sha256>/` and `hpm.lock.toml`, which the compiler will consume strictly via `--offline --frozen-lockfile`.
+Planned module syntax:
 
 ```hcl roadmap
 # Planned ADR-027 syntax — NOT yet implemented (currently rejected with E8001)

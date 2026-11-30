@@ -1,45 +1,20 @@
 ---
 title: hpm-api
-description: Public API summary, workspace dependencies, and Rustdoc entrypoint for hpm-api.
+description: Axum HTTP, SSE, and WebSocket server with an OpenAPI 3.1 spec, backing the Glacier Ledger web UI.
 ---
 
 import { RustdocLink } from '../../../../src/components/RustdocLink'
 
-# `hpm-api`
+# hpm-api
 
-Axum `0.8` + `utoipa 5` `OpenAPI` 3.1 HTTP/SSE/`WebSocket` backend server backing the Glacier Ledger Web Workbench and programmatic operators.
+Axum HTTP, SSE, and WebSocket server with an OpenAPI 3.1 spec, backing the Glacier Ledger web UI.
 
-- **Version:** `0.1.0`
-- **First-party `pub trait`s:** `0` (strict zero-`dyn`)
-- **Public API items:** `83` structs · `8` enums · `68` functions · `15` constants
-- **Rustdoc API:** <RustdocLink crate="hpm_api">Open `hpm-api` in Rustdoc →</RustdocLink>
+Version `0.1.0`. Depends on [hpm-accounting](/reference/crates/hpm-accounting), [hpm-bridge](/reference/crates/hpm-bridge), [hpm-domain](/reference/crates/hpm-domain), [hpm-execution-ir](/reference/crates/hpm-execution-ir), [hpm-flow](/reference/crates/hpm-flow), [hpm-hcl](/reference/crates/hpm-hcl), [hpm-indexer](/reference/crates/hpm-indexer), [hpm-kernel](/reference/crates/hpm-kernel), [hpm-lowering](/reference/crates/hpm-lowering), [hpm-protocols](/reference/crates/hpm-protocols), [hpm-registry](/reference/crates/hpm-registry), [hpm-routing](/reference/crates/hpm-routing), [hpm-rpc](/reference/crates/hpm-rpc), [hpm-runtime](/reference/crates/hpm-runtime) and [hpm-sim](/reference/crates/hpm-sim).
 
-## Workspace Dependencies
+## Public API
 
-- [`hpm-accounting`](/reference/crates/hpm-accounting)
-- [`hpm-bridge`](/reference/crates/hpm-bridge)
-- [`hpm-domain`](/reference/crates/hpm-domain)
-- [`hpm-execution-ir`](/reference/crates/hpm-execution-ir)
-- [`hpm-flow`](/reference/crates/hpm-flow)
-- [`hpm-hcl`](/reference/crates/hpm-hcl)
-- [`hpm-indexer`](/reference/crates/hpm-indexer)
-- [`hpm-kernel`](/reference/crates/hpm-kernel)
-- [`hpm-lowering`](/reference/crates/hpm-lowering)
-- [`hpm-protocols`](/reference/crates/hpm-protocols)
-- [`hpm-registry`](/reference/crates/hpm-registry)
-- [`hpm-routing`](/reference/crates/hpm-routing)
-- [`hpm-rpc`](/reference/crates/hpm-rpc)
-- [`hpm-runtime`](/reference/crates/hpm-runtime)
-- [`hpm-sim`](/reference/crates/hpm-sim)
+Start with <RustdocLink crate="hpm_api" item="config/struct.ApiConfig.html">ApiConfig</RustdocLink>, <RustdocLink crate="hpm_api" item="state/struct.ApiState.html">ApiState</RustdocLink>, <RustdocLink crate="hpm_api" item="openapi/fn.build_openapi.html">build_openapi</RustdocLink>, <RustdocLink crate="hpm_api" item="fn.build_router.html">build_router</RustdocLink> and <RustdocLink crate="hpm_api" item="state/fn.default_base_usdc.html">default_base_usdc</RustdocLink>. See [Embed the HTTP API](/guides/rust-sdk#embed-the-http-api) in the Rust SDK guide.
 
-## Key Public Structs
+Every public item is listed in <RustdocLink crate="hpm_api" item="all.html">Rustdoc</RustdocLink>.
 
-`AnalyzeRequest` · `AnalyzeResponse` · `AnomalyAlertDto` · `ApiConfig` · `ApiDoc` · `ApiMetrics` · `ApiState` · `ApprovalDeltaWire` · `ApprovalVerificationMetadataDto` · `AsyncBoundaryDto` · `AtomicBundleDto` · `AuthenticatedSession` · `BlockRefDto` · `BundleSimulationRefDto` · `CachedExecution` · `CachedPlan` · `ClaimGraphSummaryDto` · `CompileRequest` · `CompileResponse` · `CompiledActionDto` · `CompiledContractCallDto` · `CompiledPositionDto` · `CompletedHttpSpan` · `ComponentReadiness`
-
-## Key Public Enums
-
-`ApiError` · `ApiInitError` · `ReplayResult` · `RpcOverridePolicy` · `SessionAuthMode` · `SimGuardOutcome` · `WsClientCommand` · `WsServerMessage`
-
-## Key Public Functions
-
-`async_boundary_status_str` · `async_strategy_str` · `build_openapi` · `build_openapi_json` · `build_problem` · `build_protocol_catalog` · `build_router` · `byte_offset_to_line_col` · `canonical_usdc_for_chain` · `completeness_str` · `cost_basis_str` · `default_allowed_origins` · `default_base_usdc` · `dependency_kind_str` · `empty_portfolio_snapshot` · `encode_otlp_json_batch` · `execution_target_label` · `extract_trace_id` · `find_forbidden_custody_field` · `flow_node_kind_str` · `format_micros_as_decimal_secs` · `generate_session_token` · `get_events_sse` · `get_latest_review`
+Generated from `cargo metadata`, the crate's public items, and the Rust SDK examples.

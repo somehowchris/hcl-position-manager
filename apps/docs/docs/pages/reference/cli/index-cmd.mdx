@@ -1,23 +1,25 @@
 ---
 title: hpm index
-description: Strictly RPC-only pool state hydration & `IndexerStore` status
+description: Load pool state over RPC into the local index, or show the index status.
 ---
 
-# `hpm index`
+# hpm index
 
-Strictly RPC-only pool state hydration & `IndexerStore` status
+Load pool state over RPC into the local index, or show the index status.
 
 ```bash
 hpm index [OPTIONS]
 ```
 
-## Options & Arguments
+## Options
 
-| Argument / Flag | Required | Default | Possible Values | Description |
-| :--- | :---: | :--- | :--- | :--- |
-| `--chain` | no | `base` | — | Target chain (`mainnet` or `base`) |
-| `--rpc-url` | no | — | — | Optional explicit RPC URL (strictly RPC-only; third-party data APIs are rejected) |
-| `--status` | no | — | `true`, `false` | Inspect local `IndexerStore` snapshot status without issuing network RPC calls |
-| `--json` | no | — | `true`, `false` | Emit machine-readable JSON output |
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--chain` | `base` | Target chain: `mainnet, base` |
+| `--rpc-url` | — | Explicit RPC URL |
+| `--status` | — | Show local snapshot status without RPC calls |
+| `--json` | — | Emit machine-readable JSON output |
 
-See [CLI Overview & Global Flags](/reference/cli) for inherited global flags, environment variables, and exit codes.
+Global flags, environment variables, and exit codes are listed in the [CLI reference](/reference/cli).
+
+Generated from the `hpm` CLI definition.

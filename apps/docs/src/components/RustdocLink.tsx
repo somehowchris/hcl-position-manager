@@ -98,90 +98,78 @@ export function StatusPill({ kind, label }: StatusPillProps) {
   return <span className={cls}>{label}</span>
 }
 
-const PIPELINE_STEPS = [
+const DIRECTORY_ITEMS = [
   {
-    step: '01',
-    title: 'Declarative HCL2',
-    detail: '35 SHA-256 ADR-025 modules · zero floats · 19 pure Stage-0 builtins',
+    title: 'Using the CLI',
+    summary:
+      'Run a strategy from init to execute, read the safety screen, and choose a signing mode.',
+    href: '/guides/cli',
   },
   {
-    step: '02',
-    title: '5-Pass Flow DAG & Convex Router',
-    detail: 'Pooling, witness-verified CoW netting, 10k-pool clarabel solver',
+    title: 'HCL and protocols',
+    summary: 'Write strategies in HCL using built-in or custom protocol modules.',
+    href: '/guides/hcl',
   },
   {
-    step: '03',
-    title: 'Lower & Seal Concrete Bytes',
-    detail: 'Weiroll · Makina · Multicall3 + HpmPostConditionGuard pins',
+    title: 'Rust SDK',
+    summary: 'Embed the hpm crates in your own Rust code, with compiled examples and Rustdoc.',
+    href: '/guides/rust-sdk',
   },
   {
-    step: '04',
-    title: 'Local REVM 42 Fork Rehearsal',
-    detail: '7 scam/drain guards · Dual Valuation (Accounting NAV vs Exit)',
-  },
-  {
-    step: '05',
-    title: 'Explicit Approval Gate',
-    detail: '6-Zone Safety Screen · ExecutionId + authenticated approval_digest',
-  },
-  {
-    step: '06',
-    title: 'Zero-Custody Export',
-    detail: 'Hardware-wallet EIP-1559 signing hash (or isolated hpm-exec keystore)',
+    title: 'For agents',
+    summary:
+      'Read these docs as llms.txt or Markdown mirrors, plus the OpenAPI spec and JSON schemas.',
+    href: '/guides/agents',
   },
 ] as const
 
 /**
- * Responsive Glacier pipeline stepper replacing illegible small-text horizontal SVG diagrams.
+ * Hairline-separated 2x2 documentation index: one link and one sentence per section.
  */
-export function PipelineStepper() {
+export function DocsDirectory() {
   return (
-    <ol className="hpm-pipeline" aria-label="Deterministic Fail-Closed Pipeline">
-      {PIPELINE_STEPS.map((s) => (
-        <li key={s.step} className="hpm-pipeline-step">
-          <span className="hpm-pipeline-num">{s.step}</span>
-          <strong className="hpm-pipeline-title">{s.title}</strong>
-          <span className="hpm-pipeline-detail">{s.detail}</span>
-        </li>
+    <section className="hpm-directory" aria-label="Documentation sections">
+      {DIRECTORY_ITEMS.map((item) => (
+        <div key={item.href} className="hpm-directory-item">
+          <h2 className="hpm-directory-title">
+            <a href={`${BASE_PATH}${item.href}`}>{item.title}</a>
+          </h2>
+          <p className="hpm-directory-summary">{item.summary}</p>
+        </div>
       ))}
-    </ol>
+    </section>
   )
 }
 
 /**
- * Editorial Glacier Ledger landing hero with a clean `markdown` renderer for `index.md`.
+ * Open, borderless landing hero: what hpm is, one primary action, and quiet reference links.
  */
 export function LandingHero() {
   return (
     <section className="hpm-hero">
-      <p className="hpm-hero-eyebrow">GLACIER LEDGER · V1.0.0 · ZERO-CUSTODY RUST</p>
-      <h1 className="hpm-hero-title">
-        HCL Position Manager <code>hpm</code>
-      </h1>
-      <p className="hpm-hero-tagline">Plan · Rehearse · Account.</p>
+      <h1 className="hpm-hero-title">HCL Position Manager</h1>
       <p className="hpm-hero-desc">
-        Local-first, zero-custody, first-party zero-<code>dyn</code> Rust DeFi position manager.
-        Author composable multi-chain strategies in declarative HCL2, optimize with a 5-pass Flow
-        DAG and 5-stage convex router, rehearse locally in REVM 42, and export
-        hardware-wallet-verifiable unsigned EIP-1559 payloads.
+        hpm is a local-first DeFi position manager in Rust. Write strategies as
+        Terraform-style HCL files, rehearse them on a local fork (REVM), and export unsigned
+        EIP&#8209;1559 transactions.
       </p>
       <div className="hpm-hero-actions">
         <a href={`${BASE_PATH}/guides/getting-started`} className="hpm-btn-primary">
-          Get Started →
-        </a>
-        <a href={`${BASE_PATH}/reference/cli`} className="hpm-btn-secondary">
-          CLI Reference
-        </a>
-        <a href={`${BASE_PATH}/api`} className="hpm-btn-secondary">
-          HTTP API
-        </a>
-        <a href={`${BASE_PATH}/guides/rust-sdk`} className="hpm-btn-secondary">
-          Rust SDK
+          Get Started
         </a>
         <a href={`${BASE_PATH}/rustdoc/index.html`} className="hpm-btn-secondary">
-          Rustdoc
+          Rustdoc API
         </a>
       </div>
+      <p className="hpm-hero-links">
+        <a href={`${BASE_PATH}/reference/cli`}>CLI Reference</a>
+        <span aria-hidden="true">·</span>
+        <a href={`${BASE_PATH}/api`}>HTTP API</a>
+        <span aria-hidden="true">·</span>
+        <a href={`${BASE_PATH}/reference/crates`}>Rust Crates</a>
+        <span aria-hidden="true">·</span>
+        <a href={`${BASE_PATH}/llms.txt`}>llms.txt</a>
+      </p>
     </section>
   )
 }
@@ -192,19 +180,22 @@ export function LandingHero() {
  */
 export const markdown = {
   StatusPill: (props: { label?: string }) => `**[${props?.label ?? ''}]**`,
-  PipelineStepper: () =>
-    PIPELINE_STEPS.map((s) => `${Number(s.step)}. **${s.title}** — ${s.detail}`).join('\n'),
+  DocsDirectory: () =>
+    DIRECTORY_ITEMS.map(
+      (item) => `## [${item.title}](${BASE_PATH}${item.href})\n\n${item.summary}`,
+    ).join('\n\n'),
   LandingHero: () =>
     [
-      '# HCL Position Manager (`hpm`)',
+      '# HCL Position Manager',
       '',
-      '> **Plan · Rehearse · Account.** Local-first, zero-custody, first-party zero-`dyn` Rust DeFi strategy compiler, 5-pass Flow DAG optimizer, 5-stage convex router, local REVM 42 simulator, and Glacier Ledger web workbench.',
+      'hpm is a local-first DeFi position manager in Rust. Write strategies as Terraform-style HCL files, rehearse them on a local fork (REVM), and export unsigned EIP-1559 transactions.',
       '',
       `- [Get Started](${BASE_PATH}/guides/getting-started)`,
+      `- [Rustdoc API](${BASE_PATH}/rustdoc/index.html)`,
       `- [CLI Reference](${BASE_PATH}/reference/cli)`,
-      `- [Interactive HTTP API](${BASE_PATH}/api)`,
-      `- [Rust SDK](${BASE_PATH}/guides/rust-sdk)`,
-      `- [Rustdoc API Reference](${BASE_PATH}/rustdoc/index.html)`,
+      `- [HTTP API](${BASE_PATH}/api)`,
+      `- [Rust Crates](${BASE_PATH}/reference/crates)`,
+      `- [llms.txt](${BASE_PATH}/llms.txt)`,
     ].join('\n'),
   DocsFigure: (props: { src?: string; alt?: string; caption?: string }) => {
     const href = buildStaticAssetHref(props?.src ?? '')

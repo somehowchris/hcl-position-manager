@@ -1,34 +1,65 @@
 ---
-title: Deployment & eRPC Quorum
-description: Hardened rootless Docker images, Helm 1.0.0 chart, Kubernetes PodSecurity restricted manifests, Terraform workflow, and 2-of-2 / 2-of-3 eRPC consensus.
+title: Deployment
+description: Container images, a Helm chart, Kubernetes manifests, and Terraform for hpm, with an eRPC proxy that fails closed when RPC upstreams disagree.
 ---
 
-# Deployment & eRPC Quorum (`infra/`)
+# Deployment
 
-HPM ships hardened, digest-pinned container and Kubernetes infrastructure enforcing **RPC-only egress**, **PodSecurity `restricted`**, and **fail-closed multi-upstream eRPC consensus**.
+Deployment files live under `infra/`. Pods run under PodSecurity `restricted`. Chain reads go through an eRPC proxy that fails closed when upstreams disagree.
 
-## Container Images (`infra/docker/`)
+## Container images
 
-- **`infra/docker/Dockerfile.hpm-api`** & **`infra/docker/Dockerfile.web`**: multi-stage builds with immutable `@sha256:` base digests, non-root `UID 65532:65532`, read-only root filesystem, explicit allowlist `.dockerignore`, and container `HEALTHCHECK`.
+`infra/docker/` has multi-stage builds for the API and the web UI. Base images are pinned by `@sha256:` digest.
 
-## eRPC `0.5.0` True Default-Deny & Quorum (`infra/erpc/erpc.yaml`)
+Both images run as the non-root user `65532:65532` and work on a read-only root filesystem. Each includes a container `HEALTHCHECK`.
 
-All 4 eRPC configurations (Docker Compose, static Kubernetes, default Helm, Minikube Helm) are enforced in CI by a recursive-descent `WildcardMatch` validator:
+## eRPC proxy
 
-1. **True Default-Deny (`TM-15`):** `upstreamDefaults.ignoreMethods` MUST include `"*"` alongside forbidden signing/debug/admin namespaces (`eth_sendTransaction`, `eth_sign*`, `personal_*`, `debug_*`, `admin_*`, `anvil_*`, `hardhat_*`), paired with an explicit 21-method literal-only `allowMethods` whitelist (`^[A-Za-z0-9_]+$`).
-2. **Fail-Closed Consensus Quorum:** Every network enforces `maxParticipants >= 2`, `agreementThreshold >= 2`, `disputeBehavior: "returnError"`, and `lowParticipantsBehavior: "returnError"` across all **7 critical state methods** (`eth_getCode`, `eth_getStorageAt`, `eth_getBlockByHash`, `eth_getTransactionReceipt`, `eth_getTransactionCount`, `eth_getLogs`, `eth_call`) and all **4 finalities** (`realtime`, `unfinalized`, `finalized`, `unknown`).
-3. **Anti-Aliasing:** No two upstreams in the same network may alias the same Kubernetes Service host or loopback endpoint. In Minikube smoke mode (`values-minikube.yaml`), two independent single-replica Anvil Deployments (`anvil-smoke-a` and `anvil-smoke-b`) provide genuine 2-of-2 quorum with verified `ErrConsensusDispute` and `ErrConsensusLowParticipants` fail-closed behavior.
+To run the proxy locally:
 
 ```bash
 # Run local eRPC proxy via Docker Compose
 docker compose -f infra/erpc/docker-compose.erpc.yml up -d
 ```
 
-## Kubernetes Helm Chart (`infra/helm/hpm-stack/`) & Static Manifests (`infra/k8s/base/`)
+CI checks `infra/erpc/erpc.yaml` and the Kubernetes and Helm eRPC configs against these rules.
 
-- **Zero Predictable Default Secrets:** `auth.createSecret` defaults to `false` (referencing pre-provisioned `existingSecret: "hpm-session"`); setting `auth.createSecret=true` without an explicit `>= 32`-char token fails Helm template rendering.
-- **Zero Default External Egress:** `erpc.egressAllowedCidrs` defaults to `[]` (no `0.0.0.0/0` TCP-443 egress in default NetworkPolicies).
-- **PodSecurity `restricted`:** `runAsNonRoot: true`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`.
+### Default deny
+
+`upstreamDefaults.ignoreMethods` must include `"*"` and block the signing, debug, and admin namespaces. Only exact method names listed in `allowMethods` reach an upstream.
+
+### Quorum
+
+Every network needs at least two upstreams to agree on state reads such as `eth_call` and `eth_getLogs`, whatever the block's finality. Each network's `failsafe` consensus rule must use these settings:
+
+| Setting | Required value |
+| :--- | :--- |
+| `maxParticipants` | 2 or more |
+| `agreementThreshold` | 2 or more |
+| `disputeBehavior` | `"returnError"` |
+| `lowParticipantsBehavior` | `"returnError"` |
+
+A read returns an error when upstreams disagree or too few respond. Two upstreams in one network may not share a Kubernetes Service host or loopback endpoint.
+
+## Helm chart and manifests
+
+The Helm chart is `infra/helm/hpm-stack/`. Static manifests live in `infra/k8s/base/`.
+
+- **Session Secret**: by default the chart expects an existing Secret named `hpm-session` that holds the token under the key `HPM_SESSION_TOKEN`. To have the chart create it, set `auth.createSecret=true` and `auth.sessionToken`; rendering fails without the token.
+- **Egress**: `erpc.egressAllowedCidrs` defaults to empty, so the default NetworkPolicies allow no external TCP 443 traffic until you add your RPC upstream CIDRs.
+
+To install, create a restricted namespace and the session Secret, then install the chart with your RPC upstream CIDRs:
+
+```bash
+kubectl create namespace hpm
+kubectl label namespace hpm pod-security.kubernetes.io/enforce=restricted
+kubectl -n hpm create secret generic hpm-session \
+  --from-literal=HPM_SESSION_TOKEN="$(openssl rand -hex 32)"
+helm upgrade --install hpm infra/helm/hpm-stack --namespace hpm \
+  --set-json 'erpc.egressAllowedCidrs=["<RPC_UPSTREAM_CIDR>"]'
+```
+
+The chart ships public RPC upstreams. Override `erpc.upstreams` to use your own nodes.
 
 ```bash
 # Validate chart and manifests locally
@@ -36,7 +67,21 @@ helm lint --strict infra/helm/hpm-stack
 helm template hpm infra/helm/hpm-stack -f infra/helm/hpm-stack/values-minikube.yaml | kubeconform -strict -summary
 ```
 
-## Terraform (`infra/terraform/`) & Minikube Smoke (`scripts/minikube-e2e-smoke.sh`)
+## Terraform
 
-- **Terraform:** Requires an explicit validated `kube_context`, generates a CSPRNG session token (or validates a `>= 32`-char supplied token), and follows a strict saved-plan workflow (`terraform plan -out=tfplan && terraform apply tfplan`).
-- **Minikube E2E Smoke:** `scripts/minikube-e2e-smoke.sh` performs a strictly tri-state fail-closed profile lookup (aborting on lookup error, invalid JSON, or pre-existing profile unless `--allow-existing` is passed) and only marks `CREATED_PROFILE=1` after `minikube start` succeeds.
+`infra/terraform/` requires an explicit `kube_context`. It generates a random session token, or checks that a `session_token` you supply has at least 32 characters.
+
+Always apply a saved plan:
+
+```bash
+terraform -chdir=infra/terraform init
+terraform -chdir=infra/terraform plan -var='kube_context=<CONTEXT>' \
+  -var='erpc_egress_allowed_cidrs=["<RPC_UPSTREAM_CIDR>"]' -out=tfplan
+terraform -chdir=infra/terraform apply tfplan
+```
+
+## Minikube smoke test
+
+Run `./scripts/minikube-e2e-smoke.sh` to deploy the full stack to a local Minikube profile, `hpm-e2e` by default. It refuses to reuse an existing profile unless you pass `--allow-existing`, and only deletes profiles it created.
+
+Its values file, `values-minikube.yaml`, runs two independent Anvil nodes so the eRPC quorum is a real 2-of-2.
