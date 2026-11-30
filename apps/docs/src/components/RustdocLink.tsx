@@ -28,13 +28,14 @@ function buildRustdocHref(crate?: string, item?: string): string {
 
 /**
  * Plain anchor link to static Rustdoc HTML (bypasses Waku SPA client router so hard navigation
- * lands cleanly on `/rustdoc/**` with zero hydration mismatch).
+ * lands cleanly on `/rustdoc/**` with zero hydration mismatch), styled exactly like Markdown
+ * links through the `data-v` and `data-v-link` hooks that Vocs' own Markdown links carry.
  */
 export function RustdocLink({ crate, item, children }: RustdocLinkProps) {
   const href = buildRustdocHref(crate, item)
   const label = children ?? (crate ? `${crate} rustdoc` : 'Rustdoc API Reference')
   return (
-    <a href={href} rel="noopener" className="hpm-rustdoc-link">
+    <a href={href} rel="noopener" data-v="" data-v-link="">
       {label}
     </a>
   )
@@ -53,15 +54,30 @@ function buildStaticAssetHref(assetPath: string): string {
 
 /**
  * Plain anchor link for Stage-1/Stage-3 static JSON, schema, and `llms*.txt` assets so Waku's SPA
- * router never hijacks raw downloads and `DOCS_BASE_PATH` is always applied cleanly.
+ * router never hijacks raw downloads and `DOCS_BASE_PATH` is always applied cleanly, styled
+ * exactly like Markdown links through the `data-v` and `data-v-link` hooks that Vocs' own
+ * Markdown links carry.
  */
 export function StaticAssetLink({ path, children }: StaticAssetLinkProps) {
   const href = buildStaticAssetHref(path)
   return (
-    <a href={href} rel="noopener" className="hpm-rustdoc-link">
+    <a href={href} rel="noopener" data-v="" data-v-link="">
       {children ?? path}
     </a>
   )
+}
+
+export interface AddressTableProps {
+  children?: ReactNode
+}
+
+/**
+ * Wrapper xtask puts around each chain's contract table on `/reference/protocols/contracts`, so
+ * `_root.css` can stack the table as records on any column too narrow for its addresses. The
+ * Markdown mirrors keep only the table.
+ */
+export function AddressTable({ children }: AddressTableProps) {
+  return <div className="hpm-address-table">{children}</div>
 }
 
 export interface DocsFigureProps {
@@ -179,6 +195,8 @@ export function LandingHero() {
  * raw Markdown mirrors emit clean standard Markdown links with zero JSX artifacts.
  */
 export const markdown = {
+  AddressTable: (_props: unknown, element: { renderChildren: () => unknown[] }) =>
+    typeof element?.renderChildren === 'function' ? element.renderChildren() : [],
   StatusPill: (props: { label?: string }) => `**[${props?.label ?? ''}]**`,
   DocsDirectory: () =>
     DIRECTORY_ITEMS.map(

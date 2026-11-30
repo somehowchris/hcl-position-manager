@@ -1,6 +1,9 @@
 //! Stage 3 assembler (`cargo xtask docs assemble --base-path <path> --site-origin <origin>`):
+//! 0. Asserts the built-site docs theme contract (`contract.rs`) before anything is copied or
+//!    built, so a failure leaves the Vocs output untouched, then syncs the static public assets
+//!    (`docs/public/{data,schemas,images}`) into `dist/public/`.
 //! 1. Builds clean staged stable `rustdoc` (`0` warnings, `0` broken/private intra-doc links) with
-//!    `--html-in-header apps/docs/rustdoc/header.html` and copies it into `dist/public/rustdoc/` +
+//!    `--html-in-header apps/docs/rustdoc/head.html` and copies it into `dist/public/rustdoc/` +
 //!    generates static `/rustdoc/index.html`.
 //! 2. Copies `dist/public/assets/md/**/*.md` -> root `dist/public/**/*.md` mirrors (asserting 0
 //!    collisions and 0 literal `[!include` directives in rendered Markdown).
@@ -24,13 +27,17 @@ use std::process::Command;
 use serde_json::json;
 
 use super::sha256_hex;
-use crate::heldout::{self, HELD_OUT, HeldOut};
+use crate::heldout::{self, HeldOut};
 
 const DEFAULT_BASE_PATH: &str = "/hcl-position-manager";
 const DEFAULT_SITE_ORIGIN: &str = "https://somehowchris.github.io";
 const MAX_LLMS_TXT_TOKENS: usize = 4_000;
 
-pub(super) fn run(workspace_root: &Path, args: &[String]) -> Result<String, String> {
+pub(super) fn run(
+    workspace_root: &Path,
+    args: &[String],
+    held_out: &[HeldOut],
+) -> Result<String, String> {
     let mut base_path = String::from(DEFAULT_BASE_PATH);
     let mut site_origin = String::from(DEFAULT_SITE_ORIGIN);
     let mut skip_rustdoc = false;
@@ -74,7 +81,19 @@ pub(super) fn run(workspace_root: &Path, args: &[String]) -> Result<String, Stri
 
     let canonical_prefix = format!("{site_origin}{base_path}");
 
-    // 0. Sync static public assets (`docs/public/{data,schemas,images}`) into `dist/public/`.
+    // Theme diagnostics include published paths. Screen Vocs output before those paths can be logged.
+    heldout_free_site(&dist_public, held_out)?;
+
+    // 0a. Built-site theme contract: one `_root` stylesheet, no inline styles, no Ask AI, and every
+    //     hook, element, token and slot the theme relies on still rendered by Vocs. It reads only
+    //     the Vocs output and the installed Vocs package, so it runs before this command changes
+    //     anything.
+    let contract = super::contract::assert_built_site(
+        &dist_public,
+        &workspace_root.join("apps/docs/node_modules/vocs"),
+    )?;
+
+    // 0b. Sync static public assets (`docs/public/{data,schemas,images}`) into `dist/public/`.
     let static_public = workspace_root.join("apps/docs/docs/public");
     if static_public.is_dir() {
         copy_dir_recursive(&static_public, &dist_public)?;
@@ -112,10 +131,10 @@ pub(super) fn run(workspace_root: &Path, args: &[String]) -> Result<String, Stri
         .map_err(|e| format!("failed writing .nojekyll: {e}"))?;
 
     // 6. No held-out benchmark address anywhere in what is published (ADR-010).
-    let published = heldout_free_site(&dist_public, &HELD_OUT)?;
+    let published = heldout_free_site(&dist_public, held_out)?;
 
     Ok(format!(
-        "xtask docs assemble PASS: {} rustdoc crates mounted, {} root .md mirrors (0 collisions), /llms.txt = ~{} tok (<= {}), 4 topic shards + /docs-manifest.json ({} entries) + .nojekyll written, 0 held-out addresses in {} published files",
+        "xtask docs assemble PASS: {} rustdoc crates mounted, {} root .md mirrors (0 collisions), {contract}, /llms.txt = ~{} tok (<= {}), 4 topic shards + /docs-manifest.json ({} entries) + .nojekyll written, 0 held-out addresses in {} published files",
         rustdoc_crates.len(),
         md_mirrors.len(),
         llms_tokens,
@@ -131,7 +150,13 @@ pub(super) fn run(workspace_root: &Path, args: &[String]) -> Result<String, Stri
 /// of files.
 fn heldout_free_site(dist_public: &Path, held_out: &[HeldOut]) -> Result<usize, String> {
     let mut files = Vec::new();
-    collect_all_files(dist_public, &mut files)?;
+    collect_all_files(dist_public, &mut files).map_err(|error| {
+        if heldout::sightings(error.as_bytes(), held_out).is_empty() {
+            error
+        } else {
+            String::from("failed inspecting a redacted published path")
+        }
+    })?;
     files.sort();
     let mut found = Vec::new();
     for path in &files {
@@ -303,14 +328,18 @@ fn build_and_mount_rustdoc(
     }
     crate_idents.sort();
 
-    let index_html = render_rustdoc_index_html(&crate_idents, base_path);
+    let palette = super::theme::load_palette(workspace_root)?;
+    let bar_css = super::theme::rustdoc_bar_css(&palette)?;
+    let index_html = render_rustdoc_index_html(&crate_idents, base_path, &bar_css);
     fs::write(dest_rustdoc.join("index.html"), index_html.as_bytes())
         .map_err(|e| format!("failed writing /rustdoc/index.html: {e}"))?;
 
     Ok(crate_idents)
 }
 
-fn render_rustdoc_index_html(crate_idents: &[String], base_path: &str) -> String {
+/// The static `/rustdoc/index.html`. `bar_css` declares the rustdoc bar colours (generated from
+/// the Glacier Ledger palette), and every colour on the page uses them.
+fn render_rustdoc_index_html(crate_idents: &[String], base_path: &str, bar_css: &str) -> String {
     let mut items = String::new();
     for ident in crate_idents {
         let crate_name = ident.replace('_', "-");
@@ -327,14 +356,14 @@ fn render_rustdoc_index_html(crate_idents: &[String], base_path: &str) -> String
            <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
            <title>HPM Rustdoc — Workspace Crate API Reference</title>\n\
            <style>\n\
-             body {{ font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; margin: 0; background: #faf9f6; color: #16212c; line-height: 1.6; }}\n\
-             @media (prefers-color-scheme: dark) {{ body {{ background: #10161d; color: #ebf1f5; }} a {{ color: #67c2e4; }} .card {{ background: #161f29; border-color: #273545; }} }}\n\
-             header {{ border-bottom: 1px solid #d7dde4; padding: 14px 24px; display: flex; gap: 18px; align-items: center; flex-wrap: wrap; }}\n\
+         {bar_css}\
+             body {{ font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; margin: 0; background: var(--hpm-bar-bg); color: var(--hpm-bar-fg); line-height: 1.6; }}\n\
+             header {{ border-bottom: 1px solid var(--hpm-bar-border); padding: 14px 24px; display: flex; gap: 18px; align-items: center; flex-wrap: wrap; }}\n\
              header a {{ text-decoration: none; font-weight: 600; color: inherit; }}\n\
              main {{ max-width: 920px; margin: 36px auto; padding: 0 24px; }}\n\
              ul {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; list-style: none; padding: 0; }}\n\
-             li {{ border: 1px solid #d7dde4; border-radius: 6px; padding: 12px 14px; background: #ffffff; }}\n\
-             li a {{ text-decoration: none; color: #0c5d78; font-weight: 600; }}\n\
+             li {{ border: 1px solid var(--hpm-bar-border); border-radius: 6px; padding: 12px 14px; }}\n\
+             li a {{ text-decoration: none; color: var(--hpm-bar-accent); font-weight: 600; }}\n\
              li a:hover {{ text-decoration: underline; }}\n\
            </style>\n\
          </head>\n\
@@ -700,12 +729,50 @@ fn collect_all_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 mod tests {
     use std::fmt::Write as _;
 
-    use super::heldout_free_site;
+    use super::{heldout_free_site, render_rustdoc_index_html, run};
+    use crate::docs::theme::hex_colours;
     use crate::heldout::{self, HeldOut, digest_of};
     use crate::scratch::Scratch;
 
+    #[test]
+    fn rustdoc_index_takes_colours_from_the_palette() {
+        let bar_css = "  :root {\n    --hpm-bar-accent: oklch(0.435 0.195 264);\n  }\n";
+        let html = render_rustdoc_index_html(&[String::from("hpm_kernel")], "/base", bar_css);
+        assert!(html.contains(bar_css), "the bar colours are declared first");
+        assert!(
+            html.contains("color: var(--hpm-bar-accent)"),
+            "links use the bar accent"
+        );
+        assert!(!html.contains(".card"), "the dead .card rule is gone");
+        let outside = html.replace(bar_css, "");
+        assert_eq!(
+            hex_colours(&outside),
+            Vec::<&str>::new(),
+            "no hard-coded colour remains outside the bar block"
+        );
+    }
+
     /// A synthetic stand-in; the real held-out addresses never appear in `xtask`.
     const PLANTED: &str = "0x5eedc0de5eedc0de5eedc0de5eedc0de5eedc0de";
+
+    #[test]
+    fn assemble_redacts_published_paths_before_the_theme_gate() {
+        let scratch = Scratch::new("assemble-theme-heldout");
+        let public = "apps/docs/docs/dist/public";
+        scratch.write(&format!("{public}/assets/fixture.txt"), "");
+        scratch.write(&format!("{public}/holders/{PLANTED}.html"), "<p>holder</p>");
+
+        let theme_error = run(scratch.root(), &[], &[]).expect_err("missing theme stylesheet");
+        assert!(theme_error.contains("docs theme contract failed"));
+        assert!(theme_error.contains(PLANTED));
+
+        let error = run(scratch.root(), &[], &held_out()).expect_err("held-out published path");
+        assert!(error.contains(
+            "[redacted published path]: held-out benchmark address HO-T1 in the published path"
+        ));
+        assert!(!error.contains(PLANTED));
+        assert!(!error.contains("docs theme contract failed"));
+    }
 
     #[test]
     fn assemble_fails_on_a_heldout_address_in_built_output() {
