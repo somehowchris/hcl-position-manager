@@ -3,8 +3,10 @@
 //! exports `undefined`); a renamed `showAskAi`, slot, token or `data-v-*` hook simply stops
 //! matching; and a moved attribute or a renamed element un-styles a page without any warning.
 //!
-//! The checks read only the Vocs output (`.html` pages, `assets/*.css`, `assets/*.js` and the
-//! search index), never rustdoc, so `docs assemble` runs them before it changes anything.
+//! The checks read the Vocs output (`.html` pages, `assets/*.css`, `assets/*.js` and the search
+//! index, never rustdoc) and the few files of the installed Vocs package that wire the
+//! `OutlineFooter` slot, which no built file proves. Neither is changed by `docs assemble`, so it
+//! runs them before it changes anything.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -47,6 +49,56 @@ const REPLACED_SHIKI_COLOURS: [&str; 3] = [
 ];
 /// Text of the `OutlineFooter` slot in `docs/pages/_slots.tsx`, which exists only in client JS.
 const OUTLINE_FOOTER_TEXT: &str = "View as Markdown";
+/// Class of that link, styled by `_root.css`.
+const OUTLINE_LINK_CLASS: &str = "hpm-outline-link";
+/// Files of the installed Vocs package that carry the `OutlineFooter` slot from
+/// `docs/pages/_slots.tsx` into the outline, the text each must contain, and what is lost without
+/// it. The `_slots` chunk keeps every export of a `'use client'` module, so the built site alone
+/// cannot show that Vocs still renders the slot.
+const SLOT_WIRING: [(&str, &str, &str); 3] = [
+    (
+        "dist/internal/vite-plugins.js",
+        "Slots.OutlineFooter",
+        "the slots plugin no longer exports `OutlineFooter` from docs/pages/_slots.tsx",
+    ),
+    (
+        "dist/react/Layout.client.js",
+        "footer: OutlineFooter",
+        "the layout no longer hands `OutlineFooter` to the outline",
+    ),
+    (
+        "dist/react/internal/Outline.js",
+        "\"data-v-outline-footer\"",
+        "the outline no longer renders its footer slot",
+    ),
+];
+/// How the minified theme asset writes every `light-dark()` token: as
+/// `var(--lightningcss-light, a) var(--lightningcss-dark, b)`, defining neither variable.
+const LIGHTNING_VAR: &str = "var(--lightningcss-";
+/// Where Vocs' stylesheet switches those variables (the context that opens the rule, then the
+/// declaration its body must hold) and the scheme choice each one serves.
+const LIGHTNING_TOGGLES: [(&str, &str, &str); 4] = [
+    (
+        ":root{",
+        "--lightningcss-light:initial",
+        "the light default",
+    ),
+    (
+        "(prefers-color-scheme:dark){",
+        "--lightningcss-dark:initial",
+        "a dark OS under the System theme",
+    ),
+    (
+        "[data-vocs-theme=light]{",
+        "--lightningcss-light:initial",
+        "the Light theme choice",
+    ),
+    (
+        "[data-vocs-theme=dark]{",
+        "--lightningcss-dark:initial",
+        "the Dark theme choice",
+    ),
+];
 /// Document ids of the `OpenAPI` override pages; `searchPriority: 0` keeps them out of search.
 const OVERRIDE_SEARCH_ID: &str = "/pages/api/";
 
@@ -63,15 +115,15 @@ struct Bundle {
     vocs_css: String,
     /// The [`CLIENT_ONLY_HOOKS`] that some `assets/*.js` chunk renders.
     client_hooks: BTreeSet<&'static str>,
-    /// Whether some `assets/_slots-*.js` chunk renders [`OUTLINE_FOOTER_TEXT`].
-    outline_footer: bool,
+    /// Every `assets/_slots-*.js` chunk (the client half of `docs/pages/_slots.tsx`), concatenated.
+    slots_js: String,
     /// Each `assets/search-index-*.json`: its file name and contents.
     search_indexes: Vec<(String, String)>,
 }
 
-/// Checks every built page, the theme asset and the Vocs bundle; returns a summary for the PASS
-/// line.
-pub(super) fn assert_built_site(dist_public: &Path) -> Result<String, String> {
+/// Checks every built page, the theme asset, the Vocs bundle and the slot wiring of the Vocs
+/// package installed at `vocs_package`; returns a summary for the PASS line.
+pub(super) fn assert_built_site(dist_public: &Path, vocs_package: &Path) -> Result<String, String> {
     let mut pages = Vec::new();
     collect_pages(dist_public, dist_public, &mut pages)?;
     if pages.is_empty() {
@@ -90,6 +142,15 @@ pub(super) fn assert_built_site(dist_public: &Path) -> Result<String, String> {
     }
     violations.extend(spec_prose_violations(&pages));
     violations.extend(bundle_violations(&bundle));
+    violations.extend(slot_wiring_violations(|rel| {
+        let path = vocs_package.join(rel);
+        fs::read_to_string(&path).map_err(|e| {
+            format!(
+                "cannot read {}: {e} (run `npm --prefix apps/docs ci`)",
+                path.display()
+            )
+        })
+    }));
     match single_asset(&assets) {
         Ok(Some(asset)) => match fs::read_to_string(dist_public.join(asset)) {
             Ok(css) => violations.extend(theme_asset_violations(asset, &css, &pages, &bundle)),
@@ -191,8 +252,10 @@ fn load_bundle(assets_dir: &Path) -> Result<Bundle, String> {
                         .copied()
                         .filter(|hook| text.contains(&format!("\"{hook}\""))),
                 );
-                bundle.outline_footer |=
-                    name.starts_with("_slots-") && text.contains(OUTLINE_FOOTER_TEXT);
+                if name.starts_with("_slots-") {
+                    bundle.slots_js.push_str(&text);
+                    bundle.slots_js.push('\n');
+                }
             }
             AssetKind::SearchIndex => bundle.search_indexes.push((name, text)),
             AssetKind::Other => {}
@@ -294,13 +357,18 @@ fn spec_prose_violations(pages: &[BuiltPage]) -> Vec<String> {
     violations
 }
 
-/// The Vocs bundle's own checks: the D2-b slot and the search index.
+/// The Vocs bundle's own checks: the D2-b slot component and the search index.
 fn bundle_violations(bundle: &Bundle) -> Vec<String> {
     let mut violations = Vec::new();
-    if !bundle.outline_footer {
-        violations.push(format!(
-            "no `assets/_slots-*.js` renders \"{OUTLINE_FOOTER_TEXT}\": the `OutlineFooter` slot in docs/pages/_slots.tsx is gone (Vocs reads slots by name and only warns)"
-        ));
+    for (needle, what) in [
+        (OUTLINE_FOOTER_TEXT, "its text"),
+        (OUTLINE_LINK_CLASS, "the class `_root.css` styles"),
+    ] {
+        if !bundle.slots_js.contains(needle) {
+            violations.push(format!(
+                "no `assets/_slots-*.js` chunk contains \"{needle}\" ({what}): the `OutlineFooter` link in docs/pages/_slots.tsx is gone or changed"
+            ));
+        }
     }
     if bundle.search_indexes.is_empty() {
         violations.push(String::from(
@@ -317,6 +385,44 @@ fn bundle_violations(bundle: &Bundle) -> Vec<String> {
     violations
 }
 
+/// Every [`SLOT_WIRING`] file of the Vocs package that lacks its text; `read` returns a file's
+/// contents by its path relative to the package, or the reason it cannot.
+fn slot_wiring_violations(read: impl Fn(&str) -> Result<String, String>) -> Vec<String> {
+    SLOT_WIRING
+        .iter()
+        .filter_map(|(rel, needle, what)| match read(rel) {
+            Ok(text) if text.contains(needle) => None,
+            Ok(_) => Some(format!(
+                "vocs/{rel} lacks `{needle}`: {what}, so \"{OUTLINE_FOOTER_TEXT}\" silently disappears (re-check the OutlineFooter slot after a Vocs upgrade)"
+            )),
+            Err(e) => Some(format!("vocs/{rel}: {e}")),
+        })
+        .collect()
+}
+
+/// When the theme asset compiles `light-dark()` to Lightning CSS switches, every
+/// [`LIGHTNING_TOGGLES`] entry that Vocs' stylesheets no longer provide.
+fn lightning_toggle_violations(css: &str, vocs_css: &str) -> Vec<String> {
+    if !css.contains(LIGHTNING_VAR) {
+        return Vec::new();
+    }
+    LIGHTNING_TOGGLES
+        .iter()
+        .filter(|(context, declaration, _)| {
+            !vocs_css.match_indices(context).any(|(idx, _)| {
+                let rule = vocs_css.get(idx..).unwrap_or("");
+                rule.get(..rule.find('}').unwrap_or(rule.len()))
+                    .is_some_and(|body| body.contains(declaration))
+            })
+        })
+        .map(|(context, declaration, what)| {
+            format!(
+                "Vocs' stylesheets no longer set `{declaration}` in a `{context}…}}` rule ({what}): every Glacier Ledger token compiles to `{LIGHTNING_VAR}light|dark, …)` and would resolve to nothing (renamed by Vocs or Lightning CSS?)"
+            )
+        })
+        .collect()
+}
+
 /// The built theme asset checked against itself, the pages and Vocs' own stylesheets.
 fn theme_asset_violations(
     asset: &str,
@@ -331,6 +437,12 @@ fn theme_asset_violations(
     violations.extend(missing_hooks(css, pages, &bundle.client_hooks));
     violations.extend(missing_elements(css, pages));
     violations.extend(unconsumed_vocs_tokens(css, &bundle.vocs_css));
+    violations.extend(lightning_toggle_violations(css, &bundle.vocs_css));
+    if !css.contains(&format!(".{OUTLINE_LINK_CLASS}{{")) {
+        violations.push(format!(
+            "{asset}: no `.{OUTLINE_LINK_CLASS}` rule, so the \"{OUTLINE_FOOTER_TEXT}\" link in docs/pages/_slots.tsx is unstyled"
+        ));
+    }
     for (needle, why) in VOCS_CSS_NEEDLES {
         if !bundle.vocs_css.contains(needle) {
             violations.push(format!(
@@ -536,10 +648,17 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        BuiltPage, Bundle, attribute_names, bundle_violations, missing_elements, missing_hooks,
-        page_violations, root_css_violations, root_stylesheet_hrefs, single_asset,
-        spec_prose_violations, tag_compounds, theme_asset_violations, unconsumed_vocs_tokens,
+        BuiltPage, Bundle, attribute_names, bundle_violations, lightning_toggle_violations,
+        missing_elements, missing_hooks, page_violations, root_css_violations,
+        root_stylesheet_hrefs, single_asset, slot_wiring_violations, spec_prose_violations,
+        tag_compounds, theme_asset_violations, unconsumed_vocs_tokens,
     };
+
+    /// The four Lightning CSS switches as Vocs 2.14.1 minifies them.
+    const VOCS_TOGGLES: &str = ":root{color:var(--vocs-text-color-primary);--lightningcss-light:initial;--lightningcss-dark: ;color-scheme:light dark}\
+        @media (prefers-color-scheme:dark){:root{--lightningcss-light: ;--lightningcss-dark:initial}}\
+        :root[data-vocs-theme=light]{--lightningcss-light:initial;--lightningcss-dark: ;color-scheme:light}\
+        :root[data-vocs-theme=dark]{--lightningcss-light: ;--lightningcss-dark:initial;color-scheme:dark}";
 
     const HEAD: &str = "<head><link rel=\"preload\" href=\"/base/assets/_root-a1.css\" as=\"style\"/>\
         <link rel=\"stylesheet\" href=\"/base/assets/index-b2.css\"/>\
@@ -556,7 +675,7 @@ mod tests {
         Bundle {
             vocs_css: vocs_css.to_owned(),
             client_hooks: BTreeSet::new(),
-            outline_footer: true,
+            slots_js: String::from("children:\"View as Markdown\",className:\"hpm-outline-link\""),
             search_indexes: vec![(String::from("search-index-1.json"), String::from("{}"))],
         }
     }
@@ -800,7 +919,7 @@ mod tests {
 
     #[test]
     fn theme_asset_needs_vocs_link_hook_and_md_breakpoint() {
-        let css = ":root{--gl-glacier:x;--gl-cta-bg:var(--gl-glacier)}";
+        let css = ":root{--gl-glacier:x;--gl-cta-bg:var(--gl-glacier)}.hpm-outline-link{color:x}";
         let pages = [page("<p>x</p>")];
         assert!(
             theme_asset_violations(
@@ -828,7 +947,7 @@ mod tests {
             "a sound bundle passes"
         );
         let mut broken = bundle("");
-        broken.outline_footer = false;
+        broken.slots_js = String::from("children:\"View as Markdown\",className:\"x\"");
         broken.search_indexes = vec![(
             String::from("search-index-1.json"),
             String::from("{\"id\":\"/repo/apps/docs/docs/pages/api/strategy.mdx#x\"}"),
@@ -836,13 +955,101 @@ mod tests {
         let violations = bundle_violations(&broken);
         assert_eq!(violations.len(), 2, "{violations:?}");
         assert!(
-            violations.iter().any(|v| v.contains("OutlineFooter"))
+            violations
+                .iter()
+                .any(|v| v.contains("OutlineFooter") && v.contains("hpm-outline-link"))
                 && violations.iter().any(|v| v.contains("searchPriority: 0")),
-            "{violations:?}"
+            "a renamed link class and an indexed override page: {violations:?}"
+        );
+        broken.slots_js.clear();
+        assert_eq!(
+            bundle_violations(&broken).len(),
+            3,
+            "no slot chunk: its text and its class are both missing"
         );
         let mut none = bundle("");
         none.search_indexes.clear();
         assert_eq!(bundle_violations(&none).len(), 1, "no search index");
+    }
+
+    #[test]
+    fn slot_wiring_must_survive_in_the_vocs_package() {
+        let wired = |rel: &str| -> Result<String, String> {
+            Ok(match rel {
+                "dist/internal/vite-plugins.js" => {
+                    String::from("export const OutlineFooter = Slots.OutlineFooter ?? undefined")
+                }
+                "dist/react/Layout.client.js" => {
+                    String::from("_jsx(Outline.Outline, { footer: OutlineFooter })")
+                }
+                _ => String::from("Footer && _jsx(\"div\", { \"data-v-outline-footer\": true })"),
+            })
+        };
+        assert!(
+            slot_wiring_violations(wired).is_empty(),
+            "the Vocs 2.14.1 wiring passes"
+        );
+        let renamed = |rel: &str| -> Result<String, String> {
+            wired(rel).map(|text| text.replace("Slots.OutlineFooter", "Slots.OutlineAside"))
+        };
+        let violations = slot_wiring_violations(renamed);
+        assert!(
+            violations.len() == 1
+                && violations.first().is_some_and(
+                    |v| v.contains("vite-plugins.js") && v.contains("View as Markdown")
+                ),
+            "a renamed slot export is reported: {violations:?}"
+        );
+        let missing = |_: &str| -> Result<String, String> { Err(String::from("no such file")) };
+        assert_eq!(
+            slot_wiring_violations(missing).len(),
+            3,
+            "an uninstalled package is reported per file"
+        );
+    }
+
+    #[test]
+    fn light_dark_tokens_need_vocs_lightning_toggles() {
+        let theme = ":root{--gl-ink:var(--lightningcss-light,oklch(19% .016 262))var(--lightningcss-dark,oklch(96.2% .01 84))}";
+        assert!(
+            lightning_toggle_violations(theme, VOCS_TOGGLES).is_empty(),
+            "the Vocs 2.14.1 switches pass"
+        );
+        let renamed = VOCS_TOGGLES.replace("lightningcss-", "lcss-");
+        let violations = lightning_toggle_violations(theme, &renamed);
+        assert_eq!(violations.len(), 4, "{violations:?}");
+        let no_media =
+            VOCS_TOGGLES.replace("(prefers-color-scheme:dark)", "(prefers-contrast:more)");
+        let violations = lightning_toggle_violations(theme, &no_media);
+        assert!(
+            violations.len() == 1
+                && violations
+                    .first()
+                    .is_some_and(|v| v.contains("System theme")),
+            "each scheme choice is checked on its own: {violations:?}"
+        );
+        assert!(
+            lightning_toggle_violations(":root{--gl-ink:light-dark(#000,#fff)}", "").is_empty(),
+            "native light-dark() needs no switch"
+        );
+    }
+
+    #[test]
+    fn theme_asset_must_style_the_outline_link() {
+        let vocs = format!("[data-v-link]{{}}@media not all and (width>=748px){{}}{VOCS_TOGGLES}");
+        let violations = theme_asset_violations(
+            "assets/_root-a.css",
+            ":root{--gl-glacier:x;--gl-cta-bg:var(--gl-glacier)}.hpm-outline-links{color:x}",
+            &[page("<p>x</p>")],
+            &bundle(&vocs),
+        );
+        assert!(
+            violations.len() == 1
+                && violations
+                    .first()
+                    .is_some_and(|v| v.contains("`.hpm-outline-link` rule")),
+            "{violations:?}"
+        );
     }
 
     #[test]
