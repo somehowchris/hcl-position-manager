@@ -335,6 +335,7 @@ pub(super) fn assert_built_site(dist_public: &Path, vocs_package: &Path) -> Resu
         );
     }
     violations.extend(markdown_twin_violations(&parsed));
+    violations.extend(markdown_jsx_violations(dist_public)?);
     let vocs_css = VocsCss::new(&bundle, &linked_names);
     violations.extend(
         bundle
@@ -671,6 +672,66 @@ fn search_index_violations(name: &str, index: &str) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// What a component left in a Markdown twin when it has no Markdown renderer: its JSX attributes.
+const JSX_IN_MARKDOWN: &str = "className=";
+
+/// The violation for one Markdown twin or `llms*.txt` file that still carries JSX.
+fn jsx_leak(rel: &str, text: &str) -> Option<String> {
+    text.contains(JSX_IN_MARKDOWN).then(|| {
+        format!(
+            "{rel}: carries JSX (`{JSX_IN_MARKDOWN}`); give the component a renderer in the `markdown` export of apps/docs/src/components/RustdocLink.tsx, so agents read Markdown"
+        )
+    })
+}
+
+/// Every Markdown twin under `assets/md` and every top-level `llms*.txt` that carries JSX.
+fn markdown_jsx_violations(dist_public: &Path) -> Result<Vec<String>, String> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut dirs = vec![dist_public.join("assets").join("md")];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.map_err(|e| format!("dir entry error: {e}"))?.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "md") {
+                files.push(path);
+            }
+        }
+    }
+    let entries = fs::read_dir(dist_public)
+        .map_err(|e| format!("read_dir {}: {e}", dist_public.display()))?;
+    for entry in entries {
+        let path = entry.map_err(|e| format!("dir entry error: {e}"))?.path();
+        let llms = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with("llms"));
+        if llms
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+        {
+            files.push(path);
+        }
+    }
+    files.sort();
+    let mut violations = Vec::new();
+    for path in files {
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+        let rel = path
+            .strip_prefix(dist_public)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        violations.extend(jsx_leak(&rel, &text));
+    }
+    Ok(violations)
 }
 
 /// Every page with a source page must link its Markdown twin as `{route}.md` (`/index.md` for
@@ -1554,7 +1615,7 @@ mod tests {
         AUDITED_VOCS_IMPORTANT, AssetKind, BuiltPage, Bundle, Compound, CssStep, ParsedPage,
         TagAttributes, VocsCss, asset_kind, attribute_names, bundle_violations, compounds,
         css_steps, element_name, elements, fingerprint_diff, important_declarations,
-        is_override_document, lightning_toggle_violations, markdown_twin_violations,
+        is_override_document, jsx_leak, lightning_toggle_violations, markdown_twin_violations,
         missing_elements, missing_hooks, page_violations, parse_compound, required_structure,
         root_css_violations, root_stylesheet_hrefs, search_index_violations, selectors,
         sheet_cascade_violations, shiki_replacement_violations, single_asset,
@@ -2311,6 +2372,26 @@ mod tests {
             search_index_violations("s.json", "{}").len(),
             1,
             "an index without document ids fails closed"
+        );
+    }
+
+    #[test]
+    fn markdown_twins_carry_no_jsx() {
+        assert_eq!(
+            jsx_leak(
+                "assets/md/x.md",
+                "| `units` | `<AssetId>` |\n<FILE> and <b>bold</b>"
+            ),
+            None,
+            "angle brackets in text and plain HTML pass"
+        );
+        assert!(
+            jsx_leak(
+                "llms-full.txt",
+                "<div className=\"hpm-address-table\">\n  | a |"
+            )
+            .is_some_and(|v| v.contains("llms-full.txt") && v.contains("RustdocLink.tsx")),
+            "a component without a Markdown renderer is reported"
         );
     }
 
