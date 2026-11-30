@@ -85,6 +85,18 @@ pub enum AccountingError {
     /// booked twice.
     #[error("duplicate ledger entry id: {0}")]
     DuplicateEntryId(String),
+    /// A lot id is already used for this `(position, asset)`: a replayed acquisition (such as a
+    /// claim lot `txhash:logIndex` recorded twice) or a transferred lot whose derived id is taken.
+    /// The lot is refused, never booked twice.
+    #[error("duplicate lot id `{lot_id}` for position {position_id} ({asset})")]
+    DuplicateLotId {
+        /// Position that already holds the lot id.
+        position_id: PositionId,
+        /// Asset of the lot.
+        asset: AssetId,
+        /// Refused lot id.
+        lot_id: String,
+    },
     /// An internal transfer named the same position as source and destination.
     #[error("internal transfer from position {0} to itself")]
     SelfTransfer(PositionId),
