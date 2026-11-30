@@ -1,0 +1,35 @@
+# Per-crate allocation budget for `cargo run --locked -p xtask -- alloc-budget --fail-on-regression`
+# (design DD-47; replaces the single workspace cap of 350).
+#
+# `max_clones` caps a crate's non-test clone-family calls: `.clone()`, `.cloned()`, `.clone_from()`
+# and their UFCS forms, with `Arc`/`Rc`/`Bytes` refcount bumps exempt (see xtask/src/alloc_budget.rs).
+# Every directory under crates/ and bins/ with a src/ needs an entry, and every entry needs a crate.
+#
+# Raising a ceiling is a line in the PR description: the crate, the delta and the reason.
+#
+# Baseline: the counts on feat/ds-0-spec at e8e0c1c (equal to main at 6002a32), 304 clones in all.
+# A crate the declarative desired-state change does not grow has a ceiling equal to its count. The
+# eight crates it grows get the headroom stated next to them, sized for DS-1; later phases raise
+# their ceilings in their own PRs.
+
+[crates]
+hpm-accounting   = { max_clones = 46 }
+hpm-api          = { max_clones = 0 }
+hpm-bridge       = { max_clones = 11 }
+hpm-cli          = { max_clones = 1 }
+hpm-domain       = { max_clones = 1 }
+hpm-exec         = { max_clones = 16 }  # 6 + 10: executable gate, per-executable submit, keystores (PR-24)
+hpm-execution-ir = { max_clones = 15 }  # 5 + 10: the `model` module tree and the guard artifact (PR-06, PR-13)
+hpm-flow         = { max_clones = 53 }  # 28 + 25: typed diff, intents, arena and rounds (PR-21, PR-22)
+hpm-fork-proofs  = { max_clones = 0 }
+hpm-hcl          = { max_clones = 76 }  # 46 + 30: grammar v2, provider library, recipe IR, sessions (PR-14 to PR-18)
+hpm-indexer      = { max_clones = 20 }
+hpm-kernel       = { max_clones = 0 }
+hpm-lowering     = { max_clones = 35 }  # 20 + 15: lowering for EOA holders (PR-23)
+hpm-pool-state   = { max_clones = 20 }
+hpm-protocols    = { max_clones = 0 }
+hpm-registry     = { max_clones = 16 }
+hpm-routing      = { max_clones = 32 }  # 22 + 10: routing core (PR-35)
+hpm-rpc          = { max_clones = 14 }
+hpm-runtime      = { max_clones = 25 }  # 0 + 25: observation executor, state store, plan and apply (PR-19, PR-20, PR-27, PR-28)
+hpm-sim          = { max_clones = 63 }  # 48 + 15: simulator sequences and gates (PR-25, PR-26)
