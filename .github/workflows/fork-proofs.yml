@@ -85,10 +85,11 @@ jobs:
             echo "example 04 is absent; nothing to mask"
             exit 0
           fi
-          # Every spelling a log may print: as written, lowercase, EIP-55 (alloy's `Address`
-          # Display and Debug), each with and without `0x`. The runner masks case-sensitively.
+          # Every spelling a log may print: as written, lowercase (`{:x}`), uppercase digits
+          # (`{:X}`, `{:#X}`), EIP-55 (alloy's `Address` Display and Debug), each with and
+          # without `0x`. The runner masks case-sensitively.
           mask() {
-            local value=$1 lower=${1,,} cs
+            local value=$1 lower=${1,,} hex cs
             echo "::add-mask::${value}"
             echo "::add-mask::${lower}"
             case $lower in
@@ -96,6 +97,9 @@ jobs:
                 echo "::add-mask::${value:2}"
                 echo "::add-mask::${lower:2}"
                 if [[ $lower =~ ^0x[0-9a-f]{40}$ ]]; then
+                  hex=${lower:2}
+                  echo "::add-mask::0x${hex^^}"
+                  echo "::add-mask::${hex^^}"
                   cs=$(cast to-check-sum-address "$value")
                   echo "::add-mask::${cs}"
                   echo "::add-mask::${cs:2}"
