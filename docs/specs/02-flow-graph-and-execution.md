@@ -156,6 +156,8 @@ Lifecycle table (exhaustive `match` over `(desired, binding, present, pending, c
 | no | managed | no | no | any | `StateOnly(Forget)` |
 | no | none or unmanaged | any | no | any | nothing |
 
+A `Create` whose desired attribute is observed `Unavailable(CodePin)` (a named pool's failed pin) is `Blocked(E6101)` instead, so a stake is never created while its allocation cannot be written (design revision 5.1 review).
+
 Per-attribute rules (`attr.rs`, pure; tolerance math in `hpm_kernel::policy_math`):
 - Identity mismatch → `Replace` (destroy, then create, in one round when the destroy's yields are enforced credits, else across rounds).
 - Quantity, `accrual = none`: `deviation_exceeds(observed, target, tolerance_bps, min_change)` → `Increase(target − observed)` or `Decrease(observed − target)`.
@@ -164,7 +166,9 @@ Per-attribute rules (`attr.rs`, pure; tolerance math in `hpm_kernel::policy_math
 - Exact: inequality → `Update(attr)`.
 - Term: `CustomDrift.blocked` → `Blocked(E6103, reason)`; `due` → `Update(attr)`.
 - `role = policy` attributes are skipped; the policy owns them.
-- An attribute observed `Unavailable` blocks its own transitions, `Blocked(E6101)` for `CodePin` (a named pool whose code differs from its pin), else `Blocked(E6001)`, and every action whose `followed_by` names it, such as an `aero.stake` `update "term"` or a policy `increase` (whose bucket then carries with the same code); the resource's other attributes are diffed as usual (design revision 5.1).
+- An attribute observed `Unavailable` blocks its own transitions, `Blocked(E6101)` for `CodePin` (a named pool whose code differs from its pin), else `Blocked(E6001)`, and every action whose `followed_by` names it, such as an `aero.stake` `update "term"` or a policy `increase` (whose bucket then carries with the same code); the resource's other attributes are diffed as usual (design revision 5.1). A failed precondition of the appended update (`E6103`, a gauge that is not live) blocks the action the same way.
+
+**Harvests.** A source's harvest runs only when the diff has no blocked entry for it other than `E6103`; the plan passes the other blocked sources to the policy step as `blocked_harvests`, so they never count toward `n_due` (design revision 5.1 review).
 
 **Inventory.** Funding comes from inventory, not raw idle balance. Inventory is keyed by chain, account and asset: `free = observed − reserved − held − earmarked`, computed per key with checked math (`Free::Available`, `Free::Overcommitted { deficit }` or `Free::Unavailable`; one bad key never fails the whole inventory). `reserved` is the account's declared `reserves` and `gas_reserve` (defaults: Base `0.002` ETH, Ethereum `0.02` ETH). Holds are `InFlight` (a transaction not yet included at or below the observed block) and `ActiveRun` (the spend ceilings of an approved run's executables without a pending record, keyed by run id). `earmarked` is the remaining amount of `Unsettled` and `Spendable` earmarks. An overcommitted key blocks only the intents that need it (`E6105`), and an unavailable one only those intents (`E6001`).
 

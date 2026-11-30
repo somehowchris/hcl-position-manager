@@ -97,11 +97,11 @@ The `aero` provider SHALL publish the pools a strategy may allocate to by name a
 - **THEN** the stake's allocation update is blocked with `E6101`
 
 ### Requirement: A named pool's pin gates every allocation request
-A named pool's pin SHALL include the implementation it clones, read at the same block. A failed pin SHALL block every request that writes the stake's allocation: the allocation update, and the increase and term extension whose follow-up would re-apply it; the policy bucket that would fund the increase SHALL carry.
+A named pool's pin SHALL include the implementation it clones, read at the same block. A failed pin SHALL block every request that writes the stake's allocation: the allocation update, and the increase and term extension whose follow-up would re-apply it, and a create of the stake; the policy bucket that would fund the increase SHALL carry, and the stake's harvest SHALL be blocked too, as for every blocked entry of a source other than `E6103`.
 
 #### Scenario: Pin fails while a compounding increase is due
 - **WHEN** a stake's policy bucket would increase it and one of its named pools fails its pin at the plan block
-- **THEN** the allocation update, the increase and the term extension are blocked with `E6101`, the bucket carries, and the stake's other attributes are planned as usual
+- **THEN** the allocation update, the increase and the term extension are blocked with `E6101`, the bucket carries, and the stake's harvest is blocked with `E6101`, so its revenue stays unclaimed until the pin matches again
 
 ### Requirement: Pool names follow their tokens
 A pool name SHALL be the lowercased `symbol()` of the pool's two tokens, in either order, joined by `_`. When the provider publishes more than one pool of a pair, every pool of that pair SHALL carry the suffix `_<tickSpacing()>`, introduced in a major provider version so an old bare name fails with `E2101`. The pin task SHALL check every name against those reads at the pin block.

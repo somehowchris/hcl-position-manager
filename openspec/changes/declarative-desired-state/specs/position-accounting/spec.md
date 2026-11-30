@@ -41,11 +41,21 @@ Moving proceeds from one managed position into another, such as compounding into
 - **THEN** the reward basis moves into the stake position
 
 ### Requirement: Transfers keep lot lineage
-Every acquisition SHALL get a sequence number, and every lot and every slice a transfer moves SHALL keep its acquisition's sequence, time and original quantity. A position SHALL relieve its lots by acquisition time, then sequence, and SHALL hold one lot per acquisition: a slice that returns to a position still holding the rest of its lot SHALL rejoin it. A transfer that changes the asset SHALL open a new acquisition of the destination asset and SHALL realise no PnL.
+Every acquisition SHALL get a sequence number, and every lot and every slice a transfer moves SHALL keep its acquisition's sequence, time and original quantity. A position SHALL relieve its lots by acquisition time, then sequence, and SHALL hold one lot per acquisition: a slice SHALL rejoin the destination's open lot of its acquisition if there is one, and SHALL otherwise open a lot named `<transfer_id>/<source lot id>`, also when it returns to a position its lot left entirely.
+
+#### Scenario: Partial transfer opens a derived lot
+- **WHEN** transfer `t1` moves 2 of the 5 units of lot `x` from position `a` to position `b`, which holds nothing of that acquisition
+- **THEN** `b` holds a lot `t1/x` of 2 units with `x`'s acquisition time and sequence, `a` keeps `x` with 3 units, and the destination lot is found by its acquisition sequence
+
+### Requirement: Round trips keep later relief
+Under FIFO and specific identification, a round trip of transfers that brings back every slice it moved SHALL leave every later relief unchanged when the positions it passes through held no other slice of the acquisitions it moves.
 
 #### Scenario: Round trip under FIFO
-- **WHEN** half of a lot moves from one managed position to another and back
+- **WHEN** half of a lot moves from one managed position to another that holds nothing of that acquisition, and back
 - **THEN** the half rejoins its lot, which keeps its acquisition time and place in the relief order, and no later relief changes
+
+### Requirement: An asset-changing transfer opens an acquisition
+A transfer that changes the asset SHALL open a new acquisition of the destination asset, carrying the relieved basis, and SHALL realise no PnL.
 
 #### Scenario: Vault deposit changes the asset
 - **WHEN** earmarked revenue with 10 USDC of basis is deposited for 9.5 vault shares
