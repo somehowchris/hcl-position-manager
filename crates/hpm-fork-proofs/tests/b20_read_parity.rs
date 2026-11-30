@@ -59,6 +59,7 @@ use hpm_sim::{
     BaseL1FeeConfig, ChainSimulator, ErpcForkDb, PostConditionEnforcement, RegistryEnforcement,
     SimBackendDb, SimulationBlockMode, SimulationRequest, Simulator,
 };
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use url::Url;
 
@@ -195,8 +196,6 @@ enum Refusal {
     Unusable(io::ErrorKind),
     /// The private copy cannot be written or run.
     Staging(io::ErrorKind),
-    /// Neither `sha256sum` nor `shasum` could hash the copy.
-    NoDigest,
     /// The copy's SHA-256 differs from the pinned digest.
     Checksum { expected: B256, found: B256 },
     /// `anvil --version` failed or printed no version and commit.
@@ -251,30 +250,14 @@ fn qualify_anvil(bin_dir: &Path, expected: B256) -> Result<CheckedAnvil, Refusal
     Ok(CheckedAnvil { _dir: dir, path })
 }
 
-/// The SHA-256 of `path`, fed to `sha256sum` (else `shasum -a 256`) on standard input.
+/// The SHA-256 of the file at `path`, computed in this process (as PR-05's `pins.rs` does), so
+/// no program on `PATH` vouches for the bytes.
 fn sha256_file(path: &Path) -> Result<B256, Refusal> {
-    let tools: [(&str, &[&str]); 2] = [("sha256sum", &[]), ("shasum", &["-a", "256"])];
-    for (tool, args) in tools {
-        let file = File::open(path).map_err(|e| Refusal::Unusable(e.kind()))?;
-        match Command::new(tool)
-            .args(args)
-            .stdin(file)
-            .stderr(Stdio::null())
-            .output()
-        {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Ok(out) if out.status.success() => {
-                return std::str::from_utf8(&out.stdout)
-                    .ok()
-                    .and_then(|text| text.split_whitespace().next())
-                    .filter(|hex| hex.len() == 64)
-                    .and_then(|hex| hex.parse().ok())
-                    .ok_or(Refusal::NoDigest);
-            }
-            Ok(_) | Err(_) => return Err(Refusal::NoDigest),
-        }
-    }
-    Err(Refusal::NoDigest)
+    let mut file = File::open(path).map_err(|e| Refusal::Unusable(e.kind()))?;
+    let mut hasher = Sha256::new();
+    io::copy(&mut file, &mut hasher).map_err(|e| Refusal::Unusable(e.kind()))?;
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok(B256::from(digest))
 }
 
 /// What `binary --version` prints, retrying while a concurrently forked child still holds the
