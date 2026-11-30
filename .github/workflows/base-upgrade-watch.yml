@@ -14,7 +14,7 @@ name: Base Upgrade Watch
 
 on:
   schedule:
-    - cron: "41 5 * * 1"
+    - cron: "41 5 * * *"   # daily (owner decision O3): Base has scheduled upgrades with 7 days' notice
   workflow_dispatch:
     inputs:
       release:
@@ -125,7 +125,7 @@ jobs:
 
           body="$work/body.md"
           {
-            echo "The weekly \`base-upgrade-watch\` found that Base mainnet's upgrade schedule or chain config (every \`MAINNET\` field, and the functions that map it onto the upgrade ladder) in \`${UPSTREAM}\` \`${release}\` differs from the one at the commit hpm pins: \`${PINNED}\` (\`BASE_NODE_COMMIT\` in \`scripts/base-anvil/install.sh\`)."
+            echo "The daily \`base-upgrade-watch\` found that Base mainnet's upgrade schedule or chain config (every \`MAINNET\` field, and the functions that map it onto the upgrade ladder) in \`${UPSTREAM}\` \`${release}\` differs from the one at the commit hpm pins: \`${PINNED}\` (\`BASE_NODE_COMMIT\` in \`scripts/base-anvil/install.sh\`)."
             echo
             echo "\`BaseSpecId::from_timestamp\` cannot return an upgrade that the pinned commit leaves unscheduled, so blocks after a new activation are simulated under the previous rules (design §5.9). To fix it: re-pin \`base-common-{evm,chains}\` in \`Cargo.toml\` and base-anvil together (\`cargo run --locked -p xtask -- check-base-rev\`), whitelist the new upgrade in \`crates/hpm-sim/src/chain_rules.rs\` once \`hpm-sim\` supports it, re-attest the L1 schedule there, then rerun the B20 parity fork proofs."
             echo
