@@ -5,7 +5,8 @@
 - **Owner**: `@ui-ux-architect`
 - **Aligned With**: `01-hcl-language.md`, `02-flow-graph-and-execution.md`, `03-revm-and-fork-verification.md`, `04-position-accounting.md`, `05-protocols-and-contracts.md`, `06-convex-routing-and-indexing.md`, `07-cross-chain-bridging.md`, `08-erpc-and-data-layer.md`, `10-ui-ux-design-system.md`, `11-ux-validation-framework.md`
 - **Canonical Crates & Packages**: `crates/hpm-domain`, `crates/hpm-api`, `bins/hpm-cli`, `packages/api-client`
-- **Schema Version**: `1.0.0`
+- **Schema Version**: `1.0.0` for API DTOs and schema-1.x plans; schema-2.0.0 strategies are planned and applied by the CLI (`hpm.plan/2` artefacts); API v2 DTOs follow in DS-6.
+- **Amended**: 2026-11-30 by decision D2 and [ADR-029](../adr/029-accounts-enforcement-approval-and-state.md) (commands `plan`, `apply`, `import`, `state`; `diff` removed; approval digest and per-signature gate), design DD-15 (external quote flags removed in DS-3) and D6 (`INV-CLI-08` exception)
 
 ---
 
@@ -13,7 +14,7 @@
 
 This specification defines the operator and programmatic control planes of the **HCL Position Manager (`hpm`)**:
 
-1. **Interactive CLI (`bins/hpm-cli` -> binary `hpm`)**: A fast, guided Rust terminal workstation built on `clap` v4, `miette` v7 rich source-span diagnostics, and interactive terminal micro-interactions for authoring, checking, indexing, planning, simulating, diffing, executing, monitoring, and historically analyzing hundreds of nested multi-chain DeFi positions.
+1. **Interactive CLI (`bins/hpm-cli` -> binary `hpm`)**: A fast, guided Rust terminal workstation built on `clap` v4, `miette` v7 rich source-span diagnostics, and interactive terminal micro-interactions for authoring, checking, indexing, planning, applying, importing, inspecting state, monitoring, and historically analyzing hundreds of nested multi-chain DeFi positions.
 2. **Backend API (`crates/hpm-api`)**: A typed `axum` + `utoipa` (OpenAPI 3.1) HTTP/SSE/WebSocket server powering the Next.js Web UI (`10-ui-ux-design-system.md`) with zero-drift OpenAPI -> TypeScript codegen, OpenTelemetry distributed tracing, and full Kubernetes/Minikube deployment readiness (`/healthz`, `/readyz`, `/metrics`).
 
 ### 1.1 Hard System Invariants
@@ -24,10 +25,10 @@ This specification defines the operator and programmatic control planes of the *
 | `INV-CLI-02` | **Zero Panics / Unwraps / Expects** | Production code in `crates/hpm-domain`, `crates/hpm-api`, and `bins/hpm-cli` MUST NEVER call `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, or unchecked indexing. All errors propagate via `thiserror` and `DiagnosticEnvelope`. |
 | `INV-CLI-03` | **Minimal `Box` and Zero Unnecessary Clones** | Prefer borrowed slices (`&str`, `&[u8]`), `Cow<'_, str>`, dense index handles (`GraphIdx`, `u32` bundle/boundary IDs), and `Arc` strictly for shared immutable Axum state or read-only snapshots. |
 | `INV-CLI-04` | **Strict RPC-Only Runtime Data** | Neither `hpm` nor `hpm-api` may query DefiLlama, Subgraphs, Dune, Etherscan, or proprietary Alchemy/Moralis APIs at runtime. All live AND historical chain reads, pool refreshes, event logs, and bridge arrival proofs route exclusively through local `erpc` (`08-erpc-and-data-layer.md`). |
-| `INV-CLI-05` | **Optional External Swap Quotes Always Locally Simulated** | Opt-in CLI external swap quote APIs (e.g. `--allow-external-quote 1inch`) are offchain quote inputs only; returned calldata MUST pass 100% local `revm` simulation (`crates/hpm-sim`) and scam/drain invariant checks. External simulation APIs (e.g. Tenderly) are strictly forbidden. |
-| `INV-CLI-06` | **Signer Isolation & Zero Secrets Over HTTP/Telemetry** | Only `crates/hpm-exec` (and test-only `crates/hpm-fork-proofs`) may hold signer dependencies (`xtask check-signer-isolation`). `crates/hpm-api` NEVER accepts, stores, logs, or emits private keys, mnemonics, or raw secrets. The API returns verified unsigned EIP-1559 payloads + `ExecutionId`/`approval_digest`; signing happens client-side (browser/hardware wallet) or via isolated CLI `hpm-exec`. |
-| `INV-CLI-07` | **Lowered-Before-Simulation `ExecutionId` & No Blind `--yes`** | `hpm-lowering` lowers `ExecutionIr` to exact concrete executable bytes **BEFORE** local REVM simulation and user approval. The exact calls, native value, sender, executor, backend, limits, policy, expiration, and Makina proof simulated by REVM MUST be byte-identical to the approved `ExecutionId`/`approval_digest` (`ProgramId != ExecutionId`) and to what `hpm-exec` broadcasts. On live networks, non-interactive `execute` MUST pass `--approve-digest <hex>` matching the fresh `SimulationReport.approval_digest`. |
-| `INV-CLI-08` | **Held-Out Historical Analytics Discipline** | Historical analytics CLI and API endpoints MUST be 100% general for any arbitrary EVM address via RPC-only (`erpc`). Zero hardcoded, cached, or special-cased results are permitted for held-out benchmark addresses. |
+| `INV-CLI-05` | **No External Quote or Simulation APIs in Plan or Apply** | `hpm plan` and `hpm apply` SHALL NOT call any external swap-quote or simulation API. `--compare-1inch`, `--one-inch-url` and `--one-inch-api-key-file` are removed with the `--swap-*` flags in DS-3 (design DD-15, *owner confirmation pending*); `benches/router_vs_1inch.rs` and `hpm-sim`'s offline external-quote verifier remain as tooling. Expected outputs come from on-chain quoter `eth_call`s at the pinned block and local replay. Until DS-3, schema-1.x `--allow-external-quote 1inch` inputs keep passing 100% local `revm` simulation and the scam/drain checks; external simulation APIs (e.g. Tenderly) stay strictly forbidden. |
+| `INV-CLI-06` | **Signer Isolation & Zero Secrets Over HTTP/Telemetry** | Only `crates/hpm-exec` (and test-only `crates/hpm-fork-proofs`) may hold signer dependencies (`xtask check-signer-isolation`). `crates/hpm-api` NEVER accepts, stores, logs, or emits private keys, mnemonics, or raw secrets. The API returns verified unsigned EIP-1559 payloads + `ExecutionId`/`approval_digest`; signing happens client-side (browser/hardware wallet) or via isolated CLI `hpm-exec`. Safe owner signatures are produced by `hpm-exec` from keystores (`--sign-safe-as`) or imported (`--safe-signatures`); `approveHash` is an EOA executable. The Safe Transaction Service is not used (`ADR-001`). Fork-proof keys come from `hpm_exec::write_encrypted_keystore`; no command takes a private-key flag. |
+| `INV-CLI-07` | **Sealed Executables, Approval Digest & Per-Signature Gate (`ADR-029` §6)** | For schema 2.0.0, `hpm plan` lowers every executable to exact bytes before simulation and prints the plan approval digest over the intent id, executable ids in order, fee, cancel-fee and gas ceilings and expiry. `hpm apply <FILE>` requires the strategy file, refuses an artefact whose desired or provider digest differs from the file's, recomputes the intent id from the artefact's intent set and every executable id and the digest itself (`E8100`), gates with the file's mandate, and before each signature pins a fresh gate block, re-observes, re-simulates the exact bytes (`E8102`), then simulates the signed envelope from the real submitter (`E8104` on fee or gas above the ceilings). Interactively the user types the first 6 hex characters of the digest `apply` computed; non-interactive `apply` requires `--plan` and `--approve 0x<64 hex>` (the full digest), plus `--accept-irreversible` and `--accept-recipient` where they apply. A stuck transaction may be re-priced within the ceilings with the same bytes, and is cancelled at expiry. Schema 1.x keeps `--approve-digest` on `hpm execute` (byte-identical `ExecutionId`/`approval_digest`, lowered before simulation) until DS-6. No blind `--yes`. |
+| `INV-CLI-08` | **Held-Out Historical Analytics Discipline** | Historical analytics CLI and API endpoints MUST be 100% general for any arbitrary EVM address via RPC-only (`erpc`). Zero hardcoded, cached, or special-cased results are permitted for held-out benchmark addresses. Sole exception (owner decision D6): the desired-state example 04 names held-out account `HO-02` as its holder; fork proofs read it from that file's `# hpm:import` markers at run time, CI masks it, and no crate, binary, fixture or public doc names it (`xtask check-heldout`). |
 
 ---
 
@@ -50,7 +51,7 @@ workspace/
 │   ├── hpm-indexer/       # RPC-only pool & historical checkpoint indexer (populates hpm-pool-state)
 │   ├── hpm-routing/       # Pure Angeris CFMM convex multi-hop router (consumes hpm-pool-state; ZERO RPC)
 │   ├── hpm-lowering/      # Lowers ExecutionIr -> concrete Weiroll/Makina/Multicall3/Raw bytes BEFORE sim
-│   ├── hpm-sim/           # 100% local REVM (=42.0.1) + alloy-evm (=0.38.0) + base-common-evm simulator
+│   ├── hpm-sim/           # 100% local REVM + alloy-evm + base-common-evm simulator (ADR-013 pins, D4)
 │   ├── hpm-accounting/    # Nested claim-deduplicated position tree, DualValuation, TWR/MWR history
 │   ├── hpm-bridge/        # BridgeProtocol closed enum + RPC-only ArrivalVerifier + durable saga
 │   ├── hpm-exec/          # Isolated signer/broadcaster + nonce leases (ONLY prod signer crate)
@@ -78,7 +79,7 @@ hpm [GLOBAL_FLAGS] <COMMAND> [COMMAND_FLAGS]
 
 | Global Flag | Env Var | Default | Purpose |
 |---|---|---|---|
-| `-c, --config <PATH>` | `HPM_CONFIG` | `./hpm.toml` | Project manifest (chains, base currency, policy caps, default backend) |
+| `-c, --config <PATH>` | `HPM_CONFIG` | `./hpm.toml` | Project manifest (chains, base currency, policy caps; `[runtime] mode = "production" \| "local-fork"`, §3.2 NDJSON events and config) |
 | `--erpc-url <URL>` | `HPM_ERPC_URL` | `http://127.0.0.1:4000` | Local `erpc` gateway (strict RPC-only) |
 | `--base-currency <SYM\|ADDR>` | `HPM_BASE_CURRENCY` | From `hpm.toml` | Accounting denominator override (`USDC`, `ETH`, `cbBTC`, or ERC-20 address) |
 | `--format <FMT>` | `HPM_FORMAT` | `human` (TTY) / `json` (pipe) | `human`, `json`, `ndjson`, `compact` |
@@ -96,16 +97,19 @@ hpm [GLOBAL_FLAGS] <COMMAND> [COMMAND_FLAGS]
 | `3` | `EXIT_SIMULATION_REVERT` | Local REVM simulation reverted or post-condition assertion failed |
 | `4` | `EXIT_USER_ABORTED` | Operator declined confirmation at Pre-Execution Safety Screen or async boundary |
 | `5` | `EXIT_RPC_OR_INDEX_ERROR` | `erpc` unreachable, archive block unavailable, or pool index stale beyond max drift |
-| `6` | `EXIT_EXECUTION_PARTIAL` | Cross-chain run paused at `AsyncBoundary` (resumable via `hpm status --resume <run_id>`) |
+| `6` | `EXIT_EXECUTION_PARTIAL` | Run paused: cross-chain run at `AsyncBoundary` (schema 1.x, resumable via `hpm status --resume <run_id>`) or `hpm apply` paused (schema 2.0.0; resume with `hpm apply`) |
 | `7` | `EXIT_USAGE_ERROR` | Invalid CLI flags, missing config, or invalid `approval_digest` |
+| `8` | `EXIT_PLAN_HAS_CHANGES` | Only with `hpm plan --detailed-exitcode`: the plan contains changes |
 
-### 3.2 Nine Core Commands & Interactive Micro-Interactions
+### 3.2 Core Commands & Interactive Micro-Interactions
+
+Commands: `init`, `check`, `index`, `plan`, `apply`, `import`, `state`, `status`, `simulate` and `execute` (schema 1.x only, until DS-6), `analyze`, plus `protocols` and `serve` (unchanged). `hpm diff` is removed in DS-1 (decision D2); its role is the diff step of `hpm plan`.
 
 #### 1. `hpm init [DIR]` — Guided Project Wizard
 Interactive step-by-step setup (with flags for non-interactive CI scaffolding):
 1. **Chains & eRPC Probe**: Multi-select chains (`Ethereum Mainnet [1]`, `Base [8453]`, L2s) with live `erpc` latency & head block check.
 2. **Base Currency**: Select default denominator (`USDC`, `ETH`, `cbBTC`, or custom address verified via `erpc` `symbol()`/`decimals()`).
-3. **Default Execution Backend**: `weiroll` (default for multi-protocol atomic flows), `makina` (merkle-policy guarded), `multicall3`, or `raw_calldata`.
+3. **Account**: holder kind (`eoa` or `safe`, with its submitter account) and address; no execution backend is chosen (schema 2.0.0). *(The schema-1.x wizard still offers `weiroll`, `makina`, `multicall3` or `raw_calldata` until the templates move in DS-6.)*
 4. **Cross-Chain Async Strategy**: Choose default `parallel_pre_async` (execute Chain A + independent Chain B atomics immediately; pause bridge-dependent steps until destination arrival) or `sequential_source_first` (execute Chain A + bridge first; execute all Chain B atomics after settlement).
 5. **Risk & Scam-Drain Mandate**: Configure `max_slippage_bps` (default `50`), `inefficiency_warn_bps` (default `100`), `max_net_loss_block_bps` (default `250`), and `require_verified_codehash = true`.
 - **Outputs**: Emits `hpm.toml`, `positions/main.hcl` (example nested `WETH -> wstETH -> Aerodrome v2 LP (or Beefy ERC-4626 wrapper vault over Aerodrome Slipstream) -> Pendle PT/YT/SY` template), and `contracts.lock.toml`.
@@ -122,20 +126,27 @@ Interactive step-by-step setup (with flags for non-interactive CI scaffolding):
 - Displays live per-chain/protocol progress lanes, indexed pool counts, snapshot age, and eRPC p50/p95 latency without flickering.
 
 #### 4. `hpm plan [PATH]` — Terraform-Style Multi-Position Flow DAG Compiler
+- **Schema 2.0.0:** `hpm plan <FILE> [--rpc-url URL] [--out PLAN.json] [--json] [--detailed-exitcode] [--validity SECS] [--max-fee-gwei N] [--events PATH|-]`. Observes at one pinned block per chain (`latest − 2` on Base, `latest − 1` on Ethereum; `latest` only in local-fork mode), diffs, evaluates policies, routes residual deficits, simulates every step and writes the `hpm.plan/2` artefact with `--out`. Row markers: `+` create, `~` update, `-` destroy, `-/+` replace, `=` unchanged, `defer` (earliest time), `blocked` (code and reason), `next` (next round), `refused` (`E7100`/`E7103`), `state` (state-only change). Each step shows its enforcement modes, gas, reversibility labels ("irreversible until <date>", "permanent", "exit is queued (<n> days)"), full recipient addresses and unfed destinations. Removed for schema 2.0.0: `--var`, `--var-file`, `--backend`, `--async-mode`, `--allow-external-quote`; `--swap-in/out/amount` and `--compare-1inch` leave in DS-3 (design DD-15). Schema-1.x files keep the flags below until DS-6.
+- **Schema 1.x:**
 - Flags: `--var k=v`, `--var-file <PATH>`, `--target <GLOB>`, `--backend weiroll|makina|multicall3|raw_calldata`, `--async-mode parallel_pre_async|sequential_source_first`, `--allow-external-quote 1inch` (opt-in only; local convex router is default), `--out <PLAN_PATH>`.
 - Executes Stage 1 compile + Stage 2 offchain reads + local convex multi-hop gas-aware routing (`hpm-routing`) + DAG optimization passes (`hpm-flow`: pooling redundant actions, netting opposing flows, merging multi-position swaps, race elimination, minimum-movement bridging).
 - Displays Optimization Telemetry Summary + ASCII/Unicode `FlowGraph` + interactive bundle inspector (`↑/↓` navigate nodes, `Enter` view ABI arguments & pool splits, `s` chain directly into `hpm simulate`).
 
 #### 5. `hpm simulate <PLAN_ID|PATH>` — 100% Local REVM Simulation & Fork Proof
+- **Schema 1.x only.** Every schema-2.0.0 plan step carries its own simulation; `hpm simulate` on a 2.0.0 file is a usage error pointing to `hpm plan`.
 - Flags: `--block <NUM|latest>`, `--trace`, `--fork-verify` (runs Foundry ephemeral Mainnet/Base fork verification using a real derived local EOA with real signed transactions — **strictly NO `vm.prank` / `anvil_impersonateAccount`**, per `03-revm-and-fork-verification.md`).
-- Runs `hpm-sim` (`revm =42.0.1` + `alloy-evm =0.38.0` + `base-common-evm` over `erpc`) and `hpm-accounting` Dual Valuation (`onchain_mark` vs `realizable_unwind`).
+- Runs `hpm-sim` (the qualified `revm` / `alloy-evm` / `base-common-evm` stack of `ADR-013` as amended by D4, [SPEC-03](./03-revm-and-fork-verification.md) §5.1, over `erpc`) and `hpm-accounting` Dual Valuation (`onchain_mark` vs `realizable_unwind`).
 - Outputs complete `SimulationReport` and deterministic `certificate.approval_digest`.
 
-#### 6. `hpm diff [PATH]` — Structural & Financial Position State Diff
-- Compares current onchain nested position trees (observed via `erpc`) against target HCL declarations using Terraform-inspired symbols (`+ deposit`, `~ update`, `- withdraw`, `⇄ swap/net`, `⇢ bridge`).
-- Interactive controls: expand/collapse nested layers (`WETH -> wstETH -> Aerodrome -> Pendle`) and switch displayed valuation column (`Onchain Mark` / `Realizable Unwind` / `Spread bps`).
+#### 6. `hpm apply <FILE>` — Gated Execution of an Approved Desired-State Plan
+- **Synopsis:** `hpm apply <FILE> [--plan PLAN.json] [--approve 0x<64-hex>] [--accept-irreversible] [--accept-recipient ADDR]... [--keystore PATH --passphrase-file PATH] [--unsigned-out PATH] [--submit-signed PATH] [--safe-signatures PATH] [--sign-safe-as PATH]... [--reject-safe-nonce N] [--no-wait] [--rpc-url URL] [--json] [--events PATH|-]`.
+- Schema 2.0.0 only; a schema-1.x file is a usage error pointing to `hpm execute`. `apply` always takes the strategy `FILE` and refuses an artefact whose desired or provider digest differs from the file's (`E8100`); the gates use the file's mandate.
+- Without `--plan` it plans, prints the plan and asks for the first 6 hex characters of the approval digest it computed itself. Non-interactively it requires `--plan` and `--approve` with the full `0x`-prefixed 32-byte digest; a run with an irreversible effect also needs `--accept-irreversible` (`E8109`), and a first transfer to a recipient `--accept-recipient <ADDR>` (`E8108`).
+- Executes one gated executable at a time ([SPEC-13](./13-desired-state-engine.md) §3): fresh gate block, re-observation, re-simulation of the exact bytes, signing in `hpm-exec`, simulation of the signed envelope from the real submitter, durable pending record, then broadcast. A failed gate aborts the run and the user re-plans; `apply` never re-plans.
+- With an active run in `state.redb`, `hpm apply` resumes it after recovery. `--unsigned-out` records the step as `Exported` and exports only the next envelope with its gate certificate (later bytes depend on receipts); `--submit-signed` submits the returned signed bytes after simulating them. Safe signatures come from `--sign-safe-as` keystores or `--safe-signatures` files; `--reject-safe-nonce` burns an outstanding Safe nonce. `--no-wait` returns after broadcast. Keystores only (`INV-CLI-06`).
 
 #### 7. `hpm execute <PLAN_ID|PATH>` — Guided Multi-Chain Execution & Async Orchestrator
+- **Schema 1.x only until DS-6.** A schema-2.0.0 file is a usage error pointing to `hpm apply`; `execute` is removed with the schema-1.x path in DS-6 (decision D2, design DD-34).
 - Flags: `--signer walletconnect|eip1193|eip712-qr|keystore` (hardware wallets such as Ledger/Trezor connect strictly via WalletConnect, EIP-1193 browser bridge, or EIP-712 QR clear signing — zero `alloy-signer-ledger` / `alloy-signer-trezor` Rust SDK crates are permitted in the workspace `deny.toml`!), `--async-mode parallel_pre_async|sequential_source_first`, `--approve-digest <BLAKE3>`, `--max-block-drift <N>` (default `2`), `--dry-run`.
 - Mandatory step-by-step lifecycle:
   1. Fresh local REVM simulation at current pinned head blocks.
@@ -146,11 +157,19 @@ Interactive step-by-step setup (with flags for non-interactive CI scaffolding):
   6. Poll destination chain via `erpc` (`BridgeArrivalCheck`: receipt logs + destination balance proof).
   7. **Async Boundary Re-Simulation Gate**: Upon arrival, refresh destination pool state via `erpc`, run a fresh local REVM simulation on post-async bundles, display a **new Pre-Execution Safety Screen** showing any market drift since Phase A, and require explicit operator re-approval before Phase B broadcast.
 
-#### 8. `hpm status [RUN_ID]` — Live Checkpoint & Async Recovery Monitor
+#### 8. `hpm import <FILE> <ADDRESS> [<ID>] [--discover]` — Bind an Existing Resource
+- Observes the resource at a pinned block with the given id, evaluates the provider's `owned` and `refuse` rules and the NFT custody check (an approved address or operator is `E6113`), and writes a managed binding to `state.redb`. `ADDRESS` is a resource address such as `position.mag7["nvda"]` (quoted by the shell).
+- `--discover` only lists candidates from wallet discovery (with the pinned gauge-membership check for staked NFTs); it binds nothing.
+
+#### 9. `hpm state list | show <ADDRESS> | pending | earmarks | runs | forget <ADDRESS>` — Inspect Desired-State Records
+- Reads `state.redb` (bindings, pending records, earmarks, apply runs). `forget` stops managing a resource and never sends a transaction.
+
+#### 10. `hpm status [RUN_ID]` — Live Checkpoint & Async Recovery Monitor
+- `hpm status` (execution journal and sagas) stays separate from `hpm state` (bindings, pending, earmarks, runs).
 - Flags: `--resume <RUN_ID>` (resumes a paused `AsyncBoundary` cleanly after terminal/network interruption), `--watch`, `--history`, `--cancel <RUN_ID>`.
 - Displays every `AtomicBundle` and `AsyncBoundary` lifecycle state, tx hashes, confirmed blocks, actual vs estimated gas, and bridge ETA.
 
-#### 9. `hpm analyze [PATH]` — Fleet & Historical Analytics Engine (100s of Positions)
+#### 11. `hpm analyze [PATH]` — Fleet & Historical Analytics Engine (100s of Positions)
 Supports BOTH **current fleet inspection** across hundreds of nested positions AND **Historical Time-Series Analytics** for any arbitrary EVM address (100% RPC-only via `erpc`):
 - **Flags**:
   - `--address <EVM_ADDRESS>` (analyze ANY EVM address directly via RPC-only discovery & archive reconstruction — zero hardcoded address logic!)
@@ -167,11 +186,16 @@ Supports BOTH **current fleet inspection** across hundreds of nested positions A
   - Virtualized scrollable table (scales smoothly to 500+ positions) with Unicode sparklines (`▁▂▃▄▅▆▇█`), anomaly badges, ASCII equity-curve & spread chart, and `Enter` drilldown into nested trees.
 - **Held-Out Benchmark Validation Discipline**: Three user-designated real onchain addresses (`0xb001000000000000000000000000000000000001`, `0xb002000000000000000000000000000000000002`, `0xb003000000000000000000000000000000000003`) serve strictly as **held-out end-to-end validation references** run through the exact general `hpm analyze --address <addr> --from ... --to ... --reconcile-export ...` command path. Zero address-specific branches, static fixtures, or overrides may ever exist in production crates.
 
+#### NDJSON events and runtime mode (schema 2.0.0)
+- `--events PATH|-` on `plan` and `apply` writes newline-delimited JSON events with stable names: `plan.observed`, `plan.written`, `apply.run_started`, `apply.gate_passed`, `apply.signed`, `apply.exported`, `apply.broadcast`, `apply.included`, `apply.awaiting_depth`, `apply.settled`, `apply.verified`, `apply.cancelled`, `apply.paused`, `apply.aborted`, `apply.run_finished`. Each carries `run_id`, `intent_id`, `step`, `executable_id` and, where relevant, `tx_hash` and `block` (for `apply.awaiting_depth`, the block it waits for). Fork proofs rely on these names.
+- The `--config` key `[runtime] mode = "production" | "local-fork"` (default `production`) selects the observation tip, settlement depths and clock source. `local-fork` is accepted only when every RPC URL is loopback, `web3_clientVersion` starts with `anvil/` and the chain id matches; it is never inferred from a URL ([ADR-003](../adr/003-real-eoa-ephemeral-fork-proofs.md) C6).
+
 ---
 
 ### 3.3 Pre-Execution Safety Screen & CLI/TUI Visual Parity (Mandatory Gate)
 
 Every value-moving execution MUST render this exact 6-section layout matching the **Glacier Ledger** visual grammar ([10-ui-ux-design-system.md](10-ui-ux-design-system.md)):
+- **Schema 2.0.0 header and sections:** the header names the **Account** (`EOA` or `Safe 2-of-3`) instead of the backend, and shows "Async Mode" only for schema 1.x. Section 4 shows envelopes (`EOA tx k/n`, `Safe batch`) with the enforcement mode of every bound and reversibility labels; section 5 shows the approval digest over the intent id, executables, ceilings and expiry. The example below is a schema-1.x plan.
 - **Shared Glyph Grammar (CLI/TUI Terminal Equivalents of Web SVG `<StatusGlyph>`)**: `●` succeeded/sealed, `○` not started, `◌` queued, `◉` live, `⏸` awaiting approval, `◐` incomplete/unpriced, `⊘` skipped, `▲` caution, `■` reverted/failed, `⬣` hazard glyph / critical anomaly (`DO NOT SIGN`), `◆`/`◇` cross-chain bridge checkpoints, `⟦ ⟧` atomic bundle lock-brackets, `┊` ordering-only edge, `═` atomic boundary rails. *(On the web, `10-ui-ux-design-system.md` §4.2 renders custom inline SVG `<StatusGlyph>` icons rather than Unicode pictographs; these Unicode glyphs are strictly for the CLI/TUI.)*
 - **Terminal Color Parity**: 24-bit Truecolor maps directly to Basalt Dark OKLCH tokens; **16-color ANSI** maps `signal -> bright cyan (96)`, **`gain -> default foreground (uncolored; glyph + '+' carries polarity, avoiding 16-color cyan/bright-cyan collision with signal)`**, `loss -> yellow`, `critical -> reverse-video bold red + ⬣ + "DO NOT SIGN"`. Under `NO_COLOR=1`, glyphs and box-drawing rails carry 100% of state without color. Adaptive column layouts support both `80`-col and `120`-col terminals.
 - **Strict Denomination & Minus Parity**: Every base-currency figure explicitly states the active `base_currency` (e.g., `USDC` — NEVER mixed `$` symbols alongside `USDC`) and uses explicit `+` or true Unicode minus `−` (`U+2212`).
@@ -220,7 +244,7 @@ Every value-moving execution MUST render this exact 6-section layout matching th
 
 #### Tiered Confirmation Protocol
 1. **Clean Pass (0 warnings, value `< high_value_threshold`)**: Single explicit `[y/N]` confirm (default `N`).
-2. **Any `WARN` Alert OR High-Value Plan (`>= high_value_threshold`)**: Operator MUST type the last 6 hex characters of `certificate.approval_digest` (prevents accidental double-Enter muscle memory).
+2. **Any `WARN` Alert OR High-Value Plan (`>= high_value_threshold`)**: Operator MUST type the last 6 hex characters of `certificate.approval_digest` (schema 1.x; prevents accidental double-Enter muscle memory). For schema 2.0.0 every `hpm apply` run asks for the **first** 6 hex characters of the plan approval digest that `apply` computed itself (`ADR-029` §6); non-interactive runs pass the full digest.
 3. **Any `BLOCKED` Alert** (scam/drain loss cap breached, codehash drift, unexpected unlimited approval, REVM revert): Confirmation is **disabled** and command exits with code `2` or `3`.
 4. **Async Boundary Re-Approval**: Phase B NEVER auto-executes after bridge arrival; it always re-simulates locally in REVM and renders a fresh Safety Screen displaying any price/gas drift before prompting for a new 6-char digest confirmation.
 
@@ -323,7 +347,9 @@ All 4xx/5xx responses return `application/problem+json` mapped deterministically
 
 ### 4.3 Complete REST & OpenAPI 3.1 Endpoint Matrix
 
-Every handler is annotated with `#[utoipa::path(...)]` under `#[derive(utoipa::OpenApi)]`:
+Every handler is annotated with `#[utoipa::path(...)]` under `#[derive(utoipa::OpenApi)]`.
+
+> **Desired-state amendments (D2, ADR-028).** The diff endpoint is removed: the implemented route is `POST /v1/diff` (`crates/hpm-api/src/lib.rs`), deleted in DS-1 with its DTOs, OpenAPI entries and `protected_paths` entry. `POST /v1/compile`, `POST /v1/plan` and `POST /v1/simulate` return `422` with problem type `schema_v2_unsupported` for schema-2.0.0 sources until DS-6. The `/api/v1/...` paths of this matrix differ from the implemented `/v1/...` routes and are reconciled in DS-6.
 
 | Method | Path | Summary | Response Schema |
 |---|---|---|---|
@@ -339,7 +365,6 @@ Every handler is annotated with `#[utoipa::path(...)]` under `#[derive(utoipa::O
 | `POST` | `/api/v1/indexer/refresh` | Trigger batched RPC-only pool refresh via `erpc` | `IndexerRefreshResponse` |
 | `POST` | `/api/v1/plans` | Compile, optimize, lower concrete bytes & assemble `PlanResponse` | `PlanResponse` |
 | `GET` | `/api/v1/plans/{plan_id}` | Fetch immutable content-addressed `PlanResponse` (`dag: ExecutionDag`) | `PlanResponse` |
-| `POST` | `/api/v1/plans/{plan_id}/diff` | Terraform-style position & base-currency diff | `PlanDiffResponse` |
 | `POST` | `/api/v1/plans/{plan_id}/simulate` | 100% local REVM simulation of lowered bytes + `DualValuation` + `risk_alerts` | `SimulationReport` |
 | `GET` | `/api/v1/simulations/{sim_id}` | Retrieve cached `SimulationReport` & `certificate` | `SimulationReport` |
 | `POST` | `/api/v1/executions` | Start durable cross-chain saga run from simulated `plan_id` + `approval_digest` | `ExecutionRunState` |
@@ -359,6 +384,8 @@ Every handler is annotated with `#[utoipa::path(...)]` under `#[derive(utoipa::O
 | `GET` | `/api/v1/portfolio/history/reconcile-export` | Deterministic RFC 4180 CSV or JSON (`HistoricalAnalyticsExport`) for external comparison | `text/csv` or `HistoricalAnalyticsExport` |
 
 ### 4.4 Canonical Shared DTO Contracts (`crates/hpm-domain`, `schema_version = "1.0.0"`)
+
+> Schema-2.0.0 DTOs (`PlanArtefact`, `IntentView`, `StepSimulation`) are defined in `hpm-execution-ir::model` and exposed by the API in DS-6.
 
 All `utoipa::ToSchema` types in `crates/hpm-api` re-export or mirror the exact field names of `02-flow-graph-and-execution.md`, `03-revm-and-fork-verification.md`, and `04-position-accounting.md` so there is **zero schema divergence** (`XSPEC-02`):
 

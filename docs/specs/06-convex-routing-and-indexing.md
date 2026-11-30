@@ -2,9 +2,10 @@
 
 **Status:** Draft (Phase 1 — Architecture & Formal Specifications)  
 **Schema Version:** `1.0.0`  
+**Amended:** 2026-11-30 by [ADR-028](../adr/028-declarative-desired-state-model.md) (desired-state routing: flow-only netting, routes at the observation block, fail-closed hydration, §5.6) and design DD-15 (`--compare-1inch` leaves `hpm plan` in DS-3)\
 **Owned Crates:** `crates/hpm-pool-state` (pure state structures), `crates/hpm-indexer` (RPC-only hydration & persistence), `crates/hpm-routing` (pure deterministic solver — **zero `hpm-rpc` dependency**)  
 **Upstream Dependencies:** `crates/hpm-domain`, `crates/hpm-kernel`, `crates/hpm-protocols`, `crates/hpm-rpc` (`hpm-indexer` only)  
-**Cross-Spec Interfaces:** `02-flow-graph-and-execution.md`, `03-revm-and-fork-verification.md`, `04-position-accounting.md`, `05-protocols-and-contracts.md`, `08-erpc-and-data-layer.md`
+**Cross-Spec Interfaces:** `02-flow-graph-and-execution.md`, `03-revm-and-fork-verification.md`, `04-position-accounting.md`, `05-protocols-and-contracts.md`, `08-erpc-and-data-layer.md`, `13-desired-state-engine.md`
 
 ---
 
@@ -18,7 +19,7 @@
 | Bilinear per-user product constraints (`x_out * X_in == x_in * X_out`) & synthetic curves | **Non-Convexity (`DCPError`) & Fake Curves**: Bilinear products are rejected by conic solvers, and applying fixed synthetic curves or raw token-count weights ignores real decimals and liquidity depth. | Net all opposing user/position demands into a single aggregate net-trade vector $\Psi$ BEFORE calling the CFMM solver (CoW internal netting at zero AMM fee). Allocate exact integer proceeds back to positions deterministically in `hpm-kernel`. |
 | Smooth zero-intercept gas penalty & independent per-user pool copies | **Zero-Intercept Gas Fallacy & Shared-Pool Double-Quoting**: Smooth gas through `(0, 0)` permits microscopic unprofitable dust splits, adding quadratic penalties atop concave curves distorts KKT equalization, and quoting shared pools from initial reserves overestimates realized output. | Model gas as a **discontinuous fixed step cost** $g_i z_i + g_{\text{tick}} \cdot k_{\text{ticks}}$ ($z_i \in \{0,1\}$) solved via active-set selection; NEVER double-count curvature; NEVER quote a shared pool twice from initial reserves! |
 | Unverified solver APIs or unitless dimensional sums (`sum(*->WBTC) = s_eth`) | **Dimensional Corruption & Non-Compiling FFI**: Mixing units across assets or depending on brittle C/Fortran solver bindings breaks reproducibility and safety. | Pin verified pure-Rust `clarabel` (`Apache-2.0`, zero C/Fortran BLAS) behind a dedicated conic builder + dual-decomposition solver with dimensional unit tests. |
-| Raw ERC-20 slot guessing & unpinned wall-clock RPC queries | **Broken Storage Proofs & Torn Reads**: Hardcoded storage slot assumptions fail on non-standard tokens/proxies, and wall-clock RPC queries mix state across blocks. | All state reads flow exclusively through `hpm-rpc` -> `erpc` pinned to EIP-1898 `block_hash`; all simulations run in local `revm =42.0.1` (`hpm-sim`). |
+| Raw ERC-20 slot guessing & unpinned wall-clock RPC queries | **Broken Storage Proofs & Torn Reads**: Hardcoded storage slot assumptions fail on non-standard tokens/proxies, and wall-clock RPC queries mix state across blocks. | All state reads flow exclusively through `hpm-rpc` -> `erpc` pinned to EIP-1898 `block_hash`; all simulations run in local `revm` (`hpm-sim`; `=42.0.1`, moving to `=43.0.3` with decision D4, [SPEC-03](./03-revm-and-fork-verification.md) §5.1). |
 
 **What we keep & License Firewall**: We adopt pure-Rust **`clarabel`** (`Apache-2.0`, LP/QP/SOCP/PowerCone/ExpCone, zero C/Fortran BLAS) as one solver backend inside a clean-room routing engine running on a dedicated CPU threadpool (`rayon`/bounded worker threads, never blocking Tokio async executors), using **`scc`** over `dashmap` for async-safe snapshot publication. Per the project license firewall (`docs/research/skills-and-prior-art/PRIOR_ART_REVIEW.md`), third-party source-available routers (`propeller-heads/fynd` under Fynd License 1.0 and `tycho` requiring proprietary APIs) are strictly banned; Path Frank-Wolfe, Dual Decomposition, and hybrid REVM ranking are implemented 100% clean-room.
 
@@ -125,6 +126,12 @@ Subgraph pruning intersects bitmaps via SIMD bitwise `AND` in `< 5 µs`!
 2. **Continuous & Pre-Execution Delta Sync**:
    - **Background mode (`hpm-indexer` daemon)**: Tails head blocks via `erpc` (`eth_getBlockByNumber` + chunked `eth_getLogs` for `Swap`, `Sync`, `Mint`, `Burn`, `ModifyLiquidity`, `TokenExchange`, `Transfer` events), checks `parent_hash == local_tip.block_hash` (rolling back `block_deltas` on reorg!), and refreshes only touched pools via batched `Multicall3.aggregate3` at the exact pinned `block_hash`.
    - **Pre-execution JIT refresh (`hpm plan` / `hpm simulate`)**: Before solving a `RouteRequest`, `hpm-indexer` pins the latest head `SnapshotHeader { block_number, block_hash, timestamp, base_fee }`, runs 1–2 batched `Multicall3` calls via `erpc` to hydrate the exact live reserves, `slot0`, active `tickBitmap` words, and ERC-4626 exchange rates of the top-`K` candidate pools (plus any pool touched by the user's HCL positions), producing a fresh atomic `Arc<PoolSnapshot>` in `~40–120 ms` over public RPCs (`< 5 ms` over local Reth).
+3. **Desired-state hydration (schema 2.0.0, fail closed)**:
+   - The snapshot is taken at the **observation block** of the plan, not at the latest head: a stored snapshot is advanced to that block before routing, and the router's result carries the snapshot's block hash, which must equal the observation's (`E6100`, `INV-DS-03`).
+   - No seed fallbacks: a pool whose fee, curve kind or tick spacing cannot be read at the pinned block is left out, never given a default.
+   - Every pool carries a **fee cap** stored in the pool archive (an archive format bump). The cap is read through the `fee_cap_ppm` template of the provider venue that names the pool's kind and is passed to hydration as data; a pool without a known cap is left out.
+   - **Seeds come from providers.** The pools that seed a desired-state snapshot are the provider library's venue pools and the pools a strategy names; `hpm index` stops seeding the single pre-merger Aerodrome pool it seeds today (decision D5).
+   - **Import discovery lists candidates only.** `hpm import --discover` lists candidates from wallet discovery and binds none; a staked NFT is offered only with the pinned gauge-membership check (discovery treats an NFT transferred to a gauge as closed), and empty stakes are skipped.
 
 ---
 
@@ -134,7 +141,7 @@ Subgraph pruning intersects bitmaps via SIMD bitwise `AND` in `< 5 µs`!
 
 ### 5.1 Stage 1 — Candidate Subgraph Extraction & CoW Portfolio Netting
 Given `RouteRequest { chain_id, demands: SmallVec<[TokenDemand; 8]>, max_hops, max_splits, gas_price_wei, base_currency, exclude_protocols }`:
-1. **Internal Portfolio Netting (Zero-Fee CoW)**: When `hpm-flow` batches multiple position transitions (`Position A` selling `USDC` for `WETH`, `Position B` selling `WETH` for `USDC`), net opposing flows within the same custody domain and availability epoch first (subject to `hpm-flow` rewrite witness confirming per-position claim invariants, Failure Case #6). Only the net residual demand vector $d \in \mathbb{R}^{|T|}$ enters onchain AMM routing!
+1. **Internal Portfolio Netting (Zero-Fee CoW)**: When `hpm-flow` batches multiple position transitions (`Position A` selling `USDC` for `WETH`, `Position B` selling `WETH` for `USDC`), net opposing flows within the same custody domain and availability epoch first (subject to `hpm-flow` rewrite witness confirming per-position claim invariants, Failure Case #6). Only the net residual demand vector $d \in \mathbb{R}^{|T|}$ enters onchain AMM routing! **Schema 2.0.0 (`NettingMode::FlowOnly`):** netting happens once, in the `hpm-flow` passes ([SPEC-02](./02-flow-graph-and-execution.md) §2.2), so the router skips its own opposite-pair netting for desired-state requests and keeps only residual aggregation and the allocation of proceeds back to demands. Schema-1.x requests keep `NettingMode::RouterCow` until DS-6.
 2. **Roaring Bitmap Pruning & Bounded Beam Enumeration**:
    - Filter `active_pools & hook_safe_pools & liquid_tier_pools & !excluded_protocols`.
    - Run bidirectional bounded-hop BFS/beam search (`max_hops <= 4`, default `3`) from source tokens to target tokens through chain hub tokens, pruning dominated parallel pools via spot marginal rate + depth heuristics to retain at most `|P_cand| <= 32` candidate pools and `|E_paths| <= 24` simple candidate routes.
@@ -193,10 +200,39 @@ Introducing binary pool activation $z_i \in \{0, 1\}$ with linking constraint $0
 2. Rank finalists strictly by **REVM-observed net-of-gas recipient value** in `base_currency`:
    $$\text{NetValue}_{\text{base}} = V_{\text{base}}(\Delta \text{recipient}_{\text{out}}) - V_{\text{base}}(\Delta \text{sender}_{\text{in}}) - V_{\text{base}}(\text{L2\_gas} \cdot p_{\text{gas}} + \text{L1\_DA\_fee} + \text{operator\_fee})$$
    This automatically captures fee-on-transfer tokens, rebasing share rounding, warm vs cold SLOAD sharing, approval costs, and UniV4 hook deltas!
-3. **Optional 1inch CLI Candidate (`SwapRouter::ExternalOneInchV6`)**:
+3. **Optional 1inch CLI Candidate (`SwapRouter::ExternalOneInchV6`)** — *schema 1.x and tooling only.* `hpm plan` and `hpm apply` never call an external quote or simulation API for schema-2.0.0 plans; `--compare-1inch`, `--one-inch-url` and `--one-inch-api-key-file` are removed with the `--swap-*` flags in DS-3 (design DD-15, *owner confirmation pending*), while `benches/router_vs_1inch.rs` and `hpm-sim`'s offline external-quote verifier stay as tooling:
    - Disabled by default (`E4021` if invoked without opt-in); enabled ONLY via explicit CLI opt-in (`--allow-external-quote 1inch`, requiring `ONEINCH_API_KEY` env var — never bundled).
    - Validated against strict router allowlist (`AggregationRouterV6`), verified spender, exact recipient pin, and `minReturnAmount` check, then simulated in local REVM on the **exact same pinned snapshot block**.
    - Selected ONLY if REVM simulation succeeds cleanly, passes all scam/drain invariants (`E5010`), and beats the best local convex finalist net of gas & approval costs! If no feasible route exists across indexed pools, `hpm-routing` returns `E6010` (`ConvexRouterInfeasible`).
+
+### 5.6 Desired-State Route Requests (schema 2.0.0)
+
+The flow passes send the router only residual deficits (`RouteQuery`s of kind `SpendBucket` or `CoverDeficit`), and `ConvexRouter::route_v2` answers on the snapshot of the observation block. The rules below are normative for schema-2.0.0 requests; references (§, `DD-nn`) point to the change [design](../../openspec/changes/declarative-desired-state/design.md) §5.5.
+
+1. **Deterministic solve budget.** The solver is bounded by iteration counts (`SolveBudget::Iterations`), never wall-clock time, so equal inputs give equal legs, amounts and minimums on any machine; wall-clock time appears only in telemetry.
+2. **Eligible venue pools only.** A pool is a candidate only if every applicable venue's eligibility read accepts it at the pinned block (for the aero.xyz Metarouter: registered with the factory registry).
+3. **Single-pool-kind paths on command-batch venues.** A routed path on a command-batch venue never mixes pool kinds (for aero.xyz, CL and V2 pools), because mixed chaining is unproven there. Pool kinds are opaque slugs that the venue's provider names; new routing and lowering code never matches on a specific pool kind (`ADR-028`).
+4. **Exact-output deficits.** A deficit of a known output amount is solved by monotone bisection over exact-input replay, in at most 128 iterations, with a surplus of at most 1 bp of the required output.
+5. **Swap floors.** Each leg's minimum output is `floor(replayed output at the fee cap · (10000 − max_slippage_bps) / 10000)` and must be at least the reference value less `max_price_deviation_bps`; the reference value comes from a TWAP read the venue's provider declares, over `twap_window_secs`. The expected output shown to the user is the simulated output of the exact swap bytes at the pinned block; no protocol quoter is called.
+6. **Unroutable trades carry over.** A trade with no eligible path, or whose floor fails the price-deviation check, returns as `TradeOutcome::Unroutable` with its reason; its bucket carries to a later plan and the other buckets of the round are still routed.
+7. **Legs return as swap intents.** Each routed leg becomes a swap intent with exact-sum approvals to the venue's spender. All swaps of one venue in one round form one group whose balance-check floor per output asset is the holder's observed balance minus earlier spends in the round plus the leg minimums.
+
+#### Requirement: `ROUTE-001` Routes Are Solved at the Observation Block (`INV-DS-03`)
+The router SHALL solve desired-state requests on a pool snapshot whose block hash equals the observation block of that chain, with flow-only netting and an iteration-bounded budget, and its result SHALL carry that hash; a mismatch MUST fail with `E6100`.
+
+##### Scenario: Stored snapshot is older than the observation block
+- **GIVEN** a stored pool snapshot 30 blocks behind the plan's observation block on Base
+- **WHEN** `hpm plan` routes a residual deficit
+- **THEN** the snapshot is advanced to the observation block before routing
+- **AND** routing fails with `E6100` if the hashes still differ.
+
+#### Requirement: `ROUTE-002` Fail-Closed Hydration and Unroutable Carry-Over
+Desired-state hydration SHALL leave out any pool whose fee, curve kind, tick spacing or fee cap cannot be read; a trade without an eligible path or whose floor fails the price-deviation check SHALL be returned as unroutable with its reason and its bucket SHALL carry over.
+
+##### Scenario: Pool far from its TWAP
+- **GIVEN** a stock token's pool that trades 3 % below its 30-minute TWAP and a mandate allowing 50 bps of price deviation
+- **WHEN** a vault bucket needs that token
+- **THEN** the leg is unroutable for price deviation, its bucket waits, and the other buckets of the round are routed.
 
 ---
 

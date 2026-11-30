@@ -4,7 +4,7 @@
 - **Status**: `DRAFT (Phase 1 — OpenSpec Normative Contract)`
 - **Owner**: `@lang-sim-architect`
 - **Primary Crate(s)**: `crates/hpm-flow`, `crates/hpm-lowering`, `crates/hpm-execution-ir`, `crates/hpm-runtime`, `crates/hpm-domain`, `crates/hpm-kernel`
-- **Consumed Interfaces**: `crates/hpm-protocols` (`ProtocolAdapter`), `crates/hpm-routing` (`RouteRequest`/`RoutePlan`/`ExternalQuoteProvider` over pure `hpm-pool-state`), `crates/hpm-bridge` (`BridgeProtocol`/`BridgeQuote`/`ArrivalVerifier`), `crates/hpm-sim` (`SimulationReport`), `crates/hpm-registry` (`ContractRegistry`)
+- **Consumed Interfaces**: `hpm-execution-ir::model` (`DesiredState`, `ResourceSpecs`, `ObservedState`, `Inventory`, `ResolvedTransition`, `IntentSet`) produced by `hpm-hcl` sans-IO sessions and `hpm-runtime`; `hpm-flow` never depends on `hpm-hcl`, `hpm-routing` or `hpm-runtime`. `ProtocolAdapter` (`crates/hpm-protocols`) is consumed by the schema-1.x path only. Also `crates/hpm-routing` (`RouteRequest`/`RoutePlan`/`ExternalQuoteProvider` over pure `hpm-pool-state`), `crates/hpm-bridge` (`BridgeProtocol`/`BridgeQuote`/`ArrivalVerifier`), `crates/hpm-sim` (`SimulationReport`), `crates/hpm-registry` (`ContractRegistry`)
 - **Related Specifications**:
   - [01-hcl-language.md](./01-hcl-language.md) (Staged SSA IR input & diagnostic taxonomy)
   - [03-revm-and-fork-verification.md](./03-revm-and-fork-verification.md) (Mandatory local REVM simulation of lowered artifacts)
@@ -12,14 +12,44 @@
   - [06-convex-routing-and-indexing.md](./06-convex-routing-and-indexing.md) (Multi-hop convex swap solver)
   - [07-cross-chain-bridging.md](./07-cross-chain-bridging.md) (Cross-chain bridges & RPC-only `ArrivalVerifier`)
   - [09-cli-and-api.md](./09-cli-and-api.md) & [10-ui-ux-design-system.md](./10-ui-ux-design-system.md) (CLI/UI `PlanResponse` & visualization contracts)
+  - [13-desired-state-engine.md](./13-desired-state-engine.md) (schema-2.0.0 enforcement table, approval protocol and state lifecycle; [ADR-028](../adr/028-declarative-desired-state-model.md), [ADR-029](../adr/029-accounts-enforcement-approval-and-state.md))
 
 ---
 
 ## 1. Purpose & Terraform-Like Plan/Apply Semantics (`REQ-C01`)
 
-HPM treats a portfolio of **one to hundreds of DeFi positions** across multiple chains the same way Terraform treats cloud infrastructure: users declare desired position states and actions in `.hcl`, and `hpm-flow` computes a **deterministic, content-addressed, diff-driven Execution DAG (`ExecutionDag`)** from observed onchain state (`PortfolioSnapshot`) to target state.
+HPM treats a portfolio of **one to hundreds of DeFi positions** across multiple chains the same way Terraform treats cloud infrastructure: users declare desired resource state in `.hcl` (schema `2.0.0`, [ADR-028](../adr/028-declarative-desired-state-model.md)); the engine derives every transition, and `hpm plan` after `hpm apply` reports no changes (`INV-DS-04`). Schema-`1.x` files keep declaring positions and actions until DS-6, and `hpm-flow` computes a **deterministic, content-addressed, diff-driven Execution DAG (`ExecutionDag`)** from observed onchain state (`PortfolioSnapshot`) to target state.
 
-### 1.1 Lifecycle Phases (`plan` / `diff` / `simulate` / `apply`)
+### 1.1 Lifecycle Phases (`plan` / `apply` / `import` / `state`)
+
+**Schema 2.0.0.** `hpm plan` runs steps 1 to 16 at one pinned block per chain and writes a `PlanArtefact`; `hpm apply` runs steps 17 and 18, one gated executable at a time ([SPEC-13](./13-desired-state-engine.md) §3). `hpm import` writes a binding for an existing resource; `hpm state` reads and edits the records. Entry points (§) refer to the change [design](../../openspec/changes/declarative-desired-state/design.md).
+
+| # | Step | Crate | Entry point (§5) | Output |
+|---|---|---|---|---|
+| 1 | Compile | `hpm-hcl` | `compile_any` → `CompiledFile::V2(CompiledStrategy)` | `DesiredState`, `ProviderLibrary`, mandate |
+| 2 | Load records | `hpm-runtime::state` | `StateStore::snapshot` | `StateSnapshot` |
+| 3 | Pin headers | `hpm-runtime::observe` | `pin_headers` | `BTreeMap<Chain, BlockRef>` |
+| 4 | Observe | `hpm-hcl::observe` (plan) + `hpm-runtime::observe` (I/O) | `HpmRuntime::observe` drives `ObservationSession` | `ObservedState` |
+| 5 | Inventory | `hpm-runtime::inventory` | `compute_inventory` | `Inventory` |
+| 6 | Diff | `hpm-flow::diff` | `diff` | `DiffSet` (transition requests, blocked, state-only ops) |
+| 7 | Policy | `hpm-flow::policy` + `hpm-kernel::policy_math` | `evaluate_policies` | due `TransitionRequest`s, `Bucket`s |
+| 7a | Preview (atomic holder, loop (c)) | `hpm-hcl::bind` + `hpm-sim` | due harvests bound and simulated at the pinned block, then step 7 once more with `projected` | `Proceed`s as `BucketInput::Projected` (DD-32) |
+| 7b | Pair splits | `hpm-runtime::plan_v2` + `hpm-protocols` math | `pair_splits` | `PairSplit` per pair request (DD-21) |
+| 8 | Resolve | `hpm-hcl::resolve` | `TransitionResolver` (sans-IO quotes) | `ResolvedTransition`s |
+| 9 | Generate | `hpm-flow::intent` | `build_intents`, `IntentSet::to_arena` | `IntentSet`, `FlowDagArena` |
+| 10 | Net | `hpm-flow` | `FlowPlanner::prepare` (passes 1, 2, residual) | `Prepared`, `RouteQuery`s |
+| 11 | Route | `hpm-runtime::route_bridge` + `hpm-routing` | `build_route_request` → `ConvexRouter::route_v2` → `to_route_answers`, on `snapshot_at(header)` | `RouteAnswers` |
+| 12 | Optimise | `hpm-flow` | `FlowPlanner::finish` (passes 3 to 5) | `FlowPlanOutput` with round order |
+| 13 | Bind | `hpm-hcl::bind` | `CallBinder` (sans-IO quotes) | `BoundRound`: `BoundCall`s, `SwapBatchSpec`s |
+| 14 | Lower | `hpm-lowering::v2` | `lower_round` | `LoweredRound` (EOA executables or one Safe executable) |
+| 15 | Simulate | `hpm-sim` | `simulate_sequence` / `simulate_safe_batch` | per-step outcomes, certificates, gas, proceeds |
+| 16 | Propose | `hpm-runtime::plan_v2`, CLI | `plan_desired` → `PlanArtefact` | artefact, rendered plan |
+| 17 | Apply | `hpm-runtime::apply` + `hpm-exec` | `apply_run` | receipts, records |
+| 18 | Record | `hpm-runtime::state`, `receipts` | `StateStore::settle` | bindings, earmarks |
+
+Diff classes of schema 2.0.0: `Create`, `Increase`, `Decrease`, `Update(attr)`, `Replace` (decrease to inventory, then create), `Destroy`, `Unmanage`, `Forget`, unchanged, `Blocked(code)`, `Deferred(earliest)`, `NextRound(reason)` (§1.3).
+
+#### Schema 1.x (until DS-6)
 
 1. **`observe` (State Refresh)**: Observe current holdings, active LP ranges, debt balances, and pending rewards across all target chains at pinned `BlockRef`s via `ErpcClient` (`SPEC-08`). Missing or unavailable RPC data yields `Known::Unavailable` and blocks approval (`E6001`), never defaulting to zero.
 2. **`diff` (Declarative Reconciliation)**: Compare desired HCL `position` / action specs against observed `PortfolioSnapshot` to classify each position change:
@@ -96,6 +126,73 @@ pub enum DependencyKind {
 - **THEN** Position #42 and ONLY its transitive descendants transition to `NodeState::Failed` / `NodeState::Blocked`
 - **AND** the remaining 199 independent positions continue through planning and diagnostic collection, while overall plan approval is denied (`exit_code = 1`) because a mandatory branch failed.
 
+### 1.3 Diff, Inventory & Rounds (schema 2.0.0)
+
+`hpm-flow::diff` is a pure function of the desired state, the observation at the pinned block, the state records and the resource specs. References (§, `DD-nn`) point to the change [design](../../openspec/changes/declarative-desired-state/design.md).
+
+```rust
+pub fn diff(desired: &DesiredState, observed: &ObservedState, records: &StateSnapshot, specs: &ResourceSpecs) -> DiffSet;
+pub struct DiffSet {
+    pub requests: Vec<TransitionRequest>, pub blocked: Vec<(ResourceAddress, DiagCode, String)>,
+    pub state_ops: Vec<StateOp>, pub unchanged: Vec<ResourceAddress>, pub basis: Vec<(ResourceAddress, U256)>,
+}
+```
+
+Lifecycle table (exhaustive `match` over `(desired, binding, present, pending)`; "pending" means a non-terminal pending record or an active run touching the resource):
+
+| Desired | Binding | Observed present | Pending | Result |
+|---|---|---|---|---|
+| any | any | any | yes | `Blocked(E6106)` |
+| yes | none | no | no | derived: `Create` if the resource accepts it (`initial` or a target quantity), else `unchanged` (created by a policy leg). Bound (DD-40): `discovered` holds an id that no binding in this store claims → `Blocked(E6104)` import required (naming the ids); `discovered` empty and `initial` declared → `Create`; `discovered` empty, no `initial` → `Blocked(E6104)` ("nothing to manage: declare `initial` or import"); `discovered` not `Known` → `Blocked(E6001)` |
+| yes | none | yes | no | `Blocked(E6104)` import required |
+| yes | managed | yes | no | per-attribute diff (below) |
+| yes | managed | no | no | derived fungible: `Create` (balance gone out of band); bound: `Blocked(E6102)` |
+| yes | unmanaged | any | no | `Blocked(E6104)` |
+| no | managed | yes | no | `Destroy` if `DestroyMode::Action`, else `StateOnly(Unmanage { ends_at })` |
+| no | managed | no | no | `StateOnly(Forget)` |
+| no | none or unmanaged | any | no | nothing |
+| any | any | not `Known` (`Unavailable`; `Stale`, `Unknown`, `Unsupported` never occur in v2) | no | `Blocked(E6001)` |
+| yes | managed (bound) | yes | no | per-attribute diff; harvest and value-moving actions are additionally `Blocked(E6113)` while an approved address or operator exists (DD-45) |
+
+Per-attribute rules (`attr.rs`, pure; tolerance math in `hpm_kernel::policy_math`):
+- Identity mismatch → `Replace` (destroy, then create, in one round when the destroy's yields are enforced credits, else across rounds).
+- Quantity, `accrual = none`: `deviation_exceeds(observed, target, tolerance_bps, min_change)` → `Increase(target − observed)` or `Decrease(observed − target)`.
+- Quantity, `accrual = up` (DD-30): `basis' = min(basis, observed)`; increase iff `observed + tol < target` (delta `target − observed`); decrease iff `target + tol < basis'` (delta `basis' − target`); `basis'` is written back at settlement.
+- Weights: drift iff any declared key's share is outside `share_within_tolerance(amount, total, share_bps, tolerance_bps)`, a declared key is missing, `unassigned > 0` or `foreign` is non-empty → `Update(attr)`.
+- Exact: inequality → `Update(attr)`.
+- Term: `CustomDrift.blocked` → `Blocked(E6103, reason)`; `due` → `Update(attr)`.
+- `role = policy` attributes are skipped; the policy owns them.
+
+**Inventory.** Funding comes from inventory, not raw idle balance. Inventory is keyed by chain, account and asset: `free = observed − reserved − held − earmarked`, checked. `reserved` is the account's declared `reserves` and `gas_reserve` (defaults: Base `0.002` ETH, Ethereum `0.02` ETH). Holds are `InFlight` (a transaction not yet included at or below the observed block) and `ActiveRun` (the spend ceilings of an approved run's executables without a pending record, keyed by run id). `earmarked` is the remaining amount of `Unsettled` and `Spendable` earmarks. A negative `free` blocks only the intents that need that key (`E6105`).
+
+**Rounds (DD-07).** A plan contains one round of executables. An intent whose inputs depend on a receipt (a bound id created by this plan, a bucket with `Unsettled` inputs, or on a sequential holder a discovered yield of a harvest in this plan) belongs to the next round and is shown as `next`, not approved. This applies to a Safe too, because MultiSend cannot chain return values.
+
+**Invariants (normative).**
+
+- `INV-DS-02`: every amount in a plan derives from a declared attribute or a pinned-block read.
+- `INV-DS-03`: observations and the pool snapshot for one chain share a block hash, and the approval commits to it.
+- `INV-DS-04`: plan after apply is empty within the declared tolerances.
+- `INV-DS-08`: destroy touches only managed resources; a fungible resource is managed as a whole balance.
+- `INV-DS-10`: diff is pure; equal plan inputs give an equal intent id (`FLOW-004`).
+
+#### Requirement: `FLOW-004` Pure Diff & Stable Intent Id (`INV-DS-10`)
+Equal plan inputs (desired, provider and mandate digests, observed state, pool snapshot, records, cost model, projected proceeds, and the pinned block's timestamp as the only clock) SHALL yield an equal intent id; permuting inputs SHALL NOT change it; changing a recipient, an enforcement mode, a reversibility, the account stack or its code, or any amount SHALL change it; changing only the block hash SHALL NOT.
+
+##### Scenario: Map order does not matter
+- **GIVEN** two plan inputs that differ only in the insertion order of the desired positions and observed reads
+- **WHEN** `hpm plan` computes the intent id of each
+- **THEN** both ids are equal.
+
+##### Scenario: Recipient address changes the id
+- **GIVEN** an approved plan with a 10 % recipient leg
+- **WHEN** only the recipient's address changes in the strategy and the plan is recomputed
+- **THEN** the intent id differs and a fresh approval is required (`INV-DS-11`).
+
+##### Scenario: Block hash alone does not change the id
+- **GIVEN** two observations that differ only in the pinned block hash
+- **WHEN** the intent id is computed for both
+- **THEN** both ids are equal, while the executable ids (which commit the plan block) differ.
+
 ---
 
 ## 2. Five Flow-Graph Optimization Passes (`REQ-C02`)
@@ -127,6 +224,8 @@ flowchart LR
   4. Reordering preserves every `HealthBand` intermediate floor.
 - **Netting Rule & Mandatory `RewriteWitness`**: Let $Q_{\text{net}} = \min(Q_A, Q_B)$. Then $Q_{\text{net}}$ bypasses external DEXs completely with **zero swap fee and zero price impact**; Position A's residual supply becomes $Q_A - Q_{\text{net}}$, Position B's residual demand becomes $Q_B - Q_{\text{net}}$, and an explicit `InternalNettingTransfer` edge records provenance so `hpm-accounting` (`SPEC-04`) preserves exact per-position cost basis.
 - **Reward-Checkpoint & Claim-Equivalence Guard (GPT-6.2-sol Failure Case #6)**: Because withdrawing and depositing the same nominal token amount can still alter vault share minting, reward checkpoints, or distinct per-position share minimums, Pass 2 MUST emit a verified `RewriteWitness` proving: (a) signed raw-unit conservation, (b) deterministic remainder allocation, (c) satisfaction of every child's individual share/output minimum, (d) intermediate funding availability, and (e) preservation of reward checkpoints / distinct user entitlements. If no valid `RewriteWitness` exists, the opposing flows stay separate!
+
+- **Credit classes (schema 2.0.0, `INV-DS-05`)**: each `TokenObligation` carries a credit class (`Reserved`, `EnforcedByBound`, `GuardBatch`, `Unenforced`). Pass 2 SHALL NOT net an `Unenforced` supplier, and nets a `GuardBatch` supplier only on an atomic holder and only inside one batch. Netting happens once, here; the router receives only residual deficits (`NettingMode::FlowOnly`, [SPEC-06](./06-convex-routing-and-indexing.md)).
 
 #### Requirement: `FLOW-002` Strict Conservation, Rewrite Witness & No Cross-Subsidy Under Netting
 Token flow netting SHALL emit a Creusot-validated `RewriteWitness` (`hpm-kernel::allocation_and_rewrites`), SHALL preserve exact token conservation per asset ($\sum \text{external\_in} - \sum \text{external\_out} = \sum \text{position\_net\_deltas}$), and SHALL NEVER reduce any child position's guaranteed `min_amount_out`, alter a required reward checkpoint, or breach its `RiskMandate`.
@@ -168,9 +267,11 @@ Token flow netting SHALL emit a Creusot-validated `RewriteWitness` (`hpm-kernel:
 
 ---
 
-## 3. Multi-Backend Execution Target Abstraction (`REQ-C03`)
+## 3. Execution Envelopes per Account Layer (`REQ-C03`)
 
-Execution backends are modeled as a **closed enum** `ExecutionTarget` (zero `dyn`). Every backend exposes an explicit `BackendCapabilities` struct; if an IR construct requires a capability the selected backend lacks, lowering fails deterministically with `E4005` (`UnsupportedCapability`) rather than silently approximating.
+On the schema-2.0.0 path execution is dispatched by `hpm-domain::AccountStack` ([ADR-029](../adr/029-accounts-enforcement-approval-and-state.md) §1): `Eoa` (holder = operator = submitter; one transaction per call; not atomic) and `Safe { safe: SafePin, submitter }` (`execTransaction` delegate-calling the pinned `MultiSendCallOnly`; inner `CALL` only; `safeTxGas = baseGas = gasPrice = 0`; atomic). A Makina Caliber variant follows in DS-2b. Standalone Weiroll and Multicall3 are not execution targets, because the protocol would see the executor as owner; Multicall3 stays for pinned reads and the Weiroll encoder for Makina leaves. The `ExecutionTarget` model below applies to schema-1.x plans only and is deleted in DS-6 (*owner confirmation pending*, design DD-14).
+
+**Schema 1.x.** Execution backends are modeled as a **closed enum** `ExecutionTarget` (zero `dyn`). Every backend exposes an explicit `BackendCapabilities` struct; if an IR construct requires a capability the selected backend lacks, lowering fails deterministically with `E4005` (`UnsupportedCapability`) rather than silently approximating.
 
 ```rust
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -229,6 +330,16 @@ pub struct BackendCapabilities {
 
 ### 3.1 Capability Matrix Across All Backends
 
+**Schema 2.0.0 holders:**
+
+| Holder | Envelope | Atomic | Exact output chaining | On-chain parts |
+|---|---|---|---|---|
+| EOA | one transaction per call | No | No | none |
+| Safe v1.4.1 | `execTransaction` → `MultiSendCallOnly` | Yes | No (MultiSend cannot chain return values) | canonical Safe contracts + `HpmPostConditionGuard` |
+| Makina Caliber (DS-2b) | `managePosition`, `harvest` with Merkle proofs | Yes | Yes (Weiroll VM) | the Caliber + the guard where a leaf allows it |
+
+**Schema 1.x backends:**
+
 | Backend | Atomic Multi-Call | `Transaction<T>` Return Wiring | Native ETH Value | `DELEGATECALL` | `msg.sender` Seen by Target | Merkle Proof Required |
 |---|---|---|---|---|---|---|
 | `Weiroll` | Yes (1 tx) | **Yes** (`0x00..0x7f` state slots) | Yes (`flags = 0x03`) | Yes (`flags = 0x00`, allowlisted) | Weiroll VM / Smart Account | No |
@@ -272,6 +383,77 @@ Bytes: 0..4       4..5           5..11                 11..12            12..32
    - For `MediciV1`: `leaf = keccak256(commands_hash || state_hash || abi.encode(uint128(bitmap)))`.
    - For `MakinaCoreV2` (`Caliber.sol`) / `MakinaX`: hashes commands, masked state, position & token metadata, and instruction type using the exact **double-hashed Merkle leaf** + MSB-first bitmap verified against deployed golden vectors, permitting mutable (`unchecked`) slots ONLY for typed numeric/bound fields with enforceable onchain limits while pinning recipients, spenders, and effective selectors. Active onchain Merkle root is fetched via eRPC (`eth_call`) at Stage 2 and verified **before** REVM simulation (`E5015` if leaf proof does not match active onchain root!).
 3. **Immutability Under Optimization**: Optimizer passes MUST NOT fuse, reorder, or mutate commands inside an approved Makina leaf; approved instructions are opaque verified units.
+
+### 3.4 Inclusion-Time Enforcement & `FC-10` Scope
+
+Every mandatory bound of a schema-2.0.0 step has exactly one inclusion-time enforcement mode, recorded in the plan and committed in the intent id ([ADR-029](../adr/029-accounts-enforcement-approval-and-state.md) §3; the canonical enforcement table is [SPEC-13](./13-desired-state-engine.md) §2).
+
+| Mode | Meaning |
+|---|---|
+| `BatchGuard { check }` | the guard call that closes the atomic batch checks it (deadline, codehash, beacon codehash, balance floor, snapshot max spend, snapshot balance delta, zero allowance) |
+| `NativeArg { call, arg }` | an argument in the exact calldata enforces it (min-out, exact amount, deadline, recipient); accepted only when pinned and non-vacuous |
+| `NativeCheck { call, command }` | a protocol-native check inside the same transaction, such as a router's balance-check command |
+| `Allowance` | the step's own exact approval caps what the consumer can pull (ERC-4626 `mint`) |
+| `SimulationGateOnly(reason)` | no on-chain point exists; allowed only for `CodeIdentityOnEoa`, `ProxyImplementationSlot`, `NativePrecompile`, `NonTokenReceipt`, `ProtocolRateOnEoa` (fixed-rate yield on a manifest-pinned target only) and `NoDeadlineArg`, each backed by a fresh simulation immediately before signing |
+
+**Mandatory-bound matrix** (verbatim from the change [design](../../openspec/changes/declarative-desired-state/design.md) §6.1):
+
+A step's bounds come from its provider declaration (`bound` blocks, yields with `enforced`, approvals) plus the engine's own (deadline, code identity of every call target). `hpm_lowering::assign_enforcement` gives each bound exactly one mode by this matrix; "refuse" means `E7100` and the step is not offered.
+
+| Bound | Yield class | EOA (sequential) | Safe (atomic batch, guard last) |
+|---|---|---|---|
+| Max spent (each consumed asset) | any | `NativeArg` on the exact amount argument **and** an exact approval (allowance = amount, DD-43), or `Allowance` alone when the step's exact approval caps what the consumer can pull (ERC-4626 `mint`); native value: `TxValue`. Refuse if none exists. | `NativeArg` where it exists, plus `BatchGuard` `SnapshotMaxSpend` per asset |
+| Min received | `market` | `NativeArg` (min-out argument) or `NativeCheck` (router balance check); else refuse | `NativeArg` where it exists, plus `BatchGuard` `SnapshotBalanceDelta` / `BalanceFloorCheck` |
+| Min received | `protocol_rate`, ERC-20 receipt | `NativeArg` if the call has one (Makina `minShares`, ERC-4626 `mint` shares); else `SimulationGateOnly(ProtocolRateOnEoa)` only for `rate = "fixed"` on a manifest-pinned target (Aave aToken); else refuse (DD-42) | `BatchGuard` `SnapshotBalanceDelta` |
+| Min received | `protocol_rate`, non-token receipt (stake amount, NFT liquidity) | `SimulationGateOnly(NonTokenReceipt)` plus a post-receipt `verify` | same |
+| Min received | `discovered` | none; never spent in the same round (`E7101`) | none; spending in the batch uses the simulated amount at the pinned block (`GuardBatch` credit), protected by revert on insufficient balance and the guard floors |
+| Deadline | `market` steps | `NativeArg` (deadline argument); else refuse | `BatchGuard` deadline (every batch) |
+| Deadline | other steps | `NativeArg` when the call has a deadline argument; else `SimulationGateOnly(NoDeadlineArg)`: signing happens right after the gate, and a transaction still pending at `expires_at` is cancelled by a 0-value self-send at its nonce (DD-42) | `BatchGuard` deadline (every batch) |
+| Recipient of value (claim, swap, withdraw, transfer) | any | `NativeArg` (the address is in the bytes); must equal the holder or a mandate-listed recipient; every address argument passes the provenance check (`E3108`) and the simulated trace passes the outflow allowlist (`E7105`, DD-44) | same, plus `BatchGuard` `SnapshotMaxSpend` on outflows |
+| Code identity of each call target | any | `SimulationGateOnly(CodeIdentityOnEoa)`; the holder's own code is re-observed at every gate (an EIP-7702 delegation to an unpinned delegate is `E7107`) | `BatchGuard` `CodehashCheck` (non-proxy, clones) / `BeaconCodehashCheck` (beacon proxies); EIP-1967 implementation slots `SimulationGateOnly(ProxyImplementationSlot)`; B20 `SimulationGateOnly(NativePrecompile)` plus the upgrade-window rule |
+| Allowance residue | any | exact approvals; a residual allowance after the round is drift and is revoked by the next plan (shown in the plan) | `approve(spender, 0)` after a consumer that may use less, plus `BatchGuard` `ZeroAllowanceCheck` for every approval in the batch |
+| Health | — | out of scope (no debt in DS-1 to DS-4b); a withdrawal while the holder has debt is refused by a precondition | same |
+
+No row needs a new check kind (DD-19). On a Safe the balance bounds are measured from the guard's transient snapshot taken by the batch's first inner call, so an inflow between plan and inclusion (accrual, an airdrop, a donation) neither loosens nor tightens them: `SnapshotBalanceDelta` checks `post − snapshot ≥ min`, `SnapshotMaxSpend` checks `snapshot − post ≤ max`. The calldata pre-balance sections (`BalanceDelta`, `MaxSpend`) stay for schema-1.x bundles only. `BalanceFloorCheck` is an absolute floor and needs no snapshot.
+
+#### Requirement: `FLOW-005` Every Mandatory Bound Has an Enforcement Mode (`INV-DS-06`)
+Lowering SHALL assign each mandatory bound of a step (max spent per consumed asset, min received, deadline, recipient of value, code identity of each call target, allowance residue) exactly one mode: `BatchGuard`, `NativeArg`, `NativeCheck`, an allowance cap set by the step's own exact approval, or `SimulationGateOnly` for the reasons `CodeIdentityOnEoa`, `ProxyImplementationSlot`, `NativePrecompile`, `NonTokenReceipt`, `ProtocolRateOnEoa` (only for a yield declared fixed-rate on a manifest-pinned target) and `NoDeadlineArg` (a non-market EOA step without a deadline argument, cancelled at expiry) only. A `NativeArg` SHALL be pinned in the encoded calldata and non-vacuous. A step with a mandatory bound and no permitted mode SHALL be refused with `E7100`.
+
+##### Scenario: Market swap without a minimum on an EOA
+- **GIVEN** an EOA swap leg whose venue offers no min-out argument and no balance check
+- **WHEN** `hpm plan` lowers the round
+- **THEN** the leg is shown as `refused E7100` and no executable is emitted for it.
+
+##### Scenario: Variable-rate vault exit on an EOA
+- **GIVEN** an EOA holder and an `erc4626.vault_position` whose desired amount is lowered
+- **WHEN** `hpm plan` assigns enforcement modes
+- **THEN** the `decrease` is refused with `E7100`, because ERC-4626 offers no native share cap on exit and the yield is not fixed-rate.
+
+#### Requirement: `FLOW-006` `FC-10` Scoped to Atomic Batches
+Every atomic batch that changes state SHALL open with the guard's transient balance snapshot and end with a `CALL` to the manifest-pinned `HpmPostConditionGuard` carrying at least one non-deadline check, its balance bounds measured from the snapshot, and nothing state-changing SHALL follow it. Sequential (EOA) steps SHALL NOT use the guard; each of their mandatory bounds SHALL be enforced by a native argument or in-transaction check, or the step is refused.
+
+##### Scenario: Donation between gate and inclusion (DS-2a exit)
+- **GIVEN** a Safe batch depositing into an ERC-4626 vault, and a donation to the vault between the gate and inclusion
+- **WHEN** the batch is included
+- **THEN** the guard's snapshot balance-delta check reverts the whole `execTransaction` and the Safe nonce is unchanged.
+
+##### Scenario: Guard not deployed
+- **GIVEN** a Safe holder on a chain whose manifest guard entry is `status = "predicted"`
+- **WHEN** `hpm plan` lowers a state-changing batch
+- **THEN** the plan fails closed with `E6101` ("guard not deployed") and no executable is emitted.
+
+#### Requirement: `FLOW-007` Enforced Credits Only; One Receipt at a Time (`INV-DS-05`, `INV-DS-07`)
+A step SHALL spend only reserved inventory and on-chain-enforced credits; spending an `Unenforced` yield in the round that produces it is `E7101`. A non-atomic sequence SHALL satisfy the mandate after every prefix (`E7102`) and SHALL submit the next executable only after the previous receipt is canonical at the proceed depth and the next step has been re-observed and re-simulated.
+
+##### Scenario: Claim output on an EOA
+- **GIVEN** an EOA compound policy whose harvest is due
+- **WHEN** `hpm plan` builds the round
+- **THEN** the claim is in this round, the swap and increase that spend its proceeds are shown as `next`, and the proceeds are earmarked at settlement.
+
+##### Scenario: Unsafe prefix
+- **GIVEN** an EOA sequence whose second of three steps leaves the holder outside its mandate
+- **WHEN** `hpm plan` simulates the sequence
+- **THEN** the sequence is refused with `E7102` naming the prefix.
 
 ---
 
@@ -386,6 +568,8 @@ The orchestrator SHALL NEVER pre-sign or auto-execute post-async destination bun
 
 ## 5. Pre-Execution Visualization & JSON Contract (`REQ-C05`, `XSPEC-02`)
 
+> **Schema 2.0.0:** plans are emitted as `PlanArtefact` (`schema = "hpm.plan/2"`, defined in `hpm-execution-ir::model`); `PlanResponse` below stays for schema 1.x until DS-6.
+
 This schema is the authoritative contract shared 1:1 between `crates/hpm-flow`, `crates/hpm-sim`, `crates/hpm-api` (`SPEC-09`), `bins/hpm-cli` (`SPEC-09`), and `apps/web` (`SPEC-10`). All monetary quantities serialize as **exact decimal strings** (full 256-bit integers — NEVER JSON floats!) alongside display-formatted helpers.
 
 ```rust
@@ -490,8 +674,9 @@ Every CLI `hpm plan` / `hpm simulate` / `hpm execute` prompt and Next.js executi
 2. **Base-Currency Delta & Dual Valuation**: Net portfolio value delta in `base_currency`, comparing `onchain_mark_base` vs `swap_realizable_base`, plus `inefficiency_gap_base` and `inefficiency_gap_bps`.
 3. **Gas & Bridge Cost Breakdown**: Per-chain EVM execution gas, EIP-1559 effective fee, Base L1 data fee + operator fee, bridge relayer fee, and total cost in `base_currency`.
 4. **Slippage & Inefficiency Attribution**: Separate display of swap price impact, aggregator/protocol fee, slippage tolerance, and gas drag (never double-counting impact).
-5. **Interactive / ASCII Flow DAG**: Nodes, token-flow edges, pooled/netted badges, `AtomicBundle` containers (`Weiroll` / `Makina` / `Multicall3` / `RawCalldata`), and explicit `AsyncBoundary` barriers showing `parallel_pre_async` vs `sequential_source_first` waves.
+5. **Interactive / ASCII Flow DAG**: Nodes, token-flow edges, pooled/netted badges, `AtomicBundle` containers (`Weiroll` / `Makina` / `Multicall3` / `RawCalldata` for schema 1.x; envelopes `EOA tx k/n` and `Safe batch` for schema 2.0.0), and explicit `AsyncBoundary` barriers showing `parallel_pre_async` vs `sequential_source_first` waves.
 6. **Anomaly & Scam-Drain Warnings (`risk_alerts: Vec<AnomalyAlert>`)**: Hard-blocking or explicit-override alerts for net base value drain $> \text{max\_drain\_bps}$, unexpected approvals, unverified codehashes, or recipient mismatches.
+7. **Enforcement & Reversibility (schema 2.0.0)**: per step, the enforcement mode of every bound, the reversibility label (`irreversible until <date>`, `permanent`, `exit is queued (<n> days)`), full recipient addresses, and rows for `defer` (earliest time), `blocked` (code and reason), `next` (next round) and `refused`.
 
 ---
 
@@ -505,3 +690,8 @@ Every CLI `hpm plan` / `hpm simulate` / `hpm execute` prompt and Next.js executi
 | Async bridge stall / timeout | `ArrivalVerifier` exceeds `timeout_secs` | Transition to `RefundRecovery`, never auto-submit Wave 1, surface bridge refund instructions (`SPEC-07`) |
 | Reorg after Wave 0 broadcast | Canonical block hash changes on source or dest chain | Transition to `ReorgInvalidated`, invalidate all `SimulationCertificate`s, re-observe from common ancestor |
 | Post-arrival state drift | Destination pool moved during bridge latency | Fresh REVM re-sim fails guard -> `ReplanRequired`; Wave 1 blocked until user approves refreshed plan |
+| Unenforceable bound (schema 2.0.0) | A mandatory bound has no permitted enforcement mode | `E7100`; the step is refused and no executable is emitted |
+| Unenforced credit spent in its round | A step consumes a discovered yield on a sequential holder in the round that produces it | `E7101`; the consumer moves to the next round |
+| Mandate broken at a prefix | A sequential (EOA) sequence leaves the mandate after some prefix | `E7102`; the sequence is refused |
+| Gate fails before a signature | Re-observation or re-simulation at the gate block fails | `E8102`; the run aborts and the user re-plans |
+| Crash before broadcast | Process dies between gate and send | No create is broadcast before its pending record is durable (`INV-DS-09`); recovery resumes the step with a fresh gate |

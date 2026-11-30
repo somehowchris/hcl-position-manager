@@ -4,6 +4,7 @@
 - **Status**: `DRAFT (Phase 1 — OpenSpec Normative Contract)`
 - **Owner**: `@lang-sim-architect`
 - **Primary Crate(s)**: `crates/hpm-accounting`, `crates/hpm-kernel`, `crates/hpm-domain`
+- **Amended**: 2026-11-30 by owner decision D6 (§4.1, held-out exception for one example file) and [ADR-028](../adr/028-declarative-desired-state-model.md) (§4.3a, desired-state flows)
 - **Consumed Interfaces**: `crates/hpm-protocols` (`ProtocolAdapter`), `crates/hpm-routing` (`RouteRequest`/`RoutePlan`), `crates/hpm-sim` (`SimulationReport`), `crates/hpm-rpc` (`ErpcClient`)
 - **Related Specifications**:
   - [01-hcl-language.md](./01-hcl-language.md) (Nested `position` declarations & semantic types)
@@ -271,6 +272,8 @@ The user designated three real onchain EVM addresses as **held-out end-to-end va
 
 > **NON-NEGOTIABLE HELD-OUT RULE**: No crate, protocol adapter, test helper, or UI component MAY hardcode, special-case, cache static precomputed outputs for, or branch on any of these three addresses. Every discovery, log replay, state reconstruction, valuation, and PnL computation MUST be **100% general for ANY arbitrary EVM address** and driven **exclusively via RPC-only queries through `erpc`** (`SPEC-08`).
 
+> **Owner exception D6 (2026-11-30, `ADR-010` row in `STATE.md` §4).** The desired-state example `examples/desired-state/04-saero-revenue-split.hcl` names held-out account `HO-02` as its holder, together with its stake ids, so that the DS-4b read-only proof exercises import and planning on a real account. It is the only file outside the governance documents that may carry that address or those ids. The proof reads the holder and the stake ids from the example's `# hpm:import` markers at run time and never names them, CI masks them in logs, and every discovery, import, valuation and plan path stays fully general: no crate, test helper, fixture, public doc or ADR names the address or branches on it. `xtask check-heldout` enforces this over every tracked text file against an explicit allowlist (the example plus the governance files that already carry the addresses). The rule above is otherwise unchanged.
+
 ### 4.2 RPC-Only Historical Position Reconstruction Pipeline
 
 Given any `(address: Address, chains: &[Chain], from: TimeOrBlock, to: TimeOrBlock, cadence: CheckpointCadence)`:
@@ -297,6 +300,17 @@ External capital inflows/outflows ($\text{CF}_k$: wallet deposits into tracked s
    *(Sub-periods with zero starting capital are cleanly skipped rather than dividing by zero; full-exit -> re-entry periods chain cleanly via explicit `ActiveSegment` spans.)*
 3. **Money-Weighted Return (MWR / XIRR)** — dollar-weighted return solving $\text{NPV}(r) = \sum_{j} \text{CF}_j \cdot (1 + r)^{-(t_j - t_0)/T} + \text{NAV}_M \cdot (1 + r)^{-1} = 0$ via deterministic fixed-point bisection in `[-99.99%, +10,000%]` (exact convergence criterion $\Delta r \le 1\text{ bps}$, zero NaN/Inf).
 4. **Cost-Basis Lot Tracking**: Supports explicit configurable `CostBasisMethod::Fifo | WeightedAverage | SpecificId` tracking tax/accounting lots per `(PositionId, AssetId)` across partial withdrawals (`withdraw { mode = "partial" }`) and nested migrations.
+
+### 4.3a Desired-State Flows (schema 2.0.0, `ADR-028`)
+
+The desired-state engine moves value between managed positions and to declared recipients. Its ledger entries are classified from the state records of `hpm-runtime` ([SPEC-13](./13-desired-state-engine.md) §4), never from memo text:
+
+1. **Claimed income is in the PnL identity (DS-0).** `LotLedger` keeps `cumulative_ordinary_income_base`, incremented on every `YieldOrIncentiveClaim`; `verify_pnl_conservation` checks `NAV_end − NAV_start − external flows = ordinary income claimed + realised capital PnL + unrealised capital PnL`.
+2. **Distributions are not losses (DS-0).** A transfer to a mandate-listed recipient is `CashFlowKind::Distribution`, an external outflow with a typed `counterparty: Option<Address>`; it is never counted as a realised loss.
+3. **Internal transfers move basis (DS-0).** A transfer between two managed positions of one holder moves cost basis without realising PnL (`record_internal_transfer`).
+4. **Earmark-backed inflows are claims (DS-4).** Proceeds recorded as earmarks are claims with lot id `txhash:logIndex`, so processing the same receipt twice changes nothing.
+5. **Basis is carried into reinvested positions (DS-4b).** A vault deposit from a stake's revenue moves the earmark's basis into the share lot; a stake increase from its own revenue moves the reward basis into the stake position.
+6. **Price movement is never earnings.** A distribution leg moves only realised proceeds measured from receipts; a rise in a position's mark value creates no earmark.
 
 ### 4.4 External-Tooling Reconciliation Export Format (`HistoricalAnalyticsExport`)
 
