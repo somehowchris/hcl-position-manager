@@ -11,7 +11,19 @@
 //! sequence, its acquisition time and its original quantity wherever an internal transfer moves
 //! it. A position relieves its lots in order of acquisition time, then sequence, and holds at most
 //! one lot per acquisition: a slice that returns to a position holding the rest of its lot rejoins
-//! it. Internal transfers that bring every slice back therefore change no later relief.
+//! it.
+//!
+//! What a round trip of internal transfers that brings every slice back leaves behind depends on
+//! the [`CostBasisMethod`]:
+//! - Under `Fifo` and `SpecificId` every lot's quantity, basis, date and place in the relief order
+//!   are as they were, so no later relief changes. A lot that left its position entirely comes
+//!   back as a new lot under the transfer's derived name, which [`LotLedger::open_lot_of`] finds.
+//! - Under `WeightedAverage` a slice leaves its position at that position's average cost. A slice
+//!   that passes through a position holding lots that stay there therefore comes back at that
+//!   position's average, and those lots take the same average. Each transfer moves exactly the
+//!   basis it reports from one position to the other, so quantities, dates and the ledger's total
+//!   basis are conserved, but a position's basis can differ from what it would be without the
+//!   transfers.
 //!
 //! Because a single point-in-time onchain position snapshot CANNOT recover original principal or
 //! cost basis (GPT-6.2-sol §3), principal and realized `PnL` are derived deterministically from
@@ -84,7 +96,9 @@ pub enum LedgerOperation {
     /// Lots and their basis left the source position of an internal transfer
     /// ([`LotLedger::record_internal_transfer`]).
     TransferOut,
-    /// The basis of an internal transfer entered the destination position as a new lot.
+    /// The basis of an internal transfer entered the destination position, each slice rejoining
+    /// the open lot of its acquisition there or opening a new one
+    /// ([`LotLedger::record_internal_transfer`]).
     TransferIn,
 }
 
@@ -163,7 +177,7 @@ pub struct TaxLot {
     pub remaining_quantity: U256,
     /// Remaining cost basis in smallest units of `base_currency`; under
     /// [`CostBasisMethod::WeightedAverage`] each relief resets it to the lot's share of its
-    /// position's basis.
+    /// position's basis ([`LotLedger::record_disposal`] states the rounding).
     pub remaining_cost_base: U256,
 }
 
@@ -278,7 +292,10 @@ pub struct DistributionRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransferRequest {
     /// Unique id of this transfer (for example `txhash:logIndex`); a replay is refused. A moved
-    /// slice that opens a lot in the destination names it `<transfer_id>/<source lot id>`.
+    /// slice that opens a lot in the destination names it `<transfer_id>/<source lot id>`. A slice
+    /// opens a lot whenever the destination holds no open lot of its acquisition, also when it
+    /// returns to a position it left entirely; `SpecificId` callers find that lot with
+    /// [`LotLedger::open_lot_of`] from the slice's [`ConsumedLot::acquisition_seq`].
     pub transfer_id: String,
     /// Source position whose lots are relieved.
     pub from_position_id: PositionId,
@@ -459,8 +476,9 @@ impl LotLedger {
     /// [`AcquisitionSeq`]), a lot relieved in part giving up its basis pro rata, rounded down.
     /// `WeightedAverage` relieves `⌊pool basis · quantity / pool quantity⌋` and takes the units in
     /// that same order, so every lot keeps its date and quantity; the relieved and the remaining
-    /// basis are each spread over their lots by quantity. `SpecificId` relieves the named lot like
-    /// `Fifo` relieves one.
+    /// basis are each spread over their lots by quantity: in relief order, each lot takes the
+    /// step it adds to `⌊basis · cumulative quantity / total quantity⌋`, so the shares sum to the
+    /// basis exactly. `SpecificId` relieves the named lot like `Fifo` relieves one.
     ///
     /// Guarantees exact cost-basis conservation AND full atomicity: if any lot relief or checked
     /// arithmetic step fails, no lots, counters, or journal entries are modified.
@@ -576,12 +594,17 @@ impl LotLedger {
     /// realising `PnL` or touching external cash flow.
     ///
     /// The source lots are relieved with the configured [`CostBasisMethod`]. Each relieved slice
-    /// keeps its acquisition's sequence, time and original quantity, and carries its basis into
-    /// the destination: it rejoins the destination's open lot of the same acquisition if there is
-    /// one, and otherwise opens a lot named `<transfer_id>/<source lot id>` in its place in the
-    /// destination's relief order. Lot order, holding periods and specific identification
-    /// therefore survive a transfer, and transfers that bring every slice back change no later
-    /// relief; [`Self::open_lot_of`] names the destination lot of each slice. The journal gets a
+    /// keeps its acquisition's sequence, time and original quantity, and carries the basis it was
+    /// relieved at into the destination: it rejoins the destination's open lot of the same
+    /// acquisition if there is one, and otherwise opens a lot named `<transfer_id>/<source lot id>`
+    /// in its place in the destination's relief order, also when it returns to a position it left
+    /// entirely. Lot order, holding periods and specific identification therefore survive a
+    /// transfer, and [`Self::open_lot_of`] finds the destination lot of each slice from its
+    /// [`ConsumedLot::acquisition_seq`]. Under `Fifo` and `SpecificId` transfers that bring every
+    /// slice back change no later relief; under `WeightedAverage` the slices leave at the source
+    /// position's average cost, so a slice that passes through a position holding lots that stay
+    /// there can come back with another basis (see the [module docs](crate::ledger)). The journal
+    /// gets a
     /// [`LedgerOperation::TransferOut`] entry for the source and a [`LedgerOperation::TransferIn`]
     /// entry for the destination, both [`CashFlowKind::InternalRebalance`] with zero cash flow and
     /// `transfer_id` as their entry id. Atomic like [`Self::record_disposal`].
