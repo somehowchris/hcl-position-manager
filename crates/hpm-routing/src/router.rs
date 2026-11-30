@@ -1028,7 +1028,12 @@ fn validate_v2_request(request: &RouteRequest) -> Result<(), RoutingError> {
 }
 
 /// Applies `legs` in execution order to `working`, so later trades see post-trade pool state.
+///
+/// The legs were just replayed on the same state, so any failure here is a divergence between
+/// replay and commit, a fault of the whole request.
 fn commit_legs(working: &mut PoolSnapshot, legs: &[SwapLeg]) -> Result<(), RoutingError> {
+    const DIVERGED: RoutingError =
+        RoutingError::InvalidSnapshot("committed leg diverged from its Stage-4 replay");
     for leg in legs {
         let tid_in = resolve_asset_token_id(working, leg.token_in)?;
         let tid_out = resolve_asset_token_id(working, leg.token_out)?;
@@ -1039,11 +1044,9 @@ fn commit_legs(working: &mut PoolSnapshot, legs: &[SwapLeg]) -> Result<(), Routi
             tid_out,
             leg.amount_in,
         )
-        .map_err(|err| RoutingError::from_protocol_error(leg.pool_id, err))?;
+        .map_err(|_| DIVERGED)?;
         if applied.amount_out != leg.expected_amount_out {
-            return Err(RoutingError::InvalidSnapshot(
-                "committed leg diverged from its Stage-4 replay output",
-            ));
+            return Err(DIVERGED);
         }
     }
     Ok(())
