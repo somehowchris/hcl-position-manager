@@ -3067,6 +3067,7 @@ dependencies = [
  "alloy-rpc-client",
  "alloy-rpc-types-eth",
  "alloy-sol-types",
+ "axum",
  "base-common-evm",
  "bytes",
  "hex",

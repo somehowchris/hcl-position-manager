@@ -13,6 +13,7 @@ alloy-primitives.workspace = true
 alloy-rpc-client.workspace = true
 alloy-rpc-types-eth.workspace = true
 alloy-sol-types.workspace = true
+axum.workspace = true
 base-common-evm.workspace = true
 bytes.workspace = true
 hex.workspace = true
