@@ -4,9 +4,11 @@
  * Vocs loads this file (docs/pages/_root.css) and Vite bundles it after the Vocs stylesheet.
  * Every Vocs rule sits in a cascade layer, so the plain rules below win without important flags.
  * Colours come only from Glacier Ledger tokens (var(--gl-*), generated from
- * apps/web/src/styles/tokens.css) and Vocs tokens (var(--vocs-*)). light-dark() pairs follow
- * the color-scheme Vocs sets on <html>.
- * `cargo run -p xtask -- docs check` lints this file; `docs assemble` checks the built site.
+ * apps/web/src/styles/tokens.css) and Vocs tokens (var(--vocs-*)). The build compiles each
+ * light-dark() pair to var(--lightningcss-light, …) var(--lightningcss-dark, …) and defines
+ * neither switch: Vocs' stylesheet flips them on :root, for a dark OS and for [data-vocs-theme].
+ * `cargo run -p xtask -- docs check` lints this file; `docs assemble` checks the built site,
+ * those switches included.
  *
  * The look: no gradients, no boxed tables, quiet inline code, prose at a readable measure,
  * and table rows with room to breathe.
