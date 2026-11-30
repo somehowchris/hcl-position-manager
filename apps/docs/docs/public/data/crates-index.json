@@ -1102,7 +1102,7 @@
         "type_aliases": 0
       },
       "rustdoc_path": "/rustdoc/hpm_sim/index.html",
-      "summary": "100% local REVM (`=42.0.1`) + Alloy EVM (`=0.38.0`) + Base EVM simulation engine with static-dispatch `HpmInspector`, explicit chain-rule hardfork selection, ABI revert decoding, and all 7 scam/drain anomaly guards.",
+      "summary": "100% local REVM (`=43.0.3`) + Alloy EVM (`=0.39.0`) + Base EVM (`base/base` `990694f`) simulation engine with static-dispatch `HpmInspector`, explicit chain-rule hardfork selection, ABI revert decoding, and all 7 scam/drain anomaly guards.",
       "version": "0.1.0",
       "workspace_deps": [
         "hpm-domain",

@@ -8,7 +8,7 @@ all-features = false
 version = 2
 yanked = "deny"
 ignore = [
-  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 transitively pinned by elliptic-curve 0.13.8 (^0.5) via revm-precompile 42.0.1 & alloy-signer 2.6.1; revm-precompile operates on public EVM inputs and production signing uses out-of-process HSM/KMS/WalletConnect/EIP-1193/EIP-712 QR per docs/research/evm-devsecops/OFFCHAIN_EVM_DEVSECOPS.md; remove once Alloy/REVM migrate to elliptic-curve 0.14 / crypto-bigint >= 0.7.6" },
+  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 transitively pinned by elliptic-curve 0.13.8 (^0.5) via revm-precompile 43.0.3 (k256, p256) & alloy-signer 2.6.1; revm-precompile operates on public EVM inputs and production signing uses out-of-process HSM/KMS/WalletConnect/EIP-1193/EIP-712 QR per docs/research/evm-devsecops/OFFCHAIN_EVM_DEVSECOPS.md; remove once Alloy/REVM migrate to elliptic-curve 0.14 / crypto-bigint >= 0.7.6" },
 ]
 
 [licenses]
