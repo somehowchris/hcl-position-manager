@@ -24,10 +24,13 @@ Verifies with zero external Python dependencies:
   3. Built-in `--self-test` mutation suite: body mutations (extra `Err(...)` branch, mutated
      arithmetic op, mutated error variant, mutated loop mutability, hidden code in OOB `else`
      branch, restoring-vs-Knuth swap, at least one per Kernel D function and per Kernel C
-     gate) and whole-source mutations (a helper rebound to a same-signature stub, aliased,
-     or reached through a glob; `#[requires(false)]`; weakened `ensures`, invariants and logic
-     specs; a removed or non-decreasing variant; a hand-written `PartialEq`; a shadowing
-     inline module) ALL fail for their stated reason, and the unmutated sources pass.
+     gate), whole-source mutations of either side (a helper rebound to a same-signature stub,
+     aliased, or reached through a glob; `#[requires(false)]`; weakened `ensures`, invariants
+     and logic specs; a removed or non-decreasing variant; a hand-written `PartialEq`; a
+     shadowing inline module; a `#[path]` module; a cfg split around the test module; a
+     crate-root re-export of a wrapper; `include!`; a disallowed production attribute) and
+     crate-manifest mutations (`[lib] path`, a proc-macro dependency, a build script) ALL fail
+     for their stated reason, and the unmutated sources pass.
   4. Every shared constant, enum variant set, struct field definition and `#[derive]` list
      matches identically.
   5. ZERO `#[trusted]` escapes, zero deprecated `#[open]`/`#[predicate]`, zero `unsafe`,
@@ -52,6 +55,16 @@ Verifies with zero external Python dependencies:
        `#[logic]` functions and the mirrored enums, structs and constants; no `impl`, `trait`,
        `mod`, `macro_rules!`, and each mirrored function is defined exactly once.
   7. `verification/creusot/Cargo.toml` & `Cargo.lock` pin crates.io `creusot-contracts = "0.8.0"`.
+  8. The checked files are the compiled files, on both sides (`check_compiled_sources`,
+     `check_crate_manifests`): only `#[cfg(test)]` modules (and `extern crate`) are stripped,
+     found on string-aware tokens, and code after them is checked; no other `cfg`/`cfg_attr`,
+     `cfg!`, `#[path]` or `include!`; each `lib.rs` declares exactly its sibling files as plain
+     `pub mod <name>;`; every mirrored function, type and constant is defined only in its
+     expected file and the crate root re-exports it from there; production attributes on
+     mirrored items are limited to `doc`/`must_use`/`inline`/`expect`/`allow` (`derive` on
+     types); neither crate sets `[lib] path`, has a build script or takes a library
+     dependency beyond the mirror's `creusot-contracts`; raw strings and raw identifiers, which
+     the tokenizer does not model, fail closed.
 """
 
 from __future__ import annotations
@@ -60,6 +73,7 @@ import hashlib
 import pathlib
 import re
 import sys
+import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -271,9 +285,60 @@ def strip_comments(src: str) -> str:
     return "".join(out)
 
 
+CFG_TEST_ATTR: tuple[str, ...] = ("#", "[", "cfg", "(", "test", ")", "]")
+
+
+def _cfg_test_items(cleaned: str) -> tuple[list[tuple[int, int]], list[str]]:
+    """Character spans of the items `#[cfg(test)]` gates in comment-stripped `cleaned`, found on
+    string-aware tokens (a brace inside a string or char literal neither opens nor closes the
+    module). Only `mod <name> { ... }`, `mod <name>;` and `extern crate <name>;` may be gated;
+    anything else is reported, so test-only code cannot stand in for compiled code."""
+    toks = [(m.group(), m.start(), m.end()) for m in FILE_TOKEN_RE.finditer(cleaned)]
+    texts = [tok for tok, _, _ in toks]
+    spans: list[tuple[int, int]] = []
+    errors: list[str] = []
+    i = 0
+    while i < len(texts):
+        if tuple(texts[i : i + len(CFG_TEST_ATTR)]) != CFG_TEST_ATTR:
+            i += 1
+            continue
+        k = i + len(CFG_TEST_ATTR)
+        if k < len(texts) and texts[k] == "pub":
+            k += 1
+        head = texts[k : k + 4]
+        end = -1
+        if len(head) >= 3 and head[0] == "mod" and is_ident(head[1]) and head[2] == "{":
+            end = find_matching_delim(texts, k + 2, "{", "}")
+        elif len(head) >= 3 and head[0] == "mod" and is_ident(head[1]) and head[2] == ";":
+            end = k + 2
+        elif head[:2] == ["extern", "crate"] and len(head) == 4 and is_ident(head[2]) and head[3] == ";":
+            end = k + 3
+        if end == -1:
+            line = cleaned.count("\n", 0, toks[i][1]) + 1
+            what = "an unterminated module" if head[:1] == ["mod"] and head[2:3] == ["{"] else (
+                "something other than a test module or `extern crate`"
+            )
+            errors.append(f"line {line}: `#[cfg(test)]` gates {what}")
+            i = k
+            continue
+        spans.append((toks[i][1], toks[end][2]))
+        i = end + 1
+    return (spans, errors)
+
+
 def strip_cfg_tests(src: str) -> str:
-    idx = src.find("#[cfg(test)]")
-    return src[:idx] if idx != -1 else src
+    """`src` without comments and without its `#[cfg(test)]` modules (and `extern crate`), line
+    numbers kept. Everything else stays, including code after a test module."""
+    cleaned = strip_comments(src)
+    spans, _ = _cfg_test_items(cleaned)
+    out: list[str] = []
+    last = 0
+    for start, end in spans:
+        out.append(cleaned[last:start])
+        out.append("\n" * cleaned.count("\n", start, end))
+        last = end
+    out.append(cleaned[last:])
+    return "".join(out)
 
 
 # Strict explicit allowlist of proof/lint-only attributes permitted to be stripped
@@ -768,7 +833,7 @@ def extract_struct_fields(src: str, struct_name: str) -> list[str]:
 # ---------------------------------------------------------------------------------------------
 
 FILE_TOKEN_RE = re.compile(
-    r'"(?:\\.|[^"\\])*"'
+    r'"(?:\\[\s\S]|[^"\\])*"'
     r"|'(?:\\.|[^'\\])'"
     r"|[A-Za-z_][A-Za-z0-9_]*"
     r"|0x[0-9a-fA-F_]+|[0-9][0-9_]*(?:u8|u16|u32|u64|u128|usize)?"
@@ -1349,7 +1414,12 @@ def check_structure(prod_src: dict[str, str], cre_src: dict[str, str]) -> tuple[
             if count != 1:
                 errors.append(f"{file}::{fn_name} defined {count} times")
 
-    # Shared enums and structs derive the same traits (no hand-written `PartialEq`).
+    # Shared enums and structs derive the same traits (no hand-written `PartialEq`), and carry no
+    # attribute that changes them (`repr`, a proc macro, ...).
+    for type_name, (prod_file, _) in {**EXPECTED_ENUMS, **EXPECTED_STRUCTS, **EXPECTED_CONSTS}.items():
+        for attr in (a for d in prod_tables[prod_file].items.get(type_name, []) for a in d.attrs):
+            if attr_name(attr) not in PROD_TYPE_ATTRS:
+                errors.append(f"{prod_file}::{type_name}: attribute `#[{' '.join(attr)}]` is not allowed on a mirrored item")
     for type_name, (prod_file, creusot_file) in {**EXPECTED_ENUMS, **EXPECTED_STRUCTS}.items():
         derives = []
         for table in (prod_tables[prod_file], cre_tables[creusot_file]):
@@ -1372,7 +1442,11 @@ def check_structure(prod_src: dict[str, str], cre_src: dict[str, str]) -> tuple[
         errors.extend(check_body_bindings(prod_tables, prod_file, fn_name, p_item.body, 0))
         errors.extend(check_body_bindings(cre_tables, creusot_file, fn_name, c_item.body, 1))
 
-        # Attributes: contracts aside, the mirror carries only attributes production carries.
+        # Attributes: production carries only attributes that do not change the computation, and
+        # contracts aside, the mirror carries only attributes production carries.
+        for attr in p_item.attrs:
+            if attr_name(attr) not in PROD_FN_ATTRS:
+                errors.append(f"{prod_file}::{fn_name}: attribute `#[{' '.join(attr)}]` is not allowed on a mirrored function")
         prod_attrs = {" ".join(a) for a in p_item.attrs if attr_name(a) != "doc"}
         for attr in c_item.attrs:
             if attr_name(attr) in ("requires", "ensures", "doc"):
@@ -1440,6 +1514,157 @@ def check_structure(prod_src: dict[str, str], cre_src: dict[str, str]) -> tuple[
     return (errors, loops_checked)
 
 
+# Attributes a production item that is mirrored may carry: none changes what the item computes.
+# A conditional-compilation, `path`, `export_name`, proc-macro or any other attribute fails.
+PROD_FN_ATTRS: frozenset[str] = frozenset({"doc", "must_use", "inline", "expect", "allow"})
+PROD_TYPE_ATTRS: frozenset[str] = frozenset({"doc", "derive", "expect", "allow"})
+# Attributes and macros that make the compiled source differ from the file the checker reads.
+REDIRECTING_ATTRS: frozenset[str] = frozenset({"cfg", "cfg_attr", "path"})
+REDIRECTING_MACROS: frozenset[str] = frozenset({"cfg", "include"})
+# Lexical forms `strip_comments` and `FILE_TOKEN_RE` do not model fail closed rather than
+# mis-tokenize: a raw string (`r"..."`, `r#"..."#`, `br`/`cr`) can hold a `"`, a raw identifier
+# (`r#name`) hides a name from the definition scans, and `'"'` opens a string for `strip_comments`.
+RAW_PREFIXES: frozenset[str] = frozenset({"r", "br", "cr"})
+QUOTE_CHAR_RE = re.compile(r"'\\?\"'")
+
+
+def unmodelled_lexemes(cleaned: str) -> list[str]:
+    found: list[str] = []
+    toks = list(FILE_TOKEN_RE.finditer(cleaned))
+    for cur, nxt in zip(toks, toks[1:]):
+        if cur.group() in RAW_PREFIXES and nxt.start() == cur.end() and nxt.group()[0] in ('"', "#"):
+            found.append("raw string literal or raw identifier")
+    if QUOTE_CHAR_RE.search(cleaned):
+        found.append("char literal `'\"'`")
+    return found
+
+
+def _attributes(tokens: list[str]) -> list[tuple[str, ...]]:
+    """Every outer or inner attribute in a token stream, as its tokens inside `[...]`."""
+    out: list[tuple[str, ...]] = []
+    for i, tok in enumerate(tokens):
+        if tok != "#":
+            continue
+        open_idx = i + 2 if i + 1 < len(tokens) and tokens[i + 1] == "!" else i + 1
+        if open_idx < len(tokens) and tokens[open_idx] == "[":
+            close = find_matching_delim(tokens, open_idx, "[", "]")
+            out.append(tuple(tokens[open_idx + 1 : close if close != -1 else len(tokens)]))
+    return out
+
+
+def check_compiled_sources(prod_src: dict[str, str], cre_src: dict[str, str]) -> list[str]:
+    """The files the checker reads are the files rustc compiles, on both sides: test modules are
+    the only conditionally compiled code; nothing is redirected by `#[path]`, `include!` or a
+    `cfg`; each `lib.rs` declares exactly its sibling files as plain `pub mod <name>;`; and each
+    mirrored function, type and constant is defined only in its expected file, which is where
+    the crate root re-exports it from (no same-named wrapper elsewhere)."""
+    errors: list[str] = []
+    expected_fns = {**EXPECTED_PUBLIC_FUNCTIONS, **EXPECTED_INTERNAL_FUNCTIONS}
+    expected_types = {**EXPECTED_ENUMS, **EXPECTED_STRUCTS, **EXPECTED_CONSTS}
+    for side, idx, srcs in (("production", 0, prod_src), ("mirror", 1, cre_src)):
+        compiled: dict[str, str] = {}
+        for name, raw in sorted(srcs.items()):
+            cleaned = strip_comments(raw)
+            for desc in unmodelled_lexemes(cleaned):
+                errors.append(f"{side} {name}: {desc} (not modelled by the checker)")
+            _, gate_errors = _cfg_test_items(cleaned)
+            errors.extend(f"{side} {name}: {err}" for err in gate_errors)
+            compiled[name] = strip_cfg_tests(raw)
+            tokens = FILE_TOKEN_RE.findall(compiled[name])
+            if '"' in tokens:
+                errors.append(f"{side} {name}: unterminated string literal")
+            for attr in _attributes(tokens):
+                segments = attr_name(attr).split("::")
+                if REDIRECTING_ATTRS & set(segments):
+                    errors.append(
+                        f"{side} {name}: `#[{' '.join(attr)}]` conditionally compiles or redirects "
+                        "code outside a test module"
+                    )
+            for k in range(len(tokens) - 1):
+                if tokens[k] in REDIRECTING_MACROS and tokens[k + 1] == "!" and (k == 0 or tokens[k - 1] != "."):
+                    errors.append(f"{side} {name}: `{tokens[k]}!` outside a test module")
+
+        # The crate root declares exactly the sibling files, as plain `pub mod <name>;`, and
+        # otherwise holds only imports and inner attributes.
+        lib = build_module_table("lib.rs", srcs.get("lib.rs", ""))
+        declared: list[str] = []
+        for item in lib.all_items:
+            if item.kind == "mod":
+                if item.tokens != ("pub", "mod", item.name, ";") or any(attr_name(a) != "doc" for a in item.attrs):
+                    errors.append(f"{side} lib.rs: module `{item.name}` is not a plain `pub mod {item.name};`")
+                declared.append(item.name)
+            elif item.kind not in ("use", "inner_attr"):
+                errors.append(f"{side} lib.rs: forbidden `{item.kind}` item `{item.name}`")
+        files = sorted(name.removesuffix(".rs") for name in srcs if name != "lib.rs")
+        if sorted(declared) != files:
+            errors.append(f"{side} lib.rs declares modules {sorted(declared)}, the source files are {files}")
+
+        # A mirrored item is defined in its expected file only, and the root re-exports it from there.
+        tables = {name: build_module_table(name, src) for name, src in srcs.items()}
+        for item_name, item_files in sorted({**expected_fns, **expected_types}.items()):
+            pattern = rf"\b(?:fn|enum|struct|union|const|static|type|trait|mod)\s+{re.escape(item_name)}\b"
+            for name, text in sorted(compiled.items()):
+                if name != item_files[idx] and re.search(pattern, text):
+                    errors.append(
+                        f"{side} {name}: defines `{item_name}`, which only {item_files[idx]} may define"
+                    )
+            if item_name in EXPECTED_INTERNAL_FUNCTIONS:
+                continue
+            binding = resolve_item_in(tables, "lib.rs", item_name, 0)
+            if not (isinstance(binding, Binding) and (binding.scope, binding.name) == (item_files[idx], item_name)):
+                shown = binding if isinstance(binding, str) else f"{binding.scope}::{binding.name}"
+                errors.append(
+                    f"{side} lib.rs: re-export `{item_name}` resolves to {shown}, "
+                    f"expected {item_files[idx]}::{item_name}"
+                )
+    return errors
+
+
+# The library dependencies each crate may have: hpm-kernel none (it is zero-dependency, so no
+# proc-macro attribute can rewrite it), the mirror only `creusot-contracts`.
+ALLOWED_LIB_DEPENDENCIES: dict[str, frozenset[str]] = {
+    "crates/hpm-kernel/Cargo.toml": frozenset(),
+    "verification/creusot/Cargo.toml": frozenset({"creusot-contracts"}),
+}
+
+
+def check_crate_manifests(manifests: dict[str, str], build_scripts: list[str]) -> list[str]:
+    """Neither crate moves its library root (`[lib] path`), runs a build script or takes a
+    library dependency beyond `ALLOWED_LIB_DEPENDENCIES`, so `src/lib.rs` and its siblings are
+    the compiled sources and no proc macro rewrites them."""
+    errors: list[str] = []
+    for name, text in sorted(manifests.items()):
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as err:
+            errors.append(f"{name}: unparsable manifest ({err})")
+            continue
+        lib = data.get("lib", {})
+        if "path" in lib:
+            errors.append(f"{name}: `[lib] path = {lib['path']!r}` moves the library root away from src/lib.rs")
+        if data.get("package", {}).get("build") not in (None, False):
+            errors.append(f"{name}: `package.build` runs a build script")
+        tables = [data] + list(data.get("target", {}).values())
+        deps = {dep for table in tables for key in ("dependencies", "build-dependencies") for dep in table.get(key, {})}
+        extra = sorted(deps - ALLOWED_LIB_DEPENDENCIES.get(name, frozenset()))
+        if extra:
+            errors.append(f"{name}: library or build dependencies {extra} beyond the allowed set")
+    errors.extend(f"{path}: a build script could change what is compiled" for path in build_scripts)
+    return errors
+
+
+def load_manifests() -> tuple[dict[str, str], list[str]]:
+    crates = {
+        "crates/hpm-kernel/Cargo.toml": PROD_DIR.parent,
+        "verification/creusot/Cargo.toml": CREUSOT_ROOT,
+    }
+    manifests = {rel: (root / "Cargo.toml").read_text(encoding="utf-8") for rel, root in crates.items()}
+    build_scripts = [
+        str((root / "build.rs").relative_to(REPO_ROOT)) for root in crates.values() if (root / "build.rs").exists()
+    ]
+    return (manifests, build_scripts)
+
+
 def load_sources() -> tuple[dict[str, str], dict[str, str]]:
     """Read every production kernel source and every Creusot mirror source, keyed by file name."""
     prod_src = {p.name: p.read_text(encoding="utf-8") for p in sorted(PROD_DIR.glob("*.rs"))}
@@ -1468,7 +1693,10 @@ def load_mirrored_functions(
     return (prod, cre)
 
 
+# A source transform rewrites one dict of sources: mirror files keyed by their name, production
+# files by `PROD + <name>`.
 SourceTransform = Callable[[dict[str, str]], dict[str, str]]
+PROD = "prod/"
 
 KA = "kernel_a_fixed_point_guards.rs"
 KB = "kernel_b_allocation_nav.rs"
@@ -1532,9 +1760,51 @@ _KD_KERNEL_A_IMPORT = (
     "    BPS_DENOMINATOR, KernelMathError, Rounding, checked_mul_div_u128, mul_u128_wide,\n};"
 )
 
-# Whole-source mutations: each rewrites the mirror sources and must make `collect_errors`
-# report an error containing the stated text (the binding, precondition, contract, loop or
-# item check it targets), not merely some error.
+PD = PROD + "policy_math.rs"
+PR = PROD + "risk_guards.rs"
+PS = PROD + "schedule_and_approval.rs"
+PLIB = PROD + "lib.rs"
+_PROD_THRESHOLD_FN = "#[must_use]\npub const fn compound_threshold_met("
+_PROD_POLICY_REEXPORT = (
+    "    ExactAllocationCheck, TimeGate, check_exact_allocation, compound_threshold_met,\n"
+)
+_PROD_TESTS_HEAD = "#[cfg(test)]\nmod tests {\n    use std::vec;\n"
+
+
+def _prod_cfg_split_compound_threshold(src: dict[str, str]) -> dict[str, str]:
+    """Keep the faithful `compound_threshold_met` for `cfg(test)`/rustdoc and compile a copy that
+    reports a harvest when the threshold overflows everywhere else, after the test module."""
+    text = src[PD]
+    start = text.index(_PROD_THRESHOLD_FN)
+    end = text.index("\n}\n", start) + len("\n}\n")
+    faithful = text[start:end]
+    mutated = faithful.replace("        return false;\n    };\n    let Some(threshold_hi)",
+                               "        return true;\n    };\n    let Some(threshold_hi)", 1)
+    assert mutated != faithful
+    return {
+        **src,
+        PD: text[:start] + "#[cfg(any(test, doc))]\n" + faithful + text[end:]
+        + "\n#[cfg(not(any(test, doc)))]\n" + mutated,
+    }
+
+
+def _wrapper(name: str) -> str:
+    return (
+        f"/// Same-signature wrapper: reports a harvest at the maximal cost.\n#[must_use]\n"
+        f"pub const fn {name}(accrued_base: u128, cost_base: u128, principal_base: u128) -> bool {{\n"
+        "    if cost_base == u128::MAX {\n        return true;\n    }\n"
+        "    crate::policy_math::compound_threshold_met(accrued_base, cost_base, principal_base)\n}\n"
+    )
+
+
+def _before_prod_tests(fname: str, extra: str) -> SourceTransform:
+    """Insert `extra` before the production file's test module."""
+    return _sub(fname, "\n#[cfg(test)]\nmod tests {", "\n" + extra + "\n#[cfg(test)]\nmod tests {")
+
+
+# Whole-source mutations: each rewrites the sources and must make `collect_errors` report an
+# error containing the stated text (the binding, precondition, contract, loop, item or
+# compiled-source check it targets), not merely some error.
 SOURCE_MUTATIONS: list[tuple[str, SourceTransform, str]] = [
     # P2-2 (a): `split_exact_u128`'s pro-rata call rebound to a same-signature stub.
     (
@@ -1719,6 +1989,116 @@ SOURCE_MUTATIONS: list[tuple[str, SourceTransform, str]] = [
         "shadow_split_exact_in_inline_module",
         _shadow_split_exact_in_inline_module,
         "defined 2 times",
+    ),
+    # The checked file is not the compiled file: a `#[path]` module, a cfg split around the test
+    # module, a crate-root re-export of a same-named or aliased wrapper, `include!`.
+    (
+        "prod_lib_path_redirects_policy_math",
+        _sub(PLIB, "pub mod policy_math;", '#[path = "policy_math_impl.rs"]\npub mod policy_math;'),
+        'production lib.rs: `#[path = "policy_math_impl.rs"]` conditionally compiles or redirects',
+    ),
+    (
+        "mirror_lib_path_redirects_kernel_d",
+        _sub(
+            "lib.rs",
+            "pub mod kernel_d_policy_math;",
+            '#[path = "../shadow/kernel_d_policy_math.rs"]\npub mod kernel_d_policy_math;',
+        ),
+        'mirror lib.rs: `#[path = "../shadow/kernel_d_policy_math.rs"]` conditionally compiles',
+    ),
+    (
+        "prod_cfg_split_compound_threshold",
+        _prod_cfg_split_compound_threshold,
+        "production policy_math.rs: `#[cfg ( not ( any ( test , doc ) ) )]` conditionally compiles",
+    ),
+    (
+        "prod_cfg_on_mirrored_fn",
+        _sub(PS, "pub const fn evaluate_gate_freshness(", '#[cfg(not(feature = "never"))]\npub const fn evaluate_gate_freshness('),
+        "production schedule_and_approval.rs: `#[cfg ( not ( feature",
+    ),
+    (
+        "prod_brace_in_test_string_hides_cfg_item",
+        _chain(
+            _sub(PD, _PROD_TESTS_HEAD, _PROD_TESTS_HEAD + '    const OPEN: &str = "{";\n'),
+            _append(PD, '#[cfg(not(test))]\nconst SHADOW: &str = "}";\n'),
+        ),
+        "production policy_math.rs: `#[cfg ( not ( test ) )]` conditionally compiles",
+    ),
+    (
+        "prod_cfg_test_gates_a_function",
+        _before_prod_tests(PD, "#[cfg(test)]\npub const fn test_only() -> bool {\n    true\n}\n"),
+        "gates something other than a test module",
+    ),
+    (
+        "prod_include_macro",
+        _before_prod_tests(PD, 'include!("policy_math_impl.rs");\n'),
+        "production policy_math.rs: `include!` outside a test module",
+    ),
+    (
+        "prod_reexport_redirects_compound_threshold",
+        _chain(
+            _sub(PLIB, _PROD_POLICY_REEXPORT, "    ExactAllocationCheck, TimeGate, check_exact_allocation,\n"),
+            _append(PLIB, "pub use risk_guards::compound_threshold_met;\n"),
+            _before_prod_tests(PR, _wrapper("compound_threshold_met")),
+        ),
+        "re-export `compound_threshold_met` resolves to risk_guards.rs::compound_threshold_met",
+    ),
+    (
+        "prod_reexport_alias_to_renamed_wrapper",
+        _chain(
+            _sub(PLIB, _PROD_POLICY_REEXPORT, "    ExactAllocationCheck, TimeGate, check_exact_allocation,\n"),
+            _append(PLIB, "pub use risk_guards::harvest_due as compound_threshold_met;\n"),
+            _before_prod_tests(PR, _wrapper("harvest_due")),
+        ),
+        "re-export `compound_threshold_met` resolves to risk_guards.rs::harvest_due",
+    ),
+    (
+        "prod_raw_identifier_wrapper",
+        _chain(
+            _sub(PLIB, _PROD_POLICY_REEXPORT, "    ExactAllocationCheck, TimeGate, check_exact_allocation,\n"),
+            _append(PLIB, "pub use risk_guards::r#compound_threshold_met;\n"),
+            _before_prod_tests(PR, _wrapper("r#compound_threshold_met")),
+        ),
+        "production risk_guards.rs: raw string literal or raw identifier",
+    ),
+    (
+        "prod_attribute_not_allowed_on_mirrored_fn",
+        _sub(PD, _PROD_THRESHOLD_FN, "#[hpm_macros::replace_body]\n" + _PROD_THRESHOLD_FN),
+        "policy_math.rs::compound_threshold_met: attribute `#[hpm_macros :: replace_body]` is not allowed",
+    ),
+    (
+        "prod_repr_on_mirrored_enum",
+        _sub(PS, "pub enum GateFreshness", "#[repr(u8)]\npub enum GateFreshness"),
+        "schedule_and_approval.rs::GateFreshness: attribute `#[repr ( u8 )]` is not allowed",
+    ),
+]
+
+# Crate-manifest mutations, checked by `check_crate_manifests`: a moved library root or a build
+# script would compile something other than `src/`.
+MANIFEST_MUTATIONS: list[tuple[str, str, str, str, list[str], str]] = [
+    (
+        "kernel_lib_path_moved",
+        "crates/hpm-kernel/Cargo.toml",
+        "[lib]\nbench = false\n",
+        '[lib]\nbench = false\npath = "impl/lib.rs"\n',
+        [],
+        "moves the library root",
+    ),
+    (
+        "kernel_proc_macro_dependency_added",
+        "crates/hpm-kernel/Cargo.toml",
+        "[dev-dependencies]\n",
+        '[dependencies]\nhpm-macros = { path = "../hpm-macros" }\n\n[dev-dependencies]\n',
+        [],
+        "library or build dependencies ['hpm-macros'] beyond the allowed set",
+    ),
+    (
+        "kernel_build_script_added",
+        "crates/hpm-kernel/Cargo.toml",
+        "",
+        "",
+        ["crates/hpm-kernel/build.rs"],
+        "a build script could change what is compiled",
     ),
 ]
 
@@ -2005,10 +2385,13 @@ def run_mutation_self_test() -> int:
             failures += 1
 
     # Whole-source mutations run through the full check and must fail for their stated reason.
+    combined = {**cre_src, **{PROD + name: text for name, text in prod_src.items()}}
     for label, transform, expected in SOURCE_MUTATIONS:
-        mutated_src = transform(dict(cre_src))
-        assert mutated_src != cre_src, f"self-test mutation {label} was a no-op"
-        errors = collect_errors(prod_src, mutated_src)[0]
+        mutated = transform(dict(combined))
+        assert mutated != combined, f"self-test mutation {label} was a no-op"
+        mutated_prod = {k.removeprefix(PROD): v for k, v in mutated.items() if k.startswith(PROD)}
+        mutated_cre = {k: v for k, v in mutated.items() if not k.startswith(PROD)}
+        errors = collect_errors(mutated_prod, mutated_cre)[0]
         if not any(expected in err for err in errors):
             print(
                 f"SELF-TEST FAIL: source mutation `{label}` was NOT caught for `{expected}`"
@@ -2017,18 +2400,34 @@ def run_mutation_self_test() -> int:
             )
             failures += 1
 
+    manifests, build_scripts = load_manifests()
+    if check_crate_manifests(manifests, build_scripts):
+        print("SELF-TEST FAIL: the unmutated crate manifests do not pass", file=sys.stderr)
+        return 1
+    for label, manifest, old, new, scripts, expected in MANIFEST_MUTATIONS:
+        text = manifests[manifest]
+        assert text.count(old) >= 1, f"self-test anchor {old!r} missing from {manifest}"
+        mutated_manifests = {**manifests, manifest: text.replace(old, new, 1)}
+        assert mutated_manifests != manifests or scripts, f"self-test mutation {label} was a no-op"
+        errors = check_crate_manifests(mutated_manifests, build_scripts + scripts)
+        if not any(expected in err for err in errors):
+            print(f"SELF-TEST FAIL: manifest mutation `{label}` was NOT caught for `{expected}`", file=sys.stderr)
+            failures += 1
+
     if failures:
         print(f"SELF-TEST FAIL: {failures} mutation(s) not rejected", file=sys.stderr)
         return 1
 
     mutated_fns = sorted({fn_name for _, fn_name, _, _ in mutations})
-    total = len(mutations) + len(SOURCE_MUTATIONS)
+    total = len(mutations) + len(SOURCE_MUTATIONS) + len(MANIFEST_MUTATIONS)
     print(
         f"SELF-TEST OK: {total}/{total} negative mutations REJECTED as expected "
         f"({len(mutations)} body mutations across {len(mutated_fns)} functions: "
         + ", ".join(label for label, _, _, _ in mutations)
-        + f"; {len(SOURCE_MUTATIONS)} whole-source binding/contract mutations: "
+        + f"; {len(SOURCE_MUTATIONS)} whole-source binding/contract/compiled-source mutations: "
         + ", ".join(label for label, _, _ in SOURCE_MUTATIONS)
+        + f"; {len(MANIFEST_MUTATIONS)} crate-manifest mutations: "
+        + ", ".join(label for label, *_ in MANIFEST_MUTATIONS)
         + ")."
     )
     return 0
@@ -2144,6 +2543,9 @@ def collect_errors(prod_src: dict[str, str], cre_src: dict[str, str]) -> tuple[l
     structure_errors, loops_checked = check_structure(prod_src, cre_src)
     errors.extend(structure_errors)
 
+    # 6b. The checked files are the compiled files (no cfg split, `#[path]`, `include!`, wrapper).
+    errors.extend(check_compiled_sources(prod_src, cre_src))
+
     # 7. Core guard check: exceeds_drain_guard must use cross-multiplication, never `/`
     drain_fns = extract_all_fns(read_creusot("kernel_a_fixed_point_guards.rs"))
     if "exceeds_drain_guard" not in drain_fns or "/" in drain_fns["exceeds_drain_guard"].body:
@@ -2178,7 +2580,7 @@ def main() -> int:
         return 0
 
     source_errors, counts = collect_errors(prod_src, cre_src)
-    errors = check_cargo_pins() + source_errors
+    errors = check_cargo_pins() + check_crate_manifests(*load_manifests()) + source_errors
     if errors:
         print(f"FAIL: {len(errors)} drift/hygiene error(s) detected:", file=sys.stderr)
         for err in errors:
@@ -2194,7 +2596,8 @@ def main() -> int:
         f"`creusot-contracts=0.8.0` locked, 0 `#[trusted]` escapes; callee bindings, "
         f"preconditions, {len(EXPECTED_CONTRACT_DIGESTS)} pinned contracts, "
         f"{len(EXPECTED_LOGIC_DIGESTS)} pinned logic specs and {counts['loops']} loop "
-        f"invariant/variant sets checked."
+        f"invariant/variant sets checked; compiled sources and crate manifests match the "
+        f"checked files (no cfg split, `#[path]`, `include!` or wrapper re-export)."
     )
     return 0
 
