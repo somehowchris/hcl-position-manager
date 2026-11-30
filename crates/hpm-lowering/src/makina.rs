@@ -22,6 +22,7 @@ use crate::error::{LoweringError, LoweringWarning};
 use crate::spec::{
     ArgMutability, LoweringPolicy, LoweringRequest, MakinaContext, MakinaDispatchSpec,
     MakinaInstructionMetadata, MakinaInstructionType, MakinaPairedAccounting, MakinaSwapOrderSpec,
+    require_caller_context,
 };
 use crate::weiroll::{
     SlotCommitment, WEIROLL_MAX_STATE_SLOTS, WeirollDialect, compile_weiroll_program_for_dialect,
@@ -759,17 +760,13 @@ fn validate_makina_capabilities_and_value(
     let mut sum_value = U256::ZERO;
 
     for (idx, call) in calls.iter().enumerate() {
-        if let Some(capability) = call.caller_context.missing_capability(caps.flags) {
-            return Err(LoweringError::UnsupportedCapability {
-                code: DiagCode::E4005,
-                target: request.target,
-                capability,
-                detail: format!(
-                    "call #{idx} requires {}, but Makina {dialect:?} executes via the caliber/safe-module executor",
-                    call.caller_context
-                ),
-            });
-        }
+        require_caller_context(
+            idx,
+            call,
+            request.target,
+            caps.flags,
+            format_args!("the {dialect:?} caliber or Safe-module executor"),
+        )?;
         if !caps.flags.contains(BackendCapFlags::SUPPORTS_NATIVE_VALUE)
             && !call.native_value.is_zero()
         {

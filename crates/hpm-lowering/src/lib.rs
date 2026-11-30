@@ -1149,17 +1149,13 @@ fn lower_weiroll_target(
     let caps = backend_capabilities(ExecutionTarget::Weiroll);
     let mut sum_value = U256::ZERO;
     for (idx, call) in calls.iter().enumerate() {
-        if let Some(capability) = call.caller_context.missing_capability(caps.flags) {
-            return Err(LoweringError::UnsupportedCapability {
-                code: DiagCode::E4005,
-                target: ExecutionTarget::Weiroll,
-                capability,
-                detail: format!(
-                    "call #{idx} requires {}, but Weiroll VM executes calls from the VM/smart-account address",
-                    call.caller_context
-                ),
-            });
-        }
+        spec::require_caller_context(
+            idx,
+            call,
+            ExecutionTarget::Weiroll,
+            caps.flags,
+            "the Weiroll VM (the smart-account address)",
+        )?;
         sum_value = sum_value.checked_add(call.native_value).ok_or_else(|| {
             LoweringError::InvalidCallSpec("Weiroll native ETH value sum overflow".to_owned())
         })?;
