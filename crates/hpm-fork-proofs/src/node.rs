@@ -1547,35 +1547,18 @@ mod tests {
         }
     }
 
-    /// A stock anvil, launched as the harness launches it, announces exactly its reserved
-    /// address, and its whole banner is drained.
+    /// P2-6: a stock anvil, launched as the harness launches it, announces exactly its reserved
+    /// address. Another process may take the reserved port first, so the launch retries on a
+    /// new port, as the harness does, and the address is checked on the node that bound it.
     #[test]
     fn spawn_waits_for_the_childs_own_listening_line() {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let cfg = AnvilLaunchConfig::local_mainnet();
-        let executable = Arc::new(cfg.node.qualify().unwrap());
-        let node = NodeProcess::start(&cfg, &executable, port).unwrap();
-        let started = Instant::now();
-        while node.listening_on().is_none() {
-            assert!(
-                node.exit_status().unwrap().is_none(),
-                "anvil exited: {}",
-                node.stderr_tail()
-            );
-            assert!(
-                started.elapsed() < Duration::from_secs(15),
-                "anvil never announced its listener"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let (node, port) = listening_node();
         assert_eq!(
             node.listening_on(),
-            Some(format!("127.0.0.1:{port}").as_str())
+            Some(format!("127.0.0.1:{port}").as_str()),
+            "the child announces exactly its reserved address"
         );
+        node.require_running().unwrap();
     }
 
     /// A stock local anvil as the harness starts it, once it listens. Like the harness, it
