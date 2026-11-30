@@ -940,7 +940,7 @@
       ],
       "name": "hpm-routing",
       "public_api_counts": {
-        "consts": 15,
+        "consts": 14,
         "enums": 12,
         "functions": 52,
         "structs": 37,

@@ -13,18 +13,28 @@
 //!
 //! One bisection keeps the largest short input below the answer and the least covering or
 //! rejected input above it, and closes on the least covering input in at most
-//! [`MAX_BISECTION_ITERATIONS`] steps after its first probe, whatever the ceiling. The spend
-//! ceiling is a bound, not an input the route must absorb.
+//! [`MAX_BISECTION_ITERATIONS`] steps after its first probe, whatever the ceiling. Its surplus
+//! over the target is below the output one more input unit buys there, so it is within 1 bp
+//! whenever that step is. The spend ceiling is a bound, not an input the route must absorb.
 //!
 //! The answer is exact when rejections are upward-closed and the output does not fall as the
 //! input grows: the least covering input, or [`RoutingError::CoverUnreachable`] with the largest
 //! output any input buys. That holds for one path through pools whose exact-input replay is
 //! monotone (property-tested per pool kind) and for a split over pool-disjoint paths, whose
-//! highest-averages allocation never shrinks a leg. Known exceptions: a Curve NG pool deep in its
-//! drained tail, where the dynamic off-peg fee outgrows the marginal output, and a Pendle SY → PT
-//! swap near the market's proportion bound (one wei). Without those properties the result is
-//! still safe: a probed input that covers, never above the ceiling, found by a probe sequence
-//! that depends only on the inputs. No quoter is consulted: every probe is a replay.
+//! highest-averages allocation never shrinks a leg. Three regimes are known exceptions, each
+//! pinned by a counterexample test:
+//!
+//! - a stable-swap pool with a dynamic off-peg fee, once an input several times its input
+//!   balance drains it to within about 0.01 % of its output balance;
+//! - a fixed-maturity yield market swapping its yield token into its principal token near the
+//!   market's proportion bound, where more input first buys no more and then buys less (by up
+//!   to about 2 %);
+//! - a stable-curve pool of the second constant-function family with reserves below one
+//!   18-decimal token, where the curve math loses precision.
+//!
+//! Without those properties the result is still safe: a probed input that covers, never above
+//! the ceiling, found by a probe sequence that depends only on the inputs. No quoter is
+//! consulted: every probe is a replay.
 
 use alloy_primitives::U256;
 
@@ -32,13 +42,6 @@ use crate::error::RoutingError;
 
 /// Most bisection steps one exact-output solve takes after its first probe.
 pub const MAX_BISECTION_ITERATIONS: u32 = 128;
-
-/// Surplus bound of an exact-output solve, in basis points of the target.
-///
-/// The search closes on the least covering input, so its surplus over the target is below the
-/// output one more input unit buys there: within this bound whenever that step is. It is a
-/// property of the answer, not a stopping rule.
-pub const MAX_SURPLUS_BPS: u16 = 1;
 
 /// Input found for an exact-output target, with the replayed output it buys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
