@@ -504,8 +504,9 @@ pub fn resolve_base_spec(upgrades: impl Upgrades, timestamp: u64) -> Result<Base
 // certificate only with evidence of that schedule, read at a known L1 block, and only for a
 // window that ends before the horizon the evidence supports ([`base_certification_horizon`]).
 // Simulation never needs evidence; only certification does (design §5.9, "Upgrades the pin does
-// not know"). Nothing calls the rule yet: the v1 pipeline still certifies under the pin alone
-// until owner decision O3 settles how certification behaves once the compiled attestation lapses.
+// not know"). Nothing calls the rule in schema 1.x: owner decision O5 (2026-11-30) keeps it unenforced
+// there until DS-6, because a compiled attestation would lapse; task 26.2 enforces it for v2 with
+// a live L1 read.
 
 /// Ethereum Mainnet `ProtocolVersions` proxy holding Base mainnet's upgrade schedule.
 ///
