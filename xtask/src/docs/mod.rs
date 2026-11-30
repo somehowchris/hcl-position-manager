@@ -1,8 +1,9 @@
 //! Zero-drift 3-stage documentation automation (`cargo xtask docs <generate|check|check-hcl|assemble>`).
 //!
 //! - Stage 1 (`generate` / `check`): emits deterministic reference MDX, `sidebar-generated.ts`,
-//!   offline golden CLI snapshots, cycle-bounded `openapi.vocs.json`, `/data/*.json`, and
-//!   `/schemas/*.json` directly from live Rust crates and manifests.
+//!   offline golden CLI snapshots, cycle-bounded `openapi.vocs.json`, `/data/*.json`,
+//!   `/schemas/*.json`, the Glacier Ledger palette CSS, and rustdoc bar colours directly from live
+//!   Rust crates and manifests.
 //! - Stage 2 (external): `npm --prefix apps/docs run build && npm --prefix apps/docs run audit-md`.
 //! - Stage 3 (`assemble`): builds clean staged stable `rustdoc`, mounts `/rustdoc/` + static
 //!   `/rustdoc/index.html`, mirrors `assets/md/**/*.md` -> root `*.md` (asserting 0 collisions),
@@ -16,6 +17,7 @@ mod crates;
 mod hcl;
 mod openapi;
 mod protocols;
+mod theme;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -74,6 +76,7 @@ pub(super) fn collect_generated_files(workspace_root: &Path) -> Result<Generated
     let cli_entries = cli::generate(workspace_root, &mut files)?;
     hcl::generate(&mut files)?;
     protocols::generate(workspace_root, &mut files)?;
+    theme::generate(workspace_root, &mut files)?;
     let crate_entries = crates::generate(workspace_root, &mut files)?;
     openapi::generate(workspace_root, &mut files)?;
 
