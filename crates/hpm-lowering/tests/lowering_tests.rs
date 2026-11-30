@@ -2492,3 +2492,38 @@ proptest! {
         }
     }
 }
+
+/// A schema 1.x lowering request as the pre-ADR-029 code wrote it: its first call still spells
+/// the caller context `requires_origin_msg_sender`.
+const SCHEMA_V1_LOWERING_REQUEST: &str = include_str!("fixtures/schema_v1_lowering_request.json");
+
+#[test]
+fn schema_v1_lowering_request_with_the_old_caller_context_spelling_still_deserialises() {
+    let legacy: LoweringRequest =
+        serde_json::from_str(SCHEMA_V1_LOWERING_REQUEST).expect("schema 1.x request");
+    let holder_bound = LoweringCall {
+        caller_context: CallerContextRequirement::RequiresHolderMsgSender,
+        ..sample_transfer_call(100, ArgMutability::Pinned)
+    };
+    let mut expected = base_request(
+        ExecutionTarget::RawCalldata,
+        vec![holder_bound, sample_transfer_call(7, ArgMutability::Pinned)],
+    );
+    expected.atomicity = AtomicityRequirement::SequentialAllowed;
+    assert_eq!(
+        legacy, expected,
+        "the old spelling is the holder requirement"
+    );
+
+    let written = serde_json::to_string(&legacy).expect("serialises");
+    assert!(
+        written.contains("\"requires_holder_msg_sender\"")
+            && !written.contains("requires_origin_msg_sender"),
+        "new requests are written with the new spelling"
+    );
+    assert_eq!(
+        serde_json::from_str::<CallerContextRequirement>("\"requires_origin_msg_sender\"").ok(),
+        serde_json::from_str::<CallerContextRequirement>("\"requires_holder_msg_sender\"").ok(),
+        "both spellings name one requirement"
+    );
+}
