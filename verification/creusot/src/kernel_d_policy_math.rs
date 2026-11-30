@@ -23,7 +23,7 @@ pub enum ExactAllocationCheck {
     TooManyEntries,
     /// At least one amount is zero.
     ZeroEntry,
-    /// The amounts do not sum to the total.
+    /// The amounts sum to a `u128` other than the total.
     SumMismatch,
     /// The sum of the amounts exceeds `u128::MAX`, so it cannot equal any total.
     Overflow,
@@ -167,6 +167,7 @@ pub fn split_exact_u128(
         amounts@.len() > 0
         && amounts@.len() <= max_entries@
         && all_positive(amounts@)
+        && sum_seq(amounts@) <= u128::MAX@
         && sum_seq(amounts@) != total@,
     ExactAllocationCheck::Overflow =>
         amounts@.len() > 0
@@ -174,6 +175,12 @@ pub fn split_exact_u128(
         && all_positive(amounts@)
         && sum_seq(amounts@) > u128::MAX@,
 })]
+#[ensures((
+    amounts@.len() > 0
+    && amounts@.len() <= max_entries@
+    && all_positive(amounts@)
+    && sum_seq(amounts@) > u128::MAX@
+) ==> result == ExactAllocationCheck::Overflow)]
 #[must_use]
 pub fn check_exact_allocation(
     total: u128,

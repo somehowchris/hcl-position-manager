@@ -16,8 +16,8 @@
 #      `NEG-D01`: Kernel D's dropped doubled-principal carry).
 #
 # `--self-test` applies mutations to copies of the proof files (a relabelled or duplicated VC,
-# a dropped or non-violating witness, an unlisted proof file) and requires each to be rejected
-# for its expected reason.
+# a dropped or non-violating witness, a weakened VC-D03) and requires each to be rejected for
+# its expected reason.
 
 set -euo pipefail
 
@@ -426,6 +426,10 @@ MUTATIONS = {
     "neg_d01_witness_not_a_violation": (
         D, replace("(assert (not exact_met))", "(assert exact_met)"),
         "NEG-D01 does not exhibit the regression"),
+    # P2-3: VC-D03 reporting SumMismatch where Rust returns Overflow.
+    "vc_d03_overflow_reported_as_sum_mismatch": (
+        D, replace("(ite (= attribution AttrOverflow) AllocOverflow SumMismatch)", "SumMismatch"),
+        "'sat' counterexample for 'VC-D03'"),
     # Sibling gaps: an id relabelled in another file, an unlisted VC, the ACCT-004 file.
     "vc_c05_relabelled_as_vc_c04": (
         "kernel_c_schedule_and_approval.smt2", replace('(echo "VC-C05:', '(echo "VC-C04:'),

@@ -38,7 +38,7 @@ pub enum ExactAllocationCheck {
     TooManyEntries,
     /// At least one amount is zero.
     ZeroEntry,
-    /// The amounts do not sum to the total.
+    /// The amounts sum to a `u128` other than the total.
     SumMismatch,
     /// The sum of the amounts exceeds `u128::MAX`, so it cannot equal any total.
     Overflow,
@@ -528,6 +528,30 @@ mod tests {
         );
     }
 
+    /// `SumMismatch` names a sum that fits `u128`; once the entry checks pass, a sum beyond
+    /// `u128::MAX` is `Overflow` whatever the total (VC-D03).
+    #[test]
+    fn exact_allocation_overflow_is_never_a_sum_mismatch() {
+        for total in [0, 1, u128::MAX - 1, u128::MAX] {
+            for amounts in [&[u128::MAX, 1][..], &[1, 1, u128::MAX], &[u128::MAX; 20]] {
+                assert_eq!(
+                    check_exact_allocation(total, amounts, MAX_ENTRIES),
+                    ExactAllocationCheck::Overflow,
+                    "{total} {amounts:?}"
+                );
+            }
+        }
+        // A sum of exactly `u128::MAX` fits: a mismatch or an exact split, never an overflow.
+        assert_eq!(
+            check_exact_allocation(u128::MAX - 1, &[u128::MAX - 1, 1], MAX_ENTRIES),
+            ExactAllocationCheck::SumMismatch
+        );
+        assert_eq!(
+            check_exact_allocation(u128::MAX, &[u128::MAX - 1, 1], MAX_ENTRIES),
+            ExactAllocationCheck::Exact
+        );
+    }
+
     #[test]
     fn deviation_exceeds_band_edges() {
         // target 1_000 with 100 bps tolerance: the band is ±10 exactly.
@@ -890,6 +914,32 @@ mod tests {
                 ExactAllocationCheck::SumMismatch
             };
             prop_assert_eq!(check_exact_allocation(total, &amounts, max_entries), expected);
+        }
+
+        /// With the entry checks passed, the verdict is `Overflow` iff the exact sum exceeds
+        /// `u128::MAX`, even against a total equal to the sum wrapped modulo 2¹²⁸.
+        #[test]
+        fn prop_exact_allocation_overflow_iff_unrepresentable_sum(
+            amounts in prop_vec(
+                prop_oneof![1u128..=1_000_000, (u128::MAX >> 2)..=u128::MAX, 1u128..=u128::MAX],
+                1..=MAX_ENTRIES,
+            ),
+            aim_at_wrapped_sum in any::<bool>(),
+            random_total in edge_u128(),
+        ) {
+            let sum = amounts
+                .iter()
+                .fold(U512::from(0), |acc, &amount| acc.add(U512::from(amount)));
+            let wrapped_sum = amounts.iter().fold(0u128, |acc, &amount| acc.wrapping_add(amount));
+            let total = if aim_at_wrapped_sum { wrapped_sum } else { random_total };
+            let verdict = check_exact_allocation(total, &amounts, MAX_ENTRIES);
+            if sum > U512::from(u128::MAX) {
+                prop_assert_eq!(verdict, ExactAllocationCheck::Overflow);
+            } else if sum == U512::from(total) {
+                prop_assert_eq!(verdict, ExactAllocationCheck::Exact);
+            } else {
+                prop_assert_eq!(verdict, ExactAllocationCheck::SumMismatch);
+            }
         }
 
         #[test]
