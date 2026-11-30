@@ -1,5 +1,7 @@
 //! Concrete simulation error taxonomy (zero panics, zero silent zero fallbacks).
 
+use std::fmt;
+
 use alloy_primitives::{Address, B256};
 use hpm_domain::{Chain, DiagCode, DomainError, ExecutionId};
 use hpm_execution_ir::IrError;
@@ -53,6 +55,23 @@ pub enum SimError {
         /// Block Unix timestamp in seconds.
         timestamp: u64,
     },
+    /// No Base upgrade schedule evidence covers the window a certificate would vouch for (design
+    /// §5.9 SIM-01): the evidence is missing or malformed (`horizon: None`), or the window reaches
+    /// the horizon it supports. Simulation may still run; certification may not.
+    #[error(
+        "no Base upgrade schedule evidence covers {chain} timestamps {start}..={end} (certification horizon {}); the step may be simulated but not certified",
+        HorizonText(*horizon)
+    )]
+    ScheduleUnverified {
+        /// Chain whose schedule is unverified.
+        chain: Chain,
+        /// L2 timestamp the step executes at.
+        start: u64,
+        /// L2 timestamp the certified window ends at (the approval expiry, or `start`).
+        end: u64,
+        /// First L2 time the evidence does not cover, when valid evidence was given.
+        horizon: Option<u64>,
+    },
     /// Pre-state bytecode, proxy, metamorphic (`E3033`), or EIP-7702 (`E3034`) verification failed (`FC-02`).
     #[error("[{code}] pre-state contract verification failed for {address}: {detail}")]
     VerificationFailed {
@@ -83,6 +102,18 @@ pub enum SimError {
 }
 
 impl DBErrorMarker for SimError {}
+
+/// Renders [`SimError::ScheduleUnverified`]'s horizon without allocating.
+struct HorizonText(Option<u64>);
+
+impl fmt::Display for HorizonText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(horizon) => write!(f, "{horizon}"),
+            None => f.write_str("unknown: no valid evidence"),
+        }
+    }
+}
 
 impl From<KernelMathError> for SimError {
     fn from(value: KernelMathError) -> Self {
@@ -118,6 +149,7 @@ impl SimError {
             | Self::EvmExecutionError(_)
             | Self::ResourceBudgetExceeded
             | Self::UnsupportedFork { .. }
+            | Self::ScheduleUnverified { .. }
             | Self::ContextMismatch(_)
             | Self::Math(_)
             | Self::Domain(_) => DiagCode::E7001,
