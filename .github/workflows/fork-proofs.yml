@@ -1,0 +1,155 @@
+name: Fork Proofs — Live Base & Mainnet Forks (base-anvil)
+
+# Live fork proofs (design §11.8, §11.9; ADR-003): the `#[ignore]`d fact proofs of hpm-fork-proofs
+# and the `fork_*` scenario proofs of hpm-cli, run on base-anvil / anvil forks of pinned blocks
+# with real signed transactions from fresh keys. They need an archive-capable RPC secret, so they
+# run on main, nightly, on demand, and on pull requests labelled `fork-proofs`; without the secret
+# (pull requests from forks get none) the run skips with a notice instead of failing.
+#
+# No step uploads test output: masks apply to logs only, and captured output may name example 04's
+# held-out values.
+
+on:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-proofs-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  gate:
+    name: Fork RPC Secret Gate
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'fork-proofs')
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - name: Require HPM_BASE_FORK_URL
+        id: check
+        env:
+          HPM_BASE_FORK_URL: ${{ secrets.HPM_BASE_FORK_URL }}
+        run: |
+          if [ -n "${HPM_BASE_FORK_URL}" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice title=Fork proofs skipped::HPM_BASE_FORK_URL is not available to this run (pull requests from forks receive no secrets), so the live fork proofs did not run."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  fork-proofs:
+    name: Live Fork Proofs (nextest fork profile)
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      HPM_BASE_FORK_URL: ${{ secrets.HPM_BASE_FORK_URL }}
+      HPM_MAINNET_FORK_URL: ${{ secrets.HPM_MAINNET_FORK_URL }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Mask example 04's held-out values before any test runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          example=examples/desired-state/04-saero-revenue-split.hcl
+          if [ ! -f "$example" ]; then
+            echo "example 04 is absent; nothing to mask"
+            exit 0
+          fi
+          mask() {
+            local value=$1 lower=${1,,}
+            echo "::add-mask::${value}"
+            echo "::add-mask::${lower}"
+            case $lower in
+              0x*) echo "::add-mask::${value:2}"; echo "::add-mask::${lower:2}" ;;
+            esac
+          }
+          # Strict `# hpm:import <address> <stake id>` markers (task 53.2), today's
+          # `# hpm import <position> <stake id>` hints, and every address literal in the file:
+          # the holder, and the pools whose allocation would fingerprint it.
+          {
+            sed -nE 's/^#[[:space:]]*hpm:import[[:space:]]+([^[:space:]]+)[[:space:]]+([^[:space:]]+).*/\1\n\2/p' "$example"
+            sed -nE 's/^#[[:space:]]*hpm import[[:space:]]+[^[:space:]]+[[:space:]]+([0-9]+).*/\1/p' "$example"
+            grep -oE '0x[0-9a-fA-F]{40}' "$example" || true
+          } | sort -u | while read -r value; do
+            if [ -n "$value" ]; then mask "$value"; fi
+          done
+          echo "example 04's import values are masked"
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: "1.10.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Restore the pinned base-anvil build
+        id: base-anvil
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/share/hpm/base-anvil
+          key: base-anvil-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/base-anvil/install.sh') }}
+
+      - name: Install the pinned base-anvil build (SHA-256 and build attestation)
+        if: steps.base-anvil.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/base-anvil/install.sh
+
+      - name: Locate the fork caches
+        run: echo "HPM_FORK_CACHE_DIR=${HOME}/.cache/hpm/anvil-states" >> "$GITHUB_ENV"
+
+      # Foundry writes a pinned fork's RPC cache (~/.foundry/cache/rpc/<chain>/<block>) when the
+      # node exits cleanly; the harness stops nodes with SIGTERM so it does. A warm cache takes a
+      # scenario from about a minute to seconds and keeps the public RPC's rate limit out of reach.
+      - name: Restore the fork RPC cache (keyed by the pins)
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.foundry/cache/rpc
+            ~/.cache/hpm/anvil-states
+          key: fork-rpc-${{ hashFiles('crates/hpm-fork-proofs/src/pins.rs') }}-${{ github.run_id }}
+          restore-keys: |
+            fork-rpc-${{ hashFiles('crates/hpm-fork-proofs/src/pins.rs') }}-
+
+      - name: Build Solidity Test Fixtures
+        working-directory: contracts
+        run: forge build
+
+      - name: Run live fork proofs
+        id: proofs
+        shell: bash
+        run: |
+          set -euo pipefail
+          filter=()
+          if [ -z "${HPM_MAINNET_FORK_URL}" ]; then
+            echo "::notice title=Mainnet fork proofs skipped::HPM_MAINNET_FORK_URL is not set; the live Ethereum mainnet proofs did not run."
+            filter=(-E 'not test(/^live_mainnet_/)')
+          fi
+          cargo nextest run -p hpm-fork-proofs -p hpm-cli --locked --profile fork --run-ignored only "${filter[@]}"
+
+      - name: Save the fork RPC cache
+        if: always() && steps.proofs.outcome != 'skipped'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.foundry/cache/rpc
+            ~/.cache/hpm/anvil-states
+          key: fork-rpc-${{ hashFiles('crates/hpm-fork-proofs/src/pins.rs') }}-${{ github.run_id }}
