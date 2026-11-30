@@ -59,7 +59,7 @@ use hpm_sim::{
 use tempfile::TempDir;
 use url::Url;
 
-use crate::clock::ChainTime;
+use crate::clock::{ChainTime, ChainWrites};
 use crate::error::ForkProofError;
 use crate::fixtures::{
     MULTICALL3_CREATION_HEX, WETH9_CREATION_HEX, build_erc4626_vault_initcode, decode_hex_bytecode,
@@ -158,6 +158,7 @@ pub struct EphemeralAnvilHarness {
     node: NodeProcess,
     chain: Chain,
     chain_time: ChainTime,
+    writes: ChainWrites,
     rpc_url: Url,
     erpc: Arc<ErpcClient>,
     raw_rpc: RpcClient,
@@ -233,6 +234,7 @@ impl EphemeralAnvilHarness {
             node,
             chain,
             chain_time: ChainTime::starting_at(0),
+            writes: ChainWrites::default(),
             rpc_url,
             erpc,
             raw_rpc,
@@ -263,6 +265,12 @@ impl EphemeralAnvilHarness {
     /// clock RPCs of [`crate::clock::ChainClock`]).
     pub(crate) const fn raw_rpc(&self) -> &RpcClient {
         &self.raw_rpc
+    }
+
+    /// The node's chain writes: the transactions this harness submits and every
+    /// [`crate::clock::ChainClock`] move take turns through it.
+    pub(crate) const fn chain_writes(&self) -> &ChainWrites {
+        &self.writes
     }
 
     /// Returns a zero-cost `Arc` handle to the loopback [`ErpcClient`].
@@ -335,8 +343,10 @@ impl EphemeralAnvilHarness {
     /// # Errors
     ///
     /// Returns [`ForkProofError::AccountRefused`] when the signer (as submitter) or the called
-    /// account (as recipient) is a dev account, and [`ForkProofError`] if nonce/header queries,
-    /// signing, RPC submission, or receipt polling fail.
+    /// account (as recipient) is a dev account, [`ForkProofError::Clock`] with
+    /// [`crate::ClockRefusal::Unconfirmed`] once a clock advance was left unconfirmed, and
+    /// [`ForkProofError`] if nonce/header queries, signing, RPC submission, or receipt polling
+    /// fail.
     pub async fn send_signed_eip1559_tx(
         &self,
         signer: &ExecutionSigner,
@@ -353,7 +363,8 @@ impl EphemeralAnvilHarness {
     }
 
     /// Signs, submits and awaits one EIP-1559 transaction without the account rule; callers admit
-    /// the signer and the callee first.
+    /// the signer and the callee first. It holds the harness's turn to write until the receipt
+    /// is in, so its block never lands inside a clock advance.
     async fn send_signed(
         &self,
         signer: &ExecutionSigner,
@@ -362,6 +373,7 @@ impl EphemeralAnvilHarness {
         input: AlloyBytes,
         gas_limit: u64,
     ) -> Result<TransactionReceipt, ForkProofError> {
+        let _turn = self.writes.lock().await?;
         let header = self.latest_header().await?;
         let nonce = self
             .erpc

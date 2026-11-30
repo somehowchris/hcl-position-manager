@@ -510,15 +510,15 @@
         "EphemeralAnvilHarness",
         "GateEvidence",
         "GateMismatch",
-        "LiveForkProofReport",
-        "NodeBuildPin"
+        "HeadMove",
+        "LiveForkProofReport"
       ],
       "name": "hpm-fork-proofs",
       "public_api_counts": {
         "consts": 17,
         "enums": 15,
         "functions": 11,
-        "structs": 14,
+        "structs": 15,
         "traits": 1,
         "type_aliases": 0
       },
