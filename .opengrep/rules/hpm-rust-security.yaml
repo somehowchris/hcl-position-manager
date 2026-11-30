@@ -3,19 +3,44 @@ rules:
     languages: [rust]
     severity: ERROR
     message: >-
-      ADR-003 / SPEC-03 violation: fork proofs and E2E tests MUST NOT impersonate
-      accounts via vm.prank, vm.startPrank, anvil_impersonateAccount, or
-      --auto-impersonate; fund and sign real EOA transactions instead.
+      ADR-003 / SPEC-03 violation: fork proofs, tests and production code MUST NOT
+      impersonate accounts (vm.prank, vm.startPrank, anvil_impersonateAccount,
+      anvil_autoImpersonateAccount, hardhat_impersonateAccount, --auto-impersonate)
+      or cheat on state (anvil_setBalance, anvil_setStorageAt, anvil_setCode,
+      anvil_setNonce, anvil_dealERC20, anvil_setERC20Allowance, vm.deal, vm.store,
+      vm.etch); fund fresh keys and sign real transactions instead.
     metadata:
       category: security
       hpm_spec: "ADR-003 / SPEC-03"
     patterns:
-      - pattern-regex: '^[^\n]*(vm\.prank|vm\.startPrank|anvil_impersonateAccount|hardhat_impersonateAccount|--auto-impersonate)[^\n]*'
+      - pattern-regex: '^[^\n]*(\bvm\.(prank|startPrank|deal|store|etch)\b|anvil_impersonateAccount|anvil_autoImpersonateAccount|hardhat_impersonateAccount|--auto-impersonate|anvil_setBalance|anvil_setStorageAt|anvil_setCode|anvil_setNonce|anvil_dealERC20|anvil_setERC20Allowance)[^\n]*'
       - pattern-not-regex: '^\s*(//|/\*|\*)'
     paths:
       include:
-        - "crates/hpm-fork-proofs/**"
+        - "crates/**"
+        - "bins/**"
         - "tests/e2e/**"
+
+  - id: hpm-rust-clock-rpc-only-in-chain-clock
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      ADR-003 Amendment 1 (D7) violation: only ChainClock in
+      crates/hpm-fork-proofs/src/clock.rs may issue clock RPCs (evm_increaseTime,
+      evm_mine, evm_setNextBlockTimestamp, evm_setTime, anvil_setTime, anvil_mine);
+      production crates and every other test never move a node's clock.
+    metadata:
+      category: security
+      hpm_spec: "ADR-003 C4 / SPEC-03"
+    patterns:
+      - pattern-regex: '^[^\n]*\b(evm_increaseTime|evm_mine|evm_setNextBlockTimestamp|evm_setTime|anvil_setTime|anvil_mine)\b[^\n]*'
+      - pattern-not-regex: '^\s*(//|/\*|\*)'
+    paths:
+      include:
+        - "crates/**"
+        - "bins/**"
+      exclude:
+        - "crates/hpm-fork-proofs/src/clock.rs"
 
   - id: hpm-rust-no-weiroll-raw-data-mode
     languages: [rust]
