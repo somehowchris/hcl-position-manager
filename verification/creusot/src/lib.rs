@@ -12,12 +12,15 @@
 //!   netting, and `FC-06` flow/netting rewrite validation.
 //! - [`kernel_c_schedule_approval`]: DAG topological acyclicity certificate and `FC-01` / `FC-07`
 //!   `ExecutionId` + expiry + receipt-availability approval gating.
+//! - [`kernel_d_policy_math`]: exact splits of positive weights (floors, remainder to the last
+//!   entry, `Σ out == total`) and validation of explicit allocations.
 
 #![no_std]
 
 pub mod kernel_a_fixed_point_guards;
 pub mod kernel_b_allocation_nav;
 pub mod kernel_c_schedule_approval;
+pub mod kernel_d_policy_math;
 
 pub use kernel_a_fixed_point_guards::{
     BPS_DENOMINATOR, KernelMathError, Rounding, checked_mul_div_u64, checked_mul_div_u128,
@@ -34,3 +37,4 @@ pub use kernel_c_schedule_approval::{
     ApprovalCheckResult, ReceiptGate, evaluate_approval_gate, verify_approval_gate,
     verify_topo_order,
 };
+pub use kernel_d_policy_math::{ExactAllocationCheck, check_exact_allocation, split_exact_u128};
