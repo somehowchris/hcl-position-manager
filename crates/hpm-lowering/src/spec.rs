@@ -299,7 +299,9 @@ pub enum CallerContextRequirement {
     ContextAgnostic,
     /// Target requires `msg.sender == holder` (for example `transferFrom(msg.sender, …)`): met
     /// by EOA and Safe holders; refused by every schema 1.x batch executor (see
-    /// [`hpm_execution_ir::backend_capabilities`]).
+    /// [`hpm_execution_ir::backend_capabilities`]). Schema 1.x requests spelled it
+    /// `requires_origin_msg_sender`, which still deserialises to this variant.
+    #[serde(alias = "requires_origin_msg_sender")]
     RequiresHolderMsgSender,
     /// Target requires `tx.origin == holder`: met only by an EOA holder, refused on a Safe.
     RequiresTxOrigin,
