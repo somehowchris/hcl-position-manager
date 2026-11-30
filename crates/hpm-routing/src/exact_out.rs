@@ -1,0 +1,723 @@
+//! Exact-output solving by a least-cover search over exact-input replay (design §5.5).
+//!
+//! A `CoverDeficit` demand needs a known output, not a known input. The search probes a replay
+//! closure at inputs in `1..=min(ceiling, u128::MAX)`, the 128-bit planning range (`E6112`), and
+//! classes each probe by its result alone:
+//!
+//! - **short**: an output below the target, zero included (the input is too small to buy any);
+//! - **covering**: an output at or above the target;
+//! - **rejected**: a [trade-local](RoutingError::is_trade_local) error, meaning more than the
+//!   route absorbs (a vault cap, a hydrated tick window, a reserve, an overflow) or a fault of the
+//!   route that no size escapes (a paused vault, an expired market);
+//! - any other error is not about the route and is returned as is.
+//!
+//! One bisection keeps the largest short input below the answer and the least covering or
+//! rejected input above it, and closes on the least covering input in at most
+//! [`MAX_BISECTION_ITERATIONS`] steps after its first probe, whatever the ceiling. Its surplus
+//! over the target is below the output one more input unit buys there, so it is within 1 bp
+//! whenever that step is. The spend ceiling is a bound, not an input the route must absorb.
+//!
+//! The answer is exact when rejections are upward-closed and the output does not fall as the
+//! input grows: the least covering input, or [`RoutingError::CoverUnreachable`] with the largest
+//! output any input buys. That holds for one path through pools whose exact-input replay is
+//! monotone (property-tested per pool kind) and for a split over pool-disjoint paths, whose
+//! highest-averages allocation never shrinks a leg. Three regimes are known exceptions, each
+//! pinned by a counterexample test:
+//!
+//! - a stable-swap pool with a dynamic off-peg fee, once an input several times its input
+//!   balance drains it to within about 0.01 % of its output balance;
+//! - a fixed-maturity yield market swapping its yield token into its principal token near the
+//!   market's proportion bound, where more input first buys no more and then buys less (by up
+//!   to about 2 %);
+//! - a stable-curve pool of the second constant-function family with reserves below one
+//!   18-decimal token, where the curve math loses precision.
+//!
+//! Without those properties the result is still safe: a probed input that covers, never above
+//! the ceiling, found by a probe sequence that depends only on the inputs. No quoter is
+//! consulted: every probe is a replay.
+
+use alloy_primitives::U256;
+
+use crate::error::RoutingError;
+
+/// Most bisection steps one exact-output solve takes after its first probe.
+pub const MAX_BISECTION_ITERATIONS: u32 = 128;
+
+/// Input found for an exact-output target, with the replayed output it buys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExactOutSolution {
+    /// Exact input to spend; never above the spend ceiling.
+    pub amount_in: U256,
+    /// Replayed output of `amount_in`; never below the target.
+    pub amount_out: U256,
+    /// Probes after the first; at most [`MAX_BISECTION_ITERATIONS`].
+    pub iterations: u32,
+}
+
+impl ExactOutSolution {
+    /// Output beyond `target` (zero when the solution meets it exactly).
+    #[must_use]
+    pub const fn surplus(&self, target: U256) -> U256 {
+        self.amount_out.saturating_sub(target)
+    }
+}
+
+/// Finds the least input in `1..=max_amount_in` whose replayed output covers `amount_out`.
+///
+/// `replay_out` maps an input to the output of an exact-input replay. It returns `Ok` for every
+/// input the route can absorb, with zero output for an input too small to buy anything, and a
+/// [trade-local](RoutingError::is_trade_local) error for an input above what the route absorbs.
+/// The search is clamped to the 128-bit planning range, `1..=min(max_amount_in, u128::MAX)`, and
+/// takes at most [`MAX_BISECTION_ITERATIONS`] probes after its first one, at the clamped
+/// ceiling. See the [module documentation](self) for when the answer is exact.
+///
+/// # Errors
+///
+/// - [`RoutingError::InvalidRequest`] if `amount_out` or `max_amount_in` is zero.
+/// - [`RoutingError::CoverUnreachable`] if no probed input covers `amount_out`; it reports the
+///   largest output probed, which is the largest any input buys when the replay is monotone.
+/// - Any probe error that is not [trade-local](RoutingError::is_trade_local).
+pub fn solve_exact_in_for_out<F>(
+    amount_out: U256,
+    max_amount_in: U256,
+    replay_out: F,
+) -> Result<ExactOutSolution, RoutingError>
+where
+    F: FnMut(U256) -> Result<U256, RoutingError>,
+{
+    match search_least_cover(amount_out, max_amount_in, None, replay_out)? {
+        CoverOutcome::Covered(solution) => Ok(solution),
+        CoverOutcome::Unreachable { max_out, .. } => Err(RoutingError::CoverUnreachable {
+            amount_out,
+            max_out,
+        }),
+    }
+}
+
+/// What a least-cover search found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoverOutcome {
+    /// A probed input that covers the target: the least one when the replay is monotone.
+    Covered(ExactOutSolution),
+    /// No probed input covers the target.
+    Unreachable {
+        /// Largest short input probed (zero when none): the most the route absorbs when the
+        /// replay is monotone.
+        max_feasible_in: U256,
+        /// Largest output probed.
+        max_out: U256,
+    },
+}
+
+/// What one replayed probe says about the target.
+enum Probe {
+    /// The output covers the target.
+    Covers(U256),
+    /// The output, possibly zero, falls short of the target.
+    Short(U256),
+    /// The route cannot absorb the input.
+    Rejected,
+}
+
+/// The search behind [`solve_exact_in_for_out`], starting at `hint` (clamped into the planning
+/// range) instead of the ceiling when one is given.
+///
+/// Every probe lands strictly between `short`, the largest input probed short (zero before
+/// any), and `upper`, the least input probed covering or rejected (`cap + 1` before any); when
+/// the replay is monotone the least covering input lies in `(short, upper]`. The gap is at most
+/// `cap` after the first probe and each probe halves it, so at most `⌈log₂ cap⌉ ≤ 128` probes
+/// follow; the loop bound enforces that limit independently. A covering probe is never
+/// discarded, so a later probe can only lower the input returned.
+///
+/// # Errors
+///
+/// [`RoutingError::InvalidRequest`] for a zero target or ceiling, and any probe error that is
+/// not trade-local.
+pub(crate) fn search_least_cover<F>(
+    target: U256,
+    max_amount_in: U256,
+    hint: Option<U256>,
+    mut replay_out: F,
+) -> Result<CoverOutcome, RoutingError>
+where
+    F: FnMut(U256) -> Result<U256, RoutingError>,
+{
+    if target.is_zero() || max_amount_in.is_zero() {
+        return Err(RoutingError::InvalidRequest(
+            "exact-output target and spend ceiling must be non-zero",
+        ));
+    }
+    let cap = max_amount_in.min(U256::from(u128::MAX));
+    let (mut short, mut max_out) = (U256::ZERO, U256::ZERO);
+    let mut upper = cap.saturating_add(U256::from(1u64));
+    let mut cover: Option<(U256, U256)> = None;
+    let mut probe_at = hint.map_or(cap, |hint| hint.clamp(U256::from(1u64), cap));
+    let mut probes = 0u32;
+    loop {
+        probes = probes.saturating_add(1);
+        match classify(replay_out(probe_at), target)? {
+            Probe::Covers(out) => {
+                cover = Some((probe_at, out));
+                upper = probe_at;
+            }
+            Probe::Short(out) => {
+                short = probe_at;
+                max_out = max_out.max(out);
+            }
+            Probe::Rejected => upper = probe_at,
+        }
+        let gap = upper.saturating_sub(short);
+        if gap <= U256::from(1u64) || probes > MAX_BISECTION_ITERATIONS {
+            break;
+        }
+        probe_at = short.saturating_add(gap.wrapping_shr(1));
+    }
+    Ok(match cover {
+        Some((amount_in, amount_out)) => CoverOutcome::Covered(ExactOutSolution {
+            amount_in,
+            amount_out,
+            iterations: probes.saturating_sub(1),
+        }),
+        None => CoverOutcome::Unreachable {
+            max_feasible_in: short,
+            max_out,
+        },
+    })
+}
+
+fn classify(replayed: Result<U256, RoutingError>, target: U256) -> Result<Probe, RoutingError> {
+    match replayed {
+        Ok(out) if out >= target => Ok(Probe::Covers(out)),
+        Ok(out) => Ok(Probe::Short(out)),
+        Err(err) if err.is_trade_local() => Ok(Probe::Rejected),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "test oracles use plain U256 and u32 operators on bounded values"
+)]
+mod tests {
+    use core::cell::{Cell, RefCell};
+
+    use hpm_pool_state::PoolId;
+    use proptest::collection::vec as prop_vec;
+    use proptest::prelude::{ProptestConfig, proptest};
+
+    use super::*;
+
+    /// Constant-product output of `amount_in` with a 30 bp fee.
+    fn constant_product_out(reserve_in: U256, reserve_out: U256, amount_in: U256) -> U256 {
+        let fee_in = amount_in * U256::from(9_970u64);
+        fee_in * reserve_out / (reserve_in * U256::from(10_000u64) + fee_in)
+    }
+
+    /// The error a capped route reports above its capacity.
+    const fn over_capacity() -> RoutingError {
+        RoutingError::VaultCapOrPaused { pool_id: PoolId(0) }
+    }
+
+    /// `⌈log₂ c⌉` for `c ≥ 1`.
+    fn ceil_log2(c: u64) -> u32 {
+        (c - 1).bit_width()
+    }
+
+    /// A monotone replay of the brute-force grid: nothing below `z`, then
+    /// `⌊(x − z + o)·num/den⌋`, and rejected above `cap`.
+    #[derive(Clone, Copy, Debug)]
+    struct Family {
+        z: u64,
+        num: u64,
+        den: u64,
+        o: u64,
+        cap: Option<u64>,
+    }
+
+    impl Family {
+        const fn new(z: u64, num: u64, den: u64, o: u64, cap: Option<u64>) -> Self {
+            Self {
+                z,
+                num,
+                den,
+                o,
+                cap,
+            }
+        }
+
+        fn out(self, x: u64) -> Result<u64, RoutingError> {
+            if self.cap.is_some_and(|cap| x > cap) {
+                return Err(over_capacity());
+            }
+            if x < self.z {
+                return Ok(0);
+            }
+            Ok((x - self.z + self.o) * self.num / self.den)
+        }
+
+        /// Least input in `1..=c` whose output covers `t`, by enumeration.
+        fn least(self, t: u64, c: u64) -> Option<u64> {
+            (1..=c).find(|&x| self.out(x).is_ok_and(|v| v >= t))
+        }
+
+        /// Largest output of an input in `1..=c` (zero when none replays).
+        fn max_out(self, c: u64) -> u64 {
+            (1..=c).filter_map(|x| self.out(x).ok()).max().unwrap_or(0)
+        }
+    }
+
+    /// Runs the search on `family` (the public solve without a hint, the crate search with one)
+    /// and checks it against the brute-force reference.
+    fn check_family(family: Family, t: u64, c: u64, hint: Option<u64>) -> Result<(), String> {
+        let calls = Cell::new(0u32);
+        let replay = |x: U256| {
+            calls.set(calls.get() + 1);
+            let x = u64::try_from(x).map_err(|_| RoutingError::MathOverflow)?;
+            family.out(x).map(U256::from)
+        };
+        let (target, ceiling) = (U256::from(t), U256::from(c));
+        let result = hint.map_or_else(
+            || solve_exact_in_for_out(target, ceiling, replay).map(CoverOutcome::Covered),
+            |hint| search_least_cover(target, ceiling, Some(U256::from(hint)), replay),
+        );
+        let context = format!("{family:?} t={t} c={c} hint={hint:?}: {result:?}");
+        let bound = ceil_log2(c);
+        match (family.least(t, c), result) {
+            (Some(least), Ok(CoverOutcome::Covered(solution))) => {
+                let out = family.out(least).map_err(|e| e.to_string())?;
+                if (solution.amount_in, solution.amount_out) != (U256::from(least), U256::from(out))
+                {
+                    return Err(format!("not the least covering input {least}: {context}"));
+                }
+                if solution.iterations > bound || calls.get() != solution.iterations + 1 {
+                    return Err(format!("{} calls over the bound: {context}", calls.get()));
+                }
+            }
+            (
+                None,
+                Err(RoutingError::CoverUnreachable {
+                    amount_out,
+                    max_out,
+                }),
+            ) => {
+                if amount_out != target || max_out != U256::from(family.max_out(c)) {
+                    return Err(format!("wrong unreachable report: {context}"));
+                }
+                if calls.get() > 1 + bound {
+                    return Err(format!("{} calls over the bound: {context}", calls.get()));
+                }
+            }
+            (
+                None,
+                Ok(CoverOutcome::Unreachable {
+                    max_feasible_in,
+                    max_out,
+                }),
+            ) => {
+                let capacity = (1..=c).rev().find(|&x| family.out(x).is_ok()).unwrap_or(0);
+                if max_feasible_in != U256::from(capacity)
+                    || max_out != U256::from(family.max_out(c))
+                {
+                    return Err(format!("wrong capacity {capacity}: {context}"));
+                }
+                if calls.get() > 1 + bound {
+                    return Err(format!("{} calls over the bound: {context}", calls.get()));
+                }
+            }
+            _ => return Err(format!("disagrees with the reference: {context}")),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_out_bisection_finds_the_least_covering_input_of_a_linear_replay() {
+        // out = 3 * in / 2: the least input covering 3_000_000 is 2_000_000.
+        let target = U256::from(3_000_000u64);
+        let solution = solve_exact_in_for_out(target, U256::from(1_000_000_000u64), |x| {
+            Ok(x * U256::from(3u64) / U256::from(2u64))
+        })
+        .expect("covered");
+        assert_eq!(
+            (solution.amount_in, solution.amount_out),
+            (U256::from(2_000_000u64), target),
+            "the least covering input, exactly"
+        );
+        assert!(
+            solution.iterations <= MAX_BISECTION_ITERATIONS,
+            "{solution:?}"
+        );
+    }
+
+    #[test]
+    fn exact_out_bisection_covers_120k_within_one_bp_on_a_pool() {
+        // 6-decimal stable pool, 20M deep on each side: cover 120,000 with at most 12 surplus.
+        let reserve = U256::from(20_000_000u64) * U256::from(1_000_000u64);
+        let target = U256::from(120_000u64) * U256::from(1_000_000u64);
+        let ceiling = U256::from(1_000_000u64) * U256::from(1_000_000u64);
+        let solution = solve_exact_in_for_out(target, ceiling, |x| {
+            Ok(constant_product_out(reserve, reserve, x))
+        })
+        .expect("covered");
+        assert!(solution.amount_out >= target, "covers the target");
+        assert!(
+            solution.surplus(target) <= U256::from(12_000_000u64),
+            "at most 12 units of surplus"
+        );
+        assert!(
+            constant_product_out(reserve, reserve, solution.amount_in - U256::from(1u64)) < target,
+            "the least covering input"
+        );
+        assert!(solution.amount_in <= ceiling, "never above the ceiling");
+        assert!(
+            solution.iterations <= MAX_BISECTION_ITERATIONS,
+            "{solution:?}"
+        );
+    }
+
+    #[test]
+    fn exact_out_bisection_closes_within_128_steps_on_a_128_bit_ceiling() {
+        let target = U256::from(10u64).pow(U256::from(30u64));
+        let calls = Cell::new(0u32);
+        let solution = solve_exact_in_for_out(target, U256::from(u128::MAX), |x| {
+            calls.set(calls.get() + 1);
+            Ok(x)
+        })
+        .expect("covered");
+        assert!(
+            solution.iterations <= MAX_BISECTION_ITERATIONS,
+            "{solution:?}"
+        );
+        assert_eq!(
+            calls.get(),
+            solution.iterations + 1,
+            "one replay per step plus the first probe"
+        );
+        assert_eq!(
+            (solution.amount_in, solution.amount_out),
+            (target, target),
+            "the identity closes on the target itself"
+        );
+    }
+
+    #[test]
+    fn exact_out_bisection_clamps_the_ceiling_to_the_planning_range() {
+        // A ceiling of 2^252 is clamped to u128::MAX: a target above the planning range is
+        // unreachable after one probe, and one inside it closes exactly.
+        let calls = Cell::new(0u32);
+        let counted = |x: U256| {
+            calls.set(calls.get() + 1);
+            Ok(x)
+        };
+        let target = U256::from(10u64).pow(U256::from(40u64));
+        let err = solve_exact_in_for_out(target, U256::MAX >> 4, counted)
+            .expect_err("10^40 is beyond the 128-bit planning range");
+        assert!(
+            matches!(err, RoutingError::CoverUnreachable { max_out, .. } if max_out == U256::from(u128::MAX)),
+            "{err}"
+        );
+        assert!(
+            calls.get() <= MAX_BISECTION_ITERATIONS + 1,
+            "{} calls",
+            calls.get()
+        );
+
+        let target = U256::from(10u64).pow(U256::from(30u64));
+        let solution =
+            solve_exact_in_for_out(target, U256::MAX >> 4, Ok).expect("inside the planning range");
+        assert_eq!(
+            (solution.amount_in, solution.amount_out),
+            (target, target),
+            "exact"
+        );
+        assert!(
+            solution.iterations <= MAX_BISECTION_ITERATIONS,
+            "{solution:?}"
+        );
+    }
+
+    #[test]
+    fn exact_out_bisection_returns_the_least_input_when_one_unit_exceeds_the_tolerance() {
+        // Each input unit buys 1_000 output: the bracket closes on the least covering input.
+        let target = U256::from(5_500u64);
+        let solution = solve_exact_in_for_out(target, U256::from(1_000u64), |x| {
+            Ok(x * U256::from(1_000u64))
+        })
+        .expect("covered");
+        assert_eq!(solution.amount_in, U256::from(6u64), "{solution:?}");
+        assert_eq!(solution.amount_out, U256::from(6_000u64), "{solution:?}");
+    }
+
+    #[test]
+    fn exact_out_bisection_treats_zero_output_as_short() {
+        // Inputs below 100 produce no output: a value, not a rejection.
+        let target = U256::from(150u64);
+        let solution = solve_exact_in_for_out(target, U256::from(1_000u64), |x| {
+            Ok(if x < U256::from(100u64) {
+                U256::ZERO
+            } else {
+                x
+            })
+        })
+        .expect("covered");
+        assert_eq!(solution.amount_in, target, "{solution:?}");
+    }
+
+    #[test]
+    fn exact_out_p1_1_plateau_closes_on_the_least_covering_input() {
+        // GPT review P1-1: one share for every deposit in 200..=399. The ceiling covers with
+        // no surplus, yet 200 is the least covering input.
+        let shares = |x: U256| Ok(x / U256::from(200u64));
+        let solution =
+            solve_exact_in_for_out(U256::from(1u64), U256::from(399u64), shares).expect("covered");
+        assert_eq!(
+            (solution.amount_in, solution.amount_out),
+            (U256::from(200u64), U256::from(1u64)),
+            "{solution:?}"
+        );
+    }
+
+    #[test]
+    fn exact_out_p1_2_capped_plateau_covers_below_every_ceiling() {
+        // GPT review P1-2: the first share comes at 200 and deposits above 200 are rejected.
+        // Undersized and over-capacity probes are told apart, so every ceiling finds 200.
+        let capped = |x: U256| {
+            if x > U256::from(200u64) {
+                Err(over_capacity())
+            } else {
+                Ok(x / U256::from(200u64))
+            }
+        };
+        for ceiling in [
+            U256::from(200u64),
+            U256::from(399u64),
+            U256::from(u128::MAX),
+        ] {
+            let calls = Cell::new(0u32);
+            let solution = solve_exact_in_for_out(U256::from(1u64), ceiling, |x| {
+                calls.set(calls.get() + 1);
+                capped(x)
+            })
+            .expect("200 covers");
+            assert_eq!(
+                (solution.amount_in, solution.amount_out),
+                (U256::from(200u64), U256::from(1u64)),
+                "ceiling {ceiling}: {solution:?}"
+            );
+            assert!(
+                calls.get() <= MAX_BISECTION_ITERATIONS + 1,
+                "{} calls",
+                calls.get()
+            );
+        }
+    }
+
+    #[test]
+    fn exact_out_codex_5p_vault_covers_between_its_share_price_and_its_cap() {
+        // Codex thread 5p: total_assets 600, total_supply 1, max_deposit 700, ceiling 1000.
+        // One share costs 600; deposits above 700 are rejected.
+        let vault = Family::new(0, 1, 600, 0, Some(700));
+        let solution = solve_exact_in_for_out(U256::from(1u64), U256::from(1_000u64), |x| {
+            let x = u64::try_from(x).map_err(|_| RoutingError::MathOverflow)?;
+            vault.out(x).map(U256::from)
+        })
+        .expect("600..=700 covers");
+        assert_eq!(
+            (solution.amount_in, solution.amount_out),
+            (U256::from(600u64), U256::from(1u64)),
+            "{solution:?}"
+        );
+    }
+
+    #[test]
+    fn exact_out_bisection_searches_below_a_ceiling_the_route_cannot_absorb() {
+        // 1:1 output up to 1_000; above that the route rejects the input (a tick window or a
+        // vault cap), so the ceiling itself is no covering bound.
+        let cap = U256::from(1_000u64);
+        let capped = |x: U256| if x > cap { Err(over_capacity()) } else { Ok(x) };
+        for ceiling in [1_001u64, 1_000_000, u64::MAX] {
+            let target = U256::from(600u64);
+            let solution =
+                solve_exact_in_for_out(target, U256::from(ceiling), capped).expect("covered");
+            assert_eq!(solution.amount_in, target, "ceiling {ceiling}");
+            assert_eq!(solution.amount_out, target, "ceiling {ceiling}");
+        }
+        let solution = solve_exact_in_for_out(U256::from(990u64), U256::from(1_000_000u64), capped)
+            .expect("covered just below the cap");
+        assert_eq!(solution.amount_in, U256::from(990u64), "{solution:?}");
+        // A target above what the route absorbs reports the largest output it found.
+        let err = solve_exact_in_for_out(U256::from(5_000u64), U256::from(1_000_000u64), capped)
+            .expect_err("more than the route absorbs");
+        assert!(
+            matches!(err, RoutingError::CoverUnreachable { max_out, .. } if max_out == cap),
+            "{err}"
+        );
+        // A route that rejects every input reports nothing bought.
+        let err = solve_exact_in_for_out(U256::from(5u64), U256::from(1_000u64), |_| {
+            Err(RoutingError::Infeasible("no output".to_owned()))
+        })
+        .expect_err("nothing replays");
+        assert!(
+            matches!(err, RoutingError::CoverUnreachable { max_out, .. } if max_out.is_zero()),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn exact_out_bisection_propagates_request_faults_and_rejects_bad_inputs() {
+        let fatal = solve_exact_in_for_out(U256::from(10u64), U256::from(1_000u64), |x| {
+            if x < U256::from(1_000u64) {
+                Err(RoutingError::InvalidSnapshot("corrupt"))
+            } else {
+                Ok(x)
+            }
+        })
+        .expect_err("a snapshot fault is not a short probe");
+        assert!(matches!(fatal, RoutingError::InvalidSnapshot(_)), "{fatal}");
+
+        let unreachable = solve_exact_in_for_out(U256::from(2_000u64), U256::from(1_000u64), Ok)
+            .expect_err("the ceiling buys too little");
+        assert!(
+            matches!(unreachable, RoutingError::CoverUnreachable { .. }),
+            "{unreachable}"
+        );
+        assert!(unreachable.is_trade_local(), "{unreachable}");
+
+        for (target, ceiling) in [(0u64, 1u64), (1, 0)] {
+            let err = solve_exact_in_for_out(U256::from(target), U256::from(ceiling), Ok)
+                .expect_err("zero target or ceiling");
+            assert!(matches!(err, RoutingError::InvalidRequest(_)), "{err}");
+        }
+    }
+
+    /// The reviewer shapes, identity, `3x/2` from 7 and `1000x` capped at 50.
+    const NAMED_FAMILIES: [Family; 6] = [
+        Family::new(0, 1, 200, 0, None),
+        Family::new(0, 1, 200, 0, Some(200)),
+        Family::new(0, 1, 600, 0, Some(700)),
+        Family::new(0, 1, 1, 0, None),
+        Family::new(7, 3, 2, 0, None),
+        Family::new(0, 1_000, 1, 0, Some(50)),
+    ];
+
+    /// Brute-force domain of the differential tests.
+    const N: u64 = 256;
+
+    #[test]
+    fn exact_out_search_matches_brute_force_on_the_named_families() {
+        let mut failures = Vec::new();
+        for family in NAMED_FAMILIES {
+            for c in 1..=N {
+                let most = family.max_out(c);
+                let targets =
+                    (1..=64u64).chain([most.saturating_sub(1).max(1), most.max(1), most + 1]);
+                for t in targets {
+                    for hint in [None, Some(c / 3)] {
+                        if let Err(failure) = check_family(family, t, c, hint) {
+                            failures.push(failure);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} disagreements, first: {:?}",
+            failures.len(),
+            failures.first()
+        );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 512, failure_persistence: None, ..ProptestConfig::default() })]
+
+        #[test]
+        fn prop_exact_out_search_matches_brute_force_on_the_grid(
+            z in proptest::sample::select(vec![0u64, 1, 7, 200]),
+            ratio in proptest::sample::select(vec![(1u64, 1u64), (3, 2), (1_000, 1), (1, 200), (1, 600), (7, 13)]),
+            offset_top in proptest::bool::ANY,
+            cap in proptest::sample::select(vec![None, Some(1u64), Some(50), Some(199), Some(200), Some(255)]),
+            c in 1u64..=N,
+            t in 1u64..=1_024,
+            hint in proptest::option::of(0u64..=2 * N),
+        ) {
+            let (num, den) = ratio;
+            let family = Family::new(z, num, den, if offset_top { den - 1 } else { 0 }, cap);
+            let checked = check_family(family, t, c, hint);
+            assert!(checked.is_ok(), "{checked:?}");
+        }
+
+        #[test]
+        fn prop_exact_out_bisection_closes_on_the_least_covering_constant_product_input(
+            reserve_in in 1_000_000u128..u128::from(u64::MAX),
+            reserve_out in 1_000_000u128..u128::from(u64::MAX),
+            target_permyriad in 1u64..5_000u64,
+            ceiling_scale in 1u64..64u64,
+        ) {
+            let (r_in, r_out) = (U256::from(reserve_in), U256::from(reserve_out));
+            // Targets up to half the output reserve; a ceiling up to 64 times the input reserve.
+            let target = r_out * U256::from(target_permyriad) / U256::from(10_000u64);
+            let ceiling = r_in * U256::from(ceiling_scale);
+            let cp = |x| constant_product_out(r_in, r_out, x);
+            match solve_exact_in_for_out(target, ceiling, |x| Ok(cp(x))) {
+                Ok(solution) => {
+                    assert!(solution.iterations <= MAX_BISECTION_ITERATIONS, "{solution:?}");
+                    assert!(solution.amount_in <= ceiling, "{solution:?}");
+                    assert_eq!(solution.amount_out, cp(solution.amount_in), "{solution:?}");
+                    assert!(solution.amount_out >= target, "{solution:?}");
+                    assert!(
+                        cp(solution.amount_in - U256::from(1u64)) < target,
+                        "the least covering input: {solution:?}"
+                    );
+                }
+                Err(err) => {
+                    assert!(matches!(err, RoutingError::CoverUnreachable { .. }), "{err}");
+                    assert!(cp(ceiling) < target, "{err}");
+                }
+            }
+        }
+
+        #[test]
+        fn prop_exact_out_search_is_safe_and_deterministic_on_non_monotone_replays(
+            table in prop_vec(proptest::option::weighted(0.8, 0u64..64), 64),
+            t in 1u64..64,
+            c in 1u64..=64,
+        ) {
+            // An arbitrary table: values in any order, rejections anywhere.
+            let run = || {
+                let probed = RefCell::new(Vec::new());
+                let result = solve_exact_in_for_out(U256::from(t), U256::from(c), |x| {
+                    let x = u64::try_from(x).map_err(|_| RoutingError::MathOverflow)?;
+                    probed.borrow_mut().push(x);
+                    let cell = usize::try_from(x - 1).ok().and_then(|i| table.get(i).copied());
+                    cell.flatten().map(U256::from).ok_or_else(over_capacity)
+                });
+                (result, probed.into_inner())
+            };
+            let (first, probes) = run();
+            let (second, probes_again) = run();
+            assert_eq!(format!("{first:?}"), format!("{second:?}"), "deterministic result");
+            assert_eq!(probes, probes_again, "deterministic probe sequence");
+            assert!(
+                probes.len() <= usize::try_from(1 + ceil_log2(c)).unwrap_or(usize::MAX),
+                "{} probes",
+                probes.len()
+            );
+            let value = |x: u64| usize::try_from(x - 1).ok().and_then(|i| table.get(i).copied()).flatten();
+            match first {
+                Ok(solution) => {
+                    let x = u64::try_from(solution.amount_in).expect("small");
+                    assert!(x <= c && probes.contains(&x), "a probed input under the ceiling");
+                    assert!(value(x).is_some_and(|v| v >= t), "it covers the target");
+                }
+                Err(err) => {
+                    assert!(matches!(err, RoutingError::CoverUnreachable { .. }), "{err}");
+                    assert!(
+                        probes.iter().all(|&x| value(x).is_none_or(|v| v < t)),
+                        "no probed input covered"
+                    );
+                }
+            }
+        }
+    }
+}

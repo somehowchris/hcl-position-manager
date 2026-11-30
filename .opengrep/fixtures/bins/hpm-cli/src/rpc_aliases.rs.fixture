@@ -1,0 +1,12 @@
+// Fixture: binaries are held to the same named bans as crates.
+
+fn main() {
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    call("tenderly_setBalance");
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    call("anvil_rollback");
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    call("hardhat_mine");
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    call("evm_increaseTime");
+}

@@ -1,5 +1,5 @@
 //! Phase 5 Empirical 2-vCPU Benchmarks: Local Convex Router (`hpm-routing`) vs.
-//! Best Single-Venue Baseline vs. Local Mock-Router REVM 42 Execution-Verification Harness (`M5`).
+//! Best Single-Venue Baseline vs. Local Mock-Router REVM 43 Execution-Verification Harness (`M5`).
 //!
 //! # Scientific Honesty & Methodology
 //! - **100% Deterministic Synthetic Benchmark Corpus (Zero Network Flakiness):** All Criterion
@@ -9,14 +9,14 @@
 //!   StableSwap-NG across `USDC` / `WETH` / `wstETH` / `USDT`). Real live Mainnet & Base Anvil
 //!   fork proofs live separately in `crates/hpm-fork-proofs/`.
 //! - **Zero Fabricated Live 1inch Quotes:** The opt-in 1inch v6 verification harness exercises a
-//!   **local mock-router REVM 42 execution-verification harness** (the real verified Base 1inch
+//!   **local mock-router REVM 43 execution-verification harness** (the real verified Base 1inch
 //!   `AggregationRouterV6` ABI is NOT invoked offline). It measures the exact local ingestion &
 //!   verification cost (JSON parse matching `bins/hpm-cli/src/commands/plan.rs`, calldata hex
-//!   decode & `keccak256` hash, `LoweredBundle` `ExecutionId` sealing, real local REVM 42
+//!   decode & `keccak256` hash, `LoweredBundle` `ExecutionId` sealing, real local REVM 43
 //!   execution via `hpm_sim::simulate_verified_external_quote`, BLAKE3
 //!   `VerifiedExternalQuoteReceipt` integrity check, and Stage-5
 //!   `compare_local_vs_external_quote`) and cross-checks `hpm-sim` gas and storage deltas against
-//!   an **independent raw `revm 42.0.1` `transact_commit` execution** (zero self-comparison
+//!   an **independent raw `revm 43.0.3` `transact_commit` execution** (zero self-comparison
 //!   tautology). The net-output comparison contrasts `hpm-routing` against a clearly labeled
 //!   **synthetic 10-part discrete multi-DEX equivalent** replayed through the identical `U256`
 //!   `PoolStateOverlay` on the identical synthetic corpus (`+42,000` gas wrapper dispatch model),
@@ -25,7 +25,7 @@
 //! # Modes
 //! - `cargo bench --bench router_vs_1inch -p hpm-routing -- --noplot`: runs all Criterion groups.
 //! - `cargo test --bench router_vs_1inch -p hpm-routing`: runs full deterministic mathematical &
-//!   independent raw-REVM 42 execution verification (`0-wei` debit/credit, `0-gas` independent
+//!   independent raw-REVM 43 execution verification (`0-wei` debit/credit, `0-gas` independent
 //!   raw-REVM vs. `hpm-sim` gas equality, receipt field binding, `E4021` opt-in gate) plus
 //!   Criterion `--test` smoke validation.
 //! - `HPM_ROUTER_REPORT=json|md cargo test --bench router_vs_1inch -p hpm-routing -- --nocapture`:
@@ -54,8 +54,8 @@ use hpm_pool_state::{
 use hpm_registry::ContractRegistry;
 use hpm_routing::{
     CandidatePath, ConvexRouter, ExternalQuoteOptIn, ExternalQuoteSubmission, GasContext,
-    ProtocolMask, RevmVerificationState, RouteCandidate, RouteRequest, RoutingError,
-    RoutingScratchpad, SwapRouter, TokenDemand, clmm_sqrt_ratio_at_tick,
+    NettingMode, PathFamilies, ProtocolMask, RevmVerificationState, RouteCandidate, RouteRequest,
+    RoutingError, RoutingScratchpad, SolveBudget, SwapRouter, TokenDemand, clmm_sqrt_ratio_at_tick,
     compute_discontinuous_gas_cost, compute_external_calldata_hash, extract_candidate_subgraph,
     filter_eligible_pools, replay_split_sequential, signed_bps_delta,
     validate_external_quote_submission_parity,
@@ -93,7 +93,7 @@ const MAINNET_GAS_PRICE_WEI: u128 = 30_000_000_000;
 /// above direct per-pool execution legs (explicitly documented model parameter).
 const ONEINCH_ROUTER_WRAPPER_GAS: u64 = 42_000;
 
-/// 4-byte selector (`0x12aa3caf`) used by the local mock-router REVM 42 execution harness
+/// 4-byte selector (`0x12aa3caf`) used by the local mock-router REVM 43 execution harness
 /// (matches the selector prefix of 1inch `AggregationRouterV6`; real on-chain v6 ABI is NOT
 /// invoked offline).
 const MOCK_ROUTER_SWAP_SELECTOR: [u8; 4] = [0x12, 0xaa, 0x3c, 0xaf];
@@ -157,7 +157,7 @@ struct BenchFixture {
     registry: ContractRegistry,
 }
 
-/// Exact `U256` net-output and REVM 42 parity result for one trade size.
+/// Exact `U256` net-output and REVM 43 parity result for one trade size.
 #[derive(Clone, Debug, Serialize)]
 struct TradeSizeComparisonRow {
     label: String,
@@ -188,7 +188,7 @@ struct TradeSizeComparisonRow {
     synth_1inch_modeled_net_weth_raw: String,
     synth_1inch_active_legs: usize,
     local_vs_synth_1inch_modeled_net_bps: i64,
-    // Local mock-router REVM 42 execution verification & independent raw-REVM cross-check
+    // Local mock-router REVM 43 execution verification & independent raw-REVM cross-check
     revm_tx_gas_used: u64,
     independent_raw_revm_gas_used: u64,
     revm_independent_raw_gas_delta: u64,
@@ -751,13 +751,18 @@ fn make_route_request(
         gas_price_wei,
         l1_base_fee_wei,
         exclude_protocols: ProtocolMask::NONE,
-        solve_budget_ms,
+        budget: SolveBudget::WallClock {
+            ms: solve_budget_ms,
+        },
         top_m_candidates: 4,
         filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
+        netting: NettingMode::RouterCow,
+        allowed_pools: None,
+        path_families: PathFamilies::Mixed,
     }
 }
 
-/// Minimal deterministic ERC-20 mock bytecode for local REVM 42 execution verification:
+/// Minimal deterministic ERC-20 mock bytecode for local REVM 43 execution verification:
 /// - `0x70a08231` (`balanceOf(address)`): `SLOAD(calldataload(4)) -> return 32B`
 /// - `0xde000001` (`debit(address,uint256)`): `SSTORE(acct, SLOAD(acct) - amt) -> return true`
 /// - `0xce000002` (`credit(address,uint256)`): `SSTORE(acct, SLOAD(acct) + amt) -> return true`
@@ -865,7 +870,7 @@ fn build_mock_oneinch_router_bytecode() -> Vec<u8> {
 }
 
 /// Encodes synthetic 164-byte mock calldata (`0x12aa3caf` selector prefix) for the local
-/// mock-router REVM 42 execution-verification harness (real verified Base `AggregationRouterV6`
+/// mock-router REVM 43 execution-verification harness (real verified Base `AggregationRouterV6`
 /// ABI is NOT invoked offline).
 fn encode_mock_oneinch_swap_calldata(
     usdc_addr: Address,
@@ -993,7 +998,7 @@ fn seal_oneinch_bundle(
     }
 }
 
-/// Builds a deterministic Base Beryl + Post-Jovian L1 DA local REVM 42 witness DB & request for
+/// Builds a deterministic Base Beryl + Post-Jovian L1 DA local REVM 43 witness DB & request for
 /// executing and verifying `ONEINCH_ROUTER_V6_ADDR.swap(...)`.
 fn build_revm_witness_and_request(
     fixture: &BenchFixture,
@@ -1077,7 +1082,7 @@ fn build_revm_witness_and_request(
     (witness, sim_req, router_codehash, erc20_codehash)
 }
 
-/// Result from an independent raw `revm 42.0.1` execution bypassing `hpm-sim` entirely so
+/// Result from an independent raw `revm 43.0.3` execution bypassing `hpm-sim` entirely so
 /// gas usage and post-execution storage deltas are cross-checked non-tautologically.
 struct IndependentRawRevmOutcome {
     gas_used: u64,
@@ -1088,11 +1093,11 @@ struct IndependentRawRevmOutcome {
 }
 
 /// Executes the exact same mock-router swap calldata against a completely independent standalone
-/// raw `revm 42.0.1` `InMemoryDB` + `Context::mainnet()` (`SpecId::OSAKA`, matching Base Beryl's
+/// raw `revm 43.0.3` `InMemoryDB` + `Context::mainnet()` (`SpecId::OSAKA`, matching Base Beryl's
 /// underlying EVM opcode/calldata gas schedule) without invoking any `hpm-sim` code.
 #[expect(
     clippy::too_many_lines,
-    reason = "standalone raw revm 42.0.1 InMemoryDB + Context::mainnet execution bypassing hpm-sim"
+    reason = "standalone raw revm 43.0.3 InMemoryDB + Context::mainnet execution bypassing hpm-sim"
 )]
 fn execute_independent_raw_revm_swap(
     fixture: &BenchFixture,
@@ -1269,6 +1274,7 @@ fn solve_synthetic_10part_onchain_split(
         &fixture.snapshot,
         ProtocolMask::NONE,
         SubgraphFilterFlags::DEFAULT_ROUTING,
+        None,
     );
     let mut scratch = RoutingScratchpad::new();
     let subgraph = extract_candidate_subgraph(
@@ -1277,6 +1283,7 @@ fn solve_synthetic_10part_onchain_split(
         TokenId(1), // USDC
         TokenId(0), // WETH
         3,
+        PathFamilies::Mixed,
         &mut scratch,
     )
     .map_err(|e| format!("synthetic 1inch subgraph: {e}"))?;
@@ -1408,11 +1415,11 @@ fn candidate_gross_out(cand: &RouteCandidate, token_out: AssetId) -> U256 {
         .unwrap_or(U256::ZERO)
 }
 
-/// Runs the complete deterministic 5-trade-size comparison, gas break-even sweep, and local REVM 42
+/// Runs the complete deterministic 5-trade-size comparison, gas break-even sweep, and local REVM 43
 /// parity verification across all 5 trade sizes.
 #[expect(
     clippy::too_many_lines,
-    reason = "orchestrates 5-trade-size deterministic comparison, gas break-even sweep, and REVM 42 parity verification"
+    reason = "orchestrates 5-trade-size deterministic comparison, gas break-even sweep, and REVM 43 parity verification"
 )]
 fn run_full_deterministic_comparison(
     fixture: &BenchFixture,
@@ -1492,7 +1499,7 @@ fn run_full_deterministic_comparison(
         // 3. Synthetic 10-part Pathfinder-equivalent on-chain split (+42k wrapper gas).
         let synth_1inch = solve_synthetic_10part_onchain_split(fixture, amount_in, base_gas_ctx)?;
 
-        // 4. Local mock-router REVM 42 execution verification & independent raw-REVM cross-check!
+        // 4. Local mock-router REVM 43 execution verification & independent raw-REVM cross-check!
         let calldata = encode_mock_oneinch_swap_calldata(
             fixture.usdc_addr,
             fixture.weth_addr,
@@ -1543,13 +1550,13 @@ fn run_full_deterministic_comparison(
                 output_token: fixture.weth_asset,
                 expected_input_amount: amount_in,
             })
-            .map_err(|e| format!("REVM 42 external quote verification failed for {label}: {e}"))?;
+            .map_err(|e| format!("REVM 43 external quote verification failed for {label}: {e}"))?;
         verified
             .receipt
             .verify_integrity()
             .map_err(|e| format!("receipt integrity failed for {label}: {e}"))?;
 
-        // Independent raw `revm 42.0.1` execution (bypassing `hpm-sim` completely) so gas &
+        // Independent raw `revm 43.0.3` execution (bypassing `hpm-sim` completely) so gas &
         // storage delta equality are verified non-tautologically against raw EVM execution!
         let raw_exec = execute_independent_raw_revm_swap(
             fixture,
@@ -1771,7 +1778,7 @@ fn run_full_deterministic_comparison(
     })
 }
 
-/// Validates deterministic mathematical & REVM 42 parity invariants (invoked under `--test`).
+/// Validates deterministic mathematical & REVM 43 parity invariants (invoked under `--test`).
 fn verify_deterministic_invariants(report: &FullComparisonReport) -> Result<(), String> {
     if report.snapshot_pools_total != 10_000 {
         return Err(format!(
@@ -1787,7 +1794,7 @@ fn verify_deterministic_invariants(report: &FullComparisonReport) -> Result<(), 
     }
     if !report.revm_zero_wei_zero_gas_all_pass {
         return Err(String::from(
-            "REVM 42 0-wei / 0-gas execution parity check failed",
+            "REVM 43 0-wei / 0-gas execution parity check failed",
         ));
     }
     if !report.e4021_opt_in_gate_verified {
@@ -1854,12 +1861,12 @@ fn format_markdown_report(report: &FullComparisonReport) -> String {
     let _ = core::fmt::write(
         &mut out,
         format_args!(
-            "### Deterministic Synthetic-Corpus Router vs. Single-Venue vs. Local Mock-Router REVM 42 Verification\n\n\
+            "### Deterministic Synthetic-Corpus Router vs. Single-Venue vs. Local Mock-Router REVM 43 Verification\n\n\
              - **Synthetic Benchmark Corpus:** `{}` generated pools · `{}` tokens · `{}` synthetic block `#{}` (`{}`) (live Mainnet/Base Anvil fork proofs live in `crates/hpm-fork-proofs/`)\n\
              - **Gas Model (Base L2):** `{} wei` L2 execution + `{} wei` L1 DA · **Mainnet Ref:** `{} wei`\n\
              - **1inch Equivalent Model:** 10-part discrete multi-DEX split on the identical synthetic corpus + `+{}` `AggregationRouterV6` wrapper gas (NOT a live 1inch API quote)\n\
              - **Documented External API RTT Envelope:** `{}–{} ms` HTTPS RTT (strictly separated from local 2-vCPU timings)\n\
-             - **Local Mock-Router REVM 42 Verification (All 5 Trade Sizes):** `0-wei` debit/credit delta · `0-gas` independent raw-REVM vs. `hpm-sim` gas equality · receipt field binding `PASS` · `E4021` opt-in gate `{}` (real Base 1inch v6 ABI NOT invoked offline)\n\n\
+             - **Local Mock-Router REVM 43 Verification (All 5 Trade Sizes):** `0-wei` debit/credit delta · `0-gas` independent raw-REVM vs. `hpm-sim` gas equality · receipt field binding `PASS` · `E4021` opt-in gate `{}` (real Base 1inch v6 ABI NOT invoked offline)\n\n\
              | Trade Size | Local Convex Net (WETH) | Legs | Best Single-Venue Net (WETH) | Single Venue | Uplift vs. Single (bps) | Synth 1inch Net (WETH) | Local vs. Synth 1inch (bps) | Local Gas | Mock-Router REVM vs. Raw REVM |\n\
              | :--- | ---: | ---: | ---: | :--- | ---: | ---: | ---: | ---: | :--- |\n",
             report.snapshot_pools_total,
@@ -1931,7 +1938,7 @@ fn format_markdown_report(report: &FullComparisonReport) -> String {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "registers all trade-size sweep and 1inch local REVM 42 verification Criterion benchmarks"
+    reason = "registers all trade-size sweep and 1inch local REVM 43 verification Criterion benchmarks"
 )]
 fn run_criterion_benchmarks(fixture: &BenchFixture) -> Result<(), String> {
     let mut c = Criterion::default().configure_from_args();
@@ -2099,7 +2106,10 @@ fn run_criterion_benchmarks(fixture: &BenchFixture) -> Result<(), String> {
         },
     );
 
-    // Benchmark 2c: Full local 1inch v6 verification pipeline (JSON parse + ExecutionId seal + REVM 42 execution + receipt mint & Stage-5 compare).
+    // Benchmark 2c: Full local 1inch v6 verification pipeline (JSON parse + ExecutionId seal + REVM 43 execution + receipt mint & Stage-5 compare).
+    // The id keeps `revm42` on purpose: it is the Criterion baseline key that
+    // `bench/results/latest.json` records, and renaming it would orphan that baseline. The run
+    // itself uses REVM 43.
     group.bench_function(
         "oneinch_v6_local_verify/revm42_full_verify_and_compare",
         |b| {
@@ -2199,7 +2209,7 @@ fn main() -> ExitCode {
     }
 
     // In `cargo test --bench router_vs_1inch` mode (no `--bench` flag), verify all deterministic
-    // math & REVM 42 parity invariants BEFORE running Criterion's single-iteration smoke pass!
+    // math & REVM 43 parity invariants BEFORE running Criterion's single-iteration smoke pass!
     let is_test_mode = !std::env::args().any(|a| a == "--bench");
     if is_test_mode {
         let report = match run_full_deterministic_comparison(&fixture) {

@@ -11,6 +11,10 @@ context: |
   atomic onchain execution via Weiroll/Makina/Multicall3/calldata), local REVM simulation,
   ephemeral real-EOA Mainnet & Base fork proofs, nested dual-valuation accounting, interactive
   CLI, Axum/utoipa OpenAPI 3.1 API, and Swiss-abstract pastel + neon-light-blue Next.js UI.
+  From schema 2.0.0 (ADR-028, ADR-029; Phase 6) strategies declare end state only, providers
+  declare resources, and the core observes, diffs, plans and applies; execution is dispatched by
+  account layers (EOA one transaction per call; Safe batches closed by HpmPostConditionGuard), and
+  standalone Weiroll and Multicall3 are no longer execution targets on that path.
 
   Non-Negotiable Engineering Constraints:
   1. Strict Idiomatic Rust: First-party ZERO `dyn` trait objects across all `hpm-*` crates & public
@@ -30,7 +34,10 @@ context: |
   5. Local REVM Only & Real-EOA Signed Fork Proofs: Never use external simulation APIs (e.g. Tenderly).
      Foundry ephemeral Ethereum Mainnet & Base proofs MUST fund a real local EOA via signed
      transfers/wraps/swaps/Lido stake and broadcast real signed transactions (`eth_sendRawTransaction`)
-     through `hpm-exec` — NEVER misuse `vm.prank`, `anvil_impersonateAccount`, or storage-slot cheats.
+     through `hpm-exec` — NEVER misuse `vm.prank`, `anvil_impersonateAccount`, or balance, storage,
+     code or nonce cheats. Fork proofs MAY advance a local fork's clock forward only, with
+     `evm_increaseTime` + `evm_mine` from the fork-proof clock module, tied to a named gate shown
+     before and after the advance (ADR-003 Amendment 1, D7).
   6. Cross-Chain Durable Saga & Async Safety: Support both `parallel_pre_async` (default) and
      `sequential_source_first`; journal source intents, track destination fill/refund independently,
      reserve settled proceeds at most once (TLA+/TLC verified), always re-simulate fresh state,
@@ -45,6 +52,9 @@ context: |
      (`0xb001000000000000000000000000000000000001`, `0xb002000000000000000000000000000000000002`,
      `0xb003000000000000000000000000000000000003`) MUST NEVER be hardcoded, special-cased, or
      pre-baked; all historical discovery & accounting MUST be 100% general and RPC-only via `erpc`.
+     Sole exception (owner decision D6): the desired-state example 04 names HO-02 as its holder;
+     fork proofs read it from that file at run time, CI masks it, and `xtask check-heldout` allowlists
+     only that example and the governance files that already carry the addresses.
   10. Local Minikube Full-Stack Deployment Gate: Final E2E deployment tests MUST run on local
       Minikube hosting `erpc`, DBs/PVCs, OTEL collector, `hpm-api`, background indexer/router,
       Next.js UI, and ephemeral Anvil fork smoke job, with manifests passing `kubeconform` + `trivy config`.

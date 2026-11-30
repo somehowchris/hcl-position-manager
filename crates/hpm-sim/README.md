@@ -1,10 +1,11 @@
 # `hpm-sim`
 
-100% local REVM (`=42.0.1`) + Alloy EVM (`=0.38.0`) + Base EVM simulation engine with static-dispatch `HpmInspector`, explicit chain-rule hardfork selection, ABI revert decoding, and all 7 scam/drain anomaly guards.
+100% local REVM (`=43.0.3`) + Alloy EVM (`=0.39.0`) + Base EVM (`base/base` `990694f`) simulation engine with static-dispatch `HpmInspector`, explicit chain-rule hardfork selection, ABI revert decoding, and all 7 scam/drain anomaly guards.
 
 ## Core Invariants
 - Zero third-party simulation APIs (Tenderly, Blowfish, etc. are banned).
-- Explicit closed-enum `ChainSimulator` fails closed on unknown hardforks (`SimError::UnsupportedFork`).
+- Explicit closed-enum `ChainSimulator` fails closed on unknown hardforks (`SimError::UnsupportedFork`); on Base the supported ceiling is Denim.
+- The Base EVM rev equals the commit base-anvil is built from (`BASE_NODE_COMMIT` in `scripts/base-anvil/install.sh`), so fork proofs compare one set of Base rules (`cargo run --locked -p xtask -- check-base-rev`).
 
 ## Quick Example
 

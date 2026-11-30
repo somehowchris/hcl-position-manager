@@ -14,9 +14,15 @@ Every milestone below is binary: it is only marked **Achieved** when every exit 
 | **`M3`** | Phase 3 | RPC-only `erpc` indexer + convex router (`<200ms`) + `ADR-025` `.hcl` protocol modules + bridges + Mainnet/Base real-EOA fork proofs | **Achieved (`v0.3.0-defi`, PR #4 `d45be02`)** |
 | **`M4`** | Phase 4 | Interactive CLI + Axum/`utoipa` API + `ADR-027` HCL builtins/`examples/` + Next.js **Glacier Ledger ("Firn & Ice")** workspace (`498/498` Rust/RPC, `52/52` Playwright, Opus 5.5 `95/100 LGTM UI`, GPT-6.2-sol R9 `LGTM PR #5`) | **Achieved (`v0.4.0-ui`, PR #5 `50f6036`)** |
 | **`M4-HO`** | Phase 4 | Held-Out Historical Analytics Validation Gate on 3 real EVM addresses (strict zero-hardcoding / canonical-block RPC-only, `6/6` PASS) | **Achieved (`v0.4.0-ui`, PR #5 `50f6036`, `6/6` PASS)** |
-| **`M5`** | Phase 5 | Creusot `0.8.0` mirrors + Z3 `27+1` + TLAPS SANY/TLC `26.8M` + CI/DevSecOps hardening + `42/42` 2-vCPU router benchmarks vs 1inch (GPT-6.2-sol R6 `LGTM PR #6`) | **Ready for PR #6 (`v1.0.0`)** |
-| **`M5-K8S`** | Phase 5 | Local Minikube (`--cni=calico`) dual-Anvil Helm `1.0.0`/K8s/Terraform deployment gate (`kubeconform` `27/27`, `trivy` `0` Critical/High, live 2-of-2 quorum/dispute/outage proof) | **Ready for PR #6 (`v1.0.0`)** |
-| **`M6`** | Phase 5 | Release candidate (`v1.0.0`), external security & `91/100 SHIP v1.0.0` UI/UX sign-offs locked, governance synchronized | **Ready for PR #6 (`v1.0.0`)** |
+| **`M5`** | Phase 5 | Creusot `0.8.0` mirrors + Z3 `27+1` + TLAPS SANY/TLC `26.8M` + CI/DevSecOps hardening + `42/42` 2-vCPU router benchmarks vs 1inch (GPT-6.2-sol R6 `LGTM PR #6`) | **Achieved (`v1.0.0`, PR #6 `cf50776`)** |
+| **`M5-K8S`** | Phase 5 | Local Minikube (`--cni=calico`) dual-Anvil Helm `1.0.0`/K8s/Terraform deployment gate (`kubeconform` `27/27`, `trivy` `0` Critical/High, live 2-of-2 quorum/dispute/outage proof) | **Achieved (`v1.0.0`, PR #6 `cf50776`)** |
+| **`M6`** | Phase 5 | Release candidate (`v1.0.0`), external security & `91/100 SHIP v1.0.0` UI/UX sign-offs locked, governance synchronized | **Achieved (`v1.0.0`, PR #6 `cf50776`)** |
+| **`M7-DS0`** | Phase 6 | DS-0: specification merged, guards live, revm 43 + Denim, fork-proof harness, guard pinned (predicted), Kernel D, every fact the engine relies on proven (`ds4b_aero_stake_facts`, `ds3_aero_cl_facts`) | **In progress** |
+| **`M7-DS1`** | Phase 6 | Aave v3 USDC supply on a Base fork from a fresh EOA (example 01 rewritten); re-plan empty (`fork_ds1_aave_supply`) | Planned |
+| **`M7-DS2a`** | Phase 6 | The DS-1 scenario under a fresh 2-of-3 Safe with the guard closing every batch (`fork_ds2a_safe_supply`) | Planned |
+| **`M7-DS3`** | Phase 6 | Aero CL position created from USDC alone, staked NFT imported, range change gives replace, crash recovery (`fork_ds3_aero_cl`) | Planned |
+| **`M7-DS4`** | Phase 6 | North star: example 02 compounding under an EOA (two rounds) and a Safe (one batch), threshold respected, recipient leg (`fork_ds4_compound`) | Planned |
+| **`M7-DS4b`** | Phase 6 | Second north star: example 04 read-only plan on the real account and executed on a fresh key and a Safe (`fork_ds4b_example04_*`) | Planned |
 
 ---
 
@@ -62,7 +68,7 @@ Every milestone below is binary: it is only marked **Achieved** when every exit 
 - [x] Confirmed **`17/17` GitHub Actions CI green** (incl. `web-ci`, Gitleaks, Trivy, `xtask emit-ui-fixtures`), closed all 3/3 Codex P1 review threads (`10f0400`), merged **PR #5** into `main` (**`50f6036d4092e19d2405ed46e45fe76d3dcc775a`**), and pushed annotated tag **`v0.4.0-ui`** (`41a207b` — `#510`).
 
 ### `M4-HO` — Held-Out Historical Analytics Validation Gate (Strict Anti-Overfitting — **Achieved, PR #5 `50f6036`, Tag `v0.4.0-ui`**)
-- [x] Zero hardcoding, zero address special-casing, and zero pre-baked static answers verified across `crates/`, `bins/`, `xtask/`, `fixtures/`, and `apps/web/src/` (`ADR-010` static audit `0` hits — `#508`).
+- [x] Zero hardcoding, zero address special-casing, and zero pre-baked static answers verified across `crates/`, `bins/`, `xtask/`, `fixtures/`, and `apps/web/src/` (`ADR-010` static audit `0` hits — `#508`). *Note (2026-11-30, owner decision D6):* the desired-state example 04 under `examples/desired-state/` names `HO-02` as its holder; it lies outside the audited trees, and from Phase 6 `xtask check-heldout` scans every tracked text file against an allowlist of that example plus the governance files.
 - [x] 100% general canonical-block RPC-only (`strict_canonical_aave_oracle`, zero head-price backfill, zero nominal `$1.00` denominator fallback) historical reconstruction PASSED (`6/6`) across live public Ethereum Mainnet & Base archive JSON-RPCs on all three held-out real onchain benchmark addresses ([docs/reviews/heldout-analytics-validation.md](../docs/reviews/heldout-analytics-validation.md) — `#445`, `#508`):
   - `0xb001000000000000000000000000000000000001`
   - `0xb002000000000000000000000000000000000002`
@@ -70,18 +76,29 @@ Every milestone below is binary: it is only marked **Achieved** when every exit 
 - [x] Real canonical Mainnet & Base price deltas, exact integer micro-USDC conservation (`w2_mainnet`: exact 4-day micro-USDC conservation, `accounting_complete = true`; balances redacted for wallet privacy), honest partial/unpriced attribution on composite contracts, and `18/18` bit-for-bit reproducible RFC 4180 CSV + JSON + summary SHA-256 exports verified (`#445`, `#508`).
 - [x] Sealed `M4-HO` Achieved upon PR #5 (`50f6036`, **`v0.4.0-ui`**) merge into `main` (`#510`).
 
-### `M5` — Formal Proofs, DevSecOps Hardening & Benchmarks (**Ready for PR #6 -> `v1.0.0`**)
+### `M5` — Formal Proofs, DevSecOps Hardening & Benchmarks (**Achieved — PR #6 `cf50776`, Tag `v1.0.0`**)
 - [x] Isolated `verification/creusot/` workspace (`creusot-contracts = "0.8.0"` locked) mirrors all 3 production `hpm-kernel` proof kernels (`20` public + `6` internal fns incl. Knuth Algorithm D, `0` drift, `0` `#[trusted]`, `12/12` `--self-test` mutations rejected); Z3 `5.4.1` discharges **`27/27` positive `unsat`** VCs (non-vacuous, incl. Knuth Algorithm D `VC-A06a..d` & unbounded `N`-child `VC-B06`) + **`1/1` `ACCT-004` negative `sat`**; `verification/tla/CrossChainSagaProofs.tla` passes fail-closed `tla2sany.SANY` (`0` errors) and exhaustive `tlc2.TLC` `IndInv` (**`26,839,159`** states / **`2,878,081`** distinct / `0` errors) (`cargo creusot` & `tlapm` honestly marked `UNEXECUTED` on host; [formal-proofs-report.md](../docs/reviews/formal-proofs-report.md)).
 - [x] All 10 mandatory GPT-6.2-sol failure cases (`FC-01`..`FC-10`) automated and green across unit, simulation, TLA+, and real-EOA fork suites (`498/498` combined Rust/RPC, `30/30` Forge, `52/52` Playwright `22/22` M6).
 - [x] DevSecOps & formal CI gates hardened in `.github/workflows/evm-security.yml` (`4/4` live eRPC configs + `21/21` negative mutations rejected, fail-closed SANY, Z3 `27+1` + Creusot `--self-test`, Opengrep `0`, Trivy `0` Critical/High, `kubeconform` strict, `cargo-deny`/`cargo-audit`).
 - [x] Reproducible **2 vCPU-pinned** Criterion suite (`42/42` benchmarks in isolated `CRITERION_HOME`, `20261129T194430Z`) + 10k-pool `router_vs_1inch.rs` w/ standalone raw `revm 42.0.1` parity (`0-gas`, `0-wei`) published ([router-vs-1inch-benchmarks.md](../docs/reviews/router-vs-1inch-benchmarks.md)).
 
-### `M5-K8S` — Local Minikube Full-Stack Deployment Test Gate (**Ready for PR #6 -> `v1.0.0`**)
+### `M5-K8S` — Local Minikube Full-Stack Deployment Test Gate (**Achieved — PR #6 `cf50776`, Tag `v1.0.0`**)
 - [x] All Kubernetes, Helm `1.0.0`, Docker (`@sha256:` pinned), and Terraform manifests (`infra/docker/`, `infra/k8s/`, `infra/helm/`, `infra/terraform/`) pass `helm lint --strict`, `kubeconform v0.8.0 -strict` (`22/22` static, `20/20` default Helm, `27/27` Minikube Helm), and `trivy v0.76.2 config` (**`0` Critical/High**).
 - [x] Full stack deployed & verified on local Minikube (`v1.37.0`, `--cni=calico`, PodSecurity `restricted`, UID `65532`, RO rootfs, default-deny `NetworkPolicy`, fail-closed `auth.createSecret: false`, `erpc.egressAllowedCidrs: []`), upgraded to genuine dual independent Anvil backends (`anvil-smoke-a` + `anvil-smoke-b`) with live `ghcr.io/erpc/erpc` 2-of-2 quorum (`eth_getCode`/`eth_getTransactionCount`/`eth_call`), `ErrConsensusDispute`, `ErrConsensusLowParticipants`, and `TM-15` rejection proofs ([minikube-deployment-report.md](../docs/reviews/minikube-deployment-report.md)).
 - [x] Operator-safe reproducible `scripts/minikube-e2e-smoke.sh` hardened with tri-state fail-closed `query_profile_state()` (`6/6` mocked race/failure tests PASS, `CREATED_PROFILE=1` strictly post-`minikube start`).
 
-### `M6` — Release Readiness (`v1.0.0` — **Ready for PR #6**)
+### `M6` — Release Readiness (`v1.0.0` — **Achieved, PR #6 `cf50776`**)
 - [x] External technical & visual/UX audits locked: **GPT-6.2-sol R6 `VERDICT: LGTM PR #6`** (`10/10` PASS; [gpt62-phase5-security-audit.md](../docs/reviews/gpt62-phase5-security-audit.md)), **Claude Fable 5.2 R3 `91/100 · SHIP v1.0.0`** ([fable52-visual-ux-critique.md](../docs/reviews/fable52-visual-ux-critique.md)), **GPT-6.2-astra R1–R2 (`79→85/100` + 3/3 Release Holds closed; [astra62-visual-ux-critique.md](../docs/reviews/astra62-visual-ux-critique.md))**, and **Claude Opus 5.5 R4 `95/100 LGTM UI`** ([opus55-phase4-ui-audit-r4.md](../docs/reviews/opus55-phase4-ui-audit-r4.md)).
 - [x] All documentation, `PLAN.md`, `STATE.md`, `plan/MILESTONES.md`, `docs/INDEX.md`, and OpenSpec capability specs synchronized with `0` broken links and `0` `#111`/`ADR-010` hits.
-- [ ] Merge **PR #6** into `main` on green GitHub Actions CI + unanimous swarm LGTM and push annotated release tag **`v1.0.0`**.
+- [x] Merged **PR #6** into `main` (`cf50776`) on green GitHub Actions CI + unanimous swarm LGTM and pushed annotated release tag **`v1.0.0`**.
+
+### `M7` — Phase 6 Declarative Desired-State Engine (**DS-0 in progress**)
+
+Each phase exit is one fork proof that must pass twice in a row before merge; proofs use fresh keys funded by signed transactions and advance the clock only under `ADR-003` Amendment 1 ([tasks.md](../openspec/changes/declarative-desired-state/tasks.md), design §11.8).
+
+- [ ] **`M7-DS0`:** PR-01 to PR-11 merged; `openspec validate declarative-desired-state --strict` clean; guard address pinned (`status = "predicted"`); `ds4b_aero_stake_facts` and `ds3_aero_cl_facts` green (task 10.5 records the exit).
+- [ ] **`M7-DS1`:** `fork_ds1_aave_supply` and offline `ds1_offline` green; example 01 rewritten in schema `2.0.0` and stated executable in `examples/README.md` (task 31.4).
+- [ ] **`M7-DS2a`:** `fork_ds2a_safe_supply` and `ds4b_aero_stake_facts_safe` green; guard deployed on Base and Ethereum by the owner (action O3) and the manifest entries flipped to `deployed` (task 34.5).
+- [ ] **`M7-DS3`:** `fork_ds3_aero_cl` green (task 43.3).
+- [ ] **`M7-DS4`:** `fork_ds4_compound` and `fork_ds4_recipient` green; the three compound builtins deleted (task 49.3).
+- [ ] **`M7-DS4b`:** `fork_ds4b_example04_readonly` and `fork_ds4b_example04_{eoa,safe,recipient}` green (task 57.5).

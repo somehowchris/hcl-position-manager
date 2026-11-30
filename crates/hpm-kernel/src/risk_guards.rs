@@ -130,10 +130,30 @@ pub fn health_ratio_ge_bps(
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::{ProptestConfig, any, prop_assert_eq, proptest};
+
     use super::{
         KernelMathError, exceeds_drain_guard, exceeds_drain_guard_u128,
         exceeds_slippage_guard_u128, health_ratio_ge_bps, inefficiency_gap_bps_u128,
     };
+
+    /// The largest `k` with `10_000 * k <= u128::MAX`.
+    const MAX_K: u128 = u128::MAX.wrapping_div(10_000);
+
+    /// `value * factor` for `factor <= 10_000 < 2^14`, exact, as a `(high, low)` pair in base
+    /// `2^64`. Independent of `mul_u128_wide`: both partial products stay below `2^78`.
+    fn scaled_by(value: u128, factor: u32) -> (u128, u128) {
+        let factor = u128::from(factor);
+        let low = (value & u128::from(u64::MAX)).wrapping_mul(factor);
+        let high = (value >> 64).wrapping_mul(factor).wrapping_add(low >> 64);
+        (high, low & u128::from(u64::MAX))
+    }
+
+    /// The drain guard's definition in exact arithmetic:
+    /// `post < pre && (pre - post) * 10_000 > pre * max_bps`.
+    fn drain_reference(pre: u128, post: u128, max_bps: u32) -> bool {
+        post < pre && scaled_by(pre.wrapping_sub(post), 10_000) > scaled_by(pre, max_bps)
+    }
 
     #[test]
     fn drain_guard_catches_fractional_bps_without_truncation_bypass() {
@@ -160,6 +180,30 @@ mod tests {
     }
 
     #[test]
+    fn drain_and_slippage_u128_boundary_is_not_a_breach() {
+        // A loss of exactly `max_bps` (loss * 10_000 == pre * max_bps) is within the guard; one
+        // more unit of loss breaches it. A `>=` comparison would block the boundary itself.
+        assert_eq!(exceeds_drain_guard_u128(10_000, 9_999, 1), Ok(false));
+        assert_eq!(exceeds_drain_guard_u128(10_000, 9_998, 1), Ok(true));
+        assert_eq!(exceeds_slippage_guard_u128(10_000, 9_999, 1), Ok(false));
+        assert_eq!(exceeds_slippage_guard_u128(10_000, 9_998, 1), Ok(true));
+        assert_eq!(exceeds_drain_guard(10_000, 9_999, 1), Ok(false));
+        assert_eq!(exceeds_drain_guard(10_000, 9_998, 1), Ok(true));
+        // The same boundary where both products need the high limb.
+        let k = MAX_K;
+        let pre = k.checked_mul(10_000).unwrap();
+        let post = pre.checked_sub(k.checked_mul(75).unwrap()).unwrap();
+        assert_eq!(exceeds_drain_guard_u128(pre, post, 75), Ok(false));
+        assert_eq!(
+            exceeds_drain_guard_u128(pre, post.checked_sub(1).unwrap(), 75),
+            Ok(true)
+        );
+        // Losing everything at a 100 % cap is the boundary, never a breach.
+        assert_eq!(exceeds_drain_guard_u128(u128::MAX, 0, 10_000), Ok(false));
+        assert_eq!(exceeds_slippage_guard_u128(u128::MAX, 0, 10_000), Ok(false));
+    }
+
+    #[test]
     fn inefficiency_spread_rounds_up_conservatively() {
         // 100_000 mark vs 91_200 unwind => 8_800 / 100_000 => exactly 880 bps.
         assert_eq!(inefficiency_gap_bps_u128(100_000, 91_200), Ok(880));
@@ -174,5 +218,43 @@ mod tests {
         assert_eq!(health_ratio_ge_bps(0, 0, 15_000), Ok(true));
         assert_eq!(health_ratio_ge_bps(150, 100, 15_000), Ok(true));
         assert_eq!(health_ratio_ge_bps(149, 100, 15_000), Ok(false));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4096))]
+
+        #[test]
+        fn prop_drain_and_slippage_guards_match_exact_reference(
+            pre in any::<u128>(),
+            post in any::<u128>(),
+            pre_u64 in any::<u64>(),
+            post_u64 in any::<u64>(),
+            max_bps in 0u32..=10_000,
+        ) {
+            let expected = Ok(drain_reference(pre, post, max_bps));
+            prop_assert_eq!(exceeds_drain_guard_u128(pre, post, max_bps), expected);
+            prop_assert_eq!(exceeds_slippage_guard_u128(pre, post, max_bps), expected);
+            prop_assert_eq!(
+                exceeds_drain_guard(pre_u64, post_u64, max_bps),
+                Ok(drain_reference(u128::from(pre_u64), u128::from(post_u64), max_bps))
+            );
+        }
+
+        #[test]
+        fn prop_drain_and_slippage_boundary_is_strict(
+            k in 1u128..=MAX_K,
+            max_bps in 0u32..=10_000,
+        ) {
+            // `pre = 10_000 * k` and `loss = k * max_bps` put `loss * 10_000` exactly on
+            // `pre * max_bps`: not a breach; one more unit of loss is.
+            let pre = k.checked_mul(10_000).unwrap();
+            let post = pre.checked_sub(k.checked_mul(u128::from(max_bps)).unwrap()).unwrap();
+            prop_assert_eq!(exceeds_drain_guard_u128(pre, post, max_bps), Ok(false));
+            prop_assert_eq!(exceeds_slippage_guard_u128(pre, post, max_bps), Ok(false));
+            if let Some(below) = post.checked_sub(1) {
+                prop_assert_eq!(exceeds_drain_guard_u128(pre, below, max_bps), Ok(true));
+                prop_assert_eq!(exceeds_slippage_guard_u128(pre, below, max_bps), Ok(true));
+            }
+        }
     }
 }

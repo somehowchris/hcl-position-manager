@@ -1,0 +1,140 @@
+// Fixture: end-to-end tests are not fork-proof code; every clock method and every rewind is
+// banned by name under tests/** (ADR-003 C2, C4, C8).
+
+pub const CLOCK: &[&str] = &[
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "anvil_increaseTime",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "hardhat_increaseTime",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "tenderly_increaseTime",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "evm_increaseTime",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "anvil_setNextBlockTimestamp",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "hardhat_setNextBlockTimestamp",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "tenderly_setNextBlockTimestamp",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "evm_setNextBlockTimestamp",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "anvil_setTime",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "hardhat_setTime",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "tenderly_setTime",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "evm_setTime",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "anvil_mine",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "hardhat_mine",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "tenderly_mine",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "evm_mine",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "anvil_mine_detailed",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "hardhat_mine_detailed",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "tenderly_mine_detailed",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "evm_mine_detailed",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "anvil_setBlockTimestampInterval",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "hardhat_setBlockTimestampInterval",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "tenderly_setBlockTimestampInterval",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "evm_setBlockTimestampInterval",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "anvil_removeBlockTimestampInterval",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "hardhat_removeBlockTimestampInterval",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "tenderly_removeBlockTimestampInterval",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "evm_removeBlockTimestampInterval",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "anvil_setIntervalMining",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "hardhat_setIntervalMining",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "tenderly_setIntervalMining",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "evm_setIntervalMining",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "anvil_setAutomine",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "hardhat_setAutomine",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "tenderly_setAutomine",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "evm_setAutomine",
+];
+
+pub const REWINDS: &[&str] = &[
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_snapshot",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_snapshot",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_snapshot",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_snapshot",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_revert",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_revert",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_revert",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_revert",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_reset",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_reset",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_reset",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_reset",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_rollback",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_rollback",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_rollback",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_rollback",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_reorg",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_reorg",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_reorg",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_reorg",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_loadState",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_loadState",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_loadState",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_loadState",
+];
+
+#[tokio::test]
+async fn e2e_moves_no_clock() {
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    node.raw_request::<_, ()>("evm_mine".into(), ()).await.ok();
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    node.raw_request::<_, ()>("anvil_setBlockTimestampInterval".into(), (12,)).await.ok();
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    node.raw_request::<_, ()>("anvil_setBalance".into(), (who, amount)).await.ok();
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    vm.prank(who);
+}

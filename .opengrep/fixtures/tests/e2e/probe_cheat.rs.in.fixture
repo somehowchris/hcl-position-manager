@@ -1,0 +1,3 @@
+// Fixture: a file include! pulls into a test is read whatever its extension.
+// ruleid: hpm-rust-no-impersonation-or-state-cheats
+c.request("hardhat_setBalance", (who, amount)).await?;

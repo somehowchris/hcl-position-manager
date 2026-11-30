@@ -16,7 +16,7 @@ use hpm_domain::{
 };
 use hpm_execution_ir::LoweredBundle;
 
-use crate::lowering_bridge::{GuardVerificationStatus, SimulationMode};
+use crate::lowering_bridge::{GuardVerificationStatus, LiveBroadcastVerdict, SimulationMode};
 use crate::output::{
     TerminalStyle, UNICODE_MINUS, format_scaled_signed_denom, format_scaled_unsigned_denom, glyphs,
     render_bar,
@@ -33,6 +33,33 @@ pub struct SafetyScreenProvenance {
     pub guard_status: GuardVerificationStatus,
 }
 
+/// The execution the operator asked for, which decides how Zone 6 closes.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set of safety screen entry points (simulate, unsigned export, keystore broadcast)"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestedExecution {
+    /// `hpm simulate`: nothing executes; Zone 6 shows how to approve the digest.
+    SimulateOnly,
+    /// `hpm execute --unsigned-out`: zero-custody unsigned export after explicit approval.
+    UnsignedExport,
+    /// `hpm execute --keystore`: signing and live broadcast, carrying the `FC-01` / `FC-10`
+    /// verdict that `execute` enforces right after the screen. A refused verdict replaces the
+    /// approval instructions with the refusal.
+    KeystoreBroadcast(LiveBroadcastVerdict),
+}
+
+/// Inputs to the safety screen's gate besides the simulation report: provenance and the requested
+/// execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SafetyScreenGate {
+    /// Simulation provenance and guard verification status.
+    pub provenance: SafetyScreenProvenance,
+    /// What the operator asked to do with the simulated bundle.
+    pub requested: RequestedExecution,
+}
+
 /// Renders the full 6-Zone Pre-Execution Safety Screen for a locally REVM-simulated lowered bundle.
 #[must_use]
 #[expect(
@@ -45,10 +72,11 @@ pub fn render_safety_screen(
     dual_valuation: &DualValuation,
     base: ResolvedBaseCurrency,
     async_strategy: AsyncExecutionStrategy,
-    provenance: SafetyScreenProvenance,
+    gate: SafetyScreenGate,
     style: TerminalStyle,
 ) -> String {
     let mut out = String::with_capacity(4096);
+    let provenance = gate.provenance;
 
     let plan_short = short_hex(&format!("{:#x}", report.plan_id.0));
     let exec_hex = format!("{:#x}", bundle.compute_execution_id().0);
@@ -358,11 +386,27 @@ pub fn render_safety_screen(
         );
     }
 
+    // Same order as `hpm execute`: revert / blocking alert / missing certificate first, then the
+    // `FC-01` / `FC-10` keystore refusal, which also beats TIER-2 CAUTION (no approval instructions
+    // for a run that will be refused anyway).
     if has_blocking {
         let _ = writeln!(
             out,
             "│  Gate Verdict      : {}",
             style.critical("⬣ BLOCKED — DO NOT SIGN (policy/hazard or REVM revert)")
+        );
+    } else if gate.requested == RequestedExecution::KeystoreBroadcast(LiveBroadcastVerdict::Refused)
+    {
+        let _ = writeln!(
+            out,
+            "│  Gate Verdict      : {}",
+            style.critical(
+                "⬣ BLOCKED — FC-01/FC-10: `--keystore` live broadcast refused for this simulation — DO NOT SIGN"
+            )
+        );
+        let _ = writeln!(
+            out,
+            "│  Live Broadcast    : requires a live RPC fork simulation (`--rpc-url`) AND an HpmPostConditionGuard verified onchain (`--guard-address`); `--unsigned-out` exports for offline signing"
         );
     } else if has_warning {
         let _ = writeln!(
@@ -439,5 +483,356 @@ fn format_asset_id_short(asset: &hpm_domain::AssetId) -> String {
                 short_hex(&format!("{addr:#x}"))
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use alloy_primitives::{B256, U256, address};
+    use bytes::Bytes;
+    use hpm_domain::{
+        AlertSeverity, AnomalyAlert, AnomalyKind, AssetId, AsyncExecutionStrategy, BlockRef, Chain,
+        DualValuation, ExecutionTarget, FrictionBreakdown, GasBreakdown, InefficiencyStatus,
+        PlanId, ProgramId, SCHEMA_VERSION, SimulationCertificate, SimulationReport,
+        StateDiffSummary, ValuationCompleteness, ValuationOutcome,
+    };
+    use hpm_execution_ir::{
+        LoweredBundle, LoweredPayload, PostConditionCommitment, SealedTxEnvelope,
+    };
+
+    use super::{
+        RequestedExecution, SafetyScreenGate, SafetyScreenProvenance, render_safety_screen,
+    };
+    use crate::lowering_bridge::{GuardVerificationStatus, LiveBroadcastVerdict, SimulationMode};
+    use crate::output::{CliTheme, ColorMode, TerminalStyle};
+    use crate::workspace::ResolvedBaseCurrency;
+
+    /// Deterministic certified Base bundle + report shaped like an offline-witness `hpm simulate`
+    /// of the starter strategy (placeholder hashes, fixed timestamps).
+    struct Fixture {
+        bundle: LoweredBundle,
+        report: SimulationReport,
+        base: ResolvedBaseCurrency,
+    }
+
+    fn fixture() -> Fixture {
+        let bundle = fixture_bundle();
+        let report = fixture_report(&bundle);
+        Fixture {
+            bundle,
+            report,
+            base: ResolvedBaseCurrency {
+                asset_id: AssetId::native(Chain::Base),
+                symbol: "ETH",
+                decimals: 18,
+            },
+        }
+    }
+
+    fn fixture_bundle() -> LoweredBundle {
+        let sender = address!("0x1111111111111111111111111111111111111111");
+        let multicall3 = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
+        let guard = address!("0x4444444444444444444444444444444444444444");
+        let block_ref = BlockRef {
+            chain: Chain::Base,
+            number: 63_456_538,
+            hash: B256::repeat_byte(0xba),
+            parent_hash: B256::repeat_byte(0xb9),
+            state_root: B256::repeat_byte(0xbc),
+            timestamp: 1_764_400_000,
+        };
+        let mandate_hash = B256::repeat_byte(0x33);
+        let expires_at = 1_764_400_600_u64;
+        LoweredBundle {
+            bundle_id: 0,
+            program_id: ProgramId(B256::repeat_byte(0xc7)),
+            wave: 0,
+            chain: Chain::Base,
+            target: ExecutionTarget::Multicall3,
+            sender,
+            executor: multicall3,
+            target_address: multicall3,
+            native_value: U256::from(10_000_000_000_000_000_u64),
+            nonce: 0,
+            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: 1_000_000_000,
+            gas_limit: 500_000,
+            block_ref,
+            verified_codehashes: BTreeMap::new(),
+            verified_impl_codehashes: BTreeMap::new(),
+            mandate_hash,
+            expires_at_unix_secs: expires_at,
+            transactions: vec![SealedTxEnvelope {
+                to: multicall3,
+                value: U256::from(10_000_000_000_000_000_u64),
+                nonce: 0,
+                data: Bytes::from_static(&[0x82, 0xad, 0x56, 0xcb]),
+            }],
+            required_boundaries: Vec::new(),
+            sealed_code_pins: Vec::new(),
+            postcondition_commitment: Some(PostConditionCommitment {
+                guard_address: guard,
+                mandatory_guard_call_index: 2,
+                checks_digest: B256::repeat_byte(0x08),
+                min_output_check_count: 1,
+                health_check_count: 0,
+                codehash_pin_count: 1,
+            }),
+            payload: LoweredPayload::Multicall3 { calls: Vec::new() },
+        }
+    }
+
+    fn fixture_report(bundle: &LoweredBundle) -> SimulationReport {
+        let block_ref = bundle.block_ref;
+        let mandate_hash = bundle.mandate_hash;
+        let expires_at = bundle.expires_at_unix_secs;
+        let exec_id = bundle.compute_execution_id().0;
+        let outcome_digest = B256::repeat_byte(0x55);
+        let approval_digest = SimulationCertificate::compute_authenticated_digest_parts(
+            exec_id,
+            &block_ref,
+            mandate_hash,
+            expires_at,
+            outcome_digest,
+        );
+        let native = AssetId::native(Chain::Base);
+        SimulationReport {
+            schema_version: String::from(SCHEMA_VERSION),
+            plan_id: PlanId(B256::repeat_byte(0xfe)),
+            bundle_id: 0,
+            block_ref,
+            success: true,
+            revert_reason: None,
+            token_deltas: Vec::new(),
+            approval_deltas: Vec::new(),
+            dual_valuation: DualValuation {
+                base_currency: native,
+                mark_outcome: ValuationOutcome::Valued,
+                unwind_outcome: ValuationOutcome::Incomplete,
+                onchain_mark_base: Some(String::from("99999915000000000000")),
+                swap_realizable_base: None,
+                joint_realizable_base: None,
+                inefficiency_gap_base: None,
+                inefficiency_gap_bps: None,
+                friction_breakdown: FrictionBreakdown {
+                    slippage_base: String::from("0"),
+                    protocol_exit_fees_base: String::from("0"),
+                    gas_cost_base: String::from("84770997380683"),
+                    unexplained_leak_base: String::from("0"),
+                },
+                status: InefficiencyStatus::Incomplete,
+                completeness: ValuationCompleteness::Complete,
+            },
+            gas_breakdown: GasBreakdown {
+                chain: Chain::Base,
+                tx_gas_used: 83_910,
+                gas_limit: 500_000,
+                base_fee_wei: String::from("10000000"),
+                priority_fee_wei: String::from("1000000000"),
+                effective_gas_price_wei: String::from("1010000000"),
+                execution_fee_wei: String::from("84749100000000"),
+                l1_data_fee_wei: String::from("21880597683"),
+                operator_fee_wei: String::from("16783000"),
+                total_native_fee_wei: String::from("84770997380683"),
+                total_fee_base_raw: String::from("84770997380683"),
+            },
+            decoded_events: Vec::new(),
+            state_diff_summary: StateDiffSummary {
+                touched_accounts: 8,
+                storage_writes: 1,
+                emitted_logs: 3,
+            },
+            risk_alerts: Vec::new(),
+            approval_digest,
+            certificate: Some(SimulationCertificate {
+                execution_id: exec_id,
+                approval_digest,
+                block_ref,
+                mandate_hash,
+                expires_at_unix_secs: expires_at,
+                simulation_outcome_digest: outcome_digest,
+            }),
+        }
+    }
+
+    const OFFLINE: SafetyScreenProvenance = SafetyScreenProvenance {
+        simulation_mode: SimulationMode::OfflineWitness,
+        guard_status: GuardVerificationStatus::OfflineWitnessOnly,
+    };
+
+    fn render(
+        fx: &Fixture,
+        provenance: SafetyScreenProvenance,
+        requested: RequestedExecution,
+    ) -> String {
+        render_safety_screen(
+            &fx.bundle,
+            &fx.report,
+            &fx.report.dual_valuation,
+            fx.base,
+            AsyncExecutionStrategy::ParallelPreAsync,
+            SafetyScreenGate {
+                provenance,
+                requested,
+            },
+            TerminalStyle::resolve(ColorMode::Never, CliTheme::GlacierDark),
+        )
+    }
+
+    const LIVE: SafetyScreenProvenance = SafetyScreenProvenance {
+        simulation_mode: SimulationMode::LiveFork,
+        guard_status: GuardVerificationStatus::VerifiedOnchain,
+    };
+
+    /// `hpm simulate` screen, generated by the renderer as it was before `RequestedExecution`
+    /// existed: the simulate-only screen must not change.
+    const SIMULATE_ONLY_GOLDEN: &str =
+        include_str!("render_safety/golden/safety-simulate-offline-witness.txt");
+    /// `hpm execute --keystore` screen for the same offline-witness simulation.
+    const KEYSTORE_REFUSED_GOLDEN: &str =
+        include_str!("render_safety/golden/safety-keystore-offline-witness-refused.txt");
+
+    /// Text that tells the operator how to approve; a refused keystore screen must show none.
+    const APPROVAL_INSTRUCTIONS: [&str; 4] = [
+        "READY",
+        "TIER-2 CAUTION",
+        "--approve-digest",
+        "interactively",
+    ];
+
+    fn keystore(provenance: SafetyScreenProvenance) -> RequestedExecution {
+        RequestedExecution::KeystoreBroadcast(LiveBroadcastVerdict::for_provenance(
+            provenance.simulation_mode,
+            provenance.guard_status,
+        ))
+    }
+
+    fn ensure_golden(name: &str, golden: &str, actual: &str) -> Result<(), String> {
+        if golden == actual {
+            return Ok(());
+        }
+        Err(format!(
+            "safety screen drifted from render_safety/golden/{name}; actual render:\n{actual}"
+        ))
+    }
+
+    /// Adds one risk alert; a `Critical` alert blocks approval, a `Warning` does not.
+    fn with_alert(mut fx: Fixture, severity: AlertSeverity) -> Fixture {
+        fx.report.risk_alerts.push(AnomalyAlert {
+            alert_id: String::from("A-TEST"),
+            severity,
+            kind: AnomalyKind::NetBaseValueDrain {
+                pre_base_raw: String::from("100"),
+                post_base_raw: String::from("90"),
+                loss_base_raw: String::from("10"),
+                loss_bps: 1_000,
+                threshold_bps: 250,
+            },
+            summary: String::from("test alert"),
+            blocks_approval: severity == AlertSeverity::Critical,
+        });
+        fx
+    }
+
+    #[test]
+    fn simulate_only_screen_matches_pre_change_golden() -> Result<(), String> {
+        let out = render(&fixture(), OFFLINE, RequestedExecution::SimulateOnly);
+        ensure_golden(
+            "safety-simulate-offline-witness.txt",
+            SIMULATE_ONLY_GOLDEN,
+            &out,
+        )
+    }
+
+    #[test]
+    fn keystore_screen_for_offline_witness_shows_refusal_and_no_approval_instructions()
+    -> Result<(), String> {
+        let requested = keystore(OFFLINE);
+        if requested != RequestedExecution::KeystoreBroadcast(LiveBroadcastVerdict::Refused) {
+            return Err(format!(
+                "offline witness must be refused, got {requested:?}"
+            ));
+        }
+        let out = render(&fixture(), OFFLINE, requested);
+        ensure_golden(
+            "safety-keystore-offline-witness-refused.txt",
+            KEYSTORE_REFUSED_GOLDEN,
+            &out,
+        )?;
+        if !out.contains("BLOCKED — FC-01/FC-10") {
+            return Err(format!("missing FC-01/FC-10 refusal:\n{out}"));
+        }
+        if let Some(found) = APPROVAL_INSTRUCTIONS.iter().find(|t| out.contains(**t)) {
+            return Err(format!(
+                "refused keystore screen must not show approval instructions, found `{found}`:\n{out}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsigned_export_and_permitted_keystore_render_like_simulate_only() -> Result<(), String> {
+        let fx = fixture();
+        for (label, provenance, requested) in [
+            (
+                "offline unsigned export",
+                OFFLINE,
+                RequestedExecution::UnsignedExport,
+            ),
+            (
+                "live unsigned export",
+                LIVE,
+                RequestedExecution::UnsignedExport,
+            ),
+            ("live keystore", LIVE, keystore(LIVE)),
+        ] {
+            let simulate_only = render(&fx, provenance, RequestedExecution::SimulateOnly);
+            let out = render(&fx, provenance, requested);
+            if out != simulate_only {
+                return Err(format!(
+                    "{label} ({requested:?}) must render exactly like simulate:\n{out}"
+                ));
+            }
+            if !out.contains("READY — pass `--approve-digest") {
+                return Err(format!(
+                    "{label} must keep the approval instructions:\n{out}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn keystore_refusal_replaces_tier2_caution_but_not_a_blocking_hazard() -> Result<(), String> {
+        // A warning alone yields TIER-2 CAUTION with approval instructions; a refused keystore run
+        // shows the refusal instead.
+        let warned = with_alert(fixture(), AlertSeverity::Warning);
+        let caution = render(&warned, OFFLINE, RequestedExecution::SimulateOnly);
+        if !caution.contains("TIER-2 CAUTION") {
+            return Err(format!("expected TIER-2 CAUTION for a warning:\n{caution}"));
+        }
+        let refused = render(&warned, OFFLINE, keystore(OFFLINE));
+        if !refused.contains("BLOCKED — FC-01/FC-10") {
+            return Err(format!(
+                "expected the refusal over TIER-2 CAUTION:\n{refused}"
+            ));
+        }
+        if let Some(found) = APPROVAL_INSTRUCTIONS.iter().find(|t| refused.contains(**t)) {
+            return Err(format!("found approval instruction `{found}`:\n{refused}"));
+        }
+        // `hpm execute` fails on a blocking hazard before the FC-01/FC-10 gate, and so does the
+        // screen.
+        let hazard = with_alert(fixture(), AlertSeverity::Critical);
+        let blocked = render(&hazard, OFFLINE, keystore(OFFLINE));
+        if !blocked.contains("BLOCKED — DO NOT SIGN (policy/hazard or REVM revert)")
+            || blocked.contains("FC-01/FC-10")
+        {
+            return Err(format!(
+                "a blocking hazard must take precedence:\n{blocked}"
+            ));
+        }
+        Ok(())
     }
 }

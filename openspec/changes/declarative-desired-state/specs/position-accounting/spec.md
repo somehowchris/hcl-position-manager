@@ -1,0 +1,55 @@
+## Purpose
+
+Defines how `hpm` accounts for positions and the money that moves between them: claimed income in profit and loss, distributions to external recipients, transfers between managed positions, and the cost basis carried into reinvested positions.
+
+## ADDED Requirements
+
+### Requirement: Claimed income is part of profit and loss conservation
+The lot ledger SHALL accumulate the base-currency value of every reward or incentive claim as ordinary income, and the profit and loss conservation check SHALL include it: `NAV_end − NAV_start − external flows = ordinary income claimed + realised capital PnL + unrealised capital PnL`.
+
+#### Scenario: Claim between two valuations
+- **WHEN** a position claims 50 USDC of fees between two valuations with no other flow
+- **THEN** the conservation check passes with 50 USDC of ordinary income and no capital PnL from the claim
+
+### Requirement: Classification comes from state records
+Ledger inflows backed by an earmark SHALL be recorded as claims with lot id `<tx hash>:<log index>`, idempotently, and outflows SHALL be classified from state records rather than parsed from memo text.
+
+#### Scenario: The same receipt is processed twice
+- **WHEN** recovery settles a harvest receipt that was already recorded
+- **THEN** the ledger holds one claim lot per proceed, not two
+
+### Requirement: Distributions are not losses
+A transfer from earmarked proceeds to a mandate-listed recipient SHALL be recorded as a distribution with its counterparty address. A distribution MUST NOT record the distributed value as a loss: the payout SHALL be an external outflow at its value and SHALL leave total PnL unchanged. The price change of the relieved lots since they were acquired SHALL be realised capital PnL, which is zero for proceeds held in the base currency.
+
+#### Scenario: Recipient leg
+- **WHEN** a 10 % leg transfers 5 USDC of proceeds to a listed recipient
+- **THEN** the ledger records a 5 USDC distribution to that address and the position's PnL is unchanged by it
+
+#### Scenario: Distributed token fell in price after the claim
+- **WHEN** 10 AERO claimed at 1.00 USDC each are distributed when AERO trades at 0.90 USDC
+- **THEN** the ledger records a 9 USDC external outflow, realises −1 USDC of capital PnL for the price move since the claim, and total PnL is unchanged by the payout
+
+### Requirement: Transfers between managed positions move basis
+Moving proceeds from one managed position into another, such as compounding into a stake or a vault deposit funded by an earmark, SHALL be recorded as an internal transfer that moves cost basis without realising PnL.
+
+#### Scenario: Vault deposit from a stake's revenue
+- **WHEN** 0.6 USDC of a stake's earmarked revenue is swapped to NVDAc and deposited into the NVDAc vault
+- **THEN** the vault's share lot receives that earmark's basis and no PnL is realised by the move
+
+#### Scenario: Stake increase from its own revenue
+- **WHEN** a stake is increased with AERO bought from its earmarked proceeds
+- **THEN** the reward basis moves into the stake position
+
+### Requirement: Price movement is never earnings
+Distribution legs SHALL act on realised proceeds measured from receipts. Price movement of a held position MUST NOT be treated as revenue, and yield that accrues inside a position SHALL NOT be distributed in this change (`basis = "accrued"` is reserved).
+
+#### Scenario: Stake value rises with the AERO price
+- **WHEN** the AERO price rises and no claim settles
+- **THEN** no earmark is created and no distribution is planned
+
+### Requirement: Mark value inputs come from providers
+A position's mark value SHALL be computed from the holdings its provider's `valuation` block declares at the pinned block, priced at reference prices in the base currency; a missing price SHALL leave the value unavailable rather than zero.
+
+#### Scenario: Vault position valuation
+- **WHEN** a Makina vault position is observed
+- **THEN** its mark value is its share balance converted to the accounting token at the pinned block and priced in the base currency

@@ -773,7 +773,7 @@ const CRATE_SUMMARIES: [(&str, &str); 20] = [
     ),
 ];
 
-/// Sentence after "<crate> is test-only and not in Rustdoc." on the crates index, for test-only
+/// Sentence after "`<crate>` is test-only and not in Rustdoc." on the crates index, for test-only
 /// crates. Test-only crates missing here get that first sentence alone.
 const TEST_ONLY_NOTES: [(&str, &str); 1] = [(
     "hpm-fork-proofs",

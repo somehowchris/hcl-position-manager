@@ -15,8 +15,8 @@ use hpm_execution_ir::{BackendCapFlags, LoweredPayload, Multicall3Call, backend_
 
 use crate::error::{LoweringError, LoweringWarning};
 use crate::spec::{
-    CallArg, CallFailureMode, CallKind, CallerContextRequirement, LoweringCall, LoweringPolicy,
-    LoweringRequest, MAINNET_USDT_ADDRESS, OptionalClaimPolicy, SafeErc20ReturnPolicy,
+    CallArg, CallFailureMode, CallKind, LoweringCall, LoweringPolicy, LoweringRequest,
+    MAINNET_USDT_ADDRESS, OptionalClaimPolicy, SafeErc20ReturnPolicy, require_caller_context,
 };
 use crate::weiroll::enforce_call_arg_fc03;
 
@@ -408,12 +408,9 @@ pub(crate) fn lower_multicall3(
     }
 
     let caps = backend_capabilities(ExecutionTarget::Multicall3);
-    let preserves_sender = caps
-        .flags
-        .contains(BackendCapFlags::PRESERVES_ORIGIN_MSG_SENDER);
 
     let mut warnings = Vec::new();
-    if !preserves_sender {
+    if !caps.flags.contains(BackendCapFlags::HOLDER_IS_MSG_SENDER) {
         warnings.push(LoweringWarning::Multicall3CallerContext {
             multicall3: MULTICALL3_ADDRESS,
             call_count: calls.len(),
@@ -422,11 +419,6 @@ pub(crate) fn lower_multicall3(
 
     let mut mc_calls = Vec::with_capacity(calls.len());
     let mut sum_value = U256::ZERO;
-    let sender_ctx = if preserves_sender {
-        SenderPreservation::Preserved
-    } else {
-        SenderPreservation::IntermediaryMulticall3
-    };
 
     for (idx, call) in calls.iter().enumerate() {
         let entry = lower_single_multicall3_entry(
@@ -434,7 +426,7 @@ pub(crate) fn lower_multicall3(
             call,
             request.chain,
             policy,
-            sender_ctx,
+            caps.flags,
             &mut warnings,
         )?;
         sum_value = sum_value.checked_add(entry.value).ok_or_else(|| {
@@ -455,18 +447,12 @@ pub(crate) fn lower_multicall3(
     Ok((payload, envelope, warnings))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SenderPreservation {
-    Preserved,
-    IntermediaryMulticall3,
-}
-
 fn lower_single_multicall3_entry(
     idx: usize,
     call: &LoweringCall,
     chain: Chain,
     policy: &LoweringPolicy,
-    sender_ctx: SenderPreservation,
+    caps: BackendCapFlags,
     warnings: &mut Vec<LoweringWarning>,
 ) -> Result<Multicall3Call, LoweringError> {
     if call.target.is_zero() {
@@ -484,19 +470,13 @@ fn lower_single_multicall3_entry(
         });
     }
 
-    if call.caller_context == CallerContextRequirement::RequiresOriginMsgSender
-        && sender_ctx == SenderPreservation::IntermediaryMulticall3
-    {
-        return Err(LoweringError::UnsupportedCapability {
-            code: DiagCode::E4005,
-            target: ExecutionTarget::Multicall3,
-            capability: "PRESERVES_ORIGIN_MSG_SENDER",
-            detail: format!(
-                "call #{idx} to {} requires msg.sender == originating EOA, but Multicall3 invokes targets with msg.sender == {MULTICALL3_ADDRESS}; use RawCalldata or smart account",
-                call.target
-            ),
-        });
-    }
+    require_caller_context(
+        idx,
+        call,
+        ExecutionTarget::Multicall3,
+        caps,
+        format_args!("Multicall3 ({MULTICALL3_ADDRESS})"),
+    )?;
 
     let allow_failure = match call.failure_mode {
         CallFailureMode::MustSucceed => false,

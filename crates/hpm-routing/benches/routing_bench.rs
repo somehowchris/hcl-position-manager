@@ -5,17 +5,18 @@ use std::hint::black_box;
 
 use alloy_primitives::{Address, B256, U256};
 use criterion::{Criterion, criterion_group, criterion_main};
-use hpm_domain::{AssetId, BlockRef, Chain};
+use hpm_domain::{AssetId, AssetKind, BlockRef, Chain};
 use hpm_pool_state::{
     AddressBytes, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag,
     PoolLocator, PoolSnapshot, PoolSnapshotHeader, RangeU32, SolidlyCurveKind, SubgraphFilterFlags,
     TickWordCoverage, TokenFlags, TokenId, TokenMeta, U256Bytes,
 };
 use hpm_routing::{
-    ConvexRouter, GasContext, ProtocolMask, RouteRequest, RoutingScratchpad, TokenDemand,
-    clmm_sqrt_ratio_at_tick, extract_candidate_subgraph, filter_eligible_pools,
+    BudgetGate, ConvexRouter, GasContext, NettingMode, PathFamilies, ProtocolMask, RouteRequest,
+    RoutedTrade, RoutingResultV2, RoutingScratchpad, SolveBudget, SolveClock, TokenDemand,
+    TradeOutcome, clmm_sqrt_ratio_at_tick, extract_candidate_subgraph, filter_eligible_pools,
     quantize_split_amounts_u256, replay_split_sequential, select_active_sets_with_fixed_gas,
-    solve_clarabel_conic, solve_fast_convex_split,
+    solve_clarabel_conic, solve_exact_in_for_out, solve_fast_convex_split,
 };
 
 const fn synth_address(id: u32) -> Address {
@@ -196,13 +197,20 @@ fn build_10k_pool_benchmark_snapshot() -> Option<(PoolSnapshot, BlockRef)> {
     snap.uni_v2.fee_bps.push(25);
     snap.uni_v2.gas_overhead.push(95_000);
 
+    // Background pools hold $200k of each side at the tokens' hint prices, in token units, so
+    // a route through them trades near the hint prices instead of across raw-unit mispricing.
     for p in 6..NUM_POOLS {
+        let [hub, tail] = *pairs.get(usize::try_from(p).ok()?)?;
         snap.uni_v2.pool_ids.push(PoolId(p));
         snap.uni_v2.addresses.push(AddressBytes::from(synth_address(
             10_000u32.saturating_add(p),
         )));
-        snap.uni_v2.reserve0.push(100_000_000_000_000_000_000u128);
-        snap.uni_v2.reserve1.push(200_000_000_000_000_000_000u128);
+        snap.uni_v2
+            .reserve0
+            .push(hint_priced_reserve(snap.token_meta(hub)?)?);
+        snap.uni_v2
+            .reserve1
+            .push(hint_priced_reserve(snap.token_meta(tail)?)?);
         snap.uni_v2.fee_bps.push(30);
         snap.uni_v2.gas_overhead.push(95_000);
     }
@@ -305,6 +313,16 @@ fn build_10k_pool_benchmark_snapshot() -> Option<(PoolSnapshot, BlockRef)> {
     Some((snap, block_ref))
 }
 
+/// Units of a token worth $200k at its price hint: `200_000 · 10^decimals · 1e18 / hint`.
+fn hint_priced_reserve(meta: &TokenMeta) -> Option<u128> {
+    let scale = U256::from(10u64).checked_pow(U256::from(meta.decimals))?;
+    let units = U256::from(200_000u64)
+        .checked_mul(scale)?
+        .checked_mul(U256::from(1_000_000_000_000_000_000u128))?
+        .checked_div(U256::from(meta.base_price_hint_e18))?;
+    u128::try_from(units).ok()
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "single Criterion benchmark group registering all 5 routing stages cleanly"
@@ -322,11 +340,18 @@ fn bench_routing(c: &mut Criterion) {
         &snap,
         ProtocolMask::NONE,
         SubgraphFilterFlags::DEFAULT_ROUTING,
+        None,
     );
     let mut scratch = RoutingScratchpad::new();
-    let Ok(subgraph) =
-        extract_candidate_subgraph(&snap, &eligible, TokenId(0), TokenId(1), 3, &mut scratch)
-    else {
+    let Ok(subgraph) = extract_candidate_subgraph(
+        &snap,
+        &eligible,
+        TokenId(0),
+        TokenId(1),
+        3,
+        PathFamilies::Mixed,
+        &mut scratch,
+    ) else {
         return;
     };
 
@@ -339,6 +364,7 @@ fn bench_routing(c: &mut Criterion) {
                 black_box(&snap),
                 black_box(ProtocolMask::NONE),
                 black_box(SubgraphFilterFlags::DEFAULT_ROUTING),
+                None,
             );
             extract_candidate_subgraph(
                 black_box(&snap),
@@ -346,6 +372,7 @@ fn bench_routing(c: &mut Criterion) {
                 black_box(TokenId(0)),
                 black_box(TokenId(1)),
                 3,
+                PathFamilies::Mixed,
                 &mut local_scratch,
             )
             .ok()
@@ -359,15 +386,20 @@ fn bench_routing(c: &mut Criterion) {
                 black_box(&snap),
                 black_box(&subgraph),
                 black_box(trade_size),
-                150,
+                SolveBudget::WallClock { ms: 150 },
                 &mut local_scratch,
             )
             .ok()
         });
     });
 
-    let Ok(conic_seed) = solve_clarabel_conic(&snap, &subgraph, trade_size, 150, &mut scratch)
-    else {
+    let Ok(conic_seed) = solve_clarabel_conic(
+        &snap,
+        &subgraph,
+        trade_size,
+        SolveBudget::WallClock { ms: 150 },
+        &mut scratch,
+    ) else {
         return;
     };
     let path_refs: Vec<_> = subgraph.paths.iter().collect();
@@ -384,6 +416,9 @@ fn bench_routing(c: &mut Criterion) {
         output_token_id: TokenId(1),
     };
 
+    // No deadline and no binding cap, as the former `None` deadline.
+    let clock = SolveClock::default();
+    let gate = BudgetGate::new(SolveBudget::DETERMINISTIC, &clock);
     group.bench_function("stage3_fixed_gas_active_set_prune", |b| {
         b.iter(|| {
             select_active_sets_with_fixed_gas(
@@ -396,7 +431,7 @@ fn bench_routing(c: &mut Criterion) {
                 50,
                 3,
                 gas_ctx,
-                None,
+                &gate,
             )
             .ok()
         });
@@ -433,5 +468,129 @@ fn bench_routing(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_routing);
+/// Desired-state routing (design §5.5): `route_v2` with flow-only netting and the deterministic
+/// budget, for an exact-input bucket and an exact-output deficit on the 10k-pool snapshot.
+fn bench_route_v2(c: &mut Criterion) {
+    let Some((snap, block_ref)) = build_10k_pool_benchmark_snapshot() else {
+        return;
+    };
+    let weth_asset = AssetId::erc20(Chain::Base, synth_address(1));
+    let usdc_asset = AssetId::erc20(Chain::Base, synth_address(2));
+    let v2_request = |demand: TokenDemand| {
+        let mut request = RouteRequest::single_swap(block_ref, demand, usdc_asset, 50_000_000);
+        request.netting = NettingMode::FlowOnly;
+        request.budget = SolveBudget::DETERMINISTIC;
+        request
+    };
+    let spend = v2_request(TokenDemand::simple(
+        weth_asset,
+        usdc_asset,
+        U256::from(150_000_000_000_000_000_000u128), // 150 WETH
+        U256::ZERO,
+    ));
+    let cover = v2_request(TokenDemand::cover_deficit(
+        weth_asset,
+        usdc_asset,
+        U256::from(150_000_000_000_000_000_000u128), // spend ceiling: 150 WETH
+        U256::from(120_000_000_000u64),              // exactly 120,000 USDC
+        U256::ZERO,
+    ));
+
+    assert_plausible_route_v2(&snap, &spend, &cover);
+
+    let mut group = c.benchmark_group("hpm_routing_v2_10k");
+    group.bench_function("e2e_route_v2_spend_bucket_deterministic", |b| {
+        let mut router = ConvexRouter::new();
+        b.iter(|| router.route_v2(black_box(&snap), black_box(&spend)).ok());
+    });
+    group.bench_function("e2e_route_v2_cover_deficit_bisection", |b| {
+        let mut router = ConvexRouter::new();
+        b.iter(|| router.route_v2(black_box(&snap), black_box(&cover)).ok());
+    });
+
+    // The bisection alone, over an exact constant-product replay (no Stage 1 to 3).
+    let reserve = U256::from(20_000_000_000_000u64);
+    let replay = |amount_in: U256| {
+        let fee_in = amount_in.saturating_mul(U256::from(9_970u64));
+        let numerator = fee_in.saturating_mul(reserve);
+        let denominator = reserve
+            .saturating_mul(U256::from(10_000u64))
+            .saturating_add(fee_in);
+        Ok(numerator.checked_div(denominator).unwrap_or(U256::ZERO))
+    };
+    group.bench_function("exact_out_bisection_constant_product", |b| {
+        b.iter(|| {
+            solve_exact_in_for_out(
+                black_box(U256::from(120_000_000_000u64)),
+                black_box(U256::from(1_000_000_000_000u64)),
+                replay,
+            )
+            .ok()
+        });
+    });
+    group.finish();
+}
+
+/// The only trade of a `route_v2` result, when it routed.
+fn routed_trade(result: &RoutingResultV2) -> Option<&RoutedTrade> {
+    match result.trades.as_slice() {
+        [TradeOutcome::Routed(trade)] => Some(trade),
+        _ => None,
+    }
+}
+
+/// Value of `amount` of `asset` in base-currency wei (`1e18` per unit), from its price hint.
+fn base_value(snap: &PoolSnapshot, asset: AssetId, amount: U256) -> Option<U256> {
+    let address = match asset.kind {
+        AssetKind::Native => Address::ZERO,
+        AssetKind::Erc20(address) => address,
+    };
+    let meta = snap.token_meta(snap.token_id(address)?)?;
+    let scale = U256::from(10u64).checked_pow(U256::from(meta.decimals))?;
+    amount
+        .checked_mul(U256::from(meta.base_price_hint_e18))?
+        .checked_div(scale)
+}
+
+/// Whether `value` lies within `permille` thousandths of `reference`, either side.
+fn within(value: U256, reference: U256, permille: u64) -> bool {
+    let band = reference.saturating_mul(U256::from(permille)) / U256::from(1_000u64);
+    value >= reference.saturating_sub(band) && value <= reference.saturating_add(band)
+}
+
+/// Checks, before anything is timed, that both `route_v2` benchmarks route plausibly on the
+/// fixture: 150 WETH sells for 90 to 100 % of its $450k hint value, 120,000 USDC costs 40 to
+/// 44 WETH, and every leg trades within 10 % of its tokens' hint prices.
+fn assert_plausible_route_v2(snap: &PoolSnapshot, spend: &RouteRequest, cover: &RouteRequest) {
+    const WETH: u128 = 1_000_000_000_000_000_000;
+    const USDC: u128 = 1_000_000;
+    let sale_result = ConvexRouter::new().route_v2(snap, spend).ok();
+    let purchase_result = ConvexRouter::new().route_v2(snap, cover).ok();
+    let sale = sale_result.as_ref().and_then(routed_trade);
+    let purchase = purchase_result.as_ref().and_then(routed_trade);
+    assert!(
+        sale.is_some_and(|t| t.amount_out >= U256::from(405_000 * USDC)
+            && t.amount_out <= U256::from(450_000 * USDC)),
+        "150 WETH should sell for 405k to 450k USDC: {sale_result:?}"
+    );
+    assert!(
+        purchase.is_some_and(
+            |t| t.amount_in >= U256::from(40 * WETH) && t.amount_in <= U256::from(44 * WETH)
+        ),
+        "120,000 USDC should cost 40 to 44 WETH: {purchase_result:?}"
+    );
+    for trade in sale.into_iter().chain(purchase) {
+        for leg in &trade.legs {
+            let paid = base_value(snap, leg.token_in, leg.amount_in);
+            let bought = base_value(snap, leg.token_out, leg.expected_amount_out);
+            assert!(
+                paid.zip(bought)
+                    .is_some_and(|(paid, bought)| within(bought, paid, 100)),
+                "a leg trades more than 10 % off its hint prices: {leg:?}"
+            );
+        }
+    }
+}
+
+criterion_group!(benches, bench_routing, bench_route_v2);
 criterion_main!(benches);

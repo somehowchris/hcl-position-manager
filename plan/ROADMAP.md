@@ -17,6 +17,7 @@ flowchart LR
     P4A --> P4B
     P3 --> P5["Phase 5: Creusot Proofs, DevSecOps, Benchmarks & Release"]
     P4B --> P5
+    P5 --> P6["Phase 6: Declarative Desired-State Engine (DS-0 to DS-6)"]
 ```
 
 ---
@@ -63,3 +64,13 @@ flowchart LR
 - **DevSecOps & CI Hardening:** Full green pipeline across `opengrep`, `gitleaks`, `semgrep`, `trivy`, `oxlint`, `cargo-deny`, `cargo-audit`, `terraform`, `kubeconform`, `codecov`, `cargo-nextest`, and `clippy`.
 - **Local Minikube Full-Stack Deployment Test (`M5-K8S`):** Deploy the complete production stack (`erpc`, DBs/PVCs, OTEL collector, `hpm-api`, background indexer/router, Next.js UI, ephemeral Anvil smoke job) locally on Minikube via Helm manifests validated by `kubeconform` + `trivy config`, and pass full end-to-end smoke verification.
 - **Benchmarks & Visual QA:** Criterion router benchmark report vs 1inch (`<50-200ms` solve target, net-of-gas optimality); full automated UX validation pass (`lintapple`, axe-core, APCA/CVD, Chrome DevTools MCP + Playwright/CUA across viewports, `CLS=0`, zero console errors) + Opus 5.5 visual review sign-off.
+
+## Phase 6 — Declarative Desired-State Engine (`M7`, `ADR-028`, `ADR-029`)
+**Goal:** a strategy states only what should exist; `hpm plan` observes the chain, diffs it against the file and proposes concrete, simulated transactions; `hpm apply` executes them; a second `hpm plan` reports no changes. Change [`declarative-desired-state`](../openspec/changes/declarative-desired-state/proposal.md), delivered as 57 stacked PRs in seven waves ([tasks.md](../openspec/changes/declarative-desired-state/tasks.md)).
+- **DS-0 — Specify and de-risk:** specification and ADRs, guards (`check-heldout`, cheat and clock scanners, `protocols pin`, per-crate allocation budget), revm 43 with Base Denim, base-anvil fork-proof harness with `ChainClock`, reproducible guard with predicted CREATE2 address, aero.xyz and Safe pins, Kernel D policy math, and the aero fact proofs.
+- **DS-1 — Walking skeleton:** model types, HCL grammar v2 and providers, sans-IO sessions, observation, state store, typed diff, intents, EOA lowering, gated execution, plan and apply, CLI `plan`/`apply`/`import`/`state`; exit: Aave v3 USDC supply on a fresh EOA (example 01 rewritten).
+- **DS-2a — Safe:** Safe accounts, lowering with the guard's balance snapshot, signatures and leases, Safe-batch simulation; exit: the DS-1 scenario under a 2-of-3 Safe. **DS-2b** (Makina Caliber holder) is gated by its spike and outside this change.
+- **DS-3 — Composition and concentrated liquidity:** routing core, fail-closed hydration, receipt rules and venues, the aero provider; exit: an Aero CL position from USDC alone, import, replace, crash recovery.
+- **DS-4 — Threshold compounding:** compound policy grammar, recipients and outflow caps, distribution legs, earmarks, harvest rounds; exit: example 02 under an EOA and a Safe (north star).
+- **DS-4b — Staked AERO and Makina vaults:** weights, term and drift, `for_each`, deferred settle, the `aero.stake` and `makina` providers, by-origin distribution; exit: example 04 read-only on the real account and executed on fresh keys (second north star).
+- **DS-5 / DS-6 (later changes):** debt and nesting; cut-over to schema `2.0.0` only, remaining providers by archetype, API v2, web review desk.

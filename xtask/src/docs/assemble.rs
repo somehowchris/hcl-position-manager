@@ -10,6 +10,13 @@
 //! 3. Emits curated `/llms.txt` (`<= 4,000` tokens asserted), topic shards
 //!    `/llms-{cli,hcl,protocols,crates}.txt` built from Vocs's rendered `assets/md/`,
 //!    `/docs-manifest.json`, and `.nojekyll`.
+//! 4. Fails if any published file, rustdoc included, names a held-out benchmark address (ADR-010),
+//!    read as `check-heldout` reads a file: the build can turn a source that holds no address
+//!    (character references, escapes, pieces in a JSX expression, a rustdoc `include_str!`) into
+//!    one in plain text. Each HTML or SVG page is also read as a browser shows it
+//!    ([`crate::html_text`]: tags of any length removed, every named and numeric reference
+//!    decoded, attribute values and unrendered elements read apart), and every published path is
+//!    read too, since a file name is published as well.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -20,6 +27,7 @@ use std::process::Command;
 use serde_json::json;
 
 use super::sha256_hex;
+use crate::heldout::{self, HELD_OUT, HeldOut};
 
 const DEFAULT_BASE_PATH: &str = "/hcl-position-manager";
 const DEFAULT_SITE_ORIGIN: &str = "https://somehowchris.github.io";
@@ -115,14 +123,89 @@ pub(super) fn run(workspace_root: &Path, args: &[String]) -> Result<String, Stri
     fs::write(dist_public.join(".nojekyll"), b"")
         .map_err(|e| format!("failed writing .nojekyll: {e}"))?;
 
+    // 6. No held-out benchmark address anywhere in what is published (ADR-010).
+    let published = heldout_free_site(&dist_public, &HELD_OUT)?;
+
     Ok(format!(
-        "xtask docs assemble PASS: {} rustdoc crates mounted, {} root .md mirrors (0 collisions), {contract}, /llms.txt = ~{} tok (<= {}), 4 topic shards + /docs-manifest.json ({} entries) + .nojekyll written",
+        "xtask docs assemble PASS: {} rustdoc crates mounted, {} root .md mirrors (0 collisions), {contract}, /llms.txt = ~{} tok (<= {}), 4 topic shards + /docs-manifest.json ({} entries) + .nojekyll written, 0 held-out addresses in {} published files",
         rustdoc_crates.len(),
         md_mirrors.len(),
         llms_tokens,
         MAX_LLMS_TXT_TOKENS,
         manifest_entries,
+        published,
     ))
+}
+
+/// Scans every file under `dist_public` for `held_out` as `check-heldout` reads a file (NULs
+/// removed, pieces joined, references and escapes decoded), every HTML or SVG page also as a
+/// browser shows it ([`heldout::page_sightings`]), and every published path; returns the number
+/// of files.
+fn heldout_free_site(dist_public: &Path, held_out: &[HeldOut]) -> Result<usize, String> {
+    let mut files = Vec::new();
+    collect_all_files(dist_public, &mut files)?;
+    files.sort();
+    let mut found = Vec::new();
+    for path in &files {
+        let rel = path
+            .strip_prefix(dist_public)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let in_path = heldout::sightings(rel.as_bytes(), held_out);
+        let display_path = if in_path.is_empty() {
+            rel.as_str()
+        } else {
+            "[redacted published path]"
+        };
+        for sighting in in_path {
+            found.push(format!(
+                "{display_path}: held-out benchmark address {} in the published path",
+                sighting.id
+            ));
+        }
+        let bytes = fs::read(path).map_err(|e| format!("failed reading {display_path}: {e}"))?;
+        let text = heldout::readable(&bytes);
+        let in_bytes = heldout::sightings(&text, held_out);
+        for sighting in &in_bytes {
+            found.push(format!(
+                "{display_path}:{}: held-out benchmark address {}",
+                sighting.line, sighting.id
+            ));
+        }
+        if is_page(path) {
+            for sighting in heldout::page_sightings(&text, held_out) {
+                if !in_bytes.contains(&sighting) {
+                    found.push(format!(
+                        "{display_path}:{}: held-out benchmark address {} as the page renders",
+                        sighting.line, sighting.id
+                    ));
+                }
+            }
+        }
+    }
+    if found.is_empty() {
+        Ok(files.len())
+    } else {
+        Err(format!(
+            "{} held-out benchmark address(es) in the built site (ADR-010; the source may spell \
+             one in character references, escapes, pieces or markup that the build or the \
+             browser turns back into text):\n  - {}",
+            found.len(),
+            found.join("\n  - ")
+        ))
+    }
+}
+
+/// Whether a browser renders `path` as a page: HTML, XHTML or SVG.
+fn is_page(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["html", "htm", "xhtml", "svg"]
+                .iter()
+                .any(|page| ext.eq_ignore_ascii_case(page))
+        })
 }
 
 fn normalize_base_path(raw: &str) -> String {
@@ -631,8 +714,12 @@ fn collect_all_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::render_rustdoc_index_html;
+    use std::fmt::Write as _;
+
+    use super::{heldout_free_site, render_rustdoc_index_html};
     use crate::docs::theme::hex_colours;
+    use crate::heldout::{self, HeldOut, digest_of};
+    use crate::scratch::Scratch;
 
     #[test]
     fn rustdoc_index_takes_colours_from_the_palette() {
@@ -650,5 +737,162 @@ mod tests {
             Vec::<&str>::new(),
             "no hard-coded colour remains outside the bar block"
         );
+    }
+
+    /// A synthetic stand-in; the real held-out addresses never appear in `xtask`.
+    const PLANTED: &str = "0x5eedc0de5eedc0de5eedc0de5eedc0de5eedc0de";
+
+    #[test]
+    fn assemble_fails_on_a_heldout_address_in_built_output() {
+        let held_out = [HeldOut {
+            id: "HO-T1",
+            digest: digest_of(PLANTED),
+        }];
+        let scratch = Scratch::new("assemble-heldout");
+        scratch.write("index.html", "<p>hpm</p>\n");
+        scratch.write("rustdoc/hpm_domain/index.html", "<p>docs</p>\n");
+        assert_eq!(heldout_free_site(scratch.root(), &held_out), Ok(2));
+
+        // What a page spelled as `&#53;&#101;…` renders to, in the page and its mirrors.
+        scratch.write(
+            "guides/holder.html",
+            &format!("<p>\n<code>{PLANTED}</code></p>\n"),
+        );
+        scratch.write("llms-full.txt", &format!("# Holder\n\n{PLANTED}\n"));
+        let err = heldout_free_site(scratch.root(), &held_out)
+            .expect_err("a built page naming a held-out address must fail assemble");
+        assert!(
+            err.contains("guides/holder.html:2: held-out benchmark address HO-T1")
+                && err.contains("llms-full.txt:3: held-out benchmark address HO-T1"),
+            "{err}"
+        );
+    }
+
+    fn held_out() -> [HeldOut; 1] {
+        [HeldOut {
+            id: "HO-T1",
+            digest: digest_of(PLANTED),
+        }]
+    }
+
+    /// Every way a page can show `PLANTED` that its bytes do not spell, with the line it is on.
+    fn rendered_only() -> Vec<(&'static str, String)> {
+        let hex = PLANTED.trim_start_matches("0x");
+        let (head, tail) = hex.split_at(14);
+        let long_class = "c".repeat(80);
+        let no_semicolons = hex.bytes().fold(String::new(), |mut out, byte| {
+            let _ = write!(out, "&#{byte}");
+            out
+        });
+        vec![
+            // A tag longer than the byte scan's 64-byte separator, and one across a line break.
+            (
+                "long-tag",
+                format!("<p>\n0x{head}<span class=\"{long_class}\">{tail}</span></p>\n"),
+            ),
+            (
+                "tag-across-lines",
+                format!("<p>\n0x{head}<span\n title=\"x\">{tail}</span></p>\n"),
+            ),
+            // Named references a browser draws as nothing or as a joiner the byte scan does not know.
+            (
+                "invisible-operator",
+                format!("<p>\n0x{head}&InvisibleTimes;{tail}</p>\n"),
+            ),
+            (
+                "negative-space",
+                format!("<p>\n0x{head}&NegativeVeryThinSpace;{tail}</p>\n"),
+            ),
+            ("lowbar", format!("<p>\n0x{head}&lowbar;{tail}</p>\n")),
+            // Numeric references without their semicolon.
+            ("no-semicolons", format!("<p>\n{no_semicolons}</p>\n")),
+            // Unrendered elements and comments between the pieces.
+            (
+                "script",
+                format!("<p>\n0x{head}<script>var x = 1;</script>{tail}</p>\n"),
+            ),
+            (
+                "self-closing-script",
+                format!("<p>\n0x{head}<script/>var x = 1;</script>{tail}</p>\n"),
+            ),
+            (
+                "comment",
+                format!("<p>\n0x{head}<!-- a < b -->{tail}</p>\n"),
+            ),
+            // An attribute value, read on its own.
+            (
+                "attribute",
+                format!("<p>\n<abbr title=\"0x{head}&lowbar;{tail}\">holder</abbr></p>\n"),
+            ),
+        ]
+    }
+
+    #[test]
+    fn assemble_reads_pages_as_a_browser_shows_them() {
+        let held_out = held_out();
+        for (tag, page) in rendered_only() {
+            let scratch = Scratch::new(&format!("assemble-rendered-{tag}"));
+            // The byte scan alone does not see it; the page as rendered does.
+            assert_eq!(
+                heldout::sightings(page.as_bytes(), &held_out),
+                [],
+                "{tag}: only the rendered page names it"
+            );
+            scratch.write("guides/holder.html", &page);
+            let err = heldout_free_site(scratch.root(), &held_out)
+                .expect_err("a page that renders a held-out address must fail assemble");
+            assert!(
+                err.contains(
+                    "guides/holder.html:2: held-out benchmark address HO-T1 as the page renders"
+                ),
+                "{tag}: {err}"
+            );
+            // The same text in a file no browser renders as a page is read as bytes only.
+            let scratch = Scratch::new(&format!("assemble-rendered-txt-{tag}"));
+            scratch.write("guides/holder.txt", &page);
+            assert_eq!(heldout_free_site(scratch.root(), &held_out), Ok(1), "{tag}");
+        }
+    }
+
+    #[test]
+    fn assemble_fails_on_a_heldout_address_in_a_published_path() {
+        let held_out = held_out();
+        let scratch = Scratch::new("assemble-path");
+        scratch.write(
+            &format!("holders/{PLANTED}.html"),
+            &format!("<p>{PLANTED}</p>\n"),
+        );
+        let err = heldout_free_site(scratch.root(), &held_out)
+            .expect_err("a published file name is published");
+        assert!(
+            err.contains(
+                "[redacted published path]: held-out benchmark address HO-T1 in the published path"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("[redacted published path]:1: held-out benchmark address HO-T1"));
+        assert!(!err.contains(PLANTED));
+        let scratch = Scratch::new("assemble-path-dir");
+        scratch.write(
+            &format!("{}/index.html", PLANTED.trim_start_matches("0x")),
+            "<p>holder</p>\n",
+        );
+        let err = heldout_free_site(scratch.root(), &held_out)
+            .expect_err("a published directory name is published");
+        assert!(!err.contains(PLANTED.trim_start_matches("0x")));
+    }
+
+    #[test]
+    fn assemble_passes_clean_pages_with_markup_and_references() {
+        let held_out = held_out();
+        let scratch = Scratch::new("assemble-clean");
+        scratch.write(
+            "index.html",
+            "<p>Vault <code>0x00000000000000000000000000000000000000aa</code> &amp; \
+             <span class=\"x\">5eedc0de</span>&lowbar;<!-- -->tail &#50;&#48;</p>\n\
+             <script>const a = \"5eedc0de5eedc0de\";</script>\n",
+        );
+        scratch.write("search-index.js", "var x = [\"5eedc0de\"];\n");
+        assert_eq!(heldout_free_site(scratch.root(), &held_out), Ok(2));
     }
 }

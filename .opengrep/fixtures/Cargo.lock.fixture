@@ -1,0 +1,10 @@
+# Fixture: the typed Anvil API never enters the lockfile.
+[[package]]
+# ruleid: hpm-deps-no-anvil-cheat-api
+name = "alloy-rpc-types-anvil"
+version = "2.5.0"
+
+[[package]]
+# ok: hpm-deps-no-anvil-cheat-api
+name = "alloy-rpc-types-eth"
+version = "2.5.0"

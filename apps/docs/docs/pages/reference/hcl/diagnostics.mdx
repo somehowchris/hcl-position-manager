@@ -4,7 +4,7 @@ description: Every hpm diagnostic code with a short summary, grouped by category
 showAskAi: false
 ---
 
-import { StaticAssetLink } from '../../../../src/components/RustdocLink'
+import { StaticAssetLink, StatusPill } from '../../../../src/components/RustdocLink'
 
 # Diagnostic Codes
 
@@ -112,5 +112,141 @@ Machine-readable registry: <StaticAssetLink path="/schemas/diagnostics.json">`/s
 | `E8003` | Input file is not valid UTF-8. |
 | `E8010` | Execution or async-boundary approval rejected or expired. |
 | `E8020` | Nonce lease conflict on sender domain. |
+
+## Schema 2.0.0
+
+<StatusPill kind="roadmap" label="Schema 2.0.0, rolling out in DS-1 to DS-4b" />
+
+These codes apply to desired-state strategies (`schema_version = "2.0.0"`). Each one is reported once the part of schema 2.0.0 that checks it ships.
+
+### Schema
+
+| Code | Summary |
+| :--- | :--- |
+| `E1200` | Action verb, `call`, `use` or `template` in a desired-state strategy. |
+| `E1201` | Block not allowed in a desired-state strategy. |
+| `E1202` | Attribute removed in schema 2.0.0. |
+| `E1203` | Schema version does not match the constructs used. |
+| `E1204` | Attribute is owned by both a literal and a policy. |
+| `E1205` | Unknown attribute for this resource type. |
+| `E1206` | Missing required resource attribute. |
+| `E1207` | `initial` is not accepted by this resource or is invalid. |
+| `E1208` | Unsupported account kind or invalid account layering. |
+| `E1209` | Wrong number of block labels. |
+| `E1210` | Call with more than one namespace segment. |
+| `E1211` | Provider block outside a protocol module. |
+| `E1212` | Reserved feature not supported in this release. |
+| `E1213` | Provider action does not declare `reversibility`. |
+
+### Resolution and templates
+
+| Code | Summary |
+| :--- | :--- |
+| `E2100` | Unknown resource type. |
+| `E2101` | Unknown module export. |
+| `E2102` | Unresolved account or recipient reference. |
+| `E2103` | Invalid `for_each`. |
+| `E2104` | Unknown instance key. |
+| `E2105` | Duplicate namespace in a module. |
+| `E2106` | Module version differs from the manifest. |
+| `E2107` | Resource type not available on this chain. |
+| `E2108` | No pinned contract for this chain. |
+| `E2109` | Account does not operate on this chain. |
+| `E2110` | Unknown recipe root or field. |
+| `E2111` | Bound resource can be created but declares no `discover` expression. |
+| `E2112` | Recipe collection exceeds 256 elements (comprehension, or `for_each` over a read result). |
+
+### Types, ABIs, and contracts
+
+| Code | Summary |
+| :--- | :--- |
+| `E3100` | Unknown projection field. |
+| `E3101` | Recipe call argument type mismatch. |
+| `E3102` | Dynamic call target without a pin. |
+| `E3103` | Unknown event or event field. |
+| `E3104` | Non-view function used as a read without `static = true`. |
+| `E3105` | Bound refers to an unknown argument. |
+| `E3106` | Interface ABI not listed in the contracts manifest. |
+| `E3107` | Recipe type error. |
+| `E3108` | Address argument whose origin is not the holder, a pinned contract, a pinned read or a declared recipient. |
+
+### Stages, availability, and effects
+
+| Code | Summary |
+| :--- | :--- |
+| `E4100` | Observe expression uses a plan-stage value. |
+| `E4101` | Plan variable not available for this action kind. |
+| `E4102` | `log` or receipt expression outside its block. |
+| `E4103` | Read dependency cycle. |
+
+### Risk mandate and policy
+
+| Code | Summary |
+| :--- | :--- |
+| `E5023` | Scoped position's chain or protocol is outside the risk mandate's chains or protocols. |
+| `E5030` | Distribute shares must be positive and sum to 10000. |
+| `E5031` | Recipient is not listed in the risk mandate. |
+| `E5032` | Scoped position cannot be harvested. |
+| `E5033` | Destination cannot absorb proceeds. |
+| `E5034` | `by_origin` needs a position set whose resources declare `absorbs`. |
+| `E5035` | Recipient has no outflow cap. |
+| `E5036` | Invalid `as` asset or `hold` without `as`. |
+| `E5037` | Duplicate distribute destination. |
+| `E5038` | Invalid policy version or position in two policies. |
+| `E5040` | Weights must sum to 10000. |
+| `E5041` | Too many weight entries. |
+| `E5042` | Duplicate weight key. |
+| `E5043` | Zero share in weights. |
+| `E5044` | Explicit weight names a position outside the set. |
+| `E5047` | A share rounds to a zero amount. |
+| `E5049` | An outflow cap's period must be at least one second. |
+
+### Offchain runtime and routing
+
+| Code | Summary |
+| :--- | :--- |
+| `E6100` | Observation is not consistent with the pinned block (INV-DS-03). |
+| `E6101` | Code pin failed for a dynamic target. |
+| `E6102` | Bound resource is absent or no longer owned. |
+| `E6103` | Precondition failed (reason given). |
+| `E6104` | Pre-existing position must be imported first. |
+| `E6105` | Inventory is overcommitted. |
+| `E6106` | Outstanding transaction blocks planning. |
+| `E6107` | Reference price unavailable. |
+| `E6108` | Import refused (reason given). |
+| `W6109` | Step deferred by a time gate (earliest time given). |
+| `W6110` | Destination receives no revenue this round. |
+| `W6111` | Bucket below its economic minimum carries over. |
+| `E6112` | Amount exceeds the 128-bit planning range. |
+| `E6113` | An approved address or operator can move or claim this NFT. |
+| `W6114` | Earmarks released to free inventory (policy or source removed). |
+
+### Simulation and fork proofs
+
+| Code | Summary |
+| :--- | :--- |
+| `E7100` | Mandatory bound has no inclusion-time enforcement; step refused. |
+| `E7101` | Unenforced credit spent in the same round. |
+| `E7102` | Mandate broken at a prefix of a non-atomic sequence. |
+| `E7103` | Chain rules unsupported or approval window crosses a scheduled upgrade. |
+| `E7104` | Read-back after apply does not match the intent. |
+| `E7105` | Proceeds do not reconcile or pay someone other than the holder. |
+| `E7106` | Safe configuration changed since the plan. |
+| `E7107` | Account is EIP-7702-delegated to a delegate that is not pinned. |
+
+### I/O, CLI, and execution
+
+| Code | Summary |
+| :--- | :--- |
+| `E8100` | Approval does not match the plan. |
+| `E8101` | Approval expired. |
+| `E8102` | Gate failed for an executable. |
+| `E8103` | Executable out of order or predecessor not confirmed. |
+| `E8104` | Fee or gas above the approved ceiling. |
+| `E8105` | State store version mismatch. |
+| `E8106` | Safe signatures insufficient or invalid. |
+| `E8107` | Outstanding Safe transaction at this nonce. |
+| `E8108` | Transfer to a recipient never paid before was not accepted. |
+| `E8109` | Irreversible effect was not accepted. |
 
 Generated from the diagnostic code registry.
