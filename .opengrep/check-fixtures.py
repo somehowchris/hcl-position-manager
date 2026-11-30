@@ -56,7 +56,7 @@ ANNOTATION = re.compile(r"^\s*(?://|#)\s*(ruleid|ok):\s*(\S.*?)\s*$")
 
 # Rule-level `paths.exclude` entries that are meant for one root path only. Opengrep matches them
 # at any depth, so no tracked path may hold them anywhere but at the root.
-ROOT_ONLY_EXCLUDES = ["crates/hpm-fork-proofs/src/clock.rs"]
+ROOT_ONLY_EXCLUDES = ["crates/hpm-fork-proofs/src/clock.rs", "bench/results/"]
 
 Finding = tuple[str, int, str]
 

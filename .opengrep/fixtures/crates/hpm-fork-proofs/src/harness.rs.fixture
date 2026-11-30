@@ -27,4 +27,60 @@ pub fn harness(anvil_post_eth: U256, revm_post_eth: U256) -> Result<String, Fork
     Ok(message)
 }
 
-// A comment after a blank line: "anvil_setBalance", vm.prank(who).
+pub async fn typed_and_hidden(provider: &P) -> Result<(), ForkProofError> {
+    // alloy's typed AnvilApi takes no method string; the call itself is refused.
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    provider.anvil_set_balance(who, amount).await?;
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    AnvilApi::anvil_impersonate_account(provider, who).await?;
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    provider.anvil_node_info().await?;
+    // The allowed pair, typed, is still a clock call outside ChainClock.
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    provider.evm_increase_time(60).await?;
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    provider.evm_mine(None).await?;
+    // Escapes that spell a letter, a digit or the underscore.
+    // ruleid: hpm-rust-no-hidden-rpc-method-text
+    rpc("evm\x5frevert", (1,))?;
+    // ruleid: hpm-rust-no-hidden-rpc-method-text
+    rpc("anvil\u{5f}setBalance", (who, amount))?;
+    // ruleid: hpm-rust-no-hidden-rpc-method-text
+    rpc("\x65vm_snapshot", ())?;
+    // ruleid: hpm-rust-no-hidden-rpc-method-text
+    let body = r#"{"method":"evm\u005frevert"}"#;
+    // A string continuation that joins the pieces of one word.
+    // ruleid: hpm-rust-no-hidden-rpc-method-text
+    rpc("ev\
+         m_revert", (1,))?;
+    // A camelCase method in a multi-line string, with no quote on its line.
+    let method = "
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    anvil_setLoggingEnabled
+";
+    // A line that starts like a comment inside a multi-line string, closes it and runs code.
+    let skipped = "
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    // "; rpc("anvil_nodeInfo", ())?; let _rest = "
+";
+    // A rustfmt continuation line is code, not a block-comment line.
+    let id = U256::from(1u64)
+        // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+        * U256::from(c.request::<u64>("evm_snapshot", ()).await?);
+    // An inline suppression comment hides nothing.
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    rpc("evm_revert", (1,))?; // nosemgrep
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    rpc("anvil_nodeInfo", ())?; // noopengrep: hpm-rust-no-vm-prank-or-impersonate
+    // The node rejects upper case, so a name in capitals is only ever lowered before it is sent.
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    rpc(&"EVM_SNAPSHOT".to_lowercase(), ())?;
+    // ok: hpm-rust-no-hidden-rpc-method-text
+    let body: &str = include_str!("bodies/funding.json");
+    Ok(())
+}
+
+// A comment after a blank line names `anvil_setBalance` and vm.prank(who); it is skipped.
+
+// ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+// A comment line that holds a double quote is read: "anvil_setBalance".

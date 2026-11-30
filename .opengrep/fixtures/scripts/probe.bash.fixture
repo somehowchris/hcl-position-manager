@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Fixture: so is a .bash script.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-forward-only-clock
+cast rpc evm_setNextBlockTimestamp 0 --rpc-url http://127.0.0.1:8545

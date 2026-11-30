@@ -1,103 +1,178 @@
 rules:
   # Fixtures: .opengrep/fixtures/ (run `python3 .opengrep/check-fixtures.py` after changing a rule).
   #
-  # The three ADR-003 rules below share one structure. Outside fork-proof code a prefix ban is
-  # impossible (metric names such as "evm_sim_requests_total" are legitimate), so methods are banned
-  # by name, and every name is banned under all four prefixes the node's aliases use (anvil_,
-  # hardhat_, tenderly_, evm_), not only the spellings known today:
+  # The ADR-003 rules below share one structure. Outside fork-proof code a prefix ban is impossible
+  # (metric names such as "evm_sim_requests_total" are legitimate), so methods are banned by name,
+  # and every name is banned under all four prefixes the node's aliases use (anvil_, hardhat_,
+  # tenderly_, evm_), in any letter case, in camelCase (the RPC name) and in snake_case (alloy's
+  # typed AnvilApi, such as anvil_set_balance), not only the spellings known today:
   #   impersonation: impersonateAccount stopImpersonatingAccount autoImpersonateAccount
-  #                  impersonateSignature
+  #                  impersonateSignature sendImpersonatedTransaction
   #   state cheats:  setBalance addBalance setStorageAt setCode setNonce setAccountNonce dealERC20
   #                  setERC20Balance setERC20Allowance setRpcUrl setChainId setCoinbase setExecutor
   #                  setBlockGasLimit setMinGasPrice setNextBlockBaseFeePerGas dropTransaction
-  #                  dropAllTransactions removePoolTransactions
+  #                  dropAllTransactions removePoolTransactions, and the node flags that load
+  #                  state or mine on a timer (--load-state --state --init --block-time
+  #                  --mixed-mining)
   #   rewinds:       snapshot revert reset rollback reorg loadState   (banned everywhere, C2)
   #   clock:         increaseTime setNextBlockTimestamp setTime mine mine_detailed
   #                  setBlockTimestampInterval removeBlockTimestampInterval setIntervalMining
   #                  setAutomine                                      (ChainClock only, C4)
   # Fork-proof code is held to the closed allowlist on top: no string literal may start with a
-  # banned prefix except exactly "evm_increaseTime" and "evm_mine".
+  # banned prefix, no word may name a camelCase method under one and no call may go to a method
+  # under one, except exactly evm_increaseTime and evm_mine (and alloy's evm_increase_time and
+  # evm_mine). These rules are `generic`, so they read every file under their paths (a JSON body
+  # or a `.rs.in` file pulled in by include_str! as well as Rust), except Markdown, which only
+  # feeds rustdoc. A comment line is skipped only when it holds no double quote: a line inside a
+  # multi-line string may start with // and then close the string and run code.
   - id: hpm-rust-no-vm-prank-or-impersonate
-    languages: [rust]
+    languages: [generic]
     severity: ERROR
     message: >-
       ADR-003 C8 violation (closed allowlist): fork-proof code may hold no string literal that
       starts with anvil_, hardhat_, tenderly_ or evm_ (an RPC method, a JSON-RPC body or a piece
-      of one, such as concat!("evm_", ...)) except exactly "evm_increaseTime" and "evm_mine" (and
-      those only in ChainClock), and no Forge vm.* cheatcode. The list is closed, not an example
-      list: the pinned base-anvil also accepts aliases that reach the same states
-      (hardhat_setBalance, hardhat_setStorageAt, hardhat_setCode, hardhat_setNonce, hardhat_mine,
-      evm_snapshot, evm_revert, anvil_snapshot, anvil_revert, anvil_reset, anvil_rollback,
-      anvil_reorg, anvil_loadState, anvil_setBlockTimestampInterval). A key that merely starts
-      with a prefix takes another name. Fund fresh keys and sign real transactions instead.
+      of one, such as concat!("evm_", ...)), no camelCase method name under one of those prefixes
+      anywhere on a line, and no call to a method under one (alloy's AnvilApi, such as
+      provider.anvil_set_balance(..)), except exactly "evm_increaseTime" and "evm_mine" (alloy's
+      evm_increase_time and evm_mine), and those only in ChainClock, and no Forge vm.* cheatcode.
+      The list is closed, not an example list: the pinned base-anvil also accepts aliases that
+      reach the same states (hardhat_setBalance, hardhat_setStorageAt, hardhat_setCode,
+      hardhat_setNonce, hardhat_mine, evm_snapshot, evm_revert, anvil_snapshot, anvil_revert,
+      anvil_reset, anvil_rollback, anvil_reorg, anvil_loadState,
+      anvil_setBlockTimestampInterval). A key, a helper or a function that merely starts with a
+      prefix takes another name. Fund fresh keys and sign real transactions instead.
     metadata:
       category: security
       hpm_spec: "ADR-003 C8 / SPEC-03"
     patterns:
       - pattern-either:
-          - pattern-regex: '^[^\n]*"(?!(?:evm_increaseTime|evm_mine)\\?")(?:anvil|hardhat|tenderly|evm)_[^\n]*'
+          - pattern-regex: '^[^\n]*"(?!(?:evm_increaseTime|evm_mine)\\?")(?i:anvil|hardhat|tenderly|evm)_[^\n]*'
+          - pattern-regex: '^[^\n]*\b(?!evm_increaseTime\b)(?:anvil|hardhat|tenderly|evm)_[a-z0-9]*[A-Z][^\n]*'
+          - pattern-regex: '^[^\n]*\b(?!(?:evm_mine|evm_increase_time)\b)(?:anvil|hardhat|tenderly|evm)_\w+\s*(?:::\s*<[^\n]*?>\s*)?\([^\n]*'
           - pattern-regex: '^[^\n]*\bvm\.[A-Za-z][^\n]*'
-      - pattern-not-regex: '^[ \t]*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
+      - pattern-not-regex: '^[ \t]*(?://|/\*(?![^\n]*\*/[^\n]*\S))[^"\n]*$'
     paths:
       include:
         - "crates/hpm-fork-proofs/**"
         - "bins/**/tests/fork_*"
+      exclude:
+        - "*.md"
 
   - id: hpm-rust-no-impersonation-or-state-cheats
-    languages: [rust]
+    languages: [generic]
     severity: ERROR
     message: >-
-      ADR-003 / SPEC-03 violation: no crate, binary or test may impersonate accounts
-      (impersonateAccount, autoImpersonateAccount, impersonateSignature, vm.prank,
-      vm.startPrank, --auto-impersonate, eth_sendUnsignedTransaction), cheat on state (setBalance,
-      addBalance, setStorageAt, setCode, setNonce, setAccountNonce, dealERC20, setERC20Balance,
-      setERC20Allowance, setRpcUrl, setChainId, setCoinbase, setExecutor, setBlockGasLimit,
-      setMinGasPrice, setNextBlockBaseFeePerGas, dropTransaction, dropAllTransactions,
-      removePoolTransactions, vm.deal, vm.store, vm.etch) or rewind the clock or the state
-      (snapshot, revert, reset, rollback, reorg, loadState; ADR-003 C2), under any of the
-      anvil_, hardhat_, tenderly_ or evm_ prefixes, ChainClock included. Fund fresh keys and sign
-      real transactions instead. Fork-proof code is held to the closed allowlist of
-      hpm-rust-no-vm-prank-or-impersonate as well.
+      ADR-003 / SPEC-03 violation: no crate, binary, test, xtask or Rust example may impersonate
+      accounts (impersonateAccount, autoImpersonateAccount, impersonateSignature,
+      sendImpersonatedTransaction, vm.prank, vm.startPrank, --auto-impersonate,
+      eth_sendUnsignedTransaction), cheat on state (setBalance, addBalance, setStorageAt, setCode,
+      setNonce, setAccountNonce, dealERC20, setERC20Balance, setERC20Allowance, setRpcUrl,
+      setChainId, setCoinbase, setExecutor, setBlockGasLimit, setMinGasPrice,
+      setNextBlockBaseFeePerGas, dropTransaction, dropAllTransactions, removePoolTransactions,
+      vm.deal, vm.store, vm.etch, or a node started with --load-state, --state, --init,
+      --block-time or --mixed-mining) or rewind the clock or the state (snapshot, revert, reset,
+      rollback, reorg, loadState; ADR-003 C2), under any of the anvil_, hardhat_, tenderly_ or
+      evm_ prefixes, in camelCase or in alloy's snake_case (anvil_set_balance), ChainClock
+      included. Fund fresh keys and sign real transactions instead. Fork-proof code is held to
+      the closed allowlist of hpm-rust-no-vm-prank-or-impersonate as well.
     metadata:
       category: security
       hpm_spec: "ADR-003 C2 / C8 / SPEC-03"
     patterns:
       - pattern-either:
-          - pattern-regex: '^[^\n]*(?:anvil|hardhat|tenderly|evm)_(?:impersonateAccount|stopImpersonatingAccount|autoImpersonateAccount|impersonateSignature)\b[^\n]*'
-          - pattern-regex: '^[^\n]*(?:anvil|hardhat|tenderly|evm)_(?:setBalance|addBalance|setStorageAt|setCode|setNonce|setAccountNonce|dealERC20|setERC20Balance|setERC20Allowance|setRpcUrl|setChainId|setCoinbase|setExecutor|setBlockGasLimit|setMinGasPrice|setNextBlockBaseFeePerGas|dropTransaction|dropAllTransactions|removePoolTransactions)\b[^\n]*'
-          - pattern-regex: '^[^\n]*(?:anvil|hardhat|tenderly|evm)_(?:snapshot|revert|reset|rollback|reorg|loadState)\b[^\n]*'
-          - pattern-regex: '^[^\n]*(?:\bvm\.(?:prank|startPrank|deal|store|etch)\b|--auto-impersonate|\beth_sendUnsignedTransaction\b)[^\n]*'
-      - pattern-not-regex: '^[ \t]*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
+          - pattern-regex: '^[^\n]*(?i:(?:anvil|hardhat|tenderly|evm)_(?:impersonateAccount|impersonate_account|stopImpersonatingAccount|stop_impersonating_account|autoImpersonateAccount|auto_impersonate_account|impersonateSignature|impersonate_signature|sendImpersonatedTransaction|send_impersonated_transaction))\b[^\n]*'
+          - pattern-regex: '^[^\n]*(?i:(?:anvil|hardhat|tenderly|evm)_(?:setBalance|set_balance|addBalance|add_balance|setStorageAt|set_storage_at|setCode|set_code|setNonce|set_nonce|setAccountNonce|set_account_nonce|dealERC20|deal_erc20|setERC20Balance|set_erc20_balance|setERC20Allowance|set_erc20_allowance|setRpcUrl|set_rpc_url|setChainId|set_chain_id|setCoinbase|set_coinbase|setExecutor|set_executor|setBlockGasLimit|set_block_gas_limit|setMinGasPrice|set_min_gas_price|setNextBlockBaseFeePerGas|set_next_block_base_fee_per_gas|dropTransaction|drop_transaction|dropAllTransactions|drop_all_transactions|removePoolTransactions|remove_pool_transactions))\b[^\n]*'
+          - pattern-regex: '^[^\n]*(?i:(?:anvil|hardhat|tenderly|evm)_(?:snapshot|revert|reset|rollback|reorg|loadState|load_state))\b[^\n]*'
+          - pattern-regex: '^[^\n]*(?:\bvm\.(?:prank|startPrank|deal|store|etch)\b|--(?:auto-impersonate|load-state|state|init|block-time|mixed-mining)\b|\b(?i:eth_(?:sendUnsignedTransaction|send_unsigned_transaction))\b)[^\n]*'
+      - pattern-not-regex: '^[ \t]*(?://|/\*(?![^\n]*\*/[^\n]*\S))[^"\n]*$'
     paths:
       include:
         - "crates/**"
         - "bins/**"
         - "tests/**"
+        - "xtask/**"
+        - "examples/rust/**"
+      exclude:
+        - "*.md"
 
   - id: hpm-rust-clock-rpc-only-in-chain-clock
-    languages: [rust]
+    languages: [generic]
     severity: ERROR
     message: >-
       ADR-003 Amendment 1 (D7) C4 violation: only ChainClock in
-      crates/hpm-fork-proofs/src/clock.rs may issue clock RPCs (evm_increaseTime and evm_mine;
-      every other clock method, increaseTime, setNextBlockTimestamp, setTime, mine, mine_detailed,
-      setBlockTimestampInterval, removeBlockTimestampInterval, setIntervalMining and setAutomine
-      under any of the anvil_, hardhat_, tenderly_ or evm_ prefixes, is forbidden everywhere, and
-      rewinds are banned by hpm-rust-no-impersonation-or-state-cheats); production crates,
-      binaries and every test, end-to-end tests included, never move a node's clock.
+      crates/hpm-fork-proofs/src/clock.rs may issue clock RPCs (evm_increaseTime and evm_mine, or
+      alloy's evm_increase_time and evm_mine; every other clock method, increaseTime,
+      setNextBlockTimestamp, setTime, mine, mine_detailed, setBlockTimestampInterval,
+      removeBlockTimestampInterval, setIntervalMining and setAutomine under any of the anvil_,
+      hardhat_, tenderly_ or evm_ prefixes, in camelCase or snake_case, is forbidden everywhere,
+      and rewinds are banned by hpm-rust-no-impersonation-or-state-cheats); production crates,
+      binaries, xtask, Rust examples and every test, end-to-end tests included, never move a
+      node's clock.
     metadata:
       category: security
       hpm_spec: "ADR-003 C4 / SPEC-03"
     patterns:
-      - pattern-regex: '^[^\n]*(?:anvil|hardhat|tenderly|evm)_(?:increaseTime|setNextBlockTimestamp|setTime|mine|mine_detailed|setBlockTimestampInterval|removeBlockTimestampInterval|setIntervalMining|setAutomine)\b[^\n]*'
-      - pattern-not-regex: '^[ \t]*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
+      - pattern-regex: '^[^\n]*(?i:(?:anvil|hardhat|tenderly|evm)_(?:increaseTime|increase_time|setNextBlockTimestamp|set_next_block_timestamp|setTime|set_time|mine|mine_detailed|mineDetailed|setBlockTimestampInterval|set_block_timestamp_interval|removeBlockTimestampInterval|remove_block_timestamp_interval|setIntervalMining|set_interval_mining|setAutomine|set_automine|setAutoMine|set_auto_mine))\b[^\n]*'
+      - pattern-not-regex: '^[ \t]*(?://|/\*(?![^\n]*\*/[^\n]*\S))[^"\n]*$'
+    paths:
+      include:
+        - "crates/**"
+        - "bins/**"
+        - "tests/**"
+        - "xtask/**"
+        - "examples/rust/**"
+      exclude:
+        - "crates/hpm-fork-proofs/src/clock.rs"
+        - "*.md"
+
+  - id: hpm-rust-no-hidden-rpc-method-text
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      ADR-003 C8 violation: crates, binaries and tests spell method names in plain text, so the
+      allowlist and the named bans can read them. Refused: an escape that encodes an ASCII
+      letter, digit or underscore (\x5f, \u{5f}, a JSON _; write the character), a string
+      continuation that joins two word characters across a line break ("evm_\ + newline +
+      revert"; break a string at a space), an include!, include_str! or include_bytes! of
+      anything but a plain relative path inside the including file's directory (no "..", no
+      absolute path, no macro argument, no Markdown but "../README.md"), and #[path = ...], which
+      would pull text from a file these rules do not read.
+    metadata:
+      category: security
+      hpm_spec: "ADR-003 C8"
+    patterns:
+      - pattern-either:
+          - pattern-regex: '^[^\n]*\\(?:x|\\?u00|u\{0*)(?:3[0-9]|4[1-9a-fA-F]|5[0-9aAfF]|6[1-9a-fA-F]|7[0-9aA])[^\n]*'
+          - pattern-regex: '^[^\n]*(?<!\\)[A-Za-z0-9_]\\\n[ \t]*[A-Za-z0-9_][^\n]*'
+          - pattern-regex: '^[^\n]*\binclude(?:_str|_bytes)?!\s*\(\s*(?!"\.\./README\.md"\s*\))(?!"(?![^"\n]*\.\.)(?![^"\n]*\.md")[^"\\/\n][^"\\\n]*"\s*\))[^\n]*'
+          - pattern-regex: '^[^\n]*#\s*!?\s*\[\s*path\s*=[^\n]*'
+      - pattern-not-regex: '^[ \t]*(?://|/\*(?![^\n]*\*/[^\n]*\S))[^"\n]*$'
     paths:
       include:
         - "crates/**"
         - "bins/**"
         - "tests/**"
       exclude:
-        - "crates/hpm-fork-proofs/src/clock.rs"
+        - "*.md"
+
+  - id: hpm-deps-no-anvil-cheat-api
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      ADR-003 C8 violation: no workspace crate may depend on alloy's typed Anvil API
+      (alloy-rpc-types-anvil, the anvil-api feature of alloy-provider or provider-anvil-api of
+      alloy). It wraps the impersonation, state-cheat, rewind and clock methods (anvil_set_balance,
+      anvil_impersonate_account, evm_snapshot, anvil_set_time, ...). ChainClock sends its two
+      methods as raw requests.
+    metadata:
+      category: security
+      hpm_spec: "ADR-003 C8"
+    pattern-regex: '^[^\n]*\b(?:alloy-rpc-types-anvil|anvil-api)\b[^\n]*'
+    paths:
+      include:
+        - "Cargo.lock"
+        - "Cargo.toml"
+        - "**/Cargo.toml"
 
   - id: hpm-rust-no-weiroll-raw-data-mode
     languages: [rust]
