@@ -610,13 +610,17 @@ impl MandateV2 {
         if let Some(decl) = aliased_recipient(&parts.recipients) {
             return Err(alias_error(core::mem::take(&mut parts.recipients), decl));
         }
-        // Grouped by what they limit, so two caps of one recipient and asset are neighbours; each
-        // cap remembers its input position, which is restored once every cap has been checked.
+        // Grouped by what they limit, so two caps of one recipient and asset are neighbours, and
+        // by period within a group, so a zero-length period is reported before a duplicate
+        // whatever the input order. Each cap remembers its input position, which is restored once
+        // every cap has been checked.
         let mut caps: Vec<(usize, OutflowCap)> = core::mem::take(&mut parts.outflow_caps)
             .into_iter()
             .enumerate()
             .collect();
-        caps.sort_unstable_by(|(_, a), (_, b)| a.identity().cmp(&b.identity()));
+        caps.sort_unstable_by(|(_, a), (_, b)| {
+            (a.identity(), a.period_secs).cmp(&(b.identity(), b.period_secs))
+        });
         let mut checked: Vec<(usize, OutflowCap)> = Vec::with_capacity(caps.len());
         for (position, cap) in caps {
             if let Some(fault) = cap.fault(&parts.recipients) {
@@ -1266,6 +1270,30 @@ mod mandate_v2_tests {
             assert!(
                 serde_json::from_value::<MandateV2>(json_with_extra_cap(&extra)).is_err(),
                 "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn mandate_v2_reports_a_zero_period_before_a_duplicate_in_any_order() {
+        let orders: [[u64; 3]; 6] = [
+            [60, 120, 0],
+            [60, 0, 120],
+            [120, 60, 0],
+            [120, 0, 60],
+            [0, 60, 120],
+            [0, 120, 60],
+        ];
+        for order in orders {
+            let mut with_caps = parts();
+            with_caps.outflow_caps.retain(|c| c.recipient != "ops");
+            for period in order {
+                with_caps.outflow_caps.push(cap("ops", 1, period));
+            }
+            assert_eq!(
+                MandateV2::new(with_caps).err().map(|e| e.diag_code()),
+                Some(DiagCode::E5049),
+                "periods in order {order:?}"
             );
         }
     }
