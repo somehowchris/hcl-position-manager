@@ -14,6 +14,7 @@
 )]
 
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, B256, U256, address};
 use hpm_accounting::{
@@ -3366,6 +3367,49 @@ fn lot_ledger_transfer_in_entry_books_a_slice_that_rejoins_its_lot() {
         ),
         (LedgerOperation::TransferIn, Some(&a), Some("t2")),
         "the destination leg is journaled"
+    );
+}
+
+/// Lots moved by `lot_ledger_large_transfer_opens_unique_lot_ids_without_a_pairwise_scan`.
+const MANY_LOTS: u64 = 100_000;
+
+/// A weighted-average transfer of many lots into an empty position opens one lot per source lot,
+/// each named `<transfer_id>/<source lot id>`, without comparing the ids it opens pairwise (PR-09
+/// review, round 3, P2-4): source lot ids are unique within their position and one transfer id
+/// prefixes them all. That pairwise scan made `MANY_LOTS²/2` (5 billion) lot-key comparisons and
+/// took minutes in a debug build, against well under a second without it; the bound sits between
+/// the two. It guards against that check only: each opened lot is still inserted at its place in
+/// the destination queue, which costs little here because the destination starts empty.
+#[test]
+fn lot_ledger_large_transfer_opens_unique_lot_ids_without_a_pairwise_scan() {
+    let a = PositionId::new("many_lots_home").expect("id");
+    let b = PositionId::new("many_lots_away").expect("id");
+    let mut ledger = LotLedger::new(BASE_CURRENCY, CostBasisMethod::WeightedAverage);
+    for index in 0..MANY_LOTS {
+        acquire_reward_at(&mut ledger, &a, &format!("l{index}"), index, 1, 3);
+    }
+
+    let started = Instant::now();
+    let moved = move_reward(&mut ledger, "t", (&a, &b), MANY_LOTS, None);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "moving {MANY_LOTS} lots took {elapsed:?}: the opened ids are compared pairwise again"
+    );
+
+    assert_eq!(moved.moved_cost_base, U256::from(3 * MANY_LOTS));
+    assert!(lots_of(&ledger, &a).is_empty(), "every lot moved");
+    let opened: Vec<String> = lots_of(&ledger, &b)
+        .into_iter()
+        .map(|(lot_id, ..)| lot_id)
+        .collect();
+    let expected: Vec<String> = (0..MANY_LOTS).map(|index| format!("t/l{index}")).collect();
+    assert_eq!(opened, expected, "one derived id per source lot, in order");
+    assert_lot_identity(&ledger);
+    assert_eq!(
+        ledger.remaining_cost_basis_for_position(&b),
+        Ok(U256::from(3 * MANY_LOTS)),
+        "the destination holds the whole basis"
     );
 }
 
