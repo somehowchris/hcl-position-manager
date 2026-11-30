@@ -426,6 +426,12 @@ fn public_doc_violations(rel: &str, bytes: &[u8], held_out: &[HeldOut]) -> Vec<S
                 ));
             }
         }
+        for target in escaping_includes(&content) {
+            found.push(format!(
+                "public-docs hygiene violation in {rel}: `[!include ~/{target}]` leaves apps/docs/docs \
+                 (the build refuses it too)"
+            ));
+        }
     }
     for sighting in heldout::sightings(&text, held_out) {
         found.push(format!(
@@ -447,6 +453,31 @@ fn collapsed_paths(content: &str) -> String {
         }
         collapsed = next;
     }
+}
+
+/// Every `[!include ~/<path>]` target in `content` whose `..` segments climb above the docs root
+/// (`apps/docs/docs`, which `~/` names), wherever it stands, a comment included.
+fn escaping_includes(content: &str) -> Vec<&str> {
+    content
+        .match_indices("[!include")
+        .filter_map(|(start, _)| {
+            let rest = content.get(start.saturating_add("[!include".len())..)?;
+            let target = rest.trim_start().strip_prefix("~/")?;
+            let end = target
+                .find(|c: char| c.is_whitespace() || c == ']')
+                .unwrap_or(target.len());
+            let target = target.get(..end)?;
+            let stays = target
+                .split(['/', '\\'])
+                .try_fold(0usize, |depth, segment| match segment {
+                    "" | "." => Some(depth),
+                    ".." => depth.checked_sub(1),
+                    _ => Some(depth.saturating_add(1)),
+                })
+                .is_some();
+            (!stays).then_some(target)
+        })
+        .collect()
 }
 
 /// The type of a public-docs entry, without following a symlink; `None` if it does not exist. An
@@ -622,12 +653,34 @@ mod tests {
     }
 
     #[test]
+    fn hygiene_flags_includes_that_leave_the_docs_root() {
+        let page = "# Notes\n\n{/*\n// [!include ~/../../../.opengrep/rules/hpm-rust-security.yaml]\n*/}\n\
+                    // [!include ~/pages/../../STATE.md]\n\
+                    // [!include ~/snippets/rust/../ex.rs:region]\n";
+        let found = public_doc_violations(
+            "apps/docs/docs/pages/guides/notes.mdx",
+            page.as_bytes(),
+            &injected(),
+        );
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found
+                .first()
+                .is_some_and(|v| v.contains("../../../.opengrep/rules/hpm-rust-security.yaml"))
+                && found
+                    .get(1)
+                    .is_some_and(|v| v.contains("pages/../../STATE.md")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
     fn hygiene_flags_reference_to_example_04_on_the_site() {
         for reference in [
             "examples/desired-state/04-saero-revenue-split.hcl",
             "see examples/desired-state/04",
-            "// [!include ~/../../../examples//desired-state/04-saero-revenue-split.hcl]",
-            "// [!include ~/../../../examples/desired-state/./04-saero-revenue-split.hcl]",
+            "../../../examples//desired-state/04-saero-revenue-split.hcl",
+            "../../../examples/desired-state/./04-saero-revenue-split.hcl",
             "examples\\desired-state\\04-saero-revenue-split.hcl",
         ] {
             let found = public_doc_violations(
