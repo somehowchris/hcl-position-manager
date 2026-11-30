@@ -5,31 +5,40 @@
 //! that `BASE_NODE_COMMIT` names in `scripts/base-anvil/install.sh`. If the two drift apart, a fork
 //! proof compares `hpm-sim` with a node that runs other Base rules, and its parity proves nothing.
 //!
-//! So this check reads `BASE_NODE_COMMIT` and requires:
+//! The check reads `BASE_NODE_COMMIT`, then what Cargo resolves (`cargo metadata --locked`), and
+//! finds Cargo's own checkout of that commit: the one directory under `$CARGO_HOME/git/checkouts`
+//! that every package resolved from exactly `git+https://github.com/base/base?rev=<C>#<C>` is
+//! built from. That checkout must be at the commit with no local change, and its manifests name
+//! the packages of the pinned tree. Then, by **name** rather than by source spelling:
 //!
-//! - every `base/base` git dependency of the root `Cargo.toml` and of each workspace member's
-//!   `Cargo.toml` pins `rev` to that full commit, in any dependency table (workspace, package,
-//!   dev, build, target-specific or patch) and under any spelling of the repository URL that Cargo
-//!   reads as `base/base` (scheme, case, `www.`, `.git`, a trailing `/`, dot segments). A
-//!   `branch`, a `tag`, a missing or an abbreviated `rev` is drift. The members are the ones
-//!   Cargo resolves (`cargo metadata`), so an implicit path member is checked too;
-//! - no `[patch]` table in those manifests, and no `[patch]` table or `[source]` replacement in a
-//!   Cargo config file Cargo reads for this workspace (`.cargo/config{,.toml}` in the root and its
-//!   ancestors, and in `$CARGO_HOME`), replaces the `base/base` source;
-//! - every `Cargo.lock` package resolved from `base/base` resolved to that commit from the request
-//!   `rev = <that commit>`, and every `base/base` dependency has such a package. A dependency
-//!   without one was replaced or is unused, and either is drift;
-//! - every package `cargo metadata --locked` resolves from `base/base` has exactly the pinned
-//!   source and is built from Cargo's own git checkout of that commit. A source replacement
-//!   (`cargo vendor`), a `paths` override or a `[patch]` outside the tree leaves `Cargo.lock`
-//!   unchanged but moves the manifest Cargo builds, so this is where they show.
+//! - every package Cargo resolves under one of those names has exactly the pinned source and is
+//!   built from the checkout. A `[patch]` under any key spelling, a `[replace]`, a `paths`
+//!   override, a vendored source replacement, or a GitHub alias of the repository (such as the
+//!   renamed `base/node-reth`) moves a package off it, and that is drift;
+//! - every `Cargo.lock` entry under one of those names was locked from exactly that source, has no
+//!   `replace`, and is a package Cargo builds from the checkout (a `paths` override leaves the lock
+//!   unchanged and shows only here);
+//! - every workspace member's dependency whose crate name is one of those names resolves to a
+//!   pinned package, so a fork renamed into place (`base-common-evm = { package = "x", … }`) is
+//!   drift too;
+//! - every dependency in the root `Cargo.toml` and in each member's manifest (the members Cargo
+//!   resolves, implicit path members included) that names one of those packages, by key or by
+//!   `package`, is a `base/base` git dependency pinning `rev` to the full commit, in any
+//!   dependency table and under any URL spelling Cargo reads as `base/base`;
+//! - no manifest has a `[replace]` table or a `[patch]` table for `base/base` (any spelling) or for
+//!   one of those packages, and no Cargo config file Cargo reads for this workspace
+//!   (`.cargo/config{,.toml}` in the root and its ancestors, in `$CARGO_HOME`, and every file they
+//!   `include`) has such a `[patch]`, a `[source]` replacement of `base/base`, or `paths`;
+//! - every `Cargo.lock` package resolved from `base/base` resolved to the commit from the request
+//!   `rev = <the full commit>`, and every `base/base` dependency has such a package.
 //!
-//! At least one `base/base` dependency must exist, so the check cannot pass on an empty tree.
-//! Re-pin both sides together: the `rev`s in `Cargo.toml` and `BASE_NODE_COMMIT` with the
-//! base-anvil release built from it.
+//! At least one `base/base` dependency and one pinned package must exist, so the check cannot
+//! pass on an empty tree or a full swap. Re-pin both sides together: the `rev`s in `Cargo.toml`
+//! and `BASE_NODE_COMMIT` with the base-anvil release built from it.
 //!
 //! `BASE_NODE_COMMIT` is read with Bash's own word rule ([`pin_assignment`]); the weekly
-//! `base-upgrade-watch.yml` reads it through `xtask base-watch pins`, the same parser.
+//! `base-upgrade-watch.yml` reads it through `xtask base-watch pins`, the same parser, and holds
+//! base-anvil's lock to the names of the same checkout ([`pinned_checkout`]).
 
 use std::collections::BTreeSet;
 use std::env;
@@ -42,6 +51,7 @@ use std::process::Command;
 
 use serde_json::Value as Json;
 use toml::{Table, Value};
+use url::Url;
 
 /// The script that installs base-anvil and names the `base/base` commit it is built from.
 #[expect(
@@ -64,11 +74,14 @@ const ROOT_MANIFEST: &str = "Cargo.toml";
 const LOCKFILE: &str = "Cargo.lock";
 
 /// The Cargo configuration files of a directory (current and legacy name) that may hold a
-/// `[patch]` table or a `[source]` replacement.
+/// `[patch]` table, a `[source]` replacement, `paths` or `include`.
 const CARGO_CONFIGS: [&str; 2] = [".cargo/config.toml", ".cargo/config"];
 
 /// The Cargo configuration files of `$CARGO_HOME`.
 const CARGO_HOME_CONFIGS: [&str; 2] = ["config.toml", "config"];
+
+/// How deep Cargo config files may `include` one another before the check refuses them.
+const MAX_INCLUDE_DEPTH: usize = 8;
 
 /// The `base/base` repository as [`normalised_repo`] spells every URL of it.
 const BASE_REPO: &str = "github.com/base/base";
@@ -82,6 +95,21 @@ const MIN_CHECKOUT_ID: usize = 7;
 
 /// The prefix of Cargo's checkout directory for `base/base` (`<repo name>-<url hash>`).
 const BASE_CHECKOUT_PREFIX: &str = "base-";
+
+/// Hex digits of the URL hash in the name of Cargo's checkout directory.
+const CHECKOUT_HASH_DIGITS: usize = 16;
+
+/// The one untracked file Cargo leaves in a checkout it completed.
+const CHECKOUT_MARKER_STATUS: &str = "?? .cargo-ok";
+
+/// The keys of Cargo's dependency tables (Cargo also reads the underscore spellings).
+const DEPENDENCY_TABLES: [&str; 5] = [
+    "dependencies",
+    "dev-dependencies",
+    "build-dependencies",
+    "dev_dependencies",
+    "build_dependencies",
+];
 
 /// A full `base/base` commit id: exactly 40 lowercase hex digits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +126,12 @@ impl<'a> CommitId<'a> {
                 .bytes()
                 .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
         full.then_some(Self(raw))
+    }
+
+    /// The source id Cargo gives a package resolved from `base/base` at this commit, requested
+    /// as `rev = <this commit>` from the canonical URL.
+    fn pinned_source(self) -> String {
+        format!("git+https://{BASE_REPO}?rev={0}#{0}", self.0)
     }
 }
 
@@ -198,15 +232,39 @@ fn only_a_comment_follows(rest: &str) -> bool {
             && (after_blanks.is_empty() || after_blanks.starts_with('#')))
 }
 
-/// A git URL reduced to `host/owner/repo`, lowercase: any scheme (`https`, `http`, `ssh`, `git`,
-/// with `git+` stripped by the caller for lock sources) or the scp form `user@host:owner/repo`,
-/// without a `user@` part, a port, a `www.` prefix, `.git` or a trailing `/`, and with the dot
-/// segments of the path resolved as Cargo's URL parser resolves them (`.`, `..`, `%2e`).
+/// A git URL reduced to `host/owner/repo`, lowercase, read the way Cargo's URL parser reads it:
+/// any scheme, `https:host/…` and `https:///host/…`, `\` as `/`, tabs, newlines and surrounding
+/// blanks dropped, an IDNA or percent-encoded host decoded, and dot segments (`.`, `..`, `%2e`)
+/// resolved. Also dropped: a `user@` part, a port, a `www.` prefix, the host's trailing dot,
+/// empty path segments, percent-encoding in the path, `.git` and a trailing `/`. The scp form
+/// `user@host:owner/repo` is read too.
+///
+/// GitHub serves several of these spellings as one repository although Cargo treats some of them
+/// as distinct sources; reading them all as `base/base` only makes the check refuse more. An
+/// alias GitHub keeps for a renamed repository (`base/node-reth`) cannot be recognised from the
+/// URL at all, which is why the check binds packages by name.
 fn normalised_repo(url: &str) -> String {
-    let url = url.to_ascii_lowercase();
+    let trimmed = url.trim();
+    Url::parse(trimmed)
+        .ok()
+        .and_then(|parsed| {
+            let segments: Vec<String> = parsed
+                .path_segments()
+                .into_iter()
+                .flatten()
+                .map(percent_decoded)
+                .collect();
+            parsed.host_str().map(|host| repo_key(host, &segments))
+        })
+        .unwrap_or_else(|| scp_repo(trimmed))
+}
+
+/// [`normalised_repo`] of a URL the URL parser cannot place a host in, such as the scp form
+/// `git@github.com:base/base.git`.
+fn scp_repo(url: &str) -> String {
     let (location, scp_form) = url
         .split_once("://")
-        .map_or((url.as_str(), true), |(_, rest)| (rest, false));
+        .map_or((url, true), |(_, rest)| (rest, false));
     let split = if scp_form {
         location.split_once(':')
     } else {
@@ -217,11 +275,50 @@ fn normalised_repo(url: &str) -> String {
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
     let host = host.split_once(':').map_or(host, |(host, _port)| host);
-    let host = host.strip_prefix("www.").unwrap_or(host);
-    let path = without_dot_segments(path);
-    let path = path.trim_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    format!("{host}/{path}")
+    let segments: Vec<String> = without_dot_segments(&path.to_ascii_lowercase())
+        .split('/')
+        .map(percent_decoded)
+        .collect();
+    repo_key(host, &segments)
+}
+
+/// `host/owner/repo` from a host and decoded path segments (see [`normalised_repo`]).
+fn repo_key(host: &str, segments: &[String]) -> String {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    let mut path: Vec<String> = segments
+        .iter()
+        .map(|segment| segment.to_lowercase())
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if let Some(last) = path.last_mut()
+        && let Some(stem) = last.strip_suffix(".git")
+    {
+        *last = String::from(stem);
+    }
+    format!("{host}/{}", path.join("/"))
+}
+
+/// `segment` with its `%XX` escapes decoded (lossily, as UTF-8).
+fn percent_decoded(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let escaped = (byte == b'%')
+            .then(|| segment.get(at.saturating_add(1)..at.saturating_add(3)))
+            .flatten()
+            .filter(|hex| hex.bytes().all(|digit| digit.is_ascii_hexdigit()))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        if let Some(value) = escaped {
+            decoded.push(value);
+            at = at.saturating_add(3);
+        } else {
+            decoded.push(byte);
+            at = at.saturating_add(1);
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 /// `path` with its `.` and `..` segments resolved (RFC 3986 §5.2.4; `%2e` counts as `.`).
@@ -332,7 +429,7 @@ struct BaseDependency {
 }
 
 /// One way the workspace departs from `BASE_NODE_COMMIT`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Drift {
     /// A `base/base` git dependency that does not pin `rev` to the commit.
     Dependency {
@@ -340,17 +437,34 @@ enum Drift {
         key: String,
         found: GitRef,
     },
+    /// A dependency that names a package of the pinned tree (by key or `package`) but is not a
+    /// `base/base` git dependency.
+    Substitute {
+        manifest: String,
+        key: String,
+        found: String,
+    },
     /// A `[patch]` table, in a manifest or a Cargo config file, that replaces the `base/base`
-    /// source.
+    /// source or a package of the pinned tree.
     Patch { file: String, key: String },
+    /// A `[replace]` entry in a manifest.
+    Replace { file: String, key: String },
     /// A `[source]` table in a Cargo config file that replaces the `base/base` source (for
     /// example with the vendored copy `cargo vendor` writes).
     SourceReplacement { file: String, key: String },
+    /// A `paths` override in a Cargo config file.
+    PathsOverride { file: String },
     /// A locked package resolved from another `base/base` commit.
     Locked { package: String, resolved: String },
     /// A locked package resolved to the commit, but requested as something other than
     /// `rev = <the full commit>` (an abbreviated rev, a branch, a tag or no ref).
     LockedRequest { package: String, request: String },
+    /// A locked package named like a package of the pinned tree, locked from another source.
+    LockedSubstitute { package: String, source: String },
+    /// A locked package with a `replace` (written for a `[replace]` entry).
+    LockedReplace { package: String, replace: String },
+    /// A package locked from the pinned source that Cargo does not build from its checkout.
+    NotBuilt { package: String },
     /// A `base/base` dependency with no lockfile package resolved from `base/base`.
     Unlocked {
         manifest: String,
@@ -360,8 +474,22 @@ enum Drift {
     /// A package `cargo metadata` resolves from a `base/base` source other than the pinned one.
     Resolved { package: String, source: String },
     /// A package `cargo metadata` resolves from `base/base` but builds from a manifest outside
-    /// Cargo's git checkout of the commit.
+    /// Cargo's git checkout of the commit (used when the checkout itself cannot be found).
     Replaced { package: String, manifest: String },
+    /// A package `cargo metadata` resolves under a name of the pinned tree (or from the pinned
+    /// source) that does not come from Cargo's checkout of the commit.
+    Substituted {
+        package: String,
+        source: String,
+        manifest: String,
+    },
+    /// A workspace member's dependency whose crate name is a package of the pinned tree, but
+    /// which resolves to another package.
+    Edge {
+        member: String,
+        dependency: String,
+        package: String,
+    },
     /// A workspace member whose resolved dependency requests `base/base` other than as
     /// `rev = <the full commit>`.
     Requested {
@@ -369,9 +497,12 @@ enum Drift {
         dependency: String,
         source: String,
     },
+    /// Cargo's checkout of the commit is missing, ambiguous, at another commit or changed.
+    Checkout { reason: String },
 }
 
 impl fmt::Display for Drift {
+    #[expect(clippy::too_many_lines, reason = "one message per kind of drift")]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Dependency {
@@ -379,12 +510,34 @@ impl fmt::Display for Drift {
                 key,
                 found,
             } => write!(f, "{manifest}: `{key}` has {found}"),
+            Self::Substitute {
+                manifest,
+                key,
+                found,
+            } => write!(
+                f,
+                "{manifest}: `{key}` names a package of the pinned base/base tree but takes it \
+                 from {found}, not from base/base at the commit"
+            ),
             Self::Patch { file, key } => {
-                write!(f, "{file}: `{key}` replaces the base/base source")
+                write!(
+                    f,
+                    "{file}: `{key}` replaces the base/base source or one of its packages"
+                )
             }
+            Self::Replace { file, key } => write!(
+                f,
+                "{file}: `replace.\"{key}\"` replaces a package; [replace] is not allowed while \
+                 base/base is pinned"
+            ),
             Self::SourceReplacement { file, key } => write!(
                 f,
                 "{file}: `{key}` replaces the base/base source (source replacement)"
+            ),
+            Self::PathsOverride { file } => write!(
+                f,
+                "{file}: `paths` overrides packages by path; it is not allowed while base/base is \
+                 pinned"
             ),
             Self::Locked { package, resolved } => {
                 write!(f, "{LOCKFILE}: `{package}` resolved to {resolved}")
@@ -393,6 +546,20 @@ impl fmt::Display for Drift {
                 f,
                 "{LOCKFILE}: `{package}` was locked from the request `{request}`, not \
                  `rev=<the full commit>`"
+            ),
+            Self::LockedSubstitute { package, source } => write!(
+                f,
+                "{LOCKFILE}: `{package}` is a package of the pinned base/base tree but was locked \
+                 from `{source}`"
+            ),
+            Self::LockedReplace { package, replace } => write!(
+                f,
+                "{LOCKFILE}: `{package}` is replaced by `{replace}` ([replace])"
+            ),
+            Self::NotBuilt { package } => write!(
+                f,
+                "{LOCKFILE}: `{package}` is locked from the commit, but Cargo does not build it \
+                 from its checkout (a `paths` override or [replace] moved it)"
             ),
             Self::Unlocked {
                 manifest,
@@ -415,6 +582,25 @@ impl fmt::Display for Drift {
                  checkout of the commit (a source replacement, a vendored copy or a `paths` \
                  override)"
             ),
+            Self::Substituted {
+                package,
+                source,
+                manifest,
+            } => write!(
+                f,
+                "cargo metadata: `{package}` is a package of the pinned base/base tree, but Cargo \
+                 builds it from {manifest} (source `{source}`), not from its checkout of the \
+                 commit"
+            ),
+            Self::Edge {
+                member,
+                dependency,
+                package,
+            } => write!(
+                f,
+                "cargo metadata: member `{member}` takes `{dependency}` from `{package}`, not from \
+                 the pinned base/base package of that name"
+            ),
             Self::Requested {
                 member,
                 dependency,
@@ -424,6 +610,7 @@ impl fmt::Display for Drift {
                 "cargo metadata: member `{member}` requests `{dependency}` from `{source}`, not \
                  `rev=<the full commit>`"
             ),
+            Self::Checkout { reason } => write!(f, "Cargo's checkout of the commit: {reason}"),
         }
     }
 }
@@ -438,6 +625,8 @@ enum BaseRevError {
         path: String,
         source: toml::de::Error,
     },
+    /// A Cargo config file's `include` is not one the check can follow.
+    Include { file: String, reason: String },
     /// `BASE_NODE_COMMIT` could not be read.
     NodeCommit(PinError),
     /// A workspace member is a glob; the check reads only manifests it can name, so it refuses.
@@ -457,6 +646,7 @@ impl fmt::Display for BaseRevError {
         match self {
             Self::Read { path, source } => write!(f, "failed reading {path}: {source}"),
             Self::Toml { path, source } => write!(f, "{path} is not valid TOML: {source}"),
+            Self::Include { file, reason } => write!(f, "{file}: {reason}"),
             Self::NodeCommit(source) => source.fmt(f),
             Self::GlobMember(member) => write!(
                 f,
@@ -489,13 +679,21 @@ impl fmt::Display for BaseRevError {
 
 impl std::error::Error for BaseRevError {}
 
-/// A `base/base` package `cargo metadata` resolved.
+/// A package `cargo metadata` resolved.
 #[derive(Debug)]
-struct ResolvedPackage {
-    /// `name version`.
-    label: String,
-    source: String,
+struct MetaPackage {
+    id: String,
+    name: String,
+    version: String,
+    source: Option<String>,
     manifest_path: PathBuf,
+}
+
+impl MetaPackage {
+    /// `name version`.
+    fn label(&self) -> String {
+        format!("{} {}", self.name, self.version)
+    }
 }
 
 /// A workspace member's resolved dependency on `base/base`.
@@ -506,6 +704,16 @@ struct MemberRequest {
     source: String,
 }
 
+/// A workspace member's dependency edge, as `resolve.nodes` records it.
+#[derive(Debug)]
+struct MemberEdge {
+    member: String,
+    /// The crate name the member uses (`-` written `_`, a rename applied).
+    crate_name: String,
+    /// The package id it resolves to.
+    package_id: String,
+}
+
 /// What Cargo resolved for the workspace (`cargo metadata --locked --format-version 1`).
 #[derive(Debug)]
 struct Resolved {
@@ -513,10 +721,12 @@ struct Resolved {
     cargo_home: PathBuf,
     /// Every workspace member's manifest, implicit path members included.
     members: Vec<PathBuf>,
-    /// Every package resolved from a `base/base` source.
-    packages: Vec<ResolvedPackage>,
+    /// Every package in the resolved graph.
+    packages: Vec<MetaPackage>,
     /// Every member dependency on a `base/base` source.
     requests: Vec<MemberRequest>,
+    /// Every member dependency edge.
+    edges: Vec<MemberEdge>,
 }
 
 impl Resolved {
@@ -538,14 +748,16 @@ impl Resolved {
             members: Vec::new(),
             packages: Vec::new(),
             requests: Vec::new(),
+            edges: Vec::new(),
         };
         for package in packages {
             let text = |key: &str| package.get(key).and_then(Json::as_str);
+            let id = text("id").ok_or_else(|| malformed("package id"))?;
             let name = text("name").ok_or_else(|| malformed("package name"))?;
             let manifest_path = text("manifest_path")
                 .map(PathBuf::from)
                 .ok_or_else(|| malformed("package manifest_path"))?;
-            if text("id").is_some_and(|id| member_ids.contains(id)) {
+            if member_ids.contains(id) {
                 resolved.members.push(manifest_path.clone());
                 let dependencies = package.get("dependencies").and_then(Json::as_array);
                 for dependency in dependencies.into_iter().flatten() {
@@ -560,11 +772,41 @@ impl Resolved {
                     }
                 }
             }
-            if let Some(source) = text("source").filter(|s| BaseSource::parse(s).is_some()) {
-                resolved.packages.push(ResolvedPackage {
-                    label: format!("{name} {}", text("version").unwrap_or("?")),
-                    source: String::from(source),
-                    manifest_path,
+            resolved.packages.push(MetaPackage {
+                id: String::from(id),
+                name: String::from(name),
+                version: String::from(text("version").unwrap_or("?")),
+                source: text("source").map(String::from),
+                manifest_path,
+            });
+        }
+        let nodes = metadata
+            .get("resolve")
+            .and_then(|resolve| resolve.get("nodes"))
+            .and_then(Json::as_array)
+            .ok_or_else(|| malformed("resolve.nodes"))?;
+        for node in nodes {
+            let Some(id) = node.get("id").and_then(Json::as_str) else {
+                return Err(malformed("resolve node id"));
+            };
+            if !member_ids.contains(id) {
+                continue;
+            }
+            let member = resolved
+                .packages
+                .iter()
+                .find(|package| package.id == id)
+                .map_or_else(|| String::from(id), |package| package.name.clone());
+            let deps = node.get("deps").and_then(Json::as_array);
+            for dep in deps.into_iter().flatten() {
+                let field = |key: &str| dep.get(key).and_then(Json::as_str);
+                let (Some(crate_name), Some(package_id)) = (field("name"), field("pkg")) else {
+                    return Err(malformed("resolve dependency name or pkg"));
+                };
+                resolved.edges.push(MemberEdge {
+                    member: member.clone(),
+                    crate_name: String::from(crate_name),
+                    package_id: String::from(package_id),
                 });
             }
         }
@@ -572,21 +814,177 @@ impl Resolved {
     }
 }
 
-/// Whether `manifest` lies in Cargo's checkout of `commit` under `cargo_home`:
-/// `<cargo_home>/git/checkouts/base-<hash>/<short id of commit>/…`.
-fn in_cargo_checkout(manifest: &Path, cargo_home: &Path, commit: CommitId<'_>) -> bool {
-    let Ok(inside) = manifest.strip_prefix(cargo_home.join("git").join("checkouts")) else {
-        return false;
-    };
+/// Cargo's checkout of the pinned commit, as found on disk.
+#[derive(Debug)]
+struct Checkout {
+    root: PathBuf,
+    /// The checkout's `HEAD`, when git could read it.
+    head: Option<String>,
+    /// What `git status` reports beyond Cargo's own completion marker.
+    dirty: Vec<String>,
+    /// The package name of every manifest in the checkout: the packages of the pinned tree.
+    names: BTreeSet<String>,
+}
+
+/// The checkout directory `manifest` lies in, when it is one Cargo makes for `commit` of
+/// `base/base`: `<cargo_home>/git/checkouts/base-<16 hex>/<7 to 40 hex of commit>/`.
+fn checkout_root_of(manifest: &Path, cargo_home: &Path, commit: CommitId<'_>) -> Option<PathBuf> {
+    let checkouts = cargo_home.join("git").join("checkouts");
+    let inside = manifest.strip_prefix(&checkouts).ok()?;
     let plain = inside
         .components()
         .all(|part| matches!(part, Component::Normal(_)));
     let mut parts = inside.components().map(Component::as_os_str);
-    let repo = parts.next().and_then(|part| part.to_str());
-    let id = parts.next().and_then(|part| part.to_str());
-    plain
-        && repo.is_some_and(|repo| repo.starts_with(BASE_CHECKOUT_PREFIX))
-        && id.is_some_and(|id| id.len() >= MIN_CHECKOUT_ID && commit.0.starts_with(id))
+    let repo = parts.next().and_then(|part| part.to_str())?;
+    let id = parts.next().and_then(|part| part.to_str())?;
+    let hash = repo.strip_prefix(BASE_CHECKOUT_PREFIX)?;
+    let base_repo = hash.len() == CHECKOUT_HASH_DIGITS
+        && hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    let at_commit = id.len() >= MIN_CHECKOUT_ID && commit.0.starts_with(id);
+    (plain && base_repo && at_commit).then(|| checkouts.join(repo).join(id))
+}
+
+/// Whether `manifest` lies in Cargo's checkout of `commit` under `cargo_home`.
+fn in_cargo_checkout(manifest: &Path, cargo_home: &Path, commit: CommitId<'_>) -> bool {
+    checkout_root_of(manifest, cargo_home, commit).is_some()
+}
+
+/// Whether `path` lies under `root` without leaving it through `..`.
+fn lies_under(path: &Path, root: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|rest| {
+        rest.components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    })
+}
+
+/// The one checkout every package resolved from exactly the pinned source is built from.
+///
+/// At least one such package must exist, so a graph that swapped every `base/base` package for
+/// another source cannot pass with an empty set, and they must share one checkout directory.
+fn locate_checkout(resolved: &Resolved, commit: CommitId<'_>) -> Result<PathBuf, Drift> {
+    let pinned = commit.pinned_source();
+    let roots: BTreeSet<PathBuf> = resolved
+        .packages
+        .iter()
+        .filter(|package| package.source.as_deref() == Some(pinned.as_str()))
+        .filter_map(|package| {
+            checkout_root_of(&package.manifest_path, &resolved.cargo_home, commit)
+        })
+        .collect();
+    let mut roots = roots.into_iter();
+    match (roots.next(), roots.next()) {
+        (Some(root), None) => Ok(root),
+        (None, _) => Err(Drift::Checkout {
+            reason: format!(
+                "no package resolves from `{pinned}` inside a checkout of it under {}",
+                resolved.cargo_home.join("git").join("checkouts").display()
+            ),
+        }),
+        (Some(first), Some(second)) => Err(Drift::Checkout {
+            reason: format!(
+                "packages of the commit are built from more than one checkout ({} and {})",
+                first.display(),
+                second.display()
+            ),
+        }),
+    }
+}
+
+/// Reads the checkout at `root`: its `HEAD`, its `git status`, and its package names.
+fn inspect_checkout(root: &Path) -> Result<Checkout, BaseRevError> {
+    let head = git(root, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .ok()
+        .map(|out| String::from(out.trim()));
+    let dirty = match git(
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignored=matching",
+        ],
+    ) {
+        Ok(status) => status
+            .lines()
+            .filter(|line| *line != CHECKOUT_MARKER_STATUS)
+            .map(String::from)
+            .collect(),
+        Err(reason) => vec![format!("git status failed: {reason}")],
+    };
+    Ok(Checkout {
+        root: root.to_path_buf(),
+        head,
+        dirty,
+        names: package_names(root)?,
+    })
+}
+
+/// Runs git on the repository at `root` (its own `.git`, never a parent's) without taking locks.
+fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .arg("--git-dir")
+        .arg(root.join(".git"))
+        .arg("--work-tree")
+        .arg(root)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .map_err(|err| format!("cannot run git: {err}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+    }
+}
+
+/// The `package.name` of every `Cargo.toml` under `root` (skipping `.git`, not following
+/// symlinks). A manifest that is not valid TOML names nothing.
+fn package_names(root: &Path) -> Result<BTreeSet<String>, BaseRevError> {
+    let mut names = BTreeSet::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let unreadable = |source| BaseRevError::Read {
+            path: dir.display().to_string(),
+            source,
+        };
+        for entry in fs::read_dir(&dir).map_err(unreadable)? {
+            let entry = entry.map_err(unreadable)?;
+            let kind = entry.file_type().map_err(unreadable)?;
+            let path = entry.path();
+            if kind.is_dir() && entry.file_name() != ".git" {
+                pending.push(path);
+            } else if kind.is_file() && entry.file_name() == ROOT_MANIFEST {
+                let shown = path.display().to_string();
+                let name = toml::from_str::<Table>(&read(&path, &shown)?)
+                    .ok()
+                    .and_then(|manifest| {
+                        manifest
+                            .get("package")
+                            .and_then(Value::as_table)
+                            .and_then(|package| string_at(package, "name"))
+                            .map(String::from)
+                    });
+                names.extend(name);
+            }
+        }
+    }
+    Ok(names)
+}
+
+/// What Cargo resolved and the checkout of the commit it builds from.
+#[derive(Debug)]
+struct Graph {
+    resolved: Resolved,
+    checkout: Result<Checkout, Drift>,
+}
+
+impl Graph {
+    /// The package names of the pinned tree, when its checkout was found.
+    fn names(&self) -> Option<&BTreeSet<String>> {
+        self.checkout.as_ref().ok().map(|checkout| &checkout.names)
+    }
 }
 
 /// What the check has seen so far.
@@ -598,14 +996,23 @@ struct Report {
     /// Names of the lockfile packages resolved from `base/base`.
     locked_names: BTreeSet<String>,
     locked: usize,
-    /// Packages `cargo metadata` resolved from `base/base`, when it ran.
-    resolved: Option<usize>,
+    /// `(name, version)` of every lockfile package of the pinned tree locked from exactly the
+    /// pinned source.
+    locked_pinned: BTreeSet<(String, String)>,
+    /// Packages Cargo builds from its checkout of the commit, and the tree's package count.
+    built: Option<(usize, usize)>,
     drift: Vec<Drift>,
 }
 
 impl Report {
-    /// Records one manifest's `base/base` dependencies and `[patch]` tables.
-    fn manifest(&mut self, path: &str, manifest: &Table, commit: CommitId<'_>) {
+    /// Records one manifest's `base/base` dependencies, substitutes, `[patch]` and `[replace]`.
+    fn manifest(
+        &mut self,
+        path: &str,
+        manifest: &Table,
+        commit: CommitId<'_>,
+        names: Option<&BTreeSet<String>>,
+    ) {
         self.manifests = self.manifests.saturating_add(1);
         let mut found = Vec::new();
         base_dependencies(manifest, "", &mut found);
@@ -619,63 +1026,149 @@ impl Report {
             }
             self.dependencies.push((String::from(path), dependency));
         }
-        self.patches(path, manifest);
+        if let Some(names) = names {
+            substitutes(manifest, "", names, &mut |key, found| {
+                self.drift.push(Drift::Substitute {
+                    manifest: String::from(path),
+                    key,
+                    found,
+                });
+            });
+        }
+        self.patches(path, manifest, names);
+        let replaced = manifest
+            .get("replace")
+            .and_then(Value::as_table)
+            .into_iter()
+            .flat_map(Table::keys);
+        self.drift.extend(replaced.map(|key| Drift::Replace {
+            file: String::from(path),
+            key: key.clone(),
+        }));
     }
 
-    /// Records the `[patch]` tables of a manifest or a Cargo config file that name `base/base`.
-    fn patches(&mut self, path: &str, table: &Table) {
-        self.drift
-            .extend(base_patches(table).map(|source| Drift::Patch {
-                file: String::from(path),
-                key: format!("patch.\"{source}\""),
-            }));
+    /// Records the `[patch]` tables of a manifest or a Cargo config file that name `base/base`
+    /// (any spelling) or patch a package of the pinned tree.
+    fn patches(&mut self, path: &str, table: &Table, names: Option<&BTreeSet<String>>) {
+        let patches = table.get("patch").and_then(Value::as_table).into_iter();
+        for (source, entries) in patches.flatten() {
+            if is_base_repo(source) {
+                self.drift.push(Drift::Patch {
+                    file: String::from(path),
+                    key: format!("patch.\"{source}\""),
+                });
+                continue;
+            }
+            let entries = entries.as_table().into_iter().flatten();
+            for (key, entry) in entries {
+                let package = entry
+                    .as_table()
+                    .and_then(|entry| string_at(entry, "package"))
+                    .unwrap_or(key);
+                if names.is_some_and(|names| names.contains(key) || names.contains(package)) {
+                    self.drift.push(Drift::Patch {
+                        file: String::from(path),
+                        key: format!("patch.\"{source}\".{key}"),
+                    });
+                }
+            }
+        }
     }
 
-    /// Records a Cargo config file's `[patch]` tables and `[source]` replacements of `base/base`.
-    fn config(&mut self, path: &str, table: &Table) {
-        self.patches(path, table);
+    /// Records a Cargo config file's `[patch]` tables, `[source]` replacements of `base/base`
+    /// and `paths` override.
+    fn config(&mut self, path: &str, table: &Table, names: Option<&BTreeSet<String>>) {
+        self.patches(path, table, names);
         self.drift.extend(
             base_source_replacements(table).map(|name| Drift::SourceReplacement {
                 file: String::from(path),
                 key: format!("source.\"{name}\""),
             }),
         );
+        if table.contains_key("paths") {
+            self.drift.push(Drift::PathsOverride {
+                file: String::from(path),
+            });
+        }
     }
 
-    /// Records the lockfile's packages resolved from `base/base`.
-    fn lock(&mut self, lock: &Table, commit: CommitId<'_>) {
-        for (name, label, source) in locked_base_packages(lock) {
-            self.locked = self.locked.saturating_add(1);
-            self.locked_names.insert(String::from(name));
-            if source.resolved() != Some(commit.0) {
-                self.drift.push(Drift::Locked {
-                    package: label,
-                    resolved: String::from(source.resolved().unwrap_or("no commit")),
+    /// Records the lockfile's packages resolved from `base/base` or named like a package of the
+    /// pinned tree.
+    fn lock(&mut self, lock: &Table, commit: CommitId<'_>, names: Option<&BTreeSet<String>>) {
+        let pinned = commit.pinned_source();
+        let packages = lock.get("package").and_then(Value::as_array).into_iter();
+        for package in packages.flatten().filter_map(Value::as_table) {
+            let (Some(name), label) = (string_at(package, "name"), package_label(package)) else {
+                continue;
+            };
+            let source = string_at(package, "source");
+            let mut flagged = false;
+            if let Some(base) = source.and_then(BaseSource::parse) {
+                self.locked = self.locked.saturating_add(1);
+                self.locked_names.insert(String::from(name));
+                if base.resolved() != Some(commit.0) {
+                    flagged = true;
+                    self.drift.push(Drift::Locked {
+                        package: label.clone(),
+                        resolved: String::from(base.resolved().unwrap_or("no commit")),
+                    });
+                } else if !base.requests(commit) {
+                    flagged = true;
+                    self.drift.push(Drift::LockedRequest {
+                        package: label.clone(),
+                        request: String::from(base.request.unwrap_or("no ref")),
+                    });
+                }
+            }
+            if let Some(replace) = string_at(package, "replace") {
+                self.drift.push(Drift::LockedReplace {
+                    package: label.clone(),
+                    replace: String::from(replace),
                 });
-            } else if !source.requests(commit) {
-                self.drift.push(Drift::LockedRequest {
-                    package: label,
-                    request: String::from(source.request.unwrap_or("no ref")),
-                });
+            }
+            if names.is_some_and(|names| names.contains(name)) {
+                if source == Some(pinned.as_str()) {
+                    self.locked_pinned.insert((
+                        String::from(name),
+                        String::from(string_at(package, "version").unwrap_or("?")),
+                    ));
+                } else if !flagged {
+                    self.drift.push(Drift::LockedSubstitute {
+                        package: label,
+                        source: String::from(source.unwrap_or("no source (a path package)")),
+                    });
+                }
             }
         }
     }
 
-    /// Records what `cargo metadata` resolved.
-    fn resolved(&mut self, resolved: &Resolved, commit: CommitId<'_>) {
-        self.resolved = Some(resolved.packages.len());
-        for package in &resolved.packages {
-            if !BaseSource::parse(&package.source).is_some_and(|source| source.pins(commit)) {
-                self.drift.push(Drift::Resolved {
-                    package: package.label.clone(),
-                    source: package.source.clone(),
-                });
-            }
-            if !in_cargo_checkout(&package.manifest_path, &resolved.cargo_home, commit) {
-                self.drift.push(Drift::Replaced {
-                    package: package.label.clone(),
-                    manifest: package.manifest_path.display().to_string(),
-                });
+    /// Records what `cargo metadata` resolved against Cargo's checkout of the commit.
+    fn graph(&mut self, graph: &Graph, commit: CommitId<'_>) {
+        let resolved = &graph.resolved;
+        match &graph.checkout {
+            Ok(checkout) => self.bound_by_name(resolved, checkout, commit),
+            Err(drift) => {
+                self.drift.push(drift.clone());
+                for package in &resolved.packages {
+                    let Some(source) = package.source.as_deref() else {
+                        continue;
+                    };
+                    let Some(base) = BaseSource::parse(source) else {
+                        continue;
+                    };
+                    if !base.pins(commit) {
+                        self.drift.push(Drift::Resolved {
+                            package: package.label(),
+                            source: String::from(source),
+                        });
+                    }
+                    if !in_cargo_checkout(&package.manifest_path, &resolved.cargo_home, commit) {
+                        self.drift.push(Drift::Replaced {
+                            package: package.label(),
+                            manifest: package.manifest_path.display().to_string(),
+                        });
+                    }
+                }
             }
         }
         for request in &resolved.requests {
@@ -687,6 +1180,76 @@ impl Report {
                 });
             }
         }
+    }
+
+    /// The name rule: every package, lock entry and member edge named after a package of the
+    /// pinned tree comes from exactly the pinned source and Cargo's checkout of it.
+    fn bound_by_name(&mut self, resolved: &Resolved, checkout: &Checkout, commit: CommitId<'_>) {
+        let root = checkout.root.display();
+        if checkout.head.as_deref() != Some(commit.0) {
+            self.drift.push(Drift::Checkout {
+                reason: format!(
+                    "{root} is at {}, not at the commit",
+                    checkout.head.as_deref().unwrap_or("no readable HEAD")
+                ),
+            });
+        }
+        for line in &checkout.dirty {
+            self.drift.push(Drift::Checkout {
+                reason: format!("{root} differs from the commit: `{line}`"),
+            });
+        }
+        let pinned = commit.pinned_source();
+        let mut built = BTreeSet::new();
+        let mut pinned_ids = BTreeSet::new();
+        for package in &resolved.packages {
+            let in_tree = checkout.names.contains(&package.name);
+            let exact = package.source.as_deref() == Some(pinned.as_str());
+            if in_tree && exact && lies_under(&package.manifest_path, &checkout.root) {
+                built.insert((package.name.clone(), package.version.clone()));
+                pinned_ids.insert(package.id.as_str());
+            } else if in_tree || exact {
+                self.drift.push(Drift::Substituted {
+                    package: package.label(),
+                    source: package
+                        .source
+                        .clone()
+                        .unwrap_or_else(|| String::from("none: a path package")),
+                    manifest: package.manifest_path.display().to_string(),
+                });
+            } else if let Some(source) = package
+                .source
+                .as_deref()
+                .filter(|source| BaseSource::parse(source).is_some())
+            {
+                self.drift.push(Drift::Resolved {
+                    package: package.label(),
+                    source: String::from(source),
+                });
+            }
+        }
+        for (name, version) in self.locked_pinned.difference(&built) {
+            self.drift.push(Drift::NotBuilt {
+                package: format!("{name} {version}"),
+            });
+        }
+        let crate_names: BTreeSet<String> = checkout
+            .names
+            .iter()
+            .map(|name| name.replace('-', "_"))
+            .collect();
+        for edge in &resolved.edges {
+            if crate_names.contains(&edge.crate_name)
+                && !pinned_ids.contains(edge.package_id.as_str())
+            {
+                self.drift.push(Drift::Edge {
+                    member: edge.member.clone(),
+                    dependency: edge.crate_name.clone(),
+                    package: edge.package_id.clone(),
+                });
+            }
+        }
+        self.built = Some((built.len(), checkout.names.len()));
     }
 
     fn verdict(mut self, commit: CommitId<'_>) -> Result<String, BaseRevError> {
@@ -710,12 +1273,15 @@ impl Report {
                 drift: self.drift,
             });
         }
-        let resolved = self.resolved.map_or_else(String::new, |count| {
-            format!("; Cargo builds {count} base/base packages from its checkout of it")
+        let built = self.built.map_or_else(String::new, |(built, names)| {
+            format!(
+                "; Cargo builds {built} base/base packages from its checkout of it, and nothing \
+                 named after one of the checkout's {names} packages comes from elsewhere"
+            )
         });
         Ok(format!(
             "check-base-rev PASS: {} base/base dependencies in {} manifests and {} locked packages \
-             pin {commit}, the BASE_NODE_COMMIT of {INSTALL_SCRIPT}{resolved}",
+             pin {commit}, the BASE_NODE_COMMIT of {INSTALL_SCRIPT}{built}",
             self.dependencies.len(),
             self.manifests,
             self.locked,
@@ -748,23 +1314,69 @@ fn base_dependencies(table: &Table, prefix: &str, found: &mut Vec<BaseDependency
     }
 }
 
+/// Reports, through `report(key, found)`, every entry of a dependency table in `table` (at any
+/// depth) that names a package of the pinned tree, by key or by `package`, without being a
+/// `base/base` git dependency (`[patch]` and `[replace]` are reported on their own). An entry
+/// inheriting from `[workspace.dependencies]` passes: the root's own entry is checked.
+fn substitutes(
+    table: &Table,
+    prefix: &str,
+    names: &BTreeSet<String>,
+    report: &mut impl FnMut(String, String),
+) {
+    for (key, value) in table {
+        let Some(inner) = value.as_table() else {
+            continue;
+        };
+        let path = dotted(prefix, key);
+        if prefix.is_empty() && (key == "patch" || key == "replace") {
+            continue;
+        }
+        if !DEPENDENCY_TABLES.contains(&key.as_str()) {
+            substitutes(inner, &path, names, report);
+            continue;
+        }
+        for (dependency, spec) in inner {
+            let spec_table = spec.as_table();
+            let field = |name| spec_table.and_then(|spec| string_at(spec, name));
+            let package = field("package").unwrap_or(dependency);
+            if !(names.contains(dependency) || names.contains(package)) {
+                continue;
+            }
+            let inherited = spec_table
+                .and_then(|spec| spec.get("workspace"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            let from_base = field("git").is_some_and(is_base_repo);
+            if inherited || (from_base && names.contains(package)) {
+                continue;
+            }
+            let found = field("git")
+                .map(|git| format!("git `{git}`"))
+                .or_else(|| field("path").map(|path| format!("path `{path}`")))
+                .or_else(|| spec.as_str().map(|version| format!("version `{version}`")))
+                .or_else(|| field("version").map(|version| format!("version `{version}`")))
+                .map_or_else(
+                    || String::from("an unpinned source"),
+                    |found| {
+                        if package == dependency {
+                            found
+                        } else {
+                            format!("{found} as package `{package}`")
+                        }
+                    },
+                );
+            report(dotted(&path, dependency), found);
+        }
+    }
+}
+
 fn dotted(prefix: &str, key: &str) -> String {
     if prefix.is_empty() {
         String::from(key)
     } else {
         format!("{prefix}.{key}")
     }
-}
-
-/// The `[patch.<source>]` keys of a manifest or Cargo config file that name `base/base`.
-fn base_patches(table: &Table) -> impl Iterator<Item = &str> {
-    table
-        .get("patch")
-        .and_then(Value::as_table)
-        .into_iter()
-        .flat_map(Table::keys)
-        .map(String::as_str)
-        .filter(|source| is_base_repo(source))
 }
 
 /// The `[source.<name>]` tables of a Cargo config file that replace a `base/base` source: a
@@ -791,21 +1403,6 @@ fn names_base_source(name: &str) -> bool {
     let locator = name.strip_prefix("git+").unwrap_or(name);
     let url = locator.split(['?', '#']).next().unwrap_or(locator);
     is_base_repo(url)
-}
-
-/// Every lockfile package resolved from `base/base`, as (name, `name version`, source).
-fn locked_base_packages(lock: &Table) -> Vec<(&str, String, BaseSource<'_>)> {
-    lock.get("package")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_table)
-        .filter_map(|package| {
-            let source = BaseSource::parse(string_at(package, "source")?)?;
-            let name = string_at(package, "name")?;
-            Some((name, package_label(package), source))
-        })
-        .collect()
 }
 
 fn package_label(package: &Table) -> String {
@@ -876,6 +1473,109 @@ fn shown(root: &Path, path: &Path) -> String {
         .into_owned()
 }
 
+/// Whether Cargo requires a config file to exist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Presence {
+    /// A config file in scope, or an `include` marked `optional = true`.
+    Optional,
+    /// A plain `include`: Cargo fails when the file is missing.
+    Required,
+}
+
+/// Every Cargo config file of `configs` that exists, followed by the files it `include`s
+/// (relative to the including file's directory, as Cargo 1.100 resolves them), each read once.
+fn load_configs(root: &Path, configs: &[PathBuf]) -> Result<Vec<(String, Table)>, BaseRevError> {
+    let mut loaded = Vec::new();
+    let mut seen = BTreeSet::new();
+    for config in configs {
+        load_config(root, config, Presence::Optional, 0, &mut seen, &mut loaded)?;
+    }
+    Ok(loaded)
+}
+
+fn load_config(
+    root: &Path,
+    path: &Path,
+    presence: Presence,
+    depth: usize,
+    seen: &mut BTreeSet<PathBuf>,
+    loaded: &mut Vec<(String, Table)>,
+) -> Result<(), BaseRevError> {
+    let file = shown(root, path);
+    if depth > MAX_INCLUDE_DEPTH {
+        return Err(BaseRevError::Include {
+            file,
+            reason: format!("includes nest deeper than {MAX_INCLUDE_DEPTH} files"),
+        });
+    }
+    let Some(text) = read_optional(path, &file)? else {
+        return match presence {
+            Presence::Optional => Ok(()),
+            Presence::Required => Err(BaseRevError::Read {
+                path: file,
+                source: io::Error::from(io::ErrorKind::NotFound),
+            }),
+        };
+    };
+    if !seen.insert(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())) {
+        return Ok(());
+    }
+    let table = parse_toml(&file, &text)?;
+    let includes = includes_of(&file, &table)?;
+    loaded.push((file, table));
+    let dir = path.parent().unwrap_or(root);
+    for (include, presence) in includes {
+        load_config(
+            root,
+            &dir.join(include),
+            presence,
+            depth.saturating_add(1),
+            seen,
+            loaded,
+        )?;
+    }
+    Ok(())
+}
+
+/// The files a Cargo config file `include`s: an array of paths or of `{ path, optional }`.
+fn includes_of(file: &str, table: &Table) -> Result<Vec<(String, Presence)>, BaseRevError> {
+    let unsupported = |reason: &str| BaseRevError::Include {
+        file: String::from(file),
+        reason: String::from(reason),
+    };
+    let Some(include) = table.get("include") else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = include.as_array() else {
+        return Err(unsupported(
+            "`include` is not an array of paths (Cargo refuses it too)",
+        ));
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            Value::String(path) => Ok((path.clone(), Presence::Required)),
+            Value::Table(entry) => {
+                let path = string_at(entry, "path")
+                    .ok_or_else(|| unsupported("an `include` entry without a `path`"))?;
+                let presence = match entry.get("optional") {
+                    None | Some(Value::Boolean(false)) => Presence::Required,
+                    Some(Value::Boolean(true)) => Presence::Optional,
+                    Some(_) => {
+                        return Err(unsupported(
+                            "an `include` entry whose `optional` is not a boolean",
+                        ));
+                    }
+                };
+                Ok((String::from(path), presence))
+            }
+            _ => Err(unsupported(
+                "an `include` entry that is neither a path nor `{ path, optional }`",
+            )),
+        })
+        .collect()
+}
+
 /// Runs the check on the workspace at `workspace_root`: the files, then what Cargo resolves.
 #[expect(
     clippy::redundant_pub_crate,
@@ -887,10 +1587,21 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
 
 fn check_resolved_workspace(workspace_root: &Path) -> Result<String, BaseRevError> {
     let root = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
-    let cargo_home = cargo_home()?;
-    let resolved = Resolved::from_metadata(&cargo_metadata(&root)?, cargo_home)?;
-    let configs = configs_in_scope(&root, &resolved.cargo_home);
-    check(&root, Some(&resolved), &configs)
+    let script = read(&root.join(INSTALL_SCRIPT), INSTALL_SCRIPT)?;
+    let commit = node_commit(&script).map_err(BaseRevError::NodeCommit)?;
+    let graph = resolve_graph(&root, commit)?;
+    let configs = configs_in_scope(&root, &graph.resolved.cargo_home);
+    check(&root, commit, Some(&graph), &configs)
+}
+
+/// What Cargo resolves for the workspace at `root`, and its checkout of `commit`.
+fn resolve_graph(root: &Path, commit: CommitId<'_>) -> Result<Graph, BaseRevError> {
+    let resolved = Resolved::from_metadata(&cargo_metadata(root)?, cargo_home()?)?;
+    let checkout = match locate_checkout(&resolved, commit) {
+        Ok(checkout_root) => Ok(inspect_checkout(&checkout_root)?),
+        Err(drift) => Err(drift),
+    };
+    Ok(Graph { resolved, checkout })
 }
 
 /// Cargo's home as Cargo finds it: `$CARGO_HOME` (relative to the working directory), else
@@ -956,22 +1667,24 @@ fn configs_in_scope(root: &Path, cargo_home: &Path) -> Vec<PathBuf> {
 /// The file checks on `workspace_root` and its own Cargo configs, without `cargo metadata`.
 #[cfg(test)]
 fn check_workspace(workspace_root: &Path) -> Result<String, BaseRevError> {
-    let configs = CARGO_CONFIGS.map(|config| workspace_root.join(config));
-    check(workspace_root, None, &configs)
-}
-
-/// The check on `workspace_root` with the Cargo configs `configs` and, when given, what Cargo
-/// resolved.
-fn check(
-    workspace_root: &Path,
-    resolved: Option<&Resolved>,
-    configs: &[PathBuf],
-) -> Result<String, BaseRevError> {
     let script = read(&workspace_root.join(INSTALL_SCRIPT), INSTALL_SCRIPT)?;
     let commit = node_commit(&script).map_err(BaseRevError::NodeCommit)?;
+    let configs = CARGO_CONFIGS.map(|config| workspace_root.join(config));
+    check(workspace_root, commit, None, &configs)
+}
+
+/// The check on `workspace_root` against `commit`, with the Cargo configs `configs` and, when
+/// given, what Cargo resolved and the checkout it builds from.
+fn check(
+    workspace_root: &Path,
+    commit: CommitId<'_>,
+    graph: Option<&Graph>,
+    configs: &[PathBuf],
+) -> Result<String, BaseRevError> {
+    let names = graph.and_then(Graph::names);
     let root_manifest = parse(workspace_root, ROOT_MANIFEST)?;
     let mut report = Report::default();
-    report.manifest(ROOT_MANIFEST, &root_manifest, commit);
+    report.manifest(ROOT_MANIFEST, &root_manifest, commit, names);
     let root_manifest_path = workspace_root.join(ROOT_MANIFEST);
     let mut seen =
         BTreeSet::from([fs::canonicalize(&root_manifest_path).unwrap_or(root_manifest_path)]);
@@ -980,25 +1693,23 @@ fn check(
         let full = workspace_root.join(&path);
         let canonical = fs::canonicalize(&full).unwrap_or(full);
         if seen.insert(canonical) {
-            report.manifest(&path, &parse(workspace_root, &path)?, commit);
+            report.manifest(&path, &parse(workspace_root, &path)?, commit, names);
         }
     }
-    for member in resolved.iter().flat_map(|resolved| &resolved.members) {
+    for member in graph.iter().flat_map(|graph| &graph.resolved.members) {
         let canonical = fs::canonicalize(member).unwrap_or_else(|_| member.clone());
         if seen.insert(canonical) {
             let path = shown(workspace_root, member);
-            report.manifest(&path, &parse_toml(&path, &read(member, &path)?)?, commit);
+            let manifest = parse_toml(&path, &read(member, &path)?)?;
+            report.manifest(&path, &manifest, commit, names);
         }
     }
-    for config in configs {
-        let path = shown(workspace_root, config);
-        if let Some(text) = read_optional(config, &path)? {
-            report.config(&path, &parse_toml(&path, &text)?);
-        }
+    for (path, table) in load_configs(workspace_root, configs)? {
+        report.config(&path, &table, names);
     }
-    report.lock(&parse(workspace_root, LOCKFILE)?, commit);
-    if let Some(resolved) = resolved {
-        report.resolved(resolved, commit);
+    report.lock(&parse(workspace_root, LOCKFILE)?, commit, names);
+    if let Some(graph) = graph {
+        report.graph(graph, commit);
     }
     report.verdict(commit)
 }
@@ -1011,10 +1722,12 @@ mod tests {
 
     use serde_json::{Value as Json, json};
 
+    use std::collections::BTreeSet;
+
     use super::{
-        BaseRevError, CommitId, Drift, GitRef, NODE_COMMIT_VAR, PinError, Resolved, check,
-        check_resolved_workspace, check_workspace, configs_in_scope, in_cargo_checkout,
-        is_base_repo, node_commit,
+        BaseRevError, Checkout, CommitId, Drift, GitRef, Graph, NODE_COMMIT_VAR, PinError,
+        Resolved, check, check_resolved_workspace, check_workspace, configs_in_scope,
+        in_cargo_checkout, is_base_repo, locate_checkout, node_commit, package_names,
     };
     use crate::scratch::Scratch;
 
@@ -1214,6 +1927,19 @@ mod tests {
             "ssh://git@github.com/base/base.git",
             "ssh://git@github.com:22/base/base",
             "git@github.com:base/base.git",
+            // Spellings Cargo's URL parser reads as github.com/base/base, which the earlier
+            // hand-written reader missed (the PR-03 review's `[patch]` key probes).
+            "https:github.com/base/base",
+            "https://%67ithub.com/base/base",
+            "https://github.com\\base\\base",
+            "https:///github.com/base/base",
+            "https://github.com/ba\tse/base",
+            "https://github.com/base/base ",
+            "https://\u{ff47}\u{ff49}\u{ff54}\u{ff48}\u{ff55}\u{ff42}.com/base/base",
+            // Spellings Cargo keeps apart but GitHub serves as base/base.
+            "https://github.com/%62ase/base",
+            "https://github.com/base//base",
+            "https://github.com./base/base",
         ] {
             assert!(is_base_repo(url), "{url}");
         }
@@ -1225,6 +1951,9 @@ mod tests {
             "https://gitlab.com/base/base",
             "git@github.com:base/base-anvil.git",
             "../base",
+            // GitHub's alias of a renamed repository cannot be told from a URL; the name rule
+            // (`base_rev_binds_a_github_alias_by_name`) catches it.
+            "https://github.com/base/node-reth",
         ] {
             assert!(!is_base_repo(url), "{url}");
         }
@@ -1594,11 +2323,14 @@ mod tests {
     /// A fake Cargo home; only paths under it are compared, nothing is read from it.
     const CARGO_HOME: &str = "/cargo-home";
 
+    /// The fake checkout directory of `id` under [`CARGO_HOME`].
+    fn checkout_dir(id: &str) -> String {
+        format!("{CARGO_HOME}/git/checkouts/base-802e34d283bf5a58/{id}")
+    }
+
     /// The manifest Cargo builds `crate_dir` of `base/base` from, in its checkout of `id`.
     fn checkout_manifest(id: &str, crate_dir: &str) -> String {
-        format!(
-            "{CARGO_HOME}/git/checkouts/base-802e34d283bf5a58/{id}/crates/{crate_dir}/Cargo.toml"
-        )
+        format!("{}/crates/{crate_dir}/Cargo.toml", checkout_dir(id))
     }
 
     /// The source id `cargo metadata` prints for a package resolved from `base/base`.
@@ -1606,7 +2338,14 @@ mod tests {
         format!("git+https://github.com/base/base?rev={request}#{resolved}")
     }
 
-    /// One `packages` entry of `cargo metadata`.
+    /// The package names of the fake pinned tree.
+    const TREE: [&str; 3] = [
+        "base-common-chains",
+        "base-common-evm",
+        "base-common-precompiles",
+    ];
+
+    /// One `packages` entry of `cargo metadata`; `deps` are (name, source) of its requests.
     fn package(
         id: &str,
         name: &str,
@@ -1628,68 +2367,149 @@ mod tests {
         })
     }
 
-    /// `cargo metadata` for [`pinned_workspace`] at `root`: the member `sim` and both base
-    /// crates, built from `evm_manifest` and the checkout of [`PINNED`].
-    fn metadata(root: &Path, evm_source: &str, evm_manifest: &str, extra: Vec<Json>) -> Json {
+    /// The `cargo metadata` of a workspace whose members are `members` (each with the edges
+    /// (crate name, package id) it resolves) and whose other packages are `others`.
+    fn graph_metadata(members: &[(Json, &[(&str, &str)])], others: &[Json]) -> Json {
+        let nodes: Vec<Json> = members
+            .iter()
+            .map(|(member, edges)| {
+                let deps: Vec<Json> = edges
+                    .iter()
+                    .map(|(name, pkg)| json!({ "name": name, "pkg": pkg, "dep_kinds": [] }))
+                    .collect();
+                json!({ "id": member.get("id"), "deps": deps })
+            })
+            .collect();
+        let ids: Vec<Json> = members
+            .iter()
+            .filter_map(|(member, _)| member.get("id").cloned())
+            .collect();
+        let mut packages: Vec<Json> = members.iter().map(|(member, _)| member.clone()).collect();
+        packages.extend(others.iter().cloned());
+        json!({
+            "packages": packages,
+            "workspace_members": ids,
+            "resolve": { "nodes": nodes, "root": null },
+        })
+    }
+
+    /// The pinned `base-common-chains`, built from the checkout of [`PINNED`].
+    fn pinned_chains() -> Json {
+        package(
+            "chains-id",
+            "base-common-chains",
+            Some(&resolved_source(PINNED, PINNED)),
+            &checkout_manifest(&PINNED[..7], "common/chains"),
+            &[],
+        )
+    }
+
+    /// The member `sim` of [`pinned_workspace`] at `root`, requesting both base crates.
+    fn sim_member(root: &Path) -> Json {
         let request = format!("git+https://github.com/base/base?rev={PINNED}");
-        let member = root.join("crates/sim/Cargo.toml");
-        let mut packages = vec![
-            package(
-                "path+file:///ws/crates/sim#0.1.0",
-                "sim",
-                None,
-                &member.to_string_lossy(),
-                &[
-                    ("base-common-evm", &request),
-                    ("base-common-chains", &request),
-                ],
-            ),
-            package(
-                "chains-id",
-                "base-common-chains",
-                Some(&resolved_source(PINNED, PINNED)),
-                &checkout_manifest(&PINNED[..7], "common/chains"),
-                &[],
-            ),
-            package(
-                "evm-id",
-                "base-common-evm",
-                Some(evm_source),
-                evm_manifest,
-                &[],
-            ),
+        package(
+            "path+file:///ws/crates/sim#0.1.0",
+            "sim",
+            None,
+            &root.join("crates/sim/Cargo.toml").to_string_lossy(),
+            &[
+                ("base-common-evm", &request),
+                ("base-common-chains", &request),
+            ],
+        )
+    }
+
+    /// `cargo metadata` for [`pinned_workspace`] at `root`: the member `sim` and both base
+    /// crates, `base-common-evm` with `evm_source` built from `evm_manifest`, plus `extra`
+    /// members (each resolving `base_common_chains` to the pinned package).
+    fn metadata(root: &Path, evm_source: &str, evm_manifest: &str, extra: Vec<Json>) -> Json {
+        let sim_edges: &[(&str, &str)] = &[
+            ("base_common_evm", "evm-id"),
+            ("base_common_chains", "chains-id"),
         ];
-        let mut members = vec![json!("path+file:///ws/crates/sim#0.1.0")];
-        for entry in extra {
-            if let Some(id) = entry.get("id").cloned() {
-                members.push(id);
-            }
-            packages.push(entry);
-        }
-        json!({ "packages": packages, "workspace_members": members })
+        let extra_edges: &[(&str, &str)] = &[("base_common_chains", "chains-id")];
+        let mut members = vec![(sim_member(root), sim_edges)];
+        members.extend(extra.into_iter().map(|member| (member, extra_edges)));
+        let evm = package(
+            "evm-id",
+            "base-common-evm",
+            Some(evm_source),
+            evm_manifest,
+            &[],
+        );
+        graph_metadata(&members, &[pinned_chains(), evm])
     }
 
     fn resolved(metadata: &Json) -> Resolved {
         Resolved::from_metadata(metadata, PathBuf::from(CARGO_HOME)).expect("fixture metadata")
     }
 
-    fn check_resolved(root: &Path, metadata: &Json) -> Result<String, BaseRevError> {
+    /// The checkout of [`PINNED`] as found on disk: clean, at the commit, naming [`TREE`].
+    fn clean_checkout() -> Checkout {
+        Checkout {
+            root: PathBuf::from(checkout_dir(&PINNED[..7])),
+            head: Some(String::from(PINNED)),
+            dirty: Vec::new(),
+            names: TREE.iter().map(|name| String::from(*name)).collect(),
+        }
+    }
+
+    fn check_graph(root: &Path, graph: &Graph) -> Result<String, BaseRevError> {
         let configs = [root.join(".cargo/config.toml")];
-        check(root, Some(&resolved(metadata)), &configs)
+        check(root, CommitId(PINNED), Some(graph), &configs)
+    }
+
+    fn check_resolved(root: &Path, metadata: &Json) -> Result<String, BaseRevError> {
+        let graph = Graph {
+            resolved: resolved(metadata),
+            checkout: Ok(clean_checkout()),
+        };
+        check_graph(root, &graph)
+    }
+
+    /// The `cargo metadata` of [`pinned_workspace`] with both base crates in the checkout.
+    fn pinned_metadata(root: &Path) -> Json {
+        metadata(
+            root,
+            &resolved_source(PINNED, PINNED),
+            &checkout_manifest(&PINNED[..7], "common/evm"),
+            Vec::new(),
+        )
+    }
+
+    fn substituted(package: &str, source: &str, manifest: &str) -> Drift {
+        Drift::Substituted {
+            package: String::from(package),
+            source: String::from(source),
+            manifest: String::from(manifest),
+        }
+    }
+
+    fn not_built(package: &str) -> Drift {
+        Drift::NotBuilt {
+            package: String::from(package),
+        }
+    }
+
+    fn edge(dependency: &str, package: &str) -> Drift {
+        Drift::Edge {
+            member: String::from("sim"),
+            dependency: String::from(dependency),
+            package: String::from(package),
+        }
     }
 
     #[test]
     fn base_rev_passes_when_cargo_builds_the_pinned_checkout() {
         let ws = pinned_workspace();
-        let meta = metadata(
-            ws.root(),
-            &resolved_source(PINNED, PINNED),
-            &checkout_manifest(&PINNED[..7], "common/evm"),
-            Vec::new(),
-        );
-        let summary = check_resolved(ws.root(), &meta).expect("Cargo builds the pinned checkout");
+        let summary = check_resolved(ws.root(), &pinned_metadata(ws.root()))
+            .expect("Cargo builds the pinned checkout");
         assert!(
             summary.contains("Cargo builds 2 base/base packages from its checkout"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("one of the checkout's 3 packages"),
             "{summary}"
         );
     }
@@ -1708,10 +2528,15 @@ mod tests {
         );
         assert_eq!(
             drift_of(check_resolved(ws.root(), &meta)),
-            [Drift::Replaced {
-                package: String::from("base-common-evm 0.0.0"),
-                manifest: vendored.display().to_string(),
-            }]
+            [
+                substituted(
+                    "base-common-evm 0.0.0",
+                    &resolved_source(PINNED, PINNED),
+                    &vendored.to_string_lossy()
+                ),
+                not_built("base-common-evm 0.0.0"),
+                edge("base_common_evm", "evm-id"),
+            ]
         );
     }
 
@@ -1728,14 +2553,13 @@ mod tests {
         assert_eq!(
             drift_of(check_resolved(ws.root(), &meta)),
             [
-                Drift::Resolved {
-                    package: String::from("base-common-evm 0.0.0"),
-                    source,
-                },
-                Drift::Replaced {
-                    package: String::from("base-common-evm 0.0.0"),
-                    manifest: checkout_manifest(&OTHER[..7], "common/evm"),
-                },
+                substituted(
+                    "base-common-evm 0.0.0",
+                    &source,
+                    &checkout_manifest(&OTHER[..7], "common/evm")
+                ),
+                not_built("base-common-evm 0.0.0"),
+                edge("base_common_evm", "evm-id"),
             ]
         );
     }
@@ -1783,6 +2607,453 @@ mod tests {
     }
 
     #[test]
+    fn base_rev_binds_packages_by_name_against_a_paths_override() {
+        // Review route (a): `paths` in a tracked `.cargo/config.toml` moved seven base crates
+        // onto a fork with no change to any manifest or to Cargo.lock ("10 locked … builds 3").
+        let ws = pinned_workspace();
+        ws.write(
+            ".cargo/config.toml",
+            "paths = [\"vendor/base-fork/crates/common/chains\"]\n",
+        );
+        let fork = ws
+            .root()
+            .join("vendor/base-fork/crates/common/chains/Cargo.toml");
+        let chains = package(
+            "path+file:///ws/vendor/base-fork/crates/common/chains#0.0.0",
+            "base-common-chains",
+            None,
+            &fork.to_string_lossy(),
+            &[],
+        );
+        let evm = package(
+            "evm-id",
+            "base-common-evm",
+            Some(&resolved_source(PINNED, PINNED)),
+            &checkout_manifest(&PINNED[..7], "common/evm"),
+            &[],
+        );
+        let sim_edges: &[(&str, &str)] = &[
+            ("base_common_evm", "evm-id"),
+            (
+                "base_common_chains",
+                "path+file:///ws/vendor/base-fork/crates/common/chains#0.0.0",
+            ),
+        ];
+        let meta = graph_metadata(&[(sim_member(ws.root()), sim_edges)], &[chains, evm]);
+        assert_eq!(
+            drift_of(check_resolved(ws.root(), &meta)),
+            [
+                Drift::PathsOverride {
+                    file: String::from(".cargo/config.toml"),
+                },
+                substituted(
+                    "base-common-chains 0.0.0",
+                    "none: a path package",
+                    &fork.to_string_lossy()
+                ),
+                not_built("base-common-chains 0.0.0"),
+                edge(
+                    "base_common_chains",
+                    "path+file:///ws/vendor/base-fork/crates/common/chains#0.0.0"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn base_rev_refuses_a_replace_table() {
+        // Review route (b): `[replace]` keyed by the canonical URL is never a `[patch]`; Cargo
+        // keeps the base entry in the lock, adds `replace`, and builds the fork.
+        let ws = pinned_workspace();
+        let rev = format!("rev = \"{PINNED}\"");
+        let key = "https://github.com/base/base#base-common-evm@0.0.0";
+        ws.write(
+            "Cargo.toml",
+            &format!(
+                "{}\n[replace]\n\"{key}\" = {{ path = \"vendor/base-fork/crates/common/evm\" }}\n",
+                root_manifest(&rev)
+            ),
+        );
+        ws.write(
+            "Cargo.lock",
+            &lockfile(PINNED).replace(
+                &format!("name = \"base-common-evm\"\nversion = \"0.0.0\"\nsource = \"git+https://github.com/base/base?rev={PINNED}#{PINNED}\"\n"),
+                &format!("name = \"base-common-evm\"\nversion = \"0.0.0\"\nsource = \"git+https://github.com/base/base?rev={PINNED}#{PINNED}\"\nreplace = \"base-common-evm 0.0.0\"\n"),
+            ),
+        );
+        let fork = ws
+            .root()
+            .join("vendor/base-fork/crates/common/evm/Cargo.toml");
+        let meta = metadata(ws.root(), "", &fork.to_string_lossy(), Vec::new());
+        let meta = serde_json::from_str::<Json>(
+            &meta
+                .to_string()
+                .replace("\"source\":\"\"", "\"source\":null"),
+        )
+        .expect("fixture JSON");
+        assert_eq!(
+            drift_of(check_resolved(ws.root(), &meta)),
+            [
+                Drift::Replace {
+                    file: String::from("Cargo.toml"),
+                    key: String::from(key),
+                },
+                Drift::LockedReplace {
+                    package: String::from("base-common-evm 0.0.0"),
+                    replace: String::from("base-common-evm 0.0.0"),
+                },
+                substituted(
+                    "base-common-evm 0.0.0",
+                    "none: a path package",
+                    &fork.to_string_lossy()
+                ),
+                not_built("base-common-evm 0.0.0"),
+                edge("base_common_evm", "evm-id"),
+            ]
+        );
+    }
+
+    #[test]
+    fn base_rev_reads_every_patch_key_spelling_cargo_reads() {
+        // Review route (c): each of these keys patched base/base for Cargo, and the earlier
+        // reader passed all seven.
+        let rev = format!("rev = \"{PINNED}\"");
+        for key in [
+            "https:github.com/base/base",
+            "https://%67ithub.com/base/base",
+            "https://github.com\\\\base\\\\base",
+            "https:///github.com/base/base",
+            "https://github.com/ba\\tse/base",
+            "https://github.com/base/base ",
+            "https://\u{ff47}\u{ff49}\u{ff54}\u{ff48}\u{ff55}\u{ff42}.com/base/base",
+        ] {
+            let ws = pinned_workspace();
+            ws.write(
+                "Cargo.toml",
+                &format!(
+                    "{}\n[patch.\"{key}\"]\nbase-common-precompiles = {{ path = \"vendor/p\" }}\n",
+                    root_manifest(&rev)
+                ),
+            );
+            let parsed: toml::Table = toml::from_str(
+                &std::fs::read_to_string(ws.root().join("Cargo.toml")).expect("read"),
+            )
+            .expect("valid TOML");
+            let written = parsed
+                .get("patch")
+                .and_then(toml::Value::as_table)
+                .and_then(|patch| patch.keys().next().cloned())
+                .unwrap_or_default();
+            assert_eq!(
+                drift_of(check_workspace(ws.root())),
+                [Drift::Patch {
+                    file: String::from("Cargo.toml"),
+                    key: format!("patch.\"{written}\""),
+                }],
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn base_rev_refuses_a_patch_of_a_base_package_under_any_source() {
+        // A `[patch]` keyed by another source that Cargo still applies (a GitHub alias) is
+        // caught by the package it patches.
+        let ws = pinned_workspace();
+        let rev = format!("rev = \"{PINNED}\"");
+        ws.write(
+            "Cargo.toml",
+            &format!(
+                "{}\n[patch.\"https://github.com/base/node-reth\"]\n\
+                 base-common-precompiles = {{ path = \"vendor/p\" }}\n\
+                 unrelated = {{ path = \"vendor/u\" }}\n",
+                root_manifest(&rev)
+            ),
+        );
+        assert_eq!(
+            drift_of(check_resolved(ws.root(), &pinned_metadata(ws.root()))),
+            [Drift::Patch {
+                file: String::from("Cargo.toml"),
+                key: String::from(
+                    "patch.\"https://github.com/base/node-reth\".base-common-precompiles"
+                ),
+            }]
+        );
+    }
+
+    #[test]
+    fn base_rev_follows_cargo_config_includes() {
+        // Review route (d): `include` in a tracked config pulled in a canonical `[patch]` that
+        // the config scan never read.
+        let ws = pinned_workspace();
+        ws.write(".cargo/config.toml", "include = [\"extra.toml\"]\n");
+        ws.write(
+            ".cargo/extra.toml",
+            "include = [{ path = \"nested/more.toml\" }, { path = \"absent.toml\", optional = true }]\n",
+        );
+        ws.write(
+            ".cargo/nested/more.toml",
+            "include = [\"../extra.toml\"]\n\
+             [patch.\"https://github.com/base/base\"]\n\
+             base-common-precompiles = { path = \"vendor/p\" }\n",
+        );
+        assert_eq!(
+            drift_of(check_workspace(ws.root())),
+            [Drift::Patch {
+                file: String::from(".cargo/nested/more.toml"),
+                key: String::from("patch.\"https://github.com/base/base\""),
+            }],
+            "nested includes resolve against the including file, and a cycle ends"
+        );
+
+        ws.write(".cargo/config.toml", "include = [\"missing.toml\"]\n");
+        assert!(
+            matches!(check_workspace(ws.root()), Err(BaseRevError::Read { path, .. }) if path == ".cargo/missing.toml"),
+            "a required include that is missing fails, as it does in Cargo"
+        );
+        for include in [
+            "include = \"extra.toml\"",
+            "include = [1]",
+            "include = [{ optional = true }]",
+            "include = [{ path = \"extra.toml\", optional = \"yes\" }]",
+        ] {
+            ws.write(".cargo/config.toml", &format!("{include}\n"));
+            assert!(
+                matches!(
+                    check_workspace(ws.root()),
+                    Err(BaseRevError::Include { .. })
+                ),
+                "{include}: an include the check cannot follow is refused"
+            );
+        }
+    }
+
+    #[test]
+    fn base_rev_binds_a_github_alias_by_name() {
+        // Review route (e): `base/node-reth` is GitHub's alias of base/base. Taking
+        // base-common-evm from it at the pre-Denim commit passed ("1 base/base dependencies").
+        let alias = "https://github.com/base/node-reth";
+        let old = "5034ef80bc90261ff6c4841fdf4baed34283abad";
+        let ws = pinned_workspace();
+        let rev = format!("rev = \"{PINNED}\"");
+        ws.write(
+            "Cargo.toml",
+            &root_manifest(&rev).replace(
+                &format!("base-common-evm = {{ git = \"https://github.com/base/base\", {rev}"),
+                &format!("base-common-evm = {{ git = \"{alias}\", rev = \"{old}\""),
+            ),
+        );
+        let alias_source = format!("git+{alias}?rev={old}#{old}");
+        ws.write(
+            "Cargo.lock",
+            &lockfile(PINNED).replace(
+                &format!("git+https://github.com/base/base?rev={PINNED}#{PINNED}\"\n\n[[package]]\nname = \"revm\""),
+                &format!("{alias_source}\"\n\n[[package]]\nname = \"revm\""),
+            ),
+        );
+        let alias_manifest = format!(
+            "{CARGO_HOME}/git/checkouts/node-reth-2c980db029fb3372/5034ef8/crates/common/evm/Cargo.toml"
+        );
+        let meta = metadata(ws.root(), &alias_source, &alias_manifest, Vec::new());
+        assert_eq!(
+            drift_of(check_resolved(ws.root(), &meta)),
+            [
+                Drift::Substitute {
+                    manifest: String::from("Cargo.toml"),
+                    key: String::from("workspace.dependencies.base-common-evm"),
+                    found: format!("git `{alias}`"),
+                },
+                Drift::LockedSubstitute {
+                    package: String::from("base-common-evm 0.0.0"),
+                    source: alias_source.clone(),
+                },
+                substituted("base-common-evm 0.0.0", &alias_source, &alias_manifest),
+                edge("base_common_evm", "evm-id"),
+            ]
+        );
+    }
+
+    #[test]
+    fn base_rev_binds_a_renamed_fork_by_its_crate_name() {
+        // A fork renamed into place keeps the crate name the code imports while its package
+        // name is not one of the tree's; the member edge shows it.
+        let ws = pinned_workspace();
+        let rev = format!("rev = \"{PINNED}\"");
+        let fork = "https://github.com/someone/fork";
+        ws.write(
+            "Cargo.toml",
+            &root_manifest(&rev).replace(
+                &format!("base-common-evm = {{ git = \"https://github.com/base/base\", {rev}"),
+                &format!("base-common-evm = {{ package = \"evm-fork\", git = \"{fork}\", rev = \"{OTHER}\""),
+            ),
+        );
+        ws.write(
+            "Cargo.lock",
+            &lockfile(PINNED).replace(
+                &format!("name = \"base-common-evm\"\nversion = \"0.0.0\"\nsource = \"git+https://github.com/base/base?rev={PINNED}#{PINNED}\""),
+                &format!("name = \"evm-fork\"\nversion = \"0.0.0\"\nsource = \"git+{fork}?rev={OTHER}#{OTHER}\""),
+            ),
+        );
+        let fork_source = format!("git+{fork}?rev={OTHER}#{OTHER}");
+        let fork_package = package(
+            "evm-fork-id",
+            "evm-fork",
+            Some(&fork_source),
+            "/cargo-home/git/checkouts/fork-0123456789abcdef/2222222/Cargo.toml",
+            &[],
+        );
+        let sim_edges: &[(&str, &str)] = &[
+            ("base_common_evm", "evm-fork-id"),
+            ("base_common_chains", "chains-id"),
+        ];
+        let meta = graph_metadata(
+            &[(sim_member(ws.root()), sim_edges)],
+            &[pinned_chains(), fork_package],
+        );
+        assert_eq!(
+            drift_of(check_resolved(ws.root(), &meta)),
+            [
+                Drift::Substitute {
+                    manifest: String::from("Cargo.toml"),
+                    key: String::from("workspace.dependencies.base-common-evm"),
+                    found: format!("git `{fork}` as package `evm-fork`"),
+                },
+                edge("base_common_evm", "evm-fork-id"),
+            ]
+        );
+    }
+
+    #[test]
+    fn base_rev_requires_the_exact_pinned_source_in_the_lock() {
+        // A `.git` spelling resolves the same commit but is another source id for Cargo.
+        let ws = pinned_workspace();
+        let spelled = format!("git+https://github.com/base/base.git?rev={PINNED}#{PINNED}");
+        ws.write(
+            "Cargo.lock",
+            &lockfile(PINNED).replacen(
+                &format!("git+https://github.com/base/base?rev={PINNED}#{PINNED}"),
+                &spelled,
+                1,
+            ),
+        );
+        assert_eq!(
+            drift_of(check_resolved(ws.root(), &pinned_metadata(ws.root()))),
+            [Drift::LockedSubstitute {
+                package: String::from("base-common-chains 0.0.0"),
+                source: spelled,
+            }]
+        );
+    }
+
+    #[test]
+    fn base_rev_requires_a_clean_checkout_at_the_commit() {
+        let ws = pinned_workspace();
+        let checkout = Checkout {
+            head: Some(String::from(OTHER)),
+            dirty: vec![String::from(" M crates/common/evm/src/lib.rs")],
+            ..clean_checkout()
+        };
+        let graph = Graph {
+            resolved: resolved(&pinned_metadata(ws.root())),
+            checkout: Ok(checkout),
+        };
+        let root = checkout_dir(&PINNED[..7]);
+        assert_eq!(
+            drift_of(check_graph(ws.root(), &graph)),
+            [
+                Drift::Checkout {
+                    reason: format!("{root} is at {OTHER}, not at the commit"),
+                },
+                Drift::Checkout {
+                    reason: format!(
+                        "{root} differs from the commit: ` M crates/common/evm/src/lib.rs`"
+                    ),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn base_rev_locates_exactly_one_checkout_of_the_pinned_packages() {
+        let ws = pinned_workspace();
+        let commit = CommitId(PINNED);
+        let located = locate_checkout(&resolved(&pinned_metadata(ws.root())), commit);
+        assert_eq!(located, Ok(PathBuf::from(checkout_dir(&PINNED[..7]))));
+
+        // A full swap leaves no package with the pinned source: nothing to bind names to.
+        let swapped = metadata(
+            ws.root(),
+            &resolved_source(OTHER, OTHER),
+            &checkout_manifest(&OTHER[..7], "common/evm"),
+            Vec::new(),
+        );
+        let swapped = serde_json::from_str::<Json>(&swapped.to_string().replace(
+            &resolved_source(PINNED, PINNED),
+            &resolved_source(OTHER, OTHER),
+        ))
+        .expect("fixture JSON");
+        assert!(
+            matches!(
+                locate_checkout(&resolved(&swapped), commit),
+                Err(Drift::Checkout { .. })
+            ),
+            "no pinned package, no checkout"
+        );
+
+        // Two checkout directories of the commit (one planted): ambiguous.
+        let planted = metadata(
+            ws.root(),
+            &resolved_source(PINNED, PINNED),
+            &format!(
+                "{CARGO_HOME}/git/checkouts/base-0000000000000000/{}/crates/common/evm/Cargo.toml",
+                &PINNED[..7]
+            ),
+            Vec::new(),
+        );
+        assert!(
+            matches!(locate_checkout(&resolved(&planted), commit), Err(Drift::Checkout { reason }) if reason.contains("more than one checkout")),
+            "two checkouts are refused"
+        );
+        let graph = Graph {
+            resolved: resolved(&planted),
+            checkout: locate_checkout(&resolved(&planted), commit).map(|_| clean_checkout()),
+        };
+        assert!(
+            drift_of(check_graph(ws.root(), &graph))
+                .iter()
+                .any(|drift| matches!(drift, Drift::Checkout { .. })),
+            "the check fails when the checkout cannot be located"
+        );
+    }
+
+    #[test]
+    fn base_rev_reads_the_package_names_of_a_tree() {
+        let tree = Scratch::new("base-rev-names");
+        tree.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+        tree.write(
+            "crates/common/evm/Cargo.toml",
+            "[package]\nname = \"base-common-evm\"\nversion.workspace = true\n",
+        );
+        tree.write(
+            "crates/common/chains/Cargo.toml",
+            "[package]\nname = \"base-common-chains\"\n",
+        );
+        tree.write("crates/broken/Cargo.toml", "[package\nname = ");
+        tree.write(
+            ".git/modules/x/Cargo.toml",
+            "[package]\nname = \"hidden\"\n",
+        );
+        let names = package_names(tree.root()).expect("walk the tree");
+        assert_eq!(
+            names,
+            BTreeSet::from([
+                String::from("base-common-chains"),
+                String::from("base-common-evm")
+            ])
+        );
+    }
+
+    #[test]
     fn base_rev_locates_cargo_s_checkout_of_the_commit() {
         let commit = CommitId(PINNED);
         let home = Path::new(CARGO_HOME);
@@ -1798,6 +3069,10 @@ mod tests {
             checkout_manifest(&OTHER[..7], "common/evm"),
             format!(
                 "{CARGO_HOME}/git/checkouts/basex/{}/Cargo.toml",
+                &PINNED[..7]
+            ),
+            format!(
+                "{CARGO_HOME}/git/checkouts/base-anvil-802e34d283bf5a58/{}/Cargo.toml",
                 &PINNED[..7]
             ),
             format!(
@@ -1829,7 +3104,7 @@ mod tests {
                 "{expected} is in scope: {configs:?}"
             );
         }
-        let distinct: std::collections::BTreeSet<_> = configs.iter().collect();
+        let distinct: BTreeSet<_> = configs.iter().collect();
         assert_eq!(distinct.len(), configs.len(), "no config is read twice");
     }
 
@@ -1841,8 +3116,8 @@ mod tests {
         assert!(summary.is_ok(), "check-base-rev failed: {summary:?}");
         let summary = summary.unwrap_or_default();
         assert!(
-            summary.contains("Cargo builds"),
-            "the workspace check runs cargo metadata: {summary}"
+            summary.contains("Cargo builds") && summary.contains("checkout's"),
+            "the workspace check runs cargo metadata and binds names: {summary}"
         );
     }
 }
