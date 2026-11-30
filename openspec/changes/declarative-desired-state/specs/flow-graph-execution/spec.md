@@ -437,7 +437,7 @@ The swap batch's gas SHALL be charged as `⌈swap_batch_gas / n_due⌉` to each 
 - **THEN** those two are due, each charged half of the batch, and the plan is the same whatever order the stakes are listed in
 
 ### Requirement: Only harvests that can run share the batch
-A source's harvest SHALL run only when the diff has no blocked entry for that source other than `E6103`, and only such a source SHALL be a candidate for the swap-batch share; the plan SHALL pass the blocked sources, with their codes, to the policy step. A due harvest that an atomic holder's preview, resolution, binding or simulation removes SHALL be added to them, with any projected proceeds of it discarded, and the decision SHALL re-run without it.
+A source's harvest SHALL run only when the diff has no blocked entry for that source other than `E6103`, and only such a source SHALL be a candidate for the swap-batch share; the plan SHALL pass the blocked sources, with their codes, to the policy step. A due harvest that an atomic holder's preview, resolution, binding or simulation removes SHALL be added to them, and the decision SHALL re-run without it; each decision SHALL spend a projected proceed only for a source due in it.
 
 #### Scenario: Blocked harvest is not a candidate
 - **WHEN** two stakes each have a principal of 0, rewards worth 40 and a harvest cost of 1, the swap batch costs 2, the fee-drag limit is 5 %, and one stake's harvest is blocked because an operator is approved on it (`E6113`)
@@ -445,7 +445,7 @@ A source's harvest SHALL run only when the diff has no blocked entry for that so
 
 #### Scenario: Safe preview blocks a due harvest
 - **WHEN** two stakes on a Safe each have a principal of 0, rewards worth 40 and a harvest cost of 1, the swap batch costs 2, the fee-drag limit is 5 %, both are due at a cost of 2, and the preview cannot simulate one stake's claim
-- **THEN** that harvest is blocked with the preview's code and its projected proceeds are discarded, the other stake is re-tested alone at a cost of 3 and is not due, and the plan holds no harvest
+- **THEN** that harvest is blocked with the preview's code and its projected proceeds are discarded, the other stake is re-tested alone at a cost of 3 and is not due, the plan holds no harvest, and no bucket spends either stake's projected proceeds
 
 ### Requirement: Policy rounds open only on harvests
 A policy round SHALL be opened per policy and chain, only by a due harvest of a source on that chain or by Spendable harvest earmarks of the policy on that chain; residual earmarks (swap surplus, the excess over projected proceeds) and dust SHALL be spent only in an opened round and otherwise carry without an executable.
@@ -651,14 +651,14 @@ Swap output above the enforced minimum SHALL be earmarked from the receipt as a 
 - **THEN** the 3 AERO become a residual earmark locked to the same stake, and the next plan has no executable for it until the stake's next harvest round
 
 ### Requirement: Swap surplus is measured per receipt and token
-Swap surplus SHALL be measured per receipt and output token, from the token's transfers to the holder whose sender is a swap's venue or one of its pools and that no harvest rule books, less the enforced minimums of every bucket that swapped into that token. When another non-swap, non-harvest step of the same batch yields the output token, no surplus of that token SHALL be booked.
+Swap surplus SHALL be measured per receipt and output token, from the token's transfers to the holder whose sender is a swap's venue or one of its pools and that no harvest rule books, less the enforced minimums of every bucket that swapped into that token. When a step of the same executable that is neither a bucket's swap nor a harvest yields the output token, no surplus of that token SHALL be booked (requirement "Surplus is booked only from attributed swaps").
 
 #### Scenario: Two buckets share one output token
 - **WHEN** a Safe batch claims 5 AERO from a reward manager and swaps two stakes' buckets, with enforced minimums of 60 and 40 AERO, in one router call that delivers 110 AERO
 - **THEN** the claim's 5 AERO is not counted, the 10 AERO of surplus is split 6 and 4, and each part is a residual earmark of its stake with its own key
 
 ### Requirement: Surplus is booked only from attributed swaps
-Surplus of a token SHALL be booked from a receipt only when every step of its executable that can deliver that token to the holder is a bucket's swap or a harvest. When a funding swap, or any other step whose inflow the plan does not attribute to a bucket, delivers it, no surplus of that token SHALL be booked from that receipt.
+Surplus of a token SHALL be booked from a receipt only when every step of its executable that can deliver that token to the holder is a bucket's swap or a harvest. When a funding swap, or any other step that is neither a bucket's swap nor a harvest, delivers it, no surplus of that token SHALL be booked from that receipt.
 
 #### Scenario: Funding swap beside a bucket swap
 - **WHEN** one router call swaps a bucket into AERO with an enforced minimum of 100 AERO and, for a stake the plan creates, swaps USDC into 50 AERO outside any bucket, and the call delivers 150 AERO
