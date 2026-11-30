@@ -592,6 +592,29 @@ pub(crate) fn sightings(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
     found
 }
 
+/// Every held-out address a browser shows on the HTML page `html`, read as
+/// [`crate::html_text::page_text`] reads it: in the page's rendered text, where pieces join across
+/// tags of any length, comments and unrendered elements and every character reference is decoded,
+/// and in each attribute value, unrendered element and CDATA section on its own; at the page's
+/// lines. This is on top of [`sightings`] of the page's bytes, which a scan keeps.
+pub(crate) fn page_sightings(html: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
+    let page = crate::html_text::page_text(html);
+    let mut found = sightings(&page.visible, held_out);
+    for (line, text) in &page.apart {
+        found.extend(
+            sightings(text, held_out)
+                .into_iter()
+                .map(|sighting| Sighting {
+                    line: line.saturating_add(sighting.line).saturating_sub(1),
+                    id: sighting.id,
+                }),
+        );
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
 /// Held-out addresses inside one hex run: a standalone token or any 40-digit window of a longer run.
 fn run_sightings(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
     let mut found = Vec::new();

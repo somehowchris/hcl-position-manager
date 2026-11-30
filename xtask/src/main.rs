@@ -24,6 +24,7 @@ mod alloc_budget;
 mod docs;
 mod emit_ui_fixtures;
 mod heldout;
+mod html_text;
 mod no_dyn;
 mod pin_protocols;
 #[cfg(test)]
