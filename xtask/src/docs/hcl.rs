@@ -473,10 +473,12 @@ fn builtin_summary(spec: &BuiltinSpec) -> String {
         )
 }
 
-/// Longest signature kept on one line. Measured on `/reference/hcl/builtins`: 80 characters of
-/// 13px mono fit the code block at every width from 700px up (an 83- and an 85-character
-/// signature overflowed at 768 and 1100). Phones scroll long one-line signatures inside the block.
-const MAX_SIGNATURE_LINE: usize = 80;
+/// Longest signature kept on one line: what a 320px phone shows of a code block, measured on
+/// `/reference/hcl/builtins` (13px mono at 7.88px per character, after Vocs' 17px line padding on
+/// each side). So no signature scrolls on a phone and hides its return type, every builtin with
+/// several parameters reads the same way, one parameter per line, and the longest line of any
+/// block today (`) -> Uint256 | Quantity<AssetId>`) has 32 characters.
+const MAX_SIGNATURE_LINE: usize = 36;
 
 /// The bracket that closes `open`.
 const fn closing_bracket(open: char) -> char {
@@ -1091,6 +1093,21 @@ mod tests {
             ),
             "one character more wraps"
         );
+    }
+
+    #[test]
+    fn every_builtin_signature_fits_a_phone_line() {
+        for spec in BUILTIN_SPECS {
+            let block = signature_block(spec.signature, spec.return_type)
+                .expect("builtin signatures are balanced");
+            for line in block.lines().filter(|line| !line.starts_with("```")) {
+                assert!(
+                    line.chars().count() <= MAX_SIGNATURE_LINE,
+                    "`{}`: `{line}` is longer than a phone shows",
+                    spec.name
+                );
+            }
+        }
     }
 
     #[test]
