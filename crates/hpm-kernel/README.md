@@ -14,7 +14,7 @@ Pure, `#![no_std]`, zero-dependency financial verification kernels forming the f
 | A | `fixed_point`, `risk_guards` | Checked `mul_div`, basis points, drain, slippage and health guards |
 | B | `allocation_and_rewrites` | Claim attribution, pro-rata allocation, tree NAV, netting and rewrite witnesses |
 | C | `schedule_and_approval` | DAG order certificates and approval gating |
-| D | `policy_math` | Desired-state policy math: exact splits and allocation checks |
+| D | `policy_math` | Desired-state policy math: exact splits, allocation checks and tolerance bands |
 
 ## Quick Example
 
@@ -36,14 +36,25 @@ assert_eq!(inefficiency_gap_bps_u128(100_000, 99_500).unwrap(), 50);
 
 ## Kernel D Example
 
-Shares become exact amounts (floors, remainder to the last entry), which are validated before they are bound:
+Shares become exact amounts (floors, remainder to the last entry), which are validated before they are bound; tolerance bands compare exact cross products:
 
 ```rust
-use hpm_kernel::{ExactAllocationCheck, check_exact_allocation, split_exact_u128};
+use hpm_kernel::{
+    ExactAllocationCheck, check_exact_allocation, deviation_exceeds, share_within_tolerance,
+    split_exact_u128,
+};
 
 let mut amounts = [0u128; 3];
 split_exact_u128(1_000, &[1, 1, 1], &mut amounts).unwrap();
 assert_eq!(amounts, [333, 333, 334]);
 assert_eq!(check_exact_allocation(1_000, &amounts, 20), ExactAllocationCheck::Exact);
 assert_eq!(check_exact_allocation(1_000, &[999], 20), ExactAllocationCheck::SumMismatch);
+
+// 334 of 1_000 is 3_340 bps: within 1 bp of 3_339 bps, outside 0 bp.
+assert!(share_within_tolerance(334, 1_000, 3_339, 1).unwrap());
+assert!(!share_within_tolerance(334, 1_000, 3_339, 0).unwrap());
+
+// 1_011 against a target of 1_000 with a 1 % band and a minimum change of 5.
+assert!(deviation_exceeds(1_011, 1_000, 100, 5).unwrap());
+assert!(!deviation_exceeds(1_010, 1_000, 100, 5).unwrap());
 ```

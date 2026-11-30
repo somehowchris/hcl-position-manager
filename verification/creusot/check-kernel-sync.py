@@ -72,6 +72,8 @@ EXPECTED_PUBLIC_FUNCTIONS: dict[str, tuple[str, str]] = {
     # Kernel D (policy_math)
     "split_exact_u128": ("policy_math.rs", "kernel_d_policy_math.rs"),
     "check_exact_allocation": ("policy_math.rs", "kernel_d_policy_math.rs"),
+    "deviation_exceeds": ("policy_math.rs", "kernel_d_policy_math.rs"),
+    "share_within_tolerance": ("policy_math.rs", "kernel_d_policy_math.rs"),
 }
 
 EXPECTED_INTERNAL_FUNCTIONS: dict[str, tuple[str, str]] = {
@@ -82,6 +84,7 @@ EXPECTED_INTERNAL_FUNCTIONS: dict[str, tuple[str, str]] = {
     "ge_u256_pair": ("risk_guards.rs", "kernel_a_fixed_point_guards.rs"),
     "checked_sum_u128": ("allocation_and_rewrites.rs", "kernel_b_allocation_nav.rs"),
     "contains_zero_u128": ("policy_math.rs", "kernel_d_policy_math.rs"),
+    "le_u256_pair": ("policy_math.rs", "kernel_d_policy_math.rs"),
 }
 
 # The slice-iterating functions where production uses `for` and Creusot uses indexed `while`.
@@ -874,6 +877,40 @@ def run_mutation_self_test() -> int:
                 "check_exact_allocation",
                 "Err(KernelMathError::Overflow) => ExactAllocationCheck::Overflow",
                 "Err(KernelMathError::Overflow) => ExactAllocationCheck::Exact",
+            ),
+        ),
+        (
+            "le_u256_pair_strict_low_limb",
+            "le_u256_pair",
+            prod["le_u256_pair"].body,
+            mutate("le_u256_pair", "a.1 <= b.1", "a.1 < b.1"),
+        ),
+        (
+            "deviation_min_change_inclusive",
+            "deviation_exceeds",
+            prod["deviation_exceeds"].body,
+            mutate("deviation_exceeds", "change < min_change", "change <= min_change"),
+        ),
+        (
+            "deviation_band_inverted",
+            "deviation_exceeds",
+            prod["deviation_exceeds"].body,
+            mutate("deviation_exceeds", "Ok(!le_u256_pair(", "Ok(le_u256_pair("),
+        ),
+        (
+            "share_band_lower_edge_wraps",
+            "share_within_tolerance",
+            prod["share_within_tolerance"].body,
+            mutate("share_within_tolerance", "saturating_sub(tolerance_bps)", "wrapping_sub(tolerance_bps)"),
+        ),
+        (
+            "share_band_drops_upper_edge",
+            "share_within_tolerance",
+            prod["share_within_tolerance"].body,
+            mutate(
+                "share_within_tolerance",
+                "le_u256_pair(lower, scaled_amount) && le_u256_pair(scaled_amount, upper)",
+                "le_u256_pair(lower, scaled_amount)",
             ),
         ),
     ]

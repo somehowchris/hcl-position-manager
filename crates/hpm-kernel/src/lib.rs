@@ -12,8 +12,8 @@
 //!   position tree NAV aggregation, opposing-flow netting, and rewrite-witness validation.
 //! - [`schedule_and_approval`]: DAG topological acyclicity verification and `ExecutionId` +
 //!   receipt-availability approval gating.
-//! - [`policy_math`] (Kernel D): exact splits of positive weights and validation of explicit
-//!   allocations for desired-state policies.
+//! - [`policy_math`] (Kernel D): exact splits of positive weights, validation of explicit
+//!   allocations, and exact tolerance bands for desired-state diffs and policies.
 
 #![no_std]
 #![doc = include_str!("../README.md")]
@@ -49,4 +49,7 @@ pub use schedule_and_approval::{
     verify_topo_order,
 };
 
-pub use policy_math::{ExactAllocationCheck, check_exact_allocation, split_exact_u128};
+pub use policy_math::{
+    ExactAllocationCheck, check_exact_allocation, deviation_exceeds, share_within_tolerance,
+    split_exact_u128,
+};
