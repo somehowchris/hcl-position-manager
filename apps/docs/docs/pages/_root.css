@@ -92,6 +92,14 @@
   padding: 0;
 }
 
+/*
+ * External top-nav links (Rustdoc, llms.txt) end in an arrow that Vocs draws at 60% of the
+ * secondary ink, under 3:1 on the light canvas. The muted ink keeps it quieter than the label.
+ */
+a[data-v-active][target='_blank'] > svg {
+  color: var(--vocs-text-color-muted);
+}
+
 /* 3. Prose ---------------------------------------------------------------------------------- */
 
 /* Sections are separated by space (Vocs keeps its mt-10 gap), not by a hairline. */
@@ -249,6 +257,15 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
       margin-top: 0.25rem;
     }
 
+    /* The key reads as the record's title; a literal between key and note as an attribute. */
+    & td:first-child > code {
+      font-weight: 600;
+    }
+
+    & td:not(:first-child, :last-child) > code:only-child {
+      color: var(--vocs-text-color-secondary);
+    }
+
     & td:empty {
       display: none;
     }
@@ -299,6 +316,28 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
   font-size: 0.875rem;
   line-height: 1.6;
   color: var(--vocs-text-color-secondary);
+}
+
+/* "View as Markdown" in the outline (docs/pages/_slots.tsx), inked and sized like the outline. */
+.hpm-outline-link {
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  color: var(--vocs-text-color-secondary);
+  text-decoration: none;
+  transition: color 100ms;
+}
+
+.hpm-outline-link:hover {
+  color: var(--vocs-text-color-heading);
+}
+
+/*
+ * Vocs dims synthesized values in OpenAPI response samples to 45% opacity, below 4.5:1 in both
+ * schemes. They keep full ink and still read as placeholders through italics.
+ */
+[data-v-openapi-sample] [data-v-openapi-placeholder] {
+  opacity: 1;
+  font-style: italic;
 }
 
 /* 7. Landing: an open hero and a hairline-separated directory ------------------------------- */

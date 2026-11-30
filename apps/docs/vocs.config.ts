@@ -99,14 +99,20 @@ export default defineConfig({
   // github-light colours below 4.5:1 on the bone code block are replaced: the keyword red by
   // GitHub's darker red (the approved look), the comment grey, orange and green by Glacier
   // Ledger inks. The orange and green are unused today and replaced so new samples stay AA.
+  // github-dark-dimmed's comment grey becomes the muted ink, which stays AA on a highlighted
+  // line too. The themes are Vocs' defaults, pinned so the replacement keys always match them.
   codeHighlight: {
     shellPrompt: { promptChars: ['$'] },
+    themes: { light: 'github-light', dark: 'github-dark-dimmed' },
     colorReplacements: {
       'github-light': {
         '#d73a49': '#b31d28',
         '#6a737d': 'var(--gl-ink-3)',
         '#e36209': 'var(--gl-ember-ink)',
         '#22863a': 'var(--gl-lagoon-ink)',
+      },
+      'github-dark-dimmed': {
+        '#768390': 'var(--gl-ink-3)',
       },
     },
   },
