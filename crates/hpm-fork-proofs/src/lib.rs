@@ -13,6 +13,10 @@
 //! - ZERO `alloy-signer-local` imports (all transaction signing delegates strictly to `hpm-exec`).
 //! - Real ECDSA-signed EIP-1559 funding transfers, contract deployments, competing transactions, and
 //!   `ExecutionId`-gated `DeFi` settlement bundles executed against live ephemeral `anvil` nodes.
+//! - Every request reaches the node the harness started, and only it ([`NodeLink`]), with a
+//!   method of the closed [`NodeMethod`] set; every chain write takes its turn at one gate
+//!   ([`writes`]) and stays unsettled until its receipt is seen. The threat model above says what
+//!   this holds against, and what it does not.
 
 #![deny(clippy::arithmetic_side_effects)]
 
