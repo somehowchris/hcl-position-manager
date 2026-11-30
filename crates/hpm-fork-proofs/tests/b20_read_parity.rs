@@ -5,32 +5,44 @@
 //! Makina's yNVDAc machine, a B20 precompile token, through its own RPC fork database
 //! ([`ErpcForkDb`]) and its own Base EVM stack. The return bytes of `balanceOf` (the machine and
 //! its redeemer), `totalSupply` and `decimals` must equal `eth_call` at the same block, both on
-//! the chain itself (`HPM_BASE_FORK_URL`) and on the local `base-anvil` fork the simulator reads
-//! state through.
+//! the chain itself and on the local `base-anvil` fork the simulator reads state through.
+//!
+//! The chain itself is read through eRPC (`ADR-001`): an [`ErpcClient`] on `HPM_ERPC_URL`
+//! (default `http://127.0.0.1:4000`, the `infra/erpc` stack, whose archive upstreams serve the
+//! pinned block), held to the endpoint policy every `hpm` read is held to, and independent of the
+//! fork node. The fork node forks from `HPM_BASE_FORK_URL`.
+//!
+//! Only the pinned base-anvil build runs: a private copy of its `anvil` whose SHA-256 equals the
+//! digest pinned for this platform and which reports the pinned version and commit, whichever
+//! directory it came from (a minimal copy of PR-05's harness qualification, design §11.1, which
+//! replaces it).
 //!
 //! Nothing is signed or sent: the reads run from a caller that holds no key, at a zero base fee,
 //! so no account is funded and no cheat is used (`ADR-003`).
 //!
-//! Environment: `HPM_BASE_FORK_URL` (archive-capable; default `https://mainnet.base.org`, never
+//! Environment: `HPM_ERPC_URL` (a loopback or cluster eRPC with an archive-capable Base
+//! upstream), `HPM_BASE_FORK_URL` (archive-capable; default `https://mainnet.base.org`, never
 //! publicnode) and the pinned `base-anvil` build from `scripts/base-anvil/install.sh`
-//! (`BASE_ANVIL_BIN_DIR`, else `${BASE_ANVIL_HOME:-$HOME/.local/share/hpm/base-anvil}/<VERSION>`,
-//! with `VERSION` read from that script at run time).
+//! (`BASE_ANVIL_BIN_DIR`, else `${BASE_ANVIL_HOME:-$HOME/.local/share/hpm/base-anvil}/v1.5.1`).
 
 #![expect(
     clippy::expect_used,
-    reason = "a live fork proof asserts its setup invariants loudly"
+    clippy::panic,
+    reason = "a live fork proof asserts its setup invariants loudly, with the refusal in the message"
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions, Permissions};
+use std::io;
 use std::net::TcpListener;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::{Address, B256, Bytes, U256, address, keccak256};
-use alloy_rpc_client::RpcClient;
+use alloy_primitives::{Address, B256, Bytes, U256, address, b256, keccak256};
 use alloy_sol_types::{SolCall, sol};
 use base_common_evm::BaseUpgrade;
 use hpm_domain::{
@@ -40,14 +52,14 @@ use hpm_domain::{
 use hpm_execution_ir::{LoweredBundle, LoweredPayload, RawCallTx, SealedTxEnvelope};
 use hpm_fork_proofs::zero_l1_fee_base_config;
 use hpm_rpc::{
-    ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, SnapshotHeader,
-    build_strict_erpc_http_client,
+    DEFAULT_ERPC_BASE_URL, ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode,
+    RpcError, SnapshotHeader,
 };
 use hpm_sim::{
     BaseL1FeeConfig, ChainSimulator, ErpcForkDb, PostConditionEnforcement, RegistryEnforcement,
     SimBackendDb, SimulationBlockMode, SimulationRequest, Simulator,
 };
-use serde::Deserialize;
+use tempfile::TempDir;
 use url::Url;
 
 /// The Base block every pin of the design was read at (design Appendix A).
@@ -60,7 +72,9 @@ const YNVDAC_REDEEMER: Address = address!("0x4026E6fBaB698F338046ef86007aE5936aD
 const NVDAC: Address = address!("0xb20000000000000000000078ee7ce2fE4908108C");
 
 const DEFAULT_BASE_FORK_URL: &str = "https://mainnet.base.org";
-/// The script that installs base-anvil; its `VERSION=` line names the build to launch.
+/// Names the eRPC gateway the upstream reads go through (as the `hpm` CLI does).
+const ERPC_URL_ENV: &str = "HPM_ERPC_URL";
+/// The script that installs base-anvil; a unit test holds the pins below to it.
 const BASE_ANVIL_INSTALL_SCRIPT: &str = "scripts/base-anvil/install.sh";
 const NODE_STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 const READ_GAS_LIMIT: u64 = 1_000_000;
@@ -116,40 +130,219 @@ fn read_caller() -> Address {
     Address::from_word(keccak256("hpm.fork-proofs.b20_read_parity.caller"))
 }
 
-// ------------------------------------------------------------------ local base-anvil fork node
+// ------------------------------------------------------------------ the pinned base-anvil build
+//
+// A minimal copy of PR-05's node qualification (`hpm-fork-proofs` `pins.rs`, design §11.1), with
+// its constants. PR-05 moves the proof onto the harness, which qualifies every node it launches;
+// this block is then deleted.
 
-/// The base-anvil release the install script pins (its one `VERSION=` line), read at run time so
-/// a re-pin of the script never leaves this proof launching an older build.
-fn base_anvil_version() -> String {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(BASE_ANVIL_INSTALL_SCRIPT);
-    let text = std::fs::read_to_string(&script).expect("read scripts/base-anvil/install.sh");
-    let mut versions = text
-        .lines()
-        .filter_map(|line| line.strip_prefix("VERSION="))
-        .filter_map(|value| value.split_whitespace().next());
-    let version = versions.next().expect("install.sh assigns VERSION");
-    assert!(
-        versions.next().is_none(),
-        "install.sh assigns VERSION exactly once"
-    );
-    version.to_owned()
+/// The base-anvil release `install.sh` pins (`VERSION`), also its install subdirectory.
+const BASE_ANVIL_RELEASE: &str = "v1.5.1";
+/// The version the pinned `anvil --version` reports.
+const BASE_ANVIL_VERSION: &str = "1.6.0-v1.5.1";
+/// The source commit the pinned `anvil --version` reports (`install.sh`'s `SOURCE_COMMIT`).
+const BASE_ANVIL_COMMIT: &str = "571865d16650580623d69a1eba4840badbaa1843";
+
+/// One platform's pinned build: `std::env::consts` OS and arch, `install.sh`'s `uname` key, the
+/// release archive's SHA-256 (`install.sh`'s `SHA`) and the SHA-256 of the `anvil` in it.
+struct PlatformDigest {
+    os: &'static str,
+    arch: &'static str,
+    uname: &'static str,
+    archive_sha256: B256,
+    anvil_sha256: B256,
 }
 
-fn base_anvil_bin() -> PathBuf {
-    if let Some(dir) = std::env::var_os("BASE_ANVIL_BIN_DIR") {
-        return PathBuf::from(dir).join("anvil");
+/// base-anvil v1.5.1's `anvil` per platform, as PR-05 pins it (derived 2026-11-30 from the four
+/// release archives `install.sh` pins).
+const BASE_ANVIL_DIGESTS: [PlatformDigest; 4] = [
+    PlatformDigest {
+        os: "linux",
+        arch: "x86_64",
+        uname: "Linux-x86_64",
+        archive_sha256: b256!("0x9fc087a687e48ec626bcac9d86e67737f7cf095d11bd2033227fe4ccbdcb14ff"),
+        anvil_sha256: b256!("0xd62576b709edf9a605b8d0d68707f1454c20f1e1c451db312951138ae46f05b8"),
+    },
+    PlatformDigest {
+        os: "linux",
+        arch: "aarch64",
+        uname: "Linux-aarch64",
+        archive_sha256: b256!("0xb8d4e274b7a1a96ac6c6aa1eaff61258da54edc37283e29134d5db3a231d42ab"),
+        anvil_sha256: b256!("0x1a1aab32ec410f0b79c8c639ce69c1587de3b6865aa7db3c93624f0c93ddb819"),
+    },
+    PlatformDigest {
+        os: "macos",
+        arch: "aarch64",
+        uname: "Darwin-arm64",
+        archive_sha256: b256!("0x9078ca5bb8fb877a47cb3164714c87ffd50fe7f852d33319c3c0968215d71853"),
+        anvil_sha256: b256!("0x25456925c3d9d2f960e6f4bbccf46606ae0e3f5b1fc822f5c55c29b2ddd1d352"),
+    },
+    PlatformDigest {
+        os: "macos",
+        arch: "x86_64",
+        uname: "Darwin-x86_64",
+        archive_sha256: b256!("0x5a583064bfbc3a5e72430091b83550d9e4b1fb8b6a1aecdc8230824d99ec726d"),
+        anvil_sha256: b256!("0x56bec5f209a017a92da758bec496c56afd8526d7896726c60b5cdff4ef7cbe78"),
+    },
+];
+
+/// Why a node binary was not run.
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    /// No digest is pinned for this platform.
+    UnpinnedPlatform,
+    /// The installed binary cannot be opened.
+    Unusable(io::ErrorKind),
+    /// The private copy cannot be written or run.
+    Staging(io::ErrorKind),
+    /// Neither `sha256sum` nor `shasum` could hash the copy.
+    NoDigest,
+    /// The copy's SHA-256 differs from the pinned digest.
+    Checksum { expected: B256, found: B256 },
+    /// `anvil --version` failed or printed no version and commit.
+    NoVersionReport,
+    /// The copy reports another build.
+    Build { version: String, commit: String },
+}
+
+/// A checked private copy of the pinned `anvil`; the bytes checked are the bytes that run.
+/// Dropping it removes the copy.
+#[derive(Debug)]
+struct CheckedAnvil {
+    _dir: TempDir,
+    path: PathBuf,
+}
+
+/// The `anvil` digest pinned for the platform this test runs on.
+fn pinned_anvil_digest() -> Result<B256, Refusal> {
+    BASE_ANVIL_DIGESTS
+        .iter()
+        .find(|row| row.os == std::env::consts::OS && row.arch == std::env::consts::ARCH)
+        .map(|row| row.anvil_sha256)
+        .ok_or(Refusal::UnpinnedPlatform)
+}
+
+/// Copies `<bin_dir>/anvil` into a fresh private directory, makes the copy read-only, and admits
+/// it only when its SHA-256 equals `expected` and it reports the pinned version and commit.
+fn qualify_anvil(bin_dir: &Path, expected: B256) -> Result<CheckedAnvil, Refusal> {
+    let mut source = File::open(bin_dir.join("anvil")).map_err(|e| Refusal::Unusable(e.kind()))?;
+    let staging = |e: io::Error| Refusal::Staging(e.kind());
+    let dir = tempfile::Builder::new()
+        .prefix("hpm-b20-anvil-")
+        .tempdir()
+        .map_err(staging)?;
+    let path = dir.path().join("anvil");
+    {
+        let mut copy = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&path)
+            .map_err(staging)?;
+        io::copy(&mut source, &mut copy).map_err(staging)?;
+        copy.sync_all().map_err(staging)?;
     }
-    let home = std::env::var_os("BASE_ANVIL_HOME").map_or_else(
-        || {
-            let user_home = std::env::var_os("HOME").expect("HOME is set");
-            PathBuf::from(user_home).join(".local/share/hpm/base-anvil")
-        },
-        PathBuf::from,
-    );
-    home.join(base_anvil_version()).join("anvil")
+    std::fs::set_permissions(&path, Permissions::from_mode(0o500)).map_err(staging)?;
+    let found = sha256_file(&path)?;
+    if found != expected {
+        return Err(Refusal::Checksum { expected, found });
+    }
+    check_build(&version_report(&path)?)?;
+    Ok(CheckedAnvil { _dir: dir, path })
 }
+
+/// The SHA-256 of `path`, fed to `sha256sum` (else `shasum -a 256`) on standard input.
+fn sha256_file(path: &Path) -> Result<B256, Refusal> {
+    let tools: [(&str, &[&str]); 2] = [("sha256sum", &[]), ("shasum", &["-a", "256"])];
+    for (tool, args) in tools {
+        let file = File::open(path).map_err(|e| Refusal::Unusable(e.kind()))?;
+        match Command::new(tool)
+            .args(args)
+            .stdin(file)
+            .stderr(Stdio::null())
+            .output()
+        {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Ok(out) if out.status.success() => {
+                return std::str::from_utf8(&out.stdout)
+                    .ok()
+                    .and_then(|text| text.split_whitespace().next())
+                    .filter(|hex| hex.len() == 64)
+                    .and_then(|hex| hex.parse().ok())
+                    .ok_or(Refusal::NoDigest);
+            }
+            Ok(_) | Err(_) => return Err(Refusal::NoDigest),
+        }
+    }
+    Err(Refusal::NoDigest)
+}
+
+/// What `binary --version` prints, retrying while a concurrently forked child still holds the
+/// freshly written copy open (`ETXTBSY`).
+fn version_report(binary: &Path) -> Result<String, Refusal> {
+    let mut tries = 0_u32;
+    let out: Output = loop {
+        match Command::new(binary)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                tries = tries.saturating_add(1);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => break other.map_err(|e| Refusal::Staging(e.kind()))?,
+        }
+    };
+    if out.status.success() {
+        String::from_utf8(out.stdout).map_err(|_| Refusal::NoVersionReport)
+    } else {
+        Err(Refusal::NoVersionReport)
+    }
+}
+
+/// Checks an `anvil --version` report (`anvil Version:` and `Commit SHA:` lines) against the pin.
+fn check_build(report: &str) -> Result<(), Refusal> {
+    let field = |label: &str| {
+        report
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(label))
+            .map(str::trim)
+    };
+    let (Some(version), Some(commit)) = (field("anvil Version:"), field("Commit SHA:")) else {
+        return Err(Refusal::NoVersionReport);
+    };
+    if version == BASE_ANVIL_VERSION && commit == BASE_ANVIL_COMMIT {
+        Ok(())
+    } else {
+        Err(Refusal::Build {
+            version: version.to_owned(),
+            commit: commit.to_owned(),
+        })
+    }
+}
+
+/// The directory holding the pinned build: `BASE_ANVIL_BIN_DIR`, else
+/// `${BASE_ANVIL_HOME:-$HOME/.local/share/hpm/base-anvil}/<release>`. Whichever it is, only a
+/// qualified copy of its `anvil` runs.
+fn base_anvil_bin_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("BASE_ANVIL_BIN_DIR").filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var_os("BASE_ANVIL_HOME")
+        .filter(|home| !home.is_empty())
+        .map_or_else(
+            || {
+                let user_home = std::env::var_os("HOME").expect("HOME is set");
+                PathBuf::from(user_home).join(".local/share/hpm/base-anvil")
+            },
+            PathBuf::from,
+        );
+    home.join(BASE_ANVIL_RELEASE)
+}
+
+// ------------------------------------------------------------------ local base-anvil fork node
 
 fn reserve_loopback_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral loopback port");
@@ -163,6 +356,8 @@ fn reserve_loopback_port() -> u16 {
 struct ForkNode {
     child: Child,
     erpc: Arc<ErpcClient>,
+    /// The checked copy the node runs from; kept until the node is gone.
+    _anvil: CheckedAnvil,
 }
 
 impl Drop for ForkNode {
@@ -174,9 +369,18 @@ impl Drop for ForkNode {
 
 impl ForkNode {
     async fn spawn(fork_url: &str) -> Self {
+        let bin_dir = base_anvil_bin_dir();
+        let expected =
+            pinned_anvil_digest().expect("a base-anvil digest is pinned for this platform");
+        let anvil = qualify_anvil(&bin_dir, expected).unwrap_or_else(|refusal| {
+            panic!(
+                "refusing to run {}/anvil, which is not the pinned base-anvil {BASE_ANVIL_RELEASE} \
+                 ({refusal:?}); install it with scripts/base-anvil/install.sh",
+                bin_dir.display()
+            )
+        });
         let port = reserve_loopback_port();
-        let bin = base_anvil_bin();
-        let child = Command::new(&bin)
+        let child = Command::new(&anvil.path)
             .args(["--base", "--fork-url", fork_url, "--fork-block-number"])
             .arg(PIN_BLOCK.to_string())
             .args(["--chain-id", "8453", "--host", "127.0.0.1", "--port"])
@@ -186,13 +390,7 @@ impl ForkNode {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| {
-                format!(
-                    "cannot start {} (run scripts/base-anvil/install.sh): {e}",
-                    bin.display()
-                )
-            })
-            .expect("start the base-anvil fork node");
+            .expect("start the checked base-anvil copy");
         let url = Url::parse(&format!("http://127.0.0.1:{port}")).expect("loopback url");
         let config = ErpcConfig::from_endpoints(
             BTreeMap::from([(Chain::Base, url)]),
@@ -203,6 +401,7 @@ impl ForkNode {
         let node = Self {
             child,
             erpc: Arc::new(ErpcClient::new(config).expect("loopback eRPC client")),
+            _anvil: anvil,
         };
         node.wait_until_serving().await;
         node
@@ -225,46 +424,56 @@ impl ForkNode {
     }
 }
 
-// ------------------------------------------------------------------ eth_call on the chain itself
+// ------------------------------------------------------------------ the chain itself, via eRPC
 
-/// The one field of an `eth_getBlockByNumber` result the proof compares.
-#[derive(Debug, Deserialize)]
-struct BlockHash {
-    hash: B256,
-}
-
-/// `eth_call` at [`PIN_BLOCK`] against the upstream Base node, the ground truth.
+/// The ground truth: Base at [`PIN_BLOCK`], read through an eRPC gateway that `ErpcConfig`
+/// accepts (`ADR-001`), never through the fork node.
 struct Upstream {
-    client: RpcClient,
+    erpc: ErpcClient,
 }
 
 impl Upstream {
-    fn new(fork_url: &str) -> Self {
-        let url = Url::parse(fork_url).expect("HPM_BASE_FORK_URL is a URL");
-        let http = build_strict_erpc_http_client().expect("hardened HTTP client");
-        Self {
-            client: RpcClient::new_http_with_client(http, url),
-        }
+    /// An upstream on the eRPC gateway at `base_url` (`<base_url>/main/evm/8453`), held to the
+    /// default endpoint policy (loopback or cluster-internal eRPC only).
+    fn from_base_url(base_url: &str) -> Result<Self, RpcError> {
+        let config = ErpcConfig::from_base_url(base_url, &[Chain::Base])?;
+        Ok(Self {
+            erpc: ErpcClient::new(config)?,
+        })
     }
 
-    async fn block_hash(&self) -> B256 {
-        let block: BlockHash = self
-            .client
-            .request(
-                "eth_getBlockByNumber",
-                (BlockNumberOrTag::Number(PIN_BLOCK), false),
-            )
-            .await
-            .expect("upstream eth_getBlockByNumber returns a block with a 32-byte hash");
-        block.hash
+    /// The upstream on `HPM_ERPC_URL`, else the default local gateway.
+    fn from_env() -> Self {
+        let base_url = std::env::var(ERPC_URL_ENV)
+            .ok()
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| DEFAULT_ERPC_BASE_URL.to_owned());
+        Self::from_base_url(&base_url).unwrap_or_else(|err| {
+            panic!("{ERPC_URL_ENV}={base_url} is not an eRPC gateway hpm may read through: {err}")
+        })
     }
 
-    async fn eth_call(&self, to: Address, calldata: &Bytes) -> Bytes {
-        let call = serde_json::json!({ "to": to, "data": calldata });
-        self.client
-            .request("eth_call", (call, BlockNumberOrTag::Number(PIN_BLOCK)))
+    /// The header of [`PIN_BLOCK`].
+    async fn header(&self) -> SnapshotHeader {
+        self.erpc
+            .fetch_snapshot_header(Chain::Base, BlockNumberOrTag::Number(PIN_BLOCK))
             .await
-            .expect("upstream eth_call")
+            .unwrap_or_else(|err| {
+                panic!("eRPC serves Base block {PIN_BLOCK} (an archive upstream is needed): {err}")
+            })
+    }
+
+    /// `eth_call` at `header`'s block through eRPC's archive tier (`eth_call_archive`, SPEC-08
+    /// §4.3). It is addressed by number because the `infra/erpc` routing sends a block-hash
+    /// (EIP-1898) call to its recent-state upstreams only; the caller has checked `header`'s hash,
+    /// and a block this deep is final.
+    async fn eth_call(&self, header: &SnapshotHeader, to: Address, calldata: &Bytes) -> Bytes {
+        Bytes(
+            self.erpc
+                .eth_call_archive(Chain::Base, header.block_number, to, calldata.0.clone())
+                .await
+                .expect("eth_call through eRPC's archive tier at the pinned block"),
+        )
     }
 }
 
@@ -406,9 +615,12 @@ fn simulate_reads(erpc: Arc<ErpcClient>, header: SnapshotHeader) -> [Bytes; 4] {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "live network RPC fork"]
 async fn b20_reads_in_hpm_sim_equal_eth_call_at_the_pinned_block() {
-    let fork_url =
-        std::env::var("HPM_BASE_FORK_URL").unwrap_or_else(|_| DEFAULT_BASE_FORK_URL.to_owned());
-    let upstream = Upstream::new(&fork_url);
+    let fork_url = std::env::var("HPM_BASE_FORK_URL")
+        .ok()
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| DEFAULT_BASE_FORK_URL.to_owned());
+    let upstream = Upstream::from_env();
+    let upstream_header = upstream.header().await;
     let node = ForkNode::spawn(&fork_url).await;
 
     // The fork serves the chain's own block, and hpm-sim runs it under Denim rules.
@@ -418,9 +630,9 @@ async fn b20_reads_in_hpm_sim_equal_eth_call_at_the_pinned_block() {
         .await
         .expect("pinned header from the fork");
     assert_eq!(header.block_number, PIN_BLOCK);
+    assert_eq!(upstream_header.block_number, PIN_BLOCK);
     assert_eq!(
-        header.block_hash,
-        upstream.block_hash().await,
+        header.block_hash, upstream_header.block_hash,
         "the fork node serves the chain's block {PIN_BLOCK}"
     );
     let rules = ChainSimulator::for_header(
@@ -442,7 +654,9 @@ async fn b20_reads_in_hpm_sim_equal_eth_call_at_the_pinned_block() {
         .expect("simulation task joins");
 
     for (read, sim_bytes) in reads().iter().zip(&in_process) {
-        let on_chain = upstream.eth_call(NVDAC, &read.calldata).await;
+        let on_chain = upstream
+            .eth_call(&upstream_header, NVDAC, &read.calldata)
+            .await;
         let on_fork = Bytes(
             node.erpc
                 .eth_call_pinned(&header, NVDAC, read.calldata.0.clone())
@@ -476,4 +690,125 @@ async fn b20_reads_in_hpm_sim_equal_eth_call_at_the_pinned_block() {
         "NVDAc has a live supply at block {PIN_BLOCK}"
     );
     assert_eq!(decimals, 8, "NVDAc has 8 decimals");
+}
+
+// ------------------------------------------------------------------ offline checks of the setup
+
+#[test]
+fn pinned_build_matches_install_sh() {
+    let script = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(BASE_ANVIL_INSTALL_SCRIPT),
+    )
+    .expect("read scripts/base-anvil/install.sh");
+    let assigned = |var: &str| {
+        let prefix = format!("{var}=");
+        let values: Vec<&str> = script
+            .lines()
+            .filter_map(|line| line.strip_prefix(prefix.as_str()))
+            .filter_map(|value| value.split_whitespace().next())
+            .collect();
+        assert_eq!(values.len(), 1, "install.sh assigns {var} once");
+        values.first().copied().unwrap_or_default().to_owned()
+    };
+    assert_eq!(assigned("VERSION"), BASE_ANVIL_RELEASE);
+    assert_eq!(assigned("SOURCE_COMMIT"), BASE_ANVIL_COMMIT);
+    for row in &BASE_ANVIL_DIGESTS {
+        let case = format!("{})", row.uname);
+        let line = script
+            .lines()
+            .find(|line| line.trim_start().starts_with(&case))
+            .unwrap_or_else(|| panic!("install.sh has a case for {}", row.uname));
+        let sha = line
+            .split("SHA=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_default();
+        assert_eq!(
+            format!("0x{sha}"),
+            row.archive_sha256.to_string(),
+            "{}: the archive digest drifted from install.sh; derive the anvil digest again",
+            row.uname
+        );
+    }
+}
+
+/// A fake `anvil` that prints `report` for `--version`, in a fresh directory.
+fn fake_anvil(report: &str) -> TempDir {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("anvil");
+    std::fs::write(&path, format!("#!/bin/sh\nprintf '%s' '{report}'\n"))
+        .expect("write the fake anvil");
+    std::fs::set_permissions(&path, Permissions::from_mode(0o755)).expect("make it executable");
+    dir
+}
+
+#[test]
+fn only_the_pinned_anvil_bytes_run() {
+    // A directory override (`BASE_ANVIL_BIN_DIR`) holding another binary is refused before it
+    // runs, even when that binary claims the pinned version.
+    let pinned_report = format!(
+        "anvil Version: {BASE_ANVIL_VERSION}\nCommit SHA: {BASE_ANVIL_COMMIT}\nBuild Profile: dist\n"
+    );
+    let impostor = fake_anvil(&pinned_report);
+    let pinned = pinned_anvil_digest().expect("this platform has a pinned digest");
+    let refused = qualify_anvil(impostor.path(), pinned);
+    assert!(
+        matches!(refused, Err(Refusal::Checksum { expected, .. }) if expected == pinned),
+        "the impostor is refused by its digest: {refused:?}"
+    );
+
+    // With its own digest admitted, the version report decides, and a private copy runs.
+    let own = sha256_file(&impostor.path().join("anvil")).expect("hash the fake");
+    let admitted = qualify_anvil(impostor.path(), own).expect("the pinned report passes");
+    assert!(
+        !admitted.path.starts_with(impostor.path()),
+        "a private copy runs, not the file in the directory"
+    );
+
+    let stock = fake_anvil(
+        "anvil Version: 1.10.0-stable\nCommit SHA: 0123456789abcdef0123456789abcdef01234567\n",
+    );
+    let stock_digest = sha256_file(&stock.path().join("anvil")).expect("hash the fake");
+    assert_eq!(
+        qualify_anvil(stock.path(), stock_digest).err(),
+        Some(Refusal::Build {
+            version: "1.10.0-stable".to_owned(),
+            commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        })
+    );
+    let silent = fake_anvil("");
+    let silent_digest = sha256_file(&silent.path().join("anvil")).expect("hash the fake");
+    assert_eq!(
+        qualify_anvil(silent.path(), silent_digest).err(),
+        Some(Refusal::NoVersionReport)
+    );
+    let empty = tempfile::tempdir().expect("temp dir");
+    assert_eq!(
+        qualify_anvil(empty.path(), pinned).err(),
+        Some(Refusal::Unusable(io::ErrorKind::NotFound))
+    );
+}
+
+#[test]
+fn upstream_oracle_is_held_to_the_erpc_endpoint_policy() {
+    // ADR-001: every read goes through an eRPC endpoint `ErpcConfig` accepts. A public node URL
+    // such as the default fork URL is not one; the local eRPC gateway is.
+    assert!(
+        Upstream::from_base_url(DEFAULT_BASE_FORK_URL).is_err(),
+        "the upstream oracle must refuse {DEFAULT_BASE_FORK_URL}, which bypasses eRPC"
+    );
+    let gateway = Upstream::from_base_url(DEFAULT_ERPC_BASE_URL).expect("the local eRPC gateway");
+    let endpoint = gateway
+        .erpc
+        .config()
+        .endpoints()
+        .get(&Chain::Base)
+        .map(Url::as_str);
+    assert_eq!(
+        endpoint,
+        Some("http://127.0.0.1:4000/main/evm/8453"),
+        "Base reads go to the gateway's Base network"
+    );
 }
