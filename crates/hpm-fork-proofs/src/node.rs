@@ -481,13 +481,22 @@ pub(crate) enum Stopped {
 /// Stops `child`: `SIGTERM`, up to `grace` for it to exit, then `SIGKILL`. Every path that does
 /// not see the process exit ends in `SIGKILL`, and the process is always reaped.
 pub(crate) fn stop(child: &mut Child, grace: Duration) -> io::Result<Stopped> {
+    stop_signalling(child, grace, send_signal)
+}
+
+/// [`stop`], sending `SIGTERM` through `signal`.
+fn stop_signalling(
+    child: &mut Child,
+    grace: Duration,
+    signal: impl Fn(u32, &str) -> io::Result<()>,
+) -> io::Result<Stopped> {
     let pid = child.id();
     match child.try_wait() {
         Ok(Some(status)) => return Ok(Stopped::AlreadyExited(status)),
         Ok(None) => {}
         Err(e) => tracing::warn!(pid, error = %e, "cannot poll anvil; killing it"),
     }
-    let terminated = match send_signal(pid, "TERM") {
+    let terminated = match signal(pid, "TERM") {
         Ok(()) => wait_for_exit(child, grace),
         Err(e) => {
             tracing::warn!(pid, error = %e, "cannot send SIGTERM to anvil; killing it");
@@ -1508,20 +1517,27 @@ mod tests {
         assert!(!node.freeze().unwrap(), "an exited node is never signalled");
     }
 
-    /// Every path that does not see the process exit ends in SIGKILL.
+    /// Races review nit: when SIGTERM cannot be sent (no `kill` utility, or it fails), the child
+    /// is still killed, and the outcome says SIGTERM was never sent.
     #[test]
-    fn shutdown_kills_a_child_that_cannot_be_terminated() {
+    fn shutdown_kills_a_child_when_sigterm_cannot_be_sent() {
         let mut child = Command::new("sleep")
             .arg("30")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        // A child that is already stopped cannot act on SIGTERM within the grace period.
-        assert!(kill_utility(child.id(), "STOP").unwrap());
-        let stopped = stop(&mut child, Duration::from_millis(200)).unwrap();
-        assert!(matches!(stopped, Stopped::Killed(_)), "{stopped:?}");
+        let started = Instant::now();
+        let stopped = stop_signalling(&mut child, SHUTDOWN_GRACE, |_, _| {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        })
+        .unwrap();
+        assert!(
+            matches!(stopped, Stopped::KilledWithoutSigterm(_)),
+            "{stopped:?}"
+        );
         assert_eq!(stopped.status().signal(), Some(9), "killed by SIGKILL");
+        assert!(started.elapsed() < Duration::from_secs(2), "no grace wait");
     }
 
     #[test]
