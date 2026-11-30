@@ -200,6 +200,13 @@ cd "$WORK" && timeout 600 "$BIN/base-anvil" --port 8547 --init genesis.json
 ANVIL_IP_ADDR=127.0.0.1 ${ANVIL:-anvil} \
   --port 8548 \
   --state="$WORK/state.json" &
+# A shell, eval or a container that runs the node.
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+sh -c 'anvil --port 8550 --state "$WORK/state.json"' &
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+eval "anvil --init genesis.json"
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+docker run --rm -p 8545:8545 -v "$WORK:/work" ghcr.io/foundry-rs/foundry:stable anvil --state /work/state.json
 # Another program's --state or --init, also when its search names the node, is not the node's.
 # ok: hpm-scripts-no-impersonation-or-state-cheats
 gh issue list --search "anvil" --state open --json title
@@ -208,6 +215,8 @@ gh issue list --search anvil \
   --state open
 # ok: hpm-scripts-no-impersonation-or-state-cheats
 echo "anvil fork" | tee anvil.log; git init --initial-branch=main "$WORK/repo"
+# ok: hpm-scripts-no-impersonation-or-state-cheats
+sh -c 'gh issue list --search anvil --state open'
 # A shell name that holds a method name inside a longer name is another name.
 # ok: hpm-scripts-no-impersonation-or-state-cheats, hpm-scripts-forward-only-clock, hpm-scripts-closed-rpc-allowlist
 previous_anvil_reset=$(date +%s); my_anvil_mine_count=0; last_evm_snapshot_id=1

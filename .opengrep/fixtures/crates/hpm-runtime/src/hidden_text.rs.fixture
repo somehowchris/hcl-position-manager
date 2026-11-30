@@ -47,6 +47,13 @@ pub async fn hidden(provider: &P, c: &Client) -> Result<(), Error> {
         // ruleid: hpm-rust-no-impersonation-or-state-cheats
         node.arg("--init").arg("genesis.json");
     }
+    // A wrapper that runs the node, and a shell command that does.
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    Command::new("timeout").args(["600", "anvil", "--state", "dump.json"]);
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    Command::new("sh").args(["-c", "cd /tmp && anvil --port 0 --init genesis.json"]);
+    // ok: hpm-rust-no-impersonation-or-state-cheats
+    Command::new("sh").args(["-c", "gh issue list --search anvil --state open"]);
     // An argument vector whose program is the node.
     // ruleid: hpm-rust-no-impersonation-or-state-cheats
     let argv = vec!["anvil", "--port", "0", "--state", "dump.json"];

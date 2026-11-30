@@ -101,6 +101,15 @@ pub fn spawn(fork_url: Option<&str>, dump: Option<&Path>) -> Result<Child, ForkP
     }
     // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
     let seeded = Command::new("anvil").args(["--port", "0", "--init", "genesis.json"]).spawn();
+    // A wrapper or a shell that runs the node passes it the flags all the same.
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    let wrapped = Command::new("timeout").args(["600", "anvil", "--state", "dump.json"]).spawn();
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    let shell = Command::new("sh").args(["-c", "anvil --port 0 --state dump.json"]).spawn();
+    let mut nohup = Command::new("nohup");
+    nohup.arg("anvil");
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    nohup.arg("--init").arg("genesis.json");
     cmd.spawn().map_err(ForkProofError::from)
 }
 
@@ -110,7 +119,10 @@ pub fn unrelated(previous_anvil_reset_at: u64) -> Result<(), ForkProofError> {
     let issues = Command::new("gh").args(["issue", "list", "--state", "open"]).output();
     let mut gh = Command::new("gh");
     // ok: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
-    gh.args(["issue", "list", "--search", "anvil"]).arg("--state").arg("open");
+    gh.args(["issue", "list", "--label", "fork-proofs"]).arg("--state").arg("open");
+    // Fork-proof code holds the closed list: a statement that names anvil is never exempt.
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    let search = Command::new("gh").args(["issue", "list", "--search", "anvil", "--state", "open"]);
     // An identifier that holds a method name inside a longer name is another name.
     // ok: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats, hpm-rust-clock-rpc-only-in-chain-clock
     let previous_anvil_reset = my_evm_mine(previous_anvil_reset_at);
