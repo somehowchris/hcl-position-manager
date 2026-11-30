@@ -561,6 +561,9 @@ pub enum ConvexBackendUsed {
     DualDecompositionFrankWolfe,
     /// Pure-Rust `clarabel` CSC conic interior-point solver (`SOCP` / `PowerCone` / hypograph).
     ClarabelConic,
+    /// Exact-output split over pool-disjoint paths weighted by what each absorbs, tried when no
+    /// path covers the target alone (design §5.5).
+    CapacitySplit,
 }
 
 /// Deterministic solver performance and pruning diagnostics attached to every [`RoutePlan`].

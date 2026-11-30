@@ -20,14 +20,14 @@ use hpm_routing::{
     CandidatePath, ConvexBackendUsed, ConvexRouter, EMPTY_CALLDATA_KECCAK256,
     ExternalQuoteSubmission, NettingMode, PathFamilies, PathHop, PoolStateOverlay, ProtocolMask,
     RevmVerificationState, RoutePlan, RouteRequest, RoutedTrade, RoutingError, RoutingResultV2,
-    RoutingScratchpad, SolveBudget, SolveClock, SolverTelemetry, SteppedClock, SwapDemandKind,
-    SwapDirection, SwapRouter, TokenDemand, TradeOutcome, aerov2_swap_exact_in,
+    RoutingScratchpad, SolveBudget, SolveClock, SolverTelemetry, SplitShape, SteppedClock,
+    SwapDemandKind, SwapDirection, SwapRouter, TokenDemand, TradeOutcome, aerov2_swap_exact_in,
     balancer_swap_exact_in, clmm_sqrt_ratio_at_tick, clmm_swap_exact_in,
     compute_external_calldata_hash, convert_wei_fee_to_token_units_ceil, curve_ng_swap_exact_in,
     erc4626_swap_exact_in, extract_candidate_subgraph, filter_eligible_pools, net_same_token_flows,
-    pendle_swap_exact_in, quantize_split_amounts_u256, replay_split_sequential,
-    rerank_candidates_with_revm, signed_bps_delta, solve_clarabel_conic, solve_dual_decomposition,
-    univ2_swap_exact_in, validate_external_quote_submission_parity,
+    pendle_swap_exact_in, quantize_split_amounts_u256, quote_single_hop_readonly,
+    replay_split_sequential, rerank_candidates_with_revm, signed_bps_delta, solve_clarabel_conic,
+    solve_dual_decomposition, univ2_swap_exact_in, validate_external_quote_submission_parity,
 };
 use proptest::collection::vec as prop_vec;
 use proptest::prelude::{ProptestConfig, proptest};
@@ -3369,5 +3369,1173 @@ proptest! {
             .route_v2(&snap, &request)
             .expect("trade faults never fail the request");
         assert_eq!(v2_conservation_breach(&demands, &result), None);
+    }
+}
+
+// === Exact-output search: review regressions and brute-force differentials (PR-35 review) ===
+
+/// One pool between token 0 and token 1 of [`pair_snapshot`].
+#[derive(Clone, Copy, Debug)]
+enum PairPool {
+    /// Uniswap v2 pool with raw reserves `(token 0, token 1)` and a 30 bp fee.
+    Cp(u128, u128),
+    /// ERC-4626 vault taking token 0 for shares in token 1, at most `cap` per deposit.
+    Vault {
+        assets: u128,
+        supply: u128,
+        cap: u128,
+        entry_fee_bps: u16,
+    },
+    /// Concentrated liquidity `liquidity` hydrated over ticks `[-100, 100]` around tick 0.
+    Clmm { liquidity: u128 },
+}
+
+/// A fee-free vault whose share costs `assets / supply` of token 0, taking at most `cap`.
+const fn vault(assets: u128, supply: u128, cap: u128) -> PairPool {
+    PairPool::Vault {
+        assets,
+        supply,
+        cap,
+        entry_fee_bps: 0,
+    }
+}
+
+/// Two 18-decimal tokens worth one base unit each (token 1 is a vault share when a vault is
+/// present) plus native ETH, joined by `pools` in pool-id order.
+fn pair_snapshot(pools: &[PairPool]) -> Option<(PoolSnapshot, BlockRef, [AssetId; 2])> {
+    let block = sample_block(Chain::Base);
+    let (a0, a1) = (synth_addr(0x70), synth_addr(0x71));
+    let share_custody = if pools.iter().any(|p| matches!(p, PairPool::Vault { .. })) {
+        CustodyKind::VaultShare
+    } else {
+        CustodyKind::FungibleErc20
+    };
+    let tokens = vec![
+        make_token(a0, 18, WAD, CustodyKind::FungibleErc20),
+        make_token(a1, 18, WAD, share_custody),
+        make_token(Address::ZERO, 18, 3_000 * WAD, CustodyKind::Native),
+    ];
+    let pair = [TokenId(0), TokenId(1)];
+    let pool_tokens: Vec<&[TokenId]> = pools.iter().map(|_| pair.as_slice()).collect();
+    let mut rows = [0u32; 3];
+    let mut locators = Vec::with_capacity(pools.len());
+    for pool in pools {
+        let (protocol_tag, slot) = match pool {
+            PairPool::Cp(..) => (PoolKindTag::UniV2, 0),
+            PairPool::Vault { .. } => (PoolKindTag::Erc4626, 1),
+            PairPool::Clmm { .. } => (PoolKindTag::UniV3, 2),
+        };
+        let row = rows.get_mut(slot)?;
+        locators.push(PoolLocator {
+            protocol_tag,
+            flags: default_pool_flags(),
+            row_index: *row,
+        });
+        *row += 1;
+    }
+    let csr = PoolGraphCsr::build(3, &pool_tokens, locators).ok()?;
+    let count = u32::try_from(pools.len()).ok()?;
+    let mut bitmaps = PoolBitmaps::from_csr(&csr);
+    bitmaps.liquid_tier_pools.insert_range(0..count);
+    bitmaps.touching_hubs.insert_range(0..count);
+    let header = PoolSnapshotHeader::from_block_ref(block);
+    let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+    let raw = |value: u128| U256Bytes::from(U256::from(value));
+    for ((pid, tag), pool) in (0u32..).zip(0x60u8..).zip(pools) {
+        let address = AddressBytes::from(synth_addr(tag));
+        match *pool {
+            PairPool::Cp(reserve0, reserve1) => {
+                let v2 = &mut snap.uni_v2;
+                v2.pool_ids.push(PoolId(pid));
+                v2.addresses.push(address);
+                v2.reserve0.push(reserve0);
+                v2.reserve1.push(reserve1);
+                v2.fee_bps.push(30);
+                v2.gas_overhead.push(95_000);
+            }
+            PairPool::Vault {
+                assets,
+                supply,
+                cap,
+                entry_fee_bps,
+            } => {
+                let v = &mut snap.erc4626;
+                v.pool_ids.push(PoolId(pid));
+                v.vault_addresses.push(address);
+                v.asset_token.push(TokenId(0));
+                v.share_token.push(TokenId(1));
+                v.total_assets.push(raw(assets));
+                v.total_supply.push(raw(supply));
+                v.max_deposit.push(raw(cap));
+                v.max_redeem.push(raw(u128::MAX));
+                v.entry_fee_bps.push(entry_fee_bps);
+                v.exit_fee_bps.push(0);
+                v.pause_state.push(VaultPauseState::Active);
+            }
+            PairPool::Clmm { liquidity } => {
+                let net = i128::try_from(liquidity).ok()?;
+                let ticks = snap.uni_v3.ticks.push_page(&[(-100, net), (100, -net)])?;
+                let v3 = &mut snap.uni_v3;
+                v3.pool_ids.push(PoolId(pid));
+                v3.addresses.push(address);
+                v3.sqrt_price_x96
+                    .push(U256Bytes::from(clmm_sqrt_ratio_at_tick(0).ok()?));
+                v3.tick.push(0);
+                v3.liquidity.push(liquidity);
+                v3.fee_ppm.push(500);
+                v3.tick_spacing.push(10);
+                v3.tick_page_range.push(ticks);
+                v3.hydrated_word_bounds
+                    .push(TickWordCoverage::inclusive(-1, 1));
+            }
+        }
+    }
+    Some((
+        snap,
+        block,
+        [a0, a1].map(|addr| AssetId::erc20(Chain::Base, addr)),
+    ))
+}
+
+/// `route_v2` request covering `target` of token 1 from at most `ceiling` of token 0, with no
+/// gas, no slippage and at most `max_splits` legs.
+fn cover_request(
+    block: BlockRef,
+    [token_in, token_out]: [AssetId; 2],
+    ceiling: U256,
+    target: U256,
+    reference_floor: U256,
+    max_splits: u8,
+) -> Option<RouteRequest> {
+    let demand = TokenDemand::cover_deficit(token_in, token_out, ceiling, target, reference_floor);
+    let mut request = v2_request(block, token_out, &[demand])?;
+    request.gas_price_wei = 0;
+    request.max_slippage_bps = 0;
+    request.max_splits = max_splits;
+    Some(request)
+}
+
+/// The single trade of `result`, after checking every conservation law of the request.
+fn single_outcome<'r>(
+    request: &RouteRequest,
+    result: &'r RoutingResultV2,
+) -> Result<&'r TradeOutcome, String> {
+    if let Some(breach) = v2_conservation_breach(&request.demands, result) {
+        return Err(breach);
+    }
+    only(&result.trades).ok_or_else(|| format!("one outcome expected: {result:?}"))
+}
+
+/// Split limits under which every review regression must hold: single paths only, and the
+/// default search.
+const SPLIT_LIMITS: [u8; 2] = [1, RouteRequest::DEFAULT_MAX_SPLITS];
+
+#[test]
+fn exact_out_p1_1_vault_plateau_spends_the_least_covering_input() {
+    // GPT review P1-1: one share per 200 assets, so every deposit in 200..=399 buys one share.
+    // The reference floor is 2 shares at the 399 ceiling; scaled to the 200 actually spent it is
+    // ⌊2·200/399⌋ = 1, which the plan meets.
+    let (snap, block, assets) =
+        pair_snapshot(&[vault(200_000, 1_000, u128::MAX >> 1)]).expect("vault");
+    for max_splits in SPLIT_LIMITS {
+        let request = cover_request(
+            block,
+            assets,
+            U256::from(399u64),
+            U256::from(1u64),
+            U256::from(2u64),
+            max_splits,
+        )
+        .expect("request");
+        let result = ConvexRouter::new()
+            .route_v2(&snap, &request)
+            .expect("route");
+        let outcome = single_outcome(&request, &result).expect("conserves");
+        let trade = routed(outcome).expect("routes at the least covering input");
+        assert_eq!(
+            (trade.amount_in, trade.amount_out),
+            (U256::from(200u64), U256::from(1u64)),
+            "max_splits {max_splits}: {trade:?}"
+        );
+        let alloc = only(&trade.allocations).expect("one contributor");
+        assert_eq!(
+            (alloc.min_amount_out, alloc.enforceable_min_amount_out),
+            (U256::from(1u64), U256::from(1u64)),
+            "the reference floor scaled to 200 of 399"
+        );
+    }
+}
+
+#[test]
+fn exact_out_p1_2_capped_vault_covers_below_every_ceiling() {
+    // GPT review P1-2: the first share comes at 200 and the vault takes at most 200. Undersized
+    // probes replay zero shares; only deposits above 200 are rejected.
+    let (snap, block, assets) = pair_snapshot(&[vault(200_000, 1_000, 200)]).expect("vault");
+    for max_splits in SPLIT_LIMITS {
+        for ceiling in [
+            U256::from(200u64),
+            U256::from(399u64),
+            U256::from(u128::MAX),
+        ] {
+            let request = cover_request(
+                block,
+                assets,
+                ceiling,
+                U256::from(1u64),
+                U256::ZERO,
+                max_splits,
+            )
+            .expect("request");
+            let result = ConvexRouter::new()
+                .route_v2(&snap, &request)
+                .expect("route");
+            let outcome = single_outcome(&request, &result).expect("conserves");
+            let trade = routed(outcome);
+            assert!(
+                trade.is_some_and(|t| t.amount_in == U256::from(200u64)),
+                "max_splits {max_splits}, ceiling {ceiling}: {outcome:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn exact_out_codex_5p_vault_covers_between_its_share_price_and_its_cap() {
+    // Codex thread 5p: total_assets 600, total_supply 1, max_deposit 700, ceiling 1000.
+    let (snap, block, assets) = pair_snapshot(&[vault(600, 1, 700)]).expect("vault");
+    for max_splits in SPLIT_LIMITS {
+        let request = cover_request(
+            block,
+            assets,
+            U256::from(1_000u64),
+            U256::from(1u64),
+            U256::ZERO,
+            max_splits,
+        )
+        .expect("request");
+        let result = ConvexRouter::new()
+            .route_v2(&snap, &request)
+            .expect("route");
+        let outcome = single_outcome(&request, &result).expect("conserves");
+        assert!(
+            routed(outcome).is_some_and(
+                |t| (t.amount_in, t.amount_out) == (U256::from(600u64), U256::from(1u64))
+            ),
+            "max_splits {max_splits}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn exact_out_codex_5c_ranks_candidates_by_the_input_they_spend() {
+    // Codex thread 5c: the deep pool ranks first by exact-input output at a large scale, but
+    // pool 1 covers 100 with 21 (at 20 it buys 99) while pool 2 needs 112.
+    let (snap, block, assets) = pair_snapshot(&[
+        PairPool::Cp(1_000_000_000, 10_000_000),
+        PairPool::Cp(10, 150),
+        PairPool::Cp(1_000, 1_000),
+    ])
+    .expect("pools");
+    for max_splits in SPLIT_LIMITS {
+        let request = cover_request(
+            block,
+            assets,
+            U256::from(1_000_000_000u64),
+            U256::from(100u64),
+            U256::ZERO,
+            max_splits,
+        )
+        .expect("request");
+        let result = ConvexRouter::new()
+            .route_v2(&snap, &request)
+            .expect("route");
+        let outcome = single_outcome(&request, &result).expect("conserves");
+        let trade = routed(outcome).expect("routes");
+        assert_eq!(trade.amount_in, U256::from(21u64), "{trade:?}");
+        assert!(
+            trade.legs.iter().all(|leg| leg.pool_id == PoolId(1)),
+            "through pool 1 only: {trade:?}"
+        );
+    }
+}
+
+#[test]
+fn exact_out_p1_3_two_tick_windows_cover_a_deficit_neither_pool_absorbs() {
+    // GPT review P1-3: each pool's hydrated window absorbs about one token, so 1.5 tokens need
+    // both. A 1.6-token ceiling and a 3-token ceiling must both route at about 1.5.
+    let liquidity = 200 * WAD;
+    let (snap, block, assets) =
+        pair_snapshot(&[PairPool::Clmm { liquidity }, PairPool::Clmm { liquidity }])
+            .expect("pools");
+    let target = U256::from(3 * WAD / 2);
+    for ceiling in [U256::from(8 * WAD / 5), U256::from(3 * WAD)] {
+        let request = cover_request(
+            block,
+            assets,
+            ceiling,
+            target,
+            U256::ZERO,
+            RouteRequest::DEFAULT_MAX_SPLITS,
+        )
+        .expect("request");
+        let result = ConvexRouter::new()
+            .route_v2(&snap, &request)
+            .expect("route");
+        let outcome = single_outcome(&request, &result).expect("conserves");
+        assert!(
+            routed(outcome)
+                .is_some_and(|t| t.amount_in <= U256::from(8 * WAD / 5) && t.legs.len() == 2),
+            "ceiling {ceiling}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn exact_out_p1_3_capped_vault_wins_when_the_uncapped_pool_breaches_its_floor() {
+    // GPT review P1-3: a 1:1 vault that takes at most 1,010 tokens, next to an uncapped pool
+    // trading 3 % below the reference. Only the pool absorbs the 2,000-token ceiling, but 1,000
+    // tokens cost about 1,031 there and break the scaled floor (2,000 at 50 bp, scaled to the
+    // input spent); the vault covers with 1,000 and clears it.
+    let (snap, block, assets) = pair_snapshot(&[
+        PairPool::Cp(1_030_000 * WAD, 1_000_000 * WAD),
+        vault(1_000_000 * WAD, 1_000_000 * WAD, 1_010 * WAD),
+    ])
+    .expect("pools");
+    let ceiling = U256::from(2_000 * WAD);
+    let reference_floor = ceiling * U256::from(9_950u64) / U256::from(10_000u64);
+    for max_splits in SPLIT_LIMITS {
+        let request = cover_request(
+            block,
+            assets,
+            ceiling,
+            U256::from(1_000 * WAD),
+            reference_floor,
+            max_splits,
+        )
+        .expect("request");
+        let result = ConvexRouter::new()
+            .route_v2(&snap, &request)
+            .expect("route");
+        let outcome = single_outcome(&request, &result).expect("conserves");
+        let trade = routed(outcome).expect("the vault routes");
+        assert_eq!(trade.amount_in, U256::from(1_000 * WAD), "{trade:?}");
+        assert!(
+            trade.legs.iter().all(|leg| leg.pool_id == PoolId(1)),
+            "through the vault: {trade:?}"
+        );
+    }
+}
+
+#[test]
+fn exact_out_p2_1_split_replay_never_falls_and_the_trade_routes_its_best_path() {
+    // GPT review P2-1: a deep pool (about 99.7 per unit) and two shallow ones (about 2 per unit)
+    // in equal weights. Handing the remainder to one leg replayed 199 at 2 and 101 at 3.
+    let (snap, block, assets) = pair_snapshot(&[
+        PairPool::Cp(1_000_000, 100_000_000),
+        PairPool::Cp(1_000_000, 2_000_000),
+        PairPool::Cp(1_000_000, 2_000_000),
+    ])
+    .expect("pools");
+    let eligible = filter_eligible_pools(
+        &snap,
+        ProtocolMask::NONE,
+        SubgraphFilterFlags::DEFAULT_ROUTING,
+        None,
+    );
+    let mut scratch = RoutingScratchpad::new();
+    let subgraph = extract_candidate_subgraph(
+        &snap,
+        &eligible,
+        TokenId(0),
+        TokenId(1),
+        1,
+        PathFamilies::Mixed,
+        &mut scratch,
+    )
+    .expect("subgraph");
+    assert_eq!(subgraph.paths.len(), 3, "three direct paths");
+    let shape = SplitShape {
+        paths: subgraph.paths.iter().cloned().collect(),
+        weights: [1u64, 1, 1].into_iter().collect(),
+    };
+    let outputs: Vec<U256> = (1..=3u64)
+        .map(|x| {
+            shape
+                .replay(&snap, Chain::Base, U256::from(x), 0)
+                .map(|r| r.total_amount_out)
+                .expect("replays")
+        })
+        .collect();
+    assert!(
+        outputs.windows(2).all(|w| w.first() <= w.get(1)),
+        "the split replay never falls as its input grows: {outputs:?}"
+    );
+
+    for max_splits in SPLIT_LIMITS {
+        let request = cover_request(
+            block,
+            assets,
+            U256::from(3u64),
+            U256::from(150u64),
+            U256::ZERO,
+            max_splits,
+        )
+        .expect("request");
+        let result = ConvexRouter::new()
+            .route_v2(&snap, &request)
+            .expect("route");
+        let outcome = single_outcome(&request, &result).expect("conserves");
+        assert!(
+            routed(outcome).is_some_and(|t| t.amount_in == U256::from(2u64)
+                && t.legs.iter().all(|leg| leg.pool_id == PoolId(0))),
+            "max_splits {max_splits}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn exact_out_skips_a_malformed_pool_and_routes_through_the_healthy_one() {
+    // A vault with an invalid entry fee fails every replay with a request-level error. Like
+    // Stage 3, the exact-output search drops it and routes through the capped healthy vault.
+    let (snap, block, assets) = pair_snapshot(&[
+        vault(1_000_000, 1_000_000, 500),
+        PairPool::Vault {
+            assets: 1_000_000,
+            supply: 1_000_000,
+            cap: u128::MAX,
+            entry_fee_bps: 10_000,
+        },
+    ])
+    .expect("vaults");
+    for max_splits in SPLIT_LIMITS {
+        let request = cover_request(
+            block,
+            assets,
+            U256::from(1_000u64),
+            U256::from(300u64),
+            U256::ZERO,
+            max_splits,
+        )
+        .expect("request");
+        let result = ConvexRouter::new()
+            .route_v2(&snap, &request)
+            .expect("a malformed pool does not fail the request");
+        let outcome = single_outcome(&request, &result).expect("conserves");
+        assert!(
+            routed(outcome).is_some_and(|t| t.amount_in == U256::from(300u64)
+                && t.legs.iter().all(|leg| leg.pool_id == PoolId(0))),
+            "max_splits {max_splits}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn exact_out_route_v2_is_identical_under_a_throttled_clock() {
+    let fixtures = [
+        (
+            vec![
+                PairPool::Clmm {
+                    liquidity: 200 * WAD,
+                },
+                PairPool::Clmm {
+                    liquidity: 150 * WAD,
+                },
+            ],
+            3 * WAD,
+            3 * WAD / 2,
+        ),
+        (
+            vec![
+                PairPool::Cp(1_000_000_000, 10_000_000),
+                PairPool::Cp(10, 150),
+                PairPool::Cp(1_000, 1_000),
+            ],
+            1_000_000_000,
+            100,
+        ),
+    ];
+    for (pools, ceiling, target) in fixtures {
+        let (snap, block, assets) = pair_snapshot(&pools).expect("pools");
+        let request = cover_request(
+            block,
+            assets,
+            U256::from(ceiling),
+            U256::from(target),
+            U256::ZERO,
+            RouteRequest::DEFAULT_MAX_SPLITS,
+        )
+        .expect("request");
+        let fast = ConvexRouter::new().route_v2(&snap, &request).expect("fast");
+        let again = ConvexRouter::new()
+            .route_v2(&snap, &request)
+            .expect("again");
+        let slow = throttled_router(1_000_000)
+            .route_v2(&snap, &request)
+            .expect("1 s per clock read");
+        assert_eq!(v2_fingerprint(&fast), v2_fingerprint(&again), "{pools:?}");
+        assert_eq!(v2_fingerprint(&fast), v2_fingerprint(&slow), "{pools:?}");
+    }
+}
+
+/// Unpriced token 1 between priced tokens 0 and 2.
+fn unpriced_middle_snapshot() -> Option<(PoolSnapshot, BlockRef, [AssetId; 3])> {
+    let pools = [
+        cp_pool(PoolKindTag::UniV2, 0, 1, 1_000_000 * WAD, 1_000_000 * WAD),
+        cp_pool(PoolKindTag::UniV2, 0, 2, 1_000_000 * WAD, 1_000_000 * WAD),
+    ];
+    let (mut snap, block, assets) = build_cp_snapshot([18; 3], &pools)?;
+    snap.tokens.get_mut(1)?.base_price_hint_e18 = 0;
+    Some((snap, block, assets))
+}
+
+#[test]
+fn route_v2_p2_2_unpriced_base_equal_to_the_output_token_fails_the_request() {
+    // GPT review P2-2: the sole trade's output is also the unpriced base currency. The base is a
+    // property of the request, so the request fails, not the trade.
+    let (snap, block, [a, unpriced, _]) = unpriced_middle_snapshot().expect("snapshot");
+    let demands = [
+        TokenDemand::simple(a, unpriced, U256::from(10 * WAD), U256::ZERO),
+        TokenDemand::cover_deficit(
+            a,
+            unpriced,
+            U256::from(10 * WAD),
+            U256::from(WAD),
+            U256::ZERO,
+        ),
+    ];
+    for demand in demands {
+        let request = v2_request(block, unpriced, &[demand]).expect("request");
+        let err = ConvexRouter::new()
+            .route_v2(&snap, &request)
+            .expect_err("unpriced base currency");
+        assert!(matches!(err, RoutingError::InvalidRequest(_)), "{err}");
+        assert!(!err.is_trade_local(), "{err}");
+    }
+}
+
+#[test]
+fn route_v2_p2_2_unpriced_base_fails_even_when_every_demand_is_absent() {
+    // The base currency is checked once per request, whether or not a trade remains to route.
+    let (snap, block, [_, unpriced, c]) = unpriced_middle_snapshot().expect("snapshot");
+    let absent = AssetId::erc20(Chain::Base, synth_addr(0xEE));
+    let demands = [TokenDemand::simple(absent, c, U256::from(WAD), U256::ZERO)];
+    let request = v2_request(block, unpriced, &demands).expect("request");
+    let err = ConvexRouter::new()
+        .route_v2(&snap, &request)
+        .expect_err("unpriced base currency");
+    assert!(matches!(err, RoutingError::InvalidRequest(_)), "{err}");
+}
+
+#[test]
+fn route_v2_unpriced_output_token_carries_over_its_cover_deficit() {
+    // The exact-output twin of the carry-over test: gas cannot be valued in token 1, so its
+    // deficit comes back `GasUnpriced` (not `Infeasible`) while the priced deficit routes.
+    let (snap, block, [a, unpriced, c]) = unpriced_middle_snapshot().expect("snapshot");
+    let deficit = |token_out| {
+        TokenDemand::cover_deficit(
+            a,
+            token_out,
+            U256::from(10 * WAD),
+            U256::from(WAD),
+            U256::ZERO,
+        )
+    };
+    let demands = [deficit(c), deficit(unpriced)];
+    for max_splits in SPLIT_LIMITS {
+        let mut request = v2_request(block, a, &demands).expect("request");
+        request.max_splits = max_splits;
+        let result = ConvexRouter::new()
+            .route_v2(&snap, &request)
+            .expect("one unpriced deficit does not fail the request");
+        assert_eq!(v2_conservation_breach(&demands, &result), None);
+        let reasons: Vec<Option<&RoutingError>> = result
+            .trades
+            .iter()
+            .map(|o| unroutable(o).map(|(_, reason)| reason))
+            .collect();
+        assert!(
+            matches!(
+                reasons.as_slice(),
+                [
+                    Some(RoutingError::GasUnpriced {
+                        token_id: TokenId(1)
+                    }),
+                    None
+                ] | [
+                    None,
+                    Some(RoutingError::GasUnpriced {
+                        token_id: TokenId(1)
+                    })
+                ]
+            ),
+            "max_splits {max_splits}: {reasons:?}"
+        );
+    }
+}
+
+/// Brute-force domain of the router differentials.
+const MAX_CEILING: u64 = 300;
+
+/// Replayed output of every input `0..=MAX_CEILING` through each pool alone, from token 0 to
+/// token 1 (`None` where the pool rejects the input; input 0 buys 0). An independent oracle:
+/// one read-only quote per input, no search and no split allocation.
+fn pool_tables(snap: &PoolSnapshot, pools: usize) -> Option<Vec<Vec<Option<u64>>>> {
+    (0..u32::try_from(pools).ok()?)
+        .map(|pool| {
+            let hop = PathHop {
+                pool_id: PoolId(pool),
+                token_in: TokenId(0),
+                token_out: TokenId(1),
+            };
+            let table = (0..=MAX_CEILING)
+                .map(|x| {
+                    if x == 0 {
+                        return Some(0);
+                    }
+                    quote_single_hop_readonly(snap, hop, U256::from(x))
+                        .ok()
+                        .and_then(|h| u64::try_from(h.amount_out).ok())
+                })
+                .collect();
+            Some(table)
+        })
+        .collect()
+}
+
+/// Least input in `1..=c` covering `t` through `table`, and the largest output of an input in
+/// `1..=c`.
+fn table_cover(table: &[Option<u64>], t: u64, c: u64) -> (Option<u64>, u64) {
+    let feasible = (1..=c).filter_map(|x| Some((x, (*table.get(usize::try_from(x).ok()?)?)?)));
+    let mut least = None;
+    let mut most = 0;
+    for (x, out) in feasible {
+        if out >= t && least.is_none() {
+            least = Some(x);
+        }
+        most = most.max(out);
+    }
+    (least, most)
+}
+
+/// Single-pool fixtures of the `max_splits = 1` differential: zero regions, plateaus, caps and a
+/// tick window.
+fn single_path_fixtures() -> Vec<Vec<PairPool>> {
+    vec![
+        vec![
+            PairPool::Cp(1_000, 1_000),
+            PairPool::Cp(500, 2_000),
+            vault(600, 3, 450),
+        ],
+        vec![
+            vault(200, 1, 250),
+            vault(50, 1, 120),
+            PairPool::Cp(10, 150),
+            PairPool::Cp(3_000, 100),
+        ],
+        vec![PairPool::Clmm { liquidity: 10_000 }, PairPool::Cp(400, 400)],
+    ]
+}
+
+#[test]
+fn exact_out_single_paths_match_brute_force_exactly() {
+    // With `max_splits = 1` the router's answer is exact: the least covering input over all
+    // paths, or `CoverUnreachable` with the largest feasible output exactly when none covers.
+    let mut checked = 0u32;
+    let mut failures: Vec<String> = Vec::new();
+    for pools in single_path_fixtures() {
+        let (snap, block, assets) = pair_snapshot(&pools).expect("pools");
+        let tables = pool_tables(&snap, pools.len()).expect("tables");
+        let mut router = ConvexRouter::new();
+        for c in 1..=MAX_CEILING {
+            for t in (1..=6u64).chain([10, 25, 49, 50, 99, 150, 200, 299]) {
+                let covers: Vec<(Option<u64>, u64)> = tables
+                    .iter()
+                    .map(|table| table_cover(table, t, c))
+                    .collect();
+                let least = covers.iter().filter_map(|&(l, _)| l).min();
+                let most = covers.iter().map(|&(_, m)| m).max().unwrap_or(0);
+                let request =
+                    cover_request(block, assets, U256::from(c), U256::from(t), U256::ZERO, 1)
+                        .expect("request");
+                let result = router.route_v2(&snap, &request).expect("route");
+                let outcome = single_outcome(&request, &result);
+                let ok = match (least, outcome) {
+                    (Some(least), Ok(TradeOutcome::Routed(trade))) => {
+                        trade.amount_in == U256::from(least)
+                    }
+                    (
+                        None,
+                        Ok(TradeOutcome::Unroutable {
+                            reason:
+                                RoutingError::CoverUnreachable {
+                                    amount_out,
+                                    max_out,
+                                },
+                            ..
+                        }),
+                    ) => *amount_out == U256::from(t) && *max_out == U256::from(most),
+                    _ => false,
+                };
+                checked += 1;
+                if !ok {
+                    failures.push(format!(
+                        "{pools:?} c={c} t={t}: want {least:?} (max {most}), got {result:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {checked} disagree with brute force; first: {:?}",
+        failures.len(),
+        failures.first()
+    );
+}
+
+/// Least input in `1..=ceiling` covering `target` by any split of it over two pool-disjoint
+/// pools.
+fn two_split_cover(
+    left: &[Option<u64>],
+    right: &[Option<u64>],
+    target: u64,
+    ceiling: u64,
+) -> Option<u64> {
+    let get = |table: &[Option<u64>], amount: u64| {
+        usize::try_from(amount)
+            .ok()
+            .and_then(|i| table.get(i).copied().flatten())
+    };
+    (1..=ceiling).find(|&total| {
+        (0..=total).any(|into_left| {
+            matches!(
+                (get(left, into_left), get(right, total - into_left)),
+                (Some(out_left), Some(out_right)) if out_left + out_right >= target
+            )
+        })
+    })
+}
+
+/// Largest input the pool replays in `1..=c` (0 when none) and its output.
+fn table_capacity(table: &[Option<u64>], c: u64) -> (u64, u64) {
+    (1..=c)
+        .rev()
+        .find_map(|x| Some((x, (*table.get(usize::try_from(x).ok()?)?)?)))
+        .unwrap_or((0, 0))
+}
+
+#[test]
+fn exact_out_two_pool_splits_are_safe_complete_on_capped_pools_and_near_brute_force() {
+    // `max_splits = 2` over two pool-disjoint pools. Guarantees: conservation; never more than
+    // the best single path's least input; never less than the exhaustive optimum; and, when
+    // both pools are capped below the ceiling (capacities b₁ + b₂ ≤ c), a route whenever any
+    // split covers. The gap to the exhaustive optimum is measured and bounded.
+    // Each fixture with the largest gap to the exhaustive optimum it may show: none on smooth
+    // curves and tick windows (measured: 0), and a few units where two share plateaus meet
+    // (measured: 23 of 216 cases, at most +5), which a proportional split cannot align.
+    let fixtures = [
+        (
+            vec![PairPool::Cp(1_000, 1_000), PairPool::Cp(2_000, 1_000)],
+            0,
+        ),
+        (vec![vault(20_000, 1_000, 100), PairPool::Cp(500, 500)], 0),
+        (
+            vec![
+                PairPool::Clmm { liquidity: 10_000 },
+                PairPool::Clmm { liquidity: 20_000 },
+            ],
+            0,
+        ),
+        (vec![vault(2_000, 1_000, 120), vault(4_000, 3_000, 90)], 5),
+    ];
+    let mut report: Vec<String> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    for (pools, gap_bound) in fixtures {
+        let (snap, block, assets) = pair_snapshot(&pools).expect("pools");
+        let tables = pool_tables(&snap, pools.len()).expect("tables");
+        let (Some(left), Some(right)) = (tables.first(), tables.get(1)) else {
+            continue;
+        };
+        let mut router = ConvexRouter::new();
+        let (mut cases, mut gap_cases, mut worst_gap, mut uncovered) = (0u32, 0u32, 0u64, 0u32);
+        for c in (1..=MAX_CEILING).step_by(13) {
+            let ((b1, m1), (b2, m2)) = (table_capacity(left, c), table_capacity(right, c));
+            for t in [1u64, 2, 5, 17, 40, 77, 120, 160, 230] {
+                let single = [left, right]
+                    .iter()
+                    .filter_map(|table| table_cover(table, t, c).0)
+                    .min();
+                let optimum = two_split_cover(left, right, t, c);
+                let request =
+                    cover_request(block, assets, U256::from(c), U256::from(t), U256::ZERO, 2)
+                        .expect("request");
+                let result = router.route_v2(&snap, &request).expect("route");
+                let context = format!("{pools:?} c={c} t={t}: {result:?}");
+                let outcome = match single_outcome(&request, &result) {
+                    Ok(outcome) => outcome,
+                    Err(breach) => {
+                        failures.push(format!("{breach}: {context}"));
+                        continue;
+                    }
+                };
+                cases += 1;
+                match (outcome, optimum) {
+                    (TradeOutcome::Routed(trade), Some(best)) => {
+                        let spent = u64::try_from(trade.amount_in).unwrap_or(u64::MAX);
+                        if spent < best || single.is_some_and(|s| spent > s) {
+                            failures.push(format!(
+                                "spent {spent} outside [{best}, {single:?}]: {context}"
+                            ));
+                        }
+                        if spent > best {
+                            gap_cases += 1;
+                            worst_gap = worst_gap.max(spent - best);
+                        }
+                    }
+                    (TradeOutcome::Routed(_), None) => {
+                        failures.push(format!("routes what brute force cannot cover: {context}"));
+                    }
+                    (TradeOutcome::Unroutable { reason, .. }, Some(best)) => {
+                        let capped = b1 < c && b2 < c && b1 + b2 <= c && m1 > 0 && m2 > 0;
+                        if single.is_some() || capped {
+                            failures.push(format!("{reason} although {best} covers: {context}"));
+                        } else {
+                            uncovered += 1;
+                        }
+                    }
+                    (TradeOutcome::Unroutable { reason, .. }, None) => {
+                        if !matches!(reason, RoutingError::CoverUnreachable { .. }) {
+                            failures.push(format!("unexpected reason {reason}: {context}"));
+                        }
+                    }
+                }
+            }
+        }
+        report.push(format!(
+            "{pools:?}: {cases} cases, {gap_cases} above the optimum (worst +{worst_gap}), \
+             {uncovered} covers missed outside the capped tier"
+        ));
+        if worst_gap > gap_bound {
+            failures.push(format!("gap +{worst_gap} above +{gap_bound}: {pools:?}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures, first: {:?}\n{report:#?}",
+        failures.len(),
+        failures.first()
+    );
+    println!("{report:#?}");
+}
+
+/// Assumptions A1 and A2 of the exact-output search for one pool: a dust input replays, an
+/// input above a rejected one is rejected too, and the output never falls as the input grows.
+fn monotone_breach(
+    quote: impl Fn(U256) -> Result<U256, RoutingError>,
+    x: U256,
+    step: U256,
+) -> Option<String> {
+    // A1 from the smallest input: a pool that rejects one unit (paused, expired, beyond its
+    // market bounds) rejects everything.
+    if let Err(err) = quote(U256::from(1u64))
+        && let Ok(out) = quote(x)
+    {
+        return Some(format!("one unit is rejected ({err}) but {x} buys {out}"));
+    }
+    let small = quote(x);
+    for grown in [x + U256::from(1u64), x.saturating_add(step)] {
+        match (&small, quote(grown)) {
+            (Ok(a), Ok(b)) if b < *a => {
+                return Some(format!("output falls: {x} -> {a}, {grown} -> {b}"));
+            }
+            (Err(err), Ok(b)) => {
+                return Some(format!("{x} is rejected ({err}) but {grown} buys {b}"));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Exact-input replay of a 2-coin Curve NG pool with `balances` and amplification `amp`.
+fn curve_quote(balances: (u128, u128), amp: u64) -> impl Fn(U256) -> Result<U256, RoutingError> {
+    move |amount| {
+        let rates = [U256::from(WAD), U256::from(WAD)];
+        let mut bals = [U256::from(balances.0), U256::from(balances.1)];
+        curve_ng_swap_exact_in(
+            PoolId(0),
+            &mut bals,
+            &rates,
+            amp,
+            4_000_000,
+            20_000_000_000,
+            5_000_000_000,
+            0,
+            1,
+            amount,
+        )
+        .map(|o| o.amount_out)
+    }
+}
+
+/// Exact-input replay of a Pendle market with `(PT, SY)` reserves, five million seconds before
+/// expiry.
+fn pendle_quote(
+    reserves: (u128, u128),
+    direction: SwapDirection,
+) -> impl Fn(U256) -> Result<U256, RoutingError> {
+    move |amount| {
+        let mut pt = i128::try_from(reserves.0).map_err(|_| RoutingError::MathOverflow)?;
+        let mut sy = i128::try_from(reserves.1).map_err(|_| RoutingError::MathOverflow)?;
+        pendle_swap_exact_in(
+            PoolId(0),
+            &mut pt,
+            &mut sy,
+            1_800_000_000,
+            1_795_000_000,
+            50 * 1_000_000_000_000_000_000i128,
+            1_050_000_000_000_000_000i128,
+            2_000_000_000_000_000,
+            50_000_000_000_000_000,
+            U256::from(WAD),
+            direction,
+            amount,
+        )
+        .map(|o| o.amount_out)
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 128, failure_persistence: None, ..ProptestConfig::default() })]
+
+    #[test]
+    fn prop_univ2_replay_is_monotone(
+        reserves in (1_000u128..1_000_000_000_000_000_000_000_000u128, 1_000u128..1_000_000_000_000_000_000_000_000u128),
+        fee_bps in proptest::sample::select(vec![0u16, 5, 30, 100]),
+        zero_for_one in proptest::bool::ANY,
+        x in 1u128..u128::MAX >> 8,
+        step in 1u128..u128::MAX >> 8,
+    ) {
+        let direction = if zero_for_one { SwapDirection::ZeroForOne } else { SwapDirection::OneForZero };
+        let quote = |amount| {
+            let (mut r0, mut r1) = reserves;
+            univ2_swap_exact_in(PoolId(0), &mut r0, &mut r1, fee_bps, direction, amount).map(|o| o.amount_out)
+        };
+        let breach = monotone_breach(quote, U256::from(x % (reserves.0 * 4)), U256::from(step % reserves.0 + 1));
+        assert_eq!(breach, None, "univ2 {reserves:?} fee {fee_bps}");
+    }
+
+    #[test]
+    fn prop_aerov2_replay_is_monotone(
+        reserves in (1_000_000u128..1_000_000_000_000_000_000_000u128, 1_000_000u128..1_000_000_000_000_000_000_000u128),
+        stable in proptest::bool::ANY,
+        fee_ppm in proptest::sample::select(vec![0u32, 100, 400, 3_000]),
+        x in 1u128..u128::MAX >> 8,
+        step in 1u128..u128::MAX >> 8,
+    ) {
+        let kind = if stable { SolidlyCurveKind::Stable } else { SolidlyCurveKind::Volatile };
+        let quote = |amount| {
+            let (mut r0, mut r1) = (U256::from(reserves.0), U256::from(reserves.1));
+            aerov2_swap_exact_in(
+                PoolId(0), kind, &mut r0, &mut r1, U256::from(1_000_000u64), U256::from(WAD),
+                fee_ppm, SwapDirection::ZeroForOne, amount,
+            ).map(|o| o.amount_out)
+        };
+        let breach = monotone_breach(quote, U256::from(x % (reserves.0 * 4)), U256::from(step % reserves.0 + 1));
+        assert_eq!(breach, None, "aerov2 {kind:?} {reserves:?} fee {fee_ppm}");
+    }
+
+    #[test]
+    fn prop_clmm_replay_is_monotone_inside_and_beyond_its_window(
+        liquidity in 1_000u128..1_000_000_000_000_000_000_000_000u128,
+        zero_for_one in proptest::bool::ANY,
+        x in 1u128..u128::MAX >> 8,
+        step in 1u128..u128::MAX >> 8,
+    ) {
+        let direction = if zero_for_one { SwapDirection::ZeroForOne } else { SwapDirection::OneForZero };
+        let net = i128::try_from(liquidity).expect("fits");
+        let sqrt0 = clmm_sqrt_ratio_at_tick(0).expect("tick 0");
+        let quote = |amount| {
+            let (mut sqrt, mut tick, mut liq) = (sqrt0, 0i32, liquidity);
+            clmm_swap_exact_in(
+                PoolId(0), &mut sqrt, &mut tick, &mut liq, 500, &[-100, 100], &[net, -net],
+                direction, amount,
+            ).map(|o| o.amount_out)
+        };
+        // The window holds about liquidity / 200 of either token.
+        let span = liquidity / 100 + 2;
+        let breach = monotone_breach(quote, U256::from(x % span + 1), U256::from(step % span + 1));
+        assert_eq!(breach, None, "clmm L={liquidity} {direction:?}");
+    }
+
+    #[test]
+    fn prop_curve_ng_replay_is_monotone(
+        balances in (1_000_000_000_000_000_000u128..1_000_000_000_000_000_000_000_000_000u128, 1_000_000_000_000_000_000u128..1_000_000_000_000_000_000_000_000_000u128),
+        amp in 10u64..5_000,
+        x in 1u128..u128::MAX >> 8,
+        step in 1u128..u128::MAX >> 8,
+    ) {
+        // Inputs up to the smaller balance: the region a route trades in.
+        let span = balances.0.min(balances.1);
+        let breach = monotone_breach(curve_quote(balances, amp), U256::from(x % span + 1), U256::from(step % span + 1));
+        assert_eq!(breach, None, "curve {balances:?} A={amp}");
+    }
+
+    #[test]
+    #[ignore = "known non-monotone: deep in the drained tail (inputs near twice the input balance) the dynamic off-peg fee grows faster than the marginal output, so the output falls"]
+    fn prop_curve_ng_replay_is_monotone_into_the_drained_tail(
+        balances in (1_000_000_000_000_000_000u128..1_000_000_000_000_000_000_000_000_000u128, 1_000_000_000_000_000_000u128..1_000_000_000_000_000_000_000_000_000u128),
+        amp in 10u64..5_000,
+        x in 1u128..u128::MAX >> 8,
+        step in 1u128..u128::MAX >> 8,
+    ) {
+        let breach = monotone_breach(curve_quote(balances, amp), U256::from(x % (balances.0 * 4)), U256::from(step % balances.0 + 1));
+        assert_eq!(breach, None, "curve {balances:?} A={amp}");
+    }
+
+    #[test]
+    fn prop_balancer_weighted_replay_is_monotone(
+        balances in (1_000_000u128..1_000_000_000_000_000_000_000_000u128, 1_000_000u128..1_000_000_000_000_000_000_000_000u128),
+        heavy in proptest::bool::ANY,
+        x in 1u128..u128::MAX >> 8,
+        step in 1u128..u128::MAX >> 8,
+    ) {
+        let (w_in, w_out) = if heavy { (800_000_000_000_000_000u128, 200_000_000_000_000_000u128) } else { (WAD / 2, WAD / 2) };
+        let weights = [U256::from(w_in), U256::from(w_out)];
+        let scales = [U256::from(WAD), U256::from(WAD)];
+        let quote = |amount| {
+            let mut bals = [U256::from(balances.0), U256::from(balances.1)];
+            balancer_swap_exact_in(PoolId(0), &mut bals, &weights, &scales, 1_000_000_000_000_000, 0, 0, 1, amount)
+                .map(|o| o.amount_out)
+        };
+        let breach = monotone_breach(quote, U256::from(x % (balances.0 / 2 + 1) + 1), U256::from(step % balances.0 + 1));
+        assert_eq!(breach, None, "balancer {balances:?} heavy={heavy}");
+    }
+
+    #[test]
+    fn prop_erc4626_replay_is_monotone(
+        assets in 1u128..1_000_000_000_000_000_000_000_000_000u128,
+        supply in 1u128..1_000_000_000_000_000_000_000_000_000u128,
+        cap in 1u128..u128::MAX >> 8,
+        fee_bps in 0u16..200,
+        deposit in proptest::bool::ANY,
+        x in 1u128..u128::MAX >> 8,
+        step in 1u128..u128::MAX >> 8,
+    ) {
+        let direction = if deposit { SwapDirection::ZeroForOne } else { SwapDirection::OneForZero };
+        let quote = |amount| {
+            let (mut ta, mut ts) = (U256::from(assets), U256::from(supply));
+            let (mut md, mut mr) = (U256::from(cap), U256::from(cap));
+            erc4626_swap_exact_in(
+                PoolId(0), &mut ta, &mut ts, &mut md, &mut mr, fee_bps, fee_bps,
+                VaultPauseState::Active, direction, amount,
+            ).map(|o| o.amount_out)
+        };
+        let span = cap.saturating_mul(2).max(2);
+        let breach = monotone_breach(quote, U256::from(x % span + 1), U256::from(step % span + 1));
+        assert_eq!(breach, None, "erc4626 assets={assets} supply={supply} cap={cap} deposit={deposit}");
+    }
+
+    #[test]
+    fn prop_pendle_pt_to_sy_replay_is_monotone(
+        reserves in (100_000_000_000_000_000_000u128..10_000_000_000_000_000_000_000_000u128, 100_000_000_000_000_000_000u128..10_000_000_000_000_000_000_000_000u128),
+        x in 1u128..u128::MAX >> 8,
+        step in 1u128..u128::MAX >> 8,
+    ) {
+        let span = reserves.0.min(reserves.1);
+        let quote = pendle_quote(reserves, SwapDirection::ZeroForOne);
+        let breach = monotone_breach(quote, U256::from(x % span + 1), U256::from(step % span + 1));
+        assert_eq!(breach, None, "pendle PT -> SY {reserves:?}");
+    }
+
+    #[test]
+    #[ignore = "known non-monotone: the SY -> PT exact-input replay solves the PT bought approximately, so near the market's proportion bound one more unit of SY can buy one wei less PT"]
+    fn prop_pendle_sy_to_pt_replay_is_monotone(
+        reserves in (100_000_000_000_000_000_000u128..10_000_000_000_000_000_000_000_000u128, 100_000_000_000_000_000_000u128..10_000_000_000_000_000_000_000_000u128),
+        x in 1u128..u128::MAX >> 8,
+        step in 1u128..u128::MAX >> 8,
+    ) {
+        let span = reserves.0.min(reserves.1);
+        let quote = pendle_quote(reserves, SwapDirection::OneForZero);
+        let breach = monotone_breach(quote, U256::from(x % span + 1), U256::from(step % span + 1));
+        assert_eq!(breach, None, "pendle SY -> PT {reserves:?}");
+    }
+}
+
+/// A random pool of the brute-force domain: a small constant-product pool, a vault with a cap
+/// and a share-price plateau, or a narrow tick window.
+fn small_pool() -> impl proptest::strategy::Strategy<Value = PairPool> {
+    use proptest::strategy::Strategy;
+    proptest::prop_oneof![
+        (5u128..=5_000, 5u128..=5_000).prop_map(|(a, b)| PairPool::Cp(a, b)),
+        (1u128..=1_000, 1u128..=50, 1u128..=400)
+            .prop_map(|(assets, supply, cap)| vault(assets, supply, cap)),
+        (1_000u128..=40_000).prop_map(|liquidity| PairPool::Clmm { liquidity }),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 128, failure_persistence: None, ..ProptestConfig::default() })]
+
+    #[test]
+    fn prop_exact_out_single_paths_spend_exactly_the_brute_force_minimum(
+        pools in prop_vec(small_pool(), 1..=3),
+        c in 1u64..=MAX_CEILING,
+        t in 1u64..=MAX_CEILING,
+    ) {
+        let (snap, block, assets) = pair_snapshot(&pools).expect("pools");
+        let tables = pool_tables(&snap, pools.len()).expect("tables");
+        let covers: Vec<(Option<u64>, u64)> =
+            tables.iter().map(|table| table_cover(table, t, c)).collect();
+        let least = covers.iter().filter_map(|&(l, _)| l).min();
+        let most = covers.iter().map(|&(_, m)| m).max().unwrap_or(0);
+        let request = cover_request(block, assets, U256::from(c), U256::from(t), U256::ZERO, 1)
+            .expect("request");
+        let result = ConvexRouter::new().route_v2(&snap, &request).expect("route");
+        let outcome = single_outcome(&request, &result).expect("conserves");
+        let exact = match (least, outcome) {
+            (Some(least), TradeOutcome::Routed(trade)) => trade.amount_in == U256::from(least),
+            (None, TradeOutcome::Unroutable { reason, .. }) => matches!(
+                reason,
+                RoutingError::CoverUnreachable { max_out, .. } if *max_out == U256::from(most)
+            ),
+            _ => false,
+        };
+        assert!(exact, "{pools:?} c={c} t={t}: want {least:?} (max {most}), got {outcome:?}");
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, failure_persistence: None, ..ProptestConfig::default() })]
+
+    #[test]
+    fn prop_exact_out_two_pool_splits_are_safe_and_complete_on_capped_pools(
+        pools in [small_pool(), small_pool()],
+        c in 1u64..=MAX_CEILING,
+        t in 1u64..=MAX_CEILING,
+    ) {
+        let (snap, block, assets) = pair_snapshot(&pools).expect("pools");
+        let tables = pool_tables(&snap, pools.len()).expect("tables");
+        let (left, right) = (tables.first().expect("left"), tables.get(1).expect("right"));
+        let single = [left, right].iter().filter_map(|table| table_cover(table, t, c).0).min();
+        let optimum = two_split_cover(left, right, t, c);
+        let ((b1, m1), (b2, m2)) = (table_capacity(left, c), table_capacity(right, c));
+        let request = cover_request(block, assets, U256::from(c), U256::from(t), U256::ZERO, 2)
+            .expect("request");
+        let result = ConvexRouter::new().route_v2(&snap, &request).expect("route");
+        let outcome = single_outcome(&request, &result).expect("conserves");
+        let capped = b1 < c && b2 < c && b1 + b2 <= c && m1 > 0 && m2 > 0;
+        match outcome {
+            TradeOutcome::Routed(trade) => {
+                let spent = u64::try_from(trade.amount_in).expect("small");
+                let best = optimum.expect("a route covers, so brute force does");
+                assert!(spent >= best, "never below the exhaustive optimum {best}: {spent}");
+                assert!(single.is_none_or(|s| spent <= s), "never above the best path {single:?}: {spent}");
+            }
+            TradeOutcome::Unroutable { reason, .. } => assert!(
+                optimum.is_none() || (single.is_none() && !capped),
+                "{reason} although {optimum:?} covers: {pools:?} c={c} t={t}"
+            ),
+        }
     }
 }
