@@ -685,14 +685,7 @@ fn pinned_build_matches_install_sh() {
     )
     .expect("read scripts/base-anvil/install.sh");
     let assigned = |var: &str| {
-        let prefix = format!("{var}=");
-        let values: Vec<&str> = script
-            .lines()
-            .filter_map(|line| line.strip_prefix(prefix.as_str()))
-            .filter_map(|value| value.split_whitespace().next())
-            .collect();
-        assert_eq!(values.len(), 1, "install.sh assigns {var} once");
-        values.first().copied().unwrap_or_default().to_owned()
+        assigned_value(&script, var).unwrap_or_else(|reason| panic!("install.sh: {reason}"))
     };
     assert_eq!(assigned("VERSION"), BASE_ANVIL_RELEASE);
     assert_eq!(assigned("SOURCE_COMMIT"), BASE_ANVIL_COMMIT);
@@ -712,6 +705,102 @@ fn pinned_build_matches_install_sh() {
             row.archive_sha256.to_string(),
             "{}: the archive digest drifted from install.sh; derive the anvil digest again",
             row.uname
+        );
+    }
+}
+
+/// The value the Bash script `script` assigns `var`, read with `xtask check-base-rev`'s rule:
+/// lines split at `\n` only (a CRLF line keeps its `\r`), one line starting with `<var>=`, at
+/// column 0, whose value is one plain word followed by the line end or by blanks and an optional
+/// comment, and, outside full-line comments, no other mention of `var` than `$var` or `${var}`
+/// (so `export var=…`, `var+=…`, `read var` and the like cannot change it unseen).
+fn assigned_value(script: &str, var: &str) -> Result<String, String> {
+    let prefix = format!("{var}=");
+    let mut assignments = script
+        .split('\n')
+        .filter(|line| line.trim_start().starts_with(&prefix));
+    let line = assignments
+        .next()
+        .ok_or_else(|| format!("no `{prefix}` line"))?;
+    if assignments.next().is_some() {
+        return Err(format!("more than one `{prefix}` line"));
+    }
+    let rest = line
+        .strip_prefix(&prefix)
+        .ok_or_else(|| format!("`{line}` does not start its line"))?;
+    let (value, after) = rest.split_at(rest.find([' ', '\t']).unwrap_or(rest.len()));
+    let after = after.trim_start_matches([' ', '\t']);
+    let plain = !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
+    if !plain || !(after.is_empty() || after.starts_with('#')) {
+        return Err(format!("`{line}` does not assign {var} one plain word"));
+    }
+    let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    for other in script
+        .split('\n')
+        .filter(|other| *other != line && !other.trim_start().starts_with('#'))
+    {
+        let expanded = other.match_indices(var).all(|(at, _)| {
+            let before = other.get(..at).unwrap_or_default();
+            let after = other.get(at + var.len()..).unwrap_or_default();
+            let whole_word = !before.bytes().next_back().is_some_and(word)
+                && !after.bytes().next().is_some_and(word);
+            !whole_word
+                || (before.ends_with("${") && after.starts_with('}'))
+                || before.ends_with('$')
+        });
+        if !expanded {
+            return Err(format!("`{other}` names {var} outside its assignment"));
+        }
+    }
+    Ok(value.to_owned())
+}
+
+#[test]
+fn install_sh_is_read_as_check_base_rev_reads_it() {
+    // The PR-03 bypass review: this reader skipped lines that did not start with `<var>=` and
+    // stripped `\r`, so a later `export SOURCE_COMMIT=…` or a CRLF line went unseen.
+    let pin = "571865d16650580623d69a1eba4840badbaa1843";
+    let script = |second: &str| {
+        format!(
+            "set -eu\nSOURCE_COMMIT={pin}     # base/base-anvil\n{second}\necho \"$SOURCE_COMMIT\"\n"
+        )
+    };
+    assert_eq!(
+        assigned_value(&script(""), "SOURCE_COMMIT").as_deref(),
+        Ok(pin)
+    );
+    assert_eq!(
+        assigned_value(
+            &script("verify --source-digest \"${SOURCE_COMMIT}\" --also $SOURCE_COMMIT/x"),
+            "SOURCE_COMMIT"
+        )
+        .as_deref(),
+        Ok(pin),
+        "expansions are fine"
+    );
+    for second in [
+        "export SOURCE_COMMIT=0000000000000000000000000000000000000000",
+        "SOURCE_COMMIT+=00",
+        "read -r SOURCE_COMMIT <<< x",
+        "true; SOURCE_COMMIT=x",
+        "  SOURCE_COMMIT=x",
+        "echo hi # SOURCE_COMMIT=x (a trailing comment fails closed, as in xtask)",
+    ] {
+        assert!(
+            assigned_value(&script(second), "SOURCE_COMMIT").is_err(),
+            "{second:?} could change the value"
+        );
+    }
+    for glued in [
+        format!("SOURCE_COMMIT={pin}#note"),
+        format!("SOURCE_COMMIT={pin}\r"),
+    ] {
+        assert!(
+            assigned_value(&format!("{glued}\n"), "SOURCE_COMMIT").is_err(),
+            "{glued:?} assigns more than the commit in Bash"
         );
     }
 }
