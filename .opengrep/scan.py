@@ -105,7 +105,8 @@ BLOCKQUOTE = re.compile(r"^(?:[ ]{0,3}>[ ]?)+")
 # rustdoc's code-block attributes (`LangString::parse`): any other word names another language.
 RUST_ATTR = re.compile(r"should_panic|no_run|ignore|ignore-.+")
 # Attributes that mark a block as Rust even after another word (`text,compile_fail` is Rust).
-RUST_MARK = re.compile(r"rust|test_harness|compile_fail|standalone_crate|rust\d{4}|E\d{4}")
+# An error code (`E0599`) is not one on a stable toolchain: alone it names another language.
+RUST_MARK = re.compile(r"rust|test_harness|compile_fail|standalone_crate|rust\d{4}")
 
 
 def columns(text: str) -> int:
