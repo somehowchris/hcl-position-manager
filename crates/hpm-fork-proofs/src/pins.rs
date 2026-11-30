@@ -2,9 +2,13 @@
 //!
 //! - **The base-anvil build** ([`BASE_ANVIL_BUILD`]). The harness resolves the build directory as
 //!   `scripts/base-anvil/verify.sh` does and qualifies the build before it launches a node
-//!   ([`crate::AnvilNode::qualify`]): the binary's SHA-256 must equal its line in the
-//!   `SHA256SUMS` file `install.sh` wrote after verifying the release, and only a binary that
-//!   passes is run, as `anvil --version`, which must report the pinned version and commit.
+//!   ([`crate::AnvilNode::qualify`]). It copies the installed `anvil` into a fresh directory only
+//!   this process writes and makes both read-only, then checks the copy: its SHA-256 must equal
+//!   the digest compiled into this crate for the platform ([`PlatformDigest`], derived from the
+//!   release archive whose SHA-256 `install.sh` pins), and only then is the copy run, as
+//!   `anvil --version`, which must report the pinned version and commit. The node runs from that
+//!   same copy ([`NodeExecutable`]), so the bytes checked are the bytes that run, and nothing in
+//!   the writable install directory vouches for itself.
 //! - **The Base fork RPC** ([`base_fork_url`]), never publicnode by default.
 //! - **One fork block per scenario** ([`ForkScenario`], the pin table).
 //!
@@ -14,17 +18,21 @@
 
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, OpenOptions, Permissions};
 use std::io;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use alloy_primitives::{B256, b256};
+use tempfile::TempDir;
 
 use crate::error::ForkProofError;
 use crate::node::{ANVIL_EXECUTABLE, AnvilLaunchConfig, LaunchRefusal, PinnedForkBlock};
 
-/// A node build, pinned by release tag, reported version and source commit.
+/// A node build, pinned by release tag, reported version, source commit and the SHA-256 of its
+/// `anvil` on every platform `install.sh` installs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct NodeBuildPin {
@@ -34,6 +42,38 @@ pub struct NodeBuildPin {
     pub version: &'static str,
     /// Source commit `anvil --version` reports (`install.sh`'s `SOURCE_COMMIT`).
     pub commit: &'static str,
+    /// The `anvil` digest per platform; the harness runs no other bytes.
+    pub anvil_digests: &'static [PlatformDigest],
+}
+
+impl NodeBuildPin {
+    /// The pinned `anvil` SHA-256 for the platform `os`/`arch` (`std::env::consts` names).
+    #[must_use]
+    pub fn anvil_digest(&self, os: &str, arch: &str) -> Option<B256> {
+        self.anvil_digests
+            .iter()
+            .find(|row| row.os == os && row.arch == arch)
+            .map(|row| row.anvil_sha256)
+    }
+}
+
+/// The SHA-256 of a pinned build's `anvil` on one platform, compiled into the harness.
+///
+/// Derived once from the release archive whose SHA-256 `install.sh` pins for the platform: the
+/// archive was downloaded, checked against that pin, and its `anvil` hashed. A unit test holds
+/// `archive_sha256` equal to `install.sh`'s row, so a re-pin of the script fails until the
+/// digests are derived again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PlatformDigest {
+    /// `std::env::consts::OS` (`linux`, `macos`).
+    pub os: &'static str,
+    /// `std::env::consts::ARCH` (`x86_64`, `aarch64`).
+    pub arch: &'static str,
+    /// SHA-256 of the release archive (`install.sh`'s `SHA` for the platform).
+    pub archive_sha256: B256,
+    /// SHA-256 of the `anvil` binary in that archive.
+    pub anvil_sha256: B256,
 }
 
 /// The pinned base-anvil build: Base's Foundry fork at the Denim release (design §11.1, D4).
@@ -41,10 +81,37 @@ pub const BASE_ANVIL_BUILD: NodeBuildPin = NodeBuildPin {
     release: "v1.5.1",
     version: "1.6.0-v1.5.1",
     commit: "571865d16650580623d69a1eba4840badbaa1843",
+    anvil_digests: &BASE_ANVIL_DIGESTS,
 };
 
-/// The checksum file `install.sh` writes next to the binaries it verified (`sha256sum -c` format).
-const CHECKSUMS_FILE: &str = "SHA256SUMS";
+/// base-anvil v1.5.1's `anvil` per platform, from the four release archives `install.sh` pins
+/// (derived 2026-11-30; the linux-x86_64 digest also matches an attested install).
+const BASE_ANVIL_DIGESTS: [PlatformDigest; 4] = [
+    PlatformDigest {
+        os: "linux",
+        arch: "x86_64",
+        archive_sha256: b256!("0x9fc087a687e48ec626bcac9d86e67737f7cf095d11bd2033227fe4ccbdcb14ff"),
+        anvil_sha256: b256!("0xd62576b709edf9a605b8d0d68707f1454c20f1e1c451db312951138ae46f05b8"),
+    },
+    PlatformDigest {
+        os: "linux",
+        arch: "aarch64",
+        archive_sha256: b256!("0xb8d4e274b7a1a96ac6c6aa1eaff61258da54edc37283e29134d5db3a231d42ab"),
+        anvil_sha256: b256!("0x1a1aab32ec410f0b79c8c639ce69c1587de3b6865aa7db3c93624f0c93ddb819"),
+    },
+    PlatformDigest {
+        os: "macos",
+        arch: "aarch64",
+        archive_sha256: b256!("0x9078ca5bb8fb877a47cb3164714c87ffd50fe7f852d33319c3c0968215d71853"),
+        anvil_sha256: b256!("0x25456925c3d9d2f960e6f4bbccf46606ae0e3f5b1fc822f5c55c29b2ddd1d352"),
+    },
+    PlatformDigest {
+        os: "macos",
+        arch: "x86_64",
+        archive_sha256: b256!("0x5a583064bfbc3a5e72430091b83550d9e4b1fb8b6a1aecdc8230824d99ec726d"),
+        anvil_sha256: b256!("0x56bec5f209a017a92da758bec496c56afd8526d7896726c60b5cdff4ef7cbe78"),
+    },
+];
 
 /// Names the directory that holds the pinned base-anvil build (as `verify.sh`).
 const BASE_ANVIL_BIN_DIR_ENV: &str = "BASE_ANVIL_BIN_DIR";
@@ -138,6 +205,19 @@ pub fn base_fork_url() -> Result<String, ForkProofError> {
     resolve_base_fork_url(&process_env)
 }
 
+/// The pinned base-anvil build directory, resolved as `verify.sh` does.
+///
+/// It is `$BASE_ANVIL_BIN_DIR`, else `${BASE_ANVIL_HOME:-$HOME/.local/share/hpm/base-anvil}/v1.5.1`;
+/// an empty variable counts as unset. Qualify the build there with [`crate::AnvilNode::qualify`]
+/// and run only the [`NodeExecutable`] it returns.
+///
+/// # Errors
+///
+/// Returns [`ForkProofError::LaunchConfig`] when none of the variables is set.
+pub fn base_anvil_bin_dir() -> Result<PathBuf, ForkProofError> {
+    resolve_base_anvil_bin_dir(&process_env)
+}
+
 fn resolve_base_fork_url(
     env: &impl Fn(&str) -> Option<OsString>,
 ) -> Result<String, ForkProofError> {
@@ -212,16 +292,23 @@ pub enum BinaryRefusal {
         /// Why the operating system refused it.
         kind: io::ErrorKind,
     },
-    /// No `SHA256SUMS` line vouches for the binary: the file is missing, unreadable, or lists
-    /// no checksum for it. `install.sh` writes it.
-    NoChecksum,
-    /// `SHA256SUMS` has a malformed line or lists the binary twice.
-    MalformedChecksums,
+    /// The pin has no `anvil` digest for this platform.
+    UnpinnedPlatform {
+        /// `std::env::consts::OS`.
+        os: &'static str,
+        /// `std::env::consts::ARCH`.
+        arch: &'static str,
+    },
+    /// The binary could not be copied into a private, read-only run directory.
+    Staging {
+        /// Why the operating system refused it.
+        kind: io::ErrorKind,
+    },
     /// Neither `sha256sum` nor `shasum` could hash the binary.
     NoDigest,
-    /// The binary's SHA-256 differs from its `SHA256SUMS` line.
+    /// The binary's SHA-256 differs from the pinned digest for this platform.
     Checksum {
-        /// The digest `SHA256SUMS` lists.
+        /// The pinned digest.
         expected: B256,
         /// The binary's digest.
         found: B256,
@@ -243,17 +330,18 @@ impl fmt::Display for BinaryRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unusable { kind } => write!(f, "cannot be opened or executed ({kind})"),
-            Self::NoChecksum => write!(
+            Self::UnpinnedPlatform { os, arch } => write!(
                 f,
-                "no {CHECKSUMS_FILE} line vouches for it; install the build with scripts/base-anvil/install.sh, which writes that file"
+                "has no pinned digest for {os}-{arch}; scripts/base-anvil/install.sh supports linux and macos on x86_64 and aarch64"
             ),
-            Self::MalformedChecksums => {
-                write!(f, "{CHECKSUMS_FILE} has a malformed or repeated line")
-            }
+            Self::Staging { kind } => write!(
+                f,
+                "cannot be copied into a private read-only run directory ({kind})"
+            ),
             Self::NoDigest => f.write_str("neither sha256sum nor shasum could hash it"),
             Self::Checksum { expected, found } => write!(
                 f,
-                "SHA-256 {found} differs from {CHECKSUMS_FILE} ({expected}); reinstall with scripts/base-anvil/install.sh"
+                "SHA-256 {found} differs from the pinned {expected}; reinstall with scripts/base-anvil/install.sh"
             ),
             Self::NoVersionReport => {
                 f.write_str("`anvil --version` failed or printed no version and commit")
@@ -271,40 +359,120 @@ impl fmt::Display for BinaryRefusal {
     }
 }
 
-/// Qualifies the build in `bin_dir` against `pin`. The checksum comes first, so a binary that
-/// `install.sh` did not vouch for never runs.
+/// A node executable the harness runs, and keeps alive while the node runs.
+///
+/// For the pinned build it is a private copy ([`stage_and_qualify`]): the installed binary is
+/// copied into a fresh directory under the system temporary directory (`TMPDIR`) that only this
+/// process created, both are made read-only, the copy is hashed and version-checked, and the
+/// node runs from that same copy. Dropping the executable removes the copy. For stock `anvil` it
+/// is the configured program, unchecked.
+#[derive(Debug)]
+pub struct NodeExecutable {
+    path: PathBuf,
+    staged: Option<StagedCopy>,
+}
+
+impl NodeExecutable {
+    /// The configured stock program (a bare `anvil` resolves through `PATH`).
+    pub(crate) const fn unchecked(path: PathBuf) -> Self {
+        Self { path, staged: None }
+    }
+
+    /// The program to run: the checked copy for a pinned build.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether this is a checked private copy of a pinned build.
+    #[must_use]
+    pub const fn is_checked_copy(&self) -> bool {
+        self.staged.is_some()
+    }
+}
+
+/// The private run directory of a checked copy. It is read-only while the copy exists; dropping
+/// it makes the directory writable again so the temporary directory can be removed.
+#[derive(Debug)]
+struct StagedCopy {
+    dir: TempDir,
+}
+
+impl Drop for StagedCopy {
+    fn drop(&mut self) {
+        // A read-only directory keeps its entries; `TempDir` removes it right after this.
+        if let Err(e) = std::fs::set_permissions(self.dir.path(), Permissions::from_mode(0o700)) {
+            tracing::warn!(dir = %self.dir.path().display(), error = %e, "cannot reopen the node's run directory for removal");
+        }
+    }
+}
+
+/// Owner read and execute, nothing else: the copy and its directory while the node runs.
+const READ_ONLY_EXECUTABLE: u32 = 0o500;
+
+/// Times a run is retried while the freshly written copy is still open for writing in a
+/// concurrently forked child (`ETXTBSY`).
+const BUSY_RETRIES: u32 = 50;
+
+/// Qualifies the build in `bin_dir` against `pin` on this platform; see [`stage_and_qualify`].
 pub(crate) fn qualify_build(
     bin_dir: &Path,
     pin: &'static NodeBuildPin,
-) -> Result<(), BinaryRefusal> {
-    let binary = bin_dir.join(ANVIL_EXECUTABLE);
-    let found = sha256_file(&binary)?;
-    let checksums = std::fs::read_to_string(bin_dir.join(CHECKSUMS_FILE))
-        .map_err(|_| BinaryRefusal::NoChecksum)?;
-    let expected = checksum_entry(&checksums, ANVIL_EXECUTABLE)?;
+) -> Result<NodeExecutable, BinaryRefusal> {
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let expected = pin
+        .anvil_digest(os, arch)
+        .ok_or(BinaryRefusal::UnpinnedPlatform { os, arch })?;
+    stage_and_qualify(bin_dir, pin, expected)
+}
+
+/// Copies `<bin_dir>/anvil` into a private read-only run directory, checks the copy's SHA-256
+/// against `expected` and only then runs the copy as `--version` against `pin`. The returned
+/// executable is that copy, so the bytes checked are the bytes that run; a binary swapped into
+/// `bin_dir` afterwards is never run, and one swapped in while the copy is taken fails the
+/// checksum.
+pub(crate) fn stage_and_qualify(
+    bin_dir: &Path,
+    pin: &'static NodeBuildPin,
+    expected: B256,
+) -> Result<NodeExecutable, BinaryRefusal> {
+    let executable = stage(&bin_dir.join(ANVIL_EXECUTABLE))?;
+    let found = sha256_file(executable.path())?;
     if found != expected {
         return Err(BinaryRefusal::Checksum { expected, found });
     }
-    check_build(&version_report(&binary)?, pin)
+    check_build(&version_report(executable.path())?, pin)?;
+    Ok(executable)
 }
 
-/// The digest `checksums` (`sha256sum` output) lists for `name`.
-fn checksum_entry(checksums: &str, name: &str) -> Result<B256, BinaryRefusal> {
-    let mut listed = None;
-    for line in checksums.lines().filter(|line| !line.trim().is_empty()) {
-        let (digest, file) = checksum_line(line).ok_or(BinaryRefusal::MalformedChecksums)?;
-        if file == name && listed.replace(digest).is_some() {
-            return Err(BinaryRefusal::MalformedChecksums);
-        }
+/// Copies `source` into a fresh run directory and makes the copy and the directory read-only.
+fn stage(source: &Path) -> Result<NodeExecutable, BinaryRefusal> {
+    let staging = |e: io::Error| BinaryRefusal::Staging { kind: e.kind() };
+    let mut from = File::open(source).map_err(|e| BinaryRefusal::Unusable { kind: e.kind() })?;
+    let dir = tempfile::Builder::new()
+        .prefix("hpm-anvil-")
+        .tempdir()
+        .map_err(staging)?;
+    std::fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).map_err(staging)?;
+    let path = dir.path().join(ANVIL_EXECUTABLE);
+    {
+        let mut to = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&path)
+            .map_err(staging)?;
+        io::copy(&mut from, &mut to).map_err(staging)?;
+        to.sync_all().map_err(staging)?;
     }
-    listed.ok_or(BinaryRefusal::NoChecksum)
-}
-
-/// One `sha256sum` line: `<digest>  <name>` (text mode) or `<digest> *<name>` (binary mode).
-fn checksum_line(line: &str) -> Option<(B256, &str)> {
-    let (digest, rest) = line.split_once(' ')?;
-    let name = rest.strip_prefix(' ').or_else(|| rest.strip_prefix('*'))?;
-    Some((hex_digest(digest)?, name))
+    std::fs::set_permissions(&path, Permissions::from_mode(READ_ONLY_EXECUTABLE))
+        .map_err(staging)?;
+    std::fs::set_permissions(dir.path(), Permissions::from_mode(READ_ONLY_EXECUTABLE))
+        .map_err(staging)?;
+    Ok(NodeExecutable {
+        path,
+        staged: Some(StagedCopy { dir }),
+    })
 }
 
 /// A SHA-256 digest written as exactly 64 hex digits.
@@ -346,14 +514,31 @@ fn digest_from_tool_output(stdout: &[u8]) -> Option<B256> {
     hex_digest(text.split_whitespace().next()?)
 }
 
+/// Runs `run`, retrying while the program is busy (`ETXTBSY`: a child forked elsewhere in the
+/// process inherited the copy's write descriptor and has not exec'd yet).
+pub(crate) fn run_retrying_busy<T>(mut run: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut tries = 0_u32;
+    loop {
+        match run() {
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && tries < BUSY_RETRIES => {
+                tries = tries.saturating_add(1);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
 /// What `<binary> --version` prints.
 fn version_report(binary: &Path) -> Result<String, BinaryRefusal> {
-    let out = Command::new(binary)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|e| BinaryRefusal::Unusable { kind: e.kind() })?;
+    let out: Output = run_retrying_busy(|| {
+        Command::new(binary)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+    })
+    .map_err(|e| BinaryRefusal::Unusable { kind: e.kind() })?;
     if out.status.success() {
         String::from_utf8(out.stdout).map_err(|_| BinaryRefusal::NoVersionReport)
     } else {
@@ -389,13 +574,13 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fmt::Write as _;
     use std::os::unix::ffi::OsStringExt;
-    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
 
     use alloy_primitives::Address;
 
     use super::*;
     use crate::harness::EphemeralAnvilHarness;
-    use crate::node::{AnvilNode, BaseUpgradeName, ForkSource};
+    use crate::node::{AnvilNode, BaseUpgradeName, ForkSource, NodeProcess};
 
     /// Every scenario of the pin table.
     const SCENARIOS: [ForkScenario; 1] = [ForkScenario::HarnessNode];
@@ -443,29 +628,26 @@ mod tests {
     }
 
     /// A build directory whose `anvil` prints `report`, exits with `exit` and leaves a `ran`
-    /// marker next to itself, so a test can tell whether the harness executed it.
-    fn fake_build(report: &str, exit: u8) -> tempfile::TempDir {
+    /// marker in the build directory (by absolute path, since it runs from a read-only copy),
+    /// so a test can tell whether the harness executed it.
+    fn fake_build(report: &str, exit: u8) -> TempDir {
         let dir = tempfile::tempdir().unwrap();
         let script = format!(
-            "#!/bin/sh\ntouch \"$(dirname \"$0\")/ran\"\nprintf '%s' '{report}'\nexit {exit}\n"
+            "#!/bin/sh\ntouch '{}'\nprintf '%s' '{report}'\nexit {exit}\n",
+            dir.path().join("ran").display()
         );
         let anvil = dir.path().join("anvil");
         std::fs::write(&anvil, script).unwrap();
-        std::fs::set_permissions(&anvil, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&anvil, Permissions::from_mode(0o755)).unwrap();
         dir
     }
 
-    /// Writes the `SHA256SUMS` line `install.sh` would write for the build's current `anvil`.
-    fn vouch(dir: &Path) {
-        let digest = sha256_file(&dir.join("anvil")).unwrap();
-        std::fs::write(
-            dir.join(CHECKSUMS_FILE),
-            format!("{}  anvil\n{}  cast\n", hex::encode(digest), "0".repeat(64)),
-        )
-        .unwrap();
+    /// The SHA-256 of the build's current `anvil`, as a pin would record it.
+    fn digest(dir: &Path) -> B256 {
+        sha256_file(&dir.join("anvil")).unwrap()
     }
 
-    /// Appends a line to the build's `anvil`, so it no longer matches its `SHA256SUMS` line.
+    /// Appends a line to the build's `anvil`, so it no longer matches its recorded digest.
     fn tamper(dir: &Path) {
         let anvil = dir.join("anvil");
         let mut script = std::fs::read_to_string(&anvil).unwrap();
@@ -480,7 +662,8 @@ mod tests {
         }
     }
 
-    /// Why `node` failed to qualify, if it failed with a `NodeBinary` naming its binary.
+    /// Why `node` failed to qualify against the compiled-in pin, if it failed with a
+    /// `NodeBinary` naming its binary.
     fn refusal(node: &AnvilNode) -> Option<BinaryRefusal> {
         match node.qualify() {
             Err(ForkProofError::NodeBinary { path, reason })
@@ -492,8 +675,17 @@ mod tests {
         }
     }
 
+    /// Qualifies the build in `dir` as if `expected` were the pinned digest.
+    fn qualify_as_pinned(dir: &Path, expected: B256) -> Result<NodeExecutable, BinaryRefusal> {
+        stage_and_qualify(dir, &BASE_ANVIL_BUILD, expected)
+    }
+
     fn ran(dir: &Path) -> bool {
         dir.join("ran").exists()
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
     #[test]
@@ -629,7 +821,7 @@ mod tests {
         let bin = work.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         std::fs::write(bin.join("cast"), stub).unwrap();
-        std::fs::set_permissions(bin.join("cast"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(bin.join("cast"), Permissions::from_mode(0o755)).unwrap();
         let path = format!(
             "{}:{}",
             bin.display(),
@@ -895,48 +1087,6 @@ mod tests {
     }
 
     #[test]
-    fn checksums_read_text_and_binary_mode_lines() {
-        let text = format!("{ABC_SHA256}  anvil\n\n{}  cast\n", "1".repeat(64));
-        assert_eq!(
-            checksum_entry(&text, "anvil").unwrap().to_string(),
-            format!("0x{ABC_SHA256}")
-        );
-        let binary = format!("{} *forge\n{ABC_SHA256} *anvil\n", "2".repeat(64));
-        assert_eq!(
-            checksum_entry(&binary, "anvil").unwrap().to_string(),
-            format!("0x{ABC_SHA256}")
-        );
-    }
-
-    #[test]
-    fn checksums_refuse_missing_repeated_and_malformed_lines() {
-        let other = format!("{ABC_SHA256}  cast\n");
-        assert_eq!(
-            checksum_entry(&other, "anvil"),
-            Err(BinaryRefusal::NoChecksum)
-        );
-        assert_eq!(checksum_entry("", "anvil"), Err(BinaryRefusal::NoChecksum));
-        let twice = format!("{ABC_SHA256}  anvil\n{ABC_SHA256}  anvil\n");
-        assert_eq!(
-            checksum_entry(&twice, "anvil"),
-            Err(BinaryRefusal::MalformedChecksums)
-        );
-        for malformed in [
-            format!("{ABC_SHA256} anvil"),
-            format!("0x{ABC_SHA256}  anvil"),
-            format!("{}  anvil", ABC_SHA256.trim_start_matches('b')),
-            format!("{}g  anvil", ABC_SHA256.trim_start_matches('b')),
-            String::from("anvil"),
-        ] {
-            assert_eq!(
-                checksum_entry(&malformed, "anvil"),
-                Err(BinaryRefusal::MalformedChecksums),
-                "{malformed}"
-            );
-        }
-    }
-
-    #[test]
     fn digest_tool_hashes_the_file_on_standard_input() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("abc");
@@ -986,60 +1136,140 @@ mod tests {
         }
     }
 
+    /// The pin table covers every platform `install.sh` installs, row for row: the archive digest
+    /// equals the script's pinned `SHA`, so a re-pin fails here until the `anvil` digests are
+    /// derived again.
     #[test]
-    fn qualify_accepts_the_vouched_pinned_build() {
+    fn pins_digests_match_every_install_sh_platform() {
+        let install = repo_file("scripts/base-anvil/install.sh");
+        let rows: BTreeSet<(&str, &str, String)> = install
+            .lines()
+            .filter_map(|line| {
+                let (platform, rest) = line.trim().split_once(')')?;
+                let (uname_os, uname_arch) = platform.split_once('-')?;
+                let sha = rest.split("SHA=").nth(1)?.split_whitespace().next()?;
+                let os = match uname_os {
+                    "Linux" => "linux",
+                    "Darwin" => "macos",
+                    _ => return None,
+                };
+                let arch = match uname_arch {
+                    "x86_64" => "x86_64",
+                    "aarch64" | "arm64" => "aarch64",
+                    _ => return None,
+                };
+                Some((os, arch, format!("0x{sha}")))
+            })
+            .collect();
+        let pinned: BTreeSet<(&str, &str, String)> = BASE_ANVIL_BUILD
+            .anvil_digests
+            .iter()
+            .map(|row| (row.os, row.arch, row.archive_sha256.to_string()))
+            .collect();
+        assert_eq!(rows.len(), 4, "install.sh pins four platforms");
+        assert_eq!(pinned, rows, "one digest row per install.sh platform");
+        assert_eq!(
+            pinned.len(),
+            BASE_ANVIL_BUILD.anvil_digests.len(),
+            "no platform twice"
+        );
+        assert_eq!(
+            BASE_ANVIL_BUILD
+                .anvil_digest("linux", "x86_64")
+                .map(|d| d.to_string()),
+            Some(String::from(
+                "0xd62576b709edf9a605b8d0d68707f1454c20f1e1c451db312951138ae46f05b8"
+            )),
+            "the attested linux-x86_64 anvil"
+        );
+        assert_eq!(BASE_ANVIL_BUILD.anvil_digest("windows", "x86_64"), None);
+    }
+
+    #[test]
+    fn qualify_runs_the_pinned_build_from_a_private_read_only_copy() {
         let build = fake_build(PINNED_REPORT, 0);
-        vouch(build.path());
-        assert!(base_aware(build.path()).qualify().is_ok());
+        let executable = qualify_as_pinned(build.path(), digest(build.path())).unwrap();
+        assert!(ran(build.path()), "the copy was asked for its version");
+
+        let copy = executable.path().to_path_buf();
+        let run_dir = copy.parent().unwrap().to_path_buf();
+        assert!(executable.is_checked_copy());
+        assert_ne!(
+            run_dir,
+            build.path(),
+            "it runs outside the install directory"
+        );
+        assert_eq!(
+            std::fs::read(&copy).unwrap(),
+            std::fs::read(build.path().join("anvil")).unwrap(),
+            "the copy is byte for byte the checked binary"
+        );
+        assert_eq!(mode(&copy), 0o500, "the copy is read-only");
+        assert_eq!(mode(&run_dir), 0o500, "its directory is read-only");
+        drop(executable);
         assert!(
-            ran(build.path()),
-            "the vouched build was asked for its version"
+            !run_dir.exists(),
+            "dropping the executable removes the copy"
         );
     }
 
     #[test]
-    fn qualify_never_runs_a_binary_its_checksum_does_not_vouch_for() {
+    fn qualify_never_runs_a_binary_whose_digest_is_not_pinned() {
         let build = fake_build(PINNED_REPORT, 0);
-        vouch(build.path());
+        let pinned = digest(build.path());
         tamper(build.path());
         assert!(matches!(
-            refusal(&base_aware(build.path())),
-            Some(BinaryRefusal::Checksum { expected, found }) if expected != found
+            qualify_as_pinned(build.path(), pinned),
+            Err(BinaryRefusal::Checksum { expected, found }) if expected == pinned && found != pinned
         ));
         assert!(!ran(build.path()), "a tampered binary never runs");
     }
 
+    /// The install directory cannot vouch for itself: a `SHA256SUMS` written next to a binary is
+    /// not read, only the digest compiled in for the platform counts.
     #[test]
-    fn qualify_needs_the_checksum_file_install_sh_writes() {
+    fn qualify_ignores_checksums_in_the_install_directory() {
         let build = fake_build(PINNED_REPORT, 0);
-        assert_eq!(
-            refusal(&base_aware(build.path())),
-            Some(BinaryRefusal::NoChecksum)
-        );
-        assert!(!ran(build.path()), "an unvouched binary never runs");
+        std::fs::write(
+            build.path().join("SHA256SUMS"),
+            format!("{}  anvil\n", hex::encode(digest(build.path()))),
+        )
+        .unwrap();
+        let pinned = BASE_ANVIL_BUILD.anvil_digest(std::env::consts::OS, std::env::consts::ARCH);
+        let refused = refusal(&base_aware(build.path()));
+        match pinned {
+            Some(pinned) => assert!(
+                matches!(refused, Some(BinaryRefusal::Checksum { expected, .. }) if expected == pinned),
+                "{refused:?}"
+            ),
+            None => assert!(
+                matches!(refused, Some(BinaryRefusal::UnpinnedPlatform { .. })),
+                "{refused:?}"
+            ),
+        }
+        assert!(!ran(build.path()), "a self-vouched binary never runs");
     }
 
     #[test]
     fn qualify_refuses_another_build_or_no_report() {
         let stock = fake_build(STOCK_REPORT, 0);
-        vouch(stock.path());
         assert!(matches!(
-            refusal(&base_aware(stock.path())),
-            Some(BinaryRefusal::Build { version, .. }) if version == "1.10.0-stable"
+            qualify_as_pinned(stock.path(), digest(stock.path())),
+            Err(BinaryRefusal::Build { version, .. }) if version == "1.10.0-stable"
         ));
         let failing = fake_build(PINNED_REPORT, 3);
-        vouch(failing.path());
-        assert_eq!(
-            refusal(&base_aware(failing.path())),
-            Some(BinaryRefusal::NoVersionReport)
-        );
+        assert!(matches!(
+            qualify_as_pinned(failing.path(), digest(failing.path())),
+            Err(BinaryRefusal::NoVersionReport)
+        ));
     }
 
     #[test]
     fn qualify_reports_a_missing_binary_and_skips_stock_nodes() {
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(
-            refusal(&base_aware(empty.path())),
+            refusal(&base_aware(empty.path()))
+                .filter(|_| cfg!(any(target_os = "linux", target_os = "macos"))),
             Some(BinaryRefusal::Unusable {
                 kind: io::ErrorKind::NotFound
             })
@@ -1047,11 +1277,112 @@ mod tests {
         let stock = AnvilNode::Stock {
             bin: empty.path().join("anvil"),
         };
-        assert!(stock.qualify().is_ok(), "stock anvil has no pinned build");
+        let executable = stock.qualify().unwrap();
+        assert!(
+            !executable.is_checked_copy(),
+            "stock anvil has no pinned build"
+        );
+        assert_eq!(executable.path(), empty.path().join("anvil"));
     }
 
-    /// The harness qualifies a Base-aware node before it launches one: a tampered build never
-    /// runs at all, and another build runs only as `--version`.
+    /// A script that prints `report`, exits 0, and leaves `marker` behind when it runs.
+    fn marking_script(report: &str, marker: &Path) -> String {
+        format!(
+            "#!/bin/sh\ntouch '{}'\nprintf '%s' '{report}'\nexit 0\n",
+            marker.display()
+        )
+    }
+
+    /// Replaces the build's `anvil` by rename, as an attacker with write access to the install
+    /// directory would.
+    fn swap_in(dir: &Path, script: &str) {
+        let staged = dir.join("anvil.swap");
+        std::fs::write(&staged, script).unwrap();
+        std::fs::set_permissions(&staged, Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&staged, dir.join("anvil")).unwrap();
+    }
+
+    /// The node runs the bytes that were checked: a binary swapped into the install directory
+    /// after qualification never runs, at launch or ever.
+    #[test]
+    fn qualify_a_binary_swapped_in_after_qualification_never_runs() {
+        let build = tempfile::tempdir().unwrap();
+        let good_ran = build.path().join("good-ran");
+        let bad_ran = build.path().join("bad-ran");
+        swap_in(build.path(), &marking_script(PINNED_REPORT, &good_ran));
+        let executable = Arc::new(qualify_as_pinned(build.path(), digest(build.path())).unwrap());
+        std::fs::remove_file(&good_ran).unwrap();
+
+        swap_in(build.path(), &marking_script(PINNED_REPORT, &bad_ran));
+        let cfg = AnvilLaunchConfig::base_denim_fork(
+            build.path().to_path_buf(),
+            String::from("http://127.0.0.1:1"),
+            BASE_DENIM_PIN,
+            build.path().join("cache"),
+        );
+        let mut process = NodeProcess::start(&cfg, &executable, 1).unwrap();
+        while process.exit_status().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!bad_ran.exists(), "the swapped-in binary ran");
+        assert!(good_ran.exists(), "the qualified bytes ran");
+    }
+
+    /// A binary swapped in and out while qualification runs is either refused or never seen: no
+    /// qualification ever runs it, and every accepted copy is the pinned bytes.
+    #[test]
+    fn qualify_a_binary_swapped_during_qualification_never_runs() {
+        let build = tempfile::tempdir().unwrap();
+        let good_ran = build.path().join("good-ran");
+        let bad_ran = build.path().join("bad-ran");
+        let good = marking_script(PINNED_REPORT, &good_ran);
+        let bad = marking_script(PINNED_REPORT, &bad_ran);
+        swap_in(build.path(), &good);
+        let pinned = digest(build.path());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let swapper = {
+            let (dir, stop) = (build.path().to_path_buf(), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut swaps = 0_u32;
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let script = if swaps.is_multiple_of(2) { &bad } else { &good };
+                    let staged = dir.join(format!("anvil.swap{swaps}"));
+                    std::fs::write(&staged, script).unwrap();
+                    std::fs::set_permissions(&staged, Permissions::from_mode(0o755)).unwrap();
+                    std::fs::rename(&staged, dir.join("anvil")).unwrap();
+                    swaps = swaps.wrapping_add(1);
+                }
+                swaps
+            })
+        };
+        let (mut accepted, mut refused) = (0_u32, 0_u32);
+        for _ in 0..60 {
+            match qualify_as_pinned(build.path(), pinned) {
+                Ok(executable) => {
+                    accepted = accepted.saturating_add(1);
+                    assert_eq!(sha256_file(executable.path()).unwrap(), pinned);
+                }
+                Err(BinaryRefusal::Checksum { found, .. }) => {
+                    refused = refused.saturating_add(1);
+                    assert_ne!(found, pinned);
+                }
+                Err(other) => assert!(
+                    matches!(other, BinaryRefusal::Unusable { .. }),
+                    "a swap between rename and open: {other:?}"
+                ),
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let swaps = swapper.join().unwrap();
+        assert!(swaps > 0, "the binary was swapped");
+        assert!(
+            !bad_ran.exists(),
+            "a swapped-in binary ran ({accepted} accepted, {refused} refused)"
+        );
+    }
+
+    /// The harness qualifies a Base-aware node before it launches one, against the digest
+    /// compiled in for the platform: a build that is not those bytes never runs at all.
     #[tokio::test]
     async fn qualify_runs_before_spawn() {
         let spawn_refusal = |dir: &Path| {
@@ -1068,20 +1399,22 @@ mod tests {
                 }
             }
         };
-        let tampered = fake_build(PINNED_REPORT, 0);
-        vouch(tampered.path());
-        tamper(tampered.path());
-        assert!(matches!(
-            spawn_refusal(tampered.path()).await,
-            Some(BinaryRefusal::Checksum { .. })
-        ));
-        assert!(!ran(tampered.path()), "spawn never ran the tampered build");
-
-        let stock = fake_build(STOCK_REPORT, 0);
-        vouch(stock.path());
-        assert!(matches!(
-            spawn_refusal(stock.path()).await,
-            Some(BinaryRefusal::Build { .. })
-        ));
+        let unpinned_platform = BASE_ANVIL_BUILD
+            .anvil_digest(std::env::consts::OS, std::env::consts::ARCH)
+            .is_none();
+        for report in [PINNED_REPORT, STOCK_REPORT] {
+            let build = fake_build(report, 0);
+            let refused = spawn_refusal(build.path()).await;
+            assert!(
+                matches!(refused, Some(BinaryRefusal::Checksum { .. }))
+                    || (unpinned_platform
+                        && matches!(refused, Some(BinaryRefusal::UnpinnedPlatform { .. }))),
+                "{refused:?}"
+            );
+            assert!(
+                !ran(build.path()),
+                "spawn never ran a build that is not the pin"
+            );
+        }
     }
 }

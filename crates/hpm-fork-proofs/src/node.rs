@@ -22,6 +22,7 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, B256, address};
@@ -29,7 +30,9 @@ use hpm_domain::Chain;
 use hpm_sim::{BASE_BERYL_TIMESTAMP, MAINNET_BPO2_TIMESTAMP};
 
 use crate::error::ForkProofError;
-use crate::pins::{BASE_ANVIL_BUILD, BinaryRefusal, qualify_build};
+use crate::pins::{
+    BASE_ANVIL_BUILD, BinaryRefusal, NodeExecutable, qualify_build, run_retrying_busy,
+};
 
 /// How long a stopping node gets between `SIGTERM` and `SIGKILL`.
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -119,15 +122,19 @@ impl AnvilNode {
         }
     }
 
-    /// Checks that a Base-aware node is the pinned build ([`BASE_ANVIL_BUILD`]); the harness
-    /// calls it before it launches the node (design §11.1). Stock nodes are not pinned.
+    /// The executable to launch. A Base-aware node must be the pinned build
+    /// ([`BASE_ANVIL_BUILD`]): its `anvil` is copied into a private read-only run directory, the
+    /// copy's SHA-256 must equal the digest compiled in for this platform, and only then does the
+    /// copy run as `--version`, which must report the pinned version and commit. The node then
+    /// runs from that same copy (design §11.1). Stock nodes are not pinned and run as configured.
+    /// The harness qualifies once before it launches a node.
     ///
     /// # Errors
     ///
     /// Returns [`ForkProofError::NodeBinary`] with the check that failed ([`BinaryRefusal`]).
-    pub fn qualify(&self) -> Result<(), ForkProofError> {
+    pub fn qualify(&self) -> Result<NodeExecutable, ForkProofError> {
         match self {
-            Self::Stock { .. } => Ok(()),
+            Self::Stock { .. } => Ok(NodeExecutable::unchecked(self.program().into_owned())),
             Self::BaseAware { bin_dir, .. } => {
                 qualify_build(bin_dir, &BASE_ANVIL_BUILD).map_err(|reason| {
                     ForkProofError::NodeBinary {
@@ -505,18 +512,24 @@ fn send_sigterm(pid: u32) -> io::Result<()> {
 const STDERR_TAIL_BYTES: u64 = 4_096;
 
 /// A running `anvil` process. Dropping it stops the node with `SIGTERM`, then `SIGKILL` after
-/// [`SHUTDOWN_GRACE`], and reaps it, so no node outlives its harness.
+/// [`SHUTDOWN_GRACE`], and reaps it, so no node outlives its harness; only then is its
+/// executable released (a checked copy is removed with it).
 pub(crate) struct NodeProcess {
     child: Child,
     stderr: File,
+    _executable: Arc<NodeExecutable>,
 }
 
 impl NodeProcess {
-    /// Launches `cfg.node` with [`anvil_args`] on `port`; standard error goes to an anonymous
-    /// temporary file read back by [`Self::stderr_tail`]. The caller qualifies the node first
-    /// ([`AnvilNode::qualify`]).
-    pub(crate) fn start(cfg: &AnvilLaunchConfig, port: u16) -> Result<Self, ForkProofError> {
-        let program = cfg.node.program();
+    /// Launches `executable` (what [`AnvilNode::qualify`] returned for `cfg.node`) with
+    /// [`anvil_args`] on `port`; standard error goes to an anonymous temporary file read back by
+    /// [`Self::stderr_tail`].
+    pub(crate) fn start(
+        cfg: &AnvilLaunchConfig,
+        executable: &Arc<NodeExecutable>,
+        port: u16,
+    ) -> Result<Self, ForkProofError> {
+        let program = executable.path();
         let stderr = tempfile::tempfile().map_err(|e| ForkProofError::AnvilProcess {
             detail: format!("failed creating the node's stderr log: {e}"),
         })?;
@@ -525,14 +538,21 @@ impl NodeProcess {
             .map_err(|e| ForkProofError::AnvilProcess {
                 detail: format!("failed sharing the node's stderr log: {e}"),
             })?;
-        let child = Command::new(program.as_ref())
-            .args(anvil_args(cfg, port))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(child_stderr))
-            .spawn()
-            .map_err(|e| spawn_error(&program, &e))?;
-        Ok(Self { child, stderr })
+        let child = run_retrying_busy(|| {
+            let child_stderr = child_stderr.try_clone()?;
+            Command::new(program)
+                .args(anvil_args(cfg, port))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(child_stderr))
+                .spawn()
+        })
+        .map_err(|e| spawn_error(program, &e))?;
+        Ok(Self {
+            child,
+            stderr,
+            _executable: Arc::clone(executable),
+        })
     }
 
     /// The process's exit status if it has exited, without blocking.
@@ -1094,7 +1114,7 @@ mod tests {
             },
             remote(),
         );
-        let err = NodeProcess::start(&cfg, 1).unwrap_err();
+        let err = cfg.node.qualify().unwrap_err();
         assert!(
             matches!(
                 &err,
@@ -1105,13 +1125,34 @@ mod tests {
             ),
             "{err}"
         );
+        let stock = AnvilLaunchConfig::new(
+            Chain::Base,
+            AnvilNode::Stock {
+                bin: PathBuf::from("/nonexistent/hpm/anvil"),
+            },
+            remote(),
+        );
+        let executable = Arc::new(stock.node.qualify().unwrap());
+        let err = NodeProcess::start(&stock, &executable, 1).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                ForkProofError::NodeBinary {
+                    path,
+                    reason: BinaryRefusal::Unusable { kind: io::ErrorKind::NotFound },
+                } if path == Path::new("/nonexistent/hpm/anvil")
+            ),
+            "{err}"
+        );
     }
 
     #[test]
     fn spawn_detects_a_lost_port_race() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let mut node = NodeProcess::start(&AnvilLaunchConfig::local_mainnet(), port).unwrap();
+        let cfg = AnvilLaunchConfig::local_mainnet();
+        let executable = Arc::new(cfg.node.qualify().unwrap());
+        let mut node = NodeProcess::start(&cfg, &executable, port).unwrap();
         let started = Instant::now();
         let status = loop {
             if let Some(status) = node.exit_status().unwrap() {
