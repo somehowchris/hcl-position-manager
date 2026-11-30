@@ -13,8 +13,8 @@ Pure, `#![no_std]`, zero-dependency financial verification kernels forming the f
 | :--- | :--- | :--- |
 | A | `fixed_point`, `risk_guards` | Checked `mul_div`, basis points, drain, slippage and health guards |
 | B | `allocation_and_rewrites` | Claim attribution, pro-rata allocation, tree NAV, netting and rewrite witnesses |
-| C | `schedule_and_approval` | DAG order certificates and approval gating |
-| D | `policy_math` | Desired-state policy math: exact splits, allocation checks and tolerance bands |
+| C | `schedule_and_approval` | DAG order certificates, approval gating and gate-block freshness |
+| D | `policy_math` | Desired-state policy math: exact splits, allocation checks, tolerance bands, round conservation and cooldown gates |
 
 ## Quick Example
 
@@ -40,8 +40,8 @@ Shares become exact amounts (floors, remainder to the last entry), which are val
 
 ```rust
 use hpm_kernel::{
-    ExactAllocationCheck, check_exact_allocation, deviation_exceeds, share_within_tolerance,
-    split_exact_u128,
+    ExactAllocationCheck, TimeGate, check_exact_allocation, deviation_exceeds, evaluate_time_gate,
+    share_within_tolerance, split_exact_u128, verify_round_conservation,
 };
 
 let mut amounts = [0u128; 3];
@@ -57,4 +57,15 @@ assert!(!share_within_tolerance(334, 1_000, 3_339, 0).unwrap());
 // 1_011 against a target of 1_000 with a 1 % band and a minimum change of 5.
 assert!(deviation_exceeds(1_011, 1_000, 100, 5).unwrap());
 assert!(!deviation_exceeds(1_010, 1_000, 100, 5).unwrap());
+
+// A round that received 1_000 moved 600 + 300 and carried 100.
+assert!(verify_round_conservation(1_000, &[600, 300], 100).is_ok());
+
+// A 47 h cooldown after `last` opens exactly at `last + 169_200`.
+let last = 1_700_000_000;
+assert_eq!(
+    evaluate_time_gate(last + 169_199, last, 169_200).unwrap(),
+    TimeGate::Deferred { earliest_secs: last + 169_200 }
+);
+assert_eq!(evaluate_time_gate(last + 169_200, last, 169_200).unwrap(), TimeGate::Open);
 ```

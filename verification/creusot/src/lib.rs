@@ -10,11 +10,12 @@
 //! - [`kernel_b_allocation_nav`]: Claim-attribution conservation, pro-rata floor allocation with
 //!   exact remainder conservation, anti-double-counting nested tree NAV aggregation, opposing-flow
 //!   netting, and `FC-06` flow/netting rewrite validation.
-//! - [`kernel_c_schedule_approval`]: DAG topological acyclicity certificate and `FC-01` / `FC-07`
-//!   `ExecutionId` + expiry + receipt-availability approval gating.
+//! - [`kernel_c_schedule_approval`]: DAG topological acyclicity certificate, `FC-01` / `FC-07`
+//!   `ExecutionId` + expiry + receipt-availability approval gating, and gate-block freshness.
 //! - [`kernel_d_policy_math`]: exact splits of positive weights (floors, remainder to the last
-//!   entry, `Σ out == total`), validation of explicit allocations, and exact tolerance bands
-//!   (`deviation_exceeds`, `share_within_tolerance`) as 256-bit cross products.
+//!   entry, `Σ out == total`), validation of explicit allocations, exact tolerance bands
+//!   (`deviation_exceeds`, `share_within_tolerance`) as 256-bit cross products, bucket-round
+//!   conservation and cooldown gates.
 
 #![no_std]
 
@@ -39,6 +40,7 @@ pub use kernel_c_schedule_approval::{
     verify_topo_order,
 };
 pub use kernel_d_policy_math::{
-    ExactAllocationCheck, check_exact_allocation, deviation_exceeds, share_within_tolerance,
-    split_exact_u128,
+    ExactAllocationCheck, TimeGate, check_exact_allocation, deviation_exceeds, evaluate_time_gate,
+    share_within_tolerance, split_exact_u128, verify_round_conservation,
 };
+pub use kernel_c_schedule_approval::{GateFreshness, evaluate_gate_freshness};
