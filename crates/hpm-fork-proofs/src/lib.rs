@@ -5,7 +5,8 @@
 //!
 //! Strictly enforces:
 //! - ZERO account impersonation and ZERO balance, storage, code or nonce cheats anywhere in this
-//!   crate.
+//!   crate; the fork clock moves only through [`ChainClock`], forward and tied to a named gate
+//!   shown from both sides (`ADR-003` amendment 1).
 //! - Anvil dev account #0 only funds fresh keys; no other dev account plays any role
 //!   ([`admit_account`]).
 //! - ZERO `alloy-signer-local` imports (all transaction signing delegates strictly to `hpm-exec`).
@@ -14,11 +15,16 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+pub mod clock;
 pub mod error;
 pub mod fixtures;
 pub mod harness;
 pub mod node;
 
+pub use clock::{
+    BlockStamp, CallProbe, ChainClock, ChainTime, ClockAdvance, ClockRefusal, GateDirection,
+    GateEvidence, GateObservation, GateProbe, GateSide, PlanExpectation, RevertExpectation,
+};
 pub use error::ForkProofError;
 pub use fixtures::{
     ERC4626_VAULT_CREATION_HEX, HPM_POST_CONDITION_GUARD_CREATION_HEX,

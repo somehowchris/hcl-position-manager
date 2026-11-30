@@ -10,6 +10,7 @@ use hpm_rpc::RpcError;
 use hpm_runtime::RuntimeError;
 use hpm_sim::SimError;
 
+use crate::clock::ClockRefusal;
 use crate::node::{AccountRefusal, PinnedForkBlock, ProofRole};
 
 /// Concrete typed error returned by the ephemeral real-EOA Anvil fork proof harness.
@@ -80,6 +81,10 @@ pub enum ForkProofError {
         /// Why.
         reason: AccountRefusal,
     },
+    /// The chain clock refused a move or a gate was not shown from both sides (ADR-003
+    /// amendment 1, design §11.4).
+    #[error("chain clock: {0}")]
+    Clock(#[from] ClockRefusal),
     /// `hpm-runtime` orchestration error.
     #[error("runtime orchestration failed: {0}")]
     Runtime(#[from] Box<RuntimeError>),

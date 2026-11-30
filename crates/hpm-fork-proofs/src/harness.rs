@@ -2,7 +2,8 @@
 //!
 //! Strictly enforces:
 //! - Zero account impersonation and zero balance, storage, code or nonce cheats: the node is
-//!   launched only with the flags of [`crate::node::anvil_args`].
+//!   launched only with the flags of [`crate::node::anvil_args`], and the only clock control is
+//!   [`crate::clock::ChainClock`] (ADR-003 amendment 1).
 //! - ALL local EOA funding transfers, contract deployments, competing transactions, and `DeFi`
 //!   execution bundles are real ECDSA-signed EIP-1559 transactions (`eth_sendRawTransaction`)
 //!   signed strictly through `hpm-exec` (`ExecutionSigner`, `sign_eoa_tx_to_raw_rlp`, `Broadcaster`).
@@ -16,7 +17,6 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use alloy_consensus::TxEip1559;
@@ -32,8 +32,8 @@ use hpm_domain::{
     MetamorphicPolicy, ProtocolId, RawCalldataPolicy, RiskMandate,
 };
 use hpm_exec::{
-    BroadcastClock, Broadcaster, ExecutionJournal, ExecutionMode, ExecutionSigner,
-    LocalPrivateKeySigner, ReconciliationOutcome, sign_eoa_tx_to_raw_rlp,
+    Broadcaster, ExecutionJournal, ExecutionMode, ExecutionSigner, LocalPrivateKeySigner,
+    ReconciliationOutcome, sign_eoa_tx_to_raw_rlp,
 };
 use hpm_execution_ir::{SealedCodePin, SealedProxyExpectation};
 use hpm_lowering::{
@@ -59,6 +59,7 @@ use hpm_sim::{
 use tempfile::TempDir;
 use url::Url;
 
+use crate::clock::ChainTime;
 use crate::error::ForkProofError;
 use crate::fixtures::{
     MULTICALL3_CREATION_HEX, WETH9_CREATION_HEX, build_erc4626_vault_initcode, decode_hex_bytecode,
@@ -156,7 +157,7 @@ pub struct LiveForkProofReport {
 pub struct EphemeralAnvilHarness {
     node: NodeProcess,
     chain: Chain,
-    pinned_clock_secs: Option<u64>,
+    chain_time: ChainTime,
     rpc_url: Url,
     erpc: Arc<ErpcClient>,
     raw_rpc: RpcClient,
@@ -191,7 +192,7 @@ impl EphemeralAnvilHarness {
         for attempt in 1..=PORT_ATTEMPTS {
             let port = reserve_loopback_port()?;
             let node = NodeProcess::start(&cfg, port)?;
-            let mut harness = Self::connect(node, &cfg, port)?;
+            let mut harness = Self::connect(node, cfg.chain, port)?;
             match harness.wait_until_ready(cfg.startup_timeout).await? {
                 Readiness::Ready => {
                     harness.check_fork_pin(&cfg.source).await?;
@@ -208,12 +209,7 @@ impl EphemeralAnvilHarness {
     }
 
     /// Builds the loopback clients and the genesis funder for `node` listening on `port`.
-    fn connect(
-        node: NodeProcess,
-        cfg: &AnvilLaunchConfig,
-        port: u16,
-    ) -> Result<Self, ForkProofError> {
-        let chain = cfg.chain;
+    fn connect(node: NodeProcess, chain: Chain, port: u16) -> Result<Self, ForkProofError> {
         let rpc_url = loopback_url(port)?;
         validate_erpc_url(
             &rpc_url,
@@ -234,10 +230,7 @@ impl EphemeralAnvilHarness {
         Ok(Self {
             node,
             chain,
-            pinned_clock_secs: match cfg.source {
-                ForkSource::Local { timestamp, .. } => Some(timestamp),
-                ForkSource::Remote { .. } | ForkSource::Unpinned { .. } => None,
-            },
+            chain_time: ChainTime::starting_at(0),
             rpc_url,
             erpc,
             raw_rpc,
@@ -249,6 +242,12 @@ impl EphemeralAnvilHarness {
     #[must_use]
     pub const fn chain(&self) -> Chain {
         self.chain
+    }
+
+    /// The node's chain-head time, which every runtime built by [`Self::build_runtime`] reads.
+    #[must_use]
+    pub const fn chain_time(&self) -> &ChainTime {
+        &self.chain_time
     }
 
     /// Borrows the loopback JSON-RPC URL (`http://127.0.0.1:<port>`).
@@ -558,6 +557,12 @@ impl EphemeralAnvilHarness {
     /// Builds an [`HpmRuntime`] configured against this ephemeral Anvil node, workspace
     /// `ContractRegistry`, and durable `redb` `Broadcaster` in `journal_path`.
     ///
+    /// The broadcaster reads the node's chain-head time ([`Self::chain_time`]) on every chain and
+    /// in every launch mode, so expiry checks follow the fork after a
+    /// [`crate::clock::ChainClock`] advance. This is the in-process form of the runtime's
+    /// `[runtime] mode = "local-fork"` (DD-35); the runtime configuration gains that mode in
+    /// task 19.2.
+    ///
     /// # Errors
     ///
     /// Returns [`ForkProofError`] if registry loading, runtime config, or broadcaster creation
@@ -577,14 +582,11 @@ impl EphemeralAnvilHarness {
             SafeErc20ReturnPolicy::RecordManifestForPostVerification;
 
         let journal = ExecutionJournal::open(journal_path)?;
-        let broadcaster = match self.pinned_clock_secs {
-            Some(ts) => Arc::new(Broadcaster::with_clock(
-                self.build_erpc_client()?,
-                journal,
-                BroadcastClock::Deterministic(Arc::new(AtomicU64::new(ts))),
-            )?),
-            None => Arc::new(Broadcaster::new(self.build_erpc_client()?, journal)?),
-        };
+        let broadcaster = Arc::new(Broadcaster::with_clock(
+            self.build_erpc_client()?,
+            journal,
+            self.chain_time.broadcast_clock(),
+        )?);
         let fork_erpc = Arc::new(self.build_erpc_client()?);
 
         Ok(HpmRuntime::new(config, registry)
@@ -898,15 +900,15 @@ impl EphemeralAnvilHarness {
             if let Some(status) = self.node.exit_status()? {
                 return self.exited_early(status);
             }
-            if self
+            if let Ok(head) = self
                 .erpc
                 .fetch_snapshot_header(self.chain, BlockNumberOrTag::Latest)
                 .await
-                .is_ok()
             {
                 if let Some(status) = self.node.exit_status()? {
                     return self.exited_early(status);
                 }
+                self.chain_time.observe_head(head.timestamp);
                 return Ok(Readiness::Ready);
             }
             if start.elapsed() >= timeout {
@@ -1526,17 +1528,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawn_local_node_serves_its_genesis() {
+    async fn spawn_local_node_seeds_chain_time_from_genesis() {
         let cfg = AnvilLaunchConfig::local_mainnet();
-        let ForkSource::Local {
-            number, timestamp, ..
-        } = cfg.source
-        else {
+        let ForkSource::Local { timestamp, .. } = cfg.source else {
             return;
         };
         let harness = EphemeralAnvilHarness::spawn(cfg).await.unwrap();
-        let head = harness.latest_header().await.unwrap();
-        assert_eq!((head.block_number, head.timestamp), (number, timestamp));
+        assert_eq!(harness.chain_time().now_unix_secs(), timestamp);
+        assert_eq!(harness.latest_header().await.unwrap().timestamp, timestamp);
     }
 
     #[tokio::test]
