@@ -13,7 +13,7 @@
 # their ceilings in their own PRs.
 
 [crates]
-hpm-accounting   = { max_clones = 46 }
+hpm-accounting   = { max_clones = 48 }  # 46 + 2: per-slice internal-transfer lots and typed ledger entry ids (PR-09)
 hpm-api          = { max_clones = 0 }
 hpm-bridge       = { max_clones = 11 }
 hpm-cli          = { max_clones = 1 }
