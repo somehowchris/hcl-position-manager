@@ -9,7 +9,9 @@
 //! An EOA layer (the holder of an EOA stack, or a Safe's submitter) carries an [`EoaCode`], which
 //! has no contract variant: observed contract code at such an address is refused when the layer is
 //! built or deserialised ([`EoaAccount::observed`], `E1208`), so it never gets an EOA's caller
-//! capabilities. Safe owners keep the full [`AccountCode`].
+//! capabilities. Safe owners keep the full [`AccountCode`]. A [`SafeAccount`] is built only by
+//! [`SafeAccount::new`] (deserialisation included), which refuses a submitter at the Safe proxy or
+//! its singleton and a submitter that is also an owner observed with other code (`E1208`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -118,6 +120,25 @@ pub enum AccountError {
         /// Code hash observed at the address.
         code_hash: B256,
     },
+    /// A Safe's submitter is the Safe proxy or its singleton, which hold contract code.
+    #[error("Safe submitter {submitter} is the Safe proxy or its singleton, not an EOA")]
+    SubmitterIsSafeContract {
+        /// Submitter address.
+        submitter: Address,
+    },
+    /// A Safe's submitter is also an owner, and the two observations of its code differ.
+    #[error(
+        "Safe submitter {address} is also an owner, observed with code {owner_code:?} as an owner \
+         and {submitter_code:?} as the submitter"
+    )]
+    SubmitterCodeMismatch {
+        /// Address of the submitter and owner.
+        address: Address,
+        /// Code pinned for the owner.
+        owner_code: AccountCode,
+        /// Code pinned for the submitter.
+        submitter_code: EoaCode,
+    },
 }
 
 impl AccountError {
@@ -125,7 +146,9 @@ impl AccountError {
     #[must_use]
     pub const fn diag_code(&self) -> DiagCode {
         match self {
-            Self::ContractCode { .. } => DiagCode::E1208,
+            Self::ContractCode { .. }
+            | Self::SubmitterIsSafeContract { .. }
+            | Self::SubmitterCodeMismatch { .. } => DiagCode::E1208,
         }
     }
 }
@@ -276,16 +299,78 @@ fn deserialize_owner_pairs<'de, D: Deserializer<'de>>(
 }
 
 /// A Safe holder and the EOA that submits its transactions.
+///
+/// Built only by [`SafeAccount::new`], which deserialisation also goes through (same JSON as a
+/// struct of the two fields, unknown fields refused), so the submitter is never the Safe proxy or
+/// its singleton, and a submitter that is also an owner has one code observation.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "SafeAccountWire")]
 pub struct SafeAccount {
     /// The Safe as observed at the pinned block.
-    pub safe: SafePin,
+    safe: SafePin,
     /// EOA that submits `execTransaction`; it holds no position and has no contract code.
-    pub submitter: EoaAccount,
+    submitter: EoaAccount,
+}
+
+/// JSON form of a [`SafeAccount`] before [`SafeAccount::new`] checks it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SafeAccountWire {
+    safe: SafePin,
+    submitter: EoaAccount,
+}
+
+impl TryFrom<SafeAccountWire> for SafeAccount {
+    type Error = AccountError;
+
+    fn try_from(wire: SafeAccountWire) -> Result<Self, AccountError> {
+        Self::new(wire.safe, wire.submitter)
+    }
 }
 
 impl SafeAccount {
+    /// Pairs a Safe with the EOA that submits its transactions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccountError::SubmitterIsSafeContract`] (`E1208`) if the submitter is the Safe
+    /// proxy or its singleton, and [`AccountError::SubmitterCodeMismatch`] (`E1208`) if the
+    /// submitter is also an owner whose pinned code differs from the submitter's.
+    pub fn new(safe: SafePin, submitter: EoaAccount) -> Result<Self, AccountError> {
+        let address = submitter.address;
+        if [safe.address, safe.singleton].contains(&address) {
+            return Err(AccountError::SubmitterIsSafeContract { submitter: address });
+        }
+        if let Some(&owner_code) = safe.owners.get(&address)
+            && owner_code != AccountCode::from(submitter.code)
+        {
+            return Err(AccountError::SubmitterCodeMismatch {
+                address,
+                owner_code,
+                submitter_code: submitter.code,
+            });
+        }
+        Ok(Self { safe, submitter })
+    }
+
+    /// The Safe as observed at the pinned block.
+    #[must_use]
+    pub const fn safe(&self) -> &SafePin {
+        &self.safe
+    }
+
+    /// EOA that submits `execTransaction`.
+    #[must_use]
+    pub const fn submitter(&self) -> &EoaAccount {
+        &self.submitter
+    }
+
+    /// The Safe and its submitter.
+    #[must_use]
+    pub fn into_parts(self) -> (SafePin, EoaAccount) {
+        (self.safe, self.submitter)
+    }
+
     /// Writes the Safe pin, then the submitter.
     pub fn write_canonical(&self, w: &mut CanonicalWriter) {
         self.safe.write_canonical(w);
@@ -430,13 +515,13 @@ mod tests {
     }
 
     fn safe_stack(safe: SafePin, submitter_code: EoaCode) -> AccountStack {
-        AccountStack::Safe(Box::new(SafeAccount {
-            safe,
-            submitter: EoaAccount {
-                address: SUBMITTER,
-                code: submitter_code,
-            },
-        }))
+        let submitter = EoaAccount {
+            address: SUBMITTER,
+            code: submitter_code,
+        };
+        AccountStack::Safe(Box::new(
+            SafeAccount::new(safe, submitter).expect("valid Safe account"),
+        ))
     }
 
     fn digest(stack: &AccountStack) -> B256 {
@@ -576,13 +661,16 @@ mod tests {
             edit(&mut pin);
             assert_ne!(digest(&safe_stack(pin, EoaCode::Empty)), base, "edit #{i}");
         }
-        let other_submitter = AccountStack::Safe(Box::new(SafeAccount {
-            safe: safe_pin(),
-            submitter: EoaAccount {
-                address: HOLDER,
-                code: EoaCode::Empty,
-            },
-        }));
+        let other_submitter = AccountStack::Safe(Box::new(
+            SafeAccount::new(
+                safe_pin(),
+                EoaAccount {
+                    address: HOLDER,
+                    code: EoaCode::Empty,
+                },
+            )
+            .expect("valid Safe account"),
+        ));
         assert_ne!(digest(&other_submitter), base, "submitter address");
         assert_ne!(
             digest(&eoa_stack(EoaCode::Empty)),
@@ -705,6 +793,84 @@ mod tests {
             let eoa = EoaAccount::observed(HOLDER, code).map(|eoa| AccountCode::from(eoa.code));
             assert_eq!(eoa, Ok(code), "{code:?} is an EOA's code");
         }
+    }
+
+    /// The Safe stack as JSON with the submitter at `submitter` and the owners `owners`.
+    fn safe_json_with(submitter: Address, owners: &serde_json::Value) -> serde_json::Value {
+        let mut json =
+            serde_json::to_value(safe_stack(safe_pin(), EoaCode::Empty)).expect("serialises");
+        if let Some(address) = json
+            .get_mut("submitter")
+            .and_then(|submitter| submitter.get_mut("address"))
+        {
+            *address = serde_json::json!(submitter);
+        }
+        if let Some(pinned) = json.get_mut("safe").and_then(|safe| safe.get_mut("owners")) {
+            pinned.clone_from(owners);
+        }
+        json
+    }
+
+    #[test]
+    fn account_safe_submitter_is_an_eoa_beside_the_safe() {
+        let owners = serde_json::json!([[OWNER_LOW, AccountCode::Empty]]);
+        let singleton = safe_pin().singleton;
+        for (why, submitter) in [("the Safe proxy", SAFE), ("the Safe singleton", singleton)] {
+            assert!(
+                serde_json::from_value::<AccountStack>(safe_json_with(submitter, &owners)).is_err(),
+                "a submitter at {why}"
+            );
+        }
+        let contract_owner =
+            serde_json::json!([[OWNER_LOW, AccountCode::Contract(B256::repeat_byte(0x0b))]]);
+        assert!(
+            serde_json::from_value::<AccountStack>(safe_json_with(OWNER_LOW, &contract_owner))
+                .is_err(),
+            "a submitter that is an owner observed with contract code"
+        );
+        let delegated_owner =
+            serde_json::json!([[OWNER_LOW, AccountCode::Delegated7702(DELEGATE)]]);
+        assert!(
+            serde_json::from_value::<AccountStack>(safe_json_with(OWNER_LOW, &delegated_owner))
+                .is_err(),
+            "a submitter that is an owner observed with other code"
+        );
+        let parsed = serde_json::from_value::<AccountStack>(safe_json_with(OWNER_LOW, &owners));
+        assert_eq!(
+            parsed.map(|stack| stack.submitter()).ok(),
+            Some(OWNER_LOW),
+            "an owner may submit when both observations agree"
+        );
+
+        let eoa = |address| EoaAccount {
+            address,
+            code: EoaCode::Empty,
+        };
+        for submitter in [SAFE, singleton] {
+            let refused = SafeAccount::new(safe_pin(), eoa(submitter));
+            assert_eq!(
+                refused,
+                Err(AccountError::SubmitterIsSafeContract { submitter }),
+                "{submitter}"
+            );
+            assert_eq!(refused.map_err(|e| e.diag_code()), Err(DiagCode::E1208));
+        }
+        let owner_code = AccountCode::Contract(B256::repeat_byte(0x0b));
+        let refused = SafeAccount::new(safe_pin(), eoa(OWNER_HIGH));
+        assert_eq!(
+            refused,
+            Err(AccountError::SubmitterCodeMismatch {
+                address: OWNER_HIGH,
+                owner_code,
+                submitter_code: EoaCode::Empty,
+            }),
+            "OWNER_HIGH is pinned as a contract"
+        );
+        assert_eq!(refused.map_err(|e| e.diag_code()), Err(DiagCode::E1208));
+        let account = SafeAccount::new(safe_pin(), eoa(OWNER_LOW)).expect("an EOA owner submits");
+        assert_eq!(account.submitter().address, OWNER_LOW);
+        assert_eq!(account.safe(), &safe_pin());
+        assert_eq!(account.into_parts(), (safe_pin(), eoa(OWNER_LOW)));
     }
 
     #[test]

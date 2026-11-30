@@ -1241,22 +1241,22 @@ fn holder_capabilities_meet_caller_context_requirements_per_account_stack() {
         code: EoaCode::Empty,
     };
     let eoa = holder_capabilities(&AccountStack::Eoa(submitter));
-    let safe = holder_capabilities(&AccountStack::Safe(Box::new(SafeAccount {
-        safe: SafePin {
-            address: SAFE,
-            version: SafeVersion::V1_4_1,
-            singleton: TARGET_A,
-            singleton_codehash: B256::repeat_byte(0x51),
-            proxy_codehash: B256::repeat_byte(0x52),
-            owners: BTreeMap::from([(SENDER, AccountCode::Empty)]),
-            threshold: 1,
-            tx_guard: Address::ZERO,
-            modules: BTreeSet::new(),
-            fallback_handler: Address::ZERO,
-            nonce: U256::ZERO,
-        },
-        submitter,
-    })));
+    let pin = SafePin {
+        address: SAFE,
+        version: SafeVersion::V1_4_1,
+        singleton: TARGET_A,
+        singleton_codehash: B256::repeat_byte(0x51),
+        proxy_codehash: B256::repeat_byte(0x52),
+        owners: BTreeMap::from([(SENDER, AccountCode::Empty)]),
+        threshold: 1,
+        tx_guard: Address::ZERO,
+        modules: BTreeSet::new(),
+        fallback_handler: Address::ZERO,
+        nonce: U256::ZERO,
+    };
+    let safe = holder_capabilities(&AccountStack::Safe(Box::new(
+        SafeAccount::new(pin, submitter).expect("valid Safe account"),
+    )));
 
     for requirement in [
         CallerContextRequirement::ContextAgnostic,
