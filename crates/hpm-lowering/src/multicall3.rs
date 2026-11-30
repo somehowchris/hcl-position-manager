@@ -16,7 +16,7 @@ use hpm_execution_ir::{BackendCapFlags, LoweredPayload, Multicall3Call, backend_
 use crate::error::{LoweringError, LoweringWarning};
 use crate::spec::{
     CallArg, CallFailureMode, CallKind, LoweringCall, LoweringPolicy, LoweringRequest,
-    MAINNET_USDT_ADDRESS, OptionalClaimPolicy, SafeErc20ReturnPolicy,
+    MAINNET_USDT_ADDRESS, OptionalClaimPolicy, SafeErc20ReturnPolicy, require_caller_context,
 };
 use crate::weiroll::enforce_call_arg_fc03;
 
@@ -470,17 +470,13 @@ fn lower_single_multicall3_entry(
         });
     }
 
-    if let Some(capability) = call.caller_context.missing_capability(caps) {
-        return Err(LoweringError::UnsupportedCapability {
-            code: DiagCode::E4005,
-            target: ExecutionTarget::Multicall3,
-            capability,
-            detail: format!(
-                "call #{idx} to {} requires {}, but Multicall3 invokes targets with msg.sender == {MULTICALL3_ADDRESS}; use RawCalldata or smart account",
-                call.target, call.caller_context
-            ),
-        });
-    }
+    require_caller_context(
+        idx,
+        call,
+        ExecutionTarget::Multicall3,
+        caps,
+        format_args!("Multicall3 ({MULTICALL3_ADDRESS})"),
+    )?;
 
     let allow_failure = match call.failure_mode {
         CallFailureMode::MustSucceed => false,
