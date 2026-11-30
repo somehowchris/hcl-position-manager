@@ -1,0 +1,28 @@
+// Fixture: fork-proof code outside ChainClock: the closed allowlist by prefix (ADR-003 C8),
+// and no clock call either (C4).
+
+pub fn harness(anvil_post_eth: U256, revm_post_eth: U256) -> Result<String, ForkProofError> {
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    rpc("evm_increaseTime", (60,))?;
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    rpc("evm_mine", ())?;
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    rpc("hardhat_setBalance", (who, amount))?;
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    rpc("tenderly_addBalance", (who, amount))?;
+    // An unnamed method is still outside the closed list.
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    rpc("anvil_nodeInfo", ())?;
+    // A key that merely starts with a banned prefix takes another name (design 11.4).
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    let key = "evm_gas_used";
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    let body = r#"{"method":"hardhat_metadata"}"#;
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    vm.deal(who, amount);
+    // ok: hpm-rust-no-vm-prank-or-impersonate
+    let message = format!("parity mismatch: anvil={anvil_post_eth}, revm={revm_post_eth}");
+    // ok: hpm-rust-no-vm-prank-or-impersonate
+    let evm_signed = anvil_post_eth;
+    Ok(message)
+}

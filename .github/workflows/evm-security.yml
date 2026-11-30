@@ -73,6 +73,9 @@ jobs:
             --config .opengrep/rules/hpm-web-guards.yaml \
             --sarif --output reports/opengrep.sarif \
             --error .
+      - name: Check Opengrep Rules Against Their Fixtures
+        # Every rule change must keep `.opengrep/fixtures/` reporting exactly its annotated findings.
+        run: python3 .opengrep/check-fixtures.py --opengrep /usr/local/bin/opengrep
       - name: Upload Opengrep SARIF
         if: always() && hashFiles('reports/opengrep.sarif') != ''
         uses: github/codeql-action/upload-sarif@v4

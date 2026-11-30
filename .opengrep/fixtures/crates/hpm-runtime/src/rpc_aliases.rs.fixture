@@ -1,0 +1,344 @@
+// Fixture: outside fork-proof code, every prefix spelling (anvil_, hardhat_, tenderly_, evm_) of
+// an impersonation, state cheat, rewind or clock method is banned by name (ADR-003 C2, C4, C8).
+
+/// Impersonation, state cheats and rewinds: banned everywhere, ChainClock included.
+pub const CHEATS: &[&str] = &[
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_impersonateAccount",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_impersonateAccount",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_impersonateAccount",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_impersonateAccount",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_stopImpersonatingAccount",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_stopImpersonatingAccount",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_stopImpersonatingAccount",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_stopImpersonatingAccount",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_autoImpersonateAccount",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_autoImpersonateAccount",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_autoImpersonateAccount",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_autoImpersonateAccount",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_impersonateSignature",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_impersonateSignature",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_impersonateSignature",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_impersonateSignature",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_setBalance",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_setBalance",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_setBalance",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_setBalance",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_addBalance",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_addBalance",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_addBalance",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_addBalance",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_setStorageAt",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_setStorageAt",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_setStorageAt",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_setStorageAt",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_setCode",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_setCode",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_setCode",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_setCode",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_setNonce",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_setNonce",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_setNonce",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_setNonce",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_setAccountNonce",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_setAccountNonce",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_setAccountNonce",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_setAccountNonce",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_dealERC20",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_dealERC20",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_dealERC20",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_dealERC20",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_setERC20Balance",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_setERC20Balance",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_setERC20Balance",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_setERC20Balance",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_setERC20Allowance",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_setERC20Allowance",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_setERC20Allowance",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_setERC20Allowance",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_setRpcUrl",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_setRpcUrl",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_setRpcUrl",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_setRpcUrl",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_setChainId",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_setChainId",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_setChainId",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_setChainId",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_setCoinbase",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_setCoinbase",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_setCoinbase",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_setCoinbase",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_setExecutor",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_setExecutor",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_setExecutor",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_setExecutor",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_setBlockGasLimit",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_setBlockGasLimit",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_setBlockGasLimit",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_setBlockGasLimit",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_setMinGasPrice",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_setMinGasPrice",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_setMinGasPrice",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_setMinGasPrice",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_setNextBlockBaseFeePerGas",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_setNextBlockBaseFeePerGas",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_setNextBlockBaseFeePerGas",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_setNextBlockBaseFeePerGas",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_dropTransaction",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_dropTransaction",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_dropTransaction",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_dropTransaction",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_dropAllTransactions",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_dropAllTransactions",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_dropAllTransactions",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_dropAllTransactions",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_removePoolTransactions",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_removePoolTransactions",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_removePoolTransactions",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_removePoolTransactions",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_snapshot",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_snapshot",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_snapshot",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_snapshot",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_revert",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_revert",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_revert",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_revert",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_reset",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_reset",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_reset",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_reset",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_rollback",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_rollback",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_rollback",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_rollback",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_reorg",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_reorg",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_reorg",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_reorg",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "anvil_loadState",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "hardhat_loadState",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "tenderly_loadState",
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    "evm_loadState",
+];
+
+/// Clock methods: only ChainClock (`crates/hpm-fork-proofs/src/clock.rs`) may issue them.
+pub const CLOCK: &[&str] = &[
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "anvil_increaseTime",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "hardhat_increaseTime",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "tenderly_increaseTime",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "evm_increaseTime",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "anvil_setNextBlockTimestamp",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "hardhat_setNextBlockTimestamp",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "tenderly_setNextBlockTimestamp",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "evm_setNextBlockTimestamp",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "anvil_setTime",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "hardhat_setTime",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "tenderly_setTime",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "evm_setTime",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "anvil_mine",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "hardhat_mine",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "tenderly_mine",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "evm_mine",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "anvil_mine_detailed",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "hardhat_mine_detailed",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "tenderly_mine_detailed",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "evm_mine_detailed",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "anvil_setBlockTimestampInterval",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "hardhat_setBlockTimestampInterval",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "tenderly_setBlockTimestampInterval",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "evm_setBlockTimestampInterval",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "anvil_removeBlockTimestampInterval",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "hardhat_removeBlockTimestampInterval",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "tenderly_removeBlockTimestampInterval",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "evm_removeBlockTimestampInterval",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "anvil_setIntervalMining",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "hardhat_setIntervalMining",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "tenderly_setIntervalMining",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "evm_setIntervalMining",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "anvil_setAutomine",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "hardhat_setAutomine",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "tenderly_setAutomine",
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    "evm_setAutomine",
+];
+
+pub async fn named_outside_strings(client: &Client) -> Result<(), Error> {
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    client.request("evm_revert", (snapshot_id,)).await?;
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    client.request("anvil_reset", ()).await?;
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    let body = r#"{"jsonrpc":"2.0","method":"evm_snapshot","params":[]}"#;
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    let body = format!("{{\"method\":\"evm_mine\",\"params\":[{n}]}}");
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    let args = ["--auto-impersonate"];
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    client.request("eth_sendUnsignedTransaction", (tx,)).await?;
+    Ok(())
+}
+
+// ok: hpm-rust-no-impersonation-or-state-cheats, hpm-rust-clock-rpc-only-in-chain-clock
+// Comments may name evm_revert, anvil_reset or evm_mine; so may doc comments:
+/// `evm_increaseTime` then `evm_mine` is the only clock move (ChainClock).
+pub fn legitimate_names(evm_succeeded: bool, anvil_post_eth: u64) -> (&'static str, &'static str) {
+    // ok: hpm-rust-no-impersonation-or-state-cheats, hpm-rust-clock-rpc-only-in-chain-clock
+    let metric = "evm_sim_requests_total";
+    // ok: hpm-rust-no-impersonation-or-state-cheats, hpm-rust-clock-rpc-only-in-chain-clock
+    let field = "evm_revert_reason";
+    // ok: hpm-rust-no-impersonation-or-state-cheats, hpm-rust-clock-rpc-only-in-chain-clock
+    let mined = "evm_mined_blocks";
+    /* comment-only block: evm_revert */
+    (metric, field)
+}
