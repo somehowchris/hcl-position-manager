@@ -59,7 +59,8 @@ pub use ids::{
     Sym, parse_eip55_address,
 };
 pub use policy::{
-    BorrowAuthority, HealthBand, MandateMode, MetamorphicPolicy, RawCalldataPolicy, RiskMandate,
+    BorrowAuthority, HealthBand, MandateMode, MandateV2, MetamorphicPolicy, OutflowCap,
+    RawCalldataPolicy, RecipientDecl, RiskMandate,
 };
 pub use source::{FileId, LineCol, SourceFile, SourceSpan};
 pub use stage::{

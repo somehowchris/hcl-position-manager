@@ -9,16 +9,16 @@
 //!   domain-separated BLAKE3, independent of JSON formatting or enum declaration order.
 
 use core::fmt;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256, U256};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::amount::{Bps, Quantity};
 use crate::canonical::CanonicalWriter;
 use crate::chain::Chain;
 use crate::error::DomainError;
-use crate::ids::{AssetId, ProtocolId};
+use crate::ids::{AssetId, AssetKind, ProtocolId};
 
 /// Explicit lending borrow policy under a [`RiskMandate`].
 #[expect(
@@ -382,5 +382,412 @@ impl<'de> Deserialize<'de> for RiskMandate {
             raw_calldata: w.raw_calldata,
             metamorphic: w.metamorphic,
         })
+    }
+}
+
+/// Schema 2.0.0 risk mandate (design §4.1). The v1 [`RiskMandate`] is unchanged.
+///
+/// Protocols are provider-module slugs hashed in full, so two custom protocols never share a
+/// hash. A `recipient` is payable only if listed in `recipients` (`E5031`) with at least one
+/// outflow cap (`E5035`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MandateV2 {
+    /// Mandate label.
+    pub name: String,
+    /// Chains positions may sit on.
+    #[serde(deserialize_with = "deserialize_unique_set")]
+    pub chains: BTreeSet<Chain>,
+    /// Protocol slugs of the provider modules positions may use.
+    #[serde(deserialize_with = "deserialize_unique_set")]
+    pub protocols: BTreeSet<String>,
+    /// Maximum swap slippage.
+    pub max_slippage_bps: Bps,
+    /// Maximum net base-currency drain of a step.
+    pub max_drain_bps: Bps,
+    /// Maximum deviation of an execution price from the reference price.
+    pub max_price_deviation_bps: Bps,
+    /// TWAP window of reference prices, in seconds.
+    pub twap_window_secs: u32,
+    /// Whether contracts with metamorphic or `SELFDESTRUCT` bytecode are allowed (`E3033`).
+    pub allow_metamorphic: bool,
+    /// Lending health band, if the mandate allows lending positions.
+    pub health: Option<HealthBand>,
+    /// External recipients by name.
+    pub recipients: BTreeMap<String, RecipientDecl>,
+    /// Outflow caps per recipient and asset.
+    pub outflow_caps: Vec<OutflowCap>,
+}
+
+/// External address a compound policy may pay, declared by a `recipient` block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecipientDecl {
+    /// Chain the recipient is paid on.
+    pub chain: Chain,
+    /// Recipient address.
+    pub address: Address,
+}
+
+/// Maximum amount of one asset a recipient may receive per rolling period.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutflowCap {
+    /// Recipient name (a key of [`MandateV2::recipients`]).
+    pub recipient: String,
+    /// Capped asset.
+    pub asset: AssetId,
+    /// Maximum amount per period, in the asset's smallest units.
+    pub amount: U256,
+    /// Period length in seconds.
+    pub period_secs: u64,
+}
+
+impl MandateV2 {
+    /// Computes the canonical, domain-separated BLAKE3 digest of this mandate
+    /// (`CanonicalWriter("hpm.dev/v2/mandate")`).
+    ///
+    /// Chains are written by ascending chain id, protocols and recipients by name and outflow
+    /// caps by `(recipient, chain id, asset address, amount, period)`, so neither insertion order
+    /// nor Rust enum declaration order changes the digest.
+    #[must_use]
+    pub fn canonical_hash(&self) -> B256 {
+        let mut w = CanonicalWriter::new("hpm.dev/v2/mandate");
+        w.write_str(&self.name);
+
+        let mut chain_ids: Vec<u64> = self.chains.iter().map(|c| c.chain_id().0).collect();
+        chain_ids.sort_unstable();
+        write_len(&mut w, chain_ids.len());
+        for id in chain_ids {
+            w.write_u64(id);
+        }
+
+        write_len(&mut w, self.protocols.len());
+        for slug in &self.protocols {
+            w.write_str(slug);
+        }
+
+        w.write_u32(self.max_slippage_bps.raw())
+            .write_u32(self.max_drain_bps.raw())
+            .write_u32(self.max_price_deviation_bps.raw())
+            .write_u32(self.twap_window_secs)
+            .write_u8(u8::from(self.allow_metamorphic));
+        match &self.health {
+            None => {
+                w.write_u8(0);
+            }
+            Some(band) => {
+                w.write_u8(1);
+                write_health_band(&mut w, band);
+            }
+        }
+
+        write_len(&mut w, self.recipients.len());
+        for (name, recipient) in &self.recipients {
+            w.write_str(name);
+            recipient.write_canonical(&mut w);
+        }
+
+        let mut caps: Vec<&OutflowCap> = self.outflow_caps.iter().collect();
+        caps.sort_unstable_by_key(|cap| cap.sort_key());
+        write_len(&mut w, caps.len());
+        for cap in caps {
+            cap.write_canonical(&mut w);
+        }
+
+        w.finalize()
+    }
+}
+
+impl RecipientDecl {
+    /// Writes the chain id, then the address.
+    pub fn write_canonical(&self, w: &mut CanonicalWriter) {
+        w.write_u64(self.chain.chain_id().0)
+            .write_address(self.address);
+    }
+}
+
+impl OutflowCap {
+    /// Writes the recipient name, asset, amount and period.
+    pub fn write_canonical(&self, w: &mut CanonicalWriter) {
+        w.write_str(&self.recipient);
+        write_asset(w, self.asset);
+        w.write_u256(self.amount).write_u64(self.period_secs);
+    }
+
+    fn sort_key(&self) -> (&str, u64, Option<Address>, U256, u64) {
+        let token = match self.asset.kind {
+            AssetKind::Native => None,
+            AssetKind::Erc20(address) => Some(address),
+        };
+        (
+            &self.recipient,
+            self.asset.chain.chain_id().0,
+            token,
+            self.amount,
+            self.period_secs,
+        )
+    }
+}
+
+/// Writes a collection length as a `u64`.
+fn write_len(w: &mut CanonicalWriter, len: usize) {
+    w.write_u64(u64::try_from(len).unwrap_or(u64::MAX));
+}
+
+/// Writes the chain id, then `0` for the native asset or `1` and the token address.
+fn write_asset(w: &mut CanonicalWriter, asset: AssetId) {
+    w.write_u64(asset.chain.chain_id().0);
+    match asset.kind {
+        AssetKind::Native => {
+            w.write_u8(0);
+        }
+        AssetKind::Erc20(address) => {
+            w.write_u8(1).write_address(address);
+        }
+    }
+}
+
+/// Writes the band's three thresholds, then its borrow authority and optional cap.
+fn write_health_band(w: &mut CanonicalWriter, band: &HealthBand) {
+    w.write_u32(band.target_bps())
+        .write_u32(band.tolerance_bps())
+        .write_u32(band.intermediate_floor_bps());
+    match band.borrow() {
+        BorrowAuthority::Forbidden => {
+            w.write_u8(0);
+        }
+        BorrowAuthority::Permitted { cap: None } => {
+            w.write_u8(1).write_u8(0);
+        }
+        BorrowAuthority::Permitted { cap: Some(cap) } => {
+            w.write_u8(1).write_u8(1);
+            write_asset(w, cap.asset());
+            w.write_u256(cap.raw());
+        }
+    }
+}
+
+#[cfg(test)]
+mod mandate_v2_tests {
+    use alloy_primitives::{address, b256};
+
+    use super::*;
+
+    const TREASURY: Address = address!("0x7777777777777777777777777777777777777777");
+    const OPS: Address = address!("0x8888888888888888888888888888888888888888");
+    const USDC: Address = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+
+    fn bps(raw: u32) -> Bps {
+        Bps::new(raw).expect("valid bps")
+    }
+
+    fn cap(recipient: &str, amount: u64, period_secs: u64) -> OutflowCap {
+        OutflowCap {
+            recipient: recipient.to_owned(),
+            asset: AssetId::erc20(Chain::Base, USDC),
+            amount: U256::from(amount),
+            period_secs,
+        }
+    }
+
+    fn mandate() -> MandateV2 {
+        MandateV2 {
+            name: "guard".to_owned(),
+            chains: BTreeSet::from([Chain::Base, Chain::EthereumMainnet]),
+            protocols: BTreeSet::from(["aave_v3".to_owned(), "vault".to_owned()]),
+            max_slippage_bps: bps(50),
+            max_drain_bps: bps(50),
+            max_price_deviation_bps: bps(50),
+            twap_window_secs: 1_800,
+            allow_metamorphic: false,
+            health: None,
+            recipients: BTreeMap::from([
+                (
+                    "treasury".to_owned(),
+                    RecipientDecl {
+                        chain: Chain::Base,
+                        address: TREASURY,
+                    },
+                ),
+                (
+                    "ops".to_owned(),
+                    RecipientDecl {
+                        chain: Chain::Base,
+                        address: OPS,
+                    },
+                ),
+            ]),
+            outflow_caps: vec![
+                cap("treasury", 1_000, 86_400),
+                cap("treasury", 5_000, 604_800),
+                cap("ops", 10, 86_400),
+            ],
+        }
+    }
+
+    #[test]
+    fn mandate_v2_hash_changes_with_any_recipient_address_cap_or_protocol() {
+        let base = mandate().canonical_hash();
+        let band =
+            HealthBand::new(15_000, 1_000, 12_000, BorrowAuthority::Forbidden).expect("valid band");
+        let edits: [fn(&mut MandateV2); 21] = [
+            |m| m.name = "other".to_owned(),
+            |m| {
+                m.chains.remove(&Chain::EthereumMainnet);
+            },
+            |m| {
+                m.protocols.remove("vault");
+                m.protocols.insert("vault2".to_owned());
+            },
+            |m| {
+                m.protocols.insert("custom_slug".to_owned());
+            },
+            |m| m.max_slippage_bps = bps(49),
+            |m| m.max_drain_bps = bps(49),
+            |m| m.max_price_deviation_bps = bps(49),
+            |m| m.twap_window_secs = 900,
+            |m| m.allow_metamorphic = true,
+            |m| {
+                if let Some(r) = m.recipients.get_mut("treasury") {
+                    r.address = address!("0x7777777777777777777777777777777777777778");
+                }
+            },
+            |m| {
+                if let Some(r) = m.recipients.get_mut("treasury") {
+                    r.chain = Chain::Optimism;
+                }
+            },
+            |m| {
+                if let Some(r) = m.recipients.remove("ops") {
+                    m.recipients.insert("ops2".to_owned(), r);
+                }
+            },
+            |m| {
+                m.recipients.remove("ops");
+            },
+            |m| {
+                if let Some(c) = m.outflow_caps.first_mut() {
+                    c.amount = U256::from(1_001_u64);
+                }
+            },
+            |m| {
+                if let Some(c) = m.outflow_caps.first_mut() {
+                    c.period_secs = 86_401;
+                }
+            },
+            |m| {
+                if let Some(c) = m.outflow_caps.first_mut() {
+                    c.asset = AssetId::native(Chain::Base);
+                }
+            },
+            |m| {
+                if let Some(c) = m.outflow_caps.first_mut() {
+                    c.recipient = "ops".to_owned();
+                }
+            },
+            |m| m.outflow_caps.push(cap("ops", 10, 86_400)),
+            |m| {
+                m.outflow_caps.pop();
+            },
+            |m| {
+                m.chains.insert(Chain::Optimism);
+            },
+            |m| m.outflow_caps.clear(),
+        ];
+        for (i, edit) in edits.iter().enumerate() {
+            let mut edited = mandate();
+            edit(&mut edited);
+            assert_ne!(edited.canonical_hash(), base, "edit #{i}");
+        }
+
+        let mut with_band = mandate();
+        with_band.health = Some(band);
+        assert_ne!(with_band.canonical_hash(), base, "health band");
+        let mut permitted = mandate();
+        permitted.health = Some(
+            HealthBand::new(
+                15_000,
+                1_000,
+                12_000,
+                BorrowAuthority::Permitted { cap: None },
+            )
+            .expect("valid band"),
+        );
+        assert_ne!(
+            permitted.canonical_hash(),
+            with_band.canonical_hash(),
+            "borrow authority"
+        );
+    }
+
+    #[test]
+    fn mandate_v2_hash_ignores_insertion_order() {
+        let mut reordered = mandate();
+        reordered.chains = BTreeSet::from([Chain::EthereumMainnet, Chain::Base]);
+        reordered.protocols = BTreeSet::from(["vault".to_owned(), "aave_v3".to_owned()]);
+        let mut recipients = BTreeMap::new();
+        for (name, decl) in mandate().recipients.into_iter().rev() {
+            recipients.insert(name, decl);
+        }
+        reordered.recipients = recipients;
+        reordered.outflow_caps.reverse();
+        assert_ne!(
+            reordered.outflow_caps,
+            mandate().outflow_caps,
+            "caps reordered"
+        );
+        assert_eq!(reordered.canonical_hash(), mandate().canonical_hash());
+    }
+
+    #[test]
+    fn mandate_v2_hash_golden() {
+        assert_eq!(
+            mandate().canonical_hash(),
+            b256!("0x56c710b73c63539b373fd9d2ccd198899c321693f22b3dc67d9f2a6adc8c2d39"),
+            "golden"
+        );
+    }
+
+    #[test]
+    fn mandate_v2_serde_json_round_trip_and_strictness() {
+        let mut with_band = mandate();
+        with_band.health = Some(
+            HealthBand::new(
+                15_000,
+                1_000,
+                12_000,
+                BorrowAuthority::Permitted {
+                    cap: Some(Quantity::new(
+                        AssetId::erc20(Chain::Base, USDC),
+                        U256::from(9_u64),
+                    )),
+                },
+            )
+            .expect("valid band"),
+        );
+        for value in [mandate(), with_band] {
+            let text = serde_json::to_string(&value).expect("serialises");
+            let back: MandateV2 = serde_json::from_str(&text).expect("deserialises");
+            assert_eq!(back, value, "{text}");
+            assert_eq!(back.canonical_hash(), value.canonical_hash());
+        }
+
+        let mut json = serde_json::to_value(mandate()).expect("serialises");
+        if let Some(chains) = json.get_mut("chains") {
+            *chains = serde_json::json!(["base", "base"]);
+        }
+        assert!(
+            serde_json::from_value::<MandateV2>(json).is_err(),
+            "duplicate chain"
+        );
+        let mut json = serde_json::to_value(mandate()).expect("serialises");
+        if let Some(object) = json.as_object_mut() {
+            object.insert("allow_raw_calldata".to_owned(), serde_json::json!(true));
+        }
+        assert!(
+            serde_json::from_value::<MandateV2>(json).is_err(),
+            "unknown field"
+        );
     }
 }
