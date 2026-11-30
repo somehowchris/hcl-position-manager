@@ -12,7 +12,7 @@ use hpm_pool_state::{
     TickWordCoverage, TokenFlags, TokenId, TokenMeta, U256Bytes,
 };
 use hpm_routing::{
-    BudgetGate, ConvexRouter, GasContext, MonotonicClock, ProtocolMask, RouteRequest,
+    BudgetGate, ConvexRouter, GasContext, MonotonicClock, PathFamilies, ProtocolMask, RouteRequest,
     RoutingScratchpad, SolveBudget, TokenDemand, clmm_sqrt_ratio_at_tick,
     extract_candidate_subgraph, filter_eligible_pools, quantize_split_amounts_u256,
     replay_split_sequential, select_active_sets_with_fixed_gas, solve_clarabel_conic,
@@ -323,11 +323,18 @@ fn bench_routing(c: &mut Criterion) {
         &snap,
         ProtocolMask::NONE,
         SubgraphFilterFlags::DEFAULT_ROUTING,
+        None,
     );
     let mut scratch = RoutingScratchpad::new();
-    let Ok(subgraph) =
-        extract_candidate_subgraph(&snap, &eligible, TokenId(0), TokenId(1), 3, &mut scratch)
-    else {
+    let Ok(subgraph) = extract_candidate_subgraph(
+        &snap,
+        &eligible,
+        TokenId(0),
+        TokenId(1),
+        3,
+        PathFamilies::Mixed,
+        &mut scratch,
+    ) else {
         return;
     };
 
@@ -340,6 +347,7 @@ fn bench_routing(c: &mut Criterion) {
                 black_box(&snap),
                 black_box(ProtocolMask::NONE),
                 black_box(SubgraphFilterFlags::DEFAULT_ROUTING),
+                None,
             );
             extract_candidate_subgraph(
                 black_box(&snap),
@@ -347,6 +355,7 @@ fn bench_routing(c: &mut Criterion) {
                 black_box(TokenId(0)),
                 black_box(TokenId(1)),
                 3,
+                PathFamilies::Mixed,
                 &mut local_scratch,
             )
             .ok()

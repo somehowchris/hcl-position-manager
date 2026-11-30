@@ -406,6 +406,9 @@ fn build_optional_route_request(
         budget: hpm_routing::SolveBudget::WallClock { ms: 500 },
         top_m_candidates: 3,
         filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
+        netting: hpm_routing::NettingMode::RouterCow,
+        allowed_pools: None,
+        single_family_paths: false,
     }))
 }
 

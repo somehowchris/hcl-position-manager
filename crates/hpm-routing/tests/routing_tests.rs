@@ -20,15 +20,15 @@ use hpm_pool_state::{
 use hpm_routing::num::{f64_fraction_to_weight, f64_to_u128_floor, u64_to_f64};
 use hpm_routing::{
     CandidatePath, ConvexBackendUsed, ConvexRouter, EMPTY_CALLDATA_KECCAK256,
-    ExternalQuoteSubmission, PathHop, PoolStateOverlay, ProtocolMask, RevmVerificationState,
-    RoutePlan, RouteRequest, RoutingError, RoutingScratchpad, SolveBudget, SolveClock,
-    SwapDirection, SwapRouter, TokenDemand, aerov2_swap_exact_in, balancer_swap_exact_in,
-    clmm_sqrt_ratio_at_tick, clmm_swap_exact_in, compute_external_calldata_hash,
-    convert_wei_fee_to_token_units_ceil, curve_ng_swap_exact_in, erc4626_swap_exact_in,
-    extract_candidate_subgraph, filter_eligible_pools, net_same_token_flows, pendle_swap_exact_in,
-    quantize_split_amounts_u256, replay_split_sequential, rerank_candidates_with_revm,
-    signed_bps_delta, solve_clarabel_conic, solve_dual_decomposition, univ2_swap_exact_in,
-    validate_external_quote_submission_parity,
+    ExternalQuoteSubmission, NettingMode, PathFamilies, PathHop, PoolStateOverlay, ProtocolMask,
+    RevmVerificationState, RoutePlan, RouteRequest, RoutingError, RoutingScratchpad, SolveBudget,
+    SolveClock, SwapDirection, SwapRouter, TokenDemand, aerov2_swap_exact_in,
+    balancer_swap_exact_in, clmm_sqrt_ratio_at_tick, clmm_swap_exact_in,
+    compute_external_calldata_hash, convert_wei_fee_to_token_units_ceil, curve_ng_swap_exact_in,
+    erc4626_swap_exact_in, extract_candidate_subgraph, filter_eligible_pools, net_same_token_flows,
+    pendle_swap_exact_in, quantize_split_amounts_u256, replay_split_sequential,
+    rerank_candidates_with_revm, signed_bps_delta, solve_clarabel_conic, solve_dual_decomposition,
+    univ2_swap_exact_in, validate_external_quote_submission_parity,
 };
 use proptest::prelude::{ProptestConfig, proptest};
 use smallvec::SmallVec;
@@ -314,11 +314,19 @@ fn multi_pool_convex_split_beats_single_pool_and_clarabel_matches_brute_force() 
         &snap,
         ProtocolMask::NONE,
         SubgraphFilterFlags::DEFAULT_ROUTING,
+        None,
     );
     let mut scratch = RoutingScratchpad::new();
-    let subgraph =
-        extract_candidate_subgraph(&snap, &eligible, TokenId(0), TokenId(1), 2, &mut scratch)
-            .expect("subgraph");
+    let subgraph = extract_candidate_subgraph(
+        &snap,
+        &eligible,
+        TokenId(0),
+        TokenId(1),
+        2,
+        PathFamilies::Mixed,
+        &mut scratch,
+    )
+    .expect("subgraph");
     let conic = solve_clarabel_conic(
         &snap,
         &subgraph,
@@ -780,11 +788,19 @@ fn balancer_power_cone_and_all_nine_pool_families_exact_math() {
         &snap,
         ProtocolMask::NONE,
         SubgraphFilterFlags::DEFAULT_ROUTING,
+        None,
     );
     let mut scratch = RoutingScratchpad::new();
-    let subgraph =
-        extract_candidate_subgraph(&snap, &eligible, TokenId(0), TokenId(1), 1, &mut scratch)
-            .expect("subgraph");
+    let subgraph = extract_candidate_subgraph(
+        &snap,
+        &eligible,
+        TokenId(0),
+        TokenId(1),
+        1,
+        PathFamilies::Mixed,
+        &mut scratch,
+    )
+    .expect("subgraph");
     let conic = solve_clarabel_conic(
         &snap,
         &subgraph,
@@ -1643,7 +1659,8 @@ fn stage0_cow_aerov2_stable_imbalanced_uses_marginal_rate_not_reserve_ratio() {
         },
     ];
 
-    let cow = hpm_routing::run_cow_netting(&snap, &demands).expect("AeroV2 Stable CoW netting");
+    let cow = hpm_routing::run_cow_netting(&snap, &demands, NettingMode::RouterCow)
+        .expect("AeroV2 Stable CoW netting");
     assert_eq!(
         cow.records.len(),
         1,
@@ -1907,11 +1924,19 @@ fn clarabel_gen_power_cone_3token_balancer_and_multihop_split() {
         &snap,
         ProtocolMask::NONE,
         SubgraphFilterFlags::DEFAULT_ROUTING,
+        None,
     );
     let mut scratch = RoutingScratchpad::new();
-    let subgraph =
-        extract_candidate_subgraph(&snap, &eligible, TokenId(0), TokenId(1), 3, &mut scratch)
-            .expect("subgraph");
+    let subgraph = extract_candidate_subgraph(
+        &snap,
+        &eligible,
+        TokenId(0),
+        TokenId(1),
+        3,
+        PathFamilies::Mixed,
+        &mut scratch,
+    )
+    .expect("subgraph");
     let conic = solve_clarabel_conic(
         &snap,
         &subgraph,
@@ -2093,6 +2118,324 @@ fn multi_position_same_direction_batch_preserves_exact_wei_conservation() {
         sum_allocated, gross_out,
         "sum of exact integer per-position allocations MUST equal gross output to 0 wei"
     );
+}
+
+/// Constant-product pool of a synthetic fixture: `kind` is `UniV2` or `AeroV2` (volatile curve).
+#[derive(Clone, Copy, Debug)]
+struct CpPool {
+    kind: PoolKindTag,
+    tokens: (u32, u32),
+    reserves: (u128, u128),
+}
+
+const fn cp_pool(kind: PoolKindTag, a: u32, b: u32, reserve_a: u128, reserve_b: u128) -> CpPool {
+    CpPool {
+        kind,
+        tokens: (a, b),
+        reserves: (reserve_a, reserve_b),
+    }
+}
+
+/// Snapshot of ERC-20 tokens with the given decimals (each worth one base unit per whole token)
+/// plus native ETH, connected by constant-product pools. Returns the snapshot, its block and the
+/// ERC-20 assets in token-id order.
+fn build_cp_snapshot<const N: usize>(
+    decimals: [u8; N],
+    pools: &[CpPool],
+) -> Option<(PoolSnapshot, BlockRef, [AssetId; N])> {
+    let block = sample_block(Chain::Base);
+    let mut tokens = Vec::with_capacity(N + 1);
+    let mut assets = [AssetId::native(Chain::Base); N];
+    for ((tag, &dec), asset) in (0xC0u8..).zip(decimals.iter()).zip(assets.iter_mut()) {
+        let addr = synth_addr(tag);
+        tokens.push(make_token(addr, dec, WAD, CustodyKind::FungibleErc20));
+        *asset = AssetId::erc20(Chain::Base, addr);
+    }
+    tokens.push(make_token(
+        Address::ZERO,
+        18,
+        3_000 * WAD,
+        CustodyKind::Native,
+    ));
+
+    let pairs: Vec<[TokenId; 2]> = pools
+        .iter()
+        .map(|p| [TokenId(p.tokens.0), TokenId(p.tokens.1)])
+        .collect();
+    let pair_refs: Vec<&[TokenId]> = pairs.iter().map(<[TokenId; 2]>::as_slice).collect();
+    let (mut uni_rows, mut aero_rows) = (0u32, 0u32);
+    let mut locators = Vec::with_capacity(pools.len());
+    for p in pools {
+        let row = match p.kind {
+            PoolKindTag::UniV2 => &mut uni_rows,
+            PoolKindTag::AeroV2 => &mut aero_rows,
+            _ => return None,
+        };
+        locators.push(PoolLocator {
+            protocol_tag: p.kind,
+            flags: default_pool_flags(),
+            row_index: *row,
+        });
+        *row += 1;
+    }
+    let csr = PoolGraphCsr::build(u32::try_from(tokens.len()).ok()?, &pair_refs, locators).ok()?;
+    let pool_count = u32::try_from(pools.len()).ok()?;
+    let mut bitmaps = PoolBitmaps::from_csr(&csr);
+    bitmaps.liquid_tier_pools.insert_range(0..pool_count);
+    bitmaps.touching_hubs.insert_range(0..pool_count);
+    let mut snap = PoolSnapshot::new(
+        PoolSnapshotHeader::from_block_ref(block),
+        tokens,
+        csr,
+        bitmaps,
+    );
+    let scale = |token: u32| -> Option<U256Bytes> {
+        let dec = *decimals.get(usize::try_from(token).ok()?)?;
+        Some(U256Bytes::from(U256::from(10u64).pow(U256::from(dec))))
+    };
+    for ((pid, tag), p) in (0u32..).zip(0x40u8..).zip(pools) {
+        let address = AddressBytes::from(synth_addr(tag));
+        if p.kind == PoolKindTag::UniV2 {
+            snap.uni_v2.pool_ids.push(PoolId(pid));
+            snap.uni_v2.addresses.push(address);
+            snap.uni_v2.reserve0.push(p.reserves.0);
+            snap.uni_v2.reserve1.push(p.reserves.1);
+            snap.uni_v2.fee_bps.push(30);
+            snap.uni_v2.gas_overhead.push(95_000);
+        } else {
+            snap.aero_v2.pool_ids.push(PoolId(pid));
+            snap.aero_v2.addresses.push(address);
+            snap.aero_v2.curve_kind.push(SolidlyCurveKind::Volatile);
+            snap.aero_v2
+                .reserve0
+                .push(U256Bytes::from(U256::from(p.reserves.0)));
+            snap.aero_v2
+                .reserve1
+                .push(U256Bytes::from(U256::from(p.reserves.1)));
+            snap.aero_v2.dec0_scale.push(scale(p.tokens.0)?);
+            snap.aero_v2.dec1_scale.push(scale(p.tokens.1)?);
+            snap.aero_v2.fee_ppm.push(3_000);
+        }
+    }
+    Some((snap, block, assets))
+}
+
+#[test]
+fn flow_only_skips_stage0_cow_and_keeps_residual_merge_and_pro_rata() {
+    let (snap, block, weth, usdc) = build_two_univ2_snapshot(
+        500 * WAD,
+        1_500_000 * 1_000_000,
+        30,
+        500 * WAD,
+        1_500_000 * 1_000_000,
+        30,
+    )
+    .expect("snapshot");
+    let domain = [0x42u8; 32];
+    let nettable = |token_in, token_out, amount_in: u128| TokenDemand {
+        custody_domain: domain,
+        ..TokenDemand::simple(token_in, token_out, U256::from(amount_in), U256::ZERO)
+    };
+    // Two buckets sell WETH for a vault, one sells USDC for a stake: opposite directions in one
+    // round, all in one custody domain, so Stage 0 could net them.
+    let demands = [
+        nettable(weth, usdc, 10 * WAD),
+        nettable(usdc, weth, 15_000 * 1_000_000),
+        nettable(weth, usdc, 4 * WAD),
+    ];
+    let [sell_a, buy, sell_c] = demands.clone();
+
+    let router_cow =
+        hpm_routing::run_cow_netting(&snap, &demands, NettingMode::RouterCow).expect("cow");
+    assert!(
+        !router_cow.records.is_empty(),
+        "RouterCow nets the opposite pair"
+    );
+
+    let flow_only =
+        hpm_routing::run_cow_netting(&snap, &demands, NettingMode::FlowOnly).expect("flow only");
+    assert!(flow_only.records.is_empty(), "FlowOnly never nets");
+    assert!(flow_only.cow_netted_in.iter().all(U256::is_zero));
+    assert!(flow_only.cow_received_out.iter().all(U256::is_zero));
+    assert_eq!(
+        flow_only.external_trades.len(),
+        2,
+        "one residual trade per pair"
+    );
+    let merged = flow_only
+        .external_trades
+        .iter()
+        .find(|t| t.token_in == weth)
+        .expect("merged WETH -> USDC trade");
+    assert_eq!(
+        merged.amount_in,
+        U256::from(14 * WAD),
+        "same-pair buckets merge"
+    );
+    let contributors: Vec<usize> = merged.contributors.iter().map(|&(i, _)| i).collect();
+    assert_eq!(contributors, [0, 2]);
+
+    let mut request = RouteRequest::single_swap(block, sell_a, usdc, 50_000_000);
+    request.demands.extend([buy, sell_c]);
+    request.netting = NettingMode::FlowOnly;
+    request.budget = SolveBudget::DETERMINISTIC;
+    let plan = ConvexRouter::new()
+        .route(&snap, &request)
+        .expect("both directions route")
+        .best;
+    assert!(plan.cow_netting.is_empty(), "no CoW record under FlowOnly");
+    assert_eq!(plan.position_allocations.len(), 3);
+    for (alloc, demand) in plan.position_allocations.iter().zip(&demands) {
+        assert!(alloc.cow_netted_in.is_zero());
+        assert_eq!(
+            alloc.external_routed_in, demand.amount_in,
+            "routed as given"
+        );
+    }
+    let usdc_out = plan
+        .net_out_by_token
+        .iter()
+        .find(|(asset, _)| *asset == usdc)
+        .map(|&(_, amount)| amount)
+        .expect("USDC proceeds");
+    let [a, _, c] = <[_; 3]>::try_from(plan.position_allocations).expect("three allocations");
+    assert_eq!(
+        a.allocated_amount_out + c.allocated_amount_out,
+        usdc_out,
+        "pro-rata attribution conserves the merged output to the wei"
+    );
+    // 10 : 4 split of the merged proceeds, up to the 1-wei remainder repair.
+    let lhs = a.allocated_amount_out * U256::from(4u64);
+    let rhs = c.allocated_amount_out * U256::from(10u64);
+    assert!(
+        lhs.abs_diff(rhs) <= U256::from(14u64),
+        "pro rata: {lhs} vs {rhs}"
+    );
+}
+
+#[test]
+fn allowed_pools_confines_every_leg_to_the_allowlist() {
+    let (snap, block, weth, usdc) = build_two_univ2_snapshot(
+        500 * WAD,
+        1_500_000 * 1_000_000,
+        30,
+        500 * WAD,
+        1_500_000 * 1_000_000,
+        30,
+    )
+    .expect("snapshot");
+    let mut request = RouteRequest::single_swap(
+        block,
+        TokenDemand::simple(weth, usdc, U256::from(50 * WAD), U256::ZERO),
+        usdc,
+        50_000_000,
+    );
+    request.budget = SolveBudget::DETERMINISTIC;
+    let mut router = ConvexRouter::new();
+
+    let open = router.route(&snap, &request).expect("no allowlist").best;
+    let used: Vec<PoolId> = open.legs.iter().map(|leg| leg.pool_id).collect();
+    assert!(used.contains(&PoolId(0)) && used.contains(&PoolId(1)));
+
+    request.allowed_pools = Some(std::iter::once(1u32).collect());
+    let confined = router.route(&snap, &request).expect("pool 1 only").best;
+    assert!(!confined.legs.is_empty(), "pool 1 still routes");
+    assert!(confined.legs.iter().all(|leg| leg.pool_id == PoolId(1)));
+
+    request.allowed_pools = Some(roaring::RoaringBitmap::new());
+    let err = router
+        .route(&snap, &request)
+        .expect_err("an empty allowlist leaves no path");
+    assert!(matches!(err, RoutingError::Infeasible(_)), "{err}");
+    assert_eq!(err.diag_code(), DiagCode::E6010);
+}
+
+#[test]
+fn single_family_paths_never_mix_pool_kinds() {
+    // USDC (0) -> MID (1) -> OUT (2). The cheap path hops from a UniV2 pool into a deep AeroV2
+    // pool; the only single-family path continues through a shallow UniV2 pool.
+    let pools = [
+        cp_pool(PoolKindTag::UniV2, 0, 1, 1_000_000 * WAD, 1_000_000 * WAD),
+        cp_pool(PoolKindTag::AeroV2, 1, 2, 1_000_000 * WAD, 1_000_000 * WAD),
+        cp_pool(PoolKindTag::UniV2, 1, 2, 20_000 * WAD, 20_000 * WAD),
+    ];
+    let (snap, block, [usdc, _, out]) = build_cp_snapshot([18; 3], &pools).expect("snapshot");
+    let mut request = RouteRequest::single_swap(
+        block,
+        TokenDemand::simple(usdc, out, U256::from(1_000 * WAD), U256::ZERO),
+        usdc,
+        1_000_000,
+    );
+    request.budget = SolveBudget::DETERMINISTIC;
+    let split_kinds = |plan: &RoutePlan| {
+        let mut kinds: Vec<(u8, PoolKindTag)> = plan
+            .legs
+            .iter()
+            .map(|leg| (leg.split_index, leg.protocol_tag))
+            .collect();
+        kinds.dedup();
+        kinds
+    };
+    let chains_two_kinds = |plan: &RoutePlan| {
+        split_kinds(plan)
+            .windows(2)
+            .any(|pair| matches!(pair, [(s0, k0), (s1, k1)] if s0 == s1 && k0 != k1))
+    };
+
+    let mut router = ConvexRouter::new();
+    let cheapest = router.route(&snap, &request).expect("mixed allowed").best;
+    assert!(
+        chains_two_kinds(&cheapest),
+        "the cheapest path chains two kinds: {cheapest:?}"
+    );
+
+    request.single_family_paths = true;
+    let single = router.route(&snap, &request).expect("single family").best;
+    assert!(!single.legs.is_empty(), "a single-family path exists");
+    assert!(
+        !chains_two_kinds(&single),
+        "no path mixes kinds: {single:?}"
+    );
+    assert!(
+        single
+            .legs
+            .iter()
+            .all(|leg| leg.protocol_tag == PoolKindTag::UniV2)
+    );
+    assert!(
+        single.net_output_after_gas < cheapest.net_output_after_gas,
+        "the single-family path is the costlier one"
+    );
+
+    // Stage 1 never keeps an inadmissible path in the bounded path set.
+    let eligible = filter_eligible_pools(
+        &snap,
+        ProtocolMask::NONE,
+        SubgraphFilterFlags::DEFAULT_ROUTING,
+        None,
+    );
+    let mut scratch = RoutingScratchpad::new();
+    let subgraph = extract_candidate_subgraph(
+        &snap,
+        &eligible,
+        TokenId(0),
+        TokenId(2),
+        3,
+        PathFamilies::Single,
+        &mut scratch,
+    )
+    .expect("subgraph");
+    assert!(
+        !subgraph.paths.is_empty(),
+        "single-family paths are enumerated"
+    );
+    assert!(
+        subgraph
+            .paths
+            .iter()
+            .all(|path| PathFamilies::Single.admits(&snap, &path.hops))
+    );
+    assert!(subgraph.pools.iter().all(|&pid| pid != PoolId(1)));
 }
 
 /// Clock that advances `step_us` on every read: a machine so slow that any wall-clock deadline

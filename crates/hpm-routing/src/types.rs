@@ -7,8 +7,11 @@ use alloy_primitives::{Address, B256, U256, b256, keccak256};
 use hpm_domain::{AssetId, BlockRef, ChainId, DiagCode, PositionId, ProtocolId};
 use hpm_kernel::CheckpointAttestation;
 use hpm_pool_state::{PoolId, PoolKindTag, SubgraphFilterFlags};
+use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
+
+use crate::subgraph::PathFamilies;
 
 /// Canonical BLAKE3 domain separator for `hpm-sim`'s sealed external quote REVM receipt.
 pub const EXTERNAL_QUOTE_RECEIPT_DOMAIN: &str = "hpm.dev/v1/external-quote-revm-receipt";
@@ -98,6 +101,20 @@ impl ProtocolMask {
     pub const fn allowed_complement(self) -> u16 {
         Self::ALL.0 & !self.0
     }
+}
+
+/// Where opposite-direction demands are netted (design §5.5).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed netting placement: once in the flow pass, or in the router's Stage 0"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NettingMode {
+    /// Desired-state requests: the flow pass has already netted, so the router skips its Stage-0
+    /// opposite-pair matching and keeps same-pair aggregation and pro-rata attribution.
+    FlowOnly,
+    /// Schema 1.x requests: the router nets opposite pairs in Stage 0 (`FC-06`).
+    RouterCow,
 }
 
 /// Solver effort budget of one routing request (design §5.5).
@@ -276,6 +293,14 @@ pub struct RouteRequest {
     pub top_m_candidates: u8,
     /// Roaring bitmap filter policy applied in Stage 1 (default `DEFAULT_ROUTING`).
     pub filter_flags: SubgraphFilterFlags,
+    /// Where opposite-direction demands are netted (default [`NettingMode::RouterCow`]).
+    pub netting: NettingMode,
+    /// When set, only these pools (bits are [`PoolId`]s of the pinned snapshot) may carry a leg;
+    /// intersected with the Stage-1 eligibility bitmaps (default `None`).
+    pub allowed_pools: Option<RoaringBitmap>,
+    /// When `true`, no candidate path chains two pool kinds (command-batch venues, where mixed
+    /// chaining is unproven; default `false`).
+    pub single_family_paths: bool,
 }
 
 impl RouteRequest {
@@ -323,6 +348,19 @@ impl RouteRequest {
             },
             top_m_candidates: Self::DEFAULT_TOP_M,
             filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
+            netting: NettingMode::RouterCow,
+            allowed_pools: None,
+            single_family_paths: false,
+        }
+    }
+
+    /// Pool kinds one candidate path of this request may chain.
+    #[must_use]
+    pub const fn path_families(&self) -> PathFamilies {
+        if self.single_family_paths {
+            PathFamilies::Single
+        } else {
+            PathFamilies::Mixed
         }
     }
 }

@@ -68,10 +68,12 @@ pub use replay::{
     replay_split_sequential,
 };
 pub use router::ConvexRouter;
+pub use subgraph::PathFamilies;
 pub use subgraph::{
     CandidatePath, CandidateSubgraph, MAX_CANDIDATE_PATHS, MAX_CANDIDATE_POOLS, PathHop,
     RoutingScratchpad, extract_candidate_subgraph, fast_pool_depth_score, filter_eligible_pools,
 };
+pub use types::NettingMode;
 pub use types::{
     ConvexBackendUsed, CowNettingRecord, EMPTY_CALLDATA_KECCAK256, EXTERNAL_QUOTE_RECEIPT_DOMAIN,
     ExternalQuoteComparison, ExternalQuoteOptIn, ExternalQuoteSubmission, PositionAllocation,
