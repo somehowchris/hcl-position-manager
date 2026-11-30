@@ -16,9 +16,13 @@
 //!
 //! Chain writes are serialised per harness: transactions the harness submits,
 //! [`ChainClock::mine`] and the `evm_increaseTime` + `evm_mine` pair of [`ChainClock::advance`]
-//! take turns, so no block can land between the two halves of an advance. An advance whose pair
-//! is not confirmed (an RPC failure, a node that mined otherwise, or a caller that dropped the
-//! future between the two calls) leaves the harness refusing every later write.
+//! take turns, so no block can land between the two halves of an advance. From the moment an
+//! advance starts its pair until it has shown its gate after the move, every other harness write
+//! is refused ([`ClockRefusal::AdvanceInProgress`]). An advance that stops in that window (an RPC
+//! failure, a node that mined otherwise, a gate not shown after the move, or a caller that
+//! dropped the future) is abandoned: the harness freezes its node with `SIGSTOP`, so no client of
+//! the node (a runtime's broadcaster included) lands another block, and refuses every later call
+//! ([`ClockRefusal::Unconfirmed`]).
 //!
 //! [`ChainTime`] carries the head's time to the broadcasters of the runtimes the harness builds,
 //! so approval expiry and leases follow the chain after an advance.
@@ -121,55 +125,175 @@ impl fmt::Display for BlockStamp {
     }
 }
 
-/// An advance whose `evm_increaseTime` + `evm_mine` pair was started but not confirmed.
+/// An advance whose `evm_increaseTime` + `evm_mine` pair was started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct UnconfirmedAdvance {
+struct StartedAdvance {
     gate: &'static str,
     secs: u64,
 }
 
-/// The chain writes of one harness: one at a time, and none at all once an advance was left
-/// unconfirmed (its time change may still be pending on the node).
+/// Where the harness's chain writes stand.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WriteState {
+    /// Writes take turns.
+    #[default]
+    Open,
+    /// An advance started its pair and has not yet shown its gate after the move.
+    Advancing(StartedAdvance),
+    /// An advance stopped before it showed its gate after the move; the node is frozen.
+    Abandoned(StartedAdvance),
+}
+
+/// The chain writes of one harness: one at a time, none while an advance is moving the clock
+/// and showing its gate after the move, and no call at all once an advance was abandoned (its
+/// time change may still be pending on the node, or its gate was never shown after it).
 #[derive(Debug, Default)]
-pub(crate) struct ChainWrites(Mutex<Option<UnconfirmedAdvance>>);
+pub(crate) struct ChainWrites {
+    turn: Mutex<()>,
+    state: parking_lot::Mutex<WriteState>,
+}
 
 impl ChainWrites {
-    /// Waits for the harness's turn to write.
+    fn state(&self) -> WriteState {
+        *self.state.lock()
+    }
+
+    fn set(&self, state: WriteState) {
+        *self.state.lock() = state;
+    }
+
+    /// Refuses every call once an advance was abandoned.
     ///
     /// # Errors
     ///
-    /// Returns [`ClockRefusal::Unconfirmed`] once an advance was left unconfirmed.
-    pub(crate) async fn lock(&self) -> Result<WriteTurn<'_>, ClockRefusal> {
-        let turn = self.0.lock().await;
-        match *turn {
-            None => Ok(WriteTurn(turn)),
-            Some(UnconfirmedAdvance { gate, secs }) => {
+    /// Returns [`ClockRefusal::Unconfirmed`] once an advance was abandoned.
+    pub(crate) fn require_usable(&self) -> Result<(), ClockRefusal> {
+        match self.state() {
+            WriteState::Abandoned(StartedAdvance { gate, secs }) => {
+                Err(ClockRefusal::Unconfirmed { gate, secs })
+            }
+            WriteState::Open | WriteState::Advancing(_) => Ok(()),
+        }
+    }
+
+    fn require_writable(&self) -> Result<(), ClockRefusal> {
+        match self.state() {
+            WriteState::Open => Ok(()),
+            WriteState::Advancing(StartedAdvance { gate, secs }) => {
+                Err(ClockRefusal::AdvanceInProgress { gate, secs })
+            }
+            WriteState::Abandoned(StartedAdvance { gate, secs }) => {
                 Err(ClockRefusal::Unconfirmed { gate, secs })
             }
         }
     }
 
-    /// Whether a write holds the turn right now.
+    /// Waits for the harness's turn to write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClockRefusal::AdvanceInProgress`] while an advance has not shown its gate after
+    /// the move, and [`ClockRefusal::Unconfirmed`] once an advance was abandoned.
+    pub(crate) async fn lock(&self) -> Result<WriteTurn<'_>, ClockRefusal> {
+        self.require_writable()?;
+        let turn = self.turn.lock().await;
+        self.require_writable()?;
+        Ok(WriteTurn { _held: turn })
+    }
+
+    /// Marks an advance as started, in the turn `_turn`.
+    fn begin_advance(&self, _turn: &WriteTurn<'_>, gate: &'static str, secs: u64) {
+        self.set(WriteState::Advancing(StartedAdvance { gate, secs }));
+    }
+
+    /// The started advance showed its gate after the move: writes take turns again.
+    fn confirm(&self) {
+        if matches!(self.state(), WriteState::Advancing(_)) {
+            self.set(WriteState::Open);
+        }
+    }
+
+    /// The started advance stopped first: refuse every later call. Returns the advance.
+    fn abandon(&self) -> Option<StartedAdvance> {
+        let mut state = self.state.lock();
+        match *state {
+            WriteState::Advancing(advance) => {
+                *state = WriteState::Abandoned(advance);
+                Some(advance)
+            }
+            WriteState::Open | WriteState::Abandoned(_) => None,
+        }
+    }
+
+    /// Whether an advance was abandoned.
     #[cfg(test)]
-    pub(crate) fn busy(&self) -> bool {
-        self.0.try_lock().is_err()
+    pub(crate) fn abandoned(&self) -> bool {
+        matches!(self.state(), WriteState::Abandoned(_))
     }
 }
 
 /// The harness's turn to write; the next writer waits until it is dropped.
 #[derive(Debug)]
-pub(crate) struct WriteTurn<'a>(MutexGuard<'a, Option<UnconfirmedAdvance>>);
+pub(crate) struct WriteTurn<'a> {
+    _held: MutexGuard<'a, ()>,
+}
 
-impl WriteTurn<'_> {
-    /// Marks an advance as started. Until [`Self::confirm`], every later write is refused, even
-    /// if this turn is dropped (an error or a cancelled caller).
-    fn begin_advance(&mut self, gate: &'static str, secs: u64) {
-        *self.0 = Some(UnconfirmedAdvance { gate, secs });
+/// An advance that started its `evm_increaseTime` + `evm_mine` pair and has not shown its gate
+/// after the move yet. Dropping it unconfirmed (an error, a panic or a dropped caller) abandons
+/// the advance: the harness freezes its node and refuses every later call.
+struct PendingAdvance<'h> {
+    harness: &'h EphemeralAnvilHarness,
+    confirmed: bool,
+}
+
+impl<'h> PendingAdvance<'h> {
+    fn begin(
+        harness: &'h EphemeralAnvilHarness,
+        turn: &WriteTurn<'_>,
+        gate: &'static str,
+        secs: u64,
+    ) -> Self {
+        harness.chain_writes().begin_advance(turn, gate, secs);
+        Self {
+            harness,
+            confirmed: false,
+        }
     }
 
-    /// The started advance mined as asked.
-    fn confirm(&mut self) {
-        *self.0 = None;
+    fn confirm(mut self) {
+        self.harness.chain_writes().confirm();
+        self.confirmed = true;
+    }
+}
+
+impl Drop for PendingAdvance<'_> {
+    fn drop(&mut self) {
+        if self.confirmed {
+            return;
+        }
+        let Some(StartedAdvance { gate, secs }) = self.harness.chain_writes().abandon() else {
+            return;
+        };
+        match self.harness.freeze_node() {
+            Ok(true) => tracing::warn!(
+                gate,
+                secs,
+                "chain clock advance abandoned before it showed its gate after the move; the \
+                 node is frozen (SIGSTOP) and the harness refuses every later call"
+            ),
+            Ok(false) => tracing::warn!(
+                gate,
+                secs,
+                "chain clock advance abandoned; the node had already exited"
+            ),
+            Err(e) => tracing::error!(
+                gate,
+                secs,
+                error = %e,
+                "chain clock advance abandoned and the node could not be frozen; the harness \
+                 refuses its own calls, but other clients of the node are not stopped"
+            ),
+        }
     }
 }
 
@@ -527,6 +651,28 @@ impl fmt::Display for HeadMove {
     }
 }
 
+/// The block an advance mined is not a child of the head the advance started from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OffHead {
+    /// The head the advance started from.
+    pub before: BlockStamp,
+    /// The block the node reported as mined.
+    pub after: BlockStamp,
+    /// That block's parent hash.
+    pub parent: B256,
+}
+
+impl fmt::Display for OffHead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the advance mined {} on parent {}, not on the head {}",
+            self.after, self.parent, self.before
+        )
+    }
+}
+
 /// Why the chain clock refused a move.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -590,17 +736,31 @@ pub enum ClockRefusal {
     },
     /// The head moved while the clock relied on it: during or after an observation, or before
     /// the clock took its turn to write. Before the advance the clock did not move; after it,
-    /// the move is already logged.
+    /// the move is already logged and the advance is abandoned.
     #[error("{0}")]
     HeadMoved(Box<HeadMove>),
-    /// An earlier advance's `evm_increaseTime` + `evm_mine` pair was not confirmed (an RPC
-    /// failure, a node that mined otherwise, or a dropped caller), so a time change may be
-    /// pending on the node. The harness refuses every later write.
+    /// Another advance started its `evm_increaseTime` + `evm_mine` pair and has not shown its
+    /// gate after the move yet, so no other harness write may land; this write was refused
+    /// before it reached the node.
     #[error(
-        "an advance of {secs} s across gate `{gate}` was not confirmed; this harness refuses every later write"
+        "an advance of {secs} s across gate `{gate}` has not shown its gate after the move yet; no other write lands before it has"
+    )]
+    AdvanceInProgress {
+        /// The gate of the advance in progress.
+        gate: &'static str,
+        /// Its seconds.
+        secs: u64,
+    },
+    /// An earlier advance stopped after it started its `evm_increaseTime` + `evm_mine` pair and
+    /// before it showed its gate after the move (an RPC failure, a node that mined otherwise, a
+    /// refusal after the move, or a dropped caller). A time change may be pending on the node, or
+    /// time moved with no evidence after it, so the harness froze its node (`SIGSTOP`) and
+    /// refuses every later call.
+    #[error(
+        "an advance of {secs} s across gate `{gate}` stopped before it showed its gate after the move; the node is frozen and this harness refuses every later call"
     )]
     Unconfirmed {
-        /// The gate of the unconfirmed advance.
+        /// The gate of the abandoned advance.
         gate: &'static str,
         /// Its seconds.
         secs: u64,
@@ -617,6 +777,9 @@ pub enum ClockRefusal {
         /// Actual head number.
         found: u64,
     },
+    /// The block the advance mined is not a child of the head it started from.
+    #[error("{0}")]
+    NotMinedOnHead(Box<OffHead>),
     /// The mined block's timestamp is not at least the previous one plus the advance.
     #[error("an advance of {secs} s from timestamp {before} mined timestamp {after}")]
     ShortAdvance {
@@ -664,20 +827,22 @@ impl<'h> ChainClock<'h> {
     ///
     /// The clock observes the gate with `probe` at the head and refuses unless it shows its
     /// "before" state and the head did not move. It then takes the harness's turn to write,
-    /// checks the head once more, calls `evm_increaseTime(secs)` then `evm_mine`, logs the move,
-    /// checks that exactly one block was mined at least `secs` later, and gives the turn back.
-    /// Finally it observes the gate's "after" state at the mined block and checks that the head
-    /// is still that block. The returned record is also logged.
+    /// checks the head once more, marks the advance as started, calls `evm_increaseTime(secs)`
+    /// then `evm_mine`, logs the move, checks that exactly one block was mined on that head at
+    /// least `secs` later, and gives the turn back. Finally it observes the gate's "after" state
+    /// at the mined block and checks that the head is still that block. Only then is the advance
+    /// confirmed; until then every other harness write is refused
+    /// ([`ClockRefusal::AdvanceInProgress`]). The returned record is also logged.
     ///
     /// # Errors
     ///
     /// Returns [`ForkProofError::Clock`] for a zero, too long or overflowing advance, a threshold
     /// gate that is not nothing due to due or exceeds its measured bound, a head that moved on
-    /// either side, a gate not shown on either side, a node that did not mine as asked, or a
-    /// harness left unconfirmed by an earlier advance; RPC and probe failures pass through.
-    /// Every refusal raised before the move leaves the chain clock untouched. If the
-    /// `evm_increaseTime` + `evm_mine` pair is not confirmed (an error, or this future dropped
-    /// between the two calls), the harness refuses every later write
+    /// either side, a gate not shown on either side, a node that did not mine as asked, another
+    /// advance in progress, or a harness whose earlier advance was abandoned; RPC and probe
+    /// failures pass through. Every refusal raised before the move leaves the chain clock
+    /// untouched. Any error after the advance started (and a future dropped then) abandons it:
+    /// the node is frozen and the harness refuses every later call
     /// ([`ClockRefusal::Unconfirmed`]).
     pub async fn advance<P: GateProbe + Sync>(
         &self,
@@ -693,11 +858,12 @@ impl<'h> ChainClock<'h> {
         let earliest = earliest_after(gate.name, before, secs)?;
         let observed_before = require_shown(&gate, GateSide::Before, before, observed)?;
 
-        let after = self.move_clock(&gate, secs, before, earliest).await?;
+        let (pending, after) = self.move_clock(&gate, secs, before, earliest).await?;
 
         let observed = probe.observe(self, after).await?;
         self.require_head(gate.name, GateSide::After, after).await?;
         let observed_after = require_shown(&gate, GateSide::After, after, observed)?;
+        pending.confirm();
         let advance = ClockAdvance {
             gate,
             seconds: secs,
@@ -711,21 +877,23 @@ impl<'h> ChainClock<'h> {
     }
 
     /// The `evm_increaseTime(secs)` + `evm_mine` pair, in the harness's turn to write, from the
-    /// head `before`. Returns the mined block.
+    /// head `before`. Returns the started advance, to be confirmed once its gate is shown after
+    /// the move, and the mined block.
     async fn move_clock(
         &self,
         gate: &GateEvidence,
         secs: u64,
         before: BlockStamp,
         earliest: u64,
-    ) -> Result<BlockStamp, ForkProofError> {
-        let mut turn = self.harness.chain_writes().lock().await?;
+    ) -> Result<(PendingAdvance<'h>, BlockStamp), ForkProofError> {
+        let turn = self.harness.write_turn().await?;
         self.require_head(gate.name, GateSide::Before, before)
             .await?;
-        turn.begin_advance(gate.name, secs);
+        let pending = PendingAdvance::begin(self.harness, &turn, gate.name, secs);
         self.increase_time(secs).await?;
         self.mine_block().await?;
-        let after = self.head().await?;
+        let header = self.harness.latest_header().await?;
+        let after = BlockStamp::new(header.block_number, header.block_hash, header.timestamp);
         tracing::info!(
             gate = gate.name,
             kind = gate.direction.kind(),
@@ -734,9 +902,9 @@ impl<'h> ChainClock<'h> {
             %after,
             "chain clock advanced"
         );
-        check_advance(before, after, secs, earliest)?;
-        turn.confirm();
-        Ok(after)
+        check_advance(before, after, header.parent_hash, secs, earliest)?;
+        drop(turn);
+        Ok((pending, after))
     }
 
     /// Refuses when the head is no longer `expected`, the block the clock relies on.
@@ -772,14 +940,15 @@ impl<'h> ChainClock<'h> {
     /// # Errors
     ///
     /// Returns [`ClockRefusal::MineRange`] for zero or too many blocks,
-    /// [`ClockRefusal::BlockCount`] when the head did not move by exactly `blocks`, and
-    /// [`ClockRefusal::Unconfirmed`] when an earlier advance was left unconfirmed; RPC failures
-    /// pass through.
+    /// [`ClockRefusal::BlockCount`] when the head did not move by exactly `blocks`,
+    /// [`ClockRefusal::AdvanceInProgress`] while an advance has not shown its gate after the
+    /// move, and [`ClockRefusal::Unconfirmed`] once an advance was abandoned; RPC failures and a
+    /// node that exited pass through.
     pub async fn mine(&self, blocks: u64) -> Result<BlockStamp, ForkProofError> {
         if blocks == 0 || blocks > MAX_MINED_BLOCKS {
             return Err(ClockRefusal::MineRange { blocks }.into());
         }
-        let _turn = self.harness.chain_writes().lock().await?;
+        let _turn = self.harness.write_turn().await?;
         let before = self.head().await?;
         for _ in 0..blocks {
             self.mine_block().await?;
@@ -807,6 +976,7 @@ impl<'h> ChainClock<'h> {
         const ETH_CALL: &str = "eth_call";
         admit_account(probe.from, ProofRole::Submitter)?;
         admit_account(probe.to, ProofRole::Recipient)?;
+        self.harness.chain_writes().require_usable()?;
         let request = TransactionRequest::default()
             .from(probe.from)
             .to(probe.to)
@@ -814,6 +984,7 @@ impl<'h> ChainClock<'h> {
             .input(TransactionInput::new(Bytes::clone(&probe.input)));
         let block = BlockId::Hash(RpcBlockHash::from_hash(at.hash, Some(true)));
         let outcome: Result<Bytes, _> = self.rpc().request(ETH_CALL, (request, block)).await;
+        self.harness.require_own_answer()?;
         match outcome {
             Ok(_) => Ok(GateObservation::Succeeded),
             Err(err) => match err.as_error_resp() {
@@ -946,10 +1117,12 @@ fn require_shown(
     }
 }
 
-/// An advance of `secs` mines exactly one block, at or after `earliest` (ADR-003 C1, C2).
-const fn check_advance(
+/// An advance of `secs` mines exactly one block, on the head `before`, at or after `earliest`
+/// (ADR-003 C1, C2). `parent` is the mined block's parent hash.
+fn check_advance(
     before: BlockStamp,
     after: BlockStamp,
+    parent: B256,
     secs: u64,
     earliest: u64,
 ) -> Result<(), ClockRefusal> {
@@ -959,6 +1132,13 @@ const fn check_advance(
             expected,
             found: after.number,
         });
+    }
+    if parent != before.hash {
+        return Err(ClockRefusal::NotMinedOnHead(Box::new(OffHead {
+            before,
+            after,
+            parent,
+        })));
     }
     if after.timestamp < earliest {
         return Err(ClockRefusal::ShortAdvance {
@@ -1365,7 +1545,7 @@ mod tests {
     fn chain_clock_refuses_short_or_backward_heads() {
         let stamp = |number, timestamp| BlockStamp::new(number, B256::repeat_byte(0x0b), timestamp);
         let before = stamp(100, 1_000);
-        let check = |after| check_advance(before, after, 60, 1_060);
+        let check = |after| check_advance(before, after, before.hash, 60, 1_060);
         assert_eq!(check(stamp(101, 1_060)), Ok(()));
         assert_eq!(check(stamp(101, 1_061)), Ok(()));
         assert_eq!(
@@ -1395,6 +1575,18 @@ mod tests {
                 "exactly one block"
             );
         }
+        // Integrity review nit / races review R3: a block at the right height and time that is
+        // not a child of the head (another node's block) is refused.
+        let elsewhere = BlockStamp::new(101, B256::repeat_byte(0x0c), 1_060);
+        let parent = B256::repeat_byte(0x0d);
+        assert_eq!(
+            check_advance(before, elsewhere, parent, 60, 1_060),
+            Err(ClockRefusal::NotMinedOnHead(Box::new(OffHead {
+                before,
+                after: elsewhere,
+                parent
+            })))
+        );
     }
 
     fn shows(direction: &GateDirection, side: GateSide, observed: &GateObservation) -> bool {
@@ -1569,16 +1761,27 @@ mod tests {
         assert_eq!(clock.head().await.unwrap(), head, "chain untouched");
     }
 
-    /// Shows the gate shut, then lands a funding transfer while it observes the "after" side, so
-    /// its "after" evidence is about a later block than the one the advance mined.
+    /// Another client of the node, as a runtime's broadcaster is: it never takes the harness's
+    /// turn to write.
+    fn other_client(harness: &EphemeralAnvilHarness) -> RpcClient {
+        RpcClient::new_http_with_client(
+            hpm_rpc::build_strict_erpc_http_client().unwrap(),
+            harness.rpc_url().clone(),
+        )
+    }
+
+    /// Shows the gate shut, then has another client of the node mine a block while it observes
+    /// the "after" side, so its "after" evidence is about a later block than the one the
+    /// advance mined.
     struct MovesHeadAfter {
         calls: std::sync::atomic::AtomicU8,
+        other: RpcClient,
     }
 
     impl GateProbe for MovesHeadAfter {
         async fn observe(
             &self,
-            clock: &ChainClock<'_>,
+            _clock: &ChainClock<'_>,
             _at: BlockStamp,
         ) -> Result<GateObservation, ForkProofError> {
             if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -1586,12 +1789,17 @@ mod tests {
                     data: Bytes::copy_from_slice(&CooldownActive::SELECTOR),
                 });
             }
-            clock.harness.create_funded_eoa(U256::from(1_u8)).await?;
+            let _: serde_json::Value = self
+                .other
+                .request_noparams(MINE)
+                .await
+                .map_err(|e| node_rpc(MINE, &e))?;
             Ok(GateObservation::Succeeded)
         }
     }
 
-    /// The "after" evidence is about the block the advance mined, or the advance is refused.
+    /// The "after" evidence is about the block the advance mined, or the advance is refused and
+    /// abandoned.
     #[tokio::test]
     async fn chain_clock_refuses_after_evidence_from_a_later_head() {
         let fx = local_node().await;
@@ -1599,6 +1807,7 @@ mod tests {
         let head = clock.head().await.unwrap();
         let probe = MovesHeadAfter {
             calls: std::sync::atomic::AtomicU8::new(0),
+            other: other_client(&fx.harness),
         };
 
         let err = clock.advance(2_000, cooldown(), &probe).await.unwrap_err();
@@ -1613,6 +1822,73 @@ mod tests {
             ),
             "{err}"
         );
+        assert!(
+            matches!(
+                clock.head().await,
+                Err(ForkProofError::Clock(ClockRefusal::Unconfirmed {
+                    gate: "allocation cooldown",
+                    secs: 2_000
+                }))
+            ),
+            "an advance refused after the move is abandoned"
+        );
+    }
+
+    /// Tries a write through the harness while it observes the "after" side, and keeps the
+    /// outcome.
+    struct WritesWhileShowingAfter {
+        calls: std::sync::atomic::AtomicU8,
+        write: parking_lot::Mutex<Option<Result<(), ForkProofError>>>,
+    }
+
+    impl GateProbe for WritesWhileShowingAfter {
+        async fn observe(
+            &self,
+            clock: &ChainClock<'_>,
+            _at: BlockStamp,
+        ) -> Result<GateObservation, ForkProofError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(GateObservation::Reverted {
+                    data: Bytes::copy_from_slice(&CooldownActive::SELECTOR),
+                });
+            }
+            let write = clock.harness.create_funded_eoa(U256::from(1_u8)).await;
+            *self.write.lock() = Some(write.map(|_| ()));
+            Ok(GateObservation::Succeeded)
+        }
+    }
+
+    /// Races review R2: no harness write lands between the move and its "after" evidence; one
+    /// that tries is refused before it reaches the node, and the advance completes.
+    #[tokio::test]
+    async fn chain_clock_refuses_a_harness_write_until_the_gate_is_shown_after() {
+        let fx = local_node().await;
+        let clock = ChainClock::new(&fx.harness).unwrap();
+        let probe = WritesWhileShowingAfter {
+            calls: std::sync::atomic::AtomicU8::new(0),
+            write: parking_lot::Mutex::new(None),
+        };
+
+        let advance = clock.advance(2_000, cooldown(), &probe).await.unwrap();
+
+        assert!(
+            matches!(
+                probe.write.lock().take(),
+                Some(Err(ForkProofError::Clock(
+                    ClockRefusal::AdvanceInProgress {
+                        gate: "allocation cooldown",
+                        secs: 2_000
+                    }
+                )))
+            ),
+            "a write during the after observation is refused"
+        );
+        assert_eq!(clock.head().await.unwrap(), advance.after, "nothing landed");
+        fx.harness
+            .create_funded_eoa(U256::from(1_u8))
+            .await
+            .unwrap();
+        fx.harness.finish().await.unwrap();
     }
 
     fn threshold(name: &'static str, max_secs: u64) -> GateEvidence {
@@ -1700,7 +1976,8 @@ mod tests {
     }
 
     /// Clock moves and other writes take turns, so a block mined concurrently never lands
-    /// between `evm_increaseTime` and `evm_mine` and no time change leaks into it.
+    /// between `evm_increaseTime` and `evm_mine`, nor between the move and its "after" evidence:
+    /// a mine that comes while the advance is in progress is refused, and no time change leaks.
     #[tokio::test]
     async fn chain_clock_serialises_an_advance_with_a_concurrent_mine() {
         let fx = local_node().await;
@@ -1717,53 +1994,40 @@ mod tests {
                     clock.mine(1).await
                 }
             );
-            let mined = mined.unwrap();
             let end = clock.head().await.unwrap();
-            let refused_before_moving = matches!(
-                &advanced,
-                Err(ForkProofError::Clock(ClockRefusal::HeadMoved(moved)))
-                    if moved.side == GateSide::Before
-            );
-            // The mine may also take the write turn right after the pair, before the "after"
-            // head check: the advance was confirmed, and its evidence is refused.
-            let moved_after = match &advanced {
-                Err(ForkProofError::Clock(ClockRefusal::HeadMoved(moved)))
-                    if moved.side == GateSide::After =>
+            let moved = start.timestamp.saturating_add(60);
+            let safe = match (&advanced, &mined) {
+                // The mine took the turn first: the advance refused before it moved.
+                (Err(ForkProofError::Clock(ClockRefusal::HeadMoved(head))), Ok(mined))
+                    if head.side == GateSide::Before =>
                 {
-                    Some(**moved)
+                    *mined == end
+                        && end.number == start.number.saturating_add(1)
+                        && end.timestamp < moved
                 }
-                _ => None,
+                // Both landed: the mine before the advance looked, or after it was confirmed.
+                (Ok(advance), Ok(mined)) => {
+                    end.number == start.number.saturating_add(2)
+                        && if mined.number < advance.after.number {
+                            mined.timestamp < moved
+                        } else {
+                            *mined == end
+                        }
+                }
+                // The mine came while the advance was in progress and never reached the node.
+                (
+                    Ok(advance),
+                    Err(ForkProofError::Clock(ClockRefusal::AdvanceInProgress {
+                        gate: "concurrent threshold",
+                        secs: 60,
+                    })),
+                ) => advance.after == end && end.number == start.number.saturating_add(1),
+                _ => false,
             };
             assert!(
-                advanced.is_ok() || refused_before_moving || moved_after.is_some(),
-                "delay {delay_ms} ms: {advanced:?}"
+                safe,
+                "delay {delay_ms} ms: {advanced:?}, {mined:?}, {start} -> {end}"
             );
-            if let Ok(advance) = &advanced {
-                assert_eq!(end.number, start.number.saturating_add(2), "two blocks");
-                if mined.number < advance.after.number {
-                    assert!(
-                        mined.timestamp < start.timestamp.saturating_add(60),
-                        "delay {delay_ms} ms: the advance leaked into {mined}"
-                    );
-                } else {
-                    assert_eq!(mined, end, "the mine followed the advance");
-                }
-            } else if let Some(moved) = moved_after {
-                assert_eq!(end.number, start.number.saturating_add(2), "two blocks");
-                assert!(
-                    moved.expected.timestamp >= start.timestamp.saturating_add(60),
-                    "delay {delay_ms} ms: the advance's own block carries the time: {moved}"
-                );
-                assert_eq!(moved.found, mined, "the mine landed after the advance");
-                assert_eq!(mined, end, "the mine is the head");
-            } else {
-                assert_eq!(mined, end, "only the mine's block");
-                assert_eq!(end.number, start.number.saturating_add(1));
-                assert!(
-                    end.timestamp < start.timestamp.saturating_add(60),
-                    "delay {delay_ms} ms: a refused advance leaked into {end}"
-                );
-            }
         }
     }
 
@@ -1772,72 +2036,127 @@ mod tests {
         std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
     }
 
-    /// A caller that drops an advance while it holds the write turn never leaves a time change
-    /// for an unlogged block: either the pair was confirmed, or nothing moved, or the harness
-    /// refuses every later write.
+    /// Reports the plan like [`AccrualPlan`], yielding once inside every observation so a caller
+    /// can drop the advance there, and records whether it observed the block the advance mined.
+    struct YieldingAccrual {
+        start: BlockStamp,
+        saw_after: std::sync::atomic::AtomicBool,
+    }
+
+    impl GateProbe for YieldingAccrual {
+        async fn observe(
+            &self,
+            _clock: &ChainClock<'_>,
+            at: BlockStamp,
+        ) -> Result<GateObservation, ForkProofError> {
+            if at.number > self.start.number {
+                self.saw_after.store(true, Ordering::SeqCst);
+            }
+            tokio::task::yield_now().await;
+            Ok(GateObservation::Plan(
+                if at.timestamp >= self.start.timestamp.saturating_add(600) {
+                    PlanExpectation::Due
+                } else {
+                    PlanExpectation::NothingDue
+                },
+            ))
+        }
+    }
+
+    /// Integrity review ISSUE 2 and races review R2: an advance dropped at any poll either moved
+    /// nothing, or completed, or is abandoned. An abandoned advance (dropped between
+    /// `evm_increaseTime` and `evm_mine`, or after the move but before its "after" evidence)
+    /// leaves the harness refusing every call, and its node frozen, so no other client of the
+    /// node (a runtime's broadcaster) lands a block carrying a pending time change.
     #[tokio::test]
     async fn chain_clock_a_dropped_advance_leaves_no_unlogged_time_change() {
-        let mut unconfirmed_cuts = 0_u32;
-        for cut in 1..=12_u32 {
-            let fx = local_node().await;
-            let clock = ChainClock::new(&fx.harness).unwrap();
+        let unconfirmed = |err: &ForkProofError| {
+            matches!(
+                err,
+                ForkProofError::Clock(ClockRefusal::Unconfirmed {
+                    gate: "dropped",
+                    secs: 600
+                })
+            )
+        };
+        let (mut abandoned, mut abandoned_after_move) = (0_u32, 0_u32);
+        for cut in 1_u32.. {
+            let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_mainnet())
+                .await
+                .unwrap();
+            let clock = ChainClock::new(&harness).unwrap();
             let start = clock.head().await.unwrap();
-            let probe = AccrualPlan {
-                due_at: start.timestamp.saturating_add(600),
+            let probe = YieldingAccrual {
+                start,
+                saw_after: std::sync::atomic::AtomicBool::new(false),
             };
             let mut advance = Box::pin(clock.advance(600, threshold("dropped", 600), &probe));
-            let mut held_polls = 0_u32;
-            let finished = loop {
+            let mut finished = false;
+            for _ in 0..cut {
                 if poll_once(advance.as_mut()).await.is_ready() {
-                    break true;
-                }
-                if fx.harness.chain_writes().busy() {
-                    held_polls = held_polls.saturating_add(1);
-                    if held_polls == cut {
-                        break false;
-                    }
+                    finished = true;
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
-            };
+            }
             drop(advance);
             if finished {
+                harness.finish().await.unwrap();
                 break;
             }
-            let head = clock.head().await.unwrap();
-            match clock.mine(1).await {
-                Err(ForkProofError::Clock(ClockRefusal::Unconfirmed {
-                    gate: "dropped",
-                    secs: 600,
-                })) => {
-                    unconfirmed_cuts = unconfirmed_cuts.saturating_add(1);
-                    assert!(
-                        matches!(
-                            fx.harness.create_funded_eoa(U256::from(1_u8)).await,
-                            Err(ForkProofError::Clock(ClockRefusal::Unconfirmed { .. }))
-                        ),
-                        "cut {cut}: transactions are refused too"
-                    );
-                    assert_eq!(
-                        clock.head().await.unwrap(),
-                        head,
-                        "cut {cut}: nothing landed"
-                    );
+            if harness.chain_writes().abandoned() {
+                abandoned = abandoned.saturating_add(1);
+                if probe.saw_after.load(Ordering::SeqCst) {
+                    abandoned_after_move = abandoned_after_move.saturating_add(1);
                 }
-                Ok(next) if head == start => assert!(
+                assert!(
+                    clock.head().await.as_ref().is_err_and(unconfirmed),
+                    "cut {cut}: reads refused"
+                );
+                assert!(
+                    clock.mine(1).await.as_ref().is_err_and(unconfirmed),
+                    "cut {cut}: mines refused"
+                );
+                assert!(
+                    harness
+                        .create_funded_eoa(U256::from(1_u8))
+                        .await
+                        .as_ref()
+                        .is_err_and(unconfirmed),
+                    "cut {cut}: transactions refused"
+                );
+                let other = other_client(&harness);
+                let mined = tokio::time::timeout(
+                    Duration::from_millis(300),
+                    other.request_noparams::<serde_json::Value>(MINE),
+                )
+                .await;
+                assert!(
+                    mined.is_err(),
+                    "cut {cut}: another client mined on an abandoned advance: {mined:?}"
+                );
+                assert!(
+                    harness.finish().await.as_ref().is_err_and(unconfirmed),
+                    "cut {cut}: finish"
+                );
+            } else {
+                assert_eq!(
+                    clock.head().await.unwrap(),
+                    start,
+                    "cut {cut}: an advance that was not abandoned moved nothing"
+                );
+                let next = clock.mine(1).await.unwrap();
+                assert!(
                     next.timestamp < start.timestamp.saturating_add(600),
                     "cut {cut}: a dropped advance leaked into {next}"
-                ),
-                other => assert!(
-                    head.number == start.number.saturating_add(1)
-                        && head.timestamp >= start.timestamp.saturating_add(600)
-                        && other.is_ok(),
-                    "cut {cut}: the pair was confirmed or nothing moved: {head}, {other:?}"
-                ),
+                );
+                harness.finish().await.unwrap();
             }
         }
+        assert!(abandoned > 0, "some cut fell inside the advance");
         assert!(
-            unconfirmed_cuts > 0,
-            "some cut fell between evm_increaseTime and the confirmation"
+            abandoned_after_move > 0,
+            "some cut fell after the move, while the gate was shown after it"
         );
     }
 

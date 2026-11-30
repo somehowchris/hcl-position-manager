@@ -22,12 +22,14 @@ use std::io::{self, BufRead, BufReader};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, B256, address};
 use hpm_domain::Chain;
 use hpm_sim::{BASE_BERYL_TIMESTAMP, MAINNET_BPO2_TIMESTAMP};
+use parking_lot::{Mutex, MutexGuard};
 
 use crate::error::ForkProofError;
 use crate::pins::{
@@ -472,41 +474,75 @@ pub(crate) enum Stopped {
     Terminated(ExitStatus),
     /// The process ignored `SIGTERM` for the grace period and was killed.
     Killed(ExitStatus),
+    /// `SIGTERM` could not be sent, or the process could not be polled, so it was killed at once.
+    KilledWithoutSigterm(ExitStatus),
 }
 
-/// Stops `child`: `SIGTERM`, up to `grace` for it to exit, then `SIGKILL`. Always reaps it.
+/// Stops `child`: `SIGTERM`, up to `grace` for it to exit, then `SIGKILL`. Every path that does
+/// not see the process exit ends in `SIGKILL`, and the process is always reaped.
 pub(crate) fn stop(child: &mut Child, grace: Duration) -> io::Result<Stopped> {
-    if let Some(status) = child.try_wait()? {
-        return Ok(Stopped::AlreadyExited(status));
+    let pid = child.id();
+    match child.try_wait() {
+        Ok(Some(status)) => return Ok(Stopped::AlreadyExited(status)),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(pid, error = %e, "cannot poll anvil; killing it"),
     }
-    if send_sigterm(child.id()).is_ok() {
-        let start = Instant::now();
-        while start.elapsed() < grace {
-            if let Some(status) = child.try_wait()? {
-                return Ok(Stopped::Terminated(status));
+    let terminated = match send_signal(pid, "TERM") {
+        Ok(()) => wait_for_exit(child, grace),
+        Err(e) => {
+            tracing::warn!(pid, error = %e, "cannot send SIGTERM to anvil; killing it");
+            Err(e)
+        }
+    };
+    match terminated {
+        Ok(Some(status)) => Ok(Stopped::Terminated(status)),
+        Ok(None) => Ok(Stopped::Killed(kill_and_reap(child)?)),
+        Err(_) => Ok(Stopped::KilledWithoutSigterm(kill_and_reap(child)?)),
+    }
+}
+
+/// Waits up to `grace` for `child` to exit; `None` if it is still running.
+fn wait_for_exit(child: &mut Child, grace: Duration) -> io::Result<Option<ExitStatus>> {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(Some(status)),
+            Ok(None) if start.elapsed() < grace => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                tracing::warn!(pid = child.id(), error = %e, "cannot poll anvil; killing it");
+                return Err(e);
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
     }
-    child.kill()?;
-    Ok(Stopped::Killed(child.wait()?))
 }
 
-/// Sends `SIGTERM` through the `kill` utility, so the crate needs no `unsafe` signal call.
-fn send_sigterm(pid: u32) -> io::Result<()> {
+/// `SIGKILL`, then reaps the process.
+fn kill_and_reap(child: &mut Child) -> io::Result<ExitStatus> {
+    child.kill()?;
+    child.wait()
+}
+
+/// Runs `kill -<signal> <pid>` through the `kill` utility, so the crate needs no `unsafe` signal
+/// call. `Ok(true)` when `kill` succeeded, `Ok(false)` when it reported failure (for `-0`: no
+/// such process of ours), and an error when it could not be run.
+pub(crate) fn kill_utility(pid: u32, signal: &str) -> io::Result<bool> {
     let status = Command::new("kill")
-        .arg("-TERM")
+        .arg(format!("-{signal}"))
         .arg(pid.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()?;
-    if status.success() {
+    Ok(status.success())
+}
+
+/// Sends `SIGTERM`, `SIGSTOP` or another named signal to `pid`.
+fn send_signal(pid: u32, signal: &str) -> io::Result<()> {
+    if kill_utility(pid, signal)? {
         Ok(())
     } else {
-        Err(io::Error::other(format!(
-            "kill -TERM {pid} exited with {status}"
-        )))
+        Err(io::Error::other(format!("kill -{signal} {pid} failed")))
     }
 }
 
@@ -518,10 +554,20 @@ const STDERR_TAIL_BYTES: u64 = 4_096;
 const LISTENING_PREFIX: &str = "Listening on ";
 
 /// A running `anvil` process. Dropping it stops the node with `SIGTERM`, then `SIGKILL` after
-/// [`SHUTDOWN_GRACE`], and reaps it, so no node outlives its harness; only then is its
-/// executable released (a checked copy is removed with it).
+/// [`SHUTDOWN_GRACE`] (at once for a frozen node), and reaps it, so no node outlives its harness;
+/// only then is its executable released (a checked copy is removed with it).
+///
+/// The child is reaped only by this value, so its pid stays this node's until then: every
+/// signal it sends goes to the node it started, never to a process that reused the pid.
 pub(crate) struct NodeProcess {
-    child: Child,
+    child: Mutex<Child>,
+    pid: u32,
+    /// The node was stopped with `SIGSTOP` (an abandoned clock advance).
+    frozen: AtomicBool,
+    /// An exit was already seen and reported by a check, so `Drop` need not warn about it.
+    exit_seen: AtomicBool,
+    /// [`Self::shut_down`] already stopped and reaped the node.
+    stopped: bool,
     stderr: File,
     listening: Arc<OnceLock<String>>,
     _executable: Arc<NodeExecutable>,
@@ -529,9 +575,10 @@ pub(crate) struct NodeProcess {
 
 impl NodeProcess {
     /// Launches `executable` (what [`AnvilNode::qualify`] returned for `cfg.node`) with
-    /// [`anvil_args`] on `port`, through [`NodeExecutable::command`]. Standard error goes to an anonymous temporary file read back by
-    /// [`Self::stderr_tail`]; standard output goes to a pipe that a thread drains and discards
-    /// (the banner holds the dev keys), keeping only the node's `Listening on` line.
+    /// [`anvil_args`] on `port`, through [`NodeExecutable::command`]. Standard error goes to an
+    /// anonymous temporary file read back by [`Self::stderr_tail`]; standard output goes to a
+    /// pipe that a thread drains and discards (the banner holds the dev keys), keeping only the
+    /// node's `Listening on` line.
     pub(crate) fn start(
         cfg: &AnvilLaunchConfig,
         executable: &Arc<NodeExecutable>,
@@ -562,7 +609,11 @@ impl NodeProcess {
         let announce = Arc::clone(&listening);
         // From here on, dropping the process stops the child.
         let process = Self {
-            child,
+            pid: child.id(),
+            child: Mutex::new(child),
+            frozen: AtomicBool::new(false),
+            exit_seen: AtomicBool::new(false),
+            stopped: false,
             stderr,
             listening,
             _executable: Arc::clone(executable),
@@ -587,17 +638,78 @@ impl NodeProcess {
     }
 
     /// The process id, for diagnostics.
-    pub(crate) fn pid(&self) -> u32 {
-        self.child.id()
+    pub(crate) const fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn child(&self) -> MutexGuard<'_, Child> {
+        self.child.lock()
     }
 
     /// The process's exit status if it has exited, without blocking.
-    pub(crate) fn exit_status(&mut self) -> Result<Option<ExitStatus>, ForkProofError> {
-        self.child
+    pub(crate) fn exit_status(&self) -> Result<Option<ExitStatus>, ForkProofError> {
+        let status = self
+            .child()
             .try_wait()
             .map_err(|e| ForkProofError::AnvilProcess {
-                detail: format!("failed polling anvil pid {}: {e}", self.child.id()),
-            })
+                detail: format!("failed polling anvil pid {}: {e}", self.pid),
+            })?;
+        if status.is_some() {
+            self.exit_seen.store(true, Ordering::SeqCst);
+        }
+        Ok(status)
+    }
+
+    /// Refuses once the node has exited.
+    ///
+    /// While the node runs it holds the port it bound before it reported listening, and a bound
+    /// port cannot be bound again, so an answer read on that port while the node is still running
+    /// afterwards came from this node. Callers check after the answer, not before the request:
+    /// a node that exits in between and a process that takes its port are then both caught.
+    pub(crate) fn require_running(&self) -> Result<(), ForkProofError> {
+        let Some(status) = self.exit_status()? else {
+            return Ok(());
+        };
+        Err(ForkProofError::AnvilProcess {
+            detail: format!(
+                "anvil pid {} exited with {status} while the harness relied on it, so its port \
+                 may answer for another process: {}",
+                self.pid,
+                self.stderr_tail().trim()
+            ),
+        })
+    }
+
+    /// Stops the node with `SIGSTOP` unless it already exited: it keeps its port, so no other
+    /// process can take it, and answers nobody until it is killed. `Ok(false)` when the node had
+    /// already exited (nothing is signalled: its pid may be reused once reaped).
+    pub(crate) fn freeze(&self) -> io::Result<bool> {
+        let mut child = self.child();
+        if child.try_wait()?.is_some() {
+            self.exit_seen.store(true, Ordering::SeqCst);
+            return Ok(false);
+        }
+        // Still unreaped under the lock, so the pid is this node's.
+        send_signal(self.pid, "STOP")?;
+        self.frozen.store(true, Ordering::SeqCst);
+        Ok(true)
+    }
+
+    /// Stops and reaps the node now: `SIGKILL` at once when it is frozen (it never runs again),
+    /// else [`stop`].
+    pub(crate) fn shut_down(&mut self) -> io::Result<Stopped> {
+        let frozen = self.frozen.load(Ordering::SeqCst);
+        let child = self.child.get_mut();
+        let stopped = if frozen {
+            match child.try_wait() {
+                Ok(Some(status)) => Stopped::AlreadyExited(status),
+                Ok(None) | Err(_) => Stopped::KilledWithoutSigterm(kill_and_reap(child)?),
+            }
+        } else {
+            stop(child, SHUTDOWN_GRACE)?
+        };
+        self.stopped = true;
+        Ok(stopped)
     }
 
     /// The last few KiB the node wrote to standard error (lossy UTF-8; empty when unreadable).
@@ -609,22 +721,42 @@ impl NodeProcess {
 impl fmt::Debug for NodeProcess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NodeProcess")
-            .field("pid", &self.child.id())
+            .field("pid", &self.pid)
             .finish_non_exhaustive()
     }
 }
 
 impl Drop for NodeProcess {
     fn drop(&mut self) {
-        let pid = self.child.id();
-        match stop(&mut self.child, SHUTDOWN_GRACE) {
+        if self.stopped {
+            return;
+        }
+        let pid = self.pid;
+        let frozen = self.frozen.load(Ordering::SeqCst);
+        match self.shut_down() {
+            Ok(Stopped::AlreadyExited(status)) if !self.exit_seen.load(Ordering::SeqCst) => {
+                tracing::warn!(
+                    pid,
+                    %status,
+                    "anvil had exited before the harness stopped it; a proof that did not call \
+                     `finish` may have read another process on its port"
+                );
+            }
             Ok(Stopped::AlreadyExited(status) | Stopped::Terminated(status)) => {
                 tracing::debug!(pid, %status, "anvil stopped");
+            }
+            Ok(Stopped::KilledWithoutSigterm(status)) if frozen => {
+                tracing::debug!(pid, %status, "frozen anvil killed");
             }
             Ok(Stopped::Killed(status)) => tracing::warn!(
                 pid,
                 %status,
                 "anvil ignored SIGTERM for {SHUTDOWN_GRACE:?} and was killed; its RPC cache was not written"
+            ),
+            Ok(Stopped::KilledWithoutSigterm(status)) => tracing::warn!(
+                pid,
+                %status,
+                "anvil was killed without SIGTERM; its RPC cache was not written"
             ),
             Err(e) => tracing::warn!(pid, error = %e, "failed stopping anvil"),
         }
@@ -810,9 +942,10 @@ mod tests {
     impl Stopped {
         const fn status(&self) -> ExitStatus {
             match self {
-                Self::AlreadyExited(status) | Self::Terminated(status) | Self::Killed(status) => {
-                    *status
-                }
+                Self::AlreadyExited(status)
+                | Self::Terminated(status)
+                | Self::Killed(status)
+                | Self::KilledWithoutSigterm(status) => *status,
             }
         }
     }
@@ -1222,7 +1355,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let cfg = AnvilLaunchConfig::local_mainnet();
         let executable = Arc::new(cfg.node.qualify().unwrap());
-        let mut node = NodeProcess::start(&cfg, &executable, port).unwrap();
+        let node = NodeProcess::start(&cfg, &executable, port).unwrap();
         let started = Instant::now();
         let status = loop {
             if let Some(status) = node.exit_status().unwrap() {
@@ -1274,7 +1407,7 @@ mod tests {
             .port();
         let cfg = AnvilLaunchConfig::local_mainnet();
         let executable = Arc::new(cfg.node.qualify().unwrap());
-        let mut node = NodeProcess::start(&cfg, &executable, port).unwrap();
+        let node = NodeProcess::start(&cfg, &executable, port).unwrap();
         let started = Instant::now();
         while node.listening_on().is_none() {
             assert!(
@@ -1292,6 +1425,103 @@ mod tests {
             node.listening_on(),
             Some(format!("127.0.0.1:{port}").as_str())
         );
+    }
+
+    /// A stock local anvil as the harness starts it, once it listens.
+    fn listening_node() -> (NodeProcess, u16) {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let cfg = AnvilLaunchConfig::local_mainnet();
+        let executable = Arc::new(cfg.node.qualify().unwrap());
+        let node = NodeProcess::start(&cfg, &executable, port).unwrap();
+        let started = Instant::now();
+        while node.listening_on().is_none() {
+            assert!(node.exit_status().unwrap().is_none(), "anvil exited");
+            assert!(started.elapsed() < Duration::from_secs(15), "anvil listens");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (node, port)
+    }
+
+    /// Whether anything answers a TCP request on `port` within `wait`.
+    fn answers(port: u16, wait: Duration) -> bool {
+        let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+            return false;
+        };
+        stream.set_read_timeout(Some(wait)).unwrap();
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}"#;
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut reply = [0_u8; 64];
+        matches!(io::Read::read(&mut stream, &mut reply), Ok(n) if n > 0)
+    }
+
+    /// Integrity review ISSUE 2: a frozen node keeps its port and answers nobody, and dropping it
+    /// kills it at once instead of waiting out the SIGTERM grace.
+    #[test]
+    fn shutdown_freezes_a_node_that_keeps_its_port_and_kills_it_at_once() {
+        let (node, port) = listening_node();
+        assert!(answers(port, Duration::from_secs(5)), "the node serves");
+        assert!(node.freeze().unwrap(), "a running node is frozen");
+        assert!(
+            !answers(port, Duration::from_millis(300)),
+            "a frozen node answers nobody"
+        );
+        assert!(
+            TcpListener::bind(("127.0.0.1", port)).is_err(),
+            "a frozen node keeps its port"
+        );
+        node.require_running().unwrap();
+        let started = Instant::now();
+        drop(node);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a frozen node is killed without the grace period"
+        );
+    }
+
+    /// Integrity review ISSUE 3: once the node has exited, every check refuses, and nothing is
+    /// signalled (its pid may belong to another process once reaped).
+    #[test]
+    fn shutdown_reports_a_node_that_exited_under_the_harness() {
+        let (node, _port) = listening_node();
+        assert!(kill_utility(node.pid(), "KILL").unwrap());
+        let started = Instant::now();
+        while node.exit_status().unwrap().is_none() {
+            assert!(started.elapsed() < Duration::from_secs(5), "anvil exits");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            matches!(
+                node.require_running(),
+                Err(ForkProofError::AnvilProcess { detail }) if detail.contains("exited")
+            ),
+            "an exited node is refused"
+        );
+        assert!(!node.freeze().unwrap(), "an exited node is never signalled");
+    }
+
+    /// Every path that does not see the process exit ends in SIGKILL.
+    #[test]
+    fn shutdown_kills_a_child_that_cannot_be_terminated() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // A child that is already stopped cannot act on SIGTERM within the grace period.
+        assert!(kill_utility(child.id(), "STOP").unwrap());
+        let stopped = stop(&mut child, Duration::from_millis(200)).unwrap();
+        assert!(matches!(stopped, Stopped::Killed(_)), "{stopped:?}");
+        assert_eq!(stopped.status().signal(), Some(9), "killed by SIGKILL");
     }
 
     #[test]

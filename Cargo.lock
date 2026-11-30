@@ -3083,6 +3083,7 @@ dependencies = [
  "hpm-rpc",
  "hpm-runtime",
  "hpm-sim",
+ "parking_lot",
  "serde",
  "serde_json",
  "sha2 0.10.9",

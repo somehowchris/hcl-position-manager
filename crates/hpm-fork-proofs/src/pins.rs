@@ -1449,7 +1449,7 @@ mod tests {
             BASE_DENIM_PIN,
             build.path().join("cache"),
         );
-        let mut process = NodeProcess::start(&cfg, &executable, 1).unwrap();
+        let process = NodeProcess::start(&cfg, &executable, 1).unwrap();
         while process.exit_status().unwrap().is_none() {
             std::thread::sleep(Duration::from_millis(10));
         }
