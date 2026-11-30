@@ -299,7 +299,8 @@ pub enum BinaryRefusal {
         /// `std::env::consts::ARCH`.
         arch: &'static str,
     },
-    /// The binary could not be copied into a private, read-only run directory.
+    /// The binary could not be copied into, or run from, a private read-only run directory
+    /// under `TMPDIR` (which must allow exec).
     Staging {
         /// Why the operating system refused it.
         kind: io::ErrorKind,
@@ -336,7 +337,7 @@ impl fmt::Display for BinaryRefusal {
             ),
             Self::Staging { kind } => write!(
                 f,
-                "cannot be copied into a private read-only run directory ({kind})"
+                "cannot be copied into or run from a private read-only run directory under TMPDIR ({kind}); TMPDIR must be writable and allow exec"
             ),
             Self::NoDigest => f.write_str("neither sha256sum nor shasum could hash it"),
             Self::Checksum { expected, found } => write!(
@@ -529,7 +530,8 @@ pub(crate) fn run_retrying_busy<T>(mut run: impl FnMut() -> io::Result<T>) -> io
     }
 }
 
-/// What `<binary> --version` prints.
+/// What the staged copy `binary` prints for `--version`. It is the copy that fails to run, not
+/// the install, so a failure to execute it is a staging refusal (a `noexec` `TMPDIR`).
 fn version_report(binary: &Path) -> Result<String, BinaryRefusal> {
     let out: Output = run_retrying_busy(|| {
         Command::new(binary)
@@ -538,7 +540,7 @@ fn version_report(binary: &Path) -> Result<String, BinaryRefusal> {
             .stderr(Stdio::null())
             .output()
     })
-    .map_err(|e| BinaryRefusal::Unusable { kind: e.kind() })?;
+    .map_err(|e| BinaryRefusal::Staging { kind: e.kind() })?;
     if out.status.success() {
         String::from_utf8(out.stdout).map_err(|_| BinaryRefusal::NoVersionReport)
     } else {
@@ -1378,6 +1380,10 @@ mod tests {
         assert!(
             !bad_ran.exists(),
             "a swapped-in binary ran ({accepted} accepted, {refused} refused)"
+        );
+        assert!(
+            accepted > 0 && refused > 0,
+            "both the pinned and the swapped-in bytes were copied ({accepted} accepted, {refused} refused)"
         );
     }
 

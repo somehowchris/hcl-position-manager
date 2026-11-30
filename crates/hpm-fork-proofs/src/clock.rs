@@ -1724,8 +1724,18 @@ mod tests {
                 Err(ForkProofError::Clock(ClockRefusal::HeadMoved(moved)))
                     if moved.side == GateSide::Before
             );
+            // The mine may also take the write turn right after the pair, before the "after"
+            // head check: the advance was confirmed, and its evidence is refused.
+            let moved_after = match &advanced {
+                Err(ForkProofError::Clock(ClockRefusal::HeadMoved(moved)))
+                    if moved.side == GateSide::After =>
+                {
+                    Some(**moved)
+                }
+                _ => None,
+            };
             assert!(
-                advanced.is_ok() || refused_before_moving,
+                advanced.is_ok() || refused_before_moving || moved_after.is_some(),
                 "delay {delay_ms} ms: {advanced:?}"
             );
             if let Ok(advance) = &advanced {
@@ -1738,6 +1748,14 @@ mod tests {
                 } else {
                     assert_eq!(mined, end, "the mine followed the advance");
                 }
+            } else if let Some(moved) = moved_after {
+                assert_eq!(end.number, start.number.saturating_add(2), "two blocks");
+                assert!(
+                    moved.expected.timestamp >= start.timestamp.saturating_add(60),
+                    "delay {delay_ms} ms: the advance's own block carries the time: {moved}"
+                );
+                assert_eq!(moved.found, mined, "the mine landed after the advance");
+                assert_eq!(mined, end, "the mine is the head");
             } else {
                 assert_eq!(mined, end, "only the mine's block");
                 assert_eq!(end.number, start.number.saturating_add(1));
