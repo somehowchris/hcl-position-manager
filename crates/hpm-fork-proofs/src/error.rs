@@ -11,7 +11,7 @@ use hpm_runtime::RuntimeError;
 use hpm_sim::SimError;
 
 use crate::clock::ClockRefusal;
-use crate::node::{AccountRefusal, PinnedForkBlock, ProofRole};
+use crate::node::{AccountRefusal, BinaryRefusal, PinnedForkBlock, ProofRole};
 
 /// Concrete typed error returned by the ephemeral real-EOA Anvil fork proof harness.
 #[derive(Debug, thiserror::Error)]
@@ -50,12 +50,12 @@ pub enum ForkProofError {
         detail: String,
     },
     /// The node binary is missing, cannot run, or is not the pinned build (design §11.1).
-    #[error("anvil node binary {}: {detail}", path.display())]
+    #[error("anvil node binary {}: {reason}", path.display())]
     NodeBinary {
         /// The executable the harness tried to run.
         path: PathBuf,
         /// What is wrong with it.
-        detail: String,
+        reason: BinaryRefusal,
     },
     /// The node's head after spawn is not the pinned fork block (design §11.1).
     #[error("fork pin mismatch: expected {expected}, the node serves {found}")]
