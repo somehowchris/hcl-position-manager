@@ -9,15 +9,16 @@
 //!
 //! Every acquisition gets an [`AcquisitionSeq`], and every lot descending from it keeps that
 //! sequence, its acquisition time and its original quantity wherever an internal transfer moves
-//! it. A position relieves its lots in order of acquisition time, then sequence, and holds at most
+//! it. A position queues its lots in order of acquisition time, then sequence, and holds at most
 //! one lot per acquisition: a slice that returns to a position holding the rest of its lot rejoins
-//! it.
+//! it. `Fifo` and `WeightedAverage` take units from the front of that queue; `SpecificId`
+//! relieves the lot the caller names, wherever it sits.
 //!
-//! The relief order is chronological, not the order of booking: an acquisition booked after lots
-//! acquired later (a backdated one) is relieved before them, so it changes which basis a later
-//! `Fifo` relief realises. Lots acquired at the same time are relieved in the order they were
-//! booked, so acquisitions booked in time order, as a replay in block order books them, are
-//! relieved in booking order.
+//! The queue order is chronological, not the order of booking: an acquisition booked after lots
+//! acquired later (a backdated one) queues before them, so it changes which basis a later `Fifo`
+//! or `WeightedAverage` relief takes first. Lots acquired at the same time queue in the order they
+//! were booked, so for acquisitions booked in time order, as a replay in block order books them,
+//! `Fifo` and `WeightedAverage` take units in booking order.
 //!
 //! Every method keeps one lot per acquisition and position, `WeightedAverage` included: its relief
 //! takes the units of the earliest lots and spreads the relieved and the remaining basis over the
@@ -28,7 +29,7 @@
 //! resets every lot left in its position to that lot's quantity share of the pool; a lot acquired
 //! since then keeps the basis it was acquired at, and a slice transferred in since then brings
 //! the basis it left its source with. A weighted-average relief used to collapse its position's
-//! lots into a single lot named `weighted_avg_pool`, dated at their earliest acquisition.
+//! lots into a single lot named `weighted_avg_pool`, dated at the first open lot in relief order.
 //!
 //! Each internal transfer moves exactly the basis it reports from one position to the other, so
 //! the ledger's total basis is always conserved, and so are each acquisition's quantity and date.
@@ -470,12 +471,13 @@ impl LotLedger {
 
     /// Records a lot acquisition (deposit, rebalance buy, or claimed reward entering inventory).
     ///
-    /// The lot gets the next [`AcquisitionSeq`] and takes its place in its position's relief
-    /// order by acquisition time, not by booking: after every open lot acquired at the same time
-    /// or earlier and before every open lot acquired later. A backdated acquisition is therefore
-    /// relieved before the lots booked ahead of it that were acquired later, and a later `Fifo`
-    /// relief realises against its basis first; acquisitions booked in time order are relieved
-    /// in booking order. A [`CashFlowKind::YieldOrIncentiveClaim`] acquisition books its
+    /// The lot gets the next [`AcquisitionSeq`] and takes its place in its position's queue by
+    /// acquisition time, not by booking: after every open lot acquired at the same time or
+    /// earlier and before every open lot acquired later. `Fifo` and `WeightedAverage` take units
+    /// from the front of that queue, so a backdated acquisition is relieved before the lots
+    /// booked ahead of it that were acquired later, and acquisitions booked in time order are
+    /// relieved in booking order. `SpecificId` relieves the lot the caller names, wherever it
+    /// sits in the queue. A [`CashFlowKind::YieldOrIncentiveClaim`] acquisition books its
     /// `cost_base` (the reward's value when claimed) as ordinary income, so the claim keeps the
     /// `PnL` identity of [`Self::verify_pnl_conservation`] balanced (`SPEC-12 §5.1`).
     ///
