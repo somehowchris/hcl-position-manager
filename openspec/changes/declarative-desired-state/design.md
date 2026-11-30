@@ -11,6 +11,8 @@ Held-out account HO-02 is referred to by id only. Example 04 is the only file th
 
 **Revision 2 (2026-11-30).** Five adversarial reviews of revision 1 were verified against the source. The accepted fixes are folded in place and recorded as DD-32 to DD-47 (§1.2) and in §1.3; PROGRAM §8's planning refinements are folded in too. Rejected points are listed, with reasons, at the end of this document.
 
+**Revision 3 (2026-11-30, PR-01 review).** The spec, Rust and adversarial reviews of PR-01 were verified against the source and the accepted points are folded in place: `Allowance` is an `EnforcementMode` variant (§4.2, §6.1); the model obeys the workspace lints (§4 "Lint-shaped types", "Checked arithmetic", "Derives and keys", "Validated types"); `AbiShape` is a model type (§4.2) and `YieldRule.event` brings `alloy-json-abi` into `hpm-execution-ir` with task 13.1; the apply seam takes `ExecutionSigner` (§5.3.8); inventory is computed per key and never fails as a whole (§5.3.3); venues declare eligibility reads (§4.2, §5.5); observations use the two-variant `Observed<T>` (§4.2); the lifecycle table is an ordered, disjoint match (§5.4.1); the EIP-55 code is the existing `E3013`; the recipe bound and a missing `reversibility` get their own codes (`E2112`, `E1213`); D5 names `provider.hcl`.
+
 ---
 
 ## 0. Context, goals and non-goals
@@ -44,7 +46,7 @@ Held-out account HO-02 is referred to by id only. Example 04 is the only file th
 | D2 | CLI `plan`, `apply`, `import`, `state`; `diff` and `execute` removed. | §5.12. `simulate` stays for v1 files only; `status` stays separate from `state` (DD-16). |
 | D3 | Distribution by origin; unmatched revenue spread pro rata (assumed). | §5.4.2 and DD-09 fix the pro-rata unit. |
 | D4 | No RPC-side certification; `hpm-sim` adopts Base's precompiles on revm 43. | **Premise corrected:** `hpm-sim` already links `base-common-precompiles` through `base-common-evm` 1.4.2 and executes B20 calls. The defect is that rev `5034ef8` has no Denim schedule, so every Base block since 2026-11-05 is simulated under Cobalt rules with B20 asset V2. The bump to revm `43.0.3` and base `990694f` (the commit `base-anvil v1.5.1` is built from) fixes this; Denim is whitelisted. B20 steps are certified in-process. A step is refused only when the block's Base upgrade is above the supported ceiling or the approval window crosses a scheduled upgrade (§5.9). |
-| D5 | aero.xyz (post-merger). | New `protocols/aero/protocol.hcl`; pre-merger `aerodrome_*` and `velodrome_*` modules declare no resources, so they are never v2 position targets; their pools stay swap venues for the v1 path only. |
+| D5 | aero.xyz (post-merger). | New `protocols/aero/provider.hcl` (DD-33); pre-merger `aerodrome_*` and `velodrome_*` modules declare no resources, so they are never v2 position targets; their pools stay swap venues for the v1 path only. |
 | D6 | HO-02 in example 04 only. | Fork proofs read the holder from the example file at run time (§11.8). |
 | D7 | Fork proofs may advance the local clock with `evm_increaseTime` then `evm_mine`. | §11.4. Impersonation and balance, storage, code and nonce cheats stay forbidden. `evm_setNextBlockTimestamp` is not used. Every advance crosses a named gate: a protocol time gate, an approval deadline, or a policy threshold for emissions that accrue per second (ADR-003 C5, revision 2). |
 
@@ -89,15 +91,15 @@ Rows marked **Owner** change a spec, an ADR or a plan statement and must be conf
 | DD-33 | **Provider files are new files.** Schema-2.0.0 providers live in `protocols/<p>/provider.hcl` (and `protocols/archetypes/erc4626/provider.hcl`) with their own `protocols/manifest.toml` entries (`kind = "provider"`). The v1 `protocol.hcl` modules stay byte-identical until DS-6, so no v1 SHA pin (examples 01 to 03, `guides/protocols.mdx`, `fixtures/ui/07-*`) changes, and no v1 `template` name collides with a v2 `resource`. Provider files import no other module. | Rewriting v1 modules: re-hashes every importer (`E2011`) across examples, docs and UI fixtures. |
 | DD-34 | **Owner.** **`hpm execute` stays for schema-1.x files until DS-6**, like `hpm simulate` (DD-16); it refuses a schema-2.0.0 file with a usage error pointing to `hpm apply`. `hpm apply` is schema-2.0.0 only. `hpm diff` is removed in DS-1. D2's removal of `execute` lands with the v1 path in DS-6. | A dual-mode `apply` carrying execute's v1 flags: larger PR-29/30, and execute's security tests would have to be ported twice. |
 | DD-35 | **Local-fork mode is explicit.** `--config` key `[runtime] mode = "local-fork"` selects `ObservationTip::Latest`, `SettlementPolicy { 1, 1 }` and `ClockSource::ChainHead`. It is accepted only when every RPC URL is loopback, `web3_clientVersion` starts with `anvil/` and the chain id matches; anything else is a configuration error. Mode is never inferred from a URL (the production eRPC default `http://127.0.0.1:4000` is loopback too). | Inferring fork mode from a loopback URL: gives production zero confirmations. |
-| DD-36 | **Owner.** **Approval binds artefact, file and digest.** `PlanArtefact` carries the canonical `IntentSet`, so `apply` recomputes the intent id, every executable id and the approval digest itself. `hpm apply <FILE>` requires the strategy file, refuses `E8100` when `compile(FILE).desired_digest` or the provider digest differs from the artefact's, and gates with the file's mandate. Non-interactive `--approve` takes the full 32-byte digest; interactive confirmation types the first six hex characters of the digest `apply` recomputed. | A six-hex `--approve` against artefact-supplied ids: 24 bits, grindable through `expires_at` by anyone who can write the artefact. |
+| DD-36 | **Owner.** **Approval binds artefact, file and digest.** `PlanArtifact` carries the canonical `IntentSet`, so `apply` recomputes the intent id, every executable id and the approval digest itself. `hpm apply <FILE>` requires the strategy file, refuses `E8100` when `compile(FILE).desired_digest` or the provider digest differs from the artefact's, and gates with the file's mandate. Non-interactive `--approve` takes the full 32-byte digest; interactive confirmation types the first six hex characters of the digest `apply` recomputed. | A six-hex `--approve` against artefact-supplied ids: 24 bits, grindable through `expires_at` by anyone who can write the artefact. |
 | DD-37 | **Owner.** **EIP-7702 delegated accounts are refused** as holder, submitter or Safe owner (`E7107`) unless the delegate's codehash is pinned in the manifest (archetype `Eip7702Delegate`; none is pinned in this change). The account code is committed in the intent id and re-observed at every gate. | Treating a delegated account as an EOA: its delegate code can move funds or bump the nonce outside the approval. |
 | DD-38 | **Runs are keyed by the approval digest** (`RunId`). `runs`, earmark reservations and `ActiveRun` holds use it; the intent id ignores blocks and bytes, so two plans of the same intent would collide. | Keying by intent id. |
 | DD-39 | **Earmark lifecycle.** Earmarks belong to a policy by **name**, carry the `PolicyId` that split them and are of kind `Harvest` (split from a harvest receipt) or `Residual` (swap surplus, and on an atomic holder the excess of DD-32). When a policy's legs change, its unspent earmarks are re-split by the new legs (state-only op `ResplitEarmarks`); when the policy or the earmark's source position is removed, they are released to free inventory (`ReleaseEarmarks`, `W6114`). Harvest earmarks form buckets in every plan; Residual earmarks are spent only in a policy round that a due harvest or a Harvest earmark opens (§5.4.2), so a final re-plan is empty (INV-DS-04). | Keying by `PolicyId`: an edit strands the earmarks and locks the tokens out of free inventory. |
 | DD-40 | **Owner.** **Bound resources are discovered before they are created.** A bound resource with a `create` action declares `observe.discover`, the ids the holder already owns that match the resource's identity (`E2111` if missing). A desired bound resource without a binding is `Blocked(E6104)` while any discovered id is not bound in this store; only an empty discovery allows `Create`. Bindings are keyed by chain, holder and resource address, not by workspace name. | Treating an unbound bound resource as absent: a lost or renamed `state.redb` mints a second funded position. |
-| DD-41 | **One holder per strategy** in this change: all positions resolve to one account (`E1208`), and a Safe holder's positions sit on one chain (`E2109`). A Safe's `submitter` is a second account that holds nothing. DS-6 keys plans by (chain, account). | Many `AccountStack`s per plan: `PlanArtefact`, `build_intents`, `IntentIdContext` and `RoundLoweringRequest` each carry one. |
+| DD-41 | **One holder per strategy** in this change: all positions resolve to one account (`E1208`), and a Safe holder's positions sit on one chain (`E2109`). A Safe's `submitter` is a second account that holds nothing. DS-6 keys plans by (chain, account). | Many `AccountStack`s per plan: `PlanArtifact`, `build_intents`, `IntentIdContext` and `RoundLoweringRequest` each carry one. |
 | DD-42 | **Owner.** **Enforcement on an EOA follows plan rule 1 strictly.** `SimulationGateOnly(ProtocolRateOnEoa)` is allowed only for a yield declared `rate = "fixed"` on a manifest-pinned target (Aave's aToken, 1:1 up to rounding); any other protocol-rate yield on an EOA needs a native argument or an allowance cap, else `E7100`. `erc4626.vault_position` therefore increases with `mint(shares, holder)` under an exact allowance cap and is refused on an EOA for `decrease` and `destroy` (the guard covers them on a Safe). Non-market steps without a deadline argument use `SimulationGateOnly(NoDeadlineArg)`; at `expires_at` a still-pending EOA transaction is cancelled by a 0-value self-send at the same nonce under the approval's cancel fee ceiling. | Revision 1's `ProtocolRateOnEoa` for any protocol-rate yield: an EOA ERC-4626 deposit is exactly the donation attack DS-2a proves. |
 | DD-43 | **Approvals are exact.** Per round and (token, spender), whenever the observed allowance differs from the round's need it is set to the need before the first consumer (zero first for zero-reset tokens), including when the allowance is larger. | Approving only when `allowance < need`: a prior unlimited allowance stays live during the step. |
-| DD-44 | **Value may leave the holder only to declared parties.** `hpm-sim` builds an outflow allowlist from each step's trace: every ERC-20 `Transfer` or `Approval`, ERC-721 transfer or approval, and native value leaving the holder must go to that step's pinned call target or approved spender, or to a mandate recipient (`E7105`). Every address-typed call argument must be the holder, a pinned contract, a value read from a pinned contract, or the address of a `bound "recipient"` (compile-time provenance check, `E3108`). Recipient addresses must be EIP-55 checksummed (`E3022`). Outflow caps are counted from on-chain `Transfer(holder → recipient)` logs over the period, not from local records. A transfer to a recipient never paid before needs interactive confirmation or `--accept-recipient <ADDR>` (`E8108`). | Trusting provider declarations and local records: a local provider module, a new `--data-dir` or `forget` would bypass them. |
+| DD-44 | **Value may leave the holder only to declared parties.** `hpm-sim` builds an outflow allowlist from each step's trace: every ERC-20 `Transfer` or `Approval`, ERC-721 transfer or approval, and native value leaving the holder must go to that step's pinned call target or approved spender, or to a mandate recipient (`E7105`). Every address-typed call argument must be the holder, a pinned contract, a value read from a pinned contract, or the address of a `bound "recipient"` (compile-time provenance check, `E3108`). Recipient addresses must be EIP-55 checksummed (`E3013`, the existing checksum code). Outflow caps are counted from on-chain `Transfer(holder → recipient)` logs over the period, not from local records. A transfer to a recipient never paid before needs interactive confirmation or `--accept-recipient <ADDR>` (`E8108`). | Trusting provider declarations and local records: a local provider module, a new `--data-dir` or `forget` would bypass them. |
 | DD-45 | **NFT custody is checked by the engine.** For every bound resource the observation records `getApproved(id)` and the holder's approved operators on the collection, found by an incremental `ApprovalForAll(holder, *)` log scan from the collection's first block (manifest `first_block`), cached in the binding and re-checked with `isApprovedForAll` at every plan. Any approved address or operator blocks the resource's harvest and value-moving actions (`E6113`). This is ERC-721 standard behaviour, so it lives in core. | A provider precondition on `getApproved` only: `VotingEscrow.isAuthorized` also accepts `isApprovedForAll` operators, who can claim to any recipient. |
 | DD-46 | **Reversibility is committed and expression-valued.** Every provider action declares `reversibility` with one of `reversible()`, `locked_until(<unix>)`, `permanent()`, `queued_exit(<secs>)`; the value enters the intent id. A run containing a non-reversible executable needs interactive confirmation or `--accept-irreversible` (`E8109`). | A literal with a `reversible` default: `update "term"` would render as reversible although it extends a lock by up to four years. |
 | DD-47 | **Allocation budget per crate.** `xtask alloc-budget` reads committed per-crate ceilings from `xtask/alloc-budget.toml`; a PR that raises a ceiling states the delta and the reason in its description. The single workspace cap of 350 (304 used) is retired in PR-02. | One workspace cap: 46 clones for the whole program, and parallel PRs that pass alone fail together on `main`. |
@@ -144,7 +146,7 @@ Rows marked **Owner** change a spec, an ADR or a plan statement and must be conf
 | 13 | Bind | `hpm-hcl::bind` | `CallBinder` (sans-IO quotes) | `BoundRound`: `BoundCall`s, `SwapBatchSpec`s |
 | 14 | Lower | `hpm-lowering::v2` | `lower_round` | `LoweredRound` (EOA executables or one Safe executable) |
 | 15 | Simulate | `hpm-sim` | `simulate_sequence` / `simulate_safe_batch` | per-step outcomes, certificates, gas, proceeds |
-| 16 | Propose | `hpm-runtime::plan_v2`, CLI | `plan_desired` → `PlanArtefact` | artefact, rendered plan |
+| 16 | Propose | `hpm-runtime::plan_v2`, CLI | `plan_desired` → `PlanArtifact` | artefact, rendered plan |
 | 17 | Apply | `hpm-runtime::apply` + `hpm-exec` | `apply_run` | receipts, records |
 | 18 | Record | `hpm-runtime::state`, `receipts` | `StateStore::settle` | bindings, earmarks |
 
@@ -155,7 +157,7 @@ Rows marked **Owner** change a spec, an ADR or a plan statement and must be conf
 - `hpm-flow` → `hpm-domain`, `hpm-execution-ir`, `hpm-kernel`. **Never `hpm-hcl`, `hpm-routing` or `hpm-runtime`.**
 - `hpm-lowering` → `hpm-domain`, `hpm-execution-ir`, `hpm-registry`. **Never `hpm-hcl`.** It consumes `BoundCall` and `SwapBatchSpec` data.
 - `hpm-sim` and `hpm-exec` consume `model` types from `hpm-execution-ir`. `hpm-sim` never depends on `hpm-runtime` (the reverse edge exists, `crates/hpm-runtime/Cargo.toml:26`); logic both need sits below them in `hpm-execution-ir` (the receipt log decoder, §5.3.5, and the guard ABI and bytecode, §5.8, §11.5).
-- `hpm-execution-ir` gains `alloy-json-abi`, `alloy-dyn-abi` and `serde_json` (dev) for `model::receipt_decode`. `hpm-runtime` gains `redb`, `serde`, `serde_json`, `alloy-dyn-abi`, `alloy-json-abi`, `alloy-rpc-types-eth`, and `hpm-protocols` (for CLMM and TWAP math). No other edge is added.
+- `hpm-execution-ir` gains `alloy-json-abi` (task 13.1, for `YieldRule.event`), `alloy-dyn-abi` (task 40.2, for `model::receipt_decode`) and `serde_json` (dev). `hpm-runtime` gains `redb`, `serde`, `serde_json`, `alloy-dyn-abi`, `alloy-json-abi`, `alloy-rpc-types-eth`, and `hpm-protocols` (for CLMM and TWAP math). No other edge is added.
 - Protocol names appear only in `protocols/**/*.hcl`, `contracts/manifest.{toml,json}`, ABIs and tests. New Rust code must not match on protocol names or protocol-specific selectors (ADR-025). The pre-existing protocol-named code (`ProtocolId`, Aave selectors in `hpm-lowering/src/lib.rs:435-526`, `ProtocolHealthProbe`, `canonical_risk_market`, the lending-oracle pricing in `hpm-indexer/src/history.rs:527-548`, the protocol-named `PoolKindTag` variants in `hpm-pool-state/src/ids.rs:294`) is left for DS-5/DS-6 and must not be extended.
 - **Standards are not protocols** (ADR-028 carve-out): core code may name and encode ERC-20, ERC-721, ERC-4626, EIP-1167, EIP-1967, EIP-7702, Multicall3, Safe v1.4.1 (`AccountStack::Safe`, its storage slots and `SafeTx`) and Base's B20 precompile class, because each is a chain-wide standard with many implementers.
 - **Pool kinds are opaque to new code.** A swap leg carries the pool's `PoolKindSlug` (the text form of `PoolKindTag`, converted only in `hpm-pool-state::ids`), and a venue's commands name the slugs they serve in HCL; lowering and the routing bridge compare slugs as data and never match on a variant.
@@ -253,9 +255,9 @@ PositionSetRef  ::= "position" "." Ident                  (* a position with for
 **Semantics.**
 
 - `workspace.account` is the default holder of every position. `owner`, `default_backend` and `async_strategy` are `E1202`.
-- `account`: `kind = "eoa"` is a holder that is also operator and submitter. `kind = "safe"` is a Safe holder whose owners operate it and whose transactions `submitter` sends; owners, threshold, guard, modules, singleton and nonce are observed at the pinned block and committed in the approval, never declared. `chains` restricts the account (default: every chain a position names). `reserves` and `gas_reserve` feed the inventory (§5.3.3). `address` is accepted lowercase or EIP-55; a wrong checksum is `E3022` with a fix-it, as today. An account whose observed code is an EIP-7702 delegation to an unpinned delegate is refused at plan time (`E7107`, DD-37).
+- `account`: `kind = "eoa"` is a holder that is also operator and submitter. `kind = "safe"` is a Safe holder whose owners operate it and whose transactions `submitter` sends; owners, threshold, guard, modules, singleton and nonce are observed at the pinned block and committed in the approval, never declared. `chains` restricts the account (default: every chain a position names). `reserves` and `gas_reserve` feed the inventory (§5.3.3). `address` is accepted lowercase (new in schema 2.0.0; schema 1.x rejects it) or EIP-55; a wrong mixed-case checksum is `E3013` with the existing machine-applicable fix-it. An account whose observed code is an EIP-7702 delegation to an unpinned delegate is refused at plan time (`E7107`, DD-37).
 - **One holder per strategy** (DD-41): every position resolves to the same account (`E1208` otherwise); a Safe holder's positions all sit on one chain (`E2109`). A Safe's `submitter` account holds no position.
-- `recipient` names an external address. It is only usable as a `distribute` destination and only if listed in the policy's mandate `recipients` (`E5031`) with at least one `outflow_cap` (`E5035`). Its `address` must be EIP-55 checksummed; a lowercase or wrong-case address is `E3022` (DD-44).
+- `recipient` names an external address. It is only usable as a `distribute` destination and only if listed in the policy's mandate `recipients` (`E5031`) with at least one `outflow_cap` (`E5035`). Its `address` must be EIP-55 checksummed; a lowercase or wrong-case address is `E3013` (DD-44).
 - `position`:
   - `type` resolves through the module alias map to a provider `resource` (`E2100`). `chain` must be in the resource's `chains` (`E2107`) and in the account's `chains` (`E2109`).
   - The allowed attributes are exactly the resource schema's (`E1205` unknown, `E1206` missing required). Each value is type-checked against its `AttrSpec` and stored as an `AttrValue`.
@@ -508,7 +510,7 @@ Roots (`E2110` for an unknown root or field):
 
 **Yields that depend on bind-stage values.** A `yields` amount that uses `quote` or `vars` is unknown before binding; it is known after binding and cannot be consumed in the same round.
 
-**Operators:** `+ - * /`, comparisons, `&&`, `||`, `!`, `cond ? a : b`, list and map `for` comprehensions (at most 256 elements, `E2013`), index, projection.
+**Operators:** `+ - * /`, comparisons, `&&`, `||`, `!`, `cond ? a : b`, list and map `for` comprehensions (at most 256 elements, `E2112`), index, projection.
 
 **Builtins** (recipe; the stage-0 strategy builtins are unchanged except the three compound builtins deleted in DS-4):
 
@@ -543,7 +545,7 @@ Roots (`E2110` for an unknown root or field):
 
 - The recipe IR is typed at compile time against the ABIs (`AbiShape` keeps component names; §5.1 "ABI shapes"). Unknown projection `E3100`, argument mismatch `E3101`, unknown event or field `E3103`, unknown `arg()` path `E3105`, generic type error `E3107`.
 - Stage order inside a resource: observe reads form a DAG (`E4103` on a cycle); `present`, `state`, `drift`, `import` and `valuation` see only reads. `pin` and `target` of a read see only earlier reads. Actions see reads, then `quote`s (executed at the same pinned block after the diff), then `vars`, then calls.
-- Every `for_each` over a schema attribute is bounded by its `max_items`; over a read result it is bounded at 256 at run time (`E2013`).
+- Every `for_each` over a schema attribute is bounded by its `max_items`; over a read result it is bounded at 256 at run time (`E2112`).
 - **Address provenance** (DD-44): the type checker tags every `address` value with where it came from: `self.account`, a `contract`/`deployment` reference, a read of a pinned contract (including an `attested_by` target), `zero_address()`, or a literal. Every address-typed argument of a `call` must be the holder, a pinned contract, a pinned read, `zero_address()`, or the `address` of a `bound "recipient"` on that call; anything else, including a literal, is `E3108`.
 - `for_each` keys are strings: a map keeps its keys; a list of scalars is keyed by each element's canonical text (checksummed address, decimal uint); a `weights` attribute is keyed by its schema `key` field; a list of other values is `E2103`. Duplicate keys are `E2103`. The result of a `for_each` read is a map with the same keys.
 
@@ -559,10 +561,10 @@ Roots (`E2110` for an unknown root or field):
 | Unknown or missing resource attribute; bad `initial` | `E1205`, `E1206`, `E1207` |
 | Unsupported account kind, Safe without an EOA submitter, positions on more than one holder (DD-41) | `E1208` |
 | A Safe holder's positions on more than one chain | `E2109` |
-| Recipient address not EIP-55 checksummed | `E3022` |
+| Recipient address not EIP-55 checksummed | `E3013` (existing code) |
 | Bound resource with a `create` action and no `observe.discover` | `E2111` |
 | Call argument address of unproven provenance | `E3108` |
-| Provider action without `reversibility` | `E1206` |
+| Provider action without `reversibility` | `E1213` |
 | Distribute shares do not sum to 10000, or a zero share | `E5030` |
 | Recipient not listed in the mandate | `E5031` |
 | Weights do not sum to 10000 | `E5040` |
@@ -592,6 +594,7 @@ Roots (`E2110` for an unknown root or field):
 | `E1210` | Call with more than one namespace segment. |
 | `E1211` | Provider block outside a protocol module. |
 | `E1212` | Reserved feature not supported in this release. |
+| `E1213` | Provider action does not declare `reversibility`. |
 | `E2100` | Unknown resource type. |
 | `E2101` | Unknown module export. |
 | `E2102` | Unresolved account or recipient reference. |
@@ -604,6 +607,7 @@ Roots (`E2110` for an unknown root or field):
 | `E2109` | Account does not operate on this chain. |
 | `E2110` | Unknown recipe root or field. |
 | `E2111` | Bound resource can be created but declares no `discover` expression. |
+| `E2112` | Recipe collection exceeds 256 elements (comprehension, or `for_each` over a read result). |
 | `E3100` | Unknown projection field. |
 | `E3101` | Recipe call argument type mismatch. |
 | `E3102` | Dynamic call target without a pin. |
@@ -673,9 +677,17 @@ SPEC-12's reserved `E5020` to `E5026` and `W5027` keep their meaning; only `E502
 
 These types are the contract between crates. They are data only: no I/O, no `dyn`, no panics, `#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]` unless stated, `BTreeMap`/`Vec` for deterministic order, and a `write_canonical(&self, &mut CanonicalWriter)` where they enter a digest. Enums are closed (`#[expect(clippy::exhaustive_enums, reason = …)]`, as the kernel does). They land first, in one task, before the crates that use them (§13.2).
 
+**Derives and keys.** Id and key types (`IntentId`, `ExecutableId`, `RunId`, `PolicyId`, `BucketId`, `ReadCallId`, `IntentIndex`, `RouteQueryId`, `EarmarkKey`, `InventoryKey`) additionally derive `Copy`, `PartialOrd`, `Ord` and `Hash`. `ResourceTypeRef`, `ResourceAddress`, `AttrName` and `TransitionKey` additionally derive `PartialOrd`, `Ord` and `Hash`. Every other type used as a `BTreeMap` or `BTreeSet` key derives `PartialOrd` and `Ord` (serde's `Deserialize` for `BTreeMap<K, V>` needs `K: Ord`).
+
+**Validated types.** A type with private fields deserialises only through its validating constructor, never through a derived `Deserialize`: `ResourceAddress`, `AttrName`, `ArgPath` and `PoolKindSlug` use `#[serde(try_from = "String", into = "String")]` over their `FromStr`/`TryFrom<String>`; `WeightMap` uses `#[serde(try_from = "Vec<(Address, Bps)>")]`; `Inventory` and `InventoryEntry` derive `Serialize` only. `apply` reads `PlanArtifact.intent_set` from an untrusted file (§7.1), so crafted JSON that breaks an invariant (for example `ResourceAddress { name: "x[\"k\"]", key: None }`, which renders like `x` keyed `k`) must fail to deserialise.
+
+**Lint-shaped types.** The workspace denies more than two `bool` fields in a struct, any `bool` parameter and more than seven parameters (`clippy.toml`), and the PR gate's `-D warnings` turns `large_enum_variant` (threshold 128 bytes) into an error. So a yes/no field or parameter is a two-variant enum, a function with more inputs takes a query struct, and an enum whose largest variant exceeds the next by more than 128 bytes stores that variant in a `Box` (`AccountStack::Safe`, `IntentKind::Transition`, `Envelope::Safe`, `LoweredRound::Safe`, `ApplyInput::NewRun`).
+
+**Checked arithmetic.** `ruint`'s `U256` operators wrap in every build profile, and `hpm-execution-ir`, `hpm-flow`, `hpm-hcl`, `hpm-lowering` and `hpm-sim` do not deny `clippy::arithmetic_side_effects` crate-wide. Every new module file of this change in those crates therefore starts with `#![deny(clippy::arithmetic_side_effects)]` (a module-level inner attribute, inherited by its child modules; no `lib.rs` edit): at least `hpm-execution-ir/src/model/mod.rs`, `hpm-flow/src/{diff,policy,intent}/mod.rs`, `src/route_fill.rs` and `src/passes/residual.rs`, `hpm-hcl/src/{v2,recipe,provider}/mod.rs`, `src/{abi_shape,observe,resolve,bind,import}.rs`, `hpm-lowering/src/{v2,enforcement,eoa,safe,swap_batch}.rs` and `hpm-sim/src/{sequence,gas,enforcement,signed,assertions,safe,proceeds}.rs`. Under it, arithmetic uses `checked_*` with a typed error carrying `diag_code()`. `hpm-domain`, `hpm-kernel`, `hpm-runtime`, `hpm-exec`, `hpm-accounting` and `hpm-routing` already deny the lint crate-wide.
+
 **JSON-safe maps.** serde_json accepts only string map keys. Every map in this section keyed by a non-string type (a tuple, a struct, an address, a `U256`) is serialised as a sorted list of pairs through one helper, `hpm_execution_ir::model::serde_pairs` (`#[serde(with = "serde_pairs")]`), and every model type has a serde_json round-trip test. `ResourceAddress` and `AttrName` serialise as their display text.
 
-**Integer widths.** Model amounts are `U256`. Kernel D and the flow arena work in `u128`. Narrowing happens at exactly three points, each a checked conversion that fails with `E6112` for the intent or proceed concerned: `IntentSet::to_arena`, the base-currency value math of `evaluate_policies`, and the settlement split of a `Proceed` into earmarks.
+**Integer widths.** Model amounts are `U256`. Kernel D and the flow arena work in `u128`. Narrowing happens at exactly four points, each a checked conversion that fails with `E6112` for the intent or proceed concerned: `IntentSet::to_arena`, the base-currency value math of `evaluate_policies`, the haircut and split of projected proceeds into `BucketInput::Projected` amounts in loop (c) of `plan_desired` (DD-32, §5.3.7), and the settlement split of a `Proceed` into earmarks.
 
 ### 4.1 `hpm-domain`
 
@@ -697,6 +709,8 @@ impl core::fmt::Display for ResourceAddress { … }   // the same text; used by 
 pub struct EarmarkKey { pub chain: Chain, pub tx_hash: B256, pub log_index: u32, pub leg: u16, pub part: u16 }
 ```
 
+`Ord for ResourceAddress` is the derived order over `(name, key)` with `None < Some`. Every sort, split order (`split_exact_u128` gives the remainder to the last member), canonical writer and `serde_pairs` uses this `Ord`, never the display string: `position.a["k"]` sorts before `position.a0` by `Ord`, but after it as text.
+
 ```rust
 // crates/hpm-domain/src/account.rs (new)
 pub enum AccountCode { Empty, Delegated7702(Address), Contract(B256) }   // observed at the pinned block and at every gate
@@ -708,7 +722,7 @@ pub struct SafePin {                                  // observed at the pinned 
     pub singleton: Address,                           // must be the manifest SafeL2 (Base) or Safe (Ethereum)
     pub singleton_codehash: B256,
     pub proxy_codehash: B256,
-    pub owners: Vec<Address>,                         // ascending, unique
+    pub owners: BTreeSet<Address>,                    // ascending and unique by construction
     pub threshold: u16,
     pub tx_guard: Address,                            // must be zero in this change
     pub modules: Vec<Address>,                        // must be empty in this change
@@ -717,8 +731,9 @@ pub struct SafePin {                                  // observed at the pinned 
 }
 pub enum AccountStack {
     Eoa(EoaAccount),                                  // holder = operator = submitter
-    Safe { safe: SafePin, submitter: EoaAccount },    // owners operate, submitter pays gas
+    Safe(Box<SafeAccount>),                           // owners operate, submitter pays gas (boxed: large variant)
 }
+pub struct SafeAccount { pub safe: SafePin, pub submitter: EoaAccount }
 pub enum EnvelopeKind { SingleCall, SafeMultiSend }
 pub enum Atomicity { Sequential, AtomicBatch }
 impl AccountStack {
@@ -815,17 +830,22 @@ pub type ResourceSpecs = BTreeMap<ResourceTypeRef, ResourceSpec>;
 pub struct ResourceSpec {
     pub type_ref: ResourceTypeRef,
     pub identity: IdentityKind,
-    pub fungible: bool,
+    pub fungibility: Fungibility,
     pub chains: BTreeSet<Chain>,
     pub attrs: BTreeMap<AttrName, AttrSpec>,
     pub transitions: BTreeSet<TransitionKey>,
     pub followed_by: BTreeMap<TransitionKey, Vec<AttrName>>,
     pub destroy: DestroyMode,
-    pub declares_absorbs: bool,                       // the value itself is per instance: ResourceObservation.absorbs
-    pub discovers: bool,                              // declares observe.discover (required for bound + create, DD-40)
-    pub accepts_initial: bool,
-    pub pair_funding: bool,                           // funding = clmm_pair
+    pub absorbs: AbsorbsDecl,                         // Declared: the value itself is per instance (ResourceObservation.absorbs)
+    pub discovery: Discovery,                         // Declared: observe.discover exists (required for bound + create, DD-40)
+    pub initial: InitialPolicy,                       // Accepted: the schema declares `initial`
+    pub funding: FundingMode,                         // ClmmPair: funding = clmm_pair
 }
+pub enum Fungibility { Fungible, NonFungible }
+pub enum AbsorbsDecl { Declared, Undeclared }
+pub enum Discovery { Declared, Absent }
+pub enum InitialPolicy { Accepted, Refused }
+pub enum FundingMode { Single, ClmmPair }
 pub enum IdentityKind { Derived, Bound }
 pub struct AttrSpec { pub role: AttrRole, pub kind: AttrKind, pub required: bool }
 pub enum AttrRole { Identity, Target, Policy }
@@ -843,30 +863,32 @@ pub enum TransitionKey { Create, Increase, Decrease, Update(AttrName), Harvest, 
 **Observation** (`observed.rs`, `read.rs`):
 
 ```rust
+pub enum Observed<T> { Known(T), Unavailable(UnavailableReason) }        // the only two states a v2 observation can hold
+impl<T> From<Observed<T>> for Known<T> { … }                            // for v1 consumers; hpm-domain's Known<T> has five variants
 pub struct ObservedState { pub chains: BTreeMap<Chain, ChainObservation> }
 pub struct ChainObservation {
     pub block: BlockRef,
     pub base_fee_per_gas: u128,
     pub priority_fee_per_gas: u128,
     pub accounts: BTreeMap<Address, AccountObservation>,
-    pub balances: BTreeMap<(Address, AssetId), Known<U256>>,                 // (holder, asset), native included
-    pub allowances: BTreeMap<(Address, Address, Address), Known<U256>>,      // (owner, token, spender)
-    pub nft_approvals: BTreeMap<(Address, U256), Known<Address>>,           // (collection, id) -> approved
+    pub balances: BTreeMap<(Address, AssetId), Observed<U256>>,              // (holder, asset), native included
+    pub allowances: BTreeMap<(Address, Address, Address), Observed<U256>>,   // (owner, token, spender)
+    pub nft_approvals: BTreeMap<(Address, U256), Observed<Address>>,        // (collection, id) -> approved
     pub resources: BTreeMap<ResourceAddress, ResourceObservation>,
-    pub prices: BTreeMap<AssetId, Known<ReferencePrice>>,
+    pub prices: BTreeMap<AssetId, Observed<ReferencePrice>>,
     pub code: BTreeMap<Address, CodeIdentity>,
     pub nft_custody: BTreeMap<(Address, U256), NftCustody>,                  // (collection, id) of every bound resource (DD-45)
     pub outflows: BTreeMap<(Address, AssetId), U256>,                        // (recipient, asset) -> Σ Transfer(holder → recipient) over the cap period, from logs (DD-44)
     pub chain_rules: ChainRulesProbe,                                        // upgrade, predeploy codehashes, canary (§5.9)
 }
 pub struct AccountObservation { pub nonce: u64, pub native: U256, pub code: AccountCode, pub safe: Option<SafePin> }   // AccountCode: hpm-domain
-pub struct NftCustody { pub approved: Known<Address>, pub operators: Known<Vec<Address>>, pub scanned_to_block: u64 }
+pub struct NftCustody { pub approved: Observed<Address>, pub operators: Observed<Vec<Address>>, pub scanned_to_block: u64 }
 pub struct ResourceObservation {
-    pub present: Known<bool>,
-    pub attrs: BTreeMap<AttrName, Known<ObservedAttr>>,
-    pub absorbs: Option<Known<AbsorbTarget>>,          // the declared `absorbs`, evaluated for this instance
+    pub present: Observed<bool>,
+    pub attrs: BTreeMap<AttrName, Observed<ObservedAttr>>,
+    pub absorbs: Option<Observed<AbsorbTarget>>,          // the declared `absorbs`, evaluated for this instance
     pub origin_assets: BTreeMap<Address, Vec<AssetId>>,// origin -> assets, from the harvest's yields_discovered.origin_assets
-    pub discovered: Option<Known<Vec<U256>>>,          // observe.discover of a bound resource (DD-40)
+    pub discovered: Option<Observed<Vec<U256>>>,          // observe.discover of a bound resource (DD-40)
     pub valuation: Vec<Holding>,                       // mark value inputs (asset, amount)
     pub estimates: Vec<Holding>,                       // harvest estimate (asset, amount), from `estimate`
     pub reads: ReadValues,                             // decoded reads; opaque outside hpm-hcl
@@ -892,7 +914,7 @@ pub enum CodeIdentity {
 }
 pub enum PrecompileClass { B20 }
 pub struct ReadValues(BTreeMap<String, ReadEntry>);    // read name -> single value or keyed map of values
-pub enum ReadEntry { Single(Known<AbiValue>), Keyed(BTreeMap<String, Known<AbiValue>>) }
+pub enum ReadEntry { Single(Observed<AbiValue>), Keyed(BTreeMap<String, Observed<AbiValue>>) }
 impl ObservedState { pub fn digest(&self) -> B256; pub fn block(&self, chain: Chain) -> Option<&BlockRef>; }
 
 pub struct ReadBatch { pub chain: Chain, pub block: BlockRef, pub calls: Vec<ReadCall> }
@@ -914,7 +936,7 @@ pub enum AbiValue {
 }
 ```
 
-A read failure is `Known::Unavailable`, never zero. Anything downstream that needs an unavailable value fails closed with `E6001` (the existing zero-fallback rule of `hpm-flow/src/dag.rs:163-180`). The v2 sessions produce only `Known::Known(v)` and `Known::Unavailable`; `Stale`, `Unknown` and `Unsupported` (`hpm-domain/src/stage.rs:585-603`) never enter an `ObservedState`, so no `UnixMs` reaches a digest, and the diff treats every non-`Known` value alike (§5.4.1).
+A read failure is `Observed::Unavailable`, never zero. Anything downstream that needs an unavailable value fails closed with `E6001` (the existing zero-fallback rule of `hpm-flow/src/dag.rs:163-180`). Every observed value of the v2 path is an `Observed<T>`, whose only variants are `Known(v)` and `Unavailable(reason)`; `hpm-domain`'s five-variant `Known<T>` (`Stale`, `Unknown` and `Unsupported` too, `stage.rs:585-603`) cannot be stored in an `ObservedState`, so no `UnixMs` can reach a digest by type, and the diff has one non-`Known` case (§5.4.1).
 
 **Transitions** (`transition.rs`), requested by `hpm-flow`, resolved by `hpm-hcl`:
 
@@ -959,7 +981,7 @@ pub enum YieldClass { Market, ProtocolRate, Discovered }
 pub enum Enforced { MinOut(U256), ExactOut(U256), None }
 pub struct ApprovalSpec { pub token: Address, pub spender: Address, pub standard: TokenStandard, pub amount: U256 }  // erc721: amount = token id
 pub enum TokenStandard { Erc20, Erc721 }
-pub struct PreconditionOutcome { pub name: String, pub key: Option<String>, pub holds: Known<bool>, pub reason: String }
+pub struct PreconditionOutcome { pub name: String, pub key: Option<String>, pub holds: Observed<bool>, pub reason: String }
 pub enum GateOutcome { Open, Deferred { earliest_unix: u64, reason: String } }
 pub enum Completion { Immediate, Deferred }
 pub enum Reversibility { Reversible, LockedUntil(u64), Permanent, QueuedExit { delay_secs: u64 } }   // committed in the intent id (DD-46)
@@ -983,6 +1005,7 @@ pub enum EnforcementMode {
     BatchGuard { guard_call: u16, check: GuardCheckRef },
     NativeArg { call: u16, path: ArgPath },
     NativeCheck { call: u16, command: u16 },
+    Allowance { approval_call: u16 },                 // max spent only: the step's own exact approval caps what the consumer can pull (ERC-4626 mint)
     SimulationGateOnly(SimOnlyReason),
 }
 pub enum SimOnlyReason {
@@ -1011,7 +1034,7 @@ pub enum BucketInput {                                 // DD-32
 }
 pub struct ProjectedKey { pub harvest: IntentIndex, pub source: ResourceAddress, pub origin: Address, pub leg: u16 }
 pub enum IntentKind {
-    Transition(ResolvedTransition),
+    Transition(Box<ResolvedTransition>),               // boxed: large variant (§4 "Lint-shaped types")
     Approve(ApprovalSpec),
     Revoke(ApprovalSpec),                              // leftover allowance (drift) set to zero
     Swap(SwapIntent),
@@ -1054,9 +1077,20 @@ pub struct SwapGroup { pub venue: String, pub legs: Vec<IntentIndex>, pub checks
 
 ```rust
 pub struct InventoryKey { pub chain: Chain, pub account: Address, pub asset: AssetId }
-pub struct InventoryEntry { pub observed: U256, pub reserved: U256, pub held: U256, pub earmarked: U256, pub free: U256 }
-pub struct Inventory { entries: BTreeMap<InventoryKey, InventoryEntry> }   // free = observed - reserved - held - earmarked
-pub enum Hold {
+pub struct InventoryEntry { observed: Observed<U256>, reserved: U256, held: U256, earmarked: U256, free: Free }   // private; Serialize only
+impl InventoryEntry {
+    pub fn new(observed: Observed<U256>, reserved: U256, held: U256, earmarked: U256) -> Self;   // computes `free` with checked math
+    pub fn observed(&self) -> &Observed<U256>; pub fn reserved(&self) -> U256; pub fn held(&self) -> U256;
+    pub fn earmarked(&self) -> U256; pub fn free(&self) -> &Free;
+}
+pub enum Free {
+    Available(U256),                                   // observed − reserved − held − earmarked
+    Overcommitted { deficit: U256 },                   // the claims exceed the balance (an overflowing sum saturates the deficit at U256::MAX)
+    Unavailable,                                       // the balance read is Observed::Unavailable
+}
+pub struct Inventory { entries: BTreeMap<InventoryKey, InventoryEntry> }   // private; built only by compute_inventory; Serialize only
+impl Inventory { pub fn get(&self, key: &InventoryKey) -> Option<&InventoryEntry>; pub fn iter(&self) -> impl Iterator<Item = (&InventoryKey, &InventoryEntry)>; }
+pub enum InventoryHold {
     InFlight { executable: ExecutableId, key: InventoryKey, amount: U256, broadcast_block: u64 },
     ActiveRun { run: RunId, key: InventoryKey, amount: U256 },
     OutstandingSafeTx { safe_tx_hash: B256, key: InventoryKey, amount: U256 },
@@ -1069,11 +1103,12 @@ pub struct ReservePolicy { pub reserves: BTreeMap<InventoryKey, U256> }   // gas
 ```rust
 pub struct BindingRecord {
     pub schema_version: u16, pub workspace: String, pub address: ResourceAddress, pub type_ref: ResourceTypeRef,
-    pub chain: Chain, pub holder: Address, pub identity: BindingIdentity, pub managed: bool,
+    pub chain: Chain, pub holder: Address, pub identity: BindingIdentity, pub management: Management,
     pub origin: BindingOrigin, pub basis: Option<U256>, pub last_intent: Option<IntentId>,
     pub finality: Finality, pub updated_at_block: u64,
     pub operators: Option<OperatorScan>,               // bound resources only (DD-45)
 }
+pub enum Management { Managed, Unmanaged }
 pub struct OperatorScan { pub collection: Address, pub approved: Vec<Address>, pub scanned_to_block: u64 }
 pub enum BindingIdentity { Derived { key_digest: B256 }, Bound { id: U256 } }
 pub enum BindingOrigin { Imported { block: u64 }, Created { tx_hash: B256 } }
@@ -1091,7 +1126,7 @@ pub enum PendingKind {
 }
 pub enum PendingState {
     Written { signed_tx_hash: Option<B256> },          // None for a Safe batch before its signatures are complete
-    Exported { nonce: u64, exported_at_block: u64 },   // --unsigned-out, or a signed SafeTx handed out; recovered by nonce or ExecutionSuccess logs
+    Exported { nonce: ExportNonce, exported_at_block: u64 },   // --unsigned-out, or a signed SafeTx handed out; recovered by nonce or ExecutionSuccess logs
     Broadcast { tx_hash: B256, nonce: u64 },
     Included { tx_hash: B256, block: u64, block_hash: B256, success: bool },
     Settled { block: u64 },
@@ -1099,6 +1134,7 @@ pub enum PendingState {
     Dropped { reason: DropReason },
     Abandoned,
 }
+pub enum ExportNonce { Eoa(u64), Safe(U256) }                       // account nonce of an EOA envelope, Safe nonce of a SafeTx
 pub enum DropReason { NonceConsumedByOther, ReorgedOut, Expired }   // Expired: the cancel self-send at the same nonce landed (DD-42)
 pub struct EarmarkRecord {
     pub schema_version: u16, pub key: EarmarkKey, pub policy: String, pub policy_id: PolicyId, pub source: ResourceAddress,
@@ -1112,7 +1148,7 @@ pub enum EarmarkKind { Harvest, Residual }              // DD-39
 pub enum EarmarkState { Unsettled, Spendable, Exhausted }
 pub struct EarmarkSpend { pub run: RunId, pub executable: ExecutableId, pub amount: u128, pub tx_hash: B256, pub timestamp: u64, pub destination: SpendDestination }
 pub enum SpendDestination { Bucket(BucketDestination), Resplit { to: PolicyId }, Released }
-pub struct ApplyRun { pub schema_version: u16, pub run: RunId, pub intent: IntentId, pub artefact: PlanArtefact, pub next_step: u16, pub state: RunState, pub started_at_unix: u64 }
+pub struct ApplyRun { pub schema_version: u16, pub run: RunId, pub intent: IntentId, pub artifact: PlanArtifact, pub next_step: u16, pub state: RunState, pub started_at_unix: u64 }
 pub enum RunState { Active, AwaitingSignatures, Finished, Aborted { code: DiagCode, reason: String } }
 pub struct StateSnapshot {
     pub bindings: BTreeMap<ResourceAddress, BindingRecord>,
@@ -1156,8 +1192,18 @@ pub enum LegKind { Pool { pool_kind: PoolKindSlug, pools: Vec<Address> }, WrapNa
 pub struct SwapLegSpec { pub kind: LegKind, pub token_in: AssetId, pub token_out: AssetId, pub amount_in: U256, pub min_out: U256 }
 pub struct BalanceCheckSpec { pub asset: AssetId, pub owner: Address, pub min_balance: U256 }
 pub struct SwapBatchSpec { pub venue: VenueSpec, pub holder: Address, pub legs: Vec<SwapLegSpec>, pub checks: Vec<BalanceCheckSpec>, pub deadline: u64 }
-pub struct VenueSpec { pub name: String, pub chain: Chain, pub pool_kinds: Vec<PoolKindSlug>, pub kind: VenueKind, pub twap: Option<ReadTemplate>, pub fee_cap: Option<ReadTemplate> }
+pub struct VenueSpec {
+    pub name: String, pub chain: Chain, pub pool_kinds: Vec<PoolKindSlug>, pub kind: VenueKind,
+    pub eligibility: Option<EligibilityTemplate>,      // None only for a venue without pools (LegKind::WrapNative)
+    pub twap: Option<ReadTemplate>, pub fee_cap: Option<ReadTemplate>,
+}
+pub struct EligibilityTemplate { pub read: ReadTemplate, pub accept: EligibilityPredicate }   // venue `eligibility { pool_registered = … }` (§3.3)
+pub enum EligibilityPredicate { NonZeroAddress, True }                 // the read returns an address that must be non-zero, or a bool that must be true
 pub struct ReadTemplate { pub selector: [u8; 4], pub input: String, pub output: AbiShape, pub pin: CodeIdentity }   // instantiated per pool by hpm-hcl
+pub enum AbiShape {                                   // model/abi.rs: data only; hpm-hcl builds it from ABI params and converts it to DynSolType
+    Scalar(AbiScalar), Tuple(Vec<(Option<String>, AbiShape)>), Array(Box<AbiShape>), FixedArray(Box<AbiShape>, u16),
+}
+pub enum AbiScalar { Bool, Uint(u16), Int(u16), Address, FixedBytes(u8), Bytes, String }
 pub enum VenueKind { CommandBatch(CommandBatchSpec), PerLeg(PerLegSpec) }
 pub struct CommandBatchSpec {
     pub target: Address, pub selector: [u8; 4], pub forbidden_flags: u8,
@@ -1172,7 +1218,7 @@ pub struct SealedExecutable {
     pub bounds: Vec<StepBound>, pub code_pins: Vec<SealedCodePin>, pub gas_ceiling: u64,
     pub deadline: u64, pub verify: Vec<ReadBackSpec>, pub intents: Vec<IntentIndex>,
 }
-pub enum Envelope { Eoa(EoaTx), Safe(SafeExecutable) }
+pub enum Envelope { Eoa(EoaTx), Safe(Box<SafeExecutable>) }           // boxed: large variant
 pub struct EoaTx { pub from: Address, pub nonce: u64, pub to: Address, pub value: U256, pub data: Bytes }
 pub struct SafeExecutable { pub safe: SafePin, pub submitter: Address, pub tx: SafeTx, pub safe_tx_hash: B256, pub inner: Vec<MultiSendCall> }
 pub enum SafeTx {                                               // safeTxGas = baseGas = gasPrice = 0 and gasToken = refundReceiver = 0
@@ -1181,7 +1227,7 @@ pub enum SafeTx {                                               // safeTxGas = b
 }                                                               // no other shape is representable; the nonce is SafeExecutable.safe.nonce
 pub struct MultiSendCall { pub to: Address, pub value: U256, pub data: Bytes }   // operation CALL only
 
-pub struct PlanArtefact {
+pub struct PlanArtifact {
     pub schema: String,                                // "hpm.plan/2"
     pub intent_id: IntentId, pub workspace: String, pub desired_digest: B256, pub mandate_hash: B256,
     pub providers: Vec<(String, B256)>, pub account: AccountStack, pub blocks: BTreeMap<Chain, BlockRef>,
@@ -1191,11 +1237,12 @@ pub struct PlanArtefact {
     pub approval: PlanApproval,
 }
 pub struct PlanApproval {
-    pub intent_id: IntentId, pub executables: Vec<ExecutableId>,
-    pub fee_ceilings: BTreeMap<Chain, FeeCeiling>, pub gas_ceilings: Vec<u64>,
+    pub intent_id: IntentId, pub executables: Vec<ApprovedExecutable>,   // in execution order
+    pub fee_ceilings: BTreeMap<Chain, FeeCeiling>,
     pub cancel_fee_ceilings: BTreeMap<Chain, FeeCeiling>,  // for the 0-value self-send that cancels an expired EOA transaction (DD-42)
-    pub expires_at_unix: u64, pub digest: B256,        // digest = RunId
+    pub expires_at_unix: u64, pub digest: RunId,       // the approval digest is the run id (DD-38)
 }
+pub struct ApprovedExecutable { pub id: ExecutableId, pub gas_ceiling: u64 }
 pub struct FeeCeiling { pub max_fee_per_gas: u128, pub max_priority_fee_per_gas: u128 }
 pub struct GateCertificate {
     pub executable: ExecutableId, pub intent: IntentId, pub plan_block: BlockRef, pub gate_block: BlockRef,
@@ -1203,19 +1250,20 @@ pub struct GateCertificate {
 }
 ```
 
-`IntentView` and `StepSimulation` are render-oriented copies (resource address, transition, amounts, status, enforcement modes, reversibility label, gas, predicted deltas and proceeds) for the CLI and the artefact; they carry no information the intent id depends on that is not also in `IntentSet`. `apply` never trusts `PlanArtefact.intent_id`, the executable ids or `approval.digest`: it recomputes all three from `intent_set`, the executables and the ceilings, and compares.
+`IntentView` and `StepSimulation` are render-oriented copies (resource address, transition, amounts, status, enforcement modes, reversibility label, gas, predicted deltas and proceeds) for the CLI and the artefact; they carry no information the intent id depends on that is not also in `IntentSet`. `apply` never trusts `PlanArtifact.intent_id`, the executable ids or `approval.digest`: it recomputes all three from `intent_set`, the executables and the ceilings, and compares.
 
 **Planning seam types** (`plan.rs`; used by flow, runtime and routing; previously named but undefined):
 
 ```rust
 pub struct HolderRef { pub chain: Chain, pub holder: Address }
 pub enum Credit { Reserved, EnforcedByBound, GuardBatch, Unenforced }            // TokenObligation.credit (§5.4.5)
-pub struct RouteQuery { pub id: u32, pub holder: HolderRef, pub kind: RouteQueryKind, pub demand: IntentIndex }
+pub struct RouteQueryId(pub u32);
+pub struct RouteQuery { pub id: RouteQueryId, pub holder: HolderRef, pub kind: RouteQueryKind, pub demand: IntentIndex }
 pub enum RouteQueryKind {
     SpendBucket { bucket: BucketId, asset_in: AssetId, amount_in: U256, asset_out: AssetId },
     CoverDeficit { asset_in: AssetId, asset_out: AssetId, amount_out: U256 },
 }
-pub struct RouteAnswers { pub legs: BTreeMap<u32, RouteAnswer> }               // keyed by RouteQuery.id
+pub struct RouteAnswers { pub answers: BTreeMap<RouteQueryId, RouteAnswer> }    // keyed by RouteQuery.id
 pub enum RouteAnswer { Routed { venue: String, legs: Vec<SwapLegSpec>, amount_in: U256, min_out: U256 }, Unroutable { reason: String } }
 pub struct VenueSeeds { pub pools: BTreeMap<String, Vec<Address>> }             // venue -> candidate pools for the snapshot
 pub struct YieldClassMap { pub by_call: BTreeMap<(u16, AssetId), (YieldClass, RateKind)> }   // lowering input (§5.8), serde_pairs
@@ -1231,7 +1279,7 @@ pub struct PlanInputs {                                                         
 ---
 ## 5. Crate designs
 
-Each subsection lists the new files (the owning work package edits only these, plus the named existing lines), the public seam, the behaviour that is not obvious from the types, and the tests that must exist. All new code obeys AGENTS.md §1: no `dyn`, no `unsafe`, no `unwrap`/`expect`/`panic!`/`as` outside tests, checked integer math (`#![deny(clippy::arithmetic_side_effects)]` where the crate already has it), typed errors with a `diag_code()`.
+Each subsection lists the new files (the owning work package edits only these, plus the named existing lines), the public seam, the behaviour that is not obvious from the types, and the tests that must exist. All new code obeys AGENTS.md §1: no `dyn`, no `unsafe`, no `unwrap`/`expect`/`panic!`/`as` outside tests, checked integer math (`#![deny(clippy::arithmetic_side_effects)]` crate-wide where the crate already has it, else at the top of every new module file, §4 "Checked arithmetic"), typed errors with a `diag_code()`.
 
 ### 5.1 `hpm-hcl`
 
@@ -1244,15 +1292,18 @@ pub enum CompiledFile { V1(CompiledProgram), V2(CompiledStrategy) }
 pub fn compile_any(source: &str, opts: &CompileOptions) -> CompileOutcomeAny;   // diagnostics + Option<CompiledFile>
 pub struct CompiledStrategy { pub desired: DesiredState, pub providers: ProviderLibrary, pub program_digest: B256 }
 impl ProviderLibrary {
-    pub fn specs(&self) -> ResourceSpecs;
-    pub fn module_hashes(&self) -> Vec<(String, B256)>;            // sorted by source
-    pub fn venues(&self, chain: Chain) -> Vec<VenueSpec>;
+    pub fn specs(&self) -> &ResourceSpecs;
+    pub fn module_hashes(&self) -> &[(String, B256)];               // sorted by source
+    pub fn venues(&self, chain: Chain) -> impl Iterator<Item = &VenueSpec>;
     pub fn venue_seeds(&self, chain: Chain, desired: &DesiredState) -> VenueSeeds;   // pools for the router snapshot
-    pub fn venue_reads(&self, chain: Chain, pools: &[(Address, PoolKindSlug)], window_secs: u32) -> ReadBatch;   // twap + fee caps
-    pub fn decode_venue_reads(&self, chain: Chain, results: &[ReadResult]) -> VenueFacts;  // ticks, fee caps; Unavailable on revert
+    pub fn venue_reads(&self, chain: Chain, pools: &[(Address, PoolKindSlug)], window_secs: u32) -> ReadBatch;   // twap, fee caps and eligibility
+    pub fn decode_venue_reads(&self, chain: Chain, results: &[ReadResult]) -> VenueFacts;  // ticks, fee caps, eligibility; Unavailable on revert
     pub fn digest(&self) -> B256;
 }
-pub struct VenueFacts { pub mean_tick: BTreeMap<Address, Known<i32>>, pub fee_cap_ppm: BTreeMap<Address, Known<u32>> }
+pub struct VenueFacts {
+    pub mean_tick: BTreeMap<Address, Observed<i32>>, pub fee_cap_ppm: BTreeMap<Address, Observed<u32>>,
+    pub eligible: BTreeMap<Address, Observed<bool>>,   // EligibilityPredicate applied to the read; the only source of allowed_pools (§5.5)
+}
 
 // Sans-IO sessions; the runtime executes every ReadBatch at the session's pinned block.
 pub struct ObservationSession<'a> { /* private */ }
@@ -1264,14 +1315,14 @@ impl<'a> ObservationSession<'a> {
 }
 pub struct ObservationParts {
     pub resources: BTreeMap<ResourceAddress, ResourceObservation>,
-    pub balances: BTreeMap<(Chain, Address, AssetId), Known<U256>>,
-    pub allowances: BTreeMap<(Chain, Address, Address, Address), Known<U256>>,
-    pub nft_approvals: BTreeMap<(Chain, Address, U256), Known<Address>>,
+    pub balances: BTreeMap<(Chain, Address, AssetId), Observed<U256>>,
+    pub allowances: BTreeMap<(Chain, Address, Address, Address), Observed<U256>>,
+    pub nft_approvals: BTreeMap<(Chain, Address, U256), Observed<Address>>,
     pub code: BTreeMap<(Chain, Address), CodeIdentity>,
 }
 pub struct TransitionResolver<'a> { /* private */ }                // pre-route: consumes, yields, approvals, preconditions, gates
 impl<'a> TransitionResolver<'a> {
-    pub fn new(s: &'a CompiledStrategy, obs: &'a ObservedState, reqs: &[TransitionRequest], deadline: u64) -> Self;
+    pub fn new(s: &'a CompiledStrategy, obs: &'a ObservedState, reqs: Vec<TransitionRequest>, deadline: u64) -> Self;   // moves the requests in
     pub fn next_batch(&mut self) -> Option<ReadBatch>;              // quotes that need no plan amount
     pub fn ingest(&mut self, results: Vec<ReadResult>) -> Result<(), ResolveError>;
     pub fn finish(self) -> Vec<Result<ResolvedTransition, ResolveError>>;
@@ -1287,9 +1338,9 @@ pub struct BoundRound { pub calls: Vec<BoundCall>, pub swap_batches: Vec<SwapBat
 pub fn evaluate_import(s: &CompiledStrategy, addr: &ResourceAddress, obs: &ResourceObservation) -> ImportVerdict;  // Owned | NotOwned | Refused { name, reason }
 ```
 
-**ABI shapes** (`abi_shape.rs`). `ResolvedAbiCall` keeps `output_params: Vec<alloy_json_abi::Param>`. `AbiShape` is a closed tree (`Scalar(DynSolType)`, `Tuple(Vec<(Option<String>, AbiShape)>)`, `Array`, `FixedArray`) built from params with component names; `decode_outputs(&[u8], &AbiShape) -> Result<AbiValue, AbiShapeError>` uses `DynSolType::abi_decode_sequence`; projections (`.field`, `[i]`, `.0`) are typed at compile time. Encoding accepts a recipe tuple value whose fields are matched by component name (missing or extra field is `E3101`), replacing positional-only `const_value_to_dyn_sol_value` for recipes.
+**ABI shapes** (`abi_shape.rs`). `ResolvedAbiCall` keeps `output_params: Vec<alloy_json_abi::Param>`. The data type `AbiShape` (a closed tree of `AbiScalar` leaves, `Tuple(Vec<(Option<String>, AbiShape)>)`, `Array` and `FixedArray`) lives in `hpm_execution_ir::model` (§4.2), because `ReadTemplate.output` uses it and `hpm-hcl` depends on `hpm-execution-ir`, not the reverse. `abi_shape.rs` builds it from params with component names, converts it with `to_dyn_sol_type(&AbiShape) -> DynSolType`, and `decode_outputs(&[u8], &AbiShape) -> Result<AbiValue, AbiShapeError>` uses `DynSolType::abi_decode_sequence`; projections (`.field`, `[i]`, `.0`) are typed at compile time. Encoding accepts a recipe tuple value whose fields are matched by component name (missing or extra field is `E3101`), replacing positional-only `const_value_to_dyn_sol_value` for recipes.
 
-**Recipe IR** (`recipe/`). `RecipeExpr` is a closed enum (literal, root reference, field, index, unary, binary, conditional, list and map comprehension, builtin call, ABI call site). `typecheck(&RecipeExpr, &Env) -> Result<TypedExpr, Diagnostic>` runs at compile time; `eval(&TypedExpr, &Scope) -> Result<RecipeValue, RecipeError>` is pure and allocation-bounded (comprehensions capped at 256). Builtins dispatch through a `match` on `BuiltinId`. Numeric builtins call `hpm-kernel`.
+**Recipe IR** (`recipe/`). `RecipeExpr` is a closed enum (literal, root reference, field, index, unary, binary, conditional, list and map comprehension, builtin call, ABI call site). `typecheck(&RecipeExpr, &Env) -> Result<TypedExpr, Diagnostic>` runs at compile time; `eval(&TypedExpr, &Scope) -> Result<RecipeValue, RecipeError>` is pure and allocation-bounded (comprehensions capped at 256, `E2112`). Builtins dispatch through a `match` on `BuiltinId`. Numeric builtins call `hpm-kernel`.
 
 **Observation session** (`observe.rs`).
 1. Instances: every desired resource on every pinned chain. A bound resource without a binding observes only reads that do not use `self.id`, plus its `discover` expression; its `present` is `Known(false)` and the diff decides from `discovered` (DD-40).
@@ -1351,17 +1402,21 @@ impl HpmRuntime {
 
 #### 5.3.2 Reference prices (DD-20)
 
-`pub async fn reference_prices(rt: &HpmRuntime, s: &CompiledStrategy, chain: Chain, assets: &BTreeSet<AssetId>, base: AssetId, snapshot: &PoolSnapshot, header: &SnapshotHeader, mandate: &MandateV2) -> BTreeMap<AssetId, Known<ReferencePrice>>`. Order (DD-20): the base currency is `1/1`; else the TWAP that a provider venue declares (`ProviderLibrary::venue_reads`, executed at the pinned header) over `mandate.twap_window_secs` from the deepest snapshot pool of a declared pool kind that pairs the asset with the base or with an asset already priced (at most two hops), ties broken by pool address; the mean tick converts to a price with `hpm-protocols` tick math. A TWAP read that reverts (not enough observations for the window) is `Unavailable`. Otherwise `Unavailable` (`E6107` wherever the price is needed). No Rust names a pool kind or a selector here.
+```rust
+pub struct PriceQuery<'a> { pub chain: Chain, pub assets: &'a BTreeSet<AssetId>, pub base: AssetId, pub snapshot: &'a PoolSnapshot, pub header: &'a SnapshotHeader, pub mandate: &'a MandateV2 }
+impl HpmRuntime { pub async fn reference_prices(&self, s: &CompiledStrategy, q: &PriceQuery<'_>) -> BTreeMap<AssetId, Observed<ReferencePrice>>; }
+```
+
+Order (DD-20): the base currency is `1/1`; else the TWAP that a provider venue declares (`ProviderLibrary::venue_reads`, executed at the pinned header) over `mandate.twap_window_secs` from the deepest snapshot pool of a declared pool kind that pairs the asset with the base or with an asset already priced (at most two hops), ties broken by pool address; the mean tick converts to a price with `hpm-protocols` tick math. A TWAP read that reverts (not enough observations for the window) is `Unavailable`. Otherwise `Unavailable` (`E6107` wherever the price is needed). No Rust names a pool kind or a selector here.
 
 #### 5.3.3 Inventory
 
 ```rust
-pub fn derive_holds(records: &StateSnapshot, observed: &ObservedState) -> Vec<Hold>;
-pub fn compute_inventory(observed: &ObservedState, reserves: &ReservePolicy, holds: &[Hold], earmarks: &[EarmarkRecord]) -> Result<Inventory, InventoryError>;
-pub enum InventoryError { Overcommitted { key: InventoryKey, deficit: U256 }, Unavailable { key: InventoryKey } }
+pub fn derive_holds(records: &StateSnapshot, observed: &ObservedState) -> Vec<InventoryHold>;
+pub fn compute_inventory(observed: &ObservedState, reserves: &ReservePolicy, holds: &[InventoryHold], earmarks: &[EarmarkRecord]) -> Inventory;   // infallible, per key
 ```
 
-`free = observed − reserved − held − earmarked`, checked. An `InFlight` hold counts only while its transaction is not included at or below the observed block on its chain; once included, the balance already reflects it. `ActiveRun` holds, keyed by `RunId`, are the spend ceilings of a run's executables that have no pending record yet. `earmarked` is the remaining amount of `Unsettled` and `Spendable` earmarks. A negative `free` blocks only the intents that need that key (`E6105`). Default gas reserves when an account declares none: Base `0.002` ETH, Ethereum `0.02` ETH.
+`free = observed − reserved − held − earmarked`, computed per key by `InventoryEntry::new` with checked math: a negative remainder is `Free::Overcommitted { deficit }` and an unavailable balance is `Free::Unavailable`, so one bad key never fails the whole inventory. An `InFlight` hold counts only while its transaction is not included at or below the observed block on its chain; once included, the balance already reflects it. `ActiveRun` holds, keyed by `RunId`, are the spend ceilings of a run's executables that have no pending record yet. `earmarked` is the remaining amount of `Unsettled` and `Spendable` earmarks. `hpm-flow` maps `Free::Overcommitted` to `E6105` and `Free::Unavailable` to `E6001`, only for the intents that touch that `InventoryKey`. Default gas reserves when an account declares none: Base `0.002` ETH, Ethereum `0.02` ETH.
 
 #### 5.3.4 State store (`state.redb`)
 
@@ -1376,7 +1431,7 @@ impl StateStore {
     pub fn mark_pending(&self, exec: ExecutableId, state: PendingState) -> Result<(), StateError>;
     pub fn settle(&self, exec: ExecutableId, outcome: &SettleOutcome) -> Result<(), StateError>;   // one write transaction
     pub fn import_binding(&self, rec: &BindingRecord) -> Result<(), StateError>;
-    pub fn set_managed(&self, chain: Chain, holder: Address, addr: &ResourceAddress, managed: bool) -> Result<(), StateError>;
+    pub fn set_managed(&self, chain: Chain, holder: Address, addr: &ResourceAddress, management: Management) -> Result<(), StateError>;
     pub fn forget(&self, chain: Chain, holder: Address, addr: &ResourceAddress) -> Result<(), StateError>;
     pub fn reserve_earmarks(&self, run: RunId, take: &[(EarmarkKey, u128)]) -> Result<(), StateError>;
     pub fn release_reservations(&self, run: RunId) -> Result<(), StateError>;
@@ -1429,10 +1484,10 @@ pub fn to_route_answers(queries: &[RouteQuery], result: &RoutingResultV2) -> Rou
 ```rust
 impl HpmRuntime { pub async fn plan_desired(&self, s: &CompiledStrategy, opts: &PlanOptions) -> Result<DesiredPlan, RuntimeError>; }
 pub struct PlanOptions { pub tip: ObservationTip, pub validity_secs: u64, pub fee_overrides: Option<FeeCeiling>, pub workspace: String }
-pub struct DesiredPlan { pub artefact: PlanArtefact, pub diagnostics: Vec<Diagnostic> }
+pub struct DesiredPlan { pub artifact: PlanArtifact, pub diagnostics: Vec<Diagnostic> }
 ```
 
-Steps 2 to 16 of §2.1, with three loops, each bounded to one extra pass: (a) if binding blocks an intent, remove it and re-run steps 9 to 13 once; (b) if simulated gas changes a policy decision, re-run steps 7 to 15 once with simulated gas (DD-28); (c) on an atomic holder only, when step 7 finds a harvest due, bind and simulate the due harvest calls as a `Preview` at the pinned block, haircut the projected proceeds (DD-32) and run step 7 once more with them as `projected` input. On an EOA, harvests end the round. Step 7b then computes a `PairSplit` for every pair request (`initial` of a pair create, a pair drift, a pair bucket) from the pinned `sqrt_price`, the tick range and reference prices. `now` is the pinned block's timestamp throughout; the artefact records the `PlanInputs` digest, over which INV-DS-10 is stated (§5.4.4).
+Steps 2 to 16 of §2.1, with three loops, each bounded to one extra pass: (a) if binding blocks an intent, remove it and re-run steps 9 to 13 once; (b) if simulated gas changes a policy decision, re-run steps 7 to 15 once with simulated gas (DD-28); (c) on an atomic holder only, when step 7 finds a harvest due, bind and simulate the due harvest calls as a `Preview` at the pinned block, haircut the projected proceeds and narrow them to `u128` (checked; `E6112` blocks the harvest intent concerned, DD-32) and run step 7 once more with them as `projected` input. On an EOA, harvests end the round. Step 7b then computes a `PairSplit` for every pair request (`initial` of a pair create, a pair drift, a pair bucket) from the pinned `sqrt_price`, the tick range and reference prices. `now` is the pinned block's timestamp throughout; the artefact records the `PlanInputs` digest, over which INV-DS-10 is stated (§5.4.4).
 
 #### 5.3.8 Apply loop (`apply.rs`)
 
@@ -1441,22 +1496,23 @@ impl HpmRuntime {
     pub async fn apply_run(&self, s: &CompiledStrategy, input: ApplyInput, signer: ApplySigner<'_>, events: &mut EventSink) -> Result<ApplyOutcome, RuntimeError>;
     pub async fn recover(&self, events: &mut EventSink) -> Result<RecoveryReport, RuntimeError>;
 }
-pub enum ApplyInput { NewRun { artefact: PlanArtefact, approval: ApprovalEvidence, accepts: Acceptances }, Resume { run: RunId } }
+pub enum ApplyInput { NewRun(Box<NewRun>), Resume { run: RunId } }   // boxed: large variant
+pub struct NewRun { pub artifact: PlanArtifact, pub approval: ApprovalEvidence, pub accepts: Acceptances }
 pub enum ApprovalEvidence { FullDigest(B256), InteractivePrefix(String) }   // the prefix is checked against the digest apply recomputed (DD-36)
 pub struct Acceptances { pub irreversible: bool, pub recipients: BTreeSet<Address> }   // --accept-irreversible, --accept-recipient (E8109, E8108)
-pub enum ApplySigner<'a> { Keystore(&'a KeystoreSigner), ExportUnsigned(&'a Path), SubmitSigned(&'a [u8]), Safe(SafeSigning<'a>) }
-pub struct SafeSigning<'a> { pub owner_keystores: &'a [KeystoreSigner], pub imported_signatures: &'a [OwnerSignature], pub submitter: Option<&'a KeystoreSigner> }
+pub enum ApplySigner<'a> { Signer(&'a ExecutionSigner), ExportUnsigned(&'a Path), SubmitSigned(&'a [u8]), Safe(SafeSigning<'a>) }   // ExecutionSigner: hpm-exec, as ExecutionSigningInput today
+pub struct SafeSigning<'a> { pub owner_signers: &'a [ExecutionSigner], pub imported_signatures: &'a [OwnerSignature], pub submitter: Option<&'a ExecutionSigner> }
 pub enum ApplyOutcome { Finished, Paused { next_step: u16, reason: PauseReason }, Aborted { code: DiagCode, reason: String } }
 pub enum EventSink { Null, Ndjson(std::io::BufWriter<std::fs::File>), Stdout }
 ```
 
-Before the first executable: compile check (`s.desired.digest()` and the provider digest equal the artefact's, else `E8100`), recompute the intent id from `artefact.intent_set`, every executable id and the approval digest, compare with the evidence (`E8100`), check acceptances (`E8108`, `E8109`), and use `s`'s mandate for every gate. For each executable `k` (§7.3 gives the gate in full): recover pending records; wait for executable `k−1` to be canonical with `proceed_confirmations`; re-pin and re-observe the resources, balances and account code `k` touches; re-check its preconditions and gate; simulate the suffix from `k` (gate); sign; run `simulate_signed`; `write_pending` (`Written { signed_tx_hash }`); `submit_executable` (journal row with the raw signed bytes, then send); poll `reconcile_journal_entry` with backoff until included; mark included; advance the run. One order holds everywhere (§7.3, §8.1): gate, sign, `simulate_signed`, pending, journal, send. An EOA executable still `Broadcast` when the chain passes `expires_at` is cancelled by a 0-value self-send at the same nonce under `approval.cancel_fee_ceilings`; the pending record becomes `Dropped(Expired)` if the cancel lands and `Included` if the original wins. `--unsigned-out` writes the pending record as `Exported` before the file is written. After the last executable, wait for `settle_confirmations` on every receipt, decode receipts, `settle`, then run every `verify` read-back at a block at or after the last receipt (`E7104` on a mismatch, reported as drift). `apply_run` returns only after settlement unless `--no-wait` (then `Paused { reason: AwaitingSettlement }`).
+Before the first executable: compile check (`s.desired.digest()` and the provider digest equal the artefact's, else `E8100`), recompute the intent id from `artifact.intent_set`, every executable id and the approval digest, compare with the evidence (`E8100`), check acceptances (`E8108`, `E8109`), and use `s`'s mandate for every gate. For each executable `k` (§7.3 gives the gate in full): recover pending records; wait for executable `k−1` to be canonical with `proceed_confirmations`; re-pin and re-observe the resources, balances and account code `k` touches; re-check its preconditions and gate; simulate the suffix from `k` (gate); sign; run `simulate_signed`; `write_pending` (`Written { signed_tx_hash }`); `submit_executable` (journal row with the raw signed bytes, then send); poll `reconcile_journal_entry` with backoff until included; mark included; advance the run. One order holds everywhere (§7.3, §8.1): gate, sign, `simulate_signed`, pending, journal, send. An EOA executable still `Broadcast` when the chain passes `expires_at` is cancelled by a 0-value self-send at the same nonce under `approval.cancel_fee_ceilings`; the pending record becomes `Dropped(Expired)` if the cancel lands and `Included` if the original wins. `--unsigned-out` writes the pending record as `Exported` before the file is written. After the last executable, wait for `settle_confirmations` on every receipt, decode receipts, `settle`, then run every `verify` read-back at a block at or after the last receipt (`E7104` on a mismatch, reported as drift). `apply_run` returns only after settlement unless `--no-wait` (then `Paused { reason: AwaitingSettlement }`).
 
 `SettlementPolicy { proceed_confirmations: u32, settle_confirmations: u32 }`: Base `{2, 10}`, Ethereum `{2, 3}`; local-fork mode `{1, 1}` (DD-35), so `apply` always blocks for one block after each receipt: the event `apply.awaiting_depth` tells a fork-proof driver to mine it, and gives crash proofs a deterministic point at which the process is waiting.
 
 #### 5.3.9 Import
 
-`impl HpmRuntime { pub async fn import(&self, s: &CompiledStrategy, addr: &ResourceAddress, id: Option<U256>, tip: ObservationTip) -> Result<ImportOutcome, RuntimeError>; }` runs the resource's observation at a pinned block with `self.id = id`, evaluates `import.owned` and every `refuse`, runs the NFT custody scan from the collection's `first_block` (an approved address or operator refuses the import, `E6113`), and writes a `BindingRecord { managed: true, origin: Imported { block }, finality: Settled { … }, basis: observed quantity for accrual-up attributes, operators: Some(scan) }`. A bound resource needs an id; a derived one needs `present = true`. Empty stakes and relay-held stakes are refused by the provider (§9.4). Candidate discovery (`--discover`) uses `discover_wallet_positions` unchanged and only lists candidates.
+`impl HpmRuntime { pub async fn import(&self, s: &CompiledStrategy, addr: &ResourceAddress, id: Option<U256>, tip: ObservationTip) -> Result<ImportOutcome, RuntimeError>; }` runs the resource's observation at a pinned block with `self.id = id`, evaluates `import.owned` and every `refuse`, runs the NFT custody scan from the collection's `first_block` (an approved address or operator refuses the import, `E6113`), and writes a `BindingRecord { management: Managed, origin: Imported { block }, finality: Settled { … }, basis: observed quantity for accrual-up attributes, operators: Some(scan) }`. A bound resource needs an id; a derived one needs `present = true`. Empty stakes and relay-held stakes are refused by the provider (§9.4). Candidate discovery (`--discover`) uses `discover_wallet_positions` unchanged and only lists candidates.
 
 ### 5.4 `hpm-flow`
 
@@ -1472,21 +1528,22 @@ pub struct DiffSet {
 }
 ```
 
-Lifecycle table (exhaustive `match` over `(desired, binding, present, pending)`; "pending" means a non-terminal pending record or an active run touching the resource):
+Lifecycle table (exhaustive `match` over `(desired, binding, present, pending, custody)` with the arms in row order, first match wins: pending first, then a `present` that is not `Known`, then the rest. "Pending" means a non-terminal pending record or an active run touching the resource. `custody` (`enum Custody { Clean, Exposed }`, private to `hpm-flow`'s `diff/lifecycle.rs`) is `Exposed` when a bound resource's NFT has an approved address or operator (`ObservedState.nft_custody`, DD-45), else `Clean`; it is `Clean` for derived resources):
 
-| Desired | Binding | Observed present | Pending | Result |
-|---|---|---|---|---|
-| any | any | any | yes | `Blocked(E6106)` |
-| yes | none | no | no | derived: `Create` if the resource accepts it (`initial` or a target quantity), else `unchanged` (created by a policy leg). Bound (DD-40): `discovered` holds an id that no binding in this store claims → `Blocked(E6104)` import required (naming the ids); `discovered` empty and `initial` declared → `Create`; `discovered` empty, no `initial` → `Blocked(E6104)` ("nothing to manage: declare `initial` or import"); `discovered` not `Known` → `Blocked(E6001)` |
-| yes | none | yes | no | `Blocked(E6104)` import required |
-| yes | managed | yes | no | per-attribute diff (below) |
-| yes | managed | no | no | derived fungible: `Create` (balance gone out of band); bound: `Blocked(E6102)` |
-| yes | unmanaged | any | no | `Blocked(E6104)` |
-| no | managed | yes | no | `Destroy` if `DestroyMode::Action`, else `StateOnly(Unmanage { ends_at })` |
-| no | managed | no | no | `StateOnly(Forget)` |
-| no | none or unmanaged | any | no | nothing |
-| any | any | not `Known` (`Unavailable`; `Stale`, `Unknown`, `Unsupported` never occur in v2) | no | `Blocked(E6001)` |
-| yes | managed (bound) | yes | no | per-attribute diff; harvest and value-moving actions are additionally `Blocked(E6113)` while an approved address or operator exists (DD-45) |
+| Desired | Binding | Observed present | Pending | Custody | Result |
+|---|---|---|---|---|---|
+| any | any | any | yes | any | `Blocked(E6106)` |
+| any | any | `Unavailable` | no | any | `Blocked(E6001)` |
+| yes | none | no | no | any | derived: `Create` if the resource accepts it (`initial` or a target quantity), else `unchanged` (created by a policy leg). Bound (DD-40): `discovered` holds an id that no binding in this store claims → `Blocked(E6104)` import required (naming the ids); `discovered` empty and `initial` declared → `Create`; `discovered` empty, no `initial` → `Blocked(E6104)` ("nothing to manage: declare `initial` or import"); `discovered` not `Known` → `Blocked(E6001)` |
+| yes | none | yes | no | any | `Blocked(E6104)` import required |
+| yes | managed | yes | no | `Clean` | per-attribute diff (below) |
+| yes | managed | yes | no | `Exposed` | per-attribute diff; its harvest and value-moving actions are `Blocked(E6113)` (DD-45) |
+| yes | managed | no | no | any | derived fungible: `Create` (balance gone out of band); bound: `Blocked(E6102)` |
+| yes | unmanaged | any | no | any | `Blocked(E6104)` |
+| no | managed | yes | no | `Clean` | `Destroy` if `DestroyMode::Action`, else `StateOnly(Unmanage { ends_at })` |
+| no | managed | yes | no | `Exposed` | `Blocked(E6113)` if `DestroyMode::Action`, else `StateOnly(Unmanage { ends_at })` |
+| no | managed | no | no | any | `StateOnly(Forget)` |
+| no | none or unmanaged | any | no | any | nothing |
 
 Per-attribute rules (`attr.rs`, pure; tolerance math in `hpm_kernel::policy_math`):
 - Identity mismatch → `Replace` (destroy, then create, in one round when the destroy's yields are enforced credits, else across rounds).
@@ -1564,7 +1621,7 @@ IntentId = blake3 of CanonicalWriter("hpm.dev/v2/intent"):
               u8 amount tag, u256 amount | b256 bucket id
        u32 n; per step bound of the intent (from lowering, sorted by kind then fields): u8 kind tag,
               fields (asset, amount, unix, address), u8 mode tag (guard, native arg, native check,
-              simulation-only + reason); call and argument indices are not included, and a deadline
+              allowance, simulation-only + reason); call and argument indices are not included, and a deadline
               bound contributes its kind and mode only (its timestamp is in the executable id)
        u8 reversibility tag; u64 until (LockedUntil) | u64 delay (QueuedExit)      (DD-46)
        address recipient for Transfer intents (full 20 bytes)
@@ -1601,7 +1658,7 @@ pub struct RoutingResultV2 { pub trades: Vec<TradeOutcome>, pub snapshot_block_h
 ```
 
 - Desired-state requests use `FlowOnly` (Stage-0 opposite-pair netting skipped, residual aggregation and `allocate_proceeds_to_demands` kept) and `Iterations` (deterministic; wall clock only in telemetry).
-- `allowed_pools` is intersected in `filter_eligible_pools`; the runtime builds it from venue eligibility reads at the pinned block (Metarouter: `FactoryRegistry.targetToFactory(pool) != 0`).
+- `allowed_pools` is intersected in `filter_eligible_pools`; `build_route_request` derives it only from `VenueFacts.eligible`, the venue `eligibility` reads executed at the pinned block (`ProviderLibrary::venue_reads`; Metarouter: `FactoryRegistry.targetToFactory(pool) != 0`, declared in HCL, so no Rust names it). A pool whose eligibility is not `Known(true)` is excluded.
 - `single_family_paths = true` for command-batch venues: a path never mixes two pool kinds (mixed chaining is unproven); the router compares `PoolKindTag`s it already holds and names none.
 - `CoverDeficit` is solved by `solve_exact_in_for_out` (new `src/exact_out.rs`): monotone bisection over exact-in replay, at most 128 iterations, surplus at most 1 bp of `amount_out`.
 - A trade with no path is `Unroutable`; the bucket carries with its reason instead of failing the request.
@@ -1662,7 +1719,7 @@ pub struct RoundLoweringRequest<'a> {
     pub classes: &'a YieldClassMap,                     // yield class and rate per (call, asset), from the resolved transitions
     pub projected_native: U256,                         // native GuardBatch credits produced earlier in a Safe batch (DD-32)
 }
-pub enum LoweredRound { Eoa(Vec<SealedExecutable>), Safe(SealedExecutable) }
+pub enum LoweredRound { Eoa(Vec<SealedExecutable>), Safe(Box<SealedExecutable>) }   // boxed: large variant
 pub fn lower_round(req: &RoundLoweringRequest<'_>) -> Result<LoweredRound, LoweringError>;
 pub fn assign_enforcement(stack: &AccountStack, call: &BoundCall, class_of: &YieldClassMap, guard: Option<&DecodedGuardDetails>) -> Result<Vec<StepBound>, LoweringError>;
 pub fn encode_swap_batch(spec: &SwapBatchSpec) -> Result<BoundCall, LoweringError>;
@@ -1673,7 +1730,7 @@ pub fn build_cancel(holder: Address, nonce: u64) -> EoaTx;                      
 pub fn compute_executable_id(e: &SealedExecutable, plan_block: &BlockRef) -> ExecutableId;
 ```
 
-- **Enforcement assignment** follows §6.1 exactly and returns `LoweringError::UnenforceableBound { call, bound }` (`E7100`) when a mandatory bound has no point. `NativeArg` is accepted only if the argument is `Pinned` in the encoded calldata and non-vacuous (a min-out of 0, a deadline of `u256::MAX`, a recipient other than the declared one are vacuous). `SimulationGateOnly(ProtocolRateOnEoa)` is assigned only when `classes` marks the yield `RateKind::Fixed` and the call target's pin is `CodeIdentity::Manifest` (DD-42). A max-spent bound may be enforced by `BoundSource::Allowance` when the step's own exact approval caps what the consumer can pull.
+- **Enforcement assignment** follows §6.1 exactly and returns `LoweringError::UnenforceableBound { call, bound }` (`E7100`) when a mandatory bound has no point. `NativeArg` is accepted only if the argument is `Pinned` in the encoded calldata and non-vacuous (a min-out of 0, a deadline of `u256::MAX`, a recipient other than the declared one are vacuous). `SimulationGateOnly(ProtocolRateOnEoa)` is assigned only when `classes` marks the yield `RateKind::Fixed` and the call target's pin is `CodeIdentity::Manifest` (DD-42). A max-spent bound declared `by = allowance(...)` (`BoundSource::Allowance { approval_call }`) gets mode `EnforcementMode::Allowance { approval_call }` when the step's own exact approval caps what the consumer can pull (ERC-4626 `mint`).
 - **EOA.** One `SealedExecutable` per `BoundCall` (and one per swap batch), nonces `first_nonce + step`, `EoaTx { from: holder }`. A call that spends an `Unenforced` credit produced earlier in the round is `E7101`. The `RawCalldata` blanket refusal and `PostConditionGuardPolicy::AllowUnguardedSequential` do not exist on this path.
 - **Safe.** All calls of the round become `MultiSendCall`s (operation CALL only; a `DelegateCall` is refused) packed as `0x00 ‖ to ‖ value ‖ len ‖ data` into `multiSend(bytes)`. The first inner call is `guard.snapshotBalances(safe, tokens)` over every token any snapshot check names (DD-19); approvals whose consumer may use less than approved are followed by `approve(spender, 0)`; the guard call `assertPostConditions(bundle)` is the last inner call, built from every `BatchGuard` bound (deadline, codehash and beacon checks, balance floors, snapshot max spends, snapshot balance deltas, zero allowances). `SafeTx::Batch { multisend: MultiSendCallOnly, data }` with the nonce taken from `SafePin.nonce` (all gas fields zero by construction); `safe_tx_hash` is the EIP-712 hash with domain `{ chainId, verifyingContract: safe }` and the v1.3+ `SafeTx` typehash. Inner values are paid from the Safe's balance: Σ inner values ≤ free native inventory plus native `GuardBatch` credits produced by earlier calls of the same batch (`projected_native`, e.g. ETH fees from a claim that the `wrap` leg deposits). A batch with state changes and no non-deadline guard check is refused.
 - **Swap batches** (`swap_batch.rs`): command bytes from `CommandBatchSpec` (`exact_in` per family, `balance_check`, optional `wrap_native`); each command byte `& forbidden_flags` must be zero (the allow-revert flag is unrepresentable); `recipient` and `owner` fields are always the holder; `payer_is_user = true`, `AmountSpend` mode 0 with the exact amount; balance checks come last. Encoding uses `DynSolType::parse(layout.input)` and `abi_encode_params`.
@@ -1702,7 +1759,8 @@ base-common-chains = { git = "https://github.com/base/base", rev = "990694fce8f1
 ```rust
 pub struct SequenceRequest<'a> { pub chain: Chain, pub block: &'a BlockRef, pub stack: &'a AccountStack, pub steps: &'a [SealedExecutable], pub mandate: &'a MandateV2, pub tracked: &'a TrackedSets, pub purpose: SimulationPurpose }
 pub enum SimulationPurpose { Certify, Preview { at_timestamp: u64 } }
-pub struct StepOutcome { pub step: u16, pub status: StepStatus, pub gas_used: u64, pub gas_limit_min: u64, pub deltas: Vec<BalanceDelta>, pub bounds: Vec<(StepBound, bool)>, pub trace: TxTrace, pub proceeds: Vec<Proceed>, pub alerts: Vec<GuardAlert> }
+pub struct StepOutcome { pub step: u16, pub status: StepStatus, pub gas_used: u64, pub gas_limit_min: u64, pub deltas: Vec<BalanceDelta>, pub bounds: Vec<(StepBound, BoundCheck)>, pub trace: TxTrace, pub proceeds: Vec<Proceed>, pub alerts: Vec<GuardAlert> }
+pub enum BoundCheck { Held, Violated }
 pub struct SequenceOutcome { pub steps: Vec<StepOutcome>, pub first_blocking: Option<u16>, pub digest: B256 }
 impl Simulator {
     pub fn simulate_sequence(&self, req: &SequenceRequest<'_>) -> Result<SequenceOutcome, SimError>;
@@ -1744,7 +1802,7 @@ impl SafeSignatureSet {
     pub fn encode(&self) -> Bytes;
 }
 pub fn sign_safe_tx_hash(signer: &ExecutionSigner, pin: &SafePin, safe_tx_hash: B256) -> Result<OwnerSignature, ExecError>;
-pub fn write_encrypted_keystore(path: &Path, passphrase: &SecretString) -> Result<Address, ExecError>;   // fresh key for fork proofs and owners; never a CLI key flag
+pub fn write_encrypted_keystore(path: &Path, passphrase: &SecretPassphrase) -> Result<Address, ExecError>;   // fresh key for fork proofs and owners; never a CLI key flag
 ```
 
 - `verify_executable_gate` checks approval digest membership and order, that every earlier executable of the run is `Confirmed` and canonical, gate block ≥ plan block and fresh (`evaluate_gate_freshness`), fees within `FeeCeiling`, gas limit within the executable's ceiling, and that the certificate's `signed_tx_hash` equals the envelope's (`E8100` to `E8104`).
@@ -1795,7 +1853,7 @@ hpm status (unchanged)    hpm check, init, index, protocols, serve, analyze (unc
 
 **API** (`crates/hpm-api`): DS-1 deletes `POST /v1/diff` with `post_diff`, its DTOs, OpenAPI entries, `protected_paths` entry and the `"diff"` route keyword; `/v1/compile`, `/v1/plan` and `/v1/simulate` return `422` with problem type `schema_v2_unsupported` for schema-2.0.0 sources (plan and simulate fabricate balances for v1 until DS-6). The Minikube smoke (`infra/helm/hpm-stack/templates/anvil-smoke.yaml:133-157`) asserts `module_count >= 35` instead of `== 35` and gains a v2 `422` probe. Nothing else changes before DS-6.
 
-**Docs** (per PR, in this order): `xtask emit-ui-fixtures` when the OpenAPI changes, `xtask docs generate`, `git rm` pages of removed commands (`reference/cli/diff.mdx`; `execute.mdx` stays, marked schema 1.x), update `COMMAND_DOCS`, `ARG_DOCS` (keys extended to `"state list"`-style paths for nested subcommands) and `EXIT_CODE_DOCS`, compute the `assemble.rs` literals ("11 subcommands", "35 modules", "118/80", `:409-437`) instead of hard-coding them, update the help text at `bins/hpm-cli/src/lib.rs:150` and the `E4021` text (it names `--compare-1inch`), rewrite `guides/cli.mdx` and `getting-started.mdx` where they name `diff`, the v2 use of `execute` or `--swap-*`, add a stale-page check to `xtask docs check`. Generated diagnostics docs show the schema-2.0.0 code ranges under a banner "schema 2.0.0, rolling out in DS-1 to DS-4b" until DS-6. Golden `plan-desired.txt` is rendered from a synthetic `PlanArtefact` with synthetic addresses.
+**Docs** (per PR, in this order): `xtask emit-ui-fixtures` when the OpenAPI changes, `xtask docs generate`, `git rm` pages of removed commands (`reference/cli/diff.mdx`; `execute.mdx` stays, marked schema 1.x), update `COMMAND_DOCS`, `ARG_DOCS` (keys extended to `"state list"`-style paths for nested subcommands) and `EXIT_CODE_DOCS`, compute the `assemble.rs` literals ("11 subcommands", "35 modules", "118/80", `:409-437`) instead of hard-coding them, update the help text at `bins/hpm-cli/src/lib.rs:150` and the `E4021` text (it names `--compare-1inch`), rewrite `guides/cli.mdx` and `getting-started.mdx` where they name `diff`, the v2 use of `execute` or `--swap-*`, add a stale-page check to `xtask docs check`. Generated diagnostics docs show the schema-2.0.0 code ranges under a banner "schema 2.0.0, rolling out in DS-1 to DS-4b" until DS-6. Golden `plan-desired.txt` is rendered from a synthetic `PlanArtifact` with synthetic addresses.
 
 ---
 ## 6. Enforcement table
@@ -1860,7 +1918,7 @@ Calls are listed in execution order; on an EOA each call is its own executable, 
 - **Intent id** (§5.4.4): what the plan does, independent of bytes, fees and block.
 - **Executable** (`SealedExecutable`): one transaction (EOA) or one SafeTx (Safe), exact bytes at the plan block; **executable id** (§5.8) excludes fees and gas limit (DD-05).
 - **Plan approval** (`PlanApproval`): `digest = H("hpm.dev/v2/approval", intent_id, executable ids in order, fee ceilings per chain, gas ceilings in order, cancel fee ceilings per chain, expires_at_unix)`. The digest is also the run's `RunId`. Interactively, `apply` shows the plan and the user types the first 6 hex characters of the digest that `apply` computed itself; that is an attention check, not an authenticator. Non-interactively, `--approve` must carry the full 32-byte digest (DD-36).
-- **Plan artefact** (`PlanArtefact`, JSON, `schema = "hpm.plan/2"`): everything above plus the canonical `IntentSet`, the rendered views and simulation results. `apply <FILE>` compiles the file, requires its desired and provider digests to equal the artefact's, recomputes the intent id from `intent_set`, every executable id and the approval digest, and refuses any mismatch (`E8100`); it gates with the file's mandate. Nothing the artefact claims about ids is trusted.
+- **Plan artefact** (`PlanArtifact`, JSON, `schema = "hpm.plan/2"`): everything above plus the canonical `IntentSet`, the rendered views and simulation results. `apply <FILE>` compiles the file, requires its desired and provider digests to equal the artefact's, recomputes the intent id from `intent_set`, every executable id and the approval digest, and refuses any mismatch (`E8100`); it gates with the file's mandate. Nothing the artefact claims about ids is trusted.
 - **Gate certificate** (`GateCertificate`): the result of simulating one executable's exact bytes at a gate block after the plan block.
 
 ### 7.2 Validity
@@ -1924,7 +1982,7 @@ Every arrow is durable before the next starts (`Durability::Immediate`). Recover
 
 ### 8.3 Bindings
 
-Created at settlement of a create (derived: key digest; bound: id from `binds`), or by `hpm import`. Keyed by chain, holder and resource address (DD-40). `basis` is updated at settlement of quantity transitions (+delta, −delta) and lowered to `min(basis, observed)` by the diff. `managed = false` after an `Unmanage` state op (applied by `apply` with no transaction) and after `hpm state forget`. `Finality::Settled` becomes `Final` once its block is at or below the chain's `safe` head; until then every plan re-verifies the block hash (`unsettled_sources`).
+Created at settlement of a create (derived: key digest; bound: id from `binds`), or by `hpm import`. Keyed by chain, holder and resource address (DD-40). `basis` is updated at settlement of quantity transitions (+delta, −delta) and lowered to `min(basis, observed)` by the diff. `management = Unmanaged` after an `Unmanage` state op (applied by `apply` with no transaction) and after `hpm state forget`. `Finality::Settled` becomes `Final` once its block is at or below the chain's `safe` head; until then every plan re-verifies the block hash (`unsettled_sources`).
 
 ### 8.4 Earmarks
 
@@ -2829,12 +2887,12 @@ pub enum GateDirection {
 }
 ```
 
-- Forward only; `evm_setNextBlockTimestamp`, `evm_setTime` and `anvil_mine` with a timestamp are not used.
+- Forward only; `evm_setNextBlockTimestamp`, `evm_setTime` and `anvil_mine` with a timestamp are not used. The method list is closed (ADR-003 C8): every other `anvil_*`, `hardhat_*` and `evm_*` method and every `vm.*` cheatcode is forbidden in fork-proof code and scripts, including the aliases the pinned base-anvil accepts (`hardhat_setBalance`, `hardhat_setStorageAt`, `hardhat_setCode`, `hardhat_setNonce`, `hardhat_mine`, `evm_snapshot`/`evm_revert`, `anvil_snapshot`/`anvil_revert`, `anvil_reset`, `anvil_loadState`, `anvil_setBlockTimestampInterval`).
 - Every advance is tied to a named gate and shows it from both sides: `OpensAfter` asserts the gated executable fails with the expected error at the current head, advances, and the proof then shows it succeeds; `ClosesAfter` the reverse; `ThresholdCrossed` asserts `hpm plan` shows no harvest due before the advance and a due harvest after it. The proof log records seconds advanced and the block before and after.
 - `mine(n)` serves local-fork settlement: the scenario driver mines one block on each `apply.awaiting_depth` event.
 - The runtime uses `ClockSource::ChainHead` only in local-fork mode (`[runtime] mode = "local-fork"`, DD-35), so approval expiry, gate freshness and leases follow chain time after an advance; production keeps `ClockSource::Wall` combined with the gate block timestamp (§7.3).
 - Uses in this change: DS-2a deadline expiry (`ClosesAfter`), DS-4b allocation cooldown (47 h) and term extension (one week) (`OpensAfter`), DS-4 emissions crossing the compounding threshold (`ThresholdCrossed`; PR-10 task 10.4 measures the advance needed for the fixture size). Fee accrual (DS-4b stake revenue) comes from real swaps only (ADR-003 C7).
-- Policy scanners (`.opengrep/rules/hpm-rust-security.yaml`): the impersonation rule gains `anvil_setBalance|anvil_setStorageAt|anvil_setCode|anvil_setNonce|anvil_autoImpersonateAccount|anvil_dealERC20|anvil_setERC20Allowance|vm\.deal|vm\.store|vm\.etch`; a new rule forbids `evm_increaseTime|evm_mine|evm_setNextBlockTimestamp|evm_setTime|anvil_mine` in `crates/**` and `bins/**` except `crates/hpm-fork-proofs/src/clock.rs`; a `generic` rule applies the impersonation and cheat list to `scripts/**/*.sh`.
+- Policy scanners (`.opengrep/rules/hpm-rust-security.yaml`, task 2.3): the impersonation rule becomes prefix-based: in fork-proof code every string literal naming a method that matches `(anvil|hardhat|evm)_[A-Za-z]+` is forbidden except `evm_increaseTime` and `evm_mine`, and so is every `vm\.[A-Za-z]+` cheatcode (Rust identifiers such as `anvil_post` do not match); a new rule forbids `evm_increaseTime` and `evm_mine` in `crates/**` and `bins/**` except `crates/hpm-fork-proofs/src/clock.rs`; a `generic` rule applies the same allowlist to `scripts/**/*.sh`, where the clock pair stays allowed under ADR-003 C1 to C3 and C5.
 
 ### 11.5 Guard deployment (DD-19)
 
@@ -2971,7 +3029,7 @@ Also new: `base-upgrade-watch` (weekly, §5.9) and a `G-SPEC` step in `ci.yml` (
 | Opposing buckets (USDC→NVDAc for a vault while NVDAc→AERO for a stake) cannot net without a price | accepted for DS-4b; plan output shows both legs; measured in the example 04 proof | flow (DS-6 option: priced pair netting with a kernel witness) |
 | Base upgrade the pinned commit does not schedule (as Denim was at `5034ef8`) | weekly `base-upgrade-watch` job; predeploy codehash pins and a B20 canary read at every observation and gate (`E7103`); re-pin base and base-anvil together (`check-base-rev`) | sim |
 | Creusot contracts are not machine-proved anywhere | DD-17 (Z3 + parity as today) | kernel |
-| OpenSpec baselines do not exist | the deltas are mostly ADDED; the MODIFIED and REMOVED blocks (`HCL-002`, `SIM-002`, `INV-CLI-07`, `hpm diff`) quote the Phase 1 headings verbatim; `openspec validate --strict` passes, `openspec archive` will refuse them until the baselines are seeded from `docs/specs/` (owner action O4, before DS-6) | governance |
+| OpenSpec baselines do not exist | the deltas are mostly ADDED; the MODIFIED and REMOVED blocks (`HCL-002`, `SIM-002`, `INV-CLI-05` to `INV-CLI-08`, `hpm execute`, `hpm diff`) quote the Phase 1 headings verbatim; `openspec validate --strict` passes, `openspec archive` will refuse them until the baselines are seeded from `docs/specs/` as of `6002a32`, the pre-change Phase 1 text (DS-0 amends `docs/specs/` itself), keeping those headings (owner action O4, before DS-6) | governance |
 | Makina accounting goes stale after a fork clock advance (`caliberStaleThreshold` 48 h) | PR-10 proves deposits after `advance(47 h)` and `advance(1 week)`; otherwise vault legs run before any advance and ADR-003 lists the limit | proofs |
 | Per-second emissions in DS-4 cross the threshold only with time | ADR-003 C5 policy-threshold gate (`ThresholdCrossed`); PR-10 measures the advance for the fixture size | proofs |
 | sAERO fee revenue for a fresh stake is tiny (≈ 0.0002 USDC for ≈ $28k of volume in the spike) | PR-10 measures fee yield per unit of volume on low-vote stock-pool gauges; PR-57 sizes its stakes and gauges so a bounded number of swaps crosses the threshold | proofs |
