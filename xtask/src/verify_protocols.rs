@@ -4,8 +4,13 @@
 //! - Exact SHA-256 content-address verification for every module
 //! - Strictly acyclic `depends_on` module DAG
 //! - Zero-error compilation of every `.hcl` module through `hpm-hcl` against `contracts/manifest.toml`.
+#![expect(
+    clippy::redundant_pub_crate,
+    reason = "binary-crate private module shared with `pin_protocols`; plain `pub` trips unreachable_pub"
+)]
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,10 +21,6 @@ const MIN_ARCHETYPES: usize = 13;
 const MIN_PROTOCOL_MODULES: usize = 21;
 const MIN_DECLARED_PROTOCOLS: usize = 50;
 
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary-crate private module cannot use pub without triggering unreachable_pub"
-)]
 pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     let contracts_dir = workspace_root.join("contracts");
     let contract_registry = ContractRegistry::load_from_dir(&contracts_dir)
@@ -28,31 +29,13 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     let protocol_registry = ProtocolModuleRegistry::load_from_workspace(workspace_root)
         .map_err(|err| format!("failed loading ProtocolModuleRegistry: {err}"))?;
 
-    // Collect every `.hcl` file on disk under `protocols/` (rejecting symlinks) and enforce
-    // 100% set parity against `protocols/manifest.toml`.
-    let protocols_dir = workspace_root.join("protocols");
-    let mut disk_hcl_files: BTreeSet<String> = BTreeSet::new();
-    collect_hcl_files(&protocols_dir, workspace_root, &mut disk_hcl_files)?;
-
     let manifest_hcl_files: BTreeSet<String> = protocol_registry
         .entries()
         .keys()
         .map(|k| String::from(k.as_str()))
         .collect();
-
-    if disk_hcl_files != manifest_hcl_files {
-        let extra: Vec<&str> = disk_hcl_files
-            .difference(&manifest_hcl_files)
-            .map(String::as_str)
-            .collect();
-        let missing: Vec<&str> = manifest_hcl_files
-            .difference(&disk_hcl_files)
-            .map(String::as_str)
-            .collect();
-        return Err(format!(
-            "protocols/ disk vs manifest.toml mismatch: unpinned_on_disk={extra:?}, missing_on_disk={missing:?}"
-        ));
-    }
+    let disk_hcl_files =
+        check_disk_parity(workspace_root, &manifest_hcl_files).map_err(|err| err.to_string())?;
 
     let summary = protocol_registry
         .verify_all_modules(&contract_registry)
@@ -87,6 +70,59 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
         summary.protocols_declared.len(),
         summary.contracts_verified,
     ))
+}
+
+/// Failure of the disk-to-manifest parity check shared by `verify-protocols` and
+/// `protocols pin [--check]`.
+#[derive(Debug)]
+pub(crate) enum ParityError {
+    /// `protocols/` could not be walked, or holds a symlink.
+    Walk(String),
+    /// The `.hcl` files on disk and the modules the manifest lists differ.
+    Mismatch {
+        unpinned_on_disk: Vec<String>,
+        missing_on_disk: Vec<String>,
+    },
+}
+
+impl fmt::Display for ParityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Walk(detail) => f.write_str(detail),
+            Self::Mismatch {
+                unpinned_on_disk,
+                missing_on_disk,
+            } => write!(
+                f,
+                "protocols/ disk vs manifest.toml mismatch: unpinned_on_disk={unpinned_on_disk:?}, missing_on_disk={missing_on_disk:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ParityError {}
+
+/// Collects every `.hcl` file on disk under `protocols/` (rejecting symlinks) and requires 100% set
+/// parity with `listed`, the workspace-relative module paths of `protocols/manifest.toml`: no
+/// unpinned stray file, no listed module missing. Returns the files on disk.
+pub(crate) fn check_disk_parity(
+    workspace_root: &Path,
+    listed: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, ParityError> {
+    let mut on_disk = BTreeSet::new();
+    collect_hcl_files(
+        &workspace_root.join("protocols"),
+        workspace_root,
+        &mut on_disk,
+    )
+    .map_err(ParityError::Walk)?;
+    if &on_disk == listed {
+        return Ok(on_disk);
+    }
+    Err(ParityError::Mismatch {
+        unpinned_on_disk: on_disk.difference(listed).cloned().collect(),
+        missing_on_disk: listed.difference(&on_disk).cloned().collect(),
+    })
 }
 
 fn collect_hcl_files(

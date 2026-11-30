@@ -4,7 +4,10 @@
 //! hashed, the `sha256 = "sha256:…"` pin of each of its `module` imports is set to the fresh digest
 //! of the module it names; then the module's own manifest `sha256` is set. A change to a leaf thus
 //! ripples through every importer, and a second run changes nothing. `--check` computes the same
-//! rewrite in memory and fails, listing the files, if any would change (the CI step).
+//! rewrite in memory and fails, listing the files, if any would change (the CI step). Both modes
+//! first require the disk-to-manifest parity `verify-protocols` checks: every `.hcl` file under
+//! `protocols/` is a manifest module and every module is on disk, so an omitted or empty `modules`
+//! list cannot pass with nothing hashed.
 //!
 //! Every pin is located by a real parser, never by a line scanner: the manifest's `sha256` values by
 //! the spans `toml` reports, and the import pins by the spans `hpm-hcl`'s parser (the one
@@ -35,6 +38,8 @@ use hpm_protocols::PROTOCOLS_MANIFEST_SCHEMA_VERSION;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use toml::Spanned;
+
+use crate::verify_protocols::{ParityError, check_disk_parity};
 
 /// Workspace-relative path of the protocol manifest.
 const MANIFEST_PATH: &str = "protocols/manifest.toml";
@@ -142,6 +147,8 @@ enum PinError {
     Import { path: String, detail: String },
     /// Module imports form a cycle; the modules on it or downstream of it.
     Cycle(Vec<String>),
+    /// The `.hcl` files under `protocols/` and the modules the manifest lists differ.
+    Parity(ParityError),
     /// `--check` found stale pins in these files.
     Drift(Vec<String>),
 }
@@ -158,6 +165,7 @@ impl fmt::Display for PinError {
             Self::Manifest(detail) => write!(f, "{MANIFEST_PATH}: {detail}"),
             Self::Unpinnable { path, detail } => write!(f, "{path}: cannot pin: {detail}"),
             Self::Import { path, detail } => write!(f, "{path}: {detail}"),
+            Self::Parity(err) => write!(f, "{err}"),
             Self::Cycle(paths) => write!(
                 f,
                 "module imports form a cycle; these modules are on it or import it: {}",
@@ -203,7 +211,7 @@ fn pin(workspace_root: &Path, mode: Mode) -> Result<String, PinError> {
     let modules = tree.modules.len();
     match (mode, rewrites.is_empty()) {
         (_, true) => Ok(format!(
-            "protocols pin{} PASS: {modules} modules hashed in dependency order, every pin current",
+            "protocols pin{} PASS: {modules} modules (every .hcl file under protocols/) hashed in dependency order, every pin current",
             if mode == Mode::Check { " --check" } else { "" }
         )),
         (Mode::Check, false) => Err(PinError::Drift(
@@ -274,6 +282,10 @@ fn load(workspace_root: &Path) -> Result<Tree, PinError> {
             )));
         }
     }
+    // The same disk-to-manifest parity `verify-protocols` requires: a module the manifest omits
+    // has no pin to check, so `--check` would pass without checking it.
+    let listed: BTreeSet<String> = modules.keys().cloned().collect();
+    check_disk_parity(workspace_root, &listed).map_err(PinError::Parity)?;
     Ok(Tree {
         manifest,
         manifest_pins,
@@ -1158,8 +1170,13 @@ mod tests {
         outside.write("victim.txt", "outside the workspace\n");
         let sibling = scratch.root().join(format!("{MID}.pin-tmp"));
         symlink(outside.root().join("victim.txt"), &sibling).expect("plant the symlink");
+        let mid_before = scratch.read(MID);
 
-        pin(scratch.root(), Mode::Write).expect("pin");
+        // `protocols/` may hold no symlink (the `verify-protocols` parity walk), so the pin fails
+        // closed before writing anything; `create_staging` skips a planted link on its own too
+        // (`pin_protocols_staging_skips_taken_names_without_following_them`).
+        let err = pin(scratch.root(), Mode::Write).expect_err("a symlink under protocols/");
+        assert!(err.to_string().contains("symlink"), "{err}");
         assert_eq!(
             outside.read("victim.txt"),
             "outside the workspace\n",
@@ -1177,10 +1194,7 @@ mod tests {
                 .is_file(),
             "the module stays a regular file"
         );
-        assert!(
-            pin(scratch.root(), Mode::Check).is_ok(),
-            "the module itself was re-pinned"
-        );
+        assert_eq!(scratch.read(MID), mid_before, "nothing is written");
     }
 
     #[cfg(unix)]
@@ -1228,6 +1242,34 @@ mod tests {
             fs::metadata(&mid).expect("the module").permissions().mode() & 0o777,
             0o640,
             "a re-pinned module keeps its mode"
+        );
+    }
+
+    #[test]
+    fn pin_protocols_check_fails_on_a_module_the_manifest_does_not_list() {
+        for (tag, modules) in [("omitted", ""), ("empty", "modules = []\n")] {
+            let scratch = Scratch::new(&format!("pin-protocols-parity-{tag}"));
+            scratch.write(BASE, &base_text());
+            scratch.write(MANIFEST, &format!("{}{modules}", manifest(&[])));
+            for mode in [Mode::Check, Mode::Write] {
+                let err = pin(scratch.root(), mode)
+                    .expect_err("a module on disk that the manifest omits is never current");
+                let message = err.to_string();
+                assert!(
+                    message.contains("unpinned_on_disk") && message.contains(BASE),
+                    "{tag} {mode:?}: {message}"
+                );
+            }
+        }
+
+        // A stray module beside a fully pinned chain fails too.
+        let scratch = chained("parity-stray");
+        pin(scratch.root(), Mode::Write).expect("pin the chain");
+        scratch.write("protocols/stray/protocol.hcl", &base_text());
+        let err = pin(scratch.root(), Mode::Check).expect_err("stray module");
+        assert!(
+            err.to_string().contains("protocols/stray/protocol.hcl"),
+            "{err}"
         );
     }
 
