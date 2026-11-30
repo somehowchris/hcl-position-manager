@@ -79,7 +79,7 @@ Not touched: `cross-chain-bridging` (SPEC-07; bridge recipes are DS-6), `ui-ux-d
 | INV-DS-04 | Plan after apply is empty within the declared tolerances. | `flow-graph-execution` |
 | INV-DS-05 | A step spends only reserved inventory and on-chain-enforced credits. | `flow-graph-execution` |
 | INV-DS-06 | Every mandatory bound has a recorded inclusion-time enforcement mode, or the step is refused. Every atomic batch ends with the guard. | `flow-graph-execution` |
-| INV-DS-07 | A non-atomic sequence satisfies the mandate at every prefix and advances one receipt at a time. | `flow-graph-execution`, `revm-fork-verification` |
+| INV-DS-07 | A non-atomic sequence satisfies the mandate at every prefix of `hpm`'s own steps, against the history observed at each gate, and advances one receipt at a time. | `flow-graph-execution`, `revm-fork-verification` |
 | INV-DS-08 | Destroy touches only managed resources; a fungible resource is managed as a whole balance. | `flow-graph-execution` |
 | INV-DS-09 | No create is broadcast before its pending record is durable. | `flow-graph-execution` |
 | INV-DS-10 | Diff is pure: equal plan inputs (desired, provider and mandate digests, observed state, pool snapshot, records, cost model, projected proceeds, and the pinned block's timestamp as the only clock) give an equal intent id. | `flow-graph-execution` |

@@ -329,7 +329,7 @@ DS-2 and DS-3 start after DS-1 and run in parallel. Sizes are relative.
 | `INV-DS-04` | Plan after apply is empty within the declared tolerances. |
 | `INV-DS-05` | A step spends only reserved inventory and on-chain-enforced credits. |
 | `INV-DS-06` | Every mandatory bound has a recorded inclusion-time enforcement mode, or the step is refused. Every atomic batch ends with the guard. |
-| `INV-DS-07` | A non-atomic sequence satisfies the mandate at every prefix and advances one receipt at a time. |
+| `INV-DS-07` | A non-atomic sequence satisfies the mandate at every prefix of `hpm`'s own steps, against the history observed at each gate, and advances one receipt at a time. |
 | `INV-DS-08` | Destroy touches only managed resources; a fungible resource is managed as a whole balance. |
 | `INV-DS-09` | No create is broadcast before its pending record is durable. |
 | `INV-DS-10` | Diff is pure: equal desired, observed and state give an equal intent id. |
