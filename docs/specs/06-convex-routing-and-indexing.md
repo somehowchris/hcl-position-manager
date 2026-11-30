@@ -257,8 +257,23 @@ pub struct RouteRequest {
     pub gas_price_wei: u128,
     pub l1_base_fee_wei: Option<u128>, // Base L1 DA fee model
     pub exclude_protocols: ProtocolMask,
-    pub solve_budget_ms: u64,   // default 150ms
+    pub budget: SolveBudget,    // default WallClock { ms: 150 }; desired-state: Iterations
+    pub netting: NettingMode,   // default RouterCow; desired-state: FlowOnly
+    pub allowed_pools: Option<RoaringBitmap>, // venue eligibility, intersected in Stage 1
+    pub path_families: PathFamilies,          // Single for command-batch venues
 }
+
+pub enum SolveBudget { Iterations { conic: u32, dual: u32, active_sets: u32 }, WallClock { ms: u64 } }
+pub enum NettingMode { FlowOnly, RouterCow }
+pub enum PathFamilies { Mixed, Single }
+pub enum SwapDemandKind { SpendBucket, CoverDeficit { amount_out: U256 } } // TokenDemand::kind
+
+impl ConvexRouter {
+    pub fn route(&mut self, snapshot: &PoolSnapshot, req: &RouteRequest) -> Result<RoutingResult, RoutingError>;
+    pub fn route_v2(&mut self, snapshot: &PoolSnapshot, req: &RouteRequest) -> Result<RoutingResultV2, RoutingError>; // FlowOnly + Iterations
+}
+pub enum TradeOutcome { Routed(Box<RoutedTrade>), Unroutable { contributors: SmallVec<[u16; 4]>, reason: RoutingError } }
+pub struct RoutingResultV2 { pub trades: Vec<TradeOutcome>, pub snapshot_block_hash: B256 }
 
 #[derive(Debug, Clone)]
 pub struct SwapLeg {
