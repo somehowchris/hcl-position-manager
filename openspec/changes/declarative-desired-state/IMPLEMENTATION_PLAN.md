@@ -400,7 +400,7 @@ policy "compound" "rewards" {
   distribute {
     share = bps(1000)                   # 10 % to savings
     to    = recipient.savings
-    as    = asset.usdc                  # convert first; omit to send tokens as earned
+    as    = asset.usdc                  # required: proceeds are converted to a capped asset first
   }
   distribute {
     share = bps(9000)                   # the rest compounds
@@ -421,7 +421,7 @@ position "usdc_usdt_cl" {
 - **Split point.** Each received token is split at the receipt, in integer units, with the remainder going to the last leg. The split needs no price, so it is exact and replayable. Each leg then routes its own bucket, and the netting pass merges identical swaps and attributes their output pro rata.
 - **Dust.** A bucket below its leg's minimum carries over in the earmark table until it is worth moving.
 - **External recipients are the riskiest primitive.**
-  - A `recipient` is a named block. It must be listed in the mandate, which also caps the outflow per period.
+  - A `recipient` is a named block. It must be listed in the mandate, which also caps the outflow per period, and every leg to it names `as`, an ERC-20 asset that cap covers (design §3.2, revision 5.1).
   - A leg moves only earmarked proceeds, never principal. The earmark table guarantees it by construction; at inclusion it is an exact transfer amount on an EOA and the guard's spend check on a Safe.
   - Changing a recipient address changes the intent, so it needs a fresh approval, and the plan prints the address in full.
   - A Caliber can pay an external recipient only if its leaf set contains that transfer.

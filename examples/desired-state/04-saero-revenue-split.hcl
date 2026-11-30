@@ -74,10 +74,12 @@ risk_mandate "guard" {
 # AERO per gauge, so every change to the staked amount makes it drift.
 #
 # Pools are named by the aero module, which pins each one's address and code, so a typo cannot send
-# power to a lookalike. If a named pool's code stops matching its pin, the engine neither re-allocates
-# nor increases nor extends that stake until it matches again; its revenue stays earmarked. A pool the module does not name can be given by address instead, for example
+# power to a lookalike. If a named pool's code stops matching its pin, the engine leaves that stake
+# alone until it matches again: no claim, re-allocation, increase or extension, and no new stake is
+# created on it. A pool the module does not name can be given by address instead, for example
 # `{ pool = "0x…", share = bps(500) }`; it has no code pin and, like every pool, is accepted only while
-# Aero's registry shows a live gauge for it.
+# Aero's registry shows a live gauge for it. While a gauge is not live, the stake is neither
+# re-allocated nor increased nor extended.
 #
 # `compound { policy = policy.revenue }` hands the stake's revenue to the shared policy at the end of this
 # file; the stake is that policy's "source". Removing the line stops compounding the stake: its unspent

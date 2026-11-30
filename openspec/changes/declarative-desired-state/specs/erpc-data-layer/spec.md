@@ -37,11 +37,15 @@ Log reads (operator scans, outflow-cap windows, recovery of exported Safe transa
 - **THEN** the scan fails and observation re-pins instead of using a partial result
 
 ### Requirement: Outflow-cap windows start by timestamp
-An outflow-cap window `(t − period_secs, t]`, with `t` the pinned block's timestamp, SHALL start at the first block whose timestamp is after `t − period_secs`, found by a block-by-timestamp search, and SHALL end at the pinned block. A failed window read SHALL leave the total unknown, never zero.
+An outflow-cap window `(t − period_secs, t]`, with `t` the pinned block's timestamp, SHALL start at the first block whose timestamp is after `t − period_secs`, found by a block-by-timestamp search, and SHALL end at the pinned block; `t − period_secs` SHALL saturate at 0, and a window that reaches back before the chain's first block SHALL start at block 0. A failed window read SHALL leave the total unknown, never zero.
 
 #### Scenario: Outflow window start
 - **WHEN** a cap's period is 86,400 s and the pinned block's timestamp is `t`
 - **THEN** the log read starts at the first block whose timestamp is after `t − 86,400` and ends at the pinned block
+
+#### Scenario: Period longer than the chain
+- **WHEN** a cap's period is longer than the time since the chain's first block
+- **THEN** the log read starts at block 0 instead of failing the search
 
 ### Requirement: Canonical receipts
 Receipts SHALL be fetched through the shared RPC client together with the header of the receipt's block, which MUST be checked as canonical before the receipt is used. The broadcaster and the bridge verifier SHALL use the same path.

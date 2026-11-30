@@ -144,7 +144,7 @@ When a `weights` schema declares `object_kind`, a key MAY name an object of that
 - **THEN** compilation fails with `E5042`
 
 ### Requirement: Recipients
-A `recipient` block SHALL name one external address on one chain and SHALL be usable only as a `distribute` destination. Its address MUST be EIP-55 checksummed (`E3013` for a lowercase or wrong-case address). A policy that sends to a recipient MUST list it in its mandate's `recipients` (`E5031`), and the mandate MUST declare at least one `outflow_cap` for it (`E5035`).
+A `recipient` block SHALL name one external address on one chain and SHALL be usable only as a `distribute` destination. Its address MUST be EIP-55 checksummed (`E3013` for a lowercase or wrong-case address). A policy that sends to a recipient MUST list it in its mandate's `recipients` (`E5031`), and every leg to it MUST declare `as` (`E5036`), an ERC-20 asset for which the mandate declares an `outflow_cap` of that recipient (`E5035`), so no recipient bucket is uncapped.
 
 #### Scenario: Lowercase recipient address
 - **WHEN** a recipient declares its address in lowercase hex
@@ -155,8 +155,12 @@ A `recipient` block SHALL name one external address on one chain and SHALL be us
 - **THEN** compilation fails with `E5031`
 
 #### Scenario: Recipient without an outflow cap
-- **WHEN** the mandate lists `recipient.savings` but declares no `outflow_cap` for it
+- **WHEN** a leg declares `to = recipient.savings, as = asset.usdc` and the mandate lists `recipient.savings` but declares no USDC `outflow_cap` for it
 - **THEN** compilation fails with `E5035`
+
+#### Scenario: Recipient leg without a target asset
+- **WHEN** a leg declares `to = recipient.savings` without `as`
+- **THEN** compilation fails with `E5036`, because proceeds in uncapped assets could never be paid
 
 ### Requirement: Mandate additions
 `risk_mandate` SHALL accept `recipients` (default empty), `max_price_deviation_bps` (default equal to `max_slippage_bps`), `twap_window_secs` (default 1800) and `outflow_cap` blocks with `recipient`, `asset`, `amount` and `period_secs`. The mandate's canonical hash SHALL include every protocol slug in full.
@@ -305,16 +309,16 @@ Every source (for `"source"` or `unmatched = "source"`), the position, or every 
 - **WHEN** a leg declares `to = position.stake_nvda` and `weights = "by_origin"`
 - **THEN** compilation fails with `E5034`
 
+#### Scenario: Hold without a target asset
+- **WHEN** a leg declares `to = "hold"` without `as`
+- **THEN** compilation fails with `E5036`
+
 ### Requirement: By origin needs single-asset members
 Every member of a `by_origin` set MUST absorb one asset: a member whose resource absorbs a pair (`funding = clmm_pair`) MUST fail with `E5034`, because by-origin matching compares one absorbed asset with an origin pool's tokens.
 
 #### Scenario: By origin over pair-absorbing members
 - **WHEN** a leg declares `to = position.lps` with `weights = "by_origin"` and the set's members are `aero.cl_position`s, which absorb a token pair
 - **THEN** compilation fails with `E5034` naming the member
-
-#### Scenario: Hold without a target asset
-- **WHEN** a leg declares `to = "hold"` without `as`
-- **THEN** compilation fails with `E5036`
 
 ### Requirement: Provider blocks live only in provider files
 `interface`, `deployment`, `object`, `resource` and `venue` blocks SHALL be accepted only in provider files (`protocols/**/provider.hcl`, registered with `kind = "provider"`, or a local provider module); in a strategy each MUST fail with `E1211`. A provider file SHALL NOT contain `template`, `use` or `module` (`E1211`). Schema 1.x `protocol.hcl` modules SHALL stay byte-identical, so no schema 1.x pin changes.
