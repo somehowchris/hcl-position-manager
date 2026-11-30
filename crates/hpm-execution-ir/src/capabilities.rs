@@ -146,22 +146,22 @@ mod tests {
     }
 
     fn safe() -> AccountStack {
-        AccountStack::Safe(Box::new(SafeAccount {
-            safe: SafePin {
-                address: Address::repeat_byte(0x33),
-                version: SafeVersion::V1_4_1,
-                singleton: Address::repeat_byte(0x55),
-                singleton_codehash: B256::repeat_byte(0x51),
-                proxy_codehash: B256::repeat_byte(0x52),
-                owners: BTreeMap::from([(Address::repeat_byte(0xa1), AccountCode::Empty)]),
-                threshold: 1,
-                tx_guard: Address::ZERO,
-                modules: BTreeSet::new(),
-                fallback_handler: Address::ZERO,
-                nonce: U256::ZERO,
-            },
-            submitter: eoa(),
-        }))
+        let safe = SafePin {
+            address: Address::repeat_byte(0x33),
+            version: SafeVersion::V1_4_1,
+            singleton: Address::repeat_byte(0x55),
+            singleton_codehash: B256::repeat_byte(0x51),
+            proxy_codehash: B256::repeat_byte(0x52),
+            owners: BTreeMap::from([(Address::repeat_byte(0xa1), AccountCode::Empty)]),
+            threshold: 1,
+            tx_guard: Address::ZERO,
+            modules: BTreeSet::new(),
+            fallback_handler: Address::ZERO,
+            nonce: U256::ZERO,
+        };
+        AccountStack::Safe(Box::new(
+            SafeAccount::new(safe, eoa()).expect("valid Safe account"),
+        ))
     }
 
     #[test]
