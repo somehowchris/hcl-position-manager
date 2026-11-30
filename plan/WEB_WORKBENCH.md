@@ -8,6 +8,8 @@ The visual direction pairs the existing dusk terrain with warm paper, plum struc
 
 The Impeccable review prioritizes orientation, readable evidence and error recovery. Taste informs the shared layout, aligned edges and viewport checks in the running app. The workbench uses its existing six routes, API contracts, fonts and art. [Impeccable](https://github.com/pbakaus/impeccable) · [Taste](https://github.com/Leonxlnx/taste-skill)
 
+The reference-fidelity review found that the artwork sits inside a status banner and the workbench retains its preexisting dashboard composition. The [Affect UI inventory](AFFECT_UI.md) records the visual acceptance criteria and maps the full catalog to workbench needs.
+
 ## Baseline audit
 
 | Priority | Operator problem | Evidence | Required change |

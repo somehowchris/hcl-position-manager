@@ -47,7 +47,7 @@ for (const width of [390, 768, 1024, 1440]) {
       await page.screenshot({ path: screenshot, animations: "disabled", scale: "css" });
       await testInfo.attach(`${name} at ${width}px`, { path: screenshot, contentType: "image/png" });
       if (name === "review") {
-        await page.getByTestId("tab-sankey").click();
+        await page.getByRole("tab", { name: "Flow", exact: true }).click();
         const flow = page.getByTestId("dual-band-sankey");
         await flow.scrollIntoViewIfNeeded();
         const evidence = testInfo.outputPath(`review-flow-${width}.png`);
