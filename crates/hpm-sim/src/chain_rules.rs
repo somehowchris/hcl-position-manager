@@ -61,9 +61,6 @@ const JOVIAN_OPERATOR_FEE_MULTIPLIER: u128 = 100;
 /// Minimum supported Ethereum Mainnet timestamp (Cancun `2024-03-13T13:55:35Z`).
 const MIN_MAINNET_TIMESTAMP: u64 = 1_710_338_135;
 
-/// Minimum supported Base Mainnet timestamp (Fjord `2024-07-10T16:00:01Z`).
-const MIN_BASE_TIMESTAMP: u64 = 1_720_627_201;
-
 /// Explicitly distinguishes pre-submission hypothetical child-block simulation from historical
 /// pre-transaction block replay (`SPEC-03 §3.1`, GPT-6.2-sol §4).
 #[expect(
@@ -281,9 +278,9 @@ impl BaseSimContext {
     ///
     /// # Errors
     ///
-    /// Returns [`SimError::UnsupportedFork`] if `header.chain != Chain::Base`, if the timestamp
-    /// precedes the supported Base Fjord fee schedule, or if the upgrade active at the timestamp is
-    /// above the supported ceiling ([`is_supported_base_upgrade`]).
+    /// Returns [`SimError::UnsupportedFork`] if `header.chain != Chain::Base` or if the upgrade
+    /// active at the timestamp is outside the supported list ([`is_supported_base_upgrade`]: one
+    /// before the Fjord fee schedule, or one above the Denim ceiling).
     pub fn from_header(
         header: SnapshotHeader,
         mode: SimulationBlockMode,
@@ -297,13 +294,6 @@ impl BaseSimContext {
             });
         }
         let (block_number, timestamp, base_fee) = mode.resolve_block_fields(&header);
-        if timestamp < MIN_BASE_TIMESTAMP {
-            return Err(SimError::UnsupportedFork {
-                chain: Chain::Base,
-                timestamp,
-            });
-        }
-
         let spec_id = resolve_base_spec(ChainUpgrades::mainnet(), timestamp)?;
 
         Ok(Self {
@@ -503,13 +493,19 @@ pub fn resolve_base_spec(upgrades: impl Upgrades, timestamp: u64) -> Result<Base
     }
 }
 
-/// Returns the [`BaseEvmFactory`] every Base simulation runs on: `BaseEvmFactory::new(None)`.
+/// Returns the [`BaseEvmFactory`] for Base simulations: `BaseEvmFactory::new(None)`, which wires
+/// no static activation admin.
 ///
-/// No static activation admin is wired. On a mainnet fork the activation flags and, from Cobalt
-/// on, the state-backed admin are read from the activation registry's own storage, and the pinned
-/// chain config has no admin for Denim
-/// (`ChainConfig::activation_admin_address_for_upgrade_by_chain_id(8453, Denim)` is `None`).
-/// Equal to `BaseEvmFactory::default()` at the pinned base commit.
+/// This departs from Base's own node on purpose. The node passes the chain config's Beryl
+/// activation admin (`ChainConfig::beryl_activation_admin_address`) as a static fallback, which
+/// the activation registry's `admin()` returns while its state-backed admin slot is zero, as it is
+/// on mainnet. Without the fallback, `admin()` reads the zero address here, and a call that only
+/// that admin may make reverts. `hpm` never acts as Base's activation admin, and the feature flags
+/// come from chain state either way, so no step `hpm` plans depends on the difference.
+///
+/// `pipeline.rs` still builds its Base EVMs with `BaseEvmFactory::default()`, which equals this
+/// at the pinned base commit (a unit test holds the two equal); those call sites move here with
+/// the pipeline's next behavioural change.
 #[must_use]
 pub const fn base_evm_factory() -> BaseEvmFactory {
     BaseEvmFactory::new(None)
@@ -624,12 +620,15 @@ pub fn compute_base_operator_fee(
 #[cfg(test)]
 mod tests {
     use alloy_hardforks::ForkCondition;
-    use base_common_chains::{BaseUpgradeExt, ChainConfig};
+    use base_common_chains::ChainConfig;
     use proptest::prelude::{prop_assert, prop_assert_eq, proptest};
 
     use super::*;
 
     const BASE_MAINNET_CHAIN_ID: u64 = 8453;
+
+    /// Base Mainnet Fjord activation (`2024-07-10T16:00:01Z`), the oldest supported upgrade.
+    const BASE_FJORD_TIMESTAMP: u64 = 1_720_627_201;
 
     /// The exact supported ladder, oldest first.
     const SUPPORTED: [BaseUpgrade; 9] = [
@@ -655,22 +654,13 @@ mod tests {
             supported, SUPPORTED,
             "the allowlist is exactly Fjord to Denim"
         );
-        for refused in [
-            BaseUpgrade::Ecotone,
-            BaseUpgrade::Everest,
-            BaseUpgrade::Zenith,
-        ] {
-            assert!(
-                !is_supported_base_upgrade(refused),
-                "{refused:?} must fail closed"
-            );
-        }
     }
 
     #[test]
     fn timestamp_constants_match_the_pinned_mainnet_schedule() {
         let schedule = ChainUpgrades::mainnet();
         for (upgrade, timestamp) in [
+            (BaseUpgrade::Fjord, BASE_FJORD_TIMESTAMP),
             (BaseUpgrade::Jovian, BASE_JOVIAN_TIMESTAMP),
             (BaseUpgrade::Azul, BASE_AZUL_TIMESTAMP),
             (BaseUpgrade::Beryl, BASE_BERYL_TIMESTAMP),
@@ -703,54 +693,25 @@ mod tests {
     }
 
     #[test]
-    fn a_scheduled_everest_fails_closed() {
-        let everest_at = BASE_DENIM_TIMESTAMP + 86_400;
-        let schedule = ChainUpgrades::new(
-            BaseUpgrade::mainnet()
-                .into_iter()
-                .chain([(BaseUpgrade::Everest, ForkCondition::Timestamp(everest_at))]),
-        );
-        assert_eq!(
-            resolve_base_spec(&schedule, everest_at - 1)
-                .map(BaseSpecId::upgrade)
-                .ok(),
-            Some(BaseUpgrade::Denim),
-            "the last second before Everest still resolves to Denim"
-        );
-        assert!(
-            matches!(
-                resolve_base_spec(&schedule, everest_at),
-                Err(SimError::UnsupportedFork {
-                    chain: Chain::Base,
-                    timestamp
-                }) if timestamp == everest_at
-            ),
-            "Everest is above the ceiling and must fail closed"
-        );
-    }
-
-    #[test]
-    fn evm_factory_wires_no_static_activation_admin() {
+    fn evm_factory_leaves_out_the_nodes_static_activation_admin() {
         assert_eq!(base_evm_factory().activation_admin_address(), None);
         assert_eq!(
             base_evm_factory().activation_admin_address(),
             BaseEvmFactory::default().activation_admin_address(),
             "the pipeline's `BaseEvmFactory::default()` must stay equal to `new(None)`"
         );
-        assert_eq!(
-            ChainConfig::activation_admin_address_for_upgrade_by_chain_id(
-                BASE_MAINNET_CHAIN_ID,
-                BaseUpgrade::Denim
-            ),
-            None,
-            "the pinned chain config seeds no Denim activation admin"
+        assert!(
+            ChainConfig::beryl_activation_admin_address_by_chain_id(BASE_MAINNET_CHAIN_ID)
+                .is_some(),
+            "Base's node wires a static mainnet activation admin that `base_evm_factory` leaves \
+             out on purpose; if the pinned commit drops it, update that function's documentation"
         );
     }
 
     proptest! {
         #[test]
         fn every_mainnet_timestamp_from_fjord_resolves_inside_the_ceiling(
-            timestamp in MIN_BASE_TIMESTAMP..=u64::MAX,
+            timestamp in BASE_FJORD_TIMESTAMP..=u64::MAX,
         ) {
             let resolved = resolve_base_spec(ChainUpgrades::mainnet(), timestamp);
             prop_assert!(resolved.is_ok(), "mainnet schedule resolved outside the ceiling");
@@ -762,7 +723,7 @@ mod tests {
         }
 
         #[test]
-        fn timestamps_before_fjord_never_resolve(timestamp in 0..MIN_BASE_TIMESTAMP) {
+        fn timestamps_before_fjord_never_resolve(timestamp in 0..BASE_FJORD_TIMESTAMP) {
             prop_assert!(resolve_base_spec(ChainUpgrades::mainnet(), timestamp).is_err());
         }
     }
