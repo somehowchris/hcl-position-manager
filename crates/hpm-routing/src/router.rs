@@ -1828,13 +1828,20 @@ mod tests {
     enum PairKind {
         /// 1:1 vaults taking at most 100 per deposit.
         CappedVaults,
-        /// 30 bp constant-product pools with 1,000 of each token.
-        ConstantProduct,
+        /// 30 bp constant-product pools holding these reserves of token 0 and token 1.
+        ConstantProduct([(u128, u128); 2]),
     }
+
+    /// 30 bp constant-product pools with 1,000 of each token.
+    const EVEN_POOLS: PairKind = PairKind::ConstantProduct([(1_000, 1_000); 2]);
 
     /// Two pools of `kind` from token 0 into token 1.
     fn two_pools(kind: PairKind) -> Option<(PoolSnapshot, BlockRef, [AssetId; 2])> {
         let vaults = kind == PairKind::CappedVaults;
+        let reserves = match kind {
+            PairKind::CappedVaults => [(0, 0); 2],
+            PairKind::ConstantProduct(reserves) => reserves,
+        };
         let block = BlockRef {
             chain: Chain::Base,
             number: 1,
@@ -1884,7 +1891,9 @@ mod tests {
         let header = PoolSnapshotHeader::from_block_ref(block);
         let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
         let raw = |value: u64| U256Bytes::from(U256::from(value));
-        for (pid, tag) in [(0u32, 0xC0u8), (1, 0xC1)] {
+        for ((pid, tag), (reserve0, reserve1)) in
+            [(0u32, 0xC0u8), (1, 0xC1)].into_iter().zip(reserves)
+        {
             let address = AddressBytes::from(Address::repeat_byte(tag));
             if vaults {
                 let vault = &mut snap.erc4626;
@@ -1903,8 +1912,8 @@ mod tests {
                 let v2 = &mut snap.uni_v2;
                 v2.pool_ids.push(PoolId(pid));
                 v2.addresses.push(address);
-                v2.reserve0.push(1_000);
-                v2.reserve1.push(1_000);
+                v2.reserve0.push(reserve0);
+                v2.reserve1.push(reserve1);
                 v2.fee_bps.push(30);
                 v2.gas_overhead.push(95_000);
             }
@@ -1988,7 +1997,7 @@ mod tests {
         // GPT review P2-4: neither pool covers 600 alone below the 1,000 ceiling and neither is
         // capped, so Stage 3 runs at the ceiling and again at the least covering input.
         // Telemetry counts both searches and one evaluation per covering shape.
-        let (snap, block, assets) = two_pools(PairKind::ConstantProduct).expect("pools");
+        let (snap, block, assets) = two_pools(EVEN_POOLS).expect("pools");
         let request = cover(block, assets, 1_000, 600);
         let result = ConvexRouter::new()
             .route_v2(&snap, &request)
@@ -2079,6 +2088,159 @@ mod tests {
             telemetry.pruned_dust_splits,
             ceiling_stats.pruned_dust_splits + scale_stats.pruned_dust_splits,
             "pruned splits of both searches"
+        );
+    }
+
+    /// Routes `target` from at most `ceiling` through two constant-product pools holding
+    /// `reserves`, where no path is capped and one covers alone, and checks that the scale
+    /// search ran exactly `rounds` (each the least cover before and after it) and that the trade
+    /// spends the last least cover, with telemetry summing exactly those searches.
+    fn assert_scale_rounds(
+        reserves: [(u128, u128); 2],
+        ceiling: u64,
+        target: u64,
+        rounds: &[(u64, u64)],
+    ) {
+        let (snap, block, assets) = two_pools(PairKind::ConstantProduct(reserves)).expect("pools");
+        let request = cover(block, assets, ceiling, target);
+        let result = ConvexRouter::new()
+            .route_v2(&snap, &request)
+            .expect("route");
+        let routed = match result.trades.as_slice() {
+            [TradeOutcome::Routed(trade)] => Some(trade),
+            _ => None,
+        }
+        .expect("one routed trade");
+        let spent = rounds.last().map(|&(_, lowered)| U256::from(lowered));
+        assert_eq!(Some(routed.amount_in), spent, "{routed:?}");
+
+        // The same searches, run on their own.
+        let clock = SolveClock::default();
+        let gate = BudgetGate::new(request.budget, &clock);
+        let eligible = filter_eligible_pools(
+            &snap,
+            request.exclude_protocols,
+            request.filter_flags,
+            request.allowed_pools.as_ref(),
+        );
+        let ctx = SolveCtx {
+            gate: &gate,
+            chain: Chain::Base,
+            request: &request,
+            eligible: &eligible,
+        };
+        let residuals = flow_only_residuals(&snap, &request.demands).expect("residuals");
+        let trade = residuals.trades.first().expect("one trade");
+        let mut scratch = RoutingScratchpad::new();
+        let paths = trade_paths(&mut scratch, &ctx, &snap, trade).expect("paths");
+        let (ceiling, target) = (trade.amount_in, U256::from(target));
+        let mut memo = CoverMemo::new(&snap, target, ceiling);
+        let capacities = memo.search_single_paths(&paths.subgraph.paths);
+        let fills = fill_split_shapes(
+            &snap,
+            &paths.subgraph.paths,
+            &capacities,
+            target,
+            ceiling,
+            request.max_splits,
+        );
+        assert!(fills.is_empty(), "no capped path: {fills:?}");
+        let mut split_shapes = 0u32;
+        let mut stats = SearchStats::default();
+        for &(scale, lowered) in rounds {
+            let (scale, lowered) = (U256::from(scale), U256::from(lowered));
+            assert_eq!(
+                memo.least_cover(),
+                Some(scale),
+                "least cover before the round"
+            );
+            let at_scale = search_trade(&mut scratch, &ctx, &snap, trade, &paths.subgraph, scale)
+                .expect("scale search");
+            stats = stats.merged(at_scale.stats);
+            memo.search_stage3(
+                at_scale.ranked,
+                scale,
+                Some(scale),
+                &gate,
+                &mut split_shapes,
+            );
+            assert_eq!(memo.least_cover(), Some(lowered), "round at {scale}");
+        }
+        let finals = u32::try_from(memo.covered().count()).expect("small");
+
+        let telemetry = routed.telemetry;
+        assert_eq!(
+            telemetry.active_set_evaluations,
+            stats.evaluations.saturating_add(finals),
+            "{} scale rounds {} + {finals} final evaluations",
+            rounds.len(),
+            stats.evaluations
+        );
+        assert_eq!(
+            telemetry.conic_iterations, stats.conic_iterations,
+            "conic iterations of the rounds"
+        );
+        assert_eq!(
+            telemetry.dual_decomp_iterations, stats.dual_iterations,
+            "dual iterations of the rounds"
+        );
+        assert_eq!(
+            telemetry.pruned_dust_splits, stats.pruned_dust_splits,
+            "pruned splits of the rounds"
+        );
+    }
+
+    #[test]
+    fn exact_out_scale_search_runs_a_second_round_and_no_third() {
+        // Rev 6: pool 1 covers 394 alone for 241; pool 0 never does, and neither is capped, so
+        // no fill split exists and Stage 3 does not run at the ceiling. Stage 2/3 sized at 241
+        // find a split that covers for 172, more than 1 bp less, so they run again at 172 and
+        // find 170, the brute-force optimum (one round stops at 172). That round lowered the
+        // input by over 1 bp too, but the rounds stop at two.
+        let rounds = [(241, 172), (172, 170)];
+        assert!(lowered_by_over_one_bp(
+            U256::from(172u64),
+            U256::from(170u64)
+        ));
+        assert_scale_rounds([(68, 433), (1_801, 3_357)], 248, 394, &rounds);
+    }
+
+    #[test]
+    fn exact_out_scale_search_stops_when_the_input_fell_by_at_most_one_bp() {
+        // Rev 6: the deep pool covers 10⁷ alone for 10,131,405; Stage 2/3 sized there move part
+        // of the trade to the shallow pool and cover for 10,131,303, about 0.1 bp less, so no
+        // second round runs.
+        let rounds = [(10_131_405, 10_131_303)];
+        assert!(!lowered_by_over_one_bp(
+            U256::from(10_131_405u64),
+            U256::from(10_131_303u64)
+        ));
+        assert_scale_rounds(
+            [(1_000_000_000, 1_000_000_000), (1_000_000, 1_000_000)],
+            20_000_000,
+            10_000_000,
+            &rounds,
+        );
+    }
+
+    #[test]
+    fn exact_out_scale_rounds_continue_only_when_the_input_fell_by_over_one_bp() {
+        let fell = |scale: u64, lowered: u64| {
+            lowered_by_over_one_bp(U256::from(scale), U256::from(lowered))
+        };
+        assert!(!fell(10_000, 10_000), "unchanged");
+        assert!(!fell(10_000, 9_999), "exactly 1 bp");
+        assert!(fell(10_000, 9_998), "2 bp");
+        assert!(!fell(20_001, 19_999), "just under 1 bp");
+        assert!(fell(172, 170), "over 100 bp");
+        let top = U256::MAX;
+        assert!(
+            !lowered_by_over_one_bp(top, top.saturating_sub(U256::from(1u64))),
+            "one unit at the top of the range, without overflow"
+        );
+        assert!(
+            lowered_by_over_one_bp(top, top.checked_div(U256::from(2u64)).expect("non-zero")),
+            "half at the top of the range, without overflow"
         );
     }
 
@@ -2179,7 +2341,7 @@ mod tests {
         // Rust review 6: paths 0 and 1 run through the same pool. The capped legs take path 0
         // and, skipping path 1, path 2; the remainder leg after path 0 may not be path 1 either,
         // although it buys the rest as cheaply as path 2.
-        let (snap, ..) = two_pools(PairKind::ConstantProduct).expect("pools");
+        let (snap, ..) = two_pools(EVEN_POOLS).expect("pools");
         let path = |pool: u32| CandidatePath {
             hops: core::iter::once(crate::subgraph::PathHop {
                 pool_id: PoolId(pool),
@@ -2219,6 +2381,65 @@ mod tests {
             fills.first().map(|fill| fill.full_at),
             Some(U256::from(200u64)),
             "capped legs full at their summed capacities"
+        );
+    }
+
+    #[test]
+    fn exact_out_memo_searches_each_allocation_once() {
+        // Rev 6, canonical shapes: weights [100, 100] and [5·10⁸, 5·10⁸] allocate every input
+        // alike, so the second is not searched again. At 100, weights [10⁹ − 1, 1] give the
+        // second leg nothing (a Stage-3 dust leg), so at that size the split is the first path
+        // alone, which the single-path search has already searched.
+        let (snap, ..) = two_pools(EVEN_POOLS).expect("pools");
+        let path = |pool: u32| CandidatePath {
+            hops: core::iter::once(crate::subgraph::PathHop {
+                pool_id: PoolId(pool),
+                token_in: TokenId(0),
+                token_out: TokenId(1),
+            })
+            .collect(),
+            heuristic_score: 0,
+        };
+        let split = |weights: [u128; 2]| SplitShape {
+            paths: [path(0), path(1)].into_iter().collect(),
+            weights: weights.into_iter().collect(),
+        };
+        let mut memo = CoverMemo::new(&snap, U256::from(50u64), U256::from(1_000u64));
+        memo.search(
+            single_path_shape(&path(0)),
+            ConvexBackendUsed::SinglePathIncumbent,
+            None,
+            None,
+        );
+        memo.search(
+            split([100, 100]),
+            ConvexBackendUsed::CapacitySplit,
+            None,
+            None,
+        );
+        memo.search(
+            split([500_000_000, 500_000_000]),
+            ConvexBackendUsed::CapacitySplit,
+            None,
+            None,
+        );
+        assert_eq!(memo.searched.len(), 2, "scaled weights are one allocation");
+        memo.search(
+            split([999_999_999, 1]),
+            ConvexBackendUsed::CapacitySplit,
+            None,
+            Some(U256::from(100u64)),
+        );
+        assert_eq!(memo.searched.len(), 2, "an unfunded leg is dropped");
+        assert_eq!(
+            canonical_shape(split([999_999_999, 1]), Some(U256::from(100u64))),
+            Some(single_path_shape(&path(0))),
+            "the dust split at 100 is path 0 alone"
+        );
+        assert_eq!(
+            canonical_shape(split([999_999_999, 1]), None).map(|shape| shape.weights),
+            Some([999_999_999, 1].into_iter().collect()),
+            "without a size, both legs stay"
         );
     }
 }
