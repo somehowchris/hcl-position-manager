@@ -40,11 +40,15 @@ A provider's `import` block SHALL decide whether the holder owns the observed re
 - **THEN** it refuses with `E6108` and the provider's reason, and writes no binding
 
 ### Requirement: Dynamic call targets are code-pinned
-Every call target that is not a static manifest contract SHALL carry one pin, checked at the pinned block during observation and again in simulation: `manifest(c)` (address and codehash match the manifest), `clone_of(c)` (the 45-byte EIP-1167 clone of a manifest-pinned implementation), `attested_by(read)`, `precompile("b20")` or `observed()`. A failed pin MUST make its dependent values unavailable (`E6101`).
+Every call target that is not a static manifest contract SHALL carry one pin, checked at the pinned block during observation and again in simulation: `manifest(c)` (address and codehash match the manifest), `clone_of(c)` (the 45-byte EIP-1167 clone of a manifest-pinned implementation, whose code SHALL be read at the same pinned block as the clone's), `attested_by(read)`, `precompile("b20")` or `observed()`. A failed pin MUST make its dependent values unavailable (`E6101`).
 
 #### Scenario: Gauge is not a clone of the pinned implementation
 - **WHEN** a CL gauge address returned by the factory registry has code other than the EIP-1167 clone of the pinned gauge implementation
 - **THEN** every read through that gauge is unavailable and the position is blocked with `E6101`
+
+#### Scenario: Clone of an implementation that fails its pin
+- **WHEN** a pool's code is exactly the EIP-1167 clone of `cl_pool_impl`, but the code at `cl_pool_impl` differs from its manifest pin at the plan block
+- **THEN** the pin fails and every value that depends on the pool is unavailable with `E6101`
 
 ### Requirement: Attested and precompile pins
 `attested_by(read)` SHALL require that the target equals the address a manifest-pinned contract returned at the same block, has code, carries no EIP-7702 delegation and no metamorphic pattern. `precompile("b20")` SHALL require code exactly `0xef` at an address with the B20 prefix, and the approval SHALL commit the active Base upgrade. `observed()` SHALL record the codehash; on a Safe it becomes a guard codehash check.
@@ -90,7 +94,14 @@ The `aero` provider SHALL publish the pools a strategy may allocate to by name a
 
 #### Scenario: Named pool with unexpected code
 - **WHEN** the code at a named pool's address differs from its manifest pin at the plan block
-- **THEN** the stake's allocation update is blocked with `E6101`, and the stake's other attributes are planned as usual
+- **THEN** the stake's allocation update is blocked with `E6101`
+
+### Requirement: A named pool's pin gates every allocation request
+A named pool's pin SHALL include the implementation it clones, read at the same block. A failed pin SHALL block every request that writes the stake's allocation: the allocation update, and the increase and term extension whose follow-up would re-apply it; the policy bucket that would fund the increase SHALL carry.
+
+#### Scenario: Pin fails while a compounding increase is due
+- **WHEN** a stake's policy bucket would increase it and one of its named pools fails its pin at the plan block
+- **THEN** the allocation update, the increase and the term extension are blocked with `E6101`, the bucket carries, and the stake's other attributes are planned as usual
 
 ### Requirement: Pool names follow their tokens
 A pool name SHALL be the lowercased `symbol()` of the pool's two tokens, in either order, joined by `_`. When the provider publishes more than one pool of a pair, every pool of that pair SHALL carry the suffix `_<tickSpacing()>`, introduced in a major provider version so an old bare name fails with `E2101`. The pin task SHALL check every name against those reads at the pin block.
