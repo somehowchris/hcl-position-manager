@@ -303,11 +303,13 @@ export interface FleetPositionRow {
   readonly protocol: string;
   readonly archetype: string;
   readonly strategy: string;
-  readonly riskBand: "nominal" | "caution" | "elevated" | "critical";
+  readonly riskBand: "nominal" | "caution" | "elevated" | "critical" | "unassessed";
   readonly status: StatusGlyphState;
-  readonly markBase: number;
-  readonly exitBase: number;
-  readonly gapBps: number;
+  readonly markBase: number | null;
+  readonly exitBase: number | null;
+  readonly markOutcome: ValuationOutcomeKind;
+  readonly unwindOutcome: ValuationOutcomeKind;
+  readonly gapBps: number | null;
   readonly principalBase: number;
   readonly yieldBase: number;
   readonly incentivesBase: number;
@@ -318,10 +320,17 @@ export interface FleetPositionRow {
   readonly healthFactorBps: number | null;
   /**
    * Raw machine reason codes behind an exception (backend `risk_flags` plus derived
-   * `exit_friction_band` / `health_factor_low`). Empty array = nominal. Views map to copy.
+   * `exit_friction_band` / `health_factor_low`). An empty list has no exception reason.
    */
   readonly reasonCodes: readonly string[];
   readonly exceptionNote: string | null;
+}
+
+export interface PortfolioValuation {
+  readonly markBase: string | null;
+  readonly exitBase: string | null;
+  readonly gapBps: number | null;
+  readonly unvaluedCount: number;
 }
 
 export interface PortfolioData {
@@ -329,6 +338,7 @@ export interface PortfolioData {
   readonly baseCurrency: string;
   readonly completeness: string;
   readonly blockRefs: readonly PinnedBlockInfo[];
+  readonly valuation: PortfolioValuation;
   readonly strataTree: readonly StrataNodeData[];
   readonly fleetRows: readonly FleetPositionRow[];
 }

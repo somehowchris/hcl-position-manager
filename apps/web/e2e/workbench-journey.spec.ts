@@ -1,0 +1,136 @@
+import { expect, test } from "@playwright/test";
+import { FROZEN_ISO, installFixtureRoutes } from "./fixtures/scenarios";
+
+test("the navigation opens in the viewport after scrolling and restores focus", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.clock.install({ time: new Date(FROZEN_ISO) });
+  await installFixtureRoutes(page);
+  await page.goto("/");
+  await expect(page.getByTestId("mobile-sign-bar")).toBeVisible();
+  await page.evaluate(() => window.scrollTo(0, 900));
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(400);
+
+  const trigger = page.getByRole("button", { name: "Toggle navigation menu" });
+  const nav = page.locator("#mobile-nav-drawer");
+  await trigger.click();
+  await expect(nav).toBeInViewport();
+  await expect(nav.getByRole("link", { name: "Review Desk" })).toBeFocused();
+  await expect(nav.getByRole("heading", { name: "Portfolio" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(nav).toBeHidden();
+  await expect(trigger).toBeFocused();
+
+  await trigger.click();
+  await page.getByTestId("unwind-solo-btn").focus();
+  await expect(nav).toBeHidden();
+  await expect(page.getByTestId("unwind-solo-btn")).toBeFocused();
+
+  await trigger.click();
+  await nav.getByRole("link", { name: "History" }).click();
+  await expect(page).toHaveURL(/\/analytics\/history$/);
+  await expect(nav).toBeHidden();
+});
+
+test("tablet navigation keeps connection status clear of preferences", async ({ page }) => {
+  await page.setViewportSize({ width: 768, height: 900 });
+  const url = new URL(test.info().project.use.baseURL ?? "http://127.0.0.1:3000");
+  await page.context().addCookies([{ name: "hpm_locale", value: "pseudo", url: url.origin }]);
+  await page.goto("/");
+  const snapshot = page.locator('[data-slot="snapshot-pin"]');
+  const status = page.getByTestId("sse-mode-label");
+  const toolbar = page.getByTestId("locale-select");
+  await expect(status).toBeVisible();
+  await expect(toolbar).toBeVisible();
+  const statusBox = await snapshot.boundingBox();
+  const controls = await page.locator('[data-slot="toolbar"]').first().boundingBox();
+  expect(statusBox).not.toBeNull();
+  expect(controls).not.toBeNull();
+  expect(statusBox!.x + statusBox!.width).toBeLessThanOrEqual(controls!.x);
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(768);
+});
+
+test("a Score handoff opens the intended review and locks a different or incomplete identity", async ({ page }) => {
+  await page.clock.install({ time: new Date(FROZEN_ISO) });
+  await installFixtureRoutes(page);
+  const pendingReview = page.waitForResponse((response) =>
+    response.url().endsWith("/v1/review/latest") && response.ok(),
+  );
+  await page.goto("/");
+  const payload = await (await pendingReview).json();
+  const planId: string = payload.simulation?.plan_id ?? payload.plan.plan_id;
+  const executionId: string = payload.simulation.execution_id;
+  const exact = new URLSearchParams({ plan: planId, execution: executionId });
+
+  await page.goto(`/?${exact}`);
+  await expect(page.getByTestId("sign-execute-btn")).toBeVisible();
+  await expect(page.getByTestId("sign-execute-btn")).toBeInViewport();
+
+  exact.set("execution", `${executionId}-different`);
+  await page.goto(`/?${exact}`);
+  await expect(page.getByRole("heading", { name: "This simulation is unavailable" })).toBeVisible();
+  await expect(page.getByTestId("sign-execute-btn")).toHaveCount(0);
+  await expect(page.getByTestId("mobile-export-btn")).toHaveCount(0);
+
+  exact.delete("execution");
+  await page.goto(`/?${exact}`);
+  await expect(page.getByRole("heading", { name: "This simulation is unavailable" })).toBeVisible();
+  await page.getByRole("link", { name: "Open latest review" }).click();
+  await expect(page.getByTestId("sign-execute-btn")).toBeVisible();
+});
+
+test("Review flow keeps amounts readable and keyboard focus highlights its connected paths", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.clock.install({ time: new Date(FROZEN_ISO) });
+  await installFixtureRoutes(page);
+  await page.goto("/");
+  await page.getByTestId("tab-sankey").click();
+  const chart = page.getByRole("region", { name: /^asset flow:/i });
+  const nodes = chart.getByRole("img");
+  const unrelatedLinks = chart.locator('g[opacity="0.25"]');
+  await expect(chart).toBeVisible();
+  await expect(nodes.first()).toHaveAccessibleName(/USDC/);
+  const dimensions = await chart.evaluate((region) => {
+    const svg = region.querySelector("svg");
+    return {
+      scrolls: region.scrollWidth > region.clientWidth,
+      fontSize: svg ? (13 * svg.clientWidth) / svg.viewBox.baseVal.width : 0,
+    };
+  });
+  expect(dimensions.scrolls).toBe(true);
+  expect(dimensions.fontSize).toBeGreaterThanOrEqual(11);
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+
+  await nodes.first().hover();
+  await expect.poll(() => unrelatedLinks.count()).toBeGreaterThan(0);
+  await nodes.last().focus();
+  await expect(nodes.last()).toBeFocused();
+  await expect.poll(() => chart.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0);
+  await page.mouse.move(1, 1);
+  await expect.poll(() => unrelatedLinks.count()).toBeGreaterThan(0);
+  await chart.focus();
+  await expect(unrelatedLinks).toHaveCount(0);
+});
+
+test("leaving Review while an export is pending closes its gate", async ({ page }) => {
+  await page.clock.install({ time: new Date(FROZEN_ISO) });
+  await installFixtureRoutes(page);
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/api/hpm/v1/execute", async (route) => {
+    await hold;
+    await route.fallback();
+  });
+  await page.goto("/");
+  const requestStarted = page.waitForRequest("**/api/hpm/v1/execute");
+  await page.getByTestId("download-unsigned-btn").click();
+  await requestStarted;
+
+  await page.getByRole("link", { name: "History", exact: true }).click();
+  await expect(page).toHaveURL(/\/analytics\/history$/);
+  await expect(page.getByTestId("download-unsigned-btn")).toHaveCount(0);
+  const response = page.waitForResponse("**/api/hpm/v1/execute");
+  const download = page.waitForEvent("download", { timeout: 1000 }).catch(() => null);
+  release();
+  expect((await response).ok()).toBe(true);
+  expect(await download).toBeNull();
+});

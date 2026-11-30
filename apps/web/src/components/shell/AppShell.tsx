@@ -11,7 +11,7 @@
  *   (no pill wash), quiet text Light/Dark + CVD+ switches, 3-strata brand mark in the footer.
  */
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
@@ -25,6 +25,7 @@ import type { MessageKey } from "@/lib/i18n/messages";
 
 interface NavItem {
   readonly href: string;
+  readonly group: "execution" | "portfolio";
   readonly labelKey: MessageKey;
   readonly icon: React.ReactNode;
 }
@@ -32,6 +33,7 @@ interface NavItem {
 const NAV_ITEMS: readonly NavItem[] = [
   {
     href: "/",
+    group: "execution",
     labelKey: "nav.reviewDesk",
     icon: (
       <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
@@ -43,6 +45,7 @@ const NAV_ITEMS: readonly NavItem[] = [
   },
   {
     href: "/rails",
+    group: "execution",
     labelKey: "nav.railMap",
     icon: (
       <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
@@ -61,6 +64,7 @@ const NAV_ITEMS: readonly NavItem[] = [
   },
   {
     href: "/positions",
+    group: "portfolio",
     labelKey: "nav.strata",
     icon: (
       <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
@@ -72,6 +76,7 @@ const NAV_ITEMS: readonly NavItem[] = [
   },
   {
     href: "/fleet",
+    group: "portfolio",
     labelKey: "nav.ledgerWall",
     icon: (
       <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
@@ -84,6 +89,7 @@ const NAV_ITEMS: readonly NavItem[] = [
   },
   {
     href: "/analytics/history",
+    group: "portfolio",
     labelKey: "nav.history",
     icon: (
       <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
@@ -99,6 +105,7 @@ const NAV_ITEMS: readonly NavItem[] = [
   },
   {
     href: "/score",
+    group: "execution",
     labelKey: "nav.score",
     icon: (
       <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
@@ -114,18 +121,92 @@ const NAV_ITEMS: readonly NavItem[] = [
   },
 ];
 
+const NAV_GROUPS = ["execution", "portfolio"] as const;
+
 export function AppShell({ children }: { readonly children: React.ReactNode }) {
   const pathname = usePathname();
   const { scheme, cvd, locale, setScheme, setCvd, setLocale, t } = usePreferences();
   const sse = useSseStore();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
+  const headerRef = useRef<HTMLElement>(null);
+  const menuRef = useRef<HTMLButtonElement>(null);
+  const navRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    setMobileNavOpen(false);
+  }, [pathname]);
+
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+
+    const panel = navRef.current;
+    const active = panel?.querySelector<HTMLAnchorElement>('a[aria-current="page"]');
+    (active ?? panel?.querySelector<HTMLAnchorElement>("a"))?.focus();
+
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setMobileNavOpen(false);
+      menuRef.current?.focus();
+    };
+    const onOutsideInteraction = (event: Event) => {
+      if (event.target instanceof Node && !headerRef.current?.contains(event.target)) {
+        setMobileNavOpen(false);
+      }
+    };
+    const desktop = window.matchMedia("(min-width: 64rem)");
+    const onDesktop = () => {
+      if (desktop.matches) setMobileNavOpen(false);
+    };
+    document.addEventListener("keydown", onEscape);
+    document.addEventListener("pointerdown", onOutsideInteraction);
+    document.addEventListener("focusin", onOutsideInteraction);
+    desktop.addEventListener("change", onDesktop);
+    return () => {
+      document.removeEventListener("keydown", onEscape);
+      document.removeEventListener("pointerdown", onOutsideInteraction);
+      document.removeEventListener("focusin", onOutsideInteraction);
+      desktop.removeEventListener("change", onDesktop);
+    };
+  }, [mobileNavOpen]);
+
+  const renderNavigation = (compact: boolean) => (
+    <div className={compact ? "grid grid-cols-1 gap-5 min-[24rem]:grid-cols-2" : "space-y-5"}>
+      {NAV_GROUPS.map((group) => (
+        <section key={group} aria-labelledby={`${compact ? "mobile" : "desktop"}-nav-${group}`}>
+          <h2
+            id={`${compact ? "mobile" : "desktop"}-nav-${group}`}
+            className="px-2 pb-1 type-caption font-medium text-ink-3"
+          >
+            {t(`nav.group.${group}`)}
+          </h2>
+          <ul className="space-y-0.5">
+            {NAV_ITEMS.filter((item) => item.group === group).map((item) => (
+              <li key={item.href}>
+                <Link
+                  href={item.href}
+                  aria-current={pathname === item.href ? "page" : undefined}
+                  data-slot={compact ? undefined : "sidebar-row"}
+                  onClick={compact ? () => setMobileNavOpen(false) : undefined}
+                  className="firn-nav-link workbench-route flex min-h-11 items-center gap-2.5 px-2 py-2 type-body-sm font-medium"
+                >
+                  <span className="firn-nav-icon icon shrink-0">{item.icon}</span>
+                  <span className="firn-nav-label label">{t(item.labelKey)}</span>
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ))}
+    </div>
+  );
+
   const renderUtilityControls = (isMobileDrawer: boolean) => (
     <div
       className={
         isMobileDrawer
           ? "flex flex-wrap items-center gap-3 pt-3 mt-3 border-t border-rule"
-          : "hidden sm:flex items-center gap-3 shrink-0"
+          : "hidden md:flex items-center gap-3 shrink-0"
       }
       data-slot="toolbar"
     >
@@ -211,6 +292,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
 
           {/* Editorial 56px Top Bar */}
           <header
+            ref={headerRef}
             data-slot="topbar"
             className="sticky top-0 z-30 h-14 shrink-0 border-b border-rule bg-sheet"
           >
@@ -218,6 +300,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
               {/* Brand & Snapshot Status */}
               <div className="flex items-center gap-3 min-w-0">
                 <button
+                  ref={menuRef}
                   type="button"
                   onClick={() => setMobileNavOpen((prev) => !prev)}
                   aria-expanded={mobileNavOpen}
@@ -249,97 +332,56 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
                 {/* Honest Live / Offline Snapshot Status Pill */}
                 <div
                   data-slot="snapshot-pin"
-                  className="hidden md:flex flex-col justify-center gap-1 rounded-full border border-rule bg-paper px-3.5 py-1.5 min-w-0"
+                  className="hidden md:flex min-w-0 items-center gap-2 type-caption text-ink-2"
                 >
-                  <div className="flex items-center gap-2 type-caption text-ink-2 whitespace-nowrap">
-                    <StatusGlyph
-                      state={sse.connected ? "live" : "not-started"}
-                      size={16}
-                      decorative
-                    />
-                    {sse.latestBlock !== null ? (
-                      <span className="text-ink font-medium" data-ui-number="true">
-                        {t("topbar.snapshotAt")} #{formatInteger(sse.latestBlock, locale)}
-                        {sse.latestChain ? ` · ${sse.latestChain}` : ""}
-                      </span>
-                    ) : (
-                      <span className="text-ink-2">{t("app.subtitle")}</span>
-                    )}
-                    <span className="text-ink-3">·</span>
-                    <span className="text-ink-2" data-testid="sse-mode-label">
-                      {sse.connected ? t("topbar.live") : t("topbar.offline")}
+                  <StatusGlyph
+                    state={sse.connected ? "live" : "not-started"}
+                    size={16}
+                    decorative
+                  />
+                  {sse.latestBlock !== null ? (
+                    <span className="hidden xl:inline truncate text-ink font-medium" data-ui-number="true">
+                      {t("topbar.snapshotAt")} #{formatInteger(sse.latestBlock, locale)}
+                      {sse.latestChain ? ` · ${sse.latestChain}` : ""}
                     </span>
-                  </div>
+                  ) : (
+                    <span className="hidden xl:inline truncate text-ink-2">{t("app.subtitle")}</span>
+                  )}
+                  <span className="hidden xl:inline text-ink-3" aria-hidden="true">·</span>
+                  <span className="text-ink-2 whitespace-nowrap" data-testid="sse-mode-label">
+                    {sse.connected ? t("topbar.live") : t("topbar.offline")}
+                  </span>
                 </div>
               </div>
 
-              {/* Mobile status indicator on < sm */}
-              <div className="flex sm:hidden items-center gap-1.5 type-caption text-ink-2">
+              <div className="flex md:hidden min-w-0 items-center gap-1.5 type-caption text-ink-2">
                 <StatusGlyph
                   state={sse.connected ? "live" : "not-started"}
                   size={16}
                   decorative
+                  className="shrink-0"
                 />
-                <span>{sse.connected ? t("topbar.live") : t("topbar.offline")}</span>
+                <span className="text-end">{sse.connected ? t("topbar.live") : t("topbar.offline")}</span>
               </div>
 
               {/* Desktop Utility Controls */}
               {renderUtilityControls(false)}
             </div>
-          </header>
-
-          {/* Mobile Drawer Nav (includes Scheme/CVD+/Locale on < sm) */}
-          {mobileNavOpen && (
             <nav
               id="mobile-nav-drawer"
+              ref={navRef}
+              hidden={!mobileNavOpen}
               aria-label={t("nav.primaryLabel")}
-              className="lg:hidden border-b border-rule bg-sheet px-4 py-3"
+              className="workbench-menu lg:hidden absolute inset-x-0 top-full border-b border-rule bg-sheet px-4 py-4"
             >
-              <ul className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
-                {NAV_ITEMS.map((item) => {
-                  const active = pathname === item.href;
-                  return (
-                    <li key={item.href}>
-                      <Link
-                        href={item.href}
-                        aria-current={active ? "page" : undefined}
-                        onClick={() => setMobileNavOpen(false)}
-                        className="firn-nav-link flex items-center gap-2 px-1 py-2 type-body-sm font-medium"
-                      >
-                        <span className="firn-nav-icon shrink-0">{item.icon}</span>
-                        <span className="firn-nav-label truncate">{t(item.labelKey)}</span>
-                      </Link>
-                    </li>
-                  );
-                })}
-              </ul>
-              <div className="sm:hidden">{renderUtilityControls(true)}</div>
+              {renderNavigation(true)}
+              <div className="md:hidden">{renderUtilityControls(true)}</div>
             </nav>
-          )}
+          </header>
 
-          {/* Body: Desktop NavRail + Dune Micro-Dot Editorial Main Stage */}
           <div className="flex flex-1 min-w-0">
-            <aside className="hidden lg:flex lg:w-56 shrink-0 flex-col justify-between border-e border-rule bg-sheet px-3.5 py-5">
-              <nav aria-label={t("nav.primaryLabel")}>
-                <ul className="space-y-1">
-                  {NAV_ITEMS.map((item) => {
-                    const active = pathname === item.href;
-                    return (
-                      <li key={item.href}>
-                        <Link
-                          href={item.href}
-                          data-slot="sidebar-row"
-                          aria-current={active ? "page" : undefined}
-                          className="firn-nav-link flex items-center gap-2.5 px-2 py-2.5 type-body-sm font-medium"
-                        >
-                          <span className="firn-nav-icon icon shrink-0">{item.icon}</span>
-                          <span className="firn-nav-label label truncate">{t(item.labelKey)}</span>
-                        </Link>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </nav>
+            <aside className="workbench-sidebar hidden lg:flex lg:w-52 shrink-0 flex-col justify-between gap-5 border-e border-rule bg-sheet px-3.5 py-5">
+              <nav aria-label={t("nav.primaryLabel")}>{renderNavigation(false)}</nav>
 
               <div className="border-t border-rule pt-4 px-1 space-y-1.5">
                 <div className="flex items-center gap-1.5 type-caption font-medium text-ink">
@@ -355,7 +397,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
             <main
               id="main-content"
               data-app-ready="true"
-              className="firn-paper-dots flex-1 min-w-0 px-4 py-6 sm:px-8 lg:px-10 lg:py-8"
+              className="workbench-canvas flex-1 min-w-0 px-4 py-6 sm:px-8 lg:px-9 lg:py-7"
             >
               <div className="mx-auto w-full max-w-7xl min-w-0">{children}</div>
             </main>

@@ -10,6 +10,7 @@ import {
   normalizeAnalyzeResponse,
   normalizeLatestReviewResponse,
   normalizePortfolioResponse,
+  type HistoryResponse,
 } from "@/lib/api/adapters";
 import {
   MAX_UINT64,
@@ -22,7 +23,6 @@ import type {
   CostBasisMethod,
   DataSourceKind,
   HclDiagnosticItem,
-  HistoricalAnalyticsPayload,
   LatestReviewPayload,
   PortfolioData,
   ProtocolModuleEntry,
@@ -935,20 +935,36 @@ function normalizeChainSlug(chainLabel: string): "mainnet" | "base" | "optimism"
   return "base";
 }
 
-function dateToUnixSecs(isoDate: string, fallback: number): number {
-  const parsed = Date.parse(`${isoDate}T00:00:00Z`);
-  return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : fallback;
+/** Convert a calendar date into an inclusive UTC endpoint without accepting rolled-over dates. */
+export function historyDateUnix(isoDate: string, endpoint: "start" | "end"): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return null;
+  const midnight = Date.parse(`${isoDate}T00:00:00Z`);
+  if (!Number.isFinite(midnight) || midnight < 0) return null;
+  if (new Date(midnight).toISOString().slice(0, 10) !== isoDate) return null;
+  return midnight / 1000 + (endpoint === "end" ? 86_399 : 0);
 }
 
-export async function analyzeWalletHistory(params: {
+export interface HistoryQuery {
   readonly address: string;
   readonly chain: string;
   readonly fromDate: string;
   readonly toDate: string;
   readonly costBasisMethod: CostBasisMethod;
-}): Promise<ApiResult<HistoricalAnalyticsPayload>> {
-  const fromUnix = dateToUnixSecs(params.fromDate, 1788220800);
-  const toUnix = Math.max(fromUnix + 86400, dateToUnixSecs(params.toDate, 1795824000));
+}
+
+export async function analyzeWalletHistory(params: HistoryQuery): Promise<ApiResult<HistoryResponse>> {
+  const fromUnix = historyDateUnix(params.fromDate, "start");
+  const toUnix = historyDateUnix(params.toDate, "end");
+  if (fromUnix === null || toUnix === null || fromUnix > toUnix) {
+    return {
+      ok: false,
+      offline: false,
+      status: 400,
+      code: "HPM-INVALID-ANALYZE-WINDOW",
+      title: "Invalid historical analytics window",
+      detail: "Enter valid UTC calendar dates in chronological order.",
+    };
+  }
   // 1:1 wire mapping (`fifo` | `weighted_average` | `specific_id`) — never relabel methods.
   const apiCostBasis: CostBasisMethod = params.costBasisMethod;
 

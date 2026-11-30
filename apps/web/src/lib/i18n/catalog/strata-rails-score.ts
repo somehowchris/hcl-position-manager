@@ -10,6 +10,7 @@ export const STRATA_RAILS_SCORE_EN = {
   "strata.collapseShort": "Collapse to roots",
   "strata.expandRow": "Expand",
   "strata.collapseRow": "Collapse",
+  "strata.inspectSelected": "Inspect selected layer",
   "strata.debt": "Debt",
   "strata.minHealth": "Min",
   "strata.zeroDoubleCounted": "0 double-counted",
@@ -41,6 +42,13 @@ export const STRATA_RAILS_SCORE_EN = {
 
   // Rail Map (/rails)
   "rails.modeLabel": "Rail Map display mode",
+  "rails.schedule": "Schedule",
+  "rails.returnSchedule": "Return to plan schedule",
+  "rails.previousStep": "Previous step",
+  "rails.nextStep": "Next step",
+  "rails.detailLink": "Inspect step details",
+  "rails.backToStep": "Back to selected step",
+  "rails.stepKeys": "Use arrow keys to move between steps. Home and End jump to the first and last step.",
   "rails.canvasAria":
     "Execution DAG canvas. Arrow keys pan, plus and minus zoom, 0 resets to 100%.",
   "rails.panLeft": "Pan canvas left",
@@ -123,8 +131,8 @@ export const STRATA_RAILS_SCORE_EN = {
   "score.planDone": "Flow DAG planned",
   "score.waves": "waves",
   "score.bundles": "atomic bundles",
-  "score.simPassed": "Local REVM certification passed",
-  "score.simBlocked": "Local REVM simulation blocked or reverted — inspect the Review Desk.",
+  "score.simPassed": "Local REVM simulation passed",
+  "score.simBlocked": "Local REVM simulation blocked or reverted.",
   "score.gas": "gas",
   "score.inserted": "Inserted SHA‑256 module",
   "score.modulesCount": "modules",
@@ -153,7 +161,7 @@ export const STRATA_RAILS_SCORE_EN = {
   "score.focusLead": "Step",
   "score.focusFound": "referenced from the Review Desk — highlighted on line",
   "score.focusReviewingLead": "Reviewing step",
-  "score.focusReviewingTail": "— paste or load your strategy score to edit.",
+  "score.focusReviewingTail": "— paste the matching strategy to locate this step.",
   "score.focusDismiss": "Dismiss",
   "score.editorFile": "Strategy source",
 } as const;
@@ -165,6 +173,7 @@ export const STRATA_RAILS_SCORE_DE: Record<keyof typeof STRATA_RAILS_SCORE_EN, s
   "strata.collapseShort": "Nur Wurzeln",
   "strata.expandRow": "Aufklappen",
   "strata.collapseRow": "Zuklappen",
+  "strata.inspectSelected": "Gewählte Ebene prüfen",
   "strata.debt": "Schuld",
   "strata.minHealth": "Min.",
   "strata.zeroDoubleCounted": "0 doppelt gezählt",
@@ -197,6 +206,13 @@ export const STRATA_RAILS_SCORE_DE: Record<keyof typeof STRATA_RAILS_SCORE_EN, s
 
   // Rail Map (/rails)
   "rails.modeLabel": "Anzeigemodus des Ausführungsgraphen",
+  "rails.schedule": "Zeitplan",
+  "rails.returnSchedule": "Zurück zum Zeitplan des Plans",
+  "rails.previousStep": "Vorheriger Schritt",
+  "rails.nextStep": "Nächster Schritt",
+  "rails.detailLink": "Schrittdetails ansehen",
+  "rails.backToStep": "Zurück zum gewählten Schritt",
+  "rails.stepKeys": "Mit den Pfeiltasten zwischen Schritten wechseln. Pos1 und Ende springen zum ersten und letzten Schritt.",
   "rails.canvasAria":
     "Ausführungsgraph. Pfeiltasten verschieben, Plus und Minus zoomen, 0 setzt auf 100% zurück.",
   "rails.panLeft": "Graph nach links verschieben",
@@ -280,8 +296,8 @@ export const STRATA_RAILS_SCORE_DE: Record<keyof typeof STRATA_RAILS_SCORE_EN, s
   "score.planDone": "Ablauf-DAG geplant",
   "score.waves": "Wellen",
   "score.bundles": "atomare Bündel",
-  "score.simPassed": "Lokale REVM-Zertifizierung bestanden",
-  "score.simBlocked": "Lokale REVM-Simulation blockiert oder zurückgerollt — Prüfpult prüfen.",
+  "score.simPassed": "Lokale REVM-Simulation bestanden",
+  "score.simBlocked": "Lokale REVM-Simulation blockiert oder zurückgerollt.",
   "score.gas": "Gas",
   "score.inserted": "SHA‑256-Modul eingefügt",
   "score.modulesCount": "Module",
@@ -310,7 +326,7 @@ export const STRATA_RAILS_SCORE_DE: Record<keyof typeof STRATA_RAILS_SCORE_EN, s
   "score.focusLead": "Schritt",
   "score.focusFound": "aus dem Prüfpult referenziert — markiert in Zeile",
   "score.focusReviewingLead": "Prüfung von Schritt",
-  "score.focusReviewingTail": "— fügen Sie Ihre Strategie ein oder laden Sie sie, um sie zu bearbeiten.",
+  "score.focusReviewingTail": "— fügen Sie die passende Strategie ein, um den Schritt zu finden.",
   "score.focusDismiss": "Ausblenden",
   "score.editorFile": "Strategie-Quelltext",
 };

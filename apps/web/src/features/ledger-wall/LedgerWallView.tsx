@@ -14,8 +14,8 @@
  *   virtualized body `role="rowgroup"` (`@tanstack/react-virtual`).
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import {
@@ -42,6 +42,7 @@ import {
 import { humanizeIdentifier } from "@/lib/format/evm";
 import type { MessageKey } from "@/lib/i18n/messages";
 import { usePlotWidth } from "@/lib/usePlotWidth";
+import "./ledger-wall.css";
 
 type SortKey = "markBase" | "exitBase" | "gapBps" | "accruedYieldBps" | "label";
 type RiskBand = FleetPositionRow["riskBand"];
@@ -54,6 +55,7 @@ const SEVERITY_RANK: Record<RiskBand, number> = {
   elevated: 1,
   caution: 2,
   nominal: 3,
+  unassessed: 4,
 };
 
 const BAND_KEYS: Record<RiskBand, MessageKey> = {
@@ -61,6 +63,7 @@ const BAND_KEYS: Record<RiskBand, MessageKey> = {
   caution: "fleet.band.caution",
   elevated: "fleet.band.elevated",
   critical: "fleet.band.critical",
+  unassessed: "fleet.band.unassessed",
 };
 
 const REASON_KEYS: Record<string, MessageKey> = {
@@ -101,7 +104,7 @@ function matchesCommandQuery(row: FleetPositionRow, rawQuery: string): boolean {
       const isPct = rawThreshold.endsWith("%");
       const num = parseFloat(rawThreshold.replace("%", ""));
       const bpsThreshold = Number.isFinite(num) ? (isPct ? num * 100 : num) : 0;
-      if (row.gapBps <= bpsThreshold) return false;
+      if (row.gapBps === null || row.gapBps <= bpsThreshold) return false;
     } else if (tok.startsWith("risk:")) {
       const target = tok.slice("risk:".length);
       if (row.riskBand !== target) return false;
@@ -195,8 +198,9 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
   const [riskFilter, setRiskFilter] = useState("all");
   const [sortKey, setSortKey] = useState<SortKey>("exitBase");
   const [sortDir, setSortDir] = useState<"desc" | "asc">("desc");
-  const [activeRowIndex, setActiveRowIndex] = useState(0);
-  const [pendingScrollId, setPendingScrollId] = useState<string | null>(null);
+  const [selectedPositionId, setSelectedPositionId] = useState<string | null>(null);
+  const [pendingFocusId, setPendingFocusId] = useState<string | null>(null);
+  const gridId = useId();
 
   const scrollParentRef = useRef<HTMLDivElement | null>(null);
   const ledgerRef = useRef<HTMLSpanElement | null>(null);
@@ -237,14 +241,14 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
         .sort(
           (a, b) =>
             SEVERITY_RANK[a.riskBand] - SEVERITY_RANK[b.riskBand] ||
-            b.gapBps - a.gapBps ||
-            b.exitBase - a.exitBase,
+            (b.gapBps ?? -1) - (a.gapBps ?? -1) ||
+            (b.exitBase ?? -1) - (a.exitBase ?? -1),
         ),
     [allRows],
   );
   const queuePreview = allExceptions.slice(0, 4);
   const exceptionCounts = useMemo(() => {
-    const counts: Record<RiskBand, number> = { critical: 0, elevated: 0, caution: 0, nominal: 0 };
+    const counts: Record<RiskBand, number> = { critical: 0, elevated: 0, caution: 0, nominal: 0, unassessed: 0 };
     for (const r of allExceptions) counts[r.riskBand] += 1;
     return counts;
   }, [allExceptions]);
@@ -257,39 +261,52 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
       return matchesCommandQuery(row, search);
     });
     out.sort((a, b) => {
-      const cmp =
-        sortKey === "label"
-          ? a.label.localeCompare(b.label)
-          : (a[sortKey] ?? -Infinity) - (b[sortKey] ?? -Infinity);
+      const aValue = a[sortKey];
+      const bValue = b[sortKey];
+      if (aValue == null || bValue == null) {
+        return Number(aValue == null) - Number(bValue == null);
+      }
+      const cmp = typeof aValue === "string" && typeof bValue === "string"
+        ? aValue.localeCompare(bValue, locale === "de-CH" ? "de-CH" : "en-US")
+        : Number(aValue) - Number(bValue);
       return sortDir === "desc" ? -cmp : cmp;
     });
     return out;
-  }, [allRows, chainFilter, protocolFilter, riskFilter, search, sortKey, sortDir]);
+  }, [allRows, chainFilter, locale, protocolFilter, riskFilter, search, sortKey, sortDir]);
 
-  const totals = useMemo(() => {
-    let mark = 0;
-    let exit = 0;
-    let minHf: number | null = null;
-    for (const r of allRows) {
-      mark += r.markBase;
-      exit += r.exitBase;
-      if (r.healthFactorBps !== null) {
-        minHf = minHf === null ? r.healthFactorBps : Math.min(minHf, r.healthFactorBps);
-      }
-    }
-    const gapBps = mark > 0 ? ((mark - exit) / mark) * 10000 : 0;
-    return { mark, exit, gapBps, minHf };
-  }, [allRows]);
-
+  const minHf = useMemo(() => allRows.reduce<number | null>((min, row) => {
+    if (row.healthFactorBps === null) return min;
+    return min === null ? row.healthFactorBps : Math.min(min, row.healthFactorBps);
+  }, null), [allRows]);
+  // A filter can temporarily hide the chosen ID. The visible grid starts at its first row and
+  // restores the remembered position when it is shown again, until the operator picks another.
+  const selectedIndex = filteredRows.findIndex((row) => row.positionId === selectedPositionId);
+  const activeRowIndex = selectedIndex < 0 && filteredRows.length > 0 ? 0 : selectedIndex;
+  const activeRow = filteredRows[activeRowIndex];
+  const rowId = (positionId: string) => `${gridId}-${encodeURIComponent(positionId)}`;
   const rowVirtualizer = useVirtualizer({
     count: filteredRows.length,
     getScrollElement: () => scrollParentRef.current,
-    estimateSize: () => 44,
-    scrollPaddingStart: 40,
+    getItemKey: (index) => filteredRows[index]?.positionId ?? index,
+    estimateSize: () => typeof window !== "undefined" && window.matchMedia("(min-width: 80rem)").matches
+      ? 44 : 134,
+    rangeExtractor: (range) => {
+      const indexes = defaultRangeExtractor(range);
+      if (activeRowIndex < 0 || indexes.includes(activeRowIndex)) return indexes;
+      return [...indexes, activeRowIndex].sort((a, b) => a - b);
+    },
+    scrollPaddingStart: 42,
     overscan: 10,
   });
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const activeRowMounted = virtualRows.some((row) => row.index === activeRowIndex);
+
+  useEffect(() => {
+    if (activeRowIndex >= 0) rowVirtualizer.scrollToIndex(activeRowIndex, { align: "auto" });
+  }, [activeRowIndex, filteredRows, rowVirtualizer]);
 
   const handleSort = (key: SortKey) => {
+    if (selectedPositionId === null && activeRow) setSelectedPositionId(activeRow.positionId);
     if (sortKey === key) {
       setSortDir((prev) => (prev === "desc" ? "asc" : "desc"));
     } else {
@@ -299,18 +316,20 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
   };
 
   const handleTableKeyDown = (ev: React.KeyboardEvent<HTMLDivElement>) => {
-    if (filteredRows.length === 0) return;
-    if (ev.key === "ArrowDown") {
-      ev.preventDefault();
-      const next = Math.min(filteredRows.length - 1, activeRowIndex + 1);
-      setActiveRowIndex(next);
-      rowVirtualizer.scrollToIndex(next);
-    } else if (ev.key === "ArrowUp") {
-      ev.preventDefault();
-      const prev = Math.max(0, activeRowIndex - 1);
-      setActiveRowIndex(prev);
-      rowVirtualizer.scrollToIndex(prev);
+    if (ev.target !== ev.currentTarget || activeRowIndex < 0) return;
+    let index = activeRowIndex;
+    switch (ev.key) {
+      case "ArrowDown": index = Math.min(filteredRows.length - 1, index + 1); break;
+      case "ArrowUp": index = Math.max(0, index - 1); break;
+      case "Home": index = 0; break;
+      case "End": index = filteredRows.length - 1; break;
+      default: return;
     }
+    const row = filteredRows[index];
+    if (!row) return;
+    ev.preventDefault();
+    setSelectedPositionId(row.positionId);
+    rowVirtualizer.scrollToIndex(index, { align: "auto" });
   };
 
   const applyExceptionFilter = () => {
@@ -318,35 +337,33 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     setChainFilter("all");
     setProtocolFilter("all");
     setRiskFilter("all");
-    setActiveRowIndex(0);
     ledgerRef.current?.scrollIntoView({ block: "start" });
   };
 
-  const focusQueuePosition = (positionId: string) => {
-    const existingIdx = filteredRows.findIndex((r) => r.positionId === positionId);
-    if (existingIdx >= 0) {
-      setActiveRowIndex(existingIdx);
-      rowVirtualizer.scrollToIndex(existingIdx, { align: "center" });
-      ledgerRef.current?.scrollIntoView({ block: "nearest" });
-      return;
+  const locatePosition = (positionId: string) => {
+    if (!filteredRows.some((row) => row.positionId === positionId)) {
+      setSearch("");
+      setChainFilter("all");
+      setProtocolFilter("all");
+      setRiskFilter("all");
     }
-    setSearch("");
-    setChainFilter("all");
-    setProtocolFilter("all");
-    setRiskFilter("all");
-    setPendingScrollId(positionId);
+    setSelectedPositionId(positionId);
+    setPendingFocusId(positionId);
   };
 
   useEffect(() => {
-    if (!pendingScrollId) return;
-    const idx = filteredRows.findIndex((r) => r.positionId === pendingScrollId);
-    if (idx >= 0) {
-      setActiveRowIndex(idx);
-      rowVirtualizer.scrollToIndex(idx, { align: "center" });
-      ledgerRef.current?.scrollIntoView({ block: "nearest" });
+    if (!pendingFocusId) return;
+    if (!allRows.some((row) => row.positionId === pendingFocusId)) {
+      setPendingFocusId(null);
+      return;
     }
-    setPendingScrollId(null);
-  }, [pendingScrollId, filteredRows, rowVirtualizer]);
+    if (activeRow?.positionId !== pendingFocusId || !activeRowMounted) return;
+    const grid = scrollParentRef.current;
+    rowVirtualizer.scrollToIndex(activeRowIndex, { align: "center" });
+    grid?.scrollIntoView({ block: "start" });
+    grid?.focus({ preventScroll: true });
+    setPendingFocusId(null);
+  }, [activeRow, activeRowIndex, activeRowMounted, allRows, pendingFocusId, rowVirtualizer]);
 
   const reasonText = (code: string): string => {
     const key = REASON_KEYS[code];
@@ -361,7 +378,9 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     const padR = 16;
     const top = 34;
     const base = 148;
-    const plotted = allRows.filter((r) => r.exitBase > 0);
+    const plotted = allRows.filter((row): row is FleetPositionRow & { exitBase: number; gapBps: number } =>
+      row.exitBase !== null && row.exitBase > 0 && row.gapBps !== null,
+    );
     const unplotted = allRows.length - plotted.length;
     const sizes = plotted.map((r) => r.exitBase);
     const minSize = sizes.length > 0 ? Math.min(...sizes) : 1_000;
@@ -402,6 +421,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
       caution: 0,
       elevated: 0,
       critical: 0,
+      unassessed: 0,
     };
     for (const r of plotted) bandCounts[r.riskBand] += 1;
     const visibleBands = (["nominal", "caution", "elevated", "critical"] as const).filter(
@@ -479,7 +499,11 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     );
   }
 
-  const compact = (n: number) => formatDecimalString(n.toFixed(2), { locale, compact: true });
+  const { valuation } = result.data;
+  const compact = (amount: string) => formatDecimalString(amount, { locale, compact: true });
+  const gapDetail = valuation.markBase !== null && valuation.exitBase !== null
+    ? `${formatDecimalString((Number(valuation.exitBase) - Number(valuation.markBase)).toFixed(0), { locale, signed: true })} ${baseCurrency}`
+    : t("fleet.fig.gapUnassessed");
   const exceptionTotal = allExceptions.length;
   const isExceptionFilter = search.trim().toLowerCase() === EXCEPTION_TOKEN;
 
@@ -495,7 +519,9 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
         ? "bg-ember-wash text-ember-ink"
         : band === "caution"
           ? "bg-saffron-wash text-saffron-ink"
-          : "bg-lagoon-wash text-lagoon-ink";
+          : band === "unassessed"
+            ? "bg-well text-ink-2"
+            : "bg-lagoon-wash text-lagoon-ink";
 
   const bandInkClass = (band: RiskBand) =>
     band === "critical"
@@ -522,26 +548,26 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
             id: "realizable",
             label: t("fleet.fig.realizable"),
             value: (
-              <Amount value={totals.exit.toFixed(2)} denom={baseCurrency} compact className="type-figure" />
+              <Amount value={valuation.exitBase} denom={baseCurrency} compact className="type-figure" />
             ),
-            detail: `${t("fleet.fig.mark")}: ${compact(totals.mark)} ${baseCurrency}`,
+            detail: `${t("fleet.fig.mark")}: ${valuation.markBase === null ? t("fin.unpriced") : `${compact(valuation.markBase)} ${baseCurrency}`}`,
             testId: "fleet-fig-realizable",
           },
           {
             id: "gap",
             label: t("fleet.fig.gap"),
-            value: formatBps(totals.gapBps, locale, { decimals: 1 }),
-            detail: `${formatDecimalString((totals.exit - totals.mark).toFixed(0), { locale, signed: true })} ${baseCurrency}`,
+            value: valuation.gapBps === null ? "—" : formatBps(valuation.gapBps, locale, { decimals: 1 }),
+            detail: gapDetail,
           },
           {
             id: "min-health",
             label: t("fleet.fig.minHealth"),
             value:
-              totals.minHf !== null
-                ? formatDecimalString((totals.minHf / 10000).toFixed(2), { locale })
+              minHf !== null
+                ? formatDecimalString((minHf / 10000).toFixed(2), { locale })
                 : "—",
             detail:
-              totals.minHf !== null ? t("fleet.fig.minHealthDetail") : t("fleet.fig.minHealthNone"),
+              minHf !== null ? t("fleet.fig.minHealthDetail") : t("fleet.fig.minHealthNone"),
           },
           {
             id: "exceptions",
@@ -559,10 +585,16 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                 : null,
             ]
               .filter(Boolean)
-              .join(" · ") || t("fleet.band.nominal"),
+              .join(" · ") || t("fleet.fig.noExceptions"),
           },
         ]}
       />
+      {valuation.unvaluedCount > 0 && (
+        <p className="flex items-start gap-2 type-body-sm text-ink-2" data-testid="fleet-unvalued">
+          <StatusGlyph state="incomplete" size={16} decorative />
+          <span>{t("fleet.fig.unvalued")} · {formatInteger(valuation.unvaluedCount, locale)}</span>
+        </p>
+      )}
 
       <div className="grid grid-cols-1 gap-x-8 gap-y-5 xl:grid-cols-12 items-start">
         {/* Exception queue: full count, top 4 compact rows, band label at full ink contrast beside glyph */}
@@ -609,7 +641,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                         </span>
                         <button
                           type="button"
-                          onClick={() => focusQueuePosition(item.positionId)}
+                          onClick={() => locatePosition(item.positionId)}
                           className="type-body-sm font-medium text-ink hover:underline text-start truncate min-w-0"
                         >
                           {item.label}
@@ -622,13 +654,14 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                     </div>
                     <div className="text-end shrink-0">
                       <Amount
-                        value={item.exitBase.toFixed(0)}
+                        value={item.exitBase?.toFixed(0) ?? null}
+                        outcome={item.unwindOutcome}
                         denom={baseCurrency}
                         decimals={0}
                         className="type-caption font-medium"
                       />
                       <div className="type-caption text-ink-2" data-ui-number="true">
-                        {formatBps(item.gapBps, locale, { decimals: 0 })}
+                        {item.gapBps === null ? "—" : formatBps(item.gapBps, locale, { decimals: 0 })}
                       </div>
                     </div>
                   </li>
@@ -641,159 +674,167 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
         {/* Gap Map: fitted x-domain, outliers labeled by position name, zero-count legend bands hidden */}
         <EditorialSheet as="section" aria-label={t("fleet.gapMap.aria")} className="xl:col-span-7 min-w-0 pt-4">
           <figure ref={plot.ref} className="m-0">
-            <svg
-              viewBox={`0 0 ${gapMap.W} 184`}
-              className="viz-stage viz-series-stage w-full h-auto block"
-              role="group"
-              aria-label={t("fleet.gapMap.aria")}
-            >
-              {/* Y grid, 100 bps guide and 250 bps mandate cap */}
-              {gapMap.yTicks.map((tick) => (
-                <g key={`y-${tick}`}>
-                  <line
-                    x1={gapMap.padL}
-                    y1={gapMap.yFor(tick)}
-                    x2={gapMap.W - gapMap.padR}
-                    y2={gapMap.yFor(tick)}
-                    stroke={tick === RISK_THRESHOLDS.spreadCapBps ? "var(--saffron-ink)" : "var(--rule)"}
-                    strokeDasharray={tick === 0 ? undefined : tick === RISK_THRESHOLDS.spreadCapBps ? "4 3" : "3 3"}
-                  />
+            {gapMap.plottedCount === 0 ? (
+              <p data-testid="fleet-plot-empty" className="viz-stage px-4 py-8 type-body-sm text-ink-2">
+                {t("fleet.gapMap.empty")}
+              </p>
+            ) : (
+              <>
+                <svg
+                  viewBox={`0 0 ${gapMap.W} 184`}
+                  className="viz-stage viz-series-stage w-full h-auto block"
+                  role="group"
+                  aria-label={t("fleet.gapMap.aria")}
+                >
+                  {/* Y grid, 100 bps guide and 250 bps mandate cap */}
+                  {gapMap.yTicks.map((tick) => (
+                    <g key={`y-${tick}`}>
+                      <line
+                        x1={gapMap.padL}
+                        y1={gapMap.yFor(tick)}
+                        x2={gapMap.W - gapMap.padR}
+                        y2={gapMap.yFor(tick)}
+                        stroke={tick === RISK_THRESHOLDS.spreadCapBps ? "var(--saffron-ink)" : "var(--rule)"}
+                        strokeDasharray={tick === 0 ? undefined : tick === RISK_THRESHOLDS.spreadCapBps ? "4 3" : "3 3"}
+                      />
+                      <text
+                        x={gapMap.padL - 8}
+                        y={gapMap.yFor(tick) + 4}
+                        textAnchor="end"
+                        fill="var(--ink-3)"
+                        fontSize="11"
+                        fontFamily="var(--font-mono)"
+                      >
+                        {tick}
+                      </text>
+                    </g>
+                  ))}
                   <text
-                    x={gapMap.padL - 8}
-                    y={gapMap.yFor(tick) + 4}
-                    textAnchor="end"
-                    fill="var(--ink-3)"
+                    x={gapMap.padL + 6}
+                    y={gapMap.yFor(RISK_THRESHOLDS.spreadCapBps) - 5}
+                    textAnchor="start"
+                    fill="var(--saffron-ink)"
+                    stroke="var(--canvas)"
+                    strokeWidth="4"
+                    strokeLinejoin="round"
+                    paintOrder="stroke"
                     fontSize="11"
                     fontFamily="var(--font-mono)"
                   >
-                    {tick}
+                    {t("fleet.gapMap.cap")}
                   </text>
-                </g>
-              ))}
-              <text
-                x={gapMap.padL + 6}
-                y={gapMap.yFor(RISK_THRESHOLDS.spreadCapBps) - 5}
-                textAnchor="start"
-                fill="var(--saffron-ink)"
-                stroke="var(--canvas)"
-                strokeWidth="4"
-                strokeLinejoin="round"
-                paintOrder="stroke"
-                fontSize="11"
-                fontFamily="var(--font-mono)"
-              >
-                {t("fleet.gapMap.cap")}
-              </text>
 
-              {/* Axes */}
-              <line x1={gapMap.padL} y1={gapMap.base} x2={gapMap.W - gapMap.padR} y2={gapMap.base} stroke="var(--line-control)" />
-              <line x1={gapMap.padL} y1={gapMap.top} x2={gapMap.padL} y2={gapMap.base} stroke="var(--line-control)" />
+                  {/* Axes */}
+                  <line x1={gapMap.padL} y1={gapMap.base} x2={gapMap.W - gapMap.padR} y2={gapMap.base} stroke="var(--line-control)" />
+                  <line x1={gapMap.padL} y1={gapMap.top} x2={gapMap.padL} y2={gapMap.base} stroke="var(--line-control)" />
 
-              {/* Data-fitted log x ticks */}
-              {gapMap.xTicks.map((val) => {
-                const tx = gapMap.xFor(val);
-                return (
-                  <g key={`x-${val}`}>
-                    <line x1={tx} y1={gapMap.base} x2={tx} y2={gapMap.base + 5} stroke="var(--line-control)" />
-                    <text x={tx} y={gapMap.base + 17} textAnchor="middle" fill="var(--ink-3)" fontSize="11" fontFamily="var(--font-mono)">
-                      {formatSizeTick(val)}
-                    </text>
+                  {/* Data-fitted log x ticks */}
+                  {gapMap.xTicks.map((val) => {
+                    const tx = gapMap.xFor(val);
+                    return (
+                      <g key={`x-${val}`}>
+                        <line x1={tx} y1={gapMap.base} x2={tx} y2={gapMap.base + 5} stroke="var(--line-control)" />
+                        <text x={tx} y={gapMap.base + 17} textAnchor="middle" fill="var(--ink-3)" fontSize="11" fontFamily="var(--font-mono)">
+                          {formatSizeTick(val)}
+                        </text>
+                      </g>
+                    );
+                  })}
+                  <text x={(gapMap.W + gapMap.padL) / 2} y="180" textAnchor="middle" fill="var(--ink-3)" fontSize="11">
+                    {`${t("fleet.gapMap.axisX")} (${baseCurrency}, ${t("fleet.gapMap.logScale")}) · ${t("fleet.gapMap.axisY")}`}
+                  </text>
+
+                  {/* Every position — nominal first so severe marks draw on top */}
+                  <g opacity="0.65">
+                    {gapMap.ordered
+                      .filter((pt) => !gapMap.outlierIds.has(pt.positionId))
+                      .map((pt) => (
+                        <BandMark
+                          key={pt.positionId}
+                          band={pt.riskBand}
+                          cx={gapMap.xFor(pt.exitBase)}
+                          cy={gapMap.yFor(pt.gapBps)}
+                        />
+                      ))}
                   </g>
-                );
-              })}
-              <text x={(gapMap.W + gapMap.padL) / 2} y="180" textAnchor="middle" fill="var(--ink-3)" fontSize="11">
-                {`${t("fleet.gapMap.axisX")} (${baseCurrency}, ${t("fleet.gapMap.logScale")}) · ${t("fleet.gapMap.axisY")}`}
-              </text>
 
-              {/* Every position — nominal first so severe marks draw on top */}
-              <g opacity="0.65">
-                {gapMap.ordered
-                  .filter((pt) => !gapMap.outlierIds.has(pt.positionId))
-                  .map((pt) => (
-                    <BandMark
-                      key={pt.positionId}
-                      band={pt.riskBand}
-                      cx={gapMap.xFor(pt.exitBase)}
-                      cy={gapMap.yFor(pt.gapBps)}
-                    />
+                  {/* Outliers at full strength with position name anchored at mark */}
+                  {gapMap.labels.map((o) => {
+                    const fullLabel = `${o.row.label} · ${formatBps(o.row.gapBps, locale, { decimals: 0 })}`;
+                    const labelLimit = Math.floor((o.anchor === "end" ? o.lx - 6 : gapMap.W - o.lx - 6) / 6.5);
+                    const visibleLabel = fullLabel.length <= labelLimit
+                      ? fullLabel
+                      : `${fullLabel.slice(0, Math.max(1, labelLimit - 1))}…`;
+                    return (
+                      <g
+                        key={`out-${o.row.positionId}`}
+                        className="viz-scatter-outlier"
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`${o.row.label} · ${t("fleet.gapMap.locate")}`}
+                        onClick={() => locatePosition(o.row.positionId)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            locatePosition(o.row.positionId);
+                          }
+                        }}
+                      >
+                        <title>{fullLabel}</title>
+                        <circle className="viz-scatter-halo" cx={o.cx} cy={o.cy} r="10" fill="transparent" />
+                        <BandMark band={o.row.riskBand} cx={o.cx} cy={o.cy} />
+                        <line
+                          x1={o.cx}
+                          y1={o.below ? o.cy + 6 : o.cy - 6}
+                          x2={o.cx}
+                          y2={o.below ? o.ly - 10 : o.ly + 3}
+                          stroke="var(--ink-2)"
+                          strokeWidth="1"
+                        />
+                        <text
+                          x={o.lx}
+                          y={o.ly}
+                          textAnchor={o.anchor}
+                          fill="var(--ink)"
+                          stroke="var(--canvas)"
+                          strokeWidth="4"
+                          strokeLinejoin="round"
+                          paintOrder="stroke"
+                          fontSize="11"
+                          fontWeight="500"
+                        >
+                          {visibleLabel}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </svg>
+
+                {/* Shape legend: only non-zero risk bands shown with counts */}
+                <ul
+                  data-testid="fleet-gapmap-legend"
+                  className="mt-1.5 flex flex-wrap items-center gap-x-5 gap-y-1 type-caption text-ink-2"
+                >
+                  {gapMap.visibleBands.map((band) => (
+                    <li key={band} className="inline-flex items-center gap-1.5">
+                      <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                        <BandMark band={band} cx={6} cy={6.5} />
+                      </svg>
+                      <span data-ui-number="true">
+                        {t(BAND_KEYS[band])} ({formatInteger(gapMap.bandCounts[band], locale)})
+                      </span>
+                    </li>
                   ))}
-              </g>
-
-              {/* Outliers at full strength with position name anchored at mark */}
-              {gapMap.labels.map((o) => {
-                const fullLabel = `${o.row.label} · ${formatBps(o.row.gapBps, locale, { decimals: 0 })}`;
-                const labelLimit = Math.floor((o.anchor === "end" ? o.lx - 6 : gapMap.W - o.lx - 6) / 6.5);
-                const visibleLabel = fullLabel.length <= labelLimit
-                  ? fullLabel
-                  : `${fullLabel.slice(0, Math.max(1, labelLimit - 1))}…`;
-                return (
-                  <g
-                    key={`out-${o.row.positionId}`}
-                    className="viz-scatter-outlier"
-                    role="button"
-                    tabIndex={0}
-                    aria-label={`${o.row.label} · ${t("fleet.gapMap.locate")}`}
-                    onClick={() => focusQueuePosition(o.row.positionId)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" || event.key === " ") {
-                        event.preventDefault();
-                        focusQueuePosition(o.row.positionId);
-                      }
-                    }}
-                  >
-                    <title>{fullLabel}</title>
-                    <circle className="viz-scatter-halo" cx={o.cx} cy={o.cy} r="10" fill="transparent" />
-                    <BandMark band={o.row.riskBand} cx={o.cx} cy={o.cy} />
-                    <line
-                      x1={o.cx}
-                      y1={o.below ? o.cy + 6 : o.cy - 6}
-                      x2={o.cx}
-                      y2={o.below ? o.ly - 10 : o.ly + 3}
-                      stroke="var(--ink-2)"
-                      strokeWidth="1"
-                    />
-                    <text
-                      x={o.lx}
-                      y={o.ly}
-                      textAnchor={o.anchor}
-                      fill="var(--ink)"
-                      stroke="var(--canvas)"
-                      strokeWidth="4"
-                      strokeLinejoin="round"
-                      paintOrder="stroke"
-                      fontSize="11"
-                      fontWeight="500"
-                    >
-                      {visibleLabel}
-                    </text>
-                  </g>
-                );
-              })}
-            </svg>
-
-            {/* Shape legend: only non-zero risk bands shown with counts */}
-            <ul
-              data-testid="fleet-gapmap-legend"
-              className="mt-1.5 flex flex-wrap items-center gap-x-5 gap-y-1 type-caption text-ink-2"
-            >
-              {gapMap.visibleBands.map((band) => (
-                <li key={band} className="inline-flex items-center gap-1.5">
-                  <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
-                    <BandMark band={band} cx={6} cy={6.5} />
-                  </svg>
-                  <span data-ui-number="true">
-                    {t(BAND_KEYS[band])} ({formatInteger(gapMap.bandCounts[band], locale)})
-                  </span>
-                </li>
-              ))}
-            </ul>
+                </ul>
+              </>
+            )}
 
             <MuseumLabel
               className="mt-1.5"
-              finding={`${formatInteger(gapMap.plottedCount, locale)} ${t("fleet.gapMap.plotted")}`}
+              finding={`${t("fleet.gapMap.plotted")} · ${formatInteger(gapMap.plottedCount, locale)}`}
               detail={
                 gapMap.unplotted > 0
-                  ? `${t("fleet.gapMap.detail")} ${formatInteger(gapMap.unplotted, locale)} ${t("fleet.gapMap.unplotted")}`
+                  ? `${t("fleet.gapMap.detail")} ${t("fleet.gapMap.unplotted")} · ${formatInteger(gapMap.unplotted, locale)}`
                   : t("fleet.gapMap.detail")
               }
             />
@@ -817,10 +858,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
               data-testid="fleet-search-input"
               type="search"
               value={search}
-              onChange={(ev) => {
-                setSearch(ev.target.value);
-                setActiveRowIndex(0);
-              }}
+              onChange={(ev) => setSearch(ev.target.value)}
               placeholder={t("fleet.searchPlaceholder2")}
               className="w-full rounded-full border border-line-control bg-sheet px-4 py-1.5 type-body-sm text-ink placeholder:text-ink-3 min-h-9"
             />
@@ -870,7 +908,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
             <option value="all">
               {t("fleet.riskFilter")}: {t("fleet.allOption")}
             </option>
-            {(["critical", "elevated", "caution", "nominal"] as const).map((band) => (
+            {(["critical", "elevated", "caution", "nominal", "unassessed"] as const).map((band) => (
               <option key={band} value={band}>
                 {t(BAND_KEYS[band])}
               </option>
@@ -900,51 +938,77 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
           </div>
         )}
 
-        {/* Single accessible role="grid" owning sticky header + virtualized body role="rowgroup" */}
+        <div className="flex flex-wrap items-center gap-3 xl:hidden">
+          <label className="inline-flex flex-wrap items-center gap-2 type-caption text-ink-2">
+            {t("fleet.sortBy")}
+            <select
+              value={sortKey}
+              onChange={(event) => handleSort(event.target.value as SortKey)}
+              className="rounded-full border border-line-control bg-sheet px-3 py-1.5 text-ink min-h-9"
+            >
+              <option value="label">{t("fleet.col.position")}</option>
+              <option value="markBase">{t("fleet.col.mark")}</option>
+              <option value="exitBase">{t("fleet.col.exit")}</option>
+              <option value="gapBps">{t("fleet.col.gap")}</option>
+              <option value="accruedYieldBps">{t("fleet.col.yield")}</option>
+            </select>
+          </label>
+          <button
+            type="button"
+            aria-pressed={sortDir === "asc"}
+            className="firn-ghost-btn type-caption min-h-9"
+            onClick={() => handleSort(sortKey)}
+          >
+            {t("fleet.sortAsc")}
+          </button>
+        </div>
+
+        {/* The selected row stays mounted as the grid's virtual focus target. */}
         <div
           ref={scrollParentRef}
           tabIndex={0}
           role="grid"
           aria-label={t("fleet.gridLabel")}
           aria-rowcount={filteredRows.length + 1}
+          aria-colcount={7}
+          aria-activedescendant={activeRowMounted && activeRow ? rowId(activeRow.positionId) : undefined}
           data-testid="fleet-virtual-list"
           onKeyDown={handleTableKeyDown}
-          style={{ height: "max(24rem, calc(100dvh - 18rem))" }}
-          className="overflow-auto border-y border-rule focus-visible:outline-signal-ink"
+          className="portfolio-ledger overflow-auto scroll-mt-16 border-y border-rule focus-visible:outline-signal-ink"
+          style={{ height: "max(24rem, calc(100dvh - 18rem))", "--ledger-columns": GRID_TEMPLATE } as React.CSSProperties}
         >
-          <div role="rowgroup" className="sticky top-0 z-10 min-w-240 border-b border-rule bg-paper">
+          <div role="rowgroup" className="portfolio-ledger-head sticky top-0 z-10 border-b border-rule bg-paper">
             <div
               role="row"
               aria-rowindex={1}
-              className="grid items-center px-4 py-2.5 type-th"
-              style={{ gridTemplateColumns: GRID_TEMPLATE }}
+              className="portfolio-ledger-columns grid items-center px-4 py-2.5 type-th"
             >
-              <div role="columnheader" aria-sort={ariaSort("label")}>
+              <div role="columnheader" aria-label={t("fleet.col.position")} aria-sort={ariaSort("label")}>
                 <button type="button" onClick={() => handleSort("label")} className="hover:text-ink">
                   {t("fleet.col.position")}
                   {sortIndicator("label")}
                 </button>
               </div>
               <div role="columnheader">{t("fleet.col.chainProtocol")}</div>
-              <div role="columnheader" aria-sort={ariaSort("markBase")} className="text-end">
+              <div role="columnheader" aria-label={`${t("fleet.col.mark")} (${baseCurrency})`} aria-sort={ariaSort("markBase")} className="text-end">
                 <button type="button" onClick={() => handleSort("markBase")} className="hover:text-ink">
                   {t("fleet.col.mark")} ({baseCurrency})
                   {sortIndicator("markBase")}
                 </button>
               </div>
-              <div role="columnheader" aria-sort={ariaSort("exitBase")} className="text-end">
+              <div role="columnheader" aria-label={`${t("fleet.col.exit")} (${baseCurrency})`} aria-sort={ariaSort("exitBase")} className="text-end">
                 <button type="button" onClick={() => handleSort("exitBase")} className="hover:text-ink">
                   {t("fleet.col.exit")}
                   {sortIndicator("exitBase")}
                 </button>
               </div>
-              <div role="columnheader" aria-sort={ariaSort("gapBps")} className="text-end">
+              <div role="columnheader" aria-label={t("fleet.col.gap")} aria-sort={ariaSort("gapBps")} className="text-end">
                 <button type="button" onClick={() => handleSort("gapBps")} className="hover:text-ink">
                   {t("fleet.col.gap")}
                   {sortIndicator("gapBps")}
                 </button>
               </div>
-              <div role="columnheader" aria-sort={ariaSort("accruedYieldBps")} className="text-end">
+              <div role="columnheader" aria-label={t("fleet.col.yield")} aria-sort={ariaSort("accruedYieldBps")} className="text-end">
                 <button
                   type="button"
                   title={t("fleet.col.yieldHint")}
@@ -964,59 +1028,67 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
           <div
             role="rowgroup"
             style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: "relative" }}
-            className="min-w-240"
+            className="min-w-0"
           >
-            {rowVirtualizer.getVirtualItems().map((vRow) => {
+            {virtualRows.map((vRow) => {
               const row = filteredRows[vRow.index];
               if (!row) return null;
               const isActive = vRow.index === activeRowIndex;
               return (
                 <div
                   key={row.positionId}
+                  id={rowId(row.positionId)}
+                  ref={rowVirtualizer.measureElement}
+                  data-index={vRow.index}
                   role="row"
                   aria-rowindex={vRow.index + 2}
                   aria-selected={isActive}
-                  onClick={() => setActiveRowIndex(vRow.index)}
+                  onClick={() => {
+                    setSelectedPositionId(row.positionId);
+                    scrollParentRef.current?.focus({ preventScroll: true });
+                  }}
                   style={{
                     position: "absolute",
                     top: 0,
                     left: 0,
                     width: "100%",
-                    height: `${vRow.size}px`,
                     transform: `translateY(${vRow.start}px)`,
-                    gridTemplateColumns: GRID_TEMPLATE,
                   }}
-                  className={`grid items-center border-b border-rule px-4 type-body-sm cursor-pointer transition-colors transition-quick ${
+                  className={`portfolio-ledger-columns portfolio-ledger-row grid items-center border-b border-rule px-4 type-body-sm cursor-pointer transition-colors transition-quick ${
                     isActive ? "bg-signal-wash" : "hover:bg-paper/70"
                   }`}
                 >
-                  <div role="gridcell" className="flex items-center gap-2 min-w-0 pe-3">
+                  <div role="gridcell" className="portfolio-ledger-name flex items-center gap-2 min-w-0 pe-3">
                     <StatusGlyph state={row.status} size={16} decorative />
                     <span title={row.label} className="font-medium text-ink truncate">
                       {row.label}
                     </span>
                   </div>
-                  <div role="gridcell" className="flex flex-col min-w-0 pe-3 leading-tight">
-                    <span className="type-caption text-ink-2 whitespace-nowrap">{row.chain}</span>
+                  <div role="gridcell" className="portfolio-ledger-chain flex flex-col min-w-0 pe-3 leading-tight">
+                    <span className="type-caption text-ink-2">{row.chain}</span>
                     <span className="type-caption text-ink-3 whitespace-nowrap">
                       {humanizeIdentifier(row.protocol)}
                     </span>
                   </div>
-                  <div role="gridcell" className="text-end">
-                    <Amount value={row.markBase.toFixed(2)} className="type-body-sm" />
+                  <div role="gridcell" className="portfolio-ledger-value text-end">
+                    <span className="portfolio-ledger-label">{t("fleet.col.mark")} ({baseCurrency})</span>
+                    <Amount value={row.markBase?.toFixed(2) ?? null} outcome={row.markOutcome} className="type-body-sm" />
                   </div>
-                  <div role="gridcell" className="text-end">
-                    <Amount value={row.exitBase.toFixed(2)} className="type-body-sm font-medium" />
+                  <div role="gridcell" className="portfolio-ledger-value text-end">
+                    <span className="portfolio-ledger-label">{t("fleet.col.exit")} ({baseCurrency})</span>
+                    <Amount value={row.exitBase?.toFixed(2) ?? null} outcome={row.unwindOutcome} className="type-body-sm font-medium" />
                   </div>
-                  <div role="gridcell" className="text-end type-caption text-ink-2" data-ui-number="true">
-                    {formatBps(row.gapBps, locale, { decimals: 0 })}
+                  <div role="gridcell" className="portfolio-ledger-value text-end type-caption text-ink-2">
+                    <span className="portfolio-ledger-label">{t("fleet.col.gap")}</span>
+                    <span data-ui-number="true">{row.gapBps === null ? "—" : formatBps(row.gapBps, locale, { decimals: 0 })}</span>
                   </div>
-                  <div role="gridcell" className="text-end type-caption text-ink" data-ui-number="true">
-                    {row.accruedYieldBps !== null && row.accruedYieldBps !== undefined
-                      ? formatPercentFromBps(row.accruedYieldBps, locale)
-                      : "—"}
+                  <div role="gridcell" className="portfolio-ledger-value text-end type-caption text-ink">
+                    <span className="portfolio-ledger-label">{t("fleet.col.yield")}</span>
+                    <span data-ui-number="true">
+                      {row.accruedYieldBps == null ? "—" : formatPercentFromBps(row.accruedYieldBps, locale)}
+                    </span>
                   </div>
-                  <div role="gridcell" className="text-end">
+                  <div role="gridcell" className="portfolio-ledger-risk text-end">
                     <span
                       className={`inline-block rounded-full px-2.5 py-0.5 type-caption font-medium ${bandPillClass(row.riskBand)}`}
                     >

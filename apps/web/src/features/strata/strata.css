@@ -1,0 +1,81 @@
+/* Keep explanatory text readable on the selected fill and retain a non-color selection cue. */
+.portfolio-claims .viz-strata-row[aria-selected="true"] {
+  --ink-3: var(--ink-2);
+}
+
+.portfolio-claims .viz-strata-row[aria-selected="true"] > td:first-child::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  border-inline-start: 3px solid var(--signal-ink);
+  pointer-events: none;
+}
+
+@media (forced-colors: active) {
+  .portfolio-claims .viz-strata-row[aria-selected="true"] > td:first-child::before {
+    border-color: Highlight;
+    forced-color-adjust: none;
+  }
+}
+
+.portfolio-claims-pnl > div {
+  flex-wrap: wrap;
+  row-gap: .25rem;
+}
+
+.portfolio-claims-pnl dt {
+  max-inline-size: 100%;
+}
+
+.portfolio-claims-pnl dd {
+  margin-inline-start: auto;
+}
+
+.portfolio-claims-value-label {
+  display: none;
+}
+
+@media (width < 48rem) {
+  .portfolio-claims-action {
+    min-block-size: 2.25rem;
+  }
+
+  .portfolio-claims,
+  .portfolio-claims thead,
+  .portfolio-claims tbody,
+  .portfolio-claims tfoot {
+    display: block;
+    inline-size: 100%;
+  }
+
+  .portfolio-claims colgroup,
+  .portfolio-claims thead th:not(:first-child),
+  .portfolio-claims td:not(:first-child, .portfolio-claims-valuation) {
+    display: none;
+  }
+
+  .portfolio-claims tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+  }
+
+  .portfolio-claims :is(th, td):first-child {
+    grid-column: 1 / -1;
+  }
+
+  .portfolio-claims .portfolio-claims-valuation {
+    min-inline-size: 0;
+    padding: .2rem .75rem .6rem;
+    text-align: start;
+    overflow-wrap: anywhere;
+  }
+
+  .portfolio-claims-value-label {
+    display: block;
+    font-size: .75rem;
+    line-height: 1.35;
+    color: var(--ink-2);
+  }
+}
