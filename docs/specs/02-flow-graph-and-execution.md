@@ -26,7 +26,7 @@ HPM treats a portfolio of **one to hundreds of DeFi positions** across multiple 
 
 | # | Step | Crate | Entry point (§5) | Output |
 |---|---|---|---|---|
-| 1 | Compile | `hpm-hcl` | `compile_any` → `CompiledFile::V2(CompiledStrategy)` | `DesiredState`, `ProviderLibrary`, mandate |
+| 1 | Compile | `hpm-hcl` | `compile_any` → `CompiledFile::V2(CompiledStrategy)` | `DesiredState`, `ProviderLibrary`, the plan mandate (one per strategy) |
 | 2 | Load records | `hpm-runtime::state` | `StateStore::snapshot` | `StateSnapshot` |
 | 3 | Pin headers | `hpm-runtime::observe` | `pin_headers` | `BTreeMap<Chain, BlockRef>` |
 | 4 | Observe | `hpm-hcl::observe` (plan) + `hpm-runtime::observe` (I/O) | `HpmRuntime::observe` drives `ObservationSession` | `ObservedState` |
@@ -164,7 +164,7 @@ Per-attribute rules (`attr.rs`, pure; tolerance math in `hpm_kernel::policy_math
 - Exact: inequality → `Update(attr)`.
 - Term: `CustomDrift.blocked` → `Blocked(E6103, reason)`; `due` → `Update(attr)`.
 - `role = policy` attributes are skipped; the policy owns them.
-- An attribute observed `Unavailable` blocks only its own transitions: `Blocked(E6101)` for `CodePin` (a named pool whose code differs from its pin), else `Blocked(E6001)`; the resource's other attributes are diffed as usual.
+- An attribute observed `Unavailable` blocks its own transitions, `Blocked(E6101)` for `CodePin` (a named pool whose code differs from its pin), else `Blocked(E6001)`, and every action whose `followed_by` names it, such as an `aero.stake` `update "term"` or a policy `increase` (whose bucket then carries with the same code); the resource's other attributes are diffed as usual (design revision 5.1).
 
 **Inventory.** Funding comes from inventory, not raw idle balance. Inventory is keyed by chain, account and asset: `free = observed − reserved − held − earmarked`, computed per key with checked math (`Free::Available`, `Free::Overcommitted { deficit }` or `Free::Unavailable`; one bad key never fails the whole inventory). `reserved` is the account's declared `reserves` and `gas_reserve` (defaults: Base `0.002` ETH, Ethereum `0.02` ETH). Holds are `InFlight` (a transaction not yet included at or below the observed block) and `ActiveRun` (the spend ceilings of an approved run's executables without a pending record, keyed by run id). `earmarked` is the remaining amount of `Unsettled` and `Spendable` earmarks. An overcommitted key blocks only the intents that need it (`E6105`), and an unavailable one only those intents (`E6001`).
 

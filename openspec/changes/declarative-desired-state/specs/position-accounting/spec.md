@@ -40,6 +40,17 @@ Moving proceeds from one managed position into another, such as compounding into
 - **WHEN** a stake is increased with AERO bought from its earmarked proceeds
 - **THEN** the reward basis moves into the stake position
 
+### Requirement: Transfers keep lot lineage
+Every acquisition SHALL get a sequence number, and every lot and every slice a transfer moves SHALL keep its acquisition's sequence, time and original quantity. A position SHALL relieve its lots by acquisition time, then sequence, and SHALL hold one lot per acquisition: a slice that returns to a position still holding the rest of its lot SHALL rejoin it. A transfer that changes the asset SHALL open a new acquisition of the destination asset and SHALL realise no PnL.
+
+#### Scenario: Round trip under FIFO
+- **WHEN** half of a lot moves from one managed position to another and back
+- **THEN** the half rejoins its lot, which keeps its acquisition time and place in the relief order, and no later relief changes
+
+#### Scenario: Vault deposit changes the asset
+- **WHEN** earmarked revenue with 10 USDC of basis is deposited for 9.5 vault shares
+- **THEN** the vault position gets one new share lot of 9.5 shares with 10 USDC of basis, acquired at the deposit, and no PnL is realised
+
 ### Requirement: Price movement is never earnings
 Distribution legs SHALL act on realised proceeds measured from receipts. Price movement of a held position MUST NOT be treated as revenue, and yield that accrues inside a position SHALL NOT be distributed in this change (`basis = "accrued"` is reserved).
 

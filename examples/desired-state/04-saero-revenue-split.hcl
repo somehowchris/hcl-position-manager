@@ -55,6 +55,8 @@ asset "usdc" {
   symbol   = "USDC"
 }
 
+# The strategy's one risk mandate: the policy below names it, and every plan, swap and approval
+# gate is bounded by it.
 risk_mandate "guard" {
   chains           = ["base"]
   protocols        = ["aero", "makina"]
@@ -72,7 +74,8 @@ risk_mandate "guard" {
 # AERO per gauge, so every change to the staked amount makes it drift.
 #
 # Pools are named by the aero module, which pins each one's address and code, so a typo cannot send
-# power to a lookalike. A pool the module does not name can be given by address instead, for example
+# power to a lookalike. If a named pool's code stops matching its pin, the engine neither re-allocates
+# nor increases nor extends that stake until it matches again; its revenue stays earmarked. A pool the module does not name can be given by address instead, for example
 # `{ pool = "0x…", share = bps(500) }`; it has no code pin and, like every pool, is accepted only while
 # Aero's registry shows a live gauge for it.
 #
@@ -188,7 +191,7 @@ policy "compound" "revenue" {
 #
 #  1. Observe   Stake amount, term and power; booked versus unbooked power; per-gauge amounts; cooldown
 #               left; claimable fees and incentive programs per gauge; vault gates; pool depth; the
-#               code of every named pool against its pin.
+#               code of every named pool, and of the implementation it clones, against their pins.
 #  2. Claim     One revenue claim per stake, listing every gauge's reward manager and paying the
 #               holder. Revenue arrives as each pool's two tokens (for example USDC and NVDAc) plus
 #               any incentive tokens.

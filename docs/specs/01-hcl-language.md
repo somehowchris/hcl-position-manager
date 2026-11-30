@@ -146,9 +146,11 @@ RiskMandate  ::= "risk_mandate" Label "{"
                    [ "max_price_deviation_bps" "=" BpsExpr ]       (* default = max_slippage_bps *)
                    [ "twap_window_secs"        "=" Int ]           (* default 1800 *)
                    { OutflowCap }
-                 "}"                                                (* allow_raw_calldata is E1202 in v2 *)
+                 "}"                                                (* allow_raw_calldata is E1202 in v2; exactly one per strategy, E5050 *)
 OutflowCap   ::= "outflow_cap" "{" "recipient" "=" RecipientRef  "asset" "=" AssetRef
                                    "amount" "=" QuantityExpr  "period_secs" "=" Int "}"
+                                                                    (* an ERC-20 asset (native: E1212); one per (recipient, asset),
+                                                                       E2001; period_secs >= 1, E5049 *)
 
 Position     ::= "position" Label "{"
                    "type"  "=" ResourceTypeRef                     (* <module alias>.<resource> *)
@@ -201,7 +203,9 @@ WeightEntry     ::= "{" Ident "=" ( ObjectRef | AddressLit ) "," "share" "=" Bps
 - `workspace.account` is the default holder of every position. `owner`, `default_backend` and `async_strategy` are `E1202`.
 - `account`: `kind = "eoa"` is a holder that is also operator and submitter. `kind = "safe"` is a Safe holder whose owners operate it and whose transactions `submitter` sends; owners, threshold, guard, modules, singleton and nonce are observed at the pinned block and committed in the approval, never declared. `chains` restricts the account (default: every chain a position names). `reserves` and `gas_reserve` feed the inventory (§5.3.3). `address` is accepted lowercase (new in schema 2.0.0; schema 1.x rejects it) or EIP-55; a wrong mixed-case checksum is `E3013` with the existing machine-applicable fix-it. An account whose observed code is an EIP-7702 delegation to an unpinned delegate is refused at plan time (`E7107`, DD-37).
 - **One holder per strategy** (DD-41): every position resolves to the same account (`E1208` otherwise); a Safe holder's positions all sit on one chain (`E2109`). A Safe's `submitter` account holds no position.
+- **One risk mandate per strategy** (DD-50): a strategy declares exactly one `risk_mandate` block (`E5050` for none or a second, with a related span at each block), the *plan mandate*. Every policy, named or inline, names it (any other label is `E2002`), and routing, lowering, simulation, recipient admission, the outflow-cap check and every gate take it.
 - `recipient` names an external address. It is only usable as a `distribute` destination and only if listed in the policy's mandate `recipients` (`E5031`) with at least one `outflow_cap` (`E5035`). Its `address` must be EIP-55 checksummed; a lowercase or wrong-case address is `E3013` (DD-44).
+- `outflow_cap` (DD-27, as `MandateV2::new` checks it): at most one cap per recipient and asset, whatever the period (`E2001`); `period_secs` at least 1 (`E5049`); the asset on the recipient's chain (`E3020`); two recipient names for one (chain, address) in a mandate are `E2001`, because outflows are counted per address. A cap on a native asset is `E1212`: no ERC-20 `Transfer` log records a native payment, and no pinned native-transfer history is specified, so native payouts are reserved.
 - `position`:
   - `type` resolves through the module alias map to a provider `resource` (`E2100`). `chain` must be in the resource's `chains` (`E2107`) and in the account's `chains` (`E2109`).
   - The allowed attributes are exactly the resource schema's (`E1205` unknown, `E1206` missing required). Each value is type-checked against its `AttrSpec` and stored as an `AttrValue`.
@@ -215,8 +219,8 @@ WeightEntry     ::= "{" Ident "=" ( ObjectRef | AddressLit ) "," "share" "=" Bps
   - No `distribute` block means one leg `{ share = bps(10000), to = "source" }`.
   - Leg shares are `> 0` and sum to exactly `10000` (`E5030`). Destinations are distinct across legs (`E5037`).
   - `to = "source"`, or `unmatched = "source"` on a by-origin leg: each proceed goes back to the source that earned it; every source must declare `increase` and `absorbs` (`E5033`). Unmatched revenue returned this way forms a per-source bucket even when no leg is `"source"` (§5.4.2).
-  - `to = position.x` or a set: each destination must declare `increase` and `absorbs` and lie on every source's chain (`E5033`). For a set, `weights` defaults to `"equal"`. `"by_origin"` requires a set (`E5034`). Explicit weights must name members of the set (`E5044`) and sum to `10000` (`E5040`).
-  - `to = recipient.r`: an exact transfer of the leg's bucket, after converting to `as` if given; the recipient's `chain` must be every source's chain (`E5033`).
+  - `to = position.x` or a set: each destination must declare `increase` and `absorbs` and lie on every source's chain (`E5033`). For a set, `weights` defaults to `"equal"`. `"by_origin"` requires a set whose members each absorb one asset (`E5034`): a member whose resource absorbs a pair (`funding = clmm_pair`, such as `aero.cl_position`) is refused, because by-origin matching compares one absorbed asset with an origin's tokens (revision 5.1). Explicit weights must name members of the set (`E5044`) and sum to `10000` (`E5040`).
+  - `to = recipient.r`: an exact transfer of the leg's bucket, after converting to `as` if given; the recipient's `chain` must be every source's chain (`E5033`). A native `as` is `E1212` (as a native cap, DD-27). Without `as`, a proceed in the native asset (WETH fees arrive as ETH, §9.4) has no cap, so its bucket carries every round (DD-27); `as` is the remedy.
   - `to = "hold"`: requires `as` (`E5036`); the bucket is converted to `as` and released from the earmark into free inventory.
   - `as` must be on the chain of every source (`E5036`).
   - `min` is the minimum bucket value (in its asset or in base currency if a `units()` of the base currency) below which the bucket carries over; default is the economic minimum from the fee-drag rule (§5.6).
@@ -473,7 +477,7 @@ PinExpr      ::= "clone_of(" ContractRef ")" | "attested_by(" ReadRef ")" | "pre
 | Pin | Rule |
 |---|---|
 | `manifest(c)` | address and codehash equal the manifest entry, including proxy rules (`verify_live_contract`). |
-| `clone_of(c)` | the target's code is the 45-byte EIP-1167 clone of `c`'s address, and `c` passes its manifest pin. |
+| `clone_of(c)` | the target's code is the 45-byte EIP-1167 clone of `c`'s address, and `c` passes its manifest pin; both codes are read at the same pinned block (§5.1 step 3). |
 | `attested_by(read.x[k])` | the target equals the address returned by that read of a manifest-pinned contract at the same block, has non-empty code, no EIP-7702 delegation and no metamorphic pattern (E3033/E3034 scanners). Used for per-gauge reward managers, whose codehashes differ per instance. |
 | `precompile("b20")` | code is exactly `0xef` and the address has the B20 prefix (`0xb2…`); the approval commits the Base upgrade active at the block. |
 | `observed()` | the codehash observed at the pinned block is recorded and committed in the executable; on a Safe it becomes a guard `CodehashCheck`. Used for strategy-declared tokens. |
@@ -489,7 +493,7 @@ PinExpr      ::= "clone_of(" ContractRef ")" | "attested_by(" ReadRef ")" | "pre
 | `harvest` | compound policy due | `deadline` |
 | `destroy` | block removed, provider has `destroy` | `observed` (whole balance), `deadline` |
 
-`plan.deadline` is the plan block timestamp plus the approval validity (§7.2). `followed_by` names `update` actions the engine always appends after this action in the same round; duplicates for one resource merge into one, and a time gate on any member defers the whole group.
+`plan.deadline` is the plan block timestamp plus the approval validity (§7.2). `followed_by` names `update` actions the engine always appends after this action in the same round; duplicates for one resource merge into one, and a time gate on any member defers the whole group. The appended update is a dependency of the action (revision 5.1): when an attribute it names is observed `Unavailable` (a named pool's failed pin), the action itself is blocked with that code (§5.4.3), so a stake is never increased or extended while the allocation that would re-apply it is unavailable. A raw pool whose gauge checks fail at resolution (`E6103`) blocks only the allocation, as before.
 
 ### 2.1c Recipe Expression Language
 
@@ -546,8 +550,8 @@ Roots (`E2110` for an unknown root or field):
 | `week_floor` | `(uint t) -> uint` | `hpm_kernel::archetype::week_floor`, week = 604800 |
 | `ve_extension_weeks` | `(uint now, uint deadline, uint max_term_secs) -> uint` | largest week count valid for every inclusion time in `[now, deadline]` (DD-29) |
 | `ve_end_for_weeks` | `(uint t, uint weeks) -> uint` | `week_floor(t + weeks·604800)` |
-| `min_out` | `(uint) -> uint` | floor of `x·(10000 − max_slippage_bps)/10000` with the scoped mandate |
-| `max_in` | `(uint) -> uint` | ceiling of `x·(10000 + max_slippage_bps)/10000` with the scoped mandate (allowance caps, DD-42) |
+| `min_out` | `(uint) -> uint` | floor of `x·(10000 − max_slippage_bps)/10000` with the plan mandate (DD-50) |
+| `max_in` | `(uint) -> uint` | ceiling of `x·(10000 + max_slippage_bps)/10000` with the plan mandate (allowance caps, DD-42) |
 | `native_if` | `(bool, address) -> asset` | the chain's native asset when true, else the ERC-20 |
 | `erc721_minted` | `(contract or deployment) -> uint` | `binds` only: the id of `Transfer(0, self.account, id)` from that emitter; exactly one such log or the receipt is rejected |
 
@@ -601,7 +605,7 @@ An attribute whose resource schema role is `policy` SHALL NOT be written in the 
 - **THEN** compilation fails with `E1204` on the attribute's span.
 
 #### Requirement: `HCL-009` Pinned Dynamic Call Targets
-A provider `read`, `quote`, `call` or `verify` whose namespace is an `interface` SHALL declare `target` and `pin` (`E3102`); the pin SHALL be checked at the pinned block by observation and again in simulation (`E6101`).
+A provider `read`, `quote`, `call` or `verify` whose namespace is an `interface` SHALL declare `target` and `pin` (`E3102`); the pin SHALL be checked at the pinned block by observation and again in simulation (`E6101`). A `clone_of(c)` pin SHALL read the target's and `c`'s code at the same pinned block, and SHALL fail when `c` fails its own manifest pin.
 
 ##### Scenario: Interface call without a pin
 - **GIVEN** a provider read `erc4626::totalAssets()` whose namespace is an `interface`, with `target = read.vault` and no `pin`
@@ -612,6 +616,11 @@ A provider `read`, `quote`, `call` or `verify` whose namespace is an `interface`
 - **GIVEN** a read whose target is pinned with `clone_of(contract.gauge_impl)` and the observed target is not an EIP-1167 clone of that implementation at the pinned block
 - **WHEN** `hpm plan` observes the resource
 - **THEN** the resource is blocked with `E6101` and no executable touches it.
+
+##### Scenario: Clone of an implementation that fails its pin
+- **GIVEN** a read pinned with `clone_of(contract.cl_pool_impl)` whose target is exactly the EIP-1167 clone of that implementation, while the code at `cl_pool_impl` differs from its manifest pin at the pinned block
+- **WHEN** `hpm plan` observes the resource
+- **THEN** the pin fails and the values that depend on the read are unavailable with `E6101`.
 
 ---
 
@@ -1191,7 +1200,7 @@ Diagnostics are pure concrete structs in `hpm-domain` (no `miette` dependency in
 | `E2001`–`E2999` | Resolution & Templates | `E2001` duplicate decl, `E2002` unresolved name, `E2003` dependency/position cycle, `W2005`/`E2006` unbound input, `E2011` module SHA-256 mismatch, `E2012` expansion limit; schema 2.0.0: `E2100`–`E2112` (resource types, module exports, account and recipient refs, `for_each`, namespaces, module version vs manifest, chain availability, recipe roots, bound resource without `discover`, recipe collection bound) |
 | `E3001`–`E3999` | Types, ABI & Contracts | `E3001` invalid ABI JSON, `E3002` unknown function, `E3004` ABI type mismatch, `E3006` non-view in `read`, `E3013` EIP-55 checksum mismatch, `E3020` asset mismatch, `E3023` incompatible receipt standard (ERC-721 vs ERC-20), `E3031` runtime bytecode mismatch, `E3032` proxy/Diamond/Unitroller impl codehash mismatch, `E3033` CREATE2 metamorphic/SELFDESTRUCT bytecode rejected, `E3034` unexpected EIP-7702 delegated EOA; schema 2.0.0: `E3100`–`E3108` (projections, recipe argument and type errors, unpinned dynamic target, events, non-view reads, bound argument paths, ABI not in the manifest, address argument of unproven provenance) |
 | `E4001`–`E4999` | Stage & Effects | `E4002` host math on `Transaction` value, `E4003` `Snapshot` read depends on `Transaction`, `E4005` `Transaction` binding unsupported by backend, `E4020` forbidden effect, `E4021` external quote requires explicit CLI opt-in; schema 2.0.0: `E4100`–`E4103` (recipe stage violations, read cycles) |
-| `E5001`–`E5999` | Risk Mandate & Policy | `E5001` invalid health band, `E5002` borrow forbidden, `E5005` raw calldata disallowed by mandate, `E5010` scam/drain bps breach; schema 2.0.0: `E5030`–`W5048` (distribution legs, recipients, outflow caps, weights, zero-amount shares, a policy no position attaches); `E5020`–`W5027` are reserved by SPEC-12 and only `E5023` is implemented |
+| `E5001`–`E5999` | Risk Mandate & Policy | `E5001` invalid health band, `E5002` borrow forbidden, `E5005` raw calldata disallowed by mandate, `E5010` scam/drain bps breach; schema 2.0.0: `E5030`–`E5050` (distribution legs, recipients, outflow caps, weights, zero-amount shares, a policy no position attaches, zero-length cap periods, one risk mandate per strategy); `E5020`–`W5027` are reserved by SPEC-12 and only `E5023` is implemented |
 | `E6001`–`E6999` | Offchain Runtime & Routing | `E6001` observation unavailable/stale, `E6002` eRPC timeout, `E6010` convex router infeasible, `E6020` bridge route unavailable; schema 2.0.0: `E6100`–`E6108`, `W6109`–`W6111`, `E6112`, `E6113`, `W6114` (observation consistency, code pins, bound resources, preconditions, import, inventory, outstanding transactions, prices, deferrals, unfed destinations, dust, 128-bit range, NFT operators, released earmarks) |
 | `E7001`–`E7999` | Simulation & Fork Proofs | `E7001` REVM revert, `E7002` `MissingWitness`, `E7003` simulation certificate expired/invalidated, `E7004` base-value drain anomaly; schema 2.0.0: `E7100`–`E7107` (unenforceable bound, unenforced credit, prefix mandate, chain rules or upgrade window, read-back, proceeds, Safe configuration, EIP-7702 delegation) |
 | `E8001`–`E8999` | I/O, CLI & Execution | `E8001` file not found, `E8003` invalid UTF-8, `E8010` async boundary approval rejected/expired, `E8020` nonce lease conflict; schema 2.0.0: `E8100`–`E8109` (approval mismatch, expiry, gate failure, order, fee and gas ceilings, store version, Safe signatures, outstanding Safe nonce, new recipient not accepted, irreversible effect not accepted) |
@@ -1247,7 +1256,7 @@ The codes below are added append-only to `crates/hpm-domain/src/diag.rs`; no exi
 | `E5031` | Recipient is not listed in the risk mandate. |
 | `E5032` | Policy source cannot be harvested. |
 | `E5033` | Destination cannot absorb proceeds. |
-| `E5034` | `by_origin` needs a position set whose resources declare `absorbs`. |
+| `E5034` | `by_origin` needs a position set whose resources each absorb one asset. |
 | `E5035` | Recipient has no outflow cap. |
 | `E5036` | Invalid `as` asset or `hold` without `as`. |
 | `E5037` | Duplicate distribute destination. |
@@ -1259,6 +1268,8 @@ The codes below are added append-only to `crates/hpm-domain/src/diag.rs`; no exi
 | `E5044` | Explicit weight names a position outside the set. |
 | `E5047` | A share rounds to a zero amount. |
 | `W5048` | Compound policy has no sources; it harvests nothing. |
+| `E5049` | An outflow cap's period must be at least one second. |
+| `E5050` | A desired-state strategy must declare exactly one risk mandate. |
 | `E6100` | Observation is not consistent with the pinned block (INV-DS-03). |
 | `E6101` | Code pin failed for a dynamic target. |
 | `E6102` | Bound resource is absent or no longer owned. |
@@ -1293,7 +1304,7 @@ The codes below are added append-only to `crates/hpm-domain/src/diag.rs`; no exi
 | `E8108` | Transfer to a recipient never paid before was not accepted. |
 | `E8109` | Irreversible effect was not accepted. |
 
-SPEC-12's reserved `E5020` to `E5026` and `W5027` keep their meaning; only `E5023` is implemented in this change. Revision 5 changed the summaries of `E3107`, `E5023`, `E5032`, `E5038` and `W6114` and added the warning `W5048` (§1.5): a policy *source* is a position whose `compound` block attaches the policy, `E5038`'s "position in two policies" became "a second `compound` block in one position", `E3107` also covers an attribute value such as a weights key that names an object of another kind, and `W6114` also covers a detached source; no code was removed or renumbered.
+SPEC-12's reserved `E5020` to `E5026` and `W5027` keep their meaning; only `E5023` is implemented in this change. Revision 5 changed the summaries of `E3107`, `E5023`, `E5032`, `E5038` and `W6114` and added the warning `W5048` (§1.5): a policy *source* is a position whose `compound` block attaches the policy, `E5038`'s "position in two policies" became "a second `compound` block in one position", `E3107` also covers an attribute value such as a weights key that names an object of another kind, and `W6114` also covers a detached source; no code was removed or renumbered. Revision 5.1 registers PR-12's `E5049` (a zero-length cap period, as built), adds `E5050` (one risk mandate per strategy, DD-50) and widens `E5034`'s summary to pair targets; again no code was removed or renumbered.
 
 **Compile-time checks of schema 2.0.0** (each runs in `hpm check` without I/O):
 
@@ -1313,6 +1324,12 @@ SPEC-12's reserved `E5020` to `E5026` and `W5027` keep their meaning; only `E502
 | Provider action without `reversibility` | `E1213` |
 | Distribute shares do not sum to 10000, or a zero share | `E5030` |
 | Recipient not listed in the mandate | `E5031` |
+| No `risk_mandate` block, or more than one, in a strategy (DD-50) | `E5050` |
+| Two outflow caps for one recipient and asset; two recipient names for one (chain, address) in a mandate (DD-27) | `E2001` (existing code) |
+| Outflow cap with a zero period | `E5049` |
+| Outflow cap asset off the recipient's chain | `E3020` (existing code) |
+| Outflow cap on a native asset; a recipient leg whose `as` is native (DD-27) | `E1212` (existing code) |
+| `by_origin` on a single position, or over a set with a member that absorbs no asset or a pair (`funding = clmm_pair`) | `E5034` |
 | Weights do not sum to 10000 | `E5040` |
 | More weight entries than the schema's `max_items` (20 for `aero.stake`) | `E5041` |
 | Duplicate weight key (the same pool twice) | `E5042` |
@@ -1329,7 +1346,7 @@ SPEC-12's reserved `E5020` to `E5026` and `W5027` keep their meaning; only `E502
 | Policy that no position attaches | `W5048` (warning) |
 | Module version differs from the manifest | `E2106` |
 
-**Messages** (revision 5). `E5038` names its case: `policy = "revenue"` gets a machine-applicable fix-it to `policy.revenue`; both forms: "a `compound` block takes `policy = policy.<label>` or a policy body, not both"; neither: "a `compound` block needs `policy = policy.<label>` or a policy body"; a second block: a related span at the first; a bad version: "`version` must be SemVer". A policy label that is not an identifier: "policy label must match `[A-Za-z_][A-Za-z0-9_]*` so `policy.<label>` can name it". `each` inside `compound`: "`each` is not in scope inside `compound`: one block gives one policy for all instances". A revision-4 `scope` block (`E1001`) has the help "a policy lists no sources; add `compound { policy = policy.<label> }` to each position". A wrong-kind key (`E3107`) names the expected kind: "`allocation` key must be an `aero.pool` object or an address; `makina.machine.ynvdac` is a `machine`".
+**Messages** (revision 5). `E5038` names its case: `policy = "revenue"` gets a machine-applicable fix-it to `policy.revenue`; both forms: "a `compound` block takes `policy = policy.<label>` or a policy body, not both"; neither: "a `compound` block needs `policy = policy.<label>` or a policy body"; a second block: a related span at the first; a bad version: "`version` must be SemVer". A policy label that is not an identifier: "policy label must match `[A-Za-z_][A-Za-z0-9_]*` so `policy.<label>` can name it". `each` inside `compound`: "`each` is not in scope inside `compound`: one block gives one policy for all instances". A revision-4 `scope` block (`E1001`) has the help "a policy lists no sources; add `compound { policy = policy.<label> }` to each position". A wrong-kind key (`E3107`) names the expected kind: "`allocation` key must be an `aero.pool` object or an address; `makina.machine.ynvdac` is a `machine`". *(Revision 5.1.)* `E5050` says "a strategy declares exactly one `risk_mandate`; every policy names it", with a related span at every block it found, or "no `risk_mandate` declared"; `E1212` on a cap or `as` says "native payouts are reserved: no pinned native-transfer history"; `E5034` on a pair member names it: "`by_origin` member `position.lp` absorbs a pair; by-origin matching needs one asset per member".
 
 **Not compile-time:** "the pool has no gauge" needs a pinned read (`targetToGauge(pool) == 0`), so it is a plan-time precondition failure (`E6103`, reason names the pool) that blocks that position's allocation; `hpm check` does no I/O. A share that rounds to zero amount is also plan-time (`E5047`).
 

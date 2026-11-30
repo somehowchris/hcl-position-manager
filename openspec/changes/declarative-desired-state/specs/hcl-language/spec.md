@@ -165,6 +165,28 @@ A `recipient` block SHALL name one external address on one chain and SHALL be us
 - **WHEN** a mandate sets only `chains`, `protocols`, `max_slippage_bps = bps(50)` and `max_drain_bps = bps(50)`
 - **THEN** it compiles with no recipients, a price-deviation limit of 50 bps and a TWAP window of 1800 seconds
 
+### Requirement: One risk mandate per strategy
+A schema 2.0.0 strategy MUST declare exactly one `risk_mandate` block (`E5050` for none or a second, with a related span at each block). Every policy, named or inline, SHALL name it, and the plan SHALL use it for routing, lowering, simulation, recipient admission, outflow caps and every gate.
+
+#### Scenario: Two mandates
+- **WHEN** a strategy declares `risk_mandate "guard"` and `risk_mandate "strict"`, and each of two policies names one of them
+- **THEN** compilation fails with `E5050`, with a related span at each mandate
+
+### Requirement: Outflow caps
+A mandate SHALL cap a recipient at most once per asset, whatever the period (`E2001`), over a `period_secs` of at least one second (`E5049`), in an asset on the recipient's chain (`E3020`), and SHALL list one chain and address under at most one recipient name (`E2001`). An outflow cap on a native asset, and a recipient leg whose `as` is native, MUST fail with `E1212`: native payouts are reserved until a pinned native-transfer history is specified.
+
+#### Scenario: Two caps for one recipient and asset
+- **WHEN** a mandate caps `recipient.savings` at 1,000 USDC per day and again at 5,000 USDC per week
+- **THEN** compilation fails with `E2001` at the second cap
+
+#### Scenario: Zero-length period
+- **WHEN** an outflow cap declares `period_secs = 0`
+- **THEN** compilation fails with `E5049`
+
+#### Scenario: Native payout
+- **WHEN** a mandate caps `recipient.savings` in the chain's native asset, or a recipient leg declares a native `as`
+- **THEN** compilation fails with `E1212`, because native payouts are reserved
+
 ### Requirement: Compound policy grammar
 `policy "compound" "<name>"` SHALL require `version`, `risk_mandate` and one `trigger` block (`E1003` if one is missing) with `mode = "threshold_optimal"`, optional `max_fee_drag_bps` (default `bps(500)`) and `min_interval_secs` (default 0), and SHALL accept zero or more `distribute` blocks. Other policy kinds, other trigger modes and `basis = "accrued"` MUST fail with `E1212`.
 
@@ -283,6 +305,13 @@ Every source (for `"source"` or `unmatched = "source"`), the position, or every 
 - **WHEN** a leg declares `to = position.stake_nvda` and `weights = "by_origin"`
 - **THEN** compilation fails with `E5034`
 
+### Requirement: By origin needs single-asset members
+Every member of a `by_origin` set MUST absorb one asset: a member whose resource absorbs a pair (`funding = clmm_pair`) MUST fail with `E5034`, because by-origin matching compares one absorbed asset with an origin pool's tokens.
+
+#### Scenario: By origin over pair-absorbing members
+- **WHEN** a leg declares `to = position.lps` with `weights = "by_origin"` and the set's members are `aero.cl_position`s, which absorb a token pair
+- **THEN** compilation fails with `E5034` naming the member
+
 #### Scenario: Hold without a target asset
 - **WHEN** a leg declares `to = "hold"` without `as`
 - **THEN** compilation fails with `E5036`
@@ -385,7 +414,7 @@ From DS-4, `compound_apy_bps`, `optimal_compound_cadence` and `plan_compound_swe
 - **THEN** compilation fails with `E2002` naming the unknown builtin
 
 ### Requirement: New diagnostics are registered append-only
-The diagnostic codes this change introduces (`E1200`–`E1212`, `E2100`–`E2111`, `E3100`–`E3108`, `E4100`–`E4103`, `E5030`–`W5048`, `E6100`–`W6114`, `E7100`–`E7107`, `E8100`–`E8109`) SHALL be appended to the diagnostic registry without renumbering existing codes, and SHALL appear in the generated diagnostics schema.
+The diagnostic codes this change introduces (`E1200`–`E1212`, `E2100`–`E2111`, `E3100`–`E3108`, `E4100`–`E4103`, `E5030`–`E5050`, `E6100`–`W6114`, `E7100`–`E7107`, `E8100`–`E8109`) SHALL be appended to the diagnostic registry without renumbering existing codes, and SHALL appear in the generated diagnostics schema.
 
 #### Scenario: Generated diagnostics schema
 - **WHEN** `cargo run --locked -p xtask -- docs check` runs after the codes land
