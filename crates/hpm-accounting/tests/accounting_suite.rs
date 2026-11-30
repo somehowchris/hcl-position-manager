@@ -13,6 +13,7 @@
     reason = "integration test fixture helpers assert setup invariants with expect"
 )]
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,7 @@ use hpm_domain::{
 use hpm_kernel::{CustodyNodeMode, pro_rata_allocate_u128};
 use proptest::collection::vec as vec_of;
 use proptest::prelude::{Just, ProptestConfig, Strategy, any, prop_oneof, proptest};
+use proptest::test_runner::TestRunner;
 
 // Synthetic deterministic test addresses (100% general, zero real wallet addresses).
 const OWNER: Address = address!("0x1111111111111111111111111111111111111111");
@@ -4318,20 +4320,6 @@ proptest! {
         check_booking_order(method, &bookings);
     }
 
-    /// Under `Fifo` and `SpecificId` a round trip through a position holding no slice of the
-    /// acquisitions it moves leaves every position's lots as they were (lot ids aside), also when
-    /// the positions hold other acquisitions and slices that moved before.
-    #[test]
-    fn prop_round_trip_through_a_clear_position_keeps_every_position(
-        specific in any::<bool>(),
-        lots in vec_of((0usize..3, 0u64..3, 1u64..1_000, 0u64..1_000), 1..6),
-        moves in vec_of((0usize..3, 0usize..3, any::<usize>(), 1u64..=10_000), 0..8),
-        trip in (0usize..3, 0usize..3, any::<usize>(), 1u64..=10_000),
-    ) {
-        let method = if specific { CostBasisMethod::SpecificId } else { CostBasisMethod::Fifo };
-        check_round_trip_through_a_clear_position(method, &lots, &moves, trip);
-    }
-
     /// The `PnL` identity check never overflows on a ledger whose bookings fit 256 bits, however
     /// large its terms, and holds exactly when the start NAV of the fresh ledger is zero.
     #[test]
@@ -4353,6 +4341,46 @@ proptest! {
             "a fresh ledger's identity is off by exactly the start NAV"
         );
     }
+}
+
+/// Under `Fifo` and `SpecificId` a round trip through a position holding no slice of the
+/// acquisitions it moves leaves every position's lots as they were (lot ids aside), also when the
+/// positions hold other acquisitions and slices that moved before. A case with nothing to move,
+/// or whose transit position holds a slice of a moved acquisition (or, under `Fifo`, a lot the way
+/// back would relieve first), checks nothing, so the property also requires that at least 64 of
+/// its 512 cases make the trip; about 200 do.
+#[test]
+fn prop_round_trip_through_a_clear_position_keeps_every_position() {
+    let strategy = (
+        any::<bool>(),
+        vec_of((0usize..3, 0u64..3, 1u64..1_000, 0u64..1_000), 1..6),
+        vec_of((0usize..3, 0usize..3, any::<usize>(), 1u64..=10_000), 0..8),
+        (0usize..3, 0usize..3, any::<usize>(), 1u64..=10_000),
+    );
+    let trips = Cell::new(0u32);
+    let mut runner = TestRunner::new(ProptestConfig {
+        cases: 512,
+        source_file: Some(file!()),
+        ..ProptestConfig::default()
+    });
+    runner
+        .run(&strategy, |(specific, lots, moves, trip)| {
+            let method = if specific {
+                CostBasisMethod::SpecificId
+            } else {
+                CostBasisMethod::Fifo
+            };
+            if check_round_trip_through_a_clear_position(method, &lots, &moves, trip) {
+                trips.set(trips.get().saturating_add(1));
+            }
+            Ok(())
+        })
+        .expect("a round trip through a clear position keeps every position");
+    assert!(
+        trips.get() >= 64,
+        "only {} of 512 cases made a round trip through a clear position",
+        trips.get()
+    );
 }
 
 proptest! {
