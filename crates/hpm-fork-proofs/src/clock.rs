@@ -1,27 +1,32 @@
 //! The fork's chain clock (ADR-003 amendment 1, design §11.4).
 //!
-//! This is the only module in the workspace that issues clock RPCs. [`ChainClock`] moves a fork's
+//! This is the only module in the workspace that names a clock RPC. [`ChainClock`] moves a fork's
 //! time forward only (`evm_increaseTime` immediately followed by `evm_mine`) and mines empty
 //! blocks (`evm_mine`). It talks only to the loopback node the harness spawned, through the
-//! harness's raw client, never to eRPC (whose method allowlist rejects `evm_*`) or to a shared or
-//! remote endpoint.
+//! harness's [`crate::NodeLink`] ([`NodeMethod::IncreaseTime`], [`NodeMethod::Mine`]), never to
+//! eRPC (whose method allowlist rejects `evm_*`), to the gateway the harness hands out (which
+//! refuses clock RPCs), or to a shared or remote endpoint.
 //!
 //! Every advance is tied to a named gate and shows it from both sides ([`GateEvidence`]). The
 //! clock observes the gate through a [`GateProbe`] at the head before it moves time and refuses
 //! to move when the gate is not in its "before" state; after the advance it observes the block
-//! the advance mined and checks the "after" state. Each observation is pinned to its block by
-//! hash, and the head must not move while the clock relies on it, on either side. Every move is
-//! logged with the seconds and the block before and after, and a successful advance returns the
-//! full record ([`ClockAdvance`]).
+//! the advance mined and checks the "after" state. A probe gets only reads pinned to that block by
+//! hash ([`BlockReads`]) and returns the hash of the block its reading was made at
+//! ([`GateReading`]; a plan returns its snapshot block hash): a reading of any other block is
+//! refused ([`ClockRefusal::ObservedElsewhere`]), and the head must not move while the clock relies
+//! on it, on either side. Every move is logged with the seconds and the block before and after,
+//! and a successful advance returns the full record ([`ClockAdvance`]).
 //!
-//! Chain writes are serialised per harness: transactions the harness submits,
-//! [`ChainClock::mine`] and the `evm_increaseTime` + `evm_mine` pair of [`ChainClock::advance`]
-//! take turns, so no block can land between the two halves of an advance. From the moment an
-//! advance starts its pair until it has shown its gate after the move, every other harness write
-//! is refused ([`ClockRefusal::AdvanceInProgress`]). An advance that stops in that window (an RPC
-//! failure, a node that mined otherwise, a gate not shown after the move, or a caller that
-//! dropped the future) is abandoned: the harness freezes its node with `SIGSTOP`, so no client of
-//! the node (a runtime's broadcaster included) lands another block, and refuses every later call
+//! Chain writes take turns at the harness's one write gate ([`crate::writes`]): transactions the
+//! harness submits, runtime broadcasts under the harness's write permit, [`ChainClock::mine`] and
+//! the `evm_increaseTime` + `evm_mine` pair of [`ChainClock::advance`], so no block can land
+//! between the two halves of an advance. From the moment an advance starts its pair until it has
+//! shown its gate after the move, every other write is refused
+//! ([`ClockRefusal::AdvanceInProgress`]). An advance that stops in that window (an RPC failure, a
+//! node that mined otherwise, a gate not shown after the move, or a caller that dropped the
+//! future) is abandoned: the harness retires its link (so no client it handed out reaches the
+//! node again), freezes its node with `SIGSTOP` (or kills it when the stop cannot be confirmed),
+//! so no other client of the node lands another block either, and refuses every later call
 //! ([`ClockRefusal::Unconfirmed`]).
 //!
 //! [`ChainTime`] carries the head's time to the broadcasters of the runtimes the harness builds,
@@ -37,6 +42,7 @@ use alloy_primitives::{Address, B256, Bytes, Selector, U256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
 use alloy_sol_types::SolError;
 use hpm_exec::BroadcastClock;
+use hpm_rpc::SnapshotHeader;
 use url::{Host, Url};
 
 use crate::error::ForkProofError;
@@ -400,14 +406,129 @@ impl fmt::Display for GateObservation {
     }
 }
 
+/// What a [`GateProbe`] observed, and the block it observed it at.
+///
+/// The clock accepts a reading only at the block it asked about: a reading of any other block
+/// (an observation of the parent, or a plan computed at another snapshot) is refused
+/// ([`ClockRefusal::ObservedElsewhere`]), even while the head has not moved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GateReading {
+    /// The hash of the block the observation was made at: for a call, the block it was pinned to;
+    /// for a plan, the snapshot block hash `hpm plan` reports.
+    pub block: B256,
+    /// What the gate showed there.
+    pub observation: GateObservation,
+}
+
+impl GateReading {
+    /// `observation`, made at the block with hash `block`.
+    #[must_use]
+    pub const fn new(block: B256, observation: GateObservation) -> Self {
+        Self { block, observation }
+    }
+}
+
+/// Reads pinned to one block, by hash: what a [`GateProbe`] observes a gate with.
+///
+/// The clock hands a probe the reads of the block it asks about (the head before the advance,
+/// then the block the advance mined), and nothing that writes: no clock, no harness. A reading
+/// made through [`Self::call`] carries that block; a probe that plans elsewhere (`hpm plan`
+/// against [`Self::rpc_url`]) returns the snapshot block hash its plan reports, which the clock
+/// checks against this block.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockReads<'h> {
+    harness: &'h EphemeralAnvilHarness,
+    at: BlockStamp,
+}
+
+impl<'h> BlockReads<'h> {
+    /// The reads of block `at` on `harness`'s node.
+    pub(crate) const fn new(harness: &'h EphemeralAnvilHarness, at: BlockStamp) -> Self {
+        Self { harness, at }
+    }
+
+    /// The block these reads are pinned to.
+    #[must_use]
+    pub const fn block(&self) -> BlockStamp {
+        self.at
+    }
+
+    /// The loopback URL a planner reads the fork through (the harness's gateway). A plan made
+    /// there is accepted only for the snapshot block hash it reports.
+    #[must_use]
+    pub const fn rpc_url(&self) -> &'h Url {
+        self.harness.rpc_url()
+    }
+
+    /// The header of this block, fetched by hash (a header with another hash is refused).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError::Rpc`] when the block cannot be read,
+    /// [`ForkProofError::AnvilProcess`] once the node the harness started has exited, and
+    /// [`ClockRefusal::Unconfirmed`] once an advance was abandoned.
+    pub async fn header(&self) -> Result<SnapshotHeader, ForkProofError> {
+        self.harness.chain_writes().require_usable()?;
+        let header = self
+            .harness
+            .erpc()
+            .fetch_block_by_hash(self.harness.chain(), self.at.hash)
+            .await;
+        self.harness.require_own_answer()?;
+        Ok(header?)
+    }
+
+    /// `eth_call`s `probe` at this block, by hash (EIP-1898, canonical only); a revert is an
+    /// observation. The caller and the callee are admitted as proof parties first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError::AccountRefused`] for a dev account as either party,
+    /// [`ForkProofError::NodeRpc`] when the call fails other than by a revert (an unknown block
+    /// included), [`ForkProofError::AnvilProcess`] once the node the harness started has exited,
+    /// and [`ClockRefusal::Unconfirmed`] once an advance was abandoned.
+    pub async fn call(&self, probe: &CallProbe) -> Result<GateReading, ForkProofError> {
+        admit_account(probe.from, ProofRole::Submitter)?;
+        admit_account(probe.to, ProofRole::Recipient)?;
+        self.harness.chain_writes().require_usable()?;
+        let request = TransactionRequest::default()
+            .from(probe.from)
+            .to(probe.to)
+            .value(probe.value)
+            .input(TransactionInput::new(Bytes::clone(&probe.input)));
+        let block = BlockId::Hash(RpcBlockHash::from_hash(self.at.hash, Some(true)));
+        let outcome: Result<Bytes, LinkError> = self
+            .harness
+            .link()
+            .request(NodeMethod::Call, (request, block))
+            .await;
+        self.harness.require_own_answer()?;
+        let observation = match outcome {
+            Ok(_) => GateObservation::Succeeded,
+            Err(LinkError::Rpc {
+                code,
+                message,
+                data,
+                ..
+            }) if is_revert(code, &message) => GateObservation::Reverted {
+                data: data.unwrap_or_default(),
+            },
+            Err(err) => return Err(node_rpc(NodeMethod::Call, err)),
+        };
+        Ok(GateReading::new(self.at.hash, observation))
+    }
+}
+
 /// Observes a gate at one block, without changing the chain.
 ///
 /// [`CallProbe`] covers protocol time gates and deadlines; a scenario driver implements it for
-/// threshold gates by running `hpm plan`.
+/// threshold gates by running `hpm plan` and returning the plan's snapshot block hash.
 pub trait GateProbe {
-    /// Observes the gate at block `at`, the clock's head: the head before the advance, then the
-    /// block the advance mined. A probe that can pin its reads to `at.hash` does so; the clock
-    /// re-reads the head after every observation and refuses the advance when it moved.
+    /// Observes the gate at the block of `reads` (the clock's head: the head before the advance,
+    /// then the block the advance mined), and returns what it saw with the hash of the block it
+    /// saw it at. The clock refuses a reading of any other block, and re-reads the head after
+    /// every observation and refuses the advance when it moved.
     ///
     /// # Errors
     ///
@@ -416,9 +537,8 @@ pub trait GateProbe {
     /// error.
     fn observe(
         &self,
-        clock: &ChainClock<'_>,
-        at: BlockStamp,
-    ) -> impl Future<Output = Result<GateObservation, ForkProofError>> + Send;
+        reads: &BlockReads<'_>,
+    ) -> impl Future<Output = Result<GateReading, ForkProofError>> + Send;
 }
 
 /// Observes a gate by `eth_call`ing the gated call at the observed block, by hash (EIP-1898,
@@ -452,10 +572,9 @@ impl CallProbe {
 impl GateProbe for CallProbe {
     fn observe(
         &self,
-        clock: &ChainClock<'_>,
-        at: BlockStamp,
-    ) -> impl Future<Output = Result<GateObservation, ForkProofError>> + Send {
-        clock.call(self, at)
+        reads: &BlockReads<'_>,
+    ) -> impl Future<Output = Result<GateReading, ForkProofError>> + Send {
+        reads.call(self)
     }
 }
 
@@ -515,6 +634,30 @@ impl fmt::Display for GateMismatch {
             f,
             "gate `{}` not shown {} the advance at {}: expected {}, observed {}",
             self.gate, self.side, self.at, self.expected, self.observed
+        )
+    }
+}
+
+/// A probe returned a reading of another block than the one the clock asked about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ObservedElsewhere {
+    /// The gate.
+    pub gate: &'static str,
+    /// The side of the advance the clock was on.
+    pub side: GateSide,
+    /// The block the clock asked about.
+    pub at: BlockStamp,
+    /// The hash of the block the reading was made at.
+    pub observed_at: B256,
+}
+
+impl fmt::Display for ObservedElsewhere {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "gate `{}`: the {} reading was made at block {}, not at {}",
+            self.gate, self.side, self.observed_at, self.at
         )
     }
 }
@@ -663,6 +806,12 @@ pub enum ClockRefusal {
     /// leaves the clock untouched; after it, the move is already logged.
     #[error("{0}")]
     GateNotShown(Box<GateMismatch>),
+    /// A probe's reading was made at another block than the one the clock asked about (a plan
+    /// computed at another snapshot, a call pinned elsewhere). Before the advance this refusal
+    /// leaves the clock untouched; after it, the move is already logged and the advance is
+    /// abandoned.
+    #[error("{0}")]
+    ObservedElsewhere(Box<ObservedElsewhere>),
     /// The node did not mine exactly the requested blocks.
     #[error("expected the head at block {expected}, the node is at block {found}")]
     BlockCount {
@@ -748,17 +897,19 @@ impl<'h> ChainClock<'h> {
     ) -> Result<ClockAdvance, ForkProofError> {
         check_request(secs, &gate)?;
         let before = self.head().await?;
-        let observed = probe.observe(self, before).await?;
+        let reading = probe
+            .observe(&BlockReads::new(self.harness, before))
+            .await?;
         self.require_head(gate.name, GateSide::Before, before)
             .await?;
         let earliest = earliest_after(gate.name, before, secs)?;
-        let observed_before = require_shown(&gate, GateSide::Before, before, observed)?;
+        let observed_before = require_shown(&gate, GateSide::Before, before, reading)?;
 
         let (pending, after) = self.move_clock(&gate, secs, before, earliest).await?;
 
-        let observed = probe.observe(self, after).await?;
+        let reading = probe.observe(&BlockReads::new(self.harness, after)).await?;
         self.require_head(gate.name, GateSide::After, after).await?;
-        let observed_after = require_shown(&gate, GateSide::After, after, observed)?;
+        let observed_after = require_shown(&gate, GateSide::After, after, reading)?;
         pending.confirm();
         let advance = ClockAdvance {
             gate,
@@ -860,42 +1011,6 @@ impl<'h> ChainClock<'h> {
             .into());
         }
         Ok(after)
-    }
-
-    /// `eth_call`s `probe` at block `at`, by hash; a revert is an observation. The caller and
-    /// the callee are admitted as proof parties first.
-    async fn call(
-        &self,
-        probe: &CallProbe,
-        at: BlockStamp,
-    ) -> Result<GateObservation, ForkProofError> {
-        admit_account(probe.from, ProofRole::Submitter)?;
-        admit_account(probe.to, ProofRole::Recipient)?;
-        self.harness.chain_writes().require_usable()?;
-        let request = TransactionRequest::default()
-            .from(probe.from)
-            .to(probe.to)
-            .value(probe.value)
-            .input(TransactionInput::new(Bytes::clone(&probe.input)));
-        let block = BlockId::Hash(RpcBlockHash::from_hash(at.hash, Some(true)));
-        let outcome: Result<Bytes, LinkError> = self
-            .harness
-            .link()
-            .request(NodeMethod::Call, (request, block))
-            .await;
-        self.harness.require_own_answer()?;
-        match outcome {
-            Ok(_) => Ok(GateObservation::Succeeded),
-            Err(LinkError::Rpc {
-                code,
-                message,
-                data,
-                ..
-            }) if is_revert(code, &message) => Ok(GateObservation::Reverted {
-                data: data.unwrap_or_default(),
-            }),
-            Err(err) => Err(node_rpc(NodeMethod::Call, err)),
-        }
     }
 
     /// `evm_increaseTime(secs)` on the harness's node.
@@ -1004,13 +1119,24 @@ const fn earliest_after(
     }
 }
 
-/// `observed` if it is what `gate` must show on `side`, observed at `at`.
+/// The observation of `reading` if it was made at `at` and is what `gate` must show on `side`.
 fn require_shown(
     gate: &GateEvidence,
     side: GateSide,
     at: BlockStamp,
-    observed: GateObservation,
+    reading: GateReading,
 ) -> Result<GateObservation, ClockRefusal> {
+    if reading.block != at.hash {
+        return Err(ClockRefusal::ObservedElsewhere(Box::new(
+            ObservedElsewhere {
+                gate: gate.name,
+                side,
+                at,
+                observed_at: reading.block,
+            },
+        )));
+    }
+    let observed = reading.observation;
     let expected = gate.direction.expected(side);
     if expected.matches(&observed) {
         Ok(observed)
@@ -1176,14 +1302,17 @@ mod tests {
     impl GateProbe for AccrualPlan {
         fn observe(
             &self,
-            _clock: &ChainClock<'_>,
-            at: BlockStamp,
-        ) -> impl Future<Output = Result<GateObservation, ForkProofError>> + Send {
-            std::future::ready(Ok(GateObservation::Plan(if at.timestamp >= self.due_at {
-                PlanExpectation::Due
-            } else {
-                PlanExpectation::NothingDue
-            })))
+            reads: &BlockReads<'_>,
+        ) -> impl Future<Output = Result<GateReading, ForkProofError>> + Send {
+            let at = reads.block();
+            std::future::ready(Ok(GateReading::new(
+                at.hash,
+                GateObservation::Plan(if at.timestamp >= self.due_at {
+                    PlanExpectation::Due
+                } else {
+                    PlanExpectation::NothingDue
+                }),
+            )))
         }
     }
 
@@ -1339,15 +1468,14 @@ mod tests {
     struct MiningProbe;
 
     impl GateProbe for MiningProbe {
-        async fn observe(
-            &self,
-            clock: &ChainClock<'_>,
-            _at: BlockStamp,
-        ) -> Result<GateObservation, ForkProofError> {
-            clock.harness.create_funded_eoa(U256::from(1_u8)).await?;
-            Ok(GateObservation::Reverted {
-                data: Bytes::copy_from_slice(&CooldownActive::SELECTOR),
-            })
+        async fn observe(&self, reads: &BlockReads<'_>) -> Result<GateReading, ForkProofError> {
+            reads.harness.create_funded_eoa(U256::from(1_u8)).await?;
+            Ok(GateReading::new(
+                reads.block().hash,
+                GateObservation::Reverted {
+                    data: Bytes::copy_from_slice(&CooldownActive::SELECTOR),
+                },
+            ))
         }
     }
 
@@ -1589,15 +1717,16 @@ mod tests {
     impl GateProbe for DecayingPlan {
         fn observe(
             &self,
-            _clock: &ChainClock<'_>,
-            at: BlockStamp,
-        ) -> impl Future<Output = Result<GateObservation, ForkProofError>> + Send {
-            std::future::ready(Ok(GateObservation::Plan(
-                if at.timestamp < self.due_until {
+            reads: &BlockReads<'_>,
+        ) -> impl Future<Output = Result<GateReading, ForkProofError>> + Send {
+            let at = reads.block();
+            std::future::ready(Ok(GateReading::new(
+                at.hash,
+                GateObservation::Plan(if at.timestamp < self.due_until {
                     PlanExpectation::Due
                 } else {
                     PlanExpectation::NothingDue
-                },
+                }),
             )))
         }
     }
@@ -1688,15 +1817,15 @@ mod tests {
     }
 
     impl GateProbe for MovesHeadAfter {
-        async fn observe(
-            &self,
-            _clock: &ChainClock<'_>,
-            _at: BlockStamp,
-        ) -> Result<GateObservation, ForkProofError> {
+        async fn observe(&self, reads: &BlockReads<'_>) -> Result<GateReading, ForkProofError> {
+            let at = reads.block().hash;
             if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Ok(GateObservation::Reverted {
-                    data: Bytes::copy_from_slice(&CooldownActive::SELECTOR),
-                });
+                return Ok(GateReading::new(
+                    at,
+                    GateObservation::Reverted {
+                        data: Bytes::copy_from_slice(&CooldownActive::SELECTOR),
+                    },
+                ));
             }
             let _: serde_json::Value =
                 self.other
@@ -1706,7 +1835,7 @@ mod tests {
                         method: MINE,
                         detail: e.to_string(),
                     })?;
-            Ok(GateObservation::Succeeded)
+            Ok(GateReading::new(at, GateObservation::Succeeded))
         }
     }
 
@@ -1754,19 +1883,19 @@ mod tests {
     }
 
     impl GateProbe for WritesWhileShowingAfter {
-        async fn observe(
-            &self,
-            clock: &ChainClock<'_>,
-            _at: BlockStamp,
-        ) -> Result<GateObservation, ForkProofError> {
+        async fn observe(&self, reads: &BlockReads<'_>) -> Result<GateReading, ForkProofError> {
+            let at = reads.block().hash;
             if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Ok(GateObservation::Reverted {
-                    data: Bytes::copy_from_slice(&CooldownActive::SELECTOR),
-                });
+                return Ok(GateReading::new(
+                    at,
+                    GateObservation::Reverted {
+                        data: Bytes::copy_from_slice(&CooldownActive::SELECTOR),
+                    },
+                ));
             }
-            let write = clock.harness.create_funded_eoa(U256::from(1_u8)).await;
+            let write = reads.harness.create_funded_eoa(U256::from(1_u8)).await;
             *self.write.lock() = Some(write.map(|_| ()));
-            Ok(GateObservation::Succeeded)
+            Ok(GateReading::new(at, GateObservation::Succeeded))
         }
     }
 
@@ -1852,6 +1981,102 @@ mod tests {
         );
     }
 
+    /// Plans like [`AccrualPlan`], but on the chosen sides reports its plan at the snapshot of
+    /// the block's parent: a plan computed at another block while the head stayed where it was.
+    struct ParentSnapshotPlan {
+        start: BlockStamp,
+        stale_before: bool,
+        stale_after: bool,
+    }
+
+    impl GateProbe for ParentSnapshotPlan {
+        async fn observe(&self, reads: &BlockReads<'_>) -> Result<GateReading, ForkProofError> {
+            let header = reads.header().await?;
+            let at = reads.block();
+            assert_eq!(header.block_hash, at.hash, "the header is the block's own");
+            let after = at.number > self.start.number;
+            let stale = if after {
+                self.stale_after
+            } else {
+                self.stale_before
+            };
+            let snapshot = if stale { header.parent_hash } else { at.hash };
+            let due = at.timestamp >= self.start.timestamp.saturating_add(600);
+            Ok(GateReading::new(
+                snapshot,
+                GateObservation::Plan(if due {
+                    PlanExpectation::Due
+                } else {
+                    PlanExpectation::NothingDue
+                }),
+            ))
+        }
+    }
+
+    /// P2-4: a reading made at another block than the one the clock asked about (here a plan at
+    /// the parent's snapshot, while the head did not move) is refused: before the move without
+    /// moving the clock, after it by abandoning the advance.
+    #[tokio::test]
+    async fn chain_clock_refuses_a_reading_of_another_block() {
+        let fx = local_node().await;
+        let clock = ChainClock::new(&fx.harness).unwrap();
+        let head = clock.head().await.unwrap();
+        let parent = fx.harness.latest_header().await.unwrap().parent_hash;
+        let stale_before = ParentSnapshotPlan {
+            start: head,
+            stale_before: true,
+            stale_after: false,
+        };
+
+        let err = clock
+            .advance(600, threshold("stale plan", 600), &stale_before)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                &err,
+                ForkProofError::Clock(ClockRefusal::ObservedElsewhere(elsewhere))
+                    if elsewhere.side == GateSide::Before
+                        && elsewhere.at == head
+                        && elsewhere.observed_at == parent
+            ),
+            "{err}"
+        );
+        assert_eq!(clock.head().await.unwrap(), head, "chain untouched");
+
+        let stale_after = ParentSnapshotPlan {
+            start: head,
+            stale_before: false,
+            stale_after: true,
+        };
+        let err = clock
+            .advance(600, threshold("stale plan", 600), &stale_after)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                &err,
+                ForkProofError::Clock(ClockRefusal::ObservedElsewhere(elsewhere))
+                    if elsewhere.side == GateSide::After
+                        && elsewhere.at.number == head.number.saturating_add(1)
+                        && elsewhere.observed_at == head.hash
+            ),
+            "{err}"
+        );
+        assert!(
+            matches!(
+                clock.head().await,
+                Err(ForkProofError::Clock(ClockRefusal::Unconfirmed {
+                    gate: "stale plan",
+                    secs: 600
+                }))
+            ),
+            "an advance whose after reading is elsewhere is abandoned"
+        );
+    }
+
     /// A call probe reads the block it is given, by hash, not whatever the head is by then.
     #[tokio::test]
     async fn chain_clock_call_probe_observes_the_block_it_is_given() {
@@ -1862,22 +2087,22 @@ mod tests {
 
         let advance = clock.advance(2_000, cooldown(), &probe).await.unwrap();
 
+        let at = |block| BlockReads::new(&fx.harness, block);
+        let reading = probe.observe(&at(shut)).await.unwrap();
         assert!(
-            matches!(
-                probe.observe(&clock, shut).await.unwrap(),
-                GateObservation::Reverted { .. }
-            ),
+            matches!(reading.observation, GateObservation::Reverted { .. })
+                && reading.block == shut.hash,
             "the gate is still shut at {shut}"
         );
         assert_eq!(
-            probe.observe(&clock, advance.after).await.unwrap(),
-            GateObservation::Succeeded
+            probe.observe(&at(advance.after)).await.unwrap(),
+            GateReading::new(advance.after.hash, GateObservation::Succeeded)
         );
         let mut unknown = advance.after;
         unknown.hash = B256::repeat_byte(0x5a);
         assert!(
             matches!(
-                probe.observe(&clock, unknown).await,
+                probe.observe(&at(unknown)).await,
                 Err(ForkProofError::NodeRpc {
                     method: "eth_call",
                     ..
@@ -1956,21 +2181,21 @@ mod tests {
     }
 
     impl GateProbe for YieldingAccrual {
-        async fn observe(
-            &self,
-            _clock: &ChainClock<'_>,
-            at: BlockStamp,
-        ) -> Result<GateObservation, ForkProofError> {
+        async fn observe(&self, reads: &BlockReads<'_>) -> Result<GateReading, ForkProofError> {
+            let at = reads.block();
             if at.number > self.start.number {
                 self.saw_after.store(true, Ordering::SeqCst);
             }
             tokio::task::yield_now().await;
-            Ok(GateObservation::Plan(
-                if at.timestamp >= self.start.timestamp.saturating_add(600) {
-                    PlanExpectation::Due
-                } else {
-                    PlanExpectation::NothingDue
-                },
+            Ok(GateReading::new(
+                at.hash,
+                GateObservation::Plan(
+                    if at.timestamp >= self.start.timestamp.saturating_add(600) {
+                        PlanExpectation::Due
+                    } else {
+                        PlanExpectation::NothingDue
+                    },
+                ),
             ))
         }
     }
