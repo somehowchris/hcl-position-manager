@@ -9,8 +9,10 @@
 # against the SHA-256 pinned below, and verifies each binary's build provenance (GitHub artifact
 # attestation: built by base/base-anvil's release workflow from the pinned tag and commit).
 #
-# It also writes SHA256SUMS next to the binaries, so a consumer (the fork-proof harness) can check
-# the files it is about to run against what was verified here (`sha256sum -c SHA256SUMS`).
+# It also writes SHA256SUMS next to the binaries, so an install can be re-checked by hand
+# (`sha256sum -c SHA256SUMS`). The fork-proof harness does not read it: that file sits in the same
+# writable directory as the binaries, so the harness checks `anvil` in process against digests
+# compiled into crates/hpm-fork-proofs/src/pins.rs.
 #
 # usage: install.sh            # installs into ${BASE_ANVIL_HOME:-$HOME/.local/share/hpm/base-anvil}/<version>
 #        BASE_ANVIL_SKIP_ATTESTATION=1 install.sh   # checksum only; use only where `gh` is unavailable
