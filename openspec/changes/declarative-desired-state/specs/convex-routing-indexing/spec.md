@@ -54,6 +54,10 @@ A deficit of a known output amount SHALL be solved by a search over exact-input 
 - **WHEN** a vault issues one share for any deposit from 200 to 399 units and a deficit of one share has a 399-unit ceiling
 - **THEN** the router spends 200 units, the least input that covers the share
 
+#### Scenario: Capped venues behind a covering pool
+- **WHEN** a pool covers a deficit of 100 tokens alone for about 200 but misses the reference floor, and two vaults capped at 60 tokens each issue one share per token
+- **THEN** the router fills the deficit through the two vaults for 100 tokens, which clears the floor
+
 ### Requirement: Unroutable trades carry over
 A trade with no eligible path, or whose floor fails the price-deviation check, SHALL return as unroutable with its reason, and its bucket SHALL carry over to a later plan instead of failing the whole request.
 
