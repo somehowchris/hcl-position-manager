@@ -15,7 +15,9 @@ use hpm_cli::error::{EXIT_CODES, EXIT_POLICY_OR_RISK_BLOCK};
 use hpm_cli::lowering_bridge::{GuardVerificationStatus, SimulationMode};
 use hpm_cli::output::{CliTheme, ColorMode, TerminalStyle, glyphs};
 use hpm_cli::render_dag::render_plan_dag;
-use hpm_cli::render_safety::{SafetyScreenProvenance, render_safety_screen};
+use hpm_cli::render_safety::{
+    RequestedExecution, SafetyScreenGate, SafetyScreenProvenance, render_safety_screen,
+};
 use hpm_cli::rpc_bridge::BANNED_NON_RPC_HOSTS;
 use hpm_cli::workspace::{HpmProjectConfig, ResolvedBaseCurrency, WorkspaceRegistries};
 use hpm_domain::{
@@ -29,7 +31,7 @@ use hpm_flow::{FlowDagArena, FlowPlanner, FlowPlannerConfig};
 use hpm_hcl::{CompileMode, CompileOptions, RenderTheme, compile_str, render_envelope};
 use serde_json::{Value, json};
 
-use super::{GeneratedFiles, insert_unique, mdx_escape_cell};
+use super::{GeneratedFiles, SearchIndexing, insert_unique, mdx_escape_cell, page_frontmatter};
 
 /// Maps a CLI subcommand name to a non-colliding docs slug (`index` would otherwise overwrite
 /// `reference/cli/index.mdx`, which holds the CLI overview page).
@@ -290,10 +292,10 @@ struct ArgDoc {
     command: &'static str,
     /// Clap argument id.
     id: &'static str,
-    /// Short table description (Markdown, at most one code span).
+    /// Short table description (Markdown, one code span per value).
     short: &'static str,
-    /// Accepted values for free-form arguments, appended to the table cell. Each must appear
-    /// backticked in the clap help.
+    /// Accepted values for free-form arguments, appended to the table cell as one code span per
+    /// value. Each must appear backticked in the clap help.
     values: &'static [&'static str],
     /// One full sentence rendered in the list under the table (Markdown, empty for none).
     note: &'static str,
@@ -574,24 +576,21 @@ fn code_cell(raw: &str) -> String {
     out
 }
 
-fn default_cell(arg: &Arg) -> String {
-    if !arg.get_default_values().is_empty() {
-        return arg
-            .get_default_values()
+/// The default values of `arg` as one code span each, or `None` when it has no default.
+fn default_values(arg: &Arg) -> Option<String> {
+    let defaults = arg.get_default_values();
+    (!defaults.is_empty()).then(|| {
+        defaults
             .iter()
             .map(|v| code_cell(&v.to_string_lossy()))
             .collect::<Vec<_>>()
-            .join(", ");
-    }
-    if arg.is_required_set() {
-        String::from("required")
-    } else {
-        String::from("—")
-    }
+            .join(", ")
+    })
 }
 
-/// The table description for `arg`: its short text, then its accepted values joined in one code
-/// span after a colon, then "repeatable" for options that may be passed more than once.
+/// The description for `arg`: its short text, then its accepted values after a colon (one code
+/// span per value, so no literal grows past a phone line), then "repeatable" for options that
+/// may be passed more than once.
 fn description_cell(command: &str, arg: &Arg) -> String {
     let mut cell = arg_doc(command, arg.get_id().as_str()).map_or_else(
         || mdx_escape_cell(&arg.get_help().map_or_default(ToString::to_string)),
@@ -599,7 +598,8 @@ fn description_cell(command: &str, arg: &Arg) -> String {
     );
     let values = accepted_values(command, arg);
     if !values.is_empty() {
-        let _ = write!(cell, ": {}", code_cell(&values.join(", ")));
+        let spans: Vec<String> = values.iter().map(|v| code_cell(v)).collect();
+        let _ = write!(cell, ": {}", spans.join(", "));
     }
     if matches!(arg.get_action(), ArgAction::Append) && !cell.contains("repeatable") {
         cell.push_str("; repeatable");
@@ -623,6 +623,21 @@ fn accepted_values(command: &str, arg: &Arg) -> Vec<String> {
         .filter(|v| !v.is_hide_set())
         .map(|v| v.get_name().to_owned())
         .collect()
+}
+
+/// The table cell for `arg`: "Required. " for a required argument, then its description, then
+/// "(default …)" when it has defaults. Folding these into the description keeps every argument
+/// table at two columns.
+fn table_description(command: &str, arg: &Arg) -> String {
+    let mut cell = String::new();
+    if arg.is_required_set() {
+        cell.push_str("Required. ");
+    }
+    cell.push_str(&description_cell(command, arg));
+    if let Some(defaults) = default_values(arg) {
+        let _ = write!(cell, " (default {defaults})");
+    }
+    cell
 }
 
 /// The curated note for `arg`, or `""` when it has none.
@@ -650,27 +665,15 @@ fn push_details(out: &mut String, details: &[String]) {
 
 /// Renders a `## {heading}` table for a subcommand's `args` plus its detail list.
 ///
-/// The Default column is left out when no argument in the table has a default or is required.
+/// The table always has two columns: defaults and "Required." live in the description cell.
 fn push_arg_table(out: &mut String, command: &str, args: &[&Arg], heading: &str, key: &str) {
-    let defaults: Vec<String> = args.iter().map(|a| default_cell(a)).collect();
-    let show_default = defaults.iter().any(|d| d != "—");
-    let _ = write!(out, "## {heading}\n\n");
-    if show_default {
-        let _ = write!(
-            out,
-            "| {key} | Default | Description |\n| :--- | :--- | :--- |\n"
-        );
-    } else {
-        let _ = write!(out, "| {key} | Description |\n| :--- | :--- |\n");
-    }
-    for (arg, default) in args.iter().zip(&defaults) {
+    let _ = write!(
+        out,
+        "## {heading}\n\n| {key} | Description |\n| :--- | :--- |\n"
+    );
+    for arg in args {
         let label = code_cell(&arg_label(arg));
-        let description = description_cell(command, arg);
-        if show_default {
-            let _ = writeln!(out, "| {label} | {default} | {description} |");
-        } else {
-            let _ = writeln!(out, "| {label} | {description} |");
-        }
+        let _ = writeln!(out, "| {label} | {} |", table_description(command, arg));
     }
     let details: Vec<String> = args
         .iter()
@@ -689,8 +692,8 @@ fn push_single_positional(out: &mut String, command: &str, arg: &Arg) {
         code_cell(&arg_label(arg)),
         description.trim_end_matches('.')
     );
-    if !arg.get_default_values().is_empty() {
-        let _ = write!(out, " (default {})", default_cell(arg));
+    if let Some(defaults) = default_values(arg) {
+        let _ = write!(out, " (default {defaults})");
     }
     out.push('.');
     let note = arg_note(command, arg);
@@ -704,20 +707,19 @@ fn push_global_flags(out: &mut String, root_cmd: &Command) {
     out.push_str(
         "## Global flags\n\n\
          Global flags work with every command. Most can also be set through an environment variable.\n\n\
-         | Flag | Env var | Default | Description |\n\
-         | :--- | :--- | :--- | :--- |\n",
+         | Flag | Env var | Description |\n\
+         | :--- | :--- | :--- |\n",
     );
     let global_args = documented_args(root_cmd, ArgScope::Root);
     for arg in &global_args {
         let env_str = arg
             .get_env()
-            .map_or_else(|| String::from("—"), |e| code_cell(&e.to_string_lossy()));
+            .map_or_else(String::new, |e| code_cell(&e.to_string_lossy()));
         let _ = writeln!(
             out,
-            "| {} | {env_str} | {} | {} |",
+            "| {} | {env_str} | {} |",
             code_cell(&arg_label(arg)),
-            default_cell(arg),
-            description_cell(GLOBAL, arg)
+            table_description(GLOBAL, arg)
         );
     }
     let details: Vec<String> = global_args
@@ -728,7 +730,7 @@ fn push_global_flags(out: &mut String, root_cmd: &Command) {
 }
 
 fn push_exit_codes_and_glyphs(out: &mut String) {
-    out.push_str("## Exit codes\n\n| Code | Name | Meaning |\n| :---: | :--- | :--- |\n");
+    out.push_str("## Exit codes\n\n| Code | Name | Meaning |\n| :--- | :--- | :--- |\n");
     for ec in EXIT_CODES {
         let meaning = EXIT_CODE_DOCS
             .iter()
@@ -737,7 +739,7 @@ fn push_exit_codes_and_glyphs(out: &mut String) {
                 || mdx_escape_cell(ec.description.trim_end_matches('.')),
                 |d| d.meaning.to_owned(),
             );
-        let _ = writeln!(out, "| {} | `{}` | {meaning} |", ec.code, ec.name);
+        let _ = writeln!(out, "| `{}` | `{}` | {meaning} |", ec.code, ec.name);
     }
     let block = EXIT_POLICY_OR_RISK_BLOCK;
     let _ = writeln!(
@@ -791,12 +793,15 @@ fn emit_cli_index_mdx(
         .map_err(|e| format!("failed encoding default hpm.toml: {e}"))?;
 
     let mut out = String::with_capacity(12_288);
+    out.push_str(&page_frontmatter(
+        "CLI Reference",
+        Some(
+            "Every hpm command, global flag, environment variable, exit code, and hpm.toml default.",
+        ),
+        SearchIndexing::Indexed,
+    ));
     out.push_str(
-        "---\n\
-         title: CLI Reference\n\
-         description: Every hpm command, global flag, environment variable, exit code, and hpm.toml default.\n\
-         ---\n\n\
-         import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
+        "import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
          # CLI Reference\n\n\
          This page lists every `hpm` command, global flag, environment variable, and exit code.\n\n\
          Machine-readable command tree: <StaticAssetLink path=\"/data/commands.json\">`/data/commands.json`</StaticAssetLink>\n\n\
@@ -876,14 +881,14 @@ fn emit_subcommand_mdx(cmd: &Command, files: &mut GeneratedFiles) -> Result<(), 
     );
     let description = summary.replace(['`', '#'], "").replace(':', " -");
 
-    let mut out = String::with_capacity(4096);
+    let mut out = page_frontmatter(
+        &format!("hpm {name}"),
+        Some(&description),
+        SearchIndexing::Indexed,
+    );
     let _ = write!(
         out,
-        "---\n\
-         title: hpm {name}\n\
-         description: {description}\n\
-         ---\n\n\
-         # hpm {name}\n\n\
+        "# hpm {name}\n\n\
          {}\n\n",
         mdx_escape_cell(&summary),
     );
@@ -1107,9 +1112,12 @@ fn emit_golden_snippets(workspace_root: &Path, files: &mut GeneratedFiles) -> Re
         &dual,
         resolved_base,
         AsyncExecutionStrategy::ParallelPreAsync,
-        SafetyScreenProvenance {
-            simulation_mode: SimulationMode::OfflineWitness,
-            guard_status: GuardVerificationStatus::VerifiedOnchain,
+        SafetyScreenGate {
+            provenance: SafetyScreenProvenance {
+                simulation_mode: SimulationMode::OfflineWitness,
+                guard_status: GuardVerificationStatus::VerifiedOnchain,
+            },
+            requested: RequestedExecution::SimulateOnly,
         },
         style,
     );
@@ -1353,7 +1361,7 @@ mod tests {
         }
         for ec in EXIT_CODES {
             assert!(
-                index.contains(&format!("| {} | `{}` |", ec.code, ec.name)),
+                index.contains(&format!("| `{}` | `{}` |", ec.code, ec.name)),
                 "overview misses exit code {}",
                 ec.code
             );
@@ -1401,7 +1409,7 @@ mod tests {
     }
 
     #[test]
-    fn accepted_values_join_into_one_code_span_in_the_description_cell() {
+    fn accepted_values_render_one_code_span_each() {
         let root = Cli::command();
         let format = root
             .get_arguments()
@@ -1409,8 +1417,13 @@ mod tests {
             .expect("global --format flag");
         assert_eq!(
             description_cell(GLOBAL, format),
-            "Output format: `human, json, ndjson, compact`",
-            "values follow the short text as a single code span"
+            "Output format: `human`, `json`, `ndjson`, `compact`",
+            "values follow the short text, one code span per value"
+        );
+        assert_eq!(
+            table_description(GLOBAL, format),
+            "Output format: `human`, `json`, `ndjson`, `compact` (default `human`)",
+            "the default follows the description"
         );
         assert!(
             detail_line(GLOBAL, format).is_some_and(|l| !l.contains("Accepts")),
@@ -1419,25 +1432,33 @@ mod tests {
     }
 
     #[test]
-    fn option_tables_drop_an_all_empty_default_column() {
+    fn option_tables_fold_defaults_into_the_description() {
         let files = render_cli_pages();
+        for (path, content) in &files {
+            assert!(
+                !content.contains("| Default |"),
+                "{path}: defaults belong in the description cell"
+            );
+        }
         let plan = files
             .get("docs/pages/reference/cli/plan.mdx")
             .expect("plan page generated");
         assert!(
             plan.contains("| Option | Description |") && !plan.contains("## Arguments"),
-            "plan options have no defaults and its one positional is a paragraph"
+            "plan options are a two-column table and its one positional is a paragraph"
         );
         assert!(
             plan.contains("`<FILE>`: Path to the `.hcl` strategy file to plan."),
             "single positional is described under the usage block"
         );
-        let analyze = files
-            .get("docs/pages/reference/cli/analyze.mdx")
-            .expect("analyze page generated");
+        let init = files
+            .get("docs/pages/reference/cli/init.mdx")
+            .expect("init page generated");
         assert!(
-            analyze.contains("| Option | Default | Description |"),
-            "analyze keeps its Default column"
+            init.contains(
+                "| `--backend` | Default execution backend: `weiroll`, `makina`, `multicall3`, `raw_calldata` (default `weiroll`) |"
+            ),
+            "the default follows the accepted values"
         );
     }
 

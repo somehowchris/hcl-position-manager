@@ -1,0 +1,7 @@
+{
+  "comment": "Not Rust, but under crates/: a body pulled in by include_str! is read too.",
+  # ruleid: hpm-rust-no-impersonation-or-state-cheats
+  "method": "anvil_setStorageAt",
+  # ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+  "next": "evm_setNextBlockTimestamp"
+}

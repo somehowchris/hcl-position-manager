@@ -1,6 +1,7 @@
 ---
 title: hpm serve
 description: Run the HTTP, SSE, and WebSocket API server behind the Glacier Ledger web UI.
+showAskAi: false
 ---
 
 # hpm serve
@@ -13,12 +14,12 @@ hpm serve [OPTIONS]
 
 ## Options
 
-| Option | Default | Description |
-| :--- | :--- | :--- |
-| `--bind` | `127.0.0.1:8787` | Socket address to bind |
-| `--rpc-mainnet` | — | Ethereum Mainnet JSON-RPC endpoint |
-| `--rpc-base` | — | Base Mainnet JSON-RPC endpoint |
-| `--cors-origin` | — | Additional allowed CORS origin; repeatable |
+| Option | Description |
+| :--- | :--- |
+| `--bind` | Socket address to bind (default `127.0.0.1:8787`) |
+| `--rpc-mainnet` | Ethereum Mainnet JSON-RPC endpoint |
+| `--rpc-base` | Base Mainnet JSON-RPC endpoint |
+| `--cors-origin` | Additional allowed CORS origin; repeatable |
 
 - `--bind`: Use `0.0.0.0:8787` inside Kubernetes.
 - `--cors-origin`: Localhost origins are permitted by default.

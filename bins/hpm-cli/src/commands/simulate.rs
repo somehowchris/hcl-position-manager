@@ -21,7 +21,9 @@ use crate::output::{
     JsonMode, OutputFormat, TerminalStyle, effective_output_format, write_stderr_line,
     write_stdout_json, write_stdout_line,
 };
-use crate::render_safety::{SafetyScreenProvenance, render_safety_screen};
+use crate::render_safety::{
+    RequestedExecution, SafetyScreenGate, SafetyScreenProvenance, render_safety_screen,
+};
 use crate::workspace::{WorkspaceRegistries, chain_slug, parse_backend_arg, parse_var_bindings};
 
 /// Arguments for `hpm simulate`.
@@ -192,9 +194,12 @@ fn emit_simulation_output(
             dual,
             simulated.base,
             simulated.plan.response.async_strategy,
-            SafetyScreenProvenance {
-                simulation_mode: simulated.simulation_mode,
-                guard_status: simulated.guard_status,
+            SafetyScreenGate {
+                provenance: SafetyScreenProvenance {
+                    simulation_mode: simulated.simulation_mode,
+                    guard_status: simulated.guard_status,
+                },
+                requested: RequestedExecution::SimulateOnly,
             },
             style,
         );

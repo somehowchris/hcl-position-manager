@@ -11,6 +11,7 @@ import {
 
 const CONFIG_DIR = path.dirname(fileURLToPath(import.meta.url))
 const DOCS_DIR = path.join(CONFIG_DIR, 'docs')
+const DOCS_REAL_DIR = fs.realpathSync(DOCS_DIR)
 
 function normalizeBasePath(raw: string | undefined): string {
   const trimmed = (raw ?? '/hcl-position-manager').trim().replace(/\/+$/, '')
@@ -63,7 +64,16 @@ function expandIncludeDirectives(markdown: string): string {
 
     const absFile = path.resolve(DOCS_DIR, relFile)
     if (fs.existsSync(absFile)) {
-      const raw = fs.readFileSync(absFile, 'utf8')
+      // Confined as Vocs confines its own includes: the resolved real path (`..`, symlinks)
+      // must stay under docs/, so the Markdown mirrors and llms-full.txt cannot publish a repo
+      // file such as an internal review or the held-out example 04.
+      const realFile = fs.realpathSync(absFile)
+      if (realFile !== DOCS_REAL_DIR && !realFile.startsWith(DOCS_REAL_DIR + path.sep)) {
+        throw new Error(
+          `markdown.output.transform: [!include ~/${targetSpec}] resolves outside ${DOCS_REAL_DIR}: ${realFile}`,
+        )
+      }
+      const raw = fs.readFileSync(realFile, 'utf8')
       const expanded = region ? extractRegion(raw, region) : raw.trimEnd()
       out.push(expanded)
     } else {
@@ -96,17 +106,29 @@ export default defineConfig({
   renderStrategy: 'full-static',
   // Shell examples use `# comment` lines; only `$` marks a prompt, so comments stay comments
   // (muted, copyable as part of the block) instead of being treated as root prompts.
+  // github-light colours below 4.5:1 on the bone code block are replaced: the keyword red by
+  // GitHub's darker red (the approved look), the comment grey, orange and green by Glacier
+  // Ledger inks. The orange and green are unused today and replaced so new samples stay AA.
+  // github-dark-dimmed's comment grey becomes the muted ink, which stays AA on a highlighted
+  // line too. The themes are Vocs' defaults, pinned so the replacement keys always match them.
   codeHighlight: {
     shellPrompt: { promptChars: ['$'] },
-  },
-  accentColor: 'light-dark(#224db8, #6da5f8)',
-  head: {
-    style: [
-      {
-        innerHTML: fs.readFileSync(path.join(DOCS_DIR, 'styles.css'), 'utf8'),
+    themes: { light: 'github-light', dark: 'github-dark-dimmed' },
+    colorReplacements: {
+      'github-light': {
+        '#d73a49': '#b31d28',
+        '#6a737d': 'var(--gl-ink-3)',
+        '#e36209': 'var(--gl-ember-ink)',
+        '#22863a': 'var(--gl-lagoon-ink)',
       },
-    ],
+      'github-dark-dimmed': {
+        '#768390': 'var(--gl-ink-3)',
+      },
+    },
   },
+  // Vocs writes the accent as an inline style on <html>, so it is set here; the value comes
+  // from the generated Glacier Ledger palette in docs/glacier-tokens.generated.css.
+  accentColor: 'var(--gl-glacier)',
   editLink: {
     pattern: 'https://github.com/somehowchris/hcl-position-manager/edit/main/apps/docs/docs/pages/:path',
     text: 'Edit on GitHub',

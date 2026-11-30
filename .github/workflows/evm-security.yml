@@ -59,19 +59,17 @@ jobs:
             "${TMPDIR}/${OPENGREP_ASSET}"
           sudo install -m 0755 "${TMPDIR}/${OPENGREP_ASSET}" /usr/local/bin/opengrep
           opengrep --version
-          : > "${TMPDIR}/empty.semgrepignore"
-          opengrep scan \
-            --semgrepignore-filename "${TMPDIR}/empty.semgrepignore" \
-            --exclude target \
-            --exclude node_modules \
-            --exclude contracts/out \
-            --exclude contracts/cache \
-            --exclude contracts/lib \
-            --config .opengrep/rules/hpm-rust-security.yaml \
-            --config .opengrep/rules/hpm-solidity-security.yaml \
-            --config .opengrep/rules/hpm-web-guards.yaml \
-            --sarif --output reports/opengrep.sarif \
-            --error .
+          # .opengrep/scan.py holds the one definition of the scan (its flags, its rule files and
+          # its doctest pass over the Rust that rustdoc compiles from Markdown and doc comments);
+          # check-fixtures.py imports it. It fails on any finding, one an inline nosemgrep comment
+          # marks ignored included, and on any scan error.
+          python3 .opengrep/scan.py --opengrep /usr/local/bin/opengrep \
+            --sarif reports/opengrep.sarif \
+            --json reports/opengrep.json
+      - name: Check Opengrep Rules Against Their Fixtures
+        # Every rule change must keep `.opengrep/fixtures/` reporting exactly its annotated
+        # findings, with a finding for every rule and every fixture file, under scan.py's scan.
+        run: python3 .opengrep/check-fixtures.py --opengrep /usr/local/bin/opengrep
       - name: Upload Opengrep SARIF
         if: always() && hashFiles('reports/opengrep.sarif') != ''
         uses: github/codeql-action/upload-sarif@v4
@@ -693,10 +691,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y z3
           z3 --version
-      - name: Run Machine-Checked Z3 SMT-LIB2 Kernel Proofs (27 VCs + ACCT-004 Mutation)
+      - name: Run Machine-Checked Z3 SMT-LIB2 Kernel Proofs (38 VCs + ACCT-004 and NEG-D01 Mutations)
         run: ./verification/smt/verify-z3.sh
+      - name: Self-Test the Z3 Proof Runner (Pinned Proof Ids and Re-Checked Witnesses)
+        run: ./verification/smt/verify-z3.sh --self-test
       - name: Verify Creusot <-> hpm-kernel Source Parity & Zero #[trusted] Escapes
         run: |
           set -euo pipefail
           python3 -B verification/creusot/check-kernel-sync.py
           python3 -B verification/creusot/check-kernel-sync.py --self-test
+      - name: Compile the Creusot Mirrors on Stable Rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --no-self-update
+          cargo +stable check --manifest-path verification/creusot/Cargo.toml --locked

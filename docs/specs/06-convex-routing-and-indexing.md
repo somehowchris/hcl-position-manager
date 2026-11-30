@@ -188,7 +188,7 @@ Introducing binary pool activation $z_i \in \{0, 1\}$ with linking constraint $0
 3. **Small-Graph Exact Branch-and-Bound Oracle (Test/Benchmark Only)**: On test graphs (`|P_cand| <= 12`), a branch-and-bound solver using concave upper bounds verifies optimality gap (`< 1 bps` target) in CI benchmarks.
 
 ### 5.4 Stage 4 — Exact `U256`/`I256` Sequential Replay & Integer Remainder Repair
-1. Quantize `f64` split proportions $\{\alpha_p\}$ into exact `U256` input amounts summing **exactly** to `total_amount_in` (using checked `hpm-kernel::mul_div_floor` and assigning any `1..K` wei remainder deterministically to the leg with highest marginal rate — Creusot-verified conservation invariant!).
+1. Quantize `f64` split proportions $\{\alpha_p\}$ into exact `U256` input amounts summing **exactly** to `total_amount_in` (using checked `hpm-kernel::mul_div_floor` and *(rev 5)* distributing the `< K` wei remainder by highest averages (D'Hondt), ties to the best-scored leg and then the lower index, so that no leg's input falls when the total rises). *(rev 6)* The 512-bit `mul_div` kernel is Creusot-verified; conservation, the quota bounds, house monotonicity and scale invariance of the allocation are property-tested over `u64` and `u128` weights (`replay::tests`), not proven.
 2. **Sequential Mutable-Pool Replay (Failure Case #5 Guard)**:
    - Construct a lightweight mutable overlay of the touched pools in `PoolSnapshot`.
    - Replay every swap leg **in exact execution order**, mutating the overlay's reserves / `sqrtPriceX96` / `liquidity` / `Curve` balances / `ERC-4626` capacities after each leg!
@@ -212,7 +212,7 @@ The flow passes send the router only residual deficits (`RouteQuery`s of kind `S
 1. **Deterministic solve budget.** The solver is bounded by iteration counts (`SolveBudget::Iterations`), never wall-clock time, so equal inputs give equal legs, amounts and minimums on any machine; wall-clock time appears only in telemetry.
 2. **Eligible venue pools only.** A pool is a candidate only if every applicable venue's eligibility read accepts it at the pinned block (for the aero.xyz Metarouter: registered with the factory registry).
 3. **Single-pool-kind paths on command-batch venues.** A routed path on a command-batch venue never mixes pool kinds (for aero.xyz, CL and V2 pools), because mixed chaining is unproven there. Pool kinds are opaque slugs that the venue's provider names; new routing and lowering code never matches on a specific pool kind (`ADR-028`).
-4. **Exact-output deficits.** A deficit of a known output amount is solved by monotone bisection over exact-input replay, in at most 128 iterations, with a surplus of at most 1 bp of the required output.
+4. **Exact-output deficits.** The router searches each shape for its least gross cover in at most 128 steps after the first probe. A separate search can advance to the first larger input that also clears the rounded reference floor. Capped paths can fill partially in the bounded allocation search. The router ranks complete exact replays by input and gas. With no admissible route, exhaustion of the split or floor probe budget is reported as `CoverSearchIncomplete`. An optional candidate's local replay or gas-pricing failure leaves verified candidates available.
 5. **Swap floors.** Each leg's minimum output is `floor(replayed output at the fee cap · (10000 − max_slippage_bps) / 10000)` and must be at least the reference value less `max_price_deviation_bps`; the reference value comes from a TWAP read the venue's provider declares, over `twap_window_secs`. The expected output shown to the user is the simulated output of the exact swap bytes at the pinned block; no protocol quoter is called.
 6. **Unroutable trades carry over.** A trade with no eligible path, or whose floor fails the price-deviation check, returns as `TradeOutcome::Unroutable` with its reason; its bucket carries to a later plan and the other buckets of the round are still routed.
 7. **Legs return as swap intents.** Each routed leg becomes a swap intent with exact-sum approvals to the venue's spender. All swaps of one venue in one round form one group whose balance-check floor per output asset is the holder's observed balance minus earlier spends in the round plus the leg minimums.
@@ -257,8 +257,23 @@ pub struct RouteRequest {
     pub gas_price_wei: u128,
     pub l1_base_fee_wei: Option<u128>, // Base L1 DA fee model
     pub exclude_protocols: ProtocolMask,
-    pub solve_budget_ms: u64,   // default 150ms
+    pub budget: SolveBudget,    // default WallClock { ms: 150 }; desired-state: Iterations
+    pub netting: NettingMode,   // default RouterCow; desired-state: FlowOnly
+    pub allowed_pools: Option<RoaringBitmap>, // venue eligibility, intersected in Stage 1
+    pub path_families: PathFamilies,          // Single for command-batch venues
 }
+
+pub enum SolveBudget { Iterations { conic: u32, dual: u32, active_sets: u32 }, WallClock { ms: u64 } }
+pub enum NettingMode { FlowOnly, RouterCow }
+pub enum PathFamilies { Mixed, Single }
+pub enum SwapDemandKind { SpendBucket, CoverDeficit { amount_out: U256 } } // TokenDemand::kind
+
+impl ConvexRouter {
+    pub fn route(&mut self, snapshot: &PoolSnapshot, req: &RouteRequest) -> Result<RoutingResult, RoutingError>;
+    pub fn route_v2(&mut self, snapshot: &PoolSnapshot, req: &RouteRequest) -> Result<RoutingResultV2, RoutingError>; // FlowOnly + Iterations
+}
+pub enum TradeOutcome { Routed(Box<RoutedTrade>), Unroutable { contributors: SmallVec<[u16; 4]>, reason: RoutingError } }
+pub struct RoutingResultV2 { pub trades: Vec<TradeOutcome>, pub snapshot_block_hash: B256 }
 
 #[derive(Debug, Clone)]
 pub struct SwapLeg {

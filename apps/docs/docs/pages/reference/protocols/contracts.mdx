@@ -1,9 +1,10 @@
 ---
 title: Contracts
 description: Verified contract addresses and proxy types, grouped by chain, plus the shared standard ABIs.
+showAskAi: false
 ---
 
-import { StaticAssetLink } from '../../../../src/components/RustdocLink'
+import { AddressTable, StaticAssetLink } from '../../../../src/components/RustdocLink'
 
 # Contracts
 
@@ -12,6 +13,8 @@ Addresses are EIP-55 checksummed. An empty Proxy cell means the contract is not 
 ## Ethereum
 
 Chain ID 1.
+
+<AddressTable>
 
 | Contract | Address | Proxy |
 | :--- | :--- | :--- |
@@ -72,9 +75,13 @@ Chain ID 1.
 | `relay_router_eth` | `0xF5042e6ffaC5a625D4E7848e0b01373D8eB9e222` |  |
 | `l1_standard_bridge_base_eth` | `0x3154Cf16ccdb4C6d922629664174b904d80F2C35` | EIP-1967 |
 
+</AddressTable>
+
 ## Optimism
 
 Chain ID 10. None of these contracts is a proxy.
+
+<AddressTable>
 
 | Contract | Address |
 | :--- | :--- |
@@ -85,9 +92,13 @@ Chain ID 10. None of these contracts is a proxy.
 | `velodrome_cl_nfpm_op` | `0x416b433906b1B72FA758e166e239c43d68dC6F29` |
 | `velodrome_universal_router_op` | `0x01D40099fCD87C018969B0e8D4aB1633Fb34763C` |
 
+</AddressTable>
+
 ## Base
 
 Chain ID 8453.
+
+<AddressTable>
 
 | Contract | Address | Proxy |
 | :--- | :--- | :--- |
@@ -147,6 +158,8 @@ Chain ID 8453.
 | `everclear_spoke_base` | `0xa05A3380889115bf313f1Db9d5f335157Be4D816` | EIP-1967 |
 | `relay_router_base` | `0xF5042e6ffaC5a625D4E7848e0b01373D8eB9e222` |  |
 | `superchain_token_bridge_base` | `0x4200000000000000000000000000000000000028` |  |
+
+</AddressTable>
 
 ## Standard ABIs
 

@@ -13,12 +13,12 @@ use alloy_eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA;
 use alloy_eips::eip7840::BlobParams;
 use alloy_evm::eth::spec::EthSpec;
 use alloy_evm::{EvmEnv, spec_by_timestamp_and_block_number};
-use alloy_hardforks::EthereumHardforks;
+use alloy_hardforks::{EthereumHardforks, ForkCondition};
 use alloy_primitives::{
     Address, B256, Bytes as AlloyBytes, Signature, TxKind, U256, address, b256,
 };
-use base_common_chains::ChainUpgrades;
-use base_common_evm::{BaseSpecId, BaseTransaction, BaseUpgrade, L1BlockInfo};
+use base_common_chains::{BaseUpgradeExt, ChainConfig, ChainUpgrades, Upgrades};
+use base_common_evm::{BaseEvmFactory, BaseSpecId, BaseTransaction, BaseUpgrade, L1BlockInfo};
 use hpm_domain::Chain;
 use hpm_rpc::SnapshotHeader;
 use revm::context::{BlockEnv, CfgEnv, TxEnv};
@@ -42,6 +42,9 @@ pub const BASE_AZUL_TIMESTAMP: u64 = 1_779_991_200;
 pub const BASE_BERYL_TIMESTAMP: u64 = 1_782_410_400;
 /// Base Mainnet Cobalt activation timestamp (`2026-09-30T18:00:00Z`).
 pub const BASE_COBALT_TIMESTAMP: u64 = 1_790_791_200;
+/// Base Mainnet Denim activation timestamp (`2026-11-05T18:00:00Z`): B20 asset, stablecoin and
+/// policy logic move to their V3 versions; no precompile is added or removed.
+pub const BASE_DENIM_TIMESTAMP: u64 = 1_793_901_600;
 
 /// OP Stack / Base `L1Block` predeploy contract (`0x4200000000000000000000000000000000000015`).
 pub const BASE_L1_BLOCK_PREDEPLOY: Address = address!("0x4200000000000000000000000000000000000015");
@@ -57,9 +60,6 @@ const JOVIAN_OPERATOR_FEE_MULTIPLIER: u128 = 100;
 
 /// Minimum supported Ethereum Mainnet timestamp (Cancun `2024-03-13T13:55:35Z`).
 const MIN_MAINNET_TIMESTAMP: u64 = 1_710_338_135;
-
-/// Minimum supported Base Mainnet timestamp (Fjord `2024-07-10T16:00:01Z`).
-const MIN_BASE_TIMESTAMP: u64 = 1_720_627_201;
 
 /// Explicitly distinguishes pre-submission hypothetical child-block simulation from historical
 /// pre-transaction block replay (`SPEC-03 §3.1`, GPT-6.2-sol §4).
@@ -278,8 +278,9 @@ impl BaseSimContext {
     ///
     /// # Errors
     ///
-    /// Returns [`SimError::UnsupportedFork`] if `header.chain != Chain::Base` or if the timestamp
-    /// precedes the supported Base Fjord fee schedule.
+    /// Returns [`SimError::UnsupportedFork`] if `header.chain != Chain::Base` or if the upgrade
+    /// active at the timestamp is outside the supported list ([`is_supported_base_upgrade`]: one
+    /// before the Fjord fee schedule, or one above the Denim ceiling).
     pub fn from_header(
         header: SnapshotHeader,
         mode: SimulationBlockMode,
@@ -293,31 +294,7 @@ impl BaseSimContext {
             });
         }
         let (block_number, timestamp, base_fee) = mode.resolve_block_fields(&header);
-        if timestamp < MIN_BASE_TIMESTAMP {
-            return Err(SimError::UnsupportedFork {
-                chain: Chain::Base,
-                timestamp,
-            });
-        }
-
-        let upgrades = ChainUpgrades::mainnet();
-        let spec_id = BaseSpecId::from_timestamp(&upgrades, timestamp);
-        // Reject unscheduled future upgrades if a caller injects a nonsensical timestamp past
-        // our pinned Base Cobalt adapter ceiling (e.g., year 2100+ unscheduled fork drift).
-        if spec_id.upgrade() != BaseUpgrade::Fjord
-            && spec_id.upgrade() != BaseUpgrade::Granite
-            && spec_id.upgrade() != BaseUpgrade::Holocene
-            && spec_id.upgrade() != BaseUpgrade::Isthmus
-            && spec_id.upgrade() != BaseUpgrade::Jovian
-            && spec_id.upgrade() != BaseUpgrade::Azul
-            && spec_id.upgrade() != BaseUpgrade::Beryl
-            && spec_id.upgrade() != BaseUpgrade::Cobalt
-        {
-            return Err(SimError::UnsupportedFork {
-                chain: Chain::Base,
-                timestamp,
-            });
-        }
+        let spec_id = resolve_base_spec(ChainUpgrades::mainnet(), timestamp)?;
 
         Ok(Self {
             header,
@@ -388,7 +365,7 @@ impl BaseSimContext {
 pub enum ChainSimulator {
     /// Ethereum Mainnet (`chain_id = 1`, `EthEvmFactory`, Osaka/BPO2).
     EthereumMainnet(MainnetSimContext),
-    /// Base Mainnet (`chain_id = 8453`, `BaseEvmFactory`, Jovian/Azul/Beryl/Cobalt + L1/operator fees).
+    /// Base Mainnet (`chain_id = 8453`, `BaseEvmFactory`, Jovian to Denim + L1/operator fees).
     BaseMainnet(BaseSimContext),
 }
 
@@ -469,6 +446,413 @@ impl ChainSimulator {
             Self::BaseMainnet(ctx) => ctx.timestamp,
         }
     }
+}
+
+/// Returns `true` iff `hpm-sim` simulates and certifies blocks executed under `upgrade`
+/// (`FC-08`; design §5.9 SIM-01).
+///
+/// A closed allowlist ending at [`BaseUpgrade::Denim`], the newest upgrade the pinned base commit
+/// schedules on mainnet. Everest, Zenith and any upgrade a later base commit adds fail closed
+/// until the pin moves and this list is extended on purpose: an upgrade the simulator does not
+/// know must never be simulated under the rules of the one before it.
+#[must_use]
+pub const fn is_supported_base_upgrade(upgrade: BaseUpgrade) -> bool {
+    matches!(
+        upgrade,
+        BaseUpgrade::Fjord
+            | BaseUpgrade::Granite
+            | BaseUpgrade::Holocene
+            | BaseUpgrade::Isthmus
+            | BaseUpgrade::Jovian
+            | BaseUpgrade::Azul
+            | BaseUpgrade::Beryl
+            | BaseUpgrade::Cobalt
+            | BaseUpgrade::Denim
+    )
+}
+
+/// Resolves the Base upgrade active at `timestamp` under the `upgrades` schedule, failing closed
+/// above the supported ceiling ([`is_supported_base_upgrade`]).
+///
+/// [`BaseSimContext::from_header`] calls this with the pinned mainnet schedule
+/// ([`ChainUpgrades::mainnet`]); other schedules exist for tests and replay tooling.
+///
+/// # Errors
+///
+/// Returns [`SimError::UnsupportedFork`] when the upgrade active at `timestamp` is outside the
+/// supported list (an upgrade before Fjord, or one after Denim).
+pub fn resolve_base_spec(upgrades: impl Upgrades, timestamp: u64) -> Result<BaseSpecId, SimError> {
+    let spec_id = BaseSpecId::from_timestamp(upgrades, timestamp);
+    if is_supported_base_upgrade(spec_id.upgrade()) {
+        Ok(spec_id)
+    } else {
+        Err(SimError::UnsupportedFork {
+            chain: Chain::Base,
+            timestamp,
+        })
+    }
+}
+
+// ------------------------------------------------------------------ schedule evidence (SIM-01)
+//
+// The allowlist above refuses only an upgrade the *pinned* schedule names. An upgrade Base
+// activates before the pin learns its timestamp (Everest while `MAINNET.everest_timestamp` is
+// still `None` at `990694f`) would resolve to Denim forever. Base's authoritative schedule is
+// Ethereum's `ProtocolVersions` contract ([`BASE_PROTOCOL_VERSIONS_L1`]): its `getSchedule()`
+// lists one activation per registered upgrade in [`BaseUpgrade::CONTRACT_VARIANTS`] order, and
+// Base's proofs commit the schedule id derived from it. So the rule below admits a Base
+// certificate only with evidence of that schedule, read at a known L1 block, and only for a
+// window that ends before the horizon the evidence supports ([`base_certification_horizon`]).
+// Simulation never needs evidence; only certification does (design §5.9, "Upgrades the pin does
+// not know"). Nothing calls the rule in schema 1.x: owner decision O5 (2026-11-30) keeps it unenforced
+// there until DS-6, because a compiled attestation would lapse; task 26.2 enforces it for v2 with
+// a live L1 read.
+
+/// Ethereum Mainnet `ProtocolVersions` proxy holding Base mainnet's upgrade schedule.
+///
+/// It answers `getSchedule() -> uint64[]` and `minimumProtocolVersion() -> uint256`. Documentary
+/// in this crate: nothing here reads it; the attestation constants below record one read of it.
+pub const BASE_PROTOCOL_VERSIONS_L1: Address =
+    address!("0x7480Afc8D99a5c645c247dB5A1e4a4f440e6e095");
+
+/// The assumed minimum notice, in seconds, between an activation's entry in
+/// [`BASE_PROTOCOL_VERSIONS_L1`] and the activation itself (72 hours).
+///
+/// It must exceed the longest window certified after one read (the finalized-head lag plus a
+/// 24-hour approval window) and stay well below the shortest notice Base has given (Beryl: 7
+/// days from the mainnet scheduling commit to activation).
+pub const BASE_SCHEDULE_NOTICE_FLOOR_SECS: u64 = 259_200;
+
+/// The most schedule entries evidence may carry (Base's own reader bound).
+pub const BASE_SCHEDULE_MAX_ENTRIES: usize = 256;
+
+/// Ethereum Mainnet finalized block of the recorded schedule read.
+pub const BASE_SCHEDULE_ATTESTED_L1_BLOCK: u64 = 26_529_230;
+/// Hash of [`BASE_SCHEDULE_ATTESTED_L1_BLOCK`].
+pub const BASE_SCHEDULE_ATTESTED_L1_HASH: B256 =
+    b256!("0xb9e97c3310f40ed76e862c7647a7939d099b5bbe14019032d9d2957934f9aec6");
+/// Timestamp of [`BASE_SCHEDULE_ATTESTED_L1_BLOCK`] (`2026-11-30T16:16:23Z`).
+pub const BASE_SCHEDULE_ATTESTED_TIMESTAMP: u64 = 1_796_055_383;
+/// `getSchedule()` of [`BASE_PROTOCOL_VERSIONS_L1`] at [`BASE_SCHEDULE_ATTESTED_L1_HASH`]:
+/// Regolith to Denim, `0` for the unscheduled Pectra blob schedule; Everest is not registered.
+pub const BASE_SCHEDULE_ATTESTED_ENTRIES: [u64; 14] = [
+    1_686_789_347,
+    1_704_992_401,
+    1_708_560_000,
+    1_710_374_401,
+    1_720_627_201,
+    1_726_070_401,
+    1_736_445_601,
+    0,
+    1_746_806_401,
+    1_764_691_201,
+    1_779_991_200,
+    1_782_410_400,
+    1_790_791_200,
+    1_793_901_600,
+];
+/// `minimumProtocolVersion()` at [`BASE_SCHEDULE_ATTESTED_L1_HASH`] (packed semver 1.5.1).
+/// Recorded for review only; it is never a refusal, because the pinned base commit is not a
+/// release.
+pub const BASE_SCHEDULE_ATTESTED_MIN_PROTOCOL_VERSION: B256 =
+    b256!("0x0000000000000000000000000000000000000001000000050000000100000000");
+
+/// Where Base schedule evidence came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum BaseScheduleSource {
+    /// A read recorded in this crate's attestation constants.
+    Attested,
+    /// A live read of [`BASE_PROTOCOL_VERSIONS_L1`] at a pinned finalized L1 block.
+    L1Read,
+}
+
+/// One read of Base's upgrade schedule from [`BASE_PROTOCOL_VERSIONS_L1`] at a known L1 block.
+///
+/// Outside this crate the only evidence is [`BaseScheduleEvidence::attested`]; a caller cannot
+/// make up a read:
+///
+/// ```compile_fail
+/// use alloy_primitives::B256;
+/// use hpm_sim::{BaseScheduleEvidence, BaseScheduleSource};
+///
+/// let forged = BaseScheduleEvidence::new(
+///     BaseScheduleSource::L1Read,
+///     1,
+///     B256::repeat_byte(1),
+///     u64::MAX,
+///     Vec::new(),
+/// );
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaseScheduleEvidence {
+    source: BaseScheduleSource,
+    l1_block_number: u64,
+    l1_block_hash: B256,
+    l1_timestamp: u64,
+    entries: Vec<u64>,
+}
+
+impl BaseScheduleEvidence {
+    /// Builds evidence from one `getSchedule()` read at the L1 block `l1_block_number`
+    /// (`l1_block_hash`, timestamp `l1_timestamp`).
+    ///
+    /// Not public: evidence decides how far certification reaches, so outside this crate only
+    /// [`Self::attested`] exists until task 26.2 fills evidence from `hpm-rpc`'s pinned finalized
+    /// L1 read. The tests here build synthetic reads with it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError::ScheduleUnverified`] (with no horizon) when the read carries more
+    /// than [`BASE_SCHEDULE_MAX_ENTRIES`] entries, or names L1 block `0`, the zero hash or a zero
+    /// L1 timestamp, none of which a finalized Ethereum read can have.
+    #[cfg(test)]
+    pub(crate) fn new(
+        source: BaseScheduleSource,
+        l1_block_number: u64,
+        l1_block_hash: B256,
+        l1_timestamp: u64,
+        entries: Vec<u64>,
+    ) -> Result<Self, SimError> {
+        if entries.len() > BASE_SCHEDULE_MAX_ENTRIES
+            || l1_block_number == 0
+            || l1_block_hash == B256::ZERO
+            || l1_timestamp == 0
+        {
+            return Err(SimError::ScheduleUnverified {
+                chain: Chain::Base,
+                start: 0,
+                end: 0,
+                horizon: None,
+            });
+        }
+        Ok(Self {
+            source,
+            l1_block_number,
+            l1_block_hash,
+            l1_timestamp,
+            entries,
+        })
+    }
+
+    /// The recorded read: [`BASE_SCHEDULE_ATTESTED_ENTRIES`] at
+    /// [`BASE_SCHEDULE_ATTESTED_L1_BLOCK`].
+    #[must_use]
+    pub fn attested() -> Self {
+        Self {
+            source: BaseScheduleSource::Attested,
+            l1_block_number: BASE_SCHEDULE_ATTESTED_L1_BLOCK,
+            l1_block_hash: BASE_SCHEDULE_ATTESTED_L1_HASH,
+            l1_timestamp: BASE_SCHEDULE_ATTESTED_TIMESTAMP,
+            entries: BASE_SCHEDULE_ATTESTED_ENTRIES.to_vec(),
+        }
+    }
+
+    /// Where the read came from.
+    #[must_use]
+    pub const fn source(&self) -> BaseScheduleSource {
+        self.source
+    }
+
+    /// The L1 block number of the read.
+    #[must_use]
+    pub const fn l1_block_number(&self) -> u64 {
+        self.l1_block_number
+    }
+
+    /// The L1 block hash of the read.
+    #[must_use]
+    pub const fn l1_block_hash(&self) -> B256 {
+        self.l1_block_hash
+    }
+
+    /// The L1 block timestamp of the read (`τ`).
+    #[must_use]
+    pub const fn l1_timestamp(&self) -> u64 {
+        self.l1_timestamp
+    }
+
+    /// The `getSchedule()` entries, in [`BaseUpgrade::CONTRACT_VARIANTS`] order (`0`: not
+    /// scheduled).
+    #[must_use]
+    pub fn entries(&self) -> &[u64] {
+        &self.entries
+    }
+}
+
+/// The pinned base commit's mainnet activation of each [`BaseUpgrade::CONTRACT_VARIANTS`]
+/// entry, in that order (`None`: unscheduled): [`contract_schedule`] of
+/// [`ChainConfig::mainnet`].
+#[must_use]
+pub fn pinned_contract_schedule() -> Vec<Option<u64>> {
+    contract_schedule(ChainConfig::mainnet())
+}
+
+/// `config`'s activation of each [`BaseUpgrade::CONTRACT_VARIANTS`] entry, in that order
+/// (`None`: unscheduled).
+///
+/// Taken from the chain config rather than [`ChainUpgrades`], because Delta and the Pectra blob
+/// schedule are contract-backed but have no place on the execution ladder. A legacy `Some(0)`
+/// (active from genesis) cannot be written on L1, where `0` means unscheduled, so it diverges
+/// from every evidence at time `0` and nothing certifies.
+#[must_use]
+pub fn contract_schedule(config: &ChainConfig) -> Vec<Option<u64>> {
+    let upgrades = config.upgrade_config();
+    BaseUpgrade::CONTRACT_VARIANTS
+        .iter()
+        .map(|upgrade| upgrades.activation_timestamp(*upgrade))
+        .collect()
+}
+
+/// `config`'s execution ladder, as [`ChainUpgrades::mainnet`] builds it for mainnet.
+fn execution_ladder(config: &ChainConfig) -> ChainUpgrades {
+    ChainUpgrades::new(BaseUpgrade::forks_for(config))
+}
+
+/// The first L2 time at which the pin's set of active upgrades and the set `entries` (a
+/// `getSchedule()` read) describe differ, or `None` when they never differ.
+///
+/// Entry `i` is compared with `pin[i]`; a missing or `0` entry means unscheduled, as does a pin
+/// position past the ladder. This covers an upgrade the binary does not know (`i >=
+/// pin.len()`), an activation recorded only on L1, and a rescheduled or cancelled known upgrade.
+#[must_use]
+pub fn first_schedule_divergence(pin: &[Option<u64>], entries: &[u64]) -> Option<u64> {
+    let positions = pin.len().max(entries.len());
+    (0..positions)
+        .filter_map(|position| {
+            let pinned = pin.get(position).copied().flatten();
+            let read = entries.get(position).copied().filter(|entry| *entry > 0);
+            if pinned == read {
+                None
+            } else {
+                pinned.into_iter().chain(read).min()
+            }
+        })
+        .min()
+}
+
+/// The earliest activation `upgrades` schedules for an upgrade above the supported ceiling
+/// (after [`BaseUpgrade::Denim`]), or `None`.
+///
+/// A block- or difficulty-activated condition there cannot be placed in time, so it counts as
+/// active from `0`.
+#[must_use]
+pub fn first_activation_above_ceiling(upgrades: impl Upgrades) -> Option<u64> {
+    BaseUpgrade::VARIANTS
+        .iter()
+        .filter(|upgrade| **upgrade > BaseUpgrade::Denim)
+        .filter_map(|upgrade| match upgrades.fork_condition(*upgrade) {
+            ForkCondition::Never => None,
+            ForkCondition::Timestamp(at) => Some(at),
+            ForkCondition::Block(_) | ForkCondition::TTD { .. } => Some(0),
+        })
+        .min()
+}
+
+/// The certification horizon `H = min(D, A, τ + N)` of `evidence` against the schedule of
+/// `config` (the pin: [`ChainConfig::mainnet`]).
+///
+/// `D` is the first divergence of `evidence` from `config`'s [`contract_schedule`]
+/// ([`first_schedule_divergence`]), `A` the first activation `config`'s execution ladder
+/// schedules above the ceiling ([`first_activation_above_ceiling`]), and `τ + N` the L1 time of
+/// the read plus [`BASE_SCHEDULE_NOTICE_FLOOR_SECS`] (saturating). Both schedules come from the
+/// one `config`, so the pin compared with the evidence is the pin that resolves the upgrade.
+///
+/// Every L2 time before `H` runs under the rules the pin resolves, provided no activation is
+/// entered on L1 after it happens (exact up to `τ`) and none gets less than the notice floor
+/// (`τ` to `τ + N`).
+#[must_use]
+pub fn base_certification_horizon(config: &ChainConfig, evidence: &BaseScheduleEvidence) -> u64 {
+    horizon_of(
+        execution_ladder(config),
+        &contract_schedule(config),
+        evidence,
+    )
+}
+
+/// [`base_certification_horizon`] over an execution ladder and a contract schedule given apart
+/// (the tests use ladders a [`ChainConfig`] cannot express, such as Zenith).
+fn horizon_of(
+    upgrades: impl Upgrades,
+    pin: &[Option<u64>],
+    evidence: &BaseScheduleEvidence,
+) -> u64 {
+    let evidence_age_cap = evidence
+        .l1_timestamp
+        .saturating_add(BASE_SCHEDULE_NOTICE_FLOOR_SECS);
+    first_schedule_divergence(pin, &evidence.entries)
+        .into_iter()
+        .chain(first_activation_above_ceiling(upgrades))
+        .fold(evidence_age_cap, u64::min)
+}
+
+/// Resolves the Base upgrade under `config` (the pin: [`ChainConfig::mainnet`]) for a step
+/// executing at `start` whose approval runs to `end`, and admits it for certification only when
+/// `evidence` covers the window.
+///
+/// The step must pass the allowlist at `start` ([`resolve_base_spec`]), evidence must be present,
+/// and `max(start, end)` must be before [`base_certification_horizon`]. Callers that never
+/// certify (dry runs, previews, replays of mined blocks) call [`resolve_base_spec`] instead.
+///
+/// # Errors
+///
+/// Returns [`SimError::UnsupportedFork`] when the allowlist refuses `start`, and
+/// [`SimError::ScheduleUnverified`] when `evidence` is `None` or the window reaches the horizon.
+pub fn certify_base_window(
+    config: &ChainConfig,
+    evidence: Option<&BaseScheduleEvidence>,
+    start: u64,
+    end: u64,
+) -> Result<BaseSpecId, SimError> {
+    certify_window(
+        execution_ladder(config),
+        &contract_schedule(config),
+        evidence,
+        start,
+        end,
+    )
+}
+
+/// [`certify_base_window`] over an execution ladder and a contract schedule given apart.
+fn certify_window(
+    upgrades: impl Upgrades,
+    pin: &[Option<u64>],
+    evidence: Option<&BaseScheduleEvidence>,
+    start: u64,
+    end: u64,
+) -> Result<BaseSpecId, SimError> {
+    let spec_id = resolve_base_spec(&upgrades, start)?;
+    let unverified = |horizon| SimError::ScheduleUnverified {
+        chain: Chain::Base,
+        start,
+        end,
+        horizon,
+    };
+    let evidence = evidence.ok_or_else(|| unverified(None))?;
+    let horizon = horizon_of(&upgrades, pin, evidence);
+    if start.max(end) < horizon {
+        Ok(spec_id)
+    } else {
+        Err(unverified(Some(horizon)))
+    }
+}
+
+/// Returns the [`BaseEvmFactory`] for Base simulations: `BaseEvmFactory::new(None)`, which wires
+/// no static activation admin.
+///
+/// This departs from Base's own node on purpose. The node passes the chain config's Beryl
+/// activation admin (`ChainConfig::beryl_activation_admin_address`) as a static fallback, which
+/// the activation registry's `admin()` returns while its state-backed admin slot is zero, as it is
+/// on mainnet. Without the fallback, `admin()` reads the zero address here, and a call that only
+/// that admin may make reverts. `hpm` never acts as Base's activation admin, and the feature flags
+/// come from chain state either way, so no step `hpm` plans depends on the difference.
+///
+/// `pipeline.rs` still builds its Base EVMs with `BaseEvmFactory::default()`, which equals this
+/// at the pinned base commit (a unit test holds the two equal); those call sites move here with
+/// the pipeline's next behavioural change.
+#[must_use]
+pub const fn base_evm_factory() -> BaseEvmFactory {
+    BaseEvmFactory::new(None)
 }
 
 /// Derives exact Ethereum Mainnet EIP-7840 / BPO [`BlobParams`] for `timestamp`.
@@ -574,5 +958,634 @@ pub fn compute_base_operator_fee(
             .checked_div(U256::from(L1BlockInfo::OPERATOR_FEE_SCALAR_DECIMAL))
             .unwrap_or(U256::ZERO)
             .saturating_add(constant)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use alloy_hardforks::EthereumHardfork;
+    use hpm_domain::DiagCode;
+    use proptest::collection::vec;
+    use proptest::option;
+    use proptest::prelude::{Strategy, prop_assert, prop_assert_eq, prop_oneof, proptest};
+
+    use super::*;
+
+    const BASE_MAINNET_CHAIN_ID: u64 = 8453;
+
+    /// Base Mainnet Fjord activation (`2024-07-10T16:00:01Z`), the oldest supported upgrade.
+    const BASE_FJORD_TIMESTAMP: u64 = 1_720_627_201;
+
+    /// The exact supported ladder, oldest first.
+    const SUPPORTED: [BaseUpgrade; 9] = [
+        BaseUpgrade::Fjord,
+        BaseUpgrade::Granite,
+        BaseUpgrade::Holocene,
+        BaseUpgrade::Isthmus,
+        BaseUpgrade::Jovian,
+        BaseUpgrade::Azul,
+        BaseUpgrade::Beryl,
+        BaseUpgrade::Cobalt,
+        BaseUpgrade::Denim,
+    ];
+
+    #[test]
+    fn supported_upgrades_are_a_closed_list_ending_at_denim() {
+        let supported: Vec<BaseUpgrade> = BaseUpgrade::VARIANTS
+            .iter()
+            .copied()
+            .filter(|upgrade| is_supported_base_upgrade(*upgrade))
+            .collect();
+        assert_eq!(
+            supported, SUPPORTED,
+            "the allowlist is exactly Fjord to Denim"
+        );
+    }
+
+    #[test]
+    fn timestamp_constants_match_the_pinned_mainnet_schedule() {
+        let schedule = ChainUpgrades::mainnet();
+        for (upgrade, timestamp) in [
+            (BaseUpgrade::Fjord, BASE_FJORD_TIMESTAMP),
+            (BaseUpgrade::Jovian, BASE_JOVIAN_TIMESTAMP),
+            (BaseUpgrade::Azul, BASE_AZUL_TIMESTAMP),
+            (BaseUpgrade::Beryl, BASE_BERYL_TIMESTAMP),
+            (BaseUpgrade::Cobalt, BASE_COBALT_TIMESTAMP),
+            (BaseUpgrade::Denim, BASE_DENIM_TIMESTAMP),
+        ] {
+            assert_eq!(
+                schedule.fork_condition(upgrade),
+                ForkCondition::Timestamp(timestamp),
+                "{upgrade:?} timestamp drifted from the pinned base commit"
+            );
+        }
+        // A re-pin that schedules Everest must also extend the allowlist on purpose.
+        assert_eq!(
+            schedule.fork_condition(BaseUpgrade::Everest),
+            ForkCondition::Never,
+            "the pinned base commit schedules nothing after Denim"
+        );
+    }
+
+    #[test]
+    fn denim_activates_exactly_at_its_timestamp() {
+        let before = resolve_base_spec(ChainUpgrades::mainnet(), BASE_DENIM_TIMESTAMP - 1);
+        let at = resolve_base_spec(ChainUpgrades::mainnet(), BASE_DENIM_TIMESTAMP);
+        assert_eq!(
+            before.map(BaseSpecId::upgrade).ok(),
+            Some(BaseUpgrade::Cobalt)
+        );
+        assert_eq!(at.map(BaseSpecId::upgrade).ok(), Some(BaseUpgrade::Denim));
+    }
+
+    #[test]
+    fn evm_factory_leaves_out_the_nodes_static_activation_admin() {
+        assert_eq!(base_evm_factory().activation_admin_address(), None);
+        assert_eq!(
+            base_evm_factory().activation_admin_address(),
+            BaseEvmFactory::default().activation_admin_address(),
+            "the pipeline's `BaseEvmFactory::default()` must stay equal to `new(None)`"
+        );
+        assert!(
+            ChainConfig::beryl_activation_admin_address_by_chain_id(BASE_MAINNET_CHAIN_ID)
+                .is_some(),
+            "Base's node wires a static mainnet activation admin that `base_evm_factory` leaves \
+             out on purpose; if the pinned commit drops it, update that function's documentation"
+        );
+    }
+
+    // -------------------------------------------------------------- schedule evidence (SIM-01)
+
+    /// The horizon of the attested read against the pin: `τ + N`, as the read agrees with it.
+    const ATTESTED_HORIZON: u64 =
+        BASE_SCHEDULE_ATTESTED_TIMESTAMP + BASE_SCHEDULE_NOTICE_FLOOR_SECS;
+
+    /// Evidence read at L1 time `tau` with `entries`.
+    fn evidence(tau: u64, entries: &[u64]) -> BaseScheduleEvidence {
+        BaseScheduleEvidence::new(
+            BaseScheduleSource::L1Read,
+            1,
+            B256::repeat_byte(0x11),
+            tau,
+            entries.to_vec(),
+        )
+        .expect("well-formed evidence")
+    }
+
+    /// A ladder with Fjord to Denim at `fjord_to_denim` and Everest at `everest`.
+    fn ladder(fjord_to_denim: [u64; 9], everest: Option<u64>) -> ChainUpgrades {
+        let mut forks: Vec<(BaseUpgrade, ForkCondition)> = SUPPORTED
+            .iter()
+            .copied()
+            .zip(fjord_to_denim.map(ForkCondition::Timestamp))
+            .collect();
+        forks.extend(everest.map(|at| (BaseUpgrade::Everest, ForkCondition::Timestamp(at))));
+        ChainUpgrades::new(forks)
+    }
+
+    /// The contract schedule a ladder implies (Delta and the Pectra blob schedule unscheduled).
+    fn contract_schedule_of(upgrades: &ChainUpgrades) -> Vec<Option<u64>> {
+        BaseUpgrade::CONTRACT_VARIANTS
+            .iter()
+            .map(|upgrade| match upgrades.fork_condition(*upgrade) {
+                ForkCondition::Timestamp(at) => Some(at),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Brute-force oracle for [`first_schedule_divergence`]: the earliest of every mentioned
+    /// time (and its neighbours) at which the two active sets differ.
+    fn earliest_disagreement(pin: &[Option<u64>], entries: &[u64]) -> Option<u64> {
+        let active_pin = |x: u64| -> BTreeSet<usize> {
+            pin.iter()
+                .enumerate()
+                .filter(|(_, at)| at.is_some_and(|at| at <= x))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let active_read = |x: u64| -> BTreeSet<usize> {
+            entries
+                .iter()
+                .enumerate()
+                .filter(|(_, at)| **at > 0 && **at <= x)
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let mentioned = pin.iter().flatten().chain(entries.iter()).copied();
+        let candidates: BTreeSet<u64> = mentioned
+            .flat_map(|at| [at.saturating_sub(1), at, at.saturating_add(1)])
+            .chain([0, u64::MAX])
+            .collect();
+        candidates
+            .into_iter()
+            .find(|x| active_pin(*x) != active_read(*x))
+    }
+
+    /// Base mainnet with Zenith (off the execution ladder) activated at `.1`.
+    struct MainnetWithZenith(ChainUpgrades, u64);
+
+    impl EthereumHardforks for MainnetWithZenith {
+        fn ethereum_fork_activation(&self, fork: EthereumHardfork) -> ForkCondition {
+            self.0.ethereum_fork_activation(fork)
+        }
+    }
+
+    impl Upgrades for MainnetWithZenith {
+        fn fork_condition(&self, fork: BaseUpgrade) -> ForkCondition {
+            if fork == BaseUpgrade::Zenith {
+                ForkCondition::Timestamp(self.1)
+            } else {
+                self.0.fork_condition(fork)
+            }
+        }
+    }
+
+    /// How [`certify_base_window`] answered.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Verdict {
+        Certified,
+        Unverified { horizon: Option<u64> },
+        Other,
+    }
+
+    fn verdict(result: &Result<BaseSpecId, SimError>) -> Verdict {
+        match result {
+            Ok(_) => Verdict::Certified,
+            Err(SimError::ScheduleUnverified {
+                chain: Chain::Base,
+                horizon,
+                ..
+            }) => Verdict::Unverified { horizon: *horizon },
+            Err(_) => Verdict::Other,
+        }
+    }
+
+    const _: () = assert!(
+        ATTESTED_HORIZON > BASE_DENIM_TIMESTAMP,
+        "the attestation covers Denim's activation"
+    );
+
+    #[test]
+    fn divergence_is_none_when_evidence_equals_pin() {
+        let pin = [Some(10), Some(20), None];
+        assert_eq!(first_schedule_divergence(&pin, &[10, 20, 0]), None);
+        assert_eq!(
+            first_schedule_divergence(&pin, &[10, 20]),
+            None,
+            "a short read agrees when the rest of the pin is unscheduled"
+        );
+        assert_eq!(first_schedule_divergence(&[], &[]), None);
+    }
+
+    #[test]
+    fn unknown_upgrade_past_the_ladder_bounds_the_horizon() {
+        let pin = [Some(10), Some(20), None];
+        let mut entries = vec![10, 20, 0];
+        entries.resize(15, 0);
+        entries.push(500);
+        assert_eq!(first_schedule_divergence(&pin, &entries), Some(500));
+        let horizon = horizon_of(ChainUpgrades::mainnet(), &pin, &evidence(1_000, &entries));
+        assert_eq!(horizon, 500);
+    }
+
+    #[test]
+    fn l1_only_everest_bounds_the_horizon() {
+        let pin = pinned_contract_schedule();
+        assert_eq!(
+            pin.get(14),
+            Some(&None),
+            "the pin leaves Everest unscheduled"
+        );
+        let everest = BASE_DENIM_TIMESTAMP + 7 * 86_400;
+        let mut entries = BASE_SCHEDULE_ATTESTED_ENTRIES.to_vec();
+        entries.push(everest);
+        assert_eq!(first_schedule_divergence(&pin, &entries), Some(everest));
+        let read = evidence(everest - 86_400, &entries);
+        let horizon = base_certification_horizon(ChainConfig::mainnet(), &read);
+        assert_eq!(horizon, everest, "certification stops where Everest starts");
+        let refused = certify_base_window(ChainConfig::mainnet(), Some(&read), everest, everest);
+        assert_eq!(
+            verdict(&refused),
+            Verdict::Unverified {
+                horizon: Some(everest)
+            }
+        );
+    }
+
+    #[test]
+    fn rescheduled_or_cancelled_known_upgrade_diverges_at_the_earlier_time() {
+        assert_eq!(first_schedule_divergence(&[Some(300)], &[400]), Some(300));
+        assert_eq!(first_schedule_divergence(&[Some(400)], &[300]), Some(300));
+        assert_eq!(first_schedule_divergence(&[Some(300)], &[0]), Some(300));
+        assert_eq!(first_schedule_divergence(&[None], &[0]), None);
+        assert_eq!(
+            first_schedule_divergence(&[Some(0)], &[0]),
+            Some(0),
+            "a legacy genesis activation cannot be written on L1, so it never certifies"
+        );
+    }
+
+    #[test]
+    fn missing_entry_for_a_pinned_activation_diverges() {
+        let pin = [Some(10), Some(20), Some(30)];
+        assert_eq!(first_schedule_divergence(&pin, &[10, 20]), Some(30));
+        assert_eq!(first_schedule_divergence(&pin, &[]), Some(10));
+    }
+
+    #[test]
+    fn horizon_is_capped_by_evidence_age() {
+        let tau = BASE_DENIM_TIMESTAMP + 86_400;
+        let read = evidence(tau, &BASE_SCHEDULE_ATTESTED_ENTRIES);
+        assert_eq!(
+            base_certification_horizon(ChainConfig::mainnet(), &read),
+            tau + BASE_SCHEDULE_NOTICE_FLOOR_SECS
+        );
+        let late = evidence(u64::MAX - 1, &BASE_SCHEDULE_ATTESTED_ENTRIES);
+        assert_eq!(
+            base_certification_horizon(ChainConfig::mainnet(), &late),
+            u64::MAX,
+            "the age cap saturates"
+        );
+    }
+
+    #[test]
+    fn horizon_is_capped_by_a_pinned_activation_above_the_ceiling() {
+        let synthetic = ladder([10, 20, 30, 40, 50, 60, 70, 80, 90], Some(900));
+        assert_eq!(first_activation_above_ceiling(&synthetic), Some(900));
+        let read = evidence(10_000, &[]);
+        assert_eq!(horizon_of(&synthetic, &[], &read), 900);
+
+        assert_eq!(
+            first_activation_above_ceiling(ChainUpgrades::mainnet()),
+            None
+        );
+        let zenith = MainnetWithZenith(ChainUpgrades::mainnet(), 5_000);
+        assert_eq!(first_activation_above_ceiling(&zenith), Some(5_000));
+
+        let early = ChainUpgrades::new([
+            (BaseUpgrade::Regolith, ForkCondition::Timestamp(1)),
+            (BaseUpgrade::Fjord, ForkCondition::Timestamp(2)),
+            (BaseUpgrade::Denim, ForkCondition::Timestamp(3)),
+        ]);
+        assert_eq!(
+            first_activation_above_ceiling(&early),
+            None,
+            "activations up to Denim do not count"
+        );
+        let by_block = ChainUpgrades::new([(BaseUpgrade::Everest, ForkCondition::Block(7))]);
+        assert_eq!(
+            first_activation_above_ceiling(&by_block),
+            Some(0),
+            "an activation that cannot be placed in time counts from 0"
+        );
+    }
+
+    #[test]
+    fn no_evidence_never_certifies() {
+        let t = BASE_DENIM_TIMESTAMP + 3_600;
+        let refused = certify_base_window(ChainConfig::mainnet(), None, t, t);
+        assert_eq!(verdict(&refused), Verdict::Unverified { horizon: None });
+        let refused = refused_diag(None, t, t);
+        assert_eq!(refused, Some(DiagCode::E7001));
+    }
+
+    fn refused_diag(
+        evidence: Option<&BaseScheduleEvidence>,
+        start: u64,
+        end: u64,
+    ) -> Option<DiagCode> {
+        certify_base_window(ChainConfig::mainnet(), evidence, start, end)
+            .err()
+            .map(|err| err.diag_code())
+    }
+
+    #[test]
+    fn window_boundary() {
+        let attested = BaseScheduleEvidence::attested();
+        let certify =
+            |start, end| certify_base_window(ChainConfig::mainnet(), Some(&attested), start, end);
+        let last = ATTESTED_HORIZON - 1;
+        assert_eq!(
+            certify(last, last).map(BaseSpecId::upgrade).ok(),
+            Some(BaseUpgrade::Denim)
+        );
+        assert_eq!(
+            certify(BASE_DENIM_TIMESTAMP, last)
+                .map(BaseSpecId::upgrade)
+                .ok(),
+            Some(BaseUpgrade::Denim)
+        );
+        for (start, end) in [
+            (ATTESTED_HORIZON, ATTESTED_HORIZON),
+            (last, ATTESTED_HORIZON),
+            (BASE_DENIM_TIMESTAMP, ATTESTED_HORIZON + 600),
+            (ATTESTED_HORIZON, last),
+        ] {
+            assert_eq!(
+                verdict(&certify(start, end)),
+                Verdict::Unverified {
+                    horizon: Some(ATTESTED_HORIZON)
+                },
+                "[{start}, {end}] reaches the horizon"
+            );
+        }
+        assert!(
+            matches!(
+                certify(BASE_FJORD_TIMESTAMP - 1, BASE_FJORD_TIMESTAMP - 1),
+                Err(SimError::UnsupportedFork { .. })
+            ),
+            "the allowlist still refuses first"
+        );
+        assert_eq!(verdict(&certify(last, last)), Verdict::Certified);
+        assert_eq!(
+            verdict(&certify(BASE_FJORD_TIMESTAMP - 1, BASE_FJORD_TIMESTAMP - 1)),
+            Verdict::Other
+        );
+        assert_eq!(
+            refused_diag(Some(&attested), ATTESTED_HORIZON, ATTESTED_HORIZON),
+            Some(DiagCode::E7001)
+        );
+    }
+
+    #[test]
+    fn malformed_evidence_is_rejected() {
+        let hash = B256::repeat_byte(0x11);
+        let new = |block, hash, tau, len| {
+            BaseScheduleEvidence::new(BaseScheduleSource::L1Read, block, hash, tau, vec![1; len])
+        };
+        assert!(new(1, hash, 1, BASE_SCHEDULE_MAX_ENTRIES).is_ok());
+        for (block, hash, tau, len) in [
+            (1, hash, 1, BASE_SCHEDULE_MAX_ENTRIES + 1),
+            (1, hash, 0, 14),
+            (0, hash, 1, 14),
+            (1, B256::ZERO, 1, 14),
+        ] {
+            assert_eq!(
+                new(block, hash, tau, len).err(),
+                Some(SimError::ScheduleUnverified {
+                    chain: Chain::Base,
+                    start: 0,
+                    end: 0,
+                    horizon: None,
+                }),
+                "block {block}, hash {hash}, tau {tau}, {len} entries"
+            );
+        }
+    }
+
+    #[test]
+    fn forged_evidence_cannot_reach_an_unbounded_horizon() {
+        // Review probe P6: block 0, the zero hash and `τ = u64::MAX` gave `H = u64::MAX`, so a
+        // run at 1_900_000_000 certified Denim. Such a read is refused, and outside this crate
+        // `new` does not exist (the `compile_fail` example on `BaseScheduleEvidence`).
+        let forged = BaseScheduleEvidence::new(
+            BaseScheduleSource::L1Read,
+            0,
+            B256::ZERO,
+            u64::MAX,
+            BASE_SCHEDULE_ATTESTED_ENTRIES.to_vec(),
+        );
+        assert_eq!(
+            forged.err().map(|err| err.diag_code()),
+            Some(DiagCode::E7001)
+        );
+    }
+
+    #[test]
+    fn pin_and_ladder_come_from_one_config() {
+        // Review probe P7: with the contract schedule and the execution ladder passed apart, a
+        // pin and evidence that both scheduled Everest at τ + 2 h, checked against a ladder
+        // without it, certified Denim at τ + 3 h. Now both come from one `ChainConfig`.
+        let tau = BASE_SCHEDULE_ATTESTED_TIMESTAMP;
+        let everest = tau + 7_200;
+        let config = ChainConfig {
+            everest_timestamp: Some(everest),
+            ..ChainConfig::mainnet().clone()
+        };
+        assert_eq!(contract_schedule(&config).get(14), Some(&Some(everest)));
+        let mut entries = BASE_SCHEDULE_ATTESTED_ENTRIES.to_vec();
+        entries.push(everest);
+        let read = evidence(tau, &entries);
+        assert_eq!(base_certification_horizon(&config, &read), everest);
+        assert!(
+            matches!(
+                certify_base_window(&config, Some(&read), tau + 10_800, tau + 10_800),
+                Err(SimError::UnsupportedFork { .. })
+            ),
+            "Everest is active at τ + 3 h under that config, and it is past the ceiling"
+        );
+        assert_eq!(
+            verdict(&certify_base_window(
+                &config,
+                Some(&read),
+                tau + 3_600,
+                tau + 10_800
+            )),
+            Verdict::Unverified {
+                horizon: Some(everest)
+            },
+            "a window reaching Everest is refused"
+        );
+        assert_eq!(
+            verdict(&certify_base_window(
+                &config,
+                Some(&read),
+                tau + 3_600,
+                tau + 3_600
+            )),
+            Verdict::Certified
+        );
+    }
+
+    #[test]
+    fn pinned_contract_schedule_matches_contract_variants() {
+        let pin = pinned_contract_schedule();
+        assert_eq!(pin.len(), BaseUpgrade::CONTRACT_VARIANTS.len());
+        assert_eq!(pin.len(), 15);
+        assert_eq!(pin.get(13), Some(&Some(BASE_DENIM_TIMESTAMP)));
+        assert_eq!(pin.get(14), Some(&None));
+        let mainnet = ChainUpgrades::mainnet();
+        for (upgrade, pinned) in BaseUpgrade::CONTRACT_VARIANTS.iter().zip(&pin) {
+            if upgrade.is_execution() {
+                assert_eq!(
+                    mainnet.fork_condition(*upgrade),
+                    pinned.map_or(ForkCondition::Never, ForkCondition::Timestamp),
+                    "{upgrade:?}: the contract schedule and the execution ladder disagree"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn attestation_agrees_with_the_pin() {
+        assert_eq!(
+            first_schedule_divergence(&pinned_contract_schedule(), &BASE_SCHEDULE_ATTESTED_ENTRIES),
+            None,
+            "a re-pin that changes the schedule must re-attest"
+        );
+        let version = BASE_SCHEDULE_ATTESTED_MIN_PROTOCOL_VERSION.0;
+        let word = |at: usize| {
+            version
+                .get(at..at + 4)
+                .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+                .map(u32::from_be_bytes)
+        };
+        assert_eq!(
+            (word(16), word(20), word(24), word(28)),
+            (Some(1), Some(5), Some(1), Some(0)),
+            "minimumProtocolVersion is 1.5.1"
+        );
+        let attested = BaseScheduleEvidence::attested();
+        assert_eq!(attested.source(), BaseScheduleSource::Attested);
+        assert_eq!(attested.l1_block_number(), BASE_SCHEDULE_ATTESTED_L1_BLOCK);
+        assert_eq!(attested.l1_block_hash(), BASE_SCHEDULE_ATTESTED_L1_HASH);
+        assert_eq!(attested.l1_timestamp(), BASE_SCHEDULE_ATTESTED_TIMESTAMP);
+        assert_eq!(attested.entries(), BASE_SCHEDULE_ATTESTED_ENTRIES);
+        assert_eq!(
+            base_certification_horizon(ChainConfig::mainnet(), &attested),
+            ATTESTED_HORIZON
+        );
+    }
+
+    /// One schedule entry of a generated read: a copy of the pin, unscheduled, or arbitrary.
+    fn entry_choice() -> impl Strategy<Value = (u8, u64)> {
+        (0_u8..3, 0_u64..2_000_000)
+    }
+
+    fn read_from(pin: &[Option<u64>], choices: &[(u8, u64)]) -> Vec<u64> {
+        choices
+            .iter()
+            .enumerate()
+            .map(|(i, (kind, value))| match kind {
+                0 => pin.get(i).copied().flatten().unwrap_or(0),
+                1 => 0,
+                _ => *value,
+            })
+            .collect()
+    }
+
+    proptest! {
+        #[test]
+        fn every_mainnet_timestamp_from_fjord_simulates_inside_the_ceiling(
+            timestamp in BASE_FJORD_TIMESTAMP..=u64::MAX,
+        ) {
+            let resolved = resolve_base_spec(ChainUpgrades::mainnet(), timestamp);
+            prop_assert!(resolved.is_ok(), "mainnet schedule resolved outside the ceiling");
+            let upgrade = resolved.map(BaseSpecId::upgrade).ok();
+            prop_assert_eq!(
+                upgrade == Some(BaseUpgrade::Denim),
+                timestamp >= BASE_DENIM_TIMESTAMP
+            );
+        }
+
+        #[test]
+        fn timestamps_before_fjord_never_resolve(timestamp in 0..BASE_FJORD_TIMESTAMP) {
+            prop_assert!(resolve_base_spec(ChainUpgrades::mainnet(), timestamp).is_err());
+        }
+
+        #[test]
+        fn no_mainnet_timestamp_beyond_the_attested_horizon_certifies(
+            timestamp in prop_oneof![
+                BASE_FJORD_TIMESTAMP..=u64::MAX,
+                (ATTESTED_HORIZON - 10_000)..=(ATTESTED_HORIZON + 10_000),
+                BASE_DENIM_TIMESTAMP..ATTESTED_HORIZON,
+            ],
+        ) {
+            let certified = certify_base_window(
+                ChainConfig::mainnet(),
+                Some(&BaseScheduleEvidence::attested()),
+                timestamp,
+                timestamp,
+            );
+            prop_assert_eq!(certified.is_ok(), timestamp < ATTESTED_HORIZON);
+        }
+
+        #[test]
+        fn no_window_reaching_the_horizon_certifies(
+            start in 1_u64..1_000_000,
+            gaps in vec(1_u64..100_000, 9),
+            everest_gap in option::of(1_u64..1_000_000),
+            choices in vec(entry_choice(), 0..20),
+            tau in 1_u64..3_000_000,
+            t in 0_u64..3_000_000,
+            window in 0_u64..1_000_000,
+        ) {
+            let mut at = start;
+            let mut fjord_to_denim = [0_u64; 9];
+            for (slot, gap) in fjord_to_denim.iter_mut().zip(&gaps) {
+                *slot = at;
+                at += gap;
+            }
+            let everest = everest_gap.map(|gap| at + gap);
+            let upgrades = ladder(fjord_to_denim, everest);
+            let pin = contract_schedule_of(&upgrades);
+            let entries = read_from(&pin, &choices);
+            let read = evidence(tau, &entries);
+            let e = t + window;
+
+            let oracle_horizon = earliest_disagreement(&pin, &entries)
+                .into_iter()
+                .chain(everest)
+                .fold(tau + BASE_SCHEDULE_NOTICE_FLOOR_SECS, u64::min);
+            let expected = resolve_base_spec(&upgrades, t).is_ok() && e < oracle_horizon;
+            let certified = certify_window(&upgrades, &pin, Some(&read), t, e);
+            prop_assert_eq!(certified.is_ok(), expected);
+            prop_assert!(certified.is_err() || e < tau + BASE_SCHEDULE_NOTICE_FLOOR_SECS);
+            prop_assert!(certify_window(&upgrades, &pin, None, t, e).is_err());
+        }
+
+        #[test]
+        fn divergence_is_the_earliest_disagreement(
+            pin in vec(option::of(0_u64..50), 0..20),
+            entries in vec(0_u64..50, 0..20),
+        ) {
+            prop_assert_eq!(
+                first_schedule_divergence(&pin, &entries),
+                earliest_disagreement(&pin, &entries)
+            );
+        }
     }
 }

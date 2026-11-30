@@ -1,0 +1,21 @@
+# cargo-nextest configuration (https://nexte.st/docs/configuration/).
+#
+# The default profile keeps nextest's defaults, so `cargo nextest run --workspace --locked`
+# (ci.yml, the PR gate) behaves exactly as before this file existed.
+
+# Live fork proofs: the `#[ignore = "live network RPC fork"]` tests of `hpm-fork-proofs` (fact
+# proofs) and `hpm-cli` (`fork_*` scenario proofs), run by `.github/workflows/fork-proofs.yml`
+# and by the `G-FORK(<bin>)` gate:
+#
+#   cargo nextest run -p hpm-fork-proofs -p hpm-cli --locked --profile fork --run-ignored only
+#
+# Each scenario is a single test (one test per scenario, design §11.9), so the thread count is
+# the number of forks that hit the upstream RPC at once; public Base RPCs rate-limit beyond two.
+[profile.fork]
+test-threads = 2
+# A proof that fails once has failed: an upstream hiccup must surface, not be retried into a pass.
+retries = 0
+# A cold RPC cache makes a scenario take minutes; flag it after 300 s and stop it after 900 s.
+slow-timeout = { period = "300s", terminate-after = 3 }
+# Proofs are independent and slow; report every failure of a run, not only the first.
+fail-fast = false

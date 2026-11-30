@@ -1,0 +1,45 @@
+# Fixture: CI steps are held to every script rule but the closed list, which their eRPC guard
+# needs to name the banned prefixes.
+name: probe
+on: push
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Banned prefixes eRPC must refuse
+        run: |
+          # ok: hpm-scripts-closed-rpc-allowlist
+          python3 -c 'print(["anvil_", "hardhat_", "evm_"])'
+      - name: A cheat in a run step
+        run: |
+          # ruleid: hpm-scripts-no-impersonation-or-state-cheats
+          cast rpc anvil_setBalance "$ME" 0x1 --rpc-url http://127.0.0.1:8545
+          # ruleid: hpm-scripts-forward-only-clock
+          cast rpc anvil_setTime 0 --rpc-url http://127.0.0.1:8545
+          # ruleid: hpm-scripts-rpc-method-literal
+          cast rpc "$METHOD" --rpc-url http://127.0.0.1:8545
+      - name: Issues that mention the node
+        run: |
+          # ok: hpm-scripts-no-impersonation-or-state-cheats
+          gh issue list --search "anvil" --state open --json title
+      - name: A node started from saved state
+        # ruleid: hpm-scripts-no-impersonation-or-state-cheats
+        run: anvil --port 8549 --state "$RUNNER_TEMP/state.json" &
+      - name: Ordinary HTTP requests are not JSON-RPC
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # ok: hpm-scripts-rpc-method-literal
+          curl -fsS -X POST https://hooks.example.com/notify -H 'content-type: application/json' -d '{"method":"GET","url":"https://example.com/health"}'
+          # ok: hpm-scripts-rpc-method-literal
+          curl -fsSL -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'content-type: application/json' --data @metadata.json "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=metadata.json"
+          # ok: hpm-scripts-rpc-method-literal
+          jq -n --arg verb "$VERB" '{method:$verb,url:"https://example.com"}' > request.json
+      - name: JSON-RPC to the node
+        run: |
+          # ruleid: hpm-scripts-rpc-method-literal
+          curl -fsS http://127.0.0.1:8545 -H 'content-type: application/json' --data-binary @body.json
+          # ruleid: hpm-scripts-rpc-method-literal
+          curl -fsS "$BASE_RPC_URL" -d '{"id":1,"method":"'"$METHOD"'","params":[]}'
+          # ruleid: hpm-scripts-rpc-method-literal
+          curl -fsS https://example.com/rpc -d '{"jsonrpc":"2.0","id":1,"method":"GET","params":[]}'

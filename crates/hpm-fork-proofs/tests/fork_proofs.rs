@@ -2,7 +2,8 @@
 //! `FC-01`, `FC-10`).
 //!
 //! Strictly enforces:
-//! - ZERO account impersonation or cheatcodes anywhere in this file.
+//! - ZERO account impersonation or state cheats anywhere in this file; the clock moves only through
+//!   `ChainClock`.
 //! - ZERO `alloy-signer-local` imports (all signing occurs strictly inside `hpm-exec`).
 //! - Real ECDSA-signed EIP-1559 transactions executed on live ephemeral Foundry `anvil` nodes.
 
@@ -545,6 +546,11 @@ async fn e2e_mainnet_real_eoa_compile_lower_revm_broadcast_parity() {
     );
     assert!(eligible && planned.plan.response.can_approve);
 
+    // The runtime broadcasts only under the harness's write permit, released once it settled.
+    let permit = harness
+        .write_permit()
+        .await
+        .expect("hold the harness's write permit while the runtime broadcasts");
     let broadcast = runtime
         .execute_approved(ExecuteApprovedRequest {
             bundle: &sim_out.sealed.bundle,
@@ -567,6 +573,10 @@ async fn e2e_mainnet_real_eoa_compile_lower_revm_broadcast_parity() {
         .wait_for_receipt(tx_hash, Duration::from_secs(15))
         .await
         .expect("wait for mined Anvil receipt");
+    permit
+        .release()
+        .await
+        .expect("every broadcast under the permit settled");
     assert!(
         receipt.status(),
         "real guarded WETH9 + ERC-4626 bundle must succeed on Anvil (status == 1)"
@@ -644,6 +654,10 @@ async fn e2e_mainnet_real_eoa_compile_lower_revm_broadcast_parity() {
     assert_eq!(anvil_post_vault_weth, ONE_ETH);
     assert_eq!(anvil_post_mc3_weth, U256::ZERO);
     assert_eq!(anvil_post_allowance, U256::ZERO);
+    harness
+        .finish()
+        .await
+        .expect("the node this proof started answered every call");
 }
 
 #[tokio::test]
@@ -822,6 +836,11 @@ async fn e2e_base_chain_real_eoa_guarded_execution() {
         "explicit Base attestation must enable can_approve"
     );
 
+    // The runtime broadcasts only under the harness's write permit, released once it settled.
+    let permit = harness
+        .write_permit()
+        .await
+        .expect("hold the harness's write permit while the runtime broadcasts");
     let broadcast = runtime
         .execute_approved(ExecuteApprovedRequest {
             bundle: &sim_out.sealed.bundle,
@@ -843,6 +862,10 @@ async fn e2e_base_chain_real_eoa_guarded_execution() {
         .wait_for_receipt(tx_hash, Duration::from_secs(15))
         .await
         .expect("Base receipt");
+    permit
+        .release()
+        .await
+        .expect("every broadcast under the permit settled");
     assert!(
         receipt.status(),
         "Base guarded bundle must succeed on-chain"
@@ -903,6 +926,10 @@ async fn e2e_base_chain_real_eoa_guarded_execution() {
         "Base 0-wei share parity"
     );
     assert_eq!(anvil_post_shares, ONE_ETH);
+    harness
+        .finish()
+        .await
+        .expect("the node this proof started answered every call");
 }
 
 #[tokio::test]
@@ -1065,6 +1092,11 @@ async fn fc10_live_anvil_competing_tx_drift_reverts_guard_atomically() {
 
     // 3. Now user #1 broadcasts the pre-approved guarded bundle via Broadcaster ->
     //    HpmPostConditionGuard.assertPostConditions MUST atomically revert on-chain (status == 0)!
+    // The runtime broadcasts only under the harness's write permit, released once it settled.
+    let permit = harness
+        .write_permit()
+        .await
+        .expect("hold the harness's write permit while the runtime broadcasts");
     let broadcast = runtime
         .execute_approved(ExecuteApprovedRequest {
             bundle: &sim_out.sealed.bundle,
@@ -1086,6 +1118,10 @@ async fn fc10_live_anvil_competing_tx_drift_reverts_guard_atomically() {
         .wait_for_receipt(tx_hash, Duration::from_secs(15))
         .await
         .expect("wait for drifted tx receipt");
+    permit
+        .release()
+        .await
+        .expect("every broadcast under the permit settled");
     assert!(
         !receipt.status(),
         "FC-10: HpmPostConditionGuard MUST atomically revert on-chain (status == 0) when competing tx drifts share price!"
@@ -1136,6 +1172,10 @@ async fn fc10_live_anvil_competing_tx_drift_reverts_guard_atomically() {
     assert_eq!(user_post_shares, U256::ZERO);
     assert_eq!(user_wrapped_after, U256::ZERO);
     assert_eq!(mc3_post_weth, U256::ZERO);
+    harness
+        .finish()
+        .await
+        .expect("the node this proof started answered every call");
 }
 
 #[tokio::test]
@@ -1220,6 +1260,11 @@ async fn fc01_hpm_exec_blocks_tampered_bundle_and_expired_cert_before_anvil_broa
     raw_data[last_idx] ^= 0x01;
     tampered.transactions[0].data = bytes::Bytes::from(raw_data);
 
+    // The runtime broadcasts only under the harness's write permit, released once it settled.
+    let permit = harness
+        .write_permit()
+        .await
+        .expect("hold the harness's write permit while the runtime broadcasts");
     let tamper_err = runtime
         .execute_approved(ExecuteApprovedRequest {
             bundle: &tampered,
@@ -1298,6 +1343,10 @@ async fn fc01_hpm_exec_blocks_tampered_bundle_and_expired_cert_before_anvil_broa
         dry_err.is_err(),
         "DryRunPreview must fail closed before broadcast"
     );
+    permit
+        .release()
+        .await
+        .expect("every broadcast under the permit settled");
 
     // 5. Verify directly on live Anvil that EOA nonce AND block height stayed 100% UNCHANGED!
     let post_header = harness.latest_header().await.expect("post header");
@@ -1314,6 +1363,10 @@ async fn fc01_hpm_exec_blocks_tampered_bundle_and_expired_cert_before_anvil_broa
         post_header.block_number, pre_header.block_number,
         "FC-01: zero transactions may reach Anvil mempool when pre-broadcast gate rejects"
     );
+    harness
+        .finish()
+        .await
+        .expect("the node this proof started answered every call");
 }
 
 #[tokio::test]
@@ -1433,6 +1486,10 @@ async fn e2e_wallet_history_analytics_arbitrary_fresh_eoa_on_anvil() {
         cached.history.cached_timestamp_resolutions >= 2,
         "second history run must reuse redb timestamp cache"
     );
+    harness
+        .finish()
+        .await
+        .expect("the node this proof started answered every call");
 }
 
 const SRC_SPOKE_POOL_MAINNET: Address = address!("0x5c7BCd6E7De5423a257D81B442095A1a6ced35C5");
@@ -1979,6 +2036,11 @@ async fn b1_m2_live_anvil_wave1_cross_chain_saga_live_store_and_verified_settlem
         .expect("Wave-1 SimulationCertificate");
     let wave1_exec_id = sim_out.sealed.execution_id;
 
+    // The runtime broadcasts only under the harness's write permit, released once it settled.
+    let permit = harness
+        .write_permit()
+        .await
+        .expect("hold the harness's write permit while the runtime broadcasts");
     // B1 Check 1: Saga is still CreditReserved (NOT PostAsyncApproved) -> MUST reject before broadcast!
     let not_approved = runtime
         .execute_approved(ExecuteApprovedRequest {
@@ -2125,6 +2187,10 @@ async fn b1_m2_live_anvil_wave1_cross_chain_saga_live_store_and_verified_settlem
         .wait_for_receipt(tx_hash, Duration::from_secs(15))
         .await
         .expect("Wave-1 receipt");
+    permit
+        .release()
+        .await
+        .expect("every broadcast under the permit settled");
     assert!(
         receipt.status(),
         "Wave-1 destination tx must succeed on Anvil"
@@ -2152,6 +2218,10 @@ async fn b1_m2_live_anvil_wave1_cross_chain_saga_live_store_and_verified_settlem
     assert_eq!(settled.post_async_tx_hash, Some(tx_hash));
     assert_eq!(settled.post_async_block_hash, receipt.block_hash);
     assert_eq!(settled.post_async_block_number, receipt.block_number);
+    harness
+        .finish()
+        .await
+        .expect("the node this proof started answered every call");
 }
 
 #[tokio::test]
@@ -2553,6 +2623,11 @@ use "wrap_eth" {{
     );
     assert!(eligible && planned.plan.response.can_approve);
 
+    // The runtime broadcasts only under the harness's write permit, released once it settled.
+    let permit = harness
+        .write_permit()
+        .await
+        .expect("hold the harness's write permit while the runtime broadcasts");
     let broadcast = runtime
         .execute_approved(ExecuteApprovedRequest {
             bundle: &sim_out.sealed.bundle,
@@ -2575,6 +2650,10 @@ use "wrap_eth" {{
         .wait_for_receipt(tx_hash, Duration::from_secs(15))
         .await
         .expect("wait for mined Anvil receipt");
+    permit
+        .release()
+        .await
+        .expect("every broadcast under the permit settled");
     assert!(
         receipt.status(),
         "real guarded HCL-module WETH wrap must succeed on Anvil (status == 1)"
@@ -2630,6 +2709,10 @@ use "wrap_eth" {{
         revm_gas, receipt.gas_used,
         "HCL module dogfooding 0-gas parity between REVM 42 and live Anvil"
     );
+    harness
+        .finish()
+        .await
+        .expect("the node this proof started answered every call");
 }
 
 #[tokio::test]

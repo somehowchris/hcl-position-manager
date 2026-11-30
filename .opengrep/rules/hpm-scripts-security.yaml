@@ -1,0 +1,208 @@
+rules:
+  # Fixtures: .opengrep/fixtures/scripts/, .opengrep/fixtures/bench/ and
+  # .opengrep/fixtures/.github/ (run `python3 .opengrep/check-fixtures.py` after a change).
+  #
+  # ADR-003 C8 holds spike, evidence and benchmark scripts to a closed allowlist, and CI steps to
+  # every rule here but the closed list. The rules are `generic` and read every file under
+  # scripts/, bench/ (but its generated results) and .github/workflows/: shell with or without an
+  # extension, Python, JSON bodies, heredocs and workflow run steps. They match words, not command
+  # shapes: any word starting with anvil_, hardhat_, tenderly_ or evm_ (a `cast rpc` argument, a
+  # JSON-RPC "method", a variable's value, a Python string, a heredoc line) is a method name, so a
+  # method is caught wherever it is spelled, quoted or not, on its own continuation line or held
+  # in a variable; shell and Python names take other prefixes. Each finding is reported on the
+  # first line of its logical line, joining backslash continuations. Named methods are banned
+  # under all four prefixes in any letter case, as in hpm-rust-security.yaml, and matched whole: a
+  # shell or Python name that only contains one (previous_anvil_reset) is another name. Comment
+  # lines are read too: a line starting with # may sit inside a quoted string or a heredoc and run
+  # code after the quote closes, so comments name only the allowed pair. Where a method is sent
+  # (`cast rpc`, a JSON-RPC "method", web3's make_request), it must be one plain literal word, so
+  # the allowlist can read it.
+  - id: hpm-scripts-closed-rpc-allowlist
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      ADR-003 C8 violation (closed allowlist): a spike, evidence or benchmark script may name no
+      anvil_*, hardhat_*, tenderly_* or evm_* RPC method anywhere, comments included (a
+      `cast rpc` argument on its own line or after a line continuation, a quoted name, a
+      JSON-RPC "method", a variable holding a method or a piece of one) except exactly
+      evm_increaseTime and evm_mine under C1 to C3 and C5, and use no Forge vm.* cheatcode. The
+      pinned base-anvil also accepts aliases that reach the same states (hardhat_setBalance,
+      hardhat_setStorageAt, hardhat_setCode, hardhat_setNonce, hardhat_mine, evm_snapshot,
+      evm_revert, anvil_snapshot, anvil_revert, anvil_reset, anvil_rollback, anvil_reorg,
+      anvil_loadState, anvil_setBlockTimestampInterval); a shell or Python name takes another
+      prefix, and allowing another method needs a further amendment.
+    metadata:
+      category: security
+      hpm_spec: "ADR-003 C8"
+    pattern-either:
+      - pattern-regex: '^(?:[^\n]*\\\n)*?[^\n]*?\b(?!evm_(?:increaseTime|mine)\b)(?:anvil|hardhat|tenderly|evm)_[^\n]*'
+      - pattern-regex: '^(?:[^\n]*\\\n)*?[^\n]*?\bvm\.[A-Za-z][^\n]*'
+    # CI workflows are held to the named, clock, hidden-text and method-literal rules, not to the
+    # closed list: evm-security.yml lists the banned prefixes ("anvil_", "evm_") to check that
+    # eRPC refuses them.
+    paths:
+      include:
+        - "scripts/**"
+        - "bench/**"
+      exclude:
+        - "bench/results/**"
+
+  - id: hpm-scripts-no-impersonation-or-state-cheats
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      ADR-003 violation: spike, evidence and benchmark scripts and CI steps MUST NOT impersonate
+      accounts (impersonateAccount, autoImpersonateAccount, impersonateSignature,
+      sendImpersonatedTransaction, vm.prank, vm.startPrank, --auto-impersonate,
+      eth_sendUnsignedTransaction), cheat on state (setBalance, addBalance, setStorageAt, setCode,
+      setNonce, setAccountNonce, dealERC20, setERC20Balance, setERC20Allowance, setRpcUrl,
+      setChainId, setCoinbase, setExecutor, setBlockGasLimit, setMinGasPrice,
+      setNextBlockBaseFeePerGas, dropTransaction, dropAllTransactions, removePoolTransactions,
+      vm.deal, vm.store, vm.etch, web3's w3.testing helpers, or a node started with --load-state,
+      --block-time, --mixed-mining, or --state or --init in the node's own argument list: a
+      command whose program word names anvil, or a Python argument vector whose first element
+      does) or rewind the clock or the state (snapshot, revert, reset, rollback, reorg,
+      loadState; ADR-003 C2), under any of the anvil_, hardhat_, tenderly_ or evm_ prefixes,
+      matched whole; fund fresh keys with signed transactions instead.
+    metadata:
+      category: security
+      hpm_spec: "ADR-003 C2 / C8 / SPEC-03"
+    pattern-either:
+      - pattern-regex: '^(?:[^\n]*\\\n)*?[^\n]*?(?<![A-Za-z0-9_])(?i:(?:anvil|hardhat|tenderly|evm)_(?:impersonateAccount|stopImpersonatingAccount|autoImpersonateAccount|impersonateSignature|sendImpersonatedTransaction))\b[^\n]*'
+      - pattern-regex: '^(?:[^\n]*\\\n)*?[^\n]*?(?<![A-Za-z0-9_])(?i:(?:anvil|hardhat|tenderly|evm)_(?:setBalance|addBalance|setStorageAt|setCode|setNonce|setAccountNonce|dealERC20|setERC20Balance|setERC20Allowance|setRpcUrl|setChainId|setCoinbase|setExecutor|setBlockGasLimit|setMinGasPrice|setNextBlockBaseFeePerGas|dropTransaction|dropAllTransactions|removePoolTransactions))\b[^\n]*'
+      - pattern-regex: '^(?:[^\n]*\\\n)*?[^\n]*?(?<![A-Za-z0-9_])(?i:(?:anvil|hardhat|tenderly|evm)_(?:snapshot|revert|reset|rollback|reorg|loadState))\b[^\n]*'
+      - pattern-regex: '^(?:[^\n]*\\\n)*?[^\n]*?(?:\bvm\.(?:prank|startPrank|deal|store|etch)\b|--(?:auto-impersonate|load-state|block-time|mixed-mining)\b|\b(?i:eth_sendUnsignedTransaction)\b|\.testing\.)[^\n]*'
+      # --state and --init are common flag names (gh issue list --state); they are the node's
+      # state loaders in the node's own argument list: a command whose program word names anvil
+      # (anvil, "$BIN/base-anvil", ${ANVIL:-anvil}), at the start of a command (after ;, &&, ||,
+      # |, (, $(, a backtick, then/do/else, a workflow run:, sh -c ' or eval ", the arguments of
+      # docker or podman run, variable assignments and wrappers such as nohup, env or
+      # timeout 600), through the end of the command, line continuations included; and a Python
+      # argument vector whose first element names anvil.
+      - pattern-regex: '^(?<!\\\n)(?:(?:[^\n]*\\\n)*?[^\n]*?(?:[;&|(`{]|\$\(|\brun:|\b(?:then|do|else)\b|(?<![\w-])-[A-Za-z]*c[ \t]+[''"]|\beval[ \t]+[''"]?|\b(?:docker|podman)(?:[ \t]+container)?[ \t]+run\b(?:(?:[ \t]|\\\n)+(?:"[^"\n]*"|''[^''\n]*''|[^\s;&|()"''])+)*?(?:[ \t]|\\\n)+))?[ \t]*(?:[A-Za-z_]\w*=[^\s;&|]*[ \t]+)*(?:(?:exec|nohup|setsid|sudo|time|command|env|nice|timeout|stdbuf|xargs)\b(?:[ \t]+(?:-[^\s;&|]*|[A-Za-z_]\w*=[^\s;&|]*|\d[^\s;&|]*))*[ \t]+)*[^\s;&|()<>]*(?i:anvil)[^\s;&|()<>]*(?:(?:[ \t]|\\\n)+(?:"[^"\n]*"|''[^''\n]*''|\d*>&\d|[^\s;&|()"''])+)*?(?:[ \t]|\\\n)+--(?:state|init)(?![\w-])[^\n]*'
+      - pattern-regex: '^[^\n]*?\[\s*(?:"[^"\n]*(?i:anvil)[^"\n]*"|''[^''\n]*(?i:anvil)[^''\n]*''|[\w.]*?(?i:anvil)[\w.]*)\s*,[^\]]*?["'']--(?:state|init)(?![\w-])[^\n]*'
+    paths:
+      include:
+        - "scripts/**"
+        - "bench/**"
+        - ".github/workflows/**"
+      exclude:
+        - "bench/results/**"
+
+  - id: hpm-scripts-forward-only-clock
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      ADR-003 Amendment 1 (C1, C2) violation: scripts may move a local fork's clock only
+      forward, with evm_increaseTime followed by evm_mine (or evm_mine alone); every other clock
+      method (increaseTime, setNextBlockTimestamp, setTime, mine, mine_detailed,
+      setBlockTimestampInterval, removeBlockTimestampInterval, setIntervalMining, setAutomine)
+      stays forbidden under any of the anvil_, hardhat_, tenderly_ or evm_ prefixes, as do the
+      rewinds banned by hpm-scripts-no-impersonation-or-state-cheats.
+    metadata:
+      category: security
+      hpm_spec: "ADR-003 C1-C2"
+    pattern-regex: '^(?:[^\n]*\\\n)*?[^\n]*?(?<![A-Za-z0-9_])(?!evm_(?:increaseTime|mine)\b)(?i:(?:anvil|hardhat|tenderly|evm)_(?:increaseTime|setNextBlockTimestamp|setTime|mine|mine_detailed|setBlockTimestampInterval|removeBlockTimestampInterval|setIntervalMining|setAutomine|setAutoMine))\b[^\n]*'
+    paths:
+      include:
+        - "scripts/**"
+        - "bench/**"
+        - ".github/workflows/**"
+      exclude:
+        - "bench/results/**"
+
+  - id: hpm-scripts-no-hidden-rpc-method-text
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      ADR-003 C8 violation: scripts spell method names in plain text, so the allowlist can read
+      them. Refused: an escape that encodes an ASCII letter, digit or underscore ($'\x5f',
+      \u005f in a JSON body, \137, \N{...}; write the character), a quote pair inside a word
+      (ev''m_snapshot) and a backslash line continuation that joins two pieces of one word
+      (ev\ + newline + m_snapshot; continue a command after a space).
+    metadata:
+      category: security
+      hpm_spec: "ADR-003 C8"
+    pattern-either:
+      - pattern-regex: '^[^\n]*\\(?:x|\\?u00|U000000|u\{0*)(?:3[0-9]|4[1-9a-fA-F]|5[0-9aAfF]|6[1-9a-fA-F]|7[0-9aA])[^\n]*'
+      - pattern-regex: '^[^\n]*\\(?:0?(?:6[0-7]|7[01])|1[0-7][0-7])(?![0-9])[^\n]*'
+      - pattern-regex: '^[^\n]*\\N\{[^\n]*'
+      - pattern-regex: '^[^\n]*[A-Za-z0-9_](?:''''|"")[A-Za-z0-9_][^\n]*'
+      - pattern-regex: '^[^\n]*[A-Za-z0-9_''"]\\\n[A-Za-z0-9_''"][^\n]*'
+    paths:
+      include:
+        - "scripts/**"
+        - "bench/**"
+        - ".github/workflows/**"
+      exclude:
+        - "bench/results/**"
+
+  - id: hpm-scripts-rpc-method-literal
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      ADR-003 C8 violation: a script names the method of every JSON-RPC request as one plain
+      literal word (`cast rpc evm_mine`, "method":"eth_chainId", make_request("eth_chainId",
+      ...)), so the closed allowlist can read it. Refused: a `cast rpc` (or `<any binary> rpc`)
+      whose first argument after its options is not a plain method word (a variable, an
+      expansion, a quoted or escaped piece); a "method" (or jq's method:$m) taken from a
+      variable or assembled, inside a JSON-RPC object (one that holds a "jsonrpc" key) or in a
+      command sent to a node URL; a request body read from a file or stdin (curl -d @file,
+      --data-binary @-, wget --post-file) in a command sent to a node URL; and a make_request
+      with a computed method, however the command is continued across lines. A node URL is a
+      loopback address (127.0.0.1, localhost, [::1], 0.0.0.0) or a variable the scripts use for
+      one: $L, or any name holding RPC, NODE, ANVIL or FORK ($BASE_RPC_URL, ${FORK_URL}). An
+      HTTP request elsewhere ("method":"GET" in a webhook body, an upload of metadata.json) is
+      not JSON-RPC.
+    metadata:
+      category: security
+      hpm_spec: "ADR-003 C8"
+    patterns:
+      - pattern-either:
+          # `<binary> rpc [options] <method>`: the first argument after the options must be a
+          # plain method word, bare or wrapped whole in one pair of quotes. The option list is
+          # possessive, so the method is never re-read as an option value.
+          - pattern-regex: '(?<![^\s;&|(`])[^\s;&|()`#]+(?:[ \t]|\\\n)++rpc(?:[ \t]|\\\n)++(?:(?:--(?:raw|flashbots|insecure|accept-invalid-certs|no-proxy|curl|json|quiet|help)|-[hqj])(?=[ \t]|\\\n)(?:[ \t]|\\\n)++|--?[A-Za-z][\w-]*+(?:=[^\s;&|()]*+|(?:[ \t]|\\\n)++[^\s;&|()]++)(?:[ \t]|\\\n)++)*+(?!(?:[a-z][a-z0-9]*_[A-Za-z0-9_]+|"[a-z][a-z0-9]*_[A-Za-z0-9_]+"|''[a-z][a-z0-9]*_[A-Za-z0-9_]+'')(?:[ \t;&|)]|\\\n|$))(?:\\\n|[^\n;&|)])*'
+          # A "method" (also with escaped quotes) whose value is not one plain word, or jq's
+          # {method: $m}, inside a JSON-RPC object (balanced braces, three levels deep, holding a
+          # "jsonrpc" key) or in a logical command line that names a node URL.
+          - patterns:
+              - pattern-either:
+                  - pattern-regex: '(?:"method\\?"|''method'')\s*+:\s*+(?!(?:\\?"|'')[a-z][a-z0-9]*_[A-Za-z0-9_]+(?:\\?"|''))'
+                  - pattern-regex: '\bmethod\s*:\s*\$'
+              - pattern-either:
+                  - pattern-regex: '\{(?=(?:[^{}]|\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\})*?jsonrpc)(?:[^{}]|\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\})*\}'
+                  - pattern-regex: '^(?<!\\\n)(?=(?:[^\n]*\\\n)*[^\n]*(?:\$\{?(?:L|[A-Za-z0-9_]*(?i:rpc|node|anvil|fork)[A-Za-z0-9_]*)\b|(?<![\w.-])(?i:https?://)?(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost|\[::1\]|0\.0\.0\.0)(?![\w.-])))(?:[^\n]*\\\n)*[^\n]*'
+          # A request body read from a file or stdin, in a logical command line that names a node
+          # URL.
+          - patterns:
+              - pattern-regex: '(?<![\w-])(?:(?:-d|--data(?:-binary|-raw|-ascii|-urlencode)?|--json)(?:[ \t]+|=)[''"]?@|--(?:post|body)-file(?:[ \t]+|=))'
+              - pattern-regex: '^(?<!\\\n)(?=(?:[^\n]*\\\n)*[^\n]*(?:\$\{?(?:L|[A-Za-z0-9_]*(?i:rpc|node|anvil|fork)[A-Za-z0-9_]*)\b|(?<![\w.-])(?i:https?://)?(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost|\[::1\]|0\.0\.0\.0)(?![\w.-])))(?:[^\n]*\\\n)*[^\n]*'
+          # web3.py: the method of make_request is a literal.
+          - pattern-regex: '\bmake_request\s*+\(\s*+(?!["''][a-z][a-z0-9]*_[A-Za-z0-9_]+["'']\s*,)[^\n]*'
+      - pattern-not-regex: '^[ \t]*#[^"''\n]*$'
+    paths:
+      include:
+        - "scripts/**"
+        - "bench/**"
+        - ".github/workflows/**"
+      exclude:
+        - "bench/results/**"
+        - "*.py"
+
+  - id: hpm-scripts-py-rpc-method-literal
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      ADR-003 C8 violation: a Python script names the method of every web3 make_request as one
+      plain string literal (make_request("eth_chainId", ...)), so the closed allowlist can read it.
+    metadata:
+      category: security
+      hpm_spec: "ADR-003 C8"
+    patterns:
+      - pattern-regex: '\bmake_request\s*+\(\s*+(?!["''][a-z][a-z0-9]*_[A-Za-z0-9_]+["'']\s*,)[^\n]*'
+      - pattern-not-regex: '^[ \t]*#[^"''\n]*$'
+    paths:
+      include:
+        - "scripts/**/*.py"
+        - "bench/**/*.py"
