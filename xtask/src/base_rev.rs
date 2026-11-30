@@ -149,8 +149,10 @@ impl fmt::Display for PinError {
 ///
 /// Every line that starts with `<var>=` after leading whitespace counts, so a second one is
 /// `Repeated`. The one assignment must sit at the start of the line and give an unquoted full
-/// commit id, then the line end or a space or tab: Bash ends an assignment word only at a blank
-/// (or an operator), so `<sha>#note`, `<sha>\r` and `<sha>\f` assign more than the commit.
+/// commit id, then the line end, or blanks and an optional `#` comment
+/// ([`only_a_comment_follows`]). Bash ends an assignment word only at a blank (or an operator),
+/// so `<sha>#note`, `<sha>\r` (a CRLF line) and `<sha>\f` assign more than the commit, and
+/// `<sha> cmd` sets it for `cmd` alone.
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary-crate private module; plain `pub` trips unreachable_pub"
@@ -159,7 +161,8 @@ pub(crate) fn pin_assignment<'s>(
     script: &'s str,
     var: &'static str,
 ) -> Result<CommitId<'s>, PinError> {
-    let mut assignments = script.lines().filter(|line| {
+    // Bash splits lines at `\n` only: a CRLF line keeps its `\r` in the value.
+    let mut assignments = script.split('\n').filter(|line| {
         line.trim_start()
             .strip_prefix(var)
             .is_some_and(|rest| rest.starts_with('='))
@@ -171,7 +174,7 @@ pub(crate) fn pin_assignment<'s>(
     line.strip_prefix(var)
         .and_then(|rest| rest.strip_prefix('='))
         .and_then(|value| value.split_at_checked(COMMIT_HEX_DIGITS))
-        .filter(|(_, rest)| rest.chars().next().is_none_or(ends_the_word))
+        .filter(|(_, rest)| only_a_comment_follows(rest))
         .and_then(|(commit, _)| CommitId::parse(commit))
         .ok_or_else(|| PinError::Malformed {
             var,
@@ -184,9 +187,15 @@ fn node_commit(script: &str) -> Result<CommitId<'_>, PinError> {
     pin_assignment(script, NODE_COMMIT_VAR)
 }
 
-/// Whether `c` ends a Bash assignment word after the commit: a blank (space or tab).
-const fn ends_the_word(c: char) -> bool {
-    matches!(c, ' ' | '\t')
+/// Whether `rest`, the text after the commit, leaves the line a plain assignment: nothing, or
+/// blanks (space or tab, which end the word) optionally followed by a `#` comment. Any other
+/// character glued to the commit joins the value, and a word after the blanks would make the
+/// assignment a temporary environment for a command instead.
+fn only_a_comment_follows(rest: &str) -> bool {
+    let after_blanks = rest.trim_start_matches([' ', '\t']);
+    rest.is_empty()
+        || (after_blanks.len() < rest.len()
+            && (after_blanks.is_empty() || after_blanks.starts_with('#')))
 }
 
 /// A git URL reduced to `host/owner/repo`, lowercase: any scheme (`https`, `http`, `ssh`, `git`,
@@ -1500,6 +1509,8 @@ mod tests {
             format!("BASE_NODE_COMMIT={PINNED}\r"),
             format!("BASE_NODE_COMMIT={PINNED}\x0b"),
             format!("BASE_NODE_COMMIT={PINNED}\x0c# form feed"),
+            format!("BASE_NODE_COMMIT={PINNED} echo hi"),
+            format!("BASE_NODE_COMMIT={PINNED}\t; echo hi"),
         ] {
             assert_eq!(
                 node_commit(&line),
@@ -1507,6 +1518,17 @@ mod tests {
                 "{line:?}: Bash would assign more than the commit"
             );
         }
+    }
+
+    #[test]
+    fn base_rev_pin_grammar_keeps_a_crlf_line_ending_in_the_value() {
+        // Bash splits lines at `\n` only, so a CRLF script assigns `<sha>\r`.
+        let line = format!("BASE_NODE_COMMIT={PINNED}\r");
+        assert_eq!(
+            node_commit(&format!("#!/bin/bash\r\n{line}\nVERSION=v1.5.1\r\n")),
+            Err(malformed(&line)),
+            "a CRLF line assigns more than the commit"
+        );
     }
 
     #[test]
