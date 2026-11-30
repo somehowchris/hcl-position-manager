@@ -577,6 +577,11 @@ pub async fn post_analyze(
     state.metrics().record_history_analyze(elapsed_us);
 
     let export_dto = HistoricalAnalyticsExportDto::from_domain(&bundle.export);
+    // One row per open lot. The ledger keeps each acquisition as its own lot under every
+    // cost-basis method, so a weighted-average position lists one row per acquisition, each with
+    // its own acquisition date and original quantity and its share of the position's pooled basis
+    // (the rows sum to the pool). A weighted-average disposal used to collapse the position into
+    // a single pooled `weighted_avg_pool` row.
     let lots: Vec<TaxLotDto> = bundle
         .lot_ledger
         .open_lots()
