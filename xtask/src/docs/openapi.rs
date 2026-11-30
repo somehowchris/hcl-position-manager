@@ -66,13 +66,12 @@ struct GroupDraft<'a> {
 }
 
 /// Override pages exist only to carry `showAskAi: false` (Vocs reads `OpenAPI` page frontmatter
-/// only from a page at the exact route). They mirror the generated header with Vocs'
+/// only from a page at the exact route). They render the group header with Vocs'
 /// `# title [subtitle]` syntax, the index re-adds `<OpenApi.Endpoints />`, and
 /// `searchPriority: 0` keeps them out of search.
 ///
-/// Known Vocs artefact: Vocs wraps an override in `<div data-v-openapi-intro id={group.id}>` and
-/// slugs the `# {name}` heading to the same id, so each group page carries `id="{name}"` twice.
-/// `#{name}` still lands on the group header, and nothing links to it.
+/// Vocs assigns the group fragment to the intro wrapper. The heading's API label gives it a
+/// distinct slug while keeping that group fragment stable.
 fn emit_override_pages(spec: &Value, files: &mut GeneratedFiles) -> Result<(), String> {
     let title = info_text(spec, "title")?;
     let description = info_text(spec, "description")?;
@@ -93,7 +92,7 @@ fn emit_override_pages(spec: &Value, files: &mut GeneratedFiles) -> Result<(), S
             None,
             SearchIndexing::Unindexed,
         );
-        let _ = write!(page, "# {}", group.name);
+        let _ = write!(page, "# {} API", group.name);
         if let Some(text) = group.description {
             let _ = write!(page, " [{}]", subheading(text)?);
         }
@@ -534,7 +533,7 @@ mod tests {
         assert_eq!(
             files.get("docs/pages/api/gamma.mdx").map(String::as_str),
             Some(
-                "---\ntitle: gamma · Demo API (demo)\nshowAskAi: false\nsearchPriority: 0\n---\n\n# gamma\n"
+                "---\ntitle: gamma · Demo API (demo)\nshowAskAi: false\nsearchPriority: 0\n---\n\n# gamma API\n"
             ),
             "an undeclared tag has no subtitle"
         );
@@ -548,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn override_pages_mirror_the_spec_text_verbatim() {
+    fn override_pages_keep_tag_descriptions_verbatim() {
         let files = pages(&sample());
         for (name, description) in [
             ("alpha", "Alpha routes (FC-07)"),
@@ -558,7 +557,10 @@ mod tests {
                 .get(&format!("docs/pages/api/{name}.mdx"))
                 .expect("group page");
             assert!(
-                page.ends_with(&format!("\n# {name} [{}]\n", mdx_escape_cell(description))),
+                page.ends_with(&format!(
+                    "\n# {name} API [{}]\n",
+                    mdx_escape_cell(description)
+                )),
                 "{name}: subtitle is the escaped tag description, ids included: {page}"
             );
         }
