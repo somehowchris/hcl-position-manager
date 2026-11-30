@@ -516,7 +516,7 @@
       ],
       "name": "hpm-fork-proofs",
       "public_api_counts": {
-        "consts": 17,
+        "consts": 18,
         "enums": 15,
         "functions": 12,
         "structs": 17,

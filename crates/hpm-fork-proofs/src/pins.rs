@@ -3,12 +3,13 @@
 //! - **The base-anvil build** ([`BASE_ANVIL_BUILD`]). The harness resolves the build directory as
 //!   `scripts/base-anvil/verify.sh` does and qualifies the build before it launches a node
 //!   ([`crate::AnvilNode::qualify`]). It copies the installed `anvil` into a fresh directory only
-//!   this process writes and makes both read-only, then checks the copy: its SHA-256 must equal
-//!   the digest compiled into this crate for the platform ([`PlatformDigest`], derived from the
-//!   release archive whose SHA-256 `install.sh` pins), and only then is the copy run, as
-//!   `anvil --version`, which must report the pinned version and commit. The node runs from that
-//!   same copy ([`NodeExecutable`]), so the bytes checked are the bytes that run, and nothing in
-//!   the writable install directory vouches for itself.
+//!   this process writes and makes both read-only, then checks the copy: its SHA-256, computed in
+//!   this process, must equal the digest compiled into this crate for the platform
+//!   ([`PlatformDigest`], derived from the release archive whose SHA-256 `install.sh` pins), and
+//!   only then is the copy run, as `anvil --version`, which must report the pinned version and
+//!   commit. The node runs from that same copy ([`NodeExecutable`]), in a cleared environment,
+//!   so the bytes checked are the bytes that run, and nothing in the writable install directory
+//!   or on `PATH` vouches for them.
 //! - **The Base fork RPC** ([`base_fork_url`]), never publicnode by default.
 //! - **One fork block per scenario** ([`ForkScenario`], the pin table).
 //!
@@ -26,6 +27,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use alloy_primitives::{B256, b256};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 use crate::error::ForkProofError;
@@ -305,8 +307,6 @@ pub enum BinaryRefusal {
         /// Why the operating system refused it.
         kind: io::ErrorKind,
     },
-    /// Neither `sha256sum` nor `shasum` could hash the binary.
-    NoDigest,
     /// The binary's SHA-256 differs from the pinned digest for this platform.
     Checksum {
         /// The pinned digest.
@@ -339,7 +339,6 @@ impl fmt::Display for BinaryRefusal {
                 f,
                 "cannot be copied into or run from a private read-only run directory under TMPDIR ({kind}); TMPDIR must be writable and allow exec"
             ),
-            Self::NoDigest => f.write_str("neither sha256sum nor shasum could hash it"),
             Self::Checksum { expected, found } => write!(
                 f,
                 "SHA-256 {found} differs from the pinned {expected}; reinstall with scripts/base-anvil/install.sh"
@@ -390,7 +389,45 @@ impl NodeExecutable {
     pub const fn is_checked_copy(&self) -> bool {
         self.staged.is_some()
     }
+
+    /// A command that runs this executable, for `--version` and for the node alike.
+    ///
+    /// A checked copy starts from an empty environment that keeps only [`CHECKED_COPY_ENV`], so
+    /// nothing else this process inherited (the dynamic loader's `LD_PRELOAD` or
+    /// `LD_LIBRARY_PATH`, a `FOUNDRY_*` setting) reaches the checked bytes. Stock `anvil`
+    /// inherits the whole environment, as it always did.
+    #[must_use]
+    pub fn command(&self) -> Command {
+        let mut command = Command::new(&self.path);
+        if self.staged.is_some() {
+            command.env_clear();
+            for key in CHECKED_COPY_ENV {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+        }
+        command
+    }
 }
+
+/// The environment a checked copy keeps: `HOME` (Foundry's default cache directory), `TMPDIR`,
+/// `RUST_LOG`, and what reaching the fork upstream may need (proxies and extra CA roots).
+pub const CHECKED_COPY_ENV: [&str; 13] = [
+    "HOME",
+    "TMPDIR",
+    "RUST_LOG",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
 
 /// The private run directory of a checked copy. It is read-only while the copy exists; dropping
 /// it makes the directory writable again so the temporary directory can be removed.
@@ -442,7 +479,7 @@ pub(crate) fn stage_and_qualify(
     if found != expected {
         return Err(BinaryRefusal::Checksum { expected, found });
     }
-    check_build(&version_report(executable.path())?, pin)?;
+    check_build(&version_report(&executable)?, pin)?;
     Ok(executable)
 }
 
@@ -476,43 +513,15 @@ fn stage(source: &Path) -> Result<NodeExecutable, BinaryRefusal> {
     })
 }
 
-/// A SHA-256 digest written as exactly 64 hex digits.
-fn hex_digest(hex: &str) -> Option<B256> {
-    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        hex.parse().ok()
-    } else {
-        None
-    }
-}
-
-/// SHA-256 tools tried in order, as `install.sh` does: coreutils, then Perl's `shasum` (macOS).
-const DIGEST_TOOLS: [(&str, &[&str]); 2] = [("sha256sum", &[]), ("shasum", &["-a", "256"])];
-
-/// The SHA-256 of the file at `path`, fed to the first available [`DIGEST_TOOLS`] entry on
-/// standard input (so no path is ever parsed back out of the tool's output).
+/// The SHA-256 of the file at `path`, computed in this process. No program on `PATH` is asked
+/// for it, so nothing outside this crate can vouch for the bytes.
 fn sha256_file(path: &Path) -> Result<B256, BinaryRefusal> {
-    for (tool, args) in DIGEST_TOOLS {
-        let file = File::open(path).map_err(|e| BinaryRefusal::Unusable { kind: e.kind() })?;
-        match Command::new(tool)
-            .args(args)
-            .stdin(file)
-            .stderr(Stdio::null())
-            .output()
-        {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Ok(out) if out.status.success() => {
-                return digest_from_tool_output(&out.stdout).ok_or(BinaryRefusal::NoDigest);
-            }
-            Ok(_) | Err(_) => return Err(BinaryRefusal::NoDigest),
-        }
-    }
-    Err(BinaryRefusal::NoDigest)
-}
-
-/// The digest a SHA-256 tool printed for its standard input (`<digest>  -`).
-fn digest_from_tool_output(stdout: &[u8]) -> Option<B256> {
-    let text = std::str::from_utf8(stdout).ok()?;
-    hex_digest(text.split_whitespace().next()?)
+    let unusable = |e: io::Error| BinaryRefusal::Unusable { kind: e.kind() };
+    let mut file = File::open(path).map_err(unusable)?;
+    let mut hasher = Sha256::new();
+    io::copy(&mut file, &mut hasher).map_err(unusable)?;
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok(B256::from(digest))
 }
 
 /// Runs `run`, retrying while the program is busy (`ETXTBSY`: a child forked elsewhere in the
@@ -532,9 +541,10 @@ pub(crate) fn run_retrying_busy<T>(mut run: impl FnMut() -> io::Result<T>) -> io
 
 /// What the staged copy `binary` prints for `--version`. It is the copy that fails to run, not
 /// the install, so a failure to execute it is a staging refusal (a `noexec` `TMPDIR`).
-fn version_report(binary: &Path) -> Result<String, BinaryRefusal> {
+fn version_report(binary: &NodeExecutable) -> Result<String, BinaryRefusal> {
     let out: Output = run_retrying_busy(|| {
-        Command::new(binary)
+        binary
+            .command()
             .arg("--version")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -1089,7 +1099,7 @@ mod tests {
     }
 
     #[test]
-    fn digest_tool_hashes_the_file_on_standard_input() {
+    fn digest_is_computed_in_process() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("abc");
         std::fs::write(&file, "abc").unwrap();
@@ -1102,14 +1112,6 @@ mod tests {
             Err(BinaryRefusal::Unusable {
                 kind: io::ErrorKind::NotFound
             })
-        );
-        assert_eq!(
-            digest_from_tool_output(format!("{ABC_SHA256}  -\n").as_bytes()).map(|d| d.to_string()),
-            Some(format!("0x{ABC_SHA256}"))
-        );
-        assert_eq!(
-            digest_from_tool_output(b"sha256sum: -: Is a directory\n"),
-            None
         );
     }
 
@@ -1215,6 +1217,53 @@ mod tests {
         );
     }
 
+    /// The checked copy runs with only [`CHECKED_COPY_ENV`] of this process's environment.
+    #[test]
+    fn qualify_runs_the_copy_with_a_cleared_environment() {
+        let build = tempfile::tempdir().unwrap();
+        let seen = build.path().join("env");
+        let script = format!(
+            "#!/bin/sh\n/usr/bin/env > '{}'\nprintf '%s' '{PINNED_REPORT}'\n",
+            seen.display()
+        );
+        let anvil = build.path().join("anvil");
+        std::fs::write(&anvil, script).unwrap();
+        std::fs::set_permissions(&anvil, Permissions::from_mode(0o755)).unwrap();
+        let executable = qualify_as_pinned(build.path(), digest(build.path())).unwrap();
+
+        let seen = std::fs::read_to_string(&seen).unwrap();
+        let names: BTreeSet<&str> = seen
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+            .collect();
+        for (name, _) in std::env::vars_os() {
+            let name = name.to_string_lossy();
+            // The shell itself exports its working directory.
+            if name == "PWD" {
+                continue;
+            }
+            assert_eq!(
+                names.contains(name.as_ref()),
+                CHECKED_COPY_ENV.contains(&name.as_ref()),
+                "`{name}` in the checked copy's environment: {names:?}"
+            );
+        }
+        assert!(
+            std::env::var_os("PATH").is_some() && !names.contains("PATH"),
+            "PATH, set here, never reaches the copy"
+        );
+        let stock = AnvilNode::Stock {
+            bin: PathBuf::from("anvil"),
+        }
+        .qualify()
+        .unwrap();
+        assert!(
+            stock.command().get_envs().next().is_none(),
+            "stock anvil inherits the environment unchanged"
+        );
+        drop(executable);
+    }
+
     #[test]
     fn qualify_never_runs_a_binary_whose_digest_is_not_pinned() {
         let build = fake_build(PINNED_REPORT, 0);
@@ -1250,6 +1299,84 @@ mod tests {
             ),
         }
         assert!(!ran(build.path()), "a self-vouched binary never runs");
+    }
+
+    /// Set when this test binary runs again as the child of a test (see [`rerun_as_child`]).
+    const CHILD_ROLE: &str = "HPM_FORK_PROOFS_TEST_CHILD";
+
+    /// This test binary again, running only the test `name` with [`CHILD_ROLE`] set to `role`.
+    fn rerun_as_child(name: &str, role: &Path) -> Command {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", name, "--nocapture", "--test-threads", "1"])
+            .env(CHILD_ROLE, role)
+            .stdin(Stdio::null());
+        child
+    }
+
+    /// Integrity review ISSUE 1: a `sha256sum` or `shasum` earlier on `PATH` that prints the
+    /// pinned digest cannot vouch for a build that is not the pin. The digest is computed in
+    /// process, so the shim is never asked. The shim has to be on the qualifying process's own
+    /// `PATH`, so the test runs itself again as a child with the shim first on `PATH`.
+    #[test]
+    fn qualify_trusts_no_digest_tool_on_path() {
+        const NAME: &str = "pins::tests::qualify_trusts_no_digest_tool_on_path";
+        /// What the shim prints: a digest the build does not have, recorded as the pin.
+        const PINNED: B256 = B256::repeat_byte(0x5a);
+        if let Some(build) = std::env::var_os(CHILD_ROLE) {
+            let build = PathBuf::from(build);
+            let outcome = qualify_as_pinned(&build, PINNED);
+            assert!(
+                matches!(outcome, Err(BinaryRefusal::Checksum { expected, found }) if expected == PINNED && found != PINNED),
+                "a PATH shim vouched for the build: {outcome:?}"
+            );
+            assert!(!ran(&build), "the unpinned build ran");
+            return;
+        }
+        let build = fake_build(PINNED_REPORT, 0);
+        let shim = tempfile::tempdir().unwrap();
+        for tool in ["sha256sum", "shasum"] {
+            let path = shim.path().join(tool);
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\ncat >/dev/null\necho '{}  -'\n",
+                    hex::encode(PINNED)
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths(std::iter::once(shim.path().to_path_buf()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .unwrap();
+        let shimmed = Command::new("sha256sum")
+            .env("PATH", &path)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&shimmed.stdout).trim(),
+            format!("{}  -", hex::encode(PINNED)),
+            "the shim answers first on PATH"
+        );
+
+        let out = rerun_as_child(NAME, build.path())
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "child: {report}");
+        assert!(
+            report.contains("1 passed"),
+            "the child ran the test: {report}"
+        );
+        assert!(!ran(build.path()), "the unpinned build ran");
     }
 
     #[test]
