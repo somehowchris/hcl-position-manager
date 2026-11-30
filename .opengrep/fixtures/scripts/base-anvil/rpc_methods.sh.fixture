@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Fixture: a spike or evidence script may name exactly evm_increaseTime and evm_mine (ADR-003 C1,
+# C8), however a command is spelled: on one line, across line continuations, quoted, or through a
+# variable. A finding is reported on the first line of the logical command.
+set -euo pipefail
+L=http://127.0.0.1:8545
+CAST=${BASE_ANVIL_HOME:-$HOME/.local/share/hpm/base-anvil}/v1.5.1/cast
+secs=172800
+
+# The allowed pair, one line and continued.
+# ok: hpm-scripts-closed-rpc-allowlist, hpm-scripts-forward-only-clock, hpm-scripts-rpc-method-literal
+"$CAST" rpc evm_increaseTime "$secs" --rpc-url $L >/dev/null; "$CAST" rpc evm_mine --rpc-url $L >/dev/null
+# ok: hpm-scripts-closed-rpc-allowlist, hpm-scripts-forward-only-clock, hpm-scripts-rpc-method-literal
+"$CAST" rpc \
+  --rpc-url "$L" \
+  "evm_mine"
+# ok: hpm-scripts-closed-rpc-allowlist, hpm-scripts-rpc-method-literal
+cast rpc eth_chainId --rpc-url "$L"
+
+# One line.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+cast rpc evm_revert 0x1 --rpc-url "$L"
+
+# A line continuation before the method.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+"$CAST" rpc \
+  evm_revert 0x1 \
+  --rpc-url "$L"
+
+# Several continuations, options first, the method quoted.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-forward-only-clock
+${CAST} rpc \
+  --rpc-url "$L" \
+  'anvil_setBlockTimestampInterval' \
+  12
+
+# An alias of an allowed method is not allowed, nor is a longer name.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-forward-only-clock
+cast rpc anvil_increaseTime 60 --rpc-url "$L"
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-forward-only-clock
+cast rpc "evm_mine_detailed" --rpc-url "$L"
+# ruleid: hpm-scripts-closed-rpc-allowlist
+cast rpc evm_increaseTimeBy 60 --rpc-url "$L"
+
+# Any prefix spelling of a cheat or a rewind.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+cast rpc tenderly_setBalance 0x0000000000000000000000000000000000000001 0x1 --rpc-url "$L"
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+cast rpc hardhat_reset --rpc-url "$L"
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+cast rpc anvil_rollback 1 --rpc-url "$L"
+# A method outside every named list is still outside the closed one.
+# ruleid: hpm-scripts-closed-rpc-allowlist
+cast rpc anvil_nodeInfo --rpc-url "$L"
+
+# A method held in a variable: flagged where it is spelled, and the call with a non-literal method
+# is flagged as well, so a name assembled from pieces cannot pass either.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+method=evm_snapshot
+# ruleid: hpm-scripts-closed-rpc-allowlist
+prefix="evm_"
+assembled="${prefix}revert"
+# ruleid: hpm-scripts-rpc-method-literal
+cast rpc "$method" --rpc-url "$L"
+# ruleid: hpm-scripts-rpc-method-literal
+"$CAST" rpc \
+  --rpc-url "$L" \
+  "$assembled" 0x1
+# ruleid: hpm-scripts-rpc-method-literal
+cast rpc "$method"; cast rpc eth_blockNumber --rpc-url "$L"
+
+# JSON-RPC bodies.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+curl -s -H 'content-type: application/json' "$L" -d '{"jsonrpc":"2.0","id":1,"method":"anvil_setStorageAt","params":[]}'
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+curl -s "$L" \
+  -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"evm_revert","params":["0x1"]}'
+# ruleid: hpm-scripts-rpc-method-literal
+curl -s "$L" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":[]}"
+# ok: hpm-scripts-closed-rpc-allowlist, hpm-scripts-rpc-method-literal
+curl -s "$L" -d '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}'
+cat >"$TMPDIR/body.json" <<JSON
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+{"jsonrpc":"2.0","id":1,"method":"hardhat_setCode","params":[]}
+JSON
+
+# Forge cheatcodes and impersonation flags.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+forge script -s 'run()' --sig 'vm.prank(address)'
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+anvil --auto-impersonate --port 8546 &
+
+# Comments may name any method: evm_revert, anvil_setBalance, hardhat_mine.
+#   cast rpc anvil_impersonateAccount 0x0000000000000000000000000000000000000001
+# ok: hpm-scripts-closed-rpc-allowlist
+echo "ANVIL_PORT=${ANVIL_PORT:-8545} BASE_ANVIL_HOME=$BASE_ANVIL_HOME base-anvil"

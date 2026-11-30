@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""Fixture: Python evidence scripts are held to the same closed allowlist (ADR-003 C8)."""
+import json
+import urllib.request
+
+
+def rpc(urls, method, params):
+    # ok: hpm-scripts-closed-rpc-allowlist
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    return urllib.request.urlopen(urls[0], body)
+
+
+URLS = ["http://127.0.0.1:8545"]
+# ok: hpm-scripts-closed-rpc-allowlist, hpm-scripts-forward-only-clock
+rpc(URLS, "evm_increaseTime", [60])
+# ok: hpm-scripts-closed-rpc-allowlist, hpm-scripts-forward-only-clock
+rpc(URLS, "evm_mine", [])
+# ok: hpm-scripts-closed-rpc-allowlist
+rpc(URLS, "eth_getLogs", [{}])
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+rpc(URLS, "evm_revert", ["0x1"])
+rpc(
+    URLS,
+    # ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+    "anvil_reset",
+    [],
+)
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+METHOD = 'hardhat_impersonateAccount'
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-forward-only-clock
+rpc(URLS, "anvil_setNextBlockTimestamp", [0])
+# ruleid: hpm-scripts-closed-rpc-allowlist
+rpc(URLS, "evm_" + "snapshot", [])
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+rpc(URLS, "eth_call", []) if False else rpc(URLS, "anvil_dealERC20", [])
+# Comments may name evm_revert or vm.prank.
