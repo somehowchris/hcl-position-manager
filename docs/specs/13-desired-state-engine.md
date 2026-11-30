@@ -49,7 +49,7 @@ A step's bounds come from its provider declaration (`bound` blocks, yields with 
 | `BatchGuard { check }` | the guard call that closes the atomic batch checks it (deadline, codehash, beacon codehash, balance floor, snapshot max spend, snapshot balance delta, zero allowance) |
 | `NativeArg { call, arg }` | an argument in the exact calldata enforces it (min-out, exact amount, deadline, recipient); accepted only when pinned and non-vacuous (a min-out of 0, an unlimited deadline or a foreign recipient are vacuous) |
 | `NativeCheck { call, command }` | a protocol-native check inside the same transaction, such as a router's balance-check command |
-| `Allowance` | the step's own exact approval caps what the consumer can pull (ERC-4626 `mint`) |
+| `Allowance { approval_call }` | max spent only: the step's own exact approval caps what the consumer can pull (ERC-4626 `mint`) |
 | `SimulationGateOnly(reason)` | no on-chain point exists; allowed only for `CodeIdentityOnEoa`, `ProxyImplementationSlot`, `NativePrecompile`, `NonTokenReceipt`, `ProtocolRateOnEoa` (a yield declared `rate = "fixed"` on a manifest-pinned target only) and `NoDeadlineArg` (a non-market EOA step without a deadline argument, cancelled at expiry), each backed by a fresh simulation immediately before signing |
 
 ### 2.2 Mandatory-Bound Matrix (*verbatim*, design §6.1)
@@ -125,8 +125,10 @@ Lowering SHALL assign every mandatory bound of a step exactly one permitted mode
 - **Intent id** (§5.4.4): what the plan does, independent of bytes, fees and block.
 - **Executable** (`SealedExecutable`): one transaction (EOA) or one SafeTx (Safe), exact bytes at the plan block; **executable id** (§5.8) excludes fees and gas limit (DD-05).
 - **Plan approval** (`PlanApproval`): `digest = H("hpm.dev/v2/approval", intent_id, executable ids in order, fee ceilings per chain, gas ceilings in order, cancel fee ceilings per chain, expires_at_unix)`. The digest is also the run's `RunId`. Interactively, `apply` shows the plan and the user types the first 6 hex characters of the digest that `apply` computed itself; that is an attention check, not an authenticator. Non-interactively, `--approve` must carry the full 32-byte digest (DD-36).
-- **Plan artefact** (`PlanArtefact`, JSON, `schema = "hpm.plan/2"`): everything above plus the canonical `IntentSet`, the rendered views and simulation results. `apply <FILE>` compiles the file, requires its desired and provider digests to equal the artefact's, recomputes the intent id from `intent_set`, every executable id and the approval digest, and refuses any mismatch (`E8100`); it gates with the file's mandate. Nothing the artefact claims about ids is trusted.
+- **Plan artefact** (`PlanArtifact`, JSON, `schema = "hpm.plan/2"`): everything above plus the canonical `IntentSet`, the rendered views and simulation results. `apply <FILE>` compiles the file, requires its desired and provider digests to equal the artefact's, recomputes the intent id from `intent_set`, every executable id and the approval digest, and refuses any mismatch (`E8100`); it gates with the file's mandate. Nothing the artefact claims about ids is trusted.
 - **Gate certificate** (`GateCertificate`): the result of simulating one executable's exact bytes at a gate block after the plan block.
+
+*Summary table (from ADR-029 §6; not part of the verbatim design text):*
 
 | Artefact | Commits to | Excludes |
 |---|---|---|
@@ -151,7 +153,7 @@ For executable `k` of an approved run:
 
 A change to the bytes or the intent always needs a fresh plan and approval. A stuck transaction may be re-priced (same bytes and nonce, fee within the ceiling) without one.
 
-**How a certificate bound to block B gates at block G.** The approval commits the executable's exact bytes and the plan block `B`; it never commits a later block. A gate certificate is a separate artefact made at a fresh gate block `G` with `G ≥ B` and `G ≥` the previous receipt's block. It is valid evidence for signing executable `k` only if (a) it simulates exactly the approved bytes (unsigned at step 5, then the signed envelope from the real submitter at step 6), (b) every `StepBound` approved for `k` holds against the deltas measured at `G`, (c) the mandate holds at the prefix ending in `k`, (d) `G` is fresh (at most 120 s old by `evaluate_gate_freshness`), and (e) the approval has not expired at `G`. A gate never widens what was approved: a bound that would only hold with different bytes or a different intent fails the gate, and the user must plan and approve again.
+*Clarification (not part of the verbatim design text; it follows from steps 3 to 6 above and Kernel C's `evaluate_gate_freshness`):* **How a certificate bound to block B gates at block G.** The approval commits the executable's exact bytes and the plan block `B`; it never commits a later block. A gate certificate is a separate artefact made at a fresh gate block `G` with `G ≥ B` and `G ≥` the previous receipt's block. It is valid evidence for signing executable `k` only if (a) it simulates exactly the approved bytes (unsigned at step 5, then the signed envelope from the real submitter at step 6), (b) every `StepBound` approved for `k` holds against the deltas measured at `G`, (c) the mandate holds at the prefix ending in `k`, (d) `G` is fresh (at most 120 s old by `evaluate_gate_freshness`), and (e) the approval has not expired at `G`. A gate never widens what was approved: a bound that would only hold with different bytes or a different intent fails the gate, and the user must plan and approve again.
 
 ### 3.4 Holder Specifics (*verbatim*, design §7.4)
 
@@ -226,7 +228,7 @@ external signing:  runs ─► gate ─► pending: Exported{nonce} ─► envel
 
 Every arrow is durable before the next starts (`Durability::Immediate`). Recovery is idempotent: pending is keyed by executable id, runs by `RunId`, earmarks by `(chain, tx_hash, log_index, leg, part)`, bindings by `(chain, holder, resource address)`.
 
-**Settlement.** The next executable may proceed after `proceed_confirmations` (default 2); records are written after `settle_confirmations` (Base 10, Ethereum 3; `{1, 1}` in the explicit local-fork mode of ADR-003 C6). Records younger than the chain's `safe` head are re-verified by block hash at every plan.
+*Summary (not part of the verbatim design text; design DD-12 and DD-35):* **Settlement.** The next executable may proceed after `proceed_confirmations` (default 2); records are written after `settle_confirmations` (Base 10, Ethereum 3; `{1, 1}` in the explicit local-fork mode of ADR-003 C6). Records younger than the chain's `safe` head are re-verified by block hash at every plan.
 
 ### 4.3 Pending State Machine (*verbatim*, design §8.2)
 
@@ -250,7 +252,7 @@ Every arrow is durable before the next starts (`Durability::Immediate`). Recover
 
 ### 4.4 Bindings (*verbatim*, design §8.3)
 
-Created at settlement of a create (derived: key digest; bound: id from `binds`), or by `hpm import`. Keyed by chain, holder and resource address (DD-40). `basis` is updated at settlement of quantity transitions (+delta, −delta) and lowered to `min(basis, observed)` by the diff. `managed = false` after an `Unmanage` state op (applied by `apply` with no transaction) and after `hpm state forget`. `Finality::Settled` becomes `Final` once its block is at or below the chain's `safe` head; until then every plan re-verifies the block hash (`unsettled_sources`).
+Created at settlement of a create (derived: key digest; bound: id from `binds`), or by `hpm import`. Keyed by chain, holder and resource address (DD-40). `basis` is updated at settlement of quantity transitions (+delta, −delta) and lowered to `min(basis, observed)` by the diff. `management = Unmanaged` after an `Unmanage` state op (applied by `apply` with no transaction) and after `hpm state forget`. `Finality::Settled` becomes `Final` once its block is at or below the chain's `safe` head; until then every plan re-verifies the block hash (`unsettled_sources`).
 
 ### 4.5 Earmarks (*verbatim*, design §8.4)
 

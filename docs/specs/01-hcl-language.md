@@ -188,9 +188,9 @@ PositionSetRef  ::= "position" "." Ident                  (* a position with for
 **Semantics.**
 
 - `workspace.account` is the default holder of every position. `owner`, `default_backend` and `async_strategy` are `E1202`.
-- `account`: `kind = "eoa"` is a holder that is also operator and submitter. `kind = "safe"` is a Safe holder whose owners operate it and whose transactions `submitter` sends; owners, threshold, guard, modules, singleton and nonce are observed at the pinned block and committed in the approval, never declared. `chains` restricts the account (default: every chain a position names). `reserves` and `gas_reserve` feed the inventory (§5.3.3). `address` is accepted lowercase or EIP-55; a wrong checksum is `E3022` with a fix-it, as today. An account whose observed code is an EIP-7702 delegation to an unpinned delegate is refused at plan time (`E7107`, DD-37).
+- `account`: `kind = "eoa"` is a holder that is also operator and submitter. `kind = "safe"` is a Safe holder whose owners operate it and whose transactions `submitter` sends; owners, threshold, guard, modules, singleton and nonce are observed at the pinned block and committed in the approval, never declared. `chains` restricts the account (default: every chain a position names). `reserves` and `gas_reserve` feed the inventory (§5.3.3). `address` is accepted lowercase (new in schema 2.0.0; schema 1.x rejects it) or EIP-55; a wrong mixed-case checksum is `E3013` with the existing machine-applicable fix-it. An account whose observed code is an EIP-7702 delegation to an unpinned delegate is refused at plan time (`E7107`, DD-37).
 - **One holder per strategy** (DD-41): every position resolves to the same account (`E1208` otherwise); a Safe holder's positions all sit on one chain (`E2109`). A Safe's `submitter` account holds no position.
-- `recipient` names an external address. It is only usable as a `distribute` destination and only if listed in the policy's mandate `recipients` (`E5031`) with at least one `outflow_cap` (`E5035`). Its `address` must be EIP-55 checksummed; a lowercase or wrong-case address is `E3022` (DD-44).
+- `recipient` names an external address. It is only usable as a `distribute` destination and only if listed in the policy's mandate `recipients` (`E5031`) with at least one `outflow_cap` (`E5035`). Its `address` must be EIP-55 checksummed; a lowercase or wrong-case address is `E3013` (DD-44).
 - `position`:
   - `type` resolves through the module alias map to a provider `resource` (`E2100`). `chain` must be in the resource's `chains` (`E2107`) and in the account's `chains` (`E2109`).
   - The allowed attributes are exactly the resource schema's (`E1205` unknown, `E1206` missing required). Each value is type-checked against its `AttrSpec` and stored as an `AttrValue`.
@@ -449,7 +449,7 @@ Roots (`E2110` for an unknown root or field):
 
 **Yields that depend on bind-stage values.** A `yields` amount that uses `quote` or `vars` is unknown before binding; it is known after binding and cannot be consumed in the same round.
 
-**Operators:** `+ - * /`, comparisons, `&&`, `||`, `!`, `cond ? a : b`, list and map `for` comprehensions (at most 256 elements, `E2013`), index, projection.
+**Operators:** `+ - * /`, comparisons, `&&`, `||`, `!`, `cond ? a : b`, list and map `for` comprehensions (at most 256 elements, `E2112`), index, projection.
 
 **Builtins** (recipe; the stage-0 strategy builtins are unchanged except the three compound builtins deleted in DS-4):
 
@@ -484,7 +484,7 @@ Roots (`E2110` for an unknown root or field):
 
 - The recipe IR is typed at compile time against the ABIs (`AbiShape` keeps component names; §5.1 "ABI shapes"). Unknown projection `E3100`, argument mismatch `E3101`, unknown event or field `E3103`, unknown `arg()` path `E3105`, generic type error `E3107`.
 - Stage order inside a resource: observe reads form a DAG (`E4103` on a cycle); `present`, `state`, `drift`, `import` and `valuation` see only reads. `pin` and `target` of a read see only earlier reads. Actions see reads, then `quote`s (executed at the same pinned block after the diff), then `vars`, then calls.
-- Every `for_each` over a schema attribute is bounded by its `max_items`; over a read result it is bounded at 256 at run time (`E2013`).
+- Every `for_each` over a schema attribute is bounded by its `max_items`; over a read result it is bounded at 256 at run time (`E2112`).
 - **Address provenance** (DD-44): the type checker tags every `address` value with where it came from: `self.account`, a `contract`/`deployment` reference, a read of a pinned contract (including an `attested_by` target), `zero_address()`, or a literal. Every address-typed argument of a `call` must be the holder, a pinned contract, a pinned read, `zero_address()`, or the `address` of a `bound "recipient"` on that call; anything else, including a literal, is `E3108`.
 - `for_each` keys are strings: a map keeps its keys; a list of scalars is keyed by each element's canonical text (checksummed address, decimal uint); a `weights` attribute is keyed by its schema `key` field; a list of other values is `E2103`. Duplicate keys are `E2103`. The result of a `for_each` read is a map with the same keys.
 
@@ -1116,8 +1116,8 @@ Diagnostics are pure concrete structs in `hpm-domain` (no `miette` dependency in
 | Code Range | Phase | Examples |
 |---|---|---|
 | `E0001`–`E0999` | Parse & Lex | `E0001` syntax error, `E0102` literal exceeds `u64`, `E0103` non-integer amount, `E0104` forbidden float in monetary expression |
-| `E1001`–`E1999` | Schema | `E1001` unknown block, `E1002` unknown attribute, `E1003` missing attribute, `E1004` conflicting contract mode, `E1104` string `call` attribute; schema 2.0.0: `E1200`–`E1212` (removed constructs, schema mismatch, attribute ownership, resource attributes, account kinds, label counts, namespaces, reserved features) |
-| `E2001`–`E2999` | Resolution & Templates | `E2001` duplicate decl, `E2002` unresolved name, `E2003` dependency/position cycle, `W2005`/`E2006` unbound input, `E2011` module SHA-256 mismatch, `E2012` expansion limit; schema 2.0.0: `E2100`–`E2111` (resource types, module exports, account and recipient refs, `for_each`, namespaces, module version vs manifest, chain availability, recipe roots, bound resource without `discover`) |
+| `E1001`–`E1999` | Schema | `E1001` unknown block, `E1002` unknown attribute, `E1003` missing attribute, `E1004` conflicting contract mode, `E1104` string `call` attribute; schema 2.0.0: `E1200`–`E1213` (removed constructs, schema mismatch, attribute ownership, resource attributes, account kinds, label counts, namespaces, reserved features, missing `reversibility`) |
+| `E2001`–`E2999` | Resolution & Templates | `E2001` duplicate decl, `E2002` unresolved name, `E2003` dependency/position cycle, `W2005`/`E2006` unbound input, `E2011` module SHA-256 mismatch, `E2012` expansion limit; schema 2.0.0: `E2100`–`E2112` (resource types, module exports, account and recipient refs, `for_each`, namespaces, module version vs manifest, chain availability, recipe roots, bound resource without `discover`, recipe collection bound) |
 | `E3001`–`E3999` | Types, ABI & Contracts | `E3001` invalid ABI JSON, `E3002` unknown function, `E3004` ABI type mismatch, `E3006` non-view in `read`, `E3013` EIP-55 checksum mismatch, `E3020` asset mismatch, `E3023` incompatible receipt standard (ERC-721 vs ERC-20), `E3031` runtime bytecode mismatch, `E3032` proxy/Diamond/Unitroller impl codehash mismatch, `E3033` CREATE2 metamorphic/SELFDESTRUCT bytecode rejected, `E3034` unexpected EIP-7702 delegated EOA; schema 2.0.0: `E3100`–`E3108` (projections, recipe argument and type errors, unpinned dynamic target, events, non-view reads, bound argument paths, ABI not in the manifest, address argument of unproven provenance) |
 | `E4001`–`E4999` | Stage & Effects | `E4002` host math on `Transaction` value, `E4003` `Snapshot` read depends on `Transaction`, `E4005` `Transaction` binding unsupported by backend, `E4020` forbidden effect, `E4021` external quote requires explicit CLI opt-in; schema 2.0.0: `E4100`–`E4103` (recipe stage violations, read cycles) |
 | `E5001`–`E5999` | Risk Mandate & Policy | `E5001` invalid health band, `E5002` borrow forbidden, `E5005` raw calldata disallowed by mandate, `E5010` scam/drain bps breach; schema 2.0.0: `E5030`–`E5047` (distribution legs, recipients, outflow caps, weights, zero-amount shares); `E5020`–`W5027` are reserved by SPEC-12 and only `E5023` is implemented |
@@ -1144,6 +1144,7 @@ The codes below are added append-only to `crates/hpm-domain/src/diag.rs`; no exi
 | `E1210` | Call with more than one namespace segment. |
 | `E1211` | Provider block outside a protocol module. |
 | `E1212` | Reserved feature not supported in this release. |
+| `E1213` | Provider action does not declare `reversibility`. |
 | `E2100` | Unknown resource type. |
 | `E2101` | Unknown module export. |
 | `E2102` | Unresolved account or recipient reference. |
@@ -1156,6 +1157,7 @@ The codes below are added append-only to `crates/hpm-domain/src/diag.rs`; no exi
 | `E2109` | Account does not operate on this chain. |
 | `E2110` | Unknown recipe root or field. |
 | `E2111` | Bound resource can be created but declares no `discover` expression. |
+| `E2112` | Recipe collection exceeds 256 elements (comprehension, or `for_each` over a read result). |
 | `E3100` | Unknown projection field. |
 | `E3101` | Recipe call argument type mismatch. |
 | `E3102` | Dynamic call target without a pin. |
@@ -1232,10 +1234,10 @@ SPEC-12's reserved `E5020` to `E5026` and `W5027` keep their meaning; only `E502
 | Unknown or missing resource attribute; bad `initial` | `E1205`, `E1206`, `E1207` |
 | Unsupported account kind, Safe without an EOA submitter, positions on more than one holder (DD-41) | `E1208` |
 | A Safe holder's positions on more than one chain | `E2109` |
-| Recipient address not EIP-55 checksummed | `E3022` |
+| Recipient address not EIP-55 checksummed | `E3013` (existing code) |
 | Bound resource with a `create` action and no `observe.discover` | `E2111` |
 | Call argument address of unproven provenance | `E3108` |
-| Provider action without `reversibility` | `E1206` |
+| Provider action without `reversibility` | `E1213` |
 | Distribute shares do not sum to 10000, or a zero share | `E5030` |
 | Recipient not listed in the mandate | `E5031` |
 | Weights do not sum to 10000 | `E5040` |
