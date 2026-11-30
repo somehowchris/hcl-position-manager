@@ -103,6 +103,60 @@ fn emit_override_pages(spec: &Value, files: &mut GeneratedFiles) -> Result<(), S
     Ok(())
 }
 
+/// What [`api_groups`] assumes about the `openapi` entry of `vocs.config.ts`: exactly one spec,
+/// mounted at `/api` (where the override pages live), without an `exclude` filter. Vocs drops the
+/// excluded operations before it builds its groups, so an override page could lose its group and
+/// mount as a guide page.
+pub(super) fn vocs_config_violations(vocs_config: &str) -> Vec<String> {
+    let Some(entries) = vocs_config.match_indices("openapi").find_map(|(idx, _)| {
+        let after = vocs_config.get(idx.saturating_add("openapi".len())..)?;
+        let list = after
+            .trim_start()
+            .strip_prefix(':')?
+            .trim_start()
+            .strip_prefix('[')?;
+        let mut depth = 0_usize;
+        for (at, ch) in list.char_indices() {
+            match ch {
+                '[' | '{' | '(' => depth = depth.saturating_add(1),
+                ']' if depth == 0 => return list.get(..at),
+                ']' | '}' | ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        None
+    }) else {
+        return vec![String::from(
+            "no `openapi: [...]` entry, but the OpenAPI override pages under docs/pages/api assume one",
+        )];
+    };
+    let mut violations = Vec::new();
+    if entries.matches("spec:").count() != 1 {
+        violations.push(String::from(
+            "the `openapi` entry must mount exactly one spec; `api_groups` derives the override pages for one",
+        ));
+    }
+    if !(entries.contains("path: '/api'") || entries.contains("path: \"/api\"")) {
+        violations.push(String::from(
+            "the `openapi` entry must mount at `path: '/api'`, where the override pages live (docs/pages/api)",
+        ));
+    }
+    let has_exclude = entries.match_indices("exclude").any(|(idx, _)| {
+        let before = entries.get(..idx).and_then(|text| text.chars().next_back());
+        let after = entries
+            .get(idx.saturating_add("exclude".len())..)
+            .and_then(|text| text.chars().next());
+        !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    });
+    if has_exclude {
+        violations.push(String::from(
+            "the `openapi` entry sets `exclude`, which drops operations before Vocs builds its groups, so an override page could lose its group; extend `api_groups` first",
+        ));
+    }
+    violations
+}
+
 /// The required string `info.{field}` of the spec.
 fn info_text<'a>(spec: &'a Value, field: &str) -> Result<&'a str, String> {
     spec.get("info")
@@ -182,6 +236,11 @@ fn assign_operations<'a>(
         return Ok(operation_ids);
     };
     for (pathname, item) in paths {
+        if item.get("$ref").is_some() {
+            return Err(format!(
+                "openapi.json: path `{pathname}` is a `$ref` path item, which Vocs dereferences before grouping and this derivation does not; extend `api_groups`"
+            ));
+        }
         for method in VOCS_METHODS {
             let Some(operation) = item.get(method).filter(|op| !op.is_null()) else {
                 continue;
@@ -419,7 +478,7 @@ mod tests {
 
     use super::{
         GeneratedFiles, api_groups, emit_override_pages, frontmatter_scalar, mdx_escape_cell,
-        subheading,
+        subheading, vocs_config_violations,
     };
 
     fn spec(tags: &Value, paths: &Value) -> Value {
@@ -564,6 +623,13 @@ mod tests {
                     &json!({ "/a": { "get": { "tags": ["alpha"] } } }),
                 ),
             ),
+            (
+                "is a `$ref` path item",
+                spec(
+                    &json!([{ "name": "alpha" }]),
+                    &json!({ "/a": { "$ref": "#/components/pathItems/A" } }),
+                ),
+            ),
         ];
         for (reason, case) in cases {
             let err = api_groups(&case).expect_err("the case fails closed");
@@ -595,5 +661,41 @@ mod tests {
         );
         assert!(subheading("a [b]").is_err(), "brackets rejected");
         assert!(subheading("a\nb").is_err(), "line breaks rejected");
+    }
+
+    #[test]
+    fn the_vocs_openapi_entry_must_match_the_derivation() {
+        let ok = "openapi: [\n    {\n      spec: path.join(CONFIG_DIR, 'openapi/openapi.vocs.json'),\n      path: '/api',\n    },\n  ],";
+        assert!(
+            vocs_config_violations(ok).is_empty(),
+            "one spec at /api passes"
+        );
+        let excluded = ok.replace(
+            "path: '/api',",
+            "path: '/api',\n      exclude: ['/internal'],",
+        );
+        let violations = vocs_config_violations(&excluded);
+        assert!(
+            violations.len() == 1 && violations.first().is_some_and(|v| v.contains("`exclude`")),
+            "{violations:?}"
+        );
+        assert_eq!(
+            vocs_config_violations(&ok.replace("'/api'", "'/reference/api'")).len(),
+            1,
+            "another mount path"
+        );
+        assert_eq!(
+            vocs_config_violations(
+                &ok.replace("},\n  ],", "},\n    { spec: 'b.json', path: '/b' },\n  ],")
+            )
+            .len(),
+            1,
+            "a second spec"
+        );
+        assert_eq!(
+            vocs_config_violations("export default {}").len(),
+            1,
+            "no entry"
+        );
     }
 }

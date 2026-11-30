@@ -1257,7 +1257,7 @@ fn selectors(css: &str) -> Vec<&str> {
 }
 
 /// Splits a selector list at its top-level commas (not those inside `(…)` or `[…]`).
-fn split_selector_list(list: &str) -> Vec<&str> {
+pub(super) fn split_selector_list(list: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0_usize;
     let mut start = 0_usize;
@@ -1279,7 +1279,7 @@ fn split_selector_list(list: &str) -> Vec<&str> {
 
 /// The compounds of one complex selector, each with the combinator that joins it to the previous
 /// one (`' '` for a descendant, `'>'`, `'+'` or `'~'`; `' '` for the first).
-fn compounds(selector: &str) -> Vec<(char, &str)> {
+pub(super) fn compounds(selector: &str) -> Vec<(char, &str)> {
     let mut out = Vec::new();
     let mut depth = 0_usize;
     let mut start = 0_usize;

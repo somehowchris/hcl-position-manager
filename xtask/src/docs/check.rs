@@ -225,14 +225,17 @@ const SELECTOR_HACKS: [(&str, &str); 3] = [
         "class-substring selectors target Vocs internals; use `data-v-*` hooks",
     ),
     (
-        ":where(",
-        "specificity tricks are unnecessary: plain rules already beat Vocs' layers",
+        "[style",
+        "inline-style selectors target Vocs internals (such as its scheme on <html>); use `data-v-*` hooks and light-dark() tokens",
     ),
-    (
-        ":root:root",
-        "specificity tricks are unnecessary: plain rules already beat Vocs' layers",
-    ),
+    (":where(", SPECIFICITY_WHY),
 ];
+/// Why a selector that only raises specificity is rejected.
+const SPECIFICITY_WHY: &str =
+    "specificity tricks are unnecessary: plain rules already beat Vocs' layers";
+/// Pseudo-classes whose arguments describe the element itself, so an attribute repeated inside
+/// them only raises specificity (`:has()` arguments describe other elements).
+const SAME_ELEMENT_PSEUDOS: [&str; 4] = ["is", "not", "where", "matches"];
 
 pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
     let mut violations = Vec::new();
@@ -742,17 +745,47 @@ fn check_docs_theme(workspace_root: &Path, violations: &mut Vec<String>) -> Resu
         .map_err(|e| format!("failed reading {VOCS_CONFIG}: {e}"))?;
     violations.extend(docs_theme_violations(&root_css, &vocs_config));
     violations.extend(shiki_config_violations(&vocs_config));
+    violations.extend(
+        openapi::vocs_config_violations(&vocs_config)
+            .into_iter()
+            .map(|v| format!("{VOCS_CONFIG}: {v}")),
+    );
     Ok(())
 }
 
+/// The body of the first object literal that `key` maps to in `text` (`key: { … }`): the text
+/// between its braces. `None` when no occurrence of `key` opens an object, or it is unclosed.
+fn object_body<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.match_indices(key).find_map(|(idx, _)| {
+        let body = text
+            .get(idx.saturating_add(key.len())..)?
+            .trim_start()
+            .strip_prefix(':')?
+            .trim_start()
+            .strip_prefix('{')?;
+        let mut depth = 0_usize;
+        for (at, ch) in body.char_indices() {
+            match ch {
+                '{' => depth = depth.saturating_add(1),
+                '}' if depth == 0 => return body.get(..at),
+                '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        None
+    })
+}
+
 /// Every Shiki colour replacement that the built-site contract expects (and proves on the pages)
-/// but `vocs.config.ts` no longer configures.
+/// but `vocs.config.ts` no longer configures under its theme in `colorReplacements`.
 fn shiki_config_violations(vocs_config: &str) -> Vec<String> {
+    let replacements = object_body(vocs_config, "colorReplacements");
     contract::SHIKI_REPLACEMENTS
         .iter()
         .filter(|r| {
-            !(vocs_config.contains(&format!("'{}'", r.theme))
-                && vocs_config.contains(&format!("'{}': '{}'", r.from, r.to)))
+            !replacements
+                .and_then(|body| object_body(body, &format!("'{}'", r.theme)))
+                .is_some_and(|theme| theme.contains(&format!("'{}': '{}'", r.from, r.to)))
         })
         .map(|r| {
             format!(
@@ -944,36 +977,104 @@ fn selector_violations(css: &str) -> Vec<(String, &'static str)> {
     found.into_iter().collect()
 }
 
-/// Attribute names repeated within one run of attribute selectors, such as `[data-v][data-v]`,
-/// which only raises specificity.
-fn repeated_attributes(css: &str) -> Vec<&str> {
-    let mut repeated = Vec::new();
-    for (idx, _) in css.match_indices('[') {
-        if css.get(..idx).is_some_and(|before| before.ends_with(']')) {
-            continue;
-        }
-        let mut names: Vec<&str> = Vec::new();
-        let mut at = idx;
-        while let Some(rest) = css.get(at..).filter(|rest| rest.starts_with('[')) {
-            let inner = rest.get(1..).unwrap_or("");
-            let name = inner
-                .get(
-                    ..inner
-                        .find(|c: char| !is_ident_char(c))
-                        .unwrap_or(inner.len()),
-                )
-                .unwrap_or("");
-            if names.contains(&name) {
-                repeated.push(name);
-            }
-            names.push(name);
-            let Some(close) = rest.find(']') else {
-                break;
-            };
-            at = at.saturating_add(close).saturating_add(1);
+/// The text of the parenthesised argument that starts right after `open_at` (a `(`) in `text`.
+fn paren_argument(text: &str, open_at: usize) -> Option<&str> {
+    let body = text.get(open_at.saturating_add(1)..)?;
+    let mut depth = 0_usize;
+    for (idx, ch) in body.char_indices() {
+        match ch {
+            '(' => depth = depth.saturating_add(1),
+            ')' if depth == 0 => return body.get(..idx),
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
         }
     }
-    repeated
+    None
+}
+
+/// Every attribute name the compound selector `compound` puts on its element, in order and with
+/// repeats: its own `[…]` selectors, then those of the subject of each `:is()`, `:not()`,
+/// `:where()` or `:matches()` argument. An attribute the compound names again inside such an
+/// argument, or twice on its own, goes to `repeated`.
+fn compound_attributes(compound: &str, repeated: &mut BTreeSet<String>) -> Vec<String> {
+    let mut own: Vec<String> = Vec::new();
+    let mut nested: Vec<String> = Vec::new();
+    let mut skip_to = 0_usize;
+    for (idx, ch) in compound.char_indices() {
+        if idx < skip_to {
+            continue;
+        }
+        let rest = compound.get(idx.saturating_add(1)..).unwrap_or("");
+        match ch {
+            '[' => {
+                let name = rest
+                    .get(..rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len()))
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if own.contains(&name) {
+                    repeated.insert(name.clone());
+                }
+                own.push(name);
+                skip_to = idx.saturating_add(
+                    rest.find(']')
+                        .map_or(rest.len(), |close| close.saturating_add(2)),
+                );
+            }
+            '(' => {
+                let pseudo = compound
+                    .get(..idx)
+                    .and_then(|before| before.rsplit(':').next())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let argument = paren_argument(compound, idx).unwrap_or("");
+                if SAME_ELEMENT_PSEUDOS.contains(&pseudo.as_str()) {
+                    for alternative in contract::split_selector_list(argument) {
+                        if let Some((_, subject)) = contract::compounds(alternative).last() {
+                            nested.extend(compound_attributes(subject, repeated));
+                        }
+                    }
+                }
+                skip_to = idx.saturating_add(argument.len()).saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    for name in &nested {
+        if own.contains(name) {
+            repeated.insert(name.clone());
+        }
+    }
+    own.extend(nested);
+    own
+}
+
+/// Selectors that only raise specificity: an attribute named twice for one element (`[a][a]`,
+/// `[a]:is([a])`, `[a]:not(:not([a]))`), and `:root` repeated (`:root:is(:root)`) or qualified by
+/// an element name (`html:root`).
+fn specificity_tricks(css: &str) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    for prelude in rule_preludes(css) {
+        let prelude = without_strings(prelude);
+        for selector in contract::split_selector_list(&prelude) {
+            for (_, compound) in contract::compounds(selector) {
+                let mut repeated = BTreeSet::new();
+                compound_attributes(compound, &mut repeated);
+                found.extend(
+                    repeated
+                        .into_iter()
+                        .map(|name| format!("repeated attribute selector `[{name}]`")),
+                );
+                let lower = compound.to_ascii_lowercase();
+                let roots = lower.matches(":root").count();
+                if roots > 1
+                    || (roots == 1 && compound.starts_with(|c: char| c.is_ascii_alphabetic()))
+                {
+                    found.insert(format!("`:root` repeated or qualified in `{compound}`"));
+                }
+            }
+        }
+    }
+    found.into_iter().collect()
 }
 
 /// Lints the comment-stripped `_root.css` and `vocs.config.ts` so the theme stays native. CSS
@@ -1003,12 +1104,8 @@ fn docs_theme_violations(root_css: &str, vocs_config: &str) -> Vec<String> {
     for (what, why) in selector_violations(root_css) {
         found.push((ROOT_CSS, what, why));
     }
-    for name in repeated_attributes(root_css) {
-        found.push((
-            ROOT_CSS,
-            format!("repeated attribute selector `[{name}]`"),
-            "specificity tricks are unnecessary: plain rules already beat Vocs' layers",
-        ));
+    for what in specificity_tricks(root_css) {
+        found.push((ROOT_CSS, what, SPECIFICITY_WHY));
     }
     let imports: Vec<&str> = lower
         .match_indices("@import")
@@ -1493,6 +1590,12 @@ mod tests {
             ":where(a) { color: var(--gl-ink); }",
             ":root:root { --vocs-text-color-primary: var(--gl-ink); }",
             "a[data-v][data-v] { color: var(--gl-ink); }",
+            "code[data-v]:is([data-v]) { color: var(--gl-ink); }",
+            "code[data-v]:not(:not([data-v])) { color: var(--gl-ink); }",
+            "html:root { --vocs-text-color-primary: var(--gl-ink); }",
+            ":root:is(:root) { --vocs-text-color-primary: var(--gl-ink); }",
+            "[style*='dark'] h2[data-v] { color: var(--gl-ink); }",
+            "a[DATA-V][data-v] { color: var(--gl-ink); }",
         ] {
             let css = format!("{NATIVE_CSS}{bad}\n");
             assert_eq!(
@@ -1513,13 +1616,17 @@ mod tests {
              @media (min-width: 40rem) {{ a[data-v-active][target='_blank'] {{ color: currentColor; }} }}\n\
              .hpm-btn {{ transition-property: background, color; will-change: background; }}\n\
              .hpm-note::before {{ content: 'mark red'; padding: 0.5rem 1.25em; }}\n\
-             a[href$='.md'], a[data-x=\"#add\"] {{ & .hpm-x {{ line-height: 1.5; }} }}\n"
+             a[href$='.md'], a[data-x=\"#add\"] {{ & .hpm-x {{ line-height: 1.5; }} }}\n\
+             article[data-v-content] :not(pre) > code[data-v]:not(div[data-v-content] *) {{ white-space: nowrap; }}\n\
+             table[data-v]:has(td[data-v] > code):not(:has(th:nth-child(4))) {{ display: block; }}\n\
+             :is(th, td):first-child, a:is([data-x], [data-x][data-y]) {{ padding: 0; }}\n"
         );
         assert_eq!(
             docs_theme_violations(&plain, ""),
             Vec::<String>::new(),
             "colour words in selectors, non-colour properties, strings and media queries pass, \
-             and so do our own classes and attribute values"
+             and so do our own classes, attribute values, an attribute on another element \
+             (an ancestor in `:not()`, a descendant in `:has()`) and alternatives that share one"
         );
         let shiki = format!("{NATIVE_CSS}.shiki .line {{ color: var(--gl-ink); }}\n");
         assert_eq!(
@@ -1567,6 +1674,25 @@ mod tests {
             shiki_config_violations(&config.replace("github-dark-dimmed", "github-dark")).len(),
             1,
             "the theme name is part of the tie"
+        );
+        let moved = "themes: { light: 'github-light', dark: 'github-dark-dimmed' },\n\
+            colorReplacements: {\n\
+            'github-light': { '#d73a49': '#b31d28', '#6a737d': 'var(--gl-ink-3)', '#768390': 'var(--gl-ink-3)' },\n\
+            'github-dark-dimmed': {},\n}";
+        let violations = shiki_config_violations(moved);
+        assert!(
+            violations.len() == 1
+                && violations
+                    .first()
+                    .is_some_and(|v| v.contains("'#768390'") && v.contains("'github-dark-dimmed'")),
+            "a mapping under the wrong theme does not count: {violations:?}"
+        );
+        let outside = "'github-dark-dimmed': { '#768390': 'var(--gl-ink-3)' },\n\
+            colorReplacements: { 'github-light': { '#d73a49': '#b31d28', '#6a737d': 'var(--gl-ink-3)' } }";
+        assert_eq!(
+            shiki_config_violations(outside).len(),
+            1,
+            "a mapping outside colorReplacements does not count"
         );
     }
 
