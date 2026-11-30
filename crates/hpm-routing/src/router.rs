@@ -1,9 +1,14 @@
 //! End-to-end 5-Stage Pure Deterministic Convex Multi-Hop Swap Optimizer (`SPEC-06 §5`).
 //!
+//! [`ConvexRouter::route`] serves schema 1.x requests; [`ConvexRouter::route_v2`] serves
+//! desired-state requests and returns one outcome per residual trade (design §5.5).
+//!
 //! How much optional search a solve does is set by the request's
 //! [`SolveBudget`](crate::SolveBudget): under `SolveBudget::Iterations` the router reads its
 //! [`SolveClock`] for telemetry only, so equal inputs give equal plans on every machine
 //! (design §5.5).
+
+use std::borrow::Cow;
 
 use alloy_primitives::U256;
 use hpm_domain::{AssetId, Chain};
@@ -16,7 +21,8 @@ use crate::convex::{
     solve_fast_convex_split,
 };
 use crate::cow::{
-    CowNettingOutcome, NetExternalTrade, allocate_proceeds_to_demands, run_cow_netting,
+    CowNettingOutcome, NetExternalTrade, allocate_proceeds_to_demands, allocate_trade_proceeds,
+    flow_only_residuals, resolve_asset_token_id, run_cow_netting,
 };
 use crate::error::RoutingError;
 use crate::gas::{
@@ -30,8 +36,9 @@ use crate::subgraph::{
     filter_eligible_pools,
 };
 use crate::types::{
-    ConvexBackendUsed, MonotonicClock, RevmVerificationState, RouteCandidate, RoutePlan,
-    RouteRequest, RoutingResult, SolveClock, SolverTelemetry, SwapLeg, SwapRouter,
+    ConvexBackendUsed, MonotonicClock, NettingMode, PositionAllocation, RevmVerificationState,
+    RouteCandidate, RoutePlan, RouteRequest, RoutedTrade, RoutingResult, RoutingResultV2,
+    SolveClock, SolverTelemetry, SwapDemandKind, SwapLeg, SwapRouter, TradeOutcome,
 };
 
 /// Pure deterministic RPC-free convex CFMM multi-hop router (`SPEC-06`).
@@ -99,6 +106,15 @@ impl<C: SolveClock> ConvexRouter<C> {
         let gate = BudgetGate::new(request.budget, &*clock);
         let total_start = gate.now_us();
         validate_request(snapshot, request)?;
+        if request
+            .demands
+            .iter()
+            .any(|demand| demand.kind != SwapDemandKind::SpendBucket)
+        {
+            return Err(RoutingError::InvalidRequest(
+                "exact-output demands are routed by route_v2",
+            ));
+        }
 
         let chain = Chain::from_chain_id(snapshot.header.chain_id)
             .map_err(|_| RoutingError::InvalidSnapshot("unsupported snapshot chain_id"))?;
@@ -143,6 +159,167 @@ impl<C: SolveClock> ConvexRouter<C> {
         // Multiple distinct net external trade pairs: solve each pair and execute ALL chosen legs
         // through ONE shared mutable PoolStateOverlay so shared hub pools NEVER double-quote!
         Self::route_multi_net_trades(scratch, &ctx, snapshot, &cow, progress)
+    }
+
+    /// Routes a desired-state request (design §5.5): one [`TradeOutcome`] per residual trade.
+    ///
+    /// The request must use [`NettingMode::FlowOnly`]: the flow pass has netted, so spend buckets
+    /// of one pair are merged and their proceeds split pro rata, and nothing else is netted. Trades
+    /// are solved in snapshot-token order on one working copy of the snapshot, so a pool shared by
+    /// two trades is never quoted twice from stale state. A trade without an admissible route, or
+    /// whose floors fall below a contributor's `min_amount_out`, comes back
+    /// [`TradeOutcome::Unroutable`] with its reason while the other trades still route.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoutingError`] only for faults of the request or the snapshot as a whole
+    /// ([`RoutingError::is_trade_local`] is `false`), for example a pin mismatch (`E3020`).
+    pub fn route_v2(
+        &mut self,
+        snapshot: &PoolSnapshot,
+        request: &RouteRequest,
+    ) -> Result<RoutingResultV2, RoutingError> {
+        let Self { scratch, clock } = self;
+        let gate = BudgetGate::new(request.budget, &*clock);
+        let total_start = gate.now_us();
+        validate_request(snapshot, request)?;
+        validate_v2_request(request)?;
+        let chain = Chain::from_chain_id(snapshot.header.chain_id)
+            .map_err(|_| RoutingError::InvalidSnapshot("unsupported snapshot chain_id"))?;
+
+        let residuals = flow_only_residuals(snapshot, &request.demands)?;
+        let s1_t0 = gate.now_us();
+        let eligible = filter_eligible_pools(
+            snapshot,
+            request.exclude_protocols,
+            request.filter_flags,
+            request.allowed_pools.as_ref(),
+        );
+        let ctx = SolveCtx {
+            gate: &gate,
+            chain,
+            request,
+            eligible: &eligible,
+        };
+        let progress = Progress {
+            bitmap_us: gate.elapsed_us(s1_t0),
+            cow_pairs: 0,
+            total_start,
+        };
+
+        let mut working = Cow::Borrowed(snapshot);
+        let mut trades = Vec::with_capacity(
+            residuals
+                .trades
+                .len()
+                .saturating_add(residuals.absent.len()),
+        );
+        let last = residuals.trades.len().saturating_sub(1);
+        for (position, trade) in residuals.trades.iter().enumerate() {
+            match Self::route_v2_trade(scratch, &ctx, &working, trade, progress) {
+                Ok(routed) => {
+                    if position < last {
+                        commit_legs(working.to_mut(), &routed.legs)?;
+                    }
+                    trades.push(TradeOutcome::Routed(routed));
+                }
+                Err(reason) if reason.is_trade_local() => {
+                    trades.push(TradeOutcome::Unroutable {
+                        contributors: contributor_indices(
+                            trade.contributors.iter().map(|&(idx, _)| idx),
+                        )?,
+                        reason,
+                    });
+                }
+                Err(fatal) => return Err(fatal),
+            }
+        }
+        for &idx in &residuals.absent {
+            trades.push(TradeOutcome::Unroutable {
+                contributors: contributor_indices(core::iter::once(idx))?,
+                reason: RoutingError::Infeasible(
+                    "no eligible path: a demand token is absent from the pinned snapshot"
+                        .to_owned(),
+                ),
+            });
+        }
+
+        Ok(RoutingResultV2 {
+            trades,
+            snapshot_block_hash: snapshot.header.block_hash.to_b256(),
+        })
+    }
+
+    /// Routes one residual trade of [`Self::route_v2`] on `snapshot`, taking the best-ranked
+    /// candidate whose floors cover every contributor's `min_amount_out`.
+    fn route_v2_trade(
+        scratch: &mut RoutingScratchpad,
+        ctx: &SolveCtx<'_, '_, C>,
+        snapshot: &PoolSnapshot,
+        trade: &NetExternalTrade,
+        progress: Progress,
+    ) -> Result<RoutedTrade, RoutingError> {
+        let request = ctx.request;
+        match trade.kind {
+            SwapDemandKind::SpendBucket => {}
+            SwapDemandKind::CoverDeficit { .. } => {
+                return Err(RoutingError::InvalidRequest(
+                    "exact-output demands are not routed yet",
+                ));
+            }
+        }
+        let found = search_trade(
+            scratch,
+            ctx,
+            snapshot,
+            trade,
+            trade.amount_in,
+            request.top_m_candidates.max(4),
+        )?;
+        let best_spot_out =
+            best_spot_reference_output(snapshot, &found.subgraph.paths, trade.amount_in);
+        let total_us = ctx.gate.elapsed_us(progress.total_start);
+        let base_telemetry =
+            found.telemetry(progress, total_us, ConvexBackendUsed::SinglePathIncumbent);
+
+        let mut first_floor_breach: Option<RoutingError> = None;
+        for eval in found.search.ranked_candidates {
+            let allocations = allocate_trade_proceeds(
+                &request.demands,
+                trade,
+                eval.replay.total_amount_in,
+                eval.replay.total_amount_out,
+                eval.replay.total_min_amount_out,
+            )?;
+            if let Err(breach) = check_contributor_floors(&allocations) {
+                first_floor_breach.get_or_insert(breach);
+                continue;
+            }
+            return Ok(RoutedTrade {
+                kind: trade.kind,
+                token_in: trade.token_in,
+                token_out: trade.token_out,
+                amount_in: eval.replay.total_amount_in,
+                amount_out: eval.replay.total_amount_out,
+                min_amount_out: eval.replay.total_min_amount_out,
+                price_impact_bps: compute_price_impact_bps(
+                    best_spot_out,
+                    eval.replay.total_amount_out,
+                ),
+                legs: eval.replay.legs,
+                allocations,
+                expected_gas_units: eval.total_gas_units,
+                gas_cost_base: eval.gas_cost_base,
+                gas_cost_out_token: eval.gas_cost_out_token,
+                telemetry: SolverTelemetry {
+                    solver_backend: Some(eval.backend),
+                    ..base_telemetry
+                },
+            });
+        }
+        Err(first_floor_breach.unwrap_or_else(|| {
+            RoutingError::Infeasible("no candidate route for the residual trade".to_owned())
+        }))
     }
 
     fn route_single_net_trade(
@@ -378,8 +555,8 @@ impl<C: SolveClock> ConvexRouter<C> {
             let mut trade_legs_gas: u64 = 0;
             let mut trade_realized_min_out = U256::ZERO;
             for leg in &chosen.replay.legs {
-                let tid_in = crate::cow::resolve_asset_token_id(&working_snapshot, leg.token_in)?;
-                let tid_out = crate::cow::resolve_asset_token_id(&working_snapshot, leg.token_out)?;
+                let tid_in = resolve_asset_token_id(&working_snapshot, leg.token_in)?;
+                let tid_out = resolve_asset_token_id(&working_snapshot, leg.token_out)?;
                 let applied = hpm_protocols::math::apply_pool_swap(
                     &mut working_snapshot,
                     leg.pool_id,
@@ -723,6 +900,70 @@ fn validate_request(snapshot: &PoolSnapshot, request: &RouteRequest) -> Result<(
         }
     }
     Ok(())
+}
+
+/// Checks that `route_v2` accepts the request: flow-only netting and demand indices that fit the
+/// `u16` contributor lists of [`TradeOutcome::Unroutable`].
+fn validate_v2_request(request: &RouteRequest) -> Result<(), RoutingError> {
+    if request.netting != NettingMode::FlowOnly {
+        return Err(RoutingError::InvalidRequest(
+            "route_v2 requires NettingMode::FlowOnly: netting happens once, in the flow pass",
+        ));
+    }
+    if u16::try_from(request.demands.len()).is_err() {
+        return Err(RoutingError::InvalidRequest(
+            "route_v2 accepts at most 65_535 demands",
+        ));
+    }
+    Ok(())
+}
+
+/// Fails with the first contributor whose enforceable floor share falls below its
+/// `min_amount_out`.
+fn check_contributor_floors(allocations: &[PositionAllocation]) -> Result<(), RoutingError> {
+    allocations
+        .iter()
+        .find(|alloc| alloc.enforceable_min_amount_out < alloc.min_amount_out)
+        .map_or(Ok(()), |alloc| {
+            Err(RoutingError::InsufficientOutput {
+                demand_index: alloc.demand_index,
+                enforceable_out: alloc.enforceable_min_amount_out,
+                min_required: alloc.min_amount_out,
+            })
+        })
+}
+
+/// Applies `legs` in execution order to `working`, so later trades see post-trade pool state.
+fn commit_legs(working: &mut PoolSnapshot, legs: &[SwapLeg]) -> Result<(), RoutingError> {
+    for leg in legs {
+        let tid_in = resolve_asset_token_id(working, leg.token_in)?;
+        let tid_out = resolve_asset_token_id(working, leg.token_out)?;
+        let applied = hpm_protocols::math::apply_pool_swap(
+            working,
+            leg.pool_id,
+            tid_in,
+            tid_out,
+            leg.amount_in,
+        )
+        .map_err(|err| RoutingError::from_protocol_error(leg.pool_id, err))?;
+        if applied.amount_out != leg.expected_amount_out {
+            return Err(RoutingError::InvalidSnapshot(
+                "committed leg diverged from its Stage-4 replay output",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Demand indices as the `u16` contributor list of [`TradeOutcome::Unroutable`].
+fn contributor_indices(
+    indices: impl Iterator<Item = usize>,
+) -> Result<SmallVec<[u16; 4]>, RoutingError> {
+    indices
+        .map(|idx| {
+            u16::try_from(idx).map_err(|_| RoutingError::InvalidRequest("demand index exceeds u16"))
+        })
+        .collect()
 }
 
 fn build_cow_only_result<C: SolveClock>(

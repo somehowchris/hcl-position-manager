@@ -162,6 +162,33 @@ impl RoutingError {
             other => Self::Infeasible(other.to_string()),
         }
     }
+    /// Whether this error condemns only the trade being routed, so that
+    /// [`crate::ConvexRouter::route_v2`] carries that trade over and routes the rest. Errors about
+    /// the request or the snapshot as a whole fail the request instead.
+    #[must_use]
+    pub const fn is_trade_local(&self) -> bool {
+        match self {
+            Self::Infeasible(_)
+            | Self::InsufficientOutput { .. }
+            | Self::PoolState(_)
+            | Self::TickWindowExhausted { .. }
+            | Self::CurveNoConvergence { .. }
+            | Self::PendleMarketExpired { .. }
+            | Self::VaultCapOrPaused { .. }
+            | Self::DeniedHook { .. }
+            | Self::InsufficientLiquidity { .. }
+            | Self::KernelMath(_)
+            | Self::MathOverflow
+            | Self::ConicSolver(_) => true,
+            Self::ExternalQuoteDisabled
+            | Self::ExternalQuoteUnverified(_)
+            | Self::InvalidRequest(_)
+            | Self::SnapshotMismatch { .. }
+            | Self::InvalidSnapshot(_)
+            | Self::NettingViolation(_) => false,
+        }
+    }
+
     /// Maps this routing error to its canonical `SPEC-01` / `SPEC-06` diagnostic code.
     #[must_use]
     pub const fn diag_code(&self) -> DiagCode {
