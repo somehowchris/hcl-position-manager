@@ -1,0 +1,11 @@
+// Fixture: a binary's fork test is fork-proof code; it is not ChainClock.
+
+#[tokio::test]
+async fn fork_test() {
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    node.request("evm_mine", ()).await.ok();
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    node.request("evm_snapshot", ()).await.ok();
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    node.request("anvil_enableTraces", ()).await.ok();
+}
