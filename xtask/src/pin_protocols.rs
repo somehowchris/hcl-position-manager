@@ -20,11 +20,14 @@
 //! (DD-33).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs;
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write as _};
 use std::ops::Range;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hpm_domain::{FileId, SourceFile, SourceSpan};
 use hpm_hcl::{AstArena, BlockKind, BlockNode, ExprKind};
@@ -38,6 +41,9 @@ const MANIFEST_PATH: &str = "protocols/manifest.toml";
 
 /// Prefix of an import pin's value inside an `.hcl` module.
 const PIN_PREFIX: &str = "sha256:";
+
+/// Staging names tried before a write gives up; each attempt takes a fresh sequence number.
+const STAGING_ATTEMPTS: u32 = 16;
 
 /// What `xtask protocols pin` does with the computed pins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -520,13 +526,19 @@ fn validate_module_path(path: &str) -> Result<(), PinError> {
 
 /// Reads a workspace-relative file as UTF-8, refusing a symlink anywhere on its path.
 fn read_confined(workspace_root: &Path, rel: &str) -> Result<String, PinError> {
+    let path = confined(workspace_root, rel)?;
+    fs::read_to_string(&path).map_err(|source| PinError::Io {
+        path: String::from(rel),
+        source,
+    })
+}
+
+/// The full path of a workspace-relative file, after checking that every component is a plain name
+/// and that none of them, the file included, is a symlink.
+fn confined(workspace_root: &Path, rel: &str) -> Result<PathBuf, PinError> {
     let refuse = |detail: &'static str| PinError::Confinement {
         path: String::from(rel),
         detail,
-    };
-    let io_err = |source: io::Error| PinError::Io {
-        path: String::from(rel),
-        source,
     };
     let mut current = workspace_root.to_path_buf();
     for component in Path::new(rel).components() {
@@ -534,33 +546,103 @@ fn read_confined(workspace_root: &Path, rel: &str) -> Result<String, PinError> {
             return Err(refuse("every path component must be a plain name"));
         };
         current.push(segment);
-        if fs::symlink_metadata(&current).map_err(io_err)?.is_symlink() {
+        let meta = fs::symlink_metadata(&current).map_err(|source| PinError::Io {
+            path: String::from(rel),
+            source,
+        })?;
+        if meta.is_symlink() {
             return Err(refuse("symlinks are not followed"));
         }
     }
-    fs::read_to_string(&current).map_err(io_err)
+    Ok(current)
 }
 
-/// Replaces a file by writing a sibling and renaming it over the original.
+/// Replaces a file atomically. The new text goes to a fresh sibling in the file's own (confined)
+/// directory, created exclusively (`O_CREAT | O_EXCL`, which never opens an existing entry and
+/// never follows a symlink), given the file's permissions and flushed to disk; only then is it
+/// renamed over the file and the directory flushed. An entry that already exists under a staging
+/// name is never opened, written or replaced, and the staging file is removed if a step fails.
 fn write_atomically(workspace_root: &Path, rewrite: &Rewrite) -> Result<(), PinError> {
     let io_err = |source: io::Error| PinError::Io {
         path: rewrite.path.clone(),
         source,
     };
-    let target = workspace_root.join(&rewrite.path);
-    let mut staging = target.clone().into_os_string();
-    staging.push(".pin-tmp");
-    fs::write(&staging, &rewrite.text).map_err(io_err)?;
-    fs::rename(&staging, &target).map_err(io_err)
+    let target = confined(workspace_root, &rewrite.path)?;
+    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
+        return Err(PinError::Confinement {
+            path: rewrite.path.clone(),
+            detail: "a module path names a file inside the workspace",
+        });
+    };
+    let permissions = fs::symlink_metadata(&target).map_err(io_err)?.permissions();
+    let (staging, mut file) = create_staging(dir, name).map_err(io_err)?;
+    let written = file
+        .write_all(rewrite.text.as_bytes())
+        .and_then(|()| file.set_permissions(permissions))
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let replaced = written
+        .and_then(|()| fs::rename(&staging, &target))
+        .and_then(|()| sync_dir(dir));
+    if replaced.is_err() {
+        // Best effort: after a successful rename the staging name no longer exists.
+        let _ = fs::remove_file(&staging);
+    }
+    replaced.map_err(io_err)
+}
+
+/// Creates a new, empty staging file next to `name` in `dir`, under a name no other entry has:
+/// `.<name>.<pid>-<sequence>.pin-tmp`. A name already taken, by a file or a symlink, is skipped,
+/// never reused.
+fn create_staging(dir: &Path, name: &OsStr) -> io::Result<(PathBuf, File)> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..STAGING_ATTEMPTS {
+        let mut staging_name = OsString::from(".");
+        staging_name.push(name);
+        staging_name.push(format!(
+            ".{}-{}.pin-tmp",
+            process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let staging = dir.join(staging_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)
+        {
+            Ok(file) => return Ok((staging, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("no free staging name after {STAGING_ATTEMPTS} attempts"),
+    ))
+}
+
+/// Flushes a directory entry change (the rename) to disk where the platform supports it.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+/// Windows cannot open a directory as a file; its rename is flushed with the volume.
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
 
     use hpm_protocols::ProtocolModuleRegistry;
 
-    use super::{Mode, PinError, parse_args, pin, sha256_hex, unquoted};
+    use super::{
+        Mode, PinError, STAGING_ATTEMPTS, create_staging, parse_args, pin, sha256_hex, unquoted,
+    };
     use crate::scratch::Scratch;
 
     const BASE: &str = "protocols/archetypes/base.hcl";
@@ -1011,6 +1093,142 @@ mod tests {
         assert!(args(&[]).is_err());
         assert!(args(&["pin", "--force"]).is_err());
         assert!(args(&["verify"]).is_err());
+    }
+
+    /// Every entry of the directory holding `rel`, by name.
+    fn siblings(scratch: &Scratch, rel: &str) -> Vec<String> {
+        let dir = scratch.root().join(rel);
+        let dir = dir.parent().expect("a file path has a parent");
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("read the module directory")
+            .map(|entry| {
+                entry
+                    .expect("directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn pin_protocols_write_leaves_an_existing_sibling_alone() {
+        let scratch = chained("sibling");
+        // A file that happens to carry the name a fixed staging scheme would pick.
+        let sibling = format!("{MID}.pin-tmp");
+        scratch.write(&sibling, "not the pinner's\n");
+        pin(scratch.root(), Mode::Write).expect("pin");
+        assert_eq!(
+            scratch.read(&sibling),
+            "not the pinner's\n",
+            "a pre-existing sibling is neither overwritten nor renamed over the module"
+        );
+        assert_eq!(
+            siblings(&scratch, MID),
+            ["protocol.hcl", "protocol.hcl.pin-tmp"]
+        );
+        assert!(
+            pin(scratch.root(), Mode::Check).is_ok(),
+            "the module itself was re-pinned"
+        );
+    }
+
+    #[test]
+    fn pin_protocols_write_leaves_no_staging_file_behind() {
+        let scratch = chained("no-staging");
+        pin(scratch.root(), Mode::Write).expect("pin");
+        assert_eq!(siblings(&scratch, BASE), ["base.hcl"]);
+        assert_eq!(siblings(&scratch, MID), ["protocol.hcl"]);
+        assert_eq!(siblings(&scratch, TOP), ["protocol.hcl"]);
+        assert_eq!(
+            siblings(&scratch, MANIFEST),
+            ["archetypes", "manifest.toml", "mid", "top"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pin_protocols_write_never_follows_a_symlinked_sibling() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = chained("symlinked-sibling");
+        let outside = Scratch::new("pin-protocols-outside");
+        outside.write("victim.txt", "outside the workspace\n");
+        let sibling = scratch.root().join(format!("{MID}.pin-tmp"));
+        symlink(outside.root().join("victim.txt"), &sibling).expect("plant the symlink");
+
+        pin(scratch.root(), Mode::Write).expect("pin");
+        assert_eq!(
+            outside.read("victim.txt"),
+            "outside the workspace\n",
+            "the write never follows a symlink out of the workspace"
+        );
+        assert!(
+            fs::symlink_metadata(&sibling)
+                .expect("the symlink is still there")
+                .is_symlink(),
+            "the planted symlink is left alone"
+        );
+        assert!(
+            fs::symlink_metadata(scratch.root().join(MID))
+                .expect("the module")
+                .is_file(),
+            "the module stays a regular file"
+        );
+        assert!(
+            pin(scratch.root(), Mode::Check).is_ok(),
+            "the module itself was re-pinned"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pin_protocols_staging_skips_taken_names_without_following_them() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::symlink;
+
+        let scratch = Scratch::new("pin-protocols-staging");
+        let outside = Scratch::new("pin-protocols-staging-outside");
+        outside.write("victim.txt", "outside the workspace\n");
+        // Every name the next attempts of this process would try is already a symlink out.
+        let planted: Vec<_> = (0..u64::from(STAGING_ATTEMPTS) * 4)
+            .map(|sequence| {
+                let link = scratch
+                    .root()
+                    .join(format!(".m.hcl.{}-{sequence}.pin-tmp", std::process::id()));
+                symlink(outside.root().join("victim.txt"), &link).expect("plant");
+                link
+            })
+            .collect();
+        match create_staging(scratch.root(), OsStr::new("m.hcl")) {
+            Ok((staging, _)) => assert!(!planted.contains(&staging), "{staging:?} was taken"),
+            Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}"),
+        }
+        assert_eq!(outside.read("victim.txt"), "outside the workspace\n");
+        assert!(
+            planted
+                .iter()
+                .all(|link| fs::symlink_metadata(link).is_ok_and(|meta| meta.is_symlink())),
+            "no planted link is opened or replaced"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pin_protocols_write_keeps_the_module_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let scratch = chained("permissions");
+        let mid = scratch.root().join(MID);
+        fs::set_permissions(&mid, fs::Permissions::from_mode(0o640)).expect("chmod");
+        pin(scratch.root(), Mode::Write).expect("pin");
+        assert_eq!(
+            fs::metadata(&mid).expect("the module").permissions().mode() & 0o777,
+            0o640,
+            "a re-pinned module keeps its mode"
+        );
     }
 
     #[test]
