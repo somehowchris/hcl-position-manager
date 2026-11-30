@@ -31,7 +31,7 @@ use url::Url;
 
 use crate::error::ForkProofError;
 use crate::link::{LinkError, NodeLink, NodeMethod, Retirement};
-use crate::writes::{ChainWrites, submit};
+use crate::writes::{ChainWrites, send_recorded};
 
 /// JSON-RPC: the request is not valid JSON.
 const PARSE_ERROR: i64 = -32_700;
@@ -216,12 +216,13 @@ async fn answer(served: &Served, body: &[u8]) -> Result<Vec<u8>, Refused> {
                     String::from("eth_sendRawTransaction takes one hex-encoded transaction"),
                 )
             })?;
+        // Admitted and recorded as unsettled in one step, then sent to the end even if the
+        // client stops waiting.
         served
             .writes
-            .admit_handed_out_send()
+            .admit_handed_out_send(tx_hash)
             .map_err(|e| (id.clone(), REFUSED, e.to_string()))?;
-        // Recorded as unsettled, and sent to the end even if the client stops waiting.
-        submit(&served.link, &served.writes, tx_hash, id.clone(), params)
+        send_recorded(&served.link, &served.writes, tx_hash, id.clone(), params)
             .await
             .unwrap_or_else(|e| {
                 Err(LinkError::Transport {
