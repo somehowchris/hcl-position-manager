@@ -502,6 +502,7 @@
       ],
       "key_structs": [
         "AnvilLaunchConfig",
+        "BlockReads",
         "BlockStamp",
         "CallProbe",
         "ChainClock",
@@ -511,15 +512,14 @@
         "EphemeralAnvilHarness",
         "GateEvidence",
         "GateMismatch",
-        "HeadMove",
-        "LiveForkProofReport"
+        "GateReading"
       ],
       "name": "hpm-fork-proofs",
       "public_api_counts": {
-        "consts": 18,
-        "enums": 15,
+        "consts": 19,
+        "enums": 20,
         "functions": 12,
-        "structs": 18,
+        "structs": 23,
         "traits": 1,
         "type_aliases": 0
       },
