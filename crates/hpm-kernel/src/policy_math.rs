@@ -304,9 +304,12 @@ pub const fn compound_threshold_met(
     cost_base: u128,
     principal_base: u128,
 ) -> bool {
+    // factor = 2 · principal + cost = factor_hi · 2¹²⁸ + factor_lo, with factor_hi <= 2.
     let (doubled_hi, doubled_lo) = add_u128_wide(principal_base, principal_base);
     let (carry_hi, factor_lo) = add_u128_wide(doubled_lo, cost_base);
     let factor_hi = doubled_hi.wrapping_add(carry_hi);
+    // cost · factor = cost · factor_lo + (cost · factor_hi) · 2¹²⁸; either overflow puts the
+    // threshold at or above 2²⁵⁶, beyond any square of a u128.
     let (product_hi, product_lo) = mul_u128_wide(cost_base, factor_lo);
     let Some(spill) = cost_base.checked_mul(factor_hi) else {
         return false;
