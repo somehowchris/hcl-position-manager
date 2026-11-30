@@ -1065,6 +1065,7 @@
         "SimulationBlockMode"
       ],
       "key_functions": [
+        "base_evm_factory",
         "build_base_transaction",
         "compare_local_vs_external_quote",
         "compute_base_operator_fee",
@@ -1075,8 +1076,7 @@
         "encode_placeholder_eip1559_envelope",
         "erc20_approval_topic",
         "erc20_transfer_topic",
-        "evaluate_all_guards",
-        "extract_erc20_approvals"
+        "evaluate_all_guards"
       ],
       "key_structs": [
         "AssetBasePrice",
@@ -1094,9 +1094,9 @@
       ],
       "name": "hpm-sim",
       "public_api_counts": {
-        "consts": 14,
+        "consts": 15,
         "enums": 12,
-        "functions": 20,
+        "functions": 23,
         "structs": 29,
         "traits": 0,
         "type_aliases": 0
