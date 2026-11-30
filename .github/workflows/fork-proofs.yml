@@ -2,9 +2,11 @@ name: Fork Proofs — Live Base & Mainnet Forks (base-anvil)
 
 # Live fork proofs (design §11.8, §11.9; ADR-003): the `#[ignore]`d fact proofs of hpm-fork-proofs
 # and the `fork_*` scenario proofs of hpm-cli, run on base-anvil / anvil forks of pinned blocks
-# with real signed transactions from fresh keys. They need an archive-capable RPC secret, so they
-# run on main, nightly, on demand, and on pull requests labelled `fork-proofs`; without the secret
-# (pull requests from forks get none) the run skips with a notice instead of failing.
+# with real signed transactions from fresh keys. They need an RPC secret, HPM_BASE_FORK_URL, and
+# this repository configures none: the owner declined it (design §11.9, owner action O2), so fork
+# proofs run locally on agents' machines and every run here skips with a notice instead of
+# failing. The job stays in place for a later secret and runs on main, nightly, on demand, and on
+# pull requests labelled `fork-proofs`.
 #
 # No step uploads test output: masks apply to logs only, and captured output may name example 04's
 # held-out values.
@@ -52,7 +54,7 @@ jobs:
           if [ -n "${HPM_BASE_FORK_URL}" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice title=Fork proofs skipped::HPM_BASE_FORK_URL is not available to this run (pull requests from forks receive no secrets), so the live fork proofs did not run."
+            echo "::notice title=Fork proofs skipped::No HPM_BASE_FORK_URL secret is configured for this repository (owner decision O2), so the live fork proofs run locally on agents' machines, and the pull request description carries that run; they did not run here."
             echo "run=false" >> "$GITHUB_OUTPUT"
           fi
 
