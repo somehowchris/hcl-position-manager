@@ -6,7 +6,11 @@
 //! any letter case, and every 40-digit window of a longer hex run, so an address embedded in an
 //! ABI word, calldata or bytecode is found too. Each candidate is normalised to `0x` followed by
 //! lowercase hex and hashed with SHA-256. A digest equal to a held-out digest is a violation unless
-//! the file is one of the [`ALLOWLIST`] paths, matched exactly.
+//! the file is one of the [`ALLOWLIST`] paths, matched exactly, and that path may name that account:
+//! example 04 may name `HO-02` only (D6), the governance files any of the three.
+//!
+//! No file is skipped: one holding NUL bytes (UTF-16 or UTF-32 text, a stray NUL, an image) is read
+//! with its NUL bytes removed ([`readable`]), so text in a wide encoding reads as ASCII.
 //!
 //! `xtask` holds only the digests ([`HELD_OUT`]), never an address, so this file is not itself a
 //! place the addresses live. A bare and a `0x`-prefixed token normalise to the same string, so one
@@ -16,6 +20,7 @@
     reason = "binary-crate private module shared with `docs::check`; plain `pub` trips unreachable_pub"
 )]
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
@@ -57,23 +62,62 @@ pub(crate) const HELD_OUT: [HeldOut; 3] = [
     },
 ];
 
-/// The only tracked files that may carry a held-out address: example 04 (owner decision D6) and
-/// the thirteen governance and policy files that already did on `main` at `6002a32`.
-pub(crate) const ALLOWLIST: [&str; 14] = [
-    ".opengrep/rules/hpm-rust-security.yaml",
-    ".opengrep/rules/hpm-web-guards.yaml",
-    "PLAN.md",
-    "STATE.md",
-    "docs/research/evm-devsecops/OFFCHAIN_EVM_DEVSECOPS.md",
-    "docs/research/skills-and-prior-art/DEVSECOPS_AND_TOOLING.md",
-    "docs/reviews/heldout-analytics-validation.md",
-    "docs/reviews/phase1-verification.md",
-    "docs/specs/04-position-accounting.md",
-    "docs/specs/09-cli-and-api.md",
-    "docs/specs/11-ux-validation-framework.md",
-    "examples/desired-state/04-saero-revenue-split.hcl",
-    "openspec/config.yaml",
-    "plan/MILESTONES.md",
+/// Which held-out accounts an allowlisted file may name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Names {
+    /// Any of [`HELD_OUT`]: the governance and policy files that already did on `main`.
+    Any,
+    /// Only the account with this id.
+    Only(&'static str),
+}
+
+impl Names {
+    fn permits(self, id: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Only(allowed) => allowed == id,
+        }
+    }
+}
+
+/// A tracked file that may carry held-out addresses, and which ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Holder {
+    /// Workspace-relative path, matched exactly.
+    path: &'static str,
+    names: Names,
+}
+
+impl Holder {
+    const fn any(path: &'static str) -> Self {
+        Self {
+            path,
+            names: Names::Any,
+        }
+    }
+}
+
+/// The only tracked files that may carry a held-out address: example 04, for `HO-02` alone (owner
+/// decision D6), and the thirteen governance and policy files that already did on `main` at
+/// `6002a32`.
+const ALLOWLIST: [Holder; 14] = [
+    Holder::any(".opengrep/rules/hpm-rust-security.yaml"),
+    Holder::any(".opengrep/rules/hpm-web-guards.yaml"),
+    Holder::any("PLAN.md"),
+    Holder::any("STATE.md"),
+    Holder::any("docs/research/evm-devsecops/OFFCHAIN_EVM_DEVSECOPS.md"),
+    Holder::any("docs/research/skills-and-prior-art/DEVSECOPS_AND_TOOLING.md"),
+    Holder::any("docs/reviews/heldout-analytics-validation.md"),
+    Holder::any("docs/reviews/phase1-verification.md"),
+    Holder::any("docs/specs/04-position-accounting.md"),
+    Holder::any("docs/specs/09-cli-and-api.md"),
+    Holder::any("docs/specs/11-ux-validation-framework.md"),
+    Holder {
+        path: "examples/desired-state/04-saero-revenue-split.hcl",
+        names: Names::Only("HO-02"),
+    },
+    Holder::any("openspec/config.yaml"),
+    Holder::any("plan/MILESTONES.md"),
 ];
 
 /// One held-out address found in a text, by line.
@@ -85,13 +129,13 @@ pub(crate) struct Sighting {
     pub(crate) id: &'static str,
 }
 
-/// A sighting in a file outside the allowlist.
+/// A sighting in a file the allowlist does not let name that account.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Violation {
+struct Violation {
     /// Workspace-relative path as `git ls-files` prints it.
-    pub(crate) path: String,
+    path: String,
     /// What was found and where.
-    pub(crate) sighting: Sighting,
+    sighting: Sighting,
 }
 
 impl fmt::Display for Violation {
@@ -104,73 +148,70 @@ impl fmt::Display for Violation {
     }
 }
 
-/// Whether a file is scanned: a file containing a NUL byte is treated as binary and skipped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Content {
-    Text,
-    Binary,
-}
-
-impl Content {
-    fn of(bytes: &[u8]) -> Self {
-        if bytes.contains(&0) {
-            Self::Binary
-        } else {
-            Self::Text
-        }
+/// The bytes a scanner reads: the file itself, or, when it holds NUL bytes, the file with every
+/// NUL removed, so UTF-16 or UTF-32 text reads as ASCII and a stray NUL hides nothing.
+pub(crate) fn readable(bytes: &[u8]) -> Cow<'_, [u8]> {
+    if bytes.contains(&0) {
+        Cow::Owned(bytes.iter().copied().filter(|&byte| byte != 0).collect())
+    } else {
+        Cow::Borrowed(bytes)
     }
 }
 
 /// Outcome of scanning a set of files.
 #[derive(Debug, Default)]
 struct Scan {
-    text_files: usize,
-    binary_files: usize,
+    files: usize,
+    files_with_nul: usize,
     allowlisted_holders: BTreeSet<&'static str>,
     violations: Vec<Violation>,
 }
 
 impl Scan {
-    /// Scans one file's bytes against `held_out`, honouring `allowlist` by exact path.
-    fn file(&mut self, path: &str, bytes: &[u8], held_out: &[HeldOut], allowlist: &[&'static str]) {
-        if Content::of(bytes) == Content::Binary {
-            self.binary_files = self.binary_files.saturating_add(1);
-            return;
+    /// Scans one file's bytes against `held_out`, honouring `allowlist` by exact path and account.
+    fn file(&mut self, path: &str, bytes: &[u8], held_out: &[HeldOut], allowlist: &[Holder]) {
+        self.files = self.files.saturating_add(1);
+        let text = readable(bytes);
+        if matches!(text, Cow::Owned(_)) {
+            self.files_with_nul = self.files_with_nul.saturating_add(1);
         }
-        self.text_files = self.text_files.saturating_add(1);
-        let found = sightings(bytes, held_out);
-        if found.is_empty() {
-            return;
+        let holder = allowlist.iter().find(|holder| holder.path == path);
+        for sighting in sightings(&text, held_out) {
+            match holder {
+                Some(holder) if holder.names.permits(sighting.id) => {
+                    self.allowlisted_holders.insert(holder.path);
+                }
+                _ => self.violations.push(Violation {
+                    path: String::from(path),
+                    sighting,
+                }),
+            }
         }
-        if let Some(&allowed) = allowlist.iter().find(|&&allowed| allowed == path) {
-            self.allowlisted_holders.insert(allowed);
-            return;
-        }
-        self.violations
-            .extend(found.into_iter().map(|sighting| Violation {
-                path: String::from(path),
-                sighting,
-            }));
     }
 }
 
-/// Failure of `check-heldout`.
+/// Failure of `check-heldout`. `xtask` has no diagnostic-code namespace, so its errors carry none.
 #[derive(Debug)]
 enum HeldoutError {
-    /// `git ls-files` could not be run or failed.
-    GitLsFiles(String),
+    /// `git ls-files` could not be started.
+    GitSpawn(io::Error),
+    /// `git ls-files` ran and failed.
+    GitFailed { status: String, stderr: String },
     /// A tracked path is not valid UTF-8, so it cannot be matched against the allowlist.
     NonUtf8Path(Vec<u8>),
     /// A tracked file could not be read.
     Read { path: String, source: io::Error },
-    /// Held-out addresses outside the allowlist.
+    /// Held-out addresses where the allowlist does not permit them.
     Found(Vec<Violation>),
 }
 
 impl fmt::Display for HeldoutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::GitLsFiles(detail) => write!(f, "cannot list tracked files: {detail}"),
+            Self::GitSpawn(source) => write!(f, "cannot run git ls-files: {source}"),
+            Self::GitFailed { status, stderr } => {
+                write!(f, "git ls-files exited with {status}: {stderr}")
+            }
             Self::NonUtf8Path(raw) => write!(
                 f,
                 "tracked path is not valid UTF-8: {}",
@@ -180,8 +221,9 @@ impl fmt::Display for HeldoutError {
             Self::Found(violations) => {
                 writeln!(
                     f,
-                    "{} held-out benchmark address(es) outside the allowlist (ADR-010; only \
-                     examples/desired-state/04-saero-revenue-split.hcl may name HO-02, by D6):",
+                    "{} held-out benchmark address(es) where the allowlist does not permit them \
+                     (ADR-010; by D6 examples/desired-state/04-saero-revenue-split.hcl may name \
+                     HO-02 only, and no code, test or public doc may name any):",
                     violations.len()
                 )?;
                 for violation in violations {
@@ -192,6 +234,8 @@ impl fmt::Display for HeldoutError {
         }
     }
 }
+
+impl std::error::Error for HeldoutError {}
 
 /// Runs the check over every tracked file of the workspace.
 pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
@@ -210,10 +254,11 @@ fn check_workspace(workspace_root: &Path) -> Result<String, HeldoutError> {
         return Err(HeldoutError::Found(scan.violations));
     }
     Ok(format!(
-        "check-heldout PASS: {} tracked text files scanned ({} binary skipped) against {} held-out digests; \
-         held-out addresses only in {}/{} allowlisted files",
-        scan.text_files,
-        scan.binary_files,
+        "check-heldout PASS: {} tracked files scanned ({} with NUL bytes, read with the NULs removed) \
+         against {} held-out digests; held-out addresses only in {}/{} allowlisted files, each \
+         naming only the accounts it may",
+        scan.files,
+        scan.files_with_nul,
         HELD_OUT.len(),
         scan.allowlisted_holders.len(),
         ALLOWLIST.len(),
@@ -227,13 +272,12 @@ fn tracked_files(workspace_root: &Path) -> Result<Vec<String>, HeldoutError> {
         .arg(workspace_root)
         .args(["ls-files", "-z", "--cached"])
         .output()
-        .map_err(|err| HeldoutError::GitLsFiles(err.to_string()))?;
+        .map_err(HeldoutError::GitSpawn)?;
     if !output.status.success() {
-        return Err(HeldoutError::GitLsFiles(format!(
-            "git ls-files exited with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+        return Err(HeldoutError::GitFailed {
+            status: output.status.to_string(),
+            stderr: String::from(String::from_utf8_lossy(&output.stderr).trim()),
+        });
     }
     output
         .stdout
@@ -274,7 +318,7 @@ pub(crate) fn sightings(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
     let mut lines = LineCursor::new(text);
     let mut run_start = 0usize;
     for run in text.split(|byte| !byte.is_ascii_hexdigit()) {
-        for (offset, window) in run.windows(ADDRESS_HEX_DIGITS).enumerate() {
+        for (offset, window) in run.array_windows::<ADDRESS_HEX_DIGITS>().enumerate() {
             let digest = normalised_digest(window);
             if let Some(entry) = held_out.iter().find(|entry| entry.digest == digest) {
                 let line = lines.line_at(run_start.saturating_add(offset));
@@ -290,10 +334,10 @@ pub(crate) fn sightings(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
 }
 
 /// `sha256("0x" ‖ lowercase(window))` for a 40-hex-digit window.
-fn normalised_digest(window: &[u8]) -> B256 {
+fn normalised_digest(window: &[u8; ADDRESS_HEX_DIGITS]) -> B256 {
     let mut hasher = Sha256::new();
     hasher.update(HEX_PREFIX);
-    hasher.update(window.to_ascii_lowercase());
+    hasher.update(window.map(|byte| byte.to_ascii_lowercase()));
     B256::new(hasher.finalize().into())
 }
 
@@ -304,7 +348,8 @@ pub(crate) fn digest_of(address: &str) -> B256 {
         .strip_prefix("0x")
         .or_else(|| address.strip_prefix("0X"))
         .unwrap_or(address);
-    normalised_digest(hex.as_bytes())
+    let window = <[u8; ADDRESS_HEX_DIGITS]>::try_from(hex.as_bytes()).expect("40 hex digits");
+    normalised_digest(&window)
 }
 
 /// Maps byte offsets to 1-based line numbers for offsets visited in increasing order.
@@ -343,8 +388,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        ALLOWLIST, Content, HELD_OUT, HeldOut, HeldoutError, Scan, Sighting, Violation,
-        check_workspace, digest_of, sightings,
+        ALLOWLIST, HELD_OUT, HeldOut, HeldoutError, Names, Scan, Sighting, Violation,
+        check_workspace, digest_of, readable, sightings,
     };
 
     /// Synthetic stand-ins; the real held-out addresses never appear in `xtask`.
@@ -364,8 +409,28 @@ mod tests {
         ]
     }
 
+    /// The same synthetic addresses under registry ids, for the per-account allowlist.
+    fn registry() -> [HeldOut; 2] {
+        [
+            HeldOut {
+                id: "HO-02",
+                digest: digest_of(PLANTED),
+            },
+            HeldOut {
+                id: "HO-01",
+                digest: digest_of(OTHER),
+            },
+        ]
+    }
+
     fn bare(address: &str) -> &str {
         address.trim_start_matches("0x")
+    }
+
+    fn utf16le(text: &str) -> Vec<u8> {
+        let mut bytes = vec![0xff, 0xfe];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        bytes
     }
 
     #[test]
@@ -496,7 +561,7 @@ mod tests {
 
     #[test]
     fn heldout_allowlist_matches_exact_paths_only() {
-        let held_out = injected();
+        let held_out = registry();
         let source = format!("address = \"{PLANTED}\"\n");
         let mut scan = Scan::default();
         scan.file(
@@ -527,15 +592,74 @@ mod tests {
     }
 
     #[test]
-    fn heldout_skips_binary_files() {
-        let held_out = injected();
-        let mut bytes = PLANTED.as_bytes().to_vec();
-        bytes.push(0);
-        assert_eq!(Content::of(&bytes), Content::Binary);
+    fn heldout_example_04_allows_only_ho_02() {
+        let held_out = registry();
+        let source = format!("owner = \"{PLANTED}\"\npayee = \"{OTHER}\"\n");
         let mut scan = Scan::default();
-        scan.file("apps/docs/image.png", &bytes, &held_out, &ALLOWLIST);
-        assert_eq!(scan.violations, Vec::<Violation>::new());
-        assert_eq!((scan.text_files, scan.binary_files), (0, 1));
+        scan.file(
+            "examples/desired-state/04-saero-revenue-split.hcl",
+            source.as_bytes(),
+            &held_out,
+            &ALLOWLIST,
+        );
+        assert_eq!(
+            scan.violations,
+            [Violation {
+                path: String::from("examples/desired-state/04-saero-revenue-split.hcl"),
+                sighting: Sighting {
+                    line: 2,
+                    id: "HO-01"
+                },
+            }],
+            "example 04 may name HO-02 and nothing else"
+        );
+
+        let mut scan = Scan::default();
+        scan.file("STATE.md", source.as_bytes(), &held_out, &ALLOWLIST);
+        assert_eq!(
+            scan.violations,
+            Vec::<Violation>::new(),
+            "a governance file may name every account"
+        );
+    }
+
+    #[test]
+    fn heldout_reads_files_with_nul_bytes() {
+        let held_out = injected();
+        let mut scan = Scan::default();
+        let fixture = utf16le(&format!("{{\n  \"owner\": \"{PLANTED}\"\n}}\n"));
+        scan.file(
+            "crates/hpm-domain/tests/fixture.json",
+            &fixture,
+            &held_out,
+            &ALLOWLIST,
+        );
+        let mut stray = b"// \0\n".to_vec();
+        stray.extend_from_slice(format!("pub const X: &str = \"{OTHER}\";\n").as_bytes());
+        scan.file(
+            "crates/hpm-domain/src/lib.rs",
+            &stray,
+            &held_out,
+            &ALLOWLIST,
+        );
+        scan.file(
+            "crates/hpm-domain/src/clean.rs",
+            b"fn f() {}\n",
+            &held_out,
+            &ALLOWLIST,
+        );
+        assert_eq!(
+            scan.violations
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [
+                "crates/hpm-domain/tests/fixture.json:2: held-out benchmark address HO-T1",
+                "crates/hpm-domain/src/lib.rs:2: held-out benchmark address HO-T2",
+            ]
+        );
+        assert_eq!((scan.files, scan.files_with_nul), (3, 2));
+        assert_eq!(&*readable(b"a\0b\0"), b"ab");
     }
 
     #[test]
@@ -544,15 +668,37 @@ mod tests {
         assert!(
             ALLOWLIST
                 .windows(2)
-                .all(|pair| matches!(pair, [a, b] if a < b)),
+                .all(|pair| matches!(pair, [a, b] if a.path < b.path)),
             "allowlist must stay sorted and unique"
         );
-        assert!(ALLOWLIST.contains(&"examples/desired-state/04-saero-revenue-split.hcl"));
         assert!(
             ALLOWLIST
                 .iter()
-                .all(|path| !path.starts_with("crates/") && !path.starts_with("bins/")),
+                .all(|holder| !holder.path.starts_with("crates/")
+                    && !holder.path.starts_with("bins/")),
             "code may never be allowlisted"
+        );
+        let restricted: Vec<_> = ALLOWLIST
+            .iter()
+            .filter(|holder| holder.names != Names::Any)
+            .collect();
+        assert_eq!(
+            restricted
+                .iter()
+                .map(|holder| (holder.path, holder.names))
+                .collect::<Vec<_>>(),
+            [(
+                "examples/desired-state/04-saero-revenue-split.hcl",
+                Names::Only("HO-02")
+            )],
+            "only example 04 is restricted, to HO-02 (D6)"
+        );
+        assert!(
+            restricted.iter().all(|holder| match holder.names {
+                Names::Only(id) => HELD_OUT.iter().any(|entry| entry.id == id),
+                Names::Any => false,
+            }),
+            "a restricted holder names a registered account"
         );
     }
 

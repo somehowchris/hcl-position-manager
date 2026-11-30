@@ -19,6 +19,7 @@
 //! description. `--max-clones <N>` and `--max-total <N>` stay available as workspace-wide caps.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -67,22 +68,23 @@ impl Budget {
     /// Every way the counted crates break the committed ceilings: scanned crates by name, then
     /// entries that name no crate.
     fn violations(&self, per_crate: &BTreeMap<String, AllocCounts>) -> Vec<BudgetViolation> {
-        let unbudgeted = per_crate
-            .iter()
-            .filter_map(|(name, counts)| match self.ceiling(name) {
-                None => Some(BudgetViolation::Unbudgeted {
-                    crate_name: name.clone(),
-                    clones: counts.clone_family_total(),
-                }),
-                Some(ceiling) if counts.clone_family_total() > ceiling => {
-                    Some(BudgetViolation::OverCeiling {
+        let per_crate_violations =
+            per_crate
+                .iter()
+                .filter_map(|(name, counts)| match self.ceiling(name) {
+                    None => Some(BudgetViolation::Unbudgeted {
                         crate_name: name.clone(),
                         clones: counts.clone_family_total(),
-                        ceiling,
-                    })
-                }
-                Some(_) => None,
-            });
+                    }),
+                    Some(ceiling) if counts.clone_family_total() > ceiling => {
+                        Some(BudgetViolation::OverCeiling {
+                            crate_name: name.clone(),
+                            clones: counts.clone_family_total(),
+                            ceiling,
+                        })
+                    }
+                    Some(_) => None,
+                });
         let stale = self
             .crates
             .keys()
@@ -90,7 +92,7 @@ impl Budget {
             .map(|name| BudgetViolation::Stale {
                 crate_name: name.clone(),
             });
-        unbudgeted.chain(stale).collect()
+        per_crate_violations.chain(stale).collect()
     }
 }
 
@@ -522,10 +524,16 @@ fn count_workspace(workspace_root: &Path) -> Result<BTreeMap<String, AllocCounts
                 let file_counts = scan_source(file, &src)?;
                 crate_counts.add_assign(file_counts);
             }
-            if per_crate.insert(crate_name.clone(), crate_counts).is_some() {
-                return Err(format!(
-                    "crate directory name `{crate_name}` appears under both crates/ and bins/"
-                ));
+            match per_crate.entry(crate_name) {
+                Entry::Occupied(taken) => {
+                    return Err(format!(
+                        "crate directory name `{}` appears under both crates/ and bins/",
+                        taken.key()
+                    ));
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert(crate_counts);
+                }
             }
         }
     }
@@ -625,10 +633,10 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::fs;
     use std::path::{Path, PathBuf};
 
     use super::{AllocBudgetConfig, AllocCounts, Budget, BudgetViolation, scan_source};
+    use crate::scratch::Scratch;
 
     #[test]
     fn counts_production_alloc_methods_and_skips_cfg_test_and_arc_clone() {
@@ -845,34 +853,9 @@ mod tests {
         assert!(Budget::parse("max_clones = 350\n").is_err());
     }
 
-    /// A scratch workspace removed on drop.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(tag: &str) -> Self {
-            let root = std::env::temp_dir()
-                .join(format!("xtask-alloc-budget-{tag}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&root);
-            fs::create_dir_all(&root).expect("create scratch root");
-            Self(root)
-        }
-
-        fn write(&self, rel: &str, text: &str) {
-            let path = self.0.join(rel);
-            fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
-            fs::write(path, text).expect("write fixture");
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn alloc_budget_new_crate_needs_an_entry() {
-        let scratch = Scratch::new("new-crate");
+        let scratch = Scratch::new("alloc-budget-new-crate");
         scratch.write(
             "crates/hpm-old/src/lib.rs",
             "pub fn f(s: &String) -> String { s.clone() }\n",
@@ -883,11 +866,11 @@ mod tests {
             "[crates]\nhpm-old = { max_clones = 1 }\nhpm-tool = { max_clones = 0 }\n",
         );
         let flags = ["--fail-on-regression".to_owned()];
-        let ok = super::run(&scratch.0, &flags);
+        let ok = super::run(scratch.root(), &flags);
         assert!(ok.is_ok(), "{ok:?}");
 
         scratch.write("crates/hpm-new/src/lib.rs", "pub fn g() {}\n");
-        let err = super::run(&scratch.0, &flags).expect_err("a new crate needs an entry");
+        let err = super::run(scratch.root(), &flags).expect_err("a new crate needs an entry");
         assert!(
             err.contains("hpm-new: no ceiling in xtask/alloc-budget.toml"),
             "{err}"
@@ -901,7 +884,7 @@ mod tests {
             super::BUDGET_PATH,
             "[crates]\nhpm-new = { max_clones = 0 }\nhpm-old = { max_clones = 1 }\nhpm-tool = { max_clones = 0 }\n",
         );
-        let err = super::run(&scratch.0, &flags).expect_err("over the ceiling");
+        let err = super::run(scratch.root(), &flags).expect_err("over the ceiling");
         assert!(
             err.contains("hpm-old: 2 non-test clone-family calls exceed its ceiling of 1"),
             "{err}"

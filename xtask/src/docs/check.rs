@@ -395,13 +395,11 @@ fn check_public_docs_hygiene(
     Ok(())
 }
 
-/// Every hygiene violation in one public file; a binary file (one holding a NUL byte, such as an
-/// image) has none.
+/// Every hygiene violation in one public file, read as `check-heldout` reads it (a file holding NUL
+/// bytes, such as UTF-16 text or an image, with the NULs removed), so no file is skipped.
 fn public_doc_violations(rel: &str, bytes: &[u8], held_out: &[HeldOut]) -> Vec<String> {
-    if bytes.contains(&0) {
-        return Vec::new();
-    }
-    let content = String::from_utf8_lossy(bytes);
+    let text = heldout::readable(bytes);
+    let content = String::from_utf8_lossy(&text);
     let mut found = Vec::new();
     for forbidden in FORBIDDEN_EVERYWHERE {
         if content.contains(forbidden) {
@@ -419,7 +417,7 @@ fn public_doc_violations(rel: &str, bytes: &[u8], held_out: &[HeldOut]) -> Vec<S
             }
         }
     }
-    for sighting in heldout::sightings(bytes, held_out) {
+    for sighting in heldout::sightings(&text, held_out) {
         found.push(format!(
             "public-docs hygiene violation in {rel}:{}: held-out benchmark address {} (ADR-010)",
             sighting.line, sighting.id
@@ -485,11 +483,9 @@ fn collect_files_by_name(dir: &Path, target: &str, out: &mut Vec<PathBuf>) -> Re
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::path::PathBuf;
-
     use super::{collect_public_doc_files, public_doc_violations};
     use crate::heldout::{HeldOut, digest_of};
+    use crate::scratch::Scratch;
 
     /// A synthetic stand-in; the real held-out addresses never appear in `xtask`.
     const PLANTED: &str = "0x5eedc0de5eedc0de5eedc0de5eedc0de5eedc0de";
@@ -499,31 +495,6 @@ mod tests {
             id: "HO-T1",
             digest: digest_of(PLANTED),
         }]
-    }
-
-    /// A scratch directory removed on drop.
-    struct ScratchDir(PathBuf);
-
-    impl ScratchDir {
-        fn new(tag: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("xtask-hygiene-{tag}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).expect("create scratch dir");
-            Self(dir)
-        }
-
-        fn write(&self, rel: &str, content: &[u8]) {
-            let path = self.0.join(rel);
-            fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
-            fs::write(path, content).expect("write fixture");
-        }
-    }
-
-    impl Drop for ScratchDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
     }
 
     #[test]
@@ -603,12 +574,22 @@ mod tests {
     }
 
     #[test]
-    fn hygiene_ignores_clean_and_binary_files() {
+    fn hygiene_reads_files_with_nul_bytes_and_passes_clean_ones() {
         let mut png = vec![0x89, b'P', b'N', b'G', 0];
         png.extend_from_slice(PLANTED.as_bytes());
         assert_eq!(
-            public_doc_violations("apps/docs/docs/public/images/ui/x.png", &png, &injected()),
-            Vec::<String>::new()
+            public_doc_violations("apps/docs/docs/public/images/ui/x.png", &png, &injected()).len(),
+            1,
+            "a NUL byte hides nothing"
+        );
+        let utf16: Vec<u8> = "see examples/desired-state/04\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            public_doc_violations("apps/docs/docs/pages/notes.txt", &utf16, &injected()).len(),
+            1,
+            "UTF-16 text is read as text"
         );
         assert_eq!(
             public_doc_violations(
@@ -622,7 +603,7 @@ mod tests {
 
     #[test]
     fn hygiene_collects_every_site_file_but_build_output() {
-        let scratch = ScratchDir::new("collect");
+        let scratch = Scratch::new("hygiene-collect");
         for rel in [
             "docs/pages/a.mdx",
             "docs/public/data/commands.json",
@@ -636,11 +617,11 @@ mod tests {
             scratch.write(rel, b"x");
         }
         let mut files = Vec::new();
-        collect_public_doc_files(&scratch.0, &mut files).expect("collect");
+        collect_public_doc_files(scratch.root(), &mut files).expect("collect");
         let mut rels: Vec<String> = files
             .iter()
             .map(|p| {
-                p.strip_prefix(&scratch.0)
+                p.strip_prefix(scratch.root())
                     .expect("under the scratch dir")
                     .display()
                     .to_string()
