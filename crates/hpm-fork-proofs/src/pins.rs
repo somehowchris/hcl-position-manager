@@ -21,7 +21,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -31,7 +31,9 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 use crate::error::ForkProofError;
-use crate::node::{ANVIL_EXECUTABLE, AnvilLaunchConfig, LaunchRefusal, PinnedForkBlock};
+use crate::node::{
+    ANVIL_EXECUTABLE, AnvilLaunchConfig, LaunchRefusal, PinnedForkBlock, kill_utility,
+};
 
 /// A node build, pinned by release tag, reported version, source commit and the SHA-256 of its
 /// `anvil` on every platform `install.sh` installs.
@@ -363,9 +365,10 @@ impl fmt::Display for BinaryRefusal {
 ///
 /// For the pinned build it is a private copy ([`crate::AnvilNode::qualify`]): the installed
 /// binary is copied into a fresh directory under the system temporary directory (`TMPDIR`) that
-/// only this process created, both are made read-only, the copy is hashed and version-checked,
-/// and the node runs from that same copy. Dropping the executable removes the copy. For stock
-/// `anvil` it is the configured program, unchecked.
+/// only this process created (`hpm-anvil-<pid>-<random>`), both are made read-only, the copy is
+/// hashed and version-checked, and the node runs from that same copy. Dropping the executable
+/// removes the copy; a copy left by a process that was killed first is removed by the next
+/// qualification of the same user. For stock `anvil` it is the configured program, unchecked.
 #[derive(Debug)]
 pub struct NodeExecutable {
     path: PathBuf,
@@ -483,15 +486,28 @@ pub(crate) fn stage_and_qualify(
     Ok(executable)
 }
 
-/// Copies `source` into a fresh run directory and makes the copy and the directory read-only.
+/// The name of a checked copy's run directory is `hpm-anvil-<pid>-<random>`, so a later
+/// qualification can tell the directories of processes that no longer run.
+const RUN_DIR_PREFIX: &str = "hpm-anvil-";
+
+/// Copies `source` into a fresh run directory under the system temporary directory (`TMPDIR`)
+/// and makes the copy and the directory read-only; see [`stage_in`].
 fn stage(source: &Path) -> Result<NodeExecutable, BinaryRefusal> {
+    stage_in(&std::env::temp_dir(), source)
+}
+
+/// Copies `source` into a fresh run directory under `root`, named after this process, and makes
+/// the copy and the directory read-only. It first removes the run directories that killed
+/// processes of this user left under `root` ([`sweep_left_run_dirs`]).
+fn stage_in(root: &Path, source: &Path) -> Result<NodeExecutable, BinaryRefusal> {
     let staging = |e: io::Error| BinaryRefusal::Staging { kind: e.kind() };
     let mut from = File::open(source).map_err(|e| BinaryRefusal::Unusable { kind: e.kind() })?;
     let dir = tempfile::Builder::new()
-        .prefix("hpm-anvil-")
-        .tempdir()
+        .prefix(&format!("{RUN_DIR_PREFIX}{}-", std::process::id()))
+        .tempdir_in(root)
         .map_err(staging)?;
     std::fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).map_err(staging)?;
+    sweep_left_run_dirs(root, dir.path());
     let path = dir.path().join(ANVIL_EXECUTABLE);
     {
         let mut to = OpenOptions::new()
@@ -511,6 +527,57 @@ fn stage(source: &Path) -> Result<NodeExecutable, BinaryRefusal> {
         path,
         staged: Some(StagedCopy { dir }),
     })
+}
+
+/// Removes the run directories that processes of this user left under `root` when they were
+/// killed before they could drop their copy (a nextest timeout, Ctrl-C, the OOM killer): every
+/// `hpm-anvil-<pid>-<random>` directory, not a symlink, owned by the owner of this process's
+/// fresh run directory `own`, whose `pid` no longer runs (`kill -0` fails: no such process, or
+/// the pid now belongs to another user). A directory whose process runs, or cannot be checked,
+/// is kept, and so is anything named otherwise. Errors are ignored: another qualification may
+/// sweep the same directory at the same time.
+fn sweep_left_run_dirs(root: &Path, own: &Path) {
+    let Ok(uid) = std::fs::symlink_metadata(own).map(|meta| meta.uid()) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(run_dir_pid) else {
+            continue;
+        };
+        let path = entry.path();
+        let owned_dir = std::fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.file_type().is_dir() && meta.uid() == uid);
+        if pid == std::process::id() || !owned_dir {
+            continue;
+        }
+        // Only a `kill` that ran and found no process of ours marks the directory as left.
+        if !matches!(kill_utility(pid, "0"), Ok(false)) {
+            continue;
+        }
+        let reopened = std::fs::set_permissions(&path, Permissions::from_mode(0o700));
+        match reopened.and_then(|()| std::fs::remove_dir_all(&path)) {
+            Ok(()) => tracing::info!(
+                dir = %path.display(),
+                pid,
+                "removed a checked anvil copy left by a process that no longer runs"
+            ),
+            Err(e) => {
+                tracing::debug!(dir = %path.display(), error = %e, "left run directory not removed");
+            }
+        }
+    }
+}
+
+/// The pid in a run directory name `hpm-anvil-<digits>-<random>`; `None` for any other name.
+fn run_dir_pid(name: &str) -> Option<u32> {
+    let (digits, random) = name.strip_prefix(RUN_DIR_PREFIX)?.split_once('-')?;
+    if digits.is_empty() || random.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// The SHA-256 of the file at `path`, computed in this process. No program on `PATH` is asked
@@ -1377,6 +1444,132 @@ mod tests {
             "the child ran the test: {report}"
         );
         assert!(!ran(build.path()), "the unpinned build ran");
+    }
+
+    #[test]
+    fn stage_reads_the_pid_only_from_its_own_run_directory_names() {
+        assert_eq!(run_dir_pid("hpm-anvil-4242-Ab3xYz"), Some(4_242));
+        for name in [
+            "hpm-anvil-Ab3xYz",
+            "hpm-anvil--Ab3xYz",
+            "hpm-anvil-4242-",
+            "hpm-anvil-42a-Ab3xYz",
+            "hpm-anvil-99999999999-Ab3xYz",
+            "other-4242-Ab3xYz",
+        ] {
+            assert_eq!(run_dir_pid(name), None, "{name}");
+        }
+    }
+
+    /// What the child of [`stage_removes_copies_left_by_killed_processes`] prints before the
+    /// path of its copy.
+    const STAGED: &str = "staged copy: ";
+
+    /// Kills and reaps a child of a test, however the test ends.
+    struct Holder(std::process::Child);
+
+    /// A temporary directory that is removed even when a test fails with read-only run
+    /// directories still inside it.
+    struct Scratch(TempDir);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            for entry in std::fs::read_dir(self.0.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let _reopened =
+                    std::fs::set_permissions(entry.path(), Permissions::from_mode(0o700));
+            }
+        }
+    }
+
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            let _killed = self.0.kill();
+            let _reaped = self.0.wait();
+        }
+    }
+
+    /// Races review R1: a process killed while it holds a checked copy (a nextest timeout,
+    /// Ctrl-C) runs no destructor, so its read-only copy stays behind and a plain recursive
+    /// removal cannot delete it. The next qualification removes it, and keeps the copy of a
+    /// process that still runs. The holders are this test binary run again as children.
+    #[test]
+    fn stage_removes_copies_left_by_killed_processes() {
+        const NAME: &str = "pins::tests::stage_removes_copies_left_by_killed_processes";
+        if let Some(root) = std::env::var_os(CHILD_ROLE) {
+            let root = PathBuf::from(root);
+            let copy = stage_in(&root, &root.join("source")).unwrap();
+            println!("{STAGED}{}", copy.path().display());
+            std::thread::sleep(Duration::from_secs(60));
+            return;
+        }
+        let scratch = Scratch(tempfile::tempdir().unwrap());
+        let root = &scratch.0;
+        let source = root.path().join("source");
+        std::fs::write(&source, "#!/bin/sh\n").unwrap();
+        let hold = || {
+            let mut child = rerun_as_child(NAME, root.path())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut lines = io::BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            let copy = loop {
+                line.clear();
+                let read = io::BufRead::read_line(&mut lines, &mut line).unwrap();
+                assert!(read > 0, "the child staged no copy");
+                // libtest prints the test's name on the same line first.
+                if let Some((_, path)) = line.trim_end().split_once(STAGED) {
+                    break PathBuf::from(path);
+                }
+            };
+            (Holder(child), copy)
+        };
+        let (mut killed, left) = hold();
+        let (running, kept) = hold();
+        let left_dir = left.parent().unwrap().to_path_buf();
+        let killed_pid = killed.0.id();
+        killed.0.kill().unwrap();
+        killed.0.wait().unwrap();
+
+        assert_eq!(
+            left_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(run_dir_pid),
+            Some(killed_pid),
+            "the run directory names its process"
+        );
+        assert!(left.exists(), "the killed process left its copy");
+        assert_eq!(mode(&left_dir), 0o500, "read-only");
+        let root_user = std::fs::metadata(root.path()).unwrap().uid() == 0;
+        if !root_user {
+            assert!(
+                std::fs::remove_dir_all(&left_dir).is_err() && left.exists(),
+                "a plain recursive removal cannot delete it"
+            );
+        }
+
+        let fresh = stage_in(root.path(), &source).unwrap();
+        assert!(!left_dir.exists(), "the next qualification removed it");
+        assert!(kept.exists(), "a process that still runs keeps its copy");
+        drop(running);
+        drop(fresh);
+        let again = stage_in(root.path(), &source).unwrap();
+        assert!(
+            !kept.parent().unwrap().exists(),
+            "once its process is gone, that copy is removed too"
+        );
+        drop(again);
+        let entries: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, [OsString::from("source")], "nothing else is left");
     }
 
     #[test]
