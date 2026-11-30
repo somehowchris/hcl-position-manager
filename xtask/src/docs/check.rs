@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use hpm_hcl::{CompileMode, compile_str};
@@ -364,20 +365,26 @@ const FORBIDDEN_ON_SITE: [(&str, &str); 2] = [
 ];
 
 /// Scans the published site (every text file under `apps/docs/`, generated `.json` included) and
-/// the root `README.md` and `AGENTS.md`.
+/// the root `README.md` and `AGENTS.md`. Nothing is skipped silently: an entry the check cannot
+/// inspect or read, a symlink (followed by nothing here, dangling or not) and anything but a
+/// regular file or directory fail the check, naming the path.
 fn check_public_docs_hygiene(
     workspace_root: &Path,
     violations: &mut Vec<String>,
 ) -> Result<(), String> {
     let mut scan_files = Vec::new();
     let apps_docs = workspace_root.join("apps/docs");
-    if apps_docs.is_dir() {
-        collect_public_doc_files(&apps_docs, &mut scan_files)?;
+    match public_entry(&apps_docs)? {
+        None => {}
+        Some(kind) if kind.is_dir() => collect_public_doc_files(&apps_docs, &mut scan_files)?,
+        Some(kind) => return Err(unscannable(&apps_docs, kind)),
     }
     for root_file in ["README.md", "AGENTS.md"] {
         let p = workspace_root.join(root_file);
-        if p.is_file() {
-            scan_files.push(p);
+        match public_entry(&p)? {
+            None => {}
+            Some(kind) if kind.is_file() => scan_files.push(p),
+            Some(kind) => return Err(unscannable(&p, kind)),
         }
     }
     scan_files.sort();
@@ -426,23 +433,61 @@ fn public_doc_violations(rel: &str, bytes: &[u8], held_out: &[HeldOut]) -> Vec<S
     found
 }
 
-/// Every file under `dir`, skipping dependency and build output (`node_modules`, `.vocs`, `dist`).
+/// The type of a public-docs entry, without following a symlink; `None` if it does not exist. An
+/// entry that cannot be inspected fails the check, naming it.
+fn public_entry(path: &Path) -> Result<Option<fs::FileType>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta.file_type())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!(
+            "public-docs hygiene: cannot inspect {}: {err}",
+            path.display()
+        )),
+    }
+}
+
+/// Why the hygiene scan refuses an entry that is neither a directory to walk nor a regular file.
+fn unscannable(path: &Path, kind: fs::FileType) -> String {
+    let what = if kind.is_symlink() {
+        "is a symlink, which the scan does not follow (commit the file itself)"
+    } else if kind.is_dir() {
+        "is a directory where a file is expected"
+    } else {
+        "is not a regular file or directory"
+    };
+    format!("public-docs hygiene: {} {what}", path.display())
+}
+
+/// Every file under `dir`, skipping dependency and build output (`node_modules`, `.vocs`, `dist`,
+/// whether a directory or a link to one). Types come from the directory entry, so no symlink is
+/// followed: a link (dangling or not), an entry whose type cannot be read and anything but a
+/// regular file or directory fail the walk, naming the path.
 fn collect_public_doc_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("public-docs hygiene: cannot list {}: {e}", dir.display()))?;
     for entry in entries {
-        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+        let entry = entry
+            .map_err(|e| format!("public-docs hygiene: cannot list {}: {e}", dir.display()))?;
         let path = entry.path();
-        let name = entry.file_name();
-        if path.is_dir() {
-            if matches!(
-                name.to_string_lossy().as_ref(),
-                "node_modules" | ".vocs" | "dist"
-            ) {
-                continue;
-            }
+        let kind = entry.file_type().map_err(|e| {
+            format!(
+                "public-docs hygiene: cannot inspect {}: {e}",
+                path.display()
+            )
+        })?;
+        let build_output = matches!(
+            entry.file_name().to_str(),
+            Some("node_modules" | ".vocs" | "dist")
+        );
+        if build_output && (kind.is_dir() || kind.is_symlink()) {
+            continue;
+        }
+        if kind.is_dir() {
             collect_public_doc_files(&path, out)?;
-        } else if path.is_file() {
+        } else if kind.is_file() {
             out.push(path);
+        } else {
+            return Err(unscannable(&path, kind));
         }
     }
     Ok(())
@@ -483,7 +528,7 @@ fn collect_files_by_name(dir: &Path, target: &str, out: &mut Vec<PathBuf>) -> Re
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_public_doc_files, public_doc_violations};
+    use super::{check_public_docs_hygiene, collect_public_doc_files, public_doc_violations};
     use crate::heldout::{HeldOut, digest_of};
     use crate::scratch::Scratch;
 
@@ -638,5 +683,64 @@ mod tests {
                 "docs/styles.css",
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hygiene_fails_on_a_dangling_symlink_under_public() {
+        let scratch = Scratch::new("hygiene-dangling");
+        scratch.write("apps/docs/docs/public/data/commands.json", b"{}");
+        std::os::unix::fs::symlink(
+            "does-not-exist.json",
+            scratch.root().join("apps/docs/docs/public/gone.json"),
+        )
+        .expect("plant a dangling symlink");
+        let mut violations = Vec::new();
+        let err = check_public_docs_hygiene(scratch.root(), &mut violations)
+            .expect_err("an entry the check cannot read must fail it");
+        assert!(err.contains("apps/docs/docs/public/gone.json"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hygiene_follows_no_symlink_on_the_site_or_at_the_root() {
+        // A live link, to a file or a directory, would scan (and publish) content from another
+        // path; the walk reports it instead of following it.
+        for (tag, link, target) in [
+            (
+                "file",
+                "apps/docs/docs/pages/linked.mdx",
+                "../../../../STATE.md",
+            ),
+            ("dir", "apps/docs/docs/pages/linked", "../../../../docs"),
+            ("root", "README.md", "STATE.md"),
+        ] {
+            let scratch = Scratch::new(&format!("hygiene-link-{tag}"));
+            scratch.write("STATE.md", b"# state\n");
+            scratch.write("docs/reviews/r.md", b"# review\n");
+            scratch.write("apps/docs/docs/pages/index.mdx", b"# hpm\n");
+            std::os::unix::fs::symlink(target, scratch.root().join(link)).expect("plant");
+            let mut violations = Vec::new();
+            let err = check_public_docs_hygiene(scratch.root(), &mut violations)
+                .expect_err("a symlink is not followed");
+            assert!(
+                err.contains(link) && err.contains("symlink"),
+                "{tag}: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hygiene_skips_linked_build_output_by_name() {
+        // `node_modules` is often a link into a shared store; build output is skipped by name.
+        let scratch = Scratch::new("hygiene-linked-deps");
+        scratch.write("store/pkg/index.json", b"x");
+        scratch.write("apps/docs/docs/pages/index.mdx", b"# hpm\n");
+        std::os::unix::fs::symlink("../../store", scratch.root().join("apps/docs/node_modules"))
+            .expect("plant");
+        let mut violations = Vec::new();
+        check_public_docs_hygiene(scratch.root(), &mut violations).expect("clean");
+        assert_eq!(violations, Vec::<String>::new());
     }
 }
