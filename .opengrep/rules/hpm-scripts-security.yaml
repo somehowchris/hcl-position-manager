@@ -1,21 +1,46 @@
 rules:
+  - id: hpm-scripts-closed-rpc-allowlist
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      ADR-003 C8 violation (closed allowlist): a spike or evidence script may call no
+      anvil_*, hardhat_*, tenderly_* or evm_* RPC method (a `cast rpc <method>` argument
+      or a quoted method string, such as a JSON-RPC "method") except evm_increaseTime and
+      evm_mine under C1 to C3 and C5, and use no Forge vm.* cheatcode. The pinned
+      base-anvil also accepts aliases that reach the same states (hardhat_setBalance,
+      hardhat_setStorageAt, hardhat_setCode, hardhat_setNonce, hardhat_mine, evm_snapshot,
+      evm_revert, anvil_snapshot, anvil_revert, anvil_reset, anvil_loadState,
+      anvil_setBlockTimestampInterval); allowing another method needs a further amendment.
+    metadata:
+      category: security
+      hpm_spec: "ADR-003 C8"
+    patterns:
+      - pattern-either:
+          - pattern-regex: '^[^\n]*(\brpc\s+|["''])(?!(?:evm_increaseTime|evm_mine)(?![A-Za-z0-9_]))(anvil|hardhat|tenderly|evm)_[A-Za-z][^\n]*'
+          - pattern-regex: '^[^\n]*\bvm\.[A-Za-z][^\n]*'
+      - pattern-not-regex: '^\s*#'
+    paths:
+      include:
+        - "scripts/**/*.sh"
+        - "scripts/**/*.py"
+
   - id: hpm-scripts-no-impersonation-or-state-cheats
     languages: [generic]
     severity: ERROR
     message: >-
       ADR-003 violation: spike and evidence scripts MUST NOT impersonate accounts
       (vm.prank, vm.startPrank, anvil_impersonateAccount, anvil_autoImpersonateAccount,
-      anvil_impersonateSignature, --auto-impersonate) or cheat on state
-      (anvil_setBalance, anvil_addBalance, anvil_setStorageAt, anvil_setCode,
-      anvil_setNonce, anvil_dealERC20, anvil_setERC20Allowance, anvil_loadState,
-      vm.deal, vm.store, vm.etch), under any alias the node accepts (hardhat_*,
-      tenderly_*, evm_setAccountNonce, anvil_setERC20Balance); fund fresh keys with
-      signed transactions instead.
+      anvil_impersonateSignature, --auto-impersonate) or cheat on state (anvil_setBalance,
+      anvil_addBalance, anvil_setStorageAt, anvil_setCode, anvil_setNonce,
+      anvil_dealERC20, anvil_setERC20Allowance, anvil_loadState,
+      eth_sendUnsignedTransaction, vm.deal, vm.store, vm.etch), under any alias the node
+      accepts (hardhat_*, tenderly_*, evm_setAccountNonce, anvil_setERC20Balance); fund
+      fresh keys with signed transactions instead.
     metadata:
       category: security
       hpm_spec: "ADR-003 / SPEC-03"
     patterns:
-      - pattern-regex: '^[^\n]*(\bvm\.(prank|startPrank|deal|store|etch)\b|--auto-impersonate|(anvil|hardhat)_(impersonateAccount|autoImpersonateAccount|impersonateSignature)|(anvil|hardhat|tenderly)_(setBalance|addBalance)|(anvil|hardhat)_(setStorageAt|setCode|setNonce|dealERC20|loadState)|evm_setAccountNonce|anvil_setERC20(Balance|Allowance))[^\n]*'
+      - pattern-regex: '^[^\n]*(\bvm\.(prank|startPrank|deal|store|etch)\b|--auto-impersonate|(anvil|hardhat)_(impersonateAccount|autoImpersonateAccount|impersonateSignature)|(anvil|hardhat|tenderly)_(setBalance|addBalance)|(anvil|hardhat)_(setStorageAt|setCode|setNonce|dealERC20|loadState)|evm_setAccountNonce|anvil_setERC20(Balance|Allowance)|eth_sendUnsignedTransaction)[^\n]*'
       - pattern-not-regex: '^\s*#'
     paths:
       include:
@@ -26,9 +51,9 @@ rules:
     languages: [generic]
     severity: ERROR
     message: >-
-      ADR-003 Amendment 1 (C1, C2) violation: scripts may move a local fork's clock
-      only forward, with evm_increaseTime followed by evm_mine (or evm_mine alone);
-      every other clock method stays forbidden, under any alias the node accepts
+      ADR-003 Amendment 1 (C1, C2) violation: scripts may move a local fork's clock only
+      forward, with evm_increaseTime followed by evm_mine (or evm_mine alone); every other
+      clock method stays forbidden, under any alias the node accepts
       (evm_setNextBlockTimestamp, evm_setTime, evm_mine_detailed, anvil_increaseTime,
       anvil_setNextBlockTimestamp, anvil_setTime, anvil_mine, hardhat_mine,
       anvil_setBlockTimestampInterval, anvil_removeBlockTimestampInterval).
