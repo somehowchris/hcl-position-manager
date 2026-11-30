@@ -1,12 +1,13 @@
-//! Generates HCL block/attribute reference, 19 Stage-0 builtins, 56 `DiagCode` diagnostics,
-//! and machine-readable `/schemas/{hcl.schema,diagnostics}.json` directly from Rust constants.
+//! Generates the HCL block/attribute, builtin, and diagnostic reference pages, plus the
+//! machine-readable `/schemas/{hcl.schema,diagnostics}.json`, directly from Rust constants.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use hpm_domain::{DiagCode, SCHEMA_VERSION};
+use hpm_domain::{DiagCode, SCHEMA_VERSION, Severity};
 use hpm_hcl::{
-    BLOCK_SCHEMAS, BUILTIN_SPECS, MAX_COMPREHENSION_ITEMS, MAX_EXPANDED_NODES, MAX_TEMPLATE_DEPTH,
+    BLOCK_SCHEMAS, BUILTIN_SPECS, BlockSchemaSpec, BuiltinSpec, MAX_COMPREHENSION_ITEMS,
+    MAX_EXPANDED_NODES, MAX_TEMPLATE_DEPTH,
 };
 use serde_json::{Value, json};
 
@@ -103,78 +104,537 @@ fn emit_diagnostics_json(files: &mut GeneratedFiles) -> Result<(), String> {
     Ok(())
 }
 
+/// Formats `n` with comma thousands separators (`65536` -> `65,536`).
+fn group_thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len().saturating_mul(2));
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && digits.len().saturating_sub(i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Block categories in page order: (`BlockSchemaSpec::category`, section heading, noun used in
+/// the section intro).
+const BLOCK_SECTIONS: [(&str, &str, &str); 3] = [
+    ("top_level", "Top-level blocks", "top-level"),
+    ("nested", "Nested blocks", "nested"),
+    ("action", "Action blocks", "action"),
+];
+
+/// Reader-facing block summaries keyed by `BlockSchemaSpec::kind`.
+///
+/// `BlockSchemaSpec::summary` stays the compiler's wording and feeds `/schemas/hcl.schema.json`
+/// unchanged. These lines drop internal stage, mode, and type names for the reference page.
+/// Blocks without an entry use the schema summary.
+const BLOCK_SUMMARIES: &[(&str, &str)] = &[
+    (
+        "workspace",
+        "Portfolio-wide execution defaults. Also accepted as `portfolio`.",
+    ),
+    (
+        "input",
+        "Typed strategy input parameter. Also accepted as `var`.",
+    ),
+    (
+        "locals",
+        "Pure constant bindings evaluated at compile time.",
+    ),
+    (
+        "asset",
+        "Declares an ERC-20 or native asset on a specific chain.",
+    ),
+    (
+        "module",
+        "Imports a protocol or template module pinned by its SHA-256 digest.",
+    ),
+    (
+        "contract",
+        "Onchain contract binding pinned by a JSON ABI, runtime bytecode, or a verified hash.",
+    ),
+    (
+        "protocol",
+        "Declares a protocol: its archetype, chains, receipt standard, and yield kinds.",
+    ),
+    (
+        "discovery",
+        "RPC-only pool and market discovery hints nested in a `protocol` block.",
+    ),
+    (
+        "risk_mandate",
+        "Fail-closed execution guardrail for allowed chains and protocols, slippage, drain cap, \
+         and borrow authority.",
+    ),
+    (
+        "read",
+        "Reads a `view` or `pure` function over RPC at a pinned block during planning.",
+    ),
+    (
+        "position",
+        "Declares a DeFi position. Positions can nest, composed by receipt standard.",
+    ),
+    (
+        "use",
+        "Instantiates a declared `template`. Set `template` to its name and pass parameters \
+         as attributes or inside `params`.",
+    ),
+    (
+        "output",
+        "Named strategy output exported in plan and simulation reports.",
+    ),
+    (
+        "withdraw",
+        "Redeem shares or unwind a position back toward its underlying or base assets.",
+    ),
+    (
+        "swap",
+        "Swap assets through the local convex multi-hop router or an opt-in verified external quote.",
+    ),
+    (
+        "claim",
+        "Claim protocol incentives or gauge rewards, with an optional sweep into the base currency.",
+    ),
+    (
+        "borrow",
+        "Borrow a debt asset within the risk mandate's borrow authority and health band.",
+    ),
+    (
+        "bridge",
+        "Cross-chain asset transfer that adds an explicit async boundary checkpoint.",
+    ),
+    (
+        "call",
+        "Typed ABI contract call such as `contract::fn(...)`, or a policy-gated raw calldata call.",
+    ),
+];
+
+fn block_summary(spec: &BlockSchemaSpec) -> String {
+    BLOCK_SUMMARIES
+        .iter()
+        .find(|(kind, _)| *kind == spec.kind)
+        .map_or_else(
+            || mdx_escape_cell(spec.summary),
+            |(_, summary)| (*summary).to_owned(),
+        )
+}
+
+/// Joins literal names as "`a`, `b`, and `c`".
+fn and_list(names: &[&str]) -> String {
+    let spans: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+    match spans.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first, second] => format!("{first} and {second}"),
+        [init @ .., last] => format!("{}, and {last}", init.join(", ")),
+    }
+}
+
+/// Attributes every block in `specs` allows, in the first block's order. Empty for fewer than
+/// three blocks, or when they share at most one attribute, so short sections stay self-contained.
+fn shared_attrs<'a>(specs: &[&'a BlockSchemaSpec]) -> Vec<&'a str> {
+    let Some(first) = specs.first() else {
+        return Vec::new();
+    };
+    if specs.len() < 3 {
+        return Vec::new();
+    }
+    let shared: Vec<&str> = first
+        .allowed_attrs
+        .iter()
+        .copied()
+        .filter(|a| specs.iter().all(|s| s.allowed_attrs.contains(a)))
+        .collect();
+    if shared.len() > 1 { shared } else { Vec::new() }
+}
+
+/// Writes one `### kind` section. Attributes in `shared` are listed once in the section intro.
+fn push_block(out: &mut String, spec: &BlockSchemaSpec, shared: &[&str]) {
+    let _ = write!(out, "### {}\n\n{}\n\n", spec.kind, block_summary(spec));
+    let own: Vec<&str> = spec
+        .allowed_attrs
+        .iter()
+        .copied()
+        .filter(|a| !shared.contains(a))
+        .collect();
+    if spec.allowed_attrs.is_empty() {
+        out.push_str("Attributes: any name.\n\n");
+    } else if own.is_empty() {
+        out.push_str("Attributes: only the shared ones above.\n\n");
+    } else {
+        let attrs = own
+            .iter()
+            .map(|a| format!("`{a}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = write!(out, "Attributes: {attrs}.\n\n");
+    }
+}
+
 fn emit_hcl_blocks_mdx(files: &mut GeneratedFiles) {
     let mut out = String::with_capacity(8192);
-    out.push_str(
+    let _ = write!(
+        out,
         "---\n\
-         title: HCL Blocks & Attributes Reference\n\
-         description: Exhaustive compiler-enforced block kinds, action verbs, and attribute allowlists generated from hpm-hcl.\n\
+         title: HCL Blocks\n\
+         description: Every block the hpm HCL compiler accepts, with the attributes each block allows.\n\
          ---\n\n\
-         import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
-         # HCL Blocks & Attributes Reference\n\n\
-         > Generated directly from `hpm_hcl::BLOCK_SCHEMAS`. Any unrecognized attribute inside a block fails compilation with `E1002`.\n\n\
-         - **Machine-readable schema:** <StaticAssetLink path=\"/schemas/hcl.schema.json\">`/schemas/hcl.schema.json`</StaticAssetLink>\n\
-         - **Compiler bounds:** `MAX_TEMPLATE_DEPTH = 16`, `MAX_EXPANDED_NODES = 65_536`, `MAX_COMPREHENSION_ITEMS = 4_096`\n\n",
+         import {{ StaticAssetLink }} from '../../../../src/components/RustdocLink'\n\n\
+         # HCL Blocks\n\n\
+         Each block lists the attributes the compiler allows. Any other attribute fails compilation with `{unknown_attr}`.\n\n\
+         Machine-readable schema: <StaticAssetLink path=\"/schemas/hcl.schema.json\">`/schemas/hcl.schema.json`</StaticAssetLink>\n\n",
+        unknown_attr = DiagCode::E1002.as_str(),
     );
 
-    for (heading, cat) in [
-        ("Top-Level Blocks", "top_level"),
-        ("Nested Configuration Blocks", "nested"),
-        ("Action Verbs (9)", "action"),
-    ] {
-        let _ = writeln!(out, "## {heading}\n");
-        out.push_str("| Block | Allowed Attributes | Summary |\n| :--- | :--- | :--- |\n");
-        for spec in BLOCK_SCHEMAS.iter().filter(|s| s.category == cat) {
-            let attrs = if spec.allowed_attrs.is_empty() {
-                String::from("*(dynamic bindings)*")
-            } else {
-                spec.allowed_attrs
-                    .iter()
-                    .map(|a| format!("`{a}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            let _ = writeln!(
+    for (cat, heading, noun) in BLOCK_SECTIONS {
+        let specs: Vec<&BlockSchemaSpec> =
+            BLOCK_SCHEMAS.iter().filter(|s| s.category == cat).collect();
+        if specs.is_empty() {
+            continue;
+        }
+        let _ = write!(out, "## {heading}\n\n");
+        let shared = shared_attrs(&specs);
+        if !shared.is_empty() {
+            let _ = write!(
                 out,
-                "| `{}` | {} | {} |",
-                spec.kind,
-                attrs,
-                mdx_escape_cell(spec.summary)
+                "Every {noun} block also accepts {}.\n\n",
+                and_list(&shared)
             );
         }
-        out.push('\n');
+        for spec in specs {
+            push_block(&mut out, spec, &shared);
+        }
     }
+    let other: Vec<&BlockSchemaSpec> = BLOCK_SCHEMAS
+        .iter()
+        .filter(|s| BLOCK_SECTIONS.iter().all(|(cat, _, _)| *cat != s.category))
+        .collect();
+    if !other.is_empty() {
+        out.push_str("## Other blocks\n\n");
+        for spec in other {
+            push_block(&mut out, spec, &[]);
+        }
+    }
+
+    out.push_str(
+        "## Limits\n\n\
+         | Limit | Value | Diagnostic |\n\
+         | :--- | ---: | :--- |\n",
+    );
+    for (limit, value, code) in [
+        (
+            "Template nesting depth",
+            MAX_TEMPLATE_DEPTH,
+            DiagCode::E2012,
+        ),
+        (
+            "Nodes emitted by template expansion",
+            MAX_EXPANDED_NODES,
+            DiagCode::E2012,
+        ),
+        (
+            "Items in one `for` comprehension",
+            MAX_COMPREHENSION_ITEMS,
+            DiagCode::E2013,
+        ),
+    ] {
+        let _ = writeln!(
+            out,
+            "| {limit} | {} | `{}` |",
+            group_thousands(value),
+            code.as_str()
+        );
+    }
+    out.push_str("\nGenerated from the HCL compiler's block schema.\n");
 
     files.insert(String::from("docs/pages/reference/hcl/index.mdx"), out);
 }
 
-fn emit_hcl_builtins_mdx(files: &mut GeneratedFiles) {
-    let mut out = String::with_capacity(6144);
-    let _ = writeln!(
+/// Builtin groups in page order: (section heading, intro sentence shared by the group or `""`,
+/// builtin names). Builtins missing here are still listed, under "Other builtins".
+const BUILTIN_GROUPS: [(&str, &str, &[&str]); 4] = [
+    ("Amounts and units", "", &["units", "raw", "bps"]),
+    (
+        "Integer math",
+        "Quantity operands must share the same asset.",
+        &[
+            "add",
+            "sub",
+            "mul_div_down",
+            "mul_div_up",
+            "apply_bps_down",
+            "apply_bps_up",
+            "min",
+            "max",
+            "isqrt",
+        ],
+    ),
+    (
+        "Parsing and validation",
+        "",
+        &["address", "bytes", "bytes32", "tick"],
+    ),
+    (
+        "Compounding",
+        "",
+        &[
+            "compound_apy_bps",
+            "optimal_compound_cadence",
+            "plan_compound_sweep",
+        ],
+    ),
+];
+
+const CONST_STAGE: &str = "Stage 0 (Const)";
+
+/// Whether each builtin states its stage (only needed once builtins stop sharing Stage 0).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StageNote {
+    Shared,
+    PerBuiltin,
+}
+
+/// Reader-facing builtin summaries keyed by `BuiltinSpec::name`, with the same role as
+/// [`BLOCK_SUMMARIES`]. Builtins without an entry use the registry summary.
+const BUILTIN_SUMMARIES: &[(&str, &str)] = &[
+    (
+        "units",
+        "Scales an exact decimal string to the asset's smallest units. Rejects excess precision.",
+    ),
+    (
+        "raw",
+        "Parses an exact decimal or `0x` hex integer into a Uint256, \
+         or into an asset-tagged Quantity when an asset is given.",
+    ),
+    ("add", "Checked 256-bit addition."),
+    ("sub", "Checked 256-bit subtraction. Fails on underflow."),
+    (
+        "mul_div_down",
+        "Computes `floor(a * b / denom)` with a 512-bit intermediate.",
+    ),
+    (
+        "mul_div_up",
+        "Computes `ceil(a * b / denom)` with a 512-bit intermediate.",
+    ),
+    (
+        "apply_bps_down",
+        "Applies a basis-point multiplier, rounded down: `floor(amount * bps / 10_000)`.",
+    ),
+    (
+        "apply_bps_up",
+        "Applies a basis-point multiplier, rounded up: `ceil(amount * bps / 10_000)`.",
+    ),
+    ("min", "Returns the smaller operand."),
+    ("max", "Returns the larger operand."),
+    (
+        "address",
+        "Parses and validates a `0x`-prefixed, EIP-55 checksummed EVM address.",
+    ),
+    (
+        "bytes",
+        "Parses an even-length `0x`-prefixed hex byte string.",
+    ),
+    (
+        "bytes32",
+        "Parses a 32-byte `0x` hex word, such as a codehash, pool id, or salt.",
+    ),
+    (
+        "tick",
+        "Validates a Uniswap v3 or Slipstream CLMM tick within `-887_272..=887_272`.",
+    ),
+    (
+        "optimal_compound_cadence",
+        "Finds the yearly compounding cadence that maximizes net yield, in integer math. \
+         Returns a map with keys such as `optimal_compounds_per_year`, `optimal_interval_hours`, \
+         and `optimal_net_apy_bps`.",
+    ),
+    (
+        "plan_compound_sweep",
+        "Splits a reward pool across target legs. `strategy_mode` is one of \
+         `underweight_rebalance`, `proportional`, `highest_apy`, or `per_position`.\n\n\
+         Each leg is an object with `id`, `current_value`, and `target_weight_bps`, \
+         plus optional `max_weight_bps` and `net_apy_bps`. \
+         The result map includes `allocations` keyed by leg `id`, `total_allocated`, \
+         and an `execute` flag.",
+    ),
+];
+
+fn builtin_summary(spec: &BuiltinSpec) -> String {
+    BUILTIN_SUMMARIES
+        .iter()
+        .find(|(name, _)| *name == spec.name)
+        .map_or_else(
+            || mdx_escape_cell(spec.summary),
+            |(_, summary)| (*summary).to_owned(),
+        )
+}
+
+fn push_builtin(out: &mut String, spec: &BuiltinSpec, stage_note: StageNote) {
+    let _ = write!(
         out,
+        "### {}\n\n`{} -> {}`\n\n{}\n\n",
+        spec.name,
+        spec.signature,
+        spec.return_type,
+        builtin_summary(spec)
+    );
+    if stage_note == StageNote::PerBuiltin {
+        let _ = write!(out, "Stage: {}.\n\n", mdx_escape_cell(spec.stage));
+    }
+}
+
+fn emit_hcl_builtins_mdx(files: &mut GeneratedFiles) {
+    let stage_note = if BUILTIN_SPECS.iter().all(|b| b.stage == CONST_STAGE) {
+        StageNote::Shared
+    } else {
+        StageNote::PerBuiltin
+    };
+
+    let mut out = String::with_capacity(6144);
+    out.push_str(
         "---\n\
-         title: Stage-0 Builtins Reference ({count})\n\
-         description: All {count} pure compile-time checked integer & economic-unit builtins exported by hpm-hcl.\n\
+         title: HCL Builtins\n\
+         description: Pure builtin functions for exact integer math, asset units, hex values, and compounding in hpm strategies.\n\
          ---\n\n\
-         # Stage-0 Builtins Reference ({count})\n\n\
-         > Generated directly from `hpm_hcl::BUILTIN_SPECS`. Every builtin is pure Stage-0 (`Const`), zero-float, and backed by `hpm-kernel` checked arithmetic.\n\n\
-         | Builtin | Signature | Return Type | Summary |\n\
-         | :--- | :--- | :--- | :--- |",
-        count = BUILTIN_SPECS.len()
+         import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
+         # HCL Builtins\n\n",
+    );
+    if stage_note == StageNote::Shared {
+        out.push_str("Every builtin is pure and runs at compile time. ");
+    }
+    out.push_str(
+        "Arithmetic is checked and integer-only, with no floating point.\n\n\
+         Machine-readable schema: <StaticAssetLink path=\"/schemas/hcl.schema.json\">`/schemas/hcl.schema.json`</StaticAssetLink>\n\n",
     );
 
-    for spec in BUILTIN_SPECS {
-        let _ = writeln!(
-            out,
-            "| `{}` | `{}` | `{}` | {} |",
-            spec.name,
-            mdx_escape_cell(spec.signature),
-            mdx_escape_cell(spec.return_type),
-            mdx_escape_cell(spec.summary),
-        );
+    for (heading, intro, names) in BUILTIN_GROUPS {
+        let specs: Vec<&BuiltinSpec> = BUILTIN_SPECS
+            .iter()
+            .filter(|b| names.contains(&b.name))
+            .collect();
+        if specs.is_empty() {
+            continue;
+        }
+        let _ = write!(out, "## {heading}\n\n");
+        if !intro.is_empty() {
+            let _ = write!(out, "{intro}\n\n");
+        }
+        for spec in specs {
+            push_builtin(&mut out, spec, stage_note);
+        }
     }
+    let other: Vec<&BuiltinSpec> = BUILTIN_SPECS
+        .iter()
+        .filter(|b| {
+            BUILTIN_GROUPS
+                .iter()
+                .all(|(_, _, names)| !names.contains(&b.name))
+        })
+        .collect();
+    if !other.is_empty() {
+        out.push_str("## Other builtins\n\n");
+        for spec in other {
+            push_builtin(&mut out, spec, stage_note);
+        }
+    }
+    out.push_str("Generated from the HCL compiler's builtin registry.\n");
 
     files.insert(String::from("docs/pages/reference/hcl/builtins.mdx"), out);
+}
+
+/// Diagnostic categories in page order: (`DiagCode::category`, section heading).
+const DIAG_SECTIONS: [(&str, &str); 9] = [
+    ("Parse & Lex", "Parsing"),
+    ("Schema", "Schema"),
+    ("Resolution & Templates", "Resolution and templates"),
+    ("Types, ABI & Contracts", "Types, ABIs, and contracts"),
+    (
+        "Stage, Availability & Effects",
+        "Stages, availability, and effects",
+    ),
+    ("Risk Mandate & Policy", "Risk mandate and policy"),
+    ("Offchain Runtime & Routing", "Offchain runtime and routing"),
+    ("Simulation & Fork Proofs", "Simulation and fork proofs"),
+    ("I/O, CLI & Execution", "I/O, CLI, and execution"),
+];
+
+/// Reader-facing diagnostic summaries keyed by `DiagCode::as_str`, with the same role as
+/// [`BLOCK_SUMMARIES`]: `/schemas/diagnostics.json` keeps the registry wording verbatim, while these
+/// lines replace internal type names with plain language on the reference page. They are Markdown
+/// and are not escaped, so `<` and `{` may only appear inside code spans.
+const DIAG_SUMMARIES: &[(&str, &str)] = &[
+    (
+        "E0102",
+        "Unquoted integer above `u64::MAX`; quote it or use `units()` / `raw()`.",
+    ),
+    (
+        "E3020",
+        "Values of different assets mixed in arithmetic or composition.",
+    ),
+    (
+        "E4002",
+        "Compile-time math applied to a value only known during the transaction.",
+    ),
+    (
+        "E4003",
+        "Offchain snapshot read depends on a value only known during the transaction.",
+    ),
+    (
+        "E4005",
+        "The selected execution backend lacks a capability the plan needs, \
+         such as passing one call's return value into another.",
+    ),
+    (
+        "E4007",
+        "A value available only after a receipt is used inside an atomic batch, \
+         or a call result is used outside its batch.",
+    ),
+    (
+        "E4021",
+        "`router = \"one_inch_v6\"` needs explicit opt-in with `hpm plan --compare-1inch`; \
+         otherwise use `router = \"convex\"`.",
+    ),
+    (
+        "E5002",
+        "A borrow is not allowed by the risk mandate, for example under `borrow = \"forbidden\"`.",
+    ),
+    (
+        "E5005",
+        "Raw calldata is not allowed by the current risk mandate.",
+    ),
+    (
+        "E6001",
+        "A required observation is unknown, unavailable, or too stale to accept.",
+    ),
+];
+
+fn diag_summary(code: DiagCode) -> String {
+    DIAG_SUMMARIES
+        .iter()
+        .find(|(c, _)| *c == code.as_str())
+        .map_or_else(
+            || mdx_escape_cell(code.summary()),
+            |(_, summary)| (*summary).to_owned(),
+        )
+}
+
+const fn severity_label(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+        Severity::Note => "note",
+    }
+}
+
+/// True when every code's prefix letter already states its default severity (`E` error, `W` warning).
+fn prefix_matches_severity(code: DiagCode) -> bool {
+    match code.default_severity() {
+        Severity::Error => code.as_str().starts_with('E'),
+        Severity::Warning => code.as_str().starts_with('W'),
+        Severity::Note => false,
+    }
 }
 
 fn emit_hcl_diagnostics_mdx(files: &mut GeneratedFiles) {
@@ -182,55 +642,333 @@ fn emit_hcl_diagnostics_mdx(files: &mut GeneratedFiles) {
     for &code in DiagCode::ALL {
         grouped.entry(code.category()).or_default().push(code);
     }
+    let show_severity = !DiagCode::ALL.iter().all(|&c| prefix_matches_severity(c));
 
     let mut out = String::with_capacity(8192);
-    let _ = writeln!(
-        out,
+    out.push_str(
         "---\n\
-         title: Diagnostic Codes Reference ({count})\n\
-         description: Complete registry of all {count} stable hpm diagnostic codes (E0xxx–E8xxx, W2xxx, W3xxx).\n\
+         title: Diagnostic Codes\n\
+         description: Every hpm diagnostic code with a short summary, grouped by category.\n\
          ---\n\n\
-         import {{ StaticAssetLink }} from '../../../../src/components/RustdocLink'\n\n\
-         # Diagnostic Codes Reference ({count})\n\n\
-         > Generated directly from `hpm_domain::DiagCode::ALL`. Machine-readable mirror: <StaticAssetLink path=\"/schemas/diagnostics.json\">`/schemas/diagnostics.json`</StaticAssetLink>.\n",
-        count = DiagCode::ALL.len()
+         import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
+         # Diagnostic Codes\n\n",
+    );
+    if show_severity {
+        out.push_str("Each code lists its default severity.\n\n");
+    } else {
+        out.push_str(
+            "By default, codes starting with `E` are errors and codes starting with `W` are warnings.\n\n",
+        );
+    }
+    out.push_str(
+        "Machine-readable registry: <StaticAssetLink path=\"/schemas/diagnostics.json\">`/schemas/diagnostics.json`</StaticAssetLink>\n",
     );
 
-    let ordered_categories = [
-        "Parse & Lex",
-        "Schema",
-        "Resolution & Templates",
-        "Types, ABI & Contracts",
-        "Stage, Availability & Effects",
-        "Risk Mandate & Policy",
-        "Offchain Runtime & Routing",
-        "Simulation & Fork Proofs",
-        "I/O, CLI & Execution",
-    ];
-
-    for cat in ordered_categories {
+    let mut sections: Vec<(String, &Vec<DiagCode>)> = Vec::new();
+    for (cat, heading) in DIAG_SECTIONS {
         if let Some(codes) = grouped.get(cat) {
-            let _ = writeln!(out, "\n## {cat}\n");
-            out.push_str("| Code | Default Severity | Summary |\n| :--- | :--- | :--- |\n");
-            for &code in codes {
-                let sev = match code.default_severity() {
-                    hpm_domain::Severity::Error => "error",
-                    hpm_domain::Severity::Warning => "warning",
-                    hpm_domain::Severity::Note => "note",
-                };
-                let _ = writeln!(
-                    out,
-                    "| `{}` | `{}` | {} |",
-                    code.as_str(),
-                    sev,
-                    mdx_escape_cell(code.summary())
-                );
-            }
+            sections.push((heading.to_owned(), codes));
         }
     }
+    for (cat, codes) in &grouped {
+        if DIAG_SECTIONS.iter().all(|(known, _)| known != cat) {
+            sections.push((mdx_escape_cell(cat), codes));
+        }
+    }
+
+    for (heading, codes) in sections {
+        let _ = writeln!(out, "\n## {heading}\n");
+        if show_severity {
+            out.push_str("| Code | Severity | Summary |\n| :--- | :--- | :--- |\n");
+        } else {
+            out.push_str("| Code | Summary |\n| :--- | :--- |\n");
+        }
+        for &code in codes {
+            let severity = if show_severity {
+                format!(" {} |", severity_label(code.default_severity()))
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                out,
+                "| `{}` |{severity} {} |",
+                code.as_str(),
+                diag_summary(code)
+            );
+        }
+    }
+    out.push_str("\nGenerated from the diagnostic code registry.\n");
 
     files.insert(
         String::from("docs/pages/reference/hcl/diagnostics.mdx"),
         out,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render() -> GeneratedFiles {
+        let mut files = GeneratedFiles::new();
+        generate(&mut files).expect("HCL reference renders");
+        files
+    }
+
+    /// Returns the text of the `### {heading}` section, up to the next heading.
+    fn section<'a>(page: &'a str, heading: &str) -> &'a str {
+        let marker = format!("\n### {heading}\n");
+        let start = page
+            .find(&marker)
+            .map_or(page.len(), |i| i.saturating_add(1));
+        let body = page.get(start..).unwrap_or("");
+        let end = body
+            .get(1..)
+            .and_then(|rest| rest.find("\n#"))
+            .map_or(body.len(), |i| i.saturating_add(1));
+        body.get(..end).unwrap_or("")
+    }
+
+    /// Returns the intro of the `## {heading}` section, up to its first `###` block.
+    fn category_intro<'a>(page: &'a str, heading: &str) -> &'a str {
+        let marker = format!("\n## {heading}\n");
+        let Some(start) = page.find(&marker) else {
+            return "";
+        };
+        let body = page.get(start.saturating_add(marker.len())..).unwrap_or("");
+        let end = body.find("\n#").unwrap_or(body.len());
+        body.get(..end).unwrap_or("")
+    }
+
+    #[test]
+    fn blocks_page_lists_every_block_attribute_and_limit() {
+        let files = render();
+        let page = files
+            .get("docs/pages/reference/hcl/index.mdx")
+            .expect("blocks page generated");
+        for spec in BLOCK_SCHEMAS {
+            let body = section(page, spec.kind);
+            assert!(!body.is_empty(), "blocks page misses block `{}`", spec.kind);
+            let intro = BLOCK_SECTIONS
+                .iter()
+                .find(|(cat, _, _)| *cat == spec.category)
+                .map_or("", |(_, heading, _)| category_intro(page, heading));
+            for attr in spec.allowed_attrs {
+                let span = format!("`{attr}`");
+                assert!(
+                    body.contains(&span)
+                        || (intro.contains("also accepts") && intro.contains(&span)),
+                    "block `{}` misses attribute `{attr}`",
+                    spec.kind
+                );
+            }
+        }
+        let actions = category_intro(page, "Action blocks");
+        for attr in ["backend", "atomic_batch", "batch", "mandate", "when"] {
+            assert!(
+                actions.contains(&format!("`{attr}`")),
+                "shared action attribute `{attr}` belongs in the section intro"
+            );
+            assert!(
+                !section(page, "deposit").contains(&format!("`{attr}`")),
+                "shared action attribute `{attr}` is repeated under deposit"
+            );
+        }
+        for limit in [
+            MAX_TEMPLATE_DEPTH,
+            MAX_EXPANDED_NODES,
+            MAX_COMPREHENSION_ITEMS,
+        ] {
+            assert!(
+                page.contains(&format!("| {} |", group_thousands(limit))),
+                "blocks page misses limit {limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn builtins_page_lists_every_builtin_and_groups_are_current() {
+        let files = render();
+        let page = files
+            .get("docs/pages/reference/hcl/builtins.mdx")
+            .expect("builtins page generated");
+        for spec in BUILTIN_SPECS {
+            let body = section(page, spec.name);
+            assert!(
+                body.contains(&format!("`{} -> {}`", spec.signature, spec.return_type)),
+                "builtins page misses `{}`",
+                spec.name
+            );
+        }
+        for (heading, _, names) in BUILTIN_GROUPS {
+            for name in names {
+                assert!(
+                    BUILTIN_SPECS.iter().any(|b| b.name == *name),
+                    "stale builtin `{name}` in group {heading}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diagnostics_page_lists_every_code_and_sections_are_current() {
+        let files = render();
+        let page = files
+            .get("docs/pages/reference/hcl/diagnostics.mdx")
+            .expect("diagnostics page generated");
+        for code in DiagCode::ALL {
+            assert!(
+                page.contains(&format!("| `{}` |", code.as_str())),
+                "diagnostics page misses {}",
+                code.as_str()
+            );
+        }
+        for (code, summary) in DIAG_SUMMARIES {
+            assert!(
+                page.contains(&format!("| `{code}` | {summary} |")),
+                "diagnostics page misses the plain summary for {code}"
+            );
+        }
+        for (cat, _) in DIAG_SECTIONS {
+            assert!(
+                DiagCode::ALL.iter().any(|c| c.category() == cat),
+                "stale diagnostic category `{cat}`"
+            );
+        }
+    }
+
+    #[test]
+    fn hcl_pages_have_plain_titles_and_headings() {
+        for (path, content) in &render() {
+            if !path.starts_with("docs/pages/") {
+                continue;
+            }
+            let title = content
+                .lines()
+                .find_map(|l| l.strip_prefix("title: "))
+                .expect("frontmatter title");
+            assert!(
+                content.contains(&format!("\n# {title}\n")),
+                "{path}: h1 must match the title `{title}`"
+            );
+            for line in content.lines() {
+                if let Some(desc) = line.strip_prefix("description: ") {
+                    assert!(desc.chars().count() <= 160, "{path}: description too long");
+                }
+                if line.starts_with('#') {
+                    assert!(
+                        !line.contains(['`', '(']),
+                        "{path}: heading has code or parentheses: {line}"
+                    );
+                }
+                for (idx, span) in line.split('`').enumerate() {
+                    assert!(
+                        idx % 2 == 0 || !span.contains("&lt;") && !span.contains("\\{"),
+                        "{path}: HTML entity or MDX escape inside a code span renders literally: {line}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn summary_overrides_target_live_blocks_and_builtins() {
+        for (kind, _) in BLOCK_SUMMARIES {
+            assert!(
+                BLOCK_SCHEMAS.iter().any(|s| s.kind == *kind),
+                "stale block summary override `{kind}`"
+            );
+        }
+        for (name, _) in BUILTIN_SUMMARIES {
+            assert!(
+                BUILTIN_SPECS.iter().any(|b| b.name == *name),
+                "stale builtin summary override `{name}`"
+            );
+        }
+        for (code, summary) in DIAG_SUMMARIES {
+            assert!(
+                DiagCode::ALL.iter().any(|c| c.as_str() == *code),
+                "stale diagnostic summary override `{code}`"
+            );
+            assert!(
+                !summary.contains('|'),
+                "diagnostic summary override `{code}` breaks its table row"
+            );
+            for (idx, part) in summary.split('`').enumerate() {
+                assert!(
+                    idx % 2 == 1 || !part.contains(['<', '>', '{', '}']),
+                    "diagnostic summary override `{code}` needs `<` or `{{` inside a code span"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diagnostics_prose_omits_internal_type_names() {
+        const INTERNAL: [&str; 7] = [
+            "::",
+            "Stage",
+            "RiskMandate",
+            "AfterReceipt",
+            "InTx",
+            "AssetId",
+            "Transaction",
+        ];
+        let files = render();
+        let page = files
+            .get("docs/pages/reference/hcl/diagnostics.mdx")
+            .expect("diagnostics page generated");
+        for line in page.lines().filter(|l| l.starts_with("| `")) {
+            let prose: String = line
+                .split('`')
+                .enumerate()
+                .filter(|(idx, _)| idx % 2 == 0)
+                .map(|(_, part)| part)
+                .collect();
+            for term in INTERNAL {
+                assert!(
+                    !prose.contains(term),
+                    "diagnostics row still says `{term}`: {line}"
+                );
+            }
+            assert!(
+                !line.contains("--allow-external-quote"),
+                "diagnostics row names a flag no command has: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn hcl_reference_prose_omits_internal_names() {
+        const INTERNAL: [&str; 9] = [
+            "Stage-0",
+            "Stage-1",
+            "Mode A",
+            "Mode B",
+            "Mode C",
+            "RiskMandate",
+            "AsyncBoundary",
+            "hpm-kernel",
+            "zero floats",
+        ];
+        let files = render();
+        for path in [
+            "docs/pages/reference/hcl/index.mdx",
+            "docs/pages/reference/hcl/builtins.mdx",
+        ] {
+            let content = files.get(path).expect("HCL reference page generated");
+            for term in INTERNAL {
+                assert!(!content.contains(term), "{path} still says `{term}`");
+            }
+        }
+    }
+
+    #[test]
+    fn group_thousands_inserts_commas() {
+        assert_eq!(group_thousands(0), "0", "zero");
+        assert_eq!(group_thousands(16), "16", "two digits");
+        assert_eq!(group_thousands(4_096), "4,096", "four digits");
+        assert_eq!(group_thousands(65_536), "65,536", "five digits");
+        assert_eq!(group_thousands(1_234_567), "1,234,567", "seven digits");
+    }
 }

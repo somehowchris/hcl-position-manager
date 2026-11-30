@@ -1,35 +1,20 @@
 ---
 title: hpm-protocols
-description: Public API summary, workspace dependencies, and Rustdoc entrypoint for hpm-protocols.
+description: Protocol module registry, exact U256 protocol math, ABI descriptors, and protocol discovery.
 ---
 
 import { RustdocLink } from '../../../../src/components/RustdocLink'
 
-# `hpm-protocols`
+# hpm-protocols
 
-Declarative `.hcl` protocol module registry (`ADR-025`: 35 content-addressed modules, 58 protocols, 130 contract bindings), exact `U256` swap/lending/vault/yield math kernels, ABI descriptors, and generalized RPC-only discovery.
+Protocol module registry, exact U256 protocol math, ABI descriptors, and protocol discovery.
 
-- **Version:** `0.1.0`
-- **First-party `pub trait`s:** `0` (strict zero-`dyn`)
-- **Public API items:** `42` structs · `16` enums · `101` functions · `37` constants
-- **Rustdoc API:** <RustdocLink crate="hpm_protocols">Open `hpm-protocols` in Rustdoc →</RustdocLink>
+Version `0.1.0`. Depends on [hpm-domain](/reference/crates/hpm-domain), [hpm-hcl](/reference/crates/hpm-hcl), [hpm-kernel](/reference/crates/hpm-kernel), [hpm-pool-state](/reference/crates/hpm-pool-state) and [hpm-registry](/reference/crates/hpm-registry).
 
-## Workspace Dependencies
+## Public API
 
-- [`hpm-domain`](/reference/crates/hpm-domain)
-- [`hpm-hcl`](/reference/crates/hpm-hcl)
-- [`hpm-kernel`](/reference/crates/hpm-kernel)
-- [`hpm-pool-state`](/reference/crates/hpm-pool-state)
-- [`hpm-registry`](/reference/crates/hpm-registry)
+Start with <RustdocLink crate="hpm_protocols" item="hcl_modules/struct.ProtocolModuleRegistry.html">ProtocolModuleRegistry</RustdocLink>. See [Compile a strategy](/guides/rust-sdk#compile-a-strategy) and [Embed the HTTP API](/guides/rust-sdk#embed-the-http-api) in the Rust SDK guide.
 
-## Key Public Structs
+Every public item is listed in <RustdocLink crate="hpm_protocols" item="all.html">Rustdoc</RustdocLink>.
 
-`AaveV4SpokeContext` · `AllowlistedHookEntry` · `BalancerPoolView` · `BalancerSwapQuote` · `BeefyClmVaultState` · `BeefyClmWithdrawAmounts` · `BeefyV7Valuation` · `ChainMask` · `ClmmPoolView` · `ClmmPostState` · `ClmmSwapQuote` · `CompiledDiscoveryBinding` · `ConstantProductQuote` · `CurveNgPoolView` · `CurveNgSwapQuote` · `CustodyProfile` · `DecomposedYieldSlice` · `DiscoveryProbeSpec` · `Erc4626EdgeState` · `Erc4626Quote` · `FactoryDescriptor` · `HookPermissionFlags` · `LogTopicFilterSpec` · `MakinaDialectMetadata`
-
-## Key Public Enums
-
-`CooldownStatus` · `ExitLiquidityKind` · `GaugeStakingStatus` · `HookBytecodeStatus` · `MaturityPhase` · `OwnerTopicSlot` · `PendleSwapDirection` · `ProbeKind` · `ProtocolAdapter` · `ProtocolError` · `ProtocolModuleKind` · `ProtocolTier` · `ProtocolVerb` · `SwapDirection` · `SyComposability` · `VaultDirection`
-
-## Key Public Functions
-
-`aave_atoken_balance` · `aave_variable_debt_balance` · `all_position_log_filters` · `apply_exact_in_bps` · `apply_pool_swap` · `build_chain_discovery_spec` · `check_compound_error_code` · `classify_hook_policy` · `compute_d` · `compute_pendle_approx_params` · `compute_pool_id` · `compute_y` · `convert_to_assets` · `convert_to_shares` · `derive_discovery_factories_from_compiled` · `describe_protocol` · `div_wad_down` · `div_wad_up` · `dynamic_fee` · `encode_multicall3_aggregate3` · `ensure_min_health_bps` · `evaluate_beefy_v7_shares` · `exp_wad` · `factories_for_chain`
+Generated from `cargo metadata`, the crate's public items, and the Rust SDK examples.

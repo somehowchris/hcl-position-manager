@@ -9,9 +9,9 @@ use std::path::Path;
 
 use alloy_primitives::bytes::Bytes;
 use alloy_primitives::{B256, U256, address};
-use clap::{Arg, Command, CommandFactory as _};
+use clap::{Arg, ArgAction, Command, CommandFactory as _};
 use hpm_cli::Cli;
-use hpm_cli::error::EXIT_CODES;
+use hpm_cli::error::{EXIT_CODES, EXIT_POLICY_OR_RISK_BLOCK};
 use hpm_cli::lowering_bridge::{GuardVerificationStatus, SimulationMode};
 use hpm_cli::output::{CliTheme, ColorMode, TerminalStyle, glyphs};
 use hpm_cli::render_dag::render_plan_dag;
@@ -153,6 +153,634 @@ fn serialize_command(cmd: &Command) -> Value {
     })
 }
 
+/// Reader-facing summary of one `hpm` subcommand.
+///
+/// Clap's `about` stays the terse `--help` text and feeds `/data/commands.json` unchanged. These
+/// plain-language lines feed the reference pages and the overview table instead.
+struct CommandDoc {
+    name: &'static str,
+    /// One sentence used as page lead and, with backticks stripped, as frontmatter description.
+    /// Inline code is allowed; colons and `#` are not.
+    summary: &'static str,
+    /// Optional Markdown paragraph shown after the summary on the command page.
+    extra: &'static str,
+    /// Optional Markdown shown after the options table on the command page.
+    footer: &'static str,
+    /// Short purpose cell for the overview table.
+    purpose: &'static str,
+    /// Equivalent HTTP API endpoint(s), as a Markdown table cell.
+    api: &'static str,
+    /// Equivalent Glacier Ledger web UI route, as a Markdown table cell.
+    ui: &'static str,
+}
+
+const COMMAND_DOCS: &[CommandDoc] = &[
+    CommandDoc {
+        name: "init",
+        summary: "Create an `hpm.toml` project file and a starter strategy in a directory.",
+        extra: "",
+        footer: "",
+        purpose: "Scaffold a project and starter strategy",
+        api: "—",
+        ui: "`/score`",
+    },
+    CommandDoc {
+        name: "check",
+        summary: "Compile and type-check a strategy file, then report diagnostics with source spans.",
+        extra: "",
+        footer: "",
+        purpose: "Compile and type-check a strategy",
+        api: "`POST /v1/compile`",
+        ui: "`/score`",
+    },
+    CommandDoc {
+        name: "protocols",
+        summary: "List the protocol modules registered in the workspace and optionally verify them.",
+        extra: "",
+        footer: "",
+        purpose: "List and verify protocol modules",
+        api: "`GET /v1/protocols`",
+        ui: "`/score`",
+    },
+    CommandDoc {
+        name: "index",
+        summary: "Load pool state over RPC into the local index, or show the index status.",
+        extra: "",
+        footer: "",
+        purpose: "Load pool state over RPC",
+        api: "`GET /healthz`, `GET /readyz`",
+        ui: "`/fleet`",
+    },
+    CommandDoc {
+        name: "plan",
+        summary: "Compile a strategy into an optimized flow graph, route it with a convex solver, and draw it in the terminal.",
+        extra: "",
+        footer: "`--compare-1inch` fails unless all of these are in place:\n\n\
+                 - `--swap-in`, `--swap-out`, and `--swap-amount`\n\
+                 - a non-zero `--guard-address`, which is verified onchain\n\
+                 - a pool snapshot from `hpm index`\n\n\
+                 Without `--compare-1inch`, the three swap flags run local routing, which also needs that snapshot.",
+        purpose: "Optimize and route a strategy",
+        api: "`POST /v1/plan`",
+        ui: "`/rails`",
+    },
+    CommandDoc {
+        name: "simulate",
+        summary: "Lower a strategy to transactions, simulate them on a local fork (REVM), and show the pre-execution safety screen.",
+        extra: "A successful run issues a simulation certificate. \
+                Pass its approval digest to `hpm execute --approve-digest`.",
+        footer: "",
+        purpose: "Simulate on a local fork (REVM)",
+        api: "`POST /v1/simulate`",
+        ui: "`/` (Review Desk)",
+    },
+    CommandDoc {
+        name: "diff",
+        summary: "Compare the positions a strategy declares with the live onchain positions, Terraform-style.",
+        extra: "",
+        footer: "",
+        purpose: "Compare a strategy with live positions",
+        api: "`GET /v1/positions`",
+        ui: "`/positions`",
+    },
+    CommandDoc {
+        name: "execute",
+        summary: "Execute an approved strategy with an encrypted keystore, or export unsigned transactions.",
+        extra: "There is no `--private-key` flag.",
+        footer: "",
+        purpose: "Execute or export after approval",
+        api: "`POST /v1/execute`",
+        ui: "`/` (Sign Rail)",
+    },
+    CommandDoc {
+        name: "status",
+        summary: "Inspect the local execution journal and cross-chain saga state.",
+        extra: "",
+        footer: "",
+        purpose: "Inspect the journal and sagas",
+        api: "`GET /v1/events`, `/v1/ws`",
+        ui: "`/rails`",
+    },
+    CommandDoc {
+        name: "serve",
+        summary: "Run the HTTP, SSE, and WebSocket API server behind the Glacier Ledger web UI.",
+        extra: "",
+        footer: "",
+        purpose: "Run the API server for the web UI",
+        api: "All `/v1/*` routes",
+        ui: "All routes",
+    },
+    CommandDoc {
+        name: "analyze",
+        summary: "Reconstruct any wallet's history over RPC and report returns, PnL, and tax lots.",
+        extra: "",
+        footer: "",
+        purpose: "Analyze wallet history over RPC",
+        api: "`POST /v1/analyze`",
+        ui: "`/analytics/history`",
+    },
+];
+
+/// Reader-facing override for one clap argument's help text.
+///
+/// Arguments without an entry fall back to their clap help, which is already short for most.
+struct ArgDoc {
+    /// Subcommand name, [`GLOBAL`] for a root-level global flag, or [`ANY`] for every
+    /// subcommand that defines the argument.
+    command: &'static str,
+    /// Clap argument id.
+    id: &'static str,
+    /// Short table description (Markdown, at most one code span).
+    short: &'static str,
+    /// Accepted values for free-form arguments, appended to the table cell. Each must appear
+    /// backticked in the clap help.
+    values: &'static [&'static str],
+    /// One full sentence rendered in the list under the table (Markdown, empty for none).
+    note: &'static str,
+}
+
+impl ArgDoc {
+    const fn new(command: &'static str, id: &'static str, short: &'static str) -> Self {
+        Self {
+            command,
+            id,
+            short,
+            values: &[],
+            note: "",
+        }
+    }
+
+    const fn values(self, values: &'static [&'static str]) -> Self {
+        Self { values, ..self }
+    }
+
+    const fn note(self, note: &'static str) -> Self {
+        Self { note, ..self }
+    }
+}
+
+const GLOBAL: &str = "";
+const ANY: &str = "*";
+const CHAINS: &[&str] = &["mainnet", "base"];
+const BACKENDS: &[&str] = &["weiroll", "makina", "multicall3", "raw_calldata"];
+const ASYNC_MODES: &[&str] = &["parallel_pre_async", "sequential_source_first"];
+const GUARD: &str = "Address of a deployed `HpmPostConditionGuard`";
+
+const ARG_DOCS: &[ArgDoc] = &[
+    ArgDoc::new(GLOBAL, "config", "Project manifest path"),
+    ArgDoc::new(
+        GLOBAL,
+        "workspace_root",
+        "Directory holding the `contracts/` and `protocols/` manifests",
+    ),
+    ArgDoc::new(GLOBAL, "erpc_url", "Base URL of the local eRPC gateway"),
+    ArgDoc::new(GLOBAL, "data_dir", "Local data directory for snapshots, journal, and sagas"),
+    ArgDoc::new(GLOBAL, "base_currency", "Accounting base currency")
+        .values(&["USDC", "ETH", "WETH", "cbBTC"])
+        .note("A `0x`-prefixed token address is also accepted."),
+    ArgDoc::new(GLOBAL, "format", "Output format")
+        .note("`compact` currently renders the terse human summary."),
+    ArgDoc::new(GLOBAL, "color", "ANSI color mode").note("`NO_COLOR` is always honored."),
+    ArgDoc::new(GLOBAL, "theme", "Terminal color theme"),
+    ArgDoc::new(
+        GLOBAL,
+        "locale",
+        "BCP-47 locale tag; human output currently uses `en-US`",
+    ),
+    ArgDoc::new(
+        GLOBAL,
+        "non_interactive",
+        "Disable prompts and fail closed on missing input",
+    )
+    .note("The env var accepts boolean-like values such as `1`, `true`, `yes`, or `on`."),
+    ArgDoc::new(GLOBAL, "verbose", "Write verbose tracing logs to `stderr`"),
+    ArgDoc::new(ANY, "vars", "Input variable binding as `KEY=VALUE`"),
+    ArgDoc::new("init", "dir", "Directory to scaffold")
+        .note("Receives `hpm.toml` and `strategies/main.hcl`."),
+    ArgDoc::new("init", "chain", "Primary chain for the starter strategy").values(CHAINS),
+    ArgDoc::new("init", "backend", "Default execution backend").values(BACKENDS),
+    ArgDoc::new("init", "async_mode", "Default cross-chain async mode").values(ASYNC_MODES),
+    ArgDoc::new("init", "force", "Overwrite an existing `hpm.toml` and starter strategy"),
+    ArgDoc::new("check", "strict", "Treat warnings as errors (exit code `1`)"),
+    ArgDoc::new("protocols", "verify", "Verify digests and compile every module").note(
+        "Checks SHA-256 digests and that the module graph is acyclic, then compiles every `.hcl` module.",
+    ),
+    ArgDoc::new("index", "chain", "Target chain").values(CHAINS),
+    ArgDoc::new("index", "rpc_url", "Explicit RPC URL"),
+    ArgDoc::new("index", "status", "Show local snapshot status without RPC calls"),
+    ArgDoc::new("plan", "backend", "Execution backend override").values(BACKENDS),
+    ArgDoc::new("plan", "async_mode", "Cross-chain async strategy override").values(ASYNC_MODES),
+    ArgDoc::new("plan", "compare_1inch", "Compare with a 1inch v6 swap quote").note(
+        "`hpm` contacts 1inch over HTTPS only when this flag is set, \
+         and always simulates the quote on a local fork (REVM).",
+    ),
+    ArgDoc::new("plan", "one_inch_url", "Custom 1inch endpoint for `--compare-1inch`"),
+    ArgDoc::new("plan", "one_inch_api_key_file", "File holding a 1inch API bearer token")
+        .note("Use a file with mode `0400`; the token is never passed as a CLI argument."),
+    ArgDoc::new(
+        "plan",
+        "swap_in",
+        "Input token address for local routing and `--compare-1inch`",
+    ),
+    ArgDoc::new(
+        "plan",
+        "swap_out",
+        "Output token address for local routing and `--compare-1inch`",
+    ),
+    ArgDoc::new(
+        "plan",
+        "swap_amount",
+        "Exact raw integer input amount for routing and `--compare-1inch`",
+    ),
+    ArgDoc::new("plan", "rpc_url", "RPC URL for live verification of `--compare-1inch`"),
+    ArgDoc::new("plan", "guard_address", GUARD),
+    ArgDoc::new("simulate", "file", "Path to the `.hcl` strategy file to simulate"),
+    ArgDoc::new("simulate", "backend", "Execution backend override").values(BACKENDS),
+    ArgDoc::new("simulate", "sender", "Sender address override"),
+    ArgDoc::new("simulate", "guard_address", GUARD).note("Used for live fork verification."),
+    ArgDoc::new("simulate", "rpc_url", "RPC URL for a live fork simulation")
+        .note("Without it, the simulation uses a deterministic local witness."),
+    ArgDoc::new("diff", "rpc_url", "RPC URL for reading live balances"),
+    ArgDoc::new("diff", "owner", "Wallet owner address override"),
+    ArgDoc::new("execute", "file", "Path to the `.hcl` strategy file to execute")
+        .note("The strategy is lowered, simulated, and verified before it is executed or exported."),
+    ArgDoc::new("execute", "keystore", "Encrypted JSON keystore to sign with").note(
+        "Web3 V3 or EIP-2335 format; prompts for the passphrase without echo \
+         unless `--passphrase-file` is set.",
+    ),
+    ArgDoc::new("execute", "passphrase_file", "File holding the keystore passphrase").note(
+        "Use a `0400` mounted file, such as a Kubernetes tmpfs secret, \
+         never a CLI argument or env var.",
+    ),
+    ArgDoc::new(
+        "execute",
+        "unsigned_out",
+        "Export unsigned transactions here instead of signing",
+    )
+    .note(
+        "Writes verified unsigned EIP-1559 envelopes for offline, hardware wallet, WalletConnect, \
+         or EIP-1193 signing.",
+    ),
+    ArgDoc::new(
+        "execute",
+        "approve_digest",
+        "32-byte `0x...` approval digest to confirm",
+    )
+    .note("Must match `approval_digest` from the fresh local simulation; `hpm` never self-approves."),
+    ArgDoc::new("execute", "backend", "Execution backend override").values(BACKENDS),
+    ArgDoc::new("execute", "sender", "Sender address override"),
+    ArgDoc::new("execute", "guard_address", GUARD)
+        .note("Required with `--rpc-url` for a live `--keystore` broadcast."),
+    ArgDoc::new("execute", "rpc_url", "RPC URL for live simulation and broadcast"),
+    ArgDoc::new("status", "saga", "Show one cross-chain saga by its 32-byte hex ID"),
+    ArgDoc::new("status", "execution_id", "Show journal entries for one 32-byte execution ID"),
+    ArgDoc::new("serve", "bind", "Socket address to bind")
+        .note("Use `0.0.0.0:8787` inside Kubernetes."),
+    ArgDoc::new("serve", "rpc_mainnet", "Ethereum Mainnet JSON-RPC endpoint"),
+    ArgDoc::new("serve", "rpc_base", "Base Mainnet JSON-RPC endpoint"),
+    ArgDoc::new("serve", "cors_origins", "Additional allowed CORS origin")
+        .note("Localhost origins are permitted by default."),
+    ArgDoc::new("analyze", "address", "Any EVM wallet address to analyze"),
+    ArgDoc::new("analyze", "chain", "Target EVM chain").values(CHAINS),
+    ArgDoc::new("analyze", "from", "Window start timestamp")
+        .note("Use `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SSZ`, or Unix seconds."),
+    ArgDoc::new(
+        "analyze",
+        "to",
+        "Window end timestamp, in the same format as `--from`",
+    ),
+    ArgDoc::new("analyze", "interval", "Checkpoint sampling cadence")
+        .values(&["hourly", "daily", "weekly", "6h", "blocks:<N>"]),
+    ArgDoc::new("analyze", "cost_basis", "Cost-basis lot relief method")
+        .values(&["fifo", "weighted_average"])
+        .note("`specific_id` is rejected because RPC replay cannot supply per-disposal lot selections."),
+    ArgDoc::new("analyze", "reconcile_export", "Output path for reconciliation exports")
+        .note("Pass a directory, or a `.csv` or `.json` file path."),
+    ArgDoc::new("analyze", "rpc_url", "Explicit RPC URL"),
+    ArgDoc::new("analyze", "log_chunk_size", "Log scan chunk size in blocks"),
+];
+
+/// Plain-language meaning of one exit code; codes without an entry use `EXIT_CODES` verbatim.
+struct ExitCodeDoc {
+    /// `ExitCodeSpec::name` this entry describes.
+    name: &'static str,
+    /// Short table cell (Markdown).
+    meaning: &'static str,
+}
+
+const EXIT_CODE_DOCS: &[ExitCodeDoc] = &[
+    ExitCodeDoc {
+        name: "EXIT_COMPILE_ERROR",
+        meaning: "[HCL compile error](/reference/hcl/diagnostics) (`E0xxx`–`E4xxx`)",
+    },
+    ExitCodeDoc {
+        name: "EXIT_POLICY_OR_RISK_BLOCK",
+        meaning: "Blocked by policy (`E5xxx`), a hazard, a routing or lowering error, or the approval digest",
+    },
+    ExitCodeDoc {
+        name: "EXIT_SIMULATION_REVERT",
+        meaning: "Simulation reverted or a post-condition failed",
+    },
+    ExitCodeDoc {
+        name: "EXIT_USER_ABORTED",
+        meaning: "Operator declined at the safety screen or an async boundary",
+    },
+    ExitCodeDoc {
+        name: "EXIT_EXECUTION_PARTIAL",
+        meaning: "Cross-chain run paused at an async boundary (resumable via `hpm status`)",
+    },
+];
+
+fn command_doc(name: &str) -> Option<&'static CommandDoc> {
+    COMMAND_DOCS.iter().find(|d| d.name == name)
+}
+
+/// The override for `command`'s argument `id`: an exact entry first, else an [`ANY`] entry.
+fn arg_doc(command: &str, id: &str) -> Option<&'static ArgDoc> {
+    ARG_DOCS
+        .iter()
+        .find(|d| d.command == command && d.id == id)
+        .or_else(|| {
+            ARG_DOCS
+                .iter()
+                .find(|d| d.command == ANY && command != GLOBAL && d.id == id)
+        })
+}
+
+/// Visible, documented arguments of `cmd` (skips `help`, `version`, hidden, and inherited globals).
+fn documented_args(cmd: &Command, scope: ArgScope) -> Vec<&Arg> {
+    cmd.get_arguments()
+        .filter(|a| {
+            !a.is_hide_set()
+                && a.get_id() != "help"
+                && a.get_id() != "version"
+                && (scope == ArgScope::Root || !a.is_global_set())
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgScope {
+    Root,
+    Subcommand,
+}
+
+fn value_name(arg: &Arg) -> String {
+    arg.get_value_names().and_then(<[_]>::first).map_or_else(
+        || arg.get_id().as_str().to_ascii_uppercase(),
+        |v| v.as_str().to_owned(),
+    )
+}
+
+/// The argument's name as a reader types it, without its value placeholder (`--backend`, `<FILE>`).
+fn arg_name(arg: &Arg) -> String {
+    if arg.is_positional() {
+        let vn = value_name(arg);
+        return if arg.is_required_set() {
+            format!("<{vn}>")
+        } else {
+            format!("[{vn}]")
+        };
+    }
+    arg.get_long().map_or_else(
+        || arg.get_short().map_or_default(|s| format!("-{s}")),
+        |l| format!("--{l}"),
+    )
+}
+
+/// The argument's table label: both forms for options with a short alias (`-c, --config`).
+fn arg_label(arg: &Arg) -> String {
+    match (arg.is_positional(), arg.get_short(), arg.get_long()) {
+        (false, Some(s), Some(l)) => format!("-{s}, --{l}"),
+        _ => arg_name(arg),
+    }
+}
+
+/// Wraps `raw` in a Markdown code span for a GFM table cell.
+///
+/// Only `|` needs escaping there (GFM unescapes `\|` even inside code). MDX keeps code spans
+/// literal, so `<`, `{`, and entities must stay raw or they render as `&lt;` text.
+fn code_cell(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().saturating_add(2));
+    out.push('`');
+    for ch in raw.chars() {
+        match ch {
+            '|' => out.push_str("\\|"),
+            '\n' | '\r' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out.push('`');
+    out
+}
+
+fn default_cell(arg: &Arg) -> String {
+    if !arg.get_default_values().is_empty() {
+        return arg
+            .get_default_values()
+            .iter()
+            .map(|v| code_cell(&v.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    if arg.is_required_set() {
+        String::from("required")
+    } else {
+        String::from("—")
+    }
+}
+
+/// The table description for `arg`: its short text, then its accepted values joined in one code
+/// span after a colon, then "repeatable" for options that may be passed more than once.
+fn description_cell(command: &str, arg: &Arg) -> String {
+    let mut cell = arg_doc(command, arg.get_id().as_str()).map_or_else(
+        || mdx_escape_cell(&arg.get_help().map_or_default(ToString::to_string)),
+        |d| d.short.to_owned(),
+    );
+    let values = accepted_values(command, arg);
+    if !values.is_empty() {
+        let _ = write!(cell, ": {}", code_cell(&values.join(", ")));
+    }
+    if matches!(arg.get_action(), ArgAction::Append) && !cell.contains("repeatable") {
+        cell.push_str("; repeatable");
+    }
+    cell
+}
+
+/// Accepted values for `arg`: curated ones for free-form strings, else clap's possible values.
+/// Switches (`--json`) take no value, so their implicit `true`/`false` are never listed.
+fn accepted_values(command: &str, arg: &Arg) -> Vec<String> {
+    if let Some(d) = arg_doc(command, arg.get_id().as_str())
+        && !d.values.is_empty()
+    {
+        return d.values.iter().map(|v| (*v).to_owned()).collect();
+    }
+    if !arg.get_action().takes_values() {
+        return Vec::new();
+    }
+    arg.get_possible_values()
+        .into_iter()
+        .filter(|v| !v.is_hide_set())
+        .map(|v| v.get_name().to_owned())
+        .collect()
+}
+
+/// The curated note for `arg`, or `""` when it has none.
+fn arg_note(command: &str, arg: &Arg) -> &'static str {
+    arg_doc(command, arg.get_id().as_str()).map_or("", |d| d.note)
+}
+
+/// One single-sentence list item with the note for `arg`, if it has one.
+fn detail_line(command: &str, arg: &Arg) -> Option<String> {
+    let note = arg_note(command, arg);
+    (!note.is_empty()).then(|| format!("- `{}`: {note}", arg_name(arg)))
+}
+
+/// Appends the detail list under a table, followed by a blank line.
+fn push_details(out: &mut String, details: &[String]) {
+    if !details.is_empty() {
+        out.push('\n');
+        for line in details {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push('\n');
+}
+
+/// Renders a `## {heading}` table for a subcommand's `args` plus its detail list.
+///
+/// The Default column is left out when no argument in the table has a default or is required.
+fn push_arg_table(out: &mut String, command: &str, args: &[&Arg], heading: &str, key: &str) {
+    let defaults: Vec<String> = args.iter().map(|a| default_cell(a)).collect();
+    let show_default = defaults.iter().any(|d| d != "—");
+    let _ = write!(out, "## {heading}\n\n");
+    if show_default {
+        let _ = write!(
+            out,
+            "| {key} | Default | Description |\n| :--- | :--- | :--- |\n"
+        );
+    } else {
+        let _ = write!(out, "| {key} | Description |\n| :--- | :--- |\n");
+    }
+    for (arg, default) in args.iter().zip(&defaults) {
+        let label = code_cell(&arg_label(arg));
+        let description = description_cell(command, arg);
+        if show_default {
+            let _ = writeln!(out, "| {label} | {default} | {description} |");
+        } else {
+            let _ = writeln!(out, "| {label} | {description} |");
+        }
+    }
+    let details: Vec<String> = args
+        .iter()
+        .filter_map(|a| detail_line(command, a))
+        .collect();
+    push_details(out, &details);
+}
+
+/// Describes a subcommand's only positional argument in one paragraph instead of a table:
+/// "`[DIR]`: Directory to scaffold (default `.`). Receives ...".
+fn push_single_positional(out: &mut String, command: &str, arg: &Arg) {
+    let description = description_cell(command, arg);
+    let _ = write!(
+        out,
+        "{}: {}",
+        code_cell(&arg_label(arg)),
+        description.trim_end_matches('.')
+    );
+    if !arg.get_default_values().is_empty() {
+        let _ = write!(out, " (default {})", default_cell(arg));
+    }
+    out.push('.');
+    let note = arg_note(command, arg);
+    if !note.is_empty() {
+        let _ = write!(out, " {note}");
+    }
+    out.push_str("\n\n");
+}
+
+fn push_global_flags(out: &mut String, root_cmd: &Command) {
+    out.push_str(
+        "## Global flags\n\n\
+         Global flags work with every command. Most can also be set through an environment variable.\n\n\
+         | Flag | Env var | Default | Description |\n\
+         | :--- | :--- | :--- | :--- |\n",
+    );
+    let global_args = documented_args(root_cmd, ArgScope::Root);
+    for arg in &global_args {
+        let env_str = arg
+            .get_env()
+            .map_or_else(|| String::from("—"), |e| code_cell(&e.to_string_lossy()));
+        let _ = writeln!(
+            out,
+            "| {} | {env_str} | {} | {} |",
+            code_cell(&arg_label(arg)),
+            default_cell(arg),
+            description_cell(GLOBAL, arg)
+        );
+    }
+    let details: Vec<String> = global_args
+        .iter()
+        .filter_map(|a| detail_line(GLOBAL, a))
+        .collect();
+    push_details(out, &details);
+}
+
+fn push_exit_codes_and_glyphs(out: &mut String) {
+    out.push_str("## Exit codes\n\n| Code | Name | Meaning |\n| :---: | :--- | :--- |\n");
+    for ec in EXIT_CODES {
+        let meaning = EXIT_CODE_DOCS
+            .iter()
+            .find(|d| d.name == ec.name)
+            .map_or_else(
+                || mdx_escape_cell(ec.description.trim_end_matches('.')),
+                |d| d.meaning.to_owned(),
+            );
+        let _ = writeln!(out, "| {} | `{}` | {meaning} |", ec.code, ec.name);
+    }
+    let block = EXIT_POLICY_OR_RISK_BLOCK;
+    let _ = writeln!(
+        out,
+        "\nUnder `--non-interactive` or without a TTY, a missing `--approve-digest` exits with code {block}. \
+         A digest that does not match the fresh simulation also exits with code {block}.",
+    );
+
+    out.push_str(
+        "\n## Terminal glyphs\n\n\
+         Human output marks status with these glyphs.\n\n\
+         | Glyph | Meaning |\n\
+         | :---: | :--- |\n",
+    );
+    for (glyph, meaning) in [
+        (glyphs::PASS, "Succeeded or verified"),
+        (glyphs::WARN, "Caution or warning"),
+        (glyphs::FAIL, "Reverted or failed"),
+        (glyphs::HAZARD, "Hazard (`DO NOT SIGN`)"),
+        (glyphs::IDLE, "Idle or not started"),
+        (glyphs::QUEUED, "Queued or pending"),
+        (glyphs::LIVE, "Active or live"),
+        (glyphs::PAUSED, "Paused, awaiting approval"),
+        (glyphs::INCOMPLETE, "Incomplete or unpriced"),
+        (glyphs::SKIPPED, "Skipped or no-op"),
+        (glyphs::BRIDGE_SOLID, "Bridge checkpoint (filled)"),
+        (glyphs::BRIDGE_OPEN, "Bridge checkpoint (pending)"),
+    ] {
+        let _ = writeln!(out, "| {} | {meaning} |", text_glyph(glyph));
+    }
+}
+
+/// Renders `glyph` as plain body text, forcing text presentation (U+FE0E) for media-control
+/// symbols such as `⏸` that many platforms otherwise draw as a color emoji.
+fn text_glyph(glyph: &str) -> String {
+    let emoji_default = glyph.chars().any(|c| matches!(c, '\u{23E9}'..='\u{23FA}'));
+    if emoji_default && !glyph.contains('\u{FE0E}') {
+        format!("{glyph}\u{FE0E}")
+    } else {
+        glyph.to_owned()
+    }
+}
+
 fn emit_cli_index_mdx(
     root_cmd: &Command,
     subcommands: &[String],
@@ -165,191 +793,53 @@ fn emit_cli_index_mdx(
     let mut out = String::with_capacity(12_288);
     out.push_str(
         "---\n\
-         title: CLI Reference Overview\n\
-         description: Global flags, environment variables, exit codes 0-7, hpm.toml defaults, and CLI-to-API/UI crosswalk generated from hpm-cli.\n\
+         title: CLI Reference\n\
+         description: Every hpm command, global flag, environment variable, exit code, and hpm.toml default.\n\
          ---\n\n\
          import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
-         # `hpm` CLI Reference\n\n\
-         > Generated directly from `hpm_cli::Cli::command()`, `hpm_cli::error::EXIT_CODES`, `HpmProjectConfig::default()`, and `BANNED_NON_RPC_HOSTS`.\n\n\
-         - **Machine-readable command tree:** <StaticAssetLink path=\"/data/commands.json\">`/data/commands.json`</StaticAssetLink>\n\
-         - **Zero key custody flags (`INV-CLI-06`):** `hpm` intentionally provides **zero** `--private-key`, `--mnemonic`, or `--passphrase` CLI flags.\n\n\
-         ## Subcommands & Surface Crosswalk\n\n\
-         | CLI Command | HTTP API Endpoint(s) | Glacier Web UI Route | Purpose |\n\
+         # CLI Reference\n\n\
+         This page lists every `hpm` command, global flag, environment variable, and exit code.\n\n\
+         Machine-readable command tree: <StaticAssetLink path=\"/data/commands.json\">`/data/commands.json`</StaticAssetLink>\n\n\
+         ## Commands\n\n\
+         | Command | Purpose | HTTP API | Web UI route |\n\
          | :--- | :--- | :--- | :--- |\n",
     );
 
-    let crosswalk = [
-        (
-            "init",
-            "— (local scaffold)",
-            "`/score`",
-            "Scaffold `hpm.toml` + starter SHA-256-pinned strategy",
-        ),
-        (
-            "check",
-            "`POST /v1/compile`",
-            "`/score`",
-            "Stage-1 HCL compile, typecheck & `miette` diagnostics",
-        ),
-        (
-            "protocols",
-            "`GET /v1/protocols`",
-            "`/score`",
-            "List & SHA-256 verify all 35 ADR-025 protocol modules",
-        ),
-        (
-            "index",
-            "`GET /healthz`, `GET /readyz`",
-            "`/fleet`",
-            "Strictly RPC-only pool state hydration & `IndexerStore`",
-        ),
-        (
-            "plan",
-            "`POST /v1/plan`",
-            "`/rails`",
-            "5-pass Flow DAG optimizer, convex routing & ASCII DAG",
-        ),
-        (
-            "simulate",
-            "`POST /v1/simulate`",
-            "`/` (Review Desk)",
-            "Lower concrete bytes + local REVM 42 + 6-Zone Safety Screen",
-        ),
-        (
-            "diff",
-            "`GET /v1/positions`",
-            "`/positions`",
-            "Desired HCL vs live observed onchain position diff",
-        ),
-        (
-            "execute",
-            "`POST /v1/execute`",
-            "`/` (Sign Rail)",
-            "Approval-gated unsigned export or encrypted `--keystore`",
-        ),
-        (
-            "status",
-            "`GET /v1/events`, `/v1/ws`",
-            "`/rails`",
-            "Inspect durable `ExecutionJournal` & `CrossChainSagaStore`",
-        ),
-        (
-            "serve",
-            "All 18 `/v1/*` routes",
-            "All 6 routes",
-            "Run hardened Axum + OpenAPI 3.1 backend for Glacier UI",
-        ),
-        (
-            "analyze",
-            "`POST /v1/analyze`",
-            "`/analytics/history`",
-            "RPC-only historical wallet TWR/MWR/PnL & tax-lot ledger",
-        ),
-    ];
-
     for name in subcommands {
-        if let Some((_, api, ui, purpose)) = crosswalk.iter().find(|(n, _, _, _)| n == name) {
-            let slug = subcommand_slug(name);
+        let slug = subcommand_slug(name);
+        let link = format!("[`hpm {name}`](/reference/cli/{slug})");
+        if let Some(doc) = command_doc(name) {
             let _ = writeln!(
                 out,
-                "| [`hpm {name}`](/reference/cli/{slug}) | {api} | {ui} | {purpose} |"
+                "| {link} | {} | {} | {} |",
+                doc.purpose, doc.api, doc.ui
             );
-        }
-    }
-
-    out.push_str("\n## Global Flags & Environment Variables\n\n| Flag | Env Var | Default | Description |\n| :--- | :--- | :--- | :--- |\n");
-    for arg in root_cmd.get_arguments() {
-        if arg.is_hide_set() || arg.get_id() == "help" || arg.get_id() == "version" {
-            continue;
-        }
-        let mut flag = String::new();
-        if let Some(s) = arg.get_short() {
-            let _ = write!(flag, "`-{s}`, ");
-        }
-        if let Some(l) = arg.get_long() {
-            let _ = write!(flag, "`--{l}`");
-        }
-        let env_str = arg.get_env().map_or_else(
-            || String::from("—"),
-            |e| format!("`{}`", e.to_string_lossy()),
-        );
-        let def_str = if arg.get_default_values().is_empty() {
-            String::from("—")
         } else {
-            arg.get_default_values()
-                .iter()
-                .map(|v| format!("`{}`", v.to_string_lossy()))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let help = arg.get_help().map_or_default(ToString::to_string);
-        let _ = writeln!(
-            out,
-            "| {flag} | {env_str} | {def_str} | {} |",
-            mdx_escape_cell(&help)
-        );
+            let about = root_cmd
+                .find_subcommand(name)
+                .and_then(Command::get_about)
+                .map_or_default(ToString::to_string);
+            let _ = writeln!(out, "| {link} | {} | — | — |", mdx_escape_cell(&about));
+        }
     }
 
-    out.push_str("\n## Canonical Exit Codes (`0`–`7`)\n\n| Code | Constant | Meaning |\n| :---: | :--- | :--- |\n");
-    for ec in EXIT_CODES {
-        let _ = writeln!(
-            out,
-            "| `{}` | `{}` | {} |",
-            ec.code,
-            ec.name,
-            mdx_escape_cell(ec.description)
-        );
-    }
+    out.push_str(
+        "\nNo command takes a private key, mnemonic, or passphrase as a flag. \
+         [`hpm execute`](/reference/cli/execute) signs with an encrypted keystore or exports unsigned transactions.\n\n",
+    );
+    push_global_flags(&mut out, root_cmd);
+    push_exit_codes_and_glyphs(&mut out);
 
-    out.push_str("\n## Glacier Ledger Terminal Glyph Legend\n\n");
-    out.push_str("| Glyph | Meaning | Glyph | Meaning |\n| :---: | :--- | :---: | :--- |\n");
-    let _ = writeln!(
-        out,
-        "| `{}` | Succeeded / verified pass | `{}` | Caution / warning |",
-        glyphs::PASS,
-        glyphs::WARN
-    );
-    let _ = writeln!(
-        out,
-        "| `{}` | Idle / not started | `{}` | Reverted / failed |",
-        glyphs::IDLE,
-        glyphs::FAIL
-    );
-    let _ = writeln!(
-        out,
-        "| `{}` | Queued / pending | `{}` | Hazard (`DO NOT SIGN`) |",
-        glyphs::QUEUED,
-        glyphs::HAZARD
-    );
-    let _ = writeln!(
-        out,
-        "| `{}` | Active / live | `{}` | Bridge checkpoint (filled) |",
-        glyphs::LIVE,
-        glyphs::BRIDGE_SOLID
-    );
-    let _ = writeln!(
-        out,
-        "| `{}` | Awaiting approval / paused | `{}` | Bridge checkpoint (pending) |",
-        glyphs::PAUSED,
-        glyphs::BRIDGE_OPEN
-    );
-    let _ = writeln!(
-        out,
-        "| `{}` | Incomplete / unpriced | `{}` | Skipped / no-op |",
-        glyphs::INCOMPLETE,
-        glyphs::SKIPPED
-    );
-
-    out.push_str("\n## Default `hpm.toml`\n\n```toml\n");
+    out.push_str("\n## Default configuration\n\nDefault values for `hpm.toml`:\n\n```toml\n");
     out.push_str(&toml_example);
-    out.push_str("```\n\n## Permanently Banned Non-RPC Vendors (`INV-CLI-04`)\n\n");
-    out.push_str("Any RPC URL containing one of these 15 non-RPC data/simulation vendor host patterns is rejected fail-closed with exit code `5` before opening any socket:\n\n");
-    let banned_list = BANNED_NON_RPC_HOSTS
-        .iter()
-        .map(|h| format!("`{h}`"))
-        .collect::<Vec<_>>()
-        .join(" · ");
-    let _ = writeln!(out, "{banned_list}");
+    out.push_str(
+        "```\n\n\
+         ## Blocked data vendors\n\n\
+         `hpm` reads chain state only over RPC. \
+         It rejects any RPC URL that contains one of these host patterns and exits with code 5 before opening a socket.\n\n",
+    );
+    let _ = writeln!(out, "{}.", BANNED_NON_RPC_HOSTS.join(", "));
+    out.push_str("\nGenerated from the `hpm` CLI definition.\n");
 
     insert_unique(
         files,
@@ -359,81 +849,66 @@ fn emit_cli_index_mdx(
     Ok(())
 }
 
+fn usage_line(cmd: &Command) -> String {
+    let mut usage = format!("hpm {} [OPTIONS]", cmd.get_name());
+    for arg in documented_args(cmd, ArgScope::Subcommand)
+        .into_iter()
+        .filter(|a| !a.is_positional() && a.is_required_set())
+    {
+        let _ = write!(usage, " {} <{}>", arg_name(arg), value_name(arg));
+    }
+    for arg in cmd.get_positionals().filter(|a| !a.is_hide_set()) {
+        let _ = write!(usage, " {}", arg_name(arg));
+    }
+    if cmd.get_subcommands().any(|s| s.get_name() != "help") {
+        usage.push_str(" <COMMAND>");
+    }
+    usage
+}
+
 fn emit_subcommand_mdx(cmd: &Command, files: &mut GeneratedFiles) -> Result<(), String> {
     let name = cmd.get_name();
     let slug = subcommand_slug(name);
-    let about = cmd.get_about().map_or_default(ToString::to_string);
+    let doc = command_doc(name);
+    let summary = doc.map_or_else(
+        || cmd.get_about().map_or_default(ToString::to_string),
+        |d| d.summary.to_owned(),
+    );
+    let description = summary.replace(['`', '#'], "").replace(':', " -");
 
     let mut out = String::with_capacity(4096);
-    let _ = writeln!(
+    let _ = write!(
         out,
         "---\n\
          title: hpm {name}\n\
-         description: {}\n\
+         description: {description}\n\
          ---\n\n\
-         # `hpm {name}`\n\n\
-         {}\n\n\
-         ```bash\n\
-         hpm {name} [OPTIONS]\n\
-         ```\n",
-        about.replace(':', " -"),
-        mdx_escape_cell(&about),
+         # hpm {name}\n\n\
+         {}\n\n",
+        mdx_escape_cell(&summary),
     );
+    if let Some(d) = doc
+        && !d.extra.is_empty()
+    {
+        let _ = write!(out, "{}\n\n", d.extra);
+    }
+    let _ = write!(out, "```bash\n{}\n```\n\n", usage_line(cmd));
 
-    let local_args: Vec<&Arg> = cmd
-        .get_arguments()
-        .filter(|a| {
-            !a.is_hide_set()
-                && !a.is_global_set()
-                && a.get_id() != "help"
-                && a.get_id() != "version"
-        })
-        .collect();
-
-    if !local_args.is_empty() {
-        out.push_str("## Options & Arguments\n\n| Argument / Flag | Required | Default | Possible Values | Description |\n| :--- | :---: | :--- | :--- | :--- |\n");
-        for arg in local_args {
-            let label = if arg.is_positional() {
-                format!("`<{}>`", arg.get_id().as_str().to_ascii_uppercase())
-            } else {
-                let mut s = String::new();
-                if let Some(sh) = arg.get_short() {
-                    let _ = write!(s, "`-{sh}`, ");
-                }
-                if let Some(lg) = arg.get_long() {
-                    let _ = write!(s, "`--{lg}`");
-                }
-                s
-            };
-            let req = if arg.is_required_set() { "yes" } else { "no" };
-            let def = if arg.get_default_values().is_empty() {
-                String::from("—")
-            } else {
-                arg.get_default_values()
-                    .iter()
-                    .map(|v| format!("`{}`", v.to_string_lossy()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            let vals: Vec<String> = arg
-                .get_possible_values()
-                .into_iter()
-                .filter(|v| !v.is_hide_set())
-                .map(|v| format!("`{}`", v.get_name()))
-                .collect();
-            let vals_str = if vals.is_empty() {
-                String::from("—")
-            } else {
-                vals.join(", ")
-            };
-            let help = arg.get_help().map_or_default(ToString::to_string);
-            let _ = writeln!(
-                out,
-                "| {label} | {req} | {def} | {vals_str} | {} |",
-                mdx_escape_cell(&help)
-            );
-        }
-        out.push('\n');
+    let local_args = documented_args(cmd, ArgScope::Subcommand);
+    let (positionals, options): (Vec<&Arg>, Vec<&Arg>) =
+        local_args.into_iter().partition(|a| a.is_positional());
+    match positionals.as_slice() {
+        [] => {}
+        [only] => push_single_positional(&mut out, name, only),
+        many => push_arg_table(&mut out, name, many, "Arguments", "Argument"),
+    }
+    if !options.is_empty() {
+        push_arg_table(&mut out, name, &options, "Options", "Option");
+    }
+    if let Some(d) = doc
+        && !d.footer.is_empty()
+    {
+        let _ = write!(out, "{}\n\n", d.footer);
     }
 
     let nested: Vec<&Command> = cmd
@@ -454,7 +929,10 @@ fn emit_subcommand_mdx(cmd: &Command, files: &mut GeneratedFiles) -> Result<(), 
         out.push('\n');
     }
 
-    out.push_str("See [CLI Overview & Global Flags](/reference/cli) for inherited global flags, environment variables, and exit codes.\n");
+    out.push_str(
+        "Global flags, environment variables, and exit codes are listed in the [CLI reference](/reference/cli).\n\n\
+         Generated from the `hpm` CLI definition.\n",
+    );
 
     insert_unique(files, format!("docs/pages/reference/cli/{slug}.mdx"), out)
 }
@@ -696,4 +1174,299 @@ position "pendle_wrap" {
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Internal governance id prefixes that must never reach public reference pages.
+    const GOVERNANCE_PREFIXES: [&str; 4] = ["INV-", "ADR-", "SPEC-", "FC-"];
+
+    fn governance_ids(text: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for prefix in GOVERNANCE_PREFIXES {
+            for (idx, _) in text.match_indices(prefix) {
+                let standalone = text
+                    .get(..idx)
+                    .and_then(|before| before.chars().next_back())
+                    .is_none_or(|c| !c.is_ascii_alphanumeric());
+                let rest = text.get(idx.saturating_add(prefix.len())..).unwrap_or("");
+                let numbered = rest
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit() || c.is_ascii_uppercase());
+                if standalone && numbered {
+                    found.push(text.get(idx..).unwrap_or("").chars().take(12).collect());
+                }
+            }
+        }
+        found
+    }
+
+    fn render_cli_pages() -> GeneratedFiles {
+        let root = Cli::command();
+        let mut files = GeneratedFiles::new();
+        let mut names = Vec::new();
+        for sub in root.get_subcommands().filter(|s| s.get_name() != "help") {
+            names.push(sub.get_name().to_owned());
+            emit_subcommand_mdx(sub, &mut files).expect("subcommand page renders");
+        }
+        emit_cli_index_mdx(&root, &names, &HpmProjectConfig::default(), &mut files)
+            .expect("CLI overview renders");
+        files
+    }
+
+    #[test]
+    fn every_subcommand_has_a_command_doc_and_no_doc_is_stale() {
+        let root = Cli::command();
+        let names: Vec<&str> = root
+            .get_subcommands()
+            .map(Command::get_name)
+            .filter(|n| *n != "help")
+            .collect();
+        for name in &names {
+            assert!(
+                command_doc(name).is_some(),
+                "add a CommandDoc entry for `hpm {name}`"
+            );
+        }
+        for doc in COMMAND_DOCS {
+            assert!(
+                names.contains(&doc.name),
+                "stale CommandDoc for removed subcommand `hpm {}`",
+                doc.name
+            );
+            assert!(
+                doc.summary.len() <= 160 && !doc.summary.contains([':', '#']),
+                "CommandDoc summary for `hpm {}` must be one line of at most 160 chars \
+                 without `:` or `#`",
+                doc.name
+            );
+        }
+    }
+
+    #[test]
+    fn every_arg_doc_targets_a_live_argument_with_its_values() {
+        let root = Cli::command();
+        for doc in ARG_DOCS {
+            let cmds: Vec<&Command> = match doc.command {
+                GLOBAL => vec![&root],
+                ANY => root.get_subcommands().collect(),
+                name => root.find_subcommand(name).into_iter().collect(),
+            };
+            assert!(
+                !cmds.is_empty(),
+                "ArgDoc names unknown command `{}`",
+                doc.command
+            );
+            let args: Vec<&Arg> = cmds
+                .iter()
+                .filter_map(|cmd| cmd.get_arguments().find(|a| a.get_id() == doc.id))
+                .collect();
+            assert!(
+                !args.is_empty(),
+                "stale ArgDoc `{}`/`{}` matches no clap argument",
+                doc.command,
+                doc.id
+            );
+            for arg in args {
+                let help = arg.get_help().map_or_default(ToString::to_string);
+                for value in doc.values {
+                    assert!(
+                        help.contains(&format!("`{value}`")),
+                        "ArgDoc `{}`/`{}` lists value `{value}` missing from the clap help",
+                        doc.command,
+                        doc.id
+                    );
+                }
+            }
+            assert!(
+                doc.note.is_empty()
+                    || (doc
+                        .note
+                        .starts_with(|c: char| c.is_ascii_uppercase() || c == '`')
+                        && doc.note.ends_with('.')),
+                "ArgDoc `{}`/`{}` note must be one full sentence",
+                doc.command,
+                doc.id
+            );
+        }
+    }
+
+    #[test]
+    fn every_exit_code_doc_names_a_live_exit_code() {
+        for doc in EXIT_CODE_DOCS {
+            assert!(
+                EXIT_CODES.iter().any(|ec| ec.name == doc.name),
+                "stale ExitCodeDoc `{}`",
+                doc.name
+            );
+        }
+    }
+
+    /// Text outside inline code spans.
+    fn prose(line: &str) -> String {
+        line.split('`')
+            .enumerate()
+            .filter(|(idx, _)| idx % 2 == 0)
+            .map(|(_, part)| part)
+            .collect()
+    }
+
+    #[test]
+    fn cli_detail_lists_are_short_with_one_sentence_per_item() {
+        for (path, content) in &render_cli_pages() {
+            let mut run = 0_usize;
+            for line in content.lines() {
+                if line.starts_with("- ") {
+                    run = run.saturating_add(1);
+                    assert!(run <= 6, "{path}: list has more than 6 items at: {line}");
+                    assert!(
+                        !prose(line).trim_end_matches('.').contains(". "),
+                        "{path}: list item has more than one sentence: {line}"
+                    );
+                } else {
+                    run = 0;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cli_pages_list_every_flag_env_var_exit_code_and_vendor() {
+        let files = render_cli_pages();
+        let root = Cli::command();
+        let index = files
+            .get("docs/pages/reference/cli/index.mdx")
+            .expect("CLI overview generated");
+        for arg in documented_args(&root, ArgScope::Root) {
+            let label = code_cell(&arg_label(arg));
+            assert!(
+                index.contains(&label),
+                "overview misses global flag {label}"
+            );
+            if let Some(env) = arg.get_env() {
+                let env = code_cell(&env.to_string_lossy());
+                assert!(index.contains(&env), "overview misses env var {env}");
+            }
+        }
+        for ec in EXIT_CODES {
+            assert!(
+                index.contains(&format!("| {} | `{}` |", ec.code, ec.name)),
+                "overview misses exit code {}",
+                ec.code
+            );
+        }
+        assert!(
+            index.contains(&format!("{}.", BANNED_NON_RPC_HOSTS.join(", "))),
+            "overview misses the blocked vendor list"
+        );
+        for sub in root.get_subcommands().filter(|s| s.get_name() != "help") {
+            let path = format!(
+                "docs/pages/reference/cli/{}.mdx",
+                subcommand_slug(sub.get_name())
+            );
+            let page = files.get(&path).expect("subcommand page generated");
+            for arg in documented_args(sub, ArgScope::Subcommand) {
+                let label = code_cell(&arg_label(arg));
+                assert!(page.contains(&label), "{path} misses {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn cli_pages_are_plain() {
+        for (path, content) in &render_cli_pages() {
+            let ids = governance_ids(content);
+            assert!(ids.is_empty(), "{path} leaks governance ids: {ids:?}");
+            for line in content.lines() {
+                if let Some(desc) = line.strip_prefix("description: ") {
+                    assert!(desc.chars().count() <= 160, "{path}: description too long");
+                }
+                if line.starts_with('#') {
+                    assert!(
+                        !line.contains(['`', '(']),
+                        "{path}: heading has code or parentheses: {line}"
+                    );
+                }
+                for (idx, span) in line.split('`').enumerate() {
+                    assert!(
+                        idx % 2 == 0 || !span.contains("&lt;") && !span.contains("\\{"),
+                        "{path}: HTML entity or MDX escape inside a code span renders literally: {line}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn accepted_values_join_into_one_code_span_in_the_description_cell() {
+        let root = Cli::command();
+        let format = root
+            .get_arguments()
+            .find(|a| a.get_id() == "format")
+            .expect("global --format flag");
+        assert_eq!(
+            description_cell(GLOBAL, format),
+            "Output format: `human, json, ndjson, compact`",
+            "values follow the short text as a single code span"
+        );
+        assert!(
+            detail_line(GLOBAL, format).is_some_and(|l| !l.contains("Accepts")),
+            "the detail list carries only the note, never the values again"
+        );
+    }
+
+    #[test]
+    fn option_tables_drop_an_all_empty_default_column() {
+        let files = render_cli_pages();
+        let plan = files
+            .get("docs/pages/reference/cli/plan.mdx")
+            .expect("plan page generated");
+        assert!(
+            plan.contains("| Option | Description |") && !plan.contains("## Arguments"),
+            "plan options have no defaults and its one positional is a paragraph"
+        );
+        assert!(
+            plan.contains("`<FILE>`: Path to the `.hcl` strategy file to plan."),
+            "single positional is described under the usage block"
+        );
+        let analyze = files
+            .get("docs/pages/reference/cli/analyze.mdx")
+            .expect("analyze page generated");
+        assert!(
+            analyze.contains("| Option | Default | Description |"),
+            "analyze keeps its Default column"
+        );
+    }
+
+    #[test]
+    fn pages_open_with_their_title_as_h1() {
+        for (path, content) in &render_cli_pages() {
+            let title = content
+                .lines()
+                .find_map(|l| l.strip_prefix("title: "))
+                .expect("frontmatter title");
+            assert!(
+                content.contains(&format!("\n# {title}\n")),
+                "{path}: h1 must match the title `{title}`"
+            );
+        }
+    }
+
+    #[test]
+    fn media_control_glyphs_get_text_presentation() {
+        assert_eq!(text_glyph("⏸"), "⏸\u{FE0E}", "pause forced to text");
+        assert_eq!(text_glyph("●"), "●", "plain glyph untouched");
+    }
+
+    #[test]
+    fn code_cell_escapes_only_pipes() {
+        assert_eq!(
+            code_cell("Uint256 | Quantity<AssetId>"),
+            "`Uint256 \\| Quantity<AssetId>`",
+            "pipes escaped for GFM tables, angle brackets kept literal"
+        );
+    }
 }

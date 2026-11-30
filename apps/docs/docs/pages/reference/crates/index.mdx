@@ -1,86 +1,47 @@
 ---
-title: Workspace Crates & Dependency DAG
-description: Auto-generated workspace crate architecture, zero-dyn static-dispatch invariants, and Rustdoc index for all 20 crates.
+title: Workspace Crates
+description: The Rust crates in the hpm workspace, how they are layered, and what each one does.
 ---
 
 import { RustdocLink, StaticAssetLink } from '../../../../src/components/RustdocLink'
 
-# Workspace Crates & Dependency DAG
+# Workspace Crates
 
-> Generated directly from `cargo metadata` and `syn 2.0`. First-party `pub trait` count across all `20` crates: **`0`** (strict zero-`dyn` static-dispatch architecture).
+Crates are grouped into the layers below. A crate depends only on crates in its own layer or the layers above it. All chain reads go through JSON-RPC.
 
-- **Machine-readable API index:** <StaticAssetLink path="/data/crates-index.json">`/data/crates-index.json`</StaticAssetLink>
-- **Full workspace Rustdoc:** <RustdocLink>Browse stable Rustdoc API reference →</RustdocLink>
+<RustdocLink>Rustdoc</RustdocLink> covers the full API of every crate except the test-only ones. Each crate page lists its dependencies and where to start in its API.
 
-## Workspace Layer Architecture (`cargo metadata`)
+## Foundations
 
-```mermaid
-flowchart TD
-subgraph L0["Layer 0 — Verified Math & Ontology"]
-direction TB
-hpm_kernel["hpm-kernel · no_std"]
-hpm_domain["hpm-domain · 56 DiagCodes"]
-hpm_registry["hpm-registry · 118 contracts"]
-hpm_execution_ir["hpm-execution-ir · SSA IR"]
-hpm_pool_state["hpm-pool-state · CSR/SoA"]
-hpm_rpc["hpm-rpc · ErpcClient"]
-hpm_kernel ~~~ hpm_execution_ir
-hpm_domain ~~~ hpm_pool_state
-hpm_registry ~~~ hpm_rpc
-end
-subgraph L1["Layer 1 — Compiler, Planner & Routing"]
-direction TB
-hpm_hcl["hpm-hcl · 3-Stage HCL2"]
-hpm_protocols["hpm-protocols · 35 Modules"]
-hpm_flow["hpm-flow · 5-Pass DAG"]
-hpm_routing["hpm-routing · Convex Router"]
-hpm_lowering["hpm-lowering · Weiroll/MC3"]
-hpm_hcl ~~~ hpm_routing
-hpm_protocols ~~~ hpm_lowering
-end
-subgraph L2["Layer 2 — Simulation, Accounting & Settlement"]
-direction TB
-hpm_sim["hpm-sim · REVM 42 + 7 Guards"]
-hpm_accounting["hpm-accounting · Dual Valuation"]
-hpm_indexer["hpm-indexer · RPC History"]
-hpm_bridge["hpm-bridge · TLA+ Sagas"]
-hpm_exec["hpm-exec · Isolated Signer"]
-hpm_sim ~~~ hpm_bridge
-hpm_accounting ~~~ hpm_exec
-end
-subgraph L3["Layer 3 — Runtime, API & CLI"]
-direction LR
-hpm_runtime["hpm-runtime · Orchestrator"]
-hpm_api["hpm-api · Axum + OpenAPI"]
-hpm_cli["hpm-cli · 11 Subcommands"]
-end
-L0 --> L1 --> L2 --> L3
-```
+- [hpm-kernel](/reference/crates/hpm-kernel): Pure no_std financial verification kernels with no dependencies.
+- [hpm-domain](/reference/crates/hpm-domain): Core domain types, stable diagnostic codes, risk mandate guardrails, and versioned JSON DTOs.
+- [hpm-registry](/reference/crates/hpm-registry): Contract registry with SHA-256 ABI checks and bytecode and proxy verification.
+- [hpm-execution-ir](/reference/crates/hpm-execution-ir): Typed execution IR for the action graph and lowered bundle envelopes.
+- [hpm-pool-state](/reference/crates/hpm-pool-state): Pool state snapshots and token-pool graphs that need no RPC, with reorg journals.
+- [hpm-rpc](/reference/crates/hpm-rpc): Alloy provider for the local eRPC gateway, with block-hash pinning, Multicall3 batching, and chunked log queries.
 
-> **Note:** `hpm-fork-proofs` is included in the table below as a test-only fork verification crate and is excluded from public Rustdoc (19 public Rustdoc crates + `hpm-fork-proofs` = `20` workspace crates).
+## Compiler, planner and routing
 
-## All 20 Workspace Crates
+- [hpm-hcl](/reference/crates/hpm-hcl): HCL compiler frontend with a pure evaluator, a contract and ABI resolver, a type checker, and an SSA IR emitter.
+- [hpm-protocols](/reference/crates/hpm-protocols): Protocol module registry, exact U256 protocol math, ABI descriptors, and protocol discovery.
+- [hpm-flow](/reference/crates/hpm-flow): Terraform-style planner and optimizer for many positions at once.
+- [hpm-routing](/reference/crates/hpm-routing): Deterministic optimizer for gas-aware multi-hop swaps, with exact U256 replay.
+- [hpm-lowering](/reference/crates/hpm-lowering): Compiles planned bundles to Weiroll, Makina, Multicall3, or policy-gated raw calldata, with onchain post-condition guards.
 
+## Simulation, accounting and settlement
 
-| Crate | Internal Deps | Structs / Enums / Fns | Rustdoc | Summary |
-| :--- | :--- | :---: | :--- | :--- |
-| [`hpm-accounting`](/reference/crates/hpm-accounting) | `hpm-domain`, `hpm-execution-ir`, `hpm-kernel`, `hpm-protocols` | `26` / `6` / `20` | <RustdocLink crate="hpm_accounting">rustdoc</RustdocLink> | Unique custody-root claim-graph nested position accounting, dual valuation (Accounting NAV vs. Realizable Net-of-Friction Exit), FIFO/LIFO/WAC tax-lot ledger, and generalized historical time-series (`TWR`/`MWR`/`PnL`). |
-| [`hpm-api`](/reference/crates/hpm-api) | `hpm-accounting`, `hpm-bridge`, `hpm-domain`, `hpm-execution-ir`, `hpm-flow`, `hpm-hcl`, `hpm-indexer`, `hpm-kernel`, `hpm-lowering`, `hpm-protocols`, `hpm-registry`, `hpm-routing`, `hpm-rpc`, `hpm-runtime`, `hpm-sim` | `83` / `8` / `68` | <RustdocLink crate="hpm_api">rustdoc</RustdocLink> | Axum `0.8` + `utoipa 5` `OpenAPI` 3.1 HTTP/SSE/`WebSocket` backend server backing the Glacier Ledger Web Workbench and programmatic operators. |
-| [`hpm-bridge`](/reference/crates/hpm-bridge) | `hpm-domain`, `hpm-execution-ir`, `hpm-kernel`, `hpm-rpc`, `hpm-sim` | `44` / `17` / `84` | <RustdocLink crate="hpm_bridge">rustdoc</RustdocLink> | Closed-enum cross-chain bridge adapters (all 9 supported bridge protocols), 100% RPC-only `ArrivalVerifier`, and durable ACID `redb` `CrossChainSagaStore` aligned 1:1 with `verification/tla/CrossChainSaga.tla`. |
-| [`hpm-cli`](/reference/crates/hpm-cli) | `hpm-accounting`, `hpm-api`, `hpm-bridge`, `hpm-domain`, `hpm-exec`, `hpm-execution-ir`, `hpm-flow`, `hpm-hcl`, `hpm-indexer`, `hpm-lowering`, `hpm-pool-state`, `hpm-protocols`, `hpm-registry`, `hpm-routing`, `hpm-rpc`, `hpm-runtime`, `hpm-sim` | `25` / `10` / `46` | <RustdocLink crate="hpm_cli">rustdoc</RustdocLink> | 11-subcommand clap CLI binary and library (init, check, protocols, index, plan, simulate, diff, execute, status, serve, analyze). |
-| [`hpm-domain`](/reference/crates/hpm-domain) | `hpm-kernel` | `70` / `38` / `2` | <RustdocLink crate="hpm_domain">rustdoc</RustdocLink> | Core domain ontology, closed availability and staging types, 56 stable `DiagCode` diagnostics, `RiskMandate` guardrails, and canonical `schema_version = "1.0.0"` JSON DTOs. |
-| [`hpm-exec`](/reference/crates/hpm-exec) | `hpm-bridge`, `hpm-domain`, `hpm-execution-ir`, `hpm-kernel`, `hpm-rpc` | `20` / `10` / `11` | <RustdocLink crate="hpm_exec">rustdoc</RustdocLink> | Isolated transaction signer, pre-broadcast `ExecutionId` + store-backed `BoundarySubmissionClaim` gate, durable ACID `redb` Journal-Before-Broadcast & `NonceLease` manager, and RPC-only `Broadcaster`. |
-| [`hpm-execution-ir`](/reference/crates/hpm-execution-ir) | `hpm-domain` | `18` / `9` / `1` | <RustdocLink crate="hpm_execution_ir">rustdoc</RustdocLink> | Typed SSA Execution IR, arena-backed `ActionGraph` with custody/entitlement/resource effects, `BackendCapFlags`, `LoweredBundle` envelopes, and strictly separated `ProgramId` vs. `ExecutionId` BLAKE3 commitments. |
-| [`hpm-flow`](/reference/crates/hpm-flow) | `hpm-domain`, `hpm-execution-ir`, `hpm-kernel` | `20` / `14` / `12` | <RustdocLink crate="hpm_flow">rustdoc</RustdocLink> | Terraform-style multi-position Flow DAG planner and 5-pass optimizer scaling across hundreds of concurrent `DeFi` positions. |
-| [`hpm-fork-proofs`](/reference/crates/hpm-fork-proofs) | `hpm-domain`, `hpm-exec`, `hpm-execution-ir`, `hpm-flow`, `hpm-hcl`, `hpm-lowering`, `hpm-registry`, `hpm-rpc`, `hpm-runtime`, `hpm-sim` | `4` / `1` / `8` | *(test-only)* | Ephemeral Foundry Anvil Ethereum Mainnet and Base real-EOA signed settlement fork proofs (`ADR-003`). |
-| [`hpm-hcl`](/reference/crates/hpm-hcl) | `hpm-domain`, `hpm-execution-ir`, `hpm-kernel`, `hpm-registry` | `33` / `22` / `19` | <RustdocLink crate="hpm_hcl">rustdoc</RustdocLink> | Stage-1 HCL2 compiler frontend, pure typed Stage-0 evaluator (19 builtins), 3-mode contract/ABI resolver (`JsonAbi`, `RawBytecode`, `VerifiedHash`), economic-unit & availability typechecker, and typed SSA IR emitter. |
-| [`hpm-indexer`](/reference/crates/hpm-indexer) | `hpm-accounting`, `hpm-domain`, `hpm-kernel`, `hpm-pool-state`, `hpm-protocols`, `hpm-registry`, `hpm-rpc` | `33` / `15` / `13` | <RustdocLink crate="hpm_indexer">rustdoc</RustdocLink> | Strictly RPC-only EVM pool state hydration, incremental reorg-safe delta sync, and generalized arbitrary-wallet historical reconstruction engine. |
-| [`hpm-kernel`](/reference/crates/hpm-kernel) | `∅` (zero deps) | `3` / `6` / `28` | <RustdocLink crate="hpm_kernel">rustdoc</RustdocLink> | Pure, `#![no_std]`, zero-dependency financial verification kernels forming the formally verified root of the HCL Position Manager (`hpm`) crate dependency DAG. |
-| [`hpm-lowering`](/reference/crates/hpm-lowering) | `hpm-domain`, `hpm-execution-ir`, `hpm-registry` | `16` / `23` / `52` | <RustdocLink crate="hpm_lowering">rustdoc</RustdocLink> | Closed-enum transaction lowering engine compiling planned execution bundles to `Weiroll`, `Makina` (`MakinaCoreV2`, `MediciV1`, `MakinaX`), `Multicall3`, and policy-gated `RawCalldata`, with automatic onchain `HpmPostConditionGuard` sealing. |
-| [`hpm-pool-state`](/reference/crates/hpm-pool-state) | `hpm-domain` | `33` / `8` / `2` | <RustdocLink crate="hpm_pool_state">rustdoc</RustdocLink> | Zero-RPC pool state snapshots: dense `TokenId`/`PoolId` interning, Compressed Sparse Row (`CSR`) token-pool incidence hypergraph, Structure-of-Arrays (`SoA`) buffers for 9 `DeFi` pool families, Roaring bitmaps, `rkyv` zero-copy persistence, and `redb` reorg-reversible journals. |
-| [`hpm-protocols`](/reference/crates/hpm-protocols) | `hpm-domain`, `hpm-hcl`, `hpm-kernel`, `hpm-pool-state`, `hpm-registry` | `42` / `16` / `101` | <RustdocLink crate="hpm_protocols">rustdoc</RustdocLink> | Declarative `.hcl` protocol module registry (`ADR-025`: 35 content-addressed modules, 58 protocols, 130 contract bindings), exact `U256` swap/lending/vault/yield math kernels, ABI descriptors, and generalized RPC-only discovery. |
-| [`hpm-registry`](/reference/crates/hpm-registry) | `hpm-domain` | `9` / `5` / `9` | <RustdocLink crate="hpm_registry">rustdoc</RustdocLink> | Content-addressed onchain contract registry (`contracts/manifest.toml`), SHA-256 ABI integrity loader, and deterministic bytecode + 6-kind proxy verification engine. |
-| [`hpm-routing`](/reference/crates/hpm-routing) | `hpm-domain`, `hpm-kernel`, `hpm-pool-state`, `hpm-protocols` | `29` / `6` / `47` | <RustdocLink crate="hpm_routing">rustdoc</RustdocLink> | Pure deterministic RPC-free convex CFMM multi-hop gas-aware swap optimizer combining Stage-0 `CoW` netting, Roaring+CSR subgraph pruning, `clarabel` conic relaxation, fixed-gas active-set pruning, and exact `U256` sequential replay. |
-| [`hpm-rpc`](/reference/crates/hpm-rpc) | `hpm-domain` | `7` / `4` / `7` | <RustdocLink crate="hpm_rpc">rustdoc</RustdocLink> | Strictly RPC-only Alloy provider wrapper (`ErpcClient`) targeting local `erpc` gateways with EIP-1898 block-hash pinning, `Multicall3` call batching, adaptive chunked `eth_getLogs`, and archive-tier historical state reads. |
-| [`hpm-runtime`](/reference/crates/hpm-runtime) | `hpm-accounting`, `hpm-bridge`, `hpm-domain`, `hpm-exec`, `hpm-execution-ir`, `hpm-flow`, `hpm-hcl`, `hpm-indexer`, `hpm-lowering`, `hpm-pool-state`, `hpm-registry`, `hpm-routing`, `hpm-rpc`, `hpm-sim` | `17` / `4` / `1` | <RustdocLink crate="hpm_runtime">rustdoc</RustdocLink> | Top-level zero-`dyn` orchestration runtime coordinating `compile -&gt; plan & route -&gt; lower & simulate -&gt; approve -&gt; execute -&gt; cross-chain saga -&gt; historical wallet analytics`. |
-| [`hpm-sim`](/reference/crates/hpm-sim) | `hpm-domain`, `hpm-execution-ir`, `hpm-kernel`, `hpm-pool-state`, `hpm-registry`, `hpm-routing`, `hpm-rpc` | `29` / `12` / `20` | <RustdocLink crate="hpm_sim">rustdoc</RustdocLink> | 100% local REVM (`=42.0.1`) + Alloy EVM (`=0.38.0`) + Base EVM simulation engine with static-dispatch `HpmInspector`, explicit chain-rule hardfork selection, ABI revert decoding, and all 7 scam/drain anomaly guards. |
+- [hpm-sim](/reference/crates/hpm-sim): Simulates transactions on a local fork (REVM) with chain hardfork selection, ABI revert decoding, and scam and drain guards.
+- [hpm-accounting](/reference/crates/hpm-accounting): Nested position accounting, Accounting NAV and Realizable Exit valuations, tax lots, and historical returns.
+- [hpm-indexer](/reference/crates/hpm-indexer): Pool state hydration, reorg-safe incremental sync, and wallet history reconstruction.
+- [hpm-bridge](/reference/crates/hpm-bridge): Cross-chain bridge adapters, arrival checks, and a durable store for cross-chain sagas.
+- [hpm-exec](/reference/crates/hpm-exec): Isolated transaction signer and broadcaster, with a journal-before-broadcast store and nonce leases.
+
+## Runtime, API and CLI
+
+- [hpm-runtime](/reference/crates/hpm-runtime): Top-level runtime that coordinates compile, plan, simulate, approve, execute, cross-chain sagas, and wallet analytics.
+- [hpm-api](/reference/crates/hpm-api): Axum HTTP, SSE, and WebSocket server with an OpenAPI 3.1 spec, backing the Glacier Ledger web UI.
+- [hpm-cli](/reference/crates/hpm-cli): The hpm command-line tool, built as a binary and a library.
+
+[hpm-fork-proofs](/reference/crates/hpm-fork-proofs) is test-only and not in Rustdoc. It holds proofs that settle EOA-signed transactions on ephemeral Anvil forks of Ethereum and Base.
+
+Generated from `cargo metadata` and the crate sources. Also published as <StaticAssetLink path="/data/crates-index.json">crates-index.json</StaticAssetLink>.

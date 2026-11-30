@@ -1,31 +1,20 @@
 ---
 title: hpm-kernel
-description: Public API summary, workspace dependencies, and Rustdoc entrypoint for hpm-kernel.
+description: Pure no_std financial verification kernels with no dependencies.
 ---
 
 import { RustdocLink } from '../../../../src/components/RustdocLink'
 
-# `hpm-kernel`
+# hpm-kernel
 
-Pure, `#![no_std]`, zero-dependency financial verification kernels forming the formally verified root of the HCL Position Manager (`hpm`) crate dependency DAG.
+Pure no_std financial verification kernels with no dependencies.
 
-- **Version:** `0.1.0`
-- **First-party `pub trait`s:** `0` (strict zero-`dyn`)
-- **Public API items:** `3` structs · `6` enums · `28` functions · `1` constants
-- **Rustdoc API:** <RustdocLink crate="hpm_kernel">Open `hpm-kernel` in Rustdoc →</RustdocLink>
+Version `0.1.0`. No workspace dependencies.
 
-## Workspace Dependencies
+## Public API
 
-Zero internal workspace dependencies (`∅`).
+Start with <RustdocLink crate="hpm_kernel" item="risk_guards/fn.exceeds_drain_guard_u128.html">exceeds_drain_guard_u128</RustdocLink>, <RustdocLink crate="hpm_kernel" item="risk_guards/fn.inefficiency_gap_bps_u128.html">inefficiency_gap_bps_u128</RustdocLink> and <RustdocLink crate="hpm_kernel" item="allocation_and_rewrites/fn.net_opposing_flows.html">net_opposing_flows</RustdocLink>. See [Set up offline routing](/guides/rust-sdk#set-up-offline-routing) and [Check a drain guard](/guides/rust-sdk#check-a-drain-guard) in the Rust SDK guide.
 
-## Key Public Structs
+Every public item is listed in <RustdocLink crate="hpm_kernel" item="all.html">Rustdoc</RustdocLink>.
 
-`FlatTreeNode` · `NettingResult` · `RewriteProofInput`
-
-## Key Public Enums
-
-`ApprovalCheckResult` · `CheckpointAttestation` · `CustodyNodeMode` · `KernelMathError` · `ReceiptGate` · `Rounding`
-
-## Key Public Functions
-
-`aggregate_tree_nav` · `apply_bps_u128` · `apply_bps_u256` · `apply_bps_u64` · `checked_mul_div_u128` · `checked_mul_div_u256` · `checked_mul_div_u64` · `evaluate_approval_gate` · `exceeds_drain_guard` · `exceeds_drain_guard_u128` · `exceeds_slippage_guard_u128` · `gcd_u128` · `gcd_u256` · `health_ratio_ge_bps` · `inefficiency_gap_bps_u128` · `mul_div_ceil_u128` · `mul_div_ceil_u256` · `mul_div_ceil_u64` · `mul_div_floor_u128` · `mul_div_floor_u256` · `mul_div_floor_u64` · `net_opposing_flows` · `pro_rata_allocate_u128` · `verify_approval_gate`
+Generated from `cargo metadata`, the crate's public items, and the Rust SDK examples.

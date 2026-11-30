@@ -1,29 +1,35 @@
 ---
 title: hpm analyze
-description: 100% general RPC-only historical wallet reconstruction, TWR/MWR/PnL, lots, CSV+JSON export
+description: Reconstruct any wallet's history over RPC and report returns, PnL, and tax lots.
 ---
 
-# `hpm analyze`
+# hpm analyze
 
-100% general RPC-only historical wallet reconstruction, TWR/MWR/PnL, lots, CSV+JSON export
+Reconstruct any wallet's history over RPC and report returns, PnL, and tax lots.
 
 ```bash
-hpm analyze [OPTIONS]
+hpm analyze [OPTIONS] --address <ADDRESS> --from <FROM> --to <TO>
 ```
 
-## Options & Arguments
+## Options
 
-| Argument / Flag | Required | Default | Possible Values | Description |
-| :--- | :---: | :--- | :--- | :--- |
-| `--address` | yes | — | — | Any arbitrary EVM wallet address (`0x...`) to analyze strictly via RPC (`ADR-010`) |
-| `--chain` | no | `mainnet` | — | Target EVM chain (`mainnet` or `base`) |
-| `--from` | yes | — | — | Window start timestamp (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SSZ`, or Unix seconds) |
-| `--to` | yes | — | — | Window end timestamp (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SSZ`, or Unix seconds) |
-| `--interval` | no | `daily` | — | Checkpoint sampling cadence (`hourly`, `daily`, `weekly`, `6h`, or `blocks:&lt;N&gt;`) |
-| `--cost-basis` | no | `fifo` | — | Cost-basis lot relief method (`fifo`, `weighted_average`; `specific_id` fails closed unless explicit per-disposal lot selections are provided) |
-| `--reconcile-export` | no | — | — | Optional output directory (or `.csv`/`.json` path) for deterministic reconciliation exports |
-| `--rpc-url` | no | — | — | Optional explicit RPC URL (strictly RPC-only; third-party data APIs rejected fail-closed) |
-| `--log-chunk-size` | no | `5000` | — | Optional log scan chunk size in blocks (defaults to conservative public-RPC chunking) |
-| `--json` | no | — | `true`, `false` | Emit machine-readable JSON output |
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--address` | required | Any EVM wallet address to analyze |
+| `--chain` | `mainnet` | Target EVM chain: `mainnet, base` |
+| `--from` | required | Window start timestamp |
+| `--to` | required | Window end timestamp, in the same format as `--from` |
+| `--interval` | `daily` | Checkpoint sampling cadence: `hourly, daily, weekly, 6h, blocks:<N>` |
+| `--cost-basis` | `fifo` | Cost-basis lot relief method: `fifo, weighted_average` |
+| `--reconcile-export` | — | Output path for reconciliation exports |
+| `--rpc-url` | — | Explicit RPC URL |
+| `--log-chunk-size` | `5000` | Log scan chunk size in blocks |
+| `--json` | — | Emit machine-readable JSON output |
 
-See [CLI Overview & Global Flags](/reference/cli) for inherited global flags, environment variables, and exit codes.
+- `--from`: Use `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SSZ`, or Unix seconds.
+- `--cost-basis`: `specific_id` is rejected because RPC replay cannot supply per-disposal lot selections.
+- `--reconcile-export`: Pass a directory, or a `.csv` or `.json` file path.
+
+Global flags, environment variables, and exit codes are listed in the [CLI reference](/reference/cli).
+
+Generated from the `hpm` CLI definition.

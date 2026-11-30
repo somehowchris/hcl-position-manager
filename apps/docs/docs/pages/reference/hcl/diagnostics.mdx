@@ -1,112 +1,115 @@
 ---
-title: Diagnostic Codes Reference (56)
-description: Complete registry of all 56 stable hpm diagnostic codes (E0xxx–E8xxx, W2xxx, W3xxx).
+title: Diagnostic Codes
+description: Every hpm diagnostic code with a short summary, grouped by category.
 ---
 
 import { StaticAssetLink } from '../../../../src/components/RustdocLink'
 
-# Diagnostic Codes Reference (56)
+# Diagnostic Codes
 
-> Generated directly from `hpm_domain::DiagCode::ALL`. Machine-readable mirror: <StaticAssetLink path="/schemas/diagnostics.json">`/schemas/diagnostics.json`</StaticAssetLink>.
+By default, codes starting with `E` are errors and codes starting with `W` are warnings.
 
+Machine-readable registry: <StaticAssetLink path="/schemas/diagnostics.json">`/schemas/diagnostics.json`</StaticAssetLink>
 
-## Parse & Lex
+## Parsing
 
-| Code | Default Severity | Summary |
-| :--- | :--- | :--- |
-| `E0001` | `error` | HCL2 syntax error. |
-| `E0102` | `error` | Unquoted integer literal exceeds u64::MAX; requires quoted decimal/hex or units()/raw(). |
-| `E0103` | `error` | Non-integer monetary amount where integer smallest units are required. |
-| `E0104` | `error` | Forbidden IEEE-754 floating-point literal in monetary expression. |
+| Code | Summary |
+| :--- | :--- |
+| `E0001` | HCL2 syntax error. |
+| `E0102` | Unquoted integer above `u64::MAX`; quote it or use `units()` / `raw()`. |
+| `E0103` | Non-integer monetary amount where integer smallest units are required. |
+| `E0104` | Forbidden IEEE-754 floating-point literal in monetary expression. |
 
 ## Schema
 
-| Code | Default Severity | Summary |
-| :--- | :--- | :--- |
-| `E1001` | `error` | Unknown top-level or nested block type. |
-| `E1002` | `error` | Unknown attribute name inside block. |
-| `E1003` | `error` | Missing required attribute. |
-| `E1004` | `error` | Conflicting or missing mutually exclusive contract verification mode. |
-| `E1104` | `error` | Legacy string `call = "contract.method"` syntax; use `contract::method(...)`. |
-| `E1105` | `error` | Non-canonical contract call syntax fixable automatically. |
+| Code | Summary |
+| :--- | :--- |
+| `E1001` | Unknown top-level or nested block type. |
+| `E1002` | Unknown attribute name inside block. |
+| `E1003` | Missing required attribute. |
+| `E1004` | Conflicting or missing mutually exclusive contract verification mode. |
+| `E1104` | Legacy string `call = "contract.method"` syntax; use `contract::method(...)`. |
+| `E1105` | Non-canonical contract call syntax fixable automatically. |
 
-## Resolution & Templates
+## Resolution and templates
 
-| Code | Default Severity | Summary |
-| :--- | :--- | :--- |
-| `E2001` | `error` | Duplicate declaration in the same scope. |
-| `E2002` | `error` | Unresolved identifier or reference. |
-| `E2003` | `error` | Dependency, template, or nested position cycle detected. |
-| `W2005` | `warning` | Unbound input parameter (warning during `hpm check`). |
-| `E2006` | `error` | Unbound input parameter required during `hpm plan`. |
-| `E2011` | `error` | Module or template SHA-256 content digest mismatch. |
-| `E2012` | `error` | Template expansion depth or node-count limit exceeded. |
-| `E2013` | `error` | Comprehension iteration limit (4,096) exceeded. |
+| Code | Summary |
+| :--- | :--- |
+| `E2001` | Duplicate declaration in the same scope. |
+| `E2002` | Unresolved identifier or reference. |
+| `E2003` | Dependency, template, or nested position cycle detected. |
+| `W2005` | Unbound input parameter (warning during `hpm check`). |
+| `E2006` | Unbound input parameter required during `hpm plan`. |
+| `E2011` | Module or template SHA-256 content digest mismatch. |
+| `E2012` | Template expansion depth or node-count limit exceeded. |
+| `E2013` | Comprehension iteration limit (4,096) exceeded. |
 
-## Types, ABI & Contracts
+## Types, ABIs, and contracts
 
-| Code | Default Severity | Summary |
-| :--- | :--- | :--- |
-| `E3001` | `error` | Invalid JSON ABI payload. |
-| `E3002` | `error` | Unknown ABI function or event selector. |
-| `E3004` | `error` | ABI argument or return type mismatch. |
-| `E3006` | `error` | Non-view/pure function invoked inside a `read` block. |
-| `E3013` | `error` | Invalid EIP-55 address checksum. |
-| `W3014` | `warning` | Non-canonical EIP-55 address casing warning (machine-fixable). |
-| `E3020` | `error` | Incompatible AssetId across arithmetic or composition boundary. |
-| `E3022` | `error` | Child position funding asset does not match parent receipt or declared residual. |
-| `E3023` | `error` | Incompatible receipt standard (e.g., ERC-721 CLMM NFT passed into ERC-20 Pendle SY). |
-| `E3031` | `error` | Live runtime bytecode keccak256 mismatch against pinned manifest/source. |
-| `E3032` | `error` | Proxy, beacon, clone, Diamond facet, or Unitroller implementation codehash drift. |
-| `E3033` | `error` | CREATE2 metamorphic / SELFDESTRUCT bytecode rejected fail-closed. |
-| `E3034` | `error` | Unexpected EIP-7702 (0xef0100) delegated EOA bytecode detected. |
+| Code | Summary |
+| :--- | :--- |
+| `E3001` | Invalid JSON ABI payload. |
+| `E3002` | Unknown ABI function or event selector. |
+| `E3004` | ABI argument or return type mismatch. |
+| `E3006` | Non-view/pure function invoked inside a `read` block. |
+| `E3013` | Invalid EIP-55 address checksum. |
+| `W3014` | Non-canonical EIP-55 address casing warning (machine-fixable). |
+| `E3020` | Values of different assets mixed in arithmetic or composition. |
+| `E3022` | Child position funding asset does not match parent receipt or declared residual. |
+| `E3023` | Incompatible receipt standard (e.g., ERC-721 CLMM NFT passed into ERC-20 Pendle SY). |
+| `E3031` | Live runtime bytecode keccak256 mismatch against pinned manifest/source. |
+| `E3032` | Proxy, beacon, clone, Diamond facet, or Unitroller implementation codehash drift. |
+| `E3033` | CREATE2 metamorphic / SELFDESTRUCT bytecode rejected fail-closed. |
+| `E3034` | Unexpected EIP-7702 (0xef0100) delegated EOA bytecode detected. |
 
-## Stage, Availability & Effects
+## Stages, availability, and effects
 
-| Code | Default Severity | Summary |
-| :--- | :--- | :--- |
-| `E4002` | `error` | Pure host math applied to Stage::Transaction operand. |
-| `E4003` | `error` | Offchain Stage::Snapshot read depends on Stage::Transaction value. |
-| `E4005` | `error` | Transaction&lt;T&gt; runtime wiring unsupported by selected execution backend. |
-| `E4007` | `error` | Illegal consumption of AfterReceipt value inside an atomic batch or cross-batch InTx. |
-| `E4008` | `error` | Weiroll 127-slot state capacity exceeded. |
-| `E4020` | `error` | Forbidden effect invoked in restricted context. |
-| `E4021` | `error` | External swap quote provider requires explicit --allow-external-quote opt-in. |
+| Code | Summary |
+| :--- | :--- |
+| `E4002` | Compile-time math applied to a value only known during the transaction. |
+| `E4003` | Offchain snapshot read depends on a value only known during the transaction. |
+| `E4005` | The selected execution backend lacks a capability the plan needs, such as passing one call's return value into another. |
+| `E4007` | A value available only after a receipt is used inside an atomic batch, or a call result is used outside its batch. |
+| `E4008` | Weiroll 127-slot state capacity exceeded. |
+| `E4020` | Forbidden effect invoked in restricted context. |
+| `E4021` | `router = "one_inch_v6"` needs explicit opt-in with `hpm plan --compare-1inch`; otherwise use `router = "convex"`. |
 
-## Risk Mandate & Policy
+## Risk mandate and policy
 
-| Code | Default Severity | Summary |
-| :--- | :--- | :--- |
-| `E5001` | `error` | Invalid health-factor band configuration. |
-| `E5002` | `error` | Borrow action disallowed under BorrowAuthority::Forbidden mandate. |
-| `E5005` | `error` | Raw calldata disallowed under current RiskMandate. |
-| `E5010` | `error` | Scam/drain basis-point guard exceeded. |
-| `E5015` | `error` | Makina Merkle leaf proof failed verification against active onchain root. |
+| Code | Summary |
+| :--- | :--- |
+| `E5001` | Invalid health-factor band configuration. |
+| `E5002` | A borrow is not allowed by the risk mandate, for example under `borrow = "forbidden"`. |
+| `E5005` | Raw calldata is not allowed by the current risk mandate. |
+| `E5010` | Scam/drain basis-point guard exceeded. |
+| `E5015` | Makina Merkle leaf proof failed verification against active onchain root. |
 
-## Offchain Runtime & Routing
+## Offchain runtime and routing
 
-| Code | Default Severity | Summary |
-| :--- | :--- | :--- |
-| `E6001` | `error` | Required observation is Unknown, Unavailable, or unaccepted Stale. |
-| `E6002` | `error` | eRPC transport timeout or RPC endpoint error. |
-| `E6005` | `error` | Insufficient wallet balance for reserved parallel branch spend. |
-| `E6010` | `error` | Local convex multi-hop router found no feasible executable route. |
-| `E6020` | `error` | No bridge route available matching policy. |
+| Code | Summary |
+| :--- | :--- |
+| `E6001` | A required observation is unknown, unavailable, or too stale to accept. |
+| `E6002` | eRPC transport timeout or RPC endpoint error. |
+| `E6005` | Insufficient wallet balance for reserved parallel branch spend. |
+| `E6010` | Local convex multi-hop router found no feasible executable route. |
+| `E6020` | No bridge route available matching policy. |
 
-## Simulation & Fork Proofs
+## Simulation and fork proofs
 
-| Code | Default Severity | Summary |
-| :--- | :--- | :--- |
-| `E7001` | `error` | Local REVM simulation reverted. |
-| `E7002` | `error` | Missing state witness in local REVM database. |
-| `E7003` | `error` | Simulation certificate expired or invalidated by reorg/drift. |
-| `E7004` | `error` | Simulated net base-value drain or valuation-spread anomaly blocked approval. |
+| Code | Summary |
+| :--- | :--- |
+| `E7001` | Local REVM simulation reverted. |
+| `E7002` | Missing state witness in local REVM database. |
+| `E7003` | Simulation certificate expired or invalidated by reorg/drift. |
+| `E7004` | Simulated net base-value drain or valuation-spread anomaly blocked approval. |
 
-## I/O, CLI & Execution
+## I/O, CLI, and execution
 
-| Code | Default Severity | Summary |
-| :--- | :--- | :--- |
-| `E8001` | `error` | Source or manifest file not found (or invalid relative module path). |
-| `E8003` | `error` | Input file is not valid UTF-8. |
-| `E8010` | `error` | Execution or async-boundary approval rejected or expired. |
-| `E8020` | `error` | Nonce lease conflict on sender domain. |
+| Code | Summary |
+| :--- | :--- |
+| `E8001` | Source or manifest file not found (or invalid relative module path). |
+| `E8003` | Input file is not valid UTF-8. |
+| `E8010` | Execution or async-boundary approval rejected or expired. |
+| `E8020` | Nonce lease conflict on sender domain. |
+
+Generated from the diagnostic code registry.

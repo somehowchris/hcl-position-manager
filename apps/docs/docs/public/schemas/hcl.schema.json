@@ -512,14 +512,14 @@
     {
       "name": "optimal_compound_cadence",
       "return_type": "Map",
-      "signature": "optimal_compound_cadence(principal, apr_bps, gas_cost, swap_fee_bps)",
+      "signature": "optimal_compound_cadence(principal, gross_apr_bps, swap_fee_bps, gas_cost_per_harvest)",
       "stage": "Stage 0 (Const)",
       "summary": "Computes net-yield-maximizing annual compounding cadence and break-even interval in integer math."
     },
     {
       "name": "plan_compound_sweep",
       "return_type": "Map",
-      "signature": "plan_compound_sweep(mode, total_reward, targets)",
+      "signature": "plan_compound_sweep(reward_pool, marginal_deposit_gas, max_fee_drag_bps, max_recipients, strategy_mode, legs)",
       "stage": "Stage 0 (Const)",
       "summary": "Allocates claimed reward proceeds across target legs using exact integer sweep modes."
     }

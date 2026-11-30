@@ -1,31 +1,18 @@
 ---
 title: hpm-rpc
-description: Public API summary, workspace dependencies, and Rustdoc entrypoint for hpm-rpc.
+description: Alloy provider for the local eRPC gateway, with block-hash pinning, Multicall3 batching, and chunked log queries.
 ---
 
 import { RustdocLink } from '../../../../src/components/RustdocLink'
 
-# `hpm-rpc`
+# hpm-rpc
 
-Strictly RPC-only Alloy provider wrapper (`ErpcClient`) targeting local `erpc` gateways with EIP-1898 block-hash pinning, `Multicall3` call batching, adaptive chunked `eth_getLogs`, and archive-tier historical state reads.
+Alloy provider for the local eRPC gateway, with block-hash pinning, Multicall3 batching, and chunked log queries.
 
-- **Version:** `0.1.0`
-- **First-party `pub trait`s:** `0` (strict zero-`dyn`)
-- **Public API items:** `7` structs · `4` enums · `7` functions · `6` constants
-- **Rustdoc API:** <RustdocLink crate="hpm_rpc">Open `hpm-rpc` in Rustdoc →</RustdocLink>
+Version `0.1.0`. Depends on [hpm-domain](/reference/crates/hpm-domain).
 
-## Workspace Dependencies
+## Public API
 
-- [`hpm-domain`](/reference/crates/hpm-domain)
+Every public item is listed in <RustdocLink crate="hpm_rpc" item="all.html">Rustdoc</RustdocLink>.
 
-## Key Public Structs
-
-`AdaptiveRangeCursor` · `ErpcClient` · `ErpcConfig` · `LogScanRequest` · `MulticallRequest` · `MulticallResult` · `SnapshotHeader`
-
-## Key Public Enums
-
-`ErpcEndpointPolicy` · `MulticallFailurePolicy` · `PathValidationMode` · `RpcError`
-
-## Key Public Functions
-
-`build_strict_erpc_http_client` · `decode_aggregate3_output` · `encode_aggregate3_call` · `is_log_limit_error` · `partition_multicall_batches` · `redact_url_for_debug` · `validate_erpc_url`
+Generated from `cargo metadata` and the crate's public items.
