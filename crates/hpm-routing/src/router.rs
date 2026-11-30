@@ -4,7 +4,7 @@
 //! desired-state requests and returns one outcome per residual trade (design §5.5).
 //!
 //! How much optional search a solve does is set by the request's
-//! [`SolveBudget`](crate::SolveBudget): under `SolveBudget::Iterations` the router reads its
+//! [`SolveBudget`]: under `SolveBudget::Iterations` the router reads its
 //! [`SolveClock`] for telemetry only, so equal inputs give equal plans on every machine
 //! (design §5.5).
 
