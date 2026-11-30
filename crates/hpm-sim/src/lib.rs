@@ -48,6 +48,9 @@ pub use chain_rules::{
     MAINNET_BPO2_TIMESTAMP, MAINNET_OSAKA_TIMESTAMP, MainnetSimContext, SimulationBlockMode,
     compute_base_operator_fee, encode_placeholder_eip1559_envelope, mainnet_blob_params_at,
 };
+pub use chain_rules::{
+    BASE_DENIM_TIMESTAMP, base_evm_factory, is_supported_base_upgrade, resolve_base_spec,
+};
 pub use db::{
     ErpcForkDb, OfflineWitnessDb, OfflineWitnessSnapshot, SimBackendDb, WitnessMissPolicy,
 };
