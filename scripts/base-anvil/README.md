@@ -20,7 +20,7 @@ This folder installs a pinned, Base-aware Foundry build and checks that it behav
 - **Provenance:** it then verifies each binary's GitHub build attestation: built by `base/base-anvil`'s release workflow, from that tag and that commit. A binary from any other tag fails.
 - **No remote installer:** the upstream `curl | bash` installer is never run.
 - **Isolated:** binaries go into their own directory. Stock `forge`, `cast` and `anvil` are untouched.
-- **Re-checkable:** `install.sh` writes `SHA256SUMS` next to the binaries it verified, so a consumer such as the fork-proof harness checks the files before it runs them (`sha256sum -c SHA256SUMS`).
+- **Re-checkable:** `install.sh` writes `SHA256SUMS` next to the binaries it verified, so you can re-check an install by hand (`sha256sum -c SHA256SUMS`). The fork-proof harness does not trust that file, which sits in a writable directory: it hashes `anvil` in process (no `sha256sum` on `PATH` is asked) and compares it with digests compiled into `crates/hpm-fork-proofs/src/pins.rs`.
 
 ## Use
 
@@ -52,10 +52,26 @@ Run on 2026-11-30 against Base mainnet around block 64.05 M.
 
 - **Replay runs in-process.** It uses `cast run`, which shares the node's EVM and precompile code but is not the anvil node itself. State changes through the node are covered by the end-to-end check only.
 - **Older Foundry base.** The build is Foundry `1.6.0`, older than stock `1.10`. Use it only for Base forks that touch precompiles; keep stock anvil elsewhere.
-- **Re-pin on every Base upgrade.** When Base schedules a new upgrade, bump the version, commit and checksums in `install.sh` and the `base-std` tag in `verify.sh`, then re-run `verify.sh`.
+- **Re-pin on every Base upgrade.** When Base schedules a new upgrade, bump the version, commit and checksums in `install.sh` and the `base-std` tag in `verify.sh`, then re-run `verify.sh`. Then derive the new `anvil` SHA-256 of every platform from the archives the script pins and update `BASE_ANVIL_BUILD` in `crates/hpm-fork-proofs/src/pins.rs`; a unit test fails until its archive digests match the script.
 - **Public endpoints rate-limit and differ.** One refuses older state, one caps log ranges at 50 blocks, one rejects batches. `BASE_RPC_URL` defaults to `https://mainnet.base.org`; point it at your own RPC where possible. Replay's 1,500-block `eth_getLogs` scan needs a log-capable archive RPC, which `mainnet.base.org` is not, so `BASE_LOGS_RPC_URL` has no default: `verify.sh replay` refuses to run without it, and `verify.sh` with no argument leaves replay out. Replay is therefore not a gate.
 - **The in-process simulator lagged one upgrade.** `hpm-sim` already executed these precompiles: it linked `base-common-precompiles` through `base-common-evm` 1.4.2. What it lacked was the Denim schedule: its Base pin (`5034ef8`, `revm 42`) knew no Denim, so it simulated blocks since 2026-11-05 under the Cobalt rules. The bump to `revm 43.0.3` and `base/base@990694f`, the commit this build's precompiles come from, fixed that (design D4). `xtask check-base-rev` keeps the two pins on one commit, and the daily `base-upgrade-watch` reports a Base upgrade the pin does not schedule.
-- **The fork-proof harness is not wired.** It launches `anvil` by name (`crates/hpm-fork-proofs/src/harness.rs:273`). It needs a binary override and `--base` for Base forks that touch these tokens.
+- **The fork-proof harness runs base-anvil on pinned Base forks only.** `crates/hpm-fork-proofs` finds the build as `verify.sh` does (`BASE_ANVIL_BIN_DIR`, else `${BASE_ANVIL_HOME:-~/.local/share/hpm/base-anvil}/v1.5.1`), copies its `anvil` into a private read-only run directory, checks the copy's SHA-256 (computed in process, through the open file) against the digest compiled in for the platform and then its reported version and commit, and runs the node from that same open file with `--base denim --optimism`, in an environment cleared down to `HOME`, `TMPDIR`, `RUST_LOG`, the proxy variables and `SSL_CERT_FILE`/`SSL_CERT_DIR`.
+- **Each spawn copies 38 MB into `TMPDIR`.** The copy lives in `$TMPDIR/hpm-fork-proofs-<uid>/hpm-anvil-<pid>-<random>/anvil`, read-only like its directory, and is removed when the node stops.
+  - The private root `hpm-fork-proofs-<uid>` is created with mode 0700. A root that is not a directory of this user with exactly mode 0700 is refused, never repaired, so no other user can list, replace or add anything in it.
+  - The copy is opened once; the harness hashes that open file and runs the node from it (on Linux through `/proc/<pid>/fd/<n>`; elsewhere the copy's path must still name the hashed file and hash to the pin right before the spawn).
+  - Each run directory holds a `lock` file that its process keeps locked (`flock`) while the copy exists. A test process killed before it removed its copy (a nextest timeout, Ctrl-C) leaves the directory behind with the lock released. The next qualification by the same user removes that directory's `anvil` and `lock`, one file at a time, and then the directory if it is empty. Nothing outside the private root is touched, and run directories of the older forms (`$TMPDIR/hpm-anvil-*`) are not swept.
+  - To remove left copies by hand on Linux (util-linux `flock`), with the same rule and safe while proofs run:
+
+    ```bash
+    root="${TMPDIR:-/tmp}/hpm-fork-proofs-$(id -u)"
+    for dir in "$root"/hpm-anvil-*/; do
+      [ -f "$dir/lock" ] && flock -n "$dir/lock" \
+        sh -c 'chmod u+w "$1" && rm -f "$1/anvil" "$1/lock" && rmdir "$1"' sh "$dir"
+    done
+    ```
+
+  - A binary swapped into the install directory later is never run. Another process of the same user can still change a copy it reaches (chmod it and write in place); the harness does not defend against such a process, which could as well edit the harness itself.
+  - A Base-aware node needs a fork pinned to a block; the legacy unpinned live proofs stay on stock anvil.
 
 ## Files
 

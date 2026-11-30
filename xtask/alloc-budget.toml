@@ -21,7 +21,7 @@ hpm-domain       = { max_clones = 1 }
 hpm-exec         = { max_clones = 16 }  # 6 + 10: executable gate, per-executable submit, keystores (PR-24)
 hpm-execution-ir = { max_clones = 15 }  # 5 + 10: the `model` module tree and the guard artifact (PR-06, PR-13)
 hpm-flow         = { max_clones = 53 }  # 28 + 25: typed diff, intents, arena and rounds (PR-21, PR-22)
-hpm-fork-proofs  = { max_clones = 0 }
+hpm-fork-proofs  = { max_clones = 1 }  # Gateway retains the request ID if the detached send fails.
 hpm-hcl          = { max_clones = 76 }  # 46 + 30: grammar v2, provider library, recipe IR, sessions (PR-14 to PR-18)
 hpm-indexer      = { max_clones = 20 }
 hpm-kernel       = { max_clones = 0 }

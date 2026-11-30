@@ -475,12 +475,25 @@
     },
     {
       "key_enums": [
-        "ForkProofError"
+        "AccountRefusal",
+        "AnvilNode",
+        "BaseUpgradeName",
+        "BinaryRefusal",
+        "ClockRefusal",
+        "ForkProofError",
+        "ForkScenario",
+        "ForkSource",
+        "GateDirection",
+        "GateExpectation"
       ],
       "key_functions": [
+        "admit_account",
+        "base_anvil_bin_dir",
+        "base_fork_url",
         "build_authorised_proof_mandate",
         "build_erc4626_vault_initcode",
         "decode_hex_bytecode",
+        "launch_args",
         "load_guard_creation_bytecode",
         "run_live_rpc_fork_proof",
         "runtime_codehash_from_hex",
@@ -489,17 +502,25 @@
       ],
       "key_structs": [
         "AnvilLaunchConfig",
+        "BlockReads",
+        "BlockStamp",
+        "CallProbe",
+        "ChainClock",
+        "ChainTime",
+        "ClockAdvance",
         "DeployedProofSuite",
         "EphemeralAnvilHarness",
-        "LiveForkProofReport"
+        "GateEvidence",
+        "GateMismatch",
+        "GateReading"
       ],
       "name": "hpm-fork-proofs",
       "public_api_counts": {
-        "consts": 11,
-        "enums": 1,
-        "functions": 8,
-        "structs": 4,
-        "traits": 0,
+        "consts": 19,
+        "enums": 20,
+        "functions": 12,
+        "structs": 23,
+        "traits": 1,
         "type_aliases": 0
       },
       "rustdoc_path": null,
@@ -962,6 +983,7 @@
         "ErpcEndpointPolicy",
         "MulticallFailurePolicy",
         "PathValidationMode",
+        "PinnedCallOutcome",
         "RpcError"
       ],
       "key_functions": [
@@ -985,7 +1007,7 @@
       "name": "hpm-rpc",
       "public_api_counts": {
         "consts": 6,
-        "enums": 4,
+        "enums": 5,
         "functions": 7,
         "structs": 7,
         "traits": 0,
@@ -1115,6 +1137,6 @@
       ]
     }
   ],
-  "first_party_pub_traits": 0,
+  "first_party_pub_traits": 1,
   "schema_version": "1.0.0"
 }

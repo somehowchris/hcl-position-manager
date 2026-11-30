@@ -26,4 +26,4 @@ pub use multicall::{
     MulticallFailurePolicy, MulticallRequest, MulticallResult, decode_aggregate3_output,
     encode_aggregate3_call, partition_multicall_batches,
 };
-pub use types::{RpcError, SnapshotHeader};
+pub use types::{PinnedCallOutcome, RpcError, SnapshotHeader};
