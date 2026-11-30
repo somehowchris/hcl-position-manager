@@ -46,6 +46,7 @@ pub use cow::{
     CowNettingOutcome, NetExternalTrade, VerifiedTokenNetting, allocate_proceeds_to_demands,
     net_same_token_flows, run_cow_netting,
 };
+pub use cow::{FlowOnlyResiduals, allocate_trade_proceeds, flow_only_residuals};
 pub use error::RoutingError;
 pub use gas::BudgetGate;
 pub use gas::{
@@ -82,3 +83,4 @@ pub use types::{
     compute_external_calldata_hash, default_protocol_id,
 };
 pub use types::{MonotonicClock, SolveBudget, SolveClock};
+pub use types::{RoutedTrade, RoutingResultV2, SwapDemandKind, TradeOutcome};

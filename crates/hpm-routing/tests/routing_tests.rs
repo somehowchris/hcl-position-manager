@@ -21,15 +21,17 @@ use hpm_routing::num::{f64_fraction_to_weight, f64_to_u128_floor, u64_to_f64};
 use hpm_routing::{
     CandidatePath, ConvexBackendUsed, ConvexRouter, EMPTY_CALLDATA_KECCAK256,
     ExternalQuoteSubmission, NettingMode, PathFamilies, PathHop, PoolStateOverlay, ProtocolMask,
-    RevmVerificationState, RoutePlan, RouteRequest, RoutingError, RoutingScratchpad, SolveBudget,
-    SolveClock, SwapDirection, SwapRouter, TokenDemand, aerov2_swap_exact_in,
-    balancer_swap_exact_in, clmm_sqrt_ratio_at_tick, clmm_swap_exact_in,
-    compute_external_calldata_hash, convert_wei_fee_to_token_units_ceil, curve_ng_swap_exact_in,
-    erc4626_swap_exact_in, extract_candidate_subgraph, filter_eligible_pools, net_same_token_flows,
-    pendle_swap_exact_in, quantize_split_amounts_u256, replay_split_sequential,
-    rerank_candidates_with_revm, signed_bps_delta, solve_clarabel_conic, solve_dual_decomposition,
-    univ2_swap_exact_in, validate_external_quote_submission_parity,
+    RevmVerificationState, RoutePlan, RouteRequest, RoutedTrade, RoutingError, RoutingResultV2,
+    RoutingScratchpad, SolveBudget, SolveClock, SwapDemandKind, SwapDirection, SwapRouter,
+    TokenDemand, TradeOutcome, aerov2_swap_exact_in, balancer_swap_exact_in,
+    clmm_sqrt_ratio_at_tick, clmm_swap_exact_in, compute_external_calldata_hash,
+    convert_wei_fee_to_token_units_ceil, curve_ng_swap_exact_in, erc4626_swap_exact_in,
+    extract_candidate_subgraph, filter_eligible_pools, net_same_token_flows, pendle_swap_exact_in,
+    quantize_split_amounts_u256, replay_split_sequential, rerank_candidates_with_revm,
+    signed_bps_delta, solve_clarabel_conic, solve_dual_decomposition, univ2_swap_exact_in,
+    validate_external_quote_submission_parity,
 };
+use proptest::collection::vec as prop_vec;
 use proptest::prelude::{ProptestConfig, proptest};
 use smallvec::SmallVec;
 
@@ -158,6 +160,7 @@ fn stage0_cow_netting_eliminates_amm_fees_and_enforces_fc06_isolation() {
             token_out: usdc,
             amount_in: U256::from(10 * WAD),
             min_amount_out: U256::from(28_000u64 * 1_000_000),
+            kind: SwapDemandKind::SpendBucket,
             custody_domain: domain,
             checkpoint: chk,
         },
@@ -170,6 +173,7 @@ fn stage0_cow_netting_eliminates_amm_fees_and_enforces_fc06_isolation() {
         token_out: weth,
         amount_in: U256::from(15_000u64 * 1_000_000),
         min_amount_out: U256::from(4 * WAD),
+        kind: SwapDemandKind::SpendBucket,
         custody_domain: domain,
         checkpoint: chk,
     });
@@ -1644,6 +1648,7 @@ fn stage0_cow_aerov2_stable_imbalanced_uses_marginal_rate_not_reserve_ratio() {
             amount_in: U256::from(1_000u128 * WAD),
             // Require >= 0.25 token1 per token0 (would REJECT bogus 0.111 r1/r0 clearing rate!)
             min_amount_out: U256::from(250u128 * WAD),
+            kind: SwapDemandKind::SpendBucket,
             custody_domain: domain,
             checkpoint: CheckpointAttestation::NotSensitive,
         },
@@ -1654,6 +1659,7 @@ fn stage0_cow_aerov2_stable_imbalanced_uses_marginal_rate_not_reserve_ratio() {
             amount_in: U256::from(500u128 * WAD),
             // Require >= 2.5 token0 per token1 (would REJECT naive 1.0 price-hint fallback!)
             min_amount_out: U256::from(1_250u128 * WAD),
+            kind: SwapDemandKind::SpendBucket,
             custody_domain: domain,
             checkpoint: CheckpointAttestation::NotSensitive,
         },
@@ -2562,6 +2568,251 @@ fn budget_zero_iteration_caps_keep_the_single_path_incumbents() {
     );
 }
 
+/// Desired-state request over `demands`: flow-only netting and the deterministic budget.
+fn v2_request(block: BlockRef, base: AssetId, demands: &[TokenDemand]) -> Option<RouteRequest> {
+    let (first, rest) = demands.split_first()?;
+    let mut request = RouteRequest::single_swap(block, first.clone(), base, 1_000_000);
+    request.demands.extend(rest.iter().cloned());
+    request.netting = NettingMode::FlowOnly;
+    request.budget = SolveBudget::DETERMINISTIC;
+    Some(request)
+}
+
+/// Five 18-decimal tokens: 0 to 3 are linked by constant-product pools of two kinds, 4 has none.
+fn v2_network() -> Option<(PoolSnapshot, BlockRef, [AssetId; 5])> {
+    let pools = [
+        cp_pool(PoolKindTag::UniV2, 0, 1, 1_000_000 * WAD, 1_000_000 * WAD),
+        cp_pool(PoolKindTag::AeroV2, 0, 1, 500_000 * WAD, 500_000 * WAD),
+        cp_pool(PoolKindTag::UniV2, 1, 2, 800_000 * WAD, 800_000 * WAD),
+        cp_pool(PoolKindTag::AeroV2, 0, 2, 300_000 * WAD, 300_000 * WAD),
+        cp_pool(PoolKindTag::UniV2, 2, 3, 400_000 * WAD, 400_000 * WAD),
+    ];
+    build_cp_snapshot([18; 5], &pools)
+}
+
+fn total(values: impl Iterator<Item = U256>) -> U256 {
+    values.fold(U256::ZERO, |acc, value| acc + value)
+}
+
+/// The first per-trade conservation law a `route_v2` result breaks, if any, including that its
+/// outcomes partition the request's demands.
+fn v2_conservation_breach(demands: &[TokenDemand], result: &RoutingResultV2) -> Option<String> {
+    let mut seen = vec![0u8; demands.len()];
+    for outcome in &result.trades {
+        let indices: Vec<usize> = match outcome {
+            TradeOutcome::Routed(trade) => {
+                if let Some(breach) = routed_trade_breach(demands, trade) {
+                    return Some(breach);
+                }
+                trade.allocations.iter().map(|a| a.demand_index).collect()
+            }
+            TradeOutcome::Unroutable { contributors, .. } => {
+                contributors.iter().map(|&i| usize::from(i)).collect()
+            }
+        };
+        for idx in indices {
+            *seen.get_mut(idx)? += 1;
+        }
+    }
+    (!seen.iter().all(|&count| count == 1))
+        .then(|| format!("demands must appear in exactly one outcome: {seen:?}"))
+}
+
+fn routed_trade_breach(demands: &[TokenDemand], trade: &RoutedTrade) -> Option<String> {
+    let allocs = &trade.allocations;
+    if total(allocs.iter().map(|a| a.external_routed_in)) != trade.amount_in {
+        return Some(format!("input attribution is not exact: {trade:?}"));
+    }
+    if total(allocs.iter().map(|a| a.allocated_amount_out)) != trade.amount_out {
+        return Some(format!("output attribution is not exact: {trade:?}"));
+    }
+    if total(allocs.iter().map(|a| a.enforceable_min_amount_out)) > trade.min_amount_out
+        || trade.min_amount_out > trade.amount_out
+    {
+        return Some(format!(
+            "floors exceed the enforced floor or output: {trade:?}"
+        ));
+    }
+    for alloc in allocs {
+        let demand = demands.get(alloc.demand_index)?;
+        let bucket_short =
+            demand.kind == SwapDemandKind::SpendBucket && alloc.total_amount_in != demand.amount_in;
+        if !alloc.cow_netted_in.is_zero()
+            || (alloc.token_in, alloc.token_out) != (demand.token_in, demand.token_out)
+            || bucket_short
+        {
+            return Some(format!("allocation does not match its demand: {alloc:?}"));
+        }
+    }
+    legs_breach(trade)
+}
+
+/// The legs must be consecutive split paths that chain token and amount from hop to hop, start in
+/// `token_in`, end in `token_out` and add up to the trade's input, output and floor.
+fn legs_breach(trade: &RoutedTrade) -> Option<String> {
+    let mut spent = U256::ZERO;
+    let mut received = U256::ZERO;
+    let mut enforced = U256::ZERO;
+    let mut legs = trade.legs.iter().peekable();
+    while let Some(first) = legs.next() {
+        if first.token_in != trade.token_in {
+            return Some(format!("a split starts outside token_in: {first:?}"));
+        }
+        spent += first.amount_in;
+        let mut hop = first;
+        while let Some(next) = legs.next_if(|next| next.split_index == hop.split_index) {
+            if next.token_in != hop.token_out || next.amount_in != hop.expected_amount_out {
+                return Some(format!("hops do not chain: {hop:?} -> {next:?}"));
+            }
+            hop = next;
+        }
+        if hop.token_out != trade.token_out {
+            return Some(format!("a split ends outside token_out: {hop:?}"));
+        }
+        received += hop.expected_amount_out;
+        enforced += hop.min_amount_out;
+    }
+    let sums = (spent, received, enforced);
+    (sums != (trade.amount_in, trade.amount_out, trade.min_amount_out) || trade.legs.is_empty())
+        .then(|| format!("legs {sums:?} do not add up to the trade: {trade:?}"))
+}
+
+/// Comparable view of a `route_v2` result with wall-clock timings removed.
+fn v2_fingerprint(result: &RoutingResultV2) -> Vec<String> {
+    result
+        .trades
+        .iter()
+        .map(|outcome| match outcome {
+            TradeOutcome::Routed(trade) => {
+                let mut trade = trade.clone();
+                trade.telemetry = trade.telemetry.without_timings();
+                format!("{trade:?}")
+            }
+            TradeOutcome::Unroutable {
+                contributors,
+                reason,
+            } => format!("unroutable {contributors:?}: {reason}"),
+        })
+        .collect()
+}
+
+#[test]
+fn route_v2_trade_without_a_path_is_unroutable_and_the_rest_still_routes() {
+    let (snap, block, [a, b, c, d, isolated]) = v2_network().expect("network");
+    let absent = AssetId::erc20(Chain::Base, synth_addr(0xEE));
+    let bucket = |token_in, token_out, whole: u128| {
+        TokenDemand::simple(token_in, token_out, U256::from(whole * WAD), U256::ZERO)
+    };
+    let demands = [
+        bucket(a, b, 10),
+        bucket(a, isolated, 5),
+        bucket(a, b, 7),
+        bucket(absent, b, 3),
+        bucket(a, c, 4),
+        bucket(c, d, 2),
+    ];
+    let request = v2_request(block, a, &demands).expect("request");
+    let result = ConvexRouter::new()
+        .route_v2(&snap, &request)
+        .expect("one bad bucket does not fail the request");
+    assert_eq!(result.snapshot_block_hash, block.hash);
+    assert_eq!(v2_conservation_breach(&demands, &result), None);
+
+    let shape: Vec<(Vec<usize>, bool)> = result
+        .trades
+        .iter()
+        .map(|outcome| match outcome {
+            TradeOutcome::Routed(trade) => (
+                trade.allocations.iter().map(|x| x.demand_index).collect(),
+                true,
+            ),
+            TradeOutcome::Unroutable { contributors, .. } => (
+                contributors.iter().map(|&i| usize::from(i)).collect(),
+                false,
+            ),
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            (vec![0, 2], true), // a -> b: the two buckets merge
+            (vec![4], true),    // a -> c
+            (vec![1], false),   // a -> isolated: no pool touches the token
+            (vec![5], true),    // c -> d
+            (vec![3], false),   // the input token is absent from the snapshot
+        ],
+        "trades in snapshot-token order, absent tokens last"
+    );
+    for outcome in &result.trades {
+        if let TradeOutcome::Unroutable { reason, .. } = outcome {
+            assert!(matches!(reason, RoutingError::Infeasible(_)), "{reason}");
+            assert_eq!(reason.diag_code(), DiagCode::E6010);
+            assert!(reason.is_trade_local());
+        }
+    }
+}
+
+#[test]
+fn route_v2_requires_flow_only_netting() {
+    let (snap, block, [a, b, ..]) = v2_network().expect("network");
+    let mut request = v2_request(
+        block,
+        a,
+        &[TokenDemand::simple(a, b, U256::from(WAD), U256::ZERO)],
+    )
+    .expect("request");
+    request.netting = NettingMode::RouterCow;
+    let err = ConvexRouter::new()
+        .route_v2(&snap, &request)
+        .expect_err("route_v2 never nets in the router");
+    assert!(matches!(err, RoutingError::InvalidRequest(_)), "{err}");
+    assert_eq!(err.diag_code(), DiagCode::E3020);
+    assert!(!err.is_trade_local());
+
+    // A pin mismatch fails the whole request, not one trade.
+    request.netting = NettingMode::FlowOnly;
+    request.snapshot_block.hash = B256::repeat_byte(0x01);
+    let err = ConvexRouter::new()
+        .route_v2(&snap, &request)
+        .expect_err("pin mismatch");
+    assert_eq!(err.diag_code(), DiagCode::E3020);
+}
+
+#[test]
+fn route_v1_refuses_exact_output_demands() {
+    let (snap, block, [a, b, ..]) = v2_network().expect("network");
+    let request = RouteRequest::single_swap(
+        block,
+        TokenDemand::cover_deficit(a, b, U256::from(10 * WAD), U256::from(WAD), U256::ZERO),
+        a,
+        1_000_000,
+    );
+    let err = ConvexRouter::new()
+        .route(&snap, &request)
+        .expect_err("exact output is a route_v2 feature");
+    assert!(matches!(err, RoutingError::InvalidRequest(_)), "{err}");
+}
+
+#[test]
+fn budget_route_v2_outcomes_are_identical_under_a_throttled_clock() {
+    let (snap, block, [a, b, c, d, isolated]) = v2_network().expect("network");
+    let demands = [
+        TokenDemand::simple(a, b, U256::from(40_000 * WAD), U256::ZERO),
+        TokenDemand::simple(a, d, U256::from(9_000 * WAD), U256::ZERO),
+        TokenDemand::simple(b, c, U256::from(12_000 * WAD), U256::ZERO),
+        TokenDemand::simple(c, isolated, U256::from(WAD), U256::ZERO),
+    ];
+    let request = v2_request(block, a, &demands).expect("request");
+    let fast = ConvexRouter::new()
+        .route_v2(&snap, &request)
+        .expect("fast clock");
+    let slow = ConvexRouter::with_clock(ThrottledClock::new(1_000_000))
+        .route_v2(&snap, &request)
+        .expect("1 s per clock read");
+    assert_eq!(v2_conservation_breach(&demands, &fast), None);
+    assert_eq!(v2_fingerprint(&fast), v2_fingerprint(&slow));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 256, failure_persistence: None, ..ProptestConfig::default() })]
 
@@ -2631,5 +2882,29 @@ proptest! {
         let frac = f64::from(frac_bps) / 10_000.0;
         let w = f64_fraction_to_weight(frac, 1_000_000);
         assert!(w <= 1_000_000, "quantized weight must stay within [0, scale]");
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, failure_persistence: None, ..ProptestConfig::default() })]
+
+    #[test]
+    fn prop_route_v2_conserves_every_trade(
+        picks in prop_vec((0usize..5, 1usize..5, 1u64..20_000u64), 1..7),
+    ) {
+        let (snap, block, tokens) = v2_network().expect("network");
+        let token = |idx: usize| tokens.get(idx % tokens.len()).copied().expect("token");
+        let demands: Vec<TokenDemand> = picks
+            .iter()
+            .map(|&(from, step, whole)| {
+                let amount_in = U256::from(whole) * U256::from(WAD);
+                TokenDemand::simple(token(from), token(from + step), amount_in, U256::ZERO)
+            })
+            .collect();
+        let request = v2_request(block, token(0), &demands).expect("request");
+        let result = ConvexRouter::new()
+            .route_v2(&snap, &request)
+            .expect("trade faults never fail the request");
+        assert_eq!(v2_conservation_breach(&demands, &result), None);
     }
 }

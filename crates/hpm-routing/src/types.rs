@@ -11,6 +11,7 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
+use crate::error::RoutingError;
 use crate::subgraph::PathFamilies;
 
 /// Canonical BLAKE3 domain separator for `hpm-sim`'s sealed external quote REVM receipt.
@@ -223,6 +224,23 @@ impl SolveClock for MonotonicClock {
     }
 }
 
+/// What a [`TokenDemand`] asks of the router (design §5.5).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed swap demand taxonomy: exact input or exact output"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SwapDemandKind {
+    /// Exact input: spend all of `amount_in` and receive what the route yields.
+    SpendBucket,
+    /// Exact output: receive at least `amount_out` of `token_out` while spending as little of
+    /// `token_in` as possible, never more than the demand's `amount_in` (the spend ceiling).
+    CoverDeficit {
+        /// Required output in smallest units of `token_out`.
+        amount_out: U256,
+    },
+}
+
 /// Individual position swap demand entering Stage 0 `CoW` netting and multi-hop routing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenDemand {
@@ -232,10 +250,14 @@ pub struct TokenDemand {
     pub token_in: AssetId,
     /// Desired output asset (native token units).
     pub token_out: AssetId,
-    /// Exact gross input quantity in smallest units of `token_in`.
+    /// Exact gross input quantity in smallest units of `token_in`; the spend ceiling of a
+    /// [`SwapDemandKind::CoverDeficit`] demand.
     pub amount_in: U256,
-    /// Per-position guaranteed minimum output in smallest units of `token_out` (`FC-06`).
+    /// Per-position guaranteed minimum output in smallest units of `token_out` (`FC-06`); for a
+    /// desired-state demand, the reference-price floor.
     pub min_amount_out: U256,
+    /// Exact input or exact output.
+    pub kind: SwapDemandKind,
     /// Non-zero 32-byte custody & entitlement domain commitment (required for Stage-0 `CoW` netting).
     pub custody_domain: [u8; 32],
     /// Verified reward-checkpoint attestation (`FC-06`); `Unpreserved` blocks `CoW` netting fail-closed.
@@ -257,6 +279,29 @@ impl TokenDemand {
             token_out,
             amount_in,
             min_amount_out,
+            kind: SwapDemandKind::SpendBucket,
+            custody_domain: [0u8; 32],
+            checkpoint: CheckpointAttestation::NotSensitive,
+        }
+    }
+
+    /// Exact-output demand: receive `amount_out` of `token_out`, spending at most
+    /// `max_amount_in` of `token_in`, with `min_amount_out` as the output floor.
+    #[must_use]
+    pub const fn cover_deficit(
+        token_in: AssetId,
+        token_out: AssetId,
+        max_amount_in: U256,
+        amount_out: U256,
+        min_amount_out: U256,
+    ) -> Self {
+        Self {
+            position_id: None,
+            token_in,
+            token_out,
+            amount_in: max_amount_in,
+            min_amount_out,
+            kind: SwapDemandKind::CoverDeficit { amount_out },
             custody_domain: [0u8; 32],
             checkpoint: CheckpointAttestation::NotSensitive,
         }
@@ -537,6 +582,69 @@ pub struct RoutePlan {
     pub price_impact_bps: u32,
     /// Per-stage solver telemetry.
     pub telemetry: SolverTelemetry,
+}
+
+/// One residual trade routed by [`crate::ConvexRouter::route_v2`] (design §5.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutedTrade {
+    /// Exact input or exact output, as the contributing demands asked.
+    pub kind: SwapDemandKind,
+    /// Input asset.
+    pub token_in: AssetId,
+    /// Output asset.
+    pub token_out: AssetId,
+    /// Exact input the legs spend.
+    pub amount_in: U256,
+    /// Exact Stage-4 replay output of the legs.
+    pub amount_out: U256,
+    /// Sum of the terminal leg floors: the output the legs enforce on chain.
+    pub min_amount_out: U256,
+    /// Concrete legs in exact sequential execution order.
+    pub legs: Vec<SwapLeg>,
+    /// Per-contributor attribution of input, output and floor (no `CoW` part).
+    pub allocations: Vec<PositionAllocation>,
+    /// Discontinuous execution gas units of the legs (`base + sum(pool_gas + tick_gas)`).
+    pub expected_gas_units: u64,
+    /// Gas + L1 DA cost in `RouteRequest::base_currency` smallest units.
+    pub gas_cost_base: U256,
+    /// Gas + L1 DA cost in `token_out` smallest units.
+    pub gas_cost_out_token: U256,
+    /// Realized price impact versus the best single-pool spot rate, in basis points.
+    pub price_impact_bps: u32,
+    /// Solver telemetry of this trade (`total_solve_us` counts from the request's start).
+    pub telemetry: SolverTelemetry,
+}
+
+/// Outcome of one residual trade (design §5.5): routed, or carried over with its reason.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed per-trade outcome: routed or unroutable"
+)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one outcome per residual trade in a short Vec; boxing would add an allocation per routed trade"
+)]
+#[derive(Debug)]
+pub enum TradeOutcome {
+    /// The trade routes; its legs and per-contributor attribution follow.
+    Routed(RoutedTrade),
+    /// No admissible route: the contributing demands carry over to a later plan.
+    Unroutable {
+        /// Indices of the contributing demands in `RouteRequest::demands`.
+        contributors: SmallVec<[u16; 4]>,
+        /// Why the trade does not route.
+        reason: RoutingError,
+    },
+}
+
+/// Result of [`crate::ConvexRouter::route_v2`]: one outcome per residual trade (design §5.5).
+#[derive(Debug)]
+pub struct RoutingResultV2 {
+    /// Routed trades in `(token_in, token_out)` snapshot-token order, then demands whose tokens
+    /// the snapshot lacks, in demand order.
+    pub trades: Vec<TradeOutcome>,
+    /// Pinned snapshot block hash every routed leg was solved at.
+    pub snapshot_block_hash: B256,
 }
 
 /// Mandatory local REVM verification status for Stage-5 finalist ranking (`SPEC-06 §5.5`).

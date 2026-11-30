@@ -16,7 +16,9 @@ use smallvec::SmallVec;
 
 use crate::error::RoutingError;
 use crate::num::{pow10_u256, u256_mul_div_floor};
-use crate::types::{CowNettingRecord, NettingMode, PositionAllocation, TokenDemand};
+use crate::types::{
+    CowNettingRecord, NettingMode, PositionAllocation, SwapDemandKind, TokenDemand,
+};
 
 /// Aggregated residual external trade sent to Stages 1–4 after Stage-0 `CoW` netting.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,10 +31,13 @@ pub struct NetExternalTrade {
     pub token_in: AssetId,
     /// Typed output asset.
     pub token_out: AssetId,
-    /// Total residual external input quantity in native token units.
+    /// Total residual external input quantity in native token units (the spend ceiling of an
+    /// exact-output trade).
     pub amount_in: U256,
     /// Contributing demand indices and their exact external input shares.
     pub contributors: SmallVec<[(usize, U256); 8]>,
+    /// Exact input (merged spend buckets of one pair) or exact output (one demand, never merged).
+    pub kind: SwapDemandKind,
 }
 
 /// Complete Stage-0 output: verified `CoW` matches + aggregated net external trades.
@@ -46,6 +51,16 @@ pub struct CowNettingOutcome {
     pub cow_received_out: Vec<U256>,
     /// Aggregated residual external trades (`sum` of net external flow vector `Psi`).
     pub external_trades: Vec<NetExternalTrade>,
+}
+
+/// Residual trades of a flow-only request, as [`crate::ConvexRouter::route_v2`] routes them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowOnlyResiduals {
+    /// Residual trades in `(token_in_id, token_out_id)` order: the spend buckets of one pair are
+    /// merged into one trade, each exact-output demand is a trade of its own.
+    pub trades: Vec<NetExternalTrade>,
+    /// Demands whose input or output token the snapshot lacks, in demand order.
+    pub absent: SmallVec<[usize; 4]>,
 }
 
 /// Result of direct single-token opposing supply/demand netting verified by `hpm-kernel`.
@@ -175,25 +190,16 @@ pub fn run_cow_netting(
     }
 
     let n = demands.len();
-    let mut token_pairs: Vec<(TokenId, TokenId)> = Vec::with_capacity(n);
+    let mut token_pairs: Vec<Option<(TokenId, TokenId)>> = Vec::with_capacity(n);
     let mut remaining_in: Vec<U256> = Vec::with_capacity(n);
     let mut cow_netted_in: Vec<U256> = vec![U256::ZERO; n];
     let mut cow_received_out: Vec<U256> = vec![U256::ZERO; n];
 
     for demand in demands {
-        if demand.token_in == demand.token_out {
-            return Err(RoutingError::InvalidRequest(
-                "demand token_in must differ from token_out",
-            ));
-        }
-        if demand.amount_in.is_zero() {
-            return Err(RoutingError::InvalidRequest(
-                "demand amount_in must be non-zero",
-            ));
-        }
+        validate_demand(demand)?;
         let tid_in = resolve_asset_token_id(snapshot, demand.token_in)?;
         let tid_out = resolve_asset_token_id(snapshot, demand.token_out)?;
-        token_pairs.push((tid_in, tid_out));
+        token_pairs.push(Some((tid_in, tid_out)));
         remaining_in.push(demand.amount_in);
     }
 
@@ -221,10 +227,60 @@ pub fn run_cow_netting(
     })
 }
 
+/// Residual trades of a flow-only request (design §5.5): no Stage-0 matching, spend buckets of
+/// one pair merged, and demands whose tokens the snapshot lacks reported instead of failing.
+///
+/// # Errors
+///
+/// Returns [`RoutingError::InvalidRequest`] on a malformed demand (empty list, identical tokens,
+/// zero input or zero exact output), or [`RoutingError::MathOverflow`] on arithmetic overflow.
+pub fn flow_only_residuals(
+    snapshot: &PoolSnapshot,
+    demands: &[TokenDemand],
+) -> Result<FlowOnlyResiduals, RoutingError> {
+    if demands.is_empty() {
+        return Err(RoutingError::InvalidRequest("demands list is empty"));
+    }
+    let mut token_pairs: Vec<Option<(TokenId, TokenId)>> = Vec::with_capacity(demands.len());
+    let mut absent = SmallVec::new();
+    for (idx, demand) in demands.iter().enumerate() {
+        validate_demand(demand)?;
+        let pair = resolve_asset_token_id(snapshot, demand.token_in)
+            .and_then(|tid_in| Ok((tid_in, resolve_asset_token_id(snapshot, demand.token_out)?)))
+            .ok();
+        if pair.is_none() {
+            absent.push(idx);
+        }
+        token_pairs.push(pair);
+    }
+    let remaining_in: Vec<U256> = demands.iter().map(|demand| demand.amount_in).collect();
+    let trades = aggregate_residual_trades(demands, &token_pairs, &remaining_in)?;
+    Ok(FlowOnlyResiduals { trades, absent })
+}
+
+fn validate_demand(demand: &TokenDemand) -> Result<(), RoutingError> {
+    if demand.token_in == demand.token_out {
+        return Err(RoutingError::InvalidRequest(
+            "demand token_in must differ from token_out",
+        ));
+    }
+    if demand.amount_in.is_zero() {
+        return Err(RoutingError::InvalidRequest(
+            "demand amount_in must be non-zero",
+        ));
+    }
+    match demand.kind {
+        SwapDemandKind::CoverDeficit { amount_out } if amount_out.is_zero() => Err(
+            RoutingError::InvalidRequest("exact-output demand amount_out must be non-zero"),
+        ),
+        SwapDemandKind::SpendBucket | SwapDemandKind::CoverDeficit { .. } => Ok(()),
+    }
+}
+
 fn match_opposing_demands(
     snapshot: &PoolSnapshot,
     demands: &[TokenDemand],
-    token_pairs: &[(TokenId, TokenId)],
+    token_pairs: &[Option<(TokenId, TokenId)>],
     remaining_in: &mut [U256],
     cow_netted_in: &mut [U256],
     cow_received_out: &mut [U256],
@@ -235,10 +291,13 @@ fn match_opposing_demands(
         let Some(dem_i) = demands.get(i) else {
             continue;
         };
-        let Some(&(tok_a, tok_b)) = token_pairs.get(i) else {
+        let Some(&Some((tok_a, tok_b))) = token_pairs.get(i) else {
             continue;
         };
-        if dem_i.custody_domain == [0u8; 32] || !checkpoint_is_nettable(dem_i.checkpoint) {
+        if dem_i.custody_domain == [0u8; 32]
+            || !checkpoint_is_nettable(dem_i.checkpoint)
+            || dem_i.kind != SwapDemandKind::SpendBucket
+        {
             continue;
         }
         if remaining_in.get(i).copied().unwrap_or(U256::ZERO).is_zero() {
@@ -253,13 +312,14 @@ fn match_opposing_demands(
             let Some(dem_j) = demands.get(j) else {
                 continue;
             };
-            let Some(&(j_in, j_out)) = token_pairs.get(j) else {
+            let Some(&Some((j_in, j_out))) = token_pairs.get(j) else {
                 continue;
             };
             if j_in != tok_b
                 || j_out != tok_a
                 || dem_j.custody_domain != dem_i.custody_domain
                 || !checkpoint_is_nettable(dem_j.checkpoint)
+                || dem_j.kind != SwapDemandKind::SpendBucket
             {
                 continue;
             }
@@ -386,9 +446,11 @@ fn commit_cow_match(
     Ok(())
 }
 
+/// Merges residual inputs into external trades: spend buckets of one pair share a trade, every
+/// exact-output demand gets its own, and demands without a resolved pair are left out.
 fn aggregate_residual_trades(
     demands: &[TokenDemand],
-    token_pairs: &[(TokenId, TokenId)],
+    token_pairs: &[Option<(TokenId, TokenId)>],
     remaining_in: &[U256],
 ) -> Result<Vec<NetExternalTrade>, RoutingError> {
     let mut external_trades: Vec<NetExternalTrade> = Vec::new();
@@ -397,12 +459,16 @@ fn aggregate_residual_trades(
         if rem.is_zero() {
             continue;
         }
-        let Some(&(tid_in, tid_out)) = token_pairs.get(idx) else {
+        let Some(&Some((tid_in, tid_out))) = token_pairs.get(idx) else {
             continue;
         };
-        if let Some(existing) = external_trades
-            .iter_mut()
-            .find(|t| t.token_in_id == tid_in && t.token_out_id == tid_out)
+        let merges = demand.kind == SwapDemandKind::SpendBucket;
+        if merges
+            && let Some(existing) = external_trades.iter_mut().find(|t| {
+                t.kind == SwapDemandKind::SpendBucket
+                    && t.token_in_id == tid_in
+                    && t.token_out_id == tid_out
+            })
         {
             existing.amount_in = existing
                 .amount_in
@@ -419,6 +485,7 @@ fn aggregate_residual_trades(
                 token_out: demand.token_out,
                 amount_in: rem,
                 contributors,
+                kind: demand.kind,
             });
         }
     }
@@ -521,6 +588,100 @@ pub fn allocate_proceeds_to_demands(
     }
 
     Ok(allocations)
+}
+
+/// Splits one routed residual trade among its contributors pro rata to their input.
+///
+/// Used by [`crate::ConvexRouter::route_v2`]. The shares of `amount_in` and `amount_out` are
+/// exact (the remainder goes one unit at a time in contributor order); the floor shares of
+/// `min_amount_out` round down, so no contributor is promised more than the legs enforce.
+///
+/// # Errors
+///
+/// Returns [`RoutingError::InvalidRequest`] if `min_amount_out > amount_out` or a contributor
+/// index is out of range, or [`RoutingError::MathOverflow`] on arithmetic overflow.
+pub fn allocate_trade_proceeds(
+    demands: &[TokenDemand],
+    trade: &NetExternalTrade,
+    amount_in: U256,
+    amount_out: U256,
+    min_amount_out: U256,
+) -> Result<Vec<PositionAllocation>, RoutingError> {
+    if min_amount_out > amount_out {
+        return Err(RoutingError::InvalidRequest(
+            "trade min_amount_out cannot exceed amount_out",
+        ));
+    }
+    let weights = &trade.contributors;
+    let ins = pro_rata_shares(amount_in, weights, trade.amount_in, Remainder::Repaired)?;
+    let outs = pro_rata_shares(amount_out, weights, trade.amount_in, Remainder::Repaired)?;
+    let floors = pro_rata_shares(min_amount_out, weights, trade.amount_in, Remainder::Dropped)?;
+
+    let mut allocations = Vec::with_capacity(weights.len());
+    for (((&(demand_index, _), share_in), share_out), floor) in
+        weights.iter().zip(ins).zip(outs).zip(floors)
+    {
+        let demand = demands
+            .get(demand_index)
+            .ok_or(RoutingError::InvalidRequest(
+                "trade contributor index out of range",
+            ))?;
+        allocations.push(PositionAllocation {
+            demand_index,
+            position_id: demand.position_id.clone(),
+            token_in: demand.token_in,
+            token_out: demand.token_out,
+            total_amount_in: share_in,
+            cow_netted_in: U256::ZERO,
+            external_routed_in: share_in,
+            allocated_amount_out: share_out,
+            enforceable_min_amount_out: floor,
+            min_amount_out: demand.min_amount_out,
+        });
+    }
+    Ok(allocations)
+}
+
+/// What happens to the units that floor rounding leaves over in [`pro_rata_shares`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Remainder {
+    /// Handed out one unit at a time in weight order, so the shares sum to the total.
+    Repaired,
+    /// Left unassigned (conservative floors).
+    Dropped,
+}
+
+/// Splits `total` pro rata to the weights of `contributors` (summing to `weight_sum`).
+fn pro_rata_shares(
+    total: U256,
+    contributors: &[(usize, U256)],
+    weight_sum: U256,
+    remainder: Remainder,
+) -> Result<SmallVec<[U256; 8]>, RoutingError> {
+    let mut shares: SmallVec<[U256; 8]> = SmallVec::with_capacity(contributors.len());
+    let mut assigned = U256::ZERO;
+    for &(_, weight) in contributors {
+        let share = u256_mul_div_floor(total, weight, weight_sum)?;
+        assigned = assigned
+            .checked_add(share)
+            .ok_or(RoutingError::MathOverflow)?;
+        shares.push(share);
+    }
+    if remainder == Remainder::Repaired {
+        let mut left = total
+            .checked_sub(assigned)
+            .ok_or(RoutingError::MathOverflow)?;
+        for share in &mut shares {
+            if left.is_zero() {
+                break;
+            }
+            *share = share
+                .checked_add(U256::from(1u64))
+                .ok_or(RoutingError::MathOverflow)?;
+            left = left.saturating_sub(U256::from(1u64));
+        }
+    }
+    Ok(shares)
 }
 
 fn distribute_external_trade_proceeds(
@@ -856,7 +1017,84 @@ fn direct_pool_spot_ratio(
 
 #[cfg(test)]
 mod tests {
+    use hpm_domain::Chain;
+
     use super::*;
+
+    #[test]
+    fn pro_rata_shares_repair_the_remainder_or_round_floors_down() {
+        let weights = [
+            (0, U256::from(3u64)),
+            (1, U256::from(5u64)),
+            (2, U256::from(7u64)),
+        ];
+        let sum = U256::from(15u64);
+        let total = U256::from(1_000_003u64);
+        let exact = pro_rata_shares(total, &weights, sum, Remainder::Repaired).expect("shares");
+        let floors = pro_rata_shares(total, &weights, sum, Remainder::Dropped).expect("shares");
+        let added = |shares: &[U256]| shares.iter().fold(U256::ZERO, |acc, &v| acc + v);
+        assert_eq!(added(&exact), total, "repaired shares sum to the total");
+        assert!(added(&floors) <= total, "floors never exceed the total");
+        for (repaired, floor) in exact.iter().zip(&floors) {
+            assert!(repaired >= floor && *repaired - *floor <= U256::from(1u64));
+        }
+    }
+
+    #[test]
+    fn allocate_trade_proceeds_splits_exactly_and_refuses_a_floor_above_output() {
+        let a = AssetId::erc20(Chain::Base, alloy_primitives::Address::repeat_byte(1));
+        let b = AssetId::erc20(Chain::Base, alloy_primitives::Address::repeat_byte(2));
+        let demands = [
+            TokenDemand::simple(a, b, U256::from(10u64), U256::from(1u64)),
+            TokenDemand::simple(a, b, U256::from(20u64), U256::from(2u64)),
+        ];
+        let trade = NetExternalTrade {
+            token_in_id: TokenId(0),
+            token_out_id: TokenId(1),
+            token_in: a,
+            token_out: b,
+            amount_in: U256::from(30u64),
+            contributors: [(0, U256::from(10u64)), (1, U256::from(20u64))]
+                .into_iter()
+                .collect(),
+            kind: SwapDemandKind::SpendBucket,
+        };
+        let allocs = allocate_trade_proceeds(
+            &demands,
+            &trade,
+            U256::from(30u64),
+            U256::from(100u64),
+            U256::from(98u64),
+        )
+        .expect("allocations");
+        let ins: Vec<U256> = allocs.iter().map(|x| x.external_routed_in).collect();
+        let outs: Vec<U256> = allocs.iter().map(|x| x.allocated_amount_out).collect();
+        let floors: Vec<U256> = allocs
+            .iter()
+            .map(|x| x.enforceable_min_amount_out)
+            .collect();
+        assert_eq!(ins, [U256::from(10u64), U256::from(20u64)]);
+        assert_eq!(
+            outs,
+            [U256::from(34u64), U256::from(66u64)],
+            "remainder to the first"
+        );
+        assert_eq!(
+            floors,
+            [U256::from(32u64), U256::from(65u64)],
+            "floors round down"
+        );
+
+        let err = allocate_trade_proceeds(
+            &demands,
+            &trade,
+            U256::from(30u64),
+            U256::from(10u64),
+            U256::from(11u64),
+        )
+        .expect_err("a floor above the output is malformed");
+        assert!(matches!(err, RoutingError::InvalidRequest(_)), "{err}");
+    }
 
     #[test]
     fn kernel_rewrite_u256_scaling_never_clamps_min_child_out() {
