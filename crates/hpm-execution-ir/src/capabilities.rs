@@ -107,7 +107,9 @@ pub const fn backend_capabilities(target: ExecutionTarget) -> BackendCapabilitie
 /// Returns the capabilities of a schema 2.0.0 holder (design §4.1).
 ///
 /// - An EOA sends one transaction per call: targets see it as `msg.sender` and `tx.origin`, and
-///   it can attach native value, but its calls do not commit together.
+///   it can attach native value, but its calls do not commit together. An EOA layer cannot carry
+///   contract code ([`hpm_domain::EoaCode`]; observed contract code is refused with `E1208` when
+///   the layer is built), so these flags never reach a contract.
 /// - A Safe sends one `MultiSendCallOnly` batch through its submitter: targets see the Safe as
 ///   `msg.sender` but the submitter as `tx.origin`; the batch is atomic, pays native value from
 ///   the Safe and allows no `DELEGATECALL` sub-call.
@@ -132,14 +134,14 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use alloy_primitives::{Address, B256, U256};
-    use hpm_domain::{AccountCode, EoaAccount, SafeAccount, SafePin, SafeVersion};
+    use hpm_domain::{AccountCode, EoaAccount, EoaCode, SafeAccount, SafePin, SafeVersion};
 
     use super::*;
 
     fn eoa() -> EoaAccount {
         EoaAccount {
             address: Address::repeat_byte(0x11),
-            code: AccountCode::Empty,
+            code: EoaCode::Empty,
         }
     }
 
@@ -172,6 +174,29 @@ mod tests {
         assert!(!flags.contains(BackendCapFlags::SUPPORTS_DELEGATECALL));
         assert!(!flags.contains(BackendCapFlags::RUNTIME_RETURN_WIRING));
         assert!(!flags.contains(BackendCapFlags::REQUIRES_MERKLE_PROOF));
+    }
+
+    #[test]
+    fn holder_capabilities_of_an_eoa_need_an_eoa_layer() {
+        let address = Address::repeat_byte(0x11);
+        let eoa_flags = holder_capabilities(&AccountStack::Eoa(eoa()));
+        for code in [
+            AccountCode::Empty,
+            AccountCode::Delegated7702(Address::repeat_byte(0x44)),
+        ] {
+            let layer = EoaAccount::observed(address, code).map(AccountStack::Eoa);
+            assert_eq!(
+                layer.as_ref().map(holder_capabilities),
+                Ok(eoa_flags),
+                "{code:?} is an EOA"
+            );
+        }
+        let contract = EoaAccount::observed(address, AccountCode::Contract(B256::repeat_byte(1)));
+        assert_eq!(
+            contract.map_err(|err| err.diag_code()),
+            Err(hpm_domain::DiagCode::E1208),
+            "contract code never becomes an EOA holder or submitter"
+        );
     }
 
     #[test]

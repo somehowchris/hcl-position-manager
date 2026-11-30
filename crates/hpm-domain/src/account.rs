@@ -6,6 +6,10 @@
 //! owners with each owner's code, threshold, guard, modules, fallback handler and nonce.
 //!
 //! Deserialisation is strict: unknown fields and duplicate Safe owners or modules are rejected.
+//! An EOA layer (the holder of an EOA stack, or a Safe's submitter) carries an [`EoaCode`], which
+//! has no contract variant: observed contract code at such an address is refused when the layer is
+//! built or deserialised ([`EoaAccount::observed`], `E1208`), so it never gets an EOA's caller
+//! capabilities. Safe owners keep the full [`AccountCode`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,6 +17,7 @@ use alloy_primitives::{Address, B256, U256};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::canonical::CanonicalWriter;
+use crate::diag::DiagCode;
 use crate::policy::{deserialize_unique_set, write_len};
 
 /// Code at an account address, observed at the pinned block and at every gate.
@@ -49,17 +54,105 @@ impl AccountCode {
     }
 }
 
+/// Code an externally owned account may have: none, or an EIP-7702 delegation.
+///
+/// Contract code is not representable; it is refused by [`EoaCode::try_from`] and so by
+/// deserialisation, which goes through [`AccountCode`] (same JSON, same canonical bytes).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed: the account-code classes that still sign and send transactions"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "AccountCode", into = "AccountCode")]
+pub enum EoaCode {
+    /// No code.
+    Empty,
+    /// EIP-7702 delegation designator (`0xef0100 ‖ delegate`). Accepted only when the delegate
+    /// is pinned in the contracts manifest (DD-37, `E7107`).
+    Delegated7702(Address),
+}
+
+impl EoaCode {
+    /// Writes the same tag and payload as the matching [`AccountCode`].
+    pub fn write_canonical(&self, w: &mut CanonicalWriter) {
+        AccountCode::from(*self).write_canonical(w);
+    }
+}
+
+impl From<EoaCode> for AccountCode {
+    fn from(code: EoaCode) -> Self {
+        match code {
+            EoaCode::Empty => Self::Empty,
+            EoaCode::Delegated7702(delegate) => Self::Delegated7702(delegate),
+        }
+    }
+}
+
+impl TryFrom<AccountCode> for EoaCode {
+    type Error = AccountError;
+
+    /// Classifies observed code as an EOA's.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccountError::ContractCode`] for [`AccountCode::Contract`].
+    fn try_from(code: AccountCode) -> Result<Self, AccountError> {
+        match code {
+            AccountCode::Empty => Ok(Self::Empty),
+            AccountCode::Delegated7702(delegate) => Ok(Self::Delegated7702(delegate)),
+            AccountCode::Contract(code_hash) => Err(AccountError::ContractCode { code_hash }),
+        }
+    }
+}
+
+/// Invalid account layering found while building an [`AccountStack`] layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum AccountError {
+    /// Contract code where an EOA is required: the holder of an EOA stack, or a Safe's
+    /// submitter.
+    #[error(
+        "observed contract code {code_hash} where an EOA is required (EOA holder or Safe submitter)"
+    )]
+    ContractCode {
+        /// Code hash observed at the address.
+        code_hash: B256,
+    },
+}
+
+impl AccountError {
+    /// Stable diagnostic code for this failure: `E1208` (invalid account layering).
+    #[must_use]
+    pub const fn diag_code(&self) -> DiagCode {
+        match self {
+            Self::ContractCode { .. } => DiagCode::E1208,
+        }
+    }
+}
+
 /// An externally owned account and the code observed at its address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EoaAccount {
     /// Account address.
     pub address: Address,
-    /// Observed code: [`AccountCode::Empty`], or a delegation to a manifest-pinned delegate.
-    pub code: AccountCode,
+    /// Observed code: none, or a delegation to a manifest-pinned delegate; never contract code.
+    pub code: EoaCode,
 }
 
 impl EoaAccount {
+    /// Builds an EOA layer from the code observed at `address`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccountError::ContractCode`] (`E1208`) if the address holds contract code.
+    pub fn observed(address: Address, code: AccountCode) -> Result<Self, AccountError> {
+        Ok(Self {
+            address,
+            code: EoaCode::try_from(code)?,
+        })
+    }
+
     /// Writes the address, then the account code.
     pub fn write_canonical(&self, w: &mut CanonicalWriter) {
         w.write_address(self.address);
@@ -188,7 +281,7 @@ fn deserialize_owner_pairs<'de, D: Deserializer<'de>>(
 pub struct SafeAccount {
     /// The Safe as observed at the pinned block.
     pub safe: SafePin,
-    /// EOA that submits `execTransaction`; it holds no position.
+    /// EOA that submits `execTransaction`; it holds no position and has no contract code.
     pub submitter: EoaAccount,
 }
 
@@ -310,7 +403,7 @@ mod tests {
     const OWNER_LOW: Address = address!("0x00000000000000000000000000000000000000a1");
     const OWNER_HIGH: Address = address!("0x00000000000000000000000000000000000000b2");
 
-    fn eoa_stack(code: AccountCode) -> AccountStack {
+    fn eoa_stack(code: EoaCode) -> AccountStack {
         AccountStack::Eoa(EoaAccount {
             address: HOLDER,
             code,
@@ -336,7 +429,7 @@ mod tests {
         }
     }
 
-    fn safe_stack(safe: SafePin, submitter_code: AccountCode) -> AccountStack {
+    fn safe_stack(safe: SafePin, submitter_code: EoaCode) -> AccountStack {
         AccountStack::Safe(Box::new(SafeAccount {
             safe,
             submitter: EoaAccount {
@@ -354,13 +447,13 @@ mod tests {
 
     #[test]
     fn account_layers_per_variant() {
-        let eoa = eoa_stack(AccountCode::Empty);
+        let eoa = eoa_stack(EoaCode::Empty);
         assert_eq!(eoa.holder(), HOLDER);
         assert_eq!(eoa.submitter(), HOLDER);
         assert_eq!(eoa.envelope_kind(), EnvelopeKind::SingleCall);
         assert_eq!(eoa.atomicity(), Atomicity::Sequential);
 
-        let safe = safe_stack(safe_pin(), AccountCode::Empty);
+        let safe = safe_stack(safe_pin(), EoaCode::Empty);
         assert_eq!(safe.holder(), SAFE);
         assert_eq!(safe.submitter(), SUBMITTER);
         assert_eq!(safe.envelope_kind(), EnvelopeKind::SafeMultiSend);
@@ -376,7 +469,7 @@ mod tests {
             .write_u8(1)
             .write_address(DELEGATE);
         assert_eq!(
-            digest(&eoa_stack(AccountCode::Delegated7702(DELEGATE))),
+            digest(&eoa_stack(EoaCode::Delegated7702(DELEGATE))),
             expected.finalize()
         );
 
@@ -401,13 +494,10 @@ mod tests {
             .write_address(pin.fallback_handler)
             .write_u256(U256::from(7_u64))
             .write_address(SUBMITTER)
-            .write_u8(2)
-            .write_b256(B256::repeat_byte(0xcc));
+            .write_u8(1)
+            .write_address(DELEGATE);
         assert_eq!(
-            digest(&safe_stack(
-                pin,
-                AccountCode::Contract(B256::repeat_byte(0xcc))
-            )),
+            digest(&safe_stack(pin, EoaCode::Delegated7702(DELEGATE))),
             expected.finalize()
         );
     }
@@ -415,12 +505,12 @@ mod tests {
     #[test]
     fn account_canonical_write_goldens() {
         assert_eq!(
-            digest(&eoa_stack(AccountCode::Empty)),
+            digest(&eoa_stack(EoaCode::Empty)),
             b256!("0xa1d8debe77aedee0bf39c4e67738e04baae405839137e7460533ed0b4cb9a1ef"),
             "EOA golden"
         );
         assert_eq!(
-            digest(&safe_stack(safe_pin(), AccountCode::Empty)),
+            digest(&safe_stack(safe_pin(), EoaCode::Empty)),
             b256!("0xbe5c2c0e675595865f4b2615bbb979bcbc2becd3a61ab6628af41f8b54b42a8c"),
             "Safe golden"
         );
@@ -428,6 +518,11 @@ mod tests {
 
     #[test]
     fn account_code_changes_the_canonical_bytes() {
+        let eoa_codes = [
+            EoaCode::Empty,
+            EoaCode::Delegated7702(DELEGATE),
+            EoaCode::Delegated7702(HOLDER),
+        ];
         let codes = [
             AccountCode::Empty,
             AccountCode::Delegated7702(DELEGATE),
@@ -435,8 +530,8 @@ mod tests {
             AccountCode::Contract(B256::ZERO),
             AccountCode::Contract(B256::repeat_byte(1)),
         ];
-        let eoa: Vec<B256> = codes.iter().map(|&c| digest(&eoa_stack(c))).collect();
-        let submitter: Vec<B256> = codes
+        let eoa: Vec<B256> = eoa_codes.iter().map(|&c| digest(&eoa_stack(c))).collect();
+        let submitter: Vec<B256> = eoa_codes
             .iter()
             .map(|&c| digest(&safe_stack(safe_pin(), c)))
             .collect();
@@ -445,7 +540,7 @@ mod tests {
             .map(|&c| {
                 let mut pin = safe_pin();
                 pin.owners.insert(OWNER_LOW, c);
-                digest(&safe_stack(pin, AccountCode::Empty))
+                digest(&safe_stack(pin, EoaCode::Empty))
             })
             .collect();
         for digests in [&eoa, &submitter, &owner] {
@@ -459,7 +554,7 @@ mod tests {
 
     #[test]
     fn account_safe_canonical_write_covers_every_field() {
-        let base = digest(&safe_stack(safe_pin(), AccountCode::Empty));
+        let base = digest(&safe_stack(safe_pin(), EoaCode::Empty));
         let edits: [fn(&mut SafePin); 11] = [
             |p| p.address = HOLDER,
             |p| p.singleton = HOLDER,
@@ -479,25 +574,21 @@ mod tests {
         for (i, edit) in edits.iter().enumerate() {
             let mut pin = safe_pin();
             edit(&mut pin);
-            assert_ne!(
-                digest(&safe_stack(pin, AccountCode::Empty)),
-                base,
-                "edit #{i}"
-            );
+            assert_ne!(digest(&safe_stack(pin, EoaCode::Empty)), base, "edit #{i}");
         }
         let other_submitter = AccountStack::Safe(Box::new(SafeAccount {
             safe: safe_pin(),
             submitter: EoaAccount {
                 address: HOLDER,
-                code: AccountCode::Empty,
+                code: EoaCode::Empty,
             },
         }));
         assert_ne!(digest(&other_submitter), base, "submitter address");
         assert_ne!(
-            digest(&eoa_stack(AccountCode::Empty)),
+            digest(&eoa_stack(EoaCode::Empty)),
             digest(&AccountStack::Eoa(EoaAccount {
                 address: SUBMITTER,
-                code: AccountCode::Empty,
+                code: EoaCode::Empty,
             })),
             "EOA address"
         );
@@ -506,7 +597,7 @@ mod tests {
     /// The Safe stack as JSON with `edit` applied to its `safe` object.
     fn safe_json(edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) -> String {
         let mut json =
-            serde_json::to_value(safe_stack(safe_pin(), AccountCode::Empty)).expect("serialises");
+            serde_json::to_value(safe_stack(safe_pin(), EoaCode::Empty)).expect("serialises");
         if let Some(safe) = json
             .get_mut("safe")
             .and_then(serde_json::Value::as_object_mut)
@@ -526,7 +617,7 @@ mod tests {
             );
         });
         let parsed: AccountStack = serde_json::from_str(&reversed).expect("deserialises");
-        let expected = safe_stack(safe_pin(), AccountCode::Empty);
+        let expected = safe_stack(safe_pin(), EoaCode::Empty);
         assert_eq!(parsed, expected, "owner order is not part of the value");
         assert_eq!(digest(&parsed), digest(&expected));
 
@@ -563,6 +654,60 @@ mod tests {
     }
 
     #[test]
+    fn account_eoa_layers_refuse_contract_code() {
+        let contract_code = serde_json::json!({ "contract": B256::repeat_byte(0xcc) });
+        let mut holder = serde_json::to_value(eoa_stack(EoaCode::Empty)).expect("serialises");
+        if let Some(code) = holder.get_mut("code") {
+            *code = contract_code.clone();
+        }
+        assert!(
+            serde_json::from_value::<AccountStack>(holder).is_err(),
+            "an EOA holder with contract code"
+        );
+        let mut submitter =
+            serde_json::to_value(safe_stack(safe_pin(), EoaCode::Empty)).expect("serialises");
+        if let Some(code) = submitter
+            .get_mut("submitter")
+            .and_then(|submitter| submitter.get_mut("code"))
+        {
+            *code = contract_code.clone();
+        }
+        assert!(
+            serde_json::from_value::<AccountStack>(submitter).is_err(),
+            "a Safe submitter with contract code"
+        );
+        let contract_owner = safe_json(|safe| {
+            safe.insert(
+                "owners".to_owned(),
+                serde_json::json!([[OWNER_LOW, contract_code]]),
+            );
+        });
+        assert!(
+            serde_json::from_str::<AccountStack>(&contract_owner).is_ok(),
+            "a Safe owner keeps the full code classification"
+        );
+
+        let contract = AccountCode::Contract(B256::repeat_byte(0xcc));
+        let refused = EoaAccount::observed(HOLDER, contract);
+        assert_eq!(
+            refused,
+            Err(AccountError::ContractCode {
+                code_hash: B256::repeat_byte(0xcc)
+            }),
+            "observed contract code"
+        );
+        assert_eq!(
+            refused.map_err(|err| err.diag_code()),
+            Err(DiagCode::E1208),
+            "invalid account layering"
+        );
+        for code in [AccountCode::Empty, AccountCode::Delegated7702(DELEGATE)] {
+            let eoa = EoaAccount::observed(HOLDER, code).map(|eoa| AccountCode::from(eoa.code));
+            assert_eq!(eoa, Ok(code), "{code:?} is an EOA's code");
+        }
+    }
+
+    #[test]
     fn account_serde_json_rejects_unknown_fields() {
         let eoa = r#"{"kind":"eoa","address":"0x1111111111111111111111111111111111111111","code":"empty","nonce":5}"#;
         assert!(serde_json::from_str::<AccountStack>(eoa).is_err(), "eoa");
@@ -574,7 +719,7 @@ mod tests {
             "inside safe"
         );
         let mut on_stack =
-            serde_json::to_value(safe_stack(safe_pin(), AccountCode::Empty)).expect("serialises");
+            serde_json::to_value(safe_stack(safe_pin(), EoaCode::Empty)).expect("serialises");
         if let Some(stack) = on_stack.as_object_mut() {
             stack.insert("caliber".to_owned(), serde_json::json!(true));
         }
@@ -583,7 +728,7 @@ mod tests {
             "on the stack"
         );
         let mut in_submitter =
-            serde_json::to_value(safe_stack(safe_pin(), AccountCode::Empty)).expect("serialises");
+            serde_json::to_value(safe_stack(safe_pin(), EoaCode::Empty)).expect("serialises");
         if let Some(submitter) = in_submitter
             .get_mut("submitter")
             .and_then(serde_json::Value::as_object_mut)
@@ -599,22 +744,22 @@ mod tests {
     #[test]
     fn account_serde_json_round_trip() {
         let stacks = [
-            eoa_stack(AccountCode::Empty),
-            eoa_stack(AccountCode::Delegated7702(DELEGATE)),
-            safe_stack(safe_pin(), AccountCode::Contract(B256::repeat_byte(9))),
+            eoa_stack(EoaCode::Empty),
+            eoa_stack(EoaCode::Delegated7702(DELEGATE)),
+            safe_stack(safe_pin(), EoaCode::Delegated7702(DELEGATE)),
         ];
         for stack in stacks {
             let text = serde_json::to_string(&stack).expect("serialises");
             let back: AccountStack = serde_json::from_str(&text).expect("deserialises");
             assert_eq!(back, stack, "{text}");
         }
-        let text = serde_json::to_string(&eoa_stack(AccountCode::Empty)).expect("serialises");
+        let text = serde_json::to_string(&eoa_stack(EoaCode::Empty)).expect("serialises");
         assert_eq!(
             text,
             r#"{"kind":"eoa","address":"0x1111111111111111111111111111111111111111","code":"empty"}"#
         );
         let safe =
-            serde_json::to_value(safe_stack(safe_pin(), AccountCode::Empty)).expect("serialises");
+            serde_json::to_value(safe_stack(safe_pin(), EoaCode::Empty)).expect("serialises");
         assert_eq!(
             safe.get("safe").and_then(|s| s.get("version")),
             Some(&serde_json::json!("1.4.1"))
