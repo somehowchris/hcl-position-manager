@@ -19,13 +19,16 @@
 //! booked, so acquisitions booked in time order, as a replay in block order books them, are
 //! relieved in booking order.
 //!
-//! Every method keeps one lot per acquisition, `WeightedAverage` included: its relief takes the
-//! units of the earliest lots and spreads the relieved and the remaining basis over the lots by
-//! quantity ([`LotLedger::record_disposal`] states the rounding), so each lot keeps its id, date
-//! and original quantity and carries its share of its position's pooled basis.
-//! [`LotLedger::open_lots`] therefore lists one lot per acquisition under every method; a
-//! weighted-average relief used to collapse its position's lots into a single lot named
-//! `weighted_avg_pool`, dated at their earliest acquisition.
+//! Every method keeps one lot per acquisition and position, `WeightedAverage` included: its relief
+//! takes the units of the earliest lots and spreads the relieved and the remaining basis over the
+//! lots by quantity ([`LotLedger::record_disposal`] states the rounding), so each lot keeps its id,
+//! date and original quantity. [`LotLedger::open_lots`] therefore lists one lot per acquisition
+//! and position under every method, and a weighted-average position's lots sum to its pooled
+//! basis. Each weighted-average relief (a disposal, a distribution or an internal transfer out)
+//! resets every lot left in its position to that lot's quantity share of the pool; a lot acquired
+//! since then keeps the basis it was acquired at, and a slice transferred in since then brings
+//! the basis it left its source with. A weighted-average relief used to collapse its position's
+//! lots into a single lot named `weighted_avg_pool`, dated at their earliest acquisition.
 //!
 //! Each internal transfer moves exactly the basis it reports from one position to the other, so
 //! the ledger's total basis is always conserved, and so are each acquisition's quantity and date.
@@ -470,11 +473,11 @@ impl LotLedger {
     /// The lot gets the next [`AcquisitionSeq`] and takes its place in its position's relief
     /// order by acquisition time, not by booking: after every open lot acquired at the same time
     /// or earlier and before every open lot acquired later. A backdated acquisition is therefore
-    /// relieved before lots booked ahead of it, and a later `Fifo` relief realises against its
-    /// basis first; acquisitions booked in time order are relieved in booking order. A
-    /// [`CashFlowKind::YieldOrIncentiveClaim`] acquisition books its `cost_base` (the reward's
-    /// value when claimed) as ordinary income, so the claim keeps the `PnL` identity of
-    /// [`Self::verify_pnl_conservation`] balanced (`SPEC-12 §5.1`).
+    /// relieved before the lots booked ahead of it that were acquired later, and a later `Fifo`
+    /// relief realises against its basis first; acquisitions booked in time order are relieved
+    /// in booking order. A [`CashFlowKind::YieldOrIncentiveClaim`] acquisition books its
+    /// `cost_base` (the reward's value when claimed) as ordinary income, so the claim keeps the
+    /// `PnL` identity of [`Self::verify_pnl_conservation`] balanced (`SPEC-12 §5.1`).
     ///
     /// # Errors
     ///
@@ -836,8 +839,10 @@ impl LotLedger {
     ///
     /// A position holds one lot per acquisition under every [`CostBasisMethod`], so a
     /// `WeightedAverage` position lists one lot per acquisition too, each with its own date and
-    /// original quantity and its share of the position's pooled basis; together they hold the
-    /// pool.
+    /// original quantity; the lots sum to the position's pooled basis. Each weighted-average
+    /// relief resets every lot left in the position to its quantity share of the pool; a lot
+    /// acquired since then keeps the basis it was acquired at, and a slice transferred in since
+    /// then brings the basis it left its source with.
     #[must_use]
     pub fn open_lots(&self) -> Vec<&TaxLot> {
         let mut lots: Vec<&TaxLot> = self.lots.values().flatten().collect();
