@@ -69,11 +69,14 @@ EXPECTED_PUBLIC_FUNCTIONS: dict[str, tuple[str, str]] = {
     "verify_topo_order": ("schedule_and_approval.rs", "kernel_c_schedule_approval.rs"),
     "evaluate_approval_gate": ("schedule_and_approval.rs", "kernel_c_schedule_approval.rs"),
     "verify_approval_gate": ("schedule_and_approval.rs", "kernel_c_schedule_approval.rs"),
+    "evaluate_gate_freshness": ("schedule_and_approval.rs", "kernel_c_schedule_approval.rs"),
     # Kernel D (policy_math)
     "split_exact_u128": ("policy_math.rs", "kernel_d_policy_math.rs"),
     "check_exact_allocation": ("policy_math.rs", "kernel_d_policy_math.rs"),
     "deviation_exceeds": ("policy_math.rs", "kernel_d_policy_math.rs"),
     "share_within_tolerance": ("policy_math.rs", "kernel_d_policy_math.rs"),
+    "verify_round_conservation": ("policy_math.rs", "kernel_d_policy_math.rs"),
+    "evaluate_time_gate": ("policy_math.rs", "kernel_d_policy_math.rs"),
 }
 
 EXPECTED_INTERNAL_FUNCTIONS: dict[str, tuple[str, str]] = {
@@ -107,7 +110,9 @@ EXPECTED_ENUMS: dict[str, tuple[str, str]] = {
     "CheckpointAttestation": ("allocation_and_rewrites.rs", "kernel_b_allocation_nav.rs"),
     "ReceiptGate": ("schedule_and_approval.rs", "kernel_c_schedule_approval.rs"),
     "ApprovalCheckResult": ("schedule_and_approval.rs", "kernel_c_schedule_approval.rs"),
+    "GateFreshness": ("schedule_and_approval.rs", "kernel_c_schedule_approval.rs"),
     "ExactAllocationCheck": ("policy_math.rs", "kernel_d_policy_math.rs"),
+    "TimeGate": ("policy_math.rs", "kernel_d_policy_math.rs"),
 }
 
 EXPECTED_STRUCTS: dict[str, tuple[str, str]] = {
@@ -912,6 +917,36 @@ def run_mutation_self_test() -> int:
                 "le_u256_pair(lower, scaled_amount) && le_u256_pair(scaled_amount, upper)",
                 "le_u256_pair(lower, scaled_amount)",
             ),
+        ),
+        (
+            "round_conservation_accepts_surplus",
+            "verify_round_conservation",
+            prod["verify_round_conservation"].body,
+            mutate("verify_round_conservation", "residual == carried", "residual >= carried"),
+        ),
+        (
+            "time_gate_strict_opening",
+            "evaluate_time_gate",
+            prod["evaluate_time_gate"].body,
+            mutate("evaluate_time_gate", "now_secs >= earliest_secs", "now_secs > earliest_secs"),
+        ),
+        (
+            "time_gate_saturating_earliest",
+            "evaluate_time_gate",
+            prod["evaluate_time_gate"].body,
+            mutate("evaluate_time_gate", "checked_add(cooldown_secs)", "saturating_add(cooldown_secs)"),
+        ),
+        (
+            "gate_freshness_accepts_plan_block_minus_one",
+            "evaluate_gate_freshness",
+            prod["evaluate_gate_freshness"].body,
+            mutate("evaluate_gate_freshness", "gate_block < plan_block", "gate_block + 1 < plan_block"),
+        ),
+        (
+            "gate_freshness_wrapping_age",
+            "evaluate_gate_freshness",
+            prod["evaluate_gate_freshness"].body,
+            mutate("evaluate_gate_freshness", "saturating_sub(gate_ts)", "wrapping_sub(gate_ts)"),
         ),
     ]
 

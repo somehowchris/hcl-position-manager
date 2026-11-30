@@ -26,6 +26,18 @@ pub enum ExactAllocationCheck {
     Overflow,
 }
 
+/// Whether a cooldown-gated action may proceed at the observed time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TimeGate {
+    /// `now >= last + cooldown`: the action may proceed.
+    Open,
+    /// `now < last + cooldown`: the action is deferred.
+    Deferred {
+        /// The first time at which the gate opens (`last + cooldown`, after `now`).
+        earliest_secs: u64,
+    },
+}
+
 /// Unbounded mathematical sum of `values` (Kernel B's `sum_seq`).
 #[logic(open)]
 pub fn seq_sum(values: Seq<u128>) -> Int {
@@ -219,4 +231,55 @@ pub fn share_within_tolerance(
     let lower = mul_u128_wide(total, u128::from(share_bps.saturating_sub(tolerance_bps)));
     let upper = mul_u128_wide(total, u128::from(share_bps.saturating_add(tolerance_bps)));
     Ok(le_u256_pair(lower, scaled_amount) && le_u256_pair(scaled_amount, upper))
+}
+
+/// Checks one bucket round: every unit `received` was either moved or carried, exactly:
+/// `received == Σ moved + carried`.
+#[ensures((result == Ok(())) == (seq_sum(moved@) + carried@ == received@))]
+#[ensures(match result {
+    Ok(()) => seq_sum(moved@) + carried@ == received@,
+    Err(KernelMathError::Overflow) => seq_sum(moved@) > u128::MAX@,
+    Err(KernelMathError::Underflow) =>
+        seq_sum(moved@) <= u128::MAX@ && seq_sum(moved@) > received@,
+    Err(KernelMathError::InvalidInput) =>
+        seq_sum(moved@) <= received@ && seq_sum(moved@) + carried@ != received@,
+    Err(_) => false,
+})]
+pub fn verify_round_conservation(
+    received: u128,
+    moved: &[u128],
+    carried: u128,
+) -> Result<(), KernelMathError> {
+    let residual = verify_claim_attribution(received, moved)?;
+    if residual == carried {
+        Ok(())
+    } else {
+        Err(KernelMathError::InvalidInput)
+    }
+}
+
+/// Evaluates a cooldown gate: `Open` iff `now_secs >= last_secs + cooldown_secs`, otherwise
+/// `Deferred` with the earliest opening time `last_secs + cooldown_secs`.
+#[ensures(last_secs@ + cooldown_secs@ <= u64::MAX@
+    ==> (result == Ok(TimeGate::Open)) == (now_secs@ >= last_secs@ + cooldown_secs@))]
+#[ensures(match result {
+    Ok(TimeGate::Open) => last_secs@ + cooldown_secs@ <= now_secs@,
+    Ok(TimeGate::Deferred { earliest_secs }) =>
+        earliest_secs@ == last_secs@ + cooldown_secs@ && earliest_secs@ > now_secs@,
+    Err(KernelMathError::Overflow) => last_secs@ + cooldown_secs@ > u64::MAX@,
+    Err(_) => false,
+})]
+pub fn evaluate_time_gate(
+    now_secs: u64,
+    last_secs: u64,
+    cooldown_secs: u64,
+) -> Result<TimeGate, KernelMathError> {
+    let earliest_secs = last_secs
+        .checked_add(cooldown_secs)
+        .ok_or(KernelMathError::Overflow)?;
+    if now_secs >= earliest_secs {
+        Ok(TimeGate::Open)
+    } else {
+        Ok(TimeGate::Deferred { earliest_secs })
+    }
 }

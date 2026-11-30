@@ -645,9 +645,11 @@
         "CheckpointAttestation",
         "CustodyNodeMode",
         "ExactAllocationCheck",
+        "GateFreshness",
         "KernelMathError",
         "ReceiptGate",
-        "Rounding"
+        "Rounding",
+        "TimeGate"
       ],
       "key_functions": [
         "aggregate_tree_nav",
@@ -660,8 +662,8 @@
         "checked_mul_div_u64",
         "deviation_exceeds",
         "evaluate_approval_gate",
-        "exceeds_drain_guard",
-        "exceeds_drain_guard_u128"
+        "evaluate_gate_freshness",
+        "evaluate_time_gate"
       ],
       "key_structs": [
         "FlatTreeNode",
@@ -671,8 +673,8 @@
       "name": "hpm-kernel",
       "public_api_counts": {
         "consts": 1,
-        "enums": 7,
-        "functions": 32,
+        "enums": 9,
+        "functions": 35,
         "structs": 3,
         "traits": 0,
         "type_aliases": 1

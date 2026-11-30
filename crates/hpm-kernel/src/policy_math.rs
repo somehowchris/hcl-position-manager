@@ -7,6 +7,8 @@
 //!   entry), and [`check_exact_allocation`] validates explicit amounts before they are bound.
 //! - [`deviation_exceeds`] and [`share_within_tolerance`] decide tolerance bands as exact 256-bit
 //!   cross products, so no fractional basis point is lost to truncation.
+//! - [`verify_round_conservation`] checks that a bucket round moves or carries every unit it
+//!   received, and [`evaluate_time_gate`] opens a cooldown gate at `last + cooldown`.
 //!
 //! Every function is a free function over `u64`/`u128` with a canonical loop shape, mirrored with
 //! Pearlite contracts in `verification/creusot/src/kernel_d_policy_math.rs` and proven in
@@ -34,6 +36,19 @@ pub enum ExactAllocationCheck {
     SumMismatch,
     /// The sum of the amounts exceeds `u128::MAX`, so it cannot equal any total.
     Overflow,
+}
+
+/// Whether a cooldown-gated action may proceed at the observed time.
+#[expect(clippy::exhaustive_enums, reason = "closed time-gate outcome ontology")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TimeGate {
+    /// `now >= last + cooldown`: the action may proceed.
+    Open,
+    /// `now < last + cooldown`: the action is deferred.
+    Deferred {
+        /// The first time at which the gate opens (`last + cooldown`, after `now`).
+        earliest_secs: u64,
+    },
 }
 
 /// Compares exact 256-bit unsigned values: `(a_hi, a_lo) <= (b_hi, b_lo)`.
@@ -175,6 +190,51 @@ pub fn share_within_tolerance(
     Ok(le_u256_pair(lower, scaled_amount) && le_u256_pair(scaled_amount, upper))
 }
 
+/// Checks one bucket round: every unit `received` was either moved (one entry per leg or
+/// action) or carried to the next round, exactly: `received == Σ moved + carried`.
+///
+/// # Errors
+///
+/// Returns [`KernelMathError::Overflow`] if `Σ moved` exceeds `u128::MAX`,
+/// [`KernelMathError::Underflow`] if `Σ moved > received`, and [`KernelMathError::InvalidInput`]
+/// if `received − Σ moved != carried`.
+pub fn verify_round_conservation(
+    received: u128,
+    moved: &[u128],
+    carried: u128,
+) -> Result<(), KernelMathError> {
+    let residual = verify_claim_attribution(received, moved)?;
+    if residual == carried {
+        Ok(())
+    } else {
+        Err(KernelMathError::InvalidInput)
+    }
+}
+
+/// Evaluates a cooldown gate: [`TimeGate::Open`] iff `now_secs >= last_secs + cooldown_secs`,
+/// otherwise [`TimeGate::Deferred`] with the earliest opening time `last_secs + cooldown_secs`.
+///
+/// `now_secs` is the pinned block's timestamp (the plan's only clock). The gate is monotone in
+/// `now_secs`, so a gate that is open at the pinned block stays open at inclusion.
+///
+/// # Errors
+///
+/// Returns [`KernelMathError::Overflow`] if `last_secs + cooldown_secs` exceeds `u64::MAX`.
+pub fn evaluate_time_gate(
+    now_secs: u64,
+    last_secs: u64,
+    cooldown_secs: u64,
+) -> Result<TimeGate, KernelMathError> {
+    let earliest_secs = last_secs
+        .checked_add(cooldown_secs)
+        .ok_or(KernelMathError::Overflow)?;
+    if now_secs >= earliest_secs {
+        Ok(TimeGate::Open)
+    } else {
+        Ok(TimeGate::Deferred { earliest_secs })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::vec;
@@ -187,8 +247,8 @@ mod tests {
 
     use super::reference::U512;
     use super::{
-        ExactAllocationCheck, KernelMathError, check_exact_allocation, deviation_exceeds,
-        share_within_tolerance, split_exact_u128,
+        ExactAllocationCheck, KernelMathError, TimeGate, check_exact_allocation, deviation_exceeds,
+        evaluate_time_gate, share_within_tolerance, split_exact_u128, verify_round_conservation,
     };
 
     /// Example 04's share vectors (basis points of the stake) and the cap of 20 entries.
@@ -369,6 +429,79 @@ mod tests {
         assert_eq!(
             share_within_tolerance(1, 1, 0, 10_001),
             Err(KernelMathError::InvalidBps)
+        );
+    }
+
+    #[test]
+    fn policy_math_round_conservation_is_exact() {
+        assert_eq!(verify_round_conservation(1_000, &[600, 300], 100), Ok(()));
+        assert_eq!(verify_round_conservation(1_000, &[], 1_000), Ok(()));
+        assert_eq!(verify_round_conservation(0, &[], 0), Ok(()));
+        // One unit lost or created.
+        assert_eq!(
+            verify_round_conservation(1_000, &[600, 300], 99),
+            Err(KernelMathError::InvalidInput)
+        );
+        assert_eq!(
+            verify_round_conservation(1_000, &[600, 300], 101),
+            Err(KernelMathError::InvalidInput)
+        );
+        // Moving more than was received.
+        assert_eq!(
+            verify_round_conservation(1_000, &[600, 401], 0),
+            Err(KernelMathError::Underflow)
+        );
+        assert_eq!(
+            verify_round_conservation(u128::MAX, &[u128::MAX, 1], 0),
+            Err(KernelMathError::Overflow)
+        );
+        assert_eq!(
+            verify_round_conservation(u128::MAX, &[u128::MAX - 7], 7),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn policy_math_time_gate_cooldown_edges() {
+        // A 47 h (169_200 s) cooldown after an allocation at `last`.
+        const COOLDOWN: u64 = 169_200;
+        let last = 1_793_901_600u64;
+        let earliest = last + COOLDOWN;
+        assert_eq!(
+            evaluate_time_gate(earliest - 1, last, COOLDOWN),
+            Ok(TimeGate::Deferred {
+                earliest_secs: earliest
+            })
+        );
+        assert_eq!(
+            evaluate_time_gate(earliest, last, COOLDOWN),
+            Ok(TimeGate::Open)
+        );
+        assert_eq!(
+            evaluate_time_gate(earliest + 1, last, COOLDOWN),
+            Ok(TimeGate::Open)
+        );
+        assert_eq!(
+            evaluate_time_gate(last, last, COOLDOWN),
+            Ok(TimeGate::Deferred {
+                earliest_secs: earliest
+            })
+        );
+        // No cooldown: open from `last` on; a `last` in the future defers until it.
+        assert_eq!(evaluate_time_gate(last, last, 0), Ok(TimeGate::Open));
+        assert_eq!(
+            evaluate_time_gate(last - 1, last, 0),
+            Ok(TimeGate::Deferred {
+                earliest_secs: last
+            })
+        );
+        assert_eq!(
+            evaluate_time_gate(u64::MAX, u64::MAX, 1),
+            Err(KernelMathError::Overflow)
+        );
+        assert_eq!(
+            evaluate_time_gate(u64::MAX, u64::MAX - COOLDOWN, COOLDOWN),
+            Ok(TimeGate::Open)
         );
     }
 
@@ -593,6 +726,68 @@ mod tests {
                 share_within_tolerance(value, value, valid, invalid_bps),
                 Err(KernelMathError::InvalidBps)
             );
+        }
+
+        #[test]
+        fn policy_math_prop_round_conservation_iff_exact(
+            moved in prop_vec(prop_oneof![0u128..=1_000, 0u128..=(1u128 << 120), any::<u128>()], 0..=16),
+            carried in edge_u128(),
+            nudge in 0u8..=3,
+            random_received in any::<u128>(),
+        ) {
+            let moved_sum = moved
+                .iter()
+                .fold(U512::from(0), |acc, &amount| acc.add(U512::from(amount)));
+            let exact = moved
+                .iter()
+                .copied()
+                .try_fold(carried, u128::checked_add);
+            let received = match (exact, nudge) {
+                (Some(exact), 0) => exact,
+                (Some(exact), 1) => exact.wrapping_add(1),
+                (Some(exact), 2) => exact.wrapping_sub(1),
+                _ => random_received,
+            };
+            let expected = if moved_sum > U512::from(u128::MAX) {
+                Err(KernelMathError::Overflow)
+            } else if moved_sum > U512::from(received) {
+                Err(KernelMathError::Underflow)
+            } else if moved_sum.add(U512::from(carried)) == U512::from(received) {
+                Ok(())
+            } else {
+                Err(KernelMathError::InvalidInput)
+            };
+            prop_assert_eq!(verify_round_conservation(received, &moved, carried), expected);
+        }
+
+        #[test]
+        fn policy_math_prop_time_gate_opens_at_last_plus_cooldown(
+            now_secs in any::<u64>(),
+            last_secs in any::<u64>(),
+            cooldown_secs in prop_oneof![0u64..=400_000, any::<u64>()],
+        ) {
+            let earliest = u128::from(last_secs)
+                .checked_add(u128::from(cooldown_secs))
+                .unwrap();
+            let expected = match u64::try_from(earliest) {
+                Err(_) => Err(KernelMathError::Overflow),
+                Ok(earliest_secs) if now_secs >= earliest_secs => Ok(TimeGate::Open),
+                Ok(earliest_secs) => Ok(TimeGate::Deferred { earliest_secs }),
+            };
+            prop_assert_eq!(evaluate_time_gate(now_secs, last_secs, cooldown_secs), expected);
+        }
+
+        #[test]
+        fn policy_math_prop_time_gate_is_monotone_in_now(
+            now_secs in any::<u64>(),
+            later_by in any::<u64>(),
+            last_secs in 0u64..=(1u64 << 62),
+            cooldown_secs in 0u64..=(1u64 << 62),
+        ) {
+            let later = now_secs.saturating_add(later_by);
+            if evaluate_time_gate(now_secs, last_secs, cooldown_secs) == Ok(TimeGate::Open) {
+                prop_assert_eq!(evaluate_time_gate(later, last_secs, cooldown_secs), Ok(TimeGate::Open));
+            }
         }
     }
 }

@@ -10,10 +10,11 @@
 //!   inefficiency spread, and lending health-factor bounds.
 //! - [`allocation_and_rewrites`]: Claim-attribution conservation, anti-double-counting nested
 //!   position tree NAV aggregation, opposing-flow netting, and rewrite-witness validation.
-//! - [`schedule_and_approval`]: DAG topological acyclicity verification and `ExecutionId` +
-//!   receipt-availability approval gating.
+//! - [`schedule_and_approval`]: DAG topological acyclicity verification, `ExecutionId` +
+//!   receipt-availability approval gating, and gate-block freshness.
 //! - [`policy_math`] (Kernel D): exact splits of positive weights, validation of explicit
-//!   allocations, and exact tolerance bands for desired-state diffs and policies.
+//!   allocations, exact tolerance bands, bucket-round conservation and cooldown gates for
+//!   desired-state diffs and policies.
 
 #![no_std]
 #![doc = include_str!("../README.md")]
@@ -50,6 +51,7 @@ pub use schedule_and_approval::{
 };
 
 pub use policy_math::{
-    ExactAllocationCheck, check_exact_allocation, deviation_exceeds, share_within_tolerance,
-    split_exact_u128,
+    ExactAllocationCheck, TimeGate, check_exact_allocation, deviation_exceeds, evaluate_time_gate,
+    share_within_tolerance, split_exact_u128, verify_round_conservation,
 };
+pub use schedule_and_approval::{GateFreshness, evaluate_gate_freshness};
