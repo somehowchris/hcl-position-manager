@@ -16,8 +16,8 @@
 use alloy_primitives::{Address, B256, U256, address};
 use hpm_accounting::{
     AccountingError, AcquisitionRequest, CashFlowKind, ClaimAttribution, ClaimGraph,
-    CustodyRootKey, DebtRepaymentMode, DenomDisplaySpec, DisposalRequest, DistributionRequest,
-    DualValuationPolicy, HISTORICAL_CSV_HEADER, HistoricalCheckpointInput,
+    CustodyRootKey, DebtRepaymentMode, DenomDisplaySpec, DisposalRequest, DisposalResult,
+    DistributionRequest, DualValuationPolicy, HISTORICAL_CSV_HEADER, HistoricalCheckpointInput,
     HistoricalPositionCheckpoint, LayerAttribution, LedgerOperation, LiabilityClaim, LotLedger,
     MwrHorizon, MwrOutcome, OwnershipClaim, PortfolioBuildInput, PositionLayerSpec, SignedU256,
     TimedCashFlow, TransferRequest, UnwindValuationInput, WideTimedCashFlow,
@@ -714,16 +714,21 @@ fn lot_ledger_rejects_duplicate_lot_id_for_same_position_and_asset() {
     let mut ledger = seed_two_sample_lots(base_usdc, wsteth, &pos, CostBasisMethod::Fifo);
     let dup = ledger.record_acquisition(AcquisitionRequest {
         lot_id: "lot-1".to_owned(),
-        position_id: pos,
+        position_id: pos.clone(),
         asset: wsteth,
         timestamp_unix_secs: 1_700_200_000,
         quantity: U256::from(50u64),
         cost_base: U256::from(500u64),
         cash_flow_kind: CashFlowKind::ExternalDeposit,
     });
-    assert!(
-        dup.is_err(),
-        "duplicate lot_id for the same (position_id, asset) must be rejected"
+    assert_eq!(
+        dup,
+        Err(AccountingError::DuplicateLotId {
+            position_id: pos,
+            asset: wsteth,
+            lot_id: "lot-1".to_owned(),
+        }),
+        "duplicate lot_id for the same (position_id, asset) must be rejected with a typed error"
     );
 }
 
@@ -1940,8 +1945,12 @@ const COST_BASIS_METHODS: [CostBasisMethod; 3] = [
     CostBasisMethod::SpecificId,
 ];
 
-const BASE_USDC: AssetId = AssetId::erc20(Chain::EthereumMainnet, USDC_MAINNET);
+/// The ledgers' base currency (USDC); the reward and principal assets are on another chain.
+const BASE_CURRENCY: AssetId = AssetId::erc20(Chain::EthereumMainnet, USDC_MAINNET);
 const REWARD: AssetId = AssetId::erc20(Chain::Base, REWARD_TOKEN);
+
+/// Acquisition time of every lot booked by [`book_lot`].
+const CLAIMED_AT: u64 = 1_760_000_000;
 
 /// Books a lot of `asset` at `cost` under `kind`, panicking on a fixture error.
 fn book_lot(
@@ -1958,7 +1967,7 @@ fn book_lot(
             lot_id: lot_id.to_owned(),
             position_id: position_id.clone(),
             asset,
-            timestamp_unix_secs: 1_760_000_000,
+            timestamp_unix_secs: CLAIMED_AT,
             quantity: U256::from(quantity),
             cost_base: U256::from(cost),
             cash_flow_kind: kind,
@@ -1979,6 +1988,24 @@ fn identity_gap_without_income(ledger: &LotLedger, end_nav: U256) -> SignedU256 
     lhs.checked_sub(rhs).expect("gap")
 }
 
+/// Total `PnL` at mark `nav` (`realized + unrealized + income`, which conservation equates to
+/// `ΔNAV - CF` from a fresh ledger).
+fn total_pnl(ledger: &LotLedger, nav: u64) -> SignedU256 {
+    ledger
+        .cumulative_realized_pnl()
+        .checked_add(
+            ledger
+                .unrealized_pnl_base(U256::from(nav))
+                .expect("unrealized"),
+        )
+        .and_then(|sum| {
+            sum.checked_add(SignedU256::positive(
+                ledger.cumulative_ordinary_income_base(),
+            ))
+        })
+        .expect("total pnl")
+}
+
 #[test]
 fn lot_ledger_claim_then_sale_conserves_pnl_with_ordinary_income() {
     let principal = AssetId::erc20(Chain::Base, WSTETH_BASE);
@@ -1988,7 +2015,7 @@ fn lot_ledger_claim_then_sale_conserves_pnl_with_ordinary_income() {
             CashFlowKind::InternalRebalance,
             CashFlowKind::ExternalWithdrawal,
         ] {
-            let mut ledger = LotLedger::new(BASE_USDC, method);
+            let mut ledger = LotLedger::new(BASE_CURRENCY, method);
             book_lot(
                 &mut ledger,
                 &pos,
@@ -2047,7 +2074,7 @@ fn lot_ledger_claim_then_sale_conserves_pnl_with_ordinary_income() {
                 book_lot(
                     &mut ledger,
                     &pos,
-                    ("sale-proceeds", BASE_USDC),
+                    ("sale-proceeds", BASE_CURRENCY),
                     450,
                     450,
                     CashFlowKind::InternalRebalance,
@@ -2075,7 +2102,7 @@ fn lot_ledger_claim_then_sale_conserves_pnl_with_ordinary_income() {
 #[test]
 fn lot_ledger_income_overflow_is_atomic() {
     let pos = PositionId::new("income_overflow").expect("id");
-    let mut ledger = LotLedger::new(BASE_USDC, CostBasisMethod::Fifo);
+    let mut ledger = LotLedger::new(BASE_CURRENCY, CostBasisMethod::Fifo);
     ledger
         .record_acquisition(AcquisitionRequest {
             lot_id: "claim-huge".to_owned(),
@@ -2133,7 +2160,7 @@ proptest! {
         let method = COST_BASIS_METHODS.get(method_idx).copied().expect("index in range");
         let pos = PositionId::new("prop_claim").expect("id");
         let principal = AssetId::erc20(Chain::Base, WSTETH_BASE);
-        let mut ledger = LotLedger::new(BASE_USDC, method);
+        let mut ledger = LotLedger::new(BASE_CURRENCY, method);
         book_lot(&mut ledger, &pos, ("principal", principal), 1_000, principal_cost, CashFlowKind::ExternalDeposit);
         book_lot(&mut ledger, &pos, ("claim", REWARD), claim_qty, claim_value, CashFlowKind::YieldOrIncentiveClaim);
 
@@ -2152,7 +2179,7 @@ proptest! {
             ledger.record_acquisition(AcquisitionRequest {
                 lot_id: "proceeds".to_owned(),
                 position_id: pos,
-                asset: BASE_USDC,
+                asset: BASE_CURRENCY,
                 timestamp_unix_secs: 1_760_086_400,
                 quantity: U256::from(proceeds),
                 cost_base: U256::from(proceeds),
@@ -2226,7 +2253,7 @@ fn lot_ledger_claim_split_transfer_distribution_conserves_value_and_basis() {
     let stake = PositionId::new("stake").expect("id");
     let vault = PositionId::new("vault_leg").expect("id");
     for method in COST_BASIS_METHODS {
-        let mut ledger = LotLedger::new(BASE_USDC, method);
+        let mut ledger = LotLedger::new(BASE_CURRENCY, method);
         // Claim 1_001 reward units worth 500: ordinary income, no external cash flow.
         book_lot(
             &mut ledger,
@@ -2302,7 +2329,7 @@ fn lot_ledger_claim_split_transfer_distribution_conserves_value_and_basis() {
             U256::ZERO
         );
 
-        // The vault leg marks at 360: income 500 = realised 49 + unrealised 61 + paid out 250 - …
+        // The vault leg marks at 360: realised 49 + unrealised 61 + income 500 = 610 = ΔNAV 360 − CF (−250).
         let end_nav = U256::from(360u64);
         assert!(
             ledger
@@ -2315,13 +2342,18 @@ fn lot_ledger_claim_split_transfer_distribution_conserves_value_and_basis() {
             SignedU256::positive(U256::from(61u64))
         );
 
-        assert_claim_split_journal(&ledger, &stake, &vault);
+        assert_claim_split_journal(&ledger, method, &stake, &vault);
     }
 }
 
-/// The claim → transfer → distribution journal: typed operations, positions, counterparty, flows,
-/// and the transferred lot opened in the destination under the transfer id.
-fn assert_claim_split_journal(ledger: &LotLedger, stake: &PositionId, vault: &PositionId) {
+/// The claim → transfer → distribution journal: typed operations, positions, counterparty, entry
+/// ids, flows, and the transferred slice opened in the destination under `<transfer id>/<source>`.
+fn assert_claim_split_journal(
+    ledger: &LotLedger,
+    method: CostBasisMethod,
+    stake: &PositionId,
+    vault: &PositionId,
+) {
     let entries: Vec<_> = ledger
         .journal()
         .iter()
@@ -2331,6 +2363,7 @@ fn assert_claim_split_journal(ledger: &LotLedger, stake: &PositionId, vault: &Po
                 ev.kind,
                 ev.position_id.as_ref(),
                 ev.counterparty,
+                ev.entry_id.as_deref(),
             )
         })
         .collect();
@@ -2341,28 +2374,32 @@ fn assert_claim_split_journal(ledger: &LotLedger, stake: &PositionId, vault: &Po
                 LedgerOperation::Acquisition,
                 CashFlowKind::YieldOrIncentiveClaim,
                 Some(stake),
-                None
+                None,
+                Some("claim")
             ),
             (
                 LedgerOperation::TransferOut,
                 CashFlowKind::InternalRebalance,
                 Some(stake),
-                None
+                None,
+                Some("tx-1:3")
             ),
             (
                 LedgerOperation::TransferIn,
                 CashFlowKind::InternalRebalance,
                 Some(vault),
-                None
+                None,
+                Some("tx-1:3")
             ),
             (
                 LedgerOperation::Distribution,
                 CashFlowKind::Distribution,
                 Some(stake),
-                Some(RECIPIENT)
+                Some(RECIPIENT),
+                Some("tx-1:4")
             ),
         ],
-        "every entry is typed by operation, kind, position and counterparty"
+        "every entry is typed by operation, kind, position, counterparty and entry id"
     );
     let cash_flows: Vec<&str> = ledger
         .journal()
@@ -2381,15 +2418,26 @@ fn assert_claim_split_journal(ledger: &LotLedger, stake: &PositionId, vault: &Po
         .map(|lot| {
             (
                 lot.lot_id.as_str(),
+                lot.acquired_unix_secs,
                 lot.remaining_quantity,
                 lot.remaining_cost_base,
             )
         })
         .collect();
+    let moved_lot = if method == CostBasisMethod::WeightedAverage {
+        "tx-1:3/weighted_avg_pool"
+    } else {
+        "tx-1:3/claim"
+    };
     assert_eq!(
         vault_lots,
-        [("tx-1:3", U256::from(600u64), U256::from(299u64))],
-        "the destination holds one lot named by the transfer id with the moved basis"
+        [(
+            moved_lot,
+            CLAIMED_AT,
+            U256::from(600u64),
+            U256::from(299u64)
+        )],
+        "{method:?}: the destination holds the moved slice with its basis and claim time"
     );
 }
 
@@ -2399,7 +2447,7 @@ fn lot_ledger_internal_transfer_realises_no_pnl() {
     let wallet = PositionId::new("wallet").expect("id");
     let vault = PositionId::new("vault").expect("id");
     for method in COST_BASIS_METHODS {
-        let mut ledger = seed_two_sample_lots(BASE_USDC, principal, &wallet, method);
+        let mut ledger = seed_two_sample_lots(BASE_CURRENCY, principal, &wallet, method);
         let before = (
             ledger.cumulative_realized_pnl(),
             ledger.cumulative_external_cashflow(),
@@ -2446,7 +2494,7 @@ fn lot_ledger_internal_transfer_realises_no_pnl() {
                 timestamp_unix_secs: 1_760_300_000,
                 quantity: U256::from(50u64),
                 proceeds_base: U256::from(1_100u64),
-                specific_lot_id: specific_lot(method, "move-1"),
+                specific_lot_id: specific_lot(method, "move-1/lot-2"),
                 cash_flow_kind: CashFlowKind::ExternalWithdrawal,
             })
             .expect("sale from destination");
@@ -2458,10 +2506,12 @@ fn lot_ledger_internal_transfer_realises_no_pnl() {
     }
 }
 
+/// The payout itself is never a loss: when the reward's price fell between claim and payout, only
+/// that price move is realised (negative here), and total `PnL` is unchanged by the payout.
 #[test]
-fn lot_ledger_distribution_below_claim_value_realises_a_loss() {
+fn lot_ledger_distribution_realises_only_the_price_move_since_acquisition() {
     let stake = PositionId::new("stake_loss").expect("id");
-    let mut ledger = LotLedger::new(BASE_USDC, CostBasisMethod::Fifo);
+    let mut ledger = LotLedger::new(BASE_CURRENCY, CostBasisMethod::Fifo);
     book_lot(
         &mut ledger,
         &stake,
@@ -2470,12 +2520,20 @@ fn lot_ledger_distribution_below_claim_value_realises_a_loss() {
         1_000,
         CashFlowKind::YieldOrIncentiveClaim,
     );
+    // The reward marks at 900 when it is paid out, 100 below its claim value.
+    let before = total_pnl(&ledger, 900);
     let paid = ledger
         .record_distribution(reward_distribution("d-1", &stake, 100, 900))
         .expect("distribution");
     assert_eq!(
         paid.realized_pnl_base,
-        SignedU256::negative(U256::from(100u64))
+        SignedU256::negative(U256::from(100u64)),
+        "the price move since the claim is realised, not the payout"
+    );
+    assert_eq!(
+        total_pnl(&ledger, 0),
+        before,
+        "the payout leaves total PnL unchanged"
     );
     assert_eq!(
         ledger.cumulative_ordinary_income_base(),
@@ -2493,6 +2551,278 @@ fn lot_ledger_distribution_below_claim_value_realises_a_loss() {
     );
 }
 
+/// Spec delta `position-accounting`, "Distributions are not losses", scenario "Recipient leg": a leg
+/// pays 5 USDC of claimed proceeds to a listed recipient. The ledger records a 5 USDC distribution
+/// to that address, realises nothing, and the position's `PnL` is unchanged by it.
+#[test]
+fn lot_ledger_distribution_of_base_currency_proceeds_leaves_pnl_unchanged() {
+    const FIVE_USDC: u64 = 5_000_000;
+    let stake = PositionId::new("stake_proceeds").expect("id");
+    for method in COST_BASIS_METHODS {
+        let mut ledger = LotLedger::new(BASE_CURRENCY, method);
+        book_lot(
+            &mut ledger,
+            &stake,
+            ("rx-1:2", BASE_CURRENCY),
+            FIVE_USDC,
+            FIVE_USDC,
+            CashFlowKind::YieldOrIncentiveClaim,
+        );
+        let before = total_pnl(&ledger, FIVE_USDC);
+
+        let paid = ledger
+            .record_distribution(DistributionRequest {
+                asset: BASE_CURRENCY,
+                specific_lot_id: specific_lot(method, "rx-1:2"),
+                ..reward_distribution("rx-1:5", &stake, FIVE_USDC, FIVE_USDC)
+            })
+            .expect("distribution");
+
+        assert_eq!(paid.realized_pnl_base, SignedU256::ZERO, "{method:?}");
+        assert_eq!(ledger.cumulative_realized_pnl(), SignedU256::ZERO);
+        assert_eq!(
+            total_pnl(&ledger, 0),
+            before,
+            "{method:?}: the position's PnL is unchanged by the distribution"
+        );
+        let entry = ledger.journal().last().expect("distribution entry");
+        assert_eq!(
+            (
+                entry.operation,
+                entry.kind,
+                entry.counterparty,
+                entry.external_cashflow_base_raw.as_str(),
+                entry.entry_id.as_deref(),
+            ),
+            (
+                LedgerOperation::Distribution,
+                CashFlowKind::Distribution,
+                Some(RECIPIENT),
+                "-5000000",
+                Some("rx-1:5"),
+            ),
+            "{method:?}: a 5 USDC distribution to the recipient"
+        );
+        assert!(
+            ledger
+                .verify_pnl_conservation(U256::ZERO, U256::ZERO)
+                .expect("conservation")
+        );
+    }
+}
+
+/// Books `quantity` of `REWARD` at `cost` into `position_id`, acquired at `at`.
+fn acquire_reward_at(
+    ledger: &mut LotLedger,
+    position_id: &PositionId,
+    lot_id: &str,
+    at: u64,
+    quantity: u64,
+    cost: u64,
+) {
+    ledger
+        .record_acquisition(AcquisitionRequest {
+            lot_id: lot_id.to_owned(),
+            position_id: position_id.clone(),
+            asset: REWARD,
+            timestamp_unix_secs: at,
+            quantity: U256::from(quantity),
+            cost_base: U256::from(cost),
+            cash_flow_kind: CashFlowKind::ExternalDeposit,
+        })
+        .expect("fixture acquisition");
+}
+
+/// Sells `quantity` of `REWARD` from `position_id` for `proceeds`.
+fn sell_reward(
+    ledger: &mut LotLedger,
+    position_id: &PositionId,
+    quantity: u64,
+    proceeds: u64,
+    specific_lot_id: Option<String>,
+) -> DisposalResult {
+    ledger
+        .record_disposal(&DisposalRequest {
+            position_id: position_id.clone(),
+            asset: REWARD,
+            timestamp_unix_secs: 9_000,
+            quantity: U256::from(quantity),
+            proceeds_base: U256::from(proceeds),
+            specific_lot_id,
+            cash_flow_kind: CashFlowKind::ExternalWithdrawal,
+        })
+        .expect("sale")
+}
+
+/// Open `(lot id, acquired at, quantity, basis)` of `position_id`, in relief order.
+fn lots_of(ledger: &LotLedger, position_id: &PositionId) -> Vec<(String, u64, U256, U256)> {
+    ledger
+        .open_lots()
+        .into_iter()
+        .filter(|lot| &lot.position_id == position_id)
+        .map(|lot| {
+            (
+                lot.lot_id.clone(),
+                lot.acquired_unix_secs,
+                lot.remaining_quantity,
+                lot.remaining_cost_base,
+            )
+        })
+        .collect()
+}
+
+/// A transfer moves each relieved slice as its own lot with its acquisition time, so a round trip
+/// between two positions leaves every later FIFO relief as it was.
+#[test]
+fn lot_ledger_transfer_round_trip_leaves_later_fifo_relief_unchanged() {
+    let a = PositionId::new("round_trip_a").expect("id");
+    let b = PositionId::new("round_trip_b").expect("id");
+    let seeded = || {
+        let mut ledger = LotLedger::new(BASE_CURRENCY, CostBasisMethod::Fifo);
+        acquire_reward_at(&mut ledger, &a, "l1", 100, 10, 10);
+        acquire_reward_at(&mut ledger, &a, "l2", 200, 10, 30);
+        ledger
+    };
+    let mut plain = seeded();
+    let without_transfers = sell_reward(&mut plain, &a, 10, 20, None);
+
+    let mut ledger = seeded();
+    let there = ledger
+        .record_internal_transfer(TransferRequest {
+            timestamp_unix_secs: 300,
+            ..reward_transfer("t1", &a, &b, 20)
+        })
+        .expect("a to b");
+    assert_eq!(there.moved_cost_base, U256::from(40u64));
+    assert_eq!(
+        lots_of(&ledger, &b),
+        [
+            (
+                "t1/l1".to_owned(),
+                100,
+                U256::from(10u64),
+                U256::from(10u64)
+            ),
+            (
+                "t1/l2".to_owned(),
+                200,
+                U256::from(10u64),
+                U256::from(30u64)
+            ),
+        ],
+        "each source slice arrives as its own lot with its acquisition time"
+    );
+    ledger
+        .record_internal_transfer(TransferRequest {
+            timestamp_unix_secs: 400,
+            ..reward_transfer("t2", &b, &a, 20)
+        })
+        .expect("b to a");
+    let after_round_trip = sell_reward(&mut ledger, &a, 10, 20, None);
+
+    assert_eq!(
+        after_round_trip.realized_pnl_base, without_transfers.realized_pnl_base,
+        "a round trip changes no later realised PnL"
+    );
+    assert_eq!(
+        after_round_trip.realized_pnl_base,
+        SignedU256::positive(U256::from(10u64))
+    );
+    assert_eq!(
+        lots_of(&ledger, &a),
+        [(
+            "t2/t1/l2".to_owned(),
+            200,
+            U256::from(10u64),
+            U256::from(30u64)
+        )]
+    );
+}
+
+/// A moved lot keeps its place by acquisition time in the destination, so FIFO relieves it before
+/// a destination lot acquired later.
+#[test]
+fn lot_ledger_transferred_lot_is_relieved_in_acquisition_order() {
+    let a = PositionId::new("order_a").expect("id");
+    let b = PositionId::new("order_b").expect("id");
+    let mut ledger = LotLedger::new(BASE_CURRENCY, CostBasisMethod::Fifo);
+    acquire_reward_at(&mut ledger, &a, "old", 100, 10, 10);
+    acquire_reward_at(&mut ledger, &b, "new", 500, 10, 50);
+    ledger
+        .record_internal_transfer(TransferRequest {
+            timestamp_unix_secs: 600,
+            ..reward_transfer("t1", &a, &b, 10)
+        })
+        .expect("transfer");
+
+    let sale = sell_reward(&mut ledger, &b, 10, 30, None);
+    assert_eq!(
+        sale.consumed_lots
+            .iter()
+            .map(|slice| (slice.lot_id.as_str(), slice.acquired_unix_secs))
+            .collect::<Vec<_>>(),
+        [("t1/old", 100)],
+        "the lot acquired at 100 goes before the one acquired at 500"
+    );
+    assert_eq!(
+        sale.realized_pnl_base,
+        SignedU256::positive(U256::from(20u64))
+    );
+    assert_eq!(
+        lots_of(&ledger, &b),
+        [("new".to_owned(), 500, U256::from(10u64), U256::from(50u64))]
+    );
+}
+
+/// Under `SpecificId` a moved slice is named `<transfer id>/<source lot id>` in the destination; the
+/// source id alone names nothing there.
+#[test]
+fn lot_ledger_specific_id_names_a_moved_lot_by_its_derived_id() {
+    let stake = PositionId::new("specific_stake").expect("id");
+    let vault = PositionId::new("specific_vault").expect("id");
+    let mut ledger = LotLedger::new(BASE_CURRENCY, CostBasisMethod::SpecificId);
+    book_lot(
+        &mut ledger,
+        &stake,
+        ("rx-9:7", REWARD),
+        100,
+        500,
+        CashFlowKind::YieldOrIncentiveClaim,
+    );
+    ledger
+        .record_internal_transfer(TransferRequest {
+            specific_lot_id: Some("rx-9:7".to_owned()),
+            ..reward_transfer("rx-9:8", &stake, &vault, 60)
+        })
+        .expect("transfer");
+    assert_eq!(
+        lots_of(&ledger, &vault),
+        [(
+            "rx-9:8/rx-9:7".to_owned(),
+            CLAIMED_AT,
+            U256::from(60u64),
+            U256::from(300u64)
+        )]
+    );
+
+    let by_source_id = ledger.record_distribution(DistributionRequest {
+        specific_lot_id: Some("rx-9:7".to_owned()),
+        ..reward_distribution("rx-9:9", &vault, 10, 50)
+    });
+    assert_eq!(
+        by_source_id.map(|_| ()),
+        Err(AccountingError::UnknownLotId("rx-9:7".to_owned()))
+    );
+    let paid = ledger
+        .record_distribution(DistributionRequest {
+            specific_lot_id: Some("rx-9:8/rx-9:7".to_owned()),
+            ..reward_distribution("rx-9:9", &vault, 10, 50)
+        })
+        .expect("distribution by derived id");
+    assert_eq!(paid.relieved_cost_base, U256::from(50u64));
+    assert_eq!(paid.realized_pnl_base, SignedU256::ZERO);
+}
+
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -2501,7 +2831,7 @@ fn lot_ledger_distribution_below_claim_value_realises_a_loss() {
 fn lot_ledger_distribution_and_transfer_refusals_are_atomic() {
     let stake = PositionId::new("stake_refusals").expect("id");
     let vault = PositionId::new("vault_refusals").expect("id");
-    let mut ledger = LotLedger::new(BASE_USDC, CostBasisMethod::Fifo);
+    let mut ledger = LotLedger::new(BASE_CURRENCY, CostBasisMethod::Fifo);
     book_lot(
         &mut ledger,
         &stake,
@@ -2513,7 +2843,7 @@ fn lot_ledger_distribution_and_transfer_refusals_are_atomic() {
     book_lot(
         &mut ledger,
         &vault,
-        ("taken", REWARD),
+        ("taken/claim", REWARD),
         1,
         1,
         CashFlowKind::InternalRebalance,
@@ -2552,9 +2882,14 @@ fn lot_ledger_distribution_and_transfer_refusals_are_atomic() {
         "{too_much:?}"
     );
     let collides = ledger.record_internal_transfer(reward_transfer("taken", &stake, &vault, 1));
-    assert!(
-        matches!(collides, Err(AccountingError::InvalidInput(_))),
-        "{collides:?}"
+    assert_eq!(
+        collides.map(|_| ()),
+        Err(AccountingError::DuplicateLotId {
+            position_id: vault.clone(),
+            asset: REWARD,
+            lot_id: "taken/claim".to_owned(),
+        }),
+        "the moved slice's derived lot id is already taken in the destination"
     );
     let disposal_as_distribution = ledger.record_disposal(&DisposalRequest {
         position_id: stake.clone(),
@@ -2643,7 +2978,7 @@ proptest! {
         let method = COST_BASIS_METHODS.get(method_idx).copied().expect("index in range");
         let stake = PositionId::new("prop_stake").expect("id");
         let vault = PositionId::new("prop_vault").expect("id");
-        let mut ledger = LotLedger::new(BASE_USDC, method);
+        let mut ledger = LotLedger::new(BASE_CURRENCY, method);
         book_lot(&mut ledger, &stake, ("claim", REWARD), claim_qty, claim_value, CashFlowKind::YieldOrIncentiveClaim);
 
         let [vault_leg, recipient_leg] = split_legs(claim_qty, [vault_weight, 10_000 - vault_weight]);
