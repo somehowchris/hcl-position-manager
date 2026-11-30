@@ -13,6 +13,12 @@
 //! one lot per acquisition: a slice that returns to a position holding the rest of its lot rejoins
 //! it.
 //!
+//! The relief order is chronological, not the order of booking: an acquisition booked after lots
+//! acquired later (a backdated one) is relieved before them, so it changes which basis a later
+//! `Fifo` relief realises. Lots acquired at the same time are relieved in the order they were
+//! booked, so acquisitions booked in time order, as a replay in block order books them, are
+//! relieved in booking order.
+//!
 //! Each internal transfer moves exactly the basis it reports from one position to the other, so
 //! the ledger's total basis is always conserved, and so are each acquisition's quantity and date.
 //! What a round trip of internal transfers that brings back every slice it moved leaves in each
@@ -454,7 +460,10 @@ impl LotLedger {
     /// Records a lot acquisition (deposit, rebalance buy, or claimed reward entering inventory).
     ///
     /// The lot gets the next [`AcquisitionSeq`] and takes its place in its position's relief
-    /// order: after every open lot acquired at the same time or earlier. A
+    /// order by acquisition time, not by booking: after every open lot acquired at the same time
+    /// or earlier and before every open lot acquired later. A backdated acquisition is therefore
+    /// relieved before lots booked ahead of it, and a later `Fifo` relief realises against its
+    /// basis first; acquisitions booked in time order are relieved in booking order. A
     /// [`CashFlowKind::YieldOrIncentiveClaim`] acquisition books its `cost_base` (the reward's
     /// value when claimed) as ordinary income, so the claim keeps the `PnL` identity of
     /// [`Self::verify_pnl_conservation`] balanced (`SPEC-12 §5.1`).
