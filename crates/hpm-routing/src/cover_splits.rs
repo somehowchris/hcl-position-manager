@@ -9,6 +9,7 @@ use alloy_primitives::U256;
 use hpm_pool_state::PoolSnapshot;
 use smallvec::SmallVec;
 
+use crate::error::RoutingError;
 use crate::num::u256_mul_div_floor;
 use crate::replay::{ProbeOutput, ShapeProbe, SplitShape};
 use crate::subgraph::CandidatePath;
@@ -20,6 +21,7 @@ const MAX_GRID_NODES: u32 = 65_536;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CoverTarget {
+    pub(super) demand_index: usize,
     pub(super) output: U256,
     pub(super) ceiling: U256,
     pub(super) reference_floor: U256,
@@ -36,6 +38,18 @@ impl CoverTarget {
             && self
                 .floor_at(input)
                 .is_some_and(|floor| output.floor >= floor)
+    }
+
+    pub(super) fn price_breach(self, input: U256, output: ProbeOutput) -> Option<RoutingError> {
+        if output.amount < self.output {
+            return None;
+        }
+        let reference_floor = self.floor_at(input)?;
+        (output.floor < reference_floor).then_some(RoutingError::PriceDeviation {
+            demand_index: self.demand_index,
+            enforceable_out: output.floor,
+            reference_floor,
+        })
     }
 }
 
@@ -55,6 +69,7 @@ pub(super) struct GridOutcome {
     pub(super) cover: Option<(SplitShape, U256)>,
     pub(super) max_out: U256,
     pub(super) complete: bool,
+    pub(super) price_breach: Option<RoutingError>,
 }
 
 pub(super) fn search_cover_splits(
@@ -110,6 +125,7 @@ pub(super) fn search_cover_splits(
         nodes_left: MAX_GRID_NODES,
         best: None,
         max_out: U256::ZERO,
+        price_breach: None,
     };
     search.visit(&candidates, 0, ProbeOutput::default(), &mut SmallVec::new());
     let disjoint = paths.iter().enumerate().all(|(index, path)| {
@@ -128,6 +144,7 @@ pub(super) fn search_cover_splits(
         }),
         max_out: search.max_out,
         complete: exact_grid && disjoint && search.nodes_left != 0,
+        price_breach: search.price_breach,
     }
 }
 
@@ -140,6 +157,7 @@ struct GridSearch<'a, 'p> {
     nodes_left: u32,
     best: Option<(u128, U256, GridLegs<'a, 'p>)>,
     max_out: U256,
+    price_breach: Option<RoutingError>,
 }
 
 impl<'a, 'p> GridSearch<'a, 'p> {
@@ -151,13 +169,17 @@ impl<'a, 'p> GridSearch<'a, 'p> {
         legs: &mut GridLegs<'a, 'p>,
     ) {
         self.max_out = self.max_out.max(output.amount);
-        if self.target.admits(U256::from(spent), output) {
+        let input = U256::from(spent);
+        if self.target.admits(input, output) {
             if self.best.as_ref().is_none_or(|(input, floor, _)| {
                 spent < *input || (spent == *input && output.floor > *floor)
             }) {
                 self.best = Some((spent, output.floor, legs.clone()));
             }
             return;
+        }
+        if self.price_breach.is_none() {
+            self.price_breach = self.target.price_breach(input, output);
         }
         if legs.len() >= self.max_splits {
             return;

@@ -925,17 +925,14 @@ fn cover_candidates(
     // 5. Verify cover and price floor at the concrete input.
     let eval_t0 = gate.now_us();
     let mut evaluated = evaluate_covering(ctx, snapshot, trade, &memo, target, &mut stats)?;
-    let mut max_out = memo.max_out();
     let mut complete = !splits_allowed;
-    let has_admissible = evaluated
-        .iter()
-        .any(|eval| target.admits(eval.replay.total_amount_in, evaluated_probe(eval)));
     let has_capped_path = capacities.iter().any(|capacity| {
         !capacity.max_out.is_zero() && capacity.max_in < ceiling.min(U256::from(u128::MAX))
     });
     if splits_allowed
         && gate.admits_evaluation(split_shapes)
-        && ((has_capped_path && ceiling <= U256::from(EXACT_GRID_CEILING)) || !has_admissible)
+        && ((has_capped_path && ceiling <= U256::from(EXACT_GRID_CEILING))
+            || evaluated.candidates.is_empty())
     {
         let mut path_caps: SmallVec<[Option<U256>; 24]> =
             core::iter::repeat_n(None, subgraph.paths.len()).collect();
@@ -951,50 +948,48 @@ fn cover_candidates(
             target,
             request.max_splits,
         );
-        max_out = max_out.max(grid.max_out);
+        evaluated.max_out = evaluated.max_out.max(grid.max_out);
         complete = grid.complete;
+        if let Some(reason) = grid.price_breach {
+            evaluated.rejection.get_or_insert(reason);
+        }
         if let Some((shape, amount_in)) = grid.cover {
             stats.evaluations = stats.evaluations.saturating_add(1);
-            let eval = evaluate_shape_at(
+            let replay = evaluate_shape_at(
                 ctx,
                 snapshot,
                 trade,
                 &shape,
                 ConvexBackendUsed::CapacitySplit,
                 amount_in,
-            )?;
-            if !target.admits(amount_in, evaluated_probe(&eval)) {
-                return Err(RoutingError::InvariantViolated(
-                    "allocation grid and exact replay diverged",
-                ));
+            );
+            if !evaluated.accept_repair(replay, target, amount_in)? {
+                // The grid proposes only one allocation. A local failure of its full replay
+                // leaves any alternatives that the grid did not propose unverified.
+                complete = false;
             }
-            evaluated.push(eval);
         }
     }
-    if evaluated.is_empty() {
-        return Err(if complete {
-            RoutingError::CoverUnreachable {
-                amount_out,
-                max_out,
-            }
-        } else {
+    if evaluated.candidates.is_empty() {
+        let max_out = evaluated.max_out;
+        return Err(if evaluated.floor_incomplete || !complete {
             RoutingError::CoverSearchIncomplete {
                 amount_out,
                 max_out,
             }
+        } else {
+            evaluated
+                .rejection
+                .unwrap_or(RoutingError::CoverUnreachable {
+                    amount_out,
+                    max_out,
+                })
         });
-    }
-    let admits = |eval: &EvaluatedActiveSet| {
-        target.admits(eval.replay.total_amount_in, evaluated_probe(eval))
-    };
-    if evaluated.iter().any(admits) {
-        evaluated.retain(admits);
     }
     stats = stats.with_replay_us(gate.elapsed_us(eval_t0));
 
-    // 6. Cheapest first.
     Ok(TradeSearch {
-        ranked: SmallVec::from_vec(rank_by_input_cost(evaluated)),
+        ranked: SmallVec::from_vec(rank_by_input_cost(evaluated.candidates)),
         stats,
     })
 }
@@ -1017,6 +1012,7 @@ fn cover_target(
             "exact-output contributor is missing",
         ))?;
     Ok(CoverTarget {
+        demand_index: *demand_index,
         output: amount_out,
         ceiling: trade.amount_in,
         reference_floor: demand.min_amount_out,
@@ -1106,15 +1102,50 @@ const fn evaluated_probe(eval: &EvaluatedActiveSet) -> ProbeOutput {
     }
 }
 
-/// Evaluates every covering shape at its least gross cover and, when necessary, looks for the
-/// first subsequent input that also meets the scaled reference floor.
-///
-/// A shape whose evaluation fails (gas, or a fault its probe cannot see, such as a pool without
-/// an address) is dropped as Stage 3 drops it.
-///
-/// # Errors
-///
-/// [`RoutingError::InvariantViolated`] when a replay disagrees with the probe of its shape.
+#[derive(Default)]
+struct CoverEvaluations {
+    candidates: Vec<EvaluatedActiveSet>,
+    rejection: Option<RoutingError>,
+    floor_incomplete: bool,
+    max_out: U256,
+}
+
+impl CoverEvaluations {
+    fn optional_replay(
+        &mut self,
+        replay: Result<EvaluatedActiveSet, RoutingError>,
+    ) -> Result<Option<EvaluatedActiveSet>, RoutingError> {
+        match replay {
+            Ok(eval) => Ok(Some(eval)),
+            Err(error) if error.is_trade_local() => {
+                self.rejection.get_or_insert(error);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn accept_repair(
+        &mut self,
+        replay: Result<EvaluatedActiveSet, RoutingError>,
+        target: CoverTarget,
+        input: U256,
+    ) -> Result<bool, RoutingError> {
+        let Some(eval) = self.optional_replay(replay)? else {
+            return Ok(false);
+        };
+        if !target.admits(input, evaluated_probe(&eval)) {
+            return Err(RoutingError::InvariantViolated(
+                "cover repair and exact replay diverged",
+            ));
+        }
+        self.candidates.push(eval);
+        Ok(true)
+    }
+}
+
+/// Replays each shape's first gross cover. A shape rejected on price gets a bounded search for
+/// the first larger input that also meets the reference floor.
 fn evaluate_covering(
     ctx: &SolveCtx<'_, '_>,
     snapshot: &PoolSnapshot,
@@ -1122,18 +1153,24 @@ fn evaluate_covering(
     memo: &CoverMemo<'_>,
     target: CoverTarget,
     stats: &mut SearchStats,
-) -> Result<Vec<EvaluatedActiveSet>, RoutingError> {
-    let mut evaluated = Vec::with_capacity(memo.searched.len());
+) -> Result<CoverEvaluations, RoutingError> {
+    let mut evaluated = CoverEvaluations {
+        candidates: Vec::with_capacity(memo.searched.len()),
+        max_out: memo.max_out(),
+        ..CoverEvaluations::default()
+    };
     for (searched, solution) in memo.covered() {
+        evaluated.max_out = evaluated.max_out.max(solution.amount_out);
         stats.evaluations = stats.evaluations.saturating_add(1);
-        let Ok(mut eval) = evaluate_shape_at(
+        let replay = evaluate_shape_at(
             ctx,
             snapshot,
             trade,
             &searched.shape,
             searched.backend,
             solution.amount_in,
-        ) else {
+        );
+        let Some(eval) = evaluated.optional_replay(replay)? else {
             continue;
         };
         if eval.replay.total_amount_out != solution.amount_out {
@@ -1141,29 +1178,37 @@ fn evaluate_covering(
                 "an exact-output probe and the replay of its shape diverged",
             ));
         }
-        if !target.admits(solution.amount_in, evaluated_probe(&eval))
-            && let Some(input) =
-                next_floor_cover(snapshot, &searched.shape, target, solution.amount_in)
-        {
-            stats.evaluations = stats.evaluations.saturating_add(1);
-            let next = evaluate_shape_at(
-                ctx,
-                snapshot,
-                trade,
-                &searched.shape,
-                searched.backend,
-                input,
-            )?;
-            if !target.admits(input, evaluated_probe(&next)) {
-                return Err(RoutingError::InvariantViolated(
-                    "floor probe and exact replay diverged",
-                ));
+        let Some(breach) = target.price_breach(solution.amount_in, evaluated_probe(&eval)) else {
+            evaluated.candidates.push(eval);
+            continue;
+        };
+        evaluated.rejection.get_or_insert(breach);
+        match next_floor_cover(snapshot, &searched.shape, target, solution.amount_in)? {
+            FloorSearch::Found(input) => {
+                stats.evaluations = stats.evaluations.saturating_add(1);
+                let replay = evaluate_shape_at(
+                    ctx,
+                    snapshot,
+                    trade,
+                    &searched.shape,
+                    searched.backend,
+                    input,
+                );
+                if !evaluated.accept_repair(replay, target, input)? {
+                    evaluated.floor_incomplete = true;
+                }
             }
-            eval = next;
+            FloorSearch::Exhausted => {}
+            FloorSearch::Incomplete => evaluated.floor_incomplete = true,
         }
-        evaluated.push(eval);
     }
     Ok(evaluated)
+}
+
+enum FloorSearch<T> {
+    Found(T),
+    Exhausted,
+    Incomplete,
 }
 
 /// A rounded reference check can alternate between passing and failing. Test the next input,
@@ -1174,36 +1219,44 @@ fn next_floor_cover(
     shape: &SplitShape,
     target: CoverTarget,
     gross_cover: U256,
-) -> Option<U256> {
+) -> Result<FloorSearch<U256>, RoutingError> {
     let mut probe = ShapeProbe::new(snapshot, shape);
     let ceiling = target.ceiling.min(U256::from(u128::MAX));
     let one = U256::from(1u64);
     let mut input = gross_cover;
     let mut remaining = crate::MAX_BISECTION_ITERATIONS;
-    while remaining != 0 && input < ceiling {
-        input = input.checked_add(one)?;
+    while input < ceiling {
+        if remaining == 0 {
+            return Ok(FloorSearch::Incomplete);
+        }
+        input = input.saturating_add(one);
         remaining = remaining.saturating_sub(1);
-        let Ok(output) = probe.quote(input, target.slippage_bps) else {
-            continue;
+        let output = match probe.quote(input, target.slippage_bps) {
+            Ok(output) => output,
+            Err(error) if error.is_trade_local() => continue,
+            Err(error) => return Err(error),
         };
         if target.admits(input, output) {
-            return Some(input);
+            return Ok(FloorSearch::Found(input));
         }
-        let fixed_floor = target.floor_at(input)?;
-        let (next, output) = next_cover_at_fixed_floor(
+        let fixed_floor = target.floor_at(input).ok_or(RoutingError::MathOverflow)?;
+        match next_cover_at_fixed_floor(
             &mut probe,
             target,
             input,
             ceiling,
             fixed_floor,
             &mut remaining,
-        )?;
-        if target.admits(next, output) {
-            return Some(next);
+        )? {
+            FloorSearch::Found((next, output)) if target.admits(next, output) => {
+                return Ok(FloorSearch::Found(next));
+            }
+            FloorSearch::Found((next, _)) => input = next,
+            FloorSearch::Exhausted => return Ok(FloorSearch::Exhausted),
+            FloorSearch::Incomplete => return Ok(FloorSearch::Incomplete),
         }
-        input = next;
     }
-    None
+    Ok(FloorSearch::Exhausted)
 }
 
 /// First larger input whose output reaches both fixed thresholds. A later input's required
@@ -1216,13 +1269,13 @@ fn next_cover_at_fixed_floor(
     ceiling: U256,
     fixed_floor: U256,
     remaining: &mut u32,
-) -> Option<(U256, ProbeOutput)> {
+) -> Result<FloorSearch<(U256, ProbeOutput)>, RoutingError> {
     let one = U256::from(1u64);
-    let mut end = ceiling.checked_add(one)?;
+    let mut end = ceiling.saturating_add(one);
     let mut cover = None;
     while end.saturating_sub(short) > one {
         if *remaining == 0 {
-            return None;
+            return Ok(FloorSearch::Incomplete);
         }
         *remaining = remaining.saturating_sub(1);
         let input = short.saturating_add(end.saturating_sub(short).wrapping_shr(1));
@@ -1232,13 +1285,14 @@ fn next_cover_at_fixed_floor(
                 end = input;
             }
             Ok(_) => short = input,
-            Err(_) => {
+            Err(error) if error.is_trade_local() => {
                 cover = None;
                 end = input;
             }
+            Err(error) => return Err(error),
         }
     }
-    cover
+    Ok(cover.map_or(FloorSearch::Exhausted, FloorSearch::Found))
 }
 
 /// Stage-2/3 rounds an exact-output trade runs at its least covering input (design §5.5): a

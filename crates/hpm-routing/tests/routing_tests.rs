@@ -2993,8 +2993,8 @@ fn price_deviation_floor_below_the_reference_is_unroutable() {
     );
 
     // An exact-output deficit through the same pool overpays its input instead: 10 tokens cost
-    // about 1,033 USDC against 1,000 at the reference. Its reference floor (2,000 USDC buys 20
-    // tokens, less 50 bps) is scaled to the input spent, so the overpayment misses it too.
+    // about 1,033 USDC against 1,000 at the reference. The scaled reference floor fails at that
+    // input. The bounded follow-up cannot rule out every later input at token precision.
     let ceiling = U256::from(2_000 * UNIT);
     let ceiling_floor = U256::from(20 * WAD) * U256::from(9_950u64) / U256::from(10_000u64);
     let deficit = [TokenDemand::cover_deficit(
@@ -3013,11 +3013,8 @@ fn price_deviation_floor_below_the_reference_is_unroutable() {
         .expect("the deficit carries over");
     assert_eq!(contributors, [0]);
     assert!(
-        matches!(
-            reason,
-            RoutingError::PriceDeviation { demand_index: 0, enforceable_out, reference_floor }
-                if enforceable_out < reference_floor && *reference_floor < ceiling_floor
-        ),
+        matches!(reason, RoutingError::CoverSearchIncomplete { amount_out, max_out }
+            if *amount_out == U256::from(10 * WAD) && max_out >= amount_out),
         "{reason}"
     );
 }
@@ -3616,6 +3613,86 @@ fn exact_out_uses_the_first_input_that_also_meets_the_rounded_floor() {
 }
 
 #[test]
+fn exact_out_floor_budget_reports_incomplete() {
+    let (snapshot, block, assets) = pair_snapshot(&[vault(1, 1, 2_000_000)]).expect("vault");
+    let mut request = cover_request(
+        block,
+        assets,
+        U256::from(2_000_000u64),
+        U256::from(1_000_001u64),
+        U256::from(1_999_801u64),
+        1,
+    )
+    .expect("request");
+    request.max_slippage_bps = 1;
+    // The proportional reference floor can hold at a later input despite exhausting probes.
+    let witness = 1_005_026u64;
+    assert!(witness * 9_999 / 10_000 >= witness * 1_999_801 / 2_000_000);
+    let outcome = route_one(&snapshot, &request).expect("conservation");
+    assert!(
+        matches!(
+            unroutable(&outcome),
+            Some((_, RoutingError::CoverSearchIncomplete { .. }))
+        ),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn exact_out_optional_grid_pricing_failure_keeps_the_verified_route() {
+    let (mut snapshot, block, assets) = pair_snapshot(&[
+        vault(1, 1, 20),
+        vault(1, 2, 3),
+        vault(1, 2, 3),
+        vault(1, 1, 200_000),
+    ])
+    .expect("vaults");
+    let direct = [TokenId(0), TokenId(1)];
+    let pricing = [TokenId(2), TokenId(1)];
+    let locators = (0..4)
+        .map(|row_index| PoolLocator {
+            protocol_tag: PoolKindTag::Erc4626,
+            flags: default_pool_flags(),
+            row_index,
+        })
+        .collect();
+    snapshot.csr =
+        PoolGraphCsr::build(3, &[&direct, &direct, &direct, &pricing], locators).expect("CSR");
+    *snapshot
+        .erc4626
+        .asset_token
+        .get_mut(3)
+        .expect("pricing row") = TokenId(2);
+    snapshot
+        .tokens
+        .get_mut(1)
+        .expect("output token")
+        .base_price_hint_e18 = 0;
+
+    let mut request = cover_request(
+        block,
+        assets,
+        U256::from(20u64),
+        U256::from(10u64),
+        U256::ZERO,
+        2,
+    )
+    .expect("request");
+    request.base_currency = AssetId::native(Chain::Base);
+    request.max_hops = 1;
+    let unpriced = route_one(&snapshot, &request).expect("conservation");
+    let split = routed(&unpriced).expect("with no gas cost, the split covers");
+    assert_eq!(split.amount_in, U256::from(5u64));
+    assert_eq!(split.legs.len(), 2);
+
+    request.gas_price_wei = 1;
+    let outcome = route_one(&snapshot, &request).expect("conservation");
+    let trade = routed(&outcome).expect("the sole priced path remains available");
+    assert_eq!(trade.amount_in, U256::from(10u64));
+    assert_eq!(trade.legs.len(), 1);
+}
+
+#[test]
 fn exact_out_can_leave_both_capped_legs_below_capacity() {
     let (snapshot, block, assets) =
         pair_snapshot(&[vault(2, 3, 5), vault(3, 2, 6), vault(3, 4, 5)]).expect("vaults");
@@ -3635,6 +3712,22 @@ fn exact_out_can_leave_both_capped_legs_below_capacity() {
         assert_eq!(trade.amount_out, U256::from(10u64));
         assert_eq!(trade.legs.len(), 2);
     }
+    let request = cover_request(
+        block,
+        assets,
+        U256::from(7u64),
+        U256::from(10u64),
+        U256::from(11u64),
+        3,
+    )
+    .expect("request");
+    let outcome = route_one(&snapshot, &request).expect("conservation");
+    assert!(
+        matches!(unroutable(&outcome), Some((_, RoutingError::PriceDeviation {
+            enforceable_out, reference_floor, ..
+        })) if *enforceable_out == U256::from(10u64) && *reference_floor == U256::from(11u64)),
+        "{outcome:?}"
+    );
 }
 
 #[test]
