@@ -4,7 +4,10 @@
 //! (`SPEC-03`, `ADR-003`, `SIM-002`, `FC-01`, `FC-10`).
 //!
 //! Strictly enforces:
-//! - ZERO account impersonation or cheatcodes anywhere in this crate.
+//! - ZERO account impersonation and ZERO balance, storage, code or nonce cheats anywhere in this
+//!   crate.
+//! - Anvil dev account #0 only funds fresh keys; no other dev account plays any role
+//!   ([`admit_account`]).
 //! - ZERO `alloy-signer-local` imports (all transaction signing delegates strictly to `hpm-exec`).
 //! - Real ECDSA-signed EIP-1559 funding transfers, contract deployments, competing transactions, and
 //!   `ExecutionId`-gated `DeFi` settlement bundles executed against live ephemeral `anvil` nodes.
@@ -14,6 +17,7 @@
 pub mod error;
 pub mod fixtures;
 pub mod harness;
+pub mod node;
 
 pub use error::ForkProofError;
 pub use fixtures::{
@@ -23,9 +27,13 @@ pub use fixtures::{
     load_guard_creation_bytecode, runtime_codehash_from_hex,
 };
 pub use harness::{
-    AnvilLaunchConfig, CANONICAL_BASE_WETH9, CANONICAL_MAINNET_WETH9, CANONICAL_MULTICALL3,
-    DeployedProofSuite, EphemeralAnvilHarness, LiveForkProofReport, build_authorised_proof_mandate,
+    CANONICAL_BASE_WETH9, CANONICAL_MAINNET_WETH9, CANONICAL_MULTICALL3, DeployedProofSuite,
+    EphemeralAnvilHarness, LiveForkProofReport, build_authorised_proof_mandate,
     run_live_rpc_fork_proof, workspace_root_dir, zero_l1_fee_base_config,
+};
+pub use node::{
+    ANVIL_DEV_ACCOUNTS, AccountRefusal, AnvilLaunchConfig, AnvilNode, BaseUpgradeName, ForkSource,
+    PinnedForkBlock, ProofRole, admit_account, anvil_args, dev_account_index,
 };
 
 /// Canonical schema version for fork proof attestations.
