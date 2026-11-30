@@ -5,15 +5,17 @@ rules:
   # (metric names such as "evm_sim_requests_total" are legitimate), so methods are banned by name,
   # and every name is banned under all four prefixes the node's aliases use (anvil_, hardhat_,
   # tenderly_, evm_), in any letter case, in camelCase (the RPC name) and in snake_case (alloy's
-  # typed AnvilApi, such as anvil_set_balance), not only the spellings known today:
+  # typed AnvilApi, such as anvil_set_balance), not only the spellings known today. A name is
+  # matched whole: no letter, digit or underscore on either side, so an identifier that only
+  # contains one (previous_anvil_reset, my_evm_mine, last_evm_snapshot_id) is another name:
   #   impersonation: impersonateAccount stopImpersonatingAccount autoImpersonateAccount
   #                  impersonateSignature sendImpersonatedTransaction
   #   state cheats:  setBalance addBalance setStorageAt setCode setNonce setAccountNonce dealERC20
   #                  setERC20Balance setERC20Allowance setRpcUrl setChainId setCoinbase setExecutor
   #                  setBlockGasLimit setMinGasPrice setNextBlockBaseFeePerGas dropTransaction
   #                  dropAllTransactions removePoolTransactions, and the node flags that load
-  #                  state or mine on a timer (--load-state --state --init --block-time
-  #                  --mixed-mining)
+  #                  state or mine on a timer (--load-state --block-time --mixed-mining
+  #                  anywhere; --state and --init in the node's own argument list)
   #   rewinds:       snapshot revert reset rollback reorg loadState   (banned everywhere, C2)
   #   clock:         increaseTime setNextBlockTimestamp setTime mine mine_detailed
   #                  setBlockTimestampInterval removeBlockTimestampInterval setIntervalMining
@@ -40,9 +42,11 @@ rules:
       reach the same states (hardhat_setBalance, hardhat_setStorageAt, hardhat_setCode,
       hardhat_setNonce, hardhat_mine, evm_snapshot, evm_revert, anvil_snapshot, anvil_revert,
       anvil_reset, anvil_rollback, anvil_reorg, anvil_loadState,
-      anvil_setBlockTimestampInterval), and no node may be started with --state or --init. A
-      key, a helper or a function that merely starts with a prefix takes another name. Fund fresh
-      keys and sign real transactions instead.
+      anvil_setBlockTimestampInterval), and no node may be started with --state or --init (the
+      flags are refused anywhere in fork-proof code unless they are an argument of another program
+      named in a string literal, such as Command::new("gh")). A key, a helper or a function that
+      merely starts with a prefix takes another name. Fund fresh keys and sign real transactions
+      instead.
     metadata:
       category: security
       hpm_spec: "ADR-003 C8 / SPEC-03"
@@ -52,8 +56,14 @@ rules:
           - pattern-regex: '^[^\n]*\b(?!evm_increaseTime\b)(?:anvil|hardhat|tenderly|evm)_[a-z0-9]*[A-Z][^\n]*'
           - pattern-regex: '^[^\n]*\b(?!(?:evm_mine|evm_increase_time)\b)(?:anvil|hardhat|tenderly|evm)_\w+\s*(?:::\s*<[^\n]*?>\s*)?\([^\n]*'
           - pattern-regex: '^[^\n]*\bvm\.[A-Za-z][^\n]*'
-          # The node flags that load a state dump or a genesis, however the command is built.
-          - pattern-regex: '^[^\n]*"--(?:state|init)\b[^\n]*'
+          # The node flags that load a state dump or a genesis, however the command is built,
+          # unless the literal is an argument of another program named in a string literal
+          # (Command::new("gh")..., to the end of that statement, or the first later statement
+          # on the variable it is bound to).
+          - patterns:
+              - pattern-regex: '"--(?:state|init)(?![\w-])[^"\n]*"'
+              - pattern-not-regex: 'Command::new\(\s*"(?![^"\n]*(?i:anvil))[^"\n]*"\s*\)(?:(?!;)[\s\S])*'
+              - pattern-not-regex: '\blet\s+(?:mut\s+)?(?<v>[A-Za-z_]\w*)\s*(?::[^=;\n]*)?=\s*(?:[\w:]*::)?Command::new\(\s*"(?![^"\n]*(?i:anvil))[^"\n]*"\s*\)(?:(?!\blet\s+(?:mut\s+)?\k<v>\b)[\s\S])*?\b\K\k<v>\s*\.\s*args?\s*\((?:(?!;)[\s\S])*'
       - pattern-not-regex: '^[ \t]*(?://(?![^\n]*\*/)|/\*(?![^\n]*\*/[^\n]*\S))[^"\n]*$'
     paths:
       include:
@@ -74,23 +84,31 @@ rules:
       setChainId, setCoinbase, setExecutor, setBlockGasLimit, setMinGasPrice,
       setNextBlockBaseFeePerGas, dropTransaction, dropAllTransactions, removePoolTransactions,
       vm.deal, vm.store, vm.etch, or a node started with --load-state, --block-time,
-      --mixed-mining, or --state or --init on a line that names anvil) or rewind the clock or the state (snapshot, revert, reset,
-      rollback, reorg, loadState; ADR-003 C2), under any of the anvil_, hardhat_, tenderly_ or
-      evm_ prefixes, in camelCase or in alloy's snake_case (anvil_set_balance), ChainClock
-      included. Fund fresh keys and sign real transactions instead. Fork-proof code is held to
-      the closed allowlist of hpm-rust-no-vm-prank-or-impersonate as well.
+      --mixed-mining, or --state or --init in the node's own argument list: a Command::new(..)
+      whose program names anvil, a later .arg(..) or .args(..) on the variable it is bound to, or
+      an argument vector whose first element names anvil) or rewind the clock or the state
+      (snapshot, revert, reset, rollback, reorg, loadState; ADR-003 C2), under any of the anvil_,
+      hardhat_, tenderly_ or evm_ prefixes, in camelCase or in alloy's snake_case
+      (anvil_set_balance), ChainClock included. A method name is matched whole, not inside a
+      longer identifier. Fund fresh keys and sign real transactions instead. Fork-proof code is
+      held to the closed allowlist of hpm-rust-no-vm-prank-or-impersonate as well.
     metadata:
       category: security
       hpm_spec: "ADR-003 C2 / C8 / SPEC-03"
     patterns:
       - pattern-either:
-          - pattern-regex: '^[^\n]*(?i:(?:anvil|hardhat|tenderly|evm)_(?:impersonateAccount|impersonate_account|stopImpersonatingAccount|stop_impersonating_account|autoImpersonateAccount|auto_impersonate_account|impersonateSignature|impersonate_signature|sendImpersonatedTransaction|send_impersonated_transaction))\b[^\n]*'
-          - pattern-regex: '^[^\n]*(?i:(?:anvil|hardhat|tenderly|evm)_(?:setBalance|set_balance|addBalance|add_balance|setStorageAt|set_storage_at|setCode|set_code|setNonce|set_nonce|setAccountNonce|set_account_nonce|dealERC20|deal_erc20|setERC20Balance|set_erc20_balance|setERC20Allowance|set_erc20_allowance|setRpcUrl|set_rpc_url|setChainId|set_chain_id|setCoinbase|set_coinbase|setExecutor|set_executor|setBlockGasLimit|set_block_gas_limit|setMinGasPrice|set_min_gas_price|setNextBlockBaseFeePerGas|set_next_block_base_fee_per_gas|dropTransaction|drop_transaction|dropAllTransactions|drop_all_transactions|removePoolTransactions|remove_pool_transactions))\b[^\n]*'
-          - pattern-regex: '^[^\n]*(?i:(?:anvil|hardhat|tenderly|evm)_(?:snapshot|revert|reset|rollback|reorg|loadState|load_state))\b[^\n]*'
+          - pattern-regex: '^[^\n]*(?<![A-Za-z0-9_])(?i:(?:anvil|hardhat|tenderly|evm)_(?:impersonateAccount|impersonate_account|stopImpersonatingAccount|stop_impersonating_account|autoImpersonateAccount|auto_impersonate_account|impersonateSignature|impersonate_signature|sendImpersonatedTransaction|send_impersonated_transaction))\b[^\n]*'
+          - pattern-regex: '^[^\n]*(?<![A-Za-z0-9_])(?i:(?:anvil|hardhat|tenderly|evm)_(?:setBalance|set_balance|addBalance|add_balance|setStorageAt|set_storage_at|setCode|set_code|setNonce|set_nonce|setAccountNonce|set_account_nonce|dealERC20|deal_erc20|setERC20Balance|set_erc20_balance|setERC20Allowance|set_erc20_allowance|setRpcUrl|set_rpc_url|setChainId|set_chain_id|setCoinbase|set_coinbase|setExecutor|set_executor|setBlockGasLimit|set_block_gas_limit|setMinGasPrice|set_min_gas_price|setNextBlockBaseFeePerGas|set_next_block_base_fee_per_gas|dropTransaction|drop_transaction|dropAllTransactions|drop_all_transactions|removePoolTransactions|remove_pool_transactions))\b[^\n]*'
+          - pattern-regex: '^[^\n]*(?<![A-Za-z0-9_])(?i:(?:anvil|hardhat|tenderly|evm)_(?:snapshot|revert|reset|rollback|reorg|loadState|load_state))\b[^\n]*'
           - pattern-regex: '^[^\n]*(?:\bvm\.(?:prank|startPrank|deal|store|etch)\b|--(?:auto-impersonate|load-state|block-time|mixed-mining)\b|\b(?i:eth_(?:sendUnsignedTransaction|send_unsigned_transaction))\b)[^\n]*'
-          # --state and --init are common flag names (gh issue list --state); they are anvil's
-          # state loaders on a line that names anvil (and anywhere in fork-proof code, below).
-          - pattern-regex: '^[^\n]*(?:(?i:\banvil\b)[^\n]*--(?:state|init)\b|--(?:state|init)\b[^\n]*(?i:\banvil\b))[^\n]*'
+          # --state and --init are common flag names (gh issue list --state); they are the node's
+          # state loaders in the node's own argument list: a Command::new(..) whose program names
+          # anvil, through the end of its statement; later statements on the variable it is bound
+          # to (let mut cmd = Command::new("anvil"); ... cmd.arg("--state")); and an argument
+          # vector whose first element names anvil. The finding is the flag's own line.
+          - pattern-regex: 'Command::new\(\s*(?:[^()\n;]|\([^()\n;]*\))*?(?i:anvil)(?:[^()\n;]|\([^()\n;]*\))*\)(?:(?!;)[\s\S])*?\K"--(?:state|init)(?![\w-])[^\n]*'
+          - pattern-regex: '\blet\s+(?:mut\s+)?(?<v>[A-Za-z_]\w*)\s*(?::[^=;\n]*)?=\s*(?:[\w:]*::)?Command::new\(\s*(?:[^()\n;]|\([^()\n;]*\))*?(?i:anvil)(?:[^()\n;]|\([^()\n;]*\))*\)(?:(?!\blet\s+(?:mut\s+)?\k<v>\b)[\s\S])*?\b\k<v>\s*\.\s*args?\s*\((?:(?!;)[\s\S])*?\K"--(?:state|init)(?![\w-])[^\n]*'
+          - pattern-regex: '\[\s*(?:"[^"\n]*(?i:anvil)[^"\n]*"|[\w.]*?(?i:anvil)[\w.]*)\s*,[^\]]*?\K"--(?:state|init)(?![\w-])[^\n]*'
       - pattern-not-regex: '^[ \t]*(?://(?![^\n]*\*/)|/\*(?![^\n]*\*/[^\n]*\S))[^"\n]*$'
     paths:
       include:
@@ -114,12 +132,12 @@ rules:
       hardhat_, tenderly_ or evm_ prefixes, in camelCase or snake_case, is forbidden everywhere,
       and rewinds are banned by hpm-rust-no-impersonation-or-state-cheats); production crates,
       binaries, xtask, Rust examples and every test, end-to-end tests included, never move a
-      node's clock.
+      node's clock. A method name is matched whole, not inside a longer identifier.
     metadata:
       category: security
       hpm_spec: "ADR-003 C4 / SPEC-03"
     patterns:
-      - pattern-regex: '^[^\n]*(?i:(?:anvil|hardhat|tenderly|evm)_(?:increaseTime|increase_time|setNextBlockTimestamp|set_next_block_timestamp|setTime|set_time|mine|mine_detailed|mineDetailed|setBlockTimestampInterval|set_block_timestamp_interval|removeBlockTimestampInterval|remove_block_timestamp_interval|setIntervalMining|set_interval_mining|setAutomine|set_automine|setAutoMine|set_auto_mine))\b[^\n]*'
+      - pattern-regex: '^[^\n]*(?<![A-Za-z0-9_])(?i:(?:anvil|hardhat|tenderly|evm)_(?:increaseTime|increase_time|setNextBlockTimestamp|set_next_block_timestamp|setTime|set_time|mine|mine_detailed|mineDetailed|setBlockTimestampInterval|set_block_timestamp_interval|removeBlockTimestampInterval|remove_block_timestamp_interval|setIntervalMining|set_interval_mining|setAutomine|set_automine|setAutoMine|set_auto_mine))\b[^\n]*'
       - pattern-not-regex: '^[ \t]*(?://(?![^\n]*\*/)|/\*(?![^\n]*\*/[^\n]*\S))[^"\n]*$'
     paths:
       include:

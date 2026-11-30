@@ -172,3 +172,23 @@ anvil --init genesis.json &
   --state "$WORK/state.json" &
 # ok: hpm-scripts-no-impersonation-or-state-cheats
 gh issue list --state open --limit 200 --json title
+# The node's own argument list, wherever the command starts and however it is wrapped.
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+nohup anvil --fork-url "$RPC" --state "$WORK/state.json" >/dev/null 2>&1 &
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+cd "$WORK" && timeout 600 "$BIN/base-anvil" --port 8547 --init genesis.json
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+ANVIL_IP_ADDR=127.0.0.1 ${ANVIL:-anvil} \
+  --port 8548 \
+  --state="$WORK/state.json" &
+# Another program's --state or --init, also when its search names the node, is not the node's.
+# ok: hpm-scripts-no-impersonation-or-state-cheats
+gh issue list --search "anvil" --state open --json title
+# ok: hpm-scripts-no-impersonation-or-state-cheats
+gh issue list --search anvil \
+  --state open
+# ok: hpm-scripts-no-impersonation-or-state-cheats
+echo "anvil fork" | tee anvil.log; git init --initial-branch=main "$WORK/repo"
+# A shell name that holds a method name inside a longer name is another name.
+# ok: hpm-scripts-no-impersonation-or-state-cheats, hpm-scripts-forward-only-clock, hpm-scripts-closed-rpc-allowlist
+previous_anvil_reset=$(date +%s); my_anvil_mine_count=0; last_evm_snapshot_id=1

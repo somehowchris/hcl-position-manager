@@ -85,6 +85,38 @@ pub async fn typed_and_hidden(provider: &P) -> Result<(), ForkProofError> {
     Ok(())
 }
 
+pub fn spawn(fork_url: Option<&str>, dump: Option<&Path>) -> Result<Child, ForkProofError> {
+    // The node's own argument list, built as the harness builds it: a command bound to a variable
+    // and extended in later statements, one of them conditional.
+    let mut cmd = Command::new("anvil");
+    cmd.arg("--host")
+        .arg("127.0.0.1")
+        .arg("--silent");
+    if let Some(fork_url) = fork_url {
+        cmd.arg("--fork-url").arg(fork_url);
+    }
+    if let Some(dump) = dump {
+        // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+        cmd.arg("--state").arg(dump);
+    }
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    let seeded = Command::new("anvil").args(["--port", "0", "--init", "genesis.json"]).spawn();
+    cmd.spawn().map_err(ForkProofError::from)
+}
+
+pub fn unrelated(previous_anvil_reset_at: u64) -> Result<(), ForkProofError> {
+    // Another program's --state is its flag, not the node's, even when its search names anvil.
+    // ok: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    let issues = Command::new("gh").args(["issue", "list", "--state", "open"]).output();
+    let mut gh = Command::new("gh");
+    // ok: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    gh.args(["issue", "list", "--search", "anvil"]).arg("--state").arg("open");
+    // An identifier that holds a method name inside a longer name is another name.
+    // ok: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats, hpm-rust-clock-rpc-only-in-chain-clock
+    let previous_anvil_reset = my_evm_mine(previous_anvil_reset_at);
+    Ok(())
+}
+
 // A comment after a blank line names `anvil_setBalance` and vm.prank(who); it is skipped.
 
 // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
