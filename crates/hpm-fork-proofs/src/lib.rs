@@ -45,8 +45,8 @@ pub use node::{
     LaunchRefusal, PinnedForkBlock, ProofRole, admit_account, anvil_args,
 };
 pub use pins::{
-    BASE_ANVIL_BUILD, BASE_DENIM_PIN, BinaryRefusal, DEFAULT_BASE_FORK_URL, ForkScenario,
-    NodeBuildPin, NodeExecutable, PlatformDigest, base_anvil_bin_dir, base_fork_url,
+    BASE_ANVIL_BUILD, BASE_DENIM_PIN, BinaryRefusal, CHECKED_COPY_ENV, DEFAULT_BASE_FORK_URL,
+    ForkScenario, NodeBuildPin, NodeExecutable, PlatformDigest, base_anvil_bin_dir, base_fork_url,
 };
 
 /// Canonical schema version for fork proof attestations.

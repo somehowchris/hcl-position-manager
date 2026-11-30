@@ -124,9 +124,11 @@ impl AnvilNode {
 
     /// The executable to launch. A Base-aware node must be the pinned build
     /// ([`BASE_ANVIL_BUILD`]): its `anvil` is copied into a private read-only run directory, the
-    /// copy's SHA-256 must equal the digest compiled in for this platform, and only then does the
-    /// copy run as `--version`, which must report the pinned version and commit. The node then
-    /// runs from that same copy (design §11.1). Stock nodes are not pinned and run as configured.
+    /// copy's SHA-256 (computed in process) must equal the digest compiled in for this platform,
+    /// and only then does the copy run as `--version`, which must report the pinned version and
+    /// commit. The node then runs from that same copy, in the cleared environment of
+    /// [`NodeExecutable::command`] (design §11.1). Stock nodes are not pinned and run as
+    /// configured.
     /// The harness qualifies once before it launches a node.
     ///
     /// # Errors
@@ -527,7 +529,7 @@ pub(crate) struct NodeProcess {
 
 impl NodeProcess {
     /// Launches `executable` (what [`AnvilNode::qualify`] returned for `cfg.node`) with
-    /// [`anvil_args`] on `port`. Standard error goes to an anonymous temporary file read back by
+    /// [`anvil_args`] on `port`, through [`NodeExecutable::command`]. Standard error goes to an anonymous temporary file read back by
     /// [`Self::stderr_tail`]; standard output goes to a pipe that a thread drains and discards
     /// (the banner holds the dev keys), keeping only the node's `Listening on` line.
     pub(crate) fn start(
@@ -546,7 +548,8 @@ impl NodeProcess {
             })?;
         let mut child = run_retrying_busy(|| {
             let child_stderr = child_stderr.try_clone()?;
-            Command::new(program)
+            executable
+                .command()
                 .args(anvil_args(cfg, port))
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
