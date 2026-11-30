@@ -1,5 +1,7 @@
-//! Public routing request/response contracts, protocol bitmasks, telemetry, and external quote
-//! comparison types (`SPEC-06 §6`).
+//! Public routing request/response contracts, protocol bitmasks, solve budgets, telemetry, and
+//! external quote comparison types (`SPEC-06 §6`, design §5.5).
+
+use std::time::Instant;
 
 use alloy_primitives::{Address, B256, U256, b256, keccak256};
 use hpm_domain::{AssetId, BlockRef, ChainId, DiagCode, PositionId, ProtocolId};
@@ -98,6 +100,112 @@ impl ProtocolMask {
     }
 }
 
+/// Solver effort budget of one routing request (design §5.5).
+///
+/// Under [`Self::Iterations`] the router never reads the clock to decide anything, so equal inputs
+/// give equal routes on every machine; the clock feeds telemetry only. [`Self::WallClock`] is the
+/// anytime budget of schema 1.x requests, whose results depend on machine speed.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed solver budget model: deterministic iteration caps or a wall-clock deadline"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SolveBudget {
+    /// Deterministic iteration caps, applied to every routed trade of the request.
+    Iterations {
+        /// Interior-point iterations of the Stage-2 conic solve (`0` skips the conic seed).
+        conic: u32,
+        /// Dual-ascent iterations of the Stage-2 dual-decomposition seed (`0` skips that seed).
+        dual: u32,
+        /// Stage-3 active-set evaluations; the single-path incumbents are always evaluated, and
+        /// optional work stops once this many evaluations were spent.
+        active_sets: u32,
+    },
+    /// Anytime wall-clock budget, one deadline shared by every trade of the request.
+    WallClock {
+        /// Budget in milliseconds; at least [`SolveBudget::MIN_WALL_CLOCK_MS`] is granted.
+        ms: u64,
+    },
+}
+
+impl SolveBudget {
+    /// Conic interior-point iterations granted under [`Self::WallClock`].
+    pub const WALL_CLOCK_CONIC_ITERATIONS: u32 = 120;
+
+    /// Dual-ascent iterations granted under [`Self::WallClock`].
+    pub const WALL_CLOCK_DUAL_ITERATIONS: u32 = 48;
+
+    /// Smallest wall-clock budget granted, in milliseconds.
+    pub const MIN_WALL_CLOCK_MS: u64 = 10;
+
+    /// Longest time the conic solver may run under [`Self::WallClock`], in milliseconds.
+    pub const MAX_CONIC_WALL_CLOCK_MS: u64 = 2_000;
+
+    /// Deterministic budget for desired-state requests: the wall-clock iteration caps, and an
+    /// active-set cap well above what a complete Stage-3 search evaluates.
+    pub const DETERMINISTIC: Self = Self::Iterations {
+        conic: Self::WALL_CLOCK_CONIC_ITERATIONS,
+        dual: Self::WALL_CLOCK_DUAL_ITERATIONS,
+        active_sets: 256,
+    };
+
+    /// Interior-point iteration cap of one conic solve.
+    #[must_use]
+    pub const fn conic_iterations(self) -> u32 {
+        match self {
+            Self::Iterations { conic, .. } => conic,
+            Self::WallClock { .. } => Self::WALL_CLOCK_CONIC_ITERATIONS,
+        }
+    }
+
+    /// Dual-ascent iteration cap of one dual-decomposition solve.
+    #[must_use]
+    pub const fn dual_iterations(self) -> u32 {
+        match self {
+            Self::Iterations { dual, .. } => dual,
+            Self::WallClock { .. } => Self::WALL_CLOCK_DUAL_ITERATIONS,
+        }
+    }
+}
+
+/// Monotonic microsecond time source read by the router.
+///
+/// The router reads it for telemetry and, only under [`SolveBudget::WallClock`], to test its
+/// deadline. Tests inject a throttled clock to show that [`SolveBudget::Iterations`] never
+/// depends on it.
+pub trait SolveClock {
+    /// Microseconds since an origin fixed when the clock was built; never decreases.
+    fn now_us(&self) -> u64;
+}
+
+/// [`SolveClock`] backed by [`std::time::Instant`].
+#[derive(Clone, Copy, Debug)]
+pub struct MonotonicClock {
+    origin: Instant,
+}
+
+impl MonotonicClock {
+    /// Starts a clock whose origin is now.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+}
+
+impl Default for MonotonicClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SolveClock for MonotonicClock {
+    fn now_us(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+}
+
 /// Individual position swap demand entering Stage 0 `CoW` netting and multi-hop routing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenDemand {
@@ -161,8 +269,9 @@ pub struct RouteRequest {
     pub l1_base_fee_wei: Option<u128>,
     /// Protocol families excluded from subgraph selection.
     pub exclude_protocols: ProtocolMask,
-    /// Anytime wall-clock solver budget in milliseconds (default `150`).
-    pub solve_budget_ms: u64,
+    /// Solver effort budget (default [`SolveBudget::WallClock`] of `150` ms; desired-state
+    /// requests use [`SolveBudget::Iterations`]).
+    pub budget: SolveBudget,
     /// Number of Top-$M$ exact-`U256` finalists returned for Stage-5 REVM ranking (default `3`).
     pub top_m_candidates: u8,
     /// Roaring bitmap filter policy applied in Stage 1 (default `DEFAULT_ROUTING`).
@@ -182,7 +291,7 @@ impl RouteRequest {
     /// Default active split limit.
     pub const DEFAULT_MAX_SPLITS: u8 = 4;
 
-    /// Default solver budget in milliseconds.
+    /// Default wall-clock solver budget in milliseconds.
     pub const DEFAULT_SOLVE_BUDGET_MS: u64 = 150;
 
     /// Default number of Top-$M$ finalists returned for local REVM verification.
@@ -209,7 +318,9 @@ impl RouteRequest {
             gas_price_wei,
             l1_base_fee_wei: None,
             exclude_protocols: ProtocolMask::NONE,
-            solve_budget_ms: Self::DEFAULT_SOLVE_BUDGET_MS,
+            budget: SolveBudget::WallClock {
+                ms: Self::DEFAULT_SOLVE_BUDGET_MS,
+            },
             top_m_candidates: Self::DEFAULT_TOP_M,
             filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
         }
@@ -341,6 +452,22 @@ pub struct SolverTelemetry {
     pub total_solve_us: u64,
     /// Which Stage-2 backend produced the winning active split.
     pub solver_backend: Option<ConvexBackendUsed>,
+}
+
+impl SolverTelemetry {
+    /// Returns the telemetry without its wall-clock stage timings: the part that equal inputs
+    /// reproduce exactly under [`SolveBudget::Iterations`].
+    #[must_use]
+    pub const fn without_timings(self) -> Self {
+        Self {
+            stage1_prune_us: 0,
+            stage2_convex_us: 0,
+            stage3_gas_prune_us: 0,
+            stage4_replay_us: 0,
+            total_solve_us: 0,
+            ..self
+        }
+    }
 }
 
 /// Complete exact-`U256` executable routing plan (`SPEC-06 §6`, zero floats).

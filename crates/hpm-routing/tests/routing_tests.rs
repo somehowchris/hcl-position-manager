@@ -6,6 +6,8 @@
     reason = "integration tests construct self-contained multi-pool snapshots inline"
 )]
 
+use core::cell::Cell;
+
 use alloy_primitives::{Address, B256, U256};
 use hpm_domain::{AssetId, BlockRef, Chain, DiagCode, PositionId};
 use hpm_kernel::CheckpointAttestation;
@@ -19,13 +21,14 @@ use hpm_routing::num::{f64_fraction_to_weight, f64_to_u128_floor, u64_to_f64};
 use hpm_routing::{
     CandidatePath, ConvexBackendUsed, ConvexRouter, EMPTY_CALLDATA_KECCAK256,
     ExternalQuoteSubmission, PathHop, PoolStateOverlay, ProtocolMask, RevmVerificationState,
-    RouteRequest, RoutingError, RoutingScratchpad, SwapDirection, SwapRouter, TokenDemand,
-    aerov2_swap_exact_in, balancer_swap_exact_in, clmm_sqrt_ratio_at_tick, clmm_swap_exact_in,
-    compute_external_calldata_hash, convert_wei_fee_to_token_units_ceil, curve_ng_swap_exact_in,
-    erc4626_swap_exact_in, extract_candidate_subgraph, filter_eligible_pools, net_same_token_flows,
-    pendle_swap_exact_in, quantize_split_amounts_u256, replay_split_sequential,
-    rerank_candidates_with_revm, signed_bps_delta, solve_clarabel_conic, solve_dual_decomposition,
-    univ2_swap_exact_in, validate_external_quote_submission_parity,
+    RoutePlan, RouteRequest, RoutingError, RoutingScratchpad, SolveBudget, SolveClock,
+    SwapDirection, SwapRouter, TokenDemand, aerov2_swap_exact_in, balancer_swap_exact_in,
+    clmm_sqrt_ratio_at_tick, clmm_swap_exact_in, compute_external_calldata_hash,
+    convert_wei_fee_to_token_units_ceil, curve_ng_swap_exact_in, erc4626_swap_exact_in,
+    extract_candidate_subgraph, filter_eligible_pools, net_same_token_flows, pendle_swap_exact_in,
+    quantize_split_amounts_u256, replay_split_sequential, rerank_candidates_with_revm,
+    signed_bps_delta, solve_clarabel_conic, solve_dual_decomposition, univ2_swap_exact_in,
+    validate_external_quote_submission_parity,
 };
 use proptest::prelude::{ProptestConfig, proptest};
 use smallvec::SmallVec;
@@ -316,8 +319,14 @@ fn multi_pool_convex_split_beats_single_pool_and_clarabel_matches_brute_force() 
     let subgraph =
         extract_candidate_subgraph(&snap, &eligible, TokenId(0), TokenId(1), 2, &mut scratch)
             .expect("subgraph");
-    let conic = solve_clarabel_conic(&snap, &subgraph, trade_in, 150, &mut scratch)
-        .expect("clarabel SOCP must converge");
+    let conic = solve_clarabel_conic(
+        &snap,
+        &subgraph,
+        trade_in,
+        SolveBudget::DETERMINISTIC,
+        &mut scratch,
+    )
+    .expect("clarabel SOCP must converge");
     assert_eq!(conic.backend, ConvexBackendUsed::ClarabelConic);
     assert_eq!(
         conic.paths.len(),
@@ -344,8 +353,13 @@ fn multi_pool_convex_split_beats_single_pool_and_clarabel_matches_brute_force() 
     );
 
     // Cross-check Dual Decomposition warm-start too!
-    let dual = solve_dual_decomposition(&snap, &subgraph, trade_in)
-        .expect("dual decomposition must succeed");
+    let dual = solve_dual_decomposition(
+        &snap,
+        &subgraph,
+        trade_in,
+        SolveBudget::WALL_CLOCK_DUAL_ITERATIONS,
+    )
+    .expect("dual decomposition must succeed");
     assert!(!dual.paths.is_empty());
 
     // End-to-end ConvexRouter strictly beats BOTH single pools net of gas!
@@ -771,8 +785,14 @@ fn balancer_power_cone_and_all_nine_pool_families_exact_math() {
     let subgraph =
         extract_candidate_subgraph(&snap, &eligible, TokenId(0), TokenId(1), 1, &mut scratch)
             .expect("subgraph");
-    let conic = solve_clarabel_conic(&snap, &subgraph, U256::from(50 * WAD), 150, &mut scratch)
-        .expect("Clarabel PowerConeT + SOCP must converge cleanly");
+    let conic = solve_clarabel_conic(
+        &snap,
+        &subgraph,
+        U256::from(50 * WAD),
+        SolveBudget::DETERMINISTIC,
+        &mut scratch,
+    )
+    .expect("Clarabel PowerConeT + SOCP must converge cleanly");
     assert_eq!(
         conic.paths.len(),
         2,
@@ -1892,8 +1912,14 @@ fn clarabel_gen_power_cone_3token_balancer_and_multihop_split() {
     let subgraph =
         extract_candidate_subgraph(&snap, &eligible, TokenId(0), TokenId(1), 3, &mut scratch)
             .expect("subgraph");
-    let conic = solve_clarabel_conic(&snap, &subgraph, U256::from(80 * WAD), 150, &mut scratch)
-        .expect("Clarabel GenPowerConeT(3) + 2-hop SOCP must converge cleanly");
+    let conic = solve_clarabel_conic(
+        &snap,
+        &subgraph,
+        U256::from(80 * WAD),
+        SolveBudget::DETERMINISTIC,
+        &mut scratch,
+    )
+    .expect("Clarabel GenPowerConeT(3) + 2-hop SOCP must converge cleanly");
     assert!(!conic.paths.is_empty());
 
     let mut router = ConvexRouter::new();
@@ -2066,6 +2092,130 @@ fn multi_position_same_direction_batch_preserves_exact_wei_conservation() {
     assert_eq!(
         sum_allocated, gross_out,
         "sum of exact integer per-position allocations MUST equal gross output to 0 wei"
+    );
+}
+
+/// Clock that advances `step_us` on every read: a machine so slow that any wall-clock deadline
+/// passes after one read.
+#[derive(Debug)]
+struct ThrottledClock {
+    now_us: Cell<u64>,
+    step_us: u64,
+}
+
+impl ThrottledClock {
+    const fn new(step_us: u64) -> Self {
+        Self {
+            now_us: Cell::new(0),
+            step_us,
+        }
+    }
+}
+
+impl SolveClock for ThrottledClock {
+    fn now_us(&self) -> u64 {
+        let now = self.now_us.get();
+        self.now_us.set(now.saturating_add(self.step_us));
+        now
+    }
+}
+
+/// A route plan with its wall-clock stage timings zeroed.
+const fn without_timings(mut plan: RoutePlan) -> RoutePlan {
+    plan.telemetry = plan.telemetry.without_timings();
+    plan
+}
+
+#[test]
+fn budget_iterations_give_identical_route_plans_under_a_throttled_clock() {
+    // Two equal deep pools: the optimum is a split that only the optional Stage-2/3 search finds.
+    let (snap, block, weth, usdc) = build_two_univ2_snapshot(
+        500 * WAD,
+        1_500_000 * 1_000_000,
+        30,
+        500 * WAD,
+        1_500_000 * 1_000_000,
+        30,
+    )
+    .expect("snapshot");
+    let mut request = RouteRequest::single_swap(
+        block,
+        TokenDemand::simple(weth, usdc, U256::from(50 * WAD), U256::ZERO),
+        usdc,
+        50_000_000,
+    );
+    request.budget = SolveBudget::DETERMINISTIC;
+
+    let fast = ConvexRouter::new()
+        .route(&snap, &request)
+        .expect("fast clock")
+        .best;
+    let slow_a = ConvexRouter::with_clock(ThrottledClock::new(1_000_000))
+        .route(&snap, &request)
+        .expect("1 s per clock read")
+        .best;
+    let slow_b = ConvexRouter::with_clock(ThrottledClock::new(1_000_000))
+        .route(&snap, &request)
+        .expect("1 s per clock read, second run")
+        .best;
+    let crawl = ConvexRouter::with_clock(ThrottledClock::new(3_600_000_000))
+        .route(&snap, &request)
+        .expect("1 h per clock read")
+        .best;
+
+    assert!(fast.legs.len() >= 2, "the optimum splits across both pools");
+    assert_eq!(
+        slow_a, slow_b,
+        "equal clocks reproduce the plan bit for bit"
+    );
+    assert_eq!(without_timings(fast.clone()), without_timings(slow_a));
+    assert_eq!(without_timings(fast.clone()), without_timings(crawl));
+
+    // Control: on the same throttled clock a wall-clock budget truncates the search, so the
+    // equality above is not vacuous.
+    request.budget = SolveBudget::WallClock { ms: 150 };
+    let truncated = ConvexRouter::with_clock(ThrottledClock::new(1_000_000))
+        .route(&snap, &request)
+        .expect("wall clock on a throttled machine")
+        .best;
+    assert!(
+        truncated.telemetry.active_set_evaluations < fast.telemetry.active_set_evaluations,
+        "a passed deadline skips the optional Stage-3 search"
+    );
+    assert_ne!(without_timings(truncated), without_timings(fast));
+}
+
+#[test]
+fn budget_zero_iteration_caps_keep_the_single_path_incumbents() {
+    let (snap, block, weth, usdc) = build_two_univ2_snapshot(
+        500 * WAD,
+        1_500_000 * 1_000_000,
+        30,
+        500 * WAD,
+        1_500_000 * 1_000_000,
+        30,
+    )
+    .expect("snapshot");
+    let mut request = RouteRequest::single_swap(
+        block,
+        TokenDemand::simple(weth, usdc, U256::from(50 * WAD), U256::ZERO),
+        usdc,
+        50_000_000,
+    );
+    request.budget = SolveBudget::Iterations {
+        conic: 0,
+        dual: 0,
+        active_sets: 0,
+    };
+    let plan = ConvexRouter::new()
+        .route(&snap, &request)
+        .expect("incumbents only")
+        .best;
+    assert_eq!(plan.legs.len(), 1, "no optional search: best single path");
+    assert_eq!(plan.telemetry.conic_iterations, 0);
+    assert_eq!(
+        plan.telemetry.active_set_evaluations, 2,
+        "exactly the two single-path incumbents"
     );
 }
 

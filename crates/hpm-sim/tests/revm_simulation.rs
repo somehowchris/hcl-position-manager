@@ -4963,7 +4963,7 @@ fn r3m7_simulate_and_compare_verified_external_quote_revm_tests() {
         gas_price_wei: 1_000_000_000,
         l1_base_fee_wei: None,
         exclude_protocols: ProtocolMask::NONE,
-        solve_budget_ms: 500,
+        budget: hpm_routing::SolveBudget::WallClock { ms: 500 },
         top_m_candidates: 2,
         filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
     };

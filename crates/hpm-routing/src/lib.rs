@@ -47,6 +47,7 @@ pub use cow::{
     net_same_token_flows, run_cow_netting,
 };
 pub use error::RoutingError;
+pub use gas::BudgetGate;
 pub use gas::{
     ActiveSetSearchOutput, BASE_TX_GAS_UNITS, EvaluatedActiveSet, GasContext,
     compute_discontinuous_gas_cost, convert_wei_fee_to_token_units_ceil, evaluate_active_set,
@@ -78,3 +79,4 @@ pub use types::{
     SolverTelemetry, SwapDirection, SwapLeg, SwapRouter, TokenDemand,
     compute_external_calldata_hash, default_protocol_id,
 };
+pub use types::{MonotonicClock, SolveBudget, SolveClock};

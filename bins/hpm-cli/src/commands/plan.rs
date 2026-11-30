@@ -403,7 +403,7 @@ fn build_optional_route_request(
         gas_price_wei: 1_000_000_000,
         l1_base_fee_wei: None,
         exclude_protocols: ProtocolMask::NONE,
-        solve_budget_ms: 500,
+        budget: hpm_routing::SolveBudget::WallClock { ms: 500 },
         top_m_candidates: 3,
         filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
     }))

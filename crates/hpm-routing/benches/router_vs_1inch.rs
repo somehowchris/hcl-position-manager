@@ -55,7 +55,7 @@ use hpm_registry::ContractRegistry;
 use hpm_routing::{
     CandidatePath, ConvexRouter, ExternalQuoteOptIn, ExternalQuoteSubmission, GasContext,
     ProtocolMask, RevmVerificationState, RouteCandidate, RouteRequest, RoutingError,
-    RoutingScratchpad, SwapRouter, TokenDemand, clmm_sqrt_ratio_at_tick,
+    RoutingScratchpad, SolveBudget, SwapRouter, TokenDemand, clmm_sqrt_ratio_at_tick,
     compute_discontinuous_gas_cost, compute_external_calldata_hash, extract_candidate_subgraph,
     filter_eligible_pools, replay_split_sequential, signed_bps_delta,
     validate_external_quote_submission_parity,
@@ -751,7 +751,9 @@ fn make_route_request(
         gas_price_wei,
         l1_base_fee_wei,
         exclude_protocols: ProtocolMask::NONE,
-        solve_budget_ms,
+        budget: SolveBudget::WallClock {
+            ms: solve_budget_ms,
+        },
         top_m_candidates: 4,
         filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
     }
