@@ -70,6 +70,11 @@ This file is the live operational ledger for multi-agent execution. Any agent or
 
 Structured resumption snapshots so any agent or fresh conversation can pick up cleanly without re-discovering context:
 
+### Workbench visualization redesign
+
+- Branch `design/visualization-redesign` starts from the landed docs theme at `64a2366`. The [design record](DESIGN.md#workbench-visualizations) covers the six Next.js routes and generated artwork.
+- The main chart interactions are connected to the live app contracts and exercised with deterministic API fixtures. Desired-state policy work is tracked separately in PR #17.
+
 ### Phase 6 — Active Checkpoints (`declarative-desired-state`, from `main` `6002a32`)
 
 #### `CP-6-00` — DS-0 Specification, ADRs & Ledger (PR-01, `feat/ds-0-spec`)

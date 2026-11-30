@@ -718,7 +718,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                 minHeight: "20rem",
                 maxHeight: "34rem",
               }}
-              className={`firn-paper-dots relative w-full overflow-hidden rounded-xl border border-rule select-none ${
+              className={`viz-stage viz-route-stage relative w-full select-none ${
                 viewport.isDragging ? "cursor-grabbing" : "cursor-grab"
               }`}
             >
@@ -825,10 +825,12 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                       ? "var(--glacier)"
                       : edge.kind === "guard"
                         ? "var(--lagoon-ink)"
-                        : "var(--line-control)";
+                        : "var(--viz-plum)";
 
+                    const traceNode = hoveredId ?? selectedId;
+                    const onTrace = traceNode !== null && (edge.from === traceNode || edge.to === traceNode);
                     return (
-                      <g key={edge.id} opacity={isDimmed ? 0.25 : 1}>
+                      <g key={edge.id} className="viz-route-edge" data-trace={onTrace} opacity={isDimmed ? 0.25 : 1}>
                         <path
                           d={pathD}
                           fill="none"
@@ -934,8 +936,10 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                         aria-label={nodeAria}
                         title={`${node.label} · ${formatValue(node)}`}
                         onClick={() => setSelectedId(node.id)}
+                        onFocus={() => setHoveredId(node.id)}
+                        onBlur={() => setHoveredId(null)}
                         data-glow={isLive && isLiveNodeGlowing ? "true" : undefined}
-                        className={`h-full w-full text-start transition-colors transition-quick ${
+                        className={`viz-route-node h-full w-full text-start transition-colors transition-quick ${
                           tier === "metro"
                             ? "flex items-center justify-center rounded-full border bg-sheet"
                             : tier === "compact"
@@ -1063,7 +1067,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               <span>{t("rails.legend.simulated")}</span>
             </li>
             <li className="inline-flex items-center gap-1.5">
-              <span aria-hidden="true" className="inline-block w-5 border-t-2 border-line-control" />
+              <span aria-hidden="true" className="inline-block w-5 border-t-2" style={{ borderColor: "var(--viz-plum)" }} />
               <span>{t("rails.legend.solidEdge")}</span>
             </li>
             <li className="inline-flex items-center gap-1.5">

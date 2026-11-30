@@ -22,7 +22,6 @@
 
 import React from "react";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
-import { AlpineHorizonVignette } from "@/components/glacier/BrandArt";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { formatInteger } from "@/lib/format/amount";
 import type { StatusGlyphState } from "@/lib/domain/glyphForState";
@@ -94,7 +93,7 @@ export function VerdictHeroBand({
       data-slot="verdict-hero"
       data-tone={tone}
       data-testid={testId ?? "verdict-mount"}
-      className={`relative overflow-hidden rounded-2xl p-6 sm:p-8 ${
+      className={`viz-verdict relative overflow-hidden rounded-xl p-6 sm:p-8 ${
         isGlacier
           ? "bg-glacier-field text-on-glacier"
           : isCaution
@@ -112,8 +111,8 @@ export function VerdictHeroBand({
           <rect
             x="0.75"
             y="0.75"
-            rx="15.25"
-            ry="15.25"
+            rx="11.25"
+            ry="11.25"
             pathLength={1}
             fill="none"
             stroke={isGlacier ? "var(--on-glacier)" : "var(--glacier)"}
@@ -125,17 +124,7 @@ export function VerdictHeroBand({
         </svg>
       )}
 
-      {/* Right-edge alpine vignette strictly outside the left editorial text column */}
-      {isGlacier && (
-        <div
-          aria-hidden="true"
-          className="hidden md:block pointer-events-none absolute end-5 bottom-0 w-64 opacity-90"
-        >
-          <AlpineHorizonVignette variant="on-glacier" className="w-full h-auto" />
-        </div>
-      )}
-
-      <div className="relative z-10 max-w-2xl space-y-3">
+      <div className="relative z-10 max-w-xl space-y-3">
         <h1 className={`type-verdict ${isGlacier ? "text-on-glacier" : "text-ink"}`}>
           {!isGlacier && (
             <StatusGlyph state={glyph} size={20} decorative className="me-3 -mt-1.5" />
@@ -214,13 +203,13 @@ export function PageHeader({
   return (
     <header
       data-slot="page-header"
-      className={`flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between ${className}`.trim()}
+      className={`viz-page-header flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between ${className}`.trim()}
     >
       <div className="space-y-1.5 min-w-0">
         <h1 className="type-page-title text-ink">{title}</h1>
         <p className="type-body text-ink-2 max-w-2xl">{subtitle}</p>
       </div>
-      {rightSlot && <div className="shrink-0">{rightSlot}</div>}
+      {rightSlot && <div className="viz-page-actions shrink-0">{rightSlot}</div>}
     </header>
   );
 }
@@ -555,7 +544,7 @@ export function HairlineWaterfall({
   const pct = (v: number) => ((v - lo) / range) * 100;
 
   return (
-    <div data-slot="hairline-waterfall" data-testid={testId} aria-label={ariaLabel} role={ariaLabel ? "group" : undefined}>
+    <div className="viz-waterfall" data-slot="hairline-waterfall" data-testid={testId} aria-label={ariaLabel} role={ariaLabel ? "group" : undefined}>
       <div className="flex items-baseline justify-between gap-3 border-b border-rule pb-2">
         <span className="type-body-sm text-ink-2">{openLabel}</span>
         <span>{openValue}</span>
@@ -577,7 +566,7 @@ export function HairlineWaterfall({
                 {step.note && <div className="type-caption text-ink-3">{step.note}</div>}
               </div>
               <div className="col-span-8 sm:col-span-5" aria-hidden="true">
-                <div className="relative h-3.5">
+                <div className="viz-waterfall-track relative h-3.5">
                   <span className="absolute inset-x-0 top-1/2 h-px bg-rule" />
                   {step.delta !== 0 && Number.isFinite(step.delta) && (
                     <span

@@ -602,7 +602,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
                       aria-selected={isSelected}
                       data-testid={`strata-row-${node.positionId}`}
                       onClick={() => setSelectedId(node.positionId)}
-                      className={`min-h-14 cursor-pointer transition-colors transition-quick ${
+                      className={`viz-strata-row min-h-14 cursor-pointer transition-colors transition-quick ${
                         isSelected ? "bg-signal-wash" : "hover:bg-paper"
                       }`}
                     >
@@ -833,7 +833,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
                       </td>
 
                       {/* Composition Bar */}
-                      <td role="gridcell" className="pe-3 text-end whitespace-nowrap">
+                      <td role="gridcell" className="viz-strata-composition pe-3 text-end whitespace-nowrap">
                         <InlineStrataBar
                           principal={Number(node.principalBase)}
                           yieldVal={Number(node.yieldBase)}

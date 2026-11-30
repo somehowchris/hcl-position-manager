@@ -50,6 +50,7 @@ import {
   UNICODE_MINUS,
 } from "@/lib/format/amount";
 import type { MessageKey } from "@/lib/i18n/messages";
+import { usePlotWidth } from "@/lib/usePlotWidth";
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 
@@ -143,6 +144,7 @@ function NotReported() {
 export function HistoricalAnalyticsView() {
   const { locale, t } = usePreferences();
   const formId = useId();
+  const plot = usePlotWidth(720);
   const addressErrorId = `${formId}-address-error`;
   const staleNoticeId = `${formId}-stale-notice`;
 
@@ -262,7 +264,7 @@ export function HistoricalAnalyticsView() {
   // Segmented SVG paths that strictly break across unpriced checkpoints — ZERO interpolation.
   const chartGeometry = useMemo(() => {
     const pts = payload?.checkpoints ?? [];
-    const width = 720;
+    const width = plot.width;
     const padL = 56;
     const padR = 20;
     const plotW = width - padL - padR;
@@ -322,21 +324,28 @@ export function HistoricalAnalyticsView() {
     const yForBps = (bps: number) => 64 - (Math.min(maxBps, bps) / maxBps) * 46;
 
     const buildSegments = (selector: (c: HistoricalCheckpoint) => number | null) => {
-      const segs: string[] = [];
-      let current: string[] = [];
-      pts.forEach((c, idx) => {
-        const val = selector(c);
-        if (val === null) {
-          if (current.length > 1) segs.push(current.join(" "));
-          current = [];
+      const segments: { line: string; area: string }[] = [];
+      let points: { x: number; y: number }[] = [];
+      const finishSegment = () => {
+        const first = points[0];
+        const last = points.at(-1);
+        if (points.length > 1 && first && last) {
+          const line = points.map(({ x, y }, index) => `${index === 0 ? "M" : "L"} ${x} ${y}`).join(" ");
+          segments.push({ line, area: `${line} L ${last.x} 168 L ${first.x} 168 Z` });
+        }
+        points = [];
+      };
+
+      pts.forEach((checkpoint, index) => {
+        const value = selector(checkpoint);
+        if (value === null) {
+          finishSegment();
         } else {
-          current.push(
-            `${current.length === 0 ? "M" : "L"} ${xFor(idx).toFixed(1)} ${yForVal(val).toFixed(1)}`,
-          );
+          points.push({ x: xFor(index), y: yForVal(value) });
         }
       });
-      if (current.length > 1) segs.push(current.join(" "));
-      return segs;
+      finishSegment();
+      return segments;
     };
 
     const markSegments = curveMode === "value" ? buildSegments((c) => c.onchainMarkBase) : [];
@@ -419,7 +428,7 @@ export function HistoricalAnalyticsView() {
       cashflowMarkers,
       outsideUntilX,
     };
-  }, [payload, curveMode, submitted]);
+  }, [payload, curveMode, submitted, plot.width]);
 
   // FINAL cumulative attribution (series fields are cumulative to each checkpoint — never summed).
   const attribution = useMemo(() => {
@@ -528,6 +537,8 @@ export function HistoricalAnalyticsView() {
   const pinnedCheckpoint = payload
     ? (payload.checkpoints[pinnedIdx] ?? payload.checkpoints[payload.checkpoints.length - 1] ?? null)
     : null;
+
+  const activeSeriesValue = curveMode === "value" ? activeCheckpoint?.swapRealizableBase : activeCheckpoint?.twrIndex;
 
   const handleScrubberKeyDown = useCallback(
     (ev: React.KeyboardEvent<HTMLDivElement>) => {
@@ -993,8 +1004,8 @@ export function HistoricalAnalyticsView() {
           {/* Equity curve + aligned exit gap strip + the single elevated Pinned Checkpoint card */}
           {payload.checkpoints.length > 0 && activeCheckpoint && pinnedCheckpoint && (
             <div className="grid grid-cols-1 gap-x-8 gap-y-6 xl:grid-cols-12 items-start">
-              <EditorialSheet as="section" aria-labelledby="history-chart-title" className="xl:col-span-8 pt-4">
-                <figure className="m-0 space-y-3">
+              <EditorialSheet as="section" aria-labelledby="history-chart-title" className="xl:col-span-8 min-w-0 pt-4">
+                <figure ref={plot.ref} className="m-0 space-y-3">
                   <div className="flex flex-wrap items-end justify-between gap-3">
                     <div className="space-y-1">
                       <h2 id="history-chart-title" className="type-title text-ink">
@@ -1003,17 +1014,19 @@ export function HistoricalAnalyticsView() {
                       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 type-caption text-ink-2">
                         <span data-ui-number="true">
                           {activeCheckpoint.dateLabel} ·{" "}
-                          {activeCheckpoint.swapRealizableBase !== null
-                            ? `${money(activeCheckpoint.swapRealizableBase)} ${ccy}`
-                            : t("fin.unpriced")}
+                          {activeSeriesValue == null
+                            ? t("fin.unpriced")
+                            : `${money(activeSeriesValue)}${curveMode === "value" ? ` ${ccy}` : ""}`}
                         </span>
+                        {curveMode === "value" && (
+                          <span className="inline-flex items-center gap-1.5">
+                            <span aria-hidden="true" className="inline-block w-4 border-t-2 border-dashed" style={{ borderColor: "var(--viz-plum)" }} />
+                            <span>{t("review.accountingMark")}</span>
+                          </span>
+                        )}
                         <span className="inline-flex items-center gap-1.5">
-                          <span aria-hidden="true" className="inline-block w-4 border-t-2 border-dashed border-ink-2" />
-                          <span>{t("review.accountingMark")}</span>
-                        </span>
-                        <span className="inline-flex items-center gap-1.5">
-                          <span aria-hidden="true" className="inline-block w-4 border-t-2 border-lagoon-ink" />
-                          <span>{t("review.realizableExit")}</span>
+                          <span aria-hidden="true" className="inline-block w-4 border-t-2" style={{ borderColor: "var(--viz-coral)" }} />
+                          <span>{t(curveMode === "value" ? "review.realizableExit" : "history.modeTwr")}</span>
                         </span>
                         {curveMode === "value" && chartGeometry.cashflowMarkers.length > 0 && (
                           <span className="inline-flex items-center gap-1.5">
@@ -1039,7 +1052,7 @@ export function HistoricalAnalyticsView() {
 
                   <svg
                     viewBox={`0 0 ${chartGeometry.width} 208`}
-                    className="w-full h-auto block"
+                    className="viz-stage viz-series-stage w-full h-auto block"
                     data-testid="history-nav-svg"
                     role="img"
                     aria-label={t("history.chartAria")}
@@ -1167,19 +1180,28 @@ export function HistoricalAnalyticsView() {
                       );
                     })}
 
-                    {chartGeometry.markSegments.map((d, idx) => (
+                    {chartGeometry.exitSegments.map(({ area }, idx) => (
+                      <path key={`area-${idx}`} d={area} className="viz-timeline-area" />
+                    ))}
+                    {chartGeometry.markSegments.map(({ line }, idx) => (
                       <path
                         key={`m-${idx}`}
-                        d={d}
+                        d={line}
                         fill="none"
-                        stroke="var(--ink-2)"
+                        className="viz-timeline-mark"
                         strokeWidth="1.5"
                         strokeDasharray="4 4"
+                        vectorEffect="non-scaling-stroke"
                       />
                     ))}
-
-                    {chartGeometry.exitSegments.map((d, idx) => (
-                      <path key={`e-${idx}`} d={d} fill="none" stroke="var(--lagoon-ink)" strokeWidth="2" />
+                    {chartGeometry.exitSegments.map(({ line }, idx) => (
+                      <path
+                        key={`e-${idx}`}
+                        d={line}
+                        fill="none"
+                        className="viz-timeline-line"
+                        vectorEffect="non-scaling-stroke"
+                      />
                     ))}
 
                     {payload.checkpoints.map((c, idx) => {
@@ -1187,6 +1209,10 @@ export function HistoricalAnalyticsView() {
                       const val = curveMode === "value" ? c.swapRealizableBase : c.twrIndex;
                       const isPinned = idx === pinnedIdx;
                       const isCursor = idx === cursorIdx;
+                      const hitStart = idx === 0 ? chartGeometry.padL - 8 : (chartGeometry.xFor(idx - 1) + cx) / 2;
+                      const hitEnd = idx === payload.checkpoints.length - 1
+                        ? chartGeometry.width - chartGeometry.padR + 8
+                        : (cx + chartGeometry.xFor(idx + 1)) / 2;
                       const clampedLabelX = Math.max(
                         chartGeometry.padL + 68,
                         Math.min(chartGeometry.width - chartGeometry.padR - 68, cx),
@@ -1194,12 +1220,12 @@ export function HistoricalAnalyticsView() {
                       return (
                         <g
                           key={`${c.timestampUnixSecs}-${idx}`}
-                          className="cursor-pointer"
+                          className="viz-timeline-hit"
                           onMouseEnter={() => setHoveredIdx(idx)}
                           onMouseLeave={() => setHoveredIdx(null)}
                           onClick={() => setPinnedIdx(idx)}
                         >
-                          <rect x={cx - 10} y="16" width="20" height="164" fill="transparent" />
+                          <rect x={hitStart} y="16" width={Math.max(0, hitEnd - hitStart)} height="164" fill="transparent" />
                           {val === null ? (
                             <g>
                               <rect x={cx - 8} y="22" width="16" height="146" fill="var(--well)" fillOpacity="0.7" />
@@ -1226,7 +1252,7 @@ export function HistoricalAnalyticsView() {
                                 cx={cx}
                                 cy={chartGeometry.yForVal(val)}
                                 r={isPinned ? 4.5 : isCursor ? 3.5 : 2.25}
-                                fill={isPinned || isCursor ? "var(--glacier)" : "var(--lagoon-ink)"}
+                                fill={isPinned || isCursor ? "var(--glacier)" : "var(--viz-coral)"}
                                 stroke={isPinned ? "var(--sheet)" : "none"}
                                 strokeWidth={isPinned ? 1.5 : 0}
                               />
@@ -1301,7 +1327,7 @@ export function HistoricalAnalyticsView() {
                     </div>
                     <svg
                       viewBox={`0 0 ${chartGeometry.width} 76`}
-                      className="w-full h-auto block"
+                      className="viz-stage w-full h-auto block"
                       data-testid="history-gap-strip-svg"
                       role="img"
                       aria-label={t("history.gapStripAria")}
@@ -1522,7 +1548,7 @@ export function HistoricalAnalyticsView() {
               <figure className="m-0 space-y-2">
                 <svg
                   viewBox="0 0 720 172"
-                  className="w-full h-44 block"
+                  className="viz-stage w-full h-44 block"
                   role="img"
                   aria-label={t("history.periods.aria")}
                 >
