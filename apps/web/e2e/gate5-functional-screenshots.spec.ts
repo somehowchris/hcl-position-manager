@@ -733,9 +733,9 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     await expect(page.getByTestId("rail-gap-figure")).toContainText("41 bps");
 
     // Exercise Proceeds Bridge vs Flow Sankey toggle
-    await page.getByTestId("tab-sankey").click();
+    await page.getByRole("tab", { name: "Flow", exact: true }).click();
     await expect(page.getByTestId("dual-band-sankey")).toBeVisible();
-    await page.getByTestId("tab-comparator").click();
+    await page.getByRole("tab", { name: "Valuation", exact: true }).click();
     await expect(page.getByTestId("ghost-solid-comparator")).toBeVisible();
 
     // Astra hold #4: Clipboard failure MUST NOT report "Exported. Sign on your device."; Download JSON seals cleanly!

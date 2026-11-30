@@ -22,6 +22,7 @@
 
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { SegmentedControl } from "@/components/affectui/segmented-control-clean";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { useGlowClaim } from "@/components/glacier/GlowProvider";
 import { StatusBadge, StatusGlyph } from "@/components/glacier/StatusGlyph";
@@ -1303,33 +1304,28 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                     ]}
                   />
                   <ToggleDivider />
-                  <div role="tablist" aria-label={t("review.viewLabel")} className="inline-flex items-center gap-4">
-                    <button
-                      type="button"
-                      role="tab"
-                      data-testid="tab-comparator"
-                      aria-selected={comparatorTab === "bridge"}
-                      onClick={() => setComparatorTab("bridge")}
-                      className="firn-tab type-caption"
-                    >
-                      {t("review.tab.comparator")}
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      data-testid="tab-sankey"
-                      aria-selected={comparatorTab === "sankey"}
-                      onClick={() => setComparatorTab("sankey")}
-                      className="firn-tab type-caption"
-                    >
-                      {t("review.tab.sankey")}
-                    </button>
-                  </div>
+                  <SegmentedControl<"bridge" | "sankey">
+                    aria-label={t("review.viewLabel")}
+                    kind="tabs"
+                    variant="underline"
+                    size="sm"
+                    value={comparatorTab}
+                    onChange={setComparatorTab}
+                    options={[
+                      { value: "bridge", label: t("review.tab.comparator"), controls: "review-evidence-bridge" },
+                      { value: "sankey", label: t("review.tab.sankey"), controls: "review-evidence-sankey" },
+                    ]}
+                  />
                 </div>
               </div>
 
               {comparatorTab === "bridge" ? (
-                <div className="space-y-8">
+                <div id="review-evidence-sankey" role="tabpanel" aria-label={t("review.tab.sankey")} hidden />
+              ) : (
+                <div id="review-evidence-bridge" role="tabpanel" aria-label={t("review.tab.comparator")} hidden />
+              )}
+              {comparatorTab === "bridge" ? (
+                <div id="review-evidence-bridge" role="tabpanel" aria-label={t("review.tab.comparator")} tabIndex={0} className="space-y-8">
                   <div className="space-y-4" data-testid="ghost-solid-comparator">
                     {lens.useLens && (
                       <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 type-caption text-ink-2">
@@ -1522,9 +1518,10 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                 </div>
               ) : (
                 <div
+                  id="review-evidence-sankey"
                   className="viz-stage viz-series-stage viz-flow-scroll"
-                  role="region"
-                  aria-label={t("review.sankey.aria")}
+                  role="tabpanel"
+                  aria-label={t("review.tab.sankey")}
                   tabIndex={0}
                   data-testid="dual-band-sankey"
                 >
@@ -1532,6 +1529,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                     viewBox="0 0 760 264"
                     className="w-full h-auto block"
                     role="group"
+                    aria-label={t("review.sankey.aria")}
                   >
                     <SvgPatternsDefs idPrefix="sk" />
                     <text x="24" y="24" fill="var(--ink-2)" fontSize="14" fontWeight="500">

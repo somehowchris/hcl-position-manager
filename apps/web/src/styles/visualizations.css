@@ -14,6 +14,13 @@
   --sheet: var(--viz-sheet);
   --well: var(--viz-well);
   --rule: var(--viz-rule);
+  --aui-font: var(--font-sans);
+  --aui-ink: var(--ink);
+  --aui-muted: var(--ink-2);
+  --aui-surface: var(--sheet);
+  --aui-subtle: var(--well);
+  --aui-border: var(--rule);
+  --aui-focus: var(--ring);
   scrollbar-color: var(--line-control) var(--paper);
 }
 

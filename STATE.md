@@ -76,6 +76,7 @@ Structured resumption snapshots so any agent or fresh conversation can pick up c
 - The [UX plan](plan/WEB_WORKBENCH.md) records the baseline defects, acceptance criteria and route-by-route tests. The team independently assessed execution, analytics, and rendered browser behavior. A separate reviewer cross-checked the plan and certificate semantics.
 - The six routes and Storybook are implemented and verified locally. Web CI runs the 12 Storybook checks and 23 critical-journey checks. The local production run also passed all 52 existing accessibility and functional gates. The backend verification used a Base RPC and returned a non-exportable offline preview.
 - The coordinator handled the shell and Review, interaction leads handled Score and Rail Map, analytics leads handled History and portfolio, and the verification lead handled Storybook. The Opus provider usage limit prevented its independent design critique.
+- The [Affect UI review](plan/AFFECT_UI.md) inventories the 270 published items. Segmented Control and Separator are integrated and verified locally. The remaining Pro candidates require licensed access. The image-field composition and focal graph treatment are recorded as separate visual acceptance criteria.
 - Desired-state policy PR #17 remains a separate draft. Its latest independent review requires final coverage references through planning, swap packing, enforcing calls and executable sealing.
 
 ### Phase 6 — Active Checkpoints (`declarative-desired-state`, from `main` `6002a32`)

@@ -83,8 +83,14 @@ test("Review flow keeps amounts readable and keyboard focus highlights its conne
   await page.clock.install({ time: new Date(FROZEN_ISO) });
   await installFixtureRoutes(page);
   await page.goto("/");
-  await page.getByTestId("tab-sankey").click();
-  const chart = page.getByRole("region", { name: /^asset flow:/i });
+  const valuation = page.getByRole("tab", { name: "Valuation", exact: true });
+  const flow = page.getByRole("tab", { name: "Flow", exact: true });
+  await valuation.focus();
+  await valuation.press("ArrowRight");
+  await expect(flow).toBeFocused();
+  await expect(flow).toHaveAttribute("aria-selected", "true");
+  await expect(valuation).toHaveAttribute("tabindex", "-1");
+  const chart = page.getByRole("tabpanel", { name: "Flow", exact: true });
   const nodes = chart.getByRole("img");
   const unrelatedLinks = chart.locator('g[opacity="0.25"]');
   await expect(chart).toBeVisible();
@@ -109,6 +115,11 @@ test("Review flow keeps amounts readable and keyboard focus highlights its conne
   await expect.poll(() => unrelatedLinks.count()).toBeGreaterThan(0);
   await chart.focus();
   await expect(unrelatedLinks).toHaveCount(0);
+  await flow.focus();
+  await flow.press("Home");
+  await expect(page.getByRole("tabpanel", { name: "Valuation", exact: true })).toBeVisible();
+  await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
+  await expect(valuation).toHaveCSS("text-decoration-line", "underline");
 });
 
 test("leaving Review while an export is pending closes its gate", async ({ page }) => {

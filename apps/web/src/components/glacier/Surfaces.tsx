@@ -21,6 +21,7 @@
  */
 
 import React from "react";
+import { Separator } from "@/components/affectui/separator-clean";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { formatInteger } from "@/lib/format/amount";
@@ -635,7 +636,7 @@ export function QuietToggleGroup<T extends string>({
 }
 
 export function ToggleDivider({ className = "" }: { readonly className?: string }) {
-  return <span aria-hidden="true" className={`h-4 w-px shrink-0 bg-rule ${className}`.trim()} />;
+  return <Separator orientation="vertical" className={className} />;
 }
 
 export interface HairlineRow {
