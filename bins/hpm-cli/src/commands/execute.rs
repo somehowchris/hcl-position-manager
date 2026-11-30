@@ -34,14 +34,17 @@ use serde::Serialize;
 use crate::ExecuteContext;
 use crate::error::CliError;
 use crate::lowering_bridge::{
-    GuardVerificationStatus, SimulateStrategyParams, SimulationMode, current_unix_secs,
-    plan_lower_and_simulate,
+    GuardVerificationStatus, LiveBroadcastVerdict, SimulateStrategyParams, SimulationMode,
+    current_unix_secs, plan_lower_and_simulate,
 };
 use crate::output::{
     JsonMode, OutputFormat, effective_output_format, glyphs, write_stderr_line, write_stdout_json,
     write_stdout_line,
 };
-use crate::render_safety::{SafetyScreenProvenance, digest_suffix_6, render_safety_screen};
+use crate::render_safety::{
+    RequestedExecution, SafetyScreenGate, SafetyScreenProvenance, digest_suffix_6,
+    render_safety_screen,
+};
 use crate::rpc_bridge::connect_chain_rpc;
 use crate::tty::{
     InteractivePolicy, prompt_approval_digest_confirmation, read_keystore_passphrase_tty,
@@ -206,6 +209,15 @@ pub async fn run(args: &ExecuteArgs, ctx: ExecuteContext<'_>) -> Result<(), CliE
     let fmt = effective_output_format(ctx.global_format, json_mode);
     let report = &simulated.sim.simulation.report;
     let dual = simulated.sim.dual_valuation();
+    // One `FC-01` / `FC-10` verdict for both the safety screen and the `--keystore` gate (step 3b).
+    let requested = if args.keystore.is_some() {
+        RequestedExecution::KeystoreBroadcast(LiveBroadcastVerdict::for_provenance(
+            simulated.simulation_mode,
+            simulated.guard_status,
+        ))
+    } else {
+        RequestedExecution::UnsignedExport
+    };
 
     // 2. Always render the 6-Zone Pre-Execution Safety Screen (stderr in JSON mode so stdout stays pure JSON).
     let screen = render_safety_screen(
@@ -214,9 +226,12 @@ pub async fn run(args: &ExecuteArgs, ctx: ExecuteContext<'_>) -> Result<(), CliE
         dual,
         simulated.base,
         simulated.plan.response.async_strategy,
-        SafetyScreenProvenance {
-            simulation_mode: simulated.simulation_mode,
-            guard_status: simulated.guard_status,
+        SafetyScreenGate {
+            provenance: SafetyScreenProvenance {
+                simulation_mode: simulated.simulation_mode,
+                guard_status: simulated.guard_status,
+            },
+            requested,
         },
         ctx.style,
     );
@@ -248,8 +263,8 @@ pub async fn run(args: &ExecuteArgs, ctx: ExecuteContext<'_>) -> Result<(), CliE
     //     onchain! This depends only on simulation provenance, so it runs BEFORE the approval digest
     //     check: an offline-witness digest binds the current wall-clock second (`expires_at`), and a
     //     stale or wrong digest must not mask the provenance refusal (nor prompt for approval first).
-    if args.keystore.is_some() {
-        ensure_live_broadcast_provenance(simulated.simulation_mode, simulated.guard_status)?;
+    if let RequestedExecution::KeystoreBroadcast(verdict) = requested {
+        ensure_live_broadcast_provenance(verdict)?;
     }
 
     // 4. Explicit approval_digest verification (`INV-CLI-07`: ZERO blind `--yes`, NEVER self-approves!).
@@ -451,19 +466,15 @@ fn verify_explicit_approval(
 }
 
 /// `FC-01` / `FC-10`: `--keystore` signing and live broadcast require a live RPC fork simulation
-/// AND an `HpmPostConditionGuard` verified onchain at the pinned block.
-fn ensure_live_broadcast_provenance(
-    simulation_mode: SimulationMode,
-    guard_status: GuardVerificationStatus,
-) -> Result<(), CliError> {
-    if simulation_mode != SimulationMode::LiveFork
-        || guard_status != GuardVerificationStatus::VerifiedOnchain
-    {
-        return Err(CliError::policy_blocked(
+/// AND an `HpmPostConditionGuard` verified onchain at the pinned block
+/// ([`LiveBroadcastVerdict::for_provenance`]).
+fn ensure_live_broadcast_provenance(verdict: LiveBroadcastVerdict) -> Result<(), CliError> {
+    match verdict {
+        LiveBroadcastVerdict::Permitted => Ok(()),
+        LiveBroadcastVerdict::Refused => Err(CliError::policy_blocked(
             "FC-01/FC-10: `--keystore` live broadcast requires live RPC fork simulation (`--rpc-url`) AND an onchain HpmPostConditionGuard (`--guard-address`) verified at the pinned block to match CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH; refusing to broadcast offline-witness bundle",
-        ));
+        )),
     }
-    Ok(())
 }
 
 fn ensure_certificate_not_expired(
@@ -486,14 +497,14 @@ mod tests {
 
     use super::{ensure_certificate_not_expired, ensure_live_broadcast_provenance};
     use crate::error::CliError;
-    use crate::lowering_bridge::{GuardVerificationStatus, SimulationMode};
+    use crate::lowering_bridge::{GuardVerificationStatus, LiveBroadcastVerdict, SimulationMode};
 
     #[test]
     fn fc01_fc10_keystore_gate_requires_live_fork_and_onchain_guard() -> Result<(), String> {
-        if let Err(err) = ensure_live_broadcast_provenance(
+        if let Err(err) = ensure_live_broadcast_provenance(LiveBroadcastVerdict::for_provenance(
             SimulationMode::LiveFork,
             GuardVerificationStatus::VerifiedOnchain,
-        ) {
+        )) {
             return Err(format!("live fork + verified guard must pass, got {err}"));
         }
         for (mode, guard) in [
@@ -510,7 +521,9 @@ mod tests {
                 GuardVerificationStatus::OfflineWitnessOnly,
             ),
         ] {
-            match ensure_live_broadcast_provenance(mode, guard) {
+            match ensure_live_broadcast_provenance(LiveBroadcastVerdict::for_provenance(
+                mode, guard,
+            )) {
                 Err(CliError::PolicyBlocked { ref detail })
                     if detail.starts_with("FC-01/FC-10") => {}
                 other => {

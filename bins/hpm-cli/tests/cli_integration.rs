@@ -108,6 +108,34 @@ fn assert_exit(out: &Output, expected: i32, ctx: &str) -> TestResult {
 /// Stable part of the `INV-CLI-07` refusal printed when `--approve-digest` is stale or wrong.
 const DIGEST_MISMATCH: &str = "does not match fresh SimulationCertificate.approval_digest";
 
+/// Safety screen gate verdict of an `execute --keystore` run that `FC-01` / `FC-10` will refuse.
+const KEYSTORE_REFUSED_VERDICT: &str = "Gate Verdict      : ⬣ BLOCKED — FC-01/FC-10";
+
+/// Safety screen text telling the operator how to approve the digest.
+const APPROVAL_INSTRUCTIONS: [&str; 4] = [
+    "READY",
+    "TIER-2 CAUTION",
+    "--approve-digest",
+    "interactively",
+];
+
+/// Checks the human safety screen (stdout) of a refused `execute --keystore` run: it must show the
+/// `FC-01` / `FC-10` refusal and no approval instructions, so it cannot tell the operator to
+/// approve a run that then exits 2.
+fn ensure_keystore_refusal_screen(out: &Output, ctx: &str) -> TestResult {
+    let screen = stdout_str(out);
+    ensure!(
+        screen.contains(KEYSTORE_REFUSED_VERDICT),
+        "{ctx}: expected the FC-01/FC-10 refusal on the safety screen:\n{screen}"
+    );
+    if let Some(found) = APPROVAL_INSTRUCTIONS.iter().find(|t| screen.contains(**t)) {
+        return Err(format!(
+            "{ctx}: refused keystore safety screen must not show approval instructions, found `{found}`:\n{screen}"
+        ));
+    }
+    Ok(())
+}
+
 fn unix_now_secs() -> TestResult<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1530,6 +1558,7 @@ fn cli_audit_418_offline_provenance_keystore_block_calls_and_backend() -> TestRe
             && !err_txt.contains("INV-CLI-07"),
         "expected FC-01/FC-10 offline-witness rejection on execute --keystore:\n{err_txt}"
     );
+    ensure_keystore_refusal_screen(&exec_ks, "execute --keystore on offline witness")?;
 
     // 3. Major 3: explicit `--backend weiroll` fails with exit 7 instead of silently using Multicall3;
     //    `--backend multicall3` succeeds.
@@ -1740,6 +1769,11 @@ fn cli_execute_keystore_offline_witness_refusal_precedes_stale_approval_digest()
         !unsigned_out_path.exists(),
         "unsigned bundle must not be written for a stale approval_digest"
     );
+    ensure!(
+        stdout_str(&stale_unsigned).contains("READY — pass `--approve-digest"),
+        "the --unsigned-out safety screen keeps its approval instructions:\n{}",
+        stdout_str(&stale_unsigned)
+    );
 
     // Subject: `--keystore` on an offline witness is refused for provenance, whatever the digest.
     let dummy_ks = tmp.path().join("dummy-keystore.json");
@@ -1773,6 +1807,7 @@ fn cli_execute_keystore_offline_witness_refusal_precedes_stale_approval_digest()
                 && !err_txt.contains("INV-CLI-07"),
             "expected FC-01/FC-10 offline-witness refusal ahead of INV-CLI-07 for a {label} digest:\n{err_txt}"
         );
+        ensure_keystore_refusal_screen(&out, &format!("keystore ({label} digest)"))?;
     }
     Ok(())
 }
