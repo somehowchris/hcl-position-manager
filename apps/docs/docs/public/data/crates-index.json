@@ -263,16 +263,16 @@
     },
     {
       "key_enums": [
+        "AccountCode",
+        "AccountStack",
         "AlertSeverity",
         "AnomalyKind",
         "AssetKind",
         "AsyncBoundaryStatus",
         "AsyncExecutionStrategy",
+        "Atomicity",
         "Availability",
-        "AvailabilityJoinError",
-        "BorrowAuthority",
-        "Chain",
-        "CostBasisMethod"
+        "AvailabilityJoinError"
       ],
       "key_functions": [
         "mul_div_u256",
@@ -295,9 +295,9 @@
       "name": "hpm-domain",
       "public_api_counts": {
         "consts": 2,
-        "enums": 39,
+        "enums": 44,
         "functions": 2,
-        "structs": 73,
+        "structs": 75,
         "traits": 0,
         "type_aliases": 0
       },

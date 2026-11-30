@@ -14,6 +14,7 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+pub mod account;
 pub mod amount;
 pub mod canonical;
 pub mod chain;
@@ -26,6 +27,9 @@ pub mod policy;
 pub mod source;
 pub mod stage;
 
+pub use account::{
+    AccountCode, AccountStack, Atomicity, EnvelopeKind, EoaAccount, SafePin, SafeVersion,
+};
 pub use amount::{BaseValue, Bps, Debt, Health, Quantity, Ratio, Shares, Sign, SignedBaseValue};
 pub use canonical::CanonicalWriter;
 pub use chain::{BlockRef, Chain, ChainId, UnixMs};
