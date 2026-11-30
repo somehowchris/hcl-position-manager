@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Source-parity, exact canonicalized token-stream body parity, and hygiene verifier
 between crates/hpm-kernel/src/*.rs and verification/creusot/src/*.rs (SPEC-04 §5 / ACCT-004,
-design.md §5.6 Kernel D).
+openspec/changes/declarative-desired-state/design.md §5.6 Kernel D).
 
 Verifies with zero external Python dependencies:
   1. Every required Kernel A/B/C/D public function (`EXPECTED_PUBLIC_FUNCTIONS`) AND core
@@ -853,7 +853,8 @@ def run_mutation_self_test() -> int:
                 )
             ),
         ),
-        # Kernel D (design.md §5.6): at least one mutation per mirrored function.
+        # Kernel D (openspec/changes/declarative-desired-state/design.md §5.6): at least one
+        # mutation per mirrored function.
         (
             "slice_loop_inverted_zero_test",
             "contains_zero_u128",
@@ -947,10 +948,16 @@ def run_mutation_self_test() -> int:
             mutate("evaluate_gate_freshness", "gate_block < plan_block", "gate_block + 1 < plan_block"),
         ),
         (
-            "gate_freshness_wrapping_age",
+            "gate_freshness_ignores_future_skew",
             "evaluate_gate_freshness",
             prod["evaluate_gate_freshness"].body,
-            mutate("evaluate_gate_freshness", "saturating_sub(gate_ts)", "wrapping_sub(gate_ts)"),
+            mutate("evaluate_gate_freshness", "now_secs.abs_diff(gate_ts)", "now_secs.saturating_sub(gate_ts)"),
+        ),
+        (
+            "gate_freshness_inclusive_age_bound",
+            "evaluate_gate_freshness",
+            prod["evaluate_gate_freshness"].body,
+            mutate("evaluate_gate_freshness", "> max_gate_age_secs", ">= max_gate_age_secs"),
         ),
         (
             "add_wide_drops_carry",
@@ -969,6 +976,22 @@ def run_mutation_self_test() -> int:
             "min_economic_amount",
             prod["min_economic_amount"].body,
             mutate("min_economic_amount", "Rounding::Up", "Rounding::Down"),
+        ),
+        (
+            "min_economic_amount_zero_cost_not_free",
+            "min_economic_amount",
+            prod["min_economic_amount"].body,
+            mutate("min_economic_amount", "return Ok(0);", "return Ok(1);"),
+        ),
+        (
+            "min_economic_amount_zero_cap_divides_by_zero",
+            "min_economic_amount",
+            prod["min_economic_amount"].body,
+            mutate(
+                "min_economic_amount",
+                "return Err(KernelMathError::Overflow);",
+                "return Err(KernelMathError::DivisionByZero);",
+            ),
         ),
         (
             "compound_threshold_overflow_reported_met",

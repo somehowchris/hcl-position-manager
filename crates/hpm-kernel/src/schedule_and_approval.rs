@@ -42,11 +42,13 @@ pub enum ApprovalCheckResult {
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GateFreshness {
-    /// The gate block is at or after the plan block and at most `max_gate_age_secs` old.
+    /// The gate block is at or after the plan block, and its timestamp is within
+    /// `max_gate_age_secs` of the local clock.
     Fresh,
     /// The gate block precedes the plan block, so its state is older than what was approved.
     BeforePlanBlock,
-    /// The gate block's timestamp is more than `max_gate_age_secs` behind the local clock.
+    /// The gate block's timestamp is more than `max_gate_age_secs` away from the local clock:
+    /// behind it (an old block), or ahead of it (a lagging clock or a block from the future).
     Stale,
 }
 
@@ -99,8 +101,9 @@ pub fn evaluate_approval_gate(
 /// a plan approved at `plan_block`.
 ///
 /// [`GateFreshness::BeforePlanBlock`] if `gate_block < plan_block`; otherwise
-/// [`GateFreshness::Stale`] if `now_secs − gate_ts > max_gate_age_secs`; otherwise
-/// [`GateFreshness::Fresh`]. A gate timestamp ahead of the local clock has age zero.
+/// [`GateFreshness::Stale`] if `|now_secs − gate_ts| > max_gate_age_secs`; otherwise
+/// [`GateFreshness::Fresh`]. The bound is symmetric so that clock skew fails closed: a gate
+/// timestamp far ahead of a lagging local clock is as untrustworthy as one far behind it.
 #[must_use]
 pub const fn evaluate_gate_freshness(
     plan_block: u64,
@@ -112,7 +115,7 @@ pub const fn evaluate_gate_freshness(
     if gate_block < plan_block {
         return GateFreshness::BeforePlanBlock;
     }
-    if now_secs.saturating_sub(gate_ts) > max_gate_age_secs {
+    if now_secs.abs_diff(gate_ts) > max_gate_age_secs {
         return GateFreshness::Stale;
     }
     GateFreshness::Fresh
@@ -209,10 +212,23 @@ mod tests {
             evaluate_gate_freshness(plan, plan - 1, ts, ts + MAX_AGE + 1, MAX_AGE),
             GateFreshness::BeforePlanBlock
         );
-        // A gate timestamp ahead of the local clock has age zero.
+        // The bound is symmetric: a gate timestamp ahead of a lagging local clock is fresh
+        // within the bound and stale beyond it.
         assert_eq!(
             evaluate_gate_freshness(plan, plan, ts, ts - 30, MAX_AGE),
             GateFreshness::Fresh
+        );
+        assert_eq!(
+            evaluate_gate_freshness(plan, plan, ts, ts - MAX_AGE, MAX_AGE),
+            GateFreshness::Fresh
+        );
+        assert_eq!(
+            evaluate_gate_freshness(plan, plan, ts, ts - MAX_AGE - 1, MAX_AGE),
+            GateFreshness::Stale
+        );
+        assert_eq!(
+            evaluate_gate_freshness(plan, plan, ts + 31_536_000, ts, MAX_AGE),
+            GateFreshness::Stale
         );
         assert_eq!(
             evaluate_gate_freshness(plan, plan, ts, ts, 0),
@@ -223,8 +239,16 @@ mod tests {
             GateFreshness::Stale
         );
         assert_eq!(
+            evaluate_gate_freshness(plan, plan, ts + 1, ts, 0),
+            GateFreshness::Stale
+        );
+        assert_eq!(
             evaluate_gate_freshness(0, u64::MAX, 0, u64::MAX, u64::MAX),
             GateFreshness::Fresh
+        );
+        assert_eq!(
+            evaluate_gate_freshness(0, u64::MAX, u64::MAX, 0, u64::MAX - 1),
+            GateFreshness::Stale
         );
     }
 
@@ -244,13 +268,33 @@ mod tests {
                 .unwrap();
             let expected = if gate_block < plan_block {
                 GateFreshness::BeforePlanBlock
-            } else if age > i128::from(max_gate_age_secs) {
+            } else if age.unsigned_abs() > u128::from(max_gate_age_secs) {
                 GateFreshness::Stale
             } else {
                 GateFreshness::Fresh
             };
             prop_assert_eq!(
                 evaluate_gate_freshness(plan_block, gate_block, gate_ts, now_secs, max_gate_age_secs),
+                expected
+            );
+        }
+
+        #[test]
+        fn gate_freshness_band_is_symmetric_around_the_clock(
+            plan_block in any::<u64>(),
+            gate_ts in 1_000u64..=(u64::MAX - 1_000),
+            skew in -300i64..=300,
+            max_gate_age_secs in 0u64..=200,
+        ) {
+            // The local clock reads `gate_ts + skew`: fresh iff the skew is within the bound.
+            let now_secs = gate_ts.checked_add_signed(skew).unwrap();
+            let expected = if skew.unsigned_abs() > max_gate_age_secs {
+                GateFreshness::Stale
+            } else {
+                GateFreshness::Fresh
+            };
+            prop_assert_eq!(
+                evaluate_gate_freshness(plan_block, plan_block, gate_ts, now_secs, max_gate_age_secs),
                 expected
             );
         }
