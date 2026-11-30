@@ -19,6 +19,14 @@
 //! booked, so acquisitions booked in time order, as a replay in block order books them, are
 //! relieved in booking order.
 //!
+//! Every method keeps one lot per acquisition, `WeightedAverage` included: its relief takes the
+//! units of the earliest lots and spreads the relieved and the remaining basis over the lots by
+//! quantity ([`LotLedger::record_disposal`] states the rounding), so each lot keeps its id, date
+//! and original quantity and carries its share of its position's pooled basis.
+//! [`LotLedger::open_lots`] therefore lists one lot per acquisition under every method; a
+//! weighted-average relief used to collapse its position's lots into a single lot named
+//! `weighted_avg_pool`, dated at their earliest acquisition.
+//!
 //! Each internal transfer moves exactly the basis it reports from one position to the other, so
 //! the ledger's total basis is always conserved, and so are each acquisition's quantity and date.
 //! What a round trip of internal transfers that brings back every slice it moved leaves in each
@@ -825,6 +833,11 @@ impl LotLedger {
 
     /// Returns all currently open tax lots in deterministic chronological acquisition order:
     /// acquisition time, then position, asset and acquisition sequence.
+    ///
+    /// A position holds one lot per acquisition under every [`CostBasisMethod`], so a
+    /// `WeightedAverage` position lists one lot per acquisition too, each with its own date and
+    /// original quantity and its share of the position's pooled basis; together they hold the
+    /// pool.
     #[must_use]
     pub fn open_lots(&self) -> Vec<&TaxLot> {
         let mut lots: Vec<&TaxLot> = self.lots.values().flatten().collect();
