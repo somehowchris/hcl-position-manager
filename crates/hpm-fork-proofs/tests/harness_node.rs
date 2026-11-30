@@ -17,7 +17,7 @@ use hpm_domain::Chain;
 use hpm_exec::{ExecutionSigner, LocalPrivateKeySigner};
 use hpm_fork_proofs::{
     AnvilLaunchConfig, BASE_ANVIL_BUILD, EphemeralAnvilHarness, ForkProofError, ForkScenario,
-    PinnedForkBlock, ProofRole, admit_account, base_anvil_bin_dir, base_fork_url, fork_cache_dir,
+    ForkSource, PinnedForkBlock, ProofRole, admit_account,
 };
 use hpm_rpc::SnapshotHeader;
 
@@ -33,7 +33,6 @@ async fn harness_node_base_anvil_serves_the_pin_and_parses_header_and_receipts()
     let scenario = ForkScenario::HarnessNode;
     let pin = scenario.block();
     let cfg = scenario.launch_config().unwrap();
-    cfg.node.qualify().unwrap();
     println!(
         "base-anvil {} ({}) at {}",
         BASE_ANVIL_BUILD.version,
@@ -41,8 +40,9 @@ async fn harness_node_base_anvil_serves_the_pin_and_parses_header_and_receipts()
         cfg.node.program().display()
     );
 
-    refuses_a_wrong_pin_hash(pin).await.unwrap();
+    refuses_a_wrong_pin_hash(cfg.clone(), pin).await.unwrap();
 
+    // Spawn qualifies the build first: checksum, then version and commit.
     let harness = EphemeralAnvilHarness::spawn(cfg).await.unwrap();
     assert_eq!(harness.chain(), Chain::Base);
     let head = harness.latest_header().await.unwrap();
@@ -73,15 +73,22 @@ async fn harness_node_base_anvil_serves_the_pin_and_parses_header_and_receipts()
     );
 }
 
-/// The pinned block number under another hash is refused once the node serves its head.
-async fn refuses_a_wrong_pin_hash(pin: PinnedForkBlock) -> Result<(), ForkProofError> {
+/// The scenario's node, pinned to its block number under another hash, is refused once it serves
+/// its head.
+async fn refuses_a_wrong_pin_hash(
+    mut cfg: AnvilLaunchConfig,
+    pin: PinnedForkBlock,
+) -> Result<(), ForkProofError> {
     let wrong = PinnedForkBlock::new(pin.number, B256::repeat_byte(0x01));
-    let cfg = AnvilLaunchConfig::base_denim_fork(
-        base_anvil_bin_dir()?,
-        base_fork_url()?,
-        wrong,
-        fork_cache_dir()?,
-    );
+    let ForkSource::Remote { block, .. } = &mut cfg.source else {
+        return Err(ForkProofError::AssertionFailed {
+            detail: format!(
+                "the scenario's source is not a pinned fork: {:?}",
+                cfg.source
+            ),
+        });
+    };
+    *block = wrong;
     match EphemeralAnvilHarness::spawn(cfg).await {
         Err(ForkProofError::ForkPin { expected, found }) if expected == wrong && found == pin => {
             Ok(())

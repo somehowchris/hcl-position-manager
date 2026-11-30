@@ -2,14 +2,15 @@
 //!
 //! This is the only module in the workspace that issues clock RPCs. [`ChainClock`] moves a fork's
 //! time forward only (`evm_increaseTime` immediately followed by `evm_mine`) and mines empty
-//! blocks (`evm_mine`). It talks only to the loopback node the harness spawned, never to eRPC
-//! (whose method allowlist rejects `evm_*`) or to a shared or remote endpoint.
+//! blocks (`evm_mine`). It talks only to the loopback node the harness spawned, through the
+//! harness's raw client, never to eRPC (whose method allowlist rejects `evm_*`) or to a shared or
+//! remote endpoint.
 //!
 //! Every advance is tied to a named gate and shows it from both sides ([`GateEvidence`]). The
 //! clock observes the gate through a [`GateProbe`] before it moves time and refuses to move when
-//! the gate is not in its "before" state; after the advance it checks the "after" state. The
-//! returned [`ClockAdvance`] records the gate, the seconds advanced and the block number and
-//! timestamp before and after, and is logged.
+//! the gate is not in its "before" state; after the advance it checks the "after" state. Every
+//! move is logged with the seconds and the block before and after, and a successful advance
+//! returns the full record ([`ClockAdvance`]).
 //!
 //! [`ChainTime`] carries the head's time to the broadcasters of the runtimes the harness builds,
 //! so approval expiry and leases follow the chain after an advance.
@@ -25,7 +26,6 @@ use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
 use alloy_sol_types::SolError;
 use hpm_exec::BroadcastClock;
-use hpm_rpc::build_strict_erpc_http_client;
 use url::{Host, Url};
 
 use crate::error::ForkProofError;
@@ -37,10 +37,21 @@ const INCREASE_TIME: &str = "evm_increaseTime";
 /// Mines one block (ADR-003 C1).
 const MINE: &str = "evm_mine";
 
+/// The longest single advance: 366 days.
+///
+/// The gates of this change are at most a week (the term extension); a longer gate needs a
+/// deliberate change here, and a threshold gate's own bound is the duration the fact proofs
+/// measured (ADR-003 C5 (c)).
+pub const MAX_ADVANCE_SECS: u64 = 31_622_400;
+
+/// The most blocks one [`ChainClock::mine`] call mines (a confirmation depth, never a time jump).
+pub const MAX_MINED_BLOCKS: u64 = 64;
+
 /// The fork's chain-head time, shared with the broadcasters of the runtimes the harness builds.
 ///
-/// Seeded with the head timestamp when the node starts and moved forward only by [`ChainClock`],
-/// this is the in-process counterpart of the runtime's `ClockSource::ChainHead` (DD-35).
+/// Seeded with the head timestamp when the node starts, it follows every head the harness reads
+/// (blocks mined by transactions and by [`ChainClock`]) and never moves back. It is the
+/// in-process counterpart of the runtime's `ClockSource::ChainHead` (DD-35).
 #[derive(Debug)]
 pub struct ChainTime(Arc<AtomicU64>);
 
@@ -49,7 +60,7 @@ impl ChainTime {
         Self(Arc::new(AtomicU64::new(unix_secs)))
     }
 
-    /// The chain-head time in Unix seconds.
+    /// The chain time in Unix seconds: the latest head timestamp the harness has read.
     #[must_use]
     pub fn now_unix_secs(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
@@ -133,30 +144,20 @@ impl GateDirection {
         }
     }
 
-    /// Whether `observed` is what this gate must show on `side` of the advance.
+    /// What this gate must show on `side` of the advance.
     #[must_use]
-    pub fn shows(&self, side: GateSide, observed: &GateObservation) -> bool {
-        self.expected(side).matches(observed)
-    }
-
-    /// What this gate must show on `side`, for refusals and the proof log.
-    #[must_use]
-    pub fn expectation(&self, side: GateSide) -> String {
-        self.expected(side).to_string()
-    }
-
-    const fn expected(&self, side: GateSide) -> Expected {
+    pub const fn expected(&self, side: GateSide) -> GateExpectation {
         match (self, side) {
             (Self::OpensAfter(revert), GateSide::Before)
-            | (Self::ClosesAfter(revert), GateSide::After) => Expected::Revert(*revert),
+            | (Self::ClosesAfter(revert), GateSide::After) => GateExpectation::Revert(*revert),
             (Self::OpensAfter(_), GateSide::After) | (Self::ClosesAfter(_), GateSide::Before) => {
-                Expected::Success
+                GateExpectation::Success
             }
             (Self::ThresholdCrossed { plan_before, .. }, GateSide::Before) => {
-                Expected::Plan(*plan_before)
+                GateExpectation::Plan(*plan_before)
             }
             (Self::ThresholdCrossed { plan_after, .. }, GateSide::After) => {
-                Expected::Plan(*plan_after)
+                GateExpectation::Plan(*plan_after)
             }
         }
     }
@@ -175,13 +176,20 @@ impl GateDirection {
 
 /// What a gate must show on one side of an advance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Expected {
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "one expectation per GateObservation shape"
+)]
+pub enum GateExpectation {
+    /// The gated call reverts with this error.
     Revert(RevertExpectation),
+    /// The gated call succeeds.
     Success,
+    /// The plan is in this state.
     Plan(PlanExpectation),
 }
 
-impl Expected {
+impl GateExpectation {
     fn matches(self, observed: &GateObservation) -> bool {
         match (self, observed) {
             (Self::Revert(revert), GateObservation::Reverted { data }) => revert.matches(data),
@@ -192,7 +200,7 @@ impl Expected {
     }
 }
 
-impl fmt::Display for Expected {
+impl fmt::Display for GateExpectation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Revert(revert) => write!(f, "a revert with {revert}"),
@@ -309,12 +317,13 @@ impl fmt::Display for GateObservation {
     }
 }
 
-/// Observes a gate at the clock's current head.
+/// Observes a gate at the clock's current head, without changing the chain.
 ///
 /// [`CallProbe`] covers protocol time gates and deadlines; a scenario driver implements it for
 /// threshold gates by running `hpm plan`.
 pub trait GateProbe {
-    /// Observes the gate at `clock`'s current head.
+    /// Observes the gate at `clock`'s current head. The clock refuses to advance when the
+    /// "before" observation moved the head.
     ///
     /// # Errors
     ///
@@ -395,6 +404,32 @@ impl fmt::Display for ClockAdvance {
     }
 }
 
+/// A gate that did not show what it had to on one side of an advance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GateMismatch {
+    /// The gate.
+    pub gate: &'static str,
+    /// The side that failed.
+    pub side: GateSide,
+    /// The head the gate was observed at.
+    pub at: BlockStamp,
+    /// What the gate had to show.
+    pub expected: GateExpectation,
+    /// What it showed.
+    pub observed: GateObservation,
+}
+
+impl fmt::Display for GateMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "gate `{}` not shown {} the advance at {}: expected {}, observed {}",
+            self.gate, self.side, self.at, self.expected, self.observed
+        )
+    }
+}
+
 /// Why the chain clock refused a move.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -405,9 +440,32 @@ pub enum ClockRefusal {
         /// The gate.
         gate: &'static str,
     },
-    /// Mining zero blocks is not a clock move.
-    #[error("mining zero blocks is not a clock move")]
-    ZeroBlocks,
+    /// The advance is longer than [`MAX_ADVANCE_SECS`].
+    #[error("gate `{gate}`: an advance of {secs} s exceeds the {max} s limit")]
+    TooLong {
+        /// The gate.
+        gate: &'static str,
+        /// Seconds requested.
+        secs: u64,
+        /// The limit.
+        max: u64,
+    },
+    /// The advance would carry the timestamp past `u64::MAX`.
+    #[error("gate `{gate}`: an advance of {secs} s from timestamp {from} overflows")]
+    Overflow {
+        /// The gate.
+        gate: &'static str,
+        /// Seconds requested.
+        secs: u64,
+        /// The head timestamp.
+        from: u64,
+    },
+    /// [`ChainClock::mine`] mines 1 to [`MAX_MINED_BLOCKS`] blocks.
+    #[error("mining {blocks} blocks is outside 1 to {MAX_MINED_BLOCKS}")]
+    MineRange {
+        /// Blocks requested.
+        blocks: u64,
+    },
     /// Clock RPCs go only to the loopback node the harness spawned (ADR-003 C3).
     #[error("clock RPCs go only to a loopback node, not {url}")]
     NotLoopback {
@@ -420,19 +478,23 @@ pub enum ClockRefusal {
         /// The gate.
         gate: &'static str,
     },
-    /// The gate did not show its expected state (ADR-003 C5). Before the advance this refusal
-    /// leaves the clock untouched.
-    #[error("gate `{gate}` not shown {side} the advance: expected {expected}, observed {observed}")]
-    GateNotShown {
+    /// The "before" observation changed the chain, so it is not evidence about the head the
+    /// clock would move from. The clock did not move.
+    #[error(
+        "gate `{gate}`: the probe moved the head from {before} to {after}; a probe only observes"
+    )]
+    ProbeMovedHead {
         /// The gate.
         gate: &'static str,
-        /// The side that failed.
-        side: GateSide,
-        /// What the gate had to show.
-        expected: String,
-        /// What it showed.
-        observed: String,
+        /// The head before the probe ran.
+        before: BlockStamp,
+        /// The head after it ran.
+        after: BlockStamp,
     },
+    /// The gate did not show its expected state (ADR-003 C5). Before the advance this refusal
+    /// leaves the clock untouched; after it, the move is already logged.
+    #[error("{0}")]
+    GateNotShown(Box<GateMismatch>),
     /// The node did not mine exactly the requested blocks.
     #[error("expected the head at block {expected}, the node is at block {found}")]
     BlockCount {
@@ -454,39 +516,23 @@ pub enum ClockRefusal {
 }
 
 /// The fork's clock, bound to one harness node (ADR-003 amendment 1).
+#[derive(Clone, Copy, Debug)]
 pub struct ChainClock<'h> {
     harness: &'h EphemeralAnvilHarness,
-    rpc: RpcClient,
-}
-
-impl fmt::Debug for ChainClock<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ChainClock")
-            .field("node", &self.harness.rpc_url().as_str())
-            .finish_non_exhaustive()
-    }
 }
 
 impl<'h> ChainClock<'h> {
-    /// The clock of `harness`'s node, over a raw client on its loopback URL.
+    /// The clock of `harness`'s node, over the harness's raw client on its loopback URL.
     ///
     /// # Errors
     ///
-    /// Returns [`ClockRefusal::NotLoopback`] for a node that is not on a loopback address, or
-    /// [`ForkProofError::Rpc`] when the HTTP client cannot be built.
+    /// Returns [`ClockRefusal::NotLoopback`] for a node that is not on a loopback address.
     pub fn new(harness: &'h EphemeralAnvilHarness) -> Result<Self, ForkProofError> {
-        let url = harness.rpc_url();
-        require_loopback(url)?;
-        let endpoint = Url::parse(url.as_str()).map_err(|e| ForkProofError::AnvilProcess {
-            detail: format!("invalid loopback node url {url}: {e}"),
-        })?;
-        Ok(Self {
-            harness,
-            rpc: RpcClient::new_http_with_client(build_strict_erpc_http_client()?, endpoint),
-        })
+        require_loopback(harness.rpc_url())?;
+        Ok(Self { harness })
     }
 
-    /// The node's latest block.
+    /// The node's latest block (the harness's chain time follows it).
     ///
     /// # Errors
     ///
@@ -496,41 +542,55 @@ impl<'h> ChainClock<'h> {
         Ok(BlockStamp::new(header.block_number, header.timestamp))
     }
 
-    /// Advances the chain by `secs` seconds across `gate`: observes the gate with `probe`, refuses
-    /// unless it shows its "before" state, calls `evm_increaseTime(secs)` then `evm_mine`, checks
+    /// Advances the chain by `secs` seconds across `gate`.
+    ///
+    /// The clock observes the gate with `probe` and refuses unless it shows its "before" state at
+    /// an unchanged head, calls `evm_increaseTime(secs)` then `evm_mine`, logs the move, checks
     /// that exactly one block was mined at least `secs` later, and observes the gate's "after"
     /// state. The returned record is also logged.
     ///
     /// # Errors
     ///
-    /// Returns [`ForkProofError::Clock`] for a zero advance, a threshold gate that does not
-    /// change the plan, a gate not shown on either side, or a node that did not mine as asked;
-    /// RPC and probe failures pass through. Every refusal raised before the advance leaves the
-    /// chain untouched.
+    /// Returns [`ForkProofError::Clock`] for a zero, too long or overflowing advance, a threshold
+    /// gate that does not change the plan, a probe that moved the head, a gate not shown on
+    /// either side, or a node that did not mine as asked; RPC and probe failures pass through.
+    /// Every refusal raised before the move leaves the chain clock untouched.
     pub async fn advance<P: GateProbe + Sync>(
         &self,
         secs: u64,
         gate: GateEvidence,
         probe: &P,
     ) -> Result<ClockAdvance, ForkProofError> {
-        if secs == 0 {
-            return Err(ClockRefusal::ZeroAdvance { gate: gate.name }.into());
-        }
-        if !gate.direction.crosses() {
-            return Err(ClockRefusal::NotACrossing { gate: gate.name }.into());
-        }
+        check_request(secs, &gate)?;
         let before = self.head().await?;
-        let observed_before = probe.observe(self).await?;
-        require_shown(&gate, GateSide::Before, &observed_before)?;
+        let observed = probe.observe(self).await?;
+        let probed = self.head().await?;
+        if probed != before {
+            return Err(ClockRefusal::ProbeMovedHead {
+                gate: gate.name,
+                before,
+                after: probed,
+            }
+            .into());
+        }
+        let earliest = earliest_after(gate.name, before, secs)?;
+        let observed_before = require_shown(&gate, GateSide::Before, before, observed)?;
 
-        self.raw(INCREASE_TIME, [secs]).await?;
-        self.raw(MINE, [(); 0]).await?;
+        self.increase_time(secs).await?;
+        self.mine_block().await?;
         let after = self.head().await?;
-        check_advance(before, after, secs)?;
-        self.harness.chain_time().observe_head(after.timestamp);
+        tracing::info!(
+            gate = gate.name,
+            kind = gate.direction.kind(),
+            secs,
+            %before,
+            %after,
+            "chain clock advanced"
+        );
+        check_advance(before, after, secs, earliest)?;
 
-        let observed_after = probe.observe(self).await?;
-        require_shown(&gate, GateSide::After, &observed_after)?;
+        let observed_after =
+            require_shown(&gate, GateSide::After, after, probe.observe(self).await?)?;
         let advance = ClockAdvance {
             gate,
             seconds: secs,
@@ -539,26 +599,33 @@ impl<'h> ChainClock<'h> {
             observed_before,
             observed_after,
         };
-        tracing::info!(target: "hpm_fork_proofs::clock", "{advance}");
+        tracing::info!("{advance}");
         Ok(advance)
     }
 
-    /// Mines `blocks` empty blocks with `evm_mine`, without moving time (local-fork settlement:
-    /// one block per `apply.awaiting_depth`). Returns the new head.
+    /// Mines `blocks` (1 to [`MAX_MINED_BLOCKS`]) empty blocks with `evm_mine` and returns the
+    /// new head. This is local-fork settlement: one block per `apply.awaiting_depth`.
+    ///
+    /// Each block takes the node's next timestamp, as an automined transaction's block would:
+    /// stock anvil 1.10 stamps it from its own clock, at least one second after the previous
+    /// block, and base-anvil v1.5.1 keeps the head's timestamp. So `mine` moves time no further
+    /// than mining as many transactions would; crossing a time gate is an [`Self::advance`].
     ///
     /// # Errors
     ///
-    /// Returns [`ClockRefusal::ZeroBlocks`] for zero blocks, [`ClockRefusal::BlockCount`] when
-    /// the head did not move by exactly `blocks`; RPC failures pass through.
+    /// Returns [`ClockRefusal::MineRange`] for zero or too many blocks and
+    /// [`ClockRefusal::BlockCount`] when the head did not move by exactly `blocks`; RPC failures
+    /// pass through.
     pub async fn mine(&self, blocks: u64) -> Result<BlockStamp, ForkProofError> {
-        if blocks == 0 {
-            return Err(ClockRefusal::ZeroBlocks.into());
+        if blocks == 0 || blocks > MAX_MINED_BLOCKS {
+            return Err(ClockRefusal::MineRange { blocks }.into());
         }
         let before = self.head().await?;
         for _ in 0..blocks {
-            self.raw(MINE, [(); 0]).await?;
+            self.mine_block().await?;
         }
         let after = self.head().await?;
+        tracing::info!(blocks, %before, %after, "chain clock mined empty blocks");
         let expected = before.number.saturating_add(blocks);
         if after.number != expected {
             return Err(ClockRefusal::BlockCount {
@@ -567,20 +634,20 @@ impl<'h> ChainClock<'h> {
             }
             .into());
         }
-        self.harness.chain_time().observe_head(after.timestamp);
         Ok(after)
     }
 
     /// `eth_call`s `probe` at the latest block; a revert is an observation.
     async fn call(&self, probe: &CallProbe) -> Result<GateObservation, ForkProofError> {
+        const ETH_CALL: &str = "eth_call";
         let request = TransactionRequest::default()
             .from(probe.from)
             .to(probe.to)
             .value(probe.value)
             .input(TransactionInput::new(Bytes::clone(&probe.input)));
         let outcome: Result<Bytes, _> = self
-            .rpc
-            .request("eth_call", (request, BlockNumberOrTag::Latest))
+            .rpc()
+            .request(ETH_CALL, (request, BlockNumberOrTag::Latest))
             .await;
         match outcome {
             Ok(_) => Ok(GateObservation::Succeeded),
@@ -590,26 +657,40 @@ impl<'h> ChainClock<'h> {
                         data: payload.as_revert_data().unwrap_or_default(),
                     })
                 }
-                _ => Err(ForkProofError::AnvilProcess {
-                    detail: format!("gate probe eth_call to {} failed: {err}", probe.to),
-                }),
+                _ => Err(node_rpc(ETH_CALL, &err)),
             },
         }
     }
 
-    /// One clock RPC to the loopback node; the result is not needed.
-    async fn raw<P>(&self, method: &'static str, params: P) -> Result<(), ForkProofError>
-    where
-        P: serde::Serialize + Clone + fmt::Debug + Send + Sync + Unpin + 'static,
-    {
-        let _: serde_json::Value =
-            self.rpc
-                .request(method, params)
-                .await
-                .map_err(|e| ForkProofError::AnvilProcess {
-                    detail: format!("{method} failed: {e}"),
-                })?;
+    /// `evm_increaseTime(secs)` on the loopback node.
+    async fn increase_time(&self, secs: u64) -> Result<(), ForkProofError> {
+        let _: serde_json::Value = self
+            .rpc()
+            .request(INCREASE_TIME, [secs])
+            .await
+            .map_err(|e| node_rpc(INCREASE_TIME, &e))?;
         Ok(())
+    }
+
+    /// `evm_mine` on the loopback node.
+    async fn mine_block(&self) -> Result<(), ForkProofError> {
+        let _: serde_json::Value = self
+            .rpc()
+            .request_noparams(MINE)
+            .await
+            .map_err(|e| node_rpc(MINE, &e))?;
+        Ok(())
+    }
+
+    const fn rpc(self) -> &'h RpcClient {
+        self.harness.raw_rpc()
+    }
+}
+
+fn node_rpc(method: &'static str, err: &impl fmt::Display) -> ForkProofError {
+    ForkProofError::NodeRpc {
+        method,
+        detail: err.to_string(),
     }
 }
 
@@ -629,28 +710,68 @@ fn require_loopback(url: &Url) -> Result<(), ClockRefusal> {
     }
 }
 
-fn require_shown(
-    gate: &GateEvidence,
-    side: GateSide,
-    observed: &GateObservation,
-) -> Result<(), ClockRefusal> {
-    if gate.direction.shows(side, observed) {
-        Ok(())
-    } else {
-        Err(ClockRefusal::GateNotShown {
+/// An advance moves time forward by 1 to [`MAX_ADVANCE_SECS`] seconds across a gate that
+/// crosses (ADR-003 C2, C5).
+fn check_request(secs: u64, gate: &GateEvidence) -> Result<(), ClockRefusal> {
+    if secs == 0 {
+        return Err(ClockRefusal::ZeroAdvance { gate: gate.name });
+    }
+    if secs > MAX_ADVANCE_SECS {
+        return Err(ClockRefusal::TooLong {
             gate: gate.name,
-            side,
-            expected: gate.direction.expectation(side),
-            observed: observed.to_string(),
-        })
+            secs,
+            max: MAX_ADVANCE_SECS,
+        });
+    }
+    if !gate.direction.crosses() {
+        return Err(ClockRefusal::NotACrossing { gate: gate.name });
+    }
+    Ok(())
+}
+
+/// The earliest timestamp an advance of `secs` from `before` may mine.
+const fn earliest_after(
+    gate: &'static str,
+    before: BlockStamp,
+    secs: u64,
+) -> Result<u64, ClockRefusal> {
+    match before.timestamp.checked_add(secs) {
+        Some(earliest) => Ok(earliest),
+        None => Err(ClockRefusal::Overflow {
+            gate,
+            secs,
+            from: before.timestamp,
+        }),
     }
 }
 
-/// An advance mines exactly one block, at least `secs` after the previous head (ADR-003 C1, C2).
+/// `observed` if it is what `gate` must show on `side`, observed at `at`.
+fn require_shown(
+    gate: &GateEvidence,
+    side: GateSide,
+    at: BlockStamp,
+    observed: GateObservation,
+) -> Result<GateObservation, ClockRefusal> {
+    let expected = gate.direction.expected(side);
+    if expected.matches(&observed) {
+        Ok(observed)
+    } else {
+        Err(ClockRefusal::GateNotShown(Box::new(GateMismatch {
+            gate: gate.name,
+            side,
+            at,
+            expected,
+            observed,
+        })))
+    }
+}
+
+/// An advance of `secs` mines exactly one block, at or after `earliest` (ADR-003 C1, C2).
 const fn check_advance(
     before: BlockStamp,
     after: BlockStamp,
     secs: u64,
+    earliest: u64,
 ) -> Result<(), ClockRefusal> {
     let expected = before.number.saturating_add(1);
     if after.number != expected {
@@ -659,7 +780,7 @@ const fn check_advance(
             found: after.number,
         });
     }
-    if after.timestamp < before.timestamp.saturating_add(secs) {
+    if after.timestamp < earliest {
         return Err(ClockRefusal::ShortAdvance {
             secs,
             before: before.timestamp,
@@ -888,14 +1009,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chain_clock_refuses_a_zero_advance_without_moving() {
+    async fn chain_clock_refuses_a_zero_or_too_long_advance_without_moving() {
         let fx = local_node().await;
         let clock = ChainClock::new(&fx.harness).unwrap();
         let probe = time_gate(&fx, &clock, 1_000).await;
         let head = clock.head().await.unwrap();
 
         let err = clock.advance(0, cooldown(), &probe).await.unwrap_err();
-
         assert!(
             matches!(
                 err,
@@ -905,7 +1025,75 @@ mod tests {
             ),
             "{err}"
         );
+        for secs in [MAX_ADVANCE_SECS.saturating_add(1), u64::MAX] {
+            let err = clock.advance(secs, cooldown(), &probe).await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ForkProofError::Clock(ClockRefusal::TooLong { secs: refused, max: MAX_ADVANCE_SECS, .. })
+                        if refused == secs
+                ),
+                "{err}"
+            );
+        }
         assert_eq!(clock.head().await.unwrap(), head, "chain untouched");
+        assert_eq!(
+            fx.harness.chain_time().now_unix_secs(),
+            head.timestamp,
+            "chain time untouched"
+        );
+    }
+
+    #[test]
+    fn chain_clock_refuses_an_overflowing_advance() {
+        let near_end = BlockStamp::new(1, u64::MAX.saturating_sub(10));
+        assert_eq!(earliest_after("gate", near_end, 10), Ok(u64::MAX));
+        assert_eq!(
+            earliest_after("gate", near_end, 11),
+            Err(ClockRefusal::Overflow {
+                gate: "gate",
+                secs: 11,
+                from: near_end.timestamp
+            })
+        );
+    }
+
+    /// Lands a funding transfer while it observes, so it changes the chain it reports on.
+    struct MiningProbe;
+
+    impl GateProbe for MiningProbe {
+        async fn observe(&self, clock: &ChainClock<'_>) -> Result<GateObservation, ForkProofError> {
+            clock.harness.create_funded_eoa(U256::from(1_u8)).await?;
+            Ok(GateObservation::Reverted {
+                data: Bytes::copy_from_slice(&CooldownActive::SELECTOR),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn chain_clock_refuses_a_probe_that_moves_the_head() {
+        let fx = local_node().await;
+        let clock = ChainClock::new(&fx.harness).unwrap();
+        let head = clock.head().await.unwrap();
+
+        let err = clock
+            .advance(2_000, cooldown(), &MiningProbe)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                ForkProofError::Clock(ClockRefusal::ProbeMovedHead { before, after, .. })
+                    if before == head && after.number == head.number.saturating_add(1)
+            ),
+            "{err}"
+        );
+        let now = clock.head().await.unwrap();
+        assert!(
+            now.timestamp < head.timestamp.saturating_add(2_000),
+            "the clock did not move: {head} -> {now}"
+        );
     }
 
     #[tokio::test]
@@ -921,8 +1109,11 @@ mod tests {
         assert!(
             matches!(
                 &err,
-                ForkProofError::Clock(ClockRefusal::GateNotShown { side: GateSide::Before, observed, .. })
-                    if observed == "success"
+                ForkProofError::Clock(ClockRefusal::GateNotShown(mismatch))
+                    if mismatch.side == GateSide::Before
+                        && mismatch.at == head
+                        && matches!(mismatch.expected, GateExpectation::Revert(_))
+                        && mismatch.observed == GateObservation::Succeeded
             ),
             "{err}"
         );
@@ -934,16 +1125,19 @@ mod tests {
         let fx = local_node().await;
         let clock = ChainClock::new(&fx.harness).unwrap();
         let probe = time_gate(&fx, &clock, 100_000).await;
+        let head = clock.head().await.unwrap();
 
         let err = clock.advance(100, cooldown(), &probe).await.unwrap_err();
 
         assert!(
             matches!(
                 &err,
-                ForkProofError::Clock(ClockRefusal::GateNotShown {
-                    side: GateSide::After,
-                    ..
-                })
+                ForkProofError::Clock(ClockRefusal::GateNotShown(mismatch))
+                    if mismatch.side == GateSide::After
+                        && mismatch.at.number == head.number.saturating_add(1)
+                        && mismatch.at.timestamp >= head.timestamp.saturating_add(100)
+                        && mismatch.expected == GateExpectation::Success
+                        && matches!(mismatch.observed, GateObservation::Reverted { .. })
             ),
             "{err}"
         );
@@ -960,26 +1154,27 @@ mod tests {
         assert_eq!(after.number, before.number.saturating_add(3));
         assert!(after.timestamp >= before.timestamp, "forward only");
         assert_eq!(clock.head().await.unwrap(), after);
-        assert!(matches!(
-            clock.mine(0).await.unwrap_err(),
-            ForkProofError::Clock(ClockRefusal::ZeroBlocks)
-        ));
-        assert_eq!(clock.head().await.unwrap(), after, "mine(0) is refused");
+        for blocks in [0, MAX_MINED_BLOCKS.saturating_add(1)] {
+            assert!(matches!(
+                clock.mine(blocks).await.unwrap_err(),
+                ForkProofError::Clock(ClockRefusal::MineRange { blocks: refused }) if refused == blocks
+            ));
+        }
+        assert_eq!(
+            clock.head().await.unwrap(),
+            after,
+            "refused counts mine nothing"
+        );
     }
 
     #[test]
     fn chain_clock_refuses_short_or_backward_heads() {
         let before = BlockStamp::new(100, 1_000);
+        let check = |after| check_advance(before, after, 60, 1_060);
+        assert_eq!(check(BlockStamp::new(101, 1_060)), Ok(()));
+        assert_eq!(check(BlockStamp::new(101, 1_061)), Ok(()));
         assert_eq!(
-            check_advance(before, BlockStamp::new(101, 1_060), 60),
-            Ok(())
-        );
-        assert_eq!(
-            check_advance(before, BlockStamp::new(101, 1_061), 60),
-            Ok(())
-        );
-        assert_eq!(
-            check_advance(before, BlockStamp::new(101, 1_059), 60),
+            check(BlockStamp::new(101, 1_059)),
             Err(ClockRefusal::ShortAdvance {
                 secs: 60,
                 before: 1_000,
@@ -987,7 +1182,7 @@ mod tests {
             })
         );
         assert_eq!(
-            check_advance(before, BlockStamp::new(101, 999), 60),
+            check(BlockStamp::new(101, 999)),
             Err(ClockRefusal::ShortAdvance {
                 secs: 60,
                 before: 1_000,
@@ -997,7 +1192,7 @@ mod tests {
         );
         for found in [100, 102] {
             assert_eq!(
-                check_advance(before, BlockStamp::new(found, 2_000), 60),
+                check(BlockStamp::new(found, 2_000)),
                 Err(ClockRefusal::BlockCount {
                     expected: 101,
                     found
@@ -1005,6 +1200,10 @@ mod tests {
                 "exactly one block"
             );
         }
+    }
+
+    fn shows(direction: &GateDirection, side: GateSide, observed: &GateObservation) -> bool {
+        direction.expected(side).matches(observed)
     }
 
     #[test]
@@ -1022,29 +1221,33 @@ mod tests {
         let idle = GateObservation::Plan(PlanExpectation::NothingDue);
 
         let opens = GateDirection::OpensAfter(cooldown);
-        assert!(opens.shows(GateSide::Before, &reverted));
-        assert!(opens.shows(GateSide::After, &ok));
+        assert!(shows(&opens, GateSide::Before, &reverted));
+        assert!(shows(&opens, GateSide::After, &ok));
         for wrong in [&ok, &other_revert, &bare_revert, &due] {
-            assert!(!opens.shows(GateSide::Before, wrong), "{wrong}");
+            assert!(!shows(&opens, GateSide::Before, wrong), "{wrong}");
         }
-        assert!(!opens.shows(GateSide::After, &reverted));
+        assert!(!shows(&opens, GateSide::After, &reverted));
 
         let closes = GateDirection::ClosesAfter(cooldown);
-        assert!(closes.shows(GateSide::Before, &ok));
-        assert!(closes.shows(GateSide::After, &reverted));
-        assert!(!closes.shows(GateSide::After, &other_revert));
-        assert!(!closes.shows(GateSide::Before, &reverted));
+        assert!(shows(&closes, GateSide::Before, &ok));
+        assert!(shows(&closes, GateSide::After, &reverted));
+        assert!(!shows(&closes, GateSide::After, &other_revert));
+        assert!(!shows(&closes, GateSide::Before, &reverted));
 
         let threshold = GateDirection::ThresholdCrossed {
             plan_before: PlanExpectation::NothingDue,
             plan_after: PlanExpectation::Due,
         };
-        assert!(threshold.shows(GateSide::Before, &idle));
-        assert!(threshold.shows(GateSide::After, &due));
-        assert!(!threshold.shows(GateSide::Before, &due));
-        assert!(!threshold.shows(GateSide::After, &ok));
+        assert!(shows(&threshold, GateSide::Before, &idle));
+        assert!(shows(&threshold, GateSide::After, &due));
+        assert!(!shows(&threshold, GateSide::Before, &due));
+        assert!(!shows(&threshold, GateSide::After, &ok));
         assert_eq!(
-            opens.expectation(GateSide::Before),
+            opens.expected(GateSide::Before),
+            GateExpectation::Revert(cooldown)
+        );
+        assert_eq!(
+            opens.expected(GateSide::Before).to_string(),
             "a revert with CooldownActive() (0xaa9a98df)"
         );
     }

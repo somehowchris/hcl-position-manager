@@ -11,7 +11,8 @@ use hpm_runtime::RuntimeError;
 use hpm_sim::SimError;
 
 use crate::clock::ClockRefusal;
-use crate::node::{AccountRefusal, BinaryRefusal, PinnedForkBlock, ProofRole};
+use crate::node::{AccountRefusal, LaunchRefusal, PinnedForkBlock, ProofRole};
+use crate::pins::BinaryRefusal;
 
 /// Concrete typed error returned by the ephemeral real-EOA Anvil fork proof harness.
 #[derive(Debug, thiserror::Error)]
@@ -65,11 +66,21 @@ pub enum ForkProofError {
         /// The head the node reported.
         found: PinnedForkBlock,
     },
-    /// The launch configuration pairs a node and a chain that cannot run together.
-    #[error("invalid anvil launch configuration: {detail}")]
+    /// The launch configuration cannot run: a node paired with a chain or source it cannot
+    /// serve, or an environment that names no build, cache directory or usable fork URL.
+    #[error("invalid anvil launch configuration: {reason}")]
     LaunchConfig {
-        /// Which pairing is invalid.
-        detail: &'static str,
+        /// What is wrong with it.
+        reason: LaunchRefusal,
+    },
+    /// A JSON-RPC call to the harness's own loopback node failed (not a revert, which a gate
+    /// probe records as an observation).
+    #[error("{method} on the loopback node failed: {detail}")]
+    NodeRpc {
+        /// The method called.
+        method: &'static str,
+        /// The transport or node error.
+        detail: String,
     },
     /// An account was refused a role in a proof (ADR-003, design §11.3).
     #[error("account {address} refused as {role}: {reason}")]
