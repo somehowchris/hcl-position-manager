@@ -5,7 +5,7 @@
 # and sits in a subfolder so the CI check over `examples/*.hcl` does not pick it up.
 #
 # Declared here: three sAERO stakes, how each spreads its allocation power across pools, seven Makina
-# vault positions, and one rule for what happens to revenue.
+# vault positions, and one rule for what happens to revenue, which the three stakes share.
 # Not declared: claims, swaps, deposits, re-allocation, term extension, cooldown timing, eligibility
 # checks. The engine derives those; see "What the engine derives" at the end.
 #
@@ -33,7 +33,8 @@ account "holder" {
 }
 
 # aero.xyz: the post-merger Aero contracts (AERO, sAERO, Voter). The `aerodrome_*` modules pin the
-# pre-merger contracts, whose gauges stopped paying when Aero launched on 2026-10-21.
+# pre-merger contracts, whose gauges stopped paying when Aero launched on 2026-10-21. The module also
+# names the pools a stake can allocate to (`aero.pool.<name>`) and pins each one's address and code.
 module "aero" {
   source  = "protocols/aero/protocol.hcl"
   version = "1.0.0"
@@ -70,6 +71,15 @@ risk_mandate "guard" {
 # `allocation` is the share of allocation power per pool and must sum to 100 %. Aero stores absolute
 # AERO per gauge, so every change to the staked amount makes it drift.
 #
+# Pools are named by the aero module, which pins each one's address and code, so a typo cannot send
+# power to a lookalike. A pool the module does not name can be given by address instead, for example
+# `{ pool = "0x…", share = bps(500) }`; it is then accepted only while Aero's registry shows a live gauge
+# for it.
+#
+# `compound { policy = policy.revenue }` hands the stake's revenue to the shared rule at the end of this
+# file; the stake is that rule's "source". Removing the line stops compounding the stake, and revenue it
+# had not yet spent is released to the wallet.
+#
 # A stake cannot be reduced or withdrawn before it ends. Removing a block below stops managing that
 # stake; it does not unwind it.
 
@@ -79,8 +89,10 @@ position "stake_nvda" {
   term  = "max"
 
   allocation = [
-    { pool = "0xF668e21993f0ACd7ab00BB1cFbAeD0df28A3C8EC", share = bps(10000) }, # USDC / NVDAc
+    { pool = aero.pool.usdc_nvdac, share = bps(10000) },
   ]
+
+  compound { policy = policy.revenue }
 }
 
 position "stake_stocks" {
@@ -89,12 +101,14 @@ position "stake_stocks" {
   term  = "max"
 
   allocation = [
-    { pool = "0x880dB7Dda4407D99508574E680d067D1164B3cFE", share = bps(2084) }, # USDC / SPCXc
-    { pool = "0xd072410fa13D242e1d53721Bcf7AF02e3455DC96", share = bps(2084) }, # USDC / METAc
-    { pool = "0x16c70F04C3080a127486Cdf5a4C33c066bBF47C3", share = bps(2084) }, # USDC / GOOGLc
-    { pool = "0x2836e062a3fe75943a7F4A552E2365b98E414E75", share = bps(2083) }, # USDC / SNDKc
-    { pool = "0x599C4225FE90214795a0be228D20d7680f8CED15", share = bps(1665) }, # USDC / ANTc
+    { pool = aero.pool.usdc_spcxc,  share = bps(2084) },
+    { pool = aero.pool.usdc_metac,  share = bps(2084) },
+    { pool = aero.pool.usdc_googlc, share = bps(2084) },
+    { pool = aero.pool.usdc_sndkc,  share = bps(2083) },
+    { pool = aero.pool.usdc_antc,   share = bps(1665) },
   ]
+
+  compound { policy = policy.revenue }
 }
 
 position "stake_majors" {
@@ -103,12 +117,14 @@ position "stake_majors" {
   term  = "max"
 
   allocation = [
-    { pool = "0xD448990883e3Bf9cDD8ebCA368A3ECF9D629aAf7", share = bps(2000) }, # USDC / USDT
-    { pool = "0x422dF9aa896e883c9CDcBad309C0785b7364A1cF", share = bps(2000) }, # AERO / USDC
-    { pool = "0xe6A7317DF4A9a7540663B99A07d1e019CAa8Afa4", share = bps(2000) }, # AERO / cbBTC
-    { pool = "0x41e21950362B1014bC629252ecFFF8fcA5F1646C", share = bps(2000) }, # USDC / MUc
-    { pool = "0x5e3C5083F27654FaC92126CB3fBD8773306cD90D", share = bps(2000) }, # cbETH / cbBTC
+    { pool = aero.pool.usdc_usdt,   share = bps(2000) },
+    { pool = aero.pool.aero_usdc,   share = bps(2000) },
+    { pool = aero.pool.aero_cbbtc,  share = bps(2000) },
+    { pool = aero.pool.usdc_muc,    share = bps(2000) },
+    { pool = aero.pool.cbeth_cbbtc, share = bps(2000) },
   ]
+
+  compound { policy = policy.revenue }
 }
 
 # --- The seven vaults ------------------------------------------------------------------------
@@ -126,6 +142,7 @@ locals {
 }
 
 # No size is declared: each vault position is managed as it stands and grows through the rule below.
+# The vaults earn no claimable revenue, so they attach no rule of their own.
 position "mag7" {
   for_each = local.mag7
   type     = makina.machine_position
@@ -134,14 +151,14 @@ position "mag7" {
 }
 
 # --- What happens to revenue -----------------------------------------------------------------
+#
+# One rule for the three stakes. It names no position: each stake attaches it with its `compound`
+# line above. Sharing the rule shares its legs and limits, not its decisions: each stake is claimed only
+# when its own revenue outweighs its own costs, and the stakes that are due are claimed together.
 
 policy "compound" "revenue" {
   version      = "1.0.0"
   risk_mandate = risk_mandate.guard
-
-  scope {
-    positions = [position.stake_nvda, position.stake_stocks, position.stake_majors]
-  }
 
   trigger {
     mode = "threshold_optimal"          # act only when the revenue outweighs gas and swap costs
@@ -167,7 +184,8 @@ policy "compound" "revenue" {
 # --- What the engine derives -----------------------------------------------------------------
 #
 #  1. Observe   Stake amount, term and power; booked versus unbooked power; per-gauge amounts; cooldown
-#               left; claimable fees and incentive programs per gauge; vault gates; pool depth.
+#               left; claimable fees and incentive programs per gauge; vault gates; pool depth; the
+#               code of every named pool against its pin.
 #  2. Claim     One revenue claim per stake, listing every gauge's reward manager and paying the
 #               holder. Revenue arrives as each pool's two tokens (for example USDC and NVDAc) plus
 #               any incentive tokens.

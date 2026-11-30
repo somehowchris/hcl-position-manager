@@ -1,6 +1,6 @@
 # 12 — Versioned Off-Chain Policy, Auto-Compounding & Yield-Directed Rebalancing Protocol
 
-> **Status:** Normative Architecture & Phased Implementation Specification (`ADR-027`, amended by `ADR-028` on 2026-11-30). §2 (compound grammar), §2.3 (distribution legs) and §2.4 (threshold trigger) are normative for DS-4 and DS-4b; sections marked **Deferred** or **Superseded** are not scheduled.
+> **Status:** Normative Architecture & Phased Implementation Specification (`ADR-027`, amended by `ADR-028` on 2026-11-30). §2 (compound grammar; since design revision 5 a position attaches its policy with a `compound` block), §2.3 (distribution legs) and §2.4 (threshold trigger) are normative for DS-4 and DS-4b; sections marked **Deferred** or **Superseded** are not scheduled.
 >
 > **Research Foundation:** [SOTA DeFi Auto-Compounding & Rebalancing Research](../research/sota-defi-autocompounding-and-rebalancing.md)
 >
@@ -57,12 +57,17 @@ workspace/
 Extends `SPEC-01 §2.1a` using `hcl-edit`'s native two-label syntax (`policy "<kind>" "<name>"`). **Schema 2.0.0 grammar (ADR-028, normative for DS-4 and DS-4b):**
 
 ```ebnf
-Policy       ::= "policy" "\"compound\"" Label "{"
-                   "version"      "=" SemVerString
-                   "risk_mandate" "=" MandateRef
-                   Scope  Trigger  { Distribute }
+Position     ::= "position" Label "{" … [ Compound ] "}"             (* SPEC-01 §2.1a; at most one compound block, E5038 *)
+Compound     ::= "compound" "{"
+                   ( "policy" "=" PolicyRef                         (* reference form: a policy shared by any number of positions *)
+                   | [ "version" "=" SemVerString ] PolicyBody )    (* inline form: this block's own policy; version default "1.0.0" *)
+                 "}"                                                (* exactly one of the two forms, E5038 *)
+Policy       ::= "policy" "\"compound\"" Label "{"                 (* Label is an identifier, E2002 *)
+                   "version" "=" SemVerString
+                   PolicyBody                                       (* names no position: positions attach it *)
                  "}"
-Scope        ::= "scope" "{" "positions" "=" "[" PositionOrSetRef { "," PositionOrSetRef } "]" "}"
+PolicyBody   ::= "risk_mandate" "=" MandateRef  Trigger  { Distribute }
+PolicyRef    ::= "policy" "." Ident                                 (* policy.revenue *)
 Trigger      ::= "trigger" "{" "mode" "=" "\"threshold_optimal\""
                                [ "max_fee_drag_bps"  "=" BpsExpr ]     (* default bps(500) *)
                                [ "min_interval_secs" "=" Int ]         (* default 0 *)
@@ -78,7 +83,7 @@ Distribute   ::= "distribute" "{"
                  "}"
 ```
 
-Only `policy "compound"` with `trigger { mode = "threshold_optimal" }` is accepted; other kinds and modes, and `basis = "accrued"`, are reserved (`E1212`). A position may be in the scope of at most one compound policy (`E5038`). The full strategy grammar and its semantics are [SPEC-01](01-hcl-language.md) §2.1a.
+Only `policy "compound"` with `trigger { mode = "threshold_optimal" }` is accepted; other kinds and modes, and `basis = "accrued"`, are reserved (`E1212`). A policy names no position: a position attaches one with a nested `compound` block (design revision 5, DD-48), either by reference, `compound { policy = policy.<label> }`, so one policy serves any number of positions and `for_each` instances, or inline, `compound { risk_mandate = …, trigger { … }, distribute { … } }`, for a one-off position. That position is the policy's **source**. A position has at most one `compound` block, and a block uses exactly one form (`E5038`). The full strategy grammar and its semantics are [SPEC-01](01-hcl-language.md) §2.1a.
 
 **Original `ADR-027` grammar (Deferred beyond the compound kind):**
 
@@ -90,16 +95,12 @@ PolicyBlock   ::= "policy" ("compound" | "rebalance" | "clmm_range" | "health_gu
 
 ### 2.1 Reference Composition (staked AERO, 80 / 20 by origin)
 
-The policy block of the desired-state example 04 (`examples/desired-state/04-saero-revenue-split.hcl`): three staked-AERO positions whose revenue goes 80 % back into the stake that earned it and 20 % across a set of seven tokenized-stock vault positions, chosen by the pool each unit of revenue came from.
+The policy block of the desired-state example 04 (`examples/desired-state/04-saero-revenue-split.hcl`): three staked-AERO positions whose revenue goes 80 % back into the stake that earned it and 20 % across a set of seven tokenized-stock vault positions, chosen by the pool each unit of revenue came from. Each stake attaches the policy with `compound { policy = policy.revenue }`, so the three stakes are its sources.
 
 ```hcl
 policy "compound" "revenue" {
   version      = "1.0.0"
   risk_mandate = risk_mandate.guard
-
-  scope {
-    positions = [position.stake_nvda, position.stake_stocks, position.stake_majors]
-  }
 
   trigger {
     mode = "threshold_optimal"          # act only when the revenue outweighs gas and swap costs
@@ -121,6 +122,15 @@ policy "compound" "revenue" {
     unmatched = "pro_rata"              # or "source" to compound it instead
   }
 }
+
+position "stake_nvda" {
+  type       = aero.stake
+  chain      = "base"
+  term       = "max"
+  allocation = [{ pool = aero.pool.usdc_nvdac, share = bps(10000) }]
+
+  compound { policy = policy.revenue }  # stake_stocks and stake_majors attach it the same way
+}
 ```
 
 ### 2.2 Stage-1 Static Diagnostics (`E5020`–`W5027`)
@@ -132,7 +142,7 @@ policy "compound" "revenue" {
 | **`E5020`** | `sum(target_weights) != bps(10000)` |
 | **`E5021`** | `policy.routing.max_slippage_bps > risk_mandate.max_slippage_bps` |
 | **`E5022`** | `policy.guards.min_health_factor_bps < risk_mandate.health.intermediate_floor_bps()` |
-| **`E5023`** | Scoped position's chain or protocol is outside `risk_mandate.{chains,protocols}` |
+| **`E5023`** | A policy source's chain or protocol is outside `risk_mandate.{chains,protocols}` |
 | **`E5024`** | `forbid_principal_sell = true` combined with sell-requiring `threshold_swap` mode |
 | **`E5025`** | Any `target_weights[p] > max_concentration_bps[p]` or `sum(max_concentration_bps) < bps(10000)` |
 | **`E5026`** | `policies/manifest.toml` or `hpm.lock.toml` SHA-256 mismatch |
@@ -142,14 +152,14 @@ policy "compound" "revenue" {
 
 ### 2.3 Distribution Legs
 
-Legs' shares are positive and sum to 10 000 (`E5030`); destinations are distinct (`E5037`). Destinations: `"source"` (the scoped position that earned the proceed; it must declare `increase` and `absorbs`, `E5033`), a position, a position set (weights `"equal"`, explicit (sum 10 000, `E5040`; members only, `E5044`) or `"by_origin"` (`E5034`)), a `recipient` (listed in the mandate, `E5031`, with an outflow cap, `E5035`), or `"hold"` with `as` (`E5036`). No `distribute` block means one leg `{ share = bps(10000), to = "source" }` (the old `reinvest_target` is the one-leg case).
+Legs' shares are positive and sum to 10 000 (`E5030`); destinations are distinct (`E5037`). Destinations: `"source"` (the source that earned the proceed; every source must declare `increase` and `absorbs`, `E5033`), a position, a position set (weights `"equal"`, explicit (sum 10 000, `E5040`; members only, `E5044`) or `"by_origin"` (`E5034`)), a `recipient` (listed in the mandate, `E5031`, with an outflow cap, `E5035`), or `"hold"` with `as` (`E5036`). No `distribute` block means one leg `{ share = bps(10000), to = "source" }` (the old `reinvest_target` is the one-leg case).
 
 - **By origin.** A proceed with origin pool `o` is split equally over the destinations whose absorbed asset is one of `o`'s tokens. Unmatched revenue follows `unmatched`: `"pro_rata"` (default) spreads it by the base-currency value, at the pinned block, of the matched revenue each fed destination receives in the round, and carries it if a needed price is unavailable or every weight is zero (*owner-confirmed 2026-11-30*: design DD-09, the D3 assumption); `"source"` returns it to the source leg; `"hold"` releases it to free inventory.
 - **Split point.** At settlement each proceed is split across legs by `split_exact_u128` in declaration order, remainder to the last leg; per leg, buckets follow the canonical order of design §5.4.2 (DD-10). The split needs no price, so it is exact and replayable.
 - **Dust.** A bucket below `min` or below the economic minimum carries (`W6111`).
 - **Recipients.** Addresses are EIP-55 checksummed; caps are per (recipient, asset) in native units over a rolling period (DD-27), counted from on-chain transfer logs; a leg moves only earmarked proceeds; the plan prints the full address; the first transfer to an address needs explicit acceptance; changing it changes the intent id.
 - **Rounds.** A policy round opens only on a due harvest or unspent harvest earmarks; residual earmarks (swap surplus, a Safe's excess over its projection) ride only in an opened round, so the plan after apply is empty (`INV-DS-04`).
-- **Policy edits.** Changed legs re-split unspent earmarks; a removed policy or source releases them (`W6114`).
+- **Policy edits.** Changed legs re-split unspent earmarks; a removed policy or source, or a source that no longer attaches the policy, releases them (`W6114`).
 - **Basis.** `"realised"` only; `"accrued"` is reserved (`E1212`).
 
 #### Requirement: `POL-001` Exact Receipt Split Across Legs
@@ -162,10 +172,10 @@ Each realised proceed SHALL be split across the policy's legs at settlement in i
 
 ### 2.4 Threshold Trigger
 
-Per scoped position: `accrued` = Σ value of the provider's harvest estimates, `principal` = Σ value of its valuation holdings, `cost` = gas price × (harvest gas + gas of the source leg's actions + share of the swap batch) + L1 fee, counting both rounds on an EOA. Harvest is due iff `accrued > 0` **and** `accrued² ≥ cost · (2 · principal + cost)` **and** `cost · 10⁴ ≤ accrued · max_fee_drag_bps` **and** `now − last_harvest ≥ min_interval_secs`, where `now` is the pinned block's timestamp. Unpriced estimate tokens count as zero. Gas comes from provider `gas_hint`s, then from simulation, at most two passes (DD-28). The rule is the optimum $\sqrt{2GP + G^2}$ of the fixed-cost compounding problem and needs no APR; it replaces the discrete APR optimiser (*owner-confirmed 2026-11-30*: design DD-08).
+Per source: `accrued` = Σ value of the provider's harvest estimates, `principal` = Σ value of its valuation holdings, `cost` = gas price × (harvest gas + gas of the source leg's actions + share of the swap batch) + L1 fee, counting both rounds on an EOA. Harvest is due iff `accrued > 0` **and** `accrued² ≥ cost · (2 · principal + cost)` **and** `cost · 10⁴ ≤ accrued · max_fee_drag_bps` **and** `now − last_harvest ≥ min_interval_secs`, where `now` is the pinned block's timestamp. Unpriced estimate tokens count as zero. Gas comes from provider `gas_hint`s, then from simulation, at most two passes (DD-28). The rule is the optimum $\sqrt{2GP + G^2}$ of the fixed-cost compounding problem and needs no APR; it replaces the discrete APR optimiser (*owner-confirmed 2026-11-30*: design DD-08). The sources of a shared policy are decided one by one, and the due harvests of every source of every policy are planned in the same rounds.
 
 #### Requirement: `POL-002` Threshold Harvest Rule
-A `threshold_optimal` compound policy SHALL mark a scoped position's harvest due only when `accrued > 0`, `accrued² ≥ cost · (2 · principal + cost)`, the fee drag is within `max_fee_drag_bps` and `min_interval_secs` has passed, all evaluated on values observed at the pinned block.
+A `threshold_optimal` compound policy SHALL mark a source's harvest due only when `accrued > 0`, `accrued² ≥ cost · (2 · principal + cost)`, the fee drag is within `max_fee_drag_bps` and `min_interval_secs` has passed, all evaluated on values observed at the pinned block.
 
 ##### Scenario: Below the threshold
 - **GIVEN** a staked position whose accrued rewards are worth 3 USDC, principal 10 000 USDC and harvest cost 0.10 USDC
@@ -253,7 +263,7 @@ Preserve stateless zero-storage `STATICCALL` architecture while adding four targ
 
 ## Appendix A. Original Reference Composition (Deferred to DS-6, allocation policy)
 
-The `ADR-027` composition below (`10%` Aero CL / `50%` Morpho / `40%` Moonwell + Aave, hybrid trigger, waterfill reinvestment) is kept for reference. Its trigger modes, `economics`, `routing`, `guards` and `fallback` blocks are not part of the schema-2.0.0 grammar and arrive, if at all, with the allocation policy in DS-6.
+The `ADR-027` composition below (`10%` Aero CL / `50%` Morpho / `40%` Moonwell + Aave, hybrid trigger, waterfill reinvestment) is kept for reference. Its trigger modes, `scope`, `economics`, `routing`, `guards` and `fallback` blocks are not part of the schema-2.0.0 grammar and arrive, if at all, with the allocation policy in DS-6.
 
 ```hcl
 policy "compound" "base_stable_autocompound" {
