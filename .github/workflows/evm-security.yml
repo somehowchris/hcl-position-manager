@@ -59,7 +59,8 @@ jobs:
             "${TMPDIR}/${OPENGREP_ASSET}"
           sudo install -m 0755 "${TMPDIR}/${OPENGREP_ASSET}" /usr/local/bin/opengrep
           opengrep --version
-          # .opengrep/scan.py holds the one definition of the scan (its flags and its rule files);
+          # .opengrep/scan.py holds the one definition of the scan (its flags, its rule files and
+          # its doctest pass over the Rust that rustdoc compiles from Markdown and doc comments);
           # check-fixtures.py imports it. It fails on any finding, one an inline nosemgrep comment
           # marks ignored included, and on any scan error.
           python3 .opengrep/scan.py --opengrep /usr/local/bin/opengrep \

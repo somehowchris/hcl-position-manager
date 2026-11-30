@@ -1,0 +1,21 @@
+# `hpm-fork-proofs`
+
+Fixture: the fork-proof README is held to the closed allowlist in its doctests, and its prose may
+name what the rules ban.
+
+## Core Invariants
+
+<!-- ok: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats -->
+- Zero account impersonation (`vm.prank`, `anvil_impersonateAccount`, `--auto-impersonate`, `anvil_setBalance` are permanently banned).
+
+```rust,no_run
+# async fn demo(node: &Node) -> Result<(), ForkProofError> {
+// ruleid: hpm-rust-no-vm-prank-or-impersonate
+let info: Value = node.request("anvil_nodeInfo", ()).await?;
+// ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+node.request::<_, ()>("evm_mine", ()).await?;
+let clock = ChainClock::new(node);
+// ok: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-clock-rpc-only-in-chain-clock
+clock.advance(Duration::from_secs(60)).await?;
+# Ok(()) }
+```

@@ -1,0 +1,83 @@
+# `hpm-runtime`
+
+Fixture: a crate README is rustdoc input (`#![doc = include_str!("../README.md")]`), and CI runs
+its doctests, so every Rust block rustdoc compiles is held to the Rust rules. Prose is not code.
+
+<!-- ok: hpm-rust-no-impersonation-or-state-cheats, hpm-rust-clock-rpc-only-in-chain-clock -->
+Prose may name what the rules ban: `anvil_setBalance`, `evm_snapshot`, `anvil_setTime`.
+
+```rust
+use hpm_runtime::Runtime;
+// ruleid: hpm-rust-no-impersonation-or-state-cheats
+provider.anvil_set_balance(who, amount).await?;
+```
+
+A bare fence is Rust, and so are `no_run`, `should_panic` and `compile_fail` blocks:
+
+```
+// ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+client.request::<_, ()>("evm_mine", ()).await?;
+```
+
+```rust,no_run
+// ruleid: hpm-rust-no-impersonation-or-state-cheats
+let id: U256 = client.request("evm_snapshot", ()).await?;
+```
+
+```should_panic
+// ruleid: hpm-rust-no-impersonation-or-state-cheats
+node.anvil_impersonate_account(who).await.unwrap();
+```
+
+```compile_fail,E0599
+// ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+provider.anvil_set_time(0);
+```
+
+Lines rustdoc hides still compile:
+
+```rust
+# async fn run(provider: P) -> Result<(), E> {
+// ruleid: hpm-rust-no-impersonation-or-state-cheats
+# provider.anvil_reset(None).await?;
+# Ok(()) }
+```
+
+~~~rust
+// ruleid: hpm-rust-no-hidden-rpc-method-text
+let method = "evm\x5fsnapshot";
+~~~
+
+> A fence in a block quote is a doctest too:
+>
+> ```rust
+> // ruleid: hpm-rust-no-impersonation-or-state-cheats
+> provider.hardhat_set_balance(who, amount).await?;
+> ```
+
+An indented block is a doctest as well:
+
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    node.request::<_, ()>("hardhat_reset", ()).await?;
+
+Blocks rustdoc does not compile are not read: an `ignore` block, and any other language.
+
+```ignore
+// ok: hpm-rust-no-impersonation-or-state-cheats
+provider.anvil_set_balance(who, amount).await?;
+```
+
+```text
+// ok: hpm-rust-no-impersonation-or-state-cheats, hpm-rust-clock-rpc-only-in-chain-clock
+evm_snapshot, anvil_setBalance and evm_mine are refused.
+```
+
+```sh
+# ok: hpm-rust-no-impersonation-or-state-cheats
+cast rpc evm_revert 0x1
+```
+
+- A list item names `anvil_reset`, and its continuation is prose, not an indented block:
+
+    <!-- ok: hpm-rust-no-impersonation-or-state-cheats -->
+    still the item's paragraph, which names anvil_setBalance.
