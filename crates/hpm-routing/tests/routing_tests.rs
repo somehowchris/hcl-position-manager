@@ -3632,7 +3632,8 @@ fn exact_out_floor_budget_reports_incomplete() {
     assert!(
         matches!(
             unroutable(&outcome),
-            Some((_, RoutingError::CoverSearchIncomplete { .. }))
+            Some((_, RoutingError::CoverSearchIncomplete { max_out, .. }))
+                if *max_out >= U256::from(1_500_001u64)
         ),
         "{outcome:?}"
     );
