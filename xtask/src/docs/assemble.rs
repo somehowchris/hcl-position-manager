@@ -135,24 +135,29 @@ fn heldout_free_site(dist_public: &Path, held_out: &[HeldOut]) -> Result<usize, 
     files.sort();
     let mut found = Vec::new();
     for path in &files {
-        let bytes =
-            fs::read(path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
         let rel = path
             .strip_prefix(dist_public)
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        for sighting in heldout::sightings(rel.as_bytes(), held_out) {
+        let in_path = heldout::sightings(rel.as_bytes(), held_out);
+        let display_path = if in_path.is_empty() {
+            rel.as_str()
+        } else {
+            "[redacted published path]"
+        };
+        for sighting in in_path {
             found.push(format!(
-                "{rel}: held-out benchmark address {} in the published path",
+                "{display_path}: held-out benchmark address {} in the published path",
                 sighting.id
             ));
         }
+        let bytes = fs::read(path).map_err(|e| format!("failed reading {display_path}: {e}"))?;
         let text = heldout::readable(&bytes);
         let in_bytes = heldout::sightings(&text, held_out);
         for sighting in &in_bytes {
             found.push(format!(
-                "{rel}:{}: held-out benchmark address {}",
+                "{display_path}:{}: held-out benchmark address {}",
                 sighting.line, sighting.id
             ));
         }
@@ -160,7 +165,7 @@ fn heldout_free_site(dist_public: &Path, held_out: &[HeldOut]) -> Result<usize, 
             for sighting in heldout::page_sightings(&text, held_out) {
                 if !in_bytes.contains(&sighting) {
                     found.push(format!(
-                        "{rel}:{}: held-out benchmark address {} as the page renders",
+                        "{display_path}:{}: held-out benchmark address {} as the page renders",
                         sighting.line, sighting.id
                     ));
                 }
@@ -818,21 +823,28 @@ mod tests {
     fn assemble_fails_on_a_heldout_address_in_a_published_path() {
         let held_out = held_out();
         let scratch = Scratch::new("assemble-path");
-        scratch.write(&format!("holders/{PLANTED}.html"), "<p>holder</p>\n");
+        scratch.write(
+            &format!("holders/{PLANTED}.html"),
+            &format!("<p>{PLANTED}</p>\n"),
+        );
         let err = heldout_free_site(scratch.root(), &held_out)
             .expect_err("a published file name is published");
         assert!(
-            err.contains(&format!(
-                "holders/{PLANTED}.html: held-out benchmark address HO-T1 in the published path"
-            )),
+            err.contains(
+                "[redacted published path]: held-out benchmark address HO-T1 in the published path"
+            ),
             "{err}"
         );
+        assert!(err.contains("[redacted published path]:1: held-out benchmark address HO-T1"));
+        assert!(!err.contains(PLANTED));
         let scratch = Scratch::new("assemble-path-dir");
         scratch.write(
             &format!("{}/index.html", PLANTED.trim_start_matches("0x")),
             "<p>holder</p>\n",
         );
-        assert!(heldout_free_site(scratch.root(), &held_out).is_err());
+        let err = heldout_free_site(scratch.root(), &held_out)
+            .expect_err("a published directory name is published");
+        assert!(!err.contains(PLANTED.trim_start_matches("0x")));
     }
 
     #[test]
