@@ -21,19 +21,17 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use alloy_primitives::{B256, b256};
 use sha2::{Digest, Sha256};
-use tempfile::TempDir;
 
 use crate::error::ForkProofError;
-use crate::node::{
-    ANVIL_EXECUTABLE, AnvilLaunchConfig, LaunchRefusal, PinnedForkBlock, kill_utility,
-};
+use crate::node::{ANVIL_EXECUTABLE, AnvilLaunchConfig, LaunchRefusal, PinnedForkBlock};
 
 /// A node build, pinned by release tag, reported version, source commit and the SHA-256 of its
 /// `anvil` on every platform `install.sh` installs.
@@ -304,10 +302,19 @@ pub enum BinaryRefusal {
         arch: &'static str,
     },
     /// The binary could not be copied into, or run from, a private read-only run directory
-    /// under `TMPDIR` (which must allow exec).
+    /// under `TMPDIR` (which must allow exec), or the copy's path no longer names the checked
+    /// file.
     Staging {
         /// Why the operating system refused it.
         kind: io::ErrorKind,
+    },
+    /// The user's private staging root under `TMPDIR` is not a directory of this user with mode
+    /// 0700, so others could reach the checked copy; it is refused, never repaired.
+    UnsafeStagingRoot {
+        /// The staging root, `$TMPDIR/hpm-fork-proofs-<uid>`.
+        root: PathBuf,
+        /// What is wrong with it.
+        problem: RootProblem,
     },
     /// The binary's SHA-256 differs from the pinned digest for this platform.
     Checksum {
@@ -341,6 +348,11 @@ impl fmt::Display for BinaryRefusal {
                 f,
                 "cannot be copied into or run from a private read-only run directory under TMPDIR ({kind}); TMPDIR must be writable and allow exec"
             ),
+            Self::UnsafeStagingRoot { root, problem } => write!(
+                f,
+                "cannot be staged: the private staging root {} {problem}; remove it while no fork proof runs",
+                root.display()
+            ),
             Self::Checksum { expected, found } => write!(
                 f,
                 "SHA-256 {found} differs from the pinned {expected}; reinstall with scripts/base-anvil/install.sh"
@@ -361,14 +373,48 @@ impl fmt::Display for BinaryRefusal {
     }
 }
 
+/// What is wrong with a private staging root ([`BinaryRefusal::UnsafeStagingRoot`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set of the checks a private staging root must pass"
+)]
+pub enum RootProblem {
+    /// It is a symlink or another non-directory.
+    NotADirectory,
+    /// Another user owns it.
+    Owner {
+        /// Its owner.
+        uid: u32,
+    },
+    /// Its mode is not exactly 0700.
+    Mode {
+        /// Its permission bits.
+        mode: u32,
+    },
+}
+
+impl fmt::Display for RootProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotADirectory => f.write_str("is not a directory (a symlink?)"),
+            Self::Owner { uid } => write!(f, "is owned by uid {uid}, not this user"),
+            Self::Mode { mode } => write!(f, "has mode {mode:#o}, not 0700"),
+        }
+    }
+}
+
 /// A node executable the harness runs, and keeps alive while the node runs.
 ///
-/// For the pinned build it is a private copy ([`crate::AnvilNode::qualify`]): the installed
-/// binary is copied into a fresh directory under the system temporary directory (`TMPDIR`) that
-/// only this process created (`hpm-anvil-<pid>-<random>`), both are made read-only, the copy is
-/// hashed and version-checked, and the node runs from that same copy. Dropping the executable
-/// removes the copy; a copy left by a process that was killed first is removed by the next
-/// qualification of the same user. For stock `anvil` it is the configured program, unchecked.
+/// For the pinned build it is a private copy ([`crate::AnvilNode::qualify`]). The installed binary
+/// is copied into a fresh run directory (`hpm-anvil-<pid>-<random>`) inside the user's private
+/// staging root (`$TMPDIR/hpm-fork-proofs-<uid>`, mode 0700, checked on every qualification).
+/// The copy and its directory are made read-only, the copy is opened once, and that open file is
+/// hashed and version-checked; the node runs from the same open file (on Linux through
+/// `/proc/<pid>/fd/<n>`, elsewhere from the copy's path after its identity and digest are checked
+/// again right before the spawn). Dropping the executable removes the copy; a copy left by a
+/// process that was killed first is removed by the next qualification of the same user. For stock
+/// `anvil` it is the configured program, unchecked.
 #[derive(Debug)]
 pub struct NodeExecutable {
     path: PathBuf,
@@ -381,7 +427,8 @@ impl NodeExecutable {
         Self { path, staged: None }
     }
 
-    /// The program to run: the checked copy for a pinned build.
+    /// The program's path: the checked copy for a pinned build (diagnostics; a checked copy runs
+    /// from the open file that was hashed, see [`Self::command`]).
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
@@ -395,22 +442,50 @@ impl NodeExecutable {
 
     /// A command that runs this executable, for `--version` and for the node alike.
     ///
-    /// A checked copy starts from an empty environment that keeps only [`CHECKED_COPY_ENV`], so
-    /// nothing else this process inherited (the dynamic loader's `LD_PRELOAD` or
-    /// `LD_LIBRARY_PATH`, a `FOUNDRY_*` setting) reaches the checked bytes. Stock `anvil`
-    /// inherits the whole environment, as it always did.
-    #[must_use]
-    pub fn command(&self) -> Command {
-        let mut command = Command::new(&self.path);
-        if self.staged.is_some() {
-            command.env_clear();
-            for key in CHECKED_COPY_ENV {
-                if let Some(value) = std::env::var_os(key) {
-                    command.env(key, value);
-                }
+    /// A checked copy runs from the open file that was hashed: on Linux the command executes
+    /// `/proc/<pid>/fd/<n>` (with `argv[0]` set to `anvil`), so renaming another file onto the
+    /// copy's path changes nothing; where that path is unavailable, the copy's path must still
+    /// name the hashed file and hash to the pinned digest, checked right before the spawn. It
+    /// starts from an empty environment that keeps only [`CHECKED_COPY_ENV`], so nothing else
+    /// this process inherited (the dynamic loader's `LD_PRELOAD` or `LD_LIBRARY_PATH`, a
+    /// `FOUNDRY_*` setting) reaches the checked bytes. Stock `anvil` runs from its configured
+    /// path and inherits the whole environment, as it always did.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BinaryRefusal::Checksum`] or [`BinaryRefusal::Staging`] when the copy's path no
+    /// longer names the hashed file with the pinned digest (only where the open file cannot be
+    /// executed directly).
+    pub fn command(&self) -> Result<Command, BinaryRefusal> {
+        let Some(staged) = &self.staged else {
+            return Ok(Command::new(&self.path));
+        };
+        let mut command = if let Some(descriptor) = staged.descriptor_path() {
+            let mut command = Command::new(descriptor);
+            command.arg0(ANVIL_EXECUTABLE);
+            command
+        } else {
+            staged.reverify(&self.path)?;
+            Command::new(&self.path)
+        };
+        command.env_clear();
+        for key in CHECKED_COPY_ENV {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
             }
         }
-        command
+        Ok(command)
+    }
+
+    /// The SHA-256 of the checked copy, read through the open file the node runs from.
+    fn staged_digest(&self) -> Result<B256, BinaryRefusal> {
+        let staged = self.staged.as_ref().ok_or(BinaryRefusal::Staging {
+            kind: io::ErrorKind::NotFound,
+        })?;
+        let exe = staged.exe.as_ref().ok_or(BinaryRefusal::Staging {
+            kind: io::ErrorKind::NotFound,
+        })?;
+        sha256_reader(exe).map_err(|e| BinaryRefusal::Unusable { kind: e.kind() })
     }
 }
 
@@ -432,20 +507,107 @@ pub const CHECKED_COPY_ENV: [&str; 13] = [
     "SSL_CERT_DIR",
 ];
 
-/// The private run directory of a checked copy. It is read-only while the copy exists; dropping
-/// it makes the directory writable again so the temporary directory can be removed.
+/// The private run directory of a checked copy, inside the user's private staging root.
+///
+/// It holds the copy (`anvil`) and a lock file (`lock`) that this process holds locked (`flock`)
+/// for as long as the copy exists; the kernel releases the lock when the process dies, however it
+/// dies, so a later qualification can tell a copy that was left behind from one still in use.
+/// The directory is read-only while the copy exists. Dropping it removes the copy, the lock file
+/// and the then empty directory, one entry at a time.
 #[derive(Debug)]
 struct StagedCopy {
-    dir: TempDir,
+    dir: PathBuf,
+    /// The locked lock file, held until the copy is removed.
+    lock: Option<File>,
+    /// The copy, opened read-only once it was written: hashed through this file, and run from it.
+    exe: Option<File>,
+    /// The digest the copy was checked against, once it matched.
+    digest: Option<B256>,
+}
+
+impl StagedCopy {
+    /// The path through which the open copy itself is executed, where the platform has one: on
+    /// Linux `/proc/<pid>/fd/<n>`, if it resolves to the very file that was hashed.
+    fn descriptor_path(&self) -> Option<PathBuf> {
+        self.exe.as_ref().and_then(descriptor_path)
+    }
+
+    /// Where the open copy cannot be executed directly: checks right before the spawn that the
+    /// copy's path still names the file that was hashed, owned by this user and read-only, and
+    /// that it still hashes to the pinned digest.
+    fn reverify(&self, path: &Path) -> Result<(), BinaryRefusal> {
+        let staging = |e: io::Error| BinaryRefusal::Staging { kind: e.kind() };
+        let (Some(exe), Some(expected)) = (self.exe.as_ref(), self.digest) else {
+            return Err(BinaryRefusal::Staging {
+                kind: io::ErrorKind::NotFound,
+            });
+        };
+        let held = exe.metadata().map_err(staging)?;
+        let named = std::fs::symlink_metadata(path).map_err(staging)?;
+        let same_file = named.file_type().is_file()
+            && named.dev() == held.dev()
+            && named.ino() == held.ino()
+            && named.uid() == held.uid()
+            && named.mode() & 0o7777 == READ_ONLY_EXECUTABLE;
+        if !same_file {
+            return Err(BinaryRefusal::Staging {
+                kind: io::ErrorKind::PermissionDenied,
+            });
+        }
+        let found = sha256_file(path)?;
+        if found == expected {
+            Ok(())
+        } else {
+            Err(BinaryRefusal::Checksum { expected, found })
+        }
+    }
+}
+
+/// `/proc/<pid>/fd/<n>` for `exe` on Linux, if it resolves to the same file as `exe`.
+#[cfg(target_os = "linux")]
+fn descriptor_path(exe: &File) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    let path = PathBuf::from(format!(
+        "/proc/{}/fd/{}",
+        std::process::id(),
+        exe.as_raw_fd()
+    ));
+    let (via, held) = (std::fs::metadata(&path).ok()?, exe.metadata().ok()?);
+    (via.dev() == held.dev() && via.ino() == held.ino()).then_some(path)
+}
+
+/// No descriptor path outside Linux: the copy runs from its path, checked right before the spawn.
+#[cfg(not(target_os = "linux"))]
+fn descriptor_path(_exe: &File) -> Option<PathBuf> {
+    None
 }
 
 impl Drop for StagedCopy {
     fn drop(&mut self) {
-        // A read-only directory keeps its entries; `TempDir` removes it right after this.
-        if let Err(e) = std::fs::set_permissions(self.dir.path(), Permissions::from_mode(0o700)) {
-            tracing::warn!(dir = %self.dir.path().display(), error = %e, "cannot reopen the node's run directory for removal");
+        // Close the copy first, then remove it and the lock file while the lock is still held.
+        self.exe = None;
+        if let Err(e) = remove_run_dir_entries(&self.dir) {
+            tracing::warn!(dir = %self.dir.display(), error = %e, "cannot remove the node's checked copy");
+        }
+        self.lock = None;
+        if let Err(e) = std::fs::remove_dir(&self.dir) {
+            tracing::warn!(dir = %self.dir.display(), error = %e, "cannot remove the node's run directory");
         }
     }
+}
+
+/// Reopens a run directory for writing and removes the two entries a qualification puts in it
+/// (the copy, then the lock file), each on its own: anything else in it stays, and so does the
+/// directory then.
+fn remove_run_dir_entries(dir: &Path) -> io::Result<()> {
+    std::fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+    for entry in [ANVIL_EXECUTABLE, LOCK_FILE] {
+        match std::fs::remove_file(dir.join(entry)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            Ok(()) | Err(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// Owner read and execute, nothing else: the copy and its directory while the node runs.
@@ -469,46 +631,69 @@ pub(crate) fn qualify_build(
 
 /// Copies `<bin_dir>/anvil` into a private read-only run directory, checks the copy's SHA-256
 /// against `expected` and only then runs the copy as `--version` against `pin`. The returned
-/// executable is that copy, so the bytes checked are the bytes that run; a binary swapped into
-/// `bin_dir` afterwards is never run, and one swapped in while the copy is taken fails the
-/// checksum.
+/// executable is that copy, and it runs from the very file that was hashed, so the bytes checked
+/// are the bytes that run; a binary swapped into `bin_dir` afterwards is never run, and one
+/// swapped in while the copy is taken fails the checksum.
 pub(crate) fn stage_and_qualify(
     bin_dir: &Path,
     pin: &'static NodeBuildPin,
     expected: B256,
 ) -> Result<NodeExecutable, BinaryRefusal> {
-    let executable = stage(&bin_dir.join(ANVIL_EXECUTABLE))?;
-    let found = sha256_file(executable.path())?;
+    let mut executable = stage(&bin_dir.join(ANVIL_EXECUTABLE))?;
+    let found = executable.staged_digest()?;
     if found != expected {
         return Err(BinaryRefusal::Checksum { expected, found });
+    }
+    if let Some(staged) = executable.staged.as_mut() {
+        staged.digest = Some(found);
     }
     check_build(&version_report(&executable)?, pin)?;
     Ok(executable)
 }
 
-/// The name of a checked copy's run directory is `hpm-anvil-<pid>-<random>`, so a later
-/// qualification can tell the directories of processes that no longer run.
+/// The name of the user's private staging root under `TMPDIR`: `hpm-fork-proofs-<uid>`.
+const STAGING_ROOT_PREFIX: &str = "hpm-fork-proofs-";
+
+/// The name of a checked copy's run directory is `hpm-anvil-<pid>-<random>` (the pid is for
+/// people; the sweep goes by the lock file).
 const RUN_DIR_PREFIX: &str = "hpm-anvil-";
 
-/// Copies `source` into a fresh run directory under the system temporary directory (`TMPDIR`)
-/// and makes the copy and the directory read-only; see [`stage_in`].
+/// The lock file of a run directory, locked for as long as its copy exists.
+const LOCK_FILE: &str = "lock";
+
+/// The lock file's name until it is locked: a sweep only ever opens [`LOCK_FILE`], so it never
+/// sees a lock file that is not locked yet.
+const LOCK_FILE_UNLOCKED: &str = "lock.new";
+
+/// Copies `source` into a fresh run directory inside the private staging root under the system
+/// temporary directory (`TMPDIR`); see [`stage_in`].
 fn stage(source: &Path) -> Result<NodeExecutable, BinaryRefusal> {
     stage_in(&std::env::temp_dir(), source)
 }
 
-/// Copies `source` into a fresh run directory under `root`, named after this process, and makes
-/// the copy and the directory read-only. It first removes the run directories that killed
-/// processes of this user left under `root` ([`sweep_left_run_dirs`]).
-fn stage_in(root: &Path, source: &Path) -> Result<NodeExecutable, BinaryRefusal> {
+/// Copies `source` into a fresh run directory inside the private staging root under `tmpdir`
+/// ([`private_root`]), and makes the copy and the directory read-only. It first removes the copies
+/// that killed processes of this user left in that root ([`sweep_left_run_dirs`]).
+fn stage_in(tmpdir: &Path, source: &Path) -> Result<NodeExecutable, BinaryRefusal> {
     let staging = |e: io::Error| BinaryRefusal::Staging { kind: e.kind() };
     let mut from = File::open(source).map_err(|e| BinaryRefusal::Unusable { kind: e.kind() })?;
+    let root = private_root(tmpdir)?;
+    sweep_left_run_dirs(&root);
     let dir = tempfile::Builder::new()
         .prefix(&format!("{RUN_DIR_PREFIX}{}-", std::process::id()))
-        .tempdir_in(root)
-        .map_err(staging)?;
-    std::fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).map_err(staging)?;
-    sweep_left_run_dirs(root, dir.path());
-    let path = dir.path().join(ANVIL_EXECUTABLE);
+        .tempdir_in(&root)
+        .map_err(staging)?
+        .keep();
+    // From here on, dropping the staged copy removes the run directory.
+    let mut staged = StagedCopy {
+        dir,
+        lock: None,
+        exe: None,
+        digest: None,
+    };
+    std::fs::set_permissions(&staged.dir, Permissions::from_mode(0o700)).map_err(staging)?;
+    staged.lock = Some(lock_run_dir(&staged.dir).map_err(staging)?);
+    let path = staged.dir.join(ANVIL_EXECUTABLE);
     {
         let mut to = OpenOptions::new()
             .write(true)
@@ -521,72 +706,142 @@ fn stage_in(root: &Path, source: &Path) -> Result<NodeExecutable, BinaryRefusal>
     }
     std::fs::set_permissions(&path, Permissions::from_mode(READ_ONLY_EXECUTABLE))
         .map_err(staging)?;
-    std::fs::set_permissions(dir.path(), Permissions::from_mode(READ_ONLY_EXECUTABLE))
+    staged.exe = Some(File::open(&path).map_err(staging)?);
+    std::fs::set_permissions(&staged.dir, Permissions::from_mode(READ_ONLY_EXECUTABLE))
         .map_err(staging)?;
     Ok(NodeExecutable {
         path,
-        staged: Some(StagedCopy { dir }),
+        staged: Some(staged),
     })
 }
 
-/// Removes the run directories that processes of this user left under `root` when they were
-/// killed before they could drop their copy (a nextest timeout, Ctrl-C, the OOM killer): every
-/// `hpm-anvil-<pid>-<random>` directory, not a symlink, owned by the owner of this process's
-/// fresh run directory `own`, whose `pid` no longer runs (`kill -0` fails: no such process, or
-/// the pid now belongs to another user). A directory whose process runs, or cannot be checked,
-/// is kept, and so is anything named otherwise. Errors are ignored: another qualification may
-/// sweep the same directory at the same time.
-fn sweep_left_run_dirs(root: &Path, own: &Path) {
-    let Ok(uid) = std::fs::symlink_metadata(own).map(|meta| meta.uid()) else {
-        return;
+/// Creates the run directory's lock file under a name no sweep opens, locks it, and only then
+/// gives it the name a sweep opens ([`LOCK_FILE`]). The lock is held until the file is dropped.
+fn lock_run_dir(dir: &Path) -> io::Result<File> {
+    let unlocked = dir.join(LOCK_FILE_UNLOCKED);
+    let lock = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&unlocked)?;
+    lock.try_lock().map_err(io::Error::from)?;
+    std::fs::rename(&unlocked, dir.join(LOCK_FILE))?;
+    Ok(lock)
+}
+
+/// This user's id: the owner of a file this process creates.
+fn current_uid(tmpdir: &Path) -> io::Result<u32> {
+    Ok(tempfile::tempfile_in(tmpdir)?.metadata()?.uid())
+}
+
+/// The user's private staging root, `<tmpdir>/hpm-fork-proofs-<uid>`, created with mode 0700 if
+/// it does not exist. It must be a real directory (not a symlink), owned by this user, with mode
+/// exactly 0700, so no other user can list, replace or add anything inside it; otherwise it is
+/// refused, never repaired.
+fn private_root(tmpdir: &Path) -> Result<PathBuf, BinaryRefusal> {
+    let staging = |e: io::Error| BinaryRefusal::Staging { kind: e.kind() };
+    let uid = current_uid(tmpdir).map_err(staging)?;
+    let root = tmpdir.join(format!("{STAGING_ROOT_PREFIX}{uid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&root) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(staging(e)),
+    }
+    let meta = std::fs::symlink_metadata(&root).map_err(staging)?;
+    let problem = if !meta.file_type().is_dir() {
+        Some(RootProblem::NotADirectory)
+    } else if meta.uid() != uid {
+        Some(RootProblem::Owner { uid: meta.uid() })
+    } else if meta.mode() & 0o7777 != 0o700 {
+        Some(RootProblem::Mode {
+            mode: meta.mode() & 0o7777,
+        })
+    } else {
+        None
     };
+    match problem {
+        None => Ok(root),
+        Some(problem) => Err(BinaryRefusal::UnsafeStagingRoot { root, problem }),
+    }
+}
+
+/// Removes the checked copies that processes of this user left in the private staging `root`
+/// when they were killed before they could drop their copy (a nextest timeout, Ctrl-C, the OOM
+/// killer).
+///
+/// Only a real `hpm-anvil-*` directory whose lock file ([`LOCK_FILE`]) can be locked is a left
+/// copy: its process held that lock for as long as the copy existed, and the kernel released it
+/// when the process died. From such a directory the sweep removes the copy and the lock file, each
+/// on its own, and then the directory if that left it empty; anything else in it, and the
+/// directory with it, stays. Nothing outside `root` is ever touched. Errors are ignored: another
+/// qualification may sweep the same directory at the same time.
+fn sweep_left_run_dirs(root: &Path) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
     for entry in entries.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(run_dir_pid) else {
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(RUN_DIR_PREFIX))
+        {
+            continue;
+        }
+        let dir = entry.path();
+        let lock_path = dir.join(LOCK_FILE);
+        let regular = |path: &Path, dir: bool| {
+            std::fs::symlink_metadata(path).is_ok_and(|meta| {
+                if dir {
+                    meta.file_type().is_dir()
+                } else {
+                    meta.file_type().is_file()
+                }
+            })
+        };
+        if !regular(&dir, true) || !regular(&lock_path, false) {
+            continue;
+        }
+        let Ok(lock) = File::open(&lock_path) else {
             continue;
         };
-        let path = entry.path();
-        let owned_dir = std::fs::symlink_metadata(&path)
-            .is_ok_and(|meta| meta.file_type().is_dir() && meta.uid() == uid);
-        if pid == std::process::id() || !owned_dir {
+        // Locked: its process still holds the copy (or another sweep is removing it).
+        if lock.try_lock().is_err() {
             continue;
         }
-        // Only a `kill` that ran and found no process of ours marks the directory as left.
-        if !matches!(kill_utility(pid, "0"), Ok(false)) {
-            continue;
-        }
-        let reopened = std::fs::set_permissions(&path, Permissions::from_mode(0o700));
-        match reopened.and_then(|()| std::fs::remove_dir_all(&path)) {
+        let removed = remove_run_dir_entries(&dir);
+        drop(lock);
+        match removed.and_then(|()| std::fs::remove_dir(&dir)) {
             Ok(()) => tracing::info!(
-                dir = %path.display(),
-                pid,
+                dir = %dir.display(),
                 "removed a checked anvil copy left by a process that no longer runs"
             ),
             Err(e) => {
-                tracing::debug!(dir = %path.display(), error = %e, "left run directory not removed");
+                tracing::debug!(dir = %dir.display(), error = %e, "left run directory not removed");
             }
         }
     }
-}
-
-/// The pid in a run directory name `hpm-anvil-<digits>-<random>`; `None` for any other name.
-fn run_dir_pid(name: &str) -> Option<u32> {
-    let (digits, random) = name.strip_prefix(RUN_DIR_PREFIX)?.split_once('-')?;
-    if digits.is_empty() || random.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok()
 }
 
 /// The SHA-256 of the file at `path`, computed in this process. No program on `PATH` is asked
 /// for it, so nothing outside this crate can vouch for the bytes.
 fn sha256_file(path: &Path) -> Result<B256, BinaryRefusal> {
     let unusable = |e: io::Error| BinaryRefusal::Unusable { kind: e.kind() };
-    let mut file = File::open(path).map_err(unusable)?;
+    sha256_reader(&File::open(path).map_err(unusable)?).map_err(unusable)
+}
+
+/// The SHA-256 of everything `file` holds, read at absolute offsets (its own offset never moves).
+fn sha256_reader(file: &File) -> io::Result<B256> {
     let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher).map_err(unusable)?;
+    let mut buf = vec![0_u8; 1 << 16];
+    let mut offset = 0_u64;
+    loop {
+        let read = file.read_at(&mut buf, offset)?;
+        let Some(chunk) = buf.get(..read).filter(|chunk| !chunk.is_empty()) else {
+            break;
+        };
+        hasher.update(chunk);
+        offset = offset.saturating_add(u64::try_from(read).map_err(io::Error::other)?);
+    }
     let digest: [u8; 32] = hasher.finalize().into();
     Ok(B256::from(digest))
 }
@@ -609,15 +864,13 @@ pub(crate) fn run_retrying_busy<T>(mut run: impl FnMut() -> io::Result<T>) -> io
 /// What the staged copy `binary` prints for `--version`. It is the copy that fails to run, not
 /// the install, so a failure to execute it is a staging refusal (a `noexec` `TMPDIR`).
 fn version_report(binary: &NodeExecutable) -> Result<String, BinaryRefusal> {
-    let out: Output = run_retrying_busy(|| {
-        binary
-            .command()
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-    })
-    .map_err(|e| BinaryRefusal::Staging { kind: e.kind() })?;
+    let mut command = binary.command()?;
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    let out: Output = run_retrying_busy(|| command.output())
+        .map_err(|e| BinaryRefusal::Staging { kind: e.kind() })?;
     if out.status.success() {
         String::from_utf8(out.stdout).map_err(|_| BinaryRefusal::NoVersionReport)
     } else {
@@ -656,6 +909,7 @@ mod tests {
     use std::sync::Arc;
 
     use alloy_primitives::Address;
+    use tempfile::TempDir;
 
     use super::*;
     use crate::harness::EphemeralAnvilHarness;
@@ -1326,7 +1580,7 @@ mod tests {
         .qualify()
         .unwrap();
         assert!(
-            stock.command().get_envs().next().is_none(),
+            stock.command().unwrap().get_envs().next().is_none(),
             "stock anvil inherits the environment unchanged"
         );
         drop(executable);
@@ -1447,21 +1701,6 @@ mod tests {
         assert!(!ran(build.path()), "the unpinned build ran");
     }
 
-    #[test]
-    fn stage_reads_the_pid_only_from_its_own_run_directory_names() {
-        assert_eq!(run_dir_pid("hpm-anvil-4242-Ab3xYz"), Some(4_242));
-        for name in [
-            "hpm-anvil-Ab3xYz",
-            "hpm-anvil--Ab3xYz",
-            "hpm-anvil-4242-",
-            "hpm-anvil-42a-Ab3xYz",
-            "hpm-anvil-99999999999-Ab3xYz",
-            "other-4242-Ab3xYz",
-        ] {
-            assert_eq!(run_dir_pid(name), None, "{name}");
-        }
-    }
-
     /// What the child of [`stage_removes_copies_left_by_killed_processes`] prints before the
     /// path of its copy.
     const STAGED: &str = "staged copy: ";
@@ -1475,13 +1714,19 @@ mod tests {
 
     impl Drop for Scratch {
         fn drop(&mut self) {
-            for entry in std::fs::read_dir(self.0.path())
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
-                let _reopened =
-                    std::fs::set_permissions(entry.path(), Permissions::from_mode(0o700));
+            let entries = |dir: &Path| -> Vec<PathBuf> {
+                std::fs::read_dir(dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .collect()
+            };
+            for entry in entries(self.0.path()) {
+                for nested in entries(&entry) {
+                    let _reopened = std::fs::set_permissions(nested, Permissions::from_mode(0o700));
+                }
+                let _reopened = std::fs::set_permissions(entry, Permissions::from_mode(0o700));
             }
         }
     }
@@ -1493,10 +1738,11 @@ mod tests {
         }
     }
 
-    /// Races review R1: a process killed while it holds a checked copy (a nextest timeout,
-    /// Ctrl-C) runs no destructor, so its read-only copy stays behind and a plain recursive
-    /// removal cannot delete it. The next qualification removes it, and keeps the copy of a
-    /// process that still runs. The holders are this test binary run again as children.
+    /// Races review R1 and P2-3: a process killed while it holds a checked copy (a nextest
+    /// timeout, Ctrl-C) runs no destructor, so its read-only copy stays behind and a plain
+    /// recursive removal cannot delete it. The kernel releases the copy's lock when the process
+    /// dies, so the next qualification removes the copy, and keeps the copy of a process that
+    /// still runs (its lock is held). The holders are this test binary run again as children.
     #[test]
     fn stage_removes_copies_left_by_killed_processes() {
         const NAME: &str = "pins::tests::stage_removes_copies_left_by_killed_processes";
@@ -1533,17 +1779,20 @@ mod tests {
         let (mut killed, left) = hold();
         let (running, kept) = hold();
         let left_dir = left.parent().unwrap().to_path_buf();
-        let killed_pid = killed.0.id();
+        let private = left_dir.parent().unwrap().to_path_buf();
         killed.0.kill().unwrap();
         killed.0.wait().unwrap();
 
         assert_eq!(
-            left_dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(run_dir_pid),
-            Some(killed_pid),
-            "the run directory names its process"
+            kept.parent().unwrap().parent(),
+            Some(private.as_path()),
+            "both copies sit in the one private root"
+        );
+        assert_eq!(private.parent(), Some(root.path()), "inside TMPDIR");
+        assert_eq!(
+            mode(&private),
+            0o700,
+            "the private root is the user's alone"
         );
         assert!(left.exists(), "the killed process left its copy");
         assert_eq!(mode(&left_dir), 0o500, "read-only");
@@ -1566,11 +1815,167 @@ mod tests {
             "once its process is gone, that copy is removed too"
         );
         drop(again);
-        let entries: Vec<_> = std::fs::read_dir(root.path())
+        let names = |dir: &Path| -> Vec<OsString> {
+            let mut names: Vec<OsString> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            names(root.path()),
+            [OsString::from("hpm-fork-proofs-"), OsString::from("source")].map(|name| {
+                if name == "hpm-fork-proofs-" {
+                    private.file_name().unwrap().to_os_string()
+                } else {
+                    name
+                }
+            }),
+            "nothing else is left in TMPDIR"
+        );
+        assert!(names(&private).is_empty(), "nor in the private root");
+    }
+
+    /// A pid that no longer runs: a child that exited and was reaped.
+    fn gone_pid() -> u32 {
+        let mut gone = Command::new("true").spawn().unwrap();
+        let pid = gone.id();
+        gone.wait().unwrap();
+        pid
+    }
+
+    /// P2-3: the sweep removes only copies it staged itself. A directory of this user whose name
+    /// merely looks like a run directory of a process that no longer runs is never touched.
+    #[test]
+    fn stage_never_removes_a_directory_it_did_not_stage() {
+        let scratch = Scratch(tempfile::tempdir().unwrap());
+        let tmp = scratch.0.path();
+        let source = tmp.join("source");
+        std::fs::write(&source, "#!/bin/sh\n").unwrap();
+        let unrelated = tmp.join(format!("hpm-anvil-{}-notes", gone_pid()));
+        std::fs::create_dir(&unrelated).unwrap();
+        std::fs::write(unrelated.join("notes.txt"), "keep me").unwrap();
+
+        let copy = stage_in(tmp, &source).unwrap();
+
+        assert!(
+            unrelated.join("notes.txt").exists(),
+            "the sweep deleted a directory it did not stage"
+        );
+        // Inside the private root, a left run directory (its lock file is not held) loses only
+        // the copy and the lock file; anything else in it stays, and so does the directory.
+        let private = copy
+            .path()
+            .parent()
             .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(entries, [OsString::from("source")], "nothing else is left");
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let left = private.join("hpm-anvil-1-left");
+        std::fs::create_dir(&left).unwrap();
+        for entry in ["anvil", "lock", "notes.txt"] {
+            std::fs::write(left.join(entry), entry).unwrap();
+        }
+        drop(copy);
+        let again = stage_in(tmp, &source).unwrap();
+        assert!(
+            !left.join("anvil").exists() && !left.join("lock").exists(),
+            "the left copy and its lock file are removed"
+        );
+        assert!(
+            left.join("notes.txt").exists(),
+            "nothing but the copy and its lock file is removed"
+        );
+        drop(again);
+    }
+
+    /// P1-3: copies are staged only under a private root this user owns with mode 0700; a root
+    /// that others can write, or a symlink in its place, is refused.
+    #[test]
+    fn stage_refuses_a_staging_root_others_can_write_or_a_symlink() {
+        let scratch = Scratch(tempfile::tempdir().unwrap());
+        let tmp = scratch.0.path();
+        let source = tmp.join("source");
+        std::fs::write(&source, "#!/bin/sh\n").unwrap();
+        let uid = std::fs::metadata(tmp).unwrap().uid();
+        let root = tmp.join(format!("hpm-fork-proofs-{uid}"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, Permissions::from_mode(0o777)).unwrap();
+        let staged = stage_in(tmp, &source);
+        assert!(
+            matches!(
+                &staged,
+                Err(BinaryRefusal::UnsafeStagingRoot { root: refused, problem: RootProblem::Mode { mode: 0o777 } })
+                    if *refused == root
+            ),
+            "staged under a world-writable root: {staged:?}"
+        );
+        assert_eq!(mode(&root), 0o777, "refused, never repaired");
+
+        std::fs::remove_dir(&root).unwrap();
+        let elsewhere = tmp.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::set_permissions(&elsewhere, Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &root).unwrap();
+        let staged = stage_in(tmp, &source);
+        assert!(
+            matches!(
+                &staged,
+                Err(BinaryRefusal::UnsafeStagingRoot {
+                    problem: RootProblem::NotADirectory,
+                    ..
+                })
+            ),
+            "staged through a symlinked root: {staged:?}"
+        );
+        assert!(
+            std::fs::read_dir(&elsewhere).unwrap().next().is_none(),
+            "nothing was staged where the symlink points"
+        );
+    }
+
+    /// P1-3: the node runs the bytes that were hashed, even when the copy's own path is swapped
+    /// after qualification (only this user can reach it; the test plays that user).
+    #[test]
+    fn qualify_a_copy_swapped_at_its_own_path_never_runs() {
+        let build = tempfile::tempdir().unwrap();
+        let good_ran = build.path().join("good-ran");
+        let bad_ran = build.path().join("bad-ran");
+        swap_in(build.path(), &marking_script(PINNED_REPORT, &good_ran));
+        let executable = qualify_as_pinned(build.path(), digest(build.path())).unwrap();
+        std::fs::remove_file(&good_ran).unwrap();
+
+        let copy = executable.path().to_path_buf();
+        let dir = copy.parent().unwrap();
+        std::fs::set_permissions(dir, Permissions::from_mode(0o700)).unwrap();
+        let swapped = dir.join("anvil.swap");
+        std::fs::write(&swapped, marking_script(PINNED_REPORT, &bad_ran)).unwrap();
+        std::fs::set_permissions(&swapped, Permissions::from_mode(0o500)).unwrap();
+        std::fs::rename(&swapped, &copy).unwrap();
+        std::fs::set_permissions(dir, Permissions::from_mode(0o500)).unwrap();
+
+        match executable.command() {
+            // Linux: the open file that was hashed runs, whatever the path now names.
+            Ok(mut command) => {
+                let out = command.stdin(Stdio::null()).output().unwrap();
+                assert!(out.status.success(), "{out:?}");
+                assert!(good_ran.exists(), "the hashed bytes ran");
+            }
+            // Elsewhere: the path no longer names the hashed file, so nothing runs.
+            Err(refusal) => assert!(
+                !cfg!(target_os = "linux")
+                    && matches!(
+                        refusal,
+                        BinaryRefusal::Staging { .. } | BinaryRefusal::Checksum { .. }
+                    ),
+                "{refusal:?}"
+            ),
+        }
+        assert!(
+            !bad_ran.exists(),
+            "the bytes swapped in at the copy's path ran"
+        );
     }
 
     #[test]

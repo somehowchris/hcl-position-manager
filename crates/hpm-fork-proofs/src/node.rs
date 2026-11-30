@@ -663,15 +663,19 @@ impl NodeProcess {
             .map_err(|e| ForkProofError::AnvilProcess {
                 detail: format!("failed sharing the node's stderr log: {e}"),
             })?;
+        let mut command = executable
+            .command()
+            .map_err(|reason| ForkProofError::NodeBinary {
+                path: program.to_path_buf(),
+                reason,
+            })?;
+        command
+            .args(anvil_args(cfg, port))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
         let mut child = run_retrying_busy(|| {
-            let child_stderr = child_stderr.try_clone()?;
-            executable
-                .command()
-                .args(anvil_args(cfg, port))
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::from(child_stderr))
-                .spawn()
+            command.stderr(Stdio::from(child_stderr.try_clone()?));
+            command.spawn()
         })
         .map_err(|e| spawn_error(program, &e))?;
         let stdout = child.stdout.take();
