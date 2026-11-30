@@ -230,6 +230,12 @@ impl ChainWrites {
     pub(crate) fn abandoned(&self) -> bool {
         matches!(self.state(), WriteState::Abandoned(_))
     }
+
+    /// Whether an advance started its pair and has not shown its gate after the move yet.
+    #[cfg(test)]
+    pub(crate) fn advancing(&self) -> bool {
+        matches!(self.state(), WriteState::Advancing(_))
+    }
 }
 
 /// The harness's turn to write; the next writer waits until it is dropped.
@@ -2071,13 +2077,33 @@ mod tests {
         }
     }
 
-    /// Integrity review ISSUE 2 and races review R2: an advance dropped at any poll either moved
-    /// nothing, or completed, or is abandoned. An abandoned advance (dropped between
-    /// `evm_increaseTime` and `evm_mine`, or after the move but before its "after" evidence)
-    /// leaves the harness refusing every call, and its node frozen, so no other client of the
-    /// node (a runtime's broadcaster) lands a block carrying a pending time change.
-    #[tokio::test]
-    async fn chain_clock_a_dropped_advance_leaves_no_unlogged_time_change() {
+    /// Where a test drops an advance.
+    #[derive(Clone, Copy, Debug)]
+    enum Cut {
+        /// After this many polls.
+        AtPoll(u32),
+        /// At the first poll that leaves the `evm_increaseTime` + `evm_mine` pair started.
+        DuringPair,
+        /// At the first poll that leaves the probe observing the block the advance mined.
+        AfterMove,
+    }
+
+    /// How an advance dropped at a [`Cut`] left the harness.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CutOutcome {
+        /// The advance completed before the cut.
+        Finished,
+        /// Nothing moved, and the harness still writes.
+        Untouched,
+        /// The advance was abandoned: every call is refused and the node is frozen. `after_move`
+        /// when the probe had already observed the mined block.
+        Abandoned { after_move: bool },
+    }
+
+    /// Runs an advance of 600 s on a fresh node, drops it at `cut`, and checks the harness it
+    /// leaves: either untouched and writable, or abandoned, refusing every call, with a node
+    /// that answers no other client either (a runtime's broadcaster cannot land a block).
+    async fn drop_advance_at(cut: Cut) -> CutOutcome {
         let unconfirmed = |err: &ForkProofError| {
             matches!(
                 err,
@@ -2087,85 +2113,109 @@ mod tests {
                 })
             )
         };
-        let (mut abandoned, mut abandoned_after_move) = (0_u32, 0_u32);
-        for cut in 1_u32.. {
-            let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_mainnet())
-                .await
-                .unwrap();
-            let clock = ChainClock::new(&harness).unwrap();
-            let start = clock.head().await.unwrap();
-            let probe = YieldingAccrual {
-                start,
-                saw_after: std::sync::atomic::AtomicBool::new(false),
-            };
-            let mut advance = Box::pin(clock.advance(600, threshold("dropped", 600), &probe));
-            let mut finished = false;
-            for _ in 0..cut {
-                if poll_once(advance.as_mut()).await.is_ready() {
-                    finished = true;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(1)).await;
+        let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_mainnet())
+            .await
+            .unwrap();
+        let clock = ChainClock::new(&harness).unwrap();
+        let start = clock.head().await.unwrap();
+        let probe = YieldingAccrual {
+            start,
+            saw_after: std::sync::atomic::AtomicBool::new(false),
+        };
+        let mut advance = Box::pin(clock.advance(600, threshold("dropped", 600), &probe));
+        let mut polls = 0_u32;
+        let finished = loop {
+            if poll_once(advance.as_mut()).await.is_ready() {
+                break true;
             }
-            drop(advance);
-            if finished {
-                harness.finish().await.unwrap();
+            polls = polls.saturating_add(1);
+            let saw_after = probe.saw_after.load(Ordering::SeqCst);
+            let reached = match cut {
+                Cut::AtPoll(at) => polls >= at,
+                Cut::DuringPair => harness.chain_writes().advancing() && !saw_after,
+                Cut::AfterMove => saw_after,
+            };
+            if reached {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        drop(advance);
+        if finished {
+            harness.finish().await.unwrap();
+            return CutOutcome::Finished;
+        }
+        if !harness.chain_writes().abandoned() {
+            assert_eq!(
+                clock.head().await.unwrap(),
+                start,
+                "{cut:?}: an advance that was not abandoned moved nothing"
+            );
+            let next = clock.mine(1).await.unwrap();
+            assert!(
+                next.timestamp < start.timestamp.saturating_add(600),
+                "{cut:?}: a dropped advance leaked into {next}"
+            );
+            harness.finish().await.unwrap();
+            return CutOutcome::Untouched;
+        }
+        assert!(
+            clock.head().await.as_ref().is_err_and(unconfirmed),
+            "{cut:?}: reads refused"
+        );
+        assert!(
+            clock.mine(1).await.as_ref().is_err_and(unconfirmed),
+            "{cut:?}: mines refused"
+        );
+        assert!(
+            harness
+                .create_funded_eoa(U256::from(1_u8))
+                .await
+                .as_ref()
+                .is_err_and(unconfirmed),
+            "{cut:?}: transactions refused"
+        );
+        let other = other_client(&harness);
+        let mined = tokio::time::timeout(
+            Duration::from_millis(300),
+            other.request_noparams::<serde_json::Value>(MINE),
+        )
+        .await;
+        assert!(
+            mined.is_err(),
+            "{cut:?}: another client mined on an abandoned advance: {mined:?}"
+        );
+        assert!(
+            harness.finish().await.as_ref().is_err_and(unconfirmed),
+            "{cut:?}: finish"
+        );
+        CutOutcome::Abandoned {
+            after_move: probe.saw_after.load(Ordering::SeqCst),
+        }
+    }
+
+    /// Integrity review ISSUE 2 and races review R2: an advance dropped between
+    /// `evm_increaseTime` and `evm_mine`, or after the move but before its "after" evidence, is
+    /// abandoned: the harness refuses every call and its node, frozen, lands no block for any
+    /// other client, so a pending time change never reaches an unlogged block. Dropped at any
+    /// other poll, it moved nothing or completed.
+    #[tokio::test]
+    async fn chain_clock_a_dropped_advance_leaves_no_unlogged_time_change() {
+        assert_eq!(
+            drop_advance_at(Cut::DuringPair).await,
+            CutOutcome::Abandoned { after_move: false },
+            "dropped inside the pair"
+        );
+        assert_eq!(
+            drop_advance_at(Cut::AfterMove).await,
+            CutOutcome::Abandoned { after_move: true },
+            "dropped while the gate was shown after the move"
+        );
+        for at in 1_u32.. {
+            if drop_advance_at(Cut::AtPoll(at)).await == CutOutcome::Finished {
                 break;
             }
-            if harness.chain_writes().abandoned() {
-                abandoned = abandoned.saturating_add(1);
-                if probe.saw_after.load(Ordering::SeqCst) {
-                    abandoned_after_move = abandoned_after_move.saturating_add(1);
-                }
-                assert!(
-                    clock.head().await.as_ref().is_err_and(unconfirmed),
-                    "cut {cut}: reads refused"
-                );
-                assert!(
-                    clock.mine(1).await.as_ref().is_err_and(unconfirmed),
-                    "cut {cut}: mines refused"
-                );
-                assert!(
-                    harness
-                        .create_funded_eoa(U256::from(1_u8))
-                        .await
-                        .as_ref()
-                        .is_err_and(unconfirmed),
-                    "cut {cut}: transactions refused"
-                );
-                let other = other_client(&harness);
-                let mined = tokio::time::timeout(
-                    Duration::from_millis(300),
-                    other.request_noparams::<serde_json::Value>(MINE),
-                )
-                .await;
-                assert!(
-                    mined.is_err(),
-                    "cut {cut}: another client mined on an abandoned advance: {mined:?}"
-                );
-                assert!(
-                    harness.finish().await.as_ref().is_err_and(unconfirmed),
-                    "cut {cut}: finish"
-                );
-            } else {
-                assert_eq!(
-                    clock.head().await.unwrap(),
-                    start,
-                    "cut {cut}: an advance that was not abandoned moved nothing"
-                );
-                let next = clock.mine(1).await.unwrap();
-                assert!(
-                    next.timestamp < start.timestamp.saturating_add(600),
-                    "cut {cut}: a dropped advance leaked into {next}"
-                );
-                harness.finish().await.unwrap();
-            }
         }
-        assert!(abandoned > 0, "some cut fell inside the advance");
-        assert!(
-            abandoned_after_move > 0,
-            "some cut fell after the move, while the gate was shown after it"
-        );
     }
 
     #[test]
