@@ -12,7 +12,7 @@ use hpm_registry::ContractRegistry;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{GeneratedFiles, mdx_escape_cell};
+use super::{GeneratedFiles, SearchIndexing, mdx_escape_cell, page_frontmatter};
 
 #[derive(Debug, Deserialize)]
 struct ProtocolManifestToml {
@@ -153,12 +153,15 @@ const ARCHETYPE_KIND: &str = "archetype";
 
 fn emit_protocols_mdx(manifest: &ProtocolManifestToml, files: &mut GeneratedFiles) {
     let mut out = String::with_capacity(16_384);
+    out.push_str(&page_frontmatter(
+        "Protocol Modules",
+        Some(
+            "Built-in HCL protocol modules, the protocols each one declares, and how the modules depend on each other.",
+        ),
+        SearchIndexing::Indexed,
+    ));
     out.push_str(
-        "---\n\
-         title: Protocol Modules\n\
-         description: Built-in HCL protocol modules, the protocols each one declares, and how the modules depend on each other.\n\
-         ---\n\n\
-         import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
+        "import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
          # Protocol Modules\n\n\
          Each module is an `.hcl` file pinned by version and SHA-256. \
          The <StaticAssetLink path=\"/schemas/protocols-catalog.json\">catalog JSON</StaticAssetLink> lists the full digest a `module` block needs. \
@@ -245,8 +248,53 @@ pub(super) fn join_with_and(items: &[String]) -> String {
     }
 }
 
-/// Renders one module kind: `intro` (plus the shared source path when every module follows it),
-/// a short table for modules that declare at most one protocol, then a paragraph for each module
+/// The sentence that replaces a Protocol column: each tabled module declares the protocol named
+/// after its own ID, except the renamed ones and those that declare none, which it names. When no
+/// module keeps its own ID, it names only the exceptions.
+fn protocol_sentence(tabled: &[&ProtocolManifestEntry]) -> String {
+    let renamed: Vec<String> = tabled
+        .iter()
+        .filter_map(|m| {
+            m.protocols
+                .first()
+                .filter(|p| **p != m.id)
+                .map(|p| format!("`{}` declares `{}`", m.id, mdx_escape_cell(p)))
+        })
+        .collect();
+    let bare: Vec<String> = tabled
+        .iter()
+        .filter(|m| m.protocols.is_empty())
+        .map(|m| format!("`{}`", m.id))
+        .collect();
+
+    let keeps_own_id = tabled
+        .iter()
+        .any(|m| m.protocols.first().is_some_and(|p| *p == m.id));
+    let mut parts: Vec<String> = Vec::new();
+    if keeps_own_id {
+        let mut lead = String::from("Each module declares the protocol with its own ID");
+        if !renamed.is_empty() {
+            let _ = write!(lead, ", except that {}", join_with_and(&renamed));
+        }
+        lead.push('.');
+        parts.push(lead);
+    } else if !renamed.is_empty() {
+        parts.push(format!("{}.", join_with_and(&renamed)));
+    }
+    if !bare.is_empty() {
+        let verb = if bare.len() > 1 {
+            "declare"
+        } else {
+            "declares"
+        };
+        parts.push(format!("{} {verb} no protocol.", join_with_and(&bare)));
+    }
+    parts.join(" ")
+}
+
+/// Renders one module kind: `intro` (plus the shared source path when every module follows it,
+/// and one sentence naming each protocol that differs from its module ID), a short table keyed
+/// by module for modules that declare at most one protocol, then a paragraph for each module
 /// that declares several, so no table cell ever holds a long list. A module's dependencies are
 /// shown as the module IDs it builds on.
 fn emit_module_group(
@@ -263,19 +311,21 @@ fn emit_module_group(
     // The Source column is replaced by one sentence only when every row follows the pattern.
     let conventional_sources = show_protocol && tabled.iter().all(|m| has_conventional_source(m));
 
-    let mut lead: Vec<&str> = intro.into_iter().collect();
+    let mut lead: Vec<String> = intro.into_iter().map(String::from).collect();
     if conventional_sources {
-        lead.push("A module's `source` is `protocols/<module>/protocol.hcl`.");
+        lead.push(String::from(
+            "A module's `source` is `protocols/<module>/protocol.hcl`.",
+        ));
+    }
+    if show_protocol {
+        lead.push(protocol_sentence(&tabled));
     }
     if !lead.is_empty() {
         let _ = writeln!(out, "{}\n", lead.join(" "));
     }
 
     if !tabled.is_empty() {
-        let mut headers: Vec<&str> = Vec::with_capacity(4);
-        if show_protocol {
-            headers.push("Protocol");
-        }
+        let mut headers: Vec<&str> = Vec::with_capacity(3);
         headers.push("Module");
         if !conventional_sources {
             headers.push("Source");
@@ -292,12 +342,6 @@ fn emit_module_group(
 
         for m in &tabled {
             let mut cells: Vec<String> = Vec::with_capacity(headers.len());
-            if show_protocol {
-                cells.push(m.protocols.first().map_or_else(
-                    || String::from("—"),
-                    |p| format!("`{}`", mdx_escape_cell(p)),
-                ));
-            }
             cells.push(format!("`{}`", m.id));
             if !conventional_sources {
                 cells.push(format!("`{}`", m.path));
@@ -379,6 +423,12 @@ fn entry_proxy(entry: &Value) -> Option<String> {
         .and_then(proxy_label)
 }
 
+/// Component around each chain's address table (`src/components/RustdocLink.tsx`). It renders
+/// `div.hpm-address-table`, which `_root.css` stacks as records whenever its column is narrower
+/// than the table needs (a tablet's, too), not only below Vocs' md breakpoint like other keyed
+/// tables. Its Markdown renderer keeps only the table in the page's Markdown twin.
+const ADDRESS_TABLE: &str = "AddressTable";
+
 fn emit_contracts_mdx(contracts_val: &Value, files: &mut GeneratedFiles) {
     let contracts = contracts_val
         .get("contracts")
@@ -415,12 +465,15 @@ fn emit_contracts_mdx(contracts_val: &Value, files: &mut GeneratedFiles) {
     });
 
     let mut out = String::with_capacity(24_576);
+    out.push_str(&page_frontmatter(
+        "Contracts",
+        Some(
+            "Verified contract addresses and proxy types, grouped by chain, plus the shared standard ABIs.",
+        ),
+        SearchIndexing::Indexed,
+    ));
     out.push_str(
-        "---\n\
-         title: Contracts\n\
-         description: Verified contract addresses and proxy types, grouped by chain, plus the shared standard ABIs.\n\
-         ---\n\n\
-         import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
+        "import { AddressTable, StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
          # Contracts\n\n\
          Addresses are EIP-55 checksummed. ",
     );
@@ -443,6 +496,7 @@ fn emit_contracts_mdx(contracts_val: &Value, files: &mut GeneratedFiles) {
             lead.push(String::from("None of these contracts is a proxy."));
         }
         let _ = writeln!(out, "{}\n", lead.join(" "));
+        let _ = writeln!(out, "<{ADDRESS_TABLE}>\n");
         if show_proxy {
             out.push_str("| Contract | Address | Proxy |\n| :--- | :--- | :--- |\n");
         } else {
@@ -457,6 +511,7 @@ fn emit_contracts_mdx(contracts_val: &Value, files: &mut GeneratedFiles) {
             }
             out.push('\n');
         }
+        let _ = writeln!(out, "\n</{ADDRESS_TABLE}>");
     }
 
     if !standards.is_empty() {
@@ -485,7 +540,88 @@ fn emit_contracts_mdx(contracts_val: &Value, files: &mut GeneratedFiles) {
 
 #[cfg(test)]
 mod tests {
-    use super::{chain_heading, join_with_and, proxy_label};
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use super::{
+        ProtocolManifestEntry, chain_heading, emit_contracts_mdx, emit_module_group, join_with_and,
+        protocol_sentence, proxy_label,
+    };
+
+    fn module(id: &str, protocols: &[&str], depends_on: &[&str]) -> ProtocolManifestEntry {
+        ProtocolManifestEntry {
+            id: id.to_owned(),
+            kind: String::from("protocol"),
+            path: format!("protocols/{id}/protocol.hcl"),
+            version: String::from("1.0.0"),
+            sha256: String::from("00"),
+            depends_on: depends_on.iter().map(|d| (*d).to_owned()).collect(),
+            protocols: protocols.iter().map(|p| (*p).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn protocol_tables_are_keyed_by_module() {
+        let renamed = module("aerodrome_cl", &["aerodrome_slipstream"], &[]);
+        let same = module("weth", &["weth"], &[]);
+        let dependent = module("aave_v3", &["aave_v3"], &["protocols/weth/protocol.hcl"]);
+        let bare = module("helpers", &[], &[]);
+        let modules = [&renamed, &same, &dependent, &bare];
+        let by_path: BTreeMap<&str, &ProtocolManifestEntry> =
+            modules.iter().map(|m| (m.path.as_str(), *m)).collect();
+        let mut out = String::new();
+        emit_module_group(&modules, None, &by_path, &mut out);
+        assert!(
+            out.contains("| Module | Builds on |\n| :--- | :--- |\n"),
+            "the table is keyed by module: {out}"
+        );
+        assert!(!out.contains("| Protocol |"), "no Protocol column: {out}");
+        assert!(
+            out.contains("| `aave_v3` | weth |"),
+            "dependencies show module IDs: {out}"
+        );
+        assert!(
+            out.contains(
+                "Each module declares the protocol with its own ID, except that `aerodrome_cl` declares `aerodrome_slipstream`. `helpers` declares no protocol."
+            ),
+            "the sentence names the renamed pair and the bare module: {out}"
+        );
+    }
+
+    #[test]
+    fn protocol_sentence_uses_the_plural_for_several_bare_modules() {
+        let same = module("weth", &["weth"], &[]);
+        let helpers = module("helpers", &[], &[]);
+        let math = module("math", &[], &[]);
+        assert_eq!(
+            protocol_sentence(&[&same, &helpers, &math]),
+            "Each module declares the protocol with its own ID. `helpers` and `math` declare no protocol.",
+            "two bare modules take `declare`"
+        );
+        assert_eq!(
+            protocol_sentence(&[&same]),
+            "Each module declares the protocol with its own ID.",
+            "no exception, no tail"
+        );
+    }
+
+    #[test]
+    fn protocol_sentence_has_no_lead_when_no_module_keeps_its_id() {
+        let helpers = module("helpers", &[], &[]);
+        let math = module("math", &[], &[]);
+        let renamed = module("aerodrome_cl", &["aerodrome_slipstream"], &[]);
+        assert_eq!(
+            protocol_sentence(&[&helpers, &math]),
+            "`helpers` and `math` declare no protocol.",
+            "every module bare"
+        );
+        assert_eq!(
+            protocol_sentence(&[&renamed, &helpers]),
+            "`aerodrome_cl` declares `aerodrome_slipstream`. `helpers` declares no protocol.",
+            "every protocol renamed"
+        );
+    }
 
     #[test]
     fn chain_headings_are_capitalized() {
@@ -523,6 +659,45 @@ mod tests {
             join_with_and(&items(&["a", "b", "c"])),
             "a, b and c",
             "commas before the final and"
+        );
+    }
+
+    #[test]
+    fn address_tables_are_wrapped_for_the_ledger_container() {
+        let manifest = json!({
+            "contracts": [
+                {"id": "pool_eth", "chain_id": 1, "chain_name": "ethereum",
+                 "address": "0x00000000000000000000000000000000000000a1", "proxy_kind": "Eip1967"},
+                {"id": "router_eth", "chain_id": 1, "chain_name": "ethereum",
+                 "address": "0x00000000000000000000000000000000000000a2"},
+                {"id": "router_op", "chain_id": 10, "chain_name": "optimism",
+                 "address": "0x00000000000000000000000000000000000000a3"}
+            ],
+            "standards": [{"id": "erc20", "abi_path": "abis/standards/ERC20.json"}]
+        });
+        let mut files = BTreeMap::new();
+        emit_contracts_mdx(&manifest, &mut files);
+        let page = files
+            .get("docs/pages/reference/protocols/contracts.mdx")
+            .expect("contracts page");
+        assert_eq!(
+            page.matches("<AddressTable>\n\n| Contract | Address")
+                .count(),
+            2,
+            "both chain tables, with and without a Proxy column, are wrapped:\n{page}"
+        );
+        assert_eq!(
+            page.matches("|\n\n</AddressTable>\n").count(),
+            2,
+            "a blank line keeps each table Markdown inside its JSX wrapper:\n{page}"
+        );
+        assert!(
+            page.contains("import { AddressTable, StaticAssetLink } from"),
+            "the page imports the wrapper:\n{page}"
+        );
+        assert!(
+            page.contains("Shared ABIs for common token standards.\n\n| Standard | ABI file |"),
+            "the standard ABI table is a plain lookup, not an address table:\n{page}"
         );
     }
 }

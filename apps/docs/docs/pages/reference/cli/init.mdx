@@ -1,6 +1,7 @@
 ---
 title: hpm init
 description: Create an hpm.toml project file and a starter strategy in a directory.
+showAskAi: false
 ---
 
 # hpm init
@@ -15,13 +16,13 @@ hpm init [OPTIONS] [DIR]
 
 ## Options
 
-| Option | Default | Description |
-| :--- | :--- | :--- |
-| `--chain` | `base` | Primary chain for the starter strategy: `mainnet, base` |
-| `--backend` | `weiroll` | Default execution backend: `weiroll, makina, multicall3, raw_calldata` |
-| `--async-mode` | `parallel_pre_async` | Default cross-chain async mode: `parallel_pre_async, sequential_source_first` |
-| `--force` | — | Overwrite an existing `hpm.toml` and starter strategy |
-| `--json` | — | Emit machine-readable JSON output |
+| Option | Description |
+| :--- | :--- |
+| `--chain` | Primary chain for the starter strategy: `mainnet`, `base` (default `base`) |
+| `--backend` | Default execution backend: `weiroll`, `makina`, `multicall3`, `raw_calldata` (default `weiroll`) |
+| `--async-mode` | Default cross-chain async mode: `parallel_pre_async`, `sequential_source_first` (default `parallel_pre_async`) |
+| `--force` | Overwrite an existing `hpm.toml` and starter strategy |
+| `--json` | Emit machine-readable JSON output |
 
 Global flags, environment variables, and exit codes are listed in the [CLI reference](/reference/cli).
 

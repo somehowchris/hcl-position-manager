@@ -1,0 +1,2543 @@
+//! Asserts, over the Vocs build output, the guarantees that make the docs theme native. Vocs fails
+//! silently on each of them: a missing `_root.css` yields no stylesheet and no error (`userStyles`
+//! exports `undefined`); a renamed `showAskAi`, slot, token or `data-v-*` hook simply stops
+//! matching; and a moved attribute or a renamed element un-styles a page without any warning.
+//!
+//! The theme is plain, unlayered CSS that wins because every rule of Vocs' main stylesheet sits in a
+//! cascade layer. The contract checks that premise too: the stylesheets the pages link stay
+//! layered (Vocs' generated code-group icons aside, which may only style code titles), their
+//! important declarations, which beat any plain rule, match the audited list, and the installed
+//! Vocs is the audited version.
+//!
+//! The checks read the Vocs output (`.html` pages, `assets/*.css`, `assets/*.js` and the search
+//! index, never rustdoc) and a few files of the installed Vocs package: its `package.json`, and the
+//! files that wire the `OutlineFooter` slot, which no built file proves. Neither is changed by
+//! `docs assemble`, so it runs them before it changes anything.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Path prefix, relative to `dist/public`, of the hashed asset Vite builds from `_root.css`.
+const ROOT_CSS_PREFIX: &str = "assets/_root-";
+/// Attributes that Vocs renders only on the client, so no static page carries them. The theme may
+/// name one only while some `assets/*.js` chunk still renders it (as a quoted string).
+const CLIENT_ONLY_HOOKS: [&str; 1] = ["data-v-openapi-placeholder"];
+/// Vocs containers of spec Markdown. Rule I1n in `_root.css` keeps spec literals out of `nowrap`
+/// through their `div[data-v-content]`; anything else would clip them on a phone.
+const SPEC_PROSE_HOOKS: [&str; 3] = [
+    "data-v-openapi-prose",
+    "data-v-openapi-property-description",
+    "data-v-openapi-description",
+];
+/// Spec prose containers the current spec renders; a Vocs rename must not hide them.
+const REQUIRED_SPEC_PROSE_HOOKS: [&str; 2] = [
+    "data-v-openapi-prose",
+    "data-v-openapi-property-description",
+];
+/// What Vocs' own stylesheets must still contain, and why the theme relies on it.
+const VOCS_CSS_NEEDLES: [(&str, &str); 2] = [
+    (
+        "[data-v-link]",
+        "RustdocLink and StaticAssetLink share the Markdown link style through it",
+    ),
+    (
+        "(width>=748px)",
+        "the phone records in `_root.css` switch exactly at Vocs' md breakpoint, 748px",
+    ),
+];
+/// One `codeHighlight.colorReplacements` entry of `vocs.config.ts` that the built pages prove.
+pub(super) struct ShikiReplacement {
+    /// The Shiki theme the entry sits under.
+    pub(super) theme: &'static str,
+    /// The scheme whose `--shiki-{scheme}` variable carries the colour.
+    scheme: &'static str,
+    /// The theme's colour (lowercase), below AA on the docs code block.
+    pub(super) from: &'static str,
+    /// What replaces it.
+    pub(super) to: &'static str,
+}
+
+/// The replacements that today's code samples exercise: no page may keep a `from` colour, and some
+/// page must show each `to` colour, so a Shiki update that changes a theme colour fails here
+/// instead of shipping it unreplaced. `docs check` ties each entry to `vocs.config.ts`.
+pub(super) const SHIKI_REPLACEMENTS: [ShikiReplacement; 3] = [
+    ShikiReplacement {
+        theme: "github-light",
+        scheme: "light",
+        from: "#d73a49",
+        to: "#b31d28",
+    },
+    ShikiReplacement {
+        theme: "github-light",
+        scheme: "light",
+        from: "#6a737d",
+        to: "var(--gl-ink-3)",
+    },
+    ShikiReplacement {
+        theme: "github-dark-dimmed",
+        scheme: "dark",
+        from: "#768390",
+        to: "var(--gl-ink-3)",
+    },
+];
+/// The Vocs release `_root.css` was audited against. The theme cancels some of Vocs' chrome
+/// property by property, and a release that draws it with another property passes every other
+/// check, so an upgrade fails here until the overrides are re-checked.
+const AUDITED_VOCS_VERSION: &str = "2.14.1";
+/// What a Vocs upgrade must re-check: the chrome `_root.css` cancels property by property.
+const VOCS_PROPERTY_OVERRIDES: &str = "the inline-code border, the table wrapper's border, radius and margins, the h2 top border, the pager's border and padding, the sidebar's active background, the OpenAPI placeholder opacity and the top-nav arrow colour";
+/// Every `!important` declaration in the Vocs stylesheets the pages link (Vocs 2.14.1), as
+/// [`important_declarations`] writes it: enclosing at-rules (cascade layers left out), selector,
+/// then `{property}`; sorted. A layered important beats every plain rule of the theme, so an
+/// added one may silently cancel a theme rule: check it against `_root.css`, then update the list.
+const AUDITED_VOCS_IMPORTANT: [&str; 57] = [
+    r".twoslash-popup-docs li{margin-bottom}",
+    r".twoslash-tag-annotate-line{border-color}",
+    r".twoslash-tag-error-line{border-color}",
+    r".twoslash-tag-log-line{border-color}",
+    r".twoslash-tag-warn-line{border-color}",
+    r".twoslash:hover [data-v-twoslash-trigger]{cursor}",
+    r".vocs\:backdrop-blur-md\!{--tw-backdrop-blur}",
+    r".vocs\:backdrop-blur-md\!{-webkit-backdrop-filter}",
+    r".vocs\:backdrop-blur-md\!{backdrop-filter}",
+    r".vocs\:bg-surfaceTint\/20\!{background-color}",
+    r".vocs\:data-active\:text-accent8\![data-active]{color}",
+    r".vocs\:data-checked\:text-accent8\![data-checked]{color}",
+    r".vocs\:h-10\!{height}",
+    r".vocs\:w-\[290px\]\!{width}",
+    r".vocs\:z-50\!{z-index}",
+    r":is(article[data-v-content],[data-v-openapi-intro],[data-v-openapi-guide])>:not(:is(hgroup[data-v],h1[data-v]))+h2:not(:only-child){margin-top}",
+    r"@media (width<=748px) [data-v-steps] [data-v-callout] [data-v-code-container]{margin-left}",
+    r"@media (width<=748px) [data-v-steps] [data-v-callout]{margin-left}",
+    r"@media (width<=748px) [data-v-steps] [data-v-code-container]{margin-left}",
+    r"@media (width>=1080px) [data-v-sidebar] [data-v-logo-link]{display}",
+    r"@media (width>=1376px) [data-v-content-width=full]:has([data-v-openapi-landing],[data-v-openapi-guide]) [data-v-gutter-right]{right}",
+    r"@media not all and (width>=748px) [data-v-changelog] div[data-v-table-wrapper]{margin-inline}",
+    r"@supports (color:color-mix(in lab, red, red)) .vocs\:bg-surfaceTint\/20\!{background-color}",
+    r"@supports (color:color-mix(in lab, red, red)) [data-v-context=danger] code[data-v]:is([data-v-context=danger] code[data-v]){background-color}",
+    r"@supports (color:color-mix(in lab, red, red)) [data-v-context=info] code[data-v]:is([data-v-context=info] code[data-v]){background-color}",
+    r"@supports (color:color-mix(in lab, red, red)) [data-v-context=note] code[data-v]:is([data-v-context=note] code[data-v]){background-color}",
+    r"@supports (color:color-mix(in lab, red, red)) [data-v-context=success] :is(code[data-v],span.shiki):is([data-v-context=success] :is(code[data-v],span.shiki)){background-color}",
+    r"@supports (color:color-mix(in lab, red, red)) [data-v-context=tip] :is(code[data-v],span.shiki):is([data-v-context=tip] :is(code[data-v],span.shiki)){background-color}",
+    r"@supports (color:color-mix(in lab, red, red)) [data-v-context=warning] code[data-v]:is([data-v-context=warning] code[data-v]){background-color}",
+    r"[data-v-changelog] div[data-v-table-wrapper]{margin-inline}",
+    r"[data-v-content-width=full]:has([data-v-openapi-landing],[data-v-openapi-guide]) [data-v-footer]{max-width}",
+    r"[data-v-content]>:is(p,h3,h4,h5,h6,hgroup,strong,a,blockquote,ol,ul)+:is(p,h3,h4,h5,h6,hgroup,strong,a,blockquote,ol,ul),[data-v-content]>h2[data-v]+h3[data-v]{margin-top}",
+    r"[data-v-context=danger] code[data-v]:is([data-v-context=danger] code[data-v]){background-color}",
+    r"[data-v-context=info] code[data-v]:is([data-v-context=info] code[data-v]){background-color}",
+    r"[data-v-context=note] code[data-v]:is([data-v-context=note] code[data-v]){background-color}",
+    r"[data-v-context=success] :is(code[data-v],span.shiki):is([data-v-context=success] :is(code[data-v],span.shiki)){background-color}",
+    r"[data-v-context=tip] :is(code[data-v],span.shiki):is([data-v-context=tip] :is(code[data-v],span.shiki)){background-color}",
+    r"[data-v-context=warning] code[data-v]:is([data-v-context=warning] code[data-v]){background-color}",
+    r"[data-v-openapi-disclosure-header]{margin}",
+    r"[data-v-openapi-disclosure-header]{padding}",
+    r"[data-v-openapi-endpoint-path]{padding-inline}",
+    r"[data-v-openapi-h1],[data-v-openapi-h2],[data-v-openapi-info-title]{margin-top}",
+    r"[data-v-openapi-operation-title]{margin-top}",
+    r"[data-v-openapi-operation-title]{scroll-margin-top}",
+    r"[data-v-openapi-property-head] .heading-anchor{margin-left}",
+    r"[data-v-openapi-property-required]{font-size}",
+    r"[data-v-openapi-property-required]{padding-block}",
+    r"[data-v-openapi-property-required]{padding-inline}",
+    r"[data-v-openapi-sample] [data-v-openapi-token=key]{color}",
+    r"[data-v-openapi-sample] [data-v-openapi-token=value]{color}",
+    r"[data-v-openapi-type]{font-size}",
+    r"[data-v-openapi-values-item]{padding-inline}",
+    r"[data-v-step-title]:before{content}",
+    r"[data-v-step-title]{scroll-margin-top}",
+    r"[hidden]:where(:not([hidden=until-found])){display}",
+    r"hgroup[data-v]:not(:last-child),:is(article[data-v-content],[data-v-openapi-intro],[data-v-openapi-guide])>h1[data-v]:not(:last-child){margin-block-end}",
+    r"sup[data-v]>a{color}",
+];
+/// File-name prefix of the stylesheet Vocs generates for code-group and code-title icons. It is
+/// unlayered and linked after `_root.css`, so it may only style those titles.
+const GROUP_ICONS_PREFIX: &str = "vocs-group-icons-";
+/// The attributes every selector of that stylesheet must qualify.
+const GROUP_ICON_HOOKS: [&str; 2] = ["data-v-code-group-tab", "data-v-code-title"];
+/// At-rules a Vocs stylesheet may hold outside a cascade layer: a layer itself, and those that
+/// hold no style rule (Tailwind registers its custom properties and keyframes at the top level).
+const UNLAYERED_AT_RULES: [&str; 6] = [
+    "layer",
+    "charset",
+    "property",
+    "keyframes",
+    "font-face",
+    "counter-style",
+];
+/// Tokens the theme sets that only a Vocs stylesheet loaded on demand reads, and where they show.
+const LAZY_CSS_TOKENS: [(&str, &str); 1] = [(
+    "--vocs-text-color-link-hover",
+    "the Scalar \"Try\" modal (`playground-modal-*.css`); Markdown links hover at Vocs' `text-link/80`",
+)];
+/// Text of the `OutlineFooter` slot in `docs/pages/_slots.tsx`, which exists only in client JS.
+const OUTLINE_FOOTER_TEXT: &str = "View as Markdown";
+/// Class of that link, styled by `_root.css`.
+const OUTLINE_LINK_CLASS: &str = "hpm-outline-link";
+/// Files of the installed Vocs package that carry the `OutlineFooter` slot from
+/// `docs/pages/_slots.tsx` into the outline, the text each must contain, and what is lost without
+/// it. The `_slots` chunk keeps every export of a `'use client'` module, so the built site alone
+/// cannot show that Vocs still renders the slot.
+const SLOT_WIRING: [(&str, &str, &str); 3] = [
+    (
+        "dist/internal/vite-plugins.js",
+        "Slots.OutlineFooter",
+        "the slots plugin no longer exports `OutlineFooter` from docs/pages/_slots.tsx",
+    ),
+    (
+        "dist/react/Layout.client.js",
+        "footer: OutlineFooter",
+        "the layout no longer hands `OutlineFooter` to the outline",
+    ),
+    (
+        "dist/react/internal/Outline.js",
+        "\"data-v-outline-footer\"",
+        "the outline no longer renders its footer slot",
+    ),
+];
+/// How the minified theme asset writes every `light-dark()` token: as
+/// `var(--lightningcss-light, a) var(--lightningcss-dark, b)`, defining neither variable.
+const LIGHTNING_VAR: &str = "var(--lightningcss-";
+/// Where Vocs' stylesheet switches those variables (the context that opens the rule, then the
+/// declaration its body must hold) and the scheme choice each one serves.
+const LIGHTNING_TOGGLES: [(&str, &str, &str); 4] = [
+    (
+        ":root{",
+        "--lightningcss-light:initial",
+        "the light default",
+    ),
+    (
+        "(prefers-color-scheme:dark){",
+        "--lightningcss-dark:initial",
+        "a dark OS under the System theme",
+    ),
+    (
+        "[data-vocs-theme=light]{",
+        "--lightningcss-light:initial",
+        "the Light theme choice",
+    ),
+    (
+        "[data-vocs-theme=dark]{",
+        "--lightningcss-dark:initial",
+        "the Dark theme choice",
+    ),
+];
+/// Directory of the `OpenAPI` override pages under the pages directory; `searchPriority: 0` keeps
+/// them out of search.
+const OVERRIDE_PAGES_DIR: &str = "api";
+/// Built pages without a source page, so without a Markdown twin: Waku's not-found page and its
+/// root shell.
+const PAGES_WITHOUT_SOURCE: [&str; 3] = ["404.html", "404.d/", "_root.d/"];
+
+/// One built HTML page: its path relative to `dist/public` and its markup.
+struct BuiltPage {
+    rel: String,
+    html: String,
+}
+
+/// One element of a page: its opening tag (from `<` up to, not including, `>`) and the index of
+/// its parent element.
+type Element<'a> = (&'a str, Option<usize>);
+
+/// A built page read as elements, so text that merely quotes markup (a code sample, or the page
+/// text Waku repeats raw in its `<script>` payload) never counts as an element.
+struct ParsedPage<'a> {
+    rel: &'a str,
+    tree: Vec<Element<'a>>,
+}
+
+impl<'a> ParsedPage<'a> {
+    fn new(page: &'a BuiltPage) -> Self {
+        Self {
+            rel: &page.rel,
+            tree: elements(&page.html),
+        }
+    }
+
+    /// The opening tag of every element.
+    fn tags(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.tree.iter().map(|(open, _)| *open)
+    }
+
+    /// The opening tag of every element named `name`.
+    fn named(&self, name: &'static str) -> impl Iterator<Item = &'a str> + '_ {
+        self.tags().filter(move |open| {
+            element_name(open.get(1..).unwrap_or("")).eq_ignore_ascii_case(name)
+        })
+    }
+}
+
+/// What the contract needs from `dist/public/assets` besides the theme asset.
+#[derive(Default)]
+struct Bundle {
+    /// Every Vocs stylesheet (`assets/*.css` except the `_root` asset), by file name.
+    stylesheets: BTreeMap<String, String>,
+    /// The [`CLIENT_ONLY_HOOKS`] that some `assets/*.js` chunk renders.
+    client_hooks: BTreeSet<&'static str>,
+    /// Every `assets/_slots-*.js` chunk (the client half of `docs/pages/_slots.tsx`), concatenated.
+    slots_js: String,
+    /// Each `assets/search-index-*.json`: its file name and contents.
+    search_indexes: Vec<(String, String)>,
+}
+
+/// Vocs' own CSS as the contract reads it.
+struct VocsCss {
+    /// The Vocs stylesheets that some page links, concatenated: what styles the docs.
+    linked: String,
+    /// Every Vocs stylesheet, those loaded on demand (the `OpenAPI` playground) included.
+    all: String,
+}
+
+impl VocsCss {
+    /// Splits the bundle's stylesheets by whether some page links them (by file name).
+    fn new(bundle: &Bundle, linked_names: &BTreeSet<String>) -> Self {
+        let mut css = Self {
+            linked: String::new(),
+            all: String::new(),
+        };
+        for (name, text) in &bundle.stylesheets {
+            if linked_names.contains(name) {
+                css.linked.push_str(text);
+                css.linked.push('\n');
+            }
+            css.all.push_str(text);
+            css.all.push('\n');
+        }
+        css
+    }
+}
+
+/// Checks every built page, the theme asset, the Vocs bundle and the slot wiring of the Vocs
+/// package installed at `vocs_package`; returns a summary for the PASS line.
+pub(super) fn assert_built_site(dist_public: &Path, vocs_package: &Path) -> Result<String, String> {
+    let mut pages = Vec::new();
+    collect_pages(dist_public, dist_public, &mut pages)?;
+    if pages.is_empty() {
+        return Err(format!(
+            "docs theme contract: no HTML pages under {}",
+            dist_public.display()
+        ));
+    }
+    pages.sort_by(|a, b| a.rel.cmp(&b.rel));
+    let bundle = load_bundle(&dist_public.join("assets"))?;
+
+    let parsed: Vec<ParsedPage<'_>> = pages.iter().map(ParsedPage::new).collect();
+    let mut violations = Vec::new();
+    let mut assets: BTreeSet<String> = BTreeSet::new();
+    let mut linked_names: BTreeSet<String> = BTreeSet::new();
+    for page in &parsed {
+        violations.extend(page_violations(page, &mut assets));
+        linked_names.extend(
+            stylesheet_hrefs(page)
+                .into_iter()
+                .filter_map(|href| href.rsplit_once("assets/").map(|(_, name)| name.to_owned())),
+        );
+    }
+    violations.extend(markdown_twin_violations(&parsed));
+    violations.extend(markdown_jsx_violations(dist_public)?);
+    let vocs_css = VocsCss::new(&bundle, &linked_names);
+    violations.extend(
+        bundle
+            .stylesheets
+            .iter()
+            .filter(|(name, _)| linked_names.contains(*name))
+            .flat_map(|(name, css)| sheet_cascade_violations(name, css)),
+    );
+    violations.extend(
+        match fs::read_to_string(vocs_package.join("package.json")) {
+            Ok(package) => vocs_version_violations(&package),
+            Err(e) => vec![format!(
+                "cannot read vocs/package.json: {e} (run `npm --prefix apps/docs ci`)"
+            )],
+        },
+    );
+    violations.extend(spec_prose_violations(&parsed));
+    violations.extend(shiki_replacement_violations(&parsed));
+    violations.extend(bundle_violations(&bundle));
+    violations.extend(slot_wiring_violations(|rel| {
+        let path = vocs_package.join(rel);
+        fs::read_to_string(&path).map_err(|e| {
+            format!(
+                "cannot read {}: {e} (run `npm --prefix apps/docs ci`)",
+                path.display()
+            )
+        })
+    }));
+    match single_asset(&assets) {
+        Ok(Some(asset)) => match fs::read_to_string(dist_public.join(asset)) {
+            Ok(css) => violations.extend(theme_asset_violations(
+                asset, &css, &parsed, &bundle, &vocs_css,
+            )),
+            Err(e) => violations.push(format!(
+                "{asset}: linked from the pages but unreadable: {e}"
+            )),
+        },
+        Ok(None) => {}
+        Err(violation) => violations.push(violation),
+    }
+
+    if violations.is_empty() {
+        Ok(format!("{} pages, theme contract held", pages.len()))
+    } else {
+        Err(format!(
+            "docs theme contract failed with {} violation(s):\n  - {}",
+            violations.len(),
+            violations.join("\n  - ")
+        ))
+    }
+}
+
+/// Every `.html` file under `dir`, except rustdoc's pages and our generated rustdoc index.
+fn collect_pages(root: &Path, dir: &Path, out: &mut Vec<BuiltPage>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if path.is_dir() {
+            if rel != "rustdoc" {
+                collect_pages(root, &path, out)?;
+            }
+        } else if path.extension().is_some_and(|ext| ext == "html") {
+            let html = fs::read_to_string(&path)
+                .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+            out.push(BuiltPage { rel, html });
+        }
+    }
+    Ok(())
+}
+
+/// How the contract reads one top-level file of `assets/`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AssetKind {
+    VocsStylesheet,
+    Script,
+    SearchIndex,
+    Other,
+}
+
+fn asset_kind(name: &str) -> AssetKind {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("css") if !name.starts_with("_root-") => AssetKind::VocsStylesheet,
+        Some("js") => AssetKind::Script,
+        Some("json") if name.starts_with("search-index-") => AssetKind::SearchIndex,
+        _ => AssetKind::Other,
+    }
+}
+
+/// Reads the top-level files of `assets/` the contract needs.
+fn load_bundle(assets_dir: &Path) -> Result<Bundle, String> {
+    let mut bundle = Bundle::default();
+    let entries =
+        fs::read_dir(assets_dir).map_err(|e| format!("read_dir {}: {e}", assets_dir.display()))?;
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+        let path = entry.path();
+        if path.is_file() {
+            files.push((entry.file_name().to_string_lossy().into_owned(), path));
+        }
+    }
+    files.sort();
+    for (name, path) in files {
+        let kind = asset_kind(&name);
+        if kind == AssetKind::Other {
+            continue;
+        }
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+        match kind {
+            AssetKind::VocsStylesheet => {
+                bundle.stylesheets.insert(name, text);
+            }
+            AssetKind::Script => {
+                bundle.client_hooks.extend(
+                    CLIENT_ONLY_HOOKS
+                        .iter()
+                        .copied()
+                        .filter(|hook| text.contains(&format!("\"{hook}\""))),
+                );
+                if name.starts_with("_slots-") {
+                    bundle.slots_js.push_str(&text);
+                    bundle.slots_js.push('\n');
+                }
+            }
+            AssetKind::SearchIndex => bundle.search_indexes.push((name, text)),
+            AssetKind::Other => {}
+        }
+    }
+    Ok(bundle)
+}
+
+/// The one theme asset every page links, `None` when no page links one (each page already reports
+/// that), or a violation when pages link different assets.
+fn single_asset(assets: &BTreeSet<String>) -> Result<Option<&str>, String> {
+    let linked: Vec<&str> = assets.iter().map(String::as_str).collect();
+    match linked.as_slice() {
+        [] => Ok(None),
+        [asset] => Ok(Some(asset)),
+        several => Err(format!(
+            "pages link {} different `_root` stylesheets ({several:?}); Vite builds one",
+            several.len()
+        )),
+    }
+}
+
+/// A page's own violations; records the theme asset it links in `assets`.
+fn page_violations(page: &ParsedPage<'_>, assets: &mut BTreeSet<String>) -> Vec<String> {
+    let mut violations = Vec::new();
+    let linked: BTreeSet<&str> = root_stylesheet_hrefs(page)
+        .into_iter()
+        .filter_map(|href| href.find(ROOT_CSS_PREFIX).and_then(|idx| href.get(idx..)))
+        .collect();
+    match linked.len() {
+        0 => violations.push(format!(
+            "{}: no `{ROOT_CSS_PREFIX}*.css` stylesheet (is docs/pages/_root.css missing?)",
+            page.rel
+        )),
+        1 => assets.extend(linked.iter().map(|asset| (*asset).to_owned())),
+        _ => violations.push(format!(
+            "{}: links several `_root` stylesheets: {linked:?}",
+            page.rel
+        )),
+    }
+    if page.named("style").next().is_some() {
+        violations.push(format!(
+            "{}: has a `<style>` element; the theme ships only as the `_root` asset",
+            page.rel
+        ));
+    }
+    for (needle, what) in [
+        ("data-v-ask-ai", "Ask AI"),
+        ("data-v-copy-for-ai", "Copy page for AI"),
+    ] {
+        let renders = page.tags().any(|open| {
+            TagAttributes::new(open).any(|(name, _)| {
+                name.get(..needle.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(needle))
+            })
+        });
+        if renders {
+            violations.push(format!(
+                "{}: renders {what} (`{needle}`); every page must set `showAskAi: false`",
+                page.rel
+            ));
+        }
+    }
+    let styles = inline_styles(page);
+    for replacement in &SHIKI_REPLACEMENTS {
+        let colour = format!("--shiki-{}:{}", replacement.scheme, replacement.from);
+        if styles.iter().any(|style| style.contains(&colour)) {
+            violations.push(format!(
+                "{}: has `{colour}`, so `codeHighlight.colorReplacements` in vocs.config.ts no longer applies (theme name changed?)",
+                page.rel
+            ));
+        }
+    }
+    violations
+}
+
+/// Every [`SHIKI_REPLACEMENTS`] entry that no page shows: Shiki no longer emits the colour it
+/// replaces, so the theme's colour reaches the pages unreplaced under some other value.
+fn shiki_replacement_violations(pages: &[ParsedPage<'_>]) -> Vec<String> {
+    let styles: Vec<String> = pages.iter().flat_map(inline_styles).collect();
+    SHIKI_REPLACEMENTS
+        .iter()
+        .filter_map(|replacement| {
+            let colour = format!("--shiki-{}:{}", replacement.scheme, replacement.to);
+            (!styles.iter().any(|style| style.contains(&colour))).then(|| {
+                format!(
+                    "no page has `{colour}`: `{}` no longer emits `{}`, so its replacement in vocs.config.ts stopped applying and the new colour ships unchecked (Shiki theme updated?)",
+                    replacement.theme, replacement.from
+                )
+            })
+        })
+        .collect()
+}
+
+/// Spec prose must stay in `div[data-v-content]` (rule I1n), and the containers must still exist.
+fn spec_prose_violations(pages: &[ParsedPage<'_>]) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for page in pages {
+        for hook in SPEC_PROSE_HOOKS {
+            let tags: Vec<&str> = page
+                .tags()
+                .filter(|open| has_attribute(open, hook))
+                .collect();
+            if !tags.is_empty() {
+                seen.insert(hook);
+            }
+            let moved = tags
+                .iter()
+                .filter(|open| {
+                    !(element_name(open.get(1..).unwrap_or("")).eq_ignore_ascii_case("div")
+                        && has_attribute(open, "data-v-content"))
+                })
+                .count();
+            if moved > 0 {
+                violations.push(format!(
+                    "{}: {moved} `{hook}` element(s) are no longer a `div[data-v-content]`, so rule I1n in _root.css would turn their spec literals nowrap and clip them",
+                    page.rel
+                ));
+            }
+        }
+    }
+    for hook in REQUIRED_SPEC_PROSE_HOOKS {
+        if !seen.contains(hook) {
+            violations.push(format!(
+                "no page renders `{hook}`; rule I1n in _root.css relies on Vocs' spec prose containers (renamed by Vocs?)"
+            ));
+        }
+    }
+    violations
+}
+
+/// The Vocs bundle's own checks: the D2-b slot component and the search index.
+fn bundle_violations(bundle: &Bundle) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (needle, what) in [
+        (OUTLINE_FOOTER_TEXT, "its text"),
+        (OUTLINE_LINK_CLASS, "the class `_root.css` styles"),
+    ] {
+        if !bundle.slots_js.contains(needle) {
+            violations.push(format!(
+                "no `assets/_slots-*.js` chunk contains \"{needle}\" ({what}): the `OutlineFooter` link in docs/pages/_slots.tsx is gone or changed"
+            ));
+        }
+    }
+    if bundle.search_indexes.is_empty() {
+        violations.push(String::from(
+            "no `assets/search-index-*.json`: Vocs built no search index",
+        ));
+    }
+    for (name, index) in &bundle.search_indexes {
+        violations.extend(search_index_violations(name, index));
+    }
+    violations
+}
+
+/// True when the search document `id` (a source path, absolute or relative to the pages
+/// directory, or a route; then `#section`) belongs to an `OpenAPI` override page. Vocs' own spec
+/// documents (`openapi:…`) do not.
+fn is_override_document(id: &str) -> bool {
+    if id.starts_with("openapi:") {
+        return false;
+    }
+    let page = id.split('#').next().unwrap_or(id);
+    let page = page
+        .rsplit_once("/pages/")
+        .map_or(page, |(_, rest)| rest)
+        .trim_start_matches('/');
+    page == OVERRIDE_PAGES_DIR
+        || page
+            .strip_prefix(OVERRIDE_PAGES_DIR)
+            .is_some_and(|rest| rest.starts_with(['/', '.']))
+}
+
+/// The search index must parse, and must index no `OpenAPI` override page.
+fn search_index_violations(name: &str, index: &str) -> Vec<String> {
+    let ids = serde_json::from_str::<serde_json::Value>(index)
+        .ok()
+        .and_then(|value| {
+            value.get("documentIds").and_then(|ids| {
+                ids.as_object().map(|ids| {
+                    ids.values()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(String::from)
+                        .collect::<Vec<_>>()
+                })
+            })
+        });
+    let Some(ids) = ids else {
+        return vec![format!(
+            "assets/{name}: not a search index with `documentIds`, so the override pages' absence from search cannot be checked"
+        )];
+    };
+    ids.iter()
+        .filter(|id| is_override_document(id))
+        .take(1)
+        .map(|id| {
+            format!(
+                "assets/{name}: indexes an OpenAPI override page (`{id}`); its `searchPriority: 0` no longer keeps it out of search"
+            )
+        })
+        .collect()
+}
+
+/// What a component left in a Markdown twin when it has no Markdown renderer: its JSX attributes.
+const JSX_IN_MARKDOWN: &str = "className=";
+
+/// The violation for one Markdown twin or `llms*.txt` file that still carries JSX.
+fn jsx_leak(rel: &str, text: &str) -> Option<String> {
+    text.contains(JSX_IN_MARKDOWN).then(|| {
+        format!(
+            "{rel}: carries JSX (`{JSX_IN_MARKDOWN}`); give the component a renderer in the `markdown` export of apps/docs/src/components/RustdocLink.tsx, so agents read Markdown"
+        )
+    })
+}
+
+/// Every Markdown twin under `assets/md` and every top-level `llms*.txt` that carries JSX.
+fn markdown_jsx_violations(dist_public: &Path) -> Result<Vec<String>, String> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut dirs = vec![dist_public.join("assets").join("md")];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.map_err(|e| format!("dir entry error: {e}"))?.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "md") {
+                files.push(path);
+            }
+        }
+    }
+    let entries = fs::read_dir(dist_public)
+        .map_err(|e| format!("read_dir {}: {e}", dist_public.display()))?;
+    for entry in entries {
+        let path = entry.map_err(|e| format!("dir entry error: {e}"))?.path();
+        let llms = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with("llms"));
+        if llms
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+        {
+            files.push(path);
+        }
+    }
+    files.sort();
+    let mut violations = Vec::new();
+    for path in files {
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+        let rel = path
+            .strip_prefix(dist_public)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        violations.extend(jsx_leak(&rel, &text));
+    }
+    Ok(violations)
+}
+
+/// Every page with a source page must link its Markdown twin as `{route}.md` (`/index.md` for
+/// `/`): the "View as Markdown" link in `docs/pages/_slots.tsx` builds its href that way, and it
+/// renders only on the client, where nothing else checks it.
+fn markdown_twin_violations(pages: &[ParsedPage<'_>]) -> Vec<String> {
+    pages
+        .iter()
+        .filter(|page| !PAGES_WITHOUT_SOURCE.iter().any(|skip| page.rel.starts_with(skip)))
+        .filter_map(|page| {
+            let route = page.rel.strip_suffix("index.html")?.trim_end_matches('/');
+            let twin = if route.is_empty() {
+                String::from("/index.md")
+            } else {
+                format!("/{route}.md")
+            };
+            let hrefs: Vec<&str> = page
+                .named("link")
+                .filter(|open| {
+                    attribute(open, "rel").is_some_and(|rel| rel.eq_ignore_ascii_case("alternate"))
+                        && attribute(open, "type")
+                            .is_some_and(|kind| kind.eq_ignore_ascii_case("text/markdown"))
+                })
+                .filter_map(|open| attribute(open, "href"))
+                .collect();
+            (!hrefs.iter().any(|href| href.ends_with(&twin))).then(|| {
+                format!(
+                    "{}: links its Markdown twin as {hrefs:?}, not `…{twin}`; the \"{OUTLINE_FOOTER_TEXT}\" link in docs/pages/_slots.tsx (markdownHref) builds `…{twin}` and would 404",
+                    page.rel
+                )
+            })
+        })
+        .collect()
+}
+
+/// Every [`SLOT_WIRING`] file of the Vocs package that lacks its text; `read` returns a file's
+/// contents by its path relative to the package, or the reason it cannot.
+fn slot_wiring_violations(read: impl Fn(&str) -> Result<String, String>) -> Vec<String> {
+    SLOT_WIRING
+        .iter()
+        .filter_map(|(rel, needle, what)| match read(rel) {
+            Ok(text) if text.contains(needle) => None,
+            Ok(_) => Some(format!(
+                "vocs/{rel} lacks `{needle}`: {what}, so \"{OUTLINE_FOOTER_TEXT}\" silently disappears (re-check the OutlineFooter slot after a Vocs upgrade)"
+            )),
+            Err(e) => Some(format!("vocs/{rel}: {e}")),
+        })
+        .collect()
+}
+
+/// When the theme asset compiles `light-dark()` to Lightning CSS switches, every
+/// [`LIGHTNING_TOGGLES`] entry that Vocs' stylesheets no longer provide.
+fn lightning_toggle_violations(css: &str, vocs_css: &str) -> Vec<String> {
+    if !css.contains(LIGHTNING_VAR) {
+        return Vec::new();
+    }
+    LIGHTNING_TOGGLES
+        .iter()
+        .filter(|(context, declaration, _)| {
+            !vocs_css.match_indices(context).any(|(idx, _)| {
+                let rule = vocs_css.get(idx..).unwrap_or("");
+                rule.get(..rule.find('}').unwrap_or(rule.len()))
+                    .is_some_and(|body| body.contains(declaration))
+            })
+        })
+        .map(|(context, declaration, what)| {
+            format!(
+                "Vocs' stylesheets no longer set `{declaration}` in a `{context}…}}` rule ({what}): every Glacier Ledger token compiles to `{LIGHTNING_VAR}light|dark, …)` and would resolve to nothing (renamed by Vocs or Lightning CSS?)"
+            )
+        })
+        .collect()
+}
+
+/// `css` without its comments; quoted strings are kept as written.
+fn without_css_comments(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut quote: Option<char> = None;
+    let mut chars = css.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(open) = quote {
+            out.push(ch);
+            if ch == '\\' {
+                out.extend(chars.next());
+            } else if ch == open {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            let mut prev = ' ';
+            for next in chars.by_ref() {
+                if prev == '*' && next == '/' {
+                    break;
+                }
+                prev = next;
+            }
+            out.push(' ');
+            continue;
+        }
+        if matches!(ch, '"' | '\'') {
+            quote = Some(ch);
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// One step of a walk over comment-free CSS.
+#[derive(Debug, PartialEq, Eq)]
+enum CssStep<'a> {
+    /// A block opens, with its prelude: an at-rule or a selector list.
+    Open(&'a str),
+    /// A declaration or a statement, ended by `;` or by its block's `}`.
+    Item(&'a str),
+    /// The innermost block closes.
+    Close,
+}
+
+/// The steps of comment-free `css`. Braces and semicolons inside strings, parentheses (an
+/// unquoted `url(…)`) or after a backslash do not count.
+fn css_steps(css: &str) -> Vec<CssStep<'_>> {
+    let mut steps = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut parens = 0_usize;
+    let mut start = 0_usize;
+    for (idx, ch) in css.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(open) = quote {
+            match ch {
+                '\\' => escaped = true,
+                _ if ch == open => quote = None,
+                _ => {}
+            }
+            continue;
+        }
+        let text = || css.get(start..idx).unwrap_or("").trim();
+        match ch {
+            '\\' => escaped = true,
+            '"' | '\'' => quote = Some(ch),
+            '(' => parens = parens.saturating_add(1),
+            ')' => parens = parens.saturating_sub(1),
+            '{' if parens == 0 => {
+                steps.push(CssStep::Open(text()));
+                start = idx.saturating_add(1);
+            }
+            ';' | '}' if parens == 0 => {
+                if !text().is_empty() {
+                    steps.push(CssStep::Item(text()));
+                }
+                if ch == '}' {
+                    steps.push(CssStep::Close);
+                }
+                start = idx.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    steps
+}
+
+/// True when the at-rule or statement `text` starts with `@{name}`, in any case.
+fn is_at_rule(text: &str, name: &str) -> bool {
+    text.strip_prefix('@').is_some_and(|rest| {
+        rest.get(..name.len())
+            .is_some_and(|word| word.eq_ignore_ascii_case(name))
+            && rest
+                .get(name.len()..)
+                .is_some_and(|tail| !tail.starts_with(is_ident_char))
+    })
+}
+
+/// Every `!important` declaration in `css` as its enclosing at-rule and selector preludes
+/// (cascade layers left out), joined by spaces, then `{property}`.
+fn important_declarations(css: &str) -> Vec<String> {
+    let css = without_css_comments(css);
+    let mut found = Vec::new();
+    let mut open: Vec<&str> = Vec::new();
+    for step in css_steps(&css) {
+        match step {
+            CssStep::Open(prelude) => open.push(prelude),
+            CssStep::Close => {
+                open.pop();
+            }
+            CssStep::Item(item) => {
+                let lower = item.to_ascii_lowercase();
+                let important = lower.match_indices('!').any(|(idx, _)| {
+                    lower
+                        .get(idx.saturating_add(1)..)
+                        .is_some_and(|rest| rest.trim_start().starts_with("important"))
+                });
+                if let Some((property, _)) = item.split_once(':').filter(|_| important) {
+                    let context: Vec<&str> = open
+                        .iter()
+                        .copied()
+                        .filter(|prelude| !is_at_rule(prelude, "layer"))
+                        .collect();
+                    found.push(format!("{}{{{}}}", context.join(" "), property.trim()));
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The entries of sorted `found` that sorted `audited` lacks (added), and the reverse (removed),
+/// counting repeats.
+fn fingerprint_diff<'a>(found: &'a [String], audited: &[&'a str]) -> (Vec<&'a str>, Vec<&'a str>) {
+    let (mut added, mut removed) = (Vec::new(), Vec::new());
+    let (mut new, mut old) = (
+        found.iter().map(String::as_str).peekable(),
+        audited.iter().copied().peekable(),
+    );
+    loop {
+        match (new.peek(), old.peek()) {
+            (Some(a), Some(b)) if a == b => {
+                new.next();
+                old.next();
+            }
+            (Some(a), Some(b)) if a < b => added.extend(new.next()),
+            (Some(_) | None, Some(_)) => removed.extend(old.next()),
+            (Some(_), None) => added.extend(new.next()),
+            (None, None) => break,
+        }
+    }
+    (added, removed)
+}
+
+/// A change in the important declarations of the Vocs stylesheets the pages link: an added one
+/// may cancel a theme rule (a swap keeps the count, so the declarations themselves are compared).
+fn vocs_important_violations(linked: &str) -> Vec<String> {
+    let found = important_declarations(linked);
+    let mut audited = AUDITED_VOCS_IMPORTANT.to_vec();
+    audited.sort_unstable();
+    let (added, removed) = fingerprint_diff(&found, &audited);
+    if added.is_empty() && removed.is_empty() {
+        return Vec::new();
+    }
+    vec![format!(
+        "Vocs' page stylesheets changed their important declarations (added: {added:?}; removed: {removed:?}); a layered important beats every plain rule of _root.css, so check each added one against the theme, then update AUDITED_VOCS_IMPORTANT in xtask/src/docs/contract.rs"
+    )]
+}
+
+/// The cascade premise for one stylesheet the pages link: every style rule of Vocs' own sheets
+/// sits in a cascade layer (see [`UNLAYERED_AT_RULES`]), so the theme's plain rules beat them; the
+/// unlayered code-group icons sheet may only style code titles.
+fn sheet_cascade_violations(name: &str, css: &str) -> Vec<String> {
+    let css = without_css_comments(css);
+    let steps = css_steps(&css);
+    if name.starts_with(GROUP_ICONS_PREFIX) {
+        return steps
+            .iter()
+            .filter_map(|step| match step {
+                CssStep::Open(prelude) if !prelude.starts_with('@') => Some(*prelude),
+                _ => None,
+            })
+            .flat_map(split_selector_list)
+            .filter(|selector| {
+                let parts = compounds(selector);
+                let only = match parts.as_slice() {
+                    [(_, only)] => Some(parse_compound(only)),
+                    _ => None,
+                };
+                !only.is_some_and(|compound| {
+                    compound
+                        .attrs
+                        .iter()
+                        .any(|attr| GROUP_ICON_HOOKS.contains(attr))
+                })
+            })
+            .map(|selector| {
+                format!(
+                    "assets/{name}: `{selector}` reaches past code titles; this sheet is unlayered and linked after _root.css, so it may only style one element qualified by {GROUP_ICON_HOOKS:?}"
+                )
+            })
+            .collect();
+    }
+    let mut depth = 0_usize;
+    let mut violations = Vec::new();
+    for step in &steps {
+        let top_level = depth == 0;
+        let text = match step {
+            CssStep::Open(prelude) => {
+                depth = depth.saturating_add(1);
+                prelude
+            }
+            CssStep::Item(item) => item,
+            CssStep::Close => {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+        };
+        if top_level && !UNLAYERED_AT_RULES.iter().any(|name| is_at_rule(text, name)) {
+            let head: String = text.chars().take(80).collect();
+            violations.push(format!(
+                "assets/{name}: top-level `{head}` is outside any cascade layer, so it competes with _root.css by specificity and order instead of losing to it (the theme's premise; see the _root.css header)"
+            ));
+        }
+    }
+    violations
+}
+
+/// The installed Vocs must be the release the theme was audited against.
+fn vocs_version_violations(package_json: &str) -> Vec<String> {
+    let version = serde_json::from_str::<serde_json::Value>(package_json)
+        .ok()
+        .and_then(|package| {
+            package
+                .get("version")
+                .and_then(serde_json::Value::as_str)
+                .map(String::from)
+        });
+    match version.as_deref() {
+        Some(AUDITED_VOCS_VERSION) => Vec::new(),
+        Some(other) => vec![format!(
+            "vocs is {other}, not the {AUDITED_VOCS_VERSION} that _root.css was audited against. The theme cancels {VOCS_PROPERTY_OVERRIDES} property by property, and a release that draws any of them another way passes every other check: re-check each in a browser at phone and desktop widths in both schemes, then update AUDITED_VOCS_VERSION in xtask/src/docs/contract.rs"
+        )],
+        None => vec![String::from(
+            "vocs/package.json has no string `version`, so the audited Vocs release cannot be confirmed",
+        )],
+    }
+}
+
+/// The built theme asset checked against itself, the pages and Vocs' own stylesheets.
+fn theme_asset_violations(
+    asset: &str,
+    css: &str,
+    pages: &[ParsedPage<'_>],
+    bundle: &Bundle,
+    vocs_css: &VocsCss,
+) -> Vec<String> {
+    let mut violations: Vec<String> = root_css_violations(css)
+        .into_iter()
+        .map(|v| format!("{asset}: {v}"))
+        .collect();
+    violations.extend(missing_hooks(css, pages, &bundle.client_hooks));
+    violations.extend(missing_elements(css, pages));
+    violations.extend(unconsumed_vocs_tokens(css, vocs_css));
+    violations.extend(lightning_toggle_violations(css, &vocs_css.linked));
+    violations.extend(vocs_important_violations(&vocs_css.linked));
+    if !css.contains(&format!(".{OUTLINE_LINK_CLASS}{{")) {
+        violations.push(format!(
+            "{asset}: no `.{OUTLINE_LINK_CLASS}` rule, so the \"{OUTLINE_FOOTER_TEXT}\" link in docs/pages/_slots.tsx is unstyled"
+        ));
+    }
+    for (needle, why) in VOCS_CSS_NEEDLES {
+        if !vocs_css.linked.contains(needle) {
+            violations.push(format!(
+                "Vocs' stylesheets lack `{needle}`, which the docs rely on: {why}"
+            ));
+        }
+    }
+    violations
+}
+
+/// The attributes of an opening tag (from `<` up to, not including, `>`), in order: each name, and
+/// its value without quotes when it has one.
+struct TagAttributes<'a> {
+    rest: &'a str,
+}
+
+impl<'a> TagAttributes<'a> {
+    fn new(open: &'a str) -> Self {
+        let after = open.get(1..).unwrap_or("");
+        Self {
+            rest: after.get(element_name(after).len()..).unwrap_or(""),
+        }
+    }
+}
+
+impl<'a> Iterator for TagAttributes<'a> {
+    type Item = (&'a str, Option<&'a str>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let rest = self
+                .rest
+                .trim_start_matches(|c: char| c.is_whitespace() || c == '/');
+            if rest.is_empty() {
+                self.rest = rest;
+                return None;
+            }
+            let end = rest
+                .find(|c: char| c.is_whitespace() || c == '=' || c == '/')
+                .unwrap_or(rest.len());
+            let name = rest.get(..end).unwrap_or("");
+            let mut tail = rest.get(end..).unwrap_or("").trim_start();
+            let mut value = None;
+            if let Some(after) = tail.strip_prefix('=') {
+                let after = after.trim_start();
+                let (found, left) = if let Some(quote @ ('"' | '\'')) = after.chars().next() {
+                    let body = after.get(1..).unwrap_or("");
+                    let close = body.find(quote).unwrap_or(body.len());
+                    (
+                        body.get(..close).unwrap_or(""),
+                        body.get(close.saturating_add(1)..).unwrap_or(""),
+                    )
+                } else {
+                    let close = after.find(char::is_whitespace).unwrap_or(after.len());
+                    (
+                        after.get(..close).unwrap_or(""),
+                        after.get(close..).unwrap_or(""),
+                    )
+                };
+                value = Some(found);
+                tail = left;
+            }
+            self.rest = tail;
+            if !name.is_empty() {
+                return Some((name, value));
+            }
+        }
+    }
+}
+
+/// The value of attribute `name` in one opening tag.
+fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    TagAttributes::new(tag)
+        .find(|(found, _)| found.eq_ignore_ascii_case(name))
+        .and_then(|(_, value)| value)
+}
+
+/// The `style` attribute of every element of `page`, lowercased.
+fn inline_styles(page: &ParsedPage<'_>) -> Vec<String> {
+    page.tags()
+        .filter_map(|open| attribute(open, "style"))
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// The `href` of every `<link rel="stylesheet">`.
+fn stylesheet_hrefs<'a>(page: &ParsedPage<'a>) -> BTreeSet<&'a str> {
+    page.named("link")
+        .filter(|open| {
+            attribute(open, "rel").is_some_and(|rel| {
+                rel.split_whitespace()
+                    .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+            })
+        })
+        .filter_map(|open| attribute(open, "href"))
+        .collect()
+}
+
+/// The `href` of every `<link rel="stylesheet">` that points at the `_root` asset.
+fn root_stylesheet_hrefs<'a>(page: &ParsedPage<'a>) -> BTreeSet<&'a str> {
+    stylesheet_hrefs(page)
+        .into_iter()
+        .filter(|href| href.contains(ROOT_CSS_PREFIX))
+        .collect()
+}
+
+const fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+}
+
+/// The identifier that starts at byte `at` of `text`.
+fn ident_at(text: &str, at: usize) -> &str {
+    let rest = text.get(at..).unwrap_or("");
+    rest.get(..rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len()))
+        .unwrap_or("")
+}
+
+/// Every attribute name inside an attribute selector of `css` (`[name]`, `[name=value]`, …).
+fn attribute_names(css: &str) -> BTreeSet<&str> {
+    css.match_indices('[')
+        .map(|(idx, _)| ident_at(css, idx.saturating_add(1)))
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// Every attribute the theme names that no page renders. A [`CLIENT_ONLY_HOOKS`] entry passes
+/// when `client_hooks` (the ones a JS chunk renders) holds it instead.
+fn missing_hooks(
+    css: &str,
+    pages: &[ParsedPage<'_>],
+    client_hooks: &BTreeSet<&'static str>,
+) -> Vec<String> {
+    let rendered: BTreeSet<&str> = pages
+        .iter()
+        .flat_map(ParsedPage::tags)
+        .flat_map(|open| TagAttributes::new(open).map(|(name, _)| name))
+        .collect();
+    attribute_names(css)
+        .into_iter()
+        .filter_map(|name| {
+            if CLIENT_ONLY_HOOKS.contains(&name) {
+                return (!client_hooks.contains(name)).then(|| {
+                    format!("`[{name}]` in the theme is client-only, but no `assets/*.js` chunk renders it (renamed by Vocs?)")
+                });
+            }
+            (!rendered.contains(name)).then(|| {
+                format!("`[{name}]` in the theme matches no element on any page (renamed by Vocs?)")
+            })
+        })
+        .collect()
+}
+
+/// HTML elements without a closing tag.
+const VOID_ELEMENTS: [&str; 14] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
+/// HTML elements whose content is raw text, not markup.
+const RAW_TEXT_ELEMENTS: [&str; 2] = ["script", "style"];
+
+/// One compound selector of the theme, reduced to what a page must render: an element name, the
+/// attributes it is qualified with, and for a leading `:is(a, b)` of bare element names, those
+/// names. Classes, ids and pseudo-classes (with their arguments) are left out.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Compound<'a> {
+    tag: Option<&'a str>,
+    attrs: Vec<&'a str>,
+    any_of: Vec<&'a str>,
+}
+
+impl Compound<'_> {
+    /// The compound as the theme writes it, for messages.
+    fn render(&self) -> String {
+        let mut out = String::from(self.tag.unwrap_or(""));
+        if !self.any_of.is_empty() {
+            let _ = write!(out, ":is({})", self.any_of.join(", "));
+        }
+        for attr in &self.attrs {
+            let _ = write!(out, "[{attr}]");
+        }
+        out
+    }
+
+    fn names_client_only_hook(&self) -> bool {
+        self.attrs
+            .iter()
+            .any(|attr| CLIENT_ONLY_HOOKS.contains(attr))
+    }
+
+    /// True when the opening tag `open` (from `<` up to, not including, `>`) matches.
+    fn matches(&self, open: &str) -> bool {
+        let name = element_name(open.get(1..).unwrap_or(""));
+        self.tag.is_none_or(|tag| name.eq_ignore_ascii_case(tag))
+            && (self.any_of.is_empty()
+                || self.any_of.iter().any(|tag| name.eq_ignore_ascii_case(tag)))
+            && self.attrs.iter().all(|attr| has_attribute(open, attr))
+    }
+}
+
+/// The element name at the start of `text` (after its `<` or `</`).
+fn element_name(text: &str) -> &str {
+    text.get(
+        ..text
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .unwrap_or(text.len()),
+    )
+    .unwrap_or("")
+}
+
+/// True when the opening tag `open` carries the attribute `name`, with or without a value.
+fn has_attribute(open: &str, name: &str) -> bool {
+    TagAttributes::new(open).any(|(found, _)| found.eq_ignore_ascii_case(name))
+}
+
+/// Every complex selector of the minified `css`, one per comma-separated item of each rule's
+/// prelude. At-rule preludes (`@media …`) are skipped; the rules inside them are not.
+fn selectors(css: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut prelude_start = 0_usize;
+    for (idx, ch) in css.char_indices() {
+        match ch {
+            '{' => {
+                let prelude = css.get(prelude_start..idx).unwrap_or("").trim();
+                if !prelude.starts_with('@') {
+                    out.extend(split_selector_list(prelude));
+                }
+                prelude_start = idx.saturating_add(1);
+            }
+            '}' | ';' => prelude_start = idx.saturating_add(1),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Splits a selector list at its top-level commas (not those inside `(…)` or `[…]`).
+pub(super) fn split_selector_list(list: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0_usize;
+    let mut start = 0_usize;
+    for (idx, ch) in list.char_indices() {
+        match ch {
+            '(' | '[' => depth = depth.saturating_add(1),
+            ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(list.get(start..idx).unwrap_or("").trim());
+                start = idx.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    parts.push(list.get(start..).unwrap_or("").trim());
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
+/// The compounds of one complex selector, each with the combinator that joins it to the previous
+/// one (`' '` for a descendant, `'>'`, `'+'` or `'~'`; `' '` for the first).
+pub(super) fn compounds(selector: &str) -> Vec<(char, &str)> {
+    let mut out = Vec::new();
+    let mut depth = 0_usize;
+    let mut start = 0_usize;
+    let mut combinator = ' ';
+    let mut pending = ' ';
+    for (idx, ch) in selector.char_indices() {
+        let separates = depth == 0 && (ch.is_whitespace() || matches!(ch, '>' | '+' | '~'));
+        match ch {
+            '(' | '[' => depth = depth.saturating_add(1),
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if separates {
+            let text = selector.get(start..idx).unwrap_or("");
+            if !text.is_empty() {
+                out.push((combinator, text));
+                pending = ' ';
+            }
+            if ch != ' ' && !ch.is_whitespace() {
+                pending = ch;
+            }
+            combinator = pending;
+            start = idx.saturating_add(ch.len_utf8());
+        }
+    }
+    let text = selector.get(start..).unwrap_or("");
+    if !text.is_empty() {
+        out.push((combinator, text));
+    }
+    out
+}
+
+/// Reduces one compound selector to a [`Compound`].
+fn parse_compound(text: &str) -> Compound<'_> {
+    let tag =
+        Some(element_name(text)).filter(|name| name.starts_with(|c: char| c.is_ascii_alphabetic()));
+    let mut attrs = Vec::new();
+    let mut depth = 0_usize;
+    for (idx, ch) in text.char_indices() {
+        match ch {
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.saturating_sub(1),
+            '[' if depth == 0 => attrs.push(ident_at(text, idx.saturating_add(1))),
+            _ => {}
+        }
+    }
+    attrs.retain(|attr| !attr.is_empty());
+    let any_of = text
+        .strip_prefix(":is(")
+        .and_then(|rest| rest.get(..rest.find(')')?))
+        .map(|list| list.split(',').map(str::trim).collect::<Vec<_>>())
+        .filter(|names| {
+            names
+                .iter()
+                .all(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric()))
+        })
+        .unwrap_or_default();
+    Compound { tag, attrs, any_of }
+}
+
+/// What the theme needs the pages to render: every compound that names an element and an
+/// attribute, or two attributes (a lone attribute is [`missing_hooks`]' job), and every
+/// `parent > child` pair in which either side names an attribute.
+fn required_structure(
+    css: &str,
+) -> (
+    BTreeSet<Compound<'_>>,
+    BTreeSet<(Compound<'_>, Compound<'_>)>,
+) {
+    let mut elements = BTreeSet::new();
+    let mut children = BTreeSet::new();
+    for selector in selectors(css) {
+        let mut previous: Option<Compound<'_>> = None;
+        for (combinator, text) in compounds(selector) {
+            let compound = parse_compound(text);
+            let named = compound.tag.is_some() || !compound.any_of.is_empty();
+            let usable = !compound.names_client_only_hook();
+            if usable
+                && compound.any_of.is_empty()
+                && compound.attrs.len() >= if named { 1 } else { 2 }
+            {
+                elements.insert(compound.clone());
+            }
+            if let Some(parent) = previous.as_ref().filter(|_| combinator == '>' && usable) {
+                let parent_named = parent.tag.is_some() || !parent.attrs.is_empty();
+                let child_named = named || !compound.attrs.is_empty();
+                if parent_named
+                    && child_named
+                    && !parent.names_client_only_hook()
+                    && (!parent.attrs.is_empty() || !compound.attrs.is_empty())
+                {
+                    children.insert((parent.clone(), compound.clone()));
+                }
+            }
+            previous = Some(compound);
+        }
+    }
+    (elements, children)
+}
+
+/// Index of the `>` that ends the tag starting at `tag` (`<…`), outside double-quoted values.
+fn tag_end(tag: &str) -> usize {
+    let mut quoted = false;
+    for (idx, ch) in tag.char_indices() {
+        match ch {
+            '"' => quoted = !quoted,
+            '>' if !quoted => return idx,
+            _ => {}
+        }
+    }
+    tag.len()
+}
+
+/// Every element of `html` as its opening tag (from `<` up to, not including, `>`) and the index
+/// of its parent element. Comments and the content of `<script>` and `<style>` are skipped.
+fn elements(html: &str) -> Vec<Element<'_>> {
+    let mut out: Vec<Element<'_>> = Vec::new();
+    let mut open: Vec<(usize, &str)> = Vec::new();
+    let mut pos = 0_usize;
+    while let Some(offset) = html.get(pos..).and_then(|rest| rest.find('<')) {
+        let at = pos.saturating_add(offset);
+        let rest = html.get(at..).unwrap_or("");
+        if rest.starts_with("<!--") {
+            pos = rest
+                .find("-->")
+                .map_or(html.len(), |end| at.saturating_add(end).saturating_add(3));
+        } else if let Some(closing) = rest.strip_prefix("</") {
+            let name = element_name(closing);
+            if let Some(depth) = open
+                .iter()
+                .rposition(|(_, open_name)| open_name.eq_ignore_ascii_case(name))
+            {
+                open.truncate(depth);
+            }
+            pos = at.saturating_add(tag_end(rest)).saturating_add(1);
+        } else if rest
+            .get(1..)
+            .is_some_and(|tail| tail.starts_with(|c: char| c.is_ascii_alphabetic()))
+        {
+            let end = tag_end(rest);
+            let tag = rest.get(..end).unwrap_or(rest);
+            let name = element_name(rest.get(1..).unwrap_or(""));
+            let index = out.len();
+            out.push((tag, open.last().map(|(parent, _)| *parent)));
+            pos = at.saturating_add(end).saturating_add(1);
+            let lower = name.to_ascii_lowercase();
+            if RAW_TEXT_ELEMENTS.contains(&lower.as_str()) {
+                let closing = format!("</{lower}");
+                pos = html
+                    .get(pos..)
+                    .and_then(|body| body.find(&closing))
+                    .map_or(html.len(), |found| pos.saturating_add(found));
+            } else if !(tag.ends_with('/') || VOID_ELEMENTS.contains(&lower.as_str())) {
+                open.push((index, name));
+            }
+        } else {
+            pos = at.saturating_add(1);
+        }
+    }
+    out
+}
+
+/// Every element compound and every `parent > child` pair the theme names that no page renders,
+/// such as `article[data-v-content]` after Vocs moves the attribute to a `<main>`, or
+/// `a[data-v-active][target] > svg` after Vocs wraps the icon in a `<span>`.
+fn missing_elements(css: &str, pages: &[ParsedPage<'_>]) -> Vec<String> {
+    let (mut elements_left, mut pairs_left) = required_structure(css);
+    for page in pages {
+        if elements_left.is_empty() && pairs_left.is_empty() {
+            break;
+        }
+        let tree = &page.tree;
+        elements_left.retain(|compound| !tree.iter().any(|(open, _)| compound.matches(open)));
+        pairs_left.retain(|(parent, child)| {
+            !tree.iter().any(|(open, parent_idx)| {
+                child.matches(open)
+                    && parent_idx
+                        .and_then(|idx| tree.get(idx))
+                        .is_some_and(|(parent_open, _)| parent.matches(parent_open))
+            })
+        });
+    }
+    elements_left
+        .into_iter()
+        .map(|compound| {
+            format!(
+                "`{}` in the theme matches no element on any page (did Vocs move an attribute to another element?)",
+                compound.render()
+            )
+        })
+        .chain(pairs_left.into_iter().map(|(parent, child)| {
+            format!(
+                "`{} > {}` in the theme matches no element on any page (did Vocs wrap the child in another element?)",
+                parent.render(),
+                child.render()
+            )
+        }))
+        .collect()
+}
+
+/// Every `--vocs-*` token the theme sets that the Vocs stylesheets the pages link never read (for
+/// a [`LAZY_CSS_TOKENS`] entry: that no Vocs stylesheet reads): the mapping would silently stop
+/// applying after a Vocs rename. The theme asset itself never counts as a reader.
+fn unconsumed_vocs_tokens(css: &str, vocs_css: &VocsCss) -> Vec<String> {
+    let declared: BTreeSet<&str> = css
+        .match_indices("--vocs-")
+        .filter_map(|(idx, _)| {
+            let name = ident_at(css, idx);
+            let after = css.get(idx.saturating_add(name.len())..)?;
+            after.starts_with(':').then_some(name)
+        })
+        .collect();
+    declared
+        .into_iter()
+        .filter_map(|name| {
+            let lazy = LAZY_CSS_TOKENS.iter().find(|(token, _)| *token == name);
+            let readers = if lazy.is_some() {
+                &vocs_css.all
+            } else {
+                &vocs_css.linked
+            };
+            let read = [")", ","]
+                .iter()
+                .any(|end| readers.contains(&format!("var({name}{end}")));
+            (!read).then(|| match lazy {
+                Some((_, where_)) => format!(
+                    "`{name}` is set by the theme for {where_}, but no Vocs stylesheet reads it any more (renamed by Vocs?)"
+                ),
+                None => format!(
+                    "`{name}` is set by the theme but read by no Vocs stylesheet the pages link (renamed by Vocs?)"
+                ),
+            })
+        })
+        .collect()
+}
+
+/// The built theme asset's own checks.
+fn root_css_violations(css: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (needle, why) in [
+        (
+            "!important",
+            "Vocs rules are layered, so plain rules win without it",
+        ),
+        ("-gradient(", "the docs use no gradients"),
+        (
+            "@import",
+            "the generated palette must be inlined by the bundler",
+        ),
+        ("@layer", "the theme must stay unlayered"),
+    ] {
+        if css.contains(needle) {
+            violations.push(format!("contains `{needle}` ({why})"));
+        }
+    }
+    for token in ["--gl-glacier", "--gl-cta-bg"] {
+        if !css.contains(token) {
+            violations.push(format!(
+                "lacks `{token}`, so the generated Glacier Ledger palette was not inlined"
+            ));
+        }
+    }
+    violations
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fmt::Write as _;
+
+    use super::{
+        AUDITED_VOCS_IMPORTANT, AssetKind, BuiltPage, Bundle, Compound, CssStep, ParsedPage,
+        TagAttributes, VocsCss, asset_kind, attribute_names, bundle_violations, compounds,
+        css_steps, element_name, elements, fingerprint_diff, important_declarations,
+        is_override_document, jsx_leak, lightning_toggle_violations, markdown_twin_violations,
+        missing_elements, missing_hooks, page_violations, parse_compound, required_structure,
+        root_css_violations, root_stylesheet_hrefs, search_index_violations, selectors,
+        sheet_cascade_violations, shiki_replacement_violations, single_asset,
+        slot_wiring_violations, spec_prose_violations, stylesheet_hrefs, theme_asset_violations,
+        unconsumed_vocs_tokens, vocs_important_violations, vocs_version_violations,
+        without_css_comments,
+    };
+
+    /// The four Lightning CSS switches as Vocs 2.14.1 minifies them.
+    const VOCS_TOGGLES: &str = ":root{color:var(--vocs-text-color-primary);--lightningcss-light:initial;--lightningcss-dark: ;color-scheme:light dark}\
+        @media (prefers-color-scheme:dark){:root{--lightningcss-light: ;--lightningcss-dark:initial}}\
+        :root[data-vocs-theme=light]{--lightningcss-light:initial;--lightningcss-dark: ;color-scheme:light}\
+        :root[data-vocs-theme=dark]{--lightningcss-light: ;--lightningcss-dark:initial;color-scheme:dark}";
+
+    const HEAD: &str = "<head><link rel=\"preload\" href=\"/base/assets/_root-a1.css\" as=\"style\"/>\
+        <link rel=\"stylesheet\" href=\"/base/assets/index-b2.css\"/>\
+        <link rel=\"stylesheet\" href=\"/base/assets/_root-a1.css\"/></head>";
+
+    /// A search index with a guide section and a spec document, as Vocs 2.14.1 writes it.
+    const INDEX_OK: &str = "{\"documentCount\":2,\"documentIds\":{\"0\":\"/repo/apps/docs/docs/pages/guides/api-keys.mdx#a\",\"1\":\"openapi:/api/strategy#post_compile\"}}";
+
+    fn page(html: &str) -> BuiltPage {
+        BuiltPage {
+            rel: String::from("guides/x/index.html"),
+            html: html.to_owned(),
+        }
+    }
+
+    fn parse(pages: &[BuiltPage]) -> Vec<ParsedPage<'_>> {
+        pages.iter().map(ParsedPage::new).collect()
+    }
+
+    fn bundle() -> Bundle {
+        Bundle {
+            stylesheets: BTreeMap::new(),
+            client_hooks: BTreeSet::new(),
+            slots_js: String::from("children:\"View as Markdown\",className:\"hpm-outline-link\""),
+            search_indexes: vec![(String::from("search-index-1.json"), String::from(INDEX_OK))],
+        }
+    }
+
+    /// Minified CSS that declares exactly the audited important declarations.
+    fn audited_importants() -> String {
+        let mut css = String::new();
+        for (prelude, property) in AUDITED_VOCS_IMPORTANT
+            .iter()
+            .filter_map(|entry| entry.rsplit_once('{'))
+        {
+            let _ = write!(
+                css,
+                "{prelude}{{{}:0!important}}",
+                property.trim_end_matches('}')
+            );
+        }
+        css
+    }
+
+    /// Vocs CSS that the pages link, with Vocs 2.14.1's important declarations.
+    fn vocs(linked: &str) -> VocsCss {
+        let css = format!("{linked}{}", audited_importants());
+        VocsCss {
+            linked: css.clone(),
+            all: css,
+        }
+    }
+
+    #[test]
+    fn finds_root_stylesheet_hrefs_and_ignores_preload() {
+        let head = page(HEAD);
+        let hrefs = root_stylesheet_hrefs(&ParsedPage::new(&head));
+        assert_eq!(
+            hrefs.into_iter().collect::<Vec<_>>(),
+            ["/base/assets/_root-a1.css"],
+            "only the stylesheet link to the _root asset"
+        );
+        let mut assets = BTreeSet::new();
+        assert!(
+            page_violations(&ParsedPage::new(&page(HEAD)), &mut assets).is_empty(),
+            "a page with the link and nothing else passes"
+        );
+        assert_eq!(
+            assets.into_iter().collect::<Vec<_>>(),
+            ["assets/_root-a1.css"],
+            "the asset path under dist/public"
+        );
+        let mut assets = BTreeSet::new();
+        let bad = page("<head><style>a{}</style></head><div data-v-ask-ai-container=\"\"></div>");
+        assert_eq!(
+            page_violations(&ParsedPage::new(&bad), &mut assets).len(),
+            3,
+            "no link, an inline style and Ask AI are three violations"
+        );
+    }
+
+    #[test]
+    fn ask_ai_copy_for_ai_and_unreplaced_shiki_colours_are_reported() {
+        for (html, needle) in [
+            (
+                "<div data-v-ask-ai=\"\"><button>Ask AI</button></div>",
+                "Ask AI",
+            ),
+            (
+                "<button data-v-copy-for-ai=\"\">Copy page for AI</button>",
+                "Copy page for AI",
+            ),
+            (
+                "<span style=\"--shiki-light:#D73A49\">fn</span>",
+                "colorReplacements",
+            ),
+            (
+                "<span style=\"--shiki-light:#6a737d\"># note</span>",
+                "colorReplacements",
+            ),
+        ] {
+            let mut assets = BTreeSet::new();
+            let violations = page_violations(
+                &ParsedPage::new(&page(&format!("{HEAD}{html}"))),
+                &mut assets,
+            );
+            assert_eq!(violations.len(), 1, "`{html}`: {violations:?}");
+            assert!(
+                violations.first().is_some_and(|v| v.contains(needle)),
+                "`{html}` names {needle}: {violations:?}"
+            );
+        }
+        let mut assets = BTreeSet::new();
+        assert!(
+            page_violations(
+                &ParsedPage::new(&page(&format!(
+                    "{HEAD}<span style=\"--shiki-light:#b31d28\">fn</span>"
+                ))),
+                &mut assets
+            )
+            .is_empty(),
+            "a replaced colour passes"
+        );
+    }
+
+    #[test]
+    fn several_root_assets_are_reported() {
+        let one: BTreeSet<String> = [String::from("assets/_root-a.css")].into();
+        assert_eq!(
+            single_asset(&one),
+            Ok(Some("assets/_root-a.css")),
+            "one asset"
+        );
+        assert_eq!(single_asset(&BTreeSet::new()), Ok(None), "no asset");
+        let two: BTreeSet<String> = [
+            String::from("assets/_root-a.css"),
+            String::from("assets/_root-b.css"),
+        ]
+        .into();
+        let err = single_asset(&two).expect_err("two assets rejected");
+        assert!(err.contains("2 different `_root` stylesheets"), "{err}");
+    }
+
+    #[test]
+    fn collects_attribute_names_from_minified_css() {
+        let css = "[data-v-sidebar-curtain],[data-v-sidebar-footer-curtain]{ display: none }\
+            [data-v-sidebar-item][data-active]{font-weight:500}\
+            article[data-v-content]>h2[data-v]{padding-top:0}\
+            a[data-v-active][target=_blank]>svg{color:var(--vocs-text-color-muted)}\
+            article[data-v-content] :not(pre)>code[data-v]:not(div[data-v-content] *){white-space:nowrap}";
+        assert_eq!(
+            attribute_names(css).into_iter().collect::<Vec<_>>(),
+            [
+                "data-active",
+                "data-v",
+                "data-v-active",
+                "data-v-content",
+                "data-v-sidebar-curtain",
+                "data-v-sidebar-footer-curtain",
+                "data-v-sidebar-item",
+                "target",
+            ],
+            "every attribute once, data-v hooks or not"
+        );
+        let (elements, pairs) = required_structure(css);
+        assert_eq!(
+            elements.iter().map(Compound::render).collect::<Vec<_>>(),
+            [
+                "[data-v-sidebar-item][data-active]",
+                "a[data-v-active][target]",
+                "article[data-v-content]",
+                "code[data-v]",
+                "h2[data-v]",
+            ],
+            "top-level compounds with an element and an attribute, or two attributes"
+        );
+        assert_eq!(
+            pairs
+                .iter()
+                .map(|(parent, child)| format!("{} > {}", parent.render(), child.render()))
+                .collect::<Vec<_>>(),
+            [
+                "a[data-v-active][target] > svg",
+                "article[data-v-content] > h2[data-v]",
+            ],
+            "child combinators whose sides can be matched; `:not(pre) > code` cannot"
+        );
+        let (elements, pairs) = required_structure(
+            ":root[data-scheme=dark] .x[y] #z[w]{}@media (width<748px){p:not(div[data-v-content] *){}}",
+        );
+        assert!(
+            elements.is_empty() && pairs.is_empty(),
+            "pseudo-classes, classes, ids, lone attributes and negated compounds need nothing: {elements:?} {pairs:?}"
+        );
+    }
+
+    #[test]
+    fn selectors_split_into_compounds_and_combinators() {
+        assert_eq!(
+            selectors("@media (width<748px){a>b,c :is(d,e){}}f+g~h{}"),
+            ["a>b", "c :is(d,e)", "f+g~h"],
+            "rules inside at-rules count; at-rule preludes do not"
+        );
+        assert_eq!(
+            compounds("table[data-v]:has(td>code) td:not(:a,:b)>code+i~u"),
+            [
+                (' ', "table[data-v]:has(td>code)"),
+                (' ', "td:not(:a,:b)"),
+                ('>', "code"),
+                ('+', "i"),
+                ('~', "u"),
+            ],
+            "combinators inside pseudo-class arguments do not split"
+        );
+        let alt = parse_compound(":is(p,ul,ol)");
+        assert!(
+            alt.tag.is_none() && alt.any_of == ["p", "ul", "ol"],
+            "{alt:?}"
+        );
+        assert!(
+            parse_compound(":is(.x,p)").any_of.is_empty(),
+            "only bare element names"
+        );
+    }
+
+    #[test]
+    fn the_element_tree_follows_nesting_voids_and_raw_text() {
+        let html = "<!doctype html><html><head><meta charset=\"utf-8\"><script>if (a<b) x('</p>')</script></head>\
+            <body><!-- <p> --><a title=\"a > b\" data-v-active=\"false\"><svg><path d=\"M0\"/></svg></a><br><p>t</p></body></html>";
+        let tree = elements(html);
+        let names: Vec<(&str, Option<&str>)> = tree
+            .iter()
+            .map(|(open, parent)| {
+                (
+                    element_name(open.get(1..).unwrap_or("")),
+                    parent
+                        .and_then(|idx| tree.get(idx))
+                        .map(|(p, _)| element_name(p.get(1..).unwrap_or(""))),
+                )
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("html", None),
+                ("head", Some("html")),
+                ("meta", Some("head")),
+                ("script", Some("head")),
+                ("body", Some("html")),
+                ("a", Some("body")),
+                ("svg", Some("a")),
+                ("path", Some("svg")),
+                ("br", Some("body")),
+                ("p", Some("body")),
+            ],
+            "comments and script text are skipped, voids and `/>` do not nest"
+        );
+    }
+
+    #[test]
+    fn missing_hook_is_reported() {
+        let css = "[data-v-pagination] a{ padding: 0 }[data-v-content] p{max-width:68ch}";
+        let pages = [page("<article data-v-content=\"\"><p>x</p></article>")];
+        let missing = missing_hooks(css, &parse(&pages), &BTreeSet::new());
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert!(
+            missing
+                .first()
+                .is_some_and(|m| m.contains("[data-v-pagination]")),
+            "{missing:?}"
+        );
+        let sidebar = "[data-v-sidebar-item][data-active]{font-weight:500}";
+        let pages = [page(
+            "<a data-v-sidebar-item=\"\" aria-current=\"page\">x</a>",
+        )];
+        let missing = missing_hooks(sidebar, &parse(&pages), &BTreeSet::new());
+        assert!(
+            missing.len() == 1 && missing.first().is_some_and(|m| m.contains("[data-active]")),
+            "a moved active state is reported: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn client_only_hooks_must_be_rendered_by_a_chunk() {
+        let css = "[data-v-openapi-sample] [data-v-openapi-placeholder]{ opacity: 1 }";
+        let pages = [page("<div data-v-openapi-sample=\"true\"></div>")];
+        let missing = missing_hooks(css, &parse(&pages), &BTreeSet::new());
+        assert!(
+            missing.len() == 1 && missing.first().is_some_and(|m| m.contains("client-only")),
+            "{missing:?}"
+        );
+        let rendered: BTreeSet<&'static str> = ["data-v-openapi-placeholder"].into();
+        assert!(
+            missing_hooks(css, &parse(&pages), &rendered).is_empty(),
+            "a hook a chunk renders passes"
+        );
+    }
+
+    #[test]
+    fn compound_selectors_need_one_matching_element() {
+        let css = "article[data-v-content] p{max-width:68ch}a[data-v-active][target=_blank]>svg{color:currentColor}";
+        let ok = [page(
+            "<article data-v-content=\"true\"><a data-v-active=\"false\" target=\"_blank\">x<svg></svg></a></article>",
+        )];
+        assert!(
+            missing_elements(css, &parse(&ok)).is_empty(),
+            "both elements exist"
+        );
+        let moved = [page(
+            "<main data-v-content=\"true\"><a data-v-active=\"false\">x</a><a target=\"_blank\">y<svg></svg></a></main>",
+        )];
+        let missing = missing_elements(css, &parse(&moved));
+        assert_eq!(missing.len(), 3, "{missing:?}");
+        assert!(
+            missing
+                .iter()
+                .any(|m| m.contains("`article[data-v-content]`"))
+                && missing
+                    .iter()
+                    .any(|m| m.contains("`a[data-v-active][target]`")),
+            "the attributes must sit on one element of that name: {missing:?}"
+        );
+        let wrapped = [page(
+            "<article data-v-content=\"true\"><a data-v-active=\"false\" target=\"_blank\">x<span><svg></svg></span></a></article>",
+        )];
+        let missing = missing_elements(css, &parse(&wrapped));
+        assert!(
+            missing.len() == 1
+                && missing
+                    .first()
+                    .is_some_and(|m| m.contains("`a[data-v-active][target] > svg`")),
+            "a child wrapped in another element is reported: {missing:?}"
+        );
+        let sidebar = "[data-v-sidebar-item][data-active]{font-weight:500}";
+        let inner = [page(
+            "<a data-v-sidebar-item=\"true\"><span data-active=\"true\">x</span></a>",
+        )];
+        assert_eq!(
+            missing_elements(sidebar, &parse(&inner)).len(),
+            1,
+            "two attributes without an element name must sit on one element"
+        );
+        let prefix = [page("<articles data-v-content=\"true\"></articles>")];
+        assert_eq!(
+            missing_elements("article[data-v-content]{}", &parse(&prefix)).len(),
+            1,
+            "`<articles` is not `<article`"
+        );
+    }
+
+    #[test]
+    fn spec_prose_must_stay_in_content_divs() {
+        let ok = [page(
+            "<div data-v-openapi-prose=\"true\" data-v-content=\"true\"><p>a</p></div>\
+             <div data-v-openapi-property-description=\"true\" data-v-content=\"true\">b</div>",
+        )];
+        assert!(
+            spec_prose_violations(&parse(&ok)).is_empty(),
+            "the Vocs 2.14.1 shape passes"
+        );
+        let stripped = [page(
+            "<div data-v-openapi-prose=\"true\"><p>a</p></div>\
+             <section data-v-openapi-property-description=\"true\" data-v-content=\"true\">b</section>",
+        )];
+        let violations = spec_prose_violations(&parse(&stripped));
+        assert_eq!(violations.len(), 2, "{violations:?}");
+        assert!(
+            violations.iter().all(|v| v.contains("rule I1n")),
+            "{violations:?}"
+        );
+        let renamed = [page(
+            "<div data-v-openapi-text=\"true\" data-v-content=\"true\">a</div>",
+        )];
+        assert_eq!(
+            spec_prose_violations(&parse(&renamed)).len(),
+            2,
+            "both required containers are missing"
+        );
+    }
+
+    #[test]
+    fn vocs_css_must_read_every_token_the_theme_sets() {
+        // The theme reads `--vocs-text-color-link` itself; only Vocs' CSS counts as a reader.
+        let theme = ":root{--vocs-text-color-link:var(--gl-ink);--vocs-text-color-link-hover:var(--gl-ink-2);--vocs-leading-p:1.75}a{color:var(--vocs-text-color-link)}";
+        let linked =
+            "a{color:var(--vocs-text-color-link-hover)}p{line-height:var(--vocs-leading-p,1.5)}";
+        let unread = unconsumed_vocs_tokens(theme, &vocs(linked));
+        assert_eq!(unread.len(), 1, "{unread:?}");
+        assert!(
+            unread
+                .first()
+                .is_some_and(|m| m.contains("`--vocs-text-color-link`")),
+            "a longer token name does not count as a read: {unread:?}"
+        );
+    }
+
+    #[test]
+    fn tokens_count_as_read_only_by_the_stylesheets_pages_link() {
+        let theme = ":root{--vocs-leading-p:1.75;--vocs-text-color-link-hover:var(--gl-ink-2)}";
+        let lazy_only = VocsCss {
+            linked: String::from("a{color:var(--vocs-text-color-link)}"),
+            all: String::from(
+                "p{line-height:var(--vocs-leading-p)}.scalar a:hover{color:var(--vocs-text-color-link-hover)}",
+            ),
+        };
+        let unread = unconsumed_vocs_tokens(theme, &lazy_only);
+        assert!(
+            unread.len() == 1
+                && unread
+                    .first()
+                    .is_some_and(|m| m.contains("`--vocs-leading-p`") && m.contains("pages link")),
+            "a token only the lazy playground CSS reads is unread, unless it is allowlisted: {unread:?}"
+        );
+        let gone = VocsCss {
+            linked: String::from("p{line-height:var(--vocs-leading-p)}"),
+            all: String::from("p{line-height:var(--vocs-leading-p)}"),
+        };
+        let unread = unconsumed_vocs_tokens(theme, &gone);
+        assert!(
+            unread.len() == 1
+                && unread.first().is_some_and(
+                    |m| m.contains("`--vocs-text-color-link-hover`") && m.contains("Try")
+                ),
+            "an allowlisted token still needs one Vocs reader: {unread:?}"
+        );
+    }
+
+    #[test]
+    fn important_declarations_name_their_context_selector_and_property() {
+        let css = "/*! v */@layer base{@media (width<=748px){a,b{c:d!important;e:f}}}\
+            g{h:url(x;y)!IMPORTANT}.x\\!{i:j ! important}/* k{l:m!important} */";
+        assert_eq!(
+            important_declarations(css),
+            [".x\\!{i}", "@media (width<=748px) a,b{c}", "g{h}"],
+            "layers drop out; comments, escapes and url() semicolons do not split"
+        );
+        assert_eq!(
+            css_steps("a{--b:1}@layer x;"),
+            [
+                CssStep::Open("a"),
+                CssStep::Item("--b:1"),
+                CssStep::Close,
+                CssStep::Item("@layer x"),
+            ],
+            "a block, its declaration, and a top-level statement"
+        );
+        assert_eq!(
+            without_css_comments("a/* } */{content:'/* x */'}"),
+            "a {content:'/* x */'}",
+            "comments go, strings stay"
+        );
+    }
+
+    #[test]
+    fn vocs_important_declarations_are_compared_one_by_one() {
+        assert!(
+            vocs_important_violations(&audited_importants()).is_empty(),
+            "the audited declarations pass"
+        );
+        let swapped = format!(
+            "{}[data-v-content]>h2[data-v]{{border-top-width:1px!important}}",
+            audited_importants().replace(
+                ".twoslash-popup-docs li{margin-bottom:0!important}",
+                ".twoslash-popup-docs li{margin-bottom:0}"
+            )
+        );
+        let violations = vocs_important_violations(&swapped);
+        assert!(
+            violations.len() == 1
+                && violations.first().is_some_and(|v| {
+                    v.contains("added: [\"[data-v-content]>h2[data-v]{border-top-width}\"]")
+                        && v.contains("removed: [\".twoslash-popup-docs li{margin-bottom}\"]")
+                }),
+            "a swap that keeps the count is reported: {violations:?}"
+        );
+        let found = vec![String::from("a"), String::from("a"), String::from("c")];
+        assert_eq!(
+            fingerprint_diff(&found, &["a", "b"]),
+            (vec!["a", "c"], vec!["b"]),
+            "repeats count"
+        );
+    }
+
+    #[test]
+    fn vocs_stylesheets_the_pages_link_stay_layered() {
+        let layered = "/*! tailwindcss */@layer properties{@supports (x:y){*{--a:0}}}@layer theme,base;@layer vocs_base{a{color:red}}\
+            @property --tw-x{syntax:\"*\";inherits:false}@keyframes spin{to{transform:rotate(360deg)}}";
+        assert!(
+            sheet_cascade_violations("index-a.css", layered).is_empty(),
+            "layers, layer statements, registered properties, keyframes and a leading comment pass"
+        );
+        let unlayered = format!(
+            "{layered}[data-v-sidebar-item][data-active]{{background-color:var(--x)}}@media (width>1px){{p{{margin:0}}}}"
+        );
+        let violations = sheet_cascade_violations("index-a.css", &unlayered);
+        assert!(
+            violations.len() == 2
+                && violations
+                    .iter()
+                    .all(|v| v.starts_with("assets/index-a.css: top-level")),
+            "an unlayered rule and an unlayered at-rule: {violations:?}"
+        );
+        let icons = "[data-v-code-group-tab][data-title=\"a b, c.hcl\"]::before,\n\
+            [data-v-code-title][data-title=\"a b, c.hcl\"]::before {\n  content: '';\n  background: url(\"data:image/svg+xml,%3Csvg%3E\") no-repeat;\n}";
+        assert!(
+            sheet_cascade_violations("vocs-group-icons-1.css", icons).is_empty(),
+            "the code-title icons pass"
+        );
+        let reaching = format!("{icons}[data-v-code-title] ~ p{{color:red}}h2[data-v]{{margin:0}}");
+        assert_eq!(
+            sheet_cascade_violations("vocs-group-icons-1.css", &reaching).len(),
+            2,
+            "a combinator past the title and an unrelated element are reported"
+        );
+    }
+
+    #[test]
+    fn the_installed_vocs_must_be_the_audited_release() {
+        assert!(
+            vocs_version_violations("{\"name\":\"vocs\",\"version\":\"2.14.1\"}").is_empty(),
+            "the audited release passes"
+        );
+        let newer = vocs_version_violations("{\"version\":\"2.15.0\"}");
+        assert!(
+            newer.len() == 1
+                && newer.first().is_some_and(|v| {
+                    v.contains("2.15.0")
+                        && v.contains("AUDITED_VOCS_VERSION")
+                        && v.contains("pager")
+                }),
+            "{newer:?}"
+        );
+        assert_eq!(
+            vocs_version_violations("not json").len(),
+            1,
+            "an unreadable package fails closed"
+        );
+    }
+
+    #[test]
+    fn shiki_replacements_must_show_on_some_page() {
+        let replaced = [
+            page("<span style=\"--shiki-light:#B31D28;--shiki-dark:#F47067\">fn</span>"),
+            page(
+                "<span style=\"--shiki-light:var(--gl-ink-3);--shiki-dark:var(--gl-ink-3)\"># x</span>",
+            ),
+        ];
+        assert!(
+            shiki_replacement_violations(&parse(&replaced)).is_empty(),
+            "each replacement shows on some page"
+        );
+        let drifted = [page(
+            "<span style=\"--shiki-light:#cf222e;--shiki-dark:#636e7b\">fn</span><span style=\"--shiki-light:#6e7781\"># x</span>",
+        )];
+        let violations = shiki_replacement_violations(&parse(&drifted));
+        assert_eq!(
+            violations.len(),
+            3,
+            "new theme colours no longer match the replacement keys: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn asset_kinds_keep_the_theme_out_of_vocs_css() {
+        for (name, kind) in [
+            ("_root-x.css", AssetKind::Other),
+            ("index-x.css", AssetKind::VocsStylesheet),
+            ("playground-modal-x.css", AssetKind::VocsStylesheet),
+            ("vocs-group-icons-x.CSS", AssetKind::VocsStylesheet),
+            ("x.js", AssetKind::Script),
+            ("_slots-x.js", AssetKind::Script),
+            ("search-index-x.json", AssetKind::SearchIndex),
+            ("other.json", AssetKind::Other),
+            ("font.woff2", AssetKind::Other),
+        ] {
+            assert!(asset_kind(name) == kind, "`{name}`");
+        }
+        let mut bundle = bundle();
+        for name in ["index-b2.css", "playground-modal-c3.css"] {
+            bundle
+                .stylesheets
+                .insert(String::from(name), format!("/*{name}*/"));
+        }
+        let head = page(HEAD);
+        let linked: BTreeSet<String> = stylesheet_hrefs(&ParsedPage::new(&head))
+            .into_iter()
+            .filter_map(|href| href.rsplit_once("assets/").map(|(_, name)| name.to_owned()))
+            .collect();
+        let css = VocsCss::new(&bundle, &linked);
+        assert!(
+            css.linked.contains("index-b2") && !css.linked.contains("playground"),
+            "only linked stylesheets: {}",
+            css.linked
+        );
+        assert!(css.all.contains("playground"), "{}", css.all);
+    }
+
+    #[test]
+    fn theme_asset_needs_vocs_link_hook_and_md_breakpoint() {
+        let css = ":root{--gl-glacier:x;--gl-cta-bg:var(--gl-glacier)}.hpm-outline-link{color:x}";
+        let pages = [page("<p>x</p>")];
+        assert!(
+            theme_asset_violations(
+                "assets/_root-a.css",
+                css,
+                &parse(&pages),
+                &bundle(),
+                &vocs("[data-v-link]{}@media not all and (width>=748px){}")
+            )
+            .is_empty(),
+            "both needles present"
+        );
+        let violations = theme_asset_violations(
+            "assets/_root-a.css",
+            css,
+            &parse(&pages),
+            &bundle(),
+            &vocs(""),
+        );
+        assert!(
+            violations.len() == 1 && violations.iter().any(|v| v.contains("`[data-v-link]`")),
+            "{violations:?}"
+        );
+        // Vocs' own important declarations name the breakpoint too, so moving it changes them.
+        let moved = vocs("[data-v-link]{}")
+            .linked
+            .replace("(width>=748px)", "(width>=768px)");
+        let violations = theme_asset_violations(
+            "assets/_root-a.css",
+            css,
+            &parse(&pages),
+            &bundle(),
+            &VocsCss {
+                linked: moved.clone(),
+                all: moved,
+            },
+        );
+        assert!(
+            violations.len() == 2
+                && violations.iter().any(|v| v.contains("`(width>=748px)`"))
+                && violations
+                    .iter()
+                    .any(|v| v.contains("important declarations")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn bundle_needs_the_slot_and_a_search_index_without_override_pages() {
+        assert!(
+            bundle_violations(&bundle()).is_empty(),
+            "a sound bundle passes"
+        );
+        let mut broken = bundle();
+        broken.slots_js = String::from("children:\"View as Markdown\",className:\"x\"");
+        broken.search_indexes = vec![(
+            String::from("search-index-1.json"),
+            String::from(
+                "{\"documentIds\":{\"0\":\"/repo/apps/docs/docs/pages/api/strategy.mdx#x\"}}",
+            ),
+        )];
+        let violations = bundle_violations(&broken);
+        assert_eq!(violations.len(), 2, "{violations:?}");
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("OutlineFooter") && v.contains("hpm-outline-link"))
+                && violations.iter().any(|v| v.contains("searchPriority: 0")),
+            "a renamed link class and an indexed override page: {violations:?}"
+        );
+        broken.slots_js.clear();
+        assert_eq!(
+            bundle_violations(&broken).len(),
+            3,
+            "no slot chunk: its text and its class are both missing"
+        );
+        let mut none = bundle();
+        none.search_indexes.clear();
+        assert_eq!(bundle_violations(&none).len(), 1, "no search index");
+    }
+
+    #[test]
+    fn markup_quoted_in_text_or_the_script_payload_is_not_an_element() {
+        let quoted = page(&format!(
+            "{HEAD}<p>Write <code>&lt;style&gt;</code> and data-v-copy-for-ai=\"\" in prose.</p>\
+             <script>self.__FLIGHT__.push(\"<style>a{{}}</style><div data-v-copy-for-ai=\\\"\\\" data-v-ask-ai-container=\\\"\\\">\")</script>"
+        ));
+        let mut assets = BTreeSet::new();
+        assert!(
+            page_violations(&ParsedPage::new(&quoted), &mut assets).is_empty(),
+            "only real elements count"
+        );
+        let css = "[data-v-pagination] a{ padding: 0 }";
+        let sample = [page(
+            "<pre><code>&lt;nav data-v-pagination=\"\"&gt;</code></pre><script>\" data-v-pagination=\"</script>",
+        )];
+        assert_eq!(
+            missing_hooks(css, &parse(&sample), &BTreeSet::new()).len(),
+            1,
+            "a hook named only in a code sample or the payload is missing"
+        );
+        let attrs: Vec<(&str, Option<&str>)> =
+            TagAttributes::new("<a href=\"/x y\" data-v rel='noopener' target=_blank/").collect();
+        assert_eq!(
+            attrs,
+            [
+                ("href", Some("/x y")),
+                ("data-v", None),
+                ("rel", Some("noopener")),
+                ("target", Some("_blank/")),
+            ],
+            "quoted, bare and unquoted attributes"
+        );
+    }
+
+    #[test]
+    fn override_pages_stay_out_of_search_whatever_the_id_form() {
+        for (id, override_page) in [
+            ("/repo/apps/docs/docs/pages/api/strategy.mdx#strategy", true),
+            ("api/strategy.mdx#strategy", true),
+            ("/api/index.mdx", true),
+            ("/api#intro", true),
+            ("openapi:/api/strategy#post_compile", false),
+            ("/repo/api/hpm/apps/docs/docs/pages/guides/cli.mdx#x", false),
+            ("guides/api-keys.mdx#x", false),
+            ("apis/x.mdx", false),
+        ] {
+            assert_eq!(is_override_document(id), override_page, "`{id}`");
+        }
+        assert!(
+            search_index_violations("s.json", INDEX_OK).is_empty(),
+            "guides and spec documents pass"
+        );
+        let relative = "{\"documentIds\":{\"0\":\"api/strategy.mdx#strategy\"}}";
+        assert_eq!(
+            search_index_violations("s.json", relative).len(),
+            1,
+            "a relative id of an override page is reported"
+        );
+        assert_eq!(
+            search_index_violations("s.json", "{}").len(),
+            1,
+            "an index without document ids fails closed"
+        );
+    }
+
+    #[test]
+    fn markdown_twins_carry_no_jsx() {
+        assert_eq!(
+            jsx_leak(
+                "assets/md/x.md",
+                "| `units` | `<AssetId>` |\n<FILE> and <b>bold</b>"
+            ),
+            None,
+            "angle brackets in text and plain HTML pass"
+        );
+        assert!(
+            jsx_leak(
+                "llms-full.txt",
+                "<div className=\"hpm-address-table\">\n  | a |"
+            )
+            .is_some_and(|v| v.contains("llms-full.txt") && v.contains("RustdocLink.tsx")),
+            "a component without a Markdown renderer is reported"
+        );
+    }
+
+    #[test]
+    fn markdown_twin_links_follow_the_slot_naming() {
+        let twin = |rel: &str, href: &str| BuiltPage {
+            rel: String::from(rel),
+            html: format!(
+                "<head><link rel=\"alternate\" type=\"text/markdown\" href=\"{href}\"/></head>"
+            ),
+        };
+        let ok = [
+            twin("index.html", "/base/index.md"),
+            twin("guides/cli/index.html", "/base/guides/cli.md"),
+            BuiltPage {
+                rel: String::from("404.html"),
+                html: String::from("<p>x</p>"),
+            },
+            BuiltPage {
+                rel: String::from("_root.d/index.html"),
+                html: String::from("<p>x</p>"),
+            },
+        ];
+        assert!(
+            markdown_twin_violations(&parse(&ok)).is_empty(),
+            "route.md, index.md and pages without a source pass"
+        );
+        let drifted = [
+            twin("guides/cli/index.html", "/base/guides/cli/index.md"),
+            BuiltPage {
+                rel: String::from("api/index.html"),
+                html: String::from("<head></head>"),
+            },
+        ];
+        let violations = markdown_twin_violations(&parse(&drifted));
+        assert!(
+            violations.len() == 2
+                && violations
+                    .iter()
+                    .all(|v| v.contains("markdownHref") && v.contains("View as Markdown")),
+            "a renamed twin and a missing link: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn slot_wiring_must_survive_in_the_vocs_package() {
+        let wired = |rel: &str| -> Result<String, String> {
+            Ok(match rel {
+                "dist/internal/vite-plugins.js" => {
+                    String::from("export const OutlineFooter = Slots.OutlineFooter ?? undefined")
+                }
+                "dist/react/Layout.client.js" => {
+                    String::from("_jsx(Outline.Outline, { footer: OutlineFooter })")
+                }
+                _ => String::from("Footer && _jsx(\"div\", { \"data-v-outline-footer\": true })"),
+            })
+        };
+        assert!(
+            slot_wiring_violations(wired).is_empty(),
+            "the Vocs 2.14.1 wiring passes"
+        );
+        let renamed = |rel: &str| -> Result<String, String> {
+            wired(rel).map(|text| text.replace("Slots.OutlineFooter", "Slots.OutlineAside"))
+        };
+        let violations = slot_wiring_violations(renamed);
+        assert!(
+            violations.len() == 1
+                && violations.first().is_some_and(
+                    |v| v.contains("vite-plugins.js") && v.contains("View as Markdown")
+                ),
+            "a renamed slot export is reported: {violations:?}"
+        );
+        let missing = |_: &str| -> Result<String, String> { Err(String::from("no such file")) };
+        assert_eq!(
+            slot_wiring_violations(missing).len(),
+            3,
+            "an uninstalled package is reported per file"
+        );
+    }
+
+    #[test]
+    fn light_dark_tokens_need_vocs_lightning_toggles() {
+        let theme = ":root{--gl-ink:var(--lightningcss-light,oklch(19% .016 262))var(--lightningcss-dark,oklch(96.2% .01 84))}";
+        assert!(
+            lightning_toggle_violations(theme, VOCS_TOGGLES).is_empty(),
+            "the Vocs 2.14.1 switches pass"
+        );
+        let renamed = VOCS_TOGGLES.replace("lightningcss-", "lcss-");
+        let violations = lightning_toggle_violations(theme, &renamed);
+        assert_eq!(violations.len(), 4, "{violations:?}");
+        let no_media =
+            VOCS_TOGGLES.replace("(prefers-color-scheme:dark)", "(prefers-contrast:more)");
+        let violations = lightning_toggle_violations(theme, &no_media);
+        assert!(
+            violations.len() == 1
+                && violations
+                    .first()
+                    .is_some_and(|v| v.contains("System theme")),
+            "each scheme choice is checked on its own: {violations:?}"
+        );
+        assert!(
+            lightning_toggle_violations(":root{--gl-ink:light-dark(#000,#fff)}", "").is_empty(),
+            "native light-dark() needs no switch"
+        );
+    }
+
+    #[test]
+    fn theme_asset_must_style_the_outline_link() {
+        let linked =
+            format!("[data-v-link]{{}}@media not all and (width>=748px){{}}{VOCS_TOGGLES}");
+        let violations = theme_asset_violations(
+            "assets/_root-a.css",
+            ":root{--gl-glacier:x;--gl-cta-bg:var(--gl-glacier)}.hpm-outline-links{color:x}",
+            &parse(&[page("<p>x</p>")]),
+            &bundle(),
+            &vocs(&linked),
+        );
+        assert!(
+            violations.len() == 1
+                && violations
+                    .first()
+                    .is_some_and(|v| v.contains("`.hpm-outline-link` rule")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn root_css_violations_flag_important_gradient_import_and_layer() {
+        let ok = ":root{--gl-glacier:red;--gl-cta-bg:var(--gl-glacier)}";
+        assert!(root_css_violations(ok).is_empty(), "a clean asset passes");
+        for bad in [
+            "a{color:red!important}",
+            "a{background:linear-gradient(red,blue)}",
+            "@import 'x.css';",
+            "@layer x{a{color:red}}",
+        ] {
+            assert_eq!(
+                root_css_violations(&format!("{ok}{bad}")).len(),
+                1,
+                "`{bad}` is one violation"
+            );
+        }
+        assert_eq!(
+            root_css_violations("a{color:red}").len(),
+            2,
+            "a missing palette is reported for both tokens"
+        );
+    }
+}

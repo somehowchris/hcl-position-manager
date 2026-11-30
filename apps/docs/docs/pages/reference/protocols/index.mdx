@@ -1,6 +1,7 @@
 ---
 title: Protocol Modules
 description: Built-in HCL protocol modules, the protocols each one declares, and how the modules depend on each other.
+showAskAi: false
 ---
 
 import { StaticAssetLink } from '../../../../src/components/RustdocLink'
@@ -31,31 +32,31 @@ Archetypes are reusable templates that other modules build on.
 
 ## Protocols
 
-Each of these modules defines one concrete protocol. A module's `source` is `protocols/<module>/protocol.hcl`.
+Each of these modules defines one concrete protocol. A module's `source` is `protocols/<module>/protocol.hcl`. Each module declares the protocol with its own ID, except that `aerodrome_cl` declares `aerodrome_slipstream`, `velodrome_cl` declares `velodrome_slipstream`, `moonwell` declares `moonwell_core` and `curve_ng` declares `curve_stableswap_ng`.
 
-| Protocol | Module | Builds on |
-| :--- | :--- | :--- |
-| `weth` | `weth` | archetype_erc20_wrap |
-| `aerodrome_v2` | `aerodrome_v2` | archetype_solidly_dex, weth |
-| `aerodrome_slipstream` | `aerodrome_cl` | archetype_clmm_dex, weth |
-| `velodrome_v2` | `velodrome_v2` | archetype_solidly_dex |
-| `velodrome_slipstream` | `velodrome_cl` | archetype_clmm_dex |
-| `aave_v2` | `aave_v2` | archetype_lending_aave, weth |
-| `aave_v3` | `aave_v3` | archetype_lending_aave, weth |
-| `aave_v4` | `aave_v4` | archetype_lending_aave, weth |
-| `moonwell_core` | `moonwell` | archetype_erc4626_vault, archetype_lending_compound, weth |
-| `beefy_v7` | `beefy_v7` | archetype_erc4626_vault, weth |
-| `beefy_clm` | `beefy_clm` | aerodrome_cl, archetype_clm_wrapper, weth |
-| `pendle_v4` | `pendle_v4` | archetype_yield_pt_yt, beefy_clm, weth |
-| `spectra_v2` | `spectra_v2` | archetype_erc4626_vault, archetype_yield_pt_yt |
-| `makina` | `makina` | archetype_makina_machine, weth |
-| `uniswap_v2` | `uniswap_v2` | archetype_solidly_dex, weth |
-| `uniswap_v3` | `uniswap_v3` | archetype_clmm_dex, weth |
-| `uniswap_v4` | `uniswap_v4` | archetype_uniswap_v4, weth |
-| `curve_stableswap_ng` | `curve_ng` | archetype_stableswap_dex |
-| `balancer_v3` | `balancer_v3` | archetype_weighted_dex |
-| `morpho_blue` | `morpho_blue` | archetype_erc4626_vault, archetype_lending_aave |
-| `lido` | `lido` | archetype_liquid_staking, weth |
+| Module | Builds on |
+| :--- | :--- |
+| `weth` | archetype_erc20_wrap |
+| `aerodrome_v2` | archetype_solidly_dex, weth |
+| `aerodrome_cl` | archetype_clmm_dex, weth |
+| `velodrome_v2` | archetype_solidly_dex |
+| `velodrome_cl` | archetype_clmm_dex |
+| `aave_v2` | archetype_lending_aave, weth |
+| `aave_v3` | archetype_lending_aave, weth |
+| `aave_v4` | archetype_lending_aave, weth |
+| `moonwell` | archetype_erc4626_vault, archetype_lending_compound, weth |
+| `beefy_v7` | archetype_erc4626_vault, weth |
+| `beefy_clm` | aerodrome_cl, archetype_clm_wrapper, weth |
+| `pendle_v4` | archetype_yield_pt_yt, beefy_clm, weth |
+| `spectra_v2` | archetype_erc4626_vault, archetype_yield_pt_yt |
+| `makina` | archetype_makina_machine, weth |
+| `uniswap_v2` | archetype_solidly_dex, weth |
+| `uniswap_v3` | archetype_clmm_dex, weth |
+| `uniswap_v4` | archetype_uniswap_v4, weth |
+| `curve_ng` | archetype_stableswap_dex |
+| `balancer_v3` | archetype_weighted_dex |
+| `morpho_blue` | archetype_erc4626_vault, archetype_lending_aave |
+| `lido` | archetype_liquid_staking, weth |
 
 ## Catalog
 

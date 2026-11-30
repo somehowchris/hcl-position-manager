@@ -1,8 +1,9 @@
 //! Zero-drift 3-stage documentation automation (`cargo xtask docs <generate|check|check-hcl|assemble>`).
 //!
 //! - Stage 1 (`generate` / `check`): emits deterministic reference MDX, `sidebar-generated.ts`,
-//!   offline golden CLI snapshots, cycle-bounded `openapi.vocs.json`, `/data/*.json`, and
-//!   `/schemas/*.json` directly from live Rust crates and manifests.
+//!   offline golden CLI snapshots, cycle-bounded `openapi.vocs.json`, `/data/*.json`,
+//!   `/schemas/*.json`, the Glacier Ledger palette CSS, rustdoc bar colours, and `OpenAPI`
+//!   override pages directly from live Rust crates and manifests.
 //! - Stage 2 (external): `npm --prefix apps/docs run build && npm --prefix apps/docs run audit-md`.
 //! - Stage 3 (`assemble`): builds clean staged stable `rustdoc`, mounts `/rustdoc/` + static
 //!   `/rustdoc/index.html`, mirrors `assets/md/**/*.md` -> root `*.md` (asserting 0 collisions),
@@ -12,10 +13,12 @@
 mod assemble;
 mod check;
 mod cli;
+mod contract;
 mod crates;
 mod hcl;
 mod openapi;
 mod protocols;
+mod theme;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -44,11 +47,33 @@ pub(crate) fn run(workspace_root: &Path, args: &[String]) -> Result<String, Stri
         "generate" => run_generate(workspace_root),
         "check" => check::run(workspace_root),
         "check-hcl" => check::run_check_hcl_only(workspace_root),
-        "assemble" => assemble::run(workspace_root, rest),
+        "assemble" => assemble::run(workspace_root, rest, &crate::heldout::HELD_OUT),
         other => Err(format!(
             "unknown `xtask docs` subcommand '{other}'; expected generate, check, check-hcl, or assemble"
         )),
     }
+}
+
+/// Whether Vocs' search index includes a page.
+#[derive(Clone, Copy)]
+enum SearchIndexing {
+    Indexed,
+    Unindexed,
+}
+
+/// Frontmatter for a generated page. Ask AI is off on every page: Vocs has no global switch.
+/// `Unindexed` adds `searchPriority: 0`, which makes Vocs skip the page in its search index.
+fn page_frontmatter(title: &str, description: Option<&str>, search: SearchIndexing) -> String {
+    let mut out = format!("---\ntitle: {title}\n");
+    if let Some(description) = description {
+        let _ = writeln!(out, "description: {description}");
+    }
+    out.push_str("showAskAi: false\n");
+    if matches!(search, SearchIndexing::Unindexed) {
+        out.push_str("searchPriority: 0\n");
+    }
+    out.push_str("---\n\n");
+    out
 }
 
 /// Inserts a generated file and fails loudly if two generators collide on the same output path.
@@ -74,6 +99,7 @@ pub(super) fn collect_generated_files(workspace_root: &Path) -> Result<Generated
     let cli_entries = cli::generate(workspace_root, &mut files)?;
     hcl::generate(&mut files)?;
     protocols::generate(workspace_root, &mut files)?;
+    theme::generate(workspace_root, &mut files)?;
     let crate_entries = crates::generate(workspace_root, &mut files)?;
     openapi::generate(workspace_root, &mut files)?;
 
@@ -241,4 +267,28 @@ pub(super) fn mdx_escape_cell(raw: &str) -> String {
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     hex::encode(digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SearchIndexing, page_frontmatter};
+
+    #[test]
+    fn page_frontmatter_turns_off_ask_ai() {
+        assert_eq!(
+            page_frontmatter("T", None, SearchIndexing::Indexed),
+            "---\ntitle: T\nshowAskAi: false\n---\n\n",
+            "title only"
+        );
+        assert_eq!(
+            page_frontmatter("T", Some("D"), SearchIndexing::Indexed),
+            "---\ntitle: T\ndescription: D\nshowAskAi: false\n---\n\n",
+            "title and description"
+        );
+        assert_eq!(
+            page_frontmatter("T", None, SearchIndexing::Unindexed),
+            "---\ntitle: T\nshowAskAi: false\nsearchPriority: 0\n---\n\n",
+            "kept out of search"
+        );
+    }
 }
