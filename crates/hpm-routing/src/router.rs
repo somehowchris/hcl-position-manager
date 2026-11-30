@@ -104,7 +104,7 @@ impl<C: SolveClock> ConvexRouter<C> {
             .map_err(|_| RoutingError::InvalidSnapshot("unsupported snapshot chain_id"))?;
 
         // === Stage 0: Internal Portfolio CoW Netting ===
-        let cow = run_cow_netting(snapshot, &request.demands)?;
+        let cow = run_cow_netting(snapshot, &request.demands, request.netting)?;
         let cow_pairs = u32::try_from(cow.records.len()).unwrap_or(u32::MAX);
 
         // Fast exit: 100% of opposing demands settled internally at zero AMM fee!
@@ -114,8 +114,12 @@ impl<C: SolveClock> ConvexRouter<C> {
 
         // === Stage 1: Roaring Bitmap Eligible Pool Intersection (< 5 µs) ===
         let s1_t0 = gate.now_us();
-        let eligible =
-            filter_eligible_pools(snapshot, request.exclude_protocols, request.filter_flags);
+        let eligible = filter_eligible_pools(
+            snapshot,
+            request.exclude_protocols,
+            request.filter_flags,
+            request.allowed_pools.as_ref(),
+        );
         let bitmap_us = gate.elapsed_us(s1_t0);
         let ctx = SolveCtx {
             gate: &gate,
@@ -293,6 +297,7 @@ impl<C: SolveClock> ConvexRouter<C> {
                 trade.token_in_id,
                 trade.token_out_id,
                 request.max_hops,
+                request.path_families(),
                 scratch,
             )?;
             stage1_us = stage1_us.saturating_add(gate.elapsed_us(s1_t0));
@@ -597,6 +602,7 @@ fn search_trade<C: SolveClock>(
         trade.token_in_id,
         trade.token_out_id,
         request.max_hops,
+        request.path_families(),
         scratch,
     )?;
     let stage1_us = gate.elapsed_us(s1_t0);
