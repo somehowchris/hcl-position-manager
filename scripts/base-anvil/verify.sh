@@ -8,17 +8,19 @@
 #
 # Read-only towards mainnet. Uses no impersonation and no balance cheats.
 #
-# usage: verify.sh [conformance|reads|e2e|replay ...]     (no argument runs all four)
+# usage: verify.sh [conformance|reads|e2e|replay ...]     (no argument runs the first three, and replay
+#        too when BASE_LOGS_RPC_URL is set)
 # env:   BASE_ANVIL_BIN_DIR  directory with the pinned anvil/cast/forge (default: install.sh target)
 #        BASE_RPC_URL        Base RPC serving state for recent blocks (default https://mainnet.base.org)
-#        BASE_LOGS_RPC_URL   Base RPC for log queries (default https://base-rpc.publicnode.com)
+#        BASE_LOGS_RPC_URL   log-capable archive Base RPC for replay's 1,500-block eth_getLogs scan; no
+#                            default (mainnet.base.org refuses the scan), so replay refuses to run without it
 #        REPLAY_SAMPLE       how many router-style transactions to replay (default 40)
 # Public endpoints rate-limit and differ in what they serve. Point both at your own RPC if you can.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 BIN=${BASE_ANVIL_BIN_DIR:-${BASE_ANVIL_HOME:-$HOME/.local/share/hpm/base-anvil}/v1.5.1}
 RPC=${BASE_RPC_URL:-https://mainnet.base.org}
-LOGS_RPC=${BASE_LOGS_RPC_URL:-https://base-rpc.publicnode.com}
+LOGS_RPC=${BASE_LOGS_RPC_URL:-}
 SAMPLE=${REPLAY_SAMPLE:-40}
 BASE_STD_TAG=v2.0.0-Denim
 BASE_STD_COMMIT=a2954a8d576fd1ccfc8dceed8801c555280662f8
@@ -26,7 +28,11 @@ BASE_STD_COMMIT=a2954a8d576fd1ccfc8dceed8801c555280662f8
 WORK=$(mktemp -d); NODE_PID=""
 cleanup() { [ -n "$NODE_PID" ] && kill "$NODE_PID" 2>/dev/null || true; rm -rf "$WORK"; }
 trap cleanup EXIT
-STEPS=("$@"); [ ${#STEPS[@]} -eq 0 ] && STEPS=(conformance reads e2e replay)
+STEPS=("$@")
+if [ ${#STEPS[@]} -eq 0 ]; then
+  STEPS=(conformance reads e2e)
+  if [ -n "$LOGS_RPC" ]; then STEPS+=(replay); else echo "replay not run: BASE_LOGS_RPC_URL is unset (it needs a log-capable archive RPC)"; echo; fi
+fi
 FAILED=0
 
 conformance() {
@@ -75,6 +81,7 @@ e2e() {
 
 replay() {
   echo "== 4. replay of real mainnet transactions"
+  [ -n "$LOGS_RPC" ] || { echo "   BASE_LOGS_RPC_URL is unset: replay needs a log-capable archive RPC for its 1,500-block eth_getLogs scan; refusing to run" >&2; return 1; }
   python3 -I "$HERE/collect_b20_txs.py" --rpc "$LOGS_RPC,$RPC" --out "$WORK/txs.json" --blocks 1500 | sed 's/^/   /'
   [ -s "$WORK/txs.json" ] || { echo "   could not list transactions (endpoint limits?)" >&2; return 1; }
   python3 -I "$HERE/replay_diff.py" --cast "$BIN/cast" --rpc "$RPC" --meta-rpc "$LOGS_RPC,$RPC" --txs "$WORK/txs.json" \
