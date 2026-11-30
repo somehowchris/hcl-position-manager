@@ -13,7 +13,8 @@
 //!
 //! Environment: `HPM_BASE_FORK_URL` (archive-capable; default `https://mainnet.base.org`, never
 //! publicnode) and the pinned `base-anvil` build from `scripts/base-anvil/install.sh`
-//! (`BASE_ANVIL_BIN_DIR`, else `${BASE_ANVIL_HOME:-$HOME/.local/share/hpm/base-anvil}/v1.5.1`).
+//! (`BASE_ANVIL_BIN_DIR`, else `${BASE_ANVIL_HOME:-$HOME/.local/share/hpm/base-anvil}/<VERSION>`,
+//! with `VERSION` read from that script at run time).
 
 #![expect(
     clippy::expect_used,
@@ -22,7 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -46,6 +47,7 @@ use hpm_sim::{
     BaseL1FeeConfig, ChainSimulator, ErpcForkDb, PostConditionEnforcement, RegistryEnforcement,
     SimBackendDb, SimulationBlockMode, SimulationRequest, Simulator,
 };
+use serde::Deserialize;
 use url::Url;
 
 /// The Base block every pin of the design was read at (design Appendix A).
@@ -58,7 +60,8 @@ const YNVDAC_REDEEMER: Address = address!("0x4026E6fBaB698F338046ef86007aE5936aD
 const NVDAC: Address = address!("0xb20000000000000000000078ee7ce2fE4908108C");
 
 const DEFAULT_BASE_FORK_URL: &str = "https://mainnet.base.org";
-const BASE_ANVIL_VERSION: &str = "v1.5.1";
+/// The script that installs base-anvil; its `VERSION=` line names the build to launch.
+const BASE_ANVIL_INSTALL_SCRIPT: &str = "scripts/base-anvil/install.sh";
 const NODE_STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 const READ_GAS_LIMIT: u64 = 1_000_000;
 const MAX_CALL_FRAMES: usize = 32;
@@ -70,14 +73,16 @@ sol! {
 }
 
 /// One B20 view read compared across the three executors.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct Read {
     label: &'static str,
     calldata: Bytes,
 }
 
-fn reads() -> Vec<Read> {
-    vec![
+/// The reads, in the order the in-process bundle sends them: `balanceOf(machine)`,
+/// `balanceOf(redeemer)`, `totalSupply()`, `decimals()`.
+fn reads() -> [Read; 4] {
+    [
         Read {
             label: "balanceOf(machine)",
             calldata: balanceOfCall {
@@ -113,6 +118,25 @@ fn read_caller() -> Address {
 
 // ------------------------------------------------------------------ local base-anvil fork node
 
+/// The base-anvil release the install script pins (its one `VERSION=` line), read at run time so
+/// a re-pin of the script never leaves this proof launching an older build.
+fn base_anvil_version() -> String {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(BASE_ANVIL_INSTALL_SCRIPT);
+    let text = std::fs::read_to_string(&script).expect("read scripts/base-anvil/install.sh");
+    let mut versions = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("VERSION="))
+        .filter_map(|value| value.split_whitespace().next());
+    let version = versions.next().expect("install.sh assigns VERSION");
+    assert!(
+        versions.next().is_none(),
+        "install.sh assigns VERSION exactly once"
+    );
+    version.to_owned()
+}
+
 fn base_anvil_bin() -> PathBuf {
     if let Some(dir) = std::env::var_os("BASE_ANVIL_BIN_DIR") {
         return PathBuf::from(dir).join("anvil");
@@ -124,7 +148,7 @@ fn base_anvil_bin() -> PathBuf {
         },
         PathBuf::from,
     );
-    home.join(BASE_ANVIL_VERSION).join("anvil")
+    home.join(base_anvil_version()).join("anvil")
 }
 
 fn reserve_loopback_port() -> u16 {
@@ -203,6 +227,12 @@ impl ForkNode {
 
 // ------------------------------------------------------------------ eth_call on the chain itself
 
+/// The one field of an `eth_getBlockByNumber` result the proof compares.
+#[derive(Debug, Deserialize)]
+struct BlockHash {
+    hash: B256,
+}
+
 /// `eth_call` at [`PIN_BLOCK`] against the upstream Base node, the ground truth.
 struct Upstream {
     client: RpcClient,
@@ -218,19 +248,15 @@ impl Upstream {
     }
 
     async fn block_hash(&self) -> B256 {
-        let block: serde_json::Value = self
+        let block: BlockHash = self
             .client
             .request(
                 "eth_getBlockByNumber",
                 (BlockNumberOrTag::Number(PIN_BLOCK), false),
             )
             .await
-            .expect("upstream eth_getBlockByNumber");
-        let hash = block
-            .get("hash")
-            .cloned()
-            .expect("upstream block has a hash");
-        serde_json::from_value(hash).expect("upstream block hash is 32 bytes")
+            .expect("upstream eth_getBlockByNumber returns a block with a 32-byte hash");
+        block.hash
     }
 
     async fn eth_call(&self, to: Address, calldata: &Bytes) -> Bytes {
@@ -346,8 +372,8 @@ fn read_request(header: SnapshotHeader, mandate: RiskMandate) -> SimulationReque
 }
 
 /// Runs every [`Read`] through `hpm-sim` over its RPC fork database and returns the return bytes
-/// of each top-level call, in order.
-fn simulate_reads(erpc: Arc<ErpcClient>, header: SnapshotHeader) -> Vec<Bytes> {
+/// of each top-level call, in the order of [`reads`].
+fn simulate_reads(erpc: Arc<ErpcClient>, header: SnapshotHeader) -> [Bytes; 4] {
     let fork_db = ErpcForkDb::new(erpc, header, BTreeMap::new()).expect("hpm-sim fork database");
     let simulator = Simulator::new(SimBackendDb::ErpcFork(fork_db));
     let mandate = read_mandate();
@@ -360,7 +386,7 @@ fn simulate_reads(erpc: Arc<ErpcClient>, header: SnapshotHeader) -> Vec<Bytes> {
         "every B20 read succeeds in hpm-sim: {:?}",
         output.report.revert_reason
     );
-    output
+    let outputs: Vec<Bytes> = output
         .call_frames
         .into_iter()
         .filter(|frame| frame.depth == 0)
@@ -371,7 +397,8 @@ fn simulate_reads(erpc: Arc<ErpcClient>, header: SnapshotHeader) -> Vec<Bytes> {
             );
             frame.output
         })
-        .collect()
+        .collect();
+    <[Bytes; 4]>::try_from(outputs).expect("one top-level frame per read")
 }
 
 // ------------------------------------------------------------------ the proof
@@ -413,14 +440,8 @@ async fn b20_reads_in_hpm_sim_equal_eth_call_at_the_pinned_block() {
     let in_process = tokio::task::spawn_blocking(move || simulate_reads(erpc, header))
         .await
         .expect("simulation task joins");
-    let reads = reads();
-    assert_eq!(
-        in_process.len(),
-        reads.len(),
-        "one top-level frame per read"
-    );
 
-    for (read, sim_bytes) in reads.iter().zip(&in_process) {
+    for (read, sim_bytes) in reads().iter().zip(&in_process) {
         let on_chain = upstream.eth_call(NVDAC, &read.calldata).await;
         let on_fork = Bytes(
             node.erpc
@@ -440,15 +461,16 @@ async fn b20_reads_in_hpm_sim_equal_eth_call_at_the_pinned_block() {
         );
     }
 
-    // Equal zeros would prove nothing: the supply is live and NVDAc has 8 decimals.
-    let supply = in_process
-        .get(2)
-        .map(|raw| totalSupplyCall::abi_decode_returns(raw).expect("uint256 supply"))
-        .expect("totalSupply read");
-    let decimals = in_process
-        .get(3)
-        .map(|raw| decimalsCall::abi_decode_returns(raw).expect("uint8 decimals"))
-        .expect("decimals read");
+    // Equal zeros would prove nothing: the redeemer holds NVDAc, the supply is live and NVDAc
+    // has 8 decimals. The machine's own balance is zero at the pin (its funds sit elsewhere).
+    let [_machine, redeemer, supply, decimals] = &in_process;
+    let redeemer = balanceOfCall::abi_decode_returns(redeemer).expect("uint256 balance");
+    let supply = totalSupplyCall::abi_decode_returns(supply).expect("uint256 supply");
+    let decimals = decimalsCall::abi_decode_returns(decimals).expect("uint8 decimals");
+    assert!(
+        redeemer > U256::ZERO,
+        "the yNVDAc redeemer holds NVDAc at block {PIN_BLOCK}"
+    );
     assert!(
         supply > U256::ZERO,
         "NVDAc has a live supply at block {PIN_BLOCK}"
