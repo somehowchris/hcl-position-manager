@@ -3,19 +3,46 @@ rules:
     languages: [rust]
     severity: ERROR
     message: >-
-      ADR-003 / SPEC-03 violation: fork proofs, tests and production code MUST NOT
-      impersonate accounts (vm.prank, vm.startPrank, anvil_impersonateAccount,
-      anvil_autoImpersonateAccount, anvil_impersonateSignature, --auto-impersonate)
-      or cheat on state (anvil_setBalance, anvil_addBalance, anvil_setStorageAt,
-      anvil_setCode, anvil_setNonce, anvil_dealERC20, anvil_setERC20Allowance,
-      anvil_loadState, vm.deal, vm.store, vm.etch), under any alias the node accepts
-      (hardhat_*, tenderly_*, evm_setAccountNonce, anvil_setERC20Balance); fund fresh
-      keys and sign real transactions instead.
+      ADR-003 C8 violation (closed allowlist): fork-proof code may name no anvil_*,
+      hardhat_*, tenderly_* or evm_* RPC method in a string literal except
+      evm_increaseTime and evm_mine (and those only in ChainClock), and no Forge vm.*
+      cheatcode. The list is closed, not an example list: the pinned base-anvil also
+      accepts aliases that reach the same states (hardhat_setBalance,
+      hardhat_setStorageAt, hardhat_setCode, hardhat_setNonce, hardhat_mine, evm_snapshot,
+      evm_revert, anvil_snapshot, anvil_revert, anvil_reset, anvil_loadState,
+      anvil_setBlockTimestampInterval). Fund fresh keys and sign real transactions
+      instead.
+    metadata:
+      category: security
+      hpm_spec: "ADR-003 C8 / SPEC-03"
+    patterns:
+      - pattern-either:
+          - pattern-regex: '^[^\n]*"(?!(?:evm_increaseTime|evm_mine)")(anvil|hardhat|tenderly|evm)_[A-Za-z][^\n]*'
+          - pattern-regex: '^[^\n]*\bvm\.[A-Za-z][^\n]*'
+      - pattern-not-regex: '^\s*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
+    paths:
+      include:
+        - "crates/hpm-fork-proofs/**"
+        - "bins/**/tests/fork_*"
+
+  - id: hpm-rust-no-impersonation-or-state-cheats
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      ADR-003 / SPEC-03 violation: no crate, binary or test may impersonate accounts
+      (vm.prank, vm.startPrank, anvil_impersonateAccount, anvil_autoImpersonateAccount,
+      anvil_impersonateSignature, --auto-impersonate) or cheat on state (anvil_setBalance,
+      anvil_addBalance, anvil_setStorageAt, anvil_setCode, anvil_setNonce,
+      anvil_dealERC20, anvil_setERC20Allowance, anvil_loadState,
+      eth_sendUnsignedTransaction, vm.deal, vm.store, vm.etch), under any alias the node
+      accepts (hardhat_*, tenderly_*, evm_setAccountNonce, anvil_setERC20Balance); fund
+      fresh keys and sign real transactions instead. Fork-proof code is held to the closed
+      allowlist of hpm-rust-no-vm-prank-or-impersonate as well.
     metadata:
       category: security
       hpm_spec: "ADR-003 / SPEC-03"
     patterns:
-      - pattern-regex: '^[^\n]*(\bvm\.(prank|startPrank|deal|store|etch)\b|--auto-impersonate|(anvil|hardhat)_(impersonateAccount|autoImpersonateAccount|impersonateSignature)|(anvil|hardhat|tenderly)_(setBalance|addBalance)|(anvil|hardhat)_(setStorageAt|setCode|setNonce|dealERC20|loadState)|evm_setAccountNonce|anvil_setERC20(Balance|Allowance))[^\n]*'
+      - pattern-regex: '^[^\n]*(\bvm\.(prank|startPrank|deal|store|etch)\b|--auto-impersonate|(anvil|hardhat)_(impersonateAccount|autoImpersonateAccount|impersonateSignature)|(anvil|hardhat|tenderly)_(setBalance|addBalance)|(anvil|hardhat)_(setStorageAt|setCode|setNonce|dealERC20|loadState)|evm_setAccountNonce|anvil_setERC20(Balance|Allowance)|eth_sendUnsignedTransaction)[^\n]*'
       - pattern-not-regex: '^\s*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
     paths:
       include:
@@ -27,12 +54,12 @@ rules:
     languages: [rust]
     severity: ERROR
     message: >-
-      ADR-003 Amendment 1 (D7) violation: only ChainClock in
-      crates/hpm-fork-proofs/src/clock.rs may issue clock RPCs (evm_increaseTime,
-      evm_mine, evm_mine_detailed, evm_setNextBlockTimestamp, evm_setTime, anvil_mine,
-      anvil_setBlockTimestampInterval, anvil_removeBlockTimestampInterval, and the
-      anvil_* and hardhat_mine aliases); production crates and every other test never
-      move a node's clock.
+      ADR-003 Amendment 1 (D7) C4 violation: only ChainClock in
+      crates/hpm-fork-proofs/src/clock.rs may issue clock RPCs (evm_increaseTime and
+      evm_mine; every other clock method, and its aliases such as anvil_increaseTime,
+      anvil_setNextBlockTimestamp, evm_mine_detailed, hardhat_mine or
+      anvil_setBlockTimestampInterval, is forbidden everywhere); production crates and
+      every other test never move a node's clock.
     metadata:
       category: security
       hpm_spec: "ADR-003 C4 / SPEC-03"
