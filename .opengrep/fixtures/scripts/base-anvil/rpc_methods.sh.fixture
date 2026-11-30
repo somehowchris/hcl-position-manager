@@ -91,7 +91,79 @@ forge script -s 'run()' --sig 'vm.prank(address)'
 # ruleid: hpm-scripts-no-impersonation-or-state-cheats
 anvil --auto-impersonate --port 8546 &
 
-# Comments may name any method: evm_revert, anvil_setBalance, hardhat_mine.
+# Comments are read too: a line starting with # may sit inside a string and run code after it.
+# They may name the allowed pair (evm_increaseTime, then evm_mine), and nothing else.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
 #   cast rpc anvil_impersonateAccount 0x0000000000000000000000000000000000000001
+x="
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+#"; cast rpc evm_snapshot --rpc-url "$L"; y="
+"
 # ok: hpm-scripts-closed-rpc-allowlist
 echo "ANVIL_PORT=${ANVIL_PORT:-8545} BASE_ANVIL_HOME=$BASE_ANVIL_HOME base-anvil"
+
+# An inline suppression comment hides nothing.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+cast rpc evm_revert 0x1 --rpc-url "$L" # nosemgrep
+# ruleid: hpm-scripts-closed-rpc-allowlist
+cast rpc anvil_nodeInfo --rpc-url "$L" # noopengrep
+
+# Quotes or a backslash inside the method word: the shell joins the pieces.
+# ruleid: hpm-scripts-no-hidden-rpc-method-text, hpm-scripts-rpc-method-literal
+cast rpc ev''m_snapshot --rpc-url "$L"
+# ruleid: hpm-scripts-no-hidden-rpc-method-text, hpm-scripts-rpc-method-literal
+cast rpc e""vm_revert 0x1 --rpc-url "$L"
+# ruleid: hpm-scripts-no-hidden-rpc-method-text, hpm-scripts-rpc-method-literal
+"$CAST" rpc anvi''l_setBalance "$ME" 0x1 --rpc-url "$L"
+# ruleid: hpm-scripts-rpc-method-literal
+cast rpc "ev"'m_snapshot' --rpc-url "$L"
+# ruleid: hpm-scripts-rpc-method-literal
+cast rpc evm\_snapshot --rpc-url "$L" # eth_chainId
+# A literal elsewhere in the command does not stand for the method.
+# ruleid: hpm-scripts-rpc-method-literal
+cast rpc "$M" --rpc-url "$L" # eth_chainId
+# ruleid: hpm-scripts-rpc-method-literal
+cast rpc "$M" '["latest_block"]' --rpc-url "$L"
+# ruleid: hpm-scripts-rpc-method-literal
+cast rpc "${M,,}" --rpc-url "$L"
+# Any binary's `rpc` subcommand, not only one called cast.
+# ruleid: hpm-scripts-rpc-method-literal
+"$C" rpc "$method" --rpc-url "$L"
+# ruleid: hpm-scripts-rpc-method-literal
+cast rpc --raw "$method" '[]' --rpc-url "$L"
+# ok: hpm-scripts-rpc-method-literal
+cast rpc --raw eth_getBlockByNumber '["latest", false]' --rpc-url "$L"
+
+# Escapes that spell a letter, a digit or the underscore.
+# ruleid: hpm-scripts-no-hidden-rpc-method-text, hpm-scripts-rpc-method-literal
+cast rpc $'evm\x5fsnapshot' --rpc-url "$L"
+# ruleid: hpm-scripts-no-hidden-rpc-method-text, hpm-scripts-rpc-method-literal
+curl -s "$L" --data '{"jsonrpc":"2.0","id":1,"method":"evm\u005fsnapshot","params":[]}'
+# ruleid: hpm-scripts-no-hidden-rpc-method-text, hpm-scripts-rpc-method-literal
+cast rpc "$(printf 'evm\137revert')" 0x1 --rpc-url "$L"
+
+# A continuation that joins two pieces of one word.
+# ruleid: hpm-scripts-no-hidden-rpc-method-text, hpm-scripts-rpc-method-literal
+cast rpc ev\
+m_snapshot --rpc-url "$L"
+# ruleid: hpm-scripts-no-hidden-rpc-method-text
+cast rpc evm_mine\
+_detailed --rpc-url "$L"
+
+# A JSON-RPC method assembled in the body, from a jq variable, or read from a file.
+# ruleid: hpm-scripts-rpc-method-literal
+curl -s "$L" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"evm${sep}snapshot\",\"params\":[]}"
+# ruleid: hpm-scripts-rpc-method-literal
+jq -n --arg m "$method" '{jsonrpc:"2.0",id:1,method:$m,params:[]}' | curl -s "$L" -d @-
+# ruleid: hpm-scripts-rpc-method-literal
+curl -s "$L" -H 'content-type: application/json' --data @probe_rewind.json
+# ruleid: hpm-scripts-rpc-method-literal
+curl -s "$L" --data-binary "@$TMPDIR/body.json"
+
+# Node flags that load saved state, set the genesis or mine on a timer.
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+anvil --fork-url "$RPC" --load-state "$WORK/state.json" &
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+anvil --block-time 2 --port 8547 &
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+anvil --init genesis.json &

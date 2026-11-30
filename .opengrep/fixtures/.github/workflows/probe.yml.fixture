@@ -1,0 +1,20 @@
+# Fixture: CI steps are held to every script rule but the closed list, which their eRPC guard
+# needs to name the banned prefixes.
+name: probe
+on: push
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Banned prefixes eRPC must refuse
+        run: |
+          # ok: hpm-scripts-closed-rpc-allowlist
+          python3 -c 'print(["anvil_", "hardhat_", "evm_"])'
+      - name: A cheat in a run step
+        run: |
+          # ruleid: hpm-scripts-no-impersonation-or-state-cheats
+          cast rpc anvil_setBalance "$ME" 0x1 --rpc-url http://127.0.0.1:8545
+          # ruleid: hpm-scripts-forward-only-clock
+          cast rpc anvil_setTime 0 --rpc-url http://127.0.0.1:8545
+          # ruleid: hpm-scripts-rpc-method-literal
+          cast rpc "$METHOD" --rpc-url http://127.0.0.1:8545

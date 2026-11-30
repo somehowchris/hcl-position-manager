@@ -33,4 +33,30 @@ rpc(URLS, "anvil_setNextBlockTimestamp", [0])
 rpc(URLS, "evm_" + "snapshot", [])
 # ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
 rpc(URLS, "eth_call", []) if False else rpc(URLS, "anvil_dealERC20", [])
-# Comments may name evm_revert or vm.prank.
+# A comment line is read too: in a triple-quoted string it can close the string and run code.
+doc = """
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+#"""; w3.provider.make_request("evm_revert", [snap]); _rest = """
+"""
+# ruleid: hpm-scripts-closed-rpc-allowlist
+# Comments name only the allowed pair: evm_increaseTime, then evm_mine; never anvil_nodeInfo.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+rpc(URLS, "evm_revert", ["0x1"])  # nosemgrep
+# ruleid: hpm-scripts-no-hidden-rpc-method-text
+rpc(URLS, "evm\x5fsnapshot", [])
+# ruleid: hpm-scripts-no-hidden-rpc-method-text
+rpc(URLS, "evm" + "\N{LOW LINE}" + "revert", ["0x1"])
+# web3.py's test helpers wrap the snapshot, revert and clock methods without naming them.
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+snap = w3.testing.snapshot()
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+w3.testing.timeTravel(1_000)
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+rpc(URLS, "EVM_REVERT".lower(), ["0x1"])
+# ok: hpm-scripts-py-rpc-method-literal
+w3.provider.make_request("eth_chainId", [])
+# ruleid: hpm-scripts-py-rpc-method-literal
+w3.provider.make_request(METHOD, [])
+# ruleid: hpm-scripts-py-rpc-method-literal
+w3.provider.make_request(
+    method_name(), [])
