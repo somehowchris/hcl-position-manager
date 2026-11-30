@@ -1,36 +1,44 @@
 #!/usr/bin/env python3
-"""Run the opengrep rules over `.opengrep/fixtures/` and require exactly the annotated findings.
+"""Run the repository's opengrep scan over `.opengrep/fixtures/` and require exactly the annotated
+findings, and a finding for every rule and every fixture file.
 
-Fixture files mirror the repository layout (`crates/`, `bins/`, `tests/`, `scripts/`), so each
-rule's `paths` scoping applies to them as it does to the real tree. The repository scan in
-`evm-security.yml` skips them with `--exclude /.opengrep/fixtures` (the `generic` rules read every
-file, and rule paths match at any depth, so nothing else would), and every one carries a
-`.fixture` suffix, so no compiler, linter or shell picks them up. This check copies them into a
-scratch tree without
-the suffix, scans that tree with the flags `evm-security.yml` uses ([`SCAN_FLAGS`], which this
-check requires to appear in that workflow, so the two cannot drift; every rule file; an empty
-`--semgrepignore-filename`), and compares the findings with the annotations. A finding an inline
-`nosemgrep` comment marks ignored is still a finding, as the workflow counts it:
+Fixture files mirror the repository layout (`crates/`, `bins/`, `tests/`, `scripts/`,
+`contracts/`, `apps/web/`), so each rule's `paths` scoping applies to them as it does to the real
+tree. The repository scan skips them (`/.opengrep/fixtures` is one of `scan.py`'s anchored
+excludes), and every one carries a `.fixture` suffix, so no compiler, linter or shell picks them
+up. This check copies them, without the suffix, into a fresh directory under the repository's
+`target/` and runs `scan.py`'s own scan over that copy: the same flags and the same rule files,
+imported, not restated. The copy is scanned as its own project (`--project-root`), so no ignore
+file of the checkout around it applies (its `.gitignore` names
+`target/`, which would hide every fixture under a `target` folder). A finding an inline
+`nosemgrep` comment marks ignored is still a finding, as the CI gate counts it:
 
-    // ruleid: rule-a, rule-b      (Rust)
-    # ruleid: rule-a               (shell, Python)
+    // ruleid: rule-a, rule-b      (Rust, Solidity, TypeScript)
+    # ruleid: rule-a               (shell, Python, YAML)
+
+An annotation line expects exactly the listed rules to report the next line that is not itself an
+annotation. `ok: rule-a` documents a line that must not be reported; it adds no expectation, since
+any finding without an annotation fails the check anyway. Every annotation must name a rule that
+exists.
+
+Coverage is required, so the check cannot pass over nothing: the fixture tree must hold files,
+every rule of every rule file must have at least one `ruleid` annotation (but the rules in
+[`NO_FIXTURE`], each with the reason a tracked fixture is impossible), and every fixture file must
+have at least one (but the files in [`NEGATIVE_ONLY`], which prove an exclusion). Both lists fail
+the check when an entry goes stale.
 
 It also checks the repository itself for one blind spot of rule paths: opengrep matches a rule's
 `paths` patterns at any depth (`crates/hpm-fork-proofs/src/clock.rs` also matches
 `tests/crates/hpm-fork-proofs/src/clock.rs`), so a path a rule excludes must exist only at the
-root ([`ROOT_ONLY_EXCLUDES`]); a copy deeper in the tree would be exempt as well.
+root ([`ROOT_ONLY_EXCLUDES`]); a copy deeper in the tree would be exempt as well. Run it after
+changing a rule:
 
-An annotation line expects exactly the listed rules to report the next line that is not itself an
-annotation. `ok: rule-a` documents a line that must not be reported; it adds no expectation, since
-any finding without an annotation fails the check anyway. Run it after changing a rule:
-
-    python3 .opengrep/check-fixtures.py [--opengrep PATH] [--rules DIR]
+    python3 .opengrep/check-fixtures.py [--opengrep PATH]
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import shutil
 import subprocess
@@ -39,22 +47,33 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True  # no __pycache__ in the checkout
+sys.path.insert(0, str(HERE))
+import scan  # noqa: E402  (the scan CI runs, imported so the two cannot drift)
+
 WORKFLOW = HERE.parent / ".github" / "workflows" / "evm-security.yml"
 SUFFIX = ".fixture"
-# The flags of the `opengrep scan` in `evm-security.yml` that decide which findings exist.
-SCAN_FLAGS = [
-    "--disable-nosem",
-    "--max-target-bytes 0",
-    "--exclude /target",
-    "--exclude /node_modules",
-    "--exclude /apps/web/node_modules",
-    "--exclude /apps/docs/node_modules",
-    "--exclude /contracts/out",
-    "--exclude /contracts/cache",
-    "--exclude /contracts/lib",
-    "--exclude /.opengrep/fixtures",
-]
 ANNOTATION = re.compile(r"^\s*(?://|#)\s*(ruleid|ok):\s*(\S.*?)\s*$")
+
+# Rules no tracked fixture can exercise, with the reason.
+NO_FIXTURE = {
+    "hpm-rust-no-heldout-benchmark-addresses": (
+        "its fixture would hold a held-out benchmark address, which ADR-010 and "
+        "`xtask check-heldout` forbid in every tracked file but the allowlisted rule files"
+    ),
+    "hpm-web-no-heldout-benchmark-addresses": (
+        "its fixture would hold a held-out benchmark address, which ADR-010 and "
+        "`xtask check-heldout` forbid in every tracked file but the allowlisted rule files"
+    ),
+}
+
+# Fixture files that must report nothing, with the exclusion each one proves.
+NEGATIVE_ONLY = {
+    "bench/results/latest.json": (
+        "generated benchmark results are excluded from every script rule, so a metric may "
+        "start with a banned prefix"
+    ),
+}
 
 # Rule-level `paths.exclude` entries that are meant for one root path only. Opengrep matches them
 # at any depth, so no tracked path may hold them anywhere but at the root.
@@ -63,9 +82,9 @@ ROOT_ONLY_EXCLUDES = ["crates/hpm-fork-proofs/src/clock.rs", "bench/results/"]
 Finding = tuple[str, int, str]
 
 
-def nested_excluded_paths(repo: Path, rules: Path) -> list[str]:
+def nested_excluded_paths(repo: Path) -> list[str]:
     """Tracked paths that hold a [`ROOT_ONLY_EXCLUDES`] entry below the root."""
-    text = "".join(rule.read_text(encoding="utf-8") for rule in sorted(rules.glob("*.yaml")))
+    text = "".join(rule.read_text(encoding="utf-8") for rule in scan.rule_files())
     for entry in ROOT_ONLY_EXCLUDES:
         if entry not in text:
             raise SystemExit(f"ROOT_ONLY_EXCLUDES names {entry!r}, which no rule excludes")
@@ -84,27 +103,49 @@ def nested_excluded_paths(repo: Path, rules: Path) -> list[str]:
     return nested
 
 
-def expectations(root: Path) -> set[Finding]:
-    """Every (path, line, rule) the annotations under `root` expect."""
+def workflow_runs_scan() -> None:
+    """Fails unless CI's opengrep job runs `scan.py` and calls opengrep no other way."""
+    text = WORKFLOW.read_text(encoding="utf-8")
+    if "python3 .opengrep/scan.py" not in text:
+        raise SystemExit(f"{WORKFLOW.name}: CI no longer runs .opengrep/scan.py")
+    if re.search(r"^\s*opengrep\s+scan\b", text, re.MULTILINE):
+        raise SystemExit(
+            f"{WORKFLOW.name}: CI calls `opengrep scan` itself; run .opengrep/scan.py, which "
+            "holds the one definition of the scan"
+        )
+
+
+def annotations(root: Path, known: set[str]) -> tuple[set[Finding], dict[str, set[str]]]:
+    """Every (path, line, rule) the `ruleid` annotations under `root` expect, and the rules each
+    file expects; fails on an annotation that names an unknown rule or ends a file."""
     expected: set[Finding] = set()
+    per_file: dict[str, set[str]] = {}
     for path in sorted(p for p in root.rglob("*") if p.is_file()):
         rel = path.relative_to(root).as_posix()
+        per_file[rel] = set()
         pending: list[str] = []
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
             match = ANNOTATION.match(line)
             if match:
+                rules = [rule.strip() for rule in match.group(2).split(",")]
+                unknown = [rule for rule in rules if rule not in known]
+                if unknown:
+                    raise SystemExit(f"{rel}:{number}: annotation names unknown rule(s) {unknown}")
                 if match.group(1) == "ruleid":
-                    pending.extend(rule.strip() for rule in match.group(2).split(","))
+                    pending.extend(rules)
                 continue
             expected.update((rel, number, rule) for rule in pending)
+            per_file[rel].update(pending)
             pending = []
         if pending:
             raise SystemExit(f"{rel}: annotation for {pending} has no line after it")
-    return expected
+    return expected, per_file
 
 
 def materialise(fixtures: Path, tree: Path) -> int:
     """Copies every fixture into `tree` without its suffix; returns the number of files."""
+    if not fixtures.is_dir():
+        raise SystemExit(f"{fixtures}: no fixture directory")
     count = 0
     for source in sorted(p for p in fixtures.rglob("*") if p.is_file() or p.is_symlink()):
         rel = source.relative_to(fixtures)
@@ -117,59 +158,43 @@ def materialise(fixtures: Path, tree: Path) -> int:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
         count += 1
+    if count == 0:
+        raise SystemExit(f"{fixtures}: no fixture files")
     return count
 
 
-def workflow_flags_match() -> None:
-    """Fails unless the workflow's `opengrep scan` passes every flag in [`SCAN_FLAGS`]."""
-    text = WORKFLOW.read_text(encoding="utf-8")
-    start = text.find("opengrep scan")
-    end = text.find("--error .", start)
-    if start < 0 or end < 0:
-        raise SystemExit(f"{WORKFLOW}: no `opengrep scan ... --error .` command found")
-    command = " ".join(text[start:end].replace("\\\n", " ").split())
-    missing = [flag for flag in SCAN_FLAGS if f" {flag} " not in f" {command} "]
-    if missing:
-        raise SystemExit(f"{WORKFLOW.name}: the opengrep scan lacks {missing}; keep both in step")
-
-
-def scan(opengrep: str, rules: Path, tree: Path, ignore: Path) -> set[Finding]:
-    """The findings of every rule file in `rules` over `tree`, as `evm-security.yml` scans."""
-    configs = [arg for rule in sorted(rules.glob("*.yaml")) for arg in ("--config", str(rule))]
-    if not configs:
-        raise SystemExit(f"no rule files in {rules}")
-    command = [
-        opengrep,
-        "scan",
-        "--semgrepignore-filename",
-        str(ignore),
-        *(word for flag in SCAN_FLAGS for word in flag.split()),
-        *configs,
-        "--json",
-        "--quiet",
-        ".",
-    ]
-    result = subprocess.run(command, cwd=tree, capture_output=True, text=True, check=False)
-    if result.returncode not in (0, 1):
-        raise SystemExit(f"opengrep exited with {result.returncode}:\n{result.stderr}")
-    report = json.loads(result.stdout)
-    if report.get("errors"):
-        raise SystemExit(f"opengrep reported errors:\n{json.dumps(report['errors'], indent=2)}")
-    return {
-        (finding["path"], finding["start"]["line"], finding["check_id"].rsplit(".", 1)[-1])
-        for finding in report["results"]
-    }
+def coverage(expected: set[Finding], per_file: dict[str, set[str]], known: set[str]) -> list[str]:
+    """Every rule without a `ruleid` annotation and every fixture file without one, but the
+    declared exceptions; and every declared exception that no longer holds."""
+    problems = []
+    covered = {rule for _, _, rule in expected}
+    for rule in sorted(known - covered - NO_FIXTURE.keys()):
+        problems.append(f"UNCOVERED   rule {rule}: no fixture line expects it")
+    for rule in sorted(NO_FIXTURE):
+        if rule not in known:
+            problems.append(f"STALE       NO_FIXTURE names {rule}, which no rule file defines")
+        elif rule in covered:
+            problems.append(f"STALE       NO_FIXTURE names {rule}, which a fixture now covers")
+    for rel, rules in sorted(per_file.items()):
+        if not rules and rel not in NEGATIVE_ONLY:
+            problems.append(f"UNCOVERED   fixture {rel}: no `ruleid` annotation")
+    for rel in sorted(NEGATIVE_ONLY):
+        if rel not in per_file:
+            problems.append(f"STALE       NEGATIVE_ONLY names {rel}, which is not a fixture")
+        elif per_file[rel]:
+            problems.append(f"STALE       NEGATIVE_ONLY names {rel}, which expects findings")
+    return problems
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--opengrep", default="opengrep", help="opengrep binary (default: PATH)")
-    parser.add_argument("--rules", type=Path, default=HERE / "rules", help="rule directory")
     parser.add_argument("--fixtures", type=Path, default=HERE / "fixtures", help="fixture tree")
     parser.add_argument("--repo", type=Path, default=HERE.parent, help="repository to check")
     args = parser.parse_args()
-    workflow_flags_match()
-    nested = nested_excluded_paths(args.repo.resolve(), args.rules.resolve())
+    repo = args.repo.resolve()
+    workflow_runs_scan()
+    nested = nested_excluded_paths(repo)
     if nested:
         for path in nested:
             print(f"NESTED      {path}")
@@ -179,14 +204,27 @@ def main() -> int:
         )
         return 1
 
-    with tempfile.TemporaryDirectory(prefix="opengrep-fixtures-") as scratch:
-        tree = Path(scratch) / "tree"
+    known = set(scan.rule_ids())
+    parent = repo / "target"
+    parent.mkdir(exist_ok=True)
+    scratch = Path(tempfile.mkdtemp(prefix="opengrep-fixtures-", dir=parent))
+    try:
+        tree = scratch / "tree"
         tree.mkdir()
-        ignore = Path(scratch) / "empty.semgrepignore"
-        ignore.touch()
         files = materialise(args.fixtures.resolve(), tree)
-        expected = expectations(tree)
-        actual = scan(args.opengrep, args.rules.resolve(), tree, ignore)
+        expected, per_file = annotations(tree, known)
+        report = scan.run(args.opengrep, tree, scratch / "scan", isolated=True)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    if report.get("errors"):
+        for error in report["errors"]:
+            print(f"ERROR       {error}")
+        print(f"opengrep fixtures FAIL: {len(report['errors'])} scan error(s)")
+        return 1
+    actual = {
+        (finding["path"], finding["start"]["line"], finding["check_id"].rsplit(".", 1)[-1])
+        for finding in report["results"]
+    }
 
     missing = sorted(expected - actual)
     unexpected = sorted(actual - expected)
@@ -194,16 +232,22 @@ def main() -> int:
         print(f"MISSING     {path}:{line}: {rule}")
     for path, line, rule in unexpected:
         print(f"UNEXPECTED  {path}:{line}: {rule}")
-    rules = sorted({rule for _, _, rule in expected})
-    if missing or unexpected:
+    problems = coverage(expected, per_file, known)
+    for problem in problems:
+        print(problem)
+    if missing or unexpected or problems:
         print(
             f"opengrep fixtures FAIL: {len(missing)} expected finding(s) missing, "
-            f"{len(unexpected)} unexpected, over {files} fixture files"
+            f"{len(unexpected)} unexpected, {len(problems)} coverage problem(s), over {files} "
+            "fixture files"
         )
         return 1
+    covered = len({rule for _, _, rule in expected})
     print(
         f"opengrep fixtures PASS: {len(expected)} findings exactly as annotated over {files} "
-        f"fixture files ({len(rules)} rules: {', '.join(rules)})"
+        f"fixture files, every one with a finding but {len(NEGATIVE_ONLY)} exclusion fixture(s); "
+        f"{covered} of {len(known)} rules covered, {len(NO_FIXTURE)} without a possible fixture "
+        f"({', '.join(sorted(NO_FIXTURE))})"
     )
     return 0
 
