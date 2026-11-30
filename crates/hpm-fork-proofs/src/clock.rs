@@ -813,7 +813,9 @@ impl<'h> ChainClock<'h> {
     ///
     /// # Errors
     ///
-    /// Returns [`ForkProofError::Rpc`] when the head cannot be read.
+    /// Returns [`ForkProofError::Rpc`] when the head cannot be read,
+    /// [`ForkProofError::AnvilProcess`] when the node the harness started has exited, and
+    /// [`ClockRefusal::Unconfirmed`] once an advance was abandoned.
     pub async fn head(&self) -> Result<BlockStamp, ForkProofError> {
         let header = self.harness.latest_header().await?;
         Ok(BlockStamp::new(

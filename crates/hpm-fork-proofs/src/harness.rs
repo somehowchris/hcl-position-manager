@@ -322,7 +322,8 @@ impl EphemeralAnvilHarness {
     /// A node still running at the end has held its port since it reported listening, and a
     /// bound port cannot be bound again, so every answer on that port during the proof (to the
     /// harness, its clock and the runtimes it built) came from that node. Call it at the end of
-    /// every proof; dropping the harness instead stops the node without these checks.
+    /// every proof. Dropping the harness instead stops the node without these checks, on the
+    /// dropping thread (up to the 5 s SIGTERM grace); `finish` stops it on the blocking pool.
     ///
     /// # Errors
     ///
