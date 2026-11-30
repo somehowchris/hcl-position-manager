@@ -595,7 +595,7 @@ mod mandate_v2_tests {
         MandateV2 {
             name: "guard".to_owned(),
             chains: BTreeSet::from([Chain::Base, Chain::EthereumMainnet]),
-            protocols: BTreeSet::from(["aave_v3".to_owned(), "vault".to_owned()]),
+            protocols: BTreeSet::from(["lending".to_owned(), "vault".to_owned()]),
             max_slippage_bps: bps(50),
             max_drain_bps: bps(50),
             max_price_deviation_bps: bps(50),
@@ -725,7 +725,7 @@ mod mandate_v2_tests {
     fn mandate_v2_hash_ignores_insertion_order() {
         let mut reordered = mandate();
         reordered.chains = BTreeSet::from([Chain::EthereumMainnet, Chain::Base]);
-        reordered.protocols = BTreeSet::from(["vault".to_owned(), "aave_v3".to_owned()]);
+        reordered.protocols = BTreeSet::from(["vault".to_owned(), "lending".to_owned()]);
         let mut recipients = BTreeMap::new();
         for (name, decl) in mandate().recipients.into_iter().rev() {
             recipients.insert(name, decl);
@@ -744,7 +744,7 @@ mod mandate_v2_tests {
     fn mandate_v2_hash_golden() {
         assert_eq!(
             mandate().canonical_hash(),
-            b256!("0x56c710b73c63539b373fd9d2ccd198899c321693f22b3dc67d9f2a6adc8c2d39"),
+            b256!("0x929eb7d0905ce09b3afcf95ce36821d0c9b20fea79e655aac68d19b8c93db78a"),
             "golden"
         );
     }
