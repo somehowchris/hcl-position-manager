@@ -43,7 +43,7 @@ use url::{Host, Url};
 
 use crate::error::ForkProofError;
 use crate::harness::EphemeralAnvilHarness;
-use crate::node::{ProofRole, admit_account};
+use crate::node::{Frozen, ProofRole, admit_account};
 
 /// Moves the time of the next mined block forward (ADR-003 C1).
 const INCREASE_TIME: &str = "evm_increaseTime";
@@ -275,13 +275,19 @@ impl Drop for PendingAdvance<'_> {
             return;
         };
         match self.harness.freeze_node() {
-            Ok(true) => tracing::warn!(
+            Ok(Frozen::Stopped) => tracing::warn!(
                 gate,
                 secs,
                 "chain clock advance abandoned before it showed its gate after the move; the \
                  node is frozen (SIGSTOP) and the harness refuses every later call"
             ),
-            Ok(false) => tracing::warn!(
+            Ok(Frozen::Killed) => tracing::warn!(
+                gate,
+                secs,
+                "chain clock advance abandoned; the node did not confirm its stop and was \
+                 killed, and the harness refuses every later call"
+            ),
+            Ok(Frozen::AlreadyExited) => tracing::warn!(
                 gate,
                 secs,
                 "chain clock advance abandoned; the node had already exited"
