@@ -318,7 +318,7 @@ The owner reversed the direction in which a policy is attached and named the all
 | 10 | Net | `hpm-flow` | `FlowPlanner::prepare_v2` (passes 1, 2, residual) | `PreparedRound`, `RouteQuery`s |
 | 11 | Route | `hpm-runtime::route_bridge` + `hpm-routing` | `build_route_request` → `ConvexRouter::route_v2` → `to_route_answers`, on `snapshot_at(header)` | `RouteAnswers` |
 | 12 | Optimise | `hpm-flow` | `FlowPlanner::finish_v2` (`route_fill`, which admits recipient payouts at their exact amounts, then runs passes 3 to 5) | `FinishedRound` with a finalized `IntentSet` and its `RoundPlan` |
-| 13 | Bind | `hpm-hcl::bind` | `CallBinder` (sans-IO quotes, using both outputs of step 12) | `BoundRound`: `BoundCall`s, `SwapBatchSpec`s |
+| 13 | Bind | `hpm-hcl::bind` | `CallBinder` (sans-IO quotes, using both outputs of step 12) | `BoundRound`: calls, swap batches and bound leg evidence |
 | 14 | Lower | `hpm-lowering::v2` | `lower_round` | `LoweredRound` (EOA executables or one Safe executable) |
 | 15 | Simulate | `hpm-sim` | `simulate_sequence` / `simulate_safe_batch` | per-step outcomes, certificates, gas, proceeds |
 | 16 | Propose | `hpm-runtime::plan_v2`, CLI | `plan_desired` → `PlanArtifact` | artefact, rendered plan |
@@ -1383,10 +1383,23 @@ pub struct IntentSet { pub intents: Vec<Intent>, pub buckets: Vec<Bucket>, pub s
 pub struct PayoutCandidate { pub bucket: BucketId, pub recipient: String, pub to: Address }
 pub struct RoundDraft { pub intents: IntentSet, pub payouts: Vec<PayoutCandidate> }
 pub struct FinishedRound { pub intents: IntentSet, pub round: RoundPlan }
+pub struct LegCoverage {
+    pub asset: AssetId, pub key: ProjectedKey, pub minimum: u128,
+    pub producer: IntentIndex, pub check: CoverageCheck, pub debits: Vec<ProjectedDebit>,
+}
+pub enum CoverageCheck { ProducerBound { bound: u16 }, GuardPrefix { bound: u16 } }
+pub struct ProjectedDebit { pub consumer: IntentIndex, pub amount: u128 }
+pub struct BoundLegCoverage {
+    pub asset: AssetId, pub key: ProjectedKey, pub minimum: u128,
+    pub producer_call: u16, pub enforcing_call: u16, pub check: CoverageCheck,
+    pub debits: Vec<BoundProjectedDebit>,
+}
+pub struct BoundProjectedDebit { pub call: u16, pub amount: u128 }
 pub struct RoundPlan {                                 // produced by FlowPlanner::finish_v2, consumed by the binder
     pub order: Vec<IntentIndex>,                       // executable intents in execution order
     pub bucket_amounts: BTreeMap<BucketId, U256>,      // earmarked inputs already in the target asset + Σ enforced swap minimums
     pub coupled_increase: BTreeMap<ResourceAddress, U256>,
+    pub coverage: Vec<LegCoverage>,                   // one tuple per admitted projected key and asset
     pub swap_groups: Vec<SwapGroup>,                   // one per (venue, round)
 }                                                      // pair splits enter earlier, through RequestQuantity::Pair (DD-21)
 pub struct SwapGroup { pub venue: String, pub legs: Vec<IntentIndex>, pub checks: Vec<BalanceCheckSpec> }
@@ -1656,7 +1669,7 @@ impl<'a> CallBinder<'a> {
     pub fn ingest(&mut self, results: Vec<ReadResult>) -> Result<(), BindError>;
     pub fn finish(self) -> Result<BoundRound, BindError>;
 }
-pub struct BoundRound { pub calls: Vec<BoundCall>, pub swap_batches: Vec<SwapBatchSpec>, pub blocked: Vec<(IntentIndex, DiagCode, String)> }
+pub struct BoundRound { pub calls: Vec<BoundCall>, pub swap_batches: Vec<SwapBatchSpec>, pub coverage: Vec<BoundLegCoverage>, pub blocked: Vec<(IntentIndex, DiagCode, String)> }
 pub fn evaluate_import(s: &CompiledStrategy, addr: &ResourceAddress, obs: &ResourceObservation) -> ImportVerdict;  // Owned | NotOwned | Refused { name, reason }
 ```
 
@@ -1908,10 +1921,11 @@ Per-attribute rules (`attr.rs`, pure; tolerance math in `hpm_kernel::policy_math
 pub fn evaluate_policies(d: &DesiredState, o: &ObservedState, r: &StateSnapshot, inv: &Inventory, specs: &ResourceSpecs, costs: &CostModel, harvests: &PolicyHarvestInputs<'_>) -> PolicyOutcome;
 pub struct PolicyHarvestInputs<'a> {
     pub projected: &'a [Proceed],
-    pub covered_legs: &'a BTreeMap<(ProjectedKey, AssetId), u128>,   // proven inclusion-time minimum per leg
+    pub covered_legs: &'a BTreeMap<(ProjectedKey, AssetId), ProvenLegMinimum>,   // proven inclusion-time minimum per leg
     pub blocked_harvests: &'a BTreeMap<ResourceAddress, DiagCode>,
     pub previewed: Option<&'a BTreeSet<ResourceAddress>>,   // None on the EOA path and for initial discovery
 }
+pub struct ProvenLegMinimum { pub minimum: u128, pub check: CoverageCheck }
 // Projections are keyed by Proceed.source and empty on the EOA path and during initial discovery.
 // blocked_harvests: each source whose harvest cannot run in this plan -> the code that stops it (§5.4.1 "Harvests", loop (d))
 pub struct CostModel { pub gas_price: BTreeMap<Chain, u128>, pub l1_fee: BTreeMap<Chain, U256>, pub gas_hint: BTreeMap<(ResourceTypeRef, TransitionKey), u64>, pub simulated_gas: BTreeMap<(ResourceAddress, TransitionKey), u64>, pub swap_batch_gas: BTreeMap<Chain, u64>, pub rounds: u8 }
@@ -1947,7 +1961,7 @@ pub struct PolicyOutcome {
 
 A reviewed provider proof must establish the enforced group total `m` and an upper bound `k ≥ 1` on the number of positive matching logs for that amount. The guarantee requires the producer code and any attribution assumptions to hold at inclusion. With `B = 10_000` and leg weight `w`, a sufficient lower bound for a non-last leg is `max(0, floor(m · w / B) − (k − 1))`. For the last leg it is `floor(m · w / B)`, since each log gives it the remainder. Use checked integer arithmetic. An earlier prefix guard may witness the group total only if the pinned producer and receipt rules prove that the checked credited balance belongs to that group. An asset delta shared by several origins does not provide this proof. A producer-specific exact proof may establish a stronger leg bound.
 
-For each key, use the lesser of the preview’s haircut leg amount and its enforceable lower bound. The sum of all same-batch debits on that key stays within this credit. A key without coverage supplies zero projected credit. Plan the due harvest and keep its uncredited output for settlement and a fresh round, reported as `NextRound(AwaitsUnenforcedProceeds)` where a consumer waits. Existing Spendable inputs are still eligible. The binder and lowerer verify the evidence and its ordering in the final executable before approval. The seal commits the enforcing call and bounds. Failure to carry those checks into the executable blocks it. Coverage cannot be inferred from a successful final simulation.
+For each key, use the lesser of the preview’s haircut leg amount and its enforceable lower bound. The sum of all same-batch debits on that key stays within this credit. A key without coverage supplies zero projected credit. Plan the due harvest and keep its uncredited output for settlement and a fresh round, reported as `NextRound(AwaitsUnenforcedProceeds)` where a consumer waits. Existing Spendable inputs are still eligible. `finish_v2` retains the proof for each consumed key in `RoundPlan.coverage` with the final harvest and debit intent indices. The binder resolves those references to exact calls and verifies the producer, the approved check and the debit amounts against the final intent set. It passes the resulting `BoundLegCoverage` entries through `BoundRound` and `RoundLoweringRequest`. Lowering verifies that the proof and its producer and debit calls survive in one Safe batch, with the enforcing call before every debit and the checked debit sum within the leg minimum. Swaps and wraps receive credit only from the entries bound to their own calls. A missing call, failed attribution, or inconsistent coverage aborts lowering with `E7101`. The seal commits the enforcing call and bounds. Failure to carry those checks into the executable blocks it. Coverage cannot be inferred from a successful final simulation.
 
 Every split uses `hpm_kernel::split_exact_u128`; every bucket round is checked with `verify_round_conservation(received, moved, carried)`. Swap surplus is measured per receipt and output token and attributed at settlement to the buckets, then to the sources of the inputs their swaps consumed (§5.3.5), so a bucket that pools several sources leaves `Residual` earmarks per source (one per source and input asset), and a source detached later releases only its own share.
 
@@ -2097,7 +2111,7 @@ pub struct RoundLoweringRequest<'a> {
     pub first_nonce: u64,                               // EOA account nonce at the plan block
     pub mandate_hash: B256, pub policy: &'a LoweringPolicy,   // the plan mandate's hash (DD-50)
     pub classes: &'a YieldClassMap,                     // yield class and rate per (call, asset), from the resolved transitions
-    pub projected_native: U256,                         // native GuardBatch credits produced earlier in a Safe batch (DD-32)
+    pub coverage: &'a [BoundLegCoverage],               // attributed native and ERC-20 credits enforced before use (DD-32)
 }
 pub enum LoweredRound { Eoa(Vec<SealedExecutable>), Safe(Box<SealedExecutable>) }   // boxed: large variant
 pub fn lower_round(req: &RoundLoweringRequest<'_>) -> Result<LoweredRound, LoweringError>;
@@ -2112,7 +2126,7 @@ pub fn compute_executable_id(e: &SealedExecutable, plan_block: &BlockRef) -> Exe
 
 - **Enforcement assignment** follows §6.1 exactly and returns `LoweringError::UnenforceableBound { call, bound }` (`E7100`) when a mandatory bound has no point. `NativeArg` is accepted only if the argument is `Pinned` in the encoded calldata and non-vacuous (a min-out of 0, a deadline of `u256::MAX`, a recipient other than the declared one are vacuous). `SimulationGateOnly(ProtocolRateOnEoa)` is assigned only when `classes` marks the yield `RateKind::Fixed` and the call target's pin is `CodeIdentity::Manifest` (DD-42). A max-spent bound declared `by = allowance(...)` (`BoundSource::Allowance { approval_call }`) gets mode `EnforcementMode::Allowance { approval_call }` when the step's own exact approval caps what the consumer can pull (ERC-4626 `mint`).
 - **EOA.** One `SealedExecutable` per `BoundCall` (and one per swap batch), nonces `first_nonce + step`, `EoaTx { from: holder }`. A call that spends an `Unenforced` credit produced earlier in the round is `E7101`. The `RawCalldata` blanket refusal and `PostConditionGuardPolicy::AllowUnguardedSequential` do not exist on this path.
-- **Safe.** All calls of the round become `MultiSendCall`s (operation CALL only; a `DelegateCall` is refused) packed as `0x00 ‖ to ‖ value ‖ len ‖ data` into `multiSend(bytes)`. The first inner call is `guard.snapshotBalances(safe, tokens)` over every token any snapshot check names (DD-19); approvals whose consumer may use less than approved are followed by `approve(spender, 0)`; the guard call `assertPostConditions(bundle)` is the last inner call, built from every `BatchGuard` bound (deadline, codehash and beacon checks, balance floors, snapshot max spends, snapshot balance deltas, zero allowances). `SafeTx::Batch { multisend: MultiSendCallOnly, data }` with the nonce taken from `SafePin.nonce` (all gas fields zero by construction); `safe_tx_hash` is the EIP-712 hash with domain `{ chainId, verifyingContract: safe }` and the v1.3+ `SafeTx` typehash. Inner values are paid from the Safe's balance: Σ inner values ≤ free native inventory plus native `GuardBatch` credits produced by earlier calls of the same batch (`projected_native`, e.g. ETH fees from a claim that the `wrap` leg deposits). A batch with state changes and no non-deadline guard check is refused.
+- **Safe.** All calls of the round become `MultiSendCall`s (operation CALL only; a `DelegateCall` is refused) packed as `0x00 ‖ to ‖ value ‖ len ‖ data` into `multiSend(bytes)`. The first inner call is `guard.snapshotBalances(safe, tokens)` over every token any snapshot check names (DD-19); approvals whose consumer may use less than approved are followed by `approve(spender, 0)`; the guard call `assertPostConditions(bundle)` is the last inner call, built from the batch-final `BatchGuard` bounds (deadline, codehash and beacon checks, balance floors, snapshot max spends, snapshot balance deltas, zero allowances). `SafeTx::Batch { multisend: MultiSendCallOnly, data }` with the nonce taken from `SafePin.nonce` (all gas fields zero by construction); `safe_tx_hash` is the EIP-712 hash with domain `{ chainId, verifyingContract: safe }` and the v1.3+ `SafeTx` typehash. Inner values are paid from the Safe's balance: Σ inner values ≤ free native inventory plus native `GuardBatch` credits whose bound coverage names the earlier producer and the call that consumes them. The wrapped native amount is limited to the reserved inventory and the coverage attached to that wrap call. A batch with state changes and no non-deadline guard check is refused.
 - **Swap batches** (`swap_batch.rs`): command bytes from `CommandBatchSpec` (`exact_in` per family, `balance_check`, optional `wrap_native`); each command byte `& forbidden_flags` must be zero (the allow-revert flag is unrepresentable); `recipient` and `owner` fields are always the holder; `payer_is_user = true`, `AmountSpend` mode 0 with the exact amount; balance checks come last. Encoding uses `DynSolType::parse(layout.input)` and `abi_encode_params`.
 - **Approve standard.** `derive_call_economic_target` (`lib.rs:480`) reads `BoundCall.approval.standard`; an ERC-721 approve is never read as an amount.
 - **Executable id** (DD-05): EOA `H("hpm.dev/v2/executable/eoa", chain_id, from, nonce, to, value, data, plan block number and hash, deadline, step bounds with modes, sealed code pins)`; Safe `H("hpm.dev/v2/executable/safe", chain_id, SafePin, safe_tx fields, safe_tx_hash, step bounds, code pins, guard commitment, plan block)`. Fees and gas limit are excluded.
