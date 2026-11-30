@@ -14,10 +14,16 @@
 //!   `drift` and one `- field: value` / `+ field: value` line per difference. A field it cannot
 //!   evaluate is an error, so a schedule the watch cannot read fails the job instead of passing
 //!   as unchanged.
-//! - `anvil-lock <Cargo.lock> <commit>`: base-anvil's lockfile must resolve every `base/base`
-//!   package, under any URL spelling (`https`, `ssh`, `.git`, case), to `<commit>`.
+//! - `anvil-lock <Cargo.lock> <commit> <Cargo.toml> [<Cargo config>…]`: base-anvil's build must
+//!   take the pinned tree from `base/base` at `<commit>` (`BASE_NODE_COMMIT`). The names of the
+//!   tree's packages come from Cargo's checkout of that commit for this workspace (the one
+//!   `check-base-rev` verifies). Every lock entry under one of those names, and every entry under
+//!   any `base/base` URL spelling, must be locked from `base/base` with `rev = <commit>` and
+//!   resolved to it, with no `replace`; `base-common-precompiles` must be among them. Its root
+//!   `Cargo.toml` and Cargo config files must not `[patch]` or `[replace]` the tree, replace the
+//!   `base/base` source, set `paths` or `include` other files.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -27,7 +33,8 @@ use syn::{Expr, Item, Lit, Member};
 use toml::{Table, Value};
 
 use crate::base_rev::{
-    BaseSource, CommitId, INSTALL_SCRIPT, NODE_COMMIT_VAR, PinError, pin_assignment,
+    BaseSource, CommitId, INSTALL_SCRIPT, NODE_COMMIT_VAR, PinError, overrides_in, pin_assignment,
+    pinned_checkout,
 };
 
 /// The shell variable in `install.sh` that names the base-anvil source commit.
@@ -39,7 +46,10 @@ const MAINNET_CONST: &str = "MAINNET";
 /// How deep a chain of constants may go before it counts as a cycle.
 const MAX_CONST_DEPTH: usize = 16;
 
-const USAGE: &str = "usage: xtask base-watch <pins | schedule <pinned config.rs> <released config.rs> | anvil-lock <Cargo.lock> <commit>>";
+/// The package base-anvil compiles Base's precompiles from; its build must contain it.
+const PRECOMPILES_PACKAGE: &str = "base-common-precompiles";
+
+const USAGE: &str = "usage: xtask base-watch <pins | schedule <pinned config.rs> <released config.rs> | anvil-lock <Cargo.lock> <commit> <Cargo.toml> [<Cargo config>...]>";
 
 /// One schedule field's value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,15 +106,24 @@ enum WatchError {
     },
     /// The commit argument is not a full commit id.
     Commit(String),
-    Lock {
+    /// The commit argument is not the commit of this workspace's pinned checkout.
+    NotTheCheckout {
+        commit: String,
+        checkout: String,
+    },
+    /// This workspace's checkout of the pinned commit could not be read or verified.
+    Checkout(String),
+    /// base-anvil's lockfile, manifest or Cargo config is not valid TOML.
+    Toml {
+        file: String,
         reason: String,
     },
-    /// base-anvil's lock resolves no `base/base` package.
+    /// base-anvil's lock resolves no package of the pinned tree.
     NoBasePackage,
-    /// base-anvil's lock resolves `base/base` packages to other commits.
+    /// base-anvil's build takes the pinned tree from somewhere else.
     Provenance {
         commit: String,
-        found: Vec<(String, String)>,
+        found: Vec<String>,
     },
 }
 
@@ -131,20 +150,28 @@ impl fmt::Display for WatchError {
                  (a cycle?)"
             ),
             Self::Commit(raw) => write!(f, "`{raw}` is not a full lowercase commit id"),
-            Self::Lock { reason } => {
-                write!(f, "base-anvil's Cargo.lock is not valid TOML: {reason}")
-            }
+            Self::NotTheCheckout { commit, checkout } => write!(
+                f,
+                "the watch compares base-anvil with BASE_NODE_COMMIT {checkout}, the commit \
+                 Cargo checks out for this workspace, not {commit}"
+            ),
+            Self::Checkout(reason) => write!(
+                f,
+                "cannot read the package names of the pinned base/base tree: {reason}"
+            ),
+            Self::Toml { file, reason } => write!(f, "{file} is not valid TOML: {reason}"),
             Self::NoBasePackage => f.write_str(
-                "base-anvil's Cargo.lock resolves no base/base package, so it shows no provenance",
+                "base-anvil's Cargo.lock resolves no package of the pinned base/base tree, so it \
+                 shows no provenance",
             ),
             Self::Provenance { commit, found } => {
                 write!(
                     f,
-                    "base-anvil's Cargo.lock resolves base/base packages to other commits than \
-                     BASE_NODE_COMMIT {commit}:"
+                    "base-anvil does not take the pinned base/base tree from BASE_NODE_COMMIT \
+                     {commit}:"
                 )?;
-                for (package, resolved) in found {
-                    write!(f, "\n  - {package}: {resolved}")?;
+                for entry in found {
+                    write!(f, "\n  - {entry}")?;
                 }
                 Ok(())
             }
@@ -171,8 +198,26 @@ fn dispatch(workspace_root: &Path, args: &[String]) -> Result<String, WatchError
             let released = mainnet_schedule(released, &read(Path::new(released), released)?)?;
             Ok(compare(&pinned, &released))
         }
-        [command, lock, commit] if command == "anvil-lock" => {
-            anvil_lock(&read(Path::new(lock), lock)?, commit)
+        [command, lock, commit, manifest, configs @ ..] if command == "anvil-lock" => {
+            let commit =
+                CommitId::parse(commit).ok_or_else(|| WatchError::Commit(String::from(commit)))?;
+            let (checkout, names) =
+                pinned_checkout(workspace_root).map_err(WatchError::Checkout)?;
+            if commit.to_string() != checkout {
+                return Err(WatchError::NotTheCheckout {
+                    commit: commit.to_string(),
+                    checkout,
+                });
+            }
+            let files = AnvilBuild {
+                lock: read(Path::new(lock), lock)?,
+                manifest: (manifest.clone(), read(Path::new(manifest), manifest)?),
+                configs: configs
+                    .iter()
+                    .map(|config| Ok((config.clone(), read(Path::new(config), config)?)))
+                    .collect::<Result<_, WatchError>>()?,
+            };
+            anvil_provenance(&files, commit, &names)
         }
         _ => Err(WatchError::Usage),
     }
@@ -352,44 +397,93 @@ fn compare(pinned: &Schedule, released: &Schedule) -> String {
     }
 }
 
-/// Checks that base-anvil's lockfile `lock` resolves every `base/base` package to `commit`.
-fn anvil_lock(lock: &str, commit: &str) -> Result<String, WatchError> {
-    let commit = CommitId::parse(commit).ok_or_else(|| WatchError::Commit(String::from(commit)))?;
-    let lock: Table = toml::from_str(lock).map_err(|err| WatchError::Lock {
+/// The files of base-anvil's build the watch fetched at `SOURCE_COMMIT`.
+struct AnvilBuild {
+    lock: String,
+    /// (file name, text) of the root `Cargo.toml`.
+    manifest: (String, String),
+    /// (file name, text) of each `.cargo/config{,.toml}` it has.
+    configs: Vec<(String, String)>,
+}
+
+fn parse_toml(file: &str, text: &str) -> Result<Table, WatchError> {
+    toml::from_str(text).map_err(|err| WatchError::Toml {
+        file: String::from(file),
         reason: err.to_string(),
-    })?;
-    let packages: Vec<(String, String)> = lock
-        .get("package")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_table)
-        .filter_map(|package| {
-            let source = BaseSource::parse(package.get("source")?.as_str()?)?;
-            let field = |key| package.get(key).and_then(Value::as_str).unwrap_or("?");
-            Some((
-                format!("{} {}", field("name"), field("version")),
-                String::from(source.resolved().unwrap_or("no commit")),
-            ))
-        })
-        .collect();
-    if packages.is_empty() {
+    })
+}
+
+/// Checks that base-anvil's build takes the pinned tree (the packages `names`) from `base/base`
+/// at `commit` and nowhere else.
+fn anvil_provenance(
+    build: &AnvilBuild,
+    commit: CommitId<'_>,
+    names: &BTreeSet<String>,
+) -> Result<String, WatchError> {
+    let lock = parse_toml("base-anvil's Cargo.lock", &build.lock)?;
+    let mut found = Vec::new();
+    let mut tree = BTreeSet::new();
+    let packages = lock.get("package").and_then(Value::as_array).into_iter();
+    for package in packages.flatten().filter_map(Value::as_table) {
+        let field = |key| package.get(key).and_then(Value::as_str);
+        let Some(name) = field("name") else {
+            continue;
+        };
+        let label = format!("{name} {}", field("version").unwrap_or("?"));
+        let source = field("source");
+        let base = source.and_then(BaseSource::parse);
+        let in_tree = names.contains(name);
+        if base.is_none() && !in_tree {
+            continue;
+        }
+        match base {
+            Some(base) if base.pins(commit) => {}
+            Some(base) => found.push(format!(
+                "{label}: locked from `{}` (resolved {}), not `rev = {commit}`",
+                source.unwrap_or_default(),
+                base.resolved().unwrap_or("to no commit")
+            )),
+            None => found.push(format!(
+                "{label}: a package of the pinned tree locked from `{}`, not from base/base",
+                source.unwrap_or("no source (a path package)")
+            )),
+        }
+        if let Some(replace) = field("replace") {
+            found.push(format!("{label}: replaced by `{replace}` ([replace])"));
+        }
+        if in_tree {
+            tree.insert(String::from(name));
+        }
+    }
+    if tree.is_empty() {
         return Err(WatchError::NoBasePackage);
     }
-    let expected = commit.to_string();
-    let found: Vec<(String, String)> = packages
-        .iter()
-        .filter(|(_, resolved)| *resolved != expected)
-        .cloned()
-        .collect();
+    if !tree.contains(PRECOMPILES_PACKAGE) {
+        found.push(format!(
+            "{PRECOMPILES_PACKAGE}: not in the lock, so the build shows no precompiles from \
+             base/base"
+        ));
+    }
+    let (manifest_file, manifest) = &build.manifest;
+    found.extend(overrides_in(
+        manifest_file,
+        &parse_toml(manifest_file, manifest)?,
+        names,
+    ));
+    for (file, text) in &build.configs {
+        found.extend(overrides_in(file, &parse_toml(file, text)?, names));
+    }
     if found.is_empty() {
         Ok(format!(
-            "base/base-anvil's Cargo.lock resolves {} base/base packages, every one to {commit}",
-            packages.len()
+            "base/base-anvil's Cargo.lock takes {} packages of the pinned base/base tree \
+             ({PRECOMPILES_PACKAGE} among them) from base/base at {commit}, and its Cargo.toml \
+             and {} Cargo config file(s) replace none of them",
+            tree.len(),
+            build.configs.len()
         ))
     } else {
         Err(WatchError::Provenance {
-            commit: expected,
+            commit: commit.to_string(),
             found,
         })
     }
@@ -399,7 +493,14 @@ fn anvil_lock(lock: &str, commit: &str) -> Result<String, WatchError> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Activation, WatchError, anvil_lock, compare, mainnet_schedule, pins};
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    use super::{
+        Activation, AnvilBuild, WatchError, anvil_provenance, compare, dispatch, mainnet_schedule,
+        pins,
+    };
+    use crate::base_rev::CommitId;
     use crate::base_rev::{NODE_COMMIT_VAR, PinError};
 
     const PINNED: &str = "1111111111111111111111111111111111111111";
@@ -585,60 +686,264 @@ mod tests {
         format!("\n[[package]]\nname = \"{name}\"\nversion = \"0.0.0\"\nsource = \"{source}\"\n")
     }
 
+    /// The package names of a fake pinned tree.
+    fn tree() -> BTreeSet<String> {
+        [
+            "base-common-chains",
+            "base-common-evm",
+            "base-common-precompiles",
+        ]
+        .map(String::from)
+        .into()
+    }
+
+    /// base-anvil's root manifest at the reviewed `SOURCE_COMMIT`: the local patch it documents
+    /// is commented out.
+    const ANVIL_MANIFEST: &str = "[workspace]\nmembers = [\"crates/anvil\"]\n\n\
+         # [patch.\"https://github.com/base/base.git\"]\n\
+         # base-common-precompiles = { path = \"../base/crates/common/precompiles\" }\n";
+
+    /// The lock of base-anvil's build: the tree from base/base at [`PINNED`] (in base-anvil's
+    /// `.git` spelling) and a registry crate.
+    fn anvil_lock(precompiles_source: &str) -> String {
+        format!(
+            "version = 4\n{}{}{}",
+            lock_entry(
+                "base-common-evm",
+                &format!("git+https://github.com/base/base.git?rev={PINNED}#{PINNED}")
+            ),
+            lock_entry("base-common-precompiles", precompiles_source),
+            lock_entry(
+                "revm",
+                "registry+https://github.com/rust-lang/crates.io-index"
+            ),
+        )
+    }
+
+    fn pinned_lock() -> String {
+        anvil_lock(&format!(
+            "git+https://github.com/base/base.git?rev={PINNED}#{PINNED}"
+        ))
+    }
+
+    fn build(lock: &str, manifest: &str, configs: &[(&str, &str)]) -> AnvilBuild {
+        AnvilBuild {
+            lock: String::from(lock),
+            manifest: (String::from("Cargo.toml"), String::from(manifest)),
+            configs: configs
+                .iter()
+                .map(|(file, text)| (String::from(*file), String::from(*text)))
+                .collect(),
+        }
+    }
+
+    fn provenance(build: &AnvilBuild) -> Result<String, WatchError> {
+        anvil_provenance(build, CommitId::parse(PINNED).expect("full id"), &tree())
+    }
+
+    /// The findings of a refused build.
+    fn refused(build: &AnvilBuild) -> Vec<String> {
+        let result = provenance(build);
+        assert!(
+            matches!(result, Err(WatchError::Provenance { .. })),
+            "expected a provenance failure, got {result:?}"
+        );
+        match result {
+            Err(WatchError::Provenance { found, .. }) => found,
+            _ => Vec::new(),
+        }
+    }
+
     #[test]
     fn base_watch_checks_every_base_package_in_base_anvil_s_lock() {
-        let https = lock_entry(
-            "base-common-evm",
-            &format!("git+https://github.com/base/base?rev={PINNED}#{PINNED}"),
-        );
         let ssh_pinned = lock_entry(
-            "base-precompiles",
-            &format!("git+ssh://git@github.com/Base/base.git?branch=main#{PINNED}"),
+            "base-precompile-helpers",
+            &format!("git+ssh://git@github.com/Base/base.git?rev={PINNED}#{PINNED}"),
+        );
+        let clean = format!("{}{ssh_pinned}", pinned_lock());
+        assert_eq!(
+            provenance(&build(&clean, ANVIL_MANIFEST, &[]))
+                .ok()
+                .as_deref(),
+            Some(format!(
+                "base/base-anvil's Cargo.lock takes 2 packages of the pinned base/base tree \
+                 (base-common-precompiles among them) from base/base at {PINNED}, and its \
+                 Cargo.toml and 0 Cargo config file(s) replace none of them"
+            ))
+            .as_deref()
+        );
+
+        // A conflicting SSH-form entry the old `grep` never saw.
+        let ssh_other = lock_entry(
+            "base-common-chains",
+            &format!("git+ssh://git@github.com/base/base.git#{OTHER}"),
+        );
+        assert_eq!(
+            refused(&build(&format!("{clean}{ssh_other}"), ANVIL_MANIFEST, &[])),
+            [format!(
+                "base-common-chains 0.0.0: locked from `git+ssh://git@github.com/base/base.git#{OTHER}` (resolved {OTHER}), not `rev = {PINNED}`"
+            )]
         );
         let registry = lock_entry(
             "revm",
             "registry+https://github.com/rust-lang/crates.io-index",
         );
-        let clean = format!("version = 4\n{https}{ssh_pinned}{registry}");
-        assert_eq!(
-            anvil_lock(&clean, PINNED).ok().as_deref(),
-            Some(format!(
-                "base/base-anvil's Cargo.lock resolves 2 base/base packages, every one to {PINNED}"
-            ))
-            .as_deref()
-        );
-
-        // The PR-03 review's probe: a conflicting SSH-form entry the old `grep` never saw.
-        let ssh_other = lock_entry(
-            "base-common-chains",
-            &format!("git+ssh://git@github.com/base/base.git#{OTHER}"),
-        );
-        let conflicting = format!("{clean}{ssh_other}");
         assert!(
             matches!(
-                anvil_lock(&conflicting, PINNED),
-                Err(WatchError::Provenance { found, .. })
-                    if found == [(String::from("base-common-chains 0.0.0"), String::from(OTHER))]
-            ),
-            "an SSH-form entry on another commit is caught"
-        );
-        assert!(
-            matches!(
-                anvil_lock(&format!("version = 4\n{registry}"), PINNED),
+                provenance(&build(
+                    &format!("version = 4\n{registry}"),
+                    ANVIL_MANIFEST,
+                    &[]
+                )),
                 Err(WatchError::NoBasePackage)
             ),
-            "a lock without base/base proves nothing"
-        );
-        assert!(
-            matches!(anvil_lock(&clean, "1111111"), Err(WatchError::Commit(_))),
-            "the commit argument is a full id"
+            "a lock without the tree proves nothing"
         );
         assert!(
             matches!(
-                anvil_lock("[[package", PINNED),
-                Err(WatchError::Lock { .. })
+                provenance(&build("[[package", ANVIL_MANIFEST, &[])),
+                Err(WatchError::Toml { .. })
             ),
             "invalid TOML is an error"
+        );
+        assert!(
+            matches!(
+                dispatch(
+                    Path::new("."),
+                    &["anvil-lock", "Cargo.lock", "1111111", "Cargo.toml"].map(String::from)
+                ),
+                Err(WatchError::Commit(_))
+            ),
+            "the commit argument is a full id"
+        );
+    }
+
+    #[test]
+    fn base_watch_binds_base_anvil_s_lock_by_name() {
+        // The PR-03 bypass review's probes on base-anvil's real lock: only
+        // base-common-precompiles moved, and the old check passed all but the control.
+        let old = "5034ef80bc90261ff6c4841fdf4baed34283abad";
+        let cases = [
+            (
+                format!("git+https://github.com/base/base?rev={OTHER}#{OTHER}"),
+                format!(
+                    "base-common-precompiles 0.0.0: locked from `git+https://github.com/base/base?rev={OTHER}#{OTHER}` (resolved {OTHER}), not `rev = {PINNED}`"
+                ),
+            ),
+            (
+                format!("git+https://github.com/base/node-reth?rev={old}#{old}"),
+                format!(
+                    "base-common-precompiles 0.0.0: a package of the pinned tree locked from `git+https://github.com/base/node-reth?rev={old}#{old}`, not from base/base"
+                ),
+            ),
+            (
+                format!("git+https://github.com/%62ase/base?rev={old}#{old}"),
+                format!(
+                    "base-common-precompiles 0.0.0: locked from `git+https://github.com/%62ase/base?rev={old}#{old}` (resolved {old}), not `rev = {PINNED}`"
+                ),
+            ),
+        ];
+        for (source, finding) in cases {
+            assert_eq!(
+                refused(&build(&anvil_lock(&source), ANVIL_MANIFEST, &[])),
+                [finding],
+                "{source}"
+            );
+        }
+        let path = pinned_lock().replace(
+            &format!(
+                "name = \"base-common-precompiles\"\nversion = \"0.0.0\"\nsource = \"git+https://github.com/base/base.git?rev={PINNED}#{PINNED}\"\n"
+            ),
+            "name = \"base-common-precompiles\"\nversion = \"0.0.0\"\n",
+        );
+        assert_eq!(
+            refused(&build(&path, ANVIL_MANIFEST, &[])),
+            [String::from(
+                "base-common-precompiles 0.0.0: a package of the pinned tree locked from `no source (a path package)`, not from base/base"
+            )]
+        );
+        let without = pinned_lock().replace("base-common-precompiles", "base-other-crate");
+        assert_eq!(
+            refused(&build(&without, ANVIL_MANIFEST, &[])),
+            [String::from(
+                "base-common-precompiles: not in the lock, so the build shows no precompiles from base/base"
+            )]
+        );
+        let pinned_source =
+            format!("source = \"git+https://github.com/base/base.git?rev={PINNED}#{PINNED}\"\n");
+        let replaced = pinned_lock().replacen(
+            &pinned_source,
+            &format!("{pinned_source}replace = \"x 0.0.0\"\n"),
+            1,
+        );
+        assert_eq!(
+            refused(&build(&replaced, ANVIL_MANIFEST, &[])),
+            [String::from(
+                "base-common-evm 0.0.0: replaced by `x 0.0.0` ([replace])"
+            )]
+        );
+    }
+
+    #[test]
+    fn base_watch_refuses_overrides_in_base_anvil_s_manifest_and_config() {
+        let lock = pinned_lock();
+        let patched = ANVIL_MANIFEST
+            .replace("# [patch", "[patch")
+            .replace("# base-common", "base-common");
+        assert_eq!(
+            refused(&build(&lock, &patched, &[])),
+            [String::from(
+                "Cargo.toml: `patch.\"https://github.com/base/base.git\"` replaces the base/base source or one of its packages"
+            )],
+            "the documented local patch, once enabled, is caught"
+        );
+        let aliased = format!(
+            "{ANVIL_MANIFEST}\n[patch.\"https://github.com/base/node-reth\"]\n\
+             base-common-precompiles = {{ path = \"../p\" }}\n\n\
+             [replace]\n\"base-common-evm:0.0.0\" = {{ path = \"../e\" }}\n"
+        );
+        assert_eq!(
+            refused(&build(&lock, &aliased, &[])).len(),
+            2,
+            "a patch by package name and a [replace]"
+        );
+        for (config, what) in [
+            (
+                "paths = [\"../base/crates/common/precompiles\"]\n",
+                "`paths`",
+            ),
+            ("include = [\"local.toml\"]\n", "`include`"),
+            (
+                "[source.\"git+https://github.com/base/base.git?rev=1\"]\nreplace-with = \"vendored\"\n",
+                "a source replacement",
+            ),
+            (
+                "[patch.\"https:github.com/base/base\"]\nx = { path = \"../x\" }\n",
+                "a patch key Cargo reads as base/base",
+            ),
+        ] {
+            assert_eq!(
+                refused(&build(
+                    &lock,
+                    ANVIL_MANIFEST,
+                    &[(".cargo/config.toml", config)]
+                ))
+                .len(),
+                1,
+                "{what} in base-anvil's Cargo config is caught"
+            );
+        }
+        assert!(
+            provenance(&build(
+                &lock,
+                ANVIL_MANIFEST,
+                &[(
+                    ".cargo/config.toml",
+                    "[alias]\nxtask = \"run\"\n[build]\nrustflags = []\n"
+                )]
+            ))
+            .is_ok(),
+            "aliases and rustflags are fine"
         );
     }
 

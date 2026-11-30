@@ -38,7 +38,8 @@
 //!
 //! `BASE_NODE_COMMIT` is read with Bash's own word rule ([`pin_assignment`]); the weekly
 //! `base-upgrade-watch.yml` reads it through `xtask base-watch pins`, the same parser, and holds
-//! base-anvil's lock to the names of the same checkout ([`pinned_checkout`]).
+//! base-anvil's lock, manifest and Cargo config to the names of the same checkout
+//! ([`pinned_checkout`], [`overrides_in`]).
 
 use std::collections::BTreeSet;
 use std::env;
@@ -377,7 +378,7 @@ impl<'s> BaseSource<'s> {
     }
 
     /// Whether the source was requested as `rev = <commit>` and resolved to it.
-    fn pins(&self, commit: CommitId<'_>) -> bool {
+    pub(crate) fn pins(&self, commit: CommitId<'_>) -> bool {
         self.requests(commit) && self.resolved == Some(commit.0)
     }
 }
@@ -1602,6 +1603,64 @@ fn resolve_graph(root: &Path, commit: CommitId<'_>) -> Result<Graph, BaseRevErro
         Err(drift) => Err(drift),
     };
     Ok(Graph { resolved, checkout })
+}
+
+/// The package names of the pinned `base/base` tree, read from Cargo's checkout of
+/// `BASE_NODE_COMMIT` for the workspace at `workspace_root`, with that commit. The checkout must
+/// be the one Cargo builds the workspace's pinned packages from, at the commit, unchanged.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary-crate private module; plain `pub` trips unreachable_pub"
+)]
+pub(crate) fn pinned_checkout(workspace_root: &Path) -> Result<(String, BTreeSet<String>), String> {
+    pinned_checkout_names(workspace_root).map_err(|err| err.to_string())
+}
+
+fn pinned_checkout_names(
+    workspace_root: &Path,
+) -> Result<(String, BTreeSet<String>), BaseRevError> {
+    let root = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let script = read(&root.join(INSTALL_SCRIPT), INSTALL_SCRIPT)?;
+    let commit = node_commit(&script).map_err(BaseRevError::NodeCommit)?;
+    let graph = resolve_graph(&root, commit)?;
+    let mut report = Report::default();
+    report.graph(&graph, commit);
+    match graph.checkout {
+        Ok(checkout) if report.drift.is_empty() => Ok((commit.to_string(), checkout.names)),
+        _ => Err(BaseRevError::Drift {
+            commit: commit.to_string(),
+            drift: report.drift,
+        }),
+    }
+}
+
+/// What a manifest or Cargo config file of another workspace (base-anvil's) does to the pinned
+/// tree, as one message per override: `[patch]` of `base/base` (any spelling) or of one of
+/// `names`, `[replace]`, a `[source]` replacement of `base/base`, `paths`, and `include` (whose
+/// files the caller has not read).
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary-crate private module; plain `pub` trips unreachable_pub"
+)]
+pub(crate) fn overrides_in(file: &str, table: &Table, names: &BTreeSet<String>) -> Vec<String> {
+    let mut report = Report::default();
+    report.config(file, table, Some(names));
+    let replaced = table
+        .get("replace")
+        .and_then(Value::as_table)
+        .into_iter()
+        .flat_map(Table::keys);
+    report.drift.extend(replaced.map(|key| Drift::Replace {
+        file: String::from(file),
+        key: key.clone(),
+    }));
+    let mut messages: Vec<String> = report.drift.iter().map(ToString::to_string).collect();
+    if table.contains_key("include") {
+        messages.push(format!(
+            "{file}: `include` pulls in Cargo config the watch has not read"
+        ));
+    }
+    messages
 }
 
 /// Cargo's home as Cargo finds it: `$CARGO_HOME` (relative to the working directory), else

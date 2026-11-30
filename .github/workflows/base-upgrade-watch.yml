@@ -147,16 +147,45 @@ jobs:
 
           # install.sh's attestation proves the binary was built from base-anvil's SOURCE_COMMIT;
           # which base/base commit that build compiles in is only stated by BASE_NODE_COMMIT. The
-          # build's own Cargo.lock is the evidence: every base/base package, under any URL
-          # spelling, must resolve to it (xtask base-watch anvil-lock parses it as TOML).
-          lock=$(mktemp)
-          trap 'rm -f "$lock"' EXIT
-          if ! gh api -H 'Accept: application/vnd.github.raw' "repos/base/base-anvil/contents/Cargo.lock?ref=${SOURCE_COMMIT}" > "$lock"; then
-            echo "::error title=GitHub API failure::could not fetch Cargo.lock from base/base-anvil at ${SOURCE_COMMIT}."
+          # build's own Cargo.lock, root Cargo.toml and Cargo config are the evidence: every
+          # package of the pinned base/base tree (named as in Cargo's checkout of
+          # BASE_NODE_COMMIT for this workspace), under any URL spelling, must be locked from
+          # base/base at that commit, and nothing may [patch], [replace] or `paths`-override it
+          # (xtask base-watch anvil-lock parses all of them as TOML).
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          # fetch <path> <file>: base-anvil's <path> at SOURCE_COMMIT, or a failed run.
+          fetch() {
+            if ! gh api -H 'Accept: application/vnd.github.raw' "repos/base/base-anvil/contents/$1?ref=${SOURCE_COMMIT}" > "$2"; then
+              echo "::error title=GitHub API failure::could not fetch $1 from base/base-anvil at ${SOURCE_COMMIT}."
+              exit 1
+            fi
+          }
+          fetch Cargo.lock "$work/Cargo.lock"
+          fetch Cargo.toml "$work/Cargo.toml"
+          # The Cargo config files, found by listing the trees (a missing file is not an API
+          # failure): the root tree's `.cargo` entry, then that directory's files.
+          if ! cargo_tree=$(gh api "repos/base/base-anvil/git/trees/${SOURCE_COMMIT}" --jq '.tree[] | select(.path == ".cargo" and .type == "tree") | .sha'); then
+            echo "::error title=GitHub API failure::could not list base/base-anvil at ${SOURCE_COMMIT}."
             exit 1
           fi
-          if ! provenance=$(cargo run -q --locked -p xtask -- base-watch anvil-lock "$lock" "$PINNED"); then
-            echo "::error title=base-anvil is not built from BASE_NODE_COMMIT::base/base-anvil ${SOURCE_COMMIT} does not resolve every base/base package to the pinned ${PINNED} (see the log); re-pin scripts/base-anvil/install.sh and Cargo.toml together."
+          configs=()
+          if [ -n "$cargo_tree" ]; then
+            if ! config_names=$(gh api "repos/base/base-anvil/git/trees/${cargo_tree}" --jq '.tree[] | select(.type == "blob") | .path'); then
+              echo "::error title=GitHub API failure::could not list .cargo in base/base-anvil at ${SOURCE_COMMIT}."
+              exit 1
+            fi
+            while IFS= read -r name; do
+              case "$name" in
+                config|config.toml)
+                  fetch ".cargo/$name" "$work/cargo-$name"
+                  configs+=("$work/cargo-$name")
+                  ;;
+              esac
+            done <<< "$config_names"
+          fi
+          if ! provenance=$(cargo run -q --locked -p xtask -- base-watch anvil-lock "$work/Cargo.lock" "$PINNED" "$work/Cargo.toml" "${configs[@]}"); then
+            echo "::error title=base-anvil is not built from BASE_NODE_COMMIT::base/base-anvil ${SOURCE_COMMIT} does not take the pinned base/base tree from ${PINNED} alone (see the log); re-pin scripts/base-anvil/install.sh and Cargo.toml together."
             exit 1
           fi
           echo "::notice title=base-anvil provenance::${provenance}"
