@@ -203,6 +203,31 @@ fn has_eip1898_canonical_pin(params: &[Value]) -> bool {
             == Some(true)
 }
 
+fn mock_pinned_request(id: &Value, params: &[Value]) -> Value {
+    if let [tx, pin] = params
+        && has_eip1898_canonical_pin(params)
+        && pin["blockHash"] == json!(B256::repeat_byte(0x11))
+        && tx["from"] == json!(Address::repeat_byte(0x55))
+        && tx["to"] == json!(Address::repeat_byte(0x66))
+        && tx["input"] == "0x1234"
+    {
+        match tx["value"].as_str() {
+            Some("0x1") => json!({"jsonrpc": "2.0", "id": id, "result": "0x2a"}),
+            Some("0x2") => {
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": 3, "message": "custom error", "data": "0x12345678"}})
+            }
+            Some("0x3") => {
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32003, "message": "execution reverted"}})
+            }
+            _ => {
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "header not found"}})
+            }
+        }
+    } else {
+        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "incorrect call context"}})
+    }
+}
+
 fn build_mock_rpc_response(id: &Value, method: &str, params: &[Value]) -> Value {
     match method {
         "eth_getBlockByNumber" | "eth_getBlockByHash" => json!({
@@ -245,27 +270,7 @@ fn build_mock_rpc_response(id: &Value, method: &str, params: &[Value]) -> Value 
             }
         }
         "eth_call" if params.first().is_some_and(|tx| tx.get("from").is_some()) => {
-            let tx = &params[0];
-            if !has_eip1898_canonical_pin(params)
-                || params[1]["blockHash"] != json!(B256::repeat_byte(0x11))
-                || tx["from"] != json!(Address::repeat_byte(0x55))
-                || tx["to"] != json!(Address::repeat_byte(0x66))
-                || tx["input"] != "0x1234"
-            {
-                return json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "incorrect call context"}});
-            }
-            match tx["value"].as_str() {
-                Some("0x1") => json!({"jsonrpc": "2.0", "id": id, "result": "0x2a"}),
-                Some("0x2") => {
-                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": 3, "message": "custom error", "data": "0x12345678"}})
-                }
-                Some("0x3") => {
-                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32003, "message": "execution reverted"}})
-                }
-                _ => {
-                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "header not found"}})
-                }
-            }
+            mock_pinned_request(id, params)
         }
         "eth_call" => {
             let pin = params.get(1);

@@ -46,9 +46,9 @@ use url::{Host, Url};
 
 use crate::error::ForkProofError;
 use crate::harness::EphemeralAnvilHarness;
-use crate::link::{LinkError, NodeMethod};
+use crate::link::{LinkError, NodeMethod, Retirement};
 use crate::node::{Frozen, ProofRole, admit_account};
-use crate::writes::{StartedAdvance, WriteTurn};
+use crate::writes::{ClockWrite, WriteTurn};
 
 /// Moves the time of the next mined block forward (ADR-003 C1). This module is the only one that
 /// names a clock RPC; [`NodeMethod::IncreaseTime`] sends it.
@@ -131,22 +131,15 @@ impl fmt::Display for BlockStamp {
     }
 }
 
-/// An advance that started its `evm_increaseTime` + `evm_mine` pair and has not shown its gate
-/// after the move yet. Dropping it unconfirmed (an error, a panic or a dropped caller) abandons
-/// the advance: the harness freezes its node and refuses every later call.
-struct PendingAdvance<'h> {
+/// A clock write awaiting confirmation. Dropping it retires the link and freezes the node.
+struct PendingClockWrite<'h> {
     harness: &'h EphemeralAnvilHarness,
     confirmed: bool,
 }
 
-impl<'h> PendingAdvance<'h> {
-    fn begin(
-        harness: &'h EphemeralAnvilHarness,
-        turn: &WriteTurn<'_>,
-        gate: &'static str,
-        secs: u64,
-    ) -> Self {
-        harness.chain_writes().begin_advance(turn, gate, secs);
+impl<'h> PendingClockWrite<'h> {
+    fn begin(harness: &'h EphemeralAnvilHarness, turn: &WriteTurn<'_>, write: ClockWrite) -> Self {
+        harness.chain_writes().begin_clock_write(turn, write);
         Self {
             harness,
             confirmed: false,
@@ -159,38 +152,34 @@ impl<'h> PendingAdvance<'h> {
     }
 }
 
-impl Drop for PendingAdvance<'_> {
+impl Drop for PendingClockWrite<'_> {
     fn drop(&mut self) {
         if self.confirmed {
             return;
         }
-        let Some(StartedAdvance { gate, secs }) = self.harness.chain_writes().abandon() else {
+        let Some(write) = self.harness.chain_writes().abandon() else {
             return;
         };
-        match self.harness.abandon_node(gate, secs) {
+        let reason = match write {
+            ClockWrite::Advance { gate, secs } => Retirement::AbandonedAdvance { gate, secs },
+            ClockWrite::Mine { blocks } => Retirement::AbandonedMine { blocks },
+        };
+        match self.harness.abandon_node(reason) {
             Ok(Frozen::Stopped) => tracing::warn!(
-                gate,
-                secs,
-                "chain clock advance abandoned before it showed its gate after the move; the \
-                 node is frozen (SIGSTOP) and the harness refuses every later call"
+                ?write,
+                "unconfirmed clock write froze the node with SIGSTOP"
             ),
             Ok(Frozen::Killed) => tracing::warn!(
-                gate,
-                secs,
-                "chain clock advance abandoned; the node did not confirm its stop and was \
-                 killed, and the harness refuses every later call"
+                ?write,
+                "unconfirmed clock write killed the node after its stop could not be confirmed"
             ),
-            Ok(Frozen::AlreadyExited) => tracing::warn!(
-                gate,
-                secs,
-                "chain clock advance abandoned; the node had already exited"
-            ),
+            Ok(Frozen::AlreadyExited) => {
+                tracing::warn!(?write, "clock write was unconfirmed when the node exited");
+            }
             Err(e) => tracing::error!(
-                gate,
-                secs,
+                ?write,
                 error = %e,
-                "chain clock advance abandoned and the node could not be frozen; the harness \
-                 refuses its own calls, but other clients of the node are not stopped"
+                "unconfirmed clock write retired the harness after the node could not be frozen"
             ),
         }
     }
@@ -795,6 +784,14 @@ pub enum ClockRefusal {
         /// Its seconds.
         secs: u64,
     },
+    /// Standalone mining did not confirm its requested head.
+    #[error(
+        "mining {blocks} blocks stopped before the resulting head was confirmed; the harness is retired"
+    )]
+    MineUnconfirmed {
+        /// Number of blocks requested.
+        blocks: u64,
+    },
     /// The gate did not show its expected state (ADR-003 C5). Before the advance this refusal
     /// leaves the clock untouched; after it, the move is already logged.
     #[error("{0}")]
@@ -925,11 +922,18 @@ impl<'h> ChainClock<'h> {
         secs: u64,
         before: BlockStamp,
         earliest: u64,
-    ) -> Result<(PendingAdvance<'h>, BlockStamp), ForkProofError> {
+    ) -> Result<(PendingClockWrite<'h>, BlockStamp), ForkProofError> {
         let turn = self.harness.write_turn().await?;
         self.require_head(gate.name, GateSide::Before, before)
             .await?;
-        let pending = PendingAdvance::begin(self.harness, &turn, gate.name, secs);
+        let pending = PendingClockWrite::begin(
+            self.harness,
+            &turn,
+            ClockWrite::Advance {
+                gate: gate.name,
+                secs,
+            },
+        );
         self.increase_time(secs).await?;
         self.mine_block().await?;
         let header = self.harness.latest_header().await?;
@@ -976,20 +980,23 @@ impl<'h> ChainClock<'h> {
     /// stock anvil 1.10 stamps it from its own clock, at least one second after the previous
     /// block, and base-anvil v1.5.1 keeps the head's timestamp. So `mine` moves time no further
     /// than mining as many transactions would; crossing a time gate is an [`Self::advance`].
+    /// An interrupted request or a failed head check retires the harness before releasing the
+    /// write turn.
     ///
     /// # Errors
     ///
     /// Returns [`ClockRefusal::MineRange`] for zero or too many blocks,
     /// [`ClockRefusal::BlockCount`] when the head did not move by exactly `blocks`,
     /// [`ClockRefusal::AdvanceInProgress`] while an advance has not shown its gate after the
-    /// move, and [`ClockRefusal::Unconfirmed`] once an advance was abandoned; RPC failures and a
-    /// node that exited pass through.
+    /// move, and [`ClockRefusal::Unconfirmed`] or [`ClockRefusal::MineUnconfirmed`] after an
+    /// abandoned clock write. RPC failures and a node that exited pass through.
     pub async fn mine(&self, blocks: u64) -> Result<BlockStamp, ForkProofError> {
         if blocks == 0 || blocks > MAX_MINED_BLOCKS {
             return Err(ClockRefusal::MineRange { blocks }.into());
         }
-        let _turn = self.harness.write_turn().await?;
+        let turn = self.harness.write_turn().await?;
         let before = self.head().await?;
+        let pending = PendingClockWrite::begin(self.harness, &turn, ClockWrite::Mine { blocks });
         for _ in 0..blocks {
             self.mine_block().await?;
         }
@@ -1003,6 +1010,7 @@ impl<'h> ChainClock<'h> {
             }
             .into());
         }
+        pending.confirm();
         Ok(after)
     }
 
@@ -1918,6 +1926,33 @@ mod tests {
             .await
             .unwrap();
         fx.harness.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn chain_clock_retires_the_node_when_a_sent_mine_is_cancelled() {
+        let fx = local_node().await;
+        let clock = ChainClock::new(&fx.harness).unwrap();
+        let sent = fx.harness.link().pause_after_send(NodeMethod::Mine);
+        let mut mining = Box::pin(clock.mine(1));
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(2), sent) => result.unwrap().unwrap(),
+            result = &mut mining => panic!("mining finished before its response was paused: {result:?}"),
+        }
+        drop(mining);
+
+        assert_eq!(
+            fx.harness.link().retirement(),
+            Some(Retirement::AbandonedMine { blocks: 1 })
+        );
+        for result in [clock.mine(1).await, clock.head().await] {
+            assert!(matches!(
+                result,
+                Err(ForkProofError::Clock(ClockRefusal::MineUnconfirmed {
+                    blocks: 1
+                }))
+            ));
+        }
+        assert!(fx.harness.finish().await.is_err());
     }
 
     fn threshold(name: &'static str, max_secs: u64) -> GateEvidence {

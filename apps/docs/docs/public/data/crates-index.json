@@ -488,12 +488,12 @@
       ],
       "key_functions": [
         "admit_account",
-        "anvil_args",
         "base_anvil_bin_dir",
         "base_fork_url",
         "build_authorised_proof_mandate",
         "build_erc4626_vault_initcode",
         "decode_hex_bytecode",
+        "launch_args",
         "load_guard_creation_bytecode",
         "run_live_rpc_fork_proof",
         "runtime_codehash_from_hex",
@@ -983,6 +983,7 @@
         "ErpcEndpointPolicy",
         "MulticallFailurePolicy",
         "PathValidationMode",
+        "PinnedCallOutcome",
         "RpcError"
       ],
       "key_functions": [
@@ -1006,7 +1007,7 @@
       "name": "hpm-rpc",
       "public_api_counts": {
         "consts": 6,
-        "enums": 4,
+        "enums": 5,
         "functions": 7,
         "structs": 7,
         "traits": 0,

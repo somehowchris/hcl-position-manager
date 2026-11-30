@@ -55,6 +55,10 @@ impl SnapshotHeader {
 
 /// EVM execution outcome of an EIP-1898-pinned call.
 #[derive(Debug, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a completed call either succeeds or reverts"
+)]
 pub enum PinnedCallOutcome {
     /// The call succeeded and returned these bytes.
     Success(Bytes),

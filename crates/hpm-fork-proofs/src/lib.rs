@@ -51,7 +51,7 @@ pub use harness::{
 pub use link::{LinkError, NodeLink, NodeMethod, Retirement};
 pub use node::{
     ANVIL_DEV_ACCOUNTS, AccountRefusal, AnvilLaunchConfig, AnvilNode, BaseUpgradeName, ForkSource,
-    LaunchRefusal, PinnedForkBlock, ProofRole, admit_account, anvil_args,
+    LaunchRefusal, PinnedForkBlock, ProofRole, admit_account, launch_args,
 };
 pub use pins::{
     BASE_ANVIL_BUILD, BASE_DENIM_PIN, BinaryRefusal, CHECKED_COPY_ENV, DEFAULT_BASE_FORK_URL,

@@ -14,7 +14,7 @@
 //! node, because it could still land in any later block, inside a clock advance included.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use alloy_primitives::B256;
 use serde_json::Value;
@@ -31,11 +31,11 @@ pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// How often an unsettled transaction's receipt is polled.
 const SETTLE_POLL: Duration = Duration::from_millis(25);
 
-/// An advance whose clock pair (the time increase, then its block) was started.
+/// A clock write whose RPCs have started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct StartedAdvance {
-    pub(crate) gate: &'static str,
-    pub(crate) secs: u64,
+pub(crate) enum ClockWrite {
+    Advance { gate: &'static str, secs: u64 },
+    Mine { blocks: u64 },
 }
 
 /// Where the clock stands.
@@ -44,22 +44,25 @@ enum Phase {
     /// Writes take turns.
     #[default]
     Open,
-    /// An advance started its pair and has not yet shown its gate after the move.
-    Advancing(StartedAdvance),
-    /// An advance stopped before it showed its gate after the move; the node is frozen.
-    Abandoned(StartedAdvance),
+    /// A clock write is in flight or awaiting its final evidence.
+    Writing(ClockWrite),
+    /// A clock write stopped before confirmation and the node is frozen.
+    Abandoned(ClockWrite),
 }
 
 impl Phase {
     /// Refuses a write while an advance is in progress or after one was abandoned.
     const fn require_open(self) -> Result<(), ClockRefusal> {
         match self {
-            Self::Open => Ok(()),
-            Self::Advancing(StartedAdvance { gate, secs }) => {
+            Self::Open | Self::Writing(ClockWrite::Mine { .. }) => Ok(()),
+            Self::Writing(ClockWrite::Advance { gate, secs }) => {
                 Err(ClockRefusal::AdvanceInProgress { gate, secs })
             }
-            Self::Abandoned(StartedAdvance { gate, secs }) => {
+            Self::Abandoned(ClockWrite::Advance { gate, secs }) => {
                 Err(ClockRefusal::Unconfirmed { gate, secs })
+            }
+            Self::Abandoned(ClockWrite::Mine { blocks }) => {
+                Err(ClockRefusal::MineUnconfirmed { blocks })
             }
         }
     }
@@ -104,6 +107,12 @@ pub enum WriteRefusal {
         "eth_sendRawTransaction from a handed-out client needs the harness's write permit (EphemeralAnvilHarness::write_permit)"
     )]
     NoPermit,
+    /// The original submission is still tracked under this hash.
+    #[error("transaction {tx_hash} already has an unsettled submission")]
+    AlreadyUnsettled {
+        /// The transaction.
+        tx_hash: B256,
+    },
     /// A submitted transaction never showed its receipt; the node is retired.
     #[error(
         "transaction {tx_hash} was submitted but showed no receipt within {SETTLE_TIMEOUT:?}; the node is retired"
@@ -174,13 +183,13 @@ impl ChainWrites {
         self.state.lock().phase
     }
 
-    /// Refuses every call once an advance was abandoned.
+    /// Refuses every call once a clock write was abandoned.
     pub(crate) fn require_usable(&self) -> Result<(), ClockRefusal> {
-        match self.phase() {
-            Phase::Abandoned(StartedAdvance { gate, secs }) => {
-                Err(ClockRefusal::Unconfirmed { gate, secs })
-            }
-            Phase::Open | Phase::Advancing(_) => Ok(()),
+        let phase = self.phase();
+        if matches!(phase, Phase::Abandoned(_)) {
+            phase.require_open()
+        } else {
+            Ok(())
         }
     }
 
@@ -238,6 +247,9 @@ impl ChainWrites {
         if !state.permit {
             return Err(WriteRefusal::NoPermit.into());
         }
+        if state.unsettled.contains(&tx_hash) {
+            return Err(WriteRefusal::AlreadyUnsettled { tx_hash }.into());
+        }
         state.unsettled.push(tx_hash);
         Ok(())
     }
@@ -262,46 +274,48 @@ impl ChainWrites {
     pub(crate) async fn settle(&self, link: &NodeLink) -> Result<(), ForkProofError> {
         let settle_timeout = self.state.lock().settle_timeout;
         for tx_hash in self.unsettled() {
-            let deadline = Instant::now().checked_add(settle_timeout);
-            loop {
-                let receipt: Option<Value> = link
-                    .request(NodeMethod::GetTransactionReceipt, (tx_hash,))
-                    .await
-                    .map_err(ForkProofError::from)?;
-                if receipt.is_some() {
-                    self.settled(tx_hash);
-                    break;
+            let receipt = tokio::time::timeout(settle_timeout, async {
+                loop {
+                    let receipt: Option<Value> = link
+                        .request(NodeMethod::GetTransactionReceipt, (tx_hash,))
+                        .await?;
+                    if receipt.is_some() {
+                        return Ok::<(), LinkError>(());
+                    }
+                    tokio::time::sleep(SETTLE_POLL).await;
                 }
-                if deadline.is_none_or(|deadline| Instant::now() >= deadline) {
-                    link.retire(Retirement::Unsettled { tx_hash });
-                    return Err(WriteRefusal::Unsettled { tx_hash }.into());
-                }
-                tokio::time::sleep(SETTLE_POLL).await;
-            }
+            })
+            .await;
+            let Ok(receipt) = receipt else {
+                link.retire(Retirement::Unsettled { tx_hash });
+                return Err(WriteRefusal::Unsettled { tx_hash }.into());
+            };
+            receipt?;
+            self.settled(tx_hash);
         }
         Ok(())
     }
 
-    /// Marks an advance as started, in the turn `_turn`.
-    pub(crate) fn begin_advance(&self, _turn: &WriteTurn<'_>, gate: &'static str, secs: u64) {
-        self.state.lock().phase = Phase::Advancing(StartedAdvance { gate, secs });
+    /// Marks a clock write as started in the current turn.
+    pub(crate) fn begin_clock_write(&self, _turn: &WriteTurn<'_>, write: ClockWrite) {
+        self.state.lock().phase = Phase::Writing(write);
     }
 
-    /// The started advance showed its gate after the move: writes take turns again.
+    /// Confirms an advance's gate evidence or a standalone mine's new head.
     pub(crate) fn confirm(&self) {
         let mut state = self.state.lock();
-        if matches!(state.phase, Phase::Advancing(_)) {
+        if matches!(state.phase, Phase::Writing(_)) {
             state.phase = Phase::Open;
         }
     }
 
-    /// The started advance stopped first: refuse every later call. Returns the advance.
-    pub(crate) fn abandon(&self) -> Option<StartedAdvance> {
+    /// A started clock write stopped before confirmation. Returns the abandoned write.
+    pub(crate) fn abandon(&self) -> Option<ClockWrite> {
         let mut state = self.state.lock();
         match state.phase {
-            Phase::Advancing(advance) => {
-                state.phase = Phase::Abandoned(advance);
-                Some(advance)
+            Phase::Writing(write) => {
+                state.phase = Phase::Abandoned(write);
+                Some(write)
             }
             Phase::Open | Phase::Abandoned(_) => None,
         }
@@ -316,7 +330,7 @@ impl ChainWrites {
     /// Whether an advance started its pair and has not shown its gate after the move yet.
     #[cfg(test)]
     pub(crate) fn advancing(&self) -> bool {
-        matches!(self.phase(), Phase::Advancing(_))
+        matches!(self.phase(), Phase::Writing(ClockWrite::Advance { .. }))
     }
 }
 
@@ -351,14 +365,15 @@ impl<'h> WritePermit<'h> {
         }
     }
 
-    /// Waits until every transaction submitted under this permit shows its receipt, then
-    /// releases the permit.
+    /// Closes send admission, waits for every admitted transaction's receipt, then releases
+    /// the write turn.
     ///
     /// # Errors
     ///
     /// Returns [`WriteRefusal::Unsettled`] when a transaction never shows its receipt (the node
     /// is then frozen and the harness retired), and passes through link failures.
     pub async fn release(self) -> Result<(), ForkProofError> {
+        self.harness.chain_writes().end_permit();
         self.harness.settle_writes().await
     }
 }
@@ -400,6 +415,16 @@ mod tests {
         writes.state.lock().permit = true;
         writes.admit_handed_out_send(first).unwrap();
         assert_eq!(writes.unsettled(), [first], "admitted and recorded at once");
+        let duplicate = writes.admit_handed_out_send(first).unwrap_err();
+        assert!(matches!(
+            duplicate,
+            ForkProofError::Write(WriteRefusal::AlreadyUnsettled { tx_hash }) if tx_hash == first
+        ));
+        assert_eq!(
+            writes.unsettled(),
+            [first],
+            "original submission is still tracked"
+        );
         writes.end_permit();
         refused(
             writes.admit_handed_out_send(B256::repeat_byte(0x02)),
@@ -412,13 +437,13 @@ mod tests {
         );
 
         writes.state.lock().permit = true;
-        let advance = StartedAdvance {
+        let advance = ClockWrite::Advance {
             gate: "gate",
             secs: 60,
         };
         for (phase, expected) in [
             (
-                Phase::Advancing(advance),
+                Phase::Writing(advance),
                 ClockRefusal::AdvanceInProgress {
                     gate: "gate",
                     secs: 60,
