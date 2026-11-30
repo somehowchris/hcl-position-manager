@@ -1,8 +1,8 @@
 //! Pure, `#![no_std]`, zero-dependency, Creusot-ready financial verification kernels.
 //!
 //! This crate sits at the root of the workspace DAG (`hpm-kernel -> ∅`). Every function is
-//! panic-free, overflow-checked, allocation-free, and mirrors the Pearlite contracts specified
-//! in `docs/specs/04-position-accounting.md` §5:
+//! panic-free, overflow-checked and allocation-free, and every function outside [`archetype`]
+//! mirrors the Pearlite contracts specified in `docs/specs/04-position-accounting.md` §5:
 //!
 //! - [`fixed_point`]: Checked `mul_div` (`u64`, `u128`, 4-limb `u256`), basis-point scaling, and
 //!   exact GCD normalization (closing `DEF-LS-01` ceiling overflow boundary).
@@ -16,6 +16,9 @@
 //!   allocations, exact tolerance bands, bucket-round conservation, cooldown gates, and harvest
 //!   economics (fee drag, minimum economic amount, compounding threshold) for desired-state diffs
 //!   and policies.
+//! - [`archetype`]: week-aligned vote-escrow term math (`week_floor`, `ve_end_for_weeks`,
+//!   `ve_extension_weeks`) with the maximum term as a parameter; proptested, not mirrored in
+//!   `verification/creusot/`.
 
 #![no_std]
 #![doc = include_str!("../README.md")]
@@ -25,6 +28,7 @@
 extern crate std;
 
 pub mod allocation_and_rewrites;
+pub mod archetype;
 pub mod fixed_point;
 pub mod risk_guards;
 pub mod schedule_and_approval;
@@ -36,6 +40,7 @@ pub use allocation_and_rewrites::{
     aggregate_tree_nav, net_opposing_flows, pro_rata_allocate_u128, verify_claim_attribution,
     verify_flow_rewrite, verify_netting_rewrite,
 };
+pub use archetype::{WEEK_SECS, ve_end_for_weeks, ve_extension_weeks, week_floor};
 pub use fixed_point::{
     BPS_DENOMINATOR, KernelMathError, Rounding, U256Limbs, apply_bps_u64, apply_bps_u128,
     apply_bps_u256, checked_mul_div_u64, checked_mul_div_u128, checked_mul_div_u256, gcd_u128,

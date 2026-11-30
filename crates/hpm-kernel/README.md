@@ -6,6 +6,7 @@ Pure, `#![no_std]`, zero-dependency financial verification kernels forming the f
 - Zero dependencies (`hpm-kernel -> ∅`), `#![no_std]`, zero floats, zero `unsafe`, zero panics.
 - Exact 256-bit / 128-bit integer arithmetic (Knuth Algorithm D division, cross-multiplied drain & slippage guards, pro-rata allocation, and flow-rewrite witnesses).
 - Mirrored 1:1 in `verification/creusot/` and machine-checked in Z3 (`verification/smt/verify-z3.sh`).
+- The exception is `archetype`, the week-aligned vote-escrow term math: it is proptested, not mirrored in Creusot or proven in Z3.
 
 ## Kernels
 
