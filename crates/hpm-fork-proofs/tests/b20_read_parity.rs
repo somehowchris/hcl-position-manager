@@ -8,9 +8,9 @@
 //! the chain itself and on the local `base-anvil` fork the simulator reads state through.
 //!
 //! The chain itself is read through eRPC (`ADR-001`): an [`ErpcClient`] on `HPM_ERPC_URL`
-//! (default `http://127.0.0.1:4000`, the `infra/erpc` stack, whose archive upstreams serve the
-//! pinned block), held to the endpoint policy every `hpm` read is held to, and independent of the
-//! fork node. The fork node forks from `HPM_BASE_FORK_URL`.
+//! (default `http://127.0.0.1:4000`, the `infra/erpc` stack; any loopback or cluster eRPC whose
+//! Base upstreams can serve the pinned block), held to the endpoint policy every `hpm` read is
+//! held to, and independent of the fork node. The fork node forks from `HPM_BASE_FORK_URL`.
 //!
 //! Only the pinned base-anvil build runs: a private copy of its `anvil` whose SHA-256 equals the
 //! digest pinned for this platform and which reports the pinned version and commit, whichever
@@ -464,9 +464,8 @@ impl Upstream {
     }
 
     /// `eth_call` at `header`'s block through eRPC's archive tier (`eth_call_archive`, SPEC-08
-    /// §4.3). It is addressed by number because the `infra/erpc` routing sends a block-hash
-    /// (EIP-1898) call to its recent-state upstreams only; the caller has checked `header`'s hash,
-    /// and a block this deep is final.
+    /// §4.3), addressed by number as `hpm-rpc` addresses archive reads. The caller has checked
+    /// `header`'s hash against the fork's, and a block this deep is final.
     async fn eth_call(&self, header: &SnapshotHeader, to: Address, calldata: &Bytes) -> Bytes {
         Bytes(
             self.erpc
