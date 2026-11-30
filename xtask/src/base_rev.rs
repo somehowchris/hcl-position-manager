@@ -9,15 +9,22 @@
 //!
 //! - every `base/base` git dependency of the root `Cargo.toml` and of each workspace member's
 //!   `Cargo.toml` pins `rev` to that full commit, in any dependency table (workspace, package,
-//!   dev, build, target-specific or patch). A `branch`, a `tag`, a missing or an abbreviated
-//!   `rev` is drift;
-//! - no `[patch]` table replaces the `base/base` source;
-//! - every `Cargo.lock` package resolved from `base/base` resolved to that commit.
+//!   dev, build, target-specific or patch) and under any spelling of the repository URL. A
+//!   `branch`, a `tag`, a missing or an abbreviated `rev` is drift;
+//! - no `[patch]` table in those manifests or in the tracked `.cargo/config.toml` replaces the
+//!   `base/base` source;
+//! - every `Cargo.lock` package resolved from `base/base` resolved to that commit, and every
+//!   `base/base` dependency has such a package. A dependency without one was replaced (by a
+//!   `[patch]` or source replacement outside the tree) or is unused, and either is drift.
 //!
 //! At least one `base/base` dependency must exist, so the check cannot pass on an empty tree.
 //! Re-pin both sides together: the `rev`s in `Cargo.toml` and `BASE_NODE_COMMIT` with the
 //! base-anvil release built from it.
+//!
+//! `BASE_NODE_COMMIT` is read with the grammar `.github/workflows/base-upgrade-watch.yml` uses
+//! ([`WATCH_PIN_PATTERN`]), so a pin this check accepts is a pin the weekly watch can read.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -31,14 +38,22 @@ const INSTALL_SCRIPT: &str = "scripts/base-anvil/install.sh";
 /// The shell assignment in [`INSTALL_SCRIPT`] that names the commit.
 const NODE_COMMIT_ASSIGNMENT: &str = "BASE_NODE_COMMIT=";
 
+/// The `sed -E` pattern `base-upgrade-watch.yml` reads the pin with. [`node_commit`] accepts
+/// exactly the lines it matches; a unit test holds the workflow to this text.
+const WATCH_PIN_PATTERN: &str = "^BASE_NODE_COMMIT=([0-9a-f]{40})([[:space:]#].*)?$";
+
 /// The workspace manifest; its `[workspace] members` name the other manifests.
 const ROOT_MANIFEST: &str = "Cargo.toml";
 
 /// The workspace lockfile.
 const LOCKFILE: &str = "Cargo.lock";
 
-/// The `base/base` repository as Cargo sources spell it.
-const BASE_REPO: &str = "https://github.com/base/base";
+/// The Cargo configuration files of the workspace root (current and legacy name) that may hold a
+/// `[patch]` table.
+const CARGO_CONFIGS: [&str; 2] = [".cargo/config.toml", ".cargo/config"];
+
+/// The `base/base` repository as [`normalised_repo`] spells every URL of it.
+const BASE_REPO: &str = "github.com/base/base";
 
 /// Hex digits in a full git commit id.
 const COMMIT_HEX_DIGITS: usize = 40;
@@ -70,7 +85,7 @@ enum NodeCommitError {
     Missing,
     /// More than one line assigns it, so which one the script uses depends on its control flow.
     Repeated,
-    /// The assigned value is not a full lowercase commit id.
+    /// The one assignment (the whole line) does not match [`WATCH_PIN_PATTERN`].
     Malformed(String),
 }
 
@@ -82,38 +97,68 @@ impl fmt::Display for NodeCommitError {
                 f,
                 "{INSTALL_SCRIPT} assigns BASE_NODE_COMMIT more than once; keep one assignment"
             ),
-            Self::Malformed(value) => write!(
+            Self::Malformed(line) => write!(
                 f,
-                "{INSTALL_SCRIPT} sets BASE_NODE_COMMIT to `{value}`, not a full 40-digit \
-                 lowercase commit id"
+                "{INSTALL_SCRIPT}: `{line}` is not an unquoted full lowercase commit id assigned \
+                 at the start of the line and followed by whitespace, `#` or the line end \
+                 (`{WATCH_PIN_PATTERN}`, the pattern base-upgrade-watch.yml reads)"
             ),
         }
     }
 }
 
-/// The commit `BASE_NODE_COMMIT` names in the text of `install.sh`: the value of the one line that
-/// starts with the assignment, up to whitespace, `#` or `;`, without surrounding quotes.
+/// The commit `BASE_NODE_COMMIT` names in the text of `install.sh`.
+///
+/// Every line that starts with the assignment after leading whitespace counts, so a second one
+/// is `Repeated`. The one assignment must match [`WATCH_PIN_PATTERN`]: at the start of the line,
+/// an unquoted full commit id, then the line end, whitespace or `#`.
 fn node_commit(script: &str) -> Result<CommitId<'_>, NodeCommitError> {
     let mut assignments = script
         .lines()
-        .filter_map(|line| line.trim_start().strip_prefix(NODE_COMMIT_ASSIGNMENT));
-    let value = assignments.next().ok_or(NodeCommitError::Missing)?;
+        .filter(|line| line.trim_start().starts_with(NODE_COMMIT_ASSIGNMENT));
+    let line = assignments.next().ok_or(NodeCommitError::Missing)?;
     if assignments.next().is_some() {
         return Err(NodeCommitError::Repeated);
     }
-    let token = value
-        .split(|c: char| c.is_whitespace() || c == '#' || c == ';')
-        .next()
-        .unwrap_or(value)
-        .trim_matches(|c| c == '"' || c == '\'');
-    CommitId::parse(token).ok_or_else(|| NodeCommitError::Malformed(String::from(token)))
+    line.strip_prefix(NODE_COMMIT_ASSIGNMENT)
+        .and_then(|value| value.split_at_checked(COMMIT_HEX_DIGITS))
+        .filter(|(_, rest)| rest.chars().next().is_none_or(ends_the_pin))
+        .and_then(|(commit, _)| CommitId::parse(commit))
+        .ok_or_else(|| NodeCommitError::Malformed(String::from(line)))
 }
 
-/// Whether a git URL names `base/base`: case-insensitive, with or without `.git` and a trailing `/`.
+/// Whether `c` may follow the commit: POSIX `[[:space:]]` or `#`, as in [`WATCH_PIN_PATTERN`].
+const fn ends_the_pin(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\x0B' | '\x0C' | '\r' | '#')
+}
+
+/// A git URL reduced to `host/owner/repo`, lowercase: any scheme (`https`, `http`, `ssh`, `git`,
+/// with `git+` stripped by the caller for lock sources) or the scp form `user@host:owner/repo`,
+/// without a `user@` part, a port, a `www.` prefix, `.git` or a trailing `/`.
+fn normalised_repo(url: &str) -> String {
+    let url = url.to_ascii_lowercase();
+    let (location, scp_form) = url
+        .split_once("://")
+        .map_or((url.as_str(), true), |(_, rest)| (rest, false));
+    let split = if scp_form {
+        location.split_once(':')
+    } else {
+        location.split_once('/')
+    };
+    let (authority, path) = split.unwrap_or((location, ""));
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = host.split_once(':').map_or(host, |(host, _port)| host);
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    format!("{host}/{path}")
+}
+
+/// Whether a git URL names `base/base` on GitHub, in any spelling [`normalised_repo`] reduces.
 fn is_base_repo(url: &str) -> bool {
-    let url = url.trim_end_matches('/');
-    let url = url.strip_suffix(".git").unwrap_or(url);
-    url.eq_ignore_ascii_case(BASE_REPO)
+    normalised_repo(url) == BASE_REPO
 }
 
 /// How a git dependency selects its commit.
@@ -152,6 +197,16 @@ impl fmt::Display for GitRef {
     }
 }
 
+/// One `base/base` git dependency of a manifest.
+#[derive(Debug)]
+struct BaseDependency {
+    /// Dotted path of the dependency in its manifest.
+    key: String,
+    /// The package it names: its `package` field, else its key.
+    package: String,
+    reference: GitRef,
+}
+
 /// One way the workspace departs from `BASE_NODE_COMMIT`.
 #[derive(Debug, PartialEq, Eq)]
 enum Drift {
@@ -161,10 +216,17 @@ enum Drift {
         key: String,
         found: GitRef,
     },
-    /// A `[patch]` table that replaces the `base/base` source.
-    Patch { manifest: String, key: String },
+    /// A `[patch]` table, in a manifest or a Cargo config file, that replaces the `base/base`
+    /// source.
+    Patch { file: String, key: String },
     /// A locked package resolved from another `base/base` commit.
     Locked { package: String, resolved: String },
+    /// A `base/base` dependency with no lockfile package resolved from `base/base`.
+    Unlocked {
+        manifest: String,
+        key: String,
+        package: String,
+    },
 }
 
 impl fmt::Display for Drift {
@@ -175,12 +237,22 @@ impl fmt::Display for Drift {
                 key,
                 found,
             } => write!(f, "{manifest}: `{key}` has {found}"),
-            Self::Patch { manifest, key } => {
-                write!(f, "{manifest}: `{key}` replaces the base/base source")
+            Self::Patch { file, key } => {
+                write!(f, "{file}: `{key}` replaces the base/base source")
             }
             Self::Locked { package, resolved } => {
                 write!(f, "{LOCKFILE}: `{package}` resolved to {resolved}")
             }
+            Self::Unlocked {
+                manifest,
+                key,
+                package,
+            } => write!(
+                f,
+                "{manifest}: `{key}` names package `{package}`, which {LOCKFILE} does not resolve \
+                 from base/base (a [patch] or source replacement outside the tree replaced it, or \
+                 the dependency is unused)"
+            ),
         }
     }
 }
@@ -190,7 +262,7 @@ impl fmt::Display for Drift {
 enum BaseRevError {
     /// A file the check needs could not be read.
     Read { path: String, source: io::Error },
-    /// A manifest or the lockfile is not valid TOML.
+    /// A manifest, a Cargo config file or the lockfile is not valid TOML.
     Toml {
         path: String,
         source: toml::de::Error,
@@ -242,7 +314,10 @@ impl std::error::Error for BaseRevError {}
 #[derive(Debug, Default)]
 struct Report {
     manifests: usize,
-    dependencies: usize,
+    /// Every `base/base` dependency seen, with the manifest that declares it.
+    dependencies: Vec<(String, BaseDependency)>,
+    /// Names of the lockfile packages resolved from `base/base`.
+    locked_names: BTreeSet<String>,
     locked: usize,
     drift: Vec<Drift>,
 }
@@ -253,41 +328,57 @@ impl Report {
         self.manifests = self.manifests.saturating_add(1);
         let mut found = Vec::new();
         base_dependencies(manifest, "", &mut found);
-        self.dependencies = self.dependencies.saturating_add(found.len());
-        self.drift.extend(
-            found
-                .into_iter()
-                .filter(|(_, reference)| !reference.pins(commit))
-                .map(|(key, reference)| Drift::Dependency {
+        for dependency in found {
+            if !dependency.reference.pins(commit) {
+                self.drift.push(Drift::Dependency {
                     manifest: String::from(path),
-                    key,
-                    found: reference,
-                }),
-        );
+                    key: dependency.key.clone(),
+                    found: dependency.reference.clone(),
+                });
+            }
+            self.dependencies.push((String::from(path), dependency));
+        }
+        self.patches(path, manifest);
+    }
+
+    /// Records the `[patch]` tables of a manifest or a Cargo config file that name `base/base`.
+    fn patches(&mut self, path: &str, table: &Table) {
         self.drift
-            .extend(base_patches(manifest).map(|source| Drift::Patch {
-                manifest: String::from(path),
+            .extend(base_patches(table).map(|source| Drift::Patch {
+                file: String::from(path),
                 key: format!("patch.\"{source}\""),
             }));
     }
 
     /// Records the lockfile's packages resolved from `base/base`.
     fn lock(&mut self, lock: &Table, commit: CommitId<'_>) {
-        for (package, resolved) in locked_base_packages(lock) {
+        for (name, label, resolved) in locked_base_packages(lock) {
             self.locked = self.locked.saturating_add(1);
+            self.locked_names.insert(String::from(name));
             if resolved != commit.0 {
                 self.drift.push(Drift::Locked {
-                    package,
+                    package: label,
                     resolved: String::from(resolved),
                 });
             }
         }
     }
 
-    fn verdict(self, commit: CommitId<'_>) -> Result<String, BaseRevError> {
-        if self.dependencies == 0 {
+    fn verdict(mut self, commit: CommitId<'_>) -> Result<String, BaseRevError> {
+        if self.dependencies.is_empty() {
             return Err(BaseRevError::NoBaseDependency);
         }
+        let unlocked = self
+            .dependencies
+            .iter()
+            .filter(|(_, dependency)| !self.locked_names.contains(&dependency.package))
+            .map(|(manifest, dependency)| Drift::Unlocked {
+                manifest: manifest.clone(),
+                key: dependency.key.clone(),
+                package: dependency.package.clone(),
+            })
+            .collect::<Vec<_>>();
+        self.drift.extend(unlocked);
         if !self.drift.is_empty() {
             return Err(BaseRevError::Drift {
                 commit: commit.to_string(),
@@ -297,20 +388,26 @@ impl Report {
         Ok(format!(
             "check-base-rev PASS: {} base/base dependencies in {} manifests and {} locked packages \
              pin {commit}, the BASE_NODE_COMMIT of {INSTALL_SCRIPT}",
-            self.dependencies, self.manifests, self.locked,
+            self.dependencies.len(),
+            self.manifests,
+            self.locked,
         ))
     }
 }
 
-/// Every `base/base` git dependency in `table` at any depth, as (dotted key, reference).
-fn base_dependencies(table: &Table, prefix: &str, found: &mut Vec<(String, GitRef)>) {
+/// Every `base/base` git dependency in `table` at any depth.
+fn base_dependencies(table: &Table, prefix: &str, found: &mut Vec<BaseDependency>) {
     for (name, value) in table {
         let key = dotted(prefix, name);
         match value {
             Value::Table(inner) => {
                 base_dependencies(inner, &key, found);
                 if string_at(inner, "git").is_some_and(is_base_repo) {
-                    found.push((key, GitRef::of(inner)));
+                    found.push(BaseDependency {
+                        package: String::from(string_at(inner, "package").unwrap_or(name)),
+                        reference: GitRef::of(inner),
+                        key,
+                    });
                 }
             }
             Value::Array(items) => {
@@ -331,9 +428,9 @@ fn dotted(prefix: &str, key: &str) -> String {
     }
 }
 
-/// The `[patch.<source>]` keys of `manifest` that name `base/base`.
-fn base_patches(manifest: &Table) -> impl Iterator<Item = &str> {
-    manifest
+/// The `[patch.<source>]` keys of a manifest or Cargo config file that name `base/base`.
+fn base_patches(table: &Table) -> impl Iterator<Item = &str> {
+    table
         .get("patch")
         .and_then(Value::as_table)
         .into_iter()
@@ -342,8 +439,8 @@ fn base_patches(manifest: &Table) -> impl Iterator<Item = &str> {
         .filter(|source| is_base_repo(source))
 }
 
-/// Every lockfile package resolved from `base/base`, as (`name version`, resolved commit).
-fn locked_base_packages(lock: &Table) -> Vec<(String, &str)> {
+/// Every lockfile package resolved from `base/base`, as (name, `name version`, resolved commit).
+fn locked_base_packages(lock: &Table) -> Vec<(&str, String, &str)> {
     lock.get("package")
         .and_then(Value::as_array)
         .into_iter()
@@ -353,7 +450,8 @@ fn locked_base_packages(lock: &Table) -> Vec<(String, &str)> {
             let source = string_at(package, "source")?;
             let (locator, resolved) = source.strip_prefix("git+")?.split_once('#')?;
             let url = locator.split('?').next().unwrap_or(locator);
-            is_base_repo(url).then(|| (package_label(package), resolved))
+            let name = string_at(package, "name")?;
+            is_base_repo(url).then(|| (name, package_label(package), resolved))
         })
         .collect()
 }
@@ -388,6 +486,18 @@ fn members(root_manifest: &Table) -> Result<Vec<&str>, BaseRevError> {
         .collect()
 }
 
+/// The text of `path`, or `None` when the file does not exist.
+fn read_optional(workspace_root: &Path, path: &str) -> Result<Option<String>, BaseRevError> {
+    match fs::read_to_string(workspace_root.join(path)) {
+        Ok(text) => Ok(Some(text)),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(BaseRevError::Read {
+            path: String::from(path),
+            source,
+        }),
+    }
+}
+
 fn read(workspace_root: &Path, path: &str) -> Result<String, BaseRevError> {
     fs::read_to_string(workspace_root.join(path)).map_err(|source| BaseRevError::Read {
         path: String::from(path),
@@ -395,11 +505,15 @@ fn read(workspace_root: &Path, path: &str) -> Result<String, BaseRevError> {
     })
 }
 
-fn parse(workspace_root: &Path, path: &str) -> Result<Table, BaseRevError> {
-    toml::from_str(&read(workspace_root, path)?).map_err(|source| BaseRevError::Toml {
+fn parse_toml(path: &str, text: &str) -> Result<Table, BaseRevError> {
+    toml::from_str(text).map_err(|source| BaseRevError::Toml {
         path: String::from(path),
         source,
     })
+}
+
+fn parse(workspace_root: &Path, path: &str) -> Result<Table, BaseRevError> {
+    parse_toml(path, &read(workspace_root, path)?)
 }
 
 /// Runs the check on the workspace at `workspace_root`.
@@ -421,6 +535,11 @@ fn check_workspace(workspace_root: &Path) -> Result<String, BaseRevError> {
         let path = format!("{}/{ROOT_MANIFEST}", member.trim_end_matches('/'));
         report.manifest(&path, &parse(workspace_root, &path)?, commit);
     }
+    for config in CARGO_CONFIGS {
+        if let Some(text) = read_optional(workspace_root, config)? {
+            report.patches(config, &parse_toml(config, &text)?);
+        }
+    }
     report.lock(&parse(workspace_root, LOCKFILE)?, commit);
     report.verdict(commit)
 }
@@ -430,8 +549,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        BaseRevError, CommitId, Drift, GitRef, NodeCommitError, check_workspace, is_base_repo,
-        node_commit,
+        BaseRevError, CommitId, Drift, GitRef, NodeCommitError, WATCH_PIN_PATTERN, check_workspace,
+        is_base_repo, node_commit,
     };
     use crate::scratch::Scratch;
 
@@ -476,6 +595,18 @@ mod tests {
          base-common-evm.workspace = true\n\
          base-common-chains.workspace = true\n";
 
+    /// One `[[package]]` entry resolved from the git `url` at `resolved`.
+    fn locked_git_package(name: &str, url: &str, resolved: &str) -> String {
+        format!(
+            "\n[[package]]\n\
+             name = \"{name}\"\n\
+             version = \"0.0.0\"\n\
+             source = \"git+{url}?rev={resolved}#{resolved}\"\n"
+        )
+    }
+
+    /// The lockfile of [`root_manifest`]: both base crates (`base-common-evm` at `resolved`), a
+    /// registry crate and the member.
     fn lockfile(resolved: &str) -> String {
         format!(
             "version = 4\n\
@@ -511,6 +642,17 @@ mod tests {
         scratch
     }
 
+    /// The fixture workspace whose pins all agree on [`PINNED`].
+    fn pinned_workspace() -> Scratch {
+        let rev = format!("rev = \"{PINNED}\"");
+        workspace(
+            &install_script(PINNED),
+            &root_manifest(&rev),
+            MEMBER_MANIFEST,
+            &lockfile(PINNED),
+        )
+    }
+
     /// The reference commit and the drift of a failed check.
     fn reported(result: Result<String, BaseRevError>) -> (String, Vec<Drift>) {
         assert!(
@@ -530,12 +672,25 @@ mod tests {
         drift
     }
 
+    fn unlocked(manifest: &str, key: &str, package: &str) -> Drift {
+        Drift::Unlocked {
+            manifest: String::from(manifest),
+            key: String::from(key),
+            package: String::from(package),
+        }
+    }
+
     #[test]
     fn base_rev_reads_node_commit_from_install_script() {
-        let script = install_script(PINNED);
-        assert_eq!(node_commit(&script), Ok(CommitId(PINNED)));
-        let quoted = format!("BASE_NODE_COMMIT=\"{PINNED}\"; export BASE_NODE_COMMIT\n");
-        assert_eq!(node_commit(&quoted), Ok(CommitId(PINNED)));
+        assert_eq!(node_commit(&install_script(PINNED)), Ok(CommitId(PINNED)));
+        for line in [
+            format!("BASE_NODE_COMMIT={PINNED}"),
+            format!("BASE_NODE_COMMIT={PINNED}# no space before the comment"),
+            format!("BASE_NODE_COMMIT={PINNED}\t# tab"),
+            format!("BASE_NODE_COMMIT={PINNED}\r"),
+        ] {
+            assert_eq!(node_commit(&line), Ok(CommitId(PINNED)), "{line:?}");
+        }
     }
 
     #[test]
@@ -544,18 +699,45 @@ mod tests {
             node_commit("VERSION=v1.5.1\n# BASE_NODE_COMMIT=abc\n"),
             Err(NodeCommitError::Missing)
         );
-        let twice = format!("BASE_NODE_COMMIT={PINNED}\nBASE_NODE_COMMIT={OTHER}\n");
+        assert_eq!(
+            node_commit(&format!("export BASE_NODE_COMMIT={PINNED}\n")),
+            Err(NodeCommitError::Missing),
+            "the watch reads only a plain assignment"
+        );
+        let twice = format!("BASE_NODE_COMMIT={PINNED}\n  BASE_NODE_COMMIT={OTHER}\n");
         assert_eq!(node_commit(&twice), Err(NodeCommitError::Repeated));
         let upper = PINNED.replace('1', "A");
         let long = format!("{PINNED}0");
-        for value in ["990694f", upper.as_str(), long.as_str(), ""] {
-            let script = format!("BASE_NODE_COMMIT={value}\n");
+        // Each of these the weekly watch's `sed` would not read; the check must refuse them too.
+        for line in [
+            String::from("BASE_NODE_COMMIT=990694f"),
+            format!("BASE_NODE_COMMIT={upper}"),
+            format!("BASE_NODE_COMMIT={long}"),
+            String::from("BASE_NODE_COMMIT="),
+            format!("BASE_NODE_COMMIT=\"{PINNED}\""),
+            format!("BASE_NODE_COMMIT='{PINNED}'"),
+            format!("BASE_NODE_COMMIT={PINNED}; export BASE_NODE_COMMIT"),
+            format!("  BASE_NODE_COMMIT={PINNED}"),
+        ] {
             assert_eq!(
-                node_commit(&script),
-                Err(NodeCommitError::Malformed(String::from(value))),
-                "{value:?} is not a full lowercase commit id"
+                node_commit(&line),
+                Err(NodeCommitError::Malformed(line.clone())),
+                "{line:?} does not match {WATCH_PIN_PATTERN}"
             );
         }
+    }
+
+    #[test]
+    fn base_rev_node_commit_grammar_is_the_upgrade_watchs() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest_dir.parent().unwrap_or(&manifest_dir);
+        let watch = std::fs::read_to_string(root.join(".github/workflows/base-upgrade-watch.yml"))
+            .expect("read base-upgrade-watch.yml");
+        let sed = format!("sed -nE 's/{WATCH_PIN_PATTERN}/\\1/p' scripts/base-anvil/install.sh");
+        assert!(
+            watch.contains(&sed),
+            "base-upgrade-watch.yml must read the pin with `{sed}`; change node_commit with it"
+        );
     }
 
     #[test]
@@ -565,6 +747,12 @@ mod tests {
             "https://github.com/base/base.git",
             "https://github.com/base/base/",
             "https://GitHub.com/Base/Base",
+            "http://github.com/base/base",
+            "https://www.github.com/base/base",
+            "git://github.com/base/base",
+            "ssh://git@github.com/base/base.git",
+            "ssh://git@github.com:22/base/base",
+            "git@github.com:base/base.git",
         ] {
             assert!(is_base_repo(url), "{url}");
         }
@@ -572,6 +760,10 @@ mod tests {
             "https://github.com/base/base-anvil",
             "https://github.com/base/basex",
             "https://github.com/someone/base",
+            "https://github.com/base/base/tree/main",
+            "https://gitlab.com/base/base",
+            "git@github.com:base/base-anvil.git",
+            "../base",
         ] {
             assert!(!is_base_repo(url), "{url}");
         }
@@ -579,13 +771,7 @@ mod tests {
 
     #[test]
     fn base_rev_passes_when_manifests_and_lock_pin_the_node_commit() {
-        let rev = format!("rev = \"{PINNED}\"");
-        let ws = workspace(
-            &install_script(PINNED),
-            &root_manifest(&rev),
-            MEMBER_MANIFEST,
-            &lockfile(PINNED),
-        );
+        let ws = pinned_workspace();
         let summary = check_workspace(ws.root()).expect("pins agree");
         assert!(
             summary.contains("2 base/base dependencies in 2 manifests and 2 locked packages"),
@@ -678,17 +864,90 @@ mod tests {
             root_manifest(&rev)
         );
         let ws = workspace(&install_script(PINNED), &root, &member, &lockfile(PINNED));
+        let key = "target.cfg(unix).dev-dependencies.base-precompiles";
         assert_eq!(
             drift_of(check_workspace(ws.root())),
             [
                 Drift::Patch {
-                    manifest: String::from("Cargo.toml"),
+                    file: String::from("Cargo.toml"),
                     key: String::from("patch.\"https://github.com/base/base\""),
                 },
                 Drift::Dependency {
                     manifest: String::from("crates/sim/Cargo.toml"),
-                    key: String::from("target.cfg(unix).dev-dependencies.base-precompiles"),
+                    key: String::from(key),
                     found: GitRef::Rev(String::from(OTHER)),
+                },
+                unlocked("crates/sim/Cargo.toml", key, "base-precompiles"),
+            ]
+        );
+    }
+
+    #[test]
+    fn base_rev_fails_on_a_patch_in_the_cargo_config() {
+        let ws = pinned_workspace();
+        let source = "ssh://git@github.com/base/base.git";
+        ws.write(
+            ".cargo/config.toml",
+            &format!(
+                "[alias]\nxtask = \"run -q -p xtask --\"\n\n\
+                 [patch.\"{source}\"]\n\
+                 base-common-evm = {{ path = \"../base/crates/common/evm\" }}\n"
+            ),
+        );
+        // A path patch leaves the package without a `base/base` source in the lock.
+        let lock = format!(
+            "version = 4\n{}\n[[package]]\nname = \"base-common-evm\"\nversion = \"0.0.0\"\n",
+            locked_git_package("base-common-chains", "https://github.com/base/base", PINNED)
+        );
+        ws.write("Cargo.lock", &lock);
+        assert_eq!(
+            drift_of(check_workspace(ws.root())),
+            [
+                Drift::Patch {
+                    file: String::from(".cargo/config.toml"),
+                    key: format!("patch.\"{source}\""),
+                },
+                unlocked(
+                    "Cargo.toml",
+                    "workspace.dependencies.base-common-evm",
+                    "base-common-evm"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn base_rev_fails_on_another_url_spelling_in_manifest_and_lock() {
+        let url = "ssh://git@github.com/base/base.git";
+        let member = format!(
+            "{MEMBER_MANIFEST}\n\
+             [dependencies.base-precompiles]\n\
+             git = \"{url}\"\n\
+             rev = \"{OTHER}\"\n"
+        );
+        let lock = format!(
+            "{}{}",
+            lockfile(PINNED),
+            locked_git_package("base-precompiles", url, OTHER)
+        );
+        let rev = format!("rev = \"{PINNED}\"");
+        let ws = workspace(
+            &install_script(PINNED),
+            &root_manifest(&rev),
+            &member,
+            &lock,
+        );
+        assert_eq!(
+            drift_of(check_workspace(ws.root())),
+            [
+                Drift::Dependency {
+                    manifest: String::from("crates/sim/Cargo.toml"),
+                    key: String::from("dependencies.base-precompiles"),
+                    found: GitRef::Rev(String::from(OTHER)),
+                },
+                Drift::Locked {
+                    package: String::from("base-precompiles 0.0.0"),
+                    resolved: String::from(OTHER),
                 },
             ]
         );
@@ -709,6 +968,47 @@ mod tests {
                 package: String::from("base-common-evm 0.0.0"),
                 resolved: String::from(OTHER),
             }]
+        );
+    }
+
+    #[test]
+    fn base_rev_fails_when_the_lock_resolves_no_base_package() {
+        let ws = pinned_workspace();
+        ws.write("Cargo.lock", "version = 4\n");
+        assert_eq!(
+            drift_of(check_workspace(ws.root())),
+            [
+                unlocked(
+                    "Cargo.toml",
+                    "workspace.dependencies.base-common-chains",
+                    "base-common-chains"
+                ),
+                unlocked(
+                    "Cargo.toml",
+                    "workspace.dependencies.base-common-evm",
+                    "base-common-evm"
+                ),
+            ],
+            "an empty lock side never passes"
+        );
+    }
+
+    #[test]
+    fn base_rev_matches_a_renamed_dependency_by_its_package() {
+        let rev = format!("rev = \"{PINNED}\"");
+        let root = root_manifest(&rev).replace(
+            "base-common-evm = {",
+            "evm = { package = \"base-common-evm\",",
+        );
+        let ws = workspace(
+            &install_script(PINNED),
+            &root,
+            MEMBER_MANIFEST,
+            &lockfile(PINNED),
+        );
+        assert!(
+            check_workspace(ws.root()).is_ok(),
+            "`package` names the locked crate"
         );
     }
 
