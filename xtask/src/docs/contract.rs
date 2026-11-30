@@ -3,10 +3,16 @@
 //! exports `undefined`); a renamed `showAskAi`, slot, token or `data-v-*` hook simply stops
 //! matching; and a moved attribute or a renamed element un-styles a page without any warning.
 //!
+//! The theme is plain, unlayered CSS that wins because every rule of Vocs' main stylesheet sits in a
+//! cascade layer. The contract checks that premise too: the stylesheets the pages link stay
+//! layered (Vocs' generated code-group icons aside, which may only style code titles), their
+//! important declarations, which beat any plain rule, match the audited list, and the installed
+//! Vocs is the audited version.
+//!
 //! The checks read the Vocs output (`.html` pages, `assets/*.css`, `assets/*.js` and the search
-//! index, never rustdoc) and the few files of the installed Vocs package that wire the
-//! `OutlineFooter` slot, which no built file proves. Neither is changed by `docs assemble`, so it
-//! runs them before it changes anything.
+//! index, never rustdoc) and a few files of the installed Vocs package: its `package.json`, and the
+//! files that wire the `OutlineFooter` slot, which no built file proves. Neither is changed by
+//! `docs assemble`, so it runs them before it changes anything.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -76,10 +82,90 @@ pub(super) const SHIKI_REPLACEMENTS: [ShikiReplacement; 3] = [
         to: "var(--gl-ink-3)",
     },
 ];
-/// `!important` declarations in the Vocs stylesheets the pages link (Vocs 2.14.1). A layered
-/// important beats the theme's plain rules, so a new one may silently cancel a theme rule: when
-/// the count changes, re-check Vocs' important declarations against `_root.css`, then update it.
-const AUDITED_VOCS_IMPORTANT: usize = 57;
+/// The Vocs release `_root.css` was audited against. The theme cancels some of Vocs' chrome
+/// property by property, and a release that draws it with another property passes every other
+/// check, so an upgrade fails here until the overrides are re-checked.
+const AUDITED_VOCS_VERSION: &str = "2.14.1";
+/// What a Vocs upgrade must re-check: the chrome `_root.css` cancels property by property.
+const VOCS_PROPERTY_OVERRIDES: &str = "the inline-code border, the table wrapper's border, radius and margins, the h2 top border, the pager's border and padding, the sidebar's active background, the OpenAPI placeholder opacity and the top-nav arrow colour";
+/// Every `!important` declaration in the Vocs stylesheets the pages link (Vocs 2.14.1), as
+/// [`important_declarations`] writes it: enclosing at-rules (cascade layers left out), selector,
+/// then `{property}`; sorted. A layered important beats every plain rule of the theme, so an
+/// added one may silently cancel a theme rule: check it against `_root.css`, then update the list.
+const AUDITED_VOCS_IMPORTANT: [&str; 57] = [
+    r".twoslash-popup-docs li{margin-bottom}",
+    r".twoslash-tag-annotate-line{border-color}",
+    r".twoslash-tag-error-line{border-color}",
+    r".twoslash-tag-log-line{border-color}",
+    r".twoslash-tag-warn-line{border-color}",
+    r".twoslash:hover [data-v-twoslash-trigger]{cursor}",
+    r".vocs\:backdrop-blur-md\!{--tw-backdrop-blur}",
+    r".vocs\:backdrop-blur-md\!{-webkit-backdrop-filter}",
+    r".vocs\:backdrop-blur-md\!{backdrop-filter}",
+    r".vocs\:bg-surfaceTint\/20\!{background-color}",
+    r".vocs\:data-active\:text-accent8\![data-active]{color}",
+    r".vocs\:data-checked\:text-accent8\![data-checked]{color}",
+    r".vocs\:h-10\!{height}",
+    r".vocs\:w-\[290px\]\!{width}",
+    r".vocs\:z-50\!{z-index}",
+    r":is(article[data-v-content],[data-v-openapi-intro],[data-v-openapi-guide])>:not(:is(hgroup[data-v],h1[data-v]))+h2:not(:only-child){margin-top}",
+    r"@media (width<=748px) [data-v-steps] [data-v-callout] [data-v-code-container]{margin-left}",
+    r"@media (width<=748px) [data-v-steps] [data-v-callout]{margin-left}",
+    r"@media (width<=748px) [data-v-steps] [data-v-code-container]{margin-left}",
+    r"@media (width>=1080px) [data-v-sidebar] [data-v-logo-link]{display}",
+    r"@media (width>=1376px) [data-v-content-width=full]:has([data-v-openapi-landing],[data-v-openapi-guide]) [data-v-gutter-right]{right}",
+    r"@media not all and (width>=748px) [data-v-changelog] div[data-v-table-wrapper]{margin-inline}",
+    r"@supports (color:color-mix(in lab, red, red)) .vocs\:bg-surfaceTint\/20\!{background-color}",
+    r"@supports (color:color-mix(in lab, red, red)) [data-v-context=danger] code[data-v]:is([data-v-context=danger] code[data-v]){background-color}",
+    r"@supports (color:color-mix(in lab, red, red)) [data-v-context=info] code[data-v]:is([data-v-context=info] code[data-v]){background-color}",
+    r"@supports (color:color-mix(in lab, red, red)) [data-v-context=note] code[data-v]:is([data-v-context=note] code[data-v]){background-color}",
+    r"@supports (color:color-mix(in lab, red, red)) [data-v-context=success] :is(code[data-v],span.shiki):is([data-v-context=success] :is(code[data-v],span.shiki)){background-color}",
+    r"@supports (color:color-mix(in lab, red, red)) [data-v-context=tip] :is(code[data-v],span.shiki):is([data-v-context=tip] :is(code[data-v],span.shiki)){background-color}",
+    r"@supports (color:color-mix(in lab, red, red)) [data-v-context=warning] code[data-v]:is([data-v-context=warning] code[data-v]){background-color}",
+    r"[data-v-changelog] div[data-v-table-wrapper]{margin-inline}",
+    r"[data-v-content-width=full]:has([data-v-openapi-landing],[data-v-openapi-guide]) [data-v-footer]{max-width}",
+    r"[data-v-content]>:is(p,h3,h4,h5,h6,hgroup,strong,a,blockquote,ol,ul)+:is(p,h3,h4,h5,h6,hgroup,strong,a,blockquote,ol,ul),[data-v-content]>h2[data-v]+h3[data-v]{margin-top}",
+    r"[data-v-context=danger] code[data-v]:is([data-v-context=danger] code[data-v]){background-color}",
+    r"[data-v-context=info] code[data-v]:is([data-v-context=info] code[data-v]){background-color}",
+    r"[data-v-context=note] code[data-v]:is([data-v-context=note] code[data-v]){background-color}",
+    r"[data-v-context=success] :is(code[data-v],span.shiki):is([data-v-context=success] :is(code[data-v],span.shiki)){background-color}",
+    r"[data-v-context=tip] :is(code[data-v],span.shiki):is([data-v-context=tip] :is(code[data-v],span.shiki)){background-color}",
+    r"[data-v-context=warning] code[data-v]:is([data-v-context=warning] code[data-v]){background-color}",
+    r"[data-v-openapi-disclosure-header]{margin}",
+    r"[data-v-openapi-disclosure-header]{padding}",
+    r"[data-v-openapi-endpoint-path]{padding-inline}",
+    r"[data-v-openapi-h1],[data-v-openapi-h2],[data-v-openapi-info-title]{margin-top}",
+    r"[data-v-openapi-operation-title]{margin-top}",
+    r"[data-v-openapi-operation-title]{scroll-margin-top}",
+    r"[data-v-openapi-property-head] .heading-anchor{margin-left}",
+    r"[data-v-openapi-property-required]{font-size}",
+    r"[data-v-openapi-property-required]{padding-block}",
+    r"[data-v-openapi-property-required]{padding-inline}",
+    r"[data-v-openapi-sample] [data-v-openapi-token=key]{color}",
+    r"[data-v-openapi-sample] [data-v-openapi-token=value]{color}",
+    r"[data-v-openapi-type]{font-size}",
+    r"[data-v-openapi-values-item]{padding-inline}",
+    r"[data-v-step-title]:before{content}",
+    r"[data-v-step-title]{scroll-margin-top}",
+    r"[hidden]:where(:not([hidden=until-found])){display}",
+    r"hgroup[data-v]:not(:last-child),:is(article[data-v-content],[data-v-openapi-intro],[data-v-openapi-guide])>h1[data-v]:not(:last-child){margin-block-end}",
+    r"sup[data-v]>a{color}",
+];
+/// File-name prefix of the stylesheet Vocs generates for code-group and code-title icons. It is
+/// unlayered and linked after `_root.css`, so it may only style those titles.
+const GROUP_ICONS_PREFIX: &str = "vocs-group-icons-";
+/// The attributes every selector of that stylesheet must qualify.
+const GROUP_ICON_HOOKS: [&str; 2] = ["data-v-code-group-tab", "data-v-code-title"];
+/// At-rules a Vocs stylesheet may hold outside a cascade layer: a layer itself, and those that
+/// hold no style rule (Tailwind registers its custom properties and keyframes at the top level).
+const UNLAYERED_AT_RULES: [&str; 6] = [
+    "layer",
+    "charset",
+    "property",
+    "keyframes",
+    "font-face",
+    "counter-style",
+];
 /// Tokens the theme sets that only a Vocs stylesheet loaded on demand reads, and where they show.
 const LAZY_CSS_TOKENS: [(&str, &str); 1] = [(
     "--vocs-text-color-link-hover",
@@ -212,6 +298,21 @@ pub(super) fn assert_built_site(dist_public: &Path, vocs_package: &Path) -> Resu
         );
     }
     let vocs_css = VocsCss::new(&bundle, &linked_names);
+    violations.extend(
+        bundle
+            .stylesheets
+            .iter()
+            .filter(|(name, _)| linked_names.contains(*name))
+            .flat_map(|(name, css)| sheet_cascade_violations(name, css)),
+    );
+    violations.extend(
+        match fs::read_to_string(vocs_package.join("package.json")) {
+            Ok(package) => vocs_version_violations(&package),
+            Err(e) => vec![format!(
+                "cannot read vocs/package.json: {e} (run `npm --prefix apps/docs ci`)"
+            )],
+        },
+    );
     violations.extend(spec_prose_violations(&pages));
     violations.extend(shiki_replacement_violations(&pages));
     violations.extend(bundle_violations(&bundle));
@@ -519,17 +620,259 @@ fn lightning_toggle_violations(css: &str, vocs_css: &str) -> Vec<String> {
         .collect()
 }
 
-/// A changed number of `!important` declarations in the Vocs stylesheets the pages link.
+/// `css` without its comments; quoted strings are kept as written.
+fn without_css_comments(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut quote: Option<char> = None;
+    let mut chars = css.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(open) = quote {
+            out.push(ch);
+            if ch == '\\' {
+                out.extend(chars.next());
+            } else if ch == open {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            let mut prev = ' ';
+            for next in chars.by_ref() {
+                if prev == '*' && next == '/' {
+                    break;
+                }
+                prev = next;
+            }
+            out.push(' ');
+            continue;
+        }
+        if matches!(ch, '"' | '\'') {
+            quote = Some(ch);
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// One step of a walk over comment-free CSS.
+#[derive(Debug, PartialEq, Eq)]
+enum CssStep<'a> {
+    /// A block opens, with its prelude: an at-rule or a selector list.
+    Open(&'a str),
+    /// A declaration or a statement, ended by `;` or by its block's `}`.
+    Item(&'a str),
+    /// The innermost block closes.
+    Close,
+}
+
+/// The steps of comment-free `css`. Braces and semicolons inside strings, parentheses (an
+/// unquoted `url(…)`) or after a backslash do not count.
+fn css_steps(css: &str) -> Vec<CssStep<'_>> {
+    let mut steps = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut parens = 0_usize;
+    let mut start = 0_usize;
+    for (idx, ch) in css.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(open) = quote {
+            match ch {
+                '\\' => escaped = true,
+                _ if ch == open => quote = None,
+                _ => {}
+            }
+            continue;
+        }
+        let text = || css.get(start..idx).unwrap_or("").trim();
+        match ch {
+            '\\' => escaped = true,
+            '"' | '\'' => quote = Some(ch),
+            '(' => parens = parens.saturating_add(1),
+            ')' => parens = parens.saturating_sub(1),
+            '{' if parens == 0 => {
+                steps.push(CssStep::Open(text()));
+                start = idx.saturating_add(1);
+            }
+            ';' | '}' if parens == 0 => {
+                if !text().is_empty() {
+                    steps.push(CssStep::Item(text()));
+                }
+                if ch == '}' {
+                    steps.push(CssStep::Close);
+                }
+                start = idx.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    steps
+}
+
+/// True when the at-rule or statement `text` starts with `@{name}`, in any case.
+fn is_at_rule(text: &str, name: &str) -> bool {
+    text.strip_prefix('@').is_some_and(|rest| {
+        rest.get(..name.len())
+            .is_some_and(|word| word.eq_ignore_ascii_case(name))
+            && rest
+                .get(name.len()..)
+                .is_some_and(|tail| !tail.starts_with(is_ident_char))
+    })
+}
+
+/// Every `!important` declaration in `css` as its enclosing at-rule and selector preludes
+/// (cascade layers left out), joined by spaces, then `{property}`.
+fn important_declarations(css: &str) -> Vec<String> {
+    let css = without_css_comments(css);
+    let mut found = Vec::new();
+    let mut open: Vec<&str> = Vec::new();
+    for step in css_steps(&css) {
+        match step {
+            CssStep::Open(prelude) => open.push(prelude),
+            CssStep::Close => {
+                open.pop();
+            }
+            CssStep::Item(item) => {
+                let lower = item.to_ascii_lowercase();
+                let important = lower.match_indices('!').any(|(idx, _)| {
+                    lower
+                        .get(idx.saturating_add(1)..)
+                        .is_some_and(|rest| rest.trim_start().starts_with("important"))
+                });
+                if let Some((property, _)) = item.split_once(':').filter(|_| important) {
+                    let context: Vec<&str> = open
+                        .iter()
+                        .copied()
+                        .filter(|prelude| !is_at_rule(prelude, "layer"))
+                        .collect();
+                    found.push(format!("{}{{{}}}", context.join(" "), property.trim()));
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The entries of sorted `found` that sorted `audited` lacks (added), and the reverse (removed),
+/// counting repeats.
+fn fingerprint_diff<'a>(found: &'a [String], audited: &[&'a str]) -> (Vec<&'a str>, Vec<&'a str>) {
+    let (mut added, mut removed) = (Vec::new(), Vec::new());
+    let (mut new, mut old) = (
+        found.iter().map(String::as_str).peekable(),
+        audited.iter().copied().peekable(),
+    );
+    loop {
+        match (new.peek(), old.peek()) {
+            (Some(a), Some(b)) if a == b => {
+                new.next();
+                old.next();
+            }
+            (Some(a), Some(b)) if a < b => added.extend(new.next()),
+            (Some(_) | None, Some(_)) => removed.extend(old.next()),
+            (Some(_), None) => added.extend(new.next()),
+            (None, None) => break,
+        }
+    }
+    (added, removed)
+}
+
+/// A change in the important declarations of the Vocs stylesheets the pages link: an added one
+/// may cancel a theme rule (a swap keeps the count, so the declarations themselves are compared).
 fn vocs_important_violations(linked: &str) -> Vec<String> {
-    let count = linked.matches("!important").count();
-    (count != AUDITED_VOCS_IMPORTANT)
-        .then(|| {
-            format!(
-                "Vocs' page stylesheets carry {count} `!important` declarations, not the {AUDITED_VOCS_IMPORTANT} that _root.css was audited against; a layered important beats the theme's plain rules, so re-check them against _root.css, then update AUDITED_VOCS_IMPORTANT in xtask/src/docs/contract.rs"
-            )
-        })
-        .into_iter()
-        .collect()
+    let found = important_declarations(linked);
+    let mut audited = AUDITED_VOCS_IMPORTANT.to_vec();
+    audited.sort_unstable();
+    let (added, removed) = fingerprint_diff(&found, &audited);
+    if added.is_empty() && removed.is_empty() {
+        return Vec::new();
+    }
+    vec![format!(
+        "Vocs' page stylesheets changed their important declarations (added: {added:?}; removed: {removed:?}); a layered important beats every plain rule of _root.css, so check each added one against the theme, then update AUDITED_VOCS_IMPORTANT in xtask/src/docs/contract.rs"
+    )]
+}
+
+/// The cascade premise for one stylesheet the pages link: every style rule of Vocs' own sheets
+/// sits in a cascade layer (see [`UNLAYERED_AT_RULES`]), so the theme's plain rules beat them; the
+/// unlayered code-group icons sheet may only style code titles.
+fn sheet_cascade_violations(name: &str, css: &str) -> Vec<String> {
+    let css = without_css_comments(css);
+    let steps = css_steps(&css);
+    if name.starts_with(GROUP_ICONS_PREFIX) {
+        return steps
+            .iter()
+            .filter_map(|step| match step {
+                CssStep::Open(prelude) if !prelude.starts_with('@') => Some(*prelude),
+                _ => None,
+            })
+            .flat_map(split_selector_list)
+            .filter(|selector| {
+                let parts = compounds(selector);
+                let only = match parts.as_slice() {
+                    [(_, only)] => Some(parse_compound(only)),
+                    _ => None,
+                };
+                !only.is_some_and(|compound| {
+                    compound
+                        .attrs
+                        .iter()
+                        .any(|attr| GROUP_ICON_HOOKS.contains(attr))
+                })
+            })
+            .map(|selector| {
+                format!(
+                    "assets/{name}: `{selector}` reaches past code titles; this sheet is unlayered and linked after _root.css, so it may only style one element qualified by {GROUP_ICON_HOOKS:?}"
+                )
+            })
+            .collect();
+    }
+    let mut depth = 0_usize;
+    let mut violations = Vec::new();
+    for step in &steps {
+        let top_level = depth == 0;
+        let text = match step {
+            CssStep::Open(prelude) => {
+                depth = depth.saturating_add(1);
+                prelude
+            }
+            CssStep::Item(item) => item,
+            CssStep::Close => {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+        };
+        if top_level && !UNLAYERED_AT_RULES.iter().any(|name| is_at_rule(text, name)) {
+            let head: String = text.chars().take(80).collect();
+            violations.push(format!(
+                "assets/{name}: top-level `{head}` is outside any cascade layer, so it competes with _root.css by specificity and order instead of losing to it (the theme's premise; see the _root.css header)"
+            ));
+        }
+    }
+    violations
+}
+
+/// The installed Vocs must be the release the theme was audited against.
+fn vocs_version_violations(package_json: &str) -> Vec<String> {
+    let version = serde_json::from_str::<serde_json::Value>(package_json)
+        .ok()
+        .and_then(|package| {
+            package
+                .get("version")
+                .and_then(serde_json::Value::as_str)
+                .map(String::from)
+        });
+    match version.as_deref() {
+        Some(AUDITED_VOCS_VERSION) => Vec::new(),
+        Some(other) => vec![format!(
+            "vocs is {other}, not the {AUDITED_VOCS_VERSION} that _root.css was audited against. The theme cancels {VOCS_PROPERTY_OVERRIDES} property by property, and a release that draws any of them another way passes every other check: re-check each in a browser at phone and desktop widths in both schemes, then update AUDITED_VOCS_VERSION in xtask/src/docs/contract.rs"
+        )],
+        None => vec![String::from(
+            "vocs/package.json has no string `version`, so the audited Vocs release cannot be confirmed",
+        )],
+    }
 }
 
 /// The built theme asset checked against itself, the pages and Vocs' own stylesheets.
@@ -1029,15 +1372,17 @@ fn root_css_violations(css: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::fmt::Write as _;
 
     use super::{
-        AUDITED_VOCS_IMPORTANT, AssetKind, BuiltPage, Bundle, Compound, VocsCss, asset_kind,
-        attribute_names, bundle_violations, compounds, element_name, elements,
-        lightning_toggle_violations, missing_elements, missing_hooks, page_violations,
-        parse_compound, required_structure, root_css_violations, root_stylesheet_hrefs, selectors,
+        AUDITED_VOCS_IMPORTANT, AssetKind, BuiltPage, Bundle, Compound, CssStep, VocsCss,
+        asset_kind, attribute_names, bundle_violations, compounds, css_steps, element_name,
+        elements, fingerprint_diff, important_declarations, lightning_toggle_violations,
+        missing_elements, missing_hooks, page_violations, parse_compound, required_structure,
+        root_css_violations, root_stylesheet_hrefs, selectors, sheet_cascade_violations,
         shiki_replacement_violations, single_asset, slot_wiring_violations, spec_prose_violations,
         stylesheet_hrefs, theme_asset_violations, unconsumed_vocs_tokens,
-        vocs_important_violations,
+        vocs_important_violations, vocs_version_violations, without_css_comments,
     };
 
     /// The four Lightning CSS switches as Vocs 2.14.1 minifies them.
@@ -1066,12 +1411,25 @@ mod tests {
         }
     }
 
-    /// Vocs CSS that the pages link, with Vocs 2.14.1's count of important declarations.
+    /// Minified CSS that declares exactly the audited important declarations.
+    fn audited_importants() -> String {
+        let mut css = String::new();
+        for (prelude, property) in AUDITED_VOCS_IMPORTANT
+            .iter()
+            .filter_map(|entry| entry.rsplit_once('{'))
+        {
+            let _ = write!(
+                css,
+                "{prelude}{{{}:0!important}}",
+                property.trim_end_matches('}')
+            );
+        }
+        css
+    }
+
+    /// Vocs CSS that the pages link, with Vocs 2.14.1's important declarations.
     fn vocs(linked: &str) -> VocsCss {
-        let css = format!(
-            "{linked}{}",
-            "i{x:0!important}".repeat(AUDITED_VOCS_IMPORTANT)
-        );
+        let css = format!("{linked}{}", audited_importants());
         VocsCss {
             linked: css.clone(),
             all: css,
@@ -1446,19 +1804,114 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_count_of_vocs_important_declarations_is_reported() {
-        assert!(
-            vocs_important_violations(&vocs("").linked).is_empty(),
-            "the audited count passes"
+    fn important_declarations_name_their_context_selector_and_property() {
+        let css = "/*! v */@layer base{@media (width<=748px){a,b{c:d!important;e:f}}}\
+            g{h:url(x;y)!IMPORTANT}.x\\!{i:j ! important}/* k{l:m!important} */";
+        assert_eq!(
+            important_declarations(css),
+            [".x\\!{i}", "@media (width<=748px) a,b{c}", "g{h}"],
+            "layers drop out; comments, escapes and url() semicolons do not split"
         );
-        let one_more = format!("{}h2{{padding-top:0!important}}", vocs("").linked);
-        let violations = vocs_important_violations(&one_more);
+        assert_eq!(
+            css_steps("a{--b:1}@layer x;"),
+            [
+                CssStep::Open("a"),
+                CssStep::Item("--b:1"),
+                CssStep::Close,
+                CssStep::Item("@layer x"),
+            ],
+            "a block, its declaration, and a top-level statement"
+        );
+        assert_eq!(
+            without_css_comments("a/* } */{content:'/* x */'}"),
+            "a {content:'/* x */'}",
+            "comments go, strings stay"
+        );
+    }
+
+    #[test]
+    fn vocs_important_declarations_are_compared_one_by_one() {
+        assert!(
+            vocs_important_violations(&audited_importants()).is_empty(),
+            "the audited declarations pass"
+        );
+        let swapped = format!(
+            "{}[data-v-content]>h2[data-v]{{border-top-width:1px!important}}",
+            audited_importants().replace(
+                ".twoslash-popup-docs li{margin-bottom:0!important}",
+                ".twoslash-popup-docs li{margin-bottom:0}"
+            )
+        );
+        let violations = vocs_important_violations(&swapped);
         assert!(
             violations.len() == 1
+                && violations.first().is_some_and(|v| {
+                    v.contains("added: [\"[data-v-content]>h2[data-v]{border-top-width}\"]")
+                        && v.contains("removed: [\".twoslash-popup-docs li{margin-bottom}\"]")
+                }),
+            "a swap that keeps the count is reported: {violations:?}"
+        );
+        let found = vec![String::from("a"), String::from("a"), String::from("c")];
+        assert_eq!(
+            fingerprint_diff(&found, &["a", "b"]),
+            (vec!["a", "c"], vec!["b"]),
+            "repeats count"
+        );
+    }
+
+    #[test]
+    fn vocs_stylesheets_the_pages_link_stay_layered() {
+        let layered = "/*! tailwindcss */@layer properties{@supports (x:y){*{--a:0}}}@layer theme,base;@layer vocs_base{a{color:red}}\
+            @property --tw-x{syntax:\"*\";inherits:false}@keyframes spin{to{transform:rotate(360deg)}}";
+        assert!(
+            sheet_cascade_violations("index-a.css", layered).is_empty(),
+            "layers, layer statements, registered properties, keyframes and a leading comment pass"
+        );
+        let unlayered = format!(
+            "{layered}[data-v-sidebar-item][data-active]{{background-color:var(--x)}}@media (width>1px){{p{{margin:0}}}}"
+        );
+        let violations = sheet_cascade_violations("index-a.css", &unlayered);
+        assert!(
+            violations.len() == 2
                 && violations
-                    .first()
-                    .is_some_and(|v| v.contains("58") && v.contains("AUDITED_VOCS_IMPORTANT")),
-            "{violations:?}"
+                    .iter()
+                    .all(|v| v.starts_with("assets/index-a.css: top-level")),
+            "an unlayered rule and an unlayered at-rule: {violations:?}"
+        );
+        let icons = "[data-v-code-group-tab][data-title=\"a b, c.hcl\"]::before,\n\
+            [data-v-code-title][data-title=\"a b, c.hcl\"]::before {\n  content: '';\n  background: url(\"data:image/svg+xml,%3Csvg%3E\") no-repeat;\n}";
+        assert!(
+            sheet_cascade_violations("vocs-group-icons-1.css", icons).is_empty(),
+            "the code-title icons pass"
+        );
+        let reaching = format!("{icons}[data-v-code-title] ~ p{{color:red}}h2[data-v]{{margin:0}}");
+        assert_eq!(
+            sheet_cascade_violations("vocs-group-icons-1.css", &reaching).len(),
+            2,
+            "a combinator past the title and an unrelated element are reported"
+        );
+    }
+
+    #[test]
+    fn the_installed_vocs_must_be_the_audited_release() {
+        assert!(
+            vocs_version_violations("{\"name\":\"vocs\",\"version\":\"2.14.1\"}").is_empty(),
+            "the audited release passes"
+        );
+        let newer = vocs_version_violations("{\"version\":\"2.15.0\"}");
+        assert!(
+            newer.len() == 1
+                && newer.first().is_some_and(|v| {
+                    v.contains("2.15.0")
+                        && v.contains("AUDITED_VOCS_VERSION")
+                        && v.contains("pager")
+                }),
+            "{newer:?}"
+        );
+        assert_eq!(
+            vocs_version_violations("not json").len(),
+            1,
+            "an unreadable package fails closed"
         );
     }
 
@@ -1536,10 +1989,30 @@ mod tests {
         );
         let violations =
             theme_asset_violations("assets/_root-a.css", css, &pages, &bundle(), &vocs(""));
-        assert_eq!(violations.len(), 2, "{violations:?}");
         assert!(
-            violations.iter().any(|v| v.contains("`[data-v-link]`"))
-                && violations.iter().any(|v| v.contains("`(width>=748px)`")),
+            violations.len() == 1 && violations.iter().any(|v| v.contains("`[data-v-link]`")),
+            "{violations:?}"
+        );
+        // Vocs' own important declarations name the breakpoint too, so moving it changes them.
+        let moved = vocs("[data-v-link]{}")
+            .linked
+            .replace("(width>=748px)", "(width>=768px)");
+        let violations = theme_asset_violations(
+            "assets/_root-a.css",
+            css,
+            &pages,
+            &bundle(),
+            &VocsCss {
+                linked: moved.clone(),
+                all: moved,
+            },
+        );
+        assert!(
+            violations.len() == 2
+                && violations.iter().any(|v| v.contains("`(width>=748px)`"))
+                && violations
+                    .iter()
+                    .any(|v| v.contains("important declarations")),
             "{violations:?}"
         );
     }
