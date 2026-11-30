@@ -167,3 +167,8 @@ anvil --fork-url "$RPC" --load-state "$WORK/state.json" &
 anvil --block-time 2 --port 8547 &
 # ruleid: hpm-scripts-no-impersonation-or-state-cheats
 anvil --init genesis.json &
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+"$BIN/base-anvil" \
+  --state "$WORK/state.json" &
+# ok: hpm-scripts-no-impersonation-or-state-cheats
+gh issue list --state open --limit 200 --json title

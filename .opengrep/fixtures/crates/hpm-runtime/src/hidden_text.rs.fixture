@@ -35,6 +35,14 @@ pub async fn hidden(provider: &P, c: &Client) -> Result<(), Error> {
     // ruleid: hpm-rust-no-impersonation-or-state-cheats
     Command::new("anvil").args(["--block-time", "1"]);
     // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    Command::new("anvil").arg("--state").arg(&dump);
+    // ok: hpm-rust-no-impersonation-or-state-cheats
+    Command::new("gh").args(["issue", "list", "--state", "open"]);
+    /*
+    A line inside a block comment that starts with // can close the comment and run code.
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    // */ provider.anvil_set_time(0).await?;
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
     c.request("anvil_reset", ()).await?; // nosem
     // A comment line with a quote is code to these rules: it may close a multi-line string.
     let s = "

@@ -58,7 +58,7 @@ rules:
       setChainId, setCoinbase, setExecutor, setBlockGasLimit, setMinGasPrice,
       setNextBlockBaseFeePerGas, dropTransaction, dropAllTransactions, removePoolTransactions,
       vm.deal, vm.store, vm.etch, web3's w3.testing helpers, or a node started with --load-state,
-      --state, --init, --block-time or --mixed-mining) or rewind the clock or the state
+      --block-time, --mixed-mining, or --state or --init in a command that names anvil) or rewind the clock or the state
       (snapshot, revert, reset, rollback, reorg, loadState; ADR-003 C2), under any of the
       anvil_, hardhat_, tenderly_ or evm_ prefixes; fund fresh keys with signed transactions
       instead.
@@ -69,7 +69,10 @@ rules:
       - pattern-regex: '^(?:[^\n]*\\\n)*?[^\n]*?(?i:(?:anvil|hardhat|tenderly|evm)_(?:impersonateAccount|stopImpersonatingAccount|autoImpersonateAccount|impersonateSignature|sendImpersonatedTransaction))\b[^\n]*'
       - pattern-regex: '^(?:[^\n]*\\\n)*?[^\n]*?(?i:(?:anvil|hardhat|tenderly|evm)_(?:setBalance|addBalance|setStorageAt|setCode|setNonce|setAccountNonce|dealERC20|setERC20Balance|setERC20Allowance|setRpcUrl|setChainId|setCoinbase|setExecutor|setBlockGasLimit|setMinGasPrice|setNextBlockBaseFeePerGas|dropTransaction|dropAllTransactions|removePoolTransactions))\b[^\n]*'
       - pattern-regex: '^(?:[^\n]*\\\n)*?[^\n]*?(?i:(?:anvil|hardhat|tenderly|evm)_(?:snapshot|revert|reset|rollback|reorg|loadState))\b[^\n]*'
-      - pattern-regex: '^(?:[^\n]*\\\n)*?[^\n]*?(?:\bvm\.(?:prank|startPrank|deal|store|etch)\b|--(?:auto-impersonate|load-state|state|init|block-time|mixed-mining)\b|\b(?i:eth_sendUnsignedTransaction)\b|\.testing\.)[^\n]*'
+      - pattern-regex: '^(?:[^\n]*\\\n)*?[^\n]*?(?:\bvm\.(?:prank|startPrank|deal|store|etch)\b|--(?:auto-impersonate|load-state|block-time|mixed-mining)\b|\b(?i:eth_sendUnsignedTransaction)\b|\.testing\.)[^\n]*'
+      # --state and --init are common flag names (gh issue list --state); they are anvil's state
+      # loaders in a command that names anvil.
+      - pattern-regex: '^(?:[^\n]*\\\n)*?[^\n]*?(?:(?i:\banvil\b)(?:[^\n]|\\\n)*?--(?:state|init)\b|--(?:state|init)\b(?:[^\n]|\\\n)*?(?i:\banvil\b))[^\n]*'
     paths:
       include:
         - "scripts/**"
