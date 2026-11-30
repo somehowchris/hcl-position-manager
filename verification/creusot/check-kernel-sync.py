@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """Source-parity, exact canonicalized token-stream body parity, and hygiene verifier
-between crates/hpm-kernel/src/*.rs and verification/creusot/src/*.rs (SPEC-04 §5 / ACCT-004).
+between crates/hpm-kernel/src/*.rs and verification/creusot/src/*.rs (SPEC-04 §5 / ACCT-004,
+design.md §5.6 Kernel D).
 
 Verifies with zero external Python dependencies:
-  1. Every required Kernel A/B/C public function (20 fns) AND core internal helper
-     (6 fns, incl. Knuth Algorithm D `div_u256_by_u128_unchecked_bounds` + `div_step_knuth`)
-     exists in both production `crates/hpm-kernel` and `verification/creusot` with
-     identical normalized parameter names, parameter types, and return type.
-  2. Function BODY / algorithmic parity across ALL 26 functions:
-     - 20 direct-body functions: 100% EXACT normalized Rust token-stream equality
+  1. Every required Kernel A/B/C/D public function (`EXPECTED_PUBLIC_FUNCTIONS`) AND core
+     internal helper (`EXPECTED_INTERNAL_FUNCTIONS`, incl. Knuth Algorithm D
+     `div_u256_by_u128_unchecked_bounds` + `div_step_knuth`) exists in both production
+     `crates/hpm-kernel` and `verification/creusot` with identical normalized parameter names,
+     parameter types, and return type.
+  2. Function BODY / algorithmic parity across ALL of them:
+     - direct-body functions: 100% EXACT normalized Rust token-stream equality
        (after stripping comments & Pearlite attributes `#[requires]`, `#[ensures]`,
        `#[invariant]`, `#[variant]`, `#[logic]`).
-     - 6 slice-loop functions (`checked_sum_u128`, `verify_claim_attribution`,
-       `pro_rata_allocate_u128`, `aggregate_tree_nav`, `verify_flow_rewrite`,
-       `verify_topo_order`): canonicalizes ONLY the single mechanical loop header
+     - slice-loop functions (`SLICE_LOOP_FUNCTIONS`): canonicalizes ONLY the single mechanical
+       loop header
        `for <pat> in <slice> { <body> }` <-> `let mut <idx>: usize = 0; while <idx> < <slice>.len()
        { let Some(<pat>) = <slice>.get(<idx>) else { return <err>; }; <body> <idx> += 1; }`
        (and exact 2-slice `.iter().zip(.iter[_mut]())` <-> `.get(<idx>)` + `.get[_mut](<idx>)`),
@@ -22,7 +23,8 @@ Verifies with zero external Python dependencies:
        mismatch fails immediately!
   3. Built-in `--self-test` mutation suite verifying negative cases (extra `Err(...)`
      branch, mutated arithmetic op, mutated error variant, mutated loop mutability,
-     hidden code in OOB `else` branch, restoring-vs-Knuth swap) ALL fail parity!
+     hidden code in OOB `else` branch, restoring-vs-Knuth swap, and at least one mutation per
+     Kernel D function and per Kernel C gate) ALL fail parity!
   4. Every shared constant, enum variant set, and struct field definition matches identically.
   5. ZERO `#[trusted]` escapes, zero deprecated `#[open]`/`#[predicate]`, zero `unsafe`,
      zero `.unwrap()` / `.expect()` / `panic!` anywhere in `verification/creusot/src/*.rs`.
@@ -67,6 +69,9 @@ EXPECTED_PUBLIC_FUNCTIONS: dict[str, tuple[str, str]] = {
     "verify_topo_order": ("schedule_and_approval.rs", "kernel_c_schedule_approval.rs"),
     "evaluate_approval_gate": ("schedule_and_approval.rs", "kernel_c_schedule_approval.rs"),
     "verify_approval_gate": ("schedule_and_approval.rs", "kernel_c_schedule_approval.rs"),
+    # Kernel D (policy_math)
+    "split_exact_u128": ("policy_math.rs", "kernel_d_policy_math.rs"),
+    "check_exact_allocation": ("policy_math.rs", "kernel_d_policy_math.rs"),
 }
 
 EXPECTED_INTERNAL_FUNCTIONS: dict[str, tuple[str, str]] = {
@@ -76,9 +81,10 @@ EXPECTED_INTERNAL_FUNCTIONS: dict[str, tuple[str, str]] = {
     "gt_u256_pair": ("risk_guards.rs", "kernel_a_fixed_point_guards.rs"),
     "ge_u256_pair": ("risk_guards.rs", "kernel_a_fixed_point_guards.rs"),
     "checked_sum_u128": ("allocation_and_rewrites.rs", "kernel_b_allocation_nav.rs"),
+    "contains_zero_u128": ("policy_math.rs", "kernel_d_policy_math.rs"),
 }
 
-# The 6 slice-iterating functions where production uses `for` and Creusot uses indexed `while`.
+# The slice-iterating functions where production uses `for` and Creusot uses indexed `while`.
 # Both sides are canonicalized via `canonicalize_slice_loops()` and then compared for
 # 100% EXACT token-stream equality!
 SLICE_LOOP_FUNCTIONS: set[str] = {
@@ -88,6 +94,7 @@ SLICE_LOOP_FUNCTIONS: set[str] = {
     "aggregate_tree_nav",
     "verify_flow_rewrite",
     "verify_topo_order",
+    "contains_zero_u128",
 }
 
 EXPECTED_ENUMS: dict[str, tuple[str, str]] = {
@@ -97,6 +104,7 @@ EXPECTED_ENUMS: dict[str, tuple[str, str]] = {
     "CheckpointAttestation": ("allocation_and_rewrites.rs", "kernel_b_allocation_nav.rs"),
     "ReceiptGate": ("schedule_and_approval.rs", "kernel_c_schedule_approval.rs"),
     "ApprovalCheckResult": ("schedule_and_approval.rs", "kernel_c_schedule_approval.rs"),
+    "ExactAllocationCheck": ("policy_math.rs", "kernel_d_policy_math.rs"),
 }
 
 EXPECTED_STRUCTS: dict[str, tuple[str, str]] = {
@@ -700,28 +708,43 @@ def check_while_loops(src: str, filename: str) -> list[str]:
     return errors
 
 
+def load_mirrored_functions() -> tuple[dict[str, FnItem], dict[str, FnItem]]:
+    """Load every expected function from production and mirror, keyed by bare name."""
+    prod: dict[str, FnItem] = {}
+    cre: dict[str, FnItem] = {}
+    prod_files: dict[str, dict[str, FnItem]] = {}
+    cre_files: dict[str, dict[str, FnItem]] = {}
+    for fn_name, (prod_file, creusot_file) in {
+        **EXPECTED_PUBLIC_FUNCTIONS,
+        **EXPECTED_INTERNAL_FUNCTIONS,
+    }.items():
+        if prod_file not in prod_files:
+            prod_files[prod_file] = extract_all_fns((PROD_DIR / prod_file).read_text(encoding="utf-8"))
+        if creusot_file not in cre_files:
+            cre_files[creusot_file] = extract_all_fns(
+                (CREUSOT_DIR / creusot_file).read_text(encoding="utf-8")
+            )
+        prod[fn_name] = prod_files[prod_file][fn_name]
+        cre[fn_name] = cre_files[creusot_file][fn_name]
+    return (prod, cre)
+
+
 def run_mutation_self_test() -> int:
     """Negative mutation self-test proving canonicalized parity rejects subtle
     injections across slice-loop and direct-body functions alike."""
-    prod_b = extract_all_fns((PROD_DIR / "allocation_and_rewrites.rs").read_text(encoding="utf-8"))
-    cre_b = extract_all_fns(
-        (CREUSOT_DIR / "kernel_b_allocation_nav.rs").read_text(encoding="utf-8")
-    )
-    prod_c = extract_all_fns((PROD_DIR / "schedule_and_approval.rs").read_text(encoding="utf-8"))
-    cre_c = extract_all_fns(
-        (CREUSOT_DIR / "kernel_c_schedule_approval.rs").read_text(encoding="utf-8")
-    )
-    prod_a = extract_all_fns((PROD_DIR / "fixed_point.rs").read_text(encoding="utf-8"))
-    cre_a = extract_all_fns(
-        (CREUSOT_DIR / "kernel_a_fixed_point_guards.rs").read_text(encoding="utf-8")
-    )
+    prod, cre = load_mirrored_functions()
+
+    def mutate(fn_name: str, old: str, new: str) -> str:
+        body = cre[fn_name].body
+        assert old in body, f"self-test mutation anchor `{old}` missing from `{fn_name}`"
+        return body.replace(old, new, 1)
 
     mutations: list[tuple[str, str, str, str]] = [
         (
             "slice_loop_extra_err_branch",
             "verify_claim_attribution",
-            prod_b["verify_claim_attribution"].body,
-            cre_b["verify_claim_attribution"].body.replace(
+            prod["verify_claim_attribution"].body,
+            cre["verify_claim_attribution"].body.replace(
                 "observed_claim",
                 "if total == 0 { return Err(KernelMathError::InvalidInput); } observed_claim",
             ),
@@ -729,20 +752,20 @@ def run_mutation_self_test() -> int:
         (
             "slice_loop_mutated_arith_op",
             "checked_sum_u128",
-            prod_b["checked_sum_u128"].body,
-            cre_b["checked_sum_u128"].body.replace("checked_add", "saturating_add"),
+            prod["checked_sum_u128"].body,
+            cre["checked_sum_u128"].body.replace("checked_add", "saturating_add"),
         ),
         (
             "slice_loop_mutated_rounding",
             "pro_rata_allocate_u128",
-            prod_b["pro_rata_allocate_u128"].body,
-            cre_b["pro_rata_allocate_u128"].body.replace("Rounding::Down", "Rounding::Up"),
+            prod["pro_rata_allocate_u128"].body,
+            cre["pro_rata_allocate_u128"].body.replace("Rounding::Down", "Rounding::Up"),
         ),
         (
             "slice_loop_mutated_err_variant",
             "verify_flow_rewrite",
-            prod_b["verify_flow_rewrite"].body,
-            cre_b["verify_flow_rewrite"].body.replace(
+            prod["verify_flow_rewrite"].body,
+            cre["verify_flow_rewrite"].body.replace(
                 "return Err(KernelMathError::Underflow);",
                 "return Err(KernelMathError::InvalidInput);",
             ),
@@ -750,8 +773,8 @@ def run_mutation_self_test() -> int:
         (
             "slice_loop_hidden_code_in_oob_else",
             "aggregate_tree_nav",
-            prod_b["aggregate_tree_nav"].body,
-            cre_b["aggregate_tree_nav"].body.replace(
+            prod["aggregate_tree_nav"].body,
+            cre["aggregate_tree_nav"].body.replace(
                 "return Err(KernelMathError::Overflow);",
                 "acc = 0; return Err(KernelMathError::Overflow);",
                 1,
@@ -760,22 +783,22 @@ def run_mutation_self_test() -> int:
         (
             "slice_loop_mutated_comparison",
             "verify_topo_order",
-            prod_c["verify_topo_order"].body,
-            cre_c["verify_topo_order"].body.replace("r_from >= r_to", "r_from > r_to"),
+            prod["verify_topo_order"].body,
+            cre["verify_topo_order"].body.replace("r_from >= r_to", "r_from > r_to"),
         ),
         (
             "knuth_algorithm_replaced_with_restoring",
             "div_u256_by_u128_unchecked_bounds",
-            prod_a["div_u256_by_u128_unchecked_bounds"].body,
-            cre_a["div_u256_by_u128_unchecked_bounds"].body.replace(
+            prod["div_u256_by_u128_unchecked_bounds"].body,
+            cre["div_u256_by_u128_unchecked_bounds"].body.replace(
                 "div_step_knuth", "div_step_restoring"
             ),
         ),
         (
             "slice_loop_cfg_disables_shortfall_guard",
             "verify_flow_rewrite",
-            prod_b["verify_flow_rewrite"].body,
-            cre_b["verify_flow_rewrite"].body.replace(
+            prod["verify_flow_rewrite"].body,
+            cre["verify_flow_rewrite"].body.replace(
                 "if actual < minimum {",
                 '#[cfg(feature = "never")]\n        if actual < minimum {',
             ),
@@ -783,8 +806,8 @@ def run_mutation_self_test() -> int:
         (
             "slice_loop_cfg_attr_disables_guard",
             "verify_flow_rewrite",
-            prod_b["verify_flow_rewrite"].body,
-            cre_b["verify_flow_rewrite"].body.replace(
+            prod["verify_flow_rewrite"].body,
+            cre["verify_flow_rewrite"].body.replace(
                 "if actual < minimum {",
                 '#[cfg_attr(not(creusot), cfg(feature = "never"))]\n        if actual < minimum {',
             ),
@@ -792,8 +815,8 @@ def run_mutation_self_test() -> int:
         (
             "spaced_path_attr_allow_colon_colon",
             "verify_flow_rewrite",
-            prod_b["verify_flow_rewrite"].body,
-            cre_b["verify_flow_rewrite"].body.replace(
+            prod["verify_flow_rewrite"].body,
+            cre["verify_flow_rewrite"].body.replace(
                 "if actual < minimum {",
                 "#[allow :: unused_variables]\n        if actual < minimum {",
             ),
@@ -801,8 +824,8 @@ def run_mutation_self_test() -> int:
         (
             "spaced_hash_bracket_attr",
             "verify_flow_rewrite",
-            prod_b["verify_flow_rewrite"].body,
-            cre_b["verify_flow_rewrite"].body.replace(
+            prod["verify_flow_rewrite"].body,
+            cre["verify_flow_rewrite"].body.replace(
                 "if actual < minimum {",
                 "# [allow(unused_variables)]\n        if actual < minimum {",
             ),
@@ -810,31 +833,64 @@ def run_mutation_self_test() -> int:
         (
             "comment_gap_hash_bracket_attr",
             "verify_flow_rewrite",
-            prod_b["verify_flow_rewrite"].body,
+            prod["verify_flow_rewrite"].body,
             strip_comments(
-                cre_b["verify_flow_rewrite"].body.replace(
+                cre["verify_flow_rewrite"].body.replace(
                     "if actual < minimum {",
                     "#/* gap */[allow(unused_variables)]\n        if actual < minimum {",
                 )
             ),
         ),
+        # Kernel D (design.md §5.6): at least one mutation per mirrored function.
+        (
+            "slice_loop_inverted_zero_test",
+            "contains_zero_u128",
+            prod["contains_zero_u128"].body,
+            mutate("contains_zero_u128", "value == 0", "value != 0"),
+        ),
+        (
+            "split_exact_remainder_saturates",
+            "split_exact_u128",
+            prod["split_exact_u128"].body,
+            mutate("split_exact_u128", "checked_add(residual)", "saturating_add(residual)"),
+        ),
+        (
+            "split_exact_skips_zero_weight_guard",
+            "split_exact_u128",
+            prod["split_exact_u128"].body,
+            mutate("split_exact_u128", "if contains_zero_u128(weights)", "if false"),
+        ),
+        (
+            "exact_allocation_off_by_one_cap",
+            "check_exact_allocation",
+            prod["check_exact_allocation"].body,
+            mutate("check_exact_allocation", "amounts.len() > max_entries", "amounts.len() >= max_entries"),
+        ),
+        (
+            "exact_allocation_overflow_reported_exact",
+            "check_exact_allocation",
+            prod["check_exact_allocation"].body,
+            mutate(
+                "check_exact_allocation",
+                "Err(KernelMathError::Overflow) => ExactAllocationCheck::Overflow",
+                "Err(KernelMathError::Overflow) => ExactAllocationCheck::Exact",
+            ),
+        ),
     ]
 
     for label, fn_name, p_body, mutated_c_body in mutations:
-        assert mutated_c_body != (
-            cre_a.get(fn_name) or cre_b.get(fn_name) or cre_c.get(fn_name)
-        ).body, f"self-test mutation {label} was a no-op"
+        assert mutated_c_body != cre[fn_name].body, f"self-test mutation {label} was a no-op"
         err = compare_function_bodies(fn_name, p_body, mutated_c_body)
         if err is None:
             print(f"SELF-TEST FAIL: mutation `{label}` on `{fn_name}` was NOT caught!", file=sys.stderr)
             return 1
 
+    mutated_fns = sorted({fn_name for _, fn_name, _, _ in mutations})
     print(
-        f"SELF-TEST OK: {len(mutations)}/{len(mutations)} negative mutations "
-        f"(extra Err branch, mutated arith op, mutated rounding, mutated error variant, "
-        f"hidden OOB else code, mutated comparison, Knuth algorithm swap, "
-        f"#[cfg] guard disable, #[cfg_attr] guard disable, spaced #[allow :: ...], "
-        f"spaced # [allow(...)], comment-gap #/* gap */[allow(...)]) REJECTED as expected."
+        f"SELF-TEST OK: {len(mutations)}/{len(mutations)} negative mutations across "
+        f"{len(mutated_fns)} functions REJECTED as expected: "
+        + ", ".join(label for label, _, _, _ in mutations)
+        + "."
     )
     return 0
 
@@ -876,7 +932,7 @@ def main() -> int:
     if not const_re.search(prod_fp) or not const_re.search(cre_a):
         errors.append("BPS_DENOMINATOR constant mismatch between fixed_point.rs and kernel_a")
 
-    # 3. Check all 20 public + 6 internal functions for signature, contract, AND exact token body parity
+    # 3. Check every public + internal function for signature, contract, AND exact token body parity
     all_expected = {**EXPECTED_PUBLIC_FUNCTIONS, **EXPECTED_INTERNAL_FUNCTIONS}
     exact_direct = 0
     exact_canon_loop = 0

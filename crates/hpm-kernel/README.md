@@ -7,6 +7,15 @@ Pure, `#![no_std]`, zero-dependency financial verification kernels forming the f
 - Exact 256-bit / 128-bit integer arithmetic (Knuth Algorithm D division, cross-multiplied drain & slippage guards, pro-rata allocation, and flow-rewrite witnesses).
 - Mirrored 1:1 in `verification/creusot/` and machine-checked in Z3 (`verification/smt/verify-z3.sh`).
 
+## Kernels
+
+| Kernel | Module | Scope |
+| :--- | :--- | :--- |
+| A | `fixed_point`, `risk_guards` | Checked `mul_div`, basis points, drain, slippage and health guards |
+| B | `allocation_and_rewrites` | Claim attribution, pro-rata allocation, tree NAV, netting and rewrite witnesses |
+| C | `schedule_and_approval` | DAG order certificates and approval gating |
+| D | `policy_math` | Desired-state policy math: exact splits and allocation checks |
+
 ## Quick Example
 
 ```rust
@@ -23,4 +32,18 @@ assert_eq!(fee, 299);
 
 assert!(!exceeds_drain_guard_u128(100_000, 99_500, 100).unwrap());
 assert_eq!(inefficiency_gap_bps_u128(100_000, 99_500).unwrap(), 50);
+```
+
+## Kernel D Example
+
+Shares become exact amounts (floors, remainder to the last entry), which are validated before they are bound:
+
+```rust
+use hpm_kernel::{ExactAllocationCheck, check_exact_allocation, split_exact_u128};
+
+let mut amounts = [0u128; 3];
+split_exact_u128(1_000, &[1, 1, 1], &mut amounts).unwrap();
+assert_eq!(amounts, [333, 333, 334]);
+assert_eq!(check_exact_allocation(1_000, &amounts, 20), ExactAllocationCheck::Exact);
+assert_eq!(check_exact_allocation(1_000, &[999], 20), ExactAllocationCheck::SumMismatch);
 ```

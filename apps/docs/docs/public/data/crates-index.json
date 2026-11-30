@@ -644,6 +644,7 @@
         "ApprovalCheckResult",
         "CheckpointAttestation",
         "CustodyNodeMode",
+        "ExactAllocationCheck",
         "KernelMathError",
         "ReceiptGate",
         "Rounding"
@@ -653,14 +654,14 @@
         "apply_bps_u128",
         "apply_bps_u256",
         "apply_bps_u64",
+        "check_exact_allocation",
         "checked_mul_div_u128",
         "checked_mul_div_u256",
         "checked_mul_div_u64",
         "evaluate_approval_gate",
         "exceeds_drain_guard",
         "exceeds_drain_guard_u128",
-        "exceeds_slippage_guard_u128",
-        "gcd_u128"
+        "exceeds_slippage_guard_u128"
       ],
       "key_structs": [
         "FlatTreeNode",
@@ -670,8 +671,8 @@
       "name": "hpm-kernel",
       "public_api_counts": {
         "consts": 1,
-        "enums": 6,
-        "functions": 28,
+        "enums": 7,
+        "functions": 30,
         "structs": 3,
         "traits": 0,
         "type_aliases": 1
