@@ -4,11 +4,16 @@
 //! how one round of calls is enveloped. Everything but the declared addresses is observed at the
 //! pinned block and committed in the approval: account code, and for a Safe its singleton,
 //! owners, threshold, guard, modules, fallback handler and nonce.
+//!
+//! Deserialisation is strict: unknown fields and duplicate Safe owners or modules are rejected.
+
+use std::collections::BTreeSet;
 
 use alloy_primitives::{Address, B256, U256};
 use serde::{Deserialize, Serialize};
 
 use crate::canonical::CanonicalWriter;
+use crate::policy::{deserialize_unique_set, write_len};
 
 /// Code at an account address, observed at the pinned block and at every gate.
 #[expect(
@@ -46,6 +51,7 @@ impl AccountCode {
 
 /// An externally owned account and the code observed at its address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EoaAccount {
     /// Account address.
     pub address: Address,
@@ -84,7 +90,11 @@ impl SafeVersion {
 }
 
 /// Safe configuration observed at the pinned block and committed in the approval.
+///
+/// Owners and modules are sets, so equality, hashing and [`SafePin::write_canonical`] all ignore
+/// the order the chain returned them in.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SafePin {
     /// Safe proxy address (the holder).
     pub address: Address,
@@ -96,14 +106,16 @@ pub struct SafePin {
     pub singleton_codehash: B256,
     /// Code hash of the proxy.
     pub proxy_codehash: B256,
-    /// Owners, ascending and unique.
-    pub owners: Vec<Address>,
+    /// Owners (ascending and unique by construction).
+    #[serde(deserialize_with = "deserialize_unique_set")]
+    pub owners: BTreeSet<Address>,
     /// Signature threshold.
     pub threshold: u16,
     /// Transaction guard; must be zero in this change (`E7106`).
     pub tx_guard: Address,
     /// Enabled modules; must be empty in this change (`E7106`).
-    pub modules: Vec<Address>,
+    #[serde(deserialize_with = "deserialize_unique_set")]
+    pub modules: BTreeSet<Address>,
     /// Fallback handler.
     pub fallback_handler: Address,
     /// Safe nonce: the only copy of it in the model.
@@ -119,20 +131,18 @@ impl SafePin {
             .write_address(self.singleton)
             .write_b256(self.singleton_codehash)
             .write_b256(self.proxy_codehash);
-        write_ascending(w, &self.owners);
+        write_addresses(w, &self.owners);
         w.write_u16(self.threshold).write_address(self.tx_guard);
-        write_ascending(w, &self.modules);
+        write_addresses(w, &self.modules);
         w.write_address(self.fallback_handler)
             .write_u256(self.nonce);
     }
 }
 
-/// Writes a `u64` count, then the addresses in ascending order whatever order `addresses` holds.
-fn write_ascending(w: &mut CanonicalWriter, addresses: &[Address]) {
-    let mut sorted: Vec<&Address> = addresses.iter().collect();
-    sorted.sort_unstable();
-    w.write_u64(u64::try_from(sorted.len()).unwrap_or(u64::MAX));
-    for &address in sorted {
+/// Writes a `u32` count, then the addresses in ascending order.
+fn write_addresses(w: &mut CanonicalWriter, addresses: &BTreeSet<Address>) {
+    write_len(w, addresses.len());
+    for &address in addresses {
         w.write_address(address);
     }
 }
@@ -147,7 +157,7 @@ fn write_ascending(w: &mut CanonicalWriter, addresses: &[Address]) {
     reason = "one stack per plan; boxing the Safe pin buys nothing"
 )]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AccountStack {
     /// An EOA that holds, operates and submits.
     Eoa(EoaAccount),
@@ -270,10 +280,10 @@ mod tests {
             singleton: address!("0x5555555555555555555555555555555555555555"),
             singleton_codehash: B256::repeat_byte(0x51),
             proxy_codehash: B256::repeat_byte(0x52),
-            owners: vec![OWNER_LOW, OWNER_HIGH],
+            owners: BTreeSet::from([OWNER_LOW, OWNER_HIGH]),
             threshold: 2,
             tx_guard: Address::ZERO,
-            modules: Vec::new(),
+            modules: BTreeSet::new(),
             fallback_handler: address!("0x6666666666666666666666666666666666666666"),
             nonce: U256::from(7_u64),
         }
@@ -332,12 +342,12 @@ mod tests {
             .write_address(pin.singleton)
             .write_b256(pin.singleton_codehash)
             .write_b256(pin.proxy_codehash)
-            .write_u64(2)
+            .write_u32(2)
             .write_address(OWNER_LOW)
             .write_address(OWNER_HIGH)
             .write_u16(2)
             .write_address(Address::ZERO)
-            .write_u64(0)
+            .write_u32(0)
             .write_address(pin.fallback_handler)
             .write_u256(U256::from(7_u64))
             .write_address(SUBMITTER)
@@ -361,7 +371,7 @@ mod tests {
         );
         assert_eq!(
             digest(&safe_stack(safe_pin(), AccountCode::Empty)),
-            b256!("0xa63b8b1404d1177b6524fdb3187bbd0a9d5272531170d4f0d1803af306a0b45d"),
+            b256!("0x26ee3046589e1dfde0b05d44622f384470c88b5353282d17f2c7a9ba5e8291f6"),
             "Safe golden"
         );
     }
@@ -397,10 +407,10 @@ mod tests {
             |p| p.singleton = HOLDER,
             |p| p.singleton_codehash = B256::ZERO,
             |p| p.proxy_codehash = B256::ZERO,
-            |p| p.owners = vec![OWNER_LOW],
+            |p| p.owners = BTreeSet::from([OWNER_LOW]),
             |p| p.threshold = 1,
             |p| p.tx_guard = DELEGATE,
-            |p| p.modules = vec![DELEGATE],
+            |p| p.modules = BTreeSet::from([DELEGATE]),
             |p| p.fallback_handler = Address::ZERO,
             |p| p.nonce = U256::from(8_u64),
         ];
@@ -431,21 +441,74 @@ mod tests {
         );
     }
 
+    /// The Safe stack as JSON with `edit` applied to its `safe` object.
+    fn safe_json(edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) -> String {
+        let mut json =
+            serde_json::to_value(safe_stack(safe_pin(), AccountCode::Empty)).expect("serialises");
+        if let Some(safe) = json
+            .get_mut("safe")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            edit(safe);
+        }
+        json.to_string()
+    }
+
     #[test]
     fn account_safe_owner_and_module_order_is_canonical() {
-        let mut reversed = safe_pin();
-        reversed.owners.reverse();
-        assert_eq!(
-            digest(&safe_stack(reversed, AccountCode::Empty)),
-            digest(&safe_stack(safe_pin(), AccountCode::Empty))
+        let reversed = safe_json(|safe| {
+            safe.insert(
+                "owners".to_owned(),
+                serde_json::json!([OWNER_HIGH, OWNER_LOW]),
+            );
+        });
+        let parsed: AccountStack = serde_json::from_str(&reversed).expect("deserialises");
+        let expected = safe_stack(safe_pin(), AccountCode::Empty);
+        assert_eq!(parsed, expected, "owner order is not part of the value");
+        assert_eq!(digest(&parsed), digest(&expected));
+
+        for field in ["owners", "modules"] {
+            let duplicated = safe_json(|safe| {
+                safe.insert(field.to_owned(), serde_json::json!([OWNER_LOW, OWNER_LOW]));
+            });
+            assert!(
+                serde_json::from_str::<AccountStack>(&duplicated).is_err(),
+                "duplicate {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn account_serde_json_rejects_unknown_fields() {
+        let eoa = r#"{"kind":"eoa","address":"0x1111111111111111111111111111111111111111","code":"empty","nonce":5}"#;
+        assert!(serde_json::from_str::<AccountStack>(eoa).is_err(), "eoa");
+        let in_safe = safe_json(|safe| {
+            safe.insert("guard".to_owned(), serde_json::json!(Address::ZERO));
+        });
+        assert!(
+            serde_json::from_str::<AccountStack>(&in_safe).is_err(),
+            "inside safe"
         );
-        let mut one = safe_pin();
-        one.modules = vec![OWNER_LOW, OWNER_HIGH];
-        let mut other = safe_pin();
-        other.modules = vec![OWNER_HIGH, OWNER_LOW];
-        assert_eq!(
-            digest(&safe_stack(one, AccountCode::Empty)),
-            digest(&safe_stack(other, AccountCode::Empty))
+        let mut on_stack =
+            serde_json::to_value(safe_stack(safe_pin(), AccountCode::Empty)).expect("serialises");
+        if let Some(stack) = on_stack.as_object_mut() {
+            stack.insert("caliber".to_owned(), serde_json::json!(true));
+        }
+        assert!(
+            serde_json::from_value::<AccountStack>(on_stack).is_err(),
+            "on the stack"
+        );
+        let mut in_submitter =
+            serde_json::to_value(safe_stack(safe_pin(), AccountCode::Empty)).expect("serialises");
+        if let Some(submitter) = in_submitter
+            .get_mut("submitter")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            submitter.insert("nonce".to_owned(), serde_json::json!(1));
+        }
+        assert!(
+            serde_json::from_value::<AccountStack>(in_submitter).is_err(),
+            "inside submitter"
         );
     }
 
