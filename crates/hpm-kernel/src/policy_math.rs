@@ -9,13 +9,17 @@
 //!   cross products, so no fractional basis point is lost to truncation.
 //! - [`verify_round_conservation`] checks that a bucket round moves or carries every unit it
 //!   received, and [`evaluate_time_gate`] opens a cooldown gate at `last + cooldown`.
+//! - [`fee_drag_within_bps`], [`min_economic_amount`] and [`compound_threshold_met`] decide whether
+//!   acting on a value is worth its cost, again without division or square roots.
 //!
 //! Every function is a free function over `u64`/`u128` with a canonical loop shape, mirrored with
 //! Pearlite contracts in `verification/creusot/src/kernel_d_policy_math.rs` and proven in
 //! `verification/smt/kernel_d_policy_math.smt2`.
 
 use crate::allocation_and_rewrites::{pro_rata_allocate_u128, verify_claim_attribution};
-use crate::fixed_point::{BPS_DENOMINATOR, KernelMathError, mul_u128_wide};
+use crate::fixed_point::{
+    BPS_DENOMINATOR, KernelMathError, Rounding, checked_mul_div_u128, mul_u128_wide,
+};
 
 /// Outcome of validating explicit allocation amounts against their total before binding.
 #[expect(
@@ -55,6 +59,14 @@ pub enum TimeGate {
 #[inline]
 const fn le_u256_pair(a: (u128, u128), b: (u128, u128)) -> bool {
     a.0 < b.0 || (a.0 == b.0 && a.1 <= b.1)
+}
+
+/// Exact sum `a + b` as a 256-bit `(hi, lo)` pair with `hi ∈ {0, 1}`.
+#[inline]
+const fn add_u128_wide(a: u128, b: u128) -> (u128, u128) {
+    let (lo, carried) = a.overflowing_add(b);
+    let hi: u128 = if carried { 1 } else { 0 };
+    (hi, lo)
 }
 
 /// Returns `true` iff some entry of `values` is zero.
@@ -235,6 +247,79 @@ pub fn evaluate_time_gate(
     }
 }
 
+/// Whether paying `cost_base` to act on `value_base` keeps the fee drag within `max_bps`:
+/// `cost · 10⁴ <= value · max_bps`, over exact 256-bit products (no division).
+///
+/// # Errors
+///
+/// Returns [`KernelMathError::InvalidBps`] if `max_bps > 10_000`.
+pub fn fee_drag_within_bps(
+    value_base: u128,
+    cost_base: u128,
+    max_bps: u32,
+) -> Result<bool, KernelMathError> {
+    if max_bps > BPS_DENOMINATOR {
+        return Err(KernelMathError::InvalidBps);
+    }
+    let scaled_cost = mul_u128_wide(cost_base, u128::from(BPS_DENOMINATOR));
+    let allowed = mul_u128_wide(value_base, u128::from(max_bps));
+    Ok(le_u256_pair(scaled_cost, allowed))
+}
+
+/// The smallest value whose fee drag at cost `cost_base` stays within `max_bps`:
+/// `⌈cost · 10⁴ / max_bps⌉`.
+///
+/// For `max_bps > 0`, `fee_drag_within_bps(value, cost, max_bps)` holds exactly when
+/// `value >= min_economic_amount(cost, max_bps)`; a value below the minimum is dust and is carried.
+///
+/// # Errors
+///
+/// Returns [`KernelMathError::InvalidBps`] if `max_bps > 10_000`,
+/// [`KernelMathError::DivisionByZero`] if `max_bps == 0` (no fee drag is allowed, so no minimum
+/// exists), and [`KernelMathError::Overflow`] if the minimum exceeds `u128::MAX` (no `u128` value
+/// is economic).
+pub fn min_economic_amount(cost_base: u128, max_bps: u32) -> Result<u128, KernelMathError> {
+    if max_bps > BPS_DENOMINATOR {
+        return Err(KernelMathError::InvalidBps);
+    }
+    checked_mul_div_u128(
+        cost_base,
+        u128::from(BPS_DENOMINATOR),
+        u128::from(max_bps),
+        Rounding::Up,
+    )
+}
+
+/// Second-order optimal compounding threshold: `accrued² >= cost · (2 · principal + cost)`.
+///
+/// True when the reward `accrued_base` justifies paying `cost_base` to compound it into
+/// `principal_base`, that is when it has reached `√(2 · cost · principal + cost²)`.
+///
+/// Evaluated without division or square roots over exact 256-bit limb pairs. The right side needs
+/// up to 258 bits; when it exceeds 256 bits the result is `false`, which is exact because
+/// `accrued² < 2²⁵⁶`.
+#[must_use]
+pub const fn compound_threshold_met(
+    accrued_base: u128,
+    cost_base: u128,
+    principal_base: u128,
+) -> bool {
+    let (doubled_hi, doubled_lo) = add_u128_wide(principal_base, principal_base);
+    let (carry_hi, factor_lo) = add_u128_wide(doubled_lo, cost_base);
+    let factor_hi = doubled_hi.wrapping_add(carry_hi);
+    let (product_hi, product_lo) = mul_u128_wide(cost_base, factor_lo);
+    let Some(spill) = cost_base.checked_mul(factor_hi) else {
+        return false;
+    };
+    let Some(threshold_hi) = product_hi.checked_add(spill) else {
+        return false;
+    };
+    le_u256_pair(
+        (threshold_hi, product_lo),
+        mul_u128_wide(accrued_base, accrued_base),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::vec;
@@ -247,8 +332,9 @@ mod tests {
 
     use super::reference::U512;
     use super::{
-        ExactAllocationCheck, KernelMathError, TimeGate, check_exact_allocation, deviation_exceeds,
-        evaluate_time_gate, share_within_tolerance, split_exact_u128, verify_round_conservation,
+        ExactAllocationCheck, KernelMathError, TimeGate, check_exact_allocation,
+        compound_threshold_met, deviation_exceeds, evaluate_time_gate, fee_drag_within_bps,
+        min_economic_amount, share_within_tolerance, split_exact_u128, verify_round_conservation,
     };
 
     /// Example 04's share vectors (basis points of the stake) and the cap of 20 entries.
@@ -505,6 +591,66 @@ mod tests {
         );
     }
 
+    #[test]
+    fn policy_math_fee_drag_and_minimum_boundaries() {
+        // Cost 15 at a 300 bps (3 %) cap: the minimum economic value is exactly 500.
+        assert_eq!(min_economic_amount(15, 300), Ok(500));
+        assert_eq!(fee_drag_within_bps(500, 15, 300), Ok(true));
+        assert_eq!(fee_drag_within_bps(499, 15, 300), Ok(false));
+        // A fractional minimum rounds up: 10·10⁴ / 3 = 33_333.33…
+        assert_eq!(min_economic_amount(10, 3), Ok(33_334));
+        assert_eq!(fee_drag_within_bps(33_334, 10, 3), Ok(true));
+        assert_eq!(fee_drag_within_bps(33_333, 10, 3), Ok(false));
+        // Zero cost is always economic; a 100 % cap needs value >= cost.
+        assert_eq!(min_economic_amount(0, 1), Ok(0));
+        assert_eq!(fee_drag_within_bps(0, 0, 0), Ok(true));
+        assert_eq!(min_economic_amount(7, 10_000), Ok(7));
+        assert_eq!(fee_drag_within_bps(6, 7, 10_000), Ok(false));
+        // A zero cap admits no positive cost.
+        assert_eq!(fee_drag_within_bps(u128::MAX, 1, 0), Ok(false));
+        assert_eq!(
+            min_economic_amount(1, 0),
+            Err(KernelMathError::DivisionByZero)
+        );
+        // The minimum can exceed every u128 value.
+        assert_eq!(
+            min_economic_amount(u128::MAX, 1),
+            Err(KernelMathError::Overflow)
+        );
+        assert_eq!(fee_drag_within_bps(u128::MAX, u128::MAX, 1), Ok(false));
+        assert_eq!(fee_drag_within_bps(u128::MAX, u128::MAX, 10_000), Ok(true));
+        assert_eq!(
+            fee_drag_within_bps(1, 1, 10_001),
+            Err(KernelMathError::InvalidBps)
+        );
+        assert_eq!(
+            min_economic_amount(1, 10_001),
+            Err(KernelMathError::InvalidBps)
+        );
+    }
+
+    #[test]
+    fn policy_math_compound_threshold_edges() {
+        // cost 3, principal 12: 3·(24 + 3) = 81 = 9².
+        assert!(compound_threshold_met(9, 3, 12));
+        assert!(!compound_threshold_met(8, 3, 12));
+        // Zero cost: always worth it; zero reward with positive cost: never.
+        assert!(compound_threshold_met(0, 0, u128::MAX));
+        assert!(!compound_threshold_met(0, 1, 0));
+        // Zero principal: the reward must cover the cost itself.
+        assert!(compound_threshold_met(5, 5, 0));
+        assert!(!compound_threshold_met(4, 5, 0));
+        // At u128::MAX the right side 3·MAX² needs 258 bits: false, as the reference confirms.
+        assert!(!compound_threshold_met(u128::MAX, u128::MAX, u128::MAX));
+        assert!(!threshold_reference(u128::MAX, u128::MAX, u128::MAX));
+        // 2·principal + cost carries into bit 128 while the product still fits: MAX² vs 1·(2^128 + …).
+        assert!(compound_threshold_met(u128::MAX, 1, u128::MAX));
+        assert!(threshold_reference(u128::MAX, 1, u128::MAX));
+        // The largest cost that a full reward still covers with zero principal is the reward.
+        assert!(compound_threshold_met(u128::MAX, u128::MAX, 0));
+        assert!(!compound_threshold_met(u128::MAX - 1, u128::MAX, 0));
+    }
+
     /// Positive weights whose sum cannot overflow (at most 24 entries below `2^100`), mixed with
     /// small basis-point weights.
     fn positive_weights() -> impl Strategy<Value = Vec<u128>> {
@@ -555,6 +701,15 @@ mod tests {
         let expected = U512::from(total).mul(U512::from(u128::from(share_bps)));
         let allowed = U512::from(total).mul(U512::from(u128::from(tolerance_bps)));
         abs_diff_512(scaled_amount, expected) <= allowed
+    }
+
+    /// `accrued² >= cost · (2 · principal + cost)` in exact 512-bit math.
+    fn threshold_reference(accrued: u128, cost: u128, principal: u128) -> bool {
+        let reward_squared = U512::from(accrued).mul(U512::from(accrued));
+        let factor = U512::from(principal)
+            .add(U512::from(principal))
+            .add(U512::from(cost));
+        reward_squared >= U512::from(cost).mul(factor)
     }
 
     proptest! {
@@ -788,6 +943,96 @@ mod tests {
             if evaluate_time_gate(now_secs, last_secs, cooldown_secs) == Ok(TimeGate::Open) {
                 prop_assert_eq!(evaluate_time_gate(later, last_secs, cooldown_secs), Ok(TimeGate::Open));
             }
+        }
+
+        #[test]
+        fn policy_math_prop_fee_drag_matches_reference_and_minimum(
+            value in edge_u128(),
+            cost in edge_u128(),
+            max_bps in valid_bps(),
+        ) {
+            let scaled_cost = U512::from(cost).mul(U512::from(10_000));
+            let allowed = U512::from(value).mul(U512::from(u128::from(max_bps)));
+            let within = scaled_cost <= allowed;
+            prop_assert_eq!(fee_drag_within_bps(value, cost, max_bps), Ok(within));
+            // Duality: within the drag cap iff at or above the minimum economic amount.
+            match min_economic_amount(cost, max_bps) {
+                Ok(minimum) => prop_assert_eq!(within, value >= minimum),
+                Err(KernelMathError::Overflow) => prop_assert!(!within),
+                Err(KernelMathError::DivisionByZero) => {
+                    prop_assert_eq!(max_bps, 0);
+                    prop_assert_eq!(within, cost == 0);
+                }
+                Err(other) => prop_assert!(false, "unexpected error {other:?}"),
+            }
+        }
+
+        #[test]
+        fn policy_math_prop_min_economic_amount_is_tight(
+            cost in 0u128..=(1u128 << 100),
+            max_bps in 1u32..=10_000,
+        ) {
+            let minimum = min_economic_amount(cost, max_bps).unwrap();
+            prop_assert_eq!(fee_drag_within_bps(minimum, cost, max_bps), Ok(true));
+            if let Some(below) = minimum.checked_sub(1) {
+                prop_assert_eq!(fee_drag_within_bps(below, cost, max_bps), Ok(false));
+            }
+        }
+
+        #[test]
+        fn policy_math_prop_economics_reject_invalid_bps(
+            value in any::<u128>(),
+            invalid_bps in 10_001u32..=u32::MAX,
+        ) {
+            prop_assert_eq!(
+                fee_drag_within_bps(value, value, invalid_bps),
+                Err(KernelMathError::InvalidBps)
+            );
+            prop_assert_eq!(
+                min_economic_amount(value, invalid_bps),
+                Err(KernelMathError::InvalidBps)
+            );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(100_000))]
+
+        #[test]
+        fn policy_math_prop_compound_threshold_matches_512_bit_reference(
+            accrued in edge_u128(),
+            cost in edge_u128(),
+            principal in edge_u128(),
+        ) {
+            prop_assert_eq!(
+                compound_threshold_met(accrued, cost, principal),
+                threshold_reference(accrued, cost, principal)
+            );
+        }
+
+        #[test]
+        fn policy_math_prop_compound_threshold_at_exact_root(
+            cost in 0u128..=(1u128 << 60),
+            principal in 0u128..=(1u128 << 60),
+            nudge in 0u128..=2,
+        ) {
+            // Below 2^122 the threshold fits u128, so its integer square root is the exact edge:
+            // ⌈√rhs⌉ is the smallest reward that meets it.
+            let rhs = cost
+                .checked_mul(principal.checked_mul(2).unwrap().checked_add(cost).unwrap())
+                .unwrap();
+            let root = rhs.isqrt();
+            let edge = if root.checked_mul(root).unwrap() == rhs {
+                root
+            } else {
+                root.checked_add(1).unwrap()
+            };
+            let accrued = edge.checked_add(nudge).unwrap().saturating_sub(1);
+            prop_assert_eq!(compound_threshold_met(accrued, cost, principal), accrued >= edge);
+            prop_assert_eq!(
+                compound_threshold_met(accrued, cost, principal),
+                threshold_reference(accrued, cost, principal)
+            );
         }
     }
 }
