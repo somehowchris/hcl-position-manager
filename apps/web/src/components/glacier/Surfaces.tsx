@@ -62,6 +62,7 @@ export function EditorialSheet({
 
 export interface VerdictHeroBandProps {
   readonly tone: "glacier" | "caution" | "paper";
+  readonly layout?: "band" | "panorama";
   readonly sealed?: boolean;
   readonly sealKey?: string;
   readonly headline: string;
@@ -76,6 +77,7 @@ export interface VerdictHeroBandProps {
 
 export function VerdictHeroBand({
   tone,
+  layout = "band",
   sealed = false,
   sealKey,
   headline,
@@ -93,8 +95,9 @@ export function VerdictHeroBand({
     <section
       data-slot="verdict-hero"
       data-tone={tone}
+      data-layout={layout}
       data-testid={testId ?? "verdict-mount"}
-      className={`viz-verdict relative overflow-hidden rounded-xl p-6 sm:p-8 ${
+      className={`viz-verdict relative overflow-hidden ${layout === "band" ? "rounded-xl p-6 sm:p-8" : ""} ${
         isGlacier
           ? "bg-glacier-field text-on-glacier"
           : isCaution
@@ -103,7 +106,7 @@ export function VerdictHeroBand({
       }`}
     >
       {/* Seal: drawn ON the band edge (no inset second bezel), then settles away. */}
-      {sealed && (
+      {sealed && layout === "band" && (
         <svg
           key={sealKey ?? "sealed"}
           aria-hidden="true"
@@ -125,7 +128,7 @@ export function VerdictHeroBand({
         </svg>
       )}
 
-      <div className="relative z-10 max-w-xl space-y-3">
+      <div className={layout === "panorama" ? "viz-verdict-content workbench-content" : "relative z-10 max-w-xl space-y-3"}>
         <h1 className={`type-verdict ${isGlacier ? "text-on-glacier" : "text-ink"}`}>
           {!isGlacier && (
             <StatusGlyph state={glyph} size={20} decorative className="me-3 -mt-1.5" />

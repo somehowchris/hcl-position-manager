@@ -72,11 +72,11 @@ Structured resumption snapshots so any agent or fresh conversation can pick up c
 
 ### Workbench visualization redesign
 
-- Branch `design/visualization-redesign` starts from the landed docs theme at `64a2366`. The [design record](DESIGN.md#workbench-visualizations) covers the six Next.js routes and generated artwork.
-- The [UX plan](plan/WEB_WORKBENCH.md) records the baseline defects, acceptance criteria and route-by-route tests. The team independently assessed execution, analytics, and rendered browser behavior. A separate reviewer cross-checked the plan and certificate semantics.
-- The six routes and Storybook are implemented and verified locally. Web CI runs the 12 Storybook checks and 23 critical-journey checks. The local production run also passed all 52 existing accessibility and functional gates. The backend verification used a Base RPC and returned a non-exportable offline preview.
-- The coordinator handled the shell and Review, interaction leads handled Score and Rail Map, analytics leads handled History and portfolio, and the verification lead handled Storybook. The Opus provider usage limit prevented its independent design critique.
-- The [Affect UI review](plan/AFFECT_UI.md) inventories the 270 published items. Segmented Control and Separator are integrated and verified locally. The remaining Pro candidates require licensed access. The image-field composition and focal graph treatment are recorded as separate visual acceptance criteria.
+- Branch `design/visualization-redesign` builds on `f6246f4` and current main at `64a2366`. The [design record](DESIGN.md#workbench-visualizations) covers the six Next.js routes, artwork and connected evidence.
+- The [UX plan](plan/WEB_WORKBENCH.md) links the team audit, operation paths and verification matrix. The rendered comparisons pair four viewport sizes across all six routes. The independent Review audit identified a narrow keyboard case, now covered by a regression for focus behind the mobile export dock.
+- 15 static Storybook cases and 32 production fixture journeys and profiles passed. The live Rust integration ran Score through compile, plan, simulate and its exact Review handoff. Six cold desktop loads measured zero CLS, and separate 390px Review and Score probes measured zero CLS.
+- The 52 existing accessibility and functional cases passed with zero axe violations. The Base-backed live simulation ended in a non-exportable offline-witness preview. Canonical fixtures supply the populated portfolio and History states and the verified unsigned export checks. The [verification record](plan/WEB_WORKBENCH.md#redesign-verification) lists fixture boundaries and the separate proxy probes.
+- The [Affect UI review](plan/AFFECT_UI.md) inventories 270 published items. Pinned MIT Segmented Control and Separator are integrated. Pro candidates require licensed access.
 - Desired-state policy PR #17 remains a separate draft. Its latest independent review requires final coverage references through planning, swap packing, enforcing calls and executable sealing.
 
 ### Phase 6 — Active Checkpoints (`declarative-desired-state`, from `main` `6002a32`)

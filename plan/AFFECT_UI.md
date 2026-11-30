@@ -1,6 +1,6 @@
 # Affect UI adoption
 
-IMG_1563 organizes its page around a dominant image field, a transition into warm paper and a focal object with secondary connections. The current workbench has a pale navigation shell, an inset terrain banner and framed charts. The mismatch is strongest in the first fold and the Rail Map. The existing browser tests check the workflow, accessibility and reflow. They capture the screens without comparing their composition to a reference.
+IMG_1563 organizes its page around a dominant image field, a transition into warm paper and a focal object with secondary connections. At the `f6246f4` baseline, Glacier's inset terrain banner and framed graph missed that hierarchy. The panorama and focal dependency trace are documented in the [workbench plan](WEB_WORKBENCH.md).
 
 Affect UI supplies interaction primitives. The Glacier workbench owns the composition, warm palette, artwork and semantics. Judge the first fold at phone and desktop widths by its clear focal point, the transition from artwork to working surface and the visibility of the next action. The Rail Map should emphasize the selected operation and its actual dependencies without changing chain, wave or ordering facts. A still image establishes visual organization. Interactive behavior needs its own browser assertions.
 
@@ -29,7 +29,7 @@ Affect UI requires a licensed seat and registry access for Pro source. Its terms
 
 ## Validation
 
-The production build, typecheck, lint, palette guard, 12 Storybook browser tests, 23 critical user journeys and 52 existing accessibility and functional gates passed. The Review journey uses the actual Valuation and Flow tabs to check arrow keys, Home, tab selection, focus, horizontal graph reflow and forced-colors selection. Export gate tests still exercise approval expiry, fixture-backed payload verification and the certified Solo value under Joint comparison. The live backend returns a non-exportable offline preview.
+The routed Review and Storybook checks exercise arrow keys, Home, focus, horizontal graph reflow and forced-colors selection on Valuation and Flow. The export cases exercise expiry, fixture-backed payload verification and the certified Solo value under Joint comparison. See the [redesign verification](WEB_WORKBENCH.md#redesign-verification) for the production and live backend results.
 
 ## Components
 

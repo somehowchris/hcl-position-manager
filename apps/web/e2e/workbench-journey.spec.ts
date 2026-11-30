@@ -49,6 +49,31 @@ test("tablet navigation keeps connection status clear of preferences", async ({ 
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(768);
 });
 
+test("tabbing to Review proof controls clears the wrapped mobile export dock", async ({ page, baseURL }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.clock.setFixedTime(new Date(FROZEN_ISO));
+  await page.context().addCookies([{ name: "hpm_locale", value: "pseudo", url: baseURL! }]);
+  await installFixtureRoutes(page);
+  await page.goto("/");
+
+  const download = page.getByTestId("download-unsigned-btn");
+  const proof = page.locator(".review-decision-proof button").first();
+  const dock = page.getByTestId("mobile-sign-bar");
+  await expect(proof).toBeVisible();
+  const dockTop = (await dock.boundingBox())!.y;
+  await proof.evaluate((element, top) => {
+    window.scrollBy(0, element.getBoundingClientRect().top - top - 8);
+  }, dockTop);
+  expect((await proof.boundingBox())!.y).toBeGreaterThan(dockTop);
+  await download.evaluate((element) => element.focus({ preventScroll: true }));
+  await page.keyboard.press("Tab");
+  await expect(proof).toBeFocused();
+  await expect.poll(() => proof.evaluate((element) => {
+    const { x, y, width, height } = element.getBoundingClientRect();
+    return element.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+  })).toBe(true);
+});
+
 test("a Score handoff opens the intended review and locks a different or incomplete identity", async ({ page }) => {
   await page.clock.install({ time: new Date(FROZEN_ISO) });
   await installFixtureRoutes(page);

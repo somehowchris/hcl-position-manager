@@ -10,6 +10,8 @@ import {
   VerdictHeroBand,
 } from "@/components/glacier/Surfaces";
 import { StatusBadge } from "@/components/glacier/StatusGlyph";
+import { ReviewDeskView } from "@/features/review-desk/ReviewDeskView";
+import { railResult } from "./api.fixture";
 
 const meta = {
   title: "Workbench/Review",
@@ -23,6 +25,7 @@ export const Verdicts: Story = {
     <div className="space-y-6">
       <VerdictHeroBand
         tone="glacier"
+        layout="panorama"
         headline="Ready to export."
         summary="The simulation passed. Review the amounts and linked evidence before exporting an unsigned payload."
         metaSlot={<StatusBadge state="simulated" label="Simulated" tone="lagoon" />}
@@ -41,6 +44,15 @@ export const Verdicts: Story = {
       />
     </div>
   ),
+};
+
+export const ReviewWorkspace: Story = {
+  render: () => <ReviewDeskView initialResult={railResult} />,
+  play: async ({ canvas }) => {
+    await expect(canvas.getByRole("heading", { name: "Preview only. Not certified." })).toBeVisible();
+    await expect(canvas.getByTestId("review-decision")).toBeVisible();
+    await expect(canvas.getByTestId("download-unsigned-btn")).toBeDisabled();
+  },
 };
 
 const routingOptions = [

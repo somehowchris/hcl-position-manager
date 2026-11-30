@@ -1,0 +1,392 @@
+.rail-workbench {
+  --rail-stage: color-mix(in srgb, var(--viz-paper) 66%, var(--viz-sheet));
+  --rail-focus-surface: light-dark(#5c304b, #4c2d42);
+  --rail-focus-ink: #fff5eb;
+  --rail-focus-meta: #f1dce3;
+  --rail-line: color-mix(in srgb, var(--viz-plum) 42%, var(--rule));
+  container: rail-workbench / inline-size;
+}
+
+.rail-workspace {
+  display: grid;
+  grid-template-areas: "schedule" "selection" "map" "inspector";
+  gap: .9rem;
+  align-items: start;
+}
+
+.rail-schedule {
+  grid-area: schedule;
+}
+
+.rail-selection {
+  grid-area: selection;
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .35rem 1rem;
+  min-inline-size: 0;
+  padding: .9rem 1rem .55rem;
+  border-radius: .45rem;
+  background: var(--rail-focus-surface);
+  color: var(--rail-focus-ink);
+}
+
+.rail-selection-title {
+  margin-block: .35rem .4rem;
+  font-family: var(--font-display);
+  font-size: clamp(1.55rem, 2.75vw, 2.65rem);
+  line-height: 1.03;
+  letter-spacing: -.025em;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+
+.rail-selection-meta {
+  color: var(--rail-focus-meta);
+}
+
+.rail-selection-actions,
+.rail-camera-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .125rem;
+}
+
+.rail-selection-actions :where(button, a) {
+  color: var(--rail-focus-ink);
+}
+
+.rail-selection-actions :where(button, a):hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--rail-focus-ink) 15%, var(--rail-focus-surface));
+}
+
+.rail-selection :focus-visible {
+  outline-color: var(--rail-focus-ink);
+}
+
+.rail-selection-actions [data-slot="status-badge"] {
+  margin-inline-end: .35rem;
+}
+
+.rail-map-pane {
+  grid-area: map;
+  min-inline-size: 0;
+  border-block-end: 1px solid var(--rule);
+}
+
+.rail-map-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  column-gap: .3rem;
+  padding: .15rem .35rem .15rem .75rem;
+  border: 1px solid var(--rule);
+  border-block-end: 0;
+  border-radius: .45rem .45rem 0 0;
+  background: var(--sheet);
+}
+
+.rail-map-help {
+  flex: 1 0 10rem;
+}
+
+.rail-stage {
+  position: relative;
+  inline-size: 100%;
+  min-block-size: 21rem;
+  max-block-size: 36rem;
+  overflow: clip;
+  isolation: isolate;
+  user-select: none;
+  border: 1px solid var(--rule);
+  background: var(--rail-stage);
+}
+
+.rail-stage:focus-visible {
+  outline-offset: -3px;
+}
+
+.rail-stage svg {
+  -webkit-tap-highlight-color: transparent;
+}
+
+.rail-lane {
+  border-block-end: 1px solid var(--rail-line);
+}
+
+.rail-lane[data-active="true"] {
+  background-color: color-mix(in srgb, var(--viz-selection) 35%, transparent);
+}
+
+.rail-lane-name {
+  color: var(--ink-2);
+}
+
+.rail-lane[data-active="true"] .rail-lane-name {
+  color: var(--viz-plum);
+  font-weight: 650;
+}
+
+.rail-focus-field {
+  position: absolute;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  background: radial-gradient(
+    ellipse,
+    color-mix(in srgb, var(--viz-plum) 14%, transparent),
+    color-mix(in srgb, var(--viz-coral-fill) 7%, transparent) 47%,
+    transparent 73%
+  );
+}
+
+.rail-bundle {
+  color: var(--line-control);
+}
+
+.rail-bundle[data-selected="true"] {
+  color: var(--viz-plum);
+}
+
+.rail-edge {
+  --rail-edge-color: var(--viz-plum);
+  color: var(--rail-edge-color);
+}
+
+.rail-edge[data-kind="guard"] {
+  --rail-edge-color: var(--lagoon-ink);
+}
+
+.rail-edge:is([data-kind="async_bridge"], [data-kind="order"]) {
+  --rail-edge-color: var(--glacier);
+}
+
+.rail-edge[data-rail-direction="context"] {
+  color: color-mix(in srgb, var(--rail-edge-color) 68%, var(--rail-stage));
+}
+
+.rail-edge-line,
+.rail-edge-arrow {
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.rail-edge[data-rail-direction="context"] :is(.rail-edge-line, .rail-edge-arrow) {
+  stroke-width: 1.2;
+}
+
+.rail-edge[data-kind="async_bridge"] .rail-edge-line {
+  stroke-dasharray: 5 4;
+}
+
+.rail-edge[data-kind="order"] .rail-edge-line {
+  stroke-dasharray: 2 4;
+}
+
+.rail-node {
+  border: 1px solid var(--rail-line);
+  border-radius: .5rem;
+  background-color: var(--sheet);
+  color: var(--ink);
+}
+
+.rail-node[data-relation="remote"] {
+  border-color: var(--rule);
+  background-color: color-mix(in srgb, var(--rail-stage) 68%, var(--sheet));
+}
+
+.rail-node:is([data-relation="inbound"], [data-relation="outbound"]) {
+  border-color: var(--line-control);
+}
+
+.rail-node:is(:hover, :focus-visible),
+.rail-node[data-relation="selected"] {
+  border-color: var(--viz-plum);
+}
+
+.rail-node:focus-visible {
+  outline-offset: 3px;
+}
+
+.rail-node[data-relation="selected"] {
+  border-width: 2px;
+  background-color: var(--viz-selection);
+  box-shadow: 0 6px 16px -9px var(--viz-plum);
+}
+
+.rail-node[data-glow="true"] {
+  box-shadow: var(--glow-shadow);
+}
+
+.rail-boundary {
+  border: 1px solid var(--glacier);
+  border-radius: .375rem;
+  background-color: var(--signal-wash);
+}
+
+.rail-legend {
+  padding-block: .65rem;
+}
+
+.rail-step-row[aria-selected="true"],
+.rail-relationship-button:hover {
+  background-color: var(--viz-selection);
+}
+
+.rail-step-row:not([aria-selected="true"]):hover {
+  background-color: var(--sheet);
+}
+
+.rail-inspector {
+  grid-area: inspector;
+  display: grid;
+  gap: .8rem;
+  padding: 1rem;
+  min-inline-size: 0;
+  border: 1px solid var(--rule);
+  border-radius: .45rem;
+  background-color: var(--sheet);
+}
+
+.rail-inspector-evidence,
+.rail-relationships {
+  display: grid;
+  gap: 1rem;
+  min-inline-size: 0;
+}
+
+.rail-relationships {
+  padding-block-end: .8rem;
+  border-block-end: 1px solid var(--rule);
+}
+
+.rail-relationship-title {
+  margin-block-end: .2rem;
+  font-weight: 650;
+  color: var(--viz-plum);
+}
+
+.rail-relationship-button {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: .6rem;
+  min-block-size: 2.75rem;
+  inline-size: 100%;
+  padding: .35rem .25rem;
+  border-block-end: 1px solid var(--rule);
+  text-align: start;
+}
+
+.rail-relationship-number {
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+@container rail-workbench (min-width: 46rem) {
+  .rail-inspector-evidence,
+  .rail-relationships {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container rail-workbench (min-width: 63rem) {
+  .rail-workspace[data-view="canvas"] {
+    grid-template-areas: "schedule schedule" "map selection" "map inspector";
+    grid-template-columns: minmax(0, 1fr) minmax(17rem, 24.5%);
+    grid-template-rows: auto auto 1fr;
+    column-gap: 1rem;
+    row-gap: 0;
+  }
+
+  .rail-workspace[data-view="canvas"] .rail-schedule {
+    padding-block-end: .7rem;
+  }
+
+  .rail-workspace[data-view="canvas"] .rail-selection {
+    align-self: stretch;
+    border-end-start-radius: 0;
+    border-end-end-radius: 0;
+  }
+
+  .rail-workspace[data-view="canvas"] .rail-selection-title {
+    font-size: clamp(1.55rem, 2.1vw, 2.2rem);
+  }
+
+  .rail-workspace[data-view="canvas"] :is(.rail-selection-link, .rail-inspector-heading) {
+    display: none;
+  }
+
+  .rail-workspace[data-view="canvas"] .rail-inspector {
+    border-start-start-radius: 0;
+    border-start-end-radius: 0;
+  }
+
+  .rail-workspace[data-view="canvas"] :is(.rail-inspector-evidence, .rail-relationships) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .rail-workspace[data-view="canvas"] .rail-stage {
+    min-block-size: 25rem;
+  }
+}
+
+.rail-map-reset svg {
+  display: none;
+}
+
+@container rail-workbench (max-width: 34rem) {
+  .rail-map-help {
+    flex-basis: 100%;
+    padding-block-start: .55rem;
+  }
+
+  .rail-map-reset svg {
+    display: block;
+  }
+
+  .rail-map-reset span,
+  .rail-camera-controls .rail-camera-divider[data-orientation] {
+    display: none;
+  }
+
+  .rail-map-fit {
+    padding-inline: .5rem;
+  }
+
+  .rail-zoom-readout {
+    min-inline-size: 2rem;
+  }
+
+  .rail-selection-link {
+    padding-inline: .5rem;
+  }
+
+  .rail-selection-actions [data-slot="status-badge"] {
+    margin-inline-end: 0;
+  }
+
+  .rail-stage {
+    min-block-size: 18rem;
+  }
+}
+
+@media (forced-colors: active) {
+  .rail-node[data-relation="selected"],
+  .rail-selection {
+    border: 2px solid Highlight;
+  }
+
+  .rail-edge,
+  .rail-edge[data-rail-direction="context"] {
+    color: CanvasText;
+  }
+
+  .rail-edge[data-rail-direction="inbound"],
+  .rail-edge[data-rail-direction="outbound"] {
+    color: Highlight;
+  }
+}

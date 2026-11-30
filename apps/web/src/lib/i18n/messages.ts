@@ -408,8 +408,7 @@ const CORE_EN = {
 
   // Score Editor (/score)
   "score.titleLead": "Strategy Editor",
-  "score.titleContext":
-    "Write HCL strategies with verified SHA\u2011256 protocol modules, live compiler diagnostics, and local REVM certification.",
+  "score.titleContext": "Write an HCL strategy and verify it before review.",
   "score.compile": "Compile",
   "score.plan": "Plan DAG",
   "score.simulate": "Simulate REVM",
@@ -824,8 +823,7 @@ const CORE_DE: Record<CoreKey, string> = {
 
   // Score Editor (/score)
   "score.titleLead": "Strategie-Editor",
-  "score.titleContext":
-    "HCL-Strategien mit SHA\u2011256-geprüften Protokollmodulen, Live-Diagnosen und lokaler REVM-Zertifizierung.",
+  "score.titleContext": "Schreiben und prüfen Sie eine HCL-Strategie vor der Freigabeprüfung.",
   "score.compile": "Kompilieren",
   "score.plan": "DAG planen",
   "score.simulate": "REVM simulieren",

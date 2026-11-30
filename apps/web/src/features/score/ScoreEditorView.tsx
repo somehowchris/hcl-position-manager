@@ -7,7 +7,7 @@
  * - Strictly live protocol catalog from `GET /api/hpm/v1/protocols` (SSR-first, honest 503 offline state).
  * - Builds the starter strategy from loaded SHA-256 module hashes (zero hardcoded digests or
  *   wallet addresses: `owner` is left for the operator to fill in).
- * - Open editorial layout: catalog and editor sit on paper; the inspector is the only elevated card.
+ * - Source, results and verified protocol modules share a single work surface.
  * - Line-wrapping Geist Mono CodeMirror 6 editor with inline `miette` highlights.
  * - `/score?step=<id>` deep links (from the Review Desk HazardSlab) highlight the referenced
  *   line. When the step belongs to the reviewed plan rather than the starter template, a quiet
@@ -21,12 +21,7 @@ import Link from "next/link";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import { DemoModeBanner, OfflineStateCard } from "@/components/glacier/BrandArt";
-import {
-  EditorialSheet,
-  HairlineRows,
-  PageHeader,
-  type HairlineRow,
-} from "@/components/glacier/Surfaces";
+import { HairlineRows, type HairlineRow } from "@/components/glacier/Surfaces";
 import { HclCodeMirror } from "@/features/score/HclCodeMirror";
 import { formatModuleImportSnippet } from "@/lib/api/adapters";
 import {
@@ -39,6 +34,7 @@ import type { ApiResult, HclDiagnosticItem, ProtocolModuleEntry } from "@/lib/ap
 import { formatBps, formatInteger } from "@/lib/format/amount";
 import { humanizeIdentifier } from "@/lib/format/evm";
 import type { MessageKey } from "@/lib/i18n/messages";
+import "./score-workspace.css";
 
 export interface ScoreEditorViewProps {
   readonly initialResult: ApiResult<readonly ProtocolModuleEntry[]>;
@@ -205,7 +201,7 @@ function findFocusLine(source: string, stepId: string): number | null {
 }
 
 type StatusBanner =
-  | { readonly kind: "ready"; readonly modules: number }
+  | { readonly kind: "ready" }
   | { readonly kind: "modified" }
   | { readonly kind: "offline" }
   | { readonly kind: "error"; readonly title: string; readonly detail: string }
@@ -213,13 +209,19 @@ type StatusBanner =
       readonly kind: "compile";
       readonly ok: boolean;
       readonly diagnostics: number;
-      readonly programId: string;
     }
   | { readonly kind: "plan"; readonly waves: number; readonly bundles: number }
-  | { readonly kind: "sim"; readonly passed: boolean; readonly gas: number }
+  | { readonly kind: "sim"; readonly passed: boolean }
   | { readonly kind: "inserted"; readonly id: string; readonly path: string };
 
 type CompileState = "uncompiled" | "clean" | "diagnostics" | "stale";
+type CheckAction = "compile" | "plan" | "simulate";
+const CHECK_ACTIONS = ["compile", "plan", "simulate"] as const;
+const BUSY_LABEL: Record<CheckAction, MessageKey> = {
+  compile: "score.compiling",
+  plan: "score.planning",
+  simulate: "score.simulating",
+};
 
 export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   const { locale, t } = usePreferences();
@@ -242,12 +244,11 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   );
   const [activeTab, setActiveTab] = useState<ResultTab>("diagnostics");
   const [statusBanner, setStatusBanner] = useState<StatusBanner>(
-    initialResult.ok ? { kind: "ready", modules: initialModules.length } : { kind: "offline" },
+    initialResult.ok ? { kind: "ready" } : { kind: "offline" },
   );
   const [lastCompileMeta, setLastCompileMeta] = useState<{
     programId: string;
     positions: number;
-    actions: number;
     calls: number;
   } | null>(null);
   const [lastPlanMeta, setLastPlanMeta] = useState<{
@@ -263,7 +264,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     spreadBps: number | null;
     simulationMode: string;
   } | null>(null);
-  const [busyAction, setBusyAction] = useState<"compile" | "plan" | "simulate" | null>(null);
+  const [busyAction, setBusyAction] = useState<CheckAction | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [focusId, setFocusId] = useState<string | null>(null);
   const focus = useMemo(
@@ -274,13 +275,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   const sourceRevisionRef = useRef(0);
   const activeRequestRef = useRef<AbortController | null>(null);
   const hasDraftRef = useRef(false);
-  const catalogRef = useRef<HTMLDetailsElement | null>(null);
   const tabListRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    const catalog = catalogRef.current;
-    if (catalog && window.matchMedia("(min-width: 80rem)").matches) catalog.open = true;
-  }, [catalogResult.ok]);
 
   useEffect(
     () => () => {
@@ -332,7 +327,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
       if (!hasDraftRef.current) {
         invalidateChecks();
         setHclSource(buildStarterHcl(sorted));
-        setStatusBanner({ kind: "ready", modules: sorted.length });
+        setStatusBanner({ kind: "ready" });
       }
     }
   }, [invalidateChecks]);
@@ -349,7 +344,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
         if (!hasDraftRef.current) {
           invalidateChecks();
           setHclSource(buildStarterHcl(sorted));
-          setStatusBanner({ kind: "ready", modules: sorted.length });
+          setStatusBanner({ kind: "ready" });
         }
       }
     });
@@ -363,14 +358,6 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     [catalogResult],
   );
   const isDemo = catalogResult.ok && catalogResult.source === "demo";
-
-  const totalProtocols = useMemo(() => {
-    const unique = new Set<string>();
-    for (const m of modules) {
-      for (const p of m.protocols) unique.add(p);
-    }
-    return unique.size;
-  }, [modules]);
 
   const filteredModules = useMemo(() => {
     const q = catalogSearch.trim().toLowerCase();
@@ -401,14 +388,12 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
       setLastCompileMeta({
         programId: res.data.programId,
         positions: res.data.positionsCount,
-        actions: res.data.actionsCount,
         calls: res.data.contractCallsCount,
       });
       setStatusBanner({
         kind: "compile",
         ok: res.data.ok,
         diagnostics: res.data.diagnostics.length,
-        programId: res.data.programId,
       });
       setActiveTab("diagnostics");
     }
@@ -459,7 +444,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
         spreadBps: res.data.spreadBps,
         simulationMode: res.data.simulationMode,
       });
-      setStatusBanner({ kind: "sim", passed: res.data.passed, gas: res.data.gasUsed });
+      setStatusBanner({ kind: "sim", passed: res.data.passed });
       setActiveTab("trace");
     }
     setBusyAction(null);
@@ -499,9 +484,10 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   }
 
   const bannerText = (() => {
+    if (busyAction) return t(BUSY_LABEL[busyAction]);
     switch (statusBanner.kind) {
       case "ready":
-        return `${t("score.statusReady")} · ${formatInteger(statusBanner.modules, locale)} ${t("score.statusModulesLoaded")} · ${t("score.statusNotCompiled")}`;
+        return `${t("score.statusReady")} · ${t("score.statusNotCompiled")}`;
       case "modified":
         return t("score.statusModified");
       case "offline":
@@ -509,20 +495,20 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
       case "error":
         return `${statusBanner.title}: ${statusBanner.detail}`;
       case "compile":
-        return `${statusBanner.ok ? t("score.compilePassed") : t("score.compileDiagnostics")} (${formatInteger(statusBanner.diagnostics, locale)} ${t("score.diagnosticsCount")}) · ${statusBanner.programId.slice(0, 14)}…`;
+        return statusBanner.diagnostics > 0
+          ? `${t("score.compileDiagnostics")} (${formatInteger(statusBanner.diagnostics, locale)})`
+          : t(statusBanner.ok ? "score.compilePassed" : "score.compileDiagnostics");
       case "plan":
         return `${t("score.planDone")}: ${formatInteger(statusBanner.waves, locale)} ${t("score.waves")} · ${formatInteger(statusBanner.bundles, locale)} ${t("score.bundles")}.`;
       case "sim":
-        return statusBanner.passed
-          ? `${t("score.simPassed")} (${formatInteger(statusBanner.gas, locale)} ${t("score.gas")}).`
-          : t("score.simBlocked");
+        return t(statusBanner.passed ? "score.simPassed" : "score.simBlocked");
       case "inserted":
         return `${t("score.inserted")} "${statusBanner.id}" (${statusBanner.path}) — ${t("score.statusModified")}`;
     }
   })();
 
   const bannerGlyph =
-    statusBanner.kind === "ready"
+    busyAction ? "live" : statusBanner.kind === "ready"
       ? "queued"
       : statusBanner.kind === "modified" || statusBanner.kind === "inserted"
         ? "caution"
@@ -539,6 +525,14 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     SIMULATION_ID.test(lastSimMeta.planId) && SIMULATION_ID.test(lastSimMeta.executionId)
       ? `/?${new URLSearchParams({ plan: lastSimMeta.planId, execution: lastSimMeta.executionId })}`
       : null;
+  const primaryCheck = reviewHref ? null : busyAction ?? (
+    lastPlanMeta && !planStale ? "simulate" : compileState === "clean" ? "plan" : "compile"
+  );
+  const runCheck: Record<CheckAction, () => Promise<void>> = {
+    compile: handleCompile,
+    plan: handlePlan,
+    simulate: handleSimulate,
+  };
 
   function navigateResults(event: React.KeyboardEvent<HTMLDivElement>): void {
     const index = RESULT_TABS.indexOf(activeTab);
@@ -600,244 +594,119 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   ];
 
   return (
-    <div key="score-live" className="space-y-5">
+    <div key="score-live" className="score-workbench">
       {isDemo && <DemoModeBanner />}
 
-      <PageHeader
-        title={t("score.titleLead")}
-        subtitle={t("score.titleContext")}
-        rightSlot={
-          <div className="flex flex-wrap items-center gap-2" data-ui-actions="score-actions">
-            <button
-              type="button"
-              data-testid="score-compile-btn"
-              disabled={busyAction !== null}
-              onClick={handleCompile}
-              className="firn-ghost-btn type-body-sm min-h-10"
-            >
-              {busyAction === "compile" ? t("score.compiling") : t("score.compile")}
-            </button>
-            <button
-              type="button"
-              data-testid="score-plan-btn"
-              disabled={busyAction !== null}
-              onClick={handlePlan}
-              className="firn-ghost-btn type-body-sm min-h-10"
-            >
-              {busyAction === "plan" ? t("score.planning") : t("score.plan")}
-            </button>
-            <button
-              type="button"
-              data-testid="score-simulate-btn"
-              data-variant={reviewHref ? undefined : "primary"}
-              disabled={busyAction !== null}
-              onClick={handleSimulate}
-              className={reviewHref ? "firn-ghost-btn type-body-sm min-h-10" : "firn-pill-cta px-5 py-2.5 type-body-sm min-h-10"}
-            >
-              {busyAction === "simulate" ? t("score.simulating") : t("score.simulate")}
-            </button>
+      <header className="score-heading">
+        <h1 className="type-page-title">{t("score.titleLead")}</h1>
+        <p className="type-body-sm text-ink-2">{t("score.titleContext")}</p>
+      </header>
+
+      <div className="score-sheet">
+        <div className="score-toolbar">
+          <div className="score-actions" role="group" aria-label={t("score.actionsLabel")} data-ui-actions="score-actions">
+            {CHECK_ACTIONS.map((action) => (
+              <button
+                key={action}
+                type="button"
+                data-testid={`score-${action}-btn`}
+                data-variant={primaryCheck === action ? "primary" : undefined}
+                aria-disabled={busyAction !== null}
+                onClick={() => {
+                  if (!busyAction) void runCheck[action]();
+                }}
+                className={primaryCheck === action ? "score-action firn-pill-cta" : "score-action firn-ghost-btn"}
+              >
+                {t(`score.${action}`)}
+              </button>
+            ))}
             {reviewHref && (
               <Link
                 href={reviewHref}
                 data-testid="score-open-review-link"
                 data-variant="primary"
-                className="firn-pill-cta px-5 py-2.5 type-body-sm min-h-10"
+                className="score-action firn-pill-cta"
               >
                 {t("score.openReviewDesk")}
               </Link>
             )}
           </div>
-        }
-      />
-
-      {/* Honest neutral status row (never a warning triangle when there are 0 diagnostics) */}
-      <div
-        data-testid="score-status-banner"
-        className="flex flex-wrap items-center justify-between gap-3 border-y border-rule py-2.5"
-      >
-        <div role="status" className="flex items-center gap-2.5 min-w-0">
-          <StatusGlyph state={bannerGlyph} size={16} decorative />
-          <span className="type-body-sm text-ink min-w-0 break-words">{bannerText}</span>
+          <div role="status" data-state={bannerGlyph} data-testid="score-status-banner" className="score-status type-body-sm">
+            <StatusGlyph state={bannerGlyph} size={16} decorative />
+            <span>{bannerText}</span>
+          </div>
         </div>
-        <div className="flex flex-wrap items-center gap-3 shrink-0">
-          <span className="type-caption text-ink-3" data-ui-number="true">
-            {formatInteger(modules.length, locale)} {t("score.modulesCount")} ·{" "}
-            {formatInteger(totalProtocols, locale)} {t("score.protocolsCount")}
-          </span>
-        </div>
-      </div>
 
-      {/* Review Desk deep link: saffron notice when the step is highlighted; a quiet informational
-          banner when the step lives in the reviewed plan's strategy, not in this source yet. */}
-      {focus && (
-        <div
-          role="status"
-          data-testid="score-focus-notice"
-          data-focus-state={focus.line !== null ? "found" : "reviewing"}
-          className={`flex flex-wrap items-start justify-between gap-3 border-b pb-2.5 ${
-            focus.line !== null ? "border-saffron-mark" : "border-rule"
-          }`}
-        >
-          <p
-            className={`flex items-start gap-2 type-body-sm min-w-0 ${
-              focus.line !== null ? "text-saffron-ink" : "text-ink-2"
+        {/* Review Desk deep link: saffron notice when the step is highlighted; a quiet informational
+            banner when the step lives in the reviewed plan's strategy, not in this source yet. */}
+        {focus && (
+          <div
+            role="status"
+            data-testid="score-focus-notice"
+            data-focus-state={focus.line !== null ? "found" : "reviewing"}
+            className={`score-focus-notice ${
+              focus.line !== null ? "border-saffron-mark" : "border-rule"
             }`}
           >
-            <StatusGlyph
-              state={focus.line !== null ? "caution" : "queued"}
-              size={16}
-              decorative
-              className="mt-0.5"
-            />
-            {focus.line !== null ? (
-              <span className="min-w-0">
-                {t("score.focusLead")} <code className="type-hash text-ink">{focus.id}</code>{" "}
-                {t("score.focusFound")}{" "}
-                <span className="font-medium text-ink" data-ui-number="true">
-                  {formatInteger(focus.line, locale)}
-                </span>
-                .
-              </span>
-            ) : (
-              <span className="min-w-0">
-                {t("score.focusReviewingLead")} <code className="type-hash text-ink">{focus.id}</code>{" "}
-                {t("score.focusReviewingTail")}
-              </span>
-            )}
-          </p>
-          <button
-            type="button"
-            onClick={() => setFocusId(null)}
-            className="firn-ghost-btn type-caption min-h-8 shrink-0"
-          >
-            {t("score.focusDismiss")}
-          </button>
-        </div>
-      )}
-
-      {/* Source precedes the module library and results in the tab order at every width. */}
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12 items-start">
-        <section aria-labelledby="score-source-title" className="min-w-0 space-y-2 border-t border-rule pt-4 xl:col-span-9 xl:col-start-1 xl:row-start-1">
-          <div className="flex items-baseline justify-between gap-2">
-            <h2 id="score-source-title" className="type-body-medium text-ink">{t("score.editorFile")}</h2>
-            <span className="type-hash text-ink-3">strategy.hcl</span>
-          </div>
-          <HclCodeMirror
-            value={hclSource}
-            diagnostics={compileState === "stale" ? EMPTY_DIAGNOSTICS : diagnostics}
-            onChange={handleSourceChange}
-            recordExternalEdit={statusBanner.kind === "inserted"}
-            focusLine={focus?.line ?? null}
-            contentAriaLabel={t("score.editorAria")}
-            regionAriaLabel={t("score.editorRegion")}
-          />
-        </section>
-
-        <aside aria-label={t("score.catalogTitle")} className="xl:col-span-3 xl:col-start-10 xl:row-start-1 xl:row-span-2 min-w-0">
-          <details ref={catalogRef} data-testid="adr025-catalog-drawer" className="group border-y border-rule">
-            <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-3 type-body-medium text-ink [&::-webkit-details-marker]:hidden">
-              <span>{t("score.catalogTitle")}</span>
-              <span className="flex items-center gap-2 type-caption text-ink-3" data-ui-number="true">
-                {formatInteger(filteredModules.length, locale)} / {formatInteger(modules.length, locale)}
-                <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" className="group-open:rotate-180" fill="none">
-                  <path d="m4 6 4 4 4-4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-              </span>
-            </summary>
-            <div className="space-y-3 pb-3">
-              <input
-                type="search"
-                aria-label={t("score.catalogSearch")}
-                data-testid="catalog-search-input"
-                value={catalogSearch}
-                onChange={(ev) => setCatalogSearch(ev.target.value)}
-                placeholder={t("score.catalogSearch")}
-                className="w-full rounded-lg border border-line-control bg-sheet px-3 py-1.5 type-caption text-ink placeholder:text-ink-3 min-h-9"
+            <p
+              className={`flex items-start gap-2 type-body-sm min-w-0 ${
+                focus.line !== null ? "text-saffron-ink" : "text-ink-2"
+              }`}
+            >
+              <StatusGlyph
+                state={focus.line !== null ? "caution" : "queued"}
+                size={16}
+                decorative
+                className="mt-0.5"
               />
+              {focus.line !== null ? (
+                <span className="min-w-0">
+                  {t("score.focusLead")} <code className="type-hash text-ink">{focus.id}</code>{" "}
+                  {t("score.focusFound")}{" "}
+                  <span className="font-medium text-ink" data-ui-number="true">
+                    {formatInteger(focus.line, locale)}
+                  </span>
+                  .
+                </span>
+              ) : (
+                <span className="min-w-0">
+                  {t("score.focusReviewingLead")} <code className="type-hash text-ink">{focus.id}</code>{" "}
+                  {t("score.focusReviewingTail")}
+                </span>
+              )}
+            </p>
+            <button
+              type="button"
+              onClick={() => setFocusId(null)}
+              className="firn-ghost-btn score-inline-action type-caption shrink-0"
+            >
+              {t("score.focusDismiss")}
+            </button>
+          </div>
+        )}
 
-              {/* One-line underline filter tabs (never wrap) */}
-              <div
-                role="group"
-                aria-label={t("score.filterLabel")}
-                className="flex flex-nowrap items-center gap-3 overflow-x-auto border-b border-rule whitespace-nowrap"
-              >
-                {(["all", "protocol", "archetype", "catalog"] as const).map((k) => (
-                  <button
-                    key={k}
-                    type="button"
-                    aria-pressed={catalogKind === k}
-                    onClick={() => setCatalogKind(k)}
-                    className="firn-tab type-caption shrink-0 whitespace-nowrap"
-                  >
-                    {t(KIND_LABEL[k])}
-                  </button>
-                ))}
-              </div>
+        <div className="score-layout">
+          <section aria-labelledby="score-source-title" className="score-source">
+            <h2 id="score-source-title" className="score-source-label type-hash">strategy.hcl</h2>
+            <HclCodeMirror
+              value={hclSource}
+              diagnostics={compileState === "stale" ? EMPTY_DIAGNOSTICS : diagnostics}
+              onChange={handleSourceChange}
+              recordExternalEdit={statusBanner.kind === "inserted"}
+              focusLine={focus?.line ?? null}
+              contentAriaLabel={t("score.editorAria")}
+              regionAriaLabel={t("score.editorRegion")}
+            />
+          </section>
 
-              <ul
-                tabIndex={0}
-                aria-label={t("score.catalogListAria")}
-                style={{ contain: "layout paint" }}
-                className="max-h-80 xl:max-h-112 overflow-y-auto divide-y divide-rule pe-1"
-              >
-                {filteredModules.map((mod) => (
-                  <li key={mod.id} className="py-1 space-y-0.5">
-                    <div className="flex items-baseline justify-between gap-2">
-                      <span className="min-w-0 truncate type-body-sm font-medium text-ink" title={mod.id}>
-                        {mod.id}
-                      </span>
-                      <span className="shrink-0 type-caption text-ink-3">{t(KIND_LABEL[mod.kind])}</span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        className="min-w-0 truncate type-caption text-ink-3"
-                        title={[
-                          `sha256:${mod.sha256}`,
-                          ...mod.protocols.map((p) => humanizeIdentifier(p)),
-                        ].join(" · ")}
-                      >
-                        <span className="type-hash">sha256:{mod.sha256.slice(0, 8)}…</span>
-                        {mod.protocols.length > 0 && (
-                          <span className="text-ink-2">
-                            {" · "}
-                            {mod.protocols.slice(0, 2).map((p) => humanizeIdentifier(p)).join(", ")}
-                            {mod.protocols.length > 2 ? ` +${mod.protocols.length - 2}` : ""}
-                          </span>
-                        )}
-                      </span>
-                      <span className="flex shrink-0 items-center gap-0.5">
-                        <button
-                          type="button"
-                          data-testid={`insert-module-${mod.id}`}
-                          onClick={() => handleInsertModule(mod)}
-                          className="firn-ghost-btn type-caption px-2 py-1 min-h-8 text-ink"
-                        >
-                          {t("score.insertModule")}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleCopyModule(mod)}
-                          className="firn-ghost-btn type-caption px-2 py-1 min-h-8"
-                        >
-                          {copiedId === mod.id ? t("fin.copied") : t("score.copySnippet")}
-                        </button>
-                      </span>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          </details>
-        </aside>
-
-        <section aria-label={t("score.inspectorAria")} className="min-w-0 xl:col-span-9 xl:col-start-1 xl:row-start-2">
-          <EditorialSheet elevated className="p-4 sm:p-5 space-y-4">
+          <section aria-labelledby="score-results-title" className="score-results">
+            <h2 id="score-results-title" className="score-section-title">{t("score.resultsTitle")}</h2>
             <div
               role="tablist"
               aria-label={t("score.inspectorAria")}
               ref={tabListRef}
               onKeyDown={navigateResults}
-              className="flex flex-nowrap items-center gap-4 overflow-x-auto border-b border-rule whitespace-nowrap"
+              className="score-result-tabs"
             >
               {RESULT_TABS.map((tab) => (
                 <button
@@ -849,7 +718,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
                   aria-controls={`score-panel-${tab}`}
                   tabIndex={activeTab === tab ? 0 : -1}
                   onClick={() => setActiveTab(tab)}
-                  className="firn-tab type-caption shrink-0"
+                  className="score-tab firn-tab type-caption"
                 >
                   {t(TAB_LABEL[tab])}
                 </button>
@@ -859,7 +728,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
             {RESULT_TABS.filter((tab) => tab !== activeTab).map((tab) => (
               <div key={tab} id={`score-panel-${tab}`} role="tabpanel" aria-labelledby={`score-result-${tab}`} hidden />
             ))}
-            <div id={`score-panel-${activeTab}`} role="tabpanel" aria-labelledby={`score-result-${activeTab}`} tabIndex={0}>
+            <div id={`score-panel-${activeTab}`} role="tabpanel" aria-labelledby={`score-result-${activeTab}`} tabIndex={0} className="score-result-panel">
               {activeTab === "diagnostics" && (
                 <div data-testid="score-diagnostics-panel" className="space-y-2.5">
                   {compileState === "uncompiled" ? (
@@ -978,8 +847,103 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
                 </div>
               )}
             </div>
-          </EditorialSheet>
-        </section>
+          </section>
+
+          <aside aria-label={t("score.catalogTitle")} className="score-catalog">
+            <details data-testid="adr025-catalog-drawer" className="group">
+              <summary className="score-catalog-summary">
+                <span>{t("score.catalogTitle")}</span>
+                <span className="flex items-center gap-2 type-caption text-ink-3" data-ui-number="true">
+                  {formatInteger(filteredModules.length, locale)} / {formatInteger(modules.length, locale)}
+                  <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" className="group-open:rotate-180" fill="none">
+                    <path d="m4 6 4 4 4-4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                </span>
+              </summary>
+              <div className="score-catalog-body">
+                <input
+                  type="search"
+                  aria-label={t("score.catalogSearch")}
+                  data-testid="catalog-search-input"
+                  value={catalogSearch}
+                  onChange={(ev) => setCatalogSearch(ev.target.value)}
+                  placeholder={t("score.catalogSearch")}
+                  className="score-catalog-search type-caption"
+                />
+
+                <div
+                  role="group"
+                  aria-label={t("score.filterLabel")}
+                  className="score-catalog-filters"
+                >
+                  {(["all", "protocol", "archetype", "catalog"] as const).map((k) => (
+                    <button
+                      key={k}
+                      type="button"
+                      aria-pressed={catalogKind === k}
+                      onClick={() => setCatalogKind(k)}
+                      className="score-tab firn-tab type-caption"
+                    >
+                      {t(KIND_LABEL[k])}
+                    </button>
+                  ))}
+                </div>
+
+                <ul
+                  tabIndex={0}
+                  aria-label={t("score.catalogListAria")}
+                  className="score-catalog-list divide-y divide-rule"
+                >
+                  {filteredModules.map((mod) => (
+                    <li key={mod.id} className="score-module">
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span className="min-w-0 truncate type-body-sm font-medium text-ink" title={mod.id}>
+                          {mod.id}
+                        </span>
+                        <span className="shrink-0 type-caption text-ink-3">{t(KIND_LABEL[mod.kind])}</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className="min-w-0 truncate type-caption text-ink-3"
+                          title={[
+                            `sha256:${mod.sha256}`,
+                            ...mod.protocols.map((p) => humanizeIdentifier(p)),
+                          ].join(" · ")}
+                        >
+                          <span className="type-hash">sha256:{mod.sha256.slice(0, 8)}…</span>
+                          {mod.protocols.length > 0 && (
+                            <span className="text-ink-2">
+                              {" · "}
+                              {mod.protocols.slice(0, 2).map((p) => humanizeIdentifier(p)).join(", ")}
+                              {mod.protocols.length > 2 ? ` +${mod.protocols.length - 2}` : ""}
+                            </span>
+                          )}
+                        </span>
+                        <span className="flex shrink-0 items-center gap-0.5">
+                          <button
+                            type="button"
+                            data-testid={`insert-module-${mod.id}`}
+                            onClick={() => handleInsertModule(mod)}
+                            className="firn-ghost-btn score-inline-action type-caption text-ink"
+                          >
+                            {t("score.insertModule")}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyModule(mod)}
+                            className="firn-ghost-btn score-inline-action type-caption"
+                          >
+                            {copiedId === mod.id ? t("fin.copied") : t("score.copySnippet")}
+                          </button>
+                        </span>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </details>
+          </aside>
+        </div>
       </div>
     </div>
   );
