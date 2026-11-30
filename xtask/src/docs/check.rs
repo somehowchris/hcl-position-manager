@@ -376,7 +376,9 @@ fn check_public_docs_hygiene(
     let apps_docs = workspace_root.join("apps/docs");
     match public_entry(&apps_docs)? {
         None => {}
-        Some(kind) if kind.is_dir() => collect_public_doc_files(&apps_docs, &mut scan_files)?,
+        Some(kind) if kind.is_dir() => {
+            collect_public_doc_files(&apps_docs, Path::new(""), &mut scan_files)?;
+        }
         Some(kind) => return Err(unscannable(&apps_docs, kind)),
     }
     for root_file in ["README.md", "AGENTS.md"] {
@@ -416,8 +418,9 @@ fn public_doc_violations(rel: &str, bytes: &[u8], held_out: &[HeldOut]) -> Vec<S
         }
     }
     if rel.starts_with("apps/docs/") {
+        let paths = collapsed_paths(&content);
         for (forbidden, what) in FORBIDDEN_ON_SITE {
-            if content.contains(forbidden) {
+            if content.contains(forbidden) || paths.contains(forbidden) {
                 found.push(format!(
                     "public-docs hygiene violation in {rel}: public site must not reference {what}"
                 ));
@@ -431,6 +434,19 @@ fn public_doc_violations(rel: &str, bytes: &[u8], held_out: &[HeldOut]) -> Vec<S
         ));
     }
     found
+}
+
+/// `content` with the path spellings that name the same file collapsed (`a/./b` and `a//b` read
+/// `a/b`), so `examples//desired-state/./04-…` is still a pointer at example 04.
+fn collapsed_paths(content: &str) -> String {
+    let mut collapsed = content.replace('\\', "/");
+    loop {
+        let next = collapsed.replace("/./", "/").replace("//", "/");
+        if next == collapsed {
+            return collapsed;
+        }
+        collapsed = next;
+    }
 }
 
 /// The type of a public-docs entry, without following a symlink; `None` if it does not exist. An
@@ -458,32 +474,36 @@ fn unscannable(path: &Path, kind: fs::FileType) -> String {
     format!("public-docs hygiene: {} {what}", path.display())
 }
 
-/// Every file under `dir`, skipping dependency and build output (`node_modules`, `.vocs`, `dist`,
-/// whether a directory or a link to one). Types come from the directory entry, so no symlink is
-/// followed: a link (dangling or not), an entry whose type cannot be read and anything but a
-/// regular file or directory fail the walk, naming the path.
-fn collect_public_doc_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+/// Dependency and build output of the docs app, relative to `apps/docs/`, which the walk skips
+/// (whether a directory or a link to one). Only these paths: a folder of the same name elsewhere
+/// (`docs/pages/dist/`, `docs/public/dist/`) holds pages or published files and is scanned.
+const BUILD_OUTPUT: [&str; 3] = ["node_modules", ".vocs", "docs/dist"];
+
+/// Every file under `dir` (`rel` below `apps/docs/`), skipping [`BUILD_OUTPUT`]. Types come from
+/// the directory entry, so no symlink is followed: a link (dangling or not), an entry whose type
+/// cannot be read and anything but a regular file or directory fail the walk, naming the path.
+fn collect_public_doc_files(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("public-docs hygiene: cannot list {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry
             .map_err(|e| format!("public-docs hygiene: cannot list {}: {e}", dir.display()))?;
         let path = entry.path();
+        let entry_rel = rel.join(entry.file_name());
         let kind = entry.file_type().map_err(|e| {
             format!(
                 "public-docs hygiene: cannot inspect {}: {e}",
                 path.display()
             )
         })?;
-        let build_output = matches!(
-            entry.file_name().to_str(),
-            Some("node_modules" | ".vocs" | "dist")
-        );
+        let build_output = BUILD_OUTPUT
+            .iter()
+            .any(|skipped| entry_rel == Path::new(skipped));
         if build_output && (kind.is_dir() || kind.is_symlink()) {
             continue;
         }
         if kind.is_dir() {
-            collect_public_doc_files(&path, out)?;
+            collect_public_doc_files(&path, &entry_rel, out)?;
         } else if kind.is_file() {
             out.push(path);
         } else {
@@ -528,6 +548,9 @@ fn collect_files_by_name(dir: &Path, target: &str, out: &mut Vec<PathBuf>) -> Re
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+    use std::path::Path;
+
     use super::{check_public_docs_hygiene, collect_public_doc_files, public_doc_violations};
     use crate::heldout::{HeldOut, digest_of};
     use crate::scratch::Scratch;
@@ -577,10 +600,35 @@ mod tests {
     }
 
     #[test]
+    fn hygiene_flags_heldout_digest_behind_character_references() {
+        // The page source holds no hex run, yet the built HTML (and its Markdown mirror and
+        // llms-full.txt) shows the address in plain text.
+        let encoded = PLANTED.bytes().fold(String::new(), |mut out, byte| {
+            let _ = write!(out, "&#{byte};");
+            out
+        });
+        let page = format!("# Guide\n\nHolder: <code>{encoded}</code>\n");
+        let found = public_doc_violations(
+            "apps/docs/docs/pages/guides/holder.mdx",
+            page.as_bytes(),
+            &injected(),
+        );
+        assert_eq!(
+            found,
+            [
+                "public-docs hygiene violation in apps/docs/docs/pages/guides/holder.mdx:3: held-out benchmark address HO-T1 (ADR-010)"
+            ]
+        );
+    }
+
+    #[test]
     fn hygiene_flags_reference_to_example_04_on_the_site() {
         for reference in [
             "examples/desired-state/04-saero-revenue-split.hcl",
             "see examples/desired-state/04",
+            "// [!include ~/../../../examples//desired-state/04-saero-revenue-split.hcl]",
+            "// [!include ~/../../../examples/desired-state/./04-saero-revenue-split.hcl]",
+            "examples\\desired-state\\04-saero-revenue-split.hcl",
         ] {
             let found = public_doc_violations(
                 "apps/docs/docs/pages/guides/desired-state.mdx",
@@ -658,11 +706,15 @@ mod tests {
             "node_modules/pkg/index.json",
             "docs/dist/public/llms.txt",
             ".vocs/cache.json",
+            "docs/pages/dist/forced.mdx",
+            "docs/public/dist/forced.json",
+            "docs/pages/node_modules/page.mdx",
+            "docs/pages/.vocs/page.mdx",
         ] {
             scratch.write(rel, b"x");
         }
         let mut files = Vec::new();
-        collect_public_doc_files(scratch.root(), &mut files).expect("collect");
+        collect_public_doc_files(scratch.root(), Path::new(""), &mut files).expect("collect");
         let mut rels: Vec<String> = files
             .iter()
             .map(|p| {
@@ -676,8 +728,12 @@ mod tests {
         assert_eq!(
             rels,
             [
+                "docs/pages/.vocs/page.mdx",
                 "docs/pages/a.mdx",
+                "docs/pages/dist/forced.mdx",
+                "docs/pages/node_modules/page.mdx",
                 "docs/public/data/commands.json",
+                "docs/public/dist/forced.json",
                 "docs/public/schemas/hcl.schema.json",
                 "docs/snippets/rust/ex.rs",
                 "docs/styles.css",
