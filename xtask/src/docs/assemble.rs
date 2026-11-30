@@ -1,6 +1,6 @@
 //! Stage 3 assembler (`cargo xtask docs assemble --base-path <path> --site-origin <origin>`):
 //! 1. Builds clean staged stable `rustdoc` (`0` warnings, `0` broken/private intra-doc links) with
-//!    `--html-in-header apps/docs/rustdoc/header.html` and copies it into `dist/public/rustdoc/` +
+//!    `--html-in-header apps/docs/rustdoc/head.html` and copies it into `dist/public/rustdoc/` +
 //!    generates static `/rustdoc/index.html`.
 //! 2. Copies `dist/public/assets/md/**/*.md` -> root `dist/public/**/*.md` mirrors (asserting 0
 //!    collisions and 0 literal `[!include` directives in rendered Markdown).
@@ -220,14 +220,18 @@ fn build_and_mount_rustdoc(
     }
     crate_idents.sort();
 
-    let index_html = render_rustdoc_index_html(&crate_idents, base_path);
+    let palette = super::theme::load_palette(workspace_root)?;
+    let bar_css = super::theme::rustdoc_bar_css(&palette)?;
+    let index_html = render_rustdoc_index_html(&crate_idents, base_path, &bar_css);
     fs::write(dest_rustdoc.join("index.html"), index_html.as_bytes())
         .map_err(|e| format!("failed writing /rustdoc/index.html: {e}"))?;
 
     Ok(crate_idents)
 }
 
-fn render_rustdoc_index_html(crate_idents: &[String], base_path: &str) -> String {
+/// The static `/rustdoc/index.html`. `bar_css` declares the rustdoc bar colours (generated from
+/// the Glacier Ledger palette), and every colour on the page uses them.
+fn render_rustdoc_index_html(crate_idents: &[String], base_path: &str, bar_css: &str) -> String {
     let mut items = String::new();
     for ident in crate_idents {
         let crate_name = ident.replace('_', "-");
@@ -244,14 +248,14 @@ fn render_rustdoc_index_html(crate_idents: &[String], base_path: &str) -> String
            <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
            <title>HPM Rustdoc — Workspace Crate API Reference</title>\n\
            <style>\n\
-             body {{ font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; margin: 0; background: #faf9f6; color: #16212c; line-height: 1.6; }}\n\
-             @media (prefers-color-scheme: dark) {{ body {{ background: #10161d; color: #ebf1f5; }} a {{ color: #67c2e4; }} .card {{ background: #161f29; border-color: #273545; }} }}\n\
-             header {{ border-bottom: 1px solid #d7dde4; padding: 14px 24px; display: flex; gap: 18px; align-items: center; flex-wrap: wrap; }}\n\
+         {bar_css}\
+             body {{ font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; margin: 0; background: var(--hpm-bar-bg); color: var(--hpm-bar-fg); line-height: 1.6; }}\n\
+             header {{ border-bottom: 1px solid var(--hpm-bar-border); padding: 14px 24px; display: flex; gap: 18px; align-items: center; flex-wrap: wrap; }}\n\
              header a {{ text-decoration: none; font-weight: 600; color: inherit; }}\n\
              main {{ max-width: 920px; margin: 36px auto; padding: 0 24px; }}\n\
              ul {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; list-style: none; padding: 0; }}\n\
-             li {{ border: 1px solid #d7dde4; border-radius: 6px; padding: 12px 14px; background: #ffffff; }}\n\
-             li a {{ text-decoration: none; color: #0c5d78; font-weight: 600; }}\n\
+             li {{ border: 1px solid var(--hpm-bar-border); border-radius: 6px; padding: 12px 14px; }}\n\
+             li a {{ text-decoration: none; color: var(--hpm-bar-accent); font-weight: 600; }}\n\
              li a:hover {{ text-decoration: underline; }}\n\
            </style>\n\
          </head>\n\
@@ -611,4 +615,55 @@ fn collect_all_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_rustdoc_index_html;
+
+    /// Every `#` followed by 3 to 8 hex digits and then a non-identifier character.
+    fn hex_colour_literals(text: &str) -> Vec<&str> {
+        text.match_indices('#')
+            .filter_map(|(idx, _)| {
+                let rest = text.get(idx.saturating_add(1)..)?;
+                let digits = rest
+                    .find(|c: char| !c.is_ascii_hexdigit())
+                    .unwrap_or(rest.len());
+                let ends_word = rest
+                    .get(digits..)
+                    .and_then(|tail| tail.chars().next())
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+                ((3..=8).contains(&digits) && ends_word)
+                    .then(|| text.get(idx..idx.saturating_add(1).saturating_add(digits)))
+                    .flatten()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hex_colour_literal_helper_finds_colours_only() {
+        assert_eq!(
+            hex_colour_literals("a { color: #fff; border: 1px solid #d7dde4 } #main-x #abcdefabc"),
+            ["#fff", "#d7dde4"],
+            "colours found, ids and long runs ignored"
+        );
+    }
+
+    #[test]
+    fn rustdoc_index_takes_colours_from_the_palette() {
+        let bar_css = "  :root {\n    --hpm-bar-accent: oklch(0.435 0.195 264);\n  }\n";
+        let html = render_rustdoc_index_html(&[String::from("hpm_kernel")], "/base", bar_css);
+        assert!(html.contains(bar_css), "the bar colours are declared first");
+        assert!(
+            html.contains("color: var(--hpm-bar-accent)"),
+            "links use the bar accent"
+        );
+        assert!(!html.contains(".card"), "the dead .card rule is gone");
+        let outside = html.replace(bar_css, "");
+        assert_eq!(
+            hex_colour_literals(&outside),
+            Vec::<&str>::new(),
+            "no hard-coded colour remains outside the bar block"
+        );
+    }
 }

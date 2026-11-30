@@ -1,26 +1,30 @@
 <style>
   :root {
     --hpm-bar-h: 40px;
-    --hpm-bar-bg: #f2f1ec;
-    --hpm-bar-fg: #13202b;
-    --hpm-bar-border: #d5dbe2;
-    --hpm-bar-accent: #224db8;
+  }
+  /* hpm:glacier-tokens:start */
+  :root {
+    --hpm-bar-bg: oklch(0.964 0.013 82);
+    --hpm-bar-fg: oklch(0.190 0.016 262);
+    --hpm-bar-border: oklch(0.865 0.014 82);
+    --hpm-bar-accent: oklch(0.435 0.195 264);
   }
   :root[data-theme="dark"],
   :root[data-theme="ayu"] {
-    --hpm-bar-bg: #141c25;
-    --hpm-bar-fg: #e6eef4;
-    --hpm-bar-border: #253445;
-    --hpm-bar-accent: #6da5f8;
+    --hpm-bar-bg: oklch(0.158 0.024 262);
+    --hpm-bar-fg: oklch(0.962 0.010 84);
+    --hpm-bar-border: oklch(0.300 0.022 262);
+    --hpm-bar-accent: oklch(0.720 0.135 258);
   }
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) {
-      --hpm-bar-bg: #141c25;
-      --hpm-bar-fg: #e6eef4;
-      --hpm-bar-border: #253445;
-      --hpm-bar-accent: #6da5f8;
+      --hpm-bar-bg: oklch(0.158 0.024 262);
+      --hpm-bar-fg: oklch(0.962 0.010 84);
+      --hpm-bar-border: oklch(0.300 0.022 262);
+      --hpm-bar-accent: oklch(0.720 0.135 258);
     }
   }
+  /* hpm:glacier-tokens:end */
   html {
     scroll-padding-top: calc(var(--hpm-bar-h) + 12px);
   }
