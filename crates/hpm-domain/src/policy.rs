@@ -9,9 +9,10 @@
 //!   domain-separated BLAKE3, independent of JSON formatting or enum declaration order.
 //! - Schema 2.0.0 [`MandateV2`] is built only by [`MandateV2::new`], which deserialisation also
 //!   goes through. It rejects unknown fields, a blank name, an empty protocol slug, duplicate
-//!   chains, protocols or recipient names, and inconsistent outflow caps (an unlisted recipient,
-//!   an asset off the recipient's chain, a zero-length period, two caps for one recipient, asset
-//!   and period). It keeps its caps in hash order, so `==` and `MandateV2::canonical_hash` agree;
+//!   chains, protocols or recipient names, two recipient names for one chain and address, and
+//!   inconsistent outflow caps (an unlisted recipient, an asset off the recipient's chain, a
+//!   zero-length period, two caps for one recipient, asset and period). It keeps its caps in
+//!   hash order, so `==` and `MandateV2::canonical_hash` agree;
 //!   the hash writes chains by ascending chain id, protocol slugs in full and recipients by name,
 //!   so neither insertion order nor enum declaration order changes it.
 
@@ -441,9 +442,10 @@ impl<'de> Deserialize<'de> for RiskMandate {
 /// outflow cap (`E5035`).
 ///
 /// A mandate exists only through [`MandateV2::new`] (deserialisation included), so it always
-/// holds its invariants: a name that is not blank, no empty protocol slug, and outflow caps that
-/// each name a listed recipient, cap an asset on that recipient's chain over a period of at least
-/// one second, and are unique per recipient, asset and period. The caps are kept in hash order,
+/// holds its invariants: a name that is not blank, no empty protocol slug, no two recipient names
+/// for one chain and address (outflows are counted per address), and outflow caps that each name
+/// a listed recipient, cap an asset on that recipient's chain over a period of at least one
+/// second, and are unique per recipient, asset and period. The caps are kept in hash order,
 /// so two mandates whose caps differ only in order are equal and hash alike
 /// ([`MandateV2::canonical_hash`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -479,7 +481,8 @@ pub struct MandateV2Parts {
     pub allow_metamorphic: bool,
     /// Lending health band, if the mandate allows lending positions.
     pub health: Option<HealthBand>,
-    /// External recipients by name; a name declared twice is rejected, never overwritten.
+    /// External recipients by name; a name declared twice is rejected, never overwritten, and so
+    /// are two names for one chain and address.
     #[serde(deserialize_with = "deserialize_unique_map")]
     pub recipients: BTreeMap<String, RecipientDecl>,
     /// Outflow caps per recipient, asset and period, in any order.
@@ -524,6 +527,19 @@ pub enum MandateError {
     /// A protocol slug is empty.
     #[error("protocol slug cannot be empty")]
     EmptyProtocolSlug,
+    /// Two recipient names declare the same address on the same chain. Outflows are counted per
+    /// address, so the names would share one outflow sum under different caps.
+    #[error("recipients `{first}` and `{second}` both name {address} on {chain}")]
+    AliasedRecipient {
+        /// First of the two names, in name order.
+        first: String,
+        /// Second of the two names.
+        second: String,
+        /// Chain both names are paid on.
+        chain: Chain,
+        /// Address both names declare.
+        address: Address,
+    },
     /// An outflow cap names a recipient the mandate does not list.
     #[error("outflow cap names recipient `{recipient}`, which the mandate does not list")]
     UnlistedRecipient {
@@ -571,7 +587,7 @@ impl MandateError {
             Self::UnlistedRecipient { .. } => DiagCode::E5031,
             Self::CapOffRecipientChain { .. } => DiagCode::E3020,
             Self::ZeroPeriod { .. } => DiagCode::E5035,
-            Self::DuplicateCap { .. } => DiagCode::E2001,
+            Self::AliasedRecipient { .. } | Self::DuplicateCap { .. } => DiagCode::E2001,
         }
     }
 }
@@ -582,15 +598,18 @@ impl MandateV2 {
     /// # Errors
     ///
     /// Returns [`MandateError::BlankName`] or [`MandateError::EmptyProtocolSlug`] (`E2002`),
-    /// [`MandateError::UnlistedRecipient`] (`E5031`), [`MandateError::CapOffRecipientChain`]
-    /// (`E3020`), [`MandateError::ZeroPeriod`] (`E5035`) or [`MandateError::DuplicateCap`]
-    /// (`E2001`).
+    /// [`MandateError::AliasedRecipient`] (`E2001`), [`MandateError::UnlistedRecipient`]
+    /// (`E5031`), [`MandateError::CapOffRecipientChain`] (`E3020`), [`MandateError::ZeroPeriod`]
+    /// (`E5035`) or [`MandateError::DuplicateCap`] (`E2001`).
     pub fn new(mut parts: MandateV2Parts) -> Result<Self, MandateError> {
         if parts.name.trim().is_empty() {
             return Err(MandateError::BlankName);
         }
         if parts.protocols.iter().any(String::is_empty) {
             return Err(MandateError::EmptyProtocolSlug);
+        }
+        if let Some(decl) = aliased_recipient(&parts.recipients) {
+            return Err(alias_error(core::mem::take(&mut parts.recipients), decl));
         }
         let mut caps = core::mem::take(&mut parts.outflow_caps);
         // Grouped by what they limit, so two caps of one recipient, asset and period are
@@ -803,6 +822,33 @@ impl OutflowCap {
             self.amount,
             self.period_secs,
         )
+    }
+}
+
+/// The first recipient declaration (in name order) that an earlier name already declares: the
+/// same chain and address.
+fn aliased_recipient(recipients: &BTreeMap<String, RecipientDecl>) -> Option<RecipientDecl> {
+    let mut seen = BTreeSet::new();
+    recipients
+        .values()
+        .find(|decl| !seen.insert((decl.chain, decl.address)))
+        .copied()
+}
+
+/// [`MandateError::AliasedRecipient`] for `decl`, with the first two names that declare it moved
+/// out of `recipients`, so no name is cloned.
+fn alias_error(recipients: BTreeMap<String, RecipientDecl>, decl: RecipientDecl) -> MandateError {
+    let mut names = recipients
+        .into_iter()
+        .filter(|(_, other)| *other == decl)
+        .map(|(name, _)| name);
+    let first = names.next().unwrap_or_default();
+    let second = names.next().unwrap_or_default();
+    MandateError::AliasedRecipient {
+        first,
+        second,
+        chain: decl.chain,
+        address: decl.address,
     }
 }
 
@@ -1255,6 +1301,58 @@ mod mandate_v2_tests {
         assert!(
             MandateV2::new(daily_and_weekly).is_ok(),
             "one asset may be capped over several periods"
+        );
+    }
+
+    #[test]
+    fn mandate_v2_rejects_two_names_for_one_recipient_address() {
+        let ops_big = RecipientDecl {
+            chain: Chain::Base,
+            address: OPS,
+        };
+        let mut aliased = parts();
+        aliased.recipients.insert("ops_big".to_owned(), ops_big);
+        let err = MandateV2::new(aliased.clone()).expect_err("an alias without a cap");
+        assert_eq!(err.diag_code(), DiagCode::E2001, "duplicate declaration");
+        assert_eq!(
+            err.to_string(),
+            format!("recipients `ops` and `ops_big` both name {OPS} on base"),
+            "both names are given"
+        );
+        // Outflows are counted per address, so the larger cap would be the real one.
+        aliased.outflow_caps.push(cap("ops_big", 1_000_000, 86_400));
+        assert_eq!(
+            MandateV2::new(aliased).err().map(|e| e.diag_code()),
+            Some(DiagCode::E2001),
+            "an alias with a larger cap"
+        );
+
+        let mut json = serde_json::to_value(mandate()).expect("serialises");
+        if let Some(recipients) = json
+            .get_mut("recipients")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            recipients.insert(
+                "ops_big".to_owned(),
+                serde_json::to_value(ops_big).expect("serialises"),
+            );
+        }
+        assert!(
+            serde_json::from_value::<MandateV2>(json).is_err(),
+            "an alias in JSON"
+        );
+
+        let mut other_chain = parts();
+        other_chain.recipients.insert(
+            "ops_mainnet".to_owned(),
+            RecipientDecl {
+                chain: Chain::EthereumMainnet,
+                address: OPS,
+            },
+        );
+        assert!(
+            MandateV2::new(other_chain).is_ok(),
+            "one address on another chain is another recipient"
         );
     }
 
