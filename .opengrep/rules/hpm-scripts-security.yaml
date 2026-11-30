@@ -106,7 +106,7 @@ rules:
     message: >-
       ADR-003 C8 violation: scripts spell method names in plain text, so the allowlist can read
       them. Refused: an escape that encodes an ASCII letter, digit or underscore ($'\x5f',
-      _ in a JSON body, \137, \N{...}; write the character), a quote pair inside a word
+      \u005f in a JSON body, \137, \N{...}; write the character), a quote pair inside a word
       (ev''m_snapshot) and a backslash line continuation that joins two pieces of one word
       (ev\ + newline + m_snapshot; continue a command after a space).
     metadata:
