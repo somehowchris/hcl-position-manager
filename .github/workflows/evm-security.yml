@@ -693,6 +693,8 @@ jobs:
           z3 --version
       - name: Run Machine-Checked Z3 SMT-LIB2 Kernel Proofs (38 VCs + ACCT-004 and NEG-D01 Mutations)
         run: ./verification/smt/verify-z3.sh
+      - name: Self-Test the Z3 Proof Runner (Pinned Proof Ids and Re-Checked Witnesses)
+        run: ./verification/smt/verify-z3.sh --self-test
       - name: Verify Creusot <-> hpm-kernel Source Parity & Zero #[trusted] Escapes
         run: |
           set -euo pipefail
