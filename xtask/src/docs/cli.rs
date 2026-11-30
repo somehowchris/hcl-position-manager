@@ -15,7 +15,9 @@ use hpm_cli::error::{EXIT_CODES, EXIT_POLICY_OR_RISK_BLOCK};
 use hpm_cli::lowering_bridge::{GuardVerificationStatus, SimulationMode};
 use hpm_cli::output::{CliTheme, ColorMode, TerminalStyle, glyphs};
 use hpm_cli::render_dag::render_plan_dag;
-use hpm_cli::render_safety::{SafetyScreenProvenance, render_safety_screen};
+use hpm_cli::render_safety::{
+    RequestedExecution, SafetyScreenGate, SafetyScreenProvenance, render_safety_screen,
+};
 use hpm_cli::rpc_bridge::BANNED_NON_RPC_HOSTS;
 use hpm_cli::workspace::{HpmProjectConfig, ResolvedBaseCurrency, WorkspaceRegistries};
 use hpm_domain::{
@@ -1107,9 +1109,12 @@ fn emit_golden_snippets(workspace_root: &Path, files: &mut GeneratedFiles) -> Re
         &dual,
         resolved_base,
         AsyncExecutionStrategy::ParallelPreAsync,
-        SafetyScreenProvenance {
-            simulation_mode: SimulationMode::OfflineWitness,
-            guard_status: GuardVerificationStatus::VerifiedOnchain,
+        SafetyScreenGate {
+            provenance: SafetyScreenProvenance {
+                simulation_mode: SimulationMode::OfflineWitness,
+                guard_status: GuardVerificationStatus::VerifiedOnchain,
+            },
+            requested: RequestedExecution::SimulateOnly,
         },
         style,
     );
