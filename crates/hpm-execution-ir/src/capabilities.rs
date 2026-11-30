@@ -119,7 +119,7 @@ pub const fn holder_capabilities(stack: &AccountStack) -> BackendCapFlags {
                 | BackendCapFlags::HOLDER_IS_MSG_SENDER
                 | BackendCapFlags::HOLDER_IS_TX_ORIGIN,
         ),
-        AccountStack::Safe { .. } => BackendCapFlags::new(
+        AccountStack::Safe(_) => BackendCapFlags::new(
             BackendCapFlags::ATOMIC_MULTI_CALL
                 | BackendCapFlags::SUPPORTS_NATIVE_VALUE
                 | BackendCapFlags::HOLDER_IS_MSG_SENDER,
@@ -129,10 +129,10 @@ pub const fn holder_capabilities(stack: &AccountStack) -> BackendCapFlags {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use alloy_primitives::{Address, B256, U256};
-    use hpm_domain::{AccountCode, EoaAccount, SafePin, SafeVersion};
+    use hpm_domain::{AccountCode, EoaAccount, SafeAccount, SafePin, SafeVersion};
 
     use super::*;
 
@@ -144,14 +144,14 @@ mod tests {
     }
 
     fn safe() -> AccountStack {
-        AccountStack::Safe {
+        AccountStack::Safe(Box::new(SafeAccount {
             safe: SafePin {
                 address: Address::repeat_byte(0x33),
                 version: SafeVersion::V1_4_1,
                 singleton: Address::repeat_byte(0x55),
                 singleton_codehash: B256::repeat_byte(0x51),
                 proxy_codehash: B256::repeat_byte(0x52),
-                owners: BTreeSet::from([Address::repeat_byte(0xa1)]),
+                owners: BTreeMap::from([(Address::repeat_byte(0xa1), AccountCode::Empty)]),
                 threshold: 1,
                 tx_guard: Address::ZERO,
                 modules: BTreeSet::new(),
@@ -159,7 +159,7 @@ mod tests {
                 nonce: U256::ZERO,
             },
             submitter: eoa(),
-        }
+        }))
     }
 
     #[test]

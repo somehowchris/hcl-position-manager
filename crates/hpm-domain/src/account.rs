@@ -3,14 +3,14 @@
 //! An [`AccountStack`] says who holds the positions, who submits and pays for transactions, and
 //! how one round of calls is enveloped. Everything but the declared addresses is observed at the
 //! pinned block and committed in the approval: account code, and for a Safe its singleton,
-//! owners, threshold, guard, modules, fallback handler and nonce.
+//! owners with each owner's code, threshold, guard, modules, fallback handler and nonce.
 //!
 //! Deserialisation is strict: unknown fields and duplicate Safe owners or modules are rejected.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, B256, U256};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::canonical::CanonicalWriter;
 use crate::policy::{deserialize_unique_set, write_len};
@@ -91,8 +91,9 @@ impl SafeVersion {
 
 /// Safe configuration observed at the pinned block and committed in the approval.
 ///
-/// Owners and modules are sets, so equality, hashing and [`SafePin::write_canonical`] all ignore
-/// the order the chain returned them in.
+/// Owners (each mapped to its observed code, DD-37) and modules are ordered by address, so
+/// equality, hashing and [`SafePin::write_canonical`] all ignore the order the chain returned them
+/// in.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SafePin {
@@ -106,9 +107,14 @@ pub struct SafePin {
     pub singleton_codehash: B256,
     /// Code hash of the proxy.
     pub proxy_codehash: B256,
-    /// Owners (ascending and unique by construction).
-    #[serde(deserialize_with = "deserialize_unique_set")]
-    pub owners: BTreeSet<Address>,
+    /// Owners and the code observed at each owner's address (ascending and unique by
+    /// construction). JSON carries them as a list of `[address, code]` pairs (design §4
+    /// "JSON-safe maps"); a repeated owner is rejected.
+    #[serde(
+        serialize_with = "serialize_owner_pairs",
+        deserialize_with = "deserialize_owner_pairs"
+    )]
+    pub owners: BTreeMap<Address, AccountCode>,
     /// Signature threshold.
     pub threshold: u16,
     /// Transaction guard; must be zero in this change (`E7106`).
@@ -124,14 +130,19 @@ pub struct SafePin {
 
 impl SafePin {
     /// Writes every field: address, version, singleton and its code hash, proxy code hash,
-    /// owners ascending, threshold, guard, modules ascending, fallback handler and nonce.
+    /// owners ascending (address, code), threshold, guard, modules ascending, fallback handler
+    /// and nonce.
     pub fn write_canonical(&self, w: &mut CanonicalWriter) {
         w.write_address(self.address)
             .write_str(self.version.as_str())
             .write_address(self.singleton)
             .write_b256(self.singleton_codehash)
             .write_b256(self.proxy_codehash);
-        write_addresses(w, &self.owners);
+        write_len(w, self.owners.len());
+        for (&owner, code) in &self.owners {
+            w.write_address(owner);
+            code.write_canonical(w);
+        }
         w.write_u16(self.threshold).write_address(self.tx_guard);
         write_addresses(w, &self.modules);
         w.write_address(self.fallback_handler)
@@ -147,27 +158,61 @@ fn write_addresses(w: &mut CanonicalWriter, addresses: &BTreeSet<Address>) {
     }
 }
 
+/// Serialises Safe owners as a list of `[address, code]` pairs in ascending address order.
+fn serialize_owner_pairs<S: Serializer>(
+    owners: &BTreeMap<Address, AccountCode>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(owners.iter())
+}
+
+/// Deserialises Safe owners from `[address, code]` pairs in any order, rejecting a repeated owner.
+fn deserialize_owner_pairs<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<Address, AccountCode>, D::Error> {
+    let pairs = Vec::<(Address, AccountCode)>::deserialize(deserializer)?;
+    let mut owners = BTreeMap::new();
+    for (owner, code) in pairs {
+        if owners.insert(owner, code).is_some() {
+            return Err(de::Error::custom(format_args!(
+                "duplicate Safe owner {owner}"
+            )));
+        }
+    }
+    Ok(owners)
+}
+
+/// A Safe holder and the EOA that submits its transactions.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SafeAccount {
+    /// The Safe as observed at the pinned block.
+    pub safe: SafePin,
+    /// EOA that submits `execTransaction`; it holds no position.
+    pub submitter: EoaAccount,
+}
+
+impl SafeAccount {
+    /// Writes the Safe pin, then the submitter.
+    pub fn write_canonical(&self, w: &mut CanonicalWriter) {
+        self.safe.write_canonical(w);
+        self.submitter.write_canonical(w);
+    }
+}
+
 /// The account layers of the strategy's one holder (DD-41).
 #[expect(
     clippy::exhaustive_enums,
     reason = "closed holder layering; the Caliber variant is added in DS-2b"
-)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one stack per plan; boxing the Safe pin buys nothing"
 )]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AccountStack {
     /// An EOA that holds, operates and submits.
     Eoa(EoaAccount),
-    /// A Safe holder: its owners operate it and `submitter` sends and pays for its transactions.
-    Safe {
-        /// The Safe as observed at the pinned block.
-        safe: SafePin,
-        /// EOA that submits `execTransaction`; it holds no position.
-        submitter: EoaAccount,
-    },
+    /// A Safe holder: its owners operate it and the submitter sends and pays for its
+    /// transactions (boxed: the large variant, design §4 "Lint-shaped types").
+    Safe(Box<SafeAccount>),
 }
 
 impl AccountStack {
@@ -176,7 +221,7 @@ impl AccountStack {
     pub const fn holder(&self) -> Address {
         match self {
             Self::Eoa(eoa) => eoa.address,
-            Self::Safe { safe, .. } => safe.address,
+            Self::Safe(account) => account.safe.address,
         }
     }
 
@@ -185,7 +230,7 @@ impl AccountStack {
     pub const fn submitter(&self) -> Address {
         match self {
             Self::Eoa(eoa) => eoa.address,
-            Self::Safe { submitter, .. } => submitter.address,
+            Self::Safe(account) => account.submitter.address,
         }
     }
 
@@ -194,7 +239,7 @@ impl AccountStack {
     pub const fn envelope_kind(&self) -> EnvelopeKind {
         match self {
             Self::Eoa(_) => EnvelopeKind::SingleCall,
-            Self::Safe { .. } => EnvelopeKind::SafeMultiSend,
+            Self::Safe(_) => EnvelopeKind::SafeMultiSend,
         }
     }
 
@@ -203,7 +248,7 @@ impl AccountStack {
     pub const fn atomicity(&self) -> Atomicity {
         match self {
             Self::Eoa(_) => Atomicity::Sequential,
-            Self::Safe { .. } => Atomicity::AtomicBatch,
+            Self::Safe(_) => Atomicity::AtomicBatch,
         }
     }
 
@@ -215,10 +260,9 @@ impl AccountStack {
                 w.write_u8(0);
                 eoa.write_canonical(w);
             }
-            Self::Safe { safe, submitter } => {
+            Self::Safe(account) => {
                 w.write_u8(1);
-                safe.write_canonical(w);
-                submitter.write_canonical(w);
+                account.write_canonical(w);
             }
         }
     }
@@ -280,7 +324,10 @@ mod tests {
             singleton: address!("0x5555555555555555555555555555555555555555"),
             singleton_codehash: B256::repeat_byte(0x51),
             proxy_codehash: B256::repeat_byte(0x52),
-            owners: BTreeSet::from([OWNER_LOW, OWNER_HIGH]),
+            owners: BTreeMap::from([
+                (OWNER_LOW, AccountCode::Empty),
+                (OWNER_HIGH, AccountCode::Contract(B256::repeat_byte(0x0b))),
+            ]),
             threshold: 2,
             tx_guard: Address::ZERO,
             modules: BTreeSet::new(),
@@ -290,13 +337,13 @@ mod tests {
     }
 
     fn safe_stack(safe: SafePin, submitter_code: AccountCode) -> AccountStack {
-        AccountStack::Safe {
+        AccountStack::Safe(Box::new(SafeAccount {
             safe,
             submitter: EoaAccount {
                 address: SUBMITTER,
                 code: submitter_code,
             },
-        }
+        }))
     }
 
     fn digest(stack: &AccountStack) -> B256 {
@@ -344,7 +391,10 @@ mod tests {
             .write_b256(pin.proxy_codehash)
             .write_u32(2)
             .write_address(OWNER_LOW)
+            .write_u8(0)
             .write_address(OWNER_HIGH)
+            .write_u8(2)
+            .write_b256(B256::repeat_byte(0x0b))
             .write_u16(2)
             .write_address(Address::ZERO)
             .write_u32(0)
@@ -371,7 +421,7 @@ mod tests {
         );
         assert_eq!(
             digest(&safe_stack(safe_pin(), AccountCode::Empty)),
-            b256!("0x26ee3046589e1dfde0b05d44622f384470c88b5353282d17f2c7a9ba5e8291f6"),
+            b256!("0xbe5c2c0e675595865f4b2615bbb979bcbc2becd3a61ab6628af41f8b54b42a8c"),
             "Safe golden"
         );
     }
@@ -390,7 +440,15 @@ mod tests {
             .iter()
             .map(|&c| digest(&safe_stack(safe_pin(), c)))
             .collect();
-        for digests in [&eoa, &submitter] {
+        let owner: Vec<B256> = codes
+            .iter()
+            .map(|&c| {
+                let mut pin = safe_pin();
+                pin.owners.insert(OWNER_LOW, c);
+                digest(&safe_stack(pin, AccountCode::Empty))
+            })
+            .collect();
+        for digests in [&eoa, &submitter, &owner] {
             for (i, a) in digests.iter().enumerate() {
                 for b in digests.iter().skip(i.saturating_add(1)) {
                     assert_ne!(a, b, "two account codes share canonical bytes");
@@ -402,12 +460,16 @@ mod tests {
     #[test]
     fn account_safe_canonical_write_covers_every_field() {
         let base = digest(&safe_stack(safe_pin(), AccountCode::Empty));
-        let edits: [fn(&mut SafePin); 10] = [
+        let edits: [fn(&mut SafePin); 11] = [
             |p| p.address = HOLDER,
             |p| p.singleton = HOLDER,
             |p| p.singleton_codehash = B256::ZERO,
             |p| p.proxy_codehash = B256::ZERO,
-            |p| p.owners = BTreeSet::from([OWNER_LOW]),
+            |p| p.owners = BTreeMap::from([(OWNER_LOW, AccountCode::Empty)]),
+            |p| {
+                p.owners
+                    .insert(OWNER_HIGH, AccountCode::Delegated7702(DELEGATE));
+            },
             |p| p.threshold = 1,
             |p| p.tx_guard = DELEGATE,
             |p| p.modules = BTreeSet::from([DELEGATE]),
@@ -423,13 +485,13 @@ mod tests {
                 "edit #{i}"
             );
         }
-        let other_submitter = AccountStack::Safe {
+        let other_submitter = AccountStack::Safe(Box::new(SafeAccount {
             safe: safe_pin(),
             submitter: EoaAccount {
                 address: HOLDER,
                 code: AccountCode::Empty,
             },
-        };
+        }));
         assert_ne!(digest(&other_submitter), base, "submitter address");
         assert_ne!(
             digest(&eoa_stack(AccountCode::Empty)),
@@ -456,10 +518,11 @@ mod tests {
 
     #[test]
     fn account_safe_owner_and_module_order_is_canonical() {
+        let high_code = AccountCode::Contract(B256::repeat_byte(0x0b));
         let reversed = safe_json(|safe| {
             safe.insert(
                 "owners".to_owned(),
-                serde_json::json!([OWNER_HIGH, OWNER_LOW]),
+                serde_json::json!([[OWNER_HIGH, high_code], [OWNER_LOW, AccountCode::Empty]]),
             );
         });
         let parsed: AccountStack = serde_json::from_str(&reversed).expect("deserialises");
@@ -467,15 +530,36 @@ mod tests {
         assert_eq!(parsed, expected, "owner order is not part of the value");
         assert_eq!(digest(&parsed), digest(&expected));
 
-        for field in ["owners", "modules"] {
-            let duplicated = safe_json(|safe| {
-                safe.insert(field.to_owned(), serde_json::json!([OWNER_LOW, OWNER_LOW]));
+        let duplicates = [
+            (
+                "owners",
+                serde_json::json!([
+                    [OWNER_LOW, AccountCode::Empty],
+                    [OWNER_LOW, AccountCode::Empty]
+                ]),
+            ),
+            (
+                "owners",
+                serde_json::json!([[OWNER_LOW, AccountCode::Empty], [OWNER_LOW, high_code]]),
+            ),
+            ("modules", serde_json::json!([OWNER_LOW, OWNER_LOW])),
+        ];
+        for (field, value) in duplicates {
+            let rejected = safe_json(|safe| {
+                safe.insert(field.to_owned(), value.clone());
             });
             assert!(
-                serde_json::from_str::<AccountStack>(&duplicated).is_err(),
-                "duplicate {field}"
+                serde_json::from_str::<AccountStack>(&rejected).is_err(),
+                "duplicate {field}: {value}"
             );
         }
+        let without_code = safe_json(|safe| {
+            safe.insert("owners".to_owned(), serde_json::json!([OWNER_LOW]));
+        });
+        assert!(
+            serde_json::from_str::<AccountStack>(&without_code).is_err(),
+            "an owner without its code"
+        );
     }
 
     #[test]
@@ -535,6 +619,16 @@ mod tests {
             safe.get("safe").and_then(|s| s.get("version")),
             Some(&serde_json::json!("1.4.1"))
         );
+        assert_eq!(
+            safe.get("safe").and_then(|s| s.get("owners")),
+            Some(&serde_json::json!([
+                [OWNER_LOW, AccountCode::Empty],
+                [OWNER_HIGH, AccountCode::Contract(B256::repeat_byte(0x0b))]
+            ])),
+            "owners are ascending [address, code] pairs"
+        );
+        assert_eq!(safe.get("kind"), Some(&serde_json::json!("safe")));
+        assert!(safe.get("submitter").is_some(), "the boxed Safe stays flat");
         for value in [EnvelopeKind::SingleCall, EnvelopeKind::SafeMultiSend] {
             let text = serde_json::to_string(&value).expect("serialises");
             assert_eq!(
