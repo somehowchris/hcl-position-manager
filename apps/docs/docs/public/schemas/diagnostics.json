@@ -1,5 +1,5 @@
 {
-  "count": 145,
+  "count": 146,
   "diagnostics": [
     {
       "category": "Parse & Lex",
@@ -784,6 +784,13 @@
       "severity": "error",
       "since_schema": "2.0.0",
       "summary": "A share rounds to a zero amount."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5049",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "An outflow cap's period must be at least one second."
     },
     {
       "category": "Offchain Runtime & Routing",

@@ -686,6 +686,7 @@ Roots (`E2110` for an unknown root or field):
 | `E5043` | Zero share in weights. |
 | `E5044` | Explicit weight names a position outside the set. |
 | `E5047` | A share rounds to a zero amount. |
+| `E5049` | An outflow cap's period must be at least one second. |
 | `E6100` | Observation is not consistent with the pinned block (INV-DS-03). |
 | `E6101` | Code pin failed for a dynamic target. |
 | `E6102` | Bound resource is absent or no longer owned. |

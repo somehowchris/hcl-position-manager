@@ -11,10 +11,11 @@
 //!   goes through. It rejects unknown fields, a blank name, an empty protocol slug, duplicate
 //!   chains, protocols or recipient names, two recipient names for one chain and address, and
 //!   inconsistent outflow caps (an unlisted recipient, an asset off the recipient's chain, a
-//!   zero-length period, two caps for one recipient and asset). It keeps its caps in hash order,
-//!   so `==` and `MandateV2::canonical_hash` agree; the hash writes chains by ascending chain id,
-//!   protocol slugs in full and recipients by name, so neither insertion order nor enum
-//!   declaration order changes it.
+//!   zero-length period, two caps for one recipient and asset). It keeps its caps in input
+//!   order, so JSON round-trips unchanged; `MandateV2::canonical_hash` writes chains by ascending
+//!   chain id, protocol slugs in full, recipients by name and caps sorted, so neither insertion
+//!   order nor enum declaration order changes it (two mandates whose caps differ only in order
+//!   are `!=` but hash alike, design §4.1).
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
@@ -445,9 +446,9 @@ impl<'de> Deserialize<'de> for RiskMandate {
 /// holds its invariants: a name that is not blank, no empty protocol slug, no two recipient names
 /// for one chain and address (outflows are counted per address), and outflow caps that each name
 /// a listed recipient, cap an asset on that recipient's chain over a period of at least one
-/// second, and are unique per recipient and asset (DD-27). The caps are kept in hash order,
-/// so two mandates whose caps differ only in order are equal and hash alike
-/// ([`MandateV2::canonical_hash`]).
+/// second, and are unique per recipient and asset (DD-27). The caps keep their input order, so
+/// JSON round-trips unchanged; two mandates whose caps differ only in order are `!=` but hash
+/// alike, because [`MandateV2::canonical_hash`] sorts them (design §4.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "MandateV2Parts", into = "MandateV2Parts")]
 pub struct MandateV2 {
@@ -584,21 +585,21 @@ impl MandateError {
             Self::BlankName | Self::EmptyProtocolSlug => DiagCode::E2002,
             Self::UnlistedRecipient { .. } => DiagCode::E5031,
             Self::CapOffRecipientChain { .. } => DiagCode::E3020,
-            Self::ZeroPeriod { .. } => DiagCode::E5035,
+            Self::ZeroPeriod { .. } => DiagCode::E5049,
             Self::AliasedRecipient { .. } | Self::DuplicateCap { .. } => DiagCode::E2001,
         }
     }
 }
 
 impl MandateV2 {
-    /// Checks `parts` and builds the mandate, with its outflow caps in hash order.
+    /// Checks `parts` and builds the mandate, keeping its outflow caps in input order.
     ///
     /// # Errors
     ///
     /// Returns [`MandateError::BlankName`] or [`MandateError::EmptyProtocolSlug`] (`E2002`),
     /// [`MandateError::AliasedRecipient`] (`E2001`), [`MandateError::UnlistedRecipient`]
     /// (`E5031`), [`MandateError::CapOffRecipientChain`] (`E3020`), [`MandateError::ZeroPeriod`]
-    /// (`E5035`) or [`MandateError::DuplicateCap`] (`E2001`).
+    /// (`E5049`) or [`MandateError::DuplicateCap`] (`E2001`).
     pub fn new(mut parts: MandateV2Parts) -> Result<Self, MandateError> {
         if parts.name.trim().is_empty() {
             return Err(MandateError::BlankName);
@@ -609,28 +610,32 @@ impl MandateV2 {
         if let Some(decl) = aliased_recipient(&parts.recipients) {
             return Err(alias_error(core::mem::take(&mut parts.recipients), decl));
         }
-        let mut caps = core::mem::take(&mut parts.outflow_caps);
-        // Grouped by what they limit, so two caps of one recipient and asset are neighbours.
-        caps.sort_unstable_by(|a, b| a.identity().cmp(&b.identity()));
-        let mut checked: Vec<OutflowCap> = Vec::with_capacity(caps.len());
-        for cap in caps {
+        // Grouped by what they limit, so two caps of one recipient and asset are neighbours; each
+        // cap remembers its input position, which is restored once every cap has been checked.
+        let mut caps: Vec<(usize, OutflowCap)> = core::mem::take(&mut parts.outflow_caps)
+            .into_iter()
+            .enumerate()
+            .collect();
+        caps.sort_unstable_by(|(_, a), (_, b)| a.identity().cmp(&b.identity()));
+        let mut checked: Vec<(usize, OutflowCap)> = Vec::with_capacity(caps.len());
+        for (position, cap) in caps {
             if let Some(fault) = cap.fault(&parts.recipients) {
                 return Err(fault.into_error(cap));
             }
             if checked
                 .last()
-                .is_some_and(|previous| previous.identity() == cap.identity())
+                .is_some_and(|(_, previous)| previous.identity() == cap.identity())
             {
                 return Err(CapFault::Duplicate.into_error(cap));
             }
-            checked.push(cap);
+            checked.push((position, cap));
         }
-        checked.sort_unstable_by(|a, b| a.sort_key().cmp(&b.sort_key()));
-        parts.outflow_caps = checked;
+        checked.sort_unstable_by_key(|(position, _)| *position);
+        parts.outflow_caps = checked.into_iter().map(|(_, cap)| cap).collect();
         Ok(Self { parts })
     }
 
-    /// The checked fields, outflow caps in hash order.
+    /// The checked fields, outflow caps in input order.
     #[must_use]
     pub fn into_parts(self) -> MandateV2Parts {
         self.parts
@@ -696,7 +701,7 @@ impl MandateV2 {
         &self.parts.recipients
     }
 
-    /// Outflow caps in hash order: `(recipient, chain id, native or token, amount, period)`.
+    /// Outflow caps in input order; [`MandateV2::canonical_hash`] sorts them.
     #[must_use]
     pub fn outflow_caps(&self) -> &[OutflowCap] {
         &self.parts.outflow_caps
@@ -747,8 +752,10 @@ impl MandateV2 {
             recipient.write_canonical(&mut w);
         }
 
-        write_len(&mut w, parts.outflow_caps.len());
-        for cap in &parts.outflow_caps {
+        let mut caps: Vec<&OutflowCap> = parts.outflow_caps.iter().collect();
+        caps.sort_unstable_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        write_len(&mut w, caps.len());
+        for cap in caps {
             cap.write_canonical(&mut w);
         }
 
@@ -1122,30 +1129,31 @@ mod mandate_v2_tests {
         reordered.outflow_caps.reverse();
         assert_ne!(reordered, parts(), "caps reordered");
         let reordered = MandateV2::new(reordered).expect("valid mandate");
-        assert_eq!(reordered, mandate(), "the caps are stored in hash order");
+        assert_ne!(reordered, mandate(), "the caps keep their input order");
         assert_eq!(reordered.canonical_hash(), mandate().canonical_hash());
-        let names: Vec<(&str, u64)> = reordered
-            .outflow_caps()
-            .iter()
-            .map(|c| (c.recipient.as_str(), c.period_secs))
-            .collect();
+        let mut expected = parts().outflow_caps;
+        expected.reverse();
         assert_eq!(
-            names,
-            [("ops", 86_400), ("treasury", 604_800), ("treasury", 86_400)],
-            "hash order: native before tokens"
+            reordered.outflow_caps(),
+            expected.as_slice(),
+            "input order is kept"
         );
     }
 
     proptest! {
         #[test]
-        fn mandate_v2_equality_and_hash_ignore_cap_order(
+        fn mandate_v2_hash_ignores_cap_order_and_input_order_is_kept(
             caps in Just(parts().outflow_caps).prop_shuffle()
         ) {
             let mut shuffled = parts();
-            shuffled.outflow_caps = caps;
+            shuffled.outflow_caps = caps.clone();
             let shuffled = MandateV2::new(shuffled).expect("valid mandate");
-            prop_assert_eq!(&shuffled, &mandate());
+            prop_assert_eq!(shuffled.outflow_caps(), caps.as_slice());
             prop_assert_eq!(shuffled.canonical_hash(), mandate().canonical_hash());
+            prop_assert_eq!(shuffled == mandate(), caps == parts().outflow_caps);
+            let json = serde_json::to_string(&shuffled).expect("serialise");
+            let back: MandateV2 = serde_json::from_str(&json).expect("deserialise");
+            prop_assert_eq!(&back, &shuffled);
         }
     }
 
@@ -1271,7 +1279,7 @@ mod mandate_v2_tests {
         let cases = [
             (cap("savings", 1, 86_400), DiagCode::E5031),
             (off_chain, DiagCode::E3020),
-            (cap("ops", 1, 0), DiagCode::E5035),
+            (cap("ops", 1, 0), DiagCode::E5049),
             (cap("treasury", 2_000, 86_400), DiagCode::E2001),
             (cap("ops", 50, 604_800), DiagCode::E2001),
             (native_cap("treasury", 1, 3_600), DiagCode::E2001),

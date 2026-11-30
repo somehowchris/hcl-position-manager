@@ -284,6 +284,8 @@ pub enum DiagCode {
     E5044,
     /// A share rounds to a zero amount.
     E5047,
+    /// An outflow cap's period must be at least one second.
+    E5049,
 
     // --- E61xx / W61xx: Observation, inventory & planning ---
     /// Observation is not consistent with the pinned block (INV-DS-03).
@@ -474,6 +476,7 @@ impl DiagCode {
         Self::E5043,
         Self::E5044,
         Self::E5047,
+        Self::E5049,
         Self::E6100,
         Self::E6101,
         Self::E6102,
@@ -629,6 +632,7 @@ impl DiagCode {
             Self::E5043 => "E5043",
             Self::E5044 => "E5044",
             Self::E5047 => "E5047",
+            Self::E5049 => "E5049",
             Self::E6100 => "E6100",
             Self::E6101 => "E6101",
             Self::E6102 => "E6102",
@@ -824,6 +828,7 @@ impl DiagCode {
             Self::E5043 => "Zero share in weights.",
             Self::E5044 => "Explicit weight names a position outside the set.",
             Self::E5047 => "A share rounds to a zero amount.",
+            Self::E5049 => "An outflow cap's period must be at least one second.",
             Self::E6100 => "Observation is not consistent with the pinned block (INV-DS-03).",
             Self::E6101 => "Code pin failed for a dynamic target.",
             Self::E6102 => "Bound resource is absent or no longer owned.",
@@ -965,7 +970,8 @@ impl DiagCode {
             | Self::E5042
             | Self::E5043
             | Self::E5044
-            | Self::E5047 => "Risk Mandate & Policy",
+            | Self::E5047
+            | Self::E5049 => "Risk Mandate & Policy",
             Self::E6001
             | Self::E6002
             | Self::E6005
@@ -1137,6 +1143,7 @@ impl DiagCode {
             | Self::E5043
             | Self::E5044
             | Self::E5047
+            | Self::E5049
             | Self::E6100
             | Self::E6101
             | Self::E6102
