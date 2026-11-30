@@ -335,7 +335,9 @@ fn emit_hcl_blocks_mdx(files: &mut GeneratedFiles) {
             DiagCode::E2012,
         ),
         (
-            "Items in one `for` comprehension",
+            // Key cells stay plain text: one literal among words would make the docs theme
+            // read this table as literal-keyed records on phones (`docs check` step 10).
+            "Items in one comprehension",
             MAX_COMPREHENSION_ITEMS,
             DiagCode::E2013,
         ),
@@ -471,11 +473,24 @@ fn builtin_summary(spec: &BuiltinSpec) -> String {
         )
 }
 
-/// Longest signature kept on one line: it fits the 68ch article column at 13px mono.
-const MAX_SIGNATURE_LINE: usize = 88;
+/// Longest signature kept on one line. Measured on `/reference/hcl/builtins`: 80 characters of
+/// 13px mono fit the code block at every width from 700px up (an 83- and an 85-character
+/// signature overflowed at 768 and 1100). Phones scroll long one-line signatures inside the block.
+const MAX_SIGNATURE_LINE: usize = 80;
 
-/// `name(p1, p2)` -> `(name, [p1, p2])`, splitting on commas outside `()`, `<>` and `[]`.
-/// `None` when the signature has no `name(…)` shape. Fails on unbalanced brackets.
+/// The bracket that closes `open`.
+const fn closing_bracket(open: char) -> char {
+    match open {
+        '(' => ')',
+        '[' => ']',
+        _ => '>',
+    }
+}
+
+/// `name(p1, p2)` -> `(name, [p1, p2])`, splitting on commas outside `()`, `[]` and generic `<>`.
+/// A `<` opens a generic only right after an identifier (`Quantity<AssetId>`), and a `>` closes
+/// one only while a generic is open, so `->`, `>=` and `a < b` are plain text. `None` when the
+/// signature has no `name(…)` shape. Fails on unbalanced or mismatched brackets.
 fn signature_parts(signature: &str) -> Result<Option<(&str, Vec<&str>)>, String> {
     let Some((name, rest)) = signature.split_once('(') else {
         return Ok(None);
@@ -483,35 +498,39 @@ fn signature_parts(signature: &str) -> Result<Option<(&str, Vec<&str>)>, String>
     let Some(inner) = rest.strip_suffix(')') else {
         return Ok(None);
     };
+    let name = name.trim();
+    let unbalanced = |ch: char| format!("builtin `{name}`: unbalanced `{ch}` in `{signature}`");
+    let mut open: Vec<char> = Vec::new();
     let mut params = Vec::new();
-    let mut depth = 0_usize;
     let mut start = 0_usize;
+    let mut prev = ' ';
     for (idx, ch) in inner.char_indices() {
         match ch {
-            '(' | '<' | '[' => depth = depth.saturating_add(1),
-            ')' | '>' | ']' => {
-                depth = depth.checked_sub(1).ok_or_else(|| {
-                    format!(
-                        "builtin `{}`: unbalanced `{ch}` in `{signature}`",
-                        name.trim()
-                    )
-                })?;
+            '(' | '[' => open.push(ch),
+            '<' if prev.is_ascii_alphanumeric() || prev == '_' => open.push(ch),
+            '>' if open.last() == Some(&'<') => {
+                open.pop();
             }
-            ',' if depth == 0 => {
+            ')' | ']' => {
+                if open.pop().map(closing_bracket) != Some(ch) {
+                    return Err(unbalanced(ch));
+                }
+            }
+            ',' if open.is_empty() => {
                 params.push(inner.get(start..idx).unwrap_or("").trim());
                 start = idx.saturating_add(1);
             }
             _ => {}
         }
+        prev = ch;
     }
-    if depth != 0 {
+    if !open.is_empty() {
         return Err(format!(
-            "builtin `{}`: unclosed bracket in `{signature}`",
-            name.trim()
+            "builtin `{name}`: unclosed bracket in `{signature}`"
         ));
     }
     params.push(inner.get(start..).unwrap_or("").trim());
-    Ok(Some((name.trim(), params)))
+    Ok(Some((name, params)))
 }
 
 /// A builtin's signature as a `text` code block. Signatures longer than
@@ -1057,15 +1076,52 @@ mod tests {
             format!("```text\n{long_single} -> Map\n```\n\n"),
             "a single parameter is never split"
         );
+        let at_limit = format!("f({}, b)", "a".repeat(MAX_SIGNATURE_LINE - 11));
+        assert_eq!(
+            signature_block(&at_limit, "R").expect("at the limit"),
+            format!("```text\n{at_limit} -> R\n```\n\n"),
+            "a signature of exactly MAX_SIGNATURE_LINE characters stays on one line"
+        );
+        let over = format!("f({}, b)", "a".repeat(MAX_SIGNATURE_LINE - 10));
+        assert_eq!(
+            signature_block(&over, "R").expect("over the limit"),
+            format!(
+                "```text\nf(\n    {},\n    b,\n) -> R\n```\n\n",
+                "a".repeat(MAX_SIGNATURE_LINE - 10)
+            ),
+            "one character more wraps"
+        );
     }
 
     #[test]
     fn signature_block_rejects_unbalanced_brackets() {
         let err = signature_block("f(a))", "u256").expect_err("stray bracket rejected");
         assert!(err.contains("`f`"), "the error names the builtin: {err}");
-        assert!(
-            signature_block("f(a, g(b)", "u256").is_err(),
-            "an unclosed bracket is rejected"
+        let err = signature_block("f(a, g(b)", "u256").expect_err("unclosed bracket rejected");
+        assert!(err.contains("unclosed bracket"), "{err}");
+        let err = signature_block("f(a[0), b])", "u256").expect_err("mismatched pair rejected");
+        assert!(err.contains("unbalanced `)`"), "{err}");
+        let err = signature_block("f(a: Map<K, V), b)", "u256").expect_err("open generic rejected");
+        assert!(err.contains("unbalanced `)`"), "{err}");
+    }
+
+    #[test]
+    fn signature_parts_keep_arrows_and_comparisons_in_one_parameter() {
+        assert_eq!(
+            signature_parts("apply(f: fn(a) -> b, x)").expect("arrow parses"),
+            Some(("apply", vec!["f: fn(a) -> b", "x"])),
+            "`->` is not a closing bracket"
+        );
+        assert_eq!(
+            signature_parts("clamp(n >= 1, m <= 2, a < b)").expect("comparisons parse"),
+            Some(("clamp", vec!["n >= 1", "m <= 2", "a < b"])),
+            "comparisons are plain text"
+        );
+        assert_eq!(
+            signature_parts("units(a: Quantity<AssetId, X>, b: Map<K, V>)")
+                .expect("generics parse"),
+            Some(("units", vec!["a: Quantity<AssetId, X>", "b: Map<K, V>"])),
+            "commas inside generics do not split"
         );
     }
 
