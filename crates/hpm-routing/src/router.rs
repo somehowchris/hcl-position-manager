@@ -23,13 +23,14 @@ use crate::cow::{
     flow_only_residuals, resolve_asset_token_id, run_cow_netting,
 };
 use crate::error::RoutingError;
-use crate::exact_out::{ExactOutSolution, solve_exact_in_for_out};
+use crate::exact_out::{CoverOutcome, ExactOutSolution, search_least_cover};
 use crate::gas::{
-    BudgetGate, EvaluatedActiveSet, GasContext, compute_discontinuous_gas_cost,
-    evaluate_active_set, select_active_sets_with_fixed_gas,
+    BudgetGate, EvaluatedActiveSet, GasContext, STAGE3_INFEASIBLE, cmp_leg_order,
+    compute_discontinuous_gas_cost, evaluate_active_set, preflight_gas_pricing, same_leg_signature,
+    search_active_sets, select_active_sets_with_fixed_gas, validate_request_gas_pricing,
 };
-use crate::num::u256_mul_div_floor;
-use crate::replay::{PoolStateOverlay, SplitShape, enforce_reference_floors};
+use crate::num::{u256_mul_div_ceil, u256_mul_div_floor};
+use crate::replay::{PoolStateOverlay, ShapeProbe, SplitShape, enforce_reference_floors};
 use crate::subgraph::{
     CandidatePath, CandidateSubgraph, RoutingScratchpad, extract_candidate_subgraph,
     filter_eligible_pools,
@@ -183,6 +184,14 @@ impl ConvexRouter {
         let total_start = gate.now_us();
         validate_request(snapshot, request)?;
         validate_v2_request(request)?;
+        // Every trade values its gas in the base currency: an unpriced base fails the request
+        // once, before any trade, whether or not a trade remains to route.
+        validate_request_gas_pricing(
+            snapshot,
+            request.gas_price_wei,
+            request.l1_base_fee_wei,
+            request.base_currency,
+        )?;
         let chain = Chain::from_chain_id(snapshot.header.chain_id)
             .map_err(|_| RoutingError::InvalidSnapshot("unsupported snapshot chain_id"))?;
 
@@ -265,7 +274,8 @@ impl ConvexRouter {
             trade,
             &paths.subgraph,
             trade.amount_in,
-        )?;
+        )?
+        .nonempty()?;
 
         // Compute best spot reference output for integer price_impact_bps telemetry.
         let best_spot_out =
@@ -713,8 +723,19 @@ impl SearchStats {
 
 /// Ranked candidates of one trade, best first, and the work spent finding them.
 struct TradeSearch {
-    ranked: SmallVec<[EvaluatedActiveSet; 8]>,
+    ranked: Vec<EvaluatedActiveSet>,
     stats: SearchStats,
+}
+
+impl TradeSearch {
+    /// This search, or Stage 3's `Infeasible` when it found no candidate.
+    fn nonempty(self) -> Result<Self, RoutingError> {
+        if self.ranked.is_empty() {
+            Err(RoutingError::Infeasible(STAGE3_INFEASIBLE.to_owned()))
+        } else {
+            Ok(self)
+        }
+    }
 }
 
 /// Stage 1 for `trade`: its candidate paths, or `Infeasible` when it has none.
@@ -749,8 +770,9 @@ fn trade_paths(
 }
 
 /// Runs Stages 2 and 3 for `amount_in` of `trade` over `subgraph` on `snapshot`, returning up
-/// to `max(top_m_candidates, 4)` ranked candidates. The conic and dual-decomposition seeds run
-/// only while the budget gate admits them.
+/// to `max(top_m_candidates, 4)` ranked candidates (none when every candidate fails, with the
+/// work counted all the same). The conic and dual-decomposition seeds run only while the budget
+/// gate admits them.
 fn search_trade(
     scratch: &mut RoutingScratchpad,
     ctx: &SolveCtx<'_, '_>,
@@ -795,7 +817,7 @@ fn search_trade(
 
     // Stage 3 & 4: Discontinuous fixed-gas active-set pruning + exact U256 sequential replay.
     let s3_t0 = gate.now_us();
-    let search = select_active_sets_with_fixed_gas(
+    let search = search_active_sets(
         snapshot,
         ctx.chain,
         subgraph,
@@ -813,7 +835,7 @@ fn search_trade(
     stats.replay_us = search.replay_us;
 
     Ok(TradeSearch {
-        ranked: search.ranked_candidates,
+        ranked: search.ranked_candidates.into_vec(),
         stats,
     })
 }
@@ -837,7 +859,8 @@ fn route_v2_trade(
             trade,
             &paths.subgraph,
             trade.amount_in,
-        )?,
+        )?
+        .nonempty()?,
         SwapDemandKind::CoverDeficit { amount_out } => {
             cover_candidates(scratch, ctx, snapshot, trade, &paths.subgraph, amount_out)?
         }
@@ -845,16 +868,26 @@ fn route_v2_trade(
     finish_v2_trade(ctx, snapshot, trade, &paths, found, progress)
 }
 
-/// Candidates of an exact-output trade, each evaluated at the least input that covers
-/// `amount_out` through its split shape, best first.
+/// Candidates of an exact-output trade, each evaluated at its least input that covers
+/// `amount_out`, cheapest first (design §5.5).
 ///
-/// The spend ceiling is a bound, not a size the route must absorb. A search at the ceiling
-/// proposes the shape that fixes the scale; when none of its candidates covers the target (or
-/// none replays the whole ceiling), every candidate path alone is tried instead, since a path
-/// that cannot absorb the ceiling may still cover a smaller input. The least covering input over
-/// those shapes is the scale `x`. The search then runs again at `x`, so the split (and its gas)
-/// suits the trade's real size, and each of its shapes, with the scale shape last, is bisected
-/// to its least covering input. Bisection replays count as Stage-4 time.
+/// 0. Gas must be priced in the output token before any probe; probes price no gas.
+/// 1. Every candidate path alone is searched for its least covering input. A path that cannot
+///    cover reports its capacity (the most it absorbs below the ceiling) and what that buys.
+/// 2. Only when no path covers alone, two kinds of split are searched as well: one over
+///    pool-disjoint paths weighted by those capacities, and every split shape Stage 3 proposes
+///    at the ceiling.
+/// 3. Stages 2 and 3 then run at the least covering input found, so the splits (and their gas)
+///    suit the trade's real size; each new shape's search starts at that input.
+/// 4. Each covering shape is evaluated once at its solved input, gas included, and must replay
+///    exactly the output its probe saw.
+/// 5. Candidates are ranked by what they cost ([`rank_by_input_cost`]); every one of them
+///    reaches the reference-floor check.
+///
+/// No shape is searched twice. Single paths are mandatory work; split shapes are optional work
+/// that the budget gate admits. A shape whose replay fails with an error that is not about size
+/// (a malformed pool) is dropped, as Stage 3 drops it. Telemetry sums both Stage-2/3 searches
+/// and counts each final evaluation; probes and evaluations are Stage-4 time.
 fn cover_candidates(
     scratch: &mut RoutingScratchpad,
     ctx: &SolveCtx<'_, '_>,
@@ -864,92 +897,368 @@ fn cover_candidates(
     amount_out: U256,
 ) -> Result<TradeSearch, RoutingError> {
     let gate = ctx.gate;
+    let request = ctx.request;
     let ceiling = trade.amount_in;
-    let mut stats = SearchStats::default();
-    let mut max_out = U256::ZERO;
-    let mut seeds: SmallVec<[(SplitShape, ConvexBackendUsed); 8]> = SmallVec::new();
-    match search_trade(scratch, ctx, snapshot, trade, subgraph, ceiling) {
-        Ok(found) => {
-            stats = found.stats;
-            for eval in found.ranked {
-                max_out = max_out.max(eval.replay.total_amount_out);
-                if seeds.is_empty() && eval.replay.total_amount_out >= amount_out {
-                    seeds.push((eval.shape, eval.backend));
-                }
-            }
-        }
-        Err(RoutingError::Infeasible(_)) => {}
-        Err(err) => return Err(err),
+    if amount_out.is_zero() || ceiling.is_zero() {
+        return Err(RoutingError::InvalidRequest(
+            "exact-output target and spend ceiling must be non-zero",
+        ));
     }
-    if seeds.is_empty() {
-        seeds.extend(subgraph.paths.iter().map(|path| {
-            (
-                single_path_shape(path),
-                ConvexBackendUsed::SinglePathIncumbent,
-            )
-        }));
+    preflight_gas_pricing(snapshot, gas_context(request, trade))?;
+
+    let mut memo = CoverMemo::new(snapshot, amount_out, ceiling);
+    let mut stats = SearchStats::default();
+    let splits_allowed = request.max_splits >= 2 && subgraph.paths.len() >= 2;
+    let mut split_shapes = 0u32;
+
+    // 1. Every path alone.
+    let probe_t0 = gate.now_us();
+    let mut capacities: SmallVec<[PathCapacity; 24]> = SmallVec::new();
+    for (index, path) in subgraph.paths.iter().enumerate() {
+        let outcome = memo.search(
+            single_path_shape(path),
+            ConvexBackendUsed::SinglePathIncumbent,
+            None,
+        );
+        if let Some(CoverOutcome::Unreachable {
+            max_feasible_in,
+            max_out,
+        }) = outcome
+        {
+            capacities.push(PathCapacity {
+                index,
+                max_in: max_feasible_in,
+                max_out,
+            });
+        }
+    }
+    stats = stats.with_replay_us(gate.elapsed_us(probe_t0));
+
+    // 2. Splits, when no path covers alone.
+    if memo.least_cover().is_none() && splits_allowed {
+        let probe_t0 = gate.now_us();
+        if let Some((shape, absorbed)) =
+            capacity_split_shape(&subgraph.paths, &capacities, request.max_splits)
+            && gate.admits_evaluation(split_shapes)
+        {
+            split_shapes = split_shapes.saturating_add(1);
+            memo.search(
+                shape,
+                ConvexBackendUsed::CapacitySplit,
+                Some(absorbed.min(ceiling)),
+            );
+        }
+        stats = stats.with_replay_us(gate.elapsed_us(probe_t0));
+        let at_ceiling = search_trade(scratch, ctx, snapshot, trade, subgraph, ceiling)?;
+        stats = stats.merged(at_ceiling.stats);
+        let probe_t0 = gate.now_us();
+        memo.search_stage3(at_ceiling.ranked, None, gate, &mut split_shapes);
+        stats = stats.with_replay_us(gate.elapsed_us(probe_t0));
     }
 
-    let bisect_t0 = gate.now_us();
-    let mut scale: Option<(ExactOutSolution, SplitShape, ConvexBackendUsed)> = None;
-    for (shape, backend) in seeds {
-        match cover_with_shape(ctx, snapshot, &shape, amount_out, ceiling) {
-            Ok(solution) => {
-                if scale
-                    .as_ref()
-                    .is_none_or(|(best, ..)| solution.amount_in < best.amount_in)
-                {
-                    scale = Some((solution, shape, backend));
-                }
-            }
-            Err(RoutingError::CoverUnreachable { max_out: out, .. }) => max_out = max_out.max(out),
-            Err(err) if err.is_trade_local() => {}
-            Err(err) => return Err(err),
-        }
-    }
-    stats = stats.with_replay_us(gate.elapsed_us(bisect_t0));
-    let Some((scale, scale_shape, scale_backend)) = scale else {
+    let Some(scale) = memo.least_cover() else {
         return Err(RoutingError::CoverUnreachable {
             amount_out,
-            max_out,
+            max_out: memo.max_out(),
         });
     };
 
-    let at_scale = match search_trade(scratch, ctx, snapshot, trade, subgraph, scale.amount_in) {
-        Ok(found) => {
-            stats = stats.merged(found.stats);
-            found.ranked
-        }
-        Err(RoutingError::Infeasible(_)) => SmallVec::new(),
-        Err(err) => return Err(err),
-    };
-    let bisect_t0 = gate.now_us();
-    let mut ranked: SmallVec<[EvaluatedActiveSet; 8]> = SmallVec::new();
-    let shapes = at_scale
-        .iter()
-        .map(|eval| (&eval.shape, eval.backend))
-        .chain(core::iter::once((&scale_shape, scale_backend)));
-    for (shape, backend) in shapes {
-        if ranked.iter().any(|known| known.shape == *shape) {
+    // 3. Splits sized for the least covering input.
+    if splits_allowed {
+        let at_scale = search_trade(scratch, ctx, snapshot, trade, subgraph, scale)?;
+        stats = stats.merged(at_scale.stats);
+        let probe_t0 = gate.now_us();
+        memo.search_stage3(at_scale.ranked, Some(scale), gate, &mut split_shapes);
+        stats = stats.with_replay_us(gate.elapsed_us(probe_t0));
+    }
+
+    // 4. One evaluation per covering shape, at its solved input.
+    let eval_t0 = gate.now_us();
+    let mut evaluated = Vec::with_capacity(memo.searched.len());
+    for (searched, solution) in memo.covered() {
+        stats.evaluations = stats.evaluations.saturating_add(1);
+        let Ok(eval) = evaluate_shape_at(
+            ctx,
+            snapshot,
+            trade,
+            &searched.shape,
+            searched.backend,
+            solution.amount_in,
+        ) else {
+            // Gas, or a fault the probe cannot see (a pool without an address): dropped as
+            // Stage 3 drops it.
             continue;
+        };
+        if eval.replay.total_amount_out != solution.amount_out {
+            return Err(RoutingError::InvalidSnapshot(
+                "exact-output probe diverged from its replay",
+            ));
         }
-        match cover_with_shape(ctx, snapshot, shape, amount_out, ceiling) {
-            Ok(solution) => ranked.push(evaluate_shape_at(
-                ctx,
-                snapshot,
-                trade,
-                shape,
-                backend,
-                solution.amount_in,
-            )?),
-            Err(err) if err.is_trade_local() => {}
-            Err(err) => return Err(err),
+        evaluated.push(eval);
+    }
+    stats = stats.with_replay_us(gate.elapsed_us(eval_t0));
+
+    // 5. Cheapest first.
+    Ok(TradeSearch {
+        ranked: rank_by_input_cost(evaluated),
+        stats,
+    })
+}
+
+/// Capacity of a candidate path that cannot cover an exact-output target alone.
+#[derive(Clone, Copy, Debug)]
+struct PathCapacity {
+    /// Index of the path in the trade's subgraph.
+    index: usize,
+    /// Largest input the path replays below the ceiling.
+    max_in: U256,
+    /// What that input buys.
+    max_out: U256,
+}
+
+/// A shape an exact-output trade has searched, and what the search found.
+#[derive(Debug)]
+struct SearchedShape {
+    shape: SplitShape,
+    backend: ConvexBackendUsed,
+    /// `None` when a fault that is not about size (a malformed pool) dropped the shape.
+    outcome: Option<CoverOutcome>,
+}
+
+/// The shapes one exact-output trade has searched, each once, in search order.
+#[derive(Debug)]
+struct CoverMemo<'s> {
+    snapshot: &'s PoolSnapshot,
+    target: U256,
+    ceiling: U256,
+    searched: Vec<SearchedShape>,
+}
+
+impl<'s> CoverMemo<'s> {
+    const fn new(snapshot: &'s PoolSnapshot, target: U256, ceiling: U256) -> Self {
+        Self {
+            snapshot,
+            target,
+            ceiling,
+            searched: Vec::new(),
         }
     }
-    Ok(TradeSearch {
-        ranked,
-        stats: stats.with_replay_us(gate.elapsed_us(bisect_t0)),
-    })
+
+    /// Whether `shape` was searched before.
+    fn contains(&self, shape: &SplitShape) -> bool {
+        self.searched.iter().any(|known| known.shape == *shape)
+    }
+
+    /// Searches `shape` for its least covering input, starting at `hint`, unless it was
+    /// searched before; returns what the search found (`None`: dropped).
+    fn search(
+        &mut self,
+        shape: SplitShape,
+        backend: ConvexBackendUsed,
+        hint: Option<U256>,
+    ) -> Option<CoverOutcome> {
+        if let Some(known) = self.searched.iter().find(|known| known.shape == shape) {
+            return known.outcome;
+        }
+        let outcome = {
+            let mut probe = ShapeProbe::new(self.snapshot, &shape);
+            search_least_cover(self.target, self.ceiling, hint, |amount_in| {
+                probe.total_out(amount_in)
+            })
+            .ok()
+        };
+        self.searched.push(SearchedShape {
+            shape,
+            backend,
+            outcome,
+        });
+        outcome
+    }
+
+    /// Searches the split shapes of a Stage-3 ranking that are new, while the gate admits them.
+    fn search_stage3(
+        &mut self,
+        ranked: Vec<EvaluatedActiveSet>,
+        hint: Option<U256>,
+        gate: &BudgetGate<'_>,
+        split_shapes: &mut u32,
+    ) {
+        for eval in ranked {
+            let Some(shape) = canonical_shape(eval.shape) else {
+                continue;
+            };
+            if shape.paths.len() < 2 || self.contains(&shape) {
+                continue;
+            }
+            if !gate.admits_evaluation(*split_shapes) {
+                break;
+            }
+            *split_shapes = split_shapes.saturating_add(1);
+            self.search(shape, eval.backend, hint);
+        }
+    }
+
+    /// Every covering shape with its solution, in search order.
+    fn covered(&self) -> impl Iterator<Item = (&SearchedShape, ExactOutSolution)> {
+        self.searched
+            .iter()
+            .filter_map(|searched| match searched.outcome {
+                Some(CoverOutcome::Covered(solution)) => Some((searched, solution)),
+                _ => None,
+            })
+    }
+
+    /// Least covering input found so far.
+    fn least_cover(&self) -> Option<U256> {
+        self.covered().map(|(_, solution)| solution.amount_in).min()
+    }
+
+    /// Largest output any searched shape bought without covering.
+    fn max_out(&self) -> U256 {
+        self.searched
+            .iter()
+            .filter_map(|searched| match searched.outcome {
+                Some(CoverOutcome::Unreachable { max_out, .. }) => Some(max_out),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(U256::ZERO)
+    }
+}
+
+/// `shape` without its zero-weight legs, and with the single-path weight when one leg is left,
+/// so that equal allocations compare equal; `None` when no leg has weight.
+fn canonical_shape(shape: SplitShape) -> Option<SplitShape> {
+    let (paths, weights): (SmallVec<[CandidatePath; 8]>, SmallVec<[u64; 8]>) = shape
+        .paths
+        .into_iter()
+        .zip(shape.weights)
+        .filter(|&(_, weight)| weight > 0)
+        .unzip();
+    match paths.len() {
+        0 => None,
+        1 => Some(SplitShape {
+            paths,
+            weights: core::iter::once(SPLIT_WEIGHT_SCALE).collect(),
+        }),
+        _ => Some(SplitShape { paths, weights }),
+    }
+}
+
+/// A split over pool-disjoint paths weighted by what each absorbs, with the total they absorb
+/// (design §5.5), or `None` when fewer than two such paths buy anything.
+///
+/// Paths are taken by what they buy (most first, then by index) while they share no pool with
+/// the paths already taken, up to `max_splits`. Weights are the capacities themselves, shifted
+/// right together only when the largest exceeds 64 bits, so below that the highest-averages
+/// allocation of the total capacity gives every path exactly its capacity, and no smaller input
+/// gives any path more.
+fn capacity_split_shape(
+    paths: &[CandidatePath],
+    capacities: &[PathCapacity],
+    max_splits: u8,
+) -> Option<(SplitShape, U256)> {
+    let mut order: SmallVec<[PathCapacity; 24]> = capacities
+        .iter()
+        .filter(|cap| !cap.max_in.is_zero() && !cap.max_out.is_zero())
+        .copied()
+        .collect();
+    order.sort_by(|a, b| b.max_out.cmp(&a.max_out).then(a.index.cmp(&b.index)));
+    let mut kept: SmallVec<[(&CandidatePath, U256); 6]> = SmallVec::new();
+    for cap in order {
+        if kept.len() >= usize::from(max_splits) {
+            break;
+        }
+        let Some(path) = paths.get(cap.index) else {
+            continue;
+        };
+        let disjoint = kept.iter().all(|(taken, _)| {
+            taken
+                .hops
+                .iter()
+                .all(|t| path.hops.iter().all(|h| h.pool_id != t.pool_id))
+        });
+        if disjoint {
+            kept.push((path, cap.max_in));
+        }
+    }
+    if kept.len() < 2 {
+        return None;
+    }
+    let largest = kept.iter().map(|&(_, max_in)| max_in).max()?;
+    let shift = largest.bit_len().saturating_sub(64);
+    let absorbed = kept
+        .iter()
+        .fold(U256::ZERO, |acc, &(_, max_in)| acc.saturating_add(max_in));
+    let shape = SplitShape {
+        paths: kept.iter().map(|&(path, _)| path.clone()).collect(),
+        weights: kept
+            .iter()
+            .map(|&(_, max_in)| {
+                u64::try_from(max_in.wrapping_shr(shift))
+                    .unwrap_or(u64::MAX)
+                    .max(1)
+            })
+            .collect(),
+    };
+    Some((shape, absorbed))
+}
+
+/// Orders exact-output candidates cheapest first and drops repeated leg lists (design §5.5).
+///
+/// A candidate costs its input plus its gas, converted into the input token at the rate of the
+/// candidate that spends least (ties: fewer legs, then leg order), so no price of the input
+/// token is needed. Equal costs prefer the higher enforceable floor, then less gas, fewer legs
+/// and leg order: a total order, so the ranking is deterministic.
+fn rank_by_input_cost(candidates: Vec<EvaluatedActiveSet>) -> Vec<EvaluatedActiveSet> {
+    let rate = candidates
+        .iter()
+        .min_by(|a, b| {
+            a.replay
+                .total_amount_in
+                .cmp(&b.replay.total_amount_in)
+                .then_with(|| a.replay.legs.len().cmp(&b.replay.legs.len()))
+                .then_with(|| cmp_leg_order(a, b))
+        })
+        .map(|least| (least.replay.total_amount_in, least.replay.total_amount_out));
+    let mut costed: Vec<(U256, EvaluatedActiveSet)> = candidates
+        .into_iter()
+        .map(|candidate| (input_cost(&candidate, rate), candidate))
+        .collect();
+    costed.sort_by(|(cost_a, a), (cost_b, b)| {
+        cost_a
+            .cmp(cost_b)
+            .then_with(|| {
+                b.replay
+                    .total_min_amount_out
+                    .cmp(&a.replay.total_min_amount_out)
+            })
+            .then_with(|| a.total_gas_units.cmp(&b.total_gas_units))
+            .then_with(|| a.replay.legs.len().cmp(&b.replay.legs.len()))
+            .then_with(|| cmp_leg_order(a, b))
+    });
+    let mut ranked: Vec<EvaluatedActiveSet> = Vec::with_capacity(costed.len());
+    for (_, candidate) in costed {
+        if !ranked
+            .iter()
+            .any(|known| same_leg_signature(known, &candidate))
+        {
+            ranked.push(candidate);
+        }
+    }
+    ranked
+}
+
+/// Input plus gas of `candidate`, the gas converted at `rate = (input, output)` and rounded up
+/// (saturating, so an unpriceable cost ranks last).
+fn input_cost(candidate: &EvaluatedActiveSet, rate: Option<(U256, U256)>) -> U256 {
+    let gas_in = match rate {
+        Some((rate_in, rate_out)) if !candidate.gas_cost_out_token.is_zero() => {
+            u256_mul_div_ceil(candidate.gas_cost_out_token, rate_in, rate_out).unwrap_or(U256::MAX)
+        }
+        _ => U256::ZERO,
+    };
+    candidate.replay.total_amount_in.saturating_add(gas_in)
 }
 
 /// The whole input along `path` (the weight of a Stage-3 single-path incumbent).
@@ -1056,22 +1365,6 @@ fn finish_v2_trade(
     Err(first_breach.unwrap_or_else(|| {
         RoutingError::Infeasible("no candidate route for the residual trade".to_owned())
     }))
-}
-
-/// Least input in `1..=ceiling` whose replay through `shape` covers `amount_out`.
-fn cover_with_shape(
-    ctx: &SolveCtx<'_, '_>,
-    snapshot: &PoolSnapshot,
-    shape: &SplitShape,
-    amount_out: U256,
-    ceiling: U256,
-) -> Result<ExactOutSolution, RoutingError> {
-    let slippage_bps = ctx.request.max_slippage_bps;
-    solve_exact_in_for_out(amount_out, ceiling, |amount_in| {
-        shape
-            .replay(snapshot, ctx.chain, amount_in, slippage_bps)
-            .map(|replay| replay.total_amount_out)
-    })
 }
 
 /// Evaluates `shape`, gas included, at `amount_in`.
@@ -1272,4 +1565,194 @@ fn accumulate_token_amount(
         vec.push((asset, amount));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{Address, B256};
+    use hpm_domain::BlockRef;
+    use hpm_pool_state::{
+        AddressBytes, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag,
+        PoolLocator, PoolSnapshotHeader, TokenFlags, TokenId, TokenMeta, U256Bytes,
+        VaultPauseState,
+    };
+
+    use super::*;
+    use crate::types::TokenDemand;
+
+    /// Two 1:1 vaults from token 0 into token 1, each taking at most 100 per deposit.
+    fn two_capped_vaults() -> Option<(PoolSnapshot, BlockRef, [AssetId; 2])> {
+        let block = BlockRef {
+            chain: Chain::Base,
+            number: 1,
+            hash: B256::repeat_byte(0x21),
+            parent_hash: B256::repeat_byte(0x20),
+            state_root: B256::repeat_byte(0x1F),
+            timestamp: 1_795_000_000,
+        };
+        let token = |addr: Address, custody_kind| TokenMeta {
+            address: AddressBytes::from(addr),
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+        };
+        let (asset, share) = (Address::repeat_byte(0xB0), Address::repeat_byte(0xB1));
+        let tokens = vec![
+            token(asset, CustodyKind::FungibleErc20),
+            token(share, CustodyKind::VaultShare),
+            token(Address::ZERO, CustodyKind::Native),
+        ];
+        let pair = [TokenId(0), TokenId(1)];
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let locators = vec![
+            PoolLocator {
+                protocol_tag: PoolKindTag::Erc4626,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::Erc4626,
+                flags,
+                row_index: 1,
+            },
+        ];
+        let csr = PoolGraphCsr::build(3, &[&pair, &pair], locators).ok()?;
+        let mut bitmaps = PoolBitmaps::from_csr(&csr);
+        bitmaps.liquid_tier_pools.insert_range(0..2);
+        let header = PoolSnapshotHeader::from_block_ref(block);
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+        let raw = |value: u64| U256Bytes::from(U256::from(value));
+        for (pid, tag) in [(0u32, 0xC0u8), (1, 0xC1)] {
+            let vault = &mut snap.erc4626;
+            vault.pool_ids.push(PoolId(pid));
+            vault
+                .vault_addresses
+                .push(AddressBytes::from(Address::repeat_byte(tag)));
+            vault.asset_token.push(TokenId(0));
+            vault.share_token.push(TokenId(1));
+            vault.total_assets.push(raw(1_000_000));
+            vault.total_supply.push(raw(1_000_000));
+            vault.max_deposit.push(raw(100));
+            vault.max_redeem.push(raw(1_000_000));
+            vault.entry_fee_bps.push(0);
+            vault.exit_fee_bps.push(0);
+            vault.pause_state.push(VaultPauseState::Active);
+        }
+        let assets = [asset, share].map(|addr| AssetId::erc20(Chain::Base, addr));
+        Some((snap, block, assets))
+    }
+
+    #[test]
+    fn exact_out_telemetry_counts_the_failed_ceiling_search_the_scale_search_and_each_evaluation() {
+        // GPT review P2-4. Neither vault covers 150 alone and nothing replays the 1,000
+        // ceiling, so the ceiling search finds no candidate; the capacity split covers at
+        // exactly 150 and the search runs again there. Telemetry counts both searches and one
+        // evaluation per covering shape.
+        let (snap, block, [asset, share]) = two_capped_vaults().expect("vaults");
+        let demand = TokenDemand::cover_deficit(
+            asset,
+            share,
+            U256::from(1_000u64),
+            U256::from(150u64),
+            U256::ZERO,
+        );
+        let mut request = RouteRequest::single_swap(block, demand, share, 0);
+        request.netting = NettingMode::FlowOnly;
+        request.budget = SolveBudget::DETERMINISTIC;
+        request.max_slippage_bps = 0;
+
+        let result = ConvexRouter::new()
+            .route_v2(&snap, &request)
+            .expect("route");
+        let routed = match result.trades.as_slice() {
+            [TradeOutcome::Routed(trade)] => Some(trade),
+            _ => None,
+        }
+        .expect("one routed trade");
+        assert_eq!(routed.amount_in, U256::from(150u64), "{routed:?}");
+        assert_eq!(routed.legs.len(), 2, "both vaults: {routed:?}");
+
+        // The same searches, run on their own.
+        let clock = SolveClock::default();
+        let gate = BudgetGate::new(request.budget, &clock);
+        let eligible = filter_eligible_pools(
+            &snap,
+            request.exclude_protocols,
+            request.filter_flags,
+            request.allowed_pools.as_ref(),
+        );
+        let ctx = SolveCtx {
+            gate: &gate,
+            chain: Chain::Base,
+            request: &request,
+            eligible: &eligible,
+        };
+        let residuals = flow_only_residuals(&snap, &request.demands).expect("residuals");
+        let trade = residuals.trades.first().expect("one trade");
+        let mut scratch = RoutingScratchpad::new();
+        let paths = trade_paths(&mut scratch, &ctx, &snap, trade).expect("paths");
+        let at_ceiling = search_trade(
+            &mut scratch,
+            &ctx,
+            &snap,
+            trade,
+            &paths.subgraph,
+            trade.amount_in,
+        )
+        .expect("ceiling search");
+        assert!(
+            at_ceiling.ranked.is_empty() && at_ceiling.stats.evaluations > 0,
+            "the ceiling search fails but keeps its counters"
+        );
+        let at_scale = search_trade(
+            &mut scratch,
+            &ctx,
+            &snap,
+            trade,
+            &paths.subgraph,
+            U256::from(150u64),
+        )
+        .expect("scale search");
+        // Every split Stage 3 ranks at 150 keeps both legs within their caps, so it covers at
+        // exactly 150 and is evaluated once, as is the capacity split.
+        let mut stage3_splits: Vec<SplitShape> = Vec::new();
+        for eval in at_scale.ranked {
+            if let Some(shape) = canonical_shape(eval.shape)
+                && shape.paths.len() >= 2
+                && !stage3_splits.contains(&shape)
+            {
+                stage3_splits.push(shape);
+            }
+        }
+        let finals = u32::try_from(stage3_splits.len())
+            .expect("small")
+            .saturating_add(1);
+
+        let telemetry = routed.telemetry;
+        let (ceiling, scale) = (at_ceiling.stats, at_scale.stats);
+        assert_eq!(
+            telemetry.active_set_evaluations,
+            ceiling.evaluations + scale.evaluations + finals,
+            "ceiling {} + scale {} + {finals} final evaluations",
+            ceiling.evaluations,
+            scale.evaluations
+        );
+        assert_eq!(
+            telemetry.conic_iterations,
+            ceiling.conic_iterations + scale.conic_iterations,
+            "conic iterations of both searches"
+        );
+        assert_eq!(
+            telemetry.dual_decomp_iterations,
+            ceiling.dual_iterations + scale.dual_iterations,
+            "dual iterations of both searches"
+        );
+        assert_eq!(
+            telemetry.pruned_dust_splits,
+            ceiling.pruned_dust_splits + scale.pruned_dust_splits,
+            "pruned splits of both searches"
+        );
+    }
 }

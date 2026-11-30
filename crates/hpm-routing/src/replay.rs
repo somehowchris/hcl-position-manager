@@ -7,9 +7,10 @@
 //! and ERC-4626 caps after EVERY hop so a shared pool is NEVER quoted twice from stale reserves!
 //!
 //! Split inputs are allocated by highest averages ([`quantize_split_amounts_u256`]), so no leg's
-//! input falls when the total rises. A [`SplitShape`] replays one split route at any input size
-//! (exact-output bisection), and [`enforce_reference_floors`] holds every contributor's enforced
-//! floor to its reference-price floor (design §5.5).
+//! input falls when the total rises. A [`SplitShape`] replays one split route at any input size;
+//! the exact-output search probes it through a total-only replay that shares the allocation and
+//! every hop with the full one, and [`enforce_reference_floors`] holds every contributor's
+//! enforced floor to its reference-price floor (design §5.5).
 
 use alloy_primitives::{Address, U256, U512};
 use hpm_domain::{AssetId, AssetKind, Chain};
@@ -92,6 +93,85 @@ impl SplitShape {
             amount_in,
             max_slippage_bps,
         )
+    }
+}
+
+/// Total-only exact-input replay of one [`SplitShape`], the probe of the exact-output search
+/// (design §5.5).
+///
+/// It allocates the input exactly as [`replay_weighted_split`] does and applies the same pool
+/// swaps in the same leg and hop order, but keeps no legs, floors, assets or addresses, and
+/// reuses its overlay and allocation buffer from probe to probe. A leg with positive weight that
+/// delivers nothing (no input allocated yet, or a hop that rounds to zero) is *dead*, and a
+/// probe with a dead leg reports `Ok(0)`: the input is too small for this shape, which keeps the
+/// inputs that cover a target upward-closed. An error means the input is more than the shape
+/// absorbs (trade-local) or a fault that is not about size.
+#[derive(Debug)]
+pub(crate) struct ShapeProbe<'s, 'p> {
+    overlay: PoolStateOverlay<'s>,
+    shape: &'p SplitShape,
+    tie_first: usize,
+    amounts: SmallVec<[U256; 8]>,
+}
+
+impl<'s, 'p> ShapeProbe<'s, 'p> {
+    /// A probe of `shape` on `snapshot`.
+    pub(crate) fn new(snapshot: &'s PoolSnapshot, shape: &'p SplitShape) -> Self {
+        Self {
+            overlay: PoolStateOverlay::new(snapshot),
+            shape,
+            tie_first: tie_first_index(&shape.paths),
+            amounts: SmallVec::new(),
+        }
+    }
+
+    /// Total output of an exact-input replay of `amount_in`; `Ok(0)` if any leg is dead.
+    ///
+    /// # Errors
+    ///
+    /// The first hop error, as [`PoolStateOverlay::execute_hop`] reports it.
+    pub(crate) fn total_out(&mut self, amount_in: U256) -> Result<U256, RoutingError> {
+        self.overlay.reset();
+        allocate_monotone_into(
+            amount_in,
+            &self.shape.weights,
+            self.tie_first,
+            &mut self.amounts,
+        )?;
+        let mut total = U256::ZERO;
+        for ((path, &weight), &leg_in) in self
+            .shape
+            .paths
+            .iter()
+            .zip(&self.shape.weights)
+            .zip(&self.amounts)
+        {
+            if weight == 0 {
+                continue;
+            }
+            if path.hops.is_empty() {
+                return Err(RoutingError::InvalidRequest("empty path or zero amount_in"));
+            }
+            let mut amount = leg_in;
+            for &hop in &path.hops {
+                if amount.is_zero() {
+                    return Ok(U256::ZERO);
+                }
+                amount = self
+                    .overlay
+                    .inner
+                    .apply_swap(hop.pool_id, hop.token_in, hop.token_out, amount)
+                    .map_err(|err| RoutingError::from_protocol_error(hop.pool_id, err))?
+                    .amount_out;
+            }
+            if amount.is_zero() {
+                return Ok(U256::ZERO);
+            }
+            total = total
+                .checked_add(amount)
+                .ok_or(RoutingError::MathOverflow)?;
+        }
+        Ok(total)
     }
 }
 
@@ -566,10 +646,222 @@ fn token_id_to_asset(
     reason = "test oracles use plain integer operators on bounded values"
 )]
 mod tests {
+    use alloy_primitives::B256;
+    use hpm_domain::BlockRef;
+    use hpm_pool_state::{
+        AddressBytes, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolLocator,
+        PoolSnapshotHeader, TokenFlags, TokenMeta,
+    };
     use proptest::collection::vec as prop_vec;
     use proptest::prelude::{ProptestConfig, proptest};
 
     use super::*;
+
+    /// A 30 bp constant-product pool: `(token_a, token_b, reserve_a, reserve_b)`.
+    type Pool = (u32, u32, u128, u128);
+
+    /// Tokens 0 (input), 1 (output) and 2 (a hop token), joined by `pools` in pool-id order.
+    fn cp_snapshot(pools: &[Pool]) -> Option<PoolSnapshot> {
+        let block = BlockRef {
+            chain: Chain::Base,
+            number: 1,
+            hash: B256::repeat_byte(0x11),
+            parent_hash: B256::repeat_byte(0x10),
+            state_root: B256::repeat_byte(0x0F),
+            timestamp: 1_795_000_000,
+        };
+        let token = |tag: u8| TokenMeta {
+            address: AddressBytes::from(Address::repeat_byte(tag)),
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1,
+        };
+        let tokens = vec![token(0xA0), token(0xA1), token(0xA2)];
+        let pairs: Vec<[TokenId; 2]> = pools
+            .iter()
+            .map(|&(a, b, ..)| [TokenId(a), TokenId(b)])
+            .collect();
+        let pair_refs: Vec<&[TokenId]> = pairs.iter().map(<[TokenId; 2]>::as_slice).collect();
+        let flags = PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH);
+        let locators = (0u32..)
+            .zip(pools)
+            .map(|(row_index, _)| PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index,
+            })
+            .collect();
+        let csr = PoolGraphCsr::build(3, &pair_refs, locators).ok()?;
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let mut snap = PoolSnapshot::new(
+            PoolSnapshotHeader::from_block_ref(block),
+            tokens,
+            csr,
+            bitmaps,
+        );
+        for (pid, &(_, _, reserve_a, reserve_b)) in (0u32..).zip(pools) {
+            let v2 = &mut snap.uni_v2;
+            v2.pool_ids.push(PoolId(pid));
+            v2.addresses
+                .push(AddressBytes::from(Address::repeat_byte(0x40)));
+            v2.reserve0.push(reserve_a);
+            v2.reserve1.push(reserve_b);
+            v2.fee_bps.push(30);
+            v2.gas_overhead.push(95_000);
+        }
+        Some(snap)
+    }
+
+    /// A path through `pools` (pool ids), from token 0 to token 1 through token 2 when it has
+    /// two hops.
+    fn path(pools: &[u32], heuristic_score: u64) -> CandidatePath {
+        let tokens: &[u32] = if pools.len() == 2 {
+            &[0, 2, 1]
+        } else {
+            &[0, 1]
+        };
+        CandidatePath {
+            hops: pools
+                .iter()
+                .zip(tokens.windows(2))
+                .map(|(&pool, pair)| PathHop {
+                    pool_id: PoolId(pool),
+                    token_in: TokenId(pair.first().copied().unwrap_or(0)),
+                    token_out: TokenId(pair.get(1).copied().unwrap_or(1)),
+                })
+                .collect(),
+            heuristic_score,
+        }
+    }
+
+    /// Pool-disjoint legs: `(hops, reserve_in, reserve_out, weight)` per leg, a direct pool or
+    /// two pools through token 2, each with the given reserves.
+    fn disjoint_shape(legs: &[(bool, u128, u128, u64)]) -> Option<(PoolSnapshot, SplitShape)> {
+        let mut pools: Vec<Pool> = Vec::new();
+        let mut paths = SmallVec::new();
+        let mut weights = SmallVec::new();
+        for (score, &(two_hops, reserve_in, reserve_out, weight)) in (0u64..).zip(legs) {
+            let first = u32::try_from(pools.len()).ok()?;
+            if two_hops {
+                pools.push((0, 2, reserve_in, reserve_out));
+                pools.push((2, 1, reserve_in, reserve_out));
+                paths.push(path(&[first, first + 1], score));
+            } else {
+                pools.push((0, 1, reserve_in, reserve_out));
+                paths.push(path(&[first], score));
+            }
+            weights.push(weight);
+        }
+        Some((cp_snapshot(&pools)?, SplitShape { paths, weights }))
+    }
+
+    /// Whether some leg with weight delivers nothing at `amount_in`, by independent read-only
+    /// quotes on the snapshot (the legs share no pool).
+    fn has_dead_leg(snap: &PoolSnapshot, shape: &SplitShape, amount_in: U256) -> bool {
+        let amounts = quantized(amount_in, &shape.weights, tie_first_index(&shape.paths));
+        shape
+            .paths
+            .iter()
+            .zip(&shape.weights)
+            .zip(amounts)
+            .filter(|&((_, &weight), _)| weight > 0)
+            .any(|((path, _), leg_in)| {
+                let mut amount = leg_in;
+                for &hop in &path.hops {
+                    if amount.is_zero() {
+                        return true;
+                    }
+                    amount = quote_single_hop_readonly(snap, hop, amount)
+                        .map_or(U256::ZERO, |quoted| quoted.amount_out);
+                }
+                amount.is_zero()
+            })
+    }
+
+    /// Probe outputs at `1..=max` and whether each replay agrees with the full replay.
+    fn probe_series(snap: &PoolSnapshot, shape: &SplitShape, max: u64) -> Vec<U256> {
+        let mut probe = ShapeProbe::new(snap, shape);
+        (1..=max)
+            .map(|x| {
+                probe
+                    .total_out(U256::from(x))
+                    .expect("pool-disjoint CP legs replay")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shape_probe_is_monotone_and_dead_only_below_a_threshold_on_disjoint_splits() {
+        let shapes = [
+            vec![(false, 1_000, 3_000, 7), (true, 500, 900, 3)],
+            vec![
+                (false, 2_000, 2_000, 1),
+                (false, 100, 400, 1),
+                (true, 50, 5_000, 2),
+            ],
+        ];
+        for legs in shapes {
+            let (snap, shape) = disjoint_shape(&legs).expect("shape");
+            let outputs = probe_series(&snap, &shape, 5_000);
+            assert!(
+                outputs.windows(2).all(|w| w.first() <= w.get(1)),
+                "nondecreasing: {legs:?}"
+            );
+            let first_live = outputs.iter().position(|out| !out.is_zero());
+            assert!(
+                first_live.is_some_and(|i| outputs.iter().skip(i).all(|out| !out.is_zero())),
+                "the dead region is a prefix: {legs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shape_probe_reads_a_dust_leg_as_short_until_it_first_delivers() {
+        // Weights 4999 : 1. The dust leg gets its first unit near 5,000 and runs through two
+        // pools; until it delivers, the shape is short however much the main leg buys, so
+        // its inputs that cover a target stay upward-closed.
+        let legs = [(false, 1_000_000, 1_000_000, 4_999), (true, 10, 10_000, 1)];
+        let (snap, shape) = disjoint_shape(&legs).expect("shape");
+        let outputs = probe_series(&snap, &shape, 6_000);
+        let first_live = outputs
+            .iter()
+            .position(|out| !out.is_zero())
+            .expect("the dust leg delivers below 6,000");
+        assert!(
+            first_live >= 4_997,
+            "short until the dust leg's first unit: {first_live}"
+        );
+        let live = outputs.get(first_live..).unwrap_or_default();
+        assert!(
+            live.windows(2).all(|w| w.first() <= w.get(1)) && live.iter().all(|o| !o.is_zero()),
+            "nondecreasing and live from there on"
+        );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 256, failure_persistence: None, ..ProptestConfig::default() })]
+
+        #[test]
+        fn prop_shape_probe_equals_the_full_replay_wherever_no_leg_is_dead(
+            legs in prop_vec((proptest::bool::ANY, 10u128..1_000_000, 10u128..1_000_000, 0u64..=100), 1..=4),
+            amount_in in 1u64..100_000,
+        ) {
+            if legs.iter().all(|&(.., weight)| weight == 0) {
+                return Ok(());
+            }
+            let (snap, shape) = disjoint_shape(&legs).expect("shape");
+            let x = U256::from(amount_in);
+            let probed = ShapeProbe::new(&snap, &shape).total_out(x).expect("CP legs replay");
+            let dead = has_dead_leg(&snap, &shape, x);
+            assert_eq!(probed.is_zero(), dead, "zero exactly when a leg is dead: {legs:?} at {x}");
+            if !dead {
+                let replayed = shape.replay(&snap, Chain::Base, x, 0).expect("replays");
+                assert_eq!(probed, replayed.total_amount_out, "{legs:?} at {x}");
+                assert_eq!(replayed.total_amount_in, x, "conservation");
+            }
+        }
+    }
 
     /// Highest-averages seats handed out one unit at a time: the next unit goes to the
     /// positive weight with the largest `w / (seats + 1)`, ties to `tie_first` and then to the

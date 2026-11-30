@@ -34,6 +34,9 @@ const PER_LEG_CALLDATA_BYTES: u64 = 160;
 /// Calldata gas weight per non-zero byte (EIP-2028 / Base L1 DA conservative upper bound).
 const L1_DA_GAS_PER_BYTE: u64 = 16;
 
+/// Leg gas of the representative one-leg fee that gas pricing is checked with before any search.
+const PREFLIGHT_LEGS_GAS_UNITS: u64 = 100_000;
+
 /// Budget gate of one solve, fixed from a [`SolveBudget`] when the solve starts.
 ///
 /// It decides whether optional work may still start: the conic and dual-decomposition Stage-2
@@ -133,7 +136,7 @@ pub struct GasContext {
 /// Complete exact-`U256` evaluation of one concrete discrete active set `S` after Stage-4 replay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvaluatedActiveSet {
-    /// The evaluated split route, replayable at another size (exact-output bisection).
+    /// The evaluated split route, replayable at another size (the exact-output search).
     pub shape: SplitShape,
     /// Concrete sequential replay legs and gross totals.
     pub replay: SplitReplayOutcome,
@@ -189,11 +192,14 @@ pub fn convert_wei_fee_to_token_units_ceil(
 /// Computes exact discontinuous gas + optional L1 DA cost in native wei, output token units,
 /// and `base_currency` units (conservative `Rounding::Up` so gas is NEVER underestimated!).
 ///
+/// The base currency is valued first: an unpriced base condemns the whole request, so it is
+/// reported as such even when the output token is the same unpriced token.
+///
 /// # Errors
 ///
-/// Returns [`RoutingError::GasUnpriced`] if gas cannot be valued in the output token (a fault of
-/// that trade only), [`RoutingError::InvalidRequest`] if it cannot be valued in the base currency,
-/// [`RoutingError::InvalidSnapshot`] if the native token is unpriced, or
+/// Returns [`RoutingError::InvalidRequest`] if gas cannot be valued in the base currency,
+/// [`RoutingError::GasUnpriced`] if it cannot be valued in the output token (a fault of that
+/// trade only), [`RoutingError::InvalidSnapshot`] if the native token is unpriced, or
 /// [`RoutingError::MathOverflow`] on `U256` arithmetic overflow.
 pub fn compute_discontinuous_gas_cost(
     snapshot: &PoolSnapshot,
@@ -204,12 +210,77 @@ pub fn compute_discontinuous_gas_cost(
     if legs_count == 0 {
         return Ok((0, U256::ZERO, U256::ZERO));
     }
+    let (total_gas_units, total_wei) = gas_fee_wei(
+        gas_ctx.gas_price_wei,
+        gas_ctx.l1_base_fee_wei,
+        legs_count,
+        legs_gas_units,
+    )?;
+    if total_wei.is_zero() {
+        return Ok((total_gas_units, U256::ZERO, U256::ZERO));
+    }
+
+    let native_info = resolve_native_token_and_hint(snapshot);
+    let gas_cost_base = wei_to_base_units(snapshot, total_wei, native_info, gas_ctx.base_currency)?;
+    let gas_cost_out =
+        wei_to_token_units_ceil(snapshot, total_wei, native_info, gas_ctx.output_token_id)?;
+    Ok((total_gas_units, gas_cost_base, gas_cost_out))
+}
+
+/// Checks, once per request, that gas can be valued in `base_currency` (design §5.5).
+///
+/// Nothing is checked when no gas is priced. Otherwise a representative one-leg fee is
+/// converted into the base currency, as every trade's gas will be.
+///
+/// # Errors
+///
+/// [`RoutingError::InvalidRequest`] for a base currency that is absent from the snapshot or has
+/// no price hint and no active native pool, [`RoutingError::InvalidSnapshot`] if the native
+/// token is unpriced, or [`RoutingError::MathOverflow`].
+pub(crate) fn validate_request_gas_pricing(
+    snapshot: &PoolSnapshot,
+    gas_price_wei: u128,
+    l1_base_fee_wei: Option<u128>,
+    base_currency: AssetId,
+) -> Result<(), RoutingError> {
+    let (_, total_wei) = gas_fee_wei(gas_price_wei, l1_base_fee_wei, 1, PREFLIGHT_LEGS_GAS_UNITS)?;
+    if total_wei.is_zero() {
+        return Ok(());
+    }
+    let native_info = resolve_native_token_and_hint(snapshot);
+    wei_to_base_units(snapshot, total_wei, native_info, base_currency).map(|_| ())
+}
+
+/// Checks that a trade's gas can be valued at all before it is searched: the base currency and
+/// `gas_ctx`'s output token, with a representative one-leg fee. A no-op when no gas is priced.
+///
+/// # Errors
+///
+/// As [`compute_discontinuous_gas_cost`].
+pub(crate) fn preflight_gas_pricing(
+    snapshot: &PoolSnapshot,
+    gas_ctx: GasContext,
+) -> Result<(), RoutingError> {
+    if gas_ctx.gas_price_wei > 0 || gas_ctx.l1_base_fee_wei.is_some_and(|f| f > 0) {
+        compute_discontinuous_gas_cost(snapshot, gas_ctx, 1, PREFLIGHT_LEGS_GAS_UNITS)?;
+    }
+    Ok(())
+}
+
+/// Total gas units of `legs_count` legs using `legs_gas_units`, and their execution plus L1
+/// data fee in native wei.
+fn gas_fee_wei(
+    gas_price_wei: u128,
+    l1_base_fee_wei: Option<u128>,
+    legs_count: usize,
+    legs_gas_units: u64,
+) -> Result<(u64, U256), RoutingError> {
     let total_gas_units = BASE_TX_GAS_UNITS.saturating_add(legs_gas_units);
     let exec_fee_wei = U256::from(total_gas_units)
-        .checked_mul(U256::from(gas_ctx.gas_price_wei))
+        .checked_mul(U256::from(gas_price_wei))
         .ok_or(RoutingError::MathOverflow)?;
 
-    let l1_da_fee_wei = match gas_ctx.l1_base_fee_wei {
+    let l1_da_fee_wei = match l1_base_fee_wei {
         Some(l1_fee) if l1_fee > 0 => {
             let legs_u64 = u64::try_from(legs_count).unwrap_or(u64::MAX);
             let bytes =
@@ -225,15 +296,18 @@ pub fn compute_discontinuous_gas_cost(
     let total_wei = exec_fee_wei
         .checked_add(l1_da_fee_wei)
         .ok_or(RoutingError::MathOverflow)?;
-    if total_wei.is_zero() {
-        return Ok((total_gas_units, U256::ZERO, U256::ZERO));
-    }
+    Ok((total_gas_units, total_wei))
+}
 
-    let native_info = resolve_native_token_and_hint(snapshot);
-    let gas_cost_out =
-        wei_to_token_units_ceil(snapshot, total_wei, native_info, gas_ctx.output_token_id)?;
-    let gas_cost_base = match gas_ctx.base_currency.kind {
-        AssetKind::Native => total_wei,
+/// `total_wei` of gas valued in `base_currency` (rounded up).
+fn wei_to_base_units(
+    snapshot: &PoolSnapshot,
+    total_wei: U256,
+    native_info: (Option<TokenId>, Option<u128>),
+    base_currency: AssetId,
+) -> Result<U256, RoutingError> {
+    match base_currency.kind {
+        AssetKind::Native => Ok(total_wei),
         AssetKind::Erc20(addr) => {
             let base_tid = snapshot.token_id(addr).ok_or(RoutingError::InvalidRequest(
                 "base_currency ERC-20 token is absent from pinned PoolSnapshot",
@@ -246,11 +320,9 @@ pub fn compute_discontinuous_gas_cost(
                     ),
                     other => other,
                 }
-            })?
+            })
         }
-    };
-
-    Ok((total_gas_units, gas_cost_base, gas_cost_out))
+    }
 }
 
 /// Evaluates a concrete `(paths, weights)` split via Stage-4 sequential replay and exact
@@ -317,10 +389,54 @@ type WeightedSplitList = SmallVec<[(CandidatePath, u64); 8]>;
 /// Returns [`RoutingError::Infeasible`] if zero feasible executable routes exist.
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
     reason = "Stage-3 active-set orchestrator combining subgraph, continuous seeds, gas, and budget parameters"
 )]
 pub fn select_active_sets_with_fixed_gas(
+    snapshot: &PoolSnapshot,
+    chain: Chain,
+    subgraph: &CandidateSubgraph,
+    continuous_seeds: &[ContinuousSplitCandidate],
+    amount_in: U256,
+    max_splits: u8,
+    max_slippage_bps: u16,
+    top_m: u8,
+    gas_ctx: GasContext,
+    gate: &BudgetGate<'_>,
+) -> Result<ActiveSetSearchOutput, RoutingError> {
+    let search = search_active_sets(
+        snapshot,
+        chain,
+        subgraph,
+        continuous_seeds,
+        amount_in,
+        max_splits,
+        max_slippage_bps,
+        top_m,
+        gas_ctx,
+        gate,
+    )?;
+    if search.ranked_candidates.is_empty() {
+        return Err(RoutingError::Infeasible(STAGE3_INFEASIBLE.to_owned()));
+    }
+    Ok(search)
+}
+
+/// Reason [`select_active_sets_with_fixed_gas`] gives when every candidate active set fails.
+pub(crate) const STAGE3_INFEASIBLE: &str =
+    "all candidate active sets failed exact U256 sequential replay";
+
+/// [`select_active_sets_with_fixed_gas`] that keeps its counters when every candidate fails:
+/// the result then has no ranked candidates (design §5.5 telemetry).
+///
+/// # Errors
+///
+/// A gas pricing fault from the pre-flight check.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Stage-3 active-set orchestrator combining subgraph, continuous seeds, gas, and budget parameters"
+)]
+pub(crate) fn search_active_sets(
     snapshot: &PoolSnapshot,
     chain: Chain,
     subgraph: &CandidateSubgraph,
@@ -338,9 +454,7 @@ pub fn select_active_sets_with_fixed_gas(
     // Pre-flight dimensional gas validation so missing native/base/output price hints fail closed
     // immediately (`InvalidSnapshot` / `InvalidRequest` / `GasUnpriced`) instead of collapsing
     // into `Infeasible`.
-    if gas_ctx.gas_price_wei > 0 || gas_ctx.l1_base_fee_wei.is_some_and(|f| f > 0) {
-        let _ = compute_discontinuous_gas_cost(snapshot, gas_ctx, 1, 100_000)?;
-    }
+    preflight_gas_pricing(snapshot, gas_ctx)?;
 
     let mut evaluated: Vec<EvaluatedActiveSet> = Vec::with_capacity(32);
     let mut evaluations: u32 = 0;
@@ -572,12 +686,6 @@ pub fn select_active_sets_with_fixed_gas(
         }
     }
 
-    if evaluated.is_empty() {
-        return Err(RoutingError::Infeasible(
-            "all candidate active sets failed exact U256 sequential replay".to_owned(),
-        ));
-    }
-
     // 4. Deterministic canonical ranking & deduplication into Top-M finalists.
     evaluated.sort_by(cmp_candidates);
     let mut ranked: SmallVec<[EvaluatedActiveSet; 8]> = SmallVec::new();
@@ -647,14 +755,18 @@ fn cmp_candidates(a: &EvaluatedActiveSet, b: &EvaluatedActiveSet) -> core::cmp::
         .then_with(|| b.replay.total_amount_out.cmp(&a.replay.total_amount_out))
         .then_with(|| a.total_gas_units.cmp(&b.total_gas_units))
         .then_with(|| a.replay.legs.len().cmp(&b.replay.legs.len()))
-        .then_with(|| {
-            let iter_a = a.replay.legs.iter().map(|l| (l.pool_id.0, l.amount_in));
-            let iter_b = b.replay.legs.iter().map(|l| (l.pool_id.0, l.amount_in));
-            iter_a.cmp(iter_b)
-        })
+        .then_with(|| cmp_leg_order(a, b))
 }
 
-fn same_leg_signature(a: &EvaluatedActiveSet, b: &EvaluatedActiveSet) -> bool {
+/// Lexicographic order of the candidates' legs by `(pool_id, amount_in)`.
+pub(crate) fn cmp_leg_order(a: &EvaluatedActiveSet, b: &EvaluatedActiveSet) -> core::cmp::Ordering {
+    let iter_a = a.replay.legs.iter().map(|l| (l.pool_id.0, l.amount_in));
+    let iter_b = b.replay.legs.iter().map(|l| (l.pool_id.0, l.amount_in));
+    iter_a.cmp(iter_b)
+}
+
+/// Whether `a` and `b` execute the same legs with the same inputs.
+pub(crate) fn same_leg_signature(a: &EvaluatedActiveSet, b: &EvaluatedActiveSet) -> bool {
     if a.replay.legs.len() != b.replay.legs.len() {
         return false;
     }
