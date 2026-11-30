@@ -1305,8 +1305,9 @@ mod tests {
             .collect();
         for (name, _) in std::env::vars_os() {
             let name = name.to_string_lossy();
-            // The shell itself exports its working directory.
-            if name == "PWD" {
+            // Variables the shell running the script sets itself (dash: `PWD`; bash, such as
+            // macOS's `/bin/sh`: also `OLDPWD`, `SHLVL` and `_`).
+            if ["PWD", "OLDPWD", "SHLVL", "_"].contains(&name.as_ref()) {
                 continue;
             }
             assert_eq!(
