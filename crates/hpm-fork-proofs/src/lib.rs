@@ -27,9 +27,10 @@ pub mod pins;
 pub mod writes;
 
 pub use clock::{
-    BlockStamp, CallProbe, ChainClock, ChainTime, ClockAdvance, ClockRefusal, GateDirection,
-    GateEvidence, GateExpectation, GateMismatch, GateObservation, GateProbe, GateSide, HeadMove,
-    MAX_ADVANCE_SECS, MAX_MINED_BLOCKS, OffHead, PlanExpectation, RevertExpectation,
+    BlockReads, BlockStamp, CallProbe, ChainClock, ChainTime, ClockAdvance, ClockRefusal,
+    GateDirection, GateEvidence, GateExpectation, GateMismatch, GateObservation, GateProbe,
+    GateReading, GateSide, HeadMove, MAX_ADVANCE_SECS, MAX_MINED_BLOCKS, ObservedElsewhere,
+    OffHead, PlanExpectation, RevertExpectation,
 };
 pub use error::ForkProofError;
 pub use fixtures::{
