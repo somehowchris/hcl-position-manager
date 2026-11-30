@@ -75,10 +75,11 @@ rules:
       # --state and --init are common flag names (gh issue list --state); they are the node's
       # state loaders in the node's own argument list: a command whose program word names anvil
       # (anvil, "$BIN/base-anvil", ${ANVIL:-anvil}), at the start of a command (after ;, &&, ||,
-      # |, (, $(, a backtick, then/do/else, a workflow run:, variable assignments and wrappers
-      # such as nohup, env or timeout 600), through the end of the command, line continuations
-      # included; and a Python argument vector whose first element names anvil.
-      - pattern-regex: '^(?<!\\\n)(?:(?:[^\n]*\\\n)*?[^\n]*?(?:[;&|(`{]|\$\(|\brun:|\b(?:then|do|else)\b))?[ \t]*(?:[A-Za-z_]\w*=[^\s;&|]*[ \t]+)*(?:(?:exec|nohup|setsid|sudo|time|command|env|nice|timeout|stdbuf|xargs)\b(?:[ \t]+(?:-[^\s;&|]*|[A-Za-z_]\w*=[^\s;&|]*|\d[^\s;&|]*))*[ \t]+)*[^\s;&|()<>]*(?i:anvil)[^\s;&|()<>]*(?:(?:[ \t]|\\\n)+(?:"[^"\n]*"|''[^''\n]*''|\d*>&\d|[^\s;&|()"''])+)*?(?:[ \t]|\\\n)+--(?:state|init)(?![\w-])[^\n]*'
+      # |, (, $(, a backtick, then/do/else, a workflow run:, sh -c ' or eval ", the arguments of
+      # docker or podman run, variable assignments and wrappers such as nohup, env or
+      # timeout 600), through the end of the command, line continuations included; and a Python
+      # argument vector whose first element names anvil.
+      - pattern-regex: '^(?<!\\\n)(?:(?:[^\n]*\\\n)*?[^\n]*?(?:[;&|(`{]|\$\(|\brun:|\b(?:then|do|else)\b|(?<![\w-])-[A-Za-z]*c[ \t]+[''"]|\beval[ \t]+[''"]?|\b(?:docker|podman)(?:[ \t]+container)?[ \t]+run\b(?:(?:[ \t]|\\\n)+(?:"[^"\n]*"|''[^''\n]*''|[^\s;&|()"''])+)*?(?:[ \t]|\\\n)+))?[ \t]*(?:[A-Za-z_]\w*=[^\s;&|]*[ \t]+)*(?:(?:exec|nohup|setsid|sudo|time|command|env|nice|timeout|stdbuf|xargs)\b(?:[ \t]+(?:-[^\s;&|]*|[A-Za-z_]\w*=[^\s;&|]*|\d[^\s;&|]*))*[ \t]+)*[^\s;&|()<>]*(?i:anvil)[^\s;&|()<>]*(?:(?:[ \t]|\\\n)+(?:"[^"\n]*"|''[^''\n]*''|\d*>&\d|[^\s;&|()"''])+)*?(?:[ \t]|\\\n)+--(?:state|init)(?![\w-])[^\n]*'
       - pattern-regex: '^[^\n]*?\[\s*(?:"[^"\n]*(?i:anvil)[^"\n]*"|''[^''\n]*(?i:anvil)[^''\n]*''|[\w.]*?(?i:anvil)[\w.]*)\s*,[^\]]*?["'']--(?:state|init)(?![\w-])[^\n]*'
     paths:
       include:

@@ -44,7 +44,8 @@ rules:
       anvil_reset, anvil_rollback, anvil_reorg, anvil_loadState,
       anvil_setBlockTimestampInterval), and no node may be started with --state or --init (the
       flags are refused anywhere in fork-proof code unless they are an argument of another program
-      named in a string literal, such as Command::new("gh")). A key, a helper or a function that
+      named in a string literal, such as Command::new("gh"), in a statement that does not name
+      anvil). A key, a helper or a function that
       merely starts with a prefix takes another name. Fund fresh keys and sign real transactions
       instead.
     metadata:
@@ -56,14 +57,15 @@ rules:
           - pattern-regex: '^[^\n]*\b(?!evm_increaseTime\b)(?:anvil|hardhat|tenderly|evm)_[a-z0-9]*[A-Z][^\n]*'
           - pattern-regex: '^[^\n]*\b(?!(?:evm_mine|evm_increase_time)\b)(?:anvil|hardhat|tenderly|evm)_\w+\s*(?:::\s*<[^\n]*?>\s*)?\([^\n]*'
           - pattern-regex: '^[^\n]*\bvm\.[A-Za-z][^\n]*'
-          # The node flags that load a state dump or a genesis, however the command is built,
-          # unless the literal is an argument of another program named in a string literal
-          # (Command::new("gh")..., to the end of that statement, or the first later statement
-          # on the variable it is bound to).
+          # The node flags that load a state dump or a genesis, however the command is built (in
+          # any string literal, a shell command included), unless the literal is an argument of
+          # another program named in a string literal, in a statement that names anvil nowhere:
+          # Command::new("gh")... to its `;`, or the first later statement on the variable it is
+          # bound to, with no anvil since the `let`.
           - patterns:
-              - pattern-regex: '"--(?:state|init)(?![\w-])[^"\n]*"'
-              - pattern-not-regex: 'Command::new\(\s*"(?![^"\n]*(?i:anvil))[^"\n]*"\s*\)(?:(?!;)[\s\S])*'
-              - pattern-not-regex: '\blet\s+(?:mut\s+)?(?<v>[A-Za-z_]\w*)\s*(?::[^=;\n]*)?=\s*(?:[\w:]*::)?Command::new\(\s*"(?![^"\n]*(?i:anvil))[^"\n]*"\s*\)(?:(?!\blet\s+(?:mut\s+)?\k<v>\b)[\s\S])*?\b\K\k<v>\s*\.\s*args?\s*\((?:(?!;)[\s\S])*'
+              - pattern-regex: '"[^"\n]*?(?<![\w-])--(?:state|init)(?![\w-])[^"\n]*"'
+              - pattern-not-regex: 'Command::new\(\s*"(?![^"\n]*(?i:anvil))[^"\n]*"\s*\)(?:(?!;)(?!(?i:anvil))[\s\S])*;'
+              - pattern-not-regex: '\blet\s+(?:mut\s+)?(?<v>[A-Za-z_]\w*)\s*(?::[^=;\n]*)?=\s*(?:[\w:]*::)?Command::new\(\s*"(?![^"\n]*(?i:anvil))[^"\n]*"\s*\)(?:(?!\blet\s+(?:mut\s+)?\k<v>\b)(?!(?i:anvil))[\s\S])*?\b\K\k<v>\s*\.\s*args?\s*\((?:(?!;)(?!(?i:anvil))[\s\S])*;'
       - pattern-not-regex: '^[ \t]*(?://(?![^\n]*\*/)|/\*(?![^\n]*\*/[^\n]*\S))[^"\n]*$'
     paths:
       include:
@@ -104,11 +106,16 @@ rules:
           # --state and --init are common flag names (gh issue list --state); they are the node's
           # state loaders in the node's own argument list: a Command::new(..) whose program names
           # anvil, through the end of its statement; later statements on the variable it is bound
-          # to (let mut cmd = Command::new("anvil"); ... cmd.arg("--state")); and an argument
-          # vector whose first element names anvil. The finding is the flag's own line.
+          # to (let mut cmd = Command::new("anvil"); ... cmd.arg("--state")); an argument vector
+          # whose first element names anvil; a wrapper program (timeout, nohup, env, docker, ...)
+          # whose arguments name anvil before the flag; and a shell command in one string literal
+          # ("cd x && anvil --state s.json") whose command names anvil. The finding is the flag's
+          # own line.
           - pattern-regex: 'Command::new\(\s*(?:[^()\n;]|\([^()\n;]*\))*?(?i:anvil)(?:[^()\n;]|\([^()\n;]*\))*\)(?:(?!;)[\s\S])*?\K"--(?:state|init)(?![\w-])[^\n]*'
           - pattern-regex: '\blet\s+(?:mut\s+)?(?<v>[A-Za-z_]\w*)\s*(?::[^=;\n]*)?=\s*(?:[\w:]*::)?Command::new\(\s*(?:[^()\n;]|\([^()\n;]*\))*?(?i:anvil)(?:[^()\n;]|\([^()\n;]*\))*\)(?:(?!\blet\s+(?:mut\s+)?\k<v>\b)[\s\S])*?\b\k<v>\s*\.\s*args?\s*\((?:(?!;)[\s\S])*?\K"--(?:state|init)(?![\w-])[^\n]*'
           - pattern-regex: '\[\s*(?:"[^"\n]*(?i:anvil)[^"\n]*"|[\w.]*?(?i:anvil)[\w.]*)\s*,[^\]]*?\K"--(?:state|init)(?![\w-])[^\n]*'
+          - pattern-regex: 'Command::new\(\s*"(?:[^"\n]*/)?(?:timeout|nohup|env|setsid|sudo|stdbuf|nice|xargs|exec|time|docker|podman)"\s*\)(?:(?!;)[\s\S])*?"[^"\n]*(?i:anvil)[^"\n]*"(?:(?!;)[\s\S])*?\K"--(?:state|init)(?![\w-])[^\n]*'
+          - pattern-regex: '"(?:[^"\n]*?(?:[;&|(]|\b(?:exec|nohup|setsid|sudo|env|time|then|do)\b|\btimeout\s+\S+))?\s*[^\s"'';&|()]*(?i:anvil)[^\s"'';&|()]*(?:\s+[^\s"'';&|()]+)*?\s+--(?:state|init)(?![\w-])[^"\n]*\"'
       - pattern-not-regex: '^[ \t]*(?://(?![^\n]*\*/)|/\*(?![^\n]*\*/[^\n]*\S))[^"\n]*$'
     paths:
       include:
