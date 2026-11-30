@@ -3,7 +3,8 @@
 //!    `--html-in-header apps/docs/rustdoc/head.html` and copies it into `dist/public/rustdoc/` +
 //!    generates static `/rustdoc/index.html`.
 //! 2. Copies `dist/public/assets/md/**/*.md` -> root `dist/public/**/*.md` mirrors (asserting 0
-//!    collisions and 0 literal `[!include` directives in rendered Markdown).
+//!    collisions and 0 literal `[!include` directives in rendered Markdown), then asserts the
+//!    built-site docs theme contract (`contract.rs`).
 //! 3. Emits curated `/llms.txt` (`<= 4,000` tokens asserted), topic shards
 //!    `/llms-{cli,hcl,protocols,crates}.txt` built from Vocs's rendered `assets/md/`,
 //!    `/docs-manifest.json`, and `.nojekyll`.
@@ -82,6 +83,10 @@ pub(super) fn run(workspace_root: &Path, args: &[String]) -> Result<String, Stri
     // 2. Mirror assets/md/**/*.md -> root *.md (0 collisions & 0 unexpanded [!include)
     let md_mirrors = mirror_markdown_files(&dist_public)?;
 
+    // 2b. Built-site theme contract: one `_root` stylesheet, no inline styles, no Ask AI, and
+    //     every `data-v-*` hook the theme names still rendered by Vocs.
+    let contract = super::contract::assert_built_site(&dist_public)?;
+
     // 3. Verify llms-full.txt AND every built HTML page have zero unexpanded `[!include` directives
     let llms_full_path = dist_public.join("llms-full.txt");
     if llms_full_path.is_file() {
@@ -104,7 +109,7 @@ pub(super) fn run(workspace_root: &Path, args: &[String]) -> Result<String, Stri
         .map_err(|e| format!("failed writing .nojekyll: {e}"))?;
 
     Ok(format!(
-        "xtask docs assemble PASS: {} rustdoc crates mounted, {} root .md mirrors (0 collisions), /llms.txt = ~{} tok (<= {}), 4 topic shards + /docs-manifest.json ({} entries) + .nojekyll written",
+        "xtask docs assemble PASS: {} rustdoc crates mounted, {} root .md mirrors (0 collisions), {contract}, /llms.txt = ~{} tok (<= {}), 4 topic shards + /docs-manifest.json ({} entries) + .nojekyll written",
         rustdoc_crates.len(),
         md_mirrors.len(),
         llms_tokens,

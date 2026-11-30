@@ -8,10 +8,20 @@ use hpm_hcl::{CompileMode, compile_str};
 use hpm_protocols::ProtocolModuleRegistry;
 use hpm_registry::ContractRegistry;
 
-use super::{GeneratedFiles, collect_generated_files};
+use super::{GeneratedFiles, collect_generated_files, theme};
 
 /// Generated `OpenAPI` override pages, relative to `apps/docs/`.
 const OVERRIDE_PAGES_DIR: &str = "docs/pages/api";
+/// The docs theme stylesheet, which Vocs loads and Vite bundles.
+const ROOT_CSS: &str = "apps/docs/docs/pages/_root.css";
+/// The Vocs config, which must not inject styles into `<head>`.
+const VOCS_CONFIG: &str = "apps/docs/vocs.config.ts";
+/// The only `@import` allowed in [`ROOT_CSS`]: the generated Glacier Ledger palette.
+const PALETTE_IMPORT: &str = "@import '../glacier-tokens.generated.css';";
+/// Colour functions that `_root.css` must not call; colours come from tokens only.
+const COLOUR_FUNCTIONS: [&str; 10] = [
+    "rgb(", "rgba(", "hsl(", "hsla(", "hwb(", "lab(", "lch(", "oklab(", "oklch(", "color(",
+];
 
 pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
     let mut violations = Vec::new();
@@ -91,8 +101,14 @@ pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
     // 8. Ask AI is off on every page (Vocs has no global switch).
     let ask_ai_pages = check_ask_ai_off(workspace_root, &mut violations)?;
 
+    // 9. Every `var(--gl-*)` the docs name is a Glacier Ledger token.
+    let token_refs = check_glacier_token_refs(workspace_root, &mut violations)?;
+
     // 10. Inline literals never wrap, so each one must fit a phone line.
     check_inline_literals(workspace_root, &mut violations)?;
+
+    // 11. The docs theme stays native: Vocs tokens and plain unlayered rules only.
+    check_docs_theme(workspace_root, &mut violations)?;
 
     if !violations.is_empty() {
         return Err(format!(
@@ -103,7 +119,7 @@ pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
     }
 
     Ok(format!(
-        "xtask docs check PASS: {} generated files exact, openapi byte-equal, {} HCL blocks verified ({} valid, {} expect-error, {} roadmap), 6 Web UI routes synced, 19 crate READMEs wired, AGENTS.md & public-docs hygiene clean, Ask AI off on {ask_ai_pages} pages, inline literals fit a phone line",
+        "xtask docs check PASS: {} generated files exact, openapi byte-equal, {} HCL blocks verified ({} valid, {} expect-error, {} roadmap), 6 Web UI routes synced, 19 crate READMEs wired, AGENTS.md & public-docs hygiene clean, Ask AI off on {ask_ai_pages} pages, {token_refs} Glacier token references resolve, inline literals fit a phone line, docs theme native",
         expected.len(),
         hcl_stats.total(),
         hcl_stats.valid,
@@ -470,6 +486,177 @@ fn frontmatter_turns_off_ask_ai(source: &str) -> bool {
         .any(|line| line.trim_end() == "showAskAi: false")
 }
 
+/// Every `var(--gl-*)` in the public docs sources must name a token of the palette generated from
+/// `apps/web/src/styles/tokens.css`. Returns the number of references checked.
+fn check_glacier_token_refs(
+    workspace_root: &Path,
+    violations: &mut Vec<String>,
+) -> Result<usize, String> {
+    let palette = theme::load_palette(workspace_root)?;
+    if !workspace_root.join(ROOT_CSS).is_file() {
+        return Err(format!(
+            "missing {ROOT_CSS}: Vocs silently renders without a theme when it is absent"
+        ));
+    }
+    let mut files = Vec::new();
+    collect_public_doc_files(&workspace_root.join("apps/docs"), &mut files)?;
+    files.sort();
+    let mut refs = 0_usize;
+    for file in files {
+        let rel = file
+            .strip_prefix(workspace_root)
+            .unwrap_or(&file)
+            .display()
+            .to_string();
+        let Ok(content) = fs::read_to_string(&file) else {
+            continue;
+        };
+        for name in theme::gl_token_refs(&content) {
+            refs = refs.saturating_add(1);
+            if !palette.contains(name) {
+                violations.push(format!(
+                    "{rel}: var(--gl-{name}) is not a Glacier Ledger token in {}",
+                    theme::TOKENS_SOURCE
+                ));
+            }
+        }
+    }
+    Ok(refs)
+}
+
+fn check_docs_theme(workspace_root: &Path, violations: &mut Vec<String>) -> Result<(), String> {
+    let root_css = fs::read_to_string(workspace_root.join(ROOT_CSS))
+        .map_err(|e| format!("failed reading {ROOT_CSS}: {e}"))?;
+    let root_css = theme::strip_comments(&root_css).map_err(|e| format!("{ROOT_CSS}: {e}"))?;
+    let vocs_config = fs::read_to_string(workspace_root.join(VOCS_CONFIG))
+        .map_err(|e| format!("failed reading {VOCS_CONFIG}: {e}"))?;
+    violations.extend(docs_theme_violations(&root_css, &vocs_config));
+    Ok(())
+}
+
+const fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+}
+
+/// True when the match of `needle` at `idx` is not preceded by an identifier character.
+fn starts_word(text: &str, idx: usize) -> bool {
+    text.get(..idx)
+        .and_then(|before| before.chars().next_back())
+        .is_none_or(|c| !is_ident_char(c))
+}
+
+/// Every hex colour (`#` and 3, 4, 6 or 8 hex digits, then a non-identifier character).
+fn hex_colours(css: &str) -> Vec<&str> {
+    css.match_indices('#')
+        .filter_map(|(idx, _)| {
+            let rest = css.get(idx.saturating_add(1)..)?;
+            let digits = rest
+                .find(|c: char| !c.is_ascii_hexdigit())
+                .unwrap_or(rest.len());
+            let ends_word = rest
+                .get(digits..)
+                .and_then(|tail| tail.chars().next())
+                .is_none_or(|c| !is_ident_char(c));
+            (matches!(digits, 3 | 4 | 6 | 8) && ends_word)
+                .then(|| css.get(idx..idx.saturating_add(digits).saturating_add(1)))
+                .flatten()
+        })
+        .collect()
+}
+
+/// Colour functions and the keywords `black` and `white` used as whole identifiers.
+fn colour_words(css: &str) -> Vec<String> {
+    let mut found: Vec<String> = COLOUR_FUNCTIONS
+        .iter()
+        .filter(|func| {
+            css.match_indices(**func)
+                .any(|(idx, _)| starts_word(css, idx))
+        })
+        .map(|func| format!("{func}…)"))
+        .collect();
+    for keyword in ["black", "white"] {
+        let whole = css.match_indices(keyword).any(|(idx, _)| {
+            let after = css
+                .get(idx.saturating_add(keyword.len())..)
+                .and_then(|tail| tail.chars().next());
+            starts_word(css, idx) && after.is_none_or(|c| !is_ident_char(c))
+        });
+        if whole {
+            found.push(String::from(keyword));
+        }
+    }
+    found
+}
+
+/// Lints the comment-stripped `_root.css` and `vocs.config.ts` so the theme stays native.
+fn docs_theme_violations(root_css: &str, vocs_config: &str) -> Vec<String> {
+    let mut found: Vec<(&str, String, &str)> = Vec::new();
+    let banned = [
+        (
+            "!important",
+            "Vocs rules are layered, so a plain rule already wins",
+        ),
+        (
+            "@layer",
+            "the theme must stay unlayered to beat Vocs' layers",
+        ),
+        ("-gradient(", "the docs use no gradients"),
+        (".dark", "Vocs never sets `.dark`; use light-dark() tokens"),
+    ];
+    for (needle, why) in banned {
+        if root_css.contains(needle) {
+            found.push((ROOT_CSS, format!("`{needle}`"), why));
+        }
+    }
+    let imports: Vec<&str> = root_css
+        .match_indices("@import")
+        .map(|(idx, _)| {
+            let rest = root_css.get(idx..).unwrap_or("");
+            rest.get(
+                ..rest
+                    .find(';')
+                    .map_or(rest.len(), |end| end.saturating_add(1)),
+            )
+            .unwrap_or(rest)
+        })
+        .collect();
+    if imports != [PALETTE_IMPORT] {
+        found.push((
+            ROOT_CSS,
+            format!("`@import` statements {imports:?}"),
+            "the only import is the generated Glacier Ledger palette",
+        ));
+    }
+    for literal in hex_colours(root_css)
+        .into_iter()
+        .map(String::from)
+        .chain(colour_words(root_css))
+    {
+        found.push((
+            ROOT_CSS,
+            format!("colour literal `{literal}`"),
+            "colours come from var(--gl-*), var(--vocs-*), transparent and currentColor only",
+        ));
+    }
+    for needle in ["innerHTML", "styles.css"] {
+        if vocs_config.contains(needle) {
+            found.push((
+                VOCS_CONFIG,
+                format!("`{needle}`"),
+                "the theme loads from docs/pages/_root.css, never through a head style",
+            ));
+        }
+    }
+    found
+        .into_iter()
+        .map(|(rel, what, why)| {
+            format!(
+                "{rel}: {what} ({why}); the docs theme overrides Vocs tokens and plain unlayered rules only"
+            )
+        })
+        .collect()
+}
+
 /// Longest inline literal in prose: a 328px phone column at 8.4px per character (14px mono).
 const MAX_PROSE_LITERAL_CHARS: usize = 38;
 /// Longest inline literal in a table cell: a 328px phone column at 7.35px per character
@@ -692,7 +879,7 @@ fn collect_public_doc_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), St
             }
             collect_public_doc_files(&path, out)?;
         } else if let Some(ext) = path.extension().and_then(|e| e.to_str())
-            && matches!(ext, "md" | "mdx" | "ts" | "tsx" | "html" | "txt")
+            && matches!(ext, "md" | "mdx" | "ts" | "tsx" | "html" | "txt" | "css")
         {
             out.push(path);
         }
@@ -756,6 +943,68 @@ mod tests {
         assert!(
             !frontmatter_turns_off_ask_ai("# T\nshowAskAi: false\n"),
             "no frontmatter"
+        );
+    }
+
+    const NATIVE_CSS: &str = "@import '../glacier-tokens.generated.css';\n\
+        :root { --vocs-text-color-primary: var(--gl-ink); }\n\
+        td { white-space: nowrap; background-color: transparent; color: currentColor; }\n\
+        code { background: color-mix(in oklab, var(--gl-ink) 5.5%, transparent); }\n";
+
+    #[test]
+    fn theme_lint_rejects_important_layer_gradient_dark_and_colour_literals() {
+        assert_eq!(
+            docs_theme_violations(NATIVE_CSS, "export default {}"),
+            Vec::<String>::new(),
+            "tokens, color-mix, white-space, transparent and currentColor pass"
+        );
+        for bad in [
+            "a { color: var(--gl-ink) !important; }",
+            "@layer docs { a { color: var(--gl-ink); } }",
+            "a { background: linear-gradient(var(--gl-ink), transparent); }",
+            ".dark a { color: var(--gl-ink); }",
+            "a { color: #fff; }",
+            "a { color: #1542ba; }",
+            "a { color: rgb(0 0 0); }",
+            "a { color: oklch(0.5 0.1 260); }",
+            "a { color: color(display-p3 1 0 0); }",
+            "a { color: white; }",
+            "a { border-color: black; }",
+        ] {
+            let css = format!("{NATIVE_CSS}{bad}\n");
+            assert_eq!(
+                docs_theme_violations(&css, "export default {}").len(),
+                1,
+                "`{bad}` is one violation"
+            );
+        }
+        assert_eq!(
+            docs_theme_violations("a { color: var(--gl-ink); }", "").len(),
+            1,
+            "the palette import is required"
+        );
+        let extra = format!("{NATIVE_CSS}@import 'other.css';\n");
+        assert_eq!(
+            docs_theme_violations(&extra, "").len(),
+            1,
+            "no other import"
+        );
+    }
+
+    #[test]
+    fn theme_lint_rejects_head_style_injection() {
+        let config = "head: { style: [{ innerHTML: fs.readFileSync('styles.css', 'utf8') }] }";
+        let violations = docs_theme_violations(NATIVE_CSS, config);
+        assert_eq!(
+            violations.len(),
+            2,
+            "innerHTML and styles.css: {violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .all(|v| v.starts_with("apps/docs/vocs.config.ts: ")),
+            "{violations:?}"
         );
     }
 

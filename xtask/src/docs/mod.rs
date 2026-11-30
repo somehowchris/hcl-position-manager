@@ -13,6 +13,7 @@
 mod assemble;
 mod check;
 mod cli;
+mod contract;
 mod crates;
 mod hcl;
 mod openapi;
