@@ -56,7 +56,8 @@ pub use chain_rules::{
     BASE_SCHEDULE_ATTESTED_L1_HASH, BASE_SCHEDULE_ATTESTED_MIN_PROTOCOL_VERSION,
     BASE_SCHEDULE_ATTESTED_TIMESTAMP, BASE_SCHEDULE_MAX_ENTRIES, BASE_SCHEDULE_NOTICE_FLOOR_SECS,
     BaseScheduleEvidence, BaseScheduleSource, base_certification_horizon, certify_base_window,
-    first_activation_above_ceiling, first_schedule_divergence, pinned_contract_schedule,
+    contract_schedule, first_activation_above_ceiling, first_schedule_divergence,
+    pinned_contract_schedule,
 };
 pub use db::{
     ErpcForkDb, OfflineWitnessDb, OfflineWitnessSnapshot, SimBackendDb, WitnessMissPolicy,
