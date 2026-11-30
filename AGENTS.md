@@ -8,7 +8,7 @@
 2. **Strict signer custody isolation (`INV-CLI-06`):** `alloy-signer-local` is permitted ONLY in `crates/hpm-exec/` (and dev-deps of `crates/hpm-fork-proofs/`). Never add private-key flags to `bins/hpm-cli/` or custody inputs to `crates/hpm-api/` or `apps/web/`. Enforced by `cargo run --locked -p xtask -- check-signer-isolation`.
 3. **Strictly RPC-only data plane (`ADR-001` / `INV-CLI-04`):** Zero third-party indexer, analytics, or external simulation HTTP APIs. All state reads go through `crates/hpm-rpc/` and `infra/erpc/erpc.yaml`.
 4. **Zero account impersonation (`ADR-003`):** Never use `vm.prank`, `anvil_impersonateAccount`, `--auto-impersonate`, or `anvil_setBalance`.
-5. **General arbitrary-wallet analytics (`ADR-010`):** Zero hardcoded held-out benchmark addresses anywhere in source, tests, or public docs.
+5. **General arbitrary-wallet analytics (`ADR-010`):** Zero hardcoded held-out benchmark addresses anywhere in source, tests, or public docs. Sole exception (owner decision D6): the desired-state example 04 in `examples/desired-state/` names held-out account `HO-02` as its holder; fork proofs read it from that file at run time, and it is never copied into crates, binaries, fixtures, public docs or ADRs.
 6. **Public docs isolation:** Public GitHub Pages docs live strictly in `apps/docs/`. Never point Vocs at internal repo `docs/` or leak private research/review paths into `apps/docs/`.
 
 ## 2. Canonical Source-of-Truth Map
