@@ -1,6 +1,7 @@
 ---
 title: HCL Language
 description: How hpm compiles HCL files, covering evaluation stages, integer units, contract binding modes, and the diagnostics that hpm check reports.
+showAskAi: false
 ---
 
 # HCL Language
@@ -11,11 +12,9 @@ hpm compiles Terraform-style `.hcl` files. Money math uses checked integers, nev
 
 Each value belongs to one of three stages, based on when it becomes known.
 
-| Stage | Evaluated | Allows |
-| :--- | :--- | :--- |
-| Const | At compile time, in `hpm check` | Pure checked-integer builtins and comprehensions of up to 4,096 items |
-| Snapshot | Offchain, in `hpm plan` | Read-only RPC calls pinned to a block, from `read` blocks |
-| Transaction | Onchain, through the Weiroll or Makina backend | Return values wired between calls in one atomic batch |
+- **Const**: known at compile time, in `hpm check`. Allows pure checked-integer builtins and comprehensions of up to 4,096 items.
+- **Snapshot**: known offchain, in `hpm plan`. Allows read-only RPC calls pinned to a block, from `read` blocks.
+- **Transaction**: known onchain, through the Weiroll or Makina backend. Allows return values wired between calls in one atomic batch.
 
 These diagnostics enforce the stage rules:
 

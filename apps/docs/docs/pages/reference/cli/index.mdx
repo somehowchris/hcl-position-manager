@@ -1,6 +1,7 @@
 ---
 title: CLI Reference
 description: Every hpm command, global flag, environment variable, exit code, and hpm.toml default.
+showAskAi: false
 ---
 
 import { StaticAssetLink } from '../../../../src/components/RustdocLink'
@@ -33,19 +34,19 @@ No command takes a private key, mnemonic, or passphrase as a flag. [`hpm execute
 
 Global flags work with every command. Most can also be set through an environment variable.
 
-| Flag | Env var | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `-c, --config` | `HPM_CONFIG` | `./hpm.toml` | Project manifest path |
-| `--workspace-root` | `HPM_WORKSPACE_ROOT` | — | Directory holding the `contracts/` and `protocols/` manifests |
-| `--erpc-url` | `HPM_ERPC_URL` | `http://127.0.0.1:4000` | Base URL of the local eRPC gateway |
-| `--data-dir` | `HPM_DATA_DIR` | `./.hpm` | Local data directory for snapshots, journal, and sagas |
-| `--base-currency` | `HPM_BASE_CURRENCY` | `USDC` | Accounting base currency: `USDC, ETH, WETH, cbBTC` |
-| `--format` | `HPM_FORMAT` | `human` | Output format: `human, json, ndjson, compact` |
-| `--color` | — | `auto` | ANSI color mode: `auto, always, never` |
-| `--theme` | `HPM_CLI_THEME` | `glacier-dark` | Terminal color theme: `glacier-dark, glacier-light, high-contrast, cvd-plus` |
-| `--locale` | `HPM_LOCALE` | `en-US` | BCP-47 locale tag; human output currently uses `en-US` |
-| `--non-interactive` | `HPM_NON_INTERACTIVE` | — | Disable prompts and fail closed on missing input |
-| `-v, --verbose` | — | — | Write verbose tracing logs to `stderr` |
+| Flag | Env var | Description |
+| :--- | :--- | :--- |
+| `-c, --config` | `HPM_CONFIG` | Project manifest path (default `./hpm.toml`) |
+| `--workspace-root` | `HPM_WORKSPACE_ROOT` | Directory holding the `contracts/` and `protocols/` manifests |
+| `--erpc-url` | `HPM_ERPC_URL` | Base URL of the local eRPC gateway (default `http://127.0.0.1:4000`) |
+| `--data-dir` | `HPM_DATA_DIR` | Local data directory for snapshots, journal, and sagas (default `./.hpm`) |
+| `--base-currency` | `HPM_BASE_CURRENCY` | Accounting base currency: `USDC`, `ETH`, `WETH`, `cbBTC` (default `USDC`) |
+| `--format` | `HPM_FORMAT` | Output format: `human`, `json`, `ndjson`, `compact` (default `human`) |
+| `--color` |  | ANSI color mode: `auto`, `always`, `never` (default `auto`) |
+| `--theme` | `HPM_CLI_THEME` | Terminal color theme: `glacier-dark`, `glacier-light`, `high-contrast`, `cvd-plus` (default `glacier-dark`) |
+| `--locale` | `HPM_LOCALE` | BCP-47 locale tag; human output currently uses `en-US` (default `en-US`) |
+| `--non-interactive` | `HPM_NON_INTERACTIVE` | Disable prompts and fail closed on missing input |
+| `-v, --verbose` |  | Write verbose tracing logs to `stderr` |
 
 - `--base-currency`: A `0x`-prefixed token address is also accepted.
 - `--format`: `compact` currently renders the terse human summary.
@@ -55,15 +56,15 @@ Global flags work with every command. Most can also be set through an environmen
 ## Exit codes
 
 | Code | Name | Meaning |
-| :---: | :--- | :--- |
-| 0 | `EXIT_OK` | Command completed cleanly |
-| 1 | `EXIT_COMPILE_ERROR` | [HCL compile error](/reference/hcl/diagnostics) (`E0xxx`–`E4xxx`) |
-| 2 | `EXIT_POLICY_OR_RISK_BLOCK` | Blocked by policy (`E5xxx`), a hazard, a routing or lowering error, or the approval digest |
-| 3 | `EXIT_SIMULATION_REVERT` | Simulation reverted or a post-condition failed |
-| 4 | `EXIT_USER_ABORTED` | Operator declined at the safety screen or an async boundary |
-| 5 | `EXIT_RPC_OR_INDEX_ERROR` | eRPC unreachable, archive block unavailable, banned vendor, or pool index error |
-| 6 | `EXIT_EXECUTION_PARTIAL` | Cross-chain run paused at an async boundary (resumable via `hpm status`) |
-| 7 | `EXIT_USAGE_ERROR` | Invalid CLI flags, missing file/config, or malformed address/hex/timestamp argument |
+| :--- | :--- | :--- |
+| `0` | `EXIT_OK` | Command completed cleanly |
+| `1` | `EXIT_COMPILE_ERROR` | [HCL compile error](/reference/hcl/diagnostics) (`E0xxx`–`E4xxx`) |
+| `2` | `EXIT_POLICY_OR_RISK_BLOCK` | Blocked by policy (`E5xxx`), a hazard, a routing or lowering error, or the approval digest |
+| `3` | `EXIT_SIMULATION_REVERT` | Simulation reverted or a post-condition failed |
+| `4` | `EXIT_USER_ABORTED` | Operator declined at the safety screen or an async boundary |
+| `5` | `EXIT_RPC_OR_INDEX_ERROR` | eRPC unreachable, archive block unavailable, banned vendor, or pool index error |
+| `6` | `EXIT_EXECUTION_PARTIAL` | Cross-chain run paused at an async boundary (resumable via `hpm status`) |
+| `7` | `EXIT_USAGE_ERROR` | Invalid CLI flags, missing file/config, or malformed address/hex/timestamp argument |
 
 Under `--non-interactive` or without a TTY, a missing `--approve-digest` exits with code 2. A digest that does not match the fresh simulation also exits with code 2.
 

@@ -1,0 +1,195 @@
+name: Base Upgrade Watch
+
+# Design §5.9, "Upgrades the pin does not know": `BaseSpecId::from_timestamp` cannot return an
+# upgrade that the pinned base/base commit leaves unscheduled. That is how Denim went unnoticed at
+# 5034ef8: every later block was simulated under Cobalt rules. Once a day this job compares Base
+# mainnet's upgrade schedule (`const MAINNET` in base-common-chains) at the pinned commit with the
+# schedule in the latest base/base release, and opens an issue when they differ. The pinned commit
+# is BASE_NODE_COMMIT in scripts/base-anvil/install.sh, which `xtask check-base-rev` holds equal to
+# the Cargo.toml pins; the job also checks that the base-anvil build install.sh pins
+# (SOURCE_COMMIT) really resolves base/base to that commit. It reads public GitHub data and never
+# changes the repository. Every rule it applies is `xtask base-watch` (xtask/src/base_watch.rs,
+# with unit tests): the shell only fetches files, so an expression the watch cannot evaluate fails
+# the job instead of passing as "no drift".
+
+on:
+  schedule:
+    - cron: "41 5 * * *"   # daily at 05:41 UTC (owner decision O5): Base has scheduled upgrades with 7 days' notice
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "base/base release tag to compare with (empty: the latest release)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: base-upgrade-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: Pinned vs. Released Base Mainnet Upgrade Schedule
+    runs-on: ubuntu-latest
+    # A cold build of xtask (it links the workspace crates) takes most of this.
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: base/base
+      SCHEDULE_PATH: crates/common/chains/src/config.rs
+      LADDER_PATH: crates/common/chains/src/upgrade.rs
+      RELEASE: ${{ inputs.release }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build xtask
+        run: cargo build --locked -p xtask
+
+      - name: Read the pins from scripts/base-anvil/install.sh
+        id: pins
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # BASE_NODE_COMMIT and SOURCE_COMMIT, read with check-base-rev's parser (Bash's word
+          # rule); a missing, repeated or malformed pin fails here.
+          if ! pins=$(cargo run -q --locked -p xtask -- base-watch pins); then
+            echo "::error title=Unreadable pins::scripts/base-anvil/install.sh must assign BASE_NODE_COMMIT and SOURCE_COMMIT exactly once each, to a full commit id."
+            exit 1
+          fi
+          printf '%s\n' "$pins" >> "$GITHUB_OUTPUT"
+
+      - name: Compare the schedules and open an issue on drift
+        shell: bash
+        env:
+          PINNED: ${{ steps.pins.outputs.base_node_commit }}
+        run: |
+          set -euo pipefail
+
+          release=${RELEASE:-}
+          if [ -z "$release" ]; then
+            release=$(gh api "repos/${UPSTREAM}/releases/latest" --jq .tag_name)
+          fi
+          if [ -z "$release" ] || ! gh api "repos/${UPSTREAM}/commits/${release}" --jq .sha > /dev/null; then
+            echo "::error title=No base/base release::could not resolve '${release}' in ${UPSTREAM}."
+            exit 1
+          fi
+
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+
+          # fetch <path> <ref> <file>: <path> at <ref>, or a failed run. A failed fetch (rate limit,
+          # outage) is never read as a missing schedule, so it cannot open a drift issue.
+          fetch() {
+            if ! gh api -H 'Accept: application/vnd.github.raw' "repos/${UPSTREAM}/contents/$1?ref=$2" > "$3"; then
+              echo "::error title=GitHub API failure::could not fetch $1 from ${UPSTREAM} at $2."
+              exit 1
+            fi
+          }
+
+          fetch "$SCHEDULE_PATH" "$PINNED" "$work/pinned.rs"
+          fetch "$SCHEDULE_PATH" "$release" "$work/released.rs"
+          fetch "$LADDER_PATH" "$PINNED" "$work/pinned-upgrade.rs"
+          fetch "$LADDER_PATH" "$release" "$work/released-upgrade.rs"
+
+          # `same`, or `drift` and one line per changed item: every MAINNET field (schedule
+          # fields resolved to their values, constants followed) and the functions that map them
+          # onto the upgrade ladder. A schedule either side cannot evaluate fails the job.
+          if ! result=$(cargo run -q --locked -p xtask -- base-watch schedule "$work/pinned.rs" "$work/released.rs" "$work/pinned-upgrade.rs" "$work/released-upgrade.rs"); then
+            echo "::error title=Base schedule not evaluable::xtask base-watch could not resolve Base mainnet's schedule in ${SCHEDULE_PATH} and ${LADDER_PATH} at ${PINNED} or ${release}; see the log and update xtask/src/base_watch.rs."
+            exit 1
+          fi
+          verdict=$(head -n 1 <<< "$result")
+          if [ "$verdict" = "same" ]; then
+            echo "::notice title=No Base upgrade drift::${UPSTREAM} ${release} schedules the same Base mainnet upgrades as the pinned ${PINNED}."
+            exit 0
+          fi
+          if [ "$verdict" != "drift" ]; then
+            echo "::error title=Unexpected base-watch output::${verdict}"
+            exit 1
+          fi
+
+          title="Base upgrade schedule drift: ${UPSTREAM} ${release} differs from the pinned ${PINNED:0:7}"
+          # Read every open title before matching: `grep -q` stops at the first match, and a
+          # writer still piping into it would die of SIGPIPE and open a duplicate.
+          open_titles=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 200 --json title --jq '.[].title')
+          if grep -Fxq -- "$title" <<< "$open_titles"; then
+            echo "::warning title=Base upgrade drift (issue already open)::${title}"
+            exit 0
+          fi
+
+          body="$work/body.md"
+          {
+            echo "The daily \`base-upgrade-watch\` found that Base mainnet's upgrade schedule or chain config (every \`MAINNET\` field, and the functions that map it onto the upgrade ladder) in \`${UPSTREAM}\` \`${release}\` differs from the one at the commit hpm pins: \`${PINNED}\` (\`BASE_NODE_COMMIT\` in \`scripts/base-anvil/install.sh\`)."
+            echo
+            echo "\`BaseSpecId::from_timestamp\` cannot return an upgrade that the pinned commit leaves unscheduled, so blocks after a new activation are simulated under the previous rules (design §5.9). To fix it: re-pin \`base-common-{evm,chains}\` in \`Cargo.toml\` and base-anvil together (\`cargo run --locked -p xtask -- check-base-rev\`), whitelist the new upgrade in \`crates/hpm-sim/src/chain_rules.rs\` once \`hpm-sim\` supports it, re-attest the L1 schedule there, then rerun the B20 parity fork proofs."
+            echo
+            echo "Resolved values (\`-\` pinned ${PINNED}, \`+\` ${UPSTREAM} ${release}):"
+            echo
+            echo '```diff'
+            tail -n +2 <<< "$result"
+            echo '```'
+            echo
+            echo "Sources: \`${SCHEDULE_PATH}\` (\`const MAINNET\`, \`ChainConfig::upgrade_config\`) and \`${LADDER_PATH}\` (\`BaseUpgradeExt\`). Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          } > "$body"
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$body"
+          echo "::warning title=Base upgrade drift::${title}"
+
+      - name: Check that the pinned base-anvil is built from the pinned base/base commit
+        if: ${{ !cancelled() && steps.pins.outcome == 'success' }}
+        shell: bash
+        env:
+          PINNED: ${{ steps.pins.outputs.base_node_commit }}
+          SOURCE_COMMIT: ${{ steps.pins.outputs.source_commit }}
+        run: |
+          set -euo pipefail
+
+          # install.sh's attestation proves the binary was built from base-anvil's SOURCE_COMMIT;
+          # which base/base commit that build compiles in is only stated by BASE_NODE_COMMIT. The
+          # build's own Cargo.lock, root Cargo.toml and Cargo config are the evidence: every
+          # package of the pinned base/base tree (named as in Cargo's checkout of
+          # BASE_NODE_COMMIT for this workspace), under any URL spelling, must be locked from
+          # base/base at that commit, and nothing may [patch], [replace] or `paths`-override it
+          # (xtask base-watch anvil-lock parses all of them as TOML).
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          # fetch <path> <file>: base-anvil's <path> at SOURCE_COMMIT, or a failed run.
+          fetch() {
+            if ! gh api -H 'Accept: application/vnd.github.raw' "repos/base/base-anvil/contents/$1?ref=${SOURCE_COMMIT}" > "$2"; then
+              echo "::error title=GitHub API failure::could not fetch $1 from base/base-anvil at ${SOURCE_COMMIT}."
+              exit 1
+            fi
+          }
+          fetch Cargo.lock "$work/Cargo.lock"
+          fetch Cargo.toml "$work/Cargo.toml"
+          # The Cargo config files, found by listing the trees (a missing file is not an API
+          # failure): the root tree's `.cargo` entry, then that directory's files.
+          if ! cargo_tree=$(gh api "repos/base/base-anvil/git/trees/${SOURCE_COMMIT}" --jq '.tree[] | select(.path == ".cargo" and .type == "tree") | .sha'); then
+            echo "::error title=GitHub API failure::could not list base/base-anvil at ${SOURCE_COMMIT}."
+            exit 1
+          fi
+          configs=()
+          if [ -n "$cargo_tree" ]; then
+            if ! config_names=$(gh api "repos/base/base-anvil/git/trees/${cargo_tree}" --jq '.tree[] | select(.type == "blob") | .path'); then
+              echo "::error title=GitHub API failure::could not list .cargo in base/base-anvil at ${SOURCE_COMMIT}."
+              exit 1
+            fi
+            while IFS= read -r name; do
+              case "$name" in
+                config|config.toml)
+                  fetch ".cargo/$name" "$work/cargo-$name"
+                  configs+=("$work/cargo-$name")
+                  ;;
+              esac
+            done <<< "$config_names"
+          fi
+          if ! provenance=$(cargo run -q --locked -p xtask -- base-watch anvil-lock "$work/Cargo.lock" "$PINNED" "$work/Cargo.toml" "${configs[@]}"); then
+            echo "::error title=base-anvil is not built from BASE_NODE_COMMIT::base/base-anvil ${SOURCE_COMMIT} does not take the pinned base/base tree from ${PINNED} alone (see the log); re-pin scripts/base-anvil/install.sh and Cargo.toml together."
+            exit 1
+          fi
+          echo "::notice title=base-anvil provenance::${provenance}"

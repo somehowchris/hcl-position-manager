@@ -3,7 +3,7 @@
 use alloy_primitives::U256;
 use hpm_domain::DiagCode;
 use hpm_kernel::KernelMathError;
-use hpm_pool_state::{PoolId, PoolStateError};
+use hpm_pool_state::{PoolId, PoolStateError, TokenId};
 use hpm_protocols::ProtocolError;
 
 /// Concrete error enum returned by `hpm-routing` solver stages (zero `anyhow`).
@@ -26,6 +26,68 @@ pub enum RoutingError {
         /// Required minimum output specified by [`crate::TokenDemand::min_amount_out`].
         min_required: U256,
     },
+
+    /// A trade's enforced floor share fell below a contributor's reference-price floor (`E6010`).
+    #[error(
+        "price deviation: enforced output {enforceable_out} < reference floor {reference_floor} for demand index {demand_index}"
+    )]
+    PriceDeviation {
+        /// Zero-based index of the [`crate::TokenDemand`] whose reference floor was missed.
+        demand_index: usize,
+        /// The contributor's share of the legs' enforced floor.
+        enforceable_out: U256,
+        /// The demand's reference-price floor ([`crate::TokenDemand::min_amount_out`]).
+        reference_floor: U256,
+    },
+
+    /// An exact-output target exceeds what the spend ceiling buys (`E6010`).
+    #[error("exact-output target {amount_out} unreachable: the spend ceiling buys {max_out}")]
+    CoverUnreachable {
+        /// Required output.
+        amount_out: U256,
+        /// Largest replayed output found at or below the spend ceiling.
+        max_out: U256,
+    },
+
+    /// A bounded split or reference-floor search left candidate allocations unverified.
+    #[error(
+        "exact-output search did not establish admissible cover for {amount_out}; largest output observed: {max_out}"
+    )]
+    CoverSearchIncomplete {
+        /// Required output.
+        amount_out: U256,
+        /// Largest output observed in the search.
+        max_out: U256,
+    },
+
+    /// A demand's input or output token is absent from the pinned snapshot (`E6010`).
+    #[error("demand index {demand_index} names a token absent from the pinned snapshot")]
+    TokenAbsent {
+        /// Zero-based index of the [`crate::TokenDemand`].
+        demand_index: usize,
+    },
+
+    /// Gas cannot be valued in a trade's output token: the token has no price hint and no active
+    /// pool with the native token, although the native token is priced (`E6010`).
+    #[error("no gas price for token {token_id:?}: no price hint and no active native pool")]
+    GasUnpriced {
+        /// Snapshot handle of the unpriced token.
+        token_id: TokenId,
+    },
+
+    /// Committing a routed trade's legs to the working snapshot diverged from their Stage-4
+    /// replay (`E6010`).
+    #[error("committing a leg through pool {pool_id:?} diverged from its Stage-4 replay")]
+    CommitDiverged {
+        /// Pool of the diverging leg.
+        pool_id: PoolId,
+    },
+
+    /// An internal invariant of the router failed: an exact-output probe and the Stage-4 replay
+    /// of the same shape and input disagreed, or a split allocation did not seat its whole
+    /// input. A router fault, never a property of the trade, so it fails the request (`E6010`).
+    #[error("routing invariant violated: {0}")]
+    InvariantViolated(&'static str),
 
     /// External quote provider (`1inch v6`) invoked without explicit CLI opt-in (`E4021`).
     #[error("external swap quote provider requires explicit --allow-external-quote opt-in (E4021)")]
@@ -162,6 +224,41 @@ impl RoutingError {
             other => Self::Infeasible(other.to_string()),
         }
     }
+
+    /// Whether this error condemns only the trade being routed, so that
+    /// [`crate::ConvexRouter::route_v2`] carries that trade over and routes the rest. Errors about
+    /// the request or the snapshot as a whole fail the request instead.
+    #[must_use]
+    pub const fn is_trade_local(&self) -> bool {
+        match self {
+            Self::Infeasible(_)
+            | Self::InsufficientOutput { .. }
+            | Self::PriceDeviation { .. }
+            | Self::CoverUnreachable { .. }
+            | Self::CoverSearchIncomplete { .. }
+            | Self::TokenAbsent { .. }
+            | Self::GasUnpriced { .. }
+            | Self::PoolState(_)
+            | Self::TickWindowExhausted { .. }
+            | Self::CurveNoConvergence { .. }
+            | Self::PendleMarketExpired { .. }
+            | Self::VaultCapOrPaused { .. }
+            | Self::DeniedHook { .. }
+            | Self::InsufficientLiquidity { .. }
+            | Self::KernelMath(_)
+            | Self::MathOverflow
+            | Self::ConicSolver(_) => true,
+            Self::ExternalQuoteDisabled
+            | Self::ExternalQuoteUnverified(_)
+            | Self::InvalidRequest(_)
+            | Self::SnapshotMismatch { .. }
+            | Self::InvalidSnapshot(_)
+            | Self::CommitDiverged { .. }
+            | Self::InvariantViolated(_)
+            | Self::NettingViolation(_) => false,
+        }
+    }
+
     /// Maps this routing error to its canonical `SPEC-01` / `SPEC-06` diagnostic code.
     #[must_use]
     pub const fn diag_code(&self) -> DiagCode {
@@ -173,6 +270,13 @@ impl RoutingError {
             }
             Self::Infeasible(_)
             | Self::InsufficientOutput { .. }
+            | Self::PriceDeviation { .. }
+            | Self::CoverUnreachable { .. }
+            | Self::CoverSearchIncomplete { .. }
+            | Self::TokenAbsent { .. }
+            | Self::GasUnpriced { .. }
+            | Self::CommitDiverged { .. }
+            | Self::InvariantViolated(_)
             | Self::InvalidSnapshot(_)
             | Self::PoolState(_)
             | Self::TickWindowExhausted { .. }

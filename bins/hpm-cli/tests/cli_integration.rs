@@ -10,6 +10,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alloy_primitives::{Address, B256, U256, address};
 use hpm_api::{ApiConfig, ApiState};
@@ -101,6 +103,69 @@ fn assert_exit(out: &Output, expected: i32, ctx: &str) -> TestResult {
         ));
     }
     Ok(())
+}
+
+/// Stable part of the `INV-CLI-07` refusal printed when `--approve-digest` is stale or wrong.
+const DIGEST_MISMATCH: &str = "does not match fresh SimulationCertificate.approval_digest";
+
+/// Safety screen gate verdict of an `execute --keystore` run that `FC-01` / `FC-10` will refuse.
+const KEYSTORE_REFUSED_VERDICT: &str = "Gate Verdict      : ⬣ BLOCKED — FC-01/FC-10";
+
+/// Safety screen text telling the operator how to approve the digest.
+const APPROVAL_INSTRUCTIONS: [&str; 4] = [
+    "READY",
+    "TIER-2 CAUTION",
+    "--approve-digest",
+    "interactively",
+];
+
+/// Checks the human safety screen (stdout) of a refused `execute --keystore` run: it must show the
+/// `FC-01` / `FC-10` refusal and no approval instructions, so it cannot tell the operator to
+/// approve a run that then exits 2.
+fn ensure_keystore_refusal_screen(out: &Output, ctx: &str) -> TestResult {
+    let screen = stdout_str(out);
+    ensure!(
+        screen.contains(KEYSTORE_REFUSED_VERDICT),
+        "{ctx}: expected the FC-01/FC-10 refusal on the safety screen:\n{screen}"
+    );
+    if let Some(found) = APPROVAL_INSTRUCTIONS.iter().find(|t| screen.contains(**t)) {
+        return Err(format!(
+            "{ctx}: refused keystore safety screen must not show approval instructions, found `{found}`:\n{screen}"
+        ));
+    }
+    Ok(())
+}
+
+fn unix_now_secs() -> TestResult<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|e| format!("system clock before UNIX epoch: {e}"))
+}
+
+/// Longest a test waits for the wall clock to pass a given UNIX second. A healthy clock gets there
+/// in at most one second; only a clock stepped backwards (NTP, VM migration) takes longer.
+const WALL_CLOCK_WAIT_BOUND: Duration = Duration::from_secs(10);
+
+/// Blocks until the wall clock reads a UNIX second strictly after `after_secs`, failing instead of
+/// stalling if that takes longer than [`WALL_CLOCK_WAIT_BOUND`] on the monotonic clock.
+///
+/// Offline-witness simulation stamps its header with the current UNIX second, and the
+/// `approval_digest` binds `expires_at = header.timestamp + 600`. Two simulations therefore yield
+/// the same digest only when they read the clock in the same second.
+fn wait_until_unix_secs_after(after_secs: u64) -> TestResult {
+    let deadline = Instant::now() + WALL_CLOCK_WAIT_BOUND;
+    loop {
+        let now = unix_now_secs()?;
+        if now > after_secs {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "wall clock still reads UNIX second {now} (waiting to pass {after_secs}) after {WALL_CLOCK_WAIT_BOUND:?} of monotonic time; was the system clock stepped backwards?"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -439,91 +504,117 @@ fn cli_init_check_plan_simulate_diff_and_execute_lifecycle() -> TestResult {
     )?;
 
     // 6e. Matching --approve-digest + --unsigned-out -> exit 0 & valid UnsignedEip1559Envelope JSON!
-    // Re-read simulate digest immediately beforehand so offline timestamp matches within same second
-    // (or pass the exact digest from the same second). Actually offline header uses current unix
-    // seconds, so if wall clock ticks a second between `simulate` and `execute`, the header
-    // timestamp changes and `approval_digest` changes! Instead, test `--unsigned-out` by retrying
-    // once if the clock ticked across a 1-second boundary between `simulate` and `execute`.
-    let mut exported_ok = false;
-    for _attempt in 0..3 {
-        let fresh_sim = run_hpm(
-            &[
-                "--config",
-                &config_str,
-                "--data-dir",
-                &data_str,
-                "simulate",
-                &strategy_str,
-                "--json",
-            ],
-            &project_dir,
-        )?;
-        assert_exit(&fresh_sim, 0, "fresh simulate for execute")?;
-        let fresh_val = parse_stdout_json(&fresh_sim)?;
-        let fresh_digest = fresh_val
-            .get("approval_digest")
-            .and_then(Value::as_str)
-            .ok_or_else(|| String::from("missing fresh approval_digest"))?;
-        let exec_ok = run_hpm(
-            &[
-                "--config",
-                &config_str,
-                "--data-dir",
-                &data_str,
-                "--non-interactive",
-                "execute",
-                &strategy_str,
-                "--unsigned-out",
-                &unsigned_out_str,
-                "--approve-digest",
-                fresh_digest,
-                "--json",
-            ],
-            &project_dir,
-        )?;
-        if exec_ok.status.code() == Some(0) {
-            let exec_val = parse_stdout_json(&exec_ok)?;
-            ensure_eq!(
-                exec_val.get("mode").and_then(Value::as_str),
-                Some("unsigned_export")
-            );
-            ensure_eq!(
-                exec_val.get("simulation_mode").and_then(Value::as_str),
-                Some("offline_witness")
-            );
-            ensure_eq!(
-                exec_val.get("guard_status").and_then(Value::as_str),
-                Some("offline_witness_only")
-            );
-            ensure_eq!(
-                exec_val.get("approval_digest").and_then(Value::as_str),
-                Some(fresh_digest)
-            );
-            let exported_raw = fs::read_to_string(&unsigned_out_path)
-                .map_err(|e| format!("read unsigned-out: {e}"))?;
-            let exported_json: Value = serde_json::from_str(&exported_raw)
-                .map_err(|e| format!("parse unsigned-out JSON: {e}"))?;
-            ensure_eq!(
-                exported_json.get("simulation_mode").and_then(Value::as_str),
-                Some("offline_witness")
-            );
-            ensure_eq!(
-                exported_json.get("guard_status").and_then(Value::as_str),
-                Some("offline_witness_only")
-            );
-            let env_count = exported_json
-                .get("envelopes")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            ensure!(env_count >= 1, "expected >=1 unsigned EIP-1559 envelope");
-            exported_ok = true;
-            break;
-        }
-    }
-    ensure!(
-        exported_ok,
-        "expected execute --unsigned-out to succeed with matching approval_digest"
+    // Without `--rpc-url` the witness header is stamped with the current UNIX second and the
+    // `approval_digest` binds `expires_at = header.timestamp + 600`, so a digest from `simulate`
+    // matches the re-simulation inside `execute` only if both read the clock in the same second.
+    // Pin the header with a loopback RPC fixture instead: it serves one `latest` header for its
+    // whole lifetime and reports no deployed code, so both runs still fall back to the offline
+    // witness (blocked from `--keystore`) but share one header and therefore one digest. The pause
+    // puts `execute` in a later second than `simulate`, which is exactly the timing that made the
+    // clock-stamped variant of this step fail; with the fixture it must not matter.
+    let rpc = FixedHeaderRpc::start()?;
+    let fresh_sim = run_hpm(
+        &[
+            "--config",
+            &config_str,
+            "--data-dir",
+            &data_str,
+            "simulate",
+            &strategy_str,
+            "--rpc-url",
+            &rpc.url,
+            "--json",
+        ],
+        &project_dir,
+    )?;
+    assert_exit(&fresh_sim, 0, "fresh simulate against fixed-header RPC")?;
+    let fresh_val = parse_stdout_json(&fresh_sim)?;
+    ensure_eq!(
+        fresh_val.get("certified").and_then(Value::as_bool),
+        Some(true),
+        "expected certification against the fixed-header RPC fixture"
     );
+    ensure_eq!(
+        fresh_val.get("simulation_mode").and_then(Value::as_str),
+        Some("offline_witness")
+    );
+    ensure_eq!(
+        fresh_val
+            .pointer("/report/block_ref/timestamp")
+            .and_then(Value::as_u64),
+        Some(rpc.header_timestamp),
+        "simulate must pin the fixture header, not the wall clock"
+    );
+    let fresh_digest = fresh_val
+        .get("approval_digest")
+        .and_then(Value::as_str)
+        .ok_or_else(|| String::from("missing fresh approval_digest"))?;
+    thread::sleep(Duration::from_millis(1_050));
+    let exec_ok = run_hpm(
+        &[
+            "--config",
+            &config_str,
+            "--data-dir",
+            &data_str,
+            "--non-interactive",
+            "execute",
+            &strategy_str,
+            "--rpc-url",
+            &rpc.url,
+            "--unsigned-out",
+            &unsigned_out_str,
+            "--approve-digest",
+            fresh_digest,
+            "--json",
+        ],
+        &project_dir,
+    )?;
+    assert_exit(
+        &exec_ok,
+        0,
+        "execute --unsigned-out with the simulate digest over a second boundary",
+    )?;
+    let exec_val = parse_stdout_json(&exec_ok)?;
+    ensure_eq!(
+        exec_val.get("mode").and_then(Value::as_str),
+        Some("unsigned_export")
+    );
+    ensure_eq!(
+        exec_val.get("simulation_mode").and_then(Value::as_str),
+        Some("offline_witness")
+    );
+    ensure_eq!(
+        exec_val.get("guard_status").and_then(Value::as_str),
+        Some("offline_witness_only")
+    );
+    ensure_eq!(
+        exec_val.get("approval_digest").and_then(Value::as_str),
+        Some(fresh_digest)
+    );
+    let exported_raw =
+        fs::read_to_string(&unsigned_out_path).map_err(|e| format!("read unsigned-out: {e}"))?;
+    let exported_json: Value =
+        serde_json::from_str(&exported_raw).map_err(|e| format!("parse unsigned-out JSON: {e}"))?;
+    ensure_eq!(
+        exported_json.get("simulation_mode").and_then(Value::as_str),
+        Some("offline_witness")
+    );
+    ensure_eq!(
+        exported_json.get("guard_status").and_then(Value::as_str),
+        Some("offline_witness_only")
+    );
+    ensure_eq!(
+        exported_json
+            .pointer("/certificate/expires_at_unix_secs")
+            .and_then(Value::as_u64),
+        Some(rpc.header_timestamp.saturating_add(600)),
+        "exported certificate must expire 600 s after the fixture header"
+    );
+    let env_count = exported_json
+        .get("envelopes")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    ensure!(env_count >= 1, "expected >=1 unsigned EIP-1559 envelope");
 
     Ok(())
 }
@@ -718,13 +809,86 @@ fn cli_tty_passphrase_non_interactive_fails_closed_and_reader_strips_crlf() -> T
     Ok(())
 }
 
+/// What the mock RPC answers for `eth_getCode`, at every address.
+#[derive(Clone, Copy, Debug)]
+enum MockRpcCode {
+    /// A non-empty stub (`0x6000`): every address looks deployed, but no code matches a canonical
+    /// codehash.
+    Stub,
+    /// No code anywhere (`0x`): `simulate`/`execute` fall back to the bundled offline-witness
+    /// Multicall3, WETH9 and guard bytecode while keeping the RPC's header.
+    Empty,
+}
+
+impl MockRpcCode {
+    const fn hex(self) -> &'static str {
+        match self {
+            Self::Stub => "0x6000",
+            Self::Empty => "0x",
+        }
+    }
+}
+
+/// Loopback JSON-RPC fixture for `simulate`/`execute --rpc-url` that serves ONE `latest` header for
+/// its whole lifetime, stamped with the wall-clock second at [`FixedHeaderRpc::start`] (so the
+/// certificate is fresh for 600 s), and reports no deployed code ([`MockRpcCode::Empty`]). The CLI
+/// then simulates on the bundled offline witness (`simulation_mode = offline_witness`) but takes the
+/// header, and so the `approval_digest`, from the fixture: every run against one fixture yields the
+/// same digest, whatever the wall clock reads in between.
+struct FixedHeaderRpc {
+    url: String,
+    header_timestamp: u64,
+    shutdown: Option<oneshot::Sender<()>>,
+    /// Dropped after [`Drop::drop`] has told the server to stop.
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl FixedHeaderRpc {
+    /// Block number of the served header (the mock serves `latest` as its head block).
+    const HEAD_BLOCK: u64 = 100_000;
+
+    /// Starts the fixture on its own single-worker runtime, so a synchronous test can keep calling
+    /// the blocking [`run_hpm`] while the server answers.
+    fn start() -> TestResult<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|e| format!("build fixed-header RPC runtime: {e}"))?;
+        let header_timestamp = unix_now_secs()?;
+        // The mock stamps block `n` with `base_timestamp + 2 * n`.
+        let base_timestamp = header_timestamp.saturating_sub(Self::HEAD_BLOCK.saturating_mul(2));
+        let (port, shutdown) = runtime.block_on(spawn_mock_rpc_server(
+            base_timestamp,
+            Self::HEAD_BLOCK,
+            address!("0x1111111111111111111111111111111111111111"),
+            MockRpcCode::Empty,
+        ))?;
+        Ok(Self {
+            url: format!("http://127.0.0.1:{port}"),
+            header_timestamp,
+            shutdown: Some(shutdown),
+            _runtime: runtime,
+        })
+    }
+}
+
+impl Drop for FixedHeaderRpc {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+    }
+}
+
 /// Spawns a deterministic mock loopback Ethereum JSON-RPC server answering `eth_getBlockByNumber`,
 /// `eth_getBlockByHash`, `eth_getBalance`, `eth_call`, `eth_getLogs`, and `eth_getCode` for
-/// testing `hpm analyze` end-to-end with zero external network traffic.
+/// testing `hpm analyze`, `simulate` and `execute` end-to-end with zero external network traffic.
 async fn spawn_mock_rpc_server(
     base_timestamp: u64,
     head_block: u64,
     synthetic_wallet: Address,
+    code: MockRpcCode,
 ) -> TestResult<(u16, oneshot::Sender<()>)> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -744,23 +908,15 @@ async fn spawn_mock_rpc_server(
                         break;
                     };
                     tokio::spawn(async move {
-                        let mut buf = vec![0u8; 64 * 1024];
-                        let Ok(n) = stream.read(&mut buf).await else {
+                        let Some(body) = read_http_request_body(&mut stream).await else {
                             return;
                         };
-                        let Some(raw) = buf.get(..n) else {
-                            return;
-                        };
-                        let body = raw
-                            .windows(4)
-                            .position(|w| w == b"\r\n\r\n")
-                            .and_then(|pos| raw.get(pos.saturating_add(4)..))
-                            .unwrap_or(&[]);
                         let resp_body = handle_mock_rpc_payload(
-                            body,
+                            &body,
                             base_timestamp,
                             head_block,
                             synthetic_wallet,
+                            code,
                         );
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
@@ -776,11 +932,48 @@ async fn spawn_mock_rpc_server(
     Ok((port, tx))
 }
 
+/// Reads one HTTP/1.1 request and returns its body. A single `read` may return only part of a
+/// request on a loaded host, so this keeps reading until the headers have ended and
+/// `Content-Length` body bytes have arrived (without `Content-Length`, the bytes after the headers
+/// in hand are the body).
+async fn read_http_request_body(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+    const MAX_REQUEST_BYTES: usize = 1 << 20;
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let body_start = header_end.saturating_add(4);
+            let headers = String::from_utf8_lossy(buf.get(..header_end)?);
+            let content_length = headers
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok());
+            let Some(len) = content_length else {
+                return buf.get(body_start..).map(<[u8]>::to_vec);
+            };
+            let body_end = body_start.saturating_add(len);
+            if buf.len() >= body_end {
+                return buf.get(body_start..body_end).map(<[u8]>::to_vec);
+            }
+        }
+        if buf.len() > MAX_REQUEST_BYTES {
+            return None;
+        }
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(chunk.get(..n)?);
+    }
+}
+
 fn handle_mock_rpc_payload(
     body: &[u8],
     base_timestamp: u64,
     head_block: u64,
     synthetic_wallet: Address,
+    code: MockRpcCode,
 ) -> String {
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
         return String::from(
@@ -790,11 +983,13 @@ fn handle_mock_rpc_payload(
     if let Some(arr) = val.as_array() {
         let items: Vec<Value> = arr
             .iter()
-            .map(|req| build_mock_rpc_response(req, base_timestamp, head_block, synthetic_wallet))
+            .map(|req| {
+                build_mock_rpc_response(req, base_timestamp, head_block, synthetic_wallet, code)
+            })
             .collect();
         return serde_json::to_string(&items).unwrap_or_else(|_| String::from("[]"));
     }
-    let single = build_mock_rpc_response(&val, base_timestamp, head_block, synthetic_wallet);
+    let single = build_mock_rpc_response(&val, base_timestamp, head_block, synthetic_wallet, code);
     serde_json::to_string(&single).unwrap_or_else(|_| String::from("{}"))
 }
 
@@ -803,6 +998,7 @@ fn build_mock_rpc_response(
     base_timestamp: u64,
     head_block: u64,
     synthetic_wallet: Address,
+    code: MockRpcCode,
 ) -> Value {
     let id = req
         .get("id")
@@ -861,7 +1057,7 @@ fn build_mock_rpc_response(
             Value::String(String::from("0x22b1c8c1227a0000"))
         }
         "eth_getTransactionCount" => Value::String(String::from("0x0")),
-        "eth_getCode" => Value::String(String::from("0x6000")),
+        "eth_getCode" => Value::String(String::from(code.hex())),
         "eth_getLogs" => {
             // Return one synthetic ERC-20 Transfer into `synthetic_wallet` at `head_block - 10`
             let log_block = head_block.saturating_sub(10);
@@ -966,7 +1162,8 @@ async fn cli_analyze_against_mock_loopback_rpc_exports_csv_and_json() -> TestRes
     let synthetic_wallet = address!("0x1111111111111111111111111111111111111111");
     let base_ts: u64 = 1_760_000_000;
     let head_block: u64 = 100_000;
-    let (port, shutdown) = spawn_mock_rpc_server(base_ts, head_block, synthetic_wallet).await?;
+    let (port, shutdown) =
+        spawn_mock_rpc_server(base_ts, head_block, synthetic_wallet, MockRpcCode::Stub).await?;
 
     // Block 10_000 -> ts = base_ts + 20_000; Block 99_900 -> ts = base_ts + 199_800 (~2 days)
     let from_ts = base_ts.saturating_add(20_000).to_string();
@@ -1309,61 +1506,59 @@ fn cli_audit_418_offline_provenance_keystore_block_calls_and_backend() -> TestRe
     );
 
     // 2. Blocker 1: `execute --keystore` MUST fail closed (exit 2, FC-01/FC-10) on offline witness
-    //    even when given the exact matching `--approve-digest`!
+    //    even when given the matching `--approve-digest`! The provenance gate runs before the
+    //    digest check, so this holds even if the clock ticks between `simulate` and `execute`
+    //    (see `cli_execute_keystore_offline_witness_refusal_precedes_stale_approval_digest`).
     let dummy_ks = tmp.path().join("dummy-keystore.json");
     fs::write(&dummy_ks, "{}").map_err(|e| format!("write dummy keystore: {e}"))?;
     let dummy_ks_str = dummy_ks.to_string_lossy().into_owned();
-    let mut blocked_offline_keystore = false;
-    for _attempt in 0..3 {
-        let fresh_sim = run_hpm(
-            &[
-                "--config",
-                &config_str,
-                "--data-dir",
-                &data_str,
-                "simulate",
-                &strategy_str,
-                "--json",
-            ],
-            &project_dir,
-        )?;
-        assert_exit(&fresh_sim, 0, "fresh simulate before keystore block test")?;
-        let fresh_val = parse_stdout_json(&fresh_sim)?;
-        let fresh_digest = fresh_val
-            .get("approval_digest")
-            .and_then(Value::as_str)
-            .ok_or_else(|| String::from("missing approval_digest"))?;
-        let exec_ks = run_hpm(
-            &[
-                "--config",
-                &config_str,
-                "--data-dir",
-                &data_str,
-                "--non-interactive",
-                "execute",
-                &strategy_str,
-                "--keystore",
-                &dummy_ks_str,
-                "--approve-digest",
-                fresh_digest,
-            ],
-            &project_dir,
-        )?;
-        assert_exit(
-            &exec_ks,
-            2,
-            "FC-01/FC-10 block --keystore on offline witness",
-        )?;
-        let err_txt = stderr_str(&exec_ks);
-        if err_txt.contains("FC-01/FC-10") && err_txt.contains("offline-witness") {
-            blocked_offline_keystore = true;
-            break;
-        }
-    }
+    let fresh_sim = run_hpm(
+        &[
+            "--config",
+            &config_str,
+            "--data-dir",
+            &data_str,
+            "simulate",
+            &strategy_str,
+            "--json",
+        ],
+        &project_dir,
+    )?;
+    assert_exit(&fresh_sim, 0, "fresh simulate before keystore block test")?;
+    let fresh_val = parse_stdout_json(&fresh_sim)?;
+    let fresh_digest = fresh_val
+        .get("approval_digest")
+        .and_then(Value::as_str)
+        .ok_or_else(|| String::from("missing approval_digest"))?;
+    let exec_ks = run_hpm(
+        &[
+            "--config",
+            &config_str,
+            "--data-dir",
+            &data_str,
+            "--non-interactive",
+            "execute",
+            &strategy_str,
+            "--keystore",
+            &dummy_ks_str,
+            "--approve-digest",
+            fresh_digest,
+        ],
+        &project_dir,
+    )?;
+    assert_exit(
+        &exec_ks,
+        2,
+        "FC-01/FC-10 block --keystore on offline witness",
+    )?;
+    let err_txt = stderr_str(&exec_ks);
     ensure!(
-        blocked_offline_keystore,
-        "expected FC-01/FC-10 offline-witness rejection on execute --keystore"
+        err_txt.contains("FC-01/FC-10")
+            && err_txt.contains("offline-witness")
+            && !err_txt.contains("INV-CLI-07"),
+        "expected FC-01/FC-10 offline-witness rejection on execute --keystore:\n{err_txt}"
     );
+    ensure_keystore_refusal_screen(&exec_ks, "execute --keystore on offline witness")?;
 
     // 3. Major 3: explicit `--backend weiroll` fails with exit 7 instead of silently using Multicall3;
     //    `--backend multicall3` succeeds.
@@ -1474,6 +1669,149 @@ fn cli_audit_418_offline_provenance_keystore_block_calls_and_backend() -> TestRe
     Ok(())
 }
 
+/// Regression for the offline `execute --keystore` CI flake: `simulate` and the re-simulation
+/// inside `execute` read the wall clock in different seconds, so the offline `approval_digest`
+/// differed and the time-dependent `INV-CLI-07` digest check fired before the `FC-01/FC-10`
+/// offline-witness refusal. This forces that second boundary deterministically and requires the
+/// provenance refusal to win over a stale, a wrong, and a missing digest, while `--unsigned-out`
+/// with the same stale digest still fails `INV-CLI-07`.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end gate-order regression: init -> simulate -> forced second boundary -> INV-CLI-07 control -> three FC-01/FC-10 keystore variants"
+)]
+fn cli_execute_keystore_offline_witness_refusal_precedes_stale_approval_digest() -> TestResult {
+    let tmp = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
+    let project_dir = tmp.path().join("stale-ws");
+    let data_dir = tmp.path().join("stale-data");
+    let project_str = project_dir.to_string_lossy().into_owned();
+    let data_str = data_dir.to_string_lossy().into_owned();
+
+    let init_out = run_hpm(
+        &[
+            "--data-dir",
+            &data_str,
+            "init",
+            &project_str,
+            "--chain",
+            "base",
+            "--json",
+        ],
+        tmp.path(),
+    )?;
+    assert_exit(&init_out, 0, "init stale-digest workspace")?;
+    let strategy_str = project_dir
+        .join("strategies/main.hcl")
+        .to_string_lossy()
+        .into_owned();
+    let config_str = project_dir.join("hpm.toml").to_string_lossy().into_owned();
+    let base_args = [
+        "--config",
+        config_str.as_str(),
+        "--data-dir",
+        data_str.as_str(),
+        "--non-interactive",
+    ];
+
+    let sim = run_hpm(
+        &[
+            &base_args[..4],
+            &["simulate", strategy_str.as_str(), "--json"],
+        ]
+        .concat(),
+        &project_dir,
+    )?;
+    assert_exit(&sim, 0, "simulate for stale digest")?;
+    let sim_val = parse_stdout_json(&sim)?;
+    ensure_eq!(
+        sim_val.get("simulation_mode").and_then(Value::as_str),
+        Some("offline_witness")
+    );
+    let stale_digest = sim_val
+        .get("approval_digest")
+        .and_then(Value::as_str)
+        .ok_or_else(|| String::from("missing approval_digest"))?
+        .to_owned();
+    let stamped_secs = sim_val
+        .pointer("/report/block_ref/timestamp")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| String::from("missing report.block_ref.timestamp"))?;
+
+    // Force the previously racing condition: every `execute` below re-simulates in a later second
+    // than the one `simulate` stamped into its header (bounded by a monotonic deadline).
+    wait_until_unix_secs_after(stamped_secs)?;
+
+    // Control: the digest really is stale, and `INV-CLI-07` still rejects it for `--unsigned-out`.
+    let unsigned_out_path = tmp.path().join("stale-unsigned.json");
+    let unsigned_out_str = unsigned_out_path.to_string_lossy().into_owned();
+    let stale_unsigned = run_hpm(
+        &[
+            &base_args[..],
+            &[
+                "execute",
+                strategy_str.as_str(),
+                "--unsigned-out",
+                unsigned_out_str.as_str(),
+                "--approve-digest",
+                stale_digest.as_str(),
+            ],
+        ]
+        .concat(),
+        &project_dir,
+    )?;
+    assert_exit(&stale_unsigned, 2, "INV-CLI-07 reject stale digest")?;
+    let unsigned_err = stderr_str(&stale_unsigned);
+    ensure!(
+        unsigned_err.contains("INV-CLI-07") && unsigned_err.contains(DIGEST_MISMATCH),
+        "expected INV-CLI-07 stale-digest mismatch on --unsigned-out:\n{unsigned_err}"
+    );
+    ensure!(
+        !unsigned_out_path.exists(),
+        "unsigned bundle must not be written for a stale approval_digest"
+    );
+    ensure!(
+        stdout_str(&stale_unsigned).contains("READY — pass `--approve-digest"),
+        "the --unsigned-out safety screen keeps its approval instructions:\n{}",
+        stdout_str(&stale_unsigned)
+    );
+
+    // Subject: `--keystore` on an offline witness is refused for provenance, whatever the digest.
+    let dummy_ks = tmp.path().join("dummy-keystore.json");
+    fs::write(&dummy_ks, "{}").map_err(|e| format!("write dummy keystore: {e}"))?;
+    let dummy_ks_str = dummy_ks.to_string_lossy().into_owned();
+    let zero_digest = format!("0x{}", "0".repeat(64));
+    for (label, digest) in [
+        ("stale", Some(stale_digest.as_str())),
+        ("zero", Some(zero_digest.as_str())),
+        ("missing", None),
+    ] {
+        let mut args = [
+            &base_args[..],
+            &[
+                "execute",
+                strategy_str.as_str(),
+                "--keystore",
+                dummy_ks_str.as_str(),
+            ],
+        ]
+        .concat();
+        if let Some(d) = digest {
+            args.extend(["--approve-digest", d]);
+        }
+        let out = run_hpm(&args, &project_dir)?;
+        assert_exit(&out, 2, &format!("FC-01/FC-10 keystore ({label} digest)"))?;
+        let err_txt = stderr_str(&out);
+        ensure!(
+            err_txt.contains("FC-01/FC-10")
+                && err_txt.contains("offline-witness")
+                && !err_txt.contains("INV-CLI-07"),
+            "expected FC-01/FC-10 offline-witness refusal ahead of INV-CLI-07 for a {label} digest:\n{err_txt}"
+        );
+        ensure_keystore_refusal_screen(&out, &format!("keystore ({label} digest)"))?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn cli_audit_418_explicit_guard_address_mismatch_fails_closed_against_rpc() -> TestResult {
     let tmp = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
@@ -1483,7 +1821,8 @@ async fn cli_audit_418_explicit_guard_address_mismatch_fails_closed_against_rpc(
     let data_str = data_dir.to_string_lossy().into_owned();
 
     let synthetic_wallet = address!("0x1111111111111111111111111111111111111111");
-    let (port, shutdown) = spawn_mock_rpc_server(1_760_000_000, 100_000, synthetic_wallet).await?;
+    let (port, shutdown) =
+        spawn_mock_rpc_server(1_760_000_000, 100_000, synthetic_wallet, MockRpcCode::Stub).await?;
     let rpc_url = format!("http://127.0.0.1:{port}");
     let workdir = tmp.path().to_path_buf();
 

@@ -7,15 +7,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::{B256, U256, address};
+use alloy_primitives::{Address, B256, U256, address};
+use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
 use alloy_sol_types::SolCall;
 use bytes::Bytes;
 use hpm_domain::Chain;
 use hpm_rpc::multicall::{Result3, aggregate3Call};
 use hpm_rpc::{
     AdaptiveRangeCursor, ErpcClient, ErpcConfig, ErpcEndpointPolicy, LogScanRequest,
-    MulticallFailurePolicy, MulticallRequest, PathValidationMode, RpcError, SnapshotHeader,
-    decode_aggregate3_output, encode_aggregate3_call, partition_multicall_batches,
+    MulticallFailurePolicy, MulticallRequest, PathValidationMode, PinnedCallOutcome, RpcError,
+    SnapshotHeader, decode_aggregate3_output, encode_aggregate3_call, partition_multicall_batches,
     redact_url_for_debug, validate_erpc_url,
 };
 use serde_json::{Value, json};
@@ -202,6 +203,31 @@ fn has_eip1898_canonical_pin(params: &[Value]) -> bool {
             == Some(true)
 }
 
+fn mock_pinned_request(id: &Value, params: &[Value]) -> Value {
+    if let [tx, pin] = params
+        && has_eip1898_canonical_pin(params)
+        && pin["blockHash"] == json!(B256::repeat_byte(0x11))
+        && tx["from"] == json!(Address::repeat_byte(0x55))
+        && tx["to"] == json!(Address::repeat_byte(0x66))
+        && tx["input"] == "0x1234"
+    {
+        match tx["value"].as_str() {
+            Some("0x1") => json!({"jsonrpc": "2.0", "id": id, "result": "0x2a"}),
+            Some("0x2") => {
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": 3, "message": "custom error", "data": "0x12345678"}})
+            }
+            Some("0x3") => {
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32003, "message": "execution reverted"}})
+            }
+            _ => {
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "header not found"}})
+            }
+        }
+    } else {
+        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "incorrect call context"}})
+    }
+}
+
 fn build_mock_rpc_response(id: &Value, method: &str, params: &[Value]) -> Value {
     match method {
         "eth_getBlockByNumber" | "eth_getBlockByHash" => json!({
@@ -242,6 +268,9 @@ fn build_mock_rpc_response(id: &Value, method: &str, params: &[Value]) -> Value 
             } else {
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "missing EIP-1898 blockHash pin"}})
             }
+        }
+        "eth_call" if params.first().is_some_and(|tx| tx.get("from").is_some()) => {
+            mock_pinned_request(id, params)
         }
         "eth_call" => {
             let pin = params.get(1);
@@ -421,6 +450,52 @@ async fn mock_erpc_verifies_eip1898_pinning_archive_calls_and_adaptive_logs() {
         .await
         .unwrap_err();
     assert!(matches!(ts_err, RpcError::BlockNotFound { .. }));
+}
+
+#[tokio::test]
+async fn pinned_call_preserves_context_and_distinguishes_revert_from_rpc_error() {
+    let (url, _) = spawn_mock_erpc().await.unwrap();
+    let chain = Chain::EthereumMainnet;
+    let config = ErpcConfig::from_endpoints(
+        BTreeMap::from([(chain, url)]),
+        ErpcEndpointPolicy::LoopbackOrClusterInternal,
+        PathValidationMode::RequireErpcChainPath,
+    )
+    .unwrap();
+    let client = ErpcClient::new(config).unwrap();
+    let hash = B256::repeat_byte(0x11);
+    let request = |value| {
+        TransactionRequest::default()
+            .from(Address::repeat_byte(0x55))
+            .to(Address::repeat_byte(0x66))
+            .value(U256::from(value))
+            .input(TransactionInput::new(alloy_primitives::Bytes::from_static(
+                &[0x12, 0x34],
+            )))
+    };
+    for (value, expected) in [
+        (
+            1_u64,
+            PinnedCallOutcome::Success(Bytes::from_static(&[0x2a])),
+        ),
+        (
+            2,
+            PinnedCallOutcome::Reverted(Bytes::from_static(&[0x12, 0x34, 0x56, 0x78])),
+        ),
+        (3, PinnedCallOutcome::Reverted(Bytes::new())),
+    ] {
+        assert_eq!(
+            client
+                .eth_call_pinned_request(chain, hash, request(value))
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+    assert!(matches!(
+        client.eth_call_pinned_request(chain, hash, request(4)).await,
+        Err(RpcError::RpcCallFailed { method: "eth_call", detail, .. }) if detail.contains("header not found")
+    ));
 }
 
 #[tokio::test]

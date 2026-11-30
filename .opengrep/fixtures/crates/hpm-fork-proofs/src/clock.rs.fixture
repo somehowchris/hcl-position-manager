@@ -1,0 +1,38 @@
+// Fixture: ChainClock may issue exactly evm_increaseTime and evm_mine (ADR-003 C1, C4, C8).
+
+impl ChainClock<'_> {
+    async fn advance(&self, secs: u64) -> Result<(), ForkProofError> {
+        // ok: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-clock-rpc-only-in-chain-clock
+        self.rpc("evm_increaseTime", (secs,)).await?;
+        // ok: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-clock-rpc-only-in-chain-clock
+        self.rpc("evm_mine", ()).await?;
+        // ok: hpm-rust-no-vm-prank-or-impersonate
+        let body = r#"{"jsonrpc":"2.0","method":"evm_mine","params":[]}"#;
+        // ok: hpm-rust-no-vm-prank-or-impersonate
+        let body = "{\"method\":\"evm_increaseTime\"}";
+        Ok(())
+    }
+
+    async fn forbidden(&self) -> Result<(), ForkProofError> {
+        // The clock rule spares this file; the closed allowlist does not.
+        // ruleid: hpm-rust-no-vm-prank-or-impersonate
+        self.rpc("anvil_increaseTime", (60,)).await?;
+        // ruleid: hpm-rust-no-vm-prank-or-impersonate
+        self.rpc("evm_mine_detailed", ()).await?;
+        // ruleid: hpm-rust-no-vm-prank-or-impersonate
+        self.rpc("evm_setNextBlockTimestamp", (0,)).await?;
+        // ruleid: hpm-rust-no-vm-prank-or-impersonate
+        self.rpc("evm_increaseTimeBy", (60,)).await?;
+        // A rewind is banned everywhere, ChainClock included.
+        // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+        self.rpc("evm_revert", (1,)).await?;
+        // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+        self.rpc("anvil_reset", ()).await?;
+        // A method assembled from pieces still starts a literal with a banned prefix.
+        // ruleid: hpm-rust-no-vm-prank-or-impersonate
+        self.rpc(concat!("evm_", "revert"), (1,)).await?;
+        // ruleid: hpm-rust-no-vm-prank-or-impersonate
+        vm.warp(0);
+        Ok(())
+    }
+}

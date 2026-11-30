@@ -1,6 +1,7 @@
 ---
 title: Rust SDK
 description: Use the hpm Rust crates as a library to compile HCL, plan, route, simulate, sign externally, and embed the HTTP API.
+showAskAi: false
 ---
 
 import { RustdocLink } from '../../../src/components/RustdocLink'
@@ -15,7 +16,12 @@ Browse the <RustdocLink>Rustdoc API reference</RustdocLink> or the [crate refere
 
 The crates are not published to crates.io, so add them as Git dependencies. They need Rust 1.100 or newer.
 
-Under `[dependencies]`, add `hpm-hcl = { git = "https://github.com/somehowchris/hcl-position-manager" }` and any other crate you use the same way.
+Add each crate you use as a Git dependency:
+
+```toml
+[dependencies]
+hpm-hcl = { git = "https://github.com/somehowchris/hcl-position-manager" }
+```
 
 The compile and HTTP API examples load the registries from `contracts/` and `protocols/` under the `workspace_root` you pass. Point it at a checkout of this repo.
 
@@ -35,7 +41,11 @@ The crates use closed enums and static dispatch, with no public traits to implem
 
 Each example is compiled and tested in CI from `examples/rust/`.
 
-Run them with `cargo nextest run -p hpm-examples --locked`.
+Run them with:
+
+```bash
+cargo nextest run -p hpm-examples --locked
+```
 
 ### Compile a strategy
 

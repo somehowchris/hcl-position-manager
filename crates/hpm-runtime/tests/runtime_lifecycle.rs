@@ -724,9 +724,12 @@ deposit "wrap_deposit" {{
         gas_price_wei: 1_000_000_000,
         l1_base_fee_wei: None,
         exclude_protocols: ProtocolMask::NONE,
-        solve_budget_ms: 500,
+        budget: hpm_routing::SolveBudget::WallClock { ms: 500 },
         top_m_candidates: 2,
         filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
+        netting: hpm_routing::NettingMode::RouterCow,
+        allowed_pools: None,
+        path_families: hpm_routing::PathFamilies::Mixed,
     };
 
     let planned = runtime
@@ -1994,9 +1997,12 @@ fn simulate_and_compare_external_quote_binds_revm_evidence_and_rejects_inflated_
         gas_price_wei: 1_000_000_000,
         l1_base_fee_wei: None,
         exclude_protocols: ProtocolMask::NONE,
-        solve_budget_ms: 500,
+        budget: hpm_routing::SolveBudget::WallClock { ms: 500 },
         top_m_candidates: 2,
         filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
+        netting: hpm_routing::NettingMode::RouterCow,
+        allowed_pools: None,
+        path_families: hpm_routing::PathFamilies::Mixed,
     };
     let mut router = hpm_routing::ConvexRouter::new();
     let mut local_cand = router

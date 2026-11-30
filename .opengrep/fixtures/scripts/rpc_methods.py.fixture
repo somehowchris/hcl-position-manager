@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Fixture: Python evidence scripts are held to the same closed allowlist (ADR-003 C8)."""
+import json
+import urllib.request
+
+
+def rpc(urls, method, params):
+    # ok: hpm-scripts-closed-rpc-allowlist
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    return urllib.request.urlopen(urls[0], body)
+
+
+URLS = ["http://127.0.0.1:8545"]
+# ok: hpm-scripts-closed-rpc-allowlist, hpm-scripts-forward-only-clock
+rpc(URLS, "evm_increaseTime", [60])
+# ok: hpm-scripts-closed-rpc-allowlist, hpm-scripts-forward-only-clock
+rpc(URLS, "evm_mine", [])
+# ok: hpm-scripts-closed-rpc-allowlist
+rpc(URLS, "eth_getLogs", [{}])
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+rpc(URLS, "evm_revert", ["0x1"])
+rpc(
+    URLS,
+    # ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+    "anvil_reset",
+    [],
+)
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+METHOD = 'hardhat_impersonateAccount'
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-forward-only-clock
+rpc(URLS, "anvil_setNextBlockTimestamp", [0])
+# ruleid: hpm-scripts-closed-rpc-allowlist
+rpc(URLS, "evm_" + "snapshot", [])
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+rpc(URLS, "eth_call", []) if False else rpc(URLS, "anvil_dealERC20", [])
+# A comment line is read too: in a triple-quoted string it can close the string and run code.
+doc = """
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+#"""; w3.provider.make_request("evm_revert", [snap]); _rest = """
+"""
+# ruleid: hpm-scripts-closed-rpc-allowlist
+# Comments name only the allowed pair: evm_increaseTime, then evm_mine; never anvil_nodeInfo.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+rpc(URLS, "evm_revert", ["0x1"])  # nosemgrep
+# ruleid: hpm-scripts-no-hidden-rpc-method-text
+rpc(URLS, "evm\x5fsnapshot", [])
+# ruleid: hpm-scripts-no-hidden-rpc-method-text
+rpc(URLS, "evm" + "\N{LOW LINE}" + "revert", ["0x1"])
+# web3.py's test helpers wrap the snapshot, revert and clock methods without naming them.
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+snap = w3.testing.snapshot()
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+w3.testing.timeTravel(1_000)
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+rpc(URLS, "EVM_REVERT".lower(), ["0x1"])
+# ok: hpm-scripts-py-rpc-method-literal
+w3.provider.make_request("eth_chainId", [])
+# ruleid: hpm-scripts-py-rpc-method-literal
+w3.provider.make_request(METHOD, [])
+# ruleid: hpm-scripts-py-rpc-method-literal
+w3.provider.make_request(
+    method_name(), [])
+
+# The node's own argument vector; another program's --state is its own flag.
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+node = subprocess.Popen(["anvil", "--fork-url", rpc, "--state", dump])
+# ok: hpm-scripts-no-impersonation-or-state-cheats
+issues = subprocess.run(["gh", "issue", "list", "--search", "anvil", "--state", "open"], check=True)

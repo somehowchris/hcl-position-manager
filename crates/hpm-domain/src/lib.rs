@@ -14,9 +14,11 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+pub mod account;
 pub mod amount;
 pub mod canonical;
 pub mod chain;
+pub mod desired_ids;
 pub mod diag;
 pub mod dto;
 pub mod error;
@@ -25,9 +27,17 @@ pub mod policy;
 pub mod source;
 pub mod stage;
 
+pub use account::{
+    AccountCode, AccountError, AccountStack, Atomicity, EnvelopeKind, EoaAccount, EoaCode,
+    SafeAccount, SafePin, SafeVersion,
+};
 pub use amount::{BaseValue, Bps, Debt, Health, Quantity, Ratio, Shares, Sign, SignedBaseValue};
 pub use canonical::CanonicalWriter;
 pub use chain::{BlockRef, Chain, ChainId, UnixMs};
+pub use desired_ids::{
+    EarmarkKey, ExecutableId, IdError, IntentId, MAX_INSTANCE_KEY_LEN, PolicyId, ResourceAddress,
+    ResourceTypeRef, RunId,
+};
 pub use diag::{
     DiagCode, Diagnostic, DiagnosticEnvelope, DiagnosticLabel, FixApplicability, Remediation,
     Severity, TextEdit,
@@ -52,6 +62,7 @@ pub use ids::{
 pub use policy::{
     BorrowAuthority, HealthBand, MandateMode, MetamorphicPolicy, RawCalldataPolicy, RiskMandate,
 };
+pub use policy::{MandateError, MandateV2, MandateV2Parts, OutflowCap, RecipientDecl};
 pub use source::{FileId, LineCol, SourceFile, SourceSpan};
 pub use stage::{
     AfterReceipt, Availability, AvailabilityJoinError, AvailabilityProvenance, Const, EffectSet,

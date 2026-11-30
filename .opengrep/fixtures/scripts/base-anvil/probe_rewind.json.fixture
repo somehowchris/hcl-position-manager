@@ -1,0 +1,3 @@
+{"jsonrpc": "2.0", "id": 1,
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+ "method": "evm_revert", "params": ["0x1"]}

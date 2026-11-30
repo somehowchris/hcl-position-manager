@@ -34,7 +34,7 @@ use crate::num::{
 };
 use crate::replay::{PoolStateOverlay, quote_single_hop_readonly};
 use crate::subgraph::{CandidatePath, CandidateSubgraph, PathHop, RoutingScratchpad};
-use crate::types::{ConvexBackendUsed, SwapDirection};
+use crate::types::{ConvexBackendUsed, SolveBudget, SwapDirection};
 
 /// Weight quantization denominator (`1_000_000_000` = parts per billion) converting Stage-2
 /// continuous simplex fractions into exact integer split weights for Stage 4.
@@ -174,6 +174,9 @@ impl<'a> ArenaCscBuilder<'a> {
 /// variables in native token units (conditioned by a single per-token scale `S_t`), connected by
 /// exact per-token conservation `Psi_t = sum_i A_i * (Lambda_i - Delta_i)`.
 ///
+/// `budget` bounds the interior-point iterations; only [`SolveBudget::WallClock`] also gives the
+/// solver a time limit, so a [`SolveBudget::Iterations`] solve is reproducible.
+///
 /// # Errors
 ///
 /// Returns [`RoutingError::ConicSolver`] if the conic problem fails to construct or converge.
@@ -185,7 +188,7 @@ pub fn solve_clarabel_conic(
     snapshot: &PoolSnapshot,
     subgraph: &CandidateSubgraph,
     amount_in: U256,
-    solve_budget_ms: u64,
+    budget: SolveBudget,
     scratch: &mut RoutingScratchpad,
 ) -> Result<ContinuousSplitCandidate, RoutingError> {
     if subgraph.pools.is_empty() || subgraph.paths.is_empty() || amount_in.is_zero() {
@@ -277,7 +280,7 @@ pub fn solve_clarabel_conic(
         dst_local,
         psi_col_offset,
         total_vars,
-        solve_budget_ms,
+        budget,
         scratch,
     )?;
 
@@ -339,7 +342,7 @@ fn solve_conic_instance(
     dst_local: usize,
     psi_col_offset: usize,
     total_vars: usize,
-    solve_budget_ms: u64,
+    budget: SolveBudget,
     scratch: &mut RoutingScratchpad,
 ) -> Result<(Vec<f64>, u32, f64), RoutingError> {
     // Count rows and build cone list deterministically.
@@ -663,11 +666,10 @@ fn solve_conic_instance(
     }
     let a_mat = a_builder.finish();
 
-    let time_limit_secs = (u64_to_f64(solve_budget_ms.max(10)) / 1000.0).min(2.0);
     let settings = DefaultSettings {
         verbose: false,
-        max_iter: 120,
-        time_limit: time_limit_secs,
+        max_iter: budget.conic_iterations(),
+        time_limit: conic_time_limit_secs(budget),
         tol_gap_abs: 1e-8,
         tol_gap_rel: 1e-8,
         tol_feas: 1e-8,
@@ -696,6 +698,21 @@ fn solve_conic_instance(
         other => Err(RoutingError::ConicSolver(format!(
             "clarabel terminated with status {other:?}"
         ))),
+    }
+}
+
+/// Time limit handed to `clarabel`: none under [`SolveBudget::Iterations`] (the iteration cap
+/// alone bounds the solve), the wall-clock budget capped at two seconds otherwise.
+fn conic_time_limit_secs(budget: SolveBudget) -> f64 {
+    match budget {
+        SolveBudget::Iterations { .. } => f64::INFINITY,
+        SolveBudget::WallClock { ms } => {
+            let granted_ms = ms.clamp(
+                SolveBudget::MIN_WALL_CLOCK_MS,
+                SolveBudget::MAX_CONIC_WALL_CLOCK_MS,
+            );
+            u64_to_f64(granted_ms) / 1000.0
+        }
     }
 }
 
@@ -745,7 +762,8 @@ pub fn solve_fast_convex_split(
 /// Clean-room Dual Decomposition (Diamandis et al. 2023) using exact pool arbitrage oracles.
 ///
 /// Solves the concave dual `min_{nu >= 0} sum_i g_i(nu) - <nu, d>` on constant-product subgraphs,
-/// returning a primal candidate split cross-checkable against [`solve_clarabel_conic`].
+/// returning a primal candidate split cross-checkable against [`solve_clarabel_conic`]. The dual
+/// ascent runs at most `max_iterations` steps ([`SolveBudget::dual_iterations`]).
 ///
 /// # Errors
 ///
@@ -758,6 +776,7 @@ pub fn solve_dual_decomposition(
     snapshot: &PoolSnapshot,
     subgraph: &CandidateSubgraph,
     amount_in: U256,
+    max_iterations: u32,
 ) -> Result<ContinuousSplitCandidate, RoutingError> {
     if subgraph.pools.is_empty() || subgraph.paths.is_empty() || amount_in.is_zero() {
         return Err(RoutingError::Infeasible(
@@ -853,7 +872,7 @@ pub fn solve_dual_decomposition(
     let mut best_pool_in: SmallVec<[(PoolId, f64); 32]> = SmallVec::new();
     let mut iters: u32 = 0;
 
-    for iter in 0u32..48 {
+    for iter in 0u32..max_iterations {
         iters = iter.saturating_add(1);
         let mut excess = vec![0.0_f64; num_t];
         if let Some(slot) = excess.get_mut(src_idx) {

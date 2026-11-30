@@ -1,15 +1,19 @@
 //! Typed backend-agnostic lowering requests, call specifications, and security policy gates
 //! (`SPEC-02 §3`, `FC-01`, `FC-03`, `FC-10`).
 
+use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, B256, U256, address};
 use bytes::Bytes;
 use hpm_domain::{
-    BlockRef, BoundaryId, Chain, ExecutionTarget, MakinaDialect, ProgramId, RawCalldataPolicy,
+    BlockRef, BoundaryId, Chain, DiagCode, ExecutionTarget, MakinaDialect, ProgramId,
+    RawCalldataPolicy,
 };
-use hpm_execution_ir::SealedCodePin;
+use hpm_execution_ir::{BackendCapFlags, SealedCodePin};
 use serde::{Deserialize, Serialize};
+
+use crate::error::LoweringError;
 
 /// Ethereum Mainnet USDT address flagged for zero-first approval reset & void-return ERC-20 handling.
 pub const MAINNET_USDT_ADDRESS: Address = address!("dAC17F958D2ee523a2206206994597C13D831ec7");
@@ -281,7 +285,8 @@ impl CallArg {
     }
 }
 
-/// Whether a sub-call requires `msg.sender` to equal the originating EOA (`BackendCapFlags`).
+/// What a sub-call assumes about its caller, checked against the holder's or backend's
+/// [`BackendCapFlags`].
 #[expect(
     clippy::exhaustive_enums,
     reason = "closed caller-context requirement switch"
@@ -289,11 +294,79 @@ impl CallArg {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallerContextRequirement {
-    /// Target works regardless of intermediary executor `msg.sender`.
+    /// Target works whoever calls it.
     #[default]
     ContextAgnostic,
-    /// Target inspects `msg.sender == originating_eoa` (incompatible with `Multicall3`/`Weiroll`/`Makina`!).
-    RequiresOriginMsgSender,
+    /// Target requires `msg.sender == holder` (for example `transferFrom(msg.sender, …)`): met
+    /// by EOA and Safe holders; refused by every schema 1.x batch executor (see
+    /// [`hpm_execution_ir::backend_capabilities`]). Schema 1.x requests spelled it
+    /// `requires_origin_msg_sender`, which still deserialises to this variant.
+    #[serde(alias = "requires_origin_msg_sender")]
+    RequiresHolderMsgSender,
+    /// Target requires `tx.origin == holder`: met only by an EOA holder, refused on a Safe.
+    RequiresTxOrigin,
+}
+
+impl CallerContextRequirement {
+    /// Name of the capability `flags` lack for this requirement, or `None` when they meet it.
+    #[must_use]
+    pub const fn missing_capability(self, flags: BackendCapFlags) -> Option<&'static str> {
+        let (flag, name) = match self {
+            Self::ContextAgnostic => return None,
+            Self::RequiresHolderMsgSender => (
+                BackendCapFlags::HOLDER_IS_MSG_SENDER,
+                "HOLDER_IS_MSG_SENDER",
+            ),
+            Self::RequiresTxOrigin => (BackendCapFlags::HOLDER_IS_TX_ORIGIN, "HOLDER_IS_TX_ORIGIN"),
+        };
+        if flags.contains(flag) {
+            None
+        } else {
+            Some(name)
+        }
+    }
+}
+
+impl fmt::Display for CallerContextRequirement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ContextAgnostic => "any caller",
+            Self::RequiresHolderMsgSender => "msg.sender == holder",
+            Self::RequiresTxOrigin => "tx.origin == holder",
+        })
+    }
+}
+
+/// Refuses call `idx` with `E4005` when `flags` lack the caller context it requires.
+///
+/// `executor` names whoever calls the targets under `target`, for the error text.
+pub(crate) fn require_caller_context(
+    idx: usize,
+    call: &LoweringCall,
+    target: ExecutionTarget,
+    flags: BackendCapFlags,
+    executor: impl fmt::Display,
+) -> Result<(), LoweringError> {
+    let requirement = call.caller_context;
+    let Some(capability) = requirement.missing_capability(flags) else {
+        return Ok(());
+    };
+    let to = call.target;
+    let detail = match requirement {
+        CallerContextRequirement::RequiresTxOrigin => format!(
+            "call #{idx} to {to} requires {requirement}; only an EOA sending its own transaction (RawCalldata) provides it, so {executor} is refused (fail closed)"
+        ),
+        CallerContextRequirement::ContextAgnostic
+        | CallerContextRequirement::RequiresHolderMsgSender => format!(
+            "call #{idx} to {to} requires {requirement}, but {executor} calls it instead of the signing account; use RawCalldata"
+        ),
+    };
+    Err(LoweringError::UnsupportedCapability {
+        code: DiagCode::E4005,
+        target,
+        capability,
+        detail,
+    })
 }
 
 /// Whether a bundle requires strict single-transaction atomicity.
@@ -500,7 +573,7 @@ pub struct LoweringCall {
     pub args: Vec<CallArg>,
     /// Return capture mode for runtime wiring (`Weiroll` / `Makina`).
     pub return_mode: ReturnCaptureMode,
-    /// Whether this call relies on `msg.sender == originating_eoa`.
+    /// What this call assumes about its caller (`msg.sender` or `tx.origin` is the holder).
     pub caller_context: CallerContextRequirement,
     /// Mandatory vs explicitly optional claim failure mode.
     pub failure_mode: CallFailureMode,

@@ -1,0 +1,7 @@
+// Fixture: simulation keeps every REVM check REVM fidelity needs (TM-22).
+pub fn configure(cfg: &mut CfgEnv) {
+    // ruleid: hpm-rust-no-global-revm-check-disabling
+    cfg.disable_balance_check = true;
+    // ok: hpm-rust-no-global-revm-check-disabling
+    cfg.disable_balance_check = false;
+}

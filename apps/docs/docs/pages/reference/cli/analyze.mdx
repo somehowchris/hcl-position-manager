@@ -1,6 +1,7 @@
 ---
 title: hpm analyze
 description: Reconstruct any wallet's history over RPC and report returns, PnL, and tax lots.
+showAskAi: false
 ---
 
 # hpm analyze
@@ -13,18 +14,18 @@ hpm analyze [OPTIONS] --address <ADDRESS> --from <FROM> --to <TO>
 
 ## Options
 
-| Option | Default | Description |
-| :--- | :--- | :--- |
-| `--address` | required | Any EVM wallet address to analyze |
-| `--chain` | `mainnet` | Target EVM chain: `mainnet, base` |
-| `--from` | required | Window start timestamp |
-| `--to` | required | Window end timestamp, in the same format as `--from` |
-| `--interval` | `daily` | Checkpoint sampling cadence: `hourly, daily, weekly, 6h, blocks:<N>` |
-| `--cost-basis` | `fifo` | Cost-basis lot relief method: `fifo, weighted_average` |
-| `--reconcile-export` | — | Output path for reconciliation exports |
-| `--rpc-url` | — | Explicit RPC URL |
-| `--log-chunk-size` | `5000` | Log scan chunk size in blocks |
-| `--json` | — | Emit machine-readable JSON output |
+| Option | Description |
+| :--- | :--- |
+| `--address` | Required. Any EVM wallet address to analyze |
+| `--chain` | Target EVM chain: `mainnet`, `base` (default `mainnet`) |
+| `--from` | Required. Window start timestamp |
+| `--to` | Required. Window end timestamp, in the same format as `--from` |
+| `--interval` | Checkpoint sampling cadence: `hourly`, `daily`, `weekly`, `6h`, `blocks:<N>` (default `daily`) |
+| `--cost-basis` | Cost-basis lot relief method: `fifo`, `weighted_average` (default `fifo`) |
+| `--reconcile-export` | Output path for reconciliation exports |
+| `--rpc-url` | Explicit RPC URL |
+| `--log-chunk-size` | Log scan chunk size in blocks (default `5000`) |
+| `--json` | Emit machine-readable JSON output |
 
 - `--from`: Use `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SSZ`, or Unix seconds.
 - `--cost-basis`: `specific_id` is rejected because RPC replay cannot supply per-disposal lot selections.

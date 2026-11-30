@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Fixture: benchmark scripts are spike scripts too.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+cast rpc hardhat_setBalance "$ME" 0x1 --rpc-url http://127.0.0.1:8545

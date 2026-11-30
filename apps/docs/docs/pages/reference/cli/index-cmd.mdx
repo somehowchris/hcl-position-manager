@@ -1,6 +1,7 @@
 ---
 title: hpm index
 description: Load pool state over RPC into the local index, or show the index status.
+showAskAi: false
 ---
 
 # hpm index
@@ -13,12 +14,12 @@ hpm index [OPTIONS]
 
 ## Options
 
-| Option | Default | Description |
-| :--- | :--- | :--- |
-| `--chain` | `base` | Target chain: `mainnet, base` |
-| `--rpc-url` | — | Explicit RPC URL |
-| `--status` | — | Show local snapshot status without RPC calls |
-| `--json` | — | Emit machine-readable JSON output |
+| Option | Description |
+| :--- | :--- |
+| `--chain` | Target chain: `mainnet`, `base` (default `base`) |
+| `--rpc-url` | Explicit RPC URL |
+| `--status` | Show local snapshot status without RPC calls |
+| `--json` | Emit machine-readable JSON output |
 
 Global flags, environment variables, and exit codes are listed in the [CLI reference](/reference/cli).
 

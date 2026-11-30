@@ -29,7 +29,7 @@ Owner decision **D1** bounds the answer: an execution-time check on-chain is acc
 | Variant | Holder | Operator | Submitter | Envelope | Atomic |
 |---|---|---|---|---|---|
 | `Eoa` | the EOA | the EOA | the EOA | one transaction per call | no |
-| `Safe { safe, submitter }` | the Safe | its owners (threshold) | a declared EOA account | `execTransaction` delegate-calling the pinned `MultiSendCallOnly` | yes |
+| `Safe` (boxed `SafeAccount { safe, submitter }`) | the Safe | its owners (threshold) | a declared EOA account | `execTransaction` delegate-calling the pinned `MultiSendCallOnly` | yes |
 | Makina Caliber (DS-2b, not yet a variant) | the Caliber | its operator (e.g. a Safe) | the operator's submitter | `managePosition` / `harvest` instructions with Merkle proofs | yes |
 
 - A strategy declares `account "<name>" { kind = "eoa" | "safe", address, submitter (Safe only), chains, reserves, gas_reserve }`. `kind = "makina"` is `E1208` until DS-2b. All positions of one strategy share one holder (`E1208`), and a Safe holder's positions sit on one chain (`E2109`), until DS-6 keys plans by chain and account.

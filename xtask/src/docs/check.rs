@@ -2,13 +2,242 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use hpm_hcl::{CompileMode, compile_str};
 use hpm_protocols::ProtocolModuleRegistry;
 use hpm_registry::ContractRegistry;
 
-use super::collect_generated_files;
+use super::{GeneratedFiles, collect_generated_files, contract, openapi, theme};
+use crate::heldout::{self, HELD_OUT, HeldOut};
+
+/// The docs theme stylesheet, which Vocs loads and Vite bundles.
+const ROOT_CSS: &str = "apps/docs/docs/pages/_root.css";
+/// The Vocs config, which must not inject styles into `<head>`.
+const VOCS_CONFIG: &str = "apps/docs/vocs.config.ts";
+/// The only `@import` allowed in [`ROOT_CSS`]: the generated Glacier Ledger palette.
+const PALETTE_IMPORT: &str = "@import '../glacier-tokens.generated.css';";
+/// Colour functions that `_root.css` must not call; colours come from tokens only.
+const COLOUR_FUNCTIONS: [&str; 10] = [
+    "rgb(", "rgba(", "hsl(", "hsla(", "hwb(", "lab(", "lch(", "oklab(", "oklch(", "color(",
+];
+/// CSS named colours (CSS Color 4), without `transparent`, which the theme may use.
+const NAMED_COLOURS: [&str; 148] = [
+    "aliceblue",
+    "antiquewhite",
+    "aqua",
+    "aquamarine",
+    "azure",
+    "beige",
+    "bisque",
+    "black",
+    "blanchedalmond",
+    "blue",
+    "blueviolet",
+    "brown",
+    "burlywood",
+    "cadetblue",
+    "chartreuse",
+    "chocolate",
+    "coral",
+    "cornflowerblue",
+    "cornsilk",
+    "crimson",
+    "cyan",
+    "darkblue",
+    "darkcyan",
+    "darkgoldenrod",
+    "darkgray",
+    "darkgreen",
+    "darkgrey",
+    "darkkhaki",
+    "darkmagenta",
+    "darkolivegreen",
+    "darkorange",
+    "darkorchid",
+    "darkred",
+    "darksalmon",
+    "darkseagreen",
+    "darkslateblue",
+    "darkslategray",
+    "darkslategrey",
+    "darkturquoise",
+    "darkviolet",
+    "deeppink",
+    "deepskyblue",
+    "dimgray",
+    "dimgrey",
+    "dodgerblue",
+    "firebrick",
+    "floralwhite",
+    "forestgreen",
+    "fuchsia",
+    "gainsboro",
+    "ghostwhite",
+    "gold",
+    "goldenrod",
+    "gray",
+    "green",
+    "greenyellow",
+    "grey",
+    "honeydew",
+    "hotpink",
+    "indianred",
+    "indigo",
+    "ivory",
+    "khaki",
+    "lavender",
+    "lavenderblush",
+    "lawngreen",
+    "lemonchiffon",
+    "lightblue",
+    "lightcoral",
+    "lightcyan",
+    "lightgoldenrodyellow",
+    "lightgray",
+    "lightgreen",
+    "lightgrey",
+    "lightpink",
+    "lightsalmon",
+    "lightseagreen",
+    "lightskyblue",
+    "lightslategray",
+    "lightslategrey",
+    "lightsteelblue",
+    "lightyellow",
+    "lime",
+    "limegreen",
+    "linen",
+    "magenta",
+    "maroon",
+    "mediumaquamarine",
+    "mediumblue",
+    "mediumorchid",
+    "mediumpurple",
+    "mediumseagreen",
+    "mediumslateblue",
+    "mediumspringgreen",
+    "mediumturquoise",
+    "mediumvioletred",
+    "midnightblue",
+    "mintcream",
+    "mistyrose",
+    "moccasin",
+    "navajowhite",
+    "navy",
+    "oldlace",
+    "olive",
+    "olivedrab",
+    "orange",
+    "orangered",
+    "orchid",
+    "palegoldenrod",
+    "palegreen",
+    "paleturquoise",
+    "palevioletred",
+    "papayawhip",
+    "peachpuff",
+    "peru",
+    "pink",
+    "plum",
+    "powderblue",
+    "purple",
+    "rebeccapurple",
+    "red",
+    "rosybrown",
+    "royalblue",
+    "saddlebrown",
+    "salmon",
+    "sandybrown",
+    "seagreen",
+    "seashell",
+    "sienna",
+    "silver",
+    "skyblue",
+    "slateblue",
+    "slategray",
+    "slategrey",
+    "snow",
+    "springgreen",
+    "steelblue",
+    "tan",
+    "teal",
+    "thistle",
+    "tomato",
+    "turquoise",
+    "violet",
+    "wheat",
+    "white",
+    "whitesmoke",
+    "yellow",
+    "yellowgreen",
+];
+/// CSS system colours (CSS Color 4), current and deprecated, lowercase.
+const SYSTEM_COLOURS: [&str; 42] = [
+    "accentcolor",
+    "accentcolortext",
+    "activetext",
+    "buttonborder",
+    "buttonface",
+    "buttontext",
+    "canvas",
+    "canvastext",
+    "field",
+    "fieldtext",
+    "graytext",
+    "highlight",
+    "highlighttext",
+    "linktext",
+    "mark",
+    "marktext",
+    "selecteditem",
+    "selecteditemtext",
+    "visitedtext",
+    "activeborder",
+    "activecaption",
+    "appworkspace",
+    "background",
+    "buttonhighlight",
+    "buttonshadow",
+    "captiontext",
+    "inactiveborder",
+    "inactivecaption",
+    "inactivecaptiontext",
+    "infobackground",
+    "infotext",
+    "menu",
+    "menutext",
+    "scrollbar",
+    "threeddarkshadow",
+    "threedface",
+    "threedhighlight",
+    "threedlightshadow",
+    "threedshadow",
+    "window",
+    "windowframe",
+    "windowtext",
+];
+/// Selector patterns that fight Vocs instead of using its tokens and `data-v-*` hooks. Classes
+/// and ids are checked by [`selector_violations`].
+const SELECTOR_HACKS: [(&str, &str); 3] = [
+    (
+        "[class",
+        "class-substring selectors target Vocs internals; use `data-v-*` hooks",
+    ),
+    (
+        "[style",
+        "inline-style selectors target Vocs internals (such as its scheme on <html>); use `data-v-*` hooks and light-dark() tokens",
+    ),
+    (":where(", SPECIFICITY_WHY),
+];
+/// Why a selector that only raises specificity is rejected.
+const SPECIFICITY_WHY: &str =
+    "specificity tricks are unnecessary: plain rules already beat Vocs' layers";
+/// Pseudo-classes whose arguments describe the element itself, so an attribute repeated inside
+/// them only raises specificity (`:has()` arguments describe other elements).
+const SAME_ELEMENT_PSEUDOS: [&str; 4] = ["is", "not", "where", "matches"];
 
 pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
     let mut violations = Vec::new();
@@ -32,6 +261,14 @@ pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
                 ));
             }
         }
+    }
+    // `docs generate` never deletes files, so an override page for a renamed or removed tag would
+    // linger and Vocs would mount it as a guide page (nested pages included).
+    let on_disk = override_pages_on_disk(&docs_root.join(openapi::OVERRIDE_DIR))?;
+    for stale in stale_paths(&on_disk, &expected, openapi::OVERRIDE_DIR) {
+        violations.push(format!(
+            "apps/docs/{stale}: stale OpenAPI override page; no OpenAPI group mounts it (delete it, then run docs generate)"
+        ));
     }
 
     // 2. Canonical OpenAPI byte parity vs fixtures/ui/openapi.json.
@@ -57,8 +294,20 @@ pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
     // 6. Root AGENTS.md exists and referenced relative paths exist on disk.
     check_agents_md(workspace_root, &mut violations);
 
-    // 7. Public-docs hygiene check (zero internal leaks, held-out addresses, or secrets).
+    // 7. Check the site for internal paths, secrets, held-out addresses and example 04 references.
     check_public_docs_hygiene(workspace_root, &mut violations)?;
+
+    // 8. Ask AI is off on every page (Vocs has no global switch).
+    let ask_ai_pages = check_ask_ai_off(workspace_root, &mut violations)?;
+
+    // 9. Every `var(--gl-*)` the docs name is a Glacier Ledger token.
+    let token_refs = check_glacier_token_refs(workspace_root, &mut violations)?;
+
+    // 10. Inline literals never wrap, so each one must fit a phone line.
+    check_inline_literals(workspace_root, &mut violations)?;
+
+    // 11. The docs theme stays native: Vocs tokens and plain unlayered rules only.
+    check_docs_theme(workspace_root, &mut violations)?;
 
     if !violations.is_empty() {
         return Err(format!(
@@ -69,7 +318,7 @@ pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
     }
 
     Ok(format!(
-        "xtask docs check PASS: {} generated files exact, openapi byte-equal, {} HCL blocks verified ({} valid, {} expect-error, {} roadmap), 6 Web UI routes synced, 19 crate READMEs wired, AGENTS.md & public-docs hygiene clean",
+        "xtask docs check PASS: {} generated files exact, openapi byte-equal, {} HCL blocks verified ({} valid, {} expect-error, {} roadmap), 6 Web UI routes synced, 19 crate READMEs wired, AGENTS.md & public-docs hygiene clean, Ask AI off on {ask_ai_pages} pages, {token_refs} Glacier token references resolve, inline literals fit a phone line, docs theme native",
         expected.len(),
         hcl_stats.total(),
         hcl_stats.valid,
@@ -349,69 +598,1028 @@ fn check_agents_md(workspace_root: &Path, violations: &mut Vec<String>) {
     }
 }
 
+/// Tokens no public file may contain.
+const FORBIDDEN_EVERYWHERE: [&str; 3] = [".reference/", "legacy-audit", "private_key = \"0x"];
+
+/// Repository paths the published site must not point at, and why.
+const FORBIDDEN_ON_SITE: [(&str, &str); 2] = [
+    ("docs/reviews/", "internal `docs/reviews/`"),
+    (
+        "examples/desired-state/04",
+        "example 04, the one file that names held-out account HO-02 (ADR-010, D6)",
+    ),
+];
+
+/// Scans the published site (every text file under `apps/docs/`, generated `.json` included) and
+/// the root `README.md` and `AGENTS.md`. Nothing is skipped silently: an entry the check cannot
+/// inspect or read, a symlink (followed by nothing here, dangling or not) and anything but a
+/// regular file or directory fail the check, naming the path.
 fn check_public_docs_hygiene(
     workspace_root: &Path,
     violations: &mut Vec<String>,
 ) -> Result<(), String> {
     let mut scan_files = Vec::new();
     let apps_docs = workspace_root.join("apps/docs");
-    if apps_docs.is_dir() {
-        collect_public_doc_files(&apps_docs, &mut scan_files)?;
+    match public_entry(&apps_docs)? {
+        None => {}
+        Some(kind) if kind.is_dir() => {
+            collect_public_doc_files(&apps_docs, Path::new(""), &mut scan_files)?;
+        }
+        Some(kind) => return Err(unscannable(&apps_docs, kind)),
     }
     for root_file in ["README.md", "AGENTS.md"] {
         let p = workspace_root.join(root_file);
-        if p.is_file() {
-            scan_files.push(p);
+        match public_entry(&p)? {
+            None => {}
+            Some(kind) if kind.is_file() => scan_files.push(p),
+            Some(kind) => return Err(unscannable(&p, kind)),
         }
     }
     scan_files.sort();
-
-    let forbidden_everywhere = [".reference/", "legacy-audit", "private_key = \"0x"];
 
     for file in scan_files {
         let rel = file
             .strip_prefix(workspace_root)
             .unwrap_or(&file)
             .display()
-            .to_string();
-        let Ok(content) = fs::read_to_string(&file) else {
-            continue;
-        };
-        for forbidden in forbidden_everywhere {
-            if content.contains(forbidden) {
-                violations.push(format!(
-                    "public-docs hygiene violation in {rel}: contains forbidden internal token `{forbidden}`"
+            .to_string()
+            .replace('\\', "/");
+        let bytes = fs::read(&file).map_err(|e| format!("failed reading {rel}: {e}"))?;
+        violations.extend(public_doc_violations(&rel, &bytes, &HELD_OUT));
+    }
+    Ok(())
+}
+
+/// Every hygiene violation in one public file, read as `check-heldout` reads it (a file holding NUL
+/// bytes, such as UTF-16 text or an image, with the NULs removed), so no file is skipped.
+fn public_doc_violations(rel: &str, bytes: &[u8], held_out: &[HeldOut]) -> Vec<String> {
+    let text = heldout::readable(bytes);
+    let content = String::from_utf8_lossy(&text);
+    let mut found = Vec::new();
+    for forbidden in FORBIDDEN_EVERYWHERE {
+        if content.contains(forbidden) {
+            found.push(format!(
+                "public-docs hygiene violation in {rel}: contains forbidden internal token `{forbidden}`"
+            ));
+        }
+    }
+    if rel.starts_with("apps/docs/") {
+        let paths = collapsed_paths(&content);
+        for (forbidden, what) in FORBIDDEN_ON_SITE {
+            if content.contains(forbidden) || paths.contains(forbidden) {
+                found.push(format!(
+                    "public-docs hygiene violation in {rel}: public site must not reference {what}"
                 ));
             }
         }
-        if rel.starts_with("apps/docs/") && content.contains("docs/reviews/") {
-            violations.push(format!(
-                "public-docs hygiene violation in {rel}: public site must not reference internal `docs/reviews/`"
+        for target in escaping_includes(&content) {
+            found.push(format!(
+                "public-docs hygiene violation in {rel}: `[!include ~/{target}]` leaves apps/docs/docs \
+                 (the build refuses it too)"
             ));
+        }
+    }
+    for sighting in heldout::sightings(&text, held_out) {
+        found.push(format!(
+            "public-docs hygiene violation in {rel}:{}: held-out benchmark address {} (ADR-010)",
+            sighting.line, sighting.id
+        ));
+    }
+    found
+}
+
+/// `content` with the path spellings that name the same file collapsed (`a/./b` and `a//b` read
+/// `a/b`), so `examples//desired-state/./04-…` is still a pointer at example 04.
+fn collapsed_paths(content: &str) -> String {
+    let mut collapsed = content.replace('\\', "/");
+    loop {
+        let next = collapsed.replace("/./", "/").replace("//", "/");
+        if next == collapsed {
+            return collapsed;
+        }
+        collapsed = next;
+    }
+}
+
+/// Every `[!include ~/<path>]` target in `content` whose `..` segments climb above the docs root
+/// (`apps/docs/docs`, which `~/` names), wherever it stands, a comment included.
+fn escaping_includes(content: &str) -> Vec<&str> {
+    content
+        .match_indices("[!include")
+        .filter_map(|(start, _)| {
+            let rest = content.get(start.saturating_add("[!include".len())..)?;
+            let target = rest.trim_start().strip_prefix("~/")?;
+            let end = target
+                .find(|c: char| c.is_whitespace() || c == ']')
+                .unwrap_or(target.len());
+            let target = target.get(..end)?;
+            let stays = target
+                .split(['/', '\\'])
+                .try_fold(0usize, |depth, segment| match segment {
+                    "" | "." => Some(depth),
+                    ".." => depth.checked_sub(1),
+                    _ => Some(depth.saturating_add(1)),
+                })
+                .is_some();
+            (!stays).then_some(target)
+        })
+        .collect()
+}
+
+/// The type of a public-docs entry, without following a symlink; `None` if it does not exist. An
+/// entry that cannot be inspected fails the check, naming it.
+fn public_entry(path: &Path) -> Result<Option<fs::FileType>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta.file_type())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!(
+            "public-docs hygiene: cannot inspect {}: {err}",
+            path.display()
+        )),
+    }
+}
+
+/// Why the hygiene scan refuses an entry that is neither a directory to walk nor a regular file.
+fn unscannable(path: &Path, kind: fs::FileType) -> String {
+    let what = if kind.is_symlink() {
+        "is a symlink, which the scan does not follow (commit the file itself)"
+    } else if kind.is_dir() {
+        "is a directory where a file is expected"
+    } else {
+        "is not a regular file or directory"
+    };
+    format!("public-docs hygiene: {} {what}", path.display())
+}
+
+/// Dependency and build output of the docs app, relative to `apps/docs/`, which the walk skips
+/// (whether a directory or a link to one). Only these paths: a folder of the same name elsewhere
+/// (`docs/pages/dist/`, `docs/public/dist/`) holds pages or published files and is scanned.
+const BUILD_OUTPUT: [&str; 3] = ["node_modules", ".vocs", "docs/dist"];
+
+/// Every file under `dir` (`rel` below `apps/docs/`), skipping [`BUILD_OUTPUT`]. Types come from
+/// the directory entry, so no symlink is followed: a link (dangling or not), an entry whose type
+/// cannot be read and anything but a regular file or directory fail the walk, naming the path.
+fn collect_public_doc_files(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("public-docs hygiene: cannot list {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| format!("public-docs hygiene: cannot list {}: {e}", dir.display()))?;
+        let path = entry.path();
+        let entry_rel = rel.join(entry.file_name());
+        let kind = entry.file_type().map_err(|e| {
+            format!(
+                "public-docs hygiene: cannot inspect {}: {e}",
+                path.display()
+            )
+        })?;
+        let build_output = BUILD_OUTPUT
+            .iter()
+            .any(|skipped| entry_rel == Path::new(skipped));
+        if build_output && (kind.is_dir() || kind.is_symlink()) {
+            continue;
+        }
+        if kind.is_dir() {
+            collect_public_doc_files(&path, &entry_rel, out)?;
+        } else if kind.is_file() {
+            out.push(path);
+        } else {
+            return Err(unscannable(&path, kind));
         }
     }
     Ok(())
 }
 
-fn collect_public_doc_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
-        let path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if path.is_dir() {
-            if matches!(name_str.as_ref(), "node_modules" | ".vocs" | "dist") {
-                continue;
-            }
-            collect_public_doc_files(&path, out)?;
-        } else if let Some(ext) = path.extension().and_then(|e| e.to_str())
-            && matches!(ext, "md" | "mdx" | "ts" | "tsx" | "html" | "txt")
-        {
-            out.push(path);
+/// Every `.md`/`.mdx` file under `dir`, at any depth, as a `/`-separated path relative to it.
+/// Empty when `dir` does not exist.
+fn override_pages_on_disk(dir: &Path) -> Result<Vec<String>, String> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    collect_files_by_ext(dir, &["md", "mdx"], &mut files)?;
+    let mut names: Vec<String> = files
+        .iter()
+        .filter_map(|file| file.strip_prefix(dir).ok())
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+/// Files in `dir` (names relative to it) that no generator produced.
+fn stale_paths(on_disk: &[String], generated: &GeneratedFiles, dir: &str) -> Vec<String> {
+    on_disk
+        .iter()
+        .map(|name| format!("{dir}/{name}"))
+        .filter(|path| !generated.contains_key(path))
+        .collect()
+}
+
+/// Every MDX page must turn off Ask AI in its frontmatter. Returns the number of pages checked.
+fn check_ask_ai_off(workspace_root: &Path, violations: &mut Vec<String>) -> Result<usize, String> {
+    let pages_dir = workspace_root.join("apps/docs/docs/pages");
+    let mut pages = Vec::new();
+    collect_files_by_ext(&pages_dir, &["md", "mdx"], &mut pages)?;
+    pages.sort();
+    for page in &pages {
+        let rel = page
+            .strip_prefix(workspace_root)
+            .unwrap_or(page)
+            .display()
+            .to_string();
+        let source = fs::read_to_string(page)
+            .map_err(|e| format!("failed reading {}: {e}", page.display()))?;
+        if !frontmatter_turns_off_ask_ai(&source) {
+            violations.push(format!(
+                "{rel}: frontmatter must set `showAskAi: false` (Vocs has no global Ask AI switch)"
+            ));
         }
     }
+    Ok(pages.len())
+}
+
+/// True when `source` opens with a `---` frontmatter block holding the line `showAskAi: false`.
+fn frontmatter_turns_off_ask_ai(source: &str) -> bool {
+    let mut lines = source.lines();
+    if lines.next().map(str::trim_end) != Some("---") {
+        return false;
+    }
+    lines
+        .take_while(|line| line.trim_end() != "---")
+        .any(|line| line.trim_end() == "showAskAi: false")
+}
+
+/// Every `var(--gl-*)` in the public docs sources must name a token of the palette generated from
+/// `apps/web/src/styles/tokens.css`. Returns the number of references checked.
+fn check_glacier_token_refs(
+    workspace_root: &Path,
+    violations: &mut Vec<String>,
+) -> Result<usize, String> {
+    let palette = theme::load_palette(workspace_root)?;
+    if !workspace_root.join(ROOT_CSS).is_file() {
+        return Err(format!(
+            "missing {ROOT_CSS}: Vocs silently renders without a theme when it is absent"
+        ));
+    }
+    let mut files = Vec::new();
+    collect_public_doc_files(&workspace_root.join("apps/docs"), Path::new(""), &mut files)?;
+    files.retain(|file| {
+        matches!(
+            file.extension().and_then(|ext| ext.to_str()),
+            Some("md" | "mdx" | "ts" | "tsx" | "html" | "txt" | "css")
+        )
+    });
+    files.sort();
+    let mut refs = 0_usize;
+    for file in files {
+        let rel = file
+            .strip_prefix(workspace_root)
+            .unwrap_or(&file)
+            .display()
+            .to_string();
+        let content =
+            fs::read_to_string(&file).map_err(|e| format!("failed reading {rel}: {e}"))?;
+        for name in theme::gl_token_refs(&content) {
+            refs = refs.saturating_add(1);
+            if !palette.contains(name) {
+                violations.push(format!(
+                    "{rel}: var(--gl-{name}) is not a Glacier Ledger token in {}",
+                    theme::TOKENS_SOURCE
+                ));
+            }
+        }
+    }
+    Ok(refs)
+}
+
+fn check_docs_theme(workspace_root: &Path, violations: &mut Vec<String>) -> Result<(), String> {
+    let root_css = fs::read_to_string(workspace_root.join(ROOT_CSS))
+        .map_err(|e| format!("failed reading {ROOT_CSS}: {e}"))?;
+    let root_css = theme::strip_comments(&root_css).map_err(|e| format!("{ROOT_CSS}: {e}"))?;
+    let vocs_config = fs::read_to_string(workspace_root.join(VOCS_CONFIG))
+        .map_err(|e| format!("failed reading {VOCS_CONFIG}: {e}"))?;
+    violations.extend(docs_theme_violations(&root_css, &vocs_config));
+    violations.extend(shiki_config_violations(&vocs_config));
+    violations.extend(
+        openapi::vocs_config_violations(&vocs_config)
+            .into_iter()
+            .map(|v| format!("{VOCS_CONFIG}: {v}")),
+    );
     Ok(())
+}
+
+/// The body of the first object literal that `key` maps to in `text` (`key: { … }`): the text
+/// between its braces. `None` when no occurrence of `key` opens an object, or it is unclosed.
+fn object_body<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.match_indices(key).find_map(|(idx, _)| {
+        let body = text
+            .get(idx.saturating_add(key.len())..)?
+            .trim_start()
+            .strip_prefix(':')?
+            .trim_start()
+            .strip_prefix('{')?;
+        let mut depth = 0_usize;
+        for (at, ch) in body.char_indices() {
+            match ch {
+                '{' => depth = depth.saturating_add(1),
+                '}' if depth == 0 => return body.get(..at),
+                '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        None
+    })
+}
+
+/// Every Shiki colour replacement that the built-site contract expects (and proves on the pages)
+/// but `vocs.config.ts` no longer configures under its theme in `colorReplacements`.
+fn shiki_config_violations(vocs_config: &str) -> Vec<String> {
+    let replacements = object_body(vocs_config, "colorReplacements");
+    contract::SHIKI_REPLACEMENTS
+        .iter()
+        .filter(|r| {
+            !replacements
+                .and_then(|body| object_body(body, &format!("'{}'", r.theme)))
+                .is_some_and(|theme| theme.contains(&format!("'{}': '{}'", r.from, r.to)))
+        })
+        .map(|r| {
+            format!(
+                "{VOCS_CONFIG}: `codeHighlight.colorReplacements` must map '{}' to '{}' under '{}', as SHIKI_REPLACEMENTS in xtask/src/docs/contract.rs expects",
+                r.from, r.to, r.theme
+            )
+        })
+        .collect()
+}
+
+const fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+}
+
+/// True when the match of `needle` at `idx` is not preceded by an identifier character.
+fn starts_word(text: &str, idx: usize) -> bool {
+    text.get(..idx)
+        .and_then(|before| before.chars().next_back())
+        .is_none_or(|c| !is_ident_char(c))
+}
+
+/// Every declaration in `css` as its property and value: the text before a `:` back to the
+/// previous `;`, `{` or `}`, and after it up to the next `;` or `}`. A `:` that runs into a `{`
+/// first belongs to a selector (a pseudo-class) or a media query and is skipped.
+fn declarations(css: &str) -> Vec<(&str, &str)> {
+    css.match_indices(':')
+        .filter_map(|(idx, _)| {
+            let rest = css.get(idx.saturating_add(1)..)?;
+            let end = rest.find([';', '}', '{']).unwrap_or(rest.len());
+            let opens_block = rest.get(end..).is_some_and(|tail| tail.starts_with('{'));
+            let before = css.get(..idx)?;
+            let start = before
+                .rfind([';', '{', '}'])
+                .map_or(0, |at| at.saturating_add(1));
+            let property = before.get(start..)?.trim();
+            (!opens_block).then(|| rest.get(..end).map(|value| (property, value)))?
+        })
+        .collect()
+}
+
+/// True for a property whose value may hold a colour (custom properties included).
+fn takes_colour(property: &str) -> bool {
+    let property = property.to_ascii_lowercase();
+    property.starts_with("--")
+        || property == "color"
+        || property.ends_with("-color")
+        || property.ends_with("-shadow")
+        || property.ends_with("text-stroke")
+        || ["fill", "stroke", "filter", "backdrop-filter"].contains(&property.as_str())
+        || [
+            "background",
+            "border",
+            "outline",
+            "text-decoration",
+            "text-emphasis",
+            "column-rule",
+        ]
+        .iter()
+        .any(|prefix| property.starts_with(prefix))
+}
+
+/// `value` without its quoted strings, which hold text, not colours.
+fn without_strings(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut quote: Option<char> = None;
+    for ch in value.chars() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some(_) => {}
+            None if matches!(ch, '"' | '\'') => quote = Some(ch),
+            None => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Colour functions anywhere, in any case, and hex colours and named or system colours (whole
+/// identifiers) in the value of a property that takes a colour, so selectors such as `mark`,
+/// properties such as `background`, ids and `transition-property: background` pass.
+fn colour_words(css: &str) -> Vec<String> {
+    let lower = css.to_ascii_lowercase();
+    let mut found: Vec<String> = COLOUR_FUNCTIONS
+        .iter()
+        .filter(|func| {
+            lower
+                .match_indices(**func)
+                .any(|(idx, _)| starts_word(&lower, idx))
+        })
+        .map(|func| format!("{func}…)"))
+        .collect();
+    let mut keywords: BTreeSet<String> = BTreeSet::new();
+    for (property, value) in declarations(css) {
+        if !takes_colour(property) {
+            continue;
+        }
+        let value = without_strings(value);
+        keywords.extend(theme::hex_colours(&value).into_iter().map(String::from));
+        for word in value.split(|c: char| !is_ident_char(c)) {
+            let lower = word.to_ascii_lowercase();
+            if NAMED_COLOURS.contains(&lower.as_str()) || SYSTEM_COLOURS.contains(&lower.as_str()) {
+                keywords.insert(word.to_owned());
+            }
+        }
+    }
+    found.extend(keywords);
+    found
+}
+
+/// True when `css` (lowercase) holds an important flag, with or without space after the `!`.
+fn has_important_flag(css: &str) -> bool {
+    css.match_indices('!').any(|(idx, _)| {
+        css.get(idx.saturating_add(1)..)
+            .is_some_and(|rest| rest.trim_start().starts_with("important"))
+    })
+}
+
+/// The prelude of every style rule in `css` (the text before a `{`, back to the previous `;`, `{`
+/// or `}`), nested rules included and at-rules (`@media …`) skipped.
+fn rule_preludes(css: &str) -> Vec<&str> {
+    css.match_indices('{')
+        .filter_map(|(idx, _)| {
+            let before = css.get(..idx)?;
+            let start = before
+                .rfind([';', '{', '}'])
+                .map_or(0, |at| at.saturating_add(1));
+            let prelude = before.get(start..)?.trim();
+            (!prelude.starts_with('@')).then_some(prelude)
+        })
+        .collect()
+}
+
+/// `selector` without attribute selectors and quoted strings, whose values may hold `.` or `#`.
+fn without_attribute_values(selector: &str) -> String {
+    let mut out = String::with_capacity(selector.len());
+    let mut depth = 0_usize;
+    for ch in without_strings(selector).chars() {
+        match ch {
+            '[' => depth = depth.saturating_add(1),
+            ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Why the theme names no class but `.hpm-*` and no id.
+const SELECTOR_ALLOWLIST_WHY: &str = "the theme selects Vocs through `data-v-*` hooks and elements, and our own markup through `.hpm-*` classes";
+/// Why `.dark` in particular never matches.
+const DARK_CLASS_WHY: &str = "Vocs never sets `.dark`; use light-dark() tokens";
+
+/// Every class selector other than our own `.hpm-*` and every id selector in `css`, with the
+/// reason: Vocs' classes and ids are internal and change between releases, and ids only raise
+/// specificity.
+fn selector_violations(css: &str) -> Vec<(String, &'static str)> {
+    let mut found = BTreeSet::new();
+    for prelude in rule_preludes(css) {
+        let bare = without_attribute_values(prelude);
+        let chars: Vec<(usize, char)> = bare.char_indices().collect();
+        for (pos, &(idx, ch)) in chars.iter().enumerate() {
+            if !matches!(ch, '.' | '#') {
+                continue;
+            }
+            let starts_name = chars.get(pos.saturating_add(1)).is_some_and(|&(_, next)| {
+                next.is_ascii_alphabetic() || matches!(next, '_' | '-' | '\\')
+            });
+            if !starts_name {
+                continue;
+            }
+            let rest = bare.get(idx.saturating_add(1)..).unwrap_or("");
+            let mut escaped = false;
+            let end = rest
+                .find(|c: char| {
+                    let stop = !(escaped || is_ident_char(c) || c == '\\');
+                    escaped = !escaped && c == '\\';
+                    stop
+                })
+                .unwrap_or(rest.len());
+            let name = rest.get(..end).unwrap_or("");
+            if ch == '#' {
+                found.insert((format!("id selector `#{name}`"), SELECTOR_ALLOWLIST_WHY));
+            } else if name.eq_ignore_ascii_case("dark") {
+                found.insert((String::from("`.dark`"), DARK_CLASS_WHY));
+            } else if !name.starts_with("hpm-") {
+                found.insert((format!("class selector `.{name}`"), SELECTOR_ALLOWLIST_WHY));
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// The text of the parenthesised argument that starts right after `open_at` (a `(`) in `text`.
+fn paren_argument(text: &str, open_at: usize) -> Option<&str> {
+    let body = text.get(open_at.saturating_add(1)..)?;
+    let mut depth = 0_usize;
+    for (idx, ch) in body.char_indices() {
+        match ch {
+            '(' => depth = depth.saturating_add(1),
+            ')' if depth == 0 => return body.get(..idx),
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Every attribute name the compound selector `compound` puts on its element, in order and with
+/// repeats: its own `[…]` selectors, then those of the subject of each `:is()`, `:not()`,
+/// `:where()` or `:matches()` argument. An attribute the compound names again inside such an
+/// argument, or twice on its own, goes to `repeated`.
+fn compound_attributes(compound: &str, repeated: &mut BTreeSet<String>) -> Vec<String> {
+    let mut own: Vec<String> = Vec::new();
+    let mut nested: Vec<String> = Vec::new();
+    let mut skip_to = 0_usize;
+    for (idx, ch) in compound.char_indices() {
+        if idx < skip_to {
+            continue;
+        }
+        let rest = compound.get(idx.saturating_add(1)..).unwrap_or("");
+        match ch {
+            '[' => {
+                let name = rest
+                    .get(..rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len()))
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if own.contains(&name) {
+                    repeated.insert(name.clone());
+                }
+                own.push(name);
+                skip_to = idx.saturating_add(
+                    rest.find(']')
+                        .map_or(rest.len(), |close| close.saturating_add(2)),
+                );
+            }
+            '(' => {
+                let pseudo = compound
+                    .get(..idx)
+                    .and_then(|before| before.rsplit(':').next())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let argument = paren_argument(compound, idx).unwrap_or("");
+                if SAME_ELEMENT_PSEUDOS.contains(&pseudo.as_str()) {
+                    for alternative in contract::split_selector_list(argument) {
+                        if let Some((_, subject)) = contract::compounds(alternative).last() {
+                            nested.extend(compound_attributes(subject, repeated));
+                        }
+                    }
+                }
+                skip_to = idx.saturating_add(argument.len()).saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    for name in &nested {
+        if own.contains(name) {
+            repeated.insert(name.clone());
+        }
+    }
+    own.extend(nested);
+    own
+}
+
+/// Selectors that only raise specificity: an attribute named twice for one element (`[a][a]`,
+/// `[a]:is([a])`, `[a]:not(:not([a]))`), and `:root` repeated (`:root:is(:root)`) or qualified by
+/// an element name (`html:root`).
+fn specificity_tricks(css: &str) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    for prelude in rule_preludes(css) {
+        let prelude = without_strings(prelude);
+        for selector in contract::split_selector_list(&prelude) {
+            for (_, compound) in contract::compounds(selector) {
+                let mut repeated = BTreeSet::new();
+                compound_attributes(compound, &mut repeated);
+                found.extend(
+                    repeated
+                        .into_iter()
+                        .map(|name| format!("repeated attribute selector `[{name}]`")),
+                );
+                let lower = compound.to_ascii_lowercase();
+                let roots = lower.matches(":root").count();
+                if roots > 1
+                    || (roots == 1 && compound.starts_with(|c: char| c.is_ascii_alphabetic()))
+                {
+                    found.insert(format!("`:root` repeated or qualified in `{compound}`"));
+                }
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// Lints the comment-stripped `_root.css` and `vocs.config.ts` so the theme stays native. CSS
+/// keywords, functions and at-rules are matched in any case.
+fn docs_theme_violations(root_css: &str, vocs_config: &str) -> Vec<String> {
+    let mut found: Vec<(&str, String, &str)> = Vec::new();
+    let lower = root_css.to_ascii_lowercase();
+    if has_important_flag(&lower) {
+        found.push((
+            ROOT_CSS,
+            String::from("`!important`"),
+            "Vocs rules are layered, so a plain rule already wins",
+        ));
+    }
+    let banned = [
+        (
+            "@layer",
+            "the theme must stay unlayered to beat Vocs' layers",
+        ),
+        ("-gradient(", "the docs use no gradients"),
+    ];
+    for (needle, why) in banned.into_iter().chain(SELECTOR_HACKS) {
+        if lower.contains(needle) {
+            found.push((ROOT_CSS, format!("`{needle}`"), why));
+        }
+    }
+    for (what, why) in selector_violations(root_css) {
+        found.push((ROOT_CSS, what, why));
+    }
+    for what in specificity_tricks(root_css) {
+        found.push((ROOT_CSS, what, SPECIFICITY_WHY));
+    }
+    let imports: Vec<&str> = lower
+        .match_indices("@import")
+        .map(|(idx, _)| {
+            let rest = root_css.get(idx..).unwrap_or("");
+            rest.get(
+                ..rest
+                    .find(';')
+                    .map_or(rest.len(), |end| end.saturating_add(1)),
+            )
+            .unwrap_or(rest)
+        })
+        .collect();
+    if imports != [PALETTE_IMPORT] {
+        found.push((
+            ROOT_CSS,
+            format!("`@import` statements {imports:?}"),
+            "the only import is the generated Glacier Ledger palette",
+        ));
+    }
+    for literal in colour_words(root_css) {
+        found.push((
+            ROOT_CSS,
+            format!("colour literal `{literal}`"),
+            "colours come from var(--gl-*), var(--vocs-*), transparent and currentColor only",
+        ));
+    }
+    for needle in ["innerHTML", "styles.css"] {
+        if vocs_config.contains(needle) {
+            found.push((
+                VOCS_CONFIG,
+                format!("`{needle}`"),
+                "the theme loads from docs/pages/_root.css, never through a head style",
+            ));
+        }
+    }
+    found
+        .into_iter()
+        .map(|(rel, what, why)| {
+            format!(
+                "{rel}: {what} ({why}); the docs theme overrides Vocs tokens and plain unlayered rules only"
+            )
+        })
+        .collect()
+}
+
+/// Longest inline literal in prose: a 328px phone column at 8.4px per character (14px mono).
+const MAX_PROSE_LITERAL_CHARS: usize = 38;
+/// Characters a prose literal loses per list or quote level: Vocs indents a list by 24px and each
+/// nested list by 16px more, and a quote by about 35px at 15px text; 3 characters of 14px mono
+/// (25px) per level keeps every case on a phone line.
+const NESTING_PENALTY_CHARS: usize = 3;
+/// Longest inline literal in a table cell: a 328px phone column at 7.35px per character
+/// (12.25px table mono), which is exactly one EIP-55 address.
+const MAX_TABLE_LITERAL_CHARS: usize = 42;
+
+fn check_inline_literals(
+    workspace_root: &Path,
+    violations: &mut Vec<String>,
+) -> Result<(), String> {
+    let pages_dir = workspace_root.join("apps/docs/docs/pages");
+    let mut pages = Vec::new();
+    collect_files_by_ext(&pages_dir, &["mdx"], &mut pages)?;
+    pages.sort();
+    for page in pages {
+        let rel = page
+            .strip_prefix(workspace_root)
+            .unwrap_or(&page)
+            .display()
+            .to_string();
+        let source = fs::read_to_string(&page)
+            .map_err(|e| format!("failed reading {}: {e}", page.display()))?;
+        violations.extend(inline_literal_violations(&rel, &source));
+    }
+    Ok(())
+}
+
+/// Where a line scan of an MDX page stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MdxScan {
+    Start,
+    Frontmatter,
+    Body,
+    Fence,
+}
+
+/// How [`inline_literal_violations`] treats one line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineKind {
+    Skip,
+    Table,
+    Heading,
+    Prose,
+}
+
+/// True for an ATX heading line: one to six `#`, then a space or the end of the line.
+fn is_heading(trimmed: &str) -> bool {
+    let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+    (1..=6).contains(&hashes)
+        && trimmed
+            .get(hashes..)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+}
+
+/// Classifies `line` and returns the scan state for the next line. Frontmatter, fenced blocks,
+/// `import` lines, MDX comments and table separator rows are skipped.
+fn classify_line(line: &str, state: MdxScan) -> (LineKind, MdxScan) {
+    let trimmed = line.trim_start();
+    match state {
+        MdxScan::Start if line.trim() == "---" => (LineKind::Skip, MdxScan::Frontmatter),
+        MdxScan::Frontmatter if line.trim() == "---" => (LineKind::Skip, MdxScan::Body),
+        MdxScan::Frontmatter => (LineKind::Skip, MdxScan::Frontmatter),
+        MdxScan::Fence if trimmed.starts_with("```") => (LineKind::Skip, MdxScan::Body),
+        MdxScan::Fence => (LineKind::Skip, MdxScan::Fence),
+        MdxScan::Start | MdxScan::Body => {
+            if trimmed.starts_with("```") {
+                (LineKind::Skip, MdxScan::Fence)
+            } else if trimmed.starts_with("import ") || trimmed.starts_with("{/*") {
+                (LineKind::Skip, MdxScan::Body)
+            } else if is_heading(trimmed) {
+                (LineKind::Heading, MdxScan::Body)
+            } else if trimmed.starts_with('|') {
+                let separator = trimmed.chars().all(|c| matches!(c, '|' | ':' | '-' | ' '));
+                let kind = if separator {
+                    LineKind::Skip
+                } else {
+                    LineKind::Table
+                };
+                (kind, MdxScan::Body)
+            } else {
+                (LineKind::Prose, MdxScan::Body)
+            }
+        }
+    }
+}
+
+/// Every inline literal in `source` that is too long for a phone line, and every table value
+/// list packed into one literal.
+fn inline_literal_violations(rel: &str, source: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut state = MdxScan::Start;
+    for (idx, line) in source.lines().enumerate() {
+        let (kind, next) = classify_line(line, state);
+        state = next;
+        let line_no = idx.saturating_add(1);
+        match kind {
+            LineKind::Table => violations.extend(table_row_violations(rel, line_no, line)),
+            LineKind::Heading => violations.extend(heading_violations(rel, line_no, line)),
+            LineKind::Prose => violations.extend(prose_violations(rel, line_no, line)),
+            LineKind::Skip => {}
+        }
+    }
+    violations
+}
+
+fn literal_too_long(rel: &str, line_no: usize, span: &str, max: usize) -> Option<String> {
+    let chars = literal_chars(span);
+    (chars > max).then(|| {
+        format!(
+            "{rel}:{line_no}: inline literal `{span}` is {chars} characters; literals never wrap, \
+             so keep this one ≤ {max} (prose {MAX_PROSE_LITERAL_CHARS}, \
+             {NESTING_PENALTY_CHARS} less per list or quote level; tables \
+             {MAX_TABLE_LITERAL_CHARS}), or use a code block"
+        )
+    })
+}
+
+fn table_row_violations(rel: &str, line_no: usize, line: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    // The piece before the leading `|` is not a cell; cell 0 is the key column.
+    for (cell_idx, cell) in split_unescaped_pipes(line).into_iter().skip(1).enumerate() {
+        if cell_idx == 0 && key_mixes_text_and_one_literal(cell) {
+            violations.push(format!(
+                "{rel}:{line_no}: key cell `{}` mixes text with one literal; the docs theme reads \
+                 a lone literal in a key cell (`td > code:only-child`) as a literal key and turns \
+                 the table into phone records, so make the key exactly one literal or plain text",
+                cell.trim()
+            ));
+        }
+        for span in inline_code_spans(cell) {
+            violations.extend(literal_too_long(
+                rel,
+                line_no,
+                span,
+                MAX_TABLE_LITERAL_CHARS,
+            ));
+            if cell_idx > 0 && lists_values(span) {
+                violations.push(format!(
+                    "{rel}:{line_no}: inline literal `{span}` lists several values; \
+                     use one code span per value"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+/// True when a literal reads as a list of values (`a, b`), not as one value that contains a
+/// comma, such as a call `f(a, b)`, a JSON example or a quoted string.
+fn lists_values(span: &str) -> bool {
+    span.contains(", ") && !span.contains(['(', '{', '[', '"', '\''])
+}
+
+/// True when a table cell holds one inline literal next to plain text and no other inline
+/// element, which CSS cannot tell from a cell holding only that literal: `:only-child` ignores
+/// text nodes.
+fn key_mixes_text_and_one_literal(cell: &str) -> bool {
+    let cell = cell.trim();
+    let spans = code_spans(cell);
+    let [(range, _)] = spans.as_slice() else {
+        return false;
+    };
+    let outside = format!(
+        "{}{}",
+        cell.get(..range.start).unwrap_or(""),
+        cell.get(range.end..).unwrap_or("")
+    );
+    // A link, component or emphasis is a sibling element, so the literal is not an only child.
+    // Underscore emphasis needs a word boundary, so `snake_case` text does not count.
+    let underscore_emphasis = outside
+        .split_whitespace()
+        .any(|word| word.starts_with('_') || word.ends_with('_'));
+    !outside.trim().is_empty() && !outside.contains(['[', '<', '*']) && !underscore_emphasis
+}
+
+fn heading_violations(rel: &str, line_no: usize, line: &str) -> Vec<String> {
+    inline_code_spans(line)
+        .into_iter()
+        .map(|span| {
+            format!(
+                "{rel}:{line_no}: heading holds inline literal `{span}`; headings stay plain text \
+                 (a literal never wraps, and heading type leaves too few characters per phone line)"
+            )
+        })
+        .collect()
+}
+
+fn prose_violations(rel: &str, line_no: usize, line: &str) -> Vec<String> {
+    let max = MAX_PROSE_LITERAL_CHARS
+        .saturating_sub(nesting_level(line).saturating_mul(NESTING_PENALTY_CHARS));
+    inline_code_spans(line)
+        .into_iter()
+        .filter_map(|span| literal_too_long(rel, line_no, span, max))
+        .collect()
+}
+
+/// How deep `line` sits in lists and quotes: one level per `>` marker, per two spaces of indent,
+/// and for a list item marker (`-`, `*`, `+`, `1.` or `1)`).
+fn nesting_level(line: &str) -> usize {
+    let mut rest = line;
+    let mut quotes = 0_usize;
+    while let Some(after) = rest.trim_start_matches(' ').strip_prefix('>') {
+        quotes = quotes.saturating_add(1);
+        rest = after;
+    }
+    let body = rest.trim_start_matches(' ');
+    let indent = rest.len().saturating_sub(body.len());
+    let digits = body.chars().take_while(char::is_ascii_digit).count();
+    let item = ["- ", "* ", "+ "]
+        .iter()
+        .any(|marker| body.starts_with(marker))
+        || (digits > 0
+            && body
+                .get(digits..)
+                .is_some_and(|tail| tail.starts_with(". ") || tail.starts_with(") ")));
+    quotes
+        .saturating_add(indent / 2)
+        .saturating_add(usize::from(item))
+}
+
+/// Rendered length of a literal: `\|` inside a table code span renders as `|`.
+fn literal_chars(span: &str) -> usize {
+    span.replace("\\|", "|").chars().count()
+}
+
+/// Splits a table row on every `|` that is not escaped as `\|`.
+fn split_unescaped_pipes(line: &str) -> Vec<&str> {
+    let mut cells = Vec::new();
+    let mut start = 0_usize;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '\\' => escaped = !escaped,
+            '|' if !escaped => {
+                cells.push(line.get(start..idx).unwrap_or(""));
+                start = idx.saturating_add(1);
+            }
+            _ => escaped = false,
+        }
+        if ch == '|' {
+            escaped = false;
+        }
+    }
+    cells.push(line.get(start..).unwrap_or(""));
+    cells
+}
+
+/// Length of the backtick run that starts at byte `at`.
+fn backtick_run(line: &str, at: usize) -> usize {
+    line.get(at..)
+        .unwrap_or("")
+        .chars()
+        .take_while(|c| *c == '`')
+        .count()
+}
+
+/// Every inline code span on `line`: a run of n backticks up to the next run of exactly n, with
+/// one padding space stripped from each side as `CommonMark` does.
+fn inline_code_spans(line: &str) -> Vec<&str> {
+    code_spans(line)
+        .into_iter()
+        .map(|(_, content)| content)
+        .collect()
+}
+
+/// Every inline code span on `line`: the byte range of the whole span, backticks included, and
+/// its content (see [`inline_code_spans`]).
+fn code_spans(line: &str) -> Vec<(Range<usize>, &str)> {
+    let mut spans = Vec::new();
+    let mut pos = 0_usize;
+    while let Some(found) = line.get(pos..).and_then(|rest| rest.find('`')) {
+        let open = pos.saturating_add(found);
+        let run = backtick_run(line, open);
+        let content_start = open.saturating_add(run);
+        let mut search = content_start;
+        let mut close = None;
+        while let Some(next) = line.get(search..).and_then(|rest| rest.find('`')) {
+            let at = search.saturating_add(next);
+            let len = backtick_run(line, at);
+            if len == run {
+                close = Some(at);
+                break;
+            }
+            search = at.saturating_add(len);
+        }
+        let Some(close) = close else {
+            pos = content_start;
+            continue;
+        };
+        let content = line.get(content_start..close).unwrap_or("");
+        let padded = content.len() > 2
+            && content.starts_with(' ')
+            && content.ends_with(' ')
+            && !content.trim().is_empty();
+        let end = close.saturating_add(run);
+        spans.push((
+            open..end,
+            if padded {
+                content
+                    .get(1..content.len().saturating_sub(1))
+                    .unwrap_or(content)
+            } else {
+                content
+            },
+        ));
+        pos = end;
+    }
+    spans
 }
 
 fn collect_files_by_ext(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -445,4 +1653,700 @@ fn collect_files_by_name(dir: &Path, target: &str, out: &mut Vec<PathBuf>) -> Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REL: &str = "apps/docs/docs/pages/x.mdx";
+
+    #[test]
+    fn frontmatter_flag_is_detected() {
+        assert!(
+            frontmatter_turns_off_ask_ai("---\ntitle: T\nshowAskAi: false\n---\n\n# T\n"),
+            "flag inside the frontmatter"
+        );
+        assert!(
+            !frontmatter_turns_off_ask_ai("---\ntitle: T\n---\n\nshowAskAi: false\n"),
+            "the flag after the frontmatter does not count"
+        );
+        assert!(
+            !frontmatter_turns_off_ask_ai("---\ntitle: T\nshowAskAi: true\n---\n"),
+            "true is not false"
+        );
+        assert!(
+            !frontmatter_turns_off_ask_ai("# T\nshowAskAi: false\n"),
+            "no frontmatter"
+        );
+    }
+
+    const NATIVE_CSS: &str = "@import '../glacier-tokens.generated.css';\n\
+        :root { --vocs-text-color-primary: var(--gl-ink); }\n\
+        td { white-space: nowrap; background-color: transparent; color: currentColor; }\n\
+        code { background: color-mix(in oklab, var(--gl-ink) 5.5%, transparent); }\n";
+
+    #[test]
+    fn theme_lint_rejects_important_layer_gradient_dark_and_colour_literals() {
+        assert_eq!(
+            docs_theme_violations(NATIVE_CSS, "export default {}"),
+            Vec::<String>::new(),
+            "tokens, color-mix, white-space, transparent and currentColor pass"
+        );
+        for bad in [
+            "a { color: var(--gl-ink) !important; }",
+            "@layer docs { a { color: var(--gl-ink); } }",
+            "a { background: linear-gradient(var(--gl-ink), transparent); }",
+            ".dark a { color: var(--gl-ink); }",
+            "a { color: #fff; }",
+            "a { color: #1542ba; }",
+            "a { color: rgb(0 0 0); }",
+            "a { color: oklch(0.5 0.1 260); }",
+            "a { color: color(display-p3 1 0 0); }",
+            "a { color: white; }",
+            "a { border-color: black; }",
+            "a { color: red; }",
+            "a { background: Canvas; }",
+            "a { border-color: rebeccapurple; }",
+            "a { color: var(--gl-ink) ! important; }",
+            "a { color: var(--gl-ink) !IMPORTANT; }",
+            "@LAYER docs { a { color: var(--gl-ink); } }",
+            "a { background: LINEAR-GRADIENT(var(--gl-ink), transparent); }",
+            "a { color: RGB(0 0 0); }",
+            "a { color: OKLCH(0.5 0.1 260); }",
+            "a { box-shadow: 0 0 2px Navy; }",
+            "a { --x: #1542ba; }",
+            ".vocs\\:px-4 { padding: 0; }",
+            "#vocs-content a { color: var(--gl-ink); }",
+            "a:not(#x) { color: var(--gl-ink); }",
+            ".heading-anchor { color: var(--gl-ink); }",
+            ".hpm-hero .twoslash-popup-code { color: var(--gl-ink); }",
+            "[class*='vocs'] { padding: 0; }",
+            ":where(a) { color: var(--gl-ink); }",
+            ":root:root { --vocs-text-color-primary: var(--gl-ink); }",
+            "a[data-v][data-v] { color: var(--gl-ink); }",
+            "code[data-v]:is([data-v]) { color: var(--gl-ink); }",
+            "code[data-v]:not(:not([data-v])) { color: var(--gl-ink); }",
+            "html:root { --vocs-text-color-primary: var(--gl-ink); }",
+            ":root:is(:root) { --vocs-text-color-primary: var(--gl-ink); }",
+            "[style*='dark'] h2[data-v] { color: var(--gl-ink); }",
+            "a[DATA-V][data-v] { color: var(--gl-ink); }",
+        ] {
+            let css = format!("{NATIVE_CSS}{bad}\n");
+            assert_eq!(
+                docs_theme_violations(&css, "export default {}").len(),
+                1,
+                "`{bad}` is one violation"
+            );
+        }
+        let two = format!("{NATIVE_CSS}a {{ color: light-dark(navy, ivory); }}\n");
+        assert_eq!(
+            docs_theme_violations(&two, "").len(),
+            2,
+            "each named colour is reported"
+        );
+        let plain = format!(
+            "{NATIVE_CSS}mark, menu {{ background: var(--gl-canvas); }}\n\
+             a:link:hover {{ color: var(--gl-ink); }}\n\
+             @media (min-width: 40rem) {{ a[data-v-active][target='_blank'] {{ color: currentColor; }} }}\n\
+             .hpm-btn {{ transition-property: background, color; will-change: background; }}\n\
+             .hpm-note::before {{ content: 'mark red'; padding: 0.5rem 1.25em; }}\n\
+             a[href$='.md'], a[data-x=\"#add\"] {{ & .hpm-x {{ line-height: 1.5; }} }}\n\
+             article[data-v-content] :not(pre) > code[data-v]:not(div[data-v-content] *) {{ white-space: nowrap; }}\n\
+             table[data-v]:has(td[data-v] > code):not(:has(th:nth-child(4))) {{ display: block; }}\n\
+             :is(th, td):first-child, a:is([data-x], [data-x][data-y]) {{ padding: 0; }}\n"
+        );
+        assert_eq!(
+            docs_theme_violations(&plain, ""),
+            Vec::<String>::new(),
+            "colour words in selectors, non-colour properties, strings and media queries pass, \
+             and so do our own classes, attribute values, an attribute on another element \
+             (an ancestor in `:not()`, a descendant in `:has()`) and alternatives that share one"
+        );
+        let shiki = format!("{NATIVE_CSS}.shiki .line {{ color: var(--gl-ink); }}\n");
+        assert_eq!(
+            docs_theme_violations(&shiki, "").len(),
+            2,
+            "each Vocs class is reported"
+        );
+        let id = docs_theme_violations(&format!("{NATIVE_CSS}#add {{ padding: 0; }}\n"), "");
+        assert!(
+            id.len() == 1 && id.first().is_some_and(|v| v.contains("id selector `#add`")),
+            "an id is an id, not a hex colour: {id:?}"
+        );
+        assert_eq!(
+            docs_theme_violations("a { color: var(--gl-ink); }", "").len(),
+            1,
+            "the palette import is required"
+        );
+        let extra = format!("{NATIVE_CSS}@import 'other.css';\n");
+        assert_eq!(
+            docs_theme_violations(&extra, "").len(),
+            1,
+            "no other import"
+        );
+    }
+
+    #[test]
+    fn shiki_replacements_are_tied_to_vocs_config() {
+        let config = "colorReplacements: {\n\
+            'github-light': { '#d73a49': '#b31d28', '#6a737d': 'var(--gl-ink-3)' },\n\
+            'github-dark-dimmed': { '#768390': 'var(--gl-ink-3)' },\n}";
+        assert!(
+            shiki_config_violations(config).is_empty(),
+            "the configured replacements pass"
+        );
+        let drifted = config.replace(
+            "'#6a737d': 'var(--gl-ink-3)'",
+            "'#6e7781': 'var(--gl-ink-3)'",
+        );
+        let violations = shiki_config_violations(&drifted);
+        assert!(
+            violations.len() == 1 && violations.first().is_some_and(|v| v.contains("'#6a737d'")),
+            "{violations:?}"
+        );
+        assert_eq!(
+            shiki_config_violations(&config.replace("github-dark-dimmed", "github-dark")).len(),
+            1,
+            "the theme name is part of the tie"
+        );
+        let moved = "themes: { light: 'github-light', dark: 'github-dark-dimmed' },\n\
+            colorReplacements: {\n\
+            'github-light': { '#d73a49': '#b31d28', '#6a737d': 'var(--gl-ink-3)', '#768390': 'var(--gl-ink-3)' },\n\
+            'github-dark-dimmed': {},\n}";
+        let violations = shiki_config_violations(moved);
+        assert!(
+            violations.len() == 1
+                && violations
+                    .first()
+                    .is_some_and(|v| v.contains("'#768390'") && v.contains("'github-dark-dimmed'")),
+            "a mapping under the wrong theme does not count: {violations:?}"
+        );
+        let outside = "'github-dark-dimmed': { '#768390': 'var(--gl-ink-3)' },\n\
+            colorReplacements: { 'github-light': { '#d73a49': '#b31d28', '#6a737d': 'var(--gl-ink-3)' } }";
+        assert_eq!(
+            shiki_config_violations(outside).len(),
+            1,
+            "a mapping outside colorReplacements does not count"
+        );
+    }
+
+    #[test]
+    fn theme_lint_rejects_head_style_injection() {
+        let config = "head: { style: [{ innerHTML: fs.readFileSync('styles.css', 'utf8') }] }";
+        let violations = docs_theme_violations(NATIVE_CSS, config);
+        assert_eq!(
+            violations.len(),
+            2,
+            "innerHTML and styles.css: {violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .all(|v| v.starts_with("apps/docs/vocs.config.ts: ")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn stale_api_pages_are_reported() {
+        let mut generated = GeneratedFiles::new();
+        generated.insert(String::from("docs/pages/api/index.mdx"), String::new());
+        generated.insert(String::from("docs/pages/api/system.mdx"), String::new());
+        let on_disk = [
+            String::from("index.mdx"),
+            String::from("old-tag.mdx"),
+            String::from("system.mdx"),
+        ];
+        assert_eq!(
+            stale_paths(&on_disk, &generated, "docs/pages/api"),
+            ["docs/pages/api/old-tag.mdx"],
+            "only the page no generator produced"
+        );
+
+        let dir = std::env::temp_dir().join(format!("xtask-stale-api-{}", std::process::id()));
+        let nested = dir.join("sub");
+        fs::create_dir_all(&nested).expect("temp dir");
+        for file in [
+            dir.join("index.mdx"),
+            nested.join("x.mdx"),
+            dir.join("notes.txt"),
+        ] {
+            fs::write(file, "").expect("temp file");
+        }
+        let found = override_pages_on_disk(&dir);
+        fs::remove_dir_all(&dir).expect("temp dir removed");
+        let found = found.expect("listing works");
+        assert_eq!(found, ["index.mdx", "sub/x.mdx"], "nested pages are listed");
+        assert_eq!(
+            stale_paths(&found, &generated, "docs/pages/api"),
+            ["docs/pages/api/sub/x.mdx"],
+            "a nested hand-added page is stale"
+        );
+        assert_eq!(
+            override_pages_on_disk(&dir).expect("missing dir"),
+            Vec::<String>::new(),
+            "a missing directory has no pages"
+        );
+    }
+
+    #[test]
+    fn long_prose_literal_is_flagged() {
+        let ok = format!("Run `{}` now.\n", "a".repeat(MAX_PROSE_LITERAL_CHARS));
+        assert!(
+            inline_literal_violations(REL, &ok).is_empty(),
+            "a literal at the limit passes"
+        );
+        let long = format!("Run `{}` now.\n", "a".repeat(MAX_PROSE_LITERAL_CHARS + 1));
+        let violations = inline_literal_violations(REL, &long);
+        assert_eq!(violations.len(), 1, "one violation: {violations:?}");
+        assert!(
+            violations.first().is_some_and(|v| v
+                .starts_with("apps/docs/docs/pages/x.mdx:1: inline literal `")
+                && v.contains("is 39 characters")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn table_literal_limit_is_42() {
+        let address = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+        let row = format!("| `usdc` | `{address}` |\n");
+        assert!(
+            inline_literal_violations(REL, &row).is_empty(),
+            "one EIP-55 address fits a table cell"
+        );
+        let longer = format!("| `usdc` | `{address}0` |\n");
+        assert_eq!(
+            inline_literal_violations(REL, &longer).len(),
+            1,
+            "43 characters is too long"
+        );
+        let prose = format!("Address `{address}` here.\n");
+        assert_eq!(
+            inline_literal_violations(REL, &prose).len(),
+            1,
+            "the same address is too long for prose"
+        );
+    }
+
+    #[test]
+    fn value_list_in_one_span_is_flagged_outside_the_key_column() {
+        assert!(
+            inline_literal_violations(REL, "| `-c, --config` | Path |\n").is_empty(),
+            "a key may hold an alias pair"
+        );
+        let packed = inline_literal_violations(REL, "| `--chain` | Chain: `mainnet, base` |\n");
+        assert_eq!(
+            packed.len(),
+            1,
+            "a packed value list is flagged: {packed:?}"
+        );
+        assert!(
+            inline_literal_violations(REL, "| `--chain` | Chain: `mainnet`, `base` |\n").is_empty(),
+            "one span per value passes"
+        );
+        for one_value in [
+            "| `mul_div` | Call it as `mul_div(a, b, c)` |\n",
+            "| `--json` | Prints `{\"a\": 1, \"b\": 2}` |\n",
+            "| `x` | Sorted by `[a, b]` |\n",
+            "| `y` | Separator `', '` |\n",
+        ] {
+            assert!(
+                inline_literal_violations(REL, one_value).is_empty(),
+                "a call, JSON, array or string is one value: `{one_value}`"
+            );
+        }
+    }
+
+    #[test]
+    fn fences_and_frontmatter_are_ignored() {
+        let long = "x".repeat(60);
+        let source = format!(
+            "---\ntitle: `{long}`\n---\n\nimport {{ A }} from '`{long}`'\n{{/* `{long}` */}}\n\n```bash\n`{long}`\n```\n\n| :--- | :--- |\nShort `ok`.\n"
+        );
+        assert!(
+            inline_literal_violations(REL, &source).is_empty(),
+            "frontmatter, imports, MDX comments and fences are skipped"
+        );
+        let after_fence = format!("```\ncode\n```\n`{long}`\n");
+        let violations = inline_literal_violations(REL, &after_fence);
+        assert!(
+            violations
+                .first()
+                .is_some_and(|v| v.starts_with("apps/docs/docs/pages/x.mdx:4:")),
+            "prose after a closed fence is checked again: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn key_cell_with_text_and_one_literal_is_flagged() {
+        let mixed = inline_literal_violations(
+            REL,
+            "| Items in one `for` comprehension | 4,096 | `E2013` |\n",
+        );
+        assert_eq!(mixed.len(), 1, "{mixed:?}");
+        assert_eq!(
+            inline_literal_violations(REL, "| max_items `n` | 1 |\n").len(),
+            1,
+            "an underscore inside a word is not emphasis"
+        );
+        assert!(
+            mixed.first().is_some_and(|v| v.contains("key cell")),
+            "{mixed:?}"
+        );
+        for ok in [
+            "| `--config` | Path |\n",
+            "| `-c, --config` | Path |\n",
+            "| [`hpm init`](/reference/cli/init) | Create a project |\n",
+            "| <StaticAssetLink path=\"/llms.txt\">`/llms.txt`</StaticAssetLink> | Index |\n",
+            "| `a` or `b` | Either |\n",
+            "| *Note* `x` | Emphasis is a sibling element |\n",
+            "| _note_ `x` | Underscore emphasis is one too |\n",
+            "| Plain key | Text with one `literal` |\n",
+        ] {
+            assert!(
+                inline_literal_violations(REL, ok).is_empty(),
+                "`{ok}` passes"
+            );
+        }
+    }
+
+    #[test]
+    fn headings_hold_no_inline_literals() {
+        let violations = inline_literal_violations(REL, "## Using `hpm plan`\n\n# Plain\n");
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert!(
+            violations
+                .first()
+                .is_some_and(|v| v.starts_with("apps/docs/docs/pages/x.mdx:1: heading")),
+            "{violations:?}"
+        );
+        assert!(
+            inline_literal_violations(REL, "#hashtag `x`\n").is_empty(),
+            "`#` without a space is not a heading"
+        );
+    }
+
+    #[test]
+    fn nested_lists_and_quotes_allow_shorter_literals() {
+        let lit = |n: usize| format!("`{}`", "a".repeat(n));
+        for (prefix, max) in [
+            ("", 38),
+            ("- ", 35),
+            ("1. ", 35),
+            ("  continued ", 35),
+            ("  - ", 32),
+            ("> ", 35),
+            ("> - ", 32),
+        ] {
+            assert!(
+                inline_literal_violations(REL, &format!("{prefix}{}\n", lit(max))).is_empty(),
+                "`{prefix}` allows {max}"
+            );
+            assert_eq!(
+                inline_literal_violations(REL, &format!("{prefix}{}\n", lit(max + 1))).len(),
+                1,
+                "`{prefix}` rejects {}",
+                max + 1
+            );
+        }
+    }
+
+    #[test]
+    fn escaped_pipes_count_as_one_character() {
+        let span = format!("{}\\|{}", "a".repeat(20), "b".repeat(21));
+        let row = format!("| `key` | `{span}` |\n");
+        assert!(
+            inline_literal_violations(REL, &row).is_empty(),
+            "`\\|` renders as one character, so 42 characters pass"
+        );
+        assert_eq!(
+            split_unescaped_pipes("| `a \\| b` | c |"),
+            ["", " `a \\| b` ", " c ", ""],
+            "an escaped pipe does not split the cell"
+        );
+        assert_eq!(
+            inline_code_spans("a `` b`c `` and `d`"),
+            ["b`c", "d"],
+            "a double-backtick span may hold a single backtick"
+        );
+    }
+}
+
+#[cfg(test)]
+mod hygiene_tests {
+    use std::fmt::Write as _;
+    use std::path::Path;
+
+    use super::{check_public_docs_hygiene, collect_public_doc_files, public_doc_violations};
+    use crate::heldout::{HeldOut, digest_of};
+    use crate::scratch::Scratch;
+
+    /// A synthetic stand-in; the real held-out addresses never appear in `xtask`.
+    const PLANTED: &str = "0x5eedc0de5eedc0de5eedc0de5eedc0de5eedc0de";
+
+    fn injected() -> [HeldOut; 1] {
+        [HeldOut {
+            id: "HO-T1",
+            digest: digest_of(PLANTED),
+        }]
+    }
+
+    #[test]
+    fn hygiene_flags_heldout_digest_in_mdx() {
+        let page = format!("# Guide\n\nTry `hpm analyze --address {PLANTED}`.\n");
+        let found = public_doc_violations(
+            "apps/docs/docs/pages/guides/analytics.mdx",
+            page.as_bytes(),
+            &injected(),
+        );
+        assert_eq!(
+            found,
+            [
+                "public-docs hygiene violation in apps/docs/docs/pages/guides/analytics.mdx:3: held-out benchmark address HO-T1 (ADR-010)"
+            ]
+        );
+    }
+
+    #[test]
+    fn hygiene_flags_heldout_digest_in_json_any_case_without_prefix() {
+        let data = format!(
+            "{{\n  \"example\": \"{}\"\n}}\n",
+            PLANTED.trim_start_matches("0x").to_uppercase()
+        );
+        let found = public_doc_violations(
+            "apps/docs/docs/public/data/commands.json",
+            data.as_bytes(),
+            &injected(),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found.iter().all(|v| v.contains("commands.json:2:")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn hygiene_flags_heldout_digest_behind_character_references() {
+        // The page source holds no hex run, yet the built HTML (and its Markdown mirror and
+        // llms-full.txt) shows the address in plain text.
+        let encoded = PLANTED.bytes().fold(String::new(), |mut out, byte| {
+            let _ = write!(out, "&#{byte};");
+            out
+        });
+        let page = format!("# Guide\n\nHolder: <code>{encoded}</code>\n");
+        let found = public_doc_violations(
+            "apps/docs/docs/pages/guides/holder.mdx",
+            page.as_bytes(),
+            &injected(),
+        );
+        assert_eq!(
+            found,
+            [
+                "public-docs hygiene violation in apps/docs/docs/pages/guides/holder.mdx:3: held-out benchmark address HO-T1 (ADR-010)"
+            ]
+        );
+    }
+
+    #[test]
+    fn hygiene_flags_includes_that_leave_the_docs_root() {
+        let page = "# Notes\n\n{/*\n// [!include ~/../../../.opengrep/rules/hpm-rust-security.yaml]\n*/}\n\
+                    // [!include ~/pages/../../STATE.md]\n\
+                    // [!include ~/snippets/rust/../ex.rs:region]\n";
+        let found = public_doc_violations(
+            "apps/docs/docs/pages/guides/notes.mdx",
+            page.as_bytes(),
+            &injected(),
+        );
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found
+                .first()
+                .is_some_and(|v| v.contains("../../../.opengrep/rules/hpm-rust-security.yaml"))
+                && found
+                    .get(1)
+                    .is_some_and(|v| v.contains("pages/../../STATE.md")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn hygiene_flags_reference_to_example_04_on_the_site() {
+        for reference in [
+            "examples/desired-state/04-saero-revenue-split.hcl",
+            "see examples/desired-state/04",
+            "../../../examples//desired-state/04-saero-revenue-split.hcl",
+            "../../../examples/desired-state/./04-saero-revenue-split.hcl",
+            "examples\\desired-state\\04-saero-revenue-split.hcl",
+        ] {
+            let found = public_doc_violations(
+                "apps/docs/docs/pages/guides/desired-state.mdx",
+                reference.as_bytes(),
+                &injected(),
+            );
+            assert_eq!(found.len(), 1, "{reference}: {found:?}");
+            assert!(found.iter().all(|v| v.contains("example 04")), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn hygiene_keeps_existing_token_rules() {
+        let found = public_doc_violations(
+            "apps/docs/docs/public/data/crates-index.json",
+            br#"{"see": "docs/reviews/phase1.md"}"#,
+            &injected(),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        let found = public_doc_violations(
+            "apps/docs/docs/pages/guides/signing.mdx",
+            br#"never write private_key = "0x..." in a config file"#,
+            &injected(),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        let readme = public_doc_violations(
+            "README.md",
+            b"see docs/reviews/ and .reference/x",
+            &injected(),
+        );
+        assert_eq!(
+            readme.len(),
+            1,
+            "README may cite docs/reviews/ but not .reference/: {readme:?}"
+        );
+    }
+
+    #[test]
+    fn hygiene_reads_files_with_nul_bytes_and_passes_clean_ones() {
+        let mut png = vec![0x89, b'P', b'N', b'G', 0];
+        png.extend_from_slice(PLANTED.as_bytes());
+        assert_eq!(
+            public_doc_violations("apps/docs/docs/public/images/ui/x.png", &png, &injected()).len(),
+            1,
+            "a NUL byte hides nothing"
+        );
+        let utf16: Vec<u8> = "see examples/desired-state/04\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            public_doc_violations("apps/docs/docs/pages/notes.txt", &utf16, &injected()).len(),
+            1,
+            "UTF-16 text is read as text"
+        );
+        assert_eq!(
+            public_doc_violations(
+                "apps/docs/docs/pages/index.mdx",
+                b"# hpm\n\nAddresses like 0x0000000000000000000000000000000000000001 are fine.\n",
+                &injected()
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn hygiene_collects_every_site_file_but_build_output() {
+        let scratch = Scratch::new("hygiene-collect");
+        for rel in [
+            "docs/pages/a.mdx",
+            "docs/public/data/commands.json",
+            "docs/public/schemas/hcl.schema.json",
+            "docs/snippets/rust/ex.rs",
+            "docs/styles.css",
+            "node_modules/pkg/index.json",
+            "docs/dist/public/llms.txt",
+            ".vocs/cache.json",
+            "docs/pages/dist/forced.mdx",
+            "docs/public/dist/forced.json",
+            "docs/pages/node_modules/page.mdx",
+            "docs/pages/.vocs/page.mdx",
+        ] {
+            scratch.write(rel, b"x");
+        }
+        let mut files = Vec::new();
+        collect_public_doc_files(scratch.root(), Path::new(""), &mut files).expect("collect");
+        let mut rels: Vec<String> = files
+            .iter()
+            .map(|p| {
+                p.strip_prefix(scratch.root())
+                    .expect("under the scratch dir")
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        rels.sort();
+        assert_eq!(
+            rels,
+            [
+                "docs/pages/.vocs/page.mdx",
+                "docs/pages/a.mdx",
+                "docs/pages/dist/forced.mdx",
+                "docs/pages/node_modules/page.mdx",
+                "docs/public/data/commands.json",
+                "docs/public/dist/forced.json",
+                "docs/public/schemas/hcl.schema.json",
+                "docs/snippets/rust/ex.rs",
+                "docs/styles.css",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hygiene_fails_on_a_dangling_symlink_under_public() {
+        let scratch = Scratch::new("hygiene-dangling");
+        scratch.write("apps/docs/docs/public/data/commands.json", b"{}");
+        std::os::unix::fs::symlink(
+            "does-not-exist.json",
+            scratch.root().join("apps/docs/docs/public/gone.json"),
+        )
+        .expect("plant a dangling symlink");
+        let mut violations = Vec::new();
+        let err = check_public_docs_hygiene(scratch.root(), &mut violations)
+            .expect_err("an entry the check cannot read must fail it");
+        assert!(err.contains("apps/docs/docs/public/gone.json"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hygiene_follows_no_symlink_on_the_site_or_at_the_root() {
+        // A live link, to a file or a directory, would scan (and publish) content from another
+        // path; the walk reports it instead of following it.
+        for (tag, link, target) in [
+            (
+                "file",
+                "apps/docs/docs/pages/linked.mdx",
+                "../../../../STATE.md",
+            ),
+            ("dir", "apps/docs/docs/pages/linked", "../../../../docs"),
+            ("root", "README.md", "STATE.md"),
+        ] {
+            let scratch = Scratch::new(&format!("hygiene-link-{tag}"));
+            scratch.write("STATE.md", b"# state\n");
+            scratch.write("docs/reviews/r.md", b"# review\n");
+            scratch.write("apps/docs/docs/pages/index.mdx", b"# hpm\n");
+            std::os::unix::fs::symlink(target, scratch.root().join(link)).expect("plant");
+            let mut violations = Vec::new();
+            let err = check_public_docs_hygiene(scratch.root(), &mut violations)
+                .expect_err("a symlink is not followed");
+            assert!(
+                err.contains(link) && err.contains("symlink"),
+                "{tag}: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hygiene_skips_linked_build_output_by_name() {
+        // `node_modules` is often a link into a shared store; build output is skipped by name.
+        let scratch = Scratch::new("hygiene-linked-deps");
+        scratch.write("store/pkg/index.json", b"x");
+        scratch.write("apps/docs/docs/pages/index.mdx", b"# hpm\n");
+        std::os::unix::fs::symlink("../../store", scratch.root().join("apps/docs/node_modules"))
+            .expect("plant");
+        let mut violations = Vec::new();
+        check_public_docs_hygiene(scratch.root(), &mut violations).expect("clean");
+        assert_eq!(violations, Vec::<String>::new());
+    }
 }
