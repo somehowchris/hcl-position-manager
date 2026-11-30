@@ -2,6 +2,8 @@
 
 Self-contained, SHA-256-pinned HCL2 DeFi strategies targeting **Base**, compiled with zero floating-point arithmetic (`hpm-kernel` checked 256-bit math) and verified by CI via `hpm check --strict` and `hpm plan`.
 
+> **Plan-only today.** These three strategies compile and plan, but they are not executable end to end: their action verbs (`deposit`, `claim`, `swap`, `update`) do not lower to transaction bytes, `read` blocks are not executed, and live values arrive through `--var` (backlog `BL-106`, reopened). The declarative desired-state engine of Phase 6 ([ADR-028](../docs/adr/028-declarative-desired-state-model.md)) replaces them: example 01 is rewritten in schema `2.0.0` and executed on a Base fork in DS-1, example 02 in DS-4, and example 03 stays schema `1.x` until DS-6. The `hpm execute` walkthrough below needs a deployed `HpmPostConditionGuard`, which no chain has yet.
+
 Every strategy imports canonical `ADR-025` protocol modules from `protocols/*/protocol.hcl` pinned to their exact content SHA-256 digests and enforces a strict `risk_mandate` (zero raw calldata, zero metamorphic contracts, zero unlimited approvals, explicit health/slippage bounds).
 
 ---
@@ -13,6 +15,12 @@ Every strategy imports canonical `ADR-025` protocol modules from `protocols/*/pr
 | [`01-aave-v3-lending.hcl`](01-aave-v3-lending.hcl) | Aave v3 (`base`) | Passive Base USDC lending (`aBasUSDC`), 1.50x min health floor, 50 bps slippage/drain cap, optional wallet liquidity reserve (`--var reserve_buffer_bps=500`), projected annual/monthly yield outputs. |
 | [`02-aerodrome-cl-autocompound.hcl`](02-aerodrome-cl-autocompound.hcl) | Aerodrome Slipstream CL (`base`) | Tight USDC–USDT CLMM position (`tick(-10)..tick(10)`) with on-the-fly optimal compounding reassessment (`optimal_compound_cadence` + `compound_apy_bps`), live swap/gas fee sensitivity via `--var`, and 4 trigger modes including marginal-gas `on_execution` piggybacking. |
 | [`03-base-stablecoin-portfolio.hcl`](03-base-stablecoin-portfolio.hcl) | Aerodrome CL + Morpho Blue + Moonwell + Aave v3 (`base`) | Exact dust-free `10% / 50% / 20% / 20%` stablecoin treasury (`sum == total_capital_usdc` for any input), weighted blended net APY, and generalized cross-protocol harvest sweep via `plan_compound_sweep(...)` with organic `underweight_rebalance` drift reduction and sub-dust gas gating. |
+
+---
+
+## Desired-State Targets (`desired-state/`)
+
+[`desired-state/`](desired-state/) holds strategies written in schema `2.0.0`, which compile only once the Phase 6 phase that implements them lands; CI's examples suite skips that directory until then. Example 04 there is the second north star (DS-4b): three staked-AERO positions whose revenue goes 80 % back into the stakes and 20 % across seven tokenized-stock vaults, chosen by the pool each unit of revenue came from. It names held-out account `HO-02` as its holder under owner decision D6; that address is never copied anywhere else, and fork proofs read it from the file at run time.
 
 ---
 
