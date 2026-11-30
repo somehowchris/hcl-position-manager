@@ -37,12 +37,11 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use alloy_eips::{BlockId, RpcBlockHash};
 use alloy_primitives::{Address, B256, Bytes, Selector, U256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
 use alloy_sol_types::SolError;
 use hpm_exec::BroadcastClock;
-use hpm_rpc::SnapshotHeader;
+use hpm_rpc::{PinnedCallOutcome, SnapshotHeader};
 use url::{Host, Url};
 
 use crate::error::ForkProofError;
@@ -497,24 +496,18 @@ impl<'h> BlockReads<'h> {
             .to(probe.to)
             .value(probe.value)
             .input(TransactionInput::new(Bytes::clone(&probe.input)));
-        let block = BlockId::Hash(RpcBlockHash::from_hash(self.at.hash, Some(true)));
-        let outcome: Result<Bytes, LinkError> = self
+        let outcome = self
             .harness
-            .link()
-            .request(NodeMethod::Call, (request, block))
+            .erpc()
+            .eth_call_pinned_request(self.harness.chain(), self.at.hash, request)
             .await;
         self.harness.require_own_answer()?;
-        let observation = match outcome {
-            Ok(_) => GateObservation::Succeeded,
-            Err(LinkError::Rpc {
-                code,
-                message,
-                data,
-                ..
-            }) if is_revert(code, &message) => GateObservation::Reverted {
-                data: data.unwrap_or_default(),
-            },
-            Err(err) => return Err(node_rpc(NodeMethod::Call, err)),
+        let observation = match outcome.map_err(|err| ForkProofError::NodeRpc {
+            method: NodeMethod::Call.name(),
+            detail: err.to_string(),
+        })? {
+            PinnedCallOutcome::Success(_) => GateObservation::Succeeded,
+            PinnedCallOutcome::Reverted(data) => GateObservation::Reverted { data: Bytes(data) },
         };
         Ok(GateReading::new(self.at.hash, observation))
     }
@@ -1182,11 +1175,6 @@ fn check_advance(
         });
     }
     Ok(())
-}
-
-/// JSON-RPC code 3 is an execution revert; some nodes only say so in the message.
-fn is_revert(code: i64, message: &str) -> bool {
-    code == 3 || message.contains("revert")
 }
 
 #[cfg(test)]
@@ -2421,13 +2409,6 @@ mod tests {
                 "{url}"
             );
         }
-    }
-
-    #[test]
-    fn chain_clock_reverts_are_recognised_by_code_or_message() {
-        assert!(is_revert(3, "execution reverted: custom error 0xaa9a98df"));
-        assert!(is_revert(-32_003, "execution reverted"));
-        assert!(!is_revert(-32_000, "header not found"));
     }
 
     #[test]

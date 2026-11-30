@@ -135,13 +135,12 @@ impl Upstream {
 
     /// The upstream on `HPM_ERPC_URL`, else the default local gateway.
     fn from_env() -> Self {
-        let base_url = std::env::var(ERPC_URL_ENV)
-            .ok()
+        let base_url = std::env::var(ERPC_URL_ENV).ok();
+        let base_url = base_url
+            .as_deref()
             .filter(|url| !url.is_empty())
-            .unwrap_or_else(|| DEFAULT_ERPC_BASE_URL.to_owned());
-        Self::from_base_url(&base_url).unwrap_or_else(|err| {
-            panic!("{ERPC_URL_ENV}={base_url} is not an eRPC gateway hpm may read through: {err}")
-        })
+            .unwrap_or(DEFAULT_ERPC_BASE_URL);
+        Self::from_base_url(base_url).expect("HPM_ERPC_URL is an approved eRPC gateway")
     }
 
     /// The header of [`PIN_BLOCK`].
@@ -149,9 +148,7 @@ impl Upstream {
         self.erpc
             .fetch_snapshot_header(Chain::Base, BlockNumberOrTag::Number(PIN_BLOCK))
             .await
-            .unwrap_or_else(|err| {
-                panic!("eRPC serves Base block {PIN_BLOCK} (an archive upstream is needed): {err}")
-            })
+            .expect("eRPC serves the pinned Base block through an archive upstream")
     }
 
     /// `eth_call` at `header`'s block through eRPC's archive tier (`eth_call_archive`, SPEC-08
