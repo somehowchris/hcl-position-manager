@@ -54,12 +54,13 @@ fn backend_capabilities_match_spec_matrix() {
     assert!(!mc3.flags.contains(BackendCapFlags::RUNTIME_RETURN_WIRING));
     assert_eq!(mc3.max_state_slots, 0);
 
+    assert!(!mc3.flags.contains(BackendCapFlags::HOLDER_IS_MSG_SENDER));
+    assert!(!mc3.flags.contains(BackendCapFlags::HOLDER_IS_TX_ORIGIN));
+
     let raw = backend_capabilities(ExecutionTarget::RawCalldata);
     assert!(!raw.flags.contains(BackendCapFlags::ATOMIC_MULTI_CALL));
-    assert!(
-        raw.flags
-            .contains(BackendCapFlags::PRESERVES_ORIGIN_MSG_SENDER)
-    );
+    assert!(raw.flags.contains(BackendCapFlags::HOLDER_IS_MSG_SENDER));
+    assert!(raw.flags.contains(BackendCapFlags::HOLDER_IS_TX_ORIGIN));
 }
 
 #[test]

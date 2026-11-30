@@ -263,16 +263,16 @@
     },
     {
       "key_enums": [
+        "AccountCode",
+        "AccountError",
+        "AccountStack",
         "AlertSeverity",
         "AnomalyKind",
         "AssetKind",
         "AsyncBoundaryStatus",
         "AsyncExecutionStrategy",
-        "Availability",
-        "AvailabilityJoinError",
-        "BorrowAuthority",
-        "Chain",
-        "CostBasisMethod"
+        "Atomicity",
+        "Availability"
       ],
       "key_functions": [
         "mul_div_u256",
@@ -294,15 +294,15 @@
       ],
       "name": "hpm-domain",
       "public_api_counts": {
-        "consts": 1,
-        "enums": 38,
+        "consts": 2,
+        "enums": 48,
         "functions": 2,
-        "structs": 70,
+        "structs": 80,
         "traits": 0,
         "type_aliases": 0
       },
       "rustdoc_path": "/rustdoc/hpm_domain/index.html",
-      "summary": "Core domain ontology, closed availability and staging types, 56 stable `DiagCode` diagnostics, `RiskMandate` guardrails, and canonical `schema_version = \"1.0.0\"` JSON DTOs.",
+      "summary": "Core domain ontology, closed availability and staging types, the stable `DiagCode` diagnostics, `RiskMandate` guardrails, and canonical `schema_version = \"1.0.0\"` JSON DTOs.",
       "version": "0.1.0",
       "workspace_deps": [
         "hpm-kernel"
@@ -381,7 +381,8 @@
         "SealedProxyExpectation"
       ],
       "key_functions": [
-        "backend_capabilities"
+        "backend_capabilities",
+        "holder_capabilities"
       ],
       "key_structs": [
         "ActionGraph",
@@ -401,7 +402,7 @@
       "public_api_counts": {
         "consts": 0,
         "enums": 9,
-        "functions": 1,
+        "functions": 2,
         "structs": 18,
         "traits": 0,
         "type_aliases": 0
