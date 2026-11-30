@@ -60,19 +60,47 @@ jobs:
           sudo install -m 0755 "${TMPDIR}/${OPENGREP_ASSET}" /usr/local/bin/opengrep
           opengrep --version
           : > "${TMPDIR}/empty.semgrepignore"
+          # Every flag below is mirrored by .opengrep/check-fixtures.py, which fails on drift.
+          # --disable-nosem: an inline `nosemgrep`/`nosem`/`noopengrep` comment hides nothing;
+          # such a finding is still reported (marked ignored) and fails the check below.
+          # --max-target-bytes 0: no file is skipped for its size.
+          # Excludes are anchored at the root (`/target`), so a folder of that name deeper in
+          # the tree (crates/x/src/target/) is still scanned. The rule fixtures are scanned by
+          # the next step, under their real paths.
           opengrep scan \
             --semgrepignore-filename "${TMPDIR}/empty.semgrepignore" \
-            --exclude target \
-            --exclude node_modules \
-            --exclude contracts/out \
-            --exclude contracts/cache \
-            --exclude contracts/lib \
+            --disable-nosem \
+            --max-target-bytes 0 \
+            --exclude /target \
+            --exclude /node_modules \
+            --exclude /apps/web/node_modules \
+            --exclude /apps/docs/node_modules \
+            --exclude /contracts/out \
+            --exclude /contracts/cache \
+            --exclude /contracts/lib \
+            --exclude /.opengrep/fixtures \
             --config .opengrep/rules/hpm-rust-security.yaml \
             --config .opengrep/rules/hpm-scripts-security.yaml \
             --config .opengrep/rules/hpm-solidity-security.yaml \
             --config .opengrep/rules/hpm-web-guards.yaml \
             --sarif --output reports/opengrep.sarif \
+            --json-output reports/opengrep.json \
             --error .
+          # `--error` does not count a finding a nosem comment marks ignored, so the gate counts
+          # every result itself, ignored ones included, and every scan error.
+          python3 - reports/opengrep.json <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          results, errors = report.get("results", []), report.get("errors", [])
+          for r in results:
+              tag = " (marked ignored by an inline comment)" if r["extra"].get("is_ignored") else ""
+              print(f'{r["path"]}:{r["start"]["line"]}: {r["check_id"]}{tag}')
+          for e in errors:
+              print(f"opengrep error: {e}")
+          if results or errors:
+              sys.exit(f"opengrep: {len(results)} finding(s), {len(errors)} error(s)")
+          print("opengrep: 0 findings, 0 errors")
+          PY
       - name: Check Opengrep Rules Against Their Fixtures
         # Every rule change must keep `.opengrep/fixtures/` reporting exactly its annotated findings.
         run: python3 .opengrep/check-fixtures.py --opengrep /usr/local/bin/opengrep
