@@ -25,6 +25,7 @@
 extern crate std;
 
 pub mod allocation_and_rewrites;
+pub mod archetype;
 pub mod fixed_point;
 pub mod risk_guards;
 pub mod schedule_and_approval;
@@ -36,6 +37,7 @@ pub use allocation_and_rewrites::{
     aggregate_tree_nav, net_opposing_flows, pro_rata_allocate_u128, verify_claim_attribution,
     verify_flow_rewrite, verify_netting_rewrite,
 };
+pub use archetype::{WEEK_SECS, ve_end_for_weeks, ve_extension_weeks, week_floor};
 pub use fixed_point::{
     BPS_DENOMINATOR, KernelMathError, Rounding, U256Limbs, apply_bps_u64, apply_bps_u128,
     apply_bps_u256, checked_mul_div_u64, checked_mul_div_u128, checked_mul_div_u256, gcd_u128,
