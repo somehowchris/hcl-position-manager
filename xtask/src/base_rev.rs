@@ -36,7 +36,7 @@
 //! pass on an empty tree or a full swap. Re-pin both sides together: the `rev`s in `Cargo.toml`
 //! and `BASE_NODE_COMMIT` with the base-anvil release built from it.
 //!
-//! `BASE_NODE_COMMIT` is read with Bash's own word rule ([`pin_assignment`]); the weekly
+//! `BASE_NODE_COMMIT` is read with Bash's own word rule ([`pin_assignment`]); the daily
 //! `base-upgrade-watch.yml` reads it through `xtask base-watch pins`, the same parser, and holds
 //! base-anvil's lock, manifest and Cargo config to the names of the same checkout
 //! ([`pinned_checkout`], [`overrides_in`]).

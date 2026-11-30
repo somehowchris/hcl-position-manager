@@ -1,7 +1,7 @@
 //! `xtask base-watch`: the parsing behind `.github/workflows/base-upgrade-watch.yml` (design
 //! §5.9, "Upgrades the pin does not know").
 //!
-//! The weekly workflow fetches files from GitHub with `gh api` and hands them to these
+//! The daily workflow fetches files from GitHub with `gh api` and hands them to these
 //! subcommands, so every rule it applies is Rust with unit tests rather than `sed`, `awk` and
 //! `grep`:
 //!
