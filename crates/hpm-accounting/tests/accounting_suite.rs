@@ -13,17 +13,20 @@
     reason = "integration test fixture helpers assert setup invariants with expect"
 )]
 
+use std::collections::BTreeSet;
+
 use alloy_primitives::{Address, B256, U256, address};
 use hpm_accounting::{
-    AccountingError, AcquisitionRequest, CashFlowKind, ClaimAttribution, ClaimGraph,
-    CustodyRootKey, DebtRepaymentMode, DenomDisplaySpec, DisposalRequest, DisposalResult,
-    DistributionRequest, DualValuationPolicy, HISTORICAL_CSV_HEADER, HistoricalCheckpointInput,
-    HistoricalPositionCheckpoint, LayerAttribution, LedgerOperation, LiabilityClaim, LotLedger,
-    MwrHorizon, MwrOutcome, OwnershipClaim, PortfolioBuildInput, PositionLayerSpec, SignedU256,
-    TimedCashFlow, TransferRequest, UnwindValuationInput, WideTimedCashFlow,
-    aggregate_held_dual_valuations, build_historical_analytics_export, build_portfolio_snapshot,
-    compute_dual_valuation, compute_mwr_bps, compute_mwr_outcome, compute_mwr_outcome_wide,
-    compute_prefix_mwr_series, export_historical_csv, export_historical_json, format_unix_secs_utc,
+    AccountingError, AcquisitionRequest, AcquisitionSeq, CashFlowKind, ClaimAttribution,
+    ClaimGraph, CustodyRootKey, DebtRepaymentMode, DenomDisplaySpec, DisposalRequest,
+    DisposalResult, DistributionRequest, DualValuationPolicy, HISTORICAL_CSV_HEADER,
+    HistoricalCheckpointInput, HistoricalPositionCheckpoint, LayerAttribution, LedgerOperation,
+    LiabilityClaim, LotLedger, MwrHorizon, MwrOutcome, OwnershipClaim, PortfolioBuildInput,
+    PositionLayerSpec, SignedU256, TaxLot, TimedCashFlow, TransferRequest, TransferResult,
+    UnwindValuationInput, WideTimedCashFlow, aggregate_held_dual_valuations,
+    build_historical_analytics_export, build_portfolio_snapshot, compute_dual_valuation,
+    compute_mwr_bps, compute_mwr_outcome, compute_mwr_outcome_wide, compute_prefix_mwr_series,
+    export_historical_csv, export_historical_json, format_unix_secs_utc,
 };
 use hpm_domain::{
     AssetId, BlockRef, Bps, Chain, CostBasisMethod, Debt, Health, InefficiencyStatus, Known,
@@ -31,7 +34,8 @@ use hpm_domain::{
     ValuationOutcome, YieldComponentKind,
 };
 use hpm_kernel::{CustodyNodeMode, pro_rata_allocate_u128};
-use proptest::prelude::{ProptestConfig, proptest};
+use proptest::collection::vec as vec_of;
+use proptest::prelude::{ProptestConfig, any, proptest};
 
 // Synthetic deterministic test addresses (100% general, zero real wallet addresses).
 const OWNER: Address = address!("0x1111111111111111111111111111111111111111");
@@ -2424,15 +2428,10 @@ fn assert_claim_split_journal(
             )
         })
         .collect();
-    let moved_lot = if method == CostBasisMethod::WeightedAverage {
-        "tx-1:3/weighted_avg_pool"
-    } else {
-        "tx-1:3/claim"
-    };
     assert_eq!(
         vault_lots,
         [(
-            moved_lot,
+            "tx-1:3/claim",
             CLAIMED_AT,
             U256::from(600u64),
             U256::from(299u64)
@@ -3017,6 +3016,483 @@ proptest! {
             ledger.verify_pnl_conservation(U256::ZERO, U256::from(end_mark)).expect("conservation"),
             "{method:?}: claim, split, transfer and distribution must conserve PnL"
         );
+    }
+}
+
+// --- Lot identity and lineage across transfers (PR-09 review) --------------------------------
+
+/// Moves `quantity` of `REWARD` from `from` to `to` at `at`, naming `specific_lot_id` if given.
+fn move_reward(
+    ledger: &mut LotLedger,
+    transfer_id: &str,
+    (from, to): (&PositionId, &PositionId),
+    quantity: u64,
+    specific_lot_id: Option<String>,
+) -> TransferResult {
+    ledger
+        .record_internal_transfer(TransferRequest {
+            specific_lot_id,
+            ..reward_transfer(transfer_id, from, to, quantity)
+        })
+        .expect("fixture transfer")
+}
+
+/// Two lots acquired in one block keep their order through a round trip: moving the first out and
+/// back must not put it behind the second (review P1-1).
+#[test]
+fn lot_ledger_round_trip_keeps_the_order_of_lots_acquired_in_one_block() {
+    let a = PositionId::new("same_block_a").expect("id");
+    let b = PositionId::new("same_block_b").expect("id");
+    let seeded = || {
+        let mut ledger = LotLedger::new(BASE_CURRENCY, CostBasisMethod::Fifo);
+        acquire_reward_at(&mut ledger, &a, "first", 100, 1, 10);
+        acquire_reward_at(&mut ledger, &a, "second", 100, 1, 30);
+        ledger
+    };
+    let without_transfers = sell_reward(&mut seeded(), &a, 1, 50, None);
+    assert_eq!(without_transfers.relieved_cost_base, U256::from(10u64));
+
+    let mut ledger = seeded();
+    move_reward(&mut ledger, "t1", (&a, &b), 1, None);
+    move_reward(&mut ledger, "t2", (&b, &a), 1, None);
+    let after_round_trip = sell_reward(&mut ledger, &a, 1, 50, None);
+    assert_eq!(
+        (
+            after_round_trip.relieved_cost_base,
+            after_round_trip.realized_pnl_base
+        ),
+        (
+            without_transfers.relieved_cost_base,
+            without_transfers.realized_pnl_base
+        ),
+        "the lot acquired first in the block is still relieved first"
+    );
+}
+
+/// A weighted-average transfer moves every lot with its own acquisition date and quantity, and
+/// spreads the pool's basis over them (review P1-2).
+#[test]
+fn lot_ledger_weighted_average_transfer_keeps_each_lots_acquisition_date() {
+    let a = PositionId::new("average_a").expect("id");
+    let b = PositionId::new("average_b").expect("id");
+    let mut ledger = LotLedger::new(BASE_CURRENCY, CostBasisMethod::WeightedAverage);
+    acquire_reward_at(&mut ledger, &a, "early", 10, 1, 10);
+    acquire_reward_at(&mut ledger, &a, "late", 20, 1, 30);
+
+    let moved = move_reward(&mut ledger, "t1", (&a, &b), 2, None);
+    assert_eq!(moved.moved_cost_base, U256::from(40u64));
+    assert_eq!(
+        lots_of(&ledger, &b),
+        [
+            (
+                "t1/early".to_owned(),
+                10,
+                U256::from(1u64),
+                U256::from(20u64)
+            ),
+            (
+                "t1/late".to_owned(),
+                20,
+                U256::from(1u64),
+                U256::from(20u64)
+            ),
+        ],
+        "each unit keeps its acquisition date and carries the average cost"
+    );
+}
+
+/// Slices of one lot that a round trip splits are relieved against their combined basis once they
+/// are reunited, as if they had never moved (review P2-1).
+#[test]
+fn lot_ledger_partial_round_trip_relieves_the_reunited_lot_against_its_whole_basis() {
+    let a = PositionId::new("reunite_a").expect("id");
+    let b = PositionId::new("reunite_b").expect("id");
+    for method in [CostBasisMethod::Fifo, CostBasisMethod::SpecificId] {
+        let seeded = || {
+            let mut ledger = LotLedger::new(BASE_CURRENCY, method);
+            acquire_reward_at(&mut ledger, &a, "lot", 100, 5, 2);
+            ledger
+        };
+        let mut plain = seeded();
+        let without_transfers = sell_reward(&mut plain, &a, 3, 3, specific_lot(method, "lot"));
+        assert_eq!(without_transfers.relieved_cost_base, U256::from(1u64));
+
+        let mut ledger = seeded();
+        move_reward(&mut ledger, "t1", (&a, &b), 2, specific_lot(method, "lot"));
+        move_reward(
+            &mut ledger,
+            "t2",
+            (&b, &a),
+            2,
+            specific_lot(method, "t1/lot"),
+        );
+        assert_eq!(
+            lots_of(&ledger, &a),
+            [("lot".to_owned(), 100, U256::from(5u64), U256::from(2u64))],
+            "{method:?}: the returning slice rejoins its lot"
+        );
+        let after_round_trip = sell_reward(&mut ledger, &a, 3, 3, specific_lot(method, "lot"));
+        assert_eq!(
+            (
+                after_round_trip.relieved_cost_base,
+                after_round_trip.realized_pnl_base
+            ),
+            (
+                without_transfers.relieved_cost_base,
+                without_transfers.realized_pnl_base
+            ),
+            "{method:?}: ⌊2·3/5⌋ = 1, as without the round trip"
+        );
+        assert_eq!(lots_of(&ledger, &a), lots_of(&plain, &a));
+    }
+}
+
+/// Weighted-average relief keeps every lot under its own id, so no synthetic id can collide with
+/// an acquisition (review P2-2).
+#[test]
+fn lot_ledger_weighted_average_relief_keeps_lot_ids_unique() {
+    let a = PositionId::new("average_ids").expect("id");
+    let mut ledger = LotLedger::new(BASE_CURRENCY, CostBasisMethod::WeightedAverage);
+    acquire_reward_at(&mut ledger, &a, "a", 100, 10, 100);
+    acquire_reward_at(&mut ledger, &a, "b", 200, 10, 300);
+    let sale = sell_reward(&mut ledger, &a, 5, 100, None);
+    assert_eq!(sale.relieved_cost_base, U256::from(100u64), "⌊400·5/20⌋");
+    acquire_reward_at(&mut ledger, &a, "weighted_avg_pool", 300, 1, 1);
+
+    let ids: Vec<String> = lots_of(&ledger, &a)
+        .into_iter()
+        .map(|(lot_id, ..)| lot_id)
+        .collect();
+    assert_eq!(
+        ids,
+        ["a", "b", "weighted_avg_pool"],
+        "every open lot keeps the id it was acquired under"
+    );
+    assert_eq!(
+        ledger.remaining_cost_basis_for_position(&a).expect("basis"),
+        U256::from(301u64)
+    );
+}
+
+/// An acquisition of the round-trip property: `(home position, acquired at, quantity, basis)`.
+type LotSeed = (usize, u64, u64, u64);
+
+/// A transfer or sale of the round-trip property: `(position, destination, lot pick, share in
+/// bps)`; a sale has no destination.
+type StepSeed = (usize, usize, usize, u64);
+
+/// A lot apart from its id, which a round trip may change: `(acquisition, acquired at, original
+/// quantity, remaining quantity, basis)`.
+type Lineage = (AcquisitionSeq, u64, U256, U256, U256);
+
+/// A relief apart from lot ids: `(relieved basis, realised PnL, (acquisition, acquired at,
+/// quantity, basis) per slice)`.
+type ReliefLineage = (U256, SignedU256, Vec<(AcquisitionSeq, u64, U256, U256)>);
+
+const fn lineage(lot: &TaxLot) -> Lineage {
+    (
+        lot.acquisition_seq,
+        lot.acquired_unix_secs,
+        lot.original_quantity,
+        lot.remaining_quantity,
+        lot.remaining_cost_base,
+    )
+}
+
+fn relief_lineage(relief: &DisposalResult) -> ReliefLineage {
+    let slices = relief
+        .consumed_lots
+        .iter()
+        .map(|slice| {
+            (
+                slice.acquisition_seq,
+                slice.acquired_unix_secs,
+                slice.quantity,
+                slice.cost_basis_relieved_base,
+            )
+        })
+        .collect();
+    (relief.relieved_cost_base, relief.realized_pnl_base, slices)
+}
+
+/// Open lots of `position_id`, in relief order (the ledger holds one asset here).
+fn open_lots_of<'a>(ledger: &'a LotLedger, position_id: &PositionId) -> Vec<&'a TaxLot> {
+    ledger
+        .open_lots()
+        .into_iter()
+        .filter(|lot| &lot.position_id == position_id)
+        .collect()
+}
+
+/// `bps` of `quantity`, at least one unit.
+fn share_of(quantity: U256, bps: u64) -> U256 {
+    (quantity * U256::from(bps) / U256::from(10_000u64)).max(U256::from(1u64))
+}
+
+/// What a step relieves from the `open` lots of one position: a share of them all, or under
+/// `SpecificId` a share of the picked lot, named. `None` when nothing is open.
+fn pick_relief(
+    method: CostBasisMethod,
+    open: &[&TaxLot],
+    pick: usize,
+    bps: u64,
+) -> Option<(U256, Option<String>)> {
+    if method == CostBasisMethod::SpecificId {
+        let lot = open.get(pick.checked_rem(open.len())?)?;
+        return Some((
+            share_of(lot.remaining_quantity, bps),
+            Some(lot.lot_id.clone()),
+        ));
+    }
+    let total = open
+        .iter()
+        .fold(U256::ZERO, |sum, lot| sum + lot.remaining_quantity);
+    (!total.is_zero()).then(|| (share_of(total, bps), None))
+}
+
+/// Every open lot id is unique within its `(position, asset)`, and no position holds two lots of
+/// one acquisition.
+fn assert_lot_identity(ledger: &LotLedger) {
+    let lots = ledger.open_lots();
+    let ids: BTreeSet<_> = lots
+        .iter()
+        .map(|lot| (&lot.position_id, lot.asset, lot.lot_id.as_str()))
+        .collect();
+    let acquisitions: BTreeSet<_> = lots
+        .iter()
+        .map(|lot| (&lot.position_id, lot.asset, lot.acquisition_seq))
+        .collect();
+    assert_eq!(ids.len(), lots.len(), "duplicate open lot id: {lots:?}");
+    assert_eq!(
+        acquisitions.len(),
+        lots.len(),
+        "two open lots of one acquisition in one position: {lots:?}"
+    );
+}
+
+/// Moves `quantity` of `REWARD` and checks the move: nothing realised, no cash flow, the basis
+/// kept, and every slice in the destination lot the result names.
+fn move_and_check(
+    ledger: &mut LotLedger,
+    transfer_id: String,
+    (from, to): (&PositionId, &PositionId),
+    quantity: U256,
+    specific_lot_id: Option<String>,
+) {
+    let totals = |ledger: &LotLedger| {
+        (
+            ledger.cumulative_realized_pnl(),
+            ledger.cumulative_external_cashflow(),
+            ledger.total_remaining_cost_basis().expect("basis"),
+        )
+    };
+    let before = totals(ledger);
+    let moved = ledger
+        .record_internal_transfer(TransferRequest {
+            transfer_id,
+            from_position_id: from.clone(),
+            to_position_id: to.clone(),
+            asset: REWARD,
+            timestamp_unix_secs: 1_000,
+            quantity,
+            specific_lot_id,
+        })
+        .expect("transfer of an open quantity");
+    assert_eq!(totals(ledger), before, "a transfer realises nothing");
+    let slices_basis = moved.consumed_lots.iter().fold(U256::ZERO, |sum, slice| {
+        sum + slice.cost_basis_relieved_base
+    });
+    assert_eq!(
+        moved.moved_cost_base, slices_basis,
+        "the moved basis is the slices' basis"
+    );
+    for slice in &moved.consumed_lots {
+        let arrived = ledger.open_lot_of(to, REWARD, slice.acquisition_seq);
+        assert!(
+            arrived.is_some_and(|lot| lot.acquired_unix_secs == slice.acquired_unix_secs),
+            "slice {slice:?} has no lot of its acquisition in {to}"
+        );
+    }
+    assert_lot_identity(ledger);
+}
+
+/// Positions of the round-trip property; lots live in the first two.
+fn round_trip_positions() -> [PositionId; 3] {
+    ["round_trip_a", "round_trip_b", "round_trip_c"].map(|id| PositionId::new(id).expect("id"))
+}
+
+/// Moves every open lot that is away from its home back there, one lot at a time.
+fn bring_every_slice_home(
+    ledger: &mut LotLedger,
+    positions: &[PositionId; 3],
+    home_of: &[usize],
+    transfers: &mut usize,
+) {
+    for (away, position) in positions.iter().enumerate() {
+        let strays: Vec<(String, AcquisitionSeq, U256)> = open_lots_of(ledger, position)
+            .into_iter()
+            .map(|lot| {
+                (
+                    lot.lot_id.clone(),
+                    lot.acquisition_seq,
+                    lot.remaining_quantity,
+                )
+            })
+            .collect();
+        for (lot_id, acquisition, quantity) in strays {
+            let index = usize::try_from(acquisition.get()).expect("index fits usize");
+            let home = *home_of.get(index).expect("every lot has a home");
+            if home != away {
+                *transfers += 1;
+                let route = (position, positions.get(home).expect("home in range"));
+                let specific = specific_lot(ledger.method(), &lot_id);
+                move_and_check(ledger, format!("t{transfers}"), route, quantity, specific);
+            }
+        }
+    }
+}
+
+/// Sells the same share of `at` on both ledgers, naming under `SpecificId` the same acquisition
+/// (by its own id on each ledger), and checks that both sales relieve the same.
+fn sell_on_both(
+    (plain, travelled): (&mut LotLedger, &mut LotLedger),
+    at: &PositionId,
+    pick: usize,
+    bps: u64,
+) {
+    let method = plain.method();
+    let plain_open = open_lots_of(plain, at);
+    let Some((quantity, plain_lot)) = pick_relief(method, &plain_open, pick, bps) else {
+        return;
+    };
+    let travelled_lot = plain_lot.as_ref().map(|plain_id| {
+        let acquisition = plain_open
+            .iter()
+            .find(|lot| &lot.lot_id == plain_id)
+            .expect("picked lot is open")
+            .acquisition_seq;
+        open_lots_of(travelled, at)
+            .into_iter()
+            .find(|lot| lot.acquisition_seq == acquisition)
+            .expect("the acquisition is home again")
+            .lot_id
+            .clone()
+    });
+    let sell = |ledger: &mut LotLedger, specific_lot_id| {
+        ledger
+            .record_disposal(&DisposalRequest {
+                position_id: at.clone(),
+                asset: REWARD,
+                timestamp_unix_secs: 2_000,
+                quantity,
+                proceeds_base: quantity * U256::from(3u64),
+                specific_lot_id,
+                cash_flow_kind: CashFlowKind::ExternalWithdrawal,
+            })
+            .expect("sale of an open quantity")
+    };
+    let expected = sell(plain, plain_lot);
+    let actual = sell(travelled, travelled_lot);
+    assert_eq!(
+        relief_lineage(&actual),
+        relief_lineage(&expected),
+        "{method:?}: transfers changed a later sale"
+    );
+    assert_lot_identity(travelled);
+}
+
+/// Books `lots` in their homes, moves them around with `moves`, brings every slice home, then
+/// sells with `sales`: every sale must relieve what it relieves on a ledger that never moved.
+fn check_round_trips(
+    method: CostBasisMethod,
+    lots: &[LotSeed],
+    moves: &[StepSeed],
+    sales: &[StepSeed],
+) {
+    let positions = round_trip_positions();
+    let position = |index: usize| {
+        positions
+            .get(index % positions.len())
+            .expect("index in range")
+    };
+    // FIFO and weighted average cannot name a lot, so every lot shares one home they all return to.
+    let homes = if method == CostBasisMethod::SpecificId {
+        2
+    } else {
+        1
+    };
+
+    let mut plain = LotLedger::new(BASE_CURRENCY, method);
+    let mut home_of = Vec::with_capacity(lots.len());
+    for (index, &(home, at, quantity, cost)) in lots.iter().enumerate() {
+        let home = home % homes;
+        acquire_reward_at(
+            &mut plain,
+            position(home),
+            &format!("l{index}"),
+            at,
+            quantity,
+            cost,
+        );
+        home_of.push(home);
+    }
+    let mut travelled = plain.clone();
+    let mut transfers = 0usize;
+    for &(from, to, pick, bps) in moves {
+        let (from, to) = (position(from), position(to));
+        let open = open_lots_of(&travelled, from);
+        if let Some((quantity, specific)) = pick_relief(method, &open, pick, bps)
+            && from != to
+        {
+            transfers += 1;
+            let transfer_id = format!("t{transfers}");
+            move_and_check(&mut travelled, transfer_id, (from, to), quantity, specific);
+        }
+    }
+    bring_every_slice_home(&mut travelled, &positions, &home_of, &mut transfers);
+
+    for &(at, _, pick, bps) in sales {
+        sell_on_both(
+            (&mut plain, &mut travelled),
+            position(at % homes),
+            pick,
+            bps,
+        );
+    }
+    assert_eq!(
+        travelled.cumulative_realized_pnl(),
+        plain.cumulative_realized_pnl(),
+        "{method:?}: transfers changed the realised PnL"
+    );
+    for position in &positions {
+        let lineages = |ledger: &LotLedger| {
+            open_lots_of(ledger, position)
+                .into_iter()
+                .map(lineage)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lineages(&travelled),
+            lineages(&plain),
+            "{method:?}: {position} holds other lots after the round trips"
+        );
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// Internal transfers that bring every slice home change no later relief, realised `PnL` or
+    /// open lot, under every cost-basis method, and never leave two open lots with one id.
+    #[test]
+    fn prop_transfer_round_trips_leave_later_relief_unchanged(
+        method_idx in 0usize..3,
+        lots in vec_of((0usize..2, 0u64..3, 1u64..1_000, 0u64..1_000), 1..6),
+        moves in vec_of((0usize..3, 0usize..3, any::<usize>(), 1u64..=10_000), 0..10),
+        sales in vec_of((0usize..2, 0usize..1, any::<usize>(), 1u64..=10_000), 1..4),
+    ) {
+        let method = COST_BASIS_METHODS.get(method_idx).copied().expect("index in range");
+        check_round_trips(method, &lots, &moves, &sales);
     }
 }
 
