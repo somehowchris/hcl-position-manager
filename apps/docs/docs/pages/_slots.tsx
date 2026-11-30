@@ -4,7 +4,8 @@ import { useConfig, useRouter } from 'vocs'
 
 /**
  * The page's Markdown twin, named the way Vocs names it: `/guides/cli` -> `/guides/cli.md`,
- * `/` -> `/index.md`, under the base path.
+ * `/` -> `/index.md`, under the base path. Vocs does not export its own naming, so `docs assemble`
+ * checks that every page's `rel="alternate"` Markdown link still follows this one.
  */
 function markdownHref(basePath: string, path: string): string {
   const base = basePath.replace(/\/+$/, '')
