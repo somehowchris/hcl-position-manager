@@ -555,6 +555,67 @@ fn send_signal(pid: u32, signal: &str) -> io::Result<()> {
     }
 }
 
+/// How long [`NodeProcess::freeze`] waits for every thread of the node to stop.
+const FREEZE_CONFIRM: Duration = Duration::from_secs(2);
+
+/// What [`NodeProcess::freeze`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Frozen {
+    /// Every thread of the node is stopped; it keeps its port.
+    Stopped,
+    /// The stop could not be confirmed, so the node was killed and reaped.
+    Killed,
+    /// The node had already exited; nothing was signalled.
+    AlreadyExited,
+}
+
+/// Waits up to [`FREEZE_CONFIRM`] until every thread of `pid` is stopped.
+fn wait_until_stopped(pid: u32) -> io::Result<bool> {
+    let start = Instant::now();
+    loop {
+        if all_threads_stopped(pid)? {
+            return Ok(true);
+        }
+        if start.elapsed() >= FREEZE_CONFIRM {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Whether every thread of `pid` is stopped: the state of each `/proc/<pid>/task/<tid>/stat`
+/// (the field after the command name) is `T` or `t`. A thread that exits meanwhile is skipped.
+#[cfg(target_os = "linux")]
+fn all_threads_stopped(pid: u32) -> io::Result<bool> {
+    for task in std::fs::read_dir(format!("/proc/{pid}/task"))? {
+        let stat = match std::fs::read_to_string(task?.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let state = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.trim_start().chars().next());
+        if !matches!(state, Some('T' | 't')) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `pid` is stopped, as `ps` reports it (state `T`).
+#[cfg(not(target_os = "linux"))]
+fn all_threads_stopped(pid: u32) -> io::Result<bool> {
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .trim_start()
+        .starts_with('T'))
+}
+
 /// Bytes of the node's standard error kept for diagnostics.
 const STDERR_TAIL_BYTES: u64 = 4_096;
 
@@ -689,19 +750,27 @@ impl NodeProcess {
         })
     }
 
-    /// Stops the node with `SIGSTOP` unless it already exited: it keeps its port, so no other
-    /// process can take it, and answers nobody until it is killed. `Ok(false)` when the node had
-    /// already exited (nothing is signalled: its pid may be reused once reaped).
-    pub(crate) fn freeze(&self) -> io::Result<bool> {
+    /// Stops the node with `SIGSTOP` unless it already exited, and waits until every one of its
+    /// threads has stopped (`kill` returns before a thread that is serving a request stops). A
+    /// frozen node keeps its port, so no other process can take it, and answers nobody until it
+    /// is killed. If the stop cannot be confirmed within [`FREEZE_CONFIRM`], the node is killed
+    /// and reaped instead, which the reaping confirms. Nothing is signalled once the node has
+    /// exited: its pid may be reused once reaped.
+    pub(crate) fn freeze(&self) -> io::Result<Frozen> {
         let mut child = self.child();
         if child.try_wait()?.is_some() {
             self.exit_seen.store(true, Ordering::SeqCst);
-            return Ok(false);
+            return Ok(Frozen::AlreadyExited);
         }
         // Still unreaped under the lock, so the pid is this node's.
         send_signal(self.pid, "STOP")?;
         self.frozen.store(true, Ordering::SeqCst);
-        Ok(true)
+        if matches!(wait_until_stopped(self.pid), Ok(true)) {
+            return Ok(Frozen::Stopped);
+        }
+        kill_and_reap(&mut child)?;
+        self.exit_seen.store(true, Ordering::SeqCst);
+        Ok(Frozen::Killed)
     }
 
     /// Stops and reaps the node now: `SIGKILL` at once when it is frozen (it never runs again),
@@ -1478,7 +1547,11 @@ mod tests {
     fn shutdown_freezes_a_node_that_keeps_its_port_and_kills_it_at_once() {
         let (node, port) = listening_node();
         assert!(answers(port, Duration::from_secs(5)), "the node serves");
-        assert!(node.freeze().unwrap(), "a running node is frozen");
+        assert_eq!(
+            node.freeze().unwrap(),
+            Frozen::Stopped,
+            "a running node is frozen"
+        );
         assert!(
             !answers(port, Duration::from_millis(300)),
             "a frozen node answers nobody"
@@ -1514,7 +1587,11 @@ mod tests {
             ),
             "an exited node is refused"
         );
-        assert!(!node.freeze().unwrap(), "an exited node is never signalled");
+        assert_eq!(
+            node.freeze().unwrap(),
+            Frozen::AlreadyExited,
+            "an exited node is never signalled"
+        );
     }
 
     /// Races review nit: when SIGTERM cannot be sent (no `kill` utility, or it fails), the child

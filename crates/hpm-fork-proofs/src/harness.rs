@@ -67,8 +67,8 @@ use crate::fixtures::{
     load_guard_creation_bytecode,
 };
 use crate::node::{
-    ANVIL_GENESIS_ACCOUNT0_KEY_HEX, AnvilLaunchConfig, ForkSource, NodeProcess, PinnedForkBlock,
-    ProofRole, Stopped, admit_account, lost_port_race,
+    ANVIL_GENESIS_ACCOUNT0_KEY_HEX, AnvilLaunchConfig, ForkSource, Frozen, NodeProcess,
+    PinnedForkBlock, ProofRole, Stopped, admit_account, lost_port_race,
 };
 use crate::pins::NodeExecutable;
 
@@ -310,9 +310,9 @@ impl EphemeralAnvilHarness {
         self.node.require_running()
     }
 
-    /// Freezes the node (`SIGSTOP`) after an abandoned clock advance; `Ok(false)` if it had
-    /// already exited.
-    pub(crate) fn freeze_node(&self) -> std::io::Result<bool> {
+    /// Freezes the node (`SIGSTOP`, every thread confirmed stopped) after an abandoned clock
+    /// advance, or kills it when the stop cannot be confirmed.
+    pub(crate) fn freeze_node(&self) -> std::io::Result<Frozen> {
         self.node.freeze()
     }
 
