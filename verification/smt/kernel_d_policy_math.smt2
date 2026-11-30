@@ -113,7 +113,8 @@
 
 ; ----------------------------------------------------------------------------
 ; VC-D03: check_exact_allocation is Exact iff 0 < len <= max, no zero entry and
-; Σ == total, and each failure names its cause.
+; Σ == total, and each failure names its cause: SumMismatch only for a sum that fits
+; u128, and Overflow whenever the earlier checks pass and Σ > u128::MAX.
 ; ----------------------------------------------------------------------------
 (echo "VC-D03: check_exact_allocation exactness iff and failure classification")
 (push 1)
@@ -142,9 +143,11 @@
   (=> (= result TooManyEntries) (> len max_entries))
   (=> (= result ZeroEntry) (and (> len 0) (<= len max_entries) has_zero))
   (=> (= result SumMismatch)
-      (and (> len 0) (<= len max_entries) (not has_zero) (not (= sum total))))
+      (and (> len 0) (<= len max_entries) (not has_zero) (<= sum U128_MAX) (not (= sum total))))
   (=> (= result AllocOverflow)
       (and (> len 0) (<= len max_entries) (not has_zero) (> sum U128_MAX)))
+  (=> (and (> len 0) (<= len max_entries) (not has_zero) (> sum U128_MAX))
+      (= result AllocOverflow))
 )))
 (check-sat)
 (pop 1)
