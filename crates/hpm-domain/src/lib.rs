@@ -62,7 +62,7 @@ pub use ids::{
 pub use policy::{
     BorrowAuthority, HealthBand, MandateMode, MetamorphicPolicy, RawCalldataPolicy, RiskMandate,
 };
-pub use policy::{MandateV2, OutflowCap, RecipientDecl};
+pub use policy::{MandateError, MandateV2, MandateV2Parts, OutflowCap, RecipientDecl};
 pub use source::{FileId, LineCol, SourceFile, SourceSpan};
 pub use stage::{
     AfterReceipt, Availability, AvailabilityJoinError, AvailabilityProvenance, Const, EffectSet,

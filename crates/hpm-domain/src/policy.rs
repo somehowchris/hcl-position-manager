@@ -7,10 +7,13 @@
 //!   deduplicated.
 //! - `RiskMandate::canonical_hash` writes sorted stable tags (`chain_id`, `protocol.tag()`) via
 //!   domain-separated BLAKE3, independent of JSON formatting or enum declaration order.
-//! - Schema 2.0.0 [`MandateV2`] rejects unknown fields, an empty name or protocol slug, and
-//!   duplicate chains, protocols or recipient names. `MandateV2::canonical_hash` writes chains by
-//!   ascending chain id, protocol slugs in full, recipients by name and outflow caps sorted, so
-//!   neither insertion order nor enum declaration order changes it.
+//! - Schema 2.0.0 [`MandateV2`] is built only by [`MandateV2::new`], which deserialisation also
+//!   goes through. It rejects unknown fields, a blank name, an empty protocol slug, duplicate
+//!   chains, protocols or recipient names, and inconsistent outflow caps (an unlisted recipient,
+//!   an asset off the recipient's chain, a zero-length period, two caps for one recipient, asset
+//!   and period). It keeps its caps in hash order, so `==` and `MandateV2::canonical_hash` agree;
+//!   the hash writes chains by ascending chain id, protocol slugs in full and recipients by name,
+//!   so neither insertion order nor enum declaration order changes it.
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,6 +24,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use crate::amount::{Bps, Quantity};
 use crate::canonical::CanonicalWriter;
 use crate::chain::Chain;
+use crate::diag::DiagCode;
 use crate::error::DomainError;
 use crate::ids::{AssetId, AssetKind, ProtocolId};
 
@@ -384,28 +388,6 @@ where
     deserializer.deserialize_map(UniqueMapVisitor(core::marker::PhantomData))
 }
 
-/// Deserialises a mandate name, rejecting an empty or blank one.
-fn deserialize_mandate_name<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<String, D::Error> {
-    let name = String::deserialize(deserializer)?;
-    if name.trim().is_empty() {
-        return Err(de::Error::custom("risk mandate name cannot be empty"));
-    }
-    Ok(name)
-}
-
-/// Deserialises protocol slugs with [`deserialize_unique_set`], rejecting an empty slug.
-fn deserialize_protocol_slugs<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<BTreeSet<String>, D::Error> {
-    let slugs: BTreeSet<String> = deserialize_unique_set(deserializer)?;
-    if slugs.iter().any(String::is_empty) {
-        return Err(de::Error::custom("protocol slug cannot be empty"));
-    }
-    Ok(slugs)
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RiskMandateWire {
@@ -457,17 +439,33 @@ impl<'de> Deserialize<'de> for RiskMandate {
 /// Protocols are provider-module slugs hashed in full, so two custom protocols never share a
 /// hash. A `recipient` is payable only if listed in `recipients` (`E5031`) with at least one
 /// outflow cap (`E5035`).
+///
+/// A mandate exists only through [`MandateV2::new`] (deserialisation included), so it always
+/// holds its invariants: a name that is not blank, no empty protocol slug, and outflow caps that
+/// each name a listed recipient, cap an asset on that recipient's chain over a period of at least
+/// one second, and are unique per recipient, asset and period. The caps are kept in hash order,
+/// so two mandates whose caps differ only in order are equal and hash alike
+/// ([`MandateV2::canonical_hash`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "MandateV2Parts", into = "MandateV2Parts")]
+pub struct MandateV2 {
+    parts: MandateV2Parts,
+}
+
+/// The fields of a [`MandateV2`] before [`MandateV2::new`] checks them; also its JSON form.
+///
+/// Deserialising the parts already refuses unknown fields and duplicate chains, protocols or
+/// recipient names, which a set or map would otherwise drop silently.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct MandateV2 {
+pub struct MandateV2Parts {
     /// Mandate label (not blank).
-    #[serde(deserialize_with = "deserialize_mandate_name")]
     pub name: String,
     /// Chains positions may sit on.
     #[serde(deserialize_with = "deserialize_unique_set")]
     pub chains: BTreeSet<Chain>,
     /// Protocol slugs of the provider modules positions may use (none empty).
-    #[serde(deserialize_with = "deserialize_protocol_slugs")]
+    #[serde(deserialize_with = "deserialize_unique_set")]
     pub protocols: BTreeSet<String>,
     /// Maximum swap slippage.
     pub max_slippage_bps: Bps,
@@ -484,7 +482,7 @@ pub struct MandateV2 {
     /// External recipients by name; a name declared twice is rejected, never overwritten.
     #[serde(deserialize_with = "deserialize_unique_map")]
     pub recipients: BTreeMap<String, RecipientDecl>,
-    /// Outflow caps per recipient and asset.
+    /// Outflow caps per recipient, asset and period, in any order.
     pub outflow_caps: Vec<OutflowCap>,
 }
 
@@ -499,20 +497,195 @@ pub struct RecipientDecl {
 }
 
 /// Maximum amount of one asset a recipient may receive per rolling period.
+///
+/// A recipient may have several caps on one asset with different periods (a daily and a weekly
+/// cap); every one of them is enforced. Two caps for the same recipient, asset and period are
+/// rejected ([`MandateError::DuplicateCap`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutflowCap {
-    /// Recipient name (a key of [`MandateV2::recipients`]).
+    /// Recipient name (a key of the mandate's recipients).
     pub recipient: String,
-    /// Capped asset.
+    /// Capped asset, on the recipient's chain.
     pub asset: AssetId,
     /// Maximum amount per period, in the asset's smallest units.
     pub amount: U256,
-    /// Period length in seconds.
+    /// Period length in seconds (at least one).
     pub period_secs: u64,
 }
 
+/// A [`MandateV2Parts`] that breaks a mandate invariant.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum MandateError {
+    /// The mandate name is empty or blank.
+    #[error("risk mandate name cannot be blank")]
+    BlankName,
+    /// A protocol slug is empty.
+    #[error("protocol slug cannot be empty")]
+    EmptyProtocolSlug,
+    /// An outflow cap names a recipient the mandate does not list.
+    #[error("outflow cap names recipient `{recipient}`, which the mandate does not list")]
+    UnlistedRecipient {
+        /// Recipient name of the cap.
+        recipient: String,
+    },
+    /// An outflow cap's asset is not on its recipient's chain.
+    #[error(
+        "outflow cap of `{recipient}` caps {asset}, which is not on the recipient's chain {chain}"
+    )]
+    CapOffRecipientChain {
+        /// Recipient name of the cap.
+        recipient: String,
+        /// Capped asset.
+        asset: AssetId,
+        /// Chain the recipient is paid on.
+        chain: Chain,
+    },
+    /// An outflow cap's period is zero seconds long, so it bounds no rolling window.
+    #[error("outflow cap of `{recipient}` for {asset} has a zero-length period")]
+    ZeroPeriod {
+        /// Recipient name of the cap.
+        recipient: String,
+        /// Capped asset.
+        asset: AssetId,
+    },
+    /// Two outflow caps share a recipient, asset and period.
+    #[error("two outflow caps of `{recipient}` for {asset} over {period_secs} s")]
+    DuplicateCap {
+        /// Recipient name of the caps.
+        recipient: String,
+        /// Capped asset.
+        asset: AssetId,
+        /// Shared period, in seconds.
+        period_secs: u64,
+    },
+}
+
+impl MandateError {
+    /// Stable diagnostic code for this failure.
+    #[must_use]
+    pub const fn diag_code(&self) -> DiagCode {
+        match self {
+            Self::BlankName | Self::EmptyProtocolSlug => DiagCode::E2002,
+            Self::UnlistedRecipient { .. } => DiagCode::E5031,
+            Self::CapOffRecipientChain { .. } => DiagCode::E3020,
+            Self::ZeroPeriod { .. } => DiagCode::E5035,
+            Self::DuplicateCap { .. } => DiagCode::E2001,
+        }
+    }
+}
+
 impl MandateV2 {
+    /// Checks `parts` and builds the mandate, with its outflow caps in hash order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MandateError::BlankName`] or [`MandateError::EmptyProtocolSlug`] (`E2002`),
+    /// [`MandateError::UnlistedRecipient`] (`E5031`), [`MandateError::CapOffRecipientChain`]
+    /// (`E3020`), [`MandateError::ZeroPeriod`] (`E5035`) or [`MandateError::DuplicateCap`]
+    /// (`E2001`).
+    pub fn new(mut parts: MandateV2Parts) -> Result<Self, MandateError> {
+        if parts.name.trim().is_empty() {
+            return Err(MandateError::BlankName);
+        }
+        if parts.protocols.iter().any(String::is_empty) {
+            return Err(MandateError::EmptyProtocolSlug);
+        }
+        let mut caps = core::mem::take(&mut parts.outflow_caps);
+        // Grouped by what they limit, so two caps of one recipient, asset and period are
+        // neighbours.
+        caps.sort_unstable_by(|a, b| a.identity().cmp(&b.identity()));
+        let mut checked: Vec<OutflowCap> = Vec::with_capacity(caps.len());
+        for cap in caps {
+            if let Some(fault) = cap.fault(&parts.recipients) {
+                return Err(fault.into_error(cap));
+            }
+            if checked
+                .last()
+                .is_some_and(|previous| previous.identity() == cap.identity())
+            {
+                return Err(CapFault::Duplicate.into_error(cap));
+            }
+            checked.push(cap);
+        }
+        checked.sort_unstable_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        parts.outflow_caps = checked;
+        Ok(Self { parts })
+    }
+
+    /// The checked fields, outflow caps in hash order.
+    #[must_use]
+    pub fn into_parts(self) -> MandateV2Parts {
+        self.parts
+    }
+
+    /// Mandate label.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.parts.name
+    }
+
+    /// Chains positions may sit on.
+    #[must_use]
+    pub const fn chains(&self) -> &BTreeSet<Chain> {
+        &self.parts.chains
+    }
+
+    /// Protocol slugs of the provider modules positions may use.
+    #[must_use]
+    pub const fn protocols(&self) -> &BTreeSet<String> {
+        &self.parts.protocols
+    }
+
+    /// Maximum swap slippage.
+    #[must_use]
+    pub const fn max_slippage_bps(&self) -> Bps {
+        self.parts.max_slippage_bps
+    }
+
+    /// Maximum net base-currency drain of a step.
+    #[must_use]
+    pub const fn max_drain_bps(&self) -> Bps {
+        self.parts.max_drain_bps
+    }
+
+    /// Maximum deviation of an execution price from the reference price.
+    #[must_use]
+    pub const fn max_price_deviation_bps(&self) -> Bps {
+        self.parts.max_price_deviation_bps
+    }
+
+    /// TWAP window of reference prices, in seconds.
+    #[must_use]
+    pub const fn twap_window_secs(&self) -> u32 {
+        self.parts.twap_window_secs
+    }
+
+    /// Whether contracts with metamorphic or `SELFDESTRUCT` bytecode are allowed (`E3033`).
+    #[must_use]
+    pub const fn allow_metamorphic(&self) -> bool {
+        self.parts.allow_metamorphic
+    }
+
+    /// Lending health band, if the mandate allows lending positions.
+    #[must_use]
+    pub const fn health(&self) -> Option<&HealthBand> {
+        self.parts.health.as_ref()
+    }
+
+    /// External recipients by name.
+    #[must_use]
+    pub const fn recipients(&self) -> &BTreeMap<String, RecipientDecl> {
+        &self.parts.recipients
+    }
+
+    /// Outflow caps in hash order: `(recipient, chain id, native or token, amount, period)`.
+    #[must_use]
+    pub fn outflow_caps(&self) -> &[OutflowCap] {
+        &self.parts.outflow_caps
+    }
+
     /// Computes the canonical, domain-separated BLAKE3 digest of this mandate
     /// (`CanonicalWriter("hpm.dev/v2/mandate")`).
     ///
@@ -521,27 +694,28 @@ impl MandateV2 {
     /// nor Rust enum declaration order changes the digest.
     #[must_use]
     pub fn canonical_hash(&self) -> B256 {
+        let parts = &self.parts;
         let mut w = CanonicalWriter::new("hpm.dev/v2/mandate");
-        w.write_str(&self.name);
+        w.write_str(&parts.name);
 
-        let mut chain_ids: Vec<u64> = self.chains.iter().map(|c| c.chain_id().0).collect();
+        let mut chain_ids: Vec<u64> = parts.chains.iter().map(|c| c.chain_id().0).collect();
         chain_ids.sort_unstable();
         write_len(&mut w, chain_ids.len());
         for id in chain_ids {
             w.write_u64(id);
         }
 
-        write_len(&mut w, self.protocols.len());
-        for slug in &self.protocols {
+        write_len(&mut w, parts.protocols.len());
+        for slug in &parts.protocols {
             w.write_str(slug);
         }
 
-        w.write_u32(self.max_slippage_bps.raw())
-            .write_u32(self.max_drain_bps.raw())
-            .write_u32(self.max_price_deviation_bps.raw())
-            .write_u32(self.twap_window_secs)
-            .write_u8(u8::from(self.allow_metamorphic));
-        match &self.health {
+        w.write_u32(parts.max_slippage_bps.raw())
+            .write_u32(parts.max_drain_bps.raw())
+            .write_u32(parts.max_price_deviation_bps.raw())
+            .write_u32(parts.twap_window_secs)
+            .write_u8(u8::from(parts.allow_metamorphic));
+        match &parts.health {
             None => {
                 w.write_u8(0);
             }
@@ -551,20 +725,32 @@ impl MandateV2 {
             }
         }
 
-        write_len(&mut w, self.recipients.len());
-        for (name, recipient) in &self.recipients {
+        write_len(&mut w, parts.recipients.len());
+        for (name, recipient) in &parts.recipients {
             w.write_str(name);
             recipient.write_canonical(&mut w);
         }
 
-        let mut caps: Vec<&OutflowCap> = self.outflow_caps.iter().collect();
-        caps.sort_unstable_by_key(|cap| cap.sort_key());
-        write_len(&mut w, caps.len());
-        for cap in caps {
+        write_len(&mut w, parts.outflow_caps.len());
+        for cap in &parts.outflow_caps {
             cap.write_canonical(&mut w);
         }
 
         w.finalize()
+    }
+}
+
+impl TryFrom<MandateV2Parts> for MandateV2 {
+    type Error = MandateError;
+
+    fn try_from(parts: MandateV2Parts) -> Result<Self, MandateError> {
+        Self::new(parts)
+    }
+}
+
+impl From<MandateV2> for MandateV2Parts {
+    fn from(mandate: MandateV2) -> Self {
+        mandate.into_parts()
     }
 }
 
@@ -584,18 +770,82 @@ impl OutflowCap {
         w.write_u256(self.amount).write_u64(self.period_secs);
     }
 
-    fn sort_key(&self) -> (&str, u64, Option<Address>, U256, u64) {
-        let token = match self.asset.kind {
-            AssetKind::Native => None,
-            AssetKind::Erc20(address) => Some(address),
+    /// What is wrong with this cap on its own: a recipient not in `recipients`, an asset off the
+    /// recipient's chain, or a zero period.
+    fn fault(&self, recipients: &BTreeMap<String, RecipientDecl>) -> Option<CapFault> {
+        let Some(recipient) = recipients.get(&self.recipient) else {
+            return Some(CapFault::UnlistedRecipient);
         };
+        if self.asset.chain != recipient.chain {
+            return Some(CapFault::OffRecipientChain(recipient.chain));
+        }
+        (self.period_secs == 0).then_some(CapFault::ZeroPeriod)
+    }
+
+    /// What a cap limits: its recipient, asset (chain id, then native or token) and period. No
+    /// two caps of a mandate share it.
+    fn identity(&self) -> (&str, u64, Option<Address>, u64) {
         (
             &self.recipient,
             self.asset.chain.chain_id().0,
-            token,
+            token_of(self.asset),
+            self.period_secs,
+        )
+    }
+
+    /// Hash order of the caps (design §4.1): recipient, chain id, native or token, amount,
+    /// period.
+    fn sort_key(&self) -> (&str, u64, Option<Address>, U256, u64) {
+        (
+            &self.recipient,
+            self.asset.chain.chain_id().0,
+            token_of(self.asset),
             self.amount,
             self.period_secs,
         )
+    }
+}
+
+/// Why [`MandateV2::new`] refuses an outflow cap; [`CapFault::into_error`] moves the cap into the
+/// error, so no name is cloned.
+#[derive(Clone, Copy, Debug)]
+enum CapFault {
+    UnlistedRecipient,
+    OffRecipientChain(Chain),
+    ZeroPeriod,
+    Duplicate,
+}
+
+impl CapFault {
+    fn into_error(self, cap: OutflowCap) -> MandateError {
+        let OutflowCap {
+            recipient,
+            asset,
+            period_secs,
+            ..
+        } = cap;
+        match self {
+            Self::UnlistedRecipient => MandateError::UnlistedRecipient { recipient },
+            Self::OffRecipientChain(chain) => MandateError::CapOffRecipientChain {
+                recipient,
+                asset,
+                chain,
+            },
+            Self::ZeroPeriod => MandateError::ZeroPeriod { recipient, asset },
+            Self::Duplicate => MandateError::DuplicateCap {
+                recipient,
+                asset,
+                period_secs,
+            },
+        }
+    }
+}
+
+/// `None` for the native asset, else the token address.
+const fn token_of(asset: AssetId) -> Option<Address> {
+    match asset.kind {
+        AssetKind::Native => None,
+        AssetKind::Erc20(address) => Some(address),
     }
 }
 
@@ -641,6 +891,7 @@ fn write_health_band(w: &mut CanonicalWriter, band: &HealthBand) {
 #[cfg(test)]
 mod mandate_v2_tests {
     use alloy_primitives::{address, b256};
+    use proptest::prelude::{Just, Strategy, prop_assert_eq, proptest};
 
     use super::*;
 
@@ -661,8 +912,8 @@ mod mandate_v2_tests {
         }
     }
 
-    fn mandate() -> MandateV2 {
-        MandateV2 {
+    fn parts() -> MandateV2Parts {
+        MandateV2Parts {
             name: "guard".to_owned(),
             chains: BTreeSet::from([Chain::Base, Chain::EthereumMainnet]),
             protocols: BTreeSet::from(["lending".to_owned(), "vault".to_owned()]),
@@ -696,12 +947,35 @@ mod mandate_v2_tests {
         }
     }
 
+    fn mandate() -> MandateV2 {
+        MandateV2::new(parts()).expect("valid mandate")
+    }
+
+    /// Hash of the mandate `parts` build, or `None` if they are invalid.
+    fn hash_of(parts: MandateV2Parts) -> Option<B256> {
+        MandateV2::new(parts).ok().map(|m| m.canonical_hash())
+    }
+
+    fn band(borrow: BorrowAuthority) -> HealthBand {
+        HealthBand::new(15_000, 1_000, 12_000, borrow).expect("valid band")
+    }
+
+    /// Renames recipient `from` to `to`, together with its caps.
+    fn rename_recipient(p: &mut MandateV2Parts, from: &str, to: &str) {
+        if let Some(decl) = p.recipients.remove(from) {
+            p.recipients.insert(to.to_owned(), decl);
+        }
+        for cap in &mut p.outflow_caps {
+            if cap.recipient == from {
+                to.clone_into(&mut cap.recipient);
+            }
+        }
+    }
+
     #[test]
     fn mandate_v2_hash_changes_with_any_recipient_address_cap_or_protocol() {
         let base = mandate().canonical_hash();
-        let band =
-            HealthBand::new(15_000, 1_000, 12_000, BorrowAuthority::Forbidden).expect("valid band");
-        let edits: [fn(&mut MandateV2); 21] = [
+        let edits: [fn(&mut MandateV2Parts); 23] = [
             |m| m.name = "other".to_owned(),
             |m| {
                 m.chains.remove(&Chain::EthereumMainnet);
@@ -718,23 +992,27 @@ mod mandate_v2_tests {
             |m| m.max_price_deviation_bps = bps(49),
             |m| m.twap_window_secs = 900,
             |m| m.allow_metamorphic = true,
+            |m| m.health = Some(band(BorrowAuthority::Forbidden)),
+            |m| m.health = Some(band(BorrowAuthority::Permitted { cap: None })),
             |m| {
                 if let Some(r) = m.recipients.get_mut("treasury") {
                     r.address = address!("0x7777777777777777777777777777777777777778");
                 }
             },
             |m| {
-                if let Some(r) = m.recipients.get_mut("treasury") {
+                if let Some(r) = m.recipients.get_mut("ops") {
                     r.chain = Chain::Optimism;
                 }
-            },
-            |m| {
-                if let Some(r) = m.recipients.remove("ops") {
-                    m.recipients.insert("ops2".to_owned(), r);
+                for c in &mut m.outflow_caps {
+                    if c.recipient == "ops" {
+                        c.asset = AssetId::erc20(Chain::Optimism, USDC);
+                    }
                 }
             },
+            |m| rename_recipient(m, "ops", "ops2"),
             |m| {
                 m.recipients.remove("ops");
+                m.outflow_caps.retain(|c| c.recipient != "ops");
             },
             |m| {
                 if let Some(c) = m.outflow_caps.first_mut() {
@@ -752,11 +1030,11 @@ mod mandate_v2_tests {
                 }
             },
             |m| {
-                if let Some(c) = m.outflow_caps.first_mut() {
+                if let Some(c) = m.outflow_caps.get_mut(1) {
                     c.recipient = "ops".to_owned();
                 }
             },
-            |m| m.outflow_caps.push(cap("ops", 10, 86_400)),
+            |m| m.outflow_caps.push(cap("ops", 10, 3_600)),
             |m| {
                 m.outflow_caps.pop();
             },
@@ -766,48 +1044,65 @@ mod mandate_v2_tests {
             |m| m.outflow_caps.clear(),
         ];
         for (i, edit) in edits.iter().enumerate() {
-            let mut edited = mandate();
+            let mut edited = parts();
             edit(&mut edited);
-            assert_ne!(edited.canonical_hash(), base, "edit #{i}");
+            let hash = hash_of(edited);
+            assert!(hash.is_some(), "edit #{i} is a valid mandate");
+            assert_ne!(hash, Some(base), "edit #{i}");
         }
 
-        let mut with_band = mandate();
-        with_band.health = Some(band);
-        assert_ne!(with_band.canonical_hash(), base, "health band");
-        let mut permitted = mandate();
-        permitted.health = Some(
-            HealthBand::new(
-                15_000,
-                1_000,
-                12_000,
-                BorrowAuthority::Permitted { cap: None },
-            )
-            .expect("valid band"),
-        );
-        assert_ne!(
-            permitted.canonical_hash(),
-            with_band.canonical_hash(),
-            "borrow authority"
-        );
+        let mut no_ops_caps = parts();
+        no_ops_caps.outflow_caps.retain(|c| c.recipient != "ops");
+        let mut moved = no_ops_caps.clone();
+        if let Some(r) = moved.recipients.get_mut("ops") {
+            r.chain = Chain::Optimism;
+        }
+        assert_ne!(hash_of(no_ops_caps), hash_of(moved), "recipient chain");
+        let mut forbidden = parts();
+        forbidden.health = Some(band(BorrowAuthority::Forbidden));
+        let mut permitted = parts();
+        permitted.health = Some(band(BorrowAuthority::Permitted { cap: None }));
+        assert_ne!(hash_of(forbidden), hash_of(permitted), "borrow authority");
     }
 
     #[test]
     fn mandate_v2_hash_ignores_insertion_order() {
-        let mut reordered = mandate();
+        let mut reordered = parts();
         reordered.chains = BTreeSet::from([Chain::EthereumMainnet, Chain::Base]);
         reordered.protocols = BTreeSet::from(["vault".to_owned(), "lending".to_owned()]);
         let mut recipients = BTreeMap::new();
-        for (name, decl) in mandate().recipients.into_iter().rev() {
+        for (name, decl) in parts().recipients.into_iter().rev() {
             recipients.insert(name, decl);
         }
         reordered.recipients = recipients;
         reordered.outflow_caps.reverse();
-        assert_ne!(
-            reordered.outflow_caps,
-            mandate().outflow_caps,
-            "caps reordered"
-        );
+        assert_ne!(reordered, parts(), "caps reordered");
+        let reordered = MandateV2::new(reordered).expect("valid mandate");
+        assert_eq!(reordered, mandate(), "the caps are stored in hash order");
         assert_eq!(reordered.canonical_hash(), mandate().canonical_hash());
+        let names: Vec<(&str, u64)> = reordered
+            .outflow_caps()
+            .iter()
+            .map(|c| (c.recipient.as_str(), c.period_secs))
+            .collect();
+        assert_eq!(
+            names,
+            [("ops", 86_400), ("treasury", 86_400), ("treasury", 604_800)],
+            "hash order"
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn mandate_v2_equality_and_hash_ignore_cap_order(
+            caps in Just(parts().outflow_caps).prop_shuffle()
+        ) {
+            let mut shuffled = parts();
+            shuffled.outflow_caps = caps;
+            let shuffled = MandateV2::new(shuffled).expect("valid mandate");
+            prop_assert_eq!(&shuffled, &mandate());
+            prop_assert_eq!(shuffled.canonical_hash(), mandate().canonical_hash());
+        }
     }
 
     #[test]
@@ -821,21 +1116,14 @@ mod mandate_v2_tests {
 
     #[test]
     fn mandate_v2_serde_json_round_trip_and_strictness() {
-        let mut with_band = mandate();
-        with_band.health = Some(
-            HealthBand::new(
-                15_000,
-                1_000,
-                12_000,
-                BorrowAuthority::Permitted {
-                    cap: Some(Quantity::new(
-                        AssetId::erc20(Chain::Base, USDC),
-                        U256::from(9_u64),
-                    )),
-                },
-            )
-            .expect("valid band"),
-        );
+        let mut with_band = parts();
+        with_band.health = Some(band(BorrowAuthority::Permitted {
+            cap: Some(Quantity::new(
+                AssetId::erc20(Chain::Base, USDC),
+                U256::from(9_u64),
+            )),
+        }));
+        let with_band = MandateV2::new(with_band).expect("valid mandate");
         for value in [mandate(), with_band] {
             let text = serde_json::to_string(&value).expect("serialises");
             let back: MandateV2 = serde_json::from_str(&text).expect("deserialises");
@@ -874,6 +1162,100 @@ mod mandate_v2_tests {
                 "{field} = {value}"
             );
         }
+        let mut blank = parts();
+        blank.name = " ".to_owned();
+        assert_eq!(
+            MandateV2::new(blank).err().map(|e| e.diag_code()),
+            Some(DiagCode::E2002),
+            "blank name"
+        );
+        let mut empty_slug = parts();
+        empty_slug.protocols.insert(String::new());
+        assert_eq!(
+            MandateV2::new(empty_slug).err().map(|e| e.diag_code()),
+            Some(DiagCode::E2002),
+            "empty slug"
+        );
+    }
+
+    /// `mandate()` as JSON with `extra` appended to its outflow caps.
+    fn json_with_extra_cap(extra: &OutflowCap) -> serde_json::Value {
+        let mut json = serde_json::to_value(mandate()).expect("serialises");
+        if let Some(caps) = json
+            .get_mut("outflow_caps")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            caps.push(serde_json::to_value(extra).expect("serialises"));
+        }
+        json
+    }
+
+    #[test]
+    fn mandate_v2_rejects_inconsistent_outflow_caps() {
+        let off_chain = OutflowCap {
+            asset: AssetId::erc20(Chain::Optimism, USDC),
+            ..cap("treasury", 1, 86_400)
+        };
+        let cases = [
+            ("a cap for an unlisted recipient", cap("savings", 1, 86_400)),
+            ("an asset on another chain than its recipient", off_chain),
+            ("a zero-length period", cap("ops", 1, 0)),
+            (
+                "a second cap for the same recipient, asset and period",
+                cap("treasury", 2_000, 86_400),
+            ),
+            ("a repeated cap", cap("ops", 10, 86_400)),
+        ];
+        for (why, extra) in cases {
+            assert!(
+                serde_json::from_value::<MandateV2>(json_with_extra_cap(&extra)).is_err(),
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn mandate_v2_new_names_the_broken_cap_rule() {
+        let off_chain = OutflowCap {
+            asset: AssetId::native(Chain::Optimism),
+            ..cap("ops", 1, 86_400)
+        };
+        let cases = [
+            (cap("savings", 1, 86_400), DiagCode::E5031),
+            (off_chain, DiagCode::E3020),
+            (cap("ops", 1, 0), DiagCode::E5035),
+            (cap("treasury", 2_000, 86_400), DiagCode::E2001),
+        ];
+        for (extra, code) in cases {
+            let mut with_extra = parts();
+            with_extra.outflow_caps.push(extra.clone());
+            assert_eq!(
+                MandateV2::new(with_extra).err().map(|e| e.diag_code()),
+                Some(code),
+                "{extra:?}"
+            );
+        }
+        let err = MandateV2::new({
+            let mut p = parts();
+            p.outflow_caps.push(cap("treasury", 2_000, 86_400));
+            p
+        })
+        .expect_err("conflicting caps");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "two outflow caps of `treasury` for {} over 86400 s",
+                AssetId::erc20(Chain::Base, USDC)
+            ),
+            "the conflict is named"
+        );
+
+        let mut daily_and_weekly = parts();
+        daily_and_weekly.outflow_caps.push(cap("ops", 50, 604_800));
+        assert!(
+            MandateV2::new(daily_and_weekly).is_ok(),
+            "one asset may be capped over several periods"
+        );
     }
 
     #[test]
