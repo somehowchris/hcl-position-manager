@@ -21,11 +21,17 @@
 //!   on drift without writing (design §5.1).
 //! - `check-base-rev`: every `base/base` git dependency in the workspace manifests and `Cargo.lock`
 //!   pins the commit base-anvil is built from (`BASE_NODE_COMMIT` in
-//!   `scripts/base-anvil/install.sh`), so `hpm-sim` and the fork-proof node run one set of Base
-//!   rules (design §5.9, D4).
+//!   `scripts/base-anvil/install.sh`), and `cargo metadata` resolves and builds every `base/base`
+//!   package from Cargo's checkout of it, so `hpm-sim` and the fork-proof node run one set of
+//!   Base rules (design §5.9, D4).
+//! - `base-watch <pins|schedule|anvil-lock>`: the parsing behind the weekly
+//!   `base-upgrade-watch.yml` (the pins of `install.sh`, the resolved Base mainnet schedule of two
+//!   `config.rs` files, and base-anvil's `Cargo.lock` provenance), so the workflow runs tested
+//!   Rust instead of `sed` and `awk` (design §5.9).
 
 mod alloc_budget;
 mod base_rev;
+mod base_watch;
 mod docs;
 mod emit_ui_fixtures;
 mod heldout;
@@ -54,7 +60,7 @@ fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let Some(cmd) = args.next() else {
         eprintln!(
-            "usage: cargo run -p xtask -- <no-dyn|check-signer-isolation|check-heldout|check-base-rev|verify-contracts|verify-protocols|protocols|alloc-budget|emit-ui-fixtures|docs>"
+            "usage: cargo run -p xtask -- <no-dyn|check-signer-isolation|check-heldout|check-base-rev|base-watch|verify-contracts|verify-protocols|protocols|alloc-budget|emit-ui-fixtures|docs>"
         );
         return ExitCode::FAILURE;
     };
@@ -72,6 +78,9 @@ fn main() -> ExitCode {
             println!("{summary}");
         }),
         "check-base-rev" => base_rev::run(&root).map(|summary| {
+            println!("{summary}");
+        }),
+        "base-watch" => base_watch::run(&root, &rest).map(|summary| {
             println!("{summary}");
         }),
         "verify-contracts" => verify_contracts::run(&root).map(|summary| {
@@ -94,7 +103,7 @@ fn main() -> ExitCode {
         }),
         other => {
             eprintln!(
-                "unknown xtask command '{other}'; expected one of: no-dyn, check-signer-isolation, check-heldout, check-base-rev, verify-contracts, verify-protocols, protocols, alloc-budget, emit-ui-fixtures, docs"
+                "unknown xtask command '{other}'; expected one of: no-dyn, check-signer-isolation, check-heldout, check-base-rev, base-watch, verify-contracts, verify-protocols, protocols, alloc-budget, emit-ui-fixtures, docs"
             );
             return ExitCode::FAILURE;
         }
