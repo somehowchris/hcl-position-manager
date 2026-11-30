@@ -157,6 +157,9 @@ pub const BASE_DENIM_PIN: PinnedForkBlock = PinnedForkBlock::new(
 pub enum ForkScenario {
     /// `tests/harness_node.rs`: the base-anvil smoke (pin check, header and receipt parsing).
     HarnessNode,
+    /// `tests/b20_read_parity.rs`: B20 reads in `hpm-sim` against `eth_call` (design §5.9,
+    /// Appendix A.5).
+    B20ReadParity,
 }
 
 impl ForkScenario {
@@ -164,7 +167,7 @@ impl ForkScenario {
     #[must_use]
     pub const fn block(self) -> PinnedForkBlock {
         match self {
-            Self::HarnessNode => BASE_DENIM_PIN,
+            Self::HarnessNode | Self::B20ReadParity => BASE_DENIM_PIN,
         }
     }
 
@@ -916,7 +919,7 @@ mod tests {
     use crate::node::{AnvilNode, BaseUpgradeName, ForkSource, NodeProcess};
 
     /// Every scenario of the pin table.
-    const SCENARIOS: [ForkScenario; 1] = [ForkScenario::HarnessNode];
+    const SCENARIOS: [ForkScenario; 2] = [ForkScenario::HarnessNode, ForkScenario::B20ReadParity];
 
     /// The report the pinned build prints for `anvil --version`.
     const PINNED_REPORT: &str = "anvil Version: 1.6.0-v1.5.1\nCommit SHA: 571865d16650580623d69a1eba4840badbaa1843\nBuild Timestamp: 2026-10-23T21:05:48.264826845Z (1792789548)\nBuild Profile: dist\n";
@@ -931,6 +934,7 @@ mod tests {
     const fn binary(scenario: ForkScenario) -> &'static str {
         match scenario {
             ForkScenario::HarnessNode => "harness_node",
+            ForkScenario::B20ReadParity => "b20_read_parity",
         }
     }
 
