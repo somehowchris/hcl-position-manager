@@ -37,7 +37,7 @@ rules:
       - pattern-either:
           - pattern-regex: '^[^\n]*"(?!(?:evm_increaseTime|evm_mine)\\?")(?:anvil|hardhat|tenderly|evm)_[^\n]*'
           - pattern-regex: '^[^\n]*\bvm\.[A-Za-z][^\n]*'
-      - pattern-not-regex: '^\s*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
+      - pattern-not-regex: '^[ \t]*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
     paths:
       include:
         - "crates/hpm-fork-proofs/**"
@@ -67,7 +67,7 @@ rules:
           - pattern-regex: '^[^\n]*(?:anvil|hardhat|tenderly|evm)_(?:setBalance|addBalance|setStorageAt|setCode|setNonce|setAccountNonce|dealERC20|setERC20Balance|setERC20Allowance|setRpcUrl|setChainId|setCoinbase|setExecutor|setBlockGasLimit|setMinGasPrice|setNextBlockBaseFeePerGas|dropTransaction|dropAllTransactions|removePoolTransactions)\b[^\n]*'
           - pattern-regex: '^[^\n]*(?:anvil|hardhat|tenderly|evm)_(?:snapshot|revert|reset|rollback|reorg|loadState)\b[^\n]*'
           - pattern-regex: '^[^\n]*(?:\bvm\.(?:prank|startPrank|deal|store|etch)\b|--auto-impersonate|\beth_sendUnsignedTransaction\b)[^\n]*'
-      - pattern-not-regex: '^\s*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
+      - pattern-not-regex: '^[ \t]*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
     paths:
       include:
         - "crates/**"
@@ -90,7 +90,7 @@ rules:
       hpm_spec: "ADR-003 C4 / SPEC-03"
     patterns:
       - pattern-regex: '^[^\n]*(?:anvil|hardhat|tenderly|evm)_(?:increaseTime|setNextBlockTimestamp|setTime|mine|mine_detailed|setBlockTimestampInterval|removeBlockTimestampInterval|setIntervalMining|setAutomine)\b[^\n]*'
-      - pattern-not-regex: '^\s*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
+      - pattern-not-regex: '^[ \t]*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
     paths:
       include:
         - "crates/**"
@@ -110,7 +110,7 @@ rules:
       hpm_spec: "FC-03 / SPEC-02"
     patterns:
       - pattern-regex: '^[^\n]*(FLAG_RAW_DATA|RAW_DATA_FLAG|CALLTYPE_RAW|WeirollFlag::RawData|raw_data_mode)[^\n]*'
-      - pattern-not-regex: '^\s*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
+      - pattern-not-regex: '^[ \t]*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
     paths:
       include:
         - "crates/hpm-lowering/**"
@@ -189,7 +189,7 @@ rules:
       hpm_spec: "FC-05 / SPEC-04"
     patterns:
       - pattern-regex: '^[^\n]*\b(f32|f64)\b[^\n]*'
-      - pattern-not-regex: '^\s*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
+      - pattern-not-regex: '^[ \t]*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
     paths:
       include:
         - "crates/hpm-kernel/**"
@@ -229,7 +229,7 @@ rules:
       hpm_spec: "RUST_STANDARDS"
     patterns:
       - pattern-regex: '^[^\n]*\bdyn\s+[A-Za-z_][A-Za-z0-9_:]*[^\n]*'
-      - pattern-not-regex: '^\s*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
+      - pattern-not-regex: '^[ \t]*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
     paths:
       include:
         - "crates/**/*.rs"

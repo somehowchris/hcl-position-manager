@@ -342,3 +342,8 @@ pub fn legitimate_names(evm_succeeded: bool, anvil_post_eth: u64) -> (&'static s
     /* comment-only block: evm_revert */
     (metric, field)
 }
+
+// A comment after a blank line names evm_revert and evm_mine; it is still a comment.
+
+/// So is a doc comment after a blank line: anvil_setBalance, hardhat_mine.
+pub fn after_comments() {}
