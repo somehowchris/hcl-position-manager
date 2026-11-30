@@ -190,13 +190,13 @@ Branch `feat/ds-08-kernel-d` · lane KERNEL · requires — · ≈2,400 lines ·
 
 Branch `feat/ds-09-archetype-acct` · lane KERNEL2 · requires — · ≈1,400 lines · no fork proof · parallel: 9.1 ∥ 9.2 → 9.3.
 
-- [ ] 9.1 **ve week math.** Owns `crates/hpm-kernel/src/archetype.rs` (new), `crates/hpm-kernel/src/lib.rs` (*(rev 4)* `pub mod archetype;`, one export line, and the crate doc block `:3-14`: "every function outside `archetype` mirrors the Pearlite contracts" plus an `archetype` bullet), *(rev 4)* `crates/hpm-kernel/README.md` (one sentence: `archetype` is proptested, not Creusot-mirrored; PR-08 merges first, so PR-09 rebases onto its README). In: §5.6 "Archetype math"; DD-21, DD-29. Deps: —.
+- [x] 9.1 **ve week math.** Owns `crates/hpm-kernel/src/archetype.rs` (new), `crates/hpm-kernel/src/lib.rs` (*(rev 4)* `pub mod archetype;`, one export line, and the crate doc block `:3-14`: "every function outside `archetype` mirrors the Pearlite contracts" plus an `archetype` bullet), *(rev 4)* `crates/hpm-kernel/README.md` (one sentence: `archetype` is proptested, not Creusot-mirrored; PR-08 merges first, so PR-09 rebases onto its README). In: §5.6 "Archetype math"; DD-21, DD-29. Deps: —.
   Tests: proptests: `week_floor` idempotent; `ve_end_for_weeks` on week boundaries; `ve_extension_weeks` is valid for every `t` in `[now, deadline]`, including an interval that crosses a boundary (then `⌊max_term / W⌋`). Verify: `cargo nextest run -p hpm-kernel --locked -E 'test(archetype)'`.
   Done: three functions with typed errors; MAXTIME is a parameter, never a constant here. *(rev 4, as built)* `week_floor` is an infallible `const fn`; `WEEK_SECS` is exported; error contracts as design §5.6.
-- [ ] 9.2 **Claimed income in PnL (A1).** Owns `crates/hpm-accounting/src/ledger.rs`, `crates/hpm-accounting/tests/accounting_suite.rs`. In: §5.7 A1. Deps: —.
+- [x] 9.2 **Claimed income in PnL (A1).** Owns `crates/hpm-accounting/src/ledger.rs`, `crates/hpm-accounting/tests/accounting_suite.rs`. In: §5.7 A1. Deps: —.
   Tests: a claim followed by a sale conserves PnL with the new term. Verify: `cargo nextest run -p hpm-accounting --locked`.
   Done: `cumulative_ordinary_income_base` incremented on `YieldOrIncentiveClaim` and included by `verify_pnl_conservation`.
-- [ ] 9.3 **Distributions and internal transfers (A2).** Owns `crates/hpm-accounting/src/{ledger,lib,error}.rs`, its tests, `bins/hpm-cli/src/commands/analyze.rs`. In: §5.7 A2. Deps: 9.2.
+- [x] 9.3 **Distributions and internal transfers (A2).** Owns `crates/hpm-accounting/src/{ledger,lib,error}.rs`, its tests, `bins/hpm-cli/src/commands/analyze.rs`. In: §5.7 A2. Deps: 9.2.
   Tests: claim → split → internal transfer → distribution conserves value and basis; an internal transfer realises no PnL. Verify: `cargo nextest run -p hpm-accounting -p hpm-cli --locked`.
   Done: `CashFlowKind::Distribution`, `record_distribution`, `record_internal_transfer`, typed `counterparty`; `analyze.rs` no longer parses memo prefixes. *(rev 4, as built)* `LedgerOperation`, `entry_id`, per-slice transfer lots and the distribution booking of design §5.7; the PR description carries the position-accounting wording of design §1.4 R4-19.
 
