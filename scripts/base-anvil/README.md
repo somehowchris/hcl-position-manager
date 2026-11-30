@@ -71,8 +71,8 @@ Run on 2026-11-30 against Base mainnet around block 64.05 M.
 
 `aero_stake_spike.sh <bin dir> <base rpc>` is not part of `verify.sh`. It answers how an aero.xyz stake behaves, for the `aero.stake` provider in `openspec/changes/declarative-desired-state/IMPLEMENTATION_PLAN.md` (§11.2).
 
-Two test keys create a stake, allocate it to gauges, run into the 47-hour cooldown, add to the stake, re-allocate, earn fees from real trades, claim them, swap through the router with balance checks, and extend the term. 26 checks passed on 2026-11-30.
+Two test keys create a stake, allocate it to gauges, run into the 47-hour cooldown, add to the stake, re-allocate, earn fees from real trades, claim them, swap through the router with balance checks, and extend the term. 27 checks passed on 2026-11-30 (fork block 64,250,565).
 
-It advances the fork's clock by 47 hours and by a week, with `evm_increaseTime` then `evm_mine`. `ADR-003` Amendment 1 (D7) permits that: forward only, and each advance crosses a named gate that the script shows failing before and passing after (the allocation cooldown, the term-extension week).
+It advances the fork's clock by 47 hours and by a week, with `evm_increaseTime` then `evm_mine`. `ADR-003` Amendment 1 (D7) permits that: forward only, and each advance crosses a named protocol time gate that the script shows failing at the head just before the advance and passing after it (the allocation cooldown, the term-extension week). As C5 asks, each advance prints the gate, the seconds advanced, and the block number and timestamp before and after.
 
 Its holder and trader were anvil dev accounts #0 and #1, which carry EIP-7702 delegations on a Base mainnet fork. `ADR-003` (revision 2) allows a genesis account only as the funder of fresh keys, so the script stays spike evidence: the DS-0 fact proofs (PR-10) re-prove its checks from fresh keys funded by signed transactions.
