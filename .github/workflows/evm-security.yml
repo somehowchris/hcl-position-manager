@@ -694,10 +694,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y z3
           z3 --version
-      - name: Run Machine-Checked Z3 SMT-LIB2 Kernel Proofs (27 VCs + ACCT-004 Mutation)
+      - name: Run Machine-Checked Z3 SMT-LIB2 Kernel Proofs (38 VCs + ACCT-004 and NEG-D01 Mutations)
         run: ./verification/smt/verify-z3.sh
       - name: Verify Creusot <-> hpm-kernel Source Parity & Zero #[trusted] Escapes
         run: |
           set -euo pipefail
           python3 -B verification/creusot/check-kernel-sync.py
           python3 -B verification/creusot/check-kernel-sync.py --self-test
+      - name: Compile the Creusot Mirrors on Stable Rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --no-self-update
+          cargo +stable check --manifest-path verification/creusot/Cargo.toml --locked
