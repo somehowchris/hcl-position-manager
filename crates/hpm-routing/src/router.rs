@@ -1183,7 +1183,13 @@ fn evaluate_covering(
             continue;
         };
         evaluated.rejection.get_or_insert(breach);
-        match next_floor_cover(snapshot, &searched.shape, target, solution.amount_in)? {
+        match next_floor_cover(
+            snapshot,
+            &searched.shape,
+            target,
+            solution.amount_in,
+            &mut evaluated.max_out,
+        )? {
             FloorSearch::Found(input) => {
                 stats.evaluations = stats.evaluations.saturating_add(1);
                 let replay = evaluate_shape_at(
@@ -1211,6 +1217,25 @@ enum FloorSearch<T> {
     Incomplete,
 }
 
+struct FloorProbes<'a> {
+    remaining: u32,
+    max_out: &'a mut U256,
+}
+
+impl FloorProbes<'_> {
+    fn quote(
+        &mut self,
+        probe: &mut ShapeProbe<'_, '_>,
+        input: U256,
+        slippage_bps: u16,
+    ) -> Result<ProbeOutput, RoutingError> {
+        self.remaining = self.remaining.saturating_sub(1);
+        let output = probe.quote(input, slippage_bps)?;
+        *self.max_out = (*self.max_out).max(output.amount);
+        Ok(output)
+    }
+}
+
 /// A rounded reference check can alternate between passing and failing. Test the next input,
 /// then advance past any plateau below that input's reference floor. Only the search for a fixed
 /// output threshold uses bisection, under the same monotonic replay assumptions as gross cover.
@@ -1219,19 +1244,22 @@ fn next_floor_cover(
     shape: &SplitShape,
     target: CoverTarget,
     gross_cover: U256,
+    max_out: &mut U256,
 ) -> Result<FloorSearch<U256>, RoutingError> {
     let mut probe = ShapeProbe::new(snapshot, shape);
     let ceiling = target.ceiling.min(U256::from(u128::MAX));
     let one = U256::from(1u64);
     let mut input = gross_cover;
-    let mut remaining = crate::MAX_BISECTION_ITERATIONS;
+    let mut probes = FloorProbes {
+        remaining: crate::MAX_BISECTION_ITERATIONS,
+        max_out,
+    };
     while input < ceiling {
-        if remaining == 0 {
+        if probes.remaining == 0 {
             return Ok(FloorSearch::Incomplete);
         }
         input = input.saturating_add(one);
-        remaining = remaining.saturating_sub(1);
-        let output = match probe.quote(input, target.slippage_bps) {
+        let output = match probes.quote(&mut probe, input, target.slippage_bps) {
             Ok(output) => output,
             Err(error) if error.is_trade_local() => continue,
             Err(error) => return Err(error),
@@ -1246,7 +1274,7 @@ fn next_floor_cover(
             input,
             ceiling,
             fixed_floor,
-            &mut remaining,
+            &mut probes,
         )? {
             FloorSearch::Found((next, output)) if target.admits(next, output) => {
                 return Ok(FloorSearch::Found(next));
@@ -1268,18 +1296,17 @@ fn next_cover_at_fixed_floor(
     mut short: U256,
     ceiling: U256,
     fixed_floor: U256,
-    remaining: &mut u32,
+    probes: &mut FloorProbes<'_>,
 ) -> Result<FloorSearch<(U256, ProbeOutput)>, RoutingError> {
     let one = U256::from(1u64);
     let mut end = ceiling.saturating_add(one);
     let mut cover = None;
     while end.saturating_sub(short) > one {
-        if *remaining == 0 {
+        if probes.remaining == 0 {
             return Ok(FloorSearch::Incomplete);
         }
-        *remaining = remaining.saturating_sub(1);
         let input = short.saturating_add(end.saturating_sub(short).wrapping_shr(1));
-        match probe.quote(input, target.slippage_bps) {
+        match probes.quote(probe, input, target.slippage_bps) {
             Ok(output) if output.amount >= target.output && output.floor >= fixed_floor => {
                 cover = Some((input, output));
                 end = input;
