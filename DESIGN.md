@@ -237,7 +237,7 @@ components:
 
 Glacier Ledger is an operator's signing desk, not a dashboard. The North Star is the physical transition from granular firn to solid glacier ice: the unrealized accounting mark is drawn as stippled Firn, the verified realizable exit as solid Ice, and the friction between them as a hatched gap. The whole system exists so an operator can tell in seconds whether a plan is safe to export for signing, and why not when it is locked.
 
-The canvas is warm sunlit bone paper by day and deep alpine blue-black by night. Content sits directly on that paper as open editorial sections divided by single 1px hairlines, with generous 40px vertical rhythm. One committed Cobalt-Glacier ink carries authority (the Clean verdict band, the one primary pill, the active-nav hairline, the tab underline); everything else is ink, hairline and the semantic families. Exactly one elevated card exists per view: the Sign Rail on the Review Desk, the Inspector on the Rail Map and Strata, the Pinned Checkpoint on History.
+The canvas is warm sunlit bone paper by day and deep alpine blue-black by night. Content sits directly on that paper as open editorial sections divided by single 1px hairlines, with generous 40px vertical rhythm. Cobalt-Glacier identifies the primary action, active navigation and selected tabs. The visualization palette brings peach paper, coral fills and plum structure to the workbench. Exactly one elevated card exists per view: the Sign Rail on the Review Desk, the Inspector on the Rail Map and Strata, the Pinned Checkpoint on History.
 
 The rejected direction is explicit: no 1990s Silverlight double-bezel grey chrome, no nested frames, no card grids of SaaS KPI tiles, no uppercase mono eyebrows, and never decorative texture behind numbers. Safety states are fail-closed and visually unmistakable: a Saffron-ruled Caution band, a 4-sided Garnet Hazard Slab, and a Seal that draws once along the Clean band's edge and settles away.
 
@@ -295,7 +295,7 @@ A warm-paper neutral world with one committed Cobalt-Glacier ink and six Machado
 - **Control Stroke / Control Stroke** (`--line-control`: oklch(0.580 0.016 262) ≈ #757b84; dark oklch(0.555 0.020 262) ≈ #6d737f): Input strokes, dimension-line ticks, waterfall close rule (≥ 3:1).
 
 ### Named Rules
-**The One Cobalt Rule.** Cobalt-Glacier is the only brand ink: the Clean verdict band, one primary pill per view, the active-nav hairline, the selected-tab underline and the fill of progress / certificate TTL meters. It is never a decorative fill, background tint or chart series.
+**The One Cobalt Rule.** Cobalt-Glacier marks one primary action per view, active navigation, selected tabs, and progress and certificate TTL. Coral and plum carry the workbench’s data and composition.
 
 **The Garnet Authority Rule.** Garnet appears only when `blocks_approval === true` (the Hazard Slab) or a certificate has expired. It is never a generic destructive colour.
 
@@ -379,13 +379,31 @@ Editorial sections are square (radius 0) and defined only by their top hairline.
 - **Tabs vs. toggles:** view switches are underline tabs (2px Cobalt underline); parameter choices are quiet ink-weight text toggles, separated from tabs by a 1px vertical `--rule`. Never two active underlines on one row.
 
 ### Verdict Hero Band (signature)
-Clean: full-bleed Cobalt field, display serif headline, plan chip and pinned block anchor, right-edge stippled horizon; the Seal ring draws once (480ms) along the band edge and settles away (640ms after 1.4s). Caution: `--surface` with a full 1px Saffron border, a leading caution glyph and the 1–3 triggering reasons inline. Critical: the Hazard Slab replaces the band (2px Garnet on four sides, 6px 45° hatch, octagon glyph, "If signed, you lose:", wrapped decoded-call evidence, no export controls, one "Open step in Score" CTA).
+Clean: plum field with coral terrain at the right, display serif headline, plan chip and pinned block anchor; the Seal ring draws once (480ms) along the band edge and settles away (640ms after 1.4s). Caution: `--surface` with a full 1px Saffron border, a leading caution glyph and the 1–3 triggering reasons inline. Critical: the Hazard Slab replaces the band (2px Garnet on four sides, 6px 45° hatch, octagon glyph, "If signed, you lose:", wrapped decoded-call evidence, no export controls, one "Open step in Score" CTA).
 
 ### Sign Rail (signature)
 Header with an explicit status label (glyph + "Certified" / "Exported"); certificate as a hairline row with the authoritative countdown and a proportional TTL meter (recessed `--well` track with a 1px `--line-hair` outline; Cobalt fill, Saffron at ≤ 20 s, Garnet when expired, `--ink` under CVD+), omitted entirely when no certificate applies (Hazard, preview, offline, empty); a polite live region at ≤ 20s and at expiry; tabular summary figures reconciled to the active Solo/Joint basis; execution ID and certificate binding digest chips; Tier-2 digest input that never prints the answer. Export ("Export unsigned payload") and Download JSON share ONE gate and a verified `POST /v1/execute`; success promotes a hairline-separated confirmation section to the TOP of the rail card, never a nested card — showing a decoded per-transaction summary (Chain, full EIP-55 To, Nonce, Value, Max Fee, Gas Limit, and real `keccak256(0x02 || rlp([...]))` EIP-1559 signing hash for hardware-wallet comparison), the BLAKE3 certificate binding digest explicitly labeled for `hpm` CLI comparison, and the canonical allowlist-only unsigned JSON in a generous scrollable code well — while advancing the lifecycle to `Sign externally` (awaiting external signature). On Critical Hazard, the rail terminates cleanly at the blocking evidence and "Open step in Score" with zero disabled export controls. The payload is cached only under its exact (plan, ExecutionId, digest, expiry) tuple and is withdrawn when the certificate expires.
 
 ### Firn & Ice Comparator and Waterfalls (signature)
 HTML bars share one percentage coordinate system with the dimension-line ticks. Under 15% spread the axis breaks and zooms to a 500 bps window up to a 400 bps spread, then a continuous `ceil(1.25 × spread)` window, so drawn gaps grow monotonically with the spread (labelled "Axis broken · zoomed to exit friction"). Backend basis points are integers and render without a decimal ("41 bps"). Proceeds and attribution bridges are signed floating waterfalls on hairline rows that close to an explicit total, with a residual row when they do not.
+
+## Workbench visualizations
+
+The [visualization stylesheet](apps/web/src/styles/visualizations.css) scopes peach paper, coral and plum to the six web routes. Raw amounts, status glyphs, caution and blocking colors, and the export rail keep their semantic hierarchy. The same patterns and check labels identify comparisons in light, dark, CVD+ and forced colors.
+
+- **Review Desk.** Use an atmospheric clean verdict above a quiet working surface. Keep accounting mark stippled, realizable exit solid and friction hatched. Flow nodes offer the same adjacent-path emphasis on mouse and keyboard focus. Waterfalls share a scale and show the exact start and end.
+- **Rail Map.** Use labeled chain lanes and bundle outlines. The selected step keeps its incident edges in view, with dashed bridge and ordering links, endpoint shapes, and a full inspector. Pan, zoom, fit and the steps grid remain available.
+- **Strata.** Keep a continuous tree and a common composition scale. Selection stays visibly connected to its row and the inspector.
+- **Fleet.** Keep the log-scale scatter plot and shape-coded risk bands. A labeled outlier jumps to its row in the virtualized ledger when clicked or activated by keyboard.
+- **History.** Use a dashed accounting mark and solid realizable series with separate area segments on either side of an unpriced checkpoint. Pointer targets follow the actual spacing between timestamps. The keyboard selector and pinned details expose exact dates and amounts.
+- **Score.** Use the same heading rhythm and quiet surfaces around the editor and diagnostic readouts.
+
+### Artwork provenance
+
+[Terrain at dusk](apps/web/public/art/terrain-at-dusk.webp) was generated with built-in ImageGen and resized to a 1,800-pixel-wide WebP. It is used behind the clean verdict only.
+
+> Create an original raster atmospheric backdrop for a serious local portfolio workbench. Ultra wide landscape, approximately 3:1 intended crop. Subject: an abstract dusk terrain seen at a very oblique angle, sweeping concentric contours and offset geological layers bending across the right two thirds, like a screenprinted topographic plate on warm textured paper. Have fine photographic film grain and a soft analog lens bloom. Glowing roasted coral, burnt orange and dusty rose highlights melt into deep wine-plum and aubergine shadow; small soft cream reflections and strong dark shadow on the left where text will be separately overlaid. Very restrained elegant editorial art direction and cinematic depth. Tangible lit ridges with beautiful edges, not an illustration of finance. Preserve a continuous dark plum field on the left third. No people, no identifiable mountain, no text, no glyphs, no letters, no logos, no interface, no axis, no icons, no starbursts. Horizontal artwork only.
+
 
 ## Do's and Don'ts
 

@@ -1396,22 +1396,17 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
                       {lens.useLens && (lens.cautionTickPct !== null || lens.capTickPct !== null) && (
                         <div
                           data-testid="gap-policy-ticks"
-                          className="relative h-4 w-full type-caption"
-                          aria-hidden="true"
+                          className="flex flex-wrap justify-end gap-x-4 gap-y-1 type-caption"
                         >
                           {lens.capTickPct !== null && (
-                            <span
-                              className="absolute top-0 -translate-x-1/2 whitespace-nowrap text-garnet-ink"
-                              style={{ insetInlineStart: `${lens.capTickPct}%` }}
-                            >
+                            <span className="inline-flex items-center gap-1.5 text-garnet-ink">
+                              <span aria-hidden="true" className="h-3 border-s border-dashed border-current" />
                               {effectiveCapLabel}
                             </span>
                           )}
                           {lens.cautionTickPct !== null && (
-                            <span
-                              className="absolute top-0 -translate-x-1/2 whitespace-nowrap text-saffron-ink"
-                              style={{ insetInlineStart: `${lens.cautionTickPct}%` }}
-                            >
+                            <span className="inline-flex items-center gap-1.5 text-saffron-ink">
+                              <span aria-hidden="true" className="h-3 border-s border-dashed border-current" />
                               {t("review.gapPolicyCaution")}
                             </span>
                           )}
@@ -1474,8 +1469,8 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
                 <div className="space-y-3" data-testid="dual-band-sankey">
                   <svg
                     viewBox="0 0 760 264"
-                    className="w-full h-auto block"
-                    role="img"
+                    className="viz-stage viz-series-stage w-full h-auto block"
+                    role="group"
                     aria-label={t("review.sankey.aria")}
                   >
                     <SvgPatternsDefs idPrefix="sk" />
@@ -1541,7 +1536,7 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
                             return (
                               <g key={link.id} opacity={isDimmed ? 0.25 : 1} className="transition-opacity transition-quick">
                                 <path d={d} fill="none" stroke={link.isLeakage ? "var(--ember-wash)" : "var(--rule)"} strokeWidth={outerStrokeW} />
-                                <path d={d} fill="none" stroke={link.isLeakage ? "var(--ember-mark)" : "var(--lagoon-mark)"} strokeWidth={innerStrokeW} />
+                                <path d={d} fill="none" stroke={link.isLeakage ? "var(--ember-mark)" : "var(--viz-coral-fill)"} strokeWidth={innerStrokeW} />
                               </g>
                             );
                           })}
@@ -1555,15 +1550,21 @@ export function ReviewDeskView({ initialResult }: ReviewDeskViewProps) {
                                 opacity={isDimmed ? 0.35 : 1}
                                 onMouseEnter={() => setHoveredSankeyNode(n.id)}
                                 onMouseLeave={() => setHoveredSankeyNode(null)}
-                                className="cursor-pointer transition-opacity transition-quick"
+                                onFocus={() => setHoveredSankeyNode(n.id)}
+                                onBlur={() => setHoveredSankeyNode(null)}
+                                className="viz-flow-node transition-opacity transition-quick"
+                                role="img"
+                                aria-label={`${nodeLabel(n.id, n.label)} · ${formatDecimalString(n.exitValue.toFixed(2), { locale })} ${ccy}`}
+                                tabIndex={0}
                               >
+                                <title>{nodeLabel(n.id, n.label)}</title>
                                 <rect
                                   x={r.x}
                                   y={r.y}
                                   width={r.w}
                                   height={r.h}
                                   rx="10"
-                                  fill={n.kind === "leakage" ? "url(#sk-costs)" : "var(--paper)"}
+                                  fill={n.kind === "leakage" ? "url(#sk-costs)" : "var(--sheet)"}
                                   stroke={
                                     n.kind === "leakage"
                                       ? "var(--ember-ink)"

@@ -41,6 +41,7 @@ import {
 } from "@/lib/format/amount";
 import { humanizeIdentifier } from "@/lib/format/evm";
 import type { MessageKey } from "@/lib/i18n/messages";
+import { usePlotWidth } from "@/lib/usePlotWidth";
 
 type SortKey = "markBase" | "exitBase" | "gapBps" | "accruedYieldBps" | "label";
 type RiskBand = FleetPositionRow["riskBand"];
@@ -187,6 +188,7 @@ export interface LedgerWallViewProps {
 export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
   const { locale, t } = usePreferences();
   const [result, setResult] = useState<ApiResult<PortfolioData>>(initialResult);
+  const plot = usePlotWidth(560);
   const [search, setSearch] = useState("");
   const [chainFilter, setChainFilter] = useState("all");
   const [protocolFilter, setProtocolFilter] = useState("all");
@@ -354,7 +356,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
   // Gap Map geometry: fit x-domain tightly to actual plotted positions (no empty decade wings),
   // drop zero-count legend items, and label outliers directly by position name.
   const gapMap = useMemo(() => {
-    const W = 560;
+    const W = plot.width;
     const padL = 44;
     const padR = 16;
     const top = 34;
@@ -449,7 +451,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
       plottedCount: plotted.length,
       unplotted,
     };
-  }, [allRows]);
+  }, [allRows, plot.width]);
 
   if (!result.ok) {
     return (
@@ -637,12 +639,12 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
         </EditorialSheet>
 
         {/* Gap Map: fitted x-domain, outliers labeled by position name, zero-count legend bands hidden */}
-        <EditorialSheet as="section" aria-label={t("fleet.gapMap.aria")} className="xl:col-span-7 pt-4">
-          <figure className="m-0">
+        <EditorialSheet as="section" aria-label={t("fleet.gapMap.aria")} className="xl:col-span-7 min-w-0 pt-4">
+          <figure ref={plot.ref} className="m-0">
             <svg
               viewBox={`0 0 ${gapMap.W} 184`}
-              className="w-full h-auto block"
-              role="img"
+              className="viz-stage viz-series-stage w-full h-auto block"
+              role="group"
               aria-label={t("fleet.gapMap.aria")}
             >
               {/* Y grid, 100 bps guide and 250 bps mandate cap */}
@@ -718,33 +720,55 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
               </g>
 
               {/* Outliers at full strength with position name anchored at mark */}
-              {gapMap.labels.map((o) => (
-                <g key={`out-${o.row.positionId}`}>
-                  <BandMark band={o.row.riskBand} cx={o.cx} cy={o.cy} />
-                  <line
-                    x1={o.cx}
-                    y1={o.below ? o.cy + 6 : o.cy - 6}
-                    x2={o.cx}
-                    y2={o.below ? o.ly - 10 : o.ly + 3}
-                    stroke="var(--ink-2)"
-                    strokeWidth="1"
-                  />
-                  <text
-                    x={o.lx}
-                    y={o.ly}
-                    textAnchor={o.anchor}
-                    fill="var(--ink)"
-                    stroke="var(--canvas)"
-                    strokeWidth="4"
-                    strokeLinejoin="round"
-                    paintOrder="stroke"
-                    fontSize="11"
-                    fontWeight="500"
+              {gapMap.labels.map((o) => {
+                const fullLabel = `${o.row.label} · ${formatBps(o.row.gapBps, locale, { decimals: 0 })}`;
+                const labelLimit = Math.floor((o.anchor === "end" ? o.lx - 6 : gapMap.W - o.lx - 6) / 6.5);
+                const visibleLabel = fullLabel.length <= labelLimit
+                  ? fullLabel
+                  : `${fullLabel.slice(0, Math.max(1, labelLimit - 1))}…`;
+                return (
+                  <g
+                    key={`out-${o.row.positionId}`}
+                    className="viz-scatter-outlier"
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`${o.row.label} · ${t("fleet.gapMap.locate")}`}
+                    onClick={() => focusQueuePosition(o.row.positionId)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        focusQueuePosition(o.row.positionId);
+                      }
+                    }}
                   >
-                    {`${o.row.label} · ${formatBps(o.row.gapBps, locale, { decimals: 0 })}`}
-                  </text>
-                </g>
-              ))}
+                    <title>{fullLabel}</title>
+                    <circle className="viz-scatter-halo" cx={o.cx} cy={o.cy} r="10" fill="transparent" />
+                    <BandMark band={o.row.riskBand} cx={o.cx} cy={o.cy} />
+                    <line
+                      x1={o.cx}
+                      y1={o.below ? o.cy + 6 : o.cy - 6}
+                      x2={o.cx}
+                      y2={o.below ? o.ly - 10 : o.ly + 3}
+                      stroke="var(--ink-2)"
+                      strokeWidth="1"
+                    />
+                    <text
+                      x={o.lx}
+                      y={o.ly}
+                      textAnchor={o.anchor}
+                      fill="var(--ink)"
+                      stroke="var(--canvas)"
+                      strokeWidth="4"
+                      strokeLinejoin="round"
+                      paintOrder="stroke"
+                      fontSize="11"
+                      fontWeight="500"
+                    >
+                      {visibleLabel}
+                    </text>
+                  </g>
+                );
+              })}
             </svg>
 
             {/* Shape legend: only non-zero risk bands shown with counts */}

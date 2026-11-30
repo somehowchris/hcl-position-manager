@@ -1395,6 +1395,14 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
       fullPage: false,
     });
 
+    const outlier = page.getByRole("button", { name: /locate position in the ledger/i }).first();
+    const outlierLabel = (await outlier.getAttribute("aria-label"))?.replace(/ · Locate position in the ledger$/, "");
+    expect(outlierLabel).toBeTruthy();
+    await outlier.focus();
+    await outlier.press("Enter");
+    await expect(page.getByTestId("fleet-virtual-list").locator('[role="row"][aria-selected="true"]'))
+      .toContainText(outlierLabel!);
+
     const rowCountText =
       (await page.getByTestId("fleet-row-count").textContent()) ?? "";
     expect(rowCountText).toMatch(/520/);
@@ -1493,6 +1501,15 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     expect(gapSvgBox).not.toBeNull();
     expect(Math.abs((navSvgBox?.x ?? 0) - (gapSvgBox?.x ?? 0))).toBeLessThanOrEqual(0.5);
     expect(Math.abs((navSvgBox?.width ?? 0) - (gapSvgBox?.width ?? 0))).toBeLessThanOrEqual(0.5);
+    const realizedAreas = page.getByTestId("history-nav-svg").locator(".viz-timeline-area");
+    expect(await realizedAreas.count()).toBeGreaterThan(1);
+    const checkpointTargets = page.getByTestId("history-nav-svg").locator(".viz-timeline-hit > rect");
+    const firstTarget = checkpointTargets.first();
+    const beforePointerPin = await page.getByTestId("history-pinned-card").innerText();
+    await firstTarget.click();
+    await expect(page.getByTestId("history-pinned-card")).not.toHaveText(beforePointerPin);
+    await checkpointTargets.last().click();
+
     // Keyboard checkpoint selector updates Pinned Checkpoint on ArrowLeft + Enter
     const pinnedBefore = await page.getByTestId("history-pinned-card").innerText();
     const selector = page.getByTestId("history-checkpoint-selector");
