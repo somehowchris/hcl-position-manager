@@ -623,19 +623,126 @@ const STDERR_TAIL_BYTES: u64 = 4_096;
 /// bound addresses (`127.0.0.1:<port>`, comma-separated when there are several).
 const LISTENING_PREFIX: &str = "Listening on ";
 
-/// A running `anvil` process. Dropping it stops the node with `SIGTERM`, then `SIGKILL` after
-/// [`SHUTDOWN_GRACE`] (at once for a frozen node), and reaps it, so no node outlives its harness;
-/// only then is its executable released (a checked copy is removed with it).
+/// The node's child process. The [`NodeProcess`] that started it and the harness's transport to
+/// it ([`crate::link::NodeLink`], which checks after every connect that the child still runs)
+/// share it.
 ///
-/// The child is reaped only by this value, so its pid stays this node's until then: every
+/// The child is reaped only through this value, so its pid stays this node's until then: every
 /// signal it sends goes to the node it started, never to a process that reused the pid.
-pub(crate) struct NodeProcess {
+pub(crate) struct NodeChild {
     child: Mutex<Child>,
     pid: u32,
-    /// The node was stopped with `SIGSTOP` (an abandoned clock advance).
+    /// The node was abandoned (an abandoned clock advance or a write that did not settle): it is
+    /// frozen with `SIGSTOP`, or killed, and never runs again, so stopping it kills it at once.
     frozen: AtomicBool,
     /// An exit was already seen and reported by a check, so `Drop` need not warn about it.
     exit_seen: AtomicBool,
+}
+
+impl fmt::Debug for NodeChild {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeChild")
+            .field("pid", &self.pid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NodeChild {
+    /// The process id, for diagnostics.
+    pub(crate) const fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Child> {
+        self.child.lock()
+    }
+
+    /// The process's exit status if it has exited, without blocking.
+    pub(crate) fn exit_status(&self) -> Result<Option<ExitStatus>, ForkProofError> {
+        let status = self
+            .lock()
+            .try_wait()
+            .map_err(|e| ForkProofError::AnvilProcess {
+                detail: format!("failed polling anvil pid {}: {e}", self.pid),
+            })?;
+        if status.is_some() {
+            self.exit_seen.store(true, Ordering::SeqCst);
+        }
+        Ok(status)
+    }
+
+    /// Stops the node with `SIGSTOP` unless it already exited, and waits until every one of its
+    /// threads has stopped (`kill` returns before a thread that is serving a request stops). A
+    /// frozen node keeps its port, so no other process can take it, and answers nobody until it
+    /// is killed. Every path that cannot confirm the stop (the node cannot be polled, `SIGSTOP`
+    /// cannot be sent, or the threads do not all stop within [`FREEZE_CONFIRM`]) kills and reaps
+    /// the node instead, which the reaping confirms. Nothing is signalled once the node has
+    /// exited: its pid may be reused once reaped.
+    pub(crate) fn freeze(&self) -> io::Result<Frozen> {
+        self.freeze_signalling(send_signal)
+    }
+
+    /// [`Self::freeze`], sending `SIGSTOP` through `signal`.
+    fn freeze_signalling(
+        &self,
+        signal: impl Fn(u32, &str) -> io::Result<()>,
+    ) -> io::Result<Frozen> {
+        let mut child = self.lock();
+        // From here on the node never runs again: stopping it kills it at once.
+        self.frozen.store(true, Ordering::SeqCst);
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                self.exit_seen.store(true, Ordering::SeqCst);
+                return Ok(Frozen::AlreadyExited);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(pid = self.pid, error = %e, "cannot poll the abandoned anvil; killing it");
+                return self.kill_abandoned(&mut child);
+            }
+        }
+        // Still unreaped under the lock, so the pid is this node's.
+        if let Err(e) = signal(self.pid, "STOP") {
+            tracing::warn!(pid = self.pid, error = %e, "cannot send SIGSTOP to the abandoned anvil; killing it");
+            return self.kill_abandoned(&mut child);
+        }
+        match wait_until_stopped(self.pid) {
+            Ok(true) => Ok(Frozen::Stopped),
+            Ok(false) => self.kill_abandoned(&mut child),
+            Err(e) => {
+                tracing::warn!(pid = self.pid, error = %e, "cannot confirm the abandoned anvil stopped; killing it");
+                self.kill_abandoned(&mut child)
+            }
+        }
+    }
+
+    /// Kills and reaps an abandoned node whose stop could not be confirmed.
+    fn kill_abandoned(&self, child: &mut Child) -> io::Result<Frozen> {
+        kill_and_reap(child)?;
+        self.exit_seen.store(true, Ordering::SeqCst);
+        Ok(Frozen::Killed)
+    }
+
+    /// Stops and reaps the node now: `SIGKILL` at once when it is frozen (it never runs again),
+    /// else [`stop`].
+    fn shut_down(&self) -> io::Result<Stopped> {
+        let frozen = self.frozen.load(Ordering::SeqCst);
+        let mut child = self.lock();
+        if frozen {
+            return match child.try_wait() {
+                Ok(Some(status)) => Ok(Stopped::AlreadyExited(status)),
+                Ok(None) | Err(_) => Ok(Stopped::KilledWithoutSigterm(kill_and_reap(&mut child)?)),
+            };
+        }
+        stop(&mut child, SHUTDOWN_GRACE)
+    }
+}
+
+/// A running `anvil` process. Dropping it stops the node with `SIGTERM`, then `SIGKILL` after
+/// [`SHUTDOWN_GRACE`] (at once for a frozen node), and reaps it, so no node outlives its harness;
+/// only then is its executable released (a checked copy is removed with it).
+pub(crate) struct NodeProcess {
+    child: Arc<NodeChild>,
     /// [`Self::shut_down`] already stopped and reaped the node.
     stopped: bool,
     stderr: File,
@@ -683,10 +790,12 @@ impl NodeProcess {
         let announce = Arc::clone(&listening);
         // From here on, dropping the process stops the child.
         let process = Self {
-            pid: child.id(),
-            child: Mutex::new(child),
-            frozen: AtomicBool::new(false),
-            exit_seen: AtomicBool::new(false),
+            child: Arc::new(NodeChild {
+                pid: child.id(),
+                child: Mutex::new(child),
+                frozen: AtomicBool::new(false),
+                exit_seen: AtomicBool::new(false),
+            }),
             stopped: false,
             stderr,
             listening,
@@ -712,26 +821,13 @@ impl NodeProcess {
     }
 
     /// The process id, for diagnostics.
-    pub(crate) const fn pid(&self) -> u32 {
-        self.pid
-    }
-
-    fn child(&self) -> MutexGuard<'_, Child> {
-        self.child.lock()
+    pub(crate) fn pid(&self) -> u32 {
+        self.child.pid()
     }
 
     /// The process's exit status if it has exited, without blocking.
     pub(crate) fn exit_status(&self) -> Result<Option<ExitStatus>, ForkProofError> {
-        let status = self
-            .child()
-            .try_wait()
-            .map_err(|e| ForkProofError::AnvilProcess {
-                detail: format!("failed polling anvil pid {}: {e}", self.pid),
-            })?;
-        if status.is_some() {
-            self.exit_seen.store(true, Ordering::SeqCst);
-        }
-        Ok(status)
+        self.child.exit_status()
     }
 
     /// Refuses once the node has exited.
@@ -748,48 +844,21 @@ impl NodeProcess {
             detail: format!(
                 "anvil pid {} exited with {status} while the harness relied on it, so its port \
                  may answer for another process: {}",
-                self.pid,
+                self.pid(),
                 self.stderr_tail().trim()
             ),
         })
     }
 
-    /// Stops the node with `SIGSTOP` unless it already exited, and waits until every one of its
-    /// threads has stopped (`kill` returns before a thread that is serving a request stops). A
-    /// frozen node keeps its port, so no other process can take it, and answers nobody until it
-    /// is killed. If the stop cannot be confirmed within [`FREEZE_CONFIRM`], the node is killed
-    /// and reaped instead, which the reaping confirms. Nothing is signalled once the node has
-    /// exited: its pid may be reused once reaped.
+    /// [`NodeChild::freeze`].
     pub(crate) fn freeze(&self) -> io::Result<Frozen> {
-        let mut child = self.child();
-        if child.try_wait()?.is_some() {
-            self.exit_seen.store(true, Ordering::SeqCst);
-            return Ok(Frozen::AlreadyExited);
-        }
-        // Still unreaped under the lock, so the pid is this node's.
-        send_signal(self.pid, "STOP")?;
-        self.frozen.store(true, Ordering::SeqCst);
-        if matches!(wait_until_stopped(self.pid), Ok(true)) {
-            return Ok(Frozen::Stopped);
-        }
-        kill_and_reap(&mut child)?;
-        self.exit_seen.store(true, Ordering::SeqCst);
-        Ok(Frozen::Killed)
+        self.child.freeze()
     }
 
     /// Stops and reaps the node now: `SIGKILL` at once when it is frozen (it never runs again),
     /// else [`stop`].
     pub(crate) fn shut_down(&mut self) -> io::Result<Stopped> {
-        let frozen = self.frozen.load(Ordering::SeqCst);
-        let child = self.child.get_mut();
-        let stopped = if frozen {
-            match child.try_wait() {
-                Ok(Some(status)) => Stopped::AlreadyExited(status),
-                Ok(None) | Err(_) => Stopped::KilledWithoutSigterm(kill_and_reap(child)?),
-            }
-        } else {
-            stop(child, SHUTDOWN_GRACE)?
-        };
+        let stopped = self.child.shut_down()?;
         self.stopped = true;
         Ok(stopped)
     }
@@ -803,7 +872,7 @@ impl NodeProcess {
 impl fmt::Debug for NodeProcess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NodeProcess")
-            .field("pid", &self.pid)
+            .field("pid", &self.pid())
             .finish_non_exhaustive()
     }
 }
@@ -813,10 +882,10 @@ impl Drop for NodeProcess {
         if self.stopped {
             return;
         }
-        let pid = self.pid;
-        let frozen = self.frozen.load(Ordering::SeqCst);
+        let pid = self.pid();
+        let frozen = self.child.frozen.load(Ordering::SeqCst);
         match self.shut_down() {
-            Ok(Stopped::AlreadyExited(status)) if !self.exit_seen.load(Ordering::SeqCst) => {
+            Ok(Stopped::AlreadyExited(status)) if !self.child.exit_seen.load(Ordering::SeqCst) => {
                 tracing::warn!(
                     pid,
                     %status,
@@ -1583,6 +1652,32 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "a frozen node is killed without the grace period"
         );
+    }
+
+    /// P2-1: when `SIGSTOP` cannot be sent, the abandoned node is killed and reaped instead of
+    /// being left running and writable.
+    #[test]
+    fn shutdown_kills_a_node_whose_sigstop_fails() {
+        let (node, port) = listening_node();
+        assert!(answers(port, Duration::from_secs(5)), "the node serves");
+        let frozen = node
+            .child
+            .freeze_signalling(|_, _| Err(io::Error::other("injected SIGSTOP failure")));
+        assert!(
+            matches!(frozen, Ok(Frozen::Killed)),
+            "a node that cannot be stopped is killed: {frozen:?}"
+        );
+        let status = node.exit_status().unwrap();
+        assert_eq!(
+            status.and_then(|status| status.signal()),
+            Some(9),
+            "killed by SIGKILL and reaped: {status:?}"
+        );
+        assert!(
+            !answers(port, Duration::from_millis(300)),
+            "the killed node answers nobody"
+        );
+        assert!(node.require_running().is_err(), "the harness refuses it");
     }
 
     /// Integrity review ISSUE 3: once the node has exited, every check refuses, and nothing is
