@@ -24,12 +24,13 @@
 
 **Rules for every task.**
 - `AGENTS.md` §1: no first-party `dyn` or `unsafe`; no `unwrap`, `expect`, `panic!` or `as` outside tests; checked integer math, no floats; typed errors carrying a `diag_code()`; closed enums with `#[expect(clippy::exhaustive_enums, reason = …)]`; small pure functions.
+- Checked math is enforced, not assumed: every new module file in `hpm-execution-ir`, `hpm-flow`, `hpm-hcl`, `hpm-lowering` and `hpm-sim` starts with `#![deny(clippy::arithmetic_side_effects)]` (design §4 "Checked arithmetic"; `U256` operators wrap silently). Types follow design §4 "Lint-shaped types", "Derives and keys" and "Validated types": at most two `bool` fields per struct, no `bool` parameter, at most seven parameters, large enum variants boxed, map keys `Ord`, and private-field types deserialise only through their validating constructor.
 - Edit only the owned files. A needed edit elsewhere is a defect of this plan or of design.md: report it instead of making it. **Exception that is a rule:** a task that renames or removes a public item owns every `rg` hit of that item in the workspace, and lists them in its PR description.
 - Every task's Verify implicitly starts with `cargo check --workspace --all-targets --locked`, so a break in a crate the task does not own surfaces in the task, not at the PR gate.
 - Integration tests are one binary per feature (`desired_v2_<feature>.rs`, `sessions_v2_<feature>.rs`, …); no two tasks of one wave edit the same test file.
 - Grammar that a later PR implements is rejected with `E1212` (reserved) until that PR lands (`E1208` for account kinds), so no PR exposes half a feature.
 - Generated files (`apps/docs/**` data, schemas and pages, `fixtures/ui/**`, goldens) are regenerated after every rebase, never merged by hand. `Cargo.lock` conflicts: take the base side, then `cargo check --workspace` once (never `cargo update`). `pub mod` and re-export lines in a crate's `lib.rs` are append-only.
-- Fork proofs use fresh keys funded by signed transactions; the clock moves only through `ChainClock` (ADR-003 as amended by D7, revision 2); impersonation and balance, storage, code and nonce cheats are forbidden. Anvil dev account #0 only ever funds; every other dev account (including base-anvil's activation admin, dev #5) is refused in every role.
+- Fork proofs use fresh keys funded by signed transactions; the clock moves only through `ChainClock` (ADR-003 as amended by D7, revision 2); impersonation and balance, storage, code and nonce cheats are forbidden, and so is every other `anvil_*`, `hardhat_*` or `evm_*` method except the clock pair (closed allowlist, ADR-003 C8). Anvil dev account #0 only ever funds; every other dev account (including base-anvil's activation admin, dev #5) is refused in every role.
 - No held-out address or stake id outside `examples/desired-state/04-saero-revenue-split.hcl`; fork proofs read them from that file's `# hpm:import` markers at run time, and CI masks them.
 - Crash points are proven with failpoints (`hpm-runtime` feature `failpoints`, enabled only through `hpm-cli`'s dev-dependency) or by killing a process that is blocked on `apply.awaiting_depth`; never by racing a kill against a running process.
 
@@ -37,12 +38,12 @@
 
 ## 1. PR-01 · DS-0 · Specification, ADRs and ledger
 
-Branch `feat/ds-0-spec` · lane GOV · requires — · ≈6,500 lines of prose, budget-exempt (a document set reviewed as one unit; the 3,000-line budget is a code budget) · no fork proof · parallel: 1.3 → (1.4 ∥ 1.5 ∥ 1.6) → 1.7.
+Branch `feat/ds-0-spec` · lane GOV · requires — · ≈8,900 changed lines of prose (planned ≈6,500; measured against `6002a32` after the review round) plus ≈870 lines of committed spike scripts and example 04, budget-exempt (a document set reviewed as one unit; the 3,000-line budget is a code budget) · no fork proof · parallel: 1.3 → (1.4 ∥ 1.5 ∥ 1.6) → 1.7.
 
 - [x] 1.1 **Normative design.** Owns `design.md`. In: plan, DS-0 subsystem maps and de-risk reports. Done: every seam, grammar construct, bound and deletion has a section; DD-01 to DD-31 recorded.
 - [x] 1.2 **Ordered task list.** Owns `tasks.md` (this file). In: design §13, subsystem task breakdowns. Done: every phase split into PRs with owned files, tests and commands.
 - [x] 1.8 **Revision 2.** Owns `design.md`, `tasks.md`, `proposal.md`, `specs/**`, the three ADR files. In: the five DS-0 reviews; PROGRAM §8. Done: every accepted point folded (design DD-32 to DD-47, §13.3), rejected points listed at the end of design.md, PROGRAM §8 folded.
-- [x] 1.3 **Change scaffold, proposal and plan status.** Owns `.openspec.yaml` (new), `proposal.md`, `IMPLEMENTATION_PLAN.md` (header, §4 DS-0 B20 bullet, §8 risk rows, §9 D2/D4/D7, §8 docs-hygiene claim). In: plan §2, §5, §9; design §1. Deps: —.
+- [x] 1.3 **Change scaffold, proposal and plan status.** Owns `.openspec.yaml` (new), `proposal.md`, `IMPLEMENTATION_PLAN.md` (header, §4 DS-0 B20 bullet and staked-AERO line, §4 DS-4 accrual line, §8 risk rows, §9 D2/D4/D7, §8 docs-hygiene claim). In: plan §2, §5, §9; design §1. Deps: —.
   Tests: none. Verify: `OPENSPEC_TELEMETRY=0 openspec status --change declarative-desired-state`; `git diff --check`.
   Done: D2, D4 (premise corrected: the simulator lacked the Denim schedule, not the precompiles) and D7 read as decided; the owner-confirmation list (DD-05, DD-07, DD-08, DD-13, DD-14, DD-15, DD-17, DD-23, D3 `pro_rata`) is in the proposal.
 - [x] 1.4 **Capability deltas.** Owns `specs/{hcl-language,flow-graph-execution,revm-fork-verification,position-accounting,protocols-contracts,convex-routing-indexing,erpc-data-layer,cli-api}/spec.md`. In: proposal capability table; design §3 to §11; INV-DS-01 to INV-DS-11. Deps: 1.3.
@@ -54,7 +55,7 @@ Branch `feat/ds-0-spec` · lane GOV · requires — · ≈6,500 lines of prose, 
 - [x] 1.6 **Spec amendments.** Owns `docs/specs/{01,02,03,04,05,06,08,09,12}-*.md`, `docs/specs/13-desired-state-engine.md` (new). SPEC-04 §4.1 (`:272`, "no test helper MAY special-case") gains the D6 exception for example 04; SPEC-06 gets the routing amendments of the `convex-routing-indexing` delta. In: governance map §2.2; design §3, §5.9, §5.12, §6 to §8. Deps: 1.3.
   Tests: none. Verify: `cargo run --locked -p xtask -- docs check`; `git diff --check`.
   Done: SPEC-01 grammar v2 and code ranges; SPEC-02 lifecycle and account layers (FC-10 scoped to atomic batches); SPEC-03 revm 43, base-anvil, D7 clock paragraph and the opengrep correction; SPEC-05 provider contract and aero.xyz; SPEC-09 commands; SPEC-12 re-based (DD-08) with the out-of-scope parts marked deferred; SPEC-13 carries the enforcement table, approval protocol and state lifecycle.
-- [x] 1.7 **Ledger.** Owns `STATE.md`, `PLAN.md`, `docs/INDEX.md`, `openspec/specs/INDEX.md`, `openspec/config.yaml`, `openspec/project.md`, `plan/{BACKLOG,OPEN_QUESTIONS,MILESTONES,ROADMAP}.md`, `examples/README.md`, `README.md`, `AGENTS.md` (§1 item 5 only; item 4 names `clock.rs`, which `xtask docs check` requires to exist, so task 5.3 edits it), `.github/PULL_REQUEST_TEMPLATE.md`. In: governance map §2.2. Deps: 1.4, 1.5, 1.6.
+- [x] 1.7 **Ledger.** Owns `STATE.md`, `PLAN.md`, `docs/adr/027-versioned-offchain-policy-protocol.md` (status, Related line, Stage-0 bullet and Amendment 1, as ADR-028 requires in DS-0), `docs/INDEX.md`, `openspec/specs/INDEX.md`, `openspec/config.yaml`, `openspec/project.md`, `plan/{BACKLOG,OPEN_QUESTIONS,MILESTONES,ROADMAP}.md`, `examples/README.md`, `README.md`, `AGENTS.md` (§1 item 5 only; item 4 names `clock.rs`, which `xtask docs check` requires to exist, so task 5.3 edits it), `.github/PULL_REQUEST_TEMPLATE.md`. In: governance map §2.2. Deps: 1.4, 1.5, 1.6.
   Tests: none. Verify: `cargo run --locked -p xtask -- docs check`; `git diff --check`; `rg -n -i '0x[0-9a-f]{40}' AGENTS.md README.md` adds no new match.
   Done: ADR rows 003, 009, 010, 013, 017, 025, 027, 028, 029; D6 exception on the HO-02 row by id only; Phase 6 with DS-0 to DS-6; BL-106 reopened ("recipes missing"); OQ-010 to OQ-016 for D1 to D7; examples 01 to 03 stated as plan-only today.
 
@@ -70,7 +71,7 @@ Branch `feat/ds-02-guards` · lane TOOL · requires — (merge after PR-01) · �
   Done: `apps/docs/**` including `.json` is scanned with the 2.1 digests.
 - [ ] 2.3 **Cheat and clock scanners.** Owns `.opengrep/rules/hpm-rust-security.yaml`, `.opengrep/rules/hpm-scripts-security.yaml` (new), `.github/workflows/evm-security.yml` (`:70-72`: the job lists rule configs explicitly, so the new file is added there or it never runs). In: design §11.4; governance map §2.4 G-A. Deps: —.
   Tests: a throwaway probe (not committed) adding `anvil_setBalance` to a fork-proof file and `evm_mine` to `crates/hpm-runtime` must fail. Verify: `opengrep scan --config .opengrep/rules --error .` (CI job `sast-opengrep` when not installed locally).
-  Done: the impersonation rule also bans `anvil_setBalance|anvil_setStorageAt|anvil_setCode|anvil_setNonce|anvil_autoImpersonateAccount|anvil_dealERC20|anvil_setERC20Allowance|vm\.deal|vm\.store|vm\.etch`; clock RPCs are banned in `crates/**` and `bins/**` except `crates/hpm-fork-proofs/src/clock.rs`; a `generic` rule applies the impersonation and cheat list to `scripts/**/*.sh`.
+  Done: the impersonation rule is a closed allowlist by prefix (ADR-003 C8): in fork-proof code (`crates/hpm-fork-proofs/**`, `bins/**/tests/fork_*`) every string literal naming a method that matches `(anvil|hardhat|evm)_[A-Za-z]+` is banned except `evm_increaseTime` and `evm_mine`, and so is every `vm\.[A-Za-z]+` cheatcode; Rust identifiers such as `anvil_post` or `evm_signed` do not match; the message names the aliases the pinned base-anvil accepts (`hardhat_setBalance|hardhat_setStorageAt|hardhat_setCode|hardhat_setNonce|hardhat_mine|evm_snapshot|evm_revert|anvil_snapshot|anvil_revert|anvil_reset|anvil_loadState|anvil_setBlockTimestampInterval`); `evm_increaseTime` and `evm_mine` are banned in `crates/**` and `bins/**` except `crates/hpm-fork-proofs/src/clock.rs`; a `generic` rule applies the same allowlist to `scripts/**/*.sh` (`cast rpc <method>` and JSON-RPC `"method"` strings), where the clock pair stays allowed. The throwaway probe also plants `hardhat_setBalance` and `evm_revert` in a fork-proof file and must fail.
 - [ ] 2.4 **Commit the spike evidence.** Owns `scripts/base-anvil/**`, `examples/desired-state/04-saero-revenue-split.hcl` (content unchanged). In: `scripts/base-anvil/README.md`; design §12 (stale B20 statement). Deps: —.
   Tests: none new. Verify: `bash -n scripts/base-anvil/*.sh && cargo run --locked -p xtask -- check-heldout`; `gitleaks detect --no-git --source scripts/base-anvil` (CI); manual `scripts/base-anvil/install.sh && scripts/base-anvil/verify.sh`.
   Done: `install.sh` writes `SHA256SUMS` next to the binaries; README Limits says `hpm-sim` lacked the Denim schedule, not the precompiles; spike notes cite ADR-003 Amendment 1 and state that the spike's holder and trader were EIP-7702-delegated dev accounts (so PR-10 re-proves the checks from fresh keys); `e2e_fork.sh` passes an explicit gas limit; gitleaks clean (dev keys derived from the anvil mnemonic at run time if a rule fires).
@@ -110,13 +111,13 @@ Branch `feat/ds-04-sim-split` · lane SIM · stack base PR-03 · ≈4,500 lines 
 
 Branch `feat/ds-05-harness` · lane PROOF · requires PR-01, PR-02 · ≈1,900 lines · fork proof: `harness_node` (smoke) · parallel: 5.1 → 5.2; 5.3 ∥ 5.1 (5.1 owns `harness.rs` `:99-163`, `:228-238`, `:269-359`, `:1520-1532`; 5.3 owns `:689-718`); 5.4 ∥ all.
 
-- [ ] 5.1 **Node abstraction.** Owns `crates/hpm-fork-proofs/src/node.rs` (new), `src/error.rs`, `src/lib.rs`, `src/harness.rs` (config, `spawn`, port reservation). In: §11.1; proofs map G1, G2, G17. Deps: —.
+- [ ] 5.1 **Node abstraction.** Owns `crates/hpm-fork-proofs/src/node.rs` (new), `src/error.rs`, `src/lib.rs` (including the crate doc comment at `:4-7`, where "cheatcodes" becomes "impersonation or state cheats", ADR-003 "Documents to bring in line"), `src/harness.rs` (config, `spawn`, port reservation). In: §11.1; proofs map G1, G2, G17. Deps: —.
   Tests: exhaustive `anvil_args` unit tests (both `AnvilNode` kinds × both `ForkSource` kinds; Base gives `--base denim --optimism --chain-id 8453 --fork-block-number <n> --cache-path <dir> --retries 10 --fork-retry-backoff 1000 --compute-units-per-second 300`; no impersonation or cheat flag ever); shutdown sends SIGTERM and waits up to 5 s before SIGKILL; dev accounts other than #0 are refused in every role and #0 in every role but funder. Verify: `cargo nextest run -p hpm-fork-proofs --locked -E 'test(anvil_args) | test(shutdown) | test(dev_accounts)'`.
   Done: `AnvilNode`, `BaseUpgradeName`, `ForkSource`, `PinnedForkBlock`, pure `anvil_args`; `BaseAware` is opt-in per proof and `live_fork()` stays `Stock` (the legacy 0-wei proof fails on base-anvil); `AnvilChildGuard::drop` terminates with SIGTERM through `Command::new("kill")` (no `unsafe`) so Foundry writes its RPC cache; spawn retries on `EADDRINUSE`; base-anvil startup timeout 60 s; `ForkProofError::{NodeBinary, ForkPin}`.
 - [ ] 5.2 **Binary qualification and pins.** Owns `src/pins.rs` (new), `src/node.rs` (resolution), `tests/harness_node.rs` (new). In: §11.1, §11.2. Deps: 5.1, PR-02 (`SHA256SUMS`).
   Tests: a unit test parses `scripts/base-anvil/install.sh` and asserts the version and commit constants; live smoke spawns base-anvil at block 64,184,800, checks the head hash and parses a header and a receipt (R18). Verify: `cargo nextest run -p hpm-fork-proofs --locked -E 'test(pins)'`; `G-FORK(harness_node)`.
   Done: `bin_dir` from `BASE_ANVIL_BIN_DIR`, else `${BASE_ANVIL_HOME:-$HOME/.local/share/hpm/base-anvil}/v1.5.1`; version `1.6.0-v1.5.1`, commit `571865d…` and SHA-256 checked before spawn; default `HPM_BASE_FORK_URL` is `https://mainnet.base.org`.
-- [ ] 5.3 **`ChainClock` (D7).** Owns `src/clock.rs` (new), `src/harness.rs` (`build_runtime`), `AGENTS.md` (§1 item 4: the clock rule naming `crates/hpm-fork-proofs/src/clock.rs`, which exists once this task lands). In: §11.4; ADR-003 (revision 2). Deps: —.
+- [ ] 5.3 **`ChainClock` (D7).** Owns `src/clock.rs` (new), `src/harness.rs` (`build_runtime`), `tests/fork_proofs.rs` (header comment `:1-5` only) and `README.md` (`:6` only), where "cheatcodes" becomes "impersonation or state cheats; the clock moves only through `ChainClock`", `AGENTS.md` (§1 item 4: the clock rule naming `crates/hpm-fork-proofs/src/clock.rs`, which exists once this task lands). In: §11.4; ADR-003 (revision 2). Deps: —.
   Tests: offline on stock local anvil: `advance(secs)` mines one block whose timestamp is at least the previous plus `secs`; zero or backward advances are refused; `GateDirection::OpensAfter`, `ClosesAfter` (the guard's `DeadlineExpired`) and `ThresholdCrossed` each recorded with before and after evidence; `mine(n)`. Verify: `cargo nextest run -p hpm-fork-proofs --locked -E 'test(chain_clock)'`; `cargo run --locked -p xtask -- docs check`.
   Done: the only module issuing `evm_increaseTime` or `evm_mine`, over the loopback raw RPC client only (never eRPC); the harness builds runtimes with `[runtime] mode = "local-fork"` (design DD-35).
 - [ ] 5.4 **Fork-proof CI.** Owns `.github/workflows/fork-proofs.yml` (new), `.config/nextest.toml` (new). In: §11.9. Deps: —.
@@ -210,7 +211,7 @@ Branch `feat/ds-10-aero-facts` · lane PROOF · requires PR-05 only to develop (
 - [ ] 10.4 **CL gauge facts.** Owns `tests/ds3_aero_cl_facts.rs` (new), `src/pins.rs` (rows; after 10.3 or rebased). In: §9.5; DD-26. Deps: 10.2.
   Tests: find and pin an active, in-range CL gauge with funded emissions at the pin (a public pool, recorded in `pins.rs`); mint, stake; staked positions earn per-second emissions while the pool's trading fees go to voters (assert both); `claimEmissions(holder, holder)` pays AERO by `Transfer` from the gauge; `gauge.withdraw(id)` pays accrued emissions; unstake → `increaseLiquidity` → restake succeeds; `CL_SWAP_EXACT_IN` multi-hop; the position's share of the gauge's `rewardRate` and the clock advance needed for the DS-4 fixture to cross its threshold, recorded in `pins.rs`. Verify: `G-FORK(ds3_aero_cl_facts)`.
   Done: the pool and gauge used by DS-3 and example 02 are pinned with evidence, and the DS-4 advance is sized.
-- [ ] 10.5 **DS-0 exit ledger.** Owns `STATE.md`, `PLAN.md`, `tasks.md` (ticks). Deps: PR-01 to PR-09, 10.3, 10.4.
+- [ ] 10.5 **DS-0 exit ledger.** Owns `STATE.md`, `PLAN.md`, `plan/MILESTONES.md` (its `M7` row), `plan/BACKLOG.md` (its `BL-60x` rows), `docs/INDEX.md` (§12 status), `tasks.md` (ticks). Deps: PR-01 to PR-09, 10.3, 10.4.
   Tests: none. Verify: `cargo run --locked -p xtask -- docs check`; `G-SPEC`.
   Done: DS-0 exit recorded: D2 closed, guard address pinned (predicted), specs merged, spikes answered; the Caliber spike stays with DS-2b.
 
@@ -232,7 +233,7 @@ Branch `feat/ds-11-makina-pins` · lane PINS · requires PR-07 · ≈2,000 lines
 Branch `feat/ds-12-model-domain` · lane MODEL · requires — (startable now) · ≈1,600 lines · no fork proof · parallel: 12.1 → (12.2 ∥ 12.3 ∥ 12.4) → 12.5.
 
 - [ ] 12.1 **Ids and resource addresses.** Owns `crates/hpm-domain/src/desired_ids.rs` (new; `ids.rs` stays with `ProtocolArchetype`, which PR-06 and PR-07 edit in parallel), `crates/hpm-domain/src/lib.rs` (one appended line). In: §4.1. Deps: —.
-  Tests: proptest `ResourceAddress` text round trip; invalid names and keys (length 65, bad characters) rejected; `EarmarkKey` ordering; serde_json round trip of every id. Verify: `cargo nextest run -p hpm-domain --locked -E 'test(resource_address)'`.
+  Tests: proptest `ResourceAddress` text round trip; invalid names and keys (length 65, bad characters) rejected, also through `serde_json` (validating `Deserialize`, design §4); `Ord` over `(name, key)` with members `a`, `a0` and `a["k"]` sorts `a`, `a["k"]`, `a0` (design §4.1); `EarmarkKey` ordering; serde_json round trip of every id. Verify: `cargo nextest run -p hpm-domain --locked -E 'test(resource_address)'`.
   Done: `IntentId`, `ExecutableId`, `RunId`, `PolicyId`, `ResourceTypeRef`, `ResourceAddress` (`new`, `FromStr`, `Display`), `EarmarkKey`.
 - [ ] 12.2 **Account layers.** Owns `crates/hpm-domain/src/account.rs` (new), `lib.rs` (export). In: §4.1. Deps: 12.1.
   Tests: canonical-write goldens for EOA and Safe stacks, including account code (a changed `AccountCode` changes the bytes); holder, submitter, envelope kind and atomicity per variant. Verify: `cargo nextest run -p hpm-domain --locked -E 'test(account)'`.
@@ -251,21 +252,21 @@ Branch `feat/ds-12-model-domain` · lane MODEL · requires — (startable now) �
 
 Branch `feat/ds-13-model-ir` · lane MODEL · stack base PR-12 · ≈2,800 lines · no fork proof · parallel: (13.1 ∥ 13.2) → 13.3 → (13.4 ∥ 13.5); `model/mod.rs` is append-only. After this PR, model changes are additive tasks named in later PRs only (§13.2 rule 1).
 
-- [ ] 13.1 **Desired state and resource specs.** Owns `crates/hpm-execution-ir/src/model/{mod,desired,resource,serde_pairs}.rs` (new), `crates/hpm-execution-ir/Cargo.toml` (`serde_json` and `proptest` dev-dependencies). In: §4.2 (including "JSON-safe maps" and "Integer widths"). Deps: PR-12.
-  Tests: serde_json round-trip proptests for every type (maps with non-string keys go through `serde_pairs`); `DesiredState::digest` golden; `WeightMap` constructor rejects unsorted, duplicate, zero, short-sum and over-long input. Verify: `cargo nextest run -p hpm-execution-ir --locked -E 'test(model::desired)'`.
-  Done: every type of §4.2 "Desired state" and "Resource specs" (`declares_absorbs`, `discovers`, `pair_funding`).
+- [ ] 13.1 **Desired state and resource specs.** Owns `crates/hpm-execution-ir/src/model/{mod,desired,resource,serde_pairs}.rs` (new), `crates/hpm-execution-ir/Cargo.toml` (`serde_json` and `proptest` dev-dependencies, and the `alloy-json-abi` dependency that `YieldRule.event` needs, design §2.2). In: §4 (including "JSON-safe maps", "Integer widths", "Derives and keys", "Validated types", "Lint-shaped types" and "Checked arithmetic"), §4.2. Deps: PR-12.
+  Tests: serde_json round-trip proptests for every type (maps with non-string keys go through `serde_pairs`); `DesiredState::digest` golden; `WeightMap` constructor rejects unsorted, duplicate, zero, short-sum and over-long input, and crafted JSON with the same defects fails to deserialise; `AttrName` likewise. Verify: `cargo nextest run -p hpm-execution-ir --locked -E 'test(model::desired)'`.
+  Done: every type of §4.2 "Desired state" and "Resource specs" (`Fungibility`, `AbsorbsDecl`, `Discovery`, `InitialPolicy`, `FundingMode`: no `bool` fields); `model/mod.rs` starts with `#![deny(clippy::arithmetic_side_effects)]`.
 - [ ] 13.2 **Observation and reads.** Owns `model/{observed,read}.rs` (new). In: §4.2. Deps: PR-12.
-  Tests: `ObservedState::digest` golden and insertion-order independence; `ReadCallId` dedup key; `Known::Unavailable` never compares equal to zero. Verify: `cargo nextest run -p hpm-execution-ir --locked -E 'test(model::observed)'`.
-  Done: every type of §4.2 "Observation", including `AbsorbTarget`, `origin_assets`, `discovered`, `NftCustody`, `outflows`, `ChainRulesProbe`, `ReadKind::Logs` and `PriceSource::VenueTwap`; serde_json round trips.
+  Tests: `ObservedState::digest` golden and insertion-order independence; `ReadCallId` dedup key; `Observed::Unavailable` never compares equal to zero; `From<Observed<T>> for Known<T>`. Verify: `cargo nextest run -p hpm-execution-ir --locked -E 'test(model::observed)'`.
+  Done: every type of §4.2 "Observation", including `Observed<T>` (two variants only), `AbsorbTarget`, `origin_assets`, `discovered`, `NftCustody`, `outflows`, `ChainRulesProbe`, `ReadKind::Logs` and `PriceSource::VenueTwap`; serde_json round trips.
 - [ ] 13.3 **Transitions, enforcement, intents.** Owns `model/{transition,enforcement,intent}.rs` (new). In: §4.2. Deps: 13.1, 13.2.
-  Tests: serde_json round trips; exhaustive matches over `EnforcementMode`, `SimOnlyReason`, `BucketInput` and `IntentStatus` in tests. Verify: `cargo nextest run -p hpm-execution-ir --locked -E 'test(model::intent)'`.
+  Tests: serde_json round trips; exhaustive matches over `EnforcementMode` (including `Allowance`), `SimOnlyReason`, `BucketInput` and `IntentStatus` in tests; an invalid `ArgPath` in crafted JSON fails to deserialise. Verify: `cargo nextest run -p hpm-execution-ir --locked -E 'test(model::intent)'`.
   Done: every type of §4.2 "Transitions" (`RequestQuantity::{Pair, PairBucket}`, `PairSplit`, `AmountSource`, `RateKind`), "Enforcement" (`NoDeadlineArg`, snapshot sections) and "Intents" (`BucketInput`, `ProjectedKey`, `RoundOpener`, `StateOp::{ResplitEarmarks, ReleaseEarmarks}`).
 - [ ] 13.4 **Inventory, records, receipt rules.** Owns `model/{inventory,state,receipt}.rs` (new). In: §4.2. Deps: 13.3.
-  Tests: `Inventory` free amount is checked (`free = observed − reserved − held − earmarked` never wraps); records round trip with `schema_version`. Verify: `cargo nextest run -p hpm-execution-ir --locked -E 'test(model::state)'`.
-  Done: every type of §4.2 "Inventory", "Records" (`RunId` keys, `PendingState::Exported`, `EarmarkKind`, `OperatorScan`, `SpendDestination`) and "Receipt rules" (data only; the decoder lands in PR-40).
-- [ ] 13.5 **Executables, approval and planning seam types.** Owns `model/{executable,approval,plan}.rs` (new). In: §4.2 (including "Planning seam types"); §7.1. Deps: 13.3.
-  Tests: `SafeTx` can represent only `Batch` and `Rejection` and carries no nonce; `PlanArtefact` JSON round trip with `schema = "hpm.plan/2"` and a canonical `intent_set`. Verify: `cargo nextest run -p hpm-execution-ir --locked -E 'test(model::executable)'`; `G-DOCS`.
-  Done: every type of §4.2 "Executables and approval" (`PoolKindSlug`, `LegKind::{Pool, WrapNative}`, `ReadTemplate`, `cancel_fee_ceilings`) and the planning seam types (`HolderRef`, `Credit`, `RouteQuery`, `RouteAnswers`, `VenueSeeds`, `YieldClassMap`, `PlanInputs`).
+  Tests: `InventoryEntry::new` computes `Free` with checked math (`Available` never wraps; claims above the balance give `Overcommitted { deficit }`, an overflowing sum saturates the deficit; an unavailable balance gives `Free::Unavailable`); `Inventory` is `Serialize` only; records round trip with `schema_version`. Verify: `cargo nextest run -p hpm-execution-ir --locked -E 'test(model::state)'`.
+  Done: every type of §4.2 "Inventory", "Records" (`RunId` keys, `PendingState::Exported` with `ExportNonce`, `Management`, `EarmarkKind`, `OperatorScan`, `SpendDestination`) and "Receipt rules" (data only; the decoder lands in PR-40).
+- [ ] 13.5 **Executables, approval and planning seam types.** Owns `model/{executable,approval,plan,abi}.rs` (new; `abi.rs` holds the data type `AbiShape`, which `ReadTemplate` needs and `hpm-hcl` cannot provide without a dependency cycle). In: §4.2 (including "Planning seam types"); §7.1. Deps: 13.3.
+  Tests: `SafeTx` can represent only `Batch` and `Rejection` and carries no nonce; `PlanArtifact` JSON round trip with `schema = "hpm.plan/2"` and a canonical `intent_set`; an invalid `PoolKindSlug` in crafted JSON fails to deserialise. Verify: `cargo nextest run -p hpm-execution-ir --locked -E 'test(model::executable)'`; `G-DOCS`.
+  Done: every type of §4.2 "Executables and approval" (`PoolKindSlug`, `LegKind::{Pool, WrapNative}`, `ReadTemplate`, `EligibilityTemplate`, `AbiShape`, `AbiScalar`, `ApprovedExecutable`, `cancel_fee_ceilings`; `Envelope::Safe` boxed) and the planning seam types (`HolderRef`, `Credit`, `RouteQueryId`, `RouteQuery`, `RouteAnswers`, `VenueSeeds`, `YieldClassMap`, `PlanInputs`).
 
 ## 14. PR-14 · DS-1 · HCL grammar v2 and schema dispatch
 
@@ -287,12 +288,12 @@ Branch `feat/ds-15-hcl-recipe` · lane HCL2 (develops in parallel with PR-14) ·
 
 - [ ] 15.1 **ABI shapes.** Owns `crates/hpm-hcl/src/{abi_shape.rs (new),contracts.rs}`. In: §5.1 "ABI shapes". Deps: PR-13.
   Tests: decode a `getReserveData`-shaped tuple, nested arrays and named components; projections typed at compile time (`E3100`); named-tuple encoding rejects missing or extra fields (`E3101`). Verify: `cargo nextest run -p hpm-hcl --locked -E 'test(abi_shape)'`.
-  Done: `ResolvedAbiCall.output_params`, `AbiShape`, `decode_outputs`.
+  Done: `ResolvedAbiCall.output_params`, the `AbiShape` builders and `to_dyn_sol_type` (the type itself is `hpm_execution_ir::model::abi`, task 13.5), `decode_outputs`.
 - [ ] 15.2 **Recipe types and typing.** Owns `crates/hpm-hcl/src/recipe/mod.rs` (new). In: §3.4, §3.5 (including "Address provenance"). Deps: PR-13.
   Tests: one positive and one negative case per root of §3.4 (`E2110`, `E4100`, `E4101`, `E4102`) and per coercion; `E3107`; address provenance: holder, pinned contract, pinned read and `zero_address()` pass, a literal address argument is `E3108`. Verify: `cargo nextest run -p hpm-hcl --locked -E 'test(recipe::typecheck)'`.
   Done: closed `RecipeExpr`, `RecipeType` (addresses carry their provenance), `typecheck`.
 - [ ] 15.3 **Pure evaluator.** Owns `crates/hpm-hcl/src/recipe/eval.rs` (new). In: §3.4. Deps: 15.2.
-  Tests: checked U256 arithmetic (overflow and negative intermediates are typed errors); comprehensions capped at 256 (`E2013`); deterministic map order. Verify: `cargo nextest run -p hpm-hcl --locked -E 'test(recipe::eval)'`.
+  Tests: checked U256 arithmetic (overflow and negative intermediates are typed errors); comprehensions capped at 256 (`E2112`); deterministic map order. Verify: `cargo nextest run -p hpm-hcl --locked -E 'test(recipe::eval)'`.
   Done: `eval(&TypedExpr, &Scope) -> Result<RecipeValue, RecipeError>`, no I/O.
 - [ ] 15.4 **Core builtins.** Owns `crates/hpm-hcl/src/recipe/builtins.rs` (new). In: §3.4 builtin table. Deps: 15.3.
   Tests: one test per builtin; proptest that `sort_by` is stable and `merge` rejects duplicate keys. Verify: `cargo nextest run -p hpm-hcl --locked -E 'test(recipe::builtins)'`.
@@ -309,7 +310,7 @@ Branch `feat/ds-16-hcl-provider` · lane HCL · stack base PR-14, requires PR-15
   Tests: `AttrSpec` for `asset`, `address`, `quantity` (accrual, tolerance, minimum change), `flag`, `enum`, `initial`; `weights`, `term`, `object`, `tick_range` and `pool_key` are `E1212`; a provider file is recognised by its manifest `kind = "provider"`. Verify: as 16.1.
   Done: `ResourceSpec` built from the header and schema.
 - [ ] 16.3 **Observe, import, actions, valuation.** Owns `crates/hpm-hcl/src/provider/mod.rs`, `crates/hpm-hcl/src/template.rs` (alias map export). In: §3.3, §3.5. Deps: 16.1, 16.2.
-  Tests: read DAG cycle `E4103`; plan variables per action kind (`E4101`); bound argument paths (`E3105`) and `allowance()`; a missing `reversibility` is `E1206`; `rate = "fixed"` parses; provider block in a strategy `E1211`; `for_each`, `gate`, `yields_discovered`, `binds`, `discover`, `owned_ids`, `settle`, `estimate`, `drift` are `E1212`. Verify: as 16.1.
+  Tests: read DAG cycle `E4103`; plan variables per action kind (`E4101`); bound argument paths (`E3105`) and `allowance()`; a missing `reversibility` is `E1213`; `rate = "fixed"` parses; provider block in a strategy `E1211`; `for_each`, `gate`, `yields_discovered`, `binds`, `discover`, `owned_ids`, `settle`, `estimate`, `drift` are `E1212`. Verify: as 16.1.
   Done: `ProviderLibrary` with `specs()`, `module_hashes()`, `digest()` (`H("hpm.dev/v2/providers", …)`).
 - [ ] 16.4 **Provider test suite.** Owns `crates/hpm-hcl/tests/provider_v2.rs` (new), `crates/hpm-hcl/tests/fixtures/providers/*.hcl` (new, synthetic). In: §5.1 "Tests". Deps: 16.3.
   Tests: every `E2xxx`, `E3100`–`E3107` and `E4100`–`E4103` code positive and negative; digest stability under reordering. Verify: as 16.1; `G-ADR025(crates/hpm-hcl/src/provider/*.rs)`.
@@ -384,7 +385,7 @@ Branch `feat/ds-20-state` · lane RT2 · requires PR-13, PR-08 · ≈2,500 lines
   Done: `unsettled_sources`, `drop_reorged`, `verify_invariants`.
 - [ ] 20.4 **Inventory.** Owns `crates/hpm-runtime/src/inventory.rs` (new), `crates/hpm-runtime/tests/inventory.rs` (new). In: §5.3.3. Deps: 20.1.
   Tests: proptests: `free` never wraps; an `InFlight` hold stops counting once included at or below the observed block; `ActiveRun` holds are keyed by `RunId`; overcommitment blocks only that key (`E6105`); default gas reserves Base 0.002 ETH, Ethereum 0.02 ETH. Verify: `cargo nextest run -p hpm-runtime --locked -E 'binary(inventory)'`.
-  Done: `derive_holds`, `compute_inventory`, `InventoryError`.
+  Done: `derive_holds`, `compute_inventory` (infallible; one `Free` per key, design §5.3.3).
 - [ ] 20.5 **State test suite.** Owns `crates/hpm-runtime/tests/state_store.rs` (new). Deps: 20.3. Tests: crash-order replays of §8.1 (each prefix of the write order recovers). Verify: as 20.1; `G-ADR025(crates/hpm-runtime/src/{state/*,inventory}.rs)`. Done: green.
 
 ## 21. PR-21 · DS-1 · Typed diff
@@ -492,7 +493,7 @@ Branch `feat/ds-27-plan-v2` · lane RT · requires PR-19, PR-20, PR-22, PR-23, P
 
 - [ ] 27.1 **`plan_desired`.** Owns `crates/hpm-runtime/src/plan_v2.rs` (new), `runtime.rs` (thin methods, `with_state_store`). In: §5.3.7; §2.1 steps 2 to 16 (no policy, no routing); DD-28. Deps: the required PRs.
   Tests: covered by 27.5. Verify: `cargo nextest run -p hpm-runtime --locked -E 'binary(plan_v2)'`.
-  Done: gas ceilings ×1.2, fee ceilings `3·base_fee + priority`, cancel fee ceilings, approval digest (= `RunId`), `PlanArtefact` with the canonical `IntentSet` and the `PlanInputs` digest; `now` is the pinned block's timestamp; loop (a) runs at most once. Fail-closed staging: a strategy with `policy` blocks is refused with `E1212` until PR-46, and a create of a bound-identity resource until PR-42 (no NFT can be minted without its binding and discovery rules).
+  Done: gas ceilings ×1.2, fee ceilings `3·base_fee + priority`, cancel fee ceilings, approval digest (= `RunId`), `PlanArtifact` with the canonical `IntentSet` and the `PlanInputs` digest; `now` is the pinned block's timestamp; loop (a) runs at most once. Fail-closed staging: a strategy with `policy` blocks is refused with `E1212` until PR-46, and a create of a bound-identity resource until PR-42 (no NFT can be minted without its binding and discovery rules).
 - [ ] 27.2 **Receipt decoding (DS-1 subset).** Owns `crates/hpm-runtime/src/receipts.rs` (new). In: §5.3.5. Deps: PR-19.
   Tests: removed logs, a hash or `from` mismatch, and a reverted receipt are rejected. Verify: `cargo nextest run -p hpm-runtime --locked -E 'test(receipts)'`.
   Done: `decode_receipt` for success and derived identities (rules land in PR-42).
@@ -564,7 +565,7 @@ Branch `feat/ds-31-ds1-exit` · lane PROOF · requires PR-30, PR-10 · ≈2,800 
 - [ ] 31.3 **DS-1 exit proof.** Owns `bins/hpm-cli/tests/fork_ds1_aave_supply.rs` (new). In: plan §4 DS-1 exit; §11.8 DS-1 row. Deps: 31.1.
   Tests: on base-anvil at the pin, a fresh key funded with USDC by `UniswapV3ExactIn`: (1) create, aToken balance equals the target, re-plan empty; (2) raised target → increase; (3) an out-of-band withdraw signed by the holder outside `hpm` is detected and repaired; (4) a prior supply is `E6104` until `hpm import`, then empty; (5) a kill while blocked on `apply.awaiting_depth` after the approve receipt and after the withdraw receipt converges with zero allowance; (6) removing the block withdraws the whole balance and forgets the binding; every executed step passes parity by re-execution and the L1-fee check against `GasPriceOracle`. Verify: `G-FORK(fork_ds1_aave_supply)`.
   Done: all six pass twice in a row.
-- [ ] 31.4 **DS-1 exit ledger.** Owns `STATE.md`, `PLAN.md`, `plan/BACKLOG.md` (BL-106), `examples/README.md` (example 01 executable), `tasks.md` (ticks). Deps: 31.2, 31.3. Verify: `cargo run --locked -p xtask -- docs check`; `G-SPEC`. Done: DS-1 recorded as exited.
+- [ ] 31.4 **DS-1 exit ledger.** Owns `STATE.md`, `PLAN.md`, `plan/BACKLOG.md` (BL-106 and its `BL-60x` rows), `plan/MILESTONES.md` (its `M7` row), `docs/INDEX.md` (§12 status), `plan/ARCHITECTURE_OVERVIEW.md` (the schema-2.0.0 pipeline and the v1-only `ExecutionTarget`, DD-14), `examples/README.md` (example 01 executable), `tasks.md` (ticks). Deps: 31.2, 31.3. Verify: `cargo run --locked -p xtask -- docs check`; `G-SPEC`. Done: DS-1 recorded as exited.
 
 ---
 
@@ -616,7 +617,7 @@ Branch `feat/ds-34-ds2a-exit` · lanes RT, CLI, PROOF · requires PR-33 · ≈2,
 - [ ] 34.4 **DS-2a exit proof.** Owns `bins/hpm-cli/tests/fork_ds2a_safe_supply.rs` (new), `bins/hpm-cli/tests/fixtures/ds2a/donation_vault/provider.hcl` (new; a fixture provider whose `deposit` yield is variable-rate and enforced by the guard only). In: plan §4 DS-2a exit; §11.6 (between gate and inclusion); §11.8. Deps: 34.1 to 34.3.
   Tests: DS-1 scenarios 1, 2 and 6 under the Safe with the snapshot opening and the guard closing every batch; inclusion-time failure through the seam: the batch is exported after the owners sign, the trader donates to the fixture vault, the harness submits the exported `execTransaction` from the submitter's keystore, the guard's `SnapshotBalanceDelta` reverts it and the Safe nonce is unchanged; the same strategy on an EOA is `E7100`; `ChainClock::advance` past the deadline (`ClosesAfter(DeadlineExpired)`); an outstanding SafeTx rejected with `--reject-safe-nonce`, lease `Rejected`; parity by re-execution of the mined `execTransaction`. Verify: `G-FORK(fork_ds2a_safe_supply)`.
   Done: all pass twice in a row.
-- [ ] 34.5 **DS-2a exit ledger.** Owns `STATE.md`, `PLAN.md`, `tasks.md` (ticks); optionally `contracts/manifest.{toml,json}` guard `status = "deployed"` once the owner has deployed it. Deps: 34.4, 34.6. Verify: `cargo run --locked -p xtask -- docs check && cargo run --locked -p xtask -- verify-contracts`. Done: DS-2a exited.
+- [ ] 34.5 **DS-2a exit ledger.** Owns `STATE.md`, `PLAN.md`, `plan/MILESTONES.md` (its `M7` row), `plan/BACKLOG.md` (its `BL-60x` rows), `docs/INDEX.md` (§12 status), `tasks.md` (ticks); optionally `contracts/manifest.{toml,json}` guard `status = "deployed"` once the owner has deployed it. Deps: 34.4, 34.6. Verify: `cargo run --locked -p xtask -- docs check && cargo run --locked -p xtask -- verify-contracts`. Done: DS-2a exited.
 - [ ] 34.6 **sAERO facts under a Safe.** Owns `crates/hpm-fork-proofs/tests/ds4b_aero_stake_facts_safe.rs` (new). In: §11.8 (DS-2a, PR-34 row); PR-10 evidence. Deps: 34.3, PR-10.
   Tests: a fresh 2-of-3 Safe: `createStake` with the Safe as owner (the ERC-721 arrives through the fallback handler); allocate, claim, increase and extend through `execTransaction`; a cooldown revert inside a batch reverts the whole batch and leaves the nonce unchanged. Verify: `G-FORK(ds4b_aero_stake_facts_safe)`.
   Done: the DS-4b Safe path rests on executed facts before PR-47 lowers it.
@@ -660,7 +661,7 @@ Branch `feat/ds-37-hcl-receipts-venues` · lane HCL · requires PR-18 · ≈2,50
   Tests: `erc721_minted` only in `binds`; the four asset forms compile and anything else is `E3107`; unknown event or field `E3103`; `log.*` outside its block `E4102`; a bound resource with `create` and no `discover` is `E2111`; `owned_ids` expands to a `ReadKind::Logs` scan plus `ownerOf` checks; the custody layer emits `getApproved`, the incremental `ApprovalForAll` scan and `isApprovedForAll` per known operator. Verify: `cargo nextest run -p hpm-hcl --locked -E 'binary(provider_v2)'`.
   Done: `ReceiptRules` produced by the resolver; `binds`, `yields_discovered`, `discover` and `owned_ids` leave `E1212`.
 - [ ] 37.2 **Venues.** Owns `crates/hpm-hcl/src/provider/venue.rs` (new). In: §3.3 `Venue`; §9.3. Deps: PR-18.
-  Tests: command layouts parse to `DynSolType`; `forbidden_flags` must exclude the allow-revert bit; per-leg venues; `pool_kinds` and command `pool_kind` are kept as opaque slugs; `twap` and `fee_cap_ppm` templates instantiate per pool and decode into `VenueFacts` (a revert is `Unavailable`). Verify: as 37.1.
+  Tests: command layouts parse to `DynSolType`; `forbidden_flags` must exclude the allow-revert bit; per-leg venues; `pool_kinds` and command `pool_kind` are kept as opaque slugs; `twap`, `fee_cap_ppm` and `eligibility` templates instantiate per pool and decode into `VenueFacts` (a revert is `Unavailable`; `eligible` applies the `EligibilityPredicate`). Verify: as 37.1.
   Done: `ProviderLibrary::{venues, venue_seeds, venue_reads, decode_venue_reads}`.
 - [ ] 37.3 **CL attribute types.** Owns `crates/hpm-hcl/src/provider/schema.rs`, `crates/hpm-hcl/src/v2/desired.rs` (attribute values). In: §3.3 `AttrType`, `FundingSplit`; §9.5. Deps: PR-18.
   Tests: `pool_key` and `tick_range`; `funding = clmm_pair` exposes `plan.amount0` and `plan.amount1` from `RequestQuantity::{Pair, PairBucket}`; `absorbs = [token0, token1]` evaluates to `AbsorbTarget::Pair`; bound identity with `id_type`. Verify: `cargo nextest run -p hpm-hcl --locked`.
@@ -711,7 +712,7 @@ Branch `feat/ds-40-swapbatch-proceeds` · lanes LOW ∥ SIM ∥ PROOF · require
 - [ ] 40.1 **Swap-batch encoder.** Owns `crates/hpm-lowering/src/swap_batch.rs` (new), `v2.rs` (dispatch line). In: §5.8 "Swap batches"; §6.2 Metarouter row. Deps: PR-23, PR-37.
   Tests: command bytes for the spike-step-9 layout (golden); the allow-revert flag is unrepresentable; recipient and owner are always the holder; balance checks come last; per-leg venue calls. Verify: `cargo nextest run -p hpm-lowering --locked -E 'test(swap_batch)'`.
   Done: `encode_swap_batch`.
-- [ ] 40.2 **Shared log decoder.** Owns `crates/hpm-execution-ir/src/model/receipt_decode.rs` (new), `crates/hpm-execution-ir/Cargo.toml` (`alloy-dyn-abi`, `alloy-json-abi`; design §2.2). In: §5.3.5 rules; §5.9 "Proceeds". Deps: PR-13.
+- [ ] 40.2 **Shared log decoder.** Owns `crates/hpm-execution-ir/src/model/receipt_decode.rs` (new), `crates/hpm-execution-ir/Cargo.toml` (`alloy-dyn-abi`; `alloy-json-abi` arrives with task 13.1; design §2.2). In: §5.3.5 rules; §5.9 "Proceeds". Deps: PR-13.
   Tests: exactly one ERC-721 mint for `binds`; filters (another token id or a non-holder recipient → `E7105`); `native_alias`; `program_assets`; surplus above `enforced_min`. Verify: `cargo nextest run -p hpm-execution-ir --locked -E 'test(receipt_decode)'`.
   Done: pure `decode_logs`, used by the runtime (PR-42) and the simulator (40.3), because `hpm-sim` cannot depend on `hpm-runtime`.
 - [ ] 40.3 **Projected proceeds and position valuation.** Owns `crates/hpm-sim/src/{proceeds.rs (new),decode.rs,guards.rs,pipeline/report.rs}`. In: §5.9 "Proceeds"; SIM-10, SIM-11. Deps: 40.2, PR-26.
@@ -731,7 +732,7 @@ Branch `feat/ds-41-runtime-routing` · lane RT · requires PR-27, PR-36, PR-38, 
   Done: `snapshot_at` seeded by `ProviderLibrary::venue_seeds`; fee caps from `venue_reads` at the same header passed to hydration as data.
 - [ ] 41.2 **Routing bridge.** Owns `crates/hpm-runtime/src/route_bridge.rs` (new). In: §5.3.6; §5.5. Deps: 41.1, PR-39.
   Tests: `FlowOnly`, `Iterations`, `allowed_pools` from eligibility reads, single-pool-kind paths; answers mapped back to queries; venue pool kinds parsed with `PoolKindTag::from_slug` (an unknown slug is a configuration error naming the venue). Verify: `cargo nextest run -p hpm-runtime --locked -E 'test(route_bridge)'`.
-  Done: `build_route_request`, `to_route_answers`; the expected output shown to the user is the simulated output (no quoter call).
+  Done: `build_route_request`, `to_route_answers`; `allowed_pools` comes only from `VenueFacts.eligible` (a pool not `Known(true)` is excluded); the expected output shown to the user is the simulated output (no quoter call).
 - [ ] 41.3 **Reference prices.** Owns `crates/hpm-runtime/src/pricing.rs` (new). In: §5.3.2; DD-20. Deps: PR-27.
   Tests: base currency `1/1`; venue-declared TWAP over `twap_window_secs` with at most two hops; a reverting TWAP read (too few observations) is `Unavailable`; otherwise `Unavailable` (`E6107`). Verify: `cargo nextest run -p hpm-runtime --locked -E 'test(pricing)'`; `G-ADR025(crates/hpm-runtime/src/pricing.rs)`.
   Done: `reference_prices` (DD-20); no spot prices and no lending-oracle path on v2.
@@ -765,7 +766,7 @@ Branch `feat/ds-43-ds3-exit` · lane PROOF · requires PR-42 · ≈1,500 lines �
 - [ ] 43.2 **DS-3 exit proof.** Owns `bins/hpm-cli/tests/fork_ds3_aero_cl.rs` (new). In: plan §4 DS-3 exit; DD-07, DD-26. Deps: 43.1.
   Tests: a CL position from USDC alone (pair split, Metarouter swap of part into USDT, mint; stake in the next plan); an out-of-band staked NFT imported with its gauge-membership check; with `state.redb` deleted, a create of the same position is `E6104` (discovery) and `hpm import` restores it; re-plan empty; a range change gives replace; a kill while blocked on `apply.awaiting_depth` between the mint receipt and settlement writes the binding on restart; an increase goes through unstake, modify, restake and its emissions are recorded. Verify: `G-FORK(fork_ds3_aero_cl)`.
   Done: all pass.
-- [ ] 43.3 **DS-3 exit ledger.** Owns `STATE.md`, `PLAN.md`, `tasks.md` (ticks). Deps: 43.2. Verify: `cargo run --locked -p xtask -- docs check`; `G-SPEC`. Done: DS-3 exited.
+- [ ] 43.3 **DS-3 exit ledger.** Owns `STATE.md`, `PLAN.md`, `plan/MILESTONES.md` (its `M7` row), `plan/BACKLOG.md` (its `BL-60x` rows), `docs/INDEX.md` (§12 status), `tasks.md` (ticks). Deps: 43.2. Verify: `cargo run --locked -p xtask -- docs check`; `G-SPEC`. Done: DS-3 exited.
 
 ---
 
@@ -777,7 +778,7 @@ Branch `feat/ds-44-hcl-policy` · lane HCL · requires PR-38 · ≈2,000 lines �
   Tests: `E5023`, `E5030`, `E5032`–`E5038`, `E5040`, `E5044`, `E1204`; `by_origin` and `unmatched` stay `E1212` until PR-51; `basis = "accrued"` and other trigger modes `E1212`. Verify: `cargo nextest run -p hpm-hcl --locked -E 'binary(desired_v2_policy)'`.
   Done: `CompiledPolicy` with `PolicyId`.
 - [ ] 44.2 **Recipients and caps.** Owns `crates/hpm-hcl/src/v2/mandate.rs`, `crates/hpm-hcl/src/v2/recipient.rs` (new). In: §3.2 `Recipient`, `OutflowCap`; DD-27. Deps: PR-38.
-  Tests: unlisted recipient `E5031`; no cap `E5035`; unresolved reference `E2102`; a lowercase or wrong-case recipient address is `E3022` (EIP-55 required, DD-44). Verify: as 44.1.
+  Tests: unlisted recipient `E5031`; no cap `E5035`; unresolved reference `E2102`; a lowercase or wrong-case recipient address is `E3013` (EIP-55 required, DD-44). Verify: as 44.1.
   Done: `MandateV2.recipients` and `outflow_caps` filled.
 - [ ] 44.3 **Estimate and valuation for CL.** Owns `crates/hpm-hcl/src/provider/estimate.rs` (new; `estimate` leaves `E1212`), `crates/hpm-hcl/src/provider/mod.rs` (one appended `mod` line), `protocols/aero/provider.hcl` (`cl_position` estimate and valuation), `protocols/manifest.toml`. In: §3.3 `Estimate`, `Valuation`; §9.5. Deps: PR-38.
   Tests: canned observation yields estimates and holdings. Verify: `cargo run --locked -p xtask -- protocols pin --check && cargo nextest run -p hpm-hcl --locked`.
@@ -856,7 +857,7 @@ Branch `feat/ds-49-ds4-exit` · lane PROOF · requires PR-48, PR-34 · ≈1,700 
 - [ ] 49.2 **Recipient leg.** Owns `bins/hpm-cli/tests/fixtures/ds4/recipient-leg.hcl` (new), `bins/hpm-cli/tests/fork_ds4_recipient.rs` (new). In: plan §11.1. Deps: PR-48.
   Tests: a 10 % leg to `recipient.savings` (EIP-55 address) with an `outflow_cap` sends exactly its share; the plan prints the full address; a first transfer needs `--accept-recipient` (`E8108` without it); dropping the recipient from the mandate is `E5031`. Verify: `G-FORK(fork_ds4_recipient)`.
   Done: pass.
-- [ ] 49.3 **DS-4 exit ledger.** Owns `STATE.md`, `PLAN.md`, `docs/adr/027-*.md` (status), `tasks.md` (ticks). Deps: 49.1, 49.2. Verify: `cargo run --locked -p xtask -- docs check`; `G-SPEC`. Done: DS-4 exited.
+- [ ] 49.3 **DS-4 exit ledger.** Owns `STATE.md`, `PLAN.md`, `docs/adr/027-*.md` (status), `plan/MILESTONES.md` (its `M7` row), `plan/BACKLOG.md` (its `BL-60x` rows), `docs/INDEX.md` (§12 status), `tasks.md` (ticks). Deps: 49.1, 49.2. Verify: `cargo run --locked -p xtask -- docs check`; `G-SPEC`. Done: DS-4 exited.
 
 ---
 
@@ -886,7 +887,7 @@ Branch `feat/ds-51-hcl-objects-foreach` · lane HCL2 · stack base PR-50, requir
   Tests: map and list forms; key rules and the 256 limit (`E2103`); unknown key `E2104`; `position.x` as a set in `scope` and `distribute.to`. Verify: `cargo nextest run -p hpm-hcl --locked -E 'binary(desired_v2_foreach)'`.
   Done: instances `position.<name>["<key>"]`.
 - [ ] 51.3 **Fan-out in reads, preconditions and read-backs.** Owns `crates/hpm-hcl/src/{observe,resolve,bind}.rs` (fan-out). In: §3.5; §9.4 observe block. Deps: 51.1.
-  Tests: keyed results; run-time cap 256 (`E2013`); observe-level `vars` with comprehensions. Verify: `cargo nextest run -p hpm-hcl --locked -E 'binary(sessions_v2_foreach)'`.
+  Tests: keyed results; run-time cap 256 (`E2112`); observe-level `vars` with comprehensions. Verify: `cargo nextest run -p hpm-hcl --locked -E 'binary(sessions_v2_foreach)'`.
   Done: `for_each` on reads leaves `E1212`.
 - [ ] 51.4 **Deferred `settle`.** Owns `crates/hpm-hcl/src/provider/settle.rs` (new; `settle`, `pending.*`), `crates/hpm-hcl/src/provider/mod.rs` (one appended `mod` line). In: §3.3 `Settle`; §3.4 roots. Deps: 51.3.
   Tests: `pending.id` only in `settle`; a deferred action produces a `DeferredRequest` pending kind. Verify: as 51.3.
@@ -978,7 +979,7 @@ Branch `feat/ds-57-ds4b-exit` · lane PROOF · requires PR-56, PR-49 · ≈2,000
 - [ ] 57.4 **Recipient leg on stake revenue.** Owns `bins/hpm-cli/tests/fixtures/ds4b/recipient-leg.hcl` (new), `bins/hpm-cli/tests/fork_ds4b_example04_recipient.rs` (new). In: §10.3 "Recipient leg". Deps: 57.1.
   Tests: a 10 % leg sends exactly its share as USDC; removing the recipient from the mandate is `E5031`. Verify: as 57.2.
   Done: pass.
-- [ ] 57.5 **DS-4b exit ledger.** Owns `STATE.md`, `PLAN.md`, `examples/README.md`, `tasks.md` (ticks). Deps: 57.2 to 57.4. Verify: `cargo run --locked -p xtask -- docs check`; `G-SPEC`. Done: DS-4b exited; the change waits for DS-6 to archive.
+- [ ] 57.5 **DS-4b exit ledger.** Owns `STATE.md`, `PLAN.md`, `plan/MILESTONES.md` (its `M7` row), `plan/BACKLOG.md` (its `BL-60x` rows), `docs/INDEX.md` (§12 status), `examples/README.md`, `tasks.md` (ticks). Deps: 57.2 to 57.4. Verify: `cargo run --locked -p xtask -- docs check`; `G-SPEC`. Done: DS-4b exited; the change waits for DS-6 to archive.
 
 ---
 

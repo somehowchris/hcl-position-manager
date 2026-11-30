@@ -178,6 +178,27 @@ The CLI reference SHALL be regenerated from the command tree: pages of removed c
 - **WHEN** the calldata of an approved executable differs from the bytes about to be signed
 - **THEN** `hpm-exec` refuses to sign, because the executable id no longer matches the approval
 
+### Requirement: `INV-CLI-05` Optional External Swap Quotes Always Locally Simulated
+`hpm plan` and `hpm apply` MUST NOT call any external swap-quote or simulation API for a schema 2.0.0 file. The expected output of a swap SHALL be the simulated output of its exact bytes at the pinned block (`hpm-sim`); no protocol quoter is called. `--compare-1inch`, `--one-inch-url` and `--one-inch-api-key-file` are removed with the `--swap-*` flags in DS-3. Until then a schema 1.x `--compare-1inch` quote is an offchain input only, and its calldata MUST pass 100% local `revm` simulation and the scam and drain checks. External simulation APIs (e.g. Tenderly) are forbidden.
+
+#### Scenario: Swap leg in a desired-state plan
+- **WHEN** `hpm plan` routes a residual deficit of a schema 2.0.0 strategy through a swap venue
+- **THEN** the expected output it shows is the simulated output of the exact swap bytes at the pinned block, and no quoter or external API is called
+
+### Requirement: `INV-CLI-06` Signer Isolation & Zero Secrets Over HTTP/Telemetry
+Only `crates/hpm-exec` (and test-only `crates/hpm-fork-proofs`) MAY hold signer dependencies (`xtask check-signer-isolation`). `crates/hpm-api` MUST NEVER accept, store, log or emit private keys, mnemonics or raw secrets. Safe owner signatures SHALL be produced by `hpm-exec` from keystores (`--sign-safe-as`) or imported (`--safe-signatures`); `approveHash` is an EOA executable. The Safe Transaction Service is not used. Fork-proof keys come from `hpm_exec::write_encrypted_keystore`; no command takes a private-key flag.
+
+#### Scenario: Mnemonic flag on apply
+- **WHEN** `hpm apply` is given `--mnemonic`
+- **THEN** it fails as an unknown flag and signs nothing; only keystores (`--keystore`, `--sign-safe-as`) and imported signatures can sign
+
+### Requirement: `INV-CLI-08` Held-Out Historical Analytics Discipline
+Historical analytics CLI and API endpoints MUST be general for any EVM address through RPC only (`erpc`), with zero hardcoded, cached or special-cased results for held-out benchmark addresses. Sole exception (owner decision D6): the desired-state example 04 names held-out account HO-02 as its holder; fork proofs SHALL read it from that file's `# hpm:import` markers at run time, CI masks it, and no crate, binary, fixture or public doc names it (`xtask check-heldout`).
+
+#### Scenario: Held-out address in a crate
+- **WHEN** a file under `crates/` contains HO-02's address
+- **THEN** `xtask check-heldout` fails
+
 ### Requirement: `hpm execute <PLAN_ID|PATH>` — Guided Multi-Chain Execution & Async Orchestrator
 `hpm execute` SHALL keep its schema 1.x behaviour, flags and approval rule (`--approve-digest`, `--backend`, `--guard-address`) until the DS-6 cut-over removes it with the schema 1.x path. It MUST refuse a schema 2.0.0 file with a usage error pointing to `hpm apply`, which executes desired-state plans one gated executable at a time.
 

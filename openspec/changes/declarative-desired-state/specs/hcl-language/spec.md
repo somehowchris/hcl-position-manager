@@ -129,11 +129,11 @@ A `weights` attribute SHALL be written as a list of objects `{ <key> = …, shar
 - **THEN** compilation fails with `E5042`
 
 ### Requirement: Recipients
-A `recipient` block SHALL name one external address on one chain and SHALL be usable only as a `distribute` destination. Its address MUST be EIP-55 checksummed (`E3022` for a lowercase or wrong-case address). A policy that sends to a recipient MUST list it in its mandate's `recipients` (`E5031`), and the mandate MUST declare at least one `outflow_cap` for it (`E5035`).
+A `recipient` block SHALL name one external address on one chain and SHALL be usable only as a `distribute` destination. Its address MUST be EIP-55 checksummed (`E3013` for a lowercase or wrong-case address). A policy that sends to a recipient MUST list it in its mandate's `recipients` (`E5031`), and the mandate MUST declare at least one `outflow_cap` for it (`E5035`).
 
 #### Scenario: Lowercase recipient address
 - **WHEN** a recipient declares its address in lowercase hex
-- **THEN** compilation fails with `E3022` and a fix-it showing the checksummed form
+- **THEN** compilation fails with `E3013` and a fix-it showing the checksummed form
 
 #### Scenario: Recipient missing from the mandate
 - **WHEN** a policy has a leg `to = recipient.savings` and its mandate declares `recipients = []`
@@ -221,7 +221,7 @@ A provider `resource` SHALL declare `identity` (`"derived"` or `"bound"`, the la
 - **THEN** compiling the module fails with `E1209`
 
 ### Requirement: Provider actions declare reversibility
-Every provider action MUST declare `reversibility` as one of `reversible()`, `locked_until(<unix>)`, `permanent()` or `queued_exit(<secs>)`, which may be a conditional expression; a missing declaration MUST fail with `E1206`.
+Every provider action MUST declare `reversibility` as one of `reversible()`, `locked_until(<unix>)`, `permanent()` or `queued_exit(<secs>)`, which may be a conditional expression; a missing declaration MUST fail with `E1213`.
 
 #### Scenario: Term extension declares its lock
 - **WHEN** the `aero.stake` provider's `update "term"` declares `reversibility = locked_until(ve_end_for_weeks(snapshot.timestamp, vars.weeks))`
@@ -275,7 +275,7 @@ Observe reads SHALL form an acyclic graph (`E4103`). `present`, `state`, `drift`
 - **THEN** compiling the module fails with `E4101`, because a harvest receives only `plan.deadline`
 
 ### Requirement: Recipe arithmetic is exact
-Recipe expressions SHALL use unsigned and signed 256-bit integers with checked arithmetic; division floors; a negative or overflowing intermediate MUST be a typed error, never a wrap. Floating-point literals MUST fail with `E0104`. Comprehensions and `for_each` over observed results SHALL be capped at 256 elements (`E2013`).
+Recipe expressions SHALL use unsigned and signed 256-bit integers with checked arithmetic; division floors; a negative or overflowing intermediate MUST be a typed error, never a wrap. Floating-point literals MUST fail with `E0104`. Comprehensions and `for_each` over observed results SHALL be capped at 256 elements (`E2112`).
 
 #### Scenario: Subtraction below zero
 - **WHEN** a recipe evaluates `plan.amount - 2` with `plan.amount = 1`

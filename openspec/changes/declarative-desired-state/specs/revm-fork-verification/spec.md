@@ -133,6 +133,13 @@ Fork proofs and scripts MUST NOT impersonate accounts or rewrite state: `vm.pran
 - **WHEN** a shell script under `scripts/` calls `anvil_setBalance`
 - **THEN** the static analysis gate fails
 
+### Requirement: Node methods are a closed allowlist
+In fork-proof code and `scripts/**/*.sh`, every `anvil_*`, `hardhat_*` and `evm_*` method and every `vm.*` cheatcode MUST be forbidden except `evm_increaseTime` and `evm_mine` under the clock rules (ADR-003 C8). Static analysis SHALL match by method prefix, because the pinned base-anvil also accepts `hardhat_*` aliases of the state cheats, `evm_snapshot`/`evm_revert`, `anvil_reset`, `anvil_loadState` and `anvil_setBlockTimestampInterval`.
+
+#### Scenario: Unlisted alias in a fork proof
+- **WHEN** a fork-proof file sends `hardhat_setBalance` or `evm_revert`
+- **THEN** the static analysis gate fails, because the list is closed by prefix
+
 ### Requirement: Fresh keys funded by signed transactions
 Every holder, owner, submitter, trader and recipient in a desired-state fork proof SHALL be a fresh key from an encrypted keystore, funded only by signed transfers and swaps whose received amount is at least the leg's minimum output. Anvil's genesis account #0 SHALL be the only funding source and MUST be refused in every other role; the other default accounts, which carry EIP-7702 delegations on Base and include base-anvil's activation admin, MUST NOT be used.
 
