@@ -1,7 +1,10 @@
 //! Backend capability bitset (`BackendCapFlags`) adhering strictly to `max-struct-bools = 2`
 //! (zero boolean fields).
+//!
+//! [`backend_capabilities`] is the static matrix of the schema 1.x execution targets;
+//! [`holder_capabilities`] gives the capabilities of a schema 2.0.0 holder account stack.
 
-use hpm_domain::{ExecutionTarget, MakinaDialect};
+use hpm_domain::{AccountStack, ExecutionTarget, MakinaDialect};
 use serde::{Deserialize, Serialize};
 
 /// Typed capability bitset matching `SPEC-02 §3` verbatim.
@@ -18,10 +21,12 @@ impl BackendCapFlags {
     pub const SUPPORTS_NATIVE_VALUE: u8 = 1 << 2;
     /// Bit 3: supports allowlisted `DELEGATECALL` sub-calls.
     pub const SUPPORTS_DELEGATECALL: u8 = 1 << 3;
-    /// Bit 4: target contracts observe the originating EOA as `msg.sender`.
-    pub const PRESERVES_ORIGIN_MSG_SENDER: u8 = 1 << 4;
+    /// Bit 4: every target sees the holder of the funds as `msg.sender` (EOA and Safe holders).
+    pub const HOLDER_IS_MSG_SENDER: u8 = 1 << 4;
     /// Bit 5: requires an onchain Merkle leaf proof against an active verifier root.
     pub const REQUIRES_MERKLE_PROOF: u8 = 1 << 5;
+    /// Bit 6: every target sees the holder as `tx.origin` (EOA holders only, never a Safe).
+    pub const HOLDER_IS_TX_ORIGIN: u8 = 1 << 6;
 
     /// Constructs a capability bitset from raw flags.
     #[must_use]
@@ -88,9 +93,112 @@ pub const fn backend_capabilities(target: ExecutionTarget) -> BackendCapabilitie
         ExecutionTarget::RawCalldata => BackendCapabilities {
             flags: BackendCapFlags::new(
                 BackendCapFlags::SUPPORTS_NATIVE_VALUE
-                    | BackendCapFlags::PRESERVES_ORIGIN_MSG_SENDER,
+                    | BackendCapFlags::HOLDER_IS_MSG_SENDER
+                    | BackendCapFlags::HOLDER_IS_TX_ORIGIN,
             ),
             max_state_slots: 0,
         },
+    }
+}
+
+/// Returns the capabilities of a schema 2.0.0 holder (design §4.1).
+///
+/// - An EOA sends one transaction per call: targets see it as `msg.sender` and `tx.origin`, and
+///   it can attach native value, but its calls do not commit together.
+/// - A Safe sends one `MultiSendCallOnly` batch through its submitter: targets see the Safe as
+///   `msg.sender` but the submitter as `tx.origin`; the batch is atomic, pays native value from
+///   the Safe and allows no `DELEGATECALL` sub-call.
+#[must_use]
+pub const fn holder_capabilities(stack: &AccountStack) -> BackendCapFlags {
+    match stack {
+        AccountStack::Eoa(_) => BackendCapFlags::new(
+            BackendCapFlags::SUPPORTS_NATIVE_VALUE
+                | BackendCapFlags::HOLDER_IS_MSG_SENDER
+                | BackendCapFlags::HOLDER_IS_TX_ORIGIN,
+        ),
+        AccountStack::Safe { .. } => BackendCapFlags::new(
+            BackendCapFlags::ATOMIC_MULTI_CALL
+                | BackendCapFlags::SUPPORTS_NATIVE_VALUE
+                | BackendCapFlags::HOLDER_IS_MSG_SENDER,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{Address, B256, U256};
+    use hpm_domain::{AccountCode, EoaAccount, SafePin, SafeVersion};
+
+    use super::*;
+
+    fn eoa() -> EoaAccount {
+        EoaAccount {
+            address: Address::repeat_byte(0x11),
+            code: AccountCode::Empty,
+        }
+    }
+
+    fn safe() -> AccountStack {
+        AccountStack::Safe {
+            safe: SafePin {
+                address: Address::repeat_byte(0x33),
+                version: SafeVersion::V1_4_1,
+                singleton: Address::repeat_byte(0x55),
+                singleton_codehash: B256::repeat_byte(0x51),
+                proxy_codehash: B256::repeat_byte(0x52),
+                owners: vec![Address::repeat_byte(0xa1)],
+                threshold: 1,
+                tx_guard: Address::ZERO,
+                modules: Vec::new(),
+                fallback_handler: Address::ZERO,
+                nonce: U256::ZERO,
+            },
+            submitter: eoa(),
+        }
+    }
+
+    #[test]
+    fn holder_capabilities_of_an_eoa() {
+        let flags = holder_capabilities(&AccountStack::Eoa(eoa()));
+        assert!(flags.contains(BackendCapFlags::HOLDER_IS_MSG_SENDER));
+        assert!(flags.contains(BackendCapFlags::HOLDER_IS_TX_ORIGIN));
+        assert!(flags.contains(BackendCapFlags::SUPPORTS_NATIVE_VALUE));
+        assert!(!flags.contains(BackendCapFlags::ATOMIC_MULTI_CALL));
+        assert!(!flags.contains(BackendCapFlags::SUPPORTS_DELEGATECALL));
+        assert!(!flags.contains(BackendCapFlags::RUNTIME_RETURN_WIRING));
+        assert!(!flags.contains(BackendCapFlags::REQUIRES_MERKLE_PROOF));
+    }
+
+    #[test]
+    fn holder_capabilities_of_a_safe() {
+        let flags = holder_capabilities(&safe());
+        assert!(flags.contains(BackendCapFlags::HOLDER_IS_MSG_SENDER));
+        assert!(!flags.contains(BackendCapFlags::HOLDER_IS_TX_ORIGIN));
+        assert!(flags.contains(BackendCapFlags::ATOMIC_MULTI_CALL));
+        assert!(flags.contains(BackendCapFlags::SUPPORTS_NATIVE_VALUE));
+        assert!(!flags.contains(BackendCapFlags::SUPPORTS_DELEGATECALL));
+        assert!(!flags.contains(BackendCapFlags::RUNTIME_RETURN_WIRING));
+        assert!(!flags.contains(BackendCapFlags::REQUIRES_MERKLE_PROOF));
+    }
+
+    #[test]
+    fn backend_matrix_keeps_its_v1_bits() {
+        let bits = |target| backend_capabilities(target).flags.bits();
+        assert_eq!(bits(ExecutionTarget::Weiroll), 0b0000_1111);
+        assert_eq!(bits(ExecutionTarget::Multicall3), 0b0000_0101);
+        assert_eq!(
+            bits(ExecutionTarget::Makina {
+                dialect: MakinaDialect::MediciV1
+            }),
+            0b0010_1011
+        );
+        assert_eq!(
+            bits(ExecutionTarget::Makina {
+                dialect: MakinaDialect::MakinaCoreV2
+            }),
+            0b0010_0111
+        );
+        // Bit 4 keeps its v1 meaning for sequential EOA transactions; bit 6 is new.
+        assert_eq!(bits(ExecutionTarget::RawCalldata), 0b0101_0100);
     }
 }
