@@ -207,21 +207,21 @@ async fn answer(served: &Served, body: &[u8]) -> Result<Vec<u8>, Refused> {
         .remove("params")
         .unwrap_or_else(|| Value::Array(Vec::new()));
     let answer = if method == NodeMethod::SendRawTransaction {
-        let tx_hash = raw_transaction(&params)
-            .map(|raw| keccak256(&raw))
-            .ok_or_else(|| {
-                (
-                    id.clone(),
-                    INVALID_PARAMS,
-                    String::from("eth_sendRawTransaction takes one hex-encoded transaction"),
-                )
-            })?;
+        let Some(raw) = raw_transaction(&params) else {
+            return Err((
+                id,
+                INVALID_PARAMS,
+                String::from("eth_sendRawTransaction takes one hex-encoded transaction"),
+            ));
+        };
+        let tx_hash = keccak256(&raw);
         // Admitted and recorded as unsettled in one step, then sent to the end even if the
         // client stops waiting.
-        served
-            .writes
-            .admit_handed_out_send(tx_hash)
-            .map_err(|e| (id.clone(), REFUSED, e.to_string()))?;
+        if let Err(error) = served.writes.admit_handed_out_send(tx_hash) {
+            return Err((id, REFUSED, error.to_string()));
+        }
+        // The task owns one ID so it can finish even if this request is dropped.
+        // Keep the other ID for a gateway error if the task fails.
         send_recorded(&served.link, &served.writes, tx_hash, id.clone(), params)
             .await
             .unwrap_or_else(|e| {
