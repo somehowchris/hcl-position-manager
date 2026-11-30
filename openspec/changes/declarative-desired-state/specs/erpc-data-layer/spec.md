@@ -1,0 +1,65 @@
+## Purpose
+
+Defines the RPC behaviour the desired-state engine relies on: reads pinned to one block whose context is verified, observation that tolerates eRPC's consensus lag, receipts proven canonical, and a data plane that stays on chain reads only.
+
+## ADDED Requirements
+
+### Requirement: Pinned batches verify their block context
+Every pinned multicall batch SHALL also return the block number, timestamp and last block hash from inside the call, and MUST fail with `E6100` unless they equal the pinned header's number, timestamp and parent hash. Native balances SHALL be read in the same batch.
+
+#### Scenario: Upstream answers from another block
+- **WHEN** an upstream answers a hash-pinned multicall from a different block
+- **THEN** the batch fails with `E6100` and none of its results are used
+
+### Requirement: Batch splitting and retries
+A pinned batch SHALL be split only when the upstream rejects its payload size. A reorg, block-not-found or non-canonical error MUST return at once. Hash-pinned reads SHALL retry at most three times, with a 250 ms times attempt backoff, on an unknown-block or header-not-found answer.
+
+#### Scenario: Consensus lag at the head
+- **WHEN** the first attempt of a hash-pinned read returns "header not found" and the second succeeds
+- **THEN** the read succeeds without splitting the batch
+
+### Requirement: Observation pins a lagged tip
+Observation SHALL pin `latest − 2` on Base and `latest − 1` on Ethereum by default, because eRPC's 2-of-3 consensus rejects hash-pinned reads while an upstream lags the head. Only an explicit local-fork mode (`[runtime] mode = "local-fork"`, accepted for a loopback anvil node with the expected chain id) SHALL pin `latest`; a loopback URL alone MUST NOT change the tip, because the production eRPC gateway is loopback too.
+
+#### Scenario: Production gateway on localhost
+- **WHEN** `hpm plan` runs against the default `http://127.0.0.1:4000` gateway without a local-fork configuration
+- **THEN** observation pins `latest − 2` on Base and settlement waits for the production depths
+
+#### Scenario: Plan on Base
+- **WHEN** `hpm plan` runs against Base while the head is block N
+- **THEN** observation pins block N − 2
+
+### Requirement: Log reads are range-checked
+Log reads (operator scans, outflow-cap windows, recovery of exported Safe transactions) SHALL page `eth_getLogs` in windows of at most 10,000 blocks up to the pinned header and MUST fail unless that header is still canonical afterwards.
+
+#### Scenario: Reorg during a log scan
+- **WHEN** the pinned header is reorged out while an operator scan pages through history
+- **THEN** the scan fails and observation re-pins instead of using a partial result
+
+### Requirement: Canonical receipts
+Receipts SHALL be fetched through the shared RPC client together with the header of the receipt's block, which MUST be checked as canonical before the receipt is used. The broadcaster and the bridge verifier SHALL use the same path.
+
+#### Scenario: Receipt from a reorged block
+- **WHEN** a receipt's block hash is no longer canonical
+- **THEN** the receipt is treated as not included and its pending record stays broadcast
+
+### Requirement: Unavailable data is never zero
+An RPC failure SHALL map to an unavailable value with a reason; callers MUST NOT substitute zero, an empty account or empty code for an unavailable read.
+
+#### Scenario: Archive state missing
+- **WHEN** an upstream cannot serve state at the pinned block
+- **THEN** the dependent observation is unavailable and the resource is blocked with `E6001`
+
+### Requirement: The data plane stays on chain reads
+Safe owners, threshold, modules, guard and nonce SHALL be read from the chain, and Safe signatures SHALL come from owners' keystores, `approveHash` receipts or files the user supplies; the Safe Transaction Service MUST NOT be used. Reference prices SHALL come from TWAP reads that provider venues declare, executed through eRPC at the pinned block.
+
+#### Scenario: Collecting Safe signatures
+- **WHEN** a Safe batch needs two owner signatures
+- **THEN** `hpm` exports a signing request and imports signatures from the user's files or keystores, and makes no request to any Safe service
+
+### Requirement: Clock and cheat RPCs never reach eRPC
+Production code SHALL never issue `evm_*` or `anvil_*` methods, and the eRPC configuration SHALL keep ignoring them. Fork proofs SHALL send clock RPCs only to their loopback node.
+
+#### Scenario: Clock RPC through the gateway
+- **WHEN** an `evm_increaseTime` request is sent to the eRPC gateway
+- **THEN** the gateway does not forward it to any upstream

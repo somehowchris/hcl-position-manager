@@ -4,23 +4,25 @@
 - **Status**: `DRAFT (Phase 1 — OpenSpec Normative Contract)`
 - **Owner**: `@lang-sim-architect`
 - **Primary Crate(s)**: `crates/hpm-sim`, `crates/hpm-rpc`, `crates/hpm-domain`, `crates/hpm-registry`
-- **Stack Qualification Basis**: Qualified single-family Rust/EVM dependency pins (`ADR-013`) verified with zero duplicate core crates and zero `secp256k1`
+- **Stack Qualification Basis**: Qualified single-family Rust/EVM dependency pins (`ADR-013`, amended by decision D4 on 2026-11-30: revm `43.0.3` with Base commit `990694f`) verified with zero duplicate core crates and zero `secp256k1`
+- **Amended**: 2026-11-30 by [ADR-003](../adr/003-real-eoa-ephemeral-fork-proofs.md) Amendment 1 (D7, fork-proof clock control), D4 (Base Denim rules in-process) and [ADR-029](../adr/029-accounts-enforcement-approval-and-state.md) (sealed executables)
 - **Related Specifications**:
   - [01-hcl-language.md](./01-hcl-language.md) (Compiled IR & contract verification)
   - [02-flow-graph-and-execution.md](./02-flow-graph-and-execution.md) (Lowered `AtomicBundle`s & async boundary re-simulation)
   - [04-position-accounting.md](./04-position-accounting.md) (Realizable unwind valuation & scam/drain guards)
   - [05-protocols-and-contracts.md](./05-protocols-and-contracts.md) (Verified ABIs & codehashes for revert/event decoding)
   - [08-erpc-and-data-layer.md](./08-erpc-and-data-layer.md) (eRPC RPC-only gateway)
+  - [13-desired-state-engine.md](./13-desired-state-engine.md) (gate before each signature, state lifecycle and crash points of the schema-2.0.0 engine)
 
 ---
 
 ## 1. Non-Negotiable Simulation & Fork Proof Invariants
 
-1. **100% Local EVM Execution (`REQ-D01`)**: Every transaction simulation runs **100% locally in-process** inside `revm` (`=42.0.1`) via `alloy-evm` (`=0.38.0`) and `base-common-evm` (`1.4.2`). External simulation APIs (Tenderly, Alchemy Simulate, Blowfish, Blocknative, MetaMask Simulation) are **strictly forbidden** in all production and CLI paths.
+1. **100% Local EVM Execution (`REQ-D01`)**: Every transaction simulation runs **100% locally in-process** inside `revm` (`=43.0.3`, the D4 target; `=42.0.1` until the DS-0 bump lands) via `alloy-evm` (`=0.39.0`) and `base-common-evm` at `base/base` commit `990694f` (the commit `base-anvil` v1.5.1 is built from; decision D4 amends `ADR-013`, fallback commit `a9f6cc9` on revm 42 with the same Denim whitelist). Base upgrades are whitelisted up to **Denim**; B20 precompile tokens execute in-process; no static activation admin is wired. A step is refused with `E7103` when the block's Base upgrade is above the supported ceiling, the approval window crosses a scheduled upgrade, a pinned Base predeploy's codehash differs from the manifest, or the B20 canary (one version-sensitive read by `eth_call` and by `hpm-sim` at the same block) disagrees; a weekly `base-upgrade-watch` job reports upstream upgrades the pin does not schedule. External simulation APIs (Tenderly, Alchemy Simulate, Blowfish, Blocknative, MetaMask Simulation) are **strictly forbidden** in all production and CLI paths.
 2. **RPC-Only State Backing**: Remote chain state is fetched exclusively via `ErpcClient` (`crates/hpm-rpc`) pointed at the local eRPC gateway (`http://127.0.0.1:4000/main/evm/{chain_id}`), pinned to an explicit **block hash** (`BlockRef`). Missing RPC state returns `SimError::MissingWitness` / `RpcUnavailable` — NEVER an empty account or zero storage slot.
-3. **Final Lowered Artifact Fidelity**: Simulation MUST execute the **exact final lowered artifact** (`Weiroll` payload, `Makina` proof-wrapped calldata, `Multicall3` batch, or `RawCalldata` sequence) from the exact `sender` / `executor` context after all flow-graph optimizations (netting, approval coalescing, swap consolidation) have completed. Simulating individual pre-optimization fragments does NOT qualify a plan for approval.
+3. **Final Lowered Artifact Fidelity**: Simulation MUST execute the **exact final lowered artifact** (`Weiroll` payload, `Makina` proof-wrapped calldata, `Multicall3` batch, or `RawCalldata` sequence) from the exact `sender` / `executor` context after all flow-graph optimizations (netting, approval coalescing, swap consolidation) have completed. Simulating individual pre-optimization fragments does NOT qualify a plan for approval. On the schema-2.0.0 path the exact final artefact is the `SealedExecutable` (an EOA transaction or a SafeTx): its unsigned bytes are simulated as a sequence at the plan block and again at every gate block, and its exact signed envelope is simulated from the real submitter before broadcast ([SPEC-13](./13-desired-state-engine.md) §3).
 4. **Untrusted External Swap Quotes Verified Locally (`XSPEC-07`)**: When a user explicitly opts into a CLI external swap quote provider (e.g., 1inch v6), the returned opaque calldata is treated as untrusted bytes and MUST execute inside local REVM as part of the composed bundle before approval.
-5. **ZERO Account Impersonation on Ephemeral Fork Proofs (`REQ-D03`)**: End-to-end Foundry fork proofs on **Ethereum Mainnet** and **Base** MUST NEVER use sender-impersonation cheatcodes or RPC impersonation methods (specifically, `vm.prank`, `vm.startPrank`, and `anvil_impersonateAccount` are **strictly prohibited** in execution proofs). Proofs MUST fund a real derived ephemeral EOA on the local fork and broadcast **real ECDSA-signed EIP-1559 transactions** through the exact compiled calldata/Weiroll/Multicall3 pipeline.
+5. **ZERO Account Impersonation on Ephemeral Fork Proofs (`REQ-D03`)**: End-to-end Foundry fork proofs on **Ethereum Mainnet** and **Base** MUST NEVER use sender-impersonation cheatcodes or RPC impersonation methods (specifically, `vm.prank`, `vm.startPrank`, and `anvil_impersonateAccount` are **strictly prohibited** in execution proofs). Proofs MUST fund a real derived ephemeral EOA on the local fork and broadcast **real ECDSA-signed EIP-1559 transactions** through the exact compiled calldata/Weiroll/Multicall3 pipeline. State cheats (`anvil_setBalance`, `anvil_setStorageAt`, `anvil_setCode`, `anvil_setNonce`, `anvil_dealERC20`, `anvil_setERC20Allowance`, `vm.deal`, `vm.store`, `vm.etch`) and the other impersonation methods (`anvil_autoImpersonateAccount`, `hardhat_impersonateAccount`, `--auto-impersonate`) are equally prohibited, and so is every other `anvil_*`, `hardhat_*` or `evm_*` method and Forge `vm.*` cheatcode except the clock pair below (closed allowlist, ADR-003 C8; the pinned `base-anvil` also accepts the `hardhat_*` aliases of the state cheats (`hardhat_setBalance`, `hardhat_setStorageAt`, `hardhat_setCode`, `hardhat_setNonce`), `hardhat_mine`, `evm_snapshot`/`evm_revert`, `anvil_snapshot`/`anvil_revert`, `anvil_reset`, `anvil_loadState` and `anvil_setBlockTimestampInterval`). The node's genesis account #0 is the single permitted funding source and only ever sends signed transfers and swaps to fresh keys; no genesis account is a holder, owner, submitter, trader or recipient. **Permitted clock control (ADR-003 Amendment 1, D7):** a fork proof MAY advance a local fork's clock forward only, with `evm_increaseTime` immediately followed by `evm_mine` (and `evm_mine` alone to reach a confirmation depth), issued only by `ChainClock` in the fork-proof crate's clock module, never through eRPC, and only across a named gate shown from both sides (conditions C1 to C7 of ADR-003; requirement `SIM-003`).
 
 ---
 
@@ -249,7 +251,38 @@ Local REVM simulation proves deterministic EVM semantics inside our simulator; *
 
 ### 4.1 Strict Anti-Fake-Execution Policy
 
-> **HARD PROHIBITION**: Execution proofs MUST NEVER impersonate accounts or spoof `msg.sender`. Neither Forge `vm.prank` / `vm.startPrank` nor Anvil `anvil_impersonateAccount` / `--auto-impersonate` may be used to execute plan transactions. Any test using sender impersonation to bypass real transaction signing is **automatically rejected by CI** (checked by `xtask` source scan).
+> **HARD PROHIBITION**: Execution proofs MUST NEVER impersonate accounts or spoof `msg.sender`. Neither Forge `vm.prank` / `vm.startPrank` nor Anvil `anvil_impersonateAccount` / `--auto-impersonate` may be used to execute plan transactions. Nor may any state cheat (`anvil_setBalance`, `anvil_setStorageAt`, `anvil_setCode`, `anvil_setNonce`, `anvil_dealERC20`, `anvil_setERC20Allowance`, `vm.deal`, `vm.store`, `vm.etch`) be used in an execution proof. Any test using sender impersonation or a state cheat is **automatically rejected by CI** (checked by the opengrep rules in `.opengrep/rules/`, run by the `sast-opengrep` job; extended in DS-0 to a closed allowlist: every `anvil_*`, `hardhat_*` and `evm_*` method and every `vm.*` cheatcode except `evm_increaseTime` and `evm_mine`, which in Rust only the fork-proof clock module may issue, also in `scripts/**/*.sh`; ADR-003 C8).
+
+**Permitted clock control (ADR-003 Amendment 1).** A fork proof may advance the clock of a local fork node under all of these conditions:
+
+| # | Condition |
+|---|---|
+| C1 | Only `evm_increaseTime(seconds)` immediately followed by `evm_mine`, and `evm_mine` alone to produce empty blocks. |
+| C2 | Forward only (`seconds > 0`); `evm_setNextBlockTimestamp`, `evm_setTime`, `anvil_setTime` and `anvil_mine` with a timestamp interval stay forbidden, as do `anvil_setBlockTimestampInterval` (it jumps the clock on a plain `evm_mine`), `hardhat_mine` with an interval, and `evm_snapshot`/`evm_revert`, `anvil_snapshot`/`anvil_revert`, `anvil_reset` and `anvil_loadState` (each can move the clock and the state backwards). |
+| C3 | Only on the loopback RPC of a node the harness spawned (stock `anvil` or the pinned `base-anvil`), never through eRPC or a shared endpoint. |
+| C4 | One call site: in Rust only `ChainClock` in the fork-proof crate's clock module issues clock RPCs; production crates never do. |
+| C5 | Every advance crosses a named gate with evidence from both sides: (a) a protocol time gate fails before and succeeds after; (b) an approval deadline holds before and reverts after; (c) for rewards that accrue per second, `hpm plan` shows no harvest due before and a due harvest after, and the advance is no longer than the fact proofs measured. The proof log records the gate kind, the seconds advanced and the block number and timestamp before and after. |
+| C6 | Certificates made on a warped fork are evidence for that fork only. Only an explicit local-fork configuration (`[runtime] mode = "local-fork"`, loopback URLs, `web3_clientVersion` `anvil/…`, matching chain id) makes the runtime read time from the chain head; it is never inferred from a URL. |
+| C7 | Trading-fee accrual comes from real swaps signed by a second funded key and mined blocks, never from a clock jump. |
+| C8 | Closed allowlist: in fork-proof code and in `scripts/**/*.sh` and `scripts/**/*.py`, every `anvil_*`, `hardhat_*`, `tenderly_*` and `evm_*` method and every Forge `vm.*` cheatcode is forbidden except `evm_increaseTime` and `evm_mine` under C1 to C5; the pinned `base-anvil` also accepts the `hardhat_*` and `tenderly_*` aliases of the state cheats (`hardhat_setBalance`, `tenderly_setBalance`, `anvil_addBalance`, `hardhat_setStorageAt`, `hardhat_setCode`, `hardhat_setNonce`, `evm_setAccountNonce`, `anvil_setERC20Balance`, `anvil_impersonateSignature`), `hardhat_mine`, `evm_mine_detailed`, `anvil_increaseTime`, `evm_snapshot`/`evm_revert`, `anvil_snapshot`/`anvil_revert`, `anvil_reset`, `anvil_loadState` and `anvil_setBlockTimestampInterval`. `eth_sendUnsignedTransaction` (an unsigned send from any account) is forbidden everywhere. |
+
+#### Requirement: `SIM-003` Forward-Only Gate-Tied Clock Advances
+A fork proof SHALL advance a local fork's clock only through the fork-proof clock module, forward only, with `evm_increaseTime` followed by `evm_mine`, and only across a named gate whose state it asserts before and after the advance; production crates SHALL NOT issue clock RPCs, and no proof SHALL use impersonation or a balance, storage, code or nonce cheat.
+
+##### Scenario: Allocation cooldown
+- **GIVEN** a staked-AERO allocation that was changed less than the voter's 47-hour cooldown ago on a `base-anvil` fork
+- **WHEN** the proof asserts that a second allocation reverts with the cooldown error, calls `ChainClock::advance` past the cooldown with that gate as evidence, and retries
+- **THEN** the retry succeeds and the proof log records the gate, the seconds advanced and the block before and after.
+
+##### Scenario: Clock RPC outside the clock module
+- **GIVEN** a change that issues `evm_mine` from `crates/hpm-runtime`
+- **WHEN** the `sast-opengrep` CI job runs
+- **THEN** the job fails on that line.
+
+##### Scenario: Deadline after a clock advance
+- **GIVEN** a signed Safe batch whose guard deadline is the approval's `expires_at`
+- **WHEN** the proof advances the clock past `expires_at` (gate kind (b)) and submits the batch
+- **THEN** the batch reverts with the guard's `DeadlineExpired` and the Safe nonce is unchanged.
 
 ### 4.2 Real Local EOA Ephemeral Fork Protocol (Mainnet & Base)
 
@@ -275,8 +308,10 @@ Every end-to-end fork proof executes this exact 6-step protocol:
            --steps-tracing
      ```
    - `--auto-impersonate` is explicitly OFF (default `false`).
+   - **Desired-state Base proofs** run the pinned `base-anvil` v1.5.1 (installed by `scripts/base-anvil/install.sh`, checked by version, commit and SHA-256 before spawn) as `anvil --base denim --optimism --chain-id 8453 --fork-url <url> --fork-block-number <n> --cache-path <dir>`, so B20 precompile tokens execute on the fork; the legacy proofs stay on stock `anvil`. The default Base fork RPC is `https://mainnet.base.org`, overridable with `HPM_BASE_FORK_URL`; the owner declined a CI secret (O2, 2026-11-30), so live fork proofs run on agents' machines and the CI fork job skips with a notice. The node is stopped with SIGTERM so Foundry's RPC cache (`~/.foundry/cache/rpc/<chain>/<block>`) is written; `--cache-path` is anvil's states directory and warms nothing.
 2. **Real Ephemeral Test EOA Keypair**:
    - The proof harness (strictly inside `crates/hpm-fork-proofs` dev/test binary, isolated from passive workspace crates) derives a real local EOA private key from the Anvil ephemeral mnemonic (`account[0]`, funded at Anvil genesis with `100 ETH`) and signs every transaction with real ECDSA (`k256` / EIP-1559 `TxEnvelope`).
+   - **Desired-state proofs (ADR-003 as amended):** account #0 only funds. Holders, Safe owners, submitters and traders are fresh keys written as encrypted keystores by `hpm_exec::write_encrypted_keystore` and funded by signed transfers and swaps; every other genesis account is refused in every role (on a Base mainnet fork they carry EIP-7702 delegations, and `base-anvil`'s activation admin defaults to account #5).
 3. **Authentic On-Fork Initial Asset Acquisition**:
    - **Native ETH -> WETH**: Send a real signed EIP-1559 transaction calling `WETH9.deposit{value: 20 ether}()` on Mainnet (`0xC02aaA...`) or Base (`0x4200...0006`).
    - **WETH -> ERC-20s (`USDC`, Base `AERO`, Mainnet `wstETH`)**: Acquire `USDC` and Base `AERO` via real signed swaps against validated liquid pools (Uniswap v3 / Aerodrome), and acquire Mainnet `wstETH` via a signed swap OR signed Lido `submit` + `wstETH.wrap` calls — ZERO storage-slot tampering for execution proofs! (Storage mutation belongs strictly in explicitly labeled synthetic unit fixtures, NEVER in production fork settlement proofs, because it bypasses token accounting and can mask proxy/share invariants.)
@@ -292,6 +327,7 @@ Every end-to-end fork proof executes this exact 6-step protocol:
      - `mined_receipt.gas_used == sim.gas_breakdown.tx_gas_used` (within exact deterministic tolerance `0` gas for pinned identical block header!)
      - Every post-state ERC-20 `balanceOf(eoa)` and native ETH balance matches `sim.token_deltas` to the **exact wei** (`delta == 0`).
      - Decoded receipt logs match `sim.decoded_events` 1:1.
+   - **Parity by re-execution (desired-state Base proofs, design DD-23):** anvil stamps local blocks with wall-clock time and gauge, reward and fee paths read the timestamp, so a pre-signing prediction is checked only against its step bounds. After a signed transaction is mined, `hpm-sim` re-executes the same signed bytes on the parent block's state with the mined block's header environment (number, timestamp, base fee, coinbase, prevrandao) and must match the receipt's status, `gasUsed` and token deltas exactly. The Base L1 fee is checked exactly against `GasPriceOracle.getL1Fee` read by `eth_call` at the same block, because `base-anvil` receipts carry no `l1Fee` field. The stock-anvil 0-wei parity proofs stay as above.
 
 #### Requirement: `SIM-002` Mainnet & Base End-to-End Fork Proof Suite
 The verification suite SHALL maintain reproducible ephemeral fork proofs covering both Ethereum Mainnet (`chain_id = 1`) and Base (`chain_id = 8453`) across all 4 execution backends (`RawCalldata`, `Multicall3`, `Weiroll`, `Makina` golden verifier), executing exclusively real signed transactions from a funded ephemeral EOA.
@@ -305,7 +341,7 @@ The verification suite SHALL maintain reproducible ephemeral fork proofs coverin
 
 ## 5. Alloy, REVM, Base EVM & Reth Compatibility Plan (`REQ-D04`)
 
-All pinned crate versions below are qualified as a single unified dependency family (qualified against `base/base` `v1.4.2` and verified on `rustc 1.100.0`, `forge/anvil/cast 1.10.0`):
+All pinned crate versions below are qualified as a single unified dependency family (qualified against `base/base` commit `990694f` per decision D4, which amends `ADR-013`; verified on `rustc 1.100.0`, `forge/anvil/cast 1.10.0`). The CI gate "Zero Duplicate EVM Crates" forces the stack to move atomically, and an xtask check asserts that the Base rev equals `BASE_NODE_COMMIT` in `scripts/base-anvil/install.sh`. The matrix states the D4 target; until the bump lands in DS-0, the workspace still pins `revm =42.0.1`, `revm-inspectors 0.42`, `alloy-evm =0.38.0` and `base/base` `5034ef8`:
 
 ### 5.1 Qualified Crate Matrix (Single Unified Family — Zero Splits)
 
@@ -313,11 +349,11 @@ All crates declare `default-features = false` unless noted, eliminating `secp256
 
 | Crate | Pinned Requirement | Qualified Locked Version | Required Features | Notes |
 |---|---|---|---|---|
-| `revm` | `=42.0.1` | `42.0.1` | `std`, `c-kzg`, `blst`, `portable`, `memory_limit` | Drops default `secp256k1` & `tracer`; sub-crates lock at `42.0.0`/`42.0.1` |
-| `revm-inspectors` | `0.42` | `0.42.2` | `std` | Call/log/state-diff inspectors |
-| `alloy-evm` | `=0.38.0` | `0.38.0` | `std` | Unified `EvmFactory`/`Evm` for Mainnet & Base |
-| `base-common-evm` | git `base/base` rev `5034ef80bc90261ff6c4841fdf4baed34283abad` | `1.4.2` | *(none)* | Exact Base Azul/Beryl/Cobalt + Fjord/Jovian fees; avoids `secp256k1` |
-| `base-common-chains` | git `base/base` same rev | `1.4.2` | *(none)* | `ChainUpgrades::mainnet()` timestamp ladder |
+| `revm` | `=43.0.3` | `43.0.3` | `std`, `c-kzg`, `blst`, `portable`, `memory_limit` | Drops default `secp256k1` & `tracer` (D4; was `=42.0.1`) |
+| `revm-inspectors` | `=0.43.0` | `0.43.0` | `std` | Call/log/state-diff inspectors; access-list output byte-identical |
+| `alloy-evm` | `=0.39.0` | `0.39.0` | `std` | Unified `EvmFactory`/`Evm` for Mainnet & Base |
+| `base-common-evm` | git `base/base` rev `990694fce8f1358b71cf0854e871f74e2a3e2cb9` | *(git)* | *(none)* | Base Azul/Beryl/Cobalt/**Denim** + Fjord/Jovian fees and `base-common-precompiles` (B20); the commit `base-anvil` v1.5.1 is built from (`BASE_NODE_COMMIT` in `scripts/base-anvil/install.sh`); was `5034ef8` (`1.4.2`), which lacked the Denim schedule |
+| `base-common-chains` | git `base/base` same rev | *(git)* | *(none)* | `ChainUpgrades::mainnet()` timestamp ladder including Denim (`1_793_901_600`) |
 | `alloy-primitives` | `1.7.3` | `1.7.3` | `std`, `serde` | `U256`/`U512` (`ruint 1.20.1`), `Address`, `B256` |
 | `alloy-json-abi` / `alloy-dyn-abi` | `1.7.3` | `1.7.3` | `std`, `serde_json` (json-abi) | Zero-`dyn` runtime ABI enums |
 | `alloy-sol-types` | `1.7.3` | `1.7.3` | `std` | Static `sol!` bindings in adapters & tests |
