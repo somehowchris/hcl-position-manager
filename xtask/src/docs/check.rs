@@ -9,6 +9,7 @@ use hpm_protocols::ProtocolModuleRegistry;
 use hpm_registry::ContractRegistry;
 
 use super::collect_generated_files;
+use crate::heldout::{self, HELD_OUT, HeldOut};
 
 pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
     let mut violations = Vec::new();
@@ -57,7 +58,8 @@ pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
     // 6. Root AGENTS.md exists and referenced relative paths exist on disk.
     check_agents_md(workspace_root, &mut violations);
 
-    // 7. Public-docs hygiene check (zero internal leaks, held-out addresses, or secrets).
+    // 7. Public-docs hygiene: no internal paths or secrets, no held-out benchmark address (matched
+    //    by SHA-256 digest, as `xtask check-heldout` does) and no pointer to example 04.
     check_public_docs_hygiene(workspace_root, &mut violations)?;
 
     if !violations.is_empty() {
@@ -349,6 +351,20 @@ fn check_agents_md(workspace_root: &Path, violations: &mut Vec<String>) {
     }
 }
 
+/// Tokens no public file may contain.
+const FORBIDDEN_EVERYWHERE: [&str; 3] = [".reference/", "legacy-audit", "private_key = \"0x"];
+
+/// Repository paths the published site must not point at, and why.
+const FORBIDDEN_ON_SITE: [(&str, &str); 2] = [
+    ("docs/reviews/", "internal `docs/reviews/`"),
+    (
+        "examples/desired-state/04",
+        "example 04, the one file that names held-out account HO-02 (ADR-010, D6)",
+    ),
+];
+
+/// Scans the published site (every text file under `apps/docs/`, generated `.json` included) and
+/// the root `README.md` and `AGENTS.md`.
 fn check_public_docs_hygiene(
     workspace_root: &Path,
     violations: &mut Vec<String>,
@@ -366,48 +382,68 @@ fn check_public_docs_hygiene(
     }
     scan_files.sort();
 
-    let forbidden_everywhere = [".reference/", "legacy-audit", "private_key = \"0x"];
-
     for file in scan_files {
         let rel = file
             .strip_prefix(workspace_root)
             .unwrap_or(&file)
             .display()
-            .to_string();
-        let Ok(content) = fs::read_to_string(&file) else {
-            continue;
-        };
-        for forbidden in forbidden_everywhere {
-            if content.contains(forbidden) {
-                violations.push(format!(
-                    "public-docs hygiene violation in {rel}: contains forbidden internal token `{forbidden}`"
-                ));
-            }
-        }
-        if rel.starts_with("apps/docs/") && content.contains("docs/reviews/") {
-            violations.push(format!(
-                "public-docs hygiene violation in {rel}: public site must not reference internal `docs/reviews/`"
-            ));
-        }
+            .to_string()
+            .replace('\\', "/");
+        let bytes = fs::read(&file).map_err(|e| format!("failed reading {rel}: {e}"))?;
+        violations.extend(public_doc_violations(&rel, &bytes, &HELD_OUT));
     }
     Ok(())
 }
 
+/// Every hygiene violation in one public file; a binary file (one holding a NUL byte, such as an
+/// image) has none.
+fn public_doc_violations(rel: &str, bytes: &[u8], held_out: &[HeldOut]) -> Vec<String> {
+    if bytes.contains(&0) {
+        return Vec::new();
+    }
+    let content = String::from_utf8_lossy(bytes);
+    let mut found = Vec::new();
+    for forbidden in FORBIDDEN_EVERYWHERE {
+        if content.contains(forbidden) {
+            found.push(format!(
+                "public-docs hygiene violation in {rel}: contains forbidden internal token `{forbidden}`"
+            ));
+        }
+    }
+    if rel.starts_with("apps/docs/") {
+        for (forbidden, what) in FORBIDDEN_ON_SITE {
+            if content.contains(forbidden) {
+                found.push(format!(
+                    "public-docs hygiene violation in {rel}: public site must not reference {what}"
+                ));
+            }
+        }
+    }
+    for sighting in heldout::sightings(bytes, held_out) {
+        found.push(format!(
+            "public-docs hygiene violation in {rel}:{}: held-out benchmark address {} (ADR-010)",
+            sighting.line, sighting.id
+        ));
+    }
+    found
+}
+
+/// Every file under `dir`, skipping dependency and build output (`node_modules`, `.vocs`, `dist`).
 fn collect_public_doc_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
         let path = entry.path();
         let name = entry.file_name();
-        let name_str = name.to_string_lossy();
         if path.is_dir() {
-            if matches!(name_str.as_ref(), "node_modules" | ".vocs" | "dist") {
+            if matches!(
+                name.to_string_lossy().as_ref(),
+                "node_modules" | ".vocs" | "dist"
+            ) {
                 continue;
             }
             collect_public_doc_files(&path, out)?;
-        } else if let Some(ext) = path.extension().and_then(|e| e.to_str())
-            && matches!(ext, "md" | "mdx" | "ts" | "tsx" | "html" | "txt")
-        {
+        } else if path.is_file() {
             out.push(path);
         }
     }
@@ -445,4 +481,181 @@ fn collect_files_by_name(dir: &Path, target: &str, out: &mut Vec<PathBuf>) -> Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::{collect_public_doc_files, public_doc_violations};
+    use crate::heldout::{HeldOut, digest_of};
+
+    /// A synthetic stand-in; the real held-out addresses never appear in `xtask`.
+    const PLANTED: &str = "0x5eedc0de5eedc0de5eedc0de5eedc0de5eedc0de";
+
+    fn injected() -> [HeldOut; 1] {
+        [HeldOut {
+            id: "HO-T1",
+            digest: digest_of(PLANTED),
+        }]
+    }
+
+    /// A scratch directory removed on drop.
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("xtask-hygiene-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create scratch dir");
+            Self(dir)
+        }
+
+        fn write(&self, rel: &str, content: &[u8]) {
+            let path = self.0.join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+            fs::write(path, content).expect("write fixture");
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn hygiene_flags_heldout_digest_in_mdx() {
+        let page = format!("# Guide\n\nTry `hpm analyze --address {PLANTED}`.\n");
+        let found = public_doc_violations(
+            "apps/docs/docs/pages/guides/analytics.mdx",
+            page.as_bytes(),
+            &injected(),
+        );
+        assert_eq!(
+            found,
+            [
+                "public-docs hygiene violation in apps/docs/docs/pages/guides/analytics.mdx:3: held-out benchmark address HO-T1 (ADR-010)"
+            ]
+        );
+    }
+
+    #[test]
+    fn hygiene_flags_heldout_digest_in_json_any_case_without_prefix() {
+        let data = format!(
+            "{{\n  \"example\": \"{}\"\n}}\n",
+            PLANTED.trim_start_matches("0x").to_uppercase()
+        );
+        let found = public_doc_violations(
+            "apps/docs/docs/public/data/commands.json",
+            data.as_bytes(),
+            &injected(),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found.iter().all(|v| v.contains("commands.json:2:")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn hygiene_flags_reference_to_example_04_on_the_site() {
+        for reference in [
+            "examples/desired-state/04-saero-revenue-split.hcl",
+            "see examples/desired-state/04",
+        ] {
+            let found = public_doc_violations(
+                "apps/docs/docs/pages/guides/desired-state.mdx",
+                reference.as_bytes(),
+                &injected(),
+            );
+            assert_eq!(found.len(), 1, "{reference}: {found:?}");
+            assert!(found.iter().all(|v| v.contains("example 04")), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn hygiene_keeps_existing_token_rules() {
+        let found = public_doc_violations(
+            "apps/docs/docs/public/data/crates-index.json",
+            br#"{"see": "docs/reviews/phase1.md"}"#,
+            &injected(),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        let found = public_doc_violations(
+            "apps/docs/docs/pages/guides/signing.mdx",
+            br#"never write private_key = "0x..." in a config file"#,
+            &injected(),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        let readme = public_doc_violations(
+            "README.md",
+            b"see docs/reviews/ and .reference/x",
+            &injected(),
+        );
+        assert_eq!(
+            readme.len(),
+            1,
+            "README may cite docs/reviews/ but not .reference/: {readme:?}"
+        );
+    }
+
+    #[test]
+    fn hygiene_ignores_clean_and_binary_files() {
+        let mut png = vec![0x89, b'P', b'N', b'G', 0];
+        png.extend_from_slice(PLANTED.as_bytes());
+        assert_eq!(
+            public_doc_violations("apps/docs/docs/public/images/ui/x.png", &png, &injected()),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            public_doc_violations(
+                "apps/docs/docs/pages/index.mdx",
+                b"# hpm\n\nAddresses like 0x0000000000000000000000000000000000000001 are fine.\n",
+                &injected()
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn hygiene_collects_every_site_file_but_build_output() {
+        let scratch = ScratchDir::new("collect");
+        for rel in [
+            "docs/pages/a.mdx",
+            "docs/public/data/commands.json",
+            "docs/public/schemas/hcl.schema.json",
+            "docs/snippets/rust/ex.rs",
+            "docs/styles.css",
+            "node_modules/pkg/index.json",
+            "docs/dist/public/llms.txt",
+            ".vocs/cache.json",
+        ] {
+            scratch.write(rel, b"x");
+        }
+        let mut files = Vec::new();
+        collect_public_doc_files(&scratch.0, &mut files).expect("collect");
+        let mut rels: Vec<String> = files
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&scratch.0)
+                    .expect("under the scratch dir")
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        rels.sort();
+        assert_eq!(
+            rels,
+            [
+                "docs/pages/a.mdx",
+                "docs/public/data/commands.json",
+                "docs/public/schemas/hcl.schema.json",
+                "docs/snippets/rust/ex.rs",
+                "docs/styles.css",
+            ]
+        );
+    }
 }
