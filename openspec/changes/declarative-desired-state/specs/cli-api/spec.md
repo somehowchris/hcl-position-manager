@@ -194,4 +194,3 @@ The CLI reference SHALL be regenerated from the command tree: pages of removed c
 ### Requirement: `hpm diff [PATH]` — Structural & Financial Position State Diff
 **Reason**: The diff is now a step of `hpm plan`, computed from pinned observations against the declared end state; the separate command invented its targets and could not propose transactions (decision D2).
 **Migration**: Run `hpm plan <FILE>`; its `+`, `~`, `-`, `-/+` and `=` rows are the diff. `--detailed-exitcode` gives scripts a changes / no-changes answer.
-
