@@ -85,6 +85,7 @@ fn emit_diagnostics_json(files: &mut GeneratedFiles) -> Result<(), String> {
                 "severity": code.default_severity(),
                 "category": code.category(),
                 "summary": code.summary(),
+                "since_schema": code.since_schema(),
             })
         })
         .collect();
@@ -608,6 +609,10 @@ const DIAG_SUMMARIES: &[(&str, &str)] = &[
         "E6001",
         "A required observation is unknown, unavailable, or too stale to accept.",
     ),
+    (
+        "E6100",
+        "An observation is not consistent with the pinned block.",
+    ),
 ];
 
 fn diag_summary(code: DiagCode) -> String {
@@ -637,23 +642,33 @@ fn prefix_matches_severity(code: DiagCode) -> bool {
     }
 }
 
-fn emit_hcl_diagnostics_mdx(files: &mut GeneratedFiles) {
-    let mut grouped: BTreeMap<&'static str, Vec<DiagCode>> = BTreeMap::new();
-    for &code in DiagCode::ALL {
-        grouped.entry(code.category()).or_default().push(code);
-    }
-    let show_severity = !DiagCode::ALL.iter().all(|&c| prefix_matches_severity(c));
+/// Schema version whose codes the diagnostics page lists under a rollout banner until DS-6.
+const ROLLOUT_SCHEMA: &str = "2.0.0";
 
-    let mut out = String::with_capacity(8192);
+/// Status label of the rollout banner (design §5.12 "Docs").
+const ROLLOUT_BANNER: &str = "Schema 2.0.0, rolling out in DS-1 to DS-4b";
+
+/// True when some code's prefix letter does not state its default severity, so tables need a
+/// severity column.
+fn shows_severity() -> bool {
+    !DiagCode::ALL.iter().all(|&c| prefix_matches_severity(c))
+}
+
+fn emit_hcl_diagnostics_mdx(files: &mut GeneratedFiles) {
+    let (rolling_out, released): (Vec<DiagCode>, Vec<DiagCode>) = DiagCode::ALL
+        .iter()
+        .partition(|c| c.since_schema() == ROLLOUT_SCHEMA);
+
+    let mut out = String::with_capacity(16_384);
     out.push_str(
         "---\n\
          title: Diagnostic Codes\n\
          description: Every hpm diagnostic code with a short summary, grouped by category.\n\
          ---\n\n\
-         import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
+         import { StaticAssetLink, StatusPill } from '../../../../src/components/RustdocLink'\n\n\
          # Diagnostic Codes\n\n",
     );
-    if show_severity {
+    if shows_severity() {
         out.push_str("Each code lists its default severity.\n\n");
     } else {
         out.push_str(
@@ -663,21 +678,43 @@ fn emit_hcl_diagnostics_mdx(files: &mut GeneratedFiles) {
     out.push_str(
         "Machine-readable registry: <StaticAssetLink path=\"/schemas/diagnostics.json\">`/schemas/diagnostics.json`</StaticAssetLink>\n",
     );
+    push_diag_sections(&mut out, &released, "##");
 
-    let mut sections: Vec<(String, &Vec<DiagCode>)> = Vec::new();
-    for (cat, heading) in DIAG_SECTIONS {
-        if let Some(codes) = grouped.get(cat) {
-            sections.push((heading.to_owned(), codes));
-        }
+    if !rolling_out.is_empty() {
+        let _ = write!(
+            out,
+            "\n## Schema {ROLLOUT_SCHEMA}\n\n\
+             <StatusPill kind=\"roadmap\" label=\"{ROLLOUT_BANNER}\" />\n\n\
+             These codes apply to desired-state strategies (`schema_version = \"{ROLLOUT_SCHEMA}\"`). \
+             Each one is reported once the part of schema {ROLLOUT_SCHEMA} that checks it ships.\n",
+        );
+        push_diag_sections(&mut out, &rolling_out, "###");
     }
-    for (cat, codes) in &grouped {
-        if DIAG_SECTIONS.iter().all(|(known, _)| known != cat) {
-            sections.push((mdx_escape_cell(cat), codes));
-        }
-    }
+    out.push_str("\nGenerated from the diagnostic code registry.\n");
 
-    for (heading, codes) in sections {
-        let _ = writeln!(out, "\n## {heading}\n");
+    files.insert(
+        String::from("docs/pages/reference/hcl/diagnostics.mdx"),
+        out,
+    );
+}
+
+/// Appends one `{level} {heading}` table per category, in [`DIAG_SECTIONS`] order, then any
+/// category the page does not know yet.
+fn push_diag_sections(out: &mut String, codes: &[DiagCode], level: &str) {
+    let show_severity = shows_severity();
+    let mut grouped: BTreeMap<&'static str, Vec<DiagCode>> = BTreeMap::new();
+    for &code in codes {
+        grouped.entry(code.category()).or_default().push(code);
+    }
+    let known = DIAG_SECTIONS
+        .iter()
+        .filter_map(|&(cat, heading)| Some((heading.to_owned(), grouped.get(cat)?)));
+    let unknown = grouped
+        .iter()
+        .filter(|(cat, _)| DIAG_SECTIONS.iter().all(|(known, _)| known != *cat))
+        .map(|(cat, codes)| (mdx_escape_cell(cat), codes));
+    for (heading, codes) in known.chain(unknown) {
+        let _ = writeln!(out, "\n{level} {heading}\n");
         if show_severity {
             out.push_str("| Code | Severity | Summary |\n| :--- | :--- | :--- |\n");
         } else {
@@ -697,12 +734,6 @@ fn emit_hcl_diagnostics_mdx(files: &mut GeneratedFiles) {
             );
         }
     }
-    out.push_str("\nGenerated from the diagnostic code registry.\n");
-
-    files.insert(
-        String::from("docs/pages/reference/hcl/diagnostics.mdx"),
-        out,
-    );
 }
 
 #[cfg(test)]
@@ -833,6 +864,66 @@ mod tests {
             assert!(
                 DiagCode::ALL.iter().any(|c| c.category() == cat),
                 "stale diagnostic category `{cat}`"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostics_page_lists_schema_v2_codes_under_the_rollout_banner() {
+        let files = render();
+        let page = files
+            .get("docs/pages/reference/hcl/diagnostics.mdx")
+            .expect("diagnostics page generated");
+        let (released, rolling_out) = page
+            .split_once(&format!("\n## Schema {ROLLOUT_SCHEMA}\n"))
+            .expect("rollout section");
+        assert!(
+            rolling_out.contains(&format!(
+                "<StatusPill kind=\"roadmap\" label=\"{ROLLOUT_BANNER}\" />"
+            )),
+            "rollout banner"
+        );
+        assert!(
+            page.contains("import { StaticAssetLink, StatusPill }"),
+            "banner component imported"
+        );
+        assert!(
+            !rolling_out.contains("\n## "),
+            "rollout categories nest under the banner"
+        );
+        for code in DiagCode::ALL {
+            let row = format!("| `{}` |", code.as_str());
+            let in_rollout = code.since_schema() == ROLLOUT_SCHEMA;
+            assert_eq!(rolling_out.contains(&row), in_rollout, "{code} placement");
+            assert_eq!(released.contains(&row), !in_rollout, "{code} placement");
+        }
+    }
+
+    #[test]
+    fn diagnostics_json_marks_the_schema_of_every_code() {
+        let files = render();
+        let doc: Value = serde_json::from_str(
+            files
+                .get("docs/public/schemas/diagnostics.json")
+                .expect("diagnostics.json generated"),
+        )
+        .expect("valid JSON");
+        let entries = doc
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .expect("diagnostics array");
+        assert_eq!(doc.get("count"), Some(&json!(DiagCode::ALL.len())), "count");
+        assert_eq!(entries.len(), DiagCode::ALL.len(), "one entry per code");
+        for (entry, code) in entries.iter().zip(DiagCode::ALL) {
+            assert_eq!(
+                entry.get("code"),
+                Some(&json!(code.as_str())),
+                "registry order"
+            );
+            assert_eq!(
+                entry.get("since_schema"),
+                Some(&json!(code.since_schema())),
+                "{code}"
             );
         }
     }
