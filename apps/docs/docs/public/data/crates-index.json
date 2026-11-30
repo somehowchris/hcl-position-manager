@@ -27,6 +27,7 @@
       ],
       "key_structs": [
         "AcquisitionRequest",
+        "AcquisitionSeq",
         "CashFlowEvent",
         "ClaimAttribution",
         "ClaimGraph",
@@ -36,15 +37,14 @@
         "DeduplicatedNavSummary",
         "DenomDisplaySpec",
         "DisposalRequest",
-        "DisposalResult",
-        "DistributionRequest"
+        "DisposalResult"
       ],
       "name": "hpm-accounting",
       "public_api_counts": {
         "consts": 2,
         "enums": 7,
         "functions": 20,
-        "structs": 29,
+        "structs": 30,
         "traits": 0,
         "type_aliases": 0
       },
