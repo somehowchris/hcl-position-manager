@@ -7,6 +7,10 @@
 //! 3. Emits curated `/llms.txt` (`<= 4,000` tokens asserted), topic shards
 //!    `/llms-{cli,hcl,protocols,crates}.txt` built from Vocs's rendered `assets/md/`,
 //!    `/docs-manifest.json`, and `.nojekyll`.
+//! 4. Fails if any published file, rustdoc included, names a held-out benchmark address (ADR-010),
+//!    read as `check-heldout` reads a file: the build can turn a source that holds no address
+//!    (character references, escapes, pieces in a JSX expression, a rustdoc `include_str!`) into
+//!    one in plain text.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -17,6 +21,7 @@ use std::process::Command;
 use serde_json::json;
 
 use super::sha256_hex;
+use crate::heldout::{self, HELD_OUT, HeldOut};
 
 const DEFAULT_BASE_PATH: &str = "/hcl-position-manager";
 const DEFAULT_SITE_ORIGIN: &str = "https://somehowchris.github.io";
@@ -103,14 +108,53 @@ pub(super) fn run(workspace_root: &Path, args: &[String]) -> Result<String, Stri
     fs::write(dist_public.join(".nojekyll"), b"")
         .map_err(|e| format!("failed writing .nojekyll: {e}"))?;
 
+    // 6. No held-out benchmark address anywhere in what is published (ADR-010).
+    let published = heldout_free_site(&dist_public, &HELD_OUT)?;
+
     Ok(format!(
-        "xtask docs assemble PASS: {} rustdoc crates mounted, {} root .md mirrors (0 collisions), /llms.txt = ~{} tok (<= {}), 4 topic shards + /docs-manifest.json ({} entries) + .nojekyll written",
+        "xtask docs assemble PASS: {} rustdoc crates mounted, {} root .md mirrors (0 collisions), /llms.txt = ~{} tok (<= {}), 4 topic shards + /docs-manifest.json ({} entries) + .nojekyll written, 0 held-out addresses in {} published files",
         rustdoc_crates.len(),
         md_mirrors.len(),
         llms_tokens,
         MAX_LLMS_TXT_TOKENS,
         manifest_entries,
+        published,
     ))
+}
+
+/// Scans every file under `dist_public` for `held_out` as `check-heldout` reads a file (NULs
+/// removed, pieces joined, references and escapes decoded); returns the number of files.
+fn heldout_free_site(dist_public: &Path, held_out: &[HeldOut]) -> Result<usize, String> {
+    let mut files = Vec::new();
+    collect_all_files(dist_public, &mut files)?;
+    files.sort();
+    let mut found = Vec::new();
+    for path in &files {
+        let bytes =
+            fs::read(path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+        let rel = path
+            .strip_prefix(dist_public)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for sighting in heldout::sightings(&heldout::readable(&bytes), held_out) {
+            found.push(format!(
+                "{rel}:{}: held-out benchmark address {}",
+                sighting.line, sighting.id
+            ));
+        }
+    }
+    if found.is_empty() {
+        Ok(files.len())
+    } else {
+        Err(format!(
+            "{} held-out benchmark address(es) in the built site (ADR-010; the source may spell \
+             one in character references, escapes or pieces that the build turns back into \
+             text):\n  - {}",
+            found.len(),
+            found.join("\n  - ")
+        ))
+    }
 }
 
 fn normalize_base_path(raw: &str) -> String {
@@ -611,4 +655,40 @@ fn collect_all_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::heldout_free_site;
+    use crate::heldout::{HeldOut, digest_of};
+    use crate::scratch::Scratch;
+
+    /// A synthetic stand-in; the real held-out addresses never appear in `xtask`.
+    const PLANTED: &str = "0x5eedc0de5eedc0de5eedc0de5eedc0de5eedc0de";
+
+    #[test]
+    fn assemble_fails_on_a_heldout_address_in_built_output() {
+        let held_out = [HeldOut {
+            id: "HO-T1",
+            digest: digest_of(PLANTED),
+        }];
+        let scratch = Scratch::new("assemble-heldout");
+        scratch.write("index.html", "<p>hpm</p>\n");
+        scratch.write("rustdoc/hpm_domain/index.html", "<p>docs</p>\n");
+        assert_eq!(heldout_free_site(scratch.root(), &held_out), Ok(2));
+
+        // What a page spelled as `&#53;&#101;…` renders to, in the page and its mirrors.
+        scratch.write(
+            "guides/holder.html",
+            &format!("<p>\n<code>{PLANTED}</code></p>\n"),
+        );
+        scratch.write("llms-full.txt", &format!("# Holder\n\n{PLANTED}\n"));
+        let err = heldout_free_site(scratch.root(), &held_out)
+            .expect_err("a built page naming a held-out address must fail assemble");
+        assert!(
+            err.contains("guides/holder.html:2: held-out benchmark address HO-T1")
+                && err.contains("llms-full.txt:3: held-out benchmark address HO-T1"),
+            "{err}"
+        );
+    }
 }
