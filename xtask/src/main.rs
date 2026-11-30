@@ -26,6 +26,8 @@ mod emit_ui_fixtures;
 mod heldout;
 mod no_dyn;
 mod pin_protocols;
+#[cfg(test)]
+mod scratch;
 mod signer_isolation;
 mod verify_contracts;
 mod verify_protocols;
