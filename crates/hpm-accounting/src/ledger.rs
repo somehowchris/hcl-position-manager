@@ -13,17 +13,24 @@
 //! one lot per acquisition: a slice that returns to a position holding the rest of its lot rejoins
 //! it.
 //!
-//! What a round trip of internal transfers that brings every slice back leaves behind depends on
-//! the [`CostBasisMethod`]:
-//! - Under `Fifo` and `SpecificId` every lot's quantity, basis, date and place in the relief order
-//!   are as they were, so no later relief changes. A lot that left its position entirely comes
-//!   back as a new lot under the transfer's derived name, which [`LotLedger::open_lot_of`] finds.
+//! Each internal transfer moves exactly the basis it reports from one position to the other, so
+//! the ledger's total basis is always conserved, and so are each acquisition's quantity and date.
+//! What a round trip of internal transfers that brings back every slice it moved leaves in each
+//! position depends on the [`CostBasisMethod`]:
+//! - Under `Fifo` and `SpecificId` a slice carries its own basis, so each acquisition's basis,
+//!   summed over the positions that hold it, is conserved too: once every slice of an acquisition
+//!   is back in one position, its lot there holds all of the acquisition's quantity and basis. A
+//!   round trip through positions that held no other slice of the acquisitions it moves leaves
+//!   every lot's quantity, basis, date and place in the relief order as they were, so no later
+//!   relief changes. A slice that joins another slice of its acquisition on the way leaves the
+//!   joined lot at that lot's basis pro rata, rounded down, so integer rounding can shift basis
+//!   between positions while the total stays conserved. A lot that left its position entirely
+//!   comes back as a new lot under the transfer's derived name, which [`LotLedger::open_lot_of`]
+//!   finds.
 //! - Under `WeightedAverage` a slice leaves its position at that position's average cost. A slice
 //!   that passes through a position holding lots that stay there therefore comes back at that
-//!   position's average, and those lots take the same average. Each transfer moves exactly the
-//!   basis it reports from one position to the other, so quantities, dates and the ledger's total
-//!   basis are conserved, but a position's basis can differ from what it would be without the
-//!   transfers.
+//!   position's average, and those lots take the same average, so a position's basis can differ
+//!   from what it would be without the transfers.
 //!
 //! Because a single point-in-time onchain position snapshot CANNOT recover original principal or
 //! cost basis (GPT-6.2-sol §3), principal and realized `PnL` are derived deterministically from
@@ -651,11 +658,14 @@ impl LotLedger {
     /// in its place in the destination's relief order, also when it returns to a position it left
     /// entirely. Lot order, holding periods and specific identification therefore survive a
     /// transfer, and [`Self::open_lot_of`] finds the destination lot of each slice from its
-    /// [`ConsumedLot::acquisition_seq`]. Under `Fifo` and `SpecificId` transfers that bring every
-    /// slice back change no later relief; under `WeightedAverage` the slices leave at the source
-    /// position's average cost, so a slice that passes through a position holding lots that stay
-    /// there can come back with another basis (see the [module docs](crate::ledger)). The journal
-    /// gets a
+    /// [`ConsumedLot::acquisition_seq`]. Every transfer conserves the ledger's total basis. Under
+    /// `Fifo` and `SpecificId` a round trip that brings back every slice it moved changes no later
+    /// relief when the positions it passes through held no other slice of those acquisitions; a
+    /// slice that joins another slice of its acquisition on the way leaves at the joined lot's
+    /// basis pro rata, rounded down, so integer rounding can shift basis between positions. Under
+    /// `WeightedAverage` the slices leave at the source position's average cost, so a slice that
+    /// passes through a position holding lots that stay there can come back with another basis
+    /// (see the [module docs](crate::ledger)). The journal gets a
     /// [`LedgerOperation::TransferOut`] entry for the source and a [`LedgerOperation::TransferIn`]
     /// entry for the destination, both [`CashFlowKind::InternalRebalance`] with zero cash flow and
     /// `transfer_id` as their entry id. Atomic like [`Self::record_disposal`].
