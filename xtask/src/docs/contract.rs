@@ -9,6 +9,7 @@
 //! runs them before it changes anything.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -625,36 +626,6 @@ fn attribute_names(css: &str) -> BTreeSet<&str> {
         .collect()
 }
 
-/// Every `tag[attr]…` compound in `css`: the element name and the attributes it is qualified
-/// with, such as `article[data-v-content]` or `a[data-v-active][target=_blank]`.
-fn tag_compounds(css: &str) -> BTreeSet<(&str, Vec<&str>)> {
-    let mut compounds = BTreeSet::new();
-    for (idx, _) in css.match_indices('[') {
-        let before = css.get(..idx).unwrap_or("");
-        let tag_start = before
-            .rfind(|c: char| !c.is_ascii_alphanumeric())
-            .map_or(0, |at| at.saturating_add(1));
-        let tag = before.get(tag_start..).unwrap_or("");
-        let qualifier = before.get(..tag_start).and_then(|b| b.chars().next_back());
-        let is_tag = tag.starts_with(|c: char| c.is_ascii_alphabetic())
-            && qualifier.is_none_or(|c| !(is_ident_char(c) || matches!(c, '.' | '#' | ':')));
-        if !is_tag {
-            continue;
-        }
-        let mut attrs = Vec::new();
-        let mut at = idx;
-        while css.get(at..).is_some_and(|rest| rest.starts_with('[')) {
-            attrs.push(ident_at(css, at.saturating_add(1)));
-            let Some(close) = css.get(at..).and_then(|rest| rest.find(']')) else {
-                break;
-            };
-            at = at.saturating_add(close).saturating_add(1);
-        }
-        compounds.insert((tag, attrs));
-    }
-    compounds
-}
-
 /// Every attribute the theme names that no page renders. A [`CLIENT_ONLY_HOOKS`] entry passes
 /// when `client_hooks` (the ones a JS chunk renders) holds it instead.
 fn missing_hooks(
@@ -678,30 +649,315 @@ fn missing_hooks(
         .collect()
 }
 
-/// Every `tag[attr]` compound the theme names that no page renders as one element, such as
-/// `article[data-v-content]` after Vocs moves the attribute to a `<main>`.
-fn missing_elements(css: &str, pages: &[BuiltPage]) -> Vec<String> {
-    tag_compounds(css)
-        .into_iter()
-        .filter(|(tag, attrs)| {
-            let open = format!("<{tag}");
-            !pages.iter().any(|page| {
-                page.html.match_indices(&open).any(|(idx, _)| {
-                    let rest = page.html.get(idx.saturating_add(open.len())..).unwrap_or("");
-                    let element = rest.get(..rest.find('>').unwrap_or(rest.len())).unwrap_or("");
-                    element.starts_with([' ', '/'])
-                        && attrs
-                            .iter()
-                            .all(|attr| element.contains(&format!(" {attr}=")))
-                })
-            })
+/// HTML elements without a closing tag.
+const VOID_ELEMENTS: [&str; 14] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
+/// HTML elements whose content is raw text, not markup.
+const RAW_TEXT_ELEMENTS: [&str; 2] = ["script", "style"];
+
+/// One compound selector of the theme, reduced to what a page must render: an element name, the
+/// attributes it is qualified with, and for a leading `:is(a, b)` of bare element names, those
+/// names. Classes, ids and pseudo-classes (with their arguments) are left out.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Compound<'a> {
+    tag: Option<&'a str>,
+    attrs: Vec<&'a str>,
+    any_of: Vec<&'a str>,
+}
+
+impl Compound<'_> {
+    /// The compound as the theme writes it, for messages.
+    fn render(&self) -> String {
+        let mut out = String::from(self.tag.unwrap_or(""));
+        if !self.any_of.is_empty() {
+            let _ = write!(out, ":is({})", self.any_of.join(", "));
+        }
+        for attr in &self.attrs {
+            let _ = write!(out, "[{attr}]");
+        }
+        out
+    }
+
+    fn names_client_only_hook(&self) -> bool {
+        self.attrs
+            .iter()
+            .any(|attr| CLIENT_ONLY_HOOKS.contains(attr))
+    }
+
+    /// True when the opening tag `open` (from `<` up to, not including, `>`) matches.
+    fn matches(&self, open: &str) -> bool {
+        let name = element_name(open.get(1..).unwrap_or(""));
+        self.tag.is_none_or(|tag| name.eq_ignore_ascii_case(tag))
+            && (self.any_of.is_empty()
+                || self.any_of.iter().any(|tag| name.eq_ignore_ascii_case(tag)))
+            && self.attrs.iter().all(|attr| has_attribute(open, attr))
+    }
+}
+
+/// The element name at the start of `text` (after its `<` or `</`).
+fn element_name(text: &str) -> &str {
+    text.get(
+        ..text
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .unwrap_or(text.len()),
+    )
+    .unwrap_or("")
+}
+
+/// True when the opening tag `open` carries the attribute `name`, with or without a value.
+fn has_attribute(open: &str, name: &str) -> bool {
+    let needle = format!(" {name}");
+    open.match_indices(&needle).any(|(idx, _)| {
+        open.get(idx.saturating_add(needle.len())..)
+            .and_then(|rest| rest.chars().next())
+            .is_none_or(|c| c == '=' || c == '/' || c.is_whitespace())
+    })
+}
+
+/// Every complex selector of the minified `css`, one per comma-separated item of each rule's
+/// prelude. At-rule preludes (`@media …`) are skipped; the rules inside them are not.
+fn selectors(css: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut prelude_start = 0_usize;
+    for (idx, ch) in css.char_indices() {
+        match ch {
+            '{' => {
+                let prelude = css.get(prelude_start..idx).unwrap_or("").trim();
+                if !prelude.starts_with('@') {
+                    out.extend(split_selector_list(prelude));
+                }
+                prelude_start = idx.saturating_add(1);
+            }
+            '}' | ';' => prelude_start = idx.saturating_add(1),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Splits a selector list at its top-level commas (not those inside `(…)` or `[…]`).
+fn split_selector_list(list: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0_usize;
+    let mut start = 0_usize;
+    for (idx, ch) in list.char_indices() {
+        match ch {
+            '(' | '[' => depth = depth.saturating_add(1),
+            ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(list.get(start..idx).unwrap_or("").trim());
+                start = idx.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    parts.push(list.get(start..).unwrap_or("").trim());
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
+/// The compounds of one complex selector, each with the combinator that joins it to the previous
+/// one (`' '` for a descendant, `'>'`, `'+'` or `'~'`; `' '` for the first).
+fn compounds(selector: &str) -> Vec<(char, &str)> {
+    let mut out = Vec::new();
+    let mut depth = 0_usize;
+    let mut start = 0_usize;
+    let mut combinator = ' ';
+    let mut pending = ' ';
+    for (idx, ch) in selector.char_indices() {
+        let separates = depth == 0 && (ch.is_whitespace() || matches!(ch, '>' | '+' | '~'));
+        match ch {
+            '(' | '[' => depth = depth.saturating_add(1),
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if separates {
+            let text = selector.get(start..idx).unwrap_or("");
+            if !text.is_empty() {
+                out.push((combinator, text));
+                pending = ' ';
+            }
+            if ch != ' ' && !ch.is_whitespace() {
+                pending = ch;
+            }
+            combinator = pending;
+            start = idx.saturating_add(ch.len_utf8());
+        }
+    }
+    let text = selector.get(start..).unwrap_or("");
+    if !text.is_empty() {
+        out.push((combinator, text));
+    }
+    out
+}
+
+/// Reduces one compound selector to a [`Compound`].
+fn parse_compound(text: &str) -> Compound<'_> {
+    let tag =
+        Some(element_name(text)).filter(|name| name.starts_with(|c: char| c.is_ascii_alphabetic()));
+    let mut attrs = Vec::new();
+    let mut depth = 0_usize;
+    for (idx, ch) in text.char_indices() {
+        match ch {
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.saturating_sub(1),
+            '[' if depth == 0 => attrs.push(ident_at(text, idx.saturating_add(1))),
+            _ => {}
+        }
+    }
+    attrs.retain(|attr| !attr.is_empty());
+    let any_of = text
+        .strip_prefix(":is(")
+        .and_then(|rest| rest.get(..rest.find(')')?))
+        .map(|list| list.split(',').map(str::trim).collect::<Vec<_>>())
+        .filter(|names| {
+            names
+                .iter()
+                .all(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric()))
         })
-        .map(|(tag, attrs)| {
+        .unwrap_or_default();
+    Compound { tag, attrs, any_of }
+}
+
+/// What the theme needs the pages to render: every compound that names an element and an
+/// attribute, or two attributes (a lone attribute is [`missing_hooks`]' job), and every
+/// `parent > child` pair in which either side names an attribute.
+fn required_structure(
+    css: &str,
+) -> (
+    BTreeSet<Compound<'_>>,
+    BTreeSet<(Compound<'_>, Compound<'_>)>,
+) {
+    let mut elements = BTreeSet::new();
+    let mut children = BTreeSet::new();
+    for selector in selectors(css) {
+        let mut previous: Option<Compound<'_>> = None;
+        for (combinator, text) in compounds(selector) {
+            let compound = parse_compound(text);
+            let named = compound.tag.is_some() || !compound.any_of.is_empty();
+            let usable = !compound.names_client_only_hook();
+            if usable
+                && compound.any_of.is_empty()
+                && compound.attrs.len() >= if named { 1 } else { 2 }
+            {
+                elements.insert(compound.clone());
+            }
+            if let Some(parent) = previous.as_ref().filter(|_| combinator == '>' && usable) {
+                let parent_named = parent.tag.is_some() || !parent.attrs.is_empty();
+                let child_named = named || !compound.attrs.is_empty();
+                if parent_named
+                    && child_named
+                    && !parent.names_client_only_hook()
+                    && (!parent.attrs.is_empty() || !compound.attrs.is_empty())
+                {
+                    children.insert((parent.clone(), compound.clone()));
+                }
+            }
+            previous = Some(compound);
+        }
+    }
+    (elements, children)
+}
+
+/// Index of the `>` that ends the tag starting at `tag` (`<…`), outside double-quoted values.
+fn tag_end(tag: &str) -> usize {
+    let mut quoted = false;
+    for (idx, ch) in tag.char_indices() {
+        match ch {
+            '"' => quoted = !quoted,
+            '>' if !quoted => return idx,
+            _ => {}
+        }
+    }
+    tag.len()
+}
+
+/// Every element of `html` as its opening tag (from `<` up to, not including, `>`) and the index
+/// of its parent element. Comments and the content of `<script>` and `<style>` are skipped.
+fn elements(html: &str) -> Vec<(&str, Option<usize>)> {
+    let mut out: Vec<(&str, Option<usize>)> = Vec::new();
+    let mut open: Vec<(usize, &str)> = Vec::new();
+    let mut pos = 0_usize;
+    while let Some(offset) = html.get(pos..).and_then(|rest| rest.find('<')) {
+        let at = pos.saturating_add(offset);
+        let rest = html.get(at..).unwrap_or("");
+        if rest.starts_with("<!--") {
+            pos = rest
+                .find("-->")
+                .map_or(html.len(), |end| at.saturating_add(end).saturating_add(3));
+        } else if let Some(closing) = rest.strip_prefix("</") {
+            let name = element_name(closing);
+            if let Some(depth) = open
+                .iter()
+                .rposition(|(_, open_name)| open_name.eq_ignore_ascii_case(name))
+            {
+                open.truncate(depth);
+            }
+            pos = at.saturating_add(tag_end(rest)).saturating_add(1);
+        } else if rest
+            .get(1..)
+            .is_some_and(|tail| tail.starts_with(|c: char| c.is_ascii_alphabetic()))
+        {
+            let end = tag_end(rest);
+            let tag = rest.get(..end).unwrap_or(rest);
+            let name = element_name(rest.get(1..).unwrap_or(""));
+            let index = out.len();
+            out.push((tag, open.last().map(|(parent, _)| *parent)));
+            pos = at.saturating_add(end).saturating_add(1);
+            let lower = name.to_ascii_lowercase();
+            if RAW_TEXT_ELEMENTS.contains(&lower.as_str()) {
+                let closing = format!("</{lower}");
+                pos = html
+                    .get(pos..)
+                    .and_then(|body| body.find(&closing))
+                    .map_or(html.len(), |found| pos.saturating_add(found));
+            } else if !(tag.ends_with('/') || VOID_ELEMENTS.contains(&lower.as_str())) {
+                open.push((index, name));
+            }
+        } else {
+            pos = at.saturating_add(1);
+        }
+    }
+    out
+}
+
+/// Every element compound and every `parent > child` pair the theme names that no page renders,
+/// such as `article[data-v-content]` after Vocs moves the attribute to a `<main>`, or
+/// `a[data-v-active][target] > svg` after Vocs wraps the icon in a `<span>`.
+fn missing_elements(css: &str, pages: &[BuiltPage]) -> Vec<String> {
+    let (mut elements_left, mut pairs_left) = required_structure(css);
+    for page in pages {
+        if elements_left.is_empty() && pairs_left.is_empty() {
+            break;
+        }
+        let tree = elements(&page.html);
+        elements_left.retain(|compound| !tree.iter().any(|(open, _)| compound.matches(open)));
+        pairs_left.retain(|(parent, child)| {
+            !tree.iter().any(|(open, parent_idx)| {
+                child.matches(open)
+                    && parent_idx
+                        .and_then(|idx| tree.get(idx))
+                        .is_some_and(|(parent_open, _)| parent.matches(parent_open))
+            })
+        });
+    }
+    elements_left
+        .into_iter()
+        .map(|compound| {
             format!(
-                "`{tag}[{}]` in the theme matches no element on any page (did Vocs move the attribute to another element?)",
-                attrs.join("][")
+                "`{}` in the theme matches no element on any page (did Vocs move an attribute to another element?)",
+                compound.render()
             )
         })
+        .chain(pairs_left.into_iter().map(|(parent, child)| {
+            format!(
+                "`{} > {}` in the theme matches no element on any page (did Vocs wrap the child in another element?)",
+                parent.render(),
+                child.render()
+            )
+        }))
         .collect()
 }
 
@@ -775,11 +1031,13 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::{
-        AUDITED_VOCS_IMPORTANT, AssetKind, BuiltPage, Bundle, VocsCss, asset_kind, attribute_names,
-        bundle_violations, lightning_toggle_violations, missing_elements, missing_hooks,
-        page_violations, root_css_violations, root_stylesheet_hrefs, shiki_replacement_violations,
-        single_asset, slot_wiring_violations, spec_prose_violations, stylesheet_hrefs,
-        tag_compounds, theme_asset_violations, unconsumed_vocs_tokens, vocs_important_violations,
+        AUDITED_VOCS_IMPORTANT, AssetKind, BuiltPage, Bundle, Compound, VocsCss, asset_kind,
+        attribute_names, bundle_violations, compounds, element_name, elements,
+        lightning_toggle_violations, missing_elements, missing_hooks, page_violations,
+        parse_compound, required_structure, root_css_violations, root_stylesheet_hrefs, selectors,
+        shiki_replacement_violations, single_asset, slot_wiring_violations, spec_prose_violations,
+        stylesheet_hrefs, theme_asset_violations, unconsumed_vocs_tokens,
+        vocs_important_violations,
     };
 
     /// The four Lightning CSS switches as Vocs 2.14.1 minifies them.
@@ -927,20 +1185,98 @@ mod tests {
             ],
             "every attribute once, data-v hooks or not"
         );
+        let (elements, pairs) = required_structure(css);
         assert_eq!(
-            tag_compounds(css).into_iter().collect::<Vec<_>>(),
+            elements.iter().map(Compound::render).collect::<Vec<_>>(),
             [
-                ("a", vec!["data-v-active", "target"]),
-                ("article", vec!["data-v-content"]),
-                ("code", vec!["data-v"]),
-                ("div", vec!["data-v-content"]),
-                ("h2", vec!["data-v"]),
+                "[data-v-sidebar-item][data-active]",
+                "a[data-v-active][target]",
+                "article[data-v-content]",
+                "code[data-v]",
+                "h2[data-v]",
             ],
-            "every element-qualified compound with all of its attributes"
+            "top-level compounds with an element and an attribute, or two attributes"
+        );
+        assert_eq!(
+            pairs
+                .iter()
+                .map(|(parent, child)| format!("{} > {}", parent.render(), child.render()))
+                .collect::<Vec<_>>(),
+            [
+                "a[data-v-active][target] > svg",
+                "article[data-v-content] > h2[data-v]",
+            ],
+            "child combinators whose sides can be matched; `:not(pre) > code` cannot"
+        );
+        let (elements, pairs) = required_structure(
+            ":root[data-scheme=dark] .x[y] #z[w]{}@media (width<748px){p:not(div[data-v-content] *){}}",
         );
         assert!(
-            tag_compounds(":root[data-scheme=dark] .x[y] #z[w] a-b[c]{}").is_empty(),
-            "pseudo-classes, classes, ids and partial identifiers are not elements"
+            elements.is_empty() && pairs.is_empty(),
+            "pseudo-classes, classes, ids, lone attributes and negated compounds need nothing: {elements:?} {pairs:?}"
+        );
+    }
+
+    #[test]
+    fn selectors_split_into_compounds_and_combinators() {
+        assert_eq!(
+            selectors("@media (width<748px){a>b,c :is(d,e){}}f+g~h{}"),
+            ["a>b", "c :is(d,e)", "f+g~h"],
+            "rules inside at-rules count; at-rule preludes do not"
+        );
+        assert_eq!(
+            compounds("table[data-v]:has(td>code) td:not(:a,:b)>code+i~u"),
+            [
+                (' ', "table[data-v]:has(td>code)"),
+                (' ', "td:not(:a,:b)"),
+                ('>', "code"),
+                ('+', "i"),
+                ('~', "u"),
+            ],
+            "combinators inside pseudo-class arguments do not split"
+        );
+        let alt = parse_compound(":is(p,ul,ol)");
+        assert!(
+            alt.tag.is_none() && alt.any_of == ["p", "ul", "ol"],
+            "{alt:?}"
+        );
+        assert!(
+            parse_compound(":is(.x,p)").any_of.is_empty(),
+            "only bare element names"
+        );
+    }
+
+    #[test]
+    fn the_element_tree_follows_nesting_voids_and_raw_text() {
+        let html = "<!doctype html><html><head><meta charset=\"utf-8\"><script>if (a<b) x('</p>')</script></head>\
+            <body><!-- <p> --><a title=\"a > b\" data-v-active=\"false\"><svg><path d=\"M0\"/></svg></a><br><p>t</p></body></html>";
+        let tree = elements(html);
+        let names: Vec<(&str, Option<&str>)> = tree
+            .iter()
+            .map(|(open, parent)| {
+                (
+                    element_name(open.get(1..).unwrap_or("")),
+                    parent
+                        .and_then(|idx| tree.get(idx))
+                        .map(|(p, _)| element_name(p.get(1..).unwrap_or(""))),
+                )
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("html", None),
+                ("head", Some("html")),
+                ("meta", Some("head")),
+                ("script", Some("head")),
+                ("body", Some("html")),
+                ("a", Some("body")),
+                ("svg", Some("a")),
+                ("path", Some("svg")),
+                ("br", Some("body")),
+                ("p", Some("body")),
+            ],
+            "comments and script text are skipped, voids and `/>` do not nest"
         );
     }
 
@@ -987,14 +1323,14 @@ mod tests {
     fn compound_selectors_need_one_matching_element() {
         let css = "article[data-v-content] p{max-width:68ch}a[data-v-active][target=_blank]>svg{color:currentColor}";
         let ok = [page(
-            "<article data-v-content=\"true\"><a data-v-active=\"false\" target=\"_blank\">x</a></article>",
+            "<article data-v-content=\"true\"><a data-v-active=\"false\" target=\"_blank\">x<svg></svg></a></article>",
         )];
         assert!(missing_elements(css, &ok).is_empty(), "both elements exist");
         let moved = [page(
-            "<main data-v-content=\"true\"><a data-v-active=\"false\">x</a><a target=\"_blank\">y</a></main>",
+            "<main data-v-content=\"true\"><a data-v-active=\"false\">x</a><a target=\"_blank\">y<svg></svg></a></main>",
         )];
         let missing = missing_elements(css, &moved);
-        assert_eq!(missing.len(), 2, "{missing:?}");
+        assert_eq!(missing.len(), 3, "{missing:?}");
         assert!(
             missing
                 .iter()
@@ -1003,6 +1339,26 @@ mod tests {
                     .iter()
                     .any(|m| m.contains("`a[data-v-active][target]`")),
             "the attributes must sit on one element of that name: {missing:?}"
+        );
+        let wrapped = [page(
+            "<article data-v-content=\"true\"><a data-v-active=\"false\" target=\"_blank\">x<span><svg></svg></span></a></article>",
+        )];
+        let missing = missing_elements(css, &wrapped);
+        assert!(
+            missing.len() == 1
+                && missing
+                    .first()
+                    .is_some_and(|m| m.contains("`a[data-v-active][target] > svg`")),
+            "a child wrapped in another element is reported: {missing:?}"
+        );
+        let sidebar = "[data-v-sidebar-item][data-active]{font-weight:500}";
+        let inner = [page(
+            "<a data-v-sidebar-item=\"true\"><span data-active=\"true\">x</span></a>",
+        )];
+        assert_eq!(
+            missing_elements(sidebar, &inner).len(),
+            1,
+            "two attributes without an element name must sit on one element"
         );
         let prefix = [page("<articles data-v-content=\"true\"></articles>")];
         assert_eq!(
