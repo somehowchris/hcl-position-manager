@@ -2,9 +2,10 @@
 //! 1. Builds clean staged stable `rustdoc` (`0` warnings, `0` broken/private intra-doc links) with
 //!    `--html-in-header apps/docs/rustdoc/head.html` and copies it into `dist/public/rustdoc/` +
 //!    generates static `/rustdoc/index.html`.
+//! 0. Asserts the built-site docs theme contract (`contract.rs`) before anything is copied or
+//!    built, so a failure leaves the Vocs output untouched.
 //! 2. Copies `dist/public/assets/md/**/*.md` -> root `dist/public/**/*.md` mirrors (asserting 0
-//!    collisions and 0 literal `[!include` directives in rendered Markdown), then asserts the
-//!    built-site docs theme contract (`contract.rs`).
+//!    collisions and 0 literal `[!include` directives in rendered Markdown).
 //! 3. Emits curated `/llms.txt` (`<= 4,000` tokens asserted), topic shards
 //!    `/llms-{cli,hcl,protocols,crates}.txt` built from Vocs's rendered `assets/md/`,
 //!    `/docs-manifest.json`, and `.nojekyll`.
@@ -67,7 +68,12 @@ pub(super) fn run(workspace_root: &Path, args: &[String]) -> Result<String, Stri
 
     let canonical_prefix = format!("{site_origin}{base_path}");
 
-    // 0. Sync static public assets (`docs/public/{data,schemas,images}`) into `dist/public/`.
+    // 0a. Built-site theme contract: one `_root` stylesheet, no inline styles, no Ask AI, and every
+    //     hook, element, token and slot the theme relies on still rendered by Vocs. It reads only
+    //     the Vocs output, so it runs before this command changes anything.
+    let contract = super::contract::assert_built_site(&dist_public)?;
+
+    // 0b. Sync static public assets (`docs/public/{data,schemas,images}`) into `dist/public/`.
     let static_public = workspace_root.join("apps/docs/docs/public");
     if static_public.is_dir() {
         copy_dir_recursive(&static_public, &dist_public)?;
@@ -82,10 +88,6 @@ pub(super) fn run(workspace_root: &Path, args: &[String]) -> Result<String, Stri
 
     // 2. Mirror assets/md/**/*.md -> root *.md (0 collisions & 0 unexpanded [!include)
     let md_mirrors = mirror_markdown_files(&dist_public)?;
-
-    // 2b. Built-site theme contract: one `_root` stylesheet, no inline styles, no Ask AI, and
-    //     every `data-v-*` hook the theme names still rendered by Vocs.
-    let contract = super::contract::assert_built_site(&dist_public)?;
 
     // 3. Verify llms-full.txt AND every built HTML page have zero unexpanded `[!include` directives
     let llms_full_path = dist_public.join("llms-full.txt");
