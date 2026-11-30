@@ -6,11 +6,12 @@
 //! updating reserves, `sqrtPriceX96`, ticks, liquidity, Curve/Balancer balances, Pendle reserves,
 //! and ERC-4626 caps after EVERY hop so a shared pool is NEVER quoted twice from stale reserves!
 //!
-//! A [`SplitShape`] replays one split route at any input size (exact-output bisection), and
-//! [`enforce_reference_floors`] holds every contributor's enforced floor to its reference-price
-//! floor (design §5.5).
+//! Split inputs are allocated by highest averages ([`quantize_split_amounts_u256`]), so no leg's
+//! input falls when the total rises. A [`SplitShape`] replays one split route at any input size
+//! (exact-output bisection), and [`enforce_reference_floors`] holds every contributor's enforced
+//! floor to its reference-price floor (design §5.5).
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, U256, U512};
 use hpm_domain::{AssetId, AssetKind, Chain};
 use hpm_pool_state::{PoolId, PoolKindTag, PoolSnapshot, TokenId};
 use hpm_protocols::math::{PoolOverlay, quote_pool_swap};
@@ -213,8 +214,13 @@ impl<'a> PoolStateOverlay<'a> {
 
 /// Quantizes non-negative integer split weights into exact `U256` per-split input amounts.
 ///
-/// The quantized amounts sum EXACTLY to `total_amount_in`, assigning any `1..K` wei remainder
-/// deterministically to `best_marginal_idx` (`SPEC-06 §5.4` conservation invariant).
+/// The amounts sum EXACTLY to `total_amount_in` (`SPEC-06 §5.4` conservation invariant). Each
+/// positive weight first gets the floor of its share; the fewer than `K` units left over go by
+/// highest averages (D'Hondt): one at a time to the leg with the largest `weight / (amount + 1)`,
+/// ties to `best_marginal_idx` and then to the lower index. The amounts are therefore the top
+/// `total_amount_in` seats of one fixed order, so no leg's amount falls when the total rises
+/// (house monotonicity, which the exact-output search relies on), a zero weight gets nothing,
+/// and each amount stays within `K − 1` units above its floor share.
 ///
 /// # Errors
 ///
@@ -225,7 +231,21 @@ pub fn quantize_split_amounts_u256(
     weights: &[u64],
     best_marginal_idx: usize,
 ) -> Result<SmallVec<[U256; 8]>, RoutingError> {
-    if weights.is_empty() || total_amount_in.is_zero() {
+    let mut amounts = SmallVec::with_capacity(weights.len());
+    allocate_monotone_into(total_amount_in, weights, best_marginal_idx, &mut amounts)?;
+    Ok(amounts)
+}
+
+/// [`quantize_split_amounts_u256`] into a reused buffer: highest-averages allocation of
+/// `total` over `weights`, ties to `tie_first` and then to the lower index.
+pub(crate) fn allocate_monotone_into(
+    total: U256,
+    weights: &[u64],
+    tie_first: usize,
+    amounts: &mut SmallVec<[U256; 8]>,
+) -> Result<(), RoutingError> {
+    amounts.clear();
+    if weights.is_empty() || total.is_zero() {
         return Err(RoutingError::InvalidRequest(
             "cannot quantize empty split weights or zero input",
         ));
@@ -242,38 +262,103 @@ pub fn quantize_split_amounts_u256(
         ));
     }
 
+    // Floor quotas: exactly the seats whose average is at least `weight_sum / total`.
     let sum_u256 = U256::from(weight_sum);
-    let mut amounts: SmallVec<[U256; 8]> = SmallVec::with_capacity(weights.len());
     let mut allocated = U256::ZERO;
     for &w in weights {
-        let share = if w == 0 {
+        let quota = if w == 0 {
             U256::ZERO
         } else {
-            u256_mul_div_floor(total_amount_in, U256::from(w), sum_u256)?
+            u256_mul_div_floor(total, U256::from(w), sum_u256)?
         };
         allocated = allocated
-            .checked_add(share)
+            .checked_add(quota)
             .ok_or(RoutingError::MathOverflow)?;
-        amounts.push(share);
+        amounts.push(quota);
     }
 
-    let remainder = total_amount_in
+    // Fewer than K units remain; each goes to the best next seat.
+    let mut remainder = total
         .checked_sub(allocated)
         .ok_or(RoutingError::MathOverflow)?;
-    if !remainder.is_zero() {
-        let target_idx = if weights.get(best_marginal_idx).copied().unwrap_or(0) > 0 {
-            best_marginal_idx
-        } else {
-            weights.iter().position(|&w| w > 0).unwrap_or(0)
+    for _ in 0..weights.len() {
+        if remainder.is_zero() {
+            break;
+        }
+        let winner = best_next_seat(weights, amounts, tie_first)?;
+        let slot = amounts.get_mut(winner).ok_or(RoutingError::MathOverflow)?;
+        *slot = slot
+            .checked_add(U256::from(1u64))
+            .ok_or(RoutingError::MathOverflow)?;
+        remainder = remainder
+            .checked_sub(U256::from(1u64))
+            .ok_or(RoutingError::MathOverflow)?;
+    }
+    if remainder.is_zero() {
+        Ok(())
+    } else {
+        Err(RoutingError::MathOverflow)
+    }
+}
+
+/// Index of the positive weight whose next seat has the highest average `w / (seats + 1)`:
+/// cross-multiplied in 512 bits, ties to `tie_first` and then to the lower index.
+fn best_next_seat(
+    weights: &[u64],
+    seats: &[U256],
+    tie_first: usize,
+) -> Result<usize, RoutingError> {
+    let next_divisor = |seats: U256| widen(seats).checked_add(U512::from(1u64));
+    let mut best: Option<(usize, U512, U512)> = None;
+    for (idx, (&w, &held)) in weights.iter().zip(seats).enumerate() {
+        if w == 0 {
+            continue;
+        }
+        let weight = U512::from(w);
+        let divisor = next_divisor(held).ok_or(RoutingError::MathOverflow)?;
+        let wins = match best {
+            None => true,
+            Some((best_idx, best_weight, best_divisor)) => {
+                // w / divisor > best_weight / best_divisor, without division.
+                let mine = weight
+                    .checked_mul(best_divisor)
+                    .ok_or(RoutingError::MathOverflow)?;
+                let theirs = best_weight
+                    .checked_mul(divisor)
+                    .ok_or(RoutingError::MathOverflow)?;
+                mine > theirs
+                    || (mine == theirs && tie_rank(idx, tie_first) < tie_rank(best_idx, tie_first))
+            }
         };
-        if let Some(slot) = amounts.get_mut(target_idx) {
-            *slot = slot
-                .checked_add(remainder)
-                .ok_or(RoutingError::MathOverflow)?;
+        if wins {
+            best = Some((idx, weight, divisor));
         }
     }
+    best.map(|(idx, ..)| idx)
+        .ok_or(RoutingError::InvalidRequest(
+            "split weights must have positive sum",
+        ))
+}
 
-    Ok(amounts)
+/// Tie order of the highest-averages allocation: `tie_first`, then ascending index.
+const fn tie_rank(idx: usize, tie_first: usize) -> (bool, usize) {
+    (idx != tie_first, idx)
+}
+
+/// `value` widened to 512 bits.
+const fn widen(value: U256) -> U512 {
+    let [l0, l1, l2, l3] = *value.as_limbs();
+    U512::from_limbs([l0, l1, l2, l3, 0, 0, 0, 0])
+}
+
+/// The leg that wins allocation ties: the path with the best Stage-1 heuristic score (the last
+/// one on equal scores).
+pub(crate) fn tie_first_index<P: core::borrow::Borrow<CandidatePath>>(paths: &[P]) -> usize {
+    paths
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, p)| p.borrow().heuristic_score)
+        .map_or(0, |(i, _)| i)
 }
 
 /// Replays a complete split route `(paths, split_amounts)` sequentially against a fresh mutable
@@ -346,7 +431,7 @@ pub fn replay_split_sequential(
     })
 }
 
-/// Quantizes `amount_in` over `weights` (remainder to the path with the best heuristic score) and
+/// Quantizes `amount_in` over `weights` (ties to the path with the best heuristic score) and
 /// replays the split sequentially, as Stage 3 evaluates every candidate active set.
 ///
 /// # Errors
@@ -360,12 +445,7 @@ pub fn replay_weighted_split(
     amount_in: U256,
     max_slippage_bps: u16,
 ) -> Result<SplitReplayOutcome, RoutingError> {
-    let best_marginal_idx = paths
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, p)| p.heuristic_score)
-        .map_or(0, |(i, _)| i);
-    let split_amounts = quantize_split_amounts_u256(amount_in, weights, best_marginal_idx)?;
+    let split_amounts = quantize_split_amounts_u256(amount_in, weights, tie_first_index(paths))?;
     replay_split_sequential(snapshot, chain, paths, &split_amounts, max_slippage_bps)
 }
 
@@ -478,4 +558,148 @@ fn token_id_to_asset(
         AssetKind::Erc20(addr)
     };
     Ok(AssetId { chain, kind })
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "test oracles use plain integer operators on bounded values"
+)]
+mod tests {
+    use proptest::collection::vec as prop_vec;
+    use proptest::prelude::{ProptestConfig, proptest};
+
+    use super::*;
+
+    /// Highest-averages seats handed out one unit at a time: the next unit goes to the
+    /// positive weight with the largest `w / (seats + 1)`, ties to `tie_first` and then to the
+    /// lower index.
+    struct SeatByUnit {
+        weights: Vec<u64>,
+        tie_first: usize,
+        seats: Vec<u64>,
+    }
+
+    impl SeatByUnit {
+        fn new(weights: &[u64], tie_first: usize) -> Self {
+            Self {
+                weights: weights.to_vec(),
+                tie_first,
+                seats: vec![0; weights.len()],
+            }
+        }
+
+        fn rank(&self, i: usize) -> (bool, usize) {
+            (i != self.tie_first, i)
+        }
+
+        fn seat_one(&mut self) {
+            let mut best: Option<usize> = None;
+            for (i, &w) in self.weights.iter().enumerate() {
+                if w == 0 {
+                    continue;
+                }
+                let better = best.is_none_or(|b| {
+                    let (wb, sb) = (self.weights.get(b).copied(), self.seats.get(b).copied());
+                    let (wb, sb) = (u128::from(wb.unwrap_or(0)), u128::from(sb.unwrap_or(0)));
+                    let si = u128::from(self.seats.get(i).copied().unwrap_or(0));
+                    let (mine, theirs) = (u128::from(w) * (sb + 1), wb * (si + 1));
+                    mine > theirs || (mine == theirs && self.rank(i) < self.rank(b))
+                });
+                if better {
+                    best = Some(i);
+                }
+            }
+            if let Some(seat) = best.and_then(|b| self.seats.get_mut(b)) {
+                *seat += 1;
+            }
+        }
+
+        fn amounts(&self) -> Vec<U256> {
+            self.seats.iter().map(|&s| U256::from(s)).collect()
+        }
+    }
+
+    fn quantized(x: U256, weights: &[u64], tie_first: usize) -> Vec<U256> {
+        quantize_split_amounts_u256(x, weights, tie_first)
+            .expect("positive weights and input")
+            .to_vec()
+    }
+
+    #[test]
+    fn split_allocation_p2_1_never_shrinks_a_leg_when_the_input_grows() {
+        // GPT review P2-1: equal weights, remainder to leg 0. Flooring and handing the whole
+        // remainder to one leg gave [2, 0, 0] at 2 and [1, 1, 1] at 3.
+        let weights = [1u64, 1, 1];
+        let at_two = quantized(U256::from(2u64), &weights, 0);
+        let at_three = quantized(U256::from(3u64), &weights, 0);
+        assert!(
+            at_two.iter().zip(&at_three).all(|(a, b)| a <= b),
+            "{at_two:?} -> {at_three:?}"
+        );
+        assert_eq!(
+            at_two,
+            [U256::from(1u64), U256::from(1u64), U256::ZERO],
+            "tie to the first leg, then the lower index"
+        );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 96, failure_persistence: None, ..ProptestConfig::default() })]
+
+        #[test]
+        fn prop_split_allocation_equals_seat_by_seat_highest_averages(
+            weights in prop_vec(0u64..=50, 1..=6),
+            tie_seed in 0usize..6,
+        ) {
+            prop_assume_positive(&weights)?;
+            let tie_first = tie_seed % weights.len();
+            let mut reference = SeatByUnit::new(&weights, tie_first);
+            for x in 1..=2_000u64 {
+                reference.seat_one();
+                let got = quantized(U256::from(x), &weights, tie_first);
+                assert_eq!(got, reference.amounts(), "x={x} weights={weights:?} tie={tie_first}");
+            }
+        }
+
+        #[test]
+        fn prop_split_allocation_is_house_monotone_and_within_quota(
+            x in 1u128..u128::MAX,
+            step in 1u64..u64::MAX,
+            weights in prop_vec(proptest::sample::select(vec![0u64, 1, 2, 7, 1_000_000_000, u64::MAX - 1, u64::MAX]), 1..=8),
+            tie_seed in 0usize..8,
+        ) {
+            prop_assume_positive(&weights)?;
+            let tie_first = tie_seed % weights.len();
+            let x = U256::from(x);
+            let base = quantized(x, &weights, tie_first);
+            assert_eq!(base.iter().fold(U256::ZERO, |acc, &a| acc + a), x, "conservation");
+            let sum: u128 = weights.iter().map(|&w| u128::from(w)).sum();
+            let positive = weights.iter().filter(|&&w| w > 0).count();
+            for (&w, &a) in weights.iter().zip(&base) {
+                let quota = x * U256::from(w) / U256::from(sum);
+                assert!(quota <= a, "lower quota: {quota} <= {a}");
+                assert!(a <= quota + U256::from(positive - 1), "upper bound: {a} <= {quota} + K - 1");
+                assert!(w > 0 || a.is_zero(), "a zero weight gets nothing");
+            }
+            for grown in [x + U256::from(1u64), x + U256::from(step)] {
+                let more = quantized(grown, &weights, tie_first);
+                assert!(
+                    base.iter().zip(&more).all(|(a, b)| a <= b),
+                    "{base:?} -> {more:?} at {grown}"
+                );
+            }
+        }
+    }
+
+    /// Skips weight vectors without a positive weight.
+    fn prop_assume_positive(weights: &[u64]) -> Result<(), proptest::test_runner::TestCaseError> {
+        if weights.iter().any(|&w| w > 0) {
+            Ok(())
+        } else {
+            Err(proptest::test_runner::TestCaseError::reject(
+                "no positive weight",
+            ))
+        }
+    }
 }
