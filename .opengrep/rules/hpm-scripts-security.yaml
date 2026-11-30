@@ -140,14 +140,19 @@ rules:
     languages: [generic]
     severity: ERROR
     message: >-
-      ADR-003 C8 violation: a script names the method of every `cast rpc` call, every JSON-RPC
-      "method" and every web3 make_request as one plain literal word (`cast rpc evm_mine`,
-      "method":"eth_chainId", make_request("eth_chainId", ...)), so the closed allowlist can read
-      it. Refused: a `cast rpc` (or `<any binary> rpc`) whose first argument after its options is
-      not a plain method word (a variable, an expansion, a quoted or escaped piece), a "method"
-      taken from a shell or jq variable or assembled, a request body read from a file
-      (curl -d @file), and a make_request with a computed method, however the command is
-      continued across lines.
+      ADR-003 C8 violation: a script names the method of every JSON-RPC request as one plain
+      literal word (`cast rpc evm_mine`, "method":"eth_chainId", make_request("eth_chainId",
+      ...)), so the closed allowlist can read it. Refused: a `cast rpc` (or `<any binary> rpc`)
+      whose first argument after its options is not a plain method word (a variable, an
+      expansion, a quoted or escaped piece); a "method" (or jq's method:$m) taken from a
+      variable or assembled, inside a JSON-RPC object (one that holds a "jsonrpc" key) or in a
+      command sent to a node URL; a request body read from a file or stdin (curl -d @file,
+      --data-binary @-, wget --post-file) in a command sent to a node URL; and a make_request
+      with a computed method, however the command is continued across lines. A node URL is a
+      loopback address (127.0.0.1, localhost, [::1], 0.0.0.0) or a variable the scripts use for
+      one: $L, or any name holding RPC, NODE, ANVIL or FORK ($BASE_RPC_URL, ${FORK_URL}). An
+      HTTP request elsewhere ("method":"GET" in a webhook body, an upload of metadata.json) is
+      not JSON-RPC.
     metadata:
       category: security
       hpm_spec: "ADR-003 C8"
@@ -157,12 +162,21 @@ rules:
           # plain method word, bare or wrapped whole in one pair of quotes. The option list is
           # possessive, so the method is never re-read as an option value.
           - pattern-regex: '(?<![^\s;&|(`])[^\s;&|()`#]+(?:[ \t]|\\\n)++rpc(?:[ \t]|\\\n)++(?:(?:--(?:raw|flashbots|insecure|accept-invalid-certs|no-proxy|curl|json|quiet|help)|-[hqj])(?=[ \t]|\\\n)(?:[ \t]|\\\n)++|--?[A-Za-z][\w-]*+(?:=[^\s;&|()]*+|(?:[ \t]|\\\n)++[^\s;&|()]++)(?:[ \t]|\\\n)++)*+(?!(?:[a-z][a-z0-9]*_[A-Za-z0-9_]+|"[a-z][a-z0-9]*_[A-Za-z0-9_]+"|''[a-z][a-z0-9]*_[A-Za-z0-9_]+'')(?:[ \t;&|)]|\\\n|$))(?:\\\n|[^\n;&|)])*'
-          # A JSON-RPC "method" (also with escaped quotes) whose value is not one plain word.
-          - pattern-regex: '(?:"method\\?"|''method'')\s*+:\s*+(?!(?:\\?"|'')[a-z][a-z0-9]*_[A-Za-z0-9_]+(?:\\?"|''))[^\n]*'
-          # jq: {method: $m}.
-          - pattern-regex: '\bmethod\s*:\s*\$[^\n]*'
-          # A request body read from a file or stdin.
-          - pattern-regex: '(?<![\w-])(?:-d|--data(?:-binary|-raw|-ascii|-urlencode)?|--json)(?:[ \t]+|=)[''"]?@[^\n]*'
+          # A "method" (also with escaped quotes) whose value is not one plain word, or jq's
+          # {method: $m}, inside a JSON-RPC object (balanced braces, three levels deep, holding a
+          # "jsonrpc" key) or in a logical command line that names a node URL.
+          - patterns:
+              - pattern-either:
+                  - pattern-regex: '(?:"method\\?"|''method'')\s*+:\s*+(?!(?:\\?"|'')[a-z][a-z0-9]*_[A-Za-z0-9_]+(?:\\?"|''))'
+                  - pattern-regex: '\bmethod\s*:\s*\$'
+              - pattern-either:
+                  - pattern-regex: '\{(?=(?:[^{}]|\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\})*?jsonrpc)(?:[^{}]|\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\})*\}'
+                  - pattern-regex: '^(?<!\\\n)(?=(?:[^\n]*\\\n)*[^\n]*(?:\$\{?(?:L|[A-Za-z0-9_]*(?i:rpc|node|anvil|fork)[A-Za-z0-9_]*)\b|(?<![\w.-])(?i:https?://)?(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost|\[::1\]|0\.0\.0\.0)(?![\w.-])))(?:[^\n]*\\\n)*[^\n]*'
+          # A request body read from a file or stdin, in a logical command line that names a node
+          # URL.
+          - patterns:
+              - pattern-regex: '(?<![\w-])(?:(?:-d|--data(?:-binary|-raw|-ascii|-urlencode)?|--json)(?:[ \t]+|=)[''"]?@|--(?:post|body)-file(?:[ \t]+|=))'
+              - pattern-regex: '^(?<!\\\n)(?=(?:[^\n]*\\\n)*[^\n]*(?:\$\{?(?:L|[A-Za-z0-9_]*(?i:rpc|node|anvil|fork)[A-Za-z0-9_]*)\b|(?<![\w.-])(?i:https?://)?(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost|\[::1\]|0\.0\.0\.0)(?![\w.-])))(?:[^\n]*\\\n)*[^\n]*'
           # web3.py: the method of make_request is a literal.
           - pattern-regex: '\bmake_request\s*+\(\s*+(?!["''][a-z][a-z0-9]*_[A-Za-z0-9_]+["'']\s*,)[^\n]*'
       - pattern-not-regex: '^[ \t]*#[^"''\n]*$'
