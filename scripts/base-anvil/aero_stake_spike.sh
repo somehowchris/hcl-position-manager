@@ -187,6 +187,15 @@ step "10. extend the term"
 # The gate: until a week has passed, no candidate term moves the end of the stake (the same week
 # boundary, StakingPeriodNotInFuture, or past the longest allowed period, StakingPeriodTooLong).
 TERM_CLOSED="$("$CAST" sig 'StakingPeriodNotInFuture()')\|$("$CAST" sig 'StakingPeriodTooLong()')"
+# The fork starts at the live head, so the 47-hour cooldown advance in step 6 can cross a week
+# boundary and open the gate already. Close it from the actual state: if a candidate extends the
+# stake now, take it first, so the assertion below always tests a closed gate.
+if W_OPEN=$(for w in 209 208; do "$CAST" call $ESCROW 'increaseStakingPeriod(uint256,uint48)' $ID $w --from $ME --rpc-url $L >/dev/null 2>&1 && { echo $w; break; }; done) && [ -n "$W_OPEN" ]; then
+  send $PK "increaseStakingPeriod (week already open)" $ESCROW 'increaseStakingPeriod(uint256,uint48)' $ID $W_OPEN
+  read -r _ END _ <<<"$(many $ESCROW 'staked(uint256)((uint128,uint48,bool))' $ID)"
+  echo "   note the cooldown advance crossed a week boundary; extended to $END first, which closes the gate"
+fi
+SNAP_END=$(many $LEAF 'tokenSnapshot(uint256)(uint128,uint48,bool)' $ID | awk '{print $2}')
 for w in 209 208; do reverts_with "$TERM_CLOSED" $ESCROW 'increaseStakingPeriod(uint256,uint48)' $ID $w; done
 echo "   ok   before the term week, no term extends the stake (StakingPeriodNotInFuture or StakingPeriodTooLong)"
 warp "term-extension week" 604800
@@ -194,7 +203,7 @@ WEEKS=$(max_weeks $ESCROW 'increaseStakingPeriod(uint256,uint48)' $ID)
 send $PK "increaseStakingPeriod" $ESCROW 'increaseStakingPeriod(uint256,uint48)' $ID $WEEKS
 NEW_END=$(many $ESCROW 'staked(uint256)((uint128,uint48,bool))' $ID | awk '{print $2}')
 same "$(calc "$NEW_END > $END")" True "the stake ends later ($END -> $NEW_END)"
-same "$(many $LEAF 'tokenSnapshot(uint256)(uint128,uint48,bool)' $ID | awk '{print $2}')" "$END" "Base still weighs the gauges with the old end"
+same "$(many $LEAF 'tokenSnapshot(uint256)(uint128,uint48,bool)' $ID | awk '{print $2}')" "$SNAP_END" "Base still weighs the gauges with the end it last saw"
 send $PK "allocate (same amounts)" $VOTER "$ALLOCATE" $ID "[]" "[($CHAIN,0,0,$GAUGES)]" $ME
 same "$(many $LEAF 'tokenSnapshot(uint256)(uint128,uint48,bool)' $ID | awk '{print $2}')" "$NEW_END" "the next allocation carries the new end to the gauges"
 
