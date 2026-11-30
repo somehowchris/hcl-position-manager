@@ -133,7 +133,7 @@ Lowering SHALL assign every mandatory bound of a step exactly one permitted mode
 | Artefact | Commits to | Excludes |
 |---|---|---|
 | **Intent id** | what the plan does: desired-state digest, provider module hashes, account stack (with the Safe pin and every account's code), chains, every intent with its amounts, status, flows, step bounds and their modes, reversibility, full recipient addresses, bucket inputs (earmarks or projected proceeds), state-only operations, per-asset spend ceilings | block hash and number, gas, fees, calldata, route splits |
-| **Executable id** (one per EOA transaction or SafeTx) | exact bytes, sender and nonce (or SafeTx fields and `safeTxHash`), plan block number and hash, deadline, step bounds with modes, sealed code pins, guard commitment | fee fields and gas limit (*owner confirmation pending*, design DD-05) |
+| **Executable id** (one per EOA transaction or SafeTx) | exact bytes, sender and nonce (or SafeTx fields and `safeTxHash`), plan block number and hash, deadline, step bounds with modes, sealed code pins, guard commitment | fee fields and gas limit (*owner-confirmed 2026-11-30*, design DD-05) |
 | **Plan approval** | `H("hpm.dev/v2/approval", intent id, executable ids in order, fee ceilings per chain, gas ceilings in order, cancel fee ceilings per chain, expires_at)`; the digest is also the run's id | — |
 
 ### 3.2 Validity (*verbatim*, design §7.2)
@@ -145,7 +145,7 @@ Lowering SHALL assign every mandatory bound of a step exactly one permitted mode
 For executable `k` of an approved run:
 1. The artefact matches the strategy file and its ids and approval digest recompute (DD-36); `k` is the run's `next_step`.
 2. Executables `0..k` are confirmed in the journal, canonical, and at least `proceed_confirmations` deep (`E8103`).
-3. Pin a fresh gate block `G` (`ObservationTip` default) with `G.number ≥` the plan block and the last receipt block; `evaluate_gate_freshness(plan_block, G, G.timestamp, now, max_gate_age = 120 s)` must be `Fresh`.
+3. Pin a fresh gate block `G` (`ObservationTip` default) with `G.number ≥` the plan block and the last receipt block; `evaluate_gate_freshness(plan_block, G, G.timestamp, now, max_gate_age = 120 s)` must be `Fresh` (the bound is two-sided: `G.timestamp` more than 120 s before or after `now` is `Stale`, §5.6).
 4. Re-observe the resources, balances, allowances, NFT custody and account code (holder, submitter, Safe owners) that `k` touches at `G`; re-evaluate its preconditions and gate. A failure aborts the run with the reason (`E8102`, or `E7107` for a new delegation); the user re-plans.
 5. `simulate_suffix(from_step = k)` at `G` with the exact unsigned bytes: every `StepBound` holds against measured deltas, the mandate holds at this prefix (INV-DS-07), gas used ≤ the approved gas ceiling.
 6. Sign (EOA keystore, or import external signature / Safe signatures); `simulate_signed` on the exact signed bytes from the real submitter produces the `GateCertificate`; fees and gas limit must be within ceilings (`E8104`).
@@ -153,7 +153,7 @@ For executable `k` of an approved run:
 
 A change to the bytes or the intent always needs a fresh plan and approval. A stuck transaction may be re-priced (same bytes and nonce, fee within the ceiling) without one.
 
-*Clarification (not part of the verbatim design text; it follows from steps 3 to 6 above and Kernel C's `evaluate_gate_freshness`):* **How a certificate bound to block B gates at block G.** The approval commits the executable's exact bytes and the plan block `B`; it never commits a later block. A gate certificate is a separate artefact made at a fresh gate block `G` with `G ≥ B` and `G ≥` the previous receipt's block. It is valid evidence for signing executable `k` only if (a) it simulates exactly the approved bytes (unsigned at step 5, then the signed envelope from the real submitter at step 6), (b) every `StepBound` approved for `k` holds against the deltas measured at `G`, (c) the mandate holds at the prefix ending in `k`, (d) `G` is fresh (at most 120 s old by `evaluate_gate_freshness`), and (e) the approval has not expired at `G`. A gate never widens what was approved: a bound that would only hold with different bytes or a different intent fails the gate, and the user must plan and approve again.
+*Clarification (not part of the verbatim design text; it follows from steps 3 to 6 above and Kernel C's `evaluate_gate_freshness`):* **How a certificate bound to block B gates at block G.** The approval commits the executable's exact bytes and the plan block `B`; it never commits a later block. A gate certificate is a separate artefact made at a fresh gate block `G` with `G ≥ B` and `G ≥` the previous receipt's block. It is valid evidence for signing executable `k` only if (a) it simulates exactly the approved bytes (unsigned at step 5, then the signed envelope from the real submitter at step 6), (b) every `StepBound` approved for `k` holds against the deltas measured at `G`, (c) the mandate holds at the prefix ending in `k`, (d) `G` is fresh (its timestamp within 120 s of `now` on either side, by `evaluate_gate_freshness`; a gate block from the future fails closed like an old one), and (e) the approval has not expired at `G`. A gate never widens what was approved: a bound that would only hold with different bytes or a different intent fails the gate, and the user must plan and approve again.
 
 ### 3.4 Holder Specifics (*verbatim*, design §7.4)
 
@@ -213,7 +213,7 @@ The chain stays the source of truth. `hpm-runtime` keeps only what the chain can
 | `earmarks` | `chain_id ‖ tx_hash ‖ log_index ‖ leg ‖ part` | receipt-backed proceeds per origin and distribution leg, owned by a policy name, with reservations (by run id) and spends | harvested rewards survive between rounds and policy edits |
 | `runs` | approval digest (`RunId`) | the approved artefact and the next step | `hpm apply` resumes after a crash; two plans of one intent never share a run |
 
-The plan text named three tables; `meta` and `runs` are added (*owner confirmation pending*, design DD-13). Earmarks obey `received = remaining + reserved + Σ spent` on every write (kernel-checked).
+The plan text named three tables; `meta` and `runs` are added (*owner-confirmed 2026-11-30*, design DD-13). Earmarks obey `received = remaining + reserved + Σ spent` on every write (kernel-checked).
 
 ### 4.2 Write Order Across Files (*verbatim*, design §8.1)
 

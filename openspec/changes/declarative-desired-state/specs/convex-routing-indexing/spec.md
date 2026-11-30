@@ -19,11 +19,15 @@ Desired-state routing SHALL bound the solver by iteration counts, not wall-clock
 - **THEN** both return identical legs, amounts and minimums
 
 ### Requirement: Routes are solved at the observation block
-The router SHALL solve desired-state requests on a pool snapshot whose block hash equals the observation block of that chain, and its result SHALL carry that hash; a mismatch MUST fail with `E6100` (INV-DS-03).
+The router SHALL solve desired-state requests on a pool snapshot whose block hash equals the observation block of that chain, and its result SHALL carry that hash (INV-DS-03). The runtime's snapshot step SHALL advance a stored snapshot to the observation block and MUST fail with `E6100` if the hashes still differ; a request that reaches the router with a pin other than its snapshot's MUST be refused as an invalid request (`E3020`).
 
 #### Scenario: Stored snapshot is older
 - **WHEN** the stored pool snapshot is 30 blocks behind the observation block
-- **THEN** it is advanced to the observation block before routing, and routing fails with `E6100` if the hashes still differ
+- **THEN** the runtime advances it to the observation block before routing, and planning fails with `E6100` if the hashes still differ
+
+#### Scenario: Request pinned to another block
+- **WHEN** a routing request names a block hash that differs from its snapshot's
+- **THEN** the router refuses it as an invalid request (`E3020`) and routes nothing
 
 ### Requirement: Only eligible venue pools are used
 The router SHALL consider only pools that every applicable venue's eligibility read accepts at the pinned block, such as pools registered with the aero.xyz factory registry for the Metarouter.

@@ -200,7 +200,7 @@ Introducing binary pool activation $z_i \in \{0, 1\}$ with linking constraint $0
 2. Rank finalists strictly by **REVM-observed net-of-gas recipient value** in `base_currency`:
    $$\text{NetValue}_{\text{base}} = V_{\text{base}}(\Delta \text{recipient}_{\text{out}}) - V_{\text{base}}(\Delta \text{sender}_{\text{in}}) - V_{\text{base}}(\text{L2\_gas} \cdot p_{\text{gas}} + \text{L1\_DA\_fee} + \text{operator\_fee})$$
    This automatically captures fee-on-transfer tokens, rebasing share rounding, warm vs cold SLOAD sharing, approval costs, and UniV4 hook deltas!
-3. **Optional 1inch CLI Candidate (`SwapRouter::ExternalOneInchV6`)** — *schema 1.x and tooling only.* `hpm plan` and `hpm apply` never call an external quote or simulation API for schema-2.0.0 plans; `--compare-1inch`, `--one-inch-url` and `--one-inch-api-key-file` are removed with the `--swap-*` flags in DS-3 (design DD-15, *owner confirmation pending*), while `benches/router_vs_1inch.rs` and `hpm-sim`'s offline external-quote verifier stay as tooling:
+3. **Optional 1inch CLI Candidate (`SwapRouter::ExternalOneInchV6`)** — *schema 1.x and tooling only.* `hpm plan` and `hpm apply` never call an external quote or simulation API for schema-2.0.0 plans; `--compare-1inch`, `--one-inch-url` and `--one-inch-api-key-file` are removed with the `--swap-*` flags in DS-3 (design DD-15, *owner-confirmed 2026-11-30*), while `benches/router_vs_1inch.rs` and `hpm-sim`'s offline external-quote verifier stay as tooling:
    - Disabled by default (`E4021` if invoked without opt-in); enabled ONLY via explicit CLI opt-in (`--allow-external-quote 1inch`, requiring `ONEINCH_API_KEY` env var — never bundled).
    - Validated against strict router allowlist (`AggregationRouterV6`), verified spender, exact recipient pin, and `minReturnAmount` check, then simulated in local REVM on the **exact same pinned snapshot block**.
    - Selected ONLY if REVM simulation succeeds cleanly, passes all scam/drain invariants (`E5010`), and beats the best local convex finalist net of gas & approval costs! If no feasible route exists across indexed pools, `hpm-routing` returns `E6010` (`ConvexRouterInfeasible`).
@@ -218,13 +218,13 @@ The flow passes send the router only residual deficits (`RouteQuery`s of kind `S
 7. **Legs return as swap intents.** Each routed leg becomes a swap intent with exact-sum approvals to the venue's spender. All swaps of one venue in one round form one group whose balance-check floor per output asset is the holder's observed balance minus earlier spends in the round plus the leg minimums.
 
 #### Requirement: `ROUTE-001` Routes Are Solved at the Observation Block (`INV-DS-03`)
-The router SHALL solve desired-state requests on a pool snapshot whose block hash equals the observation block of that chain, with flow-only netting and an iteration-bounded budget, and its result SHALL carry that hash; a mismatch MUST fail with `E6100`.
+The router SHALL solve desired-state requests on a pool snapshot whose block hash equals the observation block of that chain, with flow-only netting and an iteration-bounded budget, and its result SHALL carry that hash. The runtime's `snapshot_at` advances a stored snapshot to the observation block and MUST fail with `E6100` if the hashes still differ; a request whose pin differs from its snapshot's is refused by the router as `InvalidRequest` (`E3020`).
 
 ##### Scenario: Stored snapshot is older than the observation block
 - **GIVEN** a stored pool snapshot 30 blocks behind the plan's observation block on Base
 - **WHEN** `hpm plan` routes a residual deficit
-- **THEN** the snapshot is advanced to the observation block before routing
-- **AND** routing fails with `E6100` if the hashes still differ.
+- **THEN** `snapshot_at` advances the snapshot to the observation block before routing
+- **AND** planning fails with `E6100` if the hashes still differ.
 
 #### Requirement: `ROUTE-002` Fail-Closed Hydration and Unroutable Carry-Over
 Desired-state hydration SHALL leave out any pool whose fee, curve kind, tick spacing or fee cap cannot be read; a trade without an eligible path or whose floor fails the price-deviation check SHALL be returned as unroutable with its reason and its bucket SHALL carry over.

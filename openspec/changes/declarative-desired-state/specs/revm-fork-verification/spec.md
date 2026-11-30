@@ -134,11 +134,18 @@ Fork proofs and scripts MUST NOT impersonate accounts or rewrite state: `vm.pran
 - **THEN** the static analysis gate fails
 
 ### Requirement: Node methods are a closed allowlist
-In fork-proof code and `scripts/**/*.sh`, every `anvil_*`, `hardhat_*` and `evm_*` method and every `vm.*` cheatcode MUST be forbidden except `evm_increaseTime` and `evm_mine` under the clock rules (ADR-003 C8). Static analysis SHALL match by method prefix, because the pinned base-anvil also accepts `hardhat_*` aliases of the state cheats, `evm_snapshot`/`evm_revert`, `anvil_reset`, `anvil_loadState` and `anvil_setBlockTimestampInterval`.
+In fork-proof code and `scripts/**/*.sh` and `scripts/**/*.py`, every `anvil_*`, `hardhat_*`, `tenderly_*` and `evm_*` method and every `vm.*` cheatcode MUST be forbidden except `evm_increaseTime` and `evm_mine` under the clock rules (ADR-003 C8). Static analysis SHALL match by method prefix, because the pinned base-anvil also accepts `hardhat_*` and `tenderly_*` aliases of the state cheats and methods that rewind the clock.
 
 #### Scenario: Unlisted alias in a fork proof
-- **WHEN** a fork-proof file sends `hardhat_setBalance` or `evm_revert`
+- **WHEN** a fork-proof file sends `hardhat_setBalance`, `tenderly_setBalance` or `evm_revert`
 - **THEN** the static analysis gate fails, because the list is closed by prefix
+
+### Requirement: Unsigned sends are forbidden everywhere
+`eth_sendUnsignedTransaction`, which sends a transaction from any account without a signature, MUST be forbidden in every crate, binary, test and script (ADR-003 C8).
+
+#### Scenario: Unsigned send outside fork-proof code
+- **WHEN** a production crate sends `eth_sendUnsignedTransaction`
+- **THEN** the static analysis gate fails, because an unsigned send from any account is impersonation
 
 ### Requirement: Fresh keys funded by signed transactions
 Every holder, owner, submitter, trader and recipient in a desired-state fork proof SHALL be a fresh key from an encrypted keystore, funded only by signed transfers and swaps whose received amount is at least the leg's minimum output. Anvil's genesis account #0 SHALL be the only funding source and MUST be refused in every other role; the other default accounts, which carry EIP-7702 delegations on Base and include base-anvil's activation admin, MUST NOT be used.
@@ -214,7 +221,7 @@ Each phase SHALL exit on its live Base fork proofs, run with real signed transac
 
 #### Scenario: DS-4b, staked-AERO facts and B20 parity
 - **WHEN** `ds4b_aero_stake_facts` and `b20_sim_parity` run
-- **THEN** the spike's 26 checks pass on fresh keys, the Metarouter V2 command, WETH fees paid as native ETH, the maximum term, TWAP availability on every example-04 pool and Makina deposits after a clock advance are settled, and B20 transfers, a Metarouter swap and a Makina deposit match between `hpm-sim` and `base-anvil` by re-execution in status, `gasUsed`, token deltas and projected proceeds
+- **THEN** the spike's checks (27 since the term-gate check was added) pass on fresh keys, the Metarouter V2 command, WETH fees paid as native ETH, the maximum term, TWAP availability on every example-04 pool and Makina deposits after a clock advance are settled, and B20 transfers, a Metarouter swap and a Makina deposit match between `hpm-sim` and `base-anvil` by re-execution in status, `gasUsed`, token deltas and projected proceeds
 
 ## MODIFIED Requirements
 
