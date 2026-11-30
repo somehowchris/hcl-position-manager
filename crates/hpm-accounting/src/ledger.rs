@@ -1,13 +1,18 @@
 //! Cash-Flow & Cost-Basis Lot Ledger supporting `Fifo`, `WeightedAverage`, and `SpecificId`
 //! (`SPEC-04 §2.1`, `§4.3`).
 //!
+//! Four operations write the ledger, each atomic: acquisitions, disposals, distributions to
+//! external recipients, and internal transfers between positions. Every journal entry carries the
+//! [`LedgerOperation`] that wrote it (a transfer writes one entry for the source and one for the
+//! destination), so readers never parse memo text.
+//!
 //! Because a single point-in-time onchain position snapshot CANNOT recover original principal or
 //! cost basis (GPT-6.2-sol §3), principal and realized `PnL` are derived deterministically from
 //! this append-only ledger using checked 256-bit arithmetic (`#![deny(clippy::arithmetic_side_effects)]`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use alloy_primitives::U256;
+use alloy_primitives::{Address, U256};
 use hpm_domain::{AssetId, CostBasisMethod, PositionId};
 use hpm_kernel::{KernelMathError, Rounding};
 use serde::{Deserialize, Serialize};
@@ -37,14 +42,42 @@ pub enum CashFlowKind {
     FeeOrGasPayment,
     /// Lending borrow interest payment (`CF = 0`).
     BorrowInterestPayment,
+    /// Payout of held assets to an external recipient (`-CF` at the value paid out); booked only
+    /// by [`LotLedger::record_distribution`], which carries the recipient.
+    Distribution,
 }
 
 impl CashFlowKind {
     /// Returns `true` iff this event is an external capital flow entering/leaving portfolio scope.
     #[must_use]
     pub const fn is_external_cashflow(self) -> bool {
-        matches!(self, Self::ExternalDeposit | Self::ExternalWithdrawal)
+        matches!(
+            self,
+            Self::ExternalDeposit | Self::ExternalWithdrawal | Self::Distribution
+        )
     }
+}
+
+/// Ledger operation that wrote a journal entry, so readers never parse memo text.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set of lot-ledger write operations"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LedgerOperation {
+    /// A lot entered inventory ([`LotLedger::record_acquisition`]).
+    Acquisition,
+    /// Lots were relieved against proceeds ([`LotLedger::record_disposal`]).
+    Disposal,
+    /// Lots were relieved and paid out to an external recipient
+    /// ([`LotLedger::record_distribution`]).
+    Distribution,
+    /// Lots and their basis left the source position of an internal transfer
+    /// ([`LotLedger::record_internal_transfer`]).
+    TransferOut,
+    /// The basis of an internal transfer entered the destination position as a new lot.
+    TransferIn,
 }
 
 /// Recorded cash-flow journal entry.
@@ -56,9 +89,15 @@ pub struct CashFlowEvent {
     pub position_id: Option<PositionId>,
     /// Cash-flow classification.
     pub kind: CashFlowKind,
-    /// Signed base-currency cash-flow amount (`+` deposit, `-` withdrawal, `0` internal).
+    /// Ledger operation that wrote this entry.
+    pub operation: LedgerOperation,
+    /// Signed base-currency cash-flow amount (`+` deposit, `-` withdrawal or distribution, `0`
+    /// internal).
     pub external_cashflow_base_raw: String,
-    /// Event memo.
+    /// External party of the flow: the recipient of a [`CashFlowKind::Distribution`]; `None` when
+    /// the entry has no typed counterparty.
+    pub counterparty: Option<Address>,
+    /// Human-readable memo; never parsed (use [`Self::operation`] and [`Self::kind`]).
     pub memo: String,
 }
 
@@ -143,13 +182,74 @@ pub struct AcquisitionRequest {
     pub cash_flow_kind: CashFlowKind,
 }
 
+/// Input parameters for recording a payout in [`LotLedger::record_distribution`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DistributionRequest {
+    /// Unique id of this payout (for example `txhash:logIndex`); a replay is refused.
+    pub distribution_id: String,
+    /// Logical position whose lots are paid out.
+    pub position_id: PositionId,
+    /// Distributed asset identifier.
+    pub asset: AssetId,
+    /// Block Unix timestamp in seconds.
+    pub timestamp_unix_secs: u64,
+    /// Distributed quantity in smallest asset units.
+    pub quantity: U256,
+    /// Value of the distributed quantity when paid out, in smallest units of `base_currency`.
+    pub value_base: U256,
+    /// External recipient of the payout.
+    pub recipient: Address,
+    /// Explicit lot ID when using [`CostBasisMethod::SpecificId`].
+    pub specific_lot_id: Option<String>,
+}
+
+/// Input parameters for moving lots between positions in [`LotLedger::record_internal_transfer`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferRequest {
+    /// Unique id of this transfer (for example `txhash:logIndex`); it becomes the lot id in the
+    /// destination position, and a replay is refused.
+    pub transfer_id: String,
+    /// Source position whose lots are relieved.
+    pub from_position_id: PositionId,
+    /// Destination position that receives the relieved basis as one new lot.
+    pub to_position_id: PositionId,
+    /// Transferred asset identifier.
+    pub asset: AssetId,
+    /// Block Unix timestamp in seconds.
+    pub timestamp_unix_secs: u64,
+    /// Transferred quantity in smallest asset units.
+    pub quantity: U256,
+    /// Explicit source lot ID when using [`CostBasisMethod::SpecificId`].
+    pub specific_lot_id: Option<String>,
+}
+
+/// Result of moving lots between positions with [`LotLedger::record_internal_transfer`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferResult {
+    /// Cost basis moved from the source to the destination position; no `PnL` is realised.
+    pub moved_cost_base: U256,
+    /// Per-lot relief breakdown in the source position.
+    pub consumed_lots: Vec<ConsumedLot>,
+}
+
+/// Dedup key of a lot: `(position, asset, lot id)`.
+type LotKey = (PositionId, AssetId, String);
+
+/// Lot relief computed on a copy of one `(position, asset)` queue; nothing is committed yet.
+struct StagedRelief {
+    queue: VecDeque<TaxLot>,
+    relieved_cost: U256,
+    consumed_lots: Vec<ConsumedLot>,
+}
+
 /// Deterministic Cash-Flow & Cost-Basis Lot Ledger (`SPEC-04 §4.3`).
 #[derive(Clone, Debug)]
 pub struct LotLedger {
     base_currency: AssetId,
     method: CostBasisMethod,
     lots: BTreeMap<(PositionId, AssetId), VecDeque<TaxLot>>,
-    seen_lot_ids: BTreeSet<(PositionId, AssetId, String)>,
+    seen_lot_ids: BTreeSet<LotKey>,
+    seen_entry_ids: BTreeSet<String>,
     journal: Vec<CashFlowEvent>,
     cumulative_realized_pnl: SignedU256,
     cumulative_external_cashflow: SignedU256,
@@ -165,6 +265,7 @@ impl LotLedger {
             method,
             lots: BTreeMap::new(),
             seen_lot_ids: BTreeSet::new(),
+            seen_entry_ids: BTreeSet::new(),
             journal: Vec::new(),
             cumulative_realized_pnl: SignedU256::ZERO,
             cumulative_external_cashflow: SignedU256::ZERO,
@@ -192,21 +293,26 @@ impl LotLedger {
     ///
     /// # Errors
     ///
-    /// Returns [`AccountingError::InvalidInput`] if `quantity == 0` or `lot_id` is empty, or
-    /// [`AccountingError::Math`] on 256-bit overflow.
+    /// Returns [`AccountingError::InvalidInput`] if `quantity == 0`, `lot_id` is empty or already
+    /// used for `(position_id, asset)`, [`AccountingError::UnsupportedCashFlowKind`] for
+    /// [`CashFlowKind::Distribution`], or [`AccountingError::Math`] on 256-bit overflow.
     pub fn record_acquisition(&mut self, req: AcquisitionRequest) -> Result<(), AccountingError> {
+        ensure_kind_allowed(LedgerOperation::Acquisition, req.cash_flow_kind)?;
         if req.lot_id.is_empty() || req.quantity.is_zero() {
             return Err(AccountingError::InvalidInput(
                 "lot acquisition requires non-empty lot_id and positive quantity".to_owned(),
             ));
         }
-        let lot_dedup_key = (req.position_id.clone(), req.asset, req.lot_id.clone());
-        if self.seen_lot_ids.contains(&lot_dedup_key) {
-            return Err(AccountingError::InvalidInput(format!(
-                "duplicate lot_id `{}` for position `{}` asset {}",
-                req.lot_id, req.position_id, req.asset
-            )));
-        }
+        let lot = TaxLot {
+            lot_id: req.lot_id,
+            position_id: req.position_id,
+            asset: req.asset,
+            acquired_unix_secs: req.timestamp_unix_secs,
+            original_quantity: req.quantity,
+            remaining_quantity: req.quantity,
+            remaining_cost_base: req.cost_base,
+        };
+        let lot_key = self.ensure_new_lot(&lot)?;
 
         // Compute ALL fallible updates BEFORE mutating any ledger state so failed acquisitions
         // leave `seen_lot_ids`, `lots`, counters, and `journal` completely untouched.
@@ -225,27 +331,17 @@ impl LotLedger {
             .cumulative_ordinary_income_base
             .checked_add(income)
             .ok_or(KernelMathError::Overflow)?;
-
-        let key = (req.position_id.clone(), req.asset);
-        let lot = TaxLot {
-            lot_id: req.lot_id.clone(),
-            position_id: req.position_id.clone(),
-            asset: req.asset,
-            acquired_unix_secs: req.timestamp_unix_secs,
-            original_quantity: req.quantity,
-            remaining_quantity: req.quantity,
-            remaining_cost_base: req.cost_base,
-        };
         let event = CashFlowEvent {
             timestamp_unix_secs: req.timestamp_unix_secs,
-            position_id: Some(req.position_id),
+            position_id: Some(lot.position_id.clone()),
             kind: req.cash_flow_kind,
+            operation: LedgerOperation::Acquisition,
             external_cashflow_base_raw: ext_cf.to_raw_signed_string(),
-            memo: format!("acquire lot {}", req.lot_id),
+            counterparty: None,
+            memo: format!("acquire lot {}", lot.lot_id),
         };
 
-        let _inserted = self.seen_lot_ids.insert(lot_dedup_key);
-        self.lots.entry(key).or_default().push_back(lot);
+        self.open_lot(lot_key, lot);
         self.cumulative_external_cashflow = next_external_cashflow;
         self.cumulative_ordinary_income_base = next_ordinary_income;
         self.journal.push(event);
@@ -260,73 +356,22 @@ impl LotLedger {
     ///
     /// # Errors
     ///
-    /// Returns [`AccountingError::InsufficientLotQuantity`], [`AccountingError::UnknownLotId`], or
-    /// [`AccountingError::Math`].
+    /// Returns [`AccountingError::InsufficientLotQuantity`], [`AccountingError::UnknownLotId`],
+    /// [`AccountingError::InvalidInput`] (zero quantity, or `SpecificId` without a lot id),
+    /// [`AccountingError::UnsupportedCashFlowKind`] for [`CashFlowKind::Distribution`] (use
+    /// [`Self::record_distribution`]), or [`AccountingError::Math`].
     pub fn record_disposal(
         &mut self,
         req: &DisposalRequest,
     ) -> Result<DisposalResult, AccountingError> {
-        if req.quantity.is_zero() {
-            return Err(AccountingError::InvalidInput(
-                "disposal quantity must be positive".to_owned(),
-            ));
-        }
-
+        ensure_kind_allowed(LedgerOperation::Disposal, req.cash_flow_kind)?;
         let key = (req.position_id.clone(), req.asset);
-        let existing_queue =
-            self.lots
-                .get(&key)
-                .ok_or_else(|| AccountingError::InsufficientLotQuantity {
-                    position_id: req.position_id.clone(),
-                    asset: req.asset,
-                    requested: req.quantity,
-                    available: U256::ZERO,
-                })?;
+        let staged = self.stage_relief(&key, req.quantity, req.specific_lot_id.as_deref())?;
 
-        let mut total_avail = U256::ZERO;
-        for lot in existing_queue {
-            total_avail = total_avail
-                .checked_add(lot.remaining_quantity)
-                .ok_or(KernelMathError::Overflow)?;
-        }
-        if total_avail < req.quantity {
-            return Err(AccountingError::InsufficientLotQuantity {
-                position_id: req.position_id.clone(),
-                asset: req.asset,
-                requested: req.quantity,
-                available: total_avail,
-            });
-        }
-
-        // Stage lot mutations on a local copy and validate EVERY checked accumulation before
-        // committing to `self` so any mid-operation error leaves the ledger untouched!
-        let mut staged_queue = existing_queue.clone();
-        let (relieved_cost, consumed_lots) = match self.method {
-            CostBasisMethod::Fifo => relieve_fifo(&mut staged_queue, req.quantity)?,
-            CostBasisMethod::WeightedAverage => {
-                relieve_weighted_average(&mut staged_queue, req.quantity, total_avail)?
-            }
-            CostBasisMethod::SpecificId => {
-                let target_id = req.specific_lot_id.as_deref().ok_or_else(|| {
-                    AccountingError::InvalidInput(
-                        "SpecificId cost-basis disposal requires specific_lot_id".to_owned(),
-                    )
-                })?;
-                relieve_specific_id(
-                    &mut staged_queue,
-                    target_id,
-                    req.quantity,
-                    &req.position_id,
-                    req.asset,
-                )?
-            }
-        };
-
-        let realized_pnl_base = SignedU256::from_diff(req.proceeds_base, relieved_cost);
+        let realized_pnl_base = SignedU256::from_diff(req.proceeds_base, staged.relieved_cost);
         let next_realized_pnl = self
             .cumulative_realized_pnl
             .checked_add(realized_pnl_base)?;
-
         let ext_cf = if req.cash_flow_kind == CashFlowKind::ExternalWithdrawal {
             SignedU256::negative(req.proceeds_base)
         } else {
@@ -334,26 +379,143 @@ impl LotLedger {
         };
         let next_external_cashflow = self.cumulative_external_cashflow.checked_add(ext_cf)?;
 
-        let event = CashFlowEvent {
-            timestamp_unix_secs: req.timestamp_unix_secs,
-            position_id: Some(req.position_id.clone()),
-            kind: req.cash_flow_kind,
-            external_cashflow_base_raw: ext_cf.to_raw_signed_string(),
-            memo: format!("dispose {}", req.quantity),
-        };
-
-        if let Some(target_queue) = self.lots.get_mut(&key) {
-            *target_queue = staged_queue;
-        }
+        self.commit_relief(&key, staged.queue);
         self.cumulative_realized_pnl = next_realized_pnl;
         self.cumulative_external_cashflow = next_external_cashflow;
-        self.journal.push(event);
+        self.journal.push(CashFlowEvent {
+            timestamp_unix_secs: req.timestamp_unix_secs,
+            position_id: Some(key.0),
+            kind: req.cash_flow_kind,
+            operation: LedgerOperation::Disposal,
+            external_cashflow_base_raw: ext_cf.to_raw_signed_string(),
+            counterparty: None,
+            memo: format!("dispose {}", req.quantity),
+        });
 
         Ok(DisposalResult {
-            relieved_cost_base: relieved_cost,
+            relieved_cost_base: staged.relieved_cost,
             proceeds_base: req.proceeds_base,
             realized_pnl_base,
-            consumed_lots,
+            consumed_lots: staged.consumed_lots,
+        })
+    }
+
+    /// Records a payout of `quantity` of `asset` from a position to an external recipient
+    /// ([`CashFlowKind::Distribution`], `-CF` at `value_base`).
+    ///
+    /// Lots are relieved with the configured [`CostBasisMethod`]. The realised `PnL` is
+    /// `value_base - relieved basis`: only the price move since the lots were acquired, because
+    /// a claimed reward's claim-time value was already booked as ordinary income. The returned
+    /// [`DisposalResult::proceeds_base`] is the value paid out. Atomic like
+    /// [`Self::record_disposal`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccountingError::InvalidInput`] for an empty `distribution_id` or a zero
+    /// quantity, [`AccountingError::DuplicateEntryId`] for a replayed id, the lot-relief errors of
+    /// [`Self::record_disposal`], or [`AccountingError::Math`].
+    pub fn record_distribution(
+        &mut self,
+        req: DistributionRequest,
+    ) -> Result<DisposalResult, AccountingError> {
+        self.ensure_new_entry_id(&req.distribution_id)?;
+        let key = (req.position_id, req.asset);
+        let staged = self.stage_relief(&key, req.quantity, req.specific_lot_id.as_deref())?;
+
+        let realized_pnl_base = SignedU256::from_diff(req.value_base, staged.relieved_cost);
+        let next_realized_pnl = self
+            .cumulative_realized_pnl
+            .checked_add(realized_pnl_base)?;
+        let ext_cf = SignedU256::negative(req.value_base);
+        let next_external_cashflow = self.cumulative_external_cashflow.checked_add(ext_cf)?;
+        let memo = format!(
+            "distribute {} as {} to {}",
+            req.quantity, req.distribution_id, req.recipient
+        );
+
+        self.commit_relief(&key, staged.queue);
+        self.cumulative_realized_pnl = next_realized_pnl;
+        self.cumulative_external_cashflow = next_external_cashflow;
+        let _inserted = self.seen_entry_ids.insert(req.distribution_id);
+        self.journal.push(CashFlowEvent {
+            timestamp_unix_secs: req.timestamp_unix_secs,
+            position_id: Some(key.0),
+            kind: CashFlowKind::Distribution,
+            operation: LedgerOperation::Distribution,
+            external_cashflow_base_raw: ext_cf.to_raw_signed_string(),
+            counterparty: Some(req.recipient),
+            memo,
+        });
+
+        Ok(DisposalResult {
+            relieved_cost_base: staged.relieved_cost,
+            proceeds_base: req.value_base,
+            realized_pnl_base,
+            consumed_lots: staged.consumed_lots,
+        })
+    }
+
+    /// Moves `quantity` of `asset` and its cost basis from one position to another without
+    /// realising `PnL` or touching external cash flow.
+    ///
+    /// The source lots are relieved with the configured [`CostBasisMethod`]; the relieved basis
+    /// opens one lot in the destination, with lot id `transfer_id` and acquired at the transfer's
+    /// timestamp. The journal gets a
+    /// [`LedgerOperation::TransferOut`] entry for the source and a [`LedgerOperation::TransferIn`]
+    /// entry for the destination, both [`CashFlowKind::InternalRebalance`] with zero cash flow.
+    /// Atomic like [`Self::record_disposal`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccountingError::InvalidInput`] for an empty `transfer_id`, a zero quantity or a
+    /// `transfer_id` already used as a lot id in the destination,
+    /// [`AccountingError::DuplicateEntryId`] for a replayed id, [`AccountingError::SelfTransfer`]
+    /// when source and destination are the same position, or the lot-relief errors of
+    /// [`Self::record_disposal`].
+    pub fn record_internal_transfer(
+        &mut self,
+        req: TransferRequest,
+    ) -> Result<TransferResult, AccountingError> {
+        self.ensure_new_entry_id(&req.transfer_id)?;
+        if req.from_position_id == req.to_position_id {
+            return Err(AccountingError::SelfTransfer(req.from_position_id));
+        }
+        let from_key = (req.from_position_id, req.asset);
+        let staged = self.stage_relief(&from_key, req.quantity, req.specific_lot_id.as_deref())?;
+        let lot = TaxLot {
+            lot_id: req.transfer_id.clone(),
+            position_id: req.to_position_id,
+            asset: req.asset,
+            acquired_unix_secs: req.timestamp_unix_secs,
+            original_quantity: req.quantity,
+            remaining_quantity: req.quantity,
+            remaining_cost_base: staged.relieved_cost,
+        };
+        let lot_key = self.ensure_new_lot(&lot)?;
+        let moved = format!("transfer {} as {}", req.quantity, req.transfer_id);
+        let out_memo = format!("{moved} to {}", lot.position_id);
+        let in_memo = format!("{moved} from {}", from_key.0);
+        let to_position_id = lot.position_id.clone();
+
+        self.commit_relief(&from_key, staged.queue);
+        self.open_lot(lot_key, lot);
+        let _inserted = self.seen_entry_ids.insert(req.transfer_id);
+        self.journal.push(internal_transfer_entry(
+            req.timestamp_unix_secs,
+            from_key.0,
+            LedgerOperation::TransferOut,
+            out_memo,
+        ));
+        self.journal.push(internal_transfer_entry(
+            req.timestamp_unix_secs,
+            to_position_id,
+            LedgerOperation::TransferIn,
+            in_memo,
+        ));
+
+        Ok(TransferResult {
+            moved_cost_base: staged.relieved_cost,
+            consumed_lots: staged.consumed_lots,
         })
     }
 
@@ -474,6 +636,135 @@ impl LotLedger {
             .checked_add(SignedU256::positive(self.cumulative_ordinary_income_base))?;
         Ok(lhs == rhs)
     }
+}
+
+impl LotLedger {
+    /// Refuses an empty or already booked distribution/transfer id.
+    fn ensure_new_entry_id(&self, entry_id: &str) -> Result<(), AccountingError> {
+        if entry_id.is_empty() {
+            return Err(AccountingError::InvalidInput(
+                "distribution and transfer ids must be non-empty".to_owned(),
+            ));
+        }
+        if self.seen_entry_ids.contains(entry_id) {
+            return Err(AccountingError::DuplicateEntryId(entry_id.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Returns `lot`'s dedup key, refusing a lot id already used for its `(position, asset)`.
+    fn ensure_new_lot(&self, lot: &TaxLot) -> Result<LotKey, AccountingError> {
+        let lot_key = (lot.position_id.clone(), lot.asset, lot.lot_id.clone());
+        if self.seen_lot_ids.contains(&lot_key) {
+            return Err(AccountingError::InvalidInput(format!(
+                "duplicate lot_id `{}` for position `{}` asset {}",
+                lot.lot_id, lot.position_id, lot.asset
+            )));
+        }
+        Ok(lot_key)
+    }
+
+    /// Opens `lot` under its dedup key; infallible, so callers run it after every fallible step.
+    fn open_lot(&mut self, lot_key: LotKey, lot: TaxLot) {
+        let _inserted = self.seen_lot_ids.insert(lot_key);
+        self.lots
+            .entry((lot.position_id.clone(), lot.asset))
+            .or_default()
+            .push_back(lot);
+    }
+
+    /// Relieves `quantity` from the lots under `key` with the configured [`CostBasisMethod`], on
+    /// a staged copy of the queue so a failure leaves the ledger untouched.
+    fn stage_relief(
+        &self,
+        key: &(PositionId, AssetId),
+        quantity: U256,
+        specific_lot_id: Option<&str>,
+    ) -> Result<StagedRelief, AccountingError> {
+        if quantity.is_zero() {
+            return Err(AccountingError::InvalidInput(
+                "relieved lot quantity must be positive".to_owned(),
+            ));
+        }
+        let mut queue = self.lots.get(key).cloned().unwrap_or_default();
+        let available = total_remaining_quantity(&queue)?;
+        if available < quantity {
+            return Err(AccountingError::InsufficientLotQuantity {
+                position_id: key.0.clone(),
+                asset: key.1,
+                requested: quantity,
+                available,
+            });
+        }
+        let (relieved_cost, consumed_lots) = match self.method {
+            CostBasisMethod::Fifo => relieve_fifo(&mut queue, quantity)?,
+            CostBasisMethod::WeightedAverage => {
+                relieve_weighted_average(&mut queue, quantity, available)?
+            }
+            CostBasisMethod::SpecificId => {
+                let target_id = specific_lot_id.ok_or_else(|| {
+                    AccountingError::InvalidInput(
+                        "SpecificId cost-basis relief requires specific_lot_id".to_owned(),
+                    )
+                })?;
+                relieve_specific_id(&mut queue, target_id, quantity, &key.0, key.1)?
+            }
+        };
+        Ok(StagedRelief {
+            queue,
+            relieved_cost,
+            consumed_lots,
+        })
+    }
+
+    /// Commits a staged relief by replacing the queue under `key`; `stage_relief` succeeded only
+    /// if that queue exists.
+    fn commit_relief(&mut self, key: &(PositionId, AssetId), queue: VecDeque<TaxLot>) {
+        if let Some(target) = self.lots.get_mut(key) {
+            *target = queue;
+        }
+    }
+}
+
+/// Refuses [`CashFlowKind::Distribution`] outside [`LotLedger::record_distribution`], the only
+/// operation that carries the recipient.
+fn ensure_kind_allowed(
+    operation: LedgerOperation,
+    kind: CashFlowKind,
+) -> Result<(), AccountingError> {
+    if kind == CashFlowKind::Distribution && operation != LedgerOperation::Distribution {
+        return Err(AccountingError::UnsupportedCashFlowKind { operation, kind });
+    }
+    Ok(())
+}
+
+/// Journal entry for one leg of an internal transfer: zero cash flow, no counterparty.
+fn internal_transfer_entry(
+    timestamp_unix_secs: u64,
+    position_id: PositionId,
+    operation: LedgerOperation,
+    memo: String,
+) -> CashFlowEvent {
+    CashFlowEvent {
+        timestamp_unix_secs,
+        position_id: Some(position_id),
+        kind: CashFlowKind::InternalRebalance,
+        operation,
+        external_cashflow_base_raw: SignedU256::ZERO.to_raw_signed_string(),
+        counterparty: None,
+        memo,
+    }
+}
+
+/// Sums the open quantity of a lot queue.
+fn total_remaining_quantity(queue: &VecDeque<TaxLot>) -> Result<U256, AccountingError> {
+    let mut total = U256::ZERO;
+    for lot in queue {
+        total = total
+            .checked_add(lot.remaining_quantity)
+            .ok_or(KernelMathError::Overflow)?;
+    }
+    Ok(total)
 }
 
 fn relieve_fifo(

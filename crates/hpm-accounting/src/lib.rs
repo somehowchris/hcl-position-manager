@@ -38,7 +38,7 @@ pub use dual_valuation::{
 pub use error::AccountingError;
 pub use ledger::{
     AcquisitionRequest, CashFlowEvent, CashFlowKind, ConsumedLot, DisposalRequest, DisposalResult,
-    LotLedger, TaxLot,
+    DistributionRequest, LedgerOperation, LotLedger, TaxLot, TransferRequest, TransferResult,
 };
 pub use portfolio::{
     DenomDisplaySpec, LayerAttribution, PortfolioBuildInput, PositionLayerSpec,
