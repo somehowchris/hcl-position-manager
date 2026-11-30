@@ -12,6 +12,14 @@
 //! No file is skipped: one holding NUL bytes (UTF-16 or UTF-32 text, a stray NUL, an image) is read
 //! with its NUL bytes removed ([`readable`]), so text in a wide encoding reads as ASCII.
 //!
+//! No symlink is followed, and none may be tracked: a link is a violation wherever it points, as is
+//! a tracked file that the working tree replaces with one. The allowlist holds paths, and a link
+//! would let an allowlisted file's content appear under a path the allowlist does not name (a link
+//! under `crates/` to example 04). The index decides what is a link (`git ls-files --stage`, mode
+//! `120000`), so a checkout without symlink support cannot hide one; no symlink is allowlisted, so
+//! committing one needs a change to this policy. A submodule (mode `160000`) tracks another
+//! repository's commit, not files of this one, and is counted but not scanned.
+//!
 //! `xtask` holds only the digests ([`HELD_OUT`]), never an address, so this file is not itself a
 //! place the addresses live. A bare and a `0x`-prefixed token normalise to the same string, so one
 //! digest per account covers both forms.
@@ -21,7 +29,7 @@
 )]
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -158,13 +166,45 @@ pub(crate) fn readable(bytes: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
+/// How the index records a tracked path (`git ls-files --stage`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Entry {
+    /// A regular file, `100644` or `100755`: scanned.
+    File,
+    /// A symlink, `120000`: never followed, always a violation.
+    Symlink,
+    /// A submodule, `160000`: another repository's commit, with no file content here.
+    Gitlink,
+}
+
+/// A path in the index and how the index records it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Tracked {
+    path: String,
+    entry: Entry,
+}
+
+/// What the working tree holds at a path the index records as a regular file.
+#[derive(Debug)]
+enum WorkTree {
+    /// A regular file, read in full.
+    Content(Vec<u8>),
+    /// A symlink, which is not followed.
+    Symlink,
+    /// Nothing to read: the file is deleted, or replaced by a directory whose files are untracked.
+    Missing,
+}
+
 /// Outcome of scanning a set of files.
 #[derive(Debug, Default)]
 struct Scan {
     files: usize,
     files_with_nul: usize,
+    gitlinks: usize,
     allowlisted_holders: BTreeSet<&'static str>,
     violations: Vec<Violation>,
+    /// Tracked paths that are symlinks, in the index or in the working tree.
+    symlinks: Vec<String>,
 }
 
 impl Scan {
@@ -199,10 +239,15 @@ enum HeldoutError {
     GitFailed { status: String, stderr: String },
     /// A tracked path is not valid UTF-8, so it cannot be matched against the allowlist.
     NonUtf8Path(Vec<u8>),
+    /// A `git ls-files --stage` record is not `<mode> <object> <stage>\t<path>` with a known mode.
+    Index(String),
     /// A tracked file could not be read.
     Read { path: String, source: io::Error },
-    /// Held-out addresses where the allowlist does not permit them.
-    Found(Vec<Violation>),
+    /// Held-out addresses where the allowlist does not permit them, and tracked symlinks.
+    Found {
+        violations: Vec<Violation>,
+        symlinks: Vec<String>,
+    },
 }
 
 impl fmt::Display for HeldoutError {
@@ -217,17 +262,37 @@ impl fmt::Display for HeldoutError {
                 "tracked path is not valid UTF-8: {}",
                 String::from_utf8_lossy(raw)
             ),
+            Self::Index(record) => {
+                write!(f, "unexpected git ls-files --stage record: {record}")
+            }
             Self::Read { path, source } => write!(f, "failed reading {path}: {source}"),
-            Self::Found(violations) => {
-                writeln!(
-                    f,
-                    "{} held-out benchmark address(es) where the allowlist does not permit them \
-                     (ADR-010; by D6 examples/desired-state/04-saero-revenue-split.hcl may name \
-                     HO-02 only, and no code, test or public doc may name any):",
-                    violations.len()
-                )?;
-                for violation in violations {
-                    writeln!(f, "  - {violation}")?;
+            Self::Found {
+                violations,
+                symlinks,
+            } => {
+                if !violations.is_empty() {
+                    writeln!(
+                        f,
+                        "{} held-out benchmark address(es) where the allowlist does not permit \
+                         them (ADR-010; by D6 examples/desired-state/04-saero-revenue-split.hcl \
+                         may name HO-02 only, and no code, test or public doc may name any):",
+                        violations.len()
+                    )?;
+                    for violation in violations {
+                        writeln!(f, "  - {violation}")?;
+                    }
+                }
+                if !symlinks.is_empty() {
+                    writeln!(
+                        f,
+                        "{} tracked symlink(s); check-heldout follows no link and none is \
+                         allowlisted, since a link would show an allowlisted file's content under \
+                         another path (commit the file itself):",
+                        symlinks.len()
+                    )?;
+                    for path in symlinks {
+                        writeln!(f, "  - {path}: symlink")?;
+                    }
                 }
                 Ok(())
             }
@@ -243,34 +308,53 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
 }
 
 fn check_workspace(workspace_root: &Path) -> Result<String, HeldoutError> {
+    check_tree(workspace_root, &HELD_OUT, &ALLOWLIST)
+}
+
+/// Scans every tracked file under `root` against `held_out`, honouring `allowlist`.
+fn check_tree(
+    root: &Path,
+    held_out: &[HeldOut],
+    allowlist: &[Holder],
+) -> Result<String, HeldoutError> {
     let mut scan = Scan::default();
-    for path in tracked_files(workspace_root)? {
-        let Some(bytes) = read_tracked(workspace_root, &path)? else {
-            continue;
-        };
-        scan.file(&path, &bytes, &HELD_OUT, &ALLOWLIST);
+    for Tracked { path, entry } in tracked_files(root)? {
+        match entry {
+            Entry::Symlink => scan.symlinks.push(path),
+            Entry::Gitlink => scan.gitlinks = scan.gitlinks.saturating_add(1),
+            Entry::File => match read_tracked(root, &path)? {
+                WorkTree::Content(bytes) => scan.file(&path, &bytes, held_out, allowlist),
+                WorkTree::Symlink => scan.symlinks.push(path),
+                WorkTree::Missing => {}
+            },
+        }
     }
-    if !scan.violations.is_empty() {
-        return Err(HeldoutError::Found(scan.violations));
+    if !scan.violations.is_empty() || !scan.symlinks.is_empty() {
+        return Err(HeldoutError::Found {
+            violations: scan.violations,
+            symlinks: scan.symlinks,
+        });
     }
     Ok(format!(
-        "check-heldout PASS: {} tracked files scanned ({} with NUL bytes, read with the NULs removed) \
-         against {} held-out digests; held-out addresses only in {}/{} allowlisted files, each \
-         naming only the accounts it may",
+        "check-heldout PASS: {} tracked files scanned ({} with NUL bytes, read with the NULs removed), \
+         no tracked symlink, {} submodule(s) not scanned, against {} held-out digests; held-out \
+         addresses only in {}/{} allowlisted files, each naming only the accounts it may",
         scan.files,
         scan.files_with_nul,
-        HELD_OUT.len(),
+        scan.gitlinks,
+        held_out.len(),
         scan.allowlisted_holders.len(),
-        ALLOWLIST.len(),
+        allowlist.len(),
     ))
 }
 
-/// Paths of every file in the index, as `git ls-files -z` prints them.
-fn tracked_files(workspace_root: &Path) -> Result<Vec<String>, HeldoutError> {
+/// Every path in the index with how it is recorded, from `git ls-files -z --stage`, once per path
+/// (a path with merge-conflict stages is a symlink if any stage is).
+fn tracked_files(workspace_root: &Path) -> Result<Vec<Tracked>, HeldoutError> {
     let output = Command::new("git")
         .arg("-C")
         .arg(workspace_root)
-        .args(["ls-files", "-z", "--cached"])
+        .args(["ls-files", "-z", "--cached", "--stage"])
         .output()
         .map_err(HeldoutError::GitSpawn)?;
     if !output.status.success() {
@@ -279,36 +363,61 @@ fn tracked_files(workspace_root: &Path) -> Result<Vec<String>, HeldoutError> {
             stderr: String::from(String::from_utf8_lossy(&output.stderr).trim()),
         });
     }
-    output
-        .stdout
-        .split(|&byte| byte == 0)
-        .filter(|raw| !raw.is_empty())
-        .map(|raw| {
-            String::from_utf8(raw.to_vec())
-                .map_err(|err| HeldoutError::NonUtf8Path(err.into_bytes()))
-        })
-        .collect()
+    let mut tracked: BTreeMap<String, Entry> = BTreeMap::new();
+    for record in output.stdout.split(|&byte| byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Tracked { path, entry } = parse_stage_record(record)?;
+        let slot = tracked.entry(path).or_insert(entry);
+        if entry == Entry::Symlink {
+            *slot = Entry::Symlink;
+        }
+    }
+    Ok(tracked
+        .into_iter()
+        .map(|(path, entry)| Tracked { path, entry })
+        .collect())
 }
 
-/// Reads a tracked regular file; `None` for a symlink, a submodule or a file deleted in the
-/// working tree (none of them has content of its own to scan).
-fn read_tracked(workspace_root: &Path, path: &str) -> Result<Option<Vec<u8>>, HeldoutError> {
+/// One `<mode> <object> <stage>\t<path>` record of `git ls-files --stage`.
+fn parse_stage_record(record: &[u8]) -> Result<Tracked, HeldoutError> {
+    let malformed = || HeldoutError::Index(String::from_utf8_lossy(record).into_owned());
+    let tab = record
+        .iter()
+        .position(|&byte| byte == b'\t')
+        .ok_or_else(malformed)?;
+    let (meta, path) = record.split_at(tab);
+    let path = path.get(1..).ok_or_else(malformed)?;
+    let mode = meta
+        .split(|&byte| byte == b' ')
+        .next()
+        .ok_or_else(malformed)?;
+    let entry = match mode {
+        b"100644" | b"100755" => Entry::File,
+        b"120000" => Entry::Symlink,
+        b"160000" => Entry::Gitlink,
+        _ => return Err(malformed()),
+    };
+    let path = String::from_utf8(path.to_vec())
+        .map_err(|err| HeldoutError::NonUtf8Path(err.into_bytes()))?;
+    Ok(Tracked { path, entry })
+}
+
+/// What the working tree holds at a path the index records as a regular file. A symlink there is
+/// reported, never followed; a deleted file has nothing to read.
+fn read_tracked(workspace_root: &Path, path: &str) -> Result<WorkTree, HeldoutError> {
     let full = workspace_root.join(path);
+    let read_err = |source: io::Error| HeldoutError::Read {
+        path: String::from(path),
+        source,
+    };
     match fs::symlink_metadata(&full) {
-        Ok(meta) if meta.is_file() => {
-            fs::read(&full)
-                .map(Some)
-                .map_err(|source| HeldoutError::Read {
-                    path: String::from(path),
-                    source,
-                })
-        }
-        Ok(_) => Ok(None),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(HeldoutError::Read {
-            path: String::from(path),
-            source,
-        }),
+        Ok(meta) if meta.is_symlink() => Ok(WorkTree::Symlink),
+        Ok(meta) if meta.is_file() => fs::read(&full).map(WorkTree::Content).map_err(read_err),
+        Ok(_) => Ok(WorkTree::Missing),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(WorkTree::Missing),
+        Err(source) => Err(read_err(source)),
     }
 }
 
@@ -385,12 +494,14 @@ impl<'a> LineCursor<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
 
     use super::{
-        ALLOWLIST, HELD_OUT, HeldOut, HeldoutError, Names, Scan, Sighting, Violation,
-        check_workspace, digest_of, readable, sightings,
+        ALLOWLIST, Entry, HELD_OUT, HeldOut, HeldoutError, Names, Scan, Sighting, Tracked,
+        Violation, check_tree, check_workspace, digest_of, parse_stage_record, readable, sightings,
     };
+    use crate::scratch::Scratch;
 
     /// Synthetic stand-ins; the real held-out addresses never appear in `xtask`.
     const PLANTED: &str = "0x5eedc0de5eedc0de5eedc0de5eedc0de5eedc0de";
@@ -715,22 +826,25 @@ mod tests {
 
     #[test]
     fn heldout_error_lists_every_violation() {
-        let err = HeldoutError::Found(vec![
-            Violation {
-                path: String::from("a.rs"),
-                sighting: Sighting {
-                    line: 3,
-                    id: "HO-01",
+        let err = HeldoutError::Found {
+            violations: vec![
+                Violation {
+                    path: String::from("a.rs"),
+                    sighting: Sighting {
+                        line: 3,
+                        id: "HO-01",
+                    },
                 },
-            },
-            Violation {
-                path: String::from("b.json"),
-                sighting: Sighting {
-                    line: 9,
-                    id: "HO-03",
+                Violation {
+                    path: String::from("b.json"),
+                    sighting: Sighting {
+                        line: 9,
+                        id: "HO-03",
+                    },
                 },
-            },
-        ]);
+            ],
+            symlinks: vec![String::from("crates/x/link.hcl")],
+        };
         let text = err.to_string();
         assert!(text.contains("2 held-out benchmark address(es)"), "{text}");
         assert!(
@@ -740,6 +854,152 @@ mod tests {
         assert!(
             text.contains("b.json:9: held-out benchmark address HO-03"),
             "{text}"
+        );
+        assert!(text.contains("1 tracked symlink(s)"), "{text}");
+        assert!(text.contains("  - crates/x/link.hcl: symlink"), "{text}");
+
+        let only_links = HeldoutError::Found {
+            violations: Vec::new(),
+            symlinks: vec![String::from("l")],
+        }
+        .to_string();
+        assert!(
+            only_links.starts_with("1 tracked symlink(s)"),
+            "no empty address section: {only_links}"
+        );
+    }
+
+    #[test]
+    fn heldout_parses_stage_records() {
+        let object = "0".repeat(40);
+        let parse = |mode: &str, path: &str| {
+            parse_stage_record(format!("{mode} {object} 0\t{path}").as_bytes())
+        };
+        for (mode, entry) in [
+            ("100644", Entry::File),
+            ("100755", Entry::File),
+            ("120000", Entry::Symlink),
+            ("160000", Entry::Gitlink),
+        ] {
+            assert_eq!(
+                parse(mode, "dir/a b\tc.rs").ok(),
+                Some(Tracked {
+                    path: String::from("dir/a b\tc.rs"),
+                    entry
+                }),
+                "{mode}"
+            );
+        }
+        assert!(
+            parse("040000", "d").is_err(),
+            "an unknown mode fails closed"
+        );
+        assert!(
+            parse_stage_record(b"100644 no-tab").is_err(),
+            "a record without a path fails closed"
+        );
+    }
+
+    const EXAMPLE_04: &str = "examples/desired-state/04-saero-revenue-split.hcl";
+
+    fn git(root: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// A git work tree whose index holds example 04 naming the planted `HO-02` and one clean
+    /// source file; nothing else.
+    fn tracked_tree(tag: &str) -> Scratch {
+        let scratch = Scratch::new(tag);
+        git(scratch.root(), &["init", "--quiet"]);
+        scratch.write(EXAMPLE_04, &format!("owner = \"{PLANTED}\"\n"));
+        scratch.write("crates/hpm-domain/src/lib.rs", "pub fn f() {}\n");
+        scratch
+    }
+
+    #[test]
+    fn heldout_traversal_passes_example_04_and_flags_a_tracked_copy() {
+        let scratch = tracked_tree("heldout-copy");
+        git(scratch.root(), &["add", "--all"]);
+        let summary = check_tree(scratch.root(), &registry(), &ALLOWLIST);
+        assert!(summary.is_ok(), "example 04 may name HO-02: {summary:?}");
+
+        scratch.write(
+            "crates/hpm-domain/src/heldout.hcl",
+            &format!("owner = \"{PLANTED}\"\n"),
+        );
+        git(scratch.root(), &["add", "--all"]);
+        let err = check_tree(scratch.root(), &registry(), &ALLOWLIST)
+            .expect_err("a copy under crates/ is no allowlisted file");
+        assert_eq!(
+            err.to_string().lines().nth(1),
+            Some("  - crates/hpm-domain/src/heldout.hcl:1: held-out benchmark address HO-02")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn heldout_traversal_rejects_a_tracked_symlink() {
+        let scratch = tracked_tree("heldout-symlink");
+        // A link under crates/ to the allowlisted example 04: the same content a regular file
+        // there is flagged for.
+        std::os::unix::fs::symlink(
+            "../../../examples/desired-state/04-saero-revenue-split.hcl",
+            scratch.root().join("crates/hpm-domain/src/heldout.hcl"),
+        )
+        .expect("plant the symlink");
+        git(scratch.root(), &["add", "--all"]);
+        let err = check_tree(scratch.root(), &registry(), &ALLOWLIST)
+            .expect_err("a tracked symlink must not pass");
+        let text = err.to_string();
+        assert!(
+            text.contains("crates/hpm-domain/src/heldout.hcl") && text.contains("symlink"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn heldout_traversal_rejects_a_symlink_staged_without_one_on_disk() {
+        // The index says symlink (mode 120000) even where the work tree has no link, as on a
+        // checkout with `core.symlinks = false`; the index decides.
+        let scratch = tracked_tree("heldout-index-symlink");
+        scratch.write("link-target.txt", EXAMPLE_04);
+        let blob = Command::new("git")
+            .arg("-C")
+            .arg(scratch.root())
+            .args(["hash-object", "-w", "link-target.txt"])
+            .output()
+            .expect("hash the link target");
+        let blob = String::from_utf8(blob.stdout).expect("hex object id");
+        git(scratch.root(), &["add", "--all"]);
+        git(
+            scratch.root(),
+            &["rm", "--cached", "--quiet", "link-target.txt"],
+        );
+        git(
+            scratch.root(),
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{},crates/hpm-domain/src/heldout.hcl", blob.trim()),
+            ],
+        );
+        let err = check_tree(scratch.root(), &registry(), &ALLOWLIST)
+            .expect_err("an indexed symlink must not pass");
+        assert!(
+            err.to_string()
+                .contains("crates/hpm-domain/src/heldout.hcl"),
+            "{err}"
         );
     }
 
