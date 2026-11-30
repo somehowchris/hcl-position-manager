@@ -475,12 +475,20 @@
     },
     {
       "key_enums": [
-        "ForkProofError"
+        "AccountRefusal",
+        "AnvilNode",
+        "BaseUpgradeName",
+        "ForkProofError",
+        "ForkSource",
+        "ProofRole"
       ],
       "key_functions": [
+        "admit_account",
+        "anvil_args",
         "build_authorised_proof_mandate",
         "build_erc4626_vault_initcode",
         "decode_hex_bytecode",
+        "dev_account_index",
         "load_guard_creation_bytecode",
         "run_live_rpc_fork_proof",
         "runtime_codehash_from_hex",
@@ -491,14 +499,15 @@
         "AnvilLaunchConfig",
         "DeployedProofSuite",
         "EphemeralAnvilHarness",
-        "LiveForkProofReport"
+        "LiveForkProofReport",
+        "PinnedForkBlock"
       ],
       "name": "hpm-fork-proofs",
       "public_api_counts": {
-        "consts": 11,
-        "enums": 1,
-        "functions": 8,
-        "structs": 4,
+        "consts": 19,
+        "enums": 6,
+        "functions": 11,
+        "structs": 5,
         "traits": 0,
         "type_aliases": 0
       },
