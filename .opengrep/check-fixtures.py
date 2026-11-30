@@ -2,9 +2,11 @@
 """Run the opengrep rules over `.opengrep/fixtures/` and require exactly the annotated findings.
 
 Fixture files mirror the repository layout (`crates/`, `bins/`, `tests/`, `scripts/`), so each
-rule's `paths` scoping applies to them as it does to the real tree, and every one carries a
-`.fixture` suffix, so the repository scan in `evm-security.yml` never reads them (no rule's
-language or path glob matches `*.fixture`). This check copies them into a scratch tree without
+rule's `paths` scoping applies to them as it does to the real tree. The repository scan in
+`evm-security.yml` skips them with `--exclude /.opengrep/fixtures` (the `generic` rules read every
+file, and rule paths match at any depth, so nothing else would), and every one carries a
+`.fixture` suffix, so no compiler, linter or shell picks them up. This check copies them into a
+scratch tree without
 the suffix, scans that tree with the flags `evm-security.yml` uses ([`SCAN_FLAGS`], which this
 check requires to appear in that workflow, so the two cannot drift; every rule file; an empty
 `--semgrepignore-filename`), and compares the findings with the annotations. A finding an inline
@@ -109,7 +111,7 @@ def materialise(fixtures: Path, tree: Path) -> int:
         if source.is_symlink() or source.suffix != SUFFIX:
             raise SystemExit(
                 f"{fixtures.name}/{rel.as_posix()}: every fixture is a regular `*{SUFFIX}` file, "
-                "so the repository scan never reads it"
+                "so no compiler, linter or shell picks it up"
             )
         target = tree / rel.with_suffix("")
         target.parent.mkdir(parents=True, exist_ok=True)

@@ -75,6 +75,11 @@ pub async fn typed_and_hidden(provider: &P) -> Result<(), ForkProofError> {
     // The node rejects upper case, so a name in capitals is only ever lowered before it is sent.
     // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
     rpc(&"EVM_SNAPSHOT".to_lowercase(), ())?;
+    // Fork-proof code launches the node, so its state loaders are refused however it is built.
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    cmd.arg("--init").arg(&genesis);
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    cmd.arg("--state=dump.json");
     // ok: hpm-rust-no-hidden-rpc-method-text
     let body: &str = include_str!("bodies/funding.json");
     Ok(())
