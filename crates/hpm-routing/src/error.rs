@@ -49,9 +49,9 @@ pub enum RoutingError {
         max_out: U256,
     },
 
-    /// The bounded split search did not find a route and did not exhaust all allocations.
+    /// A bounded split or reference-floor search left candidate allocations unverified.
     #[error(
-        "exact-output split search did not establish cover for {amount_out}; largest output observed: {max_out}"
+        "exact-output search did not establish admissible cover for {amount_out}; largest output observed: {max_out}"
     )]
     CoverSearchIncomplete {
         /// Required output.

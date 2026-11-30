@@ -44,7 +44,7 @@ For a command-batch venue, a routed path MUST NOT mix pool kinds (for aero.xyz, 
 - **THEN** the router returns the best path that stays within one family
 
 ### Requirement: Exact-output deficits
-A deficit SHALL search exact-input replay for the least gross cover of each candidate shape, within 128 steps after the first probe. If the candidate misses the scaled reference floor, the router SHALL search larger inputs within a separate probe budget. The router SHALL also search budgeted allocations across pool-disjoint paths when proportional splits miss a cover. A split search that neither finds a cover nor exhausts the allocations SHALL report incomplete search.
+A deficit SHALL search exact-input replay for the least gross cover of each candidate shape, within 128 steps after the first probe. If the candidate misses the scaled reference floor, the router SHALL search larger inputs within a separate probe budget. The router SHALL also search budgeted allocations across pool-disjoint paths when proportional splits miss a cover. If any split or floor search remains incomplete and no admissible route survives, the router SHALL report incomplete search.
 
 #### Scenario: Funding the second token of a CL position
 - **WHEN** a create from USDC alone needs exactly 120,000 USDT
