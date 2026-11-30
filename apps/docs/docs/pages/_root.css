@@ -100,10 +100,6 @@ article[data-v-content] > h2[data-v] {
   padding-top: 0;
 }
 
-article[data-v-content] h4[data-v] {
-  line-height: 1.25;
-}
-
 /* Running text stops at a readable measure; code, tables and figures keep the full column. */
 article[data-v-content] > :is(p, ul, ol, blockquote) {
   max-width: 68ch;
@@ -120,18 +116,26 @@ article[data-v-content] :not(pre) > code[data-v]:not(.twoslash-popup-code) {
 
 /*
  * Literals in our own pages never break; `docs check` keeps them short enough for a phone line.
- * Spec-rendered Markdown on /api sits in nested div[data-v-content] blocks and is excluded here.
+ * Spec-rendered Markdown on /api sits in nested div[data-v-content] blocks (as would Vocs callout
+ * and steps content, which no page uses) and is excluded here. Vocs' OpenAPI type chips sit
+ * outside those blocks, so they stay whole like our own literals.
  */
 article[data-v-content] :not(pre) > code[data-v]:not(div[data-v-content] *) {
   white-space: nowrap;
 }
 
 /*
- * Spec literals come from crates/hpm-api and can be longer than a phone line, so they keep
- * normal wrapping and break inside only when one is wider than its line (never clipped).
+ * Spec literals come from crates/hpm-api and some are longer than a phone line. Each one is an
+ * inline box, so the line breaks before a literal that does not fit, and a literal breaks inside
+ * only when it is wider than its whole line (never clipped). Plain inline code would split
+ * short ids such as HPM-E5005 at their hyphens. The cost: punctuation right after a literal can
+ * start the next line.
  */
 article[data-v-content] div[data-v-content] :not(pre) > code[data-v] {
+  display: inline-block;
+  max-width: 100%;
   overflow-wrap: anywhere;
+  line-height: 1.25;
 }
 
 article[data-v-content] a code[data-v] {
