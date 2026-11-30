@@ -2918,7 +2918,7 @@ fn exact_out_cover_deficit_lands_within_one_bp_of_the_target() {
         "the enforced floor clears the scaled reference floor"
     );
 
-    // A ceiling that buys too little leaves the deficit unroutable, with its reason.
+    // A bounded multi-path search that buys too little reports what it observed.
     let short = [TokenDemand::cover_deficit(
         usd_coin,
         tether,
@@ -2935,7 +2935,7 @@ fn exact_out_cover_deficit_lands_within_one_bp_of_the_target() {
         .expect("one unroutable trade");
     assert_eq!(contributors, [0]);
     assert!(
-        matches!(reason, RoutingError::CoverUnreachable { .. }),
+        matches!(reason, RoutingError::CoverSearchIncomplete { .. }),
         "{reason}"
     );
     assert_eq!(reason.diag_code(), DiagCode::E6010);
@@ -3588,6 +3588,75 @@ fn single_outcome<'r>(
 /// Split limits under which every review regression must hold: single paths only, and the
 /// default search.
 const SPLIT_LIMITS: [u8; 2] = [1, RouteRequest::DEFAULT_MAX_SPLITS];
+
+#[test]
+fn exact_out_uses_the_first_input_that_also_meets_the_rounded_floor() {
+    // At the larger scale the next output step is 1,500 input units away.
+    for (assets_per_two_shares, ceiling, floor, expected) in [
+        (3u128, 15_005u64, 10_002u64, 15_003u64),
+        (3_000, 15_012_001, 10_007, 15_003_000),
+    ] {
+        let (snapshot, block, assets) =
+            pair_snapshot(&[vault(assets_per_two_shares, 2, u128::from(ceiling))]).expect("vault");
+        let mut request = cover_request(
+            block,
+            assets,
+            U256::from(ceiling),
+            U256::from(10_001u64),
+            U256::from(floor),
+            1,
+        )
+        .expect("request");
+        request.max_slippage_bps = 1;
+        let outcome = route_one(&snapshot, &request).expect("conservation");
+        let trade = routed(&outcome).expect("first admissible amount clears both bounds");
+        assert_eq!(trade.amount_in, U256::from(expected));
+        assert_eq!(trade.min_amount_out, U256::from(10_000u64));
+    }
+}
+
+#[test]
+fn exact_out_can_leave_both_capped_legs_below_capacity() {
+    let (snapshot, block, assets) =
+        pair_snapshot(&[vault(2, 3, 5), vault(3, 2, 6), vault(3, 4, 5)]).expect("vaults");
+    for max_splits in [2, 3, 6] {
+        let request = cover_request(
+            block,
+            assets,
+            U256::from(7u64),
+            U256::from(10u64),
+            U256::ZERO,
+            max_splits,
+        )
+        .expect("request");
+        let outcome = route_one(&snapshot, &request).expect("conservation");
+        let trade = routed(&outcome).expect("two partial legs cover");
+        assert_eq!(trade.amount_in, U256::from(7u64));
+        assert_eq!(trade.amount_out, U256::from(10u64));
+        assert_eq!(trade.legs.len(), 2);
+    }
+}
+
+#[test]
+fn exact_out_capped_search_keeps_the_cheaper_floor_passing_split() {
+    let (snapshot, block, assets) =
+        pair_snapshot(&[vault(17, 26, 108), vault(511, 33, 79), vault(3, 14, 68)]).expect("vaults");
+    for floor in [0u64, 390] {
+        let request = cover_request(
+            block,
+            assets,
+            U256::from(93u64),
+            U256::from(328u64),
+            U256::from(floor),
+            6,
+        )
+        .expect("request");
+        let outcome = route_one(&snapshot, &request).expect("conservation");
+        let trade = routed(&outcome).expect("cheaper cover passes");
+        assert_eq!(trade.amount_in, U256::from(76u64));
+        assert_eq!(trade.amount_out, U256::from(329u64));
+    }
+}
 
 #[test]
 fn exact_out_p1_1_vault_plateau_spends_the_least_covering_input() {

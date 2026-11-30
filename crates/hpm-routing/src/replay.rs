@@ -101,8 +101,8 @@ impl SplitShape {
 /// (design §5.5).
 ///
 /// It allocates the input exactly as [`replay_weighted_split`] does and applies the same pool
-/// swaps in the same leg and hop order, but keeps no legs, floors, assets or addresses, and
-/// reuses its overlay and allocation buffer from probe to probe. A leg with positive weight that
+/// swaps in the same leg and hop order, but retains only the total output and terminal floor.
+/// It reuses its overlay and allocation buffer from probe to probe. A leg with positive weight that
 /// delivers nothing (no input allocated yet, or a hop that rounds to zero) is *dead*, and a
 /// probe with a dead leg reports `Ok(0)`: the input is too small for this shape, which keeps the
 /// inputs that cover a target upward-closed. An error means the input is more than the shape
@@ -113,6 +113,12 @@ pub(crate) struct ShapeProbe<'s, 'p> {
     shape: &'p SplitShape,
     tie_first: usize,
     amounts: SmallVec<[U256; 8]>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ProbeOutput {
+    pub(crate) amount: U256,
+    pub(crate) floor: U256,
 }
 
 impl<'s, 'p> ShapeProbe<'s, 'p> {
@@ -132,6 +138,15 @@ impl<'s, 'p> ShapeProbe<'s, 'p> {
     ///
     /// The first hop error, as [`PoolStateOverlay::execute_hop`] reports it.
     pub(crate) fn total_out(&mut self, amount_in: U256) -> Result<U256, RoutingError> {
+        self.quote(amount_in, 0).map(|output| output.amount)
+    }
+
+    /// Sum of terminal outputs and individual terminal floors, without constructing legs.
+    pub(crate) fn quote(
+        &mut self,
+        amount_in: U256,
+        slippage_bps: u16,
+    ) -> Result<ProbeOutput, RoutingError> {
         self.overlay.reset();
         allocate_monotone_into(
             amount_in,
@@ -139,7 +154,7 @@ impl<'s, 'p> ShapeProbe<'s, 'p> {
             self.tie_first,
             &mut self.amounts,
         )?;
-        let mut total = U256::ZERO;
+        let mut total = ProbeOutput::default();
         for ((path, &weight), &leg_in) in self
             .shape
             .paths
@@ -156,20 +171,25 @@ impl<'s, 'p> ShapeProbe<'s, 'p> {
             let mut amount = leg_in;
             for &hop in &path.hops {
                 if amount.is_zero() {
-                    return Ok(U256::ZERO);
+                    return Ok(ProbeOutput::default());
                 }
-                amount = self
-                    .overlay
-                    .inner
-                    .apply_swap(hop.pool_id, hop.token_in, hop.token_out, amount)
-                    .map_err(|err| RoutingError::from_protocol_error(hop.pool_id, err))?
-                    .amount_out;
+                amount = self.overlay.execute_hop(hop, amount)?.amount_out;
             }
             if amount.is_zero() {
-                return Ok(U256::ZERO);
+                return Ok(ProbeOutput::default());
             }
-            total = total
+            total.amount = total
+                .amount
                 .checked_add(amount)
+                .ok_or(RoutingError::MathOverflow)?;
+            let floor = if slippage_bps == 0 {
+                amount
+            } else {
+                apply_slippage_floor(amount, slippage_bps)?
+            };
+            total.floor = total
+                .floor
+                .checked_add(floor)
                 .ok_or(RoutingError::MathOverflow)?;
         }
         Ok(total)

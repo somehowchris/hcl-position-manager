@@ -49,6 +49,17 @@ pub enum RoutingError {
         max_out: U256,
     },
 
+    /// The bounded split search did not find a route and did not exhaust all allocations.
+    #[error(
+        "exact-output split search did not establish cover for {amount_out}; largest output observed: {max_out}"
+    )]
+    CoverSearchIncomplete {
+        /// Required output.
+        amount_out: U256,
+        /// Largest output observed in the search.
+        max_out: U256,
+    },
+
     /// A demand's input or output token is absent from the pinned snapshot (`E6010`).
     #[error("demand index {demand_index} names a token absent from the pinned snapshot")]
     TokenAbsent {
@@ -224,6 +235,7 @@ impl RoutingError {
             | Self::InsufficientOutput { .. }
             | Self::PriceDeviation { .. }
             | Self::CoverUnreachable { .. }
+            | Self::CoverSearchIncomplete { .. }
             | Self::TokenAbsent { .. }
             | Self::GasUnpriced { .. }
             | Self::PoolState(_)
@@ -260,6 +272,7 @@ impl RoutingError {
             | Self::InsufficientOutput { .. }
             | Self::PriceDeviation { .. }
             | Self::CoverUnreachable { .. }
+            | Self::CoverSearchIncomplete { .. }
             | Self::TokenAbsent { .. }
             | Self::GasUnpriced { .. }
             | Self::CommitDiverged { .. }
