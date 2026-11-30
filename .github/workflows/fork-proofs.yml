@@ -22,9 +22,12 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request replaces its running proofs; runs on main (push and nightly) never
+# cancel each other. A label other than `fork-proofs` gets a group of its own, so it never cancels
+# a running proof (and its run skips at the gate).
 concurrency:
-  group: fork-proofs-${{ github.ref }}
-  cancel-in-progress: true
+  group: fork-proofs-${{ github.event_name }}-${{ github.ref }}-${{ (github.event.action == 'labeled' && github.event.label.name != 'fork-proofs') && github.run_id || 'proofs' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -33,7 +36,10 @@ env:
 jobs:
   gate:
     name: Fork RPC Secret Gate
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'fork-proofs')
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'fork-proofs') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'fork-proofs'))
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.check.outputs.run }}
@@ -62,6 +68,12 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: "1.10.0"
+      # After foundry-toolchain (cast computes the EIP-55 form) and before any proof runs.
       - name: Mask example 04's held-out values before any test runs
         shell: bash
         run: |
@@ -71,12 +83,22 @@ jobs:
             echo "example 04 is absent; nothing to mask"
             exit 0
           fi
+          # Every spelling a log may print: as written, lowercase, EIP-55 (alloy's `Address`
+          # Display and Debug), each with and without `0x`. The runner masks case-sensitively.
           mask() {
-            local value=$1 lower=${1,,}
+            local value=$1 lower=${1,,} cs
             echo "::add-mask::${value}"
             echo "::add-mask::${lower}"
             case $lower in
-              0x*) echo "::add-mask::${value:2}"; echo "::add-mask::${lower:2}" ;;
+              0x*)
+                echo "::add-mask::${value:2}"
+                echo "::add-mask::${lower:2}"
+                if [[ $lower =~ ^0x[0-9a-f]{40}$ ]]; then
+                  cs=$(cast to-check-sum-address "$value")
+                  echo "::add-mask::${cs}"
+                  echo "::add-mask::${cs:2}"
+                fi
+                ;;
             esac
           }
           # Strict `# hpm:import <address> <stake id>` markers (task 53.2), today's
@@ -91,11 +113,6 @@ jobs:
           done
           echo "example 04's import values are masked"
 
-      - uses: dtolnay/rust-toolchain@1.100.0
-      - uses: Swatinem/rust-cache@v2
-      - uses: foundry-rs/foundry-toolchain@v1
-        with:
-          version: "1.10.0"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
