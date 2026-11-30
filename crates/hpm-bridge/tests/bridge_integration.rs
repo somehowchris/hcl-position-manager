@@ -2021,7 +2021,9 @@ fn build_signed_bridge_wave_bundle(
         verified_codehashes: BTreeMap::new(),
         verified_impl_codehashes: BTreeMap::new(),
         mandate_hash,
-        expires_at_unix_secs: 1_800_000_000,
+        // The block time plus the CLI's 600 s approval window: a Base certificate needs schedule
+        // evidence through its expiry (hpm-sim, design §5.9), and 1_800_000_000 lay past it.
+        expires_at_unix_secs: 1_764_370_600,
         transactions: vec![SealedTxEnvelope {
             to: USDC_BASE,
             value: U256::ZERO,

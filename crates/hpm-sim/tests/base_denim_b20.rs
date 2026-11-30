@@ -2,6 +2,9 @@
 //!
 //! - Denim resolves one hour after its activation, and a Base simulation there certifies.
 //! - Everest, Zenith and every upgrade the pinned mainnet schedule leaves unscheduled fail closed.
+//! - A certifying run whose window (block time to approval expiry) reaches the horizon of the
+//!   attested schedule read is refused, though the pin still resolves Denim there; a dry run
+//!   still simulates (design §5.9, "Upgrades the pin does not know").
 //! - B20 `createB20`, `transfer`, `balanceOf`, `totalSupply` and `decimals` run inside `hpm-sim`'s
 //!   own EVM stack ([`base_evm_factory`], [`BaseSimContext::build_evm_env`], [`HpmInspector`],
 //!   [`SimBackendDb`]) over a synthetic database whose activation flags are seeded the way
@@ -35,11 +38,12 @@ use hpm_registry::ContractRegistry;
 use hpm_rpc::SnapshotHeader;
 use hpm_sim::{
     AssetBasePrice, BASE_DENIM_TIMESTAMP, BASE_FEE_VAULT, BASE_L1_FEE_VAULT,
-    BASE_OPERATOR_FEE_VAULT, BaseL1FeeConfig, BaseSimContext, ChainSimulator, EnvelopeFeeInput,
-    HpmInspector, OfflineWitnessDb, OfflineWitnessSnapshot, PostConditionEnforcement,
-    RegistryEnforcement, SimBackendDb, SimError, SimulationBlockMode, SimulationRequest, Simulator,
-    WitnessMissPolicy, base_evm_factory, encode_placeholder_eip1559_envelope,
-    is_supported_base_upgrade, resolve_base_spec,
+    BASE_OPERATOR_FEE_VAULT, BASE_SCHEDULE_ATTESTED_TIMESTAMP, BASE_SCHEDULE_NOTICE_FLOOR_SECS,
+    BaseL1FeeConfig, BaseSimContext, ChainSimulator, EnvelopeFeeInput, HpmInspector,
+    OfflineWitnessDb, OfflineWitnessSnapshot, PostConditionEnforcement, RegistryEnforcement,
+    SimBackendDb, SimError, SimulationBlockMode, SimulationRequest, Simulator, WitnessMissPolicy,
+    base_evm_factory, encode_placeholder_eip1559_envelope, is_supported_base_upgrade,
+    resolve_base_spec,
 };
 use revm::DatabaseRef;
 use revm::context::TxEnv;
@@ -300,6 +304,234 @@ fn denim_resolves_one_hour_after_activation_and_certifies() {
         .as_ref()
         .expect("a clean Denim simulation issues a SimulationCertificate");
     assert_eq!(certificate.block_ref, header.to_block_ref());
+}
+
+/// A Base header like [`denim_header`] at `timestamp`.
+const fn base_header_at(timestamp: u64) -> SnapshotHeader {
+    let mut header = denim_header();
+    header.timestamp = timestamp;
+    header
+}
+
+/// The offline simulator of the Denim transfer, pinned to `header`.
+fn transfer_simulator(header: SnapshotHeader) -> Simulator {
+    let mut snapshot = OfflineWitnessSnapshot::pinned_to(header);
+    snapshot.insert_eoa(SENDER, U256::from(10u128.pow(18)), 0);
+    snapshot.insert_eoa(RECEIVER, U256::from(7u64), 0);
+    for vault in [
+        COINBASE,
+        BASE_FEE_VAULT,
+        BASE_L1_FEE_VAULT,
+        BASE_OPERATOR_FEE_VAULT,
+    ] {
+        snapshot.insert_empty_account(vault);
+    }
+    Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        snapshot,
+        WitnessMissPolicy::FailClosed,
+    )))
+}
+
+/// Runs the Denim transfer at `header` under `enforcement` and `block_mode`, with the approval
+/// expiring at the block time (so the certified window is the block alone).
+fn run_transfer(
+    header: SnapshotHeader,
+    block_mode: SimulationBlockMode,
+    enforcement: RegistryEnforcement,
+) -> Result<hpm_sim::SimulationOutput, SimError> {
+    let (_, timestamp, _) = block_mode.resolve_block_fields(&header);
+    run_transfer_until(header, block_mode, enforcement, timestamp)
+}
+
+/// [`run_transfer`] with the approval expiring at `expires_at`.
+fn run_transfer_until(
+    header: SnapshotHeader,
+    block_mode: SimulationBlockMode,
+    enforcement: RegistryEnforcement,
+    expires_at: u64,
+) -> Result<hpm_sim::SimulationOutput, SimError> {
+    let mandate = transfer_mandate().map_err(SimError::ContextMismatch)?;
+    let mut bundle = native_transfer_bundle(&header, &mandate, U256::from(10u128.pow(16)));
+    bundle.expires_at_unix_secs = expires_at;
+    let mut request = transfer_request(header, mandate, &bundle);
+    request.block_mode = block_mode;
+    let (block_number, _, _) = block_mode.resolve_block_fields(&header);
+    request.base_l1_fee_config = BaseL1FeeConfig::realistic_offline_post_jovian(block_number);
+    request.registry_enforcement = enforcement;
+    transfer_simulator(header).simulate_bundle(&bundle, &request)
+}
+
+/// The first L2 time the attested schedule read does not cover (design §5.9).
+const ATTESTED_HORIZON: u64 = BASE_SCHEDULE_ATTESTED_TIMESTAMP + BASE_SCHEDULE_NOTICE_FLOOR_SECS;
+
+/// Thirty days past the attested horizon: the pin still resolves Denim here, but no schedule
+/// evidence covers it. Derived from the attestation, so a re-attestation moves it along.
+const FAR_PAST_THE_EVIDENCE: u64 = ATTESTED_HORIZON + 30 * 86_400;
+
+/// The horizon a refused certification reports, or `None` when it was not refused for want of
+/// schedule evidence (`ScheduleUnverified` always carries one here: the attestation is valid).
+const fn refused_horizon(result: &Result<hpm_sim::SimulationOutput, SimError>) -> Option<u64> {
+    match result {
+        Err(SimError::ScheduleUnverified {
+            chain: Chain::Base,
+            horizon,
+            ..
+        }) => *horizon,
+        _ => None,
+    }
+}
+
+#[test]
+fn certifying_run_far_past_the_schedule_evidence_is_refused() {
+    let header = base_header_at(FAR_PAST_THE_EVIDENCE);
+    assert_eq!(
+        resolve_base_spec(ChainUpgrades::mainnet(), FAR_PAST_THE_EVIDENCE)
+            .map(BaseSpecId::upgrade)
+            .ok(),
+        Some(BaseUpgrade::Denim),
+        "the pinned schedule alone still resolves Denim"
+    );
+    let refused = run_transfer(
+        header,
+        SimulationBlockMode::HistoricalReplay,
+        RegistryEnforcement::RequireManifestForCertification,
+    );
+    assert_eq!(
+        refused.as_ref().map_err(SimError::diag_code).err(),
+        Some(DiagCode::E7001),
+        "a certifying run with no schedule evidence for its block must be refused, got {:?}",
+        refused
+            .as_ref()
+            .map(|output| output.report.certificate.is_some())
+    );
+    assert_eq!(refused_horizon(&refused), Some(ATTESTED_HORIZON));
+    let dry_run = run_transfer(
+        header,
+        SimulationBlockMode::HistoricalReplay,
+        RegistryEnforcement::AllowUnregisteredDryRun,
+    )
+    .expect("a dry run still simulates past the evidence");
+    assert!(dry_run.report.success, "the dry-run transfer succeeds");
+    assert!(
+        dry_run.report.certificate.is_none(),
+        "a dry run never certifies"
+    );
+}
+
+#[test]
+fn certifying_run_at_the_attested_horizon_is_refused() {
+    let at_horizon = run_transfer(
+        base_header_at(ATTESTED_HORIZON),
+        SimulationBlockMode::HistoricalReplay,
+        RegistryEnforcement::RequireManifestForCertification,
+    );
+    assert_eq!(refused_horizon(&at_horizon), Some(ATTESTED_HORIZON));
+    assert_eq!(
+        at_horizon.map_err(|err| err.diag_code()).err(),
+        Some(DiagCode::E7001),
+        "until E7103 exists (task 26.2) the refusal reports E7001"
+    );
+
+    let last_covered = run_transfer(
+        base_header_at(ATTESTED_HORIZON - 1),
+        SimulationBlockMode::HistoricalReplay,
+        RegistryEnforcement::RequireManifestForCertification,
+    )
+    .expect("the last covered second certifies");
+    assert!(
+        last_covered.report.certificate.is_some(),
+        "a clean run one second before the horizon, expiring then, issues a certificate"
+    );
+
+    let dry_run = run_transfer(
+        base_header_at(ATTESTED_HORIZON),
+        SimulationBlockMode::HistoricalReplay,
+        RegistryEnforcement::AllowUnregisteredDryRun,
+    )
+    .expect("a dry run at the horizon still simulates");
+    assert!(dry_run.report.success && dry_run.report.certificate.is_none());
+}
+
+#[test]
+fn hypothetical_child_block_past_the_horizon_is_refused() {
+    let header = base_header_at(ATTESTED_HORIZON - 2);
+    let child = |next_timestamp| SimulationBlockMode::HypotheticalChildBlock {
+        next_block_number: header.block_number + 1,
+        next_timestamp,
+        next_base_fee: None,
+    };
+    let refused = run_transfer(
+        header,
+        child(ATTESTED_HORIZON),
+        RegistryEnforcement::RequireManifestForCertification,
+    );
+    assert_eq!(
+        refused_horizon(&refused),
+        Some(ATTESTED_HORIZON),
+        "the child block's time, not the header's, is checked"
+    );
+    let covered = run_transfer(
+        header,
+        child(ATTESTED_HORIZON - 1),
+        RegistryEnforcement::RequireManifestForCertification,
+    )
+    .expect("a child block before the horizon certifies");
+    assert!(covered.report.certificate.is_some());
+}
+
+#[test]
+fn certificate_whose_expiry_reaches_the_horizon_is_refused() {
+    // Certification review I1: the wiring checked only the block time, so a block before the
+    // horizon was certified however late its approval expired (probes P2 and P3: a pre-H block
+    // with expiry H + 600, H + 30 days or `u64::MAX - 1`, and H - 1 with expiry H + 599), and
+    // the certificate stayed signable after H.
+    let early = base_header_at(BASE_SCHEDULE_ATTESTED_TIMESTAMP);
+    let t = early.timestamp;
+    for expires_at in [
+        ATTESTED_HORIZON,
+        ATTESTED_HORIZON + 600,
+        ATTESTED_HORIZON + 30 * 86_400,
+        u64::MAX - 1,
+    ] {
+        let refused = run_transfer_until(
+            early,
+            SimulationBlockMode::HistoricalReplay,
+            RegistryEnforcement::RequireManifestForCertification,
+            expires_at,
+        );
+        assert_eq!(
+            refused_horizon(&refused),
+            Some(ATTESTED_HORIZON),
+            "expiry {expires_at} reaches the horizon"
+        );
+    }
+    let late = run_transfer_until(
+        base_header_at(ATTESTED_HORIZON - 1),
+        SimulationBlockMode::HistoricalReplay,
+        RegistryEnforcement::RequireManifestForCertification,
+        ATTESTED_HORIZON + 599,
+    );
+    assert_eq!(refused_horizon(&late), Some(ATTESTED_HORIZON));
+
+    // Probe P5: the windows v1 issues stay certifiable (the API's 120 s default, the CLI's
+    // 600 s, an EOA's 30 min and a Safe's 24 h), and so does one ending one second before H.
+    for expires_at in [
+        t + 120,
+        t + 600,
+        t + 1_800,
+        t + 86_400,
+        ATTESTED_HORIZON - 1,
+    ] {
+        let certified = run_transfer_until(
+            early,
+            SimulationBlockMode::HistoricalReplay,
+            RegistryEnforcement::RequireManifestForCertification,
+            expires_at,
+        )
+        .expect("a window inside the evidence certifies");
+        let certificate = certified.report.certificate.expect("a certificate");
+        assert!(certificate.expires_at_unix_secs < ATTESTED_HORIZON);
+    }
 }
 
 /// Base mainnet schedule with one extra upgrade activated at `at`, for upgrades `ChainUpgrades`
