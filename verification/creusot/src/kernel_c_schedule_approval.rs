@@ -1,5 +1,5 @@
 //! Kernel C — DAG Topological Acyclicity Certificate, Approval Gate & Gate Freshness
-//! (`SPEC-04 §5`, `design.md` §5.6).
+//! (`SPEC-04 §5`, `openspec/changes/declarative-desired-state/design.md` §5.6).
 //!
 //! Mirrors `crates/hpm-kernel/src/schedule_and_approval.rs` with complete Pearlite contracts
 //! (`#[ensures]`, `#[invariant]`, `#[variant]`, `#[predicate]`) and ZERO `#[trusted]` escapes
@@ -34,11 +34,13 @@ pub enum ApprovalCheckResult {
 /// Freshness of the gate block pinned before signing the next executable of an approved plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GateFreshness {
-    /// The gate block is at or after the plan block and at most `max_gate_age_secs` old.
+    /// The gate block is at or after the plan block, and its timestamp is within
+    /// `max_gate_age_secs` of the local clock.
     Fresh,
     /// The gate block precedes the plan block, so its state is older than what was approved.
     BeforePlanBlock,
-    /// The gate block's timestamp is more than `max_gate_age_secs` behind the local clock.
+    /// The gate block's timestamp is more than `max_gate_age_secs` away from the local clock:
+    /// behind it (an old block), or ahead of it (a lagging clock or a block from the future).
     Stale,
 }
 
@@ -139,13 +141,14 @@ pub fn evaluate_approval_gate(
 }
 
 /// Evaluates whether gate block `gate_block` (timestamp `gate_ts`) may gate the next signature of
-/// a plan approved at `plan_block` (`INV-DS-11`); a gate timestamp ahead of the clock has age zero.
+/// a plan approved at `plan_block` (`INV-DS-11`); the age bound `|now − gate_ts|` is symmetric,
+/// so clock skew in either direction fails closed (VC-D11 in `kernel_d_policy_math.smt2`).
 #[ensures(match result {
     GateFreshness::Fresh =>
-        gate_block@ >= plan_block@ && now_secs@ - gate_ts@ <= max_gate_age_secs@,
+        gate_block@ >= plan_block@ && now_secs@.abs_diff(gate_ts@) <= max_gate_age_secs@,
     GateFreshness::BeforePlanBlock => gate_block@ < plan_block@,
     GateFreshness::Stale =>
-        gate_block@ >= plan_block@ && now_secs@ - gate_ts@ > max_gate_age_secs@,
+        gate_block@ >= plan_block@ && now_secs@.abs_diff(gate_ts@) > max_gate_age_secs@,
 })]
 #[must_use]
 pub const fn evaluate_gate_freshness(
@@ -158,7 +161,7 @@ pub const fn evaluate_gate_freshness(
     if gate_block < plan_block {
         return GateFreshness::BeforePlanBlock;
     }
-    if now_secs.saturating_sub(gate_ts) > max_gate_age_secs {
+    if now_secs.abs_diff(gate_ts) > max_gate_age_secs {
         return GateFreshness::Stale;
     }
     GateFreshness::Fresh

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Machine-checked Z3 SMT-LIB2 proof runner for crates/hpm-kernel (SPEC-04 §5 / ACCT-004,
-# design.md §5.6 Kernel D).
+# openspec/changes/declarative-desired-state/design.md §5.6 Kernel D).
 #
 # Fail-closed verification:
 #   1. Hardcodes exact expected VC counts per `.smt2` file AND total expected VCs

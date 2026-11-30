@@ -1,4 +1,5 @@
-//! Kernel D — Exact Policy Math for Desired-State Planning (`design.md` §5.6).
+//! Kernel D — Exact Policy Math for Desired-State Planning
+//! (`openspec/changes/declarative-desired-state/design.md` §5.6).
 //!
 //! Mirrors `crates/hpm-kernel/src/policy_math.rs` with exact algorithmic body parity, complete
 //! `creusot-contracts 0.8.0` Pearlite contracts (`#[ensures]`, `#[invariant]`, `#[variant]`,
@@ -40,9 +41,10 @@ pub enum TimeGate {
     },
 }
 
-/// Unbounded mathematical sum of `values` (Kernel B's `sum_seq`).
+/// Unbounded mathematical sum of `values`: Kernel B's `sum_seq`, re-exposed here because
+/// `#[logic]` items are erased on stable, so a `use` of them would not resolve there.
 #[logic(open)]
-pub fn seq_sum(values: Seq<u128>) -> Int {
+pub fn sum_seq(values: Seq<u128>) -> Int {
     pearlite! { crate::kernel_b_allocation_nav::sum_seq(values) }
 }
 
@@ -61,6 +63,8 @@ pub fn is_floor_share(total: Int, weight: Int, weight_sum: Int, share: Int) -> b
 }
 
 /// Compares exact 256-bit unsigned values: `(a_hi, a_lo) <= (b_hi, b_lo)`.
+///
+/// Mirror image of the private `ge_u256_pair` of Kernel A's guards: `le(a, b) == ge(b, a)`.
 #[ensures(result == (
     crate::kernel_a_fixed_point_guards::u256_pair_val(a)
         <= crate::kernel_a_fixed_point_guards::u256_pair_val(b)
@@ -101,27 +105,28 @@ fn contains_zero_u128(values: &[u128]) -> bool {
 }
 
 /// Splits `total` exactly across positive `weights`: floor shares for every entry but the last,
-/// which also receives the remainder (`< weights.len()`), so `Σ out == total`.
+/// which also receives the remainder (`< weights.len()`), so `Σ out == total`. Only entries
+/// `0..n − 1` can show a zero floor share; the remainder can lift the last one.
 #[ensures((^out)@.len() == out@.len())]
 #[ensures(match result {
     Ok(()) =>
         weights@.len() > 0
         && weights@.len() == out@.len()
         && all_positive(weights@)
-        && seq_sum(weights@) <= u128::MAX@
-        && seq_sum((^out)@) == total@
+        && sum_seq(weights@) <= u128::MAX@
+        && sum_seq((^out)@) == total@
         && (forall<k: Int> 0 <= k && k < weights@.len() - 1 ==>
-            is_floor_share(total@, weights@[k]@, seq_sum(weights@), (^out)@[k]@))
+            is_floor_share(total@, weights@[k]@, sum_seq(weights@), (^out)@[k]@))
         && (exists<r: Int> 0 <= r && r < weights@.len()
             && is_floor_share(
                 total@,
                 weights@[weights@.len() - 1]@,
-                seq_sum(weights@),
+                sum_seq(weights@),
                 (^out)@[weights@.len() - 1]@ - r
             )),
     Err(KernelMathError::InvalidInput) =>
         weights@.len() == 0 || weights@.len() != out@.len() || !all_positive(weights@),
-    Err(KernelMathError::Overflow) => seq_sum(weights@) > u128::MAX@,
+    Err(KernelMathError::Overflow) => sum_seq(weights@) > u128::MAX@,
     Err(_) => false,
 })]
 pub fn split_exact_u128(
@@ -150,7 +155,7 @@ pub fn split_exact_u128(
     amounts@.len() > 0
     && amounts@.len() <= max_entries@
     && all_positive(amounts@)
-    && seq_sum(amounts@) == total@
+    && sum_seq(amounts@) == total@
 ))]
 #[ensures(match result {
     ExactAllocationCheck::Exact => true,
@@ -162,12 +167,12 @@ pub fn split_exact_u128(
         amounts@.len() > 0
         && amounts@.len() <= max_entries@
         && all_positive(amounts@)
-        && seq_sum(amounts@) != total@,
+        && sum_seq(amounts@) != total@,
     ExactAllocationCheck::Overflow =>
         amounts@.len() > 0
         && amounts@.len() <= max_entries@
         && all_positive(amounts@)
-        && seq_sum(amounts@) > u128::MAX@,
+        && sum_seq(amounts@) > u128::MAX@,
 })]
 #[must_use]
 pub fn check_exact_allocation(
@@ -185,15 +190,15 @@ pub fn check_exact_allocation(
         return ExactAllocationCheck::ZeroEntry;
     }
     match verify_claim_attribution(total, amounts) {
-        Ok(residual) => {
-            if residual == 0 {
-                ExactAllocationCheck::Exact
-            } else {
-                ExactAllocationCheck::SumMismatch
-            }
-        }
+        Ok(0) => ExactAllocationCheck::Exact,
         Err(KernelMathError::Overflow) => ExactAllocationCheck::Overflow,
-        Err(_) => ExactAllocationCheck::SumMismatch,
+        Ok(_)
+        | Err(
+            KernelMathError::Underflow
+            | KernelMathError::DivisionByZero
+            | KernelMathError::InvalidBps
+            | KernelMathError::InvalidInput,
+        ) => ExactAllocationCheck::SumMismatch,
     }
 }
 
@@ -246,15 +251,15 @@ pub fn share_within_tolerance(
 }
 
 /// Checks one bucket round: every unit `received` was either moved or carried, exactly:
-/// `received == Σ moved + carried`.
-#[ensures((result == Ok(())) == (seq_sum(moved@) + carried@ == received@))]
+/// `received == Σ moved + carried` (`INV-POL-02`).
+#[ensures((result == Ok(())) == (sum_seq(moved@) + carried@ == received@))]
 #[ensures(match result {
-    Ok(()) => seq_sum(moved@) + carried@ == received@,
-    Err(KernelMathError::Overflow) => seq_sum(moved@) > u128::MAX@,
+    Ok(()) => sum_seq(moved@) + carried@ == received@,
+    Err(KernelMathError::Overflow) => sum_seq(moved@) > u128::MAX@,
     Err(KernelMathError::Underflow) =>
-        seq_sum(moved@) <= u128::MAX@ && seq_sum(moved@) > received@,
+        sum_seq(moved@) <= u128::MAX@ && sum_seq(moved@) > received@,
     Err(KernelMathError::InvalidInput) =>
-        seq_sum(moved@) <= received@ && seq_sum(moved@) + carried@ != received@,
+        sum_seq(moved@) <= received@ && sum_seq(moved@) + carried@ != received@,
     Err(_) => false,
 })]
 pub fn verify_round_conservation(
@@ -297,7 +302,7 @@ pub fn evaluate_time_gate(
 }
 
 /// Whether paying `cost_base` to act on `value_base` keeps the fee drag within `max_bps`:
-/// `cost · 10⁴ <= value · max_bps`, over exact 256-bit products (no division).
+/// `cost · 10⁴ <= value · max_bps`, over exact 256-bit products (no division; `INV-POL-01`).
 #[ensures(max_bps@ > BPS_DENOMINATOR@ ==> result == Err(KernelMathError::InvalidBps))]
 #[ensures(max_bps@ <= BPS_DENOMINATOR@ ==> result == Ok(
     cost_base@ * BPS_DENOMINATOR@ <= value_base@ * max_bps@
@@ -316,27 +321,35 @@ pub fn fee_drag_within_bps(
 }
 
 /// The smallest value whose fee drag at cost `cost_base` stays within `max_bps`:
-/// `⌈cost · 10⁴ / max_bps⌉`.
+/// `⌈cost · 10⁴ / max_bps⌉`, and `0` at zero cost. `Overflow` means no `u128` value is economic
+/// (the minimum exceeds `u128::MAX`, or `max_bps == 0` with a positive cost), so the function is
+/// the exact dual of `fee_drag_within_bps` for every valid `max_bps` (VC-D09).
 #[ensures(match result {
     Ok(minimum) =>
         max_bps@ <= BPS_DENOMINATOR@
-        && crate::kernel_a_fixed_point_guards::mul_div_bounds(
-            cost_base@ * BPS_DENOMINATOR@,
-            max_bps@,
-            minimum@,
-            Rounding::Up
-        ),
+        && ((cost_base@ == 0 && minimum@ == 0)
+            || crate::kernel_a_fixed_point_guards::mul_div_bounds(
+                cost_base@ * BPS_DENOMINATOR@,
+                max_bps@,
+                minimum@,
+                Rounding::Up
+            )),
     Err(KernelMathError::InvalidBps) => max_bps@ > BPS_DENOMINATOR@,
-    Err(KernelMathError::DivisionByZero) => max_bps@ == 0,
     Err(KernelMathError::Overflow) =>
-        max_bps@ > 0
-        && max_bps@ <= BPS_DENOMINATOR@
+        max_bps@ <= BPS_DENOMINATOR@
+        && cost_base@ > 0
         && cost_base@ * BPS_DENOMINATOR@ > u128::MAX@ * max_bps@,
     Err(_) => false,
 })]
 pub fn min_economic_amount(cost_base: u128, max_bps: u32) -> Result<u128, KernelMathError> {
     if max_bps > BPS_DENOMINATOR {
         return Err(KernelMathError::InvalidBps);
+    }
+    if cost_base == 0 {
+        return Ok(0);
+    }
+    if max_bps == 0 {
+        return Err(KernelMathError::Overflow);
     }
     checked_mul_div_u128(
         cost_base,
@@ -348,7 +361,7 @@ pub fn min_economic_amount(cost_base: u128, max_bps: u32) -> Result<u128, Kernel
 
 /// Second-order optimal compounding threshold: `accrued² >= cost · (2 · principal + cost)`,
 /// evaluated over exact 256-bit limb pairs; a right side beyond 256 bits gives `false`, which is
-/// exact because `accrued² < 2²⁵⁶`.
+/// exact because `accrued² < 2²⁵⁶`. At zero cost it holds for every reward, zero included.
 #[ensures(result == (
     accrued_base@ * accrued_base@ >= cost_base@ * (2 * principal_base@ + cost_base@)
 ))]

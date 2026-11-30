@@ -1,7 +1,8 @@
 ; ============================================================================
 ; Kernel D — Unbounded Z3 SMT-LIB2 Proofs for Desired-State Policy Math
-; Source: crates/hpm-kernel/src/policy_math.rs (design.md §5.6), plus the Kernel C
-;         gate-freshness addition in crates/hpm-kernel/src/schedule_and_approval.rs.
+; Source: crates/hpm-kernel/src/policy_math.rs
+;         (openspec/changes/declarative-desired-state/design.md §5.6), plus the Kernel C
+;         gate-freshness addition in crates/hpm-kernel/src/schedule_and_approval.rs (VC-D11).
 ;
 ; Every `VC-` check asserts the NEGATION of the theorem over the full machine domain
 ; and must return `unsat` (11/11). The `NEG-` check models a regression and must
@@ -207,7 +208,7 @@
 (pop 1)
 
 ; ----------------------------------------------------------------------------
-; VC-D06: verify_round_conservation is Ok iff received == Σ moved + carried
+; VC-D06 (INV-POL-02): verify_round_conservation is Ok iff received == Σ moved + carried
 ; ----------------------------------------------------------------------------
 (echo "VC-D06: verify_round_conservation exact conservation iff")
 (push 1)
@@ -261,7 +262,7 @@
 (pop 1)
 
 ; ----------------------------------------------------------------------------
-; VC-D08: fee_drag_within_bps compares cost·10^4 <= value·max exactly (< 2^256)
+; VC-D08 (INV-POL-01): fee_drag_within_bps compares cost·10^4 <= value·max exactly (< 2^256)
 ; ----------------------------------------------------------------------------
 (echo "VC-D08: fee_drag_within_bps 256-bit exactness")
 (push 1)
@@ -283,28 +284,36 @@
 (pop 1)
 
 ; ----------------------------------------------------------------------------
-; VC-D09: min_economic_amount = ⌈cost·10^4 / max⌉ is the exact dual of the
-; fee-drag check: value >= minimum iff fee_drag_within_bps(value, cost, max), and
-; an overflowing minimum means no u128 value is economic.
+; VC-D09: min_economic_amount is the exact dual of the fee-drag check for every
+; valid max_bps, 0 included: Ok(minimum) gives value >= minimum iff
+; fee_drag_within_bps(value, cost, max), and Overflow holds iff no u128 value is
+; economic. Body: cost == 0 → Ok(0); max == 0 → Overflow; else ⌈cost·10^4 / max⌉
+; (Overflow above u128::MAX).
 ; ----------------------------------------------------------------------------
-(echo "VC-D09: min_economic_amount ceiling is the exact fee-drag threshold")
+(echo "VC-D09: min_economic_amount is the exact fee-drag threshold, zero cap included")
 (push 1)
 (declare-const value Int)
 (declare-const cost Int)
 (declare-const max_bps Int)
-(declare-const minimum Int)
-(assert (and (in_u128 value) (in_u128 cost) (> max_bps 0) (<= max_bps BPS_DENOM)))
+(declare-const ceiling Int)
+(assert (and (in_u128 value) (in_u128 cost) (in_bps max_bps)))
 
 (define-fun scaled_cost () Int (* cost BPS_DENOM))
 (define-fun within () Bool (<= scaled_cost (* value max_bps)))
-; Rounding::Up bounds of checked_mul_div_u128 (VC-A, DEF-LS-01).
-(assert (>= minimum 0))
-(assert (<= scaled_cost (* minimum max_bps)))
-(assert (or (and (= minimum 0) (= cost 0)) (< (* (- minimum 1) max_bps) scaled_cost)))
+; Rounding::Up bounds of checked_mul_div_u128 (VC-A, DEF-LS-01), reached only when
+; cost > 0 and max > 0.
+(assert (=> (and (> cost 0) (> max_bps 0))
+            (and (>= ceiling 0)
+                 (<= scaled_cost (* ceiling max_bps))
+                 (< (* (- ceiling 1) max_bps) scaled_cost))))
+
+(define-fun is_ok () Bool (or (= cost 0) (and (> max_bps 0) (<= ceiling U128_MAX))))
+(define-fun minimum () Int (ite (= cost 0) 0 ceiling))
 
 (assert (not (and
-  (=> (<= minimum U128_MAX) (= within (>= value minimum)))
-  (=> (> scaled_cost (* U128_MAX max_bps)) (not within))
+  (=> is_ok (and (in_u128 minimum) (= within (>= value minimum))))
+  (=> (not is_ok) (not within))
+  (= (not is_ok) (> scaled_cost (* U128_MAX max_bps)))
 )))
 (check-sat)
 (pop 1)
@@ -361,9 +370,10 @@
 
 ; ----------------------------------------------------------------------------
 ; VC-D11 (Kernel C): evaluate_gate_freshness classifies by plan block first, then
-; by the signed age now − gate_ts against max_gate_age (saturating age is exact).
+; by the symmetric skew |now − gate_ts| against max_gate_age: a gate timestamp
+; too far behind or too far ahead of the local clock is Stale (u64 abs_diff is exact).
 ; ----------------------------------------------------------------------------
-(echo "VC-D11: evaluate_gate_freshness classification against the signed age")
+(echo "VC-D11: evaluate_gate_freshness classification against the two-sided clock skew")
 (push 1)
 (declare-const plan_block Int)
 (declare-const gate_block Int)
@@ -372,15 +382,19 @@
 (declare-const max_age Int)
 (assert (and (in_u64 plan_block) (in_u64 gate_block) (in_u64 gate_ts) (in_u64 now) (in_u64 max_age)))
 
-(define-fun saturating_age () Int (ite (>= now gate_ts) (- now gate_ts) 0))
+; u64::abs_diff(now, gate_ts)
+(define-fun skew () Int (ite (>= now gate_ts) (- now gate_ts) (- gate_ts now)))
 (define-fun result () GateFreshness
   (ite (< gate_block plan_block) BeforePlanBlock
-  (ite (> saturating_age max_age) Stale Fresh)))
+  (ite (> skew max_age) Stale Fresh)))
+(define-fun within_skew () Bool
+  (and (<= (- now gate_ts) max_age) (<= (- gate_ts now) max_age)))
 
 (assert (not (and
-  (= (= result Fresh) (and (>= gate_block plan_block) (<= (- now gate_ts) max_age)))
+  (in_u64 skew)
+  (= (= result Fresh) (and (>= gate_block plan_block) within_skew))
   (= (= result BeforePlanBlock) (< gate_block plan_block))
-  (= (= result Stale) (and (>= gate_block plan_block) (> (- now gate_ts) max_age)))
+  (= (= result Stale) (and (>= gate_block plan_block) (not within_skew)))
 )))
 (check-sat)
 (pop 1)
